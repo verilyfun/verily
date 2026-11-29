@@ -41,7 +41,7 @@ let
   kitPort = "8184";
   sitePort = "8183";
   postgresPort = 8191;
-  leptoskitRev = "4adad7680c67671e0909188377e8d7008804d46b";
+  leptoskitRev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868";
   devenvGitHook =
     name: script: arguments:
     pkgs.writeShellScript name ''

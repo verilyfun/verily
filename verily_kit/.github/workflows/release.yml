@@ -104,7 +104,7 @@ jobs:
       - name: install leptoskit
         if: steps.stores.outputs.any == 'true'
         run: |
-          cargo install --git https://github.com/leptoskit/leptoskit --rev 4adad7680c67671e0909188377e8d7008804d46b leptoskit_cli --locked
+          cargo install --git https://github.com/leptoskit/leptoskit --rev 57a99d2aca373ce6b98cd47fc3bc95441ee8c868 leptoskit_cli --locked
           brew install binaryen
 
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1

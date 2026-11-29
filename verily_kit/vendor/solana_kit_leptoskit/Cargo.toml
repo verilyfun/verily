@@ -74,7 +74,7 @@ android-query-intents = [{ action = "android.intent.action.VIEW", scheme = "sola
 # Only for this crate's own test run, which has no access to the kit
 # workspace's patch. Bump these together with `verily_kit/Cargo.toml`.
 [patch.crates-io]
-leptoskit_bridge = { git = "https://github.com/leptoskit/leptoskit", rev = "4adad7680c67671e0909188377e8d7008804d46b" }
-leptoskit_bridge_ffi = { git = "https://github.com/leptoskit/leptoskit", rev = "4adad7680c67671e0909188377e8d7008804d46b" }
-leptoskit_native = { git = "https://github.com/leptoskit/leptoskit", rev = "4adad7680c67671e0909188377e8d7008804d46b" }
-leptoskit_wasm = { git = "https://github.com/leptoskit/leptoskit", rev = "4adad7680c67671e0909188377e8d7008804d46b" }
+leptoskit_bridge = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }
+leptoskit_bridge_ffi = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }
+leptoskit_native = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }
+leptoskit_wasm = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }
