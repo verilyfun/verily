@@ -274,7 +274,7 @@ impl CapturedLocation {
 pub mod guest {
 	use leptoskit_bridge::Error;
 	use leptoskit_bridge::codec::{Decoder, Encoder};
-	use leptoskit_bridge::guest::Plugin;
+	use leptoskit_bridge::guest::Client;
 
 	use super::{
 		CAPTURE_LOCATION, CAPTURE_MOTION, CAPTURE_PHOTO, CameraFacing, CapturedLocation,
@@ -283,11 +283,11 @@ pub mod guest {
 	};
 
 	#[derive(Clone, Copy)]
-	pub struct VerilyCapture(Plugin);
+	pub struct VerilyCapture(Client);
 
 	impl VerilyCapture {
 		pub fn new() -> Result<Self, Error> {
-			Plugin::resolve(super::NAME).map(Self)
+			Client::new(super::NAME).map(Self)
 		}
 
 		pub async fn capture_photo(self, facing: CameraFacing) -> Result<CapturedMedia, Error> {

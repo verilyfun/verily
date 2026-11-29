@@ -291,7 +291,7 @@ impl KeyHashRequest {
 pub mod guest {
 	use leptoskit_bridge::Error;
 	use leptoskit_bridge::codec::{Decoder, Encoder};
-	use leptoskit_bridge::guest::Plugin;
+	use leptoskit_bridge::guest::Client;
 
 	use super::{
 		APP_ATTEST_SUPPORTED, ATTEST_APP_ATTEST_KEY, DISCARD_APP_ATTEST_KEY,
@@ -302,11 +302,11 @@ pub mod guest {
 	};
 
 	#[derive(Clone, Copy)]
-	pub struct VerilyAttest(Plugin);
+	pub struct VerilyAttest(Client);
 
 	impl VerilyAttest {
 		pub fn new() -> Result<Self, Error> {
-			Plugin::resolve(super::NAME).map(Self)
+			Client::new(super::NAME).map(Self)
 		}
 
 		pub async fn prepare_capture_key(self, req: &PrepareCaptureKey) -> Result<(), Error> {
