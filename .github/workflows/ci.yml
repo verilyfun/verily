@@ -27,7 +27,9 @@ jobs:
 
       - name: Check formatting
         working-directory: verily_kit
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path vendor/solana_kit_leptoskit/Cargo.toml --all -- --check
 
       - name: Check verily-kit server binary
         working-directory: verily_kit
@@ -53,6 +55,11 @@ jobs:
           cargo clippy -p verily_app --features native --locked -- -D warnings
           cargo clippy -p verily_app --features android --locked -- -D warnings
           cargo clippy -p verily_app --features ios --locked -- -D warnings
+          # The vendored wallet adapter is excluded from the workspace (see
+          # verily_kit/vendor/VENDOR.md), so its own manifest carries its lints.
+          cargo clippy \
+            --manifest-path vendor/solana_kit_leptoskit/Cargo.toml \
+            --features wallet-host --all-targets --locked -- -D warnings
 
       - name: Run verily_kit workspace tests
         working-directory: verily_kit
@@ -69,6 +76,9 @@ jobs:
             -p verily_backend \
             -p verily_app \
             --locked
+          cargo test \
+            --manifest-path vendor/solana_kit_leptoskit/Cargo.toml \
+            --features wallet-host --locked
 
   # The phone hosts load a Wasm guest built from `verily_app`, and nothing else
   # here compiles it. A dependency that only breaks on wasm32 reaches `main`

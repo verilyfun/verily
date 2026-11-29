@@ -41,7 +41,7 @@ let
   kitPort = "8184";
   sitePort = "8183";
   postgresPort = 8191;
-  leptoskitRev = "3ad256a811904d4ae20c3c677bd4587d911fa149";
+  leptoskitRev = "4adad7680c67671e0909188377e8d7008804d46b";
   devenvGitHook =
     name: script: arguments:
     pkgs.writeShellScript name ''
@@ -356,6 +356,10 @@ in
           -p verily_backend \
           -p verily_app \
           --locked
+        ${rustToolchain}/bin/cargo test \
+          --manifest-path vendor/solana_kit_leptoskit/Cargo.toml \
+          --features wallet-host \
+          --locked
       '';
       description = "Check the verily-kit server binary and run every portable crate test suite in verily_kit.";
       binary = "bash";
@@ -483,8 +487,13 @@ in
         fi
         cd "$DEVENV_ROOT/${kitDir}"
         lk lint
+        # The vendored wallet adapter is excluded from the workspace; its own
+        # manifest carries its lints.
+        ${rustToolchain}/bin/cargo clippy \
+          --manifest-path vendor/solana_kit_leptoskit/Cargo.toml \
+          --features wallet-host --all-targets --locked -- -D warnings
       '';
-      description = "Lint the verily_kit workspace with the LeptosKit CLI.";
+      description = "Lint the verily_kit workspace and the vendored wallet adapter with Clippy.";
       binary = "bash";
     };
     "audit:rust" = {
@@ -552,6 +561,10 @@ in
           ${rustToolchain}/bin/cargo fmt --all -- --check
         RUSTFMT=${rustToolchain}/bin/rustfmt \
           ${rustToolchain}/bin/cargo fmt --manifest-path "$DEVENV_ROOT/${kitDir}/Cargo.toml" --all -- --check
+        RUSTFMT=${rustToolchain}/bin/rustfmt \
+          ${rustToolchain}/bin/cargo fmt \
+          --manifest-path "$DEVENV_ROOT/${kitDir}/vendor/solana_kit_leptoskit/Cargo.toml" \
+          --all -- --check
       '';
       description = "Check project formatting with the pinned toolchains.";
       binary = "bash";

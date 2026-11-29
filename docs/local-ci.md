@@ -26,12 +26,12 @@ writes per-lane logs under `.git/local-ci/logs/<sha>/`.
 
 Each lane is one `devenv` script, run as `devenv shell <lane>`:
 
-| Lane                | What it checks                                                                                       |
-| ------------------- | ---------------------------------------------------------------------------------------------------- |
+| Lane                | What it checks                                                                                                  |
+| ------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `lint:all`          | `dprint`, `nixfmt`, `cargo fmt`, `cargo audit`, Clippy, Pina lint + migrations, `ktlint`/`swiftlint`, `lk lint` |
-| `test:kit`          | `cargo check --bin verily-kit` and `cargo test --workspace` across `verily_kit/`                     |
-| `test:escrow`       | `verily_escrow` unit tests, SBF build, Pina IDL refresh, and Mollusk SPL Token suite                 |
-| `test:server-image` | Opt-in: builds `verily_kit/Dockerfile` (`linux/amd64`), boots it against PostGIS, verifies `/healthz` |
+| `test:kit`          | `cargo check --bin verily-kit`, every `verily_kit/` crate suite, and the vendored adapter                       |
+| `test:escrow`       | `verily_escrow` unit tests, SBF build, Pina IDL refresh, and Mollusk SPL Token suite                            |
+| `test:server-image` | Opt-in: builds `verily_kit/Dockerfile` (`linux/amd64`), boots it against PostGIS, verifies `/healthz`           |
 
 Opt-in lanes run only when named explicitly:
 

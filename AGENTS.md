@@ -12,27 +12,31 @@ not port those back. Crypto appears only as the unit a reward is paid in.
 
 ## Layout
 
-| Path                               | What                                                                                 |
-| ---------------------------------- | ------------------------------------------------------------------------------------ |
-| `verily_kit/`                      | LeptosKit full-stack Rust workspace (`verily-kit` server binary, web + mobile hosts) |
-| `verily_kit/verily_app/`           | Shared LeptosKit screens, routes, MediaPipe movement trackers, and wallet client     |
-| `verily_kit/verily_backend/`       | LeptosKit RPC operations, Postgres/PostGIS + SQLite schema, auth, partner HTTP, jobs |
-| `verily_kit/verily_api/`           | Shared DTOs between `verily_app` and `verily_backend`                                |
-| `verily_kit/verily_shared/`        | Canonical motion, movement, local-check, and cryptographic hashing primitives        |
-| `verily_kit/verily_verification/`  | Key Attestation, App Attest, Play Integrity, MediaPipe replay, B2 S3, OpenRouter     |
-| `verily_kit/verily_rewards/`       | Reward pool state machine, Cloud KMS custody, and `pina-rs/solana_kit` submission    |
-| `verily_kit/verily_attest/`        | Native hardware attestation plugin (Android Keystore/Play Integrity, iOS App Attest) |
-| `verily_kit/verily_capture/`       | Native live capture plugin (CameraX/AVFoundation photo, video, audio, QR, motion)    |
-| `verily_kit/verily_ink/`           | Hand-drawn Skribble tokens, marks, and sketches shared by the app and landing page   |
-| `verily_kit/verily_site/`          | verily.fun static landing page generator                                             |
-| `programs/verily_escrow/`          | Pina reward escrow program (`_sbf` is its deploy-only cdylib)                        |
-| `brand/`                           | Exported logo and icon files                                                         |
-| `docs/`                            | Verification, storage, escrow, provenance research, brand, and port history          |
+| Path                              | What                                                                                 |
+| --------------------------------- | ------------------------------------------------------------------------------------ |
+| `verily_kit/`                     | LeptosKit full-stack Rust workspace (`verily-kit` server binary, web + mobile hosts) |
+| `verily_kit/verily_app/`          | Shared LeptosKit screens, routes, MediaPipe movement trackers, and wallet client     |
+| `verily_kit/verily_backend/`      | LeptosKit RPC operations, Postgres/PostGIS + SQLite schema, auth, partner HTTP, jobs |
+| `verily_kit/verily_api/`          | Shared DTOs between `verily_app` and `verily_backend`                                |
+| `verily_kit/verily_shared/`       | Canonical motion, movement, local-check, and cryptographic hashing primitives        |
+| `verily_kit/verily_verification/` | Key Attestation, App Attest, Play Integrity, MediaPipe replay, B2 S3, OpenRouter     |
+| `verily_kit/verily_rewards/`      | Reward pool state machine, Cloud KMS custody, and `pina-rs/solana_kit` submission    |
+| `verily_kit/verily_attest/`       | Native hardware attestation plugin (Android Keystore/Play Integrity, iOS App Attest) |
+| `verily_kit/verily_capture/`      | Native live capture plugin (CameraX/AVFoundation photo, video, audio, QR, motion)    |
+| `verily_kit/verily_ink/`          | Hand-drawn Skribble tokens, marks, and sketches shared by the app and landing page   |
+| `verily_kit/verily_site/`         | verily.fun static landing page generator                                             |
+| `verily_kit/vendor/`              | Vendored `solana_kit_leptoskit` wallet adapter; see its `VENDOR.md`                  |
+| `programs/verily_escrow/`         | Pina reward escrow program (`_sbf` is its deploy-only cdylib)                        |
+| `brand/`                          | Exported logo and icon files                                                         |
+| `docs/`                           | Verification, storage, escrow, provenance research, brand, and port history          |
 
 The kit pins every `leptoskit*` crate to one git `rev` in `verily_kit/Cargo.toml`
 (never a branch), along with `[patch.crates-io]` so `solana_kit_leptoskit` and
 `mediapipe` resolve to the exact same `leptoskit` revision. Bump every `rev`
-together or Cargo builds `leptoskit` twice.
+together or Cargo builds `leptoskit` twice. The wallet adapter is the one
+vendored crate (`verily_kit/vendor/VENDOR.md`); bump its `leptoskit` patch with
+the workspace pins and the revision in `devenv.nix`, `verily_kit/Dockerfile`,
+and the release workflow.
 
 Run everything through `devenv shell` so local work uses the pinned Rust, Pina,
 Agave, and Monosecret toolchains. Verily's local ports avoid conflicts with
