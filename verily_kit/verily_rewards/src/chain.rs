@@ -5,8 +5,11 @@
 
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use solana_kit_associated_token_account::{
-	AssociatedTokenInstruction, AssociatedTokenSeeds, CreateAccounts, SYSTEM_PROGRAM, TOKEN_PROGRAM,
+	AssociatedTokenInstruction, AssociatedTokenSeeds, CreateAccounts,
+	PROGRAM as ASSOCIATED_TOKEN_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM,
 };
 use solana_kit_client::methods::history::ConfirmationStatus;
 use solana_kit_client::methods::node::{BlockHeight, GenesisHash};
@@ -26,8 +29,212 @@ use crate::decide::{
 };
 use crate::gateway::RawAccount;
 
+/// Instruction discriminator for `EscrowInstruction::OpenEscrow` in `programs/verily_escrow`.
+pub const OPEN_ESCROW_DISCRIMINATOR: u8 = 0;
+
 /// Instruction discriminator for `EscrowInstruction::ReleasePayout` in `programs/verily_escrow`.
 pub const RELEASE_PAYOUT_DISCRIMINATOR: u8 = 1;
+
+/// Instruction discriminator for `EscrowInstruction::EndEarly` in `programs/verily_escrow`.
+pub const END_EARLY_DISCRIMINATOR: u8 = 2;
+
+/// A recent blockhash and the height after which a transaction using it can no
+/// longer land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecentBlockhash {
+	/// The blockhash placed in the signed message.
+	pub blockhash: Hash,
+	/// The local expiry height. It is not part of the signed wire.
+	pub last_valid_block_height: u64,
+}
+
+/// The terms `OpenEscrow` publishes, packed after its discriminator.
+///
+/// The program decodes exactly these bytes; the server never lets a client
+/// choose them, they come from the reward pool row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenEscrowTerms {
+	/// The server's reward pool id; the escrow's second PDA seed.
+	pub pool_id: [u8; 16],
+	/// The only key that can release payouts.
+	pub arbiter: Address,
+	/// Token atoms per verified completion.
+	pub amount_per_payout: u64,
+	/// Payout indexes to fund.
+	pub max_payouts: u16,
+	/// Unix seconds after which no new completions are paid.
+	pub expires_at: i64,
+	/// Seconds from the expiry until the refund window opens.
+	pub refund_delay: u32,
+}
+
+impl OpenEscrowTerms {
+	/// The instruction data: discriminator, pool id, arbiter, then the packed
+	/// little-endian terms.
+	#[must_use]
+	pub fn encode(self) -> Vec<u8> {
+		let mut data = Vec::with_capacity(71);
+		data.push(OPEN_ESCROW_DISCRIMINATOR);
+		data.extend_from_slice(&self.pool_id);
+		data.extend_from_slice(self.arbiter.as_bytes());
+		data.extend_from_slice(&self.amount_per_payout.to_le_bytes());
+		data.extend_from_slice(&self.max_payouts.to_le_bytes());
+		data.extend_from_slice(&self.expires_at.to_le_bytes());
+		data.extend_from_slice(&self.refund_delay.to_le_bytes());
+		data
+	}
+}
+
+/// Why a creator transaction was not built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreatorTransactionFailure {
+	/// The compiled message needs a signature the creator's wallet cannot give.
+	UnexpectedSigner,
+	/// The instructions did not compile into a v0 packet.
+	Uncompilable,
+}
+
+/// The associated token account for `owner` and `mint` under the classic SPL
+/// Token program. `None` when the address does not exist off the ed25519
+/// curve.
+#[must_use]
+pub fn associated_token_address(owner: Address, mint: Address) -> Option<Address> {
+	AssociatedTokenSeeds {
+		owner,
+		token_program: TOKEN_PROGRAM,
+		mint,
+	}
+	.find()
+	.ok()
+	.map(|derived| derived.address())
+}
+
+/// Builds the exact `OpenEscrow` instruction for `programs/verily_escrow`.
+///
+/// The account list is the program's declaration order: creator, escrow,
+/// vault, creator token account, mint, SPL Token, associated token account
+/// program, and the system program.
+#[must_use]
+pub fn build_open_escrow_instruction(
+	program: Address,
+	creator: Address,
+	escrow: Address,
+	vault: Address,
+	creator_token: Address,
+	mint: Address,
+	terms: OpenEscrowTerms,
+) -> Instruction {
+	Instruction {
+		program_address: program,
+		accounts: vec![
+			AccountMeta {
+				address: creator,
+				role: AccountRole::WritableSigner,
+			},
+			AccountMeta {
+				address: escrow,
+				role: AccountRole::Writable,
+			},
+			AccountMeta {
+				address: vault,
+				role: AccountRole::Writable,
+			},
+			AccountMeta {
+				address: creator_token,
+				role: AccountRole::Writable,
+			},
+			AccountMeta {
+				address: mint,
+				role: AccountRole::Readonly,
+			},
+			AccountMeta {
+				address: TOKEN_PROGRAM,
+				role: AccountRole::Readonly,
+			},
+			AccountMeta {
+				address: ASSOCIATED_TOKEN_PROGRAM,
+				role: AccountRole::Readonly,
+			},
+			AccountMeta {
+				address: SYSTEM_PROGRAM,
+				role: AccountRole::Readonly,
+			},
+		],
+		data: terms.encode(),
+	}
+}
+
+/// Builds the exact `EndEarly` instruction for `programs/verily_escrow`.
+#[must_use]
+pub fn build_end_early_instruction(
+	program: Address,
+	creator: Address,
+	escrow: Address,
+) -> Instruction {
+	Instruction {
+		program_address: program,
+		accounts: vec![
+			AccountMeta {
+				address: creator,
+				role: AccountRole::ReadonlySigner,
+			},
+			AccountMeta {
+				address: escrow,
+				role: AccountRole::Writable,
+			},
+		],
+		data: vec![END_EARLY_DISCRIMINATOR],
+	}
+}
+
+/// Fetches a recent blockhash at `confirmed`.
+pub async fn fetch_recent_blockhash<T: Transport>(
+	client: &Client<T>,
+) -> Result<RecentBlockhash, ChainFailure> {
+	client
+		.call(LatestBlockhash(Some(ReadConfig {
+			commitment: Some(Commitment::Confirmed),
+			..ReadConfig::default()
+		})))
+		.await
+		.map(|response| RecentBlockhash {
+			blockhash: response.value.blockhash,
+			last_valid_block_height: response.value.last_valid_block_height,
+		})
+		.map_err(classify)
+}
+
+/// Compiles a v0 transaction only `creator` signs, and returns its base64 wire
+/// form with every signature slot left empty for the wallet to fill.
+///
+/// This is the payload Mobile Wallet Adapter's `sign_and_send_transactions`
+/// takes. Verily's arbiter and fee payer never appear in a creator's
+/// transaction.
+pub fn build_creator_transaction(
+	creator: Address,
+	recent: RecentBlockhash,
+	instructions: &[Instruction],
+) -> Result<String, CreatorTransactionFailure> {
+	let message = Message::compile(
+		Version::V0,
+		creator,
+		Lifetime::Blockhash {
+			blockhash: recent.blockhash,
+			last_valid_block_height: recent.last_valid_block_height,
+		},
+		instructions,
+		&[],
+	)
+	.map_err(|_| CreatorTransactionFailure::Uncompilable)?;
+	// Only the creator's wallet signs; Verily's keys never appear here.
+	if message.signers() != [creator] {
+		return Err(CreatorTransactionFailure::UnexpectedSigner);
+	}
+	let wire = Transaction::new(message)
+		.encode(false)
+		.map_err(|_| CreatorTransactionFailure::Uncompilable)?;
+	Ok(STANDARD.encode(wire))
+}
 
 /// A chain read failed closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,17 +504,11 @@ pub async fn submit_and_confirm_release<T: Transport>(
 	confirmation_timeout: Duration,
 	poll_interval: Duration,
 ) -> ReleaseOutcome {
-	let latest = match client
-		.call(LatestBlockhash(Some(ReadConfig {
-			commitment: Some(Commitment::Confirmed),
-			..ReadConfig::default()
-		})))
-		.await
-	{
-		Ok(res) => res.value,
-		Err(err) => {
+	let recent = match fetch_recent_blockhash(client).await {
+		Ok(recent) => recent,
+		Err(failure) => {
 			return ReleaseOutcome::Failed {
-				code: classify(err).release_code(),
+				code: failure.release_code(),
 				retryable: true,
 			};
 		}
@@ -320,8 +521,8 @@ pub async fn submit_and_confirm_release<T: Transport>(
 		vault,
 		recipient_wallet,
 		payout_index,
-		latest.blockhash,
-		latest.last_valid_block_height,
+		recent.blockhash,
+		recent.last_valid_block_height,
 		signers,
 	)
 	.await
@@ -387,7 +588,7 @@ pub async fn submit_and_confirm_release<T: Transport>(
 					..ReadConfig::default()
 				})))
 				.await
-				&& height > latest.last_valid_block_height
+				&& height > recent.last_valid_block_height
 			{
 				if let Ok(hist) = client
 					.call(SignatureStatuses(
@@ -454,6 +655,8 @@ mod tests {
 	struct Scripted {
 		accounts: BTreeMap<String, RawAccount>,
 		genesis: String,
+		blockhash: String,
+		unavailable: bool,
 	}
 
 	impl Transport for Scripted {
@@ -474,11 +677,24 @@ mod tests {
 				.get("method")
 				.and_then(|value| value.as_str())
 				.unwrap_or("");
+			if self.unavailable {
+				let envelope = format!(
+					r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32005,"message":"down"}}}}"#
+				);
+				return std::future::ready(Ok(Reply {
+					status: 200,
+					body: envelope.into_bytes(),
+				}));
+			}
 			let result = match method {
 				"getGenesisHash" => {
 					serde_json::to_string(&self.genesis).unwrap_or_else(|_| "null".to_owned())
 				}
 				"getAccountInfo" => account_json(&self.accounts, &parsed),
+				"getLatestBlockhash" => format!(
+					r#"{{"context":{{"slot":1}},"value":{{"blockhash":"{}","lastValidBlockHeight":500}}}}"#,
+					self.blockhash
+				),
 				_ => "null".to_owned(),
 			};
 			let envelope = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
@@ -568,6 +784,8 @@ mod tests {
 		let rpc = client(Scripted {
 			accounts,
 			genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG".to_owned(),
+			blockhash: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG".to_owned(),
+			unavailable: false,
 		});
 		let config = solana_kit_client::methods::ReadConfig {
 			commitment: Some(Commitment::Finalized),
@@ -631,6 +849,8 @@ mod tests {
 		let rpc = client(Scripted {
 			accounts,
 			genesis: genesis.to_owned(),
+			blockhash: genesis.to_owned(),
+			unavailable: false,
 		});
 		let expected: Hash = genesis.parse().unwrap();
 		verify_identity(&rpc, &expected, &program, &mint)
@@ -745,5 +965,183 @@ mod tests {
 			}
 			other => panic!("expected Released, got {other:?}"),
 		}
+	}
+
+	fn devnet_mint() -> Address {
+		"4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
+			.parse()
+			.unwrap()
+	}
+
+	fn recent_blockhash() -> RecentBlockhash {
+		RecentBlockhash {
+			blockhash: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+				.parse()
+				.unwrap(),
+			last_valid_block_height: 500,
+		}
+	}
+
+	/// Decodes a base64 wire transaction and resolves one instruction's
+	/// account addresses.
+	fn decode(wire: &str) -> (Transaction, Vec<InstructionAccountView>) {
+		let bytes = STANDARD.decode(wire).expect("base64 wire transaction");
+		let tx = Transaction::decode(&bytes).expect("v0 transaction packet");
+		let accounts = tx
+			.message()
+			.instructions()
+			.iter()
+			.map(|instruction| InstructionAccountView {
+				program: tx.message().static_accounts()[usize::from(instruction.program_index())],
+				accounts: instruction
+					.accounts()
+					.iter()
+					.map(|index| tx.message().static_accounts()[usize::from(*index)])
+					.collect(),
+				data: instruction.data().to_vec(),
+			})
+			.collect();
+		(tx, accounts)
+	}
+
+	struct InstructionAccountView {
+		program: Address,
+		accounts: Vec<Address>,
+		data: Vec<u8>,
+	}
+
+	#[test]
+	fn open_escrow_carries_every_account_and_the_exact_terms() {
+		let program = Address::from_bytes([9; 32]);
+		let creator = Address::from_bytes([3; 32]);
+		let mint = devnet_mint();
+		let (escrow, _bump) =
+			crate::decide::escrow_address(&program, &creator, &[7u8; 16]).unwrap();
+		let vault = associated_token_address(escrow, mint).unwrap();
+		let creator_token = associated_token_address(creator, mint).unwrap();
+		let terms = OpenEscrowTerms {
+			pool_id: [7u8; 16],
+			arbiter: Address::from_bytes([4; 32]),
+			amount_per_payout: 1_000,
+			max_payouts: 2,
+			expires_at: 1_700_000_000,
+			refund_delay: MIN_REFUND_DELAY_SECONDS,
+		};
+		let instruction = build_open_escrow_instruction(
+			program,
+			creator,
+			escrow,
+			vault,
+			creator_token,
+			mint,
+			terms,
+		);
+		let wire = build_creator_transaction(creator, recent_blockhash(), &[instruction]).unwrap();
+		let (tx, decoded) = decode(&wire);
+
+		assert_eq!(tx.message().version(), Version::V0);
+		assert_eq!(tx.message().static_accounts()[0], creator);
+		assert_eq!(tx.message().signers(), core::slice::from_ref(&creator));
+		assert_eq!(tx.signatures().len(), 1);
+		assert!(tx.signatures().iter().all(Option::is_none));
+		assert_eq!(
+			tx.message().lifetime().token(),
+			recent_blockhash().blockhash
+		);
+
+		let only = decoded.first().expect("one instruction");
+		assert_eq!(only.program, program);
+		assert_eq!(
+			only.accounts,
+			vec![
+				creator,
+				escrow,
+				vault,
+				creator_token,
+				mint,
+				TOKEN_PROGRAM,
+				ASSOCIATED_TOKEN_PROGRAM,
+				SYSTEM_PROGRAM,
+			]
+		);
+		let mut expected_data = vec![OPEN_ESCROW_DISCRIMINATOR];
+		expected_data.extend_from_slice(&[7u8; 16]);
+		expected_data.extend_from_slice(terms.arbiter.as_bytes());
+		expected_data.extend_from_slice(&1_000u64.to_le_bytes());
+		expected_data.extend_from_slice(&2u16.to_le_bytes());
+		expected_data.extend_from_slice(&1_700_000_000i64.to_le_bytes());
+		expected_data.extend_from_slice(&MIN_REFUND_DELAY_SECONDS.to_le_bytes());
+		assert_eq!(only.data, expected_data);
+		assert_eq!(only.data.len(), 71);
+	}
+
+	#[test]
+	fn end_early_carries_the_creator_and_the_escrow_only() {
+		let program = Address::from_bytes([9; 32]);
+		let creator = Address::from_bytes([3; 32]);
+		let (escrow, _bump) =
+			crate::decide::escrow_address(&program, &creator, &[7u8; 16]).unwrap();
+		let instruction = build_end_early_instruction(program, creator, escrow);
+		let wire = build_creator_transaction(creator, recent_blockhash(), &[instruction]).unwrap();
+		let (tx, decoded) = decode(&wire);
+
+		assert_eq!(tx.message().signers(), core::slice::from_ref(&creator));
+		let only = decoded.first().expect("one instruction");
+		assert_eq!(only.program, program);
+		assert_eq!(only.accounts, vec![creator, escrow]);
+		assert_eq!(only.data, vec![END_EARLY_DISCRIMINATOR]);
+	}
+
+	#[test]
+	fn a_second_signer_is_refused() {
+		let program = Address::from_bytes([9; 32]);
+		let creator = Address::from_bytes([3; 32]);
+		let arbiter = Address::from_bytes([4; 32]);
+		let instruction = Instruction {
+			program_address: program,
+			accounts: vec![
+				AccountMeta {
+					address: creator,
+					role: AccountRole::ReadonlySigner,
+				},
+				AccountMeta {
+					address: arbiter,
+					role: AccountRole::ReadonlySigner,
+				},
+			],
+			data: vec![],
+		};
+		assert_eq!(
+			build_creator_transaction(creator, recent_blockhash(), &[instruction]),
+			Err(CreatorTransactionFailure::UnexpectedSigner)
+		);
+	}
+
+	#[tokio::test]
+	async fn a_recent_blockhash_is_read_at_confirmed() {
+		let blockhash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+		let rpc = client(Scripted {
+			accounts: BTreeMap::new(),
+			genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG".to_owned(),
+			blockhash: blockhash.to_owned(),
+			unavailable: false,
+		});
+		let recent = fetch_recent_blockhash(&rpc).await.unwrap();
+		assert_eq!(recent.blockhash, blockhash.parse::<Hash>().unwrap());
+		assert_eq!(recent.last_valid_block_height, 500);
+	}
+
+	#[tokio::test]
+	async fn a_failed_blockhash_read_is_not_a_plan() {
+		let rpc = client(Scripted {
+			accounts: BTreeMap::new(),
+			genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG".to_owned(),
+			blockhash: String::new(),
+			unavailable: true,
+		});
+		assert_eq!(
+			fetch_recent_blockhash(&rpc).await,
+			Err(ChainFailure::RpcUnavailable)
+		);
 	}
 }

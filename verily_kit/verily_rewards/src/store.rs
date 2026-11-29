@@ -22,6 +22,7 @@ use verily_shared::{
 	RewardProblem, RewardSummary, RewardTermsDraft, Timestamp,
 };
 
+use crate::chain::{self, OpenEscrowTerms};
 use crate::config::Rewards;
 use crate::decide::{
 	self, ExpectedEscrow, ReleaseOutcome, confirmed_release_signature, inspect_funding,
@@ -226,9 +227,14 @@ pub async fn publish_action(
 	opportunity(connection, rewards, &action, creator_id).await
 }
 
-/// Derives the escrow and returns the unsigned instruction payload.
+/// Derives the escrow and returns the unsigned `OpenEscrow` transaction the
+/// creator's wallet signs.
 ///
-/// The pool stays `awaitingFunding`. This plan is not a funding result.
+/// The returned value is a base64 v0 wire transaction with the creator as the
+/// only signer and fee payer, carrying the exact terms stored on the pool. It
+/// is not a funding result: the pool stays `awaitingFunding` until
+/// [`confirm_funding`] reads the escrow from chain state. A missing gateway or
+/// endpoint fails closed and leaves the row untouched, so a retry is safe.
 pub async fn prepare_funding(
 	connection: &impl Connection,
 	rewards: &Rewards,
@@ -250,8 +256,35 @@ pub async fn prepare_funding(
 			ActionAuthoringProblem::RewardTermsLocked,
 		));
 	}
+	if !rewards.chain_ready() {
+		return Err(RewardsError::Unavailable);
+	}
 	let creator = parse_address(creator_wallet)?;
+	let terms = fundable_terms(rewards, &pool, creator)?;
 	let (escrow, _bump) = derived_escrow(rewards, &creator, pool.chain_pool_id)?;
+	let mint = rewards.mint_address();
+	let (Some(vault), Some(creator_token)) = (
+		chain::associated_token_address(escrow, mint),
+		chain::associated_token_address(creator, mint),
+	) else {
+		return Err(RewardsError::Reward(RewardProblem::EscrowMismatch));
+	};
+	let instruction = chain::build_open_escrow_instruction(
+		rewards.program_id(),
+		creator,
+		escrow,
+		vault,
+		creator_token,
+		mint,
+		terms,
+	);
+	let recent = rewards
+		.gateway
+		.recent_blockhash()
+		.await
+		.map_err(|_| RewardsError::Unavailable)?;
+	let unsigned_transaction = chain::build_creator_transaction(creator, recent, &[instruction])
+		.map_err(|_| RewardsError::Unavailable)?;
 	pool.status = name(&RewardPoolStatus::AwaitingFunding);
 	pool.creator_wallet = Some(creator.to_string());
 	pool.escrow_address = Some(escrow.to_string());
@@ -264,14 +297,14 @@ pub async fn prepare_funding(
 		cluster: rewards.cluster,
 		escrow_address: escrow.to_string(),
 		creator_wallet: creator.to_string(),
-		arbiter_address: pool.arbiter_address.clone(),
+		arbiter_address: terms.arbiter.to_string(),
 		mint: pool.mint.clone(),
 		token_symbol: pool.token_symbol.clone(),
 		decimals: pool.decimals,
 		total_atoms: pool.amount_per_payout.saturating_mul(pool.max_payouts),
 		expires_at: pool.expires_at,
 		refund_after: pool.refund_after,
-		unsigned_transaction: hex(&open_escrow_data(&pool, &creator)),
+		unsigned_transaction,
 	})
 }
 
@@ -319,10 +352,16 @@ pub async fn confirm_funding(
 	Ok(pool_view(&pool))
 }
 
-/// Stops new reservations. The returned plan does not move the chain expiry.
+/// Stops new reservations and returns the unsigned `EndEarly` transaction the
+/// creator's wallet signs.
+///
+/// The stored expiry only ever moves earlier, and the refund window keeps the
+/// full refund delay after it, matching what the program does on chain. A
+/// missing gateway or endpoint fails closed and leaves the row untouched, so a
+/// retry rebuilds the plan.
 pub async fn end_early(
 	connection: &impl Connection,
-	_rewards: &Rewards,
+	rewards: &Rewards,
 	creator_id: Uuid,
 	action_id: Uuid,
 ) -> Result<RewardEndPlan, RewardsError> {
@@ -333,16 +372,41 @@ pub async fn end_early(
 	if parse_status(&pool.status) != Some(RewardPoolStatus::Funded) {
 		return Err(RewardsError::Reward(RewardProblem::PoolEnded));
 	}
+	if !rewards.chain_ready() {
+		return Err(RewardsError::Unavailable);
+	}
+	let creator = pool
+		.creator_wallet
+		.as_deref()
+		.and_then(|wallet| wallet.parse().ok())
+		.ok_or(RewardsError::Reward(RewardProblem::EscrowMismatch))?;
+	let escrow = expected_address(&pool)?;
+	let (derived, _bump) = derived_escrow(rewards, &creator, pool.chain_pool_id)?;
+	if derived != escrow {
+		return Err(RewardsError::Reward(RewardProblem::EscrowMismatch));
+	}
+	let instruction = chain::build_end_early_instruction(rewards.program_id(), creator, escrow);
+	let recent = rewards
+		.gateway
+		.recent_blockhash()
+		.await
+		.map_err(|_| RewardsError::Unavailable)?;
+	let unsigned_transaction = chain::build_creator_transaction(creator, recent, &[instruction])
+		.map_err(|_| RewardsError::Unavailable)?;
 	let now = Utc::now();
 	pool.status = name(&RewardPoolStatus::Ended);
-	pool.expires_at = now;
+	if pool.expires_at > now {
+		pool.expires_at = now;
+	}
+	pool.refund_after =
+		pool.expires_at + Duration::seconds(pool.refund_delay_days.saturating_mul(86_400));
 	pool.updated_at = now;
 	pool.save(connection).await?;
 	Ok(RewardEndPlan {
 		pool_id: pool.chain_pool_id,
 		expires_at: pool.expires_at,
 		refund_after: pool.refund_after,
-		unsigned_transaction: hex(&[2]),
+		unsigned_transaction,
 	})
 }
 
@@ -1054,6 +1118,64 @@ fn validate_terms(terms: &RewardTermsDraft, now: Timestamp) -> Result<(), Reward
 	Ok(())
 }
 
+/// The terms a fundable pool publishes, or why the program would reject them.
+///
+/// The server refuses to ask a creator to sign a transaction that cannot
+/// succeed: the pool must pay this gateway's mint on this gateway's cluster,
+/// name its arbiter, and still satisfy every `OpenEscrow` bound.
+fn fundable_terms(
+	rewards: &Rewards,
+	pool: &RewardPoolRow,
+	creator: Address,
+) -> Result<OpenEscrowTerms, RewardsError> {
+	if pool.mint != rewards.mint || parse_cluster(&pool.cluster) != Some(rewards.cluster) {
+		return Err(RewardsError::Reward(RewardProblem::EscrowMismatch));
+	}
+	let arbiter = pool_arbiter(rewards, pool)?;
+	if arbiter == creator {
+		return Err(RewardsError::Reward(RewardProblem::EscrowMismatch));
+	}
+	let amount_per_payout = u64::try_from(pool.amount_per_payout).unwrap_or(0);
+	let max_payouts = u16::try_from(pool.max_payouts).unwrap_or(0);
+	let refund_delay = u32::try_from(pool.refund_delay_days.saturating_mul(86_400)).unwrap_or(0);
+	let max_amount = u64::try_from(decide::MAX_AMOUNT_PER_PAYOUT_ATOMS).unwrap_or(u64::MAX);
+	let expires_at = pool.expires_at.timestamp();
+	let refund_after = pool.refund_after.timestamp();
+	if !(1..=max_amount).contains(&amount_per_payout)
+		|| !(1..=decide::MAX_PAYOUTS).contains(&max_payouts)
+		|| !(decide::MIN_REFUND_DELAY_SECONDS..=decide::MAX_REFUND_DELAY_SECONDS)
+			.contains(&refund_delay)
+		|| expires_at <= Utc::now().timestamp()
+		|| refund_after != expires_at.saturating_add(i64::from(refund_delay))
+	{
+		return Err(RewardsError::Reward(RewardProblem::EscrowMismatch));
+	}
+	Ok(OpenEscrowTerms {
+		pool_id: *pool.chain_pool_id.as_bytes(),
+		arbiter,
+		amount_per_payout,
+		max_payouts,
+		expires_at,
+		refund_delay,
+	})
+}
+
+/// The arbiter the pool row and the gateway agree on. A pool that names
+/// another key is not this gateway's.
+fn pool_arbiter(rewards: &Rewards, pool: &RewardPoolRow) -> Result<Address, RewardsError> {
+	let stored: Address = pool
+		.arbiter_address
+		.parse()
+		.map_err(|_| RewardsError::Reward(RewardProblem::EscrowMismatch))?;
+	if rewards
+		.arbiter_address()
+		.is_some_and(|arbiter| arbiter != stored)
+	{
+		return Err(RewardsError::Reward(RewardProblem::EscrowMismatch));
+	}
+	Ok(stored)
+}
+
 fn expected_from_pool(
 	rewards: &Rewards,
 	pool: &RewardPoolRow,
@@ -1066,10 +1188,7 @@ fn expected_from_pool(
 	Ok(ExpectedEscrow {
 		program: rewards.program_id(),
 		creator,
-		arbiter: rewards
-			.arbiter_address()
-			.or_else(|| pool.arbiter_address.parse().ok())
-			.ok_or(RewardsError::Unavailable)?,
+		arbiter: pool_arbiter(rewards, pool)?,
 		mint: rewards.mint_address(),
 		pool_id: *pool.chain_pool_id.as_bytes(),
 		amount_per_payout: u64::try_from(pool.amount_per_payout).unwrap_or(0),
@@ -1094,26 +1213,6 @@ fn derived_escrow(
 ) -> Result<(Address, u8), RewardsError> {
 	decide::escrow_address(&rewards.program_id(), creator, pool_id.as_bytes())
 		.ok_or(RewardsError::Unavailable)
-}
-
-fn open_escrow_data(pool: &RewardPoolRow, creator: &Address) -> Vec<u8> {
-	let _ = creator;
-	let mut data = Vec::with_capacity(71);
-	data.push(0);
-	data.extend_from_slice(pool.chain_pool_id.as_bytes());
-	if let Ok(arbiter) = pool.arbiter_address.parse::<Address>() {
-		data.extend_from_slice(arbiter.as_bytes());
-	}
-	data.extend_from_slice(
-		&u64::try_from(pool.amount_per_payout)
-			.unwrap_or(0)
-			.to_le_bytes(),
-	);
-	data.extend_from_slice(&u16::try_from(pool.max_payouts).unwrap_or(0).to_le_bytes());
-	data.extend_from_slice(&pool.expires_at.timestamp().to_le_bytes());
-	let delay = u32::try_from(pool.refund_delay_days.saturating_mul(86_400)).unwrap_or(0);
-	data.extend_from_slice(&delay.to_le_bytes());
-	data
 }
 
 fn parse_address(value: &str) -> Result<Address, RewardsError> {
@@ -1192,14 +1291,4 @@ fn parse_cluster(value: &str) -> Option<RewardCluster> {
 
 fn parse_recurrence(value: &str) -> Option<ActionRecurrence> {
 	serde_json::from_value(serde_json::Value::String(value.to_owned())).ok()
-}
-
-fn hex(bytes: &[u8]) -> String {
-	const HEX: &[u8; 16] = b"0123456789abcdef";
-	let mut out = String::with_capacity(bytes.len() * 2);
-	for byte in bytes {
-		out.push(HEX[(byte >> 4) as usize] as char);
-		out.push(HEX[(byte & 0xf) as usize] as char);
-	}
-	out
 }

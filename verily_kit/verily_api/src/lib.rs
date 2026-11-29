@@ -425,6 +425,7 @@ pub struct FundingPlanView {
 	pub max_payouts: i64,
 	pub expires_at_unix: i64,
 	pub refund_delay_seconds: i64,
+	/// Base64 v0 wire transaction the creator's wallet signs and sends.
 	#[serde(default)]
 	pub unsigned_transaction: String,
 }

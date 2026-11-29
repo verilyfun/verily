@@ -144,7 +144,8 @@ pub async fn confirm_reward_funding(
 	.map_err(into_rpc)
 }
 
-/// Stops new reservations and returns the end instruction payload.
+/// Stops new reservations and returns the base64 `EndEarly` transaction the
+/// creator's wallet signs.
 #[rpc::mutation]
 pub async fn end_reward_early(
 	cx: &rpc::MutationCx,

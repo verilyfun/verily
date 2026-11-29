@@ -1,21 +1,26 @@
 //! Funding, index, and review invariants against an in-memory database.
 
 use chrono::{Duration, Utc};
-use solana_kit_associated_token_account::{AssociatedTokenSeeds, TOKEN_PROGRAM};
+use solana_kit_associated_token_account::{
+	AssociatedTokenSeeds, PROGRAM as ASSOCIATED_TOKEN_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM,
+};
 use solana_kit_core::Address;
 use solana_kit_core::crypto::Keypair;
+use solana_kit_core::transaction::{Transaction, Version};
 use uuid::Uuid;
 use verily_rewards::config::DEVNET_USDC_MINT;
 use verily_rewards::decide::{DecodedEscrow, encode_escrow, escrow_address};
 use verily_rewards::gateway::{PlantedGateway, RawAccount};
 use verily_rewards::store::{
-	confirm_funding, create_action, create_wallet_challenge, link_payout_wallet, prepare_funding,
-	publish_action, release_payout, reserve_payout, reward_pool,
+	RewardsError, confirm_funding, create_action, create_wallet_challenge, end_early,
+	link_payout_wallet, prepare_funding, publish_action, release_payout, reserve_payout,
+	reward_pool,
 };
 use verily_rewards::{Gateway, ReleaseCode, ReleaseOutcome, Rewards, RunMode};
 use verily_shared::{
 	ActionDefinitionStatus, ActionRecurrence, ActionRequirementDraft, ActionRequirementKind,
-	CreateActionDefinitionRequest, RewardPayoutStatus, RewardPoolStatus, RewardTermsDraft,
+	CreateActionDefinitionRequest, RewardPayoutStatus, RewardPoolStatus, RewardProblem,
+	RewardTermsDraft,
 };
 
 fn request(key: &str) -> CreateActionDefinitionRequest {
@@ -277,4 +282,220 @@ async fn requirement_ids_survive_a_save_and_an_unfunded_reward_is_the_creators_a
 		theirs.reward.is_none(),
 		"a pool nobody funded is not advertised"
 	);
+}
+
+/// The single instruction a base64 creator transaction carries, with its
+/// account positions resolved to addresses.
+struct CreatorInstruction {
+	program: Address,
+	accounts: Vec<Address>,
+	data: Vec<u8>,
+}
+
+fn decode_creator_transaction(wire: &str) -> (Transaction, CreatorInstruction) {
+	use base64::Engine;
+
+	let bytes = base64::engine::general_purpose::STANDARD
+		.decode(wire)
+		.expect("base64 wire transaction");
+	let tx = Transaction::decode(&bytes).expect("v0 transaction packet");
+	let decoded = {
+		let instruction = tx
+			.message()
+			.instructions()
+			.first()
+			.expect("one instruction");
+		CreatorInstruction {
+			program: tx.message().static_accounts()[usize::from(instruction.program_index())],
+			accounts: instruction
+				.accounts()
+				.iter()
+				.map(|index| tx.message().static_accounts()[usize::from(*index)])
+				.collect(),
+			data: instruction.data().to_vec(),
+		}
+	};
+	(tx, decoded)
+}
+
+#[tokio::test]
+async fn funding_and_ending_carry_the_creator_signer_and_the_program_accounts() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let creator = Uuid::new_v4();
+	let rewards = rewards();
+	let wallet = Address::from_bytes([3; 32]);
+	let created = create_action(&db, &rewards, creator, "Ada", &request("wire"))
+		.await
+		.unwrap();
+
+	let plan = prepare_funding(&db, &rewards, creator, created.id, &wallet.to_string())
+		.await
+		.unwrap();
+	let (tx, instruction) = decode_creator_transaction(&plan.unsigned_transaction);
+	assert_eq!(tx.message().version(), Version::V0);
+	assert_eq!(tx.message().signers(), core::slice::from_ref(&wallet));
+	assert_eq!(tx.signatures().len(), 1);
+	assert!(tx.signatures().iter().all(Option::is_none));
+	assert_eq!(instruction.program, rewards.program_id());
+
+	let escrow: Address = plan.escrow_address.parse().unwrap();
+	let mint = rewards.mint_address();
+	let vault = AssociatedTokenSeeds {
+		owner: escrow,
+		token_program: TOKEN_PROGRAM,
+		mint,
+	}
+	.find()
+	.unwrap()
+	.address();
+	let creator_token = AssociatedTokenSeeds {
+		owner: wallet,
+		token_program: TOKEN_PROGRAM,
+		mint,
+	}
+	.find()
+	.unwrap()
+	.address();
+	assert_eq!(
+		instruction.accounts,
+		vec![
+			wallet,
+			escrow,
+			vault,
+			creator_token,
+			mint,
+			TOKEN_PROGRAM,
+			ASSOCIATED_TOKEN_PROGRAM,
+			SYSTEM_PROGRAM,
+		]
+	);
+	let data = instruction.data;
+	assert_eq!(data.len(), 71);
+	assert_eq!(data[0], verily_rewards::chain::OPEN_ESCROW_DISCRIMINATOR);
+	assert_eq!(&data[1..17], &plan.pool_id.as_bytes()[..]);
+	assert_eq!(
+		&data[17..49],
+		&rewards.arbiter_address().unwrap().as_bytes()[..]
+	);
+	assert_eq!(u64::from_le_bytes(data[49..57].try_into().unwrap()), 1_000);
+	assert_eq!(u16::from_le_bytes(data[57..59].try_into().unwrap()), 2);
+	assert_eq!(
+		i64::from_le_bytes(data[59..67].try_into().unwrap()),
+		plan.expires_at.timestamp()
+	);
+	assert_eq!(
+		u32::from_le_bytes(data[67..71].try_into().unwrap()),
+		259_200
+	);
+
+	// Re-preparing with the same wallet is the same plan, and the pool is
+	// still waiting for chain state.
+	let again = prepare_funding(&db, &rewards, creator, created.id, &wallet.to_string())
+		.await
+		.unwrap();
+	assert_eq!(again.unsigned_transaction, plan.unsigned_transaction);
+	assert_eq!(again.escrow_address, plan.escrow_address);
+	let waiting = reward_pool(&db, creator, created.id).await.unwrap();
+	assert_eq!(waiting.status, RewardPoolStatus::AwaitingFunding);
+	assert!(waiting.funding_signature.is_none());
+
+	plant(&rewards, &waiting, wallet);
+	confirm_funding(&db, &rewards, creator, created.id, "signature")
+		.await
+		.unwrap();
+
+	let ended = end_early(&db, &rewards, creator, created.id).await.unwrap();
+	let (tx, instruction) = decode_creator_transaction(&ended.unsigned_transaction);
+	assert_eq!(tx.message().signers(), core::slice::from_ref(&wallet));
+	assert!(tx.signatures().iter().all(Option::is_none));
+	assert_eq!(instruction.program, rewards.program_id());
+	assert_eq!(instruction.accounts, vec![wallet, escrow]);
+	assert_eq!(
+		instruction.data,
+		vec![verily_rewards::chain::END_EARLY_DISCRIMINATOR]
+	);
+	assert_eq!(ended.refund_after - ended.expires_at, Duration::days(3));
+
+	let pool = reward_pool(&db, creator, created.id).await.unwrap();
+	assert_eq!(pool.status, RewardPoolStatus::Ended);
+	assert_eq!(pool.expires_at.timestamp(), ended.expires_at.timestamp());
+	assert!(end_early(&db, &rewards, creator, created.id).await.is_err());
+	assert_eq!(
+		reward_pool(&db, creator, created.id)
+			.await
+			.unwrap()
+			.expires_at
+			.timestamp(),
+		ended.expires_at.timestamp()
+	);
+}
+
+#[tokio::test]
+async fn an_expired_pool_is_not_offered_a_funding_transaction() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let creator = Uuid::new_v4();
+	let rewards = rewards();
+	let wallet = Address::from_bytes([3; 32]);
+	let created = create_action(&db, &rewards, creator, "Ada", &request("expired"))
+		.await
+		.unwrap();
+	let now = Utc::now();
+	let mut pool = verily_rewards::schema::RewardPoolRow::query()
+		.one(&db)
+		.await
+		.unwrap();
+	pool.expires_at = now;
+	pool.refund_after = now + Duration::days(3);
+	pool.save(&db).await.unwrap();
+
+	let error = prepare_funding(&db, &rewards, creator, created.id, &wallet.to_string())
+		.await
+		.unwrap_err();
+	assert!(matches!(
+		error,
+		RewardsError::Reward(RewardProblem::EscrowMismatch)
+	));
+	let draft = reward_pool(&db, creator, created.id).await.unwrap();
+	assert_eq!(draft.status, RewardPoolStatus::Draft);
+	assert!(draft.escrow_address.is_none());
+}
+
+#[tokio::test]
+async fn a_gateway_with_no_chain_leaves_the_pool_untouched() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let creator = Uuid::new_v4();
+	let live = rewards();
+	let wallet = Address::from_bytes([3; 32]);
+	let created = create_action(&db, &live, creator, "Ada", &request("no-chain"))
+		.await
+		.unwrap();
+	let closed = Rewards::closed().unwrap();
+
+	let error = prepare_funding(&db, &closed, creator, created.id, &wallet.to_string())
+		.await
+		.unwrap_err();
+	assert!(matches!(error, RewardsError::Unavailable));
+	let draft = reward_pool(&db, creator, created.id).await.unwrap();
+	assert_eq!(draft.status, RewardPoolStatus::Draft);
+	assert!(draft.creator_wallet.is_none());
+	assert!(draft.escrow_address.is_none());
+
+	// Fund the pool through the working gateway, then refuse to end it on a
+	// server that has no chain to build the creator's transaction against.
+	let plan = prepare_funding(&db, &live, creator, created.id, &wallet.to_string())
+		.await
+		.unwrap();
+	let waiting = reward_pool(&db, creator, created.id).await.unwrap();
+	plant(&live, &waiting, wallet);
+	confirm_funding(&db, &live, creator, created.id, "signature")
+		.await
+		.unwrap();
+	assert!(matches!(
+		end_early(&db, &closed, creator, created.id).await,
+		Err(RewardsError::Unavailable)
+	));
+	let funded = reward_pool(&db, creator, created.id).await.unwrap();
+	assert_eq!(funded.status, RewardPoolStatus::Funded);
+	assert_eq!(funded.expires_at.timestamp(), plan.expires_at.timestamp());
+	assert!(funded.funding_signature.is_some());
 }

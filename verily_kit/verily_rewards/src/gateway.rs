@@ -11,9 +11,10 @@ use std::sync::Mutex;
 use solana_kit_client::Client;
 use solana_kit_client::methods::{AccountInfo, Commitment, ReadConfig};
 use solana_kit_core::Address;
+use solana_kit_core::Hash;
 use solana_kit_native::{HttpConfig, NativeHttp};
 
-use crate::chain::{self, ChainFailure};
+use crate::chain::{self, ChainFailure, RecentBlockhash};
 use crate::decide::ExpectedEscrow;
 
 /// One account body returned by a gateway.
@@ -60,6 +61,23 @@ impl Gateway {
 			Self::Disabled => Err(ChainFailure::Unavailable),
 			Self::Solana(gateway) => gateway.account(address, commitment).await,
 			Self::Planted(planted) => Ok(planted.account(address)),
+		}
+	}
+
+	/// The blockhash a creator transaction is built against.
+	///
+	/// A disabled gateway and an unavailable endpoint fail closed. A planted
+	/// chain has no cluster, so its plan carries an all-zero blockhash and is
+	/// structurally valid but unsendable — the test double never funds
+	/// anything.
+	pub async fn recent_blockhash(&self) -> Result<RecentBlockhash, ChainFailure> {
+		match self {
+			Self::Disabled => Err(ChainFailure::Unavailable),
+			Self::Solana(gateway) => chain::fetch_recent_blockhash(&gateway.client).await,
+			Self::Planted(_) => Ok(RecentBlockhash {
+				blockhash: Hash::from_bytes([0; 32]),
+				last_valid_block_height: u64::MAX,
+			}),
 		}
 	}
 }
@@ -206,4 +224,27 @@ pub async fn read_escrow_parts(
 	};
 	let _ = expected;
 	Ok((account, vault))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn a_disabled_gateway_has_no_blockhash() {
+		assert_eq!(
+			Gateway::Disabled.recent_blockhash().await,
+			Err(ChainFailure::Unavailable)
+		);
+	}
+
+	#[tokio::test]
+	async fn a_planted_gateway_has_a_fixed_unsendable_blockhash() {
+		let recent = Gateway::Planted(PlantedGateway::new())
+			.recent_blockhash()
+			.await
+			.unwrap();
+		assert_eq!(recent.blockhash, Hash::from_bytes([0; 32]));
+		assert_eq!(recent.last_valid_block_height, u64::MAX);
+	}
 }

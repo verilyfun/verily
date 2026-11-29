@@ -31,7 +31,7 @@ pub const MIN_REFUND_DELAY_DAYS: i64 = 3;
 /// Longest refund delay, in days.
 pub const MAX_REFUND_DELAY_DAYS: i64 = 30;
 pub(crate) const MIN_REFUND_DELAY_SECONDS: u32 = 3 * 24 * 60 * 60;
-const MAX_REFUND_DELAY_SECONDS: u32 = 30 * 24 * 60 * 60;
+pub(crate) const MAX_REFUND_DELAY_SECONDS: u32 = 30 * 24 * 60 * 60;
 const RELEASED_BITMAP_LEN: usize = 256;
 
 const CREATOR: usize = 2;
