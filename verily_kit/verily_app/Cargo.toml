@@ -26,6 +26,11 @@ leptoskit_plugin_permissions = { workspace = true, optional = true }
 leptoskit_plugin_recorder = { workspace = true, optional = true }
 leptoskit_router = { workspace = true }
 leptoskit_skribble = { workspace = true }
+# Tracker math and overlay geometry only. Native hosts (`android/`, `ios/`)
+# register the MediaPipe plugin, but no screen calls it from the guest: the
+# guest client at this revision imports a `leptoskit_bridge::guest::Plugin`
+# that does not exist, so enabling `mediapipe/leptoskit-guest` breaks the
+# Wasm guest build.
 mediapipe = { workspace = true, features = ["serde"] }
 # Signals that outlive a screen rebuild (see `state.rs`).
 reactive_graph = "0.3.0-rc0"
@@ -72,7 +77,6 @@ native = [
   "leptoskit_plugin_location/guest",
   "leptoskit_plugin_permissions/guest",
   "leptoskit_plugin_recorder/guest",
-  "mediapipe/leptoskit-guest",
   "verily_attest/guest",
   "verily_capture/guest",
 ]

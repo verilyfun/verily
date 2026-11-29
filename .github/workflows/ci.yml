@@ -70,6 +70,35 @@ jobs:
             -p verily_app \
             --locked
 
+  # The phone hosts load a Wasm guest built from `verily_app`, and nothing else
+  # here compiles it. A dependency that only breaks on wasm32 reaches `main`
+  # otherwise.
+  kit-guest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # `verily_kit/rust-toolchain.toml` picks the compiler for every cargo
+      # command under `verily_kit/`, and it lists wasm32-unknown-unknown. Install
+      # that toolchain and target rather than trusting rustup's deprecated
+      # auto-install, which silently omits the target.
+      - name: Install the pinned toolchain and the Wasm target
+        working-directory: verily_kit
+        shell: bash
+        run: |
+          toolchain="$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          if [ -z "$toolchain" ]; then
+            echo "::error::verily_kit/rust-toolchain.toml has no channel line"
+            exit 1
+          fi
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup target add --toolchain "$toolchain" wasm32-unknown-unknown
+
+      - name: Build the Android guest
+        working-directory: verily_kit
+        run: cargo build -p verily_app --no-default-features --features android --target wasm32-unknown-unknown --locked
+
   escrow:
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -379,19 +379,15 @@ mod native_capture {
 		let capture =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
 		match window.kind {
-			ProofKind::Video => {
-				// Bind MediaPipe guest bridge if registered for live movement overlays.
-				let _mp = mediapipe::bridge::guest::GuestMediaPipe::new().ok();
-				capture
-					.start_video(verily_capture::StartVideoRequest {
-						facing: verily_capture::CameraFacing::Back,
-						max_duration_seconds: 60,
-						camera_session_id: 1,
-						record_audio: true,
-					})
-					.await
-					.map_err(|_| HostFault::Rejected)
-			}
+			ProofKind::Video => capture
+				.start_video(verily_capture::StartVideoRequest {
+					facing: verily_capture::CameraFacing::Back,
+					max_duration_seconds: 60,
+					camera_session_id: 1,
+					record_audio: true,
+				})
+				.await
+				.map_err(|_| HostFault::Rejected),
 			ProofKind::Audio => capture
 				.start_audio(60)
 				.await
