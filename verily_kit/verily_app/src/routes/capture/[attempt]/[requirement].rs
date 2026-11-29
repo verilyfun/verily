@@ -145,6 +145,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							digest_hex: stored,
 							platform: bundle.platform.to_owned(),
 							payload_b64: bundle.payload_b64,
+							manifest_b64: bundle.manifest_b64,
+							signature_b64: bundle.signature_b64,
 							key_id_b64: bundle.key_id_b64,
 							integrity_token: bundle.integrity_token,
 						}),

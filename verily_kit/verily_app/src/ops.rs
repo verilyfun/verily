@@ -317,6 +317,11 @@ pub async fn submit_attestation(
 }
 
 /// Verifies Android Key Attestation / Play Integrity or iOS App Attest assertion.
+///
+/// On Android `manifest_b64` and `signature_b64` carry the canonical capture
+/// manifest and the window key's IEEE P1363 signature over it. iOS sends its
+/// assertion in `payload_b64` and leaves both unset.
+#[allow(clippy::too_many_arguments)]
 #[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
 pub async fn submit_device_attestation(
 	cx: &leptoskit::rpc::MutationCx,
@@ -324,6 +329,8 @@ pub async fn submit_device_attestation(
 	digest_hex: String,
 	platform: String,
 	payload_b64: String,
+	manifest_b64: Option<String>,
+	signature_b64: Option<String>,
 	key_id_b64: Option<String>,
 	integrity_token: Option<String>,
 ) -> leptoskit::rpc::Result<AttestationReceipt> {
@@ -333,6 +340,8 @@ pub async fn submit_device_attestation(
 		digest_hex,
 		platform,
 		payload_b64,
+		manifest_b64,
+		signature_b64,
 		key_id_b64,
 		integrity_token,
 	)

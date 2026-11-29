@@ -40,7 +40,10 @@ use verily_shared::ActionVerificationPolicy;
 use verily_shared::EvidenceDecisionStatus;
 use verily_shared::RewardPoolStatus;
 use verily_verification::asn1::hex_lower;
+use verily_verification::capture::KeyStorage;
 use verily_verification::capture::SignatureMode;
+use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
+use verily_verification::key_attestation::KeySecurityLevel;
 use verily_verification::motion;
 use verily_verification::ops::OpError;
 use verily_verification::spoken::SpokenChallenge;
@@ -961,14 +964,25 @@ async fn previous_location_observation(
 /// Cryptographically verifies Android Key Attestation + Play Integrity OR
 /// registered Apple App Attest assertions bound to an already-pinned evidence digest.
 ///
-/// Key storage level and hardware provenance are derived solely from verified
-/// certificate chains or registered App Attest keys — never from client claims.
+/// On Android the submitted manifest must equal the one the server rebuilds
+/// from this attempt, this requirement, the open window's challenge, and the
+/// digest of the evidence it stored, and the capture signature must verify
+/// over it with the leaf key the attestation chain vouched for. Provenance is
+/// raised only after that. Key storage level and hardware provenance are
+/// derived solely from verified certificate chains or registered App Attest
+/// keys — never from client claims.
+#[allow(
+	clippy::too_many_arguments,
+	reason = "flat RPC arguments match the app's submit_device_attestation contract"
+)]
 pub async fn submit_device_attestation(
 	cx: &rpc::MutationCx,
 	attempt_id: String,
 	digest_hex: String,
 	platform: String,
 	payload_b64: String,
+	manifest_b64: Option<String>,
+	signature_b64: Option<String>,
 	key_id_b64: Option<String>,
 	integrity_token: Option<String>,
 ) -> rpc::Result<AttestationReceipt> {
@@ -1002,30 +1016,20 @@ pub async fn submit_device_attestation(
 			else {
 				return Ok(AttestationReceipt { bound: false });
 			};
-			// Payload is JSON array of base64 DER certificates.
-			let Ok(raw_json) = STANDARD.decode(payload_b64.trim().as_bytes()) else {
+			let attempt_text = attempt.id.to_string();
+			let capture = AndroidCaptureInput {
+				verifier: verifier.as_ref(),
+				attempt_id: &attempt_text,
+				requirement_id: &window.requirement_id,
+				challenge: &window.challenge,
+				digest: &digest,
+				payload_b64: &payload_b64,
+				manifest_b64: manifest_b64.as_deref(),
+				signature_b64: signature_b64.as_deref(),
+			};
+			let Some(signed) = verified_android_capture(&capture, now) else {
 				return Ok(AttestationReceipt { bound: false });
 			};
-			let Ok(cert_b64s) = serde_json::from_slice::<Vec<String>>(&raw_json) else {
-				return Ok(AttestationReceipt { bound: false });
-			};
-			let mut certs = Vec::with_capacity(cert_b64s.len());
-			for b64 in &cert_b64s {
-				let Ok(der) = STANDARD.decode(b64.trim().as_bytes()) else {
-					return Ok(AttestationReceipt { bound: false });
-				};
-				certs.push(der);
-			}
-			let refs: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
-			let mut challenge_hasher = Sha256::new();
-			challenge_hasher.update(window.challenge.as_bytes());
-			challenge_hasher.update(attempt.id.to_string().as_bytes());
-			let expected_challenge = challenge_hasher.finalize();
-
-			let verdict = verifier.verify(&refs, &expected_challenge, now);
-			if !verdict.trusted {
-				return Ok(AttestationReceipt { bound: false });
-			}
 			let mut provenance = "hardware_attested".to_owned();
 			if let (Some(pi), Some(token)) = (&backend.play_integrity, integrity_token.as_deref()) {
 				let pi_verdict = pi.verify(token, &digest, now, false).await;
@@ -1034,8 +1038,11 @@ pub async fn submit_device_attestation(
 				}
 			}
 			evidence.provenance_level = provenance;
-			evidence.capture_key_id = verdict.device_key_id;
-			evidence.capture_key_storage = verdict.security_level.map(|lvl| format!("{lvl:?}"));
+			evidence.capture_manifest = Some(signed.manifest_b64);
+			evidence.capture_signature = Some(signed.signature_b64);
+			evidence.capture_public_key = Some(signed.public_key_b64);
+			evidence.capture_key_id = signed.key_id;
+			evidence.capture_key_storage = signed.key_storage;
 			evidence.save(cx.tx()).await.map_err(db)?;
 			Ok(AttestationReceipt { bound: true })
 		}
@@ -1062,6 +1069,92 @@ pub async fn submit_device_attestation(
 		}
 		_ => Ok(AttestationReceipt { bound: false }),
 	}
+}
+
+/// The label `docs/verification.md` gives a key's storage.
+const fn storage_name(storage: KeyStorage) -> &'static str {
+	match storage {
+		KeyStorage::StrongBox => "strongBox",
+		KeyStorage::TrustedEnvironment => "trustedEnvironment",
+	}
+}
+
+/// Everything the server checks an Android capture signature against.
+struct AndroidCaptureInput<'a> {
+	verifier: &'a AndroidKeyAttestationVerifier,
+	attempt_id: &'a str,
+	requirement_id: &'a str,
+	challenge: &'a str,
+	digest: &'a str,
+	payload_b64: &'a str,
+	manifest_b64: Option<&'a str>,
+	signature_b64: Option<&'a str>,
+}
+
+/// The provenance material a verified Android capture may persist.
+struct VerifiedAndroid {
+	manifest_b64: String,
+	signature_b64: String,
+	public_key_b64: String,
+	key_id: Option<String>,
+	key_storage: Option<String>,
+}
+
+/// Verifies the chain and the signature over the manifest the server rebuilt.
+///
+/// The chain must be one Google's roots vouch for, created for
+/// `SHA-256(captureChallenge ‖ attemptId)`. The manifest the phone sent must
+/// equal the server's own bytes for this attempt, requirement, window, and
+/// stored digest, and the IEEE P1363 signature must verify with the leaf key.
+/// Anything short of that is `None`, so nothing raises provenance.
+fn verified_android_capture(
+	input: &AndroidCaptureInput<'_>,
+	now: DateTime<Utc>,
+) -> Option<VerifiedAndroid> {
+	// Payload is JSON array of base64 DER certificates.
+	let raw_json = STANDARD.decode(input.payload_b64.trim().as_bytes()).ok()?;
+	let cert_b64s = serde_json::from_slice::<Vec<String>>(&raw_json).ok()?;
+	let mut certs = Vec::with_capacity(cert_b64s.len());
+	for b64 in &cert_b64s {
+		certs.push(STANDARD.decode(b64.trim().as_bytes()).ok()?);
+	}
+	let refs: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
+	let mut challenge_hasher = Sha256::new();
+	challenge_hasher.update(input.challenge.as_bytes());
+	challenge_hasher.update(input.attempt_id.as_bytes());
+	let expected_challenge = challenge_hasher.finalize();
+
+	let verdict = input.verifier.verify(&refs, &expected_challenge, now);
+	if !verdict.trusted {
+		return None;
+	}
+	let public_key = verdict.public_key.as_deref()?;
+	let submitted_manifest = STANDARD
+		.decode(input.manifest_b64?.trim().as_bytes())
+		.ok()?;
+	let signature = STANDARD
+		.decode(input.signature_b64?.trim().as_bytes())
+		.ok()?;
+	let bound = verily_verification::capture::verify_capture_manifest(
+		input.attempt_id,
+		input.requirement_id,
+		input.challenge,
+		input.digest,
+		&submitted_manifest,
+		&signature,
+		public_key,
+	)
+	.ok()?;
+	Some(VerifiedAndroid {
+		manifest_b64: STANDARD.encode(bound.manifest()),
+		signature_b64: STANDARD.encode(bound.signature_p1363()),
+		public_key_b64: STANDARD.encode(bound.public_key_sec1()),
+		key_id: verdict.device_key_id,
+		key_storage: verdict
+			.security_level
+			.and_then(KeySecurityLevel::as_key_storage)
+			.map(|storage| storage_name(storage).to_owned()),
+	})
 }
 
 fn motion_rule_from_requirement(req: &ActionRequirementView) -> Option<motion::MotionRule> {

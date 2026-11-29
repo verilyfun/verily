@@ -175,12 +175,21 @@ sequenceDiagram
    with the window's key, then sends the token, the manifest, the IEEE P1363
    signature, and the key's certificate chain (`captureCertificateChain`, DER,
    leaf first).
+
+   The LeptosKit port binds the manifest's `evidenceBindingHash` to the
+   SHA-256 the server stored for the uploaded file. That digest is the one
+   fact the server can rebuild from evidence it accepted; capture time and
+   duration do not travel with the upload, so the media binding hash above is
+   not signed until they do.
 4. **Verify.** The server loads the unused window, refuses proof captured
    before `T0` (two minutes of clock tolerance; `capture_predates_challenge`),
-   and recomputes the binding and request hash from the evidence it accepted.
-   It then checks Play Integrity, the manifest, the attestation chain, and the
-   signature with the attested key. The window is consumed once and records
-   the request hash, binding, provider, and verdict.
+   and rebuilds the request hash and manifest from the evidence it accepted.
+   The submitted manifest must equal the rebuilt bytes, and the signature must
+   verify with the leaf key the attestation chain vouched for; anything else
+   leaves the proof at `basic`. It then checks Play Integrity, the manifest,
+   the attestation chain, and the signature with the attested key. The window
+   is consumed once and records the request hash, binding, provider, and
+   verdict.
 
 The phone never says where its key lives: the key, its id, and its storage
 level come only from the attestation chain, or on an iPhone from the App

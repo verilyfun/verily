@@ -63,10 +63,17 @@ pub struct CapturedLocationFix {
 }
 
 /// Signed attestation bundle produced by `verily-attest` after capture.
+///
+/// On Android `payload_b64` is the certificate chain (base64 JSON array) and
+/// `manifest_b64`/`signature_b64` are the canonical capture manifest and the
+/// window key's IEEE P1363 signature over it. iOS keeps its assertion in
+/// `payload_b64`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceAttestationPayload {
 	pub platform: &'static str,
 	pub payload_b64: String,
+	pub manifest_b64: Option<String>,
+	pub signature_b64: Option<String>,
 	pub key_id_b64: Option<String>,
 	pub integrity_token: Option<String>,
 }
@@ -183,8 +190,10 @@ pub async fn discard_captured_file(capture_file_id: &str) {
 
 /// Signs and attests `digest_hex` using `verily-attest` on native targets.
 ///
-/// On iOS, automatically registers the account's Secure Enclave App Attest key
-/// with the backend on first use before generating the assertion.
+/// The signed bytes are the canonical capture manifest for this window, not
+/// the digest text. On iOS, automatically registers the account's Secure
+/// Enclave App Attest key with the backend on first use before generating the
+/// assertion.
 pub async fn attest_captured_digest(
 	window: &CaptureWindow,
 	digest_hex: &str,
@@ -469,10 +478,27 @@ mod native_capture {
 			verily_attest::guest::VerilyAttest::new().map_err(|_| HostFault::PluginMissing)?;
 		if cfg!(feature = "android") {
 			let capture_id = format!("{}:{}", window.attempt_id, window.requirement_id);
+			// The signed bytes are the server-owned canonical manifest. It
+			// commits this key to one attempt, one requirement, this window's
+			// challenge, and the digest the server stored for the file.
+			let request_hash = verily_shared::capture_integrity_request_hash(
+				&window.attempt_id,
+				&window.requirement_id,
+				&window.challenge,
+				digest_hex,
+			)
+			.map_err(|_| HostFault::Rejected)?;
+			let manifest = verily_shared::capture_provenance_manifest(
+				&window.attempt_id,
+				&window.requirement_id,
+				&request_hash,
+				digest_hex,
+			)
+			.map_err(|_| HostFault::Rejected)?;
 			let proof = attest
 				.sign_capture_manifest(&verily_attest::SignCaptureManifest {
 					capture_id,
-					manifest: digest_hex.as_bytes().to_vec(),
+					manifest: manifest.clone(),
 				})
 				.await
 				.map_err(|_| HostFault::Rejected)?;
@@ -499,6 +525,8 @@ mod native_capture {
 			return Ok(DeviceAttestationPayload {
 				platform: "android",
 				payload_b64: STANDARD.encode(chain_json),
+				manifest_b64: Some(STANDARD.encode(&manifest)),
+				signature_b64: Some(STANDARD.encode(&proof.signature_p1363)),
 				key_id_b64: None,
 				integrity_token,
 			});
@@ -516,6 +544,8 @@ mod native_capture {
 			return Ok(DeviceAttestationPayload {
 				platform: "ios",
 				payload_b64: STANDARD.encode(assertion),
+				manifest_b64: None,
+				signature_b64: None,
 				key_id_b64: Some(key_id),
 				integrity_token: None,
 			});
