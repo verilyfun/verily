@@ -4,10 +4,10 @@ Video, photo, and audio proof is stored privately, read once end to end to be
 hashed and identified, pinned to an immutable version, and deleted after a
 short retention window. Two storage modes share one flow:
 
-| Mode    | Where bytes live                                              | Allowed in                                             |
-| ------- | ------------------------------------------------------------- | ------------------------------------------------------ |
-| `local` | Local filesystem storage (`LocalEvidenceStorage`)             | `development`, `test` only                             |
-| `b2`    | A private, versioned Backblaze B2 bucket (S3v4 API)           | Every run mode; the only one in staging and production |
+| Mode    | Where bytes live                                    | Allowed in                                             |
+| ------- | --------------------------------------------------- | ------------------------------------------------------ |
+| `local` | Local filesystem storage (`LocalEvidenceStorage`)   | `development`, `test` only                             |
+| `b2`    | A private, versioned Backblaze B2 bucket (S3v4 API) | Every run mode; the only one in staging and production |
 
 `VERILY_EVIDENCE_STORAGE_MODE` may be `b2` or `local`. When it is unset,
 development and test use B2 if the `VERILY_B2_*` values are present and local
