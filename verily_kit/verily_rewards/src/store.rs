@@ -1,14 +1,19 @@
 //! Action, funding, and payout writes.
 //!
-//! Payout indexes are assigned in the same transaction that updates the pool
-//! row. The same attempt returns the row it already has.
+//! Payout indexes are assigned under the reward pool row lock, in the same
+//! transaction that accepts the attempt. The same attempt returns the row it
+//! already has.
 
 use std::str::FromStr;
 
 use chrono::{DateTime, Duration, Utc};
 use leptoskit_db::Connection;
 use leptoskit_db::DbError;
+use leptoskit_db::Dialect;
 use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Table;
+use leptoskit_db::Value;
 use serde::{Deserialize, Serialize};
 use solana_kit_client::methods::Commitment;
 use solana_kit_core::crypto::verify;
@@ -59,6 +64,9 @@ pub enum RewardsError {
 	Reward(RewardProblem),
 	/// A stale revision or a taken key.
 	Conflict(&'static str),
+	/// Another transaction was in the way. Running the whole operation again
+	/// can succeed.
+	Contended,
 	/// Rewards are not configured, or the chain is not ready.
 	Unavailable,
 	/// The database rejected the write. The details stay off the wire.
@@ -67,6 +75,11 @@ pub enum RewardsError {
 
 impl From<DbError> for RewardsError {
 	fn from(error: DbError) -> Self {
+		// A lock or a serializable transaction another operation holds is not a
+		// failure: the caller runs the whole operation again.
+		if error.is_contended() {
+			return Self::Contended;
+		}
 		match error {
 			DbError::NotFound { .. } => Self::NotFound,
 			DbError::Conflict { .. } => Self::Conflict("conflict"),
@@ -410,7 +423,15 @@ pub async fn end_early(
 	})
 }
 
-/// Assigns the next payout index, or returns the index this attempt already has.
+/// Assigns the next payout index, or returns the index this attempt already
+/// has.
+///
+/// The pool row is locked before anything is read, in the caller's transaction
+/// or in one opened here, so two completions in one pool can never take the
+/// same index, the per-account cap is counted under the same lock, and a
+/// retried attempt waits for the first reservation and then returns the index
+/// it already has. A refused or failed reservation stores neither an index nor
+/// a payout.
 pub async fn reserve_payout(
 	connection: &impl Connection,
 	rewards: &Rewards,
@@ -418,19 +439,45 @@ pub async fn reserve_payout(
 	attempt_id: Uuid,
 	account_id: Uuid,
 ) -> Result<ReservedPayout, RewardsError> {
-	if let Some(existing) = RewardPayoutRow::query()
-		.filter(|row| row.attempt_id.eq(attempt_id))
-		.first(connection)
-		.await?
-	{
-		let pool = RewardPoolRow::get(connection, existing.pool_id).await?;
-		return Ok(reserved(&existing, pool.chain_pool_id));
+	let Some(transaction) = connection.begin_unless_in_transaction().await? else {
+		return reserve_locked(connection, rewards, chain_pool_id, attempt_id, account_id).await;
+	};
+	match reserve_locked(&transaction, rewards, chain_pool_id, attempt_id, account_id).await {
+		Ok(reserved) => {
+			transaction.commit().await?;
+			Ok(reserved)
+		}
+		Err(error) => {
+			transaction.rollback().await?;
+			Err(error)
+		}
 	}
+}
+
+/// [`reserve_payout`]'s work, run while the pool row is locked for the rest of
+/// `connection`'s transaction.
+async fn reserve_locked(
+	connection: &impl Connection,
+	rewards: &Rewards,
+	chain_pool_id: Uuid,
+	attempt_id: Uuid,
+	account_id: Uuid,
+) -> Result<ReservedPayout, RewardsError> {
+	lock_pool(connection, chain_pool_id).await?;
 	let mut pool = RewardPoolRow::query()
 		.filter(|row| row.chain_pool_id.eq(chain_pool_id))
 		.first(connection)
 		.await?
 		.ok_or(RewardsError::Reward(RewardProblem::PoolNotFound))?;
+	// Read after the lock: a reservation that waited for a concurrent one sees
+	// the row it stored, and a retry of the same attempt returns that index.
+	if let Some(existing) = RewardPayoutRow::query()
+		.filter(|row| row.attempt_id.eq(attempt_id))
+		.first(connection)
+		.await?
+	{
+		return Ok(reserved(&existing, pool.chain_pool_id));
+	}
 	if parse_status(&pool.status) != Some(RewardPoolStatus::Funded) {
 		return Err(RewardsError::Reward(RewardProblem::PoolEnded));
 	}
@@ -486,6 +533,28 @@ pub async fn reserve_payout(
 	.insert(connection)
 	.await?;
 	Ok(reserved(&payout, pool.chain_pool_id))
+}
+
+/// Locks the pool row for the rest of `connection`'s transaction.
+///
+/// Postgres locks the row itself. SQLite takes the database's write lock when
+/// a transaction begins and has no `FOR UPDATE`, so selecting the row is
+/// enough there.
+async fn lock_pool(connection: &impl Connection, chain_pool_id: Uuid) -> Result<(), DbError> {
+	let (placeholder, lock) = match connection.dialect() {
+		Dialect::Postgres => ("$1", " FOR UPDATE"),
+		Dialect::Sqlite => ("?1", ""),
+	};
+	connection
+		.fetch(Statement {
+			sql: format!(
+				"SELECT \"id\" FROM \"{}\" WHERE \"chain_pool_id\" = {placeholder}{lock}",
+				RewardPoolRow::NAME
+			),
+			args: vec![Value::Uuid(chain_pool_id)],
+		})
+		.await?;
+	Ok(())
 }
 
 /// Records that a different person accepted a held payout. This does not release it.

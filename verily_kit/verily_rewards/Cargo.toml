@@ -27,4 +27,5 @@ uuid = { version = "1", features = ["serde", "v4"] }
 verily_shared = { path = "../verily_shared" }
 
 [dev-dependencies]
+leptoskit_db = { workspace = true, features = ["postgres"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

@@ -145,7 +145,9 @@ sequenceDiagram
   pool row before the action can publish.
 - **Payout indexes are assigned in the database** in the same transaction that
   completes the attempt, under the pool row lock, so two completions can never
-  take the same index and no account exceeds `maxWinsPerAccount`.
+  take the same index, no account exceeds `maxWinsPerAccount`, and a retried
+  completion waits for the first reservation and then returns the index it
+  stored.
 - **Release is a durable, idempotent job.** A retry of the same index either
   succeeds or fails with `PayoutAlreadyReleased`, which the job resolves by
   reading the bitmap. It never pays twice. Once the escrow is closed, the job

@@ -303,6 +303,7 @@ pub fn into_rpc(error: RewardsError) -> rpc::Error {
 			}
 		}
 		RewardsError::Conflict(code) => rpc::Error::conflict(code),
+		RewardsError::Contended => rpc::Error::Contended,
 		RewardsError::Unavailable => rpc::Error::retry("rewardsUnavailable"),
 		RewardsError::Store => rpc::Error::server("something went wrong"),
 	}
@@ -313,4 +314,16 @@ fn enum_name<T: serde::Serialize>(value: &T) -> String {
 		.ok()
 		.and_then(|value| value.as_str().map(str::to_owned))
 		.unwrap_or_else(|| "invalidRequest".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_contended_reservation_is_the_only_rewards_failure_the_caller_retries() {
+		assert!(into_rpc(RewardsError::Contended).is_contended());
+		assert!(!into_rpc(RewardsError::Store).is_contended());
+		assert!(!into_rpc(RewardsError::Conflict("poolEmpty")).is_contended());
+	}
 }
