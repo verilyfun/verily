@@ -16,6 +16,7 @@ use p256::ecdsa::Signature;
 use p256::ecdsa::VerifyingKey;
 use p256::ecdsa::signature::Verifier;
 
+use crate::asn1::constant_time_eq;
 use crate::binding;
 use verily_shared::EvidenceProvenanceLevel;
 
@@ -188,6 +189,80 @@ pub fn verify_p256(
 	let signature = Signature::from_slice(signature_p1363).map_err(|_| CaptureError::Refused)?;
 	key.verify(message, &signature)
 		.map_err(|_| CaptureError::Refused)
+}
+
+/// A device signature the server checked against the manifest it rebuilt.
+///
+/// Only [`verify_capture_manifest`] constructs one, and its fields read back
+/// exactly what verified, so a caller cannot hand itself a pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundCapture {
+	manifest: Vec<u8>,
+	signature_p1363: Vec<u8>,
+	public_key_sec1: Vec<u8>,
+}
+
+impl BoundCapture {
+	/// The canonical manifest bytes (`verily-capture-manifest-v1`) that verified.
+	#[must_use]
+	pub fn manifest(&self) -> &[u8] {
+		&self.manifest
+	}
+
+	/// IEEE P1363 `r ‖ s` signature over [`Self::manifest`].
+	#[must_use]
+	pub fn signature_p1363(&self) -> &[u8] {
+		&self.signature_p1363
+	}
+
+	/// `0x04 ‖ X ‖ Y` point from the attested leaf certificate.
+	#[must_use]
+	pub fn public_key_sec1(&self) -> &[u8] {
+		&self.public_key_sec1
+	}
+}
+
+/// Rebuilds the manifest from facts the server owns and verifies the device
+/// signature over it with the key the attestation chain vouched for.
+///
+/// `evidence_binding_hash` is the SHA-256 of the exact evidence bytes the
+/// server accepted, never one the phone reports for other bytes. The submitted
+/// manifest must equal the rebuilt one byte for byte, so a signature for one
+/// attempt, requirement, or file cannot vouch for another. `public_key_sec1`
+/// comes from [`ParsedAndroidKey`] or a trusted attestation verdict, never
+/// from the request.
+pub fn verify_capture_manifest(
+	attempt_id: &str,
+	requirement_id: &str,
+	capture_challenge: &str,
+	evidence_binding_hash: &str,
+	submitted_manifest: &[u8],
+	signature_p1363: &[u8],
+	public_key_sec1: &[u8],
+) -> Result<BoundCapture, CaptureError> {
+	let request_hash = verily_shared::capture_integrity_request_hash(
+		attempt_id,
+		requirement_id,
+		capture_challenge,
+		evidence_binding_hash,
+	)
+	.map_err(|_| CaptureError::Refused)?;
+	let manifest = verily_shared::capture_provenance_manifest(
+		attempt_id,
+		requirement_id,
+		&request_hash,
+		evidence_binding_hash,
+	)
+	.map_err(|_| CaptureError::Refused)?;
+	if !constant_time_eq(submitted_manifest, &manifest) {
+		return Err(CaptureError::Refused);
+	}
+	verify_p256(&manifest, signature_p1363, public_key_sec1)?;
+	Ok(BoundCapture {
+		manifest,
+		signature_p1363: signature_p1363.to_vec(),
+		public_key_sec1: public_key_sec1.to_vec(),
+	})
 }
 
 /// App Attest judgement. A passing assertion is `SecureEnclaveAttested` and
@@ -430,6 +505,195 @@ mod tests {
 				SignatureMode::Optional,
 			),
 			Err(CaptureError::Refused)
+		);
+	}
+
+	const CHALLENGE: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+	const ATTEMPT: &str = "11111111-1111-4111-8111-111111111111";
+	const REQUIREMENT: &str = "22222222-2222-4222-8222-222222222222";
+	const DIGEST: &str = "1a656a301805a7df373828a001d069b7da8442a1428e756de4f8226a821f81ae";
+
+	fn app_keypair() -> (SigningKey, Vec<u8>) {
+		let mut scalar = [0_u8; 32];
+		scalar[31] = 9;
+		let signing = SigningKey::from_slice(&scalar).unwrap();
+		let public = signing
+			.verifying_key()
+			.to_encoded_point(false)
+			.as_bytes()
+			.to_vec();
+		(signing, public)
+	}
+
+	fn app_manifest(digest: &str) -> Vec<u8> {
+		let request =
+			verily_shared::capture_integrity_request_hash(ATTEMPT, REQUIREMENT, CHALLENGE, digest)
+				.unwrap();
+		verily_shared::capture_provenance_manifest(ATTEMPT, REQUIREMENT, &request, digest).unwrap()
+	}
+
+	#[test]
+	fn a_signed_manifest_the_server_rebuilds_is_bound() {
+		let (signing, public) = app_keypair();
+		let manifest = app_manifest(DIGEST);
+		assert_eq!(
+			std::str::from_utf8(&manifest).unwrap(),
+			format!(
+				"verily-capture-manifest-v1\nattemptId={ATTEMPT}\nrequirementId={REQUIREMENT}\nrequestHash={}\nevidenceBindingHash={DIGEST}",
+				verily_shared::capture_integrity_request_hash(
+					ATTEMPT,
+					REQUIREMENT,
+					CHALLENGE,
+					DIGEST
+				)
+				.unwrap()
+			)
+		);
+		let signature: Signature = signing.sign(&manifest);
+		let bound = verify_capture_manifest(
+			ATTEMPT,
+			REQUIREMENT,
+			CHALLENGE,
+			DIGEST,
+			&manifest,
+			&signature.to_bytes(),
+			&public,
+		)
+		.unwrap();
+		assert_eq!(bound.manifest(), manifest.as_slice());
+		assert_eq!(bound.signature_p1363(), signature.to_bytes().as_slice());
+		assert_eq!(bound.public_key_sec1(), public.as_slice());
+	}
+
+	#[test]
+	fn a_manifest_for_another_file_or_attempt_is_refused() {
+		let (signing, public) = app_keypair();
+		let signature: Signature = signing.sign(&app_manifest(DIGEST));
+		let other_digest = "bb".repeat(32);
+		assert_eq!(
+			verify_capture_manifest(
+				ATTEMPT,
+				REQUIREMENT,
+				CHALLENGE,
+				&other_digest,
+				&app_manifest(&other_digest),
+				&signature.to_bytes(),
+				&public,
+			),
+			Err(CaptureError::Refused)
+		);
+		// The signature must be over the bytes the server rebuilt, not a
+		// self-consistent manifest the phone made up.
+		assert_eq!(
+			verify_capture_manifest(
+				ATTEMPT,
+				REQUIREMENT,
+				CHALLENGE,
+				DIGEST,
+				&app_manifest(&other_digest),
+				&signature.to_bytes(),
+				&public,
+			),
+			Err(CaptureError::Refused)
+		);
+		assert_eq!(
+			verify_capture_manifest(
+				"other-attempt",
+				REQUIREMENT,
+				CHALLENGE,
+				DIGEST,
+				&app_manifest(DIGEST),
+				&signature.to_bytes(),
+				&public,
+			),
+			Err(CaptureError::Refused)
+		);
+	}
+
+	#[test]
+	fn another_key_a_short_signature_and_a_bad_point_are_refused() {
+		let (signing, public) = app_keypair();
+		let manifest = app_manifest(DIGEST);
+		let signature: Signature = signing.sign(&manifest);
+		let other_public = keypair().1;
+		assert_eq!(
+			verify_capture_manifest(
+				ATTEMPT,
+				REQUIREMENT,
+				CHALLENGE,
+				DIGEST,
+				&manifest,
+				&signature.to_bytes(),
+				&other_public,
+			),
+			Err(CaptureError::Refused)
+		);
+		assert_eq!(
+			verify_capture_manifest(
+				ATTEMPT,
+				REQUIREMENT,
+				CHALLENGE,
+				DIGEST,
+				&manifest,
+				&signature.to_bytes()[..63],
+				&public,
+			),
+			Err(CaptureError::Refused)
+		);
+		assert_eq!(
+			verify_capture_manifest(
+				ATTEMPT,
+				REQUIREMENT,
+				CHALLENGE,
+				DIGEST,
+				&manifest,
+				&signature.to_bytes(),
+				&[4; 65],
+			),
+			Err(CaptureError::Refused)
+		);
+	}
+
+	#[test]
+	fn malformed_binding_and_challenge_inputs_are_refused() {
+		let (signing, public) = app_keypair();
+		let manifest = app_manifest(DIGEST);
+		let signature: Signature = signing.sign(&manifest);
+		assert!(
+			verify_capture_manifest(
+				ATTEMPT,
+				REQUIREMENT,
+				CHALLENGE,
+				"not-a-digest",
+				&manifest,
+				&signature.to_bytes(),
+				&public,
+			)
+			.is_err()
+		);
+		assert!(
+			verify_capture_manifest(
+				ATTEMPT,
+				REQUIREMENT,
+				"short",
+				DIGEST,
+				&manifest,
+				&signature.to_bytes(),
+				&public,
+			)
+			.is_err()
+		);
+	}
+
+	#[test]
+	fn the_shared_and_port_manifest_builders_agree() {
+		let request =
+			verily_shared::capture_integrity_request_hash(ATTEMPT, REQUIREMENT, CHALLENGE, DIGEST)
+				.unwrap();
+		assert_eq!(
+			binding::capture_manifest(ATTEMPT, REQUIREMENT, &request, DIGEST).unwrap(),
+			verily_shared::capture_provenance_manifest(ATTEMPT, REQUIREMENT, &request, DIGEST)
+				.unwrap()
 		);
 	}
 }

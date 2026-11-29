@@ -1,0 +1,4 @@
+# Vendored sources keep their upstream formatting so a snapshot diff against
+# pina-rs/solana_kit shows only the deliberate changes listed in VENDOR.md.
+edition = "2024"
+hard_tabs = false

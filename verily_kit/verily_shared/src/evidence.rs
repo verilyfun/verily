@@ -98,6 +98,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 	hex_encode(&Sha256::digest(bytes))
 }
 
+/// The raw digest behind [`sha256_hex`].
+///
+/// `App Attest`'s `clientDataHash` carries the digest itself, not its hex text.
+#[must_use]
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+	Sha256::digest(bytes).into()
+}
+
 /// Play Integrity request hash for one capture.
 ///
 /// The token can vouch only for this attempt, requirement, binding, and

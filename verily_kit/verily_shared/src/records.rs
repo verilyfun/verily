@@ -571,9 +571,11 @@ impl RewardPoolView {
 
 /// The unsigned `OpenEscrow` transaction the creator's wallet signs.
 ///
-/// Receiving this plan does not fund the reward. The wallet sends the
-/// transaction itself, then `confirmRewardFunding` asks the server to read
-/// the escrow. The pool view that comes back is the only funding result.
+/// [`Self::unsigned_transaction`] is a base64 v0 wire transaction with the
+/// creator as fee payer and only signer. Receiving this plan does not fund the
+/// reward. The wallet sends the transaction itself, then
+/// `confirmRewardFunding` asks the server to read the escrow. The pool view
+/// that comes back is the only funding result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RewardFundingPlan {
@@ -593,6 +595,9 @@ pub struct RewardFundingPlan {
 
 /// The unsigned `EndEarly` transaction. The server has already stopped
 /// reserving new payouts; the wallet moves the on-chain expiry to match.
+///
+/// [`Self::unsigned_transaction`] is a base64 v0 wire transaction with the
+/// creator as fee payer and only signer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RewardEndPlan {

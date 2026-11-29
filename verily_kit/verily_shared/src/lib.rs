@@ -21,7 +21,7 @@ pub use evidence::{
 	capture_key_attestation_challenge, capture_provenance_manifest, capture_public_key_id,
 	location_evidence_binding_hash, media_evidence_binding_hash, motion_evidence_binding_hash,
 	normalize_capture_challenge, normalize_evidence_binding_hash, qr_evidence_binding_hash,
-	sha256_hex,
+	sha256_bytes, sha256_hex,
 };
 pub use id::{AccountId, ActionId, AttemptId, EvidenceId, PayoutId, PoolId, RequirementId};
 pub use records::{

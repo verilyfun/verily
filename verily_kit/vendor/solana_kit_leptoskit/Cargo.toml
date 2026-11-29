@@ -1,0 +1,80 @@
+[package]
+name = "solana_kit_leptoskit"
+version = "0.2.1"
+authors = ["Ifiok Jr. <ifiokotung@gmail.com>"]
+edition = "2024"
+include = ["src/**", "android/**", "README.md", "LICENSE"]
+license = "Unlicense"
+publish = false
+readme = "README.md"
+repository = "https://github.com/pina-rs/solana_kit/tree/main/crates/solana_kit_leptoskit"
+rust-version = "1.95"
+description = "Explicit LeptosKit transports and optional wallet controls for off-chain clients"
+
+# Its own workspace root: the kit builds this crate as an excluded path
+# dependency, and `cargo test --manifest-path` here must resolve this crate's
+# `[dev-dependencies]` on its own. See `../VENDOR.md`.
+[workspace]
+resolver = "2"
+
+[features]
+default = []
+guest = ["leptoskit_bridge/guest"]
+wallet-platform = ["guest", "dep:solana_kit_core", "dep:solana_kit_wallet", "solana_kit_wallet/mwa"]
+wallet-ui = ["dep:leptoskit_native", "dep:solana_kit_wallet"]
+wallet-browser-ui = ["wallet-ui", "dep:solana_kit_browser"]
+wallet-session = ["wallet-platform", "dep:serde_json"]
+wallet-verification = ["wallet-host"]
+wallet-host = [
+  "host",
+  "dep:solana_kit_core",
+  "dep:solana_kit_wallet",
+  "solana_kit_wallet/mwa",
+  "dep:serde_json",
+  "dep:serde",
+  "dep:leptoskit_bridge_ffi",
+  "solana_kit_native/mwa",
+  "dep:zeroize",
+  "dep:libc",
+]
+host = ["dep:leptoskit_native", "dep:leptoskit_wasm", "dep:solana_kit_native", "dep:tokio"]
+
+[dependencies]
+leptoskit_bridge = { version = "0.3.0" }
+leptoskit_bridge_ffi = { version = "0.3.0", features = ["app"], optional = true }
+leptoskit_native = { version = "0.3.0", optional = true }
+leptoskit_wasm = { version = "0.3.0", optional = true }
+libc = { version = "=0.2.191", optional = true }
+serde = { version = "1.0.229", optional = true }
+serde_json = { version = "=1.0.154", optional = true }
+solana_kit_client = { git = "https://github.com/pina-rs/solana_kit", rev = "161c269546eab4a360a1b73b81c356b6d39cc7ac" }
+solana_kit_core = { git = "https://github.com/pina-rs/solana_kit", rev = "161c269546eab4a360a1b73b81c356b6d39cc7ac", default-features = false, features = ["crypto"], optional = true }
+solana_kit_native = { git = "https://github.com/pina-rs/solana_kit", rev = "161c269546eab4a360a1b73b81c356b6d39cc7ac", optional = true }
+solana_kit_wallet = { git = "https://github.com/pina-rs/solana_kit", rev = "161c269546eab4a360a1b73b81c356b6d39cc7ac", default-features = false, optional = true }
+tokio = { version = "=1.54.1", features = ["rt", "sync", "macros"], optional = true }
+zeroize = { version = "=1.9.1", optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+solana_kit_browser = { git = "https://github.com/pina-rs/solana_kit", rev = "161c269546eab4a360a1b73b81c356b6d39cc7ac", features = ["wallet"], optional = true }
+
+[dev-dependencies]
+futures-util = { version = "=0.3.34", features = ["sink"] }
+leptoskit_bridge_ffi = { version = "0.3.0", features = ["app"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
+tokio-tungstenite = "=0.29.0"
+wat = "=1.262.0"
+
+[package.metadata.leptoskit.runtime]
+name = "solana-wallet"
+rust-service-factory = "wallet_service::from_app_dirs"
+android-type = "dev.solanakit.wallet.MwaPlatform"
+android-context = true
+android-query-intents = [{ action = "android.intent.action.VIEW", scheme = "solana-wallet" }]
+
+# Only for this crate's own test run, which has no access to the kit
+# workspace's patch. Bump these together with `verily_kit/Cargo.toml`.
+[patch.crates-io]
+leptoskit_bridge = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }
+leptoskit_bridge_ffi = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }
+leptoskit_native = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }
+leptoskit_wasm = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }

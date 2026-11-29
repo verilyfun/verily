@@ -144,7 +144,8 @@ pub async fn confirm_reward_funding(
 	.map_err(into_rpc)
 }
 
-/// Stops new reservations and returns the end instruction payload.
+/// Stops new reservations and returns the base64 `EndEarly` transaction the
+/// creator's wallet signs.
 #[rpc::mutation]
 pub async fn end_reward_early(
 	cx: &rpc::MutationCx,
@@ -240,6 +241,7 @@ pub struct ReleaseReportWire {
 impl From<ReleaseReport> for ReleaseReportWire {
 	fn from(report: ReleaseReport) -> Self {
 		let (code, retryable) = match report.outcome {
+			crate::ReleaseOutcome::Released { .. } => ("released".to_owned(), false),
 			crate::ReleaseOutcome::AlreadyReleased => ("alreadyReleased".to_owned(), false),
 			crate::ReleaseOutcome::Failed { code, retryable } => (store_code(&code), retryable),
 		};
@@ -301,6 +303,7 @@ pub fn into_rpc(error: RewardsError) -> rpc::Error {
 			}
 		}
 		RewardsError::Conflict(code) => rpc::Error::conflict(code),
+		RewardsError::Contended => rpc::Error::Contended,
 		RewardsError::Unavailable => rpc::Error::retry("rewardsUnavailable"),
 		RewardsError::Store => rpc::Error::server("something went wrong"),
 	}
@@ -311,4 +314,16 @@ fn enum_name<T: serde::Serialize>(value: &T) -> String {
 		.ok()
 		.and_then(|value| value.as_str().map(str::to_owned))
 		.unwrap_or_else(|| "invalidRequest".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_contended_reservation_is_the_only_rewards_failure_the_caller_retries() {
+		assert!(into_rpc(RewardsError::Contended).is_contended());
+		assert!(!into_rpc(RewardsError::Store).is_contended());
+		assert!(!into_rpc(RewardsError::Conflict("poolEmpty")).is_contended());
+	}
 }

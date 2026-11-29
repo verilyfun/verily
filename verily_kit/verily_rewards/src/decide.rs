@@ -31,7 +31,7 @@ pub const MIN_REFUND_DELAY_DAYS: i64 = 3;
 /// Longest refund delay, in days.
 pub const MAX_REFUND_DELAY_DAYS: i64 = 30;
 pub(crate) const MIN_REFUND_DELAY_SECONDS: u32 = 3 * 24 * 60 * 60;
-const MAX_REFUND_DELAY_SECONDS: u32 = 30 * 24 * 60 * 60;
+pub(crate) const MAX_REFUND_DELAY_SECONDS: u32 = 30 * 24 * 60 * 60;
 const RELEASED_BITMAP_LEN: usize = 256;
 
 const CREATOR: usize = 2;
@@ -170,6 +170,11 @@ pub enum ReleaseCode {
 /// refuses a `local-dev-` prefix and an unconfirmed signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReleaseOutcome {
+	/// ReleasePayout transaction confirmed on chain with this signature.
+	Released {
+		/// Base58 confirmed transaction signature.
+		signature: String,
+	},
 	/// Finalized chain state already has this index set.
 	AlreadyReleased,
 	/// The payout was not released.

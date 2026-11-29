@@ -1,8 +1,8 @@
 //! Reward and action tables.
 //!
 //! Server code writes these rows. They are not a public client schema.
-//! Audited pool and payout updates take the row lock, which is where a
-//! payout index is assigned.
+//! Payout indexes are assigned in `store::reserve_payout`, under a row lock
+//! on the pool, in the transaction that accepts the attempt.
 
 use leptoskit_db::Id;
 use leptoskit_db::Timestamp;

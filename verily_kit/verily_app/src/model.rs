@@ -1,9 +1,11 @@
 //! Screen records the backend operations return.
 //!
-//! The wire records live in [`verily_api`], which `verily_backend` names
-//! too. What only the screens use stays here.
+//! The wire records live in [`verily_api`] and the domain records in
+//! [`verily_shared`], which `verily_backend` names too. What only the screens
+//! use stays here.
 
 pub use verily_api::*;
+pub use verily_shared::RewardEndPlan;
 
 /// Where a live proof is allowed to come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
