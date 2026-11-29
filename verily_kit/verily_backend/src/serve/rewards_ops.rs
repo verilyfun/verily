@@ -3,22 +3,18 @@
 //! All escrow verification stays in `verily_rewards::store` — never trusting
 //! client claims of funding and never faking chain confirmation.
 
-use chrono::Utc;
-use leptoskit_db::Id;
 use leptoskit_rpc as rpc;
 use solana_kit_associated_token_account::AssociatedTokenSeeds;
 use solana_kit_associated_token_account::TOKEN_PROGRAM;
 use verily_api::FundingPlanView;
 use verily_api::RewardPoolStatusView;
 use verily_rewards::ops::into_rpc;
-use verily_rewards::schema::ActionRow;
-use verily_rewards::schema::RewardPoolRow;
 use verily_rewards::store;
+use verily_shared::RewardEndPlan;
 use verily_shared::RewardPoolStatus;
 
 use super::amount_label;
 use super::backend;
-use super::db;
 use super::me;
 use super::name;
 use super::parse_id;
@@ -128,44 +124,22 @@ pub async fn confirm_reward_funding(
 	})
 }
 
-/// Ends a creator's active reward pool early (closing new reservations).
+/// Ends a creator's funded reward early and returns the unsigned `EndEarly`
+/// transaction their wallet signs.
+///
+/// The store stops new reservations, moves the stored expiry and refund
+/// window, and builds the transaction from the escrow it derives itself. A
+/// retry after the pool has ended returns `poolEnded`, as the `Serverpod`
+/// endpoint did, and never extends the window.
 pub async fn end_reward_early(
 	cx: &rpc::MutationCx,
 	action_id: String,
-) -> rpc::Result<RewardPoolStatusView> {
+) -> rpc::Result<RewardEndPlan> {
 	let creator = me(cx.context())?;
 	require_active(cx.tx(), creator).await?;
+	let backend = backend(cx.context())?;
 	let action_uuid = parse_id(&action_id)?;
-	let action = ActionRow::query()
-		.filter(|row| {
-			row.id.eq(Id::<ActionRow>::from_uuid(action_uuid)) & row.creator_id.eq(creator.uuid())
-		})
-		.first(cx.tx())
+	store::end_early(cx.tx(), &backend.rewards, creator.uuid(), action_uuid)
 		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	let mut pool = RewardPoolRow::query()
-		.filter(|row| row.action_id.eq(action.id))
-		.first(cx.tx())
-		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	let now = Utc::now();
-	if pool.expires_at > now {
-		pool.expires_at = now;
-	}
-	pool.status = name(&RewardPoolStatus::Ended);
-	pool.updated_at = now;
-	pool.save(cx.tx()).await.map_err(db)?;
-
-	Ok(RewardPoolStatusView {
-		pool_id: pool.chain_pool_id.to_string(),
-		status: pool.status,
-		amount_label: amount_label(pool.amount_per_payout, pool.decimals, &pool.token_symbol),
-		max_payouts: pool.max_payouts,
-		payouts_released: pool.payouts_released,
-		escrow_address: pool.escrow_address,
-		funding_signature: pool.funding_signature,
-		funded: false,
-	})
+		.map_err(into_rpc)
 }

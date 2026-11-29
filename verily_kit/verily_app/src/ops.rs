@@ -37,6 +37,7 @@ use crate::model::PublishOutcome;
 use crate::model::QrChallengeView;
 use crate::model::ReviewDecision;
 use crate::model::ReviewRow;
+use crate::model::RewardEndPlan;
 use crate::model::RewardPoolStatusView;
 use crate::model::SpokenWord;
 use crate::model::VerificationRequestView;
@@ -451,12 +452,12 @@ pub async fn confirm_reward_funding(
 	verily_backend::serve::confirm_reward_funding(cx, action_id, funding_signature).await
 }
 
-/// Ends a creator's active reward pool early.
+/// Ends a creator's funded reward early and returns the transaction their wallet signs.
 #[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
 pub async fn end_reward_early(
 	cx: &leptoskit::rpc::MutationCx,
 	action_id: String,
-) -> leptoskit::rpc::Result<RewardPoolStatusView> {
+) -> leptoskit::rpc::Result<RewardEndPlan> {
 	verily_backend::serve::end_reward_early(cx, action_id).await
 }
 
