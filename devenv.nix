@@ -502,7 +502,7 @@ in
         set -euo pipefail
         cd "$DEVENV_ROOT"
         mdt check --path "$DEVENV_ROOT"
-        ${rustToolchain}/bin/cargo test --test docs --locked
+        ${rustToolchain}/bin/cargo test -p verily_kit --test docs --locked
       '';
       description = "Verify mdt-managed documentation blocks and run documentation integrity tests.";
       binary = "bash";
@@ -586,6 +586,7 @@ in
     "lint:format" = {
       exec = ''
         set -euo pipefail
+        cd "$DEVENV_ROOT"
         dprint check
         nixfmt --check devenv.nix
         RUSTFMT=${rustToolchain}/bin/rustfmt \
@@ -652,6 +653,7 @@ in
     "fix:format" = {
       exec = ''
         set -e
+        cd "$DEVENV_ROOT"
         docs:sync
         dprint fmt --config "$DEVENV_ROOT/dprint.json"
         nixfmt devenv.nix

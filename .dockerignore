@@ -4,10 +4,13 @@
 .git/
 .github/
 .devenv/
+.devenv.flake.nix
 .devlogs/
 .direnv/
+.DS_Store
 .leptoskit/
 .mdt/
+.pre-commit-config.yaml
 .screenshots/
 .vscode/
 .claude/
@@ -15,6 +18,10 @@
 .env
 .env.*
 !.env.example
+**/keys/
+**/keypairs/
+**/*-keypair.json
+**/node_modules/
 target/
 **/target/
 dist/

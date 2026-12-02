@@ -40,6 +40,7 @@ fn walk_markdown(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
 					| ".devenv"
 					| ".direnv"
 					| ".leptoskit"
+					| ".mdt"
 					| ".gradle"
 					| "target"
 					| "dist"
