@@ -30,13 +30,6 @@ members = [
   "windows",
 ]
 default-members = ["."]
-# The wallet adapter is a path dependency, not a member. Cargo locks every
-# optional dependency of a workspace member for every target, and the adapter's
-# unused `wallet-browser-ui` feature reaches `solana_kit_browser`, which pins
-# `wasm-bindgen` at `=0.2.128` against the `=0.2.129` the app's LeptosKit CLI
-# embeds. That pair cannot resolve, so the adapter builds as a plain path crate
-# (`vendor/VENDOR.md`) and its own tests run from its manifest.
-exclude = ["vendor/solana_kit_leptoskit"]
 
 [workspace.package]
 version = "0.1.0"
@@ -46,55 +39,53 @@ rust-version = "1.95.0"
 
 [workspace.dependencies]
 any_spawner = "0.3"
-# Every leptoskit crate shares one revision: the guest links one bridge
-# protocol. `solana_kit_leptoskit` accepts `leptoskit_bridge = "0.3.0"`, so this
-# 0.3.x patch still resolves through the `[patch.crates-io]` entry below instead
-# of pulling a second, crates.io copy of the bridge. The adapter is vendored at
-# `vendor/solana_kit_leptoskit`; see `vendor/VENDOR.md`.
-leptoskit = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_auth = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_axum = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_bridge = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_bridge_ffi = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_build = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_config = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_db = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_db_macros = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_db_schema = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_idp = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_l10n = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_app_integrity = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_camera = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_crypto = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_deep_link = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_device = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_device_keys = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_device_motion = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_filesystem = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_http = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_local_authentication = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_location = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_permissions = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_recorder = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_secure_store = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_sensors = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_speech = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_plugin_web_auth = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_router = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_rpc = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_skribble = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-leptoskit_testing = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868", default-features = false }
-mediapipe = { git = "https://github.com/leptoskit/mediapipe", rev = "5cee99e1166625e5684e2d0796e59acd4376b0ea", default-features = false }
+# Every leptoskit crate (including `solana_kit_leptoskit`) shares one revision:
+# the guest links one bridge protocol, and `[patch.crates-io]` below keeps
+# `mediapipe` on the same `leptoskit_bridge` revision.
+leptoskit = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_auth = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_axum = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_bridge = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_bridge_ffi = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_build = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_config = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_db = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_db_macros = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_db_schema = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_idp = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_l10n = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_app_integrity = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_camera = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_crypto = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_deep_link = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_device = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_device_keys = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_device_motion = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_filesystem = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_http = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_local_authentication = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_location = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_permissions = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_recorder = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_secure_store = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_sensors = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_speech = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_web_auth = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_router = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_rpc = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_skribble = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_testing = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+mediapipe = { git = "https://github.com/leptoskit/mediapipe", rev = "26c0923f18551bbf135258c1e4d7eb9cea50d5dc", default-features = false }
 monosecret = { version = "0.5.0", default-features = false, features = ["client"] }
 serde_json = "1"
-solana_kit_associated_token_account = { git = "https://github.com/pina-rs/solana_kit", rev = "161c269546eab4a360a1b73b81c356b6d39cc7ac", default-features = false }
-solana_kit_client = { git = "https://github.com/pina-rs/solana_kit", rev = "161c269546eab4a360a1b73b81c356b6d39cc7ac" }
-solana_kit_core = { git = "https://github.com/pina-rs/solana_kit", rev = "161c269546eab4a360a1b73b81c356b6d39cc7ac", default-features = false }
-# The one vendored crate: `vendor/VENDOR.md` records the snapshot and the two
-# edits that let the adapter accept the LeptosKit revision above.
-solana_kit_leptoskit = { path = "vendor/solana_kit_leptoskit", default-features = false }
-solana_kit_native = { git = "https://github.com/pina-rs/solana_kit", rev = "161c269546eab4a360a1b73b81c356b6d39cc7ac" }
-solana_kit_wallet = { git = "https://github.com/pina-rs/solana_kit", rev = "161c269546eab4a360a1b73b81c356b6d39cc7ac", default-features = false }
+# Keep every `solana_kit_*` crate on the exact revision `leptoskit`'s
+# `solana_kit_leptoskit` pins so the workspace compiles one SDK graph.
+solana_kit_associated_token_account = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784", default-features = false }
+solana_kit_client = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784" }
+solana_kit_core = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784", default-features = false }
+solana_kit_leptoskit = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+solana_kit_native = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784" }
+solana_kit_wallet = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784", default-features = false }
 thiserror = "2"
 verily_attest = { path = "verily_attest" }
 verily_capture = { path = "verily_capture" }
@@ -107,15 +98,15 @@ leptoskit_rpc = { workspace = true, features = ["postgres", "server"] }
 verily_app = { path = "verily_app", default-features = false, features = ["service"] }
 verily_backend = { path = "verily_backend" }
 
-# `solana_kit_leptoskit` and `mediapipe` ask for leptoskit 0.3.x from crates.io.
-# Patch them to the exact LeptosKit `main` revision pinned above so the graph
-# holds one LeptosKit. Bump this rev together with the workspace dependencies.
+# `mediapipe` asks for `leptoskit_bridge` 0.3.x from crates.io. Patch it to the
+# exact LeptosKit `main` revision pinned above so the graph holds one LeptosKit.
+# Bump this rev together with the workspace dependencies.
 [patch.crates-io]
-leptoskit = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }
-leptoskit_bridge = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }
-leptoskit_bridge_ffi = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }
-leptoskit_native = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }
-leptoskit_wasm = { git = "https://github.com/leptoskit/leptoskit", rev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868" }
+leptoskit = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef" }
+leptoskit_bridge = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef" }
+leptoskit_bridge_ffi = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef" }
+leptoskit_native = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef" }
+leptoskit_wasm = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef" }
 
 [profile.release]
 lto = "thin"

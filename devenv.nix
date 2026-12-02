@@ -11,7 +11,7 @@ let
   extra = inputs.ifiokjr-nixpkgs.packages.${pkgs.stdenv.system};
   pinaPkgs = inputs.ifiokjr-nixpkgs-pina.packages.${pkgs.stdenv.system};
   # Pina lint drivers are tied to one rustc revision. Keep this aligned with
-  # Pina 0.24.0's published driver so the security-lint lane stays reproducible.
+  # Pina 0.25.1's published driver so the security-lint lane stays reproducible.
   rustToolchain = pkgs.rust-bin.nightly."2026-09-15".default.override {
     # LeptosKit builds the browser/native guest and each phone host with
     # this same pinned compiler when invoked through devenv shell.
@@ -41,7 +41,7 @@ let
   kitPort = "8184";
   sitePort = "8183";
   postgresPort = 8191;
-  leptoskitRev = "57a99d2aca373ce6b98cd47fc3bc95441ee8c868";
+  leptoskitRev = "7eb88109691edba83df2abfe00e01d970a0f7aef";
   devenvGitHook =
     name: script: arguments:
     pkgs.writeShellScript name ''
@@ -356,10 +356,6 @@ in
           -p verily_backend \
           -p verily_app \
           --locked
-        ${rustToolchain}/bin/cargo test \
-          --manifest-path vendor/solana_kit_leptoskit/Cargo.toml \
-          --features wallet-host \
-          --locked
       '';
       description = "Check the verily-kit server binary and run every portable crate test suite in verily_kit.";
       binary = "bash";
@@ -487,13 +483,8 @@ in
         fi
         cd "$DEVENV_ROOT/${kitDir}"
         lk lint
-        # The vendored wallet adapter is excluded from the workspace; its own
-        # manifest carries its lints.
-        ${rustToolchain}/bin/cargo clippy \
-          --manifest-path vendor/solana_kit_leptoskit/Cargo.toml \
-          --features wallet-host --all-targets --locked -- -D warnings
       '';
-      description = "Lint the verily_kit workspace and the vendored wallet adapter with Clippy.";
+      description = "Lint the verily_kit workspace with LeptosKit.";
       binary = "bash";
     };
     "audit:rust" = {
@@ -561,10 +552,6 @@ in
           ${rustToolchain}/bin/cargo fmt --all -- --check
         RUSTFMT=${rustToolchain}/bin/rustfmt \
           ${rustToolchain}/bin/cargo fmt --manifest-path "$DEVENV_ROOT/${kitDir}/Cargo.toml" --all -- --check
-        RUSTFMT=${rustToolchain}/bin/rustfmt \
-          ${rustToolchain}/bin/cargo fmt \
-          --manifest-path "$DEVENV_ROOT/${kitDir}/vendor/solana_kit_leptoskit/Cargo.toml" \
-          --all -- --check
       '';
       description = "Check project formatting with the pinned toolchains.";
       binary = "bash";

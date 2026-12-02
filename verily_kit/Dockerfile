@@ -9,7 +9,7 @@
 # bundle (`dist/index.html`, `dist/pkg/`, `dist/assets/`), plus the static
 # landing page (`dist/site/`).
 
-ARG LEPTOSKIT_REV=57a99d2aca373ce6b98cd47fc3bc95441ee8c868
+ARG LEPTOSKIT_REV=7eb88109691edba83df2abfe00e01d970a0f7aef
 ARG BINARYEN_VERSION=132
 ARG ESBUILD_VERSION=0.27.2
 ARG ESBUILD_SHA256=4ac0a36a8573ef6b612263661e7c77343a38789485344e1875cf33a498292310
