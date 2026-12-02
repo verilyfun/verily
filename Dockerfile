@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 #
 # Build from the repository root:
-#   docker build --platform linux/amd64 -f verily_kit/Dockerfile -t verily-kit .
+#   docker build --platform linux/amd64 -t verily-kit .
 #
 # MediaPipe's Linux native runtime is published for x86_64, so production images
 # target linux/amd64. The build stage runs `leptoskit build --release --platform web`
@@ -42,19 +42,16 @@ RUN curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
     && ln -s "/opt/esbuild-${ESBUILD_VERSION}/bin/esbuild" /usr/local/bin/esbuild
 
 WORKDIR /workspace
-COPY verily_kit/rust-toolchain.toml ./verily_kit/rust-toolchain.toml
-RUN cd /workspace/verily_kit \
-    && rustup target add wasm32-unknown-unknown \
+COPY rust-toolchain.toml ./rust-toolchain.toml
+RUN rustup target add wasm32-unknown-unknown \
     && cargo install --git https://github.com/leptoskit/leptoskit \
        --rev "${LEPTOSKIT_REV}" leptoskit_cli --locked --bin leptoskit
 
-COPY monosecret.toml ./
-COPY verily_kit ./verily_kit
+COPY . .
 
-WORKDIR /workspace/verily_kit
 RUN leptoskit build --release --platform web \
     && cp target/release/verily-kit /usr/local/bin/verily-kit \
-    && cargo run --release --package verily_site --locked -- /workspace/verily_kit/dist/site
+    && cargo run --release --package verily_site --locked -- /workspace/dist/site
 
 FROM --platform=linux/amd64 debian:trixie-slim AS runtime
 
@@ -67,9 +64,9 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=build /usr/local/bin/verily-kit /app/bin/verily-kit
-COPY --from=build /workspace/verily_kit/leptoskit.toml /app/leptoskit.toml
-COPY --from=build /workspace/verily_kit/monosecret.toml /app/monosecret.toml
-COPY --from=build /workspace/verily_kit/dist /app/dist
+COPY --from=build /workspace/leptoskit.toml /app/leptoskit.toml
+COPY --from=build /workspace/monosecret.toml /app/monosecret.toml
+COPY --from=build /workspace/dist /app/dist
 
 # Pre-bake and SHA-256 verify the pinned MediaPipe local-check models so the
 # server never downloads model weights at runtime.

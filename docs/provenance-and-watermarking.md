@@ -123,7 +123,7 @@ Remote Key Provisioning (mandatory for devices launching on Android 16) shrinks 
 
 ### Play Integrity (already integrated; tighten it)
 
-Verily's verifier (`verily_server/lib/src/action_verification/device_integrity_verifier.dart`, ported from KickJump) accepts `MEETS_DEVICE_INTEGRITY`. Since May 2025 that already implies a hardware-backed verified boot on Android 13+. Add:
+Verily's verifier (`verily_verification/src/play_integrity.rs`) accepts `MEETS_DEVICE_INTEGRITY`. Since May 2025 that already implies a hardware-backed verified boot on Android 13+. Add:
 
 - **`MEETS_STRONG_INTEGRITY`**: a security patch within the last year on Android 13+. Use it as the bar for high-value rewards.
 - **`environmentDetails.appAccessRiskVerdict`**: reject or flag `UNKNOWN_CAPTURING`, `UNKNOWN_CONTROLLING` and `UNKNOWN_OVERLAYS` during capture.
@@ -306,7 +306,7 @@ Outcome: the server can state "a hardware key on a locked, genuine device runnin
 **Status (21 October 2026).** The first three rows are built; [capture integrity](verification.md#capture-integrity) describes them as shipped.
 
 - `beginCapture` opens a capture window before recording and records `T0`; proof captured before it is refused. `T1` is bounded by the window's 30-minute life rather than by the requirement's duration.
-- The app generates a fresh StrongBox/TEE key per window with `setAttestationChallenge(SHA-256(captureChallenge ‖ attemptId))` and sends its chain. The Dart verifier in `verily_server/lib/src/action_verification/key_attestation/` is a port, not a sidecar, tested against nine `android/keyattestation` device chains plus a synthetic authority. It treats `SUSPENDED` serials as revoked, which is stricter than upstream. Signature mode `required` now means "attested".
+- The app generates a fresh StrongBox/TEE key per window with `setAttestationChallenge(SHA-256(captureChallenge ‖ attemptId))` and sends its chain. The Rust verifier in `verily_verification/src/key_attestation/` is a port, not a sidecar, tested against ten `android/keyattestation` device chains plus a synthetic authority. It treats `SUSPENDED` serials as revoked, which is stricter than upstream. Signature mode `required` now means "attested".
 - Play Integrity requires `MEETS_STRONG_INTEGRITY` above the review threshold, sends unknown capture, control, and overlay apps and `LEVEL_3`/`LEVEL_4` activity to a person, and checks the signing-certificate digest. `appLicensingVerdict` and `deviceRecall` are not read yet.
 
 The randomized live prompt (beyond today's spoken word) and the PDQ registry are still to do.
@@ -315,14 +315,14 @@ The randomized live prompt (beyond today's spoken word) and the PDQ registry are
 
 | Work                                                                                                                  | Libraries                                              | Effort                                     |
 | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------ |
-| iOS App Attest (attest once per install; assertion over manifest digest per capture), DeviceCheck bits, fraud receipt | DeviceCheck, Swift platform channel; Dart CBOR + X.509 | 1–1.5 weeks                                |
+| iOS App Attest (attest once per install; assertion over manifest digest per capture), DeviceCheck bits, fraud receipt | DeviceCheck, Swift platform channel; Rust CBOR + X.509 | 1–1.5 weeks                                |
 | Rust provenance worker: Video Seal / TrustMark / AudioSeal embed + detect; handle registry; intake replay detection   | `tch` or `ort`, `trustmark` crate                      | 2–3 weeks (includes a 3-day runtime spike) |
 | C2PA manifests on published renditions, KMS-signed, soft-binding + custom verification assertion                      | `c2pa-rs`                                              | 1 week                                     |
 | Hash-chained fragmented MP4 + IMU trace capture; run IMU/flow correlation in **shadow mode** to measure false rejects | CameraX/Camera2, `sensors_plus`, OpenCV flow in worker | 1–2 weeks                                  |
 
 **Status (23 October 2026).** The iOS implementation of the first row is built; [Apple App Attest](verification.md#apple-app-attest) describes it. Physical-device and Apple-credential validation remain outstanding.
 
-- An iPhone registers one App Attest key per account and install through `appAttest.registerKey`, attested against a single-use server challenge. The Dart verifier in `verily_server/lib/src/action_verification/app_attest/` checks the CBOR object, the chain to the pinned Apple App Attestation Root CA, the nonce, `rpIdHash`, the zero counter, the environment's `aaguid`, and Apple's validation category. It is tested against Apple's two published sample attestations, a recorded iOS 27 attestation with two assertions, and a synthetic authority.
+- An iPhone registers one App Attest key per account and install through `appAttest.registerKey`, attested against a single-use server challenge. The Rust verifier in `verily_verification/src/app_attest/` checks the CBOR object, the chain to the pinned Apple App Attestation Root CA, the nonce, `rpIdHash`, the zero counter, the environment's `aaguid`, and Apple's validation category. It is tested against Apple's two published sample attestations, a recorded iOS 27 attestation with two assertions, and a synthetic authority.
 - Each capture is signed with an assertion over the window's `verily-capture-manifest-v1`; the server requires a strictly increasing counter per key. A valid assertion records the new `secureEnclaveAttested` level, below `hardwareAttested`, because App Attest gives no verified-boot or jailbreak signal and its key is per install rather than per capture.
 - Initial and refreshed fraud receipts are verified, the refreshed risk metric gates manual review, and scheduled refresh maintains receipts before expiration. DeviceCheck queries enforce bit 0's durable abuse ban and bit 1's review requirement; scoped, audited endpoints update them. The Swift channel generates ephemeral tokens bound into each capture assertion. Apple HTTP is injectable; missing credentials fail closed.
 - Nothing in this follow-up ran on a physical iPhone or against the live Apple risk APIs. Hardware attestation, real DeviceCheck persistence across reinstalls, key provisioning and portal configuration still need device acceptance testing. The [physical iPhone acceptance checklist](iphone-acceptance.md) records the required sandbox and TestFlight runs. The remaining Phase 2 rows are unchanged.

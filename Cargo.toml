@@ -1,43 +1,121 @@
+[package]
+name = "verily_kit"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Verily shell. Development runs through the LeptosKit CLI."
+
+[[bin]]
+name = "verily-kit"
+path = "src/main.rs"
+
 [workspace]
 resolver = "2"
 members = [
-  "programs/verily_escrow",
-  "programs/verily_escrow_sbf",
+  "android",
+  "ios",
+  "linux",
+  "macos",
+  "verily_api",
+  "verily_app",
+  "verily_attest",
+  "verily_backend",
+  "verily_capture",
+  "verily_ink",
+  "verily_rewards",
+  "verily_shared",
+  "verily_site",
+  "verily_verification",
+  "windows",
 ]
-# The Mollusk suite runs the compiled program against the real SPL Token and
-# associated token account programs. Mollusk's host runtime pulls the Agave
-# validator graph (including crates `audit:rust` forbids), so it lives in its
-# own workspace and never reaches the program's SBF build or this lockfile.
-exclude = [
-  "programs/verily_escrow/tests/mollusk",
-]
+default-members = ["."]
+# The on-chain Solana SBF reward escrow program lives in its own isolated
+# Cargo workspace under `programs/` so its SBF release profile, Pina toolchain,
+# and minimal lockfile stay completely separate from the LeptosKit app graph.
+exclude = ["programs"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.89.0"
+rust-version = "1.95.0"
 
 [workspace.dependencies]
-pina = { version = "=0.25.1", default-features = false, features = ["logs", "token", "derive", "validation", "account-resize"] }
+any_spawner = "0.3"
+# Every leptoskit crate (including `solana_kit_leptoskit`) shares one revision:
+# the guest links one bridge protocol, and `[patch.crates-io]` below keeps
+# `mediapipe` on the same `leptoskit_bridge` revision.
+leptoskit = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_auth = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_axum = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_bridge = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_bridge_ffi = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_build = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_config = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_db = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_db_macros = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_db_schema = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_idp = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_l10n = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_app_integrity = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_camera = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_crypto = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_deep_link = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_device = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_device_keys = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_device_motion = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_filesystem = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_http = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_local_authentication = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_location = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_permissions = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_recorder = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_secure_store = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_sensors = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_speech = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_plugin_web_auth = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_router = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_rpc = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_skribble = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+leptoskit_testing = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+mediapipe = { git = "https://github.com/leptoskit/mediapipe", rev = "26c0923f18551bbf135258c1e4d7eb9cea50d5dc", default-features = false }
+monosecret = { version = "0.5.0", default-features = false, features = ["client"] }
+serde_json = "1"
+# Keep every `solana_kit_*` crate on the exact revision `leptoskit`'s
+# `solana_kit_leptoskit` pins so the workspace compiles one SDK graph.
+solana_kit_associated_token_account = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784", default-features = false }
+solana_kit_client = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784" }
+solana_kit_core = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784", default-features = false }
+solana_kit_leptoskit = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef", default-features = false }
+solana_kit_native = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784" }
+solana_kit_wallet = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784", default-features = false }
+thiserror = "2"
+verily_attest = { path = "verily_attest" }
+verily_capture = { path = "verily_capture" }
+verily_ink = { path = "verily_ink" }
 
-[workspace.lints.rust]
-unsafe_code = "deny"
+[dependencies]
+leptoskit = { workspace = true, features = ["server", "web", "db-postgres"] }
+leptoskit_axum = { workspace = true }
+leptoskit_rpc = { workspace = true, features = ["postgres", "server"] }
+verily_app = { path = "verily_app", default-features = false, features = ["service"] }
+verily_backend = { path = "verily_backend" }
 
-[workspace.lints.clippy]
-correctness = { level = "deny", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+# `mediapipe` asks for `leptoskit_bridge` 0.3.x from crates.io. Patch it to the
+# exact LeptosKit `main` revision pinned above so the graph holds one LeptosKit.
+# Bump this rev together with the workspace dependencies.
+[patch.crates-io]
+leptoskit = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef" }
+leptoskit_bridge = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef" }
+leptoskit_bridge_ffi = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef" }
+leptoskit_native = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef" }
+leptoskit_wasm = { git = "https://github.com/leptoskit/leptoskit", rev = "7eb88109691edba83df2abfe00e01d970a0f7aef" }
 
 [profile.release]
-opt-level = "z"
-lto = true
+lto = "thin"
 codegen-units = 1
-panic = "abort"
-strip = true
-overflow-checks = true
 
-# Build scripts and proc macros run on the host. On macOS, stripping their
-# symbols removes the metadata rustc loads a proc macro by, and the SBF build
-# fails with "can't find crate" for every derive. Only the deployed program is
-# stripped.
+# Keep host proc-macros loadable on macOS 27 (rust-lang/rust#157750).
 [profile.release.build-override]
-strip = false
+strip = "none"

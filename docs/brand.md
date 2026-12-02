@@ -5,7 +5,7 @@ should feel hand-drawn, warm, and a little funny, and it should always be
 honest about what proof can and cannot show.
 
 Everything visual in this guide is drawn from one source of geometry,
-[`verily_kit/verily_ink/src/brand.rs`](../verily_kit/verily_ink/src/brand.rs).
+[`verily_ink/src/brand.rs`](../verily_ink/src/brand.rs).
 The app's widgets, the launch reel, and the files in [`brand/`](../brand/README.md)
 all read it.
 
@@ -242,15 +242,16 @@ turned 8° anticlockwise, with a rubber-stamp texture (`VerifiedStamp`).
 ## Static site and brand checks
 
 The app (`verily_app`) and the static marketing site (`verily_site`) both read
-the canonical brand geometry and tokens from `verily_kit/verily_ink`:
+the canonical brand geometry and tokens from `verily_ink`.
 
-```bash
-# Build the static landing page (verily.fun):
-devenv shell site:build
+<!-- {=verilyBrandVerification} -->
 
-# Verify mark, wordmark, and landing page invariants:
-cargo test --manifest-path verily_kit/Cargo.toml -p verily_ink -p verily_site
-```
+Run `devenv shell site:build` to regenerate `dist/site` using the canonical
+brand geometry and tokens from `verily_ink`, and
+`cargo test -p verily_ink -p verily_site --locked` from the repository root to
+verify the mark, wordmark, and colour-token invariants.
+
+<!-- {/verilyBrandVerification} -->
 
 `.screenshots/` is gitignored. Share captures on a release or pull request;
 never commit binary evidence.

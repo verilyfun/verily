@@ -15,6 +15,7 @@
     "**/.direnv/**",
     "**/.git/**",
     "**/.leptoskit/**",
+    "**/.mdt/**",
     "**/.vscode/**",
     "**/target/**",
     "**/dist/**",
@@ -34,7 +35,8 @@
     "**/android/**/*.xml",
     "**/android/**/*.properties",
     "**/key_attestation/vectors/*.json",
-    "**/app_attest/vectors/*.json"
+    "**/app_attest/vectors/*.json",
+    "**/*.t.md"
   ],
   "plugins": [
     "https://plugins.dprint.dev/json-0.21.1.wasm",

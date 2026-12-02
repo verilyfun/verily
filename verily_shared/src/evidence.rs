@@ -64,6 +64,17 @@ pub struct CaptureChallenge(String);
 
 impl CaptureChallenge {
 	/// Checks the shape the server issues. The client does not choose the bytes.
+	///
+	/// # Examples
+	///
+	/// ```
+	/// use verily_shared::CaptureChallenge;
+	///
+	/// // 32 zero bytes encoded as unpadded base64url (43 characters).
+	/// let valid = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+	/// assert_eq!(CaptureChallenge::parse(valid).unwrap().as_str(), valid);
+	/// assert!(CaptureChallenge::parse("too-short").is_err());
+	/// ```
 	pub fn parse(value: &str) -> Result<Self, EvidenceError> {
 		Ok(Self(normalize_capture_challenge(value)?.to_owned()))
 	}
@@ -81,6 +92,16 @@ pub struct EvidenceBinding(String);
 
 impl EvidenceBinding {
 	/// Checks a 64-character hexadecimal `SHA-256` digest.
+	///
+	/// # Examples
+	///
+	/// ```
+	/// use verily_shared::{EvidenceBinding, sha256_hex};
+	///
+	/// let digest = sha256_hex(b"verily-evidence");
+	/// assert_eq!(EvidenceBinding::parse(&digest).unwrap().as_str(), digest);
+	/// assert!(EvidenceBinding::parse("not-a-digest").is_err());
+	/// ```
 	pub fn parse(value: &str) -> Result<Self, EvidenceError> {
 		Ok(Self(normalize_evidence_binding_hash(value)?))
 	}
@@ -93,6 +114,17 @@ impl EvidenceBinding {
 }
 
 /// Streams nothing: hashes the bytes already in hand.
+///
+/// # Examples
+///
+/// ```
+/// use verily_shared::sha256_hex;
+///
+/// assert_eq!(
+///     sha256_hex(b""),
+///     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+/// );
+/// ```
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
 	hex_encode(&Sha256::digest(bytes))

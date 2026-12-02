@@ -165,7 +165,7 @@ sequenceDiagram
 ## Server gateway
 
 The server reaches the program only through the `RewardGateway` trait in
-`verily_kit/verily_rewards/src/gateway.rs`. `VERILY_REWARD_ESCROW_MODE` picks
+`verily_rewards/src/gateway.rs`. `VERILY_REWARD_ESCROW_MODE` picks
 the implementation:
 
 | Mode                | Gateway                                  | Where                               |
@@ -174,10 +174,10 @@ the implementation:
 | `local-development` | A labelled simulation that moves nothing | Development and test only, devnet   |
 | `solana`            | `SolanaGateway`                          | Devnet; mainnet only as noted below |
 
-`SolanaGateway` (`verily_kit/verily_rewards/src/chain.rs`) is built directly
+`SolanaGateway` (`verily_rewards/src/chain.rs`) is built directly
 on `pina-rs/solana_kit` and `verily_rewards::custody` (Google Cloud KMS
 Ed25519 in staging/production, devnet-only local keypairs in development).
-Startup (`verily_kit/verily_rewards/src/config.rs`) validates the config
+Startup (`verily_rewards/src/config.rs`) validates the config
 before the server accepts traffic; any failure stops startup.
 
 ### Keys
@@ -293,7 +293,7 @@ retry always uses the same index.
 
 ### Testing
 
-- Unit tests (`verily_kit/verily_rewards/src/{chain,custody,decide,config,store}.rs`)
+- Unit tests (`verily_rewards/src/{chain,custody,decide,config,store}.rs`)
   run every method against in-memory gateways and real `pina-rs/solana_kit`
   transaction serialization, with no network. PDA and vault vectors come from
   Agave's Rust derivation, and account and event layouts match

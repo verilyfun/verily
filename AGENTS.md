@@ -12,33 +12,48 @@ not port those back. Crypto appears only as the unit a reward is paid in.
 
 ## Layout
 
-| Path                              | What                                                                                 |
-| --------------------------------- | ------------------------------------------------------------------------------------ |
-| `verily_kit/`                     | LeptosKit full-stack Rust workspace (`verily-kit` server binary, web + mobile hosts) |
-| `verily_kit/verily_app/`          | Shared LeptosKit screens, routes, MediaPipe movement trackers, and wallet client     |
-| `verily_kit/verily_backend/`      | LeptosKit RPC operations, Postgres/PostGIS + SQLite schema, auth, partner HTTP, jobs |
-| `verily_kit/verily_api/`          | Shared DTOs between `verily_app` and `verily_backend`                                |
-| `verily_kit/verily_shared/`       | Canonical motion, movement, local-check, and cryptographic hashing primitives        |
-| `verily_kit/verily_verification/` | Key Attestation, App Attest, Play Integrity, MediaPipe replay, B2 S3, OpenRouter     |
-| `verily_kit/verily_rewards/`      | Reward pool state machine, Cloud KMS custody, and `pina-rs/solana_kit` submission    |
-| `verily_kit/verily_attest/`       | Native hardware attestation plugin (Android Keystore/Play Integrity, iOS App Attest) |
-| `verily_kit/verily_capture/`      | Native live capture plugin (CameraX/AVFoundation photo, video, audio, QR, motion)    |
-| `verily_kit/verily_ink/`          | Hand-drawn Skribble tokens, marks, and sketches shared by the app and landing page   |
-| `verily_kit/verily_site/`         | verily.fun static landing page generator                                             |
-| `programs/verily_escrow/`         | Pina reward escrow program (`_sbf` is its deploy-only cdylib)                        |
-| `brand/`                          | Exported logo and icon files                                                         |
-| `docs/`                           | Verification, storage, escrow, provenance research, brand, and port history          |
+<!-- {=verilyLayout} -->
 
-The kit pins every `leptoskit*` crate (including `solana_kit_leptoskit`) to one
-git `rev` in `verily_kit/Cargo.toml` (never a branch), along with
-`[patch.crates-io]` so `mediapipe` resolves to the exact same `leptoskit`
-revision. Bump every `rev` together — alongside `devenv.nix`,
-`verily_kit/Dockerfile`, and `verily_kit/.github/workflows/release.yml` — or
-Cargo builds `leptoskit` twice.
+| Path                                                       | What                                                                                 |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `src/`, `leptoskit.toml`                                   | Top-level LeptosKit shell (`verily-kit` server binary) and workspace config          |
+| `verily_app/`                                              | Shared LeptosKit screens, routes, MediaPipe movement trackers, and wallet client     |
+| `verily_backend/`                                          | LeptosKit RPC operations, Postgres/PostGIS + SQLite schema, auth, partner HTTP, jobs |
+| `verily_api/`                                              | Shared DTOs between `verily_app` and `verily_backend`                                |
+| `verily_shared/`                                           | Canonical motion, movement, local-check, and cryptographic hashing primitives        |
+| `verily_verification/`                                     | Key Attestation, App Attest, Play Integrity, MediaPipe replay, B2 S3, OpenRouter     |
+| `verily_rewards/`                                          | Reward pool state machine, Cloud KMS custody, and `pina-rs/solana_kit` submission    |
+| `verily_attest/`                                           | Native hardware attestation plugin (Android Keystore/Play Integrity, iOS App Attest) |
+| `verily_capture/`                                          | Native live capture plugin (CameraX/AVFoundation photo, video, audio, QR, motion)    |
+| `verily_ink/`                                              | Hand-drawn Skribble tokens, marks, and sketches shared by the app and landing page   |
+| `verily_site/`                                             | verily.fun static landing page generator                                             |
+| `android/`, `ios/`, `macos/`, `linux/`, `windows/`, `web/` | LeptosKit native and web hosts for `fun.verily.app`                                  |
+| `programs/verily_escrow/`                                  | Isolated Pina reward escrow workspace (`_sbf` is its deploy-only cdylib)             |
+| `brand/`                                                   | Exported logo and icon files                                                         |
+| `docs/`, `templates/`                                      | Architecture docs and `mdt`-managed reusable documentation templates                 |
 
-Run everything through `devenv shell` so local work uses the pinned Rust, Pina,
-Agave, and Monosecret toolchains. Verily's local ports avoid conflicts with
-other projects: landing page `8183`, LeptosKit server `8184`, Postgres `8191`.
+<!-- {/verilyLayout} -->
+
+The repository root is the LeptosKit workspace. It pins every `leptoskit*` crate
+(including `solana_kit_leptoskit`) to one git `rev` in `Cargo.toml` (never a
+branch), along with `[patch.crates-io]` so `mediapipe` resolves to the exact
+same `leptoskit` revision. Bump every `rev` together — alongside `devenv.nix`,
+`Dockerfile`, and `.github/workflows/release.yml` — or Cargo builds `leptoskit`
+twice.
+
+<!-- {=verilyLocalPorts} -->
+
+Run everything through `devenv shell` from the repository root so local work
+uses the pinned Rust, Pina, Agave, mdt, and Monosecret toolchains. Verily's
+local ports avoid conflicts with other projects: landing page `8183`, LeptosKit
+server `8184`, Postgres `8191`. Development needs no
+cloud secrets: evidence is stored locally, media proof goes to manual review,
+and reward escrow stays disabled or simulated until configured.
+
+<!-- {/verilyLocalPorts} -->
+
+Reusable documentation blocks live in `templates/` and are managed with `mdt`
+(`devenv shell docs:sync` / `devenv shell docs:check`).
 
 ## Commits and pull requests
 
@@ -92,13 +107,13 @@ before changing capture, upload, or verification.
   with `SHA-256(captureChallenge ‖ attemptId)`. A key, key id, or storage level
   is trusted only from its Android Key Attestation chain, never from the client.
 - Google's attestation roots are pinned in code. The test vectors under
-  `verily_kit/verily_verification/tests/key_attestation/vectors` come from
+  `verily_verification/tests/key_attestation/vectors` come from
   `android/keyattestation`; keep them byte-identical.
 - An iPhone signs with the App Attest key its account registered, never one
   per window, so App Attest proof is `secureEnclaveAttested` and never claims
   a verified boot. Apple's App Attestation root is pinned in code, an
   assertion's counter must exceed the last one accepted for its key, and the
-  vectors under `verily_kit/verily_verification/tests/app_attest/vectors` stay
+  vectors under `verily_verification/tests/app_attest/vectors` stay
   byte-identical.
 - Evidence originals are private, hash-pinned to an immutable storage version,
   and never modified. Derived renditions may be watermarked; originals never.
@@ -159,9 +174,8 @@ User-facing UI explains outcomes and next actions in product language.
 ## Secrets
 
 Local development resolves secrets from the ignored root `.env` first, then
-the Development vault (item "Verily") through the route in `monosecret.toml`
-and `verily_kit/monosecret.toml`. The `.env` must stay mode `0600` and is
-never committed.
+the Development vault (item "Verily") through the route in `monosecret.toml`.
+The `.env` must stay mode `0600` and is never committed.
 
 - Resolve secrets only through Monosecret. Never call `op` for secrets directly
   and never retry secret access in a loop; a throttled 1Password account breaks
@@ -175,12 +189,11 @@ never committed.
 
 ## Localization and colour
 
-- All user-facing app text comes from `verily_kit/verily_app/l10n/en.arb`
-  (regenerated via `lk l10n` into `verily_kit/verily_app/src/l10n.rs`). Use ICU
+- All user-facing app text comes from `verily_app/l10n/en.arb`
+  (regenerated via `lk l10n` into `verily_app/src/l10n.rs`). Use ICU
   placeholders and plurals; never concatenate fragments.
-- Raw colours live only in `verily_kit/verily_ink/` and
-  `verily_kit/verily_app/src/theme.rs`. Screens use `crate::chrome` and
-  `crate::theme::Role` tokens everywhere else.
+- Raw colours live only in `verily_ink/` and `verily_app/src/theme.rs`. Screens
+  use `crate::chrome` and `crate::theme::Role` tokens everywhere else.
 
 ## Screenshots and binary evidence
 

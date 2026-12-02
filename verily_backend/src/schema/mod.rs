@@ -4,10 +4,9 @@
 //!
 //! Tables are declared with `leptoskit_db` macros from leptoskit `main`. Auth
 //! and `IdP` packs sit beside them. After changing a table, use
-//! the `LeptosKit` CLI (never ad-hoc SQL scripts) from this package directory:
+//! the `LeptosKit` CLI (never ad-hoc SQL scripts) from the repository root:
 //!
 //! ```sh
-//! cd verily_kit/verily_backend
 //! monosecret run --profile development -- leptoskit doctor
 //! monosecret run --profile development -- leptoskit db migration create <name>
 //! monosecret run --profile development -- leptoskit db check

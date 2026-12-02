@@ -1,0 +1,803 @@
+//! Documentation integrity tests.
+//!
+//! These tests run against the repository's Markdown documentation, `mdt`
+//! templates, `devenv.nix`, `tool/local_ci.sh`, and build manifests so that
+//! docs, commands, ports, pins, and relative links never drift silently.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn repo_root() -> PathBuf {
+	PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn collect_markdown_files(root: &Path) -> Vec<PathBuf> {
+	let mut out = Vec::new();
+	walk_markdown(root, root, &mut out);
+	out.sort();
+	out
+}
+
+fn walk_markdown(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+	let entries = fs::read_dir(dir).unwrap_or_else(|err| {
+		panic!("failed to read directory {}: {err}", dir.display());
+	});
+	for entry in entries {
+		let entry = entry.expect("failed to read directory entry");
+		let path = entry.path();
+		let file_type = entry.file_type().expect("failed to inspect file type");
+		if file_type.is_symlink() {
+			continue;
+		}
+		if file_type.is_dir() {
+			let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+				continue;
+			};
+			if matches!(
+				name,
+				".git"
+					| ".devenv" | ".direnv"
+					| ".leptoskit" | ".gradle"
+					| "target" | "dist"
+					| "build" | "Pods"
+					| "node_modules"
+			) {
+				continue;
+			}
+			walk_markdown(root, &path, out);
+		} else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+			let rel = path.strip_prefix(root).unwrap_or(&path);
+			out.push(rel.to_path_buf());
+		}
+	}
+}
+
+/// Strips fenced code blocks (triple backticks or tildes) line by line while
+/// preserving line count so diagnostics report exact 1-based line numbers.
+fn strip_fenced_code_blocks(markdown: &str) -> Vec<Option<&str>> {
+	let mut fence: Option<(char, usize)> = None;
+	let mut lines = Vec::new();
+
+	for line in markdown.lines() {
+		let trimmed = line.trim_start();
+		if let Some((fence_char, fence_len)) = fence {
+			let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+			if count >= fence_len && trimmed[count..].trim().is_empty() {
+				fence = None;
+			}
+			lines.push(None);
+			continue;
+		}
+
+		let first = trimmed.chars().next();
+		if let Some(ch @ ('`' | '~')) = first {
+			let count = trimmed.chars().take_while(|&c| c == ch).count();
+			if count >= 3 {
+				fence = Some((ch, count));
+				lines.push(None);
+				continue;
+			}
+		}
+
+		lines.push(Some(line));
+	}
+
+	lines
+}
+
+/// Removes inline backtick spans from a single Markdown line so code literals
+/// such as `[foo](bar)` inside backticks are not parsed as links.
+fn strip_inline_code(line: &str) -> String {
+	let bytes = line.as_bytes();
+	let mut out = String::with_capacity(line.len());
+	let mut i = 0;
+
+	while i < bytes.len() {
+		if bytes[i] == b'`' {
+			let start = i;
+			while i < bytes.len() && bytes[i] == b'`' {
+				i += 1;
+			}
+			let tick_len = i - start;
+			let mut closed = false;
+			while i < bytes.len() {
+				if bytes[i] == b'`' {
+					let close_start = i;
+					while i < bytes.len() && bytes[i] == b'`' {
+						i += 1;
+					}
+					if i - close_start == tick_len {
+						closed = true;
+						break;
+					}
+				} else {
+					i += 1;
+				}
+			}
+			if !closed {
+				out.push_str(&line[start..]);
+				break;
+			}
+		} else {
+			let ch = line[i..].chars().next().expect("valid UTF-8 char");
+			out.push(ch);
+			i += ch.len_utf8();
+		}
+	}
+
+	out
+}
+
+/// Extracts inline Markdown link targets (`[label](target)`) from a line whose
+/// inline code spans have already been stripped.
+fn extract_markdown_links(line: &str) -> Vec<String> {
+	let mut targets = Vec::new();
+	let bytes = line.as_bytes();
+	let mut i = 0;
+
+	while i < bytes.len() {
+		if bytes[i] == b'[' {
+			let mut depth = 1usize;
+			let mut j = i + 1;
+			while j < bytes.len() && depth > 0 {
+				match bytes[j] {
+					b'\\' => j += 2,
+					b'[' => {
+						depth += 1;
+						j += 1;
+					}
+					b']' => {
+						depth -= 1;
+						j += 1;
+					}
+					_ => j += 1,
+				}
+			}
+			if depth == 0 && j < bytes.len() && bytes[j] == b'(' {
+				let target_start = j + 1;
+				let mut paren_depth = 1usize;
+				let mut k = target_start;
+				while k < bytes.len() && paren_depth > 0 {
+					match bytes[k] {
+						b'\\' => k += 2,
+						b'(' => {
+							paren_depth += 1;
+							k += 1;
+						}
+						b')' => {
+							paren_depth -= 1;
+							if paren_depth == 0 {
+								break;
+							}
+							k += 1;
+						}
+						_ => k += 1,
+					}
+				}
+				if paren_depth == 0 {
+					let raw = line[target_start..k].trim();
+					let cleaned = raw
+						.split_whitespace()
+						.next()
+						.unwrap_or("")
+						.trim_start_matches('<')
+						.trim_end_matches('>');
+					if !cleaned.is_empty() {
+						targets.push(cleaned.to_owned());
+					}
+					i = k + 1;
+					continue;
+				}
+			}
+		}
+		i += 1;
+	}
+
+	targets
+}
+
+/// Computes GitHub-style heading anchor slugs for a Markdown document,
+/// including `-1`, `-2` deduplication suffixes for repeated headings.
+fn collect_heading_slugs(markdown: &str) -> BTreeSet<String> {
+	let mut slugs = BTreeSet::new();
+	let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+
+	for line in strip_fenced_code_blocks(markdown).into_iter().flatten() {
+		let trimmed = line.trim_start();
+		let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+		if (1..=6).contains(&hashes) {
+			let rest = &trimmed[hashes..];
+			if !rest.starts_with(' ') && !rest.starts_with('\t') {
+				continue;
+			}
+			let heading = rest.trim().trim_end_matches('#').trim();
+			let base = github_slug(heading);
+			if base.is_empty() {
+				continue;
+			}
+			let seen = counts.entry(base.clone()).or_insert(0);
+			let slug = if *seen == 0 {
+				base
+			} else {
+				format!("{base}-{seen}")
+			};
+			*seen += 1;
+			slugs.insert(slug);
+		}
+	}
+
+	slugs
+}
+
+fn github_slug(heading: &str) -> String {
+	// Strip simple inline Markdown formatting (`code`, **bold**, [link](url)).
+	let mut plain = String::with_capacity(heading.len());
+	let chars: Vec<char> = heading.chars().collect();
+	let mut i = 0;
+	while i < chars.len() {
+		match chars[i] {
+			'`' | '*' | '_' => i += 1,
+			'[' => {
+				let mut j = i + 1;
+				while j < chars.len() && chars[j] != ']' {
+					j += 1;
+				}
+				if j + 1 < chars.len() && chars[j + 1] == '(' {
+					for &c in &chars[i + 1..j] {
+						if !matches!(c, '`' | '*' | '_') {
+							plain.push(c);
+						}
+					}
+					let mut k = j + 2;
+					while k < chars.len() && chars[k] != ')' {
+						k += 1;
+					}
+					i = k + 1;
+				} else {
+					plain.push('[');
+					i += 1;
+				}
+			}
+			c => {
+				plain.push(c);
+				i += 1;
+			}
+		}
+	}
+
+	let mut slug = String::new();
+	for ch in plain.to_lowercase().chars() {
+		if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+			slug.push(ch);
+		} else if ch.is_whitespace() {
+			slug.push('-');
+		}
+	}
+	slug
+}
+
+fn parse_devenv_scripts(devenv_nix: &str) -> BTreeSet<String> {
+	let mut scripts = BTreeSet::new();
+	let Some(start) = devenv_nix.find("scripts = {") else {
+		panic!("devenv.nix is missing `scripts = {{`");
+	};
+	for line in devenv_nix[start..].lines().skip(1) {
+		let trimmed = line.trim();
+		if let Some(rest) = trimmed.strip_prefix('"')
+			&& let Some((name, after)) = rest.split_once('"')
+			&& after.trim_start().starts_with("= {")
+		{
+			scripts.insert(name.to_owned());
+		}
+	}
+	scripts
+}
+
+fn parse_local_ci_lanes(local_ci_sh: &str) -> BTreeSet<String> {
+	let mut lanes = BTreeSet::new();
+	let mut in_array = false;
+	for line in local_ci_sh.lines() {
+		let trimmed = line.trim();
+		if trimmed.starts_with("DEFAULT_LANES=(") || trimmed.starts_with("OPT_IN_LANES=(") {
+			in_array = true;
+			continue;
+		}
+		if in_array {
+			if trimmed == ")" {
+				in_array = false;
+				continue;
+			}
+			if let Some(rest) = trimmed.strip_prefix('"')
+				&& let Some((lane, _)) = rest.split_once('"')
+			{
+				lanes.insert(lane.to_owned());
+			}
+		}
+	}
+	lanes
+}
+
+fn extract_toml_string(toml: &str, section: &str, key: &str) -> Option<String> {
+	let mut in_section = false;
+	let header = format!("[{section}]");
+	for line in toml.lines() {
+		let trimmed = line.trim();
+		if trimmed.starts_with('[') {
+			in_section = trimmed == header;
+			continue;
+		}
+		if !in_section {
+			continue;
+		}
+		if let Some(rest) = trimmed.strip_prefix(key) {
+			let rest = rest.trim_start();
+			if let Some(val) = rest.strip_prefix('=') {
+				let val = val.trim();
+				if let Some(unquoted) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+					return Some(unquoted.to_owned());
+				}
+				return Some(val.to_owned());
+			}
+		}
+	}
+	None
+}
+
+fn extract_nix_binding(nix: &str, name: &str) -> Option<String> {
+	let prefix = format!("{name} = \"");
+	for line in nix.lines() {
+		let trimmed = line.trim();
+		if let Some(rest) = trimmed.strip_prefix(&prefix)
+			&& let Some((val, _)) = rest.split_once("\";")
+		{
+			return Some(val.to_owned());
+		}
+	}
+	None
+}
+
+fn extract_nix_int(nix: &str, name: &str) -> Option<String> {
+	let prefix = format!("{name} = ");
+	for line in nix.lines() {
+		let trimmed = line.trim();
+		if let Some(rest) = trimmed.strip_prefix(&prefix)
+			&& let Some((val, _)) = rest.split_once(';')
+			&& val.chars().all(|c| c.is_ascii_digit())
+		{
+			return Some(val.to_owned());
+		}
+	}
+	None
+}
+
+#[test]
+fn markdown_relative_links_and_anchors_exist() {
+	let root = repo_root();
+	let files = collect_markdown_files(&root);
+	assert!(!files.is_empty(), "expected Markdown files in repository");
+
+	let mut slug_cache: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+	let mut errors = Vec::new();
+
+	for rel in &files {
+		let full = root.join(rel);
+		let content = fs::read_to_string(&full)
+			.unwrap_or_else(|err| panic!("failed to read {}: {err}", rel.display()));
+
+		for (idx, line_opt) in strip_fenced_code_blocks(&content).into_iter().enumerate() {
+			let Some(line) = line_opt else {
+				continue;
+			};
+			let stripped = strip_inline_code(line);
+			for target in extract_markdown_links(&stripped) {
+				if target.starts_with("http://")
+					|| target.starts_with("https://")
+					|| target.starts_with("mailto:")
+				{
+					continue;
+				}
+				let (path_part, anchor_part) = match target.split_once('#') {
+					Some((p, a)) => (p, Some(a)),
+					None => (target.as_str(), None),
+				};
+
+				let resolved = if path_part.is_empty() {
+					full.clone()
+				} else {
+					full.parent().unwrap_or(&root).join(path_part)
+				};
+
+				if !resolved.exists() {
+					errors.push(format!(
+						"{}:{}: broken link target `{target}` (resolved to {})",
+						rel.display(),
+						idx + 1,
+						resolved.display()
+					));
+					continue;
+				}
+
+				if let Some(anchor) = anchor_part
+					&& resolved.is_file()
+					&& resolved.extension().and_then(|e| e.to_str()) == Some("md")
+				{
+					let canonical = resolved.canonicalize().unwrap_or(resolved);
+					let slugs = slug_cache.entry(canonical.clone()).or_insert_with(|| {
+						let target_md = fs::read_to_string(&canonical).unwrap_or_default();
+						collect_heading_slugs(&target_md)
+					});
+					if !slugs.contains(anchor) {
+						errors.push(format!(
+							"{}:{}: broken heading anchor `{target}` (missing `#{anchor}` in {})",
+							rel.display(),
+							idx + 1,
+							canonical.display()
+						));
+					}
+				}
+			}
+		}
+	}
+
+	assert!(
+		errors.is_empty(),
+		"Broken Markdown links or anchors:\n{}",
+		errors.join("\n")
+	);
+}
+
+#[test]
+fn no_stale_verily_kit_or_retired_dart_paths_in_docs() {
+	let root = repo_root();
+	let files = collect_markdown_files(&root);
+	let mut errors = Vec::new();
+
+	for rel in &files {
+		let content = fs::read_to_string(root.join(rel))
+			.unwrap_or_else(|err| panic!("failed to read {}: {err}", rel.display()));
+		let is_port_history = rel == Path::new("docs/leptoskit-port.md");
+
+		for (idx, line) in content.lines().enumerate() {
+			if line.contains("verily_kit/") {
+				errors.push(format!(
+					"{}:{}: stale `verily_kit/` subfolder path: {line}",
+					rel.display(),
+					idx + 1
+				));
+			}
+			if !is_port_history {
+				for retired in ["verily_server/", "verily_flutter/", "verily_client/"] {
+					if line.contains(retired) {
+						errors.push(format!(
+							"{}:{}: stale retired path `{retired}`: {line}",
+							rel.display(),
+							idx + 1
+						));
+					}
+				}
+			}
+		}
+	}
+
+	assert!(
+		errors.is_empty(),
+		"Stale repository paths found in docs:\n{}",
+		errors.join("\n")
+	);
+}
+
+#[test]
+fn documented_devenv_scripts_exist_in_devenv_nix() {
+	let root = repo_root();
+	let devenv_nix =
+		fs::read_to_string(root.join("devenv.nix")).expect("failed to read devenv.nix");
+	let scripts = parse_devenv_scripts(&devenv_nix);
+	assert!(
+		!scripts.is_empty(),
+		"expected devenv.nix to define at least one script"
+	);
+
+	let mut errors = Vec::new();
+	for rel in collect_markdown_files(&root) {
+		let content = fs::read_to_string(root.join(&rel))
+			.unwrap_or_else(|err| panic!("failed to read {}: {err}", rel.display()));
+		for (idx, line) in content.lines().enumerate() {
+			let mut search = line;
+			while let Some(pos) = search.find("devenv shell ") {
+				let after = &search[pos + "devenv shell ".len()..];
+				let token = after
+					.split(|c: char| c.is_whitespace() || matches!(c, '`' | '\'' | '"' | ')' | ','))
+					.next()
+					.unwrap_or("");
+				if !token.is_empty()
+					&& !token.starts_with('-')
+					&& !token.contains('<')
+					&& !token.contains('>')
+					&& !scripts.contains(token)
+				{
+					errors.push(format!(
+						"{}:{}: undocumented or missing devenv script `{token}`",
+						rel.display(),
+						idx + 1
+					));
+				}
+				search = after;
+			}
+		}
+	}
+
+	assert!(
+		errors.is_empty(),
+		"Docs reference devenv scripts missing from devenv.nix:\n{}",
+		errors.join("\n")
+	);
+}
+
+#[test]
+fn documented_local_ci_lanes_match_script() {
+	let root = repo_root();
+	let local_ci_sh =
+		fs::read_to_string(root.join("tool/local_ci.sh")).expect("failed to read tool/local_ci.sh");
+	let lanes = parse_local_ci_lanes(&local_ci_sh);
+	assert!(
+		!lanes.is_empty(),
+		"expected tool/local_ci.sh to define lanes"
+	);
+
+	let local_ci_doc =
+		fs::read_to_string(root.join("docs/local-ci.md")).expect("failed to read docs/local-ci.md");
+	for lane in &lanes {
+		let needle = format!("`{lane}`");
+		assert!(
+			local_ci_doc.contains(&needle),
+			"docs/local-ci.md must document local CI lane `{lane}`"
+		);
+	}
+
+	for rel in collect_markdown_files(&root) {
+		let content = fs::read_to_string(root.join(&rel))
+			.unwrap_or_else(|err| panic!("failed to read {}: {err}", rel.display()));
+		for (idx, line) in content.lines().enumerate() {
+			let mut search = line;
+			while let Some(pos) = search.find("--lane=") {
+				let after = &search[pos + "--lane=".len()..];
+				let token = after
+					.split(|c: char| c.is_whitespace() || matches!(c, '`' | '\'' | '"' | ')' | ','))
+					.next()
+					.unwrap_or("");
+				if !token.is_empty() && !token.contains('<') && !lanes.contains(token) {
+					panic!(
+						"{}:{}: `--lane={token}` is not registered in tool/local_ci.sh",
+						rel.display(),
+						idx + 1
+					);
+				}
+				search = after;
+			}
+		}
+	}
+}
+
+#[test]
+fn mdt_templates_and_consumers_are_balanced_and_used() {
+	let root = repo_root();
+	let files = collect_markdown_files(&root);
+
+	let mut providers = BTreeSet::new();
+	let mut consumed = BTreeSet::new();
+	let mut errors = Vec::new();
+
+	for rel in &files {
+		let is_template = rel.to_string_lossy().ends_with(".t.md");
+		if !is_template {
+			continue;
+		}
+		let content = fs::read_to_string(root.join(rel))
+			.unwrap_or_else(|err| panic!("failed to read {}: {err}", rel.display()));
+		let mut open: Option<String> = None;
+		for (idx, line) in content.lines().enumerate() {
+			let trimmed = line.trim();
+			if let Some(name) = trimmed
+				.strip_prefix("<!-- {@")
+				.and_then(|s| s.strip_suffix("} -->"))
+			{
+				if let Some(prev) = &open {
+					errors.push(format!(
+						"{}:{}: nested provider `{name}` while `{prev}` is still open",
+						rel.display(),
+						idx + 1
+					));
+				}
+				providers.insert(name.to_owned());
+				open = Some(name.to_owned());
+			} else if let Some(name) = trimmed
+				.strip_prefix("<!-- {/")
+				.and_then(|s| s.strip_suffix("} -->"))
+			{
+				if open.as_deref() != Some(name) {
+					errors.push(format!(
+						"{}:{}: closing `{{/{name}}}` does not match open provider `{open:?}`",
+						rel.display(),
+						idx + 1
+					));
+				}
+				open = None;
+			}
+		}
+		if let Some(prev) = open {
+			errors.push(format!("{}: unclosed provider `{prev}`", rel.display()));
+		}
+	}
+
+	assert!(
+		!providers.is_empty(),
+		"expected at least one mdt template provider under templates/*.t.md"
+	);
+
+	for rel in &files {
+		if rel.to_string_lossy().ends_with(".t.md") {
+			continue;
+		}
+		let content = fs::read_to_string(root.join(rel))
+			.unwrap_or_else(|err| panic!("failed to read {}: {err}", rel.display()));
+		let mut open: Option<(String, usize, bool)> = None;
+
+		for (idx, line) in content.lines().enumerate() {
+			let trimmed = line.trim();
+			if let Some(name) = trimmed
+				.strip_prefix("<!-- {=")
+				.and_then(|s| s.strip_suffix("} -->"))
+			{
+				if let Some((prev, _, _)) = &open {
+					errors.push(format!(
+						"{}:{}: nested consumer `{name}` while `{prev}` is still open",
+						rel.display(),
+						idx + 1
+					));
+				}
+				if !providers.contains(name) {
+					errors.push(format!(
+						"{}:{}: consumer `{{={name}}}` has no matching provider in templates/",
+						rel.display(),
+						idx + 1
+					));
+				}
+				consumed.insert(name.to_owned());
+				open = Some((name.to_owned(), idx + 1, false));
+			} else if let Some(name) = trimmed
+				.strip_prefix("<!-- {/")
+				.and_then(|s| s.strip_suffix("} -->"))
+			{
+				match open.take() {
+					Some((prev, open_line, has_content)) if prev == name => {
+						if !has_content {
+							errors.push(format!(
+								"{}:{open_line}: consumer `{{={name}}}` is empty; run `mdt update`",
+								rel.display()
+							));
+						}
+					}
+					other => {
+						errors.push(format!(
+							"{}:{}: closing `{{/{name}}}` does not match `{other:?}`",
+							rel.display(),
+							idx + 1
+						));
+					}
+				}
+			} else if let Some((_, _, has_content)) = &mut open
+				&& !trimmed.is_empty()
+			{
+				*has_content = true;
+			}
+		}
+
+		if let Some((prev, open_line, _)) = open {
+			errors.push(format!(
+				"{}:{open_line}: unclosed consumer `{{={prev}}}`",
+				rel.display()
+			));
+		}
+	}
+
+	for provider in &providers {
+		if !consumed.contains(provider) {
+			errors.push(format!(
+				"mdt provider `{{@{provider}}}` is defined in templates/ but never consumed"
+			));
+		}
+	}
+
+	assert!(
+		errors.is_empty(),
+		"mdt template/consumer validation failed:\n{}",
+		errors.join("\n")
+	);
+}
+
+#[test]
+fn manifest_ports_bundle_id_and_leptoskit_rev_stay_in_sync() {
+	let root = repo_root();
+	let leptoskit_toml =
+		fs::read_to_string(root.join("leptoskit.toml")).expect("failed to read leptoskit.toml");
+	let devenv_nix =
+		fs::read_to_string(root.join("devenv.nix")).expect("failed to read devenv.nix");
+	let cargo_toml =
+		fs::read_to_string(root.join("Cargo.toml")).expect("failed to read Cargo.toml");
+	let dockerfile =
+		fs::read_to_string(root.join("Dockerfile")).expect("failed to read Dockerfile");
+	let release_yml = fs::read_to_string(root.join(".github/workflows/release.yml"))
+		.expect("failed to read .github/workflows/release.yml");
+
+	let kit_port = extract_toml_string(&leptoskit_toml, "serve", "port")
+		.expect("serve.port in leptoskit.toml");
+	let nix_kit_port = extract_nix_binding(&devenv_nix, "kitPort").expect("kitPort in devenv.nix");
+	assert_eq!(
+		kit_port, nix_kit_port,
+		"leptoskit.toml serve.port and devenv.nix kitPort diverged"
+	);
+
+	let bundle_id = extract_toml_string(&leptoskit_toml, "native", "package_id")
+		.expect("native.package_id in leptoskit.toml");
+	let nix_app_id = extract_nix_binding(&devenv_nix, "appId").expect("appId in devenv.nix");
+	assert_eq!(
+		bundle_id, nix_app_id,
+		"leptoskit.toml native.package_id and devenv.nix appId diverged"
+	);
+
+	let site_port = extract_nix_binding(&devenv_nix, "sitePort").expect("sitePort in devenv.nix");
+	let postgres_port =
+		extract_nix_int(&devenv_nix, "postgresPort").expect("postgresPort in devenv.nix");
+
+	for doc in ["README.md", "AGENTS.md"] {
+		let text = fs::read_to_string(root.join(doc)).expect("failed to read doc");
+		assert!(
+			text.contains(&kit_port),
+			"{doc} must mention LeptosKit server port {kit_port}"
+		);
+		assert!(
+			text.contains(&site_port),
+			"{doc} must mention landing page port {site_port}"
+		);
+		assert!(
+			text.contains(&postgres_port),
+			"{doc} must mention Postgres port {postgres_port}"
+		);
+		assert!(
+			text.contains(&bundle_id),
+			"{doc} must mention bundle id {bundle_id}"
+		);
+	}
+
+	let leptoskit_rev =
+		extract_nix_binding(&devenv_nix, "leptoskitRev").expect("leptoskitRev in devenv.nix");
+	assert_eq!(
+		leptoskit_rev.len(),
+		40,
+		"leptoskitRev in devenv.nix must be a full 40-char commit SHA"
+	);
+	assert!(
+		dockerfile.contains(&leptoskit_rev),
+		"Dockerfile must pin the same leptoskit rev ({leptoskit_rev}) as devenv.nix"
+	);
+	assert!(
+		release_yml.contains(&leptoskit_rev),
+		".github/workflows/release.yml must pin the same leptoskit rev ({leptoskit_rev}) as devenv.nix"
+	);
+
+	let mut cargo_leptoskit_revs = BTreeSet::new();
+	for line in cargo_toml.lines() {
+		if line.contains("https://github.com/leptoskit/leptoskit")
+			&& let Some((_, rest)) = line.split_once("rev = \"")
+			&& let Some((rev, _)) = rest.split_once('"')
+		{
+			cargo_leptoskit_revs.insert(rev.to_owned());
+		}
+	}
+	assert_eq!(
+		cargo_leptoskit_revs,
+		BTreeSet::from([leptoskit_rev]),
+		"every leptoskit dependency and [patch.crates-io] entry in Cargo.toml must share one rev matching devenv.nix"
+	);
+}

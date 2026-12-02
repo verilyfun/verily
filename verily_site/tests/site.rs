@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use verily_site::SiteConfig;
 use verily_site::brand;
 
-const BRAND_MARK: &str = include_str!("../../../brand/verily-mark.svg");
+const BRAND_MARK: &str = include_str!("../../brand/verily-mark.svg");
 
 fn page() -> String {
 	verily_site::document(&SiteConfig::default())

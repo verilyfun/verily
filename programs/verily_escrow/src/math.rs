@@ -10,6 +10,16 @@ use crate::state::RELEASED_BITMAP_BYTES;
 
 /// The whole budget an escrow locks: `amount_per_payout × max_payouts`.
 ///
+/// # Examples
+///
+/// ```
+/// use verily_escrow::errors::EscrowError;
+/// use verily_escrow::math::escrow_budget;
+///
+/// assert_eq!(escrow_budget(500_000, 10), Ok(5_000_000));
+/// assert_eq!(escrow_budget(u64::MAX, 2), Err(EscrowError::BudgetOverflow));
+/// ```
+///
 /// # Errors
 ///
 /// [`EscrowError::BudgetOverflow`] when the product does not fit in a `u64`.
@@ -33,6 +43,15 @@ pub fn refund_after(expires_at: i64, refund_delay: u32) -> Result<i64, EscrowErr
 
 /// The expiry after the creator ends an escrow at `now`. It never moves
 /// later, so ending an escrow can never extend it.
+///
+/// # Examples
+///
+/// ```
+/// use verily_escrow::math::ended_expiry;
+///
+/// assert_eq!(ended_expiry(1_000, 750), 750);
+/// assert_eq!(ended_expiry(1_000, 1_500), 1_000);
+/// ```
 #[must_use]
 pub const fn ended_expiry(expires_at: i64, now: i64) -> i64 {
 	if now < expires_at { now } else { expires_at }
@@ -60,6 +79,23 @@ pub fn is_released(bitmap: &[u8; RELEASED_BITMAP_BYTES], index: u16) -> bool {
 }
 
 /// Mark payout `index` released in `bitmap`.
+///
+/// # Examples
+///
+/// ```
+/// use verily_escrow::errors::EscrowError;
+/// use verily_escrow::math::{is_released, mark_released};
+/// use verily_escrow::state::RELEASED_BITMAP_BYTES;
+///
+/// let mut bitmap = [0u8; RELEASED_BITMAP_BYTES];
+/// assert!(!is_released(&bitmap, 3));
+/// assert_eq!(mark_released(&mut bitmap, 3), Ok(()));
+/// assert!(is_released(&bitmap, 3));
+/// assert_eq!(
+///     mark_released(&mut bitmap, 3),
+///     Err(EscrowError::PayoutAlreadyReleased)
+/// );
+/// ```
 ///
 /// # Errors
 ///

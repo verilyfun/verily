@@ -36,7 +36,6 @@ let
   # strips that path before clang starts.
   pinaLintCc = if pkgs.stdenv.isDarwin then "/usr/bin/cc" else "${pkgs.stdenv.cc}/bin/cc";
   pinaLintCxx = if pkgs.stdenv.isDarwin then "/usr/bin/c++" else "${pkgs.stdenv.cc}/bin/c++";
-  kitDir = "verily_kit";
   appId = "fun.verily.app";
   kitPort = "8184";
   sitePort = "8183";
@@ -88,6 +87,7 @@ in
       shfmt
       rustToolchain
       extra.agave
+      pinaPkgs.mdt
       pinaPkgs.pina
       extra.sbpf-linker
     ]
@@ -211,7 +211,7 @@ in
         export DATABASE_URL="''${DATABASE_URL:-postgres://postgres@127.0.0.1:$postgres_port/verily}"
         export VERILY_PORT="''${VERILY_PORT:-${kitPort}}"
         ${onePasswordSandbox}
-        cd "$DEVENV_ROOT/${kitDir}"
+        cd "$DEVENV_ROOT"
         exec monosecret run --profile default --reason "start Verily LeptosKit server" -- \
           ${rustToolchain}/bin/cargo run --bin verily-kit
       '';
@@ -229,7 +229,7 @@ in
         ${resolvePostgresPort}
         export DATABASE_URL="''${DATABASE_URL:-postgres://postgres@127.0.0.1:$postgres_port/verily}"
         ${onePasswordSandbox}
-        cd "$DEVENV_ROOT/${kitDir}"
+        cd "$DEVENV_ROOT"
         exec lk dev "$@"
       '';
       description = "Run the Verily LeptosKit development loop (web + server + live reload).";
@@ -240,9 +240,8 @@ in
         set -euo pipefail
         ${onePasswordSandbox}
         cd "$DEVENV_ROOT"
+        monosecret check --profile default --reason "validate Verily default development secrets"
         monosecret check --profile development --reason "validate Verily development secrets"
-        cd "$DEVENV_ROOT/${kitDir}"
-        monosecret check --profile default --reason "validate verily_kit development secrets"
       '';
       description = "Validate the dotenv-first Monosecret development profiles without printing values.";
       binary = "bash";
@@ -281,7 +280,7 @@ in
           echo "Verily server did not open port ${kitPort} in time. Check: devenv processes logs server:up" >&2
           exit 1
         fi
-        cd "$DEVENV_ROOT/${kitDir}"
+        cd "$DEVENV_ROOT"
         export VERILY_API_ORIGIN="http://127.0.0.1:${kitPort}"
         exec lk run android --device "$device_id"
       '';
@@ -321,16 +320,16 @@ in
       exec = ''
         set -euo pipefail
         cd "$DEVENV_ROOT"
-        mkdir -p target/deploy target/idl
+        mkdir -p "$DEVENV_ROOT/target/deploy" "$DEVENV_ROOT/target/idl"
         cargo-build-sbf \
           --lto \
-          --manifest-path programs/verily_escrow_sbf/Cargo.toml \
-          --sbf-out-dir target/deploy \
+          --manifest-path "$DEVENV_ROOT/programs/verily_escrow_sbf/Cargo.toml" \
+          --sbf-out-dir "$DEVENV_ROOT/target/deploy" \
           --no-default-features \
           --features bpf-entrypoint
         pina idl \
-          --path programs/verily_escrow \
-          --output target/idl/verily_escrow.json
+          --path "$DEVENV_ROOT/programs/verily_escrow" \
+          --output "$DEVENV_ROOT/target/idl/verily_escrow.json"
       '';
       description = "Build the reward escrow program with Agave's pinned SBF toolchain and refresh its Pina IDL.";
       binary = "bash";
@@ -342,8 +341,9 @@ in
     "test:kit" = {
       exec = ''
         set -euo pipefail
-        cd "$DEVENV_ROOT/${kitDir}"
+        cd "$DEVENV_ROOT"
         ${rustToolchain}/bin/cargo check --bin verily-kit --locked
+        ${rustToolchain}/bin/cargo test -p verily_kit --test docs --locked
         ${rustToolchain}/bin/cargo test \
           -p verily_shared \
           -p verily_api \
@@ -356,8 +356,20 @@ in
           -p verily_backend \
           -p verily_app \
           --locked
+        ${rustToolchain}/bin/cargo test \
+          -p verily_shared \
+          -p verily_api \
+          -p verily_ink \
+          -p verily_site \
+          -p verily_attest \
+          -p verily_capture \
+          -p verily_verification \
+          -p verily_rewards \
+          -p verily_backend \
+          -p verily_app \
+          --doc --locked
       '';
-      description = "Check the verily-kit server binary and run every portable crate test suite in verily_kit.";
+      description = "Check the verily-kit server binary and run every workspace, documentation, and doctest suite.";
       binary = "bash";
       packages = [ rustToolchain ];
     };
@@ -365,13 +377,14 @@ in
       exec = ''
         set -euo pipefail
         cd "$DEVENV_ROOT"
-        ${rustToolchain}/bin/cargo test -p verily_escrow --locked
+        ${rustToolchain}/bin/cargo test --manifest-path programs/Cargo.toml -p verily_escrow --locked
+        ${rustToolchain}/bin/cargo test --manifest-path programs/Cargo.toml -p verily_escrow --doc --locked
         build:escrow
         RUST_LOG="''${RUST_LOG:-error}" ${rustToolchain}/bin/cargo test \
           --manifest-path programs/verily_escrow/tests/mollusk/Cargo.toml \
           --locked
       '';
-      description = "Build the reward escrow program and run its unit and Mollusk suites.";
+      description = "Build the reward escrow program and run its unit, doctest, and Mollusk suites.";
       binary = "bash";
       packages = [
         rustToolchain
@@ -384,7 +397,7 @@ in
         test:kit
         test:escrow
       '';
-      description = "Run verily_kit and reward escrow program test suites.";
+      description = "Run the LeptosKit workspace and reward escrow program test suites.";
       binary = "bash";
       packages = [
         config.scripts."test:kit".scriptPackage
@@ -400,7 +413,7 @@ in
           exit 69
         fi
         export BUILDAH_FORMAT=docker
-        docker build --platform linux/amd64 --file verily_kit/Dockerfile --tag verily-kit:local .
+        docker build --platform linux/amd64 --file Dockerfile --tag verily-kit:local .
 
         free_port() {
           local port="$1"
@@ -412,7 +425,8 @@ in
         export VERILY_POSTGRES_PORT="$(free_port 18191)"
         export VERILY_KIT_PORT="$(free_port 18184)"
         secret() { openssl rand -base64 "$1"; }
-        export AUTH_ENCRYPTION_KEYS="$(openssl rand -hex 32)"
+        key_b64="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
+        export AUTH_ENCRYPTION_KEYS="2026-12:''${key_b64}"
         export VERILY_ABUSE_RISK_SALT="$(secret 32)"
         export VERILY_RECEIPT_SIGNING_PRIVATE_KEY="$(secret 32)"
         export VERILY_EVIDENCE_STORAGE_MODE="b2"
@@ -422,7 +436,7 @@ in
         export VERILY_B2_KEY_ID="image-check"
         export VERILY_B2_APPLICATION_KEY="$(secret 24)"
 
-        compose=(docker compose --file "$DEVENV_ROOT/${kitDir}/docker-compose.yaml"
+        compose=(docker compose --file "$DEVENV_ROOT/docker-compose.yaml"
           --project-name verily-image-check --profile server)
         trap '"''${compose[@]}" down --volumes >/dev/null 2>&1 || true' EXIT
         "''${compose[@]}" up --detach --no-build server
@@ -454,17 +468,17 @@ in
     "site:build" = {
       exec = ''
         set -euo pipefail
-        out="''${1:-$DEVENV_ROOT/${kitDir}/dist/site}"
-        cd "$DEVENV_ROOT/${kitDir}"
+        out="''${1:-$DEVENV_ROOT/dist/site}"
+        cd "$DEVENV_ROOT"
         ${rustToolchain}/bin/cargo run --release --package verily_site -- "$out"
       '';
-      description = "Render verily.fun, the landing page, to static files (default verily_kit/dist/site).";
+      description = "Render verily.fun, the landing page, to static files (default dist/site).";
       binary = "bash";
     };
     "site:serve" = {
       exec = ''
         set -euo pipefail
-        out="$DEVENV_ROOT/${kitDir}/dist/site"
+        out="$DEVENV_ROOT/dist/site"
         site:build "$out"
         echo "verily.fun on http://127.0.0.1:${sitePort}"
         ${pkgs.python3}/bin/python3 -m http.server ${sitePort} --bind 127.0.0.1 --directory "$out"
@@ -472,6 +486,30 @@ in
       description = "Render the landing page and serve it on port ${sitePort}.";
       binary = "bash";
       packages = [ config.scripts."site:build".scriptPackage ];
+    };
+    "docs:sync" = {
+      exec = ''
+        set -euo pipefail
+        cd "$DEVENV_ROOT"
+        mdt update --path "$DEVENV_ROOT"
+      '';
+      description = "Synchronize reusable documentation blocks with mdt.";
+      binary = "bash";
+      packages = [ pinaPkgs.mdt ];
+    };
+    "docs:check" = {
+      exec = ''
+        set -euo pipefail
+        cd "$DEVENV_ROOT"
+        mdt check --path "$DEVENV_ROOT"
+        ${rustToolchain}/bin/cargo test --test docs --locked
+      '';
+      description = "Verify mdt-managed documentation blocks and run documentation integrity tests.";
+      binary = "bash";
+      packages = [
+        pinaPkgs.mdt
+        rustToolchain
+      ];
     };
     "lint:kit" = {
       exec = ''
@@ -481,16 +519,16 @@ in
           echo "  cargo install --git https://github.com/leptoskit/leptoskit --rev ${leptoskitRev} leptoskit_cli --locked" >&2
           exit 1
         fi
-        cd "$DEVENV_ROOT/${kitDir}"
+        cd "$DEVENV_ROOT"
         lk lint
       '';
-      description = "Lint the verily_kit workspace with LeptosKit.";
+      description = "Lint the root LeptosKit workspace with LeptosKit.";
       binary = "bash";
     };
     "audit:rust" = {
       exec = ''
         set -euo pipefail
-        cd "$DEVENV_ROOT"
+        cd "$DEVENV_ROOT/programs"
         dependency_graph="$(${rustToolchain}/bin/cargo tree \
           --workspace \
           --all-features \
@@ -517,8 +555,10 @@ in
         set -euo pipefail
         audit:rust
         ${rustToolchain}/bin/cargo clippy \
+          --manifest-path "$DEVENV_ROOT/programs/Cargo.toml" \
           --workspace \
           --all-targets \
+          --locked \
           -- \
           -D warnings
         ${rustToolchain}/bin/cargo clippy \
@@ -551,7 +591,7 @@ in
         RUSTFMT=${rustToolchain}/bin/rustfmt \
           ${rustToolchain}/bin/cargo fmt --all -- --check
         RUSTFMT=${rustToolchain}/bin/rustfmt \
-          ${rustToolchain}/bin/cargo fmt --manifest-path "$DEVENV_ROOT/${kitDir}/Cargo.toml" --all -- --check
+          ${rustToolchain}/bin/cargo fmt --manifest-path "$DEVENV_ROOT/programs/Cargo.toml" --all -- --check
       '';
       description = "Check project formatting with the pinned toolchains.";
       binary = "bash";
@@ -565,9 +605,9 @@ in
       exec = ''
         set -e
         mapfile -t kotlin_files < <(
-          find "$DEVENV_ROOT/${kitDir}/android" \
-            "$DEVENV_ROOT/${kitDir}/verily_attest/android" \
-            "$DEVENV_ROOT/${kitDir}/verily_capture/android" \
+          find "$DEVENV_ROOT/android" \
+            "$DEVENV_ROOT/verily_attest/android" \
+            "$DEVENV_ROOT/verily_capture/android" \
             \( -name '*.kt' -o -name '*.kts' \) -type f 2>/dev/null | sort
         )
         if [ "''${#kotlin_files[@]}" -gt 0 ]; then
@@ -578,9 +618,9 @@ in
             echo "Skipping swiftlint (requires full Xcode for sourcekitd; Command Line Tools only)."
           else
             swiftlint lint --strict \
-              "$DEVENV_ROOT/${kitDir}/ios" \
-              "$DEVENV_ROOT/${kitDir}/verily_attest/apple" \
-              "$DEVENV_ROOT/${kitDir}/verily_capture/apple"
+              "$DEVENV_ROOT/ios" \
+              "$DEVENV_ROOT/verily_attest/apple" \
+              "$DEVENV_ROOT/verily_capture/apple"
           fi
         else
           echo "Skipping swiftlint (not available on this platform)."
@@ -594,14 +634,16 @@ in
       exec = ''
         set -e
         lint:format
+        docs:check
         lint:programs
         lint:native
         lint:kit
       '';
-      description = "Run all lint checks.";
+      description = "Run all lint and documentation checks.";
       binary = "bash";
       packages = [
         config.scripts."lint:format".scriptPackage
+        config.scripts."docs:check".scriptPackage
         config.scripts."lint:programs".scriptPackage
         config.scripts."lint:native".scriptPackage
         config.scripts."lint:kit".scriptPackage
@@ -610,15 +652,22 @@ in
     "fix:format" = {
       exec = ''
         set -e
+        docs:sync
         dprint fmt --config "$DEVENV_ROOT/dprint.json"
         nixfmt devenv.nix
         RUSTFMT=${rustToolchain}/bin/rustfmt \
           ${rustToolchain}/bin/cargo fmt --all
         RUSTFMT=${rustToolchain}/bin/rustfmt \
-          ${rustToolchain}/bin/cargo fmt --manifest-path "$DEVENV_ROOT/${kitDir}/Cargo.toml" --all
+          ${rustToolchain}/bin/cargo fmt --manifest-path "$DEVENV_ROOT/programs/Cargo.toml" --all
       '';
-      description = "Format project files.";
+      description = "Sync mdt-managed docs and format project files.";
       binary = "bash";
+      packages = [
+        config.scripts."docs:sync".scriptPackage
+        pkgs.dprint
+        pkgs.nixfmt
+        rustToolchain
+      ];
     };
     "fix:all" = {
       exec = ''
@@ -632,7 +681,7 @@ in
       exec = ''
         set -e
         ${rustToolchain}/bin/cargo clean
-        ${rustToolchain}/bin/cargo clean --manifest-path "$DEVENV_ROOT/${kitDir}/Cargo.toml"
+        ${rustToolchain}/bin/cargo clean --manifest-path "$DEVENV_ROOT/programs/Cargo.toml"
       '';
       description = "Clean Rust build artifacts.";
       binary = "bash";
