@@ -1,7 +1,7 @@
 # Verily brand files
 
 Every file here matches the canonical brand geometry in
-[`verily_kit/verily_ink/src/brand.rs`](../verily_kit/verily_ink/src/brand.rs).
+[`verily_ink/src/brand.rs`](../verily_ink/src/brand.rs).
 Keep the SVG/PNG assets and `verily_ink` geometry in step so the app, the
 static landing page (`verily_site`), and these files never drift apart.
 
@@ -41,6 +41,11 @@ every size. Read [`docs/brand.md`](../docs/brand.md) before using them.
 
 ## Verification
 
-Run `devenv shell site:build` to regenerate `verily_kit/dist/site` using the
-same brand geometry from `verily_ink`, and `cargo test -p verily_ink -p verily_site`
-inside `verily_kit/` to verify the mark and wordmark invariants.
+<!-- {=verilyBrandVerification} -->
+
+Run `devenv shell site:build` to regenerate `dist/site` using the canonical
+brand geometry and tokens from `verily_ink`, and
+`cargo test -p verily_ink -p verily_site --locked` from the repository root to
+verify the mark, wordmark, and colour-token invariants.
+
+<!-- {/verilyBrandVerification} -->

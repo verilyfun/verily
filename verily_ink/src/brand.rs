@@ -42,6 +42,16 @@ pub const INK: Theme = Theme {
 /// The app's pen: the same paper and ink, with ink as the accent, so the one
 /// filled button on a screen is ink on paper (paper on night) and vermilion
 /// stays for "verified" and the brand.
+///
+/// # Examples
+///
+/// ```
+/// use verily_ink::{APP, INK};
+///
+/// assert_eq!(APP.light.paper, INK.light.paper);
+/// assert_eq!(APP.light.accent, INK.light.ink);
+/// assert_ne!(APP.light.accent, INK.light.accent);
+/// ```
 pub const APP: Theme = Theme {
 	light: Palette {
 		accent: hex(0x34_28_3F),

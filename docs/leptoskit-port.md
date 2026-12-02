@@ -1,10 +1,26 @@
 # Moving Verily to LeptosKit
 
-Verily runs on one Rust stack built on
-[LeptosKit](https://github.com/leptoskit/leptoskit) in `verily_kit/`, paired
-with [`leptoskit/mediapipe`](https://github.com/leptoskit/mediapipe),
-[`pina-rs/solana_kit`](https://github.com/pina-rs/solana_kit), and the Pina
-Solana reward escrow program in `programs/verily_escrow/`.
+Verily runs on one top-level Rust stack built on
+[LeptosKit](https://github.com/leptoskit/leptoskit), paired with
+[`leptoskit/mediapipe`](https://github.com/leptoskit/mediapipe),
+[`pina-rs/solana_kit`](https://github.com/pina-rs/solana_kit), and the isolated
+Pina Solana reward escrow workspace in `programs/verily_escrow/`.
+
+## Stack
+
+<!-- {=verilyStack} -->
+
+| Piece        | Choice                                                                                                                                |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| App & Web    | [LeptosKit](https://github.com/leptoskit/leptoskit) (`verily_app/`), `leptoskit_skribble`, bundle `fun.verily.app`                    |
+| Server       | LeptosKit Axum + RPC + Auth + Jobs (`verily_backend/`), PostgreSQL 19 + PostGIS 3.7 (port `8184`)                                     |
+| MediaPipe    | [`leptoskit/mediapipe`](https://github.com/leptoskit/mediapipe) (on-device HUD + server replay)                                       |
+| Evidence     | Private Backblaze B2 (S3v4), version-pinned, short retention                                                                          |
+| Verification | Rules + Key Attestation / App Attest / Play Integrity + OpenRouter council + manual review                                            |
+| Rewards      | `verily_escrow` ([Pina](https://github.com/pina-rs/pina)) + [`pina-rs/solana_kit`](https://github.com/pina-rs/solana_kit) + Cloud KMS |
+| Toolchain    | devenv (Nix), Rust, Monosecret, mdt, Docker                                                                                           |
+
+<!-- {/verilyStack} -->
 
 ## Phases
 
@@ -20,8 +36,8 @@ Solana reward escrow program in `programs/verily_escrow/`.
 | 8     | Rewards end to end: Google Cloud KMS Ed25519 custody + devnet-only local keypair signer, `pina-rs/solana_kit` transaction construction and submission, recovery sweeps, and Android Mobile Wallet Adapter payout linking + escrow funding                                                                                                                                  | Completed |
 | 9     | Moderation, appeals (`/appeals`, RLS-protected reviewer resolution), abuse risk pseudonymization, and AI usage metering                                                                                                                                                                                                                                                    | Completed |
 | 10    | Verily Apps: partner apps (`/apps`, `/apps/:app`), API key hashing & rotation, SSRF-safe HMAC-SHA256 webhooks, Ed25519 JWS receipts + `/.well-known/jwks.json`, `/api/v1/*` routes, `/r/:request`, and `/link`                                                                                                                                                             | Completed |
-| 11    | Tooling & deployment: `verily_kit/Dockerfile` (`leptoskit build --release --platform web`, `verily_site`, `ffmpeg`, SHA-256 verified MediaPipe models, unprivileged `app` user), `verily_kit/docker-compose.yaml` (PostgreSQL 19 + PostGIS 3.7), `monosecret.toml`, `devenv.nix`, `tool/local_ci.sh`, and GitHub Actions CI + release workflows pinned to latest LeptosKit | Completed |
-| 12    | Removed Serverpod (`verily_server/`, `verily_client/`), Flutter (`verily_flutter/`), Dart packages (`packages/`), and Serverpod docs                                                                                                                                                                                                                                       | Completed |
+| 11    | Tooling & deployment: root `Dockerfile` (`leptoskit build --release --platform web`, `verily_site`, `ffmpeg`, SHA-256 verified MediaPipe models, unprivileged `app` user), `docker-compose.yaml` (PostgreSQL 19 + PostGIS 3.7), `monosecret.toml`, `devenv.nix`, `mdt.toml`, `tool/local_ci.sh`, and root GitHub Actions CI + release workflows pinned to latest LeptosKit | Completed |
+| 12    | Removed Serverpod (`verily_server/`, `verily_client/`), Flutter (`verily_flutter/`), Dart packages (`packages/`), Serverpod docs, and promoted the LeptosKit workspace to the repository root                                                                                                                                                                              | Completed |
 
 ## Remaining hardware-dependent checks before store release
 

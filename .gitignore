@@ -14,11 +14,19 @@
 .vscode/
 **/node_modules/
 
-# Build outputs
+# Build and LeptosKit outputs
+dist/
+.leptoskit/
+.mdt/
 build/
 **/build/
 target/
 **/target/
+
+# Android local build state
+android/.gradle/
+android/**/.cxx/
+android/local.properties
 
 # Rendered launch media (share on releases and pull requests; never commit)
 .screenshots/

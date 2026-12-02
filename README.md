@@ -25,24 +25,74 @@ the LeptosKit architecture work.
 
 ## Stack
 
+<!-- {=verilyStack} -->
+
 | Piece        | Choice                                                                                                                                |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| App & Web    | [LeptosKit](https://github.com/leptoskit/leptoskit) (`verily_kit/verily_app`), `leptoskit_skribble`                                   |
-| Server       | LeptosKit Axum + RPC + Auth + Jobs (`verily_kit/verily_backend`), PostgreSQL 19 + PostGIS 3.7                                         |
+| App & Web    | [LeptosKit](https://github.com/leptoskit/leptoskit) (`verily_app/`), `leptoskit_skribble`, bundle `fun.verily.app`                    |
+| Server       | LeptosKit Axum + RPC + Auth + Jobs (`verily_backend/`), PostgreSQL 19 + PostGIS 3.7 (port `8184`)                                     |
 | MediaPipe    | [`leptoskit/mediapipe`](https://github.com/leptoskit/mediapipe) (on-device HUD + server replay)                                       |
 | Evidence     | Private Backblaze B2 (S3v4), version-pinned, short retention                                                                          |
 | Verification | Rules + Key Attestation / App Attest / Play Integrity + OpenRouter council + manual review                                            |
 | Rewards      | `verily_escrow` ([Pina](https://github.com/pina-rs/pina)) + [`pina-rs/solana_kit`](https://github.com/pina-rs/solana_kit) + Cloud KMS |
-| Toolchain    | devenv (Nix), Rust, Monosecret, Docker                                                                                                |
+| Toolchain    | devenv (Nix), Rust, Monosecret, mdt, Docker                                                                                           |
+
+<!-- {/verilyStack} -->
+
+## Repository layout
+
+<!-- {=verilyLayout} -->
+
+| Path                                                       | What                                                                                 |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `src/`, `leptoskit.toml`                                   | Top-level LeptosKit shell (`verily-kit` server binary) and workspace config          |
+| `verily_app/`                                              | Shared LeptosKit screens, routes, MediaPipe movement trackers, and wallet client     |
+| `verily_backend/`                                          | LeptosKit RPC operations, Postgres/PostGIS + SQLite schema, auth, partner HTTP, jobs |
+| `verily_api/`                                              | Shared DTOs between `verily_app` and `verily_backend`                                |
+| `verily_shared/`                                           | Canonical motion, movement, local-check, and cryptographic hashing primitives        |
+| `verily_verification/`                                     | Key Attestation, App Attest, Play Integrity, MediaPipe replay, B2 S3, OpenRouter     |
+| `verily_rewards/`                                          | Reward pool state machine, Cloud KMS custody, and `pina-rs/solana_kit` submission    |
+| `verily_attest/`                                           | Native hardware attestation plugin (Android Keystore/Play Integrity, iOS App Attest) |
+| `verily_capture/`                                          | Native live capture plugin (CameraX/AVFoundation photo, video, audio, QR, motion)    |
+| `verily_ink/`                                              | Hand-drawn Skribble tokens, marks, and sketches shared by the app and landing page   |
+| `verily_site/`                                             | verily.fun static landing page generator                                             |
+| `android/`, `ios/`, `macos/`, `linux/`, `windows/`, `web/` | LeptosKit native and web hosts for `fun.verily.app`                                  |
+| `programs/verily_escrow/`                                  | Isolated Pina reward escrow workspace (`_sbf` is its deploy-only cdylib)             |
+| `brand/`                                                   | Exported logo and icon files                                                         |
+| `docs/`, `templates/`                                      | Architecture docs and `mdt`-managed reusable documentation templates                 |
+
+<!-- {/verilyLayout} -->
 
 ## Getting started
 
-```bash
-devenv up -d
-```
+<!-- {=verilyLocalPorts} -->
+
+Run everything through `devenv shell` from the repository root so local work
+uses the pinned Rust, Pina, Agave, mdt, and Monosecret toolchains. Verily's
+local ports avoid conflicts with other projects: landing page `8183`, LeptosKit
+server `8184`, Postgres `8191`. Development needs no
+cloud secrets: evidence is stored locally, media proof goes to manual review,
+and reward escrow stays disabled or simulated until configured.
+
+<!-- {/verilyLocalPorts} -->
 
 ```bash
+devenv up -d
 devenv shell dev:kit
+```
+
+Or use the LeptosKit CLI (`leptoskit`, or `lk`) directly from the repository
+root:
+
+```sh
+lk doctor
+lk dev
+lk lint
+lk db check
+lk db migration create <name>
+lk build
+lk build --platform ios
+lk build --platform android
 ```
 
 Or on a connected Seeker Android device:
@@ -51,25 +101,42 @@ Or on a connected Seeker Android device:
 devenv shell dev:seeker
 ```
 
-Development needs no cloud secrets: evidence is stored locally, media proof
-goes to manual review, and reward escrow stays disabled or simulated until
-configured. Add `VERILY_OPENROUTER_API_KEY` to the ignored `.env` to try AI
-verification.
+Add `VERILY_OPENROUTER_API_KEY` to the ignored `.env` (mode `0600`) to try AI
+verification. In a debug build, sign-in emails stay in LeptosKit's development
+mailbox at `http://localhost:8184/_leptoskit/mail` (absent from release builds),
+and the server seeds four live actions in central London
+(`verily_backend::DEFAULT_LOCATION`) on first start.
 
-## Checks
+The browser uses its own origin and session cookie. Native builds read
+`VERILY_API_ORIGIN` at compile time (`127.0.0.1:8184` on iOS and `10.0.2.2:8184`
+on Android in debug builds; release builds require an HTTPS `VERILY_API_ORIGIN`
+plus a matching entry in `[native.plugin-options.http].origins`).
+
+## Checks & documentation sync
 
 ```bash
 devenv shell lint:all
+devenv shell test:all
+devenv shell docs:sync
+devenv shell docs:check
 ```
 
-```bash
-devenv shell test:all
-```
+<!-- {=verilyCheckLanes} -->
+
+| Lane                | What it checks                                                                                                                                          |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lint:all`          | `dprint`, `nixfmt`, `cargo fmt`, `docs:check` (`mdt check` + doc tests), `cargo audit`, Clippy, Pina lint + migrations, `ktlint`/`swiftlint`, `lk lint` |
+| `test:kit`          | `cargo check --bin verily-kit`, every root workspace crate suite, doc tests, and Rust doctests                                                          |
+| `test:escrow`       | `verily_escrow` unit + doctest suites, SBF build, Pina IDL refresh, and Mollusk SPL Token suite                                                         |
+| `docs:check`        | Opt-in (also run by `lint:all`): `mdt check` against `templates/` plus `cargo test --test docs --locked`                                                |
+| `test:server-image` | Opt-in: builds `Dockerfile` (`linux/amd64`), boots it against PostGIS 3.7 on PostgreSQL 19, verifies `/healthz`                                         |
+
+<!-- {/verilyCheckLanes} -->
 
 ## Production container
 
 ```bash
-docker build --platform linux/amd64 -f verily_kit/Dockerfile -t verily-kit .
+docker build --platform linux/amd64 -t verily-kit .
 ```
 
 ## Licence

@@ -1,13 +1,37 @@
-# The server image builds from the repository root (verily_kit/Dockerfile)
-# and needs only these paths. Everything else, including the ignored .env and
-# local build caches, stays out of the build context.
-*
-!monosecret.toml
-!verily_kit/
-verily_kit/target/
-verily_kit/dist/
-verily_kit/.env
-verily_kit/.leptoskit/
-verily_kit/android/.gradle/
-verily_kit/android/build/
-verily_kit/ios/build/
+# The server image builds from the repository root (`Dockerfile`). Keep local
+# build caches, secrets, non-server assets, and native mobile caches out of the
+# Docker build context.
+.git/
+.github/
+.devenv/
+.devenv.flake.nix
+.devlogs/
+.direnv/
+.DS_Store
+.leptoskit/
+.mdt/
+.pre-commit-config.yaml
+.screenshots/
+.vscode/
+.claude/
+.video_agent/
+.env
+.env.*
+!.env.example
+**/keys/
+**/keypairs/
+**/*-keypair.json
+**/node_modules/
+target/
+**/target/
+dist/
+build/
+**/build/
+android/.gradle/
+android/**/.cxx/
+android/local.properties
+ios/Pods/
+docs/
+programs/
+templates/
+tool/

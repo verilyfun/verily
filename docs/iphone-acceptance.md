@@ -3,7 +3,7 @@
 Use this checklist to accept the App Attest fraud-risk receipt and DeviceCheck
 implementation from [the iOS device-risk PR](https://github.com/verilyfun/verily/pull/9).
 Read [Apple App Attest](verification.md#apple-app-attest) for the verification
-contract and [`verily_backend::serve::attest`](../verily_kit/verily_backend/src/serve/attest.rs)
+contract and [`verily_backend::serve::attest`](../verily_backend/src/serve/attest.rs)
 for operator RPC permissions.
 
 **Status: not run.** No physical iPhone or live Apple risk API was used to prepare
@@ -336,9 +336,9 @@ Attest key came from the same phone; a successful run does not eliminate a
 compromised phone relaying a clean phone's token.
 
 Keep automated evidence separate, especially
-[`app_attest_vectors.rs`](../verily_kit/verily_verification/tests/app_attest_vectors.rs),
-[`app_attest/mod.rs`](../verily_kit/verily_verification/src/app_attest/mod.rs),
-and [`complete_port.rs`](../verily_kit/verily_backend/tests/complete_port.rs).
+[`app_attest_vectors.rs`](../verily_verification/tests/app_attest_vectors.rs),
+[`app_attest/mod.rs`](../verily_verification/src/app_attest/mod.rs),
+and [`complete_port.rs`](../verily_backend/tests/complete_port.rs).
 
 ## 9. Restore state and sign off
 

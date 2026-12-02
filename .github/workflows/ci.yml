@@ -10,6 +10,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install mdt 0.9.9
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --silent --show-error --location \
+            -o "$tmp/mdt.tar.gz" \
+            "https://github.com/ifiokjr/mdt/releases/download/v0.9.9/mdt-x86_64-unknown-linux-musl-v0.9.9.tar.gz"
+          got="sha256-$(openssl dgst -sha256 -binary "$tmp/mdt.tar.gz" | base64)"
+          test "$got" = "sha256-YW0ga5kKgVvkm++lDiun+KFUKmflyyZqzzV/DzBXeOg="
+          tar -xzf "$tmp/mdt.tar.gz" -C "$tmp"
+          sudo install -m 0755 "$tmp/mdt" /usr/local/bin/mdt
+          mdt --version
+
+      - name: Verify mdt-managed documentation blocks
+        run: mdt check
+
   kit:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -17,12 +41,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install pinned kit Rust toolchain
-        working-directory: verily_kit
         shell: bash
         run: |
           toolchain="$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)"
           if [ -z "$toolchain" ]; then
-            echo "::error::verily_kit/rust-toolchain.toml has no channel line"
+            echo "::error::rust-toolchain.toml has no channel line"
             exit 1
           fi
           rustup toolchain install "$toolchain" --profile minimal --component rustfmt,clippy
@@ -33,18 +56,15 @@ jobs:
           sudo apt-get install --yes --no-install-recommends ffmpeg pkg-config libssl-dev
 
       - name: Check formatting
-        working-directory: verily_kit
         run: cargo fmt --all -- --check
 
       - name: Check verily-kit server binary
-        working-directory: verily_kit
         run: cargo check --bin verily-kit --locked
 
-      - name: Clippy verily_kit crates and platform features
-        working-directory: verily_kit
+      - name: Clippy workspace crates and platform features
         run: |
+          cargo clippy -p verily_kit --all-targets --locked -- -D warnings
           cargo clippy \
-            -p verily_kit \
             -p verily_shared \
             -p verily_api \
             -p verily_ink \
@@ -61,9 +81,9 @@ jobs:
           cargo clippy -p verily_app --features android --locked -- -D warnings
           cargo clippy -p verily_app --features ios --locked -- -D warnings
 
-      - name: Run verily_kit workspace tests
-        working-directory: verily_kit
+      - name: Run workspace, documentation, and doctest suites
         run: |
+          cargo test -p verily_kit --test docs --locked
           cargo test \
             -p verily_shared \
             -p verily_api \
@@ -76,6 +96,18 @@ jobs:
             -p verily_backend \
             -p verily_app \
             --locked
+          cargo test \
+            -p verily_shared \
+            -p verily_api \
+            -p verily_ink \
+            -p verily_site \
+            -p verily_attest \
+            -p verily_capture \
+            -p verily_verification \
+            -p verily_rewards \
+            -p verily_backend \
+            -p verily_app \
+            --doc --locked
 
   # The phone hosts load a Wasm guest built from `verily_app`, and nothing else
   # here compiles it. A dependency that only breaks on wasm32 reaches `main`
@@ -86,24 +118,21 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # `verily_kit/rust-toolchain.toml` picks the compiler for every cargo
-      # command under `verily_kit/`, and it lists wasm32-unknown-unknown. Install
-      # that toolchain and target rather than trusting rustup's deprecated
-      # auto-install, which silently omits the target.
+      # Root `rust-toolchain.toml` picks the compiler for every cargo command
+      # here, and lists wasm32-unknown-unknown. Install that toolchain and
+      # target explicitly rather than relying on rustup's auto-install.
       - name: Install the pinned toolchain and the Wasm target
-        working-directory: verily_kit
         shell: bash
         run: |
           toolchain="$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)"
           if [ -z "$toolchain" ]; then
-            echo "::error::verily_kit/rust-toolchain.toml has no channel line"
+            echo "::error::rust-toolchain.toml has no channel line"
             exit 1
           fi
           rustup toolchain install "$toolchain" --profile minimal
           rustup target add --toolchain "$toolchain" wasm32-unknown-unknown
 
       - name: Build the Android guest
-        working-directory: verily_kit
         run: cargo build -p verily_app --no-default-features --features android --target wasm32-unknown-unknown --locked
 
   escrow:
@@ -112,15 +141,27 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          components: rustfmt, clippy
+      - name: Install pinned escrow Rust toolchain
+        working-directory: programs
+        shell: bash
+        run: |
+          toolchain="$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          if [ -z "$toolchain" ]; then
+            echo "::error::programs/rust-toolchain.toml has no channel line"
+            exit 1
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt,clippy
 
       - name: Check escrow formatting
+        working-directory: programs
         run: cargo fmt --all -- --check
 
       - name: Clippy escrow program
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        working-directory: programs
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test escrow program
-        run: cargo test -p verily_escrow --locked
+      - name: Test escrow program and doctests
+        working-directory: programs
+        run: |
+          cargo test -p verily_escrow --locked
+          cargo test -p verily_escrow --doc --locked

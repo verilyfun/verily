@@ -53,7 +53,7 @@ sequenceDiagram
 
 ## Accepted media
 
-The allow-list in `verily_kit/verily_verification/src/storage.rs` is the only
+The allow-list in `verily_verification/src/storage.rs` is the only
 source of truth; a type absent from it can never be reserved, confirmed,
 verified, or reviewed.
 

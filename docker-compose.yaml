@@ -23,8 +23,8 @@ services:
     image: verily-kit:local
     platform: linux/amd64
     build:
-      context: ..
-      dockerfile: verily_kit/Dockerfile
+      context: .
+      dockerfile: Dockerfile
     depends_on:
       postgres:
         condition: service_healthy

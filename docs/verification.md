@@ -6,7 +6,7 @@ together. Evidence bytes are covered in [evidence storage](evidence-storage.md),
 model verification in [OpenRouter verification](openrouter-verification.md) and
 the [cloud verifier contract](video-verifier-contract.md), escrowed rewards in
 [reward escrow](reward-escrow.md), third-party Apps in [platform](platform.md),
-and the RPC surface in [`verily_app::ops`](../verily_kit/verily_app/src/ops.rs).
+and the RPC surface in [`verily_app::ops`](../verily_app/src/ops.rs).
 
 ## Actions are creator-owned
 
@@ -165,7 +165,7 @@ sequenceDiagram
    the camera warms up. Keys from closed windows, and the single long-lived
    key earlier builds used, are deleted.
 3. **Bind.** After capture the app computes the evidence binding hash
-   (`verily-evidence-binding-v1`, from `verily_kit/verily_shared`), which
+   (`verily-evidence-binding-v1`, from `verily_shared`), which
    covers kind, capture time, SHA-256, byte length, duration (zero for
    photos), and content type, so nothing vouching for one file can vouch for
    another. The Play Integrity request hash (`verily-capture-request-v2`)
@@ -491,7 +491,7 @@ model provenance. Participants only ever see the product copy.
 secret), `openrouter`, or `cloud`. Partial configuration stops startup.
 
 These internal codes are for audit and review. The app only ever sees the
-public codes in [`verily_verification::reasons`](../verily_kit/verily_verification/src/reasons.rs):
+public codes in [`verily_verification::reasons`](../verily_verification/src/reasons.rs):
 views map every internal code, including any reason an App sent, onto that
 set.
 
@@ -650,7 +650,7 @@ after commit, or by the one-minute recovery sweep.
 
 ## Schema contracts
 
-The database schema lives in `verily_kit/verily_backend/src/schema/` with
+The database schema lives in `verily_backend/src/schema/` with
 matching SQLite (`migrations/`) and PostgreSQL/PostGIS (`migrations-postgres/`)
 migrations plus row-level security (`#[db(policy(...))]`) policies enforcing
 owner-only drafts/attempts, reviewer-only queues without self-review,

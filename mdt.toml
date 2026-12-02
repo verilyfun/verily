@@ -1,0 +1,30 @@
+[padding]
+before = 0
+after = 0
+
+# Live manifest data interpolated into reusable templates under `templates/`.
+[data]
+cargo = "Cargo.toml"
+escrow = "programs/Cargo.toml"
+leptoskit = "leptoskit.toml"
+
+[exclude]
+patterns = [
+  "CLAUDE.md",
+  "target/**",
+  "**/target/**",
+  "dist/**",
+  ".devenv/**",
+  ".direnv/**",
+  ".git/**",
+  ".leptoskit/**",
+  ".mdt/**",
+  "android/.gradle/**",
+  "android/**/build/**",
+  "ios/Pods/**",
+  "**/migrations/**",
+  "**/migrations-postgres/**",
+  "**/key_attestation/vectors/**",
+  "**/app_attest/vectors/**",
+]
+markdown_codeblocks = true

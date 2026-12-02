@@ -26,12 +26,17 @@ writes per-lane logs under `.git/local-ci/logs/<sha>/`.
 
 Each lane is one `devenv` script, run as `devenv shell <lane>`:
 
-| Lane                | What it checks                                                                                                  |
-| ------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `lint:all`          | `dprint`, `nixfmt`, `cargo fmt`, `cargo audit`, Clippy, Pina lint + migrations, `ktlint`/`swiftlint`, `lk lint` |
-| `test:kit`          | `cargo check --bin verily-kit`, every `verily_kit/` crate suite, and the vendored adapter                       |
-| `test:escrow`       | `verily_escrow` unit tests, SBF build, Pina IDL refresh, and Mollusk SPL Token suite                            |
-| `test:server-image` | Opt-in: builds `verily_kit/Dockerfile` (`linux/amd64`), boots it against PostGIS, verifies `/healthz`           |
+<!-- {=verilyCheckLanes} -->
+
+| Lane                | What it checks                                                                                                                                          |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lint:all`          | `dprint`, `nixfmt`, `cargo fmt`, `docs:check` (`mdt check` + doc tests), `cargo audit`, Clippy, Pina lint + migrations, `ktlint`/`swiftlint`, `lk lint` |
+| `test:kit`          | `cargo check --bin verily-kit`, every root workspace crate suite, doc tests, and Rust doctests                                                          |
+| `test:escrow`       | `verily_escrow` unit + doctest suites, SBF build, Pina IDL refresh, and Mollusk SPL Token suite                                                         |
+| `docs:check`        | Opt-in (also run by `lint:all`): `mdt check` against `templates/` plus `cargo test --test docs --locked`                                                |
+| `test:server-image` | Opt-in: builds `Dockerfile` (`linux/amd64`), boots it against PostGIS 3.7 on PostgreSQL 19, verifies `/healthz`                                         |
+
+<!-- {/verilyCheckLanes} -->
 
 Opt-in lanes run only when named explicitly:
 
