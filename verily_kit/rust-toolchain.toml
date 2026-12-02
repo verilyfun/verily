@@ -1,5 +1,10 @@
 [toolchain]
 channel = "nightly-2026-10-21"
+components = [
+  "cargo",
+  "clippy",
+  "rustfmt",
+]
 # The browser and the native guest, then the phone hosts: iOS devices and
 # Simulators, Android devices and x86-64 emulators.
 targets = [

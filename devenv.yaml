@@ -13,9 +13,9 @@ inputs:
         follows: nixpkgs
   ifiokjr-nixpkgs-pina:
     # Keep Pina's generator and security lints aligned with the framework
-    # version pinned in Cargo.toml (0.24.0; lint driver built for
+    # version pinned in Cargo.toml (0.25.1; lint driver built for
     # nightly-2026-09-15, the toolchain this repository pins).
-    url: github:ifiokjr/nixpkgs/6916068e520396144ebab9b83fb4ab81ddc3f879
+    url: github:ifiokjr/nixpkgs/fd7e68ec80151c25b73f59436a73bab2ac122d19
     inputs:
       nixpkgs:
         follows: nixpkgs
