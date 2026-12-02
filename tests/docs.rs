@@ -37,10 +37,14 @@ fn walk_markdown(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
 			if matches!(
 				name,
 				".git"
-					| ".devenv" | ".direnv"
-					| ".leptoskit" | ".gradle"
-					| "target" | "dist"
-					| "build" | "Pods"
+					| ".devenv"
+					| ".direnv"
+					| ".leptoskit"
+					| ".gradle"
+					| "target"
+					| "dist"
+					| "build"
+					| "Pods"
 					| "node_modules"
 			) {
 				continue;
