@@ -41,6 +41,18 @@ let
       "rustfmt"
     ];
   };
+  # Formatting follows each workspace's checked-in toolchain pin: the root
+  # workspace pins rustfmt in rust-toolchain.toml (matching CI), while the
+  # escrow workspace keeps the September toolchain its Pina driver is built for.
+  # Compilation and lints stay on rustToolchain above.
+  rustfmtFor =
+    toolchainFile:
+    let
+      pin = (builtins.fromTOML (builtins.readFile toolchainFile)).toolchain;
+    in
+    pkgs.rust-bin.nightly.${lib.removePrefix "nightly-" pin.channel}.rustfmt;
+  rootRustfmt = rustfmtFor ./rust-toolchain.toml;
+  programsRustfmt = rustfmtFor ./programs/rust-toolchain.toml;
   # Pina loads its rustc-linked lint driver by prepending the Rust sysroot to
   # the process-wide library path. On macOS, use the system compiler so SIP
   # strips that path before clang starts.
@@ -104,7 +116,7 @@ in
     ++ lib.optionals (!isCI) [
       pkgs._1password-cli
       pkgs.tmux
-      extra.monosecret
+      monosecret
     ]
     ++ lib.optionals stdenv.isDarwin [
       coreutils
@@ -599,9 +611,9 @@ in
         cd "$DEVENV_ROOT"
         dprint check
         nixfmt --check devenv.nix
-        RUSTFMT=${rustToolchain}/bin/rustfmt \
+        RUSTFMT=${rootRustfmt}/bin/rustfmt \
           ${rustToolchain}/bin/cargo fmt --all -- --check
-        RUSTFMT=${rustToolchain}/bin/rustfmt \
+        RUSTFMT=${programsRustfmt}/bin/rustfmt \
           ${rustToolchain}/bin/cargo fmt --manifest-path "$DEVENV_ROOT/programs/Cargo.toml" --all -- --check
       '';
       description = "Check project formatting with the pinned toolchains.";
@@ -667,9 +679,9 @@ in
         docs:sync
         dprint fmt --config "$DEVENV_ROOT/dprint.json"
         nixfmt devenv.nix
-        RUSTFMT=${rustToolchain}/bin/rustfmt \
+        RUSTFMT=${rootRustfmt}/bin/rustfmt \
           ${rustToolchain}/bin/cargo fmt --all
-        RUSTFMT=${rustToolchain}/bin/rustfmt \
+        RUSTFMT=${programsRustfmt}/bin/rustfmt \
           ${rustToolchain}/bin/cargo fmt --manifest-path "$DEVENV_ROOT/programs/Cargo.toml" --all
       '';
       description = "Sync mdt-managed docs and format project files.";
