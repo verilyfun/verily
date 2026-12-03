@@ -10,7 +10,6 @@ use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use leptoskit::view;
-use leptoskit_router::Route as DeriveRoute;
 
 use crate::chrome;
 use crate::l10n::use_l10n;
@@ -25,7 +24,7 @@ use crate::theme;
 use crate::theme::Role;
 
 /// `/r/:request`.
-#[derive(DeriveRoute, Clone, Debug, PartialEq)]
+#[derive(leptoskit_router::Route, Clone, Debug, PartialEq)]
 pub struct VerifyRequest {
 	pub request: String,
 }
