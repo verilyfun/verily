@@ -62,7 +62,7 @@ let
   kitPort = "8184";
   sitePort = "8183";
   postgresPort = 8191;
-  leptoskitRev = "7eb88109691edba83df2abfe00e01d970a0f7aef";
+  leptoskitVersion = "0.4.0";
   devenvGitHook =
     name: script: arguments:
     pkgs.writeShellScript name ''
@@ -244,8 +244,8 @@ in
       exec = ''
         set -euo pipefail
         if ! command -v lk >/dev/null 2>&1; then
-          echo "lk is not on PATH. Install it from the pinned leptoskit rev:" >&2
-          echo "  cargo install --git https://github.com/leptoskit/leptoskit --rev ${leptoskitRev} leptoskit_cli --locked" >&2
+          echo "lk is not on PATH. Install the pinned leptoskit release:" >&2
+          echo "  cargo install leptoskit_cli --version ${leptoskitVersion} --locked" >&2
           exit 1
         fi
         ${resolvePostgresPort}
@@ -537,8 +537,8 @@ in
       exec = ''
         set -euo pipefail
         if ! command -v lk >/dev/null 2>&1; then
-          echo "lk is not on PATH. Install it from the pinned leptoskit rev:" >&2
-          echo "  cargo install --git https://github.com/leptoskit/leptoskit --rev ${leptoskitRev} leptoskit_cli --locked" >&2
+          echo "lk is not on PATH. Install the pinned leptoskit release:" >&2
+          echo "  cargo install leptoskit_cli --version ${leptoskitVersion} --locked" >&2
           exit 1
         fi
         cd "$DEVENV_ROOT"

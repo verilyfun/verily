@@ -35,11 +35,11 @@ not port those back. Crypto appears only as the unit a reward is paid in.
 <!-- {/verilyLayout} -->
 
 The repository root is the LeptosKit workspace. It pins every `leptoskit*` crate
-(including `solana_kit_leptoskit`) to one git `rev` in `Cargo.toml` (never a
-branch), along with `[patch.crates-io]` so `mediapipe` resolves to the exact
-same `leptoskit` revision. Bump every `rev` together — alongside `devenv.nix`,
-`Dockerfile`, and `.github/workflows/release.yml` — or Cargo builds `leptoskit`
-twice.
+(including `solana_kit_leptoskit`, which is not published) to one git `rev` in
+`Cargo.toml` (never a branch), along with `[patch.crates-io]` so `mediapipe`
+resolves to the exact same `leptoskit` revision. Bump every `rev` together with
+the published `leptoskit_cli` version in `devenv.nix`, `Dockerfile`, and
+`.github/workflows/release.yml` — or Cargo builds `leptoskit` twice.
 
 <!-- {=verilyLocalPorts} -->
 
