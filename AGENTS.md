@@ -38,8 +38,13 @@ The repository root is the LeptosKit workspace. It pins every `leptoskit*` crate
 (including `solana_kit_leptoskit`, which is not published) to one git `rev` in
 `Cargo.toml` (never a branch), along with `[patch.crates-io]` so `mediapipe`
 resolves to the exact same `leptoskit` revision. Bump every `rev` together with
-the published `leptoskit_cli` version in `devenv.nix`, `Dockerfile`, and
+`leptoskitRev` in `devenv.nix` and the git `--rev` installs in `Dockerfile` and
 `.github/workflows/release.yml` — or Cargo builds `leptoskit` twice.
+
+The CLI is project-local and keyed by that revision. Run
+`devenv shell -- cli:install` once; the shell puts `.devlogs/lk-<rev>/bin` in
+front of `lk` and fails with the install command when that binary is missing, so
+a shared `lk` built from another revision is never used.
 
 <!-- {=verilyLocalPorts} -->
 
