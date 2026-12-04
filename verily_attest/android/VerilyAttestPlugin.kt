@@ -40,18 +40,24 @@ class VerilyAttestPlugin(
     override val methods: IntArray = intArrayOf(0, 1, 2)
 
     private val appContext = context.applicationContext
+
     @Volatile
     private var integrityTokenProvider: StandardIntegrityManager.StandardIntegrityTokenProvider? = null
+
     @Volatile
     private var closed = false
 
-    override suspend fun invoke(method: Int, payload: ByteArray): ByteArray {
-        if (closed) throw PluginException.cancelled()
+    override suspend fun invoke(
+        method: Int,
+        payload: ByteBuffer,
+    ): ByteArray {
+        if (closed) throw PluginException(PluginException.CANCELLED)
+        val bytes = ByteArray(payload.remaining()).also(payload::get)
         return when (method) {
-            0 -> handlePrepareCaptureKey(payload)
-            1 -> handleSignCaptureManifest(payload)
-            2 -> handleRequestPlayIntegrity(payload)
-            else -> throw PluginException.unavailable()
+            0 -> handlePrepareCaptureKey(bytes)
+            1 -> handleSignCaptureManifest(bytes)
+            2 -> handleRequestPlayIntegrity(bytes)
+            else -> throw PluginException(PluginException.UNAVAILABLE)
         }
     }
 
@@ -66,9 +72,9 @@ class VerilyAttestPlugin(
         val challenge = reader.readBytes()
         reader.finish()
 
-        val alias = captureKeyAlias(captureId) ?: throw PluginException.invalidArgument()
+        val alias = captureKeyAlias(captureId) ?: throw PluginException(PluginException.INVALID_ARGUMENT)
         if (challenge.isEmpty() || challenge.size > MAX_ATTESTATION_CHALLENGE_BYTES) {
-            throw PluginException.invalidArgument()
+            throw PluginException(PluginException.INVALID_ARGUMENT)
         }
 
         withContext(Dispatchers.IO) {
@@ -87,23 +93,27 @@ class VerilyAttestPlugin(
         val manifest = reader.readBytes()
         reader.finish()
 
-        val alias = captureKeyAlias(captureId) ?: throw PluginException.invalidArgument()
+        val alias = captureKeyAlias(captureId) ?: throw PluginException(PluginException.INVALID_ARGUMENT)
         if (manifest.isEmpty() || manifest.size > MAX_MANIFEST_BYTES) {
-            throw PluginException.invalidArgument()
+            throw PluginException(PluginException.INVALID_ARGUMENT)
         }
 
-        val (sigP1363, chainDer) = withContext(Dispatchers.IO) {
-            val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
-            val privateKey = keyStore.getKey(alias, null) as? PrivateKey
-                ?: throw PluginException.nativeError()
-            val chain = keyStore.getCertificateChain(alias)
-                ?: throw PluginException.nativeError()
-            val signer = Signature.getInstance("SHA256withECDSA").apply {
-                initSign(privateKey)
-                update(manifest)
+        val (sigP1363, chainDer) =
+            withContext(Dispatchers.IO) {
+                val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
+                val privateKey =
+                    keyStore.getKey(alias, null) as? PrivateKey
+                        ?: throw PluginException(PluginException.NATIVE)
+                val chain =
+                    keyStore.getCertificateChain(alias)
+                        ?: throw PluginException(PluginException.NATIVE)
+                val signer =
+                    Signature.getInstance("SHA256withECDSA").apply {
+                        initSign(privateKey)
+                        update(manifest)
+                    }
+                derSignatureToP1363(signer.sign()) to chain.map { it.encoded }
             }
-            derSignatureToP1363(signer.sign()) to chain.map { it.encoded }
-        }
 
         val out = WireWriter()
         out.writeBytes(sigP1363)
@@ -123,37 +133,37 @@ class VerilyAttestPlugin(
 
         val cloudProjectNumber = lo or (hi shl 32)
         if (requestHash.isBlank() || cloudProjectNumber <= 0L) {
-            throw PluginException.invalidArgument()
+            throw PluginException(PluginException.INVALID_ARGUMENT)
         }
 
-        val provider = integrityTokenProvider ?: prepareIntegrityProvider(cloudProjectNumber).also {
-            integrityTokenProvider = it
-        }
-        val token = try {
-            requestToken(provider, requestHash)
-        } catch (err: Exception) {
-            integrityTokenProvider = null
-            throw PluginException.nativeError()
-        }
+        val provider =
+            integrityTokenProvider ?: prepareIntegrityProvider(cloudProjectNumber).also {
+                integrityTokenProvider = it
+            }
+        val token =
+            try {
+                requestToken(provider, requestHash)
+            } catch (err: Exception) {
+                integrityTokenProvider = null
+                throw PluginException(PluginException.NATIVE)
+            }
 
         val out = WireWriter()
         out.writeBytes(token.toByteArray(Charsets.UTF_8))
         return out.toByteArray()
     }
 
-    private suspend fun prepareIntegrityProvider(
-        cloudProjectNumber: Long,
-    ): StandardIntegrityManager.StandardIntegrityTokenProvider =
+    private suspend fun prepareIntegrityProvider(cloudProjectNumber: Long): StandardIntegrityManager.StandardIntegrityTokenProvider =
         suspendCancellableCoroutine { cont ->
             val manager = IntegrityManagerFactory.createStandard(appContext)
             manager
                 .prepareIntegrityToken(
-                    StandardIntegrityManager.PrepareIntegrityTokenRequest.builder()
+                    StandardIntegrityManager.PrepareIntegrityTokenRequest
+                        .builder()
                         .setCloudProjectNumber(cloudProjectNumber)
                         .build(),
-                )
-                .addOnSuccessListener { prepared -> cont.resume(prepared) }
-                .addOnFailureListener { cont.resumeWithException(PluginException.nativeError()) }
+                ).addOnSuccessListener { prepared -> cont.resume(prepared) }
+                .addOnFailureListener { cont.resumeWithException(PluginException(PluginException.NATIVE)) }
         }
 
     private suspend fun requestToken(
@@ -163,11 +173,11 @@ class VerilyAttestPlugin(
         suspendCancellableCoroutine { cont ->
             provider
                 .request(
-                    StandardIntegrityManager.StandardIntegrityTokenRequest.builder()
+                    StandardIntegrityManager.StandardIntegrityTokenRequest
+                        .builder()
                         .setRequestHash(requestHash)
                         .build(),
-                )
-                .addOnSuccessListener { response -> cont.resume(response.token()) }
+                ).addOnSuccessListener { response -> cont.resume(response.token()) }
                 .addOnFailureListener { err -> cont.resumeWithException(err) }
         }
 
@@ -177,10 +187,12 @@ class VerilyAttestPlugin(
         preferStrongBox: Boolean,
     ) {
         val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEY_STORE)
-        val builder = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
-            .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-            .setDigests(KeyProperties.DIGEST_SHA256)
-            .setAttestationChallenge(attestationChallenge)
+        val builder =
+            KeyGenParameterSpec
+                .Builder(alias, KeyProperties.PURPOSE_SIGN)
+                .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .setAttestationChallenge(attestationChallenge)
         if (preferStrongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             builder.setIsStrongBoxBacked(true)
         }
@@ -200,7 +212,10 @@ class VerilyAttestPlugin(
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
             appContext.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
 
-    private fun deleteStaleCaptureKeys(keyStore: KeyStore, keep: String) {
+    private fun deleteStaleCaptureKeys(
+        keyStore: KeyStore,
+        keep: String,
+    ) {
         val cutoff = System.currentTimeMillis() - STALE_CAPTURE_KEY_MILLIS
         for (alias in keyStore.aliases().toList()) {
             if (alias == keep || !alias.startsWith(CAPTURE_KEY_PREFIX)) continue
@@ -253,7 +268,10 @@ class VerilyAttestPlugin(
         return index + intLen.first
     }
 
-    private fun readDerLength(der: ByteArray, index: Int): Pair<Int, Int> {
+    private fun readDerLength(
+        der: ByteArray,
+        index: Int,
+    ): Pair<Int, Int> {
         val first = der[index].toInt() and 0xff
         if (first < 0x80) return first to 1
         val byteCount = first and 0x7f
@@ -265,11 +283,13 @@ class VerilyAttestPlugin(
         return length to (1 + byteCount)
     }
 
-    private class WireReader(private val bytes: ByteArray) {
+    private class WireReader(
+        private val bytes: ByteArray,
+    ) {
         private var pos = 0
 
         fun readU32(): Int {
-            if (pos + 4 > bytes.size) throw PluginException.invalidArgument()
+            if (pos + 4 > bytes.size) throw PluginException(PluginException.INVALID_ARGUMENT)
             val v = ByteBuffer.wrap(bytes, pos, 4).order(ByteOrder.LITTLE_ENDIAN).int
             pos += 4
             return v
@@ -277,7 +297,7 @@ class VerilyAttestPlugin(
 
         fun readBytes(): ByteArray {
             val len = readU32()
-            if (len < 0 || pos + len > bytes.size) throw PluginException.invalidArgument()
+            if (len < 0 || pos + len > bytes.size) throw PluginException(PluginException.INVALID_ARGUMENT)
             val out = bytes.copyOfRange(pos, pos + len)
             pos += len
             return out
@@ -286,7 +306,7 @@ class VerilyAttestPlugin(
         fun readString(): String = String(readBytes(), Charsets.UTF_8)
 
         fun finish() {
-            if (pos != bytes.size) throw PluginException.invalidArgument()
+            if (pos != bytes.size) throw PluginException(PluginException.INVALID_ARGUMENT)
         }
     }
 
@@ -294,7 +314,13 @@ class VerilyAttestPlugin(
         private val stream = ByteArrayOutputStream(256)
 
         fun writeU32(value: Int) {
-            stream.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array())
+            stream.write(
+                ByteBuffer
+                    .allocate(4)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(value)
+                    .array(),
+            )
         }
 
         fun writeBytes(value: ByteArray) {

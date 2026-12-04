@@ -41,7 +41,7 @@ fn each_page_opens_at_its_own_path() {
 	);
 	assert_eq!(
 		initial_route("/link?app=demo&redirect_uri=myapp://cb"),
-		Route::LinkApp
+		Route::Link
 	);
 	assert_eq!(
 		initial_route("/actions/act_123"),

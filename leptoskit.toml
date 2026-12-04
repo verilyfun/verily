@@ -32,12 +32,11 @@ plugins = [
   "http",
   "location",
   "sensors",
-  "device-motion",
+  "device_motion",
   "permissions",
   "speech",
   "secure-store",
   "crypto",
-  "deep-link",
   "device-keys",
   "filesystem",
   "local-authentication",
@@ -56,6 +55,12 @@ plugins = [
 # The kit server as an iOS Simulator (localhost) and an Android emulator
 # (10.0.2.2) reach it.
 origins = ["http://localhost:8184", "http://127.0.0.1:8184", "http://10.0.2.2:8184"]
+
+# Verily records a one-shot fix while the user is on screen, so the app asks
+# only for the when-in-use location prompt and never adds an Always string or
+# the iOS location background mode.
+[native.plugin-options.location]
+foreground-only = true
 
 # Tables live in verily_backend. These commands read that crate:
 # `lk db check`, `lk db migration create`, `lk db migrate`, `lk db status`.

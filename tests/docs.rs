@@ -722,7 +722,7 @@ fn mdt_templates_and_consumers_are_balanced_and_used() {
 }
 
 #[test]
-fn manifest_ports_bundle_id_and_leptoskit_rev_stay_in_sync() {
+fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 	let root = repo_root();
 	let leptoskit_toml =
 		fs::read_to_string(root.join("leptoskit.toml")).expect("failed to read leptoskit.toml");
@@ -783,26 +783,49 @@ fn manifest_ports_bundle_id_and_leptoskit_rev_stay_in_sync() {
 		"leptoskitRev in devenv.nix must be a full 40-char commit SHA"
 	);
 	assert!(
-		dockerfile.contains(&leptoskit_rev),
-		"Dockerfile must pin the same leptoskit rev ({leptoskit_rev}) as devenv.nix"
+		leptoskit_rev.chars().all(|c| c.is_ascii_hexdigit()),
+		"leptoskitRev in devenv.nix must be hexadecimal"
 	);
 	assert!(
-		release_yml.contains(&leptoskit_rev),
-		".github/workflows/release.yml must pin the same leptoskit rev ({leptoskit_rev}) as devenv.nix"
+		dockerfile.contains(&format!("LEPTOSKIT_REV={leptoskit_rev}")),
+		"Dockerfile must install leptoskit {leptoskit_rev} like devenv.nix"
+	);
+	assert!(
+		release_yml.contains(&format!("--rev {leptoskit_rev}")),
+		".github/workflows/release.yml must install leptoskit {leptoskit_rev} like devenv.nix"
+	);
+	assert!(
+		devenv_nix.contains("leptoskitCliRoot = \".devlogs/lk-${leptoskitRev}\";"),
+		"devenv.nix must key the project-local CLI root by leptoskitRev"
+	);
+	assert!(
+		devenv_nix.contains("\"cli:install\""),
+		"devenv.nix must provide cli:install for the project-local CLI"
 	);
 
-	let mut cargo_leptoskit_revs = BTreeSet::new();
+	let mut leptoskit_git_revs = BTreeSet::new();
 	for line in cargo_toml.lines() {
 		if line.contains("https://github.com/leptoskit/leptoskit")
 			&& let Some((_, rest)) = line.split_once("rev = \"")
 			&& let Some((rev, _)) = rest.split_once('"')
 		{
-			cargo_leptoskit_revs.insert(rev.to_owned());
+			leptoskit_git_revs.insert(rev.to_owned());
 		}
 	}
 	assert_eq!(
-		cargo_leptoskit_revs,
-		BTreeSet::from([leptoskit_rev]),
-		"every leptoskit dependency and [patch.crates-io] entry in Cargo.toml must share one rev matching devenv.nix"
+		leptoskit_git_revs.len(),
+		1,
+		"every leptoskit dependency and [patch.crates-io] entry in Cargo.toml must share one release commit"
+	);
+	let cargo_rev = leptoskit_git_revs.iter().next().expect("one leptoskit pin");
+	assert_eq!(
+		cargo_rev.len(),
+		40,
+		"the leptoskit pin in Cargo.toml must be a full 40-char commit SHA"
+	);
+	assert_eq!(
+		cargo_rev.as_str(),
+		leptoskit_rev.as_str(),
+		"devenv.nix, Dockerfile, release.yml and Cargo.toml must pin one leptoskit commit"
 	);
 }

@@ -21,71 +21,103 @@ public final class VerilyAttestPlugin: NativePlugin {
 
     public func invoke(method: UInt32, payload: NativeBuffer) async throws -> Data {
         guard !closed else { throw PluginError.cancelled }
-        let data = Data(payload)
+        let data = payload.withUnsafeBytes { Data($0) }
         switch method {
         case 10:
-            guard data.isEmpty else { throw PluginError.invalidArgument }
-            var out = Data()
-            appendU32(&out, service.isSupported ? 1 : 0)
-            return out
+            return try handleSupported(data)
         case 11:
-            let account = try readSingleAccount(data)
-            let stored = try keychain.read(account: account)
-            var out = Data()
-            if let stored {
-                appendU32(&out, 1)
-                appendBytes(&out, Data(stored.keyId.utf8))
-                appendU32(&out, stored.registered ? 1 : 0)
-            } else {
-                appendU32(&out, 0)
-            }
-            return out
+            return try handleReadAccount(data)
         case 12:
-            let account = try readSingleAccount(data)
-            guard service.isSupported else { throw PluginError.unavailable }
-            let keyId = try await service.generateKey()
-            try keychain.write(.init(keyId: keyId, registered: false), account: account)
-            var out = Data()
-            appendBytes(&out, Data(keyId.utf8))
-            return out
+            return try await handleGenerateKey(data)
         case 13:
-            let (keyId, hash) = try readKeyHash(data)
-            let attestation = try await service.attestKey(keyId, clientDataHash: hash)
-            var out = Data()
-            appendBytes(&out, attestation)
-            return out
+            return try await handleAttestKey(data)
         case 14:
-            var offset = 0
-            let account = try readString(data, &offset)
-            let keyId = try readString(data, &offset)
-            guard offset == data.count, Self.validAccount(account), Self.validKeyId(keyId) else {
-                throw PluginError.invalidArgument
-            }
-            guard try keychain.read(account: account)?.keyId == keyId else {
-                throw PluginError.invalidArgument
-            }
-            try keychain.write(.init(keyId: keyId, registered: true), account: account)
-            return Data()
+            return try handleCompleteAccount(data)
         case 15:
-            let (keyId, hash) = try readKeyHash(data)
-            let assertion = try await service.generateAssertion(keyId, clientDataHash: hash)
-            var out = Data()
-            appendBytes(&out, assertion)
-            return out
+            return try await handleGenerateAssertion(data)
         case 16:
-            let account = try readSingleAccount(data)
-            try keychain.delete(account: account)
-            return Data()
+            return try handleDeleteAccount(data)
         case 17:
-            guard data.isEmpty else { throw PluginError.invalidArgument }
-            guard DCDevice.current.isSupported else { throw PluginError.unavailable }
-            let token = try await DCDevice.current.generateToken()
-            var out = Data()
-            appendBytes(&out, token)
-            return out
+            return try await handleDeviceToken(data)
         default:
             throw PluginError.unavailable
         }
+    }
+
+    private func handleSupported(_ data: Data) throws -> Data {
+        guard data.isEmpty else { throw PluginError.invalidArgument }
+        var out = Data()
+        appendU32(&out, service.isSupported ? 1 : 0)
+        return out
+    }
+
+    private func handleReadAccount(_ data: Data) throws -> Data {
+        let account = try readSingleAccount(data)
+        let stored = try keychain.read(account: account)
+        var out = Data()
+        if let stored {
+            appendU32(&out, 1)
+            appendBytes(&out, Data(stored.keyId.utf8))
+            appendU32(&out, stored.registered ? 1 : 0)
+        } else {
+            appendU32(&out, 0)
+        }
+        return out
+    }
+
+    private func handleGenerateKey(_ data: Data) async throws -> Data {
+        let account = try readSingleAccount(data)
+        guard service.isSupported else { throw PluginError.unavailable }
+        let keyId = try await service.generateKey()
+        try keychain.write(.init(keyId: keyId, registered: false), account: account)
+        var out = Data()
+        appendBytes(&out, Data(keyId.utf8))
+        return out
+    }
+
+    private func handleAttestKey(_ data: Data) async throws -> Data {
+        let (keyId, hash) = try readKeyHash(data)
+        let attestation = try await service.attestKey(keyId, clientDataHash: hash)
+        var out = Data()
+        appendBytes(&out, attestation)
+        return out
+    }
+
+    private func handleCompleteAccount(_ data: Data) throws -> Data {
+        var offset = 0
+        let account = try readString(data, &offset)
+        let keyId = try readString(data, &offset)
+        guard offset == data.count, Self.validAccount(account), Self.validKeyId(keyId) else {
+            throw PluginError.invalidArgument
+        }
+        guard try keychain.read(account: account)?.keyId == keyId else {
+            throw PluginError.invalidArgument
+        }
+        try keychain.write(.init(keyId: keyId, registered: true), account: account)
+        return Data()
+    }
+
+    private func handleGenerateAssertion(_ data: Data) async throws -> Data {
+        let (keyId, hash) = try readKeyHash(data)
+        let assertion = try await service.generateAssertion(keyId, clientDataHash: hash)
+        var out = Data()
+        appendBytes(&out, assertion)
+        return out
+    }
+
+    private func handleDeleteAccount(_ data: Data) throws -> Data {
+        let account = try readSingleAccount(data)
+        try keychain.delete(account: account)
+        return Data()
+    }
+
+    private func handleDeviceToken(_ data: Data) async throws -> Data {
+        guard data.isEmpty else { throw PluginError.invalidArgument }
+        guard DCDevice.current.isSupported else { throw PluginError.unavailable }
+        let token = try await DCDevice.current.generateToken()
+        var out = Data()
+        appendBytes(&out, token)
+        return out
     }
 
     public func close() {
@@ -123,8 +155,8 @@ public final class VerilyAttestPlugin: NativePlugin {
     }
 
     private func appendU32(_ out: inout Data, _ value: UInt32) {
-        var le = value.littleEndian
-        withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+        var littleEndian = value.littleEndian
+        withUnsafeBytes(of: &littleEndian) { out.append(contentsOf: $0) }
     }
 
     private func appendBytes(_ out: inout Data, _ bytes: Data) {
@@ -174,7 +206,7 @@ private struct AppAttestKeychain {
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = item as? Data else {
-            throw PluginError.nativeError
+            throw PluginError.native
         }
         return try JSONDecoder().decode(StoredKey.self, from: data)
     }
@@ -186,19 +218,19 @@ private struct AppAttestKeychain {
             [kSecValueData as String: data] as CFDictionary
         )
         if updated == errSecSuccess { return }
-        guard updated == errSecItemNotFound else { throw PluginError.nativeError }
+        guard updated == errSecItemNotFound else { throw PluginError.native }
         var item = itemQuery(account: account)
         item[kSecValueData as String] = data
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else {
-            throw PluginError.nativeError
+            throw PluginError.native
         }
     }
 
     func delete(account: String) throws {
         let status = SecItemDelete(itemQuery(account: account) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw PluginError.nativeError
+            throw PluginError.native
         }
     }
 
@@ -206,7 +238,7 @@ private struct AppAttestKeychain {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: account
         ]
     }
 }
