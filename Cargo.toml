@@ -84,7 +84,7 @@ leptoskit_skribble = { git = "https://github.com/leptoskit/leptoskit", rev = "53
 leptoskit_testing = { git = "https://github.com/leptoskit/leptoskit", rev = "53bc831f18612affb2723f5b810f136eda4e94e8", default-features = false }
 # The MediaPipe revision that asks for `leptoskit_bridge` 0.4.0
 # (leptoskit/mediapipe#6).
-mediapipe = { git = "https://github.com/leptoskit/mediapipe", rev = "15d1cabcaf1603bea3b6b3352e56e5d1e9f4824f", default-features = false }
+mediapipe = { git = "https://github.com/leptoskit/mediapipe", rev = "27938b59adc38a23dd544c8d2b3e92694404b3ec", default-features = false }
 monosecret = { version = "0.5.0", default-features = false, features = ["client"] }
 serde_json = "1"
 # Keep every `solana_kit_*` crate on the exact revision `leptoskit`'s

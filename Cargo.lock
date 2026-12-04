@@ -4486,7 +4486,7 @@ dependencies = [
 [[package]]
 name = "mediapipe"
 version = "0.2.0"
-source = "git+https://github.com/leptoskit/mediapipe?rev=15d1cabcaf1603bea3b6b3352e56e5d1e9f4824f#15d1cabcaf1603bea3b6b3352e56e5d1e9f4824f"
+source = "git+https://github.com/leptoskit/mediapipe?rev=27938b59adc38a23dd544c8d2b3e92694404b3ec#27938b59adc38a23dd544c8d2b3e92694404b3ec"
 dependencies = [
  "leptoskit_bridge",
  "libloading",
