@@ -775,22 +775,24 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 		);
 	}
 
-	let leptoskit_version = extract_nix_binding(&devenv_nix, "leptoskitVersion")
-		.expect("leptoskitVersion in devenv.nix");
-	assert!(
-		leptoskit_version.split('.').count() == 3
-			&& leptoskit_version
-				.chars()
-				.all(|c| c.is_ascii_digit() || c == '.'),
-		"leptoskitVersion in devenv.nix must be a released version such as 0.4.0"
+	let leptoskit_rev =
+		extract_nix_binding(&devenv_nix, "leptoskitRev").expect("leptoskitRev in devenv.nix");
+	assert_eq!(
+		leptoskit_rev.len(),
+		40,
+		"leptoskitRev in devenv.nix must be a full 40-char commit SHA"
 	);
 	assert!(
-		dockerfile.contains(&format!("LEPTOSKIT_VERSION={leptoskit_version}")),
-		"Dockerfile must install leptoskit {leptoskit_version} like devenv.nix"
+		leptoskit_rev.chars().all(|c| c.is_ascii_hexdigit()),
+		"leptoskitRev in devenv.nix must be hexadecimal"
 	);
 	assert!(
-		release_yml.contains(&format!("leptoskit_cli --version {leptoskit_version}")),
-		".github/workflows/release.yml must install leptoskit {leptoskit_version} like devenv.nix"
+		dockerfile.contains(&format!("LEPTOSKIT_REV={leptoskit_rev}")),
+		"Dockerfile must install leptoskit {leptoskit_rev} like devenv.nix"
+	);
+	assert!(
+		release_yml.contains(&format!("--rev {leptoskit_rev}")),
+		".github/workflows/release.yml must install leptoskit {leptoskit_rev} like devenv.nix"
 	);
 
 	let mut leptoskit_git_revs = BTreeSet::new();
@@ -807,10 +809,15 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 		1,
 		"every leptoskit dependency and [patch.crates-io] entry in Cargo.toml must share one release commit"
 	);
-	let leptoskit_rev = leptoskit_git_revs.iter().next().expect("one leptoskit pin");
+	let cargo_rev = leptoskit_git_revs.iter().next().expect("one leptoskit pin");
 	assert_eq!(
-		leptoskit_rev.len(),
+		cargo_rev.len(),
 		40,
-		"the leptoskit release pin in Cargo.toml must be a full 40-char commit SHA"
+		"the leptoskit pin in Cargo.toml must be a full 40-char commit SHA"
+	);
+	assert_eq!(
+		cargo_rev.as_str(),
+		leptoskit_rev.as_str(),
+		"devenv.nix, Dockerfile, release.yml and Cargo.toml must pin one leptoskit commit"
 	);
 }
