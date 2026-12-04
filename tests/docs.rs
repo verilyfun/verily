@@ -794,6 +794,14 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 		release_yml.contains(&format!("--rev {leptoskit_rev}")),
 		".github/workflows/release.yml must install leptoskit {leptoskit_rev} like devenv.nix"
 	);
+	assert!(
+		devenv_nix.contains("leptoskitCliRoot = \".devlogs/lk-${leptoskitRev}\";"),
+		"devenv.nix must key the project-local CLI root by leptoskitRev"
+	);
+	assert!(
+		devenv_nix.contains("\"cli:install\""),
+		"devenv.nix must provide cli:install for the project-local CLI"
+	);
 
 	let mut leptoskit_git_revs = BTreeSet::new();
 	for line in cargo_toml.lines() {

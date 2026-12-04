@@ -62,7 +62,37 @@ let
   kitPort = "8184";
   sitePort = "8183";
   postgresPort = 8191;
-  leptoskitRev = "585568b5410eb8ab3e4d38402b7056daf77cc02c";
+  leptoskitRev = "726cd1e8ad2ecc17393bd8b0c0a8ce27d9010c70";
+  # The CLI lives in the project, keyed by the exact SDK revision, so a stale
+  # shared `lk` can never satisfy the pin. `.devlogs/` is gitignored.
+  leptoskitCliRoot = ".devlogs/lk-${leptoskitRev}";
+  leptoskitCliInstall = "${rustToolchain}/bin/cargo install --git https://github.com/leptoskit/leptoskit --rev ${leptoskitRev} --locked --root ${leptoskitCliRoot} leptoskit_cli";
+  leptoskitCliCheck = ''
+    leptoskit_cli="$DEVENV_ROOT/${leptoskitCliRoot}/bin/lk"
+    if [ ! -x "$leptoskit_cli" ]; then
+      echo "The pinned leptoskit CLI is not installed at $leptoskit_cli" >&2
+      echo "Install it:" >&2
+      echo "  devenv shell -- cli:install" >&2
+      exit 1
+    fi
+  '';
+  # The project-local bin directory comes first in PATH; this shim stays next
+  # so a missing binary fails with the install command instead of falling back
+  # to a shared `~/.cargo/bin/lk` built from another revision.
+  leptoskitCliShim = pkgs.writeShellScriptBin "lk" ''
+    set -euo pipefail
+    cli="$DEVENV_ROOT/${leptoskitCliRoot}/bin/lk"
+    if [ -x "$cli" ]; then
+      exec "$cli" "$@"
+    fi
+    echo "lk is not the leptoskit revision ${leptoskitRev} this project pins." >&2
+    echo "Expected: $cli" >&2
+    echo "Install the project-local CLI:" >&2
+    echo "  devenv shell -- cli:install" >&2
+    echo "Or run:" >&2
+    echo "  ${leptoskitCliInstall}" >&2
+    exit 1
+  '';
   devenvGitHook =
     name: script: arguments:
     pkgs.writeShellScript name ''
@@ -135,6 +165,13 @@ in
   env = {
     SBF_TOOLS_VERSION = "v1.54";
   };
+
+  # Resolve `lk` to the project-local CLI for the pinned revision (or fail with
+  # the install command), including inside `dev:kit`, `dev:seeker`, `lint:kit`,
+  # and hooks. A shared CLI from another revision is never used.
+  enterShell = ''
+    export PATH="$DEVENV_ROOT/${leptoskitCliRoot}/bin:${leptoskitCliShim}/bin:$PATH"
+  '';
 
   # Rely on the global Apple SDK; the Nix Apple SDK conflicts with Xcode builds.
   apple.sdk = null;
@@ -243,16 +280,12 @@ in
     "dev:kit" = {
       exec = ''
         set -euo pipefail
-        if ! command -v lk >/dev/null 2>&1; then
-          echo "lk is not on PATH. Install the pinned leptoskit revision:" >&2
-          echo "  cargo install --git https://github.com/leptoskit/leptoskit --rev ${leptoskitRev} --locked leptoskit_cli" >&2
-          exit 1
-        fi
+        ${leptoskitCliCheck}
         ${resolvePostgresPort}
         export DATABASE_URL="''${DATABASE_URL:-postgres://postgres@127.0.0.1:$postgres_port/verily}"
         ${onePasswordSandbox}
         cd "$DEVENV_ROOT"
-        exec lk dev "$@"
+        exec "$leptoskit_cli" dev "$@"
       '';
       description = "Run the Verily LeptosKit development loop (web + server + live reload).";
       binary = "bash";
@@ -285,6 +318,7 @@ in
     "dev:seeker" = {
       exec = ''
         set -euo pipefail
+        ${leptoskitCliCheck}
         device_id="''${SEEKER_DEVICE_ID:-SM02E4060324957}"
         adb -s "$device_id" get-state >/dev/null
         android:reverse "$device_id"
@@ -304,7 +338,7 @@ in
         fi
         cd "$DEVENV_ROOT"
         export VERILY_API_ORIGIN="http://127.0.0.1:${kitPort}"
-        exec lk run android --device "$device_id"
+        exec "$leptoskit_cli" run android --device "$device_id"
       '';
       description = "Start PostGIS, the LeptosKit server, adb reverse, and launch the Android host on Seeker.";
       binary = "bash";
@@ -536,15 +570,21 @@ in
     "lint:kit" = {
       exec = ''
         set -euo pipefail
-        if ! command -v lk >/dev/null 2>&1; then
-          echo "lk is not on PATH. Install the pinned leptoskit revision:" >&2
-          echo "  cargo install --git https://github.com/leptoskit/leptoskit --rev ${leptoskitRev} --locked leptoskit_cli" >&2
-          exit 1
-        fi
+        ${leptoskitCliCheck}
         cd "$DEVENV_ROOT"
-        lk lint
+        "$leptoskit_cli" lint
       '';
       description = "Lint the root LeptosKit workspace with LeptosKit.";
+      binary = "bash";
+    };
+    "cli:install" = {
+      exec = ''
+        set -euo pipefail
+        cd "$DEVENV_ROOT"
+        ${leptoskitCliInstall}
+        ''${DEVENV_ROOT}/${leptoskitCliRoot}/bin/lk --version
+      '';
+      description = "Build the project-local LeptosKit CLI for the pinned revision.";
       binary = "bash";
     };
     "audit:rust" = {
