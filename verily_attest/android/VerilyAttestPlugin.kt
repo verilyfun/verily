@@ -49,13 +49,14 @@ class VerilyAttestPlugin(
 
     override suspend fun invoke(
         method: Int,
-        payload: ByteArray,
+        payload: ByteBuffer,
     ): ByteArray {
         if (closed) throw PluginException(PluginException.CANCELLED)
+        val bytes = ByteArray(payload.remaining()).also(payload::get)
         return when (method) {
-            0 -> handlePrepareCaptureKey(payload)
-            1 -> handleSignCaptureManifest(payload)
-            2 -> handleRequestPlayIntegrity(payload)
+            0 -> handlePrepareCaptureKey(bytes)
+            1 -> handleSignCaptureManifest(bytes)
+            2 -> handleRequestPlayIntegrity(bytes)
             else -> throw PluginException(PluginException.UNAVAILABLE)
         }
     }

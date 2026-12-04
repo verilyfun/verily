@@ -88,20 +88,21 @@ class VerilyCapturePlugin(
 
     override suspend fun invoke(
         method: Int,
-        payload: ByteArray,
+        payload: ByteBuffer,
     ): ByteArray {
         if (closed) throw PluginException(PluginException.CANCELLED)
+        val bytes = ByteArray(payload.remaining()).also(payload::get)
         return when (method) {
-            0 -> handleCapturePhoto(payload)
-            1 -> handleStartVideo(payload)
-            2 -> handleStopVideo(payload)
-            3 -> handleStartAudio(payload)
-            4 -> handleStopAudio(payload)
-            5 -> handleScanQr(payload)
-            6 -> handleCaptureMotion(payload)
-            7 -> handleCaptureLocation(payload)
-            8 -> handleUploadCapturedFile(payload)
-            9 -> handleDiscardCapturedFile(payload)
+            0 -> handleCapturePhoto(bytes)
+            1 -> handleStartVideo(bytes)
+            2 -> handleStopVideo(bytes)
+            3 -> handleStartAudio(bytes)
+            4 -> handleStopAudio(bytes)
+            5 -> handleScanQr(bytes)
+            6 -> handleCaptureMotion(bytes)
+            7 -> handleCaptureLocation(bytes)
+            8 -> handleUploadCapturedFile(bytes)
+            9 -> handleDiscardCapturedFile(bytes)
             else -> throw PluginException(PluginException.UNAVAILABLE)
         }
     }
