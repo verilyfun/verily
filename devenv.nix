@@ -66,7 +66,7 @@ let
   # The CLI lives in the project, keyed by the exact SDK revision, so a stale
   # shared `lk` can never satisfy the pin. `.devlogs/` is gitignored.
   leptoskitCliRoot = ".devlogs/lk-${leptoskitRev}";
-  leptoskitCliInstall = "${rustToolchain}/bin/cargo install --git https://github.com/leptoskit/leptoskit --rev ${leptoskitRev} --locked --root ${leptoskitCliRoot} leptoskit_cli";
+  leptoskitCliInstall = "RUSTUP_TOOLCHAIN=${rustToolchain} mbx install --git https://github.com/leptoskit/leptoskit --rev ${leptoskitRev} --locked --root ${leptoskitCliRoot} leptoskit_cli";
   leptoskitCliCheck = ''
     leptoskit_cli="$DEVENV_ROOT/${leptoskitCliRoot}/bin/lk"
     if [ ! -x "$leptoskit_cli" ]; then
