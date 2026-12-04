@@ -21,7 +21,7 @@ public final class VerilyAttestPlugin: NativePlugin {
 
     public func invoke(method: UInt32, payload: NativeBuffer) async throws -> Data {
         guard !closed else { throw PluginError.cancelled }
-        let data = Data(payload)
+        let data = payload.withUnsafeBytes { Data($0) }
         switch method {
         case 10:
             return try handleSupported(data)
@@ -206,7 +206,7 @@ private struct AppAttestKeychain {
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = item as? Data else {
-            throw PluginError.nativeError
+            throw PluginError.native
         }
         return try JSONDecoder().decode(StoredKey.self, from: data)
     }
@@ -218,19 +218,19 @@ private struct AppAttestKeychain {
             [kSecValueData as String: data] as CFDictionary
         )
         if updated == errSecSuccess { return }
-        guard updated == errSecItemNotFound else { throw PluginError.nativeError }
+        guard updated == errSecItemNotFound else { throw PluginError.native }
         var item = itemQuery(account: account)
         item[kSecValueData as String] = data
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else {
-            throw PluginError.nativeError
+            throw PluginError.native
         }
     }
 
     func delete(account: String) throws {
         let status = SecItemDelete(itemQuery(account: account) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw PluginError.nativeError
+            throw PluginError.native
         }
     }
 

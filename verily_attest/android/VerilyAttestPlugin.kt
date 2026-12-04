@@ -51,12 +51,12 @@ class VerilyAttestPlugin(
         method: Int,
         payload: ByteArray,
     ): ByteArray {
-        if (closed) throw PluginException.cancelled()
+        if (closed) throw PluginException(PluginException.CANCELLED)
         return when (method) {
             0 -> handlePrepareCaptureKey(payload)
             1 -> handleSignCaptureManifest(payload)
             2 -> handleRequestPlayIntegrity(payload)
-            else -> throw PluginException.unavailable()
+            else -> throw PluginException(PluginException.UNAVAILABLE)
         }
     }
 
@@ -71,9 +71,9 @@ class VerilyAttestPlugin(
         val challenge = reader.readBytes()
         reader.finish()
 
-        val alias = captureKeyAlias(captureId) ?: throw PluginException.invalidArgument()
+        val alias = captureKeyAlias(captureId) ?: throw PluginException(PluginException.INVALID_ARGUMENT)
         if (challenge.isEmpty() || challenge.size > MAX_ATTESTATION_CHALLENGE_BYTES) {
-            throw PluginException.invalidArgument()
+            throw PluginException(PluginException.INVALID_ARGUMENT)
         }
 
         withContext(Dispatchers.IO) {
@@ -92,9 +92,9 @@ class VerilyAttestPlugin(
         val manifest = reader.readBytes()
         reader.finish()
 
-        val alias = captureKeyAlias(captureId) ?: throw PluginException.invalidArgument()
+        val alias = captureKeyAlias(captureId) ?: throw PluginException(PluginException.INVALID_ARGUMENT)
         if (manifest.isEmpty() || manifest.size > MAX_MANIFEST_BYTES) {
-            throw PluginException.invalidArgument()
+            throw PluginException(PluginException.INVALID_ARGUMENT)
         }
 
         val (sigP1363, chainDer) =
@@ -102,10 +102,10 @@ class VerilyAttestPlugin(
                 val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
                 val privateKey =
                     keyStore.getKey(alias, null) as? PrivateKey
-                        ?: throw PluginException.nativeError()
+                        ?: throw PluginException(PluginException.NATIVE)
                 val chain =
                     keyStore.getCertificateChain(alias)
-                        ?: throw PluginException.nativeError()
+                        ?: throw PluginException(PluginException.NATIVE)
                 val signer =
                     Signature.getInstance("SHA256withECDSA").apply {
                         initSign(privateKey)
@@ -132,7 +132,7 @@ class VerilyAttestPlugin(
 
         val cloudProjectNumber = lo or (hi shl 32)
         if (requestHash.isBlank() || cloudProjectNumber <= 0L) {
-            throw PluginException.invalidArgument()
+            throw PluginException(PluginException.INVALID_ARGUMENT)
         }
 
         val provider =
@@ -144,7 +144,7 @@ class VerilyAttestPlugin(
                 requestToken(provider, requestHash)
             } catch (err: Exception) {
                 integrityTokenProvider = null
-                throw PluginException.nativeError()
+                throw PluginException(PluginException.NATIVE)
             }
 
         val out = WireWriter()
@@ -162,7 +162,7 @@ class VerilyAttestPlugin(
                         .setCloudProjectNumber(cloudProjectNumber)
                         .build(),
                 ).addOnSuccessListener { prepared -> cont.resume(prepared) }
-                .addOnFailureListener { cont.resumeWithException(PluginException.nativeError()) }
+                .addOnFailureListener { cont.resumeWithException(PluginException(PluginException.NATIVE)) }
         }
 
     private suspend fun requestToken(
@@ -288,7 +288,7 @@ class VerilyAttestPlugin(
         private var pos = 0
 
         fun readU32(): Int {
-            if (pos + 4 > bytes.size) throw PluginException.invalidArgument()
+            if (pos + 4 > bytes.size) throw PluginException(PluginException.INVALID_ARGUMENT)
             val v = ByteBuffer.wrap(bytes, pos, 4).order(ByteOrder.LITTLE_ENDIAN).int
             pos += 4
             return v
@@ -296,7 +296,7 @@ class VerilyAttestPlugin(
 
         fun readBytes(): ByteArray {
             val len = readU32()
-            if (len < 0 || pos + len > bytes.size) throw PluginException.invalidArgument()
+            if (len < 0 || pos + len > bytes.size) throw PluginException(PluginException.INVALID_ARGUMENT)
             val out = bytes.copyOfRange(pos, pos + len)
             pos += len
             return out
@@ -305,7 +305,7 @@ class VerilyAttestPlugin(
         fun readString(): String = String(readBytes(), Charsets.UTF_8)
 
         fun finish() {
-            if (pos != bytes.size) throw PluginException.invalidArgument()
+            if (pos != bytes.size) throw PluginException(PluginException.INVALID_ARGUMENT)
         }
     }
 

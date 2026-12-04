@@ -90,7 +90,7 @@ class VerilyCapturePlugin(
         method: Int,
         payload: ByteArray,
     ): ByteArray {
-        if (closed) throw PluginException.cancelled()
+        if (closed) throw PluginException(PluginException.CANCELLED)
         return when (method) {
             0 -> handleCapturePhoto(payload)
             1 -> handleStartVideo(payload)
@@ -102,7 +102,7 @@ class VerilyCapturePlugin(
             7 -> handleCaptureLocation(payload)
             8 -> handleUploadCapturedFile(payload)
             9 -> handleDiscardCapturedFile(payload)
-            else -> throw PluginException.unavailable()
+            else -> throw PluginException(PluginException.UNAVAILABLE)
         }
     }
 
@@ -123,7 +123,7 @@ class VerilyCapturePlugin(
         val facing = reader.readU32()
         reader.finish()
         requirePermission(Manifest.permission.CAMERA)
-        val owner = hostContext as? LifecycleOwner ?: throw PluginException.unavailable()
+        val owner = hostContext as? LifecycleOwner ?: throw PluginException(PluginException.UNAVAILABLE)
         val provider = cameraProvider()
         val outputFile = File(captureDir, "photo_${UUID.randomUUID()}.jpg")
         val imageCapture =
@@ -147,7 +147,7 @@ class VerilyCapturePlugin(
                     }
 
                     override fun onError(exception: ImageCaptureException) {
-                        cont.resumeWithException(PluginException.nativeError())
+                        cont.resumeWithException(PluginException(PluginException.NATIVE))
                     }
                 },
             )
@@ -164,7 +164,7 @@ class VerilyCapturePlugin(
         reader.finish()
         requirePermission(Manifest.permission.CAMERA)
         if (recordAudio) requirePermission(Manifest.permission.RECORD_AUDIO)
-        val owner = hostContext as? LifecycleOwner ?: throw PluginException.unavailable()
+        val owner = hostContext as? LifecycleOwner ?: throw PluginException(PluginException.UNAVAILABLE)
         val provider = cameraProvider()
         val recorder =
             Recorder
@@ -206,7 +206,7 @@ class VerilyCapturePlugin(
                 pending.start(ContextCompat.getMainExecutor(appContext)) { event ->
                     if (event is VideoRecordEvent.Finalize) {
                         if (event.hasError()) {
-                            finalized.completeExceptionally(PluginException.nativeError())
+                            finalized.completeExceptionally(PluginException(PluginException.NATIVE))
                         } else {
                             finalized.complete(file)
                         }
@@ -217,9 +217,9 @@ class VerilyCapturePlugin(
     }
 
     private suspend fun handleStopVideo(payload: ByteArray): ByteArray {
-        if (payload.isNotEmpty()) throw PluginException.invalidArgument()
-        val recording = activeVideoRecording ?: throw PluginException.invalidArgument()
-        val finalized = activeVideoFinalized ?: throw PluginException.invalidArgument()
+        if (payload.isNotEmpty()) throw PluginException(PluginException.INVALID_ARGUMENT)
+        val recording = activeVideoRecording ?: throw PluginException(PluginException.INVALID_ARGUMENT)
+        val finalized = activeVideoFinalized ?: throw PluginException(PluginException.INVALID_ARGUMENT)
         activeVideoRecording = null
         activeVideoFinalized = null
         activeVideoFile = null
@@ -259,9 +259,9 @@ class VerilyCapturePlugin(
     }
 
     private suspend fun handleStopAudio(payload: ByteArray): ByteArray {
-        if (payload.isNotEmpty()) throw PluginException.invalidArgument()
-        val recorder = activeAudioRecorder ?: throw PluginException.invalidArgument()
-        val file = activeAudioFile ?: throw PluginException.invalidArgument()
+        if (payload.isNotEmpty()) throw PluginException(PluginException.INVALID_ARGUMENT)
+        val recorder = activeAudioRecorder ?: throw PluginException(PluginException.INVALID_ARGUMENT)
+        val file = activeAudioFile ?: throw PluginException(PluginException.INVALID_ARGUMENT)
         activeAudioRecorder = null
         activeAudioFile = null
         withContext(Dispatchers.IO) {
@@ -273,9 +273,9 @@ class VerilyCapturePlugin(
     }
 
     private suspend fun handleScanQr(payload: ByteArray): ByteArray {
-        if (payload.isNotEmpty()) throw PluginException.invalidArgument()
+        if (payload.isNotEmpty()) throw PluginException(PluginException.INVALID_ARGUMENT)
         requirePermission(Manifest.permission.CAMERA)
-        val owner = hostContext as? LifecycleOwner ?: throw PluginException.unavailable()
+        val owner = hostContext as? LifecycleOwner ?: throw PluginException(PluginException.UNAVAILABLE)
         val provider = cameraProvider()
         val scanner = BarcodeScanning.getClient()
         val deferred = CompletableDeferred<String>()
@@ -317,9 +317,9 @@ class VerilyCapturePlugin(
         reader.finish()
         val manager =
             appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-                ?: throw PluginException.unavailable()
-        val gyro = manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) ?: throw PluginException.unavailable()
-        val accel = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: throw PluginException.unavailable()
+                ?: throw PluginException(PluginException.UNAVAILABLE)
+        val gyro = manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) ?: throw PluginException(PluginException.UNAVAILABLE)
+        val accel = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: throw PluginException(PluginException.UNAVAILABLE)
 
         val samples = ArrayList<LongArray>(256)
         var lastGyro = floatArrayOf(0f, 0f, 0f)
@@ -388,17 +388,17 @@ class VerilyCapturePlugin(
     }
 
     private suspend fun handleCaptureLocation(payload: ByteArray): ByteArray {
-        if (payload.isNotEmpty()) throw PluginException.invalidArgument()
+        if (payload.isNotEmpty()) throw PluginException(PluginException.INVALID_ARGUMENT)
         requirePermission(Manifest.permission.ACCESS_FINE_LOCATION)
         val manager =
             appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-                ?: throw PluginException.unavailable()
+                ?: throw PluginException(PluginException.UNAVAILABLE)
 
         @Suppress("MissingPermission")
         val loc: Location =
             manager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
                 ?: manager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-                ?: throw PluginException.unavailable()
+                ?: throw PluginException(PluginException.UNAVAILABLE)
         val isMock =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 loc.isMock
@@ -423,12 +423,12 @@ class VerilyCapturePlugin(
         val expectedSha256 = reader.readString()
         reader.finish()
 
-        val stored = capturedFiles[fileId] ?: throw PluginException.invalidArgument()
-        if (stored.sha256Hex != expectedSha256) throw PluginException.invalidArgument()
+        val stored = capturedFiles[fileId] ?: throw PluginException(PluginException.INVALID_ARGUMENT)
+        if (stored.sha256Hex != expectedSha256) throw PluginException(PluginException.INVALID_ARGUMENT)
         val versionId =
             withContext(Dispatchers.IO) {
                 val actualSha = sha256File(stored.file)
-                if (actualSha != expectedSha256) throw PluginException.nativeError()
+                if (actualSha != expectedSha256) throw PluginException(PluginException.NATIVE)
                 val conn =
                     (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
                         requestMethod = "PUT"
@@ -443,7 +443,7 @@ class VerilyCapturePlugin(
                         conn.outputStream.use { output -> input.copyTo(output) }
                     }
                     val code = conn.responseCode
-                    if (code !in 200..299) throw PluginException.nativeError()
+                    if (code !in 200..299) throw PluginException(PluginException.NATIVE)
                     conn.getHeaderField("x-amz-version-id")
                         ?: conn.getHeaderField("x-bz-file-id")
                         ?: ""
@@ -508,7 +508,7 @@ class VerilyCapturePlugin(
                 {
                     runCatching { future.get() }
                         .onSuccess { cont.resume(it) }
-                        .onFailure { cont.resumeWithException(PluginException.nativeError()) }
+                        .onFailure { cont.resumeWithException(PluginException(PluginException.NATIVE)) }
                 },
                 ContextCompat.getMainExecutor(appContext),
             )
@@ -516,7 +516,7 @@ class VerilyCapturePlugin(
 
     private fun requirePermission(permission: String) {
         if (ContextCompat.checkSelfPermission(appContext, permission) != PackageManager.PERMISSION_GRANTED) {
-            throw PluginException.permissionDenied()
+            throw PluginException(PluginException.PERMISSION_DENIED)
         }
     }
 
@@ -551,7 +551,7 @@ class VerilyCapturePlugin(
         private var pos = 0
 
         fun readU32(): Int {
-            if (pos + 4 > bytes.size) throw PluginException.invalidArgument()
+            if (pos + 4 > bytes.size) throw PluginException(PluginException.INVALID_ARGUMENT)
             val v = ByteBuffer.wrap(bytes, pos, 4).order(ByteOrder.LITTLE_ENDIAN).int
             pos += 4
             return v
@@ -559,14 +559,14 @@ class VerilyCapturePlugin(
 
         fun readString(): String {
             val len = readU32()
-            if (len < 0 || pos + len > bytes.size) throw PluginException.invalidArgument()
+            if (len < 0 || pos + len > bytes.size) throw PluginException(PluginException.INVALID_ARGUMENT)
             val s = String(bytes, pos, len, Charsets.UTF_8)
             pos += len
             return s
         }
 
         fun finish() {
-            if (pos != bytes.size) throw PluginException.invalidArgument()
+            if (pos != bytes.size) throw PluginException(PluginException.INVALID_ARGUMENT)
         }
     }
 

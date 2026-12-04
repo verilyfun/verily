@@ -32,7 +32,7 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
 
     public func invoke(method: UInt32, payload: NativeBuffer) async throws -> Data {
         guard !closed else { throw PluginError.cancelled }
-        let data = Data(payload)
+        let data = payload.withUnsafeBytes { Data($0) }
         switch method {
         case 3:
             return try handleStartAudio(data)
@@ -66,7 +66,7 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
             AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
         ]
         let recorder = try AVAudioRecorder(url: url, settings: settings)
-        guard recorder.record() else { throw PluginError.nativeError }
+        guard recorder.record() else { throw PluginError.native }
         audioRecorder = recorder
         activeAudioURL = url
         return Data()
@@ -155,13 +155,13 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         }
         let fileBytes = try Data(contentsOf: stored.url)
         let actualSha = SHA256.hash(data: fileBytes).map { String(format: "%02x", $0) }.joined()
-        guard actualSha == expectedSha else { throw PluginError.nativeError }
+        guard actualSha == expectedSha else { throw PluginError.native }
         var req = URLRequest(url: url)
         req.httpMethod = "PUT"
         req.setValue(mimeType, forHTTPHeaderField: "Content-Type")
         let (_, resp) = try await URLSession.shared.upload(for: req, fromFile: stored.url)
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw PluginError.nativeError
+            throw PluginError.native
         }
         let versionId = http.value(forHTTPHeaderField: "x-amz-version-id") ?? ""
         var out = Data()
