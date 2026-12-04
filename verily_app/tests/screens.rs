@@ -112,7 +112,7 @@ fn routes_round_trip() {
 		verily_app::Route::VerifyRequest(verily_app::VerifyRequest {
 			request: "req-1".into(),
 		}),
-		verily_app::Route::LinkApp,
+		verily_app::Route::Link,
 		verily_app::Route::Settings,
 	];
 	for route in routes {
@@ -152,7 +152,7 @@ fn every_screen_builds() {
 			verily_app::Route::VerifyRequest(verily_app::VerifyRequest {
 				request: "req-1".into(),
 			}),
-			verily_app::Route::LinkApp,
+			verily_app::Route::Link,
 			verily_app::Route::Settings,
 		];
 		for route in routes {
