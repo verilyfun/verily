@@ -12,20 +12,22 @@ description = "Runs the compiled reward escrow program against the real SPL Toke
 
 [dev-dependencies]
 base64 = "=0.22.1"
-mollusk-svm = "=0.15.1"
+# Mollusk 0.16.4 carries the Agave 4.3 graph that Pina 0.26's pinocchio 0.12
+# needs (solana-address 2.9); 0.15.1 is capped at solana-address 2.6.
+mollusk-svm = "=0.16.4"
 # The SPL Token and associated token account ELFs Mollusk ships, so every
 # token movement runs the real programs.
-mollusk-svm-programs-token = { version = "=0.15.1", default-features = false, features = ["associated-token", "token"] }
+mollusk-svm-programs-token = { version = "=0.16.4", default-features = false, features = ["associated-token", "token"] }
 # The same Pina release the program builds with, for its decoding traits and
 # framework error codes.
-pina = { version = "=0.25.1", default-features = false }
-solana-account = "=4.3.1"
-solana-instruction = "=3.4.0"
+pina = { version = "=0.26.0", default-features = false }
+solana-account = "=4.7.0"
+solana-instruction = "=3.5.1"
 solana-program-error = "=3.0.1"
 solana-program-option = "=3.1.0"
 solana-program-pack = "=3.1.0"
-solana-pubkey = "=4.2.1"
-solana-svm-log-collector = "=4.2.2"
+solana-pubkey = "=4.4.0"
+solana-svm-log-collector = "=4.3.2"
 spl-token-interface = "=2.0.0"
 # The program crate supplies its ID, limits, error codes, and the decoders for
 # its account and events. Instruction data and account lists are encoded by
