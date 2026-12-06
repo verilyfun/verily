@@ -21,7 +21,7 @@ let
     nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.cmake ];
   });
   # Pina lint drivers are tied to one rustc revision. Keep this aligned with
-  # Pina 0.25.1's published driver so the security-lint lane stays reproducible.
+  # Pina 0.26.0's published driver so the security-lint lane stays reproducible.
   rustToolchain = pkgs.rust-bin.nightly."2026-09-15".default.override {
     # LeptosKit builds the browser/native guest and each phone host with
     # this same pinned compiler when invoked through devenv shell.
