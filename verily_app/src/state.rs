@@ -134,7 +134,7 @@ mod tests {
 
 	#[test]
 	fn a_pending_mutation_stays_pending_after_render_cleanup() {
-		let _ = any_spawner::Executor::init_futures_executor();
+		crate::test_runtime::install();
 		let store = Store::default();
 		let client = leptoskit::query::QueryClient::new();
 		let scope = MutationScope::new(|()| std::future::pending::<Result<(), ()>>());

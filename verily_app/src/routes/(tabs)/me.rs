@@ -398,7 +398,7 @@ mod tests {
 	}
 
 	fn tester(mut render: impl FnMut() -> Element + 'static) -> WidgetTester {
-		let _ = any_spawner::Executor::init_futures_executor();
+		crate::test_runtime::install();
 		let owner = Owner::new();
 		let store = crate::state::Store::default();
 		let client = QueryClient::new();
@@ -430,6 +430,7 @@ mod tests {
 	fn settle(tester: &mut WidgetTester, text: &str) {
 		let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
 		loop {
+			crate::test_runtime::settle();
 			tester.pump();
 			if !tester.find_all(&Finder::text(text)).is_empty() {
 				tester.pump();
@@ -629,6 +630,32 @@ mod tests {
 		tester.tap(&button("Send appeal")).unwrap();
 		settle(&mut tester, "Appeal sent · waiting for the creator");
 		assert!(tester.find_all(&button("Send appeal")).is_empty());
+	}
+
+	#[test]
+	fn a_send_runs_where_the_screen_renders() {
+		let rendered_on = Arc::new(Mutex::new(None));
+		let callback_thread = rendered_on.clone();
+		let scope = MutationScope::new(move |_: SubmitAppeal| {
+			*callback_thread.lock().unwrap() = Some(std::thread::current().id());
+			std::future::ready(Ok::<_, leptoskit::rpc::FnError>(AppealReceipt {
+				id: "stored".into(),
+			}))
+		});
+		let mut tester = tester(move || appeal_form("attempt".into(), scope.clone()));
+		tester.tap(&button("Appeal")).unwrap();
+		tester.pump();
+		tester
+			.enter_text(&Finder::label("What should they know?"), "Please check it.")
+			.unwrap();
+		tester.pump();
+		tester.tap(&button("Send appeal")).unwrap();
+		settle(&mut tester, "Appeal sent · waiting for the creator");
+		assert_eq!(
+			*rendered_on.lock().unwrap(),
+			Some(std::thread::current().id()),
+			"the send ran on another thread while the screen rendered here"
+		);
 	}
 
 	#[test]

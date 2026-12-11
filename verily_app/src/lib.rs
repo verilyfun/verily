@@ -20,6 +20,8 @@ mod live;
 mod routes;
 mod sign_in;
 mod state;
+#[cfg(test)]
+mod test_runtime;
 mod wallet;
 
 use std::sync::Arc;
@@ -338,7 +340,7 @@ mod session_tests {
 
 	#[test]
 	fn account_changes_discard_private_queries_and_form_state() {
-		let _ = any_spawner::Executor::init_futures_executor();
+		crate::test_runtime::install();
 		Owner::new().with(|| {
 			let shared = Shared::new();
 			let navigation = Navigation::new(Route::Settings);
