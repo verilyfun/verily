@@ -6,8 +6,16 @@ inputs:
       nixpkgs:
         follows: nixpkgs
   ifiokjr-nixpkgs:
-    # Monosecret 0.5.0, matching the monosecret package the server pins.
+    # Agave 4.4 and sbpf-linker 0.2.7, the releases the escrow build pins.
     url: github:ifiokjr/nixpkgs/6916068e520396144ebab9b83fb4ab81ddc3f879
+    inputs:
+      nixpkgs:
+        follows: nixpkgs
+  ifiokjr-nixpkgs-tools:
+    # Active mdt 0.9.10 and MonoSecret 0.5.4. Keep them off the shared input,
+    # which must keep Agave and sbpf-linker, and off the Pina input, whose
+    # Pina 0.26.0 release carries its own older mdt.
+    url: github:ifiokjr/nixpkgs/9f72df62aa05078267c9646e344ff364555e2b7f
     inputs:
       nixpkgs:
         follows: nixpkgs

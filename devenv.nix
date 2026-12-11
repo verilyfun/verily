@@ -9,17 +9,13 @@
 let
   isCI = builtins.getEnv "CI" != "";
   extra = inputs.ifiokjr-nixpkgs.packages.${pkgs.stdenv.system};
+  toolPkgs = inputs.ifiokjr-nixpkgs-tools.packages.${pkgs.stdenv.system};
   pinaPkgs = inputs.ifiokjr-nixpkgs-pina.packages.${pkgs.stdenv.system};
-  # MonoSecret 0.5.0 vendors aws-lc-sys 0.45.0, but the pinned nixpkgs cargo
-  # setup hook forces AWS_LC_SYS_USE_SYSTEM=1 and the build inputs only carry
-  # OpenSSL. Build the AWS-LC copy the crate vendors instead.
-  monosecret = extra.monosecret.overrideAttrs (old: {
-    preBuild = ''
-      export AWS_LC_SYS_USE_SYSTEM=0
-    ''
-    + (old.preBuild or "");
-    nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.cmake ];
-  });
+  # The tools this repository runs actively, kept off the shared nixpkgs pin so
+  # their releases cannot drag Agave and sbpf-linker along. MonoSecret ships an
+  # attested prebuilt, so it needs no aws-lc override.
+  mdt = toolPkgs.mdt;
+  monosecret = toolPkgs.monosecret;
   # Pina lint drivers are tied to one rustc revision. Keep this aligned with
   # Pina 0.26.0's published driver so the security-lint lane stays reproducible.
   rustToolchain = pkgs.rust-bin.nightly."2026-09-15".default.override {
@@ -139,7 +135,7 @@ in
       shfmt
       rustToolchain
       extra.agave
-      pinaPkgs.mdt
+      mdt
       pinaPkgs.pina
       extra.sbpf-linker
     ]
@@ -551,7 +547,7 @@ in
       '';
       description = "Synchronize reusable documentation blocks with mdt.";
       binary = "bash";
-      packages = [ pinaPkgs.mdt ];
+      packages = [ mdt ];
     };
     "docs:check" = {
       exec = ''
@@ -563,7 +559,7 @@ in
       description = "Verify mdt-managed documentation blocks and run documentation integrity tests.";
       binary = "bash";
       packages = [
-        pinaPkgs.mdt
+        mdt
         rustToolchain
       ];
     };
