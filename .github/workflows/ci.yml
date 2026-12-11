@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install mdt 0.9.9
+      - name: Install mdt 0.9.10
         shell: bash
         run: |
           set -euo pipefail
@@ -24,9 +24,9 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           curl --fail --silent --show-error --location \
             -o "$tmp/mdt.tar.gz" \
-            "https://github.com/ifiokjr/mdt/releases/download/v0.9.9/mdt-x86_64-unknown-linux-musl-v0.9.9.tar.gz"
+            "https://github.com/ifiokjr/mdt/releases/download/v0.9.10/mdt-x86_64-unknown-linux-musl-v0.9.10.tar.gz"
           got="sha256-$(openssl dgst -sha256 -binary "$tmp/mdt.tar.gz" | base64)"
-          test "$got" = "sha256-YW0ga5kKgVvkm++lDiun+KFUKmflyyZqzzV/DzBXeOg="
+          test "$got" = "sha256-/hUzoRBtja+IF/xoNnSGPIcCgNr4lx+reJQ548d89Iw="
           tar -xzf "$tmp/mdt.tar.gz" -C "$tmp"
           sudo install -m 0755 "$tmp/mdt" /usr/local/bin/mdt
           mdt --version
