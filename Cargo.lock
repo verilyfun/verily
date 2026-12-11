@@ -6669,16 +6669,18 @@ dependencies = [
 
 [[package]]
 name = "solana_kit_associated_token_account"
-version = "0.2.1"
-source = "git+https://github.com/pina-rs/solana_kit?rev=b07cdc0a9f7c58be29bb3607ff1c460fcfa72784#b07cdc0a9f7c58be29bb3607ff1c460fcfa72784"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6d313a0f1cf471855bde041fc444c4d90e7e355c6e1e9d3eedb099c78d291ca"
 dependencies = [
  "solana_kit_core",
 ]
 
 [[package]]
 name = "solana_kit_client"
-version = "0.2.1"
-source = "git+https://github.com/pina-rs/solana_kit?rev=b07cdc0a9f7c58be29bb3607ff1c460fcfa72784#b07cdc0a9f7c58be29bb3607ff1c460fcfa72784"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b090bf618ac250ce8a241d71e5dc0a557b89a95585071550b972a7e05b0163a"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -6690,13 +6692,14 @@ dependencies = [
 
 [[package]]
 name = "solana_kit_core"
-version = "0.2.1"
-source = "git+https://github.com/pina-rs/solana_kit?rev=b07cdc0a9f7c58be29bb3607ff1c460fcfa72784#b07cdc0a9f7c58be29bb3607ff1c460fcfa72784"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21976e226af110ea3d09e22dd9791884edf08979f38afe7e98f004b25aea7c0f"
 dependencies = [
  "bs58",
  "curve25519-dalek 5.1.0",
  "ed25519-dalek 3.0.0",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "subtle",
  "zeroize",
 ]
@@ -6723,8 +6726,9 @@ dependencies = [
 
 [[package]]
 name = "solana_kit_native"
-version = "0.2.1"
-source = "git+https://github.com/pina-rs/solana_kit?rev=b07cdc0a9f7c58be29bb3607ff1c460fcfa72784#b07cdc0a9f7c58be29bb3607ff1c460fcfa72784"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e9169668e861fddfdf46e887ad06c96df334a67b030320275371b72d0227d64"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6746,8 +6750,9 @@ dependencies = [
 
 [[package]]
 name = "solana_kit_wallet"
-version = "0.3.1"
-source = "git+https://github.com/pina-rs/solana_kit?rev=b07cdc0a9f7c58be29bb3607ff1c460fcfa72784#b07cdc0a9f7c58be29bb3607ff1c460fcfa72784"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9d2f3aac7cd98fcc96ee9b6bf07d8da94099bcdfd0804c91f23a9d699bb9375"
 dependencies = [
  "aes",
  "aes-gcm",

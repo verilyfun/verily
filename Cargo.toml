@@ -90,14 +90,17 @@ leptoskit_testing = { git = "https://github.com/leptoskit/leptoskit", rev = "726
 mediapipe = { git = "https://github.com/leptoskit/mediapipe", rev = "27938b59adc38a23dd544c8d2b3e92694404b3ec", default-features = false }
 monosecret = { version = "0.5.4", default-features = false, features = ["client"] }
 serde_json = "1"
-# Keep every `solana_kit_*` crate on the exact revision `leptoskit`'s
-# `solana_kit_leptoskit` pins so the workspace compiles one SDK graph.
-solana_kit_associated_token_account = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784", default-features = false }
-solana_kit_client = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784" }
-solana_kit_core = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784", default-features = false }
+# Take the published Solana SDK release (v0.2.3, wallet 0.3.3) from crates.io.
+# `solana_kit_leptoskit` is unpublished, so it stays on the LeptosKit revision;
+# the `[patch."https://github.com/pina-rs/solana_kit"]` table below redirects
+# its `b07cdc0` git references to these same registry versions. The workspace
+# therefore compiles one SDK graph with no git copy of the published crates.
+solana_kit_associated_token_account = { version = "0.2.3", default-features = false }
+solana_kit_client = { version = "0.2.3" }
+solana_kit_core = { version = "0.2.3", default-features = false }
 solana_kit_leptoskit = { git = "https://github.com/leptoskit/leptoskit", rev = "726cd1e8ad2ecc17393bd8b0c0a8ce27d9010c70", default-features = false }
-solana_kit_native = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784" }
-solana_kit_wallet = { git = "https://github.com/pina-rs/solana_kit", rev = "b07cdc0a9f7c58be29bb3607ff1c460fcfa72784", default-features = false }
+solana_kit_native = { version = "0.2.3" }
+solana_kit_wallet = { version = "0.3.3", default-features = false }
 thiserror = "2"
 verily_attest = { path = "verily_attest" }
 verily_capture = { path = "verily_capture" }
@@ -119,6 +122,16 @@ leptoskit_bridge = { git = "https://github.com/leptoskit/leptoskit", rev = "726c
 leptoskit_bridge_ffi = { git = "https://github.com/leptoskit/leptoskit", rev = "726cd1e8ad2ecc17393bd8b0c0a8ce27d9010c70" }
 leptoskit_native = { git = "https://github.com/leptoskit/leptoskit", rev = "726cd1e8ad2ecc17393bd8b0c0a8ce27d9010c70" }
 leptoskit_wasm = { git = "https://github.com/leptoskit/leptoskit", rev = "726cd1e8ad2ecc17393bd8b0c0a8ce27d9010c70" }
+
+[patch."https://github.com/pina-rs/solana_kit"]
+# `solana_kit_leptoskit` (LeptosKit `726cd1e8`, `publish = false`) still names
+# the `b07cdc0` git revision. Redirect every crate it reaches to the published
+# release so the adapter stays byte-for-byte upstream and the app links only
+# crates.io copies. v0.2.3 is a descendant of b07cdc0 and keeps the same API.
+solana_kit_client = { version = "0.2.3" }
+solana_kit_core = { version = "0.2.3" }
+solana_kit_native = { version = "0.2.3" }
+solana_kit_wallet = { version = "0.3.3" }
 
 [profile.release]
 lto = "thin"
