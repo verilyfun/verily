@@ -88,7 +88,7 @@ leptoskit_testing = { git = "https://github.com/leptoskit/leptoskit", rev = "726
 # host runtime uses the fallible factory the generator expects
 # (leptoskit/mediapipe#8).
 mediapipe = { git = "https://github.com/leptoskit/mediapipe", rev = "27938b59adc38a23dd544c8d2b3e92694404b3ec", default-features = false }
-monosecret = { version = "0.5.0", default-features = false, features = ["client"] }
+monosecret = { version = "0.5.4", default-features = false, features = ["client"] }
 serde_json = "1"
 # Keep every `solana_kit_*` crate on the exact revision `leptoskit`'s
 # `solana_kit_leptoskit` pins so the workspace compiles one SDK graph.
