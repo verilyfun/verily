@@ -117,6 +117,27 @@
         "type": "github"
       }
     },
+    "ifiokjr-nixpkgs-tools": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796978074,
+        "narHash": "sha256-3ytk/PrTnyaL5YXjtIaWcEhrleAOAPi/POrM+LOHEYo=",
+        "owner": "ifiokjr",
+        "repo": "nixpkgs",
+        "rev": "9f72df62aa05078267c9646e344ff364555e2b7f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ifiokjr",
+        "repo": "nixpkgs",
+        "rev": "9f72df62aa05078267c9646e344ff364555e2b7f",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1795371335,
@@ -140,6 +161,7 @@
         "ifiokjr-nixpkgs": "ifiokjr-nixpkgs",
         "ifiokjr-nixpkgs-monochange": "ifiokjr-nixpkgs-monochange",
         "ifiokjr-nixpkgs-pina": "ifiokjr-nixpkgs-pina",
+        "ifiokjr-nixpkgs-tools": "ifiokjr-nixpkgs-tools",
         "nixpkgs": "nixpkgs",
         "rust-overlay": "rust-overlay"
       }
