@@ -61,7 +61,7 @@ pub const APP: Theme = Theme {
 		accent: hex(0xFF_FA_F0),
 		..INK.dark
 	},
-	stroke_width: 2.6,
+	stroke_width: 1.55,
 	roughness: 1.0,
 };
 

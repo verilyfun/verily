@@ -5,15 +5,23 @@
 
 use leptoskit::component;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::FocusRequest;
 use leptoskit::prelude::For;
+use leptoskit::prelude::Gesture;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
+use leptoskit::prelude::Text;
+use leptoskit::prelude::TextArea;
 use leptoskit::prelude::View;
 use leptoskit::query::use_mutation;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use leptoskit::view;
+use leptoskit_skribble::WiredCheckbox;
+use leptoskit_skribble::WiredDivider;
+use leptoskit_skribble::WiredRadio;
 use verily_ink::sketches;
 
 use crate::chrome;
@@ -35,6 +43,59 @@ use crate::wallet;
 
 /// The radius every new action starts with, in metres.
 const RADIUS_METERS: i64 = 100;
+
+/// Keep the saved distance available even after trying a different preset.
+fn radius_options(saved: Option<i64>, selected: i64) -> Vec<i64> {
+	let mut meters = vec![50, RADIUS_METERS, 250, 500, selected];
+	meters.extend(saved);
+	meters.sort_unstable();
+	meters.dedup();
+	meters
+}
+
+/// Optional drafting aids. Closing one leaves every input intact.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Starter {
+	Prompt,
+	Templates,
+}
+
+fn section(number: usize, title: &str, seed: i64) -> Element {
+	view! {
+		<View class="flex flex-row items-center gap-3">
+			{sketches::step_number(number, seed)}
+			<View class="flex-1 min-w-0">
+				<chrome::Title text=title.to_owned() />
+			</View>
+		</View>
+	}
+}
+
+/// The same inset and focus target as chrome::Field, with room for several lines.
+fn instructions(summary: RwSignal<String>) -> Element {
+	let label = use_l10n().editor_description_label();
+	let focus = FocusRequest::new();
+	let input = view! {
+		<TextArea
+			focus_on=focus
+			class=theme::INPUT
+			class="h-28 leading-[1.45]"
+			class=theme::ink()
+			aria_label=label
+			value=summary.get()
+			on:change=move |next: &str| summary.set(next.to_owned())
+		/>
+	};
+	view! {
+		<View class="w-full min-w-0 gap-2">
+			<Text class=format!("{} {}", theme::LABEL, theme::ink()) aria_hidden=true>{label}</Text>
+			{View()
+				.class(theme::FRAME)
+				.child(input)
+				.gesture(Gesture::tap().on_end(move |_| focus.request()))}
+		</View>
+	}
+}
 
 /// Writes a new draft, or edits `draft` when there is one.
 #[component]
@@ -60,14 +121,16 @@ pub fn Editor(draft: Option<String>) -> Element {
 	let existing = use_rpc_query(move || GetDraft {
 		action_id: saved_id.get().unwrap_or_default(),
 	});
+	let saved = existing.data();
+	let saved_radius = saved.as_ref().map(|draft| draft.radius_meters);
 	if !is_new
 		&& !hydrated.get()
-		&& let Some(loaded) = existing.data()
+		&& let Some(loaded) = saved
 	{
 		title.set(loaded.title);
 		summary.set(loaded.summary);
 		place.set(loaded.place_name);
-		radius.set(loaded.radius_meters.max(10));
+		radius.set(loaded.radius_meters);
 		lat_input.set(
 			loaded
 				.latitude
@@ -87,6 +150,7 @@ pub fn Editor(draft: Option<String>) -> Element {
 		hydrated.set(true);
 	}
 
+	let starter = remember(&format!("{key}.starter"), || None::<Starter>);
 	let templates = use_rpc_query(|| ListTemplates {});
 
 	let ai_draft = use_mutation(
@@ -140,10 +204,10 @@ pub fn Editor(draft: Option<String>) -> Element {
 			}),
 	);
 
-	let heading = if saved_id.get().is_some() {
-		l10n.editor_edit_title()
+	let (heading, subtitle) = if saved_id.get().is_some() {
+		(l10n.editor_edit_title(), l10n.editor_edit_subtitle())
 	} else {
-		l10n.editor_new_title()
+		(l10n.editor_new_title(), l10n.editor_new_subtitle())
 	};
 
 	let all_kinds = [
@@ -160,11 +224,13 @@ pub fn Editor(draft: Option<String>) -> Element {
 		.map(|(idx, (kind, label))| {
 			let selected = proofs.get().contains(&kind);
 			view! {
-				<chrome::Choice
+				<WiredCheckbox
 					label=label
-					selected=selected
+					checked=selected
+					theme=theme::PEN
+					class="grow shrink basis-44 min-w-0"
 					seed=240 + idx as i64
-					on_press=move || {
+					on_toggle=move |_| {
 						let mut current = proofs.get();
 						if let Some(pos) = current.iter().position(|k| *k == kind) {
 							if current.len() > 1 {
@@ -180,16 +246,19 @@ pub fn Editor(draft: Option<String>) -> Element {
 		})
 		.collect::<Vec<_>>();
 
-	let radius_choices = [50_i64, 100, 250, 500]
+	let selected_radius = radius.get();
+	let radius_choices = radius_options(saved_radius, selected_radius)
 		.into_iter()
 		.enumerate()
 		.map(|(idx, meters)| {
 			view! {
-				<chrome::Choice
-					label=format!("{meters} m")
-					selected=radius.get() == meters
+				<WiredRadio
+					label=meters.to_string()
+					theme=theme::PEN
+					class="grow shrink basis-28 min-w-0 font-[var(--mono)] font-semibold"
+					selected=selected_radius == meters
 					seed=260 + idx as i64
-					on_press=move || radius.set(meters)
+					on_select=move || radius.set(meters)
 				/>
 			}
 		})
@@ -197,45 +266,31 @@ pub fn Editor(draft: Option<String>) -> Element {
 
 	view! {
 		<chrome::Page>
-			<chrome::Heading text=heading body=l10n.editor_new_subtitle() />
-			{Show(
-				move || is_new,
-				move || {
-					view! {
-						<View class=theme::STACK>
-							<chrome::Card seed=195>
-								<chrome::Title text=l10n.editor_templates_heading() />
-								{Show(
-									move || templates.is_loading(),
-									move || view! { <chrome::Loading text=l10n.editor_templates_loading() /> },
-								)}
-								<View class=theme::ROW>
-									{For(
-										move || templates.data().unwrap_or_default(),
-										|tpl: &ActionTemplateItem| tpl.id.clone(),
-										move |tpl| {
-											let label = tpl.title.clone();
-											let seed = chrome::seed_for(&tpl.id);
-											view! {
-												<chrome::Quiet
-													label=label
-													seed=seed
-													on_press=move || {
-														title.set(tpl.title.clone());
-														summary.set(tpl.summary.clone());
-														place.set(tpl.place_name.clone());
-														radius.set(tpl.radius_meters.max(10));
-														if !tpl.proofs.is_empty() {
-															proofs.set(tpl.proofs.clone());
-														}
-														notice.set(l10n.editor_draft_ready().to_owned());
-													}
-												/>
-											}
-										},
-									)}
-								</View>
-							</chrome::Card>
+			<chrome::Heading text=heading body=subtitle />
+			{is_new.then(|| view! {
+				<View>
+					<View class="pb-2">
+						<chrome::Label text=l10n.action_proof_optional() />
+					</View>
+					<View class=theme::ROW>
+						{[
+							(Starter::Prompt, l10n.editor_prompt_label()),
+							(Starter::Templates, l10n.editor_templates_heading()),
+						].into_iter().enumerate().map(|(index, (aid, label))| {
+							let open = starter.get() == Some(aid);
+							view! {
+								<chrome::Choice
+									label=label
+									selected=open
+									seed=191 + index as i64
+									on_press=move || starter.set((!open).then_some(aid))
+								/>
+							}
+						}).collect::<Vec<_>>()}
+					</View>
+					{Show(
+						move || starter.get() == Some(Starter::Prompt),
+						move || view! {
 							<chrome::Card seed=197>
 								<chrome::Field
 									label=l10n.editor_prompt_label()
@@ -259,162 +314,238 @@ pub fn Editor(draft: Option<String>) -> Element {
 									seed=199
 								/>
 							</chrome::Card>
+						}.class("mt-3"),
+					)}
+					{Show(
+						move || starter.get() == Some(Starter::Templates),
+						move || view! {
+							<chrome::Card seed=195>
+								<View>
+									{Show(
+										move || templates.is_loading(),
+										move || view! { <chrome::Loading text=l10n.editor_templates_loading() /> },
+									)}
+									{Show(
+										move || templates.is_error(),
+										move || view! { <chrome::Muted text=l10n.editor_templates_failed() /> },
+									)}
+									{For(
+										move || templates.data().unwrap_or_default(),
+										|tpl: &ActionTemplateItem| tpl.id.clone(),
+										move |tpl| {
+											let label = tpl.title.clone();
+											let seed = chrome::seed_for(&tpl.id);
+											view! {
+												<chrome::Quiet
+													label=label
+													seed=seed
+													on_press=move || {
+														title.set(tpl.title.clone());
+														summary.set(tpl.summary.clone());
+														place.set(tpl.place_name.clone());
+														radius.set(tpl.radius_meters.max(10));
+														if !tpl.proofs.is_empty() {
+															proofs.set(tpl.proofs.clone());
+														}
+														starter.set(None);
+														notice.set(l10n.editor_draft_ready().to_owned());
+													}
+												/>
+											}.class("grow shrink basis-56 min-w-0 max-w-full")
+										},
+									).class("flex flex-row flex-wrap gap-3")}
+								</View>
+							</chrome::Card>
+						}.class("mt-3"),
+					)}
+				</View>
+			})}
+			<View class="flex flex-row flex-wrap items-start gap-6">
+				<View class="flex flex-col grow shrink basis-80 min-w-0 gap-3">
+					<chrome::Card seed=201>
+						{section(1, l10n.editor_basics_heading(), 202)}
+						<chrome::Field
+							label=l10n.editor_title_label()
+							value=title.get()
+							on_change=move |next| title.set(next.to_owned())
+							seed=203
+						/>
+						{instructions(summary)}
+					</chrome::Card>
+					<chrome::RoleCard role=Role::Place seed=207>
+						{section(2, l10n.welcome_promise_place_title(), 208)}
+						<View class="items-center">
+							{sketches::place_map(209)}
 						</View>
-					}
-				},
-			)}
-			<chrome::Card seed=201>
-				<chrome::Field
-					label=l10n.editor_title_label()
-					value=title.get()
-					on_change=move |next| title.set(next.to_owned())
-					seed=203
-				/>
-				<chrome::Field
-					label=l10n.editor_description_label()
-					value=summary.get()
-					on_change=move |next| summary.set(next.to_owned())
-					seed=205
-				/>
-			</chrome::Card>
-			<chrome::RoleCard role=Role::Place seed=207>
-				<View class="items-center">{sketches::place_map(209)}</View>
-				<chrome::Field
-					label=l10n.editor_place_pin()
-					value=place.get()
-					on_change=move |next| place.set(next.to_owned())
-					seed=211
-				/>
-				<chrome::Muted text=l10n.editor_radius(radius.get()) />
-				<View class=theme::ROW>{radius_choices}</View>
-				<View class=theme::ROW>
-					<chrome::Field
-						label=l10n.editor_latitude_label()
-						value=lat_input.get()
-						on_change=move |next| lat_input.set(next.trim().to_owned())
-						seed=212
-					/>
-					<chrome::Field
-						label=l10n.editor_longitude_label()
-						value=lon_input.get()
-						on_change=move |next| lon_input.set(next.trim().to_owned())
-						seed=214
-					/>
+						<chrome::Field
+							label=l10n.editor_place_pin()
+							value=place.get()
+							on_change=move |next| place.set(next.to_owned())
+							seed=211
+						/>
+						<Text class=format!("text-sm font-[var(--mono)] font-semibold {}", theme::ink())>
+							{l10n.editor_radius(selected_radius)}
+						</Text>
+						<View
+							class="flex flex-row flex-wrap gap-2"
+							role=leptoskit::native::Role::RadioGroup
+							aria_label=l10n.editor_radius_semantic()
+						>
+							{radius_choices}
+						</View>
+						<View class=theme::ROW>
+							<View class="grow shrink basis-36 min-w-0">
+								<chrome::Field
+									label=l10n.editor_latitude_label()
+									value=lat_input.get()
+									on_change=move |next| lat_input.set(next.trim().to_owned())
+									seed=212
+								/>
+							</View>
+							<View class="grow shrink basis-36 min-w-0">
+								<chrome::Field
+									label=l10n.editor_longitude_label()
+									value=lon_input.get()
+									on_change=move |next| lon_input.set(next.trim().to_owned())
+									seed=214
+								/>
+							</View>
+						</View>
+					</chrome::RoleCard>
 				</View>
-			</chrome::RoleCard>
-			<chrome::Card seed=213>
-				<chrome::Title text=l10n.editor_proof_heading() />
-				<chrome::Muted text=l10n.editor_proof_help() />
-				<View class=theme::ROW>{proof_choices}</View>
-			</chrome::Card>
-			<chrome::RoleCard role=Role::Reward seed=217>
-				<View class="flex flex-row items-center gap-3">
-					{sketches::coin(32.0, 219)} <chrome::Title text=l10n.editor_reward_heading() />
-				</View>
-				<chrome::Field
-					label=l10n.editor_reward_amount_label()
-					value=reward.get()
-					on_change=move |next| reward.set(next.to_owned())
-					seed=221
-				/>
-				<chrome::Muted text=l10n.editor_fund_first() />
-				{Show(
-					move || saved_id.get().is_some() && !reward.get().trim().is_empty(),
-					move || {
-						view! {
-							<chrome::Quiet
-								label=l10n.hub_fund()
-								on_press=move || {
-									if let Some(action_id) = saved_id.get() {
-										wallet::begin_fund_escrow(action_id, move |res| {
-											match res {
-												Ok(()) => notice.set(l10n.hub_reward_funded().to_owned()),
-												Err(wallet::LinkFault::Unsupported) => {
-													notice.set(l10n.me_wallet_unsupported().to_owned());
+				<View class="flex flex-col grow shrink basis-80 min-w-0">
+					<chrome::Card seed=213>
+						{section(3, l10n.editor_proof_heading(), 215)}
+						<chrome::Muted text=l10n.editor_proof_help() />
+						<View class="flex flex-row flex-wrap gap-x-3 gap-y-1">{proof_choices}</View>
+					</chrome::Card>
+					<View class="pt-3">
+						<chrome::RoleCard role=Role::Reward seed=217>
+							<View class="flex flex-row items-center gap-3">
+								<View class="flex-1 min-w-0">
+									{section(4, l10n.editor_reward_heading(), 218)}
+								</View>
+								{sketches::coin(32.0, 219)}
+							</View>
+							<chrome::Field
+								label=l10n.editor_reward_amount_label()
+								value=reward.get()
+								on_change=move |next| reward.set(next.to_owned())
+								seed=221
+							/>
+							<View>
+								<chrome::Body text=l10n.editor_reward_help() />
+								{Show(
+									move || saved_id.get().is_some() && !reward.get().trim().is_empty(),
+									move || {
+										view! {
+											<chrome::Quiet
+												label=l10n.hub_fund()
+												on_press=move || {
+													if let Some(action_id) = saved_id.get() {
+														wallet::begin_fund_escrow(action_id, move |res| {
+															match res {
+																Ok(()) => notice.set(l10n.hub_reward_funded().to_owned()),
+																Err(wallet::LinkFault::Unsupported) => {
+																	notice.set(l10n.me_wallet_unsupported().to_owned());
+																}
+																Err(_) => {
+																	notice.set(l10n.me_wallet_failure_failed().to_owned());
+																}
+															}
+														});
+													}
 												}
-												Err(_) => {
-													notice.set(l10n.me_wallet_failure_failed().to_owned());
+												seed=222
+											/>
+										}.class("mt-3")
+									},
+								)}
+							</View>
+						</chrome::RoleCard>
+					</View>
+					{Show(
+						move || saved_id.get().is_some(),
+						move || {
+							view! {
+								<chrome::Card seed=227>
+									<chrome::Title text=l10n.venue_code_title() />
+									<chrome::Muted text=l10n.venue_code_body() />
+									<View>
+										<chrome::Quiet
+											label=l10n.venue_code_new()
+											disabled=qr.is_pending()
+											on_press=move || {
+												if let Some(action_id) = saved_id.get() {
+													qr.mutate(CreateQrChallenge {
+														action_id,
+														ttl_seconds: Some(300),
+													});
 												}
 											}
-										});
-									}
-								}
-								seed=222
-							/>
-						}
-					},
+											seed=229
+										/>
+										{Show(
+											move || !venue_code.get().is_empty(),
+											move || view! {
+												<Text class=format!("mt-3 text-xl font-[var(--mono)] font-semibold {}", theme::ink())>
+													{venue_code.get()}
+												</Text>
+											},
+										)}
+									</View>
+								</chrome::Card>
+							}.class("mt-3")
+						},
+					)}
+				</View>
+			</View>
+			<View>
+				{Show(
+					move || !notice.get().is_empty(),
+					move || view! { <chrome::Body text=notice.get() /> }.class("mb-3"),
 				)}
-			</chrome::RoleCard>
-			{Show(
-				move || saved_id.get().is_some(),
-				move || {
-					view! {
-						<chrome::Card seed=227>
-							<chrome::Title text=l10n.venue_code_title() />
-							<chrome::Muted text=l10n.venue_code_body() />
-							<chrome::Quiet
-								label=l10n.venue_code_new()
-								disabled=qr.is_pending()
-								on_press=move || {
-									if let Some(action_id) = saved_id.get() {
-										qr.mutate(CreateQrChallenge {
-											action_id,
-											ttl_seconds: Some(300),
-										});
-									}
+				<View class="flex flex-row flex-wrap items-center gap-3">
+					<View class="grow shrink basis-36 min-w-0">
+						<chrome::Primary
+							label=l10n.editor_save()
+							disabled=save.is_pending()
+							on_press=move || {
+								let latitude = lat_input.get().trim().parse::<f64>().ok();
+								let longitude = lon_input.get().trim().parse::<f64>().ok();
+								let draft = DraftInput {
+									id: saved_id.get(),
+									title: title.get(),
+									summary: summary.get(),
+									place_name: place.get(),
+									radius_meters: radius.get(),
+									reward_amount: reward.get(),
+									proofs: proofs.get(),
+									latitude,
+									longitude,
+								};
+								if !draft.ready_to_save() {
+									notice.set(l10n.editor_field_required().to_owned());
+									return;
 								}
-								seed=229
-							/>
-							{Show(
-								move || !venue_code.get().is_empty(),
-								move || view! { <chrome::Title text=venue_code.get() /> },
-							)}
-						</chrome::Card>
-					}
-				},
-			)}
-			{Show(
-				move || !notice.get().is_empty(),
-				move || view! { <chrome::Body text=notice.get() /> },
-			)}
-			<View class=theme::STACK>
-				<chrome::Primary
-					label=l10n.editor_save()
-					disabled=save.is_pending()
-					on_press=move || {
-						let latitude = lat_input.get().trim().parse::<f64>().ok();
-						let longitude = lon_input.get().trim().parse::<f64>().ok();
-						let draft = DraftInput {
-							id: saved_id.get(),
-							title: title.get(),
-							summary: summary.get(),
-							place_name: place.get(),
-							radius_meters: radius.get(),
-							reward_amount: reward.get(),
-							proofs: proofs.get(),
-							latitude,
-							longitude,
-						};
-						if !draft.ready_to_save() {
-							notice.set(l10n.editor_field_required().to_owned());
-							return;
+								save.mutate(SaveAction { draft });
+							}
+							seed=223
+						/>
+					</View>
+					<chrome::Quiet
+						label=l10n.editor_publish()
+						disabled=publish.is_pending()
+						on_press=move || {
+							let Some(action_id) = saved_id.get() else {
+								notice.set(l10n.editor_fund_first().to_owned());
+								return;
+							};
+							publish.mutate(PublishAction { action_id });
 						}
-						save.mutate(SaveAction { draft });
-					}
-					seed=223
-				/>
-				<chrome::Quiet
-					label=l10n.editor_publish()
-					disabled=publish.is_pending()
-					on_press=move || {
-						let Some(action_id) = saved_id.get() else {
-							notice.set(l10n.editor_fund_first().to_owned());
-							return;
-						};
-						publish.mutate(PublishAction { action_id });
-					}
-					seed=225
-				/>
+						seed=225
+					/>
+				</View>
 				{Show(
 					move || saved_id.get().is_some(),
 					move || {
@@ -424,23 +555,48 @@ pub fn Editor(draft: Option<String>) -> Element {
 							l10n.hub_pause()
 						};
 						view! {
-							<chrome::Quiet
-								label=label
-								disabled=pause.is_pending()
-								on_press=move || {
-									if let Some(action_id) = saved_id.get() {
-										pause.mutate(PauseAction {
-											action_id,
-											paused: !paused.get(),
-										});
-									}
-								}
-								seed=231
-							/>
+							<View class="mt-3 gap-3">
+								<WiredDivider theme=theme::PEN seed=230 />
+								<View class="flex flex-row flex-wrap items-center justify-end gap-3">
+									{paused.get().then(|| view! {
+										<chrome::Muted text=l10n.action_creator_paused() />
+									})}
+									<chrome::Quiet
+										label=label
+										disabled=pause.is_pending()
+										on_press=move || {
+											if let Some(action_id) = saved_id.get() {
+												pause.mutate(PauseAction {
+													action_id,
+													paused: !paused.get(),
+												});
+											}
+										}
+										seed=231
+									/>
+								</View>
+							</View>
 						}
 					},
 				)}
 			</View>
 		</chrome::Page>
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::radius_options;
+
+	#[test]
+	fn radius_presets_include_saved_and_selected_values_once() {
+		assert_eq!(radius_options(Some(100), 100), [50, 100, 250, 500]);
+		assert_eq!(radius_options(Some(150), 150), [50, 100, 150, 250, 500]);
+		assert_eq!(radius_options(Some(150), 250), [50, 100, 150, 250, 500]);
+		assert_eq!(radius_options(None, 80), [50, 80, 100, 250, 500]);
+		assert_eq!(
+			radius_options(Some(0), 50_000),
+			[0, 50, 100, 250, 500, 50_000]
+		);
 	}
 }

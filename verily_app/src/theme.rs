@@ -1,7 +1,7 @@
 //! Verily's look in the app, from `DESIGN.md`: the Skribble pen, the type
 //! scale, and the colour roles as Tailwind classes.
 //!
-//! Every colour comes from [`verily_ink`], which the site shares, and carries
+//! Each surface and shared ink colour carries
 //! its night twin as a `dark:` class, so the app follows the device's
 //! appearance on every platform. Screens never write a colour of their own.
 
@@ -16,18 +16,42 @@ use verily_ink::tone_class;
 pub const PEN: Theme = verily_ink::APP;
 
 /// Display: one plain promise per screen.
-pub const DISPLAY: &str = "text-[40px] font-bold";
+pub const DISPLAY: &str = "font-[var(--display)] text-[2.5rem] sm:text-[3.25rem] leading-[1.08] font-extrabold tracking-tight max-w-full";
 /// Headline: screen titles and big amounts.
-pub const HEADLINE: &str = "text-[28px] font-bold";
+pub const HEADLINE: &str = "font-[var(--display)] text-[1.75rem] sm:text-[2rem] leading-[1.1] font-extrabold tracking-tight max-w-full";
 /// Title: action names on cards.
-pub const TITLE: &str = "text-[20px] font-bold";
+pub const TITLE: &str = "font-[var(--display)] text-xl leading-[1.2] font-extrabold max-w-full";
 /// Body: explanations, kept short.
-pub const BODY: &str = "text-base";
+pub const BODY: &str = "font-[var(--body)] text-base leading-[1.45] font-medium max-w-full";
 /// Label: chips, place names, status words.
-pub const LABEL: &str = "text-[14px] font-bold";
+pub const LABEL: &str = "font-[var(--body)] text-sm leading-[1.2] font-bold max-w-full";
+/// Standalone numerals and codes keep the size of their surrounding text.
+pub const NUMERAL: &str = "font-[var(--mono)] font-semibold";
 
-/// The page: a 16 point gutter and 24 points between groups.
-pub const PAGE: &str = "flex flex-col gap-6 px-4 pt-6 pb-12";
+/// Default family for inherited text, including Skribble controls.
+pub(crate) const TYPE: &str = "font-[var(--body)] font-medium";
+
+/// Standalone pages such as the session gate own their scroll and insets.
+pub const PAGE: &str = "flex-1 overflow-scroll gap-6 px-safe-offset-4 pt-safe-offset-6 pb-safe-offset-12 sm:px-safe-offset-8";
+/// Routed pages share one safe area, including the back button and tabs.
+pub(crate) const PAPER: &str = "flex-1 min-h-0 p-safe";
+/// The route and its back button share a measure. Keep the scroll view full
+/// width so a pointer in either margin can still scroll the page.
+pub(crate) const COLUMN: &str = "w-full max-w-3xl self-center px-4 sm:px-8";
+pub(crate) const SHEET: &str = "shrink-0 gap-6 pt-6 pb-12 sm:pt-10 sm:pb-16";
+pub(crate) const PANE: &str = "flex-1 min-h-0 min-w-0";
+/// Shared sheet geometry keeps role washes independent of plain paper.
+pub(crate) const CARD: &str = "w-full min-w-0 rounded-3xl p-4 gap-3";
+pub(crate) const RAISED: &str = "bg-[#f7efdf] dark:bg-[#392f43]";
+pub(crate) const SOFT: &str = "bg-[#eee8f7] dark:bg-[#493d59]";
+pub(crate) const CHIP: &str =
+	"self-start flex-row items-center gap-2 max-w-full min-h-11 shrink rounded-2xl px-3 py-2";
+pub(crate) const PRESS: &str = "cursor-pointer hover:opacity-90 active:opacity-75";
+pub(crate) const BUTTON: &str = "min-w-11 max-w-full max-sm:px-4";
+/// AppKit starts its text at the editor's origin, ignoring inner padding.
+pub(crate) const FRAME: &str = "w-full min-w-0 rounded-2xl border border-[#cfc3bd] dark:border-[#695b76] bg-[#fffefa] dark:bg-[#261f2e] px-4 pt-3 pb-1";
+pub(crate) const INPUT: &str =
+	"w-full min-w-0 min-h-11 p-0 border-0 bg-[#00000000] font-[var(--body)] text-base font-medium";
 /// Related items: 12 points apart.
 pub const STACK: &str = "flex flex-col gap-3";
 /// A row that wraps instead of clipping.
@@ -63,6 +87,10 @@ impl Role {
 			Self::Reward => verily_ink::REWARD_WASH,
 			Self::Review => verily_ink::REVIEW_WASH,
 		}
+	}
+
+	pub(crate) fn surface(self) -> String {
+		tone_class("bg", self.wash())
 	}
 
 	/// [`PEN`] outlining in the role's colour.
@@ -116,11 +144,15 @@ pub fn paper() -> String {
 /// know.
 #[must_use]
 pub fn class_sheet() -> Vec<String> {
-	let mut sheet = [DISPLAY, HEADLINE, TITLE, BODY, LABEL, PAGE, STACK, ROW]
-		.map(str::to_owned)
-		.to_vec();
+	let mut sheet = [
+		DISPLAY, HEADLINE, TITLE, BODY, LABEL, NUMERAL, PAGE, PAPER, COLUMN, SHEET, PANE, CARD,
+		RAISED, SOFT, CHIP, PRESS, BUTTON, TYPE, FRAME, INPUT, STACK, ROW,
+	]
+	.map(str::to_owned)
+	.to_vec();
 	sheet.extend([ink(), muted(), paper()]);
 	sheet.extend([Role::Place, Role::Reward, Role::Review].map(role_text));
+	sheet.extend([Role::Place, Role::Reward, Role::Review].map(Role::surface));
 	sheet
 }
 

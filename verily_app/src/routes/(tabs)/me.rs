@@ -56,10 +56,21 @@ pub fn Page(navigation: &Navigation) -> Element {
 	let settings = navigation.clone();
 	view! {
 		<chrome::Page>
-			<chrome::Heading text=l10n.me_title() body=l10n.me_subtitle() />
+			<View class=theme::ROW>
+				<View class="grow shrink basis-64 min-w-0">
+					<chrome::Heading text=l10n.me_title() />
+				</View>
+				<chrome::Quiet
+					label=l10n.settings_title()
+					on_press=move || settings.navigate(Route::Settings)
+					seed=403
+				/>
+			</View>
 			<WalletCard wallet=wallet />
-			<View class=theme::STACK>
-				<chrome::Title text=l10n.me_attempts_title() />
+			<View>
+				<View class="pb-3">
+					<chrome::Title text=l10n.me_attempts_title() />
+				</View>
 				{Show(
 					move || attempts.is_loading(),
 					move || view! { <chrome::Loading text=l10n.me_loading_attempts() /> },
@@ -86,13 +97,19 @@ pub fn Page(navigation: &Navigation) -> Element {
 					move || attempts.data().unwrap_or_default(),
 					|row: &AttemptRow| row.id.clone(),
 					|row| view! { <AttemptTile row=row /> },
-				)}
+				).class(theme::STACK)}
 			</View>
-			<View class=theme::STACK>
-				<chrome::Title text=l10n.me_payouts_title() />
+			<View>
+				<View class="pb-3">
+					<chrome::Title text=l10n.me_payouts_title() />
+				</View>
 				{Show(
 					move || payouts.is_loading(),
 					move || view! { <chrome::Loading text=l10n.me_loading_payouts() /> },
+				)}
+				{Show(
+					move || payouts.is_error(),
+					move || view! { <chrome::Body text=l10n.me_load_failed_title() /> },
 				)}
 				{Show(
 					move || payouts.data().is_some_and(|rows| rows.is_empty()),
@@ -102,7 +119,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 					move || payouts.data().unwrap_or_default(),
 					|row: &PayoutRow| row.id.clone(),
 					|row| view! { <PayoutTile row=row /> },
-				)}
+				).class(theme::STACK)}
 			</View>
 			<View class=theme::ROW>
 				<chrome::Quiet
@@ -111,19 +128,14 @@ pub fn Page(navigation: &Navigation) -> Element {
 					seed=401
 				/>
 				<chrome::Quiet
-					label=l10n.me_link_appeals()
-					on_press=move || appeals.navigate(Route::Appeals)
-					seed=402
-				/>
-				<chrome::Quiet
 					label=l10n.apps_title()
 					on_press=move || apps.navigate(Route::Apps)
 					seed=404
 				/>
 				<chrome::Quiet
-					label=l10n.settings_title()
-					on_press=move || settings.navigate(Route::Settings)
-					seed=403
+					label=l10n.me_link_appeals()
+					on_press=move || appeals.navigate(Route::Appeals)
+					seed=402
 				/>
 			</View>
 		</chrome::Page>
@@ -142,13 +154,10 @@ fn WalletCard(wallet: QueryHandle<WalletLink, FnError>) -> Element {
 	let busy = linking.get();
 	let can_link = mobile_link_supported();
 	let fault_line = fault.get().map(|fault| wallet_fault(&l10n, fault));
-	let (title, body) = if linked {
-		(l10n.me_wallet_linked(), l10n.me_wallet_linked_body())
+	let title = if linked {
+		l10n.me_wallet_linked()
 	} else {
-		(
-			l10n.me_wallet_unlinked_title(),
-			l10n.me_wallet_unlinked_body(),
-		)
+		l10n.me_wallet_unlinked_title()
 	};
 	let label = if busy {
 		l10n.me_wallet_linking()
@@ -158,36 +167,39 @@ fn WalletCard(wallet: QueryHandle<WalletLink, FnError>) -> Element {
 		l10n.me_wallet_link()
 	};
 	let button = if can_link && linked {
-		view! {
+		Some(view! {
 			<chrome::Quiet
 				label=label
 				disabled=busy
 				on_press=move || press_wallet_link(linking, fault, linked_here, wallet)
 				seed=407
 			/>
-		}
+		})
 	} else if can_link {
-		view! {
+		Some(view! {
 			<chrome::Primary
 				label=label
 				disabled=busy
 				on_press=move || press_wallet_link(linking, fault, linked_here, wallet)
 				seed=407
 			/>
-		}
+		})
+	} else if linked {
+		None
 	} else {
-		view! { <chrome::Muted text=l10n.me_wallet_unsupported() /> }
+		Some(view! { <chrome::Body text=l10n.me_wallet_unsupported() /> })
 	};
 	view! {
 		<chrome::RoleCard role=Role::Reward seed=405>
 			<View class="flex flex-row items-center gap-3">
 				{sketches::coin(32.0, 407)}
-				<chrome::Title text=l10n.me_wallet_title() />
+				<View class="flex flex-col flex-1 gap-1">
+					<chrome::Title text=l10n.me_wallet_title() />
+					<chrome::Label text=title />
+				</View>
 			</View>
-			<chrome::Body text=title />
-			<chrome::Muted text=body />
 			{button}
-			{fault_line.map(|text| view! { <chrome::Muted text=text /> })}
+			{fault_line.map(|text| view! { <chrome::Body text=text /> })}
 		</chrome::RoleCard>
 	}
 }
@@ -239,22 +251,27 @@ fn AttemptTile(row: AttemptRow) -> Element {
 		AttemptStatus::Verifying => l10n.attempt_status_verifying(),
 		AttemptStatus::PendingReview => l10n.attempt_status_pending_review(),
 		AttemptStatus::Verified => l10n.attempt_status_verified(),
-		AttemptStatus::Rejected => l10n.attempt_status_rejected(),
+		AttemptStatus::Rejected => l10n.action_rejected_body(),
 		AttemptStatus::CapacityReached => l10n.attempt_status_capacity_reached(),
 	};
 	let status = match row.status {
 		AttemptStatus::Verified => {
 			view! {
-				<View class="flex flex-row items-center gap-3">
-					<View class="-rotate-[8deg]">{sketches::stamp(56.0, seed + 1)}</View>
+				<View class=theme::ROW>
+					<View class="-rotate-[8deg]">{sketches::stamp(72.0, seed + 1)}</View>
 					<chrome::Label text=words />
 				</View>
 			}
 		}
 		AttemptStatus::PendingReview => {
-			view! { <chrome::Chip role=Role::Review text=l10n.do_your_attempt(words) seed=seed + 1 /> }
+			view! { <chrome::Chip role=Role::Review text=words seed=seed + 1 /> }
 		}
-		_ => view! { <chrome::Muted text=l10n.do_your_attempt(words) /> },
+		AttemptStatus::CollectingEvidence | AttemptStatus::Verifying => {
+			view! { <chrome::ProofRow text=words outcome=chrome::Outcome::Open seed=seed + 1 /> }
+		}
+		AttemptStatus::Rejected | AttemptStatus::CapacityReached => {
+			view! { <chrome::Label text=words /> }
+		}
 	};
 	let appeal = match row.appeal {
 		AppealStatus::Available => Some(view! { <AppealForm attempt_id=row.id.clone() /> }),
@@ -262,7 +279,9 @@ fn AttemptTile(row: AttemptRow) -> Element {
 			view! { <chrome::Chip role=Role::Review text=l10n.me_appeal_pending() seed=seed + 5 /> },
 		),
 		AppealStatus::Accepted => Some(view! { <chrome::Muted text=l10n.me_appeal_accepted() /> }),
-		AppealStatus::Rejected => Some(view! { <chrome::Muted text=l10n.me_appeal_rejected() /> }),
+		AppealStatus::Rejected => {
+			Some(view! { <chrome::Muted text=l10n.action_appeal_rejected() /> })
+		}
 		AppealStatus::Unavailable => None,
 	};
 	view! {
@@ -274,12 +293,12 @@ fn AttemptTile(row: AttemptRow) -> Element {
 	}
 }
 
-/// One payout, with its amount next to a coin.
+/// The localized status already includes the amount.
 #[component]
 fn PayoutTile(row: PayoutRow) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
-	let amount = row.amount_label.clone();
+	let amount = row.amount_label;
 	let status = match row.status {
 		PayoutStatus::AwaitingWallet => l10n.payout_awaiting_wallet(&amount),
 		PayoutStatus::OnItsWay => l10n.payout_on_its_way(&amount),
@@ -288,14 +307,19 @@ fn PayoutTile(row: PayoutRow) -> Element {
 		PayoutStatus::Failed => l10n.payout_failed(&amount),
 		PayoutStatus::Expired => l10n.payout_expired(&amount),
 	};
+	let outcome = match row.status {
+		PayoutStatus::HeldForReview => {
+			view! { <chrome::Chip role=Role::Review text=status seed=seed + 2 /> }
+		}
+		PayoutStatus::Released => {
+			view! { <chrome::Chip role=Role::Reward text=status seed=seed + 2 /> }
+		}
+		_ => view! { <chrome::Body text=status /> },
+	};
 	view! {
 		<chrome::Card seed=seed>
 			<chrome::Title text=row.action_title />
-			<View class="flex flex-row items-center gap-3">
-				{sketches::coin(28.0, seed + 1)}
-				<chrome::Chip role=Role::Reward text=amount seed=seed + 2 />
-			</View>
-			<chrome::Muted text=status />
+			{outcome}
 		</chrome::Card>
 	}
 }
@@ -331,7 +355,10 @@ fn appeal_form(
 	}
 	if !open.get() {
 		return view! {
-			<chrome::Quiet label=l10n.me_appeal() seed=201 on_press=move || open.set(true) />
+			<View class=theme::STACK>
+				<chrome::Body text=l10n.action_appeal_invite() />
+				<chrome::Quiet label=l10n.me_appeal() seed=201 on_press=move || open.set(true) />
+			</View>
 		};
 	}
 	let pending = submit.is_pending();
@@ -353,8 +380,8 @@ fn appeal_form(
 				}
 			/>
 			<chrome::Muted text=l10n.me_appeal_reason_helper() />
-			<View class=theme::ROW>
-				<chrome::Quiet
+			<View class=theme::STACK>
+				<chrome::Primary
 					label=l10n.me_appeal_send()
 					seed=207
 					disabled=disabled
@@ -377,7 +404,7 @@ fn appeal_form(
 			</View>
 			{Show(
 				move || submit.is_error(),
-				move || view! { <chrome::Muted text=l10n.me_appeal_failed() /> },
+				move || view! { <chrome::Body text=l10n.me_appeal_failed() /> },
 			)}
 		</View>
 	}

@@ -35,26 +35,34 @@ pub fn Page() -> Element {
 	view! {
 		<chrome::Page>
 			<chrome::Heading text=l10n.appeals_title() body=l10n.hub_appeals_body() />
-			{Show(
-				move || review_appeals.is_loading() || my_appeals.is_loading(),
-				move || view! { <chrome::Loading text=l10n.appeals_loading() /> },
-			)}
-			{Show(
-				move || review_appeals.is_error(),
-				move || {
-					view! {
-						<chrome::Failed
-							title=l10n.appeals_load_failed_title()
-							retry=l10n.dialog_retry()
-							on_retry=move || {
-								review_appeals.refetch();
-								my_appeals.refetch();
-							}
-						/>
-					}
-				},
-			)}
-			<View class=theme::STACK>
+			<View>
+				{Show(
+					move || review_appeals.is_loading() || my_appeals.is_loading(),
+					move || {
+						view! {
+							<View class="pb-3">
+								<chrome::Loading text=l10n.appeals_loading() />
+							</View>
+						}
+					},
+				)}
+				{Show(
+					move || review_appeals.is_error() || my_appeals.is_error(),
+					move || {
+						view! {
+							<View class="pb-3">
+								<chrome::Failed
+									title=l10n.appeals_load_failed_title()
+									retry=l10n.dialog_retry()
+									on_retry=move || {
+										review_appeals.refetch();
+										my_appeals.refetch();
+									}
+								/>
+							</View>
+						}
+					},
+				)}
 				{Show(
 					move || review_appeals.data().is_some_and(|rows| rows.is_empty()),
 					move || {
@@ -62,7 +70,7 @@ pub fn Page() -> Element {
 							<chrome::Empty
 								title=l10n.appeals_empty_title()
 								body=l10n.appeals_empty_body()
-								picture=sketches::stamp(88.0, 601)
+								picture=sketches::underline(76.0, 601, Role::Review.tone())
 							/>
 						}
 					},
@@ -71,19 +79,22 @@ pub fn Page() -> Element {
 					move || review_appeals.data().unwrap_or_default(),
 					|item: &AppealItem| item.id.clone(),
 					|item| view! { <ReviewAppealCard item=item /> },
-				)}
+				).class(theme::STACK)}
 			</View>
 			{Show(
 				move || my_appeals.data().is_some_and(|rows| !rows.is_empty()),
 				move || {
 					view! {
 						<View class=theme::STACK>
-							<chrome::Title text=l10n.me_link_appeals() />
+							<View class="gap-1">
+								<chrome::Title text=l10n.appeals_yours_heading() />
+								{sketches::underline(76.0, 603, Role::Review.tone())}
+							</View>
 							{For(
 								move || my_appeals.data().unwrap_or_default(),
 								|item: &AppealItem| item.id.clone(),
 								|item| view! { <MyAppealCard item=item /> },
-							)}
+							).class(theme::STACK)}
 						</View>
 					}
 				},
@@ -117,19 +128,23 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 	let accept_id = item.id.clone();
 	let reject_id = item.id.clone();
 	view! {
-		<chrome::RoleCard role=Role::Review seed=seed>
-			<chrome::Title text=item.action_title />
+		<chrome::Card seed=seed>
 			<chrome::Chip role=Role::Review text=l10n.appeals_status_pending() seed=seed + 1 />
-			<chrome::Label text=l10n.appeals_reason_heading() />
-			<chrome::Body text=item.reason />
-			<chrome::Field
-				label=l10n.appeals_note_label()
-				placeholder=l10n.appeals_note_hint()
-				value=note.get()
-				on_change=move |next| note.set(next.to_owned())
-				seed=seed + 2
-			/>
-			<View class=theme::ROW>
+			<chrome::Title text=item.action_title />
+			<View class="flex flex-col gap-1">
+				<chrome::Label text=l10n.appeals_reason_heading() />
+				<chrome::Body text=item.reason />
+			</View>
+			<View class="flex flex-col gap-2">
+				<chrome::Field
+					label=l10n.appeals_note_label()
+					value=note.get()
+					on_change=move |next| note.set(next.to_owned())
+					seed=seed + 2
+				/>
+				<chrome::Muted text=l10n.appeals_note_hint() />
+			</View>
+			<View class="flex flex-row flex-wrap items-center justify-between gap-3 pt-2">
 				<chrome::Quiet
 					label=l10n.appeals_accept()
 					disabled=resolve.is_pending()
@@ -159,7 +174,7 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 				move || !feedback.get().is_empty(),
 				move || view! { <chrome::Body text=feedback.get() /> },
 			)}
-		</chrome::RoleCard>
+		</chrome::Card>
 	}
 }
 
@@ -168,19 +183,31 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 fn MyAppealCard(item: AppealItem) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
-	let status_text = match item.status {
-		AppealStatus::Pending => l10n.action_appeal_pending(),
-		AppealStatus::Accepted => l10n.action_appeal_accepted(),
-		AppealStatus::Rejected => l10n.action_appeal_rejected(),
-		AppealStatus::Available | AppealStatus::Unavailable => l10n.appeals_status_pending(),
+	let status = match item.status {
+		AppealStatus::Accepted => view! { <chrome::Label text=l10n.action_appeal_accepted() /> },
+		AppealStatus::Rejected => view! { <chrome::Label text=l10n.action_appeal_rejected() /> },
+		AppealStatus::Pending => {
+			view! { <chrome::Chip role=Role::Review text=l10n.me_appeal_pending() seed=seed + 1 /> }
+		}
+		AppealStatus::Available | AppealStatus::Unavailable => {
+			view! { <chrome::Muted text=l10n.appeals_status_pending() /> }
+		}
 	};
-	let note = item.resolution_note.clone();
+	let note = item.resolution_note.filter(|text| !text.trim().is_empty());
 	view! {
 		<chrome::Card seed=seed>
 			<chrome::Title text=item.action_title />
-			<chrome::Chip role=Role::Review text=status_text seed=seed + 1 />
-			<chrome::Body text=item.reason />
-			{note.map(|text| view! { <chrome::Muted text=text /> })}
+			{status}
+			<View class="flex flex-col gap-1">
+				<chrome::Label text=l10n.me_appeal() />
+				<chrome::Body text=item.reason />
+			</View>
+			{note.map(|text| view! {
+				<View class="flex flex-col gap-1">
+					<chrome::Label text=l10n.appeals_reason_heading() />
+					<chrome::Body text=text />
+				</View>
+			})}
 		</chrome::Card>
 	}
 }

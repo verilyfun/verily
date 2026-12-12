@@ -54,58 +54,55 @@ fn layer(at: &str, element: Element) -> Element {
 /// A sketched street map with the place's hatched radius and a pin in the
 /// middle: where the action happens.
 pub fn place_map(seed: i64) -> Element {
+	draw_place_map(seed, 240.0)
+}
+
+/// A 96 × 72 map for use beside the place name on a phone.
+pub fn compact_place_map(seed: i64) -> Element {
+	draw_place_map(seed, 96.0)
+}
+
+fn draw_place_map(seed: i64, width: f32) -> Element {
+	// Draw each layer at its layout size, using the 240 × 180 street plan.
+	let height = width * 0.75;
+	let unit = f64::from(width) / 240.0;
+	let point = |(x, y): (f64, f64)| (x * unit, y * unit);
+	let street = |points: [(f64, f64); 4]| Shape::curve(points.map(point));
 	let streets = vec![
-		Shape::curve([(0.0, 52.0), (90.0, 64.0), (180.0, 46.0), (300.0, 70.0)]),
-		Shape::curve([(0.0, 168.0), (110.0, 150.0), (200.0, 178.0), (300.0, 160.0)]),
-		Shape::curve([(64.0, 0.0), (74.0, 90.0), (58.0, 150.0), (70.0, 220.0)]),
-		Shape::curve([(232.0, 0.0), (222.0, 80.0), (240.0, 150.0), (226.0, 220.0)]),
-		Shape::line((0.0, 214.0), (120.0, 120.0)),
+		street([(5.0, 38.0), (74.0, 50.0), (146.0, 36.0), (235.0, 55.0)]),
+		street([(5.0, 134.0), (88.0, 120.0), (160.0, 142.0), (235.0, 128.0)]),
+		street([(46.0, 5.0), (55.0, 72.0), (42.0, 120.0), (52.0, 175.0)]),
+		street([(192.0, 5.0), (184.0, 64.0), (198.0, 120.0), (187.0, 175.0)]),
+		Shape::line(point((6.0, 170.0)), point((96.0, 98.0))),
 	];
 	let radius = vec![Shape::Circle {
-		x: 150.0,
-		y: 110.0,
-		diameter: 132.0,
+		x: 120.0 * unit,
+		y: 90.0 * unit,
+		diameter: 124.0 * unit,
 	}];
-	let pin = vec![
-		Shape::curve([(150.0, 112.0), (134.0, 92.0), (128.0, 80.0), (132.0, 70.0)]),
-		Shape::curve([(132.0, 70.0), (140.0, 54.0), (160.0, 54.0), (168.0, 70.0)]),
-		Shape::curve([(168.0, 70.0), (172.0, 80.0), (166.0, 92.0), (150.0, 112.0)]),
-		Shape::Circle {
-			x: 150.0,
-			y: 74.0,
-			diameter: 12.0,
-		},
-	];
+	let mut hatch = brand::PLACE;
+	// The radius hatching uses 35% place ink in both appearances.
+	hatch.light.alpha = 89;
+	hatch.dark.alpha = 89;
+	// Anchor the brand pin's tip at the centre of the radius.
+	let (left, top) = point((90.0, 29.25));
+	let size = width * 64.0 / 240.0;
+	let pin = crate::mark::silhouette(brand::PLACE);
+	let eye = vec![Shape::Circle {
+		x: 30.0 * unit,
+		y: 27.25 * unit,
+		diameter: 12.0 * unit,
+	}];
 	view! {
-		<View class="relative w-[300px] h-[220px]" aria_hidden=true>
-			{layer(
-				"left-0 top-0",
-				tinted(300.0, 220.0, seed, brand::MUTED, streets),
-			)}
-			{layer(
-				"left-0 top-0",
-				filled(
-					300.0,
-					220.0,
-					seed + 1,
-					brand::PLACE,
-					brand::PLACE,
-					FillStyle::Hachure,
-					radius,
-				),
-			)}
-			{layer(
-				"left-0 top-0",
-				filled(
-					300.0,
-					220.0,
-					seed + 2,
-					brand::PLACE,
-					brand::PLACE,
-					FillStyle::Solid,
-					pin,
-				),
-			)}
+		<View class=format!("relative w-[{width}px] h-[{height}px]") aria_hidden=true>
+			{layer("left-0 top-0", tinted(width, height, seed, brand::MUTED, streets))}
+			{layer("left-0 top-0", filled(
+				width, height, seed + 1, brand::PLACE, hatch, FillStyle::Hachure, radius,
+			))}
+			<View class=format!("absolute left-[{left}px] top-[{top}px] w-[{size}px] h-[{size}px]")>
+				{pin}
+				{filled(size, size, seed + 2, brand::PAPER, brand::PAPER, FillStyle::Solid, eye)}
+			</View>
 		</View>
 	}
 }
@@ -113,6 +110,43 @@ pub fn place_map(seed: i64) -> Element {
 /// A jar with coins in it and a padlock on the lid: the reward, already in
 /// escrow.
 pub fn escrow_jar(seed: i64) -> Element {
+	let honey = brand::REWARD_WASH;
+	let wash = vec![
+		Shape::Ellipse {
+			x: 100.0,
+			y: 130.0,
+			width: 104.0,
+			height: 65.0,
+		},
+		Shape::Ellipse {
+			x: 87.0,
+			y: 109.0,
+			width: 69.0,
+			height: 50.0,
+		},
+	];
+	let twinkle = |x: f64, y: f64, r: f64| {
+		[
+			Shape::line((x - r, y + 1.0), (x + r, y - 1.0)),
+			Shape::line((x - 1.0, y - r * 1.4), (x + 1.0, y + r * 1.4)),
+		]
+	};
+	let sparks = [
+		twinkle(24.0, 61.0, 6.0),
+		twinkle(171.0, 34.0, 7.0),
+		twinkle(125.0, 81.0, 4.0),
+	]
+	.into_iter()
+	.flatten()
+	.collect();
+	let mint = vec![
+		Shape::curve([(12.0, 111.0), (16.0, 115.0), (22.0, 118.0), (29.0, 119.0)]),
+		Shape::line((20.0, 131.0), (29.0, 128.0)),
+	];
+	let lilac = vec![
+		Shape::curve([(171.0, 91.0), (178.0, 87.0), (183.0, 82.0), (185.0, 77.0)]),
+		Shape::line((174.0, 100.0), (188.0, 98.0)),
+	];
 	let jar = vec![
 		Shape::RoundedRectangle {
 			x: 40.0,
@@ -172,6 +206,12 @@ pub fn escrow_jar(seed: i64) -> Element {
 	];
 	view! {
 		<View class="relative w-[200px] h-[180px]" aria_hidden=true>
+			{layer("left-0 top-0", filled(
+				200.0, 180.0, seed + 3, honey, honey, FillStyle::Solid, wash,
+			))}
+			{layer("left-0 top-0", tinted(200.0, 180.0, seed + 4, brand::REWARD, sparks))}
+			{layer("left-0 top-0", tinted(200.0, 180.0, seed + 5, Tone::fixed(brand::PLACE.dark), mint))}
+			{layer("left-0 top-0", tinted(200.0, 180.0, seed + 6, Tone::fixed(brand::REVIEW.dark), lilac))}
 			{layer(
 				"left-0 top-0",
 				filled(
@@ -542,9 +582,26 @@ pub fn rising(element: Element, seed: i64) -> Element {
 
 /// A step's number, circled by hand.
 pub fn step_number(number: usize, seed: i64) -> Element {
+	let wash = match number % 3 {
+		1 => brand::PLACE_WASH,
+		2 => brand::REVIEW_WASH,
+		_ => brand::REWARD_WASH,
+	};
+	let circle = vec![Shape::Circle {
+		x: 28.0,
+		y: 28.0,
+		diameter: 49.0,
+	}];
+	let label = format!(
+		"text-xl font-bold {}",
+		brand::tone_class("text", brand::INK_TONE)
+	);
 	view! {
-		<leptoskit_skribble::WiredCircle seed=seed theme=brand::INK class="size-14">
-			<Text class="text-xl font-bold">{number.to_string()}</Text>
-		</leptoskit_skribble::WiredCircle>
+		<View class="relative size-14 items-center justify-center">
+			{layer("left-0 top-0", filled(
+				56.0, 56.0, seed, wash, wash, FillStyle::Solid, circle,
+			))}
+			<Text class=label>{number.to_string()}</Text>
+		</View>
 	}
 }

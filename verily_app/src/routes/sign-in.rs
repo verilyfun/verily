@@ -4,15 +4,10 @@ use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::view;
 
-use crate::chrome;
 use crate::sign_in::SignIn;
 
-/// Sign-in page wrapped in the notebook scroll container.
+/// The same scrolling form as the signed-out session gate.
 #[component]
 pub fn Page() -> Element {
-	view! {
-		<chrome::Page>
-			<SignIn />
-		</chrome::Page>
-	}
+	view! { <SignIn /> }
 }

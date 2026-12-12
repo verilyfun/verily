@@ -29,6 +29,7 @@ use crate::host;
 use crate::host::CapturedMediaInfo;
 use crate::host::HostFault;
 use crate::l10n::use_l10n;
+use crate::model::AttemptStatus;
 use crate::model::CaptureWindow;
 use crate::model::ProofKind;
 use crate::ops::BeginCapture;
@@ -61,7 +62,7 @@ enum Phase {
 	Review,
 	PluginMissing,
 	Failed,
-	Finished,
+	Finished(AttemptStatus),
 }
 
 /// The capture screen for one requirement.
@@ -92,12 +93,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 
 	let finish = use_mutation(
 		mutation_scope::<CompleteAttempt>()
-			.with_on_success(move |_| {
+			.with_on_success(move |args| {
 				if let Some(media) = captured.get() {
 					discard_media.mutate(media.capture_file_id);
 					captured.set(None);
 				}
-				phase.set(Phase::Finished);
+				phase.set(Phase::Finished(args.data.status));
 			})
 			.with_on_error(move |_| {
 				phase.set(Phase::Failed);
@@ -357,205 +358,258 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			}),
 	);
 
-	let live = l10n.capture_live();
-	let is_venue_code = active_window
-		.get()
-		.is_some_and(|w| w.kind == ProofKind::VenueCode);
+	let word = match phase.get() {
+		Phase::Ready => spoken.data().map(|item| item.word),
+		Phase::Recording | Phase::Review => {
+			active_window.get().and_then(|window| window.spoken_word)
+		}
+		_ => None,
+	};
+	let start_label = match phase.get() {
+		Phase::PluginMissing | Phase::Failed => l10n.dialog_retry(),
+		_ if word.is_some() => l10n.capture_record_start(),
+		_ => l10n.action_start(),
+	};
 	let qr_attempt = attempt_id.clone();
 	let qr_requirement = requirement_id.clone();
 
 	view! {
 		<chrome::Page>
-			<chrome::Heading text=l10n.capture_review_title() body=l10n.capture_challenge_intro() />
-			<View class="relative w-full h-[440px] overflow-hidden rounded-xl">
-				<View class=format!(
-					"absolute inset-0 {}",
-					verily_ink::tone_class("bg", verily_ink::NIGHT)
-				) />
-				{sketches::viewfinder(328.0, 440.0, 71)}
-				<View class="absolute left-4 top-4 flex flex-row items-center gap-2">
-					<Text class=format!(
-						"{} {}",
-						theme::LABEL,
-						verily_ink::tone_class("text", verily_ink::CHALK),
-					)>
-						{live}
-					</Text>
-				</View>
-				{Show(
-					move || spoken.data().is_some(),
-					move || {
-						let word = spoken.data().map(|item| item.word).unwrap_or_default();
-						let said = l10n.capture_challenge_say(&word);
-						view! {
-							<View class="absolute left-6 bottom-8 w-[190px] h-[74px]">
-								{sketches::bubble(190.0, 74.0, 73)}
-								<Text class=format!(
-									"absolute left-4 top-3 {} {}",
-									theme::LABEL,
-									verily_ink::tone_class("text", verily_ink::CHALK_INK),
-								)>
-									{said}
+			{match phase.get() {
+				Phase::Ready => view! {
+					<chrome::Heading text=l10n.action_your_proof() />
+				},
+				Phase::Working => view! {
+					<chrome::Loading text=if captured.get().is_some() {
+						l10n.capture_sending()
+					} else {
+						l10n.attempt_status_collecting_evidence()
+					} />
+				},
+				Phase::Recording => view! {
+					<View class=format!("items-center rounded-xl {}", verily_ink::tone_class("bg", verily_ink::NIGHT))>
+						<View class="relative w-64 min-h-32 justify-center px-8 py-6">
+							{sketches::viewfinder(256.0, 128.0, 71)}
+							<Text class=format!("text-center {} {}", theme::HEADLINE, verily_ink::tone_class("text", verily_ink::CHALK))>
+								{l10n.capture_live()}
+							</Text>
+						</View>
+					</View>
+				},
+				Phase::Review => view! { <chrome::Heading text=l10n.capture_review_title() /> },
+				Phase::Finished(status) => view! { <ResultCard status=status /> },
+				Phase::PluginMissing | Phase::Failed => view! { <chrome::Heading text=l10n.action_your_proof() /> },
+			}}
+			{word.map(|word| {
+				if phase.get() == Phase::Review {
+					view! { <chrome::Body text=l10n.capture_review_word_check(&word) /> }
+				} else {
+					view! {
+						<View class=format!("w-full min-w-0 rounded-3xl px-4 py-5 gap-2 {}", verily_ink::tone_class("bg", Role::Review.wash()))>
+							<Text class=format!("{} text-center {}", theme::LABEL, theme::ink())>
+								{l10n.capture_challenge_intro()}
+							</Text>
+							<View class="items-center">
+								<Text class=format!("{} text-center {}", theme::HEADLINE, theme::ink())>
+									{l10n.capture_challenge_say(&word)}
 								</Text>
+								{sketches::underline(112.0, 75, Role::Review.tone())}
+							</View>
+						</View>
+					}
+				}
+			})}
+			<View class="shrink-0">
+				{Show(
+					// A successful scan submits automatically. Manual entry is only
+					// for recovery, even though the window survives completion.
+					move || {
+						matches!(phase.get(), Phase::PluginMissing | Phase::Failed)
+							&& active_window.get().is_some_and(|window| window.kind == ProofKind::VenueCode)
+					},
+					move || {
+						let attempt_id = qr_attempt.clone();
+						let requirement_id = qr_requirement.clone();
+						view! {
+							<View class="pb-3">
+								<chrome::Card seed=811>
+									<chrome::Title text=l10n.action_scan_title() />
+									<chrome::Muted text=l10n.action_scan_hint() />
+									<chrome::Field
+										label=l10n.venue_code_title()
+										value=qr_code.get()
+										on_change=move |next| qr_code.set(next.trim().to_owned())
+										seed=813
+									/>
+									<chrome::Quiet
+										label=l10n.capture_review_send()
+										disabled=submit_qr.is_pending() || qr_code.get().is_empty()
+										on_press=move || {
+											phase.set(Phase::Working);
+											submit_qr.mutate(SubmitQrProof {
+												attempt_id: attempt_id.clone(),
+												requirement_id: requirement_id.clone(),
+												code: qr_code.get(),
+											});
+										}
+										seed=815
+									/>
+								</chrome::Card>
+							</View>
+						}
+					},
+				)}
+				{Show(
+					move || phase.get() == Phase::Recording,
+					move || {
+						view! {
+							<chrome::Primary
+								label=l10n.capture_record_stop()
+								disabled=stop_rec.is_pending()
+								on_press=move || {
+									if let Some(window) = active_window.get() {
+										phase.set(Phase::Working);
+										stop_rec.mutate(window);
+									}
+								}
+								seed=817
+							/>
+						}
+					},
+				)}
+				{Show(
+					move || phase.get() == Phase::PluginMissing,
+					move || {
+						view! {
+							<View class="pb-3">
+								<chrome::Card seed=801>
+									<chrome::Title text=l10n.capture_integrity_title() />
+									<chrome::Body text=l10n.capture_integrity_body() />
+								</chrome::Card>
+							</View>
+						}
+					},
+				)}
+				{Show(
+					move || phase.get() == Phase::Failed,
+					move || view! { <View class="pb-3"><chrome::Title text=l10n.capture_problem_title() /></View> },
+				)}
+				{Show(move || phase.get() == Phase::Review, {
+					let attempt_id = attempt_id.clone();
+					let requirement_id = requirement_id.clone();
+					move || {
+						let attempt_id = attempt_id.clone();
+						let requirement_id = requirement_id.clone();
+						let duration_note = captured.get().and_then(|media| {
+							(media.duration_ms > 0)
+								.then(|| l10n.capture_review_duration(i64::from(media.duration_ms.div_ceil(1000))))
+						});
+						view! {
+							<View class=theme::STACK>
+								<chrome::Muted text=l10n.capture_review_preview_unavailable() />
+								{duration_note.map(|text| view! {
+									<Text class=format!("text-base font-[var(--mono)] font-semibold {}", theme::muted())>{text}</Text>
+								})}
+								<chrome::Primary
+									label=l10n.capture_review_send()
+									disabled=request_upload.is_pending()
+										|| confirm_upload.is_pending()
+										|| submit_media.is_pending()
+									on_press=move || {
+										if let Some(media) = captured.get() {
+											let byte_length =
+												i64::try_from(media.byte_length).unwrap_or(i64::MAX);
+											phase.set(Phase::Working);
+											request_upload.mutate(RequestMediaUpload {
+												attempt_id: attempt_id.clone(),
+												requirement_id: requirement_id.clone(),
+												mime_type: media.mime_type,
+												byte_length,
+											});
+										}
+									}
+									seed=803
+								/>
+								<chrome::Quiet
+									label=l10n.capture_review_retake()
+									on_press=move || {
+										if let Some(media) = captured.get() {
+											discard_media.mutate(media.capture_file_id);
+										}
+										captured.set(None);
+										phase.set(Phase::Ready);
+									}
+									seed=805
+								/>
+							</View>
+						}
+					}
+				})}
+				{Show(
+					move || matches!(phase.get(), Phase::Ready | Phase::PluginMissing | Phase::Failed),
+					move || {
+						let attempt_id = attempt_for_begin.clone();
+						let requirement_id = requirement_for_begin.clone();
+						view! {
+							<View class=theme::STACK>
+								{(phase.get() == Phase::Ready).then(|| view! {
+									<chrome::Muted text=l10n.capture_review_privacy() />
+								})}
+								<chrome::Primary
+									label=start_label
+									disabled=begin.is_pending()
+									on_press=move || {
+										phase.set(Phase::Working);
+										begin.mutate(BeginCapture {
+											attempt_id: attempt_id.clone(),
+											requirement_id: requirement_id.clone(),
+										});
+									}
+									seed=809
+								/>
 							</View>
 						}
 					},
 				)}
 			</View>
-			{Show(
-				move || is_venue_code,
-				move || {
-					let attempt_id = qr_attempt.clone();
-					let requirement_id = qr_requirement.clone();
-					view! {
-						<chrome::Card seed=811>
-							<chrome::Title text=l10n.action_scan_title() />
-							<chrome::Muted text=l10n.action_scan_hint() />
-							<chrome::Field
-								label=l10n.venue_code_title()
-								value=qr_code.get()
-								on_change=move |next| qr_code.set(next.trim().to_owned())
-								seed=813
-							/>
-							<chrome::Quiet
-								label=l10n.capture_review_send()
-								disabled=submit_qr.is_pending() || qr_code.get().is_empty()
-								on_press=move || {
-									phase.set(Phase::Working);
-									submit_qr.mutate(SubmitQrProof {
-										attempt_id: attempt_id.clone(),
-										requirement_id: requirement_id.clone(),
-										code: qr_code.get(),
-									});
-								}
-								seed=815
-							/>
-						</chrome::Card>
-					}
-				},
-			)}
-			{Show(
-				move || phase.get() == Phase::Recording,
-				move || {
-					view! {
-						<chrome::Primary
-							label=l10n.capture_record_stop()
-							disabled=stop_rec.is_pending()
-							on_press=move || {
-								if let Some(window) = active_window.get() {
-									phase.set(Phase::Working);
-									stop_rec.mutate(window);
-								}
-							}
-							seed=817
-						/>
-					}
-				},
-			)}
-			{Show(
-				move || phase.get() == Phase::PluginMissing,
-				move || {
-					view! {
-						<chrome::RoleCard role=Role::Review seed=801>
-							<chrome::Title text=l10n.capture_integrity_title() />
-							<chrome::Body text=l10n.capture_integrity_body() />
-						</chrome::RoleCard>
-					}
-				},
-			)}
-			{Show(
-				move || phase.get() == Phase::Failed,
-				move || view! { <chrome::Title text=l10n.capture_problem_title() /> },
-			)}
-			{Show(move || phase.get() == Phase::Review, {
-				let attempt_id = attempt_id.clone();
-				let requirement_id = requirement_id.clone();
-				move || {
-					let attempt_id = attempt_id.clone();
-					let requirement_id = requirement_id.clone();
-					let duration_note = captured.get().and_then(|media| {
-						(media.duration_ms > 0)
-							.then(|| l10n.capture_review_duration(i64::from(media.duration_ms.div_ceil(1000))))
-					});
-					view! {
-						<View class=theme::STACK>
-							<chrome::Muted text=l10n.capture_review_preview_unavailable() />
-							{duration_note.map(|text| view! { <chrome::Muted text=text /> })}
-							<chrome::Primary
-								label=l10n.capture_review_send()
-								disabled=request_upload.is_pending()
-									|| confirm_upload.is_pending()
-									|| submit_media.is_pending()
-								on_press=move || {
-									if let Some(media) = captured.get() {
-										let byte_length =
-											i64::try_from(media.byte_length).unwrap_or(i64::MAX);
-										phase.set(Phase::Working);
-										request_upload.mutate(RequestMediaUpload {
-											attempt_id: attempt_id.clone(),
-											requirement_id: requirement_id.clone(),
-											mime_type: media.mime_type,
-											byte_length,
-										});
-									}
-								}
-								seed=803
-							/>
-							<chrome::Quiet
-								label=l10n.capture_review_retake()
-								on_press=move || {
-									if let Some(media) = captured.get() {
-										discard_media.mutate(media.capture_file_id);
-									}
-									captured.set(None);
-									phase.set(Phase::Ready);
-								}
-								seed=805
-							/>
-						</View>
-					}
-				}
-			})}
-			{Show(
-				move || phase.get() == Phase::Finished,
-				move || {
-					view! {
-						<chrome::Card seed=807>
-							<View class="items-center -rotate-[8deg]">
-								{sketches::slammed_stamp(132.0, 41, 0, false)}
-							</View>
-							<chrome::Title text=l10n.action_verified_title() />
-							<chrome::Body text=l10n.action_verified_body() />
-						</chrome::Card>
-					}
-				},
-			)}
-			{Show(
-				move || {
-					!matches!(
-						phase.get(),
-						Phase::Recording | Phase::Review | Phase::Finished
-					)
-				},
-				move || {
-					let attempt_id = attempt_for_begin.clone();
-					let requirement_id = requirement_for_begin.clone();
-					view! {
-						<chrome::Primary
-							label=l10n.capture_record_start()
-							disabled=begin.is_pending()
-							on_press=move || {
-								phase.set(Phase::Working);
-								begin.mutate(BeginCapture {
-									attempt_id: attempt_id.clone(),
-									requirement_id: requirement_id.clone(),
-								});
-							}
-							seed=809
-						/>
-					}
-				},
-			)}
 		</chrome::Page>
+	}
+}
+
+/// A successful request can still leave proof outstanding or with a reviewer.
+#[component]
+fn ResultCard(status: AttemptStatus) -> Element {
+	let l10n = use_l10n();
+	let (title, body) = match status {
+		AttemptStatus::Verified => (l10n.action_verified_title(), l10n.action_verified_body()),
+		AttemptStatus::PendingReview => {
+			return view! {
+				<chrome::RoleCard role=Role::Review seed=807>
+					<chrome::Title text=l10n.attempt_status_pending_review() />
+					<chrome::Body text=l10n.action_proof_with_reviewer() />
+				</chrome::RoleCard>
+			};
+		}
+		AttemptStatus::CollectingEvidence => (
+			l10n.attempt_status_collecting_evidence(),
+			l10n.proof_reason_missing(),
+		),
+		AttemptStatus::Verifying => (l10n.attempt_status_verifying(), l10n.action_checking_body()),
+		AttemptStatus::Rejected => (l10n.attempt_status_rejected(), l10n.action_rejected_body()),
+		AttemptStatus::CapacityReached => (
+			l10n.attempt_status_capacity_reached(),
+			l10n.action_capacity_body(),
+		),
+	};
+	view! {
+		<chrome::Card seed=807>
+			{(status == AttemptStatus::Verified).then(|| view! {
+				<View class="items-center -rotate-[8deg]">
+					{sketches::slammed_stamp(132.0, 41, 0, false)}
+				</View>
+			})}
+			<chrome::Title text=title />
+			<chrome::Body text=body />
+		</chrome::Card>
 	}
 }

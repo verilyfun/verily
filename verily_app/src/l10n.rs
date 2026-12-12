@@ -171,9 +171,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Copy code`
 	fn action_link_code_copy(&self) -> &'static str;
-	/// Explains the privacy of pairwise link codes.
+	/// Explains that exchanging the link code gives the app the participant's Verily account ID.
 	///
-	/// `Each App gets a different code, so Apps can't compare notes about you. {appName} never sees your account.`
+	/// `When {appName} uses this code, it gets your Verily account ID.`
 	fn action_link_code_privacy(&self, app_name: &str) -> String;
 	/// Opens the participant's link code for an App.
 	///
@@ -431,6 +431,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Not linked`
 	fn app_link_declined_title(&self) -> &'static str;
+	/// Heading for the full address to review before approving a link.
+	///
+	/// `Check the return address`
+	fn app_link_destination(&self) -> &'static str;
 	/// Header of the page another app opens to link with Verily.
 	///
 	/// `Link an app`
@@ -439,6 +443,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Once linked, {app} can tell Verily when you've done its actions.`
 	fn app_link_how(&self, app: &str) -> String;
+	/// Where to get both details when the link request is incomplete.
+	///
+	/// `Enter the app ID and return address from the other app. Then choose whether to link.`
+	fn app_link_instructions(&self) -> &'static str;
 	/// The link request is missing parts or does not match the App.
 	///
 	/// `It's missing something or wasn't made for Verily. Go back to the app and try again.`
@@ -459,14 +467,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `You've tried to link with {app} many times. Try again later.`
 	fn app_link_rate_limited_body(&self, app: &str) -> String;
-	/// What the App does not receive.
+	/// What the link exchange itself does not share with the app.
 	///
-	/// `Nothing else. It can't see your proof, payouts, or other apps.`
+	/// `Linking doesn't share your proof, payouts, or other linked apps.`
 	fn app_link_shares_nothing_else(&self) -> &'static str;
-	/// What the App receives when linked.
+	/// Before approval, list the IDs returned when the app exchanges a link code, including the participant's Verily account ID.
 	///
-	/// `A private ID made only for {app}. Never your name, email, or account.`
+	/// `When {app} uses your code, it gets your Verily account ID, an ID for this link, and the user ID it supplied.`
 	fn app_link_shares_subject(&self, app: &str) -> String;
+	/// Example of a lowercase app slug with hyphens.
+	///
+	/// `sunrise-run-club`
+	fn app_link_slug_hint(&self) -> &'static str;
+	/// The app's registered slug, not its display name.
+	///
+	/// `App ID`
+	fn app_link_slug_label(&self) -> &'static str;
 	/// The one-line promise of the product.
 	///
 	/// `Do it, prove it, get paid.`
@@ -555,6 +571,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Appeals on your actions`
 	fn appeals_title(&self) -> &'static str;
+	/// Heading for appeals filed by the signed-in participant.
+	///
+	/// `Your appeals`
+	fn appeals_yours_heading(&self) -> &'static str;
 	/// Appearance choice that always uses the dark night theme.
 	///
 	/// `Dark`
@@ -645,11 +665,11 @@ pub trait Messages: Send + Sync {
 	fn apps_confirmations_more(&self) -> &'static str;
 	/// Explains the webhook call log.
 	///
-	/// `Every call Verily made to your webhook, newest first, with how your server answered.`
+	/// `Calls and your server's responses, newest first.`
 	fn apps_deliveries_body(&self) -> &'static str;
 	/// The App's webhook has never been called.
 	///
-	/// `No calls yet. They appear here once this App has a webhook address and a signing secret.`
+	/// `No calls yet. Check that your app has a webhook address and a signing secret.`
 	fn apps_deliveries_empty(&self) -> &'static str;
 	/// The webhook call log could not be loaded.
 	///
@@ -741,7 +761,7 @@ pub trait Messages: Send + Sync {
 	fn apps_empty_body(&self) -> &'static str;
 	/// Empty state title before any App is registered.
 	///
-	/// `No Apps yet`
+	/// `No apps yet`
 	fn apps_empty_title(&self) -> &'static str;
 	/// Webhook event: an attempt was rejected.
 	///
@@ -805,7 +825,7 @@ pub trait Messages: Send + Sync {
 	fn apps_guide_responses(&self) -> &'static str;
 	/// Explains what a Verily App is and how participants see it.
 	///
-	/// `An App is your own software, like a booking system or a game, that tells Verily when someone did an action. Participants see that your App confirmed it: Verily takes your App's word and doesn't check the act itself.`
+	/// `Participants see that your app confirmed the action. Verily doesn't check the action itself.`
 	fn apps_intro_body(&self) -> &'static str;
 	/// Heading that introduces Verily Apps.
 	///
@@ -813,7 +833,7 @@ pub trait Messages: Send + Sync {
 	fn apps_intro_title(&self) -> &'static str;
 	/// Explains a new App key.
 	///
-	/// `{appName} uses this key to confirm actions. Keep it on your server, never in an app people download.`
+	/// `{appName} uses this key to confirm actions. Keep it on your server. Never ship it in the app.`
 	fn apps_key_body(&self, app_name: &str) -> String;
 	/// Shown after the new App key was copied.
 	///
@@ -853,11 +873,11 @@ pub trait Messages: Send + Sync {
 	fn apps_key_saved(&self) -> &'static str;
 	/// Title of the dialog that shows a new App key once.
 	///
-	/// `Save your App key`
+	/// `Save your app key`
 	fn apps_key_title(&self) -> &'static str;
 	/// Warns that a new key is shown once.
 	///
-	/// `Verily shows this key only once. If you lose it, make a new key and revoke this one.`
+	/// `You'll see this key only once. If you lose it, replace it and revoke the old key.`
 	fn apps_key_warning(&self) -> &'static str;
 	/// Heading of an App's keys.
 	///
@@ -865,15 +885,15 @@ pub trait Messages: Send + Sync {
 	fn apps_keys_heading(&self) -> &'static str;
 	/// Heading above the list of Apps.
 	///
-	/// `Registered Apps`
+	/// `Registered apps`
 	fn apps_list_heading(&self) -> &'static str;
 	/// Problem title when Apps fail to load.
 	///
-	/// `We couldn't load your Apps`
+	/// `We couldn't load your apps`
 	fn apps_load_failed_title(&self) -> &'static str;
 	/// Shown while the creator's Apps load.
 	///
-	/// `Loading your Apps…`
+	/// `Loading your apps…`
 	fn apps_loading(&self) -> &'static str;
 	/// Example App name.
 	///
@@ -885,7 +905,7 @@ pub trait Messages: Send + Sync {
 	fn apps_name_label(&self) -> &'static str;
 	/// Validation message when the App name is empty.
 	///
-	/// `Name your App.`
+	/// `Name your app.`
 	fn apps_name_required(&self) -> &'static str;
 	/// Validation message when the App name is too long.
 	///
@@ -941,7 +961,7 @@ pub trait Messages: Send + Sync {
 	fn apps_redirect_add(&self) -> &'static str;
 	/// Explains redirect URIs.
 	///
-	/// `Where Verily sends people back after they link their account or finish a verification for this App. Matching is exact, so add each address exactly as your app sends it.`
+	/// `Verily sends people back here after account linking or verification. Each address must match exactly what your app sends.`
 	fn apps_redirect_body(&self) -> &'static str;
 	/// How many redirect URIs the App has, out of the limit.
 	///
@@ -1001,11 +1021,11 @@ pub trait Messages: Send + Sync {
 	fn apps_register(&self) -> &'static str;
 	/// Shown when registering an App fails.
 	///
-	/// `We couldn't register that App. Check you don't already have an active App with that name, then try again.`
+	/// `We couldn't register your app. Check if another active app uses that name and try again.`
 	fn apps_register_failed(&self) -> &'static str;
 	/// Heading of the form that registers an App.
 	///
-	/// `Register an App`
+	/// `Register an app`
 	fn apps_register_heading(&self) -> &'static str;
 	/// Button that revokes an App.
 	///
@@ -1037,11 +1057,11 @@ pub trait Messages: Send + Sync {
 	fn apps_revoke_key_tooltip(&self, key: &str) -> String;
 	/// Shown on a revoked App's page.
 	///
-	/// `This App is revoked. Its keys no longer work and its actions are paused.`
+	/// `This app was revoked. Its keys no longer work and its actions are paused.`
 	fn apps_revoked_notice(&self) -> &'static str;
 	/// Explains what a webhook signing secret is for.
 	///
-	/// `{appName}'s server uses this secret to check that each webhook call really came from Verily. Keep it on that server only.`
+	/// `Keep this secret only on {appName}'s server. Use it to check that each webhook call came from Verily.`
 	fn apps_secret_body(&self, app_name: &str) -> String;
 	/// Copies a newly issued signing secret.
 	///
@@ -1085,7 +1105,7 @@ pub trait Messages: Send + Sync {
 	fn apps_secret_version(&self, version: i64) -> String;
 	/// Warning that a signing secret is shown once.
 	///
-	/// `Verily shows this secret only once. If you lose it, rotate to get a new one.`
+	/// `You'll see this secret only once. If you lose it, rotate it.`
 	fn apps_secret_warning(&self) -> &'static str;
 	/// App status: its keys work.
 	///
@@ -1105,7 +1125,7 @@ pub trait Messages: Send + Sync {
 	fn apps_title(&self) -> &'static str;
 	/// Explains what the webhook address receives.
 	///
-	/// `Verily sends signed events here (verified and rejected attempts, payouts, finished verification requests) and asks it to confirm proof on actions set to "Verily asks it".`
+	/// `Signed updates cover verified and rejected attempts, payouts and completed verification requests. With “Verily asks it”, we ask your app to confirm proof here.`
 	fn apps_webhook_body(&self) -> &'static str;
 	/// Heading of the App's webhook settings.
 	///
@@ -1113,7 +1133,7 @@ pub trait Messages: Send + Sync {
 	fn apps_webhook_heading(&self) -> &'static str;
 	/// Example webhook URL shown in the empty field.
 	///
-	/// `https://example.com/verily/webhook`
+	/// `https://example.org/hook`
 	fn apps_webhook_hint(&self) -> &'static str;
 	/// Why a webhook URL was refused.
 	///
@@ -1125,7 +1145,7 @@ pub trait Messages: Send + Sync {
 	fn apps_webhook_label(&self) -> &'static str;
 	/// Shown while an App lacks a webhook URL or a signing secret.
 	///
-	/// `Verily sends events once this App has both a webhook address and a signing secret.`
+	/// `To receive events, your app needs a webhook address and a signing secret.`
 	fn apps_webhook_not_sending(&self) -> &'static str;
 	/// Clears the webhook URL.
 	///
@@ -1135,13 +1155,13 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Webhook address removed`
 	fn apps_webhook_removed(&self) -> &'static str;
-	/// Saves the webhook URL.
+	/// Saves changes to the app name and webhook URL.
 	///
-	/// `Save address`
+	/// `Save changes`
 	fn apps_webhook_save(&self) -> &'static str;
-	/// Confirms the webhook URL was saved.
+	/// Confirms that changes to the app name and webhook URL were saved.
 	///
-	/// `Webhook address saved`
+	/// `Changes saved`
 	fn apps_webhook_saved(&self) -> &'static str;
 	/// The server has no webhook signing configured.
 	///
@@ -1855,6 +1875,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Audio`
 	fn do_proof_audio(&self) -> &'static str;
+	/// Number of proof steps on an action card.
+	///
+	/// `{count, plural, =1{1 proof step} other{{count} proof steps}}`
+	fn do_proof_count(&self, count: i64) -> String;
 	/// Proof kind: moving the phone in a pattern.
 	///
 	/// `Phone motion`
@@ -2757,7 +2781,7 @@ pub trait Messages: Send + Sync {
 	fn error_generic(&self) -> &'static str;
 	/// Shown when an action, App, or link no longer exists.
 	///
-	/// `We couldn't find that. It may have ended or been removed.`
+	/// `It may have been removed.`
 	fn error_not_found(&self) -> &'static str;
 	/// Button that opens the wallet to sign and send the escrow transaction.
 	///
@@ -3689,7 +3713,7 @@ pub trait Messages: Send + Sync {
 	fn me_wallet_title(&self) -> &'static str;
 	/// Explains why to link a payout wallet.
 	///
-	/// `Rewards are paid in USDC on Solana. Link your wallet once, and anything waiting for you is sent as soon as it's linked.`
+	/// `Link your wallet to receive any rewards waiting for you.`
 	fn me_wallet_unlinked_body(&self) -> &'static str;
 	/// Heading when no payout wallet is linked.
 	///
@@ -3699,6 +3723,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Linking a wallet needs Verily on Android with a Solana wallet app installed.`
 	fn me_wallet_unsupported(&self) -> &'static str;
+	/// Status shown on a reported case in the moderation queue.
+	///
+	/// `{status, select, open{Open} under_review{Under review} appealed{Appealed} other{Status unavailable}}`
+	fn moderation_case_status(&self, status: &str) -> String;
+	/// Clears the case without removing the reported item.
+	///
+	/// `Clear case`
+	fn moderation_clear_case(&self) -> &'static str;
+	/// Records a removal decision for the reported item.
+	///
+	/// `Mark as removed`
+	fn moderation_mark_removed(&self) -> &'static str;
 	/// Explains that the live count is a guide and the recording is what gets checked.
 	///
 	/// `The live count helps you pace yourself. Your recording is what gets checked after you submit.`
@@ -4195,6 +4231,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Accept this proof?`
 	fn review_accept_title(&self) -> &'static str;
+	/// Reveals the decision controls only after the reviewer confirms they have already reviewed proof the app cannot display or play.
+	///
+	/// `I've reviewed this proof`
+	fn review_already_seen(&self) -> &'static str;
 	/// Who posted the action and which proof this is.
 	///
 	/// `{creator} · {requirement}`
@@ -4223,6 +4263,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Motion proof`
 	fn review_kind_motion(&self) -> &'static str;
+	/// Kind of proof submitted as a written note.
+	///
+	/// `Written note`
+	fn review_kind_note(&self) -> &'static str;
 	/// Kind of proof.
 	///
 	/// `Photo proof`
@@ -4251,21 +4295,21 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading proof to review…`
 	fn review_loading(&self) -> &'static str;
-	/// Explains that evidence links are short-lived.
+	/// Explains that a private proof link expires soon. The exact duration varies.
 	///
-	/// `Private link. It expires five minutes after loading.`
+	/// `Private link. It expires soon.`
 	fn review_media_expires(&self) -> &'static str;
 	/// Shown while evidence media loads.
 	///
 	/// `Loading proof…`
 	fn review_media_loading(&self) -> &'static str;
-	/// Fetches fresh private links.
+	/// Button that refreshes the review queue without opening the proof.
 	///
-	/// `Reload proof`
+	/// `Refresh queue`
 	fn review_media_reload(&self) -> &'static str;
-	/// Shown when evidence media can't load.
+	/// Warns reviewers that the app cannot display photos or play video or audio. They should decide only after reviewing the proof elsewhere.
 	///
-	/// `This proof can't play here. Reload to get a fresh link.`
+	/// `This app can't show the proof. Only decide if you've reviewed it.`
 	fn review_media_unavailable(&self) -> &'static str;
 	/// Explains the review queue to accounts without access.
 	///
@@ -4473,7 +4517,7 @@ pub trait Messages: Send + Sync {
 	fn sign_in_code_label(&self) -> &'static str;
 	/// Shown after a sign-in code was emailed.
 	///
-	/// `We sent a code to {email}. It's good for a few minutes.`
+	/// `Check {email}. Your code expires in a few minutes.`
 	fn sign_in_code_sent(&self, email: &str) -> String;
 	/// Hint in the empty email field on the sign-in screen.
 	///
@@ -4545,7 +4589,7 @@ pub trait Messages: Send + Sync {
 	fn sign_in_password_uppercase(&self) -> &'static str;
 	/// Shown when sign-in is rate limited.
 	///
-	/// `That's a lot of tries. Wait a minute, then try again.`
+	/// `Too many tries. Wait a minute and try again.`
 	fn sign_in_rate_limited(&self) -> &'static str;
 	/// Label of the field for the second sign-in step.
 	///
@@ -4553,7 +4597,7 @@ pub trait Messages: Send + Sync {
 	fn sign_in_second_factor_label(&self) -> &'static str;
 	/// Shown when an account with two-step verification signs in.
 	///
-	/// `Enter the code from your authenticator app, or a recovery code.`
+	/// `Enter your authenticator app code or a recovery code.`
 	fn sign_in_second_factor_prompt(&self) -> &'static str;
 	/// Button that emails a sign-in code.
 	///
@@ -4561,7 +4605,7 @@ pub trait Messages: Send + Sync {
 	fn sign_in_send_code(&self) -> &'static str;
 	/// Reassurance under the sign-in heading.
 	///
-	/// `Your proof stays private to you and the people who check it.`
+	/// `Only you and your reviewers can see your proof.`
 	fn sign_in_subtitle(&self) -> &'static str;
 	/// Sign-in heading when there is no particular reason.
 	///
@@ -4999,13 +5043,13 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Whether you were inside their place. Never where you were.`
 	fn verify_request_shares_place(&self) -> &'static str;
-	/// Always shared with the App.
+	/// The app receives the outcome and its timestamp, which may differ from the capture time.
 	///
-	/// `Whether it passed, and when it was captured.`
+	/// `Whether your proof passed and when the result was issued.`
 	fn verify_request_shares_result(&self) -> &'static str;
-	/// The pairwise subject the App receives, in plain words.
+	/// Before acceptance, explain that a verified result uses the ID supplied by the requesting app or, if absent, the participant's Verily account ID.
 	///
-	/// `A private ID made only for {app}. Never your name, email, or account.`
+	/// `If your proof passes, the result includes the ID {app} supplied for you. If the app supplied no ID, the result includes your Verily account ID.`
 	fn verify_request_shares_subject(&self, app: &str) -> String;
 	/// Skips an optional place check.
 	///
@@ -5057,7 +5101,7 @@ pub trait Messages: Send + Sync {
 	fn verify_request_you_declined_title(&self) -> &'static str;
 	/// The pitch under the display line on the front door.
 	///
-	/// `Real actions in real places. Your phone captures the proof as it happens, Verily checks it, and the reward is already waiting.`
+	/// `Some actions pay. Rewards are locked before you start. Your phone captures proof live and Verily checks it.`
 	fn welcome_body(&self) -> &'static str;
 	/// Primary action on the front door. Leads to sign-in.
 	///
@@ -5073,7 +5117,7 @@ pub trait Messages: Send + Sync {
 	fn welcome_promise_heading(&self) -> &'static str;
 	/// Explains the place part of an action.
 	///
-	/// `A pin on a map or a code at the venue. Being there is part of it.`
+	/// `Go to the pin on the map or scan a code at the venue.`
 	fn welcome_promise_place_body(&self) -> &'static str;
 	/// First part of an action: where it happens.
 	///
@@ -5081,7 +5125,7 @@ pub trait Messages: Send + Sync {
 	fn welcome_promise_place_title(&self) -> &'static str;
 	/// Explains that proof is captured live, never uploaded.
 	///
-	/// `Video, a photo, sound, or motion, recorded in the app. There's no upload button.`
+	/// `Record video, photos, sound or motion in Verily. No uploads.`
 	fn welcome_promise_proof_body(&self) -> &'static str;
 	/// Second part of an action: the proof.
 	///
@@ -5089,15 +5133,15 @@ pub trait Messages: Send + Sync {
 	fn welcome_promise_proof_title(&self) -> &'static str;
 	/// Explains that rewards are escrowed before work begins.
 	///
-	/// `Rewards sit in escrow before anyone starts, so nobody works for a promise.`
+	/// `Creators lock in the reward before they post the action.`
 	fn welcome_promise_reward_body(&self) -> &'static str;
 	/// Third part of an action: the optional reward.
 	///
-	/// `A reward, locked first`
+	/// `An optional reward`
 	fn welcome_promise_reward_title(&self) -> &'static str;
 	/// Display line on the front door.
 	///
-	/// `Do it. Prove it. Get paid.`
+	/// `Do it. Prove it. Get paid.`
 	fn welcome_title(&self) -> &'static str;
 }
 
@@ -5211,9 +5255,7 @@ impl Messages for En {
 		"Copy code"
 	}
 	fn action_link_code_privacy(&self, app_name: &str) -> String {
-		format!(
-			"Each App gets a different code, so Apps can't compare notes about you. {app_name} never sees your account."
-		)
+		format!("When {app_name} uses this code, it gets your Verily account ID.")
 	}
 	fn action_link_code_show(&self) -> &'static str {
 		"Show my link code"
@@ -5419,11 +5461,17 @@ impl Messages for En {
 	fn app_link_declined_title(&self) -> &'static str {
 		"Not linked"
 	}
+	fn app_link_destination(&self) -> &'static str {
+		"Check the return address"
+	}
 	fn app_link_header_title(&self) -> &'static str {
 		"Link an app"
 	}
 	fn app_link_how(&self, app: &str) -> String {
 		format!("Once linked, {app} can tell Verily when you've done its actions.")
+	}
+	fn app_link_instructions(&self) -> &'static str {
+		"Enter the app ID and return address from the other app. Then choose whether to link."
 	}
 	fn app_link_invalid_body(&self) -> &'static str {
 		"It's missing something or wasn't made for Verily. Go back to the app and try again."
@@ -5441,10 +5489,18 @@ impl Messages for En {
 		format!("You've tried to link with {app} many times. Try again later.")
 	}
 	fn app_link_shares_nothing_else(&self) -> &'static str {
-		"Nothing else. It can't see your proof, payouts, or other apps."
+		"Linking doesn't share your proof, payouts, or other linked apps."
 	}
 	fn app_link_shares_subject(&self, app: &str) -> String {
-		format!("A private ID made only for {app}. Never your name, email, or account.")
+		format!(
+			"When {app} uses your code, it gets your Verily account ID, an ID for this link, and the user ID it supplied."
+		)
+	}
+	fn app_link_slug_hint(&self) -> &'static str {
+		"sunrise-run-club"
+	}
+	fn app_link_slug_label(&self) -> &'static str {
+		"App ID"
 	}
 	fn app_tagline(&self) -> &'static str {
 		"Do it, prove it, get paid."
@@ -5511,6 +5567,9 @@ impl Messages for En {
 	}
 	fn appeals_title(&self) -> &'static str {
 		"Appeals on your actions"
+	}
+	fn appeals_yours_heading(&self) -> &'static str {
+		"Your appeals"
 	}
 	fn appearance_dark(&self) -> &'static str {
 		"Dark"
@@ -5591,10 +5650,10 @@ impl Messages for En {
 		"Load older"
 	}
 	fn apps_deliveries_body(&self) -> &'static str {
-		"Every call Verily made to your webhook, newest first, with how your server answered."
+		"Calls and your server's responses, newest first."
 	}
 	fn apps_deliveries_empty(&self) -> &'static str {
-		"No calls yet. They appear here once this App has a webhook address and a signing secret."
+		"No calls yet. Check that your app has a webhook address and a signing secret."
 	}
 	fn apps_deliveries_failed(&self) -> &'static str {
 		"Webhook calls didn't load"
@@ -5663,7 +5722,7 @@ impl Messages for En {
 		"Register one above to get its key."
 	}
 	fn apps_empty_title(&self) -> &'static str {
-		"No Apps yet"
+		"No apps yet"
 	}
 	fn apps_event_attempt_rejected(&self) -> &'static str {
 		"Attempt rejected"
@@ -5711,14 +5770,14 @@ impl Messages for En {
 		"Verily answers accepted, duplicate, or rejected with a reason. Sending the same eventId again is safe."
 	}
 	fn apps_intro_body(&self) -> &'static str {
-		"An App is your own software, like a booking system or a game, that tells Verily when someone did an action. Participants see that your App confirmed it: Verily takes your App's word and doesn't check the act itself."
+		"Participants see that your app confirmed the action. Verily doesn't check the action itself."
 	}
 	fn apps_intro_title(&self) -> &'static str {
 		"What's a Verily App?"
 	}
 	fn apps_key_body(&self, app_name: &str) -> String {
 		format!(
-			"{app_name} uses this key to confirm actions. Keep it on your server, never in an app people download."
+			"{app_name} uses this key to confirm actions. Keep it on your server. Never ship it in the app."
 		)
 	}
 	fn apps_key_copied(&self) -> &'static str {
@@ -5749,22 +5808,22 @@ impl Messages for En {
 		"I've saved it"
 	}
 	fn apps_key_title(&self) -> &'static str {
-		"Save your App key"
+		"Save your app key"
 	}
 	fn apps_key_warning(&self) -> &'static str {
-		"Verily shows this key only once. If you lose it, make a new key and revoke this one."
+		"You'll see this key only once. If you lose it, replace it and revoke the old key."
 	}
 	fn apps_keys_heading(&self) -> &'static str {
 		"Keys"
 	}
 	fn apps_list_heading(&self) -> &'static str {
-		"Registered Apps"
+		"Registered apps"
 	}
 	fn apps_load_failed_title(&self) -> &'static str {
-		"We couldn't load your Apps"
+		"We couldn't load your apps"
 	}
 	fn apps_loading(&self) -> &'static str {
-		"Loading your Apps…"
+		"Loading your apps…"
 	}
 	fn apps_name_hint(&self) -> &'static str {
 		"e.g. Sunrise Run Club"
@@ -5773,7 +5832,7 @@ impl Messages for En {
 		"App name"
 	}
 	fn apps_name_required(&self) -> &'static str {
-		"Name your App."
+		"Name your app."
 	}
 	fn apps_name_too_long(&self) -> &'static str {
 		"Keep the name to 80 characters or fewer."
@@ -5815,7 +5874,7 @@ impl Messages for En {
 		"Add address"
 	}
 	fn apps_redirect_body(&self) -> &'static str {
-		"Where Verily sends people back after they link their account or finish a verification for this App. Matching is exact, so add each address exactly as your app sends it."
+		"Verily sends people back here after account linking or verification. Each address must match exactly what your app sends."
 	}
 	fn apps_redirect_count(&self, count: i64, max: i64) -> String {
 		format!("{count} of {max}")
@@ -5860,10 +5919,10 @@ impl Messages for En {
 		"Register App"
 	}
 	fn apps_register_failed(&self) -> &'static str {
-		"We couldn't register that App. Check you don't already have an active App with that name, then try again."
+		"We couldn't register your app. Check if another active app uses that name and try again."
 	}
 	fn apps_register_heading(&self) -> &'static str {
-		"Register an App"
+		"Register an app"
 	}
 	fn apps_revoke_app(&self) -> &'static str {
 		"Revoke this App"
@@ -5887,11 +5946,11 @@ impl Messages for En {
 		format!("Revoke {key}")
 	}
 	fn apps_revoked_notice(&self) -> &'static str {
-		"This App is revoked. Its keys no longer work and its actions are paused."
+		"This app was revoked. Its keys no longer work and its actions are paused."
 	}
 	fn apps_secret_body(&self, app_name: &str) -> String {
 		format!(
-			"{app_name}'s server uses this secret to check that each webhook call really came from Verily. Keep it on that server only."
+			"Keep this secret only on {app_name}'s server. Use it to check that each webhook call came from Verily."
 		)
 	}
 	fn apps_secret_copy(&self) -> &'static str {
@@ -5927,7 +5986,7 @@ impl Messages for En {
 		format!("Signing secret: version {version}")
 	}
 	fn apps_secret_warning(&self) -> &'static str {
-		"Verily shows this secret only once. If you lose it, rotate to get a new one."
+		"You'll see this secret only once. If you lose it, rotate it."
 	}
 	fn apps_status_active(&self) -> &'static str {
 		"Active"
@@ -5942,13 +6001,13 @@ impl Messages for En {
 		"Your Apps"
 	}
 	fn apps_webhook_body(&self) -> &'static str {
-		"Verily sends signed events here (verified and rejected attempts, payouts, finished verification requests) and asks it to confirm proof on actions set to \"Verily asks it\"."
+		"Signed updates cover verified and rejected attempts, payouts and completed verification requests. With “Verily asks it”, we ask your app to confirm proof here."
 	}
 	fn apps_webhook_heading(&self) -> &'static str {
 		"Webhook"
 	}
 	fn apps_webhook_hint(&self) -> &'static str {
-		"https://example.com/verily/webhook"
+		"https://example.org/hook"
 	}
 	fn apps_webhook_invalid(&self) -> &'static str {
 		"Use an https address on a public website: the standard port, no password, and no #fragment. Local, private, and internal addresses can't receive webhooks."
@@ -5957,7 +6016,7 @@ impl Messages for En {
 		"Webhook address"
 	}
 	fn apps_webhook_not_sending(&self) -> &'static str {
-		"Verily sends events once this App has both a webhook address and a signing secret."
+		"To receive events, your app needs a webhook address and a signing secret."
 	}
 	fn apps_webhook_remove(&self) -> &'static str {
 		"Remove address"
@@ -5966,10 +6025,10 @@ impl Messages for En {
 		"Webhook address removed"
 	}
 	fn apps_webhook_save(&self) -> &'static str {
-		"Save address"
+		"Save changes"
 	}
 	fn apps_webhook_saved(&self) -> &'static str {
-		"Webhook address saved"
+		"Changes saved"
 	}
 	fn apps_webhooks_unavailable(&self) -> &'static str {
 		"Webhooks aren't switched on for Verily yet. Try again later."
@@ -6540,6 +6599,13 @@ impl Messages for En {
 	}
 	fn do_proof_audio(&self) -> &'static str {
 		"Audio"
+	}
+	fn do_proof_count(&self, count: i64) -> String {
+		if count == 1 {
+			"1 proof step".to_owned()
+		} else {
+			format!("{count} proof steps")
+		}
 	}
 	fn do_proof_motion(&self) -> &'static str {
 		"Phone motion"
@@ -7227,7 +7293,7 @@ impl Messages for En {
 		"Something went wrong. Try again in a moment."
 	}
 	fn error_not_found(&self) -> &'static str {
-		"We couldn't find that. It may have ended or been removed."
+		"It may have been removed."
 	}
 	fn funding_approve(&self) -> &'static str {
 		"Approve in your wallet"
@@ -7938,13 +8004,27 @@ impl Messages for En {
 		"Payout wallet"
 	}
 	fn me_wallet_unlinked_body(&self) -> &'static str {
-		"Rewards are paid in USDC on Solana. Link your wallet once, and anything waiting for you is sent as soon as it's linked."
+		"Link your wallet to receive any rewards waiting for you."
 	}
 	fn me_wallet_unlinked_title(&self) -> &'static str {
 		"Link a wallet to get paid"
 	}
 	fn me_wallet_unsupported(&self) -> &'static str {
 		"Linking a wallet needs Verily on Android with a Solana wallet app installed."
+	}
+	fn moderation_case_status(&self, status: &str) -> String {
+		match status {
+			"open" => "Open".to_owned(),
+			"under_review" => "Under review".to_owned(),
+			"appealed" => "Appealed".to_owned(),
+			_ => "Status unavailable".to_owned(),
+		}
+	}
+	fn moderation_clear_case(&self) -> &'static str {
+		"Clear case"
+	}
+	fn moderation_mark_removed(&self) -> &'static str {
+		"Mark as removed"
 	}
 	fn movement_capture_advisory(&self) -> &'static str {
 		"The live count helps you pace yourself. Your recording is what gets checked after you submit."
@@ -8372,6 +8452,9 @@ impl Messages for En {
 	fn review_accept_title(&self) -> &'static str {
 		"Accept this proof?"
 	}
+	fn review_already_seen(&self) -> &'static str {
+		"I've reviewed this proof"
+	}
 	fn review_context(&self, creator: &str, requirement: &str) -> String {
 		format!("{creator} · {requirement}")
 	}
@@ -8392,6 +8475,9 @@ impl Messages for En {
 	}
 	fn review_kind_motion(&self) -> &'static str {
 		"Motion proof"
+	}
+	fn review_kind_note(&self) -> &'static str {
+		"Written note"
 	}
 	fn review_kind_photo(&self) -> &'static str {
 		"Photo proof"
@@ -8420,16 +8506,16 @@ impl Messages for En {
 		"Loading proof to review…"
 	}
 	fn review_media_expires(&self) -> &'static str {
-		"Private link. It expires five minutes after loading."
+		"Private link. It expires soon."
 	}
 	fn review_media_loading(&self) -> &'static str {
 		"Loading proof…"
 	}
 	fn review_media_reload(&self) -> &'static str {
-		"Reload proof"
+		"Refresh queue"
 	}
 	fn review_media_unavailable(&self) -> &'static str {
-		"This proof can't play here. Reload to get a fresh link."
+		"This app can't show the proof. Only decide if you've reviewed it."
 	}
 	fn review_not_reviewer_body(&self) -> &'static str {
 		"People with review access decide proof that needs a person. Your own proof is in Me."
@@ -8591,7 +8677,7 @@ impl Messages for En {
 		"Code"
 	}
 	fn sign_in_code_sent(&self, email: &str) -> String {
-		format!("We sent a code to {email}. It's good for a few minutes.")
+		format!("Check {email}. Your code expires in a few minutes.")
 	}
 	fn sign_in_email_hint(&self) -> &'static str {
 		"you@example.com"
@@ -8645,19 +8731,19 @@ impl Messages for En {
 		"One uppercase letter"
 	}
 	fn sign_in_rate_limited(&self) -> &'static str {
-		"That's a lot of tries. Wait a minute, then try again."
+		"Too many tries. Wait a minute and try again."
 	}
 	fn sign_in_second_factor_label(&self) -> &'static str {
 		"Authenticator code"
 	}
 	fn sign_in_second_factor_prompt(&self) -> &'static str {
-		"Enter the code from your authenticator app, or a recovery code."
+		"Enter your authenticator app code or a recovery code."
 	}
 	fn sign_in_send_code(&self) -> &'static str {
 		"Email me a code"
 	}
 	fn sign_in_subtitle(&self) -> &'static str {
-		"Your proof stays private to you and the people who check it."
+		"Only you and your reviewers can see your proof."
 	}
 	fn sign_in_title(&self) -> &'static str {
 		"Sign in to Verily"
@@ -9018,10 +9104,12 @@ impl Messages for En {
 		"Whether you were inside their place. Never where you were."
 	}
 	fn verify_request_shares_result(&self) -> &'static str {
-		"Whether it passed, and when it was captured."
+		"Whether your proof passed and when the result was issued."
 	}
 	fn verify_request_shares_subject(&self, app: &str) -> String {
-		format!("A private ID made only for {app}. Never your name, email, or account.")
+		format!(
+			"If your proof passes, the result includes the ID {app} supplied for you. If the app supplied no ID, the result includes your Verily account ID."
+		)
 	}
 	fn verify_request_skip_place(&self) -> &'static str {
 		"Continue without it"
@@ -9066,7 +9154,7 @@ impl Messages for En {
 		"You declined this request"
 	}
 	fn welcome_body(&self) -> &'static str {
-		"Real actions in real places. Your phone captures the proof as it happens, Verily checks it, and the reward is already waiting."
+		"Some actions pay. Rewards are locked before you start. Your phone captures proof live and Verily checks it."
 	}
 	fn welcome_get_started(&self) -> &'static str {
 		"Get started"
@@ -9078,24 +9166,24 @@ impl Messages for En {
 		"Every action is a small promise"
 	}
 	fn welcome_promise_place_body(&self) -> &'static str {
-		"A pin on a map or a code at the venue. Being there is part of it."
+		"Go to the pin on the map or scan a code at the venue."
 	}
 	fn welcome_promise_place_title(&self) -> &'static str {
 		"A place"
 	}
 	fn welcome_promise_proof_body(&self) -> &'static str {
-		"Video, a photo, sound, or motion, recorded in the app. There's no upload button."
+		"Record video, photos, sound or motion in Verily. No uploads."
 	}
 	fn welcome_promise_proof_title(&self) -> &'static str {
 		"Proof, captured live"
 	}
 	fn welcome_promise_reward_body(&self) -> &'static str {
-		"Rewards sit in escrow before anyone starts, so nobody works for a promise."
+		"Creators lock in the reward before they post the action."
 	}
 	fn welcome_promise_reward_title(&self) -> &'static str {
-		"A reward, locked first"
+		"An optional reward"
 	}
 	fn welcome_title(&self) -> &'static str {
-		"Do it. Prove it. Get paid."
+		"Do\u{a0}it. Prove\u{a0}it. Get\u{a0}paid."
 	}
 }

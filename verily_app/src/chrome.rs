@@ -1,23 +1,21 @@
 //! The notebook's parts: pages, type, cards, chips, buttons, fields, and the
 //! proof checklist, all drawn with Verily's Skribble pen.
 //!
-//! Screens build from these, so the look lives in one place: rough seeded
-//! outlines, washes behind the colour roles, ink for the one filled button,
+//! Screens build from these, so the look lives in one place: soft paper,
+//! washes behind the colour roles, ink for the one filled button,
 //! and vermilion only on a verified tick or stamp.
 
 use leptoskit::component;
+use leptoskit::native::Role as AccessibilityRole;
 use leptoskit::prelude::Children;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::Heading as NativeHeading;
+use leptoskit::prelude::Pressable;
 use leptoskit::prelude::ScrollView;
 use leptoskit::prelude::Text;
+use leptoskit::prelude::TextInput;
 use leptoskit::prelude::View;
 use leptoskit::view;
-use leptoskit_skribble::ButtonVariant;
-use leptoskit_skribble::FillStyle;
-use leptoskit_skribble::WiredBadge;
-use leptoskit_skribble::WiredButton;
-use leptoskit_skribble::WiredCard;
-use leptoskit_skribble::WiredInput;
 use verily_ink::sketches;
 
 use crate::theme;
@@ -28,8 +26,8 @@ use crate::theme::Role;
 #[component]
 pub fn Page(children: Children) -> Element {
 	view! {
-		<ScrollView class="flex-1 w-full">
-			<View class=theme::PAGE>{children}</View>
+		<ScrollView role=AccessibilityRole::Main class=format!("{} {}", theme::PANE, theme::TYPE)>
+			<View class=format!("{} {}", theme::COLUMN, theme::SHEET)>{children}</View>
 		</ScrollView>
 	}
 }
@@ -39,8 +37,10 @@ pub fn Page(children: Children) -> Element {
 pub fn Heading(text: impl Into<String>, #[prop(optional, into)] body: Option<String>) -> Element {
 	let text = text.into();
 	view! {
-		<View class=theme::STACK>
-			<Text class=format!("{} {}", theme::HEADLINE, theme::ink())>{text}</Text>
+		<View class="gap-2">
+			<NativeHeading aria_level=1 class=format!("{} {}", theme::HEADLINE, theme::ink())>
+				{text}
+			</NativeHeading>
 			{body.map(|body| view! { <Muted text=body /> })}
 		</View>
 	}
@@ -50,14 +50,22 @@ pub fn Heading(text: impl Into<String>, #[prop(optional, into)] body: Option<Str
 #[component]
 pub fn Display(text: impl Into<String>) -> Element {
 	let text = text.into();
-	view! { <Text class=format!("{} {}", theme::DISPLAY, theme::ink())>{text}</Text> }
+	view! {
+		<NativeHeading aria_level=1 class=format!("{} {}", theme::DISPLAY, theme::ink())>
+			{text}
+		</NativeHeading>
+	}
 }
 
 /// A section or card title.
 #[component]
 pub fn Title(text: impl Into<String>) -> Element {
 	let text = text.into();
-	view! { <Text class=format!("{} {}", theme::TITLE, theme::ink())>{text}</Text> }
+	view! {
+		<NativeHeading aria_level=2 class=format!("{} {}", theme::TITLE, theme::ink())>
+			{text}
+		</NativeHeading>
+	}
 }
 
 /// Body copy in ink.
@@ -81,41 +89,34 @@ pub fn Label(text: impl Into<String>) -> Element {
 	view! { <Text class=format!("{} {}", theme::LABEL, theme::ink())>{text}</Text> }
 }
 
-/// A rough ink card on the page.
+/// A soft sheet of oatmeal paper or lifted plum.
 #[component]
 pub fn Card(#[prop(default = 1)] seed: i64, children: Children) -> Element {
-	view! { <WiredCard seed=seed theme=theme::PEN class="w-full">{children}</WiredCard> }
+	let _ = seed;
+	view! { <View class=format!("{} {} {}", theme::CARD, theme::RAISED, theme::ink())>{children}</View> }
 }
 
-/// A card for one colour role: outlined in the role's colour over its wash.
+/// A sheet in the role’s wash.
 /// Text on it stays ink.
 #[component]
 pub fn RoleCard(role: Role, #[prop(default = 1)] seed: i64, children: Children) -> Element {
-	view! {
-		<WiredCard
-			seed=seed
-			theme=role.pen()
-			fill=role.wash()
-			fill_style=FillStyle::Solid
-			class=format!("w-full {}", theme::ink())
-		>
-			{children}
-		</WiredCard>
-	}
+	let _ = seed;
+	view! { <View class=format!("{} {} {}", theme::CARD, role.surface(), theme::ink())>{children}</View> }
 }
 
 /// A status chip in a role's colours, always with its word.
 #[component]
 pub fn Chip(role: Role, text: impl Into<String>, #[prop(default = 1)] seed: i64) -> Element {
+	let _ = seed;
 	let text = text.into();
 	view! {
-		<WiredBadge seed=seed theme=role.pen() fill=role.wash() class=theme::ink()>
-			<Text class=theme::LABEL>{text}</Text>
-		</WiredBadge>
+		<View class=format!("{} {}", theme::CHIP, role.surface())>
+			<Text class=format!("{} {}", theme::LABEL, theme::ink())>{text}</Text>
+		</View>
 	}
 }
 
-/// The screen's one primary action: ink on paper, full width.
+/// The full-width primary action with a paper label on ink.
 #[component]
 pub fn Primary(
 	label: impl Into<String>,
@@ -123,19 +124,11 @@ pub fn Primary(
 	#[prop(optional)] disabled: bool,
 	#[prop(default = 1)] seed: i64,
 ) -> Element {
-	view! {
-		<WiredButton
-			label=label.into()
-			on_press=on_press
-			disabled=disabled
-			seed=seed
-			theme=theme::PEN
-			class="w-full min-h-14"
-		/>
-	}
+	let _ = seed;
+	button(label.into(), on_press, disabled, true).class("w-full min-h-14")
 }
 
-/// Every other action: an ink outline.
+/// A secondary action on a soft wash.
 #[component]
 pub fn Quiet(
 	label: impl Into<String>,
@@ -143,16 +136,8 @@ pub fn Quiet(
 	#[prop(optional)] disabled: bool,
 	#[prop(default = 2)] seed: i64,
 ) -> Element {
-	view! {
-		<WiredButton
-			label=label.into()
-			on_press=on_press
-			disabled=disabled
-			seed=seed
-			variant=ButtonVariant::Secondary
-			theme=theme::PEN
-		/>
-	}
+	let _ = seed;
+	button(label.into(), on_press, disabled, false)
 }
 
 /// A choice among several, filled when it is the chosen one.
@@ -163,23 +148,43 @@ pub fn Choice(
 	on_press: impl Fn() + Send + Sync + 'static,
 	#[prop(default = 5)] seed: i64,
 ) -> Element {
-	let variant = if selected {
-		ButtonVariant::Primary
+	let _ = seed;
+	button(label.into(), on_press, false, selected).aria_pressed(selected)
+}
+
+fn button(
+	label: String,
+	on_press: impl Fn() + Send + Sync + 'static,
+	disabled: bool,
+	filled: bool,
+) -> Element {
+	let (background, foreground) = if filled {
+		(
+			verily_ink::tone_class("bg", verily_ink::INK_TONE),
+			verily_ink::tone_class("text", verily_ink::PAPER),
+		)
 	} else {
-		ButtonVariant::Secondary
+		(theme::SOFT.to_owned(), theme::ink())
 	};
 	view! {
-		<WiredButton
-			label=label.into()
-			on_press=on_press
-			variant=variant
-			seed=seed
-			theme=theme::PEN
-		/>
+		<Pressable
+			accessibility_label=label.clone()
+			enabled=!disabled
+			class=format!(
+				"self-start items-center justify-center min-h-11 rounded-2xl px-5 py-3 {} {background} {}",
+				theme::BUTTON,
+				if disabled { "opacity-50" } else { theme::PRESS },
+			)
+			on:press=on_press
+		>
+			<Text class=format!("text-base font-bold text-center max-w-full {foreground}")>
+				{label}
+			</Text>
+		</Pressable>
 	}
 }
 
-/// A labelled text field in a rough frame.
+/// A labelled text field with a fine keyline.
 #[component]
 pub fn Field(
 	label: impl Into<String>,
@@ -189,17 +194,23 @@ pub fn Field(
 	#[prop(optional)] disabled: bool,
 	#[prop(default = 1)] seed: i64,
 ) -> Element {
+	let label = label.into();
+	let _ = seed;
 	view! {
-		<View class="flex flex-col gap-1" enabled=!disabled>
-			<WiredInput
-				label=label.into()
-				value=value.into()
-				on_change=on_change
-				placeholder=placeholder.unwrap_or_default()
-				seed=seed
-				theme=theme::PEN
-				class="w-full"
-			/>
+		<View class="w-full min-w-0 gap-2">
+			<Text class=format!("{} {}", theme::LABEL, theme::ink()) aria_hidden=true>
+				{label.clone()}
+			</Text>
+			<View class=theme::FRAME class=if disabled { "opacity-70" } else { "" }>
+				<TextInput
+					class=format!("{} {}", theme::INPUT, theme::ink())
+					aria_label=label
+					value=value
+					placeholder=placeholder.unwrap_or_default()
+					enabled=!disabled
+					on:change=on_change
+				/>
+			</View>
 		</View>
 	}
 }
@@ -231,7 +242,7 @@ pub fn ProofRow(
 	view! {
 		<View class="flex flex-row items-center gap-3 min-h-11">
 			{mark}
-			<View class="flex flex-col flex-1 gap-1">
+			<View class="flex-1 min-w-0 gap-1">
 				<Body text=text />
 				{detail.map(|detail| view! { <Muted text=detail /> })}
 			</View>
@@ -242,7 +253,7 @@ pub fn ProofRow(
 /// A page that is still loading.
 #[component]
 pub fn Loading(text: impl Into<String>) -> Element {
-	view! { <Muted text=text.into() /> }
+	view! { <View role=AccessibilityRole::Status><Muted text=text.into() /></View> }
 }
 
 /// A load that failed, with the way to try again.
@@ -269,14 +280,14 @@ pub fn Empty(
 ) -> Element {
 	view! {
 		<Card seed=93>
-			<View class="items-center">{picture}</View>
+			{picture.map(|picture| view! { <View class="items-center">{picture}</View> })}
 			<Title text=title.into() />
 			<Muted text=body.into() />
 		</Card>
 	}
 }
 
-/// A stable seed for a record, so its card wobbles the same way every time
+/// A stable seed for a record, so its artwork stays consistent whenever
 /// it is drawn.
 #[must_use]
 pub fn seed_for(id: &str) -> i64 {

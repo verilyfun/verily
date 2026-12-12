@@ -1,3 +1,94 @@
+/* Give the router a definite height, including when the browser bars move. */
 body {
 	margin: 0;
+	display: flex;
+	flex-direction: column;
+	height: 100vh;
+	height: 100dvh;
+	color-scheme: light dark;
+}
+
+[data-lk-root] {
+	font-family: var(--body), sans-serif;
+	font-weight: 500;
+	overflow-wrap: anywhere;
+}
+
+[data-lk-root] :is(button, input, textarea, select) {
+	font-family: inherit;
+}
+
+/* A faint dot grid follows the page's own day or night ink. */
+main[data-lk-style] {
+	background-image: radial-gradient(circle, color-mix(in srgb, currentColor 11%, transparent) 0.8px, transparent 1px);
+	background-size: 20px 20px;
+	scroll-padding-block: 1.5rem;
+}
+
+[data-lk-root] :is(h1, h2) {
+	text-wrap: balance;
+}
+
+@media (width >= 64rem) {
+	[data-lk-root] nav[data-lk-style] {
+		overflow: auto;
+	}
+}
+
+/* Let the browser's editor and its focus ring fill the entire ink frame. */
+[data-lk-root] div:has(> :is(input[type="text"], textarea)) {
+	padding: 0;
+}
+
+[data-lk-root] :is(input[type="text"], textarea) {
+	padding-inline: 16px;
+}
+
+[data-lk-root] input[type="text"] {
+	min-height: max(44px, 3rem);
+}
+
+@media (width <= 340px) {
+	[data-lk-root] input[type="text"] {
+		padding-inline: 12px;
+	}
+}
+
+[data-lk-root] textarea {
+	box-sizing: border-box;
+	min-height: 8rem;
+	padding-block: 0.75rem;
+	resize: vertical;
+}
+
+[data-lk-root] :is(input, textarea)::placeholder {
+	color: currentColor;
+	opacity: 0.7;
+}
+
+/* Disabled fields already dim the whole frame, including its contents. */
+[data-lk-root] :is(input, textarea):disabled::placeholder {
+	opacity: 1;
+}
+
+[data-lk-root] button:enabled {
+	cursor: pointer;
+}
+
+[data-lk-root] :is(button, input, textarea):disabled {
+	cursor: not-allowed;
+}
+
+[data-lk-root] button:disabled {
+	opacity: 0.7;
+}
+
+/* The system focus colour stays visible on both filled and outline controls. */
+[data-lk-root] :focus-visible {
+	outline: 3px solid Highlight;
+	outline-offset: 3px;
+}
+
+[data-lk-root] main:focus-visible {
+	outline-offset: -3px;
 }
