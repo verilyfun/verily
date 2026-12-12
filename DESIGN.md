@@ -67,25 +67,26 @@ spacing:
   touch-target: "44dp"
 components:
   action-card:
-    backgroundColor: "{colors.paper}"
+    backgroundColor: "warm tint of {colors.paper}"
     textColor: "{colors.ink}"
-    border: "WiredCard rough rounded rectangle, ink, 2.6dp"
+    border: "none"
     rounded: "{rounded.card}"
     padding: "12dp"
   place-sheet:
-    backgroundColor: "{colors.paper}"
+    backgroundColor: "warm tint of {colors.paper}"
+    border: "none"
     accent: "{colors.place}"
     radiusFill: "hachure in {colors.place} at 35% over {colors.place-wash}"
     rounded: "{rounded.sheet}"
   reward-chip:
     backgroundColor: "{colors.reward-wash}"
     textColor: "{colors.ink}"
-    border: "rough, {colors.reward}"
+    border: "none"
     rounded: "{rounded.chip}"
     height: "44dp"
   proof-checklist-row:
     textColor: "{colors.ink}"
-    tick: "Skribble box in ink, check drawn in {colors.stamp}"
+    tick: "Skribble box in soft ink, check drawn in {colors.stamp}"
     height: "44dp"
   verified-stamp:
     color: "{colors.stamp}"
@@ -95,6 +96,7 @@ components:
     backgroundColor: "{colors.review-wash}"
     textColor: "{colors.ink}"
     accent: "{colors.review}"
+    border: "none"
     rounded: "{rounded.chip}"
 ---
 
@@ -109,10 +111,9 @@ to do, where (a pin and a hatched radius), and what it pays (already in the
 jar). A participant fills it in by doing the thing, live, with their phone.
 When the proof passes, the page gets stamped.
 
-Verily is built on **Skribble**: `SkribbleApp` and `WiredTheme`, rough
-seeded borders, hachure washes, Skribble emoji, and the Skribble typefaces.
-Nothing is a clean vector box. Lines are inked by a seeded pen, so the same
-control always wobbles the same way, and the paper is dotted like a notebook.
+Verily is built on **Skribble** with `SkribbleApp`, `WiredTheme`, Skribble
+emoji and the Skribble typefaces. In the app, soft sheets of paper sit on
+a dotted page. A seeded pen gives each sketch its own repeatable wobble.
 
 The product celebrates doing things in the world. It is not a surveillance
 tool, a gig dashboard, or a crypto app, and it must never look like one.
@@ -121,8 +122,8 @@ tool, a gig dashboard, or a crypto app, and it must never look like one.
 
 - Warm paper (or night paper) with a faint dot grid, plum ink, and one
   vermilion that means "verified".
-- Hand-drawn everything: rough rounded borders, hatched fills, sketched maps,
-  doodled arrows, Skribble emoji for flavour.
+- Playful hand-drawn details on quiet surfaces. Sketch the jar, coins, pins,
+  underlines, hatching, stamps and checkboxes.
 - The place is always visible: a pin and a hatched sage radius.
 - The money is visible before the work: the escrow chip or jar is full first.
 - Proof reads as a checklist of plain outcomes, then a stamp. Never a score.
@@ -155,7 +156,7 @@ colour.
 - **Stamp vermilion** (`stamp`, `stamp-on-night`): the mark, the check-v,
   the i-dot, proof ticks, and the verified stamp. It means "verified" or
   "Verily" and nothing else; never errors, warnings, or promotions.
-- **Plum ink** (`ink`): text and outlines on paper.
+- **Plum ink** (`ink`): text, sketches and primary button fills on paper.
 
 ### Roles
 
@@ -224,16 +225,14 @@ cards rather than ellipsizing.
 
 ## Elevation & Depth
 
-There are no shadows. Depth comes from paper on paper: a card is a rough ink
-outline on the same paper, a sheet is a larger rough outline, and the camera
-is a night-paper viewfinder framed by sketched corner brackets. Overlap
-(a stamp landing across a card's edge, a coin over a chip) is the only
-"elevation".
+There are no shadows. In the app, warm tints separate borderless cards and
+sheets from the page. A stamp can land across a card's edge or a coin can
+overlap a chip. Sketched corner brackets frame the night-paper viewfinder.
 
 ## Shapes
 
-Rough rounded rectangles for controls (6dp), chips (14dp), cards (12dp), and
-sheets (24dp); rough circles for pins, coins, and radius rings. Hatching
+Round the corners of controls, chips, cards and sheets. Use a softer pen for
+control marks and keep the rough circles for pins, coins and radius rings. Hatching
 (`HachureFiller`) marks an area: the place's radius in sage, the seal's sweep
 in vermilion. Arrows and underlines are doodled by hand.
 
@@ -241,8 +240,16 @@ in vermilion. Arrows and underlines are doodled by hand.
 
 ### Action card
 
-A `WiredCard` with a Skribble emoji for flavour, the action's name as a
-title, and its place and reward underneath. Tapping opens the action's page.
+A rounded sheet of warm tinted paper with a Skribble emoji, the action's
+name as a title, and its place and reward underneath. Tapping opens the
+action's page.
+
+### App controls
+
+Leave buttons, filters and chips unoutlined. Fill the primary button with
+ink and set its label in paper. Use soft lavender for secondary actions and
+filters. Role cards and chips use their wash without a border. Give text
+fields a single fine keyline.
 
 ### Place sheet
 
@@ -296,7 +303,7 @@ motion every drawing appears complete and the stamp appears settled.
 
 ### Do:
 
-- Draw with Skribble: Wired widgets, rough borders, hatching, emoji.
+- Use Skribble for playful marks, hatching and emoji.
 - Show where: a pin, a hatched radius, and the place's name.
 - Show the reward before the work: a full jar, "in escrow".
 - Explain outcomes and next steps in plain words.

@@ -13,6 +13,7 @@ use leptoskit::auth::client::complete_sign_in;
 use leptoskit::auth::client::send_code;
 use leptoskit::auth::client::verify_code;
 use leptoskit::component;
+use leptoskit::native::Role;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::Set;
@@ -53,21 +54,23 @@ pub(crate) fn problem(l10n: &L10n, error: &ErrorResponse) -> String {
 /// The sign-in page on the notebook's paper.
 pub(crate) fn page() -> Element {
 	view! {
-		<SkribblePage theme=theme::PEN class=theme::PAGE>
+		<SkribblePage theme=theme::PEN class="flex flex-col flex-1">
 			<SignIn />
 		</SkribblePage>
 	}
 }
 
-/// While the session query answers: the mark and one quiet line.
+/// While the session query answers, announce the wait on the same paper.
 pub(crate) fn checking() -> Element {
 	let l10n = use_l10n();
 	view! {
-		<SkribblePage theme=theme::PEN class=theme::PAGE>
-			<View class="flex flex-col items-center gap-4 pt-24">
-				{verily_ink::mark(64.0, Some("Verily"))}
-				<chrome::Muted text=l10n.sign_in_checking() />
-			</View>
+		<SkribblePage theme=theme::PEN class="flex flex-col flex-1">
+			<chrome::Page>
+				<View class="flex flex-col items-center gap-4 pt-12 md:pt-24" role=Role::Status>
+					{verily_ink::lockup(48.0, Some(l10n.app_title()))}
+					<chrome::Muted text=l10n.sign_in_checking() />
+				</View>
+			</chrome::Page>
 		</SkribblePage>
 	}
 }
@@ -85,10 +88,17 @@ pub fn SignIn() -> Element {
 	let finish = mutation("sign_in.finish", complete_sign_in());
 	let working = send.is_pending() || verify.is_pending() || finish.is_pending();
 
+	let feedback = (!notice.get().is_empty()).then(|| {
+		view! {
+			<View role=Role::Alert>
+				<chrome::Body text=notice.get() />
+			</View>
+		}
+	});
 	let form = match step.get() {
 		Step::Email => view! {
 			<View class=theme::STACK>
-				<chrome::Title text=l10n.sign_in_email_title() />
+				<chrome::Heading text=l10n.sign_in_email_title() />
 				<chrome::Field
 					label=l10n.sign_in_email_label()
 					value=email.get()
@@ -100,6 +110,7 @@ pub fn SignIn() -> Element {
 						}
 					}
 				/>
+				{feedback}
 				<chrome::Primary
 					label=l10n.sign_in_send_code()
 					disabled=working || email.get().is_empty()
@@ -125,7 +136,7 @@ pub fn SignIn() -> Element {
 		},
 		Step::Code => view! {
 			<View class=theme::STACK>
-				<chrome::Title text=l10n.sign_in_email_title() />
+				<chrome::Heading text=l10n.sign_in_title() />
 				<chrome::Body text=l10n.sign_in_code_sent(&email.get()) />
 				<chrome::Field
 					label=l10n.sign_in_code_label()
@@ -133,6 +144,7 @@ pub fn SignIn() -> Element {
 					seed=307
 					on_change=move |next: &str| code.set(next.trim().to_owned())
 				/>
+				{feedback}
 				<chrome::Primary
 					label=l10n.sign_in_verify()
 					disabled=working || code.get().is_empty()
@@ -172,7 +184,7 @@ pub fn SignIn() -> Element {
 		},
 		Step::SecondFactor => view! {
 			<View class=theme::STACK>
-				<chrome::Title text=l10n.sign_in_email_title() />
+				<chrome::Heading text=l10n.sign_in_second_factor_label() />
 				<chrome::Body text=l10n.sign_in_second_factor_prompt() />
 				<chrome::Field
 					label=l10n.sign_in_second_factor_label()
@@ -180,6 +192,7 @@ pub fn SignIn() -> Element {
 					seed=313
 					on_change=move |next: &str| code.set(next.trim().to_owned())
 				/>
+				{feedback}
 				<chrome::Primary
 					label=l10n.sign_in_verify()
 					disabled=working || code.get().is_empty()
@@ -210,13 +223,13 @@ pub fn SignIn() -> Element {
 		"sign_in.oauth",
 		leptoskit::auth::client::sign_in_with_provider(),
 	);
-	let has_google = providers
+	let google = providers
 		.data()
-		.is_some_and(|list| list.iter().any(|p| p.id == "google"));
-	let google_button = has_google.then(|| {
+		.and_then(|list| list.into_iter().find(|p| p.id == "google"));
+	let google_button = google.map(|provider| {
 		view! {
 			<chrome::Quiet
-				label=l10n.sign_in_have_account_prompt()
+				label=provider.name
 				disabled=working || start_oauth.is_pending()
 				seed=319
 				on_press=move || {
@@ -237,18 +250,18 @@ pub fn SignIn() -> Element {
 	});
 
 	view! {
-		<View class="w-full max-w-md self-center flex flex-col gap-6 pt-6">
-			<View class="flex flex-col items-center gap-4">
-				{verily_ink::mark(88.0, Some("Verily"))}
-				<chrome::Display text=l10n.welcome_title() />
-				<chrome::Body text=l10n.sign_in_subtitle() />
+		<chrome::Page>
+			<View class="w-full max-w-md self-center flex flex-col gap-6 md:pt-16">
+				<View class="self-center">
+					{verily_ink::lockup(48.0, Some(l10n.app_title()))}
+				</View>
+				<chrome::Card seed=317>
+					{form}
+					{google_button}
+				</chrome::Card>
+				<chrome::Muted text=l10n.sign_in_subtitle() />
 			</View>
-			<chrome::Card seed=317>
-				{form}
-				{google_button}
-				{(!notice.get().is_empty()).then(|| view! { <chrome::Body text=notice.get() /> })}
-			</chrome::Card>
-		</View>
+		</chrome::Page>
 	}
 }
 

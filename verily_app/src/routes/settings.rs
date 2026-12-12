@@ -20,6 +20,10 @@ use crate::state::mutation;
 use crate::state::remember;
 use crate::theme;
 
+fn can_close_account(confirmation: &str, pending: bool) -> bool {
+	!pending && confirmation.trim() == "DELETE"
+}
+
 /// Appearance and account actions.
 #[component]
 pub fn Page() -> Element {
@@ -53,68 +57,98 @@ pub fn Page() -> Element {
 			}),
 	);
 
+	// Track both inputs on the page even while Show's condition stays true.
+	let closing = close.is_pending();
+	let can_close = can_close_account(&confirmation.get(), closing);
+	let sign_out_label = if sign_out.is_pending() {
+		l10n.settings_signing_out()
+	} else {
+		l10n.settings_sign_out()
+	};
 	view! {
 		<chrome::Page>
 			<chrome::Heading text=l10n.settings_title() body=l10n.settings_subtitle() />
-			<chrome::Card seed=601>
-				<chrome::Title text=l10n.appearance_title() />
-				<chrome::Muted text=l10n.appearance_subtitle() />
+			<View class=theme::STACK>
+				<View class="gap-1">
+					<chrome::Title text=l10n.appearance_title() />
+					<chrome::Muted text=l10n.appearance_subtitle() />
+				</View>
 				<AppearanceChoices />
-			</chrome::Card>
-			<chrome::Card seed=605>
+			</View>
+			<View class=theme::STACK>
 				<chrome::Title text=l10n.settings_account_title() />
-				<chrome::Muted text=l10n.settings_sign_out_subtitle() />
+				<chrome::Body text=l10n.settings_sign_out_subtitle() />
 				<chrome::Quiet
-					label=l10n.settings_sign_out()
+					label=sign_out_label
 					disabled=sign_out.is_pending()
 					on_press=sign_out_now
 					seed=607
 				/>
-				<chrome::Muted text=l10n.settings_close_account_subtitle() />
-				<chrome::Quiet
-					label=l10n.settings_close_account()
-					on_press=move || confirm_open.set(true)
-					seed=609
-				/>
-			</chrome::Card>
-			{Show(
-				move || confirm_open.get(),
-				move || {
-					view! {
-						<chrome::Card seed=611>
-							<chrome::Title text=l10n.settings_close_account_dialog_title() />
-							<chrome::Body text=l10n.settings_close_account_dialog_body() />
-							<chrome::Field
-								label=l10n.settings_close_account_confirmation_label()
-								value=confirmation.get()
-								on_change=move |next| confirmation.set(next.to_owned())
-								seed=613
-							/>
-							<View class=theme::ROW>
-								<chrome::Quiet
-									label=l10n.settings_close_account_confirm()
-									disabled=close.is_pending()
-									on_press=move || {
-										let phrase = confirmation.get();
-										if phrase.trim().is_empty() {
-											return;
+			</View>
+			<chrome::Card seed=608>
+				<chrome::Title text=l10n.settings_close_account_dialog_title() />
+				<chrome::Body text=l10n.settings_close_account_dialog_body() />
+				{Show(
+					move || !confirm_open.get(),
+					move || view! {
+						<chrome::Quiet
+							label=l10n.settings_close_account()
+							on_press=move || {
+								confirmation.set(String::new());
+								confirm_open.set(true);
+							}
+							seed=609
+						/>
+					},
+				)}
+				{Show(
+					move || confirm_open.get(),
+					move || {
+						let close_label = if closing {
+							l10n.settings_closing_account()
+						} else {
+							l10n.settings_close_account_confirm()
+						};
+						view! {
+							<View class=theme::STACK>
+								<chrome::Field
+									label=l10n.settings_close_account_confirmation_label()
+									value=confirmation.get()
+									on_change=move |next| confirmation.set(next.to_owned())
+									seed=613
+								/>
+								<View class=theme::ROW>
+									<chrome::Quiet
+										label=close_label
+										disabled=!can_close
+										on_press=move || {
+											let phrase = confirmation.get();
+											if !can_close_account(&phrase, close.is_pending()) {
+												return;
+											}
+											close.mutate(CloseAccount {
+												confirmation: phrase,
+											});
 										}
-										close.mutate(CloseAccount {
-											confirmation: phrase,
-										});
-									}
-									seed=615
-								/>
-								<chrome::Quiet
-									label=l10n.dialog_cancel()
-									on_press=move || confirm_open.set(false)
-									seed=617
-								/>
+										seed=615
+									/>
+									<chrome::Quiet
+										label=l10n.dialog_cancel()
+										disabled=closing
+										on_press=move || {
+											if !close.is_pending() {
+												confirmation.set(String::new());
+												confirm_open.set(false);
+											}
+										}
+										seed=617
+									/>
+								</View>
 							</View>
-						</chrome::Card>
-					}
-				},
-			)}
+						}
+					},
+				)}
+			</chrome::Card>
 			{Show(
 				move || !notice.get().is_empty(),
 				move || view! { <chrome::Body text=notice.get() /> },
@@ -150,7 +184,7 @@ fn AppearanceChoices() -> Element {
 		.iter()
 		.find(|(appearance, _, _)| *appearance == chosen)
 		.map_or_else(String::new, |(_, _, about)| (*about).to_owned());
-	let buttons = choices
+	let mut buttons = choices
 		.into_iter()
 		.enumerate()
 		.map(|(index, (appearance, label, _))| {
@@ -162,12 +196,30 @@ fn AppearanceChoices() -> Element {
 					on_press=move || leptoskit::appearance::set(appearance)
 				/>
 			}
-		})
-		.collect::<Vec<_>>();
+		});
+	let system = buttons.next();
+	let modes = buttons.collect::<Vec<_>>();
 	view! {
 		<View class=theme::STACK>
-			<View class=theme::ROW>{buttons}</View>
-			<chrome::Muted text=current />
+			<View class=theme::ROW>
+				{system}
+				<View class=theme::ROW>{modes}</View>
+			</View>
+			<chrome::Label text=current />
 		</View>
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::can_close_account;
+
+	#[test]
+	fn closing_requires_the_exact_trimmed_phrase_and_an_idle_request() {
+		for invalid in ["", " ", "DELET", "delete", "DELETE!"] {
+			assert!(!can_close_account(invalid, false));
+		}
+		assert!(can_close_account(" DELETE ", false));
+		assert!(!can_close_account("DELETE", true));
 	}
 }

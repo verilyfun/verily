@@ -25,7 +25,7 @@
   "@errorGeneric": {
     "description": "Fallback message for an unexpected failure. Never shows technical detail."
   },
-  "errorNotFound": "We couldn't find that. It may have ended or been removed.",
+  "errorNotFound": "It may have been removed.",
   "@errorNotFound": {
     "description": "Shown when an action, App, or link no longer exists."
   },
@@ -1267,19 +1267,19 @@
   "@appsSubtitle": {
     "description": "Subtitle of the Verily Apps page."
   },
-  "appsLoading": "Loading your Apps…",
+  "appsLoading": "Loading your apps…",
   "@appsLoading": {
     "description": "Shown while the creator's Apps load."
   },
-  "appsLoadFailedTitle": "We couldn't load your Apps",
+  "appsLoadFailedTitle": "We couldn't load your apps",
   "@appsLoadFailedTitle": {
     "description": "Problem title when Apps fail to load."
   },
-  "appsListHeading": "Registered Apps",
+  "appsListHeading": "Registered apps",
   "@appsListHeading": {
     "description": "Heading above the list of Apps."
   },
-  "appsEmptyTitle": "No Apps yet",
+  "appsEmptyTitle": "No apps yet",
   "@appsEmptyTitle": {
     "description": "Empty state title before any App is registered."
   },
@@ -1291,11 +1291,11 @@
   "@appsIntroTitle": {
     "description": "Heading that introduces Verily Apps."
   },
-  "appsIntroBody": "An App is your own software, like a booking system or a game, that tells Verily when someone did an action. Participants see that your App confirmed it: Verily takes your App's word and doesn't check the act itself.",
+  "appsIntroBody": "Participants see that your app confirmed the action. Verily doesn't check the action itself.",
   "@appsIntroBody": {
     "description": "Explains what a Verily App is and how participants see it."
   },
-  "appsRegisterHeading": "Register an App",
+  "appsRegisterHeading": "Register an app",
   "@appsRegisterHeading": {
     "description": "Heading of the form that registers an App."
   },
@@ -1307,7 +1307,7 @@
   "@appsNameHint": {
     "description": "Example App name."
   },
-  "appsNameRequired": "Name your App.",
+  "appsNameRequired": "Name your app.",
   "@appsNameRequired": {
     "description": "Validation message when the App name is empty."
   },
@@ -1331,7 +1331,7 @@
   "@appsRegister": {
     "description": "Button that registers a new App."
   },
-  "appsRegisterFailed": "We couldn't register that App. Check you don't already have an active App with that name, then try again.",
+  "appsRegisterFailed": "We couldn't register your app. Check if another active app uses that name and try again.",
   "@appsRegisterFailed": {
     "description": "Shown when registering an App fails."
   },
@@ -1361,11 +1361,11 @@
       }
     }
   },
-  "appsKeyTitle": "Save your App key",
+  "appsKeyTitle": "Save your app key",
   "@appsKeyTitle": {
     "description": "Title of the dialog that shows a new App key once."
   },
-  "appsKeyBody": "{appName} uses this key to confirm actions. Keep it on your server, never in an app people download.",
+  "appsKeyBody": "{appName} uses this key to confirm actions. Keep it on your server. Never ship it in the app.",
   "@appsKeyBody": {
     "description": "Explains a new App key.",
     "placeholders": {
@@ -1374,7 +1374,7 @@
       }
     }
   },
-  "appsKeyWarning": "Verily shows this key only once. If you lose it, make a new key and revoke this one.",
+  "appsKeyWarning": "You'll see this key only once. If you lose it, replace it and revoke the old key.",
   "@appsKeyWarning": {
     "description": "Warns that a new key is shown once."
   },
@@ -1398,7 +1398,7 @@
   "@appsBackToApps": {
     "description": "Button that returns to the Apps list."
   },
-  "appsRevokedNotice": "This App is revoked. Its keys no longer work and its actions are paused.",
+  "appsRevokedNotice": "This app was revoked. Its keys no longer work and its actions are paused.",
   "@appsRevokedNotice": {
     "description": "Shown on a revoked App's page."
   },
@@ -1651,6 +1651,15 @@
   "doFilterApps": "Apps",
   "@doFilterApps": {
     "description": "Do filter: actions a Verily App confirms."
+  },
+  "doProofCount": "{count, plural, =1{1 proof step} other{{count} proof steps}}",
+  "@doProofCount": {
+    "description": "Number of proof steps on an action card.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
   },
   "doProofPlace": "Be there",
   "@doProofPlace": {
@@ -1985,9 +1994,9 @@
   "@actionLinkCodeCopied": {
     "description": "Confirms the link code was copied."
   },
-  "actionLinkCodePrivacy": "Each App gets a different code, so Apps can't compare notes about you. {appName} never sees your account.",
+  "actionLinkCodePrivacy": "When {appName} uses this code, it gets your Verily account ID.",
   "@actionLinkCodePrivacy": {
-    "description": "Explains the privacy of pairwise link codes.",
+    "description": "Explains that exchanging the link code gives the app the participant's Verily account ID.",
     "placeholders": {
       "appName": {
         "type": "String"
@@ -3179,11 +3188,11 @@
       }
     }
   },
-  "welcomeTitle": "Do it. Prove it. Get paid.",
+  "welcomeTitle": "Do\u00a0it. Prove\u00a0it. Get\u00a0paid.",
   "@welcomeTitle": {
     "description": "Display line on the front door."
   },
-  "welcomeBody": "Real actions in real places. Your phone captures the proof as it happens, Verily checks it, and the reward is already waiting.",
+  "welcomeBody": "Some actions pay. Rewards are locked before you start. Your phone captures proof live and Verily checks it.",
   "@welcomeBody": {
     "description": "The pitch under the display line on the front door."
   },
@@ -3195,7 +3204,7 @@
   "@welcomePromisePlaceTitle": {
     "description": "First part of an action: where it happens."
   },
-  "welcomePromisePlaceBody": "A pin on a map or a code at the venue. Being there is part of it.",
+  "welcomePromisePlaceBody": "Go to the pin on the map or scan a code at the venue.",
   "@welcomePromisePlaceBody": {
     "description": "Explains the place part of an action."
   },
@@ -3203,15 +3212,15 @@
   "@welcomePromiseProofTitle": {
     "description": "Second part of an action: the proof."
   },
-  "welcomePromiseProofBody": "Video, a photo, sound, or motion, recorded in the app. There's no upload button.",
+  "welcomePromiseProofBody": "Record video, photos, sound or motion in Verily. No uploads.",
   "@welcomePromiseProofBody": {
     "description": "Explains that proof is captured live, never uploaded."
   },
-  "welcomePromiseRewardTitle": "A reward, locked first",
+  "welcomePromiseRewardTitle": "An optional reward",
   "@welcomePromiseRewardTitle": {
     "description": "Third part of an action: the optional reward."
   },
-  "welcomePromiseRewardBody": "Rewards sit in escrow before anyone starts, so nobody works for a promise.",
+  "welcomePromiseRewardBody": "Creators lock in the reward before they post the action.",
   "@welcomePromiseRewardBody": {
     "description": "Explains that rewards are escrowed before work begins."
   },
@@ -3243,7 +3252,7 @@
   "@signInTitleManageApps": {
     "description": "Sign-in heading when someone opened their Verily Apps."
   },
-  "signInSubtitle": "Your proof stays private to you and the people who check it.",
+  "signInSubtitle": "Only you and your reviewers can see your proof.",
   "@signInSubtitle": {
     "description": "Reassurance under the sign-in heading."
   },
@@ -3317,7 +3326,7 @@
   "@signInSendCode": {
     "description": "Button that emails a sign-in code."
   },
-  "signInCodeSent": "We sent a code to {email}. It's good for a few minutes.",
+  "signInCodeSent": "Check {email}. Your code expires in a few minutes.",
   "@signInCodeSent": {
     "description": "Shown after a sign-in code was emailed.",
     "placeholders": {
@@ -3339,7 +3348,7 @@
   "@signInOtherEmail": {
     "description": "Button that goes back to the email step of signing in."
   },
-  "signInSecondFactorPrompt": "Enter the code from your authenticator app, or a recovery code.",
+  "signInSecondFactorPrompt": "Enter your authenticator app code or a recovery code.",
   "@signInSecondFactorPrompt": {
     "description": "Shown when an account with two-step verification signs in."
   },
@@ -3351,7 +3360,7 @@
   "@signInCodeInvalid": {
     "description": "Shown when the emailed or authenticator code is wrong."
   },
-  "signInRateLimited": "That's a lot of tries. Wait a minute, then try again.",
+  "signInRateLimited": "Too many tries. Wait a minute and try again.",
   "@signInRateLimited": {
     "description": "Shown when sign-in is rate limited."
   },
@@ -3416,7 +3425,7 @@
   "@meWalletUnlinkedTitle": {
     "description": "Heading when no payout wallet is linked."
   },
-  "meWalletUnlinkedBody": "Rewards are paid in USDC on Solana. Link your wallet once, and anything waiting for you is sent as soon as it's linked.",
+  "meWalletUnlinkedBody": "Link your wallet to receive any rewards waiting for you.",
   "@meWalletUnlinkedBody": {
     "description": "Explains why to link a payout wallet."
   },
@@ -3682,6 +3691,10 @@
   "@reviewKindPhoto": {
     "description": "Kind of proof."
   },
+  "reviewKindNote": "Written note",
+  "@reviewKindNote": {
+    "description": "Kind of proof submitted as a written note."
+  },
   "reviewKindAudio": "Audio proof",
   "@reviewKindAudio": {
     "description": "Kind of proof."
@@ -3747,17 +3760,21 @@
       }
     }
   },
-  "reviewMediaExpires": "Private link. It expires five minutes after loading.",
+  "reviewMediaExpires": "Private link. It expires soon.",
   "@reviewMediaExpires": {
-    "description": "Explains that evidence links are short-lived."
+    "description": "Explains that a private proof link expires soon. The exact duration varies."
   },
-  "reviewMediaReload": "Reload proof",
+  "reviewMediaReload": "Refresh queue",
   "@reviewMediaReload": {
-    "description": "Fetches fresh private links."
+    "description": "Button that refreshes the review queue without opening the proof."
   },
-  "reviewMediaUnavailable": "This proof can't play here. Reload to get a fresh link.",
+  "reviewMediaUnavailable": "This app can't show the proof. Only decide if you've reviewed it.",
   "@reviewMediaUnavailable": {
-    "description": "Shown when evidence media can't load."
+    "description": "Warns reviewers that the app cannot display photos or play video or audio. They should decide only after reviewing the proof elsewhere."
+  },
+  "reviewAlreadySeen": "I've reviewed this proof",
+  "@reviewAlreadySeen": {
+    "description": "Reveals the decision controls only after the reviewer confirms they have already reviewed proof the app cannot display or play."
   },
   "reviewMediaLoading": "Loading proof…",
   "@reviewMediaLoading": {
@@ -3816,9 +3833,30 @@
   "@reviewSaveFailed": {
     "description": "Shown when a review decision fails."
   },
+  "moderationCaseStatus": "{status, select, open{Open} under_review{Under review} appealed{Appealed} other{Status unavailable}}",
+  "@moderationCaseStatus": {
+    "description": "Status shown on a reported case in the moderation queue.",
+    "placeholders": {
+      "status": {
+        "type": "String"
+      }
+    }
+  },
+  "moderationClearCase": "Clear case",
+  "@moderationClearCase": {
+    "description": "Clears the case without removing the reported item."
+  },
+  "moderationMarkRemoved": "Mark as removed",
+  "@moderationMarkRemoved": {
+    "description": "Records a removal decision for the reported item."
+  },
   "appealsTitle": "Appeals on your actions",
   "@appealsTitle": {
     "description": "Title of the creator's appeals list."
+  },
+  "appealsYoursHeading": "Your appeals",
+  "@appealsYoursHeading": {
+    "description": "Heading for appeals filed by the signed-in participant."
   },
   "appealsLoading": "Loading appeals…",
   "@appealsLoading": {
@@ -4304,9 +4342,9 @@
       }
     }
   },
-  "verifyRequestSharesResult": "Whether it passed, and when it was captured.",
+  "verifyRequestSharesResult": "Whether your proof passed and when the result was issued.",
   "@verifyRequestSharesResult": {
-    "description": "Always shared with the App."
+    "description": "The app receives the outcome and its timestamp, which may differ from the capture time."
   },
   "verifyRequestSharesPlace": "Whether you were inside their place. Never where you were.",
   "@verifyRequestSharesPlace": {
@@ -4332,9 +4370,9 @@
       }
     }
   },
-  "verifyRequestSharesSubject": "A private ID made only for {app}. Never your name, email, or account.",
+  "verifyRequestSharesSubject": "If your proof passes, the result includes the ID {app} supplied for you. If the app supplied no ID, the result includes your Verily account ID.",
   "@verifyRequestSharesSubject": {
-    "description": "The pairwise subject the App receives, in plain words.",
+    "description": "Before acceptance, explain that a verified result uses the ID supplied by the requesting app or, if absent, the participant's Verily account ID.",
     "placeholders": {
       "app": {
         "type": "String",
@@ -4672,6 +4710,22 @@
   "@appLinkHeaderTitle": {
     "description": "Header of the page another app opens to link with Verily."
   },
+  "appLinkInstructions": "Enter the app ID and return address from the other app. Then choose whether to link.",
+  "@appLinkInstructions": {
+    "description": "Where to get both details when the link request is incomplete."
+  },
+  "appLinkSlugLabel": "App ID",
+  "@appLinkSlugLabel": {
+    "description": "The app's registered slug, not its display name."
+  },
+  "appLinkSlugHint": "sunrise-run-club",
+  "@appLinkSlugHint": {
+    "description": "Example of a lowercase app slug with hyphens."
+  },
+  "appLinkDestination": "Check the return address",
+  "@appLinkDestination": {
+    "description": "Heading for the full address to review before approving a link."
+  },
   "appLinkAsks": "{app} wants to link with your Verily account",
   "@appLinkAsks": {
     "description": "The headline of a link request.",
@@ -4702,9 +4756,9 @@
       }
     }
   },
-  "appLinkSharesSubject": "A private ID made only for {app}. Never your name, email, or account.",
+  "appLinkSharesSubject": "When {app} uses your code, it gets your Verily account ID, an ID for this link, and the user ID it supplied.",
   "@appLinkSharesSubject": {
-    "description": "What the App receives when linked.",
+    "description": "Before approval, list the IDs returned when the app exchanges a link code, including the participant's Verily account ID.",
     "placeholders": {
       "app": {
         "type": "String",
@@ -4712,9 +4766,9 @@
       }
     }
   },
-  "appLinkSharesNothingElse": "Nothing else. It can't see your proof, payouts, or other apps.",
+  "appLinkSharesNothingElse": "Linking doesn't share your proof, payouts, or other linked apps.",
   "@appLinkSharesNothingElse": {
-    "description": "What the App does not receive."
+    "description": "What the link exchange itself does not share with the app."
   },
   "appLinkApprove": "Link {app}",
   "@appLinkApprove": {
@@ -5490,7 +5544,7 @@
   "@appsSecretTitle": {
     "description": "Title of the dialog that shows a new webhook signing secret once."
   },
-  "appsSecretBody": "{appName}'s server uses this secret to check that each webhook call really came from Verily. Keep it on that server only.",
+  "appsSecretBody": "Keep this secret only on {appName}'s server. Use it to check that each webhook call came from Verily.",
   "@appsSecretBody": {
     "description": "Explains what a webhook signing secret is for.",
     "placeholders": {
@@ -5499,7 +5553,7 @@
       }
     }
   },
-  "appsSecretWarning": "Verily shows this secret only once. If you lose it, rotate to get a new one.",
+  "appsSecretWarning": "You'll see this secret only once. If you lose it, rotate it.",
   "@appsSecretWarning": {
     "description": "Warning that a signing secret is shown once."
   },
@@ -5529,7 +5583,7 @@
   "@appsWebhookHeading": {
     "description": "Heading of the App's webhook settings."
   },
-  "appsWebhookBody": "Verily sends signed events here (verified and rejected attempts, payouts, finished verification requests) and asks it to confirm proof on actions set to \"Verily asks it\".",
+  "appsWebhookBody": "Signed updates cover verified and rejected attempts, payouts and completed verification requests. With “Verily asks it”, we ask your app to confirm proof here.",
   "@appsWebhookBody": {
     "description": "Explains what the webhook address receives."
   },
@@ -5537,21 +5591,21 @@
   "@appsWebhookLabel": {
     "description": "Label of the webhook URL field."
   },
-  "appsWebhookHint": "https://example.com/verily/webhook",
+  "appsWebhookHint": "https://example.org/hook",
   "@appsWebhookHint": {
     "description": "Example webhook URL shown in the empty field."
   },
-  "appsWebhookSave": "Save address",
+  "appsWebhookSave": "Save changes",
   "@appsWebhookSave": {
-    "description": "Saves the webhook URL."
+    "description": "Saves changes to the app name and webhook URL."
   },
   "appsWebhookRemove": "Remove address",
   "@appsWebhookRemove": {
     "description": "Clears the webhook URL."
   },
-  "appsWebhookSaved": "Webhook address saved",
+  "appsWebhookSaved": "Changes saved",
   "@appsWebhookSaved": {
-    "description": "Confirms the webhook URL was saved."
+    "description": "Confirms that changes to the app name and webhook URL were saved."
   },
   "appsWebhookRemoved": "Webhook address removed",
   "@appsWebhookRemoved": {
@@ -5565,7 +5619,7 @@
   "@appsWebhooksUnavailable": {
     "description": "The server has no webhook signing configured."
   },
-  "appsWebhookNotSending": "Verily sends events once this App has both a webhook address and a signing secret.",
+  "appsWebhookNotSending": "To receive events, your app needs a webhook address and a signing secret.",
   "@appsWebhookNotSending": {
     "description": "Shown while an App lacks a webhook URL or a signing secret."
   },
@@ -5602,7 +5656,7 @@
   "@appsRedirectHeading": {
     "description": "Heading of the App's redirect URI settings."
   },
-  "appsRedirectBody": "Where Verily sends people back after they link their account or finish a verification for this App. Matching is exact, so add each address exactly as your app sends it.",
+  "appsRedirectBody": "Verily sends people back here after account linking or verification. Each address must match exactly what your app sends.",
   "@appsRedirectBody": {
     "description": "Explains redirect URIs."
   },
@@ -5694,7 +5748,7 @@
   "@appsDeliveriesHeading": {
     "description": "Heading of the log of calls to the App's webhook."
   },
-  "appsDeliveriesBody": "Every call Verily made to your webhook, newest first, with how your server answered.",
+  "appsDeliveriesBody": "Calls and your server's responses, newest first.",
   "@appsDeliveriesBody": {
     "description": "Explains the webhook call log."
   },
@@ -5706,7 +5760,7 @@
   "@appsDeliveriesFailed": {
     "description": "The webhook call log could not be loaded."
   },
-  "appsDeliveriesEmpty": "No calls yet. They appear here once this App has a webhook address and a signing secret.",
+  "appsDeliveriesEmpty": "No calls yet. Check that your app has a webhook address and a signing secret.",
   "@appsDeliveriesEmpty": {
     "description": "The App's webhook has never been called."
   },

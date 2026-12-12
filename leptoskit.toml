@@ -21,6 +21,21 @@ dir = "verily_app/l10n"
 output = "verily_app/src/l10n.rs"
 template = "en"
 
+[theme.fonts.display]
+family = "SkribblePlayful"
+faces = [{ file = "fonts/SkribblePlayful-ExtraBold.ttf", weight = 800 }]
+
+[theme.fonts.body]
+family = "SkribbleLinearPlayful"
+faces = [
+  { file = "fonts/SkribbleLinearPlayful-Medium.ttf", weight = 500 },
+  { file = "fonts/SkribbleLinearPlayful-Bold.ttf", weight = 700 },
+]
+
+[theme.fonts.mono]
+family = "SkribbleMonoPlayful"
+faces = [{ file = "fonts/SkribbleMonoPlayful-SemiBold.ttf", weight = 600 }]
+
 [build]
 backend = true
 # The crate the browser's Wasm module and the native guest are built from.

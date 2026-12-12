@@ -1,10 +1,16 @@
 //! Route, token, capture, and publish invariants the screens rely on.
 
+use leptoskit::native::Frame;
+use leptoskit::native::Role;
 use leptoskit::prelude::Tailwind;
 use leptoskit::rpc::Kind;
 use leptoskit::rpc::Operation;
 use leptoskit::view;
+use leptoskit_router::NotFound;
 use leptoskit_router::Routable;
+use leptoskit_testing::Finder;
+use leptoskit_testing::WidgetTester;
+use verily_app::Route;
 use verily_app::model::ActionFilter;
 use verily_app::model::EvidenceSource;
 use verily_app::model::ProofKind;
@@ -84,83 +90,127 @@ fn the_wallet_challenge_is_the_text_to_sign() {
 	assert!(!object.contains_key("secret"));
 }
 
-#[test]
-fn routes_round_trip() {
-	let routes = [
-		verily_app::Route::Index,
-		verily_app::Route::SignIn,
-		verily_app::Route::Do,
-		verily_app::Route::Action(verily_app::Action {
+fn routes() -> [Route; 17] {
+	[
+		Route::Index,
+		Route::SignIn,
+		Route::Do,
+		Route::Action(verily_app::Action {
 			action: "plant-a-tree".into(),
 		}),
-		verily_app::Route::Capture(verily_app::Capture {
+		Route::Capture(verily_app::Capture {
 			attempt: "attempt-1".into(),
 			requirement: "photo".into(),
 		}),
-		verily_app::Route::Create,
-		verily_app::Route::NewAction,
-		verily_app::Route::EditAction(verily_app::EditAction {
+		Route::Create,
+		Route::NewAction,
+		Route::EditAction(verily_app::EditAction {
 			action: "plant-a-tree".into(),
 		}),
-		verily_app::Route::Me,
-		verily_app::Route::Reviews,
-		verily_app::Route::Appeals,
-		verily_app::Route::Apps,
-		verily_app::Route::AppDetail(verily_app::AppDetail {
+		Route::Me,
+		Route::Reviews,
+		Route::Appeals,
+		Route::Apps,
+		Route::AppDetail(verily_app::AppDetail {
 			app: "run-club".into(),
 		}),
-		verily_app::Route::VerifyRequest(verily_app::VerifyRequest {
+		Route::VerifyRequest(verily_app::VerifyRequest {
 			request: "req-1".into(),
 		}),
-		verily_app::Route::Link,
-		verily_app::Route::Settings,
-	];
-	for route in routes {
-		let parsed = verily_app::Route::parse(route.href().as_str()).expect("href parses");
+		Route::Link,
+		Route::Settings,
+		Route::NotFound(NotFound {
+			path: vec!["missing-page".into()],
+		}),
+	]
+}
+
+#[test]
+fn routes_round_trip() {
+	for route in routes() {
+		let parsed = Route::parse(route.href().as_str()).expect("href parses");
 		assert_eq!(parsed, route);
 	}
 }
 
+fn assert_visible_target(
+	tester: &WidgetTester,
+	role: Role,
+	name: &str,
+	width: f32,
+	height: f32,
+) -> Frame {
+	let frame = tester.find(&Finder::aria_role(role, name)).unwrap().frame;
+	assert!(
+		frame.width >= 44.0
+			&& frame.height >= 44.0
+			&& frame.x >= 0.0
+			&& frame.x + frame.width <= width
+			&& frame.y >= 0.0
+			&& frame.y + frame.height <= height,
+		"{name} needs a visible 44px target at {width}x{height}: {frame:?}"
+	);
+	frame
+}
+
 #[test]
-fn every_screen_builds() {
+fn every_screen_lays_out_at_phone_and_desktop_sizes() {
 	let _ = any_spawner::Executor::init_futures_executor();
-	let owner = leptoskit::leptos::prelude::Owner::new();
-	owner.with(|| {
-		let routes = [
-			verily_app::Route::Index,
-			verily_app::Route::SignIn,
-			verily_app::Route::Do,
-			verily_app::Route::Action(verily_app::Action {
-				action: "plant-a-tree".into(),
-			}),
-			verily_app::Route::Capture(verily_app::Capture {
-				attempt: "attempt".into(),
-				requirement: "photo".into(),
-			}),
-			verily_app::Route::Create,
-			verily_app::Route::NewAction,
-			verily_app::Route::EditAction(verily_app::EditAction {
-				action: "plant-a-tree".into(),
-			}),
-			verily_app::Route::Me,
-			verily_app::Route::Reviews,
-			verily_app::Route::Appeals,
-			verily_app::Route::Apps,
-			verily_app::Route::AppDetail(verily_app::AppDetail {
-				app: "run-club".into(),
-			}),
-			verily_app::Route::VerifyRequest(verily_app::VerifyRequest {
-				request: "req-1".into(),
-			}),
-			verily_app::Route::Link,
-			verily_app::Route::Settings,
-		];
-		for route in routes {
-			let navigation = verily_app::Navigation::new(route);
+	for route in routes() {
+		let owner = leptoskit::leptos::prelude::Owner::new();
+		owner.with(|| {
+			let navigation = verily_app::Navigation::new(route.clone());
 			let screen = verily_app::route(&verily_app::Shared::new(), &navigation);
-			assert!(!screen.children.is_empty());
-		}
-	});
+			assert!(!screen.children.is_empty(), "{route:?} has no content");
+			let mut tester = WidgetTester::new(move || screen.clone(), 320.0, 640.0).unwrap();
+			for (width, height, desktop) in [(320.0, 640.0, false), (1280.0, 850.0, true)] {
+				tester.resize(width, height).unwrap();
+				let surface = tester.surface();
+				let frame = surface.frame(surface.root().unwrap()).unwrap();
+				assert!(
+					frame.width > 0.0 && frame.height > 0.0,
+					"{route:?} at {width}x{height}: {frame:?}"
+				);
+
+				match route {
+					Route::NotFound(_) => {
+						let button = assert_visible_target(
+							&tester,
+							Role::Button,
+							"Find actions",
+							width,
+							height,
+						);
+						if desktop {
+							let heading = tester
+								.find(&Finder::aria_role(Role::Heading, "This action isn't here"))
+								.unwrap()
+								.frame;
+							assert!(
+								button.width <= width / 2.0
+									&& (button.x - heading.x).abs() <= 1.0
+									&& button.y >= heading.y + heading.height,
+								"recovery target should fit below its heading in the desktop column: \
+								 button {button:?}, heading {heading:?}"
+							);
+						}
+					}
+					Route::Index => {
+						assert_visible_target(&tester, Role::Button, "Get started", width, height);
+					}
+					Route::SignIn => {
+						assert_visible_target(&tester, Role::TextBox, "Email", width, height);
+					}
+					Route::Do => {
+						for label in ["Do", "Create", "Me"] {
+							assert_visible_target(&tester, Role::Button, label, width, height);
+						}
+					}
+					_ => {}
+				}
+			}
+		});
+	}
 }
 
 #[test]
@@ -168,7 +218,7 @@ fn nothing_shows_before_the_session_answers() {
 	let _ = any_spawner::Executor::init_futures_executor();
 	let owner = leptoskit::leptos::prelude::Owner::new();
 	owner.with(|| {
-		let navigation = verily_app::Navigation::new(verily_app::Route::Me);
+		let navigation = verily_app::Navigation::new(Route::Me);
 		let gated = view! { <verily_app::App navigation=navigation.clone() /> };
 		let open = verily_app::route(&verily_app::Shared::new(), &navigation);
 		assert!(!gated.children.is_empty());

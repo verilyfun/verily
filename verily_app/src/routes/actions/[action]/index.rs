@@ -51,78 +51,90 @@ pub fn Page(route: &Action, navigation: &Navigation) -> Element {
 	);
 	view! {
 		<chrome::Page>
-			{Show(
-				move || detail.is_loading(),
-				move || view! { <chrome::Loading text=l10n.action_loading() /> },
-			)}
-			{Show(
-				move || detail.is_error(),
-				move || {
-					view! {
-						<chrome::Failed
-							title=l10n.action_load_failed_title()
-							retry=l10n.dialog_retry()
-							on_retry=move || {
-								detail.refetch();
-							}
-						/>
-					}
-				},
-			)}
-			{Show(
-				move || detail.data().is_none() && !detail.is_loading() && !detail.is_error(),
-				move || view! { <chrome::Heading text=l10n.action_not_found_title() /> },
-			)}
-			{For(
-				move || detail.data().into_iter().collect::<Vec<_>>(),
-				|item: &ActionDetail| item.id.clone(),
-				move |item| {
-					let l10n = use_l10n();
-					let id = item.id.clone();
-					let seed = chrome::seed_for(&item.id);
-					let proofs = item
-						.proofs
-						.iter()
-						.enumerate()
-						.map(|(index, proof)| {
-							view! {
-								<Proof proof=proof.clone() seed=seed + 20 + index as i64 * 2 />
-							}
-						})
-						.collect::<Vec<_>>();
-					view! {
-						<View class="flex flex-col gap-6">
-							<chrome::Heading text=item.title.clone() body=item.summary.clone() />
-							<chrome::Muted text=l10n.do_creator_by(&item.creator) />
-							<Place
-								name=item.place_name.clone()
-								radius_meters=item.radius_meters
-								seed=seed
-							/>
-							<chrome::Card seed=seed + 11>
-								<chrome::Title text=l10n.action_proof_heading() />
-								<chrome::Muted text=l10n.action_proof_intro() />
-								{proofs}
-							</chrome::Card>
-							<Reward
-								label=item.reward_label.clone()
-								funded=item.funded
-								seed=seed + 13
-							/>
-							<chrome::Primary
-								label=l10n.action_start()
-								disabled=begin.is_pending()
-								on_press=move || {
-									begin.mutate(BeginAttempt {
-										action_id: id.clone(),
-									});
+			<View class="shrink-0">
+				{Show(
+					move || detail.is_loading(),
+					move || view! { <chrome::Loading text=l10n.action_loading() /> },
+				)}
+				{Show(
+					move || detail.is_error(),
+					move || {
+						view! {
+							<chrome::Failed
+								title=l10n.action_load_failed_title()
+								retry=l10n.dialog_retry()
+								on_retry=move || {
+									detail.refetch();
 								}
-								seed=seed + 17
 							/>
-						</View>
-					}
-				},
-			)}
+						}
+					},
+				)}
+				{Show(
+					move || detail.data().is_none() && !detail.is_loading() && !detail.is_error(),
+					move || view! { <chrome::Heading text=l10n.action_not_found_title() /> },
+				)}
+				{For(
+					move || detail.data().into_iter().collect::<Vec<_>>(),
+					|item: &ActionDetail| item.id.clone(),
+					move |item| {
+						let l10n = use_l10n();
+						let id = item.id.clone();
+						let seed = chrome::seed_for(&item.id);
+						let place = (!item.place_name.is_empty() || item.radius_meters > 0).then(|| {
+							view! {
+								<View class="grow shrink basis-72 min-w-0">
+									<Place
+										name=item.place_name.clone()
+										radius_meters=item.radius_meters
+										seed=seed
+									/>
+								</View>
+							}
+						});
+						let live = item.proofs.iter().all(|proof| proof.live);
+						let proofs = item
+							.proofs
+							.iter()
+							.enumerate()
+							.map(|(index, proof)| {
+								view! {
+									<Proof proof=proof.clone() seed=seed + 20 + index as i64 * 2 />
+								}
+							})
+							.collect::<Vec<_>>();
+						view! {
+							<View class=theme::STACK>
+								<chrome::Heading text=item.title.clone() body=l10n.do_creator_by(&item.creator) />
+								<chrome::Body text=item.summary.clone() />
+								<View class="flex flex-row flex-wrap items-start gap-3">
+									{place}
+									<View class="grow shrink basis-80 min-w-0">
+										<chrome::Card seed=seed + 11>
+											<chrome::Title text=l10n.action_proof_heading() />
+											{proofs}
+											{live.then(|| view! { <chrome::Muted text=l10n.action_proof_intro() /> })}
+										</chrome::Card>
+									</View>
+								</View>
+								{item.rewarded.then(|| view! {
+									<Reward label=item.reward_label.clone() funded=item.funded seed=seed + 13 />
+								})}
+								<chrome::Primary
+									label=l10n.action_start()
+									disabled=begin.is_pending()
+									on_press=move || {
+										begin.mutate(BeginAttempt {
+											action_id: id.clone(),
+										});
+									}
+									seed=seed + 17
+								/>
+							</View>
+						}
+					},
+				)}
+			</View>
 		</chrome::Page>
 	}
 }
@@ -132,25 +144,32 @@ pub fn Page(route: &Action, navigation: &Navigation) -> Element {
 #[component]
 fn Place(name: String, radius_meters: i64, seed: i64) -> Element {
 	let l10n = use_l10n();
-	let radius = if radius_meters > 0 {
-		l10n.action_place_radius(radius_meters)
-	} else {
-		l10n.editor_place_tap_hint().to_owned()
-	};
-	let label = l10n.action_place_map_label(&name);
-	let map = view! {
-		<View class="items-center" aria_label=label>
-			{sketches::place_map(seed)}
-		</View>
-	};
+	let radius = (radius_meters > 0).then(|| l10n.action_place_radius(radius_meters));
+	// Both drawings are decorative inside a single labelled map.
+	let map = radius.as_ref().map(|_| {
+		view! {
+			<View
+				class="shrink-0"
+				role=leptoskit::native::Role::Img
+				aria_label=l10n.action_place_map_label(&name)
+			>
+				{sketches::compact_place_map(seed).class("sm:hidden")}
+				{sketches::place_map(seed).class("max-sm:hidden")}
+			</View>
+		}
+	});
 	view! {
 		<chrome::RoleCard role=Role::Place seed=seed + 1>
-			{map}
-			<View class="flex flex-row items-center gap-2">
-				{sketches::pin(24.0, seed + 3)}
-				<Text class=format!("{} {}", theme::TITLE, theme::ink())>{name}</Text>
+			<View class="flex flex-row-reverse sm:flex-col items-center gap-3">
+				<View class="flex-row items-center gap-2 max-sm:flex-1 sm:w-full min-w-0">
+					{radius.is_none().then(|| sketches::pin(24.0, seed + 3))}
+					<View class="flex-1 min-w-0 gap-1">
+						<chrome::Title text=name />
+						{radius.map(|text| view! { <chrome::Body text=text /> })}
+					</View>
+				</View>
+				{map}
 			</View>
-			<chrome::Body text=radius />
 		</chrome::RoleCard>
 	}
 }
@@ -163,30 +182,38 @@ fn Proof(proof: ProofNeed, seed: i64) -> Element {
 		ProofKind::Photo => l10n.do_proof_photo(),
 		ProofKind::Video => l10n.do_proof_video(),
 		ProofKind::Audio => l10n.do_proof_audio(),
-		ProofKind::Note => l10n.editor_proof_instructions_label(),
+		ProofKind::Note => l10n.review_kind_note(),
 		ProofKind::Presence => l10n.do_proof_place(),
-		ProofKind::Movement => l10n.do_proof_movement(),
+		ProofKind::Movement => l10n.do_proof_motion(),
 		ProofKind::VenueCode => l10n.do_proof_venue_code(),
 		ProofKind::App => l10n.do_proof_app(),
 	};
 	view! { <chrome::ProofRow text=proof.title outcome=Outcome::Open detail=kind seed=seed /> }
 }
 
-/// The reward, shown before the work: the jar is full first.
+/// Only show an amount in escrow when the action has a funded reward.
 #[component]
 fn Reward(label: String, funded: bool, seed: i64) -> Element {
 	let l10n = use_l10n();
-	let status = if funded {
-		l10n.hub_reward_funded()
-	} else {
-		l10n.hub_reward_needs_funding()
-	};
+	if !funded || label.is_empty() {
+		return view! {
+			<chrome::Card seed=seed>
+				<chrome::Label text=l10n.editor_reward_heading() />
+				<chrome::Body text=l10n.hub_reward_needs_funding() />
+			</chrome::Card>
+		};
+	}
 	view! {
 		<chrome::RoleCard role=Role::Reward seed=seed>
-			<View class="flex flex-row items-center gap-4">{sketches::escrow_jar(seed + 1)}</View>
-			<chrome::Title text=l10n.editor_reward_heading() />
-			<chrome::Body text=l10n.reward_in_escrow(&label) />
-			<chrome::Muted text=status />
+			<View class="flex flex-row items-center gap-3">
+				{sketches::coin(40.0, seed + 1)}
+				<View class="flex-1 min-w-0 gap-1">
+					<chrome::Label text=l10n.editor_reward_heading() />
+					<Text class=format!("text-lg font-[var(--mono)] font-semibold max-w-full {}", theme::ink())>
+						{l10n.reward_in_escrow(&label)}
+					</Text>
+				</View>
+			</View>
 		</chrome::RoleCard>
 	}
 }

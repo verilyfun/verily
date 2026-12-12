@@ -13,9 +13,8 @@ use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::rpc::client::use_rpc_query;
 use leptoskit::view;
-use leptoskit_skribble::FillStyle;
-use leptoskit_skribble::WiredBadge;
 use verily_ink::sketches;
+use verily_ink::tone_class;
 
 use crate::chrome;
 use crate::l10n::use_l10n;
@@ -24,6 +23,7 @@ use crate::model::ActionFilter;
 use crate::ops::ListAvailableActions;
 use crate::routes::Action;
 use crate::routes::Navigation;
+use crate::routes::NewAction;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
@@ -41,87 +41,106 @@ pub fn Page(navigation: &Navigation) -> Element {
 		latitude: latitude.get(),
 		longitude: longitude.get(),
 	});
+	let post = navigation.clone();
 	let navigation = navigation.clone();
 	view! {
 		<chrome::Page>
 			<chrome::Heading text=l10n.do_title() body=l10n.do_subtitle() />
 			<Filters filter=filter />
-			{Show(
-				move || filter.get() == ActionFilter::Nearby,
-				move || {
-					view! {
-						<View class=theme::ROW>
-							<chrome::Quiet
-								label=l10n.editor_use_my_location()
-								seed=121
-								on_press=move || {
-									#[cfg(all(feature = "native", target_arch = "wasm32"))]
-									{
-										leptoskit::guest::spawn(async move {
-											match crate::host::current_location().await {
-												Some((lat, lon)) => {
-													latitude.set(Some(lat));
-													longitude.set(Some(lon));
-													location_notice.set(String::new());
+			<View class="shrink-0">
+				{Show(
+					move || filter.get() == ActionFilter::Nearby,
+					move || {
+						view! {
+							<View class="gap-3 pb-3">
+								<chrome::Body text=l10n.do_nearby_explain_body() />
+								<chrome::Quiet
+									label=l10n.do_nearby_use_location()
+									seed=121
+									on_press=move || {
+										#[cfg(all(feature = "native", target_arch = "wasm32"))]
+										{
+											leptoskit::guest::spawn(async move {
+												match crate::host::current_location().await {
+													Some((lat, lon)) => {
+														latitude.set(Some(lat));
+														longitude.set(Some(lon));
+														location_notice.set(String::new());
+													}
+													None => {
+														location_notice
+															.set(l10n.action_location_timed_out().to_owned());
+													}
 												}
-												None => {
-													location_notice
-														.set(l10n.action_location_timed_out().to_owned());
-												}
-											}
-										});
+											});
+										}
+										#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+										{
+											let _ = (latitude, longitude);
+											location_notice.set(l10n.editor_location_off().to_owned());
+										}
 									}
-									#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
-									{
-										let _ = (latitude, longitude);
-										location_notice.set(l10n.editor_location_off().to_owned());
-									}
+								/>
+							</View>
+						}
+					},
+				)}
+				{Show(
+					move || filter.get() == ActionFilter::Nearby && !location_notice.get().is_empty(),
+					move || view! { <View class="pb-3"><chrome::Muted text=location_notice.get() /></View> },
+				)}
+				{Show(
+					move || actions.is_loading(),
+					move || view! { <chrome::Loading text=l10n.do_loading() /> },
+				)}
+				{Show(
+					move || actions.is_error(),
+					move || {
+						view! {
+							<chrome::Failed
+								title=l10n.do_load_failed_title()
+								retry=l10n.dialog_retry()
+								on_retry=move || {
+									actions.refetch();
 								}
 							/>
-						</View>
-					}
-				},
-			)}
-			{Show(
-				move || !location_notice.get().is_empty(),
-				move || view! { <chrome::Muted text=location_notice.get() /> },
-			)}
-			{Show(
-				move || actions.is_loading(),
-				move || view! { <chrome::Loading text=l10n.do_loading() /> },
-			)}
-			{Show(
-				move || actions.is_error(),
-				move || {
-					view! {
-						<chrome::Failed
-							title=l10n.do_load_failed_title()
-							retry=l10n.dialog_retry()
-							on_retry=move || {
-								actions.refetch();
+						}
+					},
+				)}
+				{Show(
+					move || actions.data().is_some_and(|rows| rows.is_empty()),
+					move || {
+						let (title, body) = match filter.get() {
+							ActionFilter::All => {
+								let post = post.clone();
+								return view! {
+									<View class="gap-3">
+										<chrome::Empty title=l10n.do_empty_title() body=l10n.do_empty_body() />
+										<chrome::Primary
+											label=l10n.do_post_action()
+											on_press=move || post.navigate(NewAction)
+											seed=122
+										/>
+									</View>
+								};
 							}
-						/>
-					}
-				},
-			)}
-			{Show(
-				move || actions.data().is_some_and(|rows| rows.is_empty()),
-				move || {
-					view! {
-						<chrome::Empty
-							title=l10n.do_empty_title()
-							body=l10n.do_empty_body()
-							picture=sketches::arrow_up(96.0, 84.0, 31)
-						/>
-					}
-				},
-			)}
-			<View class=theme::STACK>
+							ActionFilter::Nearby => (l10n.do_nearby_empty_title(), l10n.do_nearby_empty_body()),
+							_ => (l10n.do_filter_empty_title(), l10n.do_filter_empty_body()),
+						};
+						view! {
+							<chrome::Empty
+								title=title
+								body=body
+								picture=sketches::arrow_up(96.0, 84.0, 31)
+							/>
+						}
+					},
+				)}
 				{For(
 					move || actions.data().unwrap_or_default(),
 					|card: &ActionCard| card.id.clone(),
 					move |card| view! { <CatalogueCard navigation=navigation.clone() card=card /> },
-				)}
+				).class("grid grid-cols-1 md:grid-cols-2 items-start gap-3 shrink-0")}
 			</View>
 		</chrome::Page>
 	}
@@ -139,58 +158,72 @@ fn Filters(filter: RwSignal<ActionFilter>) -> Element {
 		(ActionFilter::Apps, l10n.do_filter_apps()),
 	]
 	.into_iter()
-	.enumerate()
-	.map(|(index, (value, label))| {
-		view! { <FilterChip filter=filter value=value label=label seed=101 + index as i64 /> }
-	})
+	.map(|(value, label)| view! { <FilterChip filter=filter value=value label=label /> })
 	.collect::<Vec<_>>();
-	view! { <View class=theme::ROW>{chips}</View> }
+	view! { <View class="flex flex-row flex-wrap gap-1 sm:gap-2">{chips}</View> }
 }
 
-/// A filter as a hand-drawn capsule: ink-filled when chosen.
+/// A soft pill that switches to ink when selected.
 #[component]
 fn FilterChip(
 	filter: RwSignal<ActionFilter>,
 	value: ActionFilter,
 	label: impl Into<String>,
-	seed: i64,
 ) -> Element {
 	let selected = filter.get() == value;
 	let label = label.into();
-	let (fill_style, text) = if selected {
+	let (background, text) = if selected {
 		(
-			FillStyle::Solid,
-			verily_ink::tone_class("text", verily_ink::PAPER),
+			tone_class("bg", verily_ink::INK_TONE),
+			tone_class("text", verily_ink::PAPER),
 		)
 	} else {
-		(FillStyle::None, theme::ink())
+		(theme::SOFT.to_owned(), theme::ink())
 	};
 	view! {
 		<Pressable
 			accessibility_label=label.clone()
-			class="min-h-11 justify-center"
+			aria_pressed=selected
+			class=format!(
+				"min-h-11 min-w-11 max-w-full items-center justify-center rounded-2xl px-3 py-2 sm:px-4 {} {}",
+				background, theme::PRESS
+			)
 			on:press=move || filter.set(value.clone())
 		>
-			<WiredBadge seed=seed theme=theme::PEN fill_style=fill_style class=text>
-				<Text class=theme::LABEL>{label}</Text>
-			</WiredBadge>
+			<Text class=format!("{} {} text-center", theme::LABEL, text)>{label}</Text>
 		</Pressable>
 	}
 }
 
-/// One action: its name, where, and what it pays. The whole card opens it.
+/// One action: its name, where, how many proofs, and what it pays.
 #[component]
 fn CatalogueCard(navigation: Navigation, card: ActionCard) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&card.id);
 	let radius = (card.radius_meters > 0).then(|| l10n.action_place_radius(card.radius_meters));
 	let creator = l10n.do_creator_by(&card.creator);
+	let place = (!card.place_name.is_empty() || radius.is_some()).then(|| {
+		view! {
+			<View class="flex flex-row items-center gap-2">
+				{sketches::pin(24.0, seed + 3)}
+				<View class="flex-1 min-w-0 gap-1">
+					<Text class=format!("{} {}", theme::LABEL, theme::role_text(Role::Place))>
+						{card.place_name.clone()}
+					</Text>
+					{radius.map(|radius| view! { <chrome::Muted text=radius /> })}
+				</View>
+			</View>
+		}
+	});
 	let reward = (!card.reward_label.is_empty()).then(|| {
 		let label = l10n.reward_in_escrow(&card.reward_label);
 		view! {
-			<View class="flex flex-row items-center gap-2">
-				{sketches::coin(28.0, seed + 5)}
-				<chrome::Chip role=Role::Reward text=label seed=seed + 7 />
+			<View class=format!(
+				"self-start flex-row items-center min-h-11 max-w-full gap-2 rounded-2xl px-3 py-2 {}",
+				tone_class("bg", Role::Reward.wash())
+			)>
+				{sketches::coin(24.0, seed + 5)}
+				<Text class=format!("shrink min-w-0 {} {}", theme::LABEL, theme::ink())>{label}</Text>
 			</View>
 		}
 	});
@@ -199,21 +232,18 @@ fn CatalogueCard(navigation: Navigation, card: ActionCard) -> Element {
 	view! {
 		<Pressable
 			accessibility_label=title.clone()
-			class="w-full"
+			class=format!("w-full min-w-0 {}", theme::PRESS)
 			on:press=move || {
 				navigation.navigate(Action { action: id.clone() });
 			}
 		>
 			<chrome::Card seed=seed>
-				<chrome::Title text=title />
-				<chrome::Muted text=creator />
-				<View class="flex flex-row items-center gap-2">
-					{sketches::pin(24.0, seed + 3)}
-					<Text class=format!("{} {}", theme::LABEL, theme::role_text(Role::Place))>
-						{card.place_name.clone()}
-					</Text>
+				<View class="gap-1">
+					<chrome::Title text=title />
+					<chrome::Muted text=creator />
 				</View>
-				{radius.map(|radius| view! { <chrome::Muted text=radius /> })}
+				{place}
+				<chrome::Label text=l10n.do_proof_count(card.proof_count) />
 				{reward}
 			</chrome::Card>
 		</Pressable>
