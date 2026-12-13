@@ -43,8 +43,9 @@ async fn postgres_preserves_sessions_and_grants() {
 	assert_eq!(parsed.path(), "/verily_auth_test");
 	assert!(parsed.query().is_none());
 	let db = Db::connect(&url).await.unwrap();
-	assert!(
-		db.applied_migrations().await.unwrap().is_empty(),
+	assert_eq!(
+		db.applied_migrations().await.unwrap(),
+		Vec::<String>::new(),
 		"use a fresh test database"
 	);
 	check_upgrade(&db, POSTGRES_MIGRATIONS).await;
@@ -98,7 +99,10 @@ async fn check_upgrade(db: &Db, migrations: &[Migration]) {
 
 	let through_upgrade = &migrations[..=upgrade];
 	assert_eq!(db.migrate(through_upgrade).await.unwrap(), [UPGRADE]);
-	assert!(db.migrate(through_upgrade).await.unwrap().is_empty());
+	assert_eq!(
+		db.migrate(through_upgrade).await.unwrap(),
+		Vec::<String>::new()
+	);
 	let service = Auth::builder(db, Keys::single("test", [7; 32]))
 		.mailer(Mailbox::new())
 		.build()
