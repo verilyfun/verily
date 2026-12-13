@@ -23,7 +23,6 @@ use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::Router;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::to_bytes;
-use leptoskit_axum::axum::extract::DefaultBodyLimit;
 use leptoskit_axum::axum::extract::Path;
 use leptoskit_axum::axum::extract::Query;
 use leptoskit_axum::axum::extract::State;
@@ -445,10 +444,7 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 	Router::new()
 		.route("/api/v1/health", get(healthz))
 		.route("/.well-known/jwks.json", get(jwks))
-		.route(
-			"/api/v1/confirmations",
-			post(post_confirmation).layer(DefaultBodyLimit::max(16 * 1024)),
-		)
+		.route("/api/v1/confirmations", post(post_confirmation))
 		.route("/api/v1/actions", post(post_partner_action))
 		.route(
 			"/api/v1/actions/{action_id}/publish",
@@ -527,22 +523,38 @@ async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyA
 async fn post_confirmation(
 	State(state): State<Arc<HttpState>>,
 	headers: HeaderMap,
-	body: Result<Json<ConfirmationBody>, JsonRejection>,
-) -> Result<Response, StatusCode> {
-	let Json(body) = match body {
+	body: Body,
+) -> Response {
+	let db = state.db.system("settle authenticated partner confirmation");
+	// The slot is spent before the body is read: a delivery the App gets wrong
+	// still counts, and the settlement loop below can never charge a second.
+	match confirmation::consume(&db, &headers).await {
+		Ok(confirmation::Budget::Charged) => {}
+		Ok(confirmation::Budget::Limited(retry_after)) => {
+			return confirmation::rate_limited(retry_after);
+		}
+		Err(status) => return status.into_response(),
+	}
+	let Ok(bytes) = to_bytes(body, confirmation::MAX_BODY_BYTES).await else {
+		return confirmation::payload_too_large();
+	};
+	let body = match confirmation::parse(&headers, &bytes) {
 		Ok(body) => body,
-		Err(error) => return Ok(confirmation::invalid_body(error.status())),
+		Err(refusal) => return refusal.response(),
 	};
 	if let Some(error) = body.validation_error(&headers) {
-		return Ok(error);
+		return error;
 	}
-	let db = state.db.system("settle authenticated partner confirmation");
 	for _ in 0..3 {
-		let tx = db
-			.begin_serializable()
-			.await
-			.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-		let app = authenticate_app(&tx, &headers).await?;
+		let Ok(tx) = db.begin_serializable().await else {
+			return StatusCode::SERVICE_UNAVAILABLE.into_response();
+		};
+		// Recheck the key in the transaction that settles, because the key
+		// could have been revoked since the budget was spent.
+		let app = match authenticate_app(&tx, &headers).await {
+			Ok(app) => app,
+			Err(status) => return status.into_response(),
+		};
 		let result = async {
 			let receipt = external::confirm(&tx, &state.backend.0, &app, &body).await?;
 			tx.commit().await?;
@@ -550,12 +562,12 @@ async fn post_confirmation(
 		}
 		.await;
 		match result {
-			Ok(receipt) => return Ok(body.accepted(&receipt)),
+			Ok(receipt) => return body.accepted(&receipt),
 			Err(error) if error.is_contended() => {}
-			Err(error) => return Ok(body.rejected(&error)),
+			Err(error) => return body.rejected(&error),
 		}
 	}
-	Err(StatusCode::SERVICE_UNAVAILABLE)
+	StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
 #[derive(Deserialize)]

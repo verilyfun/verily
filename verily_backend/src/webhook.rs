@@ -189,6 +189,8 @@ mod tests {
 			webhook_secret_rotated_at: None,
 			webhook_key_id: None,
 			active: true,
+			rate_window_started_at: None,
+			rate_window_count: 0,
 			created_at: now,
 			updated_at: now,
 		};

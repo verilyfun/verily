@@ -32,6 +32,14 @@ pub struct VerilyAppRow {
 	#[db(private, min_len = 64, max_len = 64)]
 	pub webhook_key_id: Option<String>,
 	pub active: bool,
+	/// Start of the fixed window that bounds confirmation deliveries, advanced
+	/// only while the counter it was read with still holds.
+	pub rate_window_started_at: Option<Timestamp>,
+	/// Authenticated deliveries counted in the current window, shared by
+	/// every key the App holds. Only ever advanced while it is below the
+	/// limit, so it cannot grow past one window's allowance.
+	#[db(default = 0)]
+	pub rate_window_count: i64,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 	#[db(updated_at)]
