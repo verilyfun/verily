@@ -1,4 +1,4 @@
-//! Creator reward pool funding & lifecycle operations on `verily-backend`.
+//! Creator reward pool funding & lifecycle operations on the app's RPC server.
 //!
 //! All escrow verification stays in `verily_rewards::store` — never trusting
 //! client claims of funding and never faking chain confirmation.

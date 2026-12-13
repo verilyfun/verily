@@ -19,14 +19,16 @@ use verily_app::model::ProofKind;
 use verily_app::model::PublishOutcome;
 use verily_app::model::WalletChallenge;
 use verily_app::model::WalletLink;
-use verily_app::ops::BACKEND;
+use verily_app::ops::BeginAttempt;
 use verily_app::ops::ListAvailableActions;
 
 #[test]
-fn catalogue_query_names_the_backend_service() {
+fn catalogue_and_attempts_use_the_signed_in_app_client() {
 	assert_eq!(ListAvailableActions::NAME, "list_available_actions");
 	assert_eq!(ListAvailableActions::KIND, Kind::Query);
-	assert_eq!(ListAvailableActions::SERVICE, Some(BACKEND));
+	assert_eq!(ListAvailableActions::SERVICE, None);
+	assert_eq!(BeginAttempt::KIND, Kind::Mutation);
+	assert_eq!(BeginAttempt::SERVICE, None);
 	let _ = ListAvailableActions {
 		filter: ActionFilter::Nearby,
 		latitude: None,

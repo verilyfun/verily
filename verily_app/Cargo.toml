@@ -7,6 +7,11 @@ publish = false
 rust-version = "1.95"
 description = "Verily screens for doing, capturing, creating, reviewing, apps, and account."
 
+# Keep server bodies out of client tests even when another dependency enables
+# leptoskit_rpc/server in the same build.
+[package.metadata.leptoskit.rpc]
+server-feature = "service"
+
 # rlib for the server and tests; cdylib for the browser's Wasm module and the
 # native runners' Wasm guest.
 [lib]
@@ -79,9 +84,7 @@ ios = ["native", "leptoskit/ios"]
 macos = ["native", "leptoskit/macos"]
 windows = ["native", "leptoskit/windows"]
 linux = ["native", "leptoskit/linux"]
-# The server's build: keeps the bodies of the `service = "verily-backend"`
-# operations in `ops.rs`, which call `verily_backend::serve`. The browser and
-# the native guest never turn it on. `leptoskit_rpc` requires this name.
+# The host links the app operation bodies. Browser and native guests use stubs.
 service = ["dep:verily_backend"]
 # The DevTools agents; `lk dev` turns this on, `lk build` never does.
 devtools = ["leptoskit/devtools"]

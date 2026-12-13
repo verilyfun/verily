@@ -36,7 +36,11 @@ use leptoskit_auth::AuthBuilder;
 use leptoskit_auth::AuthError;
 use leptoskit_auth::Mailbox;
 use leptoskit_axum::axum::Router;
+use leptoskit_axum::axum::extract::Request;
+use leptoskit_axum::axum::http::Uri;
+use leptoskit_axum::axum::middleware::map_request;
 use leptoskit_axum::axum::routing::get;
+use leptoskit_axum::axum::routing::post_service;
 use leptoskit_config::LeptoskitConfig;
 use leptoskit_db::Db;
 use leptoskit_idp::Idp;
@@ -172,22 +176,41 @@ pub fn operations(db: Db) -> Server {
 	rewards::mount_ops(server)
 }
 
-/// The app's own operations, the ones `verily_app` declares with
-/// `service = "verily-backend"`, on `db`. Its router answers under
-/// [`leptoskit_rpc::service_prefix`]`(`[`serve::SERVICE`]`)`.
-#[must_use]
-pub fn backend_operations(db: Db) -> Server {
-	Server::new(db).service(serve::SERVICE)
+/// Older guests post to the service prefix. Only alias app operations, since
+/// some old names identify different reward contracts on the root router.
+/// Reuse the RPC router so auth, limits and mutation request IDs are identical.
+fn legacy_app_routes(rpc: &Router) -> Router {
+	let mut aliases = Router::new();
+	for op in leptoskit_rpc::server::registrations_in(None).expect("unique RPC registrations") {
+		if op.module_path != "verily_app::ops" {
+			continue;
+		}
+		let name = op.name.strip_prefix("verily.").unwrap_or(op.name);
+		let target = format!("/rpc/{}", op.name)
+			.parse::<Uri>()
+			.expect("valid RPC name");
+		let route = post_service(rpc.clone()).layer(map_request(move |mut request: Request| {
+			*request.uri_mut() = target.clone();
+			std::future::ready(request)
+		}));
+		aliases = aliases
+			.route(&format!("/rpc/{name}"), route.clone())
+			.route(&format!("/api/{name}"), route);
+	}
+	aliases
 }
 
-/// Installs `POST /api/<name>` for every registered operation, plus the host's
+/// Installs `POST /rpc/<name>` and legacy JSON routes, plus the host's
 /// own health route and domain mounts.
 pub fn router<S>(operations: &Server) -> Router<S>
 where
 	S: Clone + Send + Sync + 'static,
 {
-	let mut app = operations
-		.router()
+	let rpc = operations.router();
+	let aliases = legacy_app_routes(&rpc);
+	let mut app = rpc
+		.nest(&leptoskit_rpc::service_prefix(serve::SERVICE), aliases)
+		.with_state(())
 		.route("/api/health", get(|| async { "ok" }));
 	app = verification::mount_router(app);
 	app = rewards::mount_router(app);
@@ -200,8 +223,8 @@ where
 /// mounted. Verification is mounted fail-closed (`Verification::closed`).
 /// Rewards are `Rewards::closed` (or live Solana when explicitly configured
 /// with valid custody & RPC settings) in a release build and the planted
-/// development gateway in a debug one. The app's operations answer under
-/// `/_leptoskit/services/verily-backend/api/<name>`, as the signed-in person.
+/// development gateway in a debug one. The app's operations answer at
+/// `/rpc/<name>` as the signed-in person, with aliases for older clients.
 ///
 /// # Errors
 ///
@@ -269,8 +292,7 @@ pub fn start(
 	)?);
 
 	let identify = identify(auth.clone(), rewards.clone(), backend.clone());
-	let rpc = operations(db.clone()).identify(identify.clone());
-	let service = backend_operations(db.clone()).identify(identify);
+	let rpc = operations(db.clone()).identify(identify);
 	let mut live = match auth.origin() {
 		Some(origin) => rpc.live().origin(origin),
 		None => rpc.live(),
@@ -284,15 +306,7 @@ pub fn start(
 		app = app
 			.merge(router(&rpc))
 			.merge(partner_http::router(db.clone(), backend.clone()))
-			.nest(
-				&leptoskit_rpc::service_prefix(serve::SERVICE),
-				service.router(),
-			)
 			.merge(auth.router());
-		// Building a router installs its server for in-process calls; the
-		// app's must be the installed one, or its `rpc.service_token`
-		// refuses the browser as if this were the service's own process.
-		rpc.install();
 		if let Some(idp) = &idp {
 			app = app.merge(idp.router());
 		}

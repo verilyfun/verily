@@ -1,12 +1,12 @@
 //! Typed operations the screens send to `verily_backend`.
 //!
-//! Each function is an `#[rpc::query]` or `#[rpc::mutation]` whose service is
-//! `verily-backend`. The screen builds the argument struct and
-//! `leptoskit_rpc` posts it to `/_leptoskit/services/verily-backend/api/<name>`
-//! on the app's origin. Only a build with this crate's `service` feature, the
-//! server's, keeps the bodies, and each body is one call into
-//! `verily_backend::serve`, which owns the rules. There is no Serverpod client
-//! here.
+//! Use the app's own RPC client for both HTTP and live calls. It shares the
+//! sign-in client's native bearer credentials or the browser's session cookie.
+//! A named service would need its own credentials, even on the same host.
+//! Only the server builds the bodies that call `verily_backend::serve`.
+//!
+//! Where `verily_rewards` already owns a wire name, the app's distinct contract
+//! uses `verily.<name>`. The host maps older service URLs to these operations.
 
 use crate::model::ActionCard;
 use crate::model::ActionDetail;
@@ -48,12 +48,12 @@ use crate::model::VerilyAppRow;
 use crate::model::WalletChallenge;
 use crate::model::WalletLink;
 
-/// Service name `verily_backend` is reached by. Lowercase, as the RPC client requires.
+/// Former service name retained for clients using the legacy URL prefix.
 pub const BACKEND: &str = "verily-backend";
 
 /// Live actions for the Do catalogue. Coordinates are an input to nearby
 /// search. They are not part of [`ActionCard`].
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_available_actions(
 	cx: &leptoskit::rpc::QueryCx,
 	filter: ActionFilter,
@@ -64,7 +64,7 @@ pub async fn list_available_actions(
 }
 
 /// One action, without precise coordinates.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn get_action(
 	cx: &leptoskit::rpc::QueryCx,
 	action_id: String,
@@ -73,7 +73,7 @@ pub async fn get_action(
 }
 
 /// Loads one of the creator's own actions into the editor.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn get_draft(
 	cx: &leptoskit::rpc::QueryCx,
 	action_id: String,
@@ -82,7 +82,7 @@ pub async fn get_draft(
 }
 
 /// Twelve built-in starter templates creators can customize without AI keys.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(name = "verily.list_templates", crate = "leptoskit::rpc")]
 pub async fn list_templates(
 	_cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<ActionTemplateItem>> {
@@ -90,7 +90,7 @@ pub async fn list_templates(
 }
 
 /// Generates an editable draft suggestion from a creator's plain-language idea.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn draft_action_from_prompt(
 	cx: &leptoskit::rpc::MutationCx,
 	prompt: String,
@@ -99,7 +99,7 @@ pub async fn draft_action_from_prompt(
 }
 
 /// The signed-in person's attempts.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_my_attempts(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<AttemptRow>> {
@@ -107,7 +107,7 @@ pub async fn list_my_attempts(
 }
 
 /// The signed-in person's payouts.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(name = "verily.list_my_payouts", crate = "leptoskit::rpc")]
 pub async fn list_my_payouts(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<PayoutRow>> {
@@ -115,13 +115,13 @@ pub async fn list_my_payouts(
 }
 
 /// Whether a payout destination is linked.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn wallet_status(cx: &leptoskit::rpc::QueryCx) -> leptoskit::rpc::Result<WalletLink> {
 	verily_backend::serve::wallet_status(cx).await
 }
 
 /// The text a payout wallet signs. Signing does not move funds.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(name = "verily.create_wallet_link_challenge", crate = "leptoskit::rpc")]
 pub async fn create_wallet_link_challenge(
 	cx: &leptoskit::rpc::MutationCx,
 	wallet_address: String,
@@ -131,7 +131,7 @@ pub async fn create_wallet_link_challenge(
 
 /// Links a payout wallet after the stored challenge signature verifies.
 /// Linking does not release a payout.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(name = "verily.link_payout_wallet", crate = "leptoskit::rpc")]
 pub async fn link_payout_wallet(
 	cx: &leptoskit::rpc::MutationCx,
 	wallet_address: String,
@@ -141,7 +141,7 @@ pub async fn link_payout_wallet(
 }
 
 /// Proof a person still has to accept.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_review_queue(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<ReviewRow>> {
@@ -149,7 +149,7 @@ pub async fn list_review_queue(
 }
 
 /// The creator's drafts and live actions.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_my_actions(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<DraftRow>> {
@@ -157,7 +157,7 @@ pub async fn list_my_actions(
 }
 
 /// Pauses or resumes one of the creator's published actions.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn pause_action(
 	cx: &leptoskit::rpc::MutationCx,
 	action_id: String,
@@ -167,7 +167,7 @@ pub async fn pause_action(
 }
 
 /// The spoken word for this window, from the server's list.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn issue_spoken_challenge(
 	cx: &leptoskit::rpc::QueryCx,
 	attempt_id: String,
@@ -177,7 +177,7 @@ pub async fn issue_spoken_challenge(
 }
 
 /// Opens an attempt. The capture screen uses the returned ids.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn begin_attempt(
 	cx: &leptoskit::rpc::MutationCx,
 	action_id: String,
@@ -186,7 +186,7 @@ pub async fn begin_attempt(
 }
 
 /// Starts the capture window. The plugin opens only after this returns.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn begin_capture(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
@@ -196,7 +196,7 @@ pub async fn begin_capture(
 }
 
 /// Reserves a short-lived private media upload URL for this capture window.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn request_media_upload(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
@@ -215,7 +215,7 @@ pub async fn request_media_upload(
 }
 
 /// Confirms an uploaded immutable storage version and seals its SHA-256 digest.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn confirm_media_upload(
 	cx: &leptoskit::rpc::MutationCx,
 	reservation_id: String,
@@ -228,7 +228,7 @@ pub async fn confirm_media_upload(
 
 /// Submits the digest of the live capture. The original stays on the phone
 /// until the shell plugin has handed it to the server's upload for this window.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_live_proof(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
@@ -239,7 +239,7 @@ pub async fn submit_live_proof(
 }
 
 /// Binds a confirmed media upload reservation to an open capture window.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_media_proof(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
@@ -250,7 +250,7 @@ pub async fn submit_media_proof(
 }
 
 /// Evaluates a canonical device motion trace deterministically on the server.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_motion_proof(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
@@ -262,7 +262,7 @@ pub async fn submit_motion_proof(
 
 /// Evaluates a live device location fix against the action's geofence and travel rules.
 #[allow(clippy::too_many_arguments)]
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_location_proof(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
@@ -287,7 +287,7 @@ pub async fn submit_location_proof(
 }
 
 /// Redeems a rotating creator-issued venue QR challenge once.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_qr_proof(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
@@ -298,7 +298,7 @@ pub async fn submit_qr_proof(
 }
 
 /// Issues a rotating venue QR code for the action's creator.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn create_qr_challenge(
 	cx: &leptoskit::rpc::MutationCx,
 	action_id: String,
@@ -308,7 +308,7 @@ pub async fn create_qr_challenge(
 }
 
 /// Sends the shell attestation that commits to the stored digest.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_attestation(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
@@ -323,7 +323,7 @@ pub async fn submit_attestation(
 /// manifest and the window key's IEEE P1363 signature over it. iOS sends its
 /// assertion in `payload_b64` and leaves both unset.
 #[allow(clippy::too_many_arguments)]
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_device_attestation(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
@@ -350,7 +350,7 @@ pub async fn submit_device_attestation(
 }
 
 /// Begins Apple App Attest hardware key registration for an iPhone.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn begin_app_attest_registration(
 	cx: &leptoskit::rpc::MutationCx,
 ) -> leptoskit::rpc::Result<AppAttestChallengeView> {
@@ -358,7 +358,7 @@ pub async fn begin_app_attest_registration(
 }
 
 /// Verifies and registers an Apple App Attest hardware key.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn register_app_attest_key(
 	cx: &leptoskit::rpc::MutationCx,
 	challenge_id: String,
@@ -375,7 +375,7 @@ pub async fn register_app_attest_key(
 }
 
 /// Operator query of an iPhone's Apple DeviceCheck bits.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn query_device_check(
 	cx: &leptoskit::rpc::MutationCx,
 	device_token: String,
@@ -384,7 +384,7 @@ pub async fn query_device_check(
 }
 
 /// Operator mutation of an iPhone's Apple DeviceCheck bits.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn update_device_check(
 	cx: &leptoskit::rpc::MutationCx,
 	device_token: String,
@@ -397,7 +397,7 @@ pub async fn update_device_check(
 }
 
 /// Asks the server to verify the attempt.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn complete_attempt(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
@@ -406,7 +406,7 @@ pub async fn complete_attempt(
 }
 
 /// Saves a draft. Funding is not implied.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn save_action(
 	cx: &leptoskit::rpc::MutationCx,
 	draft: DraftInput,
@@ -415,7 +415,7 @@ pub async fn save_action(
 }
 
 /// Publishes only when `verily_backend` has verified the escrow from chain state.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(name = "verily.publish_action", crate = "leptoskit::rpc")]
 pub async fn publish_action(
 	cx: &leptoskit::rpc::MutationCx,
 	action_id: String,
@@ -424,7 +424,7 @@ pub async fn publish_action(
 }
 
 /// Reads the creator's reward pool summary for an action.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(name = "verily.get_reward_pool", crate = "leptoskit::rpc")]
 pub async fn get_reward_pool(
 	cx: &leptoskit::rpc::QueryCx,
 	action_id: String,
@@ -433,7 +433,7 @@ pub async fn get_reward_pool(
 }
 
 /// Prepares the unsigned Solana escrow funding transaction for the creator's wallet.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(name = "verily.prepare_reward_funding", crate = "leptoskit::rpc")]
 pub async fn prepare_reward_funding(
 	cx: &leptoskit::rpc::MutationCx,
 	action_id: String,
@@ -443,7 +443,7 @@ pub async fn prepare_reward_funding(
 }
 
 /// Verifies on-chain escrow funding state after wallet submission.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(name = "verily.confirm_reward_funding", crate = "leptoskit::rpc")]
 pub async fn confirm_reward_funding(
 	cx: &leptoskit::rpc::MutationCx,
 	action_id: String,
@@ -453,7 +453,7 @@ pub async fn confirm_reward_funding(
 }
 
 /// Ends a creator's funded reward early and returns the transaction their wallet signs.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(name = "verily.end_reward_early", crate = "leptoskit::rpc")]
 pub async fn end_reward_early(
 	cx: &leptoskit::rpc::MutationCx,
 	action_id: String,
@@ -462,7 +462,7 @@ pub async fn end_reward_early(
 }
 
 /// A person's accept or reject. A model verdict is not this call.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn review_attempt(
 	cx: &leptoskit::rpc::MutationCx,
 	review_id: String,
@@ -473,7 +473,7 @@ pub async fn review_attempt(
 }
 
 /// Asks for another look at an attempt.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_appeal(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
@@ -483,7 +483,7 @@ pub async fn submit_appeal(
 }
 
 /// Lists the signed-in participant's appeals.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_my_appeals(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<AppealItem>> {
@@ -491,7 +491,7 @@ pub async fn list_my_appeals(
 }
 
 /// Lists open appeals awaiting a reviewer decision.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_review_appeals(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<AppealItem>> {
@@ -499,7 +499,7 @@ pub async fn list_review_appeals(
 }
 
 /// Resolves an open appeal (`overturn = true` verifies the attempt).
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn resolve_appeal(
 	cx: &leptoskit::rpc::MutationCx,
 	appeal_id: String,
@@ -510,7 +510,7 @@ pub async fn resolve_appeal(
 }
 
 /// Reports an action, attempt, account, or app for moderation review.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn report_content(
 	cx: &leptoskit::rpc::MutationCx,
 	target_kind: String,
@@ -522,7 +522,7 @@ pub async fn report_content(
 }
 
 /// Lists moderation reports filed by the signed-in account.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_my_moderation_cases(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<ModerationCaseRow>> {
@@ -530,7 +530,7 @@ pub async fn list_my_moderation_cases(
 }
 
 /// Lists open moderation cases for reviewers/moderators.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_moderation_queue(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<ModerationCaseRow>> {
@@ -538,7 +538,7 @@ pub async fn list_moderation_queue(
 }
 
 /// Applies a moderation decision (`under_review`, `held`, `cleared`, `removed`).
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn review_moderation_case(
 	cx: &leptoskit::rpc::MutationCx,
 	case_id: String,
@@ -549,7 +549,7 @@ pub async fn review_moderation_case(
 }
 
 /// Appeals a moderation hold or removal.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn appeal_moderation(
 	cx: &leptoskit::rpc::MutationCx,
 	case_id: String,
@@ -559,7 +559,7 @@ pub async fn appeal_moderation(
 }
 
 /// Lists partner apps owned by the signed-in creator.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_my_apps(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<VerilyAppRow>> {
@@ -567,7 +567,7 @@ pub async fn list_my_apps(
 }
 
 /// Registers a new partner Verily App and returns its one-time API key.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn create_app(
 	cx: &leptoskit::rpc::MutationCx,
 	name: String,
@@ -578,7 +578,7 @@ pub async fn create_app(
 }
 
 /// Updates a partner app's settings.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn update_app(
 	cx: &leptoskit::rpc::MutationCx,
 	app_id: String,
@@ -590,7 +590,7 @@ pub async fn update_app(
 }
 
 /// Rotates a partner app's API key.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn rotate_app_key(
 	cx: &leptoskit::rpc::MutationCx,
 	app_id: String,
@@ -599,7 +599,7 @@ pub async fn rotate_app_key(
 }
 
 /// Revokes a partner app API key.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn revoke_app_key(
 	cx: &leptoskit::rpc::MutationCx,
 	app_id: String,
@@ -609,7 +609,7 @@ pub async fn revoke_app_key(
 }
 
 /// Adds an allowlisted deep-link redirect URI to a partner app.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn add_app_redirect_uri(
 	cx: &leptoskit::rpc::MutationCx,
 	app_id: String,
@@ -619,7 +619,7 @@ pub async fn add_app_redirect_uri(
 }
 
 /// Lists recent webhook deliveries for a partner app.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_app_deliveries(
 	cx: &leptoskit::rpc::QueryCx,
 	app_id: String,
@@ -628,7 +628,7 @@ pub async fn list_app_deliveries(
 }
 
 /// Approves a partner deep-link consent on `/link`.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn approve_app_link(
 	cx: &leptoskit::rpc::MutationCx,
 	app_slug: String,
@@ -639,7 +639,7 @@ pub async fn approve_app_link(
 }
 
 /// Revokes a user's linked partner app connection.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn revoke_app_link(
 	cx: &leptoskit::rpc::MutationCx,
 	app_id: String,
@@ -648,7 +648,7 @@ pub async fn revoke_app_link(
 }
 
 /// Loads a partner-initiated verification request for `/r/:request`.
-#[leptoskit::rpc::query(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn get_verification_request(
 	cx: &leptoskit::rpc::QueryCx,
 	request_id: String,
@@ -657,7 +657,7 @@ pub async fn get_verification_request(
 }
 
 /// Claims an open partner verification request for the signed-in participant.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn start_verification_request(
 	cx: &leptoskit::rpc::MutationCx,
 	request_id: String,
@@ -666,7 +666,7 @@ pub async fn start_verification_request(
 }
 
 /// Cancels a partner verification request.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn cancel_verification_request(
 	cx: &leptoskit::rpc::MutationCx,
 	request_id: String,
@@ -675,13 +675,13 @@ pub async fn cancel_verification_request(
 }
 
 /// Ends the session. The shell owns the sign-in UI; this is the signed-in person's action.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn sign_out(cx: &leptoskit::rpc::MutationCx) -> leptoskit::rpc::Result<()> {
 	verily_backend::serve::sign_out(cx).await
 }
 
 /// Closes the account after the person confirms with the phrase the screen asked for.
-#[leptoskit::rpc::mutation(service = "verily-backend", crate = "leptoskit::rpc")]
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn close_account(
 	cx: &leptoskit::rpc::MutationCx,
 	confirmation: String,
