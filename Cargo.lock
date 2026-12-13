@@ -3210,6 +3210,7 @@ dependencies = [
  "leptoskit_apm",
  "leptoskit_appkit",
  "leptoskit_auth",
+ "leptoskit_auth_ui",
  "leptoskit_axum",
  "leptoskit_bridge",
  "leptoskit_codepush",
@@ -3381,6 +3382,20 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "webauthn-rs-proto",
+]
+
+[[package]]
+name = "leptoskit_auth_ui"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ae004262fe79c3c7eb9d31194f6c30ae7fdcd190ae39d476a863cc71795ed05"
+dependencies = [
+ "leptoskit_auth",
+ "leptoskit_db",
+ "leptoskit_idp",
+ "leptoskit_native",
+ "leptoskit_query",
+ "leptoskit_reactive",
 ]
 
 [[package]]
@@ -7787,6 +7802,7 @@ dependencies = [
  "leptoskit_db_macros",
  "leptoskit_db_schema",
  "leptoskit_idp",
+ "leptoskit_mcp",
  "leptoskit_rpc",
  "monosecret",
  "rand 0.8.8",

@@ -42,6 +42,7 @@ use leptoskit_axum::axum::middleware::map_request;
 use leptoskit_axum::axum::routing::get;
 use leptoskit_axum::axum::routing::post_service;
 use leptoskit_config::LeptoskitConfig;
+use leptoskit_config::McpConfig;
 use leptoskit_db::Db;
 use leptoskit_idp::Idp;
 use leptoskit_idp::IdpError;
@@ -53,6 +54,7 @@ pub use auth::AUTH_KEYS_ENV;
 pub use auth::AuthSetup;
 pub use auth::build_auth;
 pub use auth::build_idp;
+pub use auth::configure_auth_origin;
 pub use mounts::DomainMount;
 pub use mounts::HostIdentify;
 pub use mounts::identify;
@@ -151,6 +153,9 @@ pub enum StartError {
 	/// The identity provider could not be built.
 	#[error(transparent)]
 	Idp(#[from] IdpError),
+	/// The configured MCP service could not be mounted safely.
+	#[error(transparent)]
+	Mcp(#[from] leptoskit_mcp::McpError),
 	/// Auth / `IdP` setup from secrets or config failed.
 	#[error(transparent)]
 	Setup(#[from] AuthSetup),
@@ -260,6 +265,12 @@ pub fn start(
 		Some(builder) => Some(builder.build()?),
 		None => None,
 	};
+	let mcp = config
+		.and_then(|config| config.mcp.as_ref())
+		.filter(|mcp| mcp.enabled);
+	if mcp.is_some() && idp.is_none() {
+		return Err(IdpError::Config("MCP requires [auth.idp]".into()).into());
+	}
 
 	let verification = Arc::new(verification::mount_from_env(!cfg!(debug_assertions))?);
 	#[cfg(debug_assertions)]
@@ -320,10 +331,7 @@ pub fn start(
 
 	// Session layer wraps application routes; IdP layer wraps outside it.
 	let app = app.layer(auth.layer());
-	let app = match &idp {
-		Some(idp) => app.layer(idp.layer()),
-		None => app,
-	};
+	let app = layer_idp(app, db, idp.as_ref(), mcp, roles)?;
 
 	Ok(Host {
 		router: app,
@@ -335,5 +343,27 @@ pub fn start(
 		backend,
 		roles,
 		mailbox,
+	})
+}
+
+fn layer_idp(
+	app: Router,
+	db: &Db,
+	idp: Option<&Idp>,
+	mcp: Option<&McpConfig>,
+	roles: Roles,
+) -> Result<Router, leptoskit_mcp::McpError> {
+	Ok(match (idp, mcp) {
+		(Some(idp), Some(config)) => {
+			// Auth consumes Delegation. MCP needs it directly from the IdP.
+			let app = if roles.web() {
+				app.merge(serve::mcp::router(db, idp, config)?)
+			} else {
+				app
+			};
+			serve::mcp::protect(app, idp)
+		}
+		(Some(idp), _) => app.layer(idp.layer()),
+		(None, _) => app,
 	})
 }

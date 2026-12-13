@@ -407,6 +407,94 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your proof`
 	fn action_your_proof(&self) -> &'static str;
+	/// Grant catalogue access only.
+	///
+	/// `Allow open actions only`
+	fn agent_allow_catalogue(&self) -> &'static str;
+	/// Grant access to actions and attempt summaries.
+	///
+	/// `Allow actions and my progress`
+	fn agent_allow_progress(&self) -> &'static str;
+	/// Consent requires a browser.
+	///
+	/// `Open the connection request in your browser.`
+	fn agent_browser(&self) -> &'static str;
+	/// Catalogue access.
+	///
+	/// `Read open actions.`
+	fn agent_catalogue(&self) -> &'static str;
+	/// Heading for a request to read Verily data.
+	///
+	/// `Connect an agent?`
+	fn agent_consent(&self) -> &'static str;
+	/// Warning when a callback goes to the device.
+	///
+	/// `Another app on this device could receive access. Only allow this if you just started connecting this agent.`
+	fn agent_device(&self) -> &'static str;
+	/// Revoke access for this agent.
+	///
+	/// `Disconnect {name}`
+	fn agent_disconnect(&self, name: &str) -> String;
+	/// Disconnect was not confirmed.
+	///
+	/// `We couldn’t disconnect the agent. Try again.`
+	fn agent_disconnect_failed(&self) -> &'static str;
+	/// No active grants.
+	///
+	/// `No agents have access.`
+	fn agent_empty(&self) -> &'static str;
+	/// Invalid, expired or consumed consent request.
+	///
+	/// `This request has expired or was already answered. Start again from the agent.`
+	fn agent_expired(&self) -> &'static str;
+	/// Consent request or return failed.
+	///
+	/// `We couldn’t finish the connection. Start again from the agent.`
+	fn agent_failed(&self) -> &'static str;
+	/// Site that supplied the agent name.
+	///
+	/// `From {site}`
+	fn agent_from(&self, site: &str) -> String;
+	/// Limits of read access.
+	///
+	/// `The agent can’t change anything or see your proof. You can disconnect it in Settings.`
+	fn agent_limits(&self) -> &'static str;
+	/// Grant list unavailable.
+	///
+	/// `We couldn’t load your connected agents.`
+	fn agent_list_failed(&self) -> &'static str;
+	/// Waiting for permissions or a grant list.
+	///
+	/// `Checking access…`
+	fn agent_loading(&self) -> &'static str;
+	/// Progress access.
+	///
+	/// `Read open actions and summaries of your own attempts.`
+	fn agent_progress(&self) -> &'static str;
+	/// The server accepted the answer.
+	///
+	/// `Returning to the agent…`
+	fn agent_returning(&self) -> &'static str;
+	/// Destination after allowing or cancelling.
+	///
+	/// `You’ll return to {host}.`
+	fn agent_returns(&self, host: &str) -> String;
+	/// Account settings section for active grants.
+	///
+	/// `Connected agents`
+	fn agent_settings(&self) -> &'static str;
+	/// No active session for a consent request.
+	///
+	/// `You’re signed out. Start again from the agent and sign in to Verily.`
+	fn agent_signed_out(&self) -> &'static str;
+	/// Unknown or empty permissions.
+	///
+	/// `This agent asked for access Verily can’t offer. Cancel and try again from the agent.`
+	fn agent_unknown(&self) -> &'static str;
+	/// Existing grant contains unfamiliar permissions.
+	///
+	/// `We can’t show all the permissions this agent has.`
+	fn agent_unknown_grant(&self) -> &'static str;
 	/// The account is already linked to this App.
 	///
 	/// `You've linked {app} before. Linking again confirms it's still you.`
@@ -5442,6 +5530,72 @@ impl Messages for En {
 	}
 	fn action_your_proof(&self) -> &'static str {
 		"Your proof"
+	}
+	fn agent_allow_catalogue(&self) -> &'static str {
+		"Allow open actions only"
+	}
+	fn agent_allow_progress(&self) -> &'static str {
+		"Allow actions and my progress"
+	}
+	fn agent_browser(&self) -> &'static str {
+		"Open the connection request in your browser."
+	}
+	fn agent_catalogue(&self) -> &'static str {
+		"Read open actions."
+	}
+	fn agent_consent(&self) -> &'static str {
+		"Connect an agent?"
+	}
+	fn agent_device(&self) -> &'static str {
+		"Another app on this device could receive access. Only allow this if you just started connecting this agent."
+	}
+	fn agent_disconnect(&self, name: &str) -> String {
+		format!("Disconnect {name}")
+	}
+	fn agent_disconnect_failed(&self) -> &'static str {
+		"We couldn’t disconnect the agent. Try again."
+	}
+	fn agent_empty(&self) -> &'static str {
+		"No agents have access."
+	}
+	fn agent_expired(&self) -> &'static str {
+		"This request has expired or was already answered. Start again from the agent."
+	}
+	fn agent_failed(&self) -> &'static str {
+		"We couldn’t finish the connection. Start again from the agent."
+	}
+	fn agent_from(&self, site: &str) -> String {
+		format!("From {site}")
+	}
+	fn agent_limits(&self) -> &'static str {
+		"The agent can’t change anything or see your proof. You can disconnect it in Settings."
+	}
+	fn agent_list_failed(&self) -> &'static str {
+		"We couldn’t load your connected agents."
+	}
+	fn agent_loading(&self) -> &'static str {
+		"Checking access…"
+	}
+	fn agent_progress(&self) -> &'static str {
+		"Read open actions and summaries of your own attempts."
+	}
+	fn agent_returning(&self) -> &'static str {
+		"Returning to the agent…"
+	}
+	fn agent_returns(&self, host: &str) -> String {
+		format!("You’ll return to {host}.")
+	}
+	fn agent_settings(&self) -> &'static str {
+		"Connected agents"
+	}
+	fn agent_signed_out(&self) -> &'static str {
+		"You’re signed out. Start again from the agent and sign in to Verily."
+	}
+	fn agent_unknown(&self) -> &'static str {
+		"This agent asked for access Verily can’t offer. Cancel and try again from the agent."
+	}
+	fn agent_unknown_grant(&self) -> &'static str {
+		"We can’t show all the permissions this agent has."
 	}
 	fn app_link_already_linked(&self, app: &str) -> String {
 		format!("You've linked {app} before. Linking again confirms it's still you.")

@@ -115,6 +115,13 @@ The browser uses its own origin and session cookie. Native builds read
 on Android in debug builds; release builds require an HTTPS `VERILY_API_ORIGIN`
 plus a matching entry in `[native.plugin-options.http].origins`).
 
+## Connect an agent
+
+Add `http://localhost:8184/mcp` to a Streamable HTTP client in development.
+Sign in and choose what the agent can read. To revoke access, open
+**Settings → Connected agents** and select **Disconnect** for that agent.
+See [MCP setup](docs/mcp.md) for OAuth and scopes.
+
 ## Checks & documentation sync
 
 ```bash
@@ -141,6 +148,16 @@ devenv shell docs:check
 ```bash
 docker build --platform linux/amd64 -t verily-kit .
 ```
+
+Set `VERILY_AUTH_ORIGIN=https://app.example.com` at runtime, replacing the
+example with the public HTTPS origin clients use to reach Verily. The Compose
+`server` service passes this variable through. Include a non-default port if
+needed. Omit credentials, paths, trailing slashes, queries and fragments.
+
+You can also set `auth.origin` in a mounted `/app/leptoskit.toml`. The bundled
+file leaves it unset. Release startup requires a canonical origin, and any
+configured origin, MCP issuer and API audience must agree. Only debug builds
+default to `http://localhost:8184`.
 
 ## Licence
 

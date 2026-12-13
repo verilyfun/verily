@@ -18,6 +18,7 @@ use leptoskit_db::Db;
 use leptoskit_idp::Idp;
 use leptoskit_idp::IdpBuilder;
 use leptoskit_idp::IdpError;
+use leptoskit_idp::Registration;
 
 use crate::secrets::HostSecrets;
 use crate::secrets::SecretsError;
@@ -39,6 +40,74 @@ pub enum AuthSetup {
 	/// `leptoskit_idp` refused the configuration.
 	#[error(transparent)]
 	Idp(#[from] IdpError),
+}
+
+/// Apply the public `VERILY_AUTH_ORIGIN` setting before building auth and the `IdP`.
+///
+/// # Errors
+///
+/// Reject a missing release origin, an unsafe origin or conflicting settings.
+pub fn configure_auth_origin(
+	config: &mut LeptoskitConfig,
+	env_origin: Option<&str>,
+) -> Result<(), AuthSetup> {
+	let origin = resolve_auth_origin(config, env_origin, cfg!(debug_assertions))?;
+	let auth = config
+		.auth
+		.as_mut()
+		.ok_or_else(|| AuthError::Config("add an [auth] table to leptoskit.toml".into()))?;
+	auth.origin = Some(origin);
+	Ok(())
+}
+
+fn resolve_auth_origin(
+	config: &LeptoskitConfig,
+	supplied: Option<&str>,
+	debug: bool,
+) -> Result<String, AuthSetup> {
+	let origin = supplied
+		.or_else(|| config.auth.as_ref()?.origin.as_deref())
+		.map(str::to_owned)
+		.or_else(|| debug.then(|| localhost_origin(config)))
+		.ok_or_else(|| AuthError::Config("set VERILY_AUTH_ORIGIN or auth.origin".into()))?;
+	validate_auth_origin(config, &origin, debug)?;
+	Ok(origin)
+}
+
+fn validate_auth_origin(
+	config: &LeptoskitConfig,
+	origin: &str,
+	debug: bool,
+) -> Result<(), AuthSetup> {
+	// The IdP compares the issuer verbatim. A round trip also rejects userinfo,
+	// paths (including a trailing slash), queries and explicit default ports.
+	if !url::Url::parse(origin).is_ok_and(|url| {
+		url.origin().ascii_serialization() == origin
+			&& (url.scheme() == "https"
+				|| (debug && url.scheme() == "http" && url.host_str() == Some("localhost")))
+	}) {
+		return Err(AuthError::Config("expected a canonical HTTPS auth origin".into()).into());
+	}
+	let Some(auth) = &config.auth else {
+		return Ok(());
+	};
+	let differs = |value: &str| value != origin;
+	if auth.origin.as_deref().is_some_and(differs) {
+		return Err(
+			AuthError::Config("the supplied origin conflicts with auth.origin".into()).into(),
+		);
+	}
+	let mcp_enabled = config.mcp.as_ref().is_some_and(|mcp| mcp.enabled);
+	if let Some(idp) = &auth.idp
+		&& (idp.issuer.as_deref().is_some_and(differs)
+			|| (mcp_enabled && idp.audience.as_deref().is_some_and(differs)))
+	{
+		return Err(IdpError::Config(
+			"the issuer and MCP API audience must match the auth origin".into(),
+		)
+		.into());
+	}
+	Ok(())
 }
 
 /// Build sign-in from a Monosecret host snapshot and optional `leptoskit.toml`.
@@ -126,8 +195,14 @@ fn attach_env_integrations(mut builder: AuthBuilder) -> AuthBuilder {
 #[must_use]
 pub fn development_origin(config: &LeptoskitConfig) -> Option<String> {
 	let configured = config.auth.as_ref().and_then(|auth| auth.origin.as_ref());
-	(cfg!(debug_assertions) && configured.is_none())
-		.then(|| format!("http://localhost:{}", config.serve.port))
+	(cfg!(debug_assertions) && configured.is_none()).then(|| localhost_origin(config))
+}
+
+fn localhost_origin(config: &LeptoskitConfig) -> String {
+	match config.serve.port {
+		80 => "http://localhost".into(),
+		port => format!("http://localhost:{port}"),
+	}
 }
 
 /// Build the identity provider beside `auth` when `[auth.idp]` is present.
@@ -149,10 +224,34 @@ pub fn build_idp(
 	let Some(auth_config) = &config.auth else {
 		return Ok(None);
 	};
-	if auth_config.idp.is_none() {
+	let Some(provider) = &auth_config.idp else {
 		return Ok(None);
+	};
+	if !config.mcp.as_ref().is_some_and(|mcp| mcp.enabled) {
+		return Ok(Some(Idp::from_config(db, auth, config)?));
 	}
-	Ok(Some(Idp::from_config(db, auth, config)?))
+
+	let origin = auth
+		.origin()
+		.ok_or_else(|| IdpError::Config("MCP needs an auth origin".into()))?;
+	validate_auth_origin(config, origin, cfg!(debug_assertions))?;
+	if provider.registration_token_env.is_some()
+		|| provider.client_documents
+		|| provider.developer_portal
+	{
+		return Err(IdpError::Config("MCP requires public registration only".into()).into());
+	}
+	// from_config registers the enabled [mcp] path as a separate resource.
+	// Keep the default audience distinct so /api cannot spend its tokens.
+	Ok(Some(
+		Idp::from_config(db, auth, config)?
+			.issuer(origin)
+			.audience(origin)
+			.scopes::<crate::serve::mcp::Access>()
+			.consent_page("/consent")
+			.dynamic_registration(Registration::default())
+			.oauth_rate_limits(true),
+	))
 }
 
 #[cfg(test)]
@@ -164,6 +263,10 @@ mod tests {
 	fn config(auth: &str) -> LeptoskitConfig {
 		let raw = format!("[app]\nname = \"verily_kit\"\n\n[serve]\nport = 8184\n\n{auth}");
 		LeptoskitConfig::from_toml(&raw, Path::new(".")).unwrap()
+	}
+
+	fn bundled_config() -> LeptoskitConfig {
+		LeptoskitConfig::from_toml(include_str!("../../leptoskit.toml"), Path::new("..")).unwrap()
 	}
 
 	#[test]
@@ -180,5 +283,93 @@ mod tests {
 	fn a_configured_origin_is_never_replaced() {
 		let config = config("[auth]\norigin = \"https://app.verily.fun\"\n");
 		assert_eq!(development_origin(&config), None);
+	}
+
+	#[test]
+	fn release_needs_an_explicit_origin_but_debug_defaults_to_localhost() {
+		let mut config = bundled_config();
+		assert!(resolve_auth_origin(&config, None, false).is_err());
+		let local = "http://localhost:8184";
+		assert_eq!(resolve_auth_origin(&config, None, true).unwrap(), local);
+		assert_eq!(
+			resolve_auth_origin(&config, Some(local), true).unwrap(),
+			local
+		);
+		assert!(resolve_auth_origin(&config, Some(local), false).is_err());
+		assert!(resolve_auth_origin(&config, Some("http://app.example.com"), true).is_err());
+		config.serve.port = 80;
+		assert_eq!(
+			resolve_auth_origin(&config, None, true).unwrap(),
+			"http://localhost"
+		);
+	}
+
+	#[test]
+	fn release_accepts_a_canonical_origin_from_either_source_or_both() {
+		let mut config = bundled_config();
+		let origin = "https://app.example.com:8443";
+		assert_eq!(
+			resolve_auth_origin(&config, Some(origin), false).unwrap(),
+			origin
+		);
+		configure_auth_origin(&mut config, Some(origin)).unwrap();
+		assert_eq!(
+			config.auth.as_ref().unwrap().origin.as_deref(),
+			Some(origin)
+		);
+		assert_eq!(resolve_auth_origin(&config, None, false).unwrap(), origin);
+		assert_eq!(
+			resolve_auth_origin(&config, Some(origin), false).unwrap(),
+			origin
+		);
+	}
+
+	#[test]
+	fn invalid_origins_are_rejected_without_normalization() {
+		let mut config = config("[auth]");
+		for invalid in [
+			"",
+			"not a URL",
+			"https://",
+			"https://app.example.com:99999",
+			"http://app.example.com",
+			"ftp://app.example.com",
+			"wss://app.example.com",
+			"https://user:pass@app.example.com",
+			"https://app.example.com/",
+			"https://app.example.com/mcp",
+			"https://app.example.com?query",
+			"https://app.example.com#fragment",
+			"https://APP.example.com",
+			"https://app.example.com:443",
+			" https://app.example.com",
+		] {
+			assert!(
+				resolve_auth_origin(&config, Some(invalid), false).is_err(),
+				"{invalid:?}"
+			);
+			config.auth.as_mut().unwrap().origin = Some(invalid.into());
+			assert!(
+				resolve_auth_origin(&config, None, false).is_err(),
+				"{invalid:?}"
+			);
+			config.auth.as_mut().unwrap().origin = None;
+		}
+	}
+
+	#[test]
+	fn an_override_cannot_replace_a_different_origin_issuer_or_mcp_audience() {
+		let mut config = bundled_config();
+		let supplied = Some("https://app.example.com");
+		let other = "https://other.example.com";
+		config.auth.as_mut().unwrap().origin = Some(other.into());
+		assert!(resolve_auth_origin(&config, supplied, false).is_err());
+		config.auth.as_mut().unwrap().origin = None;
+		config.auth.as_mut().unwrap().idp.as_mut().unwrap().issuer = Some(other.into());
+		assert!(resolve_auth_origin(&config, supplied, false).is_err());
+		let idp = config.auth.as_mut().unwrap().idp.as_mut().unwrap();
+		idp.issuer = None;
+		idp.audience = Some(other.into());
+		assert!(resolve_auth_origin(&config, supplied, false).is_err());
 	}
 }

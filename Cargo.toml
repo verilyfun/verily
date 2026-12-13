@@ -55,6 +55,7 @@ leptoskit_db_macros = { version = "=0.5.0", default-features = false }
 leptoskit_db_schema = { version = "=0.5.0", default-features = false }
 leptoskit_idp = { version = "=0.5.0", default-features = false }
 leptoskit_l10n = { version = "=0.5.0", default-features = false }
+leptoskit_mcp = { version = "=0.5.0", default-features = false }
 leptoskit_plugin_app_integrity = { version = "=0.5.0", default-features = false }
 leptoskit_plugin_camera = { version = "=0.5.0", default-features = false }
 leptoskit_plugin_crypto = { version = "=0.5.0", default-features = false }

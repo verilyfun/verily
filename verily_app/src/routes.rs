@@ -30,6 +30,8 @@ pub mod capture {
 		pub mod requirement;
 	}
 }
+#[path = "routes/consent.rs"]
+pub mod consent;
 #[path = "routes/index.rs"]
 pub mod index;
 #[path = "routes/_layout.rs"]
@@ -65,7 +67,9 @@ pub use actions::action::index::Action;
 pub use actions::new::NewAction;
 pub use apps::app::AppDetail;
 pub use capture::attempt::requirement::Capture;
+pub use consent::Consent;
 pub use r::request::VerifyRequest;
+pub use sign_in::SignIn;
 /// Every route in the app, one variant per route file. Parse a URL with
 /// `Route::parse`, and write one with `href`, through
 /// `leptoskit_router::Routable`.
@@ -77,6 +81,8 @@ pub enum Route {
 	Appeals,
 	/// `/apps`
 	Apps,
+	/// `/consent`
+	Consent(Consent),
 	/// `/create`
 	Create,
 	/// `/do`
@@ -90,7 +96,7 @@ pub enum Route {
 	/// `/settings`
 	Settings,
 	/// `/sign-in`
-	SignIn,
+	SignIn(SignIn),
 	/// `/actions/new`
 	NewAction,
 	/// `/actions/:action`
@@ -105,6 +111,16 @@ pub enum Route {
 	Capture(Capture),
 	/// `/*path?`
 	NotFound(::leptoskit_router::NotFound),
+}
+impl ::core::convert::From<Consent> for Route {
+	fn from(route: Consent) -> Self {
+		Self::Consent(route)
+	}
+}
+impl ::core::convert::From<SignIn> for Route {
+	fn from(route: SignIn) -> Self {
+		Self::SignIn(route)
+	}
 }
 impl ::core::convert::From<NewAction> for Route {
 	fn from(_: NewAction) -> Self {
@@ -168,10 +184,11 @@ const _: () = ::leptoskit_router::__private::require_field(
 );
 /// Each route's pattern, in the order of the variants: what its href
 /// writes.
-const PATTERNS: [::leptoskit_router::Pattern; 17] = [
+const PATTERNS: [::leptoskit_router::Pattern; 18] = [
 	::leptoskit_router::Pattern::new(&[]),
 	::leptoskit_router::Pattern::new(&[::leptoskit_router::Segment::Static("appeals")]),
 	::leptoskit_router::Pattern::new(&[::leptoskit_router::Segment::Static("apps")]),
+	::leptoskit_router::Pattern::new(&[::leptoskit_router::Segment::Static("consent")]),
 	::leptoskit_router::Pattern::new(&[::leptoskit_router::Segment::Static("create")]),
 	::leptoskit_router::Pattern::new(&[::leptoskit_router::Segment::Static("do")]),
 	::leptoskit_router::Pattern::new(&[::leptoskit_router::Segment::Static("link")]),
@@ -213,7 +230,7 @@ const PATTERNS: [::leptoskit_router::Pattern; 17] = [
 const ROUTES: [(
 	::leptoskit_router::__private::Shape,
 	::leptoskit_router::__private::ReadRoute<Route>,
-); 17] = [
+); 18] = [
 	(
 		::leptoskit_router::__private::Shape::new(&[], &[]),
 		|_, _| ::core::option::Option::Some(Route::Index),
@@ -231,6 +248,17 @@ const ROUTES: [(
 			&[],
 		),
 		|_, _| ::core::option::Option::Some(Route::Apps),
+	),
+	(
+		::leptoskit_router::__private::Shape::new(
+			&[::leptoskit_router::Segment::Static("consent")],
+			&[],
+		),
+		|captures, url| {
+			::leptoskit_router::__private::decode(captures, url)
+				.ok()
+				.map(Route::Consent)
+		},
 	),
 	(
 		::leptoskit_router::__private::Shape::new(
@@ -279,7 +307,11 @@ const ROUTES: [(
 			&[::leptoskit_router::Segment::Static("sign-in")],
 			&[],
 		),
-		|_, _| ::core::option::Option::Some(Route::SignIn),
+		|captures, url| {
+			::leptoskit_router::__private::decode(captures, url)
+				.ok()
+				.map(Route::SignIn)
+		},
 	),
 	(
 		::leptoskit_router::__private::Shape::new(
@@ -389,20 +421,21 @@ impl ::leptoskit_router::Routable for Route {
 			Self::Index => PATTERNS[0].static_href(),
 			Self::Appeals => PATTERNS[1].static_href(),
 			Self::Apps => PATTERNS[2].static_href(),
-			Self::Create => PATTERNS[3].static_href(),
-			Self::Do => PATTERNS[4].static_href(),
-			Self::Link => PATTERNS[5].static_href(),
-			Self::Me => PATTERNS[6].static_href(),
-			Self::Reviews => PATTERNS[7].static_href(),
-			Self::Settings => PATTERNS[8].static_href(),
-			Self::SignIn => PATTERNS[9].static_href(),
-			Self::NewAction => PATTERNS[10].static_href(),
-			Self::Action(route) => PATTERNS[11].href(route),
-			Self::AppDetail(route) => PATTERNS[12].href(route),
-			Self::VerifyRequest(route) => PATTERNS[13].href(route),
-			Self::EditAction(route) => PATTERNS[14].href(route),
-			Self::Capture(route) => PATTERNS[15].href(route),
-			Self::NotFound(route) => PATTERNS[16].href(route),
+			Self::Consent(route) => PATTERNS[3].href(route),
+			Self::Create => PATTERNS[4].static_href(),
+			Self::Do => PATTERNS[5].static_href(),
+			Self::Link => PATTERNS[6].static_href(),
+			Self::Me => PATTERNS[7].static_href(),
+			Self::Reviews => PATTERNS[8].static_href(),
+			Self::Settings => PATTERNS[9].static_href(),
+			Self::SignIn(route) => PATTERNS[10].href(route),
+			Self::NewAction => PATTERNS[11].static_href(),
+			Self::Action(route) => PATTERNS[12].href(route),
+			Self::AppDetail(route) => PATTERNS[13].href(route),
+			Self::VerifyRequest(route) => PATTERNS[14].href(route),
+			Self::EditAction(route) => PATTERNS[15].href(route),
+			Self::Capture(route) => PATTERNS[16].href(route),
+			Self::NotFound(route) => PATTERNS[17].href(route),
 		}
 	}
 }
@@ -417,6 +450,8 @@ pub fn axum_route_list() -> ::std::vec::Vec<::std::string::String> {
 		::leptoskit_router::Pattern::new(&[::leptoskit_router::Segment::Static("appeals")])
 			.axum_path(),
 		::leptoskit_router::Pattern::new(&[::leptoskit_router::Segment::Static("apps")])
+			.axum_path(),
+		::leptoskit_router::Pattern::new(&[::leptoskit_router::Segment::Static("consent")])
 			.axum_path(),
 		::leptoskit_router::Pattern::new(&[::leptoskit_router::Segment::Static("create")])
 			.axum_path(),
@@ -505,6 +540,22 @@ impl ::leptoskit_router::Render for Route {
 			Self::Apps => {
 				let view = ::leptoskit_router::__private::IntoView::into_view(apps::index::Page(
 					navigation,
+				));
+				::leptoskit_router::__private::IntoView::into_view({
+					let view = ::leptoskit_router::__private::IntoView::into_view(layout::Layout(
+						::leptoskit_router::__private::Fragment::new().with(view),
+						navigation,
+						self,
+					));
+					::leptoskit_router::navigators::IntoNavigator::into_navigator(
+						layout::navigator(),
+					)
+					.shell(view, navigation, self)
+				})
+			}
+			Self::Consent(route) => {
+				let view = ::leptoskit_router::__private::IntoView::into_view(consent::Page(
+					route, navigation,
 				));
 				::leptoskit_router::__private::IntoView::into_view({
 					let view = ::leptoskit_router::__private::IntoView::into_view(layout::Layout(
@@ -625,8 +676,8 @@ impl ::leptoskit_router::Render for Route {
 					.shell(view, navigation, self)
 				})
 			}
-			Self::SignIn => {
-				let view = ::leptoskit_router::__private::IntoView::into_view(sign_in::Page());
+			Self::SignIn(route) => {
+				let view = ::leptoskit_router::__private::IntoView::into_view(sign_in::Page(route));
 				::leptoskit_router::__private::IntoView::into_view({
 					let view = ::leptoskit_router::__private::IntoView::into_view(layout::Layout(
 						::leptoskit_router::__private::Fragment::new().with(view),

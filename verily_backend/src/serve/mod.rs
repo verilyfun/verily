@@ -23,6 +23,7 @@ mod apps;
 mod attempts;
 mod attest;
 pub(crate) mod catalogue;
+pub(crate) mod mcp;
 mod moderation;
 mod review;
 mod rewards_ops;

@@ -476,6 +476,7 @@ in
         }
         export VERILY_POSTGRES_PORT="$(free_port 18191)"
         export VERILY_KIT_PORT="$(free_port 18184)"
+        export VERILY_AUTH_ORIGIN="https://verily-image-check.example.test"
         secret() { openssl rand -base64 "$1"; }
         key_b64="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
         export AUTH_ENCRYPTION_KEYS="2026-12:''${key_b64}"
