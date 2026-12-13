@@ -41,12 +41,19 @@ pub fn Page(route: &Action, navigation: &Navigation) -> Element {
 		action_id: action_id.clone(),
 	});
 	let navigation = navigation.clone();
+	let journey = crate::routes::r::request::Journey::current();
 	let begin = use_mutation(
 		mutation_scope::<BeginAttempt>().with_on_success(move |args| {
-			navigation.navigate(Capture {
-				attempt: args.data.attempt_id,
-				requirement: args.data.requirement_id,
-			});
+			let current = navigation.current();
+			if matches!(&current, crate::Route::Action(route) if route.action == args.variables.action_id)
+			{
+				let next = crate::Route::Capture(Capture {
+					attempt: args.data.attempt_id,
+					requirement: args.data.requirement_id,
+				});
+				journey.advance(&current, &next);
+				navigation.navigate(next);
+			}
 		}),
 	);
 	View()

@@ -201,20 +201,15 @@ fn code_action(label: &str, working: bool, on_press: impl Fn() + Send + Sync + '
 // Only a local partner request can replace the ordinary provider destination.
 fn provider_return(route: Option<Route>) -> String {
 	use leptoskit_router::Routable as _;
-	if matches!(route, Some(Route::Link)) {
-		return "/link".to_owned();
+	match route {
+		Some(Route::Link(link)) if link == crate::Link::default() || link.request().is_some() => {
+			Route::Link(link).href().as_str().to_owned()
+		}
+		Some(Route::VerifyRequest(request)) if request.valid() => {
+			Route::VerifyRequest(request).href().as_str().to_owned()
+		}
+		_ => "/do".to_owned(),
 	}
-	if let Some(Route::VerifyRequest(request)) = route
-		&& !request.request.is_empty()
-		&& request.request.len() <= 64
-		&& request
-			.request
-			.bytes()
-			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-	{
-		return Route::VerifyRequest(request).href().as_str().to_owned();
-	}
-	"/do".to_owned()
 }
 
 fn form(navigation: Option<&Navigation>) -> Element {
@@ -744,6 +739,36 @@ mod tests {
 		);
 		assert!(ui.find(&button("Resend code")).is_err());
 		assert!(ui.find(&button("Use a different email")).is_err());
+	}
+
+	#[test]
+	fn provider_continues_only_a_valid_local_link() {
+		let nav = crate::Navigation::new(crate::initial_route(
+			"/link?app=hiker&redirect_uri=https%3A%2F%2Fhiker.example%2Fcb%3Fa%3D1%26b%3D2&state=+a%2Bb%26%3D%25+&return_to=//other.example",
+		));
+		let path = provider_return(Some(nav.current()));
+		assert!(path.starts_with("/link?") && !path.contains("other.example"));
+		assert_eq!(crate::initial_route(&path), nav.current());
+		for url in [
+			"/link?app=hiker&app=x&redirect_uri=demo://cb",
+			"/sign-in?return_to=//other.example",
+		] {
+			nav.replace(crate::initial_route(url));
+			assert_eq!(provider_return(Some(nav.current())), "/do");
+		}
+	}
+
+	#[test]
+	fn provider_keeps_only_the_local_request_id() {
+		let nav =
+			crate::Navigation::new(crate::initial_route("/r/req_99?return_to=//elsewhere.test"));
+		assert_eq!(provider_return(Some(nav.current())), "/r/req_99");
+		for request in ["../outside", "id?next=x", "a/b", "", &"a".repeat(129)] {
+			nav.replace(crate::VerifyRequest {
+				request: request.into(),
+			});
+			assert_eq!(provider_return(Some(nav.current())), "/do");
+		}
 	}
 
 	fn error(code: &str) -> ErrorResponse {

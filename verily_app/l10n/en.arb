@@ -1467,7 +1467,7 @@
   "@appsBackToApps": {
     "description": "Button that returns to the Apps list."
   },
-  "appsRevokedNotice": "This app was revoked. Its keys no longer work and its actions are paused.",
+  "appsRevokedNotice": "This app was revoked. Its keys no longer work and people can no longer link their accounts to it.",
   "@appsRevokedNotice": {
     "description": "Shown on a revoked App's page."
   },
@@ -1553,7 +1553,7 @@
       }
     }
   },
-  "appsRevokeAppBody": "Its keys stop working right away, and every action it confirms is paused. This can't be undone.",
+  "appsRevokeAppBody": "Its keys stop working and people can no longer link their accounts to it. This can't be undone.",
   "@appsRevokeAppBody": {
     "description": "Explains revoking an App."
   },
@@ -2085,6 +2085,32 @@
         "type": "String"
       }
     }
+  },
+  "actionAppLinkFirst": "Open {appName} and link your Verily account. Then come back and check again.",
+  "@actionAppLinkFirst": {
+    "description": "How to connect the account before partner confirmation.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "actionAppWait": "Finish this step in {appName}, then check again here. Only {appName} can confirm it.",
+  "@actionAppWait": {
+    "description": "A linked participant is waiting for the partner to confirm.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "actionAppCheckAgain": "Check again",
+  "@actionAppCheckAgain": {
+    "description": "Read the partner confirmation status again."
+  },
+  "actionStepApp": "Get confirmation from the app",
+  "@actionStepApp": {
+    "description": "Instruction for proof confirmed by another app."
   },
   "actionAppUnavailable": "{appName} isn't confirming actions any more, so this one can't be done right now.",
   "@actionAppUnavailable": {
@@ -4614,9 +4640,9 @@
       }
     }
   },
-  "verifyRequestSharesResult": "Whether your proof passed and when the result was issued.",
+  "verifyRequestSharesResult": "The result can include when it was issued and IDs for the request, action and attempt. This request doesn’t share proof files or your exact location.",
   "@verifyRequestSharesResult": {
-    "description": "The app receives the outcome and its timestamp, which may differ from the capture time."
+    "description": "What a signed receipt or result notification can contain."
   },
   "verifyRequestSharesPlace": "Whether you were inside their place. Never where you were.",
   "@verifyRequestSharesPlace": {
@@ -4642,9 +4668,9 @@
       }
     }
   },
-  "verifyRequestSharesSubject": "If your proof passes, the result includes the ID {app} supplied for you. If the app supplied no ID, the result includes your Verily account ID.",
+  "verifyRequestSharesSubject": "If {app} supplied an ID, Verily returns it. Otherwise, Verily can include an ID just for this app if you’ve linked it. Accepting doesn’t link your account.",
   "@verifyRequestSharesSubject": {
-    "description": "Before acceptance, explain that a verified result uses the ID supplied by the requesting app or, if absent, the participant's Verily account ID.",
+    "description": "When an app-supplied or linked ID can be shared.",
     "placeholders": {
       "app": {
         "type": "String",
@@ -4786,9 +4812,9 @@
       }
     }
   },
-  "verifyRequestDeclineInstead": "Decline instead",
+  "verifyRequestDeclineInstead": "Cancel this request",
   "@verifyRequestDeclineInstead": {
-    "description": "Turns the request down after accepting, before any proof is sent."
+    "description": "Closes a request the participant already accepted."
   },
   "verifyRequestTryAgain": "Try again",
   "@verifyRequestTryAgain": {
@@ -4840,7 +4866,7 @@
   "@verifyRequestDeclinedTitle": {
     "description": "Shown after turning a request down."
   },
-  "verifyRequestDeclinedBody": "Returning you to {app}. Nothing was captured or shared.",
+  "verifyRequestDeclinedBody": "You haven’t claimed this request. Returning to {app} tells them you declined. The request stays open.",
   "@verifyRequestDeclinedBody": {
     "description": "Shown after turning a request down.",
     "placeholders": {
@@ -4982,22 +5008,6 @@
   "@appLinkHeaderTitle": {
     "description": "Header of the page another app opens to link with Verily."
   },
-  "appLinkInstructions": "Enter the app ID and return address from the other app. Then choose whether to link.",
-  "@appLinkInstructions": {
-    "description": "Where to get both details when the link request is incomplete."
-  },
-  "appLinkSlugLabel": "App ID",
-  "@appLinkSlugLabel": {
-    "description": "The app's registered slug, not its display name."
-  },
-  "appLinkSlugHint": "sunrise-run-club",
-  "@appLinkSlugHint": {
-    "description": "Example of a lowercase app slug with hyphens."
-  },
-  "appLinkDestination": "Check the return address",
-  "@appLinkDestination": {
-    "description": "Heading for the full address to review before approving a link."
-  },
   "appLinkAsks": "{app} wants to link with your Verily account",
   "@appLinkAsks": {
     "description": "The headline of a link request.",
@@ -5028,9 +5038,9 @@
       }
     }
   },
-  "appLinkSharesSubject": "When {app} uses your code, it gets your Verily account ID, an ID for this link, and the user ID it supplied.",
+  "appLinkSharesSubject": "If you agree, {app} gets an ID just for this app. Linking keeps your Verily account ID private.",
   "@appLinkSharesSubject": {
-    "description": "Before approval, list the IDs returned when the app exchanges a link code, including the participant's Verily account ID.",
+    "description": "What the App receives when linked.",
     "placeholders": {
       "app": {
         "type": "String",
@@ -5038,9 +5048,25 @@
       }
     }
   },
-  "appLinkSharesNothingElse": "Linking doesn't share your proof, payouts, or other linked apps.",
+  "appLinkSharesNothingElse": "Linking doesn't share your email, proof or payouts.",
   "@appLinkSharesNothingElse": {
-    "description": "What the link exchange itself does not share with the app."
+    "description": "What the App does not receive."
+  },
+  "appLinkLoading": "Checking this link…",
+  "@appLinkLoading": {
+    "description": "Checking the partner's registered address."
+  },
+  "appLinkDestination": "After either choice, you'll return here",
+  "@appLinkDestination": {
+    "description": "Introduces the full registered return address."
+  },
+  "appLinkReturning": "Returning to the app…",
+  "@appLinkReturning": {
+    "description": "The browser is opening the registered address."
+  },
+  "appLinkBrowser": "Open this link in your browser to continue.",
+  "@appLinkBrowser": {
+    "description": "Account links need a browser."
   },
   "appLinkApprove": "Link {app}",
   "@appLinkApprove": {
@@ -5908,7 +5934,7 @@
   "@appsSecretNone": {
     "description": "The App has never been issued a signing secret."
   },
-  "appsSecretHelp": "Rotate it if it may have leaked. The old secret keeps signing for 24 hours, so nothing is missed.",
+  "appsSecretHelp": "The previous secret keeps signing for 24 hours or until you rotate again, whichever comes first.",
   "@appsSecretHelp": {
     "description": "Explains rotating a signing secret."
   },

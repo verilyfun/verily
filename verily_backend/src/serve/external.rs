@@ -1,0 +1,559 @@
+//! A participant can read the status of app proof. Only the partner bound
+//! to the published requirement can supply a decision.
+
+use chrono::{Duration, Utc};
+use leptoskit_db::Id;
+use leptoskit_db::Read;
+use leptoskit_db::Tx;
+use leptoskit_db::{Statement, Value};
+use leptoskit_rpc as rpc;
+use leptoskit_rpc::server::jobs::{JobRow, JobState};
+use verily_api::AppProofPhase;
+use verily_api::AttemptStatus;
+use verily_rewards::schema::ActionRow;
+use verily_shared::ActionRequirementKind;
+use verily_shared::ActionRequirementView;
+use verily_shared::AppVerificationMode;
+use verily_shared::EvidenceDecisionStatus;
+use verily_verification::binding::sha256_hex;
+
+use super::Backend;
+use super::apps::check_accounts;
+use super::apps::unsafe_display_char;
+use super::attempts::owned_attempt;
+use super::attempts::period_key;
+use super::attempts::status_of;
+use super::backend;
+use super::catalogue::is_open;
+use super::me;
+use super::parse_id;
+use super::record_decision;
+use super::require_active;
+use super::requirements;
+use super::settle;
+use crate::schema::Attempt;
+use crate::schema::Evidence;
+use crate::schema::NewEvidence;
+use crate::schema::NewVerilyAppConfirmationRow;
+use crate::schema::NewVerilyAppPullCheckRow;
+use crate::schema::VerilyAppConfirmationRow;
+use crate::schema::VerilyAppLinkRow;
+use crate::schema::VerilyAppPullCheckRow;
+use crate::schema::VerilyAppRow;
+
+fn unavailable() -> rpc::Error {
+	rpc::Error::not_found("appProofUnavailable")
+}
+
+pub(super) fn requirement(rules: &[ActionRequirementView]) -> rpc::Result<&ActionRequirementView> {
+	match rules {
+		[rule]
+			if rule.kind == ActionRequirementKind::ExternalApp
+				&& rule.is_required
+				&& rule.app_id.is_some() =>
+		{
+			Ok(rule)
+		}
+		_ => Err(unavailable()),
+	}
+}
+
+pub(crate) fn bound_rule(
+	action: &ActionRow,
+	app: &VerilyAppRow,
+) -> rpc::Result<ActionRequirementView> {
+	let rules = requirements(action)?;
+	let rule = requirement(&rules)?;
+	if !app.active || action.creator_id != app.owner_id.uuid() || rule.app_id != Some(app.id.uuid())
+	{
+		return Err(unavailable());
+	}
+	Ok(rule.clone())
+}
+
+async fn external_link(
+	db: &impl Read,
+	app: &VerilyAppRow,
+	external_id: &str,
+) -> rpc::Result<Option<VerilyAppLinkRow>> {
+	if external_id.trim().is_empty()
+		|| external_id.trim() != external_id
+		|| external_id.chars().any(char::is_control)
+	{
+		return Ok(None);
+	}
+	let mut links = VerilyAppLinkRow::query()
+		.filter(|l| l.app_id.eq(app.id) & l.external_user_id.eq(external_id.to_owned()))
+		.limit(2)
+		.all(db)
+		.await?;
+	Ok(if links.len() == 1 { links.pop() } else { None })
+}
+
+/// Both directions must be unambiguous, including for legacy mappings.
+async fn eligible_link(
+	db: &impl Read,
+	app: &VerilyAppRow,
+	attempt: &Attempt,
+) -> rpc::Result<Option<VerilyAppLinkRow>> {
+	if app.owner_id == attempt.participant_id {
+		return Err(unavailable());
+	}
+	require_active(db, app.owner_id).await?;
+	require_active(db, attempt.participant_id).await?;
+	check_accounts(db, attempt.participant_id, app.owner_id).await?;
+	let Some(link) = crate::jobs::creator_link(db, app, attempt).await? else {
+		return Ok(None);
+	};
+	Ok(external_link(db, app, &link.external_user_id)
+		.await?
+		.filter(|other| other.id == link.id))
+}
+
+pub(super) async fn confirming_app(
+	db: &impl Read,
+	action: &ActionRow,
+	rules: &[ActionRequirementView],
+) -> rpc::Result<VerilyAppRow> {
+	let rule = requirement(rules)?;
+	let app_id = rule.app_id.ok_or_else(unavailable)?;
+	let app = VerilyAppRow::get(db, Id::from_uuid(app_id)).await?;
+	if !app.active
+		|| action.creator_id != app.owner_id.uuid()
+		|| app.name.chars().any(unsafe_display_char)
+		|| (rule.app_verification_mode == Some(AppVerificationMode::Pull) && !can_pull(&app))
+	{
+		return Err(unavailable());
+	}
+	Ok(app)
+}
+
+fn can_pull(app: &VerilyAppRow) -> bool {
+	app.webhook_identity().is_some()
+		&& app
+			.webhook_url
+			.as_deref()
+			.is_some_and(|url| crate::partner_http::validate_outbound_url(url).is_ok())
+}
+
+pub(crate) const PULL_LIFETIME: Duration = Duration::hours(24);
+
+// A link can be revoked and recreated within the same timestamp tick.
+// Bind the durable job to the original link, including its partner mapping.
+fn pull_key(check: &VerilyAppPullCheckRow, link: &VerilyAppLinkRow) -> String {
+	let binding = format!(
+		"{}:{}:{}:{}:{}:{}",
+		check.id,
+		check.attempt_id,
+		check.requirement_id,
+		check.app_id,
+		link.id,
+		link.external_user_id
+	);
+	format!("verily:pull:{}", sha256_hex(binding.as_bytes()))
+}
+
+async fn current_job(
+	db: &impl Read,
+	check: &VerilyAppPullCheckRow,
+	link: &VerilyAppLinkRow,
+) -> rpc::Result<bool> {
+	let key = pull_key(check, link);
+	Ok(JobRow::query()
+		.filter(|job| {
+			job.key.eq(key) & job.state.ne(JobState::Failed) & job.state.ne(JobState::Cancelled)
+		})
+		.exists(db)
+		.await?)
+}
+
+async fn latest_check(
+	db: &impl Read,
+	app: &VerilyAppRow,
+	attempt: &Attempt,
+	rule: &ActionRequirementView,
+) -> rpc::Result<Option<VerilyAppPullCheckRow>> {
+	Ok(VerilyAppPullCheckRow::query()
+		.filter(|r| {
+			r.attempt_id.eq(attempt.id)
+				& r.app_id.eq(app.id)
+				& r.requirement_id.eq(rule.id.to_string())
+		})
+		.order_by(|r| r.created_at.desc())
+		.order_by(|r| r.id.desc())
+		.first(db)
+		.await?)
+}
+
+/// Phone proof returns None. For app proof the name is public, but an
+/// unlinked participant gets no status until they connect their account.
+pub async fn app_proof_status(
+	cx: &rpc::QueryCx,
+	attempt_id: String,
+	requirement_id: String,
+) -> rpc::Result<Option<(String, AppProofPhase)>> {
+	let participant = me(cx.context())?;
+	let attempt = owned_attempt(cx.db(), participant, &attempt_id).await?;
+	let action = ActionRow::get(cx.db(), attempt.action_id).await?;
+	let rules = requirements(&action)?;
+	let id = parse_id(&requirement_id)?;
+	let rule = rules
+		.iter()
+		.find(|rule| rule.id == id)
+		.ok_or_else(unavailable)?;
+	if rule.kind != ActionRequirementKind::ExternalApp {
+		return Ok(None);
+	}
+	let app = confirming_app(cx.db(), &action, &rules).await?;
+	let now = Utc::now();
+	let status = status_of(&attempt.status);
+	if status == AttemptStatus::CollectingEvidence
+		&& (!is_open(&action, now) || period_key(&action, now) != attempt.period_key)
+	{
+		return Err(unavailable());
+	}
+	// Account eligibility needs an elevated read only after checking ownership.
+	let system = cx
+		.db()
+		.connection()
+		.system("check linked participant and partner eligibility");
+	let Some(link) = eligible_link(&system, &app, &attempt).await? else {
+		return Ok(Some((app.name, AppProofPhase::LinkFirst)));
+	};
+	let phase = if status != AttemptStatus::CollectingEvidence {
+		if status == AttemptStatus::Rejected
+			&& let Some(evidence) = super::attempts::evidence_for(cx.db(), &attempt, rule).await?
+			&& super::attempts::decision_history(evidence.id)
+				.first(cx.db())
+				.await?
+				.is_some_and(|d| d.reason_code == "app_verification_expired")
+		{
+			AppProofPhase::Expired
+		} else {
+			AppProofPhase::Outcome(status)
+		}
+	} else if rule.app_verification_mode == Some(AppVerificationMode::Pull) {
+		match latest_check(cx.db(), &app, &attempt, rule).await? {
+			None => AppProofPhase::Ready,
+			Some(row) if row.status == "pending" && current_job(&system, &row, &link).await? => {
+				AppProofPhase::Checking
+			}
+			Some(row) if matches!(row.status.as_str(), "pending" | "failed") => {
+				AppProofPhase::Retry
+			}
+			_ => return Err(unavailable()),
+		}
+	} else {
+		AppProofPhase::AwaitPush
+	};
+	Ok(Some((app.name, phase)))
+}
+
+/// The serializable mutation deduplicates the check and enqueues its first
+/// call atomically. No participant-supplied address or verdict crosses here.
+pub async fn request_app_verification(
+	cx: &rpc::MutationCx,
+	attempt_id: String,
+	requirement_id: String,
+	reference: Option<String>,
+) -> rpc::Result<()> {
+	let participant = me(cx.context())?;
+	let attempt = owned_attempt(cx.tx(), participant, &attempt_id).await?;
+	let action = ActionRow::get(cx.tx(), attempt.action_id).await?;
+	let rules = requirements(&action)?;
+	let rule = requirement(&rules)?;
+	let app = confirming_app(cx.tx(), &action, &rules).await?;
+	let system = cx
+		.tx()
+		.system("check eligibility for the participant's app proof")?;
+	check_pull(
+		&system,
+		backend(cx.context())?,
+		&attempt,
+		&action,
+		rule,
+		&requirement_id,
+	)
+	.await?;
+	let link = eligible_link(&system, &app, &attempt)
+		.await?
+		.ok_or_else(unavailable)?;
+	let note = reference.as_deref().unwrap_or_default();
+	if !verily_api::valid_pull_reference(note) {
+		return Err(rpc::Error::invalid("invalidReference"));
+	}
+	if let Some(mut row) = latest_check(cx.tx(), &app, &attempt, rule).await? {
+		match row.status.as_str() {
+			"pending" if current_job(&system, &row, &link).await? => return Ok(()),
+			"pending" => {
+				// A replacement link cannot inherit the original request.
+				"failed".clone_into(&mut row.status);
+				row.save(cx.tx()).await?;
+			}
+			"failed" => {}
+			_ => return Err(unavailable()),
+		}
+	}
+	// Limit across actions, including old attempts and replacement links.
+	let over_limit = Statement::new(
+		"SELECT c.id FROM verily_app_pull_checks c JOIN attempts a ON a.id = c.attempt_id
+			WHERE a.participant_id = $1 AND c.app_id = $2 AND c.created_at >= $3
+			LIMIT 1 OFFSET 19",
+		vec![
+			Value::Uuid(participant.uuid()),
+			Value::Uuid(app.id.uuid()),
+			Value::Timestamp(Utc::now() - Duration::hours(1)),
+		],
+	)
+	.reads::<Attempt>()
+	.reads::<VerilyAppPullCheckRow>()
+	.fetch(&system)
+	.await?;
+	if !over_limit.is_empty() {
+		return Err(rpc::Error::conflict("rateLimited"));
+	}
+	let row = NewVerilyAppPullCheckRow {
+		app_id: app.id,
+		attempt_id: attempt.id,
+		requirement_id: rule.id.to_string(),
+		status: "pending".to_owned(),
+		attempts: 0,
+	}
+	.insert(cx.tx())
+	.await?;
+	cx.enqueue(crate::jobs::AskPartner {
+		check_id: row.id,
+		reference: (!note.trim().is_empty()).then(|| note.trim().to_owned()),
+	})
+	.key(pull_key(&row, &link))
+	.await?;
+	Ok(())
+}
+
+/// Called inside the serializable transaction that authenticated the key.
+/// The receipt key is app-wide. An exact retry must also match the evidence
+/// pinned to this link and attempt, never a later period or a replacement link.
+pub(crate) async fn confirm(
+	tx: &Tx,
+	backend: &Backend,
+	app: &VerilyAppRow,
+	body: &crate::partner_http::ConfirmationBody,
+) -> rpc::Result<Id<VerilyAppConfirmationRow>> {
+	let external_id = body.external_user_id.as_str();
+	let key = body.idempotency_key.as_str();
+	let verified = body.verified;
+	let action = ActionRow::get(tx, Id::from_uuid(body.action_id)).await?;
+	let rule = bound_rule(&action, app)?;
+	let pull = rule.app_verification_mode == Some(AppVerificationMode::Pull);
+	if pull && body.attempt.is_none() {
+		return Err(unavailable());
+	}
+	let link = external_link(tx, app, external_id)
+		.await?
+		.ok_or_else(unavailable)?;
+	let now = Utc::now();
+	let period = period_key(&action, now);
+	let mut attempt = Attempt::query()
+		.filter(|a| {
+			a.action_id.eq(action.id)
+				& a.participant_id.eq(link.account_id)
+				& a.period_key.eq(period)
+		})
+		.first(tx)
+		.await?
+		.ok_or_else(unavailable)?;
+	if body.attempt.is_some_and(|id| id != attempt.id.uuid()) {
+		return Err(unavailable());
+	}
+	eligible_link(tx, app, &attempt)
+		.await?
+		.ok_or_else(unavailable)?;
+	let previous = VerilyAppConfirmationRow::query()
+		.filter(|r| r.app_id.eq(app.id) & r.idempotency_key.eq(key.to_owned()))
+		.limit(2)
+		.all(tx)
+		.await?;
+	let digest = |id: Id<VerilyAppConfirmationRow>| {
+		sha256_hex(
+			format!(
+				"verily:confirmation:{id}:{}:{}:{}",
+				link.id, attempt.id, rule.id
+			)
+			.as_bytes(),
+		)
+	};
+	if !previous.is_empty() {
+		if let [row] = previous.as_slice()
+			&& row.action_id == action.id
+			&& row.external_user_id == external_id
+			&& row.verified == verified
+			&& Evidence::query()
+				.filter(|e| {
+					e.attempt_id.eq(attempt.id)
+						& e.requirement_key.eq(rule.id.to_string())
+						& e.sha256_digest.eq(Some(digest(row.id)))
+				})
+				.exists(tx)
+				.await?
+		{
+			return Ok(row.id);
+		}
+		return Err(rpc::Error::conflict("confirmationConflict"));
+	}
+	if !is_open(&action, now) || attempt.status != "collecting_evidence" {
+		return Err(rpc::Error::conflict("attemptClosed"));
+	}
+	if !pull && verified {
+		super::moderation::check_safety(tx, backend, &attempt).await?;
+	}
+	if pull {
+		// Only a partner that returned pending can follow up for this attempt.
+		let mut check = latest_check(tx, app, &attempt, &rule)
+			.await?
+			.filter(|c| {
+				c.status == "pending" && c.attempts > 0 && c.created_at + PULL_LIFETIME > Utc::now()
+			})
+			.ok_or_else(unavailable)?;
+		pull_target(tx, backend, &check).await?;
+		if verified { "verified" } else { "rejected" }.clone_into(&mut check.status);
+		check.save(tx).await?;
+	}
+	let row = NewVerilyAppConfirmationRow {
+		app_id: app.id,
+		action_id: action.id,
+		external_user_id: external_id.to_owned(),
+		idempotency_key: key.to_owned(),
+		verified,
+	}
+	.insert(tx)
+	.await?;
+	let hash = digest(row.id);
+	decide(
+		tx,
+		backend,
+		&mut attempt,
+		&rule.id.to_string(),
+		AppDecision::from_verdict(verified),
+		Some(hash),
+	)
+	.await?;
+	Ok(row.id)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AppDecision {
+	Accepted,
+	Rejected,
+	Expired,
+}
+
+impl AppDecision {
+	fn from_verdict(verified: bool) -> Self {
+		if verified {
+			Self::Accepted
+		} else {
+			Self::Rejected
+		}
+	}
+}
+
+/// Evidence, decision, settlement and the partner receipt or job update
+/// commit together. A duplicate must never append another decision.
+pub(crate) async fn decide(
+	tx: &Tx,
+	backend: &Backend,
+	attempt: &mut Attempt,
+	requirement_key: &str,
+	outcome: AppDecision,
+	confirmation_digest: Option<String>,
+) -> rpc::Result<()> {
+	let verifier = if confirmation_digest.is_some() {
+		"verily-app"
+	} else {
+		"verily-app-pull"
+	};
+	let evidence = NewEvidence {
+		attempt_id: attempt.id,
+		requirement_key: requirement_key.to_owned(),
+		kind: "external_app".to_owned(),
+		storage_path: None,
+		storage_version_id: None,
+		mime_type: None,
+		sha256_digest: confirmation_digest,
+		byte_length: None,
+		provenance_level: "basic".to_owned(),
+		capture_manifest: None,
+		capture_signature: None,
+		capture_public_key: None,
+		capture_key_id: None,
+		capture_key_storage: None,
+		captured_at: Utc::now(),
+	}
+	.insert(tx)
+	.await?;
+	let (decision, reason, summary) = match outcome {
+		AppDecision::Accepted => (
+			EvidenceDecisionStatus::Accepted,
+			"partner_verified",
+			"Confirmed by partner app.",
+		),
+		AppDecision::Rejected => (
+			EvidenceDecisionStatus::Rejected,
+			"partner_rejected",
+			"Rejected by partner app.",
+		),
+		AppDecision::Expired => (
+			EvidenceDecisionStatus::Rejected,
+			"app_verification_expired",
+			"Partner app did not answer in time.",
+		),
+	};
+	record_decision(tx, evidence.id, decision, verifier, reason, None, summary).await?;
+	settle(tx, backend, attempt).await?;
+	Ok(())
+}
+
+/// Validate a queued pull before disclosing a link and again after the
+/// network round trip. A stale check must never answer a push requirement.
+pub(crate) async fn pull_target(
+	db: &impl Read,
+	backend: &Backend,
+	row: &VerilyAppPullCheckRow,
+) -> rpc::Result<(Attempt, VerilyAppRow, VerilyAppLinkRow)> {
+	let app = VerilyAppRow::get(db, row.app_id).await?;
+	let attempt = Attempt::get(db, row.attempt_id).await?;
+	let action = ActionRow::get(db, attempt.action_id).await?;
+	let rule = bound_rule(&action, &app)?;
+	if !can_pull(&app) || row.status != "pending" {
+		return Err(unavailable());
+	}
+	check_pull(db, backend, &attempt, &action, &rule, &row.requirement_id).await?;
+	let link = eligible_link(db, &app, &attempt)
+		.await?
+		.filter(|link| link.created_at <= row.created_at)
+		.ok_or_else(unavailable)?;
+	if !current_job(db, row, &link).await? {
+		return Err(unavailable());
+	}
+	Ok((attempt, app, link))
+}
+
+async fn check_pull(
+	db: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	action: &ActionRow,
+	rule: &ActionRequirementView,
+	requirement_id: &str,
+) -> rpc::Result<()> {
+	let now = Utc::now();
+	if rule.id.to_string() != requirement_id
+		|| rule.app_verification_mode != Some(AppVerificationMode::Pull)
+		|| attempt.status != "collecting_evidence"
+		|| !is_open(action, now)
+		|| period_key(action, now) != attempt.period_key
+	{
+		return Err(unavailable());
+	}
+	super::moderation::check_safety(db, backend, attempt).await
+}

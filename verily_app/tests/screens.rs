@@ -8,6 +8,7 @@ use leptoskit::native::Role;
 use leptoskit::prelude::Tailwind;
 use leptoskit::rpc::Kind;
 use leptoskit::rpc::Operation;
+use leptoskit::rpc::client::query_scope;
 use leptoskit_router::NotFound;
 use leptoskit_router::Routable;
 use leptoskit_testing::Finder;
@@ -19,6 +20,7 @@ use verily_app::model::ProofKind;
 use verily_app::model::PublishOutcome;
 use verily_app::model::WalletChallenge;
 use verily_app::model::WalletLink;
+use verily_app::ops::AppProofStatus;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::ListAvailableActions;
 
@@ -29,6 +31,13 @@ fn catalogue_and_attempts_use_the_signed_in_app_client() {
 	assert_eq!(ListAvailableActions::SERVICE, None);
 	assert_eq!(BeginAttempt::KIND, Kind::Mutation);
 	assert_eq!(BeginAttempt::SERVICE, None);
+	assert_eq!(AppProofStatus::SERVICE, None);
+	assert_eq!(verily_app::ops::RequestAppVerification::SERVICE, None);
+	assert_eq!(verily_app::ops::DescribeAppLink::SERVICE, None);
+	assert_eq!(verily_app::ops::DecideAppLink::SERVICE, None);
+	assert_eq!(verily_app::ops::ReturnVerificationRequest::SERVICE, None);
+	assert_eq!(verily_app::ops::RotateAppWebhookSecret::SERVICE, None);
+	assert_eq!(verily_app::ops::RemoveAppRedirectUri::SERVICE, None);
 	let _ = ListAvailableActions {
 		filter: ActionFilter::Nearby,
 		latitude: None,
@@ -124,7 +133,7 @@ fn routes() -> [Route; 18] {
 		Route::VerifyRequest(verily_app::VerifyRequest {
 			request: "req-1".into(),
 		}),
-		Route::Link,
+		Route::Link(verily_app::Link::default()),
 		Route::Settings,
 		Route::NotFound(NotFound {
 			path: vec!["missing-page".into()],
@@ -167,7 +176,20 @@ fn every_screen_lays_out_at_phone_and_desktop_sizes() {
 		let owner = leptoskit::reactive::Owner::new();
 		owner.with(|| {
 			let navigation = verily_app::Navigation::new(route.clone());
-			let screen = verily_app::route(&verily_app::Shared::new(), &navigation);
+			let shared = verily_app::Shared::new();
+			if let Route::Capture(route) = &route {
+				shared.provide();
+				leptoskit::query::use_query_client().set_query_data(
+					&query_scope::<AppProofStatus>(),
+					AppProofStatus {
+						attempt_id: route.attempt.clone(),
+						requirement_id: route.requirement.clone(),
+					}
+					.into(),
+					None,
+				);
+			}
+			let screen = verily_app::route(&shared, &navigation);
 			assert!(!screen.children.is_empty(), "{route:?} has no content");
 			let mut tester = WidgetTester::new(move || screen.clone(), 320.0, 640.0).unwrap();
 			for (width, height, desktop) in [(320.0, 640.0, false), (1280.0, 850.0, true)] {

@@ -22,9 +22,15 @@ pub struct VerilyAppRow {
 	pub slug: String,
 	#[db(max_len = 512)]
 	pub webhook_url: Option<String>,
-	/// HMAC-SHA256 signing secret for outbound webhooks (never returned after create/rotate).
+	/// Pre-derivation credential, retained only through its first rotation overlap.
 	#[db(private, min_len = 1, max_len = 128)]
-	pub webhook_secret: String,
+	pub legacy_webhook_secret: Option<String>,
+	/// Zero only on upgraded rows. Derived versions advance by one per rotation.
+	pub webhook_secret_version: i64,
+	pub webhook_secret_rotated_at: Option<Timestamp>,
+	/// Fingerprint of the master that issued this version.
+	#[db(private, min_len = 64, max_len = 64)]
+	pub webhook_key_id: Option<String>,
 	pub active: bool,
 	#[db(created_at)]
 	pub created_at: Timestamp,
@@ -60,7 +66,12 @@ pub struct VerilyAppRedirectUriRow {
 }
 
 /// Durable link between a Verily account and an external partner user id.
-#[table(name = "verily_app_links", index(app_id), index(account_id))]
+#[table(
+	name = "verily_app_links",
+	index(app_id),
+	index(account_id),
+	unique(subject)
+)]
 pub struct VerilyAppLinkRow {
 	pub id: Id<VerilyAppLinkRow>,
 	#[db(on_delete = cascade)]
@@ -69,6 +80,9 @@ pub struct VerilyAppLinkRow {
 	pub account_id: Id<AuthAccount>,
 	#[db(min_len = 1, max_len = 128)]
 	pub external_user_id: String,
+	/// Server-issued pairwise identifier. Legacy links acquire one on exchange.
+	#[db(min_len = 26, max_len = 26)]
+	pub subject: Option<String>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 }

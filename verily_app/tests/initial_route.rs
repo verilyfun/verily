@@ -47,7 +47,11 @@ fn each_page_opens_at_its_own_path() {
 	);
 	assert_eq!(
 		initial_route("/link?app=demo&redirect_uri=myapp://cb"),
-		Route::Link
+		Route::Link(verily_app::Link {
+			app: vec!["demo".into()],
+			redirect_uri: vec!["myapp://cb".into()],
+			state: vec![],
+		})
 	);
 	assert_eq!(
 		initial_route("/actions/act_123"),
