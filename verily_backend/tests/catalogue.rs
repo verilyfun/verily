@@ -13,8 +13,10 @@ mod support;
 use support::*;
 use verily_api::ActionFilter;
 use verily_api::DraftInput;
+use verily_api::PhoneMotion;
 use verily_api::ProofKind;
 use verily_app::ops::GetAction;
+use verily_app::ops::GetDraft;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyActions;
 use verily_app::ops::PublishAction;
@@ -46,8 +48,70 @@ fn draft(title: &str) -> DraftInput {
 		radius_meters: 80,
 		reward_amount: String::new(),
 		proofs: vec![ProofKind::Photo],
+		proof_rules: Vec::new(),
+		schedule: None,
+		motion: None,
 		latitude: None,
 		longitude: None,
+	}
+}
+
+#[tokio::test]
+async fn phone_motion_edits_keep_the_target_even_when_an_older_client_omits_it() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let mut input = draft("Phone movement");
+	input.proofs = vec![ProofKind::Movement];
+	for target in [
+		None,
+		Some(PhoneMotion::Rotation { repetitions: 3 }),
+		Some(PhoneMotion::Rotation { repetitions: 20 }),
+		Some(PhoneMotion::Shake { repetitions: 2 }),
+		Some(PhoneMotion::Stillness { seconds: 29 }),
+		Some(PhoneMotion::Stillness { seconds: 20 }),
+	] {
+		input.motion = target;
+		for _ in 0..2 {
+			let saved = world
+				.call(&ada.identity, SaveAction { draft: input })
+				.await
+				.unwrap();
+			input = world
+				.call(
+					&ada.identity,
+					GetDraft {
+						action_id: saved.id,
+					},
+				)
+				.await
+				.unwrap();
+			assert_eq!(input.motion, target);
+			input.motion = None;
+		}
+	}
+}
+
+#[tokio::test]
+async fn phone_motion_rejects_invalid_targets_and_unrelated_proofs() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	for (kind, target) in [
+		(
+			ProofKind::Movement,
+			PhoneMotion::Rotation { repetitions: 0 },
+		),
+		(ProofKind::Movement, PhoneMotion::Shake { repetitions: 21 }),
+		(ProofKind::Movement, PhoneMotion::Stillness { seconds: 0 }),
+		(ProofKind::Movement, PhoneMotion::Stillness { seconds: 30 }),
+		(ProofKind::Video, PhoneMotion::Rotation { repetitions: 1 }),
+	] {
+		let mut input = draft("Phone movement");
+		input.proofs = vec![kind];
+		input.motion = Some(target);
+		assert_invalid(
+			world.call(&ada.identity, SaveAction { draft: input }).await,
+			"invalidMotion",
+		);
 	}
 }
 
