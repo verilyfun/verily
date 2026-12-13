@@ -6,6 +6,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::schema::VerilyAppLinkRow;
+use crate::webhook::WebhookKeys;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
@@ -21,6 +23,7 @@ use leptoskit_axum::axum::body::to_bytes;
 use leptoskit_axum::axum::extract::Path;
 use leptoskit_axum::axum::extract::Query;
 use leptoskit_axum::axum::extract::State;
+use leptoskit_axum::axum::extract::rejection::JsonRejection;
 use leptoskit_axum::axum::http::HeaderMap;
 use leptoskit_axum::axum::http::HeaderValue;
 use leptoskit_axum::axum::http::StatusCode;
@@ -32,6 +35,8 @@ use leptoskit_axum::axum::routing::get;
 use leptoskit_axum::axum::routing::post;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::Read;
+use leptoskit_rpc as rpc;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -44,13 +49,13 @@ use verily_verification::storage::LocalEvidenceQuery;
 
 use crate::schema::EvidenceUploadReservationRow;
 use crate::schema::NewVerificationRequestRow;
-use crate::schema::NewVerilyAppConfirmationRow;
 use crate::schema::NewVerilyAppLinkRow;
 use crate::schema::VerificationRequestRow;
 use crate::schema::VerilyAppKeyRow;
 use crate::schema::VerilyAppLinkCodeRow;
 use crate::schema::VerilyAppRow;
 use crate::serve::BackendHandle;
+use crate::serve::external;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -193,6 +198,9 @@ pub const fn is_forbidden_ip(ip: IpAddr) -> bool {
 				|| (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
 		}
 		IpAddr::V6(v6) => {
+			if let Some(v4) = v6.to_ipv4_mapped() {
+				return is_forbidden_ip(IpAddr::V4(v4));
+			}
 			v6.is_loopback()
 				|| v6.is_unspecified()
 				|| v6.is_multicast()
@@ -209,12 +217,59 @@ pub const fn is_forbidden_ip(ip: IpAddr) -> bool {
 /// Never panics because HMAC-SHA256 accepts keys of any length.
 #[must_use]
 pub fn sign_webhook_payload(secret: &str, timestamp: i64, payload: &[u8]) -> String {
+	format!("sha256={}", webhook_digest(secret, timestamp, payload))
+}
+
+fn webhook_digest(secret: &str, timestamp: i64, payload: &[u8]) -> String {
 	let mut mac =
 		HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any secret size");
 	mac.update(timestamp.to_string().as_bytes());
 	mac.update(b".");
 	mac.update(payload);
-	format!("sha256={}", hex_lower(&mac.finalize().into_bytes()))
+	hex_lower(&mac.finalize().into_bytes())
+}
+
+/// Durable event metadata comes from the job, never from the untrusted body.
+pub(crate) struct WebhookEvent<'a> {
+	pub kind: &'a str,
+	pub id: Option<uuid::Uuid>,
+	pub attempt: Option<i64>,
+}
+
+pub(crate) fn webhook_event_id(id: uuid::Uuid) -> String {
+	format!("vev_{}", URL_SAFE_NO_PAD.encode(id.as_bytes()))
+}
+
+impl WebhookEvent<'_> {
+	fn signed_request(
+		&self,
+		request: reqwest::RequestBuilder,
+		keys: &WebhookKeys,
+		now: chrono::DateTime<Utc>,
+		payload: &[u8],
+	) -> reqwest::RequestBuilder {
+		let ts = now.timestamp();
+		let current = webhook_digest(&keys.current, ts, payload);
+		let mut signature = format!("t={ts},v1={current}");
+		if let Some(previous) = keys.previous_at(now) {
+			signature.push_str(",v1=");
+			signature.push_str(&webhook_digest(previous, ts, payload));
+		}
+		let mut request = request
+			.header("content-type", "application/json")
+			.header("verily-event", self.kind)
+			.header("verily-signature", signature)
+			.header("x-verily-event", self.kind)
+			.header("x-verily-timestamp", ts.to_string())
+			.header("x-verily-signature-256", format!("sha256={current}"));
+		if let Some(id) = self.id {
+			request = request.header("verily-event-id", webhook_event_id(id));
+		}
+		if let Some(attempt) = self.attempt {
+			request = request.header("verily-delivery-attempt", attempt.to_string());
+		}
+		request.body(payload.to_vec())
+	}
 }
 
 /// Delivers one signed partner webhook with DNS resolution SSRF verification
@@ -230,6 +285,24 @@ pub async fn send_signed_webhook(
 	event_type: &str,
 	payload: &[u8],
 ) -> Result<u16, &'static str> {
+	let event = WebhookEvent {
+		kind: event_type,
+		id: None,
+		attempt: None,
+	};
+	let response = post_signed(url_str, &WebhookKeys::single(secret), event, payload).await?;
+	Ok(response.status().as_u16())
+}
+
+pub(crate) async fn post_signed(
+	url_str: &str,
+	keys: &WebhookKeys,
+	event: WebhookEvent<'_>,
+	payload: &[u8],
+) -> Result<reqwest::Response, &'static str> {
+	if keys.current.is_empty() {
+		return Err("webhook_secret_missing");
+	}
 	let parsed = validate_outbound_url(url_str)?;
 	let host = parsed.host_str().ok_or("missing_host")?;
 	let port = parsed.port_or_known_default().unwrap_or(443);
@@ -245,24 +318,17 @@ pub async fn send_signed_webhook(
 
 	let client = reqwest::Client::builder()
 		.timeout(Duration::from_secs(10))
+		.no_proxy()
 		.redirect(reqwest::redirect::Policy::none())
 		.resolve(host, pinned_addr)
 		.build()
 		.map_err(|_| "http_client_failed")?;
 
-	let ts = Utc::now().timestamp();
-	let sig = sign_webhook_payload(secret, ts, payload);
-	let response = client
-		.post(parsed)
-		.header("content-type", "application/json")
-		.header("x-verily-event", event_type)
-		.header("x-verily-timestamp", ts.to_string())
-		.header("x-verily-signature-256", sig)
-		.body(payload.to_vec())
+	event
+		.signed_request(client.post(parsed), keys, Utc::now(), payload)
 		.send()
 		.await
-		.map_err(|_| "delivery_failed")?;
-	Ok(response.status().as_u16())
+		.map_err(|_| "delivery_failed")
 }
 
 /// Strict verdict returned by a partner pull-check endpoint.
@@ -273,19 +339,35 @@ pub enum PullCheckVerdict {
 	Pending,
 }
 
-const MAX_PULL_CHECK_RESPONSE_BYTES: usize = 32 * 1024;
+const MAX_PULL_CHECK_RESPONSE_BYTES: usize = 4096;
 
 /// Parses a partner pull-check response under a strict schema (`{"verdict": ...}`).
 /// Rejects oversized bodies, non-JSON prose, or unknown verdicts.
 #[must_use]
 pub fn parse_pull_check_verdict(body: &[u8]) -> Option<PullCheckVerdict> {
-	if body.is_empty() || body.len() > MAX_PULL_CHECK_RESPONSE_BYTES {
+	#[derive(Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct Answer {
+		verdict: String,
+		#[serde(default, deserialize_with = "reason_code")]
+		reason: Option<String>,
+	}
+	fn reason_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+		String::deserialize(de).map(Some)
+	}
+	if body.len() > MAX_PULL_CHECK_RESPONSE_BYTES || !body.trim_ascii_start().starts_with(b"{") {
 		return None;
 	}
-	let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-	let obj = value.as_object()?;
-	let verdict = obj.get("verdict")?.as_str()?.trim();
-	match verdict {
+	let answer: Answer = serde_json::from_slice(body).ok()?;
+	if let Some(reason) = answer.reason
+		&& (!(1..=64).contains(&reason.len())
+			|| !reason
+				.bytes()
+				.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+	{
+		return None;
+	}
+	match answer.verdict.as_str() {
 		"accepted" => Some(PullCheckVerdict::Accepted),
 		"rejected" => Some(PullCheckVerdict::Rejected),
 		"pending" => Some(PullCheckVerdict::Pending),
@@ -294,7 +376,7 @@ pub fn parse_pull_check_verdict(body: &[u8]) -> Option<PullCheckVerdict> {
 }
 
 /// Sends one signed partner pull-check request (`x-verily-event: attempt.verify`)
-/// with DNS-pinned SSRF protection, zero redirects, and a 32 KiB response cap.
+/// with DNS-pinned SSRF protection, zero redirects, and a 4 KiB response cap.
 ///
 /// # Errors
 ///
@@ -305,38 +387,21 @@ pub async fn send_signed_pull_check(
 	secret: &str,
 	payload: &[u8],
 ) -> Result<(u16, Vec<u8>), &'static str> {
-	let parsed = validate_outbound_url(url_str)?;
-	let host = parsed.host_str().ok_or("missing_host")?;
-	let port = parsed.port_or_known_default().unwrap_or(443);
+	post_pull_check(url_str, &WebhookKeys::single(secret), None, payload).await
+}
 
-	let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-		.await
-		.map_err(|_| "dns_failed")?
-		.collect();
-	if addrs.is_empty() || addrs.iter().any(|addr| is_forbidden_ip(addr.ip())) {
-		return Err("private_ip_forbidden");
-	}
-	let pinned_addr = addrs[0];
-
-	let client = reqwest::Client::builder()
-		.timeout(Duration::from_secs(10))
-		.redirect(reqwest::redirect::Policy::none())
-		.resolve(host, pinned_addr)
-		.build()
-		.map_err(|_| "http_client_failed")?;
-
-	let ts = Utc::now().timestamp();
-	let sig = sign_webhook_payload(secret, ts, payload);
-	let response = client
-		.post(parsed)
-		.header("content-type", "application/json")
-		.header("x-verily-event", "attempt.verify")
-		.header("x-verily-timestamp", ts.to_string())
-		.header("x-verily-signature-256", sig)
-		.body(payload.to_vec())
-		.send()
-		.await
-		.map_err(|_| "delivery_failed")?;
+pub(crate) async fn post_pull_check(
+	url_str: &str,
+	keys: &WebhookKeys,
+	id: Option<uuid::Uuid>,
+	payload: &[u8],
+) -> Result<(u16, Vec<u8>), &'static str> {
+	let event = WebhookEvent {
+		kind: "attempt.verify",
+		id,
+		attempt: None,
+	};
+	let mut response = post_signed(url_str, keys, event, payload).await?;
 	let status = response.status().as_u16();
 	if response
 		.content_length()
@@ -344,11 +409,21 @@ pub async fn send_signed_pull_check(
 	{
 		return Err("response_too_large");
 	}
-	let bytes = response.bytes().await.map_err(|_| "delivery_failed")?;
-	if bytes.len() > MAX_PULL_CHECK_RESPONSE_BYTES {
+	// Content-Length may be absent. Never collect an unbounded response or
+	// grow the buffer to fit a chunk before checking the remaining budget.
+	let mut bytes = Vec::with_capacity(MAX_PULL_CHECK_RESPONSE_BYTES);
+	while let Some(chunk) = response.chunk().await.map_err(|_| "delivery_failed")? {
+		append_pull_chunk(&mut bytes, &chunk)?;
+	}
+	Ok((status, bytes))
+}
+
+fn append_pull_chunk(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), &'static str> {
+	if chunk.len() > MAX_PULL_CHECK_RESPONSE_BYTES - bytes.len() {
 		return Err("response_too_large");
 	}
-	Ok((status, bytes.to_vec()))
+	bytes.extend_from_slice(chunk);
+	Ok(())
 }
 
 #[derive(Clone)]
@@ -412,7 +487,7 @@ async fn jwks(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
 	Json(doc)
 }
 
-async fn authenticate_app(db: &Db, headers: &HeaderMap) -> Result<VerilyAppRow, StatusCode> {
+async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyAppRow, StatusCode> {
 	let auth = headers
 		.get("authorization")
 		.and_then(|v| v.to_str().ok())
@@ -443,12 +518,14 @@ async fn authenticate_app(db: &Db, headers: &HeaderMap) -> Result<VerilyAppRow, 
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConfirmationBody {
-	action_id: String,
-	external_user_id: String,
-	idempotency_key: String,
-	verified: bool,
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ConfirmationBody {
+	pub action_id: uuid::Uuid,
+	pub external_user_id: String,
+	pub idempotency_key: String,
+	pub verified: bool,
+	#[serde(alias = "attemptId")]
+	pub attempt: Option<uuid::Uuid>,
 }
 
 async fn post_confirmation(
@@ -456,25 +533,40 @@ async fn post_confirmation(
 	headers: HeaderMap,
 	Json(body): Json<ConfirmationBody>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-	let app = authenticate_app(&state.db, &headers).await?;
-	let action_uuid: uuid::Uuid = body
-		.action_id
-		.parse()
-		.map_err(|_| StatusCode::BAD_REQUEST)?;
-	let row = NewVerilyAppConfirmationRow {
-		app_id: app.id,
-		action_id: Id::<ActionRow>::from_uuid(action_uuid),
-		external_user_id: body.external_user_id,
-		idempotency_key: body.idempotency_key,
-		verified: body.verified,
+	let key = &body.idempotency_key;
+	if !(1..=128).contains(&key.chars().count())
+		|| key.trim() != key
+		|| key.chars().any(char::is_control)
+	{
+		return Err(StatusCode::BAD_REQUEST);
 	}
-	.insert(&state.db)
-	.await
-	.map_err(|_| StatusCode::BAD_REQUEST)?;
-	Ok(Json(serde_json::json!({
-		"id": row.id.to_string(),
-		"recorded": true,
-	})))
+	let db = state.db.system("settle authenticated partner confirmation");
+	for _ in 0..3 {
+		let tx = db
+			.begin_serializable()
+			.await
+			.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+		let app = authenticate_app(&tx, &headers).await?;
+		let result = async {
+			let id = external::confirm(&tx, &state.backend.0, &app, &body).await?;
+			tx.commit().await?;
+			Ok::<_, rpc::Error>(id)
+		}
+		.await;
+		match result {
+			Ok(id) => {
+				return Ok(Json(
+					serde_json::json!({"id": id.to_string(), "recorded": true}),
+				));
+			}
+			Err(error) if error.is_contended() => {}
+			Err(error) => {
+				return Err(StatusCode::from_u16(error.status())
+					.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
+			}
+		}
+	}
+	Err(StatusCode::SERVICE_UNAVAILABLE)
 }
 
 #[derive(Deserialize)]
@@ -494,6 +586,15 @@ async fn post_partner_action(
 	if body.title.trim().is_empty() || body.action_key.trim().is_empty() {
 		return Err(StatusCode::BAD_REQUEST);
 	}
+	let mut proof = verily_shared::ActionRequirementDraft::new(
+		"app-proof",
+		verily_shared::ActionRequirementKind::ExternalApp,
+		"Partner verification",
+		"Complete in partner app",
+		true,
+	);
+	proof.app_id = Some(app.id.uuid());
+	proof.app_verification_mode = Some(verily_shared::AppVerificationMode::Push);
 	let req = verily_shared::CreateActionDefinitionRequest {
 		action_key: body.action_key.trim().to_owned(),
 		title: body.title.trim().to_owned(),
@@ -503,13 +604,7 @@ async fn post_partner_action(
 		max_verified_completions: None,
 		opens_at: None,
 		closes_at: None,
-		requirements: vec![verily_shared::ActionRequirementDraft::new(
-			"app-proof",
-			verily_shared::ActionRequirementKind::ExternalApp,
-			"Partner verification",
-			"Complete in partner app",
-			true,
-		)],
+		requirements: vec![proof],
 		reward: None,
 	};
 	let created = verily_rewards::store::create_action(
@@ -542,6 +637,7 @@ async fn post_partner_publish(
 		.await
 		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 		.ok_or(StatusCode::NOT_FOUND)?;
+	external::bound_rule(&action, &app).map_err(|_| StatusCode::NOT_FOUND)?;
 	let published = verily_rewards::store::publish_action(
 		&state.db,
 		&state.backend.0.rewards,
@@ -572,6 +668,7 @@ async fn post_partner_pause(
 		.await
 		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 		.ok_or(StatusCode::NOT_FOUND)?;
+	external::bound_rule(&action, &app).map_err(|_| StatusCode::NOT_FOUND)?;
 	action.status = serde_json::to_value(ActionDefinitionStatus::Paused)
 		.ok()
 		.and_then(|v| v.as_str().map(str::to_owned))
@@ -588,53 +685,135 @@ async fn post_partner_pause(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LinkExchangeBody {
 	code: String,
 	redirect_uri: String,
-	external_user_id: String,
+	#[serde(default, deserialize_with = "external_id")]
+	external_user_id: Option<String>,
+}
+
+fn external_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+	let value = String::deserialize(de)?;
+	let id = value.trim();
+	if !(1..=128).contains(&id.chars().count()) || value.chars().any(char::is_control) {
+		return Err(serde::de::Error::custom("invalid externalUserId"));
+	}
+	Ok(Some(id.to_owned()))
+}
+
+fn invalid_grant() -> Response {
+	(
+		StatusCode::BAD_REQUEST,
+		Json(serde_json::json!({"error": "invalid_grant"})),
+	)
+		.into_response()
 }
 
 async fn post_link_exchange(
 	State(state): State<Arc<HttpState>>,
 	headers: HeaderMap,
-	Json(body): Json<LinkExchangeBody>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-	let app = authenticate_app(&state.db, &headers).await?;
-	let code_hash = hex_lower(&Sha256::digest(body.code.trim().as_bytes()));
-	let mut code_row = VerilyAppLinkCodeRow::query()
-		.filter(|r| r.code_hash.eq(code_hash) & r.app_id.eq(app.id))
-		.first(&state.db)
-		.await
-		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-		.ok_or(StatusCode::BAD_REQUEST)?;
+	body: Result<Json<LinkExchangeBody>, JsonRejection>,
+) -> Response {
+	let app = match authenticate_app(&state.db, &headers).await {
+		Ok(app) => app,
+		Err(status) => return status.into_response(),
+	};
+	let Ok(Json(body)) = body else {
+		return invalid_grant();
+	};
+	// Concurrent grants for the same pair must agree even on the first link.
+	for _ in 0..3 {
+		match exchange_grant(&state.db, app.id, &headers, &body).await {
+			Ok(response) => return Json(response).into_response(),
+			Err(error) if error.is_contended() => {}
+			Err(error) if error.status() < 500 => return invalid_grant(),
+			Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+		}
+	}
+	StatusCode::SERVICE_UNAVAILABLE.into_response()
+}
+
+async fn exchange_grant(
+	db: &Db,
+	app_id: Id<VerilyAppRow>,
+	headers: &HeaderMap,
+	body: &LinkExchangeBody,
+) -> rpc::Result<serde_json::Value> {
+	let tx = db.begin_serializable().await?;
+	let code_hash = hex_lower(&Sha256::digest(body.code.as_bytes()));
+	let invalid = || rpc::Error::invalid("invalid_grant");
+	let code = VerilyAppLinkCodeRow::query()
+		.filter(|r| r.code_hash.eq(code_hash) & r.app_id.eq(app_id) & r.exchanged_at.is_null())
+		.first(&tx)
+		.await?
+		.ok_or_else(invalid)?;
+	if code.redirect_uri != body.redirect_uri || code.expires_at <= Utc::now() {
+		return Err(invalid());
+	}
+	// Include key revocations in the same serializable snapshot as the grant.
+	match authenticate_app(&tx, headers).await {
+		Ok(app) if app.id == app_id => {}
+		Err(StatusCode::INTERNAL_SERVER_ERROR) => return Err(rpc::Error::retry("authUnavailable")),
+		_ => return Err(invalid()),
+	}
+	crate::serve::validate_link_grant(&tx, &code).await?;
+
+	// Old clients could create several mappings. Don't guess which identity
+	// to bind or silently replace a partner's existing user.
+	let mut links = VerilyAppLinkRow::query()
+		.filter(|r| r.app_id.eq(app_id) & r.account_id.eq(code.account_id))
+		.limit(2)
+		.all(&tx)
+		.await?;
+	if links.len() > 1 {
+		return Err(invalid());
+	}
+	let existing = links.pop();
+	let subject = existing
+		.as_ref()
+		.and_then(|link| link.subject.clone())
+		.unwrap_or_else(|| format!("vls_{}", URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>())));
 	let now = Utc::now();
-	if code_row.exchanged_at.is_some()
-		|| code_row.expires_at < now
-		|| code_row.redirect_uri != body.redirect_uri.trim()
-	{
-		return Err(StatusCode::BAD_REQUEST);
+	let claimed = VerilyAppLinkCodeRow::update()
+		.filter(|r| r.id.eq(code.id) & r.exchanged_at.is_null() & r.expires_at.gt(now))
+		.set(|r| r.exchanged_at, Some(now))
+		.run(&tx)
+		.await?;
+	if claimed != 1 {
+		return Err(invalid());
 	}
-	code_row.exchanged_at = Some(now);
-	code_row
-		.save(&state.db)
-		.await
-		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-	let link = NewVerilyAppLinkRow {
-		app_id: app.id,
-		account_id: code_row.account_id,
-		external_user_id: body.external_user_id.trim().to_owned(),
+	let link = if let Some(mut link) = existing {
+		if let Some(id) = &body.external_user_id {
+			if link.external_user_id != *id && link.subject.as_ref() != Some(&link.external_user_id)
+			{
+				return Err(invalid());
+			}
+			link.external_user_id.clone_from(id);
+		}
+		link.subject = Some(subject.clone());
+		link.save(&tx).await?;
+		link
+	} else {
+		NewVerilyAppLinkRow {
+			app_id,
+			account_id: code.account_id,
+			external_user_id: body
+				.external_user_id
+				.clone()
+				.unwrap_or_else(|| subject.clone()),
+			subject: Some(subject.clone()),
+		}
+		.insert(&tx)
+		.await?
+	};
+	tx.commit().await?;
+	let mut response = serde_json::json!({"subject": subject});
+	if let Some(id) = &body.external_user_id {
+		response["linkId"] = link.id.to_string().into();
+		response["externalUserId"] = id.clone().into();
 	}
-	.insert(&state.db)
-	.await
-	.map_err(|_| StatusCode::BAD_REQUEST)?;
-
-	Ok(Json(serde_json::json!({
-		"linkId": link.id.to_string(),
-		"accountId": link.account_id.to_string(),
-		"externalUserId": link.external_user_id,
-	})))
+	Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -656,8 +835,12 @@ async fn post_verification_request(
 		.action_id
 		.parse()
 		.map_err(|_| StatusCode::BAD_REQUEST)?;
-	if let Some(cb) = &body.callback_url {
-		validate_outbound_url(cb).map_err(|_| StatusCode::BAD_REQUEST)?;
+	if let Some(cb) = &body.callback_url
+		&& !crate::serve::request_callback_registered(&state.db, app.id, cb)
+			.await
+			.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+	{
+		return Err(StatusCode::BAD_REQUEST);
 	}
 	let ttl = body.ttl_seconds.unwrap_or(3600).clamp(60, 86_400);
 	let expires_at = Utc::now() + chrono::Duration::seconds(ttl);
@@ -691,6 +874,59 @@ struct ReceiptResponse {
 	receipt: String,
 }
 
+/// A verification alone never creates an account link. Both signing paths
+/// omit the claim when the App provided no subject and has no pairwise ID.
+pub(crate) async fn set_receipt_subject(
+	connection: &impl Read,
+	request: &VerificationRequestRow,
+	claims: &mut serde_json::Value,
+) -> Result<(), leptoskit_db::DbError> {
+	let subject = if let Some(external) = &request.external_subject {
+		Some(external.clone())
+	} else if let Some(account) = request.participant_id {
+		VerilyAppLinkRow::query()
+			.filter(|r| {
+				r.app_id.eq(request.app_id) & r.account_id.eq(account) & r.subject.is_not_null()
+			})
+			.first(connection)
+			.await?
+			.and_then(|link| link.subject)
+	} else {
+		None
+	};
+	if let Some(subject) = subject {
+		claims["sub"] = subject.into();
+	}
+	Ok(())
+}
+
+/// Disclosure check only, never authentication. Keep already signed bytes
+/// intact, but withhold historical fallback receipts containing account IDs.
+pub(crate) fn shareable_receipt(jws: &str, external: Option<&str>) -> bool {
+	let Some(claims) = jws
+		.split('.')
+		.nth(1)
+		.and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+		.and_then(|bytes| {
+			serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).ok()
+		})
+	else {
+		return false;
+	};
+	match claims.get("sub") {
+		None => true,
+		Some(serde_json::Value::String(sub)) => {
+			external == Some(sub.as_str())
+				|| sub.strip_prefix("vls_").is_some_and(|value| {
+					URL_SAFE_NO_PAD
+						.decode(value)
+						.is_ok_and(|bytes| bytes.len() == 16)
+				})
+		}
+		Some(_) => false,
+	}
+}
+
 async fn get_verification_receipt(
 	State(state): State<Arc<HttpState>>,
 	headers: HeaderMap,
@@ -698,7 +934,7 @@ async fn get_verification_receipt(
 ) -> Result<Json<ReceiptResponse>, StatusCode> {
 	let app = authenticate_app(&state.db, &headers).await?;
 	let req_uuid: uuid::Uuid = request_id.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
-	let mut row = VerificationRequestRow::query()
+	let row = VerificationRequestRow::query()
 		.filter(|r| {
 			r.id.eq(Id::<VerificationRequestRow>::from_uuid(req_uuid)) & r.app_id.eq(app.id)
 		})
@@ -710,23 +946,35 @@ async fn get_verification_receipt(
 		return Err(StatusCode::CONFLICT);
 	}
 	let receipt = if let Some(existing) = &row.receipt_jws {
+		if !shareable_receipt(existing, row.external_subject.as_deref()) {
+			return Err(StatusCode::CONFLICT);
+		}
 		existing.clone()
 	} else {
 		let Some(signer) = &state.backend.0.receipt_signer else {
 			return Err(StatusCode::SERVICE_UNAVAILABLE);
 		};
-		let claims = serde_json::json!({
+		let mut claims = serde_json::json!({
 			"iss": "https://verily.fun",
 			"aud": app.slug,
-			"sub": row.external_subject.clone().unwrap_or_else(|| row.participant_id.map(|p| p.to_string()).unwrap_or_default()),
 			"jti": row.id.to_string(),
 			"actionId": row.action_id.to_string(),
 			"status": "verified",
 			"iat": Utc::now().timestamp(),
 		});
+		set_receipt_subject(&state.db, &row, &mut claims)
+			.await
+			.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 		let jws = signer.sign_jws(&claims);
-		row.receipt_jws = Some(jws.clone());
-		let _ = row.save(&state.db).await;
+		let stored = VerificationRequestRow::update()
+			.filter(|r| r.id.eq(row.id) & r.status.eq("verified") & r.receipt_jws.is_null())
+			.set(|r| r.receipt_jws, Some(jws.clone()))
+			.run(&state.db)
+			.await
+			.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+		if stored != 1 {
+			return Err(StatusCode::CONFLICT);
+		}
 		jws
 	};
 	Ok(Json(ReceiptResponse {
@@ -831,6 +1079,7 @@ mod tests {
 		assert!(validate_outbound_url("https://169.254.169.254/latest").is_err());
 		assert!(validate_outbound_url("https://10.0.0.1/hook").is_err());
 		assert!(validate_outbound_url("https://[::1]/hook").is_err());
+		assert!(validate_outbound_url("https://[::ffff:127.0.0.1]/hook").is_err());
 		assert!(validate_outbound_url("https://user:pass@partner.example/hook").is_err());
 		assert!(validate_outbound_url("https://partner.example/webhooks/verily").is_ok());
 	}
@@ -854,6 +1103,139 @@ mod tests {
 		assert_eq!(sig.len(), 7 + 64);
 	}
 
+	#[tokio::test]
+	async fn upgraded_webhook_keeps_its_secret_until_rotation_and_overlap_expiry() {
+		use crate::MIGRATIONS;
+		use crate::webhook::WebhookMaster;
+
+		let upgrade = MIGRATIONS
+			.iter()
+			.position(|migration| migration.name == "20261212T220000_webhook_signing")
+			.unwrap();
+		let db = leptoskit_db::testing::sqlite_migrated(&MIGRATIONS[..upgrade]).await;
+		db.run_script("INSERT INTO auth_accounts (id, created_at) VALUES (zeroblob(16), '2026-01-01T00:00:00.000Z');
+			INSERT INTO verily_apps (id, owner_id, name, slug, webhook_secret, active, created_at, updated_at)
+			SELECT x'0198bc264be57ca094d2000000000a01', id, 'App', 'app', 'whsec_old', 1, created_at, created_at FROM auth_accounts;")
+			.await.unwrap();
+		db.migrate(MIGRATIONS).await.unwrap();
+		let mut app = VerilyAppRow::query().first(&db).await.unwrap().unwrap();
+		let raw: Vec<u8> = (0..32).collect();
+		let master = WebhookMaster::configured(Some(&URL_SAFE_NO_PAD.encode(raw)), true).unwrap();
+		let now = chrono::DateTime::from_timestamp(1_791_820_800, 0).unwrap();
+		let old = master.keys(&app).unwrap();
+		assert_eq!(old.current, "whsec_old");
+		assert_eq!(old.previous_at(now), None);
+
+		app.webhook_secret_version = 1;
+		app.webhook_secret_rotated_at = Some(now);
+		app.webhook_key_id = Some(master.id.clone());
+		let keys = master.keys(&app).unwrap();
+		assert_eq!(
+			keys.current,
+			"whsec_zKAtA40WdYM4EOdSbfS10Q3tAdpsktgbf-oPo7Nffuw"
+		);
+		assert_eq!(keys.previous_at(now), Some("whsec_old"));
+		assert_eq!(keys.previous_at(now + chrono::Duration::hours(24)), None);
+		assert!(WebhookMaster::development().keys(&app).is_err());
+
+		app.webhook_secret_version = 2;
+		app.legacy_webhook_secret = None;
+		let rotated = master.keys(&app).unwrap();
+		assert_eq!(
+			rotated.current,
+			"whsec_BG7-VwWysXJGB1zGdFoYvx2UHavfK-k7eCM9lrUtIHk"
+		);
+		let deadline = now + chrono::Duration::hours(24);
+		assert_eq!(
+			rotated.previous_at(deadline - chrono::Duration::milliseconds(1)),
+			Some(keys.current.as_str())
+		);
+		assert_eq!(rotated.previous_at(deadline), None);
+		for (kind, attempt) in [("attempt.verified", Some(3)), ("attempt.verify", None)] {
+			let event = WebhookEvent {
+				kind,
+				id: Some(app.id.uuid()),
+				attempt,
+			};
+			check_webhook_headers(&event, &rotated, now);
+		}
+	}
+
+	fn check_webhook_headers(
+		event: &WebhookEvent<'_>,
+		keys: &WebhookKeys,
+		now: chrono::DateTime<Utc>,
+	) {
+		// Fixed legacy HMAC vectors computed independently with OpenSSL.
+		const BODY: &[u8] = br#"{"id":"vev_x","type":"attempt.verified"}"#;
+		const CURRENT: &str = "a437511388a337185af2fa2e125ee0d5b16c8cb344fcd6b09dd39e7a31fbb5e1";
+		const PREVIOUS: &str = "6933db379a2750792242a12b68e32121d2c914722d508a2525cc52f97a4c2b35";
+		let request = |time| {
+			event
+				.signed_request(
+					reqwest::Client::new().post("https://example.invalid/"),
+					keys,
+					time,
+					BODY,
+				)
+				.build()
+				.unwrap()
+		};
+		let signed = request(now);
+		assert_eq!(signed.body().unwrap().as_bytes().unwrap(), BODY);
+		let headers = signed.headers();
+		assert_eq!(
+			headers["verily-signature"],
+			format!("t=1791820800,v1={CURRENT},v1={PREVIOUS}")
+		);
+		assert_eq!(headers["verily-event-id"], "vev_AZi8JkvlfKCU0gAAAAAKAQ");
+		assert_eq!(headers["verily-event"], event.kind);
+		assert_eq!(
+			headers
+				.get("verily-delivery-attempt")
+				.map(|v| v.to_str().unwrap()),
+			event.attempt.map(|_| "3")
+		);
+		assert_eq!(headers["x-verily-event"], event.kind);
+		assert_eq!(headers["x-verily-timestamp"], "1791820800");
+		assert_eq!(
+			headers["x-verily-signature-256"],
+			format!("sha256={CURRENT}")
+		);
+		assert_eq!(
+			sign_webhook_payload(&keys.current, now.timestamp(), BODY),
+			format!("sha256={CURRENT}")
+		);
+		let expired = request(now + chrono::Duration::hours(24));
+		assert_eq!(
+			expired.headers()["verily-signature"]
+				.to_str()
+				.unwrap()
+				.matches("v1=")
+				.count(),
+			1
+		);
+	}
+
+	#[test]
+	fn pull_body_limit_rejects_overflow_before_copying_the_chunk() {
+		let mut body = Vec::with_capacity(MAX_PULL_CHECK_RESPONSE_BYTES);
+		let capacity = body.capacity();
+		append_pull_chunk(&mut body, &[0; MAX_PULL_CHECK_RESPONSE_BYTES - 1]).unwrap();
+		assert_eq!(
+			append_pull_chunk(&mut body, b"ab"),
+			Err("response_too_large")
+		);
+		assert_eq!(body.len(), MAX_PULL_CHECK_RESPONSE_BYTES - 1);
+		append_pull_chunk(&mut body, b"a").unwrap();
+		assert_eq!(body.len(), MAX_PULL_CHECK_RESPONSE_BYTES);
+		assert_eq!(
+			append_pull_chunk(&mut body, b"b"),
+			Err("response_too_large")
+		);
+		assert_eq!(body.capacity(), capacity);
+	}
+
 	#[test]
 	fn pull_check_verdict_parser_enforces_strict_schema() {
 		assert_eq!(
@@ -869,6 +1251,21 @@ mod tests {
 			Some(PullCheckVerdict::Pending)
 		);
 		assert_eq!(parse_pull_check_verdict(br#"{"verdict":"approved"}"#), None);
+		assert_eq!(
+			parse_pull_check_verdict(br#"{"verdict":"accepted","reason":"walk_1"}"#),
+			Some(PullCheckVerdict::Accepted)
+		);
+		for invalid in [
+			r#"["accepted"]"#,
+			r#"{"verdict":"accepted ","reason":"ok"}"#,
+			r#"{"verdict":"accepted","verdict":"rejected"}"#,
+			r#"{"verdict":"accepted","extra":true}"#,
+			r#"{"verdict":"accepted","reason":null}"#,
+			r#"{"verdict":"accepted","reason":"not a code"}"#,
+			r#"{"verdict":{"accepted":null}}"#,
+		] {
+			assert_eq!(parse_pull_check_verdict(invalid.as_bytes()), None);
+		}
 		assert_eq!(parse_pull_check_verdict(b"accepted"), None);
 		assert_eq!(parse_pull_check_verdict(b""), None);
 		let oversized = vec![b' '; MAX_PULL_CHECK_RESPONSE_BYTES + 1];

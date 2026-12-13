@@ -47,10 +47,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{appName} confirms this step itself. Give it your link code so it knows it's you. Verily doesn't check the act, only that {appName} said so.`
 	fn action_app_body(&self, app_name: &str) -> String;
+	/// Read the partner confirmation status again.
+	///
+	/// `Check again`
+	fn action_app_check_again(&self) -> &'static str;
 	/// Shown when the App confirmed the participant's step.
 	///
 	/// `{appName} confirmed this`
 	fn action_app_confirmed(&self, app_name: &str) -> String;
+	/// How to connect the account before partner confirmation.
+	///
+	/// `Open {appName} and link your Verily account. Then come back and check again.`
+	fn action_app_link_first(&self, app_name: &str) -> String;
 	/// Explains an App-confirmed step the App checks when asked.
 	///
 	/// `{appName} checks this step when you say you've done it. Verily doesn't check the act, only that {appName} said so.`
@@ -63,6 +71,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `the App`
 	fn action_app_unnamed(&self) -> &'static str;
+	/// A linked participant is waiting for the partner to confirm.
+	///
+	/// `Finish this step in {appName}, then check again here. Only {appName} can confirm it.`
+	fn action_app_wait(&self, app_name: &str) -> String;
 	/// Status of an accepted appeal.
 	///
 	/// `Your appeal was accepted.`
@@ -395,6 +407,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Start`
 	fn action_start(&self) -> &'static str;
+	/// Instruction for proof confirmed by another app.
+	///
+	/// `Get confirmation from the app`
+	fn action_step_app(&self) -> &'static str;
 	/// Shown when a media upload failed.
 	///
 	/// `Your proof didn't finish uploading. It's still on your phone; try again.`
@@ -511,6 +527,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{app} wants to link with your Verily account`
 	fn app_link_asks(&self, app: &str) -> String;
+	/// Account links need a browser.
+	///
+	/// `Open this link in your browser to continue.`
+	fn app_link_browser(&self) -> &'static str;
 	/// Declines the link and returns to the App.
 	///
 	/// `Don't link`
@@ -523,9 +543,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Not linked`
 	fn app_link_declined_title(&self) -> &'static str;
-	/// Heading for the full address to review before approving a link.
+	/// Introduces the full registered return address.
 	///
-	/// `Check the return address`
+	/// `After either choice, you'll return here`
 	fn app_link_destination(&self) -> &'static str;
 	/// Header of the page another app opens to link with Verily.
 	///
@@ -535,10 +555,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Once linked, {app} can tell Verily when you've done its actions.`
 	fn app_link_how(&self, app: &str) -> String;
-	/// Where to get both details when the link request is incomplete.
-	///
-	/// `Enter the app ID and return address from the other app. Then choose whether to link.`
-	fn app_link_instructions(&self) -> &'static str;
 	/// The link request is missing parts or does not match the App.
 	///
 	/// `It's missing something or wasn't made for Verily. Go back to the app and try again.`
@@ -555,26 +571,26 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn't load this link`
 	fn app_link_load_failed_title(&self) -> &'static str;
+	/// Checking the partner's registered address.
+	///
+	/// `Checking this link…`
+	fn app_link_loading(&self) -> &'static str;
 	/// Too many link attempts.
 	///
 	/// `You've tried to link with {app} many times. Try again later.`
 	fn app_link_rate_limited_body(&self, app: &str) -> String;
-	/// What the link exchange itself does not share with the app.
+	/// The browser is opening the registered address.
 	///
-	/// `Linking doesn't share your proof, payouts, or other linked apps.`
+	/// `Returning to the app…`
+	fn app_link_returning(&self) -> &'static str;
+	/// What the App does not receive.
+	///
+	/// `Linking doesn't share your email, proof or payouts.`
 	fn app_link_shares_nothing_else(&self) -> &'static str;
-	/// Before approval, list the IDs returned when the app exchanges a link code, including the participant's Verily account ID.
+	/// What the App receives when linked.
 	///
-	/// `When {app} uses your code, it gets your Verily account ID, an ID for this link, and the user ID it supplied.`
+	/// `If you agree, {app} gets an ID just for this app. Linking keeps your Verily account ID private.`
 	fn app_link_shares_subject(&self, app: &str) -> String;
-	/// Example of a lowercase app slug with hyphens.
-	///
-	/// `sunrise-run-club`
-	fn app_link_slug_hint(&self) -> &'static str;
-	/// The app's registered slug, not its display name.
-	///
-	/// `App ID`
-	fn app_link_slug_label(&self) -> &'static str;
 	/// The one-line promise of the product.
 	///
 	/// `Do it, prove it, get paid.`
@@ -1125,7 +1141,7 @@ pub trait Messages: Send + Sync {
 	fn apps_revoke_app(&self) -> &'static str;
 	/// Explains revoking an App.
 	///
-	/// `Its keys stop working right away, and every action it confirms is paused. This can't be undone.`
+	/// `Its keys stop working and people can no longer link their accounts to it. This can't be undone.`
 	fn apps_revoke_app_body(&self) -> &'static str;
 	/// Title of the dialog that confirms revoking an App.
 	///
@@ -1149,7 +1165,7 @@ pub trait Messages: Send + Sync {
 	fn apps_revoke_key_tooltip(&self, key: &str) -> String;
 	/// Shown on a revoked App's page.
 	///
-	/// `This app was revoked. Its keys no longer work and its actions are paused.`
+	/// `This app was revoked. Its keys no longer work and people can no longer link their accounts to it.`
 	fn apps_revoked_notice(&self) -> &'static str;
 	/// Explains what a webhook signing secret is for.
 	///
@@ -1161,7 +1177,7 @@ pub trait Messages: Send + Sync {
 	fn apps_secret_copy(&self) -> &'static str;
 	/// Explains rotating a signing secret.
 	///
-	/// `Rotate it if it may have leaked. The old secret keeps signing for 24 hours, so nothing is missed.`
+	/// `The previous secret keeps signing for 24 hours or until you rotate again, whichever comes first.`
 	fn apps_secret_help(&self) -> &'static str;
 	/// Issues the App's first signing secret.
 	///
@@ -5095,13 +5111,13 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Decline`
 	fn verify_request_decline(&self) -> &'static str;
-	/// Turns the request down after accepting, before any proof is sent.
+	/// Closes a request the participant already accepted.
 	///
-	/// `Decline instead`
+	/// `Cancel this request`
 	fn verify_request_decline_instead(&self) -> &'static str;
 	/// Shown after turning a request down.
 	///
-	/// `Returning you to {app}. Nothing was captured or shared.`
+	/// `You haven’t claimed this request. Returning to {app} tells them you declined. The request stays open.`
 	fn verify_request_declined_body(&self, app: &str) -> String;
 	/// Shown after turning a request down.
 	///
@@ -5271,13 +5287,13 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Whether you were inside their place. Never where you were.`
 	fn verify_request_shares_place(&self) -> &'static str;
-	/// The app receives the outcome and its timestamp, which may differ from the capture time.
+	/// What a signed receipt or result notification can contain.
 	///
-	/// `Whether your proof passed and when the result was issued.`
+	/// `The result can include when it was issued and IDs for the request, action and attempt. This request doesn’t share proof files or your exact location.`
 	fn verify_request_shares_result(&self) -> &'static str;
-	/// Before acceptance, explain that a verified result uses the ID supplied by the requesting app or, if absent, the participant's Verily account ID.
+	/// When an app-supplied or linked ID can be shared.
 	///
-	/// `If your proof passes, the result includes the ID {app} supplied for you. If the app supplied no ID, the result includes your Verily account ID.`
+	/// `If {app} supplied an ID, Verily returns it. Otherwise, Verily can include an ID just for this app if you’ve linked it. Accepting doesn’t link your account.`
 	fn verify_request_shares_subject(&self, app: &str) -> String;
 	/// Skips an optional place check.
 	///
@@ -5385,8 +5401,14 @@ impl Messages for En {
 			"{app_name} confirms this step itself. Give it your link code so it knows it's you. Verily doesn't check the act, only that {app_name} said so."
 		)
 	}
+	fn action_app_check_again(&self) -> &'static str {
+		"Check again"
+	}
 	fn action_app_confirmed(&self, app_name: &str) -> String {
 		format!("{app_name} confirmed this")
+	}
+	fn action_app_link_first(&self, app_name: &str) -> String {
+		format!("Open {app_name} and link your Verily account. Then come back and check again.")
 	}
 	fn action_app_pull_body(&self, app_name: &str) -> String {
 		format!(
@@ -5400,6 +5422,11 @@ impl Messages for En {
 	}
 	fn action_app_unnamed(&self) -> &'static str {
 		"the App"
+	}
+	fn action_app_wait(&self, app_name: &str) -> String {
+		format!(
+			"Finish this step in {app_name}, then check again here. Only {app_name} can confirm it."
+		)
 	}
 	fn action_appeal_accepted(&self) -> &'static str {
 		"Your appeal was accepted."
@@ -5662,6 +5689,9 @@ impl Messages for En {
 	fn action_start(&self) -> &'static str {
 		"Start"
 	}
+	fn action_step_app(&self) -> &'static str {
+		"Get confirmation from the app"
+	}
 	fn action_upload_failed(&self) -> &'static str {
 		"Your proof didn't finish uploading. It's still on your phone; try again."
 	}
@@ -5749,6 +5779,9 @@ impl Messages for En {
 	fn app_link_asks(&self, app: &str) -> String {
 		format!("{app} wants to link with your Verily account")
 	}
+	fn app_link_browser(&self) -> &'static str {
+		"Open this link in your browser to continue."
+	}
 	fn app_link_decline(&self) -> &'static str {
 		"Don't link"
 	}
@@ -5759,16 +5792,13 @@ impl Messages for En {
 		"Not linked"
 	}
 	fn app_link_destination(&self) -> &'static str {
-		"Check the return address"
+		"After either choice, you'll return here"
 	}
 	fn app_link_header_title(&self) -> &'static str {
 		"Link an app"
 	}
 	fn app_link_how(&self, app: &str) -> String {
 		format!("Once linked, {app} can tell Verily when you've done its actions.")
-	}
-	fn app_link_instructions(&self) -> &'static str {
-		"Enter the app ID and return address from the other app. Then choose whether to link."
 	}
 	fn app_link_invalid_body(&self) -> &'static str {
 		"It's missing something or wasn't made for Verily. Go back to the app and try again."
@@ -5782,22 +5812,22 @@ impl Messages for En {
 	fn app_link_load_failed_title(&self) -> &'static str {
 		"We couldn't load this link"
 	}
+	fn app_link_loading(&self) -> &'static str {
+		"Checking this link…"
+	}
 	fn app_link_rate_limited_body(&self, app: &str) -> String {
 		format!("You've tried to link with {app} many times. Try again later.")
 	}
+	fn app_link_returning(&self) -> &'static str {
+		"Returning to the app…"
+	}
 	fn app_link_shares_nothing_else(&self) -> &'static str {
-		"Linking doesn't share your proof, payouts, or other linked apps."
+		"Linking doesn't share your email, proof or payouts."
 	}
 	fn app_link_shares_subject(&self, app: &str) -> String {
 		format!(
-			"When {app} uses your code, it gets your Verily account ID, an ID for this link, and the user ID it supplied."
+			"If you agree, {app} gets an ID just for this app. Linking keeps your Verily account ID private."
 		)
-	}
-	fn app_link_slug_hint(&self) -> &'static str {
-		"sunrise-run-club"
-	}
-	fn app_link_slug_label(&self) -> &'static str {
-		"App ID"
 	}
 	fn app_tagline(&self) -> &'static str {
 		"Do it, prove it, get paid."
@@ -6225,7 +6255,7 @@ impl Messages for En {
 		"Revoke this App"
 	}
 	fn apps_revoke_app_body(&self) -> &'static str {
-		"Its keys stop working right away, and every action it confirms is paused. This can't be undone."
+		"Its keys stop working and people can no longer link their accounts to it. This can't be undone."
 	}
 	fn apps_revoke_app_title(&self, app_name: &str) -> String {
 		format!("Revoke {app_name}?")
@@ -6243,7 +6273,7 @@ impl Messages for En {
 		format!("Revoke {key}")
 	}
 	fn apps_revoked_notice(&self) -> &'static str {
-		"This app was revoked. Its keys no longer work and its actions are paused."
+		"This app was revoked. Its keys no longer work and people can no longer link their accounts to it."
 	}
 	fn apps_secret_body(&self, app_name: &str) -> String {
 		format!(
@@ -6254,7 +6284,7 @@ impl Messages for En {
 		"Copy secret"
 	}
 	fn apps_secret_help(&self) -> &'static str {
-		"Rotate it if it may have leaked. The old secret keeps signing for 24 hours, so nothing is missed."
+		"The previous secret keeps signing for 24 hours or until you rotate again, whichever comes first."
 	}
 	fn apps_secret_issue(&self) -> &'static str {
 		"Issue secret"
@@ -9356,10 +9386,12 @@ impl Messages for En {
 		"Decline"
 	}
 	fn verify_request_decline_instead(&self) -> &'static str {
-		"Decline instead"
+		"Cancel this request"
 	}
 	fn verify_request_declined_body(&self, app: &str) -> String {
-		format!("Returning you to {app}. Nothing was captured or shared.")
+		format!(
+			"You haven’t claimed this request. Returning to {app} tells them you declined. The request stays open."
+		)
 	}
 	fn verify_request_declined_title(&self) -> &'static str {
 		"Request declined"
@@ -9511,11 +9543,11 @@ impl Messages for En {
 		"Whether you were inside their place. Never where you were."
 	}
 	fn verify_request_shares_result(&self) -> &'static str {
-		"Whether your proof passed and when the result was issued."
+		"The result can include when it was issued and IDs for the request, action and attempt. This request doesn’t share proof files or your exact location."
 	}
 	fn verify_request_shares_subject(&self, app: &str) -> String {
 		format!(
-			"If your proof passes, the result includes the ID {app} supplied for you. If the app supplied no ID, the result includes your Verily account ID."
+			"If {app} supplied an ID, Verily returns it. Otherwise, Verily can include an ID just for this app if you’ve linked it. Accepting doesn’t link your account."
 		)
 	}
 	fn verify_request_skip_place(&self) -> &'static str {

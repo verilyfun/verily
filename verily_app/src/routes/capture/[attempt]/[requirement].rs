@@ -49,6 +49,7 @@ use crate::ops::SubmitMotionProof;
 use crate::ops::SubmitQrProof;
 use crate::routes::Navigation;
 use crate::routes::Route;
+use crate::routes::r::request::{self, Journey};
 use crate::state::{mutation, remember};
 use crate::theme;
 use crate::theme::Role;
@@ -183,6 +184,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	if let Phase::Finished(outcome) = phase.get() {
 		return outcome_page(route, navigation, outcome);
 	}
+	if let Some(page) = crate::external::page(route, navigation) {
+		return page;
+	}
 	let captured = remember(&format!("{key}.media"), || None::<CapturedMediaInfo>);
 	let active_window = remember(&format!("{key}.window"), || None::<CaptureWindow>);
 	let counter = remember(&format!("{key}.counter"), || Counter::Loading);
@@ -206,6 +210,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				active_window.set(None);
 				qr_code.set(String::new());
 				phase.set(Phase::Finished(args.data));
+				args.client.invalidate_scope(&request::requests()).await;
 				args.client
 					.invalidate_scope(&query_scope::<ListMyAttempts>())
 					.await;
@@ -879,8 +884,13 @@ fn ResultCard(status: AttemptStatus) -> Element {
 fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcome) -> Element {
 	let l10n = use_l10n();
 	let current = Route::Capture(route.clone());
-	let (label, destination) = match (outcome.status, outcome.next_requirement_id) {
-		(AttemptStatus::CollectingEvidence, Some(requirement))
+	let journey = Journey::current();
+	let (label, next) = match (
+		outcome.status,
+		outcome.next_requirement_id,
+		journey.request(&current),
+	) {
+		(AttemptStatus::CollectingEvidence, Some(requirement), _)
 			if !requirement.trim().is_empty() && requirement != route.requirement =>
 		{
 			(
@@ -891,7 +901,8 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 				}),
 			)
 		}
-		(AttemptStatus::CollectingEvidence | AttemptStatus::CapacityReached, _) => {
+		(_, _, Some(request)) => (l10n.do_nearby_continue(), Route::VerifyRequest(request)),
+		(AttemptStatus::CollectingEvidence | AttemptStatus::CapacityReached, _, _) => {
 			(l10n.navigation_find_actions(), Route::Do)
 		}
 		_ => (l10n.me_attempts_title(), Route::Me),
@@ -904,7 +915,8 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 					.label(label)
 					.on_press(move || {
 						if navigation.current() == current {
-							navigation.replace(destination.clone());
+							journey.advance(&current, &next);
+							navigation.replace(next.clone());
 						}
 					})
 					.seed(819)
@@ -921,6 +933,18 @@ mod tests {
 	use leptoskit::query::{QueryClient, use_query_client};
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit_testing::{Finder, WidgetTester};
+
+	fn seed_phone_proof(client: &QueryClient, route: &Capture) {
+		client.set_query_data(
+			&query_scope::<crate::ops::AppProofStatus>(),
+			crate::ops::AppProofStatus {
+				attempt_id: route.attempt.clone(),
+				requirement_id: route.requirement.clone(),
+			}
+			.into(),
+			None,
+		);
+	}
 
 	#[test]
 	fn an_unacknowledged_capture_cannot_finish_or_reuse_its_window() {
@@ -971,13 +995,15 @@ mod tests {
 		crate::test_runtime::install();
 		let shared = crate::Shared::new();
 		let owner = Owner::new();
-		let nav = Navigation::new(Capture {
+		let route = Capture {
 			attempt: "attempt1".into(),
 			requirement: "milestone2".into(),
-		});
+		};
+		let nav = Navigation::new(route.clone());
 		let client = owner.with(|| {
 			shared.provide();
 			let client = use_query_client();
+			seed_phone_proof(&client, &route);
 			client.set_query_data(
 				&query_scope::<IssueSpokenChallenge>(),
 				IssueSpokenChallenge {
@@ -1186,10 +1212,25 @@ mod tests {
 				crate::model::SpokenWord { word: word.into() },
 			);
 		}
-		let navigation = Navigation::new(Capture {
+		let route = Capture {
 			attempt: "attempt".into(),
 			requirement: requirement.into(),
-		});
+		};
+		seed_phone_proof(&client, &route);
+		if let Phase::Finished(AttemptOutcome {
+			next_requirement_id: Some(next),
+			..
+		}) = &phase
+		{
+			seed_phone_proof(
+				&client,
+				&Capture {
+					attempt: route.attempt.clone(),
+					requirement: next.clone(),
+				},
+			);
+		}
+		let navigation = Navigation::new(route);
 		let nav = navigation.clone();
 		store.signal(&format!("capture.attempt.{requirement}.phase"), || phase);
 		store.signal(&format!("capture.attempt.{requirement}.window"), || window);

@@ -10,11 +10,20 @@
 mod agents;
 mod chrome;
 mod editor;
+mod external;
 mod host;
 #[allow(dead_code)]
 mod l10n;
 #[allow(dead_code)]
 mod live;
+mod partner_return;
+#[cfg(test)]
+mod partner_test;
+#[cfg(any(
+	test,
+	all(target_arch = "wasm32", any(feature = "android", feature = "ios"))
+))]
+mod phone_links;
 // The generated module publishes `axum_route_list`, which this app does not
 // call, and each path is built with `.into()` the router generator emits.
 #[allow(dead_code, clippy::useless_conversion)]
@@ -39,6 +48,7 @@ pub use routes::AppDetail;
 pub use routes::Capture;
 pub use routes::Consent;
 pub use routes::EditAction;
+pub use routes::Link;
 pub use routes::Navigation;
 pub use routes::NewAction;
 pub use routes::Route;
@@ -47,6 +57,8 @@ pub use routes::VerifyRequest;
 
 use leptoskit::component;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::{Get, RwSignal, Set};
+use leptoskit::reactive::ImmediateEffect;
 
 /// What every screen reads: one query cache, the messages, and the state
 /// that outlives a rebuild. Create it once where the app starts; [`screen`]
@@ -63,6 +75,42 @@ struct SessionCache {
 	identity: Option<String>,
 	query: leptoskit::query::QueryClient,
 	state: state::Store,
+	visit: Option<PartnerVisit>,
+}
+
+// The observer must outlive a redraw, but never its session. A system Back
+// followed by the same URL can happen before the next frame is rendered.
+struct PartnerVisit {
+	route: Route,
+	state: state::Store,
+	active: RwSignal<bool>,
+}
+
+const VISIT_ACTIVE: &str = "partner.active";
+
+fn partner_visit_active() -> RwSignal<bool> {
+	state::remember(VISIT_ACTIVE, || true)
+}
+
+impl PartnerVisit {
+	fn new(navigation: &Navigation, route: Route) -> Self {
+		let state = state::Store::default();
+		let active = state.signal(VISIT_ACTIVE, || true);
+		let nav = navigation.clone();
+		let expected = route.clone();
+		let _observer = state.signal("partner.observer", || {
+			ImmediateEffect::new(move || {
+				if nav.current() != expected {
+					active.set(false);
+				}
+			})
+		});
+		Self {
+			route,
+			state,
+			active,
+		}
+	}
 }
 
 impl SessionCache {
@@ -76,6 +124,7 @@ impl SessionCache {
 			identity: None,
 			query,
 			state: state::Store::default(),
+			visit: None,
 		}
 	}
 }
@@ -177,6 +226,30 @@ pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 #[must_use]
 pub fn route(shared: &Shared, navigation: &Navigation) -> Element {
 	shared.provide();
+	let route = navigation.current();
+	routes::r::request::track(&route);
+	// Consent and one-time credentials live only for this visit. Leaving
+	// invalidates pending callbacks even if the same URL is opened again.
+	{
+		let mut cache = shared.cache.lock().unwrap_or_else(PoisonError::into_inner);
+		if matches!(
+			route,
+			Route::Link(_) | Route::VerifyRequest(_) | Route::Apps | Route::AppDetail(_)
+		) {
+			if cache
+				.visit
+				.as_ref()
+				.is_none_or(|visit| visit.route != route || !visit.active.get())
+			{
+				cache.visit = Some(PartnerVisit::new(navigation, route));
+			}
+			if let Some(visit) = &cache.visit {
+				leptoskit::reactive::provide_context(visit.state.clone());
+			}
+		} else {
+			cache.visit = None;
+		}
+	}
 	navigation.render()
 }
 
@@ -263,7 +336,7 @@ pub fn start() {
 	leptoskit::web::mount_element_to_body(web_app("/")).forget();
 }
 
-/// Mounts the same app in the native Wasm runtime, at the front door.
+/// Mounts the same app in the native Wasm runtime.
 #[cfg(all(target_arch = "wasm32", feature = "native"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn leptoskit_main() {
@@ -271,12 +344,15 @@ pub extern "C" fn leptoskit_main() {
 	navigation.bind_system_back();
 	let configure = std::sync::Once::new();
 	let shared = Shared::new();
+	let router = navigation.clone();
 	leptoskit::guest::mount(move || {
 		// With an origin, connect starts the RPC client on the executor
 		// installed by mount. Configure it once, before the first query.
 		configure.call_once(connect);
-		screen(&shared, &navigation)
+		screen(&shared, &router)
 	});
+	#[cfg(any(feature = "android", feature = "ios"))]
+	phone_links::listen(navigation);
 	// Mount queues the session query. Start it so the first plugin request
 	// can reach the host, which only polls us after a reply.
 	leptoskit::guest::poll();
@@ -428,6 +504,75 @@ mod session_tests {
 				.find(&Finder::aria_role(Role::TextBox, "Email"))
 				.unwrap();
 		});
+	}
+
+	#[test]
+	fn partner_returns_require_the_original_session_and_visit() {
+		crate::test_runtime::install();
+		Owner::new().with(|| {
+			let shared = Shared::new();
+			let request = initial_route("/link?app=hiker&redirect_uri=https://hiker.example/cb");
+			let nav = Navigation::new(request.clone());
+			let mut person = signed_in("00000000-0000-4000-8000-000000000001");
+			person.expires_at = "2099-01-01T00:00:00Z".parse().unwrap();
+			person.idle_expires_at = person.expires_at;
+			let id = person.id.to_string();
+			shared.synchronize_session(Some(person.clone()));
+			let client = shared.cache.lock().unwrap().query.clone();
+			let _ = route(&shared, &nav);
+			let pending = state::remember("pending.return", || true);
+			assert!(partner_return::current(&client, Some(&id)));
+			assert!(!partner_return::current(&client, None));
+			assert!(!partner_return::current(&client, Some("another-session")));
+			nav.replace(Route::Index);
+			let _ = route(&shared, &nav);
+			nav.replace(request);
+			let _ = route(&shared, &nav);
+			assert_eq!(pending.try_get(), None);
+			// A response can arrive after sign-out but before the next render.
+			client.set_query_data(&session(), (), None);
+			assert!(!partner_return::current(&client, Some(&id)));
+			person.idle_expires_at = "2000-01-01T00:00:00Z".parse().unwrap();
+			client.set_query_data(&session(), (), Some(person.clone()));
+			assert!(!partner_return::current(&client, Some(&id)));
+			person.idle_expires_at = person.expires_at;
+			person.expires_at = "2000-01-01T00:00:00Z".parse().unwrap();
+			client.set_query_data(&session(), (), Some(person));
+			assert!(!partner_return::current(&client, Some(&id)));
+		});
+	}
+
+	#[cfg(not(feature = "web"))]
+	#[test]
+	fn phone_destinations_survive_the_sign_in_gate() {
+		crate::test_runtime::install();
+		for target in [
+			"actions/act_123",
+			"r/req_99",
+			"link?app=demo&redirect_uri=demo://cb&state=opaque",
+		] {
+			Owner::new().with(|| {
+				let shared = Shared::new();
+				let navigation = Navigation::new(Route::Index);
+				phone_links::deliver(
+					&navigation,
+					&format!("verily://{target}"),
+					leptoskit_router::OpenMode::Replace,
+				);
+				let destination = initial_route(&format!("/{target}"));
+				let client = shared.cache.lock().unwrap().query.clone();
+				client.set_query_data(&session(), (), None);
+				let _ = screen(&shared, &navigation);
+				assert_eq!(navigation.current(), destination);
+				client.set_query_data(
+					&session(),
+					(),
+					Some(signed_in("00000000-0000-4000-8000-000000000001")),
+				);
+				let _ = screen(&shared, &navigation);
+				assert_eq!(navigation.current(), destination);
+			});
+		}
 	}
 
 	#[test]

@@ -23,6 +23,7 @@ mod apps;
 mod attempts;
 mod attest;
 pub(crate) mod catalogue;
+pub(crate) mod external;
 pub(crate) mod mcp;
 mod moderation;
 mod review;
@@ -70,17 +71,23 @@ pub use account::list_my_payouts;
 pub use account::sign_out;
 pub use account::wallet_status;
 pub use apps::add_app_redirect_uri;
-pub use apps::approve_app_link;
 pub use apps::cancel_verification_request;
 pub use apps::create_app;
+pub use apps::decide_app_link;
+pub use apps::describe_app_link;
 pub use apps::get_verification_request;
 pub use apps::list_app_deliveries;
 pub use apps::list_my_apps;
+pub use apps::remove_app_redirect_uri;
+pub(crate) use apps::request_callback_registered;
+pub use apps::return_verification_request;
 pub use apps::revoke_app_key;
 pub use apps::revoke_app_link;
 pub use apps::rotate_app_key;
+pub use apps::rotate_app_webhook_secret;
 pub use apps::start_verification_request;
 pub use apps::update_app;
+pub(crate) use apps::validate_link_grant;
 pub use attempts::begin_attempt;
 pub use attempts::begin_capture;
 pub use attempts::complete_attempt;
@@ -110,6 +117,8 @@ pub use catalogue::list_my_actions;
 pub use catalogue::pause_action;
 pub use catalogue::publish_action;
 pub use catalogue::save_action;
+pub use external::app_proof_status;
+pub use external::request_app_verification;
 pub use moderation::appeal_moderation;
 pub use moderation::is_action_safety_held;
 pub use moderation::is_subject_blocked;
@@ -139,6 +148,7 @@ pub use templates::list_templates;
 use crate::MountedVerification;
 use crate::partner_http::ReceiptSigner;
 use crate::schema::AccountClosureRow;
+use crate::webhook::WebhookMaster;
 
 /// The service prefix older clients use for the app's operations.
 pub const SERVICE: &str = "verily-backend";
@@ -175,6 +185,7 @@ pub struct Backend {
 	/// Ed25519 JWS signer for partner verification receipts (`/.well-known/jwks.json`).
 	/// `None` in production when `VERILY_RECEIPT_SIGNING_PRIVATE_KEY` is unset (never signs with dev keys).
 	pub receipt_signer: Option<Arc<ReceiptSigner>>,
+	pub(crate) webhook_master: WebhookMaster,
 	/// HMAC salt for pseudonymizing accounts/devices in abuse-risk rows.
 	pub abuse_salt: Vec<u8>,
 }
@@ -203,7 +214,7 @@ impl Backend {
 
 	/// Builds a [`Backend`] from the current process environment, failing closed
 	/// in production (`is_production = true`) if Backblaze B2 storage is missing
-	/// or misconfigured, and never falling back to a hardcoded dev receipt key.
+	/// or misconfigured or the webhook master is absent or malformed.
 	pub fn from_env_checked(
 		rewards: Arc<Rewards>,
 		verification: Arc<MountedVerification>,
@@ -317,6 +328,11 @@ impl Backend {
 		let receipt_signer = ReceiptSigner::from_env_map(env_map)
 			.or_else(|| (!is_production).then(ReceiptSigner::development))
 			.map(Arc::new);
+		let webhook_master = WebhookMaster::configured(
+			env_map.get(WebhookMaster::ENV).map(String::as_str),
+			is_production,
+		)
+		.map_err(StorageError::Config)?;
 
 		let abuse_salt = env_map
 			.get("VERILY_ABUSE_RISK_SALT")
@@ -339,6 +355,7 @@ impl Backend {
 			android_attestation,
 			draft_generator,
 			receipt_signer,
+			webhook_master,
 			abuse_salt,
 		})
 	}
@@ -372,6 +389,7 @@ impl Backend {
 			android_attestation: None,
 			draft_generator: Arc::new(ActionDraftGenerator::new(None)),
 			receipt_signer: Some(Arc::new(ReceiptSigner::development())),
+			webhook_master: WebhookMaster::development(),
 			abuse_salt: b"verily-test-abuse-salt".to_vec(),
 		}
 	}

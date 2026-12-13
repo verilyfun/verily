@@ -1,339 +1,383 @@
-//! Partner account-link consent screen, `/link`.
+//! Account linking with a registered partner. Only the server builds a return URL.
 
+use leptoskit::auth::client::use_auth;
 use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::Set;
-use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
-use leptoskit::reactive::GetUntracked;
-use leptoskit::reactive::ImmediateEffect;
-use leptoskit::reactive::Track;
-use leptoskit::rpc::client::mutation_scope;
-use leptoskit_skribble::WiredDivider;
+use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::QueryScope;
+use leptoskit::query::use_query_in;
+use leptoskit::reactive::Executor;
+use leptoskit::rpc::client::Args;
+use leptoskit::rpc::client::CallOptions;
+use leptoskit::rpc::client::call;
+use leptoskit::rpc::client::call_with;
 use verily_ink::sketches;
 
 use crate::chrome;
 use crate::l10n::use_l10n;
-use crate::ops::ApproveAppLink;
+use crate::model::AppLinkView;
+use crate::ops::DecideAppLink;
+use crate::ops::DescribeAppLink;
+use crate::partner_return;
 use crate::routes::Navigation;
 use crate::routes::Route;
-use crate::routes::apps::index::code_text;
-use crate::state::mutation;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
 
-/// Consent to issue a partner code. Only the partner can exchange it for a link.
-#[component]
-pub fn Page(navigation: &Navigation) -> Element {
-	let l10n = use_l10n();
-	let app_slug = remember("link.app_slug", String::new);
-	let redirect_uri = remember("link.redirect_uri", String::new);
-	let state_token = remember("link.state", String::new);
-	let declined = remember("link.declined", || false);
-	let approve = mutation("link.approve", mutation_scope::<ApproveAppLink>());
-	let clear_fields = move || {
-		app_slug.set(String::new());
-		redirect_uri.set(String::new());
-		state_token.set(String::new());
-	};
-
-	// Keep the observer through redraws, but detach even an in-flight result
-	// when the request changes or the router leaves (including system Back).
-	let active = remember("link.active", || false);
-	let _observer = remember("link.observer", || {
-		let navigation = navigation.clone();
-		ImmediateEffect::new(move || {
-			let here = navigation.current() == Route::Link;
-			if !here && !active.get_untracked() {
-				return;
-			}
-			active.set(here);
-			approve.reset();
-			declined.set(false);
-			if here {
-				app_slug.track();
-				redirect_uri.track();
-				state_token.track();
-			} else {
-				clear_fields();
-			}
-		})
-	});
-	let pending = approve.is_pending();
-	let exchange = move || approve.data().filter(|e| !e.code.trim().is_empty());
-	let invalid = approve.is_error() || (approve.is_success() && exchange().is_none());
-	let terminal = move || declined.get() || exchange().is_some();
-	let can_decide = move || active.get_untracked() && !approve.is_pending() && !terminal();
-	let slug = app_slug.get();
-	let redirect = redirect_uri.get();
-	let state = state_token.get();
-	let display_app = if slug.trim().is_empty() {
-		l10n.action_app_unnamed().to_owned()
-	} else {
-		slug.clone()
-	};
-	let ready = !slug.trim().is_empty() && !redirect.trim().is_empty();
-	let show_instructions = !ready && !terminal();
-	let back_button = || {
-		let back = navigation.clone();
-		chrome::Quiet::builder()
-			.label(l10n.verify_request_back_to_verily())
-			.on_press(move || back.replace(Route::Do))
-			.seed(867)
-			.build()
-	};
-
-	chrome::Page::builder()
-		.children(
-			Fragment::new().with(
-				View()
-					.class("w-full max-w-xl self-center flex flex-col gap-4")
-					.child(
-						View()
-							.class("gap-1")
-							.child(chrome::Heading(l10n.app_link_header_title(), None))
-							.child(sketches::underline(112.0, 849, Role::Review.tone()))
-							.children(show_instructions.then(|| {
-								View()
-									.class(theme::STACK)
-									.child(chrome::Body(l10n.app_link_instructions()))
-									.child(back_button())
-							})),
-					)
-					.children(Fragment::new().with(if let Some(exchange) = exchange() {
-						chrome::Card(
-							859,
-							Fragment::new()
-								.with(chrome::Title(
-									l10n.action_link_code_title(&exchange.app_name),
-								))
-								.with(code_text(exchange.code))
-								.with(chrome::Body(l10n.action_link_code_body(&exchange.app_name))),
-						)
-					} else if declined.get() {
-						chrome::Card(
-							861,
-							Fragment::new()
-								.with(chrome::Title(l10n.app_link_declined_title()))
-								.with(chrome::Body(l10n.app_link_declined_body(&display_app))),
-						)
-					} else {
-						View()
-							.class("gap-4")
-							.child(
-								View()
-									.class(theme::STACK)
-									.child(
-										chrome::Field::builder()
-											.label(l10n.app_link_slug_label())
-											.placeholder(l10n.app_link_slug_hint())
-											.value(slug.clone())
-											.disabled(pending)
-											.on_change(move |next| {
-												if can_decide() {
-													app_slug.set(next.trim().to_owned());
-												}
-											})
-											.seed(853)
-											.build(),
-									)
-									.child(
-										chrome::Field::builder()
-											.label(l10n.apps_redirect_label())
-											.placeholder(l10n.apps_redirect_hint())
-											.value(redirect.clone())
-											.disabled(pending)
-											.on_change(move |next| {
-												if can_decide() {
-													redirect_uri.set(next.trim().to_owned());
-												}
-											})
-											.seed(855)
-											.build(),
-									),
-							)
-							.children(ready.then(|| {
-								chrome::RoleCard(
-									Role::Review,
-									851,
-									Fragment::new()
-										.with(chrome::Label(l10n.app_link_destination()))
-										.with(
-											Text(destination_preview(redirect.trim()))
-												.class(format!(
-													"w-full min-w-0 text-sm leading-[1.45] {} {}",
-													theme::NUMERAL,
-													theme::ink()
-												))
-												.aria_label(redirect.clone()),
-										)
-										.with(chrome::Body(l10n.app_link_how(&display_app)))
-										.with(
-											WiredDivider::builder()
-												.seed(852)
-												.theme(theme::PEN)
-												.build(),
-										)
-										.with(chrome::Title(
-											l10n.verify_request_shared_heading(&display_app),
-										))
-										.with(chrome::Body(
-											l10n.app_link_shares_subject(&display_app),
-										))
-										.with(chrome::Body(l10n.app_link_shares_nothing_else())),
-								)
-							}))
-							.children(invalid.then(|| {
-								chrome::Card(
-									857,
-									Fragment::new()
-										.with(chrome::Title(l10n.app_link_invalid_title()))
-										.with(chrome::Body(l10n.app_link_invalid_body())),
-								)
-							}))
-							.children(ready.then(|| {
-								View()
-									.class(theme::STACK)
-									.child(
-										chrome::Primary::builder()
-											.label(l10n.app_link_approve(&display_app))
-											.disabled(
-												pending
-													|| slug.trim().is_empty()
-													|| redirect.trim().is_empty(),
-											)
-											.on_press(move || {
-												// A prefill may have changed since this button was drawn.
-												if !can_decide()
-													|| app_slug.get() != slug
-													|| redirect_uri.get() != redirect
-													|| state_token.get() != state
-												{
-													return;
-												}
-												approve.mutate(ApproveAppLink {
-													app_slug: slug.trim().to_owned(),
-													redirect_uri: redirect.trim().to_owned(),
-													state: (!state.trim().is_empty())
-														.then(|| state.clone()),
-												});
-											})
-											.seed(863)
-											.build(),
-									)
-									.child(
-										chrome::Quiet::builder()
-											.label(l10n.app_link_decline())
-											.disabled(pending)
-											.on_press(move || {
-												if can_decide() {
-													declined.set(true);
-												}
-											})
-											.seed(865)
-											.build(),
-									)
-							}))
-					}))
-					.children(terminal().then(|| {
-						chrome::Quiet::builder()
-							.label(l10n.editor_start_over())
-							.on_press(move || {
-								if terminal() {
-									clear_fields();
-								}
-							})
-							.seed(869)
-							.build()
-					}))
-					.children((!show_instructions).then(back_button)),
-			),
-		)
-		.build()
+/// Keep duplicate parameters visible. The router decodes each value once.
+#[derive(leptoskit_router::Route, Clone, Debug, Default, PartialEq)]
+pub struct Link {
+	pub app: Vec<String>,
+	pub redirect_uri: Vec<String>,
+	pub state: Vec<String>,
 }
 
-// Allow even an unbroken path to wrap. The field and the approval keep the exact URI.
-fn destination_preview(address: &str) -> String {
-	let mut preview = String::with_capacity(address.len());
-	for (index, ch) in address.chars().enumerate() {
-		if index > 0 && index.is_multiple_of(16) {
-			preview.push('\u{200b}');
+impl Link {
+	pub(crate) fn request(&self) -> Option<DescribeAppLink> {
+		let ([app], [uri]) = (self.app.as_slice(), self.redirect_uri.as_slice()) else {
+			return None;
+		};
+		if app.is_empty() || app.len() > 64 || uri.is_empty() || uri.len() > 512 {
+			return None;
 		}
-		preview.push(ch);
+		let state = match self.state.as_slice() {
+			[] => None,
+			[value]
+				if (1..=256).contains(&value.len())
+					&& value.bytes().all(|b| matches!(b, b' '..=b'~')) =>
+			{
+				Some(value.clone())
+			}
+			_ => return None,
+		};
+		Some(DescribeAppLink {
+			app: app.clone(),
+			redirect_uri: uri.clone(),
+			state,
+		})
 	}
-	preview
+}
+
+#[component]
+pub fn Page(route: &Link, navigation: &Navigation) -> Element {
+	let l10n = use_l10n();
+	let body = match route.request() {
+		None => invalid(),
+		Some(_) if !cfg!(any(feature = "web", feature = "android", feature = "ios")) => {
+			chrome::Body(l10n.app_link_browser())
+		}
+		Some(request) => {
+			let session = use_auth();
+			match session.data() {
+				_ if session.is_error() => invalid(),
+				None => chrome::Loading(l10n.sign_in_checking()),
+				Some(None) => invalid(),
+				Some(Some(person)) => consent(route, navigation, request, &person.id.to_string()),
+			}
+		}
+	};
+	let back = navigation.clone();
+	chrome::Page(
+		Fragment::new().with(
+			View()
+				.class("w-full max-w-xl self-center flex flex-col gap-4")
+				.child(
+					View()
+						.class("gap-1")
+						.child(chrome::Heading(l10n.app_link_header_title(), None))
+						.child(sketches::underline(112.0, 849, Role::Review.tone())),
+				)
+				.child(body)
+				.child(chrome::Quiet(
+					l10n.verify_request_back_to_verily(),
+					move || back.replace(Route::Do),
+					false,
+					867,
+				)),
+		),
+	)
+}
+
+fn invalid() -> Element {
+	let l10n = use_l10n();
+	chrome::RoleCard(
+		Role::Review,
+		857,
+		Fragment::new()
+			.with(chrome::Title(l10n.app_link_invalid_title()))
+			.with(chrome::Body(l10n.app_link_invalid_body())),
+	)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Decision {
+	Ready,
+	Pending,
+	Returned,
+	Failed,
+}
+
+fn decision() -> leptoskit::prelude::RwSignal<Decision> {
+	remember("link.decision", || Decision::Ready)
+}
+
+fn consent(
+	route: &Link,
+	navigation: &Navigation,
+	request: DescribeAppLink,
+	session: &str,
+) -> Element {
+	let l10n = use_l10n();
+	let status = decision();
+	let visit = crate::partner_visit_active();
+	match status.get() {
+		Decision::Failed => return invalid(),
+		Decision::Returned => return chrome::Body(l10n.app_link_returning()),
+		Decision::Pending => return chrome::Loading(l10n.app_link_returning()),
+		Decision::Ready => {}
+	}
+	// Keep the opaque request out of persisted query snapshots.
+	let client = leptoskit::query::use_query_client();
+	let details = remember("link.details", || {
+		use_query_in(
+			client.clone(),
+			QueryScope::new(|args: Args<DescribeAppLink>| call(args.into_inner())),
+			move || Args::new(request.clone()),
+			QueryObserverOptions::default(),
+		)
+	})
+	.get();
+	if details.is_error() {
+		return invalid();
+	}
+	let Some(view) = details.data() else {
+		return chrome::Loading(l10n.app_link_loading());
+	};
+	if view.session_id != session
+		|| route.redirect_uri.first() != Some(&view.redirect_uri)
+		|| route.state.iter().ne(view.state.iter())
+		|| !partner_return::safe_destination(&view.redirect_uri)
+	{
+		return invalid();
+	}
+	let nav = navigation.clone();
+	let expected = Route::Link(route.clone());
+	let shown = view.clone();
+	choices(&view, move |approve| {
+		if visit.try_get() != Some(true)
+			|| nav.current() != expected
+			|| status.try_get() != Some(Decision::Ready)
+			|| !partner_return::current(&client, Some(&shown.session_id))
+		{
+			return;
+		}
+		status.set(Decision::Pending);
+		// No mutation cache, offline replay, or server idempotency receipt:
+		// the one-time code only lives between this call and navigation.
+		let response = call_with(
+			DecideAppLink {
+				request: shown.clone(),
+				approve,
+			},
+			CallOptions::new(),
+		);
+		let nav = nav.clone();
+		let expected = expected.clone();
+		let shown = shown.clone();
+		let client = client.clone();
+		Executor::spawn_local(async move {
+			let response = response.await;
+			let active = || {
+				visit.try_get() == Some(true)
+					&& nav.current() == expected
+					&& status.try_get() == Some(Decision::Pending)
+					&& partner_return::current(&client, Some(&shown.session_id))
+			};
+			if !active() {
+				return;
+			}
+			let opened = match response {
+				Ok(reply) => partner_return::Consent(&shown, approve).open(reply).await,
+				Err(_) => false,
+			};
+			if active() {
+				status.set(if opened {
+					Decision::Returned
+				} else {
+					Decision::Failed
+				});
+			}
+		});
+	})
+}
+
+fn choices(view: &AppLinkView, answer: impl Fn(bool) + Clone + Send + Sync + 'static) -> Element {
+	let l10n = use_l10n();
+	let name = &view.app_name;
+	let approve = answer.clone();
+	chrome::Card(
+		851,
+		Fragment::new().with(
+			View()
+				.class(theme::STACK)
+				.child(chrome::Title(l10n.app_link_asks(name)))
+				.child(chrome::Body(l10n.app_link_how(name)))
+				.child(chrome::Body(l10n.app_link_shares_subject(name)))
+				.child(chrome::Muted(l10n.app_link_shares_nothing_else()))
+				.child(chrome::Label(l10n.app_link_destination()))
+				// The browser inherits overflow-wrap: anywhere from #notebook.
+				.child(chrome::Body(view.redirect_uri.clone()))
+				.child(chrome::Primary(
+					l10n.app_link_approve(name),
+					move || approve(true),
+					false,
+					863,
+				))
+				.child(chrome::Quiet(
+					l10n.app_link_decline(),
+					move || answer(false),
+					false,
+					865,
+				)),
+		),
+	)
 }
 
 #[cfg(test)]
 mod tests {
+	use std::sync::Arc;
+	use std::sync::Mutex;
+
 	use super::*;
-	use crate::model::AppLinkExchangeView;
-	use leptoskit::native::Role as AriaRole;
-	use leptoskit::query::MutationScope;
-	use leptoskit::reactive::Owner;
-	use leptoskit::rpc::FnError;
-	use leptoskit_testing::{Finder, WidgetTester};
+	use crate::initial_route;
+	use crate::partner_test::{button, tester};
 
 	#[test]
 	fn consent_survives_redraws_but_never_follows_a_new_request() {
+		use leptoskit::reactive::Owner;
 		crate::test_runtime::install();
 		Owner::new().with(|| {
 			let shared = crate::Shared::new();
-			shared.provide();
-			let slug = remember("link.app_slug", || "first".to_owned());
-			let redirect = remember("link.redirect_uri", || "first://callback".to_owned());
-			let state = remember("link.state", || "original".to_owned());
-			let scope = MutationScope::new(|input: ApproveAppLink| async move {
-				Ok::<_, FnError>(AppLinkExchangeView {
-					app_name: input.app_slug,
-					redirect_uri: input.redirect_uri,
-					state: input.state,
-					code: "single-use-code".into(),
-				})
-			});
-			let approve = mutation("link.approve", scope);
-			let navigation = Navigation::new(Route::Do);
-			navigation.navigate(Route::Link);
-			let router = navigation.clone();
+			let first = initial_route("/link?app=first&redirect_uri=https://example.org/cb");
+			let nav = Navigation::new(Route::Do);
+			nav.navigate(first.clone());
 			let render = Owner::new();
-			let mut tester = WidgetTester::new(
-				move || render.with_cleanup(|| crate::route(&shared, &router)),
-				480.0,
-				1600.0,
-			)
-			.unwrap();
-			let button = |name: &str| Finder::aria_role(AriaRole::Button, name);
-			tester.tap(&button("Link first")).unwrap();
-			assert!(approve.is_pending());
-			assert!(tester.tap(&button("Don't link")).is_err());
-			crate::test_runtime::settle();
-			tester.pump();
-			assert!(tester.tree().contains("single-use-code"));
-
-			slug.set("second".into());
-			tester.pump();
-			assert!(!tester.tree().contains("single-use-code"));
-			tester.tap(&button("Don't link")).unwrap();
-			tester.pump();
-			tester.tap(&button("Start over")).unwrap();
-			assert!(slug.get().is_empty() && redirect.get().is_empty() && state.get().is_empty());
-
-			slug.set("third".into());
-			redirect.set("third://callback".into());
-			tester.pump();
-			tester.tap(&button("Link third")).unwrap();
-			assert!(navigation.back());
-			slug.set("fourth".into());
-			navigation.navigate(Route::Link);
-			crate::test_runtime::settle();
-			tester.pump();
-			assert!(approve.is_idle());
-			assert_eq!(slug.get(), "fourth");
-			assert!(redirect.get().is_empty());
-			assert!(!tester.tree().contains("single-use-code"));
+			let draw = || {
+				render.with_cleanup(|| {
+					let _ = crate::route(&shared, &nav);
+					decision()
+				})
+			};
+			let previous = draw();
+			previous.set(Decision::Pending);
+			assert!(draw().get() == Decision::Pending);
+			assert!(nav.back());
+			nav.navigate(first);
+			assert!(draw().get() == Decision::Ready);
+			assert!(previous.try_get().is_none());
+			let next = draw();
+			next.set(Decision::Pending);
+			nav.replace(initial_route(
+				"/link?app=second&redirect_uri=https://example.org/cb",
+			));
+			assert!(draw().get() == Decision::Ready);
+			assert!(next.try_get().is_none());
 		});
+	}
+
+	#[test]
+	fn long_destination_stays_verbatim_through_routing_display_and_decision() {
+		use leptoskit_router::Routable as _;
+		use leptoskit_testing::Finder;
+
+		let prefix = "https://hiker.example/";
+		let query = "?from=a%2Fb&next=c+d";
+		let path = "x".repeat(512 - prefix.len() - query.len());
+		let uri = format!("{prefix}{path}{query}");
+		let route = Route::Link(Link {
+			app: vec!["hiker".into()],
+			redirect_uri: vec![uri.clone()],
+			state: vec![],
+		});
+		let Route::Link(link) = initial_route(route.href().as_str()) else {
+			panic!("expected link")
+		};
+		let request = link.request().unwrap();
+		assert_eq!(request.redirect_uri, uri);
+		let view = AppLinkView {
+			app_id: "private-app-id".into(),
+			app_name: "Hiker".into(),
+			redirect_uri: request.redirect_uri,
+			state: None,
+			session_id: "session-id".into(),
+		};
+		let shown = view.clone();
+		let mut ui = tester(move || chrome::Page(Fragment::new().with(choices(&shown, |_| {}))));
+		let destination = Finder::text(uri.clone());
+		ui.resize(320.0, 1000.0).unwrap();
+		let narrow = ui.find(&destination).unwrap().frame;
+		assert!(narrow.x >= 0.0 && narrow.x + narrow.width <= 320.0);
+
+		let decision = DecideAppLink {
+			request: view,
+			approve: true,
+		};
+		let json = serde_json::to_value(decision).unwrap();
+		assert_eq!(json["request"]["redirect_uri"], uri);
+	}
+
+	#[test]
+	fn repeated_or_missing_values_never_request_consent() {
+		for path in [
+			"/link",
+			"/link?app=a",
+			"/link?redirect_uri=demo://cb",
+			"/link?app=a&app=b&redirect_uri=demo://cb",
+			"/link?app=a&redirect_uri=demo://cb&redirect%5Furi=demo://cb",
+			"/link?app=a&redirect_uri=demo://cb&state=first&state=last",
+			"/link?app=a&redirect_uri=demo://cb&state=",
+			"/link?app=a&redirect_uri=demo://cb&state=%0A",
+		] {
+			let Route::Link(link) = initial_route(path) else {
+				panic!("expected link")
+			};
+			assert!(link.request().is_none(), "{path}");
+		}
+	}
+
+	#[test]
+	fn only_the_selected_button_sends_a_decision() {
+		for (label, expected) in [("Link Hiker", true), ("Don't link", false)] {
+			let sent = Arc::new(Mutex::new(Vec::new()));
+			let seen = sent.clone();
+			let mut ui = tester(move || {
+				let seen = seen.clone();
+				choices(
+					&AppLinkView {
+						app_id: "private-app-id".into(),
+						app_name: "Hiker".into(),
+						redirect_uri: "https://hiker.example/return?from=here".into(),
+						state: Some("opaque".into()),
+						session_id: "session-id".into(),
+					},
+					move |decision| seen.lock().unwrap().push(decision),
+				)
+			});
+			let tree = ui.tree();
+			assert!(
+				tree.contains("Hiker") && tree.contains("https://hiker.example/return?from=here")
+			);
+			assert!(tree.contains("Hiker gets an ID just for this app"));
+			assert!(tree.contains("keeps your Verily account ID private"));
+			assert!(!tree.contains("opaque") && !tree.contains("session-id"));
+			assert!(sent.lock().unwrap().is_empty());
+			ui.tap(&button(label)).unwrap();
+			assert_eq!(*sent.lock().unwrap(), [expected]);
+		}
 	}
 }

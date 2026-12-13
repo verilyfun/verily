@@ -191,6 +191,28 @@ pub enum AttemptStatus {
 	CapacityReached,
 }
 
+/// The participant's next step. Only the server can report an outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AppProofPhase {
+	LinkFirst,
+	AwaitPush,
+	Ready,
+	Checking,
+	Retry,
+	Expired,
+	Outcome(AttemptStatus),
+}
+
+/// An optional lookup hint sent only to the app confirming this proof.
+#[must_use]
+pub fn valid_pull_reference(reference: &str) -> bool {
+	reference.chars().count() <= 120
+		&& reference
+			.chars()
+			.all(|c| c.is_alphanumeric() || " ._@#:/+-".contains(c))
+}
+
 /// A payout row. Amounts are display text the server formatted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PayoutRow {
@@ -740,23 +762,62 @@ pub struct VerilyAppRow {
 	pub webhook_url: Option<String>,
 	pub active: bool,
 	pub key_prefix: String,
+	#[serde(default)]
+	pub keys: Vec<VerilyAppKey>,
 	pub redirect_uris: Vec<String>,
 }
 
-/// Created partner app with one-time API key and webhook HMAC secret.
+/// Owner-visible key metadata. Neither the credential nor its hash is included.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerilyAppKey {
+	pub id: String,
+	pub prefix: String,
+	pub revoked: bool,
+}
+
+/// Created partner app with one-time API key and webhook HMAC secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VerilyAppCreated {
 	pub app: VerilyAppRow,
 	pub api_key_once: String,
 	pub webhook_secret_once: String,
 }
 
+impl std::fmt::Debug for VerilyAppCreated {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("VerilyAppCreated")
+			.field("id", &self.app.id)
+			.finish_non_exhaustive()
+	}
+}
+
 /// Newly rotated partner API key (shown once).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VerilyAppKeyRotated {
 	pub key_id: String,
 	pub api_key_once: String,
 	pub key_prefix: String,
+}
+
+impl std::fmt::Debug for VerilyAppKeyRotated {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("VerilyAppKeyRotated")
+			.field("key_id", &self.key_id)
+			.finish_non_exhaustive()
+	}
+}
+
+/// Returned only from the operation that replaces the signing secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerilyAppSecretRotated {
+	pub webhook_secret_once: String,
+}
+
+impl std::fmt::Debug for VerilyAppSecretRotated {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("VerilyAppSecretRotated")
+			.finish_non_exhaustive()
+	}
 }
 
 /// Webhook delivery audit row for a partner app.
@@ -770,25 +831,53 @@ pub struct VerilyAppDeliveryRow {
 }
 
 /// Partner-initiated verification request shown at `/r/:request`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VerificationRequestView {
 	pub id: String,
 	pub app_name: String,
 	pub action_id: String,
 	pub action_title: String,
+	/// Required steps, in action order, for consent before claiming.
+	pub proofs: Vec<ProofNeed>,
+	pub place_name: String,
+	/// App ownership alone never grants participant controls.
+	pub is_participant: bool,
+	/// A return is available without disclosing the URL in a preview.
+	pub can_return: bool,
 	pub status: String,
 	pub expires_at_unix: i64,
 	pub callback_url: Option<String>,
 	pub receipt_jws: Option<String>,
 }
 
-/// Deep-link account linking authorization code issued at `/link`.
+impl std::fmt::Debug for VerificationRequestView {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("VerificationRequestView")
+			.field("status", &self.status)
+			.finish_non_exhaustive()
+	}
+}
+
+/// The registered partner and destination shown for this browser session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct AppLinkExchangeView {
+pub struct AppLinkView {
+	pub app_id: String,
 	pub app_name: String,
 	pub redirect_uri: String,
-	pub code: String,
 	pub state: Option<String>,
+	pub session_id: String,
+}
+
+/// A single navigation. The address may contain a one-time code.
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AppLinkRedirect {
+	pub redirect_to: String,
+}
+
+impl std::fmt::Debug for AppLinkRedirect {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("AppLinkRedirect([redacted])")
+	}
 }
 
 #[cfg(test)]

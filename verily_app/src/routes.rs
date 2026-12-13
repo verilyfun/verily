@@ -68,6 +68,7 @@ pub use actions::new::NewAction;
 pub use apps::app::AppDetail;
 pub use capture::attempt::requirement::Capture;
 pub use consent::Consent;
+pub use link::Link;
 pub use r::request::VerifyRequest;
 pub use sign_in::SignIn;
 /// Every route in the app, one variant per route file. Parse a URL with
@@ -88,7 +89,7 @@ pub enum Route {
 	/// `/do`
 	Do,
 	/// `/link`
-	Link,
+	Link(Link),
 	/// `/me`
 	Me,
 	/// `/reviews`
@@ -115,6 +116,11 @@ pub enum Route {
 impl ::core::convert::From<Consent> for Route {
 	fn from(route: Consent) -> Self {
 		Self::Consent(route)
+	}
+}
+impl ::core::convert::From<Link> for Route {
+	fn from(route: Link) -> Self {
+		Self::Link(route)
 	}
 }
 impl ::core::convert::From<SignIn> for Route {
@@ -279,7 +285,11 @@ const ROUTES: [(
 			&[::leptoskit_router::Segment::Static("link")],
 			&[],
 		),
-		|_, _| ::core::option::Option::Some(Route::Link),
+		|captures, url| {
+			::leptoskit_router::__private::decode(captures, url)
+				.ok()
+				.map(Route::Link)
+		},
 	),
 	(
 		::leptoskit_router::__private::Shape::new(
@@ -424,7 +434,7 @@ impl ::leptoskit_router::Routable for Route {
 			Self::Consent(route) => PATTERNS[3].href(route),
 			Self::Create => PATTERNS[4].static_href(),
 			Self::Do => PATTERNS[5].static_href(),
-			Self::Link => PATTERNS[6].static_href(),
+			Self::Link(route) => PATTERNS[6].href(route),
 			Self::Me => PATTERNS[7].static_href(),
 			Self::Reviews => PATTERNS[8].static_href(),
 			Self::Settings => PATTERNS[9].static_href(),
@@ -612,9 +622,10 @@ impl ::leptoskit_router::Render for Route {
 					.shell(view, navigation, self)
 				})
 			}
-			Self::Link => {
-				let view =
-					::leptoskit_router::__private::IntoView::into_view(link::Page(navigation));
+			Self::Link(route) => {
+				let view = ::leptoskit_router::__private::IntoView::into_view(link::Page(
+					route, navigation,
+				));
 				::leptoskit_router::__private::IntoView::into_view({
 					let view = ::leptoskit_router::__private::IntoView::into_view(layout::Layout(
 						::leptoskit_router::__private::Fragment::new().with(view),
