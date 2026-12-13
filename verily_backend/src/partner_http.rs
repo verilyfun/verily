@@ -2,7 +2,7 @@
 //! database health probe (`/healthz`), local development evidence upload route
 //! (`/_verily/local-evidence/*`), and SSRF-safe HMAC-SHA256 webhook delivery.
 
-mod confirmation;
+pub(crate) mod confirmation;
 
 pub(crate) use confirmation::ConfirmationBody;
 use std::net::IpAddr;
@@ -555,16 +555,25 @@ async fn post_confirmation(
 			Ok(app) => app,
 			Err(status) => return status.into_response(),
 		};
+		// Only a decided outcome commits: a confirmation with everything it
+		// settled, or the rejection receipt that answers this event id from
+		// now on. Every other failure drops the transaction, so no partial
+		// write survives and the App can retry the same event.
 		let result = async {
-			let receipt = external::confirm(&tx, &state.backend.0, &app, &body).await?;
+			let outcome = external::confirm(&tx, &state.backend.0, &app, &body).await?;
 			tx.commit().await?;
-			Ok::<_, rpc::Error>(receipt)
+			Ok::<_, rpc::Error>(outcome)
 		}
 		.await;
 		match result {
-			Ok(receipt) => return body.accepted(&receipt),
+			Ok(external::ConfirmationOutcome::Accepted(receipt)) => {
+				return body.accepted(&receipt);
+			}
+			Ok(external::ConfirmationOutcome::Rejected(rejected)) => {
+				return body.rejected(&rejected);
+			}
 			Err(error) if error.is_contended() => {}
-			Err(error) => return body.rejected(&error),
+			Err(error) => return body.failed(&error),
 		}
 	}
 	StatusCode::SERVICE_UNAVAILABLE.into_response()

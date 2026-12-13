@@ -152,3 +152,71 @@ async fn check_upgrade(db: &Db, migrations: &[Migration]) {
 		Err(DbError::ForeignKey { .. })
 	));
 }
+
+/// The rejection receipts are additive: every shipped SQLite migration applies
+/// in order to an empty database, and the receipt table arrives with the one
+/// event-id uniqueness rule the delivery path relies on.
+#[tokio::test]
+async fn sqlite_applies_the_confirmation_receipt_migrations() {
+	let db = leptoskit_db::testing::sqlite_migrated(MIGRATIONS).await;
+	assert_eq!(
+		db.applied_migrations().await.unwrap(),
+		MIGRATIONS
+			.iter()
+			.map(|migration| migration.name.clone())
+			.collect::<Vec<_>>()
+	);
+	let columns = |table: &str| {
+		let sql = format!("SELECT name FROM pragma_table_info('{table}') ORDER BY cid");
+		let db = db.clone();
+		async move {
+			db.fetch(Statement::new(sql, Vec::<Value>::new()))
+				.await
+				.unwrap()
+		}
+	};
+	assert_eq!(
+		columns("verily_app_confirmation_receipts").await,
+		[
+			"id",
+			"app_id",
+			"event_id",
+			"payload_digest",
+			"rejection_code",
+			"created_at"
+		]
+		.map(|name| vec![Value::Text(name.to_owned())])
+		.to_vec()
+	);
+	// ALTER TABLE appends the new binding column, so it follows the columns
+	// the shipped table was created with.
+	assert_eq!(
+		columns("verily_app_confirmations").await,
+		[
+			"id",
+			"app_id",
+			"action_id",
+			"external_user_id",
+			"idempotency_key",
+			"verified",
+			"created_at",
+			"payload_digest",
+		]
+		.map(|name| vec![Value::Text(name.to_owned())])
+		.to_vec()
+	);
+	let indexes = db
+		.fetch(Statement::new(
+			"SELECT name FROM pragma_index_list('verily_app_confirmation_receipts')
+			 WHERE \"unique\" = 1 AND origin = 'c'",
+			Vec::<Value>::new(),
+		))
+		.await
+		.unwrap();
+	assert_eq!(
+		indexes,
+		vec![vec![Value::Text(
+			"verily_app_confirmation_receipts_app_id_event_id_key".into()
+		)]]
+	);
+}

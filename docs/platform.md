@@ -156,6 +156,17 @@ Strict body, `eventId` idempotency with an append-only receipt, a ±300 s
 timestamp window, per-App rate limits, and the same typed responses as the
 KickJump contract.
 
+An event id is answered once. The first answer for it — accepted, or a
+business rejection such as `unknown_subject` or `occurred_outside_window` —
+is recorded and replayed for every retry carrying the same normalized fields
+(`action`, `subject`, `occurredAt` at microsecond precision, and `attempt`).
+A rejection carries `"duplicate": true` when it replays the receipt and
+`false` when it records one. Reusing the id with different fields is 409
+`event_conflict`. Only a decision commits: a safety hold, a settlement
+failure, or any other fault rolls back and leaves the id unused, so the App
+retries the same event. A rejection receipt keeps the decision and a
+fingerprint of those fields, never the event body.
+
 An optional `"attempt": "<attempt id>"` answers a pull check that is waiting on
 `pending` (below). A pull requirement accepts a push only in that form: a push
 without `attempt` returns 422 `pull_requires_attempt`, an unknown attempt 404
