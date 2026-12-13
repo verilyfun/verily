@@ -5,8 +5,12 @@ use chrono::Utc;
 use leptoskit_rpc as rpc;
 use verily_api::ActionDraftSuggestion;
 use verily_api::ActionTemplateItem;
+use verily_api::CameraMovement;
 use verily_api::DraftInput;
+use verily_api::PhoneMotion;
+use verily_api::ProofCheck;
 use verily_api::ProofKind;
+use verily_api::ProofRule;
 
 use super::backend;
 use super::db;
@@ -16,6 +20,44 @@ use crate::schema::AiUsageRow;
 use crate::schema::NewAiUsageRow;
 
 const MAX_DRAFTS_PER_HOUR: usize = 10;
+
+fn presence() -> ProofRule {
+	ProofRule::new(
+		ProofKind::Presence,
+		"Check in",
+		"Share your location while you are there.",
+	)
+}
+
+fn venue() -> ProofRule {
+	ProofRule::new(
+		ProofKind::VenueCode,
+		"Scan the code",
+		"Scan the current code at the venue.",
+	)
+}
+
+fn media(kind: ProofKind, title: &str, instructions: &str) -> ProofRule {
+	let mut rule = ProofRule::new(kind, title, instructions);
+	rule.check = ProofCheck::Media {
+		prompt: instructions.to_owned(),
+		local_check: None,
+	};
+	rule
+}
+
+fn reps(movement: CameraMovement) -> ProofRule {
+	let mut rule = ProofRule::new(
+		ProofKind::Video,
+		"Record the movement",
+		"Keep your whole body in view and complete the target in one continuous take.",
+	);
+	rule.check = ProofCheck::Repetitions {
+		movement,
+		repetitions: 10,
+	};
+	rule
+}
 
 /// Built-in starter templates creators can customize without AI keys.
 #[allow(
@@ -33,6 +75,15 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			place_name: "Town Square".into(),
 			radius_meters: 150,
 			proofs: vec![ProofKind::Presence, ProofKind::Photo],
+			proof_rules: vec![
+				presence(),
+				media(
+					ProofKind::Photo,
+					"Show the landmark",
+					"Take one clear photo of the landmark at the square.",
+				),
+			],
+			motion: None,
 		},
 		ActionTemplateItem {
 			id: "ten-squats".into(),
@@ -41,7 +92,9 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			category: "movement".into(),
 			place_name: "Anywhere".into(),
 			radius_meters: 0,
-			proofs: vec![ProofKind::Movement, ProofKind::Video],
+			proofs: vec![ProofKind::Video],
+			proof_rules: vec![reps(CameraMovement::Squats)],
+			motion: None,
 		},
 		ActionTemplateItem {
 			id: "ten-push-ups".into(),
@@ -50,7 +103,9 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			category: "movement".into(),
 			place_name: "Anywhere".into(),
 			radius_meters: 0,
-			proofs: vec![ProofKind::Movement, ProofKind::Video],
+			proofs: vec![ProofKind::Video],
+			proof_rules: vec![reps(CameraMovement::PressUps)],
+			motion: None,
 		},
 		ActionTemplateItem {
 			id: "event-check-in".into(),
@@ -60,6 +115,8 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			place_name: "Community Hall".into(),
 			radius_meters: 100,
 			proofs: vec![ProofKind::Presence, ProofKind::VenueCode],
+			proof_rules: vec![presence(), venue()],
+			motion: None,
 		},
 		ActionTemplateItem {
 			id: "clean-up-a-park".into(),
@@ -69,6 +126,15 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			place_name: "River Park".into(),
 			radius_meters: 250,
 			proofs: vec![ProofKind::Presence, ProofKind::Video],
+			proof_rules: vec![
+				presence(),
+				media(
+					ProofKind::Video,
+					"Show the clean-up",
+					"Show the filled bag of litter beside the park bin in one continuous take.",
+				),
+			],
+			motion: None,
 		},
 		ActionTemplateItem {
 			id: "spoken-pledge".into(),
@@ -78,6 +144,12 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			place_name: "Anywhere".into(),
 			radius_meters: 0,
 			proofs: vec![ProofKind::Audio],
+			proof_rules: vec![media(
+				ProofKind::Audio,
+				"Read the note",
+				"Read the note aloud and say the word on screen clearly.",
+			)],
+			motion: None,
 		},
 		ActionTemplateItem {
 			id: "football-kick-ups".into(),
@@ -86,7 +158,9 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			category: "movement".into(),
 			place_name: "Pitch".into(),
 			radius_meters: 0,
-			proofs: vec![ProofKind::Movement, ProofKind::Video],
+			proofs: vec![ProofKind::Video],
+			proof_rules: vec![reps(CameraMovement::FootballKickUps)],
+			motion: None,
 		},
 		ActionTemplateItem {
 			id: "phone-spin".into(),
@@ -96,6 +170,12 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			place_name: "Anywhere".into(),
 			radius_meters: 0,
 			proofs: vec![ProofKind::Movement],
+			proof_rules: vec![ProofRule::new(
+				ProofKind::Movement,
+				"Turn the phone",
+				"Hold the phone flat and turn it smoothly through full circles.",
+			)],
+			motion: Some(PhoneMotion::Rotation { repetitions: 3 }),
 		},
 		ActionTemplateItem {
 			id: "still-minute".into(),
@@ -106,6 +186,12 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			place_name: "Anywhere".into(),
 			radius_meters: 0,
 			proofs: vec![ProofKind::Movement],
+			proof_rules: vec![ProofRule::new(
+				ProofKind::Movement,
+				"Keep still",
+				"Keep the phone steady in your hand until the timer finishes.",
+			)],
+			motion: Some(PhoneMotion::Stillness { seconds: 20 }),
 		},
 		ActionTemplateItem {
 			id: "coffee-shop-stamp".into(),
@@ -115,6 +201,8 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			place_name: "Corner Roasters".into(),
 			radius_meters: 80,
 			proofs: vec![ProofKind::Presence, ProofKind::VenueCode],
+			proof_rules: vec![presence(), venue()],
+			motion: None,
 		},
 		ActionTemplateItem {
 			id: "app-milestone".into(),
@@ -124,6 +212,12 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			place_name: "Online".into(),
 			radius_meters: 0,
 			proofs: vec![ProofKind::App],
+			proof_rules: vec![ProofRule::new(
+				ProofKind::App,
+				"Reach the milestone",
+				"Link your account and complete the milestone in the partner app.",
+			)],
+			motion: None,
 		},
 		ActionTemplateItem {
 			id: "morning-run-check".into(),
@@ -133,6 +227,15 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			place_name: "North Trailhead".into(),
 			radius_meters: 200,
 			proofs: vec![ProofKind::Presence, ProofKind::Photo],
+			proof_rules: vec![
+				presence(),
+				media(
+					ProofKind::Photo,
+					"Show the marker",
+					"Photograph the trailhead marker with the trail name visible.",
+				),
+			],
+			motion: None,
 		},
 	]
 }
@@ -178,7 +281,16 @@ pub async fn draft_action_from_prompt(
 			}
 		})?;
 
+	suggestion(generated)
+}
+
+fn suggestion(
+	generated: verily_verification::openrouter_http::GeneratedActionDraft,
+) -> rpc::Result<ActionDraftSuggestion> {
 	let mut proofs = Vec::new();
+	let mut proof_rules = Vec::new();
+	let mut motion = None;
+	let refused = || rpc::Error::invalid("promptRefused");
 	let mut radius_meters = 0_i64;
 	let mut latitude = None;
 	let mut longitude = None;
@@ -200,15 +312,46 @@ pub async fn draft_action_from_prompt(
 				longitude = req.longitude;
 				ProofKind::Presence
 			}
-			"motion" => ProofKind::Movement,
-			_ => ProofKind::Photo,
+			"motion" => {
+				motion = match (req.motion_type.as_deref(), req.target_repetitions) {
+					(Some("rotation"), Some(repetitions)) => {
+						Some(PhoneMotion::Rotation { repetitions })
+					}
+					(Some("shake"), Some(repetitions)) => Some(PhoneMotion::Shake { repetitions }),
+					(Some("stillness"), _) => req
+						.min_duration_seconds
+						.map(|seconds| PhoneMotion::Stillness { seconds }),
+					_ => None,
+				}
+				.filter(|target| target.is_valid());
+				if motion.is_none() {
+					return Err(refused());
+				}
+				ProofKind::Movement
+			}
+			"photo" => ProofKind::Photo,
+			_ => return Err(refused()),
 		};
-		if !proofs.contains(&kind) {
-			proofs.push(kind);
+		if proofs.contains(&kind) {
+			return Err(refused());
 		}
+		let mut rule = ProofRule::new(kind, &req.title, &req.instructions);
+		if let Some(text) = &req.verification_prompt {
+			let ProofCheck::Media { prompt, .. } = &mut rule.check else {
+				return Err(refused());
+			};
+			*prompt = verily_verification::model_input::validate_verification_policy(text)
+				.map_err(|_| refused())?;
+		}
+		if let Some(recording) = &mut rule.recording {
+			recording.min_seconds = req.min_duration_seconds.unwrap_or(recording.min_seconds);
+			recording.max_seconds = req.max_duration_seconds.unwrap_or(recording.max_seconds);
+		}
+		proofs.push(kind);
+		proof_rules.push(rule);
 	}
 	if proofs.is_empty() {
-		proofs.push(ProofKind::Photo);
+		return Err(refused());
 	}
 
 	Ok(ActionDraftSuggestion {
@@ -223,7 +366,10 @@ pub async fn draft_action_from_prompt(
 			},
 			radius_meters,
 			reward_amount: String::new(), // AI drafts never propose money terms.
+			schedule: None,
 			proofs,
+			proof_rules,
+			motion,
 			latitude,
 			longitude,
 		},

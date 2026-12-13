@@ -600,12 +600,20 @@ builds of the runtime.
 
 ## Nearby discovery
 
-`listNearbyActions(latitude, longitude, radiusKm, limit)` returns live, open
-actions with a location requirement within the radius (clamped to 0.1 to 50 km,
-limit 1 to 50), nearest first, using PostGIS `ST_DWithin` and `ST_Distance` on
-`geography`. Drafts, paused, closed, not-yet-open, and full actions are
-excluded, as are actions under a safety hold. The caller's point is coarsened
-to about 100 metres, used for the query only, and never stored.
+The Do list and map share the same signed-in catalogue. Both scan the 500
+newest active actions, apply the same opening, capacity, safety and proof
+filters, and take up to 50 results. `list_action_map` returns only the action
+ID, a 0.005° grid cell and an optional distance for each placed result.
+Actions without coordinates stay in the list. Switching views needs no
+location permission.
+
+Nearby asks for a single fix when the participant chooses to share it. The
+app rounds it to a grid cell before keeping it in session state or sending
+it. The server snaps both the search point and each place to that grid.
+It uses only cell centres to decide which actions fall within 25 km and
+to sort them nearest first. Nearby distances are rounded to 500 m. The
+server does not save the search point. Discovery leaves the original
+place and radius unchanged for proof checks.
 
 ## AI usage without credits
 

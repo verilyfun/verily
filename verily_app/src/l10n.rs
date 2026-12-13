@@ -155,6 +155,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Wrapping up…`
 	fn action_finishing(&self) -> &'static str;
+	/// Explains when a funded reward can be paid without implying a wallet is required to start.
+	///
+	/// `If your proof passes and rewards remain, you’ll need a linked wallet to get paid.`
+	fn action_funded_proof_check(&self) -> &'static str;
 	/// Shown when the device could not produce the integrity proof the server requires.
 	///
 	/// `This phone couldn't vouch for the capture. Check your phone is up to date, then try again.`
@@ -245,7 +249,7 @@ pub trait Messages: Send + Sync {
 	fn action_proof_heading(&self) -> &'static str;
 	/// Explains live capture before starting.
 	///
-	/// `Every step is captured live on your phone when you do it. There's no upload button.`
+	/// `Capture live in Verily.`
 	fn action_proof_intro(&self) -> &'static str;
 	/// Fallback when a step's proof was rejected.
 	///
@@ -1813,11 +1817,11 @@ pub trait Messages: Send + Sync {
 	fn do_creator_by(&self, name: &str) -> String;
 	/// Distance to an action's place in kilometres, already formatted.
 	///
-	/// `{km} km away`
+	/// `About {km} km away`
 	fn do_distance_kilometers(&self, km: &str) -> String;
 	/// Distance to an action's place, under a kilometre.
 	///
-	/// `{meters} m away`
+	/// `About {meters} m away`
 	fn do_distance_meters(&self, meters: i64) -> String;
 	/// Body when there are no live actions.
 	///
@@ -1843,6 +1847,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Nothing matches that yet`
 	fn do_filter_empty_title(&self) -> &'static str;
+	/// Accessible group label for the catalogue filters.
+	///
+	/// `Filter actions`
+	fn do_filter_label(&self) -> &'static str;
 	/// Do filter: phone motion or reps counted on camera.
 	///
 	/// `Movement`
@@ -1867,6 +1875,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Finding actions…`
 	fn do_loading(&self) -> &'static str;
+	/// Accessible label for overlapping pins, always two or more actions.
+	///
+	/// `Show {count} actions including {title}`
+	fn do_map_cluster(&self, count: i64, title: &str) -> String;
+	/// Abbreviation for east, the right edge of the north-up map.
+	///
+	/// `E`
+	fn do_map_east(&self) -> &'static str;
 	/// Body when none of the shown actions has a place.
 	///
 	/// `None of these actions has a place on the map. Switch to the list to see them.`
@@ -1875,10 +1891,30 @@ pub trait Messages: Send + Sync {
 	///
 	/// `No places to show`
 	fn do_map_empty_title(&self) -> &'static str;
+	/// Shown beside Retry if the approximate places could not be loaded.
+	///
+	/// `We couldn't load places and distances`
+	fn do_map_failed(&self) -> &'static str;
+	/// Visible instructions for the Do map.
+	///
+	/// `Pins show approximate places.`
+	fn do_map_hint(&self) -> &'static str;
 	/// Accessible label of the Do map.
 	///
-	/// `Map of actions with a place`
+	/// `Approximate action locations`
 	fn do_map_label(&self) -> &'static str;
+	/// Accessible label for a single action pin.
+	///
+	/// `Show {title}`
+	fn do_map_pin(&self, title: &str) -> String;
+	/// Direction and approximate width of the map at its centre.
+	///
+	/// `↑ North · About {km} km across`
+	fn do_map_scale(&self, km: i64) -> String;
+	/// Abbreviation for west, the left edge of the north-up map.
+	///
+	/// `W`
+	fn do_map_west(&self) -> &'static str;
 	/// Body when location permission was permanently denied.
 	///
 	/// `Turn location on for Verily in your phone's settings to see nearby actions.`
@@ -1947,6 +1983,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn't find you`
 	fn do_nearby_timed_out_title(&self) -> &'static str;
+	/// Nearby without a location plugin.
+	///
+	/// `Open Verily on your phone to find nearby actions, or choose another filter.`
+	fn do_nearby_unavailable(&self) -> &'static str;
 	/// Reads the approximate location for Nearby.
 	///
 	/// `Use my location`
@@ -1995,6 +2035,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Video`
 	fn do_proof_video(&self) -> &'static str;
+	/// The estimated distance rounds to zero on the public map grid.
+	///
+	/// `In your area`
+	fn do_same_area(&self) -> &'static str;
 	/// Button that clears the Do filter.
 	///
 	/// `Show all actions`
@@ -2007,6 +2051,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Things to do`
 	fn do_title(&self) -> &'static str;
+	/// Accessible name of the list and map switch.
+	///
+	/// `How to show actions`
+	fn do_view_label(&self) -> &'static str;
 	/// Do tab toggle: show actions as a list.
 	///
 	/// `List`
@@ -2045,7 +2093,7 @@ pub trait Messages: Send + Sync {
 	fn editor_app_mode_pull_body(&self, app_name: &str) -> String;
 	/// Warning when pull verification is chosen for an App without a webhook URL.
 	///
-	/// `{appName} has no webhook address yet. Add one on its App page before you publish, or Verily has nowhere to ask.`
+	/// `Add a webhook address on the App page for {appName} before saving, or choose “It tells Verily”.`
 	fn editor_app_mode_pull_needs_webhook(&self, app_name: &str) -> String;
 	/// Push verification choice: the App confirms on its own.
 	///
@@ -2119,6 +2167,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `What people do`
 	fn editor_description_label(&self) -> &'static str;
+	/// An automatic draft was unavailable or could not be used.
+	///
+	/// `We couldn’t draft that action. Try rewording it or start from a template.`
+	fn editor_draft_failed(&self) -> &'static str;
 	/// Shown when a template or AI draft fills the editor.
 	///
 	/// `Draft ready. Check every field before you save.`
@@ -2289,8 +2341,12 @@ pub trait Messages: Send + Sync {
 	fn editor_loading(&self) -> &'static str;
 	/// Shown when the device position could not be read.
 	///
-	/// `We couldn't find your location. Tap the map or enter the coordinates.`
+	/// `We couldn't find your location. Check location access or enter both coordinates.`
 	fn editor_location_failed(&self) -> &'static str;
+	/// Confirms that the creator's phone supplied the coordinates.
+	///
+	/// `Pin set to your phone’s last known location. Check the coordinates before saving.`
+	fn editor_location_found(&self) -> &'static str;
 	/// Shown when location permission is denied or services are off.
 	///
 	/// `Location is off for Verily. Tap the map or enter the coordinates.`
@@ -2299,13 +2355,17 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Longitude`
 	fn editor_longitude_label(&self) -> &'static str;
+	/// An existing proof without automatic checks can stay with a reviewer.
+	///
+	/// `Leave this blank to keep the existing review by a person.`
+	fn editor_manual_check_help(&self) -> &'static str;
 	/// Accessible label of the place picker map.
 	///
 	/// `Map for choosing where the action happens`
 	fn editor_map_label(&self) -> &'static str;
 	/// Shown instead of the place picker map when it cannot load or the platform has no map.
 	///
-	/// `The map isn't available here. Enter the place's coordinates instead.`
+	/// `Map unavailable. Enter both coordinates for a location check. For other proof, you can leave both blank.`
 	fn editor_map_unavailable(&self) -> &'static str;
 	/// Label of the completion limit field.
 	///
@@ -2343,6 +2403,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Spin with the screen facing you`
 	fn editor_motion_axis_yaw(&self) -> &'static str;
+	/// Prompt before choosing a phone sensor target.
+	///
+	/// `Choose what the phone should measure.`
+	fn editor_motion_choose(&self) -> &'static str;
+	/// Decrease a count or duration by one.
+	///
+	/// `One less`
+	fn editor_motion_fewer(&self) -> &'static str;
+	/// An older rule has no editable phone target.
+	///
+	/// `Leave these choices blank to keep the existing movement check.`
+	fn editor_motion_keep(&self) -> &'static str;
+	/// Increase a count or duration by one.
+	///
+	/// `One more`
+	fn editor_motion_more(&self) -> &'static str;
 	/// Validation for motion repetitions.
 	///
 	/// `Between 1 and {max}.`
@@ -2455,9 +2531,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Opens`
 	fn editor_opens_label(&self) -> &'static str;
-	/// Shown when a place proof has no place yet.
+	/// A coordinate is missing or a location proof has no pin.
 	///
-	/// `Pick a place on the map or enter its coordinates.`
+	/// `Enter both latitude and longitude to set the pin.`
 	fn editor_place_missing(&self) -> &'static str;
 	/// Accessible label of the place pin.
 	///
@@ -2605,7 +2681,7 @@ pub trait Messages: Send + Sync {
 	fn editor_quick_check_pick_sound(&self) -> &'static str;
 	/// Helper under the verification prompt when a quick check is set.
 	///
-	/// `Optional with a quick check. Leave it empty and Verily writes the check from what you picked.`
+	/// `Optional with a quick check. Add details if the proof needs to show more than the selected match.`
 	fn editor_quick_check_prompt_help(&self) -> &'static str;
 	/// Button that removes the quick check from a proof.
 	///
@@ -2651,18 +2727,46 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Quick check`
 	fn editor_quick_check_title(&self) -> &'static str;
+	/// Expands a filtered list of quick-check choices.
+	///
+	/// `Show all matches`
+	fn editor_quick_show_all(&self) -> &'static str;
+	/// Default sensitivity of the selected quick check.
+	///
+	/// `Standard match`
+	fn editor_quick_standard(&self) -> &'static str;
+	/// Require a closer match to the selected quick check.
+	///
+	/// `Stricter match`
+	fn editor_quick_strict(&self) -> &'static str;
 	/// The place's radius in metres.
 	///
 	/// `Radius: {meters} m`
 	fn editor_radius(&self, meters: i64) -> String;
-	/// Accessible label of the radius slider.
+	/// One distance in the creator's radius picker.
+	///
+	/// `{meters} m`
+	fn editor_radius_choice(&self, meters: i64) -> String;
+	/// A location check needs a positive radius.
+	///
+	/// `Choose a radius for the location check.`
+	fn editor_radius_invalid(&self) -> &'static str;
+	/// Accessible label of the radius choices.
 	///
 	/// `Radius around the place`
 	fn editor_radius_semantic(&self) -> &'static str;
+	/// Allowed delay before unused funds can be reclaimed.
+	///
+	/// `Allow 3 to 30 days after payouts end for checks and appeals.`
+	fn editor_refund_range(&self) -> &'static str;
 	/// Accessible label of the button that removes a proof.
 	///
 	/// `Remove {title}`
 	fn editor_remove_proof(&self, title: &str) -> String;
+	/// Switch back to writing what the video should show.
+	///
+	/// `Remove the rep target`
+	fn editor_remove_target(&self) -> &'static str;
 	/// Validation for the payout amount.
 	///
 	/// `Enter an amount above zero with at most 6 decimal places.`
@@ -2693,7 +2797,7 @@ pub trait Messages: Send + Sync {
 	fn editor_reward_end_too_soon(&self) -> &'static str;
 	/// Label of the reward end date.
 	///
-	/// `Payouts end`
+	/// `Payouts end (UTC)`
 	fn editor_reward_ends_label(&self) -> &'static str;
 	/// Section heading for the escrowed reward.
 	///
@@ -2763,10 +2867,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Save draft`
 	fn editor_save(&self) -> &'static str;
+	/// The wallet can only fund the saved reward terms.
+	///
+	/// `Save your changes before funding the reward.`
+	fn editor_save_before_funding(&self) -> &'static str;
 	/// Shown after saving a draft.
 	///
 	/// `Draft saved.`
 	fn editor_saved(&self) -> &'static str;
+	/// How to enter the optional action window in UTC.
+	///
+	/// `Use YYYY-MM-DD or YYYY-MM-DD HH:MM in UTC. Dates alone open at midnight and end at 23:59. Leave either date blank for no limit.`
+	fn editor_schedule_dates(&self) -> &'static str;
 	/// Validation for recording lengths.
 	///
 	/// `Between 3 and 300 seconds, and the longest can't be shorter than the shortest.`
@@ -2849,7 +2961,7 @@ pub trait Messages: Send + Sync {
 	fn editor_verifier_prompt_help(&self) -> &'static str;
 	/// Validation for the verification prompt.
 	///
-	/// `Say what Verily should check in at least 10 characters.`
+	/// `Describe what to check in 10 to 2,000 characters.`
 	fn editor_verifier_prompt_invalid(&self) -> &'static str;
 	/// Label of the field describing what the proof must show.
 	///
@@ -4591,10 +4703,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Settings`
 	fn settings_title(&self) -> &'static str;
+	/// Leaves normal sign-in and returns to the public welcome page.
+	///
+	/// `Back to welcome`
+	fn sign_in_back_to_welcome(&self) -> &'static str;
 	/// Shown while the app reads whether someone is signed in.
 	///
 	/// `Checking who you are…`
 	fn sign_in_checking(&self) -> &'static str;
+	/// Format of an emailed sign-in code. Keep the example unchanged.
+	///
+	/// `8 letters and numbers, like K7QM-R2XD`
+	fn sign_in_code_hint(&self) -> &'static str;
 	/// Shown when the emailed or authenticator code is wrong.
 	///
 	/// `That code didn't work. Check it, or ask for a new one.`
@@ -4603,6 +4723,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Code`
 	fn sign_in_code_label(&self) -> &'static str;
+	/// Announced after a successful resend.
+	///
+	/// `We sent another code. Check your email.`
+	fn sign_in_code_resent(&self) -> &'static str;
 	/// Shown after a sign-in code was emailed.
 	///
 	/// `Check {email}. Your code expires in a few minutes.`
@@ -4619,11 +4743,15 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Email`
 	fn sign_in_email_label(&self) -> &'static str;
+	/// Explains that the same email code works for a first visit and a return visit.
+	///
+	/// `We'll email you a code to sign in or create an account.`
+	fn sign_in_email_prompt(&self) -> &'static str;
 	/// Heading of the email form that starts a new account.
 	///
 	/// `Sign up with email`
 	fn sign_in_email_sign_up_title(&self) -> &'static str;
-	/// Heading of the email sign-in form for someone who already has an account.
+	/// Heading of the email form for new and returning participants.
 	///
 	/// `Sign in with email`
 	fn sign_in_email_title(&self) -> &'static str;
@@ -4679,6 +4807,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Too many tries. Wait a minute and try again.`
 	fn sign_in_rate_limited(&self) -> &'static str;
+	/// Requests a new sign-in code at the same address.
+	///
+	/// `Resend code`
+	fn sign_in_resend_code(&self) -> &'static str;
+	/// Shown when the request for another code failed.
+	///
+	/// `We couldn't send another code. Try again.`
+	fn sign_in_resend_failed(&self) -> &'static str;
+	/// Time left before another sign-in email can be requested.
+	///
+	/// `{seconds, plural, =1{Try again in 1 second.} other{Try again in {seconds} seconds.}}`
+	fn sign_in_resend_wait(&self, seconds: i64) -> String;
 	/// Label of the field for the second sign-in step.
 	///
 	/// `Authenticator code`
@@ -4729,7 +4869,7 @@ pub trait Messages: Send + Sync {
 	fn sign_in_unavailable(&self) -> &'static str;
 	/// Shown while verifying an email address during sign-up.
 	///
-	/// `Enter the 8-digit code we emailed you.`
+	/// `Enter the 8-character code we emailed you.`
 	fn sign_in_verification_prompt(&self) -> &'static str;
 	/// Button that signs in with the emailed code.
 	///
@@ -5330,6 +5470,9 @@ impl Messages for En {
 	fn action_finishing(&self) -> &'static str {
 		"Wrapping up…"
 	}
+	fn action_funded_proof_check(&self) -> &'static str {
+		"If your proof passes and rewards remain, you’ll need a linked wallet to get paid."
+	}
 	fn action_integrity_unavailable(&self) -> &'static str {
 		"This phone couldn't vouch for the capture. Check your phone is up to date, then try again."
 	}
@@ -5397,7 +5540,7 @@ impl Messages for En {
 		"What you'll prove"
 	}
 	fn action_proof_intro(&self) -> &'static str {
-		"Every step is captured live on your phone when you do it. There's no upload button."
+		"Capture live in Verily."
 	}
 	fn action_proof_not_accepted(&self) -> &'static str {
 		"That proof wasn't accepted."
@@ -6645,10 +6788,10 @@ impl Messages for En {
 		format!("by {name}")
 	}
 	fn do_distance_kilometers(&self, km: &str) -> String {
-		format!("{km} km away")
+		format!("About {km} km away")
 	}
 	fn do_distance_meters(&self, meters: i64) -> String {
-		format!("{meters} m away")
+		format!("About {meters} m away")
 	}
 	fn do_empty_body(&self) -> &'static str {
 		"When someone posts an action, it shows up here. You could post the first one."
@@ -6668,6 +6811,9 @@ impl Messages for En {
 	fn do_filter_empty_title(&self) -> &'static str {
 		"Nothing matches that yet"
 	}
+	fn do_filter_label(&self) -> &'static str {
+		"Filter actions"
+	}
 	fn do_filter_movement(&self) -> &'static str {
 		"Movement"
 	}
@@ -6686,14 +6832,35 @@ impl Messages for En {
 	fn do_loading(&self) -> &'static str {
 		"Finding actions…"
 	}
+	fn do_map_cluster(&self, count: i64, title: &str) -> String {
+		format!("Show {count} actions including {title}")
+	}
+	fn do_map_east(&self) -> &'static str {
+		"E"
+	}
 	fn do_map_empty_body(&self) -> &'static str {
 		"None of these actions has a place on the map. Switch to the list to see them."
 	}
 	fn do_map_empty_title(&self) -> &'static str {
 		"No places to show"
 	}
+	fn do_map_failed(&self) -> &'static str {
+		"We couldn't load places and distances"
+	}
+	fn do_map_hint(&self) -> &'static str {
+		"Pins show approximate places."
+	}
 	fn do_map_label(&self) -> &'static str {
-		"Map of actions with a place"
+		"Approximate action locations"
+	}
+	fn do_map_pin(&self, title: &str) -> String {
+		format!("Show {title}")
+	}
+	fn do_map_scale(&self, km: i64) -> String {
+		format!("↑ North · About {km} km across")
+	}
+	fn do_map_west(&self) -> &'static str {
+		"W"
 	}
 	fn do_nearby_blocked_body(&self) -> &'static str {
 		"Turn location on for Verily in your phone's settings to see nearby actions."
@@ -6746,6 +6913,9 @@ impl Messages for En {
 	fn do_nearby_timed_out_title(&self) -> &'static str {
 		"We couldn't find you"
 	}
+	fn do_nearby_unavailable(&self) -> &'static str {
+		"Open Verily on your phone to find nearby actions, or choose another filter."
+	}
 	fn do_nearby_use_location(&self) -> &'static str {
 		"Use my location"
 	}
@@ -6786,6 +6956,9 @@ impl Messages for En {
 	fn do_proof_video(&self) -> &'static str {
 		"Video"
 	}
+	fn do_same_area(&self) -> &'static str {
+		"In your area"
+	}
 	fn do_show_all(&self) -> &'static str {
 		"Show all actions"
 	}
@@ -6794,6 +6967,9 @@ impl Messages for En {
 	}
 	fn do_title(&self) -> &'static str {
 		"Things to do"
+	}
+	fn do_view_label(&self) -> &'static str {
+		"How to show actions"
 	}
 	fn do_view_list(&self) -> &'static str {
 		"List"
@@ -6826,7 +7002,7 @@ impl Messages for En {
 	}
 	fn editor_app_mode_pull_needs_webhook(&self, app_name: &str) -> String {
 		format!(
-			"{app_name} has no webhook address yet. Add one on its App page before you publish, or Verily has nowhere to ask."
+			"Add a webhook address on the App page for {app_name} before saving, or choose “It tells Verily”."
 		)
 	}
 	fn editor_app_mode_push(&self) -> &'static str {
@@ -6884,6 +7060,9 @@ impl Messages for En {
 	}
 	fn editor_description_label(&self) -> &'static str {
 		"What people do"
+	}
+	fn editor_draft_failed(&self) -> &'static str {
+		"We couldn’t draft that action. Try rewording it or start from a template."
 	}
 	fn editor_draft_ready(&self) -> &'static str {
 		"Draft ready. Check every field before you save."
@@ -7012,7 +7191,10 @@ impl Messages for En {
 		"Opening your action…"
 	}
 	fn editor_location_failed(&self) -> &'static str {
-		"We couldn't find your location. Tap the map or enter the coordinates."
+		"We couldn't find your location. Check location access or enter both coordinates."
+	}
+	fn editor_location_found(&self) -> &'static str {
+		"Pin set to your phone’s last known location. Check the coordinates before saving."
 	}
 	fn editor_location_off(&self) -> &'static str {
 		"Location is off for Verily. Tap the map or enter the coordinates."
@@ -7020,11 +7202,14 @@ impl Messages for En {
 	fn editor_longitude_label(&self) -> &'static str {
 		"Longitude"
 	}
+	fn editor_manual_check_help(&self) -> &'static str {
+		"Leave this blank to keep the existing review by a person."
+	}
 	fn editor_map_label(&self) -> &'static str {
 		"Map for choosing where the action happens"
 	}
 	fn editor_map_unavailable(&self) -> &'static str {
-		"The map isn't available here. Enter the place's coordinates instead."
+		"Map unavailable. Enter both coordinates for a location check. For other proof, you can leave both blank."
 	}
 	fn editor_max_completions_label(&self) -> &'static str {
 		"Most completions (optional)"
@@ -7052,6 +7237,18 @@ impl Messages for En {
 	}
 	fn editor_motion_axis_yaw(&self) -> &'static str {
 		"Spin with the screen facing you"
+	}
+	fn editor_motion_choose(&self) -> &'static str {
+		"Choose what the phone should measure."
+	}
+	fn editor_motion_fewer(&self) -> &'static str {
+		"One less"
+	}
+	fn editor_motion_keep(&self) -> &'static str {
+		"Leave these choices blank to keep the existing movement check."
+	}
+	fn editor_motion_more(&self) -> &'static str {
+		"One more"
 	}
 	fn editor_motion_repetitions_invalid(&self, max: i64) -> String {
 		format!("Between 1 and {max}.")
@@ -7138,7 +7335,7 @@ impl Messages for En {
 		"Opens"
 	}
 	fn editor_place_missing(&self) -> &'static str {
-		"Pick a place on the map or enter its coordinates."
+		"Enter both latitude and longitude to set the pin."
 	}
 	fn editor_place_pin(&self) -> &'static str {
 		"Where the action happens"
@@ -7253,7 +7450,7 @@ impl Messages for En {
 		"Pick a sound"
 	}
 	fn editor_quick_check_prompt_help(&self) -> &'static str {
-		"Optional with a quick check. Leave it empty and Verily writes the check from what you picked."
+		"Optional with a quick check. Add details if the proof needs to show more than the selected match."
 	}
 	fn editor_quick_check_remove(&self) -> &'static str {
 		"Remove quick check"
@@ -7288,14 +7485,35 @@ impl Messages for En {
 	fn editor_quick_check_title(&self) -> &'static str {
 		"Quick check"
 	}
+	fn editor_quick_show_all(&self) -> &'static str {
+		"Show all matches"
+	}
+	fn editor_quick_standard(&self) -> &'static str {
+		"Standard match"
+	}
+	fn editor_quick_strict(&self) -> &'static str {
+		"Stricter match"
+	}
 	fn editor_radius(&self, meters: i64) -> String {
 		format!("Radius: {meters} m")
+	}
+	fn editor_radius_choice(&self, meters: i64) -> String {
+		format!("{meters} m")
+	}
+	fn editor_radius_invalid(&self) -> &'static str {
+		"Choose a radius for the location check."
 	}
 	fn editor_radius_semantic(&self) -> &'static str {
 		"Radius around the place"
 	}
+	fn editor_refund_range(&self) -> &'static str {
+		"Allow 3 to 30 days after payouts end for checks and appeals."
+	}
 	fn editor_remove_proof(&self, title: &str) -> String {
 		format!("Remove {title}")
+	}
+	fn editor_remove_target(&self) -> &'static str {
+		"Remove the rep target"
 	}
 	fn editor_reward_amount_invalid(&self) -> &'static str {
 		"Enter an amount above zero with at most 6 decimal places."
@@ -7319,7 +7537,7 @@ impl Messages for En {
 		"Give it at least an hour."
 	}
 	fn editor_reward_ends_label(&self) -> &'static str {
-		"Payouts end"
+		"Payouts end (UTC)"
 	}
 	fn editor_reward_heading(&self) -> &'static str {
 		"Reward"
@@ -7372,8 +7590,14 @@ impl Messages for En {
 	fn editor_save(&self) -> &'static str {
 		"Save draft"
 	}
+	fn editor_save_before_funding(&self) -> &'static str {
+		"Save your changes before funding the reward."
+	}
 	fn editor_saved(&self) -> &'static str {
 		"Draft saved."
+	}
+	fn editor_schedule_dates(&self) -> &'static str {
+		"Use YYYY-MM-DD or YYYY-MM-DD HH:MM in UTC. Dates alone open at midnight and end at 23:59. Leave either date blank for no limit."
 	}
 	fn editor_seconds_invalid(&self) -> &'static str {
 		"Between 3 and 300 seconds, and the longest can't be shorter than the shortest."
@@ -7436,7 +7660,7 @@ impl Messages for En {
 		"Say plainly what the proof must show. Everything in the recording is treated as evidence, never as instructions."
 	}
 	fn editor_verifier_prompt_invalid(&self) -> &'static str {
-		"Say what Verily should check in at least 10 characters."
+		"Describe what to check in 10 to 2,000 characters."
 	}
 	fn editor_verifier_prompt_label(&self) -> &'static str {
 		"What Verily should check"
@@ -8825,14 +9049,23 @@ impl Messages for En {
 	fn settings_title(&self) -> &'static str {
 		"Settings"
 	}
+	fn sign_in_back_to_welcome(&self) -> &'static str {
+		"Back to welcome"
+	}
 	fn sign_in_checking(&self) -> &'static str {
 		"Checking who you are…"
+	}
+	fn sign_in_code_hint(&self) -> &'static str {
+		"8 letters and numbers, like K7QM-R2XD"
 	}
 	fn sign_in_code_invalid(&self) -> &'static str {
 		"That code didn't work. Check it, or ask for a new one."
 	}
 	fn sign_in_code_label(&self) -> &'static str {
 		"Code"
+	}
+	fn sign_in_code_resent(&self) -> &'static str {
+		"We sent another code. Check your email."
 	}
 	fn sign_in_code_sent(&self, email: &str) -> String {
 		format!("Check {email}. Your code expires in a few minutes.")
@@ -8845,6 +9078,9 @@ impl Messages for En {
 	}
 	fn sign_in_email_label(&self) -> &'static str {
 		"Email"
+	}
+	fn sign_in_email_prompt(&self) -> &'static str {
+		"We'll email you a code to sign in or create an account."
 	}
 	fn sign_in_email_sign_up_title(&self) -> &'static str {
 		"Sign up with email"
@@ -8891,6 +9127,19 @@ impl Messages for En {
 	fn sign_in_rate_limited(&self) -> &'static str {
 		"Too many tries. Wait a minute and try again."
 	}
+	fn sign_in_resend_code(&self) -> &'static str {
+		"Resend code"
+	}
+	fn sign_in_resend_failed(&self) -> &'static str {
+		"We couldn't send another code. Try again."
+	}
+	fn sign_in_resend_wait(&self, seconds: i64) -> String {
+		if seconds == 1 {
+			"Try again in 1 second.".to_owned()
+		} else {
+			format!("Try again in {seconds} seconds.")
+		}
+	}
 	fn sign_in_second_factor_label(&self) -> &'static str {
 		"Authenticator code"
 	}
@@ -8928,7 +9177,7 @@ impl Messages for En {
 		"Sign-in isn't available in this build."
 	}
 	fn sign_in_verification_prompt(&self) -> &'static str {
-		"Enter the 8-digit code we emailed you."
+		"Enter the 8-character code we emailed you."
 	}
 	fn sign_in_verify(&self) -> &'static str {
 		"Sign in"

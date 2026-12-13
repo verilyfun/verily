@@ -163,13 +163,33 @@
     "description": "Shown when the escrow's payout period closed before this completion."
   },
   "@@x-section-create-editor": "Action editor: authoring, requirements, place picker, venue codes, reward terms, funding.",
-  "editorMapUnavailable": "The map isn't available here. Enter the place's coordinates instead.",
+  "editorMapUnavailable": "Map unavailable. Enter both coordinates for a location check. For other proof, you can leave both blank.",
   "@editorMapUnavailable": {
     "description": "Shown instead of the place picker map when it cannot load or the platform has no map."
   },
-  "editorVerifierPromptInvalid": "Say what Verily should check in at least 10 characters.",
+  "editorVerifierPromptInvalid": "Describe what to check in 10 to 2,000 characters.",
   "@editorVerifierPromptInvalid": {
     "description": "Validation for the verification prompt."
+  },
+  "editorManualCheckHelp": "Leave this blank to keep the existing review by a person.",
+  "@editorManualCheckHelp": {
+    "description": "An existing proof without automatic checks can stay with a reviewer."
+  },
+  "editorRemoveTarget": "Remove the rep target",
+  "@editorRemoveTarget": {
+    "description": "Switch back to writing what the video should show."
+  },
+  "editorQuickStandard": "Standard match",
+  "@editorQuickStandard": {
+    "description": "Default sensitivity of the selected quick check."
+  },
+  "editorQuickStrict": "Stricter match",
+  "@editorQuickStrict": {
+    "description": "Require a closer match to the selected quick check."
+  },
+  "editorQuickShowAll": "Show all matches",
+  "@editorQuickShowAll": {
+    "description": "Expands a filtered list of quick-check choices."
   },
   "venueCodeNew": "Show a new code",
   "@venueCodeNew": {
@@ -222,6 +242,10 @@
   "editorPromptTooShort": "Say a little more: at least 20 characters.",
   "@editorPromptTooShort": {
     "description": "Shown when the description is too short to draft from."
+  },
+  "editorDraftFailed": "We couldn’t draft that action. Try rewording it or start from a template.",
+  "@editorDraftFailed": {
+    "description": "An automatic draft was unavailable or could not be used."
   },
   "editorTemplatesHeading": "Or start from a template",
   "@editorTemplatesHeading": {
@@ -456,7 +480,11 @@
   "@editorUseMyLocation": {
     "description": "Button that moves the pin to the creator's position."
   },
-  "editorLocationFailed": "We couldn't find your location. Tap the map or enter the coordinates.",
+  "editorLocationFound": "Pin set to your phone’s last known location. Check the coordinates before saving.",
+  "@editorLocationFound": {
+    "description": "Confirms that the creator's phone supplied the coordinates."
+  },
+  "editorLocationFailed": "We couldn't find your location. Check location access or enter both coordinates.",
   "@editorLocationFailed": {
     "description": "Shown when the device position could not be read."
   },
@@ -473,9 +501,22 @@
       }
     }
   },
+  "editorRadiusChoice": "{meters} m",
+  "@editorRadiusChoice": {
+    "description": "One distance in the creator's radius picker.",
+    "placeholders": {
+      "meters": {
+        "type": "int"
+      }
+    }
+  },
+  "editorRadiusInvalid": "Choose a radius for the location check.",
+  "@editorRadiusInvalid": {
+    "description": "A location check needs a positive radius."
+  },
   "editorRadiusSemantic": "Radius around the place",
   "@editorRadiusSemantic": {
-    "description": "Accessible label of the radius slider."
+    "description": "Accessible label of the radius choices."
   },
   "editorCoordinates": "Enter coordinates",
   "@editorCoordinates": {
@@ -493,9 +534,9 @@
   "@editorCoordinatesInvalid": {
     "description": "Shown for out-of-range coordinates."
   },
-  "editorPlaceMissing": "Pick a place on the map or enter its coordinates.",
+  "editorPlaceMissing": "Enter both latitude and longitude to set the pin.",
   "@editorPlaceMissing": {
-    "description": "Shown when a place proof has no place yet."
+    "description": "A coordinate is missing or a location proof has no pin."
   },
   "editorMapLabel": "Map for choosing where the action happens",
   "@editorMapLabel": {
@@ -639,6 +680,22 @@
   "@editorMotionTypeLabel": {
     "description": "Label of the phone-motion picker."
   },
+  "editorMotionChoose": "Choose what the phone should measure.",
+  "@editorMotionChoose": {
+    "description": "Prompt before choosing a phone sensor target."
+  },
+  "editorMotionKeep": "Leave these choices blank to keep the existing movement check.",
+  "@editorMotionKeep": {
+    "description": "An older rule has no editable phone target."
+  },
+  "editorMotionFewer": "One less",
+  "@editorMotionFewer": {
+    "description": "Decrease a count or duration by one."
+  },
+  "editorMotionMore": "One more",
+  "@editorMotionMore": {
+    "description": "Increase a count or duration by one."
+  },
   "editorMotionToss": "Gentle toss",
   "@editorMotionToss": {
     "description": "Phone motion: a low toss and catch."
@@ -741,6 +798,10 @@
   "@editorTimeZoneHelp": {
     "description": "Helper for the time zone field."
   },
+  "editorScheduleDates": "Use YYYY-MM-DD or YYYY-MM-DD HH:MM in UTC. Dates alone open at midnight and end at 23:59. Leave either date blank for no limit.",
+  "@editorScheduleDates": {
+    "description": "How to enter the optional action window in UTC."
+  },
   "editorOpensLabel": "Opens",
   "@editorOpensLabel": {
     "description": "Label of the opening date."
@@ -798,7 +859,7 @@
   "@editorRewardMaxWinsLabel": {
     "description": "Label of the per-person limit field."
   },
-  "editorRewardEndsLabel": "Payouts end",
+  "editorRewardEndsLabel": "Payouts end (UTC)",
   "@editorRewardEndsLabel": {
     "description": "Label of the reward end date."
   },
@@ -814,6 +875,10 @@
   "editorRewardRefundDelayHelp": "Time for checks and appeals to finish before the escrow can close.",
   "@editorRewardRefundDelayHelp": {
     "description": "Explains the refund delay."
+  },
+  "editorRefundRange": "Allow 3 to 30 days after payouts end for checks and appeals.",
+  "@editorRefundRange": {
+    "description": "Allowed delay before unused funds can be reclaimed."
   },
   "editorRewardRefundSemantic": "Days until unused funds come back",
   "@editorRewardRefundSemantic": {
@@ -880,6 +945,10 @@
   "editorRewardStatusClosed": "Escrow closed",
   "@editorRewardStatusClosed": {
     "description": "Reward pool status: closed."
+  },
+  "editorSaveBeforeFunding": "Save your changes before funding the reward.",
+  "@editorSaveBeforeFunding": {
+    "description": "The wallet can only fund the saved reward terms."
   },
   "editorSave": "Save draft",
   "@editorSave": {
@@ -1620,6 +1689,10 @@
   "@doSubtitle": {
     "description": "Subtitle of the Do tab."
   },
+  "doViewLabel": "How to show actions",
+  "@doViewLabel": {
+    "description": "Accessible name of the list and map switch."
+  },
   "doViewList": "List",
   "@doViewList": {
     "description": "Do tab toggle: show actions as a list."
@@ -1627,6 +1700,10 @@
   "doViewMap": "Map",
   "@doViewMap": {
     "description": "Do tab toggle: show actions on a map."
+  },
+  "doFilterLabel": "Filter actions",
+  "@doFilterLabel": {
+    "description": "Accessible group label for the catalogue filters."
   },
   "doFilterAll": "All",
   "@doFilterAll": {
@@ -1711,7 +1788,11 @@
       }
     }
   },
-  "doDistanceMeters": "{meters} m away",
+  "doSameArea": "In your area",
+  "@doSameArea": {
+    "description": "The estimated distance rounds to zero on the public map grid."
+  },
+  "doDistanceMeters": "About {meters} m away",
   "@doDistanceMeters": {
     "description": "Distance to an action's place, under a kilometre.",
     "placeholders": {
@@ -1720,7 +1801,7 @@
       }
     }
   },
-  "doDistanceKilometers": "{km} km away",
+  "doDistanceKilometers": "About {km} km away",
   "@doDistanceKilometers": {
     "description": "Distance to an action's place in kilometres, already formatted.",
     "placeholders": {
@@ -1776,6 +1857,10 @@
   "doNearbyExplainBody": "We use your approximate location once to find actions near you. Verily rounds it and never stores it.",
   "@doNearbyExplainBody": {
     "description": "Explains why Nearby reads the location and what happens to it."
+  },
+  "doNearbyUnavailable": "Open Verily on your phone to find nearby actions, or choose another filter.",
+  "@doNearbyUnavailable": {
+    "description": "Nearby without a location plugin."
   },
   "doNearbyNotNow": "Not now",
   "@doNearbyNotNow": {
@@ -1845,7 +1930,53 @@
   "@doMapEmptyBody": {
     "description": "Body when none of the shown actions has a place."
   },
-  "doMapLabel": "Map of actions with a place",
+  "doMapFailed": "We couldn't load places and distances",
+  "@doMapFailed": {
+    "description": "Shown beside Retry if the approximate places could not be loaded."
+  },
+  "doMapHint": "Pins show approximate places.",
+  "@doMapHint": {
+    "description": "Visible instructions for the Do map."
+  },
+  "doMapWest": "W",
+  "@doMapWest": {
+    "description": "Abbreviation for west, the left edge of the north-up map."
+  },
+  "doMapEast": "E",
+  "@doMapEast": {
+    "description": "Abbreviation for east, the right edge of the north-up map."
+  },
+  "doMapScale": "↑ North · About {km} km across",
+  "@doMapScale": {
+    "description": "Direction and approximate width of the map at its centre.",
+    "placeholders": {
+      "km": {
+        "type": "int"
+      }
+    }
+  },
+  "doMapPin": "Show {title}",
+  "@doMapPin": {
+    "description": "Accessible label for a single action pin.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "doMapCluster": "Show {count} actions including {title}",
+  "@doMapCluster": {
+    "description": "Accessible label for overlapping pins, always two or more actions.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "doMapLabel": "Approximate action locations",
   "@doMapLabel": {
     "description": "Accessible label of the Do map."
   },
@@ -2091,9 +2222,13 @@
   "@actionYourProof": {
     "description": "Heading of the requirement checklist after starting."
   },
-  "actionProofIntro": "Every step is captured live on your phone when you do it. There's no upload button.",
+  "actionProofIntro": "Capture live in Verily.",
   "@actionProofIntro": {
     "description": "Explains live capture before starting."
+  },
+  "actionFundedProofCheck": "If your proof passes and rewards remain, you’ll need a linked wallet to get paid.",
+  "@actionFundedProofCheck": {
+    "description": "Explains when a funded reward can be paid without implying a wallet is required to start."
   },
   "actionProofTapHint": "Tap a step to do it.",
   "@actionProofTapHint": {
@@ -3262,13 +3397,17 @@
   },
   "signInEmailTitle": "Sign in with email",
   "@signInEmailTitle": {
-    "description": "Heading of the email sign-in form for someone who already has an account."
+    "description": "Heading of the email form for new and returning participants."
+  },
+  "signInEmailPrompt": "We'll email you a code to sign in or create an account.",
+  "@signInEmailPrompt": {
+    "description": "Explains that the same email code works for a first visit and a return visit."
   },
   "signInEmailSignUpTitle": "Sign up with email",
   "@signInEmailSignUpTitle": {
     "description": "Heading of the email form that starts a new account."
   },
-  "signInVerificationPrompt": "Enter the 8-digit code we emailed you.",
+  "signInVerificationPrompt": "Enter the 8-character code we emailed you.",
   "@signInVerificationPrompt": {
     "description": "Shown while verifying an email address during sign-up."
   },
@@ -3330,6 +3469,32 @@
   "@signInSendCode": {
     "description": "Button that emails a sign-in code."
   },
+  "signInBackToWelcome": "Back to welcome",
+  "@signInBackToWelcome": {
+    "description": "Leaves normal sign-in and returns to the public welcome page."
+  },
+  "signInResendCode": "Resend code",
+  "@signInResendCode": {
+    "description": "Requests a new sign-in code at the same address."
+  },
+  "signInCodeResent": "We sent another code. Check your email.",
+  "@signInCodeResent": {
+    "description": "Announced after a successful resend."
+  },
+  "signInResendFailed": "We couldn't send another code. Try again.",
+  "@signInResendFailed": {
+    "description": "Shown when the request for another code failed."
+  },
+  "signInResendWait": "{seconds, plural, =1{Try again in 1 second.} other{Try again in {seconds} seconds.}}",
+  "@signInResendWait": {
+    "description": "Time left before another sign-in email can be requested.",
+    "placeholders": {
+      "seconds": {
+        "type": "int",
+        "example": "30"
+      }
+    }
+  },
   "signInCodeSent": "Check {email}. Your code expires in a few minutes.",
   "@signInCodeSent": {
     "description": "Shown after a sign-in code was emailed.",
@@ -3343,6 +3508,10 @@
   "signInCodeLabel": "Code",
   "@signInCodeLabel": {
     "description": "Label of the field the emailed sign-in code is typed into."
+  },
+  "signInCodeHint": "8 letters and numbers, like K7QM-R2XD",
+  "@signInCodeHint": {
+    "description": "Format of an emailed sign-in code. Keep the example unchanged."
   },
   "signInVerify": "Sign in",
   "@signInVerify": {
@@ -5142,7 +5311,7 @@
   "@editorQuickCheckNote": {
     "description": "Note in the quick-check settings: the phone's result never decides."
   },
-  "editorQuickCheckPromptHelp": "Optional with a quick check. Leave it empty and Verily writes the check from what you picked.",
+  "editorQuickCheckPromptHelp": "Optional with a quick check. Add details if the proof needs to show more than the selected match.",
   "@editorQuickCheckPromptHelp": {
     "description": "Helper under the verification prompt when a quick check is set."
   },
@@ -5634,7 +5803,7 @@
       }
     }
   },
-  "editorAppModePullNeedsWebhook": "{appName} has no webhook address yet. Add one on its App page before you publish, or Verily has nowhere to ask.",
+  "editorAppModePullNeedsWebhook": "Add a webhook address on the App page for {appName} before saving, or choose “It tells Verily”.",
   "@editorAppModePullNeedsWebhook": {
     "description": "Warning when pull verification is chosen for an App without a webhook URL.",
     "placeholders": {

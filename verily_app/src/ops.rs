@@ -12,6 +12,7 @@ use crate::model::ActionCard;
 use crate::model::ActionDetail;
 use crate::model::ActionDraftSuggestion;
 use crate::model::ActionFilter;
+use crate::model::ActionMapPin;
 use crate::model::ActionTemplateItem;
 use crate::model::AppAttestChallengeView;
 use crate::model::AppAttestKeyRegistered;
@@ -61,6 +62,17 @@ pub async fn list_available_actions(
 	longitude: Option<f64>,
 ) -> leptoskit::rpc::Result<Vec<ActionCard>> {
 	verily_backend::serve::list_available_actions(cx, filter, latitude, longitude).await
+}
+
+/// Coarse pins for actions visible under the same filter as the Do list.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn list_action_map(
+	cx: &leptoskit::rpc::QueryCx,
+	filter: ActionFilter,
+	latitude: Option<f64>,
+	longitude: Option<f64>,
+) -> leptoskit::rpc::Result<Vec<ActionMapPin>> {
+	verily_backend::serve::list_action_map(cx, filter, latitude, longitude).await
 }
 
 /// One action, without precise coordinates.

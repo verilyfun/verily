@@ -1,0 +1,412 @@
+//! A creator's private pin. Keep partial edits as text until save, and only
+//! replace both coordinates together when the creator asks the phone for a fix.
+
+use std::future::poll_fn;
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Duration;
+
+use leptoskit::native::{Live, Role};
+use leptoskit::prelude::{Element, Get, GetUntracked, RwSignal, Set, View, remember_keyed};
+use leptoskit::query::{now_ms, try_sleep};
+use leptoskit::reactive::Executor;
+use leptoskit_skribble::WiredRadio;
+
+use crate::chrome;
+use crate::l10n::{L10n, use_l10n};
+use crate::state::remember;
+use crate::theme;
+
+// The original picker steps plus the 250 m choice used by existing templates.
+const RADII: [i64; 16] = [
+	10, 25, 50, 75, 100, 150, 200, 250, 300, 500, 750, 1000, 1500, 2000, 3000, 5000,
+];
+const TIMEOUT_MS: u64 = 15_000;
+
+/// Keep the saved distance available even after trying a different preset.
+fn radius_options(saved: Option<i64>, selected: i64) -> Vec<i64> {
+	let mut meters = RADII.to_vec();
+	meters.push(selected);
+	meters.extend(saved);
+	meters.sort_unstable();
+	meters.dedup();
+	meters
+}
+
+type Point = (f64, f64);
+
+fn valid((lat, lon): Point) -> bool {
+	(-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+	Idle,
+	Locating,
+	Found,
+	Failed,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Pin {
+	text: RwSignal<(String, String)>,
+	// Screen-scoped so leaving the editor also invalidates a pending request.
+	request: RwSignal<(u64, Status)>,
+}
+
+impl Pin {
+	pub(super) fn new(key: &str) -> Self {
+		Self {
+			text: remember(&format!("{key}.coordinates"), Default::default),
+			request: remember_keyed(key, || (0, Status::Idle)),
+		}
+	}
+
+	pub(super) fn load(self, latitude: Option<f64>, longitude: Option<f64>) {
+		self.cancel();
+		self.text.set((
+			latitude.map(|v| v.to_string()).unwrap_or_default(),
+			longitude.map(|v| v.to_string()).unwrap_or_default(),
+		));
+	}
+
+	pub(super) fn for_save(
+		self,
+		required: bool,
+		radius: i64,
+		l: &L10n,
+	) -> Result<Option<Point>, &'static str> {
+		// Zero is valid on a template without a location check. Preserve
+		// other server-supported distances even if they aren't presets.
+		if !(0..=50_000).contains(&radius) || (required && radius == 0) {
+			return Err(l.editor_radius_invalid());
+		}
+		let (lat, lon) = self.text.get();
+		let (lat, lon) = (lat.trim(), lon.trim());
+		if !required && lat.is_empty() && lon.is_empty() {
+			return Ok(None);
+		}
+		if lat.is_empty() || lon.is_empty() {
+			return Err(l.editor_place_missing());
+		}
+		let point = lat
+			.parse()
+			.ok()
+			.zip(lon.parse().ok())
+			.filter(|point| valid(*point))
+			.ok_or_else(|| l.editor_coordinates_invalid())?;
+		Ok(Some(point))
+	}
+
+	pub(super) fn locating(self) -> bool {
+		self.request.get().1 == Status::Locating
+	}
+
+	fn cancel(self) {
+		if let Some((id, status)) = self.request.try_get_untracked()
+			&& status != Status::Idle
+		{
+			self.request.set((id, Status::Idle));
+		}
+	}
+
+	fn locate(
+		self,
+		fix: impl Future<Output = Option<Point>> + 'static,
+		timeout: impl Future + 'static,
+	) {
+		let (last, status) = self.request.get_untracked();
+		if status == Status::Locating {
+			return;
+		}
+		let id = last + 1;
+		self.request.set((id, Status::Locating));
+		let deadline = now_ms().saturating_add(TIMEOUT_MS);
+		Executor::spawn_local(async move {
+			let mut fix = pin!(fix);
+			let mut timeout = pin!(timeout);
+			poll_fn(|cx| {
+				// A newer request, manual edit, template, or navigation wins even
+				// if the permission dialog or location provider replies later.
+				if self.request.try_get_untracked() != Some((id, Status::Locating)) {
+					return Poll::Ready(());
+				}
+				let result = if now_ms() >= deadline || timeout.as_mut().poll(cx).is_ready() {
+					None
+				} else {
+					std::task::ready!(fix.as_mut().poll(cx))
+				};
+				if let Some((lat, lon)) =
+					result.filter(|point| valid(*point) && now_ms() < deadline)
+				{
+					self.text.set((lat.to_string(), lon.to_string()));
+					self.request.set((id, Status::Found));
+				} else {
+					self.request.set((id, Status::Failed));
+				}
+				Poll::Ready(())
+			})
+			.await;
+		});
+	}
+
+	pub(super) fn fields(self, radius: RwSignal<i64>, saved: Option<i64>) -> Element {
+		let l = use_l10n();
+		let (lat, lon) = self.text.get();
+		let mut fields = View()
+			.class(theme::STACK)
+			.child(chrome::Muted(l.editor_map_unavailable()));
+		if cfg!(all(
+			target_arch = "wasm32",
+			any(feature = "android", feature = "ios")
+		)) {
+			let status = self.request.get().1;
+			let button = chrome::Quiet::builder().seed(209);
+			let action = if status == Status::Locating {
+				button
+					.label(l.dialog_cancel())
+					.on_press(move || self.cancel())
+					.build()
+			} else {
+				button
+					.label(l.editor_use_my_location())
+					.on_press(move || {
+						self.locate(
+							phone_location(),
+							try_sleep(Duration::from_millis(TIMEOUT_MS)),
+						);
+					})
+					.build()
+			};
+			fields = fields.child(action);
+			let message = match status {
+				Status::Idle => None,
+				Status::Locating => Some(l.do_nearby_locating()),
+				Status::Found => Some(l.editor_location_found()),
+				Status::Failed => Some(l.editor_location_failed()),
+			};
+			if let Some(message) = message {
+				fields = fields.child(chrome::Body(message).aria_live(Live::Polite));
+			}
+		}
+		fields
+			.child(
+				chrome::Field::builder()
+					.label(l.editor_latitude_label())
+					.value(lat)
+					.on_change(move |next| {
+						self.cancel();
+						self.text
+							.set((next.to_owned(), self.text.get_untracked().1));
+					})
+					.seed(212)
+					.build(),
+			)
+			.child(
+				chrome::Field::builder()
+					.label(l.editor_longitude_label())
+					.value(lon)
+					.on_change(move |next| {
+						self.cancel();
+						self.text
+							.set((self.text.get_untracked().0, next.to_owned()));
+					})
+					.seed(214)
+					.build(),
+			)
+			.child(chrome::Label(l.editor_radius(radius.get())))
+			.child(
+				View()
+					.class(theme::ROW)
+					.role(Role::RadioGroup)
+					.aria_label(l.editor_radius_semantic())
+					.children(
+						radius_options(saved, radius.get())
+							.into_iter()
+							.enumerate()
+							.map(|(index, meters)| {
+								let selected = radius.get() == meters;
+								WiredRadio::builder()
+									.theme(theme::PEN)
+									.class(
+										"grow shrink basis-28 min-w-0 font-[var(--mono)] font-semibold",
+									)
+									.label(l.editor_radius_choice(meters))
+									.selected(selected)
+									.seed(260 + index as i64)
+									.on_select(move || radius.set(meters))
+									.build()
+							})
+							.collect::<Vec<_>>(),
+					),
+			)
+	}
+}
+
+async fn phone_location() -> Option<Point> {
+	// The host reads an already-authorized position. Ask only on a fresh
+	// permission state, and respect a refusal or approximate-only grant.
+	#[cfg(all(target_arch = "wasm32", any(feature = "android", feature = "ios")))]
+	{
+		use leptoskit_plugin_location::{AccuracyPermission, Status, guest::Location};
+		let client = Location::new().ok()?;
+		let current = client.permission().await.ok()?;
+		let permission = match current.status {
+			Status::Unknown | Status::Prompt => client.request_permission(true).await.ok()?,
+			_ => current,
+		};
+		if permission.status != Status::Granted || permission.accuracy != AccuracyPermission::Full {
+			return None;
+		}
+	}
+	crate::host::current_location().await
+}
+
+#[cfg(test)]
+mod tests {
+	use std::future::{pending, ready};
+
+	use leptoskit::reactive::Owner;
+	use leptoskit::remember::ScreenState;
+	use leptoskit_testing::{Finder, WidgetTester};
+
+	use super::*;
+	use crate::test_runtime;
+
+	#[test]
+	fn radius_presets_include_saved_and_selected_values_once() {
+		assert_eq!(radius_options(Some(100), 100), RADII);
+		assert_eq!(radius_options(Some(150), 250), RADII);
+		for (saved, selected) in [(Some(120), 250), (None, 80), (Some(0), 50_000)] {
+			let options = radius_options(saved, selected);
+			assert!(options.windows(2).all(|pair| pair[0] < pair[1]));
+			for radius in RADII.into_iter().chain(saved).chain([selected]) {
+				assert!(options.contains(&radius));
+			}
+		}
+	}
+
+	#[test]
+	fn save_requires_a_complete_finite_pair_and_a_radius_for_presence() {
+		Owner::new().with(|| {
+			let pin = Pin::new("test");
+			let l = L10n::new(&[]);
+			assert_eq!(pin.for_save(false, 0, &l), Ok(None));
+			assert_eq!(pin.for_save(true, 100, &l), Err(l.editor_place_missing()));
+			for (lat, lon) in [
+				(" ", "0"),
+				("0", ""),
+				("bad", "bad"),
+				("NaN", "0"),
+				("0", "inf"),
+				("-90.001", "0"),
+				("0", "180.001"),
+			] {
+				pin.text.set((lat.into(), lon.into()));
+				assert!(pin.for_save(false, 100, &l).is_err(), "{lat}, {lon}");
+			}
+			pin.text.set((" -90 ".into(), "+180".into()));
+			for radius in RADII.into_iter().chain([80, 120, 50_000]) {
+				assert_eq!(pin.for_save(true, radius, &l), Ok(Some((-90.0, 180.0))));
+			}
+			for radius in [-1, 0, 50_001] {
+				assert_eq!(
+					pin.for_save(true, radius, &l),
+					Err(l.editor_radius_invalid())
+				);
+			}
+			pin.load(Some(90.0), Some(-180.0));
+			assert_eq!(pin.for_save(false, 100, &l), Ok(Some((90.0, -180.0))));
+		});
+	}
+
+	#[test]
+	fn failed_invalid_or_timed_out_fixes_leave_both_fields_alone() {
+		test_runtime::install();
+		Owner::new().with(|| {
+			let pin = Pin::new("test");
+			let original = ("-0.1000".to_owned(), "51.5".to_owned());
+			pin.text.set(original.clone());
+			for fix in [None, Some((f64::NAN, 0.0)), Some((90.0, -181.0))] {
+				pin.locate(ready(fix), pending::<()>());
+				test_runtime::settle();
+				assert_eq!(pin.request.get().1, Status::Failed);
+				assert_eq!(pin.text.get(), original);
+			}
+			// Even if both futures become ready together, the timeout wins.
+			pin.locate(ready(Some((0.0, 0.0))), ready(()));
+			test_runtime::settle();
+			assert_eq!(pin.request.get().1, Status::Failed);
+			assert_eq!(pin.text.get(), original);
+		});
+	}
+
+	#[test]
+	fn only_the_current_request_can_set_the_pin() {
+		test_runtime::install();
+		Owner::new().with(|| {
+			let screen = ScreenState::new();
+			screen.provide();
+			let pin = screen.build(|| Pin::new("test"));
+			let start = |point| pin.locate(ready(Some(point)), pending::<()>());
+			start((1.0, 2.0));
+			pin.cancel();
+			start((51.50012345, -0.00123456));
+			test_runtime::settle();
+			assert_eq!(pin.request.get().1, Status::Found);
+			assert_eq!(pin.text.get(), ("51.50012345".into(), "-0.00123456".into()));
+
+			start((3.0, 4.0));
+			pin.load(Some(5.0), Some(6.0));
+			test_runtime::settle();
+			assert_eq!(pin.text.get(), ("5".into(), "6".into()));
+			start((7.0, 8.0));
+			screen.build(|| ());
+			test_runtime::settle();
+			assert_eq!(pin.text.get(), ("5".into(), "6".into()));
+		});
+	}
+
+	#[test]
+	fn phone_width_fallback_offers_every_distance_and_keeps_the_typed_pair() {
+		test_runtime::install();
+		Owner::new().with(|| {
+			let l = L10n::new(&[]);
+			let pin = Pin::new("test");
+			let radius = RwSignal::new(120);
+			let mut ui = WidgetTester::new(
+				move || {
+					l.provide();
+					pin.fields(radius, Some(120))
+				},
+				320.0,
+				2400.0,
+			)
+			.unwrap();
+			ui.find(&Finder::text(l.editor_map_unavailable())).unwrap();
+			ui.find(&Finder::text(l.editor_radius(120))).unwrap();
+			let field = |label| Finder::aria_role(Role::TextBox, label);
+			pin.locate(ready(Some((1.0, 2.0))), pending::<()>());
+			ui.enter_text(&field(l.editor_latitude_label()), "-12.3456789")
+				.unwrap();
+			test_runtime::settle();
+			assert_eq!(pin.request.get().1, Status::Idle);
+			ui.enter_text(&field(l.editor_longitude_label()), "123.4")
+				.unwrap();
+			for meters in [
+				10, 25, 50, 75, 100, 150, 200, 250, 300, 500, 750, 1000, 1500, 2000, 3000, 5000,
+			] {
+				let button = Finder::aria_role(Role::Radio, l.editor_radius_choice(meters));
+				let frame = ui.find(&button).unwrap().frame;
+				assert!(frame.x >= 0.0 && frame.x + frame.width <= 320.0, "{meters}");
+				ui.tap(&button).unwrap();
+				assert_eq!(radius.get(), meters);
+				ui.find(&Finder::text(l.editor_radius(meters))).unwrap();
+			}
+			assert_eq!(
+				pin.for_save(true, radius.get(), &l),
+				Ok(Some((-12.3456789, 123.4)))
+			);
+		});
+	}
+}

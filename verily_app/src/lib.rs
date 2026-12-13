@@ -156,7 +156,7 @@ pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 			} else if public {
 				route(shared, navigation)
 			} else {
-				sign_in::page()
+				sign_in::page(navigation)
 			}
 		}
 		None if session.is_error() => {
@@ -164,7 +164,7 @@ pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 			if public {
 				route(shared, navigation)
 			} else {
-				sign_in::page()
+				sign_in::page(navigation)
 			}
 		}
 		None => sign_in::checking(),

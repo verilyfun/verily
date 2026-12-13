@@ -40,6 +40,7 @@ pub fn Layout(children: Children, navigation: &Navigation, route: &Route) -> Ele
 			.class(format!("{} pt-3 sm:pt-6", theme::COLUMN))
 			.child(
 				Pressable(l10n.action_back())
+					.test_id("layout-back")
 					.class(format!(
 						"self-start flex-row items-center gap-2 min-h-11 min-w-11 max-w-full {}",
 						theme::PRESS
