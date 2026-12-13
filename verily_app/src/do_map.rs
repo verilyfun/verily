@@ -119,6 +119,7 @@ pub(super) fn actions(
 			l.do_map_cluster(count as i64, &card.title)
 		};
 		let id = card.id.clone();
+		let halo = format!("do-pin-halo-{}", card.id);
 		let seed = chrome::seed_for(&id);
 		plot = plot.child(
 			Pressable(label)
@@ -134,7 +135,7 @@ pub(super) fn actions(
 					100.0 * f64::from(marker.y) / HEIGHT,
 				))
 				.on_press(move || selection.set(id.clone()))
-				.child(symbol(count, index == active, seed)),
+				.child(symbol(count, index == active, seed, &halo)),
 		);
 	}
 	let entries = markers[active]
@@ -199,27 +200,30 @@ fn grid() -> Element {
 		})
 }
 
-fn symbol(count: usize, active: bool, seed: i64) -> Element {
+fn symbol(count: usize, active: bool, seed: i64, halo: &str) -> Element {
 	let mut symbol = View()
 		.class("relative w-11 h-11 items-center justify-center")
 		.aria_hidden(true);
 	if active {
+		// The halo is the target: 44 points of wash behind the pin, so the
+		// selection never paints outside the area that can be tapped.
 		for (tone, style, opacity) in [
 			(Role::Place.wash(), FillStyle::Solid, "opacity-100"),
 			(Role::Place.tone(), FillStyle::Hachure, "opacity-25"),
 		] {
 			symbol = symbol.child(
 				Sketch::builder()
-					.width(52.0)
-					.height(52.0)
-					.shapes(vec![Shape::circle(26.0, 26.0, 48.0)])
+					.width(44.0)
+					.height(44.0)
+					.shapes(vec![Shape::circle(22.0, 22.0, 40.0)])
 					.theme(Role::Place.pen())
 					.stroke(tone)
 					.fill(tone)
 					.fill_style(style)
 					.seed(seed)
-					.class(format!("absolute -left-1 -top-1 {opacity}"))
-					.build(),
+					.class(format!("absolute left-0 top-0 {opacity}"))
+					.build()
+					.test_id(halo),
 			);
 		}
 	}
@@ -658,5 +662,57 @@ mod tests {
 		tester.tap(&button("List")).unwrap();
 		assert!(tester.find(&button("Walk")).is_ok());
 		assert!(tester.find_all(&Finder::text("In your area")).is_empty());
+	}
+
+	#[test]
+	fn the_selected_pin_paints_its_halo_inside_its_own_target() {
+		let (mut tester, _) = nearby(320.0);
+		tester.tap(&button("Map")).unwrap();
+		let target = tester.find(&button("Show Walk")).unwrap().frame;
+		assert!(
+			target.width >= 44.0 && target.height >= 44.0,
+			"the target shrank: {target:?}"
+		);
+		let halos = tester.find_all(&Finder::test_id("do-pin-halo-Walk"));
+		assert_eq!(halos.len(), 2, "the halo's wash and its hachure");
+		for halo in halos {
+			let painted = halo.frame;
+			assert!(
+				painted.x >= target.x
+					&& painted.y >= target.y
+					&& painted.x + painted.width <= target.x + target.width
+					&& painted.y + painted.height <= target.y + target.height,
+				"the halo paints outside the target: {painted:?} in {target:?}"
+			);
+		}
+		assert!(
+			tester
+				.find_all(&Finder::test_id("do-pin-halo-Sing"))
+				.is_empty(),
+			"an unselected pin draws no halo"
+		);
+	}
+
+	#[test]
+	fn the_view_switch_is_one_row_of_equal_tabs() {
+		let (tester, _) = nearby(320.0);
+		let list = tester.find(&button("List")).unwrap().frame;
+		let map = tester.find(&button("Map")).unwrap().frame;
+		assert!((list.height - 44.0).abs() < 0.01, "{list:?}");
+		assert!((map.height - 44.0).abs() < 0.01, "{map:?}");
+		assert!((list.width - map.width).abs() < 0.01, "{list:?} {map:?}");
+		assert!(
+			(list.y - map.y).abs() < 0.01,
+			"the tabs wrapped: {list:?} {map:?}"
+		);
+		assert!(
+			(list.x + list.width - map.x).abs() < 0.01,
+			"the tabs are not a single row: {list:?} {map:?}"
+		);
+		let tab = tester.find(&Finder::test_id("do-view-tab")).unwrap().frame;
+		assert!(
+			(tab.x - list.x).abs() < 0.01 && (tab.width - list.width).abs() < 0.01,
+			"the selected tab is drawn on List: {tab:?} {list:?}"
+		);
 	}
 }

@@ -169,7 +169,7 @@ pub trait Messages: Send + Sync {
 	fn action_finishing(&self) -> &'static str;
 	/// Explains when a funded reward can be paid without implying a wallet is required to start.
 	///
-	/// `If your proof passes and rewards remain, you’ll need a linked wallet to get paid.`
+	/// `Spots go to approved proofs. See Me for wallet setup.`
 	fn action_funded_proof_check(&self) -> &'static str;
 	/// Shown when the device could not produce the integrity proof the server requires.
 	///
@@ -379,6 +379,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `You've earned the most this action allows`
 	fn action_reward_cap_reached(&self) -> &'static str;
+	/// The escrow is funded but the number of rewards left is unknown.
+	///
+	/// `Reward count unavailable`
+	fn action_reward_count_unknown(&self) -> &'static str;
 	/// How many rewards one person can earn.
 	///
 	/// `{count, plural, =1{One reward per person} other{Up to {count} per person}}`
@@ -5498,7 +5502,7 @@ impl Messages for En {
 		"Wrapping up…"
 	}
 	fn action_funded_proof_check(&self) -> &'static str {
-		"If your proof passes and rewards remain, you’ll need a linked wallet to get paid."
+		"Spots go to approved proofs. See Me for wallet setup."
 	}
 	fn action_integrity_unavailable(&self) -> &'static str {
 		"This phone couldn't vouch for the capture. Check your phone is up to date, then try again."
@@ -5663,6 +5667,9 @@ impl Messages for En {
 	}
 	fn action_reward_cap_reached(&self) -> &'static str {
 		"You've earned the most this action allows"
+	}
+	fn action_reward_count_unknown(&self) -> &'static str {
+		"Reward count unavailable"
 	}
 	fn action_reward_per_person(&self, count: i64) -> String {
 		if count == 1 {

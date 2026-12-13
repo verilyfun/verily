@@ -31,6 +31,7 @@ use super::record_decision;
 use super::require_active;
 use super::requirements;
 use super::settle;
+use crate::partner_http::ConfirmationBody;
 use crate::schema::Attempt;
 use crate::schema::Evidence;
 use crate::schema::NewEvidence;
@@ -330,30 +331,90 @@ pub async fn request_app_verification(
 	Ok(())
 }
 
-/// Called inside the serializable transaction that authenticated the key.
-/// The receipt key is app-wide. An exact retry must also match the evidence
-/// pinned to this link and attempt, never a later period or a replacement link.
-pub(crate) async fn confirm(
+pub(crate) struct ConfirmationReceipt {
+	pub id: Id<VerilyAppConfirmationRow>,
+	pub status: String,
+	pub duplicate: bool,
+}
+
+struct ConfirmationTarget {
+	action: ActionRow,
+	link: VerilyAppLinkRow,
+	rule: ActionRequirementView,
+	attempt: Attempt,
+}
+
+async fn confirmation_target(
 	tx: &Tx,
-	backend: &Backend,
 	app: &VerilyAppRow,
-	body: &crate::partner_http::ConfirmationBody,
-) -> rpc::Result<Id<VerilyAppConfirmationRow>> {
-	let external_id = body.external_user_id.as_str();
-	let key = body.idempotency_key.as_str();
-	let verified = body.verified;
-	let action = ActionRow::get(tx, Id::from_uuid(body.action_id)).await?;
+	body: &ConfirmationBody,
+	now: chrono::DateTime<Utc>,
+	replay: bool,
+) -> rpc::Result<ConfirmationTarget> {
+	let (action, link, named, occurred) = match body {
+		ConfirmationBody::Verdict {
+			action_id,
+			external_user_id,
+			attempt,
+			..
+		} => (
+			ActionRow::get(tx, Id::from_uuid(*action_id)).await?,
+			external_link(tx, app, external_user_id)
+				.await?
+				.ok_or_else(unavailable)?,
+			*attempt,
+			now,
+		),
+		ConfirmationBody::Event {
+			action,
+			subject,
+			occurred_at,
+			attempt,
+			..
+		} => {
+			if !replay
+				&& (*occurred_at < now - Duration::hours(24)
+					|| *occurred_at > now + Duration::minutes(5))
+			{
+				return Err(rpc::Error::invalid("eventAge"));
+			}
+			// The database enforces unique (creator, key) and unique subject.
+			// An external user id, even one spelled like a subject, is never a match.
+			let action = ActionRow::query()
+				.filter(|a| a.creator_id.eq(app.owner_id.uuid()) & a.action_key.eq(action.clone()))
+				.first(tx)
+				.await?
+				.ok_or_else(unavailable)?;
+			// period_key has a display fallback to UTC. A malformed schedule
+			// cannot authorize a completion in a guessed period.
+			match action.recurrence.as_str() {
+				"once" => {}
+				"daily" if action.time_zone.parse::<chrono_tz::Tz>().is_ok() => {}
+				_ => return Err(unavailable()),
+			}
+			let link = VerilyAppLinkRow::query()
+				.filter(|l| l.app_id.eq(app.id) & l.subject.eq(Some(subject.clone())))
+				.first(tx)
+				.await?
+				.ok_or_else(|| rpc::Error::not_found("unknownSubject"))?;
+			(action, link, *attempt, *occurred_at)
+		}
+	};
 	let rule = bound_rule(&action, app)?;
 	let pull = rule.app_verification_mode == Some(AppVerificationMode::Pull);
-	if pull && body.attempt.is_none() {
-		return Err(unavailable());
+	let event = matches!(body, ConfirmationBody::Event { .. });
+	if pull && named.is_none() {
+		return Err(if event {
+			rpc::Error::invalid("pullRequiresAttempt")
+		} else {
+			unavailable()
+		});
 	}
-	let link = external_link(tx, app, external_id)
-		.await?
-		.ok_or_else(unavailable)?;
-	let now = Utc::now();
-	let period = period_key(&action, now);
-	let mut attempt = Attempt::query()
+	let period = period_key(&action, occurred);
+	if event && !replay && period != period_key(&action, now) {
+		return Err(rpc::Error::invalid("eventPeriod"));
+	}
+	let attempt = Attempt::query()
 		.filter(|a| {
 			a.action_id.eq(action.id)
 				& a.participant_id.eq(link.account_id)
@@ -361,31 +422,76 @@ pub(crate) async fn confirm(
 		})
 		.first(tx)
 		.await?
-		.ok_or_else(unavailable)?;
-	if body.attempt.is_some_and(|id| id != attempt.id.uuid()) {
-		return Err(unavailable());
-	}
+		.filter(|a| named.is_none_or(|id| id == a.id.uuid()))
+		.ok_or_else(|| rpc::Error::not_found("unknownAttempt"))?;
 	eligible_link(tx, app, &attempt)
 		.await?
+		.filter(|eligible| eligible.id == link.id)
 		.ok_or_else(unavailable)?;
+	if event && !replay {
+		if !pull
+			&& (named.is_some() || rule.app_verification_mode != Some(AppVerificationMode::Push))
+		{
+			return Err(rpc::Error::conflict("noOpenPullCheck"));
+		}
+		if occurred < attempt.started_at
+			|| occurred < link.created_at
+			|| action
+				.published_at
+				.is_none_or(|published| occurred < published)
+			|| !is_open(&action, occurred)
+		{
+			return Err(rpc::Error::invalid("eventWindow"));
+		}
+	}
+	Ok(ConfirmationTarget {
+		action,
+		link,
+		rule,
+		attempt,
+	})
+}
+
+/// Called inside the serializable transaction that authenticated the key.
+/// The receipt key is app-wide. An exact retry must also match the evidence
+/// pinned to this link and attempt, never a later period or a replacement link.
+pub(crate) async fn confirm(
+	tx: &Tx,
+	backend: &Backend,
+	app: &VerilyAppRow,
+	body: &ConfirmationBody,
+) -> rpc::Result<ConfirmationReceipt> {
+	let (key, verified) = match body {
+		ConfirmationBody::Verdict {
+			idempotency_key,
+			verified,
+			..
+		} => (idempotency_key, *verified),
+		ConfirmationBody::Event { event_id, .. } => (event_id, true),
+	};
 	let previous = VerilyAppConfirmationRow::query()
 		.filter(|r| r.app_id.eq(app.id) & r.idempotency_key.eq(key.to_owned()))
 		.limit(2)
 		.all(tx)
 		.await?;
+	let now = Utc::now();
+	let ConfirmationTarget {
+		action,
+		link,
+		rule,
+		mut attempt,
+	} = confirmation_target(tx, app, body, now, !previous.is_empty()).await?;
+	let pull = rule.app_verification_mode == Some(AppVerificationMode::Pull);
 	let digest = |id: Id<VerilyAppConfirmationRow>| {
-		sha256_hex(
-			format!(
-				"verily:confirmation:{id}:{}:{}:{}",
-				link.id, attempt.id, rule.id
-			)
-			.as_bytes(),
-		)
+		body.evidence_digest(&format!(
+			"verily:confirmation:{id}:{}:{}:{}",
+			link.id, attempt.id, rule.id
+		))
 	};
 	if !previous.is_empty() {
 		if let [row] = previous.as_slice()
 			&& row.action_id == action.id
-			&& row.external_user_id == external_id
+			&& row.external_user_id == link.external_user_id
 			&& row.verified == verified
 			&& Evidence::query()
 				.filter(|e| {
@@ -396,7 +502,11 @@ pub(crate) async fn confirm(
 				.exists(tx)
 				.await?
 		{
-			return Ok(row.id);
+			return Ok(ConfirmationReceipt {
+				id: row.id,
+				status: attempt.status,
+				duplicate: true,
+			});
 		}
 		return Err(rpc::Error::conflict("confirmationConflict"));
 	}
@@ -413,7 +523,10 @@ pub(crate) async fn confirm(
 			.filter(|c| {
 				c.status == "pending" && c.attempts > 0 && c.created_at + PULL_LIFETIME > Utc::now()
 			})
-			.ok_or_else(unavailable)?;
+			.ok_or_else(|| match body {
+				ConfirmationBody::Event { .. } => rpc::Error::conflict("noOpenPullCheck"),
+				ConfirmationBody::Verdict { .. } => unavailable(),
+			})?;
 		pull_target(tx, backend, &check).await?;
 		if verified { "verified" } else { "rejected" }.clone_into(&mut check.status);
 		check.save(tx).await?;
@@ -421,7 +534,7 @@ pub(crate) async fn confirm(
 	let row = NewVerilyAppConfirmationRow {
 		app_id: app.id,
 		action_id: action.id,
-		external_user_id: external_id.to_owned(),
+		external_user_id: link.external_user_id,
 		idempotency_key: key.to_owned(),
 		verified,
 	}
@@ -437,7 +550,11 @@ pub(crate) async fn confirm(
 		Some(hash),
 	)
 	.await?;
-	Ok(row.id)
+	Ok(ConfirmationReceipt {
+		id: row.id,
+		status: attempt.status,
+		duplicate: false,
+	})
 }
 
 #[derive(Clone, Copy)]

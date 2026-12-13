@@ -10,6 +10,7 @@
 
 mod support;
 
+use leptoskit_db::Db;
 use support::*;
 use verily_api::ActionFilter;
 use verily_api::DraftInput;
@@ -62,6 +63,27 @@ fn draft(title: &str) -> DraftInput {
 		motion: None,
 		latitude: None,
 		longitude: None,
+	}
+}
+
+/// Public catalogue shapes carry a cell and a name, never a point: the seed's
+/// private coordinates and the nearby search corners by their leading digits.
+fn assert_no_point<T: serde::Serialize>(value: &T) {
+	let json = serde_json::to_string(value).unwrap();
+	for forbidden in [
+		"latitude",
+		"longitude",
+		"51.49",
+		"51.50",
+		"51.51",
+		"51.52",
+		"-0.09",
+		"-0.11",
+		"-0.12",
+		"-0.15",
+		"-0.16",
+	] {
+		assert!(!json.contains(forbidden), "{forbidden} in {json}");
 	}
 }
 
@@ -206,6 +228,7 @@ async fn the_seed_fills_the_catalogue_once_and_funds_rewards_from_chain_state() 
 		detail.rewarded && detail.funded,
 		"the seed's escrow was read back from the gateway"
 	);
+	assert_eq!(detail.payouts_remaining, Some(20));
 	assert_eq!(detail.proofs.len(), 2);
 	assert!(detail.proofs.iter().all(|proof| proof.live));
 }
@@ -219,7 +242,7 @@ async fn no_card_or_detail_carries_a_point() {
 		.call(&ada.identity, near(DEFAULT_LOCATION.0, DEFAULT_LOCATION.1))
 		.await
 		.unwrap();
-	let json = serde_json::to_string(&cards).unwrap();
+	assert_no_point(&cards);
 	for detail in &cards {
 		let detail = world
 			.call(
@@ -230,13 +253,7 @@ async fn no_card_or_detail_carries_a_point() {
 			)
 			.await
 			.unwrap();
-		let detail = serde_json::to_string(&detail).unwrap();
-		for forbidden in ["latitude", "longitude", "51.50", "-0.12", "-0.15", "-0.09"] {
-			assert!(!detail.contains(forbidden), "{forbidden} in {detail}");
-		}
-	}
-	for forbidden in ["latitude", "longitude", "51.50", "-0.12"] {
-		assert!(!json.contains(forbidden), "{forbidden} in {json}");
+		assert_no_point(&detail);
 	}
 }
 
@@ -371,6 +388,98 @@ async fn nearby_ranks_by_distance_and_needs_a_point() {
 }
 
 #[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_nearby_test with PostGIS"]
+async fn postgres_nearby_discovery_keeps_coarse_cells_distances_and_privacy() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let parsed = url::Url::parse(&url).unwrap();
+	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
+	assert_eq!(parsed.path(), "/verily_nearby_test");
+	assert!(parsed.query().is_none());
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(
+		db.applied_migrations().await.unwrap(),
+		Vec::<String>::new(),
+		"use a fresh test database"
+	);
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let world = world_on(db);
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+
+	// Two corners of one coarse cell are indistinguishable to the catalogue.
+	let cards = world
+		.call(&ada.identity, near(51.5024, -0.1224))
+		.await
+		.unwrap();
+	let pins = world
+		.call(&ada.identity, map_of(near(51.5024, -0.1224)))
+		.await
+		.unwrap();
+	assert_eq!(
+		cards,
+		world
+			.call(&ada.identity, near(51.4976, -0.1176))
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		pins,
+		world
+			.call(&ada.identity, map_of(near(51.4976, -0.1176)))
+			.await
+			.unwrap()
+	);
+
+	// Order and distance come only from the rounded cell centre.
+	assert_eq!(cards.len(), 4);
+	assert!(cards[0].title.contains("Westminster"));
+	assert!(
+		pins.iter()
+			.map(|pin| &pin.action_id)
+			.eq(cards.iter().map(|card| &card.id))
+	);
+	assert_eq!(
+		serde_json::to_value(&pins[0]).unwrap(),
+		serde_json::json!({
+			"action_id": cards[0].id,
+			"cell": {"north": 10300, "east": -24},
+			"distance_meters": 0,
+		})
+	);
+	assert_eq!(pins[1].distance_meters, Some(500));
+	assert!(
+		pins.iter()
+			.all(|pin| pin.distance_meters.is_some_and(|meters| meters % 500 == 0))
+	);
+
+	// The bridge lies just inside 25 km, its cell centre just outside.
+	let edge = world
+		.call(&ada.identity, near(51.725, -0.12))
+		.await
+		.unwrap();
+	assert_eq!(edge.len(), 3, "the other cell centres stay inside 25 km");
+	assert!(!edge.iter().any(|card| card.id == cards[0].id));
+
+	// Cards, details, and pins never carry a point.
+	assert_no_point(&cards);
+	assert_no_point(&pins);
+	for card in &cards {
+		let detail = world
+			.call(
+				&ada.identity,
+				GetAction {
+					action_id: card.id.clone(),
+				},
+			)
+			.await
+			.unwrap();
+		assert_no_point(&detail);
+	}
+}
+
+#[tokio::test]
 async fn filters_pick_actions_by_their_proof() {
 	let world = world().await;
 	world.seed().await;
@@ -493,6 +602,7 @@ async fn a_draft_is_its_creators_alone() {
 	assert_eq!(detail.title, "Find the old oak");
 	assert_eq!(detail.place_name, "The old oak");
 	assert_eq!(detail.radius_meters, 80);
+	assert_eq!(detail.payouts_remaining, None);
 }
 
 #[tokio::test]
@@ -639,6 +749,27 @@ async fn a_rewarded_draft_waits_for_its_escrow_on_chain() {
 		.await
 		.unwrap();
 	assert_eq!(cards[0].reward_label, "2.5 USDC");
+
+	// A reservation takes a reward out of circulation even before a wallet is linked.
+	verily_rewards::store::reserve_payout(
+		&world.db,
+		&world.rewards,
+		pool.pool_id,
+		uuid::Uuid::new_v4(),
+		bea.account().uuid(),
+	)
+	.await
+	.unwrap();
+	let detail = world
+		.call(
+			&bea.identity,
+			GetAction {
+				action_id: saved.id,
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(detail.payouts_remaining, Some(pool.max_payouts - 1));
 }
 
 #[tokio::test]

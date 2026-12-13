@@ -2252,7 +2252,11 @@
   "@actionProofIntro": {
     "description": "Explains live capture before starting."
   },
-  "actionFundedProofCheck": "If your proof passes and rewards remain, you’ll need a linked wallet to get paid.",
+  "actionRewardCountUnknown": "Reward count unavailable",
+  "@actionRewardCountUnknown": {
+    "description": "The escrow is funded but the number of rewards left is unknown."
+  },
+  "actionFundedProofCheck": "Spots go to approved proofs. See Me for wallet setup.",
   "@actionFundedProofCheck": {
     "description": "Explains when a funded reward can be paid without implying a wallet is required to start."
   },

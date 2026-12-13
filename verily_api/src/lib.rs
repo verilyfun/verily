@@ -99,6 +99,9 @@ pub struct ActionDetail {
 	pub funded: bool,
 	#[serde(default)]
 	pub paused: bool,
+	/// Unreserved payouts at read time, if known. This does not reserve one for the viewer.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub payouts_remaining: Option<i64>,
 }
 
 /// One proof the action asks for.
@@ -883,6 +886,17 @@ impl std::fmt::Debug for AppLinkRedirect {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn older_funded_actions_have_unknown_availability() {
+		let detail: ActionDetail = serde_json::from_value(serde_json::json!({
+			"id": "river", "title": "River", "summary": "", "creator": "Verily",
+			"place_name": "", "radius_meters": 0, "proofs": [],
+			"reward_label": "2 USDC", "rewarded": true, "funded": true
+		}))
+		.unwrap();
+		assert_eq!(detail.payouts_remaining, None);
+	}
 
 	#[test]
 	fn legacy_drafts_have_no_rules_and_checks_refuse_arbitrary_parameters() {

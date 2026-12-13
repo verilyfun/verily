@@ -1357,10 +1357,11 @@ fn confirmation(action: &str, user: &str, key: &str, verified: bool) -> Value {
 	json!({"actionId":action, "externalUserId":user, "idempotencyKey":key, "verified":verified})
 }
 
-async fn link(world: &World, person: &Person, app: &VerilyAppCreated, user: &str) {
+async fn link(world: &World, person: &Person, app: &VerilyAppCreated, user: &str) -> String {
 	let mut body = grant(world, person, app).await;
 	body["externalUserId"] = json!(user);
-	read(exchange(world, app, &body).await, StatusCode::OK).await;
+	let linked = read(exchange(world, app, &body).await, StatusCode::OK).await;
+	linked["subject"].as_str().unwrap().to_owned()
 }
 
 #[tokio::test]
@@ -2023,4 +2024,375 @@ async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call(
 			.verified_completions,
 		0
 	);
+}
+
+fn event(subject: &str) -> Value {
+	json!({
+		"eventId": "evt:walk-1",
+		"action": "walk",
+		"subject": subject,
+		"occurredAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+	})
+}
+
+async fn deliver(world: &World, app: &VerilyAppCreated, body: &Value) -> Response {
+	deliver_raw(
+		world,
+		app,
+		body.to_string(),
+		&Utc::now().timestamp().to_string(),
+	)
+	.await
+}
+
+async fn deliver_raw(
+	world: &World,
+	app: &VerilyAppCreated,
+	body: String,
+	timestamp: &str,
+) -> Response {
+	router(world.db.clone(), world.backend.clone())
+		.oneshot(
+			Request::post(CONFIRM)
+				.header("authorization", format!("Bearer {}", app.api_key_once))
+				.header("content-type", "application/json")
+				.header("Verily-Timestamp", timestamp)
+				.body(Body::from(body))
+				.unwrap(),
+		)
+		.await
+		.unwrap()
+}
+
+#[tokio::test]
+async fn event_replay_binds_normalized_time_and_cannot_cross_contracts_or_settle_twice() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let opened = begin(&world, &person, &action).await;
+	let subject = link(&world, &person, &app, "member").await;
+	let mut body = event(&subject);
+	let sys = world.db.system("check confirmation rollback and replay");
+	world
+		.db
+		.run_script(
+			"CREATE TRIGGER fail_settle BEFORE UPDATE ON attempts
+		 BEGIN SELECT RAISE(ABORT, 'settlement unavailable'); END;",
+		)
+		.await
+		.unwrap();
+	assert!(!deliver(&world, &app, &body).await.status().is_success());
+	assert!(
+		!VerilyAppConfirmationRow::query()
+			.exists(&sys)
+			.await
+			.unwrap()
+	);
+	assert!(!Evidence::query().exists(&sys).await.unwrap());
+	assert!(!EvidenceDecision::query().exists(&sys).await.unwrap());
+	assert_eq!(
+		ActionRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.verified_completions,
+		0
+	);
+	world
+		.db
+		.run_script("DROP TRIGGER fail_settle")
+		.await
+		.unwrap();
+
+	let first = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+	assert_eq!(
+		first,
+		json!({"eventId":"evt:walk-1","status":"accepted","attemptStatus":"verified"})
+	);
+	let time = chrono::DateTime::parse_from_rfc3339(body["occurredAt"].as_str().unwrap()).unwrap();
+	body["occurredAt"] = json!(
+		time.with_timezone(&chrono::FixedOffset::east_opt(3600).unwrap())
+			.to_rfc3339()
+	);
+	let retry = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+	assert_eq!(retry["status"], "duplicate");
+	body["occurredAt"] = json!((time + chrono::Duration::microseconds(1)).to_rfc3339());
+	let conflict = read(deliver(&world, &app, &body).await, StatusCode::CONFLICT).await;
+	assert_eq!(conflict["error"], "event_conflict");
+	let verdict = confirmation(&action, "member", "evt:walk-1", true);
+	assert_eq!(
+		post(&world, &app, CONFIRM, &verdict).await.status(),
+		StatusCode::CONFLICT
+	);
+	body["eventId"] = json!("another");
+	assert_eq!(
+		deliver(&world, &app, &body).await.status(),
+		StatusCode::CONFLICT
+	);
+	assert_eq!(
+		VerilyAppConfirmationRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.external_user_id,
+		"member"
+	);
+	assert_eq!(
+		Evidence::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.attempt_id
+			.to_string(),
+		opened.attempt_id
+	);
+	assert_eq!(EvidenceDecision::query().count(&sys).await.unwrap(), 1);
+	assert_eq!(
+		ActionRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.verified_completions,
+		1
+	);
+}
+
+#[tokio::test]
+async fn events_require_a_strict_object_and_fresh_timestamp_and_event() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	begin(&world, &person, &action).await;
+	let body = event(&link(&world, &person, &app, "member").await);
+	assert_eq!(
+		post(&world, &app, CONFIRM, &body).await.status(),
+		StatusCode::UNAUTHORIZED
+	);
+	let now = Utc::now();
+	for header in [
+		(now.timestamp() - 600).to_string(),
+		(now.timestamp() + 600).to_string(),
+		"9999999999999".into(),
+		format!("+{}", now.timestamp()),
+	] {
+		let rejected = read(
+			deliver_raw(&world, &app, body.to_string(), &header).await,
+			StatusCode::UNAUTHORIZED,
+		)
+		.await;
+		assert_eq!(rejected["error"], "invalid_timestamp");
+	}
+	for (field, value) in [
+		("action", json!("Walk")),
+		("action", json!("-walk")),
+		("subject", json!("member")),
+		("subject", json!("vls_?BCDEFGHIJKLMNOPQRSTUV")),
+		("eventId", json!("x".repeat(129))),
+		("eventId", json!("walk 1")),
+		("verified", json!(true)),
+		("attempt", Value::Null),
+		("attempt", json!(uuid::Uuid::new_v4().simple().to_string())),
+		("occurredAt", json!(now.timestamp())),
+		("occurredAt", json!("2026-02-30T00:00:00Z")),
+		("occurredAt", json!("2026-12-01T00:00:00.1234567Z")),
+		("occurredAt", json!("2026-12-01T00:00:00")),
+	] {
+		let mut invalid = body.clone();
+		invalid[field] = value;
+		assert_eq!(
+			deliver(&world, &app, &invalid).await.status(),
+			StatusCode::UNPROCESSABLE_ENTITY,
+			"{field}"
+		);
+	}
+	let duplicate = body.to_string().replacen('{', r#"{"action":"walk","#, 1);
+	let ts = now.timestamp().to_string();
+	assert_eq!(
+		deliver_raw(&world, &app, duplicate, &ts).await.status(),
+		StatusCode::UNPROCESSABLE_ENTITY
+	);
+	assert_eq!(
+		deliver_raw(&world, &app, " ".repeat(16 * 1024) + &body.to_string(), &ts)
+			.await
+			.status(),
+		StatusCode::PAYLOAD_TOO_LARGE
+	);
+	for (delta, reason) in [
+		(chrono::Duration::hours(-25), "occurred_at_out_of_range"),
+		(chrono::Duration::minutes(6), "occurred_at_out_of_range"),
+		(chrono::Duration::minutes(-1), "occurred_outside_window"),
+	] {
+		let mut invalid = body.clone();
+		invalid["occurredAt"] =
+			json!((now + delta).to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+		let rejected = read(
+			deliver(&world, &app, &invalid).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+		)
+		.await;
+		assert_eq!(rejected["error"], reason);
+	}
+	assert!(
+		!VerilyAppConfirmationRow::query()
+			.exists(&world.db)
+			.await
+			.unwrap()
+	);
+}
+
+#[tokio::test]
+async fn event_subject_and_action_are_scoped_to_the_app_and_an_existing_unambiguous_attempt() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let other = world.person("other@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let sibling = register(&world, &owner, "sibling").await;
+	let unrelated = register(&world, &other, "other").await;
+	let unrelated_action = publish(&world, &unrelated).await;
+	begin(&world, &person, &unrelated_action).await;
+	let action = publish(&world, &app).await;
+	let lookalike = "vls_ABCDEFGHIJKLMNOPQRSTUV";
+	let subject = link(&world, &person, &app, lookalike).await;
+	let sibling_subject = link(&world, &person, &sibling, "member").await;
+	assert_eq!(
+		deliver(&world, &app, &event(&subject)).await.status(),
+		StatusCode::NOT_FOUND
+	);
+	let sys = world.db.system("inspect partner event targets");
+	assert_eq!(
+		verily_backend::Attempt::query().count(&sys).await.unwrap(),
+		1
+	);
+	let opened = begin(&world, &person, &action).await;
+	for (sender, id) in [
+		(&app, lookalike),
+		(&app, sibling_subject.as_str()),
+		(&sibling, sibling_subject.as_str()),
+	] {
+		assert_eq!(
+			deliver(&world, sender, &event(id)).await.status(),
+			StatusCode::NOT_FOUND
+		);
+	}
+	let mut extra = NewVerilyAppLinkRow {
+		app_id: Id::from_uuid(app.app.id.parse().unwrap()),
+		account_id: other.account(),
+		external_user_id: lookalike.into(),
+		subject: None,
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+	assert_eq!(
+		deliver(&world, &app, &event(&subject)).await.status(),
+		StatusCode::NOT_FOUND
+	);
+	extra.delete(&sys).await.unwrap();
+	assert!(!Evidence::query().exists(&sys).await.unwrap());
+	read(
+		deliver(&world, &app, &event(&subject)).await,
+		StatusCode::ACCEPTED,
+	)
+	.await;
+	assert_eq!(
+		Evidence::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.attempt_id
+			.to_string(),
+		opened.attempt_id
+	);
+}
+
+#[tokio::test]
+async fn event_can_only_answer_the_linked_participants_pending_pull() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let other = world.person("other@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = pull_action(&world, &owner, &app).await;
+	let opened = begin(&world, &person, &action).await;
+	let wrong = begin(&world, &other, &action).await;
+	let subject = link(&world, &person, &app, "member").await;
+	world.call(&person.identity, ask(&opened)).await.unwrap();
+	let mut body = event(&subject);
+	body["action"] = json!("pull-walk");
+	let missing = read(
+		deliver(&world, &app, &body).await,
+		StatusCode::UNPROCESSABLE_ENTITY,
+	)
+	.await;
+	assert_eq!(missing["error"], "pull_requires_attempt");
+	body["attempt"] = json!(opened.attempt_id);
+	let early = read(deliver(&world, &app, &body).await, StatusCode::CONFLICT).await;
+	assert_eq!(early["error"], "no_open_pull_check");
+	let sys = world.db.system("simulate a pending confirmation");
+	let mut check = VerilyAppPullCheckRow::query().one(&sys).await.unwrap();
+	check.attempts = 1;
+	check.save(&sys).await.unwrap();
+	body["attempt"] = json!(wrong.attempt_id);
+	assert_eq!(
+		deliver(&world, &app, &body).await.status(),
+		StatusCode::NOT_FOUND
+	);
+	assert!(!Evidence::query().exists(&sys).await.unwrap());
+	body["attempt"] = json!(opened.attempt_id);
+	for status in ["accepted", "duplicate"] {
+		let reply = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+		assert_eq!(reply["status"], status);
+	}
+	assert_eq!(
+		VerilyAppPullCheckRow::get(&sys, check.id)
+			.await
+			.unwrap()
+			.status,
+		"verified"
+	);
+	assert_eq!(EvidenceDecision::query().count(&sys).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_recent_event_from_another_local_day_cannot_credit_todays_attempt() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	let sys = world.db.system("configure a daily partner action");
+	let mut daily = ActionRow::query().one(&sys).await.unwrap();
+	let now = Utc::now();
+	// Pick a zone in its morning, so 18 hours ago is always yesterday.
+	daily.time_zone = if chrono::Timelike::hour(&now) < 12 {
+		"UTC"
+	} else {
+		"Etc/GMT+12"
+	}
+	.into();
+	daily.recurrence = "daily".into();
+	daily.save(&sys).await.unwrap();
+	begin(&world, &person, &action).await;
+	let mut body = event(&subject);
+	body["occurredAt"] = json!(
+		(now - chrono::Duration::hours(18)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+	);
+	let rejected = read(
+		deliver(&world, &app, &body).await,
+		StatusCode::UNPROCESSABLE_ENTITY,
+	)
+	.await;
+	assert_eq!(rejected["error"], "occurred_outside_period");
+	assert!(!Evidence::query().exists(&sys).await.unwrap());
+	read(
+		deliver(&world, &app, &event(&subject)).await,
+		StatusCode::ACCEPTED,
+	)
+	.await;
 }
