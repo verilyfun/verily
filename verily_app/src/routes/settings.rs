@@ -3,7 +3,10 @@
 //! Nothing on this screen is a token, a key, or a chain address.
 
 use leptoskit::appearance::Appearance;
+use leptoskit::auth::ErrorResponse;
 use leptoskit::component;
+use leptoskit::idp::client::disconnect_app;
+use leptoskit::idp::client::use_connected_apps;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
@@ -11,8 +14,11 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::MutateCallbacks;
+use leptoskit::query::MutationScope;
 use leptoskit::rpc::client::mutation_scope;
 
+use crate::agents;
+use crate::agents::Access;
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::ops::CloseAccount;
@@ -83,6 +89,7 @@ pub fn Page() -> Element {
 						)
 						.child(AppearanceChoices()),
 				)
+				.with(connected_agents(disconnect_app()))
 				.with(
 					View()
 						.class(theme::STACK)
@@ -182,6 +189,60 @@ pub fn Page() -> Element {
 		.build()
 }
 
+/// The IdP refreshes the grants after a disconnect, including when another
+/// device has already revoked it. Keep the row until the server answers.
+fn connected_agents(scope: MutationScope<String, bool, ErrorResponse>) -> Element {
+	let l10n = use_l10n();
+	let grants = use_connected_apps();
+	let disconnect = mutation("settings.disconnect", scope);
+	let content = if grants.is_error() {
+		chrome::Failed(l10n.agent_list_failed(), l10n.dialog_retry(), move || {
+			grants.refetch();
+		})
+	} else if let Some(apps) = grants.data() {
+		if apps.is_empty() {
+			chrome::Muted(l10n.agent_empty())
+		} else {
+			View()
+				.class(theme::STACK)
+				.children(apps.into_iter().map(|grant| {
+					let description = Access::from_scopes(&grant.scopes).map_or_else(
+						|| l10n.agent_unknown_grant(),
+						|access| access.description(&l10n),
+					);
+					let client_id = grant.app.client_id.clone();
+					View()
+						.class(theme::STACK)
+						.child(agents::identity(&grant.app))
+						.child(chrome::Body(description))
+						.child(chrome::Quiet(
+							l10n.agent_disconnect(&grant.app.name),
+							move || {
+								if !disconnect.is_pending() {
+									disconnect.mutate(client_id.clone());
+								}
+							},
+							disconnect.is_pending(),
+							623,
+						))
+				}))
+		}
+	} else {
+		chrome::Loading(l10n.agent_loading())
+	};
+	chrome::Card(
+		621,
+		Fragment::new()
+			.with(chrome::Title(l10n.agent_settings()))
+			.with(content)
+			.with(
+				disconnect
+					.is_error()
+					.then(|| chrome::Body(l10n.agent_disconnect_failed())),
+			),
+	)
+}
+
 /// Match device, Light, or Dark. Every `dark:` class, Skribble's ink
 /// included, follows the choice.
 #[component]
@@ -239,7 +300,69 @@ fn AppearanceChoices() -> Element {
 
 #[cfg(test)]
 mod tests {
-	use super::can_close_account;
+	use std::sync::Arc;
+	use std::sync::Mutex;
+
+	use leptoskit::idp::ConnectedApp;
+	use leptoskit::idp::client::connected_apps;
+	use leptoskit::query::use_query_client;
+
+	use super::*;
+	use crate::agents::fixture::*;
+
+	#[test]
+	fn failed_disconnect_keeps_the_grant_and_retry_targets_the_same_client() {
+		let sent = Arc::new(Mutex::new(Vec::new()));
+		let calls = sent.clone();
+		let revoke = MutationScope::new(move |id: String| {
+			let mut calls = calls.lock().unwrap();
+			calls.push(id);
+			std::future::ready(if calls.len() == 1 {
+				Err(ErrorResponse {
+					error: "network".into(),
+					message: "private diagnostic".into(),
+					retry_after: None,
+				})
+			} else {
+				Ok(true)
+			})
+		})
+		.with_on_success(|args| {
+			// Stand in for the SDK's refetch after a successful revocation.
+			args.client.set_query_data(&connected_apps(), (), vec![]);
+		});
+		let mut grant = Some(ConnectedApp {
+			app: app(),
+			scopes: vec![scope(agents::PROGRESS)],
+			connected_at: Default::default(),
+			last_used_at: None,
+		});
+		let mut ui = tester(move || {
+			if let Some(grant) = grant.take() {
+				use_query_client().set_query_data(&connected_apps(), (), vec![grant]);
+			}
+			connected_agents(revoke.clone())
+		});
+		assert!(ui.tree().contains("summaries of your own attempts"));
+		assert!(!ui.tree().contains(agents::PROGRESS));
+		assert!(!ui.tree().contains("private-client-id"));
+		let action = button("Disconnect Hiker");
+		ui.tap(&action).unwrap();
+		assert!(ui.tap(&action).is_err());
+		crate::test_runtime::settle();
+		ui.pump();
+		assert!(ui.tree().contains("couldn’t disconnect"));
+		assert!(!ui.tree().contains("private diagnostic"));
+		ui.tap(&action).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert_eq!(
+			*sent.lock().unwrap(),
+			["private-client-id", "private-client-id"]
+		);
+		assert!(ui.tree().contains("No agents have access."));
+		assert!(ui.find_all(&action).is_empty());
+	}
 
 	#[test]
 	fn closing_requires_the_exact_trimmed_phrase_and_an_idle_request() {

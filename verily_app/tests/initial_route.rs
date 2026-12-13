@@ -19,7 +19,13 @@ fn the_root_opens_the_front_door() {
 
 #[test]
 fn each_page_opens_at_its_own_path() {
-	assert_eq!(initial_route("/sign-in"), Route::SignIn);
+	assert_eq!(initial_route("/sign-in"), Route::SignIn(Default::default()));
+	assert_eq!(
+		initial_route("/consent?request=opaque&scope=ignored&client_id=ignored"),
+		Route::Consent(verily_app::Consent {
+			request: vec!["opaque".into()],
+		})
+	);
 	assert_eq!(initial_route("/do"), Route::Do);
 	assert_eq!(initial_route("/create"), Route::Create);
 	assert_eq!(initial_route("/me"), Route::Me);

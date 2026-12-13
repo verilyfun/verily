@@ -7,6 +7,7 @@
 //! Copy comes from `l10n/en.arb`. Colours and the Skribble pen come from
 //! [`theme`], which draws with the ink in `verily_ink`.
 
+mod agents;
 mod chrome;
 mod editor;
 mod host;
@@ -36,10 +37,12 @@ pub mod theme;
 pub use routes::Action;
 pub use routes::AppDetail;
 pub use routes::Capture;
+pub use routes::Consent;
 pub use routes::EditAction;
 pub use routes::Navigation;
 pub use routes::NewAction;
 pub use routes::Route;
+pub use routes::SignIn;
 pub use routes::VerifyRequest;
 
 use leptoskit::component;
@@ -129,6 +132,15 @@ impl Default for Shared {
 #[must_use]
 pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 	shared.provide();
+	let current_route = navigation.current();
+	// The IdP sign-in screen owns the session transition through the final
+	// redirect, including reauthentication and a provider's second step.
+	if cfg!(feature = "web")
+		&& matches!(&current_route, Route::SignIn(page) if page.authorize_target().is_some())
+	{
+		return route(shared, navigation);
+	}
+	let public = matches!(current_route, Route::Index | Route::Consent(_));
 	// Every screen is someone's: their attempts, drafts, and payouts. Until
 	// the session query says who, nothing below asks the server anything.
 	let session = leptoskit::auth::client::use_auth();
@@ -137,11 +149,11 @@ pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 			let signed_in = current.is_some();
 			shared.synchronize_session(current);
 			if signed_in {
-				if matches!(navigation.current(), Route::SignIn) {
+				if matches!(current_route, Route::SignIn(_)) {
 					navigation.replace(Route::Do);
 				}
 				route(shared, navigation)
-			} else if matches!(navigation.current(), Route::Index) {
+			} else if public {
 				route(shared, navigation)
 			} else {
 				sign_in::page()
@@ -149,7 +161,7 @@ pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 		}
 		None if session.is_error() => {
 			shared.synchronize_session(None);
-			if matches!(navigation.current(), Route::Index) {
+			if public {
 				route(shared, navigation)
 			} else {
 				sign_in::page()
@@ -345,6 +357,47 @@ mod session_tests {
 			"created_at": "2026-11-10T00:00:00Z"
 		}))
 		.expect("public session")
+	}
+
+	#[cfg(feature = "web")]
+	#[test]
+	fn only_an_authorization_keeps_an_existing_session_on_the_sign_in_page() {
+		crate::test_runtime::install();
+		Owner::new().with(|| {
+			for (path, stay) in [
+				("/sign-in", false),
+				("/sign-in?return_to=//example.org", false),
+				(
+					"/sign-in?return_to=%2Foauth%2Fauthorize%3Fclient_id%3Dagent",
+					true,
+				),
+			] {
+				let shared = Shared::new();
+				let navigation = Navigation::new(initial_route(path));
+				shared.cache.lock().unwrap().query.set_query_data(
+					&session(),
+					(),
+					Some(signed_in("00000000-0000-4000-8000-000000000001")),
+				);
+				let _ = screen(&shared, &navigation);
+				let expected = if stay { initial_route(path) } else { Route::Do };
+				assert_eq!(navigation.current(), expected);
+			}
+		});
+	}
+
+	#[cfg(feature = "web")]
+	#[test]
+	fn a_signed_out_consent_page_never_requests_private_details() {
+		crate::test_runtime::install();
+		Owner::new().with(|| {
+			let shared = Shared::new();
+			let navigation = Navigation::new(initial_route("/consent?request=opaque"));
+			let client = shared.cache.lock().unwrap().query.clone();
+			client.set_query_data(&session(), (), None);
+			let _ = screen(&shared, &navigation);
+			assert!(!client.query_exists(&leptoskit::idp::client::consent(), &"opaque".to_owned()));
+		});
 	}
 
 	#[test]

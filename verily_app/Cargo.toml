@@ -19,7 +19,7 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 base64 = "0.22"
-leptoskit = { workspace = true, features = ["auth", "l10n", "query", "rpc"] }
+leptoskit = { workspace = true, features = ["auth", "idp", "l10n", "query", "rpc"] }
 leptoskit_bridge = { workspace = true, optional = true }
 leptoskit_l10n = { workspace = true }
 leptoskit_plugin_app_integrity = { workspace = true, optional = true }
@@ -53,7 +53,7 @@ wasm-bindgen = { version = "=0.2.129", optional = true }
 [features]
 default = []
 # Browser host. The capture screen still refuses a file picker.
-web = ["leptoskit/web", "leptoskit_l10n/web", "leptoskit_router/web", "dep:wasm-bindgen"]
+web = ["leptoskit/web", "leptoskit/auth-ui", "leptoskit_l10n/web", "leptoskit_router/web", "dep:wasm-bindgen"]
 # The browser renders on the client only, hydrates server markup, or is the server.
 csr = ["web", "leptoskit/csr"]
 hydrate = ["web", "leptoskit/hydrate"]

@@ -33,6 +33,7 @@ services:
     environment:
       VERILY_BIND_ADDRESS: "0.0.0.0"
       VERILY_PORT: "8184"
+      VERILY_AUTH_ORIGIN:
       DATABASE_URL: "postgres://postgres@postgres:5432/verily"
       AUTH_ENCRYPTION_KEYS:
       VERILY_ABUSE_RISK_SALT:

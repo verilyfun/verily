@@ -13,7 +13,15 @@ use verily_app as _;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-	let (config, _) = leptoskit::config::LeptoskitConfig::load()?;
+	let (mut config, _) = leptoskit::config::LeptoskitConfig::load()?;
+	let origin = match std::env::var("VERILY_AUTH_ORIGIN") {
+		Ok(value) => Some(value),
+		Err(std::env::VarError::NotPresent) => None,
+		Err(std::env::VarError::NotUnicode(_)) => {
+			return Err("VERILY_AUTH_ORIGIN must be UTF-8".into());
+		}
+	};
+	verily_backend::configure_auth_origin(&mut config, origin.as_deref())?;
 	let secrets = verily_backend::load_host_secrets()?;
 	let database_url = secrets.database_url()?;
 	let db = leptoskit::db::Db::connect(database_url).await?;
@@ -27,7 +35,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// backend's in-memory test mailer alone has no page to read codes from.
 	#[cfg(debug_assertions)]
 	let auth = auth.dev_mailbox().dev_sign_in();
+	// Install the SPA fallback inside the host's IdP layer. Replacing it
+	// afterwards would send discovery and token requests to static files.
+	let site_root = std::env::var_os("LEPTOS_SITE_ROOT").map_or_else(
+		|| std::path::PathBuf::from("dist"),
+		std::path::PathBuf::from,
+	);
 	let options = verily_backend::Options {
+		site_root: Some(site_root),
 		demo_mail: false,
 		..verily_backend::Options::new(&db)
 	};
@@ -37,18 +52,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 	#[cfg(debug_assertions)]
 	verily_backend::seed_development(&db, &host.rewards.0).await?;
 
-	// The app renders in the browser: `dist/` holds `index.html`, the Wasm
-	// client under `pkg/`, and `assets/`. A path no file matches, such as
-	// `/do/act_123`, gets `index.html`, and the client routes it.
-	let site_root = std::env::var_os("LEPTOS_SITE_ROOT").map_or_else(
-		|| std::path::PathBuf::from("dist"),
-		std::path::PathBuf::from,
-	);
 	let readiness = Readiness::new();
-	let app = host
-		.router
-		.fallback_service(leptoskit::server::static_files(&site_root))
-		.merge(readiness.routes());
+	let app = host.router.merge(readiness.routes());
 	let bind_host = std::env::var("VERILY_BIND_ADDRESS")
 		.ok()
 		.filter(|v| !v.trim().is_empty())

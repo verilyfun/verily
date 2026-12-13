@@ -94,10 +94,13 @@ fn the_wallet_challenge_is_the_text_to_sign() {
 	assert!(!object.contains_key("secret"));
 }
 
-fn routes() -> [Route; 17] {
+fn routes() -> [Route; 18] {
 	[
 		Route::Index,
-		Route::SignIn,
+		Route::SignIn(verily_app::SignIn::default()),
+		Route::Consent(verily_app::Consent {
+			request: vec!["opaque".into()],
+		}),
 		Route::Do,
 		Route::Action(verily_app::Action {
 			action: "plant-a-tree".into(),
@@ -202,7 +205,7 @@ fn every_screen_lays_out_at_phone_and_desktop_sizes() {
 					Route::Index => {
 						assert_visible_target(&tester, Role::Button, "Get started", width, height);
 					}
-					Route::SignIn => {
+					Route::SignIn(_) => {
 						assert_visible_target(&tester, Role::TextBox, "Email", width, height);
 					}
 					Route::Do => {

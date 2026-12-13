@@ -53,7 +53,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 												chrome::Quiet::builder()
 													.label(l10n.welcome_have_account())
 													.on_press(move || {
-														returning.navigate(Route::SignIn)
+														returning.navigate(crate::SignIn::default())
 													})
 													.seed(23)
 													.build(),

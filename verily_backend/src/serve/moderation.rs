@@ -1,6 +1,8 @@
 //! Content moderation, appeal resolution, pseudonymized abuse risk scoring,
 //! and inference budget reservations.
 
+use std::collections::HashSet;
+
 use chrono::Duration;
 use chrono::Utc;
 use hmac::Hmac;
@@ -45,14 +47,27 @@ pub async fn is_action_safety_held(
 	connection: &impl Read,
 	action_id: &str,
 ) -> Result<bool, rpc::Error> {
-	let cases = ModerationCaseRow::query()
-		.filter(|row| row.target_kind.eq("action") & row.target_id.eq(action_id))
-		.all(connection)
+	Ok(!held_targets(connection, "action", [action_id.to_owned()])
 		.await
-		.map_err(db)?;
-	Ok(cases
-		.iter()
-		.any(|c| matches!(c.status.as_str(), "held" | "removed")))
+		.map_err(db)?
+		.is_empty())
+}
+
+/// Apply the same hold rule to a page of targets in a single query.
+pub(super) async fn held_targets(
+	connection: &impl Read,
+	kind: &str,
+	ids: impl IntoIterator<Item = String>,
+) -> Result<HashSet<String>, leptoskit_db::DbError> {
+	let cases = ModerationCaseRow::query()
+		.filter(|row| {
+			row.target_kind.eq(kind)
+				& row.target_id.in_list(ids)
+				& row.status.in_list(["held", "removed"])
+		})
+		.all(connection)
+		.await?;
+	Ok(cases.into_iter().map(|case| case.target_id).collect())
 }
 
 /// Pseudonymizes an account or device identifier using HMAC-SHA256 keyed by

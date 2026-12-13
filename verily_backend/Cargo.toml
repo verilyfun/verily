@@ -20,6 +20,7 @@ leptoskit_db = { workspace = true, features = ["geo", "postgres", "sqlite"] }
 leptoskit_db_macros = { workspace = true }
 leptoskit_db_schema = { workspace = true }
 leptoskit_idp = { workspace = true, default-features = false, features = ["axum", "postgres", "sqlite"] }
+leptoskit_mcp = { workspace = true, features = ["postgres", "sqlite"] }
 leptoskit_rpc = { workspace = true, default-features = false, features = ["live", "postgres", "server", "sqlite"] }
 monosecret = { workspace = true }
 rand = "0.8"

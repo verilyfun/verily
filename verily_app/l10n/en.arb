@@ -3958,6 +3958,109 @@
   "@dialogClose": {
     "description": "Closes a sheet, dialog, or page."
   },
+  "agentConsent": "Connect an agent?",
+  "@agentConsent": {
+    "description": "Heading for a request to read Verily data."
+  },
+  "agentFrom": "From {site}",
+  "@agentFrom": {
+    "description": "Site that supplied the agent name.",
+    "placeholders": {
+      "site": {
+        "type": "String"
+      }
+    }
+  },
+  "agentReturns": "You’ll return to {host}.",
+  "@agentReturns": {
+    "description": "Destination after allowing or cancelling.",
+    "placeholders": {
+      "host": {
+        "type": "String"
+      }
+    }
+  },
+  "agentDevice": "Another app on this device could receive access. Only allow this if you just started connecting this agent.",
+  "@agentDevice": {
+    "description": "Warning when a callback goes to the device."
+  },
+  "agentCatalogue": "Read open actions.",
+  "@agentCatalogue": {
+    "description": "Catalogue access."
+  },
+  "agentProgress": "Read open actions and summaries of your own attempts.",
+  "@agentProgress": {
+    "description": "Progress access."
+  },
+  "agentLimits": "The agent can’t change anything or see your proof. You can disconnect it in Settings.",
+  "@agentLimits": {
+    "description": "Limits of read access."
+  },
+  "agentAllowCatalogue": "Allow open actions only",
+  "@agentAllowCatalogue": {
+    "description": "Grant catalogue access only."
+  },
+  "agentAllowProgress": "Allow actions and my progress",
+  "@agentAllowProgress": {
+    "description": "Grant access to actions and attempt summaries."
+  },
+  "agentUnknown": "This agent asked for access Verily can’t offer. Cancel and try again from the agent.",
+  "@agentUnknown": {
+    "description": "Unknown or empty permissions."
+  },
+  "agentExpired": "This request has expired or was already answered. Start again from the agent.",
+  "@agentExpired": {
+    "description": "Invalid, expired or consumed consent request."
+  },
+  "agentSignedOut": "You’re signed out. Start again from the agent and sign in to Verily.",
+  "@agentSignedOut": {
+    "description": "No active session for a consent request."
+  },
+  "agentFailed": "We couldn’t finish the connection. Start again from the agent.",
+  "@agentFailed": {
+    "description": "Consent request or return failed."
+  },
+  "agentBrowser": "Open the connection request in your browser.",
+  "@agentBrowser": {
+    "description": "Consent requires a browser."
+  },
+  "agentReturning": "Returning to the agent…",
+  "@agentReturning": {
+    "description": "The server accepted the answer."
+  },
+  "agentLoading": "Checking access…",
+  "@agentLoading": {
+    "description": "Waiting for permissions or a grant list."
+  },
+  "agentSettings": "Connected agents",
+  "@agentSettings": {
+    "description": "Account settings section for active grants."
+  },
+  "agentEmpty": "No agents have access.",
+  "@agentEmpty": {
+    "description": "No active grants."
+  },
+  "agentListFailed": "We couldn’t load your connected agents.",
+  "@agentListFailed": {
+    "description": "Grant list unavailable."
+  },
+  "agentUnknownGrant": "We can’t show all the permissions this agent has.",
+  "@agentUnknownGrant": {
+    "description": "Existing grant contains unfamiliar permissions."
+  },
+  "agentDisconnect": "Disconnect {name}",
+  "@agentDisconnect": {
+    "description": "Revoke access for this agent.",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "agentDisconnectFailed": "We couldn’t disconnect the agent. Try again.",
+  "@agentDisconnectFailed": {
+    "description": "Disconnect was not confirmed."
+  },
   "settingsTitle": "Settings",
   "@settingsTitle": {
     "description": "Title of the settings page or sheet."
