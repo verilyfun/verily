@@ -2,6 +2,9 @@
 //! database health probe (`/healthz`), local development evidence upload route
 //! (`/_verily/local-evidence/*`), and SSRF-safe HMAC-SHA256 webhook delivery.
 
+mod confirmation;
+
+pub(crate) use confirmation::ConfirmationBody;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +23,7 @@ use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::Router;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::to_bytes;
+use leptoskit_axum::axum::extract::DefaultBodyLimit;
 use leptoskit_axum::axum::extract::Path;
 use leptoskit_axum::axum::extract::Query;
 use leptoskit_axum::axum::extract::State;
@@ -441,7 +445,10 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 	Router::new()
 		.route("/api/v1/health", get(healthz))
 		.route("/.well-known/jwks.json", get(jwks))
-		.route("/api/v1/confirmations", post(post_confirmation))
+		.route(
+			"/api/v1/confirmations",
+			post(post_confirmation).layer(DefaultBodyLimit::max(16 * 1024)),
+		)
 		.route("/api/v1/actions", post(post_partner_action))
 		.route(
 			"/api/v1/actions/{action_id}/publish",
@@ -517,28 +524,17 @@ async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyA
 	Ok(app)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ConfirmationBody {
-	pub action_id: uuid::Uuid,
-	pub external_user_id: String,
-	pub idempotency_key: String,
-	pub verified: bool,
-	#[serde(alias = "attemptId")]
-	pub attempt: Option<uuid::Uuid>,
-}
-
 async fn post_confirmation(
 	State(state): State<Arc<HttpState>>,
 	headers: HeaderMap,
-	Json(body): Json<ConfirmationBody>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-	let key = &body.idempotency_key;
-	if !(1..=128).contains(&key.chars().count())
-		|| key.trim() != key
-		|| key.chars().any(char::is_control)
-	{
-		return Err(StatusCode::BAD_REQUEST);
+	body: Result<Json<ConfirmationBody>, JsonRejection>,
+) -> Result<Response, StatusCode> {
+	let Json(body) = match body {
+		Ok(body) => body,
+		Err(error) => return Ok(confirmation::invalid_body(error.status())),
+	};
+	if let Some(error) = body.validation_error(&headers) {
+		return Ok(error);
 	}
 	let db = state.db.system("settle authenticated partner confirmation");
 	for _ in 0..3 {
@@ -548,22 +544,15 @@ async fn post_confirmation(
 			.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 		let app = authenticate_app(&tx, &headers).await?;
 		let result = async {
-			let id = external::confirm(&tx, &state.backend.0, &app, &body).await?;
+			let receipt = external::confirm(&tx, &state.backend.0, &app, &body).await?;
 			tx.commit().await?;
-			Ok::<_, rpc::Error>(id)
+			Ok::<_, rpc::Error>(receipt)
 		}
 		.await;
 		match result {
-			Ok(id) => {
-				return Ok(Json(
-					serde_json::json!({"id": id.to_string(), "recorded": true}),
-				));
-			}
+			Ok(receipt) => return Ok(body.accepted(&receipt)),
 			Err(error) if error.is_contended() => {}
-			Err(error) => {
-				return Err(StatusCode::from_u16(error.status())
-					.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
-			}
+			Err(error) => return Ok(body.rejected(&error)),
 		}
 	}
 	Err(StatusCode::SERVICE_UNAVAILABLE)

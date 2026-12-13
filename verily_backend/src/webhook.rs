@@ -58,6 +58,9 @@ pub(crate) struct WebhookMaster {
 
 impl WebhookMaster {
 	pub const ENV: &'static str = "VERILY_WEBHOOK_SIGNING_MASTER_KEY";
+	const DEVELOPMENT_KEY: &'static [u8] = b"verily-local-only-webhook-master";
+	// Decoded public default from [profiles.test] in monosecret.toml.
+	const TEST_KEY: &'static [u8] = b"public-test-only-webhook-key-000";
 
 	pub fn configured(value: Option<&str>, production: bool) -> Result<Self, &'static str> {
 		let Some(value) = value else {
@@ -72,11 +75,14 @@ impl WebhookMaster {
 			.find_map(|engine| engine.decode(value.trim()).ok())
 			.filter(|key| key.len() >= 32)
 			.ok_or("VERILY_WEBHOOK_SIGNING_MASTER_KEY must encode at least 32 bytes in base64")?;
+		if production && (bytes == Self::DEVELOPMENT_KEY || bytes == Self::TEST_KEY) {
+			return Err("VERILY_WEBHOOK_SIGNING_MASTER_KEY must not use a public default");
+		}
 		Ok(Self::new(bytes))
 	}
 
 	pub fn development() -> Self {
-		Self::new(b"verily-local-only-webhook-master".to_vec())
+		Self::new(Self::DEVELOPMENT_KEY.to_vec())
 	}
 
 	fn new(bytes: Vec<u8>) -> Self {
@@ -145,6 +151,29 @@ impl WebhookKeys {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn public_defaults_are_only_allowed_outside_production() {
+		let development = WebhookMaster::development();
+		for key in [development.bytes.as_slice(), WebhookMaster::TEST_KEY] {
+			for engine in [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD] {
+				let encoded = format!(" {}\n", engine.encode(key));
+				assert!(WebhookMaster::configured(Some(&encoded), true).is_err());
+				let master = WebhookMaster::configured(Some(&encoded), false).unwrap();
+				assert!(master.bytes == key);
+			}
+		}
+	}
+
+	#[test]
+	fn production_accepts_non_default_keys_in_all_supported_encodings() {
+		let key = [0xfb; 32];
+		for engine in [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD] {
+			let encoded = engine.encode(key);
+			let master = WebhookMaster::configured(Some(&encoded), true).unwrap();
+			assert!(master.bytes == key);
+		}
+	}
 
 	#[test]
 	fn in_flight_pull_is_bound_to_the_endpoint_and_current_credential() {
