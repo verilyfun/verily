@@ -396,6 +396,9 @@ in
         cd "$DEVENV_ROOT"
         ${rustToolchain}/bin/cargo check --bin verily-kit --locked
         ${rustToolchain}/bin/cargo test -p verily_kit --test docs --locked
+        ${rustToolchain}/bin/cargo test -p verily_app --features web --lib --locked
+        ${rustToolchain}/bin/cargo test -p verily_app --features android --lib --locked
+        ${rustToolchain}/bin/cargo test -p verily_app --features ios --lib --locked
         ${rustToolchain}/bin/cargo test \
           -p verily_shared \
           -p verily_api \
