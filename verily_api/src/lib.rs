@@ -31,6 +31,45 @@ impl ActionFilter {
 	}
 }
 
+/// A fixed 0.005° grid, about 560 m north to south. The same grid is used
+/// before sending a Nearby search and before publishing a place on the map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MapCell {
+	pub north: i32,
+	pub east: i32,
+}
+
+impl MapCell {
+	pub const PER_DEGREE: i32 = 200;
+
+	#[must_use]
+	pub fn rounded(latitude: f64, longitude: f64) -> Option<Self> {
+		if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+			return None;
+		}
+		let cell = |value: f64| (value * f64::from(Self::PER_DEGREE)).round() as i32;
+		Some(Self {
+			north: cell(latitude),
+			east: cell(longitude),
+		})
+	}
+
+	#[must_use]
+	pub fn center(self) -> (f64, f64) {
+		let degrees = |value| f64::from(value) / f64::from(Self::PER_DEGREE);
+		(degrees(self.north), degrees(self.east))
+	}
+}
+
+/// Map projection of a placed action on the current public catalogue page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ActionMapPin {
+	pub action_id: String,
+	pub cell: MapCell,
+	/// Only for Nearby. Distance between cell centres, rounded to 500 m.
+	pub distance_meters: Option<i64>,
+}
+
 /// One live action in the catalogue.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ActionCard {

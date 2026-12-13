@@ -13,15 +13,25 @@ use leptoskit::auth::client::complete_sign_in;
 use leptoskit::auth::client::send_code;
 use leptoskit::auth::client::verify_code;
 use leptoskit::component;
+use leptoskit::native::Capitalize;
+use leptoskit::native::Keyboard;
 use leptoskit::native::Role;
+use leptoskit::native::SubmitLabel;
+use leptoskit::native::TextSpan;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::Pressable;
 use leptoskit::prelude::Set;
+use leptoskit::prelude::Text;
+use leptoskit::prelude::TextInput;
 use leptoskit::prelude::View;
 use leptoskit::query::MutateCallbacks;
+use leptoskit::query::now_ms;
 use leptoskit_skribble::SkribblePage;
 
+use crate::Navigation;
+use crate::Route;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
@@ -30,7 +40,7 @@ use crate::state::remember;
 use crate::theme;
 
 /// Where signing in has got to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Step {
 	/// Asking for the address.
 	Email,
@@ -52,11 +62,11 @@ pub(crate) fn problem(l10n: &L10n, error: &ErrorResponse) -> String {
 }
 
 /// The sign-in page on the notebook's paper.
-pub(crate) fn page() -> Element {
+pub(crate) fn page(navigation: &Navigation) -> Element {
 	SkribblePage::builder()
 		.theme(theme::PEN)
 		.class("flex flex-col flex-1")
-		.children(Fragment::new().with(SignIn()))
+		.children(Fragment::new().with(form(Some(navigation))))
 		.build()
 }
 
@@ -84,176 +94,350 @@ pub(crate) fn checking() -> Element {
 		.build()
 }
 
-/// The sign-in page.
+/// The routed page already has a navigation header.
 #[component]
 pub fn SignIn() -> Element {
+	form(None)
+}
+
+#[derive(Clone)]
+enum Notice {
+	Resent,
+	Error(String),
+}
+
+fn field(current: Step, label: &str, input: Element) -> Element {
+	let l10n = use_l10n();
+	let input = input
+		.key(current)
+		.class(theme::INPUT)
+		.class(theme::ink())
+		.autocorrect(false)
+		.aria_required(true)
+		.aria_label(label)
+		.aria_labelled_by(["sign-in-label"]);
+	let input = match current {
+		Step::Email => input
+			.placeholder(l10n.sign_in_email_hint())
+			.keyboard(Keyboard::Email)
+			.autocomplete("email")
+			.capitalize(Capitalize::None)
+			.submit_label(SubmitLabel::Send),
+		Step::Code | Step::SecondFactor => input
+			.class(theme::NUMERAL)
+			.keyboard(Keyboard::Text)
+			.autocomplete("one-time-code")
+			.capitalize(Capitalize::Characters)
+			.submit_label(SubmitLabel::Go),
+	};
+	let input = if current == Step::Code {
+		input.aria_described_by(["sign-in-hint"])
+	} else {
+		input
+	};
+	View()
+		.class("w-full min-w-0 gap-2")
+		.child(chrome::Label(label).id("sign-in-label"))
+		.child(
+			View()
+				.class(theme::FRAME)
+				.class(verily_ink::tone_class("!border", verily_ink::MUTED_INK))
+				.child(input),
+		)
+		.children(
+			(current == Step::Code)
+				.then(|| chrome::Muted(l10n.sign_in_code_hint()).id("sign-in-hint")),
+		)
+}
+
+fn submit_button(
+	label: &str,
+	disabled: bool,
+	submit: impl Fn() + Send + Sync + 'static,
+) -> Element {
+	if !disabled {
+		return chrome::Primary::builder()
+			.label(label.to_owned())
+			.on_press(submit)
+			.build()
+			.class("rounded-full!");
+	}
+	// Override app.css's button:disabled fade so the muted ink stays opaque.
+	Pressable(label)
+		.enabled(false)
+		.class("w-full min-h-14 items-center justify-center rounded-full px-5 py-3 opacity-100!")
+		.class(theme::BUTTON)
+		.class(theme::paper())
+		.child(
+			Text(label)
+				.class("text-base font-medium text-center max-w-full")
+				.class(theme::muted()),
+		)
+}
+
+fn code_action(label: &str, working: bool, on_press: impl Fn() + Send + Sync + 'static) -> Element {
+	let text = if working {
+		Text(label).class(theme::muted())
+	} else {
+		Text("")
+			.spans([TextSpan::new(label).underline()])
+			.class(theme::ink())
+	};
+	Pressable(label)
+		.enabled(!working)
+		.class("min-h-11 min-w-11 max-w-full items-center justify-center")
+		.class(if working {
+			"opacity-100!"
+		} else {
+			theme::PRESS
+		})
+		.child(text.class(theme::LABEL).class("text-center"))
+		.on_press(on_press)
+}
+
+// Only a local partner request can replace the ordinary provider destination.
+fn provider_return(route: Option<Route>) -> String {
+	use leptoskit_router::Routable as _;
+	if matches!(route, Some(Route::Link)) {
+		return "/link".to_owned();
+	}
+	if let Some(Route::VerifyRequest(request)) = route
+		&& !request.request.is_empty()
+		&& request.request.len() <= 64
+		&& request
+			.request
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+	{
+		return Route::VerifyRequest(request).href().as_str().to_owned();
+	}
+	"/do".to_owned()
+}
+
+fn form(navigation: Option<&Navigation>) -> Element {
 	let l10n = use_l10n();
 	let step = remember("sign_in.step", || Step::Email);
 	let email = remember("sign_in.email", String::new);
 	let code = remember("sign_in.code", String::new);
-	let notice = remember("sign_in.notice", String::new);
+	let notice = remember("sign_in.feedback", || None::<Notice>);
+	let resend_after = remember("sign_in.resend_after", || 0_u64);
 	let send = mutation("sign_in.send", send_code());
 	let verify = mutation("sign_in.verify", verify_code());
 	let finish = mutation("sign_in.finish", complete_sign_in());
-	let working = send.is_pending() || verify.is_pending() || finish.is_pending();
-
-	let feedback = (!notice.get().is_empty())
-		.then(|| View().role(Role::Alert).child(chrome::Body(notice.get())));
-	let form = match step.get() {
-		Step::Email => View()
-			.class(theme::STACK)
-			.child(chrome::Heading(l10n.sign_in_email_title(), None))
-			.child(
-				chrome::Field::builder()
-					.label(l10n.sign_in_email_label())
-					.value(email.get())
-					.placeholder(l10n.sign_in_email_hint())
-					.seed(303)
-					.on_change(move |next: &str| {
-						if !working {
-							email.set(next.trim().to_owned());
-						}
-					})
-					.build(),
-			)
-			.children(Fragment::new().with(feedback))
-			.child(
-				chrome::Primary::builder()
-					.label(l10n.sign_in_send_code())
-					.disabled(working || email.get().is_empty())
-					.seed(305)
-					.on_press(move || {
-						let address = email.get();
-						if address.is_empty() {
-							return;
-						}
-						notice.set(String::new());
-						send.mutate_with(
-							address,
-							MutateCallbacks::new()
-								.on_success(move |_| {
-									code.set(String::new());
-									step.set(Step::Code);
-								})
-								.on_error(move |args| notice.set(problem(&l10n, &args.error))),
-						);
-					})
-					.build(),
-			),
-		Step::Code => View()
-			.class(theme::STACK)
-			.child(chrome::Heading(l10n.sign_in_title(), None))
-			.child(chrome::Body(l10n.sign_in_code_sent(&email.get())))
-			.child(
-				chrome::Field::builder()
-					.label(l10n.sign_in_code_label())
-					.value(code.get())
-					.seed(307)
-					.on_change(move |next: &str| code.set(next.trim().to_owned()))
-					.build(),
-			)
-			.children(Fragment::new().with(feedback))
-			.child(
-				chrome::Primary::builder()
-					.label(l10n.sign_in_verify())
-					.disabled(working || code.get().is_empty())
-					.seed(309)
-					.on_press(move || {
-						let typed = code.get();
-						if typed.is_empty() {
-							return;
-						}
-						notice.set(String::new());
-						verify.mutate_with(
-							EmailCode {
-								email: email.get(),
-								code: typed,
-							},
-							MutateCallbacks::new()
-								.on_success(move |args| {
-									if let SignInStep::SecondFactor(_) = args.data {
-										code.set(String::new());
-										step.set(Step::SecondFactor);
-									}
-								})
-								.on_error(move |args| notice.set(problem(&l10n, &args.error))),
-						);
-					})
-					.build(),
-			)
-			.child(
-				chrome::Quiet::builder()
-					.label(l10n.sign_in_other_email())
-					.disabled(working)
-					.seed(311)
-					.on_press(move || {
-						notice.set(String::new());
-						step.set(Step::Email);
-					})
-					.build(),
-			),
-		Step::SecondFactor => View()
-			.class(theme::STACK)
-			.child(chrome::Heading(l10n.sign_in_second_factor_label(), None))
-			.child(chrome::Body(l10n.sign_in_second_factor_prompt()))
-			.child(
-				chrome::Field::builder()
-					.label(l10n.sign_in_second_factor_label())
-					.value(code.get())
-					.seed(313)
-					.on_change(move |next: &str| code.set(next.trim().to_owned()))
-					.build(),
-			)
-			.children(Fragment::new().with(feedback))
-			.child(
-				chrome::Primary::builder()
-					.label(l10n.sign_in_verify())
-					.disabled(working || code.get().is_empty())
-					.seed(315)
-					.on_press(move || {
-						let typed = code.get();
-						if typed.is_empty() {
-							return;
-						}
-						notice.set(String::new());
-						finish.mutate_with(
-							typed,
-							MutateCallbacks::<String, PublicSession, ErrorResponse>::new()
-								.on_error(move |args| {
-									if args.error.error == "sign_in_expired" {
-										step.set(Step::Email);
-									}
-									notice.set(problem(&l10n, &args.error));
-								}),
-						);
-					})
-					.build(),
-			),
-	};
-
-	let providers = leptoskit::auth::client::use_providers();
 	let start_oauth = mutation(
 		"sign_in.oauth",
 		leptoskit::auth::client::sign_in_with_provider(),
 	);
-	let google = providers
+	let busy = move || {
+		send.is_pending() || verify.is_pending() || finish.is_pending() || start_oauth.is_pending()
+	};
+	let working = busy();
+	let current = step.get();
+	let (title, label, value, action) = match current {
+		Step::Email => (
+			l10n.sign_in_email_title(),
+			l10n.sign_in_email_label(),
+			email,
+			l10n.sign_in_send_code(),
+		),
+		Step::Code => (
+			l10n.sign_in_title(),
+			l10n.sign_in_code_label(),
+			code,
+			l10n.sign_in_verify(),
+		),
+		Step::SecondFactor => (
+			l10n.sign_in_second_factor_label(),
+			l10n.sign_in_second_factor_label(),
+			code,
+			l10n.sign_in_verify(),
+		),
+	};
+
+	// Share the server's retry window across both send buttons. Expiry never
+	// sends an email on its own, even after changing the address.
+	let wait = move |milliseconds: u64| {
+		let seconds = i64::try_from(milliseconds.div_ceil(1000)).expect("seconds fit in i64");
+		notice.set(Some(Notice::Error(l10n.sign_in_resend_wait(seconds))));
+	};
+	let request_code = move || {
+		if busy()
+			|| step.get() != current
+			|| current == Step::SecondFactor
+			|| email.get().is_empty()
+		{
+			return;
+		}
+		let remaining = resend_after.get().saturating_sub(now_ms());
+		if remaining > 0 {
+			wait(remaining);
+			return;
+		}
+		notice.set(None);
+		send.mutate_with(
+			email.get(),
+			MutateCallbacks::<String, (), ErrorResponse>::new()
+				.on_success(move |_| {
+					code.set(String::new());
+					notice.set((current == Step::Code).then_some(Notice::Resent));
+					step.set(Step::Code);
+				})
+				.on_error(move |args| {
+					if args.error.error == "rate_limited" {
+						let delay = args
+							.error
+							.retry_after
+							.unwrap_or(60)
+							.max(1)
+							.saturating_mul(1000);
+						resend_after.set(now_ms().saturating_add(delay));
+						wait(delay);
+						return;
+					}
+					let message = if current == Step::Code {
+						l10n.sign_in_resend_failed().to_owned()
+					} else {
+						problem(&l10n, &args.error)
+					};
+					notice.set(Some(Notice::Error(message)));
+				}),
+		);
+	};
+	let submit = move || {
+		let typed = value.get();
+		if busy() || step.get() != current || typed.is_empty() {
+			return;
+		}
+		notice.set(None);
+		match current {
+			Step::Email => request_code(),
+			Step::Code => verify.mutate_with(
+				EmailCode {
+					email: email.get(),
+					code: typed,
+				},
+				MutateCallbacks::new()
+					.on_success(move |args| {
+						if let SignInStep::SecondFactor(_) = args.data {
+							code.set(String::new());
+							step.set(Step::SecondFactor);
+						}
+					})
+					.on_error(move |args| {
+						notice.set(Some(Notice::Error(problem(&l10n, &args.error))))
+					}),
+			),
+			Step::SecondFactor => finish.mutate_with(
+				typed,
+				MutateCallbacks::<String, PublicSession, ErrorResponse>::new().on_error(
+					move |args| {
+						if args.error.error == "sign_in_expired" {
+							code.set(String::new());
+							step.set(Step::Email);
+						}
+						notice.set(Some(Notice::Error(problem(&l10n, &args.error))));
+					},
+				),
+			),
+		}
+	};
+
+	let input = TextInput()
+		.value(value.get())
+		.enabled(!working)
+		.on_submit(submit)
+		.on_change(move |next| {
+			if !busy() && step.get() == current {
+				notice.set(None);
+				value.set(next.trim().to_owned());
+			}
+		});
+	let prompt = match current {
+		Step::Email => chrome::Body(l10n.sign_in_email_prompt()),
+		Step::Code => chrome::Body(l10n.sign_in_code_sent(&email.get())),
+		Step::SecondFactor => chrome::Body(l10n.sign_in_second_factor_prompt()),
+	};
+	let feedback = notice.get().map(|notice| match notice {
+		Notice::Resent => View()
+			.role(Role::Status)
+			.child(chrome::Body(l10n.sign_in_code_resent())),
+		Notice::Error(message) => View().role(Role::Alert).child(chrome::Body(message)),
+	});
+	let change_email = move || {
+		notice.set(None);
+		code.set(String::new());
+		step.set(Step::Email);
+	};
+	let code_actions = (current == Step::Code).then(|| {
+		View()
+			.class("flex-row flex-wrap items-center justify-center gap-x-6 gap-y-2")
+			.child(code_action(
+				l10n.sign_in_resend_code(),
+				working,
+				request_code,
+			))
+			.child(code_action(
+				l10n.sign_in_other_email(),
+				working,
+				change_email,
+			))
+	});
+	let form = View()
+		.class(theme::STACK)
+		.child(chrome::Heading(title, None))
+		.child(prompt)
+		.child(field(current, label, input))
+		.children(feedback)
+		.child(submit_button(
+			action,
+			working || value.get().is_empty(),
+			submit,
+		))
+		.children(code_actions);
+
+	// Only the two entries from welcome offer an exit. Never pop history,
+	// which may contain a private page or a pending authorization.
+	let back = navigation
+		.filter(|nav| match nav.current() {
+			Route::Do => true,
+			Route::SignIn(page) => page.return_to.is_empty(),
+			_ => false,
+		})
+		.cloned()
+		.map(|nav| {
+			Pressable(l10n.sign_in_back_to_welcome())
+				.class("self-start flex-row items-center gap-2 min-h-11 min-w-11 max-w-full")
+				.class(if working { "" } else { theme::PRESS })
+				.enabled(!working)
+				.child(verily_ink::sketches::arrow_back(28.0, 41))
+				.child(chrome::Label(l10n.sign_in_back_to_welcome()).class("shrink"))
+				.on_press(move || {
+					if !busy() {
+						change_email();
+						email.set(String::new());
+						nav.replace(Route::Index);
+					}
+				})
+		});
+	let google = leptoskit::auth::client::use_providers()
 		.data()
 		.and_then(|list| list.into_iter().find(|p| p.id == "google"));
 	let google_button = google.map(|provider| {
+		let redirect_to = provider_return(navigation.map(Navigation::current));
 		chrome::Quiet::builder()
 			.label(provider.name)
-			.disabled(working || start_oauth.is_pending())
+			.disabled(working)
 			.seed(319)
 			.on_press(move || {
-				notice.set(String::new());
+				notice.set(None);
 				start_oauth.mutate_with(
 					leptoskit::auth::StartProvider {
 						provider: "google".to_owned(),
-						redirect_to: Some("/do".to_owned()),
+						redirect_to: Some(redirect_to.clone()),
 						prompt: None,
 					},
 					MutateCallbacks::new().on_error(move |args| {
-						notice.set(problem(&l10n, &args.error));
+						notice.set(Some(Notice::Error(problem(&l10n, &args.error))));
 					}),
 				);
 			})
@@ -267,7 +451,12 @@ pub fn SignIn() -> Element {
 					.class("w-full max-w-md self-center flex flex-col gap-6 md:pt-16")
 					.child(
 						View()
-							.class("self-center")
+							.class(if back.is_some() {
+								"flex-row flex-wrap items-center justify-between gap-2"
+							} else {
+								"self-center"
+							})
+							.children(back)
 							.child(verily_ink::lockup(48.0, Some(l10n.app_title()))),
 					)
 					.child(chrome::Card(
@@ -282,7 +471,277 @@ pub fn SignIn() -> Element {
 
 #[cfg(test)]
 mod tests {
+	use std::sync::Arc;
+	use std::sync::atomic::AtomicUsize;
+	use std::sync::atomic::Ordering;
+
+	use leptoskit::auth::client::providers;
+	use leptoskit::auth::client::session;
+	use leptoskit::native::Color;
+	use leptoskit::native::StyleContext;
+	use leptoskit::query::MutationScope;
+	use leptoskit::query::use_query_client;
+	use leptoskit::reactive::Owner;
+	use leptoskit_testing::Finder;
+	use leptoskit_testing::WidgetTester;
+
 	use super::*;
+
+	fn signed_out(
+		nav: Navigation,
+		step: Step,
+		sender: MutationScope<String, (), ErrorResponse>,
+	) -> WidgetTester {
+		crate::test_runtime::install();
+		let owner = Owner::new();
+		let shared = crate::Shared::new();
+		owner.with(|| {
+			shared.provide();
+			use_query_client().set_query_data(&session(), (), None);
+			use_query_client().set_query_data(&providers(), (), vec![]);
+			mutation("sign_in.send", sender);
+			remember("sign_in.step", || step);
+			if step != Step::Email {
+				remember("sign_in.email", || "reader@example.test".to_owned());
+			}
+		});
+		WidgetTester::new(
+			move || owner.with_cleanup(|| crate::screen(&shared, &nav)),
+			320.0,
+			800.0,
+		)
+		.unwrap()
+	}
+
+	fn button(name: &str) -> Finder {
+		Finder::aria_role(Role::Button, name)
+	}
+
+	fn contrast(a: Color, b: Color) -> f64 {
+		fn luminance(color: Color) -> f64 {
+			assert_eq!(color.alpha(), 255);
+			let [r, g, b] = [color.red(), color.green(), color.blue()].map(|byte| {
+				let channel = f64::from(byte) / 255.0;
+				if channel <= 0.04045 {
+					channel / 12.92
+				} else {
+					((channel + 0.055) / 1.055).powf(2.4)
+				}
+			});
+			0.2126 * r + 0.7152 * g + 0.0722 * b
+		}
+		let [a, b] = [a, b].map(luminance);
+		(a.max(b) + 0.05) / (a.min(b) + 0.05)
+	}
+
+	#[test]
+	fn disabled_submit_and_field_outline_keep_their_contrast_in_both_themes() {
+		let submit = submit_button("Sign in", true, || {});
+		assert!(submit.classes().css().contains("opacity:1!important"));
+		let email = Owner::new().with(|| {
+			L10n::new(&[]).provide();
+			field(Step::Email, "Email", TextInput())
+		});
+		for dark in [false, true] {
+			let context = StyleContext {
+				dark,
+				..Default::default()
+			};
+			let pill = submit.resolved(&context);
+			assert_eq!(pill.props.enabled, Some(false));
+			assert_eq!(pill.props.opacity, Some(1.0));
+			let text = pill.children[0].props.color.unwrap();
+			assert!(contrast(text, pill.props.background.unwrap()) >= 4.5);
+
+			let card = View().class(theme::RAISED).resolved(&context);
+			let frame = &email.resolved(&context).children[1].props;
+			let border = frame.border_color.unwrap();
+			assert!(contrast(border, frame.background.unwrap()) >= 3.0);
+			assert!(contrast(border, card.props.background.unwrap()) >= 3.0);
+		}
+	}
+
+	#[test]
+	fn recovery_actions_stay_separate_and_unfilled_when_sign_in_is_ready() {
+		let mut ui = signed_out(Navigation::new(Route::Do), Step::Code, send_code());
+		ui.enter_text(&Finder::aria_role(Role::TextBox, "Code"), "K7QM-R2XD")
+			.unwrap();
+		let primary = ui.find(&button("Sign in")).unwrap();
+		assert_eq!(primary.props.enabled, Some(true));
+		assert!(primary.props.background.is_some());
+		let [resend, change] = ["Resend code", "Use a different email"].map(|label| {
+			let action = ui.find(&button(label)).unwrap();
+			assert_eq!(action.props.background, None);
+			assert!(action.frame.height >= 44.0 && action.frame.width >= 44.0);
+			assert!(action.frame.y >= primary.frame.y + primary.frame.height);
+			let text = ui.find(&Finder::text(label)).unwrap();
+			assert_eq!(text.props.spans.as_ref().unwrap()[0].underline, Some(true));
+			action.frame
+		});
+		assert!(change.x > resend.x + resend.width || change.y > resend.y + resend.height);
+	}
+
+	#[test]
+	fn back_to_welcome_clears_the_form_instead_of_popping_private_history() {
+		let nav = Navigation::new(Route::Settings);
+		nav.navigate(crate::SignIn::default());
+		let mut ui = signed_out(nav.clone(), Step::Code, send_code());
+		ui.enter_text(&Finder::aria_role(Role::TextBox, "Code"), "K7QM-R2XD")
+			.unwrap();
+		ui.tap(&button("Back to welcome")).unwrap();
+		assert_eq!(nav.current(), Route::Index);
+		ui.tap(&button("Get started")).unwrap();
+		assert_eq!(nav.current(), Route::Do);
+		let email = ui.find(&Finder::aria_role(Role::TextBox, "Email")).unwrap();
+		assert_eq!(email.props.value.as_deref(), Some(""));
+		assert_eq!(email.props.keyboard, Some(Keyboard::Email));
+		assert_eq!(
+			ui.find(&button("Email me a code")).unwrap().props.enabled,
+			Some(false)
+		);
+		assert!(ui.find(&button("Resend code")).is_err());
+		ui.tap(&button("Back to welcome")).unwrap();
+		assert_eq!(nav.current(), Route::Index);
+	}
+
+	#[test]
+	fn private_and_partner_gates_do_not_offer_a_detour() {
+		for (path, redirect) in [
+			("/settings", "/do"),
+			("/link", "/link"),
+			("/r/req_99?return_to=//elsewhere.test", "/r/req_99"),
+			("/sign-in?return_to=//elsewhere.test", "/do"),
+		] {
+			let route = crate::initial_route(path);
+			let ui = signed_out(Navigation::new(route.clone()), Step::Email, send_code());
+			assert!(ui.find(&button("Back to welcome")).is_err());
+			assert!(ui.find(&button("Email me a code")).is_ok());
+			assert_eq!(provider_return(Some(route)), redirect);
+		}
+		let invalid = Route::VerifyRequest(crate::VerifyRequest {
+			request: "../outside".into(),
+		});
+		assert_eq!(provider_return(Some(invalid)), "/do");
+	}
+
+	#[test]
+	fn only_an_explicit_successful_resend_clears_the_typed_code() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let count = calls.clone();
+		let sender = MutationScope::new(move |address: String| {
+			assert_eq!(address, "reader@example.test");
+			let result = match count.fetch_add(1, Ordering::SeqCst) {
+				1 => Err(error("network")),
+				_ => Ok(()),
+			};
+			std::future::ready(result)
+		});
+		let mut ui = signed_out(Navigation::new(Route::Do), Step::Email, sender);
+		let prompt = Finder::text("We'll email you a code to sign in or create an account.");
+		assert!(ui.find(&prompt).is_ok());
+		ui.enter_text(
+			&Finder::aria_role(Role::TextBox, "Email"),
+			"reader@example.test",
+		)
+		.unwrap();
+		ui.tap(&button("Email me a code")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert!(ui.find(&prompt).is_err());
+		assert!(
+			ui.find(&Finder::text("We sent another code. Check your email."))
+				.is_err()
+		);
+		let code = Finder::aria_role(Role::TextBox, "Code");
+		let resend = button("Resend code");
+		let field = ui.find(&code).unwrap();
+		assert_eq!(field.props.keyboard, Some(Keyboard::Text));
+		assert_eq!(field.props.autocomplete.as_deref(), Some("one-time-code"));
+		assert_eq!(field.props.aria().described_by, ["sign-in-hint"]);
+		assert_eq!(
+			ui.find(&button("Sign in")).unwrap().props.enabled,
+			Some(false)
+		);
+		ui.enter_text(&code, "K7QM-R2XD").unwrap();
+		assert!(
+			ui.find(&Finder::text("8 letters and numbers, like K7QM-R2XD"))
+				.is_ok()
+		);
+		assert_eq!(
+			ui.find(&button("Sign in")).unwrap().props.enabled,
+			Some(true)
+		);
+		assert!(ui.find(&resend).unwrap().frame.height >= 44.0);
+		crate::test_runtime::settle();
+		assert_eq!(calls.load(Ordering::SeqCst), 1);
+		ui.tap(&resend).unwrap();
+		for action in [
+			"Resend code",
+			"Use a different email",
+			"Sign in",
+			"Back to welcome",
+		] {
+			assert_eq!(ui.find(&button(action)).unwrap().props.enabled, Some(false));
+		}
+		crate::test_runtime::settle();
+		ui.pump();
+		assert!(
+			ui.find(&Finder::text("We couldn't send another code. Try again."))
+				.is_ok()
+		);
+		assert_eq!(
+			ui.find(&code).unwrap().props.value.as_deref(),
+			Some("K7QM-R2XD")
+		);
+		ui.tap(&resend).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert_eq!(calls.load(Ordering::SeqCst), 3);
+		assert_eq!(ui.find(&code).unwrap().props.value.as_deref(), Some(""));
+		assert!(
+			ui.find(&Finder::text("We sent another code. Check your email."))
+				.is_ok()
+		);
+	}
+
+	#[test]
+	fn server_retry_window_covers_resend_and_the_original_send_button() {
+		let calls = Arc::new(AtomicUsize::new(0));
+		let count = calls.clone();
+		let sender = MutationScope::new(move |_| {
+			count.fetch_add(1, Ordering::SeqCst);
+			let mut limited = error("rate_limited");
+			limited.retry_after = Some(90);
+			std::future::ready(Err(limited))
+		});
+		let mut ui = signed_out(Navigation::new(Route::Do), Step::Code, sender);
+		let code = Finder::aria_role(Role::TextBox, "Code");
+		ui.enter_text(&code, "K7QM-R2XD").unwrap();
+		ui.tap(&button("Resend code")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert!(ui.find(&Finder::text("Try again in 90 seconds.")).is_ok());
+		ui.tap(&button("Resend code")).unwrap();
+		assert_eq!(
+			ui.find(&code).unwrap().props.value.as_deref(),
+			Some("K7QM-R2XD")
+		);
+		ui.tap(&button("Use a different email")).unwrap();
+		ui.tap(&button("Email me a code")).unwrap();
+		crate::test_runtime::settle();
+		assert_eq!(calls.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn authenticator_entry_does_not_offer_an_email_code() {
+		let ui = signed_out(Navigation::new(Route::Do), Step::SecondFactor, send_code());
+		assert!(
+			ui.find(&Finder::aria_role(Role::TextBox, "Authenticator code"))
+				.is_ok()
+		);
+		assert!(ui.find(&button("Resend code")).is_err());
+		assert!(ui.find(&button("Use a different email")).is_err());
+	}
 
 	fn error(code: &str) -> ErrorResponse {
 		serde_json::from_value(serde_json::json!({ "error": code, "message": "" }))

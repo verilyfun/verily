@@ -17,6 +17,7 @@ use verily_api::PhoneMotion;
 use verily_api::ProofKind;
 use verily_app::ops::GetAction;
 use verily_app::ops::GetDraft;
+use verily_app::ops::ListActionMap;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyActions;
 use verily_app::ops::PublishAction;
@@ -36,6 +37,14 @@ fn near(latitude: f64, longitude: f64) -> ListAvailableActions {
 		filter: ActionFilter::Nearby,
 		latitude: Some(latitude),
 		longitude: Some(longitude),
+	}
+}
+
+fn map_of(list: ListAvailableActions) -> ListActionMap {
+	ListActionMap {
+		filter: list.filter,
+		latitude: list.latitude,
+		longitude: list.longitude,
 	}
 }
 
@@ -121,6 +130,7 @@ async fn nobody_signed_out_reads_or_writes_the_catalogue() {
 	world.seed().await;
 	let nobody = world.anonymous();
 	assert_unauthorized(world.call(&nobody, list(ActionFilter::All)).await);
+	assert_unauthorized(world.call(&nobody, map_of(list(ActionFilter::All))).await);
 	assert_unauthorized(
 		world
 			.call(
@@ -228,6 +238,99 @@ async fn no_card_or_detail_carries_a_point() {
 	for forbidden in ["latitude", "longitude", "51.50", "-0.12"] {
 		assert!(!json.contains(forbidden), "{forbidden} in {json}");
 	}
+}
+
+#[tokio::test]
+async fn map_only_projects_visible_filtered_actions_onto_fixed_cells() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let mut private = draft("Unpublished place");
+	private.latitude = Some(51.5001);
+	private.longitude = Some(-0.1201);
+	world
+		.call(&ada.identity, SaveAction { draft: private })
+		.await
+		.unwrap();
+	let cards = world
+		.call(&ada.identity, list(ActionFilter::All))
+		.await
+		.unwrap();
+	let pins = world
+		.call(&ada.identity, map_of(list(ActionFilter::All)))
+		.await
+		.unwrap();
+	assert_eq!(pins.len(), 4);
+	assert!(
+		pins.iter()
+			.map(|p| &p.action_id)
+			.eq(cards.iter().map(|c| &c.id))
+	);
+	let places = world
+		.call(&ada.identity, map_of(list(ActionFilter::Place)))
+		.await
+		.unwrap();
+	assert_eq!(places.len(), 1);
+	let river = cards
+		.iter()
+		.find(|card| card.title.contains("Westminster"))
+		.unwrap();
+	assert_eq!(
+		serde_json::to_value(&places[0]).unwrap(),
+		serde_json::json!({
+			"action_id": river.id,
+			"cell": {"north": 10300, "east": -24},
+			"distance_meters": null,
+		})
+	);
+	assert!(pins.contains(&places[0]));
+	assert_invalid(
+		world
+			.call(&ada.identity, map_of(list(ActionFilter::Nearby)))
+			.await,
+		"locationNeeded",
+	);
+}
+
+#[tokio::test]
+async fn nearby_order_and_distances_depend_only_on_cell_centres() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let pins = world
+		.call(&ada.identity, map_of(near(51.5024, -0.1224)))
+		.await
+		.unwrap();
+	// Opposite corners of the same cell, well apart in precise coordinates.
+	let again = world
+		.call(&ada.identity, map_of(near(51.4976, -0.1176)))
+		.await
+		.unwrap();
+	assert_eq!(pins, again);
+	let cards = world.call(&ada.identity, near(51.5, -0.12)).await.unwrap();
+	assert!(
+		pins.iter()
+			.map(|p| &p.action_id)
+			.eq(cards.iter().map(|c| &c.id))
+	);
+	assert!(cards[0].title.contains("Westminster"));
+	assert_eq!(pins[0].distance_meters, Some(0));
+	assert_eq!(pins[1].distance_meters, Some(500));
+	assert!(
+		pins.iter()
+			.all(|p| p.distance_meters.is_some_and(|m| m % 500 == 0))
+	);
+
+	// The bridge itself lies just inside 25 km, its cell centre just
+	// outside. Neither endpoint can be used to probe the private boundary.
+	let edge = near(51.725, -0.12);
+	let edge_cards = world.call(&ada.identity, edge).await.unwrap();
+	let edge_pins = world
+		.call(&ada.identity, map_of(near(51.725, -0.12)))
+		.await
+		.unwrap();
+	assert!(!edge_cards.iter().any(|card| card.id == cards[0].id));
+	assert!(!edge_pins.iter().any(|pin| pin.action_id == cards[0].id));
 }
 
 #[tokio::test]
@@ -427,6 +530,14 @@ async fn an_unrewarded_draft_publishes_and_a_published_action_does_not_change() 
 		.unwrap();
 	assert_eq!(cards.len(), 1);
 	assert_eq!(cards[0].creator, "Verily member");
+	// A named place without a point belongs in the list only.
+	assert!(
+		world
+			.call(&bea.identity, map_of(list(ActionFilter::All)))
+			.await
+			.unwrap()
+			.is_empty()
+	);
 
 	let mut edit = draft("Changed after publishing");
 	edit.id = Some(saved.id.clone());

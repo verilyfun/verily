@@ -16,6 +16,7 @@ use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit_router::navigators::route_matches_root;
 use leptoskit_skribble::HighlightKind;
+use leptoskit_skribble::WiredDivider;
 use leptoskit_skribble::WiredHighlight;
 
 use crate::l10n::use_l10n;
@@ -26,7 +27,7 @@ use crate::theme;
 const SHELL: &str = "flex-1 min-h-0 w-full self-center lg:max-w-[960px] lg:flex-row-reverse";
 const NAV: &str =
 	"w-full max-w-3xl self-center px-2 pb-2 lg:w-44 lg:self-stretch lg:pt-10 lg:overflow-scroll";
-const TABS: &str = "flex-row pt-2 lg:flex-col lg:gap-1";
+const TABS: &str = "flex-row lg:pt-2 lg:flex-col lg:gap-1";
 const TAB: &str = "flex-1 min-w-11 min-h-14 items-center justify-center py-2 lg:flex-none";
 
 /// The same controls sit below a phone page or beside a wide notebook.
@@ -42,6 +43,14 @@ pub fn Layout(children: Children, navigation: &Navigation, route: &Route) -> Ele
 			View()
 				.role(Role::Navigation)
 				.class(format!("{} {}", NAV, theme::paper()))
+				.test_id("tab-navigation")
+				.child(
+					WiredDivider::builder()
+						.seed(60)
+						.theme(theme::PEN)
+						.class("lg:hidden")
+						.build(),
+				)
 				.child(
 					View()
 						.class("hidden lg:flex items-center pb-4")
