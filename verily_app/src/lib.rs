@@ -257,9 +257,17 @@ pub fn start() {
 pub extern "C" fn leptoskit_main() {
 	let navigation = Navigation::new(Route::Index);
 	navigation.bind_system_back();
-	connect();
+	let configure = std::sync::Once::new();
 	let shared = Shared::new();
-	leptoskit::guest::mount(move || screen(&shared, &navigation));
+	leptoskit::guest::mount(move || {
+		// With an origin, connect starts the RPC client on the executor
+		// installed by mount. Configure it once, before the first query.
+		configure.call_once(connect);
+		screen(&shared, &navigation)
+	});
+	// Mount queues the session query. Start it so the first plugin request
+	// can reach the host, which only polls us after a reply.
+	leptoskit::guest::poll();
 }
 
 /// Android system Back and similar host signals: 1 when the router popped a
@@ -273,11 +281,13 @@ pub extern "C" fn leptoskit_system_back() -> i32 {
 	}
 }
 
-/// Forwards platform-neutral events to the tree's handlers.
+/// Runs the handlers and starts any queries or mutations they queued.
 #[cfg(all(target_arch = "wasm32", feature = "native"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn leptoskit_event(node: i64, kind: i32, ptr: i32, len: i32) -> i32 {
-	leptoskit::guest::dispatch(node, kind, ptr, len)
+	let handled = leptoskit::guest::dispatch(node, kind, ptr, len);
+	leptoskit::guest::poll();
+	handled
 }
 
 /// Settles the values application state bound, after a turn.
@@ -335,6 +345,36 @@ mod session_tests {
 			"created_at": "2026-11-10T00:00:00Z"
 		}))
 		.expect("public session")
+	}
+
+	#[test]
+	fn a_failed_session_check_opens_the_welcome_page_but_keeps_actions_private() {
+		use leptoskit::native::Role;
+		use leptoskit::query::RetryPolicy;
+		use leptoskit_testing::{Finder, WidgetTester};
+
+		crate::test_runtime::install();
+		Owner::new().with(|| {
+			let shared = Shared::new();
+			// The test host has no auth transport. Surface its error without
+			// waiting for the client's retry timers.
+			let query = shared.cache.lock().unwrap().query.clone();
+			query.set_defaults(query.defaults().with_retry(RetryPolicy::Never));
+			let navigation = Navigation::new(Route::Index);
+			let mut tester =
+				WidgetTester::new(move || screen(&shared, &navigation), 390.0, 844.0).unwrap();
+			assert!(tester.tree().contains("Checking who you are…"));
+
+			crate::test_runtime::settle();
+			tester.pump();
+			assert!(query.get_query_state(&session(), &()).unwrap().is_error());
+			tester
+				.tap(&Finder::aria_role(Role::Button, "Get started"))
+				.unwrap();
+			tester
+				.find(&Finder::aria_role(Role::TextBox, "Email"))
+				.unwrap();
+		});
 	}
 
 	#[test]
