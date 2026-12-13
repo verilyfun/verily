@@ -443,7 +443,7 @@ mod tests {
 			let remaining = ui.find(&Finder::text("20 rewards left")).unwrap().frame;
 			let note = ui
 				.find(&Finder::text(
-					"No reward is held until approval. Payout requires a linked wallet.",
+					"Spots go to approved proofs. See Me for wallet setup.",
 				))
 				.unwrap()
 				.frame;
@@ -550,7 +550,10 @@ mod tests {
 			assert!(start.height >= 44.0 && start.width >= 44.0);
 			let exhausted = payouts_remaining == Some(0);
 			let tree = ui.tree();
-			assert_eq!(tree.contains("linked wallet"), !exhausted);
+			assert_eq!(
+				tree.contains("Spots go to approved proofs. See Me for wallet setup."),
+				!exhausted
+			);
 			assert_eq!(tree.contains("in escrow"), !exhausted);
 			assert!(tree.contains("2 USDC"));
 		}
@@ -570,7 +573,10 @@ mod tests {
 				..action()
 			});
 			let tree = ui.tree();
-			assert!(!tree.contains("in escrow") && !tree.contains("linked wallet"));
+			assert!(
+				!tree.contains("in escrow")
+					&& !tree.contains("Spots go to approved proofs. See Me for wallet setup.")
+			);
 			assert!(!tree.contains("rewards left"));
 			assert_eq!(tree.contains("needs funding"), rewarded);
 			assert!(tree.contains("Capture live in Verily."));

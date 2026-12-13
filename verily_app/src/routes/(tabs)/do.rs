@@ -17,6 +17,7 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::rpc::client::use_rpc_query;
+use leptoskit::yoga::Dimension;
 use leptoskit_skribble::Shape;
 use leptoskit_skribble::Sketch;
 use verily_ink::sketches;
@@ -70,6 +71,8 @@ pub fn Page(navigation: &Navigation) -> Element {
 		.build()
 }
 
+/// Two views, two equal tabs: one row that never wraps, and the selected tab
+/// is paper lifted off the soft track with the pen drawn around it.
 #[component]
 fn ViewSwitch(map: RwSignal<bool>) -> Element {
 	let l = use_l10n();
@@ -77,34 +80,51 @@ fn ViewSwitch(map: RwSignal<bool>) -> Element {
 	View()
 		.role(AriaRole::Group)
 		.aria_label(l.do_view_label())
-		.class("flex-row flex-wrap max-w-[50%] rounded-2xl")
+		// Two 48 point halves: the widest label and its padding are 44, so
+		// the row holds at the phone width without a second line.
+		.class("flex-row w-24 shrink-0 rounded-2xl")
 		.class(theme::SOFT)
 		.children(choices.map(|(value, label)| {
 			let selected = map.get() == value;
-			let (fill, text) = if selected {
-				(
-					tone_class("bg", verily_ink::INK_TONE),
-					tone_class("text", verily_ink::PAPER),
-				)
-			} else {
-				(String::new(), theme::ink())
-			};
 			Pressable(label)
 				.aria_pressed(selected)
 				.class(
-					"relative min-w-12 min-h-11 max-w-full items-center justify-center px-2 py-3 rounded-2xl",
+					"relative flex-1 min-h-11 max-w-full items-center justify-center px-2 py-2 rounded-2xl",
 				)
 				.class(theme::PRESS)
-				.class(fill)
+				.class(if selected {
+					theme::paper()
+				} else {
+					String::new()
+				})
 				.on_press(move || map.set(value))
-				.child(Text(label).class(theme::LABEL).class(text))
-				.children(selected.then(|| {
-					View()
-						.aria_hidden(true)
-						.class("absolute bottom-2 w-4 h-[2px] rounded-full")
-						.class(theme::paper())
-				}))
+				.children(selected.then(tab_outline))
+				.child(Text(label).class(format!("{} {}", theme::LABEL, theme::ink())))
 		}))
+}
+
+/// The selected view's tab. The fill says which half; the ink around it says
+/// so again in a shape, so the choice is never colour alone.
+fn tab_outline() -> Element {
+	Sketch::builder()
+		.width(48.0)
+		.height(44.0)
+		.shapes(vec![Shape::RoundedRectangle {
+			x: 2.5,
+			y: 2.5,
+			width: 43.0,
+			height: 39.0,
+			radii: [13.5; 4],
+		}])
+		.seed(124)
+		.theme(theme::PEN)
+		.class("absolute left-0 top-0")
+		.build()
+		.with_style(|style| {
+			style.width = Dimension::Percent(1.0);
+			style.height = Dimension::Percent(1.0);
+		})
+		.test_id("do-view-tab")
 }
 
 /// Do not issue a Nearby query before consent, or put a precise fix in the

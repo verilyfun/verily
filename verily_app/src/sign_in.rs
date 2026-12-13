@@ -159,18 +159,14 @@ fn submit_button(
 		return chrome::Primary::builder()
 			.label(label.to_owned())
 			.on_press(submit)
-			.build()
-			.class("rounded-full!");
+			.build();
 	}
-	// Keep the label and keyline opaque despite app.css's button:disabled fade.
+	// Keep the soft fill and label opaque despite app.css's button:disabled fade.
 	Pressable(label)
 		.enabled(false)
-		.class(
-			"w-full min-h-14 items-center justify-center rounded-full border px-5 py-3 opacity-100!",
-		)
+		.class("w-full min-h-14 items-center justify-center rounded-2xl px-5 py-3 opacity-100!")
 		.class(theme::BUTTON)
 		.class(theme::SOFT)
-		.class(verily_ink::tone_class("border", verily_ink::MUTED_INK))
 		.child(
 			Text(label)
 				.class("text-base font-medium text-center max-w-full")
@@ -477,6 +473,7 @@ mod tests {
 	use leptoskit::auth::client::session;
 	use leptoskit::native::Color;
 	use leptoskit::native::StyleContext;
+	use leptoskit::prelude::Dimension;
 	use leptoskit::query::MutationScope;
 	use leptoskit::query::use_query_client;
 	use leptoskit::reactive::Owner;
@@ -556,6 +553,38 @@ mod tests {
 			let border = frame.border_color.unwrap();
 			assert!(contrast(border, frame.background.unwrap()) >= 3.0);
 			assert!(contrast(border, card.props.background.unwrap()) >= 3.0);
+		}
+	}
+
+	#[test]
+	fn submit_buttons_match_start_and_stay_borderless_with_readable_copy() {
+		let enabled = submit_button("Sign in", false, || {});
+		let disabled = submit_button("Sign in", true, || {});
+		assert!(disabled.classes().css().contains("opacity:1!important"));
+		for dark in [false, true] {
+			let context = StyleContext {
+				dark,
+				..Default::default()
+			};
+			let start = chrome::Primary::builder()
+				.label("Start")
+				.on_press(|| {})
+				.build()
+				.resolved(&context);
+			let enabled = enabled.resolved(&context);
+			let disabled = disabled.resolved(&context);
+			for button in [&start, &enabled, &disabled] {
+				assert_eq!(button.props.corner_radius, Some(16.0));
+				assert!(button.props.border_width.is_none());
+				assert!(button.props.border_color.is_none());
+				assert_eq!(button.style.min_height, Dimension::Points(56.0));
+				let text = button.children[0].props.color.unwrap();
+				assert!(contrast(text, button.props.background.unwrap()) >= 4.5);
+			}
+			assert_eq!(disabled.props.enabled, Some(false));
+			assert_eq!(disabled.props.opacity, Some(1.0));
+			let soft = View().class(theme::SOFT).resolved(&context);
+			assert_eq!(disabled.props.background, soft.props.background);
 		}
 	}
 

@@ -169,7 +169,7 @@ pub trait Messages: Send + Sync {
 	fn action_finishing(&self) -> &'static str;
 	/// Explains when a funded reward can be paid without implying a wallet is required to start.
 	///
-	/// `No reward is held until approval. Payout requires a linked wallet.`
+	/// `Spots go to approved proofs. See Me for wallet setup.`
 	fn action_funded_proof_check(&self) -> &'static str;
 	/// Shown when the device could not produce the integrity proof the server requires.
 	///
@@ -5502,7 +5502,7 @@ impl Messages for En {
 		"Wrapping up…"
 	}
 	fn action_funded_proof_check(&self) -> &'static str {
-		"No reward is held until approval. Payout requires a linked wallet."
+		"Spots go to approved proofs. See Me for wallet setup."
 	}
 	fn action_integrity_unavailable(&self) -> &'static str {
 		"This phone couldn't vouch for the capture. Check your phone is up to date, then try again."
