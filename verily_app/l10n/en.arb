@@ -1689,6 +1689,10 @@
   "@doSubtitle": {
     "description": "Subtitle of the Do tab."
   },
+  "doViewLabel": "How to show actions",
+  "@doViewLabel": {
+    "description": "Accessible name of the list and map switch."
+  },
   "doViewList": "List",
   "@doViewList": {
     "description": "Do tab toggle: show actions as a list."
@@ -1696,6 +1700,10 @@
   "doViewMap": "Map",
   "@doViewMap": {
     "description": "Do tab toggle: show actions on a map."
+  },
+  "doFilterLabel": "Filter actions",
+  "@doFilterLabel": {
+    "description": "Accessible group label for the catalogue filters."
   },
   "doFilterAll": "All",
   "@doFilterAll": {
@@ -1780,7 +1788,11 @@
       }
     }
   },
-  "doDistanceMeters": "{meters} m away",
+  "doSameArea": "In your area",
+  "@doSameArea": {
+    "description": "The estimated distance rounds to zero on the public map grid."
+  },
+  "doDistanceMeters": "About {meters} m away",
   "@doDistanceMeters": {
     "description": "Distance to an action's place, under a kilometre.",
     "placeholders": {
@@ -1789,7 +1801,7 @@
       }
     }
   },
-  "doDistanceKilometers": "{km} km away",
+  "doDistanceKilometers": "About {km} km away",
   "@doDistanceKilometers": {
     "description": "Distance to an action's place in kilometres, already formatted.",
     "placeholders": {
@@ -1845,6 +1857,10 @@
   "doNearbyExplainBody": "We use your approximate location once to find actions near you. Verily rounds it and never stores it.",
   "@doNearbyExplainBody": {
     "description": "Explains why Nearby reads the location and what happens to it."
+  },
+  "doNearbyUnavailable": "Open Verily on your phone to find nearby actions, or choose another filter.",
+  "@doNearbyUnavailable": {
+    "description": "Nearby without a location plugin."
   },
   "doNearbyNotNow": "Not now",
   "@doNearbyNotNow": {
@@ -1914,7 +1930,53 @@
   "@doMapEmptyBody": {
     "description": "Body when none of the shown actions has a place."
   },
-  "doMapLabel": "Map of actions with a place",
+  "doMapFailed": "We couldn't load places and distances",
+  "@doMapFailed": {
+    "description": "Shown beside Retry if the approximate places could not be loaded."
+  },
+  "doMapHint": "Pins show approximate places.",
+  "@doMapHint": {
+    "description": "Visible instructions for the Do map."
+  },
+  "doMapWest": "W",
+  "@doMapWest": {
+    "description": "Abbreviation for west, the left edge of the north-up map."
+  },
+  "doMapEast": "E",
+  "@doMapEast": {
+    "description": "Abbreviation for east, the right edge of the north-up map."
+  },
+  "doMapScale": "↑ North · About {km} km across",
+  "@doMapScale": {
+    "description": "Direction and approximate width of the map at its centre.",
+    "placeholders": {
+      "km": {
+        "type": "int"
+      }
+    }
+  },
+  "doMapPin": "Show {title}",
+  "@doMapPin": {
+    "description": "Accessible label for a single action pin.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "doMapCluster": "Show {count} actions including {title}",
+  "@doMapCluster": {
+    "description": "Accessible label for overlapping pins, always two or more actions.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "doMapLabel": "Approximate action locations",
   "@doMapLabel": {
     "description": "Accessible label of the Do map."
   },
@@ -2160,9 +2222,13 @@
   "@actionYourProof": {
     "description": "Heading of the requirement checklist after starting."
   },
-  "actionProofIntro": "Every step is captured live on your phone when you do it. There's no upload button.",
+  "actionProofIntro": "Capture live in Verily.",
   "@actionProofIntro": {
     "description": "Explains live capture before starting."
+  },
+  "actionFundedProofCheck": "If your proof passes and rewards remain, you’ll need a linked wallet to get paid.",
+  "@actionFundedProofCheck": {
+    "description": "Explains when a funded reward can be paid without implying a wallet is required to start."
   },
   "actionProofTapHint": "Tap a step to do it.",
   "@actionProofTapHint": {
@@ -3331,13 +3397,17 @@
   },
   "signInEmailTitle": "Sign in with email",
   "@signInEmailTitle": {
-    "description": "Heading of the email sign-in form for someone who already has an account."
+    "description": "Heading of the email form for new and returning participants."
+  },
+  "signInEmailPrompt": "We'll email you a code to sign in or create an account.",
+  "@signInEmailPrompt": {
+    "description": "Explains that the same email code works for a first visit and a return visit."
   },
   "signInEmailSignUpTitle": "Sign up with email",
   "@signInEmailSignUpTitle": {
     "description": "Heading of the email form that starts a new account."
   },
-  "signInVerificationPrompt": "Enter the 8-digit code we emailed you.",
+  "signInVerificationPrompt": "Enter the 8-character code we emailed you.",
   "@signInVerificationPrompt": {
     "description": "Shown while verifying an email address during sign-up."
   },
@@ -3399,6 +3469,32 @@
   "@signInSendCode": {
     "description": "Button that emails a sign-in code."
   },
+  "signInBackToWelcome": "Back to welcome",
+  "@signInBackToWelcome": {
+    "description": "Leaves normal sign-in and returns to the public welcome page."
+  },
+  "signInResendCode": "Resend code",
+  "@signInResendCode": {
+    "description": "Requests a new sign-in code at the same address."
+  },
+  "signInCodeResent": "We sent another code. Check your email.",
+  "@signInCodeResent": {
+    "description": "Announced after a successful resend."
+  },
+  "signInResendFailed": "We couldn't send another code. Try again.",
+  "@signInResendFailed": {
+    "description": "Shown when the request for another code failed."
+  },
+  "signInResendWait": "{seconds, plural, =1{Try again in 1 second.} other{Try again in {seconds} seconds.}}",
+  "@signInResendWait": {
+    "description": "Time left before another sign-in email can be requested.",
+    "placeholders": {
+      "seconds": {
+        "type": "int",
+        "example": "30"
+      }
+    }
+  },
   "signInCodeSent": "Check {email}. Your code expires in a few minutes.",
   "@signInCodeSent": {
     "description": "Shown after a sign-in code was emailed.",
@@ -3412,6 +3508,10 @@
   "signInCodeLabel": "Code",
   "@signInCodeLabel": {
     "description": "Label of the field the emailed sign-in code is typed into."
+  },
+  "signInCodeHint": "8 letters and numbers, like K7QM-R2XD",
+  "@signInCodeHint": {
+    "description": "Format of an emailed sign-in code. Keep the example unchanged."
   },
   "signInVerify": "Sign in",
   "@signInVerify": {

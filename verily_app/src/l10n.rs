@@ -155,6 +155,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Wrapping up…`
 	fn action_finishing(&self) -> &'static str;
+	/// Explains when a funded reward can be paid without implying a wallet is required to start.
+	///
+	/// `If your proof passes and rewards remain, you’ll need a linked wallet to get paid.`
+	fn action_funded_proof_check(&self) -> &'static str;
 	/// Shown when the device could not produce the integrity proof the server requires.
 	///
 	/// `This phone couldn't vouch for the capture. Check your phone is up to date, then try again.`
@@ -245,7 +249,7 @@ pub trait Messages: Send + Sync {
 	fn action_proof_heading(&self) -> &'static str;
 	/// Explains live capture before starting.
 	///
-	/// `Every step is captured live on your phone when you do it. There's no upload button.`
+	/// `Capture live in Verily.`
 	fn action_proof_intro(&self) -> &'static str;
 	/// Fallback when a step's proof was rejected.
 	///
@@ -1813,11 +1817,11 @@ pub trait Messages: Send + Sync {
 	fn do_creator_by(&self, name: &str) -> String;
 	/// Distance to an action's place in kilometres, already formatted.
 	///
-	/// `{km} km away`
+	/// `About {km} km away`
 	fn do_distance_kilometers(&self, km: &str) -> String;
 	/// Distance to an action's place, under a kilometre.
 	///
-	/// `{meters} m away`
+	/// `About {meters} m away`
 	fn do_distance_meters(&self, meters: i64) -> String;
 	/// Body when there are no live actions.
 	///
@@ -1843,6 +1847,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Nothing matches that yet`
 	fn do_filter_empty_title(&self) -> &'static str;
+	/// Accessible group label for the catalogue filters.
+	///
+	/// `Filter actions`
+	fn do_filter_label(&self) -> &'static str;
 	/// Do filter: phone motion or reps counted on camera.
 	///
 	/// `Movement`
@@ -1867,6 +1875,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Finding actions…`
 	fn do_loading(&self) -> &'static str;
+	/// Accessible label for overlapping pins, always two or more actions.
+	///
+	/// `Show {count} actions including {title}`
+	fn do_map_cluster(&self, count: i64, title: &str) -> String;
+	/// Abbreviation for east, the right edge of the north-up map.
+	///
+	/// `E`
+	fn do_map_east(&self) -> &'static str;
 	/// Body when none of the shown actions has a place.
 	///
 	/// `None of these actions has a place on the map. Switch to the list to see them.`
@@ -1875,10 +1891,30 @@ pub trait Messages: Send + Sync {
 	///
 	/// `No places to show`
 	fn do_map_empty_title(&self) -> &'static str;
+	/// Shown beside Retry if the approximate places could not be loaded.
+	///
+	/// `We couldn't load places and distances`
+	fn do_map_failed(&self) -> &'static str;
+	/// Visible instructions for the Do map.
+	///
+	/// `Pins show approximate places.`
+	fn do_map_hint(&self) -> &'static str;
 	/// Accessible label of the Do map.
 	///
-	/// `Map of actions with a place`
+	/// `Approximate action locations`
 	fn do_map_label(&self) -> &'static str;
+	/// Accessible label for a single action pin.
+	///
+	/// `Show {title}`
+	fn do_map_pin(&self, title: &str) -> String;
+	/// Direction and approximate width of the map at its centre.
+	///
+	/// `↑ North · About {km} km across`
+	fn do_map_scale(&self, km: i64) -> String;
+	/// Abbreviation for west, the left edge of the north-up map.
+	///
+	/// `W`
+	fn do_map_west(&self) -> &'static str;
 	/// Body when location permission was permanently denied.
 	///
 	/// `Turn location on for Verily in your phone's settings to see nearby actions.`
@@ -1947,6 +1983,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn't find you`
 	fn do_nearby_timed_out_title(&self) -> &'static str;
+	/// Nearby without a location plugin.
+	///
+	/// `Open Verily on your phone to find nearby actions, or choose another filter.`
+	fn do_nearby_unavailable(&self) -> &'static str;
 	/// Reads the approximate location for Nearby.
 	///
 	/// `Use my location`
@@ -1995,6 +2035,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Video`
 	fn do_proof_video(&self) -> &'static str;
+	/// The estimated distance rounds to zero on the public map grid.
+	///
+	/// `In your area`
+	fn do_same_area(&self) -> &'static str;
 	/// Button that clears the Do filter.
 	///
 	/// `Show all actions`
@@ -2007,6 +2051,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Things to do`
 	fn do_title(&self) -> &'static str;
+	/// Accessible name of the list and map switch.
+	///
+	/// `How to show actions`
+	fn do_view_label(&self) -> &'static str;
 	/// Do tab toggle: show actions as a list.
 	///
 	/// `List`
@@ -4655,10 +4703,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Settings`
 	fn settings_title(&self) -> &'static str;
+	/// Leaves normal sign-in and returns to the public welcome page.
+	///
+	/// `Back to welcome`
+	fn sign_in_back_to_welcome(&self) -> &'static str;
 	/// Shown while the app reads whether someone is signed in.
 	///
 	/// `Checking who you are…`
 	fn sign_in_checking(&self) -> &'static str;
+	/// Format of an emailed sign-in code. Keep the example unchanged.
+	///
+	/// `8 letters and numbers, like K7QM-R2XD`
+	fn sign_in_code_hint(&self) -> &'static str;
 	/// Shown when the emailed or authenticator code is wrong.
 	///
 	/// `That code didn't work. Check it, or ask for a new one.`
@@ -4667,6 +4723,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Code`
 	fn sign_in_code_label(&self) -> &'static str;
+	/// Announced after a successful resend.
+	///
+	/// `We sent another code. Check your email.`
+	fn sign_in_code_resent(&self) -> &'static str;
 	/// Shown after a sign-in code was emailed.
 	///
 	/// `Check {email}. Your code expires in a few minutes.`
@@ -4683,11 +4743,15 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Email`
 	fn sign_in_email_label(&self) -> &'static str;
+	/// Explains that the same email code works for a first visit and a return visit.
+	///
+	/// `We'll email you a code to sign in or create an account.`
+	fn sign_in_email_prompt(&self) -> &'static str;
 	/// Heading of the email form that starts a new account.
 	///
 	/// `Sign up with email`
 	fn sign_in_email_sign_up_title(&self) -> &'static str;
-	/// Heading of the email sign-in form for someone who already has an account.
+	/// Heading of the email form for new and returning participants.
 	///
 	/// `Sign in with email`
 	fn sign_in_email_title(&self) -> &'static str;
@@ -4743,6 +4807,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Too many tries. Wait a minute and try again.`
 	fn sign_in_rate_limited(&self) -> &'static str;
+	/// Requests a new sign-in code at the same address.
+	///
+	/// `Resend code`
+	fn sign_in_resend_code(&self) -> &'static str;
+	/// Shown when the request for another code failed.
+	///
+	/// `We couldn't send another code. Try again.`
+	fn sign_in_resend_failed(&self) -> &'static str;
+	/// Time left before another sign-in email can be requested.
+	///
+	/// `{seconds, plural, =1{Try again in 1 second.} other{Try again in {seconds} seconds.}}`
+	fn sign_in_resend_wait(&self, seconds: i64) -> String;
 	/// Label of the field for the second sign-in step.
 	///
 	/// `Authenticator code`
@@ -4793,7 +4869,7 @@ pub trait Messages: Send + Sync {
 	fn sign_in_unavailable(&self) -> &'static str;
 	/// Shown while verifying an email address during sign-up.
 	///
-	/// `Enter the 8-digit code we emailed you.`
+	/// `Enter the 8-character code we emailed you.`
 	fn sign_in_verification_prompt(&self) -> &'static str;
 	/// Button that signs in with the emailed code.
 	///
@@ -5394,6 +5470,9 @@ impl Messages for En {
 	fn action_finishing(&self) -> &'static str {
 		"Wrapping up…"
 	}
+	fn action_funded_proof_check(&self) -> &'static str {
+		"If your proof passes and rewards remain, you’ll need a linked wallet to get paid."
+	}
 	fn action_integrity_unavailable(&self) -> &'static str {
 		"This phone couldn't vouch for the capture. Check your phone is up to date, then try again."
 	}
@@ -5461,7 +5540,7 @@ impl Messages for En {
 		"What you'll prove"
 	}
 	fn action_proof_intro(&self) -> &'static str {
-		"Every step is captured live on your phone when you do it. There's no upload button."
+		"Capture live in Verily."
 	}
 	fn action_proof_not_accepted(&self) -> &'static str {
 		"That proof wasn't accepted."
@@ -6709,10 +6788,10 @@ impl Messages for En {
 		format!("by {name}")
 	}
 	fn do_distance_kilometers(&self, km: &str) -> String {
-		format!("{km} km away")
+		format!("About {km} km away")
 	}
 	fn do_distance_meters(&self, meters: i64) -> String {
-		format!("{meters} m away")
+		format!("About {meters} m away")
 	}
 	fn do_empty_body(&self) -> &'static str {
 		"When someone posts an action, it shows up here. You could post the first one."
@@ -6732,6 +6811,9 @@ impl Messages for En {
 	fn do_filter_empty_title(&self) -> &'static str {
 		"Nothing matches that yet"
 	}
+	fn do_filter_label(&self) -> &'static str {
+		"Filter actions"
+	}
 	fn do_filter_movement(&self) -> &'static str {
 		"Movement"
 	}
@@ -6750,14 +6832,35 @@ impl Messages for En {
 	fn do_loading(&self) -> &'static str {
 		"Finding actions…"
 	}
+	fn do_map_cluster(&self, count: i64, title: &str) -> String {
+		format!("Show {count} actions including {title}")
+	}
+	fn do_map_east(&self) -> &'static str {
+		"E"
+	}
 	fn do_map_empty_body(&self) -> &'static str {
 		"None of these actions has a place on the map. Switch to the list to see them."
 	}
 	fn do_map_empty_title(&self) -> &'static str {
 		"No places to show"
 	}
+	fn do_map_failed(&self) -> &'static str {
+		"We couldn't load places and distances"
+	}
+	fn do_map_hint(&self) -> &'static str {
+		"Pins show approximate places."
+	}
 	fn do_map_label(&self) -> &'static str {
-		"Map of actions with a place"
+		"Approximate action locations"
+	}
+	fn do_map_pin(&self, title: &str) -> String {
+		format!("Show {title}")
+	}
+	fn do_map_scale(&self, km: i64) -> String {
+		format!("↑ North · About {km} km across")
+	}
+	fn do_map_west(&self) -> &'static str {
+		"W"
 	}
 	fn do_nearby_blocked_body(&self) -> &'static str {
 		"Turn location on for Verily in your phone's settings to see nearby actions."
@@ -6810,6 +6913,9 @@ impl Messages for En {
 	fn do_nearby_timed_out_title(&self) -> &'static str {
 		"We couldn't find you"
 	}
+	fn do_nearby_unavailable(&self) -> &'static str {
+		"Open Verily on your phone to find nearby actions, or choose another filter."
+	}
 	fn do_nearby_use_location(&self) -> &'static str {
 		"Use my location"
 	}
@@ -6850,6 +6956,9 @@ impl Messages for En {
 	fn do_proof_video(&self) -> &'static str {
 		"Video"
 	}
+	fn do_same_area(&self) -> &'static str {
+		"In your area"
+	}
 	fn do_show_all(&self) -> &'static str {
 		"Show all actions"
 	}
@@ -6858,6 +6967,9 @@ impl Messages for En {
 	}
 	fn do_title(&self) -> &'static str {
 		"Things to do"
+	}
+	fn do_view_label(&self) -> &'static str {
+		"How to show actions"
 	}
 	fn do_view_list(&self) -> &'static str {
 		"List"
@@ -8937,14 +9049,23 @@ impl Messages for En {
 	fn settings_title(&self) -> &'static str {
 		"Settings"
 	}
+	fn sign_in_back_to_welcome(&self) -> &'static str {
+		"Back to welcome"
+	}
 	fn sign_in_checking(&self) -> &'static str {
 		"Checking who you are…"
+	}
+	fn sign_in_code_hint(&self) -> &'static str {
+		"8 letters and numbers, like K7QM-R2XD"
 	}
 	fn sign_in_code_invalid(&self) -> &'static str {
 		"That code didn't work. Check it, or ask for a new one."
 	}
 	fn sign_in_code_label(&self) -> &'static str {
 		"Code"
+	}
+	fn sign_in_code_resent(&self) -> &'static str {
+		"We sent another code. Check your email."
 	}
 	fn sign_in_code_sent(&self, email: &str) -> String {
 		format!("Check {email}. Your code expires in a few minutes.")
@@ -8957,6 +9078,9 @@ impl Messages for En {
 	}
 	fn sign_in_email_label(&self) -> &'static str {
 		"Email"
+	}
+	fn sign_in_email_prompt(&self) -> &'static str {
+		"We'll email you a code to sign in or create an account."
 	}
 	fn sign_in_email_sign_up_title(&self) -> &'static str {
 		"Sign up with email"
@@ -9003,6 +9127,19 @@ impl Messages for En {
 	fn sign_in_rate_limited(&self) -> &'static str {
 		"Too many tries. Wait a minute and try again."
 	}
+	fn sign_in_resend_code(&self) -> &'static str {
+		"Resend code"
+	}
+	fn sign_in_resend_failed(&self) -> &'static str {
+		"We couldn't send another code. Try again."
+	}
+	fn sign_in_resend_wait(&self, seconds: i64) -> String {
+		if seconds == 1 {
+			"Try again in 1 second.".to_owned()
+		} else {
+			format!("Try again in {seconds} seconds.")
+		}
+	}
 	fn sign_in_second_factor_label(&self) -> &'static str {
 		"Authenticator code"
 	}
@@ -9040,7 +9177,7 @@ impl Messages for En {
 		"Sign-in isn't available in this build."
 	}
 	fn sign_in_verification_prompt(&self) -> &'static str {
-		"Enter the 8-digit code we emailed you."
+		"Enter the 8-character code we emailed you."
 	}
 	fn sign_in_verify(&self) -> &'static str {
 		"Sign in"

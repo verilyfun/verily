@@ -3,25 +3,24 @@
 mod proof_rules;
 mod schedule;
 
-use std::collections::HashSet;
-
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Connection;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::geo::Geography;
-use leptoskit_db::geo::Meters;
 use leptoskit_db::geo::Point;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
 use verily_api::ActionCard;
 use verily_api::ActionDetail;
 use verily_api::ActionFilter;
+use verily_api::ActionMapPin;
 use verily_api::DraftInput;
 use verily_api::DraftRow;
 use verily_api::DraftSaved;
 use verily_api::DraftSchedule;
+use verily_api::MapCell;
 use verily_api::PhoneMotion;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
@@ -69,9 +68,7 @@ const MAX_RADIUS_METERS: i64 = 50_000;
 
 /// Live, open actions, newest first; nearby search nearest first.
 ///
-/// The coordinates are only an input: they are coarsened to about 100 m,
-/// used to rank via PostGIS/SQLite spatial queries, and dropped. A card carries
-/// a place name and a radius, never a point.
+/// A card carries a place name and a radius, never a point.
 pub async fn list_available_actions(
 	cx: &rpc::QueryCx,
 	filter: ActionFilter,
@@ -80,27 +77,69 @@ pub async fn list_available_actions(
 ) -> rpc::Result<Vec<ActionCard>> {
 	let viewer = me(cx.context())?;
 	let backend = backend(cx.context())?;
+	let mut cards = Vec::new();
+	for row in available(cx, filter, latitude, longitude).await? {
+		let opportunity = store::opportunity(cx.db(), &backend.rewards, &row.action, viewer.uuid())
+			.await
+			.map_err(into_rpc)?;
+		cards.push(card(
+			&row.action,
+			row.place.as_ref(),
+			&row.requirements,
+			&opportunity,
+		));
+	}
+	Ok(cards)
+}
+
+/// No caller-supplied IDs. Apply the same visibility rules and page limit
+/// as the list before dropping entries without a place.
+pub async fn list_action_map(
+	cx: &rpc::QueryCx,
+	filter: ActionFilter,
+	latitude: Option<f64>,
+	longitude: Option<f64>,
+) -> rpc::Result<Vec<ActionMapPin>> {
+	me(cx.context())?;
+	Ok(available(cx, filter, latitude, longitude)
+		.await?
+		.into_iter()
+		.filter_map(|row| {
+			Some(ActionMapPin {
+				action_id: row.action.id.to_string(),
+				cell: row.cell?,
+				distance_meters: row
+					.distance
+					.map(|meters| (meters / 500.0).round() as i64 * 500),
+			})
+		})
+		.collect())
+}
+
+struct Available {
+	action: ActionRow,
+	place: Option<ActionPlace>,
+	requirements: Vec<ActionRequirementView>,
+	cell: Option<MapCell>,
+	distance: Option<f64>,
+}
+
+async fn available(
+	cx: &rpc::QueryCx,
+	filter: ActionFilter,
+	latitude: Option<f64>,
+	longitude: Option<f64>,
+) -> rpc::Result<Vec<Available>> {
 	let origin = match filter {
 		ActionFilter::Nearby => Some(coarse_point(latitude, longitude)?),
 		_ => None,
-	};
-	let spatial_ids: Option<HashSet<Id<ActionRow>>> = if let Some((lat, lon)) = origin {
-		let center = Geography(Point::new(lon, lat));
-		let places = ActionPlace::query()
-			.filter(|row| row.location.within_distance(&center, Meters(NEARBY_METERS)))
-			.limit(SCAN)
-			.all(cx.db())
-			.await
-			.map_err(db)?;
-		Some(places.into_iter().map(|p| p.action_id).collect())
-	} else {
-		None
 	};
 	let now = Utc::now();
 	let active = name(&ActionDefinitionStatus::Active);
 	let actions = ActionRow::query()
 		.filter(|row| row.status.eq(active))
 		.order_by(|row| row.created_at.desc())
+		.order_by(|row| row.id.desc())
 		.limit(SCAN)
 		.all(cx.db())
 		.await
@@ -119,43 +158,41 @@ pub async fn list_available_actions(
 			continue;
 		}
 		let place = place_for(cx.db(), action.id).await?;
-		let distance = match origin {
-			Some(origin) => {
-				let indexed_hit = spatial_ids
-					.as_ref()
-					.is_some_and(|set| set.contains(&action.id));
-				match place_point(place.as_ref()) {
-					Some(point) => {
-						let meters = haversine_meters(origin, point);
-						if !indexed_hit && meters > NEARBY_METERS {
-							continue;
-						}
-						if meters > NEARBY_METERS {
-							continue;
-						}
-						meters
-					}
-					None => continue,
-				}
+		// The cutoff and ordering are observable too. Neither may depend
+		// on which side of the public cell a private place falls on.
+		let cell = place
+			.as_ref()
+			.and_then(|p| MapCell::rounded(p.latitude?, p.longitude?));
+		let distance = if let Some(origin) = origin {
+			let Some(cell) = cell else { continue };
+			let meters = haversine_meters(origin, cell.center());
+			if !(0.0..=NEARBY_METERS).contains(&meters) {
+				continue;
 			}
-			None => 0.0,
+			Some(meters)
+		} else {
+			None
 		};
-		let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, viewer.uuid())
-			.await
-			.map_err(into_rpc)?;
-		ranked.push((
+		ranked.push(Available {
+			action,
+			place,
+			requirements,
+			cell,
 			distance,
-			card(&action, place.as_ref(), &requirements, &opportunity),
-		));
+		});
+		if origin.is_none() && ranked.len() == PAGE {
+			break;
+		}
 	}
 	if origin.is_some() {
-		ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+		ranked.sort_by(|a, b| {
+			a.distance
+				.unwrap_or_default()
+				.total_cmp(&b.distance.unwrap_or_default())
+		});
 	}
-	Ok(ranked
-		.into_iter()
-		.take(PAGE)
-		.map(|(_, card)| card)
-		.collect())
+	ranked.truncate(PAGE);
+	Ok(ranked)
 }
 
 /// One action. Published actions are visible to everyone signed in; a draft
@@ -895,25 +932,14 @@ fn escrow_funded(opportunity: &ActionOpportunity) -> bool {
 		.is_some_and(|reward| reward.status == RewardPoolStatus::Funded)
 }
 
-/// The search point, coarsened to three decimal places (about 100 m).
+/// Snap even a custom client's search to the public grid.
 fn coarse_point(latitude: Option<f64>, longitude: Option<f64>) -> Result<(f64, f64), rpc::Error> {
 	let (Some(latitude), Some(longitude)) = (latitude, longitude) else {
 		return Err(rpc::Error::invalid("locationNeeded"));
 	};
-	if !latitude.is_finite()
-		|| !longitude.is_finite()
-		|| !(-90.0..=90.0).contains(&latitude)
-		|| !(-180.0..=180.0).contains(&longitude)
-	{
-		return Err(rpc::Error::invalid("invalidRequest"));
-	}
-	let coarse = |value: f64| (value * 1000.0).round() / 1000.0;
-	Ok((coarse(latitude), coarse(longitude)))
-}
-
-fn place_point(place: Option<&ActionPlace>) -> Option<(f64, f64)> {
-	let place = place?;
-	Some((place.latitude?, place.longitude?))
+	MapCell::rounded(latitude, longitude)
+		.map(MapCell::center)
+		.ok_or_else(|| rpc::Error::invalid("invalidRequest"))
 }
 
 /// Great-circle distance in metres on a sphere the size of the Earth.
@@ -954,7 +980,7 @@ mod tests {
 	fn a_search_point_is_coarsened_and_checked() {
 		assert_eq!(
 			coarse_point(Some(51.507_44), Some(-0.127_76)).unwrap(),
-			(51.507, -0.128)
+			(51.505, -0.13)
 		);
 		assert!(coarse_point(None, Some(1.0)).is_err());
 		assert!(coarse_point(Some(91.0), Some(0.0)).is_err());

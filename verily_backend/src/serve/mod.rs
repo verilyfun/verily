@@ -104,6 +104,7 @@ pub use attest::request_media_upload;
 pub use attest::update_device_check;
 pub use catalogue::get_action;
 pub use catalogue::get_draft;
+pub use catalogue::list_action_map;
 pub use catalogue::list_available_actions;
 pub use catalogue::list_my_actions;
 pub use catalogue::pause_action;
