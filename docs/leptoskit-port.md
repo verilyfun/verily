@@ -43,9 +43,12 @@ The Pina escrow program stays in a separate workspace under `programs/`.
   guest and a local Axum server backed by SQLite. They covered email sign-in
   through the demo mailbox, PKCE, consent and denial, scope enforcement,
   token refresh and disconnect.
-- **Database** — On a PostgreSQL/PostGIS QA copy, migrations preserved
-  sessions and grants. Only one of two competing attempts claimed the last
-  reward slot. Separate connections respected the reward pool row lock.
+- **Database** — On a PostgreSQL 19/PostGIS QA copy, migrations preserved
+  sessions and grants, and the catalogue suite passed 16/16 including nearby
+  discovery on a freshly migrated database. Nearby order and distances came
+  only from rounded cell centres, and cards, details and pins carried a cell,
+  never a point. Only one of two competing attempts claimed the last reward
+  slot. Separate connections respected the reward pool row lock.
 - **Native** — The Android APK and iOS Simulator app built successfully.
   The iOS build included ball coaching. On the earlier migration build, the
   Android emulator signed in against a local server and navigated the app.
@@ -67,8 +70,7 @@ The Pina escrow program stays in a separate workspace under `programs/`.
   and payout retries without double payment.
 - Open partner `/link` and `/r/:request` links on cold and running phones.
   Verify domain association, consent, denial and return to a registered callback.
-- Verify nearby queries on PostgreSQL/PostGIS. Boot the release image and
-  check `/healthz`.
+- Boot the release image and check `/healthz`.
 - Check HTTPS auth and API origins, the native HTTP allowlist, receipt signing,
   Cloud KMS custody and OpenRouter guardrails. Confirm missing configuration
   blocks the affected operations and production rejects local storage and

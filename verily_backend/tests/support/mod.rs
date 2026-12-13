@@ -58,11 +58,22 @@ pub fn planted_rewards() -> Rewards {
 }
 
 pub async fn world() -> World {
-	world_with(planted_rewards()).await
+	let db = leptoskit_db::testing::sqlite().await;
+	world_on(db)
 }
 
 pub async fn world_with(rewards: Rewards) -> World {
 	let db = leptoskit_db::testing::sqlite().await;
+	build_world(db, rewards)
+}
+
+/// The usual planted rewards on a caller's database, such as a migrated
+/// Postgres one.
+pub fn world_on(db: Db) -> World {
+	build_world(db, planted_rewards())
+}
+
+fn build_world(db: Db, rewards: Rewards) -> World {
 	let auth = Auth::builder(&db, Keys::single("test", [7; 32]))
 		.mailer(leptoskit_auth::Mailbox::new())
 		.dev_sign_in()
