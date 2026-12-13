@@ -133,6 +133,8 @@ pub async fn create_app(
 		webhook_secret_rotated_at: None,
 		webhook_key_id: Some(master.id.clone()),
 		active: true,
+		rate_window_started_at: None,
+		rate_window_count: 0,
 	}
 	.insert(cx.tx())
 	.await

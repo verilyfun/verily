@@ -293,6 +293,8 @@ async fn upgraded_secret_is_retained_only_for_the_first_rotation_overlap() {
 			webhook_secret_rotated_at: None,
 			webhook_key_id: None,
 			active: true,
+			rate_window_started_at: None,
+			rate_window_count: 0,
 		}
 		.insert(&sys)
 		.await
@@ -2369,13 +2371,9 @@ async fn a_recent_event_from_another_local_day_cannot_credit_todays_attempt() {
 	let sys = world.db.system("configure a daily partner action");
 	let mut daily = ActionRow::query().one(&sys).await.unwrap();
 	let now = Utc::now();
-	// Pick a zone in its morning, so 18 hours ago is always yesterday.
-	daily.time_zone = if chrono::Timelike::hour(&now) < 12 {
-		"UTC"
-	} else {
-		"Etc/GMT+12"
-	}
-	.into();
+	// Three hours past local midnight: 18 hours ago is yesterday, and that
+	// period ended too long ago for the late-delivery grace to reach.
+	daily.time_zone = zone_at(now, 3);
 	daily.recurrence = "daily".into();
 	daily.save(&sys).await.unwrap();
 	begin(&world, &person, &action).await;
@@ -2395,4 +2393,350 @@ async fn a_recent_event_from_another_local_day_cannot_credit_todays_attempt() {
 		StatusCode::ACCEPTED,
 	)
 	.await;
+}
+
+/// A fixed-offset zone whose local clock reads `hour` right now, so a test can
+/// put the local day boundary a known distance behind `now`.
+fn zone_at(now: chrono::DateTime<Utc>, hour: u32) -> String {
+	let offset = (i64::from(hour) - i64::from(chrono::Timelike::hour(&now))).rem_euclid(24);
+	let offset = if offset > 12 { offset - 24 } else { offset };
+	match offset {
+		0 => "UTC".into(),
+		positive if positive > 0 => format!("Etc/GMT-{positive}"),
+		negative => format!("Etc/GMT+{}", negative.abs()),
+	}
+}
+
+fn local_date(zone: &str, instant: chrono::DateTime<Utc>) -> chrono::NaiveDate {
+	instant
+		.with_timezone(&zone.parse::<chrono_tz::Tz>().unwrap())
+		.date_naive()
+}
+
+/// A late event finds its action already published, its link already made, and
+/// its attempt already open. A fixture built now moves the first two behind the
+/// event and makes the action daily in `zone`; the attempt is seeded per test.
+async fn daily_action_before(
+	world: &World,
+	app: &VerilyAppCreated,
+	zone: &str,
+	occurred: chrono::DateTime<Utc>,
+) {
+	let sys = world
+		.db
+		.system("place a partner fixture behind a late event");
+	let before = occurred - chrono::Duration::hours(1);
+	let mut action = ActionRow::query().one(&sys).await.unwrap();
+	action.time_zone = zone.to_owned();
+	action.recurrence = "daily".into();
+	action.published_at = Some(before);
+	action.save(&sys).await.unwrap();
+	VerilyAppLinkRow::update()
+		.filter(|l| l.app_id.eq(Id::from_uuid(app.app.id.parse().unwrap())))
+		.set(|l| l.created_at, before)
+		.run(&sys)
+		.await
+		.unwrap();
+}
+
+#[tokio::test]
+async fn a_late_event_inside_the_grace_settles_the_period_it_happened_in() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	let now = Utc::now();
+	// Just past local midnight, so the period that ended is inside the grace.
+	let zone = zone_at(now, 0);
+	let yesterday = local_date(&zone, now).pred_opt().unwrap().to_string();
+	let occurred = now - chrono::Duration::hours(20);
+	daily_action_before(&world, &app, &zone, occurred).await;
+	let today = begin(&world, &person, &action).await;
+	let sys = world.db.system("seed the attempt a late event settles");
+	NewAttempt {
+		action_id: Id::from_uuid(action.parse().unwrap()),
+		participant_id: person.account(),
+		period_key: yesterday.clone(),
+		idempotency_key: "yesterday".into(),
+		status: "collecting_evidence".into(),
+		verification_score: None,
+		rejection_code: None,
+		reward_outcome: None,
+		submitted_at: None,
+		verified_at: None,
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+	let late = verily_backend::Attempt::query()
+		.filter(|a| a.period_key.eq(yesterday.clone()))
+		.one(&sys)
+		.await
+		.unwrap();
+	// `started_at` is the row's created_at column, so `save` never rewrites it.
+	// Only an explicit update can seed an attempt that began before the event.
+	verily_backend::Attempt::update()
+		.filter(|a| a.id.eq(late.id))
+		.set(|a| a.started_at, occurred - chrono::Duration::hours(1))
+		.run(&sys)
+		.await
+		.unwrap();
+	let mut body = event(&subject);
+	body["occurredAt"] = json!(occurred.to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+	let accepted = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+	assert_eq!(
+		accepted,
+		json!({"eventId":"evt:walk-1","status":"accepted","attemptStatus":"verified"})
+	);
+	assert_eq!(
+		Evidence::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.attempt_id
+			.to_string(),
+		late.id.to_string()
+	);
+	assert_eq!(
+		verily_backend::Attempt::query().count(&sys).await.unwrap(),
+		2
+	);
+	assert_eq!(
+		world.call(&person.identity, status(&today)).await.unwrap(),
+		Some(("hiker".into(), AppProofPhase::AwaitPush))
+	);
+}
+
+#[tokio::test]
+async fn a_late_event_without_its_period_attempt_is_refused_and_creates_none() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	let now = Utc::now();
+	let zone = zone_at(now, 0);
+	let occurred = now - chrono::Duration::hours(20);
+	daily_action_before(&world, &app, &zone, occurred).await;
+	let today = begin(&world, &person, &action).await;
+	let sys = world.db.system("check a late event without its period");
+	let mut body = event(&subject);
+	body["occurredAt"] = json!(occurred.to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+	let rejected = read(deliver(&world, &app, &body).await, StatusCode::NOT_FOUND).await;
+	assert_eq!(rejected["error"], "unknown_attempt");
+	assert_eq!(
+		verily_backend::Attempt::query().count(&sys).await.unwrap(),
+		1
+	);
+	assert!(!Evidence::query().exists(&sys).await.unwrap());
+	assert_eq!(
+		world.call(&person.identity, status(&today)).await.unwrap(),
+		Some(("hiker".into(), AppProofPhase::AwaitPush))
+	);
+}
+
+/// The App's stored confirmation budget, read outside the request it bounds.
+async fn budget(world: &World, app: &VerilyAppCreated) -> (Option<chrono::DateTime<Utc>>, i64) {
+	let row = VerilyAppRow::get(&world.db, partner_app(app))
+		.await
+		.unwrap();
+	(row.rate_window_started_at, row.rate_window_count)
+}
+
+fn partner_app(app: &VerilyAppCreated) -> Id<VerilyAppRow> {
+	Id::from_uuid(app.app.id.parse().unwrap())
+}
+
+/// Puts the window where a test needs it, as another server or a clock step
+/// would have left it.
+async fn arrange_budget(
+	world: &World,
+	app: &VerilyAppCreated,
+	started: Option<chrono::DateTime<Utc>>,
+	count: i64,
+) {
+	let db = world.db.system("arrange the confirmation budget");
+	VerilyAppRow::update()
+		.filter(|r| r.id.eq(partner_app(app)))
+		.set(|r| r.rate_window_started_at, started)
+		.set(|r| r.rate_window_count, count)
+		.run(&db)
+		.await
+		.unwrap();
+}
+
+fn retry_after(response: &Response) -> u64 {
+	let raw = response
+		.headers()
+		.get("retry-after")
+		.and_then(|value| value.to_str().ok())
+		.expect("a refusal names how long to wait");
+	raw.parse().unwrap()
+}
+
+#[tokio::test]
+async fn every_key_shares_one_app_confirmation_budget() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let mut app = register(&world, &owner, "hiker").await;
+	let second = world
+		.call(
+			&owner.identity,
+			RotateAppKey {
+				app_id: app.app.id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	let timestamp = Utc::now().timestamp().to_string();
+	// Each key spends the same budget: half the window from each fills it.
+	for _ in 0..60 {
+		assert_eq!(
+			deliver_raw(&world, &app, "{}".to_owned(), &timestamp)
+				.await
+				.status(),
+			StatusCode::UNPROCESSABLE_ENTITY
+		);
+	}
+	app.api_key_once = second.api_key_once;
+	for _ in 0..60 {
+		assert_eq!(
+			deliver_raw(&world, &app, "{}".to_owned(), &timestamp)
+				.await
+				.status(),
+			StatusCode::UNPROCESSABLE_ENTITY
+		);
+	}
+	assert_eq!(budget(&world, &app).await.1, 120);
+	let limited = deliver_raw(&world, &app, "{}".to_owned(), &timestamp).await;
+	assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+	assert!((1..=61).contains(&retry_after(&limited)));
+	let refused = read(limited, StatusCode::TOO_MANY_REQUESTS).await;
+	assert_eq!(refused["error"], "rate_limited");
+	// The refused delivery spent nothing, so the counter still holds the
+	// window the App has used.
+	assert_eq!(budget(&world, &app).await.1, 120);
+}
+
+#[tokio::test]
+async fn a_malformed_authenticated_delivery_still_spends_a_slot() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	assert_eq!(budget(&world, &app).await, (None, 0));
+	let timestamp = Utc::now().timestamp().to_string();
+	assert_eq!(
+		deliver_raw(&world, &app, "{}".to_owned(), &timestamp)
+			.await
+			.status(),
+		StatusCode::UNPROCESSABLE_ENTITY
+	);
+	let (started, count) = budget(&world, &app).await;
+	assert!(started.is_some(), "the first delivery opens the window");
+	assert_eq!(count, 1);
+	// Another media type is refused too, after the App is charged.
+	let wrong_type = router(world.db.clone(), world.backend.clone())
+		.oneshot(
+			Request::post(CONFIRM)
+				.header("authorization", format!("Bearer {}", app.api_key_once))
+				.header("content-type", "text/plain")
+				.body(Body::from("{}"))
+				.unwrap(),
+		)
+		.await
+		.unwrap();
+	assert_eq!(wrong_type.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+	assert_eq!(budget(&world, &app).await.1, 2);
+}
+
+#[tokio::test]
+async fn an_unauthenticated_delivery_cannot_spend_the_app_budget() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let mut app = register(&world, &owner, "hiker").await;
+	app.api_key_once = format!("vly_{}", "A".repeat(22));
+	let refused = deliver_raw(&world, &app, "{}".to_owned(), "1").await;
+	assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+	assert_eq!(budget(&world, &app).await, (None, 0));
+}
+
+#[tokio::test]
+async fn a_clock_that_reads_before_the_window_start_cannot_reopen_it() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	// A server whose clock stepped back sees a window that has not started.
+	let ahead = Utc::now() + chrono::Duration::minutes(5);
+	arrange_budget(&world, &app, Some(ahead), 120).await;
+	let limited = deliver_raw(
+		&world,
+		&app,
+		"{}".to_owned(),
+		&Utc::now().timestamp().to_string(),
+	)
+	.await;
+	assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+	// The stored start is kept, so the wait counts to it rather than to a
+	// window the clock would open again.
+	assert!(retry_after(&limited) > 300);
+	let (started, count) = budget(&world, &app).await;
+	assert_eq!(count, 120);
+	assert_eq!(started.map(|at| at.timestamp()), Some(ahead.timestamp()));
+}
+
+#[tokio::test]
+async fn an_expired_window_opens_a_fresh_one() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let expired = Utc::now() - chrono::Duration::seconds(61);
+	arrange_budget(&world, &app, Some(expired), 120).await;
+	assert_eq!(
+		deliver_raw(
+			&world,
+			&app,
+			"{}".to_owned(),
+			&Utc::now().timestamp().to_string(),
+		)
+		.await
+		.status(),
+		StatusCode::UNPROCESSABLE_ENTITY
+	);
+	let (started, count) = budget(&world, &app).await;
+	assert_eq!(count, 1);
+	assert!(started.is_some_and(|at| at.timestamp() > expired.timestamp()));
+}
+
+#[tokio::test]
+async fn a_settlement_the_server_must_retry_spends_exactly_one_slot() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	begin(&world, &person, &action).await;
+	let body = event(&link(&world, &person, &app, "member").await);
+	world
+		.db
+		.run_script(
+			"CREATE TRIGGER fail_settle BEFORE UPDATE ON attempts
+		 BEGIN SELECT RAISE(ABORT, 'settlement unavailable'); END;",
+		)
+		.await
+		.unwrap();
+	// Settlement fails and rolls back, but the slot was already committed, so
+	// a retry of the same delivery cannot spend a second one.
+	assert!(!deliver(&world, &app, &body).await.status().is_success());
+	assert_eq!(budget(&world, &app).await.1, 1);
+	world
+		.db
+		.run_script("DROP TRIGGER fail_settle")
+		.await
+		.unwrap();
+	let accepted = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+	assert_eq!(accepted["status"], "accepted");
+	assert_eq!(budget(&world, &app).await.1, 2);
 }

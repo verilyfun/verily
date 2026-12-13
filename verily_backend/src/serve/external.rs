@@ -1,7 +1,7 @@
 //! A participant can read the status of app proof. Only the partner bound
 //! to the published requirement can supply a decision.
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Offset, TimeZone, Utc};
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Tx;
@@ -11,6 +11,7 @@ use leptoskit_rpc::server::jobs::{JobRow, JobState};
 use verily_api::AppProofPhase;
 use verily_api::AttemptStatus;
 use verily_rewards::schema::ActionRow;
+use verily_shared::ActionRecurrence;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::AppVerificationMode;
@@ -344,6 +345,49 @@ struct ConfirmationTarget {
 	attempt: Attempt,
 }
 
+/// A late event may still count for the period it happened in, but only for two
+/// hours after that period ended, so one burst of delayed deliveries cannot
+/// credit several consecutive periods.
+const LATE_PERIOD_GRACE: Duration = Duration::hours(2);
+
+/// The instant the period holding `instant` ends: the next local midnight for a
+/// daily action, 23 or 25 hours away across a daylight-saving change. `once`
+/// has a single period that never ends.
+fn period_end(recurrence: &str, time_zone: &str, instant: DateTime<Utc>) -> Option<DateTime<Utc>> {
+	let Ok(ActionRecurrence::Daily) = serde_json::from_value::<ActionRecurrence>(
+		serde_json::Value::String(recurrence.to_owned()),
+	) else {
+		return None;
+	};
+	let zone = time_zone.parse::<chrono_tz::Tz>().ok()?;
+	let midnight = instant
+		.with_timezone(&zone)
+		.date_naive()
+		.succ_opt()?
+		.and_hms_opt(0, 0, 0)?;
+	// Take the offset in force a second before the boundary. A zone whose clock
+	// skips or repeats local midnight then still ends its day at the transition.
+	let offset = zone
+		.offset_from_local_datetime(&(midnight - Duration::seconds(1)))
+		.earliest()?
+		.fix();
+	offset
+		.from_local_datetime(&midnight)
+		.single()
+		.map(|end| end.with_timezone(&Utc))
+}
+
+/// Whether `now` may still credit the period `occurred` fell in. The current
+/// period always counts; a period that ended is creditable only inside
+/// [`LATE_PERIOD_GRACE`], and a future one never is.
+fn period_creditable(action: &ActionRow, occurred: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+	if period_key(action, occurred) == period_key(action, now) {
+		return true;
+	}
+	period_end(&action.recurrence, &action.time_zone, occurred)
+		.is_some_and(|end| end <= now && now <= end + LATE_PERIOD_GRACE)
+}
+
 async fn confirmation_target(
 	tx: &Tx,
 	app: &VerilyAppRow,
@@ -411,7 +455,7 @@ async fn confirmation_target(
 		});
 	}
 	let period = period_key(&action, occurred);
-	if event && !replay && period != period_key(&action, now) {
+	if event && !replay && !period_creditable(&action, occurred, now) {
 		return Err(rpc::Error::invalid("eventPeriod"));
 	}
 	let attempt = Attempt::query()
@@ -673,4 +717,49 @@ async fn check_pull(
 		return Err(unavailable());
 	}
 	super::moderation::check_safety(db, backend, attempt).await
+}
+
+#[cfg(test)]
+mod tests {
+	use super::period_end;
+
+	fn utc(value: &str) -> chrono::DateTime<chrono::Utc> {
+		chrono::DateTime::parse_from_rfc3339(value)
+			.unwrap()
+			.to_utc()
+	}
+
+	#[test]
+	fn a_daily_period_ends_at_the_next_local_midnight() {
+		assert_eq!(
+			period_end("daily", "UTC", utc("2026-10-12T23:59:00Z")),
+			Some(utc("2026-10-13T00:00:00Z"))
+		);
+		assert_eq!(
+			period_end("daily", "Asia/Tokyo", utc("2026-10-12T12:00:00Z")),
+			Some(utc("2026-10-12T15:00:00Z"))
+		);
+	}
+
+	#[test]
+	fn a_daily_period_follows_a_twenty_three_or_twenty_five_hour_day() {
+		// Europe/London: 29 March 2026 has 23 hours, 25 October 2026 has 25.
+		assert_eq!(
+			period_end("daily", "Europe/London", utc("2026-03-29T00:30:00Z")),
+			Some(utc("2026-03-29T23:00:00Z"))
+		);
+		assert_eq!(
+			period_end("daily", "Europe/London", utc("2026-10-24T23:30:00Z")),
+			Some(utc("2026-10-26T00:00:00Z"))
+		);
+	}
+
+	#[test]
+	fn only_a_daily_action_has_a_period_end() {
+		assert_eq!(period_end("once", "UTC", utc("2026-01-01T00:00:00Z")), None);
+		assert_eq!(
+			period_end("daily", "Mars/Olympus_Mons", utc("2026-01-01T00:00:00Z")),
+			None
+		);
+	}
 }
