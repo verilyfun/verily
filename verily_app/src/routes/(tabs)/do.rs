@@ -77,20 +77,32 @@ fn ViewSwitch(map: RwSignal<bool>) -> Element {
 	View()
 		.role(AriaRole::Group)
 		.aria_label(l.do_view_label())
-		.class("flex-row flex-wrap max-w-[50%] gap-1")
+		.class("flex-row flex-wrap max-w-[50%] rounded-2xl")
+		.class(theme::SOFT)
 		.children(choices.map(|(value, label)| {
 			let selected = map.get() == value;
+			let (fill, text) = if selected {
+				(
+					tone_class("bg", verily_ink::INK_TONE),
+					tone_class("text", verily_ink::PAPER),
+				)
+			} else {
+				(String::new(), theme::ink())
+			};
 			Pressable(label)
 				.aria_pressed(selected)
-				.class(format!(
-					"relative min-w-11 min-h-11 max-w-full items-center justify-center px-2 rounded-xl {} {}",
-					if selected { theme::SOFT } else { "" },
-					theme::PRESS
-				))
+				.class(
+					"relative min-w-12 min-h-11 max-w-full items-center justify-center px-2 py-3 rounded-2xl",
+				)
+				.class(theme::PRESS)
+				.class(fill)
 				.on_press(move || map.set(value))
-				.child(chrome::Label(label))
+				.child(Text(label).class(theme::LABEL).class(text))
 				.children(selected.then(|| {
-					sketches::underline(30.0, 123, verily_ink::INK_TONE).class("absolute bottom-0")
+					View()
+						.aria_hidden(true)
+						.class("absolute bottom-2 w-4 h-[2px] rounded-full")
+						.class(theme::paper())
 				}))
 		}))
 }
@@ -229,7 +241,7 @@ fn Catalogue(
 				CatalogueCard(navigation.clone(), card, distance, false)
 			},
 		)
-		.class("grid grid-cols-1 md:grid-cols-2 items-start gap-3 shrink-0"),
+		.class("grid grid-cols-1 md:grid-cols-2 items-stretch gap-3 shrink-0"),
 	)
 }
 
@@ -377,9 +389,9 @@ fn CatalogueCard(
 					),
 			)
 			.class(if preview {
-				"max-md:py-2 max-md:px-3 max-md:gap-1"
+				"max-md:py-2 max-md:px-3 max-md:gap-2"
 			} else {
-				""
+				"md:grow"
 			}),
 		)
 }

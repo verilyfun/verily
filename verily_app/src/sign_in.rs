@@ -162,16 +162,19 @@ fn submit_button(
 			.build()
 			.class("rounded-full!");
 	}
-	// Override app.css's button:disabled fade so the muted ink stays opaque.
+	// Keep the label and keyline opaque despite app.css's button:disabled fade.
 	Pressable(label)
 		.enabled(false)
-		.class("w-full min-h-14 items-center justify-center rounded-full px-5 py-3 opacity-100!")
+		.class(
+			"w-full min-h-14 items-center justify-center rounded-full border px-5 py-3 opacity-100!",
+		)
 		.class(theme::BUTTON)
-		.class(theme::paper())
+		.class(theme::SOFT)
+		.class(verily_ink::tone_class("border", verily_ink::MUTED_INK))
 		.child(
 			Text(label)
 				.class("text-base font-medium text-center max-w-full")
-				.class(theme::muted()),
+				.class(theme::ink()),
 		)
 }
 

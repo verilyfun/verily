@@ -150,7 +150,7 @@ pub(super) fn actions(
 		.child(Text(l.do_map_hint()).class(format!("{} {}", theme::LABEL, theme::muted())))
 		.child(
 			View()
-				.class("gap-2 md:flex-row md:gap-6")
+				.class("gap-2 max-[360px]:gap-1 md:flex-row md:gap-6")
 				.child(
 					View()
 						.class("w-full max-w-[408px] max-[360px]:max-w-[280px] self-center gap-1 shrink-0 md:w-[408px] md:self-start")

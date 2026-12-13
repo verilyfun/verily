@@ -108,9 +108,14 @@ pub async fn list_action_map(
 			Some(ActionMapPin {
 				action_id: row.action.id.to_string(),
 				cell: row.cell?,
-				distance_meters: row
-					.distance
-					.map(|meters| (meters / 500.0).round() as i64 * 500),
+				distance_meters: row.distance.map(|meters| {
+					#[expect(
+						clippy::cast_possible_truncation,
+						reason = "available bounds the rounded 500 m step count to 0..=50"
+					)]
+					let steps = (meters / 500.0).round() as i64;
+					steps * 500
+				}),
 			})
 		})
 		.collect())
