@@ -20,6 +20,7 @@ use leptoskit_db::Connection;
 use leptoskit_db::Db;
 use leptoskit_db::DbError;
 use leptoskit_db::Dialect;
+use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
 use leptoskit_db::Value;
@@ -46,8 +47,8 @@ use verily_verification::storage::StorageError;
 
 use crate::partner_http::PullCheckVerdict;
 use crate::partner_http::parse_pull_check_verdict;
-use crate::partner_http::send_signed_pull_check;
-use crate::partner_http::send_signed_webhook;
+use crate::partner_http::webhook_event_id;
+use crate::partner_http::{WebhookEvent, post_pull_check, post_signed};
 use crate::schema::ActionQrChallengeRow;
 use crate::schema::AppAttestChallengeRow;
 use crate::schema::AppAttestKeyRow;
@@ -58,7 +59,6 @@ use crate::schema::Evidence;
 use crate::schema::EvidenceDecision;
 use crate::schema::EvidenceUploadReservationRow;
 use crate::schema::EvidenceVerificationJobRow;
-use crate::schema::NewEvidence;
 use crate::schema::NewEvidenceDecision;
 use crate::schema::NewEvidenceVerificationVoteRow;
 use crate::schema::SpokenChallengeRow;
@@ -68,6 +68,8 @@ use crate::schema::VerilyAppPullCheckRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 use crate::serve::BackendHandle;
+use crate::serve::external::{self, AppDecision, PULL_LIFETIME};
+use crate::webhook::{OVERLAP, WebhookKeys, WebhookMaster};
 
 /// Estimated cost in micro-USD reserved per outbound AI verification model call (\$0.005).
 const ESTIMATED_VERIFICATION_CALL_MICRO_USD: i64 = 5_000;
@@ -163,6 +165,16 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 	let db = &db.system("verily cleanup sweeps");
 	let now = Utc::now();
 	let mut summary = MaintenanceSummary::default();
+
+	VerilyAppRow::update()
+		.filter(|r| {
+			r.webhook_secret_version.eq(1)
+				& r.legacy_webhook_secret.is_not_null()
+				& r.webhook_secret_rotated_at.lte(now - OVERLAP)
+		})
+		.set(|r| r.legacy_webhook_secret, None::<String>)
+		.run(db)
+		.await?;
 
 	for mut row in CaptureWindowRow::query()
 		.filter(|r| r.expires_at.lt(now))
@@ -790,8 +802,116 @@ async fn store_refreshed_receipt(
 	Ok(changed == 1)
 }
 
-/// Delivers pending partner webhooks with exponential backoff and SSRF checks.
+/// Older integrations could leave several mappings for a pair. As at link
+/// exchange, never guess which of those identities should receive an event.
+pub(crate) async fn creator_link(
+	db: &impl Read,
+	app: &VerilyAppRow,
+	attempt: &Attempt,
+) -> Result<Option<VerilyAppLinkRow>, DbError> {
+	let mut links = VerilyAppLinkRow::query()
+		.filter(|l| l.app_id.eq(app.id) & l.account_id.eq(attempt.participant_id))
+		.limit(2)
+		.all(db)
+		.await?;
+	Ok(if links.len() == 1 { links.pop() } else { None })
+}
+
+// The queue can predate pairwise subjects. Never replay a legacy fallback
+// receipt, and never edit an already signed payload to remove its subject.
+fn shareable_delivery(body: &serde_json::Value) -> bool {
+	match body.get("receipt") {
+		None | Some(serde_json::Value::Null) => true,
+		Some(serde_json::Value::String(receipt)) => {
+			crate::partner_http::shareable_receipt(receipt, body["externalSubject"].as_str())
+		}
+		Some(_) => false,
+	}
+}
+
+async fn delivery_authorized(
+	db: &impl Read,
+	app: &VerilyAppRow,
+	row: &VerilyAppWebhookDeliveryRow,
+) -> Result<bool, DbError> {
+	let Ok(body) = serde_json::from_str::<serde_json::Value>(&row.payload_json) else {
+		return Ok(false);
+	};
+	if !app.active || !shareable_delivery(&body) {
+		return Ok(false);
+	}
+	let id = |key: &str| body[key].as_str()?.parse::<Uuid>().ok();
+	let (Some(attempt_id), Some(action_id)) = (id("attemptId"), id("actionId")) else {
+		return Ok(false);
+	};
+	let Some(attempt) = Attempt::query()
+		.filter(|a| a.id.eq(Id::from_uuid(attempt_id)) & a.action_id.eq(Id::from_uuid(action_id)))
+		.first(db)
+		.await?
+	else {
+		return Ok(false);
+	};
+	if body.get("requestId").is_some() {
+		let Some(request_id) = id("requestId") else {
+			return Ok(false);
+		};
+		if body.get("externalUserId").is_some() {
+			return Ok(false);
+		}
+		// Consent to this request does not imply an account link.
+		return VerificationRequestRow::query()
+			.filter(|r| {
+				r.id.eq(Id::from_uuid(request_id))
+					& r.app_id.eq(app.id)
+					& r.action_id.eq(attempt.action_id)
+					& r.attempt_id.eq(Some(attempt.id))
+					& r.participant_id.eq(Some(attempt.participant_id))
+					& (r.status.eq("verified") | r.status.eq("rejected"))
+					& r.external_subject
+						.eq(body["externalSubject"].as_str().map(str::to_owned))
+			})
+			.exists(db)
+			.await;
+	}
+	let Some(external) = body["externalUserId"].as_str() else {
+		return Ok(false);
+	};
+	if !ActionRow::query()
+		.filter(|a| a.id.eq(attempt.action_id) & a.creator_id.eq(app.owner_id.uuid()))
+		.exists(db)
+		.await?
+	{
+		return Ok(false);
+	}
+	// Revocation ends even a pending retry. Reusing an external ID on a
+	// subsequent link does not authorize events queued for the previous one.
+	Ok(creator_link(db, app, &attempt)
+		.await?
+		.is_some_and(|link| link.external_user_id == external && link.created_at <= row.created_at))
+}
+
+// Delivery sweeps skip an unavailable signer. Leased pull jobs request
+// a retry. Error codes never include key material.
+fn job_webhook_keys(master: &WebhookMaster, app: &VerilyAppRow) -> Option<WebhookKeys> {
+	match master.keys(app) {
+		Ok(keys) => Some(keys),
+		Err(code) => {
+			tracing::error!(app_id = %app.id, code, "Webhook signing unavailable");
+			None
+		}
+	}
+}
+
+/// Standalone entry point for callers without a host. The cron uses the
+/// backend's startup snapshot directly.
 pub async fn run_webhook_delivery_sweep(db: &Db) -> Result<usize, leptoskit_db::DbError> {
+	let raw = std::env::var(WebhookMaster::ENV).ok();
+	let master = WebhookMaster::configured(raw.as_deref(), !cfg!(debug_assertions))
+		.map_err(|message| DbError::Query(message.into()))?;
+	deliver_webhooks(db, &master).await
+}
+
+async fn deliver_webhooks(db: &Db, master: &WebhookMaster) -> Result<usize, DbError> {
 	let db = &db.system("verily webhook delivery sweep");
 	let now = Utc::now();
 	let pending = VerilyAppWebhookDeliveryRow::query()
@@ -816,14 +936,23 @@ pub async fn run_webhook_delivery_sweep(db: &Db) -> Result<usize, leptoskit_db::
 			row.save(db).await?;
 			continue;
 		};
+		if !delivery_authorized(db, &app, &row).await? {
+			"failed".clone_into(&mut row.status);
+			row.save(db).await?;
+			continue;
+		}
+		let Some(keys) = job_webhook_keys(master, &app) else {
+			continue;
+		};
 		row.attempts += 1;
-		match send_signed_webhook(
-			url,
-			&app.webhook_secret,
-			&row.event_type,
-			row.payload_json.as_bytes(),
-		)
-		.await
+		let event = WebhookEvent {
+			kind: &row.event_type,
+			id: Some(row.id.uuid()),
+			attempt: Some(row.attempts),
+		};
+		match post_signed(url, &keys, event, row.payload_json.as_bytes())
+			.await
+			.map(|response| response.status().as_u16())
 		{
 			Ok(code) if (200..300).contains(&code) => {
 				"delivered".clone_into(&mut row.status);
@@ -853,160 +982,167 @@ pub async fn run_webhook_delivery_sweep(db: &Db) -> Result<usize, leptoskit_db::
 	Ok(delivered)
 }
 
-/// Processes pending external partner pull checks by sending a signed HTTPS POST
-/// (`attempt.verify`) to the partner's endpoint, strictly parsing
-/// `{"verdict": "accepted" | "rejected" | "pending"}`, recording an evidence
-/// decision, and settling the parent attempt.
-pub async fn run_pull_check_sweep(
+/// The RPC worker leases this job and backs off between transport failures.
+/// A successful pending response finishes the job. Only an authenticated
+/// callback for the same attempt can then decide it before the deadline.
+#[rpc::job(retries = 11, backoff = exponential(30s, 60m))]
+pub async fn ask_partner(
+	cx: &rpc::JobCx,
+	check_id: Id<VerilyAppPullCheckRow>,
+	reference: Option<String>,
+) -> rpc::Result<()> {
+	let backend = cx
+		.state::<BackendHandle>()
+		.ok_or_else(|| rpc::Error::retry("backendUnavailable"))?;
+	let db = cx.db();
+	let Some(row) = VerilyAppPullCheckRow::query()
+		.filter(|r| r.id.eq(check_id) & r.status.eq("pending") & r.attempts.eq(0))
+		.first(db)
+		.await?
+	else {
+		return Ok(());
+	};
+	let response = match external::pull_target(db, &backend.0, &row).await {
+		Ok((attempt, app, link)) if row.created_at + PULL_LIFETIME > Utc::now() => {
+			let keys = job_webhook_keys(&backend.0.webhook_master, &app)
+				.ok_or_else(|| rpc::Error::retry("webhooksUnavailable"))?;
+			let payload = serde_json::json!({
+				"id": webhook_event_id(row.id.uuid()),
+				"type": "attempt.verify",
+				"attemptId": attempt.id.to_string(),
+				"actionId": attempt.action_id.to_string(),
+				"requirementId": row.requirement_id,
+				"externalUserId": link.external_user_id,
+				"subject": link.subject,
+				"reference": reference,
+				"requestedAt": row.created_at,
+			});
+			let url = app
+				.webhook_url
+				.as_deref()
+				.ok_or_else(|| rpc::Error::invalid("missingWebhook"))?;
+			let verdict = match post_pull_check(
+				url,
+				&keys,
+				Some(row.id.uuid()),
+				payload.to_string().as_bytes(),
+			)
+			.await
+			{
+				Ok((200, body)) => parse_pull_check_verdict(&body),
+				_ => None,
+			};
+			if verdict.is_none() && cx.attempt() < 12 && row.created_at + PULL_LIFETIME > Utc::now()
+			{
+				return Err(rpc::Error::retry("appUnreachable"));
+			}
+			Some((link, app, verdict))
+		}
+		Err(error) if error.status() >= 500 || error.is_contended() => return Err(error),
+		_ => None,
+	};
+	finish_pull(db, backend, &row, i64::from(cx.attempt()), response).await
+}
+
+/// A positive call count on a still-pending row means the app acknowledged
+/// the request. The RPC job owns transport retry counts until that point.
+async fn finish_pull(
 	db: &Db,
 	backend: &BackendHandle,
-) -> Result<usize, leptoskit_db::DbError> {
-	let sys_db = &db.system("verily pull check sweep");
-	let pending = VerilyAppPullCheckRow::query()
-		.filter(|r| r.status.eq("pending"))
-		.limit(25)
-		.all(sys_db)
-		.await?;
-	let mut checked = 0usize;
-
-	for mut row in pending {
-		row.attempts += 1;
-		let Some(app) = VerilyAppRow::query()
-			.filter(|a| a.id.eq(row.app_id))
-			.first(sys_db)
-			.await?
-		else {
-			"failed".clone_into(&mut row.status);
-			row.save(sys_db).await?;
-			checked += 1;
-			continue;
-		};
-		let Some(url) = app.webhook_url.as_deref().filter(|_| app.active) else {
-			"failed".clone_into(&mut row.status);
-			row.save(sys_db).await?;
-			checked += 1;
-			continue;
-		};
-		let Some(mut attempt) = Attempt::query()
-			.filter(|a| a.id.eq(row.attempt_id))
-			.first(sys_db)
-			.await?
-		else {
-			"failed".clone_into(&mut row.status);
-			row.save(sys_db).await?;
-			checked += 1;
-			continue;
-		};
-		let link = VerilyAppLinkRow::query()
-			.filter(|l| l.app_id.eq(app.id) & l.account_id.eq(attempt.participant_id))
-			.first(sys_db)
-			.await?;
-		let payload = serde_json::json!({
-			"attemptId": attempt.id.to_string(),
-			"actionId": attempt.action_id.to_string(),
-			"requirementId": row.requirement_id,
-			"externalUserId": link.map(|l| l.external_user_id),
-		});
-
-		match send_signed_pull_check(url, &app.webhook_secret, payload.to_string().as_bytes()).await
-		{
-			Ok((code, body)) if (200..300).contains(&code) => {
-				match parse_pull_check_verdict(&body) {
+	row: &VerilyAppPullCheckRow,
+	calls: i64,
+	response: Option<(VerilyAppLinkRow, VerilyAppRow, Option<PullCheckVerdict>)>,
+) -> rpc::Result<()> {
+	let tx = db.begin_serializable().await?;
+	let mut status = "failed";
+	let mut decision = None;
+	match external::pull_target(&tx, &backend.0, row).await {
+		Ok((attempt, app, link)) => {
+			if row.created_at + PULL_LIFETIME <= Utc::now() {
+				status = "rejected";
+				decision = Some((attempt, AppDecision::Expired));
+			} else if let Some((sent_link, sent_app, verdict)) = response
+				&& link.id == sent_link.id
+				&& link.account_id == sent_link.account_id
+				&& link.external_user_id == sent_link.external_user_id
+				&& link.subject == sent_link.subject
+				&& app.same_webhook_target(&sent_app)
+			{
+				match verdict {
 					Some(PullCheckVerdict::Accepted) => {
-						"verified".clone_into(&mut row.status);
-						record_pull_check_decision(
-							sys_db,
-							backend,
-							&mut attempt,
-							&row.requirement_id,
-							EvidenceDecisionStatus::Accepted,
-							"partner_verified",
-							"Confirmed by partner app.",
-						)
-						.await?;
+						status = "verified";
+						decision = Some((attempt, AppDecision::Accepted));
 					}
 					Some(PullCheckVerdict::Rejected) => {
-						"rejected".clone_into(&mut row.status);
-						record_pull_check_decision(
-							sys_db,
-							backend,
-							&mut attempt,
-							&row.requirement_id,
-							EvidenceDecisionStatus::Rejected,
-							"partner_rejected",
-							"Rejected by partner app.",
-						)
-						.await?;
+						status = "rejected";
+						decision = Some((attempt, AppDecision::Rejected));
 					}
-					Some(PullCheckVerdict::Pending) | None => {
-						if row.attempts >= 5 {
-							"failed".clone_into(&mut row.status);
-						}
-					}
-				}
-			}
-			Ok(_) | Err(_) => {
-				if row.attempts >= 5 {
-					"failed".clone_into(&mut row.status);
+					Some(PullCheckVerdict::Pending) => status = "pending",
+					None => {}
 				}
 			}
 		}
+		Err(error) if error.status() >= 500 || error.is_contended() => return Err(error),
+		Err(_) => {}
+	}
+	let changed = VerilyAppPullCheckRow::update()
+		.filter(|r| {
+			r.id.eq(row.id)
+				& r.status.eq("pending")
+				& r.attempts.eq(row.attempts)
+				& r.app_id.eq(row.app_id)
+				& r.attempt_id.eq(row.attempt_id)
+				& r.requirement_id.eq(row.requirement_id.clone())
+		})
+		.set(|r| r.attempts, calls)
+		.set(|r| r.status, status)
+		.run(&tx)
+		.await?;
+	if changed == 1
+		&& let Some((mut attempt, outcome)) = decision
+	{
+		external::decide(
+			&tx,
+			&backend.0,
+			&mut attempt,
+			&row.requirement_id,
+			outcome,
+			None,
+		)
+		.await?;
+	}
+	tx.commit().await?;
+	Ok(())
+}
 
-		row.save(sys_db).await?;
+/// Expire unanswered checks and retire invalid legacy rows. Only a leased
+/// job with the original link may send a request, never the recovery sweep.
+pub async fn run_pull_check_sweep(db: &Db, backend: &BackendHandle) -> Result<usize, DbError> {
+	let db = &db.system("verily pull check sweep");
+	let cutoff = Utc::now() - PULL_LIFETIME;
+	let pending = VerilyAppPullCheckRow::query()
+		.filter(|r| r.status.eq("pending") & (r.created_at.lte(cutoff) | r.attempts.eq(0)))
+		.order_by(|r| r.created_at.asc())
+		.limit(25)
+		.all(db)
+		.await?;
+	let mut checked = 0;
+	for row in pending {
+		if row.created_at > cutoff {
+			match external::pull_target(db, &backend.0, &row).await {
+				Ok(_) => continue,
+				Err(error) if error.status() >= 500 || error.is_contended() => {
+					return Err(DbError::Query(Box::new(error)));
+				}
+				Err(_) => {}
+			}
+		}
+		finish_pull(db, backend, &row, row.attempts, None)
+			.await
+			.map_err(|error| DbError::Query(Box::new(error)))?;
 		checked += 1;
 	}
 	Ok(checked)
-}
-
-async fn record_pull_check_decision(
-	sys_db: &impl leptoskit_db::Connection,
-	backend: &BackendHandle,
-	attempt: &mut Attempt,
-	requirement_key: &str,
-	decision_status: EvidenceDecisionStatus,
-	reason_code: &str,
-	summary: &str,
-) -> Result<(), leptoskit_db::DbError> {
-	let evidence = match Evidence::query()
-		.filter(|e| e.attempt_id.eq(attempt.id) & e.requirement_key.eq(requirement_key.to_owned()))
-		.first(sys_db)
-		.await?
-	{
-		Some(existing) => existing,
-		None => {
-			NewEvidence {
-				attempt_id: attempt.id,
-				requirement_key: requirement_key.to_owned(),
-				kind: "external_app".to_owned(),
-				storage_path: None,
-				storage_version_id: None,
-				mime_type: None,
-				sha256_digest: None,
-				byte_length: None,
-				provenance_level: "basic".to_owned(),
-				capture_manifest: None,
-				capture_signature: None,
-				capture_public_key: None,
-				capture_key_id: None,
-				capture_key_storage: None,
-				captured_at: Utc::now(),
-			}
-			.insert(sys_db)
-			.await?
-		}
-	};
-	let _ = crate::serve::record_decision(
-		sys_db,
-		evidence.id,
-		decision_status,
-		"partner-pull-check",
-		reason_code,
-		None,
-		summary,
-	)
-	.await;
-	let _ = crate::serve::settle(sys_db, &backend.0, attempt).await;
-	Ok(())
 }
 
 /// Deletes expired private evidence objects from storage past 7 days (or 30 days
@@ -1097,8 +1233,8 @@ pub async fn run_evidence_retention_sweep_at(
 pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 	let db = cx.db().clone();
 	let _ = run_cleanup_sweeps(&db).await;
-	let _ = run_webhook_delivery_sweep(&db).await;
 	if let Some(backend) = cx.state::<BackendHandle>() {
+		let _ = deliver_webhooks(&db, &backend.0.webhook_master).await;
 		let _ = run_evidence_verification_sweep(&db, backend).await;
 		let _ = run_pull_check_sweep(&db, backend).await;
 		let _ = run_payout_recovery_sweep(&db, backend).await;
@@ -1123,8 +1259,33 @@ pub fn start_worker(db: Db, backend: BackendHandle) -> rpc::server::JobsHandle {
 
 #[cfg(test)]
 mod tests {
+	use serde_json::json;
+
 	use super::*;
+	use crate::partner_http::ReceiptSigner;
 	use crate::schema::NewAppAttestKeyRow;
+
+	#[test]
+	fn queued_receipts_cannot_replay_an_old_account_id_fallback() {
+		let signer = ReceiptSigner::development();
+		let delivery = |subject: &str, external: Option<&str>| {
+			let receipt = signer.sign_jws(&json!({"sub": subject}));
+			json!({"receipt":receipt,"externalSubject":external})
+		};
+		assert!(!shareable_delivery(&delivery(
+			&uuid::Uuid::new_v4().to_string(),
+			None
+		)));
+		assert!(shareable_delivery(&delivery(
+			"member_99",
+			Some("member_99")
+		)));
+		assert!(shareable_delivery(&delivery(
+			"vls_AAAAAAAAAAAAAAAAAAAAAA",
+			None
+		)));
+		assert!(shareable_delivery(&json!({"event":"attempt.verified"})));
+	}
 
 	#[tokio::test]
 	async fn app_attest_receipt_refresh_preserves_counter_and_discards_stale_responses() {

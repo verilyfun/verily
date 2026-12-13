@@ -1,38 +1,43 @@
-//! Partner Verily App detail screen, `/apps/:app`: webhook settings, API key
-//! rotation, redirect URIs, and recent webhook delivery logs.
+//! Owner settings for one partner App, including one-time credential reveals.
 
 use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
-use leptoskit::query::use_mutation;
-use leptoskit::rpc::client::mutation_scope;
+use leptoskit::query::use_query_client;
+use leptoskit::reactive::Executor;
+use leptoskit::rpc::FnError;
+use leptoskit::rpc::client::CallOptions;
+use leptoskit::rpc::client::call_with;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
+
 use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 
-use super::index::app_status;
-use super::index::plain_code;
-use super::index::selectable_code;
-use super::index::webhook_preview;
+use super::index::{app_status, plain_code, selectable_code, webhook_preview};
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::VerilyAppDeliveryRow;
+use crate::model::VerilyAppKey;
+use crate::model::VerilyAppRow;
 use crate::ops::AddAppRedirectUri;
 use crate::ops::ListAppDeliveries;
 use crate::ops::ListMyApps;
+use crate::ops::RemoveAppRedirectUri;
+use crate::ops::RevokeAppKey;
 use crate::ops::RotateAppKey;
+use crate::ops::RotateAppWebhookSecret;
 use crate::ops::UpdateApp;
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::state::remember;
 use crate::theme;
-use crate::theme::Role;
 
 /// `/apps/:app`.
 #[derive(leptoskit_router::Route, Clone, Debug, PartialEq)]
@@ -40,289 +45,502 @@ pub struct AppDetail {
 	pub app: String,
 }
 
+#[derive(Clone)]
+enum Change {
+	Update(UpdateApp),
+	NewKey,
+	Add(String),
+	Revoke(VerilyAppKey),
+	Remove(String),
+	RotateSecret,
+}
+
+#[derive(Clone)]
+enum Panel {
+	Ready,
+	Confirm(Change),
+	Pending,
+	Saved,
+	Failed,
+	Key(String),
+	Secret(String),
+}
+
+// Direct calls keep credentials out of query snapshots, mutation caches,
+// offline replay and idempotency receipts. Only this visit holds the answer.
+async fn apply(app_id: String, change: Change) -> Result<Panel, FnError> {
+	let options = CallOptions::new();
+	match change {
+		Change::Update(edit) => {
+			let updated = call_with(edit, options).await?;
+			Ok(if updated.active {
+				Panel::Saved
+			} else {
+				Panel::Ready
+			})
+		}
+		Change::NewKey => {
+			let result = call_with(RotateAppKey { app_id }, options).await?;
+			Ok(Panel::Key(result.api_key_once))
+		}
+		Change::Add(uri) => {
+			call_with(AddAppRedirectUri { app_id, uri }, options).await?;
+			Ok(Panel::Ready)
+		}
+		Change::Revoke(key) => {
+			call_with(
+				RevokeAppKey {
+					app_id,
+					key_id: key.id,
+				},
+				options,
+			)
+			.await?;
+			Ok(Panel::Ready)
+		}
+		Change::Remove(uri) => {
+			call_with(RemoveAppRedirectUri { app_id, uri }, options).await?;
+			Ok(Panel::Ready)
+		}
+		Change::RotateSecret => {
+			let result = call_with(RotateAppWebhookSecret { app_id }, options).await?;
+			Ok(Panel::Secret(result.webhook_secret_once))
+		}
+	}
+}
+
 /// Manages one partner Verily App.
 #[component]
 pub fn Page(route: &AppDetail, navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
-	let app_id = route.app.clone();
-	let key_prefix = format!("app_detail.{app_id}");
 	let apps = use_rpc_query(|| ListMyApps {});
-	let deliveries = use_rpc_query({
-		let app_id = app_id.clone();
-		move || ListAppDeliveries {
-			app_id: app_id.clone(),
-		}
-	});
-	let name_input = remember(&format!("{key_prefix}.name"), String::new);
-	let webhook_input = remember(&format!("{key_prefix}.webhook"), String::new);
-	let redirect_input = remember(&format!("{key_prefix}.redirect"), String::new);
-	let hydrated = remember(&format!("{key_prefix}.hydrated"), || false);
-	let notice = remember(&format!("{key_prefix}.notice"), String::new);
-	let rotated_key = remember(&format!("{key_prefix}.rotated"), String::new);
-
+	let back = navigation.clone();
 	let current = apps
 		.data()
-		.and_then(|rows| rows.into_iter().find(|r| r.id == app_id));
-	if let Some(ref app) = current
-		&& !hydrated.get()
-	{
-		name_input.set(app.name.clone());
-		webhook_input.set(app.webhook_url.clone().unwrap_or_default());
-		hydrated.set(true);
-	}
-
-	let update = use_mutation(mutation_scope::<UpdateApp>().with_on_success_async(
-		move |args| async move {
-			notice.set(l10n.apps_webhook_saved().to_owned());
-			args.client
-				.invalidate_scope(&query_scope::<ListMyApps>())
-				.await;
-		},
-	));
-	let rotate = use_mutation(mutation_scope::<RotateAppKey>().with_on_success_async(
-		move |args| async move {
-			rotated_key.set(args.data.api_key_once);
-			args.client
-				.invalidate_scope(&query_scope::<ListMyApps>())
-				.await;
-		},
-	));
-	let add_redirect = use_mutation(mutation_scope::<AddAppRedirectUri>().with_on_success_async(
-		move |args| async move {
-			redirect_input.set(String::new());
-			args.client
-				.invalidate_scope(&query_scope::<ListMyApps>())
-				.await;
-		},
-	));
-
-	let back = navigation.clone();
-	let save_id = app_id.clone();
-	let rotate_id = app_id.clone();
-	let redirect_id = app_id.clone();
-	let active = current.as_ref().map(|a| a.active).unwrap_or(true);
+		.and_then(|rows| rows.into_iter().find(|r| r.id == route.app));
 	let heading = current
 		.as_ref()
 		.map(|a| a.name.clone())
-		.unwrap_or_else(|| l10n.apps_title().to_owned());
-	let redirects = current
-		.as_ref()
-		.map(|a| a.redirect_uris.clone())
-		.unwrap_or_default();
-
-	chrome::Page::builder()
-		.children(
-			Fragment::new().with(
-				View()
-					.class("w-full max-w-2xl self-center flex flex-col gap-6")
-					.child(
-						View()
-							.class(theme::STACK)
-							.child(chrome::Heading(heading, None))
-							.children(current.as_ref().map(|app| {
-								View()
-									.class("flex flex-col gap-2")
-									.child(app_status(app.active, 749))
-									.child(plain_code(app.slug.clone()))
-							}))
-							.children(Fragment::new().with(if !active {
-								Some(chrome::RoleCard(
-									Role::Review,
-									750,
-									Fragment::new().with(chrome::Body(l10n.apps_revoked_notice())),
-								))
-							} else {
-								None
-							}))
-							.child(
-								chrome::Quiet::builder()
-									.label(l10n.apps_back_to_apps())
-									.on_press(move || back.navigate(Route::Apps))
-									.seed(751)
-									.build(),
-							),
-					)
-					.child(chrome::Card(
-						753,
-						Fragment::new()
-							.with(chrome::Title(l10n.apps_webhook_heading()))
-							.with(chrome::Muted(l10n.apps_webhook_body()))
-							.with(
-								chrome::Field::builder()
-									.label(l10n.apps_name_label())
-									.value(name_input.get())
-									.on_change(move |next| name_input.set(next.to_owned()))
-									.seed(755)
-									.build(),
-							)
-							.with(
-								chrome::Field::builder()
-									.label(l10n.apps_webhook_label())
-									.placeholder(l10n.apps_webhook_hint())
-									.value(webhook_input.get())
-									.on_change(move |next| webhook_input.set(next.to_owned()))
-									.seed(757)
-									.build(),
-							)
-							.with(webhook_preview(&webhook_input.get()))
-							.with(
-								chrome::Primary::builder()
-									.label(l10n.apps_webhook_save())
-									.disabled(update.is_pending())
-									.on_press(move || {
-										let raw = webhook_input.get();
-										let url = raw.trim();
-										update.mutate(UpdateApp {
-											app_id: save_id.clone(),
-											name: name_input.get().trim().to_owned(),
-											webhook_url: (!url.is_empty()).then(|| url.to_owned()),
-											active,
-										});
-									})
-									.seed(759)
-									.build(),
-							)
-							.with((!notice.get().is_empty()).then(|| chrome::Body(notice.get()))),
-					))
-					.child(
-						View()
-							.class(theme::STACK)
-							.child(
-								View()
-									.class(
-										"flex flex-row flex-wrap items-center justify-between gap-3",
-									)
-									.child(chrome::Title(l10n.apps_keys_heading()))
-									.child(
-										chrome::Quiet::builder()
-											.label(l10n.apps_new_key())
-											.disabled(rotate.is_pending())
-											.on_press(move || {
-												rotate.mutate(RotateAppKey {
-													app_id: rotate_id.clone(),
-												});
-											})
-											.seed(763)
-											.build(),
-									),
-							)
-							.children(
-								current
-									.as_ref()
-									.map(|app| chrome::Body(l10n.apps_key_body(&app.name))),
-							)
-							.children((!rotated_key.get().is_empty()).then(|| {
-								chrome::RoleCard(
-									Role::Review,
-									765,
-									Fragment::new()
-										.with(chrome::Title(l10n.apps_key_title()))
-										.with(chrome::Body(l10n.apps_key_warning()))
-										.with(selectable_code(
-											rotated_key.get(),
-											l10n.apps_key_title(),
-										))
-										.with(
-											chrome::Quiet::builder()
-												.label(l10n.apps_key_saved())
-												.on_press(move || rotated_key.set(String::new()))
-												.seed(767)
-												.build(),
-										),
-								)
-							})),
-					)
-					.child(chrome::Card(
-						769,
-						Fragment::new()
-							.with(chrome::Title(l10n.apps_redirect_heading()))
-							.with(chrome::Muted(l10n.apps_redirect_body()))
-							.with(if redirects.is_empty() {
-								chrome::Muted(l10n.apps_redirect_empty())
-							} else {
-								let items = redirects
-									.into_iter()
-									.map(|uri| selectable_code(uri, l10n.apps_redirect_label()))
-									.collect::<Vec<_>>();
-								View()
-									.class(theme::STACK)
-									.children(Fragment::new().with(items))
-							})
-							.with(
-								chrome::Field::builder()
-									.label(l10n.apps_redirect_label())
-									.placeholder(l10n.apps_redirect_hint())
-									.value(redirect_input.get())
-									.on_change(move |next| redirect_input.set(next.to_owned()))
-									.seed(771)
-									.build(),
-							)
-							.with(
-								chrome::Quiet::builder()
-									.label(l10n.apps_redirect_add())
-									.disabled(add_redirect.is_pending())
-									.on_press(move || {
-										let uri = redirect_input.get().trim().to_owned();
-										if !uri.is_empty() {
-											add_redirect.mutate(AddAppRedirectUri {
-												app_id: redirect_id.clone(),
-												uri,
-											});
-										}
-									})
-									.seed(773)
-									.build(),
-							),
-					))
-					.child(
-						View()
-							.class(theme::STACK)
-							.child(WiredDivider::builder().seed(775).theme(theme::PEN).build())
-							.child(
-								View()
-									.class("flex flex-col gap-1")
-									.child(chrome::Title(l10n.apps_deliveries_heading()))
-									.child(sketches::underline(112.0, 777, verily_ink::INK_TONE)),
-							)
-							.child(chrome::Muted(l10n.apps_deliveries_body()))
-							.child(
-								View()
-									.class("w-full min-w-0")
-									.child(Show(
-										move || deliveries.is_loading(),
-										move || chrome::Loading(l10n.apps_deliveries_loading()),
-									))
-									.child(Show(
-										move || deliveries.is_error(),
-										move || {
-											chrome::Failed(
-												l10n.apps_deliveries_failed(),
-												l10n.dialog_retry(),
-												move || {
-													deliveries.refetch();
-												},
-											)
-										},
-									))
-									.child(Show(
-										move || {
-											deliveries.data().is_some_and(|rows| rows.is_empty())
-										},
-										move || chrome::Muted(l10n.apps_deliveries_empty()),
-									))
-									.child(
-										For(
-											move || deliveries.data().unwrap_or_default(),
-											|row: &VerilyAppDeliveryRow| row.id.clone(),
-											DeliveryCard,
-										)
-										.class(theme::STACK),
-									),
-							),
-					),
-			),
+		.unwrap_or_else(|| l10n.apps_title().into());
+	let body = if apps.is_error() {
+		chrome::Failed(
+			l10n.apps_load_failed_title(),
+			l10n.dialog_retry(),
+			move || {
+				apps.refetch();
+			},
 		)
-		.build()
+	} else if let Some(app) = &current {
+		detail(app)
+	} else if apps.is_loading() {
+		chrome::Loading(l10n.apps_loading())
+	} else {
+		chrome::Body(l10n.error_not_found())
+	};
+	chrome::Page(
+		Fragment::new().with(
+			View()
+				.class("w-full max-w-2xl self-center flex flex-col gap-6")
+				.child(
+					View()
+						.class(theme::STACK)
+						.child(chrome::Heading(heading, None))
+						.children(current.as_ref().map(|app| {
+							View()
+								.class("flex flex-col gap-2")
+								.child(app_status(app.active, 749))
+								.child(plain_code(app.slug.clone()))
+						}))
+						.child(chrome::Quiet(
+							l10n.apps_back_to_apps(),
+							move || back.navigate(Route::Apps),
+							false,
+							751,
+						)),
+				)
+				.child(body),
+		),
+	)
+}
+
+fn detail(app: &VerilyAppRow) -> Element {
+	let client = use_query_client();
+	let panel = remember("app_detail.panel", || Panel::Ready);
+	let visit = crate::partner_visit_active();
+	let redirect = remember("app_detail.redirect", String::new);
+	let app_id = app.id.clone();
+	let submit = move |change| {
+		if visit.try_get() != Some(true)
+			|| !matches!(
+				panel.try_get(),
+				Some(Panel::Ready | Panel::Confirm(_) | Panel::Saved | Panel::Failed)
+			) {
+			return;
+		}
+		panel.set(Panel::Pending);
+		let app_id = app_id.clone();
+		let client = client.clone();
+		Executor::spawn_local(async move {
+			let adding = matches!(change, Change::Add(_));
+			let result = apply(app_id, change).await;
+			// A secret never changes the list. Keep the reveal independent of
+			// refetch failures, and settle destructive edits before enabling controls.
+			if !matches!(result, Ok(Panel::Secret(_))) {
+				client.invalidate_scope(&query_scope::<ListMyApps>()).await;
+			}
+			if visit.try_get() == Some(true) && matches!(panel.try_get(), Some(Panel::Pending)) {
+				if adding && result.is_ok() {
+					redirect.set(String::new());
+				}
+				panel.set(result.unwrap_or(Panel::Failed));
+			}
+		});
+	};
+	View()
+		.class(theme::STACK)
+		.child(controls(app, panel, redirect, submit))
+		.child(deliveries(app.id.clone()))
+}
+
+fn controls(
+	app: &VerilyAppRow,
+	panel: RwSignal<Panel>,
+	redirect: RwSignal<String>,
+	submit: impl Fn(Change) + Clone + Send + Sync + 'static,
+) -> Element {
+	let l10n = use_l10n();
+	if !app.active {
+		return View()
+			.class(theme::STACK)
+			.child(chrome::RoleCard(
+				crate::theme::Role::Review,
+				750,
+				Fragment::new().with(chrome::Body(l10n.apps_revoked_notice())),
+			))
+			.child(keys(app, panel, submit));
+	}
+	let mut body = View().class(theme::STACK);
+	match panel.get() {
+		Panel::Confirm(change) => return confirmation(change, panel, submit),
+		Panel::Key(value) => {
+			return reveal(l10n.apps_key_title(), l10n.apps_key_warning(), value, panel);
+		}
+		Panel::Secret(value) => {
+			return reveal(
+				l10n.apps_secret_title(),
+				l10n.apps_secret_warning(),
+				value,
+				panel,
+			);
+		}
+		Panel::Pending => return chrome::Loading(l10n.apps_loading()),
+		Panel::Failed => body = body.child(chrome::Body(l10n.error_generic())),
+		Panel::Saved => body = body.child(chrome::Body(l10n.apps_webhook_saved())),
+		Panel::Ready => {}
+	}
+	let revoke = UpdateApp {
+		app_id: app.id.clone(),
+		name: app.name.clone(),
+		webhook_url: app.webhook_url.clone(),
+		active: false,
+	};
+	body.child(webhook(app, panel, submit.clone()))
+		.child(keys(app, panel, submit.clone()))
+		.child(redirects(app, panel, redirect, submit))
+		.child(chrome::Quiet(
+			l10n.apps_revoke_app(),
+			move || {
+				panel.set(Panel::Confirm(Change::Update(revoke.clone())));
+			},
+			false,
+			779,
+		))
+}
+
+fn reveal(title: &str, warning: &str, value: String, panel: RwSignal<Panel>) -> Element {
+	chrome::Card(
+		765,
+		Fragment::new()
+			.with(chrome::Title(title))
+			.with(chrome::Muted(warning))
+			.with(selectable_code(value, title))
+			.with(chrome::Quiet(
+				use_l10n().apps_key_saved(),
+				move || panel.set(Panel::Ready),
+				false,
+				767,
+			)),
+	)
+}
+
+fn confirmation(
+	change: Change,
+	panel: RwSignal<Panel>,
+	submit: impl Fn(Change) + Send + Sync + 'static,
+) -> Element {
+	let l10n = use_l10n();
+	let (title, body, label) = match &change {
+		Change::Update(edit) if !edit.active => (
+			l10n.apps_revoke_app_title(&edit.name),
+			l10n.apps_revoke_app_body().into(),
+			l10n.apps_revoke_confirm(),
+		),
+		Change::Update(edit) => (
+			l10n.apps_webhook_remove().into(),
+			edit.name.clone(),
+			l10n.apps_redirect_remove_confirm(),
+		),
+		Change::Revoke(key) => (
+			l10n.apps_revoke_key_title().into(),
+			l10n.apps_revoke_key_body(&key.prefix),
+			l10n.apps_revoke_confirm(),
+		),
+		Change::Remove(uri) => (
+			l10n.apps_redirect_remove_title().into(),
+			l10n.apps_redirect_remove_body(uri),
+			l10n.apps_redirect_remove_confirm(),
+		),
+		Change::RotateSecret => (
+			l10n.apps_secret_rotate().into(),
+			l10n.apps_secret_help().into(),
+			l10n.apps_secret_rotate(),
+		),
+		Change::Add(_) | Change::NewKey => {
+			unreachable!("only destructive changes require confirmation")
+		}
+	};
+	chrome::Card(
+		781,
+		Fragment::new()
+			.with(chrome::Title(title))
+			.with(chrome::Body(body))
+			.with(chrome::Quiet(
+				l10n.dialog_cancel(),
+				move || panel.set(Panel::Ready),
+				false,
+				783,
+			))
+			.with(chrome::Primary(
+				label,
+				move || submit(change.clone()),
+				false,
+				785,
+			)),
+	)
+}
+
+fn webhook(
+	app: &VerilyAppRow,
+	panel: RwSignal<Panel>,
+	submit: impl Fn(Change) + Send + Sync + 'static,
+) -> Element {
+	let l10n = use_l10n();
+	let name = remember("app_detail.name", || app.name.clone());
+	let webhook = remember("app_detail.webhook", || {
+		app.webhook_url.clone().unwrap_or_default()
+	});
+	let app_id = app.id.clone();
+	let configured = app.webhook_url.is_some();
+	chrome::Card(
+		753,
+		Fragment::new()
+			.with(chrome::Title(l10n.apps_webhook_heading()))
+			.with(chrome::Muted(l10n.apps_webhook_body()))
+			.with(chrome::Field(
+				l10n.apps_name_label(),
+				name.get(),
+				move |next| name.set(next.to_owned()),
+				None,
+				false,
+				755,
+			))
+			.with(chrome::Field(
+				l10n.apps_webhook_label(),
+				webhook.get(),
+				move |next| webhook.set(next.to_owned()),
+				Some(l10n.apps_webhook_hint().into()),
+				false,
+				757,
+			))
+			.with(webhook_preview(&webhook.get()))
+			.with(chrome::Primary(
+				l10n.apps_webhook_save(),
+				move || {
+					let raw = webhook.get();
+					let url = raw.trim();
+					let edit = Change::Update(UpdateApp {
+						app_id: app_id.clone(),
+						name: name.get().trim().to_owned(),
+						webhook_url: (!url.is_empty()).then(|| url.to_owned()),
+						active: true,
+					});
+					if configured && url.is_empty() {
+						panel.set(Panel::Confirm(edit));
+					} else {
+						submit(edit);
+					}
+				},
+				false,
+				759,
+			))
+			.with(chrome::Quiet(
+				l10n.apps_secret_rotate(),
+				move || panel.set(Panel::Confirm(Change::RotateSecret)),
+				false,
+				760,
+			)),
+	)
+}
+
+fn keys(
+	app: &VerilyAppRow,
+	panel: RwSignal<Panel>,
+	submit: impl Fn(Change) + Send + Sync + 'static,
+) -> Element {
+	let l10n = use_l10n();
+	let mut body = View()
+		.class(theme::STACK)
+		.child(chrome::Title(l10n.apps_keys_heading()));
+	if app.keys.is_empty() {
+		body = body.child(chrome::Muted(l10n.apps_active_keys(0)));
+	}
+	for key in &app.keys {
+		if key.revoked || !app.active {
+			body = body
+				.child(plain_code(key.prefix.clone()))
+				.child(chrome::Muted(l10n.apps_status_revoked()));
+		} else {
+			let key = key.clone();
+			let seed = chrome::seed_for(&key.id);
+			body = body.child(chrome::Quiet(
+				l10n.apps_revoke_key_tooltip(&key.prefix),
+				move || panel.set(Panel::Confirm(Change::Revoke(key.clone()))),
+				false,
+				seed,
+			));
+		}
+	}
+	if app.active && app.keys.iter().filter(|key| !key.revoked).count() >= 2 {
+		body = body.child(chrome::Muted(l10n.apps_key_limit()));
+	} else if app.active {
+		body = body.child(chrome::Quiet(
+			l10n.apps_new_key(),
+			move || submit(Change::NewKey),
+			false,
+			763,
+		));
+	}
+	chrome::Card(761, Fragment::new().with(body))
+}
+
+fn redirects(
+	app: &VerilyAppRow,
+	panel: RwSignal<Panel>,
+	redirect: RwSignal<String>,
+	submit: impl Fn(Change) + Send + Sync + 'static,
+) -> Element {
+	let l10n = use_l10n();
+	let mut body = View()
+		.class(theme::STACK)
+		.child(chrome::Title(l10n.apps_redirect_heading()))
+		.child(chrome::Muted(l10n.apps_redirect_body()));
+	if app.redirect_uris.is_empty() {
+		body = body.child(chrome::Muted(l10n.apps_redirect_empty()));
+	}
+	for uri in &app.redirect_uris {
+		let seed = chrome::seed_for(uri);
+		let uri = uri.clone();
+		let label = l10n.apps_redirect_remove_tooltip(&uri);
+		body = body
+			.child(selectable_code(uri.clone(), l10n.apps_redirect_label()))
+			.child(
+				chrome::Quiet(
+					l10n.apps_redirect_remove_confirm(),
+					move || panel.set(Panel::Confirm(Change::Remove(uri.clone()))),
+					false,
+					seed,
+				)
+				.aria_label(label),
+			);
+	}
+	let duplicate = app
+		.redirect_uris
+		.iter()
+		.any(|uri| uri == redirect.get().trim());
+	chrome::Card(
+		769,
+		Fragment::new()
+			.with(body)
+			.with(chrome::Field(
+				l10n.apps_redirect_label(),
+				redirect.get(),
+				move |next| redirect.set(next.to_owned()),
+				Some(l10n.apps_redirect_hint().into()),
+				false,
+				771,
+			))
+			.with(duplicate.then(|| chrome::Body(l10n.apps_redirect_duplicate())))
+			.with(chrome::Quiet(
+				l10n.apps_redirect_add(),
+				move || {
+					let uri = redirect.get().trim().to_owned();
+					if !uri.is_empty() {
+						submit(Change::Add(uri));
+					}
+				},
+				duplicate || redirect.get().trim().is_empty(),
+				773,
+			)),
+	)
+}
+
+fn deliveries(app_id: String) -> Element {
+	let l10n = use_l10n();
+	let deliveries = use_rpc_query(move || ListAppDeliveries {
+		app_id: app_id.clone(),
+	});
+	View()
+		.class(theme::STACK)
+		.child(WiredDivider::builder().seed(775).theme(theme::PEN).build())
+		.child(
+			View()
+				.class("flex flex-col gap-1")
+				.child(chrome::Title(l10n.apps_deliveries_heading()))
+				.child(sketches::underline(112.0, 777, verily_ink::INK_TONE)),
+		)
+		.child(chrome::Muted(l10n.apps_deliveries_body()))
+		.child(
+			View()
+				.class("w-full min-w-0")
+				.child(Show(
+					move || deliveries.is_loading(),
+					move || chrome::Loading(l10n.apps_deliveries_loading()),
+				))
+				.child(Show(
+					move || deliveries.is_error(),
+					move || {
+						chrome::Failed(
+							l10n.apps_deliveries_failed(),
+							l10n.dialog_retry(),
+							move || {
+								deliveries.refetch();
+							},
+						)
+					},
+				))
+				.child(Show(
+					move || deliveries.data().is_some_and(|rows| rows.is_empty()),
+					move || chrome::Muted(l10n.apps_deliveries_empty()),
+				))
+				.child(
+					For(
+						move || deliveries.data().unwrap_or_default(),
+						|row: &VerilyAppDeliveryRow| row.id.clone(),
+						DeliveryCard,
+					)
+					.class(theme::STACK),
+				),
+		)
 }
 
 #[component]
@@ -346,4 +564,143 @@ fn DeliveryCard(row: VerilyAppDeliveryRow) -> Element {
 		.child(chrome::Body(l10n.apps_delivery_event(&row.event_type)))
 		.child(chrome::Muted(answer))
 		.child(WiredDivider::builder().seed(seed).theme(theme::PEN).build())
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+	use std::sync::Mutex;
+
+	use leptoskit::reactive::Owner;
+	use leptoskit_testing::Finder;
+
+	use super::*;
+	use crate::partner_test::{button, credential_count, tester};
+
+	fn app(active: bool) -> VerilyAppRow {
+		VerilyAppRow {
+			id: "first".into(),
+			name: "Hiker".into(),
+			slug: "hiker".into(),
+			active,
+			webhook_url: None,
+			key_prefix: "vk_current".into(),
+			keys: vec![
+				VerilyAppKey {
+					id: "old".into(),
+					prefix: "vk_old".into(),
+					revoked: true,
+				},
+				VerilyAppKey {
+					id: "current".into(),
+					prefix: "vk_current".into(),
+					revoked: false,
+				},
+			],
+			redirect_uris: vec!["demo://return".into()],
+		}
+	}
+
+	#[test]
+	fn destructive_changes_wait_for_confirmation_and_cancel_discards_the_selection() {
+		for (action, confirm) in [
+			("Revoke vk_current", "Revoke"),
+			("Revoke this App", "Revoke"),
+			("Remove demo://return", "Remove"),
+			("Rotate secret", "Rotate secret"),
+		] {
+			let sent = Arc::new(Mutex::new(Vec::new()));
+			let seen = sent.clone();
+			let mut ui = tester(move || {
+				let seen = seen.clone();
+				controls(
+					&app(true),
+					remember("panel", || Panel::Ready),
+					remember("uri", String::new),
+					move |change| seen.lock().unwrap().push(change),
+				)
+			});
+			ui.resize(390.0, 2400.0).unwrap();
+			assert!(ui.find_all(&button("Revoke vk_old")).is_empty());
+			ui.tap(&button(action)).unwrap();
+			ui.tap(&button("Cancel")).unwrap();
+			ui.tap(&button(action)).unwrap();
+			assert!(sent.lock().unwrap().is_empty());
+			ui.tap(&button(confirm)).unwrap();
+			let changes = sent.lock().unwrap();
+			assert!(match changes.as_slice() {
+				[Change::Revoke(key)] => action == "Revoke vk_current" && key.id == "current",
+				[Change::Update(edit)] =>
+					action == "Revoke this App" && edit.app_id == "first" && !edit.active,
+				[Change::Remove(uri)] => action == "Remove demo://return" && uri == "demo://return",
+				[Change::RotateSecret] => action == "Rotate secret",
+				_ => false,
+			});
+		}
+	}
+
+	#[test]
+	fn revoked_apps_keep_key_history_without_edit_controls() {
+		let ui = tester(|| {
+			controls(
+				&app(false),
+				remember("panel", || Panel::Ready),
+				remember("uri", String::new),
+				|_| panic!(),
+			)
+		});
+		assert!(ui.find(&Finder::text("vk_current")).is_ok());
+		for label in [
+			"Revoke vk_current",
+			"Revoke this App",
+			"New key",
+			"Save changes",
+			"Rotate secret",
+			"Add address",
+		] {
+			assert!(ui.find_all(&button(label)).is_empty());
+		}
+	}
+
+	#[test]
+	fn dismissing_the_reveal_drops_the_value_on_the_next_render() {
+		let mut ui = tester(|| {
+			controls(
+				&app(true),
+				remember("panel", || Panel::Secret("synthetic-once".into())),
+				remember("uri", String::new),
+				|_| panic!(),
+			)
+		});
+		let count = |ui: &leptoskit_testing::WidgetTester| {
+			credential_count(ui, "Save your signing secret", "synthetic-once")
+		};
+		assert_eq!(count(&ui), 1);
+		ui.tap(&button("I've saved it")).unwrap();
+		ui.pump();
+		assert_eq!(count(&ui), 0);
+	}
+
+	#[test]
+	fn navigating_between_apps_drops_the_old_visit_and_its_pending_reveal() {
+		crate::test_runtime::install();
+		Owner::new().with(|| {
+			let shared = crate::Shared::new();
+			let first = Route::AppDetail(AppDetail {
+				app: "first".into(),
+			});
+			let navigation = Navigation::new(first.clone());
+			let _ = crate::route(&shared, &navigation);
+			let panel = remember("app_detail.panel", || Panel::Pending);
+			let _ = crate::route(&shared, &navigation);
+			assert!(matches!(panel.try_get(), Some(Panel::Pending)));
+			navigation.replace(Route::AppDetail(AppDetail {
+				app: "second".into(),
+			}));
+			let _ = crate::route(&shared, &navigation);
+			navigation.replace(first);
+			let _ = crate::route(&shared, &navigation);
+			assert!(panel.try_get().is_none());
+		});
+	}
 }

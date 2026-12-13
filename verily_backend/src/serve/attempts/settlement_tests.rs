@@ -129,7 +129,10 @@ async fn stale_pool_retry_counts_reserves_and_notifies_once() {
 		name: "Partner".into(),
 		slug: "partner".into(),
 		webhook_url: Some("https://example.invalid/webhook".into()),
-		webhook_secret: "test".into(),
+		legacy_webhook_secret: Some("test".into()),
+		webhook_secret_version: 0,
+		webhook_secret_rotated_at: None,
+		webhook_key_id: None,
 		active: true,
 	}
 	.insert(&db)

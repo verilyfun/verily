@@ -27,6 +27,7 @@ mod secrets;
 #[cfg(debug_assertions)]
 mod seed;
 pub mod serve;
+mod webhook;
 
 use std::path::PathBuf;
 use std::sync::Arc;

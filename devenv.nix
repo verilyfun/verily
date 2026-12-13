@@ -482,6 +482,7 @@ in
         export AUTH_ENCRYPTION_KEYS="2026-12:''${key_b64}"
         export VERILY_ABUSE_RISK_SALT="$(secret 32)"
         export VERILY_RECEIPT_SIGNING_PRIVATE_KEY="$(secret 32)"
+        export VERILY_WEBHOOK_SIGNING_MASTER_KEY="$(secret 32)"
         export VERILY_EVIDENCE_STORAGE_MODE="b2"
         export VERILY_B2_ENDPOINT="https://s3.us-west-004.backblazeb2.com"
         export VERILY_B2_REGION="us-west-004"

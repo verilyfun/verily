@@ -32,13 +32,14 @@ use verily_api::AttemptStatus;
 use verily_api::DraftInput;
 use verily_api::ProofKind;
 use verily_app::ops::AddAppRedirectUri;
-use verily_app::ops::ApproveAppLink;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CompleteAttempt;
 use verily_app::ops::ConfirmMediaUpload;
 use verily_app::ops::CreateApp;
 use verily_app::ops::CreateQrChallenge;
+use verily_app::ops::DecideAppLink;
+use verily_app::ops::DescribeAppLink;
 use verily_app::ops::GetAction;
 use verily_app::ops::GetDraft;
 use verily_app::ops::ListAvailableActions;
@@ -598,18 +599,40 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	.unwrap();
 
 	// 3. Approve link -> partner exchanges code over HTTP Bearer API!
-	let exchange_view = leptoskit_rpc::server::call_as(
+	let request = leptoskit_rpc::server::call_as(
 		&db,
 		identity.clone(),
 		None,
-		ApproveAppLink {
-			app_slug: "fitquest".into(),
+		DescribeAppLink {
+			app: created_app.app.id.clone(),
 			redirect_uri: "fitquest://linked".into(),
-			state: Some("xyz".into()),
+			state: Some(" a+b%&= ".into()),
 		},
 	)
 	.await
 	.unwrap();
+	assert_eq!(request.app_name, "FitQuest");
+	let answer = leptoskit_rpc::server::call_as(
+		&db,
+		identity.clone(),
+		None,
+		DecideAppLink {
+			request,
+			approve: true,
+		},
+	)
+	.await
+	.unwrap();
+	let callback = url::Url::parse(&answer.redirect_to).unwrap();
+	assert_eq!(callback.scheme(), "fitquest");
+	assert_eq!(callback.host_str(), Some("linked"));
+	let mut pairs = callback.query_pairs();
+	let (key, code) = pairs.next().unwrap();
+	assert_eq!(key, "code");
+	assert!(code.starts_with("vlc_"));
+	assert!(!format!("{answer:?}").contains(code.as_ref()));
+	assert_eq!(pairs.next(), Some(("state".into(), " a+b%&= ".into())));
+	assert!(pairs.next().is_none());
 
 	let link_resp = router
 		.clone()
@@ -622,7 +645,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 				.header(header::CONTENT_TYPE, "application/json")
 				.body(Body::from(
 					serde_json::json!({
-						"code": exchange_view.code,
+						"code": code,
 						"redirectUri": "fitquest://linked",
 						"externalUserId": "ext_user_42"
 					})
@@ -635,6 +658,8 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	assert_eq!(link_resp.status(), StatusCode::OK);
 	let link_json = read_json(link_resp).await;
 	assert_eq!(link_json["externalUserId"], "ext_user_42");
+	assert!(link_json["subject"].as_str().unwrap().starts_with("vls_"));
+	assert!(link_json.get("accountId").is_none());
 
 	// 4. Local evidence upload -> confirm -> submit_media_proof -> verification job sweep!
 	let saved = leptoskit_rpc::server::call_as(
@@ -1030,7 +1055,7 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 		.is_err()
 	);
 
-	// Valid B2 config in production succeeds; receipt_signer stays None without a real key.
+	// Storage alone must not enable the development webhook master in production.
 	let mut b2_env = std::collections::HashMap::new();
 	b2_env.insert("VERILY_EVIDENCE_STORAGE_MODE".into(), "b2".into());
 	b2_env.insert("VERILY_B2_BUCKET".into(), "verily-prod".into());
@@ -1041,6 +1066,25 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 	);
 	b2_env.insert("VERILY_B2_KEY_ID".into(), "key-id".into());
 	b2_env.insert("VERILY_B2_APPLICATION_KEY".into(), "app-key".into());
+	let webhook_key = "VERILY_WEBHOOK_SIGNING_MASTER_KEY";
+	for value in [None, Some(""), Some("bad!"), Some("dG9vIHNob3J0")] {
+		if let Some(value) = value {
+			b2_env.insert(webhook_key.into(), value.into());
+		}
+		let result = verily_backend::Backend::from_env_map(
+			rewards.clone(),
+			verification.clone(),
+			None,
+			None,
+			&b2_env,
+			true,
+		);
+		assert!(result.err().unwrap().to_string().contains(webhook_key));
+	}
+	b2_env.insert(
+		webhook_key.into(),
+		base64::engine::general_purpose::STANDARD.encode([0xfb; 32]),
+	);
 	let prod_no_signer = verily_backend::Backend::from_env_map(
 		rewards.clone(),
 		verification.clone(),

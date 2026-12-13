@@ -16,7 +16,9 @@ use crate::model::ActionMapPin;
 use crate::model::ActionTemplateItem;
 use crate::model::AppAttestChallengeView;
 use crate::model::AppAttestKeyRegistered;
-use crate::model::AppLinkExchangeView;
+use crate::model::AppLinkRedirect;
+use crate::model::AppLinkView;
+use crate::model::AppProofPhase;
 use crate::model::AppealItem;
 use crate::model::AppealReceipt;
 use crate::model::AttemptOpened;
@@ -46,6 +48,7 @@ use crate::model::VerilyAppCreated;
 use crate::model::VerilyAppDeliveryRow;
 use crate::model::VerilyAppKeyRotated;
 use crate::model::VerilyAppRow;
+use crate::model::VerilyAppSecretRotated;
 use crate::model::WalletChallenge;
 use crate::model::WalletLink;
 
@@ -176,6 +179,28 @@ pub async fn pause_action(
 	paused: bool,
 ) -> leptoskit::rpc::Result<DraftRow> {
 	verily_backend::serve::pause_action(cx, action_id, paused).await
+}
+
+/// None for phone proof. App proof names the partner and supplies the
+/// server's current decision only when a unique account link exists.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn app_proof_status(
+	cx: &leptoskit::rpc::QueryCx,
+	attempt_id: String,
+	requirement_id: String,
+) -> leptoskit::rpc::Result<Option<(String, AppProofPhase)>> {
+	verily_backend::serve::app_proof_status(cx, attempt_id, requirement_id).await
+}
+
+/// Asks the linked app for a decision. The participant supplies no verdict.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn request_app_verification(
+	cx: &leptoskit::rpc::MutationCx,
+	attempt_id: String,
+	requirement_id: String,
+	reference: Option<String>,
+) -> leptoskit::rpc::Result<()> {
+	verily_backend::serve::request_app_verification(cx, attempt_id, requirement_id, reference).await
 }
 
 /// The spoken word for this window, from the server's list.
@@ -596,7 +621,7 @@ pub async fn create_app(
 	verily_backend::serve::create_app(cx, name, slug, webhook_url).await
 }
 
-/// Updates a partner app's settings.
+/// Updates a live app's settings. Sending `active: false` permanently revokes it.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn update_app(
 	cx: &leptoskit::rpc::MutationCx,
@@ -627,6 +652,25 @@ pub async fn revoke_app_key(
 	verily_backend::serve::revoke_app_key(cx, app_id, key_id).await
 }
 
+/// Replaces the signing secret immediately and returns it once.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn rotate_app_webhook_secret(
+	cx: &leptoskit::rpc::MutationCx,
+	app_id: String,
+) -> leptoskit::rpc::Result<VerilyAppSecretRotated> {
+	verily_backend::serve::rotate_app_webhook_secret(cx, app_id).await
+}
+
+/// Removes an exact return address and its outstanding grants.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn remove_app_redirect_uri(
+	cx: &leptoskit::rpc::MutationCx,
+	app_id: String,
+	uri: String,
+) -> leptoskit::rpc::Result<bool> {
+	verily_backend::serve::remove_app_redirect_uri(cx, app_id, uri).await
+}
+
 /// Adds an allowlisted deep-link redirect URI to a partner app.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn add_app_redirect_uri(
@@ -646,15 +690,25 @@ pub async fn list_app_deliveries(
 	verily_backend::serve::list_app_deliveries(cx, app_id).await
 }
 
-/// Approves a partner deep-link consent on `/link`.
-#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
-pub async fn approve_app_link(
-	cx: &leptoskit::rpc::MutationCx,
-	app_slug: String,
+/// Previews an account link without creating a code or a connection.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn describe_app_link(
+	cx: &leptoskit::rpc::QueryCx,
+	app: String,
 	redirect_uri: String,
 	state: Option<String>,
-) -> leptoskit::rpc::Result<AppLinkExchangeView> {
-	verily_backend::serve::approve_app_link(cx, app_slug, redirect_uri, state).await
+) -> leptoskit::rpc::Result<AppLinkView> {
+	verily_backend::serve::describe_app_link(cx, app, redirect_uri, state).await
+}
+
+/// Rechecks the displayed destination and returns the explicit decision.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn decide_app_link(
+	cx: &leptoskit::rpc::MutationCx,
+	request: AppLinkView,
+	approve: bool,
+) -> leptoskit::rpc::Result<AppLinkRedirect> {
+	verily_backend::serve::decide_app_link(cx, request, approve).await
 }
 
 /// Revokes a user's linked partner app connection.
@@ -691,6 +745,16 @@ pub async fn cancel_verification_request(
 	request_id: String,
 ) -> leptoskit::rpc::Result<VerificationRequestView> {
 	verily_backend::serve::cancel_verification_request(cx, request_id).await
+}
+
+/// Resolves a registered return after a personal decline or a participant outcome.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn return_verification_request(
+	cx: &leptoskit::rpc::MutationCx,
+	request_id: String,
+	declined: bool,
+) -> leptoskit::rpc::Result<AppLinkRedirect> {
+	verily_backend::serve::return_verification_request(cx, request_id, declined).await
 }
 
 /// Ends the session. The shell owns the sign-in UI; this is the signed-in person's action.

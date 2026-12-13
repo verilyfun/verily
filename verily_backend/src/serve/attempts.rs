@@ -142,6 +142,13 @@ pub async fn begin_attempt(cx: &rpc::MutationCx, action_id: String) -> rpc::Resu
 	if !is_open(&action, now) {
 		return Err(rpc::Error::invalid("actionUnavailable"));
 	}
+	let requirements = requirements(&action)?;
+	if requirements
+		.iter()
+		.any(|r| r.kind == ActionRequirementKind::ExternalApp)
+	{
+		super::external::confirming_app(cx.tx(), &action, &requirements).await?;
+	}
 	let period_key = period_key(&action, now);
 	let attempt = match Attempt::query()
 		.filter(|row| {
@@ -170,7 +177,6 @@ pub async fn begin_attempt(cx: &rpc::MutationCx, action_id: String) -> rpc::Resu
 		.await
 		.map_err(db)?,
 	};
-	let requirements = requirements(&action)?;
 	let next = first_missing_required(cx.tx(), &attempt, &requirements)
 		.await?
 		.or_else(|| requirements.first());
@@ -195,9 +201,6 @@ pub async fn begin_capture(
 	require_active(cx.tx(), participant).await?;
 	let (attempt, _action, requirement) =
 		open_attempt(cx.tx(), participant, &attempt_id, &requirement_id).await?;
-	if requirement.kind == ActionRequirementKind::ExternalApp {
-		return Err(rpc::Error::invalid("externalProof"));
-	}
 	let now = Utc::now();
 	let recent = CaptureWindowRow::query()
 		.filter(|row| {
@@ -1408,8 +1411,8 @@ pub(super) async fn settle_with_appeal(
 	attempt: &mut Attempt,
 	appeal: Option<&super::moderation::AppealProofs>,
 ) -> Result<AttemptStatus, rpc::Error> {
-	// The pull worker passes a pool. Keep its locks, reservation and outbox
-	// together, joining the existing transaction for RPCs and verification.
+	// Join the caller's transaction, including finish_pull's. For a pool,
+	// start one to keep the locks, reservation and outbox together.
 	let Some(tx) = connection.begin_unless_in_transaction().await.map_err(db)? else {
 		return settle_in_transaction(connection, backend, attempt, appeal).await;
 	};
@@ -1488,6 +1491,12 @@ async fn settle_in_transaction(
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 	let requirements = requirements(&action)?;
+	if requirements
+		.iter()
+		.any(|r| r.kind == ActionRequirementKind::ExternalApp)
+	{
+		super::external::requirement(&requirements)?;
+	}
 	let mut decisions = Vec::new();
 	for requirement in requirements
 		.iter()
@@ -1585,15 +1594,25 @@ pub(crate) async fn notify_attempt_outcome(
 
 	// 1. Stamp any matching partner-initiated verification requests.
 	let requests = crate::schema::VerificationRequestRow::query()
-		.filter(|r| r.action_id.eq(attempt.action_id))
+		.filter(|r| {
+			r.action_id.eq(attempt.action_id)
+				& r.participant_id.eq(Some(attempt.participant_id))
+				& (r.attempt_id.is_null() | r.attempt_id.eq(Some(attempt.id)))
+		})
 		.all(connection)
 		.await
 		.map_err(db)?;
-	for mut req in requests {
-		let bound_to_attempt = req.attempt_id == Some(attempt.id);
-		let open_for_participant = req.participant_id == Some(attempt.participant_id)
-			&& matches!(req.status.as_str(), "open" | "in_progress");
-		if !bound_to_attempt && !open_for_participant {
+	for req in requests {
+		// An appeal can overturn the same attempt's rejection, but cannot
+		// reopen a cancelled request or bind another participant's proof.
+		let overturned = req.status == "rejected"
+			&& req.attempt_id == Some(attempt.id)
+			&& status == AttemptStatus::Verified;
+		let pending = req.status == "in_progress"
+			&& attempt
+				.submitted_at
+				.is_some_and(|at| at >= req.updated_at && at < req.expires_at);
+		if !pending && !overturned {
 			continue;
 		}
 		let app = crate::schema::VerilyAppRow::query()
@@ -1601,28 +1620,43 @@ pub(crate) async fn notify_attempt_outcome(
 			.first(connection)
 			.await
 			.map_err(db)?;
-		req.attempt_id = Some(attempt.id);
-		req.status = status_str.to_owned();
-		let mut signed_receipt = req.receipt_jws.clone();
+		let mut signed_receipt = req.receipt_jws.clone().filter(|jws| {
+			crate::partner_http::shareable_receipt(jws, req.external_subject.as_deref())
+		});
 		if status == AttemptStatus::Verified
-			&& signed_receipt.is_none()
+			&& req.receipt_jws.is_none()
 			&& let (Some(signer), Some(app_row)) = (&backend.receipt_signer, &app)
 		{
-			let claims = serde_json::json!({
+			let mut claims = serde_json::json!({
 				"iss": "https://verily.fun",
 				"aud": app_row.slug,
-				"sub": req.external_subject.clone().unwrap_or_else(|| attempt.participant_id.to_string()),
 				"jti": req.id.to_string(),
 				"actionId": req.action_id.to_string(),
 				"attemptId": attempt.id.to_string(),
 				"status": "verified",
 				"iat": now.timestamp(),
 			});
-			let jws = signer.sign_jws(&claims);
-			req.receipt_jws = Some(jws.clone());
-			signed_receipt = Some(jws);
+			crate::partner_http::set_receipt_subject(connection, &req, &mut claims)
+				.await
+				.map_err(db)?;
+			signed_receipt = Some(signer.sign_jws(&claims));
 		}
-		req.save(connection).await.map_err(db)?;
+		let settled = crate::schema::VerificationRequestRow::update()
+			.filter(|r| {
+				r.id.eq(req.id) & r.status.eq(req.status.clone()) & r.updated_at.eq(req.updated_at)
+			})
+			.set(|r| r.attempt_id, Some(attempt.id))
+			.set(|r| r.status, status_str)
+			.set(
+				|r| r.receipt_jws,
+				req.receipt_jws.or_else(|| signed_receipt.clone()),
+			)
+			.run(connection)
+			.await
+			.map_err(db)?;
+		if settled != 1 {
+			continue;
+		}
 
 		if let Some(app_row) = app
 			&& app_row.active
@@ -1654,7 +1688,11 @@ pub(crate) async fn notify_attempt_outcome(
 		}
 	}
 
-	// 2. Notify active partner apps owned by the action's creator that have a webhook URL.
+	// 2. Creator ownership alone does not authorize sharing an attempt.
+	let rules = requirements(action)?;
+	let confirming_app = rules
+		.iter()
+		.find(|r| r.kind == ActionRequirementKind::ExternalApp);
 	let creator_id = Id::<AuthAccount>::from_uuid(action.creator_id);
 	let creator_apps = crate::schema::VerilyAppRow::query()
 		.filter(|a| a.owner_id.eq(creator_id))
@@ -1662,19 +1700,23 @@ pub(crate) async fn notify_attempt_outcome(
 		.await
 		.map_err(db)?;
 	for app_row in creator_apps {
+		if confirming_app.is_some_and(|rule| rule.app_id != Some(app_row.id.uuid())) {
+			continue;
+		}
 		if !app_row.active || app_row.webhook_url.is_none() || !notified_apps.insert(app_row.id) {
 			continue;
 		}
-		let link = crate::schema::VerilyAppLinkRow::query()
-			.filter(|l| l.app_id.eq(app_row.id) & l.account_id.eq(attempt.participant_id))
-			.first(connection)
+		let Some(link) = crate::jobs::creator_link(connection, &app_row, attempt)
 			.await
-			.map_err(db)?;
+			.map_err(db)?
+		else {
+			continue;
+		};
 		let payload = serde_json::json!({
 			"event": event_type,
 			"attemptId": attempt.id.to_string(),
 			"actionId": attempt.action_id.to_string(),
-			"externalUserId": link.map(|l| l.external_user_id),
+			"externalUserId": link.external_user_id,
 			"status": status_str,
 			"occurredAt": now.to_rfc3339(),
 		});
@@ -1853,10 +1895,14 @@ async fn open_attempt(
 		.into_iter()
 		.find(|requirement| requirement.id == requirement_id)
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
+	// No live submission, including a bare digest, can stand in for an app.
+	if requirement.kind == ActionRequirementKind::ExternalApp {
+		return Err(rpc::Error::invalid("externalProof"));
+	}
 	Ok((attempt, action, requirement))
 }
 
-async fn evidence_for(
+pub(super) async fn evidence_for(
 	connection: &impl Read,
 	attempt: &Attempt,
 	requirement: &ActionRequirementView,
@@ -2113,7 +2159,7 @@ pub(super) const fn is_media(kind: ActionRequirementKind) -> bool {
 }
 
 /// `once`, or the action's IANA time-zone day for a daily action (falling back to UTC).
-fn period_key(action: &ActionRow, now: DateTime<Utc>) -> String {
+pub(super) fn period_key(action: &ActionRow, now: DateTime<Utc>) -> String {
 	match serde_json::from_value(serde_json::Value::String(action.recurrence.clone())) {
 		Ok(ActionRecurrence::Daily) => {
 			if let Ok(tz) = action.time_zone.parse::<chrono_tz::Tz>() {
