@@ -205,7 +205,7 @@ async fn postgres_competing_attempts_share_the_last_slot() {
 	assert_eq!(parsed.path(), "/verily_settlement_test");
 	assert!(parsed.query().is_none());
 	let db = Db::connect(&url).await.unwrap().system("settlement test");
-	assert!(db.applied_migrations().await.unwrap().is_empty());
+	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
 	db.migrate(crate::POSTGRES_MIGRATIONS).await.unwrap();
 	let (backend, action, auth) = fixture(&db, 1).await;
 	let mut winner = accepted(&db, &auth, &action, "first@example.com").await;
