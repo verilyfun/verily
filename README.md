@@ -159,6 +159,11 @@ file leaves it unset. Release startup requires a canonical origin, and any
 configured origin, MCP issuer and API audience must agree. Only debug builds
 default to `http://localhost:8184`.
 
+Release builds also require `VERILY_WEBHOOK_SIGNING_MASTER_KEY`. Set it to
+the base64 encoding of at least 32 random bytes. Keep the master key private
+and stable across replicas and deployments. Rotate each app's webhook secret
+independently without changing the master key.
+
 ## Licence
 
 All rights reserved, Ifiok Jr.

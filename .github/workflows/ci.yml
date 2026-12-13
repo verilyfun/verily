@@ -84,6 +84,9 @@ jobs:
       - name: Run workspace, documentation, and doctest suites
         run: |
           cargo test -p verily_kit --test docs --locked
+          cargo test -p verily_app --features web --lib --locked
+          cargo test -p verily_app --features android --lib --locked
+          cargo test -p verily_app --features ios --lib --locked
           cargo test \
             -p verily_shared \
             -p verily_api \
@@ -137,6 +140,9 @@ jobs:
 
       - name: Build the Android guest
         run: cargo build -p verily_app --no-default-features --features android --target wasm32-unknown-unknown --locked
+
+      - name: Build the iOS guest
+        run: cargo build -p verily_app --no-default-features --features ios --target wasm32-unknown-unknown --locked
 
   escrow:
     runs-on: ubuntu-latest
