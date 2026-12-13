@@ -436,13 +436,9 @@ async fn public_clients_need_pkce_and_the_right_person_must_consent() {
 	assert!(issued.get("id_token").is_none());
 }
 
-#[tokio::test]
-async fn scope_downgrade_and_audience_are_enforced_at_the_http_boundary() {
-	let app = App::start(&config()).await;
-	let client = app.register(Some(BOTH)).await;
-	let cookie = app.sign_in("catalogue@example.com").await;
+async fn assert_cookie_cannot_access_mcp_or_issue_personal_tokens(app: &App, cookie: &str) {
 	app.send(
-		browser(rpc("tools/list", json!({})), &cookie),
+		browser(rpc("tools/list", json!({})), cookie),
 		StatusCode::UNAUTHORIZED,
 	)
 	.await;
@@ -451,13 +447,21 @@ async fn scope_downgrade_and_audience_are_enforced_at_the_http_boundary() {
 			"/mcp-tokens",
 			&json!({"name":"forbidden","scopes":[CATALOGUE]}),
 		),
-		&cookie,
+		cookie,
 	);
 	let response = app.host.router.clone().oneshot(pat).await.unwrap();
 	assert!(matches!(
 		response.status(),
 		StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
 	));
+}
+
+#[tokio::test]
+async fn scope_downgrade_and_audience_are_enforced_at_the_http_boundary() {
+	let app = App::start(&config()).await;
+	let client = app.register(Some(BOTH)).await;
+	let cookie = app.sign_in("catalogue@example.com").await;
+	assert_cookie_cannot_access_mcp_or_issue_personal_tokens(&app, &cookie).await;
 	let token = app
 		.token(&cookie, &client, Some(BOTH), CATALOGUE, RESOURCE)
 		.await;
