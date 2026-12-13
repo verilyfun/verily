@@ -1,6 +1,8 @@
 //! The two wire formats share one app-wide receipt namespace, one App-wide
 //! delivery budget, and one settlement path.
 
+pub(crate) mod receipt;
+
 use chrono::{DateTime, Duration, Utc};
 use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -15,6 +17,7 @@ use verily_verification::binding::sha256_hex;
 
 use crate::schema::VerilyAppRow;
 use crate::serve::external::ConfirmationReceipt;
+use receipt::StoredRejection;
 
 /// The largest confirmation body accepted, read by hand after the App is
 /// charged so a body the App gets wrong still spends its slot.
@@ -376,52 +379,48 @@ impl ConfirmationBody {
 		}
 	}
 
-	pub(super) fn rejected(&self, error: &leptoskit_rpc::Error) -> Response {
+	/// A decided business rejection, freshly recorded or replayed from its
+	/// receipt. The answer is identical either way but for `duplicate`.
+	pub(super) fn rejected(&self, rejected: &StoredRejection) -> Response {
+		let rejection = rejected.rejection;
+		let status =
+			StatusCode::from_u16(rejection.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+		let Self::Event { event_id, .. } = self else {
+			return status.into_response();
+		};
+		(
+			status,
+			Json(json!({
+				"status": "rejected",
+				"eventId": event_id,
+				"error": rejection.code(),
+				"message": rejection.message(),
+				"duplicate": rejected.duplicate,
+			})),
+		)
+			.into_response()
+	}
+
+	/// A delivery that reached no decision. An event id already bound to
+	/// different fields is the one conflict the push contract names; every
+	/// other failure keeps its bare status and rolls back for a retry.
+	pub(super) fn failed(&self, error: &leptoskit_rpc::Error) -> Response {
 		let status =
 			StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
 		let Self::Event { event_id, .. } = self else {
 			return status.into_response();
 		};
-		let (status, code, message) = match error.message() {
-			"confirmationConflict" => (
-				status,
-				"event_conflict",
-				"This eventId was already used with different fields.",
-			),
-			"unknownSubject" => (status, "unknown_subject", "No matching linked subject."),
-			"unknownAttempt" => (status, "unknown_attempt", "No matching attempt."),
-			"appProofUnavailable" => (status, "unknown_action", "No matching app action."),
-			"pullRequiresAttempt" => (
-				StatusCode::UNPROCESSABLE_ENTITY,
-				"pull_requires_attempt",
-				"Name the attempt you are answering.",
-			),
-			"noOpenPullCheck" => (
-				status,
-				"no_open_pull_check",
-				"No pending check for that attempt.",
-			),
-			"eventAge" => (
-				StatusCode::UNPROCESSABLE_ENTITY,
-				"occurred_at_out_of_range",
-				"The event time is out of range.",
-			),
-			"eventPeriod" => (
-				StatusCode::UNPROCESSABLE_ENTITY,
-				"occurred_outside_period",
-				"The event is outside the current period and its two-hour grace.",
-			),
-			"eventWindow" => (
-				StatusCode::UNPROCESSABLE_ENTITY,
-				"occurred_outside_window",
-				"The event is outside the eligible window.",
-			),
-			"attemptClosed" => (status, "action_unavailable", "The attempt is closed."),
-			_ => return status.into_response(),
-		};
+		if error.message() != "confirmationConflict" {
+			return status.into_response();
+		}
 		(
-			status,
-			Json(json!({"status":"rejected","eventId":event_id,"error":code,"message":message})),
+			StatusCode::CONFLICT,
+			Json(json!({
+				"status": "rejected",
+				"eventId": event_id,
+				"error": "event_conflict",
+				"message": "This eventId was already used with different fields.",
+			})),
 		)
 			.into_response()
 	}

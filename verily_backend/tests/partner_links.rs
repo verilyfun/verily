@@ -54,6 +54,7 @@ use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewVerificationRequestRow;
 use verily_backend::schema::NewVerilyAppLinkRow;
 use verily_backend::schema::VerificationRequestRow;
+use verily_backend::schema::VerilyAppConfirmationReceiptRow;
 use verily_backend::schema::VerilyAppConfirmationRow;
 use verily_backend::schema::VerilyAppLinkCodeRow;
 use verily_backend::schema::VerilyAppLinkRow;
@@ -2229,6 +2230,10 @@ async fn events_require_a_strict_object_and_fresh_timestamp_and_event() {
 		(chrono::Duration::minutes(-1), "occurred_outside_window"),
 	] {
 		let mut invalid = body.clone();
+		// Each payload is its own event: one event id is answered once, so a
+		// second payload under the first id would be a conflict, not this
+		// event's rejection.
+		invalid["eventId"] = json!(format!("evt:{}", delta.num_minutes()));
 		invalid["occurredAt"] =
 			json!((now + delta).to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
 		let rejected = read(
@@ -2271,13 +2276,17 @@ async fn event_subject_and_action_are_scoped_to_the_app_and_an_existing_unambigu
 		1
 	);
 	let opened = begin(&world, &person, &action).await;
-	for (sender, id) in [
-		(&app, lookalike),
-		(&app, sibling_subject.as_str()),
-		(&sibling, sibling_subject.as_str()),
+	// Each payload carries its own event id, so each one is answered on its
+	// own merits.
+	for (sender, id, event_id) in [
+		(&app, lookalike, "evt:lookalike"),
+		(&app, sibling_subject.as_str(), "evt:cross-app"),
+		(&sibling, sibling_subject.as_str(), "evt:sibling"),
 	] {
+		let mut body = event(id);
+		body["eventId"] = json!(event_id);
 		assert_eq!(
-			deliver(&world, sender, &event(id)).await.status(),
+			deliver(&world, sender, &body).await.status(),
 			StatusCode::NOT_FOUND
 		);
 	}
@@ -2290,17 +2299,18 @@ async fn event_subject_and_action_are_scoped_to_the_app_and_an_existing_unambigu
 	.insert(&sys)
 	.await
 	.unwrap();
+	// Two links answer the same partner id, so neither can supply the proof.
+	let mut ambiguous = event(&subject);
+	ambiguous["eventId"] = json!("evt:ambiguous");
 	assert_eq!(
-		deliver(&world, &app, &event(&subject)).await.status(),
+		deliver(&world, &app, &ambiguous).await.status(),
 		StatusCode::NOT_FOUND
 	);
 	extra.delete(&sys).await.unwrap();
 	assert!(!Evidence::query().exists(&sys).await.unwrap());
-	read(
-		deliver(&world, &app, &event(&subject)).await,
-		StatusCode::ACCEPTED,
-	)
-	.await;
+	let mut accepted = event(&subject);
+	accepted["eventId"] = json!("evt:walk-2");
+	read(deliver(&world, &app, &accepted).await, StatusCode::ACCEPTED).await;
 	assert_eq!(
 		Evidence::query()
 			.one(&sys)
@@ -2332,6 +2342,9 @@ async fn event_can_only_answer_the_linked_participants_pending_pull() {
 	)
 	.await;
 	assert_eq!(missing["error"], "pull_requires_attempt");
+	// A different payload needs its own event id: reusing this one is a
+	// conflict, and the pull_requires_attempt answer already belongs to it.
+	body["eventId"] = json!("evt:pull-1");
 	body["attempt"] = json!(opened.attempt_id);
 	let early = read(deliver(&world, &app, &body).await, StatusCode::CONFLICT).await;
 	assert_eq!(early["error"], "no_open_pull_check");
@@ -2339,12 +2352,14 @@ async fn event_can_only_answer_the_linked_participants_pending_pull() {
 	let mut check = VerilyAppPullCheckRow::query().one(&sys).await.unwrap();
 	check.attempts = 1;
 	check.save(&sys).await.unwrap();
+	body["eventId"] = json!("evt:pull-2");
 	body["attempt"] = json!(wrong.attempt_id);
 	assert_eq!(
 		deliver(&world, &app, &body).await.status(),
 		StatusCode::NOT_FOUND
 	);
 	assert!(!Evidence::query().exists(&sys).await.unwrap());
+	body["eventId"] = json!("evt:pull-3");
 	body["attempt"] = json!(opened.attempt_id);
 	for status in ["accepted", "duplicate"] {
 		let reply = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
@@ -2378,6 +2393,7 @@ async fn a_recent_event_from_another_local_day_cannot_credit_todays_attempt() {
 	daily.save(&sys).await.unwrap();
 	begin(&world, &person, &action).await;
 	let mut body = event(&subject);
+	body["eventId"] = json!("evt:yesterday");
 	body["occurredAt"] = json!(
 		(now - chrono::Duration::hours(18)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 	);
@@ -2506,6 +2522,85 @@ async fn a_late_event_inside_the_grace_settles_the_period_it_happened_in() {
 	assert_eq!(
 		world.call(&person.identity, status(&today)).await.unwrap(),
 		Some(("hiker".into(), AppProofPhase::AwaitPush))
+	);
+}
+
+#[tokio::test]
+async fn a_business_rejection_is_recorded_once_and_replayed_without_rechecking() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	let sys = world.db.system("inspect rejection receipts");
+	// No attempt exists yet, so the first delivery is rejected.
+	let body = event(&subject);
+	let first = read(deliver(&world, &app, &body).await, StatusCode::NOT_FOUND).await;
+	assert_eq!(first["error"], "unknown_attempt");
+	assert_eq!(first["duplicate"], false);
+	assert_eq!(first["eventId"], "evt:walk-1");
+	// Starting the attempt would let this payload succeed, but the event id
+	// already has its answer.
+	let opened = begin(&world, &person, &action).await;
+	let replay = read(deliver(&world, &app, &body).await, StatusCode::NOT_FOUND).await;
+	assert_eq!(replay["error"], "unknown_attempt");
+	assert_eq!(replay["message"], "No matching attempt.");
+	assert_eq!(replay["duplicate"], true);
+	assert!(!Evidence::query().exists(&sys).await.unwrap());
+	assert!(
+		!VerilyAppConfirmationRow::query()
+			.exists(&sys)
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		ActionRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.verified_completions,
+		0
+	);
+	// The receipt keeps the decision and a digest of the fields, never the
+	// subject, the action, the time, or the attempt.
+	let receipts = VerilyAppConfirmationReceiptRow::query()
+		.all(&sys)
+		.await
+		.unwrap();
+	assert_eq!(receipts.len(), 1);
+	let receipt = &receipts[0];
+	assert_eq!(receipt.event_id, "evt:walk-1");
+	assert_eq!(receipt.rejection_code, "unknown_attempt");
+	assert_eq!(receipt.payload_digest.len(), 64);
+	assert!(
+		receipt
+			.payload_digest
+			.bytes()
+			.all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+	);
+	for leaked in [subject.as_str(), "walk", opened.attempt_id.as_str()] {
+		assert!(!receipt.payload_digest.contains(leaked));
+	}
+	// The same event id with other fields is a conflict, not another answer.
+	let mut changed = body.clone();
+	changed["subject"] = json!("vls_ZYXWVUTSRQPONMLKJIHGFE");
+	assert_eq!(
+		deliver(&world, &app, &changed).await.status(),
+		StatusCode::CONFLICT
+	);
+	let mut changed = body.clone();
+	changed["attempt"] = json!(opened.attempt_id);
+	assert_eq!(
+		deliver(&world, &app, &changed).await.status(),
+		StatusCode::CONFLICT
+	);
+	assert_eq!(
+		VerilyAppConfirmationReceiptRow::query()
+			.count(&sys)
+			.await
+			.unwrap(),
+		1
 	);
 }
 
@@ -2739,4 +2834,230 @@ async fn a_settlement_the_server_must_retry_spends_exactly_one_slot() {
 	let accepted = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
 	assert_eq!(accepted["status"], "accepted");
 	assert_eq!(budget(&world, &app).await.1, 2);
+}
+#[tokio::test]
+async fn a_successful_event_id_binds_its_fields_before_any_lookup() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	let opened = begin(&world, &person, &action).await;
+	let body = event(&subject);
+	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+	let sys = world.db.system("inspect the confirmation payload binding");
+	assert!(
+		VerilyAppConfirmationRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.payload_digest
+			.is_some()
+	);
+	// A field that would otherwise read as an unknown action is still the
+	// same event id with other fields.
+	let mut changed = body.clone();
+	changed["action"] = json!("unknown-action");
+	assert_eq!(
+		deliver(&world, &app, &changed).await.status(),
+		StatusCode::CONFLICT
+	);
+	// A rejection never replaces the success, and nothing else was recorded.
+	assert_eq!(
+		VerilyAppConfirmationReceiptRow::query()
+			.count(&sys)
+			.await
+			.unwrap(),
+		0
+	);
+	assert_eq!(
+		VerilyAppConfirmationRow::query().count(&sys).await.unwrap(),
+		1
+	);
+	assert_eq!(Evidence::query().count(&sys).await.unwrap(), 1);
+	assert_eq!(EvidenceDecision::query().count(&sys).await.unwrap(), 1);
+	assert_eq!(
+		ActionRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.verified_completions,
+		1
+	);
+	assert_eq!(
+		verily_backend::Attempt::get(&sys, Id::from_uuid(opened.attempt_id.parse().unwrap()))
+			.await
+			.unwrap()
+			.status,
+		"verified"
+	);
+}
+
+#[tokio::test]
+async fn concurrent_payloads_for_one_event_id_settle_on_one_durable_answer() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let opened = begin(&world, &person, &action).await;
+	let subject = link(&world, &person, &app, "member").await;
+	let valid = event(&subject);
+	let mut unknown = valid.clone();
+	unknown["subject"] = json!("vls_ZYXWVUTSRQPONMLKJIHGFE");
+	// Both deliveries carry the same authenticated event id but different
+	// fields, so exactly one of them may decide it.
+	let (a, b) = tokio::join!(
+		deliver(&world, &app, &valid),
+		deliver(&world, &app, &unknown)
+	);
+	let (winner, loser, valid_won) = match (a.status(), b.status()) {
+		(StatusCode::CONFLICT, status) if status != StatusCode::CONFLICT => (b, a, false),
+		(status, StatusCode::CONFLICT) if status != StatusCode::CONFLICT => (a, b, true),
+		(a, b) => panic!("one delivery must lose the race: {a} and {b}"),
+	};
+	assert_eq!(loser.status(), StatusCode::CONFLICT);
+	let conflict = read(loser, StatusCode::CONFLICT).await;
+	assert_eq!(conflict["eventId"], "evt:walk-1");
+	assert_eq!(conflict["error"], "event_conflict");
+	if valid_won {
+		let accepted = read(winner, StatusCode::ACCEPTED).await;
+		assert_eq!(accepted["status"], "accepted");
+		assert_eq!(accepted["attemptStatus"], "verified");
+	} else {
+		let rejected = read(winner, StatusCode::NOT_FOUND).await;
+		assert_eq!(rejected["error"], "unknown_subject");
+		assert_eq!(rejected["duplicate"], false);
+	}
+	// The losing payload is a conflict every time, and the winner replays.
+	let losing = if valid_won { &unknown } else { &valid };
+	for _ in 0..2 {
+		assert_eq!(
+			deliver(&world, &app, losing).await.status(),
+			StatusCode::CONFLICT
+		);
+	}
+	let winning = if valid_won { &valid } else { &unknown };
+	if valid_won {
+		let replay = read(deliver(&world, &app, winning).await, StatusCode::ACCEPTED).await;
+		assert_eq!(replay["status"], "duplicate");
+	} else {
+		let replay = read(deliver(&world, &app, winning).await, StatusCode::NOT_FOUND).await;
+		assert_eq!(replay["error"], "unknown_subject");
+		assert_eq!(replay["duplicate"], true);
+	}
+	let sys = world.db.system("inspect the concurrent event id outcome");
+	let confirmation = VerilyAppConfirmationRow::query().count(&sys).await.unwrap();
+	let receipt = VerilyAppConfirmationReceiptRow::query()
+		.count(&sys)
+		.await
+		.unwrap();
+	let evidence = Evidence::query().count(&sys).await.unwrap();
+	let decision = EvidenceDecision::query().count(&sys).await.unwrap();
+	let completions = ActionRow::query()
+		.one(&sys)
+		.await
+		.unwrap()
+		.verified_completions;
+	if valid_won {
+		assert_eq!(
+			(confirmation, receipt, evidence, decision, completions),
+			(1, 0, 1, 1, 1)
+		);
+		assert_eq!(
+			verily_backend::Attempt::get(&sys, Id::from_uuid(opened.attempt_id.parse().unwrap()))
+				.await
+				.unwrap()
+				.status,
+			"verified"
+		);
+	} else {
+		assert_eq!(
+			(confirmation, receipt, evidence, decision, completions),
+			(0, 1, 0, 0, 0)
+		);
+		assert_eq!(
+			verily_backend::Attempt::get(&sys, Id::from_uuid(opened.attempt_id.parse().unwrap()))
+				.await
+				.unwrap()
+				.status,
+			"collecting_evidence"
+		);
+		assert_eq!(
+			VerilyAppConfirmationReceiptRow::query()
+				.one(&sys)
+				.await
+				.unwrap()
+				.rejection_code,
+			"unknown_subject"
+		);
+	}
+}
+
+#[tokio::test]
+async fn a_safety_hold_rolls_back_the_delivery_and_the_event_id_stays_unused() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	let opened = begin(&world, &person, &action).await;
+	let sys = world.db.system("hold the participant's partner proof");
+	let mut hold = verily_backend::schema::NewModerationCaseRow {
+		reporter_id: owner.account(),
+		target_kind: "attempt".into(),
+		target_id: opened.attempt_id.clone(),
+		reason: "unsafe_location".into(),
+		status: "held".into(),
+		notes: None,
+		assigned_moderator_id: None,
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+	let body = event(&subject);
+	// A safety hold is not a business rejection: nothing is recorded, and the
+	// App can send the same event id again.
+	assert_eq!(
+		deliver(&world, &app, &body).await.status(),
+		StatusCode::CONFLICT
+	);
+	assert_eq!(
+		VerilyAppConfirmationReceiptRow::query()
+			.count(&sys)
+			.await
+			.unwrap(),
+		0
+	);
+	assert!(
+		!VerilyAppConfirmationRow::query()
+			.exists(&sys)
+			.await
+			.unwrap()
+	);
+	assert!(!Evidence::query().exists(&sys).await.unwrap());
+	hold.status = "cleared".into();
+	hold.save(&sys).await.unwrap();
+	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+	assert_eq!(
+		VerilyAppConfirmationReceiptRow::query()
+			.count(&sys)
+			.await
+			.unwrap(),
+		0
+	);
+	assert_eq!(
+		VerilyAppConfirmationRow::query().count(&sys).await.unwrap(),
+		1
+	);
+	assert_eq!(
+		ActionRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.verified_completions,
+		1
+	);
 }

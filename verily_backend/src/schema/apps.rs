@@ -126,6 +126,41 @@ pub struct VerilyAppConfirmationRow {
 	#[db(min_len = 1, max_len = 128)]
 	pub idempotency_key: String,
 	pub verified: bool,
+	/// Fingerprint of the event fields this event id first carried. Verdict
+	/// receipts from before the event wire format keep it empty.
+	#[db(private, max_len = 64)]
+	pub payload_digest: Option<String>,
+	#[db(created_at)]
+	pub created_at: Timestamp,
+}
+
+/// Committed business-rule rejection for one App event id.
+///
+/// A rejection is recorded only when it was decided from committed state
+/// before the delivery wrote anything, so a retry reproduces it exactly. The
+/// row keeps the decision and a digest of the normalized event fields; the
+/// subject, action, occurrence time, attempt, and body never reach it.
+#[table(name = "verily_app_confirmation_receipts", unique(app_id, event_id))]
+pub struct VerilyAppConfirmationReceiptRow {
+	pub id: Id<VerilyAppConfirmationReceiptRow>,
+	#[db(on_delete = cascade)]
+	pub app_id: Id<VerilyAppRow>,
+	#[db(min_len = 1, max_len = 128)]
+	pub event_id: String,
+	#[db(private, max_len = 64)]
+	pub payload_digest: String,
+	#[db(one_of(
+		"action_unavailable",
+		"no_open_pull_check",
+		"occurred_at_out_of_range",
+		"occurred_outside_period",
+		"occurred_outside_window",
+		"pull_requires_attempt",
+		"unknown_action",
+		"unknown_attempt",
+		"unknown_subject"
+	))]
+	pub rejection_code: String,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 }
