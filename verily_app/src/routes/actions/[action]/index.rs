@@ -390,11 +390,14 @@ mod tests {
 					&& details.y + details.height <= footer.y,
 				"{width}: {live:?} {details:?} {footer:?}"
 			);
-			let back = ui
-				.find(&Finder::aria_role(AriaRole::Button, "Back"))
-				.unwrap()
-				.frame;
-			assert!(back.width >= 44.0 && back.height >= 44.0);
+			let back = ui.find(&Finder::test_id("layout-back")).unwrap();
+			assert_eq!(back.props.accessibility_label.as_deref(), Some("Back"));
+			assert_eq!(
+				back.props.aria().effective_role(back.kind),
+				Some(AriaRole::Button)
+			);
+			assert!(back.props.enabled.unwrap_or(true));
+			assert!(back.frame.width >= 44.0 && back.frame.height >= 44.0);
 		}
 	}
 
@@ -438,7 +441,8 @@ mod tests {
 				);
 			}
 		}
-		ui.tap(&Finder::text("Back")).unwrap();
+		ui.find(&Finder::text("Back")).unwrap();
+		ui.tap(&Finder::test_id("layout-back")).unwrap();
 		assert_eq!(navigation.current(), crate::Route::Do);
 	}
 
