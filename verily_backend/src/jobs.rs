@@ -733,6 +733,7 @@ pub async fn run_payout_recovery_sweep(
 }
 
 /// Refreshes expiring Apple App Attest receipts when `apple_device_client` is configured.
+#[tracing::instrument(skip_all, err)]
 pub async fn run_app_attest_receipt_refresh_sweep(
 	db: &Db,
 	backend: &BackendHandle,
@@ -742,26 +743,51 @@ pub async fn run_app_attest_receipt_refresh_sweep(
 		return Ok(0);
 	};
 	let threshold = Utc::now() + Duration::days(3);
-	let keys = AppAttestKeyRow::query().limit(50).all(db).await?;
+	let keys = AppAttestKeyRow::query()
+		.filter(|r| {
+			r.revoked_at.is_null()
+				& r.receipt_b64.is_not_null()
+				& (r.receipt_expires_at.is_null() | r.receipt_expires_at.lte(threshold))
+		})
+		.limit(50)
+		.all(db)
+		.await?;
 	let mut refreshed = 0usize;
-	for mut key in keys {
-		if key.revoked_at.is_some() {
-			continue;
-		}
-		if key.receipt_expires_at.is_some_and(|exp| exp > threshold) {
-			continue;
-		}
-		let Some(receipt_b64) = key.receipt_b64.clone() else {
+	for key in keys {
+		let Some(receipt_b64) = key.receipt_b64.as_deref() else {
 			continue;
 		};
-		if let Ok(next_receipt) = client.refresh_receipt(&receipt_b64, Utc::now()).await {
-			key.receipt_b64 = Some(next_receipt);
-			key.receipt_expires_at = Some(Utc::now() + Duration::days(30));
-			key.save(db).await?;
-			refreshed += 1;
-		}
+		let Ok(next_receipt) = client.refresh_receipt(receipt_b64, Utc::now()).await else {
+			tracing::warn!("Apple App Attest receipt refresh failed");
+			continue;
+		};
+		refreshed += usize::from(store_refreshed_receipt(db, &key, next_receipt).await?);
 	}
 	Ok(refreshed)
+}
+
+// The registration and receipt must still match the request sent to Apple.
+// Assertions can advance the counter independently while that request is in flight.
+async fn store_refreshed_receipt(
+	db: &Db,
+	key: &AppAttestKeyRow,
+	next_receipt: String,
+) -> Result<bool, DbError> {
+	let changed = AppAttestKeyRow::update()
+		.filter(|r| {
+			r.id.eq(key.id)
+				& r.account_id.eq(key.account_id)
+				& r.key_id_hash.eq(key.key_id_hash.as_str())
+				& r.public_key_b64.eq(key.public_key_b64.as_str())
+				& r.revoked_at.is_null()
+				& r.receipt_b64.eq(&key.receipt_b64)
+				& r.receipt_expires_at.eq(key.receipt_expires_at)
+		})
+		.set(|r| r.receipt_b64, next_receipt)
+		.set(|r| r.receipt_expires_at, Utc::now() + Duration::days(30))
+		.run(db)
+		.await?;
+	Ok(changed == 1)
 }
 
 /// Delivers pending partner webhooks with exponential backoff and SSRF checks.
@@ -1093,4 +1119,90 @@ pub fn link_jobs() {
 pub fn start_worker(db: Db, backend: BackendHandle) -> rpc::server::JobsHandle {
 	link_jobs();
 	rpc::server::Jobs::new(db).state(backend).start()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::schema::NewAppAttestKeyRow;
+
+	#[tokio::test]
+	async fn app_attest_receipt_refresh_preserves_counter_and_discards_stale_responses() {
+		let db = leptoskit_db::testing::sqlite()
+			.await
+			.system("test App Attest receipt refresh");
+		let email = leptoskit_db::Email::parse("attest@example.com").unwrap();
+		let account_id = leptoskit_auth::ensure_verified_email_account(&db, &email)
+			.await
+			.unwrap();
+		let original = NewAppAttestKeyRow {
+			account_id,
+			key_id_hash: "key-id".into(),
+			public_key_b64: "cHVibGlj".into(),
+			sign_count: 0,
+			receipt_b64: Some("original".into()),
+			receipt_expires_at: None,
+			risk_metric: None,
+			revoked_at: None,
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		let id = original.id;
+		let update = || AppAttestKeyRow::update().filter(|r| r.id.eq(id));
+		let refresh = async |key: &AppAttestKeyRow, receipt: &str| {
+			store_refreshed_receipt(&db, key, receipt.into())
+				.await
+				.unwrap()
+		};
+
+		// An assertion and a risk assessment finished while Apple was responding.
+		update()
+			.set(|r| r.sign_count, 7)
+			.set(|r| r.risk_metric, Some(12))
+			.run(&db)
+			.await
+			.unwrap();
+		assert!(refresh(&original, "fresh").await);
+		let fresh = AppAttestKeyRow::get(&db, id).await.unwrap();
+		assert_eq!(fresh.receipt_b64.as_deref(), Some("fresh"));
+		assert!(fresh.receipt_expires_at.is_some_and(|exp| exp > Utc::now()));
+		assert_eq!(fresh.sign_count, 7);
+		assert_eq!(fresh.risk_metric, Some(12));
+		assert!(!refresh(&original, "late").await);
+
+		// Change one input at a time so each stale response has a single reason to fail.
+		update()
+			.set(|r| r.receipt_b64, "newer")
+			.run(&db)
+			.await
+			.unwrap();
+		assert!(!refresh(&fresh, "late").await);
+		let newer = AppAttestKeyRow::get(&db, id).await.unwrap();
+		update()
+			.set(|r| r.receipt_expires_at, None)
+			.run(&db)
+			.await
+			.unwrap();
+		assert!(!refresh(&newer, "late").await);
+		let without_expiry = AppAttestKeyRow::get(&db, id).await.unwrap();
+		update()
+			.set(|r| r.public_key_b64, "cmVwbGFjZWQ=")
+			.run(&db)
+			.await
+			.unwrap();
+		assert!(!refresh(&without_expiry, "late").await);
+		let replaced = AppAttestKeyRow::get(&db, id).await.unwrap();
+		update()
+			.set(|r| r.revoked_at, Some(Utc::now()))
+			.run(&db)
+			.await
+			.unwrap();
+		assert!(!refresh(&replaced, "late").await);
+		let revoked = AppAttestKeyRow::get(&db, id).await.unwrap();
+		assert!(revoked.revoked_at.is_some());
+		assert_eq!(revoked.receipt_b64.as_deref(), Some("newer"));
+		assert_eq!(revoked.receipt_expires_at, None);
+		assert_eq!(revoked.sign_count, 7);
+	}
 }

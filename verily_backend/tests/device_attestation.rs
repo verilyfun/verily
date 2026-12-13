@@ -498,6 +498,27 @@ async fn app_attest_requires_the_consumed_window_and_cannot_be_replayed() {
 	);
 	window.participant_id = ada.account();
 	window.save(&sys).await.unwrap();
+
+	// Force a zero-row update after the real signature passes verification.
+	sys.run_script(
+		"CREATE TRIGGER skip_counter BEFORE UPDATE OF sign_count ON app_attest_keys
+		 BEGIN SELECT RAISE(IGNORE); END;",
+	)
+	.await
+	.unwrap();
+	assert!(
+		!world
+			.call(&ada.identity, sign(CHALLENGE))
+			.await
+			.unwrap()
+			.bound
+	);
+	assert_eq!(
+		stored_evidence(&world, &digest).await.provenance_level,
+		"basic"
+	);
+	sys.run_script("DROP TRIGGER skip_counter").await.unwrap();
+
 	assert!(
 		world
 			.call(&ada.identity, sign(CHALLENGE))

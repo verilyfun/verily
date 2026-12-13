@@ -35,6 +35,7 @@ final class LiveCamera: NSObject, CameraDriver {
     private var recording: MovieRecording?
     private var poseOutput: AVCaptureVideoDataOutput?
     private var poseDelegate: VisionPose?
+    private var poseStartup: Task<Void, Never>?
     private var photo: CaptureFile?
 
     func open(_ request: CameraRequest, operation: CameraOperation) {
@@ -91,7 +92,7 @@ final class LiveCamera: NSObject, CameraDriver {
         let view = CameraPreview(in: host, video: video) { [weak self] in self?.operation?.fail(.cancelled) }
         preview = view
         view.attach(session, device: device)
-        if request.usesVisionPose { configurePoseOutput() }
+        if request.usesVisionPose { configurePoseOutput(ball: request.tracksBall) }
         guard await runner.start() else { throw PluginError.unavailable }
         while visible && !view.isPreviewing {
             try await Task.sleep(for: .milliseconds(50))
@@ -102,7 +103,7 @@ final class LiveCamera: NSObject, CameraDriver {
         case .photo:
             view.enableShutter { [weak self] in self?.takePhoto() }
         case let .video(_, seconds, _, audio):
-            record(seconds: seconds, audio: audio)
+            record(seconds: seconds, audio: audio, ball: request.tracksBall)
         case .scan, .stop: break
         }
     }
@@ -164,19 +165,25 @@ final class LiveCamera: NSObject, CameraDriver {
     }
 
     // Advisory only. A device unable to stream both outputs can still record.
-    private func configurePoseOutput() {
+    private func configurePoseOutput(ball: Bool) {
         let session = runner.session
         let output = AVCaptureVideoDataOutput()
         output.alwaysDiscardsLateVideoFrames = true
         guard session.canAddOutput(output) else { return }
         session.addOutput(output)
+        if ball {
+            guard output.availableVideoPixelFormatTypes.contains(kCVPixelFormatType_32BGRA) else {
+                session.removeOutput(output)
+                return
+            }
+            output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        }
         guard session.hardwareCost <= 1, let connection = output.connection(with: .video),
               connection.isVideoRotationAngleSupported(0) else {
             session.removeOutput(output)
             return
         }
-        // Keep sensor pixels untouched. Vision applies the movie's rotation
-        // exactly once, even on devices with a nonzero default data rotation.
+        // Vision alone applies the movie's rotation in mode 1.
         connection.videoRotationAngle = 0
         if connection.isVideoMirroringSupported {
             connection.automaticallyAdjustsVideoMirroring = false
@@ -185,12 +192,28 @@ final class LiveCamera: NSObject, CameraDriver {
         poseOutput = output
     }
 
-    private func startPose(for operation: CameraOperation) {
-        guard let poseOutput, poseOutput.connection(with: .video)?.isActive == true,
+    private func startPose(for operation: CameraOperation, ball: Bool) {
+        guard let poseOutput, let connection = poseOutput.connection(with: .video), connection.isActive,
               let angle = movie?.connection(with: .video)?.videoRotationAngle,
-              let delegate = VisionPose(angle: angle, operation: operation) else { return }
-        poseDelegate = delegate
-        poseOutput.setSampleBufferDelegate(delegate, queue: DispatchQueue(label: "verily.capture.pose"))
+              PoseFrame.orientation(for: angle) != nil else { return }
+        if ball {
+            // MediaPipe returns boxes in the underlying buffer coordinates.
+            // Rotate this output once so both tasks see upright pixels.
+            guard connection.isVideoRotationAngleSupported(angle) else { return }
+            connection.videoRotationAngle = angle
+        }
+        poseStartup = Task { [weak self, weak operation] in
+            do {
+                let model = ball ? try await BallModel.efficientDet.load() : nil
+                guard !Task.isCancelled, let self, let operation, let output = self.poseOutput,
+                      let delegate = VisionPose(angle: ball ? 0 : angle, operation: operation, model: model)
+                else { return }
+                self.poseDelegate = delegate
+                output.setSampleBufferDelegate(delegate, queue: DispatchQueue(label: "verily.capture.pose"))
+            } catch {
+                if !Task.isCancelled { operation?.publishPose(.failure(.unavailable)) }
+            }
+        }
     }
 
     private func orient(_ output: AVCaptureOutput) -> Bool {
@@ -213,7 +236,7 @@ final class LiveCamera: NSObject, CameraDriver {
                             delegate: self)
     }
 
-    private func record(seconds: UInt32, audio: Bool) {
+    private func record(seconds: UInt32, audio: Bool, ball: Bool) {
         guard let movie, orient(movie), !audio || movie.connection(with: .audio)?.isActive == true else {
             operation?.fail(.unavailable)
             return
@@ -221,8 +244,8 @@ final class LiveCamera: NSObject, CameraDriver {
         let delegate = MovieRecording(seconds: seconds, audio: audio, started: { [weak self] in
             guard let self, let operation = self.operation else { return }
             guard self.visible else { return operation.fail(.cancelled) }
-            self.startPose(for: operation)
-            operation.started(poseEnabled: self.poseDelegate != nil)
+            self.startPose(for: operation, ball: ball)
+            operation.started(poseEnabled: self.poseStartup != nil)
         }, finished: { [weak self] result, reachedLimit in
             guard let self, let operation = self.operation else { return }
             guard self.visible else { return operation.fail(.cancelled) }
@@ -237,10 +260,13 @@ final class LiveCamera: NSObject, CameraDriver {
     }
 
     func stopRecording() {
+        poseStartup?.cancel()
         if let movie, movie.isRecording { movie.stopRecording() }
     }
 
     private func releaseCamera() {
+        poseStartup?.cancel()
+        poseStartup = nil
         poseOutput?.setSampleBufferDelegate(nil, queue: nil)
         poseDelegate = nil
         poseOutput = nil

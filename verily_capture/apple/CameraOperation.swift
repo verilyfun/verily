@@ -37,9 +37,13 @@ enum CameraRequest: Equatable {
         return false
     }
 
-    // 0 is ordinary video. Vision has no ball detector for mode 2.
     var usesVisionPose: Bool {
         if case .video(_, _, 1, _) = self { return true }
+        return tracksBall
+    }
+
+    var tracksBall: Bool {
+        if case .video(_, _, 2, _) = self { return true }
         return false
     }
 

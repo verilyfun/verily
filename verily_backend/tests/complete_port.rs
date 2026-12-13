@@ -878,7 +878,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	)
 	.await
 	.unwrap();
-	assert!(ungranted.is_empty());
+	assert_eq!(ungranted.len(), 0);
 	verily_backend::serve::grant_reviewer(&sys, reviewer.account)
 		.await
 		.unwrap();

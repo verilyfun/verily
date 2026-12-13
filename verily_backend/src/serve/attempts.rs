@@ -14,6 +14,7 @@ use chrono::DateTime;
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Connection;
+use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
@@ -72,6 +73,9 @@ use crate::schema::NewEvidenceDecision;
 use crate::schema::NewEvidenceVerificationJobRow;
 use crate::schema::NewSpokenChallengeRow;
 use crate::schema::SpokenChallengeRow;
+
+#[cfg(all(test, debug_assertions))]
+mod settlement_tests;
 
 /// An attempt may open this many capture windows an hour.
 const WINDOWS_PER_HOUR: u64 = 10;
@@ -1404,7 +1408,79 @@ pub(super) async fn settle_with_appeal(
 	attempt: &mut Attempt,
 	appeal: Option<&super::moderation::AppealProofs>,
 ) -> Result<AttemptStatus, rpc::Error> {
+	// The pull worker passes a pool. Keep its locks, reservation and outbox
+	// together, joining the existing transaction for RPCs and verification.
+	let Some(tx) = connection.begin_unless_in_transaction().await.map_err(db)? else {
+		return settle_in_transaction(connection, backend, attempt, appeal).await;
+	};
+	let result = settle_in_transaction(&tx, backend, attempt, appeal).await;
+	if result.is_ok() {
+		tx.commit().await.map_err(db)?;
+	} else {
+		tx.rollback().await.map_err(db)?;
+	}
+	result
+}
+
+async fn lock_for_settlement(
+	connection: &impl Connection,
+	attempt: &mut Attempt,
+	appeal: Option<&super::moderation::AppealProofs>,
+) -> rpc::Result<()> {
+	// Match lock_for_decision's attempt → action order, before the reward
+	// pool. SQLite already holds the write lock from BEGIN IMMEDIATE.
+	if connection.dialect() == Dialect::Postgres {
+		let rows = Statement::new(
+			"SELECT a.id FROM attempts a JOIN actions act ON act.id = a.action_id
+			 WHERE a.id = $1 AND a.action_id = $2 AND a.participant_id = $3
+			 FOR UPDATE OF a, act",
+			vec![
+				Value::Uuid(attempt.id.uuid()),
+				Value::Uuid(attempt.action_id.uuid()),
+				Value::Uuid(attempt.participant_id.uuid()),
+			],
+		)
+		.reads::<Attempt>()
+		.reads::<ActionRow>()
+		.fetch(connection)
+		.await
+		.map_err(db)?;
+		if rows.is_empty() {
+			return Err(rpc::Error::not_found("notFound"));
+		}
+	}
+	// A pull may have waited on a webhook or another completion. Appeals
+	// already claimed the rejection in this serializable transaction and
+	// use a scoped conditional save, without general creator read access.
+	if appeal.is_none() {
+		*attempt = Attempt::query()
+			.filter(|row| {
+				row.id.eq(attempt.id)
+					& row.action_id.eq(attempt.action_id)
+					& row.participant_id.eq(attempt.participant_id)
+			})
+			.one(connection)
+			.await
+			.map_err(db)?;
+	}
+	Ok(())
+}
+
+async fn settle_in_transaction(
+	connection: &impl Connection,
+	backend: &Backend,
+	attempt: &mut Attempt,
+	appeal: Option<&super::moderation::AppealProofs>,
+) -> rpc::Result<AttemptStatus> {
+	lock_for_settlement(connection, attempt, appeal).await?;
 	let prev_status = status_of(&attempt.status);
+	if matches!(
+		prev_status,
+		AttemptStatus::Verified | AttemptStatus::CapacityReached
+	) || (prev_status == AttemptStatus::Rejected && appeal.is_none())
+	{
+		return Ok(prev_status);
+	}
 	let mut action = ActionRow::query()
 		.filter(|row| row.id.eq(attempt.action_id))
 		.first(connection)
@@ -1452,21 +1528,18 @@ pub(super) async fn settle_with_appeal(
 		.any(|decision| decision != &Some(EvidenceDecisionStatus::Accepted))
 	{
 		AttemptStatus::PendingReview
-	} else if prev_status != AttemptStatus::Verified
-		&& action
-			.max_verified_completions
-			.is_some_and(|limit| action.verified_completions >= limit)
+	} else if action
+		.max_verified_completions
+		.is_some_and(|limit| action.verified_completions >= limit)
 	{
 		AttemptStatus::CapacityReached
 	} else {
 		if appeal.is_none() {
 			super::moderation::check_safety(connection, backend, attempt).await?;
 		}
-		if prev_status != AttemptStatus::Verified {
-			action.verified_completions += 1;
-			action.updated_at = now;
-			action.save(connection).await.map_err(db)?;
-		}
+		action.verified_completions += 1;
+		action.updated_at = now;
+		action.save(connection).await.map_err(db)?;
 		attempt.verified_at.get_or_insert(now);
 		if attempt.reward_outcome.is_none() {
 			attempt.reward_outcome = reserve_reward(connection, backend, &action, attempt).await?;

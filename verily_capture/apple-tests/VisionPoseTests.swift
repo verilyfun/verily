@@ -57,8 +57,9 @@ extension CameraOperationTests {
         let driver = Driver()
         for mode: UInt32 in [0, 1, 2, 3] {
             let request = CameraRequest.video(.back, seconds: 10, sessionID: mode, audio: false)
-            precondition(request.usesVisionPose == (mode == 1))
-            driver.onOpen = { $0.started(poseEnabled: mode != 1) }
+            precondition(request.usesVisionPose == (mode == 1 || mode == 2))
+            precondition(request.tracksBall == (mode == 2))
+            driver.onOpen = { $0.started(poseEnabled: !request.usesVisionPose) }
             let operation = CameraOperation(driver: driver) {}
             _ = try await operation.invoke(request)
             operation.publishPose(.success(Data([1])))
@@ -91,6 +92,45 @@ extension CameraOperationTests {
         failed.finish(media, reachedLimit: true)
         try await expectPoseError(.unavailable, from: failed)
         guard case .media = try await failed.invoke(.stop) else { preconditionFailure("Analysis lost recording") }
+    }
+
+    static func ballFrames() async throws {
+        let request = CameraRequest.video(.front, seconds: 10, sessionID: 2, audio: false)
+        let driver = Driver()
+        driver.onOpen = { $0.started(poseEnabled: true) }
+        let camera = CameraOperation(driver: driver) {}
+        _ = try await camera.invoke(request)
+        for (width, height) in [(720, 1280), (1280, 720)] {
+            let box = CGRect(x: width / 4 - 40, y: height * 3 / 4 - 90, width: 80, height: 180)
+            let data = try PoseFrame.encode(
+                timestampMs: 123, width: width, height: height, orientation: .up,
+                points: [.leftKnee: (CGPoint(x: 0.25, y: 0.25), 1)], ball: box
+            )
+            camera.publishPose(.success(data))
+            let poll = try await CameraOperation.pollPose(Data(), from: camera)
+            guard let frame = try JSONSerialization.jsonObject(with: poll) as? [String: Any],
+                  let pose = frame["pose"] as? [[Double]], let ball = frame["ball"] as? [Double]
+            else { preconditionFailure("Missing combined observation") }
+            precondition(frame.count == 5 && frame["timestampMs"] as? Int == 123)
+            precondition(frame["width"] as? Int == width && frame["height"] as? Int == height)
+            precondition(pose[25] == [0.25, 0.75, 0, 1] && ball == [0.25, 0.75, 90 / Double(width)])
+        }
+        for box in [CGRect.zero, CGRect(x: -80, y: 0, width: 10, height: 10),
+                    CGRect(x: 0, y: 0, width: -1, height: 20), CGRect(x: CGFloat.nan, y: 0, width: 5, height: 5),
+                    CGRect(x: 0, y: 0, width: 10, height: 1500)] {
+            do {
+                _ = try PoseFrame.encode(timestampMs: 123, width: 720, height: 1280, orientation: .up,
+                                         points: [:], ball: box)
+                preconditionFailure("Accepted invalid ball geometry")
+            } catch PluginError.native {}
+        }
+        camera.publishPose(.failure(.unavailable))
+        camera.publishPose(.success(Data([1])))
+        try await expectPoseError(.unavailable, from: camera)
+        let movie = CameraResult.media(temporaryFile(), mime: "video/quicktime", milliseconds: 1200)
+        driver.onStop = { [weak camera] in camera?.finish(movie) }
+        guard case .media = try await camera.invoke(.stop) else { preconditionFailure("Coaching lost movie") }
+        try await expectPoseError(.unavailable, from: camera)
     }
 
     private static func expectPoseError(

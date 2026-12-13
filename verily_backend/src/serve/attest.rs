@@ -355,7 +355,7 @@ pub(crate) async fn verify_registered_app_attest_assertion(
 		return Ok(false);
 	};
 	let key_id_hash = hex_lower(&Sha256::digest(&key_id));
-	let Some(mut key_row) = AppAttestKeyRow::query()
+	let Some(key_row) = AppAttestKeyRow::query()
 		.filter(|r| r.key_id_hash.eq(key_id_hash) & r.account_id.eq(account))
 		.first(connection)
 		.await
@@ -374,9 +374,32 @@ pub(crate) async fn verify_registered_app_attest_assertion(
 	let Some(next_counter) = verdict.counter else {
 		return Ok(false);
 	};
-	key_row.sign_count = i64::from(next_counter);
-	key_row.save(connection).await.map_err(db)?;
-	Ok(true)
+	advance_app_attest_counter(connection, &key_row, next_counter).await
+}
+
+// Accept only the registration and counter used for signature verification.
+// A full-row save could also overwrite a concurrent receipt refresh.
+async fn advance_app_attest_counter(
+	connection: &impl Connection,
+	key: &AppAttestKeyRow,
+	next_counter: u32,
+) -> rpc::Result<bool> {
+	let next = i64::from(next_counter);
+	let updated = AppAttestKeyRow::update()
+		.filter(|r| {
+			r.id.eq(key.id)
+				& r.account_id.eq(key.account_id)
+				& r.key_id_hash.eq(key.key_id_hash.as_str())
+				& r.public_key_b64.eq(key.public_key_b64.as_str())
+				& r.revoked_at.is_null()
+				& r.sign_count.eq(key.sign_count)
+				& r.sign_count.lt(next)
+		})
+		.set(|r| r.sign_count, next)
+		.run(connection)
+		.await
+		.map_err(db)?;
+	Ok(updated == 1)
 }
 
 /// Operator query of an iPhone's Apple `DeviceCheck` two-bit state.
@@ -505,4 +528,51 @@ fn random_hex(bytes_len: usize) -> String {
 	let mut buf = vec![0u8; bytes_len];
 	rand::thread_rng().fill_bytes(&mut buf);
 	hex_lower(&buf)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn app_attest_counter_rejects_stale_equal_and_revoked_updates() {
+		let db = leptoskit_db::testing::sqlite()
+			.await
+			.system("test App Attest counters");
+		let email = leptoskit_db::Email::parse("attest@example.com").unwrap();
+		let account_id = leptoskit_auth::ensure_verified_email_account(&db, &email)
+			.await
+			.unwrap();
+		let original = NewAppAttestKeyRow {
+			account_id,
+			key_id_hash: "key-id".into(),
+			public_key_b64: "cHVibGlj".into(),
+			sign_count: 0,
+			receipt_b64: None,
+			receipt_expires_at: None,
+			risk_metric: None,
+			revoked_at: None,
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+
+		assert!(advance_app_attest_counter(&db, &original, 2).await.unwrap());
+		assert!(!advance_app_attest_counter(&db, &original, 1).await.unwrap());
+		assert!(!advance_app_attest_counter(&db, &original, 3).await.unwrap());
+		let current = AppAttestKeyRow::get(&db, original.id).await.unwrap();
+		assert_eq!(current.sign_count, 2);
+		assert!(!advance_app_attest_counter(&db, &current, 2).await.unwrap());
+
+		AppAttestKeyRow::update()
+			.filter(|r| r.id.eq(current.id))
+			.set(|r| r.revoked_at, Some(Utc::now()))
+			.run(&db)
+			.await
+			.unwrap();
+		assert!(!advance_app_attest_counter(&db, &current, 3).await.unwrap());
+		let revoked = AppAttestKeyRow::get(&db, current.id).await.unwrap();
+		assert_eq!(revoked.sign_count, 2);
+		assert!(revoked.revoked_at.is_some());
+	}
 }

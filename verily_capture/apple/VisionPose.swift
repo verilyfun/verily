@@ -8,13 +8,16 @@ final class VisionPose: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let orientation: CGImagePropertyOrientation
     private weak var operation: CameraOperation?
     private let request = VNDetectHumanBodyPoseRequest()
+    private let model: URL?
+    private var detector: BallDetector?
     private var lastTimestamp: Int64?
     private var failed = false
 
-    init?(angle: CGFloat, operation: CameraOperation) {
+    init?(angle: CGFloat, operation: CameraOperation, model: URL? = nil) {
         guard let orientation = PoseFrame.orientation(for: angle) else { return nil }
         self.orientation = orientation
         self.operation = operation
+        self.model = model
     }
 
     func captureOutput(
@@ -27,16 +30,18 @@ final class VisionPose: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
         let result: Result<Data, PluginError>
         do {
+            if let model, detector == nil { detector = try BallDetector(model: model) }
+            let ball = try detector?.detect(pixels, at: timestamp)
             let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: orientation)
             try handler.perform([request])
             let points = try request.results?.first?.recognizedPoints(.all) ?? [:]
             result = .success(try PoseFrame.encode(
                 timestampMs: timestamp, width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels),
-                orientation: orientation, points: points.mapValues { ($0.location, $0.confidence) }
+                orientation: orientation, points: points.mapValues { ($0.location, $0.confidence) }, ball: ball
             ))
         } catch {
             failed = true
-            result = .failure(.native)
+            result = .failure(model == nil ? .native : .unavailable)
         }
         DispatchQueue.main.async { [weak operation] in operation?.publishPose(result) }
     }
@@ -75,7 +80,7 @@ enum PoseFrame {
 
     static func encode(
         timestampMs: Int64, width: Int, height: Int, orientation: CGImagePropertyOrientation,
-        points: [Joint: (CGPoint, Float)]
+        points: [Joint: (CGPoint, Float)], ball: CGRect? = nil
     ) throws -> Data {
         let sideways = orientation == .left || orientation == .right
         var pose = [[Double]]()
@@ -86,9 +91,20 @@ enum PoseFrame {
             // Vision reports upright points relative to the bottom left.
             pose[slot] = [point.x, 1 - point.y, 0, Double(confidence)]
         }
-        return try JSONSerialization.data(withJSONObject: [
+        var frame: [String: Any] = [
             "timestampMs": timestampMs, "width": sideways ? height : width, "height": sideways ? width : height,
             "pose": pose, "ball": NSNull()
-        ])
+        ]
+        if let ball {
+            // Both the box and the frame are upright, with a top-left origin.
+            let centerX = ball.midX / CGFloat(width)
+            let centerY = ball.midY / CGFloat(height)
+            let radius = max(ball.width, ball.height) / 2 / CGFloat(width)
+            guard orientation == .up, ball.size.width > 0, ball.size.height > 0,
+                  (0...1).contains(centerX), (0...1).contains(centerY), radius > 0, radius <= 1
+            else { throw PluginError.native }
+            frame["ball"] = [centerX, centerY, radius]
+        }
+        return try JSONSerialization.data(withJSONObject: frame)
     }
 }

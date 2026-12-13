@@ -1,5 +1,5 @@
 // Standalone macOS checks for the Swift camera bridge. Compile alongside
-// CameraOperation.swift, VisionPose.swift and VisionPoseTests.swift with
+// CameraOperation, VisionPose, BallDetector, BallModel and their tests with
 // LeptosKitBridge on the module search path.
 import AVFoundation
 import CryptoKit
@@ -31,6 +31,9 @@ struct CameraOperationTests {
         try poseFrames()
         try await posePolling()
         print("PASS pose orientation, JSON, joint mapping, modes, latest frame, pacing, cancellation and failures")
+        try await ballFrames()
+        try await ballModels()
+        print("PASS ball geometry, polling, recording fallback, model pinning, offline transfer and cancellation")
     }
 
     static func requests() throws {
