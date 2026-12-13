@@ -1,8 +1,10 @@
 //! The Do catalogue, one action, and the creator's drafts.
 
+mod proof_rules;
+mod schedule;
+
 use std::collections::HashSet;
 
-use chrono::Duration;
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Connection;
@@ -19,6 +21,8 @@ use verily_api::ActionFilter;
 use verily_api::DraftInput;
 use verily_api::DraftRow;
 use verily_api::DraftSaved;
+use verily_api::DraftSchedule;
+use verily_api::PhoneMotion;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
 use verily_api::PublishOutcome;
@@ -28,6 +32,7 @@ use verily_rewards::schema::ActionRow;
 use verily_rewards::store;
 use verily_shared::ActionAuthoringProblem;
 use verily_shared::ActionDefinitionStatus;
+use verily_shared::ActionMotionType;
 use verily_shared::ActionOpportunity;
 use verily_shared::ActionRecurrence;
 use verily_shared::ActionRequirementDraft;
@@ -35,7 +40,6 @@ use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::CreateActionDefinitionRequest;
 use verily_shared::RewardPoolStatus;
-use verily_shared::RewardTermsDraft;
 use verily_verification::model_input;
 
 use super::amount_label;
@@ -62,10 +66,6 @@ const NEARBY_METERS: f64 = 25_000.0;
 const MAX_PROOFS: usize = 5;
 /// The widest circle an action's place may draw.
 const MAX_RADIUS_METERS: i64 = 50_000;
-/// Reward terms the editor does not ask for yet.
-const DRAFT_PAYOUTS: i64 = 10;
-const DRAFT_WINS_PER_ACCOUNT: i64 = 1;
-const DRAFT_REWARD_DAYS: i64 = 30;
 
 /// Live, open actions, newest first; nearby search nearest first.
 ///
@@ -237,6 +237,15 @@ pub async fn get_draft(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Draf
 			.unwrap_or_default(),
 		radius_meters: place.as_ref().map_or(0, |p| p.radius_meters),
 		reward_amount,
+		schedule: Some(schedule::read(&opportunity)),
+		motion: reqs
+			.iter()
+			.find(|r| r.kind == ActionRequirementKind::Motion)
+			.and_then(phone_motion),
+		proof_rules: reqs
+			.iter()
+			.map(proof_rules::to_rule)
+			.collect::<rpc::Result<_>>()?,
 		proofs: reqs.into_iter().map(|r| proof_kind(r.kind)).collect(),
 		latitude: place.as_ref().and_then(|p| p.latitude),
 		longitude: place.as_ref().and_then(|p| p.longitude),
@@ -286,6 +295,9 @@ pub async fn pause_action(
 	if action.status != active_str && action.status != paused_str {
 		return Err(rpc::Error::invalid("actionNotPublished"));
 	}
+	if !paused {
+		proof_rules::authorize_stored(cx.tx(), creator, &action).await?;
+	}
 	action.status = if paused { paused_str } else { active_str };
 	action.updated_at = Utc::now();
 	action.save(cx.tx()).await.map_err(db)?;
@@ -309,17 +321,35 @@ pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result
 	let creator = me(cx.context())?;
 	let backend = backend(cx.context())?;
 	require_active(cx.tx(), creator).await?;
-	let content = DraftContent::parse(&draft, backend.rewards.decimals)?;
-
-	let existing = draft
+	let existing = match draft
 		.id
 		.as_deref()
 		.map(str::trim)
-		.filter(|id| !id.is_empty());
+		.filter(|id| !id.is_empty())
+	{
+		Some(id) => Some(owned_action(cx.tx(), creator, parse_id(id)?).await?),
+		None => None,
+	};
+	let previous = existing
+		.as_ref()
+		.map(requirements)
+		.transpose()?
+		.unwrap_or_default();
+	let content = DraftContent::parse(&draft, backend.rewards.decimals, &previous)?;
+	if let Some(app) = content
+		.requirements
+		.iter()
+		.find(|r| r.kind == ActionRequirementKind::ExternalApp)
+	{
+		proof_rules::authorize_app(cx.tx(), creator, app.app_id, app.app_verification_mode).await?;
+	}
 	let saved = match existing {
 		None => {
 			let display_name = display_name(cx.tx(), creator).await?;
-			let request = content.request(action_key(&content.title));
+			let schedule = draft
+				.schedule
+				.unwrap_or_else(|| schedule::legacy(DraftSchedule::default()));
+			let request = content.request(action_key(&content.title), schedule)?;
 			store::create_action(
 				cx.tx(),
 				&backend.rewards,
@@ -330,9 +360,19 @@ pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result
 			.await
 			.map_err(into_rpc)?
 		}
-		Some(id) => {
-			let action = owned_action(cx.tx(), creator, parse_id(id)?).await?;
-			let request = content.request(action.action_key.clone());
+		Some(action) => {
+			// An older editor only knows the amount. Keep the stored window and
+			// pool terms, including the exact expiry, on unrelated changes.
+			let schedule = if let Some(schedule) = draft.schedule {
+				schedule
+			} else {
+				let current =
+					store::opportunity(cx.tx(), &backend.rewards, &action, creator.uuid())
+						.await
+						.map_err(into_rpc)?;
+				schedule::legacy(schedule::read(&current))
+			};
+			let request = content.request(action.action_key.clone(), schedule)?;
 			store::save_action(
 				cx.tx(),
 				&backend.rewards,
@@ -355,7 +395,8 @@ pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result
 		Some(mut place) => {
 			place.place_name = content.place_name;
 			place.radius_meters = content.radius_meters;
-			if content.latitude.is_some() && content.longitude.is_some() {
+			// Only a rules-aware editor can explicitly clear an optional pin.
+			if content.latitude.is_some() || !draft.proof_rules.is_empty() {
 				place.latitude = content.latitude;
 				place.longitude = content.longitude;
 				place.location = location;
@@ -392,6 +433,7 @@ pub async fn publish_action(
 	let backend = backend(cx.context())?;
 	require_active(cx.tx(), creator).await?;
 	let action = owned_action(cx.tx(), creator, parse_id(&action_id)?).await?;
+	proof_rules::authorize_stored(cx.tx(), creator, &action).await?;
 	match store::publish_action(
 		cx.tx(),
 		&backend.rewards,
@@ -426,11 +468,15 @@ struct DraftContent {
 	latitude: Option<f64>,
 	longitude: Option<f64>,
 	requirements: Vec<ActionRequirementDraft>,
-	reward: Option<RewardTermsDraft>,
+	amount_per_payout: Option<i64>,
 }
 
 impl DraftContent {
-	fn parse(draft: &DraftInput, decimals: i64) -> Result<Self, rpc::Error> {
+	fn parse(
+		draft: &DraftInput,
+		decimals: i64,
+		previous: &[ActionRequirementView],
+	) -> Result<Self, rpc::Error> {
 		let title =
 			model_input::validate_short_copy(&draft.title).map_err(|error| unsafe_text(&error))?;
 		let place_name = model_input::validate_short_copy(&draft.place_name)
@@ -457,30 +503,20 @@ impl DraftContent {
 		if draft.proofs.is_empty() || draft.proofs.len() > MAX_PROOFS {
 			return Err(rpc::Error::invalid("invalidRequest"));
 		}
-		let mut requirements: Vec<ActionRequirementDraft> = Vec::new();
-		for kind in &draft.proofs {
-			let mut requirement = requirement_for(*kind, draft.radius_meters)?;
-			if requirement.kind == ActionRequirementKind::Location {
-				requirement.latitude = latitude;
-				requirement.longitude = longitude;
-			}
-			if requirements
-				.iter()
-				.any(|existing| existing.requirement_key == requirement.requirement_key)
-			{
-				return Err(rpc::Error::invalid("invalidRequest"));
-			}
-			requirements.push(requirement);
+		if draft.proofs.contains(&ProofKind::Presence)
+			&& (latitude.is_none() || draft.radius_meters == 0)
+		{
+			return Err(rpc::Error::invalid("invalidRequest"));
 		}
-		let reward = match draft.reward_amount.trim() {
+		if let Some(target) = draft.motion
+			&& (!draft.proofs.contains(&ProofKind::Movement) || !target.is_valid())
+		{
+			return Err(rpc::Error::invalid("invalidMotion"));
+		}
+		let requirements = proof_rules::build(draft, previous)?;
+		let amount_per_payout = match draft.reward_amount.trim() {
 			"" => None,
-			amount => Some(RewardTermsDraft {
-				amount_per_payout: parse_amount(amount, decimals)?,
-				max_payouts: DRAFT_PAYOUTS,
-				max_wins_per_account: DRAFT_WINS_PER_ACCOUNT,
-				expires_at: Utc::now() + Duration::days(DRAFT_REWARD_DAYS),
-				refund_delay_days: verily_rewards::decide::MIN_REFUND_DELAY_DAYS,
-			}),
+			amount => Some(parse_amount(amount, decimals)?),
 		};
 		Ok(Self {
 			title,
@@ -490,24 +526,129 @@ impl DraftContent {
 			latitude,
 			longitude,
 			requirements,
-			reward,
+			amount_per_payout,
 		})
 	}
 
-	fn request(&self, action_key: String) -> CreateActionDefinitionRequest {
-		CreateActionDefinitionRequest {
+	fn request(
+		&self,
+		action_key: String,
+		schedule: DraftSchedule,
+	) -> rpc::Result<CreateActionDefinitionRequest> {
+		let (opens_at, closes_at) = schedule::window(&schedule)?;
+		let reward = self
+			.amount_per_payout
+			.map(|amount| schedule::terms(&schedule, amount))
+			.transpose()?;
+		Ok(CreateActionDefinitionRequest {
 			action_key,
 			title: self.title.clone(),
 			description: self.summary.clone(),
-			recurrence: ActionRecurrence::Once,
-			time_zone: "UTC".to_owned(),
-			max_verified_completions: None,
-			opens_at: None,
-			closes_at: None,
+			recurrence: match schedule.recurrence {
+				verily_api::DraftRecurrence::Once => ActionRecurrence::Once,
+				verily_api::DraftRecurrence::Daily => ActionRecurrence::Daily,
+			},
+			time_zone: schedule.time_zone,
+			max_verified_completions: schedule.max_verified_completions,
+			opens_at,
+			closes_at,
 			requirements: self.requirements.clone(),
-			reward: self.reward.clone(),
-		}
+			reward,
+		})
 	}
+}
+
+/// Custom axes and targets outside the picker stay intact on unrelated edits.
+fn phone_motion(req: &ActionRequirementView) -> Option<PhoneMotion> {
+	use verily_shared::ActionMotionAxis::{Pitch, Yaw};
+
+	let repetitions = || u32::try_from(req.target_repetitions.unwrap_or(1)).ok();
+	let target = match (req.motion_type?, req.motion_axis) {
+		(ActionMotionType::Rotation, Some(Yaw)) => PhoneMotion::Rotation {
+			repetitions: repetitions()?,
+		},
+		(ActionMotionType::Shake, Some(Pitch)) => PhoneMotion::Shake {
+			repetitions: repetitions()?,
+		},
+		(ActionMotionType::Stillness, _) => PhoneMotion::Stillness {
+			seconds: u32::try_from(req.min_duration_seconds.unwrap_or(1)).ok()?,
+		},
+		_ => return None,
+	};
+	target.is_valid().then_some(target)
+}
+
+fn set_phone_motion(req: &mut ActionRequirementDraft, target: PhoneMotion) {
+	use verily_shared::ActionMotionAxis::{Any, Pitch, Yaw};
+	use verily_shared::ActionMotionType::{Rotation, Shake, Stillness};
+
+	let (kind, axis, repetitions, seconds) = match target {
+		PhoneMotion::Rotation { repetitions } => (Rotation, Yaw, repetitions, 1),
+		PhoneMotion::Shake { repetitions } => {
+			// Signed X peaks alternate left/right. Magnitude alone loses the sign.
+			req.min_peak_acceleration_meters_per_second_squared = Some(5.0);
+			(Shake, Pitch, repetitions, 1)
+		}
+		PhoneMotion::Stillness { seconds } => {
+			req.min_angular_speed_radians_per_second = Some(0.1);
+			req.max_angular_speed_radians_per_second = Some(0.5);
+			(Stillness, Any, 1, seconds)
+		}
+	};
+	req.motion_type = Some(kind);
+	req.motion_axis = Some(axis);
+	req.target_repetitions = Some(i64::from(repetitions));
+	req.min_duration_seconds = Some(i64::from(seconds));
+	req.max_duration_seconds = Some(i64::from(
+		verily_verification::motion::MAXIMUM_DURATION_SECONDS,
+	));
+}
+
+/// Older clients omit the target. Even a current editor only owns the count
+/// or hold time, so keep the stored thresholds unless the creator switches type.
+fn preserve_motion_rule(
+	next: &mut ActionRequirementDraft,
+	old: &ActionRequirementView,
+) -> rpc::Result<()> {
+	if next.motion_type.is_some()
+		&& (next.motion_type != old.motion_type || phone_motion(old).is_none())
+	{
+		return Ok(());
+	}
+	let edit = next.motion_type;
+	next.requirement_key.clone_from(&old.requirement_key);
+	next.title.clone_from(&old.title);
+	next.instructions.clone_from(&old.instructions);
+	next.is_required = old.is_required;
+	next.movement_kind = old.movement_kind;
+	next.motion_type = old.motion_type;
+	next.motion_axis = old.motion_axis;
+	if !matches!(
+		edit,
+		Some(ActionMotionType::Rotation | ActionMotionType::Shake)
+	) {
+		next.target_repetitions = old.target_repetitions;
+	}
+	if edit != Some(ActionMotionType::Stillness) {
+		next.min_duration_seconds = old.min_duration_seconds;
+	} else if let (Some(seconds), Some(limit)) =
+		(next.min_duration_seconds, old.max_duration_seconds)
+		&& Some(seconds) != old.min_duration_seconds
+		&& seconds >= limit
+	{
+		return Err(rpc::Error::invalid("invalidMotion"));
+	}
+	next.max_duration_seconds = old.max_duration_seconds;
+	next.min_angular_speed_radians_per_second = old.min_angular_speed_radians_per_second;
+	next.max_angular_speed_radians_per_second = old.max_angular_speed_radians_per_second;
+	next.min_axis_dominance = old.min_axis_dominance;
+	next.min_free_fall_milliseconds = old.min_free_fall_milliseconds;
+	next.max_free_fall_milliseconds = old.max_free_fall_milliseconds;
+	next.min_peak_acceleration_meters_per_second_squared =
+		old.min_peak_acceleration_meters_per_second_squared;
+	next.max_peak_acceleration_meters_per_second_squared =
+		old.max_peak_acceleration_meters_per_second_squared;
+	Ok(())
 }
 
 fn unsafe_text(error: &model_input::ModelInputError) -> rpc::Error {
@@ -517,8 +658,7 @@ fn unsafe_text(error: &model_input::ModelInputError) -> rpc::Error {
 	}
 }
 
-/// The server-owned requirement for one kind of proof. Copy, durations, and
-/// whether a spoken word is needed come from here, never from the editor.
+/// Defaults for phone proof, including drafts from clients without rules.
 pub(crate) fn requirement_for(
 	kind: ProofKind,
 	radius_meters: i64,
@@ -581,8 +721,7 @@ pub(crate) fn requirement_for(
 			"Scan the code at the venue.",
 			true,
 		),
-		// A note is typed, not captured, and an App needs one of the
-		// creator's registered Apps; neither is a requirement here yet.
+		// Partner confirmation needs a separately authorized App.
 		ProofKind::Note | ProofKind::App => {
 			return Err(rpc::Error::invalid("unsupportedProof"));
 		}
@@ -837,6 +976,29 @@ mod tests {
 		assert!(key.starts_with("find-the-oak-by-the-gate-"), "{key}");
 		assert_ne!(action_key("same"), action_key("same"));
 		assert!(action_key("!!!").starts_with("action-"));
+	}
+
+	#[test]
+	fn phone_motion_edits_preserve_custom_thresholds_and_unrepresented_axes() {
+		let mut old: ActionRequirementView = serde_json::from_value(serde_json::json!({
+			"id": Uuid::new_v4(), "requirementKey": "custom", "kind": "motion",
+			"title": "Turn", "instructions": "Turn twice", "position": 0, "isRequired": true,
+			"motionType": "rotation", "motionAxis": "roll", "targetRepetitions": 2,
+			"minAxisDominance": 0.8, "maxDurationSeconds": 12
+		}))
+		.unwrap();
+		assert!(phone_motion(&old).is_none());
+		let mut next = requirement_for(ProofKind::Movement, 0).unwrap();
+		preserve_motion_rule(&mut next, &old).unwrap();
+		assert_eq!(next.motion_axis, old.motion_axis);
+		assert_eq!(next.target_repetitions, Some(2));
+		assert_eq!(next.requirement_key, "custom");
+		old.motion_axis = Some(verily_shared::ActionMotionAxis::Yaw);
+		set_phone_motion(&mut next, PhoneMotion::Rotation { repetitions: 4 });
+		preserve_motion_rule(&mut next, &old).unwrap();
+		assert_eq!(next.target_repetitions, Some(4));
+		assert_eq!(next.min_axis_dominance, Some(0.8));
+		assert_eq!(next.max_duration_seconds, Some(12));
 	}
 
 	#[test]

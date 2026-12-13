@@ -225,8 +225,182 @@ pub struct DraftRow {
 	pub paused: bool,
 }
 
+/// A creator can describe evidence, but cannot choose a model, a live word,
+/// an evidence source or a verification threshold for model decisions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProofRule {
+	pub kind: ProofKind,
+	pub title: String,
+	pub instructions: String,
+	pub check: ProofCheck,
+	pub recording: Option<RecordingRule>,
+}
+
+impl ProofRule {
+	/// Blank criteria and App selections still need the creator's input.
+	#[must_use]
+	pub fn new(kind: ProofKind, title: impl Into<String>, instructions: impl Into<String>) -> Self {
+		let check = match kind {
+			ProofKind::Video | ProofKind::Photo | ProofKind::Audio => ProofCheck::Media {
+				prompt: String::new(),
+				local_check: None,
+			},
+			ProofKind::App => ProofCheck::Partner {
+				app_id: String::new(),
+				mode: ConfirmationMode::Push,
+			},
+			_ => ProofCheck::Standard {},
+		};
+		Self {
+			kind,
+			title: title.into(),
+			instructions: instructions.into(),
+			check,
+			recording: matches!(kind, ProofKind::Video | ProofKind::Audio)
+				.then(RecordingRule::default),
+		}
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProofCheck {
+	/// Location, venue code or the separate phone sensor target.
+	Standard {},
+	Media {
+		prompt: String,
+		/// Send null to remove a local check. Omission must not silently clear one.
+		#[serde(deserialize_with = "Option::deserialize")]
+		local_check: Option<QuickCheck>,
+	},
+	/// Recorded video. Only the server writes the verification criteria.
+	Repetitions {
+		movement: CameraMovement,
+		repetitions: u32,
+	},
+	Partner {
+		app_id: String,
+		mode: ConfirmationMode,
+	},
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingRule {
+	pub min_seconds: u32,
+	pub max_seconds: u32,
+	pub spoken_word: bool,
+}
+
+impl Default for RecordingRule {
+	fn default() -> Self {
+		Self {
+			min_seconds: 3,
+			max_seconds: 300,
+			spoken_word: true,
+		}
+	}
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuickCheck {
+	pub task: QuickTask,
+	pub label: String,
+	pub min_score: f64,
+	pub min_frames: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickTask {
+	Gesture,
+	Object,
+	Sound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraMovement {
+	Squats,
+	PressUps,
+	SitUps,
+	Lunges,
+	StarJumps,
+	Burpees,
+	HighKnees,
+	LateralRaises,
+	BicepsCurls,
+	SideBends,
+	FootballKickUps,
+	TableTennisBounces,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmationMode {
+	Push,
+	Pull,
+}
+
+/// How often one person can complete an action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftRecurrence {
+	#[default]
+	Once,
+	Daily,
+}
+
+/// A display hint only. The store checks the persisted pool on every save.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftFunding {
+	#[default]
+	Editable,
+	AwaitingFunding,
+	Locked,
+}
+
+/// Dates are RFC 3339 instants. The time zone sets the daily reset boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DraftSchedule {
+	pub recurrence: DraftRecurrence,
+	pub time_zone: String,
+	pub opens_at: Option<String>,
+	pub closes_at: Option<String>,
+	pub max_verified_completions: Option<i64>,
+	pub max_payouts: i64,
+	pub max_wins_per_account: i64,
+	/// Required when the creator specifies a reward.
+	pub expires_at: Option<String>,
+	pub refund_delay_days: i64,
+	#[serde(default)]
+	pub funding: DraftFunding,
+}
+
+impl Default for DraftSchedule {
+	fn default() -> Self {
+		Self {
+			recurrence: DraftRecurrence::Once,
+			time_zone: "UTC".to_owned(),
+			opens_at: None,
+			closes_at: None,
+			max_verified_completions: None,
+			max_payouts: 10,
+			max_wins_per_account: 1,
+			expires_at: None,
+			refund_delay_days: 3,
+			funding: DraftFunding::Editable,
+		}
+	}
+}
+
 /// What the editor saves. Public views never expose exact coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DraftInput {
 	pub id: Option<String>,
 	pub title: String,
@@ -234,7 +408,15 @@ pub struct DraftInput {
 	pub place_name: String,
 	pub radius_meters: i64,
 	pub reward_amount: String,
+	/// Older editors omit this field. On edit, retain the stored schedule.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub schedule: Option<DraftSchedule>,
 	pub proofs: Vec<ProofKind>,
+	/// One rule per selected kind. Legacy clients omit the entire set.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub proof_rules: Vec<ProofRule>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub motion: Option<PhoneMotion>,
 	#[serde(default)]
 	pub latitude: Option<f64>,
 	#[serde(default)]
@@ -252,7 +434,10 @@ impl DraftInput {
 			place_name: String::new(),
 			radius_meters: 100,
 			reward_amount: String::new(),
+			schedule: None,
 			proofs: vec![ProofKind::Photo],
+			proof_rules: Vec::new(),
+			motion: None,
 			latitude: None,
 			longitude: None,
 		}
@@ -385,7 +570,7 @@ pub struct AppealReceipt {
 }
 
 /// One built-in starter template in the creator catalogue.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ActionTemplateItem {
 	pub id: String,
 	pub title: String,
@@ -394,6 +579,10 @@ pub struct ActionTemplateItem {
 	pub place_name: String,
 	pub radius_meters: i64,
 	pub proofs: Vec<ProofKind>,
+	#[serde(default)]
+	pub proof_rules: Vec<ProofRule>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub motion: Option<PhoneMotion>,
 }
 
 /// Structured draft returned from AI authoring (never carries rewards).
@@ -566,6 +755,54 @@ pub struct AppLinkExchangeView {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn legacy_drafts_have_no_rules_and_checks_refuse_arbitrary_parameters() {
+		let json = serde_json::to_value(DraftInput::blank()).unwrap();
+		assert!(json.get("proof_rules").is_none());
+		assert!(
+			serde_json::from_value::<DraftInput>(json)
+				.unwrap()
+				.proof_rules
+				.is_empty()
+		);
+		for bad in [
+			serde_json::json!({"type":"standard", "prompt":"Use a different prompt."}),
+			serde_json::json!({"type":"media", "prompt":"Show the gate."}),
+			serde_json::json!({"type":"media", "prompt":"Show the gate.", "local_check":null, "model":"override"}),
+			serde_json::json!({"type":"media", "prompt":"Show the gate.", "local_check":null, "tools":[]}),
+			serde_json::json!({"type":"media", "prompt":"Show the gate.", "local_check":{
+				"task":"gesture", "label":"Thumb_Up", "min_score":0.8, "min_frames":1,
+				"url":"https://invalid.example/model"
+			}}),
+			serde_json::json!({"type":"repetitions", "movement":"squats", "repetitions":10, "prompt":"Replace this check."}),
+			serde_json::json!({"type":"partner", "app_id":"abc", "mode":"unknown"}),
+		] {
+			assert!(serde_json::from_value::<ProofCheck>(bad).is_err());
+		}
+		assert!(
+			serde_json::from_value::<RecordingRule>(serde_json::json!({
+				"min_seconds":3,"max_seconds":10,"spoken_word":true,"word":"chosen"
+			}))
+			.is_err()
+		);
+	}
+
+	#[test]
+	fn phone_motion_is_optional_on_older_records_and_strict_when_present() {
+		let draft = DraftInput::blank();
+		let json = serde_json::to_value(&draft).unwrap();
+		assert!(json.get("motion").is_none());
+		assert_eq!(serde_json::from_value::<DraftInput>(json).unwrap(), draft);
+		for invalid in [
+			serde_json::json!({"kind":"rotation","repetitions":-1}),
+			serde_json::json!({"kind":"shake","repetitions":1.5}),
+			serde_json::json!({"kind":"stillness","seconds":10,"repetitions":2}),
+			serde_json::json!({"kind":"phone_toss","repetitions":1}),
+		] {
+			assert!(serde_json::from_value::<PhoneMotion>(invalid).is_err());
+		}
+	}
 
 	#[test]
 	fn older_attempt_records_do_not_offer_an_appeal() {
