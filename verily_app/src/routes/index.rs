@@ -56,7 +56,8 @@ pub fn Page(navigation: &Navigation) -> Element {
 														returning.navigate(crate::SignIn::default())
 													})
 													.seed(23)
-													.build(),
+													.build()
+													.class("w-full"),
 											),
 									),
 							)

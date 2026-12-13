@@ -1,18 +1,24 @@
 //! The catalogue, `/do`: actions to do, each with its place and reward in
 //! view before anyone starts.
 
+#[path = "../../do_map.rs"]
+mod map;
+
 use leptoskit::component;
+use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::Heading;
 use leptoskit::prelude::Pressable;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
-use leptoskit::prelude::Show;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::rpc::client::use_rpc_query;
+use leptoskit_skribble::Shape;
+use leptoskit_skribble::Sketch;
 use verily_ink::sketches;
 use verily_ink::tone_class;
 
@@ -20,6 +26,8 @@ use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::ActionCard;
 use crate::model::ActionFilter;
+use crate::model::MapCell;
+use crate::ops::ListActionMap;
 use crate::ops::ListAvailableActions;
 use crate::routes::Action;
 use crate::routes::Navigation;
@@ -33,144 +41,208 @@ use crate::theme::Role;
 pub fn Page(navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
 	let filter = remember("do.filter", ActionFilter::all);
-	let latitude = remember("do.latitude", || None::<f64>);
-	let longitude = remember("do.longitude", || None::<f64>);
-	let location_notice = remember("do.location_notice", String::new);
-	let actions = use_rpc_query(move || ListAvailableActions {
-		filter: filter.get(),
-		latitude: latitude.get(),
-		longitude: longitude.get(),
-	});
-	let post = navigation.clone();
-	let navigation = navigation.clone();
+	let map = remember("do.map", || false);
+	let point = remember("do.point", || None);
+	let nearby = filter.get() == ActionFilter::Nearby;
+	let location = if nearby { point.get() } else { None };
+	let results = (!nearby || location.is_some())
+		.then(|| Catalogue(navigation.clone(), filter, location, map.get()));
 	chrome::Page::builder()
 		.children(
-			Fragment::new()
-				.with(chrome::Heading(
-					l10n.do_title(),
-					Some(l10n.do_subtitle().into()),
-				))
-				.with(Filters(filter))
-				.with(
-					View()
-						.class("shrink-0")
-						.child(Show(
-							move || filter.get() == ActionFilter::Nearby,
-							move || {
-								View()
-									.class("gap-3 pb-3")
-									.child(chrome::Body(l10n.do_nearby_explain_body()))
-									.child(
-										chrome::Quiet::builder()
-											.label(l10n.do_nearby_use_location())
-											.seed(121)
-											.on_press(move || {
-												#[cfg(all(
-													feature = "native",
-													target_arch = "wasm32"
-												))]
-												{
-													leptoskit::guest::spawn(async move {
-														match crate::host::current_location().await
-														{
-															Some((lat, lon)) => {
-																latitude.set(Some(lat));
-																longitude.set(Some(lon));
-																location_notice.set(String::new());
-															}
-															None => {
-																location_notice.set(
-																	l10n.action_location_timed_out(
-																	)
-																	.to_owned(),
-																);
-															}
-														}
-													});
-												}
-												#[cfg(not(all(
-													feature = "native",
-													target_arch = "wasm32"
-												)))]
-												{
-													let _ = (latitude, longitude);
-													location_notice
-														.set(l10n.editor_location_off().to_owned());
-												}
-											})
-											.build(),
-									)
-							},
-						))
-						.child(Show(
-							move || {
-								filter.get() == ActionFilter::Nearby
-									&& !location_notice.get().is_empty()
-							},
-							move || {
-								View()
-									.class("pb-3")
-									.child(chrome::Muted(location_notice.get()))
-							},
-						))
-						.child(Show(
-							move || actions.is_loading(),
-							move || chrome::Loading(l10n.do_loading()),
-						))
-						.child(Show(
-							move || actions.is_error(),
-							move || {
-								chrome::Failed(
-									l10n.do_load_failed_title(),
-									l10n.dialog_retry(),
-									move || {
-										actions.refetch();
-									},
-								)
-							},
-						))
-						.child(Show(
-							move || actions.data().is_some_and(|rows| rows.is_empty()),
-							move || {
-								let (title, body) = match filter.get() {
-									ActionFilter::All => {
-										let post = post.clone();
-										return View()
-											.class("gap-3")
-											.child(chrome::Empty(
-												l10n.do_empty_title(),
-												l10n.do_empty_body(),
-												None,
-											))
-											.child(
-												chrome::Primary::builder()
-													.label(l10n.do_post_action())
-													.on_press(move || post.navigate(NewAction))
-													.seed(122)
-													.build(),
-											);
-									}
-									ActionFilter::Nearby => {
-										(l10n.do_nearby_empty_title(), l10n.do_nearby_empty_body())
-									}
-									_ => {
-										(l10n.do_filter_empty_title(), l10n.do_filter_empty_body())
-									}
-								};
-								chrome::Empty(title, body, Some(sketches::arrow_up(96.0, 84.0, 31)))
-							},
-						))
-						.child(
-							For(
-								move || actions.data().unwrap_or_default(),
-								|card: &ActionCard| card.id.clone(),
-								move |card| CatalogueCard(navigation.clone(), card),
-							)
-							.class("grid grid-cols-1 md:grid-cols-2 items-start gap-3 shrink-0"),
-						),
-				),
+			Fragment::new().with(
+				View()
+					.class("gap-2 sm:gap-4")
+					.child(
+						View()
+							.class("flex-row items-center justify-between gap-2")
+							.child(Heading(1, l10n.do_title()).class(format!(
+								"flex-1 min-w-0 {} {} max-[360px]:text-2xl",
+								theme::HEADLINE,
+								theme::ink()
+							)))
+							.child(ViewSwitch(map)),
+					)
+					.child(Filters(filter))
+					.children(nearby.then(|| Nearby(point)))
+					.children(results),
+			),
 		)
 		.build()
+}
+
+#[component]
+fn ViewSwitch(map: RwSignal<bool>) -> Element {
+	let l = use_l10n();
+	let choices = [(false, l.do_view_list()), (true, l.do_view_map())];
+	View()
+		.role(AriaRole::Group)
+		.aria_label(l.do_view_label())
+		.class("flex-row flex-wrap max-w-[50%] rounded-2xl")
+		.class(theme::SOFT)
+		.children(choices.map(|(value, label)| {
+			let selected = map.get() == value;
+			let (fill, text) = if selected {
+				(
+					tone_class("bg", verily_ink::INK_TONE),
+					tone_class("text", verily_ink::PAPER),
+				)
+			} else {
+				(String::new(), theme::ink())
+			};
+			Pressable(label)
+				.aria_pressed(selected)
+				.class(
+					"relative min-w-12 min-h-11 max-w-full items-center justify-center px-2 py-3 rounded-2xl",
+				)
+				.class(theme::PRESS)
+				.class(fill)
+				.on_press(move || map.set(value))
+				.child(Text(label).class(theme::LABEL).class(text))
+				.children(selected.then(|| {
+					View()
+						.aria_hidden(true)
+						.class("absolute bottom-2 w-4 h-[2px] rounded-full")
+						.class(theme::paper())
+				}))
+		}))
+}
+
+/// Do not issue a Nearby query before consent, or put a precise fix in the
+/// session store or query cache. Match the server's public grid.
+#[component]
+fn Nearby(point: RwSignal<Option<MapCell>>) -> Element {
+	let l10n = use_l10n();
+	let locating = remember("do.locating", || false);
+	let location_notice = remember("do.location_notice", String::new);
+	View()
+		.class(theme::STACK)
+		.child(chrome::Body(l10n.do_nearby_explain_body()))
+		.child(
+			chrome::Quiet::builder()
+				.label(if locating.get() {
+					l10n.do_nearby_locating()
+				} else {
+					l10n.do_nearby_use_location()
+				})
+				.disabled(locating.get())
+				.seed(121)
+				.on_press(move || {
+					#[cfg(all(feature = "native", target_arch = "wasm32"))]
+					{
+						locating.set(true);
+						location_notice.set(String::new());
+						leptoskit::guest::spawn(async move {
+							let fix = crate::host::current_location()
+								.await
+								.and_then(|(lat, lon)| MapCell::rounded(lat, lon));
+							point.set(fix);
+							if fix.is_none() {
+								location_notice.set(l10n.do_nearby_timed_out_body().to_owned());
+							}
+							locating.set(false);
+						});
+					}
+					#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+					{
+						let _ = point;
+						location_notice.set(l10n.do_nearby_unavailable().to_owned());
+					}
+				})
+				.build(),
+		)
+		.children((!location_notice.get().is_empty()).then(|| chrome::Muted(location_notice.get())))
+}
+
+#[component]
+fn Catalogue(
+	navigation: Navigation,
+	filter: RwSignal<ActionFilter>,
+	location: Option<MapCell>,
+	show_map: bool,
+) -> Element {
+	let l10n = use_l10n();
+	let location = location.map(MapCell::center);
+	let selected = filter.get();
+	let actions = use_rpc_query(move || ListAvailableActions {
+		filter: selected.clone(),
+		latitude: location.map(|point| point.0),
+		longitude: location.map(|point| point.1),
+	});
+	if actions.is_error() {
+		return chrome::Failed(
+			l10n.do_load_failed_title(),
+			l10n.dialog_retry(),
+			move || {
+				actions.refetch();
+			},
+		);
+	}
+	if actions.is_loading() {
+		return chrome::Loading(l10n.do_loading());
+	}
+	if actions.data().is_some_and(|rows| rows.is_empty()) {
+		let (title, body) = match filter.get() {
+			ActionFilter::All => {
+				return View()
+					.class(theme::STACK)
+					.child(chrome::Empty(
+						l10n.do_empty_title(),
+						l10n.do_empty_body(),
+						None,
+					))
+					.child(
+						chrome::Primary::builder()
+							.label(l10n.do_post_action())
+							.on_press(move || navigation.navigate(NewAction))
+							.seed(122)
+							.build(),
+					);
+			}
+			ActionFilter::Nearby => (l10n.do_nearby_empty_title(), l10n.do_nearby_empty_body()),
+			_ => (l10n.do_filter_empty_title(), l10n.do_filter_empty_body()),
+		};
+		return chrome::Empty(title, body, Some(sketches::arrow_up(96.0, 84.0, 31)));
+	}
+	let mut list = View().class(theme::STACK);
+	let mut pins = Vec::new();
+	if show_map || location.is_some() {
+		let selected = filter.get();
+		let projection = use_rpc_query(move || ListActionMap {
+			filter: selected.clone(),
+			latitude: location.map(|point| point.0),
+			longitude: location.map(|point| point.1),
+		});
+		if projection.is_error() {
+			let failed = chrome::Failed(l10n.do_map_failed(), l10n.dialog_retry(), move || {
+				projection.refetch();
+			});
+			if show_map {
+				return failed;
+			}
+			list = list.child(failed);
+		} else if show_map && projection.is_loading() {
+			return chrome::Loading(l10n.do_loading());
+		} else {
+			pins = projection.data().unwrap_or_default();
+		}
+	}
+	if show_map {
+		return map::actions(navigation, actions.data().unwrap_or_default(), pins);
+	}
+	list.child(
+		For(
+			move || actions.data().unwrap_or_default(),
+			|card: &ActionCard| card.id.clone(),
+			move |card| {
+				let distance = pins
+					.iter()
+					.find(|pin| pin.action_id == card.id)
+					.and_then(|pin| pin.distance_meters);
+				CatalogueCard(navigation.clone(), card, distance, false)
+			},
+		)
+		.class("grid grid-cols-1 md:grid-cols-2 items-stretch gap-3 shrink-0"),
+	)
 }
 
 #[component]
@@ -188,6 +260,8 @@ fn Filters(filter: RwSignal<ActionFilter>) -> Element {
 	.map(|(value, label)| FilterChip(filter, value, label))
 	.collect::<Vec<_>>();
 	View()
+		.role(AriaRole::Group)
+		.aria_label(l10n.do_filter_label())
 		.class("flex flex-row flex-wrap gap-1 sm:gap-2")
 		.children(Fragment::new().with(chips))
 }
@@ -222,11 +296,16 @@ fn FilterChip(
 
 /// One action: its name, where, how many proofs, and what it pays.
 #[component]
-fn CatalogueCard(navigation: Navigation, card: ActionCard) -> Element {
+fn CatalogueCard(
+	navigation: Navigation,
+	card: ActionCard,
+	distance: Option<i64>,
+	preview: bool,
+) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&card.id);
-	let radius = (card.radius_meters > 0).then(|| l10n.action_place_radius(card.radius_meters));
-	let creator = l10n.do_creator_by(&card.creator);
+	let radius = (card.radius_meters > 0 && (!preview || card.place_name.is_empty()))
+		.then(|| l10n.action_place_radius(card.radius_meters));
 	let place = (!card.place_name.is_empty() || radius.is_some()).then(|| {
 		View()
 			.class("flex flex-row items-center gap-2")
@@ -252,24 +331,67 @@ fn CatalogueCard(navigation: Navigation, card: ActionCard) -> Element {
 			.child(sketches::coin(24.0, seed + 5))
 			.child(Text(label).class(format!("shrink min-w-0 {} {}", theme::LABEL, theme::ink())))
 	});
-	let title = card.title.clone();
-	let id = card.id.clone();
-	Pressable(title.clone())
+	let id = card.id;
+	let facts = format!("facts-{id}");
+	let arrow = Sketch::builder()
+		.width(32.0)
+		.height(24.0)
+		.shapes(vec![
+			Shape::line((3.0, 13.0), (29.0, 11.0)).with_arrowhead(),
+		])
+		.seed(seed + 7)
+		.theme(theme::PEN)
+		.class("shrink-0")
+		.build()
+		.test_id(format!("entry-arrow-{id}"));
+	let distance = distance.map(|meters| {
+		chrome::Muted(match meters {
+			0 => l10n.do_same_area().to_owned(),
+			1..1000 => l10n.do_distance_meters(meters),
+			_ => l10n.do_distance_kilometers(&(meters as f64 / 1000.0).to_string()),
+		})
+	});
+	Pressable(card.title.clone())
+		.aria_described_by([facts.clone()])
 		.class(format!("w-full min-w-0 {}", theme::PRESS))
 		.on_press(move || {
 			navigation.navigate(Action { action: id.clone() });
 		})
-		.child(chrome::Card(
-			seed,
-			Fragment::new()
-				.with(
-					View()
-						.class("gap-1")
-						.child(chrome::Title(title))
-						.child(chrome::Muted(creator)),
-				)
-				.with(place)
-				.with(chrome::Label(l10n.do_proof_count(card.proof_count)))
-				.with(reward),
-		))
+		.child(
+			chrome::Card(
+				seed,
+				Fragment::new()
+					.with(
+						View()
+							.class("flex-row items-center gap-2")
+							.child(chrome::Title(card.title).class(if preview {
+								"flex-1 min-w-0 max-md:text-lg"
+							} else {
+								"flex-1 min-w-0"
+							}))
+							.child(arrow),
+					)
+					.with(
+						View()
+							.id(facts)
+							.class(if preview { "gap-1" } else { theme::STACK })
+							.children(
+								(!preview)
+									.then(|| chrome::Muted(l10n.do_creator_by(&card.creator))),
+							)
+							.children(place)
+							.children(distance)
+							.children(
+								(!preview)
+									.then(|| chrome::Label(l10n.do_proof_count(card.proof_count))),
+							)
+							.children(reward),
+					),
+			)
+			.class(if preview {
+				"max-md:py-2 max-md:px-3 max-md:gap-2"
+			} else {
+				"md:grow"
+			}),
+		)
 }

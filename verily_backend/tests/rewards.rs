@@ -19,11 +19,15 @@ use solana_kit_core::Address;
 use solana_kit_core::transaction::Transaction;
 use support::*;
 use uuid::Uuid;
+use verily_api::DraftFunding;
 use verily_api::DraftInput;
+use verily_api::DraftRecurrence;
+use verily_api::DraftSchedule;
 use verily_api::ProofKind;
 use verily_app::ops::CloseAccount;
 use verily_app::ops::ConfirmRewardFunding;
 use verily_app::ops::EndRewardEarly;
+use verily_app::ops::GetDraft;
 use verily_app::ops::GetRewardPool;
 use verily_app::ops::PrepareRewardFunding;
 use verily_app::ops::SaveAction;
@@ -40,6 +44,9 @@ fn rewarded_draft(title: &str) -> DraftInput {
 		radius_meters: 80,
 		reward_amount: "2.5".to_owned(),
 		proofs: vec![ProofKind::Photo],
+		proof_rules: Vec::new(),
+		schedule: None,
+		motion: None,
 		latitude: None,
 		longitude: None,
 	}
@@ -346,4 +353,177 @@ async fn ending_again_keeps_the_legacy_rejection_and_the_first_window() {
 	.unwrap();
 	assert_eq!(stored.expires_at, first.expires_at);
 	assert_eq!(stored.refund_after, first.refund_after);
+}
+
+fn scheduled_reward() -> DraftSchedule {
+	let today = Utc::now()
+		.date_naive()
+		.and_hms_opt(12, 30, 0)
+		.unwrap()
+		.and_utc();
+	DraftSchedule {
+		recurrence: DraftRecurrence::Daily,
+		time_zone: "Asia/Kathmandu".to_owned(),
+		opens_at: Some((today + Duration::days(1)).to_rfc3339()),
+		closes_at: Some((today + Duration::days(7)).to_rfc3339()),
+		max_verified_completions: Some(42),
+		max_payouts: 20,
+		max_wins_per_account: 4,
+		expires_at: Some((today + Duration::days(8)).to_rfc3339()),
+		refund_delay_days: 9,
+		funding: DraftFunding::Editable,
+	}
+}
+
+async fn reload(world: &World, who: &Person, id: &str) -> DraftInput {
+	world
+		.call(
+			&who.identity,
+			GetDraft {
+				action_id: id.to_owned(),
+			},
+		)
+		.await
+		.unwrap()
+}
+
+#[tokio::test]
+async fn schedules_round_trip_on_create_edit_and_legacy_saves() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let mut draft = rewarded_draft("Daily oak walk");
+	let initial = scheduled_reward();
+	draft.schedule = Some(initial.clone());
+	let saved = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap();
+	let mut older = reload(&world, &ada, &saved.id).await;
+	assert_eq!(older.schedule.as_ref(), Some(&initial));
+	older.title = "A shorter walk".to_owned();
+	older.schedule = None;
+	world
+		.call(&ada.identity, SaveAction { draft: older })
+		.await
+		.unwrap();
+	let mut edited = reload(&world, &ada, &saved.id).await;
+	assert_eq!(edited.schedule.as_ref(), Some(&initial));
+	assert_eq!(edited.reward_amount, "2.5");
+
+	let terms = DraftSchedule {
+		max_payouts: 5,
+		refund_delay_days: 30,
+		expires_at: Some(
+			(Utc::now() + Duration::days(20))
+				.date_naive()
+				.and_hms_opt(23, 59, 0)
+				.unwrap()
+				.and_utc()
+				.to_rfc3339(),
+		),
+		..DraftSchedule::default()
+	};
+	edited.schedule = Some(terms.clone());
+	world
+		.call(&ada.identity, SaveAction { draft: edited })
+		.await
+		.unwrap();
+	let mut draft = reload(&world, &ada, &saved.id).await;
+	assert_eq!(draft.schedule.as_ref(), Some(&terms));
+	let plan = world
+		.call(
+			&ada.identity,
+			PrepareRewardFunding {
+				action_id: draft.id.clone().unwrap(),
+				creator_wallet: Address::from_bytes(WALLET).to_string(),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(plan.max_payouts, terms.max_payouts);
+	assert_eq!(plan.refund_delay_seconds, terms.refund_delay_days * 86_400);
+	assert_eq!(
+		plan.expires_at_unix,
+		terms
+			.expires_at
+			.unwrap()
+			.parse::<verily_shared::Timestamp>()
+			.unwrap()
+			.timestamp()
+	);
+	let id = draft.id.clone().unwrap();
+	draft.reward_amount.clear();
+	assert_invalid(
+		world.call(&ada.identity, SaveAction { draft }).await,
+		"rewardTermsLocked",
+	);
+	let pending = reload(&world, &ada, &id).await;
+	assert_eq!(
+		pending.schedule.unwrap().funding,
+		DraftFunding::AwaitingFunding
+	);
+	assert_eq!(pending.reward_amount, "2.5");
+}
+
+#[tokio::test]
+async fn invalid_schedule_edits_leave_the_draft_intact() {
+	type Edit = fn(&mut DraftSchedule);
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let mut draft = rewarded_draft("An oak a day");
+	draft.schedule = Some(scheduled_reward());
+	let saved = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap();
+	let original = reload(&world, &ada, &saved.id).await;
+	let invalid: &[(&str, Edit)] = &[
+		("invalidTimeZone", |s| {
+			s.time_zone = "Mars/Olympus".to_owned();
+		}),
+		("invalidCapacity", |s| s.max_verified_completions = Some(0)),
+		("invalidScheduleDate", |s| {
+			s.opens_at = Some("2030-02-30".to_owned());
+		}),
+		("invalidActionWindow", |s| {
+			s.closes_at.clone_from(&s.opens_at);
+		}),
+		("invalidScheduleDate", |s| s.expires_at = None),
+		("invalidRequest", |s| {
+			s.expires_at = Some(Utc::now().to_rfc3339());
+		}),
+		("invalidRequest", |s| {
+			s.expires_at = Some((Utc::now() + Duration::days(366)).to_rfc3339());
+		}),
+		("invalidRequest", |s| s.max_payouts = 2049),
+		("invalidRequest", |s| s.max_wins_per_account = 21),
+		("invalidRequest", |s| s.max_wins_per_account = 0),
+		("invalidRequest", |s| s.refund_delay_days = 2),
+		("invalidRequest", |s| s.refund_delay_days = 31),
+	];
+	for &(code, edit) in invalid {
+		let mut draft = original.clone();
+		edit(draft.schedule.as_mut().unwrap());
+		assert_invalid(world.call(&ada.identity, SaveAction { draft }).await, code);
+	}
+	assert_eq!(reload(&world, &ada, &saved.id).await, original);
+}
+
+#[tokio::test]
+async fn a_forged_editable_state_cannot_change_a_funded_pool() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let (id, _, _) = funded_action(&world, &ada, "A funded walk").await;
+	let original = reload(&world, &ada, &id).await;
+	assert_eq!(
+		original.schedule.as_ref().unwrap().funding,
+		DraftFunding::Locked
+	);
+	let mut draft = original.clone();
+	draft.schedule = Some(scheduled_reward());
+	assert_invalid(
+		world.call(&ada.identity, SaveAction { draft }).await,
+		"rewardTermsLocked",
+	);
+	assert_eq!(reload(&world, &ada, &id).await, original);
 }

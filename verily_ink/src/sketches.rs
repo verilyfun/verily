@@ -392,14 +392,10 @@ pub fn arrow_up(width: f32, height: f32, seed: i64) -> Element {
 /// A doodled arrow pointing back, to the left.
 pub fn arrow_back(size: f32, seed: i64) -> Element {
 	let s = f64::from(size);
+	let tip = (s * 0.16, s * 0.5);
 	let shapes = vec![
-		Shape::curve([
-			(s - 4.0, s * 0.55),
-			(s * 0.62, s * 0.42),
-			(s * 0.34, s * 0.58),
-			(4.0, s * 0.5),
-		])
-		.with_arrowhead(),
+		Shape::line(tip, (s * 0.86, s * 0.5)),
+		Shape::linear_path([(s * 0.45, s * 0.21), tip, (s * 0.45, s * 0.79)]),
 	];
 	View().aria_hidden(true).child(
 		Sketch::builder()
