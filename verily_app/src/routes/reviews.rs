@@ -7,6 +7,7 @@
 use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
+use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
@@ -15,7 +16,6 @@ use leptoskit::query::use_mutation;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
-use leptoskit::view;
 use leptoskit_skribble::WiredCheckbox;
 use verily_ink::sketches;
 
@@ -38,86 +38,86 @@ pub fn Page() -> Element {
 	let l10n = use_l10n();
 	let queue = use_rpc_query(|| ListReviewQueue {});
 	let moderation = use_rpc_query(|| ListModerationQueue {});
-	view! {
-		<chrome::Page>
-			<chrome::Heading text=l10n.review_title() />
-			<View>
-				{Show(
-					move || queue.is_loading(),
-					move || {
-						view! {
-							<View class="pb-3">
-								<chrome::Loading text=l10n.review_loading() />
-							</View>
-						}
-					},
-				)}
-				{Show(
-					move || queue.is_error(),
-					move || {
-						view! {
-							<View class="pb-3">
-								<chrome::Failed
-									title=l10n.review_load_failed_title()
-									retry=l10n.dialog_retry()
-									on_retry=move || {
+	chrome::Page::builder()
+		.children(
+			Fragment::new()
+				.with(chrome::Heading(l10n.review_title(), None))
+				.with(
+					View()
+						.child(Show(
+							move || queue.is_loading(),
+							move || {
+								View()
+									.class("pb-3")
+									.child(chrome::Loading(l10n.review_loading()))
+							},
+						))
+						.child(Show(
+							move || queue.is_error(),
+							move || {
+								View().class("pb-3").child(chrome::Failed(
+									l10n.review_load_failed_title(),
+									l10n.dialog_retry(),
+									move || {
 										queue.refetch();
-									}
-								/>
-							</View>
-						}
-					},
-				)}
-				{Show(
-					move || queue.data().is_some_and(|rows| rows.is_empty()),
+									},
+								))
+							},
+						))
+						.child(Show(
+							move || queue.data().is_some_and(|rows| rows.is_empty()),
+							move || {
+								chrome::Empty(
+									l10n.review_empty_title(),
+									l10n.review_empty_body(),
+									Some(sketches::underline(76.0, 501, Role::Review.tone())),
+								)
+							},
+						))
+						.child(
+							For(
+								move || queue.data().unwrap_or_default(),
+								|row: &ReviewRow| row.id.clone(),
+								move |row| {
+									ReviewCard(
+										row,
+										move || {
+											queue.data_updated_at().filter(|_| {
+												!queue.is_fetching() && !queue.is_error()
+											})
+										},
+										move || {
+											queue.refetch();
+										},
+									)
+								},
+							)
+							.class(theme::STACK),
+						),
+				)
+				.with(Show(
+					move || moderation.data().is_some_and(|rows| !rows.is_empty()),
 					move || {
-						view! {
-							<chrome::Empty
-								title=l10n.review_empty_title()
-								body=l10n.review_empty_body()
-								picture=sketches::underline(76.0, 501, Role::Review.tone())
-							/>
-						}
+						View()
+							.class(theme::STACK)
+							.child(
+								View()
+									.class("gap-1")
+									.child(chrome::Title(l10n.review_reason_abuse()))
+									.child(sketches::underline(76.0, 503, Role::Review.tone())),
+							)
+							.child(
+								For(
+									move || moderation.data().unwrap_or_default(),
+									|case: &ModerationCaseRow| case.id.clone(),
+									ModerationCard,
+								)
+								.class(theme::STACK),
+							)
 					},
-				)}
-				{For(
-					move || queue.data().unwrap_or_default(),
-					|row: &ReviewRow| row.id.clone(),
-					move |row| {
-						view! {
-							<ReviewCard
-								row=row
-								version=move || {
-									queue.data_updated_at().filter(|_| !queue.is_fetching() && !queue.is_error())
-								}
-								on_reload=move || {
-									queue.refetch();
-								}
-							/>
-						}
-					},
-				).class(theme::STACK)}
-			</View>
-			{Show(
-				move || moderation.data().is_some_and(|rows| !rows.is_empty()),
-				move || {
-					view! {
-						<View class=theme::STACK>
-							<View class="gap-1">
-								<chrome::Title text=l10n.review_reason_abuse() />
-								{sketches::underline(76.0, 503, Role::Review.tone())}
-							</View>
-							{For(
-								move || moderation.data().unwrap_or_default(),
-								|case: &ModerationCaseRow| case.id.clone(),
-								|case| view! { <ModerationCard case=case /> },
-							).class(theme::STACK)}
-						</View>
-					}
-				},
-			)}
-		</chrome::Page>
-	}
+				)),
+		)
+		.build()
 }
 
 /// One proof for a person to decide, with its own note.
@@ -173,79 +173,97 @@ fn ReviewCard(
 	let disabled = move || decide.is_pending() || (is_media && !checked());
 	let accept_id = row.id.clone();
 	let reject_id = row.id.clone();
-	view! {
-		<chrome::Card seed=seed>
-			<chrome::Chip role=Role::Review text=kind seed=seed + 1 />
-			<View class="flex flex-col gap-1">
-				<chrome::Title text=l10n.review_context(&row.creator, &row.requirement) />
-				<chrome::Body text=l10n.review_reason_label(reason) />
-			</View>
-			{is_media.then(|| view! {
-				<View class="gap-2">
-					<chrome::Body text=l10n.review_media_unavailable() />
-					<chrome::Quiet
-						label=l10n.review_media_reload()
-						on_press=move || {
-							reviewed.set(None);
-							on_reload();
-						}
-						seed=seed + 5
-					/>
-					<WiredCheckbox
-						label=l10n.review_already_seen()
-						checked=checked()
-						theme=theme::PEN
-						seed=seed + 6
-						disabled=decide.is_pending() || version().is_none()
-						on_toggle=move |next| reviewed.set(if next { version() } else { None })
-					/>
-				</View>
-			})}
-			<chrome::Field
-				label=l10n.review_note_label()
-				value=note.get()
-				placeholder=l10n.review_note_hint()
-				on_change=move |next| note.set(next.to_owned())
-				seed=seed + 2
-			/>
-			<View class="flex flex-row flex-wrap items-center justify-end gap-3">
-				<chrome::Quiet
-					label=l10n.review_accept()
-					disabled=disabled()
-					on_press=move || {
-						if disabled() {
-							return;
-						}
-						decide.mutate(ReviewAttempt {
-							review_id: accept_id.clone(),
-							accept: true,
-							note: note.get(),
-						});
-					}
-					seed=seed + 3
-				/>
-				<chrome::Quiet
-					label=l10n.review_reject()
-					disabled=disabled()
-					on_press=move || {
-						if disabled() {
-							return;
-						}
-						decide.mutate(ReviewAttempt {
-							review_id: reject_id.clone(),
-							accept: false,
-							note: note.get(),
-						});
-					}
-					seed=seed + 4
-				/>
-			</View>
-			{Show(
+	chrome::Card(
+		seed,
+		Fragment::new()
+			.with(chrome::Chip(Role::Review, kind, seed + 1))
+			.with(
+				View()
+					.class("flex flex-col gap-1")
+					.child(chrome::Title(
+						l10n.review_context(&row.creator, &row.requirement),
+					))
+					.child(chrome::Body(l10n.review_reason_label(reason))),
+			)
+			.with(is_media.then(|| {
+				View()
+					.class("gap-2")
+					.child(chrome::Body(l10n.review_media_unavailable()))
+					.child(
+						chrome::Quiet::builder()
+							.label(l10n.review_media_reload())
+							.on_press(move || {
+								reviewed.set(None);
+								on_reload();
+							})
+							.seed(seed + 5)
+							.build(),
+					)
+					.child(
+						WiredCheckbox::builder()
+							.label(l10n.review_already_seen())
+							.checked(checked())
+							.theme(theme::PEN)
+							.seed(seed + 6)
+							.disabled(decide.is_pending() || version().is_none())
+							.on_toggle(move |next| {
+								reviewed.set(if next { version() } else { None })
+							})
+							.build(),
+					)
+			}))
+			.with(
+				chrome::Field::builder()
+					.label(l10n.review_note_label())
+					.value(note.get())
+					.placeholder(l10n.review_note_hint())
+					.on_change(move |next| note.set(next.to_owned()))
+					.seed(seed + 2)
+					.build(),
+			)
+			.with(
+				View()
+					.class("flex flex-row flex-wrap items-center justify-end gap-3")
+					.child(
+						chrome::Quiet::builder()
+							.label(l10n.review_accept())
+							.disabled(disabled())
+							.on_press(move || {
+								if disabled() {
+									return;
+								}
+								decide.mutate(ReviewAttempt {
+									review_id: accept_id.clone(),
+									accept: true,
+									note: note.get(),
+								});
+							})
+							.seed(seed + 3)
+							.build(),
+					)
+					.child(
+						chrome::Quiet::builder()
+							.label(l10n.review_reject())
+							.disabled(disabled())
+							.on_press(move || {
+								if disabled() {
+									return;
+								}
+								decide.mutate(ReviewAttempt {
+									review_id: reject_id.clone(),
+									accept: false,
+									note: note.get(),
+								});
+							})
+							.seed(seed + 4)
+							.build(),
+					),
+			)
+			.with(Show(
 				move || !message.get().is_empty(),
-				move || view! { <chrome::Body text=message.get() /> },
-			)}
-		</chrome::Card>
-	}
+				move || chrome::Body(message.get()),
+			)),
+	)
 }
 
 fn reviewed_current_proof(reviewed: Option<u64>, current: Option<u64>) -> bool {
@@ -283,50 +301,64 @@ fn ModerationCard(case: ModerationCaseRow) -> Element {
 	let clear_id = case.id.clone();
 	let remove_id = case.id.clone();
 	let notes = case.notes.clone();
-	view! {
-		<chrome::Card seed=seed>
-			<chrome::Chip role=Role::Review text=l10n.moderation_case_status(&case.status) seed=seed + 1 />
-			<View class="flex flex-col gap-1">
-				<chrome::Title text=case.reason />
-				{notes.map(|text| view! { <chrome::Body text=text /> })}
-			</View>
-			<chrome::Field
-				label=l10n.review_note_label()
-				value=note.get()
-				placeholder=l10n.review_note_hint()
-				on_change=move |next| note.set(next.to_owned())
-				seed=seed + 2
-			/>
-			<View class="flex flex-row flex-wrap items-center justify-end gap-3">
-				<chrome::Quiet
-					label=l10n.moderation_clear_case()
-					disabled=decide.is_pending()
-					on_press=move || {
-						decide.mutate(ReviewModerationCase {
-							case_id: clear_id.clone(),
-							new_status: "cleared".to_owned(),
-							note: note.get(),
-						});
-					}
-					seed=seed + 3
-				/>
-				<chrome::Quiet
-					label=l10n.moderation_mark_removed()
-					disabled=decide.is_pending()
-					on_press=move || {
-						decide.mutate(ReviewModerationCase {
-							case_id: remove_id.clone(),
-							new_status: "removed".to_owned(),
-							note: note.get(),
-						});
-					}
-					seed=seed + 4
-				/>
-			</View>
-			{Show(
+	chrome::Card(
+		seed,
+		Fragment::new()
+			.with(chrome::Chip(
+				Role::Review,
+				l10n.moderation_case_status(&case.status),
+				seed + 1,
+			))
+			.with(
+				View()
+					.class("flex flex-col gap-1")
+					.child(chrome::Title(case.reason))
+					.children(notes.map(chrome::Body)),
+			)
+			.with(
+				chrome::Field::builder()
+					.label(l10n.review_note_label())
+					.value(note.get())
+					.placeholder(l10n.review_note_hint())
+					.on_change(move |next| note.set(next.to_owned()))
+					.seed(seed + 2)
+					.build(),
+			)
+			.with(
+				View()
+					.class("flex flex-row flex-wrap items-center justify-end gap-3")
+					.child(
+						chrome::Quiet::builder()
+							.label(l10n.moderation_clear_case())
+							.disabled(decide.is_pending())
+							.on_press(move || {
+								decide.mutate(ReviewModerationCase {
+									case_id: clear_id.clone(),
+									new_status: "cleared".to_owned(),
+									note: note.get(),
+								});
+							})
+							.seed(seed + 3)
+							.build(),
+					)
+					.child(
+						chrome::Quiet::builder()
+							.label(l10n.moderation_mark_removed())
+							.disabled(decide.is_pending())
+							.on_press(move || {
+								decide.mutate(ReviewModerationCase {
+									case_id: remove_id.clone(),
+									new_status: "removed".to_owned(),
+									note: note.get(),
+								});
+							})
+							.seed(seed + 4)
+							.build(),
+					),
+			)
+			.with(Show(
 				move || !feedback.get().is_empty(),
-				move || view! { <chrome::Body text=feedback.get() /> },
-			)}
-		</chrome::Card>
-	}
+				move || chrome::Body(feedback.get()),
+			)),
+	)
 }

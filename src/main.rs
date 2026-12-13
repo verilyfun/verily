@@ -2,12 +2,14 @@
 //!
 //! The server is [`verily_backend`]. It serves the built client from `dist/`,
 //! which renders [`verily_app::App`] in the browser, and the operations the
-//! app declares, at `/_leptoskit/services/verily-backend/api/<name>`. Start
+//! app declares, at `/rpc/<name>`. Start
 //! this process with `lk dev`.
 
 use leptoskit::server::GracefulShutdown;
 use leptoskit::server::Readiness;
 use leptoskit::server::tokio;
+// Link the app's RPC registrations into the server.
+use verily_app as _;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -43,9 +45,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 		std::path::PathBuf::from,
 	);
 	let readiness = Readiness::new();
-	// `verily_app`'s operations, built with its `service` feature, register
-	// their bodies here; the host serves them under the backend's prefix.
-	let _ = verily_app::ops::BACKEND;
 	let app = host
 		.router
 		.fallback_service(leptoskit::server::static_files(&site_root))

@@ -1,10 +1,8 @@
-//! The operations `verily_app` declares with `service = "verily-backend"`.
+//! The operations `verily_app` declares on the app's RPC server.
 //!
 //! `verily_app::ops` keeps each operation's name and argument struct; with its
 //! `service` feature on, the body of each one is a single call into this
-//! module, which owns the rules. The host serves them under
-//! [`leptoskit_rpc::service_prefix`]`(`[`SERVICE`]`)`, so the browser reaches
-//! them on the app's own origin.
+//! module, which owns the rules. HTTP and live requests use the same identity.
 //!
 //! Every operation needs a signed-in person. The caller is only ever the
 //! signed-in identity: attempts, drafts, windows, and appeals are read
@@ -139,7 +137,7 @@ use crate::MountedVerification;
 use crate::partner_http::ReceiptSigner;
 use crate::schema::AccountClosureRow;
 
-/// The service name the app's operations are declared with.
+/// The service prefix older clients use for the app's operations.
 pub const SERVICE: &str = "verily-backend";
 
 /// What `close_account` asks the person to type. The screen's copy names it.

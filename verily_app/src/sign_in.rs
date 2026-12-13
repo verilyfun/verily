@@ -15,11 +15,11 @@ use leptoskit::auth::client::verify_code;
 use leptoskit::component;
 use leptoskit::native::Role;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::View;
 use leptoskit::query::MutateCallbacks;
-use leptoskit::view;
 use leptoskit_skribble::SkribblePage;
 
 use crate::chrome;
@@ -53,26 +53,35 @@ pub(crate) fn problem(l10n: &L10n, error: &ErrorResponse) -> String {
 
 /// The sign-in page on the notebook's paper.
 pub(crate) fn page() -> Element {
-	view! {
-		<SkribblePage theme=theme::PEN class="flex flex-col flex-1">
-			<SignIn />
-		</SkribblePage>
-	}
+	SkribblePage::builder()
+		.theme(theme::PEN)
+		.class("flex flex-col flex-1")
+		.children(Fragment::new().with(SignIn()))
+		.build()
 }
 
 /// While the session query answers, announce the wait on the same paper.
 pub(crate) fn checking() -> Element {
 	let l10n = use_l10n();
-	view! {
-		<SkribblePage theme=theme::PEN class="flex flex-col flex-1">
-			<chrome::Page>
-				<View class="flex flex-col items-center gap-4 pt-12 md:pt-24" role=Role::Status>
-					{verily_ink::lockup(48.0, Some(l10n.app_title()))}
-					<chrome::Muted text=l10n.sign_in_checking() />
-				</View>
-			</chrome::Page>
-		</SkribblePage>
-	}
+	SkribblePage::builder()
+		.theme(theme::PEN)
+		.class("flex flex-col flex-1")
+		.children(
+			Fragment::new().with(
+				chrome::Page::builder()
+					.children(
+						Fragment::new().with(
+							View()
+								.class("flex flex-col items-center gap-4 pt-12 md:pt-24")
+								.role(Role::Status)
+								.child(verily_ink::lockup(48.0, Some(l10n.app_title())))
+								.child(chrome::Muted(l10n.sign_in_checking())),
+						),
+					)
+					.build(),
+			),
+		)
+		.build()
 }
 
 /// The sign-in page.
@@ -88,34 +97,32 @@ pub fn SignIn() -> Element {
 	let finish = mutation("sign_in.finish", complete_sign_in());
 	let working = send.is_pending() || verify.is_pending() || finish.is_pending();
 
-	let feedback = (!notice.get().is_empty()).then(|| {
-		view! {
-			<View role=Role::Alert>
-				<chrome::Body text=notice.get() />
-			</View>
-		}
-	});
+	let feedback = (!notice.get().is_empty())
+		.then(|| View().role(Role::Alert).child(chrome::Body(notice.get())));
 	let form = match step.get() {
-		Step::Email => view! {
-			<View class=theme::STACK>
-				<chrome::Heading text=l10n.sign_in_email_title() />
-				<chrome::Field
-					label=l10n.sign_in_email_label()
-					value=email.get()
-					placeholder=l10n.sign_in_email_hint()
-					seed=303
-					on_change=move |next: &str| {
+		Step::Email => View()
+			.class(theme::STACK)
+			.child(chrome::Heading(l10n.sign_in_email_title(), None))
+			.child(
+				chrome::Field::builder()
+					.label(l10n.sign_in_email_label())
+					.value(email.get())
+					.placeholder(l10n.sign_in_email_hint())
+					.seed(303)
+					.on_change(move |next: &str| {
 						if !working {
 							email.set(next.trim().to_owned());
 						}
-					}
-				/>
-				{feedback}
-				<chrome::Primary
-					label=l10n.sign_in_send_code()
-					disabled=working || email.get().is_empty()
-					seed=305
-					on_press=move || {
+					})
+					.build(),
+			)
+			.children(Fragment::new().with(feedback))
+			.child(
+				chrome::Primary::builder()
+					.label(l10n.sign_in_send_code())
+					.disabled(working || email.get().is_empty())
+					.seed(305)
+					.on_press(move || {
 						let address = email.get();
 						if address.is_empty() {
 							return;
@@ -130,26 +137,28 @@ pub fn SignIn() -> Element {
 								})
 								.on_error(move |args| notice.set(problem(&l10n, &args.error))),
 						);
-					}
-				/>
-			</View>
-		},
-		Step::Code => view! {
-			<View class=theme::STACK>
-				<chrome::Heading text=l10n.sign_in_title() />
-				<chrome::Body text=l10n.sign_in_code_sent(&email.get()) />
-				<chrome::Field
-					label=l10n.sign_in_code_label()
-					value=code.get()
-					seed=307
-					on_change=move |next: &str| code.set(next.trim().to_owned())
-				/>
-				{feedback}
-				<chrome::Primary
-					label=l10n.sign_in_verify()
-					disabled=working || code.get().is_empty()
-					seed=309
-					on_press=move || {
+					})
+					.build(),
+			),
+		Step::Code => View()
+			.class(theme::STACK)
+			.child(chrome::Heading(l10n.sign_in_title(), None))
+			.child(chrome::Body(l10n.sign_in_code_sent(&email.get())))
+			.child(
+				chrome::Field::builder()
+					.label(l10n.sign_in_code_label())
+					.value(code.get())
+					.seed(307)
+					.on_change(move |next: &str| code.set(next.trim().to_owned()))
+					.build(),
+			)
+			.children(Fragment::new().with(feedback))
+			.child(
+				chrome::Primary::builder()
+					.label(l10n.sign_in_verify())
+					.disabled(working || code.get().is_empty())
+					.seed(309)
+					.on_press(move || {
 						let typed = code.get();
 						if typed.is_empty() {
 							return;
@@ -169,35 +178,39 @@ pub fn SignIn() -> Element {
 								})
 								.on_error(move |args| notice.set(problem(&l10n, &args.error))),
 						);
-					}
-				/>
-				<chrome::Quiet
-					label=l10n.sign_in_other_email()
-					disabled=working
-					seed=311
-					on_press=move || {
+					})
+					.build(),
+			)
+			.child(
+				chrome::Quiet::builder()
+					.label(l10n.sign_in_other_email())
+					.disabled(working)
+					.seed(311)
+					.on_press(move || {
 						notice.set(String::new());
 						step.set(Step::Email);
-					}
-				/>
-			</View>
-		},
-		Step::SecondFactor => view! {
-			<View class=theme::STACK>
-				<chrome::Heading text=l10n.sign_in_second_factor_label() />
-				<chrome::Body text=l10n.sign_in_second_factor_prompt() />
-				<chrome::Field
-					label=l10n.sign_in_second_factor_label()
-					value=code.get()
-					seed=313
-					on_change=move |next: &str| code.set(next.trim().to_owned())
-				/>
-				{feedback}
-				<chrome::Primary
-					label=l10n.sign_in_verify()
-					disabled=working || code.get().is_empty()
-					seed=315
-					on_press=move || {
+					})
+					.build(),
+			),
+		Step::SecondFactor => View()
+			.class(theme::STACK)
+			.child(chrome::Heading(l10n.sign_in_second_factor_label(), None))
+			.child(chrome::Body(l10n.sign_in_second_factor_prompt()))
+			.child(
+				chrome::Field::builder()
+					.label(l10n.sign_in_second_factor_label())
+					.value(code.get())
+					.seed(313)
+					.on_change(move |next: &str| code.set(next.trim().to_owned()))
+					.build(),
+			)
+			.children(Fragment::new().with(feedback))
+			.child(
+				chrome::Primary::builder()
+					.label(l10n.sign_in_verify())
+					.disabled(working || code.get().is_empty())
+					.seed(315)
+					.on_press(move || {
 						let typed = code.get();
 						if typed.is_empty() {
 							return;
@@ -205,17 +218,17 @@ pub fn SignIn() -> Element {
 						notice.set(String::new());
 						finish.mutate_with(
 							typed,
-							MutateCallbacks::<String, PublicSession, ErrorResponse>::new().on_error(move |args| {
-								if args.error.error == "sign_in_expired" {
-									step.set(Step::Email);
-								}
-								notice.set(problem(&l10n, &args.error));
-							}),
+							MutateCallbacks::<String, PublicSession, ErrorResponse>::new()
+								.on_error(move |args| {
+									if args.error.error == "sign_in_expired" {
+										step.set(Step::Email);
+									}
+									notice.set(problem(&l10n, &args.error));
+								}),
 						);
-					}
-				/>
-			</View>
-		},
+					})
+					.build(),
+			),
 	};
 
 	let providers = leptoskit::auth::client::use_providers();
@@ -227,42 +240,44 @@ pub fn SignIn() -> Element {
 		.data()
 		.and_then(|list| list.into_iter().find(|p| p.id == "google"));
 	let google_button = google.map(|provider| {
-		view! {
-			<chrome::Quiet
-				label=provider.name
-				disabled=working || start_oauth.is_pending()
-				seed=319
-				on_press=move || {
-					notice.set(String::new());
-					start_oauth.mutate_with(
-						leptoskit::auth::StartProvider {
-							provider: "google".to_owned(),
-							redirect_to: Some("/do".to_owned()),
-							prompt: None,
-						},
-						MutateCallbacks::new().on_error(move |args| {
-							notice.set(problem(&l10n, &args.error));
-						}),
-					);
-				}
-			/>
-		}
+		chrome::Quiet::builder()
+			.label(provider.name)
+			.disabled(working || start_oauth.is_pending())
+			.seed(319)
+			.on_press(move || {
+				notice.set(String::new());
+				start_oauth.mutate_with(
+					leptoskit::auth::StartProvider {
+						provider: "google".to_owned(),
+						redirect_to: Some("/do".to_owned()),
+						prompt: None,
+					},
+					MutateCallbacks::new().on_error(move |args| {
+						notice.set(problem(&l10n, &args.error));
+					}),
+				);
+			})
+			.build()
 	});
 
-	view! {
-		<chrome::Page>
-			<View class="w-full max-w-md self-center flex flex-col gap-6 md:pt-16">
-				<View class="self-center">
-					{verily_ink::lockup(48.0, Some(l10n.app_title()))}
-				</View>
-				<chrome::Card seed=317>
-					{form}
-					{google_button}
-				</chrome::Card>
-				<chrome::Muted text=l10n.sign_in_subtitle() />
-			</View>
-		</chrome::Page>
-	}
+	chrome::Page::builder()
+		.children(
+			Fragment::new().with(
+				View()
+					.class("w-full max-w-md self-center flex flex-col gap-6 md:pt-16")
+					.child(
+						View()
+							.class("self-center")
+							.child(verily_ink::lockup(48.0, Some(l10n.app_title()))),
+					)
+					.child(chrome::Card(
+						317,
+						Fragment::new().with(form).with(google_button),
+					))
+					.child(chrome::Muted(l10n.sign_in_subtitle())),
+			),
+		)
+		.build()
 }
 
 #[cfg(test)]

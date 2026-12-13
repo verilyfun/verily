@@ -1,3 +1,4 @@
 # The migrations, in the order they apply. `leptoskit db migration create` adds to it.
 20261108T174822_init
 20261121T120000_complete_port
+20261212T120000_leptoskit_auth

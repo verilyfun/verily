@@ -9,13 +9,13 @@
 # bundle (`dist/index.html`, `dist/pkg/`, `dist/assets/`), plus the static
 # landing page (`dist/site/`).
 
-ARG LEPTOSKIT_REV=726cd1e8ad2ecc17393bd8b0c0a8ce27d9010c70
+ARG LEPTOSKIT_VERSION=0.5.0
 ARG BINARYEN_VERSION=132
 ARG ESBUILD_VERSION=0.27.2
 ARG ESBUILD_SHA256=4ac0a36a8573ef6b612263661e7c77343a38789485344e1875cf33a498292310
 
 FROM --platform=linux/amd64 rust:1-trixie AS build
-ARG LEPTOSKIT_REV
+ARG LEPTOSKIT_VERSION
 ARG BINARYEN_VERSION
 ARG ESBUILD_VERSION
 ARG ESBUILD_SHA256
@@ -44,7 +44,7 @@ RUN curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
 WORKDIR /workspace
 COPY rust-toolchain.toml ./rust-toolchain.toml
 RUN rustup target add wasm32-unknown-unknown \
-    && cargo install --git https://github.com/leptoskit/leptoskit --rev "${LEPTOSKIT_REV}" --locked --bin leptoskit
+    && cargo install leptoskit_cli --version "${LEPTOSKIT_VERSION}" --locked
 
 COPY . .
 

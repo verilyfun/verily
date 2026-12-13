@@ -9,13 +9,13 @@ use leptoskit::component;
 use leptoskit::native::Role as AccessibilityRole;
 use leptoskit::prelude::Children;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Heading as NativeHeading;
 use leptoskit::prelude::Pressable;
 use leptoskit::prelude::ScrollView;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::TextInput;
 use leptoskit::prelude::View;
-use leptoskit::view;
 use verily_ink::sketches;
 
 use crate::theme;
@@ -25,75 +25,73 @@ use crate::theme::Role;
 /// groups. The paper itself is the root layout's.
 #[component]
 pub fn Page(children: Children) -> Element {
-	view! {
-		<ScrollView role=AccessibilityRole::Main class=format!("{} {}", theme::PANE, theme::TYPE)>
-			<View class=format!("{} {}", theme::COLUMN, theme::SHEET)>{children}</View>
-		</ScrollView>
-	}
+	ScrollView()
+		.role(AccessibilityRole::Main)
+		.class(format!("{} {}", theme::PANE, theme::TYPE))
+		.child(
+			View()
+				.class(format!("{} {}", theme::COLUMN, theme::SHEET))
+				.children(children),
+		)
 }
 
 /// The display line at the top of a page, with its explanation under it.
 #[component]
 pub fn Heading(text: impl Into<String>, #[prop(optional, into)] body: Option<String>) -> Element {
 	let text = text.into();
-	view! {
-		<View class="gap-2">
-			<NativeHeading aria_level=1 class=format!("{} {}", theme::HEADLINE, theme::ink())>
-				{text}
-			</NativeHeading>
-			{body.map(|body| view! { <Muted text=body /> })}
-		</View>
-	}
+	View()
+		.class("gap-2")
+		.child(NativeHeading(1, text).class(format!("{} {}", theme::HEADLINE, theme::ink())))
+		.children(body.map(Muted))
 }
 
 /// A plain promise in display type.
 #[component]
 pub fn Display(text: impl Into<String>) -> Element {
 	let text = text.into();
-	view! {
-		<NativeHeading aria_level=1 class=format!("{} {}", theme::DISPLAY, theme::ink())>
-			{text}
-		</NativeHeading>
-	}
+	NativeHeading(1, text).class(format!("{} {}", theme::DISPLAY, theme::ink()))
 }
 
 /// A section or card title.
 #[component]
 pub fn Title(text: impl Into<String>) -> Element {
 	let text = text.into();
-	view! {
-		<NativeHeading aria_level=2 class=format!("{} {}", theme::TITLE, theme::ink())>
-			{text}
-		</NativeHeading>
-	}
+	NativeHeading(2, text).class(format!("{} {}", theme::TITLE, theme::ink()))
 }
 
 /// Body copy in ink.
 #[component]
 pub fn Body(text: impl Into<String>) -> Element {
 	let text = text.into();
-	view! { <Text class=format!("{} {}", theme::BODY, theme::ink())>{text}</Text> }
+	Text(text).class(format!("{} {}", theme::BODY, theme::ink()))
 }
 
 /// Secondary copy.
 #[component]
 pub fn Muted(text: impl Into<String>) -> Element {
 	let text = text.into();
-	view! { <Text class=format!("{} {}", theme::BODY, theme::muted())>{text}</Text> }
+	Text(text).class(format!("{} {}", theme::BODY, theme::muted()))
 }
 
 /// A short status word or place name.
 #[component]
 pub fn Label(text: impl Into<String>) -> Element {
 	let text = text.into();
-	view! { <Text class=format!("{} {}", theme::LABEL, theme::ink())>{text}</Text> }
+	Text(text).class(format!("{} {}", theme::LABEL, theme::ink()))
 }
 
 /// A soft sheet of oatmeal paper or lifted plum.
 #[component]
 pub fn Card(#[prop(default = 1)] seed: i64, children: Children) -> Element {
 	let _ = seed;
-	view! { <View class=format!("{} {} {}", theme::CARD, theme::RAISED, theme::ink())>{children}</View> }
+	View()
+		.class(format!(
+			"{} {} {}",
+			theme::CARD,
+			theme::RAISED,
+			theme::ink()
+		))
+		.children(children)
 }
 
 /// A sheet in the role’s wash.
@@ -101,7 +99,14 @@ pub fn Card(#[prop(default = 1)] seed: i64, children: Children) -> Element {
 #[component]
 pub fn RoleCard(role: Role, #[prop(default = 1)] seed: i64, children: Children) -> Element {
 	let _ = seed;
-	view! { <View class=format!("{} {} {}", theme::CARD, role.surface(), theme::ink())>{children}</View> }
+	View()
+		.class(format!(
+			"{} {} {}",
+			theme::CARD,
+			role.surface(),
+			theme::ink()
+		))
+		.children(children)
 }
 
 /// A status chip in a role's colours, always with its word.
@@ -109,11 +114,9 @@ pub fn RoleCard(role: Role, #[prop(default = 1)] seed: i64, children: Children) 
 pub fn Chip(role: Role, text: impl Into<String>, #[prop(default = 1)] seed: i64) -> Element {
 	let _ = seed;
 	let text = text.into();
-	view! {
-		<View class=format!("{} {}", theme::CHIP, role.surface())>
-			<Text class=format!("{} {}", theme::LABEL, theme::ink())>{text}</Text>
-		</View>
-	}
+	View()
+		.class(format!("{} {}", theme::CHIP, role.surface()))
+		.child(Text(text).class(format!("{} {}", theme::LABEL, theme::ink())))
 }
 
 /// The full-width primary action with a paper label on ink.
@@ -166,22 +169,17 @@ fn button(
 	} else {
 		(theme::SOFT.to_owned(), theme::ink())
 	};
-	view! {
-		<Pressable
-			accessibility_label=label.clone()
-			enabled=!disabled
-			class=format!(
-				"self-start items-center justify-center min-h-11 rounded-2xl px-5 py-3 {} {background} {}",
-				theme::BUTTON,
-				if disabled { "opacity-50" } else { theme::PRESS },
-			)
-			on:press=on_press
-		>
-			<Text class=format!("text-base font-bold text-center max-w-full {foreground}")>
-				{label}
-			</Text>
-		</Pressable>
-	}
+	Pressable(label.clone())
+		.enabled(!disabled)
+		.class(format!(
+			"self-start items-center justify-center min-h-11 rounded-2xl px-5 py-3 {} {background} {}",
+			theme::BUTTON,
+			if disabled { "opacity-50" } else { theme::PRESS },
+		))
+		.on_press(on_press)
+		.child(Text(label).class(format!(
+			"text-base font-bold text-center max-w-full {foreground}"
+		)))
 }
 
 /// A labelled text field with a fine keyline.
@@ -196,23 +194,27 @@ pub fn Field(
 ) -> Element {
 	let label = label.into();
 	let _ = seed;
-	view! {
-		<View class="w-full min-w-0 gap-2">
-			<Text class=format!("{} {}", theme::LABEL, theme::ink()) aria_hidden=true>
-				{label.clone()}
-			</Text>
-			<View class=theme::FRAME class=if disabled { "opacity-70" } else { "" }>
-				<TextInput
-					class=format!("{} {}", theme::INPUT, theme::ink())
-					aria_label=label
-					value=value
-					placeholder=placeholder.unwrap_or_default()
-					enabled=!disabled
-					on:change=on_change
-				/>
-			</View>
-		</View>
-	}
+	View()
+		.class("w-full min-w-0 gap-2")
+		.child(
+			Text(label.clone())
+				.class(format!("{} {}", theme::LABEL, theme::ink()))
+				.aria_hidden(true),
+		)
+		.child(
+			View()
+				.class(theme::FRAME)
+				.class(if disabled { "opacity-70" } else { "" })
+				.child(
+					TextInput()
+						.class(format!("{} {}", theme::INPUT, theme::ink()))
+						.aria_label(label)
+						.value(value)
+						.placeholder(placeholder.unwrap_or_default())
+						.enabled(!disabled)
+						.on_change(on_change),
+				),
+		)
 }
 
 /// What a checklist row says happened to one plain outcome.
@@ -239,21 +241,23 @@ pub fn ProofRow(
 		Outcome::Done => sketches::tick(seed),
 		Outcome::Open => sketches::open_box(seed),
 	};
-	view! {
-		<View class="flex flex-row items-center gap-3 min-h-11">
-			{mark}
-			<View class="flex-1 min-w-0 gap-1">
-				<Body text=text />
-				{detail.map(|detail| view! { <Muted text=detail /> })}
-			</View>
-		</View>
-	}
+	View()
+		.class("flex flex-row items-center gap-3 min-h-11")
+		.children(Fragment::new().with(mark))
+		.child(
+			View()
+				.class("flex-1 min-w-0 gap-1")
+				.child(Body(text))
+				.children(detail.map(Muted)),
+		)
 }
 
 /// A page that is still loading.
 #[component]
 pub fn Loading(text: impl Into<String>) -> Element {
-	view! { <View role=AccessibilityRole::Status><Muted text=text.into() /></View> }
+	View()
+		.role(AccessibilityRole::Status)
+		.child(Muted(text.into()))
 }
 
 /// A load that failed, with the way to try again.
@@ -263,12 +267,17 @@ pub fn Failed(
 	retry: impl Into<String>,
 	on_retry: impl Fn() + Send + Sync + 'static,
 ) -> Element {
-	view! {
-		<Card seed=91>
-			<Title text=title.into() />
-			<Quiet label=retry.into() on_press=on_retry />
-		</Card>
-	}
+	Card::builder()
+		.seed(91)
+		.children(
+			Fragment::new().with(Title(title)).with(
+				Quiet::builder()
+					.label(retry.into())
+					.on_press(on_retry)
+					.build(),
+			),
+		)
+		.build()
 }
 
 /// Nothing here yet: a picture, what that means, and what to do.
@@ -278,13 +287,15 @@ pub fn Empty(
 	body: impl Into<String>,
 	#[prop(optional)] picture: Option<Element>,
 ) -> Element {
-	view! {
-		<Card seed=93>
-			{picture.map(|picture| view! { <View class="items-center">{picture}</View> })}
-			<Title text=title.into() />
-			<Muted text=body.into() />
-		</Card>
-	}
+	Card::builder()
+		.seed(93)
+		.children(
+			Fragment::new()
+				.with(picture.map(|picture| View().class("items-center").child(picture)))
+				.with(Title(title))
+				.with(Muted(body)),
+		)
+		.build()
 }
 
 /// A stable seed for a record, so its artwork stays consistent whenever

@@ -5,13 +5,13 @@
 use leptoskit::appearance::Appearance;
 use leptoskit::component;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::MutateCallbacks;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::view;
 
 use crate::chrome;
 use crate::l10n::use_l10n;
@@ -65,96 +65,121 @@ pub fn Page() -> Element {
 	} else {
 		l10n.settings_sign_out()
 	};
-	view! {
-		<chrome::Page>
-			<chrome::Heading text=l10n.settings_title() body=l10n.settings_subtitle() />
-			<View class=theme::STACK>
-				<View class="gap-1">
-					<chrome::Title text=l10n.appearance_title() />
-					<chrome::Muted text=l10n.appearance_subtitle() />
-				</View>
-				<AppearanceChoices />
-			</View>
-			<View class=theme::STACK>
-				<chrome::Title text=l10n.settings_account_title() />
-				<chrome::Body text=l10n.settings_sign_out_subtitle() />
-				<chrome::Quiet
-					label=sign_out_label
-					disabled=sign_out.is_pending()
-					on_press=sign_out_now
-					seed=607
-				/>
-			</View>
-			<chrome::Card seed=608>
-				<chrome::Title text=l10n.settings_close_account_dialog_title() />
-				<chrome::Body text=l10n.settings_close_account_dialog_body() />
-				{Show(
-					move || !confirm_open.get(),
-					move || view! {
-						<chrome::Quiet
-							label=l10n.settings_close_account()
-							on_press=move || {
-								confirmation.set(String::new());
-								confirm_open.set(true);
-							}
-							seed=609
-						/>
-					},
-				)}
-				{Show(
-					move || confirm_open.get(),
-					move || {
-						let close_label = if closing {
-							l10n.settings_closing_account()
-						} else {
-							l10n.settings_close_account_confirm()
-						};
-						view! {
-							<View class=theme::STACK>
-								<chrome::Field
-									label=l10n.settings_close_account_confirmation_label()
-									value=confirmation.get()
-									on_change=move |next| confirmation.set(next.to_owned())
-									seed=613
-								/>
-								<View class=theme::ROW>
-									<chrome::Quiet
-										label=close_label
-										disabled=!can_close
-										on_press=move || {
-											let phrase = confirmation.get();
-											if !can_close_account(&phrase, close.is_pending()) {
-												return;
-											}
-											close.mutate(CloseAccount {
-												confirmation: phrase,
-											});
-										}
-										seed=615
-									/>
-									<chrome::Quiet
-										label=l10n.dialog_cancel()
-										disabled=closing
-										on_press=move || {
-											if !close.is_pending() {
-												confirmation.set(String::new());
-												confirm_open.set(false);
-											}
-										}
-										seed=617
-									/>
-								</View>
-							</View>
-						}
-					},
-				)}
-			</chrome::Card>
-			{Show(
-				move || !notice.get().is_empty(),
-				move || view! { <chrome::Body text=notice.get() /> },
-			)}
-		</chrome::Page>
-	}
+	chrome::Page::builder()
+		.children(
+			Fragment::new()
+				.with(chrome::Heading(
+					l10n.settings_title(),
+					Some(l10n.settings_subtitle().into()),
+				))
+				.with(
+					View()
+						.class(theme::STACK)
+						.child(
+							View()
+								.class("gap-1")
+								.child(chrome::Title(l10n.appearance_title()))
+								.child(chrome::Muted(l10n.appearance_subtitle())),
+						)
+						.child(AppearanceChoices()),
+				)
+				.with(
+					View()
+						.class(theme::STACK)
+						.child(chrome::Title(l10n.settings_account_title()))
+						.child(chrome::Body(l10n.settings_sign_out_subtitle()))
+						.child(
+							chrome::Quiet::builder()
+								.label(sign_out_label)
+								.disabled(sign_out.is_pending())
+								.on_press(sign_out_now)
+								.seed(607)
+								.build(),
+						),
+				)
+				.with(chrome::Card(
+					608,
+					Fragment::new()
+						.with(chrome::Title(l10n.settings_close_account_dialog_title()))
+						.with(chrome::Body(l10n.settings_close_account_dialog_body()))
+						.with(Show(
+							move || !confirm_open.get(),
+							move || {
+								chrome::Quiet::builder()
+									.label(l10n.settings_close_account())
+									.on_press(move || {
+										confirmation.set(String::new());
+										confirm_open.set(true);
+									})
+									.seed(609)
+									.build()
+							},
+						))
+						.with(Show(
+							move || confirm_open.get(),
+							move || {
+								let close_label = if closing {
+									l10n.settings_closing_account()
+								} else {
+									l10n.settings_close_account_confirm()
+								};
+								View()
+									.class(theme::STACK)
+									.child(
+										chrome::Field::builder()
+											.label(l10n.settings_close_account_confirmation_label())
+											.value(confirmation.get())
+											.on_change(move |next| {
+												confirmation.set(next.to_owned())
+											})
+											.seed(613)
+											.build(),
+									)
+									.child(
+										View()
+											.class(theme::ROW)
+											.child(
+												chrome::Quiet::builder()
+													.label(close_label)
+													.disabled(!can_close)
+													.on_press(move || {
+														let phrase = confirmation.get();
+														if !can_close_account(
+															&phrase,
+															close.is_pending(),
+														) {
+															return;
+														}
+														close.mutate(CloseAccount {
+															confirmation: phrase,
+														});
+													})
+													.seed(615)
+													.build(),
+											)
+											.child(
+												chrome::Quiet::builder()
+													.label(l10n.dialog_cancel())
+													.disabled(closing)
+													.on_press(move || {
+														if !close.is_pending() {
+															confirmation.set(String::new());
+															confirm_open.set(false);
+														}
+													})
+													.seed(617)
+													.build(),
+											),
+									)
+							},
+						)),
+				))
+				.with(Show(
+					move || !notice.get().is_empty(),
+					move || chrome::Body(notice.get()),
+				)),
+		)
+		.build()
 }
 
 /// Match device, Light, or Dark. Every `dark:` class, Skribble's ink
@@ -188,26 +213,28 @@ fn AppearanceChoices() -> Element {
 		.into_iter()
 		.enumerate()
 		.map(|(index, (appearance, label, _))| {
-			view! {
-				<chrome::Choice
-					label=label
-					selected=appearance == chosen
-					seed=651 + index as i64 * 2
-					on_press=move || leptoskit::appearance::set(appearance)
-				/>
-			}
+			chrome::Choice::builder()
+				.label(label)
+				.selected(appearance == chosen)
+				.seed(651 + index as i64 * 2)
+				.on_press(move || leptoskit::appearance::set(appearance))
+				.build()
 		});
 	let system = buttons.next();
 	let modes = buttons.collect::<Vec<_>>();
-	view! {
-		<View class=theme::STACK>
-			<View class=theme::ROW>
-				{system}
-				<View class=theme::ROW>{modes}</View>
-			</View>
-			<chrome::Label text=current />
-		</View>
-	}
+	View()
+		.class(theme::STACK)
+		.child(
+			View()
+				.class(theme::ROW)
+				.children(Fragment::new().with(system))
+				.child(
+					View()
+						.class(theme::ROW)
+						.children(Fragment::new().with(modes)),
+				),
+		)
+		.child(chrome::Label(current))
 }
 
 #[cfg(test)]

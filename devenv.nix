@@ -58,11 +58,11 @@ let
   kitPort = "8184";
   sitePort = "8183";
   postgresPort = 8191;
-  leptoskitRev = "726cd1e8ad2ecc17393bd8b0c0a8ce27d9010c70";
-  # The CLI lives in the project, keyed by the exact SDK revision, so a stale
-  # shared `lk` can never satisfy the pin. `.devlogs/` is gitignored.
-  leptoskitCliRoot = ".devlogs/lk-${leptoskitRev}";
-  leptoskitCliInstall = "RUSTUP_TOOLCHAIN=${rustToolchain} mbx install --git https://github.com/leptoskit/leptoskit --rev ${leptoskitRev} --locked --root ${leptoskitCliRoot} leptoskit_cli";
+  leptoskitVersion = "0.5.0";
+  # The CLI lives in the project, keyed by the exact published SDK version, so
+  # a stale shared `lk` can never satisfy the pin. `.devlogs/` is gitignored.
+  leptoskitCliRoot = ".devlogs/lk-${leptoskitVersion}";
+  leptoskitCliInstall = "RUSTUP_TOOLCHAIN=${rustToolchain} mbx install --version ${leptoskitVersion} --locked --root ${leptoskitCliRoot} leptoskit_cli";
   leptoskitCliCheck = ''
     leptoskit_cli="$DEVENV_ROOT/${leptoskitCliRoot}/bin/lk"
     if [ ! -x "$leptoskit_cli" ]; then
@@ -74,14 +74,14 @@ let
   '';
   # The project-local bin directory comes first in PATH; this shim stays next
   # so a missing binary fails with the install command instead of falling back
-  # to a shared `~/.cargo/bin/lk` built from another revision.
+  # to a shared `~/.cargo/bin/lk` built from another version.
   leptoskitCliShim = pkgs.writeShellScriptBin "lk" ''
     set -euo pipefail
     cli="$DEVENV_ROOT/${leptoskitCliRoot}/bin/lk"
     if [ -x "$cli" ]; then
       exec "$cli" "$@"
     fi
-    echo "lk is not the leptoskit revision ${leptoskitRev} this project pins." >&2
+    echo "lk is not the leptoskit version ${leptoskitVersion} this project pins." >&2
     echo "Expected: $cli" >&2
     echo "Install the project-local CLI:" >&2
     echo "  devenv shell -- cli:install" >&2
@@ -162,9 +162,9 @@ in
     SBF_TOOLS_VERSION = "v1.54";
   };
 
-  # Resolve `lk` to the project-local CLI for the pinned revision (or fail with
+  # Resolve `lk` to the project-local CLI for the pinned version (or fail with
   # the install command), including inside `dev:kit`, `dev:seeker`, `lint:kit`,
-  # and hooks. A shared CLI from another revision is never used.
+  # and hooks. A shared CLI from another version is never used.
   enterShell = ''
     export PATH="$DEVENV_ROOT/${leptoskitCliRoot}/bin:${leptoskitCliShim}/bin:$PATH"
   '';
@@ -580,7 +580,7 @@ in
         ${leptoskitCliInstall}
         ''${DEVENV_ROOT}/${leptoskitCliRoot}/bin/lk --version
       '';
-      description = "Build the project-local LeptosKit CLI for the pinned revision.";
+      description = "Build the project-local LeptosKit CLI for the pinned version.";
       binary = "bash";
     };
     "audit:rust" = {

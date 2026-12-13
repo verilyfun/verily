@@ -1,11 +1,13 @@
 //! Route, token, capture, and publish invariants the screens rely on.
 
+#[path = "../src/test_runtime.rs"]
+mod test_runtime;
+
 use leptoskit::native::Frame;
 use leptoskit::native::Role;
 use leptoskit::prelude::Tailwind;
 use leptoskit::rpc::Kind;
 use leptoskit::rpc::Operation;
-use leptoskit::view;
 use leptoskit_router::NotFound;
 use leptoskit_router::Routable;
 use leptoskit_testing::Finder;
@@ -17,14 +19,16 @@ use verily_app::model::ProofKind;
 use verily_app::model::PublishOutcome;
 use verily_app::model::WalletChallenge;
 use verily_app::model::WalletLink;
-use verily_app::ops::BACKEND;
+use verily_app::ops::BeginAttempt;
 use verily_app::ops::ListAvailableActions;
 
 #[test]
-fn catalogue_query_names_the_backend_service() {
+fn catalogue_and_attempts_use_the_signed_in_app_client() {
 	assert_eq!(ListAvailableActions::NAME, "list_available_actions");
 	assert_eq!(ListAvailableActions::KIND, Kind::Query);
-	assert_eq!(ListAvailableActions::SERVICE, Some(BACKEND));
+	assert_eq!(ListAvailableActions::SERVICE, None);
+	assert_eq!(BeginAttempt::KIND, Kind::Mutation);
+	assert_eq!(BeginAttempt::SERVICE, None);
 	let _ = ListAvailableActions {
 		filter: ActionFilter::Nearby,
 		latitude: None,
@@ -155,9 +159,9 @@ fn assert_visible_target(
 
 #[test]
 fn every_screen_lays_out_at_phone_and_desktop_sizes() {
-	let _ = any_spawner::Executor::init_futures_executor();
+	test_runtime::install();
 	for route in routes() {
-		let owner = leptoskit::leptos::prelude::Owner::new();
+		let owner = leptoskit::reactive::Owner::new();
 		owner.with(|| {
 			let navigation = verily_app::Navigation::new(route.clone());
 			let screen = verily_app::route(&verily_app::Shared::new(), &navigation);
@@ -215,11 +219,13 @@ fn every_screen_lays_out_at_phone_and_desktop_sizes() {
 
 #[test]
 fn nothing_shows_before_the_session_answers() {
-	let _ = any_spawner::Executor::init_futures_executor();
-	let owner = leptoskit::leptos::prelude::Owner::new();
+	test_runtime::install();
+	let owner = leptoskit::reactive::Owner::new();
 	owner.with(|| {
 		let navigation = verily_app::Navigation::new(Route::Me);
-		let gated = view! { <verily_app::App navigation=navigation.clone() /> };
+		let gated = verily_app::App::builder()
+			.navigation(navigation.clone())
+			.build();
 		let open = verily_app::route(&verily_app::Shared::new(), &navigation);
 		assert!(!gated.children.is_empty());
 		assert_ne!(

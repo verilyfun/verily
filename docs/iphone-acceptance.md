@@ -50,7 +50,7 @@ videos, or other binary evidence.
       for the commits being tested.
 - [ ] **SETUP-3.** Prepare an authenticated staff test client with reviewer
       privileges. Prepare separate participant and reviewer accounts. Call the
-      authenticated `verily-backend` RPC mutations (`query_device_check` /
+      authenticated app RPC mutations (`query_device_check` /
       `update_device_check`), not direct Apple requests from the phone.
 - [ ] **SETUP-4.** Confirm the test client can call
       `generate_device_check_token` on the `verily-attest` LeptosKit plugin on

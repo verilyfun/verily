@@ -7,6 +7,11 @@ publish = false
 rust-version = "1.95"
 description = "Verily screens for doing, capturing, creating, reviewing, apps, and account."
 
+# Keep server bodies out of client tests even when another dependency enables
+# leptoskit_rpc/server in the same build.
+[package.metadata.leptoskit.rpc]
+server-feature = "service"
+
 # rlib for the server and tests; cdylib for the browser's Wasm module and the
 # native runners' Wasm guest.
 [lib]
@@ -14,7 +19,6 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 base64 = "0.22"
-leptos = { version = "0.9.0-rc0", default-features = false, optional = true }
 leptoskit = { workspace = true, features = ["auth", "l10n", "query", "rpc"] }
 leptoskit_bridge = { workspace = true, optional = true }
 leptoskit_l10n = { workspace = true }
@@ -26,14 +30,9 @@ leptoskit_plugin_permissions = { workspace = true, optional = true }
 leptoskit_plugin_recorder = { workspace = true, optional = true }
 leptoskit_router = { workspace = true }
 leptoskit_skribble = { workspace = true }
-# Tracker math and overlay geometry only. Native hosts (`android/`, `ios/`)
-# register the MediaPipe plugin, but no screen calls it from the guest: the
-# guest client at this revision imports a `leptoskit_bridge::guest::Plugin`
-# that does not exist, so enabling `mediapipe/leptoskit-guest` breaks the
-# Wasm guest build.
+# The guest uses tracker math and overlay geometry only. Android and iOS
+# register the native MediaPipe plugin separately.
 mediapipe = { workspace = true, features = ["serde"] }
-# Signals that outlive a screen rebuild (see `state.rs`).
-reactive_graph = "0.3.0-rc0"
 schemars = { version = "1.2", features = ["semver1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -54,11 +53,11 @@ wasm-bindgen = { version = "=0.2.129", optional = true }
 [features]
 default = []
 # Browser host. The capture screen still refuses a file picker.
-web = ["leptoskit/web", "leptoskit_l10n/web", "leptoskit_router/web", "dep:leptos", "dep:wasm-bindgen"]
+web = ["leptoskit/web", "leptoskit_l10n/web", "leptoskit_router/web", "dep:wasm-bindgen"]
 # The browser renders on the client only, hydrates server markup, or is the server.
-csr = ["web", "leptos/csr"]
-hydrate = ["web", "leptos/hydrate"]
-ssr = ["web", "leptos/ssr"]
+csr = ["web", "leptoskit/csr"]
+hydrate = ["web", "leptoskit/hydrate"]
+ssr = ["web", "leptoskit/ssr"]
 # Native guest. Android is the first phone target; iOS uses the same guest.
 native = [
   "leptoskit/guest",
@@ -85,9 +84,7 @@ ios = ["native", "leptoskit/ios"]
 macos = ["native", "leptoskit/macos"]
 windows = ["native", "leptoskit/windows"]
 linux = ["native", "leptoskit/linux"]
-# The server's build: keeps the bodies of the `service = "verily-backend"`
-# operations in `ops.rs`, which call `verily_backend::serve`. The browser and
-# the native guest never turn it on. `leptoskit_rpc` requires this name.
+# The host links the app operation bodies. Browser and native guests use stubs.
 service = ["dep:verily_backend"]
 # The DevTools agents; `lk dev` turns this on, `lk build` never does.
 devtools = ["leptoskit/devtools"]
@@ -96,6 +93,4 @@ devtools = ["leptoskit/devtools"]
 leptoskit_build = { workspace = true }
 
 [dev-dependencies]
-any_spawner = { workspace = true }
-leptoskit = { workspace = true, features = ["leptos"] }
 leptoskit_testing = { workspace = true }

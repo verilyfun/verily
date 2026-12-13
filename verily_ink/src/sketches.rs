@@ -14,13 +14,24 @@ use leptoskit_skribble::Tone;
 use crate::brand;
 
 fn sketch(width: f32, height: f32, seed: i64, shapes: Vec<Shape>) -> Element {
-	view! { <Sketch width=width height=height shapes=shapes seed=seed theme=brand::INK /> }
+	Sketch::builder()
+		.width(width)
+		.height(height)
+		.shapes(shapes)
+		.seed(seed)
+		.theme(brand::INK)
+		.build()
 }
 
 fn tinted(width: f32, height: f32, seed: i64, stroke: Tone, shapes: Vec<Shape>) -> Element {
-	view! {
-		<Sketch width=width height=height shapes=shapes seed=seed theme=brand::INK stroke=stroke />
-	}
+	Sketch::builder()
+		.width(width)
+		.height(height)
+		.shapes(shapes)
+		.seed(seed)
+		.theme(brand::INK)
+		.stroke(stroke)
+		.build()
 }
 
 fn filled(
@@ -32,23 +43,23 @@ fn filled(
 	fill_style: FillStyle,
 	shapes: Vec<Shape>,
 ) -> Element {
-	view! {
-		<Sketch
-			width=width
-			height=height
-			shapes=shapes
-			seed=seed
-			theme=brand::INK
-			stroke=stroke
-			fill=fill
-			fill_style=fill_style
-		/>
-	}
+	Sketch::builder()
+		.width(width)
+		.height(height)
+		.shapes(shapes)
+		.seed(seed)
+		.theme(brand::INK)
+		.stroke(stroke)
+		.fill(fill)
+		.fill_style(fill_style)
+		.build()
 }
 
 /// Pins a sketch at its own size inside a positioned parent.
 fn layer(at: &str, element: Element) -> Element {
-	view! { <View class=format!("absolute {at}")>{element}</View> }
+	View()
+		.class(format!("absolute {at}"))
+		.children(Fragment::new().with(element))
 }
 
 /// A sketched street map with the place's hatched radius and a pin in the
@@ -93,18 +104,41 @@ fn draw_place_map(seed: i64, width: f32) -> Element {
 		y: 27.25 * unit,
 		diameter: 12.0 * unit,
 	}];
-	view! {
-		<View class=format!("relative w-[{width}px] h-[{height}px]") aria_hidden=true>
-			{layer("left-0 top-0", tinted(width, height, seed, brand::MUTED, streets))}
-			{layer("left-0 top-0", filled(
-				width, height, seed + 1, brand::PLACE, hatch, FillStyle::Hachure, radius,
-			))}
-			<View class=format!("absolute left-[{left}px] top-[{top}px] w-[{size}px] h-[{size}px]")>
-				{pin}
-				{filled(size, size, seed + 2, brand::PAPER, brand::PAPER, FillStyle::Solid, eye)}
-			</View>
-		</View>
-	}
+	View()
+		.class(format!("relative w-[{width}px] h-[{height}px]"))
+		.aria_hidden(true)
+		.child(layer(
+			"left-0 top-0",
+			tinted(width, height, seed, brand::MUTED, streets),
+		))
+		.child(layer(
+			"left-0 top-0",
+			filled(
+				width,
+				height,
+				seed + 1,
+				brand::PLACE,
+				hatch,
+				FillStyle::Hachure,
+				radius,
+			),
+		))
+		.child(
+			View()
+				.class(format!(
+					"absolute left-[{left}px] top-[{top}px] w-[{size}px] h-[{size}px]"
+				))
+				.children(Fragment::new().with(pin))
+				.child(filled(
+					size,
+					size,
+					seed + 2,
+					brand::PAPER,
+					brand::PAPER,
+					FillStyle::Solid,
+					eye,
+				)),
+		)
 }
 
 /// A jar with coins in it and a padlock on the lid: the reward, already in
@@ -204,30 +238,45 @@ pub fn escrow_jar(seed: i64) -> Element {
 			diameter: 6.0,
 		},
 	];
-	view! {
-		<View class="relative w-[200px] h-[180px]" aria_hidden=true>
-			{layer("left-0 top-0", filled(
-				200.0, 180.0, seed + 3, honey, honey, FillStyle::Solid, wash,
-			))}
-			{layer("left-0 top-0", tinted(200.0, 180.0, seed + 4, brand::REWARD, sparks))}
-			{layer("left-0 top-0", tinted(200.0, 180.0, seed + 5, Tone::fixed(brand::PLACE.dark), mint))}
-			{layer("left-0 top-0", tinted(200.0, 180.0, seed + 6, Tone::fixed(brand::REVIEW.dark), lilac))}
-			{layer(
-				"left-0 top-0",
-				filled(
-					200.0,
-					180.0,
-					seed,
-					brand::REWARD,
-					brand::REWARD,
-					FillStyle::Hachure,
-					coins,
-				),
-			)}
-			{layer("left-0 top-0", sketch(200.0, 180.0, seed + 1, jar))}
-			{layer("left-0 top-0", sketch(200.0, 180.0, seed + 2, lock))}
-		</View>
-	}
+	View()
+		.class("relative w-[200px] h-[180px]")
+		.aria_hidden(true)
+		.child(layer(
+			"left-0 top-0",
+			filled(200.0, 180.0, seed + 3, honey, honey, FillStyle::Solid, wash),
+		))
+		.child(layer(
+			"left-0 top-0",
+			tinted(200.0, 180.0, seed + 4, brand::REWARD, sparks),
+		))
+		.child(layer(
+			"left-0 top-0",
+			tinted(200.0, 180.0, seed + 5, Tone::fixed(brand::PLACE.dark), mint),
+		))
+		.child(layer(
+			"left-0 top-0",
+			tinted(
+				200.0,
+				180.0,
+				seed + 6,
+				Tone::fixed(brand::REVIEW.dark),
+				lilac,
+			),
+		))
+		.child(layer(
+			"left-0 top-0",
+			filled(
+				200.0,
+				180.0,
+				seed,
+				brand::REWARD,
+				brand::REWARD,
+				FillStyle::Hachure,
+				coins,
+			),
+		))
+		.child(layer("left-0 top-0", sketch(200.0, 180.0, seed + 1, jar)))
+		.child(layer("left-0 top-0", sketch(200.0, 180.0, seed + 2, lock)))
 }
 
 /// The camera's corner brackets on night paper, with nothing in the middle:
@@ -255,19 +304,20 @@ pub fn viewfinder(width: f32, height: f32, seed: i64) -> Element {
 		]),
 	];
 	let paper = Tone::fixed(brand::INK.light.paper);
-	view! {
-		<View class="absolute left-0 top-0" aria_hidden=true>
-			<Sketch
-				width=width
-				height=height
-				shapes=corners
-				seed=seed
-				theme=brand::INK
-				stroke=paper
-				pen=RoughPen::FINELINER
-			/>
-		</View>
-	}
+	View()
+		.class("absolute left-0 top-0")
+		.aria_hidden(true)
+		.child(
+			Sketch::builder()
+				.width(width)
+				.height(height)
+				.shapes(corners)
+				.seed(seed)
+				.theme(brand::INK)
+				.stroke(paper)
+				.pen(RoughPen::FINELINER)
+				.build(),
+		)
 }
 
 /// The verified stamp: a double ring and the brand check, pressed at an
@@ -294,25 +344,25 @@ pub fn stamp(size: f32, seed: i64) -> Element {
 		(s * 0.56, s * 0.52),
 		(s * 0.72, s * 0.3),
 	])];
-	view! {
-		<View class=format!("relative w-[{size}px] h-[{size}px]")>
-			{layer(
-				"left-0 top-0",
-				tinted(size, size, seed, brand::STAMP, rings),
-			)}
-			<View class="absolute left-0 top-0">
-				<Sketch
-					width=size
-					height=size
-					shapes=check
-					seed=seed + 1
-					theme=brand::INK
-					stroke=brand::STAMP
-					pen=RoughPen::BRUSH
-				/>
-			</View>
-		</View>
-	}
+	View()
+		.class(format!("relative w-[{size}px] h-[{size}px]"))
+		.child(layer(
+			"left-0 top-0",
+			tinted(size, size, seed, brand::STAMP, rings),
+		))
+		.child(
+			View().class("absolute left-0 top-0").child(
+				Sketch::builder()
+					.width(size)
+					.height(size)
+					.shapes(check)
+					.seed(seed + 1)
+					.theme(brand::INK)
+					.stroke(brand::STAMP)
+					.pen(RoughPen::BRUSH)
+					.build(),
+			),
+		)
 }
 
 /// A doodled arrow that rises from the bottom left and points up and to the
@@ -328,11 +378,15 @@ pub fn arrow_up(width: f32, height: f32, seed: i64) -> Element {
 		])
 		.with_arrowhead(),
 	];
-	view! {
-		<View aria_hidden=true>
-			<Sketch width=width height=height shapes=shapes seed=seed theme=brand::INK />
-		</View>
-	}
+	View().aria_hidden(true).child(
+		Sketch::builder()
+			.width(width)
+			.height(height)
+			.shapes(shapes)
+			.seed(seed)
+			.theme(brand::INK)
+			.build(),
+	)
 }
 
 /// A doodled arrow pointing back, to the left.
@@ -347,11 +401,15 @@ pub fn arrow_back(size: f32, seed: i64) -> Element {
 		])
 		.with_arrowhead(),
 	];
-	view! {
-		<View aria_hidden=true>
-			<Sketch width=size height=size shapes=shapes seed=seed theme=brand::APP />
-		</View>
-	}
+	View().aria_hidden(true).child(
+		Sketch::builder()
+			.width(size)
+			.height(size)
+			.shapes(shapes)
+			.seed(seed)
+			.theme(brand::APP)
+			.build(),
+	)
 }
 
 /// A hand-drawn underline, as wide as the words it sits under.
@@ -363,19 +421,17 @@ pub fn underline(width: f32, seed: i64, tone: Tone) -> Element {
 		(w * 0.7, 12.0),
 		(w - 2.0, 5.0),
 	])];
-	view! {
-		<View aria_hidden=true>
-			<Sketch
-				width=width
-				height=16.0
-				shapes=shapes
-				seed=seed
-				theme=brand::INK
-				stroke=tone
-				pen=RoughPen::BRUSH
-			/>
-		</View>
-	}
+	View().aria_hidden(true).child(
+		Sketch::builder()
+			.width(width)
+			.height(16.0)
+			.shapes(shapes)
+			.seed(seed)
+			.theme(brand::INK)
+			.stroke(tone)
+			.pen(RoughPen::BRUSH)
+			.build(),
+	)
 }
 
 /// A ticked checkbox in ink with the check in vermilion, as the proof
@@ -395,22 +451,23 @@ pub fn tick(seed: i64) -> Element {
 		(22.0, 12.0),
 		(32.0, 2.0),
 	])];
-	view! {
-		<View class="relative w-[34px] h-[32px]" aria_hidden=true>
-			{layer("left-0 top-0", sketch(34.0, 32.0, seed, boxed))}
-			<View class="absolute left-0 top-0">
-				<Sketch
-					width=34.0
-					height=32.0
-					shapes=check
-					seed=seed + 1
-					theme=brand::INK
-					stroke=brand::STAMP
-					pen=RoughPen::BRUSH
-				/>
-			</View>
-		</View>
-	}
+	View()
+		.class("relative w-[34px] h-[32px]")
+		.aria_hidden(true)
+		.child(layer("left-0 top-0", sketch(34.0, 32.0, seed, boxed)))
+		.child(
+			View().class("absolute left-0 top-0").child(
+				Sketch::builder()
+					.width(34.0)
+					.height(32.0)
+					.shapes(check)
+					.seed(seed + 1)
+					.theme(brand::INK)
+					.stroke(brand::STAMP)
+					.pen(RoughPen::BRUSH)
+					.build(),
+			),
+		)
 }
 
 /// The proof checklist's empty box: an outcome still to come.
@@ -422,11 +479,10 @@ pub fn open_box(seed: i64) -> Element {
 		height: 24.0,
 		radii: [5.0; 4],
 	}];
-	view! {
-		<View class="relative w-[34px] h-[32px]" aria_hidden=true>
-			{layer("left-0 top-0", sketch(34.0, 32.0, seed, boxed))}
-		</View>
-	}
+	View()
+		.class("relative w-[34px] h-[32px]")
+		.aria_hidden(true)
+		.child(layer("left-0 top-0", sketch(34.0, 32.0, seed, boxed)))
 }
 
 /// A small place pin in place green, for cards and chips.
@@ -457,26 +513,25 @@ pub fn pin(size: f32, seed: i64) -> Element {
 		y: s * 0.34,
 		diameter: s * 0.22,
 	}];
-	view! {
-		<View class=format!("relative w-[{size}px] h-[{size}px]") aria_hidden=true>
-			{layer(
-				"left-0 top-0",
-				tinted(size, size, seed, brand::PLACE, outline),
-			)}
-			{layer(
-				"left-0 top-0",
-				filled(
-					size,
-					size,
-					seed + 1,
-					brand::PLACE,
-					brand::PLACE,
-					FillStyle::Solid,
-					dot,
-				),
-			)}
-		</View>
-	}
+	View()
+		.class(format!("relative w-[{size}px] h-[{size}px]"))
+		.aria_hidden(true)
+		.child(layer(
+			"left-0 top-0",
+			tinted(size, size, seed, brand::PLACE, outline),
+		))
+		.child(layer(
+			"left-0 top-0",
+			filled(
+				size,
+				size,
+				seed + 1,
+				brand::PLACE,
+				brand::PLACE,
+				FillStyle::Solid,
+				dot,
+			),
+		))
 }
 
 /// A coin in reward gold, for amounts.
@@ -492,26 +547,25 @@ pub fn coin(size: f32, seed: i64) -> Element {
 		y: s / 2.0,
 		diameter: s * 0.5,
 	}];
-	view! {
-		<View class=format!("relative w-[{size}px] h-[{size}px]") aria_hidden=true>
-			{layer(
-				"left-0 top-0",
-				filled(
-					size,
-					size,
-					seed,
-					brand::REWARD,
-					brand::REWARD,
-					FillStyle::Hachure,
-					rim,
-				),
-			)}
-			{layer(
-				"left-0 top-0",
-				tinted(size, size, seed + 1, brand::REWARD, face),
-			)}
-		</View>
-	}
+	View()
+		.class(format!("relative w-[{size}px] h-[{size}px]"))
+		.aria_hidden(true)
+		.child(layer(
+			"left-0 top-0",
+			filled(
+				size,
+				size,
+				seed,
+				brand::REWARD,
+				brand::REWARD,
+				FillStyle::Hachure,
+				rim,
+			),
+		))
+		.child(layer(
+			"left-0 top-0",
+			tinted(size, size, seed + 1, brand::REWARD, face),
+		))
 }
 
 /// A speech bubble's outline, for the live challenge.
@@ -527,34 +581,32 @@ pub fn bubble(width: f32, height: f32, seed: i64) -> Element {
 		(6.0, h - 18.0),
 	])];
 	let paper = Tone::fixed(brand::INK.light.paper);
-	view! {
-		<View class="absolute left-0 top-0" aria_hidden=true>
-			<Sketch
-				width=width
-				height=height
-				shapes=shapes
-				seed=seed
-				theme=brand::INK
-				stroke=paper
-				fill=paper
-				fill_style=FillStyle::Solid
-			/>
-		</View>
-	}
+	View()
+		.class("absolute left-0 top-0")
+		.aria_hidden(true)
+		.child(
+			Sketch::builder()
+				.width(width)
+				.height(height)
+				.shapes(shapes)
+				.seed(seed)
+				.theme(brand::INK)
+				.stroke(paper)
+				.fill(paper)
+				.fill_style(FillStyle::Solid)
+				.build(),
+		)
 }
 
 /// "Prove it." circled by hand in vermilion.
 pub fn prove_it() -> Element {
-	view! {
-		<leptoskit_skribble::WiredHighlight
-			kind=leptoskit_skribble::HighlightKind::Circle
-			seed=7
-			color=brand::STAMP
-			theme=brand::INK
-		>
-			<Text class="px-2">"Prove it."</Text>
-		</leptoskit_skribble::WiredHighlight>
-	}
+	leptoskit_skribble::WiredHighlight::builder()
+		.kind(leptoskit_skribble::HighlightKind::Circle)
+		.seed(7)
+		.color(brand::STAMP)
+		.theme(brand::INK)
+		.children(Fragment::new().with(Text("Prove it.").class("px-2")))
+		.build()
 }
 
 /// The stamp, slammed down once with a bounce, `delay` after it's seen.
@@ -567,7 +619,7 @@ pub fn slammed_stamp(size: f32, seed: i64, delay_ms: u64, when_seen: bool) -> El
 	} else {
 		motion
 	};
-	view! { <View motion=motion>{stamp(size, seed)}</View> }
+	View().motion(motion).child(stamp(size, seed))
 }
 
 /// A picture that rises into place, tilting the way `seed` says, as it
@@ -577,7 +629,9 @@ pub fn rising(element: Element, seed: i64) -> Element {
 	let motion = Motion::enter(Pose::new().y(28.0).rotate(tilt).opacity(0.0))
 		.spring(Spring::GENTLE)
 		.in_view(ViewRange::entry());
-	view! { <View motion=motion>{element}</View> }
+	View()
+		.motion(motion)
+		.children(Fragment::new().with(element))
 }
 
 /// A step's number, circled by hand.
@@ -596,12 +650,11 @@ pub fn step_number(number: usize, seed: i64) -> Element {
 		"text-xl font-bold {}",
 		brand::tone_class("text", brand::INK_TONE)
 	);
-	view! {
-		<View class="relative size-14 items-center justify-center">
-			{layer("left-0 top-0", filled(
-				56.0, 56.0, seed, wash, wash, FillStyle::Solid, circle,
-			))}
-			<Text class=label>{number.to_string()}</Text>
-		</View>
-	}
+	View()
+		.class("relative size-14 items-center justify-center")
+		.child(layer(
+			"left-0 top-0",
+			filled(56.0, 56.0, seed, wash, wash, FillStyle::Solid, circle),
+		))
+		.child(Text(number.to_string()).class(label))
 }

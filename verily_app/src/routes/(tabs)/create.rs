@@ -4,6 +4,7 @@
 use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
+use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
@@ -11,7 +12,6 @@ use leptoskit::query::use_mutation;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
-use leptoskit::view;
 use verily_ink::sketches;
 
 use crate::chrome;
@@ -35,92 +35,123 @@ pub fn Page(navigation: &Navigation) -> Element {
 	let appeals = navigation.clone();
 	let apps = navigation.clone();
 	let navigation = navigation.clone();
-	view! {
-		<chrome::Page>
-			<View class="flex flex-row flex-wrap items-center gap-4">
-				<View class="grow shrink basis-72 min-w-0">
-					<chrome::Heading text=l10n.hub_title() body=l10n.hub_subtitle() />
-				</View>
-				<View class="grow shrink basis-56 min-w-0">
-					<chrome::Primary
-						label=l10n.hub_post_action()
-						on_press=move || post.navigate(NewAction)
-						seed=301
-					/>
-				</View>
-			</View>
-			<View>
-				<View class="pb-3">
-					<chrome::Title text=l10n.hub_actions_heading() />
-				</View>
-				{Show(
-					move || rows.is_loading(),
-					move || view! { <chrome::Loading text=l10n.hub_loading() /> },
-				)}
-				{Show(
-					move || rows.is_error(),
-					move || {
-						view! {
-							<chrome::Failed
-								title=l10n.hub_load_failed_title()
-								retry=l10n.dialog_retry()
-								on_retry=move || {
-									rows.refetch();
-								}
-							/>
-						}
-					},
-				)}
-				{Show(
-					move || rows.data().is_some_and(|list| list.is_empty()),
-					move || {
-						view! {
-							<chrome::Card seed=303>
-								<View class="flex flex-row flex-wrap items-center gap-4">
-									<View class="grow shrink basis-60 min-w-0 items-center">
-										{sketches::place_map(309)}
-									</View>
-									<View class="grow shrink basis-64 min-w-0 gap-3">
-										<chrome::Title text=l10n.hub_empty_title() />
-										<chrome::Body text=l10n.hub_empty_body() />
-									</View>
-								</View>
-							</chrome::Card>
-						}
-					},
-				)}
-				{For(
-					move || rows.data().unwrap_or_default(),
-					|row: &DraftRow| row.id.clone(),
-					move |row| view! {
-						<View class="grow shrink basis-80 min-w-0">
-							<DraftCard navigation=navigation.clone() row=row />
-						</View>
-					},
-				).class("flex flex-row flex-wrap items-start gap-3")}
-			</View>
-			<View class="flex flex-row flex-wrap items-start gap-6">
-				<View class="grow shrink basis-64 min-w-0 gap-3">
-					<chrome::Title text=l10n.hub_appeals_heading() />
-					<chrome::Muted text=l10n.hub_appeals_body() />
-					<chrome::Quiet
-						label=l10n.hub_appeals_open()
-						on_press=move || appeals.navigate(Route::Appeals)
-						seed=305
-					/>
-				</View>
-				<View class="grow shrink basis-64 min-w-0 gap-3">
-					<chrome::Title text=l10n.hub_apps_heading() />
-					<chrome::Muted text=l10n.hub_apps_intro() />
-					<chrome::Quiet
-						label=l10n.hub_apps_open()
-						on_press=move || apps.navigate(Route::Apps)
-						seed=307
-					/>
-				</View>
-			</View>
-		</chrome::Page>
-	}
+	chrome::Page::builder()
+		.children(
+			Fragment::new()
+				.with(
+					View()
+						.class("flex flex-row flex-wrap items-center gap-4")
+						.child(
+							View()
+								.class("grow shrink basis-72 min-w-0")
+								.child(chrome::Heading(
+									l10n.hub_title(),
+									Some(l10n.hub_subtitle().into()),
+								)),
+						)
+						.child(
+							View().class("grow shrink basis-56 min-w-0").child(
+								chrome::Primary::builder()
+									.label(l10n.hub_post_action())
+									.on_press(move || post.navigate(NewAction))
+									.seed(301)
+									.build(),
+							),
+						),
+				)
+				.with(
+					View()
+						.child(
+							View()
+								.class("pb-3")
+								.child(chrome::Title(l10n.hub_actions_heading())),
+						)
+						.child(Show(
+							move || rows.is_loading(),
+							move || chrome::Loading(l10n.hub_loading()),
+						))
+						.child(Show(
+							move || rows.is_error(),
+							move || {
+								chrome::Failed(
+									l10n.hub_load_failed_title(),
+									l10n.dialog_retry(),
+									move || {
+										rows.refetch();
+									},
+								)
+							},
+						))
+						.child(Show(
+							move || rows.data().is_some_and(|list| list.is_empty()),
+							move || {
+								chrome::Card(
+									303,
+									Fragment::new().with(
+										View()
+											.class("flex flex-row flex-wrap items-center gap-4")
+											.child(
+												View()
+													.class(
+														"grow shrink basis-60 min-w-0 items-center",
+													)
+													.child(sketches::place_map(309)),
+											)
+											.child(
+												View()
+													.class("grow shrink basis-64 min-w-0 gap-3")
+													.child(chrome::Title(l10n.hub_empty_title()))
+													.child(chrome::Body(l10n.hub_empty_body())),
+											),
+									),
+								)
+							},
+						))
+						.child(
+							For(
+								move || rows.data().unwrap_or_default(),
+								|row: &DraftRow| row.id.clone(),
+								move |row| {
+									View()
+										.class("grow shrink basis-80 min-w-0")
+										.child(DraftCard(navigation.clone(), row))
+								},
+							)
+							.class("flex flex-row flex-wrap items-start gap-3"),
+						),
+				)
+				.with(
+					View()
+						.class("flex flex-row flex-wrap items-start gap-6")
+						.child(
+							View()
+								.class("grow shrink basis-64 min-w-0 gap-3")
+								.child(chrome::Title(l10n.hub_appeals_heading()))
+								.child(chrome::Muted(l10n.hub_appeals_body()))
+								.child(
+									chrome::Quiet::builder()
+										.label(l10n.hub_appeals_open())
+										.on_press(move || appeals.navigate(Route::Appeals))
+										.seed(305)
+										.build(),
+								),
+						)
+						.child(
+							View()
+								.class("grow shrink basis-64 min-w-0 gap-3")
+								.child(chrome::Title(l10n.hub_apps_heading()))
+								.child(chrome::Muted(l10n.hub_apps_intro()))
+								.child(
+									chrome::Quiet::builder()
+										.label(l10n.hub_apps_open())
+										.on_press(move || apps.navigate(Route::Apps))
+										.seed(307)
+										.build(),
+								),
+						),
+				),
+		)
+		.build()
 }
 
 /// One of the creator's actions, with what it needs next.
@@ -147,45 +178,51 @@ fn DraftCard(navigation: Navigation, row: DraftRow) -> Element {
 	};
 	let reward = row.rewarded.then(|| {
 		if row.funded {
-			view! { <chrome::Chip role=Role::Reward text=l10n.editor_reward_status_funded() seed=seed + 4 /> }
+			chrome::Chip(Role::Reward, l10n.editor_reward_status_funded(), seed + 4)
 		} else {
-			view! { <chrome::Body text=l10n.hub_reward_needs_funding() /> }
+			chrome::Body(l10n.hub_reward_needs_funding())
 		}
 	});
-	view! {
-		<chrome::Card seed=seed>
-			<chrome::Title text=row.title />
-			<View class=theme::ROW>
-				<Text class=format!("{} {}", theme::LABEL, theme::muted())>{status}</Text>
-				{reward}
-			</View>
-			<View class=theme::ROW>
-				<chrome::Quiet
-					label=l10n.hub_edit()
-					on_press=move || navigation.navigate(EditAction { action: id.clone() })
-					seed=seed + 2
-				/>
-				{(row.live || row.paused).then(|| {
-					let label = if is_paused {
-						l10n.hub_publish()
-					} else {
-						l10n.hub_pause()
-					};
-					view! {
-						<chrome::Quiet
-							label=label
-							disabled=pause.is_pending()
-							on_press=move || {
+	chrome::Card(
+		seed,
+		Fragment::new()
+			.with(chrome::Title(row.title))
+			.with(
+				View()
+					.class(theme::ROW)
+					.child(Text(status).class(format!("{} {}", theme::LABEL, theme::muted())))
+					.children(Fragment::new().with(reward)),
+			)
+			.with(
+				View()
+					.class(theme::ROW)
+					.child(
+						chrome::Quiet::builder()
+							.label(l10n.hub_edit())
+							.on_press(move || {
+								navigation.navigate(EditAction { action: id.clone() })
+							})
+							.seed(seed + 2)
+							.build(),
+					)
+					.children((row.live || row.paused).then(|| {
+						let label = if is_paused {
+							l10n.hub_publish()
+						} else {
+							l10n.hub_pause()
+						};
+						chrome::Quiet::builder()
+							.label(label)
+							.disabled(pause.is_pending())
+							.on_press(move || {
 								pause.mutate(PauseAction {
 									action_id: pause_id.clone(),
 									paused: !is_paused,
 								});
-							}
-							seed=seed + 3
-						/>
-					}
-				})}
-			</View>
-		</chrome::Card>
-	}
+							})
+							.seed(seed + 3)
+							.build()
+					})),
+			),
+	)
 }

@@ -1,5 +1,5 @@
 //! Verily Apps partner management, account linking, and partner-initiated
-//! verification request operations on `verily-backend`.
+//! verification request operations on the app's RPC server.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

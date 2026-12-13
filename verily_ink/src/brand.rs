@@ -25,6 +25,7 @@ pub const INK: Theme = Theme {
 		muted_ink: hex(0x73_66_78),
 		marker: hex(0xF6_E8_AF),
 		accent: hex(0xD1_3F_22),
+		active: INK_TONE.light,
 		washes: &LIGHT_WASHES,
 	},
 	dark: Palette {
@@ -33,6 +34,7 @@ pub const INK: Theme = Theme {
 		muted_ink: hex(0xB9_AC_BF),
 		marker: hex(0x3B_32_20),
 		accent: hex(0xF2_85_6A),
+		active: INK_TONE.dark,
 		washes: &DARK_WASHES,
 	},
 	stroke_width: 2.2,

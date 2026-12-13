@@ -92,7 +92,7 @@ impl Shared {
 		let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
 		cache.query.provide();
 		self.l10n.provide();
-		reactive_graph::owner::provide_context(cache.state.clone());
+		leptoskit::reactive::provide_context(cache.state.clone());
 	}
 
 	fn synchronize_session(&self, session: Option<leptoskit::auth::PublicSession>) {
@@ -220,18 +220,17 @@ pub fn initial_route(path: &str) -> Route {
 /// address bar names. The server passes the request's `path`; the browser
 /// reads its own location and keeps history in step.
 #[cfg(feature = "web")]
-#[leptos::component]
-pub fn WebApp(#[prop(optional, into)] path: String) -> impl leptos::prelude::IntoView {
+pub fn web_app(path: &str) -> impl Fn() -> Element + Send + Sync + 'static {
 	#[cfg(target_arch = "wasm32")]
 	let navigation = {
 		let _ = path;
 		Navigation::from_browser().unwrap_or_else(|_| Navigation::new(Route::Index))
 	};
 	#[cfg(not(target_arch = "wasm32"))]
-	let navigation = Navigation::new(initial_route(&path));
+	let navigation = Navigation::new(initial_route(path));
 	connect();
 	let shared = Shared::new();
-	move || leptoskit::web::render(screen(&shared, &navigation))
+	move || screen(&shared, &navigation)
 }
 
 /// Hydrates the server's markup when the document's hydration script calls it.
@@ -240,7 +239,7 @@ pub fn WebApp(#[prop(optional, into)] path: String) -> impl leptos::prelude::Int
 pub fn hydrate() {
 	#[cfg(feature = "devtools")]
 	leptoskit::devtools::install(env!("CARGO_PKG_NAME"));
-	leptos::mount::hydrate_body(|| leptos::prelude::view! { <WebApp /> });
+	leptoskit::web::hydrate_element_body(web_app("/")).forget();
 }
 
 /// Mounts the client-rendered app when the browser loads its Wasm module.
@@ -249,7 +248,7 @@ pub fn hydrate() {
 pub fn start() {
 	#[cfg(feature = "devtools")]
 	leptoskit::devtools::install(env!("CARGO_PKG_NAME"));
-	leptos::mount::mount_to_body(|| leptos::prelude::view! { <WebApp /> });
+	leptoskit::web::mount_element_to_body(web_app("/")).forget();
 }
 
 /// Mounts the same app in the native Wasm runtime, at the front door.
@@ -258,9 +257,17 @@ pub fn start() {
 pub extern "C" fn leptoskit_main() {
 	let navigation = Navigation::new(Route::Index);
 	navigation.bind_system_back();
-	connect();
+	let configure = std::sync::Once::new();
 	let shared = Shared::new();
-	leptoskit::guest::mount(move || screen(&shared, &navigation));
+	leptoskit::guest::mount(move || {
+		// With an origin, connect starts the RPC client on the executor
+		// installed by mount. Configure it once, before the first query.
+		configure.call_once(connect);
+		screen(&shared, &navigation)
+	});
+	// Mount queues the session query. Start it so the first plugin request
+	// can reach the host, which only polls us after a reply.
+	leptoskit::guest::poll();
 }
 
 /// Android system Back and similar host signals: 1 when the router popped a
@@ -274,11 +281,13 @@ pub extern "C" fn leptoskit_system_back() -> i32 {
 	}
 }
 
-/// Forwards platform-neutral events to the tree's handlers.
+/// Runs the handlers and starts any queries or mutations they queued.
 #[cfg(all(target_arch = "wasm32", feature = "native"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn leptoskit_event(node: i64, kind: i32, ptr: i32, len: i32) -> i32 {
-	leptoskit::guest::dispatch(node, kind, ptr, len)
+	let handled = leptoskit::guest::dispatch(node, kind, ptr, len);
+	leptoskit::guest::poll();
+	handled
 }
 
 /// Settles the values application state bound, after a turn.
@@ -317,7 +326,7 @@ mod session_tests {
 	use leptoskit::prelude::Get;
 	use leptoskit::prelude::Set;
 	use leptoskit::query::QueryScope;
-	use reactive_graph::owner::Owner;
+	use leptoskit::reactive::Owner;
 
 	use super::*;
 
@@ -336,6 +345,36 @@ mod session_tests {
 			"created_at": "2026-11-10T00:00:00Z"
 		}))
 		.expect("public session")
+	}
+
+	#[test]
+	fn a_failed_session_check_opens_the_welcome_page_but_keeps_actions_private() {
+		use leptoskit::native::Role;
+		use leptoskit::query::RetryPolicy;
+		use leptoskit_testing::{Finder, WidgetTester};
+
+		crate::test_runtime::install();
+		Owner::new().with(|| {
+			let shared = Shared::new();
+			// The test host has no auth transport. Surface its error without
+			// waiting for the client's retry timers.
+			let query = shared.cache.lock().unwrap().query.clone();
+			query.set_defaults(query.defaults().with_retry(RetryPolicy::Never));
+			let navigation = Navigation::new(Route::Index);
+			let mut tester =
+				WidgetTester::new(move || screen(&shared, &navigation), 390.0, 844.0).unwrap();
+			assert!(tester.tree().contains("Checking who you are…"));
+
+			crate::test_runtime::settle();
+			tester.pump();
+			assert!(query.get_query_state(&session(), &()).unwrap().is_error());
+			tester
+				.tap(&Finder::aria_role(Role::Button, "Get started"))
+				.unwrap();
+			tester
+				.find(&Finder::aria_role(Role::TextBox, "Email"))
+				.unwrap();
+		});
 	}
 
 	#[test]
