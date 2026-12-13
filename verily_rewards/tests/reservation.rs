@@ -13,14 +13,17 @@ use leptoskit_db::Id;
 use leptoskit_db::PoolOptions;
 use leptoskit_db::testing;
 use solana_kit_core::Address;
+use solana_kit_core::crypto::Keypair;
 use uuid::Uuid;
 use verily_rewards::config::DEVNET_USDC_MINT;
 use verily_rewards::schema::{
 	NewActionRow, NewRewardPayoutRow, NewRewardPoolRow, RewardPayoutRow, RewardPoolRow,
 };
-use verily_rewards::store::{ReservedPayout, RewardsError, reserve_payout};
+use verily_rewards::store::{
+	ReservedPayout, RewardsError, create_wallet_challenge, link_payout_wallet, reserve_payout,
+};
 use verily_rewards::{PlantedGateway, Rewards, RunMode};
-use verily_shared::RewardProblem;
+use verily_shared::{RewardPayoutStatus, RewardProblem};
 
 /// Rewards on the planted test gateway, which never reaches a chain.
 fn rewards() -> Rewards {
@@ -113,6 +116,88 @@ async fn payouts(db: &Db, pool: Id<RewardPoolRow>) -> Vec<RewardPayoutRow> {
 		.expect("the payout rows")
 }
 
+#[tokio::test]
+async fn a_verified_link_binds_only_unbound_payouts_and_consumes_the_challenge_atomically() {
+	let db = testing::sqlite().await;
+	let rewards = rewards();
+	let pool = funded(&db, 3, 2).await;
+	let account = Uuid::new_v4();
+	let other = Uuid::new_v4();
+	reserve(&db, &rewards, &pool, Uuid::new_v4(), other)
+		.await
+		.unwrap();
+	let attempt = Uuid::new_v4();
+	let first = reserve(&db, &rewards, &pool, attempt, account)
+		.await
+		.unwrap();
+	assert_eq!(first.view.status, RewardPayoutStatus::AwaitingWallet);
+	let key = Keypair::from_seed(&[8; 32]);
+	let address = key.address().to_string();
+	let challenge = create_wallet_challenge(&db, account, &address)
+		.await
+		.unwrap();
+	let signature = key.sign(challenge.message.as_bytes()).to_string();
+	assert!(
+		link_payout_wallet(&db, account, &address, &key.sign(b"wrong").to_string())
+			.await
+			.is_err()
+	);
+	assert!(
+		link_payout_wallet(&db, other, &address, &signature)
+			.await
+			.is_err()
+	);
+	let tx = db.begin().await.unwrap();
+	link_payout_wallet(&tx, account, &address, &signature)
+		.await
+		.unwrap();
+	tx.rollback().await.unwrap();
+	assert!(
+		payouts(&db, pool.pool_id)
+			.await
+			.iter()
+			.all(|p| p.recipient_wallet.is_none())
+	);
+	link_payout_wallet(&db, account, &address, &signature)
+		.await
+		.unwrap();
+	let next = Keypair::from_seed(&[9; 32]);
+	let next_address = next.address().to_string();
+	let replacement = create_wallet_challenge(&db, account, &next_address)
+		.await
+		.unwrap();
+	link_payout_wallet(
+		&db,
+		account,
+		&next_address,
+		&next.sign(replacement.message.as_bytes()).to_string(),
+	)
+	.await
+	.unwrap();
+	assert!(
+		link_payout_wallet(&db, account, &address, &signature)
+			.await
+			.is_err()
+	);
+	let again = reserve(&db, &rewards, &pool, attempt, account)
+		.await
+		.unwrap();
+	assert_eq!(again.view.id, first.view.id);
+	assert_eq!(again.payout_index, 1);
+	assert_eq!(again.view.status, RewardPayoutStatus::Reserved);
+	assert_eq!(again.view.recipient_wallet, Some(address));
+	let second = reserve(&db, &rewards, &pool, Uuid::new_v4(), account)
+		.await
+		.unwrap();
+	assert_eq!(second.view.recipient_wallet, Some(next_address));
+	let rows = payouts(&db, pool.pool_id).await;
+	assert_eq!(rows.len(), 3);
+	assert!(
+		rows.iter()
+			.any(|p| p.account_id == other && p.recipient_wallet.is_none())
+	);
+}
+
 /// One reservation, in a transaction of its own.
 async fn reserve(
 	db: &Db,
@@ -196,6 +281,27 @@ async fn a_retried_attempt_keeps_the_index_it_stored() {
 	assert_eq!(again.chain_pool_id, pool.chain_pool_id);
 	assert_eq!(pool_row(&db, pool.pool_id).await.payouts_reserved, 1);
 	assert_eq!(payouts(&db, pool.pool_id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_retry_must_match_the_original_account_and_pool() {
+	let db = testing::sqlite().await;
+	let rewards = rewards();
+	let pool = funded(&db, 2, 2).await;
+	let other = funded(&db, 2, 2).await;
+	let attempt = Uuid::new_v4();
+	let account = Uuid::new_v4();
+	reserve(&db, &rewards, &pool, attempt, account)
+		.await
+		.unwrap();
+	for (requested, owner) in [(&pool, Uuid::new_v4()), (&other, account)] {
+		assert!(matches!(
+			reserve(&db, &rewards, requested, attempt, owner).await,
+			Err(RewardsError::NotFound)
+		));
+	}
+	assert_eq!(pool_row(&db, pool.pool_id).await.payouts_reserved, 1);
+	assert_eq!(pool_row(&db, other.pool_id).await.payouts_reserved, 0);
 }
 
 #[tokio::test]
@@ -503,9 +609,41 @@ async fn the_account_cap_holds_under_contention(db: Db) {
 	assert_eq!(payouts(&db, pool.pool_id).await.len(), 1);
 }
 
+/// A first link can race a reservation before either row is visible.
+async fn linking_waits_for_the_uncommitted_reservation(db: &Db) {
+	let rewards = rewards();
+	let pool = funded(db, 1, 1).await;
+	let account = Uuid::new_v4();
+	let key = Keypair::from_seed(&[12; 32]);
+	let address = key.address().to_string();
+	let challenge = create_wallet_challenge(db, account, &address)
+		.await
+		.unwrap();
+	let signature = key.sign(challenge.message.as_bytes()).to_string();
+	let tx = db.begin().await.unwrap();
+	let reserved = reserve_payout(&tx, &rewards, pool.chain_pool_id, Uuid::new_v4(), account)
+		.await
+		.unwrap();
+	let linking = link_payout_wallet(db, account, &address, &signature);
+	tokio::pin!(linking);
+	assert!(
+		tokio::time::timeout(StdDuration::from_millis(200), &mut linking)
+			.await
+			.is_err()
+	);
+	tx.commit().await.unwrap();
+	linking.await.unwrap();
+	let rows = payouts(db, pool.pool_id).await;
+	assert_eq!(rows.len(), 1);
+	assert_eq!(rows[0].id.uuid(), reserved.view.id);
+	assert_eq!(rows[0].status, "reserved");
+	assert_eq!(rows[0].recipient_wallet.as_ref(), Some(&address));
+}
+
 #[tokio::test]
 async fn separate_sqlite_connections_take_one_index_each() {
 	let db = shared_file_database().await;
+	linking_waits_for_the_uncommitted_reservation(&db).await;
 	direct_calls_take_one_index_each(db.clone()).await;
 	direct_retries_share_one_index(db.clone()).await;
 	two_attempts_wait_for_each_other(db.clone()).await;
@@ -518,6 +656,7 @@ async fn separate_postgres_connections_lock_the_pool_row() {
 	let Some(db) = postgres().await else {
 		return;
 	};
+	linking_waits_for_the_uncommitted_reservation(&db).await;
 	direct_calls_take_one_index_each(db.clone()).await;
 	direct_retries_share_one_index(db.clone()).await;
 	two_attempts_wait_for_each_other(db.clone()).await;
