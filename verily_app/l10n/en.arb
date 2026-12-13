@@ -2857,7 +2857,7 @@
       }
     }
   },
-  "captureMotionTargetShake": "{count, plural, =1{1 controlled back-and-forth shake} other{{count} controlled back-and-forth shakes}}",
+  "captureMotionTargetShake": "{count, plural, =1{Shake the phone side to side once} other{Shake the phone side to side {count} times}}",
   "@captureMotionTargetShake": {
     "description": "Motion capture (phone sensors): target shake.",
     "placeholders": {
@@ -2866,7 +2866,7 @@
       }
     }
   },
-  "captureMotionTargetStillness": "Hold the phone steady for {seconds} seconds",
+  "captureMotionTargetStillness": "{seconds, plural, =1{Hold the phone steady for 1 second} other{Hold the phone steady for {seconds} seconds}}",
   "@captureMotionTargetStillness": {
     "description": "Motion capture (phone sensors): target stillness.",
     "placeholders": {
@@ -3118,6 +3118,10 @@
   "captureReviewPrivacy": "Your proof stays private: only Verily's checks and the people reviewing this action see it.",
   "@captureReviewPrivacy": {
     "description": "Privacy note on the review step."
+  },
+  "captureReviewPreview": "Preview proof",
+  "@captureReviewPreview": {
+    "description": "Opens the photo or recording on this phone before sending it."
   },
   "captureReviewPlay": "Play",
   "@captureReviewPlay": {
@@ -3760,21 +3764,17 @@
       }
     }
   },
-  "reviewMediaExpires": "Private link. It expires soon.",
+  "reviewMediaExpires": "Private link. It expires five minutes after loading.",
   "@reviewMediaExpires": {
-    "description": "Explains that a private proof link expires soon. The exact duration varies."
+    "description": "Explains that evidence links are short-lived."
   },
-  "reviewMediaReload": "Refresh queue",
+  "reviewMediaReload": "Reload proof",
   "@reviewMediaReload": {
-    "description": "Button that refreshes the review queue without opening the proof."
+    "description": "Fetches fresh private links."
   },
-  "reviewMediaUnavailable": "This app can't show the proof. Only decide if you've reviewed it.",
+  "reviewMediaUnavailable": "This proof can't play here. Reload to get a fresh link.",
   "@reviewMediaUnavailable": {
-    "description": "Warns reviewers that the app cannot display photos or play video or audio. They should decide only after reviewing the proof elsewhere."
-  },
-  "reviewAlreadySeen": "I've reviewed this proof",
-  "@reviewAlreadySeen": {
-    "description": "Reveals the decision controls only after the reviewer confirms they have already reviewed proof the app cannot display or play."
+    "description": "Shown when evidence media can't load."
   },
   "reviewMediaLoading": "Loading proof…",
   "@reviewMediaLoading": {

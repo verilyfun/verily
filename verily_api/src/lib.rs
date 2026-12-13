@@ -187,7 +187,7 @@ pub struct WalletChallenge {
 }
 
 /// One item in the review queue.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReviewRow {
 	pub id: String,
 	pub creator: String,
@@ -198,6 +198,18 @@ pub struct ReviewRow {
 	/// Short-lived version-pinned URL minted by the server for reviewers only.
 	#[serde(default)]
 	pub media_review_url: Option<String>,
+	/// Absolute expiry of this link in Unix milliseconds, including time in the queue cache.
+	#[serde(default)]
+	pub media_expires_at_ms: Option<i64>,
+}
+
+impl std::fmt::Debug for ReviewRow {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("ReviewRow")
+			.field("id", &self.id)
+			.field("kind", &self.kind)
+			.finish_non_exhaustive()
+	}
 }
 
 /// A creator's draft or live action.
@@ -284,6 +296,31 @@ pub struct AttemptOpened {
 	pub requirement_id: String,
 }
 
+/// Sensor targets for phone motion. Camera exercises use video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PhoneMotion {
+	Rotation { repetitions: u32 },
+	Shake { repetitions: u32 },
+	Stillness { seconds: u32 },
+}
+
+impl PhoneMotion {
+	pub const MAX_REPETITIONS: u32 = 20;
+	/// Leave room for sensor startup and the last sample inside the 30 s limit.
+	pub const MAX_HOLD_SECONDS: u32 = 29;
+
+	#[must_use]
+	pub fn is_valid(self) -> bool {
+		match self {
+			Self::Rotation { repetitions } | Self::Shake { repetitions } => {
+				(1..=Self::MAX_REPETITIONS).contains(&repetitions)
+			}
+			Self::Stillness { seconds } => (1..=Self::MAX_HOLD_SECONDS).contains(&seconds),
+		}
+	}
+}
+
 /// The capture window `beginCapture` returns. `challenge` binds the signature.
 /// The screen shows `spoken_word` and does not show `challenge`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -294,6 +331,17 @@ pub struct CaptureWindow {
 	pub spoken_word: Option<String>,
 	/// Which sensor may open. A library is not one of them.
 	pub kind: ProofKind,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub motion: Option<PhoneMotion>,
+	/// Recording time including sampling margin, bounded by the stored rule.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub motion_duration_ms: Option<u32>,
+	/// Stored movement's camelCase name for live video coaching. Older
+	/// clients can still record when they don't recognize the movement.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub movement_kind: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub target_repetitions: Option<u32>,
 }
 
 /// The spoken word for this window, from the server's list.
@@ -315,10 +363,13 @@ pub struct AttestationReceipt {
 	pub bound: bool,
 }
 
-/// The server's decision on the finished attempt.
+/// The server's current decision after a completion request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AttemptOutcome {
 	pub status: AttemptStatus,
+	/// The first missing required proof while collecting. Capture still needs a new window.
+	#[serde(default)]
+	pub next_requirement_id: Option<String>,
 }
 
 /// A review decision the server stored.

@@ -13,6 +13,7 @@ use leptoskit_db::Dialect;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
 use leptoskit_db::Table;
+use leptoskit_db::Tx;
 use leptoskit_db::Value;
 use serde::{Deserialize, Serialize};
 use solana_kit_client::methods::Commitment;
@@ -423,6 +424,23 @@ pub async fn end_early(
 	})
 }
 
+// RPC mutations already own a transaction. Jobs and direct callers can also
+// pass a pool, in which case the locks and all writes must share a transaction.
+macro_rules! atomic {
+	($connection:expr, $work:ident($($arg:expr),*)) => {{
+		let Some(tx) = $connection.begin_unless_in_transaction().await? else {
+			return $work($connection, $($arg),*).await;
+		};
+		let result = $work(&tx, $($arg),*).await;
+		if result.is_ok() {
+			tx.commit().await?;
+		} else {
+			tx.rollback().await?;
+		}
+		result
+	}};
+}
+
 /// Assigns the next payout index, or returns the index this attempt already
 /// has.
 ///
@@ -439,19 +457,10 @@ pub async fn reserve_payout(
 	attempt_id: Uuid,
 	account_id: Uuid,
 ) -> Result<ReservedPayout, RewardsError> {
-	let Some(transaction) = connection.begin_unless_in_transaction().await? else {
-		return reserve_locked(connection, rewards, chain_pool_id, attempt_id, account_id).await;
-	};
-	match reserve_locked(&transaction, rewards, chain_pool_id, attempt_id, account_id).await {
-		Ok(reserved) => {
-			transaction.commit().await?;
-			Ok(reserved)
-		}
-		Err(error) => {
-			transaction.rollback().await?;
-			Err(error)
-		}
-	}
+	atomic!(
+		connection,
+		reserve_locked(rewards, chain_pool_id, attempt_id, account_id)
+	)
 }
 
 /// [`reserve_payout`]'s work, run while the pool row is locked for the rest of
@@ -463,6 +472,7 @@ async fn reserve_locked(
 	attempt_id: Uuid,
 	account_id: Uuid,
 ) -> Result<ReservedPayout, RewardsError> {
+	lock_wallet(connection, account_id).await?;
 	lock_pool(connection, chain_pool_id).await?;
 	let mut pool = RewardPoolRow::query()
 		.filter(|row| row.chain_pool_id.eq(chain_pool_id))
@@ -476,6 +486,9 @@ async fn reserve_locked(
 		.first(connection)
 		.await?
 	{
+		if existing.account_id != account_id || existing.pool_id != pool.id {
+			return Err(RewardsError::NotFound);
+		}
 		return Ok(reserved(&existing, pool.chain_pool_id));
 	}
 	if parse_status(&pool.status) != Some(RewardPoolStatus::Funded) {
@@ -557,27 +570,143 @@ async fn lock_pool(connection: &impl Connection, chain_pool_id: Uuid) -> Result<
 	Ok(())
 }
 
-/// Records that a different person accepted a held payout. This does not release it.
+// On a first link there is no wallet row to lock. Serialize the wallet lookup
+// and reservation with linking so neither can miss the other's insert.
+async fn lock_wallet(connection: &impl Connection, account: Uuid) -> Result<(), DbError> {
+	if connection.dialect() == Dialect::Postgres {
+		connection.execute(Statement {
+			sql: "SELECT pg_advisory_xact_lock(hashtextextended('payout-wallet:' || $1::uuid::text, 0))".into(),
+			args: vec![Value::Uuid(account)],
+		}).await?;
+	}
+	Ok(())
+}
+
+async fn locked_payout(connection: &impl Connection, id: Uuid) -> Result<RewardPayoutRow, DbError> {
+	if connection.dialect() == Dialect::Postgres {
+		connection
+			.fetch(Statement {
+				sql: "SELECT id FROM reward_payouts WHERE id = $1 FOR UPDATE".into(),
+				args: vec![Value::Uuid(id)],
+			})
+			.await?;
+	}
+	RewardPayoutRow::get(connection, leptoskit_db::Id::from_uuid(id)).await
+}
+
+// These RPCs are mounted independently of the backend's account operations.
+// Closure takes effect before the after-commit task disables sign-in.
+pub(crate) async fn active_account(tx: &Tx, account: Uuid) -> Result<bool, RewardsError> {
+	let (accounts, bind, lock) = match tx.dialect() {
+		Dialect::Postgres => ("auth.accounts", "$", " FOR UPDATE OF a"),
+		Dialect::Sqlite => ("auth_accounts", "?", ""),
+	};
+	Ok(!tx
+		.fetch(Statement {
+			sql: format!(
+				"SELECT a.id FROM {accounts} a WHERE a.id = {bind}1
+				 AND a.disabled_at IS NULL
+				 AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id){lock}"
+			),
+			args: vec![Value::Uuid(account)],
+		})
+		.await?
+		.is_empty())
+}
+
+// The backend owns the reviewer grants. Check them here too: the standalone
+// rewards RPC and older acceptance records cannot vouch for their own authority.
+async fn authorized_review(
+	connection: &impl Connection,
+	reviewer: Uuid,
+	at: Timestamp,
+) -> Result<bool, DbError> {
+	if at > Utc::now() {
+		return Ok(false);
+	}
+	let (accounts, bind, lock) = match connection.dialect() {
+		Dialect::Postgres => ("auth.accounts", "$", " FOR SHARE OF r, a"),
+		Dialect::Sqlite => ("auth_accounts", "?", ""),
+	};
+	Ok(!connection
+		.fetch(Statement {
+			sql: format!(
+				"SELECT r.id FROM reviewers r JOIN {accounts} a ON a.id = r.account_id
+				 WHERE r.account_id = {bind}1 AND r.granted_at <= {bind}2
+				 AND a.disabled_at IS NULL
+				 AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id){lock}"
+			),
+			args: vec![Value::Uuid(reviewer), Value::Timestamp(at)],
+		})
+		.await?
+		.is_empty())
+}
+
+/// Records a granted reviewer's acceptance without sending a release.
 pub async fn accept_review(
 	connection: &impl Connection,
 	reviewer_id: Uuid,
 	payout_id: Uuid,
 ) -> Result<RewardPayoutView, RewardsError> {
-	let mut payout =
-		RewardPayoutRow::get(connection, leptoskit_db::Id::from_uuid(payout_id)).await?;
-	if payout.account_id == reviewer_id {
-		return Err(RewardsError::Reward(RewardProblem::RewardsUnavailable));
-	}
+	atomic!(connection, accept_locked(reviewer_id, payout_id))
+}
+
+async fn accept_locked(
+	connection: &impl Connection,
+	reviewer_id: Uuid,
+	payout_id: Uuid,
+) -> Result<RewardPayoutView, RewardsError> {
+	let mut payout = locked_payout(connection, payout_id).await?;
 	let now = Utc::now();
-	payout.person_accepted_at = Some(now);
-	payout.person_accepted_by = Some(reviewer_id);
+	if payout.account_id == reviewer_id || !authorized_review(connection, reviewer_id, now).await? {
+		return Err(RewardsError::Unauthorized);
+	}
+	let pool = RewardPoolRow::get(connection, payout.pool_id).await?;
+	if parse_payout(&payout.status) != Some(RewardPayoutStatus::HeldForReview) {
+		return Err(RewardsError::Conflict("reviewClosed"));
+	}
+	if !has_review(connection, &payout).await? {
+		payout.person_accepted_at = Some(now);
+		payout.person_accepted_by = Some(reviewer_id);
+	}
+	payout.status = if payout.recipient_wallet.is_some() {
+		name(&RewardPayoutStatus::Reserved)
+	} else {
+		name(&RewardPayoutStatus::AwaitingWallet)
+	};
 	payout.updated_at = now;
 	payout.save(connection).await?;
-	let pool = RewardPoolRow::get(connection, payout.pool_id).await?;
 	Ok(payout_view(&payout, &pool))
 }
 
-/// Tries to settle `payout_id` from finalized chain state.
+async fn has_review(
+	connection: &impl Connection,
+	payout: &RewardPayoutRow,
+) -> Result<bool, DbError> {
+	match (payout.person_accepted_by, payout.person_accepted_at) {
+		(Some(by), Some(at)) if by != payout.account_id => {
+			authorized_review(connection, by, at).await
+		}
+		_ => Ok(false),
+	}
+}
+
+enum ReleaseCaller {
+	Owner(Uuid),
+	Recovery,
+}
+
+/// Retries a participant's payout in the authenticated mutation's transaction.
+pub(crate) async fn release_owned_payout(
+	tx: &Tx,
+	rewards: &Rewards,
+	owner: Uuid,
+	payout_id: Uuid,
+) -> Result<ReleaseReport, RewardsError> {
+	release_locked(tx, rewards, payout_id, ReleaseCaller::Owner(owner)).await
+}
+
+/// Tries to settle `payout_id` from finalized chain state for system recovery.
 ///
 /// The stored index is reused. A missing signer, a review hold, or a chain
 /// mismatch does not mark the payout released.
@@ -586,22 +715,59 @@ pub async fn release_payout(
 	rewards: &Rewards,
 	payout_id: Uuid,
 ) -> Result<ReleaseReport, RewardsError> {
-	let mut payout =
-		RewardPayoutRow::get(connection, leptoskit_db::Id::from_uuid(payout_id)).await?;
-	let mut pool = RewardPoolRow::get(connection, payout.pool_id).await?;
-	if parse_payout(&payout.status) == Some(RewardPayoutStatus::Released) {
+	atomic!(
+		connection,
+		release_locked(rewards, payout_id, ReleaseCaller::Recovery)
+	)
+}
+
+async fn release_locked(
+	connection: &impl Connection,
+	rewards: &Rewards,
+	payout_id: Uuid,
+	caller: ReleaseCaller,
+) -> Result<ReleaseReport, RewardsError> {
+	let mut payout = locked_payout(connection, payout_id).await?;
+	if let ReleaseCaller::Owner(owner) = caller
+		&& payout.account_id != owner
+	{
+		return Err(RewardsError::NotFound);
+	}
+	let pool = RewardPoolRow::get(connection, payout.pool_id).await?;
+	let status = parse_payout(&payout.status);
+	if status == Some(RewardPayoutStatus::Released) {
 		return Ok(ReleaseReport {
 			payout: payout_view(&payout, &pool),
 			outcome: ReleaseOutcome::AlreadyReleased,
 		});
 	}
-	let accepted = payout.person_accepted_at.is_some();
-	if review_blocks_release(
-		pool.amount_per_payout,
-		Some(rewards.review_threshold_atoms),
-		accepted,
-	) {
+	if matches!(
+		status,
+		None | Some(RewardPayoutStatus::Failed | RewardPayoutStatus::Expired)
+	) || !matches!(
+		parse_status(&pool.status),
+		Some(RewardPoolStatus::Funded | RewardPoolStatus::Ended)
+	) || payout.payable_until <= Utc::now()
+		|| pool.refund_after <= Utc::now()
+	{
+		return Err(RewardsError::Conflict("payoutClosed"));
+	}
+	let accepted = has_review(connection, &payout).await?;
+	if (status == Some(RewardPayoutStatus::HeldForReview) && !accepted)
+		|| review_blocks_release(
+			pool.amount_per_payout,
+			Some(rewards.review_threshold_atoms),
+			accepted,
+		) {
 		return hold(connection, &mut payout, &pool, ReleaseCodeHold::Review).await;
+	}
+	// Also repair reservations made before linking updated waiting payouts.
+	if payout.recipient_wallet.is_none() {
+		payout.recipient_wallet = PayoutWalletRow::query()
+			.filter(|row| row.account_id.eq(payout.account_id))
+			.first(connection)
+			.await?
+			.map(|wallet| wallet.wallet_address);
 	}
 	let Some(recipient) = payout.recipient_wallet.clone() else {
 		return hold(connection, &mut payout, &pool, ReleaseCodeHold::Wallet).await;
@@ -682,6 +848,9 @@ pub async fn release_payout(
 		outcome,
 		ReleaseOutcome::AlreadyReleased | ReleaseOutcome::Released { .. }
 	) {
+		// Other indexes may have settled while the chain read was in flight.
+		lock_pool(connection, pool.chain_pool_id).await?;
+		let mut pool = RewardPoolRow::get(connection, payout.pool_id).await?;
 		pool.payouts_released += 1;
 		pool.updated_at = Utc::now();
 		pool.save(connection).await?;
@@ -730,19 +899,47 @@ pub async fn link_payout_wallet(
 	let signature = signature
 		.parse::<Signature>()
 		.map_err(|_| RewardsError::Conflict("invalidRequest"))?;
+	atomic!(connection, link_locked(account_id, address, signature))
+}
+
+async fn link_locked(
+	connection: &impl Connection,
+	account_id: Uuid,
+	address: Address,
+	signature: Signature,
+) -> Result<PayoutWalletView, RewardsError> {
+	lock_wallet(connection, account_id).await?;
 	let challenge = WalletLinkChallengeRow::query()
 		.filter(|row| row.account_id.eq(account_id) & row.wallet_address.eq(address.to_string()))
 		.order_by(|row| row.created_at.desc())
 		.first(connection)
 		.await?
 		.ok_or(RewardsError::NotFound)?;
-	if challenge.expires_at < Utc::now() {
+	if challenge.expires_at <= Utc::now() {
 		return Err(RewardsError::Conflict("invalidRequest"));
 	}
 	verify(&address, challenge.message.as_bytes(), &signature)
 		.map_err(|_| RewardsError::Conflict("invalidRequest"))?;
 	let now = Utc::now();
-	if let Some(mut existing) = PayoutWalletRow::query()
+	// Consume the signed challenge and supersede older challenges for this
+	// address, so deleting the newest one cannot make an old signature valid.
+	if WalletLinkChallengeRow::query()
+		.filter(|row| row.id.eq(challenge.id) & row.expires_at.gt(now))
+		.delete(connection)
+		.await?
+		!= 1
+	{
+		return Err(RewardsError::Conflict("invalidRequest"));
+	}
+	WalletLinkChallengeRow::query()
+		.filter(|row| {
+			row.account_id.eq(account_id)
+				& row.wallet_address.eq(address.to_string())
+				& row.created_at.lte(challenge.created_at)
+		})
+		.delete(connection)
+		.await?;
+	let row = if let Some(mut existing) = PayoutWalletRow::query()
 		.filter(|row| row.account_id.eq(account_id))
 		.first(connection)
 		.await?
@@ -750,16 +947,43 @@ pub async fn link_payout_wallet(
 		existing.wallet_address = address.to_string();
 		existing.linked_at = now;
 		existing.save(connection).await?;
-		return Ok(wallet_view(&existing));
-	}
-	let row = NewPayoutWalletRow {
-		account_id,
-		wallet_address: address.to_string(),
-		label: "Payout wallet".to_owned(),
-		linked_at: now,
-	}
-	.insert(connection)
-	.await?;
+		existing
+	} else {
+		NewPayoutWalletRow {
+			account_id,
+			wallet_address: address.to_string(),
+			label: "Payout wallet".to_owned(),
+			linked_at: now,
+		}
+		.insert(connection)
+		.await?
+	};
+
+	// Bind first, including unreviewed holds. A later link cannot change a
+	// bound recipient. Only wallet waits can leave their current state here.
+	RewardPayoutRow::update()
+		.filter(|p| {
+			p.account_id.eq(account_id)
+				& p.recipient_wallet.is_null()
+				& p.payable_until.gt(now)
+				& (p.status.eq(name(&RewardPayoutStatus::AwaitingWallet))
+					| p.status.eq(name(&RewardPayoutStatus::HeldForReview)))
+		})
+		.set(|p| p.recipient_wallet, Some(row.wallet_address.clone()))
+		.set(|p| p.updated_at, now)
+		.run(connection)
+		.await?;
+	RewardPayoutRow::update()
+		.filter(|p| {
+			p.account_id.eq(account_id)
+				& p.recipient_wallet.is_not_null()
+				& p.payable_until.gt(now)
+				& p.status.eq(name(&RewardPayoutStatus::AwaitingWallet))
+		})
+		.set(|p| p.status, name(&RewardPayoutStatus::Reserved))
+		.set(|p| p.updated_at, now)
+		.run(connection)
+		.await?;
 	Ok(wallet_view(&row))
 }
 

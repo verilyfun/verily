@@ -1,0 +1,247 @@
+//! Exercise the pool path directly, without RPC serialization or live services.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use leptoskit_auth::Auth;
+use leptoskit_auth::Keys;
+use leptoskit_auth::Mailbox;
+use leptoskit_auth::RequestInfo;
+use leptoskit_db::Db;
+
+use super::*;
+use crate::schema::NewVerificationRequestRow;
+use crate::schema::NewVerilyAppRow;
+use crate::schema::RewardPayoutRow;
+use crate::schema::VerilyAppWebhookDeliveryRow;
+
+async fn fixture(db: &Db, limit: i64) -> (Backend, ActionRow, Auth) {
+	let mut rewards = crate::rewards::mount_development().unwrap();
+	rewards.review_threshold_atoms = 0;
+	crate::seed_development(db, &rewards).await.unwrap();
+	let backend = Backend::for_test(
+		Arc::new(rewards),
+		Arc::new(verily_verification::Verification::closed().unwrap()),
+		None,
+		None,
+	);
+	let auth = Auth::builder(db, Keys::single("test", [7; 32]))
+		.mailer(Mailbox::new())
+		.dev_sign_in()
+		.build()
+		.unwrap();
+	let mut action = ActionRow::query()
+		.filter(|r| r.action_key.eq("seed-book-market-hello"))
+		.one(db)
+		.await
+		.unwrap();
+	action.max_verified_completions = Some(limit);
+	action.save(db).await.unwrap();
+	(backend, action, auth)
+}
+
+async fn accepted(db: &Db, auth: &Auth, action: &ActionRow, email: &str) -> Attempt {
+	let participant = auth
+		.dev_sign_in(email, &RequestInfo::default())
+		.await
+		.unwrap();
+	let attempt = NewAttempt {
+		action_id: action.id,
+		participant_id: participant.signed_in().account,
+		period_key: "once".into(),
+		idempotency_key: "settlement".into(),
+		status: "verifying".into(),
+		verification_score: None,
+		rejection_code: None,
+		reward_outcome: None,
+		submitted_at: None,
+		verified_at: None,
+	}
+	.insert(db)
+	.await
+	.unwrap();
+	let proof = NewEvidence {
+		attempt_id: attempt.id,
+		requirement_key: requirements(action).unwrap()[0].id.to_string(),
+		kind: "audio".into(),
+		storage_path: None,
+		storage_version_id: None,
+		mime_type: Some("audio/aac".into()),
+		sha256_digest: Some("ab".repeat(32)),
+		byte_length: None,
+		provenance_level: "basic".into(),
+		capture_manifest: None,
+		capture_signature: None,
+		capture_public_key: None,
+		capture_key_id: None,
+		capture_key_storage: None,
+		captured_at: Utc::now(),
+	}
+	.insert(db)
+	.await
+	.unwrap();
+	record_decision(
+		db,
+		proof.id,
+		EvidenceDecisionStatus::Accepted,
+		"test",
+		"accepted",
+		None,
+		"Accepted",
+	)
+	.await
+	.unwrap();
+	attempt
+}
+
+async fn assert_one_win(db: &Db, winner: &Attempt) {
+	let action = ActionRow::get(db, winner.action_id).await.unwrap();
+	assert_eq!(action.verified_completions, 1);
+	let pool = RewardPoolRow::query()
+		.filter(|p| p.action_id.eq(action.id))
+		.one(db)
+		.await
+		.unwrap();
+	assert_eq!(pool.payouts_reserved, 1);
+	let payouts = RewardPayoutRow::query().all(db).await.unwrap();
+	assert_eq!(payouts.len(), 1);
+	let payout = &payouts[0];
+	assert_eq!(payout.attempt_id, winner.id.uuid());
+	assert_eq!(payout.account_id, winner.participant_id.uuid());
+	assert_eq!(payout.payout_index, 0);
+	assert_eq!(
+		payout.status,
+		name(&verily_shared::RewardPayoutStatus::HeldForReview)
+	);
+	assert!(payout.person_accepted_by.is_none());
+}
+
+#[tokio::test]
+async fn stale_pool_retry_counts_reserves_and_notifies_once() {
+	let db = leptoskit_db::testing::sqlite()
+		.await
+		.system("settlement test");
+	let (backend, action, auth) = fixture(&db, 2).await;
+	let mut first = accepted(&db, &auth, &action, "first@example.com").await;
+	let mut retry = Attempt::get(&db, first.id).await.unwrap();
+	let app = NewVerilyAppRow {
+		owner_id: first.participant_id,
+		name: "Partner".into(),
+		slug: "partner".into(),
+		webhook_url: Some("https://example.invalid/webhook".into()),
+		webhook_secret: "test".into(),
+		active: true,
+	}
+	.insert(&db)
+	.await
+	.unwrap();
+	NewVerificationRequestRow {
+		app_id: app.id,
+		action_id: action.id,
+		participant_id: Some(first.participant_id),
+		attempt_id: Some(first.id),
+		external_subject: None,
+		callback_url: None,
+		status: "in_progress".into(),
+		receipt_jws: None,
+		expires_at: Utc::now() + chrono::Duration::hours(1),
+	}
+	.insert(&db)
+	.await
+	.unwrap();
+	assert_eq!(
+		settle(&db, &backend, &mut first).await.unwrap(),
+		AttemptStatus::Verified
+	);
+	let saved = Attempt::get(&db, first.id).await.unwrap();
+	assert_eq!(
+		settle(&db, &backend, &mut retry).await.unwrap(),
+		AttemptStatus::Verified
+	);
+	assert_eq!(retry.verified_at, saved.verified_at);
+	assert_eq!(retry.reward_outcome.as_deref(), Some("won"));
+	assert_one_win(&db, &first).await;
+	let deliveries = VerilyAppWebhookDeliveryRow::query().all(&db).await.unwrap();
+	assert_eq!(deliveries.len(), 1);
+	assert_eq!(deliveries[0].event_type, "attempt.verified");
+}
+
+#[tokio::test]
+async fn pool_settlement_rolls_back_capacity_and_payout_on_attempt_failure() {
+	let db = leptoskit_db::testing::sqlite()
+		.await
+		.system("settlement test");
+	let (backend, action, auth) = fixture(&db, 1).await;
+	let mut attempt = accepted(&db, &auth, &action, "first@example.com").await;
+	db.run_script(
+		"CREATE TRIGGER fail_settle BEFORE UPDATE ON attempts
+		 BEGIN SELECT RAISE(ABORT, 'settlement unavailable'); END;",
+	)
+	.await
+	.unwrap();
+	assert!(settle(&db, &backend, &mut attempt).await.is_err());
+	assert_eq!(
+		ActionRow::get(&db, action.id)
+			.await
+			.unwrap()
+			.verified_completions,
+		0
+	);
+	assert_eq!(RewardPayoutRow::query().count(&db).await.unwrap(), 0);
+	db.run_script("DROP TRIGGER fail_settle").await.unwrap();
+	assert_eq!(
+		settle(&db, &backend, &mut attempt).await.unwrap(),
+		AttemptStatus::Verified
+	);
+	assert_one_win(&db, &attempt).await;
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_settlement_test with PostGIS"]
+async fn postgres_competing_attempts_share_the_last_slot() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let parsed = url::Url::parse(&url).unwrap();
+	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
+	assert_eq!(parsed.path(), "/verily_settlement_test");
+	assert!(parsed.query().is_none());
+	let db = Db::connect(&url).await.unwrap().system("settlement test");
+	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
+	db.migrate(crate::POSTGRES_MIGRATIONS).await.unwrap();
+	let (backend, action, auth) = fixture(&db, 1).await;
+	let mut winner = accepted(&db, &auth, &action, "first@example.com").await;
+	let mut other = accepted(&db, &auth, &action, "other@example.com").await;
+	let tx = db.begin().await.unwrap();
+	assert_eq!(
+		settle(&tx, &backend, &mut winner).await.unwrap(),
+		AttemptStatus::Verified
+	);
+
+	// Hold the first commit until the second transaction actually waits on it.
+	let commit = async {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			loop {
+				let waiting = tx
+					.fetch(Statement::new(
+						"SELECT 1 FROM pg_locks WHERE NOT granted
+					 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1",
+						vec![],
+					))
+					.await
+					.unwrap();
+				if !waiting.is_empty() {
+					break;
+				}
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("another transaction must wait on the winner");
+		tx.commit().await.unwrap();
+	};
+	let (result, ()) = tokio::join!(Box::pin(settle(&db, &backend, &mut other)), commit);
+	assert_eq!(result.unwrap(), AttemptStatus::CapacityReached);
+	let saved = Attempt::get(&db, other.id).await.unwrap();
+	assert_eq!(saved.status, "capacity_reached");
+	assert!(saved.verified_at.is_none() && saved.reward_outcome.is_none());
+	assert_one_win(&db, &winner).await;
+}

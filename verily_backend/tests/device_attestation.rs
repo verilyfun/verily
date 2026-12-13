@@ -125,6 +125,8 @@ async fn an_android_signature_without_a_trusted_chain_never_raises_provenance() 
 			&ada.identity,
 			SubmitDeviceAttestation {
 				attempt_id,
+				requirement_id: photo,
+				challenge: window.challenge,
 				digest_hex: pinned.clone(),
 				platform: "android".to_owned(),
 				payload_b64: STANDARD.encode(br#"["MIIB"]"#),
@@ -194,6 +196,8 @@ async fn another_participants_digest_is_not_attested_through_this_attempt() {
 			&eve.identity,
 			SubmitDeviceAttestation {
 				attempt_id,
+				requirement_id: photo,
+				challenge: window.challenge,
 				digest_hex: pinned.clone(),
 				platform: "android".to_owned(),
 				payload_b64: STANDARD.encode(br#"["MIIB"]"#),
@@ -209,4 +213,340 @@ async fn another_participants_digest_is_not_attested_through_this_attempt() {
 	let evidence = stored_evidence(&world, &pinned).await;
 	assert_eq!(evidence.provenance_level, "basic");
 	assert!(evidence.capture_signature.is_none());
+}
+
+#[tokio::test]
+async fn identical_digests_cannot_cross_requirements_or_capture_windows() {
+	use verily_app::ops::SubmitAttestation;
+
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let river = seeded(&world, &ada, "Westminster").await;
+	let photo = proof_of(&river, ProofKind::Photo);
+	let location = proof_of(&river, ProofKind::Presence);
+	let attempt = world
+		.call(
+			&ada.identity,
+			BeginAttempt {
+				action_id: river.id,
+			},
+		)
+		.await
+		.unwrap();
+	let open = |key: &str| BeginCapture {
+		attempt_id: attempt.attempt_id.clone(),
+		requirement_id: key.into(),
+	};
+	let check = |key: &str, challenge: &str| SubmitAttestation {
+		attempt_id: attempt.attempt_id.clone(),
+		requirement_id: key.into(),
+		challenge: challenge.into(),
+		digest_hex: digest(3),
+	};
+	let mut windows = Vec::new();
+	for key in [&photo, &location] {
+		let window = world.call(&ada.identity, open(key)).await.unwrap();
+		world
+			.call(
+				&ada.identity,
+				SubmitLiveProof {
+					attempt_id: attempt.attempt_id.clone(),
+					requirement_id: key.clone(),
+					digest_hex: digest(3),
+				},
+			)
+			.await
+			.unwrap();
+		assert!(
+			world
+				.call(&ada.identity, check(key, &window.challenge))
+				.await
+				.unwrap()
+				.bound
+		);
+		windows.push(window);
+	}
+	let unused = world.call(&ada.identity, open(&photo)).await.unwrap();
+	for challenge in [&windows[1].challenge, &unused.challenge] {
+		assert!(
+			!world
+				.call(&ada.identity, check(&photo, challenge))
+				.await
+				.unwrap()
+				.bound
+		);
+	}
+	assert!(
+		!world
+			.call(
+				&world.requiring_signatures(&ada),
+				check(&photo, &windows[0].challenge)
+			)
+			.await
+			.unwrap()
+			.bound
+	);
+	assert_eq!(
+		stored_evidence(&world, &digest(3)).await.provenance_level,
+		"basic"
+	);
+}
+
+#[tokio::test]
+async fn a_configured_verifier_cannot_be_bypassed_in_optional_mode() {
+	use std::sync::Arc;
+	use verily_app::ops::{CompleteAttempt, SubmitAttestation};
+	use verily_verification::app_attest::{AppAttestPolicy, AppAttestVerifier};
+
+	let mut world = world().await;
+	Arc::get_mut(&mut world.backend.0).unwrap().app_attest = Some(Arc::new(
+		AppAttestVerifier::new(AppAttestPolicy::new("TESTTEAM01", "fun.verily.app")),
+	));
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let action = seeded(&world, &ada, "book market").await;
+	let requirement_id = proof_of(&action, ProofKind::Audio);
+	let attempt_id = world
+		.call(
+			&ada.identity,
+			BeginAttempt {
+				action_id: action.id,
+			},
+		)
+		.await
+		.unwrap()
+		.attempt_id;
+	let window = world
+		.call(
+			&ada.identity,
+			BeginCapture {
+				attempt_id: attempt_id.clone(),
+				requirement_id: requirement_id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	let digest_hex = verily_shared::sha256_hex(b"review fixture");
+	assert_invalid(
+		world
+			.call(
+				&ada.identity,
+				SubmitLiveProof {
+					attempt_id: attempt_id.clone(),
+					requirement_id: requirement_id.clone(),
+					digest_hex: digest_hex.clone(),
+				},
+			)
+			.await,
+		"invalidRequest",
+	);
+	world
+		.submit_review_media(&ada, &attempt_id, &requirement_id, "audio/mp4")
+		.await;
+	assert!(
+		!world
+			.call(
+				&ada.identity,
+				SubmitAttestation {
+					attempt_id: attempt_id.clone(),
+					requirement_id,
+					challenge: window.challenge,
+					digest_hex
+				}
+			)
+			.await
+			.unwrap()
+			.bound
+	);
+	assert_conflict(
+		world
+			.call(&ada.identity, CompleteAttempt { attempt_id })
+			.await,
+		"reviewClosed",
+	);
+}
+
+// Synthetic P-256 assertion over the app's canonical manifest for the fixed
+// IDs below, SHA-256("review fixture"), TESTTEAM01.fun.verily.app, counter 1.
+// Only the public point and assertion are retained. No Apple service is used.
+#[tokio::test]
+#[allow(
+	clippy::too_many_lines,
+	reason = "one assertion fixture exercises verification, counter replay and settlement"
+)]
+async fn app_attest_requires_the_consumed_window_and_cannot_be_replayed() {
+	use leptoskit_db::{Connection, Id, Statement, Value};
+	use std::sync::Arc;
+	use verily_api::AttemptStatus;
+	use verily_app::ops::CompleteAttempt;
+	use verily_backend::schema::{ActionRow, CaptureWindowRow, NewAppAttestKeyRow};
+	use verily_verification::app_attest::{AppAttestPolicy, AppAttestVerifier};
+
+	const ATTEMPT: &str = "00000000-0000-4000-8000-000000000001";
+	const PROOF: &str = "00000000-0000-4000-8000-000000000002";
+	const CHALLENGE: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+	const PUBLIC: &str =
+		"BCVJEZ9W/Xto9gESebnMzDgRn82BnRKxqw7ByGhkUzDiKev+lJs4nGPi7r84BqvYdFsCXwpAlB1Aof0LuHA78YQ=";
+	const ASSERTION: &str = "omlzaWduYXR1cmVYSDBGAiEAxfMW46iOLhmeAe3o3DhhDykEhLglMmWe1JNEhWk9tXYCIQDqkGKclEEtd+MexeOTaTeIU4/cznMsTyXtDKOYAjtFsnFhdXRoZW50aWNhdG9yRGF0YVgl7x4VVlT2/cJZzqinCEAvUbpDBABTiYpWYjUG+3sa270AAAAAAQ==";
+
+	let mut world = world().await;
+	let backend = Arc::get_mut(&mut world.backend.0).unwrap();
+	backend.app_attest = Some(Arc::new(AppAttestVerifier::new(AppAttestPolicy::new(
+		"TESTTEAM01",
+		"fun.verily.app",
+	))));
+	backend.verification = Arc::new(
+		verily_verification::Verification::from_env(
+			&[("VERILY_CAPTURE_SIGNATURE_MODE".into(), "required".into())].into(),
+			false,
+		)
+		.unwrap(),
+	);
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let action = seeded(&world, &ada, "book market").await;
+	let sys = world.db.system("install public assertion fixture");
+	let mut row = ActionRow::get(&sys, Id::from_uuid(action.id.parse().unwrap()))
+		.await
+		.unwrap();
+	row.requirements_json = row
+		.requirements_json
+		.replace(&proof_of(&action, ProofKind::Audio), PROOF);
+	row.save(&sys).await.unwrap();
+	let opened = world
+		.call(
+			&ada.identity,
+			BeginAttempt {
+				action_id: action.id,
+			},
+		)
+		.await
+		.unwrap();
+	sys.execute(Statement::new(
+		"UPDATE attempts SET id = $1 WHERE id = $2",
+		vec![
+			Value::Uuid(ATTEMPT.parse().unwrap()),
+			Value::Uuid(opened.attempt_id.parse().unwrap()),
+		],
+	))
+	.await
+	.unwrap();
+	let current = world
+		.call(
+			&ada.identity,
+			BeginCapture {
+				attempt_id: ATTEMPT.into(),
+				requirement_id: PROOF.into(),
+			},
+		)
+		.await
+		.unwrap();
+	world
+		.submit_review_media(&ada, ATTEMPT, PROOF, "audio/mp4")
+		.await;
+	let key_id = verily_shared::sha256_bytes(&STANDARD.decode(PUBLIC).unwrap());
+	NewAppAttestKeyRow {
+		account_id: ada.account(),
+		key_id_hash: verily_shared::sha256_hex(&key_id),
+		public_key_b64: PUBLIC.into(),
+		sign_count: 0,
+		receipt_b64: None,
+		receipt_expires_at: None,
+		risk_metric: None,
+		revoked_at: None,
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+	let digest = verily_shared::sha256_hex(b"review fixture");
+	let sign = |challenge: &str| SubmitDeviceAttestation {
+		attempt_id: ATTEMPT.into(),
+		requirement_id: PROOF.into(),
+		challenge: challenge.into(),
+		digest_hex: digest.clone(),
+		platform: "ios".into(),
+		payload_b64: ASSERTION.into(),
+		manifest_b64: None,
+		signature_b64: None,
+		key_id_b64: Some(STANDARD.encode(key_id)),
+		integrity_token: None,
+	};
+	let complete = || CompleteAttempt {
+		attempt_id: ATTEMPT.into(),
+	};
+	assert!(
+		!world
+			.call(&ada.identity, sign(&current.challenge))
+			.await
+			.unwrap()
+			.bound
+	);
+	assert_conflict(world.call(&ada.identity, complete()).await, "reviewClosed");
+
+	let mut window = CaptureWindowRow::query().one(&sys).await.unwrap();
+	window.challenge = CHALLENGE.into();
+	let other = world.person("other@example.com").await;
+	window.participant_id = other.account();
+	window.save(&sys).await.unwrap();
+	assert!(
+		!world
+			.call(&ada.identity, sign(CHALLENGE))
+			.await
+			.unwrap()
+			.bound
+	);
+	window.participant_id = ada.account();
+	window.save(&sys).await.unwrap();
+
+	// Force a zero-row update after the real signature passes verification.
+	sys.run_script(
+		"CREATE TRIGGER skip_counter BEFORE UPDATE OF sign_count ON app_attest_keys
+		 BEGIN SELECT RAISE(IGNORE); END;",
+	)
+	.await
+	.unwrap();
+	assert!(
+		!world
+			.call(&ada.identity, sign(CHALLENGE))
+			.await
+			.unwrap()
+			.bound
+	);
+	assert_eq!(
+		stored_evidence(&world, &digest).await.provenance_level,
+		"basic"
+	);
+	sys.run_script("DROP TRIGGER skip_counter").await.unwrap();
+
+	assert!(
+		world
+			.call(&ada.identity, sign(CHALLENGE))
+			.await
+			.unwrap()
+			.bound
+	);
+	let evidence = stored_evidence(&world, &digest).await;
+	assert_eq!(evidence.provenance_level, "secure_enclave_attested");
+	assert_eq!(
+		evidence.capture_manifest,
+		Some(STANDARD.encode(app_manifest(ATTEMPT, PROOF, CHALLENGE, &digest)))
+	);
+	assert!(
+		!world
+			.call(&ada.identity, sign(CHALLENGE))
+			.await
+			.unwrap()
+			.bound
+	);
+
+	window.challenge = current.challenge;
+	window.save(&sys).await.unwrap();
+	assert_conflict(world.call(&ada.identity, complete()).await, "reviewClosed");
+	window.challenge = CHALLENGE.into();
+	window.save(&sys).await.unwrap();
+	assert_eq!(
+		world.call(&ada.identity, complete()).await.unwrap().status,
+		AttemptStatus::PendingReview
+	);
 }

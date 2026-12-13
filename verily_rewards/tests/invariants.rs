@@ -179,6 +179,15 @@ async fn linking_a_wallet_checks_the_signature_and_does_not_fund_anything() {
 }
 
 fn plant(rewards: &Rewards, pool: &verily_shared::RewardPoolView, creator: Address) {
+	plant_with_releases(rewards, pool, creator, 0);
+}
+
+fn plant_with_releases(
+	rewards: &Rewards,
+	pool: &verily_shared::RewardPoolView,
+	creator: Address,
+	bits: u8,
+) {
 	let Gateway::Planted(planted) = &rewards.gateway else {
 		panic!("the test gateway is planted");
 	};
@@ -198,6 +207,8 @@ fn plant(rewards: &Rewards, pool: &verily_shared::RewardPoolView, creator: Addre
 	.unwrap()
 	.address();
 	let delay = u32::try_from((pool.refund_after - pool.expires_at).num_seconds()).unwrap();
+	let mut released = [0; 256];
+	released[0] = bits;
 	let decoded = DecodedEscrow {
 		creator,
 		arbiter,
@@ -206,12 +217,12 @@ fn plant(rewards: &Rewards, pool: &verily_shared::RewardPoolView, creator: Addre
 		pool_id,
 		amount_per_payout: u64::try_from(pool.amount_per_payout).unwrap(),
 		max_payouts: u16::try_from(pool.max_payouts).unwrap(),
-		released_count: 0,
+		released_count: u16::try_from(bits.count_ones()).unwrap(),
 		expires_at: pool.expires_at.timestamp(),
 		refund_delay: delay,
 		refund_after: pool.refund_after.timestamp(),
 		bump,
-		released: [0; 256],
+		released,
 	};
 	let mut vault_data = vec![0u8; 165];
 	vault_data[0..32].copy_from_slice(mint.as_bytes());
@@ -236,6 +247,81 @@ fn plant(rewards: &Rewards, pool: &verily_shared::RewardPoolView, creator: Addre
 			executable: false,
 		},
 	);
+}
+
+#[tokio::test]
+async fn retries_reconcile_only_the_reserved_bit_and_count_it_once() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let mut rewards = rewards();
+	rewards.review_threshold_atoms = 1_000;
+	let creator = Uuid::new_v4();
+	let wallet = Address::from_bytes([3; 32]);
+	let action = create_action(&db, &rewards, creator, "Ada", &request("retry"))
+		.await
+		.unwrap();
+	prepare_funding(&db, &rewards, creator, action.id, &wallet.to_string())
+		.await
+		.unwrap();
+	let pool = reward_pool(&db, creator, action.id).await.unwrap();
+	plant(&rewards, &pool, wallet);
+	confirm_funding(&db, &rewards, creator, action.id, "funding")
+		.await
+		.unwrap();
+	let account = Uuid::new_v4();
+	reserve_payout(&db, &rewards, pool.pool_id, Uuid::new_v4(), account)
+		.await
+		.unwrap();
+	let attempt = Uuid::new_v4();
+	let second = reserve_payout(&db, &rewards, pool.pool_id, attempt, account)
+		.await
+		.unwrap();
+	assert_eq!(second.payout_index, 1);
+	let key = Keypair::from_seed(&[7; 32]);
+	let address = key.address().to_string();
+	let challenge = create_wallet_challenge(&db, account, &address)
+		.await
+		.unwrap();
+	let signature = key.sign(challenge.message.as_bytes()).to_string();
+	link_payout_wallet(&db, account, &address, &signature)
+		.await
+		.unwrap();
+
+	let id = second.view.id;
+	plant_with_releases(&rewards, &pool, wallet, 0b01);
+	let retry = release_payout(&db, &rewards, id).await.unwrap();
+	assert_eq!(retry.payout.status, RewardPayoutStatus::Releasing);
+	assert_eq!(
+		retry.outcome,
+		ReleaseOutcome::Failed {
+			code: ReleaseCode::SignerUnavailable,
+			retryable: true
+		}
+	);
+	assert_eq!(
+		reward_pool(&db, creator, action.id)
+			.await
+			.unwrap()
+			.payouts_released,
+		0
+	);
+	plant_with_releases(&rewards, &pool, wallet, 0b11);
+	let (left, right) = tokio::join!(
+		release_payout(&db, &rewards, id),
+		release_payout(&db, &rewards, id)
+	);
+	for result in [left, right] {
+		let report = result.unwrap();
+		assert_eq!(report.outcome, ReleaseOutcome::AlreadyReleased);
+		assert_eq!(report.payout.status, RewardPayoutStatus::Released);
+		assert_eq!(report.payout.recipient_wallet.as_ref(), Some(&address));
+	}
+	let stored = reward_pool(&db, creator, action.id).await.unwrap();
+	assert_eq!((stored.payouts_reserved, stored.payouts_released), (2, 1));
+	let again = reserve_payout(&db, &rewards, pool.pool_id, attempt, account)
+		.await
+		.unwrap();
+	assert_eq!(again.payout_index, 1);
+	assert_eq!(again.view.id, id);
 }
 
 #[tokio::test]

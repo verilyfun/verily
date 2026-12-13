@@ -1,7 +1,6 @@
 import AVFoundation
 import CoreLocation
 import CoreMotion
-import CryptoKit
 import Foundation
 import LeptosKitBridge
 
@@ -13,17 +12,19 @@ import LeptosKitBridge
 @MainActor
 public final class VerilyCapturePlugin: NSObject, NativePlugin {
     public let name = "verily-capture"
-    public let methods: [UInt32] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    public let methods: [UInt32] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
 
     private struct StoredCapture {
-        let url: URL
+        let file: CaptureFile
         let sha256Hex: String
         let mimeType: String
     }
 
     private var captures: [String: StoredCapture] = [:]
+    private var camera: CameraOperation?
+    private var viewer: EvidenceViewer?
     private var audioRecorder: AVAudioRecorder?
-    private var activeAudioURL: URL?
+    private var audioFile: CaptureFile?
     private var closed = false
 
     public override init() {
@@ -32,10 +33,13 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
 
     public func invoke(method: UInt32, payload: NativeBuffer) async throws -> Data {
         guard !closed else { throw PluginError.cancelled }
+        if method == 10 || method == 11 { return try await viewEvidence(method, payload) }
         let data = payload.withUnsafeBytes { Data($0) }
         switch method {
+        case 0, 1, 2, 5, 12:
+            return try await handleCamera(method, data)
         case 3:
-            return try handleStartAudio(data)
+            return try await handleStartAudio(data)
         case 4:
             return try await handleStopAudio(data)
         case 6:
@@ -51,10 +55,42 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         }
     }
 
-    private func handleStartAudio(_ data: Data) throws -> Data {
+    private func handleCamera(_ method: UInt32, _ data: Data) async throws -> Data {
+        if method == 12 { return try await CameraOperation.pollPose(data, from: camera) }
+        let request = try CameraRequest(method: method, data: data)
+        let operation: CameraOperation
+        if request == .stop {
+            guard let camera else { throw PluginError.invalidArgument }
+            operation = camera
+        } else {
+            guard camera == nil, audioRecorder == nil, viewer == nil else { throw PluginError.busy }
+            operation = CameraOperation(driver: LiveCamera()) { [weak self] in self?.camera = nil }
+            camera = operation
+        }
+        let result = try await operation.invoke(request)
+        guard !closed, !Task.isCancelled else {
+            operation.fail(.cancelled)
+            throw PluginError.cancelled
+        }
+        switch result {
+        case .started: return Data()
+        case .code(let value):
+            var out = Data()
+            appendBytes(&out, Data(value.utf8))
+            return out
+        case let .media(file, mime, milliseconds):
+            return try await registerCapture(file: file, mimeType: mime, durationMs: milliseconds)
+        }
+    }
+
+    private func handleStartAudio(_ data: Data) async throws -> Data {
         var offset = 0
-        _ = try readU32(data, &offset)
-        guard offset == data.count else { throw PluginError.invalidArgument }
+        let seconds = try readU32(data, &offset)
+        guard offset == data.count, (1...300).contains(seconds) else { throw PluginError.invalidArgument }
+        guard camera == nil, audioRecorder == nil, viewer == nil else { throw PluginError.busy }
+        guard await AVCaptureDevice.requestAccess(for: .audio) else { throw PluginError.permissionDenied }
+        guard !closed, !Task.isCancelled else { throw PluginError.cancelled }
+        guard camera == nil, audioRecorder == nil, viewer == nil else { throw PluginError.busy }
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .default)
         try session.setActive(true)
@@ -65,24 +101,26 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
             AVNumberOfChannelsKey: 1,
             AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
         ]
-        let recorder = try AVAudioRecorder(url: url, settings: settings)
-        guard recorder.record() else { throw PluginError.native }
+        let file = CaptureFile(url: url)
+        let recorder = try AVAudioRecorder(url: file.url, settings: settings)
+        guard recorder.record(forDuration: Double(seconds)) else { throw PluginError.native }
         audioRecorder = recorder
-        activeAudioURL = url
+        audioFile = file
         return Data()
     }
 
     private func handleStopAudio(_ data: Data) async throws -> Data {
-        guard data.isEmpty, let recorder = audioRecorder, let url = activeAudioURL else {
+        guard data.isEmpty, let recorder = audioRecorder, let file = audioFile else {
             throw PluginError.invalidArgument
         }
         recorder.stop()
         audioRecorder = nil
-        activeAudioURL = nil
-        let asset = AVURLAsset(url: url)
-        let duration = try await asset.load(.duration)
-        let durationMs = UInt32(max(0, Int(CMTimeGetSeconds(duration) * 1000)))
-        return try registerCapture(url: url, mimeType: "audio/mp4", durationMs: durationMs)
+        audioFile = nil
+        let asset = AVURLAsset(url: file.url)
+        let duration = try await asset.load(.duration).seconds
+        guard duration.isFinite, (0.001...300).contains(duration) else { throw PluginError.native }
+        let durationMs = UInt32(duration * 1000)
+        return try await registerCapture(file: file, mimeType: "audio/mp4", durationMs: durationMs)
     }
 
     private func handleMotionTrace(_ data: Data) async throws -> Data {
@@ -92,17 +130,22 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         let motion = CMMotionManager()
         guard motion.isDeviceMotionAvailable else { throw PluginError.unavailable }
         motion.deviceMotionUpdateInterval = 0.02
+        // Spread the 1,000 real samples over the recording. At 50 Hz,
+        // taking only the first 1,000 ends the trace at 19.98 seconds.
+        let sampleLimit = 1_000
+        let durationUs = Int64(durationMs) * 1_000
+        let bucketUs = durationUs / Int64(sampleLimit)
         var rows: [[Int64]] = []
         var startTime: TimeInterval?
-        let queue = OperationQueue()
-        motion.startDeviceMotionUpdates(to: queue) { motionData, _ in
+        motion.startDeviceMotionUpdates(to: .main) { motionData, _ in
             guard let motionData else { return }
             let startedAt = startTime ?? {
                 startTime = motionData.timestamp
                 return motionData.timestamp
             }()
             let elapsedUs = max(0, Int64((motionData.timestamp - startedAt) * 1_000_000))
-            if rows.count < 1000 && (rows.isEmpty || elapsedUs > rows.last![0]) {
+            guard elapsedUs < durationUs else { return }
+            if rows.count < sampleLimit && (rows.isEmpty || elapsedUs / bucketUs > rows.last![0] / bucketUs) {
                 let rotation = motionData.rotationRate
                 let acceleration = motionData.userAcceleration
                 let gravity = motionData.gravity
@@ -117,8 +160,8 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
                 ])
             }
         }
+        defer { motion.stopDeviceMotionUpdates() }
         try await Task.sleep(nanoseconds: UInt64(durationMs) * 1_000_000)
-        motion.stopDeviceMotionUpdates()
         let jsonObj: [String: Any] = ["version": 1, "samples": rows]
         let jsonData = try JSONSerialization.data(withJSONObject: jsonObj)
         var out = Data()
@@ -149,17 +192,18 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         guard offset == data.count,
               let stored = captures[fileId],
               stored.sha256Hex == expectedSha,
+              stored.mimeType == mimeType,
               let url = URL(string: uploadUrlStr)
         else {
             throw PluginError.invalidArgument
         }
-        let fileBytes = try Data(contentsOf: stored.url)
-        let actualSha = SHA256.hash(data: fileBytes).map { String(format: "%02x", $0) }.joined()
-        guard actualSha == expectedSha else { throw PluginError.native }
+        let digest = try await stored.file.digest()
+        guard !closed, captures[fileId] != nil else { throw PluginError.cancelled }
+        guard digest.sha == expectedSha else { throw PluginError.native }
         var req = URLRequest(url: url)
         req.httpMethod = "PUT"
         req.setValue(mimeType, forHTTPHeaderField: "Content-Type")
-        let (_, resp) = try await URLSession.shared.upload(for: req, fromFile: stored.url)
+        let (_, resp) = try await URLSession.shared.upload(for: req, fromFile: stored.file.url)
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw PluginError.native
         }
@@ -173,35 +217,36 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         var offset = 0
         let fileId = try readString(data, &offset)
         guard offset == data.count else { throw PluginError.invalidArgument }
-        if let removed = captures.removeValue(forKey: fileId) {
-            try? FileManager.default.removeItem(at: removed.url)
-        }
+        captures.removeValue(forKey: fileId)
         return Data()
     }
 
     public func close() {
         closed = true
+        viewer?.cancel()
+        camera?.fail(.cancelled)
         audioRecorder?.stop()
-        for entry in captures.values {
-            try? FileManager.default.removeItem(at: entry.url)
-        }
+        audioRecorder = nil
+        audioFile = nil
         captures.removeAll()
     }
 
-    private func registerCapture(url: URL, mimeType: String, durationMs: UInt32) throws -> Data {
-        let bytes = try Data(contentsOf: url)
-        let sha = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    private func registerCapture(file: CaptureFile, mimeType: String, durationMs: UInt32) async throws -> Data {
+        let digest = try await file.digest()
+        guard !closed, !Task.isCancelled else { throw PluginError.cancelled }
         let fileId = UUID().uuidString
-        captures[fileId] = StoredCapture(url: url, sha256Hex: sha, mimeType: mimeType)
+        captures[fileId] = StoredCapture(file: file, sha256Hex: digest.sha, mimeType: mimeType)
         var out = Data()
         appendBytes(&out, Data(fileId.utf8))
-        appendBytes(&out, Data(sha.utf8))
-        appendI64(&out, Int64(bytes.count))
+        appendBytes(&out, Data(digest.sha.utf8))
+        appendI64(&out, digest.count)
         appendBytes(&out, Data(mimeType.utf8))
         appendU32(&out, durationMs)
         return out
     }
+}
 
+extension VerilyCapturePlugin {
     private func appendU32(_ out: inout Data, _ value: UInt32) {
         var littleEndian = value.littleEndian
         withUnsafeBytes(of: &littleEndian) { out.append(contentsOf: $0) }
@@ -225,7 +270,7 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
     private func readU32(_ data: Data, _ offset: inout Int) throws -> UInt32 {
         guard offset + 4 <= data.count else { throw PluginError.invalidArgument }
         let value = data.subdata(in: offset..<(offset + 4)).withUnsafeBytes {
-            $0.load(as: UInt32.self).littleEndian
+            $0.loadUnaligned(as: UInt32.self).littleEndian
         }
         offset += 4
         return value
@@ -240,5 +285,21 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
             throw PluginError.invalidArgument
         }
         return str
+    }
+}
+
+extension VerilyCapturePlugin {
+    private func viewEvidence(_ method: UInt32, _ payload: NativeBuffer) async throws -> Data {
+        guard payload.count <= EvidenceRequest.maxPayloadBytes else { throw PluginError.invalidArgument }
+        guard viewer == nil, camera == nil, audioRecorder == nil else { throw PluginError.busy }
+        let request = try EvidenceRequest(method: method, data: payload.withUnsafeBytes { Data($0) }) { id in
+            captures[id].map { ($0.file, $0.mimeType) }
+        }
+        let viewer = EvidenceViewer(request: request)
+        self.viewer = viewer
+        defer { self.viewer = nil }
+        let result = try await viewer.show()
+        guard !closed, !Task.isCancelled else { throw PluginError.cancelled }
+        return result
     }
 }

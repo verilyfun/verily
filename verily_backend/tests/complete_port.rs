@@ -53,7 +53,6 @@ use verily_app::ops::ResolveAppeal;
 use verily_app::ops::ReviewModerationCase;
 use verily_app::ops::SaveAction;
 use verily_app::ops::SubmitAppeal;
-use verily_app::ops::SubmitLiveProof;
 use verily_app::ops::SubmitLocationProof;
 use verily_app::ops::SubmitMediaProof;
 use verily_app::ops::SubmitQrProof;
@@ -242,6 +241,21 @@ async fn venue_qr_challenge_redeems_once_and_verifies_attempt() {
 		)
 		.await
 		.unwrap();
+	// A valid code alone cannot consume the venue challenge. Retrying with
+	// a fresh window below must still succeed with that very same code.
+	assert_invalid(
+		world
+			.call(
+				&player.identity,
+				SubmitQrProof {
+					attempt_id: opened.attempt_id.clone(),
+					requirement_id: opened.requirement_id.clone(),
+					code: qr.code.clone(),
+				},
+			)
+			.await,
+		"captureWindowClosed",
+	);
 	world
 		.call(
 			&player.identity,
@@ -277,6 +291,16 @@ async fn venue_qr_challenge_redeems_once_and_verifies_attempt() {
 		)
 		.await
 		.unwrap();
+	world
+		.call(
+			&other.identity,
+			BeginCapture {
+				attempt_id: other_opened.attempt_id.clone(),
+				requirement_id: other_opened.requirement_id.clone(),
+			},
+		)
+		.await
+		.unwrap();
 	assert_conflict(
 		world
 			.call(
@@ -291,6 +315,17 @@ async fn venue_qr_challenge_redeems_once_and_verifies_attempt() {
 		"venueCodeUsed",
 	);
 
+	assert_conflict(
+		world
+			.call(
+				&world.requiring_signatures(&player),
+				CompleteAttempt {
+					attempt_id: opened.attempt_id.clone(),
+				},
+			)
+			.await,
+		"reviewClosed",
+	);
 	let outcome = world
 		.call(
 			&player.identity,
@@ -361,16 +396,13 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 		.await
 		.unwrap();
 	world
-		.call(
-			&participant.identity,
-			SubmitLiveProof {
-				attempt_id: opened.attempt_id.clone(),
-				requirement_id: opened.requirement_id.clone(),
-				digest_hex: digest(0x42),
-			},
+		.submit_review_media(
+			&participant,
+			&opened.attempt_id,
+			&opened.requirement_id,
+			"image/jpeg",
 		)
-		.await
-		.unwrap();
+		.await;
 	let pending = world
 		.call(
 			&participant.identity,
@@ -649,8 +681,9 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	.await
 	.unwrap();
 
-	let bytes = b"verily-live-jpeg-payload";
-	let sha_hex = hex_lower(&Sha256::digest(bytes));
+	// Exercise a recording-sized body above Axum's default 2 MiB extractor limit.
+	let bytes = vec![0x42; (2 << 20) + 1];
+	let sha_hex = hex_lower(&Sha256::digest(&bytes));
 	let plan = leptoskit_rpc::server::call_as(
 		&db,
 		identity.clone(),
@@ -665,20 +698,104 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	.await
 	.unwrap();
 
-	let put_path = format!("/_verily/local-evidence/{}", plan.object_key);
-	let put_resp = router
+	let upload = url::Url::parse(&plan.upload_url).unwrap();
+	let put_path = &upload[url::Position::BeforePath..];
+	assert_eq!(
+		upload.path(),
+		format!("/_verily/local-evidence/{}", plan.object_key)
+	);
+	let expired = host
+		.backend
+		.0
+		.evidence_store
+		.presign_put(
+			&plan.object_key,
+			"image/jpeg",
+			chrono::Utc::now() - chrono::Duration::minutes(1),
+			1,
+		)
+		.unwrap();
+	for (target, mime, expected) in [
+		(
+			upload.path().to_owned(),
+			"image/jpeg",
+			StatusCode::BAD_REQUEST,
+		),
+		(put_path.to_owned(), "image/png", StatusCode::FORBIDDEN),
+		(
+			put_path.replace(&plan.object_key, "evidence/other.jpg"),
+			"image/jpeg",
+			StatusCode::FORBIDDEN,
+		),
+		(expired.upload_url, "image/jpeg", StatusCode::FORBIDDEN),
+		(
+			format!("{put_path}&versionId=other"),
+			"image/jpeg",
+			StatusCode::FORBIDDEN,
+		),
+		(
+			format!("{put_path}&expires=1"),
+			"image/jpeg",
+			StatusCode::BAD_REQUEST,
+		),
+		(put_path.to_owned(), "image/jpeg", StatusCode::BAD_REQUEST),
+	] {
+		let response = router
+			.clone()
+			.oneshot(
+				Request::put(target)
+					.header(header::CONTENT_TYPE, mime)
+					.body(Body::from("short"))
+					.unwrap(),
+			)
+			.await
+			.unwrap();
+		assert_eq!(response.status(), expected);
+		assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+	}
+	let oversized = router
 		.clone()
 		.oneshot(
-			Request::put(&put_path)
+			Request::put(put_path)
 				.header(header::CONTENT_TYPE, "image/jpeg")
-				.body(Body::from(bytes.as_slice()))
+				.body(Body::from(vec![0; bytes.len() + 1]))
 				.unwrap(),
 		)
 		.await
 		.unwrap();
+	assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+	let mut put = Request::put(put_path);
+	for (key, value) in &plan.headers {
+		put = put.header(key, value);
+	}
+	let put_resp = router
+		.clone()
+		.oneshot(put.body(Body::from(bytes)).unwrap())
+		.await
+		.unwrap();
 	assert_eq!(put_resp.status(), StatusCode::OK);
+	assert_eq!(put_resp.headers()[header::CACHE_CONTROL], "no-store");
+	assert_eq!(
+		put_resp.headers()[header::X_CONTENT_TYPE_OPTIONS],
+		"nosniff"
+	);
+	let version_header = put_resp.headers()["x-amz-version-id"]
+		.to_str()
+		.unwrap()
+		.to_owned();
 	let put_json = read_json(put_resp).await;
 	let version_id = put_json["versionId"].as_str().unwrap().to_owned();
+	assert_eq!(version_header, version_id);
+	let get_with_put = router
+		.clone()
+		.oneshot(
+			Request::get(format!("{put_path}&versionId={version_id}"))
+				.body(Body::empty())
+				.unwrap(),
+		)
+		.await
+		.unwrap();
+	assert_eq!(get_with_put.status(), StatusCode::FORBIDDEN);
 
 	let confirmed = leptoskit_rpc::server::call_as(
 		&db,
@@ -693,6 +810,17 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	.await
 	.unwrap();
 	assert_eq!(confirmed.sha256_hex, sha_hex);
+	let replay = router
+		.clone()
+		.oneshot(
+			Request::put(put_path)
+				.header(header::CONTENT_TYPE, "image/jpeg")
+				.body(Body::empty())
+				.unwrap(),
+		)
+		.await
+		.unwrap();
+	assert_eq!(replay.status(), StatusCode::FORBIDDEN);
 
 	let submitted = leptoskit_rpc::server::call_as(
 		&db,
@@ -724,6 +852,146 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 		.unwrap()
 		.unwrap();
 	assert_eq!(settled_attempt.status, "pending_review");
+
+	// Only a reviewer can obtain the read link. It still names the confirmed
+	// version after a second version appears at the same object key.
+	let reviewer = host
+		.auth
+		.dev_sign_in(
+			"reviewer@example.com",
+			&leptoskit_auth::RequestInfo::default(),
+		)
+		.await
+		.unwrap()
+		.signed_in();
+	let reviewer_identity = leptoskit_rpc::Identity::new(
+		leptoskit_auth::context(Some(reviewer.clone()))
+			.with(host.rewards.clone())
+			.with(host.backend.clone()),
+	)
+	.with_caller(reviewer.session.to_string());
+	let ungranted = leptoskit_rpc::server::call_as(
+		&db,
+		reviewer_identity.clone(),
+		None,
+		verily_app::ops::ListReviewQueue {},
+	)
+	.await
+	.unwrap();
+	assert_eq!(ungranted.len(), 0);
+	verily_backend::serve::grant_reviewer(&sys, reviewer.account)
+		.await
+		.unwrap();
+	let queue = leptoskit_rpc::server::call_as(
+		&db,
+		reviewer_identity,
+		None,
+		verily_app::ops::ListReviewQueue {},
+	)
+	.await
+	.unwrap();
+	assert_eq!(queue.len(), 1);
+	let link = url::Url::parse(queue[0].media_review_url.as_deref().unwrap()).unwrap();
+	let target = &link[url::Position::BeforePath..];
+	assert_eq!(link.path(), upload.path());
+	let store = &host.backend.0.evidence_store;
+	let verily_verification::storage::EvidenceStore::Local(local) = store.as_ref() else {
+		panic!("expected local evidence storage");
+	};
+	let (other_version, _) = local
+		.put_bytes(&plan.object_key, "image/jpeg", b"newer")
+		.unwrap();
+	let expired = store
+		.presign_get_version(
+			&plan.object_key,
+			&confirmed.version_id,
+			chrono::Utc::now() - chrono::Duration::minutes(1),
+			1,
+		)
+		.unwrap();
+	let expires = link
+		.query_pairs()
+		.find(|(name, _)| name == "expires")
+		.unwrap()
+		.1
+		.parse::<i64>()
+		.unwrap();
+	let expiry = chrono::DateTime::from_timestamp_millis(expires).unwrap();
+	let uri = target.parse::<leptoskit_axum::axum::http::Uri>().unwrap();
+	let grant = leptoskit_axum::axum::extract::Query::try_from_uri(&uri).unwrap();
+	assert_eq!(
+		local.authorized_version(
+			&plan.object_key,
+			&grant.0,
+			expiry - chrono::Duration::milliseconds(1)
+		),
+		Some(confirmed.version_id.as_str())
+	);
+	assert_eq!(
+		local.authorized_version(&plan.object_key, &grant.0, expiry),
+		None
+	);
+	for (request, expected) in [
+		(
+			Request::get(format!(
+				"{}?versionId={}",
+				link.path(),
+				confirmed.version_id
+			)),
+			StatusCode::BAD_REQUEST,
+		),
+		(
+			Request::get(target.replace(&confirmed.version_id, &other_version)),
+			StatusCode::FORBIDDEN,
+		),
+		(
+			Request::get(target.replace(&plan.object_key, "evidence/other.jpg")),
+			StatusCode::FORBIDDEN,
+		),
+		(
+			Request::get(target.replace(&expires.to_string(), &(expires + 1000).to_string())),
+			StatusCode::FORBIDDEN,
+		),
+		(Request::get(format!("{target}x")), StatusCode::FORBIDDEN),
+		(
+			Request::get(format!("{target}&versionId={other_version}")),
+			StatusCode::BAD_REQUEST,
+		),
+		(Request::get(expired.url), StatusCode::FORBIDDEN),
+		(Request::head(target), StatusCode::METHOD_NOT_ALLOWED),
+		(
+			Request::put(target).header(header::CONTENT_TYPE, "image/jpeg"),
+			StatusCode::FORBIDDEN,
+		),
+	] {
+		let response = router
+			.clone()
+			.oneshot(request.body(Body::empty()).unwrap())
+			.await
+			.unwrap();
+		assert_eq!(response.status(), expected);
+		assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+	}
+	let read = router
+		.oneshot(Request::get(target).body(Body::empty()).unwrap())
+		.await
+		.unwrap();
+	assert_eq!(read.status(), StatusCode::OK);
+	assert_eq!(read.headers()[header::CACHE_CONTROL], "no-store");
+	assert_eq!(read.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+	assert_eq!(read.headers()[header::CONTENT_TYPE], "image/jpeg");
+	let original = leptoskit_axum::axum::body::to_bytes(read.into_body(), 3 << 20)
+		.await
+		.unwrap();
+	assert_eq!(hex_lower(&Sha256::digest(original)), sha_hex);
+	store
+		.delete_version(&plan.object_key, &other_version)
+		.await
+		.unwrap();
+	store
+		.delete_version(&plan.object_key, &confirmed.version_id)
+		.await
+		.unwrap();
 
 	let summary = verily_backend::jobs::run_cleanup_sweeps(&db).await.unwrap();
 	assert_eq!(summary.expired_verification_requests, 0);
@@ -1275,6 +1543,25 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	.await
 	.unwrap();
 	assert!(receipt.stored);
+	// Both fixes used to round to the same digest despite different inputs.
+	assert_conflict(
+		leptoskit_rpc::server::call_as(
+			&db,
+			alice_id.clone(),
+			None,
+			SubmitLocationProof {
+				attempt_id: alice_london.attempt_id.clone(),
+				requirement_id: alice_london.requirement_id.clone(),
+				latitude: 51.507_500_1,
+				longitude: -0.1279,
+				accuracy_meters: 12.0,
+				captured_at_ms: now_ms,
+				is_mock: false,
+			},
+		)
+		.await,
+		"proofAlreadySubmitted",
+	);
 	let london_outcome = leptoskit_rpc::server::call_as(
 		&db,
 		alice_id.clone(),

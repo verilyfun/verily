@@ -30,6 +30,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
+    private var links = PhoneLinks()
 
     func scene(
         _ scene: UIScene,
@@ -37,6 +38,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         options: UIScene.ConnectionOptions
     ) {
         guard let scene = scene as? UIWindowScene else { return }
+
+        links = PhoneLinks(options)
 
         let window = UIWindow(windowScene: scene)
         installController(in: window)
@@ -48,6 +51,17 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             AppShortcutsPlugin.noteLaunchIfPresent(id: shortcut.type)
         }
         #endif
+    }
+
+    func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
+        for context in contexts { links.offer(context.url) }
+    }
+
+    func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
+        if userActivity.activityType == NSUserActivityTypeBrowsingWeb,
+           let url = userActivity.webpageURL, url.scheme == "https" {
+            links.offer(url)
+        }
     }
 
     func windowScene(
@@ -83,14 +97,119 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             throw CocoaError(.fileNoSuchFile)
         }
 
+        // The first guest inherits any cold activation. Replacement guests
+        // need a fresh stream because teardown cancels the previous receiver.
+        var initial: PhoneLinks? = links
         return try LeptosKitApplicationController(
             embedded: Data(contentsOf: embedded), configuration: Data(contentsOf: configuration),
-            register: GeneratedPlugins.register
+            register: { [weak self] bridge, dispatcher, context in
+                try GeneratedPlugins.register(bridge, dispatcher, context)
+                let inbox = initial ?? PhoneLinks()
+                try dispatcher.register(inbox, on: bridge)
+                self?.links = inbox
+                initial = nil
+            }
         )
     }
 
     func sceneDidDisconnect(_ scene: UIScene) {
+        links.close()
         (window?.rootViewController as? LeptosKitApplicationController)?.close()
         window = nil
     }
+}
+
+/// First drain reports launch, even when empty. Later calls suspend until UIKit delivers a URL.
+@MainActor
+private final class PhoneLinks: NativePlugin {
+    let name = "deep-link"
+    let methods: [UInt32] = [0, 2, 3]
+    private let urls = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(64))
+    private var launch: Data?
+    private var first = true
+
+    init(_ options: UIScene.ConnectionOptions? = nil) {
+        guard let options else { return }
+        let universal = options.userActivities.first {
+            $0.activityType == NSUserActivityTypeBrowsingWeb && $0.webpageURL?.scheme == "https"
+        }?.webpageURL
+        launch = (options.urlContexts.first?.url ?? universal).flatMap(Self.bytes)
+    }
+
+    private static func bytes(_ url: URL) -> Data? {
+        let text = url.absoluteString
+        guard text.hasPrefix("verily://") || text.hasPrefix("https://verily.fun/"),
+              text.utf8.count <= 8192 else { return nil }
+        return Data(text.utf8)
+    }
+
+    func offer(_ url: URL) {
+        if let bytes = Self.bytes(url) { urls.continuation.yield(bytes) }
+    }
+
+    func invoke(method: UInt32, payload: NativeBuffer) async throws -> Data {
+        if method == 2 || method == 3 {
+            guard (1...1400).contains(payload.count),
+                  let url = partnerCallback(method, try payload.utf8()) else { throw PluginError.invalidArgument }
+            guard !Task.isCancelled, UIApplication.shared.applicationState == .active else {
+                throw PluginError.cancelled
+            }
+            guard await UIApplication.shared.open(url) else { throw PluginError.unavailable }
+            return Data()
+        }
+        guard method == 0, payload.count == 0 else { throw PluginError.invalidArgument }
+        let url: Data
+        if first {
+            first = false
+            guard let launch else { return Data(count: 12) }
+            url = launch
+            self.launch = nil
+        } else {
+            var receiver = urls.stream.makeAsyncIterator()
+            guard let next = await receiver.next() else { throw PluginError.cancelled }
+            url = next
+        }
+        // LeptosKit EVENTS: loss counter, count, length-prefixed Activation::Url.
+        let size = UInt32(url.count)
+        let header: [UInt32] = [0, 0, 1, 8 + size, 1, size]
+        var reply = header.map(\.littleEndian).withUnsafeBytes { Data($0) }
+        reply.append(url)
+        return reply
+    }
+
+    func close() {
+        urls.continuation.finish()
+    }
+}
+
+// Keep the guest's exact spelling. Only an account decision (2) can use
+// a private app scheme. A verification result (3) always goes over HTTPS.
+private func partnerCallback(_ method: UInt32, _ value: String) -> URL? {
+    guard value.utf8.allSatisfy({ (33...126).contains($0) }),
+          value.range(of: #"%(?:0.|1.|7[fF]|5[cC])"#, options: .regularExpression) == nil,
+          let parts = URLComponents(string: value), let url = parts.url, url.absoluteString == value,
+          let scheme = parts.scheme, let query = parts.percentEncodedQuery,
+          parts.user == nil, parts.password == nil, parts.fragment == nil,
+          !parts.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+    if scheme == "https" {
+        guard let host = parts.percentEncodedHost?.lowercased(), host != "verily.fun",
+              parts.port == nil || parts.port == 443,
+              host.range(of: #"^(?:[a-z0-9-]+\.)+[a-z]+$"#, options: .regularExpression) != nil,
+              let suffix = host.split(separator: ".").last,
+              !["local", "internal", "localhost"].contains(suffix) else { return nil }
+    } else {
+        guard method == 2, parts.port == nil, value.hasPrefix(scheme + ":/"),
+              scheme.range(of: #"^[a-z][a-z0-9-]*(?:\.[a-z0-9-]+){2,}$"#, options: .regularExpression) != nil,
+              !["com.apple.", "com.android.", "com.google.android.", "fun.verily."].contains(where: scheme.hasPrefix)
+        else { return nil }
+    }
+    let pattern: String
+    switch method {
+    case 2:
+        pattern = #"(?:^|&)(?:code=vlc_[A-Za-z0-9_-]{32}|error=access_denied)(?:&state=[A-Za-z0-9*_.%+-]{1,768})?$"#
+    case 3:
+        pattern = #"(?:^|&)status=(?:verified|rejected|pending|cancelled|declined)$"#
+    default: return nil
+    }
+    return query.range(of: pattern, options: .regularExpression) == nil ? nil : url
 }

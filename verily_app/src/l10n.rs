@@ -1521,11 +1521,11 @@ pub trait Messages: Send + Sync {
 	fn capture_motion_target_rotation(&self, count: i64, axis: &str) -> String;
 	/// Motion capture (phone sensors): target shake.
 	///
-	/// `{count, plural, =1{1 controlled back-and-forth shake} other{{count} controlled back-and-forth shakes}}`
+	/// `{count, plural, =1{Shake the phone side to side once} other{Shake the phone side to side {count} times}}`
 	fn capture_motion_target_shake(&self, count: i64) -> String;
 	/// Motion capture (phone sensors): target stillness.
 	///
-	/// `Hold the phone steady for {seconds} seconds`
+	/// `{seconds, plural, =1{Hold the phone steady for 1 second} other{Hold the phone steady for {seconds} seconds}}`
 	fn capture_motion_target_stillness(&self, seconds: i64) -> String;
 	/// Motion capture (phone sensors): target toss.
 	///
@@ -1611,6 +1611,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Play`
 	fn capture_review_play(&self) -> &'static str;
+	/// Opens the photo or recording on this phone before sending it.
+	///
+	/// `Preview proof`
+	fn capture_review_preview(&self) -> &'static str;
 	/// Shown when the capture cannot be played back on this device.
 	///
 	/// `This preview can't play here. You can still send it.`
@@ -4319,10 +4323,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Accept this proof?`
 	fn review_accept_title(&self) -> &'static str;
-	/// Reveals the decision controls only after the reviewer confirms they have already reviewed proof the app cannot display or play.
-	///
-	/// `I've reviewed this proof`
-	fn review_already_seen(&self) -> &'static str;
 	/// Who posted the action and which proof this is.
 	///
 	/// `{creator} · {requirement}`
@@ -4383,21 +4383,21 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading proof to review…`
 	fn review_loading(&self) -> &'static str;
-	/// Explains that a private proof link expires soon. The exact duration varies.
+	/// Explains that evidence links are short-lived.
 	///
-	/// `Private link. It expires soon.`
+	/// `Private link. It expires five minutes after loading.`
 	fn review_media_expires(&self) -> &'static str;
 	/// Shown while evidence media loads.
 	///
 	/// `Loading proof…`
 	fn review_media_loading(&self) -> &'static str;
-	/// Button that refreshes the review queue without opening the proof.
+	/// Fetches fresh private links.
 	///
-	/// `Refresh queue`
+	/// `Reload proof`
 	fn review_media_reload(&self) -> &'static str;
-	/// Warns reviewers that the app cannot display photos or play video or audio. They should decide only after reviewing the proof elsewhere.
+	/// Shown when evidence media can't load.
 	///
-	/// `This app can't show the proof. Only decide if you've reviewed it.`
+	/// `This proof can't play here. Reload to get a fresh link.`
 	fn review_media_unavailable(&self) -> &'static str;
 	/// Explains the review queue to accounts without access.
 	///
@@ -6402,13 +6402,17 @@ impl Messages for En {
 	}
 	fn capture_motion_target_shake(&self, count: i64) -> String {
 		if count == 1 {
-			"1 controlled back-and-forth shake".to_owned()
+			"Shake the phone side to side once".to_owned()
 		} else {
-			format!("{count} controlled back-and-forth shakes")
+			format!("Shake the phone side to side {count} times")
 		}
 	}
 	fn capture_motion_target_stillness(&self, seconds: i64) -> String {
-		format!("Hold the phone steady for {seconds} seconds")
+		if seconds == 1 {
+			"Hold the phone steady for 1 second".to_owned()
+		} else {
+			format!("Hold the phone steady for {seconds} seconds")
+		}
 	}
 	fn capture_motion_target_toss(&self) -> &'static str {
 		"One low, controlled toss and two-handed catch"
@@ -6485,6 +6489,9 @@ impl Messages for En {
 	}
 	fn capture_review_play(&self) -> &'static str {
 		"Play"
+	}
+	fn capture_review_preview(&self) -> &'static str {
+		"Preview proof"
 	}
 	fn capture_review_preview_unavailable(&self) -> &'static str {
 		"This preview can't play here. You can still send it."
@@ -8606,9 +8613,6 @@ impl Messages for En {
 	fn review_accept_title(&self) -> &'static str {
 		"Accept this proof?"
 	}
-	fn review_already_seen(&self) -> &'static str {
-		"I've reviewed this proof"
-	}
 	fn review_context(&self, creator: &str, requirement: &str) -> String {
 		format!("{creator} · {requirement}")
 	}
@@ -8660,16 +8664,16 @@ impl Messages for En {
 		"Loading proof to review…"
 	}
 	fn review_media_expires(&self) -> &'static str {
-		"Private link. It expires soon."
+		"Private link. It expires five minutes after loading."
 	}
 	fn review_media_loading(&self) -> &'static str {
 		"Loading proof…"
 	}
 	fn review_media_reload(&self) -> &'static str {
-		"Refresh queue"
+		"Reload proof"
 	}
 	fn review_media_unavailable(&self) -> &'static str {
-		"This app can't show the proof. Only decide if you've reviewed it."
+		"This proof can't play here. Reload to get a fresh link."
 	}
 	fn review_not_reviewer_body(&self) -> &'static str {
 		"People with review access decide proof that needs a person. Your own proof is in Me."

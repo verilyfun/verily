@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -256,19 +258,106 @@ impl EvidenceStore {
 	}
 }
 
+/// Signed query parameters for a local upload or version-pinned read.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LocalEvidenceQuery {
+	version_id: Option<String>,
+	expires: i64,
+	signature: String,
+}
+
 /// Development & test immutable versioned filesystem evidence store.
-#[derive(Debug, Clone)]
+/// Clones share a signing key. Restarting the host invalidates outstanding URLs.
+#[derive(Clone)]
 pub struct LocalEvidenceStorage {
 	root: PathBuf,
 	public_origin: String,
+	signing_key: [u8; 32],
+}
+
+impl std::fmt::Debug for LocalEvidenceStorage {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("LocalEvidenceStorage")
+			.field("root", &self.root)
+			.field("public_origin", &self.public_origin)
+			.finish_non_exhaustive()
+	}
 }
 
 impl LocalEvidenceStorage {
 	#[must_use]
 	pub fn new(root: PathBuf, public_origin: String) -> Self {
+		let mut signing_key = [0; 32];
+		getrandom::getrandom(&mut signing_key)
+			.expect("local evidence signing requires OS randomness");
 		Self {
 			root,
 			public_origin,
+			signing_key,
+		}
+	}
+
+	fn request_mac(&self, method: &str, key: &str, binding: &str, expires: i64) -> HmacSha256 {
+		let mut mac = HmacSha256::new_from_slice(&self.signing_key).expect("valid HMAC key");
+		// Object keys and version IDs reject control characters. PUT binds the
+		// reserved Content-Type in place of the immutable GET version.
+		mac.update(format!("{method}\n{key}\n{binding}\n{expires}").as_bytes());
+		mac
+	}
+
+	fn verify(
+		&self,
+		method: &str,
+		key: &str,
+		binding: &str,
+		query: &LocalEvidenceQuery,
+		now: DateTime<Utc>,
+	) -> bool {
+		if query.expires <= now.timestamp_millis() || validate_object_key(key).is_err() {
+			return false;
+		}
+		let Ok(signature) = URL_SAFE_NO_PAD.decode(&query.signature) else {
+			return false;
+		};
+		self.request_mac(method, key, binding, query.expires)
+			.verify_slice(&signature)
+			.is_ok()
+	}
+
+	/// Check the upload grant before accepting any body bytes.
+	#[must_use]
+	pub fn authorizes_put(
+		&self,
+		key: &str,
+		mime: &str,
+		query: &LocalEvidenceQuery,
+		now: DateTime<Utc>,
+	) -> bool {
+		query.version_id.is_none() && self.verify("PUT", key, mime, query, now)
+	}
+
+	/// Return only the immutable version covered by a live read grant.
+	#[must_use]
+	pub fn authorized_version<'a>(
+		&self,
+		key: &str,
+		query: &'a LocalEvidenceQuery,
+		now: DateTime<Utc>,
+	) -> Option<&'a str> {
+		let version = query.version_id.as_deref()?;
+		validate_version_id(version).ok()?;
+		self.verify("GET", key, version, query, now)
+			.then_some(version)
+	}
+
+	fn inspection(bytes: &[u8], content_type: String) -> Inspection {
+		let digest = sha256_hex(bytes);
+		Inspection {
+			version_id: format!("v1-{}", &digest[..24]),
+			byte_length: bytes.len() as u64,
+			sha256_digest: digest,
+			content_type,
 		}
 	}
 
@@ -280,9 +369,8 @@ impl LocalEvidenceStorage {
 		bytes: &[u8],
 	) -> Result<(String, Inspection), StorageError> {
 		validate_object_key(object_key)?;
-		let digest = sha256_hex(bytes);
-		let version_id = format!("v1-{}", &digest[..24]);
-		let path = self.version_path(object_key, &version_id)?;
+		let inspection = Self::inspection(bytes, mime_type.to_owned());
+		let path = self.version_path(object_key, &inspection.version_id)?;
 		if let Some(parent) = path.parent() {
 			fs::create_dir_all(parent)?;
 		}
@@ -291,15 +379,7 @@ impl LocalEvidenceStorage {
 			fs::write(&path, bytes)?;
 			fs::write(self.meta_path(&path), mime_type.as_bytes())?;
 		}
-		Ok((
-			version_id.clone(),
-			Inspection {
-				version_id,
-				byte_length: bytes.len() as u64,
-				sha256_digest: digest,
-				content_type: mime_type.to_owned(),
-			},
-		))
+		Ok((inspection.version_id.clone(), inspection))
 	}
 
 	pub fn read_bytes(
@@ -307,14 +387,25 @@ impl LocalEvidenceStorage {
 		object_key: &str,
 		version_id: &str,
 	) -> Result<(Vec<u8>, String), StorageError> {
+		let (bytes, inspection) = self.read_original(object_key, version_id)?;
+		Ok((bytes, inspection.content_type))
+	}
+
+	fn read_original(
+		&self,
+		object_key: &str,
+		version_id: &str,
+	) -> Result<(Vec<u8>, Inspection), StorageError> {
 		let path = self.version_path(object_key, version_id)?;
 		if !path.is_file() {
 			return Err(StorageError::NotFound);
 		}
 		let bytes = fs::read(&path)?;
-		let mime = fs::read_to_string(self.meta_path(&path))
-			.unwrap_or_else(|_| "application/octet-stream".to_owned());
-		Ok((bytes, mime))
+		let inspection = Self::inspection(&bytes, fs::read_to_string(self.meta_path(&path))?);
+		if inspection.version_id != version_id {
+			return Err(StorageError::InvalidKey);
+		}
+		Ok((bytes, inspection))
 	}
 
 	pub fn version_file_path(
@@ -332,14 +423,18 @@ impl LocalEvidenceStorage {
 		now: DateTime<Utc>,
 		ttl_seconds: u32,
 	) -> Result<PresignedUpload, StorageError> {
-		let expires_at = now + chrono::Duration::seconds(i64::from(ttl_seconds));
+		let expires_at = now + chrono::Duration::seconds(i64::from(ttl_seconds.min(300)));
+		let expires = expires_at.timestamp_millis();
+		let mac = self.request_mac("PUT", object_key, mime_type, expires);
+		let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
 		let mut headers = BTreeMap::new();
 		headers.insert("content-type".to_owned(), mime_type.to_owned());
 		Ok(PresignedUpload {
 			object_key: object_key.to_owned(),
 			upload_url: format!(
-				"{}/_verily/local-evidence/{}",
-				self.public_origin, object_key
+				"{}/_verily/local-evidence/{}?expires={expires}&signature={signature}",
+				self.public_origin,
+				uri_encode_path(object_key)
 			),
 			headers,
 			expires_at,
@@ -353,11 +448,16 @@ impl LocalEvidenceStorage {
 		now: DateTime<Utc>,
 		ttl_seconds: u32,
 	) -> Result<PresignedRead, StorageError> {
-		let expires_at = now + chrono::Duration::seconds(i64::from(ttl_seconds));
+		let expires_at = now + chrono::Duration::seconds(i64::from(ttl_seconds.min(600)));
+		let expires = expires_at.timestamp_millis();
+		let mac = self.request_mac("GET", object_key, version_id, expires);
+		let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
 		Ok(PresignedRead {
 			url: format!(
-				"{}/_verily/local-evidence/{}?versionId={}",
-				self.public_origin, object_key, version_id
+				"{}/_verily/local-evidence/{}?versionId={}&expires={expires}&signature={signature}",
+				self.public_origin,
+				uri_encode_path(object_key),
+				uri_encode_component(version_id)
 			),
 			expires_at,
 		})
@@ -368,13 +468,8 @@ impl LocalEvidenceStorage {
 		object_key: &str,
 		version_id: &str,
 	) -> Result<Inspection, StorageError> {
-		let (bytes, mime) = self.read_bytes(object_key, version_id)?;
-		Ok(Inspection {
-			version_id: version_id.to_owned(),
-			byte_length: bytes.len() as u64,
-			sha256_digest: sha256_hex(&bytes),
-			content_type: mime,
-		})
+		let (_, inspection) = self.read_original(object_key, version_id)?;
+		Ok(inspection)
 	}
 
 	fn delete_version(&self, object_key: &str, version_id: &str) -> Result<(), StorageError> {
@@ -723,6 +818,28 @@ fn uri_encode_path(input: &str) -> String {
 mod tests {
 	use super::*;
 
+	#[test]
+	fn local_grants_expire_and_only_clones_share_the_key() {
+		let new_store = || LocalEvidenceStorage::new("unused".into(), "http://localhost".into());
+		let store = new_store();
+		assert!(!format!("{store:?}").contains(&format!("{:?}", store.signing_key)));
+		let now = Utc::now();
+		let key = "evidence/clip.mp4";
+		let put = store.presign_put(key, "video/mp4", now, 900).unwrap();
+		assert_eq!(put.expires_at, now + chrono::Duration::minutes(5));
+		let (_, signature) = put.upload_url.split_once("&signature=").unwrap();
+		let grant = LocalEvidenceQuery {
+			version_id: None,
+			expires: put.expires_at.timestamp_millis(),
+			signature: signature.to_owned(),
+		};
+		assert!(store.clone().authorizes_put(key, "video/mp4", &grant, now));
+		assert!(!new_store().authorizes_put(key, "video/mp4", &grant, now));
+		assert!(!store.authorizes_put(key, "video/mp4", &grant, put.expires_at));
+		let read = store.presign_get_version(key, "version", now, 900).unwrap();
+		assert_eq!(read.expires_at, now + chrono::Duration::minutes(10));
+	}
+
 	#[tokio::test]
 	async fn local_storage_pins_immutable_versions_and_deletes_cleanly() {
 		let dir = std::env::temp_dir().join(format!("verily_store_test_{}", std::process::id()));
@@ -750,6 +867,18 @@ mod tests {
 			.presign_get_version("evidence/att-1/req-1.jpg", &vid, Utc::now(), 120)
 			.unwrap();
 		assert!(read.url.contains(&format!("versionId={vid}")));
+
+		let EvidenceStore::Local(local) = &store else {
+			unreachable!();
+		};
+		let file = local
+			.version_file_path("evidence/att-1/req-1.jpg", &vid)
+			.unwrap();
+		fs::write(file, b"replaced").unwrap();
+		assert!(matches!(
+			local.read_bytes("evidence/att-1/req-1.jpg", &vid),
+			Err(StorageError::InvalidKey)
+		));
 
 		store
 			.delete_version("evidence/att-1/req-1.jpg", &vid)

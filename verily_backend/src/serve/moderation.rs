@@ -8,9 +8,13 @@ use chrono::Utc;
 use hmac::Hmac;
 use hmac::Mac;
 use leptoskit_auth::Account as AuthAccount;
+use leptoskit_db::Column;
 use leptoskit_db::Connection;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Table;
+use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use sha2::Sha256;
 use verily_api::AppealItem;
@@ -18,17 +22,32 @@ use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
 use verily_api::ModerationCaseRow as ModerationCaseDto;
 use verily_rewards::schema::ActionRow;
+use verily_rewards::schema::RewardPoolRow;
+use verily_shared::EvidenceDecisionStatus;
 
+use super::Backend;
+use super::attempts::decision_history;
+use super::attempts::is_media;
+use super::attempts::proof_matches;
+use super::attempts::settle_with_appeal;
 use super::attempts::status_name;
+use super::backend;
 use super::db;
 use super::me;
 use super::parse_id;
+use super::record_decision;
 use super::require_active;
+use super::requirements;
+use super::review::accept_held_payout;
+use super::review::check_original;
 use super::review::is_reviewer;
 use crate::schema::AbuseRiskRow;
+use crate::schema::AccountClosureRow;
 use crate::schema::Appeal;
 use crate::schema::AppealResolutionRow;
 use crate::schema::Attempt;
+use crate::schema::Evidence;
+use crate::schema::EvidenceDecision;
 use crate::schema::InferenceReservationRow;
 use crate::schema::ModerationCaseRow;
 use crate::schema::NewAbuseRiskRow;
@@ -36,6 +55,7 @@ use crate::schema::NewAppealResolutionRow;
 use crate::schema::NewInferenceReservationRow;
 use crate::schema::NewModerationAuditRow;
 use crate::schema::NewModerationCaseRow;
+use crate::schema::Reviewer;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -47,7 +67,11 @@ pub async fn is_action_safety_held(
 	connection: &impl Read,
 	action_id: &str,
 ) -> Result<bool, rpc::Error> {
-	Ok(!held_targets(connection, "action", [action_id.to_owned()])
+	is_safety_held(connection, "action", action_id).await
+}
+
+async fn is_safety_held(connection: &impl Read, kind: &str, id: &str) -> Result<bool, rpc::Error> {
+	Ok(!held_targets(connection, kind, [id.to_owned()])
 		.await
 		.map_err(db)?
 		.is_empty())
@@ -166,6 +190,7 @@ pub async fn reserve_inference_call(
 /// Participant's own appeals.
 pub async fn list_my_appeals(cx: &rpc::QueryCx) -> rpc::Result<Vec<AppealItem>> {
 	let participant = me(cx.context())?;
+	require_active(cx.db(), participant).await?;
 	let appeals = Appeal::query()
 		.filter(|row| row.participant_id.eq(participant))
 		.order_by(|row| row.created_at.desc())
@@ -176,99 +201,342 @@ pub async fn list_my_appeals(cx: &rpc::QueryCx) -> rpc::Result<Vec<AppealItem>> 
 	build_appeal_items(cx.db(), appeals).await
 }
 
-/// Reviewer queue of open appeals (excluding the reviewer's own attempts).
-pub async fn list_review_appeals(cx: &rpc::QueryCx) -> rpc::Result<Vec<AppealItem>> {
-	let reviewer = me(cx.context())?;
-	if !is_reviewer(cx.db(), reviewer).await? {
-		return Ok(Vec::new());
-	}
-	let appeals = Appeal::query()
-		.filter(|row| row.status.eq("open") & row.participant_id.ne(reviewer))
-		.order_by(|row| row.created_at.asc())
-		.limit(100)
-		.all(cx.db())
-		.await
-		.map_err(db)?;
-	build_appeal_items(cx.db(), appeals).await
+/// Creator access is confined to this join. The normal attempt, evidence and
+/// appeal policies intentionally give creators no general access to those rows.
+/// Both the queue and the mutation scope the result *before* applying a limit.
+async fn reviewable_appeals(
+	connection: &impl Read,
+	actor: Id<AuthAccount>,
+	id: Option<Id<Appeal>>,
+) -> rpc::Result<Vec<(Appeal, Attempt, String)>> {
+	require_active(connection, actor).await?;
+	let mut args = vec![Value::Uuid(actor.uuid())];
+	let filter = if let Some(id) = id {
+		args.push(Value::Uuid(id.uuid()));
+		"p.id = $2"
+	} else {
+		"p.status = 'open' AND t.status = 'rejected'"
+	};
+	let rows = Statement::new(
+		format!(
+			"SELECT p.{}, t.{}, a.title
+			 FROM appeals p
+			 JOIN attempts t ON t.id = p.attempt_id AND t.participant_id = p.participant_id
+			 JOIN actions a ON a.id = t.action_id
+			 WHERE p.participant_id <> $1
+			 AND (a.creator_id = $1 OR EXISTS (SELECT 1 FROM reviewers WHERE account_id = $1))
+			 AND NOT EXISTS (SELECT 1 FROM account_closures WHERE account_id = p.participant_id)
+			 AND {filter} ORDER BY p.created_at, p.id LIMIT 100",
+			Appeal::COLUMNS.join(", p."),
+			Attempt::COLUMNS.join(", t."),
+		),
+		args,
+	)
+	.reads::<Appeal>()
+	.reads::<Attempt>()
+	.reads::<ActionRow>()
+	.reads::<Reviewer>()
+	.reads::<AccountClosureRow>()
+	.fetch(connection)
+	.await
+	.map_err(db)?;
+	rows.into_iter()
+		.map(|mut row| {
+			let Some(Value::Text(title)) = row.pop() else {
+				return Err(rpc::Error::retry("backendUnavailable"));
+			};
+			let attempt = Attempt::from_values(row.split_off(Appeal::COLUMNS.len()))
+				.map_err(|error| db(error.into()))?;
+			let appeal = Appeal::from_values(row).map_err(|error| db(error.into()))?;
+			Ok((appeal, attempt, title))
+		})
+		.collect()
 }
 
-/// Resolves an open appeal (`overturn = true` marks the attempt verified).
+/// Open appeals on the caller's actions, or all others' for a Verily reviewer.
+pub async fn list_review_appeals(cx: &rpc::QueryCx) -> rpc::Result<Vec<AppealItem>> {
+	let actor = me(cx.context())?;
+	Ok(reviewable_appeals(cx.db(), actor, None)
+		.await?
+		.into_iter()
+		.map(|(appeal, _, title)| appeal_item(appeal, title, None))
+		.collect())
+}
+
+/// Resolves one open appeal. A successful challenge changes one decision,
+/// then the same completion rules apply as for an ordinary human review.
 pub async fn resolve_appeal(
 	cx: &rpc::MutationCx,
 	appeal_id: String,
 	overturn: bool,
 	note: String,
 ) -> rpc::Result<AppealItem> {
-	let reviewer = me(cx.context())?;
-	require_active(cx.tx(), reviewer).await?;
-	if !is_reviewer(cx.tx(), reviewer).await? {
-		return Err(rpc::Error::forbidden("notReviewer"));
-	}
-	let note = note.trim();
-	if note.is_empty() || note.chars().count() > 500 {
-		return Err(rpc::Error::invalid("reviewNote"));
-	}
+	let actor = me(cx.context())?;
+	let tx = cx.tx();
 	let id = Id::<Appeal>::from_uuid(parse_id(&appeal_id)?);
-	let mut appeal = Appeal::query()
-		.filter(|row| row.id.eq(id))
-		.first(cx.tx())
-		.await
-		.map_err(db)?
+	let (mut appeal, mut attempt, title) = reviewable_appeals(tx, actor, Some(id))
+		.await?
+		.pop()
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	if appeal.participant_id == reviewer {
-		return Err(rpc::Error::forbidden("selfReview"));
-	}
 	if appeal.status != "open" {
 		return Err(rpc::Error::conflict("alreadyResolved"));
 	}
+	if attempt.status != status_name(AttemptStatus::Rejected) || attempt.verified_at.is_some() {
+		return Err(rpc::Error::conflict("notRejected"));
+	}
+	let note = verily_verification::review::review_note(&note)
+		.map_err(|_| rpc::Error::invalid("reviewNote"))?;
+	if !verily_api::valid_appeal_reason(note) {
+		return Err(rpc::Error::invalid("reviewNote"));
+	}
 	let decision = if overturn { "overturned" } else { "upheld" };
-	appeal.status = decision.to_owned();
-	appeal.save(cx.tx()).await.map_err(db)?;
-
+	// Claim this authorized row inside the serializable RPC transaction. Any
+	// later refusal rolls back the claim, decisions, reservation and outbox.
+	let claimed = tx
+		.execute(Statement::new(
+			"UPDATE appeals SET status = $1 WHERE id = $2 AND attempt_id = $3
+		 AND participant_id = $4 AND status = 'open'",
+			vec![
+				Value::Text(decision.to_owned()),
+				Value::Uuid(id.uuid()),
+				Value::Uuid(attempt.id.uuid()),
+				Value::Uuid(attempt.participant_id.uuid()),
+			],
+		))
+		.await
+		.map_err(db)?;
+	if claimed != 1 {
+		return Err(rpc::Error::conflict("alreadyResolved"));
+	}
+	decision.clone_into(&mut appeal.status);
+	let backend = backend(cx.context())?;
+	let reviewer = overturn && is_reviewer(tx, actor).await?;
+	if overturn {
+		check_overturn(tx, backend, &attempt, reviewer).await?;
+	}
+	let proofs = AppealProofs::load(tx, &attempt).await?;
+	let rejection = proofs.rejection(tx, &attempt, backend, overturn).await?;
+	if overturn {
+		record_decision(
+			tx,
+			rejection,
+			EvidenceDecisionStatus::Accepted,
+			"appeal-review",
+			"appeal_accepted",
+			Some(actor),
+			note,
+		)
+		.await?;
+		attempt.rejection_code = None;
+		let status = settle_with_appeal(tx, backend, &mut attempt, Some(&proofs)).await?;
+		if status == AttemptStatus::Rejected {
+			return Err(rpc::Error::conflict("reviewClosed"));
+		}
+		if reviewer && status == AttemptStatus::Verified {
+			accept_held_payout(tx, actor, &attempt).await?;
+		}
+	}
 	NewAppealResolutionRow {
 		appeal_id: appeal.id,
-		resolved_by: reviewer,
+		resolved_by: actor,
 		decision: decision.to_owned(),
 		note: note.to_owned(),
 	}
-	.insert(cx.tx())
+	.insert(tx)
 	.await
 	.map_err(db)?;
+	Ok(appeal_item(appeal, title, Some(note.to_owned())))
+}
 
-	if overturn
-		&& let Some(mut attempt) = Attempt::query()
-			.filter(|row| row.id.eq(appeal.attempt_id))
-			.first(cx.tx())
+/// Only constructed for the attempt claimed by `resolve_appeal`. The creator
+/// needs proof identities and provenance, never media paths or signatures.
+pub(super) struct AppealProofs {
+	attempt_id: Id<Attempt>,
+	proofs: Vec<(Id<Evidence>, String, String, String)>,
+}
+
+impl AppealProofs {
+	async fn load(connection: &impl Read, attempt: &Attempt) -> rpc::Result<Self> {
+		let rows = connection
+			.fetch(Statement::new(
+				"SELECT id, requirement_key, provenance_level, kind FROM evidence WHERE attempt_id = $1",
+				vec![Value::Uuid(attempt.id.uuid())],
+			))
 			.await
-			.map_err(db)?
-	{
-		status_name(AttemptStatus::Verified).clone_into(&mut attempt.status);
-		attempt.verified_at = Some(Utc::now());
-		attempt.rejection_code = None;
-		attempt.save(cx.tx()).await.map_err(db)?;
-		if let Ok(backend) = super::backend(cx.context())
-			&& let Some(action) = ActionRow::query()
-				.filter(|row| row.id.eq(attempt.action_id))
-				.first(cx.tx())
-				.await
-				.map_err(db)?
-		{
-			super::notify_attempt_outcome(
-				cx.tx(),
-				backend,
-				&action,
-				&attempt,
-				AttemptStatus::Verified,
-			)
-			.await?;
+			.map_err(db)?;
+		let mut proofs = Vec::with_capacity(rows.len());
+		for row in rows {
+			let [id, Value::Text(key), Value::Text(level), Value::Text(kind)] = row.as_slice()
+			else {
+				return Err(rpc::Error::retry("backendUnavailable"));
+			};
+			let id = Id::<Evidence>::from_value(id.clone()).map_err(|error| db(error.into()))?;
+			proofs.push((id, key.clone(), level.clone(), kind.clone()));
 		}
+		Ok(Self {
+			attempt_id: attempt.id,
+			proofs,
+		})
 	}
 
-	let items = build_appeal_items(cx.tx(), vec![appeal]).await?;
-	items
-		.into_iter()
-		.next()
-		.ok_or_else(|| rpc::Error::not_found("notFound"))
+	pub(super) fn evidence_id(&self, attempt: Id<Attempt>, key: &str) -> Option<Id<Evidence>> {
+		self.proofs
+			.iter()
+			.find(|(_, k, ..)| self.attempt_id == attempt && k == key)
+			.map(|(id, ..)| *id)
+	}
+
+	// The port stores one appeal per attempt, without a proof id. Never
+	// turn an ambiguous appeal into approval of several rejected proofs.
+	async fn rejection(
+		&self,
+		connection: &impl Read,
+		attempt: &Attempt,
+		backend: &Backend,
+		overturn: bool,
+	) -> rpc::Result<Id<Evidence>> {
+		let action = ActionRow::get(connection, attempt.action_id)
+			.await
+			.map_err(db)?;
+		let mut rejected = None;
+		for requirement in requirements(&action)?.iter().filter(|r| r.is_required) {
+			let key = requirement.id.to_string();
+			let Some((id, _, level, kind)) = self.proofs.iter().find(|(_, k, ..)| k == &key) else {
+				return Err(rpc::Error::conflict("missingProof"));
+			};
+			if overturn && !proof_matches(backend, requirement.kind, kind, level) {
+				return Err(rpc::Error::conflict("reviewClosed"));
+			}
+			let history = decision_history(*id).all(connection).await.map_err(db)?;
+			let decision = history
+				.first()
+				.ok_or_else(|| rpc::Error::conflict("missingProof"))?;
+			// A later content judgment cannot erase an integrity refusal.
+			if overturn
+				&& history
+					.iter()
+					.any(|d| d.status == "rejected" && !eligible_rejection(d, attempt))
+			{
+				return Err(rpc::Error::conflict("reviewClosed"));
+			}
+			if decision.status == "rejected" {
+				if overturn && rejected.is_some() {
+					return Err(rpc::Error::conflict("ambiguousProof"));
+				}
+				if overturn && is_media(requirement.kind) {
+					check_original(connection, backend, attempt, *id, &key, kind).await?;
+				}
+				rejected = Some(*id);
+			}
+		}
+		rejected.ok_or_else(|| rpc::Error::conflict("notRejected"))
+	}
+
+	/// Persist only settlement fields on this rejected attempt. A creator
+	/// cannot use the general attempt update policy.
+	pub(super) async fn save_outcome(
+		&self,
+		connection: &impl Connection,
+		attempt: &Attempt,
+	) -> rpc::Result<()> {
+		if self.attempt_id != attempt.id {
+			return Err(rpc::Error::conflict("reviewClosed"));
+		}
+		let saved = connection
+			.execute(Statement::new(
+				"UPDATE attempts SET status = $1, submitted_at = $2, verified_at = $3,
+			 reward_outcome = $4, rejection_code = NULL, updated_at = $5
+			 WHERE id = $6 AND status = 'rejected' AND participant_id = $7",
+				vec![
+					Value::Text(attempt.status.clone()),
+					attempt.submitted_at.map_or(Value::Null, Value::Timestamp),
+					attempt.verified_at.map_or(Value::Null, Value::Timestamp),
+					attempt
+						.reward_outcome
+						.clone()
+						.map_or(Value::Null, Value::Text),
+					Value::Timestamp(Utc::now()),
+					Value::Uuid(self.attempt_id.uuid()),
+					Value::Uuid(attempt.participant_id.uuid()),
+				],
+			))
+			.await
+			.map_err(db)?;
+		if saved != 1 {
+			return Err(rpc::Error::conflict("reviewClosed"));
+		}
+		Ok(())
+	}
+}
+
+fn eligible_rejection(rejection: &EvidenceDecision, attempt: &Attempt) -> bool {
+	// Allow known content judgments only. Integrity, safety, invalid inputs,
+	// external confirmations and unknown verifier failures cannot be waived.
+	match (
+		rejection.verifier_type.as_str(),
+		rejection.reason_code.as_str(),
+	) {
+		("human-review", "manual_review_rejected") => rejection
+			.reviewed_by
+			.is_some_and(|actor| actor != attempt.participant_id),
+		(
+			"openrouter-single-model" | "openrouter-model-council",
+			"media_requirements_not_met"
+			| "media_council_requirements_not_met"
+			| "spoken_challenge_not_heard",
+		)
+		| ("mediapipe-local-check", "local_check_not_matched") => true,
+		_ => false,
+	}
+}
+
+pub(super) async fn check_safety(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+) -> rpc::Result<()> {
+	require_active(connection, attempt.participant_id).await?;
+	if is_action_safety_held(connection, &attempt.action_id.to_string()).await?
+		|| is_safety_held(connection, "attempt", &attempt.id.to_string()).await?
+		|| is_safety_held(connection, "account", &attempt.participant_id.to_string()).await?
+		|| is_subject_blocked(
+			connection,
+			&backend.abuse_salt,
+			&attempt.participant_id.to_string(),
+		)
+		.await?
+	{
+		return Err(rpc::Error::conflict("reviewClosed"));
+	}
+	Ok(())
+}
+
+async fn check_overturn(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	reviewer: bool,
+) -> rpc::Result<()> {
+	if attempt.rejection_code.as_deref() != Some("proof_rejected") {
+		return Err(rpc::Error::conflict("reviewClosed"));
+	}
+	check_safety(connection, backend, attempt).await?;
+	if let Some(pool) = RewardPoolRow::query()
+		.filter(|row| row.action_id.eq(attempt.action_id))
+		.first(connection)
+		.await
+		.map_err(db)?
+	{
+		match verily_shared::payout_needs_person(
+			pool.amount_per_payout,
+			Some(backend.rewards.review_threshold_atoms),
+		) {
+			Some(false) => {}
+			Some(true) if reviewer => {}
+			_ => return Err(rpc::Error::forbidden("notReviewer")),
+		}
+	}
+	Ok(())
 }
 
 /// Reports an action, attempt, account, or app for moderation review.
@@ -337,6 +605,7 @@ pub async fn list_my_moderation_cases(cx: &rpc::QueryCx) -> rpc::Result<Vec<Mode
 /// Lists open or appealed moderation cases for reviewers/moderators.
 pub async fn list_moderation_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ModerationCaseDto>> {
 	let reviewer = me(cx.context())?;
+	require_active(cx.db(), reviewer).await?;
 	if !is_reviewer(cx.db(), reviewer).await? {
 		return Ok(Vec::new());
 	}
@@ -466,22 +735,30 @@ async fn build_appeal_items(
 			.await
 			.map_err(db)?
 			.map(|r| r.note);
-		let status = match appeal.status.as_str() {
-			"open" => AppealStatus::Pending,
-			"overturned" => AppealStatus::Accepted,
-			"upheld" => AppealStatus::Rejected,
-			_ => AppealStatus::Unavailable,
-		};
-		items.push(AppealItem {
-			id: appeal.id.to_string(),
-			attempt_id: appeal.attempt_id.to_string(),
-			action_title,
-			reason: appeal.reason,
-			status,
-			resolution_note,
-		});
+		items.push(appeal_item(appeal, action_title, resolution_note));
 	}
 	Ok(items)
+}
+
+fn appeal_item(
+	appeal: Appeal,
+	action_title: String,
+	resolution_note: Option<String>,
+) -> AppealItem {
+	let status = match appeal.status.as_str() {
+		"open" => AppealStatus::Pending,
+		"overturned" => AppealStatus::Accepted,
+		"upheld" => AppealStatus::Rejected,
+		_ => AppealStatus::Unavailable,
+	};
+	AppealItem {
+		id: appeal.id.to_string(),
+		attempt_id: appeal.attempt_id.to_string(),
+		action_title,
+		reason: appeal.reason,
+		status,
+		resolution_note,
+	}
 }
 
 fn case_dto(row: ModerationCaseRow) -> ModerationCaseDto {
@@ -494,6 +771,3 @@ fn case_dto(row: ModerationCaseRow) -> ModerationCaseDto {
 		notes: row.notes,
 	}
 }
-
-#[allow(dead_code)]
-fn _account_marker(_: Id<AuthAccount>) {}

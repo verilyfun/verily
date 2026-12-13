@@ -83,6 +83,7 @@ android {
 }
 
 dependencies {
+    implementation("androidx.activity:activity:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     file("../../.leptoskit/android/plugin-dependencies.txt").readLines().forEach {
         implementation(it)

@@ -15,16 +15,24 @@ use std::time::Instant;
 
 use chrono::Duration;
 use chrono::Utc;
+use leptoskit_db::Column;
+use leptoskit_db::Connection;
 use leptoskit_db::Db;
+use leptoskit_db::DbError;
+use leptoskit_db::Dialect;
+use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
+use verily_rewards::RewardsError;
 use verily_rewards::schema::ActionRow;
-use verily_rewards::schema::RewardPayoutRow;
 use verily_rewards::schema::WalletLinkChallengeRow;
 use verily_shared::ActionRequirementKind;
+use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
 use verily_shared::EvidenceDecisionStatus;
-use verily_shared::RewardPayoutStatus;
+use verily_verification::binding::sha256_hex;
 use verily_verification::council::PROMPT_INJECTION;
 use verily_verification::council::Verdict;
 use verily_verification::local_check::LocalCheckReplayOutcome;
@@ -47,6 +55,7 @@ use crate::schema::Appeal;
 use crate::schema::Attempt;
 use crate::schema::CaptureWindowRow;
 use crate::schema::Evidence;
+use crate::schema::EvidenceDecision;
 use crate::schema::EvidenceUploadReservationRow;
 use crate::schema::EvidenceVerificationJobRow;
 use crate::schema::NewEvidence;
@@ -99,8 +108,17 @@ impl TempMediaFile {
 			_ => "bin",
 		};
 		let path = std::env::temp_dir().join(format!("verily-replay-{}.{ext}", Uuid::new_v4()));
-		std::fs::write(&path, bytes)?;
-		Ok(Self { path })
+		let mut options = std::fs::OpenOptions::new();
+		options.write(true).create_new(true);
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::OpenOptionsExt;
+			options.mode(0o600);
+		}
+		let mut file = options.open(&path)?;
+		let temp = Self { path };
+		std::io::Write::write_all(&mut file, bytes)?;
+		Ok(temp)
 	}
 
 	fn path(&self) -> &std::path::Path {
@@ -232,130 +250,262 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 	Ok(summary)
 }
 
-/// Processes queued evidence verification jobs:
-/// 1. Runs server-side `MediaPipe` local-check replay when configured on the requirement.
-/// 2. Falls through to `OpenRouter` media verification (over a version-pinned short-lived URL
-///    with daily inference budget metering and zero-prose vote auditing) or manual review.
-/// 3. Settles the parent attempt (reserving rewards, stamping verification request receipts,
-///    and queuing signed partner webhooks).
-#[allow(
-	clippy::too_many_lines,
-	reason = "end-to-end verification job pipeline (local-check replay, AI council/fallback, settlement)"
-)]
+const MAX_VERIFICATION_ATTEMPTS: i64 = 3;
+
+/// Claims up to 25 queued or abandoned jobs. Returns the number completed,
+/// or the first processing error after recording failures and draining the batch.
+#[tracing::instrument(skip_all, err)]
 pub async fn run_evidence_verification_sweep(
 	db: &Db,
 	backend: &BackendHandle,
-) -> Result<usize, leptoskit_db::DbError> {
-	let sys_db = &db.system("verily evidence verification sweep");
-	let jobs = EvidenceVerificationJobRow::query()
-		.order_by(|r| r.created_at.asc())
-		.limit(25)
-		.all(sys_db)
-		.await?;
+) -> Result<usize, DbError> {
+	let db = &db.system("verily evidence verification sweep");
 	let stale_cutoff = Utc::now() - Duration::minutes(5);
-	let mut processed = 0usize;
-
+	// A crash on the last try leaves no worker to record its failure.
+	EvidenceVerificationJobRow::update()
+		.filter(|r| {
+			r.status.eq("running")
+				& r.updated_at.lt(stale_cutoff)
+				& r.attempt_count.gte(MAX_VERIFICATION_ATTEMPTS)
+		})
+		.set(|r| r.status, "failed")
+		.set(|r| r.last_error_code, Some("lease_expired".to_owned()))
+		.run(db)
+		.await?;
+	let jobs = EvidenceVerificationJobRow::query()
+		.filter(|r| {
+			r.attempt_count.lt(MAX_VERIFICATION_ATTEMPTS)
+				& (r.status.eq("queued") | (r.status.eq("running") & r.updated_at.lt(stale_cutoff)))
+		})
+		.order_by(|r| r.created_at.asc())
+		.order_by(|r| r.id.asc())
+		.limit(25)
+		.all(db)
+		.await?;
+	let mut processed = 0;
+	let mut first_error = None;
 	for mut job in jobs {
-		let runnable = job.status == "queued"
-			|| (job.status == "running" && job.updated_at < stale_cutoff && job.attempt_count < 3);
-		if !runnable {
+		// Claim just before assessment. The incremented count fences both success
+		// and failure writes if a slow worker outlives its lease.
+		let claimed = EvidenceVerificationJobRow::update()
+			.filter(|r| {
+				r.id.eq(job.id)
+					& r.status.eq(job.status.clone())
+					& r.attempt_count.eq(job.attempt_count)
+					& r.updated_at.eq(job.updated_at)
+			})
+			.set(|r| r.status, "running")
+			.set(|r| r.attempt_count, job.attempt_count + 1)
+			.run(db)
+			.await?;
+		if claimed == 0 {
 			continue;
 		}
-		"running".clone_into(&mut job.status);
 		job.attempt_count += 1;
-		job.save(sys_db).await?;
+		match verify_claim(db, backend, &job).await {
+			Ok(completed) => processed += usize::from(completed),
+			Err(error) => {
+				let (code, cause) = match error {
+					VerificationError::Invalid(code) => (code, None),
+					VerificationError::Database(error) => ("verification_failed", Some(error)),
+					VerificationError::Settlement(error) => {
+						("settlement_failed", Some(DbError::Query(Box::new(error))))
+					}
+				};
+				let status = if cause.is_some() && job.attempt_count < MAX_VERIFICATION_ATTEMPTS {
+					"queued"
+				} else {
+					"failed"
+				};
+				tracing::warn!(job_id = %job.id, attempt = job.attempt_count, code, "Evidence verification failed");
+				finish_claim(db, &job, status, Some(code)).await?;
+				if let Some(error) = cause {
+					first_error.get_or_insert(error);
+				}
+			}
+		}
+	}
+	first_error.map_or(Ok(processed), Err)
+}
 
-		let Some(evidence) = Evidence::query()
-			.filter(|e| e.id.eq(job.evidence_id))
-			.first(sys_db)
-			.await?
-		else {
-			"failed".clone_into(&mut job.status);
-			job.last_error_code = Some("evidence_missing".to_owned());
-			job.save(sys_db).await?;
-			continue;
-		};
+#[derive(Debug, thiserror::Error)]
+enum VerificationError {
+	#[error("{0}")]
+	Invalid(&'static str),
+	#[error(transparent)]
+	Database(#[from] DbError),
+	#[error(transparent)]
+	Settlement(#[from] rpc::Error),
+}
 
-		let Some(mut attempt) = Attempt::query()
-			.filter(|a| a.id.eq(evidence.attempt_id))
-			.first(sys_db)
-			.await?
-		else {
-			"failed".clone_into(&mut job.status);
-			job.last_error_code = Some("attempt_missing".to_owned());
-			job.save(sys_db).await?;
-			continue;
-		};
+async fn finish_claim(
+	connection: &impl Connection,
+	job: &EvidenceVerificationJobRow,
+	status: &str,
+	error: Option<&str>,
+) -> Result<bool, DbError> {
+	let changed = EvidenceVerificationJobRow::update()
+		.filter(|r| {
+			r.id.eq(job.id) & r.status.eq("running") & r.attempt_count.eq(job.attempt_count)
+		})
+		.set(|r| r.status, status)
+		.set(|r| r.last_error_code, error.map(str::to_owned))
+		.run(connection)
+		.await?;
+	Ok(changed == 1)
+}
 
-		let Some(action) = ActionRow::query()
-			.filter(|a| a.id.eq(attempt.action_id))
-			.first(sys_db)
-			.await?
-		else {
-			"failed".clone_into(&mut job.status);
-			job.last_error_code = Some("action_missing".to_owned());
-			job.save(sys_db).await?;
-			continue;
-		};
+async fn verify_claim(
+	db: &Db,
+	backend: &BackendHandle,
+	job: &EvidenceVerificationJobRow,
+) -> Result<bool, VerificationError> {
+	let evidence = Evidence::query()
+		.filter(|e| e.id.eq(job.evidence_id) & e.attempt_id.eq(job.attempt_id))
+		.first(db)
+		.await?
+		.ok_or(VerificationError::Invalid("evidence_missing"))?;
+	let attempt = Attempt::find(db, job.attempt_id)
+		.await?
+		.ok_or(VerificationError::Invalid("attempt_missing"))?;
+	if verification_superseded(db, job, &attempt).await? {
+		return Ok(finish_claim(db, job, "completed", None).await?);
+	}
+	let action = ActionRow::find(db, attempt.action_id)
+		.await?
+		.ok_or(VerificationError::Invalid("action_missing"))?;
+	let requirement = verily_rewards::store::requirements(&action)
+		.map_err(|_| VerificationError::Invalid("requirements_invalid"))?
+		.into_iter()
+		.find(|req| req.id.to_string() == evidence.requirement_key)
+		.ok_or(VerificationError::Invalid("requirement_missing"))?;
 
-		let Ok(requirements) = verily_rewards::store::requirements(&action) else {
-			"failed".clone_into(&mut job.status);
-			job.last_error_code = Some("requirements_invalid".to_owned());
-			job.save(sys_db).await?;
-			continue;
-		};
+	let bound_spoken = SpokenChallengeRow::query()
+		.filter(|s| {
+			s.attempt_id.eq(attempt.id) & s.requirement_id.eq(evidence.requirement_key.clone())
+		})
+		.order_by(|s| s.issued_at.desc())
+		.all(db)
+		.await?
+		.into_iter()
+		.find(|s| s.bound_at.is_some());
 
-		let Some(requirement) = requirements
-			.into_iter()
-			.find(|req| req.id.to_string() == evidence.requirement_key)
-		else {
-			"failed".clone_into(&mut job.status);
-			job.last_error_code = Some("requirement_missing".to_owned());
-			job.save(sys_db).await?;
-			continue;
-		};
+	// Storage, replay, model calls and their budget reservations run outside the transaction.
+	let (decision, votes) =
+		assess_evidence(db, backend, &evidence, requirement, bound_spoken).await;
 
-		let bound_spoken = SpokenChallengeRow::query()
-			.filter(|s| {
-				s.attempt_id.eq(attempt.id) & s.requirement_id.eq(evidence.requirement_key.clone())
-			})
-			.order_by(|s| s.issued_at.desc())
-			.all(sys_db)
-			.await?
-			.into_iter()
-			.find(|s| s.bound_at.is_some());
+	db.transaction(async |tx| {
+		// This conditional write locks the claim. Completion is visible only if
+		// every decision, vote and settlement write commits with it.
+		if !finish_claim(tx, job, "completed", None).await? {
+			return Ok(false);
+		}
+		crate::serve::lock_for_decision(tx, &evidence).await?;
+		let mut attempt = Attempt::get(tx, job.attempt_id).await?;
+		// A person could have decided the proof during assessment.
+		if verification_superseded(tx, job, &attempt).await? {
+			return Ok(true);
+		}
+		for vote in votes {
+			vote.insert(tx).await?;
+		}
+		decision.insert(tx).await?;
+		crate::serve::settle(tx, &backend.0, &mut attempt).await?;
+		Ok(true)
+	})
+	.await
+}
 
-		let mut decided = false;
+async fn verification_superseded(
+	connection: &impl Read,
+	job: &EvidenceVerificationJobRow,
+	attempt: &Attempt,
+) -> Result<bool, DbError> {
+	if !matches!(
+		attempt.status.as_str(),
+		"collecting_evidence" | "verifying" | "pending_review"
+	) {
+		return Ok(true);
+	}
+	// Only the provisional fallback recorded by upload can be superseded.
+	// Safety and integrity decisions also have no reviewer id.
+	EvidenceDecision::query()
+		.filter(|d| {
+			d.evidence_id.eq(job.evidence_id)
+				& (d.reviewed_by.is_not_null()
+					| d.status.ne("manual_review")
+					| d.verifier_type.ne("manual-review-fallback")
+					| d.reason_code.ne("media_verifier_unavailable"))
+		})
+		.exists(connection)
+		.await
+}
 
-		// Step 1: Server-side MediaPipe local-check replay over immutable pinned evidence bytes.
-		if let Some(local_check) = requirement.local_check.clone()
-			&& let (Some(storage_path), Some(version_id)) = (
-				evidence.storage_path.as_deref(),
-				evidence.storage_version_id.as_deref(),
-			)
-			&& let Ok((bytes, mime_type)) = backend
-				.0
-				.evidence_store
-				.read_version_bytes(storage_path, version_id)
-				.await
-		{
-			let replayer = backend.0.local_check_replayer.clone();
-			let replay = tokio::task::spawn_blocking(move || {
-				let temp = TempMediaFile::write(&bytes, &mime_type).ok()?;
-				Some(replayer.replay_file(&local_check, temp.path()))
-			})
-			.await
-			.ok()
-			.flatten();
+#[allow(
+	clippy::too_many_lines,
+	reason = "local-check replay and media assessment share the same fallback"
+)]
+async fn assess_evidence(
+	db: &Db,
+	backend: &BackendHandle,
+	evidence: &Evidence,
+	requirement: ActionRequirementView,
+	bound_spoken: Option<SpokenChallengeRow>,
+) -> (NewEvidenceDecision, Vec<NewEvidenceVerificationVoteRow>) {
+	let unavailable = || {
+		(
+			NewEvidenceDecision {
+				evidence_id: evidence.id,
+				status: "manual_review".to_owned(),
+				verifier_type: "manual-review-fallback".to_owned(),
+				reason_code: "media_unavailable".to_owned(),
+				summary: "A person will check this proof.".to_owned(),
+				reviewed_by: None,
+			},
+			Vec::new(),
+		)
+	};
+	let Some((storage_path, version_id)) = crate::serve::media_pin(evidence, requirement.kind)
+	else {
+		return unavailable();
+	};
+	if requirement.spoken_challenge_required && bound_spoken.is_none() {
+		return unavailable();
+	}
+	let Ok((bytes, mime_type)) = backend
+		.0
+		.evidence_store
+		.read_version_bytes(storage_path, version_id)
+		.await
+	else {
+		return unavailable();
+	};
+	if evidence.mime_type.as_ref() != Some(&mime_type)
+		|| evidence.byte_length != i64::try_from(bytes.len()).ok()
+		|| evidence.sha256_digest.as_ref() != Some(&sha256_hex(&bytes))
+	{
+		return unavailable();
+	}
+	// Step 1: Server-side MediaPipe local-check replay over immutable pinned evidence bytes.
+	if let Some(local_check) = requirement.local_check {
+		let replayer = backend.0.local_check_replayer.clone();
+		let replay = tokio::task::spawn_blocking(move || {
+			let temp = TempMediaFile::write(&bytes, &mime_type).ok()?;
+			Some(replayer.replay_file(&local_check, temp.path()))
+		})
+		.await
+		.ok()
+		.flatten();
 
-			if let Some(outcome) = replay {
-				let has_extra_checks = requirement.spoken_challenge_required
-					|| requirement
-						.verification_prompt
-						.as_deref()
-						.is_some_and(|p| !p.trim().is_empty());
-				match outcome {
-					LocalCheckReplayOutcome::NotMatched { reason_code, .. } => {
+		if let Some(outcome) = replay {
+			let has_extra_checks = requirement.spoken_challenge_required
+				|| requirement
+					.verification_prompt
+					.as_deref()
+					.is_some_and(|p| !p.trim().is_empty());
+			match outcome {
+				LocalCheckReplayOutcome::NotMatched { reason_code, .. } => {
+					return (
 						NewEvidenceDecision {
 							evidence_id: evidence.id,
 							status: "rejected".to_owned(),
@@ -364,12 +514,12 @@ pub async fn run_evidence_verification_sweep(
 							summary: "Proof did not match the required visual or audio check."
 								.to_owned(),
 							reviewed_by: None,
-						}
-						.insert(sys_db)
-						.await?;
-						decided = true;
-					}
-					LocalCheckReplayOutcome::Matched { reason_code, .. } if !has_extra_checks => {
+						},
+						Vec::new(),
+					);
+				}
+				LocalCheckReplayOutcome::Matched { reason_code, .. } if !has_extra_checks => {
+					return (
 						NewEvidenceDecision {
 							evidence_id: evidence.id,
 							status: "accepted".to_owned(),
@@ -377,150 +527,122 @@ pub async fn run_evidence_verification_sweep(
 							reason_code: reason_code.to_owned(),
 							summary: "Proof matched the required check.".to_owned(),
 							reviewed_by: None,
-						}
-						.insert(sys_db)
-						.await?;
-						decided = true;
-					}
-					LocalCheckReplayOutcome::Matched { .. }
-					| LocalCheckReplayOutcome::Unavailable { .. } => {}
+						},
+						Vec::new(),
+					);
 				}
+				LocalCheckReplayOutcome::Matched { .. }
+				| LocalCheckReplayOutcome::Unavailable { .. } => {}
 			}
 		}
-
-		// Step 2: OpenRouter media assessment (version-pinned URL + budget metering + zero-prose votes)
-		// or manual-review fallback.
-		if !decided {
-			let issued_url = match (
-				evidence.storage_path.as_deref(),
-				evidence.storage_version_id.as_deref(),
-			) {
-				(Some(path), Some(version)) => backend
-					.0
-					.evidence_store
-					.presign_get_version(path, version, Utc::now(), 180)
-					.ok()
-					.and_then(|presigned| IssuedMediaUrl::issue(&presigned.url, version)),
-				_ => None,
-			};
-
-			let verification = backend.0.verification.clone();
-			let timeout = verification.config().timeout;
-			let verification_prompt = requirement.verification_prompt.clone();
-			let policy = requirement
-				.verification_policy
-				.unwrap_or(ActionVerificationPolicy::SingleModel);
-			let kind = match requirement.kind {
-				ActionRequirementKind::Photo => MediaKind::Photo,
-				ActionRequirementKind::Audio => MediaKind::Audio,
-				_ => MediaKind::Video,
-			};
-			let mime_type = evidence
-				.mime_type
-				.clone()
-				.unwrap_or_else(|| "application/octet-stream".to_owned());
-			let min_duration_seconds = positive_seconds(requirement.min_duration_seconds);
-			let max_duration_seconds = positive_seconds(requirement.max_duration_seconds);
-			let minimum_confidence = requirement.min_confidence.unwrap_or(0.7);
-			let spoken_word = bound_spoken.map(|s| s.word);
-
-			let budget_db = db.clone();
-			let rt_handle = tokio::runtime::Handle::current();
-			let started = Instant::now();
-			let outcome = tokio::task::spawn_blocking(move || {
-				let proof = MediaProof {
-					verification_prompt: verification_prompt.as_deref(),
-					policy,
-					kind,
-					mime_type: &mime_type,
-					duration_seconds: None,
-					min_duration_seconds,
-					max_duration_seconds,
-					minimum_confidence,
-					spoken_word: spoken_word.as_deref(),
-					media: issued_url.as_ref(),
-				};
-				let mut provider = ReqwestOpenRouterProvider::new(timeout);
-				let mut budget = DbInferenceBudget {
-					db: budget_db,
-					handle: rt_handle,
-					daily_budget_micro_usd: None,
-				};
-				verification.assess_media_with(&proof, &mut provider, &mut budget)
-			})
-			.await
-			.unwrap_or_else(|_| Outcome::Unreadable {
-				code: "worker_join_failed".to_owned(),
-			});
-			let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-
-			match outcome {
-				Outcome::Decided(assessment) => {
-					for checked_vote in assessment.votes {
-						let verdict_str = match checked_vote.vote.verdict {
-							Verdict::Fulfilled => "fulfilled",
-							Verdict::NotFulfilled => "not_fulfilled",
-							Verdict::Uncertain => "uncertain",
-							Verdict::Failed => "failed",
-						};
-						let prompt_injection_detected =
-							checked_vote.vote.error_code.as_deref() == Some(PROMPT_INJECTION);
-						NewEvidenceVerificationVoteRow {
-							evidence_id: evidence.id,
-							model_id: checked_vote.vote.model_id,
-							verdict: verdict_str.to_owned(),
-							confidence: checked_vote.vote.confidence,
-							prompt_injection_detected,
-							latency_ms: elapsed_ms,
-							error_code: checked_vote.vote.error_code,
-						}
-						.insert(sys_db)
-						.await?;
-					}
-					let status_str = match assessment.decision.status {
-						EvidenceDecisionStatus::Accepted => "accepted",
-						EvidenceDecisionStatus::Rejected => "rejected",
-						EvidenceDecisionStatus::ManualReview => "manual_review",
-					};
-					NewEvidenceDecision {
-						evidence_id: evidence.id,
-						status: status_str.to_owned(),
-						verifier_type: assessment.decision.verifier_type.to_owned(),
-						reason_code: assessment.decision.reason_code.to_owned(),
-						summary: assessment.decision.summary.to_owned(),
-						reviewed_by: None,
-					}
-					.insert(sys_db)
-					.await?;
-				}
-				Outcome::Unreadable { code } => {
-					NewEvidenceDecision {
-						evidence_id: evidence.id,
-						status: "manual_review".to_owned(),
-						verifier_type: "manual-review-fallback".to_owned(),
-						reason_code: code,
-						summary: "A person will check this proof.".to_owned(),
-						reviewed_by: None,
-					}
-					.insert(sys_db)
-					.await?;
-				}
-			}
-		}
-
-		// Step 3: Settle the parent attempt (rewards + receipts + partner webhooks).
-		if matches!(
-			attempt.status.as_str(),
-			"collecting_evidence" | "verifying" | "pending_review"
-		) {
-			let _ = crate::serve::settle(sys_db, &backend.0, &mut attempt).await;
-		}
-
-		"completed".clone_into(&mut job.status);
-		job.save(sys_db).await?;
-		processed += 1;
+	} else {
+		drop(bytes);
 	}
-	Ok(processed)
+
+	// Step 2: OpenRouter media assessment or manual-review fallback.
+	let issued_url = backend
+		.0
+		.evidence_store
+		.presign_get_version(storage_path, version_id, Utc::now(), 180)
+		.ok()
+		.and_then(|presigned| IssuedMediaUrl::issue(&presigned.url, version_id));
+
+	let verification = backend.0.verification.clone();
+	let timeout = verification.config().timeout;
+	let verification_prompt = requirement.verification_prompt;
+	let policy = requirement
+		.verification_policy
+		.unwrap_or(ActionVerificationPolicy::SingleModel);
+	let kind = match requirement.kind {
+		ActionRequirementKind::Photo => MediaKind::Photo,
+		ActionRequirementKind::Audio => MediaKind::Audio,
+		_ => MediaKind::Video,
+	};
+	let mime_type = evidence
+		.mime_type
+		.clone()
+		.unwrap_or_else(|| "application/octet-stream".to_owned());
+	let min_duration_seconds = positive_seconds(requirement.min_duration_seconds);
+	let max_duration_seconds = positive_seconds(requirement.max_duration_seconds);
+	let minimum_confidence = requirement.min_confidence.unwrap_or(0.7);
+	let spoken_word = bound_spoken.map(|s| s.word);
+
+	let budget_db = db.clone();
+	let rt_handle = tokio::runtime::Handle::current();
+	let started = Instant::now();
+	let outcome = tokio::task::spawn_blocking(move || {
+		let proof = MediaProof {
+			verification_prompt: verification_prompt.as_deref(),
+			policy,
+			kind,
+			mime_type: &mime_type,
+			duration_seconds: None,
+			min_duration_seconds,
+			max_duration_seconds,
+			minimum_confidence,
+			spoken_word: spoken_word.as_deref(),
+			media: issued_url.as_ref(),
+		};
+		let mut provider = ReqwestOpenRouterProvider::new(timeout);
+		let mut budget = DbInferenceBudget {
+			db: budget_db,
+			handle: rt_handle,
+			daily_budget_micro_usd: None,
+		};
+		verification.assess_media_with(&proof, &mut provider, &mut budget)
+	})
+	.await
+	.unwrap_or_else(|_| Outcome::Unreadable {
+		code: "worker_join_failed".to_owned(),
+	});
+	let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+
+	let mut votes = Vec::new();
+	let decision = match outcome {
+		Outcome::Decided(assessment) => {
+			for checked_vote in assessment.votes {
+				let verdict_str = match checked_vote.vote.verdict {
+					Verdict::Fulfilled => "fulfilled",
+					Verdict::NotFulfilled => "not_fulfilled",
+					Verdict::Uncertain => "uncertain",
+					Verdict::Failed => "failed",
+				};
+				let prompt_injection_detected =
+					checked_vote.vote.error_code.as_deref() == Some(PROMPT_INJECTION);
+				votes.push(NewEvidenceVerificationVoteRow {
+					evidence_id: evidence.id,
+					model_id: checked_vote.vote.model_id,
+					verdict: verdict_str.to_owned(),
+					confidence: checked_vote.vote.confidence,
+					prompt_injection_detected,
+					latency_ms: elapsed_ms,
+					error_code: checked_vote.vote.error_code,
+				});
+			}
+			let status_str = match assessment.decision.status {
+				EvidenceDecisionStatus::Accepted => "accepted",
+				EvidenceDecisionStatus::Rejected => "rejected",
+				EvidenceDecisionStatus::ManualReview => "manual_review",
+			};
+			NewEvidenceDecision {
+				evidence_id: evidence.id,
+				status: status_str.to_owned(),
+				verifier_type: assessment.decision.verifier_type.to_owned(),
+				reason_code: assessment.decision.reason_code.to_owned(),
+				summary: assessment.decision.summary.to_owned(),
+				reviewed_by: None,
+			}
+		}
+		Outcome::Unreadable { code } => NewEvidenceDecision {
+			evidence_id: evidence.id,
+			status: "manual_review".to_owned(),
+			verifier_type: "manual-review-fallback".to_owned(),
+			reason_code: code,
+			summary: "A person will check this proof.".to_owned(),
+			reviewed_by: None,
+		},
+	};
+	(decision, votes)
 }
 
 fn positive_seconds(value: Option<i64>) -> Option<u32> {
@@ -529,39 +651,89 @@ fn positive_seconds(value: Option<i64>) -> Option<u32> {
 		.filter(|seconds| *seconds > 0)
 }
 
-/// Retries reserved/releasing reward payouts via `verily_rewards::store::release_payout`.
+/// Retries payable reservations, including older rows whose wallet or review
+/// was recorded without advancing the payout. Release rechecks under lock.
 pub async fn run_payout_recovery_sweep(
 	db: &Db,
 	backend: &BackendHandle,
 ) -> Result<usize, leptoskit_db::DbError> {
 	let db = &db.system("verily payout recovery sweep");
-	let payouts = RewardPayoutRow::query()
-		.order_by(|r| r.created_at.asc())
-		.limit(25)
-		.all(db)
+	let (bind, accounts) = match db.dialect() {
+		Dialect::Postgres => ("$", "auth.accounts"),
+		Dialect::Sqlite => ("?", "auth_accounts"),
+	};
+	let payouts = db
+		.fetch(Statement {
+			sql: format!(
+				"SELECT p.id, p.status, p.updated_at FROM reward_payouts p
+			 JOIN reward_pools pool ON pool.id = p.pool_id
+			 WHERE p.status IN ('reserved', 'releasing', 'awaitingWallet', 'heldForReview')
+			   AND pool.status IN ('funded', 'ended')
+			   AND p.payable_until > {bind}1 AND pool.refund_after > {bind}1
+			   AND (p.recipient_wallet IS NOT NULL OR EXISTS (
+			       SELECT 1 FROM payout_wallets w WHERE w.account_id = p.account_id))
+			   AND ((p.status <> 'heldForReview' AND pool.amount_per_payout <= {bind}2)
+			        OR EXISTS (SELECT 1 FROM reviewers r
+			                   JOIN {accounts} a ON a.id = r.account_id
+			                   WHERE r.account_id = p.person_accepted_by
+			                     AND r.account_id <> p.account_id
+			                     AND a.disabled_at IS NULL
+			                     AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id)
+			                     AND p.person_accepted_at <= {bind}1
+			                     AND r.granted_at <= p.person_accepted_at))
+			 ORDER BY p.updated_at, p.id LIMIT 25"
+			),
+			args: vec![
+				Value::Timestamp(Utc::now()),
+				Value::Int(backend.0.rewards.review_threshold_atoms),
+			],
+		})
 		.await?;
-	let mut touched = 0usize;
-	let releasing = serde_json::to_value(RewardPayoutStatus::Releasing)
-		.ok()
-		.and_then(|v| v.as_str().map(str::to_owned))
-		.unwrap_or_else(|| "releasing".to_owned());
-	let reserved = serde_json::to_value(RewardPayoutStatus::Reserved)
-		.ok()
-		.and_then(|v| v.as_str().map(str::to_owned))
-		.unwrap_or_else(|| "reserved".to_owned());
-
-	for payout in payouts {
-		if payout.status != releasing && payout.status != reserved {
-			continue;
+	let touched = payouts.len();
+	let mut first_error = None;
+	for row in payouts {
+		let [id, status, updated_at]: [Value; 3] = row.try_into().map_err(|_| {
+			leptoskit_db::DecodeError::custom("expected payout id, status and updated_at")
+		})?;
+		let id = Uuid::from_value(id)?;
+		if let Err(error) = verily_rewards::store::release_payout(db, &backend.0.rewards, id).await
+		{
+			tracing::warn!(?error, %id, "payout recovery did not settle");
+			// A rollback leaves the oldest rows at the front of every batch.
+			// Rotate only the version we selected, after the release lock is gone.
+			db.execute(Statement {
+				sql: format!(
+					"UPDATE reward_payouts SET updated_at = {bind}1
+					 WHERE id = {bind}2 AND status = {bind}3 AND updated_at = {bind}4
+					   AND updated_at < {bind}1"
+				),
+				args: vec![
+					Value::Timestamp(Utc::now()),
+					Value::Uuid(id),
+					status,
+					updated_at,
+				],
+			})
+			.await?;
+			// The rewards store maps database errors to these public variants.
+			if matches!(
+				error,
+				RewardsError::Store
+					| RewardsError::Contended
+					| RewardsError::NotFound
+					| RewardsError::Conflict("conflict")
+			) {
+				first_error.get_or_insert_with(|| {
+					DbError::Query(format!("payout recovery failed: {error:?}").into())
+				});
+			}
 		}
-		let _ =
-			verily_rewards::store::release_payout(db, &backend.0.rewards, payout.id.uuid()).await;
-		touched += 1;
 	}
-	Ok(touched)
+	first_error.map_or(Ok(touched), Err)
 }
 
 /// Refreshes expiring Apple App Attest receipts when `apple_device_client` is configured.
+#[tracing::instrument(skip_all, err)]
 pub async fn run_app_attest_receipt_refresh_sweep(
 	db: &Db,
 	backend: &BackendHandle,
@@ -571,26 +743,51 @@ pub async fn run_app_attest_receipt_refresh_sweep(
 		return Ok(0);
 	};
 	let threshold = Utc::now() + Duration::days(3);
-	let keys = AppAttestKeyRow::query().limit(50).all(db).await?;
+	let keys = AppAttestKeyRow::query()
+		.filter(|r| {
+			r.revoked_at.is_null()
+				& r.receipt_b64.is_not_null()
+				& (r.receipt_expires_at.is_null() | r.receipt_expires_at.lte(threshold))
+		})
+		.limit(50)
+		.all(db)
+		.await?;
 	let mut refreshed = 0usize;
-	for mut key in keys {
-		if key.revoked_at.is_some() {
-			continue;
-		}
-		if key.receipt_expires_at.is_some_and(|exp| exp > threshold) {
-			continue;
-		}
-		let Some(receipt_b64) = key.receipt_b64.clone() else {
+	for key in keys {
+		let Some(receipt_b64) = key.receipt_b64.as_deref() else {
 			continue;
 		};
-		if let Ok(next_receipt) = client.refresh_receipt(&receipt_b64, Utc::now()).await {
-			key.receipt_b64 = Some(next_receipt);
-			key.receipt_expires_at = Some(Utc::now() + Duration::days(30));
-			key.save(db).await?;
-			refreshed += 1;
-		}
+		let Ok(next_receipt) = client.refresh_receipt(receipt_b64, Utc::now()).await else {
+			tracing::warn!("Apple App Attest receipt refresh failed");
+			continue;
+		};
+		refreshed += usize::from(store_refreshed_receipt(db, &key, next_receipt).await?);
 	}
 	Ok(refreshed)
+}
+
+// The registration and receipt must still match the request sent to Apple.
+// Assertions can advance the counter independently while that request is in flight.
+async fn store_refreshed_receipt(
+	db: &Db,
+	key: &AppAttestKeyRow,
+	next_receipt: String,
+) -> Result<bool, DbError> {
+	let changed = AppAttestKeyRow::update()
+		.filter(|r| {
+			r.id.eq(key.id)
+				& r.account_id.eq(key.account_id)
+				& r.key_id_hash.eq(key.key_id_hash.as_str())
+				& r.public_key_b64.eq(key.public_key_b64.as_str())
+				& r.revoked_at.is_null()
+				& r.receipt_b64.eq(&key.receipt_b64)
+				& r.receipt_expires_at.eq(key.receipt_expires_at)
+		})
+		.set(|r| r.receipt_b64, next_receipt)
+		.set(|r| r.receipt_expires_at, Utc::now() + Duration::days(30))
+		.run(db)
+		.await?;
+	Ok(changed == 1)
 }
 
 /// Delivers pending partner webhooks with exponential backoff and SSRF checks.
@@ -922,4 +1119,90 @@ pub fn link_jobs() {
 pub fn start_worker(db: Db, backend: BackendHandle) -> rpc::server::JobsHandle {
 	link_jobs();
 	rpc::server::Jobs::new(db).state(backend).start()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::schema::NewAppAttestKeyRow;
+
+	#[tokio::test]
+	async fn app_attest_receipt_refresh_preserves_counter_and_discards_stale_responses() {
+		let db = leptoskit_db::testing::sqlite()
+			.await
+			.system("test App Attest receipt refresh");
+		let email = leptoskit_db::Email::parse("attest@example.com").unwrap();
+		let account_id = leptoskit_auth::ensure_verified_email_account(&db, &email)
+			.await
+			.unwrap();
+		let original = NewAppAttestKeyRow {
+			account_id,
+			key_id_hash: "key-id".into(),
+			public_key_b64: "cHVibGlj".into(),
+			sign_count: 0,
+			receipt_b64: Some("original".into()),
+			receipt_expires_at: None,
+			risk_metric: None,
+			revoked_at: None,
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		let id = original.id;
+		let update = || AppAttestKeyRow::update().filter(|r| r.id.eq(id));
+		let refresh = async |key: &AppAttestKeyRow, receipt: &str| {
+			store_refreshed_receipt(&db, key, receipt.into())
+				.await
+				.unwrap()
+		};
+
+		// An assertion and a risk assessment finished while Apple was responding.
+		update()
+			.set(|r| r.sign_count, 7)
+			.set(|r| r.risk_metric, Some(12))
+			.run(&db)
+			.await
+			.unwrap();
+		assert!(refresh(&original, "fresh").await);
+		let fresh = AppAttestKeyRow::get(&db, id).await.unwrap();
+		assert_eq!(fresh.receipt_b64.as_deref(), Some("fresh"));
+		assert!(fresh.receipt_expires_at.is_some_and(|exp| exp > Utc::now()));
+		assert_eq!(fresh.sign_count, 7);
+		assert_eq!(fresh.risk_metric, Some(12));
+		assert!(!refresh(&original, "late").await);
+
+		// Change one input at a time so each stale response has a single reason to fail.
+		update()
+			.set(|r| r.receipt_b64, "newer")
+			.run(&db)
+			.await
+			.unwrap();
+		assert!(!refresh(&fresh, "late").await);
+		let newer = AppAttestKeyRow::get(&db, id).await.unwrap();
+		update()
+			.set(|r| r.receipt_expires_at, None)
+			.run(&db)
+			.await
+			.unwrap();
+		assert!(!refresh(&newer, "late").await);
+		let without_expiry = AppAttestKeyRow::get(&db, id).await.unwrap();
+		update()
+			.set(|r| r.public_key_b64, "cmVwbGFjZWQ=")
+			.run(&db)
+			.await
+			.unwrap();
+		assert!(!refresh(&without_expiry, "late").await);
+		let replaced = AppAttestKeyRow::get(&db, id).await.unwrap();
+		update()
+			.set(|r| r.revoked_at, Some(Utc::now()))
+			.run(&db)
+			.await
+			.unwrap();
+		assert!(!refresh(&replaced, "late").await);
+		let revoked = AppAttestKeyRow::get(&db, id).await.unwrap();
+		assert!(revoked.revoked_at.is_some());
+		assert_eq!(revoked.receipt_b64.as_deref(), Some("newer"));
+		assert_eq!(revoked.receipt_expires_at, None);
+		assert_eq!(revoked.sign_count, 7);
+	}
 }

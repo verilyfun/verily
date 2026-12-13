@@ -176,14 +176,15 @@ pub async fn list_my_payouts(cx: &rpc::QueryCx) -> rpc::Result<Vec<RewardPayoutV
 		.map_err(into_rpc)
 }
 
-/// Settles one payout from chain state. The stored index is reused.
+/// Retries the caller's own payout from chain state, reusing its stored index.
 #[rpc::mutation]
 pub async fn release_payout(
 	cx: &rpc::MutationCx,
 	payout_id: String,
 ) -> rpc::Result<ReleaseReportWire> {
+	let owner = active_caller(cx).await?;
 	let rewards = rewards(cx)?;
-	let report = store::release_payout(cx.tx(), &rewards, parse_uuid(&payout_id)?)
+	let report = store::release_owned_payout(cx.tx(), &rewards, owner, parse_uuid(&payout_id)?)
 		.await
 		.map_err(into_rpc)?;
 	Ok(ReleaseReportWire::from(report))
@@ -195,7 +196,7 @@ pub async fn accept_payout_review(
 	cx: &rpc::MutationCx,
 	payout_id: String,
 ) -> rpc::Result<RewardPayoutView> {
-	let (reviewer, _) = caller(cx.context())?;
+	let reviewer = active_caller(cx).await?;
 	store::accept_review(cx.tx(), reviewer, parse_uuid(&payout_id)?)
 		.await
 		.map_err(into_rpc)
@@ -207,7 +208,7 @@ pub async fn create_wallet_link_challenge(
 	cx: &rpc::MutationCx,
 	wallet_address: String,
 ) -> rpc::Result<PayoutWalletLinkChallengeView> {
-	let (account, _) = caller(cx.context())?;
+	let account = active_caller(cx).await?;
 	store::create_wallet_challenge(cx.tx(), account, &wallet_address)
 		.await
 		.map_err(into_rpc)
@@ -220,7 +221,7 @@ pub async fn link_payout_wallet(
 	wallet_address: String,
 	signature: String,
 ) -> rpc::Result<PayoutWalletView> {
-	let (account, _) = caller(cx.context())?;
+	let account = active_caller(cx).await?;
 	store::link_payout_wallet(cx.tx(), account, &wallet_address, &signature)
 		.await
 		.map_err(into_rpc)
@@ -264,6 +265,17 @@ fn rewards(cx: &rpc::MutationCx) -> Result<std::sync::Arc<Rewards>, rpc::Error> 
 	cx.get::<RewardsHandle>()
 		.map(|handle| handle.0.clone())
 		.ok_or_else(|| rpc::Error::retry("rewardsUnavailable"))
+}
+
+async fn active_caller(cx: &rpc::MutationCx) -> rpc::Result<Uuid> {
+	let (account, _) = caller(cx.context())?;
+	if !store::active_account(cx.tx(), account)
+		.await
+		.map_err(into_rpc)?
+	{
+		return Err(rpc::Error::forbidden("accountClosed"));
+	}
+	Ok(account)
 }
 
 fn caller(context: &Context) -> Result<(Uuid, String), rpc::Error> {

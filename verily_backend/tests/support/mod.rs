@@ -102,6 +102,29 @@ impl World {
 		}
 	}
 
+	/// Same actor and storage, with the server's signature requirement enabled.
+	pub fn requiring_signatures(&self, person: &Person) -> Identity {
+		let config = [(
+			"VERILY_CAPTURE_SIGNATURE_MODE".to_owned(),
+			"required".to_owned(),
+		)]
+		.into();
+		let verifier = verily_verification::Verification::from_env(&config, false).unwrap();
+		let mut backend = Backend::for_test(
+			self.rewards.clone(),
+			Arc::new(verifier),
+			Some(self.auth.clone()),
+			Some(self.db.clone()),
+		);
+		backend.evidence_store = self.backend.0.evidence_store.clone();
+		Identity::new(
+			leptoskit_auth::context(Some(person.signed_in.clone()))
+				.with(RewardsHandle(self.rewards.clone()))
+				.with(BackendHandle::new(backend)),
+		)
+		.with_caller(person.signed_in.session.to_string())
+	}
+
 	/// Nobody signed in, with the backend on the context as the host puts it.
 	pub fn anonymous(&self) -> Identity {
 		Identity::new(self.context(leptoskit_auth::context(None)))
@@ -135,6 +158,59 @@ impl World {
 		verily_backend::serve::grant_reviewer(
 			&self.db.system("grant review in a test"),
 			person.account(),
+		)
+		.await
+		.unwrap();
+	}
+
+	/// Submit a pinned storage version through the actual reservation and
+	/// confirmation operations. The caller has already opened capture.
+	pub async fn submit_review_media(
+		&self,
+		who: &Person,
+		attempt: &str,
+		requirement: &str,
+		mime: &str,
+	) {
+		use verily_app::ops::ConfirmMediaUpload;
+		use verily_app::ops::RequestMediaUpload;
+		use verily_app::ops::SubmitMediaProof;
+		use verily_verification::storage::EvidenceStore;
+
+		let bytes = b"review fixture";
+		let plan = self
+			.call(
+				&who.identity,
+				RequestMediaUpload {
+					attempt_id: attempt.to_owned(),
+					requirement_id: requirement.to_owned(),
+					mime_type: mime.to_owned(),
+					byte_length: i64::try_from(bytes.len()).unwrap(),
+				},
+			)
+			.await
+			.unwrap();
+		let EvidenceStore::Local(store) = self.backend.0.evidence_store.as_ref() else {
+			panic!("tests require local evidence");
+		};
+		let (version_id, inspection) = store.put_bytes(&plan.object_key, mime, bytes).unwrap();
+		self.call(
+			&who.identity,
+			ConfirmMediaUpload {
+				reservation_id: plan.reservation_id.clone(),
+				version_id,
+				expected_sha256_hex: inspection.sha256_digest,
+			},
+		)
+		.await
+		.unwrap();
+		self.call(
+			&who.identity,
+			SubmitMediaProof {
+				attempt_id: attempt.to_owned(),
+				requirement_id: requirement.to_owned(),
+				reservation_id: plan.reservation_id,
+			},
 		)
 		.await
 		.unwrap();
