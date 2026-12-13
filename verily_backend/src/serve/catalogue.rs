@@ -251,6 +251,11 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		rewarded: opportunity.reward.is_some(),
 		funded: escrow_funded(&opportunity),
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
+		payouts_remaining: opportunity
+			.reward
+			.as_ref()
+			.filter(|reward| reward.status == RewardPoolStatus::Funded)
+			.map(|reward| reward.payouts_remaining),
 	})
 }
 

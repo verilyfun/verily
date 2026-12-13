@@ -179,10 +179,14 @@ fn details(item: ActionDetail, start: Element) -> Element {
 					"sm:hidden h-px shrink-0 opacity-40 {}",
 					verily_ink::tone_class("bg", verily_ink::MUTED_INK)
 				)))
-				.children(
-					item.rewarded
-						.then(|| Reward(item.reward_label, item.funded, seed + 13)),
-				)
+				.children(item.rewarded.then(|| {
+					Reward(
+						item.reward_label,
+						item.funded,
+						item.payouts_remaining,
+						seed + 13,
+					)
+				}))
 				.child(start),
 		)
 }
@@ -272,7 +276,7 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 
 /// Only show an amount in escrow when the action has a funded reward.
 #[component]
-fn Reward(label: String, funded: bool, seed: i64) -> Element {
+fn Reward(label: String, funded: bool, remaining: Option<i64>, seed: i64) -> Element {
 	let l10n = use_l10n();
 	if !funded || label.trim().is_empty() {
 		return chrome::Card(
@@ -282,6 +286,16 @@ fn Reward(label: String, funded: bool, seed: i64) -> Element {
 				.with(chrome::Body(l10n.hub_reward_needs_funding())),
 		);
 	}
+	let availability = match remaining {
+		Some(count) if count >= 0 => l10n.reward_remaining(count),
+		_ => l10n.action_reward_count_unknown().to_owned(),
+	};
+	let exhausted = remaining == Some(0);
+	let amount = if exhausted {
+		label
+	} else {
+		l10n.reward_in_escrow(&label)
+	};
 	chrome::RoleCard(
 		Role::Reward,
 		seed,
@@ -290,13 +304,18 @@ fn Reward(label: String, funded: bool, seed: i64) -> Element {
 				View()
 					.class("flex-row items-center gap-2 sm:gap-3")
 					.child(sketches::coin(28.0, seed + 1))
-					.child(Text(l10n.reward_in_escrow(&label)).class(format!(
-						"flex-1 min-w-0 text-lg {} {}",
-						theme::NUMERAL,
-						theme::ink()
-					))),
+					.child(
+						View()
+							.class("flex-1 min-w-0")
+							.child(Text(amount).class(format!(
+								"text-lg leading-[1.2] {} {}",
+								theme::NUMERAL,
+								theme::ink()
+							)))
+							.child(chrome::Label(availability)),
+					),
 			)
-			.with(chrome::Label(l10n.action_funded_proof_check())),
+			.with((!exhausted).then(|| chrome::Label(l10n.action_funded_proof_check()))),
 	)
 	.class("gap-1 max-sm:px-3 max-sm:py-2")
 }
@@ -337,6 +356,7 @@ mod tests {
 			funded: true,
 			reward_label: "2 USDC".into(),
 			paused: false,
+			payouts_remaining: Some(20),
 		}
 	}
 
@@ -420,9 +440,10 @@ mod tests {
 			let details = ui.find(&Finder::test_id("action-details")).unwrap();
 			let footer = ui.find(&Finder::test_id("action-footer")).unwrap().frame;
 			let amount = ui.find(&Finder::text("2 USDC · in escrow")).unwrap().frame;
+			let remaining = ui.find(&Finder::text("20 rewards left")).unwrap().frame;
 			let note = ui
 				.find(&Finder::text(
-					"If your proof passes and rewards remain, you’ll need a linked wallet to get paid.",
+					"No reward is held until approval. Payout requires a linked wallet.",
 				))
 				.unwrap()
 				.frame;
@@ -434,14 +455,15 @@ mod tests {
 			assert!(
 				details.frame.height > 0.0 && details.frame.y + details.frame.height <= footer.y
 			);
-			assert!(footer.y <= amount.y && amount.y + amount.height <= note.y);
+			assert!(footer.y <= amount.y && amount.y + amount.height <= remaining.y + 0.1);
+			assert!(remaining.y + remaining.height <= note.y);
 			assert!(note.y + note.height <= start.y);
 			assert!(start.height >= 44.0 && start.width >= 44.0);
 			assert!(
 				(height - start.y - start.height - 16.0).abs() <= 1.0,
 				"{start:?}"
 			);
-			for frame in [amount, note, start] {
+			for frame in [amount, remaining, note, start] {
 				assert!(
 					frame.x >= 16.0 && frame.x + frame.width <= width - 16.0,
 					"{frame:?}"
@@ -501,6 +523,40 @@ mod tests {
 	}
 
 	#[test]
+	fn phone_distinguishes_a_last_reward_from_an_empty_or_unknown_pool() {
+		for (payouts_remaining, status) in [
+			(Some(1), "1 reward left"),
+			(Some(0), "No rewards left"),
+			(None, "Reward count unavailable"),
+			(Some(-1), "Reward count unavailable"),
+		] {
+			let (ui, _) = screen(ActionDetail {
+				payouts_remaining,
+				..action()
+			});
+			let live = ui
+				.find(&Finder::text("Capture live in Verily."))
+				.unwrap()
+				.frame;
+			let footer = ui.find(&Finder::test_id("action-footer")).unwrap().frame;
+			let count = ui.find(&Finder::text(status)).unwrap().frame;
+			let start = ui
+				.find(&Finder::aria_role(AriaRole::Button, "Start"))
+				.unwrap()
+				.frame;
+			assert!(live.y + live.height <= footer.y && footer.y <= count.y);
+			assert!(count.x >= 16.0 && count.x + count.width <= 304.0);
+			assert!(count.y + count.height <= start.y && start.y + start.height <= 700.0);
+			assert!(start.height >= 44.0 && start.width >= 44.0);
+			let exhausted = payouts_remaining == Some(0);
+			let tree = ui.tree();
+			assert_eq!(tree.contains("linked wallet"), !exhausted);
+			assert_eq!(tree.contains("in escrow"), !exhausted);
+			assert!(tree.contains("2 USDC"));
+		}
+	}
+
+	#[test]
 	fn only_a_funded_amount_gets_escrow_and_wallet_copy() {
 		for (rewarded, funded, label) in [
 			(false, false, "2 USDC"),
@@ -515,6 +571,7 @@ mod tests {
 			});
 			let tree = ui.tree();
 			assert!(!tree.contains("in escrow") && !tree.contains("linked wallet"));
+			assert!(!tree.contains("rewards left"));
 			assert_eq!(tree.contains("needs funding"), rewarded);
 			assert!(tree.contains("Capture live in Verily."));
 			assert!(

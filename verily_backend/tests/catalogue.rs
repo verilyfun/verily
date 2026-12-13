@@ -206,6 +206,7 @@ async fn the_seed_fills_the_catalogue_once_and_funds_rewards_from_chain_state() 
 		detail.rewarded && detail.funded,
 		"the seed's escrow was read back from the gateway"
 	);
+	assert_eq!(detail.payouts_remaining, Some(20));
 	assert_eq!(detail.proofs.len(), 2);
 	assert!(detail.proofs.iter().all(|proof| proof.live));
 }
@@ -493,6 +494,7 @@ async fn a_draft_is_its_creators_alone() {
 	assert_eq!(detail.title, "Find the old oak");
 	assert_eq!(detail.place_name, "The old oak");
 	assert_eq!(detail.radius_meters, 80);
+	assert_eq!(detail.payouts_remaining, None);
 }
 
 #[tokio::test]
@@ -639,6 +641,27 @@ async fn a_rewarded_draft_waits_for_its_escrow_on_chain() {
 		.await
 		.unwrap();
 	assert_eq!(cards[0].reward_label, "2.5 USDC");
+
+	// A reservation takes a reward out of circulation even before a wallet is linked.
+	verily_rewards::store::reserve_payout(
+		&world.db,
+		&world.rewards,
+		pool.pool_id,
+		uuid::Uuid::new_v4(),
+		bea.account().uuid(),
+	)
+	.await
+	.unwrap();
+	let detail = world
+		.call(
+			&bea.identity,
+			GetAction {
+				action_id: saved.id,
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(detail.payouts_remaining, Some(pool.max_payouts - 1));
 }
 
 #[tokio::test]
