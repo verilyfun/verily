@@ -22,16 +22,32 @@ use leptoskit::query::QueryData;
 use leptoskit::query::QueryError;
 use leptoskit::query::use_mutation_in;
 use leptoskit::query::use_query_client;
-use reactive_graph::owner::Owner;
-use reactive_graph::owner::use_context;
+use leptoskit::reactive::Owner;
+use leptoskit::reactive::use_context;
 
 /// Values that live as long as the app, by key.
 #[derive(Clone, Default)]
-pub struct Store {
-	values: Arc<Mutex<HashMap<String, Box<dyn Any + Send + Sync>>>>,
-	// Detached from each screen's render owner: cleanup on a redraw must
-	// not dispose the handles an in-flight callback still holds.
+pub struct Store(Arc<SessionState>);
+
+struct SessionState {
+	values: Mutex<HashMap<String, Box<dyn Any + Send + Sync>>>,
 	owner: Owner,
+}
+
+impl Default for SessionState {
+	fn default() -> Self {
+		// A session can start inside a render. Its handles must outlive that render.
+		Self {
+			values: Mutex::default(),
+			owner: Owner::new_root(None),
+		}
+	}
+}
+
+impl Drop for SessionState {
+	fn drop(&mut self) {
+		self.owner.cleanup();
+	}
 }
 
 impl Store {
@@ -45,10 +61,10 @@ impl Store {
 	where
 		T: Send + Sync + 'static,
 	{
-		let mut values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut values = self.0.values.lock().unwrap_or_else(PoisonError::into_inner);
 		let value = values
 			.entry(key.to_owned())
-			.or_insert_with(|| Box::new(self.owner.with(|| RwSignal::new(init()))))
+			.or_insert_with(|| Box::new(self.0.owner.with(|| RwSignal::new(init()))))
 			.downcast_ref::<RwSignal<T>>()
 			.unwrap_or_else(|| panic!("`{key}` holds a different type: keys must be unique"));
 		*value
@@ -89,10 +105,23 @@ where
 mod tests {
 	use leptoskit::prelude::Get;
 	use leptoskit::prelude::Set;
-	use reactive_graph::owner::Owner;
-	use reactive_graph::owner::provide_context;
+	use leptoskit::reactive::Owner;
+	use leptoskit::reactive::provide_context;
 
 	use super::*;
+
+	#[test]
+	fn a_session_started_during_render_owns_its_signals_until_the_last_store_drops() {
+		let render = Owner::new();
+		let store = render.with(Store::default);
+		let draft = store.signal("draft", || 7);
+		let session = store.clone();
+		drop(store);
+		render.cleanup();
+		assert_eq!(draft.try_get(), Some(7));
+		drop(session);
+		assert_eq!(draft.try_get(), None);
+	}
 
 	#[test]
 	fn a_remembered_signal_survives_a_rebuild() {

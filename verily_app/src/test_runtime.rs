@@ -22,10 +22,10 @@ use std::task::Context;
 use std::task::Wake;
 use std::task::Waker;
 
-use any_spawner::CustomExecutor;
-use any_spawner::Executor;
-use any_spawner::PinnedFuture;
-use any_spawner::PinnedLocalFuture;
+use leptoskit::reactive::CustomExecutor;
+use leptoskit::reactive::Executor;
+use leptoskit::reactive::PinnedFuture;
+use leptoskit::reactive::PinnedLocalFuture;
 
 type Task = Pin<Box<dyn Future<Output = ()>>>;
 
@@ -47,7 +47,7 @@ impl Drop for Tasks {
 	fn drop(&mut self) {
 		// A test thread can exit with work still queued: a mutation that never
 		// resolves, or a query's GC timer. Dropping those futures here would
-		// run observer teardown after `reactive_graph`'s own thread state has
+		// run observer teardown after `leptoskit_reactive`'s own thread state has
 		// been destroyed, which aborts the test process. This is a test
 		// binary, so abandon the queued work instead.
 		std::mem::forget(std::mem::take(&mut self.pending));
@@ -93,14 +93,12 @@ impl CustomExecutor for Pool {
 			tasks.ready().push_back(slot);
 		});
 	}
-
-	fn poll_local(&self) {}
 }
 
 /// Installs the process-wide test executor. Work is queued on the thread
 /// that spawns it, and polled by [`settle`] on that same thread.
 pub(crate) fn install() {
-	let _ = Executor::init_custom_executor(Pool);
+	Executor::init_custom_executor(Pool);
 }
 
 /// Polls every queued task that is ready on this thread, including work the
@@ -127,7 +125,7 @@ mod tests {
 	use std::sync::Arc;
 	use std::sync::Mutex;
 
-	use any_spawner::Executor;
+	use leptoskit::reactive::Executor;
 
 	use super::*;
 

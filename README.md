@@ -76,13 +76,16 @@ and reward escrow stays disabled or simulated until configured.
 
 <!-- {/verilyLocalPorts} -->
 
+Install the matching LeptosKit CLI once per checkout and again after an SDK
+upgrade. The development shell selects the project-local `lk`.
+
 ```bash
+devenv shell -- cli:install
 devenv up -d
 devenv shell dev:kit
 ```
 
-Or use the LeptosKit CLI (`leptoskit`, or `lk`) directly from the repository
-root:
+To use the CLI directly, run these commands from the root in `devenv shell`.
 
 ```sh
 lk doctor

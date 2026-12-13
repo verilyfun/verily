@@ -132,6 +132,9 @@ jobs:
           rustup toolchain install "$toolchain" --profile minimal
           rustup target add --toolchain "$toolchain" wasm32-unknown-unknown
 
+      - name: Build the browser client
+        run: cargo build -p verily_app --no-default-features --features csr --target wasm32-unknown-unknown --locked
+
       - name: Build the Android guest
         run: cargo build -p verily_app --no-default-features --features android --target wasm32-unknown-unknown --locked
 

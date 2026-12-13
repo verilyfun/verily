@@ -2,16 +2,16 @@
 
 use leptoskit::component;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
+use leptoskit::reactive::GetUntracked;
+use leptoskit::reactive::ImmediateEffect;
+use leptoskit::reactive::Track;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::view;
 use leptoskit_skribble::WiredDivider;
-use reactive_graph::effect::ImmediateEffect;
-use reactive_graph::traits::GetUntracked;
-use reactive_graph::traits::Track;
 use verily_ink::sketches;
 
 use crate::chrome;
@@ -42,28 +42,31 @@ pub fn Page(navigation: &Navigation) -> Element {
 
 	// Keep the observer through redraws, but detach even an in-flight result
 	// when the request changes or the router leaves (including system Back).
-	let visit = remember("link.visit", || None::<ImmediateEffect>);
-	if visit.get_untracked().is_none() {
+	let active = remember("link.active", || false);
+	let _observer = remember("link.observer", || {
 		let navigation = navigation.clone();
-		visit.set(Some(ImmediateEffect::new_isomorphic(move || {
+		ImmediateEffect::new(move || {
+			let here = navigation.current() == Route::Link;
+			if !here && !active.get_untracked() {
+				return;
+			}
+			active.set(here);
 			approve.reset();
 			declined.set(false);
-			if navigation.current() == Route::Link {
+			if here {
 				app_slug.track();
 				redirect_uri.track();
 				state_token.track();
 			} else {
 				clear_fields();
-				visit.set(None);
 			}
-		})));
-	}
+		})
+	});
 	let pending = approve.is_pending();
 	let exchange = move || approve.data().filter(|e| !e.code.trim().is_empty());
 	let invalid = approve.is_error() || (approve.is_success() && exchange().is_none());
 	let terminal = move || declined.get() || exchange().is_some();
-	let can_decide =
-		move || visit.get_untracked().is_some() && !approve.is_pending() && !terminal();
+	let can_decide = move || active.get_untracked() && !approve.is_pending() && !terminal();
 	let slug = app_slug.get();
 	let redirect = redirect_uri.get();
 	let state = state_token.get();
@@ -76,148 +79,180 @@ pub fn Page(navigation: &Navigation) -> Element {
 	let show_instructions = !ready && !terminal();
 	let back_button = || {
 		let back = navigation.clone();
-		view! {
-			<chrome::Quiet
-				label=l10n.verify_request_back_to_verily()
-				on_press=move || back.replace(Route::Do)
-				seed=867
-			/>
-		}
+		chrome::Quiet::builder()
+			.label(l10n.verify_request_back_to_verily())
+			.on_press(move || back.replace(Route::Do))
+			.seed(867)
+			.build()
 	};
 
-	view! {
-		<chrome::Page>
-			<View class="w-full max-w-xl self-center flex flex-col gap-4">
-				<View class="gap-1">
-					<chrome::Heading text=l10n.app_link_header_title() />
-					{sketches::underline(112.0, 849, Role::Review.tone())}
-					{show_instructions.then(|| view! {
-						<View class=theme::STACK>
-							<chrome::Body text=l10n.app_link_instructions() />
-							{back_button()}
-						</View>
-					})}
-				</View>
-				{if let Some(exchange) = exchange() {
-					view! {
-						<chrome::Card seed=859>
-							<chrome::Title text=l10n.action_link_code_title(&exchange.app_name) />
-							{code_text(exchange.code)}
-							<chrome::Body text=l10n.action_link_code_body(&exchange.app_name) />
-						</chrome::Card>
-					}
-				} else if declined.get() {
-					view! {
-						<chrome::Card seed=861>
-							<chrome::Title text=l10n.app_link_declined_title() />
-							<chrome::Body text=l10n.app_link_declined_body(&display_app) />
-						</chrome::Card>
-					}
-				} else {
-					view! {
-						<View class="gap-4">
-							<View class=theme::STACK>
-								<chrome::Field
-									label=l10n.app_link_slug_label()
-									placeholder=l10n.app_link_slug_hint()
-									value=slug.clone()
-									disabled=pending
-									on_change=move |next| {
-										if can_decide() {
-											app_slug.set(next.trim().to_owned());
-										}
-									}
-									seed=853
-								/>
-								<chrome::Field
-									label=l10n.apps_redirect_label()
-									placeholder=l10n.apps_redirect_hint()
-									value=redirect.clone()
-									disabled=pending
-									on_change=move |next| {
-										if can_decide() {
-											redirect_uri.set(next.trim().to_owned());
-										}
-									}
-									seed=855
-								/>
-							</View>
-							{ready.then(|| view! {
-								<chrome::RoleCard role=Role::Review seed=851>
-									<chrome::Label text=l10n.app_link_destination() />
-									<Text
-										class=format!("w-full min-w-0 text-sm leading-[1.45] {} {}", theme::NUMERAL, theme::ink())
-										aria_label=redirect.clone()
-									>
-										{destination_preview(redirect.trim())}
-									</Text>
-									<chrome::Body text=l10n.app_link_how(&display_app) />
-									<WiredDivider seed=852 theme=theme::PEN />
-									<chrome::Title text=l10n.verify_request_shared_heading(&display_app) />
-									<chrome::Body text=l10n.app_link_shares_subject(&display_app) />
-									<chrome::Body text=l10n.app_link_shares_nothing_else() />
-								</chrome::RoleCard>
-							})}
-							{invalid.then(|| view! {
-								<chrome::Card seed=857>
-									<chrome::Title text=l10n.app_link_invalid_title() />
-									<chrome::Body text=l10n.app_link_invalid_body() />
-								</chrome::Card>
-							})}
-							{ready.then(|| view! {
-								<View class=theme::STACK>
-									<chrome::Primary
-										label=l10n.app_link_approve(&display_app)
-										disabled=pending
-											|| slug.trim().is_empty()
-											|| redirect.trim().is_empty()
-										on_press=move || {
-											// A prefill may have changed since this button was drawn.
-											if !can_decide()
-												|| app_slug.get() != slug
-												|| redirect_uri.get() != redirect
-												|| state_token.get() != state
-											{
-												return;
-											}
-											approve.mutate(ApproveAppLink {
-												app_slug: slug.trim().to_owned(),
-												redirect_uri: redirect.trim().to_owned(),
-												state: (!state.trim().is_empty()).then(|| state.clone()),
-											});
-										}
-										seed=863
-									/>
-									<chrome::Quiet
-										label=l10n.app_link_decline()
-										disabled=pending
-										on_press=move || {
-											if can_decide() {
-												declined.set(true);
-											}
-										}
-										seed=865
-									/>
-								</View>
-							})}
-						</View>
-					}
-				}}
-				{terminal().then(|| view! {
-					<chrome::Quiet
-						label=l10n.editor_start_over()
-						on_press=move || {
-							if terminal() {
-								clear_fields();
-							}
-						}
-						seed=869
-					/>
-				})}
-				{(!show_instructions).then(back_button)}
-			</View>
-		</chrome::Page>
-	}
+	chrome::Page::builder()
+		.children(
+			Fragment::new().with(
+				View()
+					.class("w-full max-w-xl self-center flex flex-col gap-4")
+					.child(
+						View()
+							.class("gap-1")
+							.child(chrome::Heading(l10n.app_link_header_title(), None))
+							.child(sketches::underline(112.0, 849, Role::Review.tone()))
+							.children(show_instructions.then(|| {
+								View()
+									.class(theme::STACK)
+									.child(chrome::Body(l10n.app_link_instructions()))
+									.child(back_button())
+							})),
+					)
+					.children(Fragment::new().with(if let Some(exchange) = exchange() {
+						chrome::Card(
+							859,
+							Fragment::new()
+								.with(chrome::Title(
+									l10n.action_link_code_title(&exchange.app_name),
+								))
+								.with(code_text(exchange.code))
+								.with(chrome::Body(l10n.action_link_code_body(&exchange.app_name))),
+						)
+					} else if declined.get() {
+						chrome::Card(
+							861,
+							Fragment::new()
+								.with(chrome::Title(l10n.app_link_declined_title()))
+								.with(chrome::Body(l10n.app_link_declined_body(&display_app))),
+						)
+					} else {
+						View()
+							.class("gap-4")
+							.child(
+								View()
+									.class(theme::STACK)
+									.child(
+										chrome::Field::builder()
+											.label(l10n.app_link_slug_label())
+											.placeholder(l10n.app_link_slug_hint())
+											.value(slug.clone())
+											.disabled(pending)
+											.on_change(move |next| {
+												if can_decide() {
+													app_slug.set(next.trim().to_owned());
+												}
+											})
+											.seed(853)
+											.build(),
+									)
+									.child(
+										chrome::Field::builder()
+											.label(l10n.apps_redirect_label())
+											.placeholder(l10n.apps_redirect_hint())
+											.value(redirect.clone())
+											.disabled(pending)
+											.on_change(move |next| {
+												if can_decide() {
+													redirect_uri.set(next.trim().to_owned());
+												}
+											})
+											.seed(855)
+											.build(),
+									),
+							)
+							.children(ready.then(|| {
+								chrome::RoleCard(
+									Role::Review,
+									851,
+									Fragment::new()
+										.with(chrome::Label(l10n.app_link_destination()))
+										.with(
+											Text(destination_preview(redirect.trim()))
+												.class(format!(
+													"w-full min-w-0 text-sm leading-[1.45] {} {}",
+													theme::NUMERAL,
+													theme::ink()
+												))
+												.aria_label(redirect.clone()),
+										)
+										.with(chrome::Body(l10n.app_link_how(&display_app)))
+										.with(
+											WiredDivider::builder()
+												.seed(852)
+												.theme(theme::PEN)
+												.build(),
+										)
+										.with(chrome::Title(
+											l10n.verify_request_shared_heading(&display_app),
+										))
+										.with(chrome::Body(
+											l10n.app_link_shares_subject(&display_app),
+										))
+										.with(chrome::Body(l10n.app_link_shares_nothing_else())),
+								)
+							}))
+							.children(invalid.then(|| {
+								chrome::Card(
+									857,
+									Fragment::new()
+										.with(chrome::Title(l10n.app_link_invalid_title()))
+										.with(chrome::Body(l10n.app_link_invalid_body())),
+								)
+							}))
+							.children(ready.then(|| {
+								View()
+									.class(theme::STACK)
+									.child(
+										chrome::Primary::builder()
+											.label(l10n.app_link_approve(&display_app))
+											.disabled(
+												pending
+													|| slug.trim().is_empty()
+													|| redirect.trim().is_empty(),
+											)
+											.on_press(move || {
+												// A prefill may have changed since this button was drawn.
+												if !can_decide()
+													|| app_slug.get() != slug
+													|| redirect_uri.get() != redirect
+													|| state_token.get() != state
+												{
+													return;
+												}
+												approve.mutate(ApproveAppLink {
+													app_slug: slug.trim().to_owned(),
+													redirect_uri: redirect.trim().to_owned(),
+													state: (!state.trim().is_empty())
+														.then(|| state.clone()),
+												});
+											})
+											.seed(863)
+											.build(),
+									)
+									.child(
+										chrome::Quiet::builder()
+											.label(l10n.app_link_decline())
+											.disabled(pending)
+											.on_press(move || {
+												if can_decide() {
+													declined.set(true);
+												}
+											})
+											.seed(865)
+											.build(),
+									)
+							}))
+					}))
+					.children(terminal().then(|| {
+						chrome::Quiet::builder()
+							.label(l10n.editor_start_over())
+							.on_press(move || {
+								if terminal() {
+									clear_fields();
+								}
+							})
+							.seed(869)
+							.build()
+					}))
+					.children((!show_instructions).then(back_button)),
+			),
+		)
+		.build()
 }
 
 // Allow even an unbroken path to wrap. The field and the approval keep the exact URI.
@@ -238,9 +273,9 @@ mod tests {
 	use crate::model::AppLinkExchangeView;
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::MutationScope;
+	use leptoskit::reactive::Owner;
 	use leptoskit::rpc::FnError;
 	use leptoskit_testing::{Finder, WidgetTester};
-	use reactive_graph::owner::Owner;
 
 	#[test]
 	fn consent_survives_redraws_but_never_follows_a_new_request() {

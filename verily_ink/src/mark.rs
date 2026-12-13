@@ -9,9 +9,9 @@ use leptoskit::native::StrokeScaling;
 use leptoskit::native::VectorPath;
 use leptoskit::native::VectorScaling;
 use leptoskit::native::ViewBox;
+use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Vector;
 use leptoskit::prelude::View;
-use leptoskit::view;
 use leptoskit_skribble::Tone;
 
 use crate::brand::INK_TONE;
@@ -44,13 +44,9 @@ fn pin_check(size: f32, width: f32, label: Option<&str>) -> Element {
 	// The cut extends beyond the rim along the flick's centreline.
 	let flick = layer(STAMP, pen(MARK_FLICK, width));
 	let class = format!("relative w-[{size}px] h-[{size}px]");
-	let frame = view! {
-		<View class=class>
-			{pin}
-			{knockout}
-			{flick}
-		</View>
-	};
+	let frame = View()
+		.class(class)
+		.children(Fragment::new().with(pin).with(knockout).with(flick));
 	match label {
 		Some(label) => frame.aria_label(label.to_owned()),
 		None => frame.aria_hidden(true),
@@ -82,12 +78,9 @@ fn lettering(size: f32) -> Element {
 	let stamp = vector_layer(art, STAMP)
 		.path(pen(CHECK_V, 18.0))
 		.path(VectorPath::new(dot).fill(Paint::CurrentColor));
-	view! {
-		<View class=class>
-			{ink}
-			{stamp}
-		</View>
-	}
+	View()
+		.class(class)
+		.children(Fragment::new().with(ink).with(stamp))
 }
 
 /// The pin-check beside the wordmark, announced once as `label` or "Verily".
@@ -95,12 +88,10 @@ fn lettering(size: f32) -> Element {
 pub fn lockup(mark_size: f32, label: Option<&str>) -> Element {
 	let word_size = (mark_size * 0.75).max(16.0);
 	// The pin's right margin already leaves the gap before the check-v.
-	let row = view! {
-		<View class="flex-row items-center">
-			{pin_check(mark_size, MARK_PEN as f32, None)}
-			{lettering(word_size)}
-		</View>
-	};
+	let row = View()
+		.class("flex-row items-center")
+		.child(pin_check(mark_size, MARK_PEN as f32, None))
+		.child(lettering(word_size));
 	row.role(Role::Img).aria_label(label.unwrap_or("Verily"))
 }
 
@@ -121,9 +112,10 @@ fn vector_layer(view_box: ViewBox, tone: Tone) -> Element {
 		"absolute top-0 left-0 w-full h-full {}",
 		tone_class("text", tone)
 	);
-	view! {
-		<Vector view_box=view_box scaling=VectorScaling::Fit class=class aria_hidden=true />
-	}
+	Vector(view_box)
+		.scaling(VectorScaling::Fit)
+		.class(class)
+		.aria_hidden(true)
 }
 
 fn pen(data: &str, width: f32) -> VectorPath {

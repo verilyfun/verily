@@ -6,10 +6,10 @@
 use leptoskit::component;
 use leptoskit::prelude::Children;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Pressable;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
-use leptoskit::view;
 use leptoskit_router::navigators::Stack;
 use leptoskit_router::navigators::StackGesture;
 use leptoskit_skribble::SkribblePage;
@@ -36,27 +36,32 @@ pub fn Layout(children: Children, navigation: &Navigation, route: &Route) -> Ele
 	let back = (!roots && navigation.can_go_back()).then(|| {
 		let l10n = use_l10n();
 		let back = navigation.clone();
-		view! {
-			<View class=format!("{} pt-3 sm:pt-6", theme::COLUMN)>
-				<Pressable
-					accessibility_label=l10n.action_back()
-					class=format!("self-start flex-row items-center gap-2 min-h-11 min-w-11 max-w-full {}", theme::PRESS)
-					on:press=move || {
+		View()
+			.class(format!("{} pt-3 sm:pt-6", theme::COLUMN))
+			.child(
+				Pressable(l10n.action_back())
+					.class(format!(
+						"self-start flex-row items-center gap-2 min-h-11 min-w-11 max-w-full {}",
+						theme::PRESS
+					))
+					.on_press(move || {
 						back.back();
-					}
-				>
-					{sketches::arrow_back(28.0, 41)}
-					<Text class=format!("shrink {} {}", theme::LABEL, theme::ink())>
-						{l10n.action_back()}
-					</Text>
-				</Pressable>
-			</View>
-		}
+					})
+					.child(sketches::arrow_back(28.0, 41))
+					.child(Text(l10n.action_back()).class(format!(
+						"shrink {} {}",
+						theme::LABEL,
+						theme::ink()
+					))),
+			)
 	});
-	view! {
-		<SkribblePage theme=theme::PEN class=format!("{} {}", theme::PAPER, theme::TYPE)>
-			{back}
-			<View class=theme::PANE>{children}</View>
-		</SkribblePage>
-	}
+	SkribblePage::builder()
+		.theme(theme::PEN)
+		.class(format!("{} {}", theme::PAPER, theme::TYPE))
+		.children(
+			Fragment::new()
+				.with(back)
+				.with(View().class(theme::PANE).children(children)),
+		)
+		.build()
 }

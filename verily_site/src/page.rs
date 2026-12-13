@@ -15,9 +15,9 @@ const DESCRIPTION: &str = "Post an action that has to happen somewhere real. Any
                            with proof filmed live on their phone. Verily checks the proof, and \
                            the reward pays out of escrow.";
 
-/// Renders a leptoskit element into the leptos page.
-fn ink(element: Element) -> AnyView {
-	leptoskit::web::render(element)
+/// Only the site's own sketches cross into the static Leptos markup as HTML.
+fn ink(element: Element) -> impl IntoView {
+	leptos::tachys::html::InertElement::new(leptoskit::web::render_element_to_string(element))
 }
 
 /// The whole document, from `<!doctype html>` to `</html>`.

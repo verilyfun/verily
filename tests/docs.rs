@@ -775,57 +775,89 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 		);
 	}
 
-	let leptoskit_rev =
-		extract_nix_binding(&devenv_nix, "leptoskitRev").expect("leptoskitRev in devenv.nix");
-	assert_eq!(
-		leptoskit_rev.len(),
-		40,
-		"leptoskitRev in devenv.nix must be a full 40-char commit SHA"
+	let version = extract_nix_binding(&devenv_nix, "leptoskitVersion")
+		.expect("leptoskitVersion in devenv.nix");
+	assert!(
+		dockerfile
+			.lines()
+			.any(|line| line == format!("ARG LEPTOSKIT_VERSION={version}"))
+			&& dockerfile.contains(
+				r#"cargo install leptoskit_cli --version "${LEPTOSKIT_VERSION}" --locked"#
+			),
+		"Dockerfile must install leptoskit_cli {version}"
 	);
 	assert!(
-		leptoskit_rev.chars().all(|c| c.is_ascii_hexdigit()),
-		"leptoskitRev in devenv.nix must be hexadecimal"
+		release_yml.contains(&format!(
+			"cargo install leptoskit_cli --version {version} --locked"
+		)),
+		"release.yml must install leptoskit_cli {version}"
 	);
 	assert!(
-		dockerfile.contains(&format!("LEPTOSKIT_REV={leptoskit_rev}")),
-		"Dockerfile must install leptoskit {leptoskit_rev} like devenv.nix"
-	);
-	assert!(
-		release_yml.contains(&format!("--rev {leptoskit_rev}")),
-		".github/workflows/release.yml must install leptoskit {leptoskit_rev} like devenv.nix"
-	);
-	assert!(
-		devenv_nix.contains("leptoskitCliRoot = \".devlogs/lk-${leptoskitRev}\";"),
-		"devenv.nix must key the project-local CLI root by leptoskitRev"
-	);
-	assert!(
-		devenv_nix.contains("\"cli:install\""),
-		"devenv.nix must provide cli:install for the project-local CLI"
+		devenv_nix.contains(r#"leptoskitCliRoot = ".devlogs/lk-${leptoskitVersion}";"#)
+			&& devenv_nix.contains("\"cli:install\"")
+			&& devenv_nix.contains(
+				"mbx install --version ${leptoskitVersion} --locked --root ${leptoskitCliRoot} leptoskit_cli"
+			),
+		"devenv.nix must install the project-local CLI by version"
 	);
 
-	let mut leptoskit_git_revs = BTreeSet::new();
+	let mut pins = BTreeSet::new();
 	for line in cargo_toml.lines() {
-		if line.contains("https://github.com/leptoskit/leptoskit")
-			&& let Some((_, rest)) = line.split_once("rev = \"")
-			&& let Some((rev, _)) = rest.split_once('"')
-		{
-			leptoskit_git_revs.insert(rev.to_owned());
+		let Some((name, spec)) = line.split_once(" = ") else {
+			continue;
+		};
+		if is_leptoskit(name) && !spec.contains("workspace = true") {
+			assert!(
+				spec.contains(&format!("version = \"={version}\""))
+					&& !spec.contains("git =")
+					&& !spec.contains("path ="),
+				"{name} must use crates.io version ={version}"
+			);
+			pins.insert(name);
 		}
 	}
-	assert_eq!(
-		leptoskit_git_revs.len(),
-		1,
-		"every leptoskit dependency and [patch.crates-io] entry in Cargo.toml must share one release commit"
-	);
-	let cargo_rev = leptoskit_git_revs.iter().next().expect("one leptoskit pin");
-	assert_eq!(
-		cargo_rev.len(),
-		40,
-		"the leptoskit pin in Cargo.toml must be a full 40-char commit SHA"
-	);
-	assert_eq!(
-		cargo_rev.as_str(),
-		leptoskit_rev.as_str(),
-		"devenv.nix, Dockerfile, release.yml and Cargo.toml must pin one leptoskit commit"
-	);
+	for required in ["leptoskit", "leptoskit_bridge", "solana_kit_leptoskit"] {
+		assert!(pins.contains(required), "missing {required} workspace pin");
+	}
+}
+
+fn is_leptoskit(name: &str) -> bool {
+	name == "leptoskit" || name.starts_with("leptoskit_") || name == "solana_kit_leptoskit"
+}
+
+#[test]
+fn locked_leptoskit_crates_share_one_registry_release() {
+	let root = repo_root();
+	let nix = fs::read_to_string(root.join("devenv.nix")).unwrap();
+	let version = extract_nix_binding(&nix, "leptoskitVersion").unwrap();
+	let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+	let mut crates = BTreeSet::new();
+	for package in lock.split("[[package]]").skip(1) {
+		let package = format!("[package]{package}");
+		let name = extract_toml_string(&package, "package", "name").unwrap();
+		if is_leptoskit(&name) {
+			assert_eq!(
+				extract_toml_string(&package, "package", "version").as_ref(),
+				Some(&version),
+				"{name}"
+			);
+			assert_eq!(
+				extract_toml_string(&package, "package", "source").as_deref(),
+				Some("registry+https://github.com/rust-lang/crates.io-index"),
+				"{name} must come from crates.io"
+			);
+			assert!(crates.insert(name.clone()), "duplicate {name}");
+		}
+	}
+	for required in [
+		"leptoskit",
+		"leptoskit_bridge",
+		"leptoskit_native",
+		"solana_kit_leptoskit",
+	] {
+		assert!(
+			crates.contains(required),
+			"missing {required} in Cargo.lock"
+		);
+	}
 }

@@ -3,6 +3,7 @@
 use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
+use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::use_query;
@@ -10,7 +11,6 @@ use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
-use leptoskit::view;
 use verily_ink::sketches;
 
 use crate::chrome;
@@ -41,11 +41,11 @@ pub fn Page(route: &VerifyRequest, navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
 	let request_id = route.request.clone();
 	if request_id.trim().is_empty() {
-		return view! {
-			<chrome::Page>
-				<chrome::Heading text=l10n.verify_request_not_found_title() />
-			</chrome::Page>
-		};
+		return chrome::Page::builder()
+			.children(
+				Fragment::new().with(chrome::Heading(l10n.verify_request_not_found_title(), None)),
+			)
+			.build();
 	}
 	let request = use_rpc_query(move || GetVerificationRequest {
 		request_id: request_id.clone(),
@@ -96,130 +96,162 @@ pub fn Page(route: &VerifyRequest, navigation: &Navigation) -> Element {
 			})
 	});
 	let nav_home = navigation.clone();
-	view! {
-		<chrome::Page>
-			<View class="w-full max-w-xl self-center flex flex-col gap-4">
-				<View class="flex flex-col gap-1">
-					<chrome::Heading text=l10n.verify_request_header_title() />
-					{sketches::underline(144.0, 881, Role::Review.tone())}
-				</View>
-				<View class="w-full min-w-0">
-					{Show(
-						move || request.is_loading(),
-						move || view! { <chrome::Loading text=l10n.verify_request_loading() /> },
-					)}
-					{Show(
-						move || request.is_error(),
-						move || {
-							view! {
-								<chrome::Failed
-									title=l10n.verify_request_load_failed_title()
-									retry=l10n.dialog_retry()
-									on_retry=move || {
-										request.refetch();
-									}
-								/>
-							}
-						},
-					)}
-					{For(
-						move || current().into_iter().collect::<Vec<_>>(),
-						move |item: &VerificationRequestView| {
-							(item.id.clone(), item.status.clone(), item.action_id.clone(), pending(), failed())
-						},
-						move |item| {
-							let l10n = use_l10n();
-							let seed = chrome::seed_for(&item.id);
-							let accept_id = item.id.clone();
-							let decline_id = item.id.clone();
-							let action_id = item.action_id.clone();
-							let back = nav_home.clone();
-							view! {
-								<View class="gap-6">
-									<View class="gap-1">
-										<chrome::Label text=l10n.verify_request_from(&item.app_name) />
-										<chrome::Title text=item.action_title.clone() />
-									</View>
-									{if item.status == "open" {
-										view! {
-											<View class=theme::STACK>
-												{For(
-													move || detail.data().filter(|action| action.id == action_id).into_iter().collect::<Vec<_>>(),
-													|action: &ActionDetail| action.id.clone(),
-													action_scope,
-												)}
-												<chrome::RoleCard role=Role::Review seed=seed>
-													<chrome::Title text=l10n.verify_request_shared_heading(&item.app_name) />
-													<chrome::Body text=l10n.verify_request_shares_result() />
-													<chrome::Body text=l10n.verify_request_shares_subject(&item.app_name) />
-												</chrome::RoleCard>
-												{failed().then(|| view! { <chrome::Body text=l10n.review_save_failed() /> })}
-												<chrome::Primary
-													label=l10n.verify_request_accept()
-													disabled=pending()
-													on_press=move || {
-														if !can_decide(&accept_id) {
-															return;
-														}
-														start.mutate(StartVerificationRequest {
-															request_id: accept_id.clone(),
-														});
-													}
-													seed=seed + 2
-												/>
-												<chrome::Quiet
-													label=l10n.verify_request_decline()
-													disabled=pending()
-													on_press=move || {
-														if !can_decide(&decline_id) {
-															return;
-														}
-														cancel.mutate(CancelVerificationRequest {
-															request_id: decline_id.clone(),
-														});
-													}
-													seed=seed + 3
-												/>
-											</View>
-										}
-									} else {
-										let (title, body) = match item.status.as_str() {
-											"cancelled" => (l10n.verify_request_declined_title(), None),
-											"expired" => (
-												l10n.verify_request_expired_title(),
-												Some(l10n.verify_request_expired_body(&item.app_name)),
-											),
-											"in_progress" => (l10n.attempt_status_collecting_evidence(), None),
-											"verified" => (l10n.action_verified_title(), None),
-											"rejected" => (l10n.attempt_status_rejected(), None),
-											_ => (
-												l10n.verify_request_closed_title(),
-												Some(l10n.verify_request_closed_body(&item.app_name)),
-											),
-										};
-										view! {
-											<View class=theme::STACK>
-												<chrome::Card seed=seed>
-													{(item.status == "verified").then(|| sketches::stamp(88.0, seed + 1))}
-													<chrome::Title text=title />
-													{body.map(|text| view! { <chrome::Body text=text /> })}
-												</chrome::Card>
-												<chrome::Quiet
-													label=l10n.verify_request_back_to_verily()
-													on_press=move || back.replace(Route::Do)
-													seed=seed + 4
-												/>
-											</View>
-										}
-									}}
-								</View>
-							}
-						},
-					).class(theme::STACK)}
-				</View>
-			</View>
-		</chrome::Page>
-	}
+	chrome::Page::builder()
+		.children(
+			Fragment::new().with(
+				View()
+					.class("w-full max-w-xl self-center flex flex-col gap-4")
+					.child(
+						View()
+							.class("flex flex-col gap-1")
+							.child(chrome::Heading(l10n.verify_request_header_title(), None))
+							.child(sketches::underline(144.0, 881, Role::Review.tone())),
+					)
+					.child(
+						View()
+							.class("w-full min-w-0")
+							.child(Show(
+								move || request.is_loading(),
+								move || chrome::Loading(l10n.verify_request_loading()),
+							))
+							.child(Show(
+								move || request.is_error(),
+								move || {
+									chrome::Failed(
+										l10n.verify_request_load_failed_title(),
+										l10n.dialog_retry(),
+										move || {
+											request.refetch();
+										},
+									)
+								},
+							))
+							.child(
+								For(
+									move || current().into_iter().collect::<Vec<_>>(),
+									move |item: &VerificationRequestView| {
+										(item.id.clone(), item.status.clone(), item.action_id.clone(), pending(), failed())
+									},
+									move |item| {
+										let l10n = use_l10n();
+										let seed = chrome::seed_for(&item.id);
+										let accept_id = item.id.clone();
+										let decline_id = item.id.clone();
+										let action_id = item.action_id.clone();
+										let back = nav_home.clone();
+										View()
+											.class("gap-6")
+											.child(
+												View()
+													.class("gap-1")
+													.child(chrome::Label(
+														l10n.verify_request_from(&item.app_name),
+													))
+													.child(chrome::Title(item.action_title.clone())),
+											)
+											.children(Fragment::new().with(if item.status == "open" {
+												View()
+													.class(theme::STACK)
+													.child(For(
+														move || detail.data().filter(|action| action.id == action_id).into_iter().collect::<Vec<_>>(),
+														|action: &ActionDetail| action.id.clone(),
+														action_scope,
+													))
+													.child(chrome::RoleCard(
+														Role::Review,
+														seed,
+														Fragment::new()
+															.with(chrome::Title(
+																l10n.verify_request_shared_heading(
+																	&item.app_name,
+																),
+															))
+															.with(chrome::Body(
+																l10n.verify_request_shares_result(),
+															))
+															.with(chrome::Body(
+																l10n.verify_request_shares_subject(
+																	&item.app_name,
+																),
+															)),
+													))
+													.children(failed().then(|| chrome::Body(
+														l10n.review_save_failed(),
+													)))
+													.child(
+														chrome::Primary::builder()
+															.label(l10n.verify_request_accept())
+															.disabled(pending())
+															.on_press(move || {
+																if !can_decide(&accept_id) {
+																	return;
+																}
+																start.mutate(StartVerificationRequest {
+																	request_id: accept_id.clone(),
+																});
+															})
+															.seed(seed + 2)
+															.build(),
+													)
+													.child(
+														chrome::Quiet::builder()
+															.label(l10n.verify_request_decline())
+															.disabled(pending())
+															.on_press(move || {
+																if !can_decide(&decline_id) {
+																	return;
+																}
+																cancel.mutate(CancelVerificationRequest {
+																	request_id: decline_id.clone(),
+																});
+															})
+															.seed(seed + 3)
+															.build(),
+													)
+											} else {
+												let (title, body) = match item.status.as_str() {
+													"cancelled" => (l10n.verify_request_declined_title(), None),
+													"expired" => (
+														l10n.verify_request_expired_title(),
+														Some(l10n.verify_request_expired_body(&item.app_name)),
+													),
+													"in_progress" => (l10n.attempt_status_collecting_evidence(), None),
+													"verified" => (l10n.action_verified_title(), None),
+													"rejected" => (l10n.attempt_status_rejected(), None),
+													_ => (
+														l10n.verify_request_closed_title(),
+														Some(l10n.verify_request_closed_body(&item.app_name)),
+													),
+												};
+												View()
+													.class(theme::STACK)
+													.child(chrome::Card(
+														seed,
+														Fragment::new()
+															.with(
+																(item.status == "verified").then(
+																	|| sketches::stamp(88.0, seed + 1),
+																),
+															)
+															.with(chrome::Title(title))
+															.with(body.map(chrome::Body)),
+													))
+													.child(
+														chrome::Quiet::builder()
+															.label(l10n.verify_request_back_to_verily())
+															.on_press(move || back.replace(Route::Do))
+															.seed(seed + 4)
+															.build(),
+													)
+											}))
+									},
+								)
+								.class(theme::STACK),
+							),
+					),
+			),
+		)
+		.build()
 }
 
 /// Only show what the action actually specifies, without coordinates or a
@@ -241,27 +273,25 @@ fn action_scope(action: ActionDetail) -> Element {
 				ProofKind::App => l10n.review_kind_external_app(),
 				ProofKind::Note => l10n.review_kind_note(),
 			};
-			view! {
-				<chrome::ProofRow
-					text=proof.title
-					detail=kind
-					outcome=chrome::Outcome::Open
-					seed=chrome::seed_for(&proof.id)
-				/>
-			}
+			chrome::ProofRow::builder()
+				.text(proof.title)
+				.detail(kind)
+				.outcome(chrome::Outcome::Open)
+				.seed(chrome::seed_for(&proof.id))
+				.build()
 		})
 		.collect::<Vec<_>>();
-	view! {
-		<View class="w-full min-w-0 gap-2">
-			{(!action.place_name.trim().is_empty()).then(|| view! {
-				<View class="flex flex-row items-center gap-2">
-					{sketches::pin(22.0, seed)}
-					<View class="flex-1 min-w-0">
-						<chrome::Label text=action.place_name />
-					</View>
-				</View>
-			})}
-			{proofs}
-		</View>
-	}
+	View()
+		.class("w-full min-w-0 gap-2")
+		.children((!action.place_name.trim().is_empty()).then(|| {
+			View()
+				.class("flex flex-row items-center gap-2")
+				.child(sketches::pin(22.0, seed))
+				.child(
+					View()
+						.class("flex-1 min-w-0")
+						.child(chrome::Label(action.place_name)),
+				)
+		}))
+		.children(Fragment::new().with(proofs))
 }

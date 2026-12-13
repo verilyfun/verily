@@ -92,7 +92,7 @@ impl Shared {
 		let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
 		cache.query.provide();
 		self.l10n.provide();
-		reactive_graph::owner::provide_context(cache.state.clone());
+		leptoskit::reactive::provide_context(cache.state.clone());
 	}
 
 	fn synchronize_session(&self, session: Option<leptoskit::auth::PublicSession>) {
@@ -220,18 +220,17 @@ pub fn initial_route(path: &str) -> Route {
 /// address bar names. The server passes the request's `path`; the browser
 /// reads its own location and keeps history in step.
 #[cfg(feature = "web")]
-#[leptos::component]
-pub fn WebApp(#[prop(optional, into)] path: String) -> impl leptos::prelude::IntoView {
+pub fn web_app(path: &str) -> impl Fn() -> Element + Send + Sync + 'static {
 	#[cfg(target_arch = "wasm32")]
 	let navigation = {
 		let _ = path;
 		Navigation::from_browser().unwrap_or_else(|_| Navigation::new(Route::Index))
 	};
 	#[cfg(not(target_arch = "wasm32"))]
-	let navigation = Navigation::new(initial_route(&path));
+	let navigation = Navigation::new(initial_route(path));
 	connect();
 	let shared = Shared::new();
-	move || leptoskit::web::render(screen(&shared, &navigation))
+	move || screen(&shared, &navigation)
 }
 
 /// Hydrates the server's markup when the document's hydration script calls it.
@@ -240,7 +239,7 @@ pub fn WebApp(#[prop(optional, into)] path: String) -> impl leptos::prelude::Int
 pub fn hydrate() {
 	#[cfg(feature = "devtools")]
 	leptoskit::devtools::install(env!("CARGO_PKG_NAME"));
-	leptos::mount::hydrate_body(|| leptos::prelude::view! { <WebApp /> });
+	leptoskit::web::hydrate_element_body(web_app("/")).forget();
 }
 
 /// Mounts the client-rendered app when the browser loads its Wasm module.
@@ -249,7 +248,7 @@ pub fn hydrate() {
 pub fn start() {
 	#[cfg(feature = "devtools")]
 	leptoskit::devtools::install(env!("CARGO_PKG_NAME"));
-	leptos::mount::mount_to_body(|| leptos::prelude::view! { <WebApp /> });
+	leptoskit::web::mount_element_to_body(web_app("/")).forget();
 }
 
 /// Mounts the same app in the native Wasm runtime, at the front door.
@@ -317,7 +316,7 @@ mod session_tests {
 	use leptoskit::prelude::Get;
 	use leptoskit::prelude::Set;
 	use leptoskit::query::QueryScope;
-	use reactive_graph::owner::Owner;
+	use leptoskit::reactive::Owner;
 
 	use super::*;
 

@@ -7,6 +7,7 @@
 use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
+use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
@@ -17,7 +18,6 @@ use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
-use leptoskit::view;
 use verily_ink::sketches;
 
 use crate::chrome;
@@ -54,92 +54,117 @@ pub fn Page(navigation: &Navigation) -> Element {
 	let appeals = navigation.clone();
 	let apps = navigation.clone();
 	let settings = navigation.clone();
-	view! {
-		<chrome::Page>
-			<View class=theme::ROW>
-				<View class="grow shrink basis-64 min-w-0">
-					<chrome::Heading text=l10n.me_title() />
-				</View>
-				<chrome::Quiet
-					label=l10n.settings_title()
-					on_press=move || settings.navigate(Route::Settings)
-					seed=403
-				/>
-			</View>
-			<WalletCard wallet=wallet />
-			<View>
-				<View class="pb-3">
-					<chrome::Title text=l10n.me_attempts_title() />
-				</View>
-				{Show(
-					move || attempts.is_loading(),
-					move || view! { <chrome::Loading text=l10n.me_loading_attempts() /> },
-				)}
-				{Show(
-					move || attempts.is_error(),
-					move || {
-						view! {
-							<chrome::Failed
-								title=l10n.me_load_failed_title()
-								retry=l10n.dialog_retry()
-								on_retry=move || {
-									attempts.refetch();
-								}
-							/>
-						}
-					},
-				)}
-				{Show(
-					move || attempts.data().is_some_and(|rows| rows.is_empty()),
-					move || view! { <chrome::Muted text=l10n.me_attempts_empty() /> },
-				)}
-				{For(
-					move || attempts.data().unwrap_or_default(),
-					|row: &AttemptRow| row.id.clone(),
-					|row| view! { <AttemptTile row=row /> },
-				).class(theme::STACK)}
-			</View>
-			<View>
-				<View class="pb-3">
-					<chrome::Title text=l10n.me_payouts_title() />
-				</View>
-				{Show(
-					move || payouts.is_loading(),
-					move || view! { <chrome::Loading text=l10n.me_loading_payouts() /> },
-				)}
-				{Show(
-					move || payouts.is_error(),
-					move || view! { <chrome::Body text=l10n.me_load_failed_title() /> },
-				)}
-				{Show(
-					move || payouts.data().is_some_and(|rows| rows.is_empty()),
-					move || view! { <chrome::Muted text=l10n.me_payouts_empty() /> },
-				)}
-				{For(
-					move || payouts.data().unwrap_or_default(),
-					|row: &PayoutRow| row.id.clone(),
-					|row| view! { <PayoutTile row=row /> },
-				).class(theme::STACK)}
-			</View>
-			<View class=theme::ROW>
-				<chrome::Quiet
-					label=l10n.me_link_review()
-					on_press=move || review.navigate(Route::Reviews)
-					seed=401
-				/>
-				<chrome::Quiet
-					label=l10n.apps_title()
-					on_press=move || apps.navigate(Route::Apps)
-					seed=404
-				/>
-				<chrome::Quiet
-					label=l10n.me_link_appeals()
-					on_press=move || appeals.navigate(Route::Appeals)
-					seed=402
-				/>
-			</View>
-		</chrome::Page>
-	}
+	chrome::Page::builder()
+		.children(
+			Fragment::new()
+				.with(
+					View()
+						.class(theme::ROW)
+						.child(
+							View()
+								.class("grow shrink basis-64 min-w-0")
+								.child(chrome::Heading(l10n.me_title(), None)),
+						)
+						.child(
+							chrome::Quiet::builder()
+								.label(l10n.settings_title())
+								.on_press(move || settings.navigate(Route::Settings))
+								.seed(403)
+								.build(),
+						),
+				)
+				.with(WalletCard(wallet))
+				.with(
+					View()
+						.child(
+							View()
+								.class("pb-3")
+								.child(chrome::Title(l10n.me_attempts_title())),
+						)
+						.child(Show(
+							move || attempts.is_loading(),
+							move || chrome::Loading(l10n.me_loading_attempts()),
+						))
+						.child(Show(
+							move || attempts.is_error(),
+							move || {
+								chrome::Failed(
+									l10n.me_load_failed_title(),
+									l10n.dialog_retry(),
+									move || {
+										attempts.refetch();
+									},
+								)
+							},
+						))
+						.child(Show(
+							move || attempts.data().is_some_and(|rows| rows.is_empty()),
+							move || chrome::Muted(l10n.me_attempts_empty()),
+						))
+						.child(
+							For(
+								move || attempts.data().unwrap_or_default(),
+								|row: &AttemptRow| row.id.clone(),
+								AttemptTile,
+							)
+							.class(theme::STACK),
+						),
+				)
+				.with(
+					View()
+						.child(
+							View()
+								.class("pb-3")
+								.child(chrome::Title(l10n.me_payouts_title())),
+						)
+						.child(Show(
+							move || payouts.is_loading(),
+							move || chrome::Loading(l10n.me_loading_payouts()),
+						))
+						.child(Show(
+							move || payouts.is_error(),
+							move || chrome::Body(l10n.me_load_failed_title()),
+						))
+						.child(Show(
+							move || payouts.data().is_some_and(|rows| rows.is_empty()),
+							move || chrome::Muted(l10n.me_payouts_empty()),
+						))
+						.child(
+							For(
+								move || payouts.data().unwrap_or_default(),
+								|row: &PayoutRow| row.id.clone(),
+								PayoutTile,
+							)
+							.class(theme::STACK),
+						),
+				)
+				.with(
+					View()
+						.class(theme::ROW)
+						.child(
+							chrome::Quiet::builder()
+								.label(l10n.me_link_review())
+								.on_press(move || review.navigate(Route::Reviews))
+								.seed(401)
+								.build(),
+						)
+						.child(
+							chrome::Quiet::builder()
+								.label(l10n.apps_title())
+								.on_press(move || apps.navigate(Route::Apps))
+								.seed(404)
+								.build(),
+						)
+						.child(
+							chrome::Quiet::builder()
+								.label(l10n.me_link_appeals())
+								.on_press(move || appeals.navigate(Route::Appeals))
+								.seed(402)
+								.build(),
+						),
+				),
+		)
+		.build()
 }
 
 /// Where rewards go: linked or not, in plain words, with the way to link one
@@ -167,41 +192,46 @@ fn WalletCard(wallet: QueryHandle<WalletLink, FnError>) -> Element {
 		l10n.me_wallet_link()
 	};
 	let button = if can_link && linked {
-		Some(view! {
-			<chrome::Quiet
-				label=label
-				disabled=busy
-				on_press=move || press_wallet_link(linking, fault, linked_here, wallet)
-				seed=407
-			/>
-		})
+		Some(
+			chrome::Quiet::builder()
+				.label(label)
+				.disabled(busy)
+				.on_press(move || press_wallet_link(linking, fault, linked_here, wallet))
+				.seed(407)
+				.build(),
+		)
 	} else if can_link {
-		Some(view! {
-			<chrome::Primary
-				label=label
-				disabled=busy
-				on_press=move || press_wallet_link(linking, fault, linked_here, wallet)
-				seed=407
-			/>
-		})
+		Some(
+			chrome::Primary::builder()
+				.label(label)
+				.disabled(busy)
+				.on_press(move || press_wallet_link(linking, fault, linked_here, wallet))
+				.seed(407)
+				.build(),
+		)
 	} else if linked {
 		None
 	} else {
-		Some(view! { <chrome::Body text=l10n.me_wallet_unsupported() /> })
+		Some(chrome::Body(l10n.me_wallet_unsupported()))
 	};
-	view! {
-		<chrome::RoleCard role=Role::Reward seed=405>
-			<View class="flex flex-row items-center gap-3">
-				{sketches::coin(32.0, 407)}
-				<View class="flex flex-col flex-1 gap-1">
-					<chrome::Title text=l10n.me_wallet_title() />
-					<chrome::Label text=title />
-				</View>
-			</View>
-			{button}
-			{fault_line.map(|text| view! { <chrome::Body text=text /> })}
-		</chrome::RoleCard>
-	}
+	chrome::RoleCard(
+		Role::Reward,
+		405,
+		Fragment::new()
+			.with(
+				View()
+					.class("flex flex-row items-center gap-3")
+					.child(sketches::coin(32.0, 407))
+					.child(
+						View()
+							.class("flex flex-col flex-1 gap-1")
+							.child(chrome::Title(l10n.me_wallet_title()))
+							.child(chrome::Label(title)),
+					),
+			)
+			.with(button)
+			.with(fault_line.map(chrome::Body)),
+	)
 }
 
 fn press_wallet_link(
@@ -255,42 +285,40 @@ fn AttemptTile(row: AttemptRow) -> Element {
 		AttemptStatus::CapacityReached => l10n.attempt_status_capacity_reached(),
 	};
 	let status = match row.status {
-		AttemptStatus::Verified => {
-			view! {
-				<View class=theme::ROW>
-					<View class="-rotate-[8deg]">{sketches::stamp(72.0, seed + 1)}</View>
-					<chrome::Label text=words />
-				</View>
-			}
-		}
-		AttemptStatus::PendingReview => {
-			view! { <chrome::Chip role=Role::Review text=words seed=seed + 1 /> }
-		}
-		AttemptStatus::CollectingEvidence | AttemptStatus::Verifying => {
-			view! { <chrome::ProofRow text=words outcome=chrome::Outcome::Open seed=seed + 1 /> }
-		}
-		AttemptStatus::Rejected | AttemptStatus::CapacityReached => {
-			view! { <chrome::Label text=words /> }
-		}
+		AttemptStatus::Verified => View()
+			.class(theme::ROW)
+			.child(
+				View()
+					.class("-rotate-[8deg]")
+					.child(sketches::stamp(72.0, seed + 1)),
+			)
+			.child(chrome::Label(words)),
+		AttemptStatus::PendingReview => chrome::Chip(Role::Review, words, seed + 1),
+		AttemptStatus::CollectingEvidence | AttemptStatus::Verifying => chrome::ProofRow::builder()
+			.text(words)
+			.outcome(chrome::Outcome::Open)
+			.seed(seed + 1)
+			.build(),
+		AttemptStatus::Rejected | AttemptStatus::CapacityReached => chrome::Label(words),
 	};
 	let appeal = match row.appeal {
-		AppealStatus::Available => Some(view! { <AppealForm attempt_id=row.id.clone() /> }),
-		AppealStatus::Pending => Some(
-			view! { <chrome::Chip role=Role::Review text=l10n.me_appeal_pending() seed=seed + 5 /> },
-		),
-		AppealStatus::Accepted => Some(view! { <chrome::Muted text=l10n.me_appeal_accepted() /> }),
-		AppealStatus::Rejected => {
-			Some(view! { <chrome::Muted text=l10n.action_appeal_rejected() /> })
-		}
+		AppealStatus::Available => Some(AppealForm(row.id.clone())),
+		AppealStatus::Pending => Some(chrome::Chip(
+			Role::Review,
+			l10n.me_appeal_pending(),
+			seed + 5,
+		)),
+		AppealStatus::Accepted => Some(chrome::Muted(l10n.me_appeal_accepted())),
+		AppealStatus::Rejected => Some(chrome::Muted(l10n.action_appeal_rejected())),
 		AppealStatus::Unavailable => None,
 	};
-	view! {
-		<chrome::Card seed=seed>
-			<chrome::Title text=row.action_title />
-			{status}
-			{appeal}
-		</chrome::Card>
-	}
+	chrome::Card(
+		seed,
+		Fragment::new()
+			.with(chrome::Title(row.action_title))
+			.with(status)
+			.with(appeal),
+	)
 }
 
 /// The localized status already includes the amount.
@@ -308,20 +336,16 @@ fn PayoutTile(row: PayoutRow) -> Element {
 		PayoutStatus::Expired => l10n.payout_expired(&amount),
 	};
 	let outcome = match row.status {
-		PayoutStatus::HeldForReview => {
-			view! { <chrome::Chip role=Role::Review text=status seed=seed + 2 /> }
-		}
-		PayoutStatus::Released => {
-			view! { <chrome::Chip role=Role::Reward text=status seed=seed + 2 /> }
-		}
-		_ => view! { <chrome::Body text=status /> },
+		PayoutStatus::HeldForReview => chrome::Chip(Role::Review, status, seed + 2),
+		PayoutStatus::Released => chrome::Chip(Role::Reward, status, seed + 2),
+		_ => chrome::Body(status),
 	};
-	view! {
-		<chrome::Card seed=seed>
-			<chrome::Title text=row.action_title />
-			{outcome}
-		</chrome::Card>
-	}
+	chrome::Card(
+		seed,
+		Fragment::new()
+			.with(chrome::Title(row.action_title))
+			.with(outcome),
+	)
 }
 
 /// Contest one decision: the reason stays on this attempt.
@@ -351,63 +375,75 @@ fn appeal_form(
 		}),
 	);
 	if sent.get() {
-		return view! { <chrome::Chip role=Role::Review text=l10n.me_appeal_pending() seed=209 /> };
+		return chrome::Chip(Role::Review, l10n.me_appeal_pending(), 209);
 	}
 	if !open.get() {
-		return view! {
-			<View class=theme::STACK>
-				<chrome::Body text=l10n.action_appeal_invite() />
-				<chrome::Quiet label=l10n.me_appeal() seed=201 on_press=move || open.set(true) />
-			</View>
-		};
+		return View()
+			.class(theme::STACK)
+			.child(chrome::Body(l10n.action_appeal_invite()))
+			.child(
+				chrome::Quiet::builder()
+					.label(l10n.me_appeal())
+					.seed(201)
+					.on_press(move || open.set(true))
+					.build(),
+			);
 	}
 	let pending = submit.is_pending();
 	let disabled = pending || !crate::model::valid_appeal_reason(&reason.get());
-	view! {
-		<View class=theme::STACK>
-			<chrome::Title text=l10n.me_appeal_title() />
-			<chrome::Muted text=l10n.me_appeal_body() />
-			<chrome::Field
-				label=l10n.me_appeal_reason_label()
-				placeholder=l10n.me_appeal_reason_hint()
-				value=reason.get()
-				seed=205
-				disabled=pending
-				on_change=move |next: &str| {
+	View()
+		.class(theme::STACK)
+		.child(chrome::Title(l10n.me_appeal_title()))
+		.child(chrome::Muted(l10n.me_appeal_body()))
+		.child(
+			chrome::Field::builder()
+				.label(l10n.me_appeal_reason_label())
+				.placeholder(l10n.me_appeal_reason_hint())
+				.value(reason.get())
+				.seed(205)
+				.disabled(pending)
+				.on_change(move |next: &str| {
 					if !submit.is_pending() {
 						reason.set(next.to_owned());
 					}
-				}
-			/>
-			<chrome::Muted text=l10n.me_appeal_reason_helper() />
-			<View class=theme::STACK>
-				<chrome::Primary
-					label=l10n.me_appeal_send()
-					seed=207
-					disabled=disabled
-					on_press=move || {
-						if submit.is_pending() || !crate::model::valid_appeal_reason(&reason.get()) {
-							return;
-						}
-						submit.mutate(SubmitAppeal {
-							attempt_id: attempt_id.clone(),
-							reason: reason.get().trim().to_owned(),
-						});
-					}
-				/>
-				<chrome::Quiet
-					label=l10n.me_appeal_cancel()
-					seed=211
-					disabled=pending
-					on_press=move || open.set(false)
-				/>
-			</View>
-			{Show(
-				move || submit.is_error(),
-				move || view! { <chrome::Body text=l10n.me_appeal_failed() /> },
-			)}
-		</View>
-	}
+				})
+				.build(),
+		)
+		.child(chrome::Muted(l10n.me_appeal_reason_helper()))
+		.child(
+			View()
+				.class(theme::STACK)
+				.child(
+					chrome::Primary::builder()
+						.label(l10n.me_appeal_send())
+						.seed(207)
+						.disabled(disabled)
+						.on_press(move || {
+							if submit.is_pending()
+								|| !crate::model::valid_appeal_reason(&reason.get())
+							{
+								return;
+							}
+							submit.mutate(SubmitAppeal {
+								attempt_id: attempt_id.clone(),
+								reason: reason.get().trim().to_owned(),
+							});
+						})
+						.build(),
+				)
+				.child(
+					chrome::Quiet::builder()
+						.label(l10n.me_appeal_cancel())
+						.seed(211)
+						.disabled(pending)
+						.on_press(move || open.set(false))
+						.build(),
+				),
+		)
+		.child(Show(
+			move || submit.is_error(),
+			move || chrome::Body(l10n.me_appeal_failed()),
+		))
 }
 
 #[cfg(test)]
@@ -415,9 +451,8 @@ mod tests {
 	use super::*;
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::{MutationScope, QueryClient};
-	use leptoskit::view;
+	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit_testing::{Finder, WidgetTester};
-	use reactive_graph::owner::{Owner, provide_context};
 	use std::sync::{Arc, Mutex};
 
 	fn button(name: &str) -> Finder {
@@ -480,7 +515,7 @@ mod tests {
 			AppealStatus::Accepted,
 			AppealStatus::Rejected,
 		] {
-			let tester = tester(move || view! { <AttemptTile row=row(status) /> });
+			let tester = tester(move || AttemptTile(row(status)));
 			assert!(tester.find_all(&button("Appeal")).is_empty());
 			assert!(
 				tester
@@ -488,7 +523,7 @@ mod tests {
 					.is_empty()
 			);
 		}
-		let mut tester = tester(|| view! { <AttemptTile row=row(AppealStatus::Available) /> });
+		let mut tester = tester(|| AttemptTile(row(AppealStatus::Available)));
 		assert!(tester.find(&button("Appeal")).is_ok());
 		assert!(
 			tester
@@ -518,7 +553,7 @@ mod tests {
 				ListMyAttempts {}.into(),
 				Vec::new(),
 			);
-			view! { <Page navigation=&navigation /> }
+			Page::builder().navigation(&navigation).build()
 		});
 		assert!(
 			tester

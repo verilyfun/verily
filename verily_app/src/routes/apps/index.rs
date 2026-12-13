@@ -3,6 +3,7 @@
 use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
+use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
@@ -13,7 +14,6 @@ use leptoskit::query::use_mutation;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
-use leptoskit::view;
 use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 
@@ -70,121 +70,146 @@ pub fn Page(navigation: &Navigation) -> Element {
 			}),
 	);
 	let navigation = navigation.clone();
-	view! {
-		<chrome::Page>
-			<View class="w-full max-w-2xl self-center flex flex-col gap-6">
-				<View class="flex flex-col gap-1">
-					<chrome::Heading text=l10n.apps_title() />
-					{sketches::underline(110.0, 701, verily_ink::INK_TONE)}
-				</View>
-				<chrome::Body text=l10n.apps_intro_body() />
-				{created.get().map(|bundle| view! {
-					<chrome::RoleCard role=Role::Review seed=703>
-						<chrome::Title text=l10n.apps_key_title() />
-						<chrome::Body text=l10n.apps_key_warning() />
-						<chrome::Body text=l10n.apps_key_body(&bundle.app.name) />
-						{selectable_code(bundle.api_key_once, l10n.apps_key_title())}
-						<WiredDivider seed=704 theme=theme::PEN />
-						<chrome::Title text=l10n.apps_secret_title() />
-						<chrome::Body text=l10n.apps_secret_warning() />
-						<chrome::Body text=l10n.apps_secret_body(&bundle.app.name) />
-						{selectable_code(bundle.webhook_secret_once, l10n.apps_secret_title())}
-						<chrome::Quiet
-							label=l10n.apps_key_saved()
-							on_press=move || created.set(None)
-							seed=705
-						/>
-					</chrome::RoleCard>
-				})}
-				<chrome::Card seed=707>
-					<chrome::Title text=l10n.apps_register_heading() />
-					<chrome::Field
-						label=l10n.apps_name_label()
-						placeholder=l10n.apps_name_hint()
-						value=name.get()
-						on_change=move |next| name.set(next.to_owned())
-						seed=709
-					/>
-					<chrome::Field
-						label=l10n.apps_webhook_label()
-						placeholder=l10n.apps_webhook_hint()
-						value=webhook.get()
-						on_change=move |next| webhook.set(next.to_owned())
-						seed=711
-					/>
-					{webhook_preview(&webhook.get())}
-					<chrome::Muted text=l10n.apps_webhook_not_sending() />
-					<chrome::Primary
-						label=l10n.apps_register()
-						disabled=register.is_pending()
-						on_press=move || {
-							let trimmed = name.get().trim().to_owned();
-							if trimmed.is_empty() {
-								error_line.set(l10n.apps_name_required().to_owned());
-								return;
-							}
-							let slug = slug_from_name(&trimmed);
-							let webhook_url = {
-								let raw = webhook.get();
-								let t = raw.trim();
-								(!t.is_empty()).then(|| t.to_owned())
-							};
-							error_line.set(String::new());
-							register.mutate(CreateApp {
-								name: trimmed,
-								slug,
-								webhook_url,
-							});
-						}
-						seed=713
-					/>
-					{(!error_line.get().is_empty()).then(|| view! {
-						<chrome::Body text=error_line.get() />
-					})}
-				</chrome::Card>
-				<View class=theme::STACK>
-					<WiredDivider seed=715 theme=theme::PEN />
-					<chrome::Title text=l10n.apps_list_heading() />
-					<View class="w-full min-w-0">
-						{Show(
-							move || apps.is_loading(),
-							move || view! { <chrome::Loading text=l10n.apps_loading() /> },
-						)}
-						{Show(
-							move || apps.is_error(),
-							move || {
-								view! {
-									<chrome::Failed
-										title=l10n.apps_load_failed_title()
-										retry=l10n.dialog_retry()
-										on_retry=move || {
-											apps.refetch();
+	chrome::Page::builder()
+		.children(
+			Fragment::new().with(
+				View()
+					.class("w-full max-w-2xl self-center flex flex-col gap-6")
+					.child(
+						View()
+							.class("flex flex-col gap-1")
+							.child(chrome::Heading(l10n.apps_title(), None))
+							.child(sketches::underline(110.0, 701, verily_ink::INK_TONE)),
+					)
+					.child(chrome::Body(l10n.apps_intro_body()))
+					.children(created.get().map(|bundle| {
+						chrome::RoleCard(
+							Role::Review,
+							703,
+							Fragment::new()
+								.with(chrome::Title(l10n.apps_key_title()))
+								.with(chrome::Body(l10n.apps_key_warning()))
+								.with(chrome::Body(l10n.apps_key_body(&bundle.app.name)))
+								.with(selectable_code(bundle.api_key_once, l10n.apps_key_title()))
+								.with(WiredDivider::builder().seed(704).theme(theme::PEN).build())
+								.with(chrome::Title(l10n.apps_secret_title()))
+								.with(chrome::Body(l10n.apps_secret_warning()))
+								.with(chrome::Body(l10n.apps_secret_body(&bundle.app.name)))
+								.with(selectable_code(
+									bundle.webhook_secret_once,
+									l10n.apps_secret_title(),
+								))
+								.with(
+									chrome::Quiet::builder()
+										.label(l10n.apps_key_saved())
+										.on_press(move || created.set(None))
+										.seed(705)
+										.build(),
+								),
+						)
+					}))
+					.child(chrome::Card(
+						707,
+						Fragment::new()
+							.with(chrome::Title(l10n.apps_register_heading()))
+							.with(
+								chrome::Field::builder()
+									.label(l10n.apps_name_label())
+									.placeholder(l10n.apps_name_hint())
+									.value(name.get())
+									.on_change(move |next| name.set(next.to_owned()))
+									.seed(709)
+									.build(),
+							)
+							.with(
+								chrome::Field::builder()
+									.label(l10n.apps_webhook_label())
+									.placeholder(l10n.apps_webhook_hint())
+									.value(webhook.get())
+									.on_change(move |next| webhook.set(next.to_owned()))
+									.seed(711)
+									.build(),
+							)
+							.with(webhook_preview(&webhook.get()))
+							.with(chrome::Muted(l10n.apps_webhook_not_sending()))
+							.with(
+								chrome::Primary::builder()
+									.label(l10n.apps_register())
+									.disabled(register.is_pending())
+									.on_press(move || {
+										let trimmed = name.get().trim().to_owned();
+										if trimmed.is_empty() {
+											error_line.set(l10n.apps_name_required().to_owned());
+											return;
 										}
-									/>
-								}
-							},
-						)}
-						{Show(
-							move || apps.data().is_some_and(|rows| rows.is_empty()),
-							move || {
-								view! {
-									<chrome::Empty
-										title=l10n.apps_empty_title()
-										body=l10n.apps_empty_body()
-									/>
-								}
-							},
-						)}
-						{For(
-							move || apps.data().unwrap_or_default(),
-							|row: &VerilyAppRow| row.id.clone(),
-							move |row| view! { <AppCard navigation=navigation.clone() row=row /> },
-						).class(theme::STACK)}
-					</View>
-				</View>
-			</View>
-		</chrome::Page>
-	}
+										let slug = slug_from_name(&trimmed);
+										let webhook_url = {
+											let raw = webhook.get();
+											let t = raw.trim();
+											(!t.is_empty()).then(|| t.to_owned())
+										};
+										error_line.set(String::new());
+										register.mutate(CreateApp {
+											name: trimmed,
+											slug,
+											webhook_url,
+										});
+									})
+									.seed(713)
+									.build(),
+							)
+							.with(
+								(!error_line.get().is_empty())
+									.then(|| chrome::Body(error_line.get())),
+							),
+					))
+					.child(
+						View()
+							.class(theme::STACK)
+							.child(WiredDivider::builder().seed(715).theme(theme::PEN).build())
+							.child(chrome::Title(l10n.apps_list_heading()))
+							.child(
+								View()
+									.class("w-full min-w-0")
+									.child(Show(
+										move || apps.is_loading(),
+										move || chrome::Loading(l10n.apps_loading()),
+									))
+									.child(Show(
+										move || apps.is_error(),
+										move || {
+											chrome::Failed(
+												l10n.apps_load_failed_title(),
+												l10n.dialog_retry(),
+												move || {
+													apps.refetch();
+												},
+											)
+										},
+									))
+									.child(Show(
+										move || apps.data().is_some_and(|rows| rows.is_empty()),
+										move || {
+											chrome::Empty(
+												l10n.apps_empty_title(),
+												l10n.apps_empty_body(),
+												None,
+											)
+										},
+									))
+									.child(
+										For(
+											move || apps.data().unwrap_or_default(),
+											|row: &VerilyAppRow| row.id.clone(),
+											move |row| AppCard(navigation.clone(), row),
+										)
+										.class(theme::STACK),
+									),
+							),
+					),
+			),
+		)
+		.build()
 }
 
 #[component]
@@ -192,30 +217,36 @@ fn AppCard(navigation: Navigation, row: VerilyAppRow) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
 	let id = row.id.clone();
-	view! {
-		<chrome::Card seed=seed>
-			<View class="flex flex-col gap-1">
-				<chrome::Title text=row.name />
-				{plain_code(row.slug)}
-			</View>
-			<View class="flex flex-row flex-wrap items-center justify-between gap-3">
-				{app_status(row.active, seed + 1)}
-				<chrome::Quiet
-					label=l10n.hub_apps_open()
-					on_press=move || navigation.navigate(AppDetail { app: id.clone() })
-					seed=seed + 2
-				/>
-			</View>
-		</chrome::Card>
-	}
+	chrome::Card(
+		seed,
+		Fragment::new()
+			.with(
+				View()
+					.class("flex flex-col gap-1")
+					.child(chrome::Title(row.name))
+					.child(plain_code(row.slug)),
+			)
+			.with(
+				View()
+					.class("flex flex-row flex-wrap items-center justify-between gap-3")
+					.child(app_status(row.active, seed + 1))
+					.child(
+						chrome::Quiet::builder()
+							.label(l10n.hub_apps_open())
+							.on_press(move || navigation.navigate(AppDetail { app: id.clone() }))
+							.seed(seed + 2)
+							.build(),
+					),
+			),
+	)
 }
 
 pub(super) fn app_status(active: bool, seed: i64) -> Element {
 	let l10n = use_l10n();
 	if active {
-		view! { <chrome::Label text=l10n.apps_status_active() /> }
+		chrome::Label(l10n.apps_status_active())
 	} else {
-		view! { <chrome::Chip role=Role::Review text=l10n.apps_status_revoked() seed=seed /> }
+		chrome::Chip(Role::Review, l10n.apps_status_revoked(), seed)
 	}
 }
 
@@ -227,23 +258,20 @@ fn code_style() -> String {
 }
 
 pub(super) fn plain_code(value: String) -> Element {
-	view! { <Text class=code_style()>{value}</Text> }
+	Text(value).class(code_style())
 }
 
 // The web page inherits overflow-wrap: anywhere. Native labels can't always
 // be selected, so let a read-only field grow to fit the original value.
 pub(super) fn selectable_code(value: String, label: &str) -> Element {
 	if cfg!(feature = "native") {
-		view! {
-			<TextArea
-				value=value
-				read_only=true
-				autocorrect=false
-				autocomplete="off"
-				aria_label=label
-				class=code_style()
-			/>
-		}
+		TextArea()
+			.value(value)
+			.read_only(true)
+			.autocorrect(false)
+			.autocomplete("off")
+			.aria_label(label)
+			.class(code_style())
 	} else {
 		plain_code(value)
 	}

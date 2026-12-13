@@ -14,6 +14,9 @@
 //! (via `pina-rs/solana_kit`). This host only mounts what rewards exports and
 //! installs [`verily_rewards::RewardsHandle`] on each RPC identity.
 
+// The RPC job's Send check traverses the pull-check, settlement and database futures.
+#![recursion_limit = "256"]
+
 mod auth;
 pub mod jobs;
 pub mod mail;
