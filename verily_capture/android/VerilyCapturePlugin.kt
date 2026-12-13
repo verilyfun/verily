@@ -1,7 +1,9 @@
 package dev.verily.capture
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -12,11 +14,13 @@ import android.location.LocationManager
 import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.os.Build
-import android.os.SystemClock
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.UseCase
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.Quality
@@ -26,12 +30,15 @@ import androidx.camera.video.Recording
 import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import com.google.mlkit.vision.barcode.BarcodeScanner
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import dev.leptoskit.bridge.NativePlugin
 import dev.leptoskit.bridge.PluginException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -53,8 +60,7 @@ import kotlin.coroutines.resumeWithException
 /**
  * Verily live capture plugin for Android (`"verily-capture"`).
  *
- * Captures live photos, video (while forwarding camera frames to
- * `dev.leptoskit.mediapipe.MediaPipePlugin.analyzeFrame`), microphone audio,
+ * Captures live photos, video (with optional on-device movement coaching), microphone audio,
  * QR venue codes (ML Kit), bounded gyroscope+accelerometer traces, and GPS
  * fixes, then streams exact hashed files directly to server-issued upload URLs.
  * Never opens a gallery or file picker.
@@ -63,7 +69,7 @@ class VerilyCapturePlugin(
     context: Context,
 ) : NativePlugin {
     override val name: String = "verily-capture"
-    override val methods: IntArray = intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+    override val methods: IntArray = intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
 
     private val hostContext = context
     private val appContext = context.applicationContext
@@ -71,19 +77,21 @@ class VerilyCapturePlugin(
     private val capturedFiles = ConcurrentHashMap<String, StoredCapture>()
     private val analysisExecutor = Executors.newSingleThreadExecutor()
 
-    private var activeVideoRecording: Recording? = null
-    private var activeVideoFile: File? = null
-    private var activeVideoFinalized: CompletableDeferred<File>? = null
+    // LeptosKit dispatches invoke, cancellation and close on the main thread.
+    private val camera = CameraSessions()
+    private var viewer: EvidenceViewer? = null
+    private var activeVideo: Video? = null
     private var activeAudioRecorder: MediaRecorder? = null
     private var activeAudioFile: File? = null
 
     @Volatile
     private var closed = false
 
-    private data class StoredCapture(
+    private class Video(
+        val recording: Recording,
         val file: File,
-        val sha256Hex: String,
-        val mimeType: String,
+        val session: CameraSessions.Session<Unit>,
+        val tracking: MovementTracking?,
     )
 
     override suspend fun invoke(
@@ -91,6 +99,11 @@ class VerilyCapturePlugin(
         payload: ByteBuffer,
     ): ByteArray {
         if (closed) throw PluginException(PluginException.CANCELLED)
+        if (method == 10) return viewEvidence(previewSource(payload, capturedFiles))
+        if (method == 11) {
+            val debug = appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+            return viewEvidence(reviewSource(payload, debug))
+        }
         val bytes = ByteArray(payload.remaining()).also(payload::get)
         return when (method) {
             0 -> handleCapturePhoto(bytes)
@@ -103,28 +116,54 @@ class VerilyCapturePlugin(
             7 -> handleCaptureLocation(bytes)
             8 -> handleUploadCapturedFile(bytes)
             9 -> handleDiscardCapturedFile(bytes)
+            12 -> pollMovement(bytes, activeVideo?.tracking?.frames)
             else -> throw PluginException(PluginException.UNAVAILABLE)
         }
     }
 
     override fun close() {
         closed = true
-        runCatching { activeVideoRecording?.stop() }
-        runCatching { activeAudioRecorder?.stop() }
-        runCatching { activeAudioRecorder?.release() }
-        analysisExecutor.shutdown()
-        for (entry in capturedFiles.values) {
-            runCatching { entry.file.delete() }
+        viewer?.close()
+        try {
+            val video = activeVideo
+            activeVideo = null
+            try {
+                video?.recording?.stop()
+            } finally {
+                camera.close()
+                video?.file?.delete()
+            }
+        } finally {
+            activeAudioRecorder?.release()
+            activeAudioRecorder = null
+            activeAudioFile?.delete()
+            activeAudioFile = null
+            analysisExecutor.shutdown()
+            for (entry in capturedFiles.values) {
+                entry.file.delete()
+            }
+            capturedFiles.clear()
         }
-        capturedFiles.clear()
+    }
+
+    private suspend fun viewEvidence(source: EvidenceSource): ByteArray {
+        if (viewer != null || camera.isActive || activeAudioRecorder != null) throw PluginException(PluginException.BUSY)
+        val activity = hostContext as? Activity ?: throw PluginException(PluginException.UNAVAILABLE)
+        val session = EvidenceViewer(activity, source)
+        viewer = session
+        return try {
+            session.show()
+        } finally {
+            viewer = null
+        }
     }
 
     private suspend fun handleCapturePhoto(payload: ByteArray): ByteArray {
         val reader = WireReader(payload)
         val facing = reader.readU32()
         reader.finish()
+        if (facing !in 0..1) throw PluginException(PluginException.INVALID_ARGUMENT)
         requirePermission(Manifest.permission.CAMERA)
-        val owner = hostContext as? LifecycleOwner ?: throw PluginException(PluginException.UNAVAILABLE)
         val provider = cameraProvider()
         val outputFile = File(captureDir, "photo_${UUID.randomUUID()}.jpg")
         val imageCapture =
@@ -133,27 +172,26 @@ class VerilyCapturePlugin(
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 .build()
         val selector = if (facing == 1) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-        withContext(Dispatchers.Main) {
-            provider.unbindAll()
-            provider.bindToLifecycle(owner, selector, imageCapture)
-        }
-        suspendCancellableCoroutine<Unit> { cont ->
-            val opts = ImageCapture.OutputFileOptions.Builder(outputFile).build()
-            imageCapture.takePicture(
-                opts,
-                ContextCompat.getMainExecutor(appContext),
-                object : ImageCapture.OnImageSavedCallback {
-                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                        cont.resume(Unit)
-                    }
+        return captureMedia(outputFile, "image/jpeg") {
+            bindCamera<Unit>(provider, selector, CameraViewfinder.Mode.PHOTO, imageCapture).use { session ->
+                imageCapture.takePicture(
+                    ImageCapture.OutputFileOptions.Builder(outputFile).build(),
+                    ContextCompat.getMainExecutor(appContext),
+                    object : ImageCapture.OnImageSavedCallback {
+                        override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                            if (!session.result.complete(Unit)) outputFile.delete()
+                        }
 
-                    override fun onError(exception: ImageCaptureException) {
-                        cont.resumeWithException(PluginException(PluginException.NATIVE))
-                    }
-                },
-            )
+                        override fun onError(exception: ImageCaptureException) {
+                            outputFile.delete()
+                            session.result.completeExceptionally(PluginException(PluginException.NATIVE, exception))
+                        }
+                    },
+                )
+                session.result.await()
+            }
+            0
         }
-        return registerCapturedMedia(outputFile, "image/jpeg", durationMs = 0)
     }
 
     private suspend fun handleStartVideo(payload: ByteArray): ByteArray {
@@ -161,11 +199,14 @@ class VerilyCapturePlugin(
         val facing = reader.readU32()
         val maxDurationSeconds = reader.readU32()
         val cameraSessionId = reader.readU32()
-        val recordAudio = reader.readU32() == 1
+        val audioFlag = reader.readU32()
         reader.finish()
+        if (facing !in 0..1 || maxDurationSeconds !in 1..300 || cameraSessionId !in 0..2 || audioFlag !in 0..1) {
+            throw PluginException(PluginException.INVALID_ARGUMENT)
+        }
+        val recordAudio = audioFlag == 1
         requirePermission(Manifest.permission.CAMERA)
         if (recordAudio) requirePermission(Manifest.permission.RECORD_AUDIO)
-        val owner = hostContext as? LifecycleOwner ?: throw PluginException(PluginException.UNAVAILABLE)
         val provider = cameraProvider()
         val recorder =
             Recorder
@@ -173,67 +214,91 @@ class VerilyCapturePlugin(
                 .setQualitySelector(QualitySelector.from(Quality.HD))
                 .build()
         val videoCapture = VideoCapture.withOutput(recorder)
-        val analysis =
-            ImageAnalysis
-                .Builder()
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                .build()
-        analysis.setAnalyzer(analysisExecutor) { proxy ->
-            try {
-                val bitmap = proxy.toBitmap()
-                val rotation = proxy.imageInfo.rotationDegrees
-                val ts = SystemClock.elapsedRealtime()
-                forwardToMediaPipe(cameraSessionId, bitmap, rotation, facing == 1, ts)
-            } catch (_: Throwable) {
-                // MediaPipe plugin optional when tracking is not active.
-            } finally {
-                proxy.close()
-            }
-        }
+        val tracking = if (cameraSessionId == 0) null else MovementTracking(appContext, includeBall = cameraSessionId == 2)
         val selector = if (facing == 1) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
         val file = File(captureDir, "video_${UUID.randomUUID()}.mp4")
-        val finalized = CompletableDeferred<File>()
-        activeVideoFile = file
-        activeVideoFinalized = finalized
-        withContext(Dispatchers.Main) {
-            provider.unbindAll()
-            provider.bindToLifecycle(owner, selector, videoCapture, analysis)
-            var pending = videoCapture.output.prepareRecording(appContext, FileOutputOptions.Builder(file).build())
+        val session = bindCamera<Unit>(provider, selector, CameraViewfinder.Mode.VIDEO, videoCapture, tracking)
+        val events = RecordingEvents(session.result)
+        var acknowledged = false
+        try {
+            val options = FileOutputOptions.Builder(file).setDurationLimitMillis(maxDurationSeconds * 1000L).build()
+            var pending = videoCapture.output.prepareRecording(appContext, options)
             if (recordAudio) {
                 pending = pending.withAudioEnabled()
             }
-            activeVideoRecording =
+            val recording =
                 pending.start(ContextCompat.getMainExecutor(appContext)) { event ->
+                    if (event is VideoRecordEvent.Start) events.started.complete(Unit)
                     if (event is VideoRecordEvent.Finalize) {
-                        if (event.hasError()) {
-                            finalized.completeExceptionally(PluginException(PluginException.NATIVE))
-                        } else {
-                            finalized.complete(file)
+                        session.use {
+                            // CameraX reports the configured duration limit as an error.
+                            // Keep that movie for Stop, but reject an unexpected early end.
+                            val timedOut = event.error == VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED
+                            val awaitingStop = activeVideo?.session === session
+                            if (!timedOut && (awaitingStop || event.hasError())) {
+                                if (awaitingStop) activeVideo = null
+                                file.delete()
+                                events.finalized.completeExceptionally(PluginException(PluginException.NATIVE, event.cause))
+                            } else if (!events.finalized.complete(Unit)) {
+                                file.delete()
+                            }
                         }
                     }
                 }
+            activeVideo = Video(recording, file, session, tracking)
+            events.started.awaitRecordingEvent()
+            tracking?.start()
+            acknowledged = true
+        } finally {
+            if (!acknowledged) {
+                try {
+                    activeVideo?.takeIf { it.session === session }?.let {
+                        activeVideo = null
+                        it.recording.stop()
+                    }
+                } finally {
+                    session.close()
+                    file.delete()
+                }
+            }
         }
         return ByteArray(0)
     }
 
     private suspend fun handleStopVideo(payload: ByteArray): ByteArray {
         if (payload.isNotEmpty()) throw PluginException(PluginException.INVALID_ARGUMENT)
-        val recording = activeVideoRecording ?: throw PluginException(PluginException.INVALID_ARGUMENT)
-        val finalized = activeVideoFinalized ?: throw PluginException(PluginException.INVALID_ARGUMENT)
-        activeVideoRecording = null
-        activeVideoFinalized = null
-        activeVideoFile = null
-        withContext(Dispatchers.Main) { recording.stop() }
-        val file = finalized.await()
-        val durationMs = probeDurationMs(file)
-        return registerCapturedMedia(file, "video/mp4", durationMs)
+        val video = activeVideo ?: throw PluginException(PluginException.INVALID_ARGUMENT)
+        activeVideo = null
+        return captureMedia(video.file, "video/mp4") {
+            video.session.use {
+                video.tracking?.close()
+                if (!it.result.isCompleted) video.recording.stop()
+                it.result.awaitRecordingEvent()
+            }
+            withContext(Dispatchers.IO) { probeDurationMs(video.file) }
+        }
+    }
+
+    private suspend fun captureMedia(
+        file: File,
+        mimeType: String,
+        captureDurationMs: suspend () -> Int,
+    ): ByteArray {
+        var registered = false
+        try {
+            val duration = captureDurationMs()
+            return registerCapturedMedia(file, mimeType, duration).also { registered = true }
+        } finally {
+            if (!registered) file.delete()
+        }
     }
 
     private suspend fun handleStartAudio(payload: ByteArray): ByteArray {
         val reader = WireReader(payload)
         val maxDurationSeconds = reader.readU32()
         reader.finish()
+        if (maxDurationSeconds !in 1..300) throw PluginException(PluginException.INVALID_ARGUMENT)
+        if (activeAudioRecorder != null || camera.isActive || viewer != null) throw PluginException(PluginException.BUSY)
         requirePermission(Manifest.permission.RECORD_AUDIO)
         val file = File(captureDir, "audio_${UUID.randomUUID()}.m4a")
         val recorder =
@@ -243,19 +308,26 @@ class VerilyCapturePlugin(
                 @Suppress("DEPRECATION")
                 MediaRecorder()
             }
-        recorder.apply {
-            setAudioSource(MediaRecorder.AudioSource.MIC)
-            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            setAudioSamplingRate(44100)
-            setAudioEncodingBitRate(128000)
-            if (maxDurationSeconds > 0) setMaxDuration(maxDurationSeconds * 1000)
-            setOutputFile(file.absolutePath)
-            prepare()
-            start()
+        try {
+            recorder.apply {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioSamplingRate(44100)
+                setAudioEncodingBitRate(128000)
+                setMaxDuration(maxDurationSeconds * 1000)
+                setOutputFile(file.absolutePath)
+                prepare()
+                start()
+            }
+            activeAudioRecorder = recorder
+            activeAudioFile = file
+        } finally {
+            if (activeAudioRecorder !== recorder) {
+                recorder.release()
+                file.delete()
+            }
         }
-        activeAudioRecorder = recorder
-        activeAudioFile = file
         return ByteArray(0)
     }
 
@@ -265,57 +337,78 @@ class VerilyCapturePlugin(
         val file = activeAudioFile ?: throw PluginException(PluginException.INVALID_ARGUMENT)
         activeAudioRecorder = null
         activeAudioFile = null
-        withContext(Dispatchers.IO) {
-            runCatching { recorder.stop() }
-            recorder.release()
+        return captureMedia(file, "audio/mp4") {
+            try {
+                withContext(Dispatchers.IO) { recorder.stop() }
+            } finally {
+                recorder.release()
+            }
+            withContext(Dispatchers.IO) { probeDurationMs(file) }
         }
-        val durationMs = probeDurationMs(file)
-        return registerCapturedMedia(file, "audio/mp4", durationMs)
     }
 
     private suspend fun handleScanQr(payload: ByteArray): ByteArray {
         if (payload.isNotEmpty()) throw PluginException(PluginException.INVALID_ARGUMENT)
         requirePermission(Manifest.permission.CAMERA)
-        val owner = hostContext as? LifecycleOwner ?: throw PluginException(PluginException.UNAVAILABLE)
         val provider = cameraProvider()
-        val scanner = BarcodeScanning.getClient()
-        val deferred = CompletableDeferred<String>()
         val analysis =
             ImageAnalysis
                 .Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
-        analysis.setAnalyzer(analysisExecutor) { proxy ->
-            val mediaImage = proxy.image
-            if (mediaImage == null || deferred.isCompleted) {
-                proxy.close()
-                return@setAnalyzer
+        val options = BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        val code =
+            BarcodeScanning.getClient(options).use { scanner ->
+                bindCamera<String>(provider, CameraSelector.DEFAULT_BACK_CAMERA, CameraViewfinder.Mode.QR, analysis).use { session ->
+                    analysis.setAnalyzer(analysisExecutor) { proxy -> scanFrame(proxy, scanner, session) }
+                    session.result.await()
+                }
             }
-            val input = InputImage.fromMediaImage(mediaImage, proxy.imageInfo.rotationDegrees)
-            scanner
-                .process(input)
-                .addOnSuccessListener { barcodes ->
-                    val raw = barcodes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue
-                    if (raw != null && !deferred.isCompleted) {
-                        deferred.complete(raw)
-                    }
-                }.addOnCompleteListener { proxy.close() }
-        }
-        withContext(Dispatchers.Main) {
-            provider.unbindAll()
-            provider.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
-        }
-        val code = deferred.await()
-        withContext(Dispatchers.Main) { provider.unbindAll() }
         val out = WireWriter()
         out.writeBytes(code.toByteArray(Charsets.UTF_8))
         return out.toByteArray()
+    }
+
+    private fun scanFrame(
+        proxy: ImageProxy,
+        scanner: BarcodeScanner,
+        session: CameraSessions.Session<String>,
+    ) {
+        val result = session.result
+        try {
+            val mediaImage = proxy.image
+            if (mediaImage == null || result.isCompleted) {
+                proxy.close()
+                return
+            }
+            val input = InputImage.fromMediaImage(mediaImage, proxy.imageInfo.rotationDegrees)
+            scanner.process(input).addOnCompleteListener { task ->
+                try {
+                    if (task.isSuccessful) {
+                        val raw = task.result.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue
+                        if (raw != null) result.complete(raw)
+                    } else {
+                        result.completeExceptionally(PluginException(PluginException.NATIVE, task.exception))
+                    }
+                } finally {
+                    proxy.close()
+                }
+            }
+        } catch (error: RuntimeException) {
+            proxy.close()
+            result.completeExceptionally(PluginException(PluginException.NATIVE, error))
+        }
     }
 
     private suspend fun handleCaptureMotion(payload: ByteArray): ByteArray {
         val reader = WireReader(payload)
         val durationMs = reader.readU32().coerceIn(500, 30_000)
         reader.finish()
+        // Keep the first real sample per time bucket across both streams.
+        // At game rate the first 1,000 callbacks can cover only ten seconds.
+        val sampleLimit = 1_000
+        val durationUs = durationMs * 1_000L
+        val bucketUs = durationUs / sampleLimit
         val manager =
             appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
                 ?: throw PluginException(PluginException.UNAVAILABLE)
@@ -339,7 +432,8 @@ class VerilyCapturePlugin(
                     if (startNanos < 0L) startNanos = event.timestamp
                     val elapsedUs = ((event.timestamp - startNanos) / 1000L).coerceAtLeast(0L)
                     synchronized(samples) {
-                        if (samples.size < 1000 && (samples.isEmpty() || elapsedUs > samples.last()[0])) {
+                        if (elapsedUs >= durationUs) return
+                        if (samples.size < sampleLimit && (samples.isEmpty() || elapsedUs / bucketUs > samples.last()[0] / bucketUs)) {
                             samples.add(
                                 longArrayOf(
                                     elapsedUs,
@@ -425,7 +519,7 @@ class VerilyCapturePlugin(
         reader.finish()
 
         val stored = capturedFiles[fileId] ?: throw PluginException(PluginException.INVALID_ARGUMENT)
-        if (stored.sha256Hex != expectedSha256) throw PluginException(PluginException.INVALID_ARGUMENT)
+        if (stored.sha256Hex != expectedSha256 || stored.mimeType != mimeType) throw PluginException(PluginException.INVALID_ARGUMENT)
         val versionId =
             withContext(Dispatchers.IO) {
                 val actualSha = sha256File(stored.file)
@@ -461,7 +555,10 @@ class VerilyCapturePlugin(
         val reader = WireReader(payload)
         val fileId = reader.readString()
         reader.finish()
-        capturedFiles.remove(fileId)?.file?.delete()
+        capturedFiles.remove(fileId)?.let {
+            if (viewer?.capture === it) viewer?.close()
+            it.file.delete()
+        }
         return ByteArray(0)
     }
 
@@ -471,6 +568,7 @@ class VerilyCapturePlugin(
         durationMs: Int,
     ): ByteArray {
         val sha = withContext(Dispatchers.IO) { sha256File(file) }
+        if (closed) throw PluginException(PluginException.CANCELLED)
         val fileId = UUID.randomUUID().toString()
         capturedFiles[fileId] = StoredCapture(file, sha, mimeType)
         val out = WireWriter()
@@ -482,24 +580,72 @@ class VerilyCapturePlugin(
         return out.toByteArray()
     }
 
-    private fun forwardToMediaPipe(
-        cameraSessionId: Int,
-        bitmap: android.graphics.Bitmap,
-        rotationDegrees: Int,
-        mirrored: Boolean,
-        timestampMs: Long,
-    ) {
-        val cls = Class.forName("dev.leptoskit.mediapipe.MediaPipePlugin")
-        val method =
-            cls.getMethod(
-                "analyzeFrame",
-                Int::class.javaPrimitiveType,
-                android.graphics.Bitmap::class.java,
-                Int::class.javaPrimitiveType,
-                Boolean::class.javaPrimitiveType,
-                Long::class.javaPrimitiveType,
+    private suspend fun <T> bindCamera(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        mode: CameraViewfinder.Mode,
+        output: UseCase,
+        tracking: MovementTracking? = null,
+    ): CameraSessions.Session<T> {
+        val activity = hostContext as? Activity ?: throw PluginException(PluginException.UNAVAILABLE)
+        val owner = hostContext as? LifecycleOwner ?: throw PluginException(PluginException.UNAVAILABLE)
+        if (closed || activity.isFinishing || owner.lifecycle.currentState != Lifecycle.State.RESUMED) {
+            throw PluginException(PluginException.CANCELLED)
+        }
+        // Starting another capture discards an unclaimed duration-limited movie.
+        activeVideo?.takeIf { it.session.result.isCompleted }?.let {
+            activeVideo = null
+            it.file.delete()
+        }
+        if (activeAudioRecorder != null || camera.isActive || viewer != null) throw PluginException(PluginException.BUSY)
+        val view = CameraViewfinder(activity, owner, mode)
+        // This activity handles orientation changes without recreation.
+        view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val rotation = view.display?.rotation ?: return@addOnLayoutChangeListener
+            if (output is ImageCapture) output.targetRotation = rotation
+            if (output is ImageAnalysis) output.targetRotation = rotation
+            tracking?.analysis?.targetRotation = rotation
+        }
+        val useCases = listOfNotNull(view.preview, output, tracking?.analysis).toTypedArray()
+        lateinit var bound: Camera
+        val session =
+            camera.open<T>(
+                bind = {
+                    bound =
+                        try {
+                            provider.bindToLifecycle(owner, selector, *useCases)
+                        } catch (error: IllegalArgumentException) {
+                            // Some cameras cannot stream Preview + VideoCapture + ImageAnalysis.
+                            if (tracking == null) throw error
+                            provider.unbind(*useCases)
+                            tracking.close()
+                            provider.bindToLifecycle(owner, selector, view.preview, output)
+                        }
+                },
+                release = {
+                    view.close()
+                    tracking?.close()
+                    if (output is ImageAnalysis) output.clearAnalyzer()
+                    provider.unbind(*useCases)
+                },
             )
-        method.invoke(null, cameraSessionId, bitmap, rotationDegrees, mirrored, timestampMs)
+        try {
+            view.show(bound.cameraInfo.cameraState) { code ->
+                val video = activeVideo?.takeIf { it.session === session }
+                if (video != null) activeVideo = null
+                try {
+                    video?.recording?.stop()
+                } finally {
+                    video?.file?.delete()
+                    session.interrupt(code)
+                }
+            }
+            if (!session.result.isActive) throw PluginException(PluginException.CANCELLED)
+            return session
+        } catch (error: Exception) {
+            session.close()
+            throw error
+        }
     }
 
     private suspend fun cameraProvider(): ProcessCameraProvider =
@@ -525,11 +671,10 @@ class VerilyCapturePlugin(
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(file.absolutePath)
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull() ?: 0
-        } catch (_: Throwable) {
-            0
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull()?.takeIf { it > 0 }
+                ?: throw PluginException(PluginException.NATIVE)
         } finally {
-            runCatching { retriever.release() }
+            retriever.release()
         }
     }
 

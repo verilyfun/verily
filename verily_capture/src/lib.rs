@@ -25,6 +25,9 @@ pub const CAPTURE_MOTION: MethodId = MethodId(6);
 pub const CAPTURE_LOCATION: MethodId = MethodId(7);
 pub const UPLOAD_CAPTURED_FILE: MethodId = MethodId(8);
 pub const DISCARD_CAPTURED_FILE: MethodId = MethodId(9);
+pub const PREVIEW_CAPTURED_FILE: MethodId = MethodId(10);
+pub const INSPECT_REVIEW_MEDIA: MethodId = MethodId(11);
+pub const POLL_MOVEMENT: MethodId = MethodId(12);
 
 pub const METHODS: &[MethodId] = &[
 	CAPTURE_PHOTO,
@@ -37,7 +40,71 @@ pub const METHODS: &[MethodId] = &[
 	CAPTURE_LOCATION,
 	UPLOAD_CAPTURED_FILE,
 	DISCARD_CAPTURED_FILE,
+	PREVIEW_CAPTURED_FILE,
+	INSPECT_REVIEW_MEDIA,
+	POLL_MOVEMENT,
 ];
+
+/// Wire tags shared with the mobile players.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MediaKind {
+	Photo = 0,
+	Video = 1,
+	Audio = 2,
+}
+
+#[cfg(any(test, all(feature = "guest", target_arch = "wasm32")))]
+mod playback {
+	use super::*;
+
+	pub(super) fn preview(id: &str) -> Result<Bytes, Error> {
+		if id.is_empty()
+			|| !id
+				.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+		{
+			return Err(Error::InvalidArgument);
+		}
+		let mut enc = Encoder::with_capacity(40);
+		enc.bytes(id.as_bytes())?;
+		Ok(enc.finish())
+	}
+
+	pub(super) fn inspect(url: &str, kind: MediaKind, deadline_ms: u64) -> Result<Bytes, Error> {
+		// Only the host parses and authorizes the destination. Require a single
+		// version pin here too, and pass the signed bytes through unchanged.
+		let (base, query) = url.split_once('?').ok_or(Error::InvalidArgument)?;
+		let mut versions = query
+			.split('&')
+			.filter_map(|pair| pair.strip_prefix("versionId="));
+		if deadline_ms == 0
+			|| !(base.starts_with("https://") || base.starts_with("http://"))
+			|| base.contains('@')
+			|| url.contains(['#', '\\'])
+			|| url.chars().any(|c| c.is_control() || c.is_whitespace())
+			|| versions.next().is_none_or(str::is_empty)
+			|| versions.next().is_some()
+		{
+			return Err(Error::InvalidArgument);
+		}
+		let mut enc = Encoder::with_capacity(256);
+		enc.bytes(url.as_bytes())?;
+		enc.u32(kind as u32);
+		let [a, b, c, d, e, f, g, h] = deadline_ms.to_le_bytes();
+		enc.u32(u32::from_le_bytes([a, b, c, d]));
+		enc.u32(u32::from_le_bytes([e, f, g, h]));
+		Ok(enc.finish())
+	}
+
+	pub(super) fn viewed(reply: &[u8]) -> Result<bool, Error> {
+		match reply {
+			[1] => Ok(true),
+			[0] => Ok(false),
+			_ => Err(Error::InvalidArgument),
+		}
+	}
+}
 
 /// Camera lens facing for photo/video capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +193,7 @@ impl CapturedMedia {
 pub struct StartVideoRequest {
 	pub facing: CameraFacing,
 	pub max_duration_seconds: u32,
+	/// 0 records only, 1 requests pose, 2 requests pose and ball.
 	pub camera_session_id: u32,
 	pub record_audio: bool,
 }
@@ -307,6 +375,12 @@ pub mod guest {
 			CapturedMedia::decode(&reply)
 		}
 
+		/// Raw UTF-8 JSON from the recording camera. The host rate limits
+		/// empty replies and returns an error when analysis is unavailable.
+		pub async fn poll_movement(self) -> Result<super::Bytes, Error> {
+			self.0.call(super::POLL_MOVEMENT, &[])?.await
+		}
+
 		pub async fn start_audio(self, max_duration_seconds: u32) -> Result<(), Error> {
 			let mut enc = Encoder::with_capacity(4);
 			enc.u32(max_duration_seconds);
@@ -359,12 +433,87 @@ pub mod guest {
 			let reply = self.0.call(DISCARD_CAPTURED_FILE, &enc.finish())?.await?;
 			Decoder::new(&reply).finish()
 		}
+
+		/// Opens an existing host capture without consuming or modifying it.
+		pub async fn preview_captured_file(self, capture_file_id: &str) -> Result<bool, Error> {
+			let request = super::playback::preview(capture_file_id)?;
+			let reply = self.0.call(super::PREVIEW_CAPTURED_FILE, &request)?.await?;
+			super::playback::viewed(&reply)
+		}
+
+		/// Opens the signed-in reviewer's server-issued link. Only actual
+		/// display or playback returns true. Closing before that returns false.
+		pub async fn inspect_review_media(
+			self,
+			url: &str,
+			kind: super::MediaKind,
+			deadline_ms: u64,
+		) -> Result<bool, Error> {
+			let request = super::playback::inspect(url, kind, deadline_ms)?;
+			let reply = self.0.call(super::INSPECT_REVIEW_MEDIA, &request)?.await?;
+			super::playback::viewed(&reply)
+		}
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn movement_poll_has_its_own_registered_method() {
+		assert_eq!(POLL_MOVEMENT, MethodId(12));
+		assert!(METHODS.contains(&POLL_MOVEMENT));
+	}
+
+	#[test]
+	fn preview_sends_only_the_capture_handle() {
+		assert_eq!(PREVIEW_CAPTURED_FILE, MethodId(10));
+		assert!(METHODS.contains(&PREVIEW_CAPTURED_FILE));
+		assert_eq!(&playback::preview("cap-1").unwrap()[..], b"\x05\0\0\0cap-1");
+		for id in ["", "../other", "/tmp/file", "file:///photo", "a\\b"] {
+			assert!(playback::preview(id).is_err());
+		}
+	}
+
+	#[test]
+	fn inspection_preserves_the_versioned_link_and_full_deadline() {
+		assert_eq!(INSPECT_REVIEW_MEDIA, MethodId(11));
+		assert!(METHODS.contains(&INSPECT_REVIEW_MEDIA));
+		let url = "https://storage.invalid/proof?versionId=v%2F1&X-Amz-Signature=signature";
+		let deadline = 1_800_123_456_789_u64;
+		for (kind, tag) in [
+			(MediaKind::Photo, 0_u32),
+			(MediaKind::Video, 1),
+			(MediaKind::Audio, 2),
+		] {
+			let data = playback::inspect(url, kind, deadline).unwrap();
+			let mut expected = u32::try_from(url.len()).unwrap().to_le_bytes().to_vec();
+			expected.extend_from_slice(url.as_bytes());
+			expected.extend_from_slice(&tag.to_le_bytes());
+			expected.extend_from_slice(&deadline.to_le_bytes());
+			assert_eq!(&data[..], expected.as_slice());
+		}
+		assert!(playback::inspect(url, MediaKind::Photo, 0).is_err());
+		for invalid in [
+			"",
+			"file:///photo?versionId=x",
+			"https://storage.invalid/?other=versionId=x",
+			"https://storage.invalid/?versionId=",
+			"https://storage.invalid/?versionId=v&versionId=w",
+		] {
+			assert!(playback::inspect(invalid, MediaKind::Photo, deadline).is_err());
+		}
+	}
+
+	#[test]
+	fn playback_needs_one_exact_viewing_flag() {
+		assert_eq!(playback::viewed(&[1]), Ok(true));
+		assert_eq!(playback::viewed(&[0]), Ok(false));
+		for reply in [&[][..], &[2], &[1, 0], &[0, 1]] {
+			assert_eq!(playback::viewed(reply), Err(Error::InvalidArgument));
+		}
+	}
 
 	#[test]
 	fn capture_codecs_round_trip() {
@@ -383,7 +532,7 @@ mod tests {
 		let start = StartVideoRequest {
 			facing: CameraFacing::Front,
 			max_duration_seconds: 120,
-			camera_session_id: 3,
+			camera_session_id: 2,
 			record_audio: true,
 		};
 		assert_eq!(StartVideoRequest::decode(&start.encode()).unwrap(), start);

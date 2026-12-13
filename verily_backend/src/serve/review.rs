@@ -6,8 +6,11 @@
 
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Connection;
+use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use verily_api::AppealReceipt;
 use verily_api::AttemptStatus;
@@ -16,9 +19,12 @@ use verily_api::ReviewRow;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPayoutRow;
+use verily_shared::ActionRequirementKind;
 use verily_shared::EvidenceDecisionStatus;
 use verily_shared::RewardPayoutStatus;
 
+use super::Backend;
+use super::attempts::is_media;
 use super::attempts::latest_decision;
 use super::attempts::owned_attempt;
 use super::attempts::record_decision;
@@ -31,13 +37,129 @@ use super::me;
 use super::name;
 use super::parse_id;
 use super::proof_kind;
+use super::require_active;
 use super::requirements;
+use crate::schema::AccountClosureRow;
 use crate::schema::Appeal;
 use crate::schema::Attempt;
 use crate::schema::Evidence;
 use crate::schema::NewAppeal;
 use crate::schema::NewReviewer;
 use crate::schema::Reviewer;
+
+const REVIEW_LINK_SECONDS: u32 = 5 * 60;
+
+/// Reviewers and workers must read the current decision *after* acquiring
+/// the same lock. SQLite already begins an immediate write transaction.
+pub(crate) async fn lock_for_decision(
+	tx: &leptoskit_db::Tx,
+	evidence: &Evidence,
+) -> Result<(), leptoskit_db::DbError> {
+	if tx.dialect() == Dialect::Postgres {
+		Statement::new(
+			"SELECT a.id FROM attempts a JOIN evidence e ON e.attempt_id = a.id
+			 JOIN actions act ON act.id = a.action_id
+			 WHERE a.id = $1 AND e.id = $2 FOR UPDATE OF a, e, act",
+			vec![
+				Value::Uuid(evidence.attempt_id.uuid()),
+				Value::Uuid(evidence.id.uuid()),
+			],
+		)
+		.reads::<Attempt>()
+		.reads::<Evidence>()
+		.reads::<ActionRow>()
+		.fetch(tx)
+		.await?;
+	}
+	Ok(())
+}
+
+/// A digest alone is not viewable proof. Only offer storage versions bound
+/// to a media requirement of the corresponding type.
+pub(crate) fn media_pin(evidence: &Evidence, kind: ActionRequirementKind) -> Option<(&str, &str)> {
+	let path = evidence.storage_path.as_deref()?;
+	let version = evidence.storage_version_id.as_deref()?;
+	if evidence.kind != name(&kind)
+		|| !path.starts_with(&format!(
+			"evidence/{}/{}/",
+			evidence.attempt_id, evidence.requirement_key
+		))
+		|| version.is_empty()
+		|| !matches_media(&evidence.kind, evidence.mime_type.as_deref()?)
+		|| evidence.byte_length? <= 0
+		|| verily_verification::binding::normalize_sha256(evidence.sha256_digest.as_deref()?)
+			.is_err()
+	{
+		return None;
+	}
+	Some((path, version))
+}
+
+fn matches_media(kind: &str, mime: &str) -> bool {
+	let prefix = match kind {
+		"photo" => "image/",
+		"video" => "video/",
+		"audio" => "audio/",
+		_ => return false,
+	};
+	mime.starts_with(prefix)
+}
+
+/// Called only after authorization. An appeal may need to check a private
+/// original without granting the creator a link or access to capture data.
+pub(super) async fn check_original(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	evidence: Id<Evidence>,
+	key: &str,
+	kind: &str,
+) -> rpc::Result<()> {
+	let unavailable = || rpc::Error::conflict("reviewMediaUnavailable");
+	let rows = Statement::new(
+		"SELECT storage_path, storage_version_id, mime_type, byte_length, sha256_digest
+		 FROM evidence WHERE id = $1 AND attempt_id = $2 AND requirement_key = $3 AND kind = $4",
+		vec![
+			Value::Uuid(evidence.uuid()),
+			Value::Uuid(attempt.id.uuid()),
+			Value::Text(key.to_owned()),
+			Value::Text(kind.to_owned()),
+		],
+	)
+	.reads::<Evidence>()
+	.fetch(connection)
+	.await
+	.map_err(db)?;
+	let [
+		Value::Text(path),
+		Value::Text(version),
+		Value::Text(mime),
+		Value::Int(len),
+		Value::Text(digest),
+	] = rows.first().ok_or_else(unavailable)?.as_slice()
+	else {
+		return Err(unavailable());
+	};
+	if !path.starts_with(&format!("evidence/{}/{key}/", attempt.id))
+		|| !matches_media(kind, mime)
+		|| *len <= 0
+	{
+		return Err(unavailable());
+	}
+	let inspected = backend
+		.evidence_store
+		.inspect_version(path, version)
+		.await
+		.map_err(|_| unavailable())?;
+	if inspected.version_id != *version
+		|| inspected.sha256_digest != *digest
+		|| inspected.content_type != *mime
+		|| i64::try_from(inspected.byte_length).ok() != Some(*len)
+	{
+		return Err(unavailable());
+	}
+	Ok(())
+}
 
 /// Lets `account` decide proof sent to a person. Server code only, such as
 /// an administrator's tool; no operation grants it. Granting twice is fine.
@@ -68,6 +190,7 @@ pub async fn grant_reviewer(
 pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>> {
 	let reviewer = me(cx.context())?;
 	let backend = backend(cx.context())?;
+	require_active(cx.db(), reviewer).await?;
 	if !is_reviewer(cx.db(), reviewer).await? {
 		return Ok(Vec::new());
 	}
@@ -82,6 +205,14 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 	let mut queue = Vec::new();
 	let now = chrono::Utc::now();
 	for attempt in attempts {
+		if AccountClosureRow::query()
+			.filter(|row| row.account_id.eq(attempt.participant_id))
+			.exists(cx.db())
+			.await
+			.map_err(db)?
+		{
+			continue;
+		}
 		let Some(action) = ActionRow::query()
 			.filter(|row| row.id.eq(attempt.action_id))
 			.first(cx.db())
@@ -109,21 +240,23 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 			else {
 				continue;
 			};
-			let media_review_url = match (&evidence.storage_path, &evidence.storage_version_id) {
-				(Some(path), Some(version)) => backend
+			if evidence.kind != name(&requirement.kind) {
+				continue;
+			}
+			let link = media_pin(&evidence, requirement.kind).and_then(|(path, version)| {
+				backend
 					.evidence_store
-					.presign_get_version(path, version, now, 10 * 60)
+					.presign_get_version(path, version, now, REVIEW_LINK_SECONDS)
 					.ok()
-					.map(|presigned| presigned.url),
-				_ => None,
-			};
+			});
 			queue.push(ReviewRow {
 				id: evidence.id.to_string(),
 				creator: action.creator_display_name.clone(),
 				requirement: requirement.title.clone(),
 				kind: proof_kind(requirement.kind),
 				needs_person: true,
-				media_review_url,
+				media_expires_at_ms: link.as_ref().map(|read| read.expires_at.timestamp_millis()),
+				media_review_url: link.map(|read| read.url),
 			});
 		}
 	}
@@ -144,6 +277,7 @@ pub async fn review_attempt(
 ) -> rpc::Result<ReviewDecision> {
 	let reviewer = me(cx.context())?;
 	let backend = backend(cx.context())?;
+	require_active(cx.tx(), reviewer).await?;
 	if !is_reviewer(cx.tx(), reviewer).await? {
 		return Err(rpc::Error::forbidden("notReviewer"));
 	}
@@ -165,6 +299,7 @@ pub async fn review_attempt(
 		.await
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
+	lock_for_decision(cx.tx(), &evidence).await.map_err(db)?;
 	let mut attempt = Attempt::query()
 		.filter(|row| row.id.eq(evidence.attempt_id))
 		.first(cx.tx())
@@ -174,11 +309,33 @@ pub async fn review_attempt(
 	if attempt.participant_id == reviewer {
 		return Err(rpc::Error::forbidden("ownProof"));
 	}
+	require_active(cx.tx(), attempt.participant_id).await?;
 	if status_of(&attempt.status) != AttemptStatus::PendingReview
 		|| latest_decision(cx.tx(), evidence.id).await?
 			!= Some(EvidenceDecisionStatus::ManualReview)
 	{
 		return Err(rpc::Error::conflict("reviewClosed"));
+	}
+
+	// A link may still be in the queue after retention removed the bytes.
+	// Never trust an app's claim that it could open the original.
+	let action = ActionRow::get(cx.tx(), attempt.action_id)
+		.await
+		.map_err(db)?;
+	let requirement = requirements(&action)?
+		.into_iter()
+		.find(|r| r.id.to_string() == evidence.requirement_key && name(&r.kind) == evidence.kind)
+		.ok_or_else(|| rpc::Error::conflict("reviewClosed"))?;
+	if is_media(requirement.kind) {
+		check_original(
+			cx.tx(),
+			backend,
+			&attempt,
+			evidence.id,
+			&evidence.requirement_key,
+			&evidence.kind,
+		)
+		.await?;
 	}
 
 	let reason = if accept {
@@ -198,19 +355,31 @@ pub async fn review_attempt(
 	.await?;
 	let status = settle(cx.tx(), backend, &mut attempt).await?;
 
-	if status == AttemptStatus::Verified
-		&& let Some(payout) = RewardPayoutRow::query()
-			.filter(|row| row.attempt_id.eq(attempt.id.uuid()))
-			.first(cx.tx())
-			.await
-			.map_err(db)?
+	if status == AttemptStatus::Verified {
+		accept_held_payout(cx.tx(), reviewer, &attempt).await?;
+	}
+	Ok(ReviewDecision { saved: true })
+}
+
+/// Only a scoped reviewer deciding someone else's proof may accept a hold.
+pub(super) async fn accept_held_payout(
+	connection: &impl Connection,
+	reviewer: Id<AuthAccount>,
+	attempt: &Attempt,
+) -> rpc::Result<()> {
+	if let Some(payout) = RewardPayoutRow::query()
+		.filter(|row| row.attempt_id.eq(attempt.id.uuid()))
+		.first(connection)
+		.await
+		.map_err(db)?
 		&& payout.status == name(&RewardPayoutStatus::HeldForReview)
+		&& payout.person_accepted_by.is_none()
 	{
-		verily_rewards::store::accept_review(cx.tx(), reviewer.uuid(), payout.id.uuid())
+		verily_rewards::store::accept_review(connection, reviewer.uuid(), payout.id.uuid())
 			.await
 			.map_err(into_rpc)?;
 	}
-	Ok(ReviewDecision { saved: true })
+	Ok(())
 }
 
 /// Asks for another look at one of the participant's own rejected attempts.
@@ -221,6 +390,7 @@ pub async fn submit_appeal(
 	reason: String,
 ) -> rpc::Result<AppealReceipt> {
 	let participant = me(cx.context())?;
+	require_active(cx.tx(), participant).await?;
 	let attempt = owned_attempt(cx.tx(), participant, &attempt_id).await?;
 	if status_of(&attempt.status) != AttemptStatus::Rejected {
 		return Err(rpc::Error::invalid("notRejected"));

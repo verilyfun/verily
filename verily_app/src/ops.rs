@@ -307,14 +307,17 @@ pub async fn create_qr_challenge(
 	verily_backend::serve::create_qr_challenge(cx, action_id, ttl_seconds).await
 }
 
-/// Sends the shell attestation that commits to the stored digest.
+/// Checks the pinned window for unsigned development proof. Never raises provenance.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_attestation(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
+	requirement_id: String,
+	challenge: String,
 	digest_hex: String,
 ) -> leptoskit::rpc::Result<AttestationReceipt> {
-	verily_backend::serve::submit_attestation(cx, attempt_id, digest_hex).await
+	verily_backend::serve::submit_attestation(cx, attempt_id, requirement_id, challenge, digest_hex)
+		.await
 }
 
 /// Verifies Android Key Attestation / Play Integrity or iOS App Attest assertion.
@@ -327,6 +330,8 @@ pub async fn submit_attestation(
 pub async fn submit_device_attestation(
 	cx: &leptoskit::rpc::MutationCx,
 	attempt_id: String,
+	requirement_id: String,
+	challenge: String,
 	digest_hex: String,
 	platform: String,
 	payload_b64: String,
@@ -338,6 +343,8 @@ pub async fn submit_device_attestation(
 	verily_backend::serve::submit_device_attestation(
 		cx,
 		attempt_id,
+		requirement_id,
+		challenge,
 		digest_hex,
 		platform,
 		payload_b64,

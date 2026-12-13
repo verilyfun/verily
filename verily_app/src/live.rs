@@ -13,7 +13,23 @@ use verily_shared::capture_key_attestation_challenge;
 use verily_shared::sha256_hex;
 
 use crate::model::CaptureWindow;
+use crate::model::PhoneMotion;
 use crate::model::ProofKind;
+
+/// Show the same target when choosing the rule and performing it.
+pub(crate) fn motion_target(target: PhoneMotion) -> String {
+	let l10n = crate::l10n::use_l10n();
+	match target {
+		PhoneMotion::Rotation { repetitions } => l10n
+			.capture_motion_target_rotation(i64::from(repetitions), l10n.capture_motion_axis_yaw()),
+		PhoneMotion::Shake { repetitions } => {
+			l10n.capture_motion_target_shake(i64::from(repetitions))
+		}
+		PhoneMotion::Stillness { seconds } => {
+			l10n.capture_motion_target_stillness(i64::from(seconds))
+		}
+	}
+}
 
 /// Real LeptosKit runtime name for a live still.
 pub const CAMERA: &str = "camera";
@@ -223,6 +239,10 @@ mod tests {
 
 	fn window() -> CaptureWindow {
 		CaptureWindow {
+			movement_kind: None,
+			target_repetitions: None,
+			motion: None,
+			motion_duration_ms: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "requirement".into(),
 			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),

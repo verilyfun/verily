@@ -13,29 +13,34 @@ use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
-use leptoskit::prelude::Show;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
-use leptoskit::query::use_mutation;
+use leptoskit::reactive::Executor;
 use leptoskit::rpc::client::mutation_scope;
+use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
-use leptoskit_router::Route;
 use verily_ink::sketches;
 
 use crate::chrome;
 use crate::host;
 use crate::host::CapturedMediaInfo;
 use crate::host::HostFault;
+use crate::host::coaching::{self, Counter, Target};
 use crate::l10n::use_l10n;
+use crate::model::AttemptOutcome;
 use crate::model::AttemptStatus;
 use crate::model::CaptureWindow;
 use crate::model::ProofKind;
+use crate::model::ProofReceipt;
+use crate::movement::{MovementCue, is_ball_skill};
 use crate::ops::BeginCapture;
 use crate::ops::CompleteAttempt;
 use crate::ops::ConfirmMediaUpload;
 use crate::ops::IssueSpokenChallenge;
+use crate::ops::ListMyAttempts;
 use crate::ops::RequestMediaUpload;
 use crate::ops::SubmitDeviceAttestation;
 use crate::ops::SubmitLocationProof;
@@ -43,39 +48,144 @@ use crate::ops::SubmitMediaProof;
 use crate::ops::SubmitMotionProof;
 use crate::ops::SubmitQrProof;
 use crate::routes::Navigation;
-use crate::state::remember;
+use crate::routes::Route;
+use crate::state::{mutation, remember};
 use crate::theme;
 use crate::theme::Role;
 
-#[derive(Route, Clone, Debug, PartialEq)]
+#[derive(leptoskit_router::Route, Clone, Debug, PartialEq)]
 pub struct Capture {
 	pub attempt: String,
 	pub requirement: String,
 }
 
 /// What the capture screen is waiting on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Phase {
 	Ready,
 	Working,
 	Recording,
 	Review,
+	Previewing,
+	PreviewFailed,
 	PluginMissing,
 	Failed,
-	Finished(AttemptStatus),
+	Finished(AttemptOutcome),
+}
+
+impl Phase {
+	fn can_start(&self) -> bool {
+		matches!(self, Self::Ready | Self::Failed | Self::PluginMissing)
+	}
+
+	fn can_review(&self) -> bool {
+		matches!(self, Self::Review | Self::PreviewFailed)
+	}
+}
+
+fn preview_finished(
+	phase: RwSignal<Phase>,
+	captured: RwSignal<Option<CapturedMediaInfo>>,
+	file_id: &str,
+	result: Result<bool, HostFault>,
+) {
+	if phase.try_get() == Some(Phase::Previewing)
+		&& captured
+			.try_get()
+			.flatten()
+			.is_some_and(|media| media.capture_file_id == file_id)
+	{
+		// Preview is optional. A close or a player failure never consumes proof.
+		phase.set(match result {
+			Ok(_) => Phase::Review,
+			Err(_) => Phase::PreviewFailed,
+		});
+	}
+}
+
+fn discard(captured: RwSignal<Option<CapturedMediaInfo>>) {
+	if let Some(media) = captured.try_get().flatten() {
+		captured.set(None);
+		Executor::spawn_local(async move {
+			host::discard_captured_file(&media.capture_file_id).await;
+		});
+	}
+}
+
+async fn bind_capture(
+	window: &CaptureWindow,
+	digest_hex: String,
+	client: &leptoskit::query::QueryClient,
+) -> Result<(), HostFault> {
+	use leptoskit::rpc::client::call;
+	let session = client
+		.get_query_data(&leptoskit::auth::client::session(), &())
+		.flatten()
+		.ok_or(HostFault::Rejected)?;
+	let bundle =
+		host::attest_captured_digest(window, &digest_hex, &session.account_id.to_string()).await?;
+	let receipt = call(SubmitDeviceAttestation {
+		attempt_id: window.attempt_id.clone(),
+		requirement_id: window.requirement_id.clone(),
+		challenge: window.challenge.clone(),
+		digest_hex,
+		platform: bundle.platform.to_owned(),
+		payload_b64: bundle.payload_b64,
+		manifest_b64: bundle.manifest_b64,
+		signature_b64: bundle.signature_b64,
+		key_id_b64: bundle.key_id_b64,
+		integrity_token: bundle.integrity_token,
+	})
+	.await
+	.map_err(|_| HostFault::Rejected)?;
+	if receipt.bound {
+		Ok(())
+	} else {
+		Err(HostFault::Rejected)
+	}
+}
+
+fn binding_finished(
+	phase: RwSignal<Phase>,
+	active_window: RwSignal<Option<CaptureWindow>>,
+	window: CaptureWindow,
+	binding: Result<(), HostFault>,
+	finish: impl FnOnce(CompleteAttempt),
+) {
+	if phase.try_get() != Some(Phase::Working)
+		|| active_window.try_get().flatten().as_ref() != Some(&window)
+	{
+		return;
+	}
+	match binding {
+		Ok(()) => finish(CompleteAttempt {
+			attempt_id: window.attempt_id,
+		}),
+		Err(fault) => {
+			// A stored proof has consumed this window, even if binding fails.
+			active_window.set(None);
+			phase.set(match fault {
+				HostFault::PluginMissing => Phase::PluginMissing,
+				HostFault::Rejected => Phase::Failed,
+			});
+		}
+	}
 }
 
 /// The capture screen for one requirement.
 #[component]
 pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
-	let _ = navigation;
 	let l10n = use_l10n();
 	let attempt_id = route.attempt.clone();
 	let requirement_id = route.requirement.clone();
 	let key = format!("capture.{attempt_id}.{requirement_id}");
 	let phase = remember(&format!("{key}.phase"), || Phase::Ready);
+	if let Phase::Finished(outcome) = phase.get() {
+		return outcome_page(route, navigation, outcome);
+	}
 	let captured = remember(&format!("{key}.media"), || None::<CapturedMediaInfo>);
 	let active_window = remember(&format!("{key}.window"), || None::<CaptureWindow>);
+	let counter = remember(&format!("{key}.counter"), || Counter::Loading);
 	let qr_code = remember(&format!("{key}.qr_code"), String::new);
 	let spoken = use_rpc_query({
 		let attempt_id = attempt_id.clone();
@@ -86,87 +196,73 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		}
 	});
 
-	let discard_media = use_mutation(MutationScope::new(|file_id: String| async move {
-		host::discard_captured_file(&file_id).await;
-		Ok::<(), ()>(())
-	}));
-
-	let finish = use_mutation(
+	// A phase or window write can tear down this render synchronously. The
+	// buttons and every subsequent callback need the same session-owned handles.
+	let finish = mutation(
+		&format!("{key}.finish"),
 		mutation_scope::<CompleteAttempt>()
-			.with_on_success(move |args| {
-				if let Some(media) = captured.get() {
-					discard_media.mutate(media.capture_file_id);
-					captured.set(None);
-				}
-				phase.set(Phase::Finished(args.data.status));
+			.with_on_success_async(move |args| async move {
+				discard(captured);
+				active_window.set(None);
+				qr_code.set(String::new());
+				phase.set(Phase::Finished(args.data));
+				args.client
+					.invalidate_scope(&query_scope::<ListMyAttempts>())
+					.await;
 			})
 			.with_on_error(move |_| {
+				active_window.set(None);
 				phase.set(Phase::Failed);
 			}),
 	);
 
-	let attempt_for_attest = attempt_id.clone();
-	let attest = use_mutation(
-		mutation_scope::<SubmitDeviceAttestation>()
-			.with_on_success(move |args| {
-				if args.data.bound {
-					finish.mutate(CompleteAttempt {
-						attempt_id: attempt_for_attest.clone(),
-					});
-				} else {
-					phase.set(Phase::Failed);
-				}
-			})
-			.with_on_error(move |_| {
-				phase.set(Phase::Failed);
-			}),
-	);
-
-	let attempt_for_media_submit = attempt_id.clone();
-	let submit_media = use_mutation(
+	// Only the digest returned by the server for this live proof is signed.
+	let attest_stored = move |receipt: ProofReceipt, client| async move {
+		if phase.try_get() != Some(Phase::Working) {
+			return;
+		}
+		let Some(window) = active_window.try_get().flatten().filter(|_| receipt.stored) else {
+			phase.set(Phase::Failed);
+			return;
+		};
+		if matches!(
+			window.kind,
+			ProofKind::Photo | ProofKind::Video | ProofKind::Audio
+		) && !captured
+			.try_get()
+			.flatten()
+			.is_some_and(|media| media.sha256_hex.eq_ignore_ascii_case(&receipt.digest_hex))
+		{
+			phase.set(Phase::Failed);
+			return;
+		}
+		let binding = bind_capture(&window, receipt.digest_hex, &client).await;
+		binding_finished(phase, active_window, window, binding, |input| {
+			finish.mutate(input);
+		});
+	};
+	let submit_media = mutation(
+		&format!("{key}.submit_media"),
 		mutation_scope::<SubmitMediaProof>()
-			.with_on_success_async(move |args| {
-				let attest = attest;
-				let phase = phase;
-				let active_window = active_window;
-				let attempt_id = attempt_for_media_submit.clone();
-				async move {
-					if !args.data.stored {
-						phase.set(Phase::Failed);
-						return;
-					}
-					let stored = args.data.digest_hex.clone();
-					let Some(window) = active_window.get() else {
-						phase.set(Phase::Failed);
-						return;
-					};
-					match host::attest_captured_digest(&window, &stored).await {
-						Ok(bundle) => attest.mutate(SubmitDeviceAttestation {
-							attempt_id,
-							digest_hex: stored,
-							platform: bundle.platform.to_owned(),
-							payload_b64: bundle.payload_b64,
-							manifest_b64: bundle.manifest_b64,
-							signature_b64: bundle.signature_b64,
-							key_id_b64: bundle.key_id_b64,
-							integrity_token: bundle.integrity_token,
-						}),
-						Err(HostFault::PluginMissing) | Err(HostFault::Rejected) => {
-							phase.set(Phase::PluginMissing);
-						}
-					}
-				}
-			})
-			.with_on_error(move |_| {
-				phase.set(Phase::Failed);
-			}),
+			.with_on_success_async(move |args| attest_stored(args.data, args.client))
+			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
 	let attempt_for_confirm = attempt_id.clone();
 	let requirement_for_confirm = requirement_id.clone();
-	let confirm_upload = use_mutation(
+	let confirm_upload = mutation(
+		&format!("{key}.confirm_upload"),
 		mutation_scope::<ConfirmMediaUpload>()
 			.with_on_success(move |args| {
+				if args.data.reservation_id != args.variables.reservation_id
+					|| !args
+						.data
+						.sha256_hex
+						.eq_ignore_ascii_case(&args.variables.expected_sha256_hex)
+				{
+					phase.set(Phase::Failed);
+					return;
+				}
 				submit_media.mutate(SubmitMediaProof {
 					attempt_id: attempt_for_confirm.clone(),
 					requirement_id: requirement_for_confirm.clone(),
@@ -178,7 +274,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			}),
 	);
 
-	let request_upload = use_mutation(
+	let request_upload = mutation(
+		&format!("{key}.request_upload"),
 		mutation_scope::<RequestMediaUpload>()
 			.with_on_success_async(move |args| {
 				let confirm_upload = confirm_upload;
@@ -186,7 +283,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				let phase = phase;
 				let plan = args.data;
 				async move {
-					let Some(media) = captured.get() else {
+					let Some(media) = captured.try_get().flatten() else {
 						phase.set(Phase::Failed);
 						return;
 					};
@@ -213,7 +310,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			}),
 	);
 
-	let stop_rec = use_mutation(
+	let stop_rec = mutation(
+		&format!("{key}.stop"),
 		MutationScope::new(
 			|window: CaptureWindow| async move { host::stop_recording(&window).await },
 		)
@@ -227,60 +325,30 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		}),
 	);
 
-	let attempt_for_qr = attempt_id.clone();
-	let submit_qr = use_mutation(
+	let submit_qr = mutation(
+		&format!("{key}.submit_qr"),
 		mutation_scope::<SubmitQrProof>()
-			.with_on_success(move |args| {
-				if args.data.stored {
-					finish.mutate(CompleteAttempt {
-						attempt_id: attempt_for_qr.clone(),
-					});
-				} else {
-					phase.set(Phase::Failed);
-				}
-			})
-			.with_on_error(move |_| {
-				phase.set(Phase::Failed);
-			}),
+			.with_on_success_async(move |args| attest_stored(args.data, args.client))
+			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
-	let attempt_for_motion = attempt_id.clone();
-	let submit_motion = use_mutation(
+	let submit_motion = mutation(
+		&format!("{key}.submit_motion"),
 		mutation_scope::<SubmitMotionProof>()
-			.with_on_success(move |args| {
-				if args.data.stored {
-					finish.mutate(CompleteAttempt {
-						attempt_id: attempt_for_motion.clone(),
-					});
-				} else {
-					phase.set(Phase::Failed);
-				}
-			})
-			.with_on_error(move |_| {
-				phase.set(Phase::Failed);
-			}),
+			.with_on_success_async(move |args| attest_stored(args.data, args.client))
+			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
-	let attempt_for_location = attempt_id.clone();
-	let submit_location = use_mutation(
+	let submit_location = mutation(
+		&format!("{key}.submit_location"),
 		mutation_scope::<SubmitLocationProof>()
-			.with_on_success(move |args| {
-				if args.data.stored {
-					finish.mutate(CompleteAttempt {
-						attempt_id: attempt_for_location.clone(),
-					});
-				} else {
-					phase.set(Phase::Failed);
-				}
-			})
-			.with_on_error(move |_| {
-				phase.set(Phase::Failed);
-			}),
+			.with_on_success_async(move |args| attest_stored(args.data, args.client))
+			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
-	let attempt_for_begin = attempt_id.clone();
-	let requirement_for_begin = requirement_id.clone();
-	let begin = use_mutation(
+	let capture_navigation = navigation.clone();
+	let begin = mutation(
+		&format!("{key}.begin"),
 		mutation_scope::<BeginCapture>()
 			.with_on_success_async(move |args| {
 				let phase = phase;
@@ -289,8 +357,26 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				let submit_qr = submit_qr;
 				let submit_motion = submit_motion;
 				let submit_location = submit_location;
+				let navigation = capture_navigation.clone();
 				let window = args.data;
 				async move {
+					if phase.try_get() != Some(Phase::Working) {
+						return;
+					}
+					if window.attempt_id != args.variables.attempt_id
+						|| window.requirement_id != args.variables.requirement_id
+					{
+						phase.set(Phase::Failed);
+						return;
+					}
+					let expected = Route::Capture(Capture {
+						attempt: window.attempt_id.clone(),
+						requirement: window.requirement_id.clone(),
+					});
+					if navigation.current() != expected {
+						phase.set(Phase::Ready);
+						return;
+					}
 					active_window.set(Some(window.clone()));
 					match window.kind {
 						ProofKind::VenueCode => match host::scan_venue_qr(&window).await {
@@ -301,12 +387,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									code,
 								});
 							}
-							Err(HostFault::PluginMissing) | Err(HostFault::Rejected) => {
-								phase.set(Phase::PluginMissing);
-							}
+							Err(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
+							Err(HostFault::Rejected) => phase.set(Phase::Failed),
 						},
 						ProofKind::Movement => {
-							match host::capture_motion_trace(&window, 10_000).await {
+							let duration_ms = window.motion_duration_ms.unwrap_or(10_000);
+							match host::capture_motion_trace(&window, duration_ms).await {
 								Ok(trace_json) => {
 									submit_motion.mutate(SubmitMotionProof {
 										attempt_id: window.attempt_id,
@@ -314,9 +400,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 										trace_json,
 									});
 								}
-								Err(HostFault::PluginMissing) | Err(HostFault::Rejected) => {
-									phase.set(Phase::PluginMissing);
-								}
+								Err(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
+								Err(HostFault::Rejected) => phase.set(Phase::Failed),
 							}
 						}
 						ProofKind::Presence => match host::capture_location_fix(&window).await {
@@ -336,7 +421,26 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						},
 						ProofKind::Video | ProofKind::Audio => {
 							match host::start_recording(&window).await {
-								Ok(()) => phase.set(Phase::Recording),
+								Ok(()) => {
+									counter.set(Counter::Loading);
+									phase.set(Phase::Recording);
+									if let Some(target) = Target::from_window(&window) {
+										coaching::start(
+											target,
+											move || {
+												phase.try_get() == Some(Phase::Recording)
+													&& navigation.current() == expected
+													&& active_window
+														.try_get()
+														.flatten()
+														.is_some_and(|w| {
+															w.challenge == window.challenge
+														})
+											},
+											move |next| counter.set(next),
+										);
+									}
+								}
 								Err(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
 								Err(HostFault::Rejected) => phase.set(Phase::Failed),
 							}
@@ -358,9 +462,28 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			}),
 	);
 
+	let window = active_window.get();
+	let motion = window.as_ref().and_then(|w| w.motion);
+	let coaching = window
+		.as_ref()
+		.filter(|_| phase.get() == Phase::Recording)
+		.and_then(Target::from_window)
+		.map(|target| coaching_panel(target, counter.get()));
+	let is_venue_code = window
+		.as_ref()
+		.is_some_and(|w| w.kind == ProofKind::VenueCode);
+	let upload_pending = move || {
+		request_upload.is_pending() || confirm_upload.is_pending() || submit_media.is_pending()
+	};
+	let can_send_code = move || {
+		phase.try_get().is_some_and(|p| p.can_start())
+			&& !begin.is_pending()
+			&& !submit_qr.is_pending()
+			&& !qr_code.get().is_empty()
+	};
 	let word = match phase.get() {
 		Phase::Ready => spoken.data().map(|item| item.word),
-		Phase::Recording | Phase::Review => {
+		Phase::Recording | Phase::Review | Phase::PreviewFailed => {
 			active_window.get().and_then(|window| window.spoken_word)
 		}
 		_ => None,
@@ -370,18 +493,22 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		_ if word.is_some() => l10n.capture_record_start(),
 		_ => l10n.action_start(),
 	};
-	let qr_attempt = attempt_id.clone();
-	let qr_requirement = requirement_id.clone();
-
 	chrome::Page::builder()
 		.children(
 			Fragment::new()
 				.with(match phase.get() {
-					Phase::Ready => chrome::Heading(l10n.action_your_proof(), None),
-					Phase::Working => chrome::Loading(if captured.get().is_some() {
-						l10n.capture_sending()
-					} else {
+					Phase::Working => chrome::Loading(if stop_rec.is_pending() {
+						l10n.review_media_loading()
+					} else if window.is_none() {
+						l10n.capture_window_loading()
+					} else if submit_motion.is_pending() {
+						l10n.capture_motion_sending()
+					} else if motion.is_some() && begin.is_pending() {
+						l10n.capture_motion_recording()
+					} else if begin.is_pending() {
 						l10n.attempt_status_collecting_evidence()
+					} else {
+						l10n.capture_sending()
 					}),
 					Phase::Recording => View()
 						.class(format!(
@@ -398,14 +525,18 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									verily_ink::tone_class("text", verily_ink::CHALK)
 								))),
 						),
-					Phase::Review => chrome::Heading(l10n.capture_review_title(), None),
-					Phase::Finished(status) => ResultCard(status),
-					Phase::PluginMissing | Phase::Failed => {
+					Phase::Review | Phase::PreviewFailed | Phase::Previewing => {
+						chrome::Heading(l10n.capture_review_title(), None)
+					}
+					Phase::Finished(outcome) => return outcome_page(route, navigation, outcome),
+					Phase::Ready | Phase::PluginMissing | Phase::Failed => {
 						chrome::Heading(l10n.action_your_proof(), None)
 					}
 				})
+				.with(coaching)
+				.with(motion.map(|target| chrome::Title(crate::live::motion_target(target))))
 				.with(word.map(|word| {
-					if phase.get() == Phase::Review {
+					if phase.get().can_review() {
 						chrome::Body(l10n.capture_review_word_check(&word))
 					} else {
 						View()
@@ -430,189 +561,279 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							)
 					}
 				}))
-				.with(
-					View()
-						.class("shrink-0")
-						.child(Show(
-							// A successful scan submits automatically. Manual entry is only
-							// for recovery, even though the window survives completion.
-							move || {
-								matches!(phase.get(), Phase::PluginMissing | Phase::Failed)
-									&& active_window
-										.get()
-										.is_some_and(|window| window.kind == ProofKind::VenueCode)
-							},
-							move || {
-								let attempt_id = qr_attempt.clone();
-								let requirement_id = qr_requirement.clone();
-								View().class("pb-3").child(chrome::Card(
-									811,
-									Fragment::new()
-										.with(chrome::Title(l10n.action_scan_title()))
-										.with(chrome::Muted(l10n.action_scan_hint()))
-										.with(
-											chrome::Field::builder()
-												.label(l10n.venue_code_title())
-												.value(qr_code.get())
-												.on_change(move |next| {
-													qr_code.set(next.trim().to_owned())
-												})
-												.seed(813)
-												.build(),
-										)
-										.with(
-											chrome::Quiet::builder()
-												.label(l10n.capture_review_send())
-												.disabled(
-													submit_qr.is_pending()
-														|| qr_code.get().is_empty(),
-												)
-												.on_press(move || {
-													phase.set(Phase::Working);
-													submit_qr.mutate(SubmitQrProof {
-														attempt_id: attempt_id.clone(),
-														requirement_id: requirement_id.clone(),
-														code: qr_code.get(),
-													});
-												})
-												.seed(815)
-												.build(),
-										),
-								))
-							},
-						))
-						.child(Show(
-							move || phase.get() == Phase::Recording,
-							move || {
-								chrome::Primary::builder()
-									.label(l10n.capture_record_stop())
-									.disabled(stop_rec.is_pending())
+				.with((is_venue_code && phase.get().can_start()).then(|| {
+					chrome::Card(
+						811,
+						Fragment::new()
+							.with(chrome::Title(l10n.action_scan_title()))
+							.with(chrome::Muted(l10n.action_scan_hint()))
+							.with(
+								chrome::Field::builder()
+									.label(l10n.venue_code_title())
+									.value(qr_code.get())
+									.on_change(move |next| qr_code.set(next.trim().to_owned()))
+									.seed(813)
+									.build(),
+							)
+							.with(
+								chrome::Quiet::builder()
+									.label(l10n.capture_review_send())
+									.disabled(!can_send_code())
 									.on_press(move || {
-										if let Some(window) = active_window.get() {
-											phase.set(Phase::Working);
-											stop_rec.mutate(window);
+										if !can_send_code() {
+											return;
 										}
+										let Some(window) = active_window
+											.get()
+											.filter(|w| w.kind == ProofKind::VenueCode)
+										else {
+											return;
+										};
+										let code = qr_code.get();
+										phase.set(Phase::Working);
+										submit_qr.mutate(SubmitQrProof {
+											attempt_id: window.attempt_id,
+											requirement_id: window.requirement_id,
+											code,
+										});
 									})
-									.seed(817)
-									.build()
-							},
-						))
-						.child(Show(
-							move || phase.get() == Phase::PluginMissing,
-							move || {
-								View().class("pb-3").child(chrome::Card(
-									801,
-									Fragment::new()
-										.with(chrome::Title(l10n.capture_integrity_title()))
-										.with(chrome::Body(l10n.capture_integrity_body())),
-								))
-							},
-						))
-						.child(Show(
-							move || phase.get() == Phase::Failed,
-							move || {
-								View()
-									.class("pb-3")
-									.child(chrome::Title(l10n.capture_problem_title()))
-							},
-						))
-						.child(Show(move || phase.get() == Phase::Review, {
-							let attempt_id = attempt_id.clone();
-							let requirement_id = requirement_id.clone();
-							move || {
-								let attempt_id = attempt_id.clone();
-								let requirement_id = requirement_id.clone();
-								let duration_note = captured.get().and_then(|media| {
-									(media.duration_ms > 0).then(|| {
-										l10n.capture_review_duration(i64::from(
-											media.duration_ms.div_ceil(1000),
-										))
-									})
-								});
-								View()
-									.class(theme::STACK)
-									.child(chrome::Muted(l10n.capture_review_preview_unavailable()))
-									.children(duration_note.map(|text| {
-										Text(text).class(format!(
-											"text-base font-[var(--mono)] font-semibold {}",
-											theme::muted()
-										))
-									}))
-									.child(
-										chrome::Primary::builder()
-											.label(l10n.capture_review_send())
-											.disabled(
-												request_upload.is_pending()
-													|| confirm_upload.is_pending()
-													|| submit_media.is_pending(),
-											)
-											.on_press(move || {
-												if let Some(media) = captured.get() {
-													let byte_length =
-														i64::try_from(media.byte_length)
-															.unwrap_or(i64::MAX);
-													phase.set(Phase::Working);
-													request_upload.mutate(RequestMediaUpload {
-														attempt_id: attempt_id.clone(),
-														requirement_id: requirement_id.clone(),
-														mime_type: media.mime_type,
-														byte_length,
-													});
-												}
-											})
-											.seed(803)
-											.build(),
-									)
-									.child(
-										chrome::Quiet::builder()
-											.label(l10n.capture_review_retake())
-											.on_press(move || {
-												if let Some(media) = captured.get() {
-													discard_media.mutate(media.capture_file_id);
-												}
-												captured.set(None);
-												phase.set(Phase::Ready);
-											})
-											.seed(805)
-											.build(),
-									)
+									.seed(815)
+									.build(),
+							),
+					)
+				}))
+				.with((phase.get() == Phase::Recording).then(|| {
+					chrome::Primary::builder()
+						.label(l10n.capture_record_stop())
+						.disabled(stop_rec.is_pending())
+						.on_press(move || {
+							if phase.try_get() == Some(Phase::Recording)
+								&& !stop_rec.is_pending()
+								&& let Some(window) = active_window.get()
+							{
+								phase.set(Phase::Working);
+								stop_rec.mutate(window);
 							}
+						})
+						.seed(817)
+						.build()
+				}))
+				.with((phase.get() == Phase::PluginMissing).then(|| {
+					chrome::Card(
+						801,
+						Fragment::new()
+							.with(chrome::Title(l10n.capture_integrity_title()))
+							.with(chrome::Body(l10n.capture_integrity_body())),
+					)
+				}))
+				.with(
+					(phase.get() == Phase::Failed)
+						.then(|| chrome::Title(l10n.capture_problem_title())),
+				)
+				.with(
+					(phase.get() == Phase::Previewing)
+						.then(|| chrome::Loading(l10n.review_media_loading())),
+				)
+				.with(phase.get().can_review().then(|| {
+					let attempt_id = attempt_id.clone();
+					let requirement_id = requirement_id.clone();
+					let media = captured.get();
+					let duration_note = media.as_ref().and_then(|media| {
+						(media.duration_ms > 0).then(|| {
+							l10n.capture_review_duration(i64::from(
+								media.duration_ms.div_ceil(1000),
+							))
+						})
+					});
+					View()
+						.class(theme::STACK)
+						.children((host::MOBILE_VIEWER && media.is_some()).then(|| {
+							chrome::Quiet::builder()
+								.label(l10n.capture_review_preview())
+								.on_press(move || {
+									if !phase.get().can_review() {
+										return;
+									}
+									if let Some(media) = captured.get() {
+										phase.set(Phase::Previewing);
+										Executor::spawn_local(async move {
+											let result = host::preview_capture(&media).await;
+											preview_finished(
+												phase,
+												captured,
+												&media.capture_file_id,
+												result,
+											);
+										});
+									}
+								})
+								.seed(821)
+								.build()
 						}))
-						.child(Show(
-							move || {
-								matches!(
-									phase.get(),
-									Phase::Ready | Phase::PluginMissing | Phase::Failed
-								)
-							},
-							move || {
-								let attempt_id = attempt_for_begin.clone();
-								let requirement_id = requirement_for_begin.clone();
-								View()
-									.class(theme::STACK)
-									.children(
-										(phase.get() == Phase::Ready)
-											.then(|| chrome::Muted(l10n.capture_review_privacy())),
-									)
-									.child(
-										chrome::Primary::builder()
-											.label(start_label)
-											.disabled(begin.is_pending())
-											.on_press(move || {
-												phase.set(Phase::Working);
-												begin.mutate(BeginCapture {
-													attempt_id: attempt_id.clone(),
-													requirement_id: requirement_id.clone(),
-												});
-											})
-											.seed(809)
-											.build(),
-									)
-							},
-						)),
-				),
+						.children(
+							(!host::MOBILE_VIEWER || phase.get() == Phase::PreviewFailed)
+								.then(|| chrome::Muted(l10n.capture_review_preview_unavailable())),
+						)
+						.children(duration_note.map(|text| {
+							Text(text).class(format!(
+								"text-base font-[var(--mono)] font-semibold {}",
+								theme::muted()
+							))
+						}))
+						.child(
+							chrome::Primary::builder()
+								.label(l10n.capture_review_send())
+								.disabled(media.is_none() || upload_pending())
+								.on_press(move || {
+									if phase.try_get().is_some_and(|p| p.can_review())
+										&& !upload_pending()
+										&& let Some(media) = captured.get()
+									{
+										let byte_length =
+											i64::try_from(media.byte_length).unwrap_or(i64::MAX);
+										phase.set(Phase::Working);
+										request_upload.mutate(RequestMediaUpload {
+											attempt_id: attempt_id.clone(),
+											requirement_id: requirement_id.clone(),
+											mime_type: media.mime_type,
+											byte_length,
+										});
+									}
+								})
+								.seed(803)
+								.build(),
+						)
+						.child(
+							chrome::Quiet::builder()
+								.label(l10n.capture_review_retake())
+								.on_press(move || {
+									if phase.get().can_review() {
+										discard(captured);
+										active_window.set(None);
+										phase.set(Phase::Ready);
+									}
+								})
+								.seed(805)
+								.build(),
+						)
+				}))
+				.with(
+					(phase.get() == Phase::Ready)
+						.then(|| chrome::Muted(l10n.capture_review_privacy())),
+				)
+				.with(phase.get().can_start().then(|| {
+					chrome::Primary::builder()
+						.label(start_label)
+						.disabled(begin.is_pending())
+						.on_press(move || {
+							if !phase.try_get().is_some_and(|p| p.can_start()) || begin.is_pending()
+							{
+								return;
+							}
+							phase.set(Phase::Working);
+							// A retry opens a new window, including after a failed scan.
+							discard(captured);
+							active_window.set(None);
+							qr_code.set(String::new());
+							begin.mutate(BeginCapture {
+								attempt_id: attempt_id.clone(),
+								requirement_id: requirement_id.clone(),
+							});
+						})
+						.seed(809)
+						.build()
+				})),
 		)
 		.build()
+}
+
+fn coaching_panel(target: Target, counter: Counter) -> Element {
+	use verily_shared::ActionMovementKind::*;
+	let l10n = use_l10n();
+	let n = i64::from(target.repetitions);
+	let (goal, perform) = match target.kind {
+		Squats => (l10n.movement_target_squats(n), l10n.movement_cue_squats()),
+		PressUps => (
+			l10n.movement_target_press_ups(n),
+			l10n.movement_cue_press_ups(),
+		),
+		SitUps => (l10n.movement_target_sit_ups(n), l10n.movement_cue_sit_ups()),
+		Lunges => (l10n.movement_target_lunges(n), l10n.movement_cue_lunges()),
+		StarJumps => (
+			l10n.movement_target_star_jumps(n),
+			l10n.movement_cue_star_jumps(),
+		),
+		Burpees => (l10n.movement_target_burpees(n), l10n.movement_cue_burpees()),
+		HighKnees => (
+			l10n.movement_target_high_knees(n),
+			l10n.movement_cue_high_knees(),
+		),
+		LateralRaises => (
+			l10n.movement_target_lateral_raises(n),
+			l10n.movement_cue_lateral_raises(),
+		),
+		BicepsCurls => (
+			l10n.movement_target_biceps_curls(n),
+			l10n.movement_cue_biceps_curls(),
+		),
+		SideBends => (
+			l10n.movement_target_side_bends(n),
+			l10n.movement_cue_side_bends(),
+		),
+		FootballKickUps => (
+			l10n.movement_target_football_kick_ups(n),
+			l10n.movement_cue_football_kick_ups(),
+		),
+		TableTennisBounces => (
+			l10n.movement_target_table_tennis_bounces(n),
+			l10n.movement_cue_table_tennis_bounces(),
+		),
+	};
+	let mut count_label = None;
+	let mut best_label = None;
+	let mut reached = false;
+	let cue = match counter {
+		Counter::Loading => l10n.movement_capture_coach_loading(),
+		Counter::Unavailable => l10n.movement_capture_coach_unavailable(),
+		Counter::Counting { count, best, cue } => {
+			count_label = Some(l10n.movement_capture_count_semantics(i64::from(count), n));
+			if is_ball_skill(target.kind) {
+				best_label = Some(l10n.movement_capture_best(i64::from(best)));
+			}
+			reached = best >= target.repetitions;
+			match cue {
+				_ if reached => l10n.movement_capture_target_reached(),
+				MovementCue::StepIntoFrame => l10n.movement_cue_step_into_frame(),
+				MovementCue::GetIntoPosition => l10n.movement_cue_get_into_position(),
+				MovementCue::Perform => perform,
+				MovementCue::ReturnToStart => l10n.movement_cue_return_to_start(),
+				MovementCue::Crouch => l10n.movement_cue_crouch(),
+				MovementCue::Plank => l10n.movement_cue_plank(),
+				MovementCue::FeetForward => l10n.movement_cue_feet_forward(),
+				MovementCue::Jump => l10n.movement_cue_jump(),
+				MovementCue::Land => l10n.movement_cue_land(),
+				MovementCue::ShowBall => l10n.movement_cue_show_ball(),
+				MovementCue::Dropped => l10n.movement_cue_dropped(),
+			}
+		}
+	};
+	let (paper, ink) = if reached {
+		(verily_ink::CHALK, verily_ink::CHALK_INK)
+	} else {
+		(verily_ink::DUSK, verily_ink::CHALK)
+	};
+	let text = verily_ink::tone_class("text", ink);
+	let label = format!("{} {text}", theme::LABEL);
+	View()
+		.test_id("movement-coach")
+		.class(format!(
+			"w-full min-w-0 flex flex-col gap-1 p-3 rounded-xl {}",
+			verily_ink::tone_class("bg", paper)
+		))
+		.child(Text(goal).class(label.clone()))
+		.children(count_label.map(|count| Text(count).class(format!("{} {text}", theme::TITLE))))
+		.children(best_label.map(|best| Text(best).class(label.clone())))
+		.child(Text(cue).class(label))
 }
 
 /// A successful request can still leave proof outstanding or with a reviewer.
@@ -646,10 +867,631 @@ fn ResultCard(status: AttemptStatus) -> Element {
 		Fragment::new()
 			.with((status == AttemptStatus::Verified).then(|| {
 				View()
+					.test_id("verified-stamp")
 					.class("items-center -rotate-[8deg]")
 					.child(sketches::slammed_stamp(132.0, 41, 0, false))
 			}))
 			.with(chrome::Title(title))
 			.with(chrome::Body(body)),
 	)
+}
+
+fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcome) -> Element {
+	let l10n = use_l10n();
+	let current = Route::Capture(route.clone());
+	let (label, destination) = match (outcome.status, outcome.next_requirement_id) {
+		(AttemptStatus::CollectingEvidence, Some(requirement))
+			if !requirement.trim().is_empty() && requirement != route.requirement =>
+		{
+			(
+				l10n.do_nearby_continue(),
+				Route::Capture(Capture {
+					attempt: route.attempt.clone(),
+					requirement,
+				}),
+			)
+		}
+		(AttemptStatus::CollectingEvidence | AttemptStatus::CapacityReached, _) => {
+			(l10n.navigation_find_actions(), Route::Do)
+		}
+		_ => (l10n.me_attempts_title(), Route::Me),
+	};
+	let navigation = navigation.clone();
+	chrome::Page::builder()
+		.children(
+			Fragment::new().with(ResultCard(outcome.status)).with(
+				chrome::Primary::builder()
+					.label(label)
+					.on_press(move || {
+						if navigation.current() == current {
+							navigation.replace(destination.clone());
+						}
+					})
+					.seed(819)
+					.build(),
+			),
+		)
+		.build()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use leptoskit::native::Role as AriaRole;
+	use leptoskit::query::{QueryClient, use_query_client};
+	use leptoskit::reactive::{Owner, provide_context};
+	use leptoskit_testing::{Finder, WidgetTester};
+
+	#[test]
+	fn an_unacknowledged_capture_cannot_finish_or_reuse_its_window() {
+		crate::test_runtime::install();
+		Owner::new().with(|| {
+			let window = CaptureWindow {
+				attempt_id: "attempt1".into(),
+				requirement_id: "milestone2".into(),
+				challenge: "challenge".into(),
+				spoken_word: None,
+				kind: ProofKind::VenueCode,
+				motion: None,
+				motion_duration_ms: None,
+				movement_kind: None,
+				target_repetitions: None,
+			};
+			let phase = RwSignal::new(Phase::Working);
+			let active_window = RwSignal::new(Some(window.clone()));
+			let mut stale = window.clone();
+			stale.challenge = "previous".into();
+			binding_finished(phase, active_window, stale, Ok(()), |_| {
+				panic!("stale binding")
+			});
+			assert_eq!(phase.get(), Phase::Working);
+			assert_eq!(active_window.get().as_ref(), Some(&window));
+			for (fault, expected) in [
+				(HostFault::Rejected, Phase::Failed),
+				(HostFault::PluginMissing, Phase::PluginMissing),
+			] {
+				phase.set(Phase::Working);
+				active_window.set(Some(window.clone()));
+				binding_finished(phase, active_window, window.clone(), Err(fault), |_| {
+					panic!("unbound capture")
+				});
+				assert_eq!(phase.get(), expected);
+				assert_eq!(active_window.get(), None);
+			}
+		});
+	}
+
+	// Keep the committed controls but dispose their render, as a synchronous
+	// phase write does on the web. Deliver both presses before the next frame.
+	fn press_twice(
+		phase: Phase,
+		kind: Option<ProofKind>,
+		label: &str,
+	) -> (WidgetTester, QueryClient) {
+		crate::test_runtime::install();
+		let shared = crate::Shared::new();
+		let owner = Owner::new();
+		let nav = Navigation::new(Capture {
+			attempt: "attempt1".into(),
+			requirement: "milestone2".into(),
+		});
+		let client = owner.with(|| {
+			shared.provide();
+			let client = use_query_client();
+			client.set_query_data(
+				&query_scope::<IssueSpokenChallenge>(),
+				IssueSpokenChallenge {
+					attempt_id: "attempt1".into(),
+					requirement_id: "milestone2".into(),
+				}
+				.into(),
+				crate::model::SpokenWord {
+					word: "pebble".into(),
+				},
+			);
+			let key = "capture.attempt1.milestone2";
+			if phase.can_review() {
+				remember(&format!("{key}.media"), || {
+					Some(CapturedMediaInfo {
+						capture_file_id: "cap-1".into(),
+						sha256_hex: "a".repeat(64),
+						byte_length: 200,
+						mime_type: "video/mp4".into(),
+						duration_ms: 1000,
+					})
+				});
+			}
+			remember(&format!("{key}.phase"), || phase);
+			remember(&format!("{key}.window"), || {
+				kind.map(|kind| CaptureWindow {
+					attempt_id: "attempt1".into(),
+					requirement_id: "milestone2".into(),
+					challenge: "challenge".into(),
+					spoken_word: None,
+					kind,
+					motion: None,
+					motion_duration_ms: None,
+					movement_kind: None,
+					target_repetitions: None,
+				})
+			});
+			remember(&format!("{key}.qr_code"), || "venue-code".to_owned());
+			client
+		});
+		let render = owner.clone();
+		let mut tester = WidgetTester::new(
+			move || {
+				render.cleanup();
+				render.with(|| crate::route(&shared, &nav))
+			},
+			390.0,
+			1200.0,
+		)
+		.unwrap();
+		if kind.is_none() {
+			assert!(tester.find(&Finder::text("Say “pebble”")).is_ok());
+		}
+		let button = Finder::aria_role(AriaRole::Button, label);
+		let frame = tester.find(&button).unwrap().frame;
+		let surface = tester.surface();
+		let target = surface
+			.hit_test(frame.x + frame.width / 2.0, frame.y + frame.height / 2.0)
+			.unwrap();
+		owner.cleanup();
+		for _ in 0..2 {
+			surface.dispatch_event(target, &leptoskit::native::NativeEvent::Press);
+		}
+		tester.pump();
+		assert_eq!(client.mutating_count(), 1);
+		assert!(tester.find_all(&button).is_empty());
+		(tester, client)
+	}
+
+	#[test]
+	fn start_survives_render_cleanup_and_opens_one_window() {
+		let (tester, client) = press_twice(Phase::Ready, None, "Start recording");
+		assert!(tester.tree().contains("Getting ready to capture"));
+		let calls = client.mutation_states(&mutation_scope::<BeginCapture>());
+		let input = calls[0].variables.as_ref().unwrap();
+		assert_eq!(input.attempt_id, "attempt1");
+		assert_eq!(input.requirement_id, "milestone2");
+	}
+
+	#[test]
+	fn stop_survives_render_cleanup_and_missing_plugin_allows_retry() {
+		let (mut tester, client) =
+			press_twice(Phase::Recording, Some(ProofKind::Video), "Stop recording");
+		crate::test_runtime::settle();
+		tester.pump();
+		assert_eq!(client.mutating_count(), 0);
+		assert_ready_to_start(&tester, "Try again");
+		tester
+			.tap(&Finder::aria_role(AriaRole::Button, "Try again"))
+			.unwrap();
+		assert_eq!(
+			client
+				.mutation_states(&mutation_scope::<BeginCapture>())
+				.len(),
+			1
+		);
+	}
+
+	#[test]
+	fn media_and_venue_send_survive_render_cleanup_without_duplicate_submissions() {
+		let (_, client) = press_twice(Phase::PreviewFailed, Some(ProofKind::Video), "Send proof");
+		let uploads = client.mutation_states(&mutation_scope::<RequestMediaUpload>());
+		let input = uploads[0].variables.as_ref().unwrap();
+		assert_eq!(input.mime_type, "video/mp4");
+		assert_eq!(input.byte_length, 200);
+
+		let (tester, client) = press_twice(
+			Phase::PluginMissing,
+			Some(ProofKind::VenueCode),
+			"Send proof",
+		);
+		let codes = client.mutation_states(&mutation_scope::<SubmitQrProof>());
+		assert_eq!(codes[0].variables.as_ref().unwrap().code, "venue-code");
+		assert!(
+			tester
+				.find_all(&Finder::aria_role(AriaRole::Button, "Try again"))
+				.is_empty()
+		);
+	}
+
+	#[test]
+	fn preview_never_consumes_or_replaces_the_capture() {
+		crate::test_runtime::install();
+		Owner::new().with(|| {
+			let media = CapturedMediaInfo {
+				capture_file_id: "cap-1".into(),
+				sha256_hex: "a".repeat(64),
+				byte_length: 200,
+				mime_type: "video/mp4".into(),
+				duration_ms: 1000,
+			};
+			let captured = RwSignal::new(Some(media.clone()));
+			let phase = RwSignal::new(Phase::Review);
+			for (reply, expected) in [
+				(Ok(true), Phase::Review),
+				(Ok(false), Phase::Review),
+				(Err(HostFault::Rejected), Phase::PreviewFailed),
+				(Err(HostFault::PluginMissing), Phase::PreviewFailed),
+			] {
+				phase.set(Phase::Previewing);
+				assert!(!phase.get().can_review());
+				preview_finished(phase, captured, "cap-1", reply);
+				assert_eq!(phase.get(), expected);
+				assert!(phase.get().can_review());
+				assert_eq!(captured.get().as_ref(), Some(&media));
+			}
+			phase.set(Phase::Previewing);
+			preview_finished(phase, captured, "old-capture", Ok(true));
+			assert_eq!(phase.get(), Phase::Previewing);
+			phase.set(Phase::Working);
+			preview_finished(phase, captured, "cap-1", Ok(true));
+			assert_eq!(phase.get(), Phase::Working);
+			discard(captured);
+			assert_eq!(captured.get(), None);
+			crate::test_runtime::settle();
+		});
+	}
+
+	#[test]
+	fn preview_in_progress_blocks_send_and_retake_but_failure_allows_a_retake() {
+		let (tester, _) = screen(Phase::Previewing);
+		for label in ["Send proof", "Retake", "Start"] {
+			assert!(
+				tester
+					.find_all(&Finder::aria_role(AriaRole::Button, label))
+					.is_empty()
+			);
+		}
+		let (mut tester, _) = screen(Phase::PreviewFailed);
+		tester
+			.tap(&Finder::aria_role(AriaRole::Button, "Retake"))
+			.unwrap();
+		tester.pump();
+		assert_ready_to_start(&tester, "Start");
+	}
+
+	fn result(status: AttemptStatus, next: Option<&str>) -> (WidgetTester, Navigation) {
+		screen(Phase::Finished(AttemptOutcome {
+			status,
+			next_requirement_id: next.map(str::to_owned),
+		}))
+	}
+
+	fn screen(phase: Phase) -> (WidgetTester, Navigation) {
+		capture_screen(phase, "photo", None, None)
+	}
+
+	fn capture_screen(
+		phase: Phase,
+		requirement: &str,
+		window: Option<CaptureWindow>,
+		preview: Option<&str>,
+	) -> (WidgetTester, Navigation) {
+		crate::test_runtime::install();
+		let owner = Owner::new();
+		let store = crate::state::Store::default();
+		let client = QueryClient::new();
+		if let Some(word) = preview {
+			client.set_query_data(
+				&query_scope::<IssueSpokenChallenge>(),
+				IssueSpokenChallenge {
+					attempt_id: "attempt".into(),
+					requirement_id: requirement.into(),
+				}
+				.into(),
+				crate::model::SpokenWord { word: word.into() },
+			);
+		}
+		let navigation = Navigation::new(Capture {
+			attempt: "attempt".into(),
+			requirement: requirement.into(),
+		});
+		let nav = navigation.clone();
+		store.signal(&format!("capture.attempt.{requirement}.phase"), || phase);
+		store.signal(&format!("capture.attempt.{requirement}.window"), || window);
+		let tester = WidgetTester::new(
+			move || {
+				owner.cleanup();
+				owner.with(|| {
+					provide_context(store.clone());
+					crate::l10n::L10n::new(&[]).provide();
+					client.provide();
+					nav.render()
+				})
+			},
+			390.0,
+			844.0,
+		)
+		.unwrap();
+		(tester, navigation)
+	}
+
+	#[test]
+	fn only_verified_proof_gets_the_stamp() {
+		for (status, title) in [
+			(AttemptStatus::Verifying, "Checking your proof"),
+			(AttemptStatus::PendingReview, "With a reviewer"),
+			(AttemptStatus::Verified, "Verified"),
+			(AttemptStatus::Rejected, "Not accepted"),
+			(AttemptStatus::CapacityReached, "This action is full"),
+		] {
+			// A stale continuation must never override the server's status.
+			let (mut tester, navigation) = result(status, Some("location"));
+			assert!(tester.find(&Finder::text(title)).is_ok());
+			let verified = status == AttemptStatus::Verified;
+			assert_eq!(
+				tester.find_all(&Finder::test_id("verified-stamp")).len(),
+				usize::from(verified)
+			);
+			assert_eq!(
+				tester.find_all(&Finder::text("Verified")).len(),
+				usize::from(verified)
+			);
+			assert!(tester.find_all(&Finder::text("Live")).is_empty());
+			let (label, destination) = if status == AttemptStatus::CapacityReached {
+				("Find actions", Route::Do)
+			} else {
+				("Your attempts", Route::Me)
+			};
+			tester
+				.tap(&Finder::aria_role(AriaRole::Button, label))
+				.unwrap();
+			assert_eq!(navigation.current(), destination);
+		}
+	}
+
+	#[test]
+	fn continuing_opens_the_next_capture_on_the_same_attempt() {
+		let (mut tester, navigation) = result(AttemptStatus::CollectingEvidence, Some("location"));
+		assert!(tester.find(&Finder::text("In progress")).is_ok());
+		assert!(
+			tester
+				.find_all(&Finder::test_id("verified-stamp"))
+				.is_empty()
+		);
+		assert!(tester.find_all(&Finder::text("Verified")).is_empty());
+		tester
+			.tap(&Finder::aria_role(AriaRole::Button, "Continue"))
+			.unwrap();
+		assert_eq!(
+			navigation.current(),
+			Route::Capture(Capture {
+				attempt: "attempt".into(),
+				requirement: "location".into(),
+			})
+		);
+		tester.pump();
+		assert!(tester.find(&Finder::text("Your proof")).is_ok());
+		assert!(
+			tester
+				.find_all(&Finder::text("When you record, say this word clearly"))
+				.is_empty()
+		);
+		assert_ready_to_start(&tester, "Start");
+	}
+
+	fn assert_ready_to_start(tester: &WidgetTester, label: &str) {
+		assert!(
+			tester
+				.find(&Finder::aria_role(AriaRole::Button, label))
+				.is_ok()
+		);
+		for label in ["Start recording", "Stop recording"] {
+			assert!(
+				tester
+					.find_all(&Finder::aria_role(AriaRole::Button, label))
+					.is_empty()
+			);
+		}
+		assert!(tester.find_all(&Finder::text("Live")).is_empty());
+	}
+
+	#[test]
+	fn only_a_started_recording_is_live() {
+		for phase in [Phase::Ready, Phase::Failed, Phase::PluginMissing] {
+			let label = if phase == Phase::Ready {
+				"Start"
+			} else {
+				"Try again"
+			};
+			let (tester, _) = screen(phase);
+			assert_ready_to_start(&tester, label);
+		}
+		for phase in [Phase::Working, Phase::Recording, Phase::Review] {
+			let recording = phase == Phase::Recording;
+			let (tester, _) = screen(phase);
+			assert_eq!(
+				tester.find_all(&Finder::text("Live")).len(),
+				usize::from(recording)
+			);
+			assert_eq!(
+				tester
+					.find_all(&Finder::aria_role(AriaRole::Button, "Stop recording"))
+					.len(),
+				usize::from(recording)
+			);
+			for label in ["Start", "Start recording"] {
+				assert!(
+					tester
+						.find_all(&Finder::aria_role(AriaRole::Button, label))
+						.is_empty()
+				);
+			}
+			assert!(
+				tester
+					.find_all(&Finder::test_id("verified-stamp"))
+					.is_empty()
+			);
+		}
+	}
+
+	#[test]
+	fn phone_motion_shows_the_hold_target_without_the_sensor_margin() {
+		let window = CaptureWindow {
+			movement_kind: None,
+			target_repetitions: None,
+			attempt_id: "attempt".into(),
+			requirement_id: "movement".into(),
+			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
+			spoken_word: None,
+			kind: ProofKind::Movement,
+			motion: Some(crate::model::PhoneMotion::Stillness { seconds: 20 }),
+			motion_duration_ms: Some(20_500),
+		};
+		let (tester, _) = capture_screen(Phase::Working, "movement", Some(window), None);
+		assert!(
+			tester
+				.find(&Finder::text("Hold the phone steady for 20 seconds"))
+				.is_ok()
+		);
+	}
+
+	#[test]
+	fn coaching_is_only_visible_while_recording_the_movement_video() {
+		let window = CaptureWindow {
+			attempt_id: "attempt".into(),
+			requirement_id: "video".into(),
+			challenge: "challenge".into(),
+			spoken_word: Some("anchor".into()),
+			kind: ProofKind::Video,
+			motion: None,
+			motion_duration_ms: None,
+			movement_kind: Some("footballKickUps".into()),
+			target_repetitions: Some(7),
+		};
+		for phase in [Phase::Ready, Phase::Working, Phase::Failed, Phase::Review] {
+			let (tester, _) = capture_screen(phase, "video", Some(window.clone()), None);
+			assert!(
+				tester
+					.find_all(&Finder::test_id("movement-coach"))
+					.is_empty()
+			);
+		}
+		let (tester, _) = capture_screen(Phase::Recording, "video", Some(window), None);
+		for text in [
+			"7 kick-ups",
+			"Getting your live counter ready…",
+			"Say “anchor”",
+		] {
+			assert!(
+				tester.find(&Finder::text(text)).is_ok(),
+				"{}",
+				tester.tree()
+			);
+		}
+		assert!(
+			tester
+				.find(&Finder::aria_role(AriaRole::Button, "Stop recording"))
+				.is_ok()
+		);
+	}
+
+	#[test]
+	fn best_run_reaches_the_target_without_a_verification_stamp() {
+		let owner = Owner::new();
+		let tester = WidgetTester::new(
+			move || {
+				owner.with(|| {
+					crate::l10n::L10n::new(&[]).provide();
+					coaching_panel(
+						Target {
+							kind: verily_shared::ActionMovementKind::FootballKickUps,
+							repetitions: 7,
+						},
+						Counter::Counting {
+							count: 0,
+							best: 7,
+							cue: MovementCue::Dropped,
+						},
+					)
+				})
+			},
+			390.0,
+			844.0,
+		)
+		.unwrap();
+		for text in ["0 of 7 counted", "Best run: 7", "Target reached!"] {
+			assert!(
+				tester.find(&Finder::text(text)).is_ok(),
+				"{}",
+				tester.tree()
+			);
+		}
+		assert!(
+			tester
+				.find_all(&Finder::test_id("verified-stamp"))
+				.is_empty()
+		);
+	}
+
+	#[test]
+	fn spoken_challenge_is_visible_before_capture() {
+		let (tester, _) = capture_screen(Phase::Ready, "video", None, Some("acorn"));
+		assert!(
+			tester.find(&Finder::text("Say “acorn”")).is_ok(),
+			"{}",
+			tester.tree()
+		);
+	}
+
+	fn recording(word: Option<&str>, preview: Option<&str>) -> WidgetTester {
+		let window = CaptureWindow {
+			movement_kind: None,
+			target_repetitions: None,
+			motion: None,
+			motion_duration_ms: None,
+			attempt_id: "attempt".into(),
+			requirement_id: "video".into(),
+			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
+			spoken_word: word.map(str::to_owned),
+			kind: ProofKind::Video,
+		};
+		capture_screen(Phase::Recording, "video", Some(window), preview).0
+	}
+
+	#[test]
+	fn recording_shows_the_spoken_challenge_from_the_current_window() {
+		for preview in [Some("acorn"), None] {
+			let tester = recording(Some("anchor"), preview);
+			assert!(tester.find(&Finder::text("Live")).is_ok());
+			assert!(
+				tester
+					.find(&Finder::text("When you record, say this word clearly"))
+					.is_ok()
+			);
+			assert!(
+				tester.find(&Finder::text("Say “anchor”")).is_ok(),
+				"preview {preview:?}: {}",
+				tester.tree()
+			);
+			assert!(tester.find_all(&Finder::text("Say “acorn”")).is_empty());
+		}
+	}
+
+	#[test]
+	fn recording_without_a_spoken_challenge_hides_the_preview() {
+		let tester = recording(None, Some("acorn"));
+		assert!(tester.find_all(&Finder::text("Say “acorn”")).is_empty());
+		assert!(
+			tester
+				.find_all(&Finder::text("When you record, say this word clearly"))
+				.is_empty()
+		);
+	}
+
+	#[test]
+	fn collecting_without_a_new_requirement_never_guesses_one() {
+		for next in [None, Some(""), Some("photo")] {
+			let (mut tester, navigation) = result(AttemptStatus::CollectingEvidence, next);
+			assert!(tester.find_all(&Finder::text("Continue")).is_empty());
+			tester
+				.tap(&Finder::aria_role(AriaRole::Button, "Find actions"))
+				.unwrap();
+			assert_eq!(navigation.current(), Route::Do);
+		}
+	}
 }

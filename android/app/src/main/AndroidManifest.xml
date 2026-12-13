@@ -24,7 +24,7 @@
                 <category android:name="android.intent.category.DEFAULT"/>
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="https" android:host="verily.fun" android:pathPrefix="/r/"/>
-                <data android:scheme="https" android:host="verily.fun" android:pathPrefix="/link"/>
+                <data android:scheme="https" android:host="verily.fun" android:path="/link"/>
                 <data android:scheme="https" android:host="verily.fun" android:pathPrefix="/actions/"/>
             </intent-filter>
         </activity>

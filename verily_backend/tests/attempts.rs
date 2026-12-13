@@ -152,6 +152,8 @@ async fn nobody_signed_out_starts_or_sends_anything() {
 				&nobody,
 				SubmitAttestation {
 					attempt_id: attempt_id.clone(),
+					requirement_id: opened.requirement_id.clone(),
+					challenge: String::new(),
 					digest_hex: digest(1),
 				},
 			)
@@ -257,6 +259,8 @@ async fn someone_elses_attempt_is_not_found() {
 				&eve.identity,
 				SubmitAttestation {
 					attempt_id: attempt_id.clone(),
+					requirement_id: photo.clone(),
+					challenge: String::new(),
 					digest_hex: digest(1),
 				},
 			)
@@ -381,6 +385,8 @@ async fn proof_needs_an_open_window_and_is_pinned_to_its_digest() {
 			&ada.identity,
 			SubmitAttestation {
 				attempt_id: attempt_id.clone(),
+				requirement_id: photo.clone(),
+				challenge: window.challenge.clone(),
 				digest_hex: digest(1),
 			},
 		)
@@ -393,6 +399,8 @@ async fn proof_needs_an_open_window_and_is_pinned_to_its_digest() {
 				&ada.identity,
 				SubmitAttestation {
 					attempt_id: attempt_id.clone(),
+					requirement_id: photo.clone(),
+					challenge: window.challenge.clone(),
 					digest_hex: other,
 				},
 			)
@@ -445,6 +453,49 @@ async fn capture_windows_are_rationed() {
 }
 
 #[tokio::test]
+async fn video_coaching_uses_the_stored_rule_even_when_the_title_says_squats() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let db = world
+		.db
+		.system("configure a video movement on a seeded requirement");
+	let mut action = verily_backend::ActionRow::query()
+		.filter(|row| row.action_key.eq("seed-hyde-park-squats"))
+		.one(&db)
+		.await
+		.unwrap();
+	let mut stored: serde_json::Value = serde_json::from_str(&action.requirements_json).unwrap();
+	stored[0]["draft"]["movementKind"] = serde_json::json!("footballKickUps");
+	stored[0]["draft"]["targetRepetitions"] = serde_json::json!(7);
+	action.requirements_json = stored.to_string();
+	action.save(&db).await.unwrap();
+	let opened = world
+		.call(
+			&ada.identity,
+			BeginAttempt {
+				action_id: action.id.to_string(),
+			},
+		)
+		.await
+		.unwrap();
+	let window = world
+		.call(
+			&ada.identity,
+			BeginCapture {
+				attempt_id: opened.attempt_id,
+				requirement_id: opened.requirement_id,
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(window.kind, ProofKind::Video);
+	assert_eq!(window.movement_kind.as_deref(), Some("footballKickUps"));
+	assert_eq!(window.target_repetitions, Some(7));
+	assert_eq!(window.motion, None);
+}
+
+#[tokio::test]
 async fn the_spoken_word_comes_from_the_server_list_and_stays_put() {
 	let world = world().await;
 	world.seed().await;
@@ -482,6 +533,34 @@ async fn the_spoken_word_comes_from_the_server_list_and_stays_put() {
 		.await
 		.unwrap();
 	assert_eq!(window.spoken_word.as_deref(), Some(word.as_str()));
+	assert_eq!(
+		(window.movement_kind, window.target_repetitions),
+		(None, None)
+	);
+	// A new preview after recording started cannot replace the recorded word.
+	let db = world.db.system("simulate a later spoken challenge");
+	let mut challenge = verily_backend::schema::SpokenChallengeRow::query()
+		.one(&db)
+		.await
+		.unwrap();
+	let original = challenge.issued_at;
+	challenge.issued_at = chrono::Utc::now() + chrono::Duration::seconds(1);
+	challenge.save(&db).await.unwrap();
+	assert_invalid(
+		world
+			.call(
+				&ada.identity,
+				SubmitLiveProof {
+					attempt_id: opened.attempt_id.clone(),
+					requirement_id: video.clone(),
+					digest_hex: digest(7),
+				},
+			)
+			.await,
+		"spokenChallengeMissing",
+	);
+	challenge.issued_at = original;
+	challenge.save(&db).await.unwrap();
 	world
 		.call(
 			&ada.identity,
@@ -542,35 +621,39 @@ async fn completing_never_passes_proof_a_person_has_not_seen() {
 		attempt_id: opened.attempt_id.clone(),
 	};
 
-	// Missing proof: still collecting.
+	let first = world.call(&ada.identity, complete()).await.unwrap();
+	assert_eq!(first.status, AttemptStatus::CollectingEvidence);
+	assert_eq!(opened.requirement_id, proof_of(&river, ProofKind::Photo));
 	assert_eq!(
-		world.call(&ada.identity, complete()).await.unwrap().status,
-		AttemptStatus::CollectingEvidence
+		first.next_requirement_id.as_ref(),
+		Some(&opened.requirement_id)
 	);
-	capture(
-		&world,
-		&ada,
-		&opened.attempt_id,
-		&proof_of(&river, ProofKind::Photo),
-		1,
-	)
-	.await;
-	assert_eq!(
-		world.call(&ada.identity, complete()).await.unwrap().status,
-		AttemptStatus::CollectingEvidence
+	capture(&world, &ada, &opened.attempt_id, &opened.requirement_id, 1).await;
+
+	let partial = world.call(&ada.identity, complete()).await.unwrap();
+	assert_eq!(partial.status, AttemptStatus::CollectingEvidence);
+	let next = partial.next_requirement_id.expect("missing location proof");
+	assert_eq!(next, proof_of(&river, ProofKind::Presence));
+	// The continuation identifies the next proof but grants no capture window.
+	assert_invalid(
+		world
+			.call(
+				&ada.identity,
+				SubmitLiveProof {
+					attempt_id: opened.attempt_id.clone(),
+					requirement_id: next.clone(),
+					digest_hex: digest(2),
+				},
+			)
+			.await,
+		"captureWindowClosed",
 	);
-	capture(
-		&world,
-		&ada,
-		&opened.attempt_id,
-		&proof_of(&river, ProofKind::Presence),
-		2,
-	)
-	.await;
+	capture(&world, &ada, &opened.attempt_id, &next, 2).await;
 
 	// Every proof is in. The manual-review verifier sends it to a person.
 	let outcome = world.call(&ada.identity, complete()).await.unwrap();
 	assert_eq!(outcome.status, AttemptStatus::PendingReview);
+	assert_eq!(outcome.next_requirement_id, None);
 	assert_eq!(
 		world.call(&ada.identity, complete()).await.unwrap(),
 		outcome

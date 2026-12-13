@@ -16,16 +16,20 @@ use hmac::Hmac;
 use hmac::Mac;
 use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::Router;
-use leptoskit_axum::axum::body::Bytes;
+use leptoskit_axum::axum::body::Body;
+use leptoskit_axum::axum::body::to_bytes;
 use leptoskit_axum::axum::extract::Path;
 use leptoskit_axum::axum::extract::Query;
 use leptoskit_axum::axum::extract::State;
 use leptoskit_axum::axum::http::HeaderMap;
+use leptoskit_axum::axum::http::HeaderValue;
 use leptoskit_axum::axum::http::StatusCode;
+use leptoskit_axum::axum::http::header;
+use leptoskit_axum::axum::middleware;
 use leptoskit_axum::axum::response::IntoResponse;
+use leptoskit_axum::axum::response::Response;
 use leptoskit_axum::axum::routing::get;
 use leptoskit_axum::axum::routing::post;
-use leptoskit_axum::axum::routing::put;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
 use serde::Deserialize;
@@ -36,7 +40,9 @@ use verily_rewards::schema::ActionRow;
 use verily_shared::ActionDefinitionStatus;
 use verily_verification::asn1::hex_lower;
 use verily_verification::storage::EvidenceStore;
+use verily_verification::storage::LocalEvidenceQuery;
 
+use crate::schema::EvidenceUploadReservationRow;
 use crate::schema::NewVerificationRequestRow;
 use crate::schema::NewVerilyAppConfirmationRow;
 use crate::schema::NewVerilyAppLinkRow;
@@ -379,8 +385,13 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 			"/api/v1/verification-requests/{request_id}/receipt",
 			get(get_verification_receipt),
 		)
-		.route("/_verily/local-evidence/{*path}", put(put_local_evidence))
-		.route("/_verily/local-evidence/{*path}", get(get_local_evidence))
+		.route(
+			"/_verily/local-evidence/{*path}",
+			get(get_local_evidence)
+				.head(|| async { StatusCode::METHOD_NOT_ALLOWED })
+				.put(put_local_evidence)
+				.layer(middleware::map_response(private_evidence_response)),
+		)
 		.with_state(state)
 }
 
@@ -725,27 +736,60 @@ async fn get_verification_receipt(
 	}))
 }
 
-#[derive(Deserialize)]
-struct VersionQuery {
-	#[serde(rename = "versionId")]
-	version_id: Option<String>,
+async fn private_evidence_response(mut response: Response) -> Response {
+	let headers = response.headers_mut();
+	headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+	headers.insert(
+		header::X_CONTENT_TYPE_OPTIONS,
+		HeaderValue::from_static("nosniff"),
+	);
+	response
 }
 
 async fn put_local_evidence(
 	State(state): State<Arc<HttpState>>,
 	Path(path): Path<String>,
+	Query(query): Query<LocalEvidenceQuery>,
 	headers: HeaderMap,
-	body: Bytes,
+	body: Body,
 ) -> Result<impl IntoResponse, StatusCode> {
 	let EvidenceStore::Local(local) = &*state.backend.0.evidence_store else {
 		return Err(StatusCode::NOT_FOUND);
 	};
-	let mime = headers
-		.get("content-type")
+	let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+	let mime = types
+		.next()
 		.and_then(|v| v.to_str().ok())
-		.unwrap_or("application/octet-stream");
+		.ok_or(StatusCode::FORBIDDEN)?;
+	if types.next().is_some() || !local.authorizes_put(&path, mime, &query, Utc::now()) {
+		return Err(StatusCode::FORBIDDEN);
+	}
+
+	// Only a signed, open reservation can raise the body limit for a video.
+	let reservation = EvidenceUploadReservationRow::query()
+		.filter(|r| {
+			r.object_key.eq(path.clone()) & r.confirmed_at.is_null() & r.expires_at.gt(Utc::now())
+		})
+		.first(&state.db)
+		.await
+		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+		.ok_or(StatusCode::FORBIDDEN)?;
+	if reservation.mime_type != mime {
+		return Err(StatusCode::FORBIDDEN);
+	}
+	let length =
+		usize::try_from(reservation.max_byte_length).map_err(|_| StatusCode::BAD_REQUEST)?;
+	let bytes = to_bytes(body, length)
+		.await
+		.map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+	if bytes.is_empty() || bytes.len() != length {
+		return Err(StatusCode::BAD_REQUEST);
+	}
+	if reservation.expires_at <= Utc::now() {
+		return Err(StatusCode::FORBIDDEN);
+	}
 	let (version_id, inspection) = local
-		.put_bytes(&path, mime, &body)
+		.put_bytes(&path, mime, &bytes)
 		.map_err(|_| StatusCode::BAD_REQUEST)?;
 	Ok((
 		StatusCode::OK,
@@ -761,14 +805,16 @@ async fn put_local_evidence(
 async fn get_local_evidence(
 	State(state): State<Arc<HttpState>>,
 	Path(path): Path<String>,
-	Query(query): Query<VersionQuery>,
+	Query(query): Query<LocalEvidenceQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
 	let EvidenceStore::Local(local) = &*state.backend.0.evidence_store else {
 		return Err(StatusCode::NOT_FOUND);
 	};
-	let version_id = query.version_id.ok_or(StatusCode::BAD_REQUEST)?;
+	let version_id = local
+		.authorized_version(&path, &query, Utc::now())
+		.ok_or(StatusCode::FORBIDDEN)?;
 	let (bytes, mime) = local
-		.read_bytes(&path, &version_id)
+		.read_bytes(&path, version_id)
 		.map_err(|_| StatusCode::NOT_FOUND)?;
 	Ok((StatusCode::OK, [("content-type", mime)], bytes))
 }

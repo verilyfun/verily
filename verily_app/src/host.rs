@@ -10,6 +10,15 @@
 
 use crate::live;
 use crate::model::CaptureWindow;
+use crate::model::ProofKind;
+
+pub(crate) mod coaching;
+
+#[cfg(any(
+	all(test, feature = "android"),
+	all(feature = "native", target_arch = "wasm32")
+))]
+const VIDEO_RECORD_AUDIO: bool = true;
 
 /// What the screen does after `beginCapture` returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +44,7 @@ pub const fn next_capture_step(plugin_ready: bool) -> CaptureStep {
 pub enum HostFault {
 	/// The shell did not register the plugin. Not a reason to pick a file.
 	PluginMissing,
-	/// The plugin answered, and the answer was not a valid live proof.
+	/// Access was refused or cancelled, or capture did not yield valid live proof.
 	Rejected,
 }
 
@@ -78,8 +87,12 @@ pub struct DeviceAttestationPayload {
 	pub integrity_token: Option<String>,
 }
 
-fn ensure_capture_policy(window: &CaptureWindow) -> Result<[u8; 32], HostFault> {
-	if !live::plugin_allowed(live::CAMERA)
+fn ensure_capture_policy(
+	window: &CaptureWindow,
+	kinds: &[ProofKind],
+) -> Result<[u8; 32], HostFault> {
+	if !kinds.contains(&window.kind)
+		|| !live::plugin_allowed(live::CAMERA)
 		|| !live::plugin_allowed(live::APP_INTEGRITY)
 		|| !live::plugin_allowed(live::PERMISSIONS)
 		|| live::plugin_allowed(live::IMAGE_PICKER)
@@ -98,7 +111,7 @@ fn ensure_capture_policy(window: &CaptureWindow) -> Result<[u8; 32], HostFault> 
 ///
 /// Never falls back to a photo library or file picker.
 pub async fn capture_photo(window: &CaptureWindow) -> Result<CapturedMediaInfo, HostFault> {
-	let challenge = ensure_capture_policy(window)?;
+	let challenge = ensure_capture_policy(window, &[ProofKind::Photo])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
 		native_capture::capture_photo(window, &challenge).await
@@ -113,7 +126,7 @@ pub async fn capture_photo(window: &CaptureWindow) -> Result<CapturedMediaInfo, 
 /// Prepares the per-window attested hardware key and starts continuous video or
 /// audio recording. Call [`stop_recording`] when the participant finishes.
 pub async fn start_recording(window: &CaptureWindow) -> Result<(), HostFault> {
-	let challenge = ensure_capture_policy(window)?;
+	let challenge = ensure_capture_policy(window, &[ProofKind::Video, ProofKind::Audio])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
 		native_capture::start_recording(window, &challenge).await
@@ -142,8 +155,73 @@ pub async fn stop_recording(window: &CaptureWindow) -> Result<CapturedMediaInfo,
 	}
 }
 
+/// Only mobile guests have a native media viewer.
+pub(crate) const MOBILE_VIEWER: bool = cfg!(all(
+	target_arch = "wasm32",
+	any(feature = "android", feature = "ios"),
+	not(feature = "web")
+));
+
+/// Preview uses the same opaque handle as upload and discard. The file stays
+/// with the host even when the participant closes the player early.
+pub(crate) async fn preview_capture(media: &CapturedMediaInfo) -> Result<bool, HostFault> {
+	#[cfg(all(feature = "native", target_arch = "wasm32"))]
+	{
+		let plugin =
+			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
+		plugin
+			.preview_captured_file(&media.capture_file_id)
+			.await
+			.map_err(|_| HostFault::Rejected)
+	}
+	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+	{
+		let _ = media;
+		Err(HostFault::PluginMissing)
+	}
+}
+
+/// Pass the private link and its original expiry straight to the mobile viewer.
+/// Only a positive playback response counts as inspection.
+#[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+pub(crate) async fn inspect_review_media(
+	url: &str,
+	kind: ProofKind,
+	deadline_ms: u64,
+) -> Result<bool, HostFault> {
+	#[cfg(all(feature = "native", target_arch = "wasm32"))]
+	{
+		use verily_capture::MediaKind;
+
+		if !MOBILE_VIEWER {
+			return Err(HostFault::PluginMissing);
+		}
+		let kind = match kind {
+			ProofKind::Photo => MediaKind::Photo,
+			ProofKind::Video => MediaKind::Video,
+			ProofKind::Audio => MediaKind::Audio,
+			_ => return Err(HostFault::Rejected),
+		};
+		let now = leptoskit::query::now_ms();
+		if now == 0 || now >= deadline_ms {
+			return Err(HostFault::Rejected);
+		}
+		let plugin =
+			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
+		plugin
+			.inspect_review_media(url, kind, deadline_ms)
+			.await
+			.map_err(|_| HostFault::Rejected)
+	}
+	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+	{
+		let _ = (url, kind, deadline_ms);
+		Err(HostFault::PluginMissing)
+	}
+}
+
 /// Streams a host-owned captured media file directly to a server-issued
-/// presigned PUT URL, returning the storage version ID if the server sent one.
+/// presigned PUT URL. A missing immutable version cannot be confirmed.
 pub async fn upload_captured_file(
 	capture_file_id: &str,
 	upload_url: &str,
@@ -163,7 +241,9 @@ pub async fn upload_captured_file(
 			})
 			.await
 			.map_err(|_| HostFault::Rejected)?;
-		Ok(version_id.unwrap_or_else(|| "local".to_owned()))
+		version_id
+			.filter(|id| !id.trim().is_empty() && !id.trim().eq_ignore_ascii_case("null"))
+			.ok_or(HostFault::Rejected)
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
@@ -188,6 +268,21 @@ pub async fn discard_captured_file(capture_file_id: &str) {
 	}
 }
 
+// The Android plugin accepts only lowercase UUID-shaped aliases and reuses an
+// existing key for an alias. A new challenge must always select a new key.
+#[cfg(any(test, all(feature = "native", target_arch = "wasm32")))]
+fn capture_key_alias(window: &CaptureWindow) -> String {
+	let hash = verily_shared::sha256_hex(window.challenge.as_bytes());
+	format!(
+		"{}-{}-{}-{}-{}",
+		&hash[..8],
+		&hash[8..12],
+		&hash[12..16],
+		&hash[16..20],
+		&hash[20..32]
+	)
+}
+
 /// Signs and attests `digest_hex` using `verily-attest` on native targets.
 ///
 /// The signed bytes are the canonical capture manifest for this window, not
@@ -197,14 +292,15 @@ pub async fn discard_captured_file(capture_file_id: &str) {
 pub async fn attest_captured_digest(
 	window: &CaptureWindow,
 	digest_hex: &str,
+	account_id: &str,
 ) -> Result<DeviceAttestationPayload, HostFault> {
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::attest_digest(window, digest_hex).await
+		native_capture::attest_digest(window, digest_hex, account_id).await
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
-		let _ = (window, digest_hex);
+		let _ = (window, digest_hex, account_id);
 		Err(HostFault::PluginMissing)
 	}
 }
@@ -212,10 +308,10 @@ pub async fn attest_captured_digest(
 /// Prepares the per-window attested key (on Android) and scans a rotating venue
 /// QR code through `verily-capture` on native mobile.
 pub async fn scan_venue_qr(window: &CaptureWindow) -> Result<String, HostFault> {
-	let challenge = ensure_capture_policy(window)?;
+	let challenge = ensure_capture_policy(window, &[ProofKind::VenueCode])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::prepare_key(window, &challenge).await?;
+		native_capture::prepare_capture(window, &challenge).await?;
 		let plugin =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
 		plugin.scan_qr().await.map_err(|_| HostFault::Rejected)
@@ -233,10 +329,10 @@ pub async fn capture_motion_trace(
 	window: &CaptureWindow,
 	duration_ms: u32,
 ) -> Result<String, HostFault> {
-	let challenge = ensure_capture_policy(window)?;
+	let challenge = ensure_capture_policy(window, &[ProofKind::Movement])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::prepare_key(window, &challenge).await?;
+		native_capture::prepare_capture(window, &challenge).await?;
 		let plugin =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
 		plugin
@@ -256,13 +352,15 @@ pub async fn capture_motion_trace(
 pub async fn capture_location_fix(
 	window: &CaptureWindow,
 ) -> Result<CapturedLocationFix, HostFault> {
-	let challenge = ensure_capture_policy(window)?;
+	let challenge = ensure_capture_policy(window, &[ProofKind::Presence])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::prepare_key(window, &challenge).await?;
-		let plugin =
-			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
-		let fix = plugin
+		native_capture::prepare_capture(window, &challenge).await?;
+		#[cfg(feature = "ios")]
+		let fix = mobile_permissions::fresh_location().await?;
+		#[cfg(not(feature = "ios"))]
+		let fix = verily_capture::guest::VerilyCapture::new()
+			.map_err(|_| HostFault::PluginMissing)?
 			.capture_location()
 			.await
 			.map_err(|_| HostFault::Rejected)?;
@@ -314,6 +412,300 @@ fn capture_ready() -> bool {
 	}
 }
 
+#[cfg(any(
+	all(feature = "android", test),
+	all(any(feature = "android", feature = "ios"), target_arch = "wasm32")
+))]
+mod mobile_permissions {
+	use leptoskit_bridge::Error;
+	use leptoskit_plugin_location as location;
+	use leptoskit_plugin_permissions::Authorization;
+	use leptoskit_plugin_permissions::Permission;
+	use leptoskit_plugin_permissions::Status;
+
+	use super::HostFault;
+	use super::ProofKind;
+
+	#[derive(Debug, PartialEq, Eq)]
+	enum Needs {
+		Media(&'static [Permission]),
+		PreciseLocation,
+		None,
+	}
+
+	fn needs(kind: ProofKind, record_audio: bool) -> Needs {
+		use Permission::{Camera, Microphone};
+		match kind {
+			ProofKind::Video if record_audio => Needs::Media(&[Camera, Microphone]),
+			ProofKind::Video | ProofKind::Photo | ProofKind::VenueCode => Needs::Media(&[Camera]),
+			ProofKind::Audio => Needs::Media(&[Microphone]),
+			ProofKind::Presence => Needs::PreciseLocation,
+			ProofKind::Movement | ProofKind::Note | ProofKind::App => Needs::None,
+		}
+	}
+
+	fn fault(error: Error) -> HostFault {
+		match error {
+			Error::Unavailable => HostFault::PluginMissing,
+			_ => HostFault::Rejected,
+		}
+	}
+
+	// Each call returns a future independent of the callback borrow so the
+	// wasm capture handler can satisfy its Send bound.
+	async fn require_media<S, R>(
+		permissions: &[Permission],
+		mut status: impl FnMut(Permission) -> S,
+		mut request: impl FnMut(Permission) -> R,
+	) -> Result<(), HostFault>
+	where
+		S: Future<Output = Result<Authorization, Error>>,
+		R: Future<Output = Result<Authorization, Error>>,
+	{
+		for &permission in permissions {
+			let current = status(permission).await.map_err(fault)?;
+			if current.status == Status::Granted {
+				continue;
+			}
+			// Android reports Unknown on a fresh install. Never loop on a denial
+			// or ask for the microphone after the camera was refused.
+			if !matches!(current.status, Status::Unknown | Status::NotDetermined)
+				|| current.can_prompt == Some(false)
+				|| request(permission).await.map_err(fault)?.status != Status::Granted
+			{
+				return Err(HostFault::Rejected);
+			}
+		}
+		Ok(())
+	}
+
+	async fn require_location(
+		current: location::Permission,
+		request: impl AsyncFnOnce(bool) -> Result<location::Permission, Error>,
+	) -> Result<(), HostFault> {
+		// The foreground plugin pairs coarse and fine for a precise request.
+		// Respect an existing approximate choice. The proof plugin requires fine.
+		let permission = match current.status {
+			location::Status::Unknown | location::Status::Prompt => {
+				request(true).await.map_err(fault)?
+			}
+			_ => current,
+		};
+		if permission.status == location::Status::Granted
+			&& permission.accuracy == location::AccuracyPermission::Full
+		{
+			Ok(())
+		} else {
+			Err(HostFault::Rejected)
+		}
+	}
+
+	#[cfg(target_arch = "wasm32")]
+	pub(super) async fn require(kind: ProofKind) -> Result<(), HostFault> {
+		// The Apple camera and recorder request their own media permissions.
+		if cfg!(feature = "ios") && kind != ProofKind::Presence {
+			return Ok(());
+		}
+		match needs(kind, super::VIDEO_RECORD_AUDIO) {
+			Needs::Media(permissions) => {
+				let client =
+					leptoskit_plugin_permissions::guest::Permissions::new().map_err(fault)?;
+				require_media(
+					permissions,
+					|permission| client.status(permission),
+					|permission| client.request(permission),
+				)
+				.await
+			}
+			Needs::PreciseLocation => {
+				let client = location::guest::Location::new().map_err(fault)?;
+				require_location(client.permission().await.map_err(fault)?, async |precise| {
+					client.request_permission(precise).await
+				})
+				.await
+			}
+			Needs::None => Ok(()),
+		}
+	}
+
+	// The Apple capture bridge reads CLLocationManager.location, which may
+	// predate this window. Ask for one foreground fix with zero cached age.
+	#[cfg(all(feature = "ios", target_arch = "wasm32"))]
+	pub(super) async fn fresh_location() -> Result<verily_capture::CapturedLocation, HostFault> {
+		let options = location::Options::new(true, 30_000, 0).map_err(fault)?;
+		let fix = location::guest::Location::new()
+			.map_err(fault)?
+			.current(options)
+			.await
+			.map_err(|_| HostFault::Rejected)?;
+		// The plugin validates the Unix timestamp and reports fractional milliseconds.
+		#[allow(
+			clippy::cast_possible_truncation,
+			reason = "capture timestamps use whole milliseconds"
+		)]
+		let captured_at_ms = fix.timestamp_ms as i64;
+		Ok(verily_capture::CapturedLocation {
+			latitude: fix.latitude,
+			longitude: fix.longitude,
+			accuracy_meters: fix.accuracy_m,
+			captured_at_ms,
+			is_mock: fix.simulated.ok_or(HostFault::Rejected)?,
+		})
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use std::future::ready;
+		use std::task::{Context, Poll, Waker};
+
+		use super::*;
+		use Permission::{Camera, Microphone};
+		use location::AccuracyPermission::{Full, Reduced, Unknown};
+
+		// The fake broker answers synchronously. A pending gate is a test failure.
+		fn run<T>(future: impl Future<Output = T>) -> T {
+			let mut context = Context::from_waker(Waker::noop());
+			match std::pin::pin!(future).poll(&mut context) {
+				Poll::Ready(result) => result,
+				Poll::Pending => panic!("permission check did not finish"),
+			}
+		}
+
+		#[test]
+		fn only_the_selected_sensor_requires_access() {
+			use ProofKind::*;
+			let required = |kind| needs(kind, super::super::VIDEO_RECORD_AUDIO);
+			assert_eq!(required(Photo), Needs::Media(&[Camera]));
+			assert_eq!(required(VenueCode), Needs::Media(&[Camera]));
+			assert_eq!(required(Video), Needs::Media(&[Camera, Microphone]));
+			assert_eq!(needs(Video, false), Needs::Media(&[Camera]));
+			assert_eq!(required(Audio), Needs::Media(&[Microphone]));
+			assert_eq!(required(Presence), Needs::PreciseLocation);
+			for kind in [Movement, Note, App] {
+				assert_eq!(required(kind), Needs::None);
+			}
+		}
+
+		const FRESH: Authorization = Authorization {
+			status: Status::Unknown,
+			can_prompt: None,
+		};
+		const GRANTED: Authorization = Authorization {
+			status: Status::Granted,
+			can_prompt: Some(false),
+		};
+		const DENIED: Authorization = Authorization {
+			status: Status::Denied,
+			can_prompt: Some(true),
+		};
+
+		#[test]
+		fn video_stops_at_the_first_refusal_or_cancellation() {
+			for result in [Ok(DENIED), Ok(FRESH), Err(Error::Cancelled)] {
+				let mut prompts = Vec::new();
+				let outcome = run(require_media(
+					&[Camera, Microphone],
+					async |permission| {
+						assert_eq!(permission, Camera);
+						Ok(FRESH)
+					},
+					|permission| {
+						prompts.push(permission);
+						ready(result)
+					},
+				));
+				assert_eq!(outcome, Err(HostFault::Rejected));
+				assert_eq!(prompts, [Camera]);
+			}
+		}
+
+		#[test]
+		fn video_requests_missing_grants_in_order_and_requires_both() {
+			for (camera, microphone, expected, outcome) in [
+				(FRESH, GRANTED, &[Camera, Microphone][..], Ok(())),
+				(GRANTED, GRANTED, &[Microphone], Ok(())),
+				(GRANTED, DENIED, &[Microphone], Err(HostFault::Rejected)),
+			] {
+				let mut prompts = Vec::new();
+				let result = run(require_media(
+					&[Camera, Microphone],
+					async |permission| Ok(if permission == Camera { camera } else { FRESH }),
+					|permission| {
+						prompts.push(permission);
+						ready(Ok(if permission == Camera {
+							GRANTED
+						} else {
+							microphone
+						}))
+					},
+				));
+				assert_eq!(prompts, expected);
+				assert_eq!(result, outcome);
+			}
+		}
+
+		#[test]
+		fn known_denials_and_missing_plugins_never_prompt() {
+			for (status, expected) in [
+				(Ok(DENIED), HostFault::Rejected),
+				(
+					Ok(Authorization {
+						can_prompt: Some(false),
+						..FRESH
+					}),
+					HostFault::Rejected,
+				),
+				(Err(Error::Unavailable), HostFault::PluginMissing),
+			] {
+				assert_eq!(
+					run(require_media(
+						&[Camera],
+						async |_| status,
+						async |_| panic!("unexpected prompt")
+					)),
+					Err(expected)
+				);
+			}
+		}
+
+		#[test]
+		fn location_asks_once_and_never_upgrades_approximate_access() {
+			let fresh = location::Permission {
+				status: location::Status::Unknown,
+				accuracy: Unknown,
+			};
+			let precise = location::Permission {
+				status: location::Status::Granted,
+				accuracy: Full,
+			};
+			let coarse = location::Permission {
+				accuracy: Reduced,
+				..precise
+			};
+			for answer in [Ok(precise), Ok(coarse), Err(Error::Cancelled)] {
+				let outcome = run(require_location(fresh, async |fine: bool| {
+					assert!(fine);
+					answer
+				}));
+				assert_eq!(outcome.is_ok(), answer == Ok(precise));
+			}
+			for current in [
+				precise,
+				coarse,
+				location::Permission {
+					status: location::Status::Denied,
+					..fresh
+				},
+			] {
+				let outcome = run(require_location(current, async |_| {
+					panic!("unexpected upgrade")
+				}));
+				assert_eq!(outcome.is_ok(), current == precise);
+			}
+		}
+	}
+}
+
 #[cfg(all(feature = "native", target_arch = "wasm32"))]
 mod native_capture {
 	use base64::Engine;
@@ -337,15 +729,15 @@ mod native_capture {
 		}
 	}
 
-	/// Prepares the per-window hardware key on Android BEFORE any sensor opens.
-	pub(super) async fn prepare_key(
+	/// Prepare the Android window key, then obtain access before opening any sensor.
+	pub(super) async fn prepare_capture(
 		window: &CaptureWindow,
 		challenge: &[u8; 32],
 	) -> Result<(), HostFault> {
 		let attest =
 			verily_attest::guest::VerilyAttest::new().map_err(|_| HostFault::PluginMissing)?;
 		if cfg!(feature = "android") {
-			let capture_id = format!("{}:{}", window.attempt_id, window.requirement_id);
+			let capture_id = super::capture_key_alias(window);
 			attest
 				.prepare_capture_key(&verily_attest::PrepareCaptureKey {
 					capture_id,
@@ -354,6 +746,8 @@ mod native_capture {
 				.await
 				.map_err(|_| HostFault::Rejected)?;
 		}
+		#[cfg(any(feature = "android", feature = "ios"))]
+		super::mobile_permissions::require(window.kind).await?;
 		Ok(())
 	}
 
@@ -361,7 +755,7 @@ mod native_capture {
 		window: &CaptureWindow,
 		challenge: &[u8; 32],
 	) -> Result<CapturedMediaInfo, HostFault> {
-		prepare_key(window, challenge).await?;
+		prepare_capture(window, challenge).await?;
 		let capture =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
 		let media = capture
@@ -375,7 +769,7 @@ mod native_capture {
 		window: &CaptureWindow,
 		challenge: &[u8; 32],
 	) -> Result<(), HostFault> {
-		prepare_key(window, challenge).await?;
+		prepare_capture(window, challenge).await?;
 		let capture =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
 		match window.kind {
@@ -383,8 +777,8 @@ mod native_capture {
 				.start_video(verily_capture::StartVideoRequest {
 					facing: verily_capture::CameraFacing::Back,
 					max_duration_seconds: 60,
-					camera_session_id: 1,
-					record_audio: true,
+					camera_session_id: super::coaching::camera_session_id(window),
+					record_audio: super::VIDEO_RECORD_AUDIO,
 				})
 				.await
 				.map_err(|_| HostFault::Rejected),
@@ -417,10 +811,10 @@ mod native_capture {
 
 	async fn ensure_ios_app_attest_key(
 		attest: verily_attest::guest::VerilyAttest,
+		account_id: &str,
 	) -> Result<String, HostFault> {
-		const ACCOUNT_SLOT: &str = "current";
 		if let Some(stored) = attest
-			.read_app_attest_key(ACCOUNT_SLOT)
+			.read_app_attest_key(account_id)
 			.await
 			.map_err(|_| HostFault::Rejected)?
 			&& stored.registered
@@ -438,7 +832,7 @@ mod native_capture {
 			.await
 			.map_err(|_| HostFault::Rejected)?;
 		let key_id = attest
-			.generate_app_attest_key(ACCOUNT_SLOT)
+			.generate_app_attest_key(account_id)
 			.await
 			.map_err(|_| HostFault::Rejected)?;
 		let client_data_hash = verily_shared::sha256_bytes(challenge.nonce.as_bytes());
@@ -460,7 +854,7 @@ mod native_capture {
 			return Err(HostFault::Rejected);
 		}
 		attest
-			.mark_app_attest_registered(ACCOUNT_SLOT, &key_id)
+			.mark_app_attest_registered(account_id, &key_id)
 			.await
 			.map_err(|_| HostFault::Rejected)?;
 		Ok(key_id)
@@ -469,28 +863,26 @@ mod native_capture {
 	pub(super) async fn attest_digest(
 		window: &CaptureWindow,
 		digest_hex: &str,
+		account_id: &str,
 	) -> Result<DeviceAttestationPayload, HostFault> {
 		let attest =
 			verily_attest::guest::VerilyAttest::new().map_err(|_| HostFault::PluginMissing)?;
+		let request_hash = verily_shared::capture_integrity_request_hash(
+			&window.attempt_id,
+			&window.requirement_id,
+			&window.challenge,
+			digest_hex,
+		)
+		.map_err(|_| HostFault::Rejected)?;
+		let manifest = verily_shared::capture_provenance_manifest(
+			&window.attempt_id,
+			&window.requirement_id,
+			&request_hash,
+			digest_hex,
+		)
+		.map_err(|_| HostFault::Rejected)?;
 		if cfg!(feature = "android") {
-			let capture_id = format!("{}:{}", window.attempt_id, window.requirement_id);
-			// The signed bytes are the server-owned canonical manifest. It
-			// commits this key to one attempt, one requirement, this window's
-			// challenge, and the digest the server stored for the file.
-			let request_hash = verily_shared::capture_integrity_request_hash(
-				&window.attempt_id,
-				&window.requirement_id,
-				&window.challenge,
-				digest_hex,
-			)
-			.map_err(|_| HostFault::Rejected)?;
-			let manifest = verily_shared::capture_provenance_manifest(
-				&window.attempt_id,
-				&window.requirement_id,
-				&request_hash,
-				digest_hex,
-			)
-			.map_err(|_| HostFault::Rejected)?;
+			let capture_id = super::capture_key_alias(window);
 			let proof = attest
 				.sign_capture_manifest(&verily_attest::SignCaptureManifest {
 					capture_id,
@@ -508,13 +900,15 @@ mod native_capture {
 				.and_then(|s| s.parse::<u64>().ok())
 				.unwrap_or(0);
 			let integrity_token = if cloud_project > 0 {
-				attest
-					.request_play_integrity(&verily_attest::PlayIntegrityRequest {
-						request_hash: digest_hex.to_owned(),
-						cloud_project_number: cloud_project,
-					})
-					.await
-					.ok()
+				Some(
+					attest
+						.request_play_integrity(&verily_attest::PlayIntegrityRequest {
+							request_hash,
+							cloud_project_number: cloud_project,
+						})
+						.await
+						.map_err(|_| HostFault::Rejected)?,
+				)
 			} else {
 				None
 			};
@@ -528,12 +922,13 @@ mod native_capture {
 			});
 		}
 		if cfg!(feature = "ios") {
-			let key_id = ensure_ios_app_attest_key(attest).await?;
-			let digest_bytes = verily_shared::sha256_bytes(digest_hex.as_bytes());
+			let key_id = ensure_ios_app_attest_key(attest, account_id).await?;
+			let manifest_hash = verily_shared::app_attest_assertion_client_data_hash(&manifest)
+				.map_err(|_| HostFault::Rejected)?;
 			let assertion = attest
 				.generate_app_attest_assertion(&verily_attest::KeyHashRequest {
 					key_id: key_id.clone(),
-					client_data_hash: digest_bytes,
+					client_data_hash: manifest_hash,
 				})
 				.await
 				.map_err(|_| HostFault::Rejected)?;
@@ -553,6 +948,87 @@ mod native_capture {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn video_analysis_requires_a_recognized_movement_and_target() {
+		let mut window = CaptureWindow {
+			attempt_id: "attempt".into(),
+			requirement_id: "video".into(),
+			challenge: "challenge".into(),
+			spoken_word: None,
+			kind: ProofKind::Video,
+			motion: None,
+			motion_duration_ms: None,
+			movement_kind: None,
+			target_repetitions: Some(10),
+		};
+		assert_eq!(coaching::camera_session_id(&window), 0);
+		for (kind, mode) in [
+			("squats", 1),
+			("burpees", 1),
+			("footballKickUps", 2),
+			("tableTennisBounces", 2),
+			("unknown", 0),
+		] {
+			window.movement_kind = Some(kind.into());
+			assert_eq!(coaching::camera_session_id(&window), mode);
+		}
+		window.movement_kind = Some("squats".into());
+		window.kind = ProofKind::Audio;
+		assert_eq!(coaching::camera_session_id(&window), 0);
+		window.kind = ProofKind::Video;
+		for invalid in [None, Some(0), Some(1001)] {
+			window.target_repetitions = invalid;
+			assert_eq!(coaching::camera_session_id(&window), 0);
+		}
+	}
+
+	#[test]
+	fn a_different_sensor_cannot_borrow_the_window_for_a_prompt() {
+		let window = CaptureWindow {
+			movement_kind: None,
+			target_repetitions: None,
+			motion: None,
+			motion_duration_ms: None,
+			attempt_id: "attempt".into(),
+			requirement_id: "requirement".into(),
+			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
+			spoken_word: None,
+			kind: ProofKind::Photo,
+		};
+		assert_eq!(
+			ensure_capture_policy(&window, &[ProofKind::Audio, ProofKind::Video]),
+			Err(HostFault::Rejected)
+		);
+	}
+
+	#[test]
+	fn android_key_alias_is_stable_only_within_one_window() {
+		let mut window = CaptureWindow {
+			movement_kind: None,
+			target_repetitions: None,
+			motion: None,
+			motion_duration_ms: None,
+			attempt_id: "attempt".into(),
+			requirement_id: "requirement".into(),
+			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
+			spoken_word: None,
+			kind: ProofKind::Movement,
+		};
+		let alias = capture_key_alias(&window);
+		assert_eq!(alias, capture_key_alias(&window));
+		assert_eq!(
+			alias.split('-').map(str::len).collect::<Vec<_>>(),
+			[8, 4, 4, 4, 12]
+		);
+		assert!(
+			alias
+				.bytes()
+				.all(|b| b == b'-' || b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+		);
+		window.challenge = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+		assert_ne!(alias, capture_key_alias(&window));
+	}
 
 	#[test]
 	fn a_missing_plugin_does_not_become_a_library() {

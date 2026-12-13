@@ -16,9 +16,9 @@ use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Connection;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
-use sha2::Digest;
-use sha2::Sha256;
 use uuid::Uuid;
 use verily_api::AppealStatus;
 use verily_api::AttemptOpened;
@@ -27,6 +27,7 @@ use verily_api::AttemptRow;
 use verily_api::AttemptStatus;
 use verily_api::AttestationReceipt;
 use verily_api::CaptureWindow;
+use verily_api::PhoneMotion;
 use verily_api::ProofReceipt;
 use verily_api::SpokenWord;
 use verily_rewards::RewardsError;
@@ -39,7 +40,6 @@ use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
 use verily_shared::EvidenceDecisionStatus;
 use verily_shared::RewardPoolStatus;
-use verily_verification::asn1::hex_lower;
 use verily_verification::capture::KeyStorage;
 use verily_verification::capture::SignatureMode;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
@@ -167,7 +167,9 @@ pub async fn begin_attempt(cx: &rpc::MutationCx, action_id: String) -> rpc::Resu
 		.map_err(db)?,
 	};
 	let requirements = requirements(&action)?;
-	let next = next_requirement(cx.tx(), &attempt, &requirements).await?;
+	let next = first_missing_required(cx.tx(), &attempt, &requirements)
+		.await?
+		.or_else(|| requirements.first());
 	Ok(AttemptOpened {
 		attempt_id: attempt.id.to_string(),
 		requirement_id: next
@@ -225,7 +227,24 @@ pub async fn begin_capture(
 	} else {
 		None
 	};
+	let rule = if requirement.kind == ActionRequirementKind::Motion {
+		motion_rule_from_requirement(&requirement)
+	} else {
+		None
+	};
+	let video = requirement.kind == ActionRequirementKind::Video;
 	Ok(CaptureWindow {
+		movement_kind: requirement
+			.movement_kind
+			.filter(|_| video)
+			.as_ref()
+			.map(name),
+		target_repetitions: requirement
+			.target_repetitions
+			.filter(|_| video)
+			.and_then(|count| u32::try_from(count).ok()),
+		motion: rule.and_then(phone_motion),
+		motion_duration_ms: rule.map(motion_duration_ms),
 		attempt_id: window.attempt_id,
 		requirement_id: window.requirement_id,
 		challenge: window.capture_challenge,
@@ -275,6 +294,35 @@ pub async fn issue_spoken_challenge(
 	}
 }
 
+async fn open_window(
+	connection: &impl Read,
+	attempt: &Attempt,
+	requirement_key: &str,
+	now: DateTime<Utc>,
+	captured_at: DateTime<Utc>,
+) -> rpc::Result<CaptureWindowRow> {
+	let window = CaptureWindowRow::query()
+		.filter(|row| {
+			row.attempt_id.eq(attempt.id)
+				& row.participant_id.eq(attempt.participant_id)
+				& row.requirement_id.eq(requirement_key.to_owned())
+				& row.consumed_at.is_null()
+				& row.expires_at.gt(now)
+		})
+		.order_by(|row| row.opened_at.desc())
+		.first(connection)
+		.await
+		.map_err(db)?
+		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
+	if captured_at < window.opened_at
+		&& verily_verification::capture::captured_before_window(captured_at, window.opened_at)
+	{
+		return Err(rpc::Error::invalid("captureWindowClosed"));
+	}
+
+	Ok(window)
+}
+
 /// Pins the digest of a live capture to this attempt's proof.
 ///
 /// The capture must come from a window the server opened for this proof and
@@ -291,6 +339,11 @@ pub async fn submit_live_proof(
 	require_active(cx.tx(), participant).await?;
 	let (attempt, _action, requirement) =
 		open_attempt(cx.tx(), participant, &attempt_id, &requirement_id).await?;
+	// Digest-only proof is a manual-review fallback. Required captures must use
+	// the upload, scanner or sensor operation that checks the evidence itself.
+	if !allows_unsigned_capture(backend) || requirement.kind == ActionRequirementKind::ExternalApp {
+		return Err(rpc::Error::invalid("invalidRequest"));
+	}
 	let digest = verily_verification::binding::normalize_sha256(&digest_hex)
 		.map_err(|_| rpc::Error::invalid("invalidDigest"))?;
 
@@ -307,28 +360,14 @@ pub async fn submit_live_proof(
 
 	let now = Utc::now();
 	let requirement_key = requirement.id.to_string();
-	let mut window = CaptureWindowRow::query()
-		.filter(|row| {
-			row.attempt_id.eq(attempt.id)
-				& row.requirement_id.eq(requirement_key.clone())
-				& row.consumed_at.is_null()
-				& row.expires_at.gt(now)
-		})
-		.order_by(|row| row.opened_at.desc())
-		.first(cx.tx())
-		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
-	if verily_verification::capture::captured_before_window(now, window.opened_at) {
-		return Err(rpc::Error::invalid("captureWindowClosed"));
-	}
+	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, now).await?;
 
 	let spoken = requirement.spoken_challenge_required;
 	if spoken {
 		let mut word = live_word(cx.tx(), &attempt, &requirement_key, now)
 			.await?
 			.ok_or_else(|| rpc::Error::invalid("spokenChallengeMissing"))?;
-		if verily_verification::spoken::capture_predates_challenge(now, word.issued_at) {
+		if word.issued_at > window.opened_at {
 			return Err(rpc::Error::invalid("spokenChallengeMissing"));
 		}
 		word.bound_at = Some(now);
@@ -378,32 +417,80 @@ pub async fn submit_live_proof(
 	})
 }
 
-/// Whether the digest the phone attested is proof this attempt pinned.
-///
-/// The call carries no signature, token, or certificate, so it never raises
-/// the proof's provenance: `bound` only says the attested digest is exactly
-/// the evidence the server accepted. When a device signature is required,
-/// this call cannot satisfy it and answers `false`.
+/// Both attestation paths must find the exact window consumed by this proof.
+/// Never choose among requirements or windows by digest alone.
+async fn pinned_capture(
+	cx: &rpc::MutationCx,
+	attempt_id: &str,
+	requirement_id: &str,
+	challenge: &str,
+	digest_hex: &str,
+) -> rpc::Result<Option<(Evidence, CaptureWindowRow)>> {
+	let participant = me(cx.context())?;
+	require_active(cx.tx(), participant).await?;
+	let attempt = owned_attempt(cx.tx(), participant, attempt_id).await?;
+	let Ok(digest) = verily_verification::binding::normalize_sha256(digest_hex) else {
+		return Ok(None);
+	};
+	let Some(evidence) = Evidence::query()
+		.filter(|row| {
+			row.attempt_id.eq(attempt.id)
+				& row.requirement_key.eq(requirement_id.to_owned())
+				& row.sha256_digest.eq(Some(digest.clone()))
+		})
+		.first(cx.tx())
+		.await
+		.map_err(db)?
+	else {
+		return Ok(None);
+	};
+	let window = CaptureWindowRow::query()
+		.filter(|row| {
+			row.attempt_id.eq(attempt.id)
+				& row.participant_id.eq(participant)
+				& row.requirement_id.eq(evidence.requirement_key.clone())
+				& row.challenge.eq(challenge.to_owned())
+				& row.consumed_at.is_not_null()
+				& row.sha256_digest.eq(Some(digest))
+		})
+		.first(cx.tx())
+		.await
+		.map_err(db)?;
+	Ok(window
+		.filter(|w| {
+			w.consumed_at
+				.is_some_and(|time| time >= w.opened_at && time < w.expires_at)
+		})
+		.map(|w| (evidence, w)))
+}
+
+// Production rejects local storage at startup. An optional local server can
+// test manual review without hardware, but never downgrade a configured verifier.
+fn allows_unsigned_capture(backend: &Backend) -> bool {
+	backend.verification.signature_mode() == SignatureMode::Optional
+		&& matches!(
+			backend.evidence_store.as_ref(),
+			verily_verification::storage::EvidenceStore::Local(_)
+		)
+		&& backend.android_attestation.is_none()
+		&& backend.play_integrity.is_none()
+		&& backend.app_attest.is_none()
+}
+
+/// A development server without verifiers may acknowledge a pinned digest.
+/// This does not write attestation metadata or change a content decision.
 pub async fn submit_attestation(
 	cx: &rpc::MutationCx,
 	attempt_id: String,
+	requirement_id: String,
+	challenge: String,
 	digest_hex: String,
 ) -> rpc::Result<AttestationReceipt> {
-	let participant = me(cx.context())?;
+	let pinned = pinned_capture(cx, &attempt_id, &requirement_id, &challenge, &digest_hex).await?;
 	let backend = backend(cx.context())?;
-	let attempt = owned_attempt(cx.tx(), participant, &attempt_id).await?;
-	let Ok(digest) = verily_verification::binding::normalize_sha256(&digest_hex) else {
-		return Ok(AttestationReceipt { bound: false });
-	};
-	if backend.verification.signature_mode() == SignatureMode::Required {
-		return Ok(AttestationReceipt { bound: false });
-	}
-	let pinned = Evidence::query()
-		.filter(|row| row.attempt_id.eq(attempt.id) & row.sha256_digest.eq(Some(digest)))
-		.exists(cx.tx())
-		.await
-		.map_err(db)?;
-	Ok(AttestationReceipt { bound: pinned })
+	Ok(AttestationReceipt {
+		bound: pinned.is_some() && allows_unsigned_capture(backend),
+	})
 }
 
 /// Binds a confirmed immutable storage upload (`reservation_id`) to an open
@@ -424,6 +511,9 @@ pub async fn submit_media_proof(
 	let (attempt, _action, requirement) =
 		open_attempt(cx.tx(), participant, &attempt_id, &requirement_id).await?;
 
+	if !is_media(requirement.kind) {
+		return Err(rpc::Error::invalid("invalidRequest"));
+	}
 	let res_id = Id::<EvidenceUploadReservationRow>::from_uuid(parse_id(&reservation_id)?);
 	let reservation = EvidenceUploadReservationRow::query()
 		.filter(|r| {
@@ -454,23 +544,17 @@ pub async fn submit_media_proof(
 
 	let now = Utc::now();
 	let requirement_key = requirement.id.to_string();
-	let mut window = CaptureWindowRow::query()
-		.filter(|row| {
-			row.attempt_id.eq(attempt.id)
-				& row.requirement_id.eq(requirement_key.clone())
-				& row.consumed_at.is_null()
-				& row.expires_at.gt(now)
-		})
-		.order_by(|row| row.opened_at.desc())
-		.first(cx.tx())
-		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
+	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, now).await?;
 
 	if requirement.spoken_challenge_required {
 		let mut word = live_word(cx.tx(), &attempt, &requirement_key, now)
 			.await?
 			.ok_or_else(|| rpc::Error::invalid("spokenChallengeMissing"))?;
+		// A later preview may have replaced the word after this window opened.
+		// Only the word shown during recording can bind to the media.
+		if word.issued_at > window.opened_at {
+			return Err(rpc::Error::invalid("spokenChallengeMissing"));
+		}
 		word.bound_at = Some(now);
 		word.save(cx.tx()).await.map_err(db)?;
 	}
@@ -566,18 +650,7 @@ pub async fn submit_motion_proof(
 
 	let now = Utc::now();
 	let requirement_key = requirement.id.to_string();
-	let mut window = CaptureWindowRow::query()
-		.filter(|row| {
-			row.attempt_id.eq(attempt.id)
-				& row.requirement_id.eq(requirement_key.clone())
-				& row.consumed_at.is_null()
-				& row.expires_at.gt(now)
-		})
-		.order_by(|row| row.opened_at.desc())
-		.first(cx.tx())
-		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
+	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, now).await?;
 
 	window.consumed_at = Some(now);
 	window.sha256_digest = Some(digest.clone());
@@ -674,27 +747,14 @@ pub async fn submit_qr_proof(
 	if requirement.kind != ActionRequirementKind::QrCode {
 		return Err(rpc::Error::invalid("invalidRequest"));
 	}
-	redeem_qr_challenge(cx.tx(), action.id, attempt.id, &code).await?;
-
-	let digest = hex_lower(&Sha256::digest(code.trim().as_bytes()));
 	let now = Utc::now();
 	let requirement_key = requirement.id.to_string();
-	if let Some(mut window) = CaptureWindowRow::query()
-		.filter(|row| {
-			row.attempt_id.eq(attempt.id)
-				& row.requirement_id.eq(requirement_key.clone())
-				& row.consumed_at.is_null()
-				& row.expires_at.gt(now)
-		})
-		.order_by(|row| row.opened_at.desc())
-		.first(cx.tx())
-		.await
-		.map_err(db)?
-	{
-		window.consumed_at = Some(now);
-		window.sha256_digest = Some(digest.clone());
-		window.save(cx.tx()).await.map_err(db)?;
-	}
+	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, now).await?;
+	redeem_qr_challenge(cx.tx(), action.id, attempt.id, &code).await?;
+	let digest = verily_shared::sha256_hex(code.trim().as_bytes());
+	window.consumed_at = Some(now);
+	window.sha256_digest = Some(digest.clone());
+	window.save(cx.tx()).await.map_err(db)?;
 
 	let evidence = NewEvidence {
 		attempt_id: attempt.id,
@@ -732,6 +792,13 @@ pub async fn submit_qr_proof(
 		digest_hex: digest,
 		stored: true,
 	})
+}
+
+// Keep the exact observation bytes for travel checks when attaching a signature.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SignedLocation {
+	observation: String,
+	manifest_b64: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -784,8 +851,14 @@ pub async fn submit_location_proof(
 	let captured_at = DateTime::from_timestamp_millis(captured_at_ms)
 		.ok_or_else(|| rpc::Error::invalid("invalidLocation"))?;
 
-	let canonical = format!("{latitude:.6},{longitude:.6},{accuracy_meters:.2},{captured_at_ms}");
-	let digest = hex_lower(&Sha256::digest(canonical.as_bytes()));
+	let manifest_json = serde_json::to_string(&StoredLocationObservation {
+		latitude,
+		longitude,
+		accuracy_meters,
+		captured_at_ms,
+	})
+	.map_err(|_| rpc::Error::invalid("invalidLocation"))?;
+	let digest = verily_shared::sha256_hex(manifest_json.as_bytes());
 
 	if let Some(existing) = evidence_for(cx.tx(), &attempt, &requirement).await? {
 		return if existing.sha256_digest.as_deref() == Some(digest.as_str()) {
@@ -800,18 +873,7 @@ pub async fn submit_location_proof(
 
 	let now = Utc::now();
 	let requirement_key = requirement.id.to_string();
-	let mut window = CaptureWindowRow::query()
-		.filter(|row| {
-			row.attempt_id.eq(attempt.id)
-				& row.requirement_id.eq(requirement_key.clone())
-				& row.consumed_at.is_null()
-				& row.expires_at.gt(now)
-		})
-		.order_by(|row| row.opened_at.desc())
-		.first(cx.tx())
-		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
+	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, captured_at).await?;
 
 	window.consumed_at = Some(now);
 	window.sha256_digest = Some(digest.clone());
@@ -834,14 +896,6 @@ pub async fn submit_location_proof(
 	let previous =
 		previous_location_observation(cx.tx(), participant, (latitude, longitude)).await?;
 
-	let manifest_json = serde_json::to_string(&StoredLocationObservation {
-		latitude,
-		longitude,
-		accuracy_meters,
-		captured_at_ms,
-	})
-	.ok();
-
 	let evidence = NewEvidence {
 		attempt_id: attempt.id,
 		requirement_key,
@@ -850,11 +904,9 @@ pub async fn submit_location_proof(
 		storage_version_id: None,
 		mime_type: Some("application/json".to_owned()),
 		sha256_digest: Some(digest.clone()),
-		byte_length: manifest_json
-			.as_ref()
-			.and_then(|s| i64::try_from(s.len()).ok()),
+		byte_length: i64::try_from(manifest_json.len()).ok(),
 		provenance_level: "basic".to_owned(),
-		capture_manifest: manifest_json,
+		capture_manifest: Some(manifest_json),
 		capture_signature: None,
 		capture_public_key: None,
 		capture_key_id: None,
@@ -939,7 +991,9 @@ async fn previous_location_observation(
 			let Some(raw) = row.capture_manifest.as_deref() else {
 				continue;
 			};
-			let Ok(parsed) = serde_json::from_str::<StoredLocationObservation>(raw) else {
+			let signed = serde_json::from_str::<SignedLocation>(raw).ok();
+			let observation = signed.as_ref().map_or(raw, |s| s.observation.as_str());
+			let Ok(parsed) = serde_json::from_str::<StoredLocationObservation>(observation) else {
 				continue;
 			};
 			let Some(ts) = DateTime::from_timestamp_millis(parsed.captured_at_ms) else {
@@ -965,7 +1019,7 @@ async fn previous_location_observation(
 /// registered Apple App Attest assertions bound to an already-pinned evidence digest.
 ///
 /// On Android the submitted manifest must equal the one the server rebuilds
-/// from this attempt, this requirement, the open window's challenge, and the
+/// from this attempt, this requirement, the consumed window's challenge, and the
 /// digest of the evidence it stored, and the capture signature must verify
 /// over it with the leaf key the attestation chain vouched for. Provenance is
 /// raised only after that. Key storage level and hardware provenance are
@@ -978,6 +1032,8 @@ async fn previous_location_observation(
 pub async fn submit_device_attestation(
 	cx: &rpc::MutationCx,
 	attempt_id: String,
+	requirement_id: String,
+	challenge: String,
 	digest_hex: String,
 	platform: String,
 	payload_b64: String,
@@ -986,89 +1042,146 @@ pub async fn submit_device_attestation(
 	key_id_b64: Option<String>,
 	integrity_token: Option<String>,
 ) -> rpc::Result<AttestationReceipt> {
-	let participant = me(cx.context())?;
-	let backend = backend(cx.context())?;
-	let attempt = owned_attempt(cx.tx(), participant, &attempt_id).await?;
-	let Ok(digest) = verily_verification::binding::normalize_sha256(&digest_hex) else {
-		return Ok(AttestationReceipt { bound: false });
-	};
-	let Some(mut evidence) = Evidence::query()
-		.filter(|row| row.attempt_id.eq(attempt.id) & row.sha256_digest.eq(Some(digest.clone())))
-		.first(cx.tx())
-		.await
-		.map_err(db)?
+	let Some((evidence, window)) =
+		pinned_capture(cx, &attempt_id, &requirement_id, &challenge, &digest_hex).await?
 	else {
 		return Ok(AttestationReceipt { bound: false });
 	};
-
+	let backend = backend(cx.context())?;
+	let Some(digest) = evidence.sha256_digest.as_deref() else {
+		return Ok(AttestationReceipt { bound: false });
+	};
+	let attempt_text = evidence.attempt_id.to_string();
+	let request_hash = verily_shared::capture_integrity_request_hash(
+		&attempt_text,
+		&evidence.requirement_key,
+		&window.challenge,
+		digest,
+	)
+	.map_err(|_| rpc::Error::invalid("invalidRequest"))?;
 	let now = Utc::now();
-	match platform.trim().to_ascii_lowercase().as_str() {
+	let signed = match platform.as_str() {
 		"android" => {
 			let Some(verifier) = &backend.android_attestation else {
 				return Ok(AttestationReceipt { bound: false });
 			};
-			let Some(window) = CaptureWindowRow::query()
-				.filter(|r| r.attempt_id.eq(attempt.id) & r.sha256_digest.eq(Some(digest.clone())))
-				.order_by(|r| r.opened_at.desc())
-				.first(cx.tx())
-				.await
-				.map_err(db)?
-			else {
-				return Ok(AttestationReceipt { bound: false });
-			};
-			let attempt_text = attempt.id.to_string();
 			let capture = AndroidCaptureInput {
 				verifier: verifier.as_ref(),
 				attempt_id: &attempt_text,
 				requirement_id: &window.requirement_id,
 				challenge: &window.challenge,
-				digest: &digest,
+				digest,
 				payload_b64: &payload_b64,
 				manifest_b64: manifest_b64.as_deref(),
 				signature_b64: signature_b64.as_deref(),
 			};
-			let Some(signed) = verified_android_capture(&capture, now) else {
+			let Some(mut signed) = verified_android_capture(&capture, now) else {
 				return Ok(AttestationReceipt { bound: false });
 			};
-			let mut provenance = "hardware_attested".to_owned();
-			if let (Some(pi), Some(token)) = (&backend.play_integrity, integrity_token.as_deref()) {
-				let pi_verdict = pi.verify(token, &digest, now, false).await;
-				if pi_verdict.trusted {
-					"play_integrity_verified".clone_into(&mut provenance);
+			if let Some(pi) = &backend.play_integrity {
+				let Some(token) = integrity_token.as_deref() else {
+					return Ok(AttestationReceipt { bound: false });
+				};
+				let verdict = pi.verify(token, &request_hash, now, false).await;
+				if !verdict.trusted || verdict.review_reason_code.is_some() {
+					return Ok(AttestationReceipt { bound: false });
 				}
+				signed.level = "play_integrity_verified";
 			}
-			evidence.provenance_level = provenance;
-			evidence.capture_manifest = Some(signed.manifest_b64);
-			evidence.capture_signature = Some(signed.signature_b64);
-			evidence.capture_public_key = Some(signed.public_key_b64);
-			evidence.capture_key_id = signed.key_id;
-			evidence.capture_key_storage = signed.key_storage;
-			evidence.save(cx.tx()).await.map_err(db)?;
-			Ok(AttestationReceipt { bound: true })
+			signed
 		}
 		"ios" => {
 			let Some(key_id) = key_id_b64.as_deref() else {
 				return Ok(AttestationReceipt { bound: false });
 			};
-			let ok = verify_registered_app_attest_assertion(
+			let Ok(key_bytes) = STANDARD.decode(key_id.trim()) else {
+				return Ok(AttestationReceipt { bound: false });
+			};
+			let manifest = verily_shared::capture_provenance_manifest(
+				&attempt_text,
+				&evidence.requirement_key,
+				&request_hash,
+				digest,
+			)
+			.map_err(|_| rpc::Error::invalid("invalidRequest"))?;
+			if !verify_registered_app_attest_assertion(
 				cx.tx(),
 				backend,
-				participant,
+				window.participant_id,
 				key_id,
 				&payload_b64,
-				digest.as_bytes(),
+				&manifest,
 			)
-			.await?;
-			if !ok {
+			.await?
+			{
 				return Ok(AttestationReceipt { bound: false });
 			}
-			"secure_enclave_attested".clone_into(&mut evidence.provenance_level);
-			evidence.capture_key_storage = Some("secureEnclaveAttested".to_owned());
-			evidence.save(cx.tx()).await.map_err(db)?;
-			Ok(AttestationReceipt { bound: true })
+			VerifiedCapture {
+				level: "secure_enclave_attested",
+				manifest_b64: STANDARD.encode(manifest),
+				signature_b64: payload_b64.trim().to_owned(),
+				public_key_b64: None,
+				key_id: Some(verily_shared::sha256_hex(&key_bytes)),
+				key_storage: Some("secureEnclave".to_owned()),
+			}
 		}
-		_ => Ok(AttestationReceipt { bound: false }),
+		_ => return Ok(AttestationReceipt { bound: false }),
+	};
+	save_verified_capture(cx.tx(), &evidence, &window, signed).await?;
+	Ok(AttestationReceipt { bound: true })
+}
+
+// Evidence has no general update policy. Only this verified transition can
+// attach provenance, once, without changing the original or its digest.
+async fn save_verified_capture(
+	connection: &impl Connection,
+	evidence: &Evidence,
+	window: &CaptureWindowRow,
+	signed: VerifiedCapture,
+) -> rpc::Result<()> {
+	let manifest = if evidence.kind == name(&ActionRequirementKind::Location) {
+		let observation = evidence
+			.capture_manifest
+			.clone()
+			.ok_or_else(|| rpc::Error::invalid("invalidLocation"))?;
+		serde_json::to_string(&SignedLocation {
+			observation,
+			manifest_b64: signed.manifest_b64,
+		})
+		.map_err(|_| rpc::Error::invalid("invalidLocation"))?
+	} else {
+		signed.manifest_b64
+	};
+	let updated = connection
+		.execute(Statement::new(
+			"UPDATE evidence SET provenance_level = $1, capture_manifest = $2,
+		 capture_signature = $3, capture_public_key = $4, capture_key_id = $5, capture_key_storage = $6
+		 WHERE id = $7 AND attempt_id = $8 AND requirement_key = $9 AND sha256_digest = $10
+		 AND provenance_level = 'basic' AND capture_signature IS NULL
+		 AND EXISTS (SELECT 1 FROM attempts WHERE id = $8 AND participant_id = $11)",
+			vec![
+				Value::Text(signed.level.to_owned()),
+				Value::Text(manifest),
+				Value::Text(signed.signature_b64),
+				signed.public_key_b64.map_or(Value::Null, Value::Text),
+				signed.key_id.map_or(Value::Null, Value::Text),
+				signed.key_storage.map_or(Value::Null, Value::Text),
+				Value::Uuid(evidence.id.uuid()),
+				Value::Uuid(window.attempt_id.uuid()),
+				Value::Text(window.requirement_id.clone()),
+				window
+					.sha256_digest
+					.clone()
+					.map_or(Value::Null, Value::Text),
+				Value::Uuid(window.participant_id.uuid()),
+			],
+		))
+		.await
+		.map_err(db)?;
+	if updated != 1 {
+		return Err(rpc::Error::conflict("reviewClosed"));
 	}
+	Ok(())
 }
 
 /// The label `docs/verification.md` gives a key's storage.
@@ -1091,11 +1204,12 @@ struct AndroidCaptureInput<'a> {
 	signature_b64: Option<&'a str>,
 }
 
-/// The provenance material a verified Android capture may persist.
-struct VerifiedAndroid {
+/// The provenance material a verified device capture may persist.
+struct VerifiedCapture {
+	level: &'static str,
 	manifest_b64: String,
 	signature_b64: String,
-	public_key_b64: String,
+	public_key_b64: Option<String>,
 	key_id: Option<String>,
 	key_storage: Option<String>,
 }
@@ -1110,7 +1224,7 @@ struct VerifiedAndroid {
 fn verified_android_capture(
 	input: &AndroidCaptureInput<'_>,
 	now: DateTime<Utc>,
-) -> Option<VerifiedAndroid> {
+) -> Option<VerifiedCapture> {
 	// Payload is JSON array of base64 DER certificates.
 	let raw_json = STANDARD.decode(input.payload_b64.trim().as_bytes()).ok()?;
 	let cert_b64s = serde_json::from_slice::<Vec<String>>(&raw_json).ok()?;
@@ -1119,10 +1233,8 @@ fn verified_android_capture(
 		certs.push(STANDARD.decode(b64.trim().as_bytes()).ok()?);
 	}
 	let refs: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
-	let mut challenge_hasher = Sha256::new();
-	challenge_hasher.update(input.challenge.as_bytes());
-	challenge_hasher.update(input.attempt_id.as_bytes());
-	let expected_challenge = challenge_hasher.finalize();
+	let expected_challenge =
+		verily_shared::capture_key_attestation_challenge(input.challenge, input.attempt_id).ok()?;
 
 	let verdict = input.verifier.verify(&refs, &expected_challenge, now);
 	if !verdict.trusted {
@@ -1145,10 +1257,11 @@ fn verified_android_capture(
 		public_key,
 	)
 	.ok()?;
-	Some(VerifiedAndroid {
+	Some(VerifiedCapture {
+		level: "hardware_attested",
 		manifest_b64: STANDARD.encode(bound.manifest()),
 		signature_b64: STANDARD.encode(bound.signature_p1363()),
-		public_key_b64: STANDARD.encode(bound.public_key_sec1()),
+		public_key_b64: Some(STANDARD.encode(bound.public_key_sec1())),
 		key_id: verdict.device_key_id,
 		key_storage: verdict
 			.security_level
@@ -1157,7 +1270,38 @@ fn verified_android_capture(
 	})
 }
 
-fn motion_rule_from_requirement(req: &ActionRequirementView) -> Option<motion::MotionRule> {
+/// Only offer targets the editor and capture screen can describe accurately.
+pub(super) fn phone_motion(rule: motion::MotionRule) -> Option<PhoneMotion> {
+	use motion::MotionActionType::{Rotation, Shake, Stillness};
+	use motion::MotionAxis::{Pitch, Yaw};
+
+	let repetitions = rule.target_repetitions;
+	let target = match (rule.kind, rule.axis) {
+		(Rotation, Yaw) => PhoneMotion::Rotation { repetitions },
+		(Shake, Pitch) => PhoneMotion::Shake { repetitions },
+		(Stillness, _) => PhoneMotion::Stillness {
+			seconds: rule.minimum_duration_seconds,
+		},
+		_ => return None,
+	};
+	target.is_valid().then_some(target)
+}
+
+fn motion_duration_ms(rule: motion::MotionRule) -> u32 {
+	// The first sample starts the trace clock. Leave half a second for
+	// startup and the last sample, and give longer sets time to finish.
+	let minimum = rule.minimum_duration_seconds * 1_000 + 500;
+	let preferred = if rule.kind == motion::MotionActionType::Stillness {
+		minimum
+	} else {
+		10_000.max(rule.target_repetitions * 1_250).max(minimum)
+	};
+	preferred.min(rule.maximum_duration_seconds * 1_000)
+}
+
+pub(super) fn motion_rule_from_requirement(
+	req: &ActionRequirementView,
+) -> Option<motion::MotionRule> {
 	let kind = match req.motion_type? {
 		verily_shared::ActionMotionType::PhoneToss => motion::MotionActionType::PhoneToss,
 		verily_shared::ActionMotionType::Rotation => motion::MotionActionType::Rotation,
@@ -1217,13 +1361,28 @@ pub async fn complete_attempt(
 	let backend = backend(cx.context())?;
 	require_active(cx.tx(), participant).await?;
 	let mut attempt = owned_attempt(cx.tx(), participant, &attempt_id).await?;
-	if status_of(&attempt.status) != AttemptStatus::CollectingEvidence {
-		return Ok(AttemptOutcome {
-			status: status_of(&attempt.status),
-		});
+	let mut status = status_of(&attempt.status);
+	if status == AttemptStatus::CollectingEvidence {
+		status = settle(cx.tx(), backend, &mut attempt).await?;
 	}
-	let status = settle(cx.tx(), backend, &mut attempt).await?;
-	Ok(AttemptOutcome { status })
+	let next_requirement_id = if status == AttemptStatus::CollectingEvidence {
+		let action = ActionRow::query()
+			.filter(|row| row.id.eq(attempt.action_id))
+			.first(cx.tx())
+			.await
+			.map_err(db)?
+			.ok_or_else(|| rpc::Error::not_found("notFound"))?;
+		let requirements = requirements(&action)?;
+		first_missing_required(cx.tx(), &attempt, &requirements)
+			.await?
+			.map(|requirement| requirement.id.to_string())
+	} else {
+		None
+	};
+	Ok(AttemptOutcome {
+		status,
+		next_requirement_id,
+	})
 }
 
 /// Moves an attempt that is collecting evidence or pending review to where
@@ -1233,6 +1392,17 @@ pub(crate) async fn settle(
 	connection: &impl Connection,
 	backend: &Backend,
 	attempt: &mut Attempt,
+) -> Result<AttemptStatus, rpc::Error> {
+	settle_with_appeal(connection, backend, attempt, None).await
+}
+
+/// An authorized appeal supplies only the proof ids for its own attempt.
+/// Every path reads the latest decisions and settles them here.
+pub(super) async fn settle_with_appeal(
+	connection: &impl Connection,
+	backend: &Backend,
+	attempt: &mut Attempt,
+	appeal: Option<&super::moderation::AppealProofs>,
 ) -> Result<AttemptStatus, rpc::Error> {
 	let prev_status = status_of(&attempt.status);
 	let mut action = ActionRow::query()
@@ -1247,10 +1417,27 @@ pub(crate) async fn settle(
 		.iter()
 		.filter(|requirement| requirement.is_required)
 	{
-		let Some(evidence) = evidence_for(connection, attempt, requirement).await? else {
-			return Ok(prev_status);
+		let id = if let Some(appeal) = appeal {
+			appeal
+				.evidence_id(attempt.id, &requirement.id.to_string())
+				.ok_or_else(|| rpc::Error::conflict("missingProof"))?
+		} else {
+			let Some(row) = evidence_for(connection, attempt, requirement).await? else {
+				return Ok(prev_status);
+			};
+			if !proof_matches(backend, requirement.kind, &row.kind, &row.provenance_level) {
+				return Err(rpc::Error::conflict("reviewClosed"));
+			}
+			row.id
 		};
-		decisions.push(latest_decision(connection, evidence.id).await?);
+		// A reviewer or appeal may change a content decision, never the binding.
+		if requirement.kind != ActionRequirementKind::ExternalApp
+			&& !allows_unsigned_capture(backend)
+			&& !has_bound_capture(connection, attempt, requirement, id).await?
+		{
+			return Err(rpc::Error::conflict("reviewClosed"));
+		}
+		decisions.push(latest_decision(connection, id).await?);
 	}
 
 	let now = Utc::now();
@@ -1272,6 +1459,9 @@ pub(crate) async fn settle(
 	{
 		AttemptStatus::CapacityReached
 	} else {
+		if appeal.is_none() {
+			super::moderation::check_safety(connection, backend, attempt).await?;
+		}
 		if prev_status != AttemptStatus::Verified {
 			action.verified_completions += 1;
 			action.updated_at = now;
@@ -1285,7 +1475,11 @@ pub(crate) async fn settle(
 	};
 	status_name(status).clone_into(&mut attempt.status);
 	attempt.submitted_at.get_or_insert(now);
-	attempt.save(connection).await.map_err(db)?;
+	if let Some(appeal) = appeal {
+		appeal.save_outcome(connection, attempt).await?;
+	} else {
+		attempt.save(connection).await.map_err(db)?;
+	}
 
 	if prev_status != status && matches!(status, AttemptStatus::Verified | AttemptStatus::Rejected)
 	{
@@ -1467,13 +1661,19 @@ pub(super) async fn latest_decision(
 	connection: &impl Read,
 	evidence: Id<Evidence>,
 ) -> Result<Option<EvidenceDecisionStatus>, rpc::Error> {
-	Ok(EvidenceDecision::query()
-		.filter(|row| row.evidence_id.eq(evidence))
-		.order_by(|row| row.created_at.desc())
+	Ok(decision_history(evidence)
 		.first(connection)
 		.await
 		.map_err(db)?
 		.and_then(|decision| decision_status(&decision.status)))
+}
+
+pub(super) fn decision_history(evidence: Id<Evidence>) -> leptoskit_db::Query<EvidenceDecision> {
+	EvidenceDecision::query()
+		.filter(|row| row.evidence_id.eq(evidence))
+		.order_by(|row| row.created_at.desc())
+		// Timestamps have millisecond precision. UUIDv7 breaks same-tick ties.
+		.order_by(|row| row.id.desc())
 }
 
 pub(crate) async fn record_decision(
@@ -1596,8 +1796,8 @@ async fn evidence_for(
 		.map_err(db)
 }
 
-/// The first required proof without evidence, else the first proof.
-async fn next_requirement<'a>(
+/// The first required proof without evidence, in the action's order.
+async fn first_missing_required<'a>(
 	connection: &impl Read,
 	attempt: &Attempt,
 	requirements: &'a [ActionRequirementView],
@@ -1613,7 +1813,7 @@ async fn next_requirement<'a>(
 			return Ok(Some(requirement));
 		}
 	}
-	Ok(requirements.first())
+	Ok(None)
 }
 
 /// A word that is live, or the one proof is bound to; otherwise a new word
@@ -1753,7 +1953,86 @@ fn seconds(value: Option<i64>) -> Option<u32> {
 		.filter(|seconds| *seconds > 0)
 }
 
-const fn is_media(kind: ActionRequirementKind) -> bool {
+pub(super) fn proof_matches(
+	backend: &Backend,
+	required_kind: ActionRequirementKind,
+	kind: &str,
+	level: &str,
+) -> bool {
+	if required_kind == ActionRequirementKind::ExternalApp {
+		// Partner milestones come from the server's confirmation worker.
+		return matches!(kind, "external_app" | "externalApp");
+	}
+	kind == name(&required_kind)
+		&& (allows_unsigned_capture(backend)
+			|| matches!(level, "play_integrity_verified" | "secure_enclave_attested")
+			|| (level == "hardware_attested" && backend.play_integrity.is_none()))
+}
+
+/// Rebuild the verified manifest before settlement. Older provenance labels
+/// alone cannot establish which window was signed. A reviewer or creator has
+/// no general read access to a participant's windows.
+async fn has_bound_capture(
+	connection: &impl Read,
+	attempt: &Attempt,
+	requirement: &ActionRequirementView,
+	evidence_id: Id<Evidence>,
+) -> rpc::Result<bool> {
+	let key = requirement.id.to_string();
+	let rows = connection
+		.fetch(Statement::new(
+			"SELECT e.sha256_digest, e.capture_manifest, w.challenge
+		 FROM evidence e JOIN capture_windows w ON w.attempt_id = e.attempt_id
+		 AND w.requirement_id = e.requirement_key AND w.sha256_digest = e.sha256_digest
+		 WHERE e.id = $1 AND e.attempt_id = $2 AND e.requirement_key = $3 AND e.kind = $4
+		 AND w.participant_id = $5 AND w.consumed_at IS NOT NULL
+		 AND w.consumed_at >= w.opened_at AND w.consumed_at < w.expires_at
+		 AND e.capture_signature IS NOT NULL AND e.capture_signature <> ''",
+			vec![
+				Value::Uuid(evidence_id.uuid()),
+				Value::Uuid(attempt.id.uuid()),
+				Value::Text(key.clone()),
+				Value::Text(name(&requirement.kind)),
+				Value::Uuid(attempt.participant_id.uuid()),
+			],
+		))
+		.await
+		.map_err(db)?;
+	let [row] = rows.as_slice() else {
+		return Ok(false);
+	};
+	let [
+		Value::Text(digest),
+		Value::Text(saved),
+		Value::Text(challenge),
+	] = row.as_slice()
+	else {
+		return Ok(false);
+	};
+	let attempt_id = attempt.id.to_string();
+	let Ok(request) =
+		verily_shared::capture_integrity_request_hash(&attempt_id, &key, challenge, digest)
+	else {
+		return Ok(false);
+	};
+	let Ok(manifest) =
+		verily_shared::capture_provenance_manifest(&attempt_id, &key, &request, digest)
+	else {
+		return Ok(false);
+	};
+	let expected = STANDARD.encode(manifest);
+	if requirement.kind == ActionRequirementKind::Location {
+		return Ok(
+			serde_json::from_str::<SignedLocation>(saved).is_ok_and(|location| {
+				location.manifest_b64 == expected
+					&& verily_shared::sha256_hex(location.observation.as_bytes()) == *digest
+			}),
+		);
+	}
+	Ok(saved == &expected)
+}
+
+pub(super) const fn is_media(kind: ActionRequirementKind) -> bool {
 	matches!(
 		kind,
 		ActionRequirementKind::Photo | ActionRequirementKind::Video | ActionRequirementKind::Audio

@@ -9,14 +9,22 @@ use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
+use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
+use leptoskit::query::MutateCallbacks;
+use leptoskit::query::QueryFilter;
+use leptoskit::query::QueryScope;
+use leptoskit::query::now_ms;
 use leptoskit::query::use_mutation;
+use leptoskit::query::use_query;
+use leptoskit::query::use_query_client;
+use leptoskit::rpc::client::call;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
-use leptoskit_skribble::WiredCheckbox;
 use verily_ink::sketches;
 
 use crate::chrome;
@@ -28,15 +36,59 @@ use crate::ops::ListModerationQueue;
 use crate::ops::ListReviewQueue;
 use crate::ops::ReviewAttempt;
 use crate::ops::ReviewModerationCase;
+use crate::state::Store;
+use crate::state::mutation;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
+
+// Inspection belongs to this response, even if a later fetch returns the
+// same row and deadline. Callbacks hold only handles, never the store.
+#[derive(Clone)]
+struct ReviewQueue {
+	rows: Vec<ReviewRow>,
+	inspections: Store,
+}
+
+impl ReviewQueue {
+	fn new(rows: Vec<ReviewRow>) -> Self {
+		Self {
+			rows,
+			inspections: Store::default(),
+		}
+	}
+
+	fn cards(self) -> Vec<(ReviewRow, RwSignal<Inspection>)> {
+		self.rows
+			.into_iter()
+			.map(|row| {
+				let state = self.inspections.signal(&row.id, || Inspection::Idle);
+				(row, state)
+			})
+			.collect()
+	}
+}
+
+// Keep bearer links out of server-rendered HTML and persisted query snapshots.
+fn private_queue() -> QueryScope<(), ReviewQueue, leptoskit::rpc::FnError> {
+	QueryScope::new(|()| async { call(ListReviewQueue {}).await.map(ReviewQueue::new) })
+		.with_gc_time(std::time::Duration::ZERO)
+}
+
+// A signal write can synchronously rebuild the page and dispose its query
+// handle mid-click. Reset through the session client so the old links are
+// gone before the new request starts, even if that request fails.
+fn reload_queue() -> impl Fn() + Send + Sync + 'static {
+	let client = use_query_client();
+	move || drop(client.reset_queries(QueryFilter::scope(&private_queue())))
+}
 
 /// The review and moderation queues.
 #[component]
 pub fn Page() -> Element {
 	let l10n = use_l10n();
-	let queue = use_rpc_query(|| ListReviewQueue {});
+	let mounted = mounted_review();
+	let queue = use_query(private_queue(), || ());
 	let moderation = use_rpc_query(|| ListModerationQueue {});
 	chrome::Page::builder()
 		.children(
@@ -45,7 +97,7 @@ pub fn Page() -> Element {
 				.with(
 					View()
 						.child(Show(
-							move || queue.is_loading(),
+							move || queue.is_fetching(),
 							move || {
 								View()
 									.class("pb-3")
@@ -58,14 +110,12 @@ pub fn Page() -> Element {
 								View().class("pb-3").child(chrome::Failed(
 									l10n.review_load_failed_title(),
 									l10n.dialog_retry(),
-									move || {
-										queue.refetch();
-									},
+									reload_queue(),
 								))
 							},
 						))
 						.child(Show(
-							move || queue.data().is_some_and(|rows| rows.is_empty()),
+							move || queue.data().is_some_and(|queue| queue.rows.is_empty()),
 							move || {
 								chrome::Empty(
 									l10n.review_empty_title(),
@@ -76,20 +126,16 @@ pub fn Page() -> Element {
 						))
 						.child(
 							For(
-								move || queue.data().unwrap_or_default(),
-								|row: &ReviewRow| row.id.clone(),
-								move |row| {
-									ReviewCard(
-										row,
-										move || {
-											queue.data_updated_at().filter(|_| {
-												!queue.is_fetching() && !queue.is_error()
-											})
-										},
-										move || {
-											queue.refetch();
-										},
-									)
+								move || {
+									if queue.is_error() || queue.is_fetching() {
+										Vec::new()
+									} else {
+										queue.data().map(ReviewQueue::cards).unwrap_or_default()
+									}
+								},
+								|(_, state)| *state,
+								move |(row, state)| {
+									review_card(row, state, mounted, reload_queue())
 								},
 							)
 							.class(theme::STACK),
@@ -121,27 +167,47 @@ pub fn Page() -> Element {
 }
 
 /// One proof for a person to decide, with its own note.
-#[component]
-fn ReviewCard(
+fn review_card(
 	row: ReviewRow,
-	version: impl Fn() -> Option<u64> + Copy + Send + Sync + 'static,
-	on_reload: impl Fn() + Send + Sync + 'static,
+	inspection: RwSignal<Inspection>,
+	mounted: RwSignal<bool>,
+	reload: impl Fn() + Send + Sync + 'static,
 ) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
 	let note = remember(&format!("review.{}.note", row.id), String::new);
 	let message = remember(&format!("review.{}.message", row.id), String::new);
-	let scope = mutation_scope::<ReviewAttempt>()
-		.with_on_success(move |args| {
-			message.set(if args.data.saved {
-				l10n.review_saved().to_owned()
-			} else {
-				l10n.review_save_failed().to_owned()
-			});
-		})
-		.with_on_error(move |_| {
-			message.set(l10n.review_save_failed().to_owned());
-		});
+	let expiry = row
+		.media_expires_at_ms
+		.and_then(|ms| u64::try_from(ms).ok());
+	let decide = mutation(
+		&format!("review.{}.decision", row.id),
+		mutation_scope::<ReviewAttempt>()
+			.with_on_success_async(move |args| async move {
+				if args.data.saved {
+					message.set(l10n.review_saved().to_owned());
+					args.client
+						.reset_queries(QueryFilter::scope(&private_queue()))
+						.await;
+					// A lagging queue response must not reopen a saved decision.
+					args.client
+						.update_query_data(&private_queue(), (), |queue| {
+							let mut queue = queue?;
+							let index = queue
+								.rows
+								.iter()
+								.position(|row| row.id == args.variables.review_id)?;
+							queue.rows.remove(index);
+							Some(queue)
+						});
+				} else {
+					message.set(l10n.review_save_failed().to_owned());
+				}
+			})
+			.with_on_error(move |_| {
+				message.set(l10n.review_save_failed().to_owned());
+			}),
+	);
 	let kind = match row.kind {
 		ProofKind::Photo => l10n.review_kind_photo(),
 		ProofKind::Note => l10n.review_kind_note(),
@@ -157,22 +223,51 @@ fn ReviewCard(
 	} else {
 		l10n.review_reason_verifier()
 	};
-	// A fresh private link still can't be displayed or played in this client.
-	let is_media = matches!(
-		row.kind,
-		ProofKind::Photo | ProofKind::Video | ProofKind::Audio
-	);
-	let decide = if is_media {
-		crate::state::mutation(&format!("review.{}.decision", row.id), scope)
-	} else {
-		use_mutation(scope)
+	let media = media_tag(row.kind);
+	let link = row
+		.media_review_url
+		.as_deref()
+		.filter(|url| !url.is_empty())
+		.zip(expiry);
+	let available = link.is_some();
+	let can_decide = move || {
+		media.is_none()
+			|| (available
+				&& inspection
+					.try_get()
+					.is_some_and(|state| state.permits(expiry, now_ms())))
 	};
-	// A redraw recreates local signals. Bind confirmation to this evidence and queue fetch.
-	let reviewed = remember(&format!("review.{}.reviewed", row.id), || None::<u64>);
-	let checked = move || reviewed_current_proof(reviewed.get(), version());
-	let disabled = move || decide.is_pending() || (is_media && !checked());
-	let accept_id = row.id.clone();
-	let reject_id = row.id.clone();
+	let id = row.id.clone();
+	let button = move |accept: bool, label: &'static str, offset: i64| {
+		let id = id.clone();
+		chrome::Quiet::builder()
+			.label(label)
+			.disabled(decide.is_pending())
+			.on_press(move || {
+				if mounted.try_get_untracked() == Some(true) && can_decide() && !decide.is_pending()
+				{
+					decide.mutate_with(
+						ReviewAttempt {
+							review_id: id.clone(),
+							accept,
+							note: note.get(),
+						},
+						MutateCallbacks::<
+							ReviewAttempt,
+							crate::model::ReviewDecision,
+							leptoskit::rpc::FnError,
+						>::new()
+						.on_error(move |args| {
+							if args.error.message() == "reviewMediaUnavailable" {
+								inspection.set(Inspection::Failed);
+							}
+						}),
+					);
+				}
+			})
+			.seed(seed + offset)
+			.build()
+	};
 	chrome::Card(
 		seed,
 		Fragment::new()
@@ -185,80 +280,26 @@ fn ReviewCard(
 					))
 					.child(chrome::Body(l10n.review_reason_label(reason))),
 			)
-			.with(is_media.then(|| {
+			.with(media.map(|_| media_view(&row, link, kind, inspection, mounted, reload)))
+			.with(Show(can_decide, move || {
 				View()
-					.class("gap-2")
-					.child(chrome::Body(l10n.review_media_unavailable()))
+					.class(theme::STACK)
 					.child(
-						chrome::Quiet::builder()
-							.label(l10n.review_media_reload())
-							.on_press(move || {
-								reviewed.set(None);
-								on_reload();
-							})
-							.seed(seed + 5)
+						chrome::Field::builder()
+							.label(l10n.review_note_label())
+							.value(note.get())
+							.placeholder(l10n.review_note_hint())
+							.on_change(move |next| note.set(next.to_owned()))
+							.seed(seed + 2)
 							.build(),
 					)
 					.child(
-						WiredCheckbox::builder()
-							.label(l10n.review_already_seen())
-							.checked(checked())
-							.theme(theme::PEN)
-							.seed(seed + 6)
-							.disabled(decide.is_pending() || version().is_none())
-							.on_toggle(move |next| {
-								reviewed.set(if next { version() } else { None })
-							})
-							.build(),
+						View()
+							.class("flex flex-row flex-wrap items-center justify-end gap-3")
+							.child(button(true, l10n.review_accept(), 3))
+							.child(button(false, l10n.review_reject(), 4)),
 					)
 			}))
-			.with(
-				chrome::Field::builder()
-					.label(l10n.review_note_label())
-					.value(note.get())
-					.placeholder(l10n.review_note_hint())
-					.on_change(move |next| note.set(next.to_owned()))
-					.seed(seed + 2)
-					.build(),
-			)
-			.with(
-				View()
-					.class("flex flex-row flex-wrap items-center justify-end gap-3")
-					.child(
-						chrome::Quiet::builder()
-							.label(l10n.review_accept())
-							.disabled(disabled())
-							.on_press(move || {
-								if disabled() {
-									return;
-								}
-								decide.mutate(ReviewAttempt {
-									review_id: accept_id.clone(),
-									accept: true,
-									note: note.get(),
-								});
-							})
-							.seed(seed + 3)
-							.build(),
-					)
-					.child(
-						chrome::Quiet::builder()
-							.label(l10n.review_reject())
-							.disabled(disabled())
-							.on_press(move || {
-								if disabled() {
-									return;
-								}
-								decide.mutate(ReviewAttempt {
-									review_id: reject_id.clone(),
-									accept: false,
-									note: note.get(),
-								});
-							})
-							.seed(seed + 4)
-							.build(),
-					),
-			)
 			.with(Show(
 				move || !message.get().is_empty(),
 				move || chrome::Body(message.get()),
@@ -266,17 +307,284 @@ fn ReviewCard(
 	)
 }
 
-fn reviewed_current_proof(reviewed: Option<u64>, current: Option<u64>) -> bool {
-	reviewed.is_some() && reviewed == current
+const fn media_tag(kind: ProofKind) -> Option<&'static str> {
+	match kind {
+		ProofKind::Photo => Some("img"),
+		ProofKind::Video => Some("video"),
+		ProofKind::Audio => Some("audio"),
+		ProofKind::Note
+		| ProofKind::Presence
+		| ProofKind::Movement
+		| ProofKind::VenueCode
+		| ProofKind::App => None,
+	}
 }
 
-#[test]
-fn media_needs_confirmation_for_the_current_queue_result() {
-	assert!(!reviewed_current_proof(None, None));
-	assert!(!reviewed_current_proof(None, Some(1)));
-	assert!(reviewed_current_proof(Some(1), Some(1)));
-	assert!(!reviewed_current_proof(Some(1), None));
-	assert!(!reviewed_current_proof(Some(1), Some(2)));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Inspection {
+	Idle,
+	Loading,
+	AwaitingPlay,
+	Viewed(u64),
+	Failed,
+}
+
+impl Inspection {
+	fn permits(self, expiry: Option<u64>, now: u64) -> bool {
+		matches!(self, Self::Viewed(until) if Some(until) == expiry && now > 0 && now < until)
+	}
+}
+
+// A screen rebuild replaces its owner. Track the latest render so returning
+// from the player can distinguish a rebuild from leaving the review screen,
+// even before the unobserved private query is collected.
+fn mounted_review() -> RwSignal<bool> {
+	let mounted = remember("review.mounted", || true);
+	mounted.set(true);
+	leptoskit::reactive::on_cleanup(move || mounted.set(false));
+	mounted
+}
+
+fn finish_inspection(
+	inspection: RwSignal<Inspection>,
+	mounted: RwSignal<bool>,
+	result: Result<bool, crate::host::HostFault>,
+	until: u64,
+	now: u64,
+) {
+	if inspection.try_get_untracked() != Some(Inspection::Loading) {
+		return;
+	}
+	inspection.set(match result {
+		_ if mounted.try_get_untracked() != Some(true) => Inspection::Idle,
+		_ if now == 0 || now >= until => Inspection::Failed,
+		Ok(true) => Inspection::Viewed(until),
+		Ok(false) => Inspection::Idle,
+		Err(_) => Inspection::Failed,
+	});
+}
+
+fn media_view(
+	row: &ReviewRow,
+	link: Option<(&str, u64)>,
+	label: &'static str,
+	inspection: RwSignal<Inspection>,
+	mounted: RwSignal<bool>,
+	reload: impl Fn() + Send + Sync + 'static,
+) -> Element {
+	let l10n = use_l10n();
+	let id = &row.id;
+	let seed = chrome::seed_for(id);
+	let mut view = View().class(theme::STACK);
+	let mobile = crate::host::MOBILE_VIEWER;
+	let now = now_ms();
+	if (mobile || cfg!(all(feature = "web", target_arch = "wasm32")))
+		&& let Some((url, until)) = link.filter(|(_, until)| now > 0 && *until > now)
+	{
+		let kind = row.kind;
+		let host = format!("proof-{id}-{until}");
+		let url = url.to_owned();
+		let can_open = move || {
+			inspection.try_get().is_some_and(|state| {
+				state == Inspection::Idle || (mobile && state.permits(Some(until), now_ms()))
+			})
+		};
+		view = view
+			.child(chrome::Muted(l10n.review_media_expires()))
+			.child(Show(
+				move || !mobile && inspection.try_get() != Some(Inspection::Failed),
+				{
+					let host = host.clone();
+					move || View().id(host.clone())
+				},
+			))
+			.child(Show(can_open, move || {
+				let host = host.clone();
+				let url = url.clone();
+				chrome::Quiet::builder()
+					.label(l10n.me_link_review())
+					.on_press(move || {
+						if mounted.try_get_untracked() == Some(true) && can_open() {
+							inspection.set(Inspection::Loading);
+							open_media(&host, &url, kind, label, until, inspection, mounted);
+						}
+					})
+					.seed(seed + 5)
+					.build()
+			}))
+			.child(Show(
+				move || inspection.try_get() == Some(Inspection::Loading),
+				move || chrome::Loading(l10n.review_media_loading()),
+			))
+			.child(Show(
+				move || inspection.try_get() == Some(Inspection::Failed),
+				move || chrome::Muted(l10n.review_media_unavailable()),
+			));
+	} else {
+		view = view.child(chrome::Muted(l10n.review_media_unavailable()));
+	}
+	view.child(
+		chrome::Quiet::builder()
+			.label(l10n.review_media_reload())
+			.on_press(reload)
+			.seed(seed + 6)
+			.build(),
+	)
+}
+
+#[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+fn open_media(
+	_: &str,
+	url: &str,
+	kind: ProofKind,
+	_: &str,
+	until: u64,
+	inspection: RwSignal<Inspection>,
+	mounted: RwSignal<bool>,
+) {
+	let url = url.to_owned();
+	leptoskit::reactive::Executor::spawn_local(async move {
+		if mounted.try_get_untracked() != Some(true)
+			|| inspection.try_get_untracked() != Some(Inspection::Loading)
+		{
+			return;
+		}
+		let result = crate::host::inspect_review_media(&url, kind, until).await;
+		drop(url);
+		finish_inspection(inspection, mounted, result, until, now_ms());
+		if inspection.try_get_untracked() == Some(Inspection::Viewed(until)) {
+			// Hide the buttons at expiry even if there are no more user events.
+			let remaining = std::time::Duration::from_millis(until.saturating_sub(now_ms()));
+			// A rejected timer must also close access.
+			let _ = leptoskit::query::try_sleep(remaining).await;
+			if inspection.try_get_untracked() == Some(Inspection::Viewed(until)) {
+				inspection.set(Inspection::Failed);
+			}
+		}
+	});
+}
+
+// In the browser keep the player in its own shadow tree so a LeptosKit
+// redraw never replaces its controls.
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+fn open_media(
+	host: &str,
+	url: &str,
+	kind: ProofKind,
+	label: &str,
+	until: u64,
+	inspection: RwSignal<Inspection>,
+	_: RwSignal<bool>,
+) {
+	use wasm_bindgen::prelude::*;
+	let Some(tag) = media_tag(kind) else {
+		inspection.set(Inspection::Failed);
+		return;
+	};
+
+	#[wasm_bindgen(inline_js = r#"
+// Keep at most one original buffered, even in a long review queue.
+let closePrevious;
+export function inspectProof(id, source, tag, label, lifetime, notify) {
+    const host = document.getElementById(id);
+    if (!host || !lifetime) return notify("failed");
+    const url = new URL(source);
+    const local = ["http:", "https:"].includes(url.protocol) &&
+        url.pathname.startsWith("/_verily/local-evidence/") &&
+        (url.origin === location.origin || ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname));
+    const signed = url.protocol === "https:" && url.searchParams.has("X-Amz-Signature");
+    if ((!local && !signed) || !url.searchParams.get("versionId") ||
+        url.username || url.password || url.hash) return notify("failed");
+    closePrevious?.("closed");
+    const root = host.shadowRoot || host.attachShadow({mode: "open"});
+    const media = document.createElement(tag);
+    const request = new AbortController();
+    let objectUrl;
+    const stop = state => {
+        if (request.signal.aborted) return;
+        if (closePrevious === stop) closePrevious = undefined;
+        request.abort();
+        clearTimeout(timer);
+        observer.disconnect();
+        if (tag !== "img") media.pause();
+        media.removeAttribute("src");
+        media.remove();
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+        notify(state);
+    };
+    const observer = new MutationObserver(() => {
+        if (!host.isConnected || host.id !== id) stop("closed");
+    });
+    observer.observe(document.body, {childList: true, subtree: true, attributeFilter: ["id"]});
+    const timer = setTimeout(() => stop("failed"), lifetime);
+    closePrevious = stop;
+    media.style.cssText = "display:block;width:100%;max-height:65vh;object-fit:contain";
+    media.setAttribute("aria-label", label);
+    media.onerror = () => stop("failed");
+    const viewed = () => {
+        if (tag === "video" && !media.videoWidth) return stop("failed");
+        if (!request.signal.aborted && host.isConnected && host.id === id) notify("viewed");
+    };
+    if (tag === "img") {
+        media.alt = label;
+        media.onload = viewed;
+    } else {
+        media.controls = true;
+        media.playsInline = true;
+        media.disableRemotePlayback = true;
+        media.disablePictureInPicture = true;
+        media.setAttribute("controlslist", "nodownload noremoteplayback");
+        media.addEventListener("loadeddata", () => {
+            if (!request.signal.aborted) notify("play");
+        }, {once: true});
+        media.onplaying = viewed;
+    }
+    // Never navigate to a bearer URL or expose it to the player or its menus.
+    fetch(url, {credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
+                   cache: "no-store", signal: request.signal})
+        .then(response => response.ok ? response.blob() : Promise.reject())
+        .then(blob => {
+            if (request.signal.aborted) return;
+            const types = {
+                img: ["image/jpeg", "image/png", "image/webp", "image/heic"],
+                video: ["video/mp4", "video/webm", "video/quicktime"],
+                audio: ["audio/mp4", "audio/m4a", "audio/webm", "audio/aac", "audio/ogg", "audio/wav"]
+            };
+            if (!blob.size || !types[tag].includes(blob.type)) return stop("failed");
+            objectUrl = URL.createObjectURL(blob);
+            root.replaceChildren(media);
+            media.src = objectUrl;
+        })
+        .catch(() => stop("failed"));
+}
+"#)]
+	extern "C" {
+		#[wasm_bindgen(catch, js_name = inspectProof)]
+		fn inspect_proof(
+			id: &str,
+			url: &str,
+			tag: &str,
+			label: &str,
+			lifetime: u32,
+			notify: JsValue,
+		) -> Result<(), JsValue>;
+	}
+
+	let notify = Closure::<dyn Fn(String)>::new(move |event: String| {
+		if matches!(inspection.try_get(), None | Some(Inspection::Failed)) {
+			return;
+		}
+		inspection.set(match event.as_str() {
+			"viewed" if now_ms() < until => Inspection::Viewed(until),
+			"play" => Inspection::AwaitingPlay,
+			"closed" => Inspection::Idle,
+			_ => Inspection::Failed,
+		});
+	});
+	let lifetime = u32::try_from(until.saturating_sub(now_ms()).min(300_000)).unwrap_or_default();
+	if inspect_proof(host, url, tag, label, lifetime, notify.into_js_value()).is_err() {
+		inspection.set(Inspection::Failed);
+	}
 }
 
 /// One open moderation report awaiting reviewer action.
@@ -361,4 +669,231 @@ fn ModerationCard(case: ModerationCaseRow) -> Element {
 				move || chrome::Body(feedback.get()),
 			)),
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use leptoskit::native::Role as AriaRole;
+	use leptoskit::reactive::Owner;
+	use leptoskit_testing::{Finder, WidgetTester};
+
+	#[test]
+	fn media_needs_confirmation_for_the_current_queue_result() {
+		Owner::new().with(|| {
+			let row = proof(ProofKind::Video, true);
+			let first = ReviewQueue::new(vec![row.clone()]);
+			let inspection = first.clone().cards()[0].1;
+			assert!(!inspection.get().permits(None, 99));
+			assert!(!inspection.get().permits(Some(100), 99));
+			inspection.set(Inspection::Viewed(100));
+			assert!(first.clone().cards()[0].1.get().permits(Some(100), 99));
+			assert!(!inspection.get().permits(None, 99));
+			assert!(!inspection.get().permits(Some(101), 99));
+
+			let refreshed = ReviewQueue::new(vec![row]);
+			assert!(!refreshed.clone().cards()[0].1.get().permits(Some(100), 99));
+		});
+	}
+
+	#[test]
+	fn only_a_view_of_the_current_unexpired_link_allows_a_decision() {
+		for state in [
+			Inspection::Idle,
+			Inspection::Loading,
+			Inspection::AwaitingPlay,
+			Inspection::Failed,
+		] {
+			assert!(!state.permits(Some(100), 99));
+		}
+		let viewed = Inspection::Viewed(100);
+		assert!(viewed.permits(Some(100), 99));
+		assert!(!viewed.permits(Some(100), 0));
+		assert!(!viewed.permits(None, 99));
+		assert!(!viewed.permits(Some(101), 99));
+		assert!(!viewed.permits(Some(100), 100));
+	}
+
+	#[test]
+	fn native_inspection_requires_playback_before_expiry_on_a_mounted_screen() {
+		use crate::host::HostFault;
+		let render = Owner::new();
+		let shared = crate::Shared::new();
+		let mount = || {
+			render.with(|| {
+				shared.provide();
+				mounted_review()
+			})
+		};
+		let mounted = mount();
+		let queue = ReviewQueue::new(vec![proof(ProofKind::Video, true)]);
+		let inspection = queue.clone().cards()[0].1;
+		render.cleanup();
+		mount();
+		for (reply, now, expected) in [
+			(Ok(false), 99, Inspection::Idle),
+			(Err(HostFault::Rejected), 99, Inspection::Failed),
+			(Err(HostFault::PluginMissing), 99, Inspection::Failed),
+			(Ok(true), 0, Inspection::Failed),
+			(Ok(true), 100, Inspection::Failed),
+			(Ok(true), 99, Inspection::Viewed(100)),
+		] {
+			inspection.set(Inspection::Loading);
+			finish_inspection(inspection, mounted, reply, 100, now);
+			assert_eq!(inspection.get(), expected);
+		}
+		inspection.set(Inspection::Loading);
+		render.cleanup();
+		finish_inspection(inspection, mounted, Ok(true), 100, 99);
+		assert_eq!(inspection.get(), Inspection::Idle);
+	}
+
+	#[test]
+	fn late_success_cannot_unlock_a_reloaded_row_with_the_same_deadline() {
+		Owner::new().with(|| {
+			let mounted = mounted_review();
+			let row = proof(ProofKind::Audio, true);
+			let first = ReviewQueue::new(vec![row.clone()]);
+			let old = first.clone().cards()[0].1;
+			old.set(Inspection::Loading);
+			assert_eq!(first.clone().cards()[0].1.get(), Inspection::Loading);
+			drop(first);
+			let next = ReviewQueue::new(vec![row]);
+			let current = next.clone().cards()[0].1;
+			current.set(Inspection::Loading);
+			finish_inspection(old, mounted, Ok(true), 100, 99);
+			assert_eq!(old.try_get(), None);
+			assert_eq!(current.get(), Inspection::Loading);
+		});
+	}
+
+	fn proof(kind: ProofKind, linked: bool) -> ReviewRow {
+		ReviewRow {
+			id: "proof".into(),
+			creator: "Field Notes".into(),
+			requirement: "The river".into(),
+			kind,
+			needs_person: true,
+			media_review_url: linked
+				.then(|| "https://example.invalid/?versionId=private-version".into()),
+			media_expires_at_ms: linked.then_some(i64::MAX),
+		}
+	}
+
+	#[test]
+	fn reload_after_a_rebuild_discards_the_private_link_and_fetches_again() {
+		crate::test_runtime::install();
+		let render = Owner::new();
+		let shared = crate::Shared::new();
+		let reload = render.with(|| {
+			shared.provide();
+			let client = use_query_client();
+			client.set_query_data(
+				&private_queue(),
+				(),
+				ReviewQueue::new(vec![proof(ProofKind::Photo, true)]),
+			);
+			let queue = use_query(private_queue(), || ());
+			assert!(queue.data().is_some());
+			assert!(client.dehydrate().queries.is_empty());
+			reload_queue()
+		});
+		render.cleanup();
+		render.with(|| {
+			shared.provide();
+			let queue = use_query(private_queue(), || ());
+			assert!(!queue.is_fetching());
+			assert!(queue.data().is_some());
+			reload();
+			assert!(queue.is_fetching());
+			assert!(queue.data().is_none());
+		});
+	}
+
+	fn card(kind: ProofKind, linked: bool) -> WidgetTester {
+		card_in_state(kind, linked, Inspection::Idle)
+	}
+
+	fn card_in_state(kind: ProofKind, linked: bool, state: Inspection) -> WidgetTester {
+		crate::test_runtime::install();
+		let owner = Owner::new();
+		let shared = crate::Shared::new();
+		WidgetTester::new(
+			move || {
+				owner.cleanup();
+				owner.with(|| {
+					shared.provide();
+					review_card(
+						proof(kind, linked),
+						RwSignal::new(state),
+						mounted_review(),
+						reload_queue(),
+					)
+				})
+			},
+			390.0,
+			844.0,
+		)
+		.unwrap()
+	}
+
+	#[test]
+	fn media_decisions_appear_only_for_a_matching_viewed_link() {
+		let viewed = Inspection::Viewed(i64::MAX as u64);
+		for (linked, state, visible) in [
+			(true, Inspection::Loading, false),
+			(true, Inspection::Failed, false),
+			(true, Inspection::Viewed(1), false),
+			(false, viewed, false),
+			(true, viewed, true),
+		] {
+			let tester = card_in_state(ProofKind::Audio, linked, state);
+			for label in ["Accept", "Reject"] {
+				assert_eq!(
+					tester
+						.find(&Finder::aria_role(AriaRole::Button, label))
+						.is_ok(),
+					visible
+				);
+			}
+			assert!(!tester.tree().contains("private-version"));
+			assert!(!tester.semantics().contains("private-version"));
+		}
+	}
+
+	#[test]
+	fn missing_or_unplayable_media_hides_both_decisions_and_never_prints_the_link() {
+		for (kind, tag) in [
+			(ProofKind::Photo, "img"),
+			(ProofKind::Video, "video"),
+			(ProofKind::Audio, "audio"),
+		] {
+			assert_eq!(media_tag(kind), Some(tag));
+			for linked in [false, true] {
+				let tester = card(kind, linked);
+				assert!(!tester.tree().contains("private-version"));
+				assert!(!tester.semantics().contains("private-version"));
+				assert!(
+					tester
+						.find(&Finder::aria_role(AriaRole::Button, "Reload proof"))
+						.is_ok()
+				);
+				for label in ["Accept", "Reject"] {
+					assert!(
+						tester
+							.find_all(&Finder::aria_role(AriaRole::Button, label))
+							.is_empty()
+					);
+				}
+			}
+		}
+		let location = card(ProofKind::Presence, false);
+		for label in ["Accept", "Reject"] {
+			assert!(
+				location
+					.find(&Finder::aria_role(AriaRole::Button, label))
+					.is_ok()
+			);
+		}
+	}
 }

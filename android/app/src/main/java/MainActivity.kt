@@ -1,24 +1,37 @@
 package `fun`.verily.app
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.window.OnBackInvokedDispatcher
+import androidx.activity.ComponentActivity
 import dev.leptoskit.bridge.NativeActivityResult
 import dev.leptoskit.bridge.NativeActivityResultBroker
 import dev.leptoskit.bridge.NativeActivityResultHost
 import dev.leptoskit.bridge.NativePermissionBroker
 import dev.leptoskit.bridge.NativePermissionHost
+import dev.leptoskit.bridge.NativePlugin
+import dev.leptoskit.bridge.PluginException
 import dev.leptoskit.mobile.GeneratedPlugins
 import dev.leptoskit.mobile.LeptosKitApplicationView
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import java.net.URI
+import java.net.URISyntaxException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class MainActivity :
-    Activity(),
+    ComponentActivity(),
     NativePermissionHost,
     NativeActivityResultHost {
     private var content: LeptosKitApplicationView? = null
     private val requests = NativeRequests(this)
+    private val links = Channel<ByteArray>(64, BufferOverflow.DROP_OLDEST)
 
     override suspend fun requestNativePermissions(permissions: Array<String>): IntArray = requests.permissions.request(permissions)
 
@@ -34,22 +47,23 @@ class MainActivity :
         requests.activityResults.onResult(requestCode, resultCode, data)
     }
 
+    @Deprecated("Android platform callback; delegated to the owned permission broker")
     override fun onRequestPermissionsResult(
         requestCode: Int,
-        permissions: Array<out String>,
+        permissions: Array<String>,
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         requests.permissions.onResult(requestCode, permissions, grantResults)
     }
 
-    override fun onCreate(state: Bundle?) {
-        super.onCreate(state)
-        requests.restoreState(state)
-        content = applicationView(this)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        requests.restoreState(savedInstanceState)
+        val launch = if (savedInstanceState == null) phoneLink(intent) else null
+        content = applicationView(this, launch, links)
         setContentView(content)
         noteAppShortcutLaunch(intent)
-        noteDeepLink(intent)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             // Android 13 and later deliver Back only here: the manifest opts in
@@ -88,12 +102,12 @@ class MainActivity :
         super.onNewIntent(intent)
         setIntent(intent)
         noteAppShortcutLaunch(intent)
-        noteDeepLink(intent)
+        phoneLink(intent)?.let { links.trySend(it) }
     }
 
-    override fun onSaveInstanceState(state: Bundle) {
-        requests.saveState(state)
-        super.onSaveInstanceState(state)
+    override fun onSaveInstanceState(outState: Bundle) {
+        requests.saveState(outState)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onResume() {
@@ -109,6 +123,7 @@ class MainActivity :
     override fun onDestroy() {
         requests.close()
         content?.close()
+        links.cancel()
         content = null
         super.onDestroy()
     }
@@ -141,12 +156,19 @@ private class NativeRequests(
     }
 }
 
-private fun applicationView(activity: Activity): LeptosKitApplicationView {
+private fun applicationView(
+    activity: Activity,
+    launch: ByteArray?,
+    links: ReceiveChannel<ByteArray>,
+): LeptosKitApplicationView {
     val embedded = activity.assets.open("app.lkb").use { it.readBytes() }
     val configuration = activity.assets.open("codepush.json").use { it.readBytes() }
 
+    var initial = launch
     return LeptosKitApplicationView(activity, embedded, configuration) { bridge, dispatcher ->
         GeneratedPlugins.register(activity, bridge, dispatcher)
+        dispatcher.register(bridge, PhoneLinks(activity, initial, links))
+        initial = null
     }
 }
 
@@ -161,15 +183,99 @@ private fun noteAppShortcutLaunch(intent: Intent?) {
     }
 }
 
-/** Pushes an inbound VIEW intent into the deep-link plugin when registered. */
-private fun noteDeepLink(intent: Intent?) {
-    if (intent == null) {
-        return
+private fun phoneLink(intent: Intent?): ByteArray? {
+    if (intent?.action != Intent.ACTION_VIEW) return null
+    if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
+    val url = intent.dataString ?: return null
+    if (url.length > 8192 || !(url.startsWith("verily://") || url.startsWith("https://verily.fun/"))) return null
+    return url.toByteArray(Charsets.UTF_8).takeIf { it.size <= 8192 }
+}
+
+/** First drain reports launch, even when empty. Later calls sleep until onNewIntent. */
+private class PhoneLinks(
+    private val activity: Activity,
+    private var launch: ByteArray?,
+    private val urls: ReceiveChannel<ByteArray>,
+) : NativePlugin {
+    override val name = "deep-link"
+    override val methods = intArrayOf(0, 2, 3)
+    private var first = true
+
+    override suspend fun invoke(
+        method: Int,
+        payload: ByteBuffer,
+    ): ByteArray {
+        if (method == 2 || method == 3) {
+            if (payload.remaining() !in 1..1400) throw PluginException(PluginException.INVALID_ARGUMENT)
+            val value = Charsets.US_ASCII.decode(payload).toString()
+            if (!partnerCallback(method, value)) throw PluginException(PluginException.INVALID_ARGUMENT)
+            if (!activity.hasWindowFocus() || activity.isFinishing || activity.isDestroyed) {
+                throw PluginException(PluginException.CANCELLED)
+            }
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(value)).addCategory(Intent.CATEGORY_BROWSABLE)
+            try {
+                activity.startActivity(intent)
+            } catch (_: ActivityNotFoundException) {
+                throw PluginException(PluginException.UNAVAILABLE)
+            } catch (_: SecurityException) {
+                throw PluginException(PluginException.PERMISSION_DENIED)
+            }
+            return byteArrayOf()
+        }
+        if (method != 0 || payload.hasRemaining()) throw PluginException(PluginException.INVALID_ARGUMENT)
+        val url =
+            if (first) {
+                first = false
+                launch.also { launch = null } ?: return ByteArray(12)
+            } else {
+                urls.receive()
+            }
+        // LeptosKit EVENTS: loss counter, count, length-prefixed Activation::Url.
+        return ByteBuffer
+            .allocate(24 + url.size)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(0L)
+            .putInt(1)
+            .putInt(8 + url.size)
+            .putInt(1)
+            .putInt(url.size)
+            .put(url)
+            .array()
     }
-    try {
-        val plugin = Class.forName("dev.leptoskit.plugins.deeplink.DeepLinkPlugin")
-        plugin.getMethod("noteIntentIfPresent", Intent::class.java).invoke(null, intent)
-    } catch (_: ClassNotFoundException) {
-    } catch (_: ReflectiveOperationException) {
+}
+
+// The guest binds the exact registration and decision. Independently constrain
+// each method at the OS boundary. Never interpret an intent URI or extras.
+private fun partnerCallback(
+    method: Int,
+    value: String,
+): Boolean {
+    if (value.any { it.code !in 33..126 } || Regex("""%(?:0.|1.|7[fF]|5[cC])""").containsMatchIn(value)) return false
+    val uri =
+        try {
+            URI(value)
+        } catch (_: URISyntaxException) {
+            return false
+        }
+    if (uri.rawFragment != null || uri.rawUserInfo != null || uri.normalize() != uri) return false
+    val query = uri.rawQuery ?: return false
+    val web = uri.scheme == "https"
+    if (web) {
+        val host = uri.host?.lowercase() ?: return false
+        if (uri.port !in listOf(-1, 443) || host == "verily.fun" || !host.contains('.')) return false
+        val suffix = host.substringAfterLast('.')
+        if (!suffix.matches(Regex("[a-z]+")) || suffix in listOf("local", "internal", "localhost")) return false
+    } else {
+        val scheme = uri.scheme ?: return false
+        if (method != 2 || !scheme.matches(Regex("""[a-z][a-z0-9-]*(?:\.[a-z0-9-]+){2,}"""))) return false
+        if (listOf("com.apple.", "com.android.", "com.google.android.", "fun.verily.").any(scheme::startsWith)) return false
+        if (uri.rawAuthority != null && (uri.host == null || uri.port != -1)) return false
     }
+    val pattern =
+        when (method) {
+            2 -> """(?:^|&)(?:code=vlc_[A-Za-z0-9_-]{32}|error=access_denied)(?:&state=[A-Za-z0-9*_.%+-]{1,768})?$"""
+            3 -> """(?:^|&)status=(?:verified|rejected|pending|cancelled|declined)$"""
+            else -> return false
+        }
+    return Regex(pattern).containsMatchIn(query)
 }
