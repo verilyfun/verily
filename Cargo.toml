@@ -43,40 +43,40 @@ rust-version = "1.95.0"
 
 [workspace.dependencies]
 # Keep the guest, native hosts and wallet adapter on a single bridge release.
-leptoskit = { version = "=0.5.0", default-features = false }
-leptoskit_auth = { version = "=0.5.0", default-features = false }
-leptoskit_axum = { version = "=0.5.0", default-features = false }
-leptoskit_bridge = { version = "=0.5.0", default-features = false }
-leptoskit_bridge_ffi = { version = "=0.5.0", default-features = false }
-leptoskit_build = { version = "=0.5.0", default-features = false }
-leptoskit_config = { version = "=0.5.0", default-features = false }
-leptoskit_db = { version = "=0.5.0", default-features = false }
-leptoskit_db_macros = { version = "=0.5.0", default-features = false }
-leptoskit_db_schema = { version = "=0.5.0", default-features = false }
-leptoskit_idp = { version = "=0.5.0", default-features = false }
-leptoskit_l10n = { version = "=0.5.0", default-features = false }
-leptoskit_mcp = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_app_integrity = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_camera = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_crypto = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_deep_link = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_device = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_device_keys = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_device_motion = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_filesystem = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_http = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_local_authentication = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_location = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_permissions = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_recorder = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_secure_store = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_sensors = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_speech = { version = "=0.5.0", default-features = false }
-leptoskit_plugin_web_auth = { version = "=0.5.0", default-features = false }
-leptoskit_router = { version = "=0.5.0", default-features = false }
-leptoskit_rpc = { version = "=0.5.0", default-features = false }
-leptoskit_skribble = { version = "=0.5.0", default-features = false }
-leptoskit_testing = { version = "=0.5.0", default-features = false }
+leptoskit = { version = "=0.5.1", default-features = false }
+leptoskit_auth = { version = "=0.5.1", default-features = false }
+leptoskit_axum = { version = "=0.5.1", default-features = false }
+leptoskit_bridge = { version = "=0.5.1", default-features = false }
+leptoskit_bridge_ffi = { version = "=0.5.1", default-features = false }
+leptoskit_build = { version = "=0.5.1", default-features = false }
+leptoskit_config = { version = "=0.5.1", default-features = false }
+leptoskit_db = { version = "=0.5.1", default-features = false }
+leptoskit_db_macros = { version = "=0.5.1", default-features = false }
+leptoskit_db_schema = { version = "=0.5.1", default-features = false }
+leptoskit_idp = { version = "=0.5.1", default-features = false }
+leptoskit_l10n = { version = "=0.5.1", default-features = false }
+leptoskit_mcp = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_app_integrity = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_camera = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_crypto = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_deep_link = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_device = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_device_keys = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_device_motion = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_filesystem = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_http = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_local_authentication = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_location = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_permissions = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_recorder = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_secure_store = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_sensors = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_speech = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_web_auth = { version = "=0.5.1", default-features = false }
+leptoskit_router = { version = "=0.5.1", default-features = false }
+leptoskit_rpc = { version = "=0.5.1", default-features = false }
+leptoskit_skribble = { version = "=0.5.1", default-features = false }
+leptoskit_testing = { version = "=0.5.1", default-features = false }
 # Native hosts enable `leptoskit-host` and require a matching bridge.
 mediapipe = { git = "https://github.com/leptoskit/mediapipe", rev = "121fdae72a93bcc100baf543f9d9952cd9d399e4", default-features = false }
 monosecret = { version = "0.5.4", default-features = false, features = ["client"] }
@@ -85,7 +85,7 @@ serde_json = "1"
 solana_kit_associated_token_account = { version = "0.2.3", default-features = false }
 solana_kit_client = { version = "0.2.3" }
 solana_kit_core = { version = "0.2.3", default-features = false }
-solana_kit_leptoskit = { version = "=0.5.0", default-features = false }
+solana_kit_leptoskit = { version = "=0.5.1", default-features = false }
 solana_kit_native = { version = "0.2.3" }
 solana_kit_wallet = { version = "0.3.3", default-features = false }
 thiserror = "2"
