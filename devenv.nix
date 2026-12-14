@@ -58,7 +58,7 @@ let
   kitPort = "8184";
   sitePort = "8183";
   postgresPort = 8191;
-  leptoskitVersion = "0.5.0";
+  leptoskitVersion = "0.5.1";
   # The CLI lives in the project, keyed by the exact published SDK version, so
   # a stale shared `lk` can never satisfy the pin. `.devlogs/` is gitignored.
   leptoskitCliRoot = ".devlogs/lk-${leptoskitVersion}";
