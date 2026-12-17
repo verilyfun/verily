@@ -4684,9 +4684,9 @@ dependencies = [
 
 [[package]]
 name = "monosecret"
-version = "0.5.4"
+version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f7ff521bef293246d0bfeaf3e78832d3202e3012b902f60158439dea978586a"
+checksum = "608b8889c60dadb6653cf5150634e965706fa15633024a48a2a93f5f3ba69ae5"
 dependencies = [
  "secrecy",
 ]
