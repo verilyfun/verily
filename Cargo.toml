@@ -79,7 +79,7 @@ leptoskit_skribble = { version = "=0.5.1", default-features = false }
 leptoskit_testing = { version = "=0.5.1", default-features = false }
 # Native hosts enable `leptoskit-host` and require a matching bridge.
 mediapipe = { git = "https://github.com/leptoskit/mediapipe", rev = "c5525651584e8fae8e77d0ae780dcf689add58ad", default-features = false }
-monosecret = { version = "0.5.4", default-features = false, features = ["client"] }
+monosecret = { version = "0.5.5", default-features = false, features = ["client"] }
 serde_json = "1"
 # Match the registry SDK versions used by the wallet adapter.
 solana_kit_associated_token_account = { version = "0.2.3", default-features = false }

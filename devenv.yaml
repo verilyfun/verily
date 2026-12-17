@@ -12,10 +12,10 @@ inputs:
       nixpkgs:
         follows: nixpkgs
   ifiokjr-nixpkgs-tools:
-    # Active mdt 0.9.10 and MonoSecret 0.5.4. Keep them off the shared input,
+    # Active mdt 0.9.11 and MonoSecret 0.5.5. Keep them off the shared input,
     # which must keep Agave and sbpf-linker, and off the Pina input, whose
     # Pina 0.26.0 release carries its own older mdt.
-    url: github:ifiokjr/nixpkgs/9f72df62aa05078267c9646e344ff364555e2b7f
+    url: github:ifiokjr/nixpkgs/5eb78e11dc68073b016b0762565e1a5b65822549
     inputs:
       nixpkgs:
         follows: nixpkgs
