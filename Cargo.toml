@@ -78,7 +78,7 @@ leptoskit_rpc = { version = "=0.5.1", default-features = false }
 leptoskit_skribble = { version = "=0.5.1", default-features = false }
 leptoskit_testing = { version = "=0.5.1", default-features = false }
 # Native hosts enable `leptoskit-host` and require a matching bridge.
-mediapipe = { git = "https://github.com/leptoskit/mediapipe", rev = "121fdae72a93bcc100baf543f9d9952cd9d399e4", default-features = false }
+mediapipe = { git = "https://github.com/leptoskit/mediapipe", rev = "c5525651584e8fae8e77d0ae780dcf689add58ad", default-features = false }
 monosecret = { version = "0.5.5", default-features = false, features = ["client"] }
 serde_json = "1"
 # Match the registry SDK versions used by the wallet adapter.
