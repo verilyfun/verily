@@ -4610,9 +4610,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "mediapipe"
-version = "0.2.1"
-source = "git+https://github.com/leptoskit/mediapipe?rev=c5525651584e8fae8e77d0ae780dcf689add58ad#c5525651584e8fae8e77d0ae780dcf689add58ad"
+name = "mediapipe_core"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e66aeff73af4715eec5cf42a0c0e9648c3176c6af9e194eaa019d716ee0f004"
 dependencies = [
  "leptoskit_bridge",
  "libloading",
@@ -7762,7 +7763,7 @@ dependencies = [
  "leptoskit_router",
  "leptoskit_skribble",
  "leptoskit_testing",
- "mediapipe",
+ "mediapipe_core",
  "schemars",
  "serde",
  "serde_json",
@@ -7872,7 +7873,7 @@ dependencies = [
  "leptoskit_plugin_sensors",
  "leptoskit_plugin_speech",
  "leptoskit_plugin_web_auth",
- "mediapipe",
+ "mediapipe_core",
  "solana_kit_leptoskit",
  "verily_attest",
  "verily_capture",
@@ -7900,7 +7901,7 @@ dependencies = [
  "leptoskit_plugin_sensors",
  "leptoskit_plugin_speech",
  "leptoskit_plugin_web_auth",
- "mediapipe",
+ "mediapipe_core",
  "solana_kit_leptoskit",
  "verily_attest",
  "verily_capture",
@@ -7929,7 +7930,7 @@ dependencies = [
  "leptoskit_plugin_sensors",
  "leptoskit_plugin_speech",
  "leptoskit_plugin_web_auth",
- "mediapipe",
+ "mediapipe_core",
  "solana_kit_leptoskit",
  "verily_attest",
  "verily_capture",
@@ -7957,7 +7958,7 @@ dependencies = [
  "leptoskit_plugin_sensors",
  "leptoskit_plugin_speech",
  "leptoskit_plugin_web_auth",
- "mediapipe",
+ "mediapipe_core",
  "solana_kit_leptoskit",
  "verily_attest",
  "verily_capture",
@@ -7986,7 +7987,7 @@ dependencies = [
  "leptoskit_plugin_sensors",
  "leptoskit_plugin_speech",
  "leptoskit_plugin_web_auth",
- "mediapipe",
+ "mediapipe_core",
  "verily_attest",
  "verily_capture",
 ]
@@ -8048,7 +8049,7 @@ dependencies = [
  "ciborium",
  "getrandom 0.2.17",
  "hmac 0.12.1",
- "mediapipe",
+ "mediapipe_core",
  "p256 0.13.2",
  "p384",
  "regex",
