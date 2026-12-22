@@ -12,7 +12,7 @@ description = "Runs the compiled reward escrow program against the real SPL Toke
 
 [dev-dependencies]
 base64 = "=0.22.1"
-# Mollusk 0.16.4 carries the Agave 4.3 graph that Pina 0.26's pinocchio 0.12
+# Mollusk 0.16.4 carries the Agave 4.3 graph that Pina 0.27's pinocchio 0.12
 # needs (solana-address 2.9); 0.15.1 is capped at solana-address 2.6.
 mollusk-svm = "=0.16.4"
 # The SPL Token and associated token account ELFs Mollusk ships, so every
@@ -20,7 +20,7 @@ mollusk-svm = "=0.16.4"
 mollusk-svm-programs-token = { version = "=0.16.4", default-features = false, features = ["associated-token", "token"] }
 # The same Pina release the program builds with, for its decoding traits and
 # framework error codes.
-pina = { version = "=0.26.0", default-features = false }
+pina = { version = "=0.27.0", default-features = false }
 solana-account = "=4.7.0"
 solana-instruction = "=3.5.1"
 solana-program-error = "=3.0.1"
