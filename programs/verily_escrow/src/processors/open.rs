@@ -107,6 +107,10 @@ impl<'a> ProcessAccountInfos<'a> for OpenEscrowAccounts<'a> {
 			token_program: self.token_program,
 		}
 		.invoke()?;
+		// The escrow opens only if the deposit raises the vault by the whole
+		// budget. Anyone may have sent tokens to the vault already, so only
+		// the difference counts.
+		let vault_before = self.vault.as_token_account()?.amount();
 		token::instructions::TransferChecked::new(
 			self.creator_token,
 			self.mint,
@@ -116,6 +120,10 @@ impl<'a> ProcessAccountInfos<'a> for OpenEscrowAccounts<'a> {
 			decimals,
 		)
 		.invoke()?;
+		let vault_after = self.vault.as_token_account()?.amount();
+		if vault_after.checked_sub(vault_before) != Some(budget) {
+			return Err(ProgramError::InvalidAccountData);
+		}
 
 		EscrowOpened::emit(|event| {
 			event.escrow = escrow;

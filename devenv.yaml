@@ -13,17 +13,17 @@ inputs:
         follows: nixpkgs
   ifiokjr-nixpkgs-tools:
     # Active mdt 0.9.11 and MonoSecret 0.5.5. Keep them off the shared input,
-    # which must keep Agave and sbpf-linker, and off the Pina input, whose
-    # Pina 0.26.0 release carries its own older mdt.
+    # which must keep Agave and sbpf-linker, and off the Pina input, which
+    # moves only with Pina releases.
     url: github:ifiokjr/nixpkgs/5eb78e11dc68073b016b0762565e1a5b65822549
     inputs:
       nixpkgs:
         follows: nixpkgs
   ifiokjr-nixpkgs-pina:
     # Keep Pina's generator and security lints aligned with the framework
-    # version pinned in programs/Cargo.toml (0.26.0; lint driver built for
+    # version pinned in programs/Cargo.toml (0.27.0; lint driver built for
     # nightly-2026-09-15, the toolchain programs/ pins).
-    url: github:ifiokjr/nixpkgs/0825810c8be51f853d633fbeae6aadcc83149a0f
+    url: github:ifiokjr/nixpkgs/1bac1066c77eae35d7f35487dcfbd42e049784ef
     inputs:
       nixpkgs:
         follows: nixpkgs

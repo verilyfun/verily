@@ -87,8 +87,8 @@ either side of the chain boundary.
 - `verily_escrow` is Pina migration-aware. After any ABI change, run
   `pina migrations create --project programs/verily_escrow` inside
   `devenv shell`, resolve every `TODO(pina-manual-migration)`, and gate the
-  commit with `pina migrations check`. Never hand-edit `migrations/` files,
-  generated transitions, or `tests/abi_layout.rs`.
+  commit with `pina migrations check`. Never hand-edit `migrations/` files or
+  generated transitions.
 - Keep the deploy-only `programs/verily_escrow_sbf` package: Agave's
   `cargo-build-sbf --lto` fails when one package builds both `lib` and
   `cdylib`, and the host library is needed for tests and `pina lint`.

@@ -58,12 +58,12 @@ the fields below, packed in order (435 bytes in all).
 
 ### Instructions
 
-| Instruction     | Signer  | Effect                                                                                                                                              |
-| --------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `OpenEscrow`    | creator | Creates the escrow PDA and, idempotently, its vault ATA, then transfers `amount_per_payout × max_payouts` from the creator with `transfer_checked`. |
-| `ReleasePayout` | arbiter | Requires `index < max_payouts`, the bit unset, and `now < refund_after`. Sets the bit, increments `released_count`, transfers one payout.           |
-| `EndEarly`      | creator | Moves `expires_at` to `min(expires_at, now)` and recomputes `refund_after`. It can never extend an escrow.                                          |
-| `CloseEscrow`   | creator | Allowed when `now >= refund_after` or every payout is released. Returns the vault balance, closes the vault, and closes the escrow (rent back).     |
+| Instruction     | Signer  | Effect                                                                                                                                                                                                  |
+| --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OpenEscrow`    | creator | Creates the escrow PDA and, idempotently, its vault ATA, then transfers `amount_per_payout × max_payouts` from the creator with `transfer_checked`, failing unless the vault gains exactly that amount. |
+| `ReleasePayout` | arbiter | Requires `index < max_payouts`, the bit unset, and `now < refund_after`. Sets the bit, increments `released_count`, transfers one payout.                                                               |
+| `EndEarly`      | creator | Moves `expires_at` to `min(expires_at, now)` and recomputes `refund_after`. It can never extend an escrow.                                                                                              |
+| `CloseEscrow`   | creator | Allowed when `now >= refund_after` or every payout is released. Returns the vault balance, closes the vault, and closes the escrow (rent back).                                                         |
 
 `OpenEscrow` also requires `expires_at` to be in the future, `refund_after` to
 fit in an `i64`, `amount_per_payout × max_payouts` to fit in a `u64`, and the

@@ -128,7 +128,7 @@ impl EscrowView {
 /// The account list already requires the SPL Token program to own `mint`;
 /// this load also checks its size and that it is initialized.
 pub(crate) fn mint_decimals(mint: &AccountView) -> Result<u8, ProgramError> {
-	let mint = mint.as_token_mint_for_program(&token::ID)?;
+	let mint = mint.as_token_mint()?;
 	if !mint.is_initialized() {
 		return Err(ProgramError::UninitializedAccount);
 	}
@@ -141,7 +141,7 @@ pub(crate) fn token_account_for_mint(
 	token_account: &AccountView,
 	mint: &Address,
 ) -> Result<(Address, u64), ProgramError> {
-	let account = token_account.as_token_account_for_program(&token::ID)?;
+	let account = token_account.as_token_account()?;
 	if account.mint() != mint {
 		return Err(EscrowError::MintMismatch.into());
 	}
