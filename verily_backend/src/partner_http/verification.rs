@@ -19,6 +19,7 @@ use leptoskit_axum::axum::response::IntoResponse;
 use leptoskit_axum::axum::response::Response;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::Tx;
 use leptoskit_rpc as rpc;
 use serde_json::Map;
 use serde_json::Value;
@@ -28,11 +29,13 @@ use verily_verification::model_input::validate_description;
 use verily_verification::model_input::validate_verification_policy;
 
 use super::HttpState;
+use super::begin;
 use super::calling_app;
 use super::confirmation::MAX_BODY_BYTES;
 use super::confirmation::json_content_type;
 use super::confirmation::payload_too_large;
 use super::confirmation::problem;
+use super::wait_for_winner;
 use crate::events::timestamp;
 use crate::schema::Attempt;
 use crate::schema::NewVerificationRequestRow;
@@ -54,7 +57,7 @@ const PER_MINUTE: u64 = 60;
 const DOWNLOAD_SECONDS: u32 = 5 * 60;
 
 /// How often a transaction that loses its race is run again.
-const ATTEMPTS: usize = 3;
+const ATTEMPTS: u32 = 3;
 
 const FIELDS: [&str; 9] = [
 	"kind",
@@ -139,7 +142,8 @@ fn parse(body: &[u8]) -> Result<Draft, Refusal> {
 		let Some(field) = FIELDS.into_iter().find(|field| field == key) else {
 			return Err(Refusal::body(
 				"unknown_field",
-				"The body has a field this endpoint does not accept.",
+				"The body may only have kind, check, shareEvidence, redirectUri, expiresInSeconds, \
+				 instructions, place, liveChallenge and state.",
 			));
 		};
 		if value.is_null() {
@@ -351,20 +355,30 @@ fn lifetime(fields: &Map<String, Value>) -> Result<Duration, Refusal> {
 		))
 }
 
-/// The authenticated App and the body it sent, or the answer that refuses it.
-async fn receive(
-	db: &Db,
-	headers: &HeaderMap,
-	body: Body,
-) -> Result<(VerilyAppRow, Vec<u8>), Box<Response>> {
-	let app = calling_app(db, headers).await?;
+/// The body an authenticated App sent, or the answer that refuses it.
+async fn receive(db: &Db, headers: &HeaderMap, body: Body) -> Result<Vec<u8>, Box<Response>> {
+	calling_app(db, headers).await?;
 	if !json_content_type(headers) {
 		return Err(Box::new(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response()));
 	}
 	let bytes = to_bytes(body, MAX_BODY_BYTES)
 		.await
 		.map_err(|_| payload_too_large())?;
-	Ok((app, bytes.to_vec()))
+	Ok(bytes.to_vec())
+}
+
+/// The App again, in the transaction that answers it. Its key may have been
+/// revoked while the body was still arriving.
+async fn still_calling(
+	tx: &Tx,
+	headers: &HeaderMap,
+) -> rpc::Result<Result<VerilyAppRow, Box<Response>>> {
+	match calling_app(tx, headers).await {
+		Err(refused) if refused.status() == StatusCode::SERVICE_UNAVAILABLE => {
+			Err(rpc::Error::Contended)
+		}
+		answer => Ok(answer),
+	}
 }
 
 fn failed(error: &rpc::Error) -> Response {
@@ -381,16 +395,17 @@ pub(super) async fn create(
 	body: Body,
 ) -> Response {
 	let db = state.db.system("open a partner verification request");
-	let (app, body) = match receive(&db, &headers, body).await {
-		Ok(received) => received,
+	let body = match receive(&db, &headers, body).await {
+		Ok(body) => body,
 		Err(refused) => return *refused,
 	};
 	let draft = match parse(&body) {
 		Ok(draft) => draft,
 		Err(refusal) => return refusal.into_response(),
 	};
-	for _ in 0..ATTEMPTS {
-		match open(&db, app.id, &draft).await {
+	for attempt in 0..ATTEMPTS {
+		wait_for_winner(attempt).await;
+		match open(&db, &headers, &draft).await {
 			Ok(response) => return response,
 			Err(error) if error.is_contended() => {}
 			Err(error) => return failed(&error),
@@ -399,8 +414,12 @@ pub(super) async fn create(
 	StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
-async fn open(db: &Db, app: Id<VerilyAppRow>, draft: &Draft) -> rpc::Result<Response> {
-	let tx = db.begin_serializable().await?;
+async fn open(db: &Db, headers: &HeaderMap, draft: &Draft) -> rpc::Result<Response> {
+	let tx = begin(db).await?;
+	let app = match still_calling(&tx, headers).await? {
+		Ok(app) => app.id,
+		Err(refused) => return Ok(*refused),
+	};
 	if !return_registered(&tx, app, &draft.redirect_uri).await? {
 		return Ok(Refusal {
 			code: "redirect_uri_not_registered",
@@ -481,8 +500,8 @@ pub(super) async fn receipt(
 	body: Body,
 ) -> Response {
 	let db = state.db.system("sign a partner verification receipt");
-	let (app, body) = match receive(&db, &headers, body).await {
-		Ok(received) => received,
+	let body = match receive(&db, &headers, body).await {
+		Ok(body) => body,
 		Err(refused) => return *refused,
 	};
 	let code = match parse_code(&body) {
@@ -492,8 +511,9 @@ pub(super) async fn receipt(
 	let Ok(id) = request_id.parse().map(Id::from_uuid) else {
 		return not_found();
 	};
-	for _ in 0..ATTEMPTS {
-		match collect(&db, &state.backend.0, app.id, id, code.as_deref()).await {
+	for attempt in 0..ATTEMPTS {
+		wait_for_winner(attempt).await;
+		match collect(&db, &state.backend.0, &headers, id, code.as_deref()).await {
 			Ok(response) => return response,
 			Err(error) if error.is_contended() => {}
 			Err(error) => return failed(&error),
@@ -513,7 +533,7 @@ fn parse_code(body: &[u8]) -> Result<Option<String>, Refusal> {
 	if fields.keys().any(|key| key != "code") {
 		return Err(Refusal::body(
 			"unknown_field",
-			"The body has a field this endpoint does not accept.",
+			"The body may only have code.",
 		));
 	}
 	match fields.get("code") {
@@ -534,11 +554,15 @@ fn not_found() -> Response {
 async fn collect(
 	db: &Db,
 	backend: &Backend,
-	app: Id<VerilyAppRow>,
+	headers: &HeaderMap,
 	id: Id<VerificationRequestRow>,
 	code: Option<&str>,
 ) -> rpc::Result<Response> {
-	let tx = db.begin_serializable().await?;
+	let tx = begin(db).await?;
+	let app = match still_calling(&tx, headers).await? {
+		Ok(app) => app.id,
+		Err(refused) => return Ok(*refused),
+	};
 	let Some(request) = VerificationRequestRow::query()
 		.filter(|row| row.id.eq(id) & row.app_id.eq(app))
 		.first(&tx)
@@ -706,6 +730,11 @@ mod tests {
 			refused(|body| body["callbackUrl"] = "x".into()),
 			("unknown_field", None)
 		);
+		let unknown = parse(br#"{"callbackUrl":"x"}"#).unwrap_err();
+		for field in FIELDS {
+			assert!(unknown.message.contains(field), "{field}");
+		}
+		assert!(!unknown.message.contains("callbackUrl"));
 		for field in &FIELDS[..REQUIRED] {
 			let missing = refused(|body| {
 				body.as_object_mut().unwrap().remove(*field);

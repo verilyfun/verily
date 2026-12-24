@@ -11,6 +11,7 @@ use super::settlement_tests::accepted;
 use super::settlement_tests::fixture;
 use super::*;
 use crate::events;
+use crate::schema::NewVerificationRequestRow;
 use crate::schema::NewVerilyAppLinkRow;
 use crate::schema::NewVerilyAppRow;
 use crate::schema::RewardPayoutRow;
@@ -268,6 +269,75 @@ async fn permission_that_ends_while_an_event_waits_stops_it_without_a_call() {
 		partner.call(&event, 1).await.unwrap();
 		let row = partner.events().await.remove(0);
 		assert_eq!((row.status.as_str(), row.attempts), ("failed", 0));
+	}
+}
+
+#[tokio::test]
+async fn an_outcome_that_an_appeal_changed_is_not_sent_after_the_new_one() {
+	let partner = Partner::new().await;
+	let mut attempt = partner.attempt("walker@example.com").await;
+	partner.link(&attempt).await;
+	attempt.status = "rejected".into();
+	attempt.save(&partner.db).await.unwrap();
+	events::attempt_settled(&partner.db, &partner.action, &attempt)
+		.await
+		.unwrap();
+	NewVerificationRequestRow {
+		app_id: partner.app.id,
+		kind: "photo".into(),
+		checks_content: false,
+		instructions: None,
+		place_latitude: None,
+		place_longitude: None,
+		place_radius_meters: None,
+		spoken_challenge: false,
+		share_evidence: false,
+		redirect_uri: "https://partner.example/done".into(),
+		state: None,
+		status: "completed".into(),
+		participant_id: Some(attempt.participant_id),
+		subject: Some(SUBJECT.into()),
+		action_id: Some(partner.action.id),
+		attempt_id: Some(attempt.id),
+		accepted_at: Some(Utc::now()),
+		code_hash: None,
+		code_expires_at: None,
+		code_used_at: None,
+		completed_at: Some(Utc::now()),
+		expires_at: Utc::now(),
+	}
+	.insert(&partner.db)
+	.await
+	.unwrap();
+	let request = crate::schema::VerificationRequestRow::query()
+		.one(&partner.db)
+		.await
+		.unwrap();
+	for status in ["rejected", "verified"] {
+		events::record(
+			&partner.db,
+			&partner.app,
+			"verification_request.completed",
+			&format!("{}:{status}", request.id),
+			&json!({"request": request.id.to_string(), "status": status}),
+		)
+		.await
+		.unwrap();
+	}
+
+	// The appeal is granted while the App isn't answering.
+	attempt.status = "verified".into();
+	attempt.verified_at = Some(Utc::now());
+	attempt.save(&partner.db).await.unwrap();
+	events::attempt_settled(&partner.db, &partner.action, &attempt)
+		.await
+		.unwrap();
+	let queued = partner.events().await;
+	assert_eq!(queued.len(), 4);
+	for event in &queued {
+		// Nothing answers here, so an event that may still go out fails.
+		let sent = partner.call(event, 1).await.is_err();
+		assert_eq!(sent, data(event)["status"] == "verified", "{event:?}");
 	}
 }
 
