@@ -8,12 +8,17 @@
 #![deny(unsafe_code)]
 
 pub mod account;
+pub mod approval;
 pub mod evidence;
 pub mod id;
 pub mod records;
 pub mod return_address;
 
 pub use account::{Account, AccountClosure, AccountClosureStatus};
+pub use approval::{
+	AGENT_APPROVAL_DOMAIN, AGENT_APPROVAL_KEY_DOMAIN, agent_approval_integrity_hash,
+	agent_approval_key_challenge, agent_approval_manifest,
+};
 pub use evidence::{
 	CAPTURE_MANIFEST_DOMAIN, CAPTURE_REQUEST_DOMAIN, CaptureChallenge, EVIDENCE_BINDING_DOMAIN,
 	EvidenceBinding, EvidenceError, LocationObservation, MediaEvidenceKind,
