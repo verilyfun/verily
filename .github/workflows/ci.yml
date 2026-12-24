@@ -34,6 +34,26 @@ jobs:
       - name: Verify mdt-managed documentation blocks
         run: mdt check
 
+      - name: Install dprint 0.67.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --silent --show-error --location \
+            -o "$tmp/dprint.tgz" \
+            "https://registry.npmjs.org/@dprint/linux-x64-glibc/-/linux-x64-glibc-0.67.2.tgz"
+          got="sha256-$(openssl dgst -sha256 -binary "$tmp/dprint.tgz" | base64)"
+          test "$got" = "sha256-LzFcBgglgyOH9xTS3YYoyZod7atKkiwfPQIW2rcD0JE="
+          tar -xzf "$tmp/dprint.tgz" -C "$tmp"
+          sudo install -m 0755 "$tmp/package/dprint" /usr/local/bin/dprint
+          dprint --version
+
+      # The rest of `lint:format` runs elsewhere: rustfmt in the kit and escrow
+      # jobs, and nixfmt in the commit hook.
+      - name: Check Markdown, TOML, JSON, and YAML formatting
+        run: dprint check
+
   kit:
     runs-on: ubuntu-latest
     timeout-minutes: 45
