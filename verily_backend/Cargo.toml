@@ -27,7 +27,7 @@ leptoskit_rpc = { workspace = true, default-features = false, features = ["live"
 monosecret = { workspace = true }
 mvt-reader = "2.5"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["gzip", "json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = "0.10"
