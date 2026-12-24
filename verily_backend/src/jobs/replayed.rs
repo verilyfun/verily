@@ -109,7 +109,10 @@ impl Replayed {
 			None => "failed",
 		};
 		let error_code = match self.replay {
-			LocalCheckReplay::Unavailable(reason) => Some(reason.code().to_owned()),
+			LocalCheckReplay::Unavailable(reason) => Some(reason.code()),
+			LocalCheckReplay::Scored { .. } if verdict == "failed" => {
+				Some(local_check::FRAMES_MISSING)
+			}
 			LocalCheckReplay::Scored { .. } => None,
 		};
 		NewEvidenceVerificationVoteRow {
@@ -119,7 +122,7 @@ impl Replayed {
 			confidence: self.replay.confidence(),
 			prompt_injection_detected: false,
 			latency_ms: i64::try_from(self.took.as_millis()).unwrap_or(i64::MAX),
-			error_code,
+			error_code: error_code.map(str::to_owned),
 			resolved_model_id: Some(pin.sha256),
 			provider_name: Some(local_check::VERIFIER.to_owned()),
 			response_id: None,
@@ -130,8 +133,8 @@ impl Replayed {
 		}
 	}
 
-	/// What a reviewer is told about the recording. `None` when the replay could
-	/// not run, which the reason for the review says already.
+	/// What a reviewer is told about the recording. `None` when the replay has
+	/// no answer, which the reason for the review says already.
 	pub(super) fn measured(&self) -> Option<ProofMeasurement> {
 		let (shortest_seconds, longest_seconds) = self.allowed;
 		Some(ProofMeasurement::Media {
@@ -188,6 +191,7 @@ mod tests {
 	fn scored(score: f32, millis: Option<u64>) -> Replayed {
 		thumbs_up(LocalCheckReplay::Scored {
 			scores: vec![score],
+			missing: 0,
 			length: millis.map(Duration::from_millis),
 		})
 	}

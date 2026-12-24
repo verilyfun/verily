@@ -604,15 +604,17 @@ evidence, in its own process, and that replay is what decides.
 - **Replay.** The worker reads the sealed evidence bytes (digest and length
   re-checked; bytes that differ or cannot be read go straight to a person as
   `media_unavailable`) and decodes them with ffmpeg: a photo is one frame, a
-  video 30 evenly spaced frames scaled to at most 640 px, audio 16 kHz mono PCM
-  of which at most 302 s is read. In a file with several video tracks, the
+  video is cut into 30 equal parts with one frame from each, scaled to at most
+  640 px, and audio is 16 kHz mono PCM of which at most 302 s is read. No frame
+  counts twice, so a video with fewer than 30 frames leaves parts empty. In a file with several video tracks, the
   track that is measured is the one that is judged. ffmpeg runs with argument
   lists, no network, 20 seconds for each run and 90 seconds in total, bounded
   output, and a private temp directory that is always deleted.
 - **Decision.** When the rule asks for nothing else, the replay decides with
   `verifier_type = mediapipe-local-check`: accepted (`local_check_matched`) when
   at least `minFrames` frames score at least `minScore` for the label,
-  otherwise rejected (`local_check_not_matched`).
+  otherwise rejected (`local_check_not_matched`). When the empty parts could
+  have made the difference, a person decides (`mp_replay_unavailable`).
 - **Length.** The replay also measures the recording. A match in a recording
   that is more than a second shorter or longer than the rule allows goes to a
   person (`media_duration_out_of_range`, shown to them as `recording_length`).
@@ -633,7 +635,7 @@ evidence, in its own process, and that replay is what decides.
   vote is kept either way, with the exact cause: `mp_runtime_unavailable`,
   `mp_model_download_failed`, `mp_model_digest_mismatch`,
   `mp_evidence_unreadable`, `mp_decoder_unavailable`, `mp_media_decode_failed`,
-  or `mp_replay_failed`.
+  `mp_frames_missing`, or `mp_replay_failed`.
 - **The phone is never asked.** The app does not run the check while the person
   captures, so it cannot yet say "we can't see your thumb". Whatever a phone
   reports would be advice to the person, never an input to the decision.
