@@ -5,6 +5,7 @@
 //! does not show a model, a score, or a storage path.
 
 use leptoskit::component;
+use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
@@ -247,11 +248,13 @@ fn review_card(
 	};
 	let id = row.id.clone();
 	let button = move |accept: bool, label: &'static str, offset: i64| {
-		let id = id.clone();
 		let sent = decide.variables().filter(|_| decide.is_pending());
-		let saving = sent.as_ref().is_some_and(|sent| sent.accept == accept);
+		if sent.as_ref().is_some_and(|sent| sent.accept == accept) {
+			return chrome::Waiting(l10n.saving(), false);
+		}
+		let id = id.clone();
 		chrome::Quiet::builder()
-			.label(if saving { l10n.saving() } else { label })
+			.label(label)
 			.disabled(sent.is_some())
 			.on_press(move || {
 				if mounted.try_get_untracked() == Some(true) && can_decide() && !decide.is_pending()
@@ -326,7 +329,7 @@ fn review_card(
 			}))
 			.with(Show(
 				move || !message.get().is_empty(),
-				move || chrome::Body(message.get()),
+				move || chrome::Body(message.get()).role(AriaRole::Alert),
 			)),
 	)
 }
@@ -633,12 +636,14 @@ fn ModerationCard(case: ModerationCaseRow) -> Element {
 	);
 	let sent = decide.variables().filter(|_| decide.is_pending());
 	let button = |status: &'static str, label: &'static str, offset: i64| {
+		if sent.as_ref().is_some_and(|sent| sent.new_status == status) {
+			// Once it's saved, the row waits for the list, and the message says so.
+			let saving = feedback.get().is_empty();
+			return chrome::Waiting(if saving { l10n.saving() } else { label }, false);
+		}
 		let case_id = case.id.clone();
-		// Once it's saved, the row waits for the list, and the message says so.
-		let saving = feedback.get().is_empty()
-			&& sent.as_ref().is_some_and(|sent| sent.new_status == status);
 		chrome::Quiet::builder()
-			.label(if saving { l10n.saving() } else { label })
+			.label(label)
 			.disabled(sent.is_some())
 			.on_press(move || {
 				if !decide.is_pending() {
@@ -689,7 +694,7 @@ fn ModerationCard(case: ModerationCaseRow) -> Element {
 			)
 			.with(Show(
 				move || !feedback.get().is_empty(),
-				move || chrome::Body(feedback.get()),
+				move || chrome::Body(feedback.get()).role(AriaRole::Alert),
 			)),
 	)
 }
@@ -697,7 +702,6 @@ fn ModerationCard(case: ModerationCaseRow) -> Element {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};

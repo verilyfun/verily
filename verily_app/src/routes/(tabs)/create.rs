@@ -278,9 +278,11 @@ fn draft_card(
 							.build()
 					}))
 					.children((row.live || row.paused).then(|| {
+						if pause.is_pending() {
+							return chrome::Waiting(label, false);
+						}
 						chrome::Quiet::builder()
 							.label(label)
-							.disabled(pause.is_pending())
 							.on_press(move || {
 								if !pause.is_pending() {
 									pause.mutate(PauseAction {
@@ -564,6 +566,6 @@ mod tests {
 		assert_eq!(page.shows(FAILED), 1);
 		answers(&page.client, false);
 		page.ui.pump();
-		assert_eq!((page.on("Pause").len(), page.shows(FAILED)), (2, 0));
+		assert_eq!((page.state("Pause").len(), page.shows(FAILED)), (2, 0));
 	}
 }

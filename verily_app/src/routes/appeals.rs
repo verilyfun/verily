@@ -2,6 +2,7 @@
 //! appeals queue.
 
 use leptoskit::component;
+use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
@@ -140,12 +141,14 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 	);
 	let sent = resolve.variables().filter(|_| resolve.is_pending());
 	let button = |overturn: bool, label: &'static str, offset: i64| {
+		if sent.as_ref().is_some_and(|sent| sent.overturn == overturn) {
+			// Once it's saved, the row waits for the list, and the message says so.
+			let saving = feedback.get().is_empty();
+			return chrome::Waiting(if saving { l10n.saving() } else { label }, false);
+		}
 		let appeal_id = item.id.clone();
-		// Once it's saved, the row waits for the list, and the message says so.
-		let saving = feedback.get().is_empty()
-			&& sent.as_ref().is_some_and(|sent| sent.overturn == overturn);
 		chrome::Quiet::builder()
-			.label(if saving { l10n.saving() } else { label })
+			.label(label)
 			.disabled(sent.is_some())
 			.on_press(move || {
 				if !resolve.is_pending() {
@@ -196,7 +199,7 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 			)
 			.with(Show(
 				move || !feedback.get().is_empty(),
-				move || chrome::Body(feedback.get()),
+				move || chrome::Body(feedback.get()).role(AriaRole::Alert),
 			)),
 	)
 }

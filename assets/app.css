@@ -75,11 +75,12 @@ main[data-lk-style] {
 	cursor: pointer;
 }
 
-[data-lk-root] :is(button, input, textarea):disabled {
+/* A button that waits for its answer isn't disabled: that would lose the focus. */
+[data-lk-root] :is(button, input, textarea):is(:disabled, [aria-disabled="true"]) {
 	cursor: not-allowed;
 }
 
-[data-lk-root] button:disabled {
+[data-lk-root] button:is(:disabled, [aria-disabled="true"]) {
 	opacity: 0.7;
 }
 

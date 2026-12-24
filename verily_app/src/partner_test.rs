@@ -7,7 +7,7 @@ use leptoskit::reactive::Owner;
 use leptoskit::remember::ScreenState;
 use leptoskit::rpc::Operation;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit_testing::{Finder, WidgetTester};
+use leptoskit_testing::{Finder, Widget, WidgetTester};
 
 use crate::test_runtime::{install, settle};
 use crate::{Navigation, Route};
@@ -54,6 +54,36 @@ pub(crate) fn credential_count(ui: &WidgetTester, label: &str, value: &str) -> u
 			.count()
 	} else {
 		ui.find_all(&Finder::text(value)).len()
+	}
+}
+
+/// What a button lets a person do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ButtonState {
+	Ready,
+	/// Says that it's unavailable, but keeps the keyboard focus.
+	Waiting,
+	Disabled,
+}
+
+impl ButtonState {
+	/// While its own request runs. Only a browser takes the focus from a
+	/// disabled button, so a phone's is simply disabled.
+	pub const BUSY: Self = if cfg!(feature = "native") {
+		Self::Disabled
+	} else {
+		Self::Waiting
+	};
+
+	pub fn of(button: &Widget) -> Self {
+		let unavailable = button.props.aria().extra.get("aria-disabled");
+		if button.props.enabled == Some(false) {
+			Self::Disabled
+		} else if unavailable.is_some_and(|value| value == "true") {
+			Self::Waiting
+		} else {
+			Self::Ready
+		}
 	}
 }
 
@@ -135,12 +165,12 @@ impl Visit {
 		self.press_at(self.spot(name, row), 1);
 	}
 
-	/// Whether each button with this name can be pressed, from the top down.
-	pub fn on(&self, name: &str) -> Vec<bool> {
+	/// The state of each button with this name, from the top down.
+	pub fn state(&self, name: &str) -> Vec<ButtonState> {
 		self.ui
 			.find_all(&button(name))
 			.iter()
-			.map(|button| button.props.enabled.unwrap_or(true))
+			.map(ButtonState::of)
 			.collect()
 	}
 
@@ -170,6 +200,9 @@ pub(crate) fn assert_one_request_per_press<M>(
 	M: Operation,
 	M::Output: Clone,
 {
+	use ButtonState::{Disabled, Ready};
+	const BUSY: ButtonState = ButtonState::BUSY;
+
 	for &choice in choices {
 		let mut page = open();
 		let spots: Vec<_> = choices.iter().map(|name| page.spot(name, 0)).collect();
@@ -179,34 +212,48 @@ pub(crate) fn assert_one_request_per_press<M>(
 			page.press_at(spot, 1);
 		}
 		assert_eq!(page.sent::<M>(), 1, "{choice}: presses while it waits");
-		assert_eq!(page.on(busy), [false], "{choice}: the pressed button");
-		assert_eq!(page.on(choice), [true], "{choice}: the other row");
+		assert_eq!(page.state(busy), [BUSY], "{choice}: the pressed button");
+		assert_eq!(page.state(choice), [Ready], "{choice}: the other row");
 		for other in choices.iter().filter(|other| **other != choice) {
-			assert_eq!(page.on(other), [false, true], "{other} beside {choice}");
+			assert_eq!(
+				page.state(other),
+				[Disabled, Ready],
+				"{other} beside {choice}"
+			);
 		}
 
 		page.press(choice, 0);
 		assert_eq!(page.sent::<M>(), 2, "{choice}: the other row's press");
 		page.leave();
 		page.enter();
-		assert_eq!(page.on(busy), [false, false], "{choice}: after coming back");
+		assert_eq!(
+			page.state(busy),
+			[BUSY, BUSY],
+			"{choice}: after coming back"
+		);
 		assert_eq!(page.shows(refused), 0);
 
 		page.answer();
-		assert_eq!((page.on(busy).len(), page.shows(refused)), (0, 2));
+		assert_eq!((page.state(busy).len(), page.shows(refused)), (0, 2));
+		let alerts = page.ui.find_all(&Finder::aria_role(Role::Alert, refused));
+		assert_eq!(alerts.len(), 2, "{choice}: the refusals are announced");
 		for name in choices {
-			assert_eq!(page.on(name), [true, true], "{name}: after the refusals");
+			assert_eq!(
+				page.state(name),
+				[Ready, Ready],
+				"{name}: after the refusals"
+			);
 		}
 
 		page.press(choice, 0);
 		assert_eq!(page.sent::<M>(), 3, "{choice}: another try");
-		assert_eq!((page.on(busy), page.shows(refused)), (vec![false], 1));
+		assert_eq!((page.state(busy), page.shows(refused)), (vec![BUSY], 1));
 		page.leave();
 		page.answer();
 		page.enter();
 		assert_eq!(
-			page.on(choice),
-			[true, true],
+			page.state(choice),
+			[Ready, Ready],
 			"{choice}: answered while away"
 		);
 		page.press(choice, 0);
