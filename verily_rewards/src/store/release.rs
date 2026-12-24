@@ -23,7 +23,7 @@ use verily_shared::{RewardPayoutStatus, RewardPayoutView, RewardPoolStatus, Time
 
 use super::{
 	RewardsError, expected_address, expected_from_pool, has_review, lock_pool, locked_payout, name,
-	parse_cluster, parse_payout, parse_status, payout_view,
+	on_this_network, parse_payout, parse_status, payout_view,
 };
 use crate::chain::{EarlierRelease, ReleaseTrace, Submission, associated_token_address};
 use crate::config::Rewards;
@@ -432,6 +432,13 @@ fn in_flight(payout: &RewardPayoutRow, now: Timestamp) -> bool {
 		&& payout.release_due_at.is_some_and(|until| until > now)
 }
 
+/// Makes the payout due now, unless a try has it.
+pub(super) fn look_soon(payout: &mut RewardPayoutRow, now: Timestamp) {
+	if !in_flight(payout, now) {
+		payout.release_due_at = None;
+	}
+}
+
 /// Whether the last try found that the escrow is closed for good. Whatever is
 /// at its address later is another one, which owes this payout nothing.
 fn gave_up(payout: &RewardPayoutRow) -> bool {
@@ -541,13 +548,6 @@ async fn send(db: &Db, rewards: &Rewards, claim: &Claim) -> Result<ReleaseOutcom
 			outcome
 		}
 	})
-}
-
-/// Whether the pool belongs to the network this server uses. An escrow has the
-/// same address on every one, so after a move to another, what is there says
-/// nothing about this pool.
-fn on_this_network(rewards: &Rewards, pool: &RewardPoolRow) -> bool {
-	pool.mint == rewards.mint && parse_cluster(&pool.cluster) == Some(rewards.cluster)
 }
 
 /// Finds out what became of the release that an earlier try stored. `None`

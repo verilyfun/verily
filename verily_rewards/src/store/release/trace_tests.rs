@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use solana_kit_core::crypto::Keypair;
 use solana_kit_core::transaction::Transaction;
 
+use super::super::{Settlement, settle_pool};
 use super::tests::{claimed, owed_by, stored};
 use super::*;
 use crate::config::{
@@ -554,6 +555,60 @@ async fn a_payment_is_found_after_the_refund_date_and_none_is_made() {
 			assert_eq!(chain.lock().unwrap().sent.len(), 1);
 		}
 	}
+}
+
+#[tokio::test]
+async fn a_close_leaves_a_signed_release_to_be_looked_for() {
+	for landed in [true, false] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let chain = Arc::new(Mutex::new(Chain::default()));
+		let (rewards, payout) = lost_and_held(&db, &chain, "failed").await;
+		let mut row = stored(&db, &payout).await;
+		row.release_due_at = Some(Utc::now() + REPAIR_WAIT);
+		row.save(&db).await.unwrap();
+
+		// The creator closed the escrow without asking the server first.
+		let pool = RewardPoolRow::query().one(&db).await.unwrap();
+		settle_pool(&db, &pool, Settlement::Closed).await.unwrap();
+		let row = stored(&db, &payout).await;
+		assert_eq!((&*row.status, row.release_due_at), ("failed", None));
+		assert_eq!(row.sent_signature, payout.sent_signature);
+
+		chain.lock().unwrap().landed = landed;
+		let report = release_due_payout(&db, &rewards, &Shut, payout.id.uuid())
+			.await
+			.unwrap();
+		let pool = RewardPoolRow::query().one(&db).await.unwrap();
+		assert_eq!(pool.status, "closed");
+		assert_eq!(pool.payouts_released, i64::from(landed));
+		assert_eq!(
+			report.payout.status,
+			if landed {
+				RewardPayoutStatus::Released
+			} else {
+				RewardPayoutStatus::Expired
+			}
+		);
+		assert_eq!(chain.lock().unwrap().sent.len(), 1);
+	}
+}
+
+#[tokio::test]
+async fn a_close_leaves_a_try_that_is_under_way_alone() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let chain = Arc::new(Mutex::new(Chain::default()));
+	let (rewards, payout) = lost_and_held(&db, &chain, "releasing").await;
+	let looked = db
+		.transaction(async |tx| claim(tx, &rewards, &OpenGate, payout.id.uuid(), Timing::Now).await)
+		.await
+		.unwrap();
+	assert!(matches!(looked, Claimed::Look(_)));
+	let claimed = stored(&db, &payout).await;
+	let pool = RewardPoolRow::query().one(&db).await.unwrap();
+	settle_pool(&db, &pool, Settlement::Closed).await.unwrap();
+	let row = stored(&db, &payout).await;
+	assert!(in_try(&row, &claimed));
+	assert_eq!(row.release_due_at, claimed.release_due_at);
 }
 
 #[tokio::test]

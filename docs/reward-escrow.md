@@ -283,9 +283,10 @@ A refused read changes nothing, and its code says why:
   are released until the refund date as before. One that is held needs a reviewer
   whose own account is open.
 
-If the creator closes on chain without asking the server first, a payout the
-server had not settled yet expires, even if its last release did land. Only the
-`EscrowClosed` event could tell, and the server does not read events yet.
+If the creator closes on chain without asking the server first, the final bitmap
+is gone. A payout for which a release was signed then keeps its status until the
+payout job has found out from the signature whether it paid. Any other payout
+that isn't settled expires, because nothing was sent for it.
 
 ## Server gateway
 
@@ -500,13 +501,13 @@ never holds a database transaction open while Solana answers:
 If the server stops halfway, the claim ends after ten minutes. The next try
 looks for the last release first, so it finds out whether that one paid.
 
-| Column in `reward_payouts` | Meaning                                                            |
-| -------------------------- | ------------------------------------------------------------------ |
-| `release_tries`            | How often the payout was tried                                     |
-| `release_due_at`           | When it is tried next, or when the claim of the current try ends   |
-| `last_error_code`          | Why the last try failed; empty during a try and once it is settled |
-| `sent_signature`           | The release that was last about to be sent                         |
-| `sent_last_valid_height`   | The block height after which that release can no longer land       |
+| Column in `reward_payouts` | Meaning                                                          |
+| -------------------------- | ---------------------------------------------------------------- |
+| `release_tries`            | How often the payout was tried                                   |
+| `release_due_at`           | When it is tried next, or when the claim of the current try ends |
+| `last_error_code`          | Why the last try failed; empty during a try and once it has paid |
+| `sent_signature`           | The release that was last about to be sent                       |
+| `sent_last_valid_height`   | The block height after which that release can no longer land     |
 
 After a failure that can pass by itself (`yes` in the table above), the payout
 stays `releasing` and the wait doubles from one minute up to an hour. Any other
