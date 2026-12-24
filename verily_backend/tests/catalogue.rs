@@ -11,9 +11,12 @@
 mod support;
 
 use leptoskit_db::Db;
+use leptoskit_db::Dialect;
+use leptoskit_db::Migration;
 use support::*;
 use verily_api::ActionFilter;
 use verily_api::DraftInput;
+use verily_api::MapCell;
 use verily_api::PhoneMotion;
 use verily_api::ProofKind;
 use verily_app::ops::GetAction;
@@ -21,9 +24,18 @@ use verily_app::ops::GetDraft;
 use verily_app::ops::ListActionMap;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyActions;
+use verily_app::ops::PauseAction;
 use verily_app::ops::PublishAction;
 use verily_app::ops::SaveAction;
 use verily_backend::DEFAULT_LOCATION;
+use verily_backend::MIGRATIONS;
+use verily_backend::POSTGRES_MIGRATIONS;
+use verily_backend::schema::ActionPlace;
+use verily_backend::schema::search_point;
+use verily_rewards::schema::ActionRow;
+use verily_rewards::schema::NewActionRow;
+
+const SEARCH_POINT_UPGRADE: &str = "20261224T100000_nearby_search_point";
 
 fn list(filter: ActionFilter) -> ListAvailableActions {
 	ListAvailableActions {
@@ -86,6 +98,63 @@ fn assert_no_point<T: serde::Serialize>(value: &T) {
 	] {
 		assert!(!json.contains(forbidden), "{forbidden} in {json}");
 	}
+}
+
+fn live_action(key: &str) -> NewActionRow {
+	let now = chrono::Utc::now();
+	NewActionRow {
+		creator_id: uuid::Uuid::from_u128(1),
+		action_key: key.to_owned(),
+		revision: 1,
+		status: "active".to_owned(),
+		title: key.to_owned(),
+		description: "Take a photo.".to_owned(),
+		recurrence: "once".to_owned(),
+		time_zone: "UTC".to_owned(),
+		max_verified_completions: None,
+		verified_completions: 0,
+		opens_at: None,
+		closes_at: None,
+		published_at: None,
+		creator_display_name: "Ada".to_owned(),
+		requirements_json: "[]".to_owned(),
+		created_at: now,
+		updated_at: now,
+	}
+}
+
+/// Applies the shipped migrations to `db`, which holds these places from
+/// before Nearby had a search point. Returns what each place has afterwards.
+async fn upgrade_places(
+	db: &Db,
+	migrations: &[Migration],
+	points: &[(f64, f64)],
+) -> Vec<ActionPlace> {
+	let upgrade = migrations
+		.iter()
+		.position(|migration| migration.name == SEARCH_POINT_UPGRADE)
+		.unwrap();
+	db.migrate(&migrations[..upgrade]).await.unwrap();
+	let system = db.system("place actions before the upgrade");
+	for (index, (latitude, longitude)) in points.iter().enumerate() {
+		let action = live_action(&format!("place-{index}"))
+			.insert(&system)
+			.await
+			.unwrap();
+		let id = action.id.uuid().simple();
+		let id = match db.dialect() {
+			Dialect::Sqlite => format!("x'{id}'"),
+			Dialect::Postgres => format!("'{id}'::uuid"),
+		};
+		db.run_script(&format!(
+			"INSERT INTO action_places (id, action_id, place_name, radius_meters, latitude, longitude, created_at, updated_at)
+			 VALUES ({id}, {id}, 'Old', 50, {latitude}, {longitude}, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')"
+		))
+		.await
+		.unwrap();
+	}
+	db.migrate(migrations).await.unwrap();
+	ActionPlace::query().all(&system).await.unwrap()
 }
 
 #[tokio::test]
@@ -389,6 +458,58 @@ async fn nearby_ranks_by_distance_and_needs_a_point() {
 }
 
 #[tokio::test]
+async fn nearby_finds_an_old_action_behind_hundreds_of_newer_ones() {
+	let world = world().await;
+	let db = world.db.system("fill the catalogue");
+	for index in 0..=500 {
+		let (key, latitude, longitude) = match index {
+			0 => ("next door".to_owned(), 51.5, -0.12),
+			_ => (format!("tokyo-{index}"), 35.6762, 139.6503),
+		};
+		let action = live_action(&key).insert(&db).await.unwrap();
+		verily_backend::schema::NewActionPlace {
+			action_id: action.id,
+			place_name: "Somewhere".to_owned(),
+			radius_meters: 50,
+			latitude: Some(latitude),
+			longitude: Some(longitude),
+			search_point: MapCell::rounded(latitude, longitude).map(search_point),
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+	}
+	let ada = world.person("ada@example.com").await;
+	let cards = world.call(&ada.identity, near(51.5, -0.12)).await.unwrap();
+	assert_eq!(cards.len(), 1);
+	assert_eq!(cards[0].title, "next door");
+}
+
+#[tokio::test]
+async fn nearby_works_on_an_upgraded_local_database() {
+	let db = Db::connect("sqlite::memory:").await.unwrap();
+	let places = upgrade_places(&db, MIGRATIONS, &[(51.5, -0.12)]).await;
+	assert_eq!(places[0].search_point, None, "rejoins when next saved");
+	let world = world_on(db);
+	let ada = world.person("ada@example.com").await;
+	assert!(
+		world
+			.call(&ada.identity, near(51.5, -0.12))
+			.await
+			.unwrap()
+			.is_empty()
+	);
+
+	let system = world.db.system("save the place again");
+	let mut place = ActionPlace::query().one(&system).await.unwrap();
+	place.search_point = MapCell::rounded(51.5, -0.12).map(search_point);
+	place.save(&system).await.unwrap();
+	world.seed().await;
+	let cards = world.call(&ada.identity, near(51.5, -0.12)).await.unwrap();
+	assert_eq!(cards.len(), 5);
+}
+
+#[tokio::test]
 #[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_nearby_test with PostGIS"]
 async fn postgres_nearby_discovery_keeps_coarse_cells_distances_and_privacy() {
 	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
@@ -402,7 +523,29 @@ async fn postgres_nearby_discovery_keeps_coarse_cells_distances_and_privacy() {
 		Vec::<String>::new(),
 		"use a fresh test database"
 	);
-	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+	// The upgrade rounds in SQL exactly as `MapCell` does, on the edges of
+	// cells, at the poles, and on either side of zero and the date line.
+	let points = [
+		(51.5024, -0.1224),
+		(51.5025, -0.1225),
+		(-33.8675, 151.2075),
+		(0.0025, -0.0025),
+		(0.0, 0.0),
+		(90.0, 180.0),
+		(-90.0, -180.0),
+	];
+	let places = upgrade_places(&db, POSTGRES_MIGRATIONS, &points).await;
+	assert_eq!(places.len(), points.len());
+	for place in places {
+		let (latitude, longitude) = place.latitude.zip(place.longitude).unwrap();
+		assert_eq!(
+			place.search_point,
+			MapCell::rounded(latitude, longitude).map(search_point),
+			"{latitude}, {longitude}"
+		);
+	}
+	ActionRow::query()
+		.delete(&db.system("clear the upgraded places"))
 		.await
 		.unwrap();
 	let world = world_on(db);
@@ -758,6 +901,7 @@ async fn a_rewarded_draft_waits_for_its_escrow_on_chain() {
 		pool.pool_id,
 		uuid::Uuid::new_v4(),
 		bea.account().uuid(),
+		chrono::Utc::now(),
 	)
 	.await
 	.unwrap();
@@ -771,6 +915,87 @@ async fn a_rewarded_draft_waits_for_its_escrow_on_chain() {
 		.await
 		.unwrap();
 	assert_eq!(detail.payouts_remaining, Some(pool.max_payouts - 1));
+}
+
+#[tokio::test]
+async fn a_paused_reward_resumes_only_once_its_escrow_is_on_chain() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let mut rewarded = draft("Find the oak for a reward");
+	rewarded.reward_amount = "2.5".to_owned();
+	let saved = world
+		.call(&ada.identity, SaveAction { draft: rewarded })
+		.await
+		.unwrap();
+	let action = uuid::Uuid::parse_str(&saved.id).unwrap();
+	let creator = ada.account().uuid();
+	let pause = |paused| {
+		world.call(
+			&ada.identity,
+			PauseAction {
+				action_id: saved.id.clone(),
+				paused,
+			},
+		)
+	};
+
+	// However the row came to be paused, its reward was never funded.
+	let mut row =
+		verily_backend::schema::ActionRow::get(&world.db, leptoskit_db::Id::from_uuid(action))
+			.await
+			.unwrap();
+	row.status = "paused".to_owned();
+	row.save(&world.db).await.unwrap();
+	assert_invalid(pause(false).await, "rewardNotFunded");
+
+	// Preparing the escrow is not funding it.
+	let wallet = solana_kit_core::Address::from_bytes([0x33; 32]);
+	verily_rewards::store::prepare_funding(
+		&world.db,
+		&world.rewards,
+		creator,
+		action,
+		&wallet.to_string(),
+	)
+	.await
+	.unwrap();
+	assert_invalid(pause(false).await, "rewardNotFunded");
+	let mine = world.call(&ada.identity, ListMyActions {}).await.unwrap();
+	assert!(mine[0].paused && !mine[0].live && !mine[0].funded);
+	assert!(
+		world
+			.call(&bea.identity, list(ActionFilter::All))
+			.await
+			.unwrap()
+			.is_empty()
+	);
+
+	// The escrow on chain matches: funded, then resumed.
+	let pool = verily_rewards::store::reward_pool(&world.db, creator, action)
+		.await
+		.unwrap();
+	verily_backend::plant_funded_escrow(&world.rewards, &pool, wallet);
+	verily_rewards::store::confirm_funding(&world.db, &world.rewards, creator, action, "sig")
+		.await
+		.unwrap();
+	let resumed = pause(false).await.unwrap();
+	assert!(resumed.live && resumed.funded);
+	let cards = world
+		.call(&bea.identity, list(ActionFilter::All))
+		.await
+		.unwrap();
+	assert_eq!(cards.len(), 1);
+	assert_eq!(cards[0].reward_label, "2.5 USDC");
+
+	// Pausing twice is still accepted, and an ended reward does not keep the
+	// action from resuming without one.
+	verily_rewards::store::end_early(&world.db, &world.rewards, creator, action)
+		.await
+		.unwrap();
+	assert!(pause(true).await.unwrap().paused);
+	assert!(pause(true).await.unwrap().paused);
+	assert!(pause(false).await.unwrap().live);
 }
 
 #[tokio::test]

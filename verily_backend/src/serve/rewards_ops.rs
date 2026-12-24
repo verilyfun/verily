@@ -127,7 +127,7 @@ pub async fn confirm_reward_funding(
 /// Ends a creator's funded reward early and returns the unsigned `EndEarly`
 /// transaction their wallet signs.
 ///
-/// The store stops new reservations, moves the stored expiry and refund
+/// The store ends the reward for later proof, moves the stored expiry and refund
 /// window, and builds the transaction from the escrow it derives itself. A
 /// retry after the pool has ended returns `poolEnded`, as the `Serverpod`
 /// endpoint did, and never extends the window.

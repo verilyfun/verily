@@ -37,6 +37,14 @@ pub struct EvidenceUploadReservationRow {
 	#[db(private, max_len = 64)]
 	pub sha256_digest: Option<String>,
 	pub byte_length: Option<i64>,
+	/// Upload URLs signed for this recording.
+	#[db(default = 1)]
+	pub url_count: i64,
+	/// Checks started on it. The number a check started with is its claim.
+	#[db(default = 0)]
+	pub check_count: i64,
+	/// Set while one check reads the stored bytes.
+	pub check_started_at: Option<Timestamp>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 }

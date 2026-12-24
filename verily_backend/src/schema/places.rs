@@ -1,13 +1,15 @@
 //! Where an action happens.
 //!
-//! The name and radius are what people see. The point is private: it feeds
-//! nearby search, coarsened first, and never leaves the server.
+//! The name and radius are what people see. The exact point is private: it
+//! decides place checks and never leaves the server. Nearby and the map search
+//! by the centre of its public grid cell instead.
 
 use leptoskit_db::Id;
 use leptoskit_db::Timestamp;
 use leptoskit_db::geo::Geography;
 use leptoskit_db::geo::Point;
 use leptoskit_db::table;
+use verily_api::MapCell;
 use verily_rewards::schema::ActionRow;
 
 /// One action's place.
@@ -25,12 +27,21 @@ pub struct ActionPlace {
 	pub latitude: Option<f64>,
 	#[db(private)]
 	pub longitude: Option<f64>,
-	/// `PostGIS` geography point (SRID 4326) with `GiST` spatial index on Postgres
-	/// and exact spatial parity on `SQLite`. Never leaves the server.
+	/// The centre of the point's public grid cell, from [`search_point`]. It is
+	/// all that discovery may filter or order by, so no search can narrow down
+	/// the exact point. A `PostGIS` geography (SRID 4326) with a `GiST` index on
+	/// Postgres, and a `GeoPackage` point with an R*Tree on `SQLite`.
 	#[db(geo(index), private)]
-	pub location: Option<Geography<Point>>,
+	pub search_point: Option<Geography<Point>>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 	#[db(updated_at)]
 	pub updated_at: Timestamp,
+}
+
+/// Where discovery may say a place is: the centre of its public grid cell.
+#[must_use]
+pub fn search_point(cell: MapCell) -> Geography<Point> {
+	let (latitude, longitude) = cell.center();
+	Geography(Point::new(longitude, latitude))
 }

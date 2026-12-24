@@ -30,7 +30,10 @@ use verily_api::ActionFilter;
 use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
 use verily_api::DraftInput;
+use verily_api::PlaceCheck;
+use verily_api::PlaceRetry;
 use verily_api::ProofKind;
+use verily_api::ReportCategory;
 use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
@@ -487,8 +490,8 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 			ReportContent {
 				target_kind: "action".into(),
 				target_id: saved.id.clone(),
-				reason: "unsafe_location".into(),
-				notes: Some("Construction zone".into()),
+				category: ReportCategory::Other,
+				details: "The bench is inside a construction zone.".into(),
 			},
 		)
 		.await
@@ -723,7 +726,8 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	.unwrap();
 
 	// Exercise a recording-sized body above Axum's default 2 MiB extractor limit.
-	let bytes = vec![0x42; (2 << 20) + 1];
+	let mut bytes = vec![0x42; (2 << 20) + 1];
+	bytes[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
 	let sha_hex = hex_lower(&Sha256::digest(&bytes));
 	let plan = leptoskit_rpc::server::call_as(
 		&db,
@@ -752,6 +756,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 		.presign_put(
 			&plan.object_key,
 			"image/jpeg",
+			1,
 			chrono::Utc::now() - chrono::Duration::minutes(1),
 			1,
 		)
@@ -1041,6 +1046,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 #[tokio::test]
 async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key() {
 	use base64::Engine as _;
+	use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 
 	let rewards = std::sync::Arc::new(verily_backend::rewards::mount().unwrap());
 	let verification = std::sync::Arc::new(verily_backend::verification::mount().unwrap());
@@ -1085,10 +1091,7 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 		);
 		assert!(result.err().unwrap().to_string().contains(webhook_key));
 	}
-	b2_env.insert(
-		webhook_key.into(),
-		base64::engine::general_purpose::STANDARD.encode([0xfb; 32]),
-	);
+	b2_env.insert(webhook_key.into(), STANDARD.encode([0xfb; 32]));
 	let prod_no_signer = verily_backend::Backend::from_env_map(
 		rewards.clone(),
 		verification.clone(),
@@ -1100,13 +1103,46 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 	.unwrap();
 	assert!(prod_no_signer.receipt_signer.is_none());
 
-	// Providing a real 32-byte base64url Ed25519 seed enables receipt signing.
-	let key_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x2a_u8; 32]);
-	b2_env.insert("VERILY_RECEIPT_SIGNING_PRIVATE_KEY".into(), key_b64);
-	let prod_with_signer =
-		verily_backend::Backend::from_env_map(rewards, verification, None, None, &b2_env, true)
-			.unwrap();
-	assert!(prod_with_signer.receipt_signer.is_some());
+	// A real 32-byte Ed25519 seed signs receipts in whichever base64 form it was
+	// written. These bytes encode differently in each.
+	let receipt_key = "VERILY_RECEIPT_SIGNING_PRIVATE_KEY";
+	let seed = [0xfb_u8; 32];
+	let expected = verily_backend::partner_http::ReceiptSigner::from_seed(
+		"verily-ed25519-1".into(),
+		seed,
+		Vec::new(),
+	)
+	.jwks();
+	let mut with_key = |value: &str| {
+		b2_env.insert(receipt_key.into(), value.into());
+		verily_backend::Backend::from_env_map(
+			rewards.clone(),
+			verification.clone(),
+			None,
+			None,
+			&b2_env,
+			true,
+		)
+	};
+	for engine in [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD] {
+		let backend = with_key(&format!(" {}\n", engine.encode(seed))).unwrap();
+		assert_eq!(backend.receipt_signer.unwrap().jwks(), expected);
+	}
+
+	// A key that is set but unusable, or public, stops the server instead of
+	// silently dropping every receipt.
+	for value in [
+		"not base64!".to_owned(),
+		STANDARD.encode([0xfb; 31]),
+		STANDARD.encode([0xfb; 64]),
+		STANDARD.encode([0x56; 32]),
+		STANDARD.encode(b"public-test-only-receipt-seed-00"),
+	] {
+		let error = with_key(&value).err().unwrap().to_string();
+		assert!(error.contains(receipt_key), "{error}");
+		assert!(!error.contains(&value), "an error never repeats a secret");
+	}
+	assert!(with_key(" ").unwrap().receipt_signer.is_none());
 }
 
 #[tokio::test]
@@ -1614,7 +1650,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
-	assert!(receipt.stored);
+	assert!(matches!(receipt, PlaceCheck::Stored(_)));
 	// Both fixes used to round to the same digest despite different inputs.
 	assert_conflict(
 		leptoskit_rpc::server::call_as(
@@ -1694,7 +1730,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	.unwrap();
 	assert_eq!(nyc_outcome.status, AttemptStatus::PendingReview);
 
-	// 4. Bob checks in 2 km outside London geofence -> Rejected!
+	// 4. Bob checks in 2 km outside London geofence -> not counted, still open.
 	let bob_london = leptoskit_rpc::server::call_as(
 		&db,
 		bob_id.clone(),
@@ -1716,7 +1752,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
-	leptoskit_rpc::server::call_as(
+	let bob_check = leptoskit_rpc::server::call_as(
 		&db,
 		bob_id.clone(),
 		None,
@@ -1732,6 +1768,10 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
+	assert_eq!(
+		bob_check,
+		PlaceCheck::Again(PlaceRetry::OutsideArea { checks_left: 4 })
+	);
 	let bob_outcome = leptoskit_rpc::server::call_as(
 		&db,
 		bob_id,
@@ -1742,7 +1782,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
-	assert_eq!(bob_outcome.status, AttemptStatus::Rejected);
+	assert_eq!(bob_outcome.status, AttemptStatus::CollectingEvidence);
 }
 
 #[tokio::test]

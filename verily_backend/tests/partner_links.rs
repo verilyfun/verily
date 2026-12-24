@@ -1321,20 +1321,67 @@ async fn expired_claim_does_not_resume_or_disclose_a_callback() {
 
 const CONFIRM: &str = "/api/v1/confirmations";
 
-async fn publish(world: &World, app: &VerilyAppCreated) -> String {
+async fn draft(world: &World, app: &VerilyAppCreated) -> String {
 	let body = json!({"actionKey":"walk", "title":"Take a walk", "description":"Log your walk."});
 	let draft = read(
 		post(world, app, "/api/v1/actions", &body).await,
 		StatusCode::OK,
 	)
 	.await;
-	let id = draft["id"].as_str().unwrap();
+	draft["id"].as_str().unwrap().to_owned()
+}
+
+async fn publish(world: &World, app: &VerilyAppCreated) -> String {
+	let id = draft(world, app).await;
 	let path = format!("/api/v1/actions/{id}/publish");
 	assert_eq!(
 		post(world, app, &path, &json!({})).await.status(),
 		StatusCode::OK
 	);
-	id.to_owned()
+	id
+}
+
+#[tokio::test]
+async fn a_partner_pauses_a_live_action_and_nothing_else() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let id = draft(&world, &app).await;
+	let pause = format!("/api/v1/actions/{id}/pause");
+	let stored = async || {
+		ActionRow::get(&world.db, Id::from_uuid(id.parse().unwrap()))
+			.await
+			.unwrap()
+	};
+
+	// A paused draft could be resumed, which would skip publishing.
+	assert_eq!(
+		post(&world, &app, &pause, &json!({})).await.status(),
+		StatusCode::CONFLICT
+	);
+	assert_eq!(stored().await.status, "draft");
+
+	let publish = format!("/api/v1/actions/{id}/publish");
+	assert_eq!(
+		post(&world, &app, &publish, &json!({})).await.status(),
+		StatusCode::OK
+	);
+	assert_eq!(
+		read(post(&world, &app, &pause, &json!({})).await, StatusCode::OK).await,
+		json!({"id": id, "status": "paused"})
+	);
+	assert_eq!(stored().await.status, "paused");
+
+	for status in ["paused", "completed"] {
+		let mut action = stored().await;
+		action.status = status.to_owned();
+		action.save(&world.db).await.unwrap();
+		assert_eq!(
+			post(&world, &app, &pause, &json!({})).await.status(),
+			StatusCode::CONFLICT
+		);
+		assert_eq!(stored().await.status, status);
+	}
 }
 
 async fn begin(world: &World, person: &Person, action: &str) -> AttemptOpened {
@@ -1551,9 +1598,11 @@ async fn blocked_settlement_rolls_back_the_receipt_and_proof_so_the_partner_can_
 	let sys = world.db.system("simulate held partner proof");
 	let mut hold = verily_backend::schema::NewModerationCaseRow {
 		reporter_id: owner.account(),
+		owner_id: None,
 		target_kind: "attempt".into(),
 		target_id: opened.attempt_id,
 		reason: "unsafe_location".into(),
+		holds_on_report: false,
 		status: "held".into(),
 		notes: None,
 		assigned_moderator_id: None,
@@ -3007,9 +3056,11 @@ async fn a_safety_hold_rolls_back_the_delivery_and_the_event_id_stays_unused() {
 	let sys = world.db.system("hold the participant's partner proof");
 	let mut hold = verily_backend::schema::NewModerationCaseRow {
 		reporter_id: owner.account(),
+		owner_id: None,
 		target_kind: "attempt".into(),
 		target_id: opened.attempt_id.clone(),
 		reason: "unsafe_location".into(),
+		holds_on_report: false,
 		status: "held".into(),
 		notes: None,
 		assigned_moderator_id: None,

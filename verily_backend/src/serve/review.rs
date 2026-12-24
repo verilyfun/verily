@@ -22,6 +22,7 @@ use verily_rewards::schema::RewardPayoutRow;
 use verily_shared::ActionRequirementKind;
 use verily_shared::EvidenceDecisionStatus;
 use verily_shared::RewardPayoutStatus;
+use verily_verification::evidence::stored_for;
 
 use super::Backend;
 use super::attempts::is_media;
@@ -80,10 +81,11 @@ pub(crate) fn media_pin(evidence: &Evidence, kind: ActionRequirementKind) -> Opt
 	let path = evidence.storage_path.as_deref()?;
 	let version = evidence.storage_version_id.as_deref()?;
 	if evidence.kind != name(&kind)
-		|| !path.starts_with(&format!(
-			"evidence/{}/{}/",
-			evidence.attempt_id, evidence.requirement_key
-		))
+		|| !stored_for(
+			path,
+			&evidence.attempt_id.to_string(),
+			&evidence.requirement_key,
+		)
 		|| version.is_empty()
 		|| !matches_media(&evidence.kind, evidence.mime_type.as_deref()?)
 		|| evidence.byte_length? <= 0
@@ -140,10 +142,7 @@ pub(super) async fn check_original(
 	else {
 		return Err(unavailable());
 	};
-	if !path.starts_with(&format!("evidence/{}/{key}/", attempt.id))
-		|| !matches_media(kind, mime)
-		|| *len <= 0
-	{
+	if !stored_for(path, &attempt.id.to_string(), key) || !matches_media(kind, mime) || *len <= 0 {
 		return Err(unavailable());
 	}
 	let inspected = backend

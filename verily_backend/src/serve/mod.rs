@@ -29,6 +29,7 @@ mod moderation;
 mod review;
 mod rewards_ops;
 mod templates;
+mod uploads;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -103,11 +104,9 @@ pub use attempts::submit_media_proof;
 pub use attempts::submit_motion_proof;
 pub use attempts::submit_qr_proof;
 pub use attest::begin_app_attest_registration;
-pub use attest::confirm_media_upload;
 pub use attest::create_qr_challenge;
 pub use attest::query_device_check;
 pub use attest::register_app_attest_key;
-pub use attest::request_media_upload;
 pub use attest::update_device_check;
 pub use catalogue::get_action;
 pub use catalogue::get_draft;
@@ -120,6 +119,7 @@ pub use catalogue::save_action;
 pub use external::app_proof_status;
 pub use external::request_app_verification;
 pub use moderation::appeal_moderation;
+pub use moderation::get_moderation_case;
 pub use moderation::is_action_safety_held;
 pub use moderation::is_subject_blocked;
 pub use moderation::list_moderation_queue;
@@ -144,6 +144,8 @@ pub use rewards_ops::get_reward_pool;
 pub use rewards_ops::prepare_reward_funding;
 pub use templates::draft_action_from_prompt;
 pub use templates::list_templates;
+pub use uploads::confirm_media_upload;
+pub use uploads::request_media_upload;
 
 use crate::MountedVerification;
 use crate::partner_http::ReceiptSigner;
@@ -325,9 +327,15 @@ impl Backend {
 			.filter(|s| !s.is_empty());
 		let draft_generator = Arc::new(ActionDraftGenerator::new(openrouter_key));
 
-		let receipt_signer = ReceiptSigner::from_env_map(env_map)
+		let receipt_signer = ReceiptSigner::configured(env_map, is_production)
+			.map_err(StorageError::Config)?
 			.or_else(|| (!is_production).then(ReceiptSigner::development))
 			.map(Arc::new);
+		if receipt_signer.is_none() {
+			tracing::warn!(
+				"VERILY_RECEIPT_SIGNING_PRIVATE_KEY is not set; Apps get no signed receipts"
+			);
+		}
 		let webhook_master = WebhookMaster::configured(
 			env_map.get(WebhookMaster::ENV).map(String::as_str),
 			is_production,
