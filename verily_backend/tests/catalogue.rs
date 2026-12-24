@@ -21,6 +21,7 @@ use verily_app::ops::GetDraft;
 use verily_app::ops::ListActionMap;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyActions;
+use verily_app::ops::PauseAction;
 use verily_app::ops::PublishAction;
 use verily_app::ops::SaveAction;
 use verily_backend::DEFAULT_LOCATION;
@@ -770,6 +771,87 @@ async fn a_rewarded_draft_waits_for_its_escrow_on_chain() {
 		.await
 		.unwrap();
 	assert_eq!(detail.payouts_remaining, Some(pool.max_payouts - 1));
+}
+
+#[tokio::test]
+async fn a_paused_reward_resumes_only_once_its_escrow_is_on_chain() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let mut rewarded = draft("Find the oak for a reward");
+	rewarded.reward_amount = "2.5".to_owned();
+	let saved = world
+		.call(&ada.identity, SaveAction { draft: rewarded })
+		.await
+		.unwrap();
+	let action = uuid::Uuid::parse_str(&saved.id).unwrap();
+	let creator = ada.account().uuid();
+	let pause = |paused| {
+		world.call(
+			&ada.identity,
+			PauseAction {
+				action_id: saved.id.clone(),
+				paused,
+			},
+		)
+	};
+
+	// However the row came to be paused, its reward was never funded.
+	let mut row =
+		verily_backend::schema::ActionRow::get(&world.db, leptoskit_db::Id::from_uuid(action))
+			.await
+			.unwrap();
+	row.status = "paused".to_owned();
+	row.save(&world.db).await.unwrap();
+	assert_invalid(pause(false).await, "rewardNotFunded");
+
+	// Preparing the escrow is not funding it.
+	let wallet = solana_kit_core::Address::from_bytes([0x33; 32]);
+	verily_rewards::store::prepare_funding(
+		&world.db,
+		&world.rewards,
+		creator,
+		action,
+		&wallet.to_string(),
+	)
+	.await
+	.unwrap();
+	assert_invalid(pause(false).await, "rewardNotFunded");
+	let mine = world.call(&ada.identity, ListMyActions {}).await.unwrap();
+	assert!(mine[0].paused && !mine[0].live && !mine[0].funded);
+	assert!(
+		world
+			.call(&bea.identity, list(ActionFilter::All))
+			.await
+			.unwrap()
+			.is_empty()
+	);
+
+	// The escrow on chain matches: funded, then resumed.
+	let pool = verily_rewards::store::reward_pool(&world.db, creator, action)
+		.await
+		.unwrap();
+	verily_backend::plant_funded_escrow(&world.rewards, &pool, wallet);
+	verily_rewards::store::confirm_funding(&world.db, &world.rewards, creator, action, "sig")
+		.await
+		.unwrap();
+	let resumed = pause(false).await.unwrap();
+	assert!(resumed.live && resumed.funded);
+	let cards = world
+		.call(&bea.identity, list(ActionFilter::All))
+		.await
+		.unwrap();
+	assert_eq!(cards.len(), 1);
+	assert_eq!(cards[0].reward_label, "2.5 USDC");
+
+	// Pausing twice is still accepted, and an ended reward does not keep the
+	// action from resuming without one.
+	verily_rewards::store::end_early(&world.db, &world.rewards, creator, action)
+		.await
+		.unwrap();
+	assert!(pause(true).await.unwrap().paused);
+	assert!(pause(true).await.unwrap().paused);
+	assert!(pause(false).await.unwrap().live);
 }
 
 #[tokio::test]

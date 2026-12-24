@@ -344,6 +344,9 @@ pub async fn pause_action(
 	}
 	if !paused {
 		proof_rules::authorize_stored(cx.tx(), creator, &action).await?;
+		store::ensure_can_go_live(cx.tx(), action.id)
+			.await
+			.map_err(into_rpc)?;
 	}
 	action.status = if paused { paused_str } else { active_str };
 	action.updated_at = Utc::now();
