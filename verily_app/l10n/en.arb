@@ -1996,6 +1996,35 @@
   "@doMapShowAll": {
     "description": "Button under the Do map that brings every pin back into view after moving the map."
   },
+  "doAreaSearch": "Search this area",
+  "@doAreaSearch": {
+    "description": "Button under the Do map, after moving it, that looks for actions around the middle of the map."
+  },
+  "doAreaTooWide": "Zoom in to search this area.",
+  "@doAreaTooWide": {
+    "description": "Shown instead of the search button while the Do map shows more than one search covers."
+  },
+  "doAreaSearching": "Looking for actions here…",
+  "@doAreaSearching": {
+    "description": "Shown under the Do map while the area on it is searched."
+  },
+  "doAreaEmptyBody": "No live actions around here right now. Move the map to look somewhere else.",
+  "@doAreaEmptyBody": {
+    "description": "Shown when a searched part of the map has no live actions within 25 km."
+  },
+  "doAreaOutside": "No pins on this part of the map. The closest one is about {km} km from its middle.",
+  "@doAreaOutside": {
+    "description": "Shown under the Do map when someone moved it to where none of the shown actions are.",
+    "placeholders": {
+      "km": {
+        "type": "int"
+      }
+    }
+  },
+  "doAreaExplain": "Showing actions around the area you searched on the map.",
+  "@doAreaExplain": {
+    "description": "Replaces the explanation of Nearby after searching a part of the map."
+  },
   "doMapPin": "Show {title}",
   "@doMapPin": {
     "description": "Accessible label for a single action pin.",

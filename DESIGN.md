@@ -273,6 +273,10 @@ under it once it has been moved or zoomed, for the keyboard and for the iPhone
 and Android apps, which can't drag a map yet. Zooming keeps the chosen pin where
 it is.
 
+On the Do map, **Search this area** sits above the arrows, and only where a
+search can find more. The map stays where it is while it is searched and when
+nothing is there, and a line under it says what happened.
+
 ### Escrow jar and reward chip
 
 Butter chip with a gold coin, the amount, and "in escrow" with a lock. The

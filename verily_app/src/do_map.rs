@@ -14,7 +14,7 @@ use verily_ink::sketches;
 use super::CatalogueCard;
 use crate::chrome;
 use crate::l10n::use_l10n;
-use crate::model::{ActionCard, ActionMapPin, MapCell};
+use crate::model::{ActionCard, ActionMapPin, CATALOGUE_PAGE, MapCell, NEARBY_METERS};
 use crate::routes::Navigation;
 use crate::state::remember;
 use crate::street_map::{self, Room, Size, StreetMap};
@@ -31,6 +31,59 @@ const OPENING_ZOOM: f64 = 13.5;
 /// Places are rounded to about half a kilometre, so closer streets would
 /// promise an exact spot.
 const CLOSEST: f64 = 15.0;
+/// The widest the visible map can be from its middle and still be searched all
+/// at once: a search looks around a cell, which is up to 400 m from there.
+const WIDEST: f64 = NEARBY_METERS - 400.0;
+
+/// How someone looks for actions on another part of the map.
+pub(super) struct Search {
+	/// What the shown actions are the closest ones to, in Nearby.
+	pub(super) origin: Option<MapCell>,
+	/// Whether someone picked `origin` on this map.
+	pub(super) area: bool,
+	/// Receives the middle of the map to search.
+	pub(super) on_search: Arc<dyn Fn(MapCell) + Send + Sync>,
+}
+
+/// What searching the visible map would do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+	/// Find nothing new.
+	Known,
+	/// Leave a part of it out.
+	TooWide,
+	/// Look around this cell.
+	New(MapCell),
+}
+
+/// `known` is what the last search covered: everything this many metres around
+/// a cell.
+fn reach(known: Option<(MapCell, f64)>, camera: Camera, (width, height): Size) -> Reach {
+	let covers = |from: LatLng, reach: f64| {
+		[(0.0, 0.0), (width, 0.0), (0.0, height), (width, height)]
+			.into_iter()
+			.all(|(x, y)| meters(from, camera.unproject(x, y, width, height)) <= reach)
+	};
+	if known.is_some_and(|(origin, reach)| covers(center(origin), reach)) {
+		return Reach::Known;
+	}
+	let middle = camera.center.wrapped();
+	match MapCell::rounded(middle.lat, middle.lng) {
+		Some(cell) if covers(middle, WIDEST) => match known {
+			Some((origin, _)) if origin == cell => Reach::Known,
+			_ => Reach::New(cell),
+		},
+		_ => Reach::TooWide,
+	}
+}
+
+/// How far apart two points on the ground are.
+fn meters(a: LatLng, b: LatLng) -> f64 {
+	let (north, east) = ((b.lat - a.lat).to_radians(), (b.lng - a.lng).to_radians());
+	let across = a.lat.to_radians().cos() * b.lat.to_radians().cos();
+	let half = (north / 2.0).sin().powi(2) + across * (east / 2.0).sin().powi(2);
+	2.0 * 6_371_008.8 * half.sqrt().min(1.0).asin()
+}
 
 #[derive(Debug)]
 struct Marker {
@@ -152,12 +205,15 @@ fn surroundings(cell: MapCell, camera: Camera, (width, height): Size) -> Option<
 	)
 }
 
+/// The map, with what was `found`, or while a search still runs without it.
 pub(super) fn actions(
 	navigation: Navigation,
-	cards: Vec<ActionCard>,
-	pins: Vec<ActionMapPin>,
+	search: Search,
+	found: Option<(Vec<ActionCard>, Vec<ActionMapPin>)>,
 ) -> Element {
 	let l = use_l10n();
+	let searching = found.is_none();
+	let (cards, pins) = found.unwrap_or_default();
 	// Responses can refresh independently. A pin can only open a card that
 	// is still in the filtered list, and unplaced cards remain in List.
 	let placed: Vec<_> = cards
@@ -167,7 +223,7 @@ pub(super) fn actions(
 			Some((card, pin))
 		})
 		.collect();
-	if placed.is_empty() {
+	if placed.is_empty() && !search.area {
 		return chrome::Empty(
 			l.do_map_empty_title(),
 			l.do_map_empty_body(),
@@ -178,12 +234,16 @@ pub(super) fn actions(
 	let room = Room::new("do.map");
 	let size = room.size().unwrap_or(SMALLEST);
 	// Where someone moved the map to, for as long as it shows these places.
+	// Searching it brings other places and leaves it there.
 	let moved = remember("do.map.camera", || None::<(Vec<MapCell>, Camera)>);
 	let held = moved
 		.get()
-		.filter(|(places, _)| *places == cells)
+		.filter(|(places, _)| search.area || *places == cells)
 		.map(|(_, camera)| camera);
-	let camera = held.unwrap_or_else(|| fit(&cells, size));
+	let camera = held.unwrap_or_else(|| match search.origin {
+		Some(origin) if cells.is_empty() => fit(&[origin], size),
+		_ => fit(&cells, size),
+	});
 	let move_to: OnCamera = {
 		let cells = cells.clone();
 		Arc::new(move |camera| moved.set(Some((cells.clone(), camera))))
@@ -195,6 +255,10 @@ pub(super) fn actions(
 		.iter()
 		.position(|marker| marker.indices.iter().any(|&i| placed[i].0.id == selected))
 		.unwrap_or(0);
+	let open: &[usize] = markers.get(active).map_or(&[], |marker| &marker.indices);
+	let on_screen = |marker: &Marker| {
+		(-REACH..size.0 + REACH).contains(&marker.x) && (-REACH..size.1 + REACH).contains(&marker.y)
+	};
 
 	let mut frame = View()
 		.class(
@@ -207,17 +271,13 @@ pub(super) fn actions(
 		.aria_label(l.do_map_label());
 	if room.size().is_some() {
 		// Every place of the open group could be anywhere in its own circle.
-		let open = markers[active].indices.iter().map(|&i| cells[i]);
-		let mut marks: Vec<_> = distinct(open)
+		let mut marks: Vec<_> = distinct(open.iter().map(|&i| cells[i]))
 			.filter_map(|cell| surroundings(cell, camera, size))
 			.collect();
 		let pins = markers
 			.iter()
 			.enumerate()
-			.filter(|(_, marker)| {
-				(-REACH..size.0 + REACH).contains(&marker.x)
-					&& (-REACH..size.1 + REACH).contains(&marker.y)
-			})
+			.filter(|(_, marker)| on_screen(marker))
 			.map(|(index, marker)| {
 				let card = &placed[marker.indices[0]].0;
 				let count = marker.indices.len();
@@ -250,7 +310,11 @@ pub(super) fn actions(
 				.camera(camera)
 				.on_camera(Arc::clone(&move_to))
 				.closest(CLOSEST)
-				.held((markers[active].x, markers[active].y))
+				.held(
+					markers
+						.get(active)
+						.map_or((size.0 / 2.0, size.1 / 2.0), |marker| (marker.x, marker.y)),
+				)
 				.marks(marks)
 				.build(),
 		);
@@ -259,36 +323,81 @@ pub(super) fn actions(
 	let km = (f64::from(size.0) * metres(camera) / 1000.0)
 		.round()
 		.max(1.0) as i64;
-	let entries = markers[active]
-		.indices
+	// How far something is from a map's middle isn't how far away it is.
+	let distance = |pin: &ActionMapPin| pin.distance_meters.filter(|_| !search.area);
+	let entries = open
 		.iter()
 		.map(|&i| {
 			let (card, pin) = &placed[i];
-			CatalogueCard(navigation.clone(), card.clone(), pin.distance_meters, true)
+			CatalogueCard(navigation.clone(), card.clone(), distance(pin), true)
 		})
 		.collect::<Vec<_>>();
+	let on_map = markers.iter().any(on_screen);
+	let result = if searching {
+		Some(l.do_area_searching().to_owned())
+	} else if cells.is_empty() {
+		Some(l.do_area_empty_body().to_owned())
+	} else if on_map || held.is_none() {
+		None
+	} else {
+		let away = cells
+			.iter()
+			.map(|&cell| meters(camera.center, center(cell)));
+		let km = away.fold(f64::INFINITY, f64::min) / 1000.0;
+		Some(l.do_area_outside(km.round().max(1.0) as i64))
+	};
+	// Nearby has everything in its circle, unless there was more than one
+	// answer holds. Then it has the closest ones.
+	let known = search.origin.map(|origin| {
+		let farthest = placed.last().and_then(|(_, pin)| pin.distance_meters);
+		let reach = farthest.filter(|_| placed.len() >= CATALOGUE_PAGE);
+		// Distances are rounded to 500 m.
+		(
+			origin,
+			reach.map_or(NEARBY_METERS, |meters| meters as f64 - 250.0),
+		)
+	});
+	let reach = held
+		.filter(|_| !searching)
+		.map(|camera| reach(known, camera, size));
+	let around = match reach {
+		Some(Reach::New(cell)) => {
+			let on_search = search.on_search;
+			Some(
+				chrome::Quiet::builder()
+					.label(l.do_area_search())
+					.on_press(move || on_search(cell))
+					.seed(135)
+					.build(),
+			)
+		}
+		Some(Reach::TooWide) => Some(chrome::Muted(l.do_area_too_wide())),
+		Some(Reach::Known) | None => None,
+	};
 	View()
 		.class("gap-1 md:gap-3")
 		.child(Text(l.do_map_hint()).class(format!("{} {}", theme::LABEL, theme::muted())))
 		.child(room.measure(frame))
 		.child(chrome::Label(l.do_map_scale(km)).class("self-center text-center"))
+		.children(around.map(|around| View().class("items-center py-1").child(around)))
 		// Everything is in view until someone moves the map.
 		.children(held.map(|_| {
 			View()
 				.class("flex-row flex-wrap items-center justify-center gap-3 py-1")
 				.child(street_map::moves(camera, move_to))
-				.child(
+				.children((!cells.is_empty()).then(|| {
 					chrome::Quiet::builder()
 						.label(l.do_map_show_all())
 						.on_press(move || moved.set(None))
 						.seed(131)
-						.build(),
-				)
+						.build()
+				}))
 		}))
 		.child(
 			View()
 				.class("min-w-0 gap-3 pt-1")
 				.aria_live(Live::Polite)
+				.children(result.map(chrome::Body))
 				.children(entries),
 		)
 }
@@ -386,6 +495,7 @@ mod tests {
 	use crate::ops::{ListActionMap, ListAvailableActions};
 	use crate::{Action, Route, Shared};
 	use leptoskit::native::Tristate;
+	use leptoskit::prelude::GetUntracked;
 	use leptoskit::query::use_query_client;
 	use leptoskit::reactive::Owner;
 	use leptoskit::rpc::client::query_scope;
@@ -473,12 +583,33 @@ mod tests {
 	}
 
 	fn nearby(width: f32) -> (WidgetTester, Navigation, Room) {
+		let (ui, nav, room, _) = nearby_and_beyond(width);
+		(ui, nav, room)
+	}
+
+	/// Sets what the server finds around the middle of the map. Each place has
+	/// a title and how many cells north and east of there it is.
+	type Answer = Box<dyn Fn(&[(&str, i32, i32)])>;
+
+	fn found(title: &str) -> ActionCard {
+		ActionCard {
+			id: title.into(),
+			title: title.into(),
+			place_name: "London".into(),
+			creator: "Ada".into(),
+			reward_label: String::new(),
+			proof_count: 1,
+			radius_meters: 100,
+		}
+	}
+
+	fn nearby_and_beyond(width: f32) -> (WidgetTester, Navigation, Room, Answer) {
 		crate::test_runtime::install();
 		let owner = Owner::new();
 		let shared = Shared::new();
 		let nav = Navigation::new(Route::Do);
 		let router = nav.clone();
-		let room = owner.with(|| {
+		let (room, moved, client) = owner.with(|| {
 			shared.provide();
 			let here = MapCell::rounded(51.5, -0.12).unwrap();
 			let (lat, lon) = here.center();
@@ -491,15 +622,7 @@ mod tests {
 				("Sing", MapCell::rounded(51.51, -0.11).unwrap(), 1500),
 				("Dance", MapCell::rounded(51.51, -0.11).unwrap(), 1500),
 			] {
-				cards.push(ActionCard {
-					id: title.into(),
-					title: title.into(),
-					place_name: "London".into(),
-					creator: "Ada".into(),
-					reward_label: String::new(),
-					proof_count: 1,
-					radius_meters: 100,
-				});
+				cards.push(found(title));
 				pins.push(ActionMapPin {
 					action_id: title.into(),
 					cell,
@@ -507,8 +630,9 @@ mod tests {
 				});
 			}
 			let client = use_query_client();
-			for filter in [ActionFilter::Nearby, ActionFilter::All] {
+			for filter in [ActionFilter::Nearby, ActionFilter::All, ActionFilter::Place] {
 				let nearby = filter == ActionFilter::Nearby;
+				let placed = filter != ActionFilter::All;
 				let latitude = nearby.then_some(lat);
 				let longitude = nearby.then_some(lon);
 				client.set_query_data(
@@ -529,10 +653,11 @@ mod tests {
 						longitude,
 					}
 					.into(),
-					if nearby { pins.clone() } else { Vec::new() },
+					if placed { pins.clone() } else { Vec::new() },
 				);
 			}
-			Room::new("do.map")
+			let moved = remember("do.map.camera", || None::<(Vec<MapCell>, Camera)>);
+			(Room::new("do.map"), moved, client)
 		});
 		let tester = WidgetTester::new(
 			move || {
@@ -543,7 +668,43 @@ mod tests {
 			1600.0,
 		)
 		.unwrap();
-		(tester, nav, room)
+		let answer = move |places: &[(&str, i32, i32)]| {
+			let (_, camera) = moved.get_untracked().expect("someone moved the map");
+			let middle = camera.center.wrapped();
+			let around = MapCell::rounded(middle.lat, middle.lng).unwrap();
+			let (latitude, longitude) = around.center();
+			let (latitude, longitude) = (Some(latitude), Some(longitude));
+			let filter = ActionFilter::Nearby;
+			client.set_query_data(
+				&query_scope::<ListAvailableActions>(),
+				ListAvailableActions {
+					filter: filter.clone(),
+					latitude,
+					longitude,
+				}
+				.into(),
+				places.iter().map(|(title, ..)| found(title)).collect(),
+			);
+			let pin = |&(title, north, east): &(&str, i32, i32)| ActionMapPin {
+				action_id: title.into(),
+				cell: MapCell {
+					north: around.north + north,
+					east: around.east + east,
+				},
+				distance_meters: Some(2_000),
+			};
+			client.set_query_data(
+				&query_scope::<ListActionMap>(),
+				ListActionMap {
+					filter,
+					latitude,
+					longitude,
+				}
+				.into(),
+				places.iter().map(pin).collect(),
+			);
+		};
+		(tester, nav, room, Box::new(answer))
 	}
 
 	fn button(name: &str) -> Finder {
@@ -776,6 +937,156 @@ mod tests {
 		ui.tap(&everything).unwrap();
 		assert_eq!(pin(&ui), start);
 		assert!(ui.find_all(&everything).is_empty());
+	}
+
+	#[test]
+	fn a_search_is_offered_where_it_can_find_something_new() {
+		let here = MapCell::rounded(51.5, -0.12).unwrap();
+		let all = Some((here, NEARBY_METERS));
+		let at = |lat, lng, zoom| Camera::new(LatLng::new(lat, lng), zoom);
+		// Nearby has all there is around here.
+		for camera in [at(51.5, -0.12, 13.5), at(51.65, -0.12, 13.5)] {
+			assert_eq!(reach(all, camera, SMALLEST), Reach::Known);
+		}
+		// 22 km away the map is still inside, and at 25 km it no longer is.
+		assert_eq!(reach(all, at(51.7, -0.12, 13.5), SMALLEST), Reach::Known);
+		let edge = at(51.725, -0.12, 13.5);
+		let cell = MapCell::rounded(51.725, -0.12).unwrap();
+		assert_eq!(reach(all, edge, SMALLEST), Reach::New(cell));
+		// That search covers the whole map.
+		let next = Some((cell, NEARBY_METERS));
+		assert_eq!(reach(next, edge, SMALLEST), Reach::Known);
+
+		// It had more answers than it could give, the farthest at 1.5 km.
+		let some = Some((here, 1_250.0));
+		assert_eq!(reach(some, at(51.5, -0.12, 15.0), SMALLEST), Reach::Known);
+		assert_eq!(reach(some, at(51.5, -0.12, 13.5), SMALLEST), Reach::Known);
+		let beside = MapCell::rounded(51.5, -0.1).unwrap();
+		let moved = at(51.5, -0.1, 13.5);
+		assert_eq!(reach(some, moved, SMALLEST), Reach::New(beside));
+
+		// The newest actions can be anywhere.
+		let anywhere = at(51.5, -0.12, 13.5);
+		assert_eq!(reach(None, anywhere, SMALLEST), Reach::New(here));
+		assert_eq!(reach(None, at(51.5, -0.12, 8.0), SMALLEST), Reach::TooWide);
+		assert_eq!(reach(None, Camera::default(), SMALLEST), Reach::TooWide);
+		let line = at(0.0, 180.002, 13.5);
+		let east = MapCell::rounded(0.0, -179.998).unwrap();
+		assert_eq!(reach(None, line, SMALLEST), Reach::New(east));
+	}
+
+	#[test]
+	fn the_widest_map_that_can_be_searched_is_covered_by_its_search() {
+		for lat in [0.0, 51.5023, -33.8712, 69.6477] {
+			for step in 0..=80 {
+				let zoom = 7.0 + f64::from(step) / 10.0;
+				let camera = Camera::new(LatLng::new(lat, 18.9571), zoom);
+				if let Reach::New(cell) = reach(None, camera, SMALLEST) {
+					let found = Some((cell, NEARBY_METERS));
+					assert_eq!(reach(found, camera, SMALLEST), Reach::Known, "{lat} {zoom}");
+					let corner = camera.unproject(0.0, 0.0, SMALLEST.0, SMALLEST.1);
+					assert!(meters(center(cell), corner) <= NEARBY_METERS);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn distances_follow_the_ground() {
+		let london = LatLng::new(51.5074, -0.1278);
+		let paris = LatLng::new(48.8566, 2.3522);
+		assert!((meters(london, paris) / 1000.0 - 343.6).abs() < 1.0);
+		let [west, east] = [179.9, -179.9].map(|lng| LatLng::new(0.0, lng));
+		assert!((meters(west, east) / 1000.0 - 22.2).abs() < 0.1);
+	}
+
+	#[test]
+	fn searching_another_part_of_the_map_keeps_it_there() {
+		let (mut ui, _, room, answer) = nearby_and_beyond(390.0);
+		open_map(&mut ui, room);
+		let search = button("Search this area");
+		let too_wide = Finder::text("Zoom in to search this area.");
+		let before = ui.find(&button("Show Walk")).unwrap().frame;
+		let go = |ui: &mut WidgetTester, way: &str, times: usize| {
+			for _ in 0..times {
+				ui.tap(&button(way)).unwrap();
+			}
+		};
+		go(&mut ui, "Zoom in", 1);
+		go(&mut ui, "Zoom out", 1);
+		go(&mut ui, "Move the map west", 9);
+		assert!(ui.find_all(&button("Show Walk")).is_empty());
+		assert!(ui.find_all(&search).is_empty(), "Nearby has it all");
+		let away = Finder::text(
+			"No pins on this part of the map. The closest one is about 4 km from its middle.",
+		);
+		assert!(ui.find(&away).is_ok());
+		go(&mut ui, "Zoom out", 6);
+		assert!(ui.find(&too_wide).is_ok());
+		assert!(ui.find_all(&search).is_empty());
+		go(&mut ui, "Zoom in", 3);
+		go(&mut ui, "Move the map west", 6);
+		assert!(ui.find_all(&too_wide).is_empty());
+
+		// There is one place, a little north of the middle.
+		answer(&[("Read", 4, 0)]);
+		ui.tap(&search).unwrap();
+		let map = ui.find(&Finder::test_id("do-map")).unwrap().frame;
+		let read = ui.find(&button("Show Read")).unwrap().frame;
+		let from_middle = |at: f32, start: f32, length: f32| at + REACH - start - length / 2.0;
+		assert!(from_middle(read.x, map.x, map.width).abs() < 10.0);
+		assert!((-60.0..0.0).contains(&from_middle(read.y, map.y, map.height)));
+		assert!(ui.find_all(&search).is_empty(), "it was searched just now");
+		// 2 km from the middle of a map isn't 2 km away.
+		for view in ["Map", "List"] {
+			ui.tap(&button(view)).unwrap();
+			assert!(ui.find(&button("Read")).is_ok());
+			assert!(ui.find_all(&Finder::text("About 2 km away")).is_empty());
+		}
+		let explained = Finder::text("Showing actions around the area you searched on the map.");
+		assert!(ui.find(&explained).is_ok());
+		ui.tap(&button("Map")).unwrap();
+		assert_eq!(ui.find(&button("Show Read")).unwrap().frame, read);
+
+		// Nothing there keeps the map, so someone can look further.
+		go(&mut ui, "Move the map west", 12);
+		answer(&[]);
+		ui.tap(&search).unwrap();
+		assert_eq!(ui.find(&Finder::test_id("do-map")).unwrap().frame, map);
+		let nothing = "No live actions around here right now. Move the map to look somewhere else.";
+		assert!(ui.find(&Finder::text(nothing)).is_ok());
+		assert!(ui.find_all(&button("Show every place")).is_empty());
+		assert!(ui.find(&button("Move the map east")).is_ok());
+
+		// A place outside of the map is one tap away.
+		go(&mut ui, "Move the map west", 12);
+		answer(&[("Row", 0, 40)]);
+		ui.tap(&search).unwrap();
+		assert!(ui.find_all(&button("Show Row")).is_empty());
+		ui.tap(&button("Show every place")).unwrap();
+		assert!(ui.find(&button("Show Row")).is_ok());
+
+		// Nearby means near the person again.
+		ui.tap(&button("Nearby")).unwrap();
+		let theirs = Finder::text(
+			"We use your approximate location once to find actions near you. Verily rounds it and never stores it.",
+		);
+		assert!(ui.find(&theirs).is_ok());
+		assert_eq!(ui.find(&button("Show Walk")).unwrap().frame, before);
+	}
+
+	#[test]
+	fn the_map_stays_while_it_is_searched() {
+		let (mut ui, _, room) = nearby(390.0);
+		ui.tap(&button("Places")).unwrap();
+		open_map(&mut ui, room);
+		ui.tap(&button("Zoom out")).unwrap();
+		let map = ui.find(&Finder::test_id("do-map")).unwrap().frame;
+		// Nothing answers in a test.
+		ui.tap(&button("Search this area")).unwrap();
+		assert_eq!(ui.find(&Finder::test_id("do-map")).unwrap().frame, map);
+		assert!(ui.find(&Finder::text("Looking for actions here…")).is_ok());
+		assert!(ui.find_all(&button("Search this area")).is_empty());
 	}
 
 	#[test]
