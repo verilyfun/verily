@@ -305,7 +305,7 @@ To get the link, open the action in a browser and copy the address. It ends in
 need to sign in before they can see the action, and they need the phone app to
 capture proof. To be paid, they link a wallet under **Me** in the Android app.
 
-Look at the page as they will: in **Create**, select **View as a participant**.
+Look at the page as they will: in **Create**, select **View action**.
 
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/action-page-creator.png" alt="The action page as its creator sees it: This is your action with its numbers, the Your reward card, open until 31 January 2027, be within 150 m of the pin, the two proofs, and 2 USDC in escrow with 22 rewards left." width="390">
 
@@ -317,7 +317,7 @@ it. It's a real completion, so it uses one of your payouts.
 Open **Create**. Under **Your actions**, each published action has one line that
 says how it's going, such as "5 people started, 3 verified completions".
 
-For more, select **View as a participant**. Only you see the numbers under
+For more, select **View action**. Only you see the numbers under
 **This is your action**:
 
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/action-page-uptake.png" alt="The creator's numbers for Climb Arthur's Seat: 5 people started, 1 attempt being checked, 3 verified completions, 1 attempt not accepted, and 3 of 25 rewards taken." width="390">
@@ -649,7 +649,9 @@ Read the `error` code when a call is refused. Three of them need a person:
   again.
 - `revision_conflict`: the action changed since the agent last read it. Look at
   it in Verily before you publish.
-- `creator_inactive`: the account that owns the App is closed or disabled.
+- `invalid_credentials`: Verily doesn't accept the App's key. Check that it's the
+  current one. Keys also stop working when the account that owns the App is
+  closed or disabled.
 
 ### Rules for the agent
 
