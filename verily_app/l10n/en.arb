@@ -25,6 +25,10 @@
   "@errorGeneric": {
     "description": "Fallback message for an unexpected failure. Never shows technical detail."
   },
+  "saving": "Saving…",
+  "@saving": {
+    "description": "In place of a button's own words, such as Accept or Reject, while its decision is being saved."
+  },
   "copied": "Copied",
   "@copied": {
     "description": "Shown for a moment beside a copy button once it copied."
@@ -1415,6 +1419,14 @@
   "hubPause": "Pause",
   "@hubPause": {
     "description": "Button that stops new attempts on a live action."
+  },
+  "hubPublishing": "Publishing…",
+  "@hubPublishing": {
+    "description": "In place of Publish on a paused action, until the server answers."
+  },
+  "hubPausing": "Pausing…",
+  "@hubPausing": {
+    "description": "In place of Pause on a live action, until the server answers."
   },
   "hubVenueCode": "Show venue code",
   "@hubVenueCode": {

@@ -18,7 +18,6 @@ use leptoskit::query::MutateCallbacks;
 use leptoskit::query::QueryFilter;
 use leptoskit::query::QueryScope;
 use leptoskit::query::now_ms;
-use leptoskit::query::use_mutation;
 use leptoskit::query::use_query;
 use leptoskit::query::use_query_client;
 use leptoskit::rpc::client::call;
@@ -249,9 +248,11 @@ fn review_card(
 	let id = row.id.clone();
 	let button = move |accept: bool, label: &'static str, offset: i64| {
 		let id = id.clone();
+		let sent = decide.variables().filter(|_| decide.is_pending());
+		let saving = sent.as_ref().is_some_and(|sent| sent.accept == accept);
 		chrome::Quiet::builder()
-			.label(label)
-			.disabled(decide.is_pending())
+			.label(if saving { l10n.saving() } else { label })
+			.disabled(sent.is_some())
 			.on_press(move || {
 				if mounted.try_get_untracked() == Some(true) && can_decide() && !decide.is_pending()
 				{
@@ -272,6 +273,7 @@ fn review_card(
 							}
 						}),
 					);
+					message.set(String::new());
 				}
 			})
 			.seed(seed + offset)
@@ -616,7 +618,8 @@ fn ModerationCard(case: ModerationCaseRow) -> Element {
 	let seed = chrome::seed_for(&case.id);
 	let note = remember(&format!("moderation.{}.note", case.id), String::new);
 	let feedback = remember(&format!("moderation.{}.feedback", case.id), String::new);
-	let decide = use_mutation(
+	let decide = mutation(
+		&format!("moderation.{}.decision", case.id),
 		mutation_scope::<ReviewModerationCase>()
 			.with_on_success_async(move |args| async move {
 				feedback.set(l10n.review_saved().to_owned());
@@ -628,8 +631,28 @@ fn ModerationCard(case: ModerationCaseRow) -> Element {
 				feedback.set(l10n.review_save_failed().to_owned());
 			}),
 	);
-	let clear_id = case.id.clone();
-	let remove_id = case.id.clone();
+	let sent = decide.variables().filter(|_| decide.is_pending());
+	let button = |status: &'static str, label: &'static str, offset: i64| {
+		let case_id = case.id.clone();
+		// Once it's saved, the row waits for the list, and the message says so.
+		let saving = feedback.get().is_empty()
+			&& sent.as_ref().is_some_and(|sent| sent.new_status == status);
+		chrome::Quiet::builder()
+			.label(if saving { l10n.saving() } else { label })
+			.disabled(sent.is_some())
+			.on_press(move || {
+				if !decide.is_pending() {
+					decide.mutate(ReviewModerationCase {
+						case_id: case_id.clone(),
+						new_status: status.to_owned(),
+						note: note.get(),
+					});
+					feedback.set(String::new());
+				}
+			})
+			.seed(seed + offset)
+			.build()
+	};
 	let notes = case.notes.clone();
 	chrome::Card(
 		seed,
@@ -661,34 +684,8 @@ fn ModerationCard(case: ModerationCaseRow) -> Element {
 			.with(
 				View()
 					.class("flex flex-row flex-wrap items-center justify-end gap-3")
-					.child(
-						chrome::Quiet::builder()
-							.label(l10n.moderation_clear_case())
-							.disabled(decide.is_pending())
-							.on_press(move || {
-								decide.mutate(ReviewModerationCase {
-									case_id: clear_id.clone(),
-									new_status: "cleared".to_owned(),
-									note: note.get(),
-								});
-							})
-							.seed(seed + 3)
-							.build(),
-					)
-					.child(
-						chrome::Quiet::builder()
-							.label(l10n.moderation_mark_removed())
-							.disabled(decide.is_pending())
-							.on_press(move || {
-								decide.mutate(ReviewModerationCase {
-									case_id: remove_id.clone(),
-									new_status: "removed".to_owned(),
-									note: note.get(),
-								});
-							})
-							.seed(seed + 4)
-							.build(),
-					),
+					.child(button("cleared", l10n.moderation_clear_case(), 3))
+					.child(button("removed", l10n.moderation_mark_removed(), 4)),
 			)
 			.with(Show(
 				move || !feedback.get().is_empty(),
@@ -701,8 +698,12 @@ fn ModerationCard(case: ModerationCaseRow) -> Element {
 mod tests {
 	use super::*;
 	use leptoskit::native::Role as AriaRole;
+	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};
+
+	use crate::partner_test::{Visit, assert_one_request_per_press};
+	use crate::routes::Route;
 
 	#[test]
 	fn media_needs_confirmation_for_the_current_queue_result() {
@@ -950,5 +951,58 @@ mod tests {
 					.is_ok()
 			);
 		}
+	}
+
+	fn queues(client: &QueryClient, proofs: &[&str], cases: &[&str]) {
+		let proofs = proofs.iter().map(|id| ReviewRow {
+			id: (*id).into(),
+			..proof(ProofKind::Presence, false)
+		});
+		let cases = cases.iter().map(|id| ModerationCaseRow {
+			id: (*id).into(),
+			target_kind: "action".into(),
+			target_id: "river".into(),
+			reason: "spam".into(),
+			status: "open".into(),
+			notes: None,
+			held: false,
+			can_appeal: false,
+		});
+		client.set_query_data(&private_queue(), (), ReviewQueue::new(proofs.collect()));
+		client.set_query_data(
+			&query_scope::<ListModerationQueue>(),
+			ListModerationQueue {}.into(),
+			cases.collect(),
+		);
+	}
+
+	const FAILED: &str = "We couldn't save that decision. Try again.";
+
+	#[test]
+	fn one_press_decides_proof_once_and_says_so_until_the_answer() {
+		assert_one_request_per_press::<ReviewAttempt>(
+			|| {
+				Visit::open(Route::Reviews, |client| {
+					queues(client, &["one", "two"], &[])
+				})
+			},
+			&["Accept", "Reject"],
+			"Saving…",
+			FAILED,
+		);
+	}
+
+	#[test]
+	fn one_press_decides_a_report_once_and_says_so_until_the_answer() {
+		assert_one_request_per_press::<ReviewModerationCase>(
+			|| {
+				Visit::open(Route::Reviews, |client| {
+					queues(client, &[], &["one", "two"])
+				})
+			},
+			&["Clear case", "Mark as removed"],
+			"Saving…",
+			FAILED,
+		);
 	}
 }

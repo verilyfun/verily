@@ -9,7 +9,6 @@ use leptoskit::prelude::Get;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
-use leptoskit::query::use_mutation;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
@@ -24,6 +23,7 @@ use crate::ops::ListMyActions;
 use crate::ops::ListMyAppeals;
 use crate::ops::ListReviewAppeals;
 use crate::ops::ResolveAppeal;
+use crate::state::mutation;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
@@ -115,7 +115,8 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 	let seed = chrome::seed_for(&item.id);
 	let note = remember(&format!("appeal.{}.note", item.id), String::new);
 	let feedback = remember(&format!("appeal.{}.feedback", item.id), String::new);
-	let resolve = use_mutation(
+	let resolve = mutation(
+		&format!("appeal.{}.decision", item.id),
 		mutation_scope::<ResolveAppeal>()
 			.with_on_success_async(move |args| async move {
 				feedback.set(l10n.appeals_saved().to_owned());
@@ -137,8 +138,28 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 				feedback.set(l10n.appeals_save_failed().to_owned());
 			}),
 	);
-	let accept_id = item.id.clone();
-	let reject_id = item.id.clone();
+	let sent = resolve.variables().filter(|_| resolve.is_pending());
+	let button = |overturn: bool, label: &'static str, offset: i64| {
+		let appeal_id = item.id.clone();
+		// Once it's saved, the row waits for the list, and the message says so.
+		let saving = feedback.get().is_empty()
+			&& sent.as_ref().is_some_and(|sent| sent.overturn == overturn);
+		chrome::Quiet::builder()
+			.label(if saving { l10n.saving() } else { label })
+			.disabled(sent.is_some())
+			.on_press(move || {
+				if !resolve.is_pending() {
+					resolve.mutate(ResolveAppeal {
+						appeal_id: appeal_id.clone(),
+						overturn,
+						note: note.get(),
+					});
+					feedback.set(String::new());
+				}
+			})
+			.seed(seed + offset)
+			.build()
+	};
 	chrome::Card(
 		seed,
 		Fragment::new()
@@ -170,34 +191,8 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 			.with(
 				View()
 					.class("flex flex-row flex-wrap items-center justify-between gap-3 pt-2")
-					.child(
-						chrome::Quiet::builder()
-							.label(l10n.appeals_accept())
-							.disabled(resolve.is_pending())
-							.on_press(move || {
-								resolve.mutate(ResolveAppeal {
-									appeal_id: accept_id.clone(),
-									overturn: true,
-									note: note.get(),
-								});
-							})
-							.seed(seed + 3)
-							.build(),
-					)
-					.child(
-						chrome::Quiet::builder()
-							.label(l10n.appeals_reject())
-							.disabled(resolve.is_pending())
-							.on_press(move || {
-								resolve.mutate(ResolveAppeal {
-									appeal_id: reject_id.clone(),
-									overturn: false,
-									note: note.get(),
-								});
-							})
-							.seed(seed + 4)
-							.build(),
-					),
+					.child(button(true, l10n.appeals_accept(), 3))
+					.child(button(false, l10n.appeals_reject(), 4)),
 			)
 			.with(Show(
 				move || !feedback.get().is_empty(),
@@ -238,4 +233,43 @@ fn MyAppealCard(item: AppealItem) -> Element {
 					.child(chrome::Body(text))
 			})),
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::partner_test::{Visit, assert_one_request_per_press};
+	use crate::routes::Route;
+
+	#[test]
+	fn one_press_decides_an_appeal_once_and_says_so_until_the_answer() {
+		let open = || {
+			Visit::open(Route::Appeals, |client| {
+				let appeals = ["bridge", "gate"].map(|id| AppealItem {
+					id: id.into(),
+					attempt_id: format!("{id}-attempt"),
+					action_title: format!("Visit the {id}"),
+					reason: "The rooftops are at the bottom of my photo.".into(),
+					status: AppealStatus::Pending,
+					resolution_note: None,
+				});
+				client.set_query_data(
+					&query_scope::<ListReviewAppeals>(),
+					ListReviewAppeals {}.into(),
+					appeals.into(),
+				);
+				client.set_query_data(
+					&query_scope::<ListMyAppeals>(),
+					ListMyAppeals {}.into(),
+					Vec::new(),
+				);
+			})
+		};
+		assert_one_request_per_press::<ResolveAppeal>(
+			open,
+			&["Accept", "Reject"],
+			"Saving…",
+			"We couldn't save that. Try again.",
+		);
+	}
 }

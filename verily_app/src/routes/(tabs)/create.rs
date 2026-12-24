@@ -2,6 +2,7 @@
 //! and partner Verily Apps.
 
 use leptoskit::component;
+use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
@@ -9,7 +10,6 @@ use leptoskit::prelude::Show;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
-use leptoskit::query::use_mutation;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
@@ -28,6 +28,7 @@ use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::routes::NewAction;
 use crate::routes::Route;
+use crate::state::mutation;
 use crate::theme;
 use crate::theme::Role;
 
@@ -179,21 +180,47 @@ fn draft_card(
 	let manage = navigation.clone();
 	let pause_id = row.id.clone();
 	let is_paused = row.paused;
-	let pause = use_mutation(pause.with_on_success_async(move |args| async move {
-		// Its page says whether it's paused, too.
-		let page = GetAction {
-			action_id: args.variables.action_id,
-		};
-		drop(
+	let pause = mutation(
+		&format!("hub.{}.pause", row.id),
+		pause.with_on_success_async(move |args| async move {
+			// Its page says whether it's paused, too.
+			let page = GetAction {
+				action_id: args.variables.action_id,
+			};
+			drop(
+				args.client
+					.invalidate_query(&query_scope::<GetAction>(), &page.into()),
+			);
 			args.client
-				.invalidate_query(&query_scope::<GetAction>(), &page.into()),
-		);
-		args.client
-			.invalidate_scope(&query_scope::<ListMyActions>())
-			.await;
-		// The editor shows the same status.
-		drop(args.client.invalidate_scope(&query_scope::<GetDraft>()));
-	}));
+				.invalidate_scope(&query_scope::<ListMyActions>())
+				.await;
+			// The editor shows the same status.
+			drop(args.client.invalidate_scope(&query_scope::<GetDraft>()));
+		}),
+	);
+	let label = match pause.variables().filter(|_| pause.is_pending()) {
+		Some(sent) if sent.paused => l10n.hub_pausing(),
+		Some(_) => l10n.hub_publishing(),
+		None if is_paused => l10n.hub_publish(),
+		None => l10n.hub_pause(),
+	};
+	// Only while the button still offers what was refused: the action can
+	// change in the editor, too.
+	let refused = pause
+		.error()
+		.filter(|_| {
+			pause
+				.variables()
+				.is_some_and(|sent| sent.paused != is_paused)
+		})
+		.map(|error| {
+			chrome::Body(match error.message() {
+				"safetyHold" => l10n.editor_safety_hold(),
+				"actionNotPublished" => l10n.editor_not_published(),
+				_ => l10n.error_generic(),
+			})
+			.role(AriaRole::Alert)
+		});
 	let status = if row.paused {
 		l10n.hub_status_paused()
 	} else if row.live {
@@ -251,19 +278,16 @@ fn draft_card(
 							.build()
 					}))
 					.children((row.live || row.paused).then(|| {
-						let label = if is_paused {
-							l10n.hub_publish()
-						} else {
-							l10n.hub_pause()
-						};
 						chrome::Quiet::builder()
 							.label(label)
 							.disabled(pause.is_pending())
 							.on_press(move || {
-								pause.mutate(PauseAction {
-									action_id: pause_id.clone(),
-									paused: !is_paused,
-								});
+								if !pause.is_pending() {
+									pause.mutate(PauseAction {
+										action_id: pause_id.clone(),
+										paused: !is_paused,
+									});
+								}
 							})
 							.seed(seed + 3)
 							.build()
@@ -279,14 +303,15 @@ fn draft_card(
 							.seed(seed + 5)
 							.build(),
 					),
-			),
+			)
+			.with(refused),
 	)
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use leptoskit::native::Role as AriaRole;
+	use leptoskit::query::QueryClient;
 	use leptoskit::query::use_query_client;
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};
@@ -294,6 +319,7 @@ mod tests {
 	use crate::model::ActionDetail;
 	use crate::model::ActionUptake;
 	use crate::model::PayoutsTaken;
+	use crate::partner_test::{Visit, assert_one_request_per_press};
 
 	fn row(id: &str, uptake: Option<ActionUptake>) -> DraftRow {
 		DraftRow {
@@ -497,5 +523,47 @@ mod tests {
 				})
 			);
 		}
+	}
+
+	fn answers(client: &QueryClient, paused: bool) {
+		let rows = ["bridge", "gate"].map(|id| DraftRow {
+			live: !paused,
+			paused,
+			..row(id, Some(uptake(0, 0)))
+		});
+		client.set_query_data(
+			&query_scope::<ListMyActions>(),
+			ListMyActions {}.into(),
+			rows.into(),
+		);
+	}
+
+	const FAILED: &str = "Something went wrong. Try again in a moment.";
+
+	#[test]
+	fn one_press_pauses_or_publishes_once_and_says_so_until_the_answer() {
+		assert_one_request_per_press::<PauseAction>(
+			|| Visit::open(Route::Create, |client| answers(client, false)),
+			&["Pause"],
+			"Pausing…",
+			FAILED,
+		);
+		assert_one_request_per_press::<PauseAction>(
+			|| Visit::open(Route::Create, |client| answers(client, true)),
+			&["Publish"],
+			"Publishing…",
+			FAILED,
+		);
+	}
+
+	#[test]
+	fn a_refusal_goes_once_the_action_changed_some_other_way() {
+		let mut page = Visit::open(Route::Create, |client| answers(client, true));
+		page.press("Publish", 0);
+		page.answer();
+		assert_eq!(page.shows(FAILED), 1);
+		answers(&page.client, false);
+		page.ui.pump();
+		assert_eq!((page.on("Pause").len(), page.shows(FAILED)), (2, 0));
 	}
 }
