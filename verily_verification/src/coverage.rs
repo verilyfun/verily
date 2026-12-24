@@ -697,7 +697,7 @@ fn location_covers_risk_accuracy_and_travel() {
 				accuracy_meters: 1.0,
 				captured_at: now() - chrono::Duration::minutes(10),
 			},
-			None
+			&[]
 		),
 		location::LocationRisk::Stale
 	);
@@ -708,7 +708,7 @@ fn location_covers_risk_accuracy_and_travel() {
 				accuracy_meters: 1.0,
 				captured_at: now() + chrono::Duration::minutes(5),
 			},
-			None
+			&[]
 		),
 		location::LocationRisk::FromFuture
 	);
@@ -716,23 +716,23 @@ fn location_covers_risk_accuracy_and_travel() {
 		policy.evaluate(
 			now(),
 			current,
-			Some(PreviousObservation {
+			&[PreviousObservation {
 				distance_meters: 60_000.0,
 				accuracy_meters: 1.0,
 				captured_at: now() + chrono::Duration::seconds(1),
-			})
+			}]
 		),
-		location::LocationRisk::None
+		location::LocationRisk::ImplausibleTravel
 	);
 	assert_eq!(
 		policy.evaluate(
 			now(),
 			current,
-			Some(PreviousObservation {
+			&[PreviousObservation {
 				distance_meters: 60_000.0,
 				accuracy_meters: 1.0,
 				captured_at: now() - chrono::Duration::seconds(1),
-			})
+			}]
 		),
 		location::LocationRisk::ImplausibleTravel
 	);
@@ -740,11 +740,11 @@ fn location_covers_risk_accuracy_and_travel() {
 		policy.evaluate(
 			now(),
 			current,
-			Some(PreviousObservation {
+			&[PreviousObservation {
 				distance_meters: 60_000.0,
 				accuracy_meters: 1.0,
 				captured_at: current.captured_at,
-			})
+			}]
 		),
 		location::LocationRisk::ImplausibleTravel
 	);
@@ -752,11 +752,11 @@ fn location_covers_risk_accuracy_and_travel() {
 		policy.evaluate(
 			now(),
 			current,
-			Some(PreviousObservation {
+			&[PreviousObservation {
 				distance_meters: 100.0,
 				accuracy_meters: 1.0,
 				captured_at: now() - chrono::Duration::seconds(10),
-			})
+			}]
 		),
 		location::LocationRisk::None
 	);
@@ -764,15 +764,15 @@ fn location_covers_risk_accuracy_and_travel() {
 		policy.evaluate(
 			now(),
 			current,
-			Some(PreviousObservation {
+			&[PreviousObservation {
 				distance_meters: 60_000.0,
 				accuracy_meters: 1.0,
 				captured_at: now() - chrono::Duration::hours(1),
-			})
+			}]
 		),
 		location::LocationRisk::None
 	);
-	assert!(location::decide(policy, now(), current, 50.0, 1.0, 0.0, None).is_err());
+	assert!(location::decide(policy, now(), current, 50.0, 1.0, 0.0, &[]).is_err());
 	assert_eq!(
 		location::decide(
 			policy,
@@ -784,7 +784,7 @@ fn location_covers_risk_accuracy_and_travel() {
 			50.0,
 			1.0,
 			100.0,
-			None
+			&[]
 		)
 		.unwrap()
 		.reason_code,
@@ -801,14 +801,14 @@ fn location_covers_risk_accuracy_and_travel() {
 			50.0,
 			1.0,
 			100.0,
-			None
+			&[]
 		)
 		.unwrap()
 		.reason_code,
 		"location_capture_time_invalid"
 	);
 	assert_eq!(
-		location::decide(policy, now(), current, 5.0, 1.0, 100.0, None)
+		location::decide(policy, now(), current, 5.0, 1.0, 100.0, &[])
 			.unwrap()
 			.reason_code,
 		"location_accuracy_too_low"
@@ -821,16 +821,33 @@ fn location_covers_risk_accuracy_and_travel() {
 			50.0,
 			1.0,
 			100.0,
-			Some(PreviousObservation {
+			&[PreviousObservation {
 				distance_meters: 60_000.0,
 				accuracy_meters: 1.0,
 				captured_at: now() - chrono::Duration::seconds(1),
-			})
+			}]
 		)
 		.unwrap()
 		.reason_code,
 		"location_travel_needs_review"
 	);
+	// A nearer, newer position doesn't hide a farther one.
+	let near = PreviousObservation {
+		distance_meters: 500.0,
+		accuracy_meters: 8.0,
+		captured_at: now() - chrono::Duration::seconds(30),
+	};
+	let far = PreviousObservation {
+		distance_meters: 5_500_000.0,
+		accuracy_meters: 8.0,
+		captured_at: now() - chrono::Duration::minutes(5),
+	};
+	for others in [[near, far], [far, near]] {
+		assert_eq!(
+			policy.evaluate(now(), current, &others),
+			location::LocationRisk::ImplausibleTravel
+		);
+	}
 }
 
 #[test]
@@ -1067,7 +1084,7 @@ fn model_input_movement_reasons_and_ops_cover_the_rest() {
 				50.0,
 				1.0,
 				100.0,
-				None
+				&[]
 			)
 			.is_ok()
 	);
@@ -1082,7 +1099,7 @@ fn model_input_movement_reasons_and_ops_cover_the_rest() {
 				50.0,
 				1.0,
 				100.0,
-				None
+				&[]
 			)
 			.is_err()
 	);

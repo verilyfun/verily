@@ -356,3 +356,42 @@ async fn a_large_reward_that_cannot_be_won_holds_nobody_up() {
 	);
 	assert_eq!(attempt.reward_outcome.as_deref(), Some("pool_empty"));
 }
+
+#[tokio::test]
+async fn a_large_reward_that_ended_waits_only_for_proof_sent_in_time() {
+	let db = leptoskit_db::testing::sqlite()
+		.await
+		.system("ended reward test");
+	let (mut backend, action, auth) = fixture(&db, 5).await;
+	let mut rewards = crate::rewards::mount_development().unwrap();
+	rewards.review_threshold_atoms = 0;
+	backend.rewards = Arc::new(rewards);
+	let mut in_time = accepted(&db, &auth, &action, "in-time@example.com").await;
+	let mut pool = RewardPoolRow::query()
+		.filter(|row| row.action_id.eq(action.id))
+		.one(&db)
+		.await
+		.unwrap();
+	"ended".clone_into(&mut pool.status);
+	pool.expires_at = Utc::now();
+	pool.refund_after = pool.expires_at + chrono::Duration::days(3);
+	pool.save(&db).await.unwrap();
+	tokio::time::sleep(Duration::from_millis(5)).await;
+	let mut late = accepted(&db, &auth, &action, "late@example.com").await;
+
+	// It can still win, so a person looks before it is paid.
+	assert_eq!(
+		settle(&db, &backend, &mut in_time).await.unwrap(),
+		AttemptStatus::PendingReview
+	);
+	assert_eq!(
+		newest(&db, &in_time).await.reason_code,
+		"high_value_payout_review"
+	);
+	assert_eq!(
+		settle(&db, &backend, &mut late).await.unwrap(),
+		AttemptStatus::Verified
+	);
+	assert_eq!(late.reward_outcome.as_deref(), Some("pool_closed"));
+	assert_eq!(RewardPayoutRow::query().count(&db).await.unwrap(), 0);
+}

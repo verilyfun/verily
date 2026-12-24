@@ -241,7 +241,7 @@ impl<A: AndroidAttestation> Verification<A> {
 		max_accuracy_meters: f64,
 		distance_meters: f64,
 		radius_meters: f64,
-		previous: Option<PreviousObservation>,
+		others: &[PreviousObservation],
 	) -> Result<LocationDecision, OpError> {
 		crate::location::decide(
 			LocationPolicy::default(),
@@ -250,7 +250,7 @@ impl<A: AndroidAttestation> Verification<A> {
 			max_accuracy_meters,
 			distance_meters,
 			radius_meters,
-			previous,
+			others,
 		)
 		.map_err(|_| OpError::Refused)
 	}
