@@ -11,7 +11,7 @@ use leptoskit::rpc::client::query_scope;
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
 use crate::model::{DraftFunding, DraftInput, DraftStatus};
-use crate::ops::{GetDraft, ListMyActions};
+use crate::ops::{GetAction, GetDraft, ListMyActions};
 use crate::state::remember;
 use crate::theme;
 
@@ -70,10 +70,12 @@ pub(super) fn new_action_key() -> String {
 	format!("editor.new.{}", form.get())
 }
 
-/// Reads the action and the creator's list again, here and on the hub.
+/// Reads the action and the creator's list again, here, on the hub, and on its
+/// own page.
 pub(super) fn refresh(client: &QueryClient) {
 	drop(client.invalidate_scope(&query_scope::<GetDraft>()));
 	drop(client.invalidate_scope(&query_scope::<ListMyActions>()));
+	drop(client.invalidate_scope(&query_scope::<GetAction>()));
 }
 
 /// Why the server wouldn't save, publish, or pause the action, when that comes
@@ -174,7 +176,7 @@ mod tests {
 	const PUBLISH: &str = "Publish";
 	const PAUSE: &str = "Pause";
 	const SAVE: &str = "Save draft";
-	const VIEW: &str = "View as a participant";
+	const VIEW: &str = "View action";
 	const READ_ONLY: &str = "This action has been published, so its details can't change.";
 	const CONFIRM: &str = "Publish “Photograph the river”?";
 	// Calls can't leave a unit test, so a request that was made ends here.

@@ -19,6 +19,8 @@ use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::AppealItem;
 use crate::model::AppealStatus;
+use crate::ops::GetAction;
+use crate::ops::ListMyActions;
 use crate::ops::ListMyAppeals;
 use crate::ops::ListReviewAppeals;
 use crate::ops::ResolveAppeal;
@@ -122,6 +124,13 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 					.await;
 				args.client
 					.invalidate_scope(&query_scope::<ListMyAppeals>())
+					.await;
+				// An accepted appeal changes how the creator's action is going.
+				args.client
+					.invalidate_scope(&query_scope::<ListMyActions>())
+					.await;
+				args.client
+					.invalidate_scope(&query_scope::<GetAction>())
 					.await;
 			})
 			.with_on_error(move |_| {

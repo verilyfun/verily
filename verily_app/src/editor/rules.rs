@@ -2,6 +2,9 @@
 //! in the form, but only selected proofs are sent to the server.
 mod labels;
 
+pub(crate) use labels::movement_name;
+pub(crate) use labels::quick_name;
+
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::RwSignal;
@@ -323,21 +326,22 @@ impl Edit {
 		use CameraMovement::*;
 		let l = use_l10n();
 		let choices = [
-			(Squats, l.editor_movement_squats()),
-			(PressUps, l.editor_movement_press_ups()),
-			(SitUps, l.editor_movement_sit_ups()),
-			(Lunges, l.editor_movement_lunges()),
-			(StarJumps, l.editor_movement_star_jumps()),
-			(Burpees, l.editor_movement_burpees()),
-			(HighKnees, l.editor_movement_high_knees()),
-			(LateralRaises, l.editor_movement_lateral_raises()),
-			(BicepsCurls, l.editor_movement_biceps_curls()),
-			(SideBends, l.editor_movement_side_bends()),
-			(FootballKickUps, l.editor_movement_football_kick_ups()),
-			(TableTennisBounces, l.editor_movement_table_tennis_bounces()),
+			Squats,
+			PressUps,
+			SitUps,
+			Lunges,
+			StarJumps,
+			Burpees,
+			HighKnees,
+			LateralRaises,
+			BicepsCurls,
+			SideBends,
+			FootballKickUps,
+			TableTennisBounces,
 		]
 		.into_iter()
-		.map(|(movement, label)| {
+		.map(|movement| {
+			let label = labels::movement_name(movement);
 			self.choice(label, movement == current, move |f| {
 				if let ProofCheck::Repetitions {
 					movement: exercise, ..
