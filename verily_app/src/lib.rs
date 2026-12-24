@@ -12,6 +12,7 @@ mod agents;
 mod appeal_proof;
 mod attempt;
 mod availability;
+mod camera;
 mod chrome;
 mod editor;
 mod external;

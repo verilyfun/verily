@@ -50,6 +50,13 @@ pub const fn next_capture_step(plugin_ready: bool) -> CaptureStep {
 	}
 }
 
+/// One of the phone's two cameras.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Camera {
+	Back,
+	Front,
+}
+
 /// What a person can keep the app from using.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
@@ -159,29 +166,33 @@ fn ensure_capture_policy(
 /// Prepares the per-window attested hardware key and captures one live photo.
 ///
 /// Never falls back to a photo library or file picker.
-pub async fn capture_photo(window: &CaptureWindow) -> Result<CapturedMediaInfo, HostFault> {
+pub async fn capture_photo(
+	window: &CaptureWindow,
+	camera: Camera,
+) -> Result<CapturedMediaInfo, HostFault> {
 	let challenge = ensure_capture_policy(window, &[ProofKind::Photo])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::capture_photo(window, &challenge).await
+		native_capture::capture_photo(window, &challenge, camera).await
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
-		let _ = challenge;
+		let _ = (challenge, camera);
 		Err(HostFault::PluginMissing)
 	}
 }
 
 /// Starts continuous video or audio recording. [`prepare_capture`] has to come
 /// first. Call [`stop_recording`] when the participant finishes.
-pub async fn start_recording(window: &CaptureWindow) -> Result<(), HostFault> {
+pub async fn start_recording(window: &CaptureWindow, camera: Camera) -> Result<(), HostFault> {
 	ensure_capture_policy(window, &[ProofKind::Video, ProofKind::Audio])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::start_recording(window).await
+		native_capture::start_recording(window, camera).await
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
+		let _ = camera;
 		Err(HostFault::PluginMissing)
 	}
 }
@@ -794,6 +805,7 @@ mod native_capture {
 	use base64::Engine;
 	use base64::engine::general_purpose::STANDARD;
 
+	use super::Camera;
 	use super::CapturedMediaInfo;
 	use super::DeviceAttestationPayload;
 	use super::HostFault;
@@ -837,21 +849,34 @@ mod native_capture {
 		Ok(())
 	}
 
+	impl From<Camera> for verily_capture::CameraFacing {
+		fn from(camera: Camera) -> Self {
+			match camera {
+				Camera::Back => Self::Back,
+				Camera::Front => Self::Front,
+			}
+		}
+	}
+
 	pub(super) async fn capture_photo(
 		window: &CaptureWindow,
 		challenge: &[u8; 32],
+		camera: Camera,
 	) -> Result<CapturedMediaInfo, HostFault> {
 		prepare_capture(window, challenge).await?;
 		let capture =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
 		let media = capture
-			.capture_photo(verily_capture::CameraFacing::Back)
+			.capture_photo(camera.into())
 			.await
 			.map_err(|_| HostFault::Rejected)?;
 		Ok(media_info(media))
 	}
 
-	pub(super) async fn start_recording(window: &CaptureWindow) -> Result<(), HostFault> {
+	pub(super) async fn start_recording(
+		window: &CaptureWindow,
+		camera: Camera,
+	) -> Result<(), HostFault> {
 		let capture =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
 		// The screen stops the recording. The phone does it when the screen can't.
@@ -859,12 +884,7 @@ mod native_capture {
 		match window.kind {
 			ProofKind::Video => capture
 				.start_video(verily_capture::StartVideoRequest {
-					facing: if super::coaching::Target::from_window(window).is_some() {
-						// So that people see their count and themselves.
-						verily_capture::CameraFacing::Front
-					} else {
-						verily_capture::CameraFacing::Back
-					},
+					facing: camera.into(),
 					max_duration_seconds,
 					camera_session_id: super::coaching::camera_session_id(window),
 					record_audio: super::VIDEO_RECORD_AUDIO,

@@ -427,6 +427,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		Stage::Countdown(COUNTDOWN_SECONDS)
 	});
 	let opened_ms = remember(&format!("{key}.opened"), || 0_u64);
+	let camera = remember(&format!("{key}.camera"), || None::<host::Camera>);
 	let clock = Clock {
 		seconds: remember(&format!("{key}.seconds"), || 0),
 		length: remember(&format!("{key}.length"), || Length::TooShort),
@@ -679,6 +680,10 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
+	let camera_for = move |target| {
+		let chosen = camera.try_get().flatten();
+		chosen.unwrap_or(crate::camera::usual(target))
+	};
 	let retry_navigation = navigation.clone();
 	let capture_navigation = navigation.clone();
 	let begin = mutation(
@@ -773,7 +778,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 								}
 								phase.set(Phase::Working);
 							}
-							match host::start_recording(&window).await {
+							match host::start_recording(&window, camera_for(target)).await {
 								Ok(()) => {
 									counter.set(Counter::Loading);
 									phase.set(Phase::Recording);
@@ -804,13 +809,15 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 								Err(fault) => phase.set(fault.into()),
 							}
 						}
-						ProofKind::Photo => match host::capture_photo(&window).await {
-							Ok(media) => {
-								captured.set(Some(media));
-								phase.set(Phase::Review);
+						ProofKind::Photo => {
+							match host::capture_photo(&window, camera_for(None)).await {
+								Ok(media) => {
+									captured.set(Some(media));
+									phase.set(Phase::Review);
+								}
+								Err(fault) => phase.set(fault.into()),
 							}
-							Err(fault) => phase.set(fault.into()),
-						},
+						}
 						ProofKind::Note | ProofKind::App => phase.set(Phase::Failed),
 					}
 				}
@@ -930,10 +937,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
 				})
 				.with(
-					phase
-						.get()
-						.can_start()
-						.then(|| step::Step(route.attempt.clone(), route.requirement.clone())),
+					phase.get().can_start().then(|| {
+						step::Step(route.attempt.clone(), route.requirement.clone(), camera)
+					}),
 				)
 				.with(coaching)
 				// The step above says it before a try, and after one that failed.
@@ -2506,6 +2512,7 @@ mod tests {
 	/// App, or put the phone down in between.
 	#[test]
 	fn the_step_is_said_before_capturing_and_goes_once_it_starts() {
+		crate::test_runtime::install();
 		let step = |phase: Phase, movement: Option<&str>| {
 			let client = QueryClient::new();
 			client.set_query_data(
@@ -2556,6 +2563,64 @@ mod tests {
 			ui.find(&Finder::aria_role(AriaRole::Button, "Start"))
 				.is_ok()
 		);
+	}
+
+	#[test]
+	fn the_person_picks_the_camera_before_a_photo_or_video() {
+		use host::Camera;
+		crate::test_runtime::install();
+		for (kind, movement, usual) in [
+			(ProofKind::Photo, None, Some("Back camera")),
+			(ProofKind::Video, None, Some("Back camera")),
+			(ProofKind::Video, Some("squats"), Some("Front camera")),
+			(ProofKind::Audio, None, None),
+			(ProofKind::Movement, None, None),
+		] {
+			let client = QueryClient::new();
+			client.set_query_data(
+				&query_scope::<GetProofStep>(),
+				GetProofStep {
+					attempt_id: "attempt".into(),
+					requirement_id: "step".into(),
+				}
+				.into(),
+				ProofNeed {
+					id: "step".into(),
+					kind,
+					title: "Down by the river".into(),
+					live: true,
+					instructions: None,
+					sent: false,
+					movement_kind: movement.map(ToOwned::to_owned),
+					target_repetitions: movement.map(|_| 10),
+					motion: None,
+				},
+			);
+			let store = crate::state::Store::default();
+			let (mut ui, _) = render_capture(&store, &client, Phase::Ready, "step", None, None);
+			let chosen = |ui: &WidgetTester| {
+				let lines = ui.semantics();
+				["Back camera", "Front camera"]
+					.into_iter()
+					.filter(|label| {
+						lines
+							.lines()
+							.any(|line| line.contains(label) && line.contains("[pressed=true]"))
+					})
+					.collect::<Vec<_>>()
+			};
+			assert_eq!(chosen(&ui), Vec::from_iter(usual), "{kind:?} {movement:?}");
+			let Some(usual) = usual else { continue };
+			let (other, camera) = if usual == "Back camera" {
+				("Front camera", Camera::Front)
+			} else {
+				("Back camera", Camera::Back)
+			};
+			ui.tap(&Finder::aria_role(AriaRole::Button, other)).unwrap();
+			assert_eq!(chosen(&ui), [other]);
+			let picked = store.signal("capture.attempt.step.camera", || None::<Camera>);
+			assert_eq!(picked.get_untracked(), Some(camera));
+		}
 	}
 
 	#[test]
@@ -3004,6 +3069,7 @@ mod tests {
 
 	#[test]
 	fn a_win_is_shown_with_the_result() {
+		crate::test_runtime::install();
 		let client = QueryClient::new();
 		client.set_query_data(
 			&query_scope::<ListMyPayouts>(),
