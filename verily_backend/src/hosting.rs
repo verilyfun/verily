@@ -3,8 +3,8 @@
 //! The cloud sets a few variables of its own on every process, under names an
 //! app can't set itself. This module turns them into the host's settings, so
 //! a cloud deployment needs none of them configured by hand. Elsewhere it
-//! changes nothing: the names are read only when `LEPTOSKIT_DEPLOYMENT` says
-//! that the cloud started the process.
+//! changes nothing: the names are read only when `LEPTOSKIT_DEPLOYMENT` has a
+//! value, which says that the cloud started the process.
 
 use leptoskit_config::LeptoskitConfig;
 use leptoskit_db::PoolOptions;
@@ -60,7 +60,7 @@ impl Hosting {
 		var: impl Fn(&'static str) -> Result<Option<String>, HostingError>,
 	) -> Result<Self, HostingError> {
 		let origin = var(AUTH_ORIGIN)?;
-		if var(DEPLOYMENT)?.is_none() {
+		if var(DEPLOYMENT)?.is_none_or(|deployment| deployment.is_empty()) {
 			return Ok(Self {
 				origin,
 				..Self::default()
@@ -182,6 +182,16 @@ mod tests {
 			hosting.pool_options().max_connections,
 			PoolOptions::default().max_connections
 		);
+
+		let mut config = config("[auth]\n");
+		hosting.trust_edge(&mut config);
+		assert_eq!(config.auth.unwrap().client_ip_header, None);
+	}
+
+	#[test]
+	fn an_empty_deployment_is_not_the_cloud() {
+		let hosting = hosting(&[(DEPLOYMENT, ""), (DB_MAX_CONNECTIONS, "1")]).unwrap();
+		assert_eq!(hosting, Hosting::default());
 
 		let mut config = config("[auth]\n");
 		hosting.trust_edge(&mut config);

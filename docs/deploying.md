@@ -36,13 +36,25 @@ lk cloud project create verily
 lk cloud env create staging
 ```
 
-The database needs PostGIS 3. Verily's migrations create the extension if it
-is missing, but an environment's own database role isn't allowed to. So the
-cluster's operator adds it once to each environment's database, after the
-environment's first deployment has made that database and stopped at the
-migration. The next deployment then goes through. The cluster has to run a
-Postgres image with PostGIS for this, which `[postgres].image` in its platform
-configuration sets.
+The database needs PostGIS 3, which an environment's own database role isn't
+allowed to create. The cluster has to run a Postgres image with PostGIS, which
+`[postgres].image` in its platform configuration sets.
+
+From the LeptosKit release after 0.5.1, `lk cloud deploy` tells the cloud which
+extensions the migrations create, and the cloud creates them before the app
+starts. With 0.5.1, the cluster's operator does that once in each environment's
+database, after its first deployment has made the database and stopped at the
+migration. The next deployment then goes through:
+
+```sql
+CREATE SCHEMA extensions;
+GRANT USAGE ON SCHEMA extensions TO PUBLIC;
+CREATE EXTENSION postgis SCHEMA extensions;
+```
+
+Don't use the schema `public`. The app's role can write there, and the script
+of a later extension would run as the administrator beside whatever it had put
+there.
 
 ### The deploy token
 
@@ -137,9 +149,8 @@ A rollback reuses the earlier image and leaves the database as it is. The next
 merge to `main` deploys on top of it, so revert the commit as well.
 
 The cloud schedules no backup of a shared database. Take one before a risky
-migration. `lk cloud db restore` can't bring back a database with PostGIS yet,
-because it restores as a role that may not create the extension, so for now
-only the cluster's operator can restore Verily's.
+migration. `lk cloud db restore` brings PostGIS back as well, once the cloud
+runs the version that creates extensions itself.
 
 ## Limits to know
 
