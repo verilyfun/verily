@@ -135,8 +135,10 @@ its Google redirect URL, and build the phone apps with it as
 A rollback reuses the earlier image and leaves the database as it is. The next
 merge to `main` deploys on top of it, so revert the commit as well.
 
-The cloud schedules no backup of a shared database that you can restore
-yourself. Take one before a risky migration.
+The cloud schedules no backup of a shared database. Take one before a risky
+migration. `lk cloud db restore` can't bring back a database with PostGIS yet,
+because it restores as a role that may not create the extension, so for now
+only the cluster's operator can restore Verily's.
 
 ## Limits to know
 
