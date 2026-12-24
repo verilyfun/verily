@@ -258,7 +258,8 @@ pub(crate) fn StreetMap(
 	/// What the zoom buttons keep in its place, when it is on the map.
 	#[prop(optional)]
 	held: Option<(f32, f32)>,
-	/// What stands on the map, placed with [`Camera::project`].
+	/// What stands on the map, placed with [`Camera::project`]. A drag that
+	/// starts on one moves the map too.
 	#[prop(default = Vec::new())]
 	marks: Vec<Element>,
 ) -> Element {
@@ -293,12 +294,12 @@ pub(crate) fn StreetMap(
 					graticule: Some(theme::Role::Place.wash()),
 					..MapStyle::tinted(verily_ink::LAND, theme::PEN)
 				})
+				.marks(marks)
 				.on_camera(move_to)
 				.theme(verily_ink::MAP)
 				.seed(125)
 				.build(),
 		)
-		.children(marks)
 		.child(
 			WiredMapZoomControls::builder()
 				.zoom(camera.zoom)
