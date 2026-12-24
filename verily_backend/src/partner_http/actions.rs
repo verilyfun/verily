@@ -55,6 +55,7 @@ use super::authenticate_app;
 use super::confirmation;
 use super::confirmation::Budget;
 use super::confirmation::problem;
+use super::wait_for_winner;
 use crate::schema::VerilyAppRow;
 use crate::serve::active_owner;
 use crate::serve::catalogue::display_name;
@@ -65,7 +66,7 @@ use crate::serve::is_action_safety_held;
 use crate::serve::name;
 
 /// How often a write that loses to another transaction is run from the start.
-const WRITE_ATTEMPTS: usize = 3;
+const WRITE_ATTEMPTS: u32 = 3;
 
 /// The longest title in the bytes the store counts, which a script of
 /// three-byte letters fills before it reaches 120 characters.
@@ -278,7 +279,8 @@ async fn answer(
 		Ok(command) => command,
 		Err(failure) => return failure.into_response(),
 	};
-	for _ in 0..WRITE_ATTEMPTS {
+	for attempt in 0..WRITE_ATTEMPTS {
+		wait_for_winner(attempt).await;
 		let written = async {
 			let tx = db.begin_serializable().await?;
 			let answer = write(&tx, &state.backend.0.rewards, headers, &command).await?;
