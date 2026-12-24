@@ -459,6 +459,7 @@ impl Tools {
 		let change = AgentChange::Edit {
 			action_id: args.action_id,
 			revision: args.revision,
+			current_title: None,
 			draft,
 			publish: args.publish,
 			app_name: None,

@@ -581,6 +581,10 @@ pub enum AgentChange {
 		action_id: String,
 		/// The revision the agent read. A newer one makes the request outdated.
 		revision: i64,
+		/// What the draft is called now, so that a new title can't hide which
+		/// draft this replaces. The server looks it up.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		current_title: Option<String>,
 		draft: DraftInput,
 		publish: bool,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -625,6 +629,25 @@ impl AgentChange {
 		}
 	}
 
+	/// The existing action this changes, if it isn't a new one.
+	#[must_use]
+	pub const fn action_id(&self) -> Option<&String> {
+		match self {
+			Self::Create { .. } => None,
+			Self::Edit { action_id, .. }
+			| Self::Publish { action_id, .. }
+			| Self::Pause { action_id, .. }
+			| Self::Resume { action_id, .. } => Some(action_id),
+		}
+	}
+
+	/// Names the draft an edit replaces, as it is called now.
+	pub fn set_current_title(&mut self, title: Option<String>) {
+		if let Self::Edit { current_title, .. } = self {
+			*current_title = title;
+		}
+	}
+
 	/// The action as it will read afterwards, when the change carries one.
 	#[must_use]
 	pub const fn draft(&self) -> Option<&DraftInput> {
@@ -661,11 +684,15 @@ impl AgentChange {
 	/// server refuses a change that fails this, and a phone won't sign it.
 	#[must_use]
 	pub fn is_complete(&self) -> bool {
-		self.draft().is_none_or(|draft| {
-			draft.is_complete()
-				&& (draft.app_id().is_none()
-					|| self.app_name().is_some_and(|name| !name.trim().is_empty()))
-		})
+		let named = |name: Option<&str>| name.is_some_and(|name| !name.trim().is_empty());
+		let says_what_it_replaces = match self {
+			Self::Edit { current_title, .. } => named(current_title.as_deref()),
+			_ => true,
+		};
+		says_what_it_replaces
+			&& self.draft().is_none_or(|draft| {
+				draft.is_complete() && (draft.app_id().is_none() || named(self.app_name()))
+			})
 	}
 
 	/// Whether confirming it can put the action in front of other people.

@@ -29,6 +29,7 @@ use phone::AndroidPhone;
 use phone::IPhone;
 use serde_json::Value;
 use serde_json::json;
+use verily_api::AgentChange;
 use verily_api::AgentConfirmation;
 use verily_api::AgentRequestOutcome;
 use verily_api::AgentRequestStatus;
@@ -891,6 +892,18 @@ async fn an_agent_edits_publishes_pauses_and_resumes_through_the_phone() {
 	});
 	let proposed = world.tool(&ada, "propose_draft_edit", edit.clone()).await;
 	assert_eq!(world.actions().await[0].title, "First words");
+	// A new title alone would hide which draft this replaces.
+	let confirmation = world.begin(&ada, &request_id(&proposed)).await;
+	let shown: Value = serde_json::from_str(&confirmation.change_json).unwrap();
+	assert_eq!(shown["draft"]["title"], "Better words");
+	assert_eq!(shown["current_title"], "First words");
+	let mut unnamed = AgentChange::from_json(&confirmation.change_json).unwrap();
+	assert!(unnamed.is_complete());
+	unnamed.set_current_title(None);
+	assert!(
+		!unnamed.is_complete(),
+		"a phone would not say what it replaces"
+	);
 	let second = world.tool(&ada, "propose_draft_edit", edit.clone()).await;
 	let done = world
 		.approve(&ada, &mut iphone, &request_id(&proposed))

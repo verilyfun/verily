@@ -55,7 +55,8 @@ Tell the agent what you want done, for example:
 4. Scan the code with **Scan your agent's code** under **Settings** in Verily,
    or with your phone's camera. If the camera opens your browser, select **Open
    the Verily app**. Verily shows the whole action: the place and its exact
-   pin, every proof, the reward and the total you would lock up.
+   pin, every proof, the reward and the total you would lock up. For an edit
+   it also names the draft being replaced.
 5. Confirm with your fingerprint, face or passcode, or decline.
 6. For a rewarded action, fund the reward from your own wallet. An agent can't
    do this step. For now it needs Verily on an Android phone, with a Solana
