@@ -607,6 +607,60 @@ async fn legacy_partner_id_is_never_the_subject_and_a_failed_rebind_rolls_back()
 }
 
 #[tokio::test]
+async fn someone_may_ask_one_app_for_twenty_link_codes_an_hour() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("reader@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let ask = DescribeAppLink {
+		app: app.app.id.clone(),
+		redirect_uri: URI.into(),
+		state: None,
+	};
+	let view = world.call(&person.identity, ask.clone()).await.unwrap();
+	assert!(!view.already_linked);
+	let answer = |approve| DecideAppLink {
+		request: view.clone(),
+		approve,
+	};
+	let codes = async || {
+		VerilyAppLinkCodeRow::query()
+			.filter(|row| row.account_id.eq(person.account()))
+			.count(&world.db)
+			.await
+			.unwrap()
+	};
+	let used = grant(&world, &person, &app).await;
+	read(exchange(&world, &app, &used).await, StatusCode::OK).await;
+	for _ in 1..20 {
+		world.call(&person.identity, answer(true)).await.unwrap();
+	}
+	assert_conflict(
+		world.call(&person.identity, answer(true)).await,
+		"tooManyLinks",
+	);
+	assert_eq!(codes().await, 20);
+	// Turning the App down needs no code, and nobody else is held up.
+	world.call(&person.identity, answer(false)).await.unwrap();
+	grant(&world, &owner, &app).await;
+
+	// An hour on, the old codes are gone and the link is still known.
+	VerilyAppLinkCodeRow::update()
+		.filter(|row| row.account_id.eq(person.account()))
+		.set(
+			|row| row.expires_at,
+			Utc::now() - chrono::Duration::minutes(56),
+		)
+		.run(&world.db)
+		.await
+		.unwrap();
+	let view = world.call(&person.identity, ask).await.unwrap();
+	assert!(view.already_linked);
+	grant(&world, &person, &app).await;
+	assert_eq!(codes().await, 1);
+}
+
+#[tokio::test]
 async fn exchange_rechecks_expiry_registration_app_and_both_accounts() {
 	for reason in ["expired", "removed", "inactive", "closed", "disabled"] {
 		let world = world().await;

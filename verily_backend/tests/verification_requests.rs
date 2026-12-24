@@ -1050,6 +1050,7 @@ async fn an_optional_check_in_is_reported_and_never_decides_the_proof() {
 			})
 			.await;
 		let capture = scene.accept(&scene.ada, &id).await;
+		assert!(!capture.outside_place);
 		if let Some(latitude) = latitude {
 			let step = capture.place.as_deref().unwrap();
 			scene
@@ -1057,6 +1058,7 @@ async fn an_optional_check_in_is_reported_and_never_decides_the_proof() {
 				.await;
 			let left = scene.get(&scene.ada, &id).await.capture.unwrap();
 			assert_eq!(left.place, None, "the check-in is done");
+			assert_eq!(left.outside_place, inside == "outside");
 			assert_eq!(left.proof, capture.proof);
 		}
 		scene.film(&scene.ada, &capture, "image/jpeg").await;

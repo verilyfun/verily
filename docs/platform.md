@@ -146,7 +146,8 @@ different for every App so two Apps cannot correlate people.
   ```
 
   The answer is `{"subject":"vls_…"}`. Codes expire after 5 minutes, work
-  once, and are bound to the App, the account, the redirect URI, and the state.
+  once, and are bound to the App, the account, and the redirect URI. One
+  participant can get at most 20 codes per hour from the same App.
   Any failed check returns the same 400 `invalid_grant` and does not use the
   code up. `state` is optional, 1 to 256 printable characters without a
   backslash, which phones refuse in an address.

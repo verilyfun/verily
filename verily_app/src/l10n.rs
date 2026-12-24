@@ -707,6 +707,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `You've tried to link with {app} many times. Try again later.`
 	fn app_link_rate_limited_body(&self, app: &str) -> String;
+	/// The person asked the same App for a link many times in an hour.
+	///
+	/// `Too many tries for now`
+	fn app_link_rate_limited_title(&self) -> &'static str;
 	/// The browser is opening the registered address.
 	///
 	/// `Returning to the app…`
@@ -719,6 +723,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `If you agree, {app} gets an ID just for this app. Linking keeps your Verily account ID private.`
 	fn app_link_shares_subject(&self, app: &str) -> String;
+	/// Under 'Slopper isn't available': the App was switched off after the page opened.
+	///
+	/// `It can't link accounts at the moment. Nothing was shared.`
+	fn app_link_unavailable_body(&self) -> &'static str;
 	/// The one-line promise of the product.
 	///
 	/// `Do it, prove it, get paid.`
@@ -6691,6 +6699,9 @@ impl Messages for En {
 	fn app_link_rate_limited_body(&self, app: &str) -> String {
 		format!("You've tried to link with {app} many times. Try again later.")
 	}
+	fn app_link_rate_limited_title(&self) -> &'static str {
+		"Too many tries for now"
+	}
 	fn app_link_returning(&self) -> &'static str {
 		"Returning to the app…"
 	}
@@ -6701,6 +6712,9 @@ impl Messages for En {
 		format!(
 			"If you agree, {app} gets an ID just for this app. Linking keeps your Verily account ID private."
 		)
+	}
+	fn app_link_unavailable_body(&self) -> &'static str {
+		"It can't link accounts at the moment. Nothing was shared."
 	}
 	fn app_tagline(&self) -> &'static str {
 		"Do it, prove it, get paid."
