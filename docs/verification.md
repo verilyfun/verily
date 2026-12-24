@@ -706,6 +706,9 @@ builds of the runtime.
   settling time, after which the most accurate position heard is used. The
   server still applies the action's own accuracy limit.
 - Nearby takes the first position within 300 m, up to a minute old.
+- A place check asks for precise location even when Nearby was already allowed
+  an approximate one, because Nearby never asks for more. Someone who keeps
+  approximate location is told how to change it in the device's settings.
 - iPhones and Macs answer through LeptosKit's location plugin. Android place
   checks and pins use `verily-capture`, which asks every location source for
   its highest accuracy in one session.
