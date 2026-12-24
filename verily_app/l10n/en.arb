@@ -25,6 +25,14 @@
   "@errorGeneric": {
     "description": "Fallback message for an unexpected failure. Never shows technical detail."
   },
+  "copied": "Copied",
+  "@copied": {
+    "description": "Shown for a moment beside a copy button once it copied."
+  },
+  "copyFailed": "That didn't copy. Select the text instead.",
+  "@copyFailed": {
+    "description": "Shown beside a copy button when the clipboard refused the text."
+  },
   "errorNotFound": "It may have been removed.",
   "@errorNotFound": {
     "description": "Shown when an action, App, or link no longer exists."
@@ -207,9 +215,13 @@
   "@editorNewSubtitle": {
     "description": "Breadcrumb under the new-action title."
   },
-  "editorEditSubtitle": "Saving a live action starts its next version",
+  "editorEditSubtitle": "Only you can see this until you publish. After that, its details can't change.",
   "@editorEditSubtitle": {
-    "description": "Breadcrumb under the edit-action title. Live actions keep their rules for attempts already started."
+    "description": "Breadcrumb under the edit-action title while the action is still a draft."
+  },
+  "editorReadOnly": "This action has been published, so its details can't change.",
+  "@editorReadOnly": {
+    "description": "Shown once above a live, paused, or finished action's read-only form, and when the server refuses to save one."
   },
   "editorLoading": "Opening your action…",
   "@editorLoading": {
@@ -951,6 +963,18 @@
   "@editorSaveBeforeFunding": {
     "description": "The wallet can only fund the saved reward terms."
   },
+  "editorSaveBeforePublishing": "Save your changes before you publish.",
+  "@editorSaveBeforePublishing": {
+    "description": "Shown when someone presses Publish with unsaved edits. Only the saved draft can go live."
+  },
+  "editorNotPublished": "This action isn't live, so there's nothing to pause or restart.",
+  "@editorNotPublished": {
+    "description": "Shown when pausing or resuming fails because the action is a draft or has finished."
+  },
+  "editorSafetyHold": "We're reviewing this action for safety, so it can't go live right now.",
+  "@editorSafetyHold": {
+    "description": "Shown when publishing or resuming is refused while a person reviews the action."
+  },
   "editorSave": "Save draft",
   "@editorSave": {
     "description": "Button that saves the action as a private draft."
@@ -976,9 +1000,9 @@
       }
     }
   },
-  "editorPublishConfirmBody": "It goes live for everyone right away. You can pause it later.",
+  "editorPublishConfirmBody": "Everyone will be able to see it, and its details can't change after that. You can pause it at any time.",
   "@editorPublishConfirmBody": {
-    "description": "Body of the publish confirmation dialog."
+    "description": "Body of the publish confirmation. Says nothing about when it opens, because the action can have a later opening date."
   },
   "editorPublishConfirm": "Publish now",
   "@editorPublishConfirm": {
@@ -987,10 +1011,6 @@
   "editorSaved": "Draft saved.",
   "@editorSaved": {
     "description": "Shown after saving a draft."
-  },
-  "editorPublished": "It's live.",
-  "@editorPublished": {
-    "description": "Shown after publishing."
   },
   "editorFundFirst": "Fund the reward to publish this action.",
   "@editorFundFirst": {
@@ -1456,13 +1476,53 @@
   "@appsKeyCopy": {
     "description": "Button that copies the new App key."
   },
-  "appsKeyCopied": "Copied",
-  "@appsKeyCopied": {
-    "description": "Shown after the new App key was copied."
-  },
   "appsKeySaved": "I've saved it",
   "@appsKeySaved": {
     "description": "Button that closes the new key dialog."
+  },
+  "appsKeysSaved": "I've saved both",
+  "@appsKeysSaved": {
+    "description": "Button that closes a new App's key and signing secret, which are shown once."
+  },
+  "appsNextTitle": "{appName} is registered",
+  "@appsNextTitle": {
+    "description": "Title of the card shown once a new App's key and secret are saved.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "appsNextBody": "Now post an action and tick “{proof}” as its proof.",
+  "@appsNextBody": {
+    "description": "Next step for a new App's owner. The proof is the name of the App choice in the action editor.",
+    "placeholders": {
+      "proof": {
+        "type": "String"
+      }
+    }
+  },
+  "appsNextReturn": "To take part, people link their account to {appName}. That needs a return address.",
+  "@appsNextReturn": {
+    "description": "Second step for a new App's owner: account linking sends people back to a registered address.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "appsNextReturnOpen": "Add a return address",
+  "@appsNextReturnOpen": {
+    "description": "Button that opens the new App's settings, where return addresses are added."
+  },
+  "appsManage": "Manage {appName}",
+  "@appsManage": {
+    "description": "Button on one App's card. Opens that App's settings.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
   },
   "appsBackToApps": "Back to your Apps",
   "@appsBackToApps": {
@@ -2281,6 +2341,102 @@
   "@actionStart": {
     "description": "Starts an attempt."
   },
+  "actionStarting": "Starting…",
+  "@actionStarting": {
+    "description": "Shown beside Start, and read out, while the server starts the attempt."
+  },
+  "actionStartUnavailable": "This action can't be started right now.",
+  "@actionStartUnavailable": {
+    "description": "Shown beside Start when the server refused to start the action."
+  },
+  "actionOpenNow": "It's open now, so you can start.",
+  "@actionOpenNow": {
+    "description": "Shown beside Start, and read out, when the action opens while its page is on screen."
+  },
+  "actionStartDraft": "Publish it first, then you can start it.",
+  "@actionStartDraft": {
+    "description": "Tells the creator why Start is off on their own draft."
+  },
+  "actionStartOwnApp": "Your App can't confirm you, so you can't do this one yourself.",
+  "@actionStartOwnApp": {
+    "description": "Tells the creator why Start is off on their own action when their App confirms the proof."
+  },
+  "actionDateTime": "{day} {month, select, 1{January} 2{February} 3{March} 4{April} 5{May} 6{June} 7{July} 8{August} 9{September} 10{October} 11{November} other{December}}{year, select, current{} other{ {year}}}, {time} UTC",
+  "@actionDateTime": {
+    "description": "A date and time in UTC. month is 1 to 12. year is current for a date this year, which is then left out.",
+    "placeholders": {
+      "day": {
+        "type": "String",
+        "example": "3"
+      },
+      "month": {
+        "type": "String",
+        "example": "1"
+      },
+      "year": {
+        "type": "String",
+        "example": "2027"
+      },
+      "time": {
+        "type": "String",
+        "example": "09:00"
+      }
+    }
+  },
+  "actionOpensAt": "Opens {date}",
+  "@actionOpensAt": {
+    "description": "When an action that isn't open yet opens. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 09:00 UTC"
+      }
+    }
+  },
+  "actionOpenUntil": "Open until {date}",
+  "@actionOpenUntil": {
+    "description": "When an action that is open now closes. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 18:30 UTC"
+      }
+    }
+  },
+  "actionClosesAt": "Closes {date}",
+  "@actionClosesAt": {
+    "description": "When an action that can't be started yet will close. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 18:30 UTC"
+      }
+    }
+  },
+  "actionClosingDatePassed": "The closing date has passed: {date}",
+  "@actionClosingDatePassed": {
+    "description": "On an action that isn't open, such as a draft, whose closing date is already over. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 18:30 UTC"
+      }
+    }
+  },
+  "actionClosedAt": "Closed {date}",
+  "@actionClosedAt": {
+    "description": "When an action that is over closed. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 18:30 UTC"
+      }
+    }
+  },
+  "actionOnceADay": "Once a day",
+  "@actionOnceADay": {
+    "description": "One person can do this action once every day."
+  },
   "actionFinish": "Finish",
   "@actionFinish": {
     "description": "Finishes an attempt whose proof is all accepted."
@@ -2364,11 +2520,15 @@
   },
   "actionCreatorPaused": "It's paused, so nobody can start it.",
   "@actionCreatorPaused": {
-    "description": "Creator panel: paused status."
+    "description": "Why nobody can start a paused action, shown to everyone beside Start."
   },
   "actionCreatorCompleted": "It's finished.",
   "@actionCreatorCompleted": {
-    "description": "Creator panel: completed status."
+    "description": "Why nobody can start a finished action, shown to everyone beside Start."
+  },
+  "actionCreatorHeld": "We're reviewing this action for safety, so people can't see it right now.",
+  "@actionCreatorHeld": {
+    "description": "Tells the creator beside Start that a safety review hides their action. Never says who reported it or why."
   },
   "actionCreatorEdit": "Edit",
   "@actionCreatorEdit": {
@@ -5956,9 +6116,9 @@
   "@appsWebhooksUnavailable": {
     "description": "The server has no webhook signing configured."
   },
-  "appsWebhookNotSending": "To receive events, your app needs a webhook address and a signing secret.",
-  "@appsWebhookNotSending": {
-    "description": "Shown while an App lacks a webhook URL or a signing secret."
+  "appsWebhookOptional": "Optional. You can add it later.",
+  "@appsWebhookOptional": {
+    "description": "Under the webhook address when registering an App."
   },
   "appsSecretVersion": "Signing secret: version {version}",
   "@appsSecretVersion": {

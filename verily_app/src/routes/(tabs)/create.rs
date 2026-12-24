@@ -17,6 +17,7 @@ use verily_ink::sketches;
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::DraftRow;
+use crate::ops::GetDraft;
 use crate::ops::ListMyActions;
 use crate::ops::PauseAction;
 use crate::routes::EditAction;
@@ -167,6 +168,8 @@ fn DraftCard(navigation: Navigation, row: DraftRow) -> Element {
 			args.client
 				.invalidate_scope(&query_scope::<ListMyActions>())
 				.await;
+			// The editor shows the same status.
+			drop(args.client.invalidate_scope(&query_scope::<GetDraft>()));
 		},
 	));
 	let status = if row.paused {

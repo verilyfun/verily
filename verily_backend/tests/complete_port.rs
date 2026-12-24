@@ -94,6 +94,7 @@ async fn templates_draft_edit_pause_and_spatial_nearby_work() {
 					motion: None,
 					latitude: Some(50.8169),
 					longitude: Some(-0.1367),
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -215,6 +216,7 @@ async fn venue_qr_challenge_redeems_once_and_verifies_attempt() {
 					motion: None,
 					latitude: None,
 					longitude: None,
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -373,6 +375,7 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 					motion: None,
 					latitude: None,
 					longitude: None,
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -683,6 +686,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 				motion: None,
 				latitude: None,
 				longitude: None,
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1088,6 +1092,18 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 		assert!(result.err().unwrap().to_string().contains(webhook_key));
 	}
 	b2_env.insert(webhook_key.into(), STANDARD.encode([0xfb; 32]));
+	// The abuse gate is on in production, and needs a secret of its own.
+	let no_abuse_secret = verily_backend::Backend::from_env_map(
+		rewards.clone(),
+		verification.clone(),
+		None,
+		None,
+		&b2_env,
+		true,
+	);
+	let refusal = no_abuse_secret.err().unwrap().to_string();
+	assert!(refusal.contains("VERILY_ABUSE_RISK_SALT"));
+	b2_env.insert("VERILY_ABUSE_RISK_SALT".into(), STANDARD.encode([0x5c; 32]));
 	let prod_no_signer = verily_backend::Backend::from_env_map(
 		rewards.clone(),
 		verification.clone(),
@@ -1098,6 +1114,7 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 	)
 	.unwrap();
 	assert!(prod_no_signer.receipt_signer.is_none());
+	assert!(prod_no_signer.abuse_gate.is_some());
 
 	// Rewards need the strong Android phone check, so they cannot be on while
 	// Android captures count and nothing can ask Google for it.
@@ -1251,6 +1268,7 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 				motion: None,
 				latitude: None,
 				longitude: None,
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1567,6 +1585,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 				motion: None,
 				latitude: Some(51.5074),
 				longitude: Some(-0.1278),
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1602,6 +1621,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 				motion: None,
 				latitude: Some(40.7128),
 				longitude: Some(-74.0060),
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1844,6 +1864,7 @@ async fn venue_code_is_single_use_across_participants_with_fresh_windows() {
 				motion: None,
 				latitude: None,
 				longitude: None,
+				..DraftInput::blank()
 			},
 		},
 	)

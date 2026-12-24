@@ -39,6 +39,7 @@ async fn action_at(world: &World, (latitude, longitude): (f64, f64)) -> String {
 		motion: None,
 		latitude: Some(latitude),
 		longitude: Some(longitude),
+		..DraftInput::blank()
 	};
 	let saved = world
 		.call(&creator.identity, SaveAction { draft })

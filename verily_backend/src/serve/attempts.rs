@@ -51,6 +51,7 @@ use verily_verification::capture::SignatureMode;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
 use verily_verification::key_attestation::KeySecurityLevel;
 use verily_verification::motion;
+use verily_verification::motion::MotionSample;
 use verily_verification::ops::OpError;
 use verily_verification::spoken::SpokenChallenge;
 
@@ -701,11 +702,41 @@ pub async fn submit_media_proof(
 		decision.3,
 	)
 	.await?;
+	super::abuse::screen(cx.tx(), backend, &attempt, evidence.id).await?;
 
 	Ok(ProofReceipt {
 		digest_hex: digest,
 		stored: true,
 	})
+}
+
+/// What the action's own rule makes of a trace. Without a rule, a person
+/// decides.
+fn motion_decision(
+	samples: &[MotionSample],
+	requirement: &ActionRequirementView,
+) -> (EvidenceDecisionStatus, &'static str, &'static str) {
+	let Some(rule) = motion_rule_from_requirement(requirement) else {
+		let hold = motion::hold_for_review(0);
+		return (hold.status, hold.reason_code, hold.summary);
+	};
+	match motion::analyze(samples, &rule) {
+		Ok(analysis) if analysis.accepted => (
+			EvidenceDecisionStatus::Accepted,
+			analysis.reason_code,
+			"Motion trace satisfied the action rule.",
+		),
+		Ok(analysis) => (
+			EvidenceDecisionStatus::Rejected,
+			analysis.reason_code,
+			"Motion trace did not meet the action rule.",
+		),
+		Err(_) => (
+			EvidenceDecisionStatus::Rejected,
+			"motion_trace_invalid",
+			"Motion trace failed validation.",
+		),
+	}
 }
 
 /// Evaluates a canonical device gyroscope + accelerometer motion trace
@@ -772,54 +803,21 @@ pub async fn submit_motion_proof(
 	.await
 	.map_err(db)?;
 
-	if let Some(rule) = motion_rule_from_requirement(&requirement) {
-		match motion::analyze(&samples, &rule) {
-			Ok(analysis) => {
-				let status = if analysis.accepted {
-					EvidenceDecisionStatus::Accepted
-				} else {
-					EvidenceDecisionStatus::Rejected
-				};
-				record_decision(
-					cx.tx(),
-					evidence.id,
-					status,
-					"motion-deterministic",
-					analysis.reason_code,
-					None,
-					if analysis.accepted {
-						"Motion trace satisfied the action rule."
-					} else {
-						"Motion trace did not meet the action rule."
-					},
-				)
-				.await?;
-			}
-			Err(_) => {
-				record_decision(
-					cx.tx(),
-					evidence.id,
-					EvidenceDecisionStatus::Rejected,
-					"motion-deterministic",
-					"motion_trace_invalid",
-					None,
-					"Motion trace failed validation.",
-				)
-				.await?;
-			}
-		}
-	} else {
-		let hold = motion::hold_for_review(0);
-		record_decision(
-			cx.tx(),
-			evidence.id,
-			hold.status,
-			"motion-deterministic",
-			hold.reason_code,
-			None,
-			hold.summary,
-		)
-		.await?;
+	let (status, reason_code, summary) = motion_decision(&samples, &requirement);
+	record_decision(
+		cx.tx(),
+		evidence.id,
+		status,
+		"motion-deterministic",
+		reason_code,
+		None,
+		summary,
+	)
+	.await?;
+	// A trace no rule can decide goes straight to a person, who can't tell that
+	// it was used before.
+	if status != EvidenceDecisionStatus::Rejected {
+		super::abuse::screen(cx.tx(), backend(cx.context())?, &attempt, evidence.id).await?;
 	}
 
 	Ok(ProofReceipt {
@@ -895,6 +893,19 @@ pub async fn submit_qr_proof(
 struct SignedLocation {
 	observation: String,
 	manifest_b64: String,
+}
+
+/// The observation in a location's manifest, before or after its signature
+/// was attached.
+fn stored_observation(manifest: &str) -> Option<LocationObservation> {
+	let signed = serde_json::from_str::<SignedLocation>(manifest).ok();
+	let observation = signed.as_ref().map_or(manifest, |s| s.observation.as_str());
+	serde_json::from_str(observation).ok()
+}
+
+/// Latitude and longitude from a location's manifest.
+pub(super) fn observed_location(manifest: &str) -> Option<(f64, f64)> {
+	stored_observation(manifest).map(|place| (place.latitude, place.longitude))
 }
 
 /// Evaluates a live device GPS fix against the action's geofence, accuracy,
@@ -1681,7 +1692,7 @@ async fn settle_in_transaction(
 	{
 		super::external::requirement(&requirements)?;
 	}
-	let mut decisions = Vec::new();
+	let mut latest = Vec::new();
 	let mut proofs = Vec::new();
 	for requirement in requirements
 		.iter()
@@ -1712,8 +1723,9 @@ async fn settle_in_transaction(
 			return Err(rpc::Error::conflict("reviewClosed"));
 		}
 		proofs.push(id);
-		decisions.push(latest_decision(connection, id).await?);
+		latest.push(decision_history(id).first(connection).await.map_err(db)?);
 	}
+	let decisions = super::abuse::authorize(connection, backend, &latest).await?;
 
 	let now = Utc::now();
 	let status = if decisions
@@ -1734,7 +1746,7 @@ async fn settle_in_transaction(
 		AttemptStatus::CapacityReached
 	} else {
 		if appeal.is_none() {
-			super::moderation::check_safety(connection, backend, attempt).await?;
+			super::moderation::check_safety(connection, attempt).await?;
 		}
 		action.verified_completions += 1;
 		action.updated_at = now;
@@ -2047,7 +2059,7 @@ pub(super) const fn decision_name(status: EvidenceDecisionStatus) -> &'static st
 	}
 }
 
-fn decision_status(value: &str) -> Option<EvidenceDecisionStatus> {
+pub(super) fn decision_status(value: &str) -> Option<EvidenceDecisionStatus> {
 	match value {
 		"accepted" => Some(EvidenceDecisionStatus::Accepted),
 		"rejected" => Some(EvidenceDecisionStatus::Rejected),
@@ -2311,14 +2323,20 @@ pub(super) fn proof_matches(
 	kind: &str,
 	level: &str,
 ) -> bool {
-	if required_kind == ActionRequirementKind::ExternalApp {
+	answers(required_kind, kind)
 		// Partner milestones come from the server's confirmation worker.
-		return matches!(kind, "external_app" | "externalApp");
-	}
-	kind == name(&required_kind)
-		&& (allows_unsigned_capture(backend)
+		&& (required_kind == ActionRequirementKind::ExternalApp
+			|| allows_unsigned_capture(backend)
 			|| matches!(level, "play_integrity_verified" | "secure_enclave_attested")
 			|| (level == "hardware_attested" && backend.play_integrity.is_none()))
+}
+
+/// Whether stored proof is of the kind a requirement asks for. An App's
+/// confirmation is stored as `external_app`, unlike the requirement's own
+/// `externalApp`.
+pub(super) fn answers(required: ActionRequirementKind, stored: &str) -> bool {
+	stored == name(&required)
+		|| (required == ActionRequirementKind::ExternalApp && stored == "external_app")
 }
 
 /// Rebuild the verified manifest before settlement. Older provenance labels
