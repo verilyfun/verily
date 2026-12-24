@@ -102,7 +102,12 @@ with Resend, or set another sender:
 `lk cloud var set VERILY_AUTH_EMAIL_FROM "Verily <hello@example.com>"`.
 
 `monosecret.toml` declares the optional ones, for AI verification, device
-attestation and rewards. Rewards stay disabled until they are configured.
+attestation and rewards.
+
+**Leave rewards off for now.** Without `VERILY_REWARD_ESCROW_MODE` they are off.
+The server checks a funding payment only once, right after it is signed, and
+accepts only a finalized escrow. Real funding would often show as failed while
+the money is locked, and a second try could lose track of the first escrow.
 
 These commands make the generated values. They never print one:
 

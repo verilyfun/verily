@@ -606,6 +606,29 @@ pub struct ProofReceipt {
 	pub stored: bool,
 }
 
+/// What the server made of a place check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceCheck {
+	/// It is this attempt's proof now, and nothing replaces it.
+	Stored(ProofReceipt),
+	/// It didn't count, and the person may check again.
+	Again(PlaceRetry),
+}
+
+/// Why a place check didn't count. It never says how far away the place is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceRetry {
+	OutsideArea {
+		/// Checks outside the area this attempt can still take.
+		checks_left: u32,
+	},
+	NotPrecise,
+	TooOld,
+	PhoneClock,
+}
+
 /// Attestation the shell produced for the digest the server stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AttestationReceipt {
@@ -745,6 +768,65 @@ pub struct AppealItem {
 	pub resolution_note: Option<String>,
 }
 
+/// Why someone reported something. These are labels for a person to triage,
+/// never an automated judgment that content is unsafe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportCategory {
+	Spam,
+	Harassment,
+	Hate,
+	SexualExploitation,
+	ChildSafety,
+	Violence,
+	SelfHarm,
+	DangerousActivity,
+	Privacy,
+	Fraud,
+	Other,
+}
+
+impl ReportCategory {
+	/// Every category, in the order a report form lists them.
+	pub const ALL: [Self; 11] = [
+		Self::Spam,
+		Self::Harassment,
+		Self::Hate,
+		Self::SexualExploitation,
+		Self::ChildSafety,
+		Self::Violence,
+		Self::SelfHarm,
+		Self::DangerousActivity,
+		Self::Privacy,
+		Self::Fraud,
+		Self::Other,
+	];
+
+	/// The stored and wire name.
+	#[must_use]
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::Spam => "spam",
+			Self::Harassment => "harassment",
+			Self::Hate => "hate",
+			Self::SexualExploitation => "sexual_exploitation",
+			Self::ChildSafety => "child_safety",
+			Self::Violence => "violence",
+			Self::SelfHarm => "self_harm",
+			Self::DangerousActivity => "dangerous_activity",
+			Self::Privacy => "privacy",
+			Self::Fraud => "fraud",
+			Self::Other => "other",
+		}
+	}
+
+	/// Whether a report holds its target until a person has reviewed it.
+	#[must_use]
+	pub const fn holds_before_review(self) -> bool {
+		!matches!(self, Self::Spam | Self::Harassment | Self::Other)
+	}
+}
+
 /// Content report or moderation case row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ModerationCaseRow {
@@ -753,7 +835,30 @@ pub struct ModerationCaseRow {
 	pub target_id: String,
 	pub reason: String,
 	pub status: String,
+	/// What the reporter wrote, for the reporter and staff only.
 	pub notes: Option<String>,
+	/// Whether this case is keeping its target out of use right now.
+	#[serde(default)]
+	pub held: bool,
+	/// Whether the caller may appeal this decision now.
+	#[serde(default)]
+	pub can_appeal: bool,
+}
+
+/// One case as staff see it, with every step taken so far.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModerationCaseDetail {
+	pub case: ModerationCaseRow,
+	pub audit: Vec<ModerationAuditItem>,
+}
+
+/// One recorded step in a moderation case.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModerationAuditItem {
+	pub action: String,
+	pub note: String,
+	pub actor_id: String,
+	pub created_at_unix: i64,
 }
 
 /// Partner integration app owned by a creator.

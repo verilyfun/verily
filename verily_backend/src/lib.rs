@@ -21,6 +21,7 @@ mod auth;
 mod hosting;
 pub mod jobs;
 pub mod mail;
+pub mod map_land;
 mod mounts;
 pub mod partner_http;
 pub mod schema;
@@ -59,6 +60,7 @@ pub use auth::build_idp;
 pub use auth::configure_auth_origin;
 pub use hosting::Hosting;
 pub use hosting::HostingError;
+pub use map_land::MapLand;
 pub use mounts::DomainMount;
 pub use mounts::HostIdentify;
 pub use mounts::identify;
@@ -172,6 +174,9 @@ pub enum StartError {
 	/// Rewards mount refused to start (fail closed).
 	#[error(transparent)]
 	Rewards(#[from] verily_rewards::ConfigError),
+	/// The map's land has a source it cannot trust.
+	#[error(transparent)]
+	MapLand(#[from] map_land::SourceError),
 }
 
 /// The app's queries and mutations on `db`, with domain ops mounted.
@@ -335,7 +340,12 @@ pub fn start(
 
 	// Session layer wraps application routes; IdP layer wraps outside it.
 	let app = app.layer(auth.layer());
-	let app = layer_idp(app, db, idp.as_ref(), mcp, roles)?;
+	let mut app = layer_idp(app, db, idp.as_ref(), mcp, roles)?;
+	if roles.web() {
+		// Outside the sessions, so a shared cache never holds someone's cookie.
+		let land = MapLand::from_env(&std::env::vars().collect())?;
+		app = app.merge(map_land::router(Arc::new(land)));
+	}
 
 	Ok(Host {
 		router: app,

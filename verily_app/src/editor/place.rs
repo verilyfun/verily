@@ -14,6 +14,7 @@ use leptoskit_skribble::WiredRadio;
 
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
+use crate::location::{Fix, LocationFault, PLACE_LIMIT_MS};
 use crate::state::remember;
 use crate::theme;
 
@@ -21,7 +22,6 @@ use crate::theme;
 const RADII: [i64; 16] = [
 	10, 25, 50, 75, 100, 150, 200, 250, 300, 500, 750, 1000, 1500, 2000, 3000, 5000,
 ];
-const TIMEOUT_MS: u64 = 15_000;
 
 /// Keep the saved distance available even after trying a different preset.
 fn radius_options(saved: Option<i64>, selected: i64) -> Vec<i64> {
@@ -39,12 +39,18 @@ fn valid((lat, lon): Point) -> bool {
 	(-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
 }
 
+/// Six decimal places is about ten centimetres, finer than any phone knows.
+fn typed(degrees: f64) -> String {
+	((degrees * 1e6).round() / 1e6).to_string()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
 	Idle,
 	Locating,
-	Found,
-	Failed,
+	/// The pin is set, to within this many metres.
+	Found(i64),
+	Failed(LocationFault),
 }
 
 #[derive(Clone, Copy)]
@@ -112,7 +118,7 @@ impl Pin {
 
 	fn locate(
 		self,
-		fix: impl Future<Output = Option<Point>> + 'static,
+		fix: impl Future<Output = Result<Fix, LocationFault>> + 'static,
 		timeout: impl Future + 'static,
 	) {
 		let (last, status) = self.request.get_untracked();
@@ -121,7 +127,7 @@ impl Pin {
 		}
 		let id = last + 1;
 		self.request.set((id, Status::Locating));
-		let deadline = now_ms().saturating_add(TIMEOUT_MS);
+		let deadline = now_ms().saturating_add(PLACE_LIMIT_MS);
 		Executor::spawn_local(async move {
 			let mut fix = pin!(fix);
 			let mut timeout = pin!(timeout);
@@ -132,18 +138,23 @@ impl Pin {
 					return Poll::Ready(());
 				}
 				let result = if now_ms() >= deadline || timeout.as_mut().poll(cx).is_ready() {
-					None
+					Err(LocationFault::NotFound)
 				} else {
 					std::task::ready!(fix.as_mut().poll(cx))
 				};
-				if let Some((lat, lon)) =
-					result.filter(|point| valid(*point) && now_ms() < deadline)
-				{
-					self.text.set((lat.to_string(), lon.to_string()));
-					self.request.set((id, Status::Found));
-				} else {
-					self.request.set((id, Status::Failed));
-				}
+				let status = match result {
+					Ok(fix) if valid((fix.latitude, fix.longitude)) && now_ms() < deadline => {
+						self.text.set((typed(fix.latitude), typed(fix.longitude)));
+						#[expect(
+							clippy::cast_possible_truncation,
+							reason = "the accuracy is a distance on Earth"
+						)]
+						Status::Found(fix.accuracy_meters.ceil().max(1.0) as i64)
+					}
+					Ok(_) => Status::Failed(LocationFault::NotFound),
+					Err(fault) => Status::Failed(fault),
+				};
+				self.request.set((id, status));
 				Poll::Ready(())
 			})
 			.await;
@@ -156,10 +167,7 @@ impl Pin {
 		let mut fields = View()
 			.class(theme::STACK)
 			.child(chrome::Muted(l.editor_map_unavailable()));
-		if cfg!(all(
-			target_arch = "wasm32",
-			any(feature = "android", feature = "ios")
-		)) {
+		if cfg!(target_arch = "wasm32") {
 			let status = self.request.get().1;
 			let button = chrome::Quiet::builder().seed(209);
 			let action = if status == Status::Locating {
@@ -172,8 +180,8 @@ impl Pin {
 					.label(l.editor_use_my_location())
 					.on_press(move || {
 						self.locate(
-							phone_location(),
-							try_sleep(Duration::from_millis(TIMEOUT_MS)),
+							crate::location::place(),
+							try_sleep(Duration::from_millis(PLACE_LIMIT_MS)),
 						);
 					})
 					.build()
@@ -181,9 +189,9 @@ impl Pin {
 			fields = fields.child(action);
 			let message = match status {
 				Status::Idle => None,
-				Status::Locating => Some(l.do_nearby_locating()),
-				Status::Found => Some(l.editor_location_found()),
-				Status::Failed => Some(l.editor_location_failed()),
+				Status::Locating => Some(l.do_nearby_locating().to_owned()),
+				Status::Found(meters) => Some(l.editor_location_found(meters)),
+				Status::Failed(fault) => Some(fault.message(&l).to_owned()),
 			};
 			if let Some(message) = message {
 				fields = fields.child(chrome::Body(message).aria_live(Live::Polite));
@@ -243,25 +251,6 @@ impl Pin {
 	}
 }
 
-async fn phone_location() -> Option<Point> {
-	// The host reads an already-authorized position. Ask only on a fresh
-	// permission state, and respect a refusal or approximate-only grant.
-	#[cfg(all(target_arch = "wasm32", any(feature = "android", feature = "ios")))]
-	{
-		use leptoskit_plugin_location::{AccuracyPermission, Status, guest::Location};
-		let client = Location::new().ok()?;
-		let current = client.permission().await.ok()?;
-		let permission = match current.status {
-			Status::Unknown | Status::Prompt => client.request_permission(true).await.ok()?,
-			_ => current,
-		};
-		if permission.status != Status::Granted || permission.accuracy != AccuracyPermission::Full {
-			return None;
-		}
-	}
-	crate::host::current_location().await
-}
-
 #[cfg(test)]
 mod tests {
 	use std::future::{pending, ready};
@@ -272,6 +261,16 @@ mod tests {
 
 	use super::*;
 	use crate::test_runtime;
+
+	fn found(latitude: f64, longitude: f64) -> Result<Fix, LocationFault> {
+		Ok(Fix {
+			latitude,
+			longitude,
+			accuracy_meters: 7.2,
+			captured_at_ms: 1,
+			simulated: Some(false),
+		})
+	}
 
 	#[test]
 	fn radius_presets_include_saved_and_selected_values_once() {
@@ -327,16 +326,20 @@ mod tests {
 			let pin = Pin::new("test");
 			let original = ("-0.1000".to_owned(), "51.5".to_owned());
 			pin.text.set(original.clone());
-			for fix in [None, Some((f64::NAN, 0.0)), Some((90.0, -181.0))] {
+			for (fix, fault) in [
+				(Err(LocationFault::Denied), LocationFault::Denied),
+				(found(f64::NAN, 0.0), LocationFault::NotFound),
+				(found(90.0, -181.0), LocationFault::NotFound),
+			] {
 				pin.locate(ready(fix), pending::<()>());
 				test_runtime::settle();
-				assert_eq!(pin.request.get().1, Status::Failed);
+				assert_eq!(pin.request.get().1, Status::Failed(fault));
 				assert_eq!(pin.text.get(), original);
 			}
 			// Even if both futures become ready together, the timeout wins.
-			pin.locate(ready(Some((0.0, 0.0))), ready(()));
+			pin.locate(ready(found(0.0, 0.0)), ready(()));
 			test_runtime::settle();
-			assert_eq!(pin.request.get().1, Status::Failed);
+			assert_eq!(pin.request.get().1, Status::Failed(LocationFault::NotFound));
 			assert_eq!(pin.text.get(), original);
 		});
 	}
@@ -348,19 +351,20 @@ mod tests {
 			let screen = ScreenState::new();
 			screen.provide();
 			let pin = screen.build(|| Pin::new("test"));
-			let start = |point| pin.locate(ready(Some(point)), pending::<()>());
-			start((1.0, 2.0));
+			let start = |lat, lon| pin.locate(ready(found(lat, lon)), pending::<()>());
+			start(1.0, 2.0);
 			pin.cancel();
-			start((51.50012345, -0.00123456));
+			start(51.50012345, -0.00123456);
 			test_runtime::settle();
-			assert_eq!(pin.request.get().1, Status::Found);
-			assert_eq!(pin.text.get(), ("51.50012345".into(), "-0.00123456".into()));
+			// Rounded up, and to the ten centimetres a phone can never beat.
+			assert_eq!(pin.request.get().1, Status::Found(8));
+			assert_eq!(pin.text.get(), ("51.500123".into(), "-0.001235".into()));
 
-			start((3.0, 4.0));
+			start(3.0, 4.0);
 			pin.load(Some(5.0), Some(6.0));
 			test_runtime::settle();
 			assert_eq!(pin.text.get(), ("5".into(), "6".into()));
-			start((7.0, 8.0));
+			start(7.0, 8.0);
 			screen.build(|| ());
 			test_runtime::settle();
 			assert_eq!(pin.text.get(), ("5".into(), "6".into()));
@@ -386,7 +390,7 @@ mod tests {
 			ui.find(&Finder::text(l.editor_map_unavailable())).unwrap();
 			ui.find(&Finder::text(l.editor_radius(120))).unwrap();
 			let field = |label| Finder::aria_role(Role::TextBox, label);
-			pin.locate(ready(Some((1.0, 2.0))), pending::<()>());
+			pin.locate(ready(found(1.0, 2.0)), pending::<()>());
 			ui.enter_text(&field(l.editor_latitude_label()), "-12.3456789")
 				.unwrap();
 			test_runtime::settle();

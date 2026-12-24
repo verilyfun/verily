@@ -220,3 +220,123 @@ async fn sqlite_applies_the_confirmation_receipt_migrations() {
 		)]]
 	);
 }
+
+/// A case filed before the owner column finds the account it is about, and
+/// the audit trail an appeal relies on can no longer be rewritten.
+#[tokio::test]
+async fn sqlite_gives_existing_moderation_cases_their_owner() {
+	const OWNER: &str = "20261224T080000_moderation_case_owner";
+	let position = MIGRATIONS.iter().position(|m| m.name == OWNER).unwrap();
+	let db = leptoskit_db::testing::sqlite_migrated(&MIGRATIONS[..position]).await;
+	let creator = "0193f0a1-0000-7000-8000-0000000000aa";
+	let action = "0193f0a1-0000-7000-8000-0000000000bb";
+	let blob = |id: &str| format!("x'{}'", id.replace('-', ""));
+	let at = "'2026-12-20T00:00:00.000Z'";
+	db.run_script(&format!(
+		"INSERT INTO actions (id, creator_id, action_key, revision, status, title, description,
+			recurrence, time_zone, verified_completions, creator_display_name, requirements_json,
+			created_at, updated_at)
+			VALUES ({action_id}, {owner}, 'mural', 1, 'active', 'Mural', 'Mural', 'once', 'UTC', 0,
+				'Ada', '[]', {at}, {at});
+		 INSERT INTO moderation_cases (id, reporter_id, target_kind, target_id, reason, status,
+			created_at, updated_at) VALUES
+			(x'{one}', x'{one}', 'action', '{action}', 'spam', 'held', {at}, {at}),
+			(x'{two}', x'{one}', 'account', '{creator}', 'fraud', 'open', {at}, {at}),
+			(x'{three}', x'{one}', 'account', 'not an id', 'spam', 'open', {at}, {at});
+		 INSERT INTO moderation_audit_entries (id, case_id, actor_id, action, note, created_at)
+			VALUES (x'{one}', x'{one}', x'{one}', 'held', 'Unsafe.', {at});",
+		action_id = blob(action),
+		owner = blob(creator),
+		one = "01".repeat(16),
+		two = "02".repeat(16),
+		three = "03".repeat(16),
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		db.migrate(&MIGRATIONS[..=position]).await.unwrap(),
+		[OWNER.to_owned()]
+	);
+	let owners = db
+		.fetch(Statement::new(
+			"SELECT hex(owner_id) FROM moderation_cases ORDER BY id",
+			Vec::<Value>::new(),
+		))
+		.await
+		.unwrap();
+	let owner = Value::Text(creator.replace('-', "").to_uppercase());
+	assert_eq!(owners[..2], [vec![owner.clone()], vec![owner.clone()]]);
+	assert_ne!(owners[2], [owner]);
+	// Only the report in a high-risk category was holding its target.
+	let holding = db
+		.fetch(Statement::new(
+			"SELECT hex(id) FROM moderation_cases WHERE holds_on_report = 1",
+			Vec::<Value>::new(),
+		))
+		.await
+		.unwrap();
+	assert_eq!(holding, [vec![Value::Text("02".repeat(16))]]);
+	for rewrite in [
+		"UPDATE moderation_audit_entries SET action = 'cleared'",
+		"DELETE FROM moderation_audit_entries",
+	] {
+		assert!(db.run_script(rewrite).await.is_err(), "{rewrite}");
+	}
+}
+
+/// The usual test database comes from today's table definitions, so a column
+/// or index a migration forgot would only be missed in production.
+#[tokio::test]
+async fn sqlite_migrations_build_the_tables_the_code_expects() {
+	let shape = async |db: &Db| {
+		let rows = db
+			.fetch(Statement::new(
+				"SELECT m.name || '.' || c.name || ' ' || c.type || ' ' || c.\"notnull\"
+					FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type = 'table'
+				 UNION SELECT i.sql FROM sqlite_master i WHERE i.type = 'index' AND i.sql IS NOT NULL",
+				Vec::<Value>::new(),
+			))
+			.await
+			.unwrap();
+		rows.into_iter()
+			.flatten()
+			.map(|value| format!("{value:?}"))
+			.collect::<std::collections::BTreeSet<_>>()
+	};
+	let migrated = shape(&leptoskit_db::testing::sqlite_migrated(MIGRATIONS).await).await;
+	let declared = shape(&leptoskit_db::testing::sqlite().await).await;
+	// LeptosKit declares both: the store for MCP personal tokens, which Verily
+	// does not offer, and SQLite's own place index. Production has PostGIS.
+	let unused = ["mcp_personal_access_tokens", "rtree_action_places_location"];
+	let missing: Vec<_> = declared
+		.difference(&migrated)
+		.filter(|item| !unused.iter().any(|name| item.contains(name)))
+		.collect();
+	assert!(missing.is_empty(), "no migration adds {missing:#?}");
+}
+
+#[tokio::test]
+async fn abuse_assessments_cannot_be_rewritten() {
+	let db = leptoskit_db::testing::sqlite_migrated(MIGRATIONS).await;
+	let at = "'2026-12-24T00:00:00.000Z'";
+	let id = "x'0193f0a1000070008000000000000001'";
+	db.run_script(&format!(
+		"INSERT INTO actions (id, creator_id, action_key, revision, status, title, description,
+			recurrence, time_zone, verified_completions, creator_display_name, requirements_json,
+			created_at, updated_at)
+			VALUES ({id}, {id}, 'mural', 1, 'active', 'Mural', 'Mural', 'once', 'UTC', 0,
+				'Ada', '[]', {at}, {at});
+		 INSERT INTO abuse_risk_assessments (id, action_id, assessment_key, phase, policy_version,
+			disposition, score, signals, created_at)
+			VALUES ({id}, {id}, '{key}', 'value_authorization', 'verily-abuse-v1', 'allow', 0, '', {at});",
+		key = "a".repeat(64),
+	))
+	.await
+	.unwrap();
+	for rewrite in [
+		"UPDATE abuse_risk_assessments SET disposition = 'reject'",
+		"DELETE FROM abuse_risk_assessments",
+	] {
+		assert!(db.run_script(rewrite).await.is_err(), "{rewrite}");
+	}
+}

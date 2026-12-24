@@ -16,6 +16,7 @@ mod host;
 mod l10n;
 #[allow(dead_code)]
 mod live;
+mod location;
 mod partner_return;
 #[cfg(test)]
 mod partner_test;
@@ -418,7 +419,7 @@ mod session_tests {
 
 	use super::*;
 
-	fn signed_in(id: &str) -> PublicSession {
+	pub(crate) fn signed_in(id: &str) -> PublicSession {
 		serde_json::from_value(serde_json::json!({
 			"id": id,
 			"account_id": id,

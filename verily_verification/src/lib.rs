@@ -9,6 +9,7 @@
 //! Shared domain records come from [`verily_shared`]. Capture-only types such
 //! as key storage stay in this crate.
 
+pub mod abuse;
 pub mod app_attest;
 pub mod asn1;
 pub mod binding;
@@ -29,10 +30,16 @@ pub mod payout;
 pub mod play_integrity;
 pub mod reasons;
 pub mod review;
+pub mod signed_source_proof;
 pub mod spoken;
 pub mod storage;
 
 pub use ops::Verification;
+
+/// What a provider boundary answers with: Apple's and Google's services sit
+/// behind small traits, so a test can stand in for the phone's platform.
+pub type ProviderFuture<'a, T> =
+	std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 #[cfg(test)]
 mod coverage;

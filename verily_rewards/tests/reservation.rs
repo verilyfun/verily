@@ -7,7 +7,7 @@
 
 use std::time::Duration as StdDuration;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use leptoskit_db::Db;
 use leptoskit_db::Id;
 use leptoskit_db::PoolOptions;
@@ -198,7 +198,7 @@ async fn a_verified_link_binds_only_unbound_payouts_and_consumes_the_challenge_a
 	);
 }
 
-/// One reservation, in a transaction of its own.
+/// One reservation, in a transaction of its own, for proof that just arrived.
 async fn reserve(
 	db: &Db,
 	rewards: &Rewards,
@@ -206,10 +206,45 @@ async fn reserve(
 	attempt: Uuid,
 	account: Uuid,
 ) -> Result<ReservedPayout, RewardsError> {
+	reserve_at(db, rewards, pool, attempt, account, Utc::now()).await
+}
+
+/// One reservation for proof the server received at `received_at`.
+async fn reserve_at(
+	db: &Db,
+	rewards: &Rewards,
+	pool: &Funded,
+	attempt: Uuid,
+	account: Uuid,
+	received_at: DateTime<Utc>,
+) -> Result<ReservedPayout, RewardsError> {
 	db.transaction(async |tx| {
-		reserve_payout(tx, rewards, pool.chain_pool_id, attempt, account).await
+		reserve_payout(
+			tx,
+			rewards,
+			pool.chain_pool_id,
+			attempt,
+			account,
+			received_at,
+		)
+		.await
 	})
 	.await
+}
+
+/// Stores the pool's status and dates, standing in for time that has passed.
+async fn set_dates(
+	db: &Db,
+	pool: &Funded,
+	status: &str,
+	expires_at: DateTime<Utc>,
+	refund_after: DateTime<Utc>,
+) {
+	let mut row = pool_row(db, pool.pool_id).await;
+	status.clone_into(&mut row.status);
+	row.expires_at = expires_at;
+	row.refund_after = refund_after;
+	row.save(db).await.expect("the pool's dates");
 }
 
 /// A file database with two connections, so two reservations can be in flight
@@ -314,8 +349,24 @@ async fn a_retry_inside_the_callers_transaction_returns_the_stored_index() {
 
 	let (first, again) = db
 		.transaction(async |tx| {
-			let first = reserve_payout(tx, &rewards, pool.chain_pool_id, attempt, account).await?;
-			let again = reserve_payout(tx, &rewards, pool.chain_pool_id, attempt, account).await?;
+			let first = reserve_payout(
+				tx,
+				&rewards,
+				pool.chain_pool_id,
+				attempt,
+				account,
+				Utc::now(),
+			)
+			.await?;
+			let again = reserve_payout(
+				tx,
+				&rewards,
+				pool.chain_pool_id,
+				attempt,
+				account,
+				Utc::now(),
+			)
+			.await?;
 			Ok::<_, RewardsError>((first, again))
 		})
 		.await
@@ -338,9 +389,9 @@ async fn an_ended_pool_still_returns_the_index_an_attempt_already_has() {
 		.await
 		.expect("the reservation");
 
-	let mut row = pool_row(&db, pool.pool_id).await;
-	row.status = "ended".to_owned();
-	row.save(&db).await.expect("the pool is ended");
+	// What `end_early` stores: the end is that moment, before any later proof.
+	let end = Utc::now() - Duration::milliseconds(1);
+	set_dates(&db, &pool, "ended", end, end + Duration::days(3)).await;
 
 	let again = reserve(&db, &rewards, &pool, attempt, account)
 		.await
@@ -352,6 +403,148 @@ async fn an_ended_pool_still_returns_the_index_an_attempt_already_has() {
 	));
 	assert_eq!(pool_row(&db, pool.pool_id).await.payouts_reserved, 1);
 	assert_eq!(payouts(&db, pool.pool_id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn proof_earns_a_payout_only_if_it_arrived_by_the_end() {
+	let db = testing::sqlite().await;
+	let rewards = rewards();
+	let tick = Duration::milliseconds(1);
+	for status in ["funded", "ended"] {
+		let pool = funded(&db, 4, 4).await;
+		let now = Utc::now();
+		set_dates(
+			&db,
+			&pool,
+			status,
+			now - Duration::hours(1),
+			now + Duration::days(3),
+		)
+		.await;
+		let end = pool_row(&db, pool.pool_id).await.expires_at;
+		for (index, received_at) in [(0, end - tick), (1, end)] {
+			let reserved = reserve_at(
+				&db,
+				&rewards,
+				&pool,
+				Uuid::new_v4(),
+				Uuid::new_v4(),
+				received_at,
+			)
+			.await
+			.expect("proof that arrived in time");
+			assert_eq!(reserved.payout_index, index);
+		}
+		assert!(matches!(
+			reserve_at(
+				&db,
+				&rewards,
+				&pool,
+				Uuid::new_v4(),
+				Uuid::new_v4(),
+				end + tick
+			)
+			.await,
+			Err(RewardsError::Reward(RewardProblem::PoolEnded))
+		));
+		assert_eq!(pool_row(&db, pool.pool_id).await.payouts_reserved, 2);
+		assert_eq!(payouts(&db, pool.pool_id).await.len(), 2);
+	}
+}
+
+#[tokio::test]
+async fn nothing_is_reserved_once_refunds_open_or_from_a_pool_that_cannot_pay() {
+	let db = testing::sqlite().await;
+	let rewards = rewards();
+	let now = Utc::now();
+	let received_at = now - Duration::hours(2);
+	let end = now - Duration::hours(1);
+	let later = now + Duration::days(3);
+	for (status, refund_after) in [
+		("funded", now),
+		("ended", now),
+		("draft", later),
+		("awaitingFunding", later),
+		("closed", later),
+		("unheard-of", later),
+	] {
+		let pool = funded(&db, 4, 4).await;
+		set_dates(&db, &pool, status, end, refund_after).await;
+		assert!(
+			matches!(
+				reserve_at(
+					&db,
+					&rewards,
+					&pool,
+					Uuid::new_v4(),
+					Uuid::new_v4(),
+					received_at
+				)
+				.await,
+				Err(RewardsError::Reward(RewardProblem::PoolEnded))
+			),
+			"{status}"
+		);
+		assert_eq!(pool_row(&db, pool.pool_id).await.payouts_reserved, 0);
+		assert!(payouts(&db, pool.pool_id).await.is_empty());
+	}
+}
+
+#[tokio::test]
+async fn an_ended_pool_keeps_its_caps_and_every_index_it_gave_out() {
+	let db = testing::sqlite().await;
+	let rewards = rewards();
+	let pool = funded(&db, 2, 1).await;
+	let attempt = Uuid::new_v4();
+	let account = Uuid::new_v4();
+	let first = reserve(&db, &rewards, &pool, attempt, account)
+		.await
+		.expect("the reservation");
+	let now = Utc::now();
+	let received_at = now - Duration::hours(2);
+	let end = now - Duration::hours(1);
+	set_dates(&db, &pool, "ended", end, now + Duration::days(3)).await;
+
+	assert!(matches!(
+		reserve_at(&db, &rewards, &pool, Uuid::new_v4(), account, received_at).await,
+		Err(RewardsError::Conflict("accountLimitReached"))
+	));
+	let second = reserve_at(
+		&db,
+		&rewards,
+		&pool,
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		received_at,
+	)
+	.await
+	.expect("the last index");
+	assert_eq!(second.payout_index, 1);
+	assert!(matches!(
+		reserve_at(
+			&db,
+			&rewards,
+			&pool,
+			Uuid::new_v4(),
+			Uuid::new_v4(),
+			received_at
+		)
+		.await,
+		Err(RewardsError::Conflict("poolEmpty"))
+	));
+
+	// A stored index comes back whatever the dates now say, even the refund
+	// date: whether it can still be released is the release's own check.
+	for refund_after in [now + Duration::days(3), now] {
+		set_dates(&db, &pool, "ended", end, refund_after).await;
+		let again = reserve_at(&db, &rewards, &pool, attempt, account, now)
+			.await
+			.expect("the retry of a stored attempt");
+		assert_eq!(again.payout_index, first.payout_index);
+		assert_eq!(again.view.id, first.view.id);
+	}
+	assert_eq!(pool_row(&db, pool.pool_id).await.payouts_reserved, 2);
+	assert_eq!(payouts(&db, pool.pool_id).await.len(), 2);
 }
 
 #[tokio::test]
@@ -395,8 +588,15 @@ async fn a_failed_transaction_rolls_the_index_back() {
 
 	let failed = db
 		.transaction(async |tx| {
-			let reserved =
-				reserve_payout(tx, &rewards, pool.chain_pool_id, attempt, account).await?;
+			let reserved = reserve_payout(
+				tx,
+				&rewards,
+				pool.chain_pool_id,
+				attempt,
+				account,
+				Utc::now(),
+			)
+			.await?;
 			assert_eq!(reserved.payout_index, 0);
 			Err::<(), RewardsError>(RewardsError::Unavailable)
 		})
@@ -445,6 +645,7 @@ async fn a_failed_insert_rolls_the_index_back() {
 		pool.chain_pool_id,
 		Uuid::new_v4(),
 		Uuid::new_v4(),
+		Utc::now(),
 	)
 	.await;
 	assert!(refused.is_err(), "the taken index is not stored twice");
@@ -467,14 +668,16 @@ async fn direct_calls_take_one_index_each(db: Db) {
 			&rewards,
 			pool.chain_pool_id,
 			Uuid::new_v4(),
-			Uuid::new_v4()
+			Uuid::new_v4(),
+			Utc::now(),
 		),
 		reserve_payout(
 			&db,
 			&rewards,
 			pool.chain_pool_id,
 			Uuid::new_v4(),
-			Uuid::new_v4()
+			Uuid::new_v4(),
+			Utc::now(),
 		),
 	);
 	let first = first.expect("the first direct reservation");
@@ -493,8 +696,22 @@ async fn direct_retries_share_one_index(db: Db) {
 	let attempt = Uuid::new_v4();
 	let account = Uuid::new_v4();
 	let (first, retry) = tokio::join!(
-		reserve_payout(&db, &rewards, pool.chain_pool_id, attempt, account),
-		reserve_payout(&db, &rewards, pool.chain_pool_id, attempt, account),
+		reserve_payout(
+			&db,
+			&rewards,
+			pool.chain_pool_id,
+			attempt,
+			account,
+			Utc::now()
+		),
+		reserve_payout(
+			&db,
+			&rewards,
+			pool.chain_pool_id,
+			attempt,
+			account,
+			Utc::now()
+		),
 	);
 	let first = first.expect("the first direct reservation");
 	let retry = retry.expect("the direct retry");
@@ -515,6 +732,7 @@ async fn two_attempts_wait_for_each_other(db: Db) {
 		pool.chain_pool_id,
 		Uuid::new_v4(),
 		Uuid::new_v4(),
+		Utc::now(),
 	)
 	.await
 	.expect("the first reservation");
@@ -546,9 +764,16 @@ async fn a_retry_waits_for_the_stored_index(db: Db) {
 	let attempt = Uuid::new_v4();
 	let account = Uuid::new_v4();
 	let transaction = db.begin().await.expect("the first transaction");
-	let reserved = reserve_payout(&transaction, &rewards, pool.chain_pool_id, attempt, account)
-		.await
-		.expect("the first reservation");
+	let reserved = reserve_payout(
+		&transaction,
+		&rewards,
+		pool.chain_pool_id,
+		attempt,
+		account,
+		Utc::now(),
+	)
+	.await
+	.expect("the first reservation");
 	let retry = {
 		let db = db.clone();
 		let rewards = &rewards;
@@ -583,6 +808,7 @@ async fn the_account_cap_holds_under_contention(db: Db) {
 		pool.chain_pool_id,
 		Uuid::new_v4(),
 		account,
+		Utc::now(),
 	)
 	.await
 	.expect("the account's only win");
@@ -621,9 +847,16 @@ async fn linking_waits_for_the_uncommitted_reservation(db: &Db) {
 		.unwrap();
 	let signature = key.sign(challenge.message.as_bytes()).to_string();
 	let tx = db.begin().await.unwrap();
-	let reserved = reserve_payout(&tx, &rewards, pool.chain_pool_id, Uuid::new_v4(), account)
-		.await
-		.unwrap();
+	let reserved = reserve_payout(
+		&tx,
+		&rewards,
+		pool.chain_pool_id,
+		Uuid::new_v4(),
+		account,
+		Utc::now(),
+	)
+	.await
+	.unwrap();
 	let linking = link_payout_wallet(db, account, &address, &signature);
 	tokio::pin!(linking);
 	assert!(
