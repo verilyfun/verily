@@ -18,6 +18,7 @@
                 <data android:scheme="verily" android:host="r"/>
                 <data android:scheme="verily" android:host="link"/>
                 <data android:scheme="verily" android:host="actions"/>
+                <data android:scheme="verily" android:host="approve"/>
             </intent-filter>
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW"/>
@@ -26,6 +27,7 @@
                 <data android:scheme="https" android:host="verily.fun" android:pathPrefix="/r/"/>
                 <data android:scheme="https" android:host="verily.fun" android:path="/link"/>
                 <data android:scheme="https" android:host="verily.fun" android:pathPrefix="/actions/"/>
+                <data android:scheme="https" android:host="verily.fun" android:pathPrefix="/approve/"/>
             </intent-filter>
         </activity>
     </application>

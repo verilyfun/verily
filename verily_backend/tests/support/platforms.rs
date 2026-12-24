@@ -709,7 +709,8 @@ pub enum Outage {
 /// What Google's stand-in answers next.
 pub struct GoogleState {
 	pub strong: bool,
-	pub app_recognised: bool,
+	/// Play's `appRecognitionVerdict`.
+	pub app: &'static str,
 	pub apps_detected: Vec<&'static str>,
 	pub activity: &'static str,
 	pub outage: Option<Outage>,
@@ -726,7 +727,7 @@ impl FakeGoogle {
 	pub fn new() -> Arc<Self> {
 		Arc::new(Self(Mutex::new(GoogleState {
 			strong: false,
-			app_recognised: true,
+			app: "PLAY_RECOGNIZED",
 			apps_detected: Vec::new(),
 			activity: "LEVEL_1",
 			outage: None,
@@ -783,17 +784,18 @@ impl IntegrityDecoder for FakeGoogle {
 			if state.strong {
 				labels.push("MEETS_STRONG_INTEGRITY");
 			}
+			let mut app = json!({ "appRecognitionVerdict": state.app });
+			if state.app != "UNEVALUATED" {
+				app["certificateSha256Digest"] =
+					json!([URL_SAFE_NO_PAD.encode(RELEASE_CERTIFICATE)]);
+			}
 			Ok(json!({
 				"requestDetails": {
 					"requestPackageName": VERILY_ANDROID_PACKAGE_NAME,
 					"requestHash": token,
 					"timestampMillis": (now - Duration::seconds(1)).timestamp_millis().to_string(),
 				},
-				"appIntegrity": {
-					"appRecognitionVerdict":
-						if state.app_recognised { "PLAY_RECOGNIZED" } else { "UNRECOGNIZED_VERSION" },
-					"certificateSha256Digest": [URL_SAFE_NO_PAD.encode(RELEASE_CERTIFICATE)],
-				},
+				"appIntegrity": app,
 				"deviceIntegrity": {
 					"deviceRecognitionVerdict": labels,
 					"recentDeviceActivity": { "deviceActivityLevel": state.activity },

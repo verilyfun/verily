@@ -18,8 +18,6 @@ use leptoskit::query::MutateCallbacks;
 
 use crate::agents;
 use crate::agents::Access;
-use crate::agents::CATALOGUE;
-use crate::agents::PROGRESS;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
@@ -126,6 +124,17 @@ fn request_card(handle: &str, navigation: &Navigation) -> Element {
 	choices(handle, &details, decide.is_pending(), answer)
 }
 
+/// The buttons in order. Reading only starts from the least. Preparing comes
+/// first when asked for: it is what the person connected the agent to do, and
+/// each change still needs their phone.
+fn offered(levels: &[Access]) -> Vec<Access> {
+	let mut order = levels.to_vec();
+	if order.last() == Some(&Access::Create) {
+		order.reverse();
+	}
+	order
+}
+
 /// Each button is an explicit decision. No radio value defaults to approval.
 fn choices(
 	handle: &str,
@@ -134,7 +143,7 @@ fn choices(
 	answer: impl Fn(ConsentDecision) + Clone + Send + Sync + 'static,
 ) -> Element {
 	let l10n = use_l10n();
-	let access = Access::from_scopes(&details.scopes);
+	let requested = Access::requested(&details.scopes);
 	let mut body = View()
 		.class(theme::STACK)
 		.child(agents::identity(&details.app))
@@ -144,34 +153,25 @@ fn choices(
 				.returns_to_device
 				.then(|| chrome::Body(l10n.agent_device())),
 		);
-	if let Some(access) = access {
+	if let Some(levels) = requested {
+		let widest = levels[levels.len() - 1];
 		body = body
-			.child(chrome::Body(access.description(&l10n)))
-			.child(chrome::Muted(l10n.agent_limits()));
-		if access != Access::Progress {
+			.child(chrome::Body(widest.description(&l10n)))
+			.child(chrome::Muted(widest.limits(&l10n)));
+		for (index, level) in offered(&levels).into_iter().enumerate() {
 			let allow = answer.clone();
-			let decision = ConsentDecision::approve_scopes(handle, [CATALOGUE]);
-			body = body.child(chrome::Primary(
-				l10n.agent_allow_catalogue(),
-				move || allow(decision.clone()),
-				pending,
-				703,
-			));
-		}
-		if access != Access::Catalogue {
-			let allow = answer.clone();
-			let scopes = if access == Access::Both {
-				vec![CATALOGUE, PROGRESS]
-			} else {
-				vec![PROGRESS]
-			};
+			let scopes = levels
+				.iter()
+				.filter(|included| **included <= level)
+				.map(|included| included.scope());
 			let decision = ConsentDecision::approve_scopes(handle, scopes);
-			body = body.child(chrome::Quiet(
-				l10n.agent_allow_progress(),
-				move || allow(decision.clone()),
-				pending,
-				705,
-			));
+			let press = move || allow(decision.clone());
+			let label = level.allow(&l10n);
+			body = body.child(match index {
+				0 => chrome::Primary(label, press, pending, 703),
+				1 => chrome::Quiet(label, press, pending, 705),
+				_ => chrome::Quiet(label, press, pending, 707),
+			});
 		}
 	} else {
 		body = body.child(chrome::Body(l10n.agent_unknown()));
@@ -183,7 +183,7 @@ fn choices(
 			l10n.dialog_cancel(),
 			move || answer(deny.clone()),
 			pending,
-			707,
+			709,
 		))),
 	)
 }
@@ -194,6 +194,9 @@ mod tests {
 	use std::sync::Mutex;
 
 	use super::*;
+	use crate::agents::CATALOGUE;
+	use crate::agents::CREATE;
+	use crate::agents::PROGRESS;
 	use crate::agents::fixture::*;
 
 	fn request(scopes: &[&str]) -> ConsentRequest {
@@ -245,6 +248,37 @@ mod tests {
 			}
 			ui.tap(&button(label)).unwrap();
 			assert_eq!(*seen.lock().unwrap(), [expected]);
+		}
+	}
+
+	#[test]
+	fn an_agent_that_prepares_actions_says_so_and_can_be_allowed_less() {
+		let all = [CREATE, CATALOGUE, PROGRESS];
+		for (label, expected) in [
+			("Allow preparing actions", vec![CATALOGUE, PROGRESS, CREATE]),
+			("Allow actions and my progress", vec![CATALOGUE, PROGRESS]),
+			("Allow open actions only", vec![CATALOGUE]),
+		] {
+			let seen = Arc::new(Mutex::new(Vec::new()));
+			let answers = seen.clone();
+			let mut ui = tester(move || {
+				let answers = answers.clone();
+				choices("opaque", &request(&all), false, move |answer| {
+					answers.lock().unwrap().push(answer);
+				})
+			});
+			let tree = ui.tree();
+			assert!(tree.contains("until you confirm it on your phone"));
+			assert!(!tree.contains("can’t change anything") && !tree.contains(CREATE));
+			ui.tap(&button(label)).unwrap();
+			assert_eq!(
+				*seen.lock().unwrap(),
+				[ConsentDecision::approve_scopes("opaque", expected)]
+			);
+		}
+		let alone = tester(|| choices("opaque", &request(&[CREATE]), false, |_| panic!()));
+		for label in ["Allow actions and my progress", "Allow open actions only"] {
+			assert_eq!(alone.find_all(&button(label)).len(), 0, "{label}");
 		}
 	}
 
