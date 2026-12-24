@@ -176,27 +176,26 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 		.await?;
 
 	for mut row in CaptureWindowRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.expires_at.lt(now) & r.consumed_at.is_null())
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.consumed_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_capture_windows += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_capture_windows += 1;
 	}
 
+	// A recording may still arrive with a word that ran out during its upload,
+	// for as long as the recording itself is kept.
+	let word_cutoff = now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS);
 	for mut row in SpokenChallengeRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.expires_at.lt(word_cutoff) & r.bound_at.is_null())
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.bound_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_spoken_challenges += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_spoken_challenges += 1;
 	}
 
 	for mut row in ActionQrChallengeRow::query()

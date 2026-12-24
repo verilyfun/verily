@@ -15,6 +15,7 @@ use solana_kit_associated_token_account::AssociatedTokenSeeds;
 use solana_kit_associated_token_account::TOKEN_PROGRAM;
 use solana_kit_core::Address;
 use uuid::Uuid;
+use verily_api::MapCell;
 use verily_api::ProofKind;
 use verily_rewards::Gateway;
 use verily_rewards::RawAccount;
@@ -32,6 +33,7 @@ use verily_shared::RewardPoolView;
 use verily_shared::RewardTermsDraft;
 
 use crate::schema::NewActionPlace;
+use crate::schema::search_point;
 use crate::serve::catalogue::requirement_for;
 
 /// Central London: where the seeded actions are, for nearby search.
@@ -193,10 +195,7 @@ async fn create(db: &Db, rewards: &Rewards, seed: &SeedAction) -> Result<(), See
 		radius_meters: seed.radius_meters,
 		latitude: Some(seed.point.0),
 		longitude: Some(seed.point.1),
-		location: Some(leptoskit_db::geo::Geography(leptoskit_db::geo::Point::new(
-			seed.point.1,
-			seed.point.0,
-		))),
+		search_point: MapCell::rounded(seed.point.0, seed.point.1).map(search_point),
 	}
 	.insert(&tx)
 	.await?;

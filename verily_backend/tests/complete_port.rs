@@ -1040,6 +1040,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 #[tokio::test]
 async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key() {
 	use base64::Engine as _;
+	use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 
 	let rewards = std::sync::Arc::new(verily_backend::rewards::mount().unwrap());
 	let verification = std::sync::Arc::new(verily_backend::verification::mount().unwrap());
@@ -1084,10 +1085,7 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 		);
 		assert!(result.err().unwrap().to_string().contains(webhook_key));
 	}
-	b2_env.insert(
-		webhook_key.into(),
-		base64::engine::general_purpose::STANDARD.encode([0xfb; 32]),
-	);
+	b2_env.insert(webhook_key.into(), STANDARD.encode([0xfb; 32]));
 	// The abuse gate is on in production, and needs a secret of its own.
 	let no_abuse_secret = verily_backend::Backend::from_env_map(
 		rewards.clone(),
@@ -1099,10 +1097,7 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 	);
 	let refusal = no_abuse_secret.err().unwrap().to_string();
 	assert!(refusal.contains("VERILY_ABUSE_RISK_SALT"));
-	b2_env.insert(
-		"VERILY_ABUSE_RISK_SALT".into(),
-		base64::engine::general_purpose::STANDARD.encode([0x5c; 32]),
-	);
+	b2_env.insert("VERILY_ABUSE_RISK_SALT".into(), STANDARD.encode([0x5c; 32]));
 	let prod_no_signer = verily_backend::Backend::from_env_map(
 		rewards.clone(),
 		verification.clone(),
@@ -1115,13 +1110,46 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 	assert!(prod_no_signer.receipt_signer.is_none());
 	assert!(prod_no_signer.abuse_gate.is_some());
 
-	// Providing a real 32-byte base64url Ed25519 seed enables receipt signing.
-	let key_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x2a_u8; 32]);
-	b2_env.insert("VERILY_RECEIPT_SIGNING_PRIVATE_KEY".into(), key_b64);
-	let prod_with_signer =
-		verily_backend::Backend::from_env_map(rewards, verification, None, None, &b2_env, true)
-			.unwrap();
-	assert!(prod_with_signer.receipt_signer.is_some());
+	// A real 32-byte Ed25519 seed signs receipts in whichever base64 form it was
+	// written. These bytes encode differently in each.
+	let receipt_key = "VERILY_RECEIPT_SIGNING_PRIVATE_KEY";
+	let seed = [0xfb_u8; 32];
+	let expected = verily_backend::partner_http::ReceiptSigner::from_seed(
+		"verily-ed25519-1".into(),
+		seed,
+		Vec::new(),
+	)
+	.jwks();
+	let mut with_key = |value: &str| {
+		b2_env.insert(receipt_key.into(), value.into());
+		verily_backend::Backend::from_env_map(
+			rewards.clone(),
+			verification.clone(),
+			None,
+			None,
+			&b2_env,
+			true,
+		)
+	};
+	for engine in [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD] {
+		let backend = with_key(&format!(" {}\n", engine.encode(seed))).unwrap();
+		assert_eq!(backend.receipt_signer.unwrap().jwks(), expected);
+	}
+
+	// A key that is set but unusable, or public, stops the server instead of
+	// silently dropping every receipt.
+	for value in [
+		"not base64!".to_owned(),
+		STANDARD.encode([0xfb; 31]),
+		STANDARD.encode([0xfb; 64]),
+		STANDARD.encode([0x56; 32]),
+		STANDARD.encode(b"public-test-only-receipt-seed-00"),
+	] {
+		let error = with_key(&value).err().unwrap().to_string();
+		assert!(error.contains(receipt_key), "{error}");
+		assert!(!error.contains(&value), "an error never repeats a secret");
+	}
+	assert!(with_key(" ").unwrap().receipt_signer.is_none());
 }
 
 #[tokio::test]
