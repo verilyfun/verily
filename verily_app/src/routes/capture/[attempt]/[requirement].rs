@@ -112,9 +112,16 @@ fn preview_finished(
 	}
 }
 
-/// The digest the server gives a venue code.
-fn venue_code_digest(code: &str) -> String {
-	verily_shared::sha256_hex(code.trim().as_bytes())
+/// The digest the server gives a fix.
+fn location_digest(fix: &SubmitLocationProof) -> Option<String> {
+	let observation = verily_shared::LocationObservation {
+		latitude: fix.latitude,
+		longitude: fix.longitude,
+		accuracy_meters: fix.accuracy_meters,
+		captured_at_ms: fix.captured_at_ms,
+	};
+	let canonical = observation.canonical_json().ok()?;
+	Some(verily_shared::sha256_hex(canonical.as_bytes()))
 }
 
 fn discard(captured: RwSignal<Option<CapturedMediaInfo>>) {
@@ -272,9 +279,19 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		active_window.set(Some(window.clone()));
 		send_stored(window, client).await;
 	};
+	// Every submission waits for this, because the app may close at any point
+	// after the server has the proof.
+	let remember_sent = move |digest_hex: Option<String>| async move {
+		if let (Some(digest_hex), Some(window)) = (digest_hex, active_window.try_get().flatten()) {
+			host::remember_sent(&window, &digest_hex).await;
+		}
+	};
 	let submit_media = mutation(
 		&format!("{key}.submit_media"),
 		mutation_scope::<SubmitMediaProof>()
+			.with_on_mutate(move |_| {
+				remember_sent(captured.try_get().flatten().map(|media| media.sha256_hex))
+			})
 			.with_on_success_async(move |args| attest_stored(args.data, args.client))
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
@@ -314,14 +331,10 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				let phase = phase;
 				let plan = args.data;
 				async move {
-					let (Some(media), Some(window)) = (
-						captured.try_get().flatten(),
-						active_window.try_get().flatten(),
-					) else {
+					let Some(media) = captured.try_get().flatten() else {
 						phase.set(Phase::Failed);
 						return;
 					};
-					host::remember_sent(&window, &media.sha256_hex).await;
 					match host::upload_captured_file(
 						&media.capture_file_id,
 						&plan.upload_url,
@@ -363,6 +376,10 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let submit_qr = mutation(
 		&format!("{key}.submit_qr"),
 		mutation_scope::<SubmitQrProof>()
+			.with_on_mutate(move |args| {
+				let code = args.variables.code.trim();
+				remember_sent(Some(verily_shared::sha256_hex(code.as_bytes())))
+			})
 			.with_on_success_async(move |args| attest_stored(args.data, args.client))
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
@@ -370,6 +387,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let submit_motion = mutation(
 		&format!("{key}.submit_motion"),
 		mutation_scope::<SubmitMotionProof>()
+			.with_on_mutate(move |args| {
+				remember_sent(verily_shared::motion_trace_digest(
+					&args.variables.trace_json,
+				))
+			})
 			.with_on_success_async(move |args| attest_stored(args.data, args.client))
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
@@ -377,6 +399,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let submit_location = mutation(
 		&format!("{key}.submit_location"),
 		mutation_scope::<SubmitLocationProof>()
+			.with_on_mutate(move |args| remember_sent(location_digest(&args.variables)))
 			.with_on_success_async(move |args| attest_stored(args.data, args.client))
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
@@ -427,7 +450,6 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					match window.kind {
 						ProofKind::VenueCode => match host::scan_venue_qr(&window).await {
 							Ok(code) => {
-								host::remember_sent(&window, &venue_code_digest(&code)).await;
 								submit_qr.mutate(SubmitQrProof {
 									attempt_id: window.attempt_id,
 									requirement_id: window.requirement_id,
@@ -441,11 +463,6 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							let duration_ms = window.motion_duration_ms.unwrap_or(10_000);
 							match host::capture_motion_trace(&window, duration_ms).await {
 								Ok(trace_json) => {
-									if let Some(digest) =
-										verily_shared::motion_trace_digest(&trace_json)
-									{
-										host::remember_sent(&window, &digest).await;
-									}
 									submit_motion.mutate(SubmitMotionProof {
 										attempt_id: window.attempt_id,
 										requirement_id: window.requirement_id,
@@ -458,9 +475,6 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						}
 						ProofKind::Presence => match host::capture_location_fix(&window).await {
 							Ok(fix) => {
-								if let Some(digest) = fix.digest() {
-									host::remember_sent(&window, &digest).await;
-								}
 								submit_location.mutate(SubmitLocationProof {
 									attempt_id: window.attempt_id,
 									requirement_id: window.requirement_id,
@@ -648,11 +662,6 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 										};
 										let code = qr_code.get();
 										phase.set(Phase::Working);
-										let (sent, digest) =
-											(window.clone(), venue_code_digest(&code));
-										Executor::spawn_local(async move {
-											host::remember_sent(&sent, &digest).await;
-										});
 										submit_qr.mutate(SubmitQrProof {
 											attempt_id: window.attempt_id,
 											requirement_id: window.requirement_id,
@@ -1186,22 +1195,43 @@ mod tests {
 		assert_eq!(calls[0].variables.as_ref().unwrap().attempt_id, "attempt");
 	}
 
+	fn finishes(window: CaptureWindow) -> bool {
+		crate::test_runtime::install();
+		let answer = Arc::new(Mutex::new(None));
+		let told = Arc::clone(&answer);
+		Executor::spawn_local(async move {
+			let stored = window.stored.as_ref().unwrap();
+			let can = can_finish(&window, stored).await;
+			*told.lock().unwrap() = Some(can);
+		});
+		crate::test_runtime::settle();
+		answer.lock().unwrap().unwrap()
+	}
+
 	#[test]
 	fn a_phone_that_did_not_capture_the_proof_never_signs_it() {
-		crate::test_runtime::install();
-		// A test host has no record of any capture.
-		for needs_signature in [true, false] {
-			let window = stored_window(needs_signature);
-			let answer = Arc::new(Mutex::new(None));
-			let told = Arc::clone(&answer);
-			Executor::spawn_local(async move {
-				let stored = window.stored.as_ref().unwrap();
-				let can = can_finish(&window, stored).await;
-				*told.lock().unwrap() = Some(can);
-			});
-			crate::test_runtime::settle();
-			assert_eq!(*answer.lock().unwrap(), Some(!needs_signature));
-		}
+		assert!(!finishes(stored_window(true)));
+		assert!(finishes(stored_window(false)));
+	}
+
+	#[test]
+	fn a_venue_code_is_noted_before_it_is_sent() {
+		let (_, client) = press_twice(
+			Phase::PluginMissing,
+			Some(ProofKind::VenueCode),
+			"Send proof",
+		);
+		let scope = mutation_scope::<SubmitQrProof>();
+		assert!(client.mutation_states(&scope)[0].error.is_none());
+		// No server answers, so the code may or may not have been stored. The
+		// phone can still finish it, in the window it was typed for.
+		crate::test_runtime::settle();
+		assert!(client.mutation_states(&scope)[0].error.is_some());
+		let mut window = stored_window(true);
+		window.stored.as_mut().unwrap().digest_hex = verily_shared::sha256_hex(b"venue-code");
+		assert!(finishes(window.clone()));
+		window.challenge = "another window".into();
+		assert!(!finishes(window));
 	}
 
 	// Keep the committed controls but dispose their render, as a synchronous

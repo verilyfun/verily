@@ -206,10 +206,11 @@ sequenceDiagram
    answers with the window it was captured in and the stored digest (`stored`)
    instead of opening another. Only the person whose attempt it is gets it, and
    only until the window's own 30 minutes are up. No sensor opens and the
-   window stays consumed, so nothing but that signature can be added.
+   window stays consumed, so nothing but that signature can be added. An app
+   that stayed open still has its window, and may sign after the 30 minutes.
 
    The phone keeps a record of its last eight captures (challenge and digest) in
-   secure storage, written before each one is submitted, and signs a stored
+   secure storage, saved before each one is submitted, and signs a stored
    digest only when it is in that record. An iPhone's key belongs to the account
    and not to one window, so without this a clean iPhone could sign what another
    phone on the account uploaded. Any other phone says it can't vouch for the

@@ -9,6 +9,8 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::model::CaptureWindow;
+
 /// Older captures make way, which keeps the record within one secure entry.
 const KEPT: usize = 8;
 
@@ -28,12 +30,15 @@ impl SentCaptures {
 		serde_json::from_slice(bytes).unwrap_or_default()
 	}
 
+	/// One window can have several: a code typed again after a lost answer, say.
+	/// Only the server knows which of them it stored.
 	fn add(&mut self, challenge: &str, digest_hex: &str) {
-		self.0.retain(|sent| sent.challenge != challenge);
-		self.0.push(Sent {
+		let sent = Sent {
 			challenge: challenge.to_owned(),
-			digest_hex: digest_hex.to_owned(),
-		});
+			digest_hex: digest_hex.to_ascii_lowercase(),
+		};
+		self.0.retain(|earlier| *earlier != sent);
+		self.0.push(sent);
 		let extra = self.0.len().saturating_sub(KEPT);
 		self.0.drain(..extra);
 	}
@@ -45,49 +50,71 @@ impl SentCaptures {
 	}
 }
 
+/// Notes that this phone is sending `digest_hex` as its capture in `window`.
+/// Finish this before sending: the app may close at any point after that. A
+/// phone that cannot keep the note can still sign until then.
+pub async fn remember_sent(window: &CaptureWindow, digest_hex: &str) {
+	let mut captures = store::read().await;
+	captures.add(&window.challenge, digest_hex);
+	store::write(&captures).await;
+}
+
+/// Whether this phone captured `digest_hex` in `window`.
+pub async fn sent_from_here(window: &CaptureWindow, digest_hex: &str) -> bool {
+	store::read().await.contains(&window.challenge, digest_hex)
+}
+
+/// The phone's secure storage.
 #[cfg(all(feature = "native", target_arch = "wasm32"))]
 mod store {
 	use leptoskit_plugin_secure_store::Key;
 	use leptoskit_plugin_secure_store::guest::SecureStore;
 
 	use super::SentCaptures;
-	use crate::model::CaptureWindow;
 
-	fn key() -> Option<Key<'static>> {
-		Key::new("verily", "sent-captures").ok()
+	fn entry() -> Option<(SecureStore, Key<'static>)> {
+		let key = Key::new("verily", "sent-captures").ok()?;
+		Some((SecureStore::new().ok()?, key))
 	}
 
-	async fn read(store: SecureStore, key: Key<'_>) -> SentCaptures {
+	pub(super) async fn read() -> SentCaptures {
+		let Some((store, key)) = entry() else {
+			return SentCaptures::default();
+		};
 		let stored = store.get(key).await.ok().flatten();
 		stored.map_or_else(SentCaptures::default, |bytes| SentCaptures::decode(&bytes))
 	}
 
-	/// A phone that cannot keep the record can still sign until the app closes.
-	pub(in crate::host) async fn remember(window: &CaptureWindow, digest_hex: &str) {
-		let (Ok(store), Some(key)) = (SecureStore::new(), key()) else {
-			return;
-		};
-		let mut captures = read(store, key).await;
-		captures.add(&window.challenge, digest_hex);
-		if let Ok(bytes) = serde_json::to_vec(&captures) {
+	pub(super) async fn write(captures: &SentCaptures) {
+		if let Some((store, key)) = entry()
+			&& let Ok(bytes) = serde_json::to_vec(captures)
+		{
 			let _ = store.set(key, &bytes).await;
 		}
 	}
-
-	pub(in crate::host) async fn contains(window: &CaptureWindow, digest_hex: &str) -> bool {
-		let (Ok(store), Some(key)) = (SecureStore::new(), key()) else {
-			return false;
-		};
-		read(store, key)
-			.await
-			.contains(&window.challenge, digest_hex)
-	}
 }
 
-#[cfg(all(feature = "native", target_arch = "wasm32"))]
-pub(super) use store::contains;
-#[cfg(all(feature = "native", target_arch = "wasm32"))]
-pub(super) use store::remember;
+/// Only a phone can sign, so nothing here has to outlive the page.
+#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+mod store {
+	use std::cell::RefCell;
+	use std::future::ready;
+
+	use super::SentCaptures;
+
+	thread_local! {
+		static SENT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+	}
+
+	pub(super) fn read() -> impl Future<Output = SentCaptures> + Send {
+		ready(SENT.with_borrow(|bytes| SentCaptures::decode(bytes)))
+	}
+
+	pub(super) fn write(captures: &SentCaptures) -> impl Future<Output = ()> + Send {
+		SENT.set(serde_json::to_vec(captures).unwrap_or_default());
+		ready(())
+	}
+}
 
 #[cfg(test)]
 mod tests {
@@ -103,10 +130,13 @@ mod tests {
 		assert!(!captures.contains("window-a", "bb22"));
 		assert!(!captures.contains("window-c", "aa11"));
 
-		// Sending again in the same window replaces what it sent before.
+		// The server may have stored either of two sent in one window.
 		captures.add("window-a", "cc33");
-		assert!(!captures.contains("window-a", "aa11"));
+		assert!(captures.contains("window-a", "aa11"));
 		assert!(captures.contains("window-a", "cc33"));
+		// Sending the same one again takes no more room.
+		captures.add("window-a", "AA11");
+		assert_eq!(captures.0.len(), 3);
 	}
 
 	#[test]
