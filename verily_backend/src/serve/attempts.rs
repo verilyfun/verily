@@ -85,8 +85,8 @@ const WINDOWS_PER_HOUR: u64 = 10;
 /// one is final. Each answer tells inside from outside, so more of them would
 /// help someone guess where the exact place is.
 const CHECKS_OUTSIDE: u32 = 5;
-/// The most place checks to compare a new one with. Nobody takes as many in the
-/// time that a journey needs, so a person looks at proof from someone who did.
+/// The most place checks someone can take in the time that a journey needs before
+/// a person looks at their proof. It is also the most to compare a new one with.
 const MOST_CHECKS: usize = 100;
 /// Confidence a model must reach when one is configured. The default
 /// verifier is a person, so this only matters in a model mode.
@@ -312,6 +312,7 @@ pub async fn issue_spoken_challenge(
 	}
 }
 
+/// The proof's open window, for a capture that wasn't taken before it.
 async fn open_window(
 	connection: &impl Read,
 	attempt: &Attempt,
@@ -319,7 +320,21 @@ async fn open_window(
 	now: DateTime<Utc>,
 	captured_at: DateTime<Utc>,
 ) -> rpc::Result<CaptureWindowRow> {
-	let window = CaptureWindowRow::query()
+	let window = unused_window(connection, attempt, requirement_key, now).await?;
+	if verily_verification::capture::captured_before_window(captured_at, window.opened_at) {
+		return Err(rpc::Error::invalid("captureWindowClosed"));
+	}
+	Ok(window)
+}
+
+/// The newest window of this proof that nothing has used and is still open.
+async fn unused_window(
+	connection: &impl Read,
+	attempt: &Attempt,
+	requirement_key: &str,
+	now: DateTime<Utc>,
+) -> rpc::Result<CaptureWindowRow> {
+	CaptureWindowRow::query()
 		.filter(|row| {
 			row.attempt_id.eq(attempt.id)
 				& row.participant_id.eq(attempt.participant_id)
@@ -331,14 +346,7 @@ async fn open_window(
 		.first(connection)
 		.await
 		.map_err(db)?
-		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
-	if captured_at < window.opened_at
-		&& verily_verification::capture::captured_before_window(captured_at, window.opened_at)
-	{
-		return Err(rpc::Error::invalid("captureWindowClosed"));
-	}
-
-	Ok(window)
+		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))
 }
 
 /// Pins the digest of a live capture to this attempt's proof.
@@ -912,7 +920,9 @@ pub async fn submit_location_proof(
 	{
 		return Ok(PlaceCheck::Again(retry));
 	}
-	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, captured_at).await?;
+	let mut window = unused_window(cx.tx(), &attempt, &requirement_key, now).await?;
+	let too_old =
+		verily_verification::capture::captured_before_window(captured_at, window.opened_at);
 
 	let place = super::catalogue::place_for(cx.tx(), action.id).await?;
 	let target_coords = requirement
@@ -929,6 +939,7 @@ pub async fn submit_location_proof(
 	let max_accuracy_meters = requirement.max_accuracy_meters.unwrap_or(100.0);
 
 	let decision = match (target_coords, radius_meters) {
+		_ if too_old => verily_verification::location::LocationDecision::too_old(),
 		(Some(target), Some(radius)) if radius > 0.0 => {
 			let policy = verily_verification::location::LocationPolicy::default();
 			let since = now - policy.lookback();
@@ -947,7 +958,7 @@ pub async fn submit_location_proof(
 				&others,
 			)
 			.map_err(|_| rpc::Error::invalid("invalidLocation"))?;
-			if decision.status == EvidenceDecisionStatus::Accepted && others.len() > MOST_CHECKS {
+			if decision.status == EvidenceDecisionStatus::Accepted && others.len() >= MOST_CHECKS {
 				verily_verification::location::LocationDecision {
 					status: EvidenceDecisionStatus::ManualReview,
 					verifier_type: "location-risk",
@@ -1054,8 +1065,8 @@ async fn refused_checks(
 }
 
 /// The person's other positions since `since`, whether their checks counted or
-/// not, with how far each is from `current_coords`. One more than
-/// [`MOST_CHECKS`] means that there are too many to know them all.
+/// not, with how far each is from `current_coords`. It stops at the newest
+/// [`MOST_CHECKS`].
 async fn other_positions(
 	connection: &impl Read,
 	participant: Id<AuthAccount>,
@@ -1069,7 +1080,7 @@ async fn other_positions(
 				& row.place_observation.is_not_null()
 		})
 		.order_by(|row| row.consumed_at.desc())
-		.limit(MOST_CHECKS as u64 + 1)
+		.limit(MOST_CHECKS as u64)
 		.all(connection)
 		.await
 		.map_err(db)?;
@@ -1568,6 +1579,7 @@ async fn settle_in_transaction(
 		super::external::requirement(&requirements)?;
 	}
 	let mut decisions = Vec::new();
+	let mut missing = false;
 	for requirement in requirements
 		.iter()
 		.filter(|requirement| requirement.is_required)
@@ -1578,7 +1590,8 @@ async fn settle_in_transaction(
 				.ok_or_else(|| rpc::Error::conflict("missingProof"))?
 		} else {
 			let Some(row) = evidence_for(connection, attempt, requirement).await? else {
-				return Ok(prev_status);
+				missing = true;
+				break;
 			};
 			if !proof_matches(backend, requirement.kind, &row.kind, &row.provenance_level) {
 				return Err(rpc::Error::conflict("reviewClosed"));
@@ -1593,6 +1606,12 @@ async fn settle_in_transaction(
 			return Err(rpc::Error::conflict("reviewClosed"));
 		}
 		decisions.push(latest_decision(connection, id).await?);
+	}
+	if missing {
+		if !place_refused(connection, backend, attempt, &requirements).await? {
+			return Ok(prev_status);
+		}
+		decisions = vec![Some(EvidenceDecisionStatus::Rejected)];
 	}
 
 	let now = Utc::now();
@@ -1638,6 +1657,36 @@ async fn settle_in_transaction(
 		notify_attempt_outcome(connection, backend, &action, attempt, status).await?;
 	}
 	Ok(status)
+}
+
+/// Whether a place check that the attempt needs was refused for good. Nothing
+/// can change that, so the person isn't asked for the proof still missing.
+async fn place_refused(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	requirements: &[ActionRequirementView],
+) -> rpc::Result<bool> {
+	for requirement in requirements.iter().filter(|requirement| {
+		requirement.is_required && requirement.kind == ActionRequirementKind::Location
+	}) {
+		let Some(proof) = evidence_for(connection, attempt, requirement).await? else {
+			continue;
+		};
+		if latest_decision(connection, proof.id).await? == Some(EvidenceDecisionStatus::Rejected)
+			&& proof_matches(
+				backend,
+				requirement.kind,
+				&proof.kind,
+				&proof.provenance_level,
+			)
+			&& (allows_unsigned_capture(backend)
+				|| has_bound_capture(connection, attempt, requirement, proof.id).await?)
+		{
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 /// Stamps matching partner [`crate::schema::VerificationRequestRow`] entries with

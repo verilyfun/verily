@@ -633,7 +633,8 @@ and leaves the attempt open. The app says why, and the person checks again in a
 new window with a new challenge.
 
 - An attempt may check in from outside the area five times. The fifth is final:
-  it becomes the attempt's proof and the attempt is rejected. Every such answer
+  it becomes the attempt's proof and the attempt is rejected at once, even if
+  other proof is still missing, because nothing can change it. Every such answer
   tells inside from outside, so more of them would help someone find the exact
   place or try made-up positions. A check that is too vague or badly timed is
   refused before the distance counts, so it doesn't use one up.
