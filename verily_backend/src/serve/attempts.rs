@@ -73,6 +73,7 @@ use super::name;
 use super::parse_id;
 use super::require_active;
 use super::requirements;
+use crate::events::REQUEST_COMPLETED;
 use crate::schema::AppAttestKeyRow;
 use crate::schema::Appeal;
 use crate::schema::Attempt;
@@ -88,6 +89,8 @@ use crate::schema::NewEvidenceVerificationJobRow;
 use crate::schema::NewSpokenChallengeRow;
 use crate::schema::SpokenChallengeRow;
 
+#[cfg(all(test, debug_assertions))]
+mod partner_event_tests;
 #[cfg(all(test, debug_assertions))]
 mod settlement_tests;
 
@@ -1773,13 +1776,8 @@ async fn settle_in_transaction(
 	Ok(status)
 }
 
-/// Stamps matching partner [`crate::schema::VerificationRequestRow`] entries with
-/// a signed Ed25519 JWS receipt and enqueues signed webhook deliveries
-/// (`attempt.verified` / `attempt.rejected`).
-#[allow(
-	clippy::too_many_lines,
-	reason = "stamps partner verification requests with JWS receipts and enqueues deduplicated webhooks"
-)]
+/// Signs a receipt for each partner [`crate::schema::VerificationRequestRow`]
+/// this attempt answers, then queues the events partner Apps get about it.
 pub(crate) async fn notify_attempt_outcome(
 	connection: &impl Connection,
 	backend: &Backend,
@@ -1787,15 +1785,14 @@ pub(crate) async fn notify_attempt_outcome(
 	attempt: &Attempt,
 	status: AttemptStatus,
 ) -> Result<(), rpc::Error> {
-	let (status_str, event_type) = match status {
-		AttemptStatus::Verified => ("verified", "attempt.verified"),
-		AttemptStatus::Rejected => ("rejected", "attempt.rejected"),
+	let status_str = match status {
+		AttemptStatus::Verified => "verified",
+		AttemptStatus::Rejected => "rejected",
 		_ => return Ok(()),
 	};
 	let now = Utc::now();
-	let mut notified_apps = std::collections::HashSet::new();
+	let mut told = Vec::new();
 
-	// 1. Stamp any matching partner-initiated verification requests.
 	let requests = crate::schema::VerificationRequestRow::query()
 		.filter(|r| {
 			r.action_id.eq(attempt.action_id)
@@ -1861,83 +1858,23 @@ pub(crate) async fn notify_attempt_outcome(
 			continue;
 		}
 
-		if let Some(app_row) = app
-			&& app_row.active
-			&& app_row.webhook_url.is_some()
-			&& notified_apps.insert(app_row.id)
-		{
-			let payload = serde_json::json!({
-				"event": event_type,
-				"requestId": req.id.to_string(),
-				"attemptId": attempt.id.to_string(),
-				"actionId": attempt.action_id.to_string(),
-				"externalSubject": req.external_subject,
+		if let Some(app) = app {
+			let mut data = serde_json::json!({
+				"request": req.id.to_string(),
 				"status": status_str,
-				"receipt": signed_receipt,
-				"occurredAt": now.to_rfc3339(),
 			});
-			crate::schema::NewVerilyAppWebhookDeliveryRow {
-				app_id: app_row.id,
-				event_type: event_type.to_owned(),
-				payload_json: payload.to_string(),
-				status: "pending".to_owned(),
-				attempts: 0,
-				last_status_code: None,
-				next_attempt_at: now,
+			if let Some(receipt) = signed_receipt {
+				data["receipt"] = receipt.into();
 			}
-			.insert(connection)
-			.await
-			.map_err(db)?;
+			let fact = format!("{}:{status_str}", req.id);
+			crate::events::record(connection, &app, REQUEST_COMPLETED, &fact, &data)
+				.await
+				.map_err(db)?;
+			told.push(app.id);
 		}
 	}
 
-	// 2. Creator ownership alone does not authorize sharing an attempt.
-	let rules = requirements(action)?;
-	let confirming_app = rules
-		.iter()
-		.find(|r| r.kind == ActionRequirementKind::ExternalApp);
-	let creator_id = Id::<AuthAccount>::from_uuid(action.creator_id);
-	let creator_apps = crate::schema::VerilyAppRow::query()
-		.filter(|a| a.owner_id.eq(creator_id))
-		.all(connection)
-		.await
-		.map_err(db)?;
-	for app_row in creator_apps {
-		if confirming_app.is_some_and(|rule| rule.app_id != Some(app_row.id.uuid())) {
-			continue;
-		}
-		if !app_row.active || app_row.webhook_url.is_none() || !notified_apps.insert(app_row.id) {
-			continue;
-		}
-		let Some(link) = crate::jobs::creator_link(connection, &app_row, attempt)
-			.await
-			.map_err(db)?
-		else {
-			continue;
-		};
-		let payload = serde_json::json!({
-			"event": event_type,
-			"attemptId": attempt.id.to_string(),
-			"actionId": attempt.action_id.to_string(),
-			"externalUserId": link.external_user_id,
-			"status": status_str,
-			"occurredAt": now.to_rfc3339(),
-		});
-		crate::schema::NewVerilyAppWebhookDeliveryRow {
-			app_id: app_row.id,
-			event_type: event_type.to_owned(),
-			payload_json: payload.to_string(),
-			status: "pending".to_owned(),
-			attempts: 0,
-			last_status_code: None,
-			next_attempt_at: now,
-		}
-		.insert(connection)
-		.await
-		.map_err(db)?;
-	}
-
-	Ok(())
+	crate::events::attempt_settled(connection, action, attempt, &told).await
 }
 
 /// When the server stored the last of `proofs`, or `None` without any.

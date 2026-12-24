@@ -18,6 +18,7 @@
 #![recursion_limit = "256"]
 
 mod auth;
+pub mod events;
 pub mod jobs;
 pub mod mail;
 pub mod map_land;
