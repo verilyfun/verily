@@ -209,7 +209,7 @@ fn proof(
 			}
 			if let Some(check) = local_check {
 				lines.push(l10n.approve_looks_for(&quick_name(check.task, &check.label)));
-				lines.push(l10n.editor_quick_check_score(percent(check.min_score)));
+				lines.push(l10n.approve_score(&percent(check.min_score)));
 				if rule.kind != ProofKind::Photo {
 					lines.push(l10n.editor_quick_check_frames(check.min_frames));
 				}
@@ -244,12 +244,14 @@ fn proof(
 	row(&rule.title, lines, seed)
 }
 
-#[allow(
-	clippy::cast_possible_truncation,
-	reason = "a share of one, as a whole number of percent"
-)]
-fn percent(share: f64) -> i64 {
-	(share * 100.0).round() as i64
+/// A share of one as a percentage, with the decimals it has. The person signs
+/// the limit itself, so it isn't rounded. Ten decimals only hide what the
+/// multiplication adds.
+fn percent(share: f64) -> String {
+	format!("{:.10}", share * 100.0)
+		.trim_end_matches('0')
+		.trim_end_matches('.')
+		.to_owned()
 }
 
 fn kind_name(kind: ProofKind, l10n: &L10n) -> &'static str {
@@ -576,12 +578,26 @@ mod tests {
 			app_name: None,
 		};
 		assert!(!edit.is_complete(), "a phone could not name the draft");
-		edit.set_current_title(Some("First words".into()));
+		edit.set_action("act".into(), "First words".into());
 		assert!(edit.is_complete());
 		let ui = tester(move || details(&edit));
 		let tree = ui.tree();
 		assert!(tree.contains("Replaces your draft “First words”"));
 		assert!(tree.contains("Fill a bag of litter"));
+	}
+
+	#[test]
+	fn a_score_limit_is_shown_as_it_is() {
+		for (share, shown) in [
+			(0.3, "30"),
+			(0.55, "55"),
+			(0.554, "55.4"),
+			(0.5555, "55.55"),
+			(0.99, "99"),
+			(1.0, "100"),
+		] {
+			assert_eq!(percent(share), shown);
+		}
 	}
 
 	#[test]

@@ -4517,6 +4517,16 @@
       }
     }
   },
+  "approveScore": "How sure: {percent}%",
+  "@approveScore": {
+    "description": "The lowest score a quick check accepts, exactly as the change says it.",
+    "placeholders": {
+      "percent": {
+        "type": "String",
+        "example": "55.4"
+      }
+    }
+  },
   "approveRecording": "{shortest} to {longest} seconds long",
   "@approveRecording": {
     "description": "How long a recording has to be.",

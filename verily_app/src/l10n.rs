@@ -1015,6 +1015,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Confirm on your phone`
 	fn approve_scan_title(&self) -> &'static str;
+	/// The lowest score a quick check accepts, exactly as the change says it.
+	///
+	/// `How sure: {percent}%`
+	fn approve_score(&self, percent: &str) -> String;
 	/// Button that opens sign-in in the browser to read the request.
 	///
 	/// `Sign in here instead`
@@ -6499,6 +6503,9 @@ impl Messages for En {
 	}
 	fn approve_scan_title(&self) -> &'static str {
 		"Confirm on your phone"
+	}
+	fn approve_score(&self, percent: &str) -> String {
+		format!("How sure: {percent}%")
 	}
 	fn approve_sign_in(&self) -> &'static str {
 		"Sign in here instead"
