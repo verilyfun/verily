@@ -594,13 +594,18 @@ builds of the runtime.
   dangerous activity, privacy, and fraud hold the target at once, until a
   person decides; the other categories wait without a hold. One account may
   file 20 reports a day about any one other account.
+  - Once staff clear a report, its sender can't hold the same target again: a
+    new report from them waits without a hold, and the same report returns the
+    case that was already decided.
+  - A report never holds an App by itself, because that would stop every
+    person and partner who uses it. Only a staff decision does.
   - A hold on an action covers every revision. It blocks publishing, resuming,
     new attempts, new proof, and completion, and removes the action from
     discovery and from the agent tools. Participants are told only that the
     action is unavailable.
   - Reviewers see the report and its audit trail; the owner sees the decision
-    but never who reported it. Nobody decides a case they reported or one about
-    themselves.
+    but never who reported it. Nobody opens the staff view of a case they
+    reported or one about themselves, and nobody decides one.
   - The owner may appeal a decision once, within seven days. The hold stays
     while they wait, and someone other than the original reviewer decides.
   - The audit trail is append-only: a trigger rejects UPDATE and DELETE.
