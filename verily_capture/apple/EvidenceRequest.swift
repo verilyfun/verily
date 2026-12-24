@@ -6,7 +6,7 @@ enum EvidenceKind: UInt32, Sendable {
 
     init?(mime: String) {
         switch mime {
-        case "image/jpeg", "image/png", "image/webp": self = .photo
+        case "image/jpeg", "image/png", "image/heic", "image/webp": self = .photo
         case "video/mp4", "video/quicktime", "video/webm": self = .video
         case "audio/mp4", "audio/m4a", "audio/aac", "audio/wav", "audio/ogg", "audio/webm": self = .audio
         default: return nil
@@ -56,7 +56,7 @@ struct ReviewLink: Sendable {
         guard let parts = URLComponents(string: raw, encodingInvalidCharacters: false),
               let url = parts.url, url.absoluteString == raw, parts.user == nil, parts.password == nil,
               parts.fragment == nil, parts.percentEncodedHost == parts.host, let items = parts.queryItems,
-              ["jpg", "png", "webp", "mov", "mp4", "webm", "m4a", "aac", "wav", "ogg", "weba"]
+              ["jpg", "png", "heic", "webp", "mov", "mp4", "webm", "m4a", "aac", "wav", "ogg", "weba"]
                 .contains(url.pathExtension) else { throw PluginError.invalidArgument }
         var query = [String: String]()
         for item in items {
@@ -73,7 +73,7 @@ struct ReviewLink: Sendable {
         self.kind = kind
         self.version = version
         #if DEBUG
-        let localPath = #/\/_verily/local-evidence/evidence/[A-Za-z0-9_/-]+\.[a-z0-9]+/#
+        let localPath = #/\/_verily/local-evidence/action-evidence/[A-Za-z0-9_/-]+\.[a-z0-9]+/#
         if parts.scheme == "http", let host = parts.host, ["localhost", "127.0.0.1", "[::1]"].contains(host),
            parts.port == 8184, query.count == 3, query["expires"] == String(milliseconds),
            query["signature"]?.wholeMatch(of: /[A-Za-z0-9_-]{43}/) != nil,
@@ -93,7 +93,8 @@ struct ReviewLink: Sendable {
     private static func signedExpiry(_ parts: URLComponents, _ query: [String: String]) throws -> Date {
         guard parts.scheme == "https", parts.port == nil, let host = parts.host,
               let match = host.wholeMatch(of: /s3\.([a-z0-9-]+)\.backblazeb2\.com/),
-              parts.percentEncodedPath.wholeMatch(of: #/\/[A-Za-z0-9-]+/evidence/[A-Za-z0-9_/-]+\.[a-z0-9]+/#) != nil,
+              parts.percentEncodedPath
+                .wholeMatch(of: #/\/[A-Za-z0-9-]+/action-evidence/[A-Za-z0-9_/-]+\.[a-z0-9]+/#) != nil,
               query.count == 7, query["X-Amz-Algorithm"] == "AWS4-HMAC-SHA256",
               query["X-Amz-SignedHeaders"] == "host",
               query["X-Amz-Signature"]?.wholeMatch(of: /[a-f0-9]{64}/) != nil,

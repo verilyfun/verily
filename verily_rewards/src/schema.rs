@@ -26,7 +26,7 @@ pub struct ActionRow {
 	pub action_key: String,
 	/// Revision the client must send back.
 	pub revision: i64,
-	/// `draft`, `active`, `paused`, or `completed`.
+	/// `draft`, `active`, `paused`, `completed`, or `private`.
 	#[db(max_len = 32)]
 	pub status: String,
 	/// Title.
@@ -131,7 +131,8 @@ pub struct RewardPoolRow {
 	audit,
 	unique(pool_id, payout_index),
 	unique(attempt_id),
-	index(account_id)
+	index(account_id),
+	index(status, reported_at)
 )]
 pub struct RewardPayoutRow {
 	/// Row id.
@@ -165,6 +166,8 @@ pub struct RewardPayoutRow {
 	pub person_accepted_by: Option<Uuid>,
 	/// Last time a release may be sent.
 	pub payable_until: Timestamp,
+	/// When a released payout was reported to the creator's partner Apps.
+	pub reported_at: Option<Timestamp>,
 	/// When the row was created.
 	pub created_at: Timestamp,
 	/// When the row was last saved.

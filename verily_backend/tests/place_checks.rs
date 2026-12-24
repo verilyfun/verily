@@ -51,6 +51,7 @@ async fn action_with(
 		motion: None,
 		latitude: Some(latitude),
 		longitude: Some(longitude),
+		..DraftInput::blank()
 	};
 	let saved = world
 		.call(&creator.identity, SaveAction { draft })
@@ -91,10 +92,9 @@ impl<'a> Visit<'a> {
 			attempt_id: self.attempt_id.clone(),
 			requirement_id: self.requirement_id.clone(),
 		};
-		self.world
-			.call(&self.person.identity, window)
-			.await
-			.unwrap();
+		let window = self.world.call(&self.person.identity, window).await;
+		// A check that didn't count stored nothing to pick up again.
+		assert_eq!(window.unwrap().stored, None);
 	}
 
 	fn fix(&self, (latitude, longitude): (f64, f64), accuracy_meters: f64) -> SubmitLocationProof {

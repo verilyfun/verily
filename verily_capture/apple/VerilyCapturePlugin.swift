@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMotion
 import Foundation
 import LeptosKitBridge
+import UIKit
 
 /// Verily live capture plugin for iOS (`"verily-capture"`).
 ///
@@ -104,6 +105,8 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         guard recorder.record(forDuration: Double(seconds)) else { throw PluginError.native }
         audioRecorder = recorder
         audioFile = file
+        // A phone locks itself when nobody touches it, and that ends the recording.
+        UIApplication.shared.isIdleTimerDisabled = true
         return Data()
     }
 
@@ -111,6 +114,7 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         guard data.isEmpty, let recorder = audioRecorder, let file = audioFile else {
             throw PluginError.invalidArgument
         }
+        UIApplication.shared.isIdleTimerDisabled = false
         recorder.stop()
         audioRecorder = nil
         audioFile = nil
@@ -209,7 +213,10 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         closed = true
         viewer?.cancel()
         camera?.fail(.cancelled)
-        audioRecorder?.stop()
+        if let audioRecorder {
+            UIApplication.shared.isIdleTimerDisabled = false
+            audioRecorder.stop()
+        }
         audioRecorder = nil
         audioFile = nil
         captures.removeAll()

@@ -173,6 +173,42 @@ async fn nobody_signed_out_reviews_or_appeals() {
 }
 
 #[tokio::test]
+async fn a_reviewer_is_told_the_word_in_the_recording_and_not_a_later_one() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let attempt = pending_attempt(&world, &ada, "squats").await;
+	let db = world.db.system("read the recorded word");
+	let bound = verily_backend::schema::SpokenChallengeRow::query()
+		.one(&db)
+		.await
+		.unwrap();
+	assert!(bound.bound_at.is_some());
+	verily_backend::schema::NewSpokenChallengeRow {
+		attempt_id: leptoskit_db::Id::from_uuid(attempt.parse().unwrap()),
+		participant_id: ada.account(),
+		requirement_id: bound.requirement_id.clone(),
+		word: "never-recorded".into(),
+		issued_at: chrono::Utc::now(),
+		expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+		bound_at: None,
+	}
+	.insert(&db)
+	.await
+	.unwrap();
+
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	let recording = queue
+		.iter()
+		.find(|row| row.kind == ProofKind::Video)
+		.unwrap();
+	assert_eq!(recording.spoken_word.as_deref(), Some(bound.word.as_str()));
+	assert!(!recording.instructions.is_empty());
+}
+
+#[tokio::test]
 async fn only_reviewers_see_the_queue_and_never_their_own_proof() {
 	let world = world().await;
 	world.seed().await;
@@ -199,7 +235,17 @@ async fn only_reviewers_see_the_queue_and_never_their_own_proof() {
 	world.grant_reviewer(&rex).await;
 	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
 	assert_eq!(queue.len(), 2, "both proofs wait for a person");
-	assert!(queue.iter().all(|row| row.needs_person));
+	for row in &queue {
+		let reason = if row.kind == ProofKind::Photo {
+			"verifier_unavailable"
+		} else {
+			"needs_review"
+		};
+		assert_eq!(row.reason, reason);
+	}
+	assert!(queue.iter().all(|row| row.action.contains("Westminster")));
+	assert!(queue.iter().all(|row| !row.instructions.is_empty()));
+	assert!(queue.iter().all(|row| row.spoken_word.is_none()));
 	assert!(queue.iter().any(|row| row.kind == ProofKind::Photo));
 	assert!(queue.iter().any(|row| row.kind == ProofKind::Presence));
 	let location = queue
@@ -662,6 +708,7 @@ async fn a_wallet_first_hold_needs_another_granted_reviewer_and_keeps_its_recipi
 		pool.chain_pool_id,
 		Uuid::new_v4(),
 		ada.account().uuid(),
+		chrono::Utc::now(),
 	)
 	.await
 	.unwrap();
@@ -711,6 +758,7 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 			pools[index % 2].chain_pool_id,
 			Uuid::new_v4(),
 			account,
+			chrono::Utc::now(),
 		)
 		.await
 		.unwrap();
@@ -765,6 +813,7 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 			pool.chain_pool_id,
 			Uuid::new_v4(),
 			ada.account().uuid(),
+			chrono::Utc::now(),
 		)
 		.await
 		.unwrap();
@@ -822,6 +871,7 @@ async fn recovery_rotates_a_full_batch_of_rolled_back_releases() {
 			pool.chain_pool_id,
 			Uuid::new_v4(),
 			Uuid::new_v4(),
+			chrono::Utc::now(),
 		)
 		.await
 		.unwrap();
@@ -1279,6 +1329,7 @@ async fn above_threshold_appeal_needs_a_scoped_reviewer() {
 		pool.chain_pool_id,
 		attempt.id.uuid(),
 		case.participant.account().uuid(),
+		chrono::Utc::now(),
 	)
 	.await
 	.unwrap();

@@ -4,6 +4,7 @@
 //! proof in it. A model verdict is not this: a decision here is a person's,
 //! and it is the only path that accepts proof the verifier sent to review.
 
+use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Connection;
 use leptoskit_db::Dialect;
@@ -22,11 +23,16 @@ use verily_rewards::schema::RewardPayoutRow;
 use verily_shared::ActionRequirementKind;
 use verily_shared::EvidenceDecisionStatus;
 use verily_shared::RewardPayoutStatus;
+use verily_verification::evidence::stored_for;
 
 use super::Backend;
+use super::attempts::answers;
+use super::attempts::decision_history;
+use super::attempts::decision_status;
 use super::attempts::is_media;
 use super::attempts::latest_decision;
 use super::attempts::owned_attempt;
+use super::attempts::proof_received_at;
 use super::attempts::record_decision;
 use super::attempts::settle;
 use super::attempts::status_name;
@@ -43,9 +49,11 @@ use crate::schema::AccountClosureRow;
 use crate::schema::Appeal;
 use crate::schema::Attempt;
 use crate::schema::Evidence;
+use crate::schema::EvidenceDecision;
 use crate::schema::NewAppeal;
 use crate::schema::NewReviewer;
 use crate::schema::Reviewer;
+use crate::schema::SpokenChallengeRow;
 
 const REVIEW_LINK_SECONDS: u32 = 5 * 60;
 
@@ -80,10 +88,11 @@ pub(crate) fn media_pin(evidence: &Evidence, kind: ActionRequirementKind) -> Opt
 	let path = evidence.storage_path.as_deref()?;
 	let version = evidence.storage_version_id.as_deref()?;
 	if evidence.kind != name(&kind)
-		|| !path.starts_with(&format!(
-			"evidence/{}/{}/",
-			evidence.attempt_id, evidence.requirement_key
-		))
+		|| !stored_for(
+			path,
+			&evidence.attempt_id.to_string(),
+			&evidence.requirement_key,
+		)
 		|| version.is_empty()
 		|| !matches_media(&evidence.kind, evidence.mime_type.as_deref()?)
 		|| evidence.byte_length? <= 0
@@ -140,10 +149,7 @@ pub(super) async fn check_original(
 	else {
 		return Err(unavailable());
 	};
-	if !path.starts_with(&format!("evidence/{}/{key}/", attempt.id))
-		|| !matches_media(kind, mime)
-		|| *len <= 0
-	{
+	if !stored_for(path, &attempt.id.to_string(), key) || !matches_media(kind, mime) || *len <= 0 {
 		return Err(unavailable());
 	}
 	let inspected = backend
@@ -204,6 +210,11 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 		.map_err(db)?;
 	let mut queue = Vec::new();
 	let now = chrono::Utc::now();
+	// The row itself stays the participant's. A reviewer gets only the word.
+	let words = cx
+		.db()
+		.connection()
+		.system("show a reviewer the spoken word");
 	for attempt in attempts {
 		if AccountClosureRow::query()
 			.filter(|row| row.account_id.eq(attempt.participant_id))
@@ -229,18 +240,23 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 			.await
 			.map_err(db)?;
 		for evidence in evidence {
-			if latest_decision(cx.db(), evidence.id).await?
-				!= Some(EvidenceDecisionStatus::ManualReview)
-			{
+			let Some(decision) = decision_history(evidence.id)
+				.first(cx.db())
+				.await
+				.map_err(db)?
+				.filter(|row| {
+					decision_status(&row.status) == Some(EvidenceDecisionStatus::ManualReview)
+				})
+			else {
 				continue;
-			}
+			};
 			let Some(requirement) = requirements
 				.iter()
 				.find(|requirement| requirement.id.to_string() == evidence.requirement_key)
 			else {
 				continue;
 			};
-			if evidence.kind != name(&requirement.kind) {
+			if !answers(requirement.kind, &evidence.kind) {
 				continue;
 			}
 			let link = media_pin(&evidence, requirement.kind).and_then(|(path, version)| {
@@ -251,16 +267,38 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 			});
 			queue.push(ReviewRow {
 				id: evidence.id.to_string(),
+				action: action.title.clone(),
 				creator: action.creator_display_name.clone(),
 				requirement: requirement.title.clone(),
+				instructions: requirement
+					.verification_prompt
+					.clone()
+					.unwrap_or_else(|| requirement.instructions.clone()),
+				spoken_word: recorded_word(&words, &evidence).await?,
 				kind: proof_kind(requirement.kind),
-				needs_person: true,
+				reason: verily_verification::reasons::public_review_reason(&decision.reason_code)
+					.to_owned(),
 				media_expires_at_ms: link.as_ref().map(|read| read.expires_at.timestamp_millis()),
 				media_review_url: link.map(|read| read.url),
 			});
 		}
 	}
 	Ok(queue)
+}
+
+/// The word the person was asked to say in this recording. A word that was
+/// never bound to one was never in it, so it is not shown.
+async fn recorded_word(connection: &impl Read, evidence: &Evidence) -> rpc::Result<Option<String>> {
+	Ok(SpokenChallengeRow::query()
+		.filter(|row| {
+			row.attempt_id.eq(evidence.attempt_id)
+				& row.requirement_id.eq(evidence.requirement_key.clone())
+				& row.bound_at.is_not_null()
+		})
+		.first(connection)
+		.await
+		.map_err(db)?
+		.map(|row| row.word))
 }
 
 /// A reviewer's accept or reject of one piece of proof, with a note.
@@ -324,7 +362,7 @@ pub async fn review_attempt(
 		.map_err(db)?;
 	let requirement = requirements(&action)?
 		.into_iter()
-		.find(|r| r.id.to_string() == evidence.requirement_key && name(&r.kind) == evidence.kind)
+		.find(|r| r.id.to_string() == evidence.requirement_key && answers(r.kind, &evidence.kind))
 		.ok_or_else(|| rpc::Error::conflict("reviewClosed"))?;
 	if is_media(requirement.kind) {
 		check_original(
@@ -359,6 +397,72 @@ pub async fn review_attempt(
 		accept_held_payout(cx.tx(), reviewer, &attempt).await?;
 	}
 	Ok(ReviewDecision { saved: true })
+}
+
+/// Whether a Verily reviewer made this decision. A creator who overturns a
+/// rejection is a person too, but not one who may speak for Verily.
+pub(super) async fn decided_by_reviewer(
+	connection: &impl Read,
+	decision: &EvidenceDecision,
+) -> rpc::Result<bool> {
+	match decision.reviewed_by {
+		Some(person) => is_reviewer(connection, person).await,
+		None => Ok(false),
+	}
+}
+
+/// Sends an accepted attempt to a person when it would win a payout above the
+/// review threshold and a reviewer has not seen all of its proof. Without
+/// this the payout would be reserved, held, and shown to nobody.
+pub(super) async fn hold_for_payout(
+	connection: &impl Connection,
+	backend: &Backend,
+	attempt: &Attempt,
+	accepted: &[Option<EvidenceDecision>],
+) -> rpc::Result<bool> {
+	let mut unseen = Vec::new();
+	for decision in accepted.iter().flatten() {
+		if !decided_by_reviewer(connection, decision).await? {
+			unseen.push(decision.evidence_id);
+		}
+	}
+	if unseen.is_empty() {
+		return Ok(false);
+	}
+	let proofs: Vec<_> = accepted
+		.iter()
+		.flatten()
+		.map(|decision| decision.evidence_id)
+		.collect();
+	let received_at = proof_received_at(connection, &proofs)
+		.await?
+		.unwrap_or_else(Utc::now);
+	let wins = verily_rewards::store::wins_reviewed_payout(
+		connection,
+		&backend.rewards,
+		attempt.action_id,
+		attempt.id.uuid(),
+		attempt.participant_id.uuid(),
+		received_at,
+	)
+	.await
+	.map_err(into_rpc)?;
+	if !wins {
+		return Ok(false);
+	}
+	for evidence in unseen {
+		record_decision(
+			connection,
+			evidence,
+			EvidenceDecisionStatus::ManualReview,
+			"payout-value-review",
+			"high_value_payout_review",
+			None,
+			"A person checks this proof because its reward is large.",
+		)
+		.await?;
+	}
+	Ok(true)
 }
 
 /// Only a scoped reviewer deciding someone else's proof may accept a hold.

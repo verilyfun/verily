@@ -18,6 +18,8 @@ use crate::schema::Reviewer;
 #[table(
 	name = "evidence",
 	index(attempt_id),
+	index(sha256_digest),
+	index(submitted_at),
 	unique(attempt_id, requirement_key)
 )]
 #[policy(select, |evidence, cx| {

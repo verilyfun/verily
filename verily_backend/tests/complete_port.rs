@@ -94,6 +94,7 @@ async fn templates_draft_edit_pause_and_spatial_nearby_work() {
 					motion: None,
 					latitude: Some(50.8169),
 					longitude: Some(-0.1367),
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -215,6 +216,7 @@ async fn venue_qr_challenge_redeems_once_and_verifies_attempt() {
 					motion: None,
 					latitude: None,
 					longitude: None,
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -373,6 +375,7 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 					motion: None,
 					latitude: None,
 					longitude: None,
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -587,7 +590,10 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	)
 	.await
 	.unwrap();
-	assert!(created_app.api_key_once.starts_with("vk_"));
+	let (key_id, secret) = created_app.api_key_once.split_once('.').unwrap();
+	assert_eq!(key_id, created_app.app.key_prefix);
+	assert_eq!((key_id.len(), secret.len()), (20, 43));
+	assert!(key_id.starts_with("vly_"));
 
 	leptoskit_rpc::server::call_as(
 		&db,
@@ -645,6 +651,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 					header::AUTHORIZATION,
 					format!("Bearer {}", created_app.api_key_once),
 				)
+				.header("verily-timestamp", chrono::Utc::now().timestamp())
 				.header(header::CONTENT_TYPE, "application/json")
 				.body(Body::from(
 					serde_json::json!({
@@ -683,6 +690,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 				motion: None,
 				latitude: None,
 				longitude: None,
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -722,7 +730,8 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	.unwrap();
 
 	// Exercise a recording-sized body above Axum's default 2 MiB extractor limit.
-	let bytes = vec![0x42; (2 << 20) + 1];
+	let mut bytes = vec![0x42; (2 << 20) + 1];
+	bytes[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
 	let sha_hex = hex_lower(&Sha256::digest(&bytes));
 	let plan = leptoskit_rpc::server::call_as(
 		&db,
@@ -751,6 +760,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 		.presign_put(
 			&plan.object_key,
 			"image/jpeg",
+			1,
 			chrono::Utc::now() - chrono::Duration::minutes(1),
 			1,
 		)
@@ -1032,9 +1042,6 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 		.delete_version(&plan.object_key, &confirmed.version_id)
 		.await
 		.unwrap();
-
-	let summary = verily_backend::jobs::run_cleanup_sweeps(&db).await.unwrap();
-	assert_eq!(summary.expired_verification_requests, 0);
 }
 
 #[tokio::test]
@@ -1086,6 +1093,18 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 		assert!(result.err().unwrap().to_string().contains(webhook_key));
 	}
 	b2_env.insert(webhook_key.into(), STANDARD.encode([0xfb; 32]));
+	// The abuse gate is on in production, and needs a secret of its own.
+	let no_abuse_secret = verily_backend::Backend::from_env_map(
+		rewards.clone(),
+		verification.clone(),
+		None,
+		None,
+		&b2_env,
+		true,
+	);
+	let refusal = no_abuse_secret.err().unwrap().to_string();
+	assert!(refusal.contains("VERILY_ABUSE_RISK_SALT"));
+	b2_env.insert("VERILY_ABUSE_RISK_SALT".into(), STANDARD.encode([0x5c; 32]));
 	let prod_no_signer = verily_backend::Backend::from_env_map(
 		rewards.clone(),
 		verification.clone(),
@@ -1096,17 +1115,87 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 	)
 	.unwrap();
 	assert!(prod_no_signer.receipt_signer.is_none());
+	assert!(prod_no_signer.abuse_gate.is_some());
+
+	// Rewards need the strong Android phone check, so they cannot be on while
+	// Android captures count and nothing can ask Google for it.
+	let play_key = "VERILY_GOOGLE_PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON";
+	let with_rewards = std::sync::Arc::new(planted_rewards());
+	for (rewards, android, play, starts) in [
+		(&with_rewards, true, false, false),
+		(&with_rewards, true, true, true),
+		(&with_rewards, false, false, true),
+		(&rewards, true, false, true),
+	] {
+		let mut env = b2_env.clone();
+		if android {
+			env.insert("VERILY_ANDROID_SIGNING_CERT_SHA256".into(), "ab".repeat(32));
+		}
+		if play {
+			env.insert(play_key.into(), "{}".into());
+		}
+		let backend = verily_backend::Backend::from_env_map(
+			rewards.clone(),
+			verification.clone(),
+			None,
+			None,
+			&env,
+			true,
+		);
+		match backend {
+			Ok(backend) => {
+				assert!(starts);
+				assert_eq!(backend.android_attestation.is_some(), android);
+			}
+			Err(error) => {
+				assert!(!starts);
+				assert!(error.to_string().contains(play_key));
+			}
+		}
+	}
+
+	// Rewards need the strong Android phone check, so they cannot be on while
+	// Android captures count and nothing can ask Google for it.
+	let play_key = "VERILY_GOOGLE_PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON";
+	let with_rewards = std::sync::Arc::new(planted_rewards());
+	for (rewards, android, play, starts) in [
+		(&with_rewards, true, false, false),
+		(&with_rewards, true, true, true),
+		(&with_rewards, false, false, true),
+		(&rewards, true, false, true),
+	] {
+		let mut env = b2_env.clone();
+		if android {
+			env.insert("VERILY_ANDROID_SIGNING_CERT_SHA256".into(), "ab".repeat(32));
+		}
+		if play {
+			env.insert(play_key.into(), "{}".into());
+		}
+		let backend = verily_backend::Backend::from_env_map(
+			rewards.clone(),
+			verification.clone(),
+			None,
+			None,
+			&env,
+			true,
+		);
+		match backend {
+			Ok(backend) => {
+				assert!(starts);
+				assert_eq!(backend.android_attestation.is_some(), android);
+			}
+			Err(error) => {
+				assert!(!starts);
+				assert!(error.to_string().contains(play_key));
+			}
+		}
+	}
 
 	// A real 32-byte Ed25519 seed signs receipts in whichever base64 form it was
 	// written. These bytes encode differently in each.
 	let receipt_key = "VERILY_RECEIPT_SIGNING_PRIVATE_KEY";
 	let seed = [0xfb_u8; 32];
-	let expected = verily_backend::partner_http::ReceiptSigner::from_seed(
-		"verily-ed25519-1".into(),
-		seed,
-		Vec::new(),
-	)
-	.jwks();
+	let expected = verily_backend::partner_http::ReceiptSigner::from_seed(seed, Vec::new()).jwks();
 	let mut with_key = |value: &str| {
 		b2_env.insert(receipt_key.into(), value.into());
 		verily_backend::Backend::from_env_map(
@@ -1140,13 +1229,11 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 }
 
 #[tokio::test]
-async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_retention_respects_appeals()
- {
+async fn an_unlinked_app_hears_nothing_and_retention_respects_appeals() {
 	let _ = verily_app::ops::BACKEND;
 	let db = leptoskit_db::testing::sqlite().await;
 	let auth = Auth::builder(&db, Keys::single("test", [9; 32]));
 	let host = verily_backend::start(&db, auth, None, verily_backend::Options::new(&db)).unwrap();
-	let router = host.router.clone();
 
 	let creator_in = host
 		.auth
@@ -1212,6 +1299,7 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 				motion: None,
 				latitude: None,
 				longitude: None,
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1223,43 +1311,6 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 		None,
 		PublishAction {
 			action_id: saved.id.clone(),
-		},
-	)
-	.await
-	.unwrap();
-
-	// Partner creates a verification request via HTTP API.
-	let req_resp = router
-		.clone()
-		.oneshot(
-			Request::post("/api/v1/verification-requests")
-				.header(
-					header::AUTHORIZATION,
-					format!("Bearer {}", created_app.api_key_once),
-				)
-				.header(header::CONTENT_TYPE, "application/json")
-				.body(Body::from(
-					serde_json::json!({
-						"actionId": saved.id,
-						"externalSubject": "member_99"
-					})
-					.to_string(),
-				))
-				.unwrap(),
-		)
-		.await
-		.unwrap();
-	assert_eq!(req_resp.status(), StatusCode::OK);
-	let req_json = read_json(req_resp).await;
-	let request_id = req_json["id"].as_str().unwrap().to_owned();
-
-	// Player starts the verification request and completes the QR proof.
-	leptoskit_rpc::server::call_as(
-		&db,
-		player_id.clone(),
-		None,
-		verily_app::ops::StartVerificationRequest {
-			request_id: request_id.clone(),
 		},
 	)
 	.await
@@ -1323,31 +1374,7 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 	.unwrap();
 	assert_eq!(outcome.status, AttemptStatus::Verified);
 
-	// Verification request was automatically stamped with a signed Ed25519 JWS receipt!
-	let receipt_resp = router
-		.clone()
-		.oneshot(
-			Request::get(format!(
-				"/api/v1/verification-requests/{request_id}/receipt"
-			))
-			.header(
-				header::AUTHORIZATION,
-				format!("Bearer {}", created_app.api_key_once),
-			)
-			.body(Body::empty())
-			.unwrap(),
-		)
-		.await
-		.unwrap();
-	assert_eq!(receipt_resp.status(), StatusCode::OK);
-	let receipt_json = read_json(receipt_resp).await;
-	assert_eq!(receipt_json["status"], "verified");
-	assert_eq!(
-		receipt_json["receipt"].as_str().unwrap().split('.').count(),
-		3
-	);
-
-	// Webhook delivery (`attempt.verified`) was automatically queued for StepClub!
+	// The player never linked an account to this App, so it hears nothing.
 	let deliveries = leptoskit_rpc::server::call_as(
 		&db,
 		creator_id.clone(),
@@ -1358,9 +1385,7 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 	)
 	.await
 	.unwrap();
-	assert_eq!(deliveries.len(), 1);
-	assert_eq!(deliveries[0].event_type, "attempt.verified");
-	assert_eq!(deliveries[0].status, "pending");
+	assert_eq!(deliveries.len(), 0);
 
 	// Test pull-check sweep fails cleanly when an app has no webhook URL.
 	let no_hook_app = leptoskit_rpc::server::call_as(
@@ -1528,6 +1553,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 				motion: None,
 				latitude: Some(51.5074),
 				longitude: Some(-0.1278),
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1563,6 +1589,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 				motion: None,
 				latitude: Some(40.7128),
 				longitude: Some(-74.0060),
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1805,6 +1832,7 @@ async fn venue_code_is_single_use_across_participants_with_fresh_windows() {
 				motion: None,
 				latitude: None,
 				longitude: None,
+				..DraftInput::blank()
 			},
 		},
 	)

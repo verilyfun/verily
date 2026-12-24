@@ -25,6 +25,9 @@ Any creator can register an App from the Create tab or the API.
 | Redirect URIs  | Exact-match list for deep-link returns (`https://…` or a registered custom scheme)         |
 | Status         | `active` or `revoked`; revoking an App revokes its keys and pauses its actions             |
 
+An App's keys, links, requests, and events also stop when its owner's account
+is closed or disabled, and while Verily staff hold the App for a safety review.
+
 An App belongs to one creator account. Everything it does is attributed to
 that creator, including rewards it attaches to actions.
 
@@ -32,10 +35,11 @@ that creator, including rewards it attaches to actions.
 literal, no credentials and no fragment. Names such as `localhost`, `.local`,
 `.internal`, and single-label hosts are refused, and the host must resolve only
 to public addresses (no loopback, private, link-local, shared, documentation,
-multicast, or reserved ranges, including IPv4 embedded in IPv6). The check runs
-when the URL is saved and again on every call, and each connection is pinned to
-the address that passed, so a DNS change cannot redirect a call into a private
-network. Redirects are never followed.
+multicast, or reserved ranges, including IPv4 embedded in IPv6). The URL is
+checked when it is saved. The addresses its host resolves to are checked on
+every call, and each connection is pinned to the address that passed, so a DNS
+change cannot redirect a call into a private network. Redirects are never
+followed.
 
 **Webhook secret.** Each secret is derived from a server master key and a
 per-App version, so Verily stores no secret: `rotateWebhookSecret` bumps the
@@ -78,7 +82,7 @@ action's requirements are `external` requirements bound to the App.
 
 ```http
 POST /api/v1/actions
-Authorization: Bearer vly_0123456789abcdef.<secret>
+Authorization: Bearer vk_<secret>
 Verily-Timestamp: 1791820800
 Content-Type: application/json
 
@@ -89,23 +93,29 @@ Content-Type: application/json
   `recurrence` (`once` or `daily`), `timeZone`, optional
   `maxVerifiedCompletions` (1 to 1,000,000), `opensAt`, and `closesAt`, and
   exactly one requirement with `requirementKey`, `title`, `instructions`,
-  optional `isRequired` (default true), and `verification` (`push`, the
+  optional `isRequired` (only `true`, the default), and `verification` (`push`, the
   default, or `pull`). The App never names an app id; the requirement is bound
   to the calling App.
-- 201 creates a new revision; 200 updates the current draft. Posting the key of
-  a published action drafts its next revision. The response is
+- 201 creates a draft; posting its key again is a 200 that updates that draft
+  and raises its revision, keeping a reward the creator added in the app. A
+  published action's terms are fixed: posting its key is a 409 `invalid_state`,
+  so use a new `actionKey`. The response is
   `{"action":{"id","actionKey","revision","status","title","recurrence","timeZone","maxVerifiedCompletions","opensAt","closesAt","publishedAt","requirements":[{"id","requirementKey","verification"}]}}`.
 - `POST /api/v1/actions/<id>/publish` and `/pause` take
-  `{"expectedRevision": n}` and return the same shape.
+  `{"expectedRevision": n}` and return the same shape. Publishing raises the
+  revision. Repeating a publish whose answer was lost, with the same
+  `expectedRevision`, returns the live action.
 - Rewards are not attached through the API in v1: the creator adds and funds
   them in the Verily app, then publishes with `expectedRevision`.
-- Codes: 403 `creator_inactive`; 404 for an action that is not this App's;
+- Codes: 401 `invalid_credentials`; 404 for an action that is not this App's;
   409 `action_key_taken`, `revision_conflict`, `not_live`,
   `revision_completed`, or `invalid_state` (publishing an action held for
-  safety review); 422 authoring refusals in snake_case (`app_unavailable`,
-  `external_proof_mixed`, `reward_not_funded`, `unsafe_text`,
-  `invalid_request`, …). Any other failure is a 500 and is logged as an
-  error. At most 60 writes per minute per App.
+  safety review, or posting the key of a published action); 422
+  `invalid_request`, `unsafe_text`, `app_unavailable`, `reward_not_funded`, or
+  `reward_terms_locked` (updating a draft whose reward funding has started);
+  503 `unavailable` when Verily is too busy, which is safe to retry. Any other
+  failure is a 500 `internal_error` and is logged as an error. Action writes
+  and confirmations share one limit of 120 requests per minute per App.
 
 ### Linking participants
 
@@ -134,7 +144,8 @@ different for every App so two Apps cannot correlate people.
   The answer is `{"subject":"vls_…"}`. Codes expire after 5 minutes, work
   once, and are bound to the App, the account, the redirect URI, and the state.
   Any failed check returns the same 400 `invalid_grant` and does not use the
-  code up. `state` is optional, 1 to 256 printable characters.
+  code up. `state` is optional, 1 to 256 printable characters without a
+  backslash, which phones refuse in an address.
 
 ### Verification: push or pull
 
@@ -231,6 +242,10 @@ Content-Type: application/json
   `{"request","status","receipt"}` with the signed receipt.
 - Events are queued only once the App has a webhook URL and an issued secret,
   and never carry evidence bytes, storage paths, coordinates, or account ids.
+- Attempt and payout events go to the creator's App only for a participant who
+  linked their account to it before it happened. If they unlink, or the App is
+  revoked, events still waiting are dropped.
+- A new event is sent within a minute.
 - A 2xx answer within 10 seconds delivers the event; response bodies are
   ignored. Anything else is retried with the same body and id, 30 s doubling
   to at most 2 hours, up to 12 attempts. Deduplicate on `id`. A revoked App
@@ -272,8 +287,8 @@ sequenceDiagram
 | `place`            | Optional `{latitude, longitude, radiusMeters}`; the receipt says inside or outside, not where |
 | `liveChallenge`    | `spokenWord` (default for video and audio) or `none`                                          |
 | `shareEvidence`    | Whether the App may download the capture; the person sees this before consenting              |
-| `redirectUri`      | Must exactly match one of the App's registered redirect URIs                                  |
-| `state`            | Opaque, at most 256 characters, returned unchanged                                            |
+| `redirectUri`      | Must exactly match a registered redirect URI that phones can open (below)                     |
+| `state`            | Opaque, 1 to 256 bytes of UTF-8 without control characters or `\`, returned unchanged         |
 | `expiresInSeconds` | 60 to 3600                                                                                    |
 
 The deep link carries only the request id. The Verily app loads everything
@@ -284,6 +299,10 @@ else from the server, so a forged link can only point at a real request.
   `spokenWord` for `photo`. Unknown fields, nulls, and wrong types return 422
   with the field named; an unregistered redirect returns 422
   `redirect_uri_not_registered`.
+- The redirect must be one that iPhone and Android will open: an `https` page on
+  a public host, or an App's own reverse-domain scheme with at least three
+  parts, such as `com.example.app://done`. Any other address gets the same 422,
+  even when it is registered, because the person could not get back to the App.
 - The answer is 201
   `{"requestId","url":"https://verily.fun/r/<id>","appUrl":"verily://r/<id>","status":"open","expiresAt"}`.
 - At most 60 requests per minute per App, and 20 acceptances per hour per App
@@ -296,7 +315,12 @@ else from the server, so a forged link can only point at a real request.
   first; otherwise the attempt can finish before the place is known and the
   receipt says `notChecked`.
 - Expiry applies to open requests and to accepted ones with no proof yet.
-  Proof that arrived in time settles through verification.
+  Proof that arrived in time settles through verification. The Verily app
+  shows how many minutes are left.
+- The person comes back to `redirectUri` with `request_id`, `state` when it was
+  sent, and then either `code` or `status=declined`. A registered address may be
+  `https` or the App's own reverse-domain scheme. It can't already have a
+  `request_id` or `status` parameter.
 
 ### Consent
 
@@ -330,31 +354,50 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
     "liveChallenge": "passed",
     "content": "passed"
   },
-  "capturedAt": "2026-10-12T08:30:12Z",
-  "evidence": { "sha256": "…", "mimeType": "video/mp4", "durationSeconds": 14 }
+  "submittedAt": "2026-10-12T08:30:12Z",
+  "evidence": { "sha256": "…", "mimeType": "video/mp4" }
 }
 ```
 
 - `status` is `verified`, `rejected`, `pendingReview`, `declined`, or
   `expired`. A pending receipt can be fetched again; the final one is also
-  delivered as a `verification_request.completed` event.
+  delivered as a `verification_request.completed` event. A person can appeal a
+  rejection to Verily. If that changes the outcome, a second event with its own
+  id carries the new receipt, so keep the newest `iat` for a `jti`.
+- `sub` is the same `vls_…` id the App gets from a linked account. Accepting a
+  request does not link an account, and the App gets the same id for that
+  person's later requests. When the person disconnects the App in Verily, the
+  App gets a new id the next time.
+- A `declined` or `expired` receipt says `notChecked` everywhere and carries no
+  `submittedAt` or `evidence`, even when a check-in was sent first.
+- `submittedAt` is when the proof reached Verily, not when it was recorded.
+  When `liveCapture` is `passed`, the recording was made at most 30 minutes
+  before that, inside the capture window Verily opened for this request.
 - With `shareEvidence` and consent, the receipt endpoint also returns a
   5-minute download URL for the pinned original. It is never in the JWS.
 - Codes work once and expire after 5 minutes; receipts can always be fetched
   again with the App's key.
 - The header is `{"alg":"EdDSA","typ":"JWT","kid":"<RFC 7638 thumbprint>"}`.
   The JWKS publishes the active key and every retired key, so receipts signed
-  before a rotation keep verifying.
+  before a rotation keep verifying. To rotate, put the old public key in
+  `VERILY_RECEIPT_RETIRED_PUBLIC_KEYS` (base64, separated by commas) and the new
+  seed in `VERILY_RECEIPT_SIGNING_PRIVATE_KEY`.
 - Each check is `passed`, `failed`, or `notChecked`; `place` is `inside`,
-  `outside`, or `notChecked`. `sub` is omitted when nobody accepted or the
-  person declined, and `evidence` appears only for media. The receipt never
+  `outside`, or `notChecked`. A place counts only when the check-in carries the
+  phone's own signature. A person whose check-in misses can check in again, so
+  `outside` means that every check-in they may take has missed; someone who
+  stops before that reads `notChecked`. `sub` is omitted when nobody accepted
+  or the person declined, and `evidence` appears only for media. The receipt never
   contains coordinates, storage paths, account ids, or the download URL.
 - The receipt call is `POST /api/v1/verification-requests/<id>/receipt` with
   `{"code":"…"}` to redeem the code or `{}` to refetch with the key alone. It
   answers `{"requestId","status","receipt","evidence"?:{"url","expiresAt"}}`;
-  a bad, used, or expired code is 400 `invalid_grant`, a request that is still
-  open is 409 `not_ready`, and a server without a receipt key is 503
-  `receipts_unavailable`. Finishing again issues a new code and invalidates
+  a bad, used, or expired code is 400 `invalid_grant`, a request without a
+  result yet is 409 `not_ready`, and a server without a receipt key is 503
+  `receipts_unavailable`. While Verily staff hold the proof, the action or the
+  person for a safety review, the answer is 409 `not_ready` too, after the
+  deadline and even for a result that was ready before. A 409 does not use up
+  the code. Finishing again issues a new code and invalidates
   the old one.
 
 Under the hood a verification request is a private, single-use action with one

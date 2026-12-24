@@ -47,9 +47,10 @@ use verily_verification::storage::StorageError;
 
 use crate::partner_http::PullCheckVerdict;
 use crate::partner_http::parse_pull_check_verdict;
+use crate::partner_http::post_pull_check;
 use crate::partner_http::webhook_event_id;
-use crate::partner_http::{WebhookEvent, post_pull_check, post_signed};
 use crate::schema::ActionQrChallengeRow;
+use crate::schema::AgentRequestRow;
 use crate::schema::AppAttestChallengeRow;
 use crate::schema::AppAttestKeyRow;
 use crate::schema::Appeal;
@@ -62,21 +63,22 @@ use crate::schema::EvidenceVerificationJobRow;
 use crate::schema::NewEvidenceDecision;
 use crate::schema::NewEvidenceVerificationVoteRow;
 use crate::schema::SpokenChallengeRow;
-use crate::schema::VerificationRequestRow;
 use crate::schema::VerilyAppLinkRow;
 use crate::schema::VerilyAppPullCheckRow;
 use crate::schema::VerilyAppRow;
-use crate::schema::VerilyAppWebhookDeliveryRow;
 use crate::serve::BackendHandle;
+use crate::serve::app_attest_limit_since;
 use crate::serve::external::{self, AppDecision, PULL_LIFETIME};
 use crate::webhook::{OVERLAP, WebhookKeys, WebhookMaster};
 
 /// Estimated cost in micro-USD reserved per outbound AI verification model call (\$0.005).
 const ESTIMATED_VERIFICATION_CALL_MICRO_USD: i64 = 5_000;
 /// Evidence originals are deleted 7 days after submission once settled.
-const STANDARD_EVIDENCE_RETENTION_DAYS: i64 = 7;
+pub(crate) const STANDARD_EVIDENCE_RETENTION_DAYS: i64 = 7;
 /// Open appeals extend raw evidence retention to 30 days so human reviewers can inspect proof.
 const APPEAL_EVIDENCE_RETENTION_DAYS: i64 = 30;
+/// A request an agent made is deleted 30 days after its time to confirm ran out.
+const AGENT_REQUEST_RETENTION_DAYS: i64 = 30;
 
 /// Summary returned by a maintenance sweep pass (useful for tests & metrics).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -85,9 +87,8 @@ pub struct MaintenanceSummary {
 	pub expired_spoken_challenges: usize,
 	pub expired_qr_challenges: usize,
 	pub expired_wallet_challenges: usize,
-	pub expired_upload_reservations: usize,
 	pub expired_app_attest_challenges: usize,
-	pub expired_verification_requests: usize,
+	pub old_agent_requests: usize,
 }
 
 /// RAII temporary media file written for `MediaPipe` replay and always removed on drop.
@@ -160,7 +161,7 @@ impl Budget for DbInferenceBudget {
 	}
 }
 
-/// Runs all 7 expiry cleanup sweeps in one bounded pass.
+/// Runs all 8 expiry cleanup sweeps in one bounded pass.
 pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit_db::DbError> {
 	let db = &db.system("verily cleanup sweeps");
 	let now = Utc::now();
@@ -177,27 +178,26 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 		.await?;
 
 	for mut row in CaptureWindowRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.expires_at.lt(now) & r.consumed_at.is_null())
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.consumed_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_capture_windows += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_capture_windows += 1;
 	}
 
+	// A recording may still arrive with a word that ran out during its upload,
+	// for as long as the recording itself is kept.
+	let word_cutoff = now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS);
 	for mut row in SpokenChallengeRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.expires_at.lt(word_cutoff) & r.bound_at.is_null())
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.bound_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_spoken_challenges += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_spoken_challenges += 1;
 	}
 
 	for mut row in ActionQrChallengeRow::query()
@@ -222,44 +222,37 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 		summary.expired_wallet_challenges += 1;
 	}
 
-	for mut row in EvidenceUploadReservationRow::query()
-		.filter(|r| r.expires_at.lt(now))
-		.limit(200)
-		.all(db)
-		.await?
-	{
-		if row.confirmed_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_upload_reservations += 1;
-		}
-	}
-
 	for mut row in AppAttestChallengeRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.created_at.lt(app_attest_limit_since(now)))
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.consumed_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_app_attest_challenges += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_app_attest_challenges += 1;
 	}
 
-	for mut row in VerificationRequestRow::query()
-		.filter(|r| r.expires_at.lt(now))
-		.limit(200)
-		.all(db)
-		.await?
-	{
-		if matches!(row.status.as_str(), "open" | "in_progress") {
-			"expired".clone_into(&mut row.status);
-			row.save(db).await?;
-			summary.expired_verification_requests += 1;
-		}
-	}
-
+	summary.old_agent_requests = delete_old_agent_requests(db, now).await?;
 	Ok(summary)
+}
+
+async fn delete_old_agent_requests(
+	db: &impl Connection,
+	now: chrono::DateTime<Utc>,
+) -> Result<usize, DbError> {
+	let old = AgentRequestRow::query()
+		.filter(|r| {
+			r.expires_at
+				.lt(now - Duration::days(AGENT_REQUEST_RETENTION_DAYS))
+		})
+		.limit(200)
+		.all(db)
+		.await?;
+	let count = old.len();
+	for mut row in old {
+		row.delete(db).await?;
+	}
+	Ok(count)
 }
 
 const MAX_VERIFICATION_ATTEMPTS: i64 = 3;
@@ -670,9 +663,10 @@ pub async fn run_payout_recovery_sweep(
 	backend: &BackendHandle,
 ) -> Result<usize, leptoskit_db::DbError> {
 	let db = &db.system("verily payout recovery sweep");
-	let (bind, accounts) = match db.dialect() {
-		Dialect::Postgres => ("$", "auth.accounts"),
-		Dialect::Sqlite => ("?", "auth_accounts"),
+	let accounts = crate::serve::accounts_table(db.dialect());
+	let bind = match db.dialect() {
+		Dialect::Postgres => "$",
+		Dialect::Sqlite => "?",
 	};
 	let payouts = db
 		.fetch(Statement {
@@ -744,62 +738,36 @@ pub async fn run_payout_recovery_sweep(
 	first_error.map_or(Ok(touched), Err)
 }
 
-/// Refreshes expiring Apple App Attest receipts when `apple_device_client` is configured.
+/// Refreshes due Apple App Attest receipts, so a phone nobody has used for a
+/// while keeps a receipt Apple still accepts. Only receipts that verify are
+/// stored.
 #[tracing::instrument(skip_all, err)]
 pub async fn run_app_attest_receipt_refresh_sweep(
 	db: &Db,
 	backend: &BackendHandle,
 ) -> Result<usize, leptoskit_db::DbError> {
 	let db = &db.system("verily app attest receipt refresh");
-	let Some(client) = &backend.0.apple_device_client else {
+	if backend.0.app_attest.is_none() || backend.0.apple_device_client.is_none() {
 		return Ok(0);
-	};
-	let threshold = Utc::now() + Duration::days(3);
+	}
+	let now = Utc::now();
 	let keys = AppAttestKeyRow::query()
 		.filter(|r| {
 			r.revoked_at.is_null()
 				& r.receipt_b64.is_not_null()
-				& (r.receipt_expires_at.is_null() | r.receipt_expires_at.lte(threshold))
+				& (r.receipt_refresh_after.is_null() | r.receipt_refresh_after.lte(now))
+				& (r.receipt_expires_at.is_null() | r.receipt_expires_at.gt(now))
 		})
+		.order_by(|r| r.receipt_refresh_after.asc())
 		.limit(50)
 		.all(db)
 		.await?;
 	let mut refreshed = 0usize;
-	for key in keys {
-		let Some(receipt_b64) = key.receipt_b64.as_deref() else {
-			continue;
-		};
-		let Ok(next_receipt) = client.refresh_receipt(receipt_b64, Utc::now()).await else {
-			tracing::warn!("Apple App Attest receipt refresh failed");
-			continue;
-		};
-		refreshed += usize::from(store_refreshed_receipt(db, &key, next_receipt).await?);
+	for mut key in keys {
+		let fresh = crate::serve::refresh_due_receipt(db, &backend.0, &mut key).await?;
+		refreshed += usize::from(fresh);
 	}
 	Ok(refreshed)
-}
-
-// The registration and receipt must still match the request sent to Apple.
-// Assertions can advance the counter independently while that request is in flight.
-async fn store_refreshed_receipt(
-	db: &Db,
-	key: &AppAttestKeyRow,
-	next_receipt: String,
-) -> Result<bool, DbError> {
-	let changed = AppAttestKeyRow::update()
-		.filter(|r| {
-			r.id.eq(key.id)
-				& r.account_id.eq(key.account_id)
-				& r.key_id_hash.eq(key.key_id_hash.as_str())
-				& r.public_key_b64.eq(key.public_key_b64.as_str())
-				& r.revoked_at.is_null()
-				& r.receipt_b64.eq(&key.receipt_b64)
-				& r.receipt_expires_at.eq(key.receipt_expires_at)
-		})
-		.set(|r| r.receipt_b64, next_receipt)
-		.set(|r| r.receipt_expires_at, Utc::now() + Duration::days(30))
-		.run(db)
-		.await?;
-	Ok(changed == 1)
 }
 
 /// Older integrations could leave several mappings for a pair. As at link
@@ -817,81 +785,7 @@ pub(crate) async fn creator_link(
 	Ok(if links.len() == 1 { links.pop() } else { None })
 }
 
-// The queue can predate pairwise subjects. Never replay a legacy fallback
-// receipt, and never edit an already signed payload to remove its subject.
-fn shareable_delivery(body: &serde_json::Value) -> bool {
-	match body.get("receipt") {
-		None | Some(serde_json::Value::Null) => true,
-		Some(serde_json::Value::String(receipt)) => {
-			crate::partner_http::shareable_receipt(receipt, body["externalSubject"].as_str())
-		}
-		Some(_) => false,
-	}
-}
-
-async fn delivery_authorized(
-	db: &impl Read,
-	app: &VerilyAppRow,
-	row: &VerilyAppWebhookDeliveryRow,
-) -> Result<bool, DbError> {
-	let Ok(body) = serde_json::from_str::<serde_json::Value>(&row.payload_json) else {
-		return Ok(false);
-	};
-	if !app.active || !shareable_delivery(&body) {
-		return Ok(false);
-	}
-	let id = |key: &str| body[key].as_str()?.parse::<Uuid>().ok();
-	let (Some(attempt_id), Some(action_id)) = (id("attemptId"), id("actionId")) else {
-		return Ok(false);
-	};
-	let Some(attempt) = Attempt::query()
-		.filter(|a| a.id.eq(Id::from_uuid(attempt_id)) & a.action_id.eq(Id::from_uuid(action_id)))
-		.first(db)
-		.await?
-	else {
-		return Ok(false);
-	};
-	if body.get("requestId").is_some() {
-		let Some(request_id) = id("requestId") else {
-			return Ok(false);
-		};
-		if body.get("externalUserId").is_some() {
-			return Ok(false);
-		}
-		// Consent to this request does not imply an account link.
-		return VerificationRequestRow::query()
-			.filter(|r| {
-				r.id.eq(Id::from_uuid(request_id))
-					& r.app_id.eq(app.id)
-					& r.action_id.eq(attempt.action_id)
-					& r.attempt_id.eq(Some(attempt.id))
-					& r.participant_id.eq(Some(attempt.participant_id))
-					& (r.status.eq("verified") | r.status.eq("rejected"))
-					& r.external_subject
-						.eq(body["externalSubject"].as_str().map(str::to_owned))
-			})
-			.exists(db)
-			.await;
-	}
-	let Some(external) = body["externalUserId"].as_str() else {
-		return Ok(false);
-	};
-	if !ActionRow::query()
-		.filter(|a| a.id.eq(attempt.action_id) & a.creator_id.eq(app.owner_id.uuid()))
-		.exists(db)
-		.await?
-	{
-		return Ok(false);
-	}
-	// Revocation ends even a pending retry. Reusing an external ID on a
-	// subsequent link does not authorize events queued for the previous one.
-	Ok(creator_link(db, app, &attempt)
-		.await?
-		.is_some_and(|link| link.external_user_id == external && link.created_at <= row.created_at))
-}
-
-// Delivery sweeps skip an unavailable signer. Leased pull jobs request
-// a retry. Error codes never include key material.
+// The leased job asks for a retry. Error codes never include key material.
 fn job_webhook_keys(master: &WebhookMaster, app: &VerilyAppRow) -> Option<WebhookKeys> {
 	match master.keys(app) {
 		Ok(keys) => Some(keys),
@@ -902,84 +796,23 @@ fn job_webhook_keys(master: &WebhookMaster, app: &VerilyAppRow) -> Option<Webhoo
 	}
 }
 
-/// Standalone entry point for callers without a host. The cron uses the
-/// backend's startup snapshot directly.
-pub async fn run_webhook_delivery_sweep(db: &Db) -> Result<usize, leptoskit_db::DbError> {
-	let raw = std::env::var(WebhookMaster::ENV).ok();
-	let master = WebhookMaster::configured(raw.as_deref(), !cfg!(debug_assertions))
-		.map_err(|message| DbError::Query(message.into()))?;
-	deliver_webhooks(db, &master).await
-}
-
-async fn deliver_webhooks(db: &Db, master: &WebhookMaster) -> Result<usize, DbError> {
-	let db = &db.system("verily webhook delivery sweep");
-	let now = Utc::now();
-	let pending = VerilyAppWebhookDeliveryRow::query()
-		.filter(|r| r.status.eq("pending") & r.next_attempt_at.lte(now))
-		.order_by(|r| r.created_at.asc())
-		.limit(25)
-		.all(db)
-		.await?;
-	let mut delivered = 0usize;
-	for mut row in pending {
-		let Some(app) = VerilyAppRow::query()
-			.filter(|a| a.id.eq(row.app_id))
-			.first(db)
-			.await?
-		else {
-			"failed".clone_into(&mut row.status);
-			row.save(db).await?;
-			continue;
-		};
-		let Some(url) = app.webhook_url.as_deref() else {
-			"failed".clone_into(&mut row.status);
-			row.save(db).await?;
-			continue;
-		};
-		if !delivery_authorized(db, &app, &row).await? {
-			"failed".clone_into(&mut row.status);
-			row.save(db).await?;
-			continue;
-		}
-		let Some(keys) = job_webhook_keys(master, &app) else {
-			continue;
-		};
-		row.attempts += 1;
-		let event = WebhookEvent {
-			kind: &row.event_type,
-			id: Some(row.id.uuid()),
-			attempt: Some(row.attempts),
-		};
-		match post_signed(url, &keys, event, row.payload_json.as_bytes())
-			.await
-			.map(|response| response.status().as_u16())
-		{
-			Ok(code) if (200..300).contains(&code) => {
-				"delivered".clone_into(&mut row.status);
-				row.last_status_code = Some(i64::from(code));
-				delivered += 1;
-			}
-			Ok(code) => {
-				row.last_status_code = Some(i64::from(code));
-				if row.attempts >= 5 {
-					"failed".clone_into(&mut row.status);
-				} else {
-					let backoff_secs = 30_i64 * (1_i64 << row.attempts.min(5));
-					row.next_attempt_at = now + Duration::seconds(backoff_secs);
-				}
-			}
-			Err(_) => {
-				if row.attempts >= 5 {
-					"failed".clone_into(&mut row.status);
-				} else {
-					let backoff_secs = 30_i64 * (1_i64 << row.attempts.min(5));
-					row.next_attempt_at = now + Duration::seconds(backoff_secs);
-				}
-			}
-		}
-		row.save(db).await?;
-	}
-	Ok(delivered)
+/// What a pull check asks the App. All seven fields are always there.
+fn pull_question(
+	row: &VerilyAppPullCheckRow,
+	attempt: &Attempt,
+	action: &ActionRow,
+	link: &VerilyAppLinkRow,
+	reference: Option<&str>,
+) -> serde_json::Value {
+	serde_json::json!({
+		"id": webhook_event_id(row.id.uuid()),
+		"type": "attempt.verify",
+		"attempt": attempt.id.to_string(),
+		"action": action.action_key,
+		"subject": crate::events::subject(link),
+		"reference": reference,
+		"requestedAt": crate::events::timestamp(row.created_at),
+	})
 }
 
 /// The RPC worker leases this job and backs off between transport failures.
@@ -1002,21 +835,12 @@ pub async fn ask_partner(
 	else {
 		return Ok(());
 	};
-	let response = match external::pull_target(db, &backend.0, &row).await {
+	let response = match external::pull_target(db, &row).await {
 		Ok((attempt, app, link)) if row.created_at + PULL_LIFETIME > Utc::now() => {
 			let keys = job_webhook_keys(&backend.0.webhook_master, &app)
 				.ok_or_else(|| rpc::Error::retry("webhooksUnavailable"))?;
-			let payload = serde_json::json!({
-				"id": webhook_event_id(row.id.uuid()),
-				"type": "attempt.verify",
-				"attemptId": attempt.id.to_string(),
-				"actionId": attempt.action_id.to_string(),
-				"requirementId": row.requirement_id,
-				"externalUserId": link.external_user_id,
-				"subject": link.subject,
-				"reference": reference,
-				"requestedAt": row.created_at,
-			});
+			let action = ActionRow::get(db, attempt.action_id).await?;
+			let payload = pull_question(&row, &attempt, &action, &link, reference.as_deref());
 			let url = app
 				.webhook_url
 				.as_deref()
@@ -1056,7 +880,7 @@ async fn finish_pull(
 	let tx = db.begin_serializable().await?;
 	let mut status = "failed";
 	let mut decision = None;
-	match external::pull_target(&tx, &backend.0, row).await {
+	match external::pull_target(&tx, row).await {
 		Ok((attempt, app, link)) => {
 			if row.created_at + PULL_LIFETIME <= Utc::now() {
 				status = "rejected";
@@ -1129,7 +953,7 @@ pub async fn run_pull_check_sweep(db: &Db, backend: &BackendHandle) -> Result<us
 	let mut checked = 0;
 	for row in pending {
 		if row.created_at > cutoff {
-			match external::pull_target(db, &backend.0, &row).await {
+			match external::pull_target(db, &row).await {
 				Ok(_) => continue,
 				Err(error) if error.status() >= 500 || error.is_contended() => {
 					return Err(DbError::Query(Box::new(error)));
@@ -1227,6 +1051,58 @@ pub async fn run_evidence_retention_sweep_at(
 	Ok(purged)
 }
 
+/// Deletes recordings that never became proof, stored bytes first, once they
+/// are as old as proof may get. Returns how many were removed.
+pub async fn run_upload_cleanup_sweep(
+	db: &Db,
+	backend: &BackendHandle,
+	now: chrono::DateTime<Utc>,
+) -> Result<usize, DbError> {
+	let system = &db.system("verily upload cleanup sweep");
+	let cutoff = now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS);
+	// Bytes that proof still points at belong to the evidence sweep, which
+	// also knows about appeals.
+	let expired = Statement::new(
+		"SELECT id, object_key FROM evidence_upload_reservations
+		 WHERE created_at < $1 AND NOT EXISTS (
+			SELECT 1 FROM evidence WHERE evidence.storage_path = evidence_upload_reservations.object_key
+		 )
+		 ORDER BY created_at LIMIT 100",
+		vec![Value::Timestamp(cutoff)],
+	)
+	.reads::<EvidenceUploadReservationRow>()
+	.reads::<Evidence>()
+	.fetch(system)
+	.await?;
+
+	let mut removed = 0;
+	for row in &expired {
+		let [id, Value::Text(object_key)] = row.as_slice() else {
+			continue;
+		};
+		let id = Id::<EvidenceUploadReservationRow>::from_value(id.clone())?;
+		if let Err(error) = backend.0.evidence_store.delete_object(object_key).await {
+			tracing::warn!(%error, "an expired recording was not deleted; the next sweep retries");
+			continue;
+		}
+		removed += EvidenceUploadReservationRow::query()
+			.filter(|row| row.id.eq(id))
+			.delete(system)
+			.await?;
+	}
+	Ok(usize::try_from(removed).unwrap_or(usize::MAX))
+}
+
+/// Expires the partner requests that ran out of time, and tells their Apps.
+/// Returns how many ended.
+///
+/// # Errors
+///
+/// Returns an error when the due requests cannot be listed.
+pub async fn run_request_expiry_sweep(db: &Db, backend: &BackendHandle) -> rpc::Result<usize> {
+	crate::serve::verification_requests::run_expiry_sweep(db, &backend.0).await
+}
+
 /// Recurring maintenance cron registered with `leptoskit_rpc::server::Jobs`.
 #[rpc::cron("*/5 * * * *")]
 #[rpc::job]
@@ -1234,12 +1110,15 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 	let db = cx.db().clone();
 	let _ = run_cleanup_sweeps(&db).await;
 	if let Some(backend) = cx.state::<BackendHandle>() {
-		let _ = deliver_webhooks(&db, &backend.0.webhook_master).await;
 		let _ = run_evidence_verification_sweep(&db, backend).await;
+		if let Err(error) = run_request_expiry_sweep(&db, backend).await {
+			tracing::warn!(%error, "partner requests were not expired");
+		}
 		let _ = run_pull_check_sweep(&db, backend).await;
 		let _ = run_payout_recovery_sweep(&db, backend).await;
 		let _ = run_app_attest_receipt_refresh_sweep(&db, backend).await;
 		let _ = run_evidence_retention_sweep(&db, backend).await;
+		let _ = run_upload_cleanup_sweep(&db, backend, Utc::now()).await;
 	}
 	Ok(())
 }
@@ -1247,123 +1126,87 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 /// Links `#[rpc::cron]` inventory registrations onto the host process.
 pub fn link_jobs() {
 	let _ = verily_maintenance_cron;
+	let _ = crate::events::send_events;
 }
+
+/// Jobs one server runs at once, whichever queue they came from.
+pub(crate) const WORKERS: usize = 16;
+
+// An App that is slow to answer must never hold up verification or payouts.
+const _: () = assert!(crate::events::CONCURRENCY <= WORKERS / 2);
 
 /// Starts the `leptoskit_rpc::server::Jobs` worker with `BackendHandle` state
 /// attached so every background cron and job can access verification & rewards.
 #[must_use]
 pub fn start_worker(db: Db, backend: BackendHandle) -> rpc::server::JobsHandle {
 	link_jobs();
-	rpc::server::Jobs::new(db).state(backend).start()
+	rpc::server::Jobs::new(db)
+		.workers(WORKERS)
+		.queue(crate::events::QUEUE, crate::events::CONCURRENCY)
+		.state(backend)
+		.start()
 }
 
 #[cfg(test)]
 mod tests {
-	use serde_json::json;
 
 	use super::*;
-	use crate::partner_http::ReceiptSigner;
-	use crate::schema::NewAppAttestKeyRow;
-
-	#[test]
-	fn queued_receipts_cannot_replay_an_old_account_id_fallback() {
-		let signer = ReceiptSigner::development();
-		let delivery = |subject: &str, external: Option<&str>| {
-			let receipt = signer.sign_jws(&json!({"sub": subject}));
-			json!({"receipt":receipt,"externalSubject":external})
-		};
-		assert!(!shareable_delivery(&delivery(
-			&uuid::Uuid::new_v4().to_string(),
-			None
-		)));
-		assert!(shareable_delivery(&delivery(
-			"member_99",
-			Some("member_99")
-		)));
-		assert!(shareable_delivery(&delivery(
-			"vls_AAAAAAAAAAAAAAAAAAAAAA",
-			None
-		)));
-		assert!(shareable_delivery(&json!({"event":"attempt.verified"})));
-	}
 
 	#[tokio::test]
-	async fn app_attest_receipt_refresh_preserves_counter_and_discards_stale_responses() {
+	async fn a_pull_question_has_the_seven_documented_fields_and_no_account() {
 		let db = leptoskit_db::testing::sqlite()
 			.await
-			.system("test App Attest receipt refresh");
-		let email = leptoskit_db::Email::parse("attest@example.com").unwrap();
-		let account_id = leptoskit_auth::ensure_verified_email_account(&db, &email)
-			.await
-			.unwrap();
-		let original = NewAppAttestKeyRow {
-			account_id,
-			key_id_hash: "key-id".into(),
-			public_key_b64: "cHVibGlj".into(),
-			sign_count: 0,
-			receipt_b64: Some("original".into()),
-			receipt_expires_at: None,
-			risk_metric: None,
-			revoked_at: None,
-		}
-		.insert(&db)
-		.await
-		.unwrap();
-		let id = original.id;
-		let update = || AppAttestKeyRow::update().filter(|r| r.id.eq(id));
-		let refresh = async |key: &AppAttestKeyRow, receipt: &str| {
-			store_refreshed_receipt(&db, key, receipt.into())
-				.await
-				.unwrap()
+			.system("pull question");
+		let rewards = crate::rewards::mount_development().unwrap();
+		crate::seed_development(&db, &rewards).await.unwrap();
+		let action = ActionRow::query().first(&db).await.unwrap().unwrap();
+		let now = "2026-10-12T08:31:00.5Z".parse().unwrap();
+		let account = Id::from_uuid(Uuid::from_u128(3));
+		let attempt = Attempt {
+			id: Id::from_uuid(Uuid::from_u128(2)),
+			action_id: action.id,
+			participant_id: account,
+			period_key: "once".into(),
+			idempotency_key: "one".into(),
+			status: "collecting_evidence".into(),
+			verification_score: None,
+			rejection_code: None,
+			reward_outcome: None,
+			submitted_at: None,
+			verified_at: None,
+			started_at: now,
+			updated_at: now,
 		};
-
-		// An assertion and a risk assessment finished while Apple was responding.
-		update()
-			.set(|r| r.sign_count, 7)
-			.set(|r| r.risk_metric, Some(12))
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(refresh(&original, "fresh").await);
-		let fresh = AppAttestKeyRow::get(&db, id).await.unwrap();
-		assert_eq!(fresh.receipt_b64.as_deref(), Some("fresh"));
-		assert!(fresh.receipt_expires_at.is_some_and(|exp| exp > Utc::now()));
-		assert_eq!(fresh.sign_count, 7);
-		assert_eq!(fresh.risk_metric, Some(12));
-		assert!(!refresh(&original, "late").await);
-
-		// Change one input at a time so each stale response has a single reason to fail.
-		update()
-			.set(|r| r.receipt_b64, "newer")
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(!refresh(&fresh, "late").await);
-		let newer = AppAttestKeyRow::get(&db, id).await.unwrap();
-		update()
-			.set(|r| r.receipt_expires_at, None)
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(!refresh(&newer, "late").await);
-		let without_expiry = AppAttestKeyRow::get(&db, id).await.unwrap();
-		update()
-			.set(|r| r.public_key_b64, "cmVwbGFjZWQ=")
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(!refresh(&without_expiry, "late").await);
-		let replaced = AppAttestKeyRow::get(&db, id).await.unwrap();
-		update()
-			.set(|r| r.revoked_at, Some(Utc::now()))
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(!refresh(&replaced, "late").await);
-		let revoked = AppAttestKeyRow::get(&db, id).await.unwrap();
-		assert!(revoked.revoked_at.is_some());
-		assert_eq!(revoked.receipt_b64.as_deref(), Some("newer"));
-		assert_eq!(revoked.receipt_expires_at, None);
-		assert_eq!(revoked.sign_count, 7);
+		let app_id = Id::from_uuid(Uuid::from_u128(4));
+		let row = VerilyAppPullCheckRow {
+			id: Id::from_uuid(Uuid::from_u128(1)),
+			app_id,
+			attempt_id: attempt.id,
+			requirement_id: "situps".into(),
+			status: "pending".into(),
+			attempts: 0,
+			created_at: now,
+			updated_at: now,
+		};
+		let link = VerilyAppLinkRow {
+			id: Id::from_uuid(Uuid::from_u128(5)),
+			app_id,
+			account_id: account,
+			external_user_id: "member-1".into(),
+			subject: Some("vls_AAAAAAAAAAAAAAAAAAAAAA".into()),
+			created_at: now,
+		};
+		assert_eq!(
+			pull_question(&row, &attempt, &action, &link, None),
+			serde_json::json!({
+				"id": webhook_event_id(Uuid::from_u128(1)),
+				"type": "attempt.verify",
+				"attempt": attempt.id.to_string(),
+				"action": action.action_key,
+				"subject": "vls_AAAAAAAAAAAAAAAAAAAAAA",
+				"reference": null,
+				"requestedAt": "2026-10-12T08:31:00Z",
+			})
+		);
 	}
 }

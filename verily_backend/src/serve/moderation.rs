@@ -1,13 +1,10 @@
-//! Content moderation, appeal resolution, pseudonymized abuse risk scoring,
-//! and inference budget reservations.
+//! Content moderation, appeal resolution, and inference budget reservations.
 
 use std::collections::HashSet;
 
 use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
-use hmac::Hmac;
-use hmac::Mac;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Column;
 use leptoskit_db::Connection;
@@ -17,7 +14,6 @@ use leptoskit_db::Statement;
 use leptoskit_db::Table;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
-use sha2::Sha256;
 use uuid::Uuid;
 use verily_api::AppealItem;
 use verily_api::AppealStatus;
@@ -46,7 +42,6 @@ use super::requirements;
 use super::review::accept_held_payout;
 use super::review::check_original;
 use super::review::is_reviewer;
-use crate::schema::AbuseRiskRow;
 use crate::schema::AccountClosureRow;
 use crate::schema::Appeal;
 use crate::schema::AppealResolutionRow;
@@ -56,15 +51,12 @@ use crate::schema::EvidenceDecision;
 use crate::schema::InferenceReservationRow;
 use crate::schema::ModerationAuditRow;
 use crate::schema::ModerationCaseRow;
-use crate::schema::NewAbuseRiskRow;
 use crate::schema::NewAppealResolutionRow;
 use crate::schema::NewInferenceReservationRow;
 use crate::schema::NewModerationAuditRow;
 use crate::schema::NewModerationCaseRow;
 use crate::schema::Reviewer;
 use crate::schema::VerilyAppRow;
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Default daily inference budget cap in micro-USD (\$25 / day).
 const DEFAULT_DAILY_BUDGET_MICRO_USD: i64 = 25_000_000;
@@ -124,66 +116,6 @@ pub(super) async fn held_targets(
 		.collect())
 }
 
-/// Pseudonymizes an account or device identifier using HMAC-SHA256 keyed by
-/// `VERILY_ABUSE_RISK_SALT` so raw identifiers are not stored in risk tables.
-///
-/// # Panics
-///
-/// Never panics because HMAC-SHA256 accepts keys of any length.
-#[must_use]
-pub fn pseudonymize_subject(salt: &[u8], subject: &str) -> String {
-	let mut mac = HmacSha256::new_from_slice(salt).expect("HMAC accepts any key length");
-	mac.update(subject.as_bytes());
-	let bytes = mac.finalize().into_bytes();
-	let mut out = String::with_capacity(64);
-	for b in bytes {
-		use std::fmt::Write;
-		let _ = write!(&mut out, "{b:02x}");
-	}
-	out
-}
-
-/// Records an abuse risk signal for a pseudonymized subject.
-pub async fn record_abuse_risk(
-	connection: &impl Connection,
-	salt: &[u8],
-	subject: &str,
-	tier: &str,
-	reason_code: &str,
-	ttl_hours: Option<i64>,
-) -> Result<(), rpc::Error> {
-	let hash = pseudonymize_subject(salt, subject);
-	let expires_at = ttl_hours.map(|h| Utc::now() + Duration::hours(h));
-	NewAbuseRiskRow {
-		subject_hash: hash,
-		tier: tier.to_owned(),
-		reason_code: reason_code.to_owned(),
-		expires_at,
-	}
-	.insert(connection)
-	.await
-	.map_err(db)?;
-	Ok(())
-}
-
-/// Returns whether a subject currently carries an active `blocked` risk tier.
-pub async fn is_subject_blocked(
-	connection: &impl Read,
-	salt: &[u8],
-	subject: &str,
-) -> Result<bool, rpc::Error> {
-	let hash = pseudonymize_subject(salt, subject);
-	let now = Utc::now();
-	let rows = AbuseRiskRow::query()
-		.filter(|row| row.subject_hash.eq(hash))
-		.all(connection)
-		.await
-		.map_err(db)?;
-	Ok(rows
-		.iter()
-		.any(|r| r.tier == "blocked" && r.expires_at.is_none_or(|exp| exp > now)))
-}
-
 /// Reserves budget for one outbound AI verification call; returns `false` if
 /// the daily inference cap would be exceeded.
 pub async fn reserve_inference_call(
@@ -231,6 +163,9 @@ pub async fn list_my_appeals(cx: &rpc::QueryCx) -> rpc::Result<Vec<AppealItem>> 
 	build_appeal_items(cx.db(), appeals).await
 }
 
+/// An App never sees who answered its verification request, so a private
+/// action's appeals go to Verily's reviewers alone.
+///
 /// Creator access is confined to this join. The normal attempt, evidence and
 /// appeal policies intentionally give creators no general access to those rows.
 /// Both the queue and the mutation scope the result *before* applying a limit.
@@ -254,7 +189,8 @@ async fn reviewable_appeals(
 			 JOIN attempts t ON t.id = p.attempt_id AND t.participant_id = p.participant_id
 			 JOIN actions a ON a.id = t.action_id
 			 WHERE p.participant_id <> $1
-			 AND (a.creator_id = $1 OR EXISTS (SELECT 1 FROM reviewers WHERE account_id = $1))
+			 AND ((a.creator_id = $1 AND a.status <> 'private')
+				OR EXISTS (SELECT 1 FROM reviewers WHERE account_id = $1))
 			 AND NOT EXISTS (SELECT 1 FROM account_closures WHERE account_id = p.participant_id)
 			 AND {filter} ORDER BY p.created_at, p.id LIMIT 100",
 			Appeal::COLUMNS.join(", p."),
@@ -525,25 +461,24 @@ fn eligible_rejection(rejection: &EvidenceDecision, attempt: &Attempt) -> bool {
 	}
 }
 
-pub(super) async fn check_safety(
-	connection: &impl Read,
-	backend: &Backend,
-	attempt: &Attempt,
-) -> rpc::Result<()> {
+pub(super) async fn check_safety(connection: &impl Read, attempt: &Attempt) -> rpc::Result<()> {
 	require_active(connection, attempt.participant_id).await?;
-	if is_action_safety_held(connection, &attempt.action_id.to_string()).await?
-		|| is_safety_held(connection, "attempt", &attempt.id.to_string()).await?
-		|| is_safety_held(connection, "account", &attempt.participant_id.to_string()).await?
-		|| is_subject_blocked(
-			connection,
-			&backend.abuse_salt,
-			&attempt.participant_id.to_string(),
-		)
-		.await?
-	{
+	if is_attempt_held(connection, attempt).await? {
 		return Err(rpc::Error::conflict("reviewClosed"));
 	}
 	Ok(())
+}
+
+/// Whether staff hold the attempt, its action, or the person who made it.
+pub(crate) async fn is_attempt_held(
+	connection: &impl Read,
+	attempt: &Attempt,
+) -> rpc::Result<bool> {
+	Ok(
+		is_action_safety_held(connection, &attempt.action_id.to_string()).await?
+			|| is_safety_held(connection, "attempt", &attempt.id.to_string()).await?
+			|| is_safety_held(connection, "account", &attempt.participant_id.to_string()).await?,
+	)
 }
 
 async fn check_overturn(
@@ -555,7 +490,7 @@ async fn check_overturn(
 	if attempt.rejection_code.as_deref() != Some("proof_rejected") {
 		return Err(rpc::Error::conflict("reviewClosed"));
 	}
-	check_safety(connection, backend, attempt).await?;
+	check_safety(connection, attempt).await?;
 	if let Some(pool) = RewardPoolRow::query()
 		.filter(|row| row.action_id.eq(attempt.action_id))
 		.first(connection)
@@ -597,7 +532,10 @@ async fn target_owner(
 			.first(connection)
 			.await
 			.map_err(db)?
-			.filter(|action| action.status != "draft" || action.creator_id == reporter.uuid())
+			.filter(|action| {
+				action.status != "private"
+					&& (action.status != "draft" || action.creator_id == reporter.uuid())
+			})
 			.map(|action| Id::from_uuid(action.creator_id)),
 		"attempt" => {
 			let attempt = Attempt::query()
@@ -611,7 +549,9 @@ async fn target_owner(
 						|| is_reviewer(connection, reporter).await?
 						|| ActionRow::query()
 							.filter(|row| {
-								row.id.eq(attempt.action_id) & row.creator_id.eq(reporter.uuid())
+								row.id.eq(attempt.action_id)
+									& row.creator_id.eq(reporter.uuid())
+									& row.status.ne("private")
 							})
 							.exists(connection)
 							.await

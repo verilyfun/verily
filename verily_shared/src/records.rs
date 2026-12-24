@@ -28,6 +28,9 @@ pub enum ActionDefinitionStatus {
 	Active,
 	Paused,
 	Completed,
+	/// Belongs to one App's verification request. It is in no list, and only
+	/// the person who accepted the request can send proof for it.
+	Private,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,8 +596,8 @@ pub struct RewardFundingPlan {
 	pub unsigned_transaction: String,
 }
 
-/// The unsigned `EndEarly` transaction. The server has already stopped
-/// reserving new payouts; the wallet moves the on-chain expiry to match.
+/// The unsigned `EndEarly` transaction. The server already pays only for proof
+/// it had by `expires_at`; the wallet moves the on-chain expiry to match.
 ///
 /// [`Self::unsigned_transaction`] is a base64 v0 wire transaction with the
 /// creator as fee payer and only signer.

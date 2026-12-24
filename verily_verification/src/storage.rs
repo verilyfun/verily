@@ -14,9 +14,14 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::evidence::Inspection;
+use crate::evidence::MAX_BYTES;
+use crate::evidence::SIGNATURE_BYTES;
+use crate::evidence::container_types;
 
 type HmacSha256 = Hmac<Sha256>;
-const MAX_EVIDENCE_READ_BYTES: usize = 128 * 1024 * 1024;
+/// How many times a delete lists an object's versions before it gives up. A
+/// list holds up to 1,000.
+const MAX_DELETE_ROUNDS: usize = 10;
 
 /// Storage configuration loaded from Monosecret-resolved environment variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,22 +165,35 @@ impl EvidenceStore {
 				endpoint,
 				access_key_id,
 				secret_access_key,
-				http: reqwest::Client::new(),
+				// Digests and sizes are those of the stored bytes, so an object
+				// labelled as compressed must not be unpacked on the way.
+				http: reqwest::Client::builder()
+					.no_gzip()
+					.no_brotli()
+					.no_deflate()
+					.no_zstd()
+					.build()
+					.expect("an HTTP client without options builds"),
 			}),
 		}
 	}
 
+	/// A URL that takes one file of exactly this type and size.
 	pub fn presign_put(
 		&self,
 		object_key: &str,
 		mime_type: &str,
+		byte_length: u64,
 		now: DateTime<Utc>,
 		ttl_seconds: u32,
 	) -> Result<PresignedUpload, StorageError> {
 		validate_object_key(object_key)?;
 		match self {
+			// The local route checks the size against the reservation.
 			Self::Local(local) => local.presign_put(object_key, mime_type, now, ttl_seconds),
-			Self::BackblazeB2(b2) => b2.presign_put(object_key, mime_type, now, ttl_seconds),
+			Self::BackblazeB2(b2) => {
+				b2.presign_put(object_key, mime_type, byte_length, now, ttl_seconds)
+			}
 		}
 	}
 
@@ -212,7 +230,7 @@ impl EvidenceStore {
 	}
 
 	/// Read immutable original bytes and content type for a pinned storage version
-	/// (bounded to 128 MiB so background workers cannot OOM).
+	/// (bounded to the largest accepted upload so background workers cannot OOM).
 	pub async fn read_version_bytes(
 		&self,
 		object_key: &str,
@@ -223,10 +241,8 @@ impl EvidenceStore {
 		match self {
 			Self::Local(local) => {
 				let (bytes, mime) = local.read_bytes(object_key, version_id)?;
-				if bytes.len() > MAX_EVIDENCE_READ_BYTES {
-					return Err(StorageError::Transport(
-						"evidence object exceeds maximum replay byte limit".to_owned(),
-					));
+				if bytes.len() as u64 > MAX_BYTES {
+					return Err(too_large());
 				}
 				Ok((bytes, mime))
 			}
@@ -244,6 +260,16 @@ impl EvidenceStore {
 		match self {
 			Self::Local(local) => local.delete_version(object_key, version_id),
 			Self::BackblazeB2(b2) => b2.delete_version(object_key, version_id).await,
+		}
+	}
+
+	/// Permanently delete every version stored at `object_key`, for a recording
+	/// that never became proof. One URL can store several versions.
+	pub async fn delete_object(&self, object_key: &str) -> Result<(), StorageError> {
+		validate_object_key(object_key)?;
+		match self {
+			Self::Local(local) => local.delete_object(object_key),
+			Self::BackblazeB2(b2) => b2.delete_object(object_key).await,
 		}
 	}
 
@@ -358,6 +384,7 @@ impl LocalEvidenceStorage {
 			byte_length: bytes.len() as u64,
 			sha256_digest: digest,
 			content_type,
+			container_types: container_types(bytes),
 		}
 	}
 
@@ -479,11 +506,35 @@ impl LocalEvidenceStorage {
 		Ok(())
 	}
 
+	fn delete_object(&self, object_key: &str) -> Result<(), StorageError> {
+		let prefix = Self::version_prefix(object_key);
+		let entries = match fs::read_dir(&self.root) {
+			Ok(entries) => entries,
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+			Err(error) => return Err(error.into()),
+		};
+		for entry in entries {
+			let entry = entry?;
+			if entry
+				.file_name()
+				.to_str()
+				.is_some_and(|name| name.starts_with(&prefix))
+			{
+				fs::remove_file(entry.path())?;
+			}
+		}
+		Ok(())
+	}
+
+	fn version_prefix(object_key: &str) -> String {
+		format!("{}__", object_key.replace('/', "__"))
+	}
+
 	fn version_path(&self, object_key: &str, version_id: &str) -> Result<PathBuf, StorageError> {
 		validate_object_key(object_key)?;
 		validate_version_id(version_id)?;
-		let safe_key = object_key.replace('/', "__");
-		Ok(self.root.join(format!("{safe_key}__{version_id}.bin")))
+		let prefix = Self::version_prefix(object_key);
+		Ok(self.root.join(format!("{prefix}{version_id}.bin")))
 	}
 
 	fn meta_path(&self, path: &Path) -> PathBuf {
@@ -516,14 +567,29 @@ impl BackblazeB2Storage {
 	}
 
 	/// Generate an AWS Signature V4 presigned PUT URL for uploading one original.
+	///
+	/// The type and size are signed, so storage refuses any other. Every HTTP
+	/// client sends the length itself; only the type is a header to set.
 	pub fn presign_put(
 		&self,
 		object_key: &str,
 		mime_type: &str,
+		byte_length: u64,
 		now: DateTime<Utc>,
 		ttl_seconds: u32,
 	) -> Result<PresignedUpload, StorageError> {
-		let url = self.presign_s3v4("PUT", object_key, None, now, ttl_seconds)?;
+		let byte_length = byte_length.to_string();
+		let url = self.sign_presigned(
+			"PUT",
+			&self.object_uri(object_key),
+			Vec::new(),
+			&[
+				("content-length", byte_length.as_str()),
+				("content-type", mime_type),
+			],
+			now,
+			ttl_seconds,
+		)?;
 		let mut headers = BTreeMap::new();
 		headers.insert("content-type".to_owned(), mime_type.to_owned());
 		Ok(PresignedUpload {
@@ -550,31 +616,42 @@ impl BackblazeB2Storage {
 	}
 
 	/// Download an immutable object version and return its raw bytes and content type
-	/// (bounded to 128 MiB).
+	/// (bounded to the largest accepted upload).
 	pub async fn read_version_bytes(
 		&self,
 		object_key: &str,
 		version_id: &str,
 	) -> Result<(Vec<u8>, String), StorageError> {
+		let (mut resp, content_type) = self.open_version(object_key, version_id).await?;
+		let mut bytes = Vec::new();
+		while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+			if (bytes.len() + chunk.len()) as u64 > MAX_BYTES {
+				return Err(too_large());
+			}
+			bytes.extend_from_slice(&chunk);
+		}
+		Ok((bytes, content_type))
+	}
+
+	/// Starts reading one version, refusing one that says it is too large.
+	async fn open_version(
+		&self,
+		object_key: &str,
+		version_id: &str,
+	) -> Result<(reqwest::Response, String), StorageError> {
 		let read = self.presign_get_version(object_key, version_id, Utc::now(), 120)?;
-		let resp = self
-			.http
-			.get(&read.url)
-			.send()
-			.await
-			.map_err(|e| StorageError::Transport(e.to_string()))?;
+		let resp = self.http.get(&read.url).send().await.map_err(transport)?;
 		if resp.status() == reqwest::StatusCode::NOT_FOUND {
 			return Err(StorageError::NotFound);
 		}
 		if !resp.status().is_success() {
 			return Err(StorageError::Transport(format!("HTTP {}", resp.status())));
 		}
-		if let Some(len) = resp.content_length()
-			&& len as usize > MAX_EVIDENCE_READ_BYTES
+		if resp
+			.content_length()
+			.is_some_and(|length| length > MAX_BYTES)
 		{
-			return Err(StorageError::Transport(
-				"evidence object exceeds maximum replay byte limit".to_owned(),
-			));
+			return Err(too_large());
 		}
 		let content_type = resp
 			.headers()
@@ -582,31 +659,77 @@ impl BackblazeB2Storage {
 			.and_then(|v| v.to_str().ok())
 			.unwrap_or("application/octet-stream")
 			.to_owned();
-		let bytes = resp
-			.bytes()
-			.await
-			.map_err(|e| StorageError::Transport(e.to_string()))?;
-		if bytes.len() > MAX_EVIDENCE_READ_BYTES {
-			return Err(StorageError::Transport(
-				"evidence object exceeds maximum replay byte limit".to_owned(),
-			));
-		}
-		Ok((bytes.to_vec(), content_type))
+		Ok((resp, content_type))
 	}
 
-	/// Download an immutable object version and compute its exact SHA-256 and byte length.
+	/// Read an immutable object version end to end for its exact SHA-256, length
+	/// and container. It is hashed as it arrives and never held in memory.
 	pub async fn inspect_version(
 		&self,
 		object_key: &str,
 		version_id: &str,
 	) -> Result<Inspection, StorageError> {
-		let (bytes, content_type) = self.read_version_bytes(object_key, version_id).await?;
+		let (mut resp, content_type) = self.open_version(object_key, version_id).await?;
+		let mut hash = Sha256::new();
+		let mut signature = Vec::with_capacity(SIGNATURE_BYTES);
+		let mut byte_length = 0_u64;
+		while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+			byte_length += chunk.len() as u64;
+			if byte_length > MAX_BYTES {
+				return Err(too_large());
+			}
+			hash.update(&chunk);
+			let wanted = (SIGNATURE_BYTES - signature.len()).min(chunk.len());
+			signature.extend_from_slice(&chunk[..wanted]);
+		}
 		Ok(Inspection {
 			version_id: version_id.to_owned(),
-			byte_length: bytes.len() as u64,
-			sha256_digest: sha256_hex(&bytes),
+			byte_length,
+			sha256_digest: hex_encode(&hash.finalize()),
 			content_type,
+			container_types: container_types(&signature),
 		})
+	}
+
+	/// Permanently delete every version and delete marker at one key.
+	pub async fn delete_object(&self, object_key: &str) -> Result<(), StorageError> {
+		for _ in 0..MAX_DELETE_ROUNDS {
+			let versions = self.list_versions(object_key).await?;
+			if versions.is_empty() {
+				return Ok(());
+			}
+			for version in versions {
+				self.delete_version(object_key, &version).await?;
+			}
+		}
+		Err(StorageError::Transport(
+			"evidence object still has versions".to_owned(),
+		))
+	}
+
+	/// Up to 1,000 version ids stored at exactly `object_key`.
+	async fn list_versions(&self, object_key: &str) -> Result<Vec<String>, StorageError> {
+		let url = self.presign_bucket_query(
+			"GET",
+			vec![
+				("versions".to_owned(), String::new()),
+				("prefix".to_owned(), object_key.to_owned()),
+			],
+			Utc::now(),
+			120,
+		)?;
+		let resp = self.http.get(&url).send().await.map_err(transport)?;
+		if !resp.status().is_success() {
+			return Err(StorageError::Transport(format!("HTTP {}", resp.status())));
+		}
+		let versions = listed_versions(&resp.text().await.map_err(transport)?, object_key)
+			.ok_or_else(|| {
+				StorageError::Transport("the list of stored versions could not be read".to_owned())
+			})?;
+		for version in &versions {
+			validate_version_id(version)?;
+		}
+		Ok(versions)
 	}
 
 	/// Permanently delete a specific immutable version (cleanup / retention expiry).
@@ -616,12 +739,7 @@ impl BackblazeB2Storage {
 		version_id: &str,
 	) -> Result<(), StorageError> {
 		let url = self.presign_s3v4("DELETE", object_key, Some(version_id), Utc::now(), 120)?;
-		let resp = self
-			.http
-			.delete(&url)
-			.send()
-			.await
-			.map_err(|e| StorageError::Transport(e.to_string()))?;
+		let resp = self.http.delete(&url).send().await.map_err(transport)?;
 		if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
 			return Err(StorageError::Transport(format!("HTTP {}", resp.status())));
 		}
@@ -631,23 +749,20 @@ impl BackblazeB2Storage {
 	/// Preflight check: verify the bucket exists, is reachable with configured credentials,
 	/// and has versioning enabled (`?versioning`).
 	pub async fn preflight(&self) -> Result<(), StorageError> {
-		let url = self.presign_bucket_query("GET", "versioning", Utc::now(), 60)?;
-		let resp = self
-			.http
-			.get(&url)
-			.send()
-			.await
-			.map_err(|e| StorageError::Transport(e.to_string()))?;
+		let url = self.presign_bucket_query(
+			"GET",
+			vec![("versioning".to_owned(), String::new())],
+			Utc::now(),
+			60,
+		)?;
+		let resp = self.http.get(&url).send().await.map_err(transport)?;
 		if !resp.status().is_success() {
 			return Err(StorageError::Transport(format!(
 				"bucket preflight failed with HTTP {}",
 				resp.status()
 			)));
 		}
-		let body = resp
-			.text()
-			.await
-			.map_err(|e| StorageError::Transport(e.to_string()))?;
+		let body = resp.text().await.map_err(transport)?;
 		if !body.contains("<Status>Enabled</Status>") {
 			return Err(StorageError::Config(
 				"Backblaze B2 evidence bucket must have object versioning enabled",
@@ -664,47 +779,63 @@ impl BackblazeB2Storage {
 		now: DateTime<Utc>,
 		ttl_seconds: u32,
 	) -> Result<String, StorageError> {
-		let host = self.host()?;
-		let canonical_uri = format!(
-			"/{}/{}",
-			uri_encode_path(&self.bucket),
-			uri_encode_path(object_key)
-		);
 		let mut extra = Vec::new();
 		if let Some(vid) = version_id {
 			extra.push(("versionId".to_owned(), vid.to_owned()));
 		}
-		self.sign_presigned(method, &host, &canonical_uri, extra, now, ttl_seconds)
-	}
-
-	fn presign_bucket_query(
-		&self,
-		method: &str,
-		subresource: &str,
-		now: DateTime<Utc>,
-		ttl_seconds: u32,
-	) -> Result<String, StorageError> {
-		let host = self.host()?;
-		let canonical_uri = format!("/{}", uri_encode_path(&self.bucket));
 		self.sign_presigned(
 			method,
-			&host,
-			&canonical_uri,
-			vec![(subresource.to_owned(), String::new())],
+			&self.object_uri(object_key),
+			extra,
+			&[],
 			now,
 			ttl_seconds,
 		)
 	}
 
-	fn sign_presigned(
+	fn object_uri(&self, object_key: &str) -> String {
+		format!(
+			"/{}/{}",
+			uri_encode_path(&self.bucket),
+			uri_encode_path(object_key)
+		)
+	}
+
+	fn presign_bucket_query(
 		&self,
 		method: &str,
-		host: &str,
-		canonical_uri: &str,
-		mut extra_query: Vec<(String, String)>,
+		query: Vec<(String, String)>,
 		now: DateTime<Utc>,
 		ttl_seconds: u32,
 	) -> Result<String, StorageError> {
+		let bucket_uri = format!("/{}", uri_encode_path(&self.bucket));
+		self.sign_presigned(method, &bucket_uri, query, &[], now, ttl_seconds)
+	}
+
+	/// `signed_headers` are lower-case, sorted, and sort before `host`. The
+	/// caller must send each with exactly this value.
+	fn sign_presigned(
+		&self,
+		method: &str,
+		canonical_uri: &str,
+		mut extra_query: Vec<(String, String)>,
+		signed_headers: &[(&str, &str)],
+		now: DateTime<Utc>,
+		ttl_seconds: u32,
+	) -> Result<String, StorageError> {
+		let host = self.host()?;
+		let headers = signed_headers
+			.iter()
+			.copied()
+			.chain([("host", host.as_str())]);
+		let header_names = headers
+			.clone()
+			.map(|(name, _)| name)
+			.collect::<Vec<_>>()
+			.join(";");
+		let canonical_headers = headers
+			.map(|(name, value)| format!("{name}:{value}\n"))
+			.collect::<String>();
 		let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
 		let date_stamp = now.format("%Y%m%d").to_string();
 		let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", self.region);
@@ -715,7 +846,7 @@ impl BackblazeB2Storage {
 		extra_query.push(("X-Amz-Credential".to_owned(), credential));
 		extra_query.push(("X-Amz-Date".to_owned(), amz_date.clone()));
 		extra_query.push(("X-Amz-Expires".to_owned(), expires));
-		extra_query.push(("X-Amz-SignedHeaders".to_owned(), "host".to_owned()));
+		extra_query.push(("X-Amz-SignedHeaders".to_owned(), header_names.clone()));
 		extra_query.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
 
 		let canonical_query = extra_query
@@ -723,9 +854,8 @@ impl BackblazeB2Storage {
 			.map(|(k, v)| format!("{}={}", uri_encode_component(k), uri_encode_component(v)))
 			.collect::<Vec<_>>()
 			.join("&");
-		let canonical_headers = format!("host:{host}\n");
 		let canonical_request = format!(
-			"{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
+			"{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{header_names}\nUNSIGNED-PAYLOAD"
 		);
 		let string_to_sign = format!(
 			"AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
@@ -745,6 +875,42 @@ impl BackblazeB2Storage {
 			self.endpoint, canonical_uri, canonical_query, signature
 		))
 	}
+}
+
+fn transport(error: reqwest::Error) -> StorageError {
+	// The URL carries a signature, so it stays out of logs.
+	StorageError::Transport(error.without_url().to_string())
+}
+
+fn too_large() -> StorageError {
+	StorageError::Transport("evidence object is larger than any accepted upload".to_owned())
+}
+
+/// The version ids a `ListObjectVersions` reply gives for exactly
+/// `object_key`, delete markers included. Keys are server-made and hold
+/// nothing XML escapes, so an escaped key is never ours.
+///
+/// `None` when the reply is anything but a complete list. Reading that as an
+/// empty one would forget a recording that is still stored.
+fn listed_versions(xml: &str, object_key: &str) -> Option<Vec<String>> {
+	let (_, list) = xml.split_once("<ListVersionsResult")?;
+	let (list, _) = list.split_once("</ListVersionsResult>")?;
+	let mut versions = Vec::new();
+	for tag in ["Version", "DeleteMarker"] {
+		let close = format!("</{tag}>");
+		for entry in list.split(&format!("<{tag}>")).skip(1) {
+			let (entry, _) = entry.split_once(&close)?;
+			if xml_text(entry, "Key")? == object_key {
+				versions.push(xml_text(entry, "VersionId")?.to_owned());
+			}
+		}
+	}
+	Some(versions)
+}
+
+fn xml_text<'a>(entry: &'a str, tag: &str) -> Option<&'a str> {
+	let (_, rest) = entry.split_once(&format!("<{tag}>"))?;
+	Some(rest.split_once(&format!("</{tag}>"))?.0)
 }
 
 fn validate_object_key(key: &str) -> Result<(), StorageError> {
@@ -840,6 +1006,84 @@ mod tests {
 		assert_eq!(read.expires_at, now + chrono::Duration::minutes(10));
 	}
 
+	fn b2() -> BackblazeB2Storage {
+		BackblazeB2Storage {
+			bucket: "verily-evidence".into(),
+			region: "us-west-004".into(),
+			endpoint: "https://s3.us-west-004.backblazeb2.com".into(),
+			access_key_id: "key-id".into(),
+			secret_access_key: "secret".into(),
+			http: reqwest::Client::new(),
+		}
+	}
+
+	#[test]
+	fn an_upload_url_is_signed_for_one_type_and_size() {
+		let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+		let sign = |mime: &str, length: u64| {
+			b2().presign_put("action-evidence/clip.mp4", mime, length, now, 300)
+				.unwrap()
+				.upload_url
+		};
+		let url = sign("video/mp4", 1024);
+		assert!(url.contains("X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost"));
+		assert!(url.contains("X-Amz-Expires=300"));
+		// The signature Amazon's boto3 makes for this same request.
+		assert!(url.ends_with(
+			"X-Amz-Signature=75c149ef6f150bb07bbba9d682b70233ad19d61eaa9fe05f18e9a842c1599566"
+		));
+		assert_ne!(url, sign("video/mp4", 1025));
+		assert_ne!(url, sign("video/webm", 1024));
+		let read = b2()
+			.presign_get_version("action-evidence/clip.mp4", "4_z1", now, 300)
+			.unwrap();
+		assert!(read.url.contains("X-Amz-SignedHeaders=host&"));
+	}
+
+	#[test]
+	fn a_version_list_yields_only_the_exact_key() {
+		let xml = "<?xml version=\"1.0\"?><ListVersionsResult><Prefix>a/clip.mp4</Prefix>\
+			<Version><Key>a/clip.mp4</Key><VersionId>4_z1</VersionId></Version>\
+			<Version><Key>a/clip.mp4.bak</Key><VersionId>4_z2</VersionId></Version>\
+			<DeleteMarker><Key>a/clip.mp4</Key><VersionId>4_z3</VersionId></DeleteMarker>\
+			</ListVersionsResult>";
+		let read = |xml: &str| listed_versions(xml, "a/clip.mp4");
+		assert_eq!(read(xml).unwrap(), ["4_z1", "4_z3"]);
+		let empty = "<ListVersionsResult><Name>verily</Name></ListVersionsResult>";
+		assert_eq!(read(empty).unwrap(), [""; 0]);
+		for unreadable in [
+			"",
+			"<html>",
+			xml.strip_suffix("</ListVersionsResult>").unwrap(),
+			&xml.replace("<VersionId>4_z3</VersionId>", ""),
+			&xml.replace("</DeleteMarker>", ""),
+		] {
+			assert_eq!(read(unreadable), None, "{unreadable}");
+		}
+	}
+
+	#[tokio::test]
+	async fn deleting_an_object_removes_every_version_of_that_object_only() {
+		let dir = std::env::temp_dir().join(format!("verily_store_delete_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		let local = LocalEvidenceStorage::new(dir.clone(), "http://127.0.0.1:8184".to_owned());
+		let store = EvidenceStore::Local(local.clone());
+		// Nothing was ever stored, so there is nothing to delete.
+		store.delete_object("a/clip.mp4").await.unwrap();
+		let (first, _) = local.put_bytes("a/clip.mp4", "video/mp4", b"one").unwrap();
+		let (second, _) = local.put_bytes("a/clip.mp4", "video/mp4", b"two").unwrap();
+		let (other, _) = local.put_bytes("a/clip.mp4a", "video/mp4", b"one").unwrap();
+		store.delete_object("a/clip.mp4").await.unwrap();
+		for version in [first, second] {
+			assert!(matches!(
+				local.read_bytes("a/clip.mp4", &version),
+				Err(StorageError::NotFound)
+			));
+		}
+		assert!(local.read_bytes("a/clip.mp4a", &other).is_ok());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
 	#[tokio::test]
 	async fn local_storage_pins_immutable_versions_and_deletes_cleanly() {
 		let dir = std::env::temp_dir().join(format!("verily_store_test_{}", std::process::id()));
@@ -897,6 +1141,51 @@ mod tests {
 			Err(StorageError::NotFound)
 		));
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[tokio::test]
+	async fn evidence_labelled_as_compressed_is_read_as_it_is_stored() {
+		use std::io::Read as _;
+		use std::io::Write as _;
+
+		let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+		packed
+			.write_all(b"what the uploader wants us to see")
+			.unwrap();
+		let stored = packed.finish().unwrap();
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let endpoint = format!("http://{}", listener.local_addr().unwrap());
+		let answer = stored.clone();
+		let bucket = std::thread::spawn(move || {
+			let (mut stream, _) = listener.accept().unwrap();
+			let mut asked = Vec::new();
+			while !asked.ends_with(b"\r\n\r\n") {
+				let mut byte = [0];
+				stream.read_exact(&mut byte).unwrap();
+				asked.push(byte[0]);
+			}
+			let head = format!(
+				"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Encoding: \
+				 gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				answer.len()
+			);
+			stream.write_all(head.as_bytes()).unwrap();
+			stream.write_all(&answer).unwrap();
+			String::from_utf8(asked).unwrap()
+		});
+		let store = EvidenceStore::from_config(StorageConfig::BackblazeB2 {
+			bucket: "evidence".to_owned(),
+			region: "test".to_owned(),
+			endpoint,
+			access_key_id: "id".to_owned(),
+			secret_access_key: "key".to_owned(),
+		});
+		let seen = store.inspect_version("att/ev.mp4", "ver_1").await.unwrap();
+		assert_eq!(seen.byte_length, stored.len() as u64);
+		assert_eq!(seen.sha256_digest, sha256_hex(&stored));
+		let asked = bucket.join().unwrap().to_lowercase();
+		assert!(!asked.contains("accept-encoding"), "{asked}");
 	}
 
 	#[test]

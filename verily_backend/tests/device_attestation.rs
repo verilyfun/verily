@@ -134,6 +134,7 @@ async fn an_android_signature_without_a_trusted_chain_never_raises_provenance() 
 				signature_b64: Some(STANDARD.encode([7_u8; 64])),
 				key_id_b64: None,
 				integrity_token: None,
+				device_check_token: None,
 			},
 		)
 		.await
@@ -205,6 +206,7 @@ async fn another_participants_digest_is_not_attested_through_this_attempt() {
 				signature_b64: Some(STANDARD.encode([7_u8; 64])),
 				key_id_b64: None,
 				integrity_token: None,
+				device_check_token: None,
 			},
 		)
 		.await;
@@ -244,6 +246,7 @@ async fn identical_digests_cannot_cross_requirements_or_capture_windows() {
 		challenge: challenge.into(),
 		digest_hex: digest(3),
 	};
+	let unused = world.call(&ada.identity, open(&photo)).await.unwrap();
 	let mut windows = Vec::new();
 	for key in [&photo, &location] {
 		let window = world.call(&ada.identity, open(key)).await.unwrap();
@@ -267,7 +270,6 @@ async fn identical_digests_cannot_cross_requirements_or_capture_windows() {
 		);
 		windows.push(window);
 	}
-	let unused = world.call(&ada.identity, open(&photo)).await.unwrap();
 	for challenge in [&windows[1].challenge, &unused.challenge] {
 		assert!(
 			!world
@@ -291,6 +293,52 @@ async fn identical_digests_cannot_cross_requirements_or_capture_windows() {
 		stored_evidence(&world, &digest(3)).await.provenance_level,
 		"basic"
 	);
+}
+
+#[tokio::test]
+async fn the_newest_of_two_windows_opened_in_one_millisecond_is_used() {
+	use verily_app::ops::SubmitAttestation;
+	use verily_backend::schema::CaptureWindowRow;
+
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let river = seeded(&world, &ada, "Westminster").await;
+	let photo = proof_of(&river, ProofKind::Photo);
+	let begin = BeginAttempt {
+		action_id: river.id,
+	};
+	let attempt_id = world.call(&ada.identity, begin).await.unwrap().attempt_id;
+	let mut newest = String::new();
+	for _ in 0..2 {
+		let open = BeginCapture {
+			attempt_id: attempt_id.clone(),
+			requirement_id: photo.clone(),
+		};
+		newest = world.call(&ada.identity, open).await.unwrap().challenge;
+	}
+	let sys = world.db.system("open both windows at once in a test");
+	let mut windows = CaptureWindowRow::query().all(&sys).await.unwrap();
+	assert_eq!(windows.len(), 2);
+	let opened_at = windows[0].opened_at;
+	for window in &mut windows {
+		window.opened_at = opened_at;
+		window.save(&sys).await.unwrap();
+	}
+
+	let submit = SubmitLiveProof {
+		attempt_id: attempt_id.clone(),
+		requirement_id: photo.clone(),
+		digest_hex: digest(3),
+	};
+	world.call(&ada.identity, submit).await.unwrap();
+	let check = SubmitAttestation {
+		attempt_id,
+		requirement_id: photo,
+		challenge: newest,
+		digest_hex: digest(3),
+	};
+	assert!(world.call(&ada.identity, check).await.unwrap().bound);
 }
 
 #[tokio::test]
@@ -327,7 +375,7 @@ async fn a_configured_verifier_cannot_be_bypassed_in_optional_mode() {
 		)
 		.await
 		.unwrap();
-	let digest_hex = verily_shared::sha256_hex(b"review fixture");
+	let digest_hex = verily_shared::sha256_hex(&media_fixture("audio/mp4"));
 	assert_invalid(
 		world
 			.call(
@@ -368,7 +416,7 @@ async fn a_configured_verifier_cannot_be_bypassed_in_optional_mode() {
 }
 
 // Synthetic P-256 assertion over the app's canonical manifest for the fixed
-// IDs below, SHA-256("review fixture"), TESTTEAM01.fun.verily.app, counter 1.
+// IDs below, SHA-256 of `media_fixture("audio/mp4")`, TESTTEAM01.fun.verily.app, counter 1.
 // Only the public point and assertion are retained. No Apple service is used.
 #[tokio::test]
 #[allow(
@@ -387,8 +435,8 @@ async fn app_attest_requires_the_consumed_window_and_cannot_be_replayed() {
 	const PROOF: &str = "00000000-0000-4000-8000-000000000002";
 	const CHALLENGE: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 	const PUBLIC: &str =
-		"BCVJEZ9W/Xto9gESebnMzDgRn82BnRKxqw7ByGhkUzDiKev+lJs4nGPi7r84BqvYdFsCXwpAlB1Aof0LuHA78YQ=";
-	const ASSERTION: &str = "omlzaWduYXR1cmVYSDBGAiEAxfMW46iOLhmeAe3o3DhhDykEhLglMmWe1JNEhWk9tXYCIQDqkGKclEEtd+MexeOTaTeIU4/cznMsTyXtDKOYAjtFsnFhdXRoZW50aWNhdG9yRGF0YVgl7x4VVlT2/cJZzqinCEAvUbpDBABTiYpWYjUG+3sa270AAAAAAQ==";
+		"BDBXSRNMBZu9ERVP4dCiFAvQ/LiiuRHQWldMxHIZUXd4EvWB0ZLzi6jgPg972lA0FAD6wCet4s4Tp0xJ7VlONR4=";
+	const ASSERTION: &str = "omlzaWduYXR1cmVYSDBGAiEArq7VGb+0U/1v1+wcTlEV+xbLVxug56YUI6TnTzLBNBECIQCvhq4Iv9rfTYejF0ny94sLKqWj24d+0sJFGG+9nhDDD3FhdXRoZW50aWNhdG9yRGF0YVgl7x4VVlT2/cJZzqinCEAvUbpDBABTiYpWYjUG+3sa270AAAAAAQ==";
 
 	let mut world = world().await;
 	let backend = Arc::get_mut(&mut world.backend.0).unwrap();
@@ -452,6 +500,8 @@ async fn app_attest_requires_the_consumed_window_and_cannot_be_replayed() {
 		public_key_b64: PUBLIC.into(),
 		sign_count: 0,
 		receipt_b64: None,
+		receipt_not_before: None,
+		receipt_refresh_after: None,
 		receipt_expires_at: None,
 		risk_metric: None,
 		revoked_at: None,
@@ -459,7 +509,7 @@ async fn app_attest_requires_the_consumed_window_and_cannot_be_replayed() {
 	.insert(&sys)
 	.await
 	.unwrap();
-	let digest = verily_shared::sha256_hex(b"review fixture");
+	let digest = verily_shared::sha256_hex(&media_fixture("audio/mp4"));
 	let sign = |challenge: &str| SubmitDeviceAttestation {
 		attempt_id: ATTEMPT.into(),
 		requirement_id: PROOF.into(),
@@ -471,6 +521,7 @@ async fn app_attest_requires_the_consumed_window_and_cannot_be_replayed() {
 		signature_b64: None,
 		key_id_b64: Some(STANDARD.encode(key_id)),
 		integrity_token: None,
+		device_check_token: None,
 	};
 	let complete = || CompleteAttempt {
 		attempt_id: ATTEMPT.into(),
