@@ -432,6 +432,7 @@ async fn a_failed_insert_rolls_the_index_back() {
 		person_accepted_at: None,
 		person_accepted_by: None,
 		payable_until: stored.refund_after,
+		reported_at: None,
 		created_at: now,
 		updated_at: now,
 	}

@@ -462,7 +462,7 @@ fn parse_id(value: &str) -> Result<Uuid, rpc::Error> {
 }
 
 /// The action's requirements, as `verily_rewards` stored them.
-fn requirements(action: &ActionRow) -> Result<Vec<ActionRequirementView>, rpc::Error> {
+pub(crate) fn requirements(action: &ActionRow) -> Result<Vec<ActionRequirementView>, rpc::Error> {
 	verily_rewards::store::requirements(action).map_err(verily_rewards::ops::into_rpc)
 }
 
@@ -480,7 +480,7 @@ pub(crate) fn proof_kind(kind: ActionRequirementKind) -> ProofKind {
 }
 
 /// The JSON name of a serde enum value, the way the tables store it.
-fn name<T: serde::Serialize>(value: &T) -> String {
+pub(crate) fn name<T: serde::Serialize>(value: &T) -> String {
 	serde_json::to_value(value)
 		.ok()
 		.and_then(|value| value.as_str().map(str::to_owned))

@@ -540,6 +540,7 @@ async fn reserve_locked(
 		person_accepted_at: None,
 		person_accepted_by: None,
 		payable_until: pool.refund_after,
+		reported_at: None,
 		created_at: now,
 		updated_at: now,
 	}
