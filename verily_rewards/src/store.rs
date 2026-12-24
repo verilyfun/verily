@@ -766,22 +766,35 @@ async fn authorized_review(
 	if at > Utc::now() {
 		return Ok(false);
 	}
-	let (accounts, bind, lock) = match connection.dialect() {
-		Dialect::Postgres => ("auth.accounts", "$", " FOR SHARE OF r, a"),
-		Dialect::Sqlite => ("auth_accounts", "?", ""),
+	let mut statement = reviewer_statement(connection.dialect(), reviewer, at);
+	if connection.dialect() == Dialect::Postgres {
+		statement.sql.push_str(" FOR SHARE OF r, a");
+	}
+	Ok(!connection.fetch(statement).await?.is_empty())
+}
+
+/// Finds a row if what `reviewer` decided at `at` still counts: they were a
+/// Verily reviewer by then and are one now, and their account is neither
+/// disabled nor closed.
+///
+/// It reads `reviewers`, the accounts of sign-in and `account_closures`. It is
+/// raw SQL because the policy on accounts shows everyone only their own, and
+/// the one who asks is hardly ever the reviewer.
+#[must_use]
+pub fn reviewer_statement(dialect: Dialect, reviewer: Uuid, at: Timestamp) -> Statement {
+	let (accounts, bind) = match dialect {
+		Dialect::Postgres => ("auth.accounts", "$"),
+		Dialect::Sqlite => ("auth_accounts", "?"),
 	};
-	Ok(!connection
-		.fetch(Statement {
-			sql: format!(
-				"SELECT r.id FROM reviewers r JOIN {accounts} a ON a.id = r.account_id
-				 WHERE r.account_id = {bind}1 AND r.granted_at <= {bind}2
-				 AND a.disabled_at IS NULL
-				 AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id){lock}"
-			),
-			args: vec![Value::Uuid(reviewer), Value::Timestamp(at)],
-		})
-		.await?
-		.is_empty())
+	Statement::new(
+		format!(
+			"SELECT r.id FROM reviewers r JOIN {accounts} a ON a.id = r.account_id
+			 WHERE r.account_id = {bind}1 AND r.granted_at <= {bind}2
+			 AND a.disabled_at IS NULL
+			 AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id)"
+		),
+		vec![Value::Uuid(reviewer), Value::Timestamp(at)],
+	)
 }
 
 /// Records a granted reviewer's acceptance without sending a release.

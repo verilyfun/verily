@@ -20,6 +20,7 @@ use verily_api::ReviewRow;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPayoutRow;
+use verily_rewards::store::reviewer_statement;
 use verily_rewards::store::waits_for_review;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
@@ -561,22 +562,14 @@ pub(super) async fn decided_by_reviewer(
 	let Some(person) = decision.reviewed_by else {
 		return Ok(false);
 	};
-	let granted = Reviewer::query()
-		.filter(|row| row.account_id.eq(person) & row.granted_at.lte(decision.created_at))
-		.exists(connection)
+	let rows = reviewer_statement(connection.dialect(), person.uuid(), decision.created_at)
+		.reads::<Reviewer>()
+		.reads::<AuthAccount>()
+		.reads::<AccountClosureRow>()
+		.fetch(connection)
 		.await
 		.map_err(db)?;
-	let enabled = AuthAccount::query()
-		.filter(|row| row.id.eq(person) & row.disabled_at.is_null())
-		.exists(connection)
-		.await
-		.map_err(db)?;
-	let closed = AccountClosureRow::query()
-		.filter(|row| row.account_id.eq(person))
-		.exists(connection)
-		.await
-		.map_err(db)?;
-	Ok(granted && enabled && !closed)
+	Ok(!rows.is_empty())
 }
 
 /// Sends an accepted attempt to a person when it would win a payout above the
