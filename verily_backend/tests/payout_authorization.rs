@@ -30,6 +30,7 @@ async fn reserve(world: &World, owner: &Person) -> RewardPayoutRow {
 		pool.chain_pool_id,
 		Uuid::new_v4(),
 		owner.account().uuid(),
+		chrono::Utc::now(),
 	)
 	.await
 	.unwrap();
