@@ -336,6 +336,17 @@ impl Backend {
 					.unwrap_or_default();
 				Arc::new(GooglePlayIntegrityVerifier::new(Some(sa_json), digests))
 			});
+		// Without Play Integrity nothing asks for the strong phone check that a
+		// large reward needs.
+		if is_production
+			&& !rewards.gateway.is_disabled()
+			&& android_attestation.is_some()
+			&& play_integrity.is_none()
+		{
+			return Err(StorageError::Config(
+				"VERILY_GOOGLE_PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON is required when rewards are on and Android captures are accepted",
+			));
+		}
 
 		let openrouter_key = env_map
 			.get("VERILY_OPENROUTER_API_KEY")

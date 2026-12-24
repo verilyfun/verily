@@ -762,6 +762,37 @@ async fn an_iphone_key_belongs_to_one_account_and_registers_ten_times_an_hour() 
 }
 
 #[tokio::test]
+async fn an_unreadable_registration_spends_its_challenge() {
+	let (world, apple) = iphone_world().await;
+	let ada = world.person("ada@example.com").await;
+	for broken_key in [true, false] {
+		let challenge = world
+			.call(&ada.identity, BeginAppAttestRegistration {})
+			.await
+			.unwrap();
+		let phone = apple
+			.authority()
+			.attest("ada's iphone", &challenge.nonce, None);
+		let send = |key_id: &str, attestation: &str| {
+			let registration = RegisterAppAttestKey {
+				challenge_id: challenge.challenge_id.clone(),
+				key_id_b64: key_id.to_owned(),
+				attestation_object_b64: attestation.to_owned(),
+			};
+			world.call(&ada.identity, registration)
+		};
+		let (key_id, attestation) = (&phone.key_id_b64, &phone.attestation_b64);
+		let answer = if broken_key {
+			send("not base64!", attestation).await
+		} else {
+			send(key_id, "not base64!").await
+		};
+		assert!(!answer.unwrap().registered);
+		assert_invalid(send(key_id, attestation).await, "challengeExpired");
+	}
+}
+
+#[tokio::test]
 async fn cleaning_up_does_not_reset_the_hourly_registration_limit() {
 	let (world, _) = iphone_world().await;
 	let ada = world.person("ada@example.com").await;

@@ -195,11 +195,12 @@ sequenceDiagram
    fraud receipt on an [iPhone](#apple-app-attest). A phone they rule out has
    its proof refused, and one they flag waits for a person. The window is
    consumed once.
-5. **Send again.** Storing the proof consumes its window, and only that window
-   can sign it. So when Verily, Apple, or Google cannot be reached before the
-   signature is accepted, the app keeps the window and offers to send the same
-   proof again. A signature that verifies for proof already signed answers
-   `bound: true` and changes nothing, so a lost answer cannot strand it.
+5. **Send again.** Storing the proof consumes its window. Only that window can
+   sign it, and another capture never replaces it. So until the signature is
+   accepted and the attempt completed, the app keeps the window and offers only
+   to send the same proof again. A signature that verifies for proof already
+   signed answers `bound: true` and changes nothing, so a lost answer cannot
+   strand it.
 
 The phone never says where its key lives: the key, its id, and its storage
 level come only from the attestation chain, or on an iPhone from the App
@@ -417,7 +418,10 @@ minutes, and `MEETS_DEVICE_INTEGRITY`. On top:
   (a security patch from the last year on Android 13+), or it is refused with
   `device_integrity_not_strong`. The threshold defaults to 25 USDC, and zero makes
   every funded reward need a strong phone. An amount that cannot be compared
-  counts as large.
+  counts as large. A production server refuses to start when rewards are on and
+  it accepts Android captures without Play Integrity configured. An iPhone has
+  no equivalent of this check: what covers it is that a payout above the
+  threshold is released only on proof a person accepted.
 - **Capture risks go to a person.** An unknown app capturing the screen,
   controlling the device, or drawing overlays (`appAccessRiskVerdict`:
   `UNKNOWN_CAPTURING`, `UNKNOWN_CONTROLLING`, `UNKNOWN_OVERLAYS`) routes the
@@ -477,7 +481,9 @@ account and install, so it never links two accounts on one phone.
 - `VERILY_GOOGLE_PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON`: the Google service
   account that decodes integrity tokens. Setting it makes a token part of every
   Android signature. The app sends one only when it was built with
-  `VERILY_PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER`, so set both together.
+  `VERILY_PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER`, so set both together. In
+  production it is required once rewards are on and
+  `VERILY_ANDROID_SIGNING_CERT_SHA256` is set.
 - `VERILY_REWARD_REVIEW_THRESHOLD_ATOMS`: payouts above it need a person to
   accept the proof and an Android phone with strong integrity. The default is
   `25000000` (25 USDC).

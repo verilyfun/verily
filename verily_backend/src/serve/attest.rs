@@ -319,12 +319,6 @@ pub async fn register_app_attest_key(
 		return Err(rpc::Error::invalid("challengeExpired"));
 	}
 
-	let key_id = STANDARD
-		.decode(key_id_b64.trim().as_bytes())
-		.map_err(|_| rpc::Error::invalid("invalidKeyId"))?;
-	let attestation_object = STANDARD
-		.decode(attestation_object_b64.trim().as_bytes())
-		.map_err(|_| rpc::Error::invalid("invalidAttestation"))?;
 	let client_data_hash = Sha256::digest(challenge.nonce.as_bytes());
 
 	challenge.consumed_at = Some(now);
@@ -334,6 +328,12 @@ pub async fn register_app_attest_key(
 		registered,
 	};
 
+	let (Ok(key_id), Ok(attestation_object)) = (
+		STANDARD.decode(key_id_b64.trim().as_bytes()),
+		STANDARD.decode(attestation_object_b64.trim().as_bytes()),
+	) else {
+		return Ok(answer(false));
+	};
 	let verdict = verifier.verify_attestation(&attestation_object, &key_id, &client_data_hash, now);
 	let Some(attested) = verdict.key else {
 		tracing::info!(

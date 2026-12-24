@@ -74,9 +74,10 @@ enum Phase {
 	PreviewFailed,
 	PluginMissing,
 	Failed,
-	/// The server stored the proof with this digest, but the phone, Apple,
-	/// Google, or Verily could not finish signing it. Its window stays open.
-	Unsigned(String),
+	/// The server stored the proof, but it is not signed and finished yet.
+	/// Nothing replaces stored proof and only its window can sign it, so the
+	/// one way on is to send it again.
+	Unsent(SigningFault),
 	Finished(AttemptOutcome),
 }
 
@@ -159,7 +160,6 @@ fn binding_finished(
 	phase: RwSignal<Phase>,
 	active_window: RwSignal<Option<CaptureWindow>>,
 	window: CaptureWindow,
-	digest_hex: String,
 	binding: Result<(), SigningFault>,
 	finish: impl FnOnce(CompleteAttempt),
 ) {
@@ -172,16 +172,7 @@ fn binding_finished(
 		Ok(()) => finish(CompleteAttempt {
 			attempt_id: window.attempt_id,
 		}),
-		// Only this window can sign the proof the server already stored.
-		Err(SigningFault::Unreachable) => phase.set(Phase::Unsigned(digest_hex)),
-		Err(SigningFault::Failed(fault)) => {
-			// The stored proof used this window, so another try needs a new one.
-			active_window.set(None);
-			phase.set(match fault {
-				HostFault::PluginMissing => Phase::PluginMissing,
-				HostFault::Rejected => Phase::Failed,
-			});
-		}
+		Err(fault) => phase.set(Phase::Unsent(fault)),
 	}
 }
 
@@ -201,6 +192,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	}
 	let captured = remember(&format!("{key}.media"), || None::<CapturedMediaInfo>);
 	let active_window = remember(&format!("{key}.window"), || None::<CaptureWindow>);
+	// The digest the server stored for this proof, which its signature covers.
+	let stored_digest = remember(&format!("{key}.stored_digest"), String::new);
 	let counter = remember(&format!("{key}.counter"), || Counter::Loading);
 	let qr_code = remember(&format!("{key}.qr_code"), String::new);
 	let spoken = use_rpc_query({
@@ -227,15 +220,13 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					.invalidate_scope(&query_scope::<ListMyAttempts>())
 					.await;
 			})
-			.with_on_error(move |_| {
-				active_window.set(None);
-				phase.set(Phase::Failed);
-			}),
+			.with_on_error(move |_| phase.set(Phase::Unsent(SigningFault::Unreachable))),
 	);
 
-	let sign = move |window: CaptureWindow, digest_hex: String, client: QueryClient| async move {
+	let sign = move |window: CaptureWindow, client: QueryClient| async move {
+		let digest_hex = stored_digest.try_get().unwrap_or_default();
 		let binding = bind_capture(&window, &digest_hex, &client).await;
-		binding_finished(phase, active_window, window, digest_hex, binding, |input| {
+		binding_finished(phase, active_window, window, binding, |input| {
 			finish.mutate(input);
 		});
 	};
@@ -259,7 +250,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			phase.set(Phase::Failed);
 			return;
 		}
-		sign(window, receipt.digest_hex, client).await;
+		stored_digest.set(receipt.digest_hex);
+		sign(window, client).await;
 	};
 	let submit_media = mutation(
 		&format!("{key}.submit_media"),
@@ -549,7 +541,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						chrome::Heading(l10n.capture_review_title(), None)
 					}
 					Phase::Finished(outcome) => return outcome_page(route, navigation, outcome),
-					Phase::Ready | Phase::PluginMissing | Phase::Failed | Phase::Unsigned(_) => {
+					Phase::Ready | Phase::PluginMissing | Phase::Failed | Phase::Unsent(_) => {
 						chrome::Heading(l10n.action_your_proof(), None)
 					}
 				})
@@ -650,44 +642,49 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					(phase.get() == Phase::Failed)
 						.then(|| chrome::Title(l10n.capture_problem_title())),
 				)
-				.with(matches!(phase.get(), Phase::Unsigned(_)).then(|| {
-					let client = use_query_client();
-					View()
-						.class(theme::STACK)
-						.child(chrome::Title(l10n.capture_send_failed_title()))
-						.child(chrome::Body(l10n.capture_send_failed_body()))
-						.child(
-							chrome::Primary::builder()
-								.label(l10n.capture_send_again())
-								.on_press(move || {
-									if let Some(Phase::Unsigned(digest_hex)) = phase.try_get()
-										&& let Some(window) = active_window.try_get().flatten()
-									{
-										phase.set(Phase::Working);
-										Executor::spawn_local(sign(
-											window,
-											digest_hex,
-											client.clone(),
-										));
-									}
-								})
-								.seed(823)
-								.build(),
+				.with(match phase.get() {
+					Phase::Unsent(fault) => {
+						let client = use_query_client();
+						let (title, body, label) = match fault {
+							SigningFault::Unreachable => (
+								l10n.capture_send_failed_title(),
+								l10n.capture_send_failed_body(),
+								l10n.capture_send_again(),
+							),
+							SigningFault::Failed(_) => (
+								l10n.capture_integrity_title(),
+								l10n.capture_integrity_body(),
+								l10n.dialog_retry(),
+							),
+						};
+						Some(
+							View()
+								.class(theme::STACK)
+								.child(chrome::Card(
+									801,
+									Fragment::new()
+										.with(chrome::Title(title))
+										.with(chrome::Body(body)),
+								))
+								.child(
+									chrome::Primary::builder()
+										.label(label)
+										.on_press(move || {
+											if matches!(phase.try_get(), Some(Phase::Unsent(_)))
+												&& let Some(window) =
+													active_window.try_get().flatten()
+											{
+												phase.set(Phase::Working);
+												Executor::spawn_local(sign(window, client.clone()));
+											}
+										})
+										.seed(823)
+										.build(),
+								),
 						)
-						.child(
-							chrome::Quiet::builder()
-								.label(l10n.capture_motion_retry())
-								.on_press(move || {
-									if matches!(phase.try_get(), Some(Phase::Unsigned(_))) {
-										discard(captured);
-										active_window.set(None);
-										phase.set(Phase::Ready);
-									}
-								})
-								.seed(825)
-								.build(),
-						)
-				}))
+					}
+					_ => None,
+				})
 				.with(
 					(phase.get() == Phase::Previewing)
 						.then(|| chrome::Loading(l10n.review_media_loading())),
@@ -999,57 +996,8 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn an_unacknowledged_capture_cannot_finish_or_reuse_its_window() {
-		crate::test_runtime::install();
-		Owner::new().with(|| {
-			let window = CaptureWindow {
-				attempt_id: "attempt1".into(),
-				requirement_id: "milestone2".into(),
-				challenge: "challenge".into(),
-				spoken_word: None,
-				kind: ProofKind::VenueCode,
-				motion: None,
-				motion_duration_ms: None,
-				movement_kind: None,
-				target_repetitions: None,
-			};
-			let phase = RwSignal::new(Phase::Working);
-			let active_window = RwSignal::new(Some(window.clone()));
-			let finished = |window: &CaptureWindow, binding| {
-				binding_finished(
-					phase,
-					active_window,
-					window.clone(),
-					"digest".into(),
-					binding,
-					|_| panic!("stale or unbound capture"),
-				);
-			};
-			let mut stale = window.clone();
-			stale.challenge = "previous".into();
-			for binding in [Ok(()), Err(SigningFault::Unreachable)] {
-				finished(&stale, binding);
-				assert_eq!(phase.get(), Phase::Working);
-				assert_eq!(active_window.get().as_ref(), Some(&window));
-			}
-			for (fault, expected) in [
-				(HostFault::Rejected, Phase::Failed),
-				(HostFault::PluginMissing, Phase::PluginMissing),
-			] {
-				phase.set(Phase::Working);
-				active_window.set(Some(window.clone()));
-				finished(&window, Err(fault.into()));
-				assert_eq!(phase.get(), expected);
-				assert_eq!(active_window.get(), None);
-			}
-		});
-	}
-
-	#[test]
-	fn stored_proof_keeps_its_window_until_it_is_signed_or_captured_again() {
-		let digest = "a".repeat(64);
-		let window = CaptureWindow {
+	fn photo_window() -> CaptureWindow {
+		CaptureWindow {
 			attempt_id: "attempt".into(),
 			requirement_id: "photo".into(),
 			challenge: "challenge".into(),
@@ -1059,42 +1007,77 @@ mod tests {
 			motion_duration_ms: None,
 			movement_kind: None,
 			target_repetitions: None,
-		};
+		}
+	}
+
+	#[test]
+	fn an_unsigned_capture_cannot_finish_and_keeps_its_window() {
+		crate::test_runtime::install();
+		Owner::new().with(|| {
+			let window = photo_window();
+			let phase = RwSignal::new(Phase::Working);
+			let active_window = RwSignal::new(Some(window.clone()));
+			let finished = |window: &CaptureWindow, binding| {
+				binding_finished(phase, active_window, window.clone(), binding, |_| {
+					panic!("stale or unsigned capture")
+				});
+				assert_eq!(active_window.get().as_ref(), Some(&photo_window()));
+			};
+			let mut stale = window.clone();
+			stale.challenge = "previous".into();
+			for binding in [Ok(()), Err(SigningFault::Unreachable)] {
+				finished(&stale, binding);
+				assert_eq!(phase.get(), Phase::Working);
+			}
+			for fault in [
+				SigningFault::Unreachable,
+				SigningFault::Failed(HostFault::Rejected),
+				SigningFault::Failed(HostFault::PluginMissing),
+			] {
+				phase.set(Phase::Working);
+				finished(&window, Err(fault));
+				assert_eq!(phase.get(), Phase::Unsent(fault));
+			}
+		});
+	}
+
+	#[test]
+	fn stored_proof_can_only_be_sent_again() {
+		let window = photo_window();
 		let store = crate::state::Store::default();
 		let client = QueryClient::new();
-		let unsigned = || Phase::Unsigned(digest.clone());
 		let (mut tester, _) = render_capture(
 			&store,
 			&client,
-			unsigned(),
+			Phase::Unsent(SigningFault::Unreachable),
 			"photo",
 			Some(window.clone()),
 			None,
 		);
 		let phase = store.signal("capture.attempt.photo.phase", || Phase::Ready);
 		let active_window = store.signal("capture.attempt.photo.window", || None::<CaptureWindow>);
-		let press = |tester: &mut WidgetTester, label| {
+		let mut send = |title: &str, label: &str, expected: SigningFault| {
+			assert!(tester.find(&Finder::text(title)).is_ok());
+			// The server never replaces stored proof, so nothing offers another.
+			for other in ["Start", "Capture again", "Retake"] {
+				let button = Finder::aria_role(AriaRole::Button, other);
+				assert!(tester.find_all(&button).is_empty());
+			}
 			tester
 				.tap(&Finder::aria_role(AriaRole::Button, label))
 				.unwrap();
+			assert_eq!(phase.get_untracked(), Phase::Working);
+			crate::test_runtime::settle();
+			tester.pump();
+			assert_eq!(phase.get_untracked(), Phase::Unsent(expected));
+			assert_eq!(active_window.get_untracked().as_ref(), Some(&window));
 		};
-		assert!(tester.find(&Finder::text("Your proof didn't send")).is_ok());
-		// Only "Capture again" gives up this proof; nothing starts by itself.
-		assert_eq!(
-			tester
-				.find_all(&Finder::aria_role(AriaRole::Button, "Try again"))
-				.len(),
-			0
+		// Nothing answers for the account yet.
+		send(
+			"Your proof didn't send",
+			"Send again",
+			SigningFault::Unreachable,
 		);
-
-		// Nothing answers for the account yet, so the same proof waits again.
-		press(&mut tester, "Send again");
-		assert_eq!(phase.get_untracked(), Phase::Working);
-		crate::test_runtime::settle();
-		tester.pump();
-		assert_eq!(phase.get_untracked(), unsigned());
-		assert_eq!(active_window.get_untracked().as_ref(), Some(&window));
-
 		// This time the phone is asked, and a test host cannot sign.
 		client.set_query_data(
 			&leptoskit::auth::client::session(),
@@ -1103,19 +1086,18 @@ mod tests {
 				"00000000-0000-4000-8000-000000000001",
 			)),
 		);
-		press(&mut tester, "Send again");
-		crate::test_runtime::settle();
-		tester.pump();
-		assert_eq!(phase.get_untracked(), Phase::PluginMissing);
-		assert_eq!(active_window.get_untracked(), None);
-
-		phase.set(unsigned());
-		active_window.set(Some(window));
-		tester.pump();
-		press(&mut tester, "Capture again");
-		tester.pump();
-		assert_eq!(active_window.get_untracked(), None);
-		assert_ready_to_start(&tester, "Start");
+		let missing = SigningFault::Failed(HostFault::PluginMissing);
+		send("Your proof didn't send", "Send again", missing);
+		send(
+			"This phone couldn't vouch for the capture",
+			"Try again",
+			missing,
+		);
+		assert!(
+			client
+				.mutation_states(&mutation_scope::<BeginCapture>())
+				.is_empty()
+		);
 	}
 
 	// Keep the committed controls but dispose their render, as a synchronous
