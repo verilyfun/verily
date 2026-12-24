@@ -472,6 +472,13 @@ async fn a_change_that_hides_a_term_reaches_no_phone() {
 		assert_eq!(world.stored_requests().await.len(), before);
 	}
 
+	// The page shows no status, so nobody can sign one.
+	let mut live = rewarded.clone();
+	live["status"] = json!("live");
+	let live = json!({"draft":live, "publish":false});
+	let refusal = world.refusal(&ada, "propose_new_action", live).await;
+	assert!(refusal.contains("Leave draft.status out"), "{refusal}");
+
 	// One that got into the database some other way still makes no change.
 	let id = world.propose(&ada, rewarded, true).await;
 	let mut row = world
@@ -1103,6 +1110,13 @@ async fn an_agent_edits_publishes_pauses_and_resumes_through_the_phone() {
 			.await;
 		assert_eq!(world.actions().await[0].status, status);
 	}
+
+	// It isn't a draft any more, and the draft still reads as one to send back.
+	let mine = world
+		.tool(&ada, "get_my_action", json!({"action_id":action}))
+		.await;
+	assert_eq!(mine["status"], "active");
+	assert_eq!(mine["draft"]["status"], Value::Null);
 
 	// The person pauses it in the app while a request to pause waits.
 	let proposed = world

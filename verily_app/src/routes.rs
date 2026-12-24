@@ -745,7 +745,9 @@ impl ::leptoskit_router::Render for Route {
 				})
 			}
 			Self::NewAction => {
-				let view = ::leptoskit_router::__private::IntoView::into_view(actions::new::Page());
+				let view = ::leptoskit_router::__private::IntoView::into_view(actions::new::Page(
+					navigation,
+				));
 				::leptoskit_router::__private::IntoView::into_view({
 					let view = ::leptoskit_router::__private::IntoView::into_view(layout::Layout(
 						::leptoskit_router::__private::Fragment::new().with(view),
@@ -824,7 +826,7 @@ impl ::leptoskit_router::Render for Route {
 			}
 			Self::EditAction(route) => {
 				let view = ::leptoskit_router::__private::IntoView::into_view(
-					actions::action::edit::Page(route),
+					actions::action::edit::Page(route, navigation),
 				);
 				::leptoskit_router::__private::IntoView::into_view({
 					let view = ::leptoskit_router::__private::IntoView::into_view(layout::Layout(
