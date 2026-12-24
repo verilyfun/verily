@@ -1,7 +1,7 @@
 //! The Do catalogue, one action, and the creator's drafts.
 
-mod proof_rules;
-mod schedule;
+pub(crate) mod proof_rules;
+pub(crate) mod schedule;
 
 use std::collections::HashMap;
 
@@ -916,7 +916,7 @@ pub(super) async fn owned_action(
 		.ok_or_else(|| rpc::Error::not_found("notFound"))
 }
 
-async fn display_name(
+pub(crate) async fn display_name(
 	connection: &impl Connection,
 	account: Id<AuthAccount>,
 ) -> Result<String, rpc::Error> {
