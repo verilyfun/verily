@@ -18,6 +18,8 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
+use leptoskit::query::QueryClient;
+use leptoskit::query::use_query_client;
 use leptoskit::reactive::Executor;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
@@ -28,6 +30,7 @@ use crate::chrome;
 use crate::host;
 use crate::host::CapturedMediaInfo;
 use crate::host::HostFault;
+use crate::host::SigningFault;
 use crate::host::coaching::{self, Counter, Target};
 use crate::l10n::use_l10n;
 use crate::model::AttemptOutcome;
@@ -71,6 +74,9 @@ enum Phase {
 	PreviewFailed,
 	PluginMissing,
 	Failed,
+	/// The server stored the proof with this digest, but the phone, Apple,
+	/// Google, or Verily could not finish signing it. Its window stays open.
+	Unsigned(String),
 	Finished(AttemptOutcome),
 }
 
@@ -115,21 +121,21 @@ fn discard(captured: RwSignal<Option<CapturedMediaInfo>>) {
 
 async fn bind_capture(
 	window: &CaptureWindow,
-	digest_hex: String,
-	client: &leptoskit::query::QueryClient,
-) -> Result<(), HostFault> {
+	digest_hex: &str,
+	client: &QueryClient,
+) -> Result<(), SigningFault> {
 	use leptoskit::rpc::client::call;
 	let session = client
 		.get_query_data(&leptoskit::auth::client::session(), &())
 		.flatten()
-		.ok_or(HostFault::Rejected)?;
+		.ok_or(SigningFault::Unreachable)?;
 	let bundle =
-		host::attest_captured_digest(window, &digest_hex, &session.account_id.to_string()).await?;
+		host::attest_captured_digest(window, digest_hex, &session.account_id.to_string()).await?;
 	let receipt = call(SubmitDeviceAttestation {
 		attempt_id: window.attempt_id.clone(),
 		requirement_id: window.requirement_id.clone(),
 		challenge: window.challenge.clone(),
-		digest_hex,
+		digest_hex: digest_hex.to_owned(),
 		platform: bundle.platform.to_owned(),
 		payload_b64: bundle.payload_b64,
 		manifest_b64: bundle.manifest_b64,
@@ -139,11 +145,13 @@ async fn bind_capture(
 		device_check_token: bundle.device_check_token,
 	})
 	.await
-	.map_err(|_| HostFault::Rejected)?;
+	// Without an answer the proof is still waiting, or already signed. Sending
+	// it again settles both.
+	.map_err(|_| SigningFault::Unreachable)?;
 	if receipt.bound {
 		Ok(())
 	} else {
-		Err(HostFault::Rejected)
+		Err(HostFault::Rejected.into())
 	}
 }
 
@@ -151,7 +159,8 @@ fn binding_finished(
 	phase: RwSignal<Phase>,
 	active_window: RwSignal<Option<CaptureWindow>>,
 	window: CaptureWindow,
-	binding: Result<(), HostFault>,
+	digest_hex: String,
+	binding: Result<(), SigningFault>,
 	finish: impl FnOnce(CompleteAttempt),
 ) {
 	if phase.try_get() != Some(Phase::Working)
@@ -163,8 +172,10 @@ fn binding_finished(
 		Ok(()) => finish(CompleteAttempt {
 			attempt_id: window.attempt_id,
 		}),
-		Err(fault) => {
-			// A stored proof has consumed this window, even if binding fails.
+		// Only this window can sign the proof the server already stored.
+		Err(SigningFault::Unreachable) => phase.set(Phase::Unsigned(digest_hex)),
+		Err(SigningFault::Failed(fault)) => {
+			// The stored proof used this window, so another try needs a new one.
 			active_window.set(None);
 			phase.set(match fault {
 				HostFault::PluginMissing => Phase::PluginMissing,
@@ -222,6 +233,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			}),
 	);
 
+	let sign = move |window: CaptureWindow, digest_hex: String, client: QueryClient| async move {
+		let binding = bind_capture(&window, &digest_hex, &client).await;
+		binding_finished(phase, active_window, window, digest_hex, binding, |input| {
+			finish.mutate(input);
+		});
+	};
 	// Only the digest returned by the server for this live proof is signed.
 	let attest_stored = move |receipt: ProofReceipt, client| async move {
 		if phase.try_get() != Some(Phase::Working) {
@@ -242,10 +259,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			phase.set(Phase::Failed);
 			return;
 		}
-		let binding = bind_capture(&window, receipt.digest_hex, &client).await;
-		binding_finished(phase, active_window, window, binding, |input| {
-			finish.mutate(input);
-		});
+		sign(window, receipt.digest_hex, client).await;
 	};
 	let submit_media = mutation(
 		&format!("{key}.submit_media"),
@@ -535,7 +549,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						chrome::Heading(l10n.capture_review_title(), None)
 					}
 					Phase::Finished(outcome) => return outcome_page(route, navigation, outcome),
-					Phase::Ready | Phase::PluginMissing | Phase::Failed => {
+					Phase::Ready | Phase::PluginMissing | Phase::Failed | Phase::Unsigned(_) => {
 						chrome::Heading(l10n.action_your_proof(), None)
 					}
 				})
@@ -636,6 +650,44 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					(phase.get() == Phase::Failed)
 						.then(|| chrome::Title(l10n.capture_problem_title())),
 				)
+				.with(matches!(phase.get(), Phase::Unsigned(_)).then(|| {
+					let client = use_query_client();
+					View()
+						.class(theme::STACK)
+						.child(chrome::Title(l10n.capture_send_failed_title()))
+						.child(chrome::Body(l10n.capture_send_failed_body()))
+						.child(
+							chrome::Primary::builder()
+								.label(l10n.capture_send_again())
+								.on_press(move || {
+									if let Some(Phase::Unsigned(digest_hex)) = phase.try_get()
+										&& let Some(window) = active_window.try_get().flatten()
+									{
+										phase.set(Phase::Working);
+										Executor::spawn_local(sign(
+											window,
+											digest_hex,
+											client.clone(),
+										));
+									}
+								})
+								.seed(823)
+								.build(),
+						)
+						.child(
+							chrome::Quiet::builder()
+								.label(l10n.capture_motion_retry())
+								.on_press(move || {
+									if matches!(phase.try_get(), Some(Phase::Unsigned(_))) {
+										discard(captured);
+										active_window.set(None);
+										phase.set(Phase::Ready);
+									}
+								})
+								.seed(825)
+								.build(),
+						)
+				}))
 				.with(
 					(phase.get() == Phase::Previewing)
 						.then(|| chrome::Loading(l10n.review_media_loading())),
@@ -931,7 +983,7 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 mod tests {
 	use super::*;
 	use leptoskit::native::Role as AriaRole;
-	use leptoskit::query::{QueryClient, use_query_client};
+	use leptoskit::prelude::GetUntracked;
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit_testing::{Finder, WidgetTester};
 
@@ -964,26 +1016,106 @@ mod tests {
 			};
 			let phase = RwSignal::new(Phase::Working);
 			let active_window = RwSignal::new(Some(window.clone()));
+			let finished = |window: &CaptureWindow, binding| {
+				binding_finished(
+					phase,
+					active_window,
+					window.clone(),
+					"digest".into(),
+					binding,
+					|_| panic!("stale or unbound capture"),
+				);
+			};
 			let mut stale = window.clone();
 			stale.challenge = "previous".into();
-			binding_finished(phase, active_window, stale, Ok(()), |_| {
-				panic!("stale binding")
-			});
-			assert_eq!(phase.get(), Phase::Working);
-			assert_eq!(active_window.get().as_ref(), Some(&window));
+			for binding in [Ok(()), Err(SigningFault::Unreachable)] {
+				finished(&stale, binding);
+				assert_eq!(phase.get(), Phase::Working);
+				assert_eq!(active_window.get().as_ref(), Some(&window));
+			}
 			for (fault, expected) in [
 				(HostFault::Rejected, Phase::Failed),
 				(HostFault::PluginMissing, Phase::PluginMissing),
 			] {
 				phase.set(Phase::Working);
 				active_window.set(Some(window.clone()));
-				binding_finished(phase, active_window, window.clone(), Err(fault), |_| {
-					panic!("unbound capture")
-				});
+				finished(&window, Err(fault.into()));
 				assert_eq!(phase.get(), expected);
 				assert_eq!(active_window.get(), None);
 			}
 		});
+	}
+
+	#[test]
+	fn stored_proof_keeps_its_window_until_it_is_signed_or_captured_again() {
+		let digest = "a".repeat(64);
+		let window = CaptureWindow {
+			attempt_id: "attempt".into(),
+			requirement_id: "photo".into(),
+			challenge: "challenge".into(),
+			spoken_word: None,
+			kind: ProofKind::Photo,
+			motion: None,
+			motion_duration_ms: None,
+			movement_kind: None,
+			target_repetitions: None,
+		};
+		let store = crate::state::Store::default();
+		let client = QueryClient::new();
+		let unsigned = || Phase::Unsigned(digest.clone());
+		let (mut tester, _) = render_capture(
+			&store,
+			&client,
+			unsigned(),
+			"photo",
+			Some(window.clone()),
+			None,
+		);
+		let phase = store.signal("capture.attempt.photo.phase", || Phase::Ready);
+		let active_window = store.signal("capture.attempt.photo.window", || None::<CaptureWindow>);
+		let press = |tester: &mut WidgetTester, label| {
+			tester
+				.tap(&Finder::aria_role(AriaRole::Button, label))
+				.unwrap();
+		};
+		assert!(tester.find(&Finder::text("Your proof didn't send")).is_ok());
+		// Only "Capture again" gives up this proof; nothing starts by itself.
+		assert_eq!(
+			tester
+				.find_all(&Finder::aria_role(AriaRole::Button, "Try again"))
+				.len(),
+			0
+		);
+
+		// Nothing answers for the account yet, so the same proof waits again.
+		press(&mut tester, "Send again");
+		assert_eq!(phase.get_untracked(), Phase::Working);
+		crate::test_runtime::settle();
+		tester.pump();
+		assert_eq!(phase.get_untracked(), unsigned());
+		assert_eq!(active_window.get_untracked().as_ref(), Some(&window));
+
+		// This time the phone is asked, and a test host cannot sign.
+		client.set_query_data(
+			&leptoskit::auth::client::session(),
+			(),
+			Some(crate::session_tests::signed_in(
+				"00000000-0000-4000-8000-000000000001",
+			)),
+		);
+		press(&mut tester, "Send again");
+		crate::test_runtime::settle();
+		tester.pump();
+		assert_eq!(phase.get_untracked(), Phase::PluginMissing);
+		assert_eq!(active_window.get_untracked(), None);
+
+		phase.set(unsigned());
+		active_window.set(Some(window));
+		tester.pump();
+		press(&mut tester, "Capture again");
+		tester.pump();
+		assert_eq!(active_window.get_untracked(), None);
+		assert_ready_to_start(&tester, "Start");
 	}
 
 	// Keep the committed controls but dispose their render, as a synchronous
@@ -1198,10 +1330,27 @@ mod tests {
 		window: Option<CaptureWindow>,
 		preview: Option<&str>,
 	) -> (WidgetTester, Navigation) {
+		render_capture(
+			&crate::state::Store::default(),
+			&QueryClient::new(),
+			phase,
+			requirement,
+			window,
+			preview,
+		)
+	}
+
+	fn render_capture(
+		store: &crate::state::Store,
+		client: &QueryClient,
+		phase: Phase,
+		requirement: &str,
+		window: Option<CaptureWindow>,
+		preview: Option<&str>,
+	) -> (WidgetTester, Navigation) {
 		crate::test_runtime::install();
 		let owner = Owner::new();
-		let store = crate::state::Store::default();
-		let client = QueryClient::new();
+		let (store, client) = (store.clone(), client.clone());
 		if let Some(word) = preview {
 			client.set_query_data(
 				&query_scope::<IssueSpokenChallenge>(),

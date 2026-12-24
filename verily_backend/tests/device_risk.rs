@@ -19,6 +19,7 @@ use platforms::AndroidAuthority;
 use platforms::FakeApple;
 use platforms::FakeGoogle;
 use platforms::Iphone;
+use platforms::Outage;
 use platforms::ReceiptFault;
 use support::*;
 use verily_api::ActionFilter;
@@ -37,7 +38,9 @@ use verily_app::ops::SubmitAppeal;
 use verily_app::ops::SubmitDeviceAttestation;
 use verily_backend::Evidence;
 use verily_backend::jobs::run_app_attest_receipt_refresh_sweep;
+use verily_backend::jobs::run_cleanup_sweeps;
 use verily_backend::jobs::run_evidence_verification_sweep;
+use verily_backend::schema::AppAttestChallengeRow;
 use verily_backend::schema::AppAttestKeyRow;
 use verily_backend::schema::EvidenceDecision;
 use verily_backend::schema::NewEvidenceDecision;
@@ -193,6 +196,17 @@ impl Capture {
 			integrity_token: token,
 			..self.submission("android", capture.payload_b64)
 		}
+	}
+
+	/// Google cannot be asked, so the app is told to send the same proof again.
+	async fn assert_phone_check_unavailable(&self, world: &World, token: Option<String>) {
+		let answer = world
+			.call(&self.who.identity, self.android_submission(token))
+			.await;
+		assert!(
+			matches!(&answer, Err(leptoskit_rpc::Error::Retry(code)) if code == "phoneCheckUnavailable"),
+			"{answer:?}"
+		);
 	}
 
 	async fn send(&self, world: &World, submission: SubmitDeviceAttestation) -> bool {
@@ -747,6 +761,35 @@ async fn an_iphone_key_belongs_to_one_account_and_registers_ten_times_an_hour() 
 	);
 }
 
+#[tokio::test]
+async fn cleaning_up_does_not_reset_the_hourly_registration_limit() {
+	let (world, _) = iphone_world().await;
+	let ada = world.person("ada@example.com").await;
+	let ask = || world.call(&ada.identity, BeginAppAttestRegistration {});
+	for _ in 0..10 {
+		ask().await.unwrap();
+	}
+	let sys = system(&world);
+	let age = async |minutes: i64| {
+		let at = Utc::now() - Duration::minutes(minutes);
+		AppAttestChallengeRow::update()
+			.set(|row| row.created_at, at)
+			.set(|row| row.expires_at, at + Duration::minutes(5))
+			.run(&sys)
+			.await
+			.unwrap();
+		run_cleanup_sweeps(&world.db)
+			.await
+			.unwrap()
+			.expired_app_attest_challenges
+	};
+	// Every challenge has expired unused, and still counts for the hour.
+	assert_eq!(age(59).await, 0);
+	assert_conflict(ask().await, "tooManyRegistrations");
+	assert_eq!(age(61).await, 10);
+	ask().await.unwrap();
+}
+
 /// An Android world whose review threshold is `threshold` atoms.
 async fn android_world(threshold: i64) -> (World, Arc<FakeGoogle>) {
 	let google = FakeGoogle::new();
@@ -754,7 +797,7 @@ async fn android_world(threshold: i64) -> (World, Arc<FakeGoogle>) {
 	rewards.review_threshold_atoms = threshold;
 	let mut world = world_with(rewards).await;
 	let backend = Arc::get_mut(&mut world.backend.0).unwrap();
-	backend.android_attestation = Some(AndroidAuthority::new().verifier());
+	backend.android_attestation = Some(AndroidAuthority::new().verifier(&google));
 	backend.play_integrity = Some(google.verifier());
 	world.seed().await;
 	(world, google)
@@ -876,18 +919,18 @@ async fn an_app_play_does_not_recognise_is_refused() {
 }
 
 #[tokio::test]
-async fn no_verdict_from_play_records_nothing_and_can_be_tried_again() {
+async fn without_a_verdict_from_google_nothing_is_recorded_and_the_proof_can_be_sent_again() {
 	let (world, google) = android_world(PAYOUT).await;
 	let capture = android_capture(&world, REWARDED).await;
 	let before = capture.decisions(&world).await;
 	let token = capture.request_hash();
-	google.set(|state| state.unavailable = true);
-	assert!(
-		!capture
-			.send(&world, capture.android_submission(Some(token.clone())))
-			.await
-	);
-	google.set(|state| state.unavailable = false);
+	for outage in [Outage::Play, Outage::RevocationList] {
+		google.set(|state| state.outage = Some(outage));
+		capture
+			.assert_phone_check_unavailable(&world, Some(token.clone()))
+			.await;
+	}
+	google.set(|state| state.outage = None);
 	for bad in [None, Some("a token for other evidence".to_owned())] {
 		assert!(!capture.send(&world, capture.android_submission(bad)).await);
 	}
@@ -899,5 +942,51 @@ async fn no_verdict_from_play_records_nothing_and_can_be_tried_again() {
 			.send(&world, capture.android_submission(Some(token)))
 			.await
 	);
+	assert_eq!(capture.complete(&world).await, AttemptStatus::Verified);
+}
+
+#[tokio::test]
+async fn a_signature_sent_again_after_a_lost_answer_changes_nothing() {
+	let (world, google) = android_world(PAYOUT).await;
+	google.set(|state| state.activity = "LEVEL_4");
+	let capture = android_capture(&world, REWARDED).await;
+	let token = Some(capture.request_hash());
+	assert!(
+		capture
+			.send(&world, capture.android_submission(token.clone()))
+			.await
+	);
+	let held = capture.decisions(&world).await;
+	assert_eq!(held[0].0, "manual_review");
+	// Google is not asked twice, and a better answer cannot lift the hold.
+	google.set(|state| {
+		state.activity = "LEVEL_1";
+		state.outage = Some(Outage::Play);
+	});
+	assert!(
+		capture
+			.send(&world, capture.android_submission(token))
+			.await
+	);
+	assert_eq!(capture.decisions(&world).await, held);
+
+	let (world, apple) = iphone_world().await;
+	let (capture, phone) = iphone_capture(&world, &apple).await;
+	capture.content(&world, "accepted").await;
+	let send = async |counter| {
+		capture
+			.send(
+				&world,
+				capture.iphone_submission(&phone, counter, Some(TOKEN)),
+			)
+			.await
+	};
+	assert!(send(1).await);
+	let decided = capture.decisions(&world).await;
+	// The phone signs again with its next counter; a copy of the old one fails.
+	assert!(send(2).await);
+	assert!(!send(2).await);
+	assert_eq!(capture.decisions(&world).await, decided);
+	assert_eq!(stored_key(&world).await.sign_count, 2);
 	assert_eq!(capture.complete(&world).await, AttemptStatus::Verified);
 }

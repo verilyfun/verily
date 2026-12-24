@@ -105,6 +105,7 @@ pub use attempts::submit_location_proof;
 pub use attempts::submit_media_proof;
 pub use attempts::submit_motion_proof;
 pub use attempts::submit_qr_proof;
+pub(crate) use attest::app_attest_limit_since;
 pub use attest::begin_app_attest_registration;
 pub use attest::confirm_media_upload;
 pub use attest::create_qr_challenge;

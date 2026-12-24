@@ -57,6 +57,7 @@ use super::backend;
 use super::catalogue::is_open;
 use super::db;
 use super::device_risk::assess_iphone;
+use super::device_risk::phone_check_unavailable;
 use super::device_risk::play_finding;
 use super::device_risk::play_verdict;
 use super::device_risk::record_finding;
@@ -65,6 +66,7 @@ use super::name;
 use super::parse_id;
 use super::require_active;
 use super::requirements;
+use crate::schema::AppAttestKeyRow;
 use crate::schema::Appeal;
 use crate::schema::Attempt;
 use crate::schema::CaptureWindowRow;
@@ -1078,14 +1080,16 @@ pub async fn submit_device_attestation(
 	)
 	.map_err(|_| rpc::Error::invalid("invalidRequest"))?;
 	let now = Utc::now();
+	// The answer to an earlier signature may never have reached the phone. One
+	// that verifies again stands, with the provenance and finding it recorded.
+	let already_signed = evidence.capture_signature.is_some();
 	let mut finding = None;
 	let signed = match platform.as_str() {
 		"android" => {
 			let Some(verifier) = &backend.android_attestation else {
 				return Ok(AttestationReceipt { bound: false });
 			};
-			// The verifier reads Google's revocation list from memory only.
-			verifier.status_source.refresh(now).await;
+			refresh_revoked_keys(verifier, now).await?;
 			let capture = AndroidCaptureInput {
 				verifier: verifier.as_ref(),
 				attempt_id: &attempt_text,
@@ -1099,10 +1103,11 @@ pub async fn submit_device_attestation(
 			let Some(mut signed) = verified_android_capture(&capture, now) else {
 				return Ok(AttestationReceipt { bound: false });
 			};
+			if already_signed {
+				return Ok(AttestationReceipt { bound: true });
+			}
 			if let Some(play) = &backend.play_integrity {
-				let Some(token) = integrity_token.as_deref() else {
-					return Ok(AttestationReceipt { bound: false });
-				};
+				let token = integrity_token.as_deref();
 				let Some(verdict) =
 					play_verdict(cx.tx(), backend, play, &window, token, &request_hash).await?
 				else {
@@ -1138,16 +1143,12 @@ pub async fn submit_device_attestation(
 			else {
 				return Ok(AttestationReceipt { bound: false });
 			};
-			let key_id = key.key_id_hash.clone();
-			finding = assess_iphone(cx.tx(), backend, key, capture.device_check_token).await?;
-			VerifiedCapture {
-				level: "secure_enclave_attested",
-				manifest_b64: STANDARD.encode(manifest),
-				signature_b64: payload_b64.trim().to_owned(),
-				public_key_b64: None,
-				key_id: Some(key_id),
-				key_storage: Some("secureEnclave".to_owned()),
+			if already_signed {
+				return Ok(AttestationReceipt { bound: true });
 			}
+			let signed = VerifiedCapture::iphone(&capture, &key);
+			finding = assess_iphone(cx.tx(), backend, key, capture.device_check_token).await?;
+			signed
 		}
 		_ => return Ok(AttestationReceipt { bound: false }),
 	};
@@ -1242,6 +1243,34 @@ struct VerifiedCapture {
 	public_key_b64: Option<String>,
 	key_id: Option<String>,
 	key_storage: Option<String>,
+}
+
+impl VerifiedCapture {
+	/// The manifest `key` signed. Its public key stays with the registration.
+	fn iphone(capture: &IphoneCaptureInput<'_>, key: &AppAttestKeyRow) -> Self {
+		Self {
+			level: "secure_enclave_attested",
+			manifest_b64: STANDARD.encode(capture.manifest),
+			signature_b64: capture.assertion_b64.trim().to_owned(),
+			public_key_b64: None,
+			key_id: Some(key.key_id_hash.clone()),
+			key_storage: Some("secureEnclave".to_owned()),
+		}
+	}
+}
+
+/// Brings Google's revocation list up to date, because verifying a chain reads
+/// it from memory only.
+async fn refresh_revoked_keys(
+	verifier: &AndroidKeyAttestationVerifier,
+	now: DateTime<Utc>,
+) -> rpc::Result<()> {
+	verifier.status_source.refresh(now).await;
+	if verifier.status_source.status_at(now).is_err() {
+		tracing::warn!("Google's key revocation list is unavailable");
+		return Err(phone_check_unavailable());
+	}
+	Ok(())
 }
 
 /// Verifies the chain and the signature over the manifest the server rebuilt.

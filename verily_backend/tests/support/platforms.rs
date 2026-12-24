@@ -577,29 +577,6 @@ fn credential_of(receipt: &[u8]) -> Vec<u8> {
 		.to_vec()
 }
 
-/// Google's revocation list as a server first has it: empty until fetched.
-#[derive(Default)]
-struct UnfetchedStatus(Mutex<Option<AttestationStatusList>>);
-
-impl AttestationStatusSource for UnfetchedStatus {
-	fn status_at(
-		&self,
-		_now: DateTime<Utc>,
-	) -> Result<AttestationStatusList, AttestationStatusUnavailable> {
-		self.0
-			.lock()
-			.unwrap()
-			.clone()
-			.ok_or_else(|| AttestationStatusUnavailable("not fetched".to_owned()))
-	}
-
-	fn refresh(&self, _now: DateTime<Utc>) -> ProviderFuture<'_, ()> {
-		Box::pin(async {
-			*self.0.lock().unwrap() = Some(AttestationStatusList::default());
-		})
-	}
-}
-
 /// Issues Android capture keys the way Google's remote provisioning does.
 pub struct AndroidAuthority {
 	root: Key,
@@ -616,11 +593,12 @@ impl AndroidAuthority {
 		name(&[(oid::COMMON_NAME, "Test Attestation Root")])
 	}
 
-	pub fn verifier(&self) -> Arc<AndroidKeyAttestationVerifier> {
+	/// Trusts this root, and reads the revocation list `google` serves.
+	pub fn verifier(&self, google: &Arc<FakeGoogle>) -> Arc<AndroidKeyAttestationVerifier> {
 		let root = self_signed(&Self::root_name(), &self.root);
 		let policy = KeyAttestationPolicy::new(HashSet::from([hex_lower(&RELEASE_CERTIFICATE)]));
 		Arc::new(
-			AndroidKeyAttestationVerifier::new(policy, Arc::new(UnfetchedStatus::default()))
+			AndroidKeyAttestationVerifier::new(policy, google.clone())
 				.with_trust_anchors(vec![X509Certificate::parse(&root).unwrap()]),
 		)
 	}
@@ -719,16 +697,27 @@ fn key_description(challenge: &[u8]) -> Vec<u8> {
 	])
 }
 
-/// What Google's stand-in says about the next token.
+/// The part of Google that cannot be reached.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Outage {
+	/// Play decodes no token.
+	Play,
+	/// The list of revoked keys cannot be fetched.
+	RevocationList,
+}
+
+/// What Google's stand-in answers next.
 pub struct GoogleState {
 	pub strong: bool,
 	pub app_recognised: bool,
 	pub apps_detected: Vec<&'static str>,
 	pub activity: &'static str,
-	pub unavailable: bool,
+	pub outage: Option<Outage>,
+	/// The empty list, once a server has fetched it.
+	list: Option<AttestationStatusList>,
 }
 
-/// Google's token decoder. A token here is the request hash it was made for,
+/// Google's token decoder and revocation list. A token here is the request hash it was made for,
 /// so a token made for other evidence decodes to the wrong hash, as a real
 /// one does.
 pub struct FakeGoogle(pub Mutex<GoogleState>);
@@ -740,7 +729,8 @@ impl FakeGoogle {
 			app_recognised: true,
 			apps_detected: Vec::new(),
 			activity: "LEVEL_1",
-			unavailable: false,
+			outage: None,
+			list: None,
 		})))
 	}
 
@@ -756,6 +746,28 @@ impl FakeGoogle {
 	}
 }
 
+impl AttestationStatusSource for FakeGoogle {
+	fn status_at(
+		&self,
+		_now: DateTime<Utc>,
+	) -> Result<AttestationStatusList, AttestationStatusUnavailable> {
+		let state = self.0.lock().unwrap();
+		state
+			.list
+			.clone()
+			.ok_or_else(|| AttestationStatusUnavailable("not fetched".to_owned()))
+	}
+
+	fn refresh(&self, _now: DateTime<Utc>) -> ProviderFuture<'_, ()> {
+		Box::pin(async {
+			self.set(|state| {
+				state.list = (state.outage != Some(Outage::RevocationList))
+					.then(AttestationStatusList::default);
+			});
+		})
+	}
+}
+
 impl IntegrityDecoder for FakeGoogle {
 	fn decode<'a>(
 		&'a self,
@@ -764,7 +776,7 @@ impl IntegrityDecoder for FakeGoogle {
 	) -> ProviderFuture<'a, Result<serde_json::Value, IntegrityDecodeError>> {
 		Box::pin(async move {
 			let state = self.0.lock().unwrap();
-			if state.unavailable {
+			if state.outage == Some(Outage::Play) {
 				return Err(IntegrityDecodeError::Unavailable);
 			}
 			let mut labels = vec!["MEETS_BASIC_INTEGRITY", "MEETS_DEVICE_INTEGRITY"];

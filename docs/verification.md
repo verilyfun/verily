@@ -191,6 +191,11 @@ sequenceDiagram
    fraud receipt on an [iPhone](#apple-app-attest). A phone they rule out has
    its proof refused, and one they flag waits for a person. The window is
    consumed once.
+5. **Send again.** Storing the proof consumes its window, and only that window
+   can sign it. So when Verily, Apple, or Google cannot be reached before the
+   signature is accepted, the app keeps the window and offers to send the same
+   proof again. A signature that verifies for proof already signed answers
+   `bound: true` and changes nothing, so a lost answer cannot strand it.
 
 The phone never says where its key lives: the key, its id, and its storage
 level come only from the attestation chain, or on an iPhone from the App
@@ -217,7 +222,8 @@ and adds Verily's policy. Its tests run that project's recorded device chains
   suspended. The list is cached for its `Cache-Control: max-age` less `Age`
   (at most a day) and refreshed, once it is stale, before a signature is
   checked. A failed refresh keeps the last list for 24 hours; with no usable
-  list, attestation fails closed.
+  list, nothing binds, and the server answers `phoneCheckUnavailable` so the
+  app can send the same proof again.
 - **Extension.** Only the leaf may carry the `KeyDescription` extension, the
   strict form of "parse it from the certificate closest to the root": an
   attested key cannot extend the chain with a certificate of its own.
@@ -263,7 +269,8 @@ sequenceDiagram
 - **Registration** (`begin_app_attest_registration`, then
   `register_app_attest_key`). The nonce is 32 random bytes for the caller
   only, valid for five minutes, used once whatever the outcome, and limited
-  to ten an hour. [`app_attest/mod.rs`](../verily_verification/src/app_attest/mod.rs)
+  to ten an hour, used or not; cleanup keeps each row for that hour.
+  [`app_attest/mod.rs`](../verily_verification/src/app_attest/mod.rs)
   follows Apple's
   [validation steps](https://developer.apple.com/documentation/devicecheck/validating-apps-that-connect-to-your-server):
   the attestation is strict CBOR (indefinite lengths, tags, floats, and
@@ -370,9 +377,15 @@ sequenceDiagram
   stay the backstop.
 - **On the phone.** The app registers when it first has proof to sign, keeping
   each account's key id in the Keychain (this device only). App Attest keys do
-  not survive deleting the app, but the Keychain entry does, so when the phone
-  cannot sign with the key it remembers, the app drops it, registers a new one
-  once, and signs the same proof with that. A phone without App Attest
+  not survive deleting the app, but the Keychain entry does. So when the phone
+  answers that it can no longer use that key
+  ([`invalidKey`](https://developer.apple.com/documentation/devicecheck/dcerror-swift.struct/invalidkey),
+  or `invalidInput` for a well-formed request), the app drops it, registers a
+  new one once, and signs the same proof with that. Any other failure keeps the
+  key, because every new one raises the risk metric. A key Apple could not
+  attest yet (`serverUnavailable`) is tried again before another is made, as
+  [Apple asks](https://developer.apple.com/documentation/devicecheck/establishing-your-app-s-integrity).
+  A phone without App Attest
   (`isSupported` false, such as the simulator) signs nothing, and unsigned
   proof does not settle on a server with a verifier configured.
 
@@ -413,10 +426,11 @@ minutes, and `MEETS_DEVICE_INTEGRITY`. On top:
   `appIntegrity.certificateSha256Digest` must include one of its digests.
 - **Refused, or no verdict.** An app Play does not recognise, or a phone that
   falls short, is a refusal: it is recorded on the proof, the attempt settles
-  as rejected, and participants see `capture_not_verified`. When Google is
-  unreachable, or the token was not made for this evidence, there is no
-  verdict: nothing is recorded, the proof stays unsigned, and it can be bound
-  again with a fresh token.
+  as rejected, and participants see `capture_not_verified`. A token that was
+  not made for this evidence gets no verdict and answers `bound: false`. When
+  Google is unreachable the answer is `phoneCheckUnavailable`. Either way
+  nothing is recorded, the proof stays unsigned, and it can be bound again with
+  a fresh token.
 
 #### Provenance levels
 

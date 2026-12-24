@@ -68,6 +68,7 @@ use crate::schema::VerilyAppPullCheckRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 use crate::serve::BackendHandle;
+use crate::serve::app_attest_limit_since;
 use crate::serve::external::{self, AppDecision, PULL_LIFETIME};
 use crate::webhook::{OVERLAP, WebhookKeys, WebhookMaster};
 
@@ -235,15 +236,13 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 	}
 
 	for mut row in AppAttestChallengeRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.created_at.lt(app_attest_limit_since(now)))
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.consumed_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_app_attest_challenges += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_app_attest_challenges += 1;
 	}
 
 	for mut row in VerificationRequestRow::query()

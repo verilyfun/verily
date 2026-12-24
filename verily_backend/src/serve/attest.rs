@@ -4,6 +4,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
@@ -51,6 +52,12 @@ const QR_DEFAULT_TTL_SECONDS: i64 = 15 * 60;
 const APP_ATTEST_CHALLENGE_TTL_SECONDS: i64 = 5 * 60;
 /// An account may ask to register an iPhone key this many times an hour.
 const APP_ATTEST_CHALLENGES_PER_HOUR: u64 = 10;
+
+/// A challenge asked for after this moment still counts toward the hourly
+/// limit, used or not, so the cleanup sweep leaves it alone.
+pub(crate) fn app_attest_limit_since(now: DateTime<Utc>) -> DateTime<Utc> {
+	now - Duration::hours(1)
+}
 
 /// Reserves a private, version-pinned object key and returns a short-lived
 /// presigned PUT upload plan.
@@ -255,7 +262,7 @@ pub async fn begin_app_attest_registration(
 	require_active(cx.tx(), account).await?;
 	let now = Utc::now();
 	let recent = AppAttestChallengeRow::query()
-		.filter(|r| r.account_id.eq(account) & r.created_at.gt(now - Duration::hours(1)))
+		.filter(|r| r.account_id.eq(account) & r.created_at.gt(app_attest_limit_since(now)))
 		.count(cx.tx())
 		.await
 		.map_err(db)?;

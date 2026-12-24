@@ -189,6 +189,10 @@ the scheduled job can obtain the first refreshed receipt immediately when due.
 - [ ] **KEY-4.** Confirm ordinary app UI uses localized product messages. Internal
       Apple reasons, JWTs, provider details and signing diagnostics must not appear
       in the participant's flow.
+- [ ] **KEY-5.** Stop the acceptance server once a proof is stored but before its
+      signature is submitted. The app must say the proof didn't send and offer
+      **Send again**. Start the server and send again: the same proof must be signed
+      in the same window under the same registered key, with no new registration.
 
 ## 5. Obtain and refresh a live fraud-risk receipt
 
@@ -366,7 +370,7 @@ and [`complete_port.rs`](../verily_backend/tests/complete_port.rs).
 | SETUP-1 through SETUP-4         | NOT RUN | NOT RUN    |                                                                   |
 | CRED-1 through CRED-6           | NOT RUN | NOT RUN    |                                                                   |
 | ENV-1 through ENV-3             | NOT RUN | NOT RUN    |                                                                   |
-| KEY-1 through KEY-4             | NOT RUN | NOT RUN    |                                                                   |
+| KEY-1 through KEY-5             | NOT RUN | NOT RUN    |                                                                   |
 | RISK-1 through RISK-6           | NOT RUN | NOT RUN    | Record both live receipt exchanges and scheduled refresh deadline |
 | BITS-1 through BITS-5           | NOT RUN | NOT RUN    |                                                                   |
 | REINSTALL-1 through REINSTALL-4 | NOT RUN | NOT RUN    | Require valid signed captures after reinstall                     |

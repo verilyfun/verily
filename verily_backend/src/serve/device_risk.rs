@@ -103,17 +103,20 @@ pub(super) async fn record_finding(
 
 /// Play's judgment of the app and phone behind an integrity token.
 ///
-/// `None` means Google gave none: it was unreachable, or the token was not made
-/// for this evidence. That says nothing about the phone, so nothing is
-/// recorded and the same proof can be bound with another token.
+/// `None` means the proof came without a token made for it, and an error that
+/// Google could not be asked. Neither says anything about the phone, so nothing
+/// is recorded and the same proof can be bound with another token.
 pub(super) async fn play_verdict(
 	connection: &impl Read,
 	backend: &Backend,
 	play: &GooglePlayIntegrityVerifier,
 	window: &CaptureWindowRow,
-	token: &str,
+	token: Option<&str>,
 	request_hash: &str,
 ) -> rpc::Result<Option<DeviceIntegrityVerdict>> {
+	let Some(token) = token else {
+		return Ok(None);
+	};
 	let attempt = Attempt::get(connection, window.attempt_id)
 		.await
 		.map_err(db)?;
@@ -126,7 +129,16 @@ pub(super) async fn play_verdict(
 		reason = verdict.reason_code,
 		"Play Integrity gave no verdict"
 	);
+	if verdict == DeviceIntegrityVerdict::unavailable() {
+		return Err(phone_check_unavailable());
+	}
 	Ok(None)
+}
+
+/// Google could not be asked about a phone. The app keeps the proof's window
+/// and sends the signature again.
+pub(super) fn phone_check_unavailable() -> rpc::Error {
+	rpc::Error::retry("phoneCheckUnavailable")
 }
 
 /// What Play's `verdict` means for the proof.
