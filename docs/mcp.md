@@ -138,6 +138,10 @@ different words.
   and a [Play Integrity](https://developer.android.com/google/play/integrity)
   verdict is required too where the server has it set up.
 
+An iPhone key belongs to one account. An Android key is new each time, so on
+Android any phone that passes these checks and is signed in to your account can
+confirm, not only one you have used before.
+
 These are the same checks that guard [captured proof](verification.md). The
 app asks for your fingerprint, face or passcode before it signs. That prompt is
 enforced by the app, not by the signing key. It needs a screen lock, and
