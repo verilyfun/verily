@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Builds the linux/amd64 release server image, boots it against a throwaway
+# PostGIS container, and waits for /healthz. `devenv shell test:server-image`
+# and the `server-image` job in .github/workflows/ci.yml both run this.
+#
+# The server runs its migrations before it listens, so a healthy answer also
+# proves that they apply to an empty database. The secrets below are random
+# and die with the containers.
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+if ! docker info >/dev/null 2>&1; then
+	echo "The server image check needs a running Docker or Podman machine." >&2
+	exit 69
+fi
+
+export BUILDAH_FORMAT=docker
+docker build --platform linux/amd64 --file Dockerfile --tag verily-kit:local .
+
+free_port() {
+	local port="$1"
+	while nc -z 127.0.0.1 "$port" >/dev/null 2>&1; do
+		port=$((port + 1))
+	done
+	echo "$port"
+}
+
+secret() {
+	openssl rand -base64 "$1"
+}
+
+VERILY_POSTGRES_PORT="$(free_port 18191)"
+VERILY_KIT_PORT="$(free_port 18184)"
+AUTH_ENCRYPTION_KEYS="2026-12:$(secret 32 | tr '+/' '-_' | tr -d '=')"
+VERILY_ABUSE_RISK_SALT="$(secret 32)"
+VERILY_RECEIPT_SIGNING_PRIVATE_KEY="$(secret 32)"
+VERILY_WEBHOOK_SIGNING_MASTER_KEY="$(secret 32)"
+VERILY_B2_APPLICATION_KEY="$(secret 24)"
+export VERILY_POSTGRES_PORT VERILY_KIT_PORT AUTH_ENCRYPTION_KEYS \
+	VERILY_ABUSE_RISK_SALT VERILY_RECEIPT_SIGNING_PRIVATE_KEY \
+	VERILY_WEBHOOK_SIGNING_MASTER_KEY VERILY_B2_APPLICATION_KEY
+export VERILY_AUTH_ORIGIN="https://verily-image-check.example.test"
+export VERILY_EVIDENCE_STORAGE_MODE="b2"
+export VERILY_B2_ENDPOINT="https://s3.us-west-004.backblazeb2.com"
+export VERILY_B2_REGION="us-west-004"
+export VERILY_B2_BUCKET="verily-image-check"
+export VERILY_B2_KEY_ID="image-check"
+
+compose=(docker compose --file docker-compose.yaml
+	--project-name verily-image-check --profile server)
+trap '"${compose[@]}" down --volumes >/dev/null 2>&1 || true' EXIT
+
+if ! "${compose[@]}" up --detach --no-build server; then
+	"${compose[@]}" logs >&2
+	echo "The production image's containers did not start." >&2
+	exit 1
+fi
+
+boot_started=$SECONDS
+healthy=false
+for _ in $(seq 1 90); do
+	if curl --fail --silent --output /dev/null \
+		"http://127.0.0.1:$VERILY_KIT_PORT/healthz"; then
+		healthy=true
+		break
+	fi
+	sleep 2
+done
+if [[ "$healthy" != true ]]; then
+	"${compose[@]}" logs server >&2
+	echo "The production image did not become healthy." >&2
+	exit 1
+fi
+echo "The production image is serving /healthz after $((SECONDS - boot_started))s."
