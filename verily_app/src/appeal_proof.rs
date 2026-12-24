@@ -1,0 +1,356 @@
+//! The proof an appeal is about, on the card where someone decides it.
+
+use std::time::Duration;
+
+use leptoskit::prelude::Element;
+use leptoskit::prelude::Fragment;
+use leptoskit::prelude::Get;
+use leptoskit::prelude::RwSignal;
+use leptoskit::prelude::Show;
+use leptoskit::prelude::View;
+use leptoskit::query::QueryFilter;
+use leptoskit::query::QueryHandle;
+use leptoskit::query::QueryScope;
+use leptoskit::query::now_ms;
+use leptoskit::query::use_query;
+use leptoskit::query::use_query_client;
+use leptoskit::rpc::FnError;
+use leptoskit::rpc::client::call;
+
+use crate::chrome;
+use crate::l10n::use_l10n;
+use crate::measured;
+use crate::model::AppealProof;
+use crate::ops::GetAppealProof;
+use crate::proof_media::Inspection;
+use crate::proof_media::kind_name;
+use crate::proof_media::media_tag;
+use crate::proof_media::media_view;
+use crate::proof_media::mounted_page;
+use crate::state::Store;
+use crate::theme;
+
+// What was looked at belongs to this response, even if a later one returns the
+// same recording and deadline.
+#[derive(Clone)]
+struct Answer {
+	proofs: Vec<AppealProof>,
+	inspections: Store,
+}
+
+impl Answer {
+	fn inspection(&self, proof: &AppealProof) -> RwSignal<Inspection> {
+		self.inspections.signal(&proof.id, || Inspection::Idle)
+	}
+}
+
+// Keep bearer links out of server-rendered HTML and persisted query snapshots.
+fn private_proof() -> QueryScope<String, Answer, FnError> {
+	QueryScope::new(|appeal_id: String| async move {
+		call(GetAppealProof { appeal_id })
+			.await
+			.map(|proofs| Answer {
+				proofs,
+				inspections: Store::default(),
+			})
+	})
+	.with_gc_time(Duration::ZERO)
+}
+
+/// The proof of one appeal, and how much of it this person has looked at.
+#[derive(Clone)]
+pub(crate) struct Appealed {
+	appeal_id: String,
+	query: QueryHandle<Answer, FnError>,
+	mounted: RwSignal<bool>,
+}
+
+pub(crate) fn use_appealed(appeal_id: &str) -> Appealed {
+	let id = appeal_id.to_owned();
+	Appealed {
+		appeal_id: appeal_id.to_owned(),
+		query: use_query(private_proof(), move || id.clone()),
+		mounted: mounted_page(&format!("appeal.{appeal_id}.mounted")),
+	}
+}
+
+fn deadline(proof: &AppealProof) -> Option<u64> {
+	proof
+		.media_expires_at_ms
+		.and_then(|ms| u64::try_from(ms).ok())
+}
+
+fn link(proof: &AppealProof) -> Option<(&str, u64)> {
+	proof
+		.media_review_url
+		.as_deref()
+		.filter(|url| !url.is_empty())
+		.zip(deadline(proof))
+}
+
+impl Appealed {
+	/// Accepting means that the recording shows what it should, so it waits
+	/// until every recording was opened.
+	pub fn can_accept(&self) -> bool {
+		self.each_recording(|_, seen| seen)
+	}
+
+	/// Turning it down needs the same look, unless the recording is gone.
+	pub fn can_reject(&self) -> bool {
+		self.each_recording(|proof, seen| seen || link(proof).is_none())
+	}
+
+	fn each_recording(&self, enough: impl Fn(&AppealProof, bool) -> bool) -> bool {
+		self.query.data().is_some_and(|answer| {
+			answer
+				.proofs
+				.iter()
+				.filter(|proof| media_tag(proof.kind).is_some())
+				.all(|proof| {
+					let seen = answer.inspection(proof).get();
+					enough(proof, seen.permits(deadline(proof), now_ms()))
+				})
+		})
+	}
+
+	fn reload(&self) -> impl Fn() + Clone + Send + Sync + 'static {
+		let client = use_query_client();
+		let id = self.appeal_id.clone();
+		move || drop(client.reset_queries(QueryFilter::key(&private_proof(), &id)))
+	}
+
+	pub fn view(&self) -> Element {
+		let l10n = use_l10n();
+		let (query, mounted) = (self.query, self.mounted);
+		let (retry, again) = (self.reload(), self.reload());
+		View()
+			.test_id("appeal-proof")
+			.class(theme::STACK)
+			.child(Show(
+				move || query.is_loading(),
+				move || chrome::Loading(l10n.review_media_loading()),
+			))
+			.child(Show(
+				move || query.is_error(),
+				move || {
+					chrome::Failed(
+						l10n.appeals_proof_failed_title(),
+						l10n.dialog_retry(),
+						retry.clone(),
+					)
+				},
+			))
+			.child(Show(
+				move || query.data().is_some(),
+				move || {
+					let answer = query.data();
+					View()
+						.class(theme::STACK)
+						.children(answer.iter().flat_map(|answer| {
+							answer.proofs.iter().map(|proof| {
+								one(proof, answer.inspection(proof), mounted, again.clone())
+							})
+						}))
+				},
+			))
+	}
+}
+
+fn one(
+	proof: &AppealProof,
+	inspection: RwSignal<Inspection>,
+	mounted: RwSignal<bool>,
+	reload: impl Fn() + Send + Sync + 'static,
+) -> Element {
+	let l10n = use_l10n();
+	let kind = kind_name(proof.kind);
+	let measured = measured::sentences(proof.kind, proof.measured.as_ref());
+	View()
+		.class("flex flex-col gap-1")
+		.child(chrome::Label(
+			l10n.appeals_requirement(&proof.requirement, kind),
+		))
+		.child(chrome::Body(proof.instructions.clone()))
+		.children(
+			proof
+				.spoken_word
+				.as_deref()
+				.map(|word| chrome::Label(l10n.review_listen_for(word))),
+		)
+		.children(
+			Fragment::new()
+				.with((!measured.is_empty()).then(|| chrome::Label(l10n.review_measured_title()))),
+		)
+		.children(measured.into_iter().map(chrome::Body))
+		.children(media_tag(proof.kind).map(|_| {
+			media_view(
+				(&proof.id, proof.kind),
+				link(proof),
+				kind,
+				inspection,
+				mounted,
+				reload,
+			)
+		}))
+}
+
+#[cfg(test)]
+mod tests {
+	use leptoskit::native::Role as AriaRole;
+	use leptoskit::prelude::Set;
+	use leptoskit::reactive::Owner;
+	use leptoskit::remember::ScreenState;
+	use leptoskit::rpc::client::query_scope;
+	use leptoskit_testing::Finder;
+	use leptoskit_testing::WidgetTester;
+
+	use super::*;
+	use crate::model::AppealItem;
+	use crate::model::AppealStatus;
+	use crate::model::ProofKind;
+	use crate::ops::ListMyAppeals;
+	use crate::ops::ListReviewAppeals;
+
+	fn proof(kind: ProofKind, linked: bool) -> AppealProof {
+		AppealProof {
+			id: "proof".into(),
+			kind,
+			requirement: "The market".into(),
+			instructions: "Say the word beside the stalls.".into(),
+			spoken_word: Some("lantern".into()),
+			measured: None,
+			media_review_url: linked
+				.then(|| "https://example.invalid/?versionId=private-version".into()),
+			media_expires_at_ms: linked.then_some(i64::MAX),
+		}
+	}
+
+	/// The appeals page as a creator opens it, with one appeal to decide.
+	fn page(proof: AppealProof, seen: Inspection, note: &str) -> WidgetTester {
+		crate::test_runtime::install();
+		let owner = Owner::new();
+		let shared = crate::Shared::new();
+		let state = ScreenState::new();
+		let note = note.to_owned();
+		owner.with(|| {
+			shared.provide();
+			let client = use_query_client();
+			let waiting = AppealItem {
+				id: "appeal".into(),
+				attempt_id: "attempt".into(),
+				action_title: "Say hello at the book market".into(),
+				reason: "The word is right at the end.".into(),
+				status: AppealStatus::Pending,
+				resolution_note: None,
+			};
+			client.set_query_data(
+				&query_scope::<ListReviewAppeals>(),
+				ListReviewAppeals {}.into(),
+				vec![waiting],
+			);
+			client.set_query_data(
+				&query_scope::<ListMyAppeals>(),
+				ListMyAppeals {}.into(),
+				Vec::new(),
+			);
+			let answer = Answer {
+				proofs: vec![proof],
+				inspections: Store::default(),
+			};
+			answer.inspection(&answer.proofs[0]).set(seen);
+			client.set_query_data(&private_proof(), "appeal".to_owned(), answer);
+			// A bearer link never reaches a page the server renders.
+			let kept = serde_json::to_string(&client.dehydrate()).unwrap();
+			assert!(!kept.contains("private-version"));
+		});
+		WidgetTester::new(
+			move || {
+				owner.cleanup();
+				owner.with(|| {
+					shared.provide();
+					state.provide();
+					crate::state::remember("appeal.appeal.note", || note.clone());
+					state.build(crate::routes::appeals::Page)
+				})
+			},
+			390.0,
+			1600.0,
+		)
+		.unwrap()
+	}
+
+	fn enabled(ui: &WidgetTester, label: &str) -> bool {
+		let button = ui
+			.find(&Finder::aria_role(AriaRole::Button, label))
+			.unwrap();
+		button.props.enabled != Some(false)
+	}
+
+	#[test]
+	fn whoever_decides_sees_what_was_asked_and_what_to_listen_for() {
+		let ui = page(proof(ProofKind::Audio, true), Inspection::Idle, "");
+		for text in [
+			"Say hello at the book market",
+			"The word is right at the end.",
+			"The market · Audio proof",
+			"Say the word beside the stalls.",
+			"Listen for “lantern”",
+			"Accepting counts the proof as verified.",
+			"Rejecting keeps the original decision.",
+		] {
+			assert!(
+				ui.find(&Finder::text(text)).is_ok(),
+				"{text}: {}",
+				ui.tree()
+			);
+		}
+		assert!(!ui.tree().contains("private-version"));
+		assert!(!ui.semantics().contains("private-version"));
+	}
+
+	#[test]
+	fn a_decision_waits_for_the_recording_and_an_answer() {
+		let viewed = Inspection::Viewed(i64::MAX as u64);
+		for (kind, linked, seen, note, accept, reject) in [
+			(ProofKind::Audio, true, viewed, "It's there.", true, true),
+			(ProofKind::Audio, true, viewed, "  ", false, false),
+			(
+				ProofKind::Audio,
+				true,
+				Inspection::Idle,
+				"No.",
+				false,
+				false,
+			),
+			(
+				ProofKind::Audio,
+				true,
+				Inspection::Failed,
+				"No.",
+				false,
+				false,
+			),
+			// Once the original is deleted, nobody can say that it was right.
+			(
+				ProofKind::Audio,
+				false,
+				Inspection::Idle,
+				"No.",
+				false,
+				true,
+			),
+			(
+				ProofKind::Presence,
+				false,
+				Inspection::Idle,
+				"Yes.",
+				true,
+				true,
+			),
+		] {
+			let ui = page(proof(kind, linked), seen, note);
+			assert_eq!(enabled(&ui, "Accept"), accept, "{kind:?} {seen:?} {note}");
+			assert_eq!(enabled(&ui, "Reject"), reject, "{kind:?} {seen:?} {note}");
+		}
+	}
+}

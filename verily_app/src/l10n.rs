@@ -747,6 +747,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Accept this appeal?`
 	fn appeals_accept_title(&self) -> &'static str;
+	/// Shown when an appeal was decided or withdrawn before this decision arrived.
+	///
+	/// `Someone already decided this appeal.`
+	fn appeals_already_decided(&self) -> &'static str;
+	/// Shown when a rule that no person may waive keeps an appeal from being accepted.
+	///
+	/// `This proof can't be accepted any more. You can still turn the appeal down.`
+	fn appeals_cannot_accept(&self) -> &'static str;
 	/// Explains an empty appeals list.
 	///
 	/// `When someone contests a rejection on one of your actions, it shows up here.`
@@ -755,6 +763,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `No appeals`
 	fn appeals_empty_title(&self) -> &'static str;
+	/// Shown when a creator tries to accept an appeal whose reward only a Verily reviewer may release.
+	///
+	/// `This reward is large, so only a Verily reviewer can accept it. They have this appeal too.`
+	fn appeals_large_reward(&self) -> &'static str;
 	/// Shown when appeals fail to load.
 	///
 	/// `We couldn't load appeals`
@@ -771,6 +783,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your answer`
 	fn appeals_note_label(&self) -> &'static str;
+	/// Title of the error on an appeal card whose proof did not load.
+	///
+	/// `We couldn't load the proof`
+	fn appeals_proof_failed_title(&self) -> &'static str;
 	/// Heading above the participant's appeal reason.
 	///
 	/// `Their words`
@@ -6731,11 +6747,20 @@ impl Messages for En {
 	fn appeals_accept_title(&self) -> &'static str {
 		"Accept this appeal?"
 	}
+	fn appeals_already_decided(&self) -> &'static str {
+		"Someone already decided this appeal."
+	}
+	fn appeals_cannot_accept(&self) -> &'static str {
+		"This proof can't be accepted any more. You can still turn the appeal down."
+	}
 	fn appeals_empty_body(&self) -> &'static str {
 		"When someone contests a rejection on one of your actions, it shows up here."
 	}
 	fn appeals_empty_title(&self) -> &'static str {
 		"No appeals"
+	}
+	fn appeals_large_reward(&self) -> &'static str {
+		"This reward is large, so only a Verily reviewer can accept it. They have this appeal too."
 	}
 	fn appeals_load_failed_title(&self) -> &'static str {
 		"We couldn't load appeals"
@@ -6748,6 +6773,9 @@ impl Messages for En {
 	}
 	fn appeals_note_label(&self) -> &'static str {
 		"Your answer"
+	}
+	fn appeals_proof_failed_title(&self) -> &'static str {
+		"We couldn't load the proof"
 	}
 	fn appeals_reason_heading(&self) -> &'static str {
 		"Their words"

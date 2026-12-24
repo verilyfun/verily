@@ -10,12 +10,15 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::use_mutation;
+use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
+use crate::appeal_proof::use_appealed;
 use crate::chrome;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AppealItem;
 use crate::model::AppealStatus;
@@ -116,6 +119,7 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
 	let note = remember(&format!("appeal.{}.note", item.id), String::new);
+	let proof = use_appealed(&item.id);
 	let feedback = remember(&format!("appeal.{}.feedback", item.id), String::new);
 	let resolve = use_mutation(
 		mutation_scope::<ResolveAppeal>()
@@ -135,10 +139,12 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 					.invalidate_scope(&query_scope::<GetAction>())
 					.await;
 			})
-			.with_on_error(move |_| {
-				feedback.set(l10n.appeals_save_failed().to_owned());
+			.with_on_error(move |args| {
+				feedback.set(refusal(&args.error, &l10n).to_owned());
 			}),
 	);
+	// They read the answer, so there has to be one.
+	let answered = !note.get().trim().is_empty();
 	let accept_id = item.id.clone();
 	let reject_id = item.id.clone();
 	chrome::Card(
@@ -156,6 +162,7 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 					.child(chrome::Label(l10n.appeals_reason_heading()))
 					.child(chrome::Body(item.reason)),
 			)
+			.with(proof.view())
 			.with(
 				View()
 					.class("flex flex-col gap-2")
@@ -169,13 +176,15 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 					)
 					.child(chrome::Muted(l10n.appeals_note_hint())),
 			)
+			.with(chrome::Muted(l10n.appeals_accept_body()))
+			.with(chrome::Muted(l10n.appeals_reject_body()))
 			.with(
 				View()
 					.class("flex flex-row flex-wrap items-center justify-between gap-3 pt-2")
 					.child(
 						chrome::Quiet::builder()
 							.label(l10n.appeals_accept())
-							.disabled(resolve.is_pending())
+							.disabled(resolve.is_pending() || !answered || !proof.can_accept())
 							.on_press(move || {
 								resolve.mutate(ResolveAppeal {
 									appeal_id: accept_id.clone(),
@@ -189,7 +198,7 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 					.child(
 						chrome::Quiet::builder()
 							.label(l10n.appeals_reject())
-							.disabled(resolve.is_pending())
+							.disabled(resolve.is_pending() || !answered || !proof.can_reject())
 							.on_press(move || {
 								resolve.mutate(ResolveAppeal {
 									appeal_id: reject_id.clone(),
@@ -206,6 +215,19 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 				move || chrome::Body(feedback.get()),
 			)),
 	)
+}
+
+/// Why a decision wasn't saved, and whether trying again helps.
+fn refusal(error: &FnError, l10n: &L10n) -> &'static str {
+	match error.message() {
+		"notReviewer" => l10n.appeals_large_reward(),
+		"alreadyResolved" | "notFound" => l10n.appeals_already_decided(),
+		"reviewMediaUnavailable" => l10n.review_media_unavailable(),
+		"reviewClosed" | "missingProof" | "ambiguousProof" | "notRejected" => {
+			l10n.appeals_cannot_accept()
+		}
+		_ => l10n.appeals_save_failed(),
+	}
 }
 
 /// One appeal the signed-in participant filed.

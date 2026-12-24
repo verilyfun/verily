@@ -31,6 +31,7 @@ use verily_shared::ActionRequirementView;
 use verily_shared::EvidenceDecisionStatus;
 use verily_shared::RewardPayoutStatus;
 use verily_verification::evidence::stored_for;
+use verily_verification::storage::PresignedRead;
 
 use super::Backend;
 use super::amount_label;
@@ -115,6 +116,20 @@ pub(crate) fn media_pin(evidence: &Evidence, kind: ActionRequirementKind) -> Opt
 		return None;
 	}
 	Some((path, version))
+}
+
+/// A short-lived link to the exact version of a recording that was judged.
+pub(super) fn review_link(
+	backend: &Backend,
+	evidence: &Evidence,
+	kind: ActionRequirementKind,
+	now: chrono::DateTime<chrono::Utc>,
+) -> Option<PresignedRead> {
+	let (path, version) = media_pin(evidence, kind)?;
+	backend
+		.evidence_store
+		.presign_get_version(path, version, now, REVIEW_LINK_SECONDS)
+		.ok()
 }
 
 fn matches_media(kind: &str, mime: &str) -> bool {
@@ -261,12 +276,7 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 			if !answers(requirement.kind, &evidence.kind) {
 				continue;
 			}
-			let link = media_pin(&evidence, requirement.kind).and_then(|(path, version)| {
-				backend
-					.evidence_store
-					.presign_get_version(path, version, now, REVIEW_LINK_SECONDS)
-					.ok()
-			});
+			let link = review_link(backend, &evidence, requirement.kind, now);
 			queue.push(ReviewRow {
 				id: evidence.id.to_string(),
 				action: action.title.clone(),
@@ -525,7 +535,10 @@ async fn accepted_proof(
 
 /// The word the person was asked to say in this recording. A word that was
 /// never bound to one was never in it, so it is not shown.
-async fn recorded_word(connection: &impl Read, evidence: &Evidence) -> rpc::Result<Option<String>> {
+pub(super) async fn recorded_word(
+	connection: &impl Read,
+	evidence: &Evidence,
+) -> rpc::Result<Option<String>> {
 	Ok(SpokenChallengeRow::query()
 		.filter(|row| {
 			row.attempt_id.eq(evidence.attempt_id)

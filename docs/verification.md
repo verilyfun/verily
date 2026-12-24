@@ -700,9 +700,10 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   that the code was right; whether the App confirmed. For a recording with a local
   check it says whether the check matched and how long the recording runs. The
   server works these out when the proof comes in and stores them with it
-  (`evidence.measurement`). They hold no coordinates and no model's score, only
-  reviewers see them, and they decide nothing. Older proof says that there is
-  no measurement.
+  (`evidence.measurement`). They hold no coordinates and no model's score, and
+  they decide nothing. Reviewers see them all. A creator who decides an appeal
+  sees them for a recording only, because how far someone was from a place is
+  not theirs to know. Older proof says that there is no measurement.
 - **Large rewards** always reach that queue. When every proof is accepted and
   the attempt would win a payout above the review threshold, each proof that no
   reviewer has decided gets a `payout-value-review` decision with the reason
@@ -733,6 +734,13 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   action's creator or a Verily reviewer lists and resolves them
   (`list_review_appeals`, `resolve_appeal`), and nobody decides their own. An
   open appeal extends evidence retention up to 30 days.
+  - Whoever decides sees the proof first (`get_appeal_proof`): what it had to
+    show, the word to listen for, and the recording behind the same five-minute
+    link that reviewers get. The answer holds only rejected proof of that one
+    attempt, and it ends with the appeal. Nobody else can ask for it, the
+    participant included.
+  - The app offers **Accept** once every recording was opened. When the original
+    is gone, the appeal can only be turned down.
 - **Moderation** (`report_content`, `review_moderation_case`,
   `appeal_moderation` in `verily_backend/src/serve/moderation.rs`) takes
   reports on actions, attempts, accounts, and apps, in a fixed list of
