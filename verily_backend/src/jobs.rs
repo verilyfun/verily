@@ -50,6 +50,7 @@ use crate::partner_http::parse_pull_check_verdict;
 use crate::partner_http::webhook_event_id;
 use crate::partner_http::{WebhookEvent, post_pull_check, post_signed};
 use crate::schema::ActionQrChallengeRow;
+use crate::schema::AgentRequestRow;
 use crate::schema::AppAttestChallengeRow;
 use crate::schema::AppAttestKeyRow;
 use crate::schema::Appeal;
@@ -68,6 +69,7 @@ use crate::schema::VerilyAppPullCheckRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 use crate::serve::BackendHandle;
+use crate::serve::app_attest_limit_since;
 use crate::serve::external::{self, AppDecision, PULL_LIFETIME};
 use crate::webhook::{OVERLAP, WebhookKeys, WebhookMaster};
 
@@ -77,6 +79,8 @@ const ESTIMATED_VERIFICATION_CALL_MICRO_USD: i64 = 5_000;
 const STANDARD_EVIDENCE_RETENTION_DAYS: i64 = 7;
 /// Open appeals extend raw evidence retention to 30 days so human reviewers can inspect proof.
 const APPEAL_EVIDENCE_RETENTION_DAYS: i64 = 30;
+/// A request an agent made is deleted 30 days after its time to confirm ran out.
+const AGENT_REQUEST_RETENTION_DAYS: i64 = 30;
 
 /// Summary returned by a maintenance sweep pass (useful for tests & metrics).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -88,6 +92,7 @@ pub struct MaintenanceSummary {
 	pub expired_upload_reservations: usize,
 	pub expired_app_attest_challenges: usize,
 	pub expired_verification_requests: usize,
+	pub old_agent_requests: usize,
 }
 
 /// RAII temporary media file written for `MediaPipe` replay and always removed on drop.
@@ -160,7 +165,7 @@ impl Budget for DbInferenceBudget {
 	}
 }
 
-/// Runs all 7 expiry cleanup sweeps in one bounded pass.
+/// Runs all 8 expiry cleanup sweeps in one bounded pass.
 pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit_db::DbError> {
 	let db = &db.system("verily cleanup sweeps");
 	let now = Utc::now();
@@ -235,15 +240,13 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 	}
 
 	for mut row in AppAttestChallengeRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.created_at.lt(app_attest_limit_since(now)))
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.consumed_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_app_attest_challenges += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_app_attest_challenges += 1;
 	}
 
 	for mut row in VerificationRequestRow::query()
@@ -257,6 +260,19 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 			row.save(db).await?;
 			summary.expired_verification_requests += 1;
 		}
+	}
+
+	for mut row in AgentRequestRow::query()
+		.filter(|r| {
+			r.expires_at
+				.lt(now - Duration::days(AGENT_REQUEST_RETENTION_DAYS))
+		})
+		.limit(200)
+		.all(db)
+		.await?
+	{
+		row.delete(db).await?;
+		summary.old_agent_requests += 1;
 	}
 
 	Ok(summary)
@@ -744,62 +760,36 @@ pub async fn run_payout_recovery_sweep(
 	first_error.map_or(Ok(touched), Err)
 }
 
-/// Refreshes expiring Apple App Attest receipts when `apple_device_client` is configured.
+/// Refreshes due Apple App Attest receipts, so a phone nobody has used for a
+/// while keeps a receipt Apple still accepts. Only receipts that verify are
+/// stored.
 #[tracing::instrument(skip_all, err)]
 pub async fn run_app_attest_receipt_refresh_sweep(
 	db: &Db,
 	backend: &BackendHandle,
 ) -> Result<usize, leptoskit_db::DbError> {
 	let db = &db.system("verily app attest receipt refresh");
-	let Some(client) = &backend.0.apple_device_client else {
+	if backend.0.app_attest.is_none() || backend.0.apple_device_client.is_none() {
 		return Ok(0);
-	};
-	let threshold = Utc::now() + Duration::days(3);
+	}
+	let now = Utc::now();
 	let keys = AppAttestKeyRow::query()
 		.filter(|r| {
 			r.revoked_at.is_null()
 				& r.receipt_b64.is_not_null()
-				& (r.receipt_expires_at.is_null() | r.receipt_expires_at.lte(threshold))
+				& (r.receipt_refresh_after.is_null() | r.receipt_refresh_after.lte(now))
+				& (r.receipt_expires_at.is_null() | r.receipt_expires_at.gt(now))
 		})
+		.order_by(|r| r.receipt_refresh_after.asc())
 		.limit(50)
 		.all(db)
 		.await?;
 	let mut refreshed = 0usize;
-	for key in keys {
-		let Some(receipt_b64) = key.receipt_b64.as_deref() else {
-			continue;
-		};
-		let Ok(next_receipt) = client.refresh_receipt(receipt_b64, Utc::now()).await else {
-			tracing::warn!("Apple App Attest receipt refresh failed");
-			continue;
-		};
-		refreshed += usize::from(store_refreshed_receipt(db, &key, next_receipt).await?);
+	for mut key in keys {
+		let fresh = crate::serve::refresh_due_receipt(db, &backend.0, &mut key).await?;
+		refreshed += usize::from(fresh);
 	}
 	Ok(refreshed)
-}
-
-// The registration and receipt must still match the request sent to Apple.
-// Assertions can advance the counter independently while that request is in flight.
-async fn store_refreshed_receipt(
-	db: &Db,
-	key: &AppAttestKeyRow,
-	next_receipt: String,
-) -> Result<bool, DbError> {
-	let changed = AppAttestKeyRow::update()
-		.filter(|r| {
-			r.id.eq(key.id)
-				& r.account_id.eq(key.account_id)
-				& r.key_id_hash.eq(key.key_id_hash.as_str())
-				& r.public_key_b64.eq(key.public_key_b64.as_str())
-				& r.revoked_at.is_null()
-				& r.receipt_b64.eq(&key.receipt_b64)
-				& r.receipt_expires_at.eq(key.receipt_expires_at)
-		})
-		.set(|r| r.receipt_b64, next_receipt)
-		.set(|r| r.receipt_expires_at, Utc::now() + Duration::days(30))
-		.run(db)
-		.await?;
-	Ok(changed == 1)
 }
 
 /// Older integrations could leave several mappings for a pair. As at link
@@ -1263,7 +1253,6 @@ mod tests {
 
 	use super::*;
 	use crate::partner_http::ReceiptSigner;
-	use crate::schema::NewAppAttestKeyRow;
 
 	#[test]
 	fn queued_receipts_cannot_replay_an_old_account_id_fallback() {
@@ -1285,85 +1274,5 @@ mod tests {
 			None
 		)));
 		assert!(shareable_delivery(&json!({"event":"attempt.verified"})));
-	}
-
-	#[tokio::test]
-	async fn app_attest_receipt_refresh_preserves_counter_and_discards_stale_responses() {
-		let db = leptoskit_db::testing::sqlite()
-			.await
-			.system("test App Attest receipt refresh");
-		let email = leptoskit_db::Email::parse("attest@example.com").unwrap();
-		let account_id = leptoskit_auth::ensure_verified_email_account(&db, &email)
-			.await
-			.unwrap();
-		let original = NewAppAttestKeyRow {
-			account_id,
-			key_id_hash: "key-id".into(),
-			public_key_b64: "cHVibGlj".into(),
-			sign_count: 0,
-			receipt_b64: Some("original".into()),
-			receipt_expires_at: None,
-			risk_metric: None,
-			revoked_at: None,
-		}
-		.insert(&db)
-		.await
-		.unwrap();
-		let id = original.id;
-		let update = || AppAttestKeyRow::update().filter(|r| r.id.eq(id));
-		let refresh = async |key: &AppAttestKeyRow, receipt: &str| {
-			store_refreshed_receipt(&db, key, receipt.into())
-				.await
-				.unwrap()
-		};
-
-		// An assertion and a risk assessment finished while Apple was responding.
-		update()
-			.set(|r| r.sign_count, 7)
-			.set(|r| r.risk_metric, Some(12))
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(refresh(&original, "fresh").await);
-		let fresh = AppAttestKeyRow::get(&db, id).await.unwrap();
-		assert_eq!(fresh.receipt_b64.as_deref(), Some("fresh"));
-		assert!(fresh.receipt_expires_at.is_some_and(|exp| exp > Utc::now()));
-		assert_eq!(fresh.sign_count, 7);
-		assert_eq!(fresh.risk_metric, Some(12));
-		assert!(!refresh(&original, "late").await);
-
-		// Change one input at a time so each stale response has a single reason to fail.
-		update()
-			.set(|r| r.receipt_b64, "newer")
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(!refresh(&fresh, "late").await);
-		let newer = AppAttestKeyRow::get(&db, id).await.unwrap();
-		update()
-			.set(|r| r.receipt_expires_at, None)
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(!refresh(&newer, "late").await);
-		let without_expiry = AppAttestKeyRow::get(&db, id).await.unwrap();
-		update()
-			.set(|r| r.public_key_b64, "cmVwbGFjZWQ=")
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(!refresh(&without_expiry, "late").await);
-		let replaced = AppAttestKeyRow::get(&db, id).await.unwrap();
-		update()
-			.set(|r| r.revoked_at, Some(Utc::now()))
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(!refresh(&replaced, "late").await);
-		let revoked = AppAttestKeyRow::get(&db, id).await.unwrap();
-		assert!(revoked.revoked_at.is_some());
-		assert_eq!(revoked.receipt_b64.as_deref(), Some("newer"));
-		assert_eq!(revoked.receipt_expires_at, None);
-		assert_eq!(revoked.sign_count, 7);
 	}
 }

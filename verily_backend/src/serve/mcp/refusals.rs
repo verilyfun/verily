@@ -99,6 +99,12 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 			"The action isn't in the state you expected. Read it again with get_my_action."
 				.to_owned()
 		}
+		"rewardNotFunded" => UNFUNDED.to_owned(),
+		"safetyHold" => {
+			"This action is on hold until a person at Verily has reviewed it. It can't be \
+			 published or resumed before that."
+				.to_owned()
+		}
 		"actionNotPublished" => "Only a published action can be paused or resumed.".to_owned(),
 		"tooManyWaiting" => {
 			"You already have 5 requests waiting. Ask the person to go through them, or take some \

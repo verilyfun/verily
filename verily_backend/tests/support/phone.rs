@@ -5,9 +5,14 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use chrono::DateTime;
+use chrono::Utc;
 use leptoskit_auth::Account;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
@@ -22,13 +27,15 @@ use verily_api::PhoneApproval;
 use verily_backend::schema::NewAppAttestKeyRow;
 use verily_shared::agent_approval_key_challenge;
 use verily_shared::agent_approval_manifest;
+use verily_verification::ProviderFuture;
 use verily_verification::app_attest::AppAttestEnvironment;
 use verily_verification::app_attest::AppAttestPolicy;
 use verily_verification::app_attest::AppAttestVerifier;
 use verily_verification::asn1::X509Certificate;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
 use verily_verification::key_attestation::AttestationStatusList;
-use verily_verification::key_attestation::FixedStatusSource;
+use verily_verification::key_attestation::AttestationStatusSource;
+use verily_verification::key_attestation::AttestationStatusUnavailable;
 use verily_verification::key_attestation::KeyAttestationPolicy;
 
 const TEAM: &str = "TESTTEAM00";
@@ -79,6 +86,8 @@ impl IPhone {
 			public_key_b64: STANDARD.encode(public(&phone.key)),
 			sign_count: 0,
 			receipt_b64: None,
+			receipt_not_before: None,
+			receipt_refresh_after: None,
 			receipt_expires_at: None,
 			risk_metric: None,
 			revoked_at: None,
@@ -126,6 +135,33 @@ fn cbor_entry(out: &mut Vec<u8>, key: &str, value: &[u8]) {
 pub struct AndroidMaker {
 	root: SigningKey,
 	batch: SigningKey,
+	pub revoked: Arc<RevokedKeys>,
+}
+
+/// The maker's list of revoked keys. Like Google's, a server that has just
+/// started doesn't have it yet, and verifying a phone never fetches it.
+#[derive(Default)]
+pub struct RevokedKeys {
+	pub unreachable: AtomicBool,
+	fetched: Mutex<Option<AttestationStatusList>>,
+}
+
+impl AttestationStatusSource for RevokedKeys {
+	fn status_at(
+		&self,
+		_now: DateTime<Utc>,
+	) -> Result<AttestationStatusList, AttestationStatusUnavailable> {
+		let fetched = self.fetched.lock().unwrap();
+		fetched
+			.clone()
+			.ok_or_else(|| AttestationStatusUnavailable("not fetched".to_owned()))
+	}
+
+	fn refresh(&self, _now: DateTime<Utc>) -> ProviderFuture<'_, ()> {
+		let reachable = !self.unreachable.load(Ordering::Relaxed);
+		*self.fetched.lock().unwrap() = reachable.then(AttestationStatusList::default);
+		Box::pin(std::future::ready(()))
+	}
 }
 
 /// What an Android phone says about itself in a key's certificate.
@@ -151,6 +187,7 @@ impl AndroidMaker {
 		Self {
 			root: SigningKey::random(&mut OsRng),
 			batch: SigningKey::random(&mut OsRng),
+			revoked: Arc::default(),
 		}
 	}
 
@@ -160,9 +197,7 @@ impl AndroidMaker {
 		Arc::new(
 			AndroidKeyAttestationVerifier::new(
 				KeyAttestationPolicy::new(digests),
-				Arc::new(FixedStatusSource(AttestationStatusList::new(
-					Vec::<String>::new(),
-				))),
+				self.revoked.clone(),
 			)
 			.with_trust_anchors(vec![root]),
 		)

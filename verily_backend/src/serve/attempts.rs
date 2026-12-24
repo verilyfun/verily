@@ -50,16 +50,24 @@ use verily_verification::ops::OpError;
 use verily_verification::spoken::SpokenChallenge;
 
 use super::Backend;
+use super::attest::IphoneCaptureInput;
 use super::attest::redeem_qr_challenge;
 use super::attest::verify_registered_app_attest_assertion;
 use super::backend;
 use super::catalogue::is_open;
 use super::db;
+use super::device_risk::assess_iphone;
+use super::device_risk::phone_check_unavailable;
+use super::device_risk::play_finding;
+use super::device_risk::play_verdict;
+use super::device_risk::record_finding;
 use super::me;
+use super::moderation::is_action_safety_held;
 use super::name;
 use super::parse_id;
 use super::require_active;
 use super::requirements;
+use crate::schema::AppAttestKeyRow;
 use crate::schema::Appeal;
 use crate::schema::Attempt;
 use crate::schema::CaptureWindowRow;
@@ -139,7 +147,9 @@ pub async fn begin_attempt(cx: &rpc::MutationCx, action_id: String) -> rpc::Resu
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 	let now = Utc::now();
-	if !is_open(&action, now) {
+	// Say the same as for a closed action: a participant is never told that
+	// something was reported.
+	if !is_open(&action, now) || is_action_safety_held(cx.tx(), &action.id.to_string()).await? {
 		return Err(rpc::Error::invalid("actionUnavailable"));
 	}
 	let requirements = requirements(&action)?;
@@ -1032,6 +1042,11 @@ async fn previous_location_observation(
 /// raised only after that. Key storage level and hardware provenance are
 /// derived solely from verified certificate chains or registered App Attest
 /// keys — never from client claims.
+///
+/// A genuine signature from a phone Apple or Google rules out is still
+/// recorded, with a refusal the attempt settles on. A phone they flag has its
+/// proof held for a person. `bound` answers only whether the signature
+/// belongs to this proof; completing the attempt says how it went.
 #[allow(
 	clippy::too_many_arguments,
 	reason = "flat RPC arguments match the app's submit_device_attestation contract"
@@ -1048,6 +1063,7 @@ pub async fn submit_device_attestation(
 	signature_b64: Option<String>,
 	key_id_b64: Option<String>,
 	integrity_token: Option<String>,
+	device_check_token: Option<String>,
 ) -> rpc::Result<AttestationReceipt> {
 	let Some((evidence, window)) =
 		pinned_capture(cx, &attempt_id, &requirement_id, &challenge, &digest_hex).await?
@@ -1067,11 +1083,16 @@ pub async fn submit_device_attestation(
 	)
 	.map_err(|_| rpc::Error::invalid("invalidRequest"))?;
 	let now = Utc::now();
+	// The answer to an earlier signature may never have reached the phone. One
+	// that verifies again stands, with the provenance and finding it recorded.
+	let already_signed = evidence.capture_signature.is_some();
+	let mut finding = None;
 	let signed = match platform.as_str() {
 		"android" => {
 			let Some(verifier) = &backend.android_attestation else {
 				return Ok(AttestationReceipt { bound: false });
 			};
+			refresh_revoked_keys(verifier, now).await?;
 			let capture = AndroidCaptureInput {
 				verifier: verifier.as_ref(),
 				attempt_id: &attempt_text,
@@ -1085,23 +1106,25 @@ pub async fn submit_device_attestation(
 			let Some(mut signed) = verified_android_capture(&capture, now) else {
 				return Ok(AttestationReceipt { bound: false });
 			};
-			if let Some(pi) = &backend.play_integrity {
-				let Some(token) = integrity_token.as_deref() else {
+			if already_signed {
+				return Ok(AttestationReceipt { bound: true });
+			}
+			if let Some(play) = &backend.play_integrity {
+				let token = integrity_token.as_deref();
+				let Some(verdict) =
+					play_verdict(cx.tx(), backend, play, &window, token, &request_hash).await?
+				else {
 					return Ok(AttestationReceipt { bound: false });
 				};
-				let verdict = pi.verify(token, &request_hash, now, false).await;
-				if !verdict.trusted || verdict.review_reason_code.is_some() {
-					return Ok(AttestationReceipt { bound: false });
+				if verdict.trusted {
+					signed.level = "play_integrity_verified";
 				}
-				signed.level = "play_integrity_verified";
+				finding = play_finding(&verdict);
 			}
 			signed
 		}
 		"ios" => {
 			let Some(key_id) = key_id_b64.as_deref() else {
-				return Ok(AttestationReceipt { bound: false });
-			};
-			let Ok(key_bytes) = STANDARD.decode(key_id.trim()) else {
 				return Ok(AttestationReceipt { bound: false });
 			};
 			let manifest = verily_shared::capture_provenance_manifest(
@@ -1111,30 +1134,34 @@ pub async fn submit_device_attestation(
 				digest,
 			)
 			.map_err(|_| rpc::Error::invalid("invalidRequest"))?;
-			if !verify_registered_app_attest_assertion(
-				cx.tx(),
-				backend,
-				window.participant_id,
-				key_id,
-				&payload_b64,
-				&manifest,
-			)
-			.await?
-			{
+			let capture = IphoneCaptureInput {
+				account: window.participant_id,
+				key_id_b64: key_id,
+				assertion_b64: &payload_b64,
+				manifest: &manifest,
+				device_check_token: device_check_token.as_deref(),
+			};
+			let Some(key) =
+				verify_registered_app_attest_assertion(cx.tx(), backend, &capture).await?
+			else {
 				return Ok(AttestationReceipt { bound: false });
+			};
+			if already_signed {
+				return Ok(AttestationReceipt { bound: true });
 			}
-			VerifiedCapture {
-				level: "secure_enclave_attested",
-				manifest_b64: STANDARD.encode(manifest),
-				signature_b64: payload_b64.trim().to_owned(),
-				public_key_b64: None,
-				key_id: Some(verily_shared::sha256_hex(&key_bytes)),
-				key_storage: Some("secureEnclave".to_owned()),
-			}
+			let signed = VerifiedCapture::iphone(&capture, &key);
+			finding = assess_iphone(cx.tx(), backend, key, capture.device_check_token).await?;
+			signed
 		}
 		_ => return Ok(AttestationReceipt { bound: false }),
 	};
+	super::lock_for_decision(cx.tx(), &evidence)
+		.await
+		.map_err(db)?;
 	save_verified_capture(cx.tx(), &evidence, &window, signed).await?;
+	if let Some(finding) = finding {
+		record_finding(cx.tx(), evidence.id, finding).await?;
+	}
 	Ok(AttestationReceipt { bound: true })
 }
 
@@ -1219,6 +1246,34 @@ struct VerifiedCapture {
 	public_key_b64: Option<String>,
 	key_id: Option<String>,
 	key_storage: Option<String>,
+}
+
+impl VerifiedCapture {
+	/// The manifest `key` signed. Its public key stays with the registration.
+	fn iphone(capture: &IphoneCaptureInput<'_>, key: &AppAttestKeyRow) -> Self {
+		Self {
+			level: "secure_enclave_attested",
+			manifest_b64: STANDARD.encode(capture.manifest),
+			signature_b64: capture.assertion_b64.trim().to_owned(),
+			public_key_b64: None,
+			key_id: Some(key.key_id_hash.clone()),
+			key_storage: Some("secureEnclave".to_owned()),
+		}
+	}
+}
+
+/// Brings Google's revocation list up to date, because verifying a chain reads
+/// it from memory only.
+pub(super) async fn refresh_revoked_keys(
+	verifier: &AndroidKeyAttestationVerifier,
+	now: DateTime<Utc>,
+) -> rpc::Result<()> {
+	verifier.status_source.refresh(now).await;
+	if verifier.status_source.status_at(now).is_err() {
+		tracing::warn!("Google's key revocation list is unavailable");
+		return Err(phone_check_unavailable());
+	}
+	Ok(())
 }
 
 /// Verifies the chain and the signature over the manifest the server rebuilt.
@@ -1510,7 +1565,11 @@ async fn settle_in_transaction(
 			let Some(row) = evidence_for(connection, attempt, requirement).await? else {
 				return Ok(prev_status);
 			};
-			if !proof_matches(backend, requirement.kind, &row.kind, &row.provenance_level) {
+			// Play refuses some phones whose own signature is genuine. That proof
+			// never reaches Play's level, and still has to settle as refused.
+			if latest_decision(connection, row.id).await? != Some(EvidenceDecisionStatus::Rejected)
+				&& !proof_matches(backend, requirement.kind, &row.kind, &row.provenance_level)
+			{
 				return Err(rpc::Error::conflict("reviewClosed"));
 			}
 			row.id
@@ -1887,7 +1946,9 @@ async fn open_attempt(
 		.await
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	if !is_open(&action, Utc::now()) {
+	if !is_open(&action, Utc::now())
+		|| is_action_safety_held(connection, &action.id.to_string()).await?
+	{
 		return Err(rpc::Error::invalid("actionUnavailable"));
 	}
 	let requirement_id = parse_id(requirement_id)?;

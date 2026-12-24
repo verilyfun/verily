@@ -35,12 +35,14 @@ use crate::model::DraftSaved;
 use crate::model::FundingPlanView;
 use crate::model::MediaUploadConfirmed;
 use crate::model::MediaUploadPlan;
+use crate::model::ModerationCaseDetail;
 use crate::model::ModerationCaseRow;
 use crate::model::PayoutRow;
 use crate::model::PhoneApproval;
 use crate::model::ProofReceipt;
 use crate::model::PublishOutcome;
 use crate::model::QrChallengeView;
+use crate::model::ReportCategory;
 use crate::model::ReviewDecision;
 use crate::model::ReviewRow;
 use crate::model::RewardEndPlan;
@@ -364,7 +366,8 @@ pub async fn submit_attestation(
 ///
 /// On Android `manifest_b64` and `signature_b64` carry the canonical capture
 /// manifest and the window key's IEEE P1363 signature over it. iOS sends its
-/// assertion in `payload_b64` and leaves both unset.
+/// assertion in `payload_b64` and leaves both unset; `device_check_token` is
+/// the fresh DeviceCheck token (base64) that assertion also signed.
 #[allow(clippy::too_many_arguments)]
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_device_attestation(
@@ -379,6 +382,7 @@ pub async fn submit_device_attestation(
 	signature_b64: Option<String>,
 	key_id_b64: Option<String>,
 	integrity_token: Option<String>,
+	device_check_token: Option<String>,
 ) -> leptoskit::rpc::Result<AttestationReceipt> {
 	verily_backend::serve::submit_device_attestation(
 		cx,
@@ -392,6 +396,7 @@ pub async fn submit_device_attestation(
 		signature_b64,
 		key_id_b64,
 		integrity_token,
+		device_check_token,
 	)
 	.await
 }
@@ -562,13 +567,13 @@ pub async fn report_content(
 	cx: &leptoskit::rpc::MutationCx,
 	target_kind: String,
 	target_id: String,
-	reason: String,
-	notes: Option<String>,
+	category: ReportCategory,
+	details: String,
 ) -> leptoskit::rpc::Result<ModerationCaseRow> {
-	verily_backend::serve::report_content(cx, target_kind, target_id, reason, notes).await
+	verily_backend::serve::report_content(cx, target_kind, target_id, category, details).await
 }
 
-/// Lists moderation reports filed by the signed-in account.
+/// Lists moderation cases the signed-in account reported or must answer for.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_my_moderation_cases(
 	cx: &leptoskit::rpc::QueryCx,
@@ -582,6 +587,15 @@ pub async fn list_moderation_queue(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<ModerationCaseRow>> {
 	verily_backend::serve::list_moderation_queue(cx).await
+}
+
+/// One moderation case with its audit trail, for reviewers only.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn get_moderation_case(
+	cx: &leptoskit::rpc::QueryCx,
+	case_id: String,
+) -> leptoskit::rpc::Result<ModerationCaseDetail> {
+	verily_backend::serve::get_moderation_case(cx, case_id).await
 }
 
 /// Applies a moderation decision (`under_review`, `held`, `cleared`, `removed`).

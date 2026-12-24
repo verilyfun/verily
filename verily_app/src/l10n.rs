@@ -4287,10 +4287,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Clear case`
 	fn moderation_clear_case(&self) -> &'static str;
+	/// Shown to a reviewer when the reported item is out of use while the case is open.
+	///
+	/// `On hold until this is decided.`
+	fn moderation_held(&self) -> &'static str;
 	/// Records a removal decision for the reported item.
 	///
 	/// `Mark as removed`
 	fn moderation_mark_removed(&self) -> &'static str;
+	/// Why a reported item was reported, shown to a reviewer.
+	///
+	/// `{reason, select, spam{Spam} harassment{Harassment} hate{Hate} sexual_exploitation{Sexual exploitation} child_safety{Child safety} violence{Violence} self_harm{Self-harm} dangerous_activity{Dangerous activity} privacy{Privacy} fraud{Fraud} other{Something else}}`
+	fn moderation_reason(&self, reason: &str) -> String;
 	/// Explains that the live count is a guide and the recording is what gets checked.
 	///
 	/// `The live count helps you pace yourself. Your recording is what gets checked after you submit.`
@@ -9039,8 +9047,26 @@ impl Messages for En {
 	fn moderation_clear_case(&self) -> &'static str {
 		"Clear case"
 	}
+	fn moderation_held(&self) -> &'static str {
+		"On hold until this is decided."
+	}
 	fn moderation_mark_removed(&self) -> &'static str {
 		"Mark as removed"
+	}
+	fn moderation_reason(&self, reason: &str) -> String {
+		match reason {
+			"spam" => "Spam".to_owned(),
+			"harassment" => "Harassment".to_owned(),
+			"hate" => "Hate".to_owned(),
+			"sexual_exploitation" => "Sexual exploitation".to_owned(),
+			"child_safety" => "Child safety".to_owned(),
+			"violence" => "Violence".to_owned(),
+			"self_harm" => "Self-harm".to_owned(),
+			"dangerous_activity" => "Dangerous activity".to_owned(),
+			"privacy" => "Privacy".to_owned(),
+			"fraud" => "Fraud".to_owned(),
+			_ => "Something else".to_owned(),
+		}
 	}
 	fn movement_capture_advisory(&self) -> &'static str {
 		"The live count helps you pace yourself. Your recording is what gets checked after you submit."
