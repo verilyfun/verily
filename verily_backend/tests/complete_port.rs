@@ -590,7 +590,10 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	)
 	.await
 	.unwrap();
-	assert!(created_app.api_key_once.starts_with("vk_"));
+	let (key_id, secret) = created_app.api_key_once.split_once('.').unwrap();
+	assert_eq!(key_id, created_app.app.key_prefix);
+	assert_eq!((key_id.len(), secret.len()), (20, 43));
+	assert!(key_id.starts_with("vly_"));
 
 	leptoskit_rpc::server::call_as(
 		&db,
@@ -1404,7 +1407,7 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 		3
 	);
 
-	// Webhook delivery (`attempt.verified`) was automatically queued for StepClub!
+	// The App hears that its request is complete, and nothing else about the attempt.
 	let deliveries = leptoskit_rpc::server::call_as(
 		&db,
 		creator_id.clone(),
@@ -1416,7 +1419,7 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 	.await
 	.unwrap();
 	assert_eq!(deliveries.len(), 1);
-	assert_eq!(deliveries[0].event_type, "attempt.verified");
+	assert_eq!(deliveries[0].event_type, "verification_request.completed");
 	assert_eq!(deliveries[0].status, "pending");
 
 	// Test pull-check sweep fails cleanly when an app has no webhook URL.
