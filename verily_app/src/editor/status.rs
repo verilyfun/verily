@@ -168,6 +168,7 @@ mod tests {
 	use crate::model::{DraftSchedule, ProofKind, ProofRule};
 	use crate::partner_test::button;
 	use crate::test_runtime::{install, settle};
+	use crate::wallet::{FUNDING, LinkFault};
 	use crate::{Action, EditAction, Navigation, Route, Shared};
 
 	const PUBLISH: &str = "Publish";
@@ -446,6 +447,183 @@ mod tests {
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows(CONFIRM), 1);
 		assert_eq!(screen.shows(L10n::new(&[]).editor_fund_first()), 0);
+	}
+
+	/// Presses Fund on the saved draft, and hands back how its wallet answers.
+	fn fund(screen: &mut Screen) -> impl FnOnce(Result<(), LinkFault>) + use<> {
+		let l10n = L10n::new(&[]);
+		screen.settle();
+		screen.press(l10n.hub_fund());
+		let (action, wallet) = FUNDING.take().expect("a wallet to open");
+		assert_eq!(action, "river");
+		assert_held(screen);
+		assert!(screen.ui.tap(&button(l10n.hub_fund())).is_err());
+		wallet
+	}
+
+	/// Whether what was read is out of date and being asked for again.
+	fn asked_again(screen: &Screen) -> bool {
+		screen.owner.with(|| {
+			let river = GetDraft {
+				action_id: "river".into(),
+			};
+			use_query_client()
+				.get_query_state(&query_scope::<GetDraft>(), &river.into())
+				.is_some_and(|state| state.meta.is_invalidated && state.is_fetching())
+		})
+	}
+
+	fn assert_held(screen: &mut Screen) {
+		let l10n = L10n::new(&[]);
+		assert_eq!(screen.shows(l10n.editor_reward_locked()), 1);
+		assert!(screen.ui.tap(&button(SAVE)).is_err());
+		for label in [
+			l10n.editor_title_label(),
+			l10n.editor_description_label(),
+			l10n.editor_place_pin(),
+			l10n.editor_proof_title_label(),
+			l10n.editor_opens_label(),
+			l10n.editor_reward_amount_label(),
+			l10n.editor_reward_max_payouts_label(),
+		] {
+			let field = Finder::aria_role(Role::TextBox, label);
+			assert!(screen.ui.enter_text(&field, "1").is_err(), "{label}");
+		}
+	}
+
+	fn server_says(screen: &mut Screen, funding: DraftFunding) {
+		std::thread::sleep(std::time::Duration::from_millis(2));
+		screen.answer(rewarded(funding));
+	}
+
+	#[test]
+	fn a_funding_the_server_never_prepared_leaves_the_draft_editable() {
+		let l10n = L10n::new(&[]);
+		let title = Finder::aria_role(Role::TextBox, l10n.editor_title_label());
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		fund(&mut screen)(Err(LinkFault::Failed));
+		screen.ui.pump();
+		// Only the server knows whether it prepared anything.
+		assert!(asked_again(&screen));
+		assert_held(&mut screen);
+
+		server_says(&mut screen, DraftFunding::Editable);
+		assert_eq!(screen.shows(l10n.editor_reward_locked()), 0);
+		screen.ui.find(&button(l10n.hub_fund())).unwrap();
+		screen.ui.enter_text(&title, "Film the river").unwrap();
+		screen.press(SAVE);
+		assert!(FUNDING.take().is_none());
+	}
+
+	#[test]
+	fn an_unfinished_funding_fixes_the_terms_and_can_be_tried_again() {
+		// The app can't tell a wallet that sent nothing from an escrow that
+		// was sent but isn't visible yet. The server waits for funding in both.
+		for fault in [
+			LinkFault::Cancelled,
+			LinkFault::TimedOut,
+			LinkFault::WrongAccount,
+			LinkFault::Unavailable,
+			LinkFault::Invalid,
+			LinkFault::Failed,
+		] {
+			let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+			fund(&mut screen)(Err(fault));
+			screen.ui.pump();
+			assert!(asked_again(&screen), "{fault:?}");
+			assert_held(&mut screen);
+
+			server_says(&mut screen, DraftFunding::AwaitingFunding);
+			assert_held(&mut screen);
+			fund(&mut screen)(Ok(()));
+			screen.ui.pump();
+			screen.press(PUBLISH);
+			assert_eq!(screen.shows(CONFIRM), 1, "{fault:?}");
+		}
+	}
+
+	#[test]
+	fn funding_can_be_tried_again_while_the_server_is_out_of_reach() {
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		fund(&mut screen)(Err(LinkFault::Cancelled));
+		// Calls can't leave a unit test, so asking again fails here.
+		screen.settle();
+		assert_held(&mut screen);
+		drop(fund(&mut screen));
+	}
+
+	#[test]
+	fn a_funded_reward_is_read_again_and_can_be_published() {
+		let l10n = L10n::new(&[]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		fund(&mut screen)(Ok(()));
+		screen.ui.pump();
+		assert!(asked_again(&screen));
+		assert_held(&mut screen);
+		assert_eq!(screen.shows(l10n.hub_reward_funded()), 1);
+		assert_eq!(screen.buttons(&[l10n.hub_fund()]), [0]);
+
+		server_says(&mut screen, DraftFunding::Locked);
+		assert_held(&mut screen);
+		screen.press(PUBLISH);
+		assert_eq!(screen.shows(CONFIRM), 1);
+	}
+
+	#[test]
+	fn a_phone_without_a_wallet_adapter_changes_nothing() {
+		let l10n = L10n::new(&[]);
+		let title = Finder::aria_role(Role::TextBox, l10n.editor_title_label());
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		fund(&mut screen)(Err(LinkFault::Unsupported));
+		screen.ui.pump();
+		assert_eq!(screen.shows(l10n.me_wallet_unsupported()), 1);
+		screen.ui.enter_text(&title, "Film the river").unwrap();
+		server_says(&mut screen, DraftFunding::Editable);
+		let typed = screen.ui.find(&title).unwrap().props.value.clone();
+		assert_eq!(typed.as_deref(), Some("Film the river"));
+	}
+
+	#[test]
+	fn a_wallet_that_answers_after_the_editor_closed_holds_only_its_own_draft() {
+		let l10n = L10n::new(&[]);
+		let title = Finder::aria_role(Role::TextBox, l10n.editor_title_label());
+		let open = |screen: &mut Screen, action: &str| {
+			let action = action.into();
+			screen.navigation.navigate(EditAction { action });
+			screen.ui.pump();
+		};
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		let wallet = fund(&mut screen);
+		screen.owner.with(|| {
+			use_query_client().set_query_data(
+				&query_scope::<GetDraft>(),
+				GetDraft {
+					action_id: "lake".into(),
+				}
+				.into(),
+				DraftInput {
+					id: Some("lake".into()),
+					..rewarded(DraftFunding::Editable)
+				},
+			);
+		});
+		open(&mut screen, "lake");
+		screen.ui.enter_text(&title, "Film the lake").unwrap();
+
+		wallet(Err(LinkFault::Cancelled));
+		screen.settle();
+		assert_eq!(screen.shows(l10n.editor_reward_locked()), 0);
+		assert_eq!(screen.shows(l10n.me_wallet_failure_failed()), 0);
+		let typed = screen.ui.find(&title).unwrap().props.value.clone();
+		assert_eq!(typed.as_deref(), Some("Film the lake"));
+
+		// What was read before the wallet opened is out of date by now.
+		open(&mut screen, "river");
+		assert!(asked_again(&screen));
+		assert_held(&mut screen);
+		server_says(&mut screen, DraftFunding::AwaitingFunding);
+		assert_held(&mut screen);
+		drop(fund(&mut screen));
 	}
 
 	#[test]
