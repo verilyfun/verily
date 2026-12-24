@@ -570,26 +570,41 @@ impl DraftStatus {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DraftInput {
+	/// The draft to replace. Leave it out for a new action.
 	pub id: Option<String>,
-	/// Left out for a draft, so older editors can still open one.
+	/// Verily reports this for an action that is no draft any more. Leave it
+	/// out: it changes nothing.
+	// Skipped for a draft, so older editors can still open one.
 	#[serde(default, skip_serializing_if = "DraftStatus::is_draft")]
 	pub status: DraftStatus,
+	/// What people see first: 1 to 128 characters of plain text.
 	pub title: String,
+	/// What to do, step by step: at most 4000 characters of plain text.
 	pub summary: String,
+	/// The name of the place, or where it can be done, such as "Anywhere".
 	pub place_name: String,
+	/// How far from the point still counts, in metres: 0 to 50000. A presence
+	/// proof needs at least 1.
 	pub radius_meters: i64,
+	/// What each verified person is paid, as a token amount such as "2.5".
+	/// Empty for no reward.
 	pub reward_amount: String,
-	/// Older editors omit this field. On edit, retain the stored schedule.
+	/// When people can do it, and a reward's payouts and end date. An agent has
+	/// to send it. Older editors omit it, and an edit then keeps the stored one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub schedule: Option<DraftSchedule>,
+	/// What people have to prove: 1 to 5 different kinds.
 	pub proofs: Vec<ProofKind>,
 	/// One rule per selected kind. Legacy clients omit the entire set.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub proof_rules: Vec<ProofRule>,
+	/// The target of a movement proof done with the phone itself.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub motion: Option<PhoneMotion>,
+	/// Degrees, with `longitude`. A presence proof needs both.
 	#[serde(default)]
 	pub latitude: Option<f64>,
+	/// Degrees, with `latitude`.
 	#[serde(default)]
 	pub longitude: Option<f64>,
 }
@@ -615,11 +630,298 @@ impl DraftInput {
 		}
 	}
 
+	/// Whether it says every term out loud, with nothing left for the server to
+	/// default or to keep from an earlier version. A person can only confirm
+	/// terms they can read, so an agent's change has to pass this.
+	#[must_use]
+	pub fn is_complete(&self) -> bool {
+		let rewarded = !self.reward_amount.trim().is_empty();
+		let scheduled = self
+			.schedule
+			.as_ref()
+			.is_some_and(|schedule| !rewarded || schedule.expires_at.is_some());
+		let proved = !self.proofs.is_empty()
+			&& self.proofs.len() == self.proof_rules.len()
+			&& self
+				.proofs
+				.iter()
+				.all(|kind| self.proof_rules.iter().any(|rule| rule.kind == *kind));
+		let judged = self.proof_rules.iter().all(|rule| match &rule.check {
+			ProofCheck::Media {
+				prompt,
+				local_check,
+			} => !prompt.trim().is_empty() || local_check.is_some(),
+			_ => true,
+		});
+		let aimed = !self.proofs.contains(&ProofKind::Movement) || self.motion.is_some();
+		// A status would be signed without being shown, and do nothing.
+		self.status.is_draft() && scheduled && proved && judged && aimed
+	}
+
+	/// The App that confirms the proof, when one does.
+	#[must_use]
+	pub fn app_id(&self) -> Option<&str> {
+		self.proof_rules.iter().find_map(|rule| match &rule.check {
+			ProofCheck::Partner { app_id, .. } => Some(app_id.as_str()),
+			_ => None,
+		})
+	}
+
 	/// A title and a place name are the minimum the editor will send.
 	#[must_use]
 	pub fn ready_to_save(&self) -> bool {
 		!self.title.trim().is_empty() && !self.place_name.trim().is_empty()
 	}
+}
+
+/// One change an agent prepared. It does nothing until the person it was
+/// prepared for confirms it on their phone, which shows and signs this record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentChange {
+	/// Saves a new action, and publishes it when `publish` is set.
+	Create {
+		draft: DraftInput,
+		publish: bool,
+		/// The name of the App in the draft's proof. The server looks it up.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		app_name: Option<String>,
+	},
+	/// Replaces a draft, and publishes it when `publish` is set.
+	Edit {
+		action_id: String,
+		/// The revision the agent read. A newer one makes the request outdated.
+		revision: i64,
+		/// What the draft is called now, so that a new title can't hide which
+		/// draft this replaces. The server looks it up.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		current_title: Option<String>,
+		draft: DraftInput,
+		publish: bool,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		app_name: Option<String>,
+	},
+	/// Publishes a draft as it stands, shown in full.
+	Publish {
+		action_id: String,
+		revision: i64,
+		draft: DraftInput,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		app_name: Option<String>,
+	},
+	/// Stops new attempts at a published action.
+	Pause { action_id: String, title: String },
+	/// Opens a paused action again.
+	Resume { action_id: String, title: String },
+}
+
+impl AgentChange {
+	/// Reads a change from the text a phone signs.
+	///
+	/// It goes through [`serde_json::Value`] because the server's Solana
+	/// crates make serde_json keep numbers at full precision, and then a
+	/// tagged enum can't read a coordinate straight from text.
+	///
+	/// # Errors
+	///
+	/// When the text is not a change this version knows.
+	pub fn from_json(text: &str) -> serde_json::Result<Self> {
+		serde_json::from_str::<serde_json::Value>(text).and_then(serde_json::from_value)
+	}
+
+	/// The title of the action this changes, as it will read afterwards.
+	#[must_use]
+	pub fn title(&self) -> &str {
+		match self {
+			Self::Create { draft, .. } | Self::Edit { draft, .. } | Self::Publish { draft, .. } => {
+				&draft.title
+			}
+			Self::Pause { title, .. } | Self::Resume { title, .. } => title,
+		}
+	}
+
+	/// The existing action this changes, if it isn't a new one.
+	#[must_use]
+	pub const fn action_id(&self) -> Option<&String> {
+		match self {
+			Self::Create { .. } => None,
+			Self::Edit { action_id, .. }
+			| Self::Publish { action_id, .. }
+			| Self::Pause { action_id, .. }
+			| Self::Resume { action_id, .. } => Some(action_id),
+		}
+	}
+
+	/// Fills in what the server knows about the action this changes: the id as
+	/// the server writes it, and what the action is called now.
+	pub fn set_action(&mut self, id: String, now_called: String) {
+		match self {
+			Self::Create { .. } => {}
+			Self::Edit {
+				action_id,
+				current_title,
+				..
+			} => {
+				*action_id = id;
+				*current_title = Some(now_called);
+			}
+			Self::Publish { action_id, .. } => *action_id = id,
+			Self::Pause { action_id, title } | Self::Resume { action_id, title } => {
+				*action_id = id;
+				*title = now_called;
+			}
+		}
+	}
+
+	/// The action as it will read afterwards, when the change carries one.
+	#[must_use]
+	pub const fn draft(&self) -> Option<&DraftInput> {
+		match self {
+			Self::Create { draft, .. } | Self::Edit { draft, .. } | Self::Publish { draft, .. } => {
+				Some(draft)
+			}
+			Self::Pause { .. } | Self::Resume { .. } => None,
+		}
+	}
+
+	/// The name of the App that confirms the proof, when one does.
+	#[must_use]
+	pub fn app_name(&self) -> Option<&str> {
+		match self {
+			Self::Create { app_name, .. }
+			| Self::Edit { app_name, .. }
+			| Self::Publish { app_name, .. } => app_name.as_deref(),
+			Self::Pause { .. } | Self::Resume { .. } => None,
+		}
+	}
+
+	/// Names the App in the draft, so the person reads a name and not an id.
+	pub fn set_app_name(&mut self, name: Option<String>) {
+		match self {
+			Self::Create { app_name, .. }
+			| Self::Edit { app_name, .. }
+			| Self::Publish { app_name, .. } => *app_name = name,
+			Self::Pause { .. } | Self::Resume { .. } => {}
+		}
+	}
+
+	/// Whether a phone can show everything that confirming it would do. The
+	/// server refuses a change that fails this, and a phone won't sign it.
+	#[must_use]
+	pub fn is_complete(&self) -> bool {
+		let named = |name: Option<&str>| name.is_some_and(|name| !name.trim().is_empty());
+		let says_what_it_replaces = match self {
+			Self::Edit { current_title, .. } => named(current_title.as_deref()),
+			_ => true,
+		};
+		says_what_it_replaces
+			&& self.draft().is_none_or(|draft| {
+				draft.is_complete() && (draft.app_id().is_none() || named(self.app_name()))
+			})
+	}
+
+	/// Whether confirming it can put the action in front of other people.
+	#[must_use]
+	pub const fn goes_live(&self) -> bool {
+		match self {
+			Self::Create { publish, .. } | Self::Edit { publish, .. } => *publish,
+			Self::Publish { .. } | Self::Resume { .. } => true,
+			Self::Pause { .. } => false,
+		}
+	}
+}
+
+/// Where one agent request stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRequestStatus {
+	/// Waiting for the person's phone.
+	Waiting,
+	Confirmed,
+	Declined,
+	/// The agent took it back.
+	Withdrawn,
+	/// The action changed after the agent asked.
+	Outdated,
+	/// Nobody confirmed it in time.
+	Expired,
+}
+
+/// What confirming a request did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRequestOutcome {
+	/// Saved as a draft nobody else can see.
+	Saved,
+	/// Live on Verily.
+	Published,
+	/// Saved as a draft. The person funds its reward from their wallet, and
+	/// then it still has to be published.
+	NeedsFunding,
+	Paused,
+	Resumed,
+}
+
+/// One agent request as the person it was prepared for sees it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentRequestView {
+	pub id: String,
+	/// The name the agent registered with. Verily has not checked it.
+	pub agent_name: String,
+	pub status: AgentRequestStatus,
+	/// What the change calls its action.
+	pub title: String,
+	/// The change, or nothing when it is of a kind this build doesn't know. An
+	/// installed app can be older than the server, and one such request must
+	/// not hide the others or keep the app from asking for an update.
+	#[serde(default, deserialize_with = "if_known")]
+	pub change: Option<AgentChange>,
+	/// The action it changes, or the one it made.
+	pub action_id: Option<String>,
+	/// What confirming it did, with the same exception.
+	#[serde(default, deserialize_with = "if_known")]
+	pub outcome: Option<AgentRequestOutcome>,
+	pub created_at_unix: i64,
+	pub expires_at_unix: i64,
+}
+
+fn if_known<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+	T: serde::de::DeserializeOwned,
+{
+	serde_json::Value::deserialize(deserializer).map(|value| serde_json::from_value(value).ok())
+}
+
+/// What a phone needs to confirm one request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentConfirmation {
+	pub request_id: String,
+	/// Good for one confirmation, for ten minutes.
+	pub challenge: String,
+	/// The [`AgentChange`] exactly as it is signed. The phone shows what it
+	/// parses from this text, never a separate copy.
+	pub change_json: String,
+}
+
+/// A phone's proof that the person confirmed one request on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "platform", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PhoneApproval {
+	Android {
+		/// The approval key's certificates, leaf first, as base64 DER.
+		certificate_chain: Vec<String>,
+		/// IEEE P1363 signature over the approval, as base64.
+		signature: String,
+		#[serde(default)]
+		integrity_token: Option<String>,
+	},
+	Ios {
+		/// The App Attest key registered to this account.
+		key_id: String,
+		/// The App Attest assertion over the approval, as base64.
+		assertion: String,
+	},
 }
 
 /// The server's answer after a save.
@@ -1183,6 +1485,44 @@ impl std::fmt::Debug for AppLinkRedirect {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_older_build_still_reads_a_request_of_a_newer_kind() {
+		let request = |change: serde_json::Value, outcome: &str| {
+			serde_json::json!({
+				"id":"one", "agent_name":"Claude", "status":"confirmed", "title":"Fill a bag",
+				"change":change, "action_id":"act", "outcome":outcome,
+				"created_at_unix":0, "expires_at_unix":1
+			})
+		};
+		let known = serde_json::json!({"kind":"pause", "action_id":"act", "title":"Fill a bag"});
+		let requests: Vec<AgentRequestView> = serde_json::from_value(serde_json::json!([
+			request(
+				serde_json::json!({"kind":"transfer", "to":"someone"}),
+				"transferred"
+			),
+			request(known, "paused"),
+		]))
+		.unwrap();
+		assert_eq!(requests[0].title, "Fill a bag");
+		assert_eq!((&requests[0].change, requests[0].outcome), (&None, None));
+		assert_eq!(requests[1].outcome, Some(AgentRequestOutcome::Paused));
+		assert!(matches!(
+			requests[1].change,
+			Some(AgentChange::Pause { .. })
+		));
+	}
+
+	#[test]
+	fn the_server_names_the_action_a_change_is_about() {
+		let pause = |id: &str, title: &str| AgentChange::Pause {
+			action_id: id.into(),
+			title: title.into(),
+		};
+		let mut change = pause("ACT", "First words");
+		change.set_action("act".into(), "Better words".into());
+		assert_eq!(change, pause("act", "Better words"));
+	}
 
 	#[test]
 	fn older_action_answers_still_parse_and_say_nothing_they_do_not_know() {
