@@ -254,9 +254,9 @@ pub async fn request_media_upload(
 }
 
 /// Confirms an uploaded immutable storage version and seals its SHA-256 digest.
-#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+#[leptoskit::rpc::action(crate = "leptoskit::rpc")]
 pub async fn confirm_media_upload(
-	cx: &leptoskit::rpc::MutationCx,
+	cx: &leptoskit::rpc::ActionCx,
 	reservation_id: String,
 	version_id: String,
 	expected_sha256_hex: String,

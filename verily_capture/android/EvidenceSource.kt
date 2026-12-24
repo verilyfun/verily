@@ -32,7 +32,7 @@ internal class StoredCapture(
 internal enum class EvidenceKind(
     vararg val types: String,
 ) {
-    PHOTO("image/jpeg", "image/png", "image/webp"),
+    PHOTO("image/jpeg", "image/png", "image/heic", "image/webp"),
     VIDEO("video/mp4", "video/quicktime", "video/webm"),
     AUDIO("audio/mp4", "audio/m4a", "audio/aac", "audio/wav", "audio/ogg", "audio/webm"),
 }
@@ -70,7 +70,9 @@ internal fun previewSource(
 ): EvidenceSource.Capture = EvidenceSource.Capture(files[payload.stringBefore(0)] ?: invalid())
 
 private val b2Host = Regex("""s3\.([a-z0-9-]+)\.backblazeb2\.com""")
-private val objectPath = Regex("""/([A-Za-z0-9_-]+)/evidence/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+\.[a-z0-9]+""")
+
+/** `<bucket>/action-evidence/<account>/<attempt>/<proof>/<recording>.<ext>`, as `verily_verification::evidence` names it. */
+private val objectPath = Regex("""/[A-Za-z0-9_-]+/action-evidence/(?:[A-Za-z0-9_-]+/){3}[A-Za-z0-9_-]+\.[a-z0-9]+""")
 private val amzDate = DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss'Z'").withResolverStyle(ResolverStyle.STRICT)
 
 internal fun reviewSource(
@@ -138,7 +140,8 @@ internal fun reviewSource(
     return EvidenceSource.Review(uri.toURL(), kind, deadline)
 }
 
-private const val MAX_BYTES = 100L * 1024 * 1024
+/** The largest file the server accepts: `MAX_BYTES` in `verily_verification::evidence`. */
+private const val MAX_BYTES = 150L * 1024 * 1024
 
 /** A capture is read-only. Unlink a review file before writing any private bytes, even on process death. */
 internal suspend fun EvidenceSource.withDescriptor(

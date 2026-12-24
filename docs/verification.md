@@ -468,7 +468,9 @@ turned off per requirement, and is never allowed on photos.
    council with fewer than two hearing members sends the proof to a person,
    never guesses.
 
-Words expire through a daily cleanup future call.
+A recording may still be uploading when its word runs out, so an unused word is
+deleted seven days after it expired, when the recording could no longer be
+confirmed.
 
 ## Verifiers
 

@@ -538,10 +538,20 @@ fn evidence_covers_limits_validate_and_change() {
 	let user = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 	let attempt = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 	let requirement = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
-	assert!(evidence::Expectation::new(user, attempt, requirement, "image/jpeg", 0).is_err());
+	let recording = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 	assert!(
-		evidence::Expectation::new(user, attempt, requirement, "image/jpeg", 21 * 1024 * 1024)
-			.is_err()
+		evidence::Expectation::new(user, attempt, requirement, recording, "image/jpeg", 0).is_err()
+	);
+	assert!(
+		evidence::Expectation::new(
+			user,
+			attempt,
+			requirement,
+			recording,
+			"image/jpeg",
+			21 * 1024 * 1024
+		)
+		.is_err()
 	);
 	for content in [
 		"video/mp4",
@@ -552,16 +562,20 @@ fn evidence_covers_limits_validate_and_change() {
 		"audio/mp4",
 		"audio/webm",
 	] {
-		assert!(evidence::Expectation::new(user, attempt, requirement, content, 12).is_ok());
+		assert!(
+			evidence::Expectation::new(user, attempt, requirement, recording, content, 12).is_ok()
+		);
 	}
 	let expectation =
-		evidence::Expectation::new(user, attempt, requirement, "image/jpeg", 12).unwrap();
+		evidence::Expectation::new(user, attempt, requirement, recording, "image/jpeg", 12)
+			.unwrap();
 	let digest = "ab".repeat(32);
 	let ok = evidence::Inspection {
 		version_id: format!("local-sha256-{digest}"),
 		sha256_digest: digest.clone(),
 		byte_length: 12,
 		content_type: "image/jpeg".into(),
+		container_types: &["image/jpeg"],
 	};
 	assert!(evidence::seal_inspection(&expectation, "wrong-path", &ok).is_err());
 	let sealed = evidence::seal_inspection(&expectation, &expectation.storage_path, &ok).unwrap();
@@ -613,6 +627,7 @@ fn evidence_covers_limits_validate_and_change() {
 			"AAAAAAAA-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 			attempt,
 			requirement,
+			recording,
 			"image/jpeg",
 			12
 		)
@@ -927,14 +942,17 @@ fn model_input_movement_reasons_and_ops_cover_the_rest() {
 	let user = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 	let attempt = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 	let requirement = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+	let recording = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 	let expectation =
-		evidence::Expectation::new(user, attempt, requirement, "image/jpeg", 12).unwrap();
+		evidence::Expectation::new(user, attempt, requirement, recording, "image/jpeg", 12)
+			.unwrap();
 	let digest = "ab".repeat(32);
 	let inspection = evidence::Inspection {
 		version_id: format!("local-sha256-{digest}"),
 		sha256_digest: digest,
 		byte_length: 12,
 		content_type: "image/jpeg".into(),
+		container_types: &["image/jpeg"],
 	};
 	assert!(
 		closed

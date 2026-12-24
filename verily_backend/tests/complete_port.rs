@@ -720,7 +720,8 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	.unwrap();
 
 	// Exercise a recording-sized body above Axum's default 2 MiB extractor limit.
-	let bytes = vec![0x42; (2 << 20) + 1];
+	let mut bytes = vec![0x42; (2 << 20) + 1];
+	bytes[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
 	let sha_hex = hex_lower(&Sha256::digest(&bytes));
 	let plan = leptoskit_rpc::server::call_as(
 		&db,
@@ -749,6 +750,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 		.presign_put(
 			&plan.object_key,
 			"image/jpeg",
+			1,
 			chrono::Utc::now() - chrono::Duration::minutes(1),
 			1,
 		)
