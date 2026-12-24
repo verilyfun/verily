@@ -103,7 +103,16 @@ minutes for the clocks, is not proof for that window.
 
 ## Retention
 
-Evidence is kept for 7 days; an open appeal extends it to at most 30 days.
+Evidence is kept for 7 days. After that it stays only while somebody still
+needs it:
+
+- until a check or a reviewer has decided;
+- while a large payout waits for a reviewer;
+- for at most 30 days while an appeal is open;
+- for at most 30 days while the person can still finish the attempt. Once the
+  action has ended, or the App's request has, an unfinished attempt keeps
+  nothing.
+
 `verily_backend::jobs` sweeps evidence, and recordings that never became proof,
 in bounded batches via `rpc::cron`. A recording's row goes only after every
 stored version of it is deleted, so a storage failure, or a list of versions

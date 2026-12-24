@@ -1011,6 +1011,16 @@ pub(super) fn accepts_proof(action: &ActionRow, now: chrono::DateTime<Utc>) -> b
 		|| (action.status == name(&ActionDefinitionStatus::Private) && within_limits(action, now))
 }
 
+/// Whether the action has ended for good, so an attempt that is still open can
+/// never be finished. A paused action may resume.
+pub(crate) fn is_over(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
+	action.status == name(&ActionDefinitionStatus::Completed)
+		|| action.closes_at.is_some_and(|closes| closes <= now)
+		|| action
+			.max_verified_completions
+			.is_some_and(|limit| action.verified_completions >= limit)
+}
+
 fn within_limits(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
 	action.opens_at.is_none_or(|opens| opens <= now)
 		&& action.closes_at.is_none_or(|closes| closes > now)
