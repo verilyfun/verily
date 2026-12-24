@@ -9,8 +9,6 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.location.Location
-import android.location.LocationManager
 import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.os.Build
@@ -482,31 +480,17 @@ class VerilyCapturePlugin(
         return out.toByteArray()
     }
 
+    /** Replies with nothing when no position arrives in time. */
     private suspend fun handleCaptureLocation(payload: ByteArray): ByteArray {
-        if (payload.isNotEmpty()) throw PluginException(PluginException.INVALID_ARGUMENT)
+        val goal = LocationGoal.decode(payload)
         requirePermission(Manifest.permission.ACCESS_FINE_LOCATION)
-        val manager =
-            appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-                ?: throw PluginException(PluginException.UNAVAILABLE)
-
-        @Suppress("MissingPermission")
-        val loc: Location =
-            manager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                ?: manager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-                ?: throw PluginException(PluginException.UNAVAILABLE)
-        val isMock =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                loc.isMock
-            } else {
-                @Suppress("DEPRECATION")
-                loc.isFromMockProvider
-            }
+        val location = liveLocation(appContext, goal) ?: return byteArrayOf()
         val out = WireWriter()
-        out.writeF64(loc.latitude)
-        out.writeF64(loc.longitude)
-        out.writeF64(loc.accuracy.toDouble())
-        out.writeI64(loc.time)
-        out.writeU32(if (isMock) 1 else 0)
+        out.writeF64(location.latitude)
+        out.writeF64(location.longitude)
+        out.writeF64(location.accuracy.toDouble())
+        out.writeI64(location.time)
+        out.writeU32(if (isMock(location)) 1 else 0)
         return out.toByteArray()
     }
 
