@@ -12,6 +12,9 @@ use verily_shared::MediaEvidenceKind;
 
 pub const CONTRACT: &str = "verily.evidence-integrity.v1";
 pub const OBJECT_PREFIX: &str = "action-evidence/";
+/// The first folder below the prefix. It once was the account's id, which a
+/// signed link would tell the App or the model provider that opens it.
+const FOLDER: &str = "recordings";
 pub const MAX_BYTES: u64 = 150 * 1024 * 1024;
 /// How many leading bytes [`container_types`] reads. The whole object is
 /// still hashed.
@@ -77,7 +80,6 @@ pub enum EvidenceError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expectation {
-	pub auth_user_id: String,
 	pub attempt_id: String,
 	pub requirement_id: String,
 	pub media: MediaType,
@@ -89,7 +91,6 @@ impl Expectation {
 	/// `recording_id` is the server's id for this one recording, so a second
 	/// take never shares an object with the first.
 	pub fn new(
-		auth_user_id: &str,
 		attempt_id: &str,
 		requirement_id: &str,
 		recording_id: &str,
@@ -100,16 +101,14 @@ impl Expectation {
 		if byte_length == 0 || byte_length > max_bytes(media.kind) {
 			return Err(EvidenceError::Refused);
 		}
-		let auth_user_id = uuid(auth_user_id)?;
 		let attempt_id = uuid(attempt_id)?;
 		let requirement_id = uuid(requirement_id)?;
 		let storage_path = format!(
-			"{OBJECT_PREFIX}{auth_user_id}/{attempt_id}/{requirement_id}/{}.{}",
+			"{OBJECT_PREFIX}{FOLDER}/{attempt_id}/{requirement_id}/{}.{}",
 			uuid(recording_id)?,
 			media.extension
 		);
 		Ok(Self {
-			auth_user_id,
 			attempt_id,
 			requirement_id,
 			media,
@@ -125,7 +124,7 @@ pub fn stored_for(storage_path: &str, attempt_id: &str, requirement_id: &str) ->
 	storage_path
 		.strip_prefix(OBJECT_PREFIX)
 		.and_then(|path| path.split_once('/'))
-		.and_then(|(_account, path)| path.strip_prefix(attempt_id)?.strip_prefix('/'))
+		.and_then(|(_folder, path)| path.strip_prefix(attempt_id)?.strip_prefix('/'))
 		.and_then(|path| path.strip_prefix(requirement_id)?.strip_prefix('/'))
 		.is_some_and(|file| !file.is_empty() && !file.contains('/'))
 }
@@ -426,7 +425,6 @@ mod tests {
 
 	fn expectation() -> Expectation {
 		Expectation::new(
-			"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 			"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
 			"cccccccc-cccc-4ccc-8ccc-cccccccccccc",
 			"dddddddd-dddd-4ddd-8ddd-dddddddddddd",
@@ -449,7 +447,7 @@ mod tests {
 		let sealed = seal_inspection(&expectation, &expectation.storage_path, &inspection).unwrap();
 		assert_eq!(
 			sealed.binding_digest,
-			"4c61a4e3359f99824b5e5167437d271696dc3b0a1527f8c2381ed87f3860a6fb"
+			"77ae29bc9468fadf1d6ffacbd7ebd057bd13b80a0f8b870c8385023e599ead2f"
 		);
 		assert!(assert_unchanged(&sealed, &inspection).is_ok());
 		let mut moved = inspection.clone();
@@ -552,7 +550,6 @@ mod tests {
 		assert!(
 			Expectation::new(
 				"not-a-uuid",
-				"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
 				"cccccccc-cccc-4ccc-8ccc-cccccccccccc",
 				"dddddddd-dddd-4ddd-8ddd-dddddddddddd",
 				"image/jpeg",
@@ -562,7 +559,6 @@ mod tests {
 		);
 		assert!(
 			Expectation::new(
-				"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 				"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
 				"cccccccc-cccc-4ccc-8ccc-cccccccccccc",
 				"dddddddd-dddd-4ddd-8ddd-dddddddddddd",
@@ -579,5 +575,33 @@ mod tests {
 			digest_stored_bytes(b"jpeg-bytes!!"),
 			crate::binding::sha256_hex(b"jpeg-bytes!!")
 		);
+	}
+
+	/// The phones refuse a review link they don't expect, and nothing else
+	/// notices when the server starts to write different ones.
+	#[test]
+	fn the_phone_viewers_open_everything_the_server_accepts() {
+		let mebibytes = MAX_BYTES / (1024 * 1024);
+		let android = include_str!("../../verily_capture/android/EvidenceSource.kt");
+		let apple = [
+			include_str!("../../verily_capture/apple/EvidenceRequest.swift"),
+			include_str!("../../verily_capture/apple/EvidenceDownload.swift"),
+		]
+		.concat();
+		assert!(android.contains(&format!("MAX_BYTES = {mebibytes}L * 1024 * 1024")));
+		assert!(apple.contains(&format!("byteLimit = {mebibytes} * 1024 * 1024")));
+		for viewer in [android, &apple] {
+			assert!(viewer.contains(&format!("/{OBJECT_PREFIX}")));
+			for media in MEDIA_TYPES {
+				assert!(
+					viewer.contains(&format!("\"{}\"", media.content_type)),
+					"{}",
+					media.content_type
+				);
+			}
+		}
+		for media in MEDIA_TYPES {
+			assert!(apple.contains(&format!("\"{}\"", media.extension)));
+		}
 	}
 }

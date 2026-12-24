@@ -57,6 +57,10 @@ the same. Its rule records `verificationMode`: `push` (the App calls
 `requestAppVerification` and Verily calls the App's webhook; see
 [platform](platform.md#verification-push-or-pull)).
 
+Checks for signed proofs from other sources (Reclaim claims and DKIM email
+receipts) exist but no requirement uses them. See
+[third-party proofs](third-party-proofs.md).
+
 A media requirement may also carry a `localCheck` (gesture, object, or sound),
 replayed on the server; see [below](#local-checks-replayed-on-the-server).
 
@@ -464,7 +468,9 @@ turned off per requirement, and is never allowed on photos.
    council with fewer than two hearing members sends the proof to a person,
    never guesses.
 
-Words expire through a daily cleanup future call.
+A recording may still be uploading when its word runs out, so an unused word is
+deleted seven days after it expired, when the recording could no longer be
+confirmed.
 
 ## Verifiers
 
@@ -520,27 +526,35 @@ evidence, in its own process, and that replay is what decides.
   re-checked; bytes that differ or cannot be read go straight to a person as
   `media_unavailable`) and decodes them with ffmpeg: a photo is one frame, a
   video 30 evenly spaced frames scaled to at most 640 px, audio 16 kHz mono PCM
-  capped at 300 s. ffmpeg runs with argument lists, no network, 20 seconds for
-  each run and 90 seconds in total, bounded output, and a private temp
-  directory that is always deleted.
+  of which at most 302 s is read. In a file with several video tracks, the
+  track that is measured is the one that is judged. ffmpeg runs with argument
+  lists, no network, 20 seconds for each run and 90 seconds in total, bounded
+  output, and a private temp directory that is always deleted.
 - **Decision.** When the rule asks for nothing else, the replay decides with
   `verifierType = mediapipe-local-check`: accepted (`local_check_matched`) when
   at least `minFrames` frames score at least `minScore` for the label,
   otherwise rejected (`local_check_not_matched`).
+- **Length.** The replay also measures the recording. A match in a recording
+  that is more than a second shorter or longer than the rule allows goes to a
+  person (`media_duration_out_of_range`).
 - **Vote.** Every replay is also kept as a vote with the model id, the model's
   SHA-256, the best score as its confidence, and how long it took.
 - **More than a label.** A model that knows labels cannot hear a spoken word or
   judge what a creator described. When the rule has either, the replay is a
-  vote and the AI policy or a person decides. A model that accepts proof the
-  replay did not match does not settle it: a person looks
-  (`local_check_not_matched`).
-- **No runtime, no shortcut.** When the replay cannot run, the rule's AI policy
-  decides, with a prompt the server writes from the label when the creator
-  wrote none. When no AI model was asked either, a person decides and the
-  reason is `mp_replay_unavailable`. The vote keeps the exact cause:
-  `mp_runtime_unavailable`, `mp_model_download_failed`,
-  `mp_model_digest_mismatch`, `mp_evidence_unreadable`,
-  `mp_decoder_unavailable`, `mp_media_decode_failed`, or `mp_replay_failed`.
+  vote and the AI policy or a person decides. An acceptance needs both: when
+  the AI policy accepts proof that the replay did not match, that has the wrong
+  length, or that could not be replayed, a person looks instead. They see the
+  replay's reason, also when no AI model was there to ask. A warning about the
+  proof or the prompt itself (`media_security_review_required`) is never
+  replaced.
+- **No replay, no acceptance.** Without a replay nothing is accepted
+  automatically, so a file that is too large or cannot be decoded is not a way
+  around the check. A rule with nothing but a local check goes to a person with
+  the reason `mp_replay_unavailable`, and no AI model is asked. The replay's
+  vote is kept either way, with the exact cause: `mp_runtime_unavailable`,
+  `mp_model_download_failed`, `mp_model_digest_mismatch`,
+  `mp_evidence_unreadable`, `mp_decoder_unavailable`, `mp_media_decode_failed`,
+  or `mp_replay_failed`.
 - **The phone is never asked.** The app does not run the check while the person
   captures, so it cannot yet say "we can't see your thumb". Whatever a phone
   reports would be advice to the person, never an input to the decision.
@@ -586,7 +600,14 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
 - **Evidence review** (`evidenceReview`, scope `evidence.review`) lists proofs
   that need a person, with a five-minute private link to the exact pinned
   version, and records `accepted` or `rejected`. Accepting completes the
-  attempt; payouts above the review threshold are reserved only after this.
+  attempt.
+- **Large rewards** always reach that queue. When every proof is accepted and
+  the attempt would win a payout above the review threshold, each proof that no
+  reviewer has decided gets a `payout-value-review` decision with the reason
+  `high_value_payout_review`, and the attempt waits. Nothing is reserved until
+  a reviewer accepts it. A creator who overturns a rejection doesn't count as
+  a reviewer. An attempt that can't win the reward, because the pool is empty
+  or the person has already won, isn't held.
 - **Appeals** (`evidenceAppeal`) let a participant contest a rejection;
   the action's creator lists and resolves appeals on their own actions
   (`listOwned`, `resolve`). An open appeal extends evidence retention up to 30 days.
@@ -597,22 +618,28 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   dangerous activity, privacy, and fraud hold the target at once, until a
   person decides; the other categories wait without a hold. One account may
   file 20 reports a day about any one other account.
+  - Once staff clear a report, its sender can't hold the same target again: a
+    new report from them waits without a hold, and the same report returns the
+    case that was already decided.
+  - A report never holds an App by itself, because that would stop every
+    person and partner who uses it. Only a staff decision does.
   - A hold on an action covers every revision. It blocks publishing, resuming,
     new attempts, new proof, and completion, and removes the action from
     discovery and from the agent tools. Participants are told only that the
     action is unavailable.
   - Reviewers see the report and its audit trail; the owner sees the decision
-    but never who reported it. Nobody decides a case they reported or one about
-    themselves.
+    but never who reported it. Nobody opens the staff view of a case they
+    reported or one about themselves, and nobody decides one.
   - The owner may appeal a decision once, within seven days. The hold stays
     while they wait, and someone other than the original reviewer decides.
   - The audit trail is append-only: a trigger rejects UPDATE and DELETE.
 - **Abuse gate** (`verily-abuse-v1`) compares a proof with the last 24 hours
   of proof, and with every recording ever handed in.
-  - Media is checked as it arrives, before a model is paid to look at it. All
-    proof is checked again just before its attempt verifies, unless a person
-    already accepted it. A failed check fails the transaction, so nothing
-    verifies without an answer.
+  - Media and motion are checked as they arrive, before a model is paid or a
+    person is asked to look at them. All proof is checked again just before its
+    attempt verifies, unless a Verily reviewer already accepted it. A creator
+    who overturns a rejection does not skip that check. A failed check fails
+    the transaction, so nothing verifies without an answer.
   - The bytes of a photo, video, recording or motion trace that already came in
     with another attempt are refused. Only the later proof is a replay, and an
     appeal cannot waive it.
@@ -633,9 +660,11 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
 
 ## Nearby discovery
 
-The Do list and map share the same signed-in catalogue. Both scan the 500
-newest active actions, apply the same opening, capacity, safety and proof
-filters, and take up to 50 results. `list_action_map` returns only the action
+The Do list and map share the same signed-in catalogue. Both look at 500
+active actions, apply the same opening, capacity, safety and proof filters,
+and take up to 50 results. Those are the 500 closest for Nearby and the 500
+newest otherwise, so a busy catalogue never hides an action next door.
+`list_action_map` returns only the action
 ID, a 0.005° grid cell and an optional distance for each placed result.
 Actions without coordinates stay in the list. Switching views needs no
 location permission.
@@ -647,6 +676,13 @@ It uses only cell centres to decide which actions fall within 25 km and
 to sort them nearest first. Nearby distances are rounded to 500 m. The
 server does not save the search point. Discovery leaves the original
 place and radius unchanged for proof checks.
+
+`action_places.search_point` holds each place's cell centre, never the exact
+point, and changes in the same write. On Postgres it is a PostGIS
+`geography(Point, 4326)` with a GiST index, so PostGIS finds, orders and
+measures the closest places along the WGS 84 ellipsoid. A local SQLite
+database uses an R*Tree and measures the same way in Rust. The exact
+`latitude` and `longitude` are private columns that only place checks read.
 
 ## AI usage without credits
 

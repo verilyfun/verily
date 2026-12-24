@@ -20,6 +20,7 @@ use verily_verification::binding::sha256_hex;
 
 use super::Backend;
 use super::apps::check_accounts;
+use super::apps::in_use;
 use super::apps::unsafe_display_char;
 use super::attempts::owned_attempt;
 use super::attempts::period_key;
@@ -121,7 +122,7 @@ pub(super) async fn confirming_app(
 	let rule = requirement(rules)?;
 	let app_id = rule.app_id.ok_or_else(unavailable)?;
 	let app = VerilyAppRow::get(db, Id::from_uuid(app_id)).await?;
-	if !app.active
+	if !in_use(db, &app).await?
 		|| action.creator_id != app.owner_id.uuid()
 		|| app.name.chars().any(unsafe_display_char)
 		|| (rule.app_verification_mode == Some(AppVerificationMode::Pull) && !can_pull(&app))
@@ -879,7 +880,7 @@ pub(crate) async fn pull_target(
 	let attempt = Attempt::get(db, row.attempt_id).await?;
 	let action = ActionRow::get(db, attempt.action_id).await?;
 	let rule = bound_rule(&action, &app)?;
-	if !can_pull(&app) || row.status != "pending" {
+	if !can_pull(&app) || !in_use(db, &app).await? || row.status != "pending" {
 		return Err(unavailable());
 	}
 	check_pull(db, &attempt, &action, &rule, &row.requirement_id).await?;

@@ -11,6 +11,7 @@ use verily_api::ReportCategory;
 use verily_app::ops::AppealModeration;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
+use verily_app::ops::CreateApp;
 use verily_app::ops::GetModerationCase;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListModerationQueue;
@@ -518,6 +519,108 @@ async fn nobody_reviews_a_case_they_are_part_of() {
 		"alreadyResolved",
 	);
 	assert_conflict(scene.appeal(&scene.creator, &case.id).await, "cannotAppeal");
+}
+
+#[tokio::test]
+async fn clearing_a_report_ends_that_persons_power_to_hold_the_action() {
+	let scene = Scene::new().await;
+	let first = scene.report(ReportCategory::Fraud).await;
+	assert!(first.held);
+	scene
+		.review(&scene.staff, &first.id, "cleared")
+		.await
+		.unwrap();
+
+	// The same words again are the report staff already decided.
+	let again = scene.report(ReportCategory::Fraud).await;
+	assert_eq!(again.id, first.id);
+	assert_eq!(again.status, "cleared");
+	assert!(scene.listed().await);
+
+	// Another reason gets another look, and the action stays up meanwhile.
+	let other = scene.report(ReportCategory::Violence).await;
+	assert_eq!(other.status, "open");
+	assert!(!other.held);
+	assert!(scene.listed().await);
+
+	// Somebody else has not been answered yet, so their report still holds.
+	let bystander = scene.world.person("bystander@example.com").await;
+	let theirs = report(
+		&scene.world,
+		&bystander,
+		"action",
+		&scene.action,
+		ReportCategory::Fraud,
+	)
+	.await
+	.unwrap();
+	assert!(theirs.held);
+	assert!(!scene.listed().await);
+}
+
+#[tokio::test]
+async fn staff_never_open_a_case_they_are_part_of() {
+	let scene = Scene::new().await;
+	scene.world.grant_reviewer(&scene.creator).await;
+	scene.world.grant_reviewer(&scene.reporter).await;
+	let case = scene.report(ReportCategory::Fraud).await;
+	for person in [&scene.creator, &scene.reporter] {
+		assert_forbidden(
+			scene
+				.world
+				.call(
+					&person.identity,
+					GetModerationCase {
+						case_id: case.id.clone(),
+					},
+				)
+				.await,
+			"independentReviewer",
+		);
+		let queue = scene
+			.world
+			.call(&person.identity, ListModerationQueue {})
+			.await
+			.unwrap();
+		assert_eq!(queue, []);
+	}
+	let queue = scene
+		.world
+		.call(&scene.staff.identity, ListModerationQueue {})
+		.await
+		.unwrap();
+	assert_eq!(queue.len(), 1);
+}
+
+#[tokio::test]
+async fn only_staff_can_hold_an_app() {
+	let scene = Scene::new().await;
+	let app = scene
+		.world
+		.call(
+			&scene.creator.identity,
+			CreateApp {
+				name: "Mural club".into(),
+				slug: "mural-club".into(),
+				webhook_url: None,
+			},
+		)
+		.await
+		.unwrap()
+		.app
+		.id;
+	let case = report(
+		&scene.world,
+		&scene.reporter,
+		"app",
+		&app,
+		ReportCategory::Fraud,
+	)
+	.await
+	.unwrap();
+	assert!(!case.held);
+	let held = scene.review(&scene.staff, &case.id, "held").await.unwrap();
+	assert!(held.held);
 }
 
 #[tokio::test]

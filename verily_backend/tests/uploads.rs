@@ -5,6 +5,7 @@ mod support;
 use chrono::Duration;
 use chrono::Utc;
 use leptoskit_db::Connection;
+use leptoskit_db::Db;
 use leptoskit_db::Id;
 use leptoskit_db::Statement;
 use leptoskit_db::Value;
@@ -20,6 +21,7 @@ use verily_app::ops::GetAction;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::RequestMediaUpload;
 use verily_app::ops::SubmitMediaProof;
+use verily_backend::jobs::run_cleanup_sweeps;
 use verily_backend::jobs::run_upload_cleanup_sweep;
 use verily_backend::schema::EvidenceUploadReservationRow as Reservation;
 use verily_backend::schema::SpokenChallengeRow;
@@ -49,7 +51,10 @@ impl Scene {
 	}
 
 	async fn before_capture(title: &str, kind: ProofKind) -> Self {
-		let world = world().await;
+		Self::on(world().await, title, kind).await
+	}
+
+	async fn on(world: World, title: &str, kind: ProofKind) -> Self {
 		world.seed().await;
 		let ada = world.person("ada@example.com").await;
 		let (attempt, proof) = begin(&world, &ada, title, kind).await;
@@ -244,9 +249,8 @@ async fn a_confirmed_upload_pins_the_measured_version_and_becomes_proof() {
 	let scene = Scene::photo().await;
 	let bytes = media_fixture("image/jpeg");
 	let plan = scene.request(" IMAGE/JPEG ", length(&bytes)).await.unwrap();
-	let account = scene.ada.account();
 	let folder = format!(
-		"action-evidence/{account}/{}/{}/",
+		"action-evidence/recordings/{}/{}/",
 		scene.attempt, scene.proof
 	);
 	assert!(plan.object_key.starts_with(&folder), "{}", plan.object_key);
@@ -374,9 +378,27 @@ async fn a_recording_that_needs_a_word_is_not_reserved_without_one() {
 	word.expires_at =
 		scene.reservation(&plan).await.unwrap().created_at + Duration::milliseconds(2);
 	word.save(&system).await.unwrap();
+	// Cleaning up while the file is still sending must not forget the word.
+	run_cleanup_sweeps(&scene.world.db).await.unwrap();
 	scene.submit(&plan).await.unwrap();
 	let word = SpokenChallengeRow::query().one(&system).await.unwrap();
 	assert!(word.bound_at.is_some());
+}
+
+#[tokio::test]
+async fn an_unused_word_is_kept_as_long_as_its_recording_could_be() {
+	let scene = Scene::new("squats", ProofKind::Video).await;
+	let system = scene.world.db.system("age a word in a test");
+	let mut word = SpokenChallengeRow::query().one(&system).await.unwrap();
+	for (days, kept) in [(6, 1), (8, 0)] {
+		word.expires_at = Utc::now() - Duration::days(days);
+		word.save(&system).await.unwrap();
+		run_cleanup_sweeps(&scene.world.db).await.unwrap();
+		assert_eq!(
+			SpokenChallengeRow::query().count(&system).await.unwrap(),
+			kept
+		);
+	}
 }
 
 #[tokio::test]
@@ -480,6 +502,55 @@ async fn two_confirmations_at_once_pin_one_version() {
 	let row = scene.reservation(&plan).await.unwrap();
 	assert_eq!(row.version_id.as_deref(), Some(version.as_str()));
 	assert_eq!(row.check_started_at, None);
+}
+
+/// Two takes of one proof share its limits, however closely they arrive.
+async fn two_takes_at_once_get_one_check(scene: &Scene) {
+	let bytes = media_fixture("image/jpeg");
+	let retake = [bytes.as_slice(), b"!"].concat();
+	let mut plans = Vec::new();
+	for take in [&bytes, &retake] {
+		let plan = scene.request("image/jpeg", length(take)).await.unwrap();
+		let (version, digest) = scene.put(&plan, "image/jpeg", take);
+		plans.push((plan, version, digest));
+	}
+	let confirm = |take: usize| {
+		let (plan, version, digest) = &plans[take];
+		scene.confirm(plan, version, digest)
+	};
+	// One check is left, and a single round could miss the moment both ask.
+	for _ in 0..20 {
+		for ((plan, ..), checks) in plans.iter().zip([4, 0]) {
+			scene
+				.edit(plan, |row| {
+					row.check_count = checks;
+					row.confirmed_at = None;
+				})
+				.await;
+		}
+		let (one, two) = tokio::join!(confirm(0), confirm(1));
+		assert!(one.is_ok() ^ two.is_ok(), "{one:?} {two:?}");
+	}
+}
+
+#[tokio::test]
+async fn two_takes_of_one_proof_share_its_checks() {
+	two_takes_at_once_get_one_check(&Scene::photo().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_uploads_test with PostGIS"]
+async fn postgres_checks_one_of_two_takes_sent_at_once() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	assert!(url.ends_with("/verily_uploads_test"));
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let scene = Scene::on(world_on(db), "Westminster", ProofKind::Photo).await;
+	scene.open_capture().await;
+	two_takes_at_once_get_one_check(&scene).await;
 }
 
 #[tokio::test]

@@ -5,8 +5,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Duration;
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
+use leptoskit_db::DbError;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use rand::RngCore;
 use sha2::Digest;
@@ -24,10 +27,12 @@ use verily_verification::asn1::hex_lower;
 use super::backend;
 use super::db;
 use super::me;
+use super::moderation::held_targets;
 use super::parse_id;
 use super::require_active;
 use super::signed_in;
 use crate::partner_http::validate_outbound_url;
+use crate::schema::AccountClosureRow;
 use crate::schema::NewVerilyAppKeyRow;
 use crate::schema::NewVerilyAppLinkCodeRow;
 use crate::schema::NewVerilyAppRedirectUriRow;
@@ -495,6 +500,38 @@ pub(super) async fn check_accounts(
 	Ok(())
 }
 
+/// Whether an App is in use: its owner has not revoked it or closed their
+/// account, and staff are not holding it.
+pub(crate) async fn in_use(connection: &impl Read, app: &VerilyAppRow) -> Result<bool, DbError> {
+	Ok(app.active
+		&& !AccountClosureRow::query()
+			.filter(|row| row.account_id.eq(app.owner_id))
+			.exists(connection)
+			.await?
+		&& held_targets(connection, "app", [app.id.to_string()])
+			.await?
+			.is_empty())
+}
+
+/// Whether an App's keys still speak for it, which ends when Verily disables
+/// its owner's account too. No one is signed in when an App calls, so the
+/// account table's own rule would hide the owner.
+pub(crate) async fn keys_work(connection: &impl Read, app: &VerilyAppRow) -> Result<bool, DbError> {
+	let enabled = connection
+		.fetch(Statement::new(
+			format!(
+				"SELECT 1 FROM {} WHERE id = $1 AND (disabled_at IS NULL OR disabled_until <= $2)",
+				super::accounts_table(connection.dialect())
+			),
+			vec![
+				Value::Uuid(app.owner_id.uuid()),
+				Value::Timestamp(Utc::now()),
+			],
+		))
+		.await?;
+	Ok(!enabled.is_empty() && in_use(connection, app).await?)
+}
+
 /// Repeat the same checks at redemption, using only the grant's participant.
 pub(crate) async fn validate_link_grant(
 	tx: &leptoskit_db::Tx,
@@ -519,9 +556,13 @@ async fn link_partner(
 	state: Option<&str>,
 ) -> rpc::Result<VerilyAppRow> {
 	require_active(connection, participant).await?;
+	// The phones refuse to open an address with an encoded backslash.
 	if !safe_callback(uri)
 		|| state.is_some_and(|value| {
-			!(1..=256).contains(&value.len()) || !value.bytes().all(|b| matches!(b, b' '..=b'~'))
+			!(1..=256).contains(&value.len())
+				|| !value
+					.bytes()
+					.all(|b| matches!(b, b' '..=b'~') && b != b'\\')
 		}) {
 		return Err(rpc::Error::invalid("invalidRequest"));
 	}
@@ -543,10 +584,10 @@ async fn link_partner(
 	.await
 	.map_err(db)?
 	.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	if !app.active || app.name.chars().any(unsafe_display_char) {
+	require_active(connection, app.owner_id).await?;
+	if !in_use(connection, &app).await? || app.name.chars().any(unsafe_display_char) {
 		return Err(rpc::Error::forbidden("appInactive"));
 	}
-	require_active(connection, app.owner_id).await?;
 	if !VerilyAppRedirectUriRow::query()
 		.filter(|r| r.app_id.eq(app.id) & r.uri.eq(uri.to_owned()))
 		.exists(connection)
@@ -692,26 +733,16 @@ pub(crate) async fn return_registered(
 }
 
 fn returnable(uri: &str) -> bool {
-	if !uri.is_ascii() || !safe_callback(uri) {
-		return false;
-	}
-	let Ok(parsed) = url::Url::parse(uri) else {
-		return false;
-	};
-	if parsed.scheme() == "https"
-		&& !validate_outbound_url(uri).is_ok_and(|url| {
-			url.domain().is_some_and(|host| {
-				host != "verily.fun" && host.contains('.') && !host.ends_with('.')
+	safe_callback(uri)
+		&& verily_shared::return_address::phones_open(uri)
+		&& url::Url::parse(uri).is_ok_and(|parsed| {
+			!parsed.query_pairs().any(|(key, _)| {
+				matches!(
+					key.trim().to_ascii_lowercase().as_str(),
+					"status" | "request_id"
+				)
 			})
-		}) {
-		return false;
-	}
-	!parsed.query_pairs().any(|(key, _)| {
-		matches!(
-			key.trim().to_ascii_lowercase().as_str(),
-			"status" | "request_id"
-		)
-	})
+		})
 }
 
 async fn app_dto(connection: &impl Read, row: VerilyAppRow) -> Result<VerilyAppDto, rpc::Error> {
@@ -840,6 +871,10 @@ mod tests {
 			"https://example.test/done?status=verified",
 			"https://example.test/done?x=1&Request_ID=7",
 			"com.example.app://verified?status=declined",
+			"hiker://verified",
+			"com.apple.hiker://verified",
+			"com.example.app://verified:8080",
+			"com.example.app:verified",
 		] {
 			assert!(!returnable(uri), "{uri}");
 		}

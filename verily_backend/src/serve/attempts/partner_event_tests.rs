@@ -278,6 +278,23 @@ async fn a_released_payout_is_reported_once_without_the_wallet() {
 }
 
 #[tokio::test]
+async fn an_app_linked_after_a_payout_does_not_hear_about_it() {
+	let partner = Partner::new().await;
+	let mut attempt = partner.attempt("walker@example.com").await;
+	partner.settle(&mut attempt).await;
+	let db = &partner.db;
+	let mut payout = RewardPayoutRow::query().one(db).await.unwrap();
+	payout.status = "released".into();
+	payout.save(db).await.unwrap();
+	tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+	partner.link(&attempt).await;
+
+	assert_eq!(events::report_released_payouts(db).await.unwrap(), 1);
+	assert_eq!(partner.events().await.len(), 0);
+	assert_eq!(events::report_released_payouts(db).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn each_event_gets_one_delivery_job_however_often_the_sweep_runs() {
 	let partner = Partner::new().await;
 	let mut attempt = partner.attempt("walker@example.com").await;
@@ -297,6 +314,18 @@ async fn each_event_gets_one_delivery_job_however_often_the_sweep_runs() {
 	assert_eq!(deliveries.len(), 1);
 	assert_eq!(deliveries[0].queue, events::QUEUE);
 	assert_eq!(deliveries[0].max_attempts, 12);
+	let others = leptoskit_rpc::server::jobs::JobRow::query()
+		.filter(|job| job.name.ne("deliver_event"))
+		.all(&partner.db)
+		.await
+		.unwrap();
+	assert!(!others.is_empty());
+	assert!(
+		others
+			.iter()
+			.all(|job| job.priority > deliveries[0].priority),
+		"a line of events must never hide other work"
+	);
 
 	// An event whose job was lost does not wait forever.
 	partner

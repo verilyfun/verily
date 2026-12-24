@@ -13,6 +13,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use mediapipe::AudioBuffer;
 use mediapipe::AudioClassifierOptions;
@@ -266,8 +267,12 @@ impl Unavailable {
 /// What one replay produced.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LocalCheckReplay {
-	/// The label's best score in each sampled frame or audio window, in order.
-	Scored(Vec<f32>),
+	Scored {
+		/// The label's best score in each sampled frame or audio window, in order.
+		scores: Vec<f32>,
+		/// How long the recording runs. `None` for a photo.
+		length: Option<Duration>,
+	},
 	/// Nothing was judged.
 	Unavailable(Unavailable),
 }
@@ -277,7 +282,7 @@ impl LocalCheckReplay {
 	/// the replay could not run.
 	#[must_use]
 	pub fn matched(&self, check: &ActionLocalCheck) -> Option<bool> {
-		let Self::Scored(scores) = self else {
+		let Self::Scored { scores, .. } = self else {
 			return None;
 		};
 		let matching = scores
@@ -291,11 +296,21 @@ impl LocalCheckReplay {
 	/// The highest score. `None` when the replay could not run.
 	#[must_use]
 	pub fn confidence(&self) -> Option<f64> {
-		let Self::Scored(scores) = self else {
+		let Self::Scored { scores, .. } = self else {
 			return None;
 		};
 		let best = scores.iter().copied().fold(0.0_f32, f32::max);
 		Some(f64::from(best).clamp(0.0, 1.0))
+	}
+
+	/// How long the recording runs. `None` for a photo, or when the replay
+	/// could not run.
+	#[must_use]
+	pub const fn length(&self) -> Option<Duration> {
+		match self {
+			Self::Scored { length, .. } => *length,
+			Self::Unavailable(_) => None,
+		}
 	}
 }
 
@@ -339,26 +354,35 @@ impl MediaPipeReplayer {
 		self.runtime.is_some()
 	}
 
+	/// The label's scores, and the recording's length.
 	async fn scores(
 		&self,
 		check: &ActionLocalCheck,
 		media: &Path,
 		mime_type: &str,
-	) -> Result<Vec<f32>, Unavailable> {
+	) -> Result<(Vec<f32>, Option<Duration>), Unavailable> {
 		validate_local_check(check).map_err(|_| Unavailable::Replay)?;
 		let runtime = self.runtime.clone().ok_or(Unavailable::Runtime)?;
 		let model = self.models.load(&model_pin_for(check.task)).await?;
-		let input = match check.task {
-			LocalCheckTask::Sound => Input::Sound(decode::audio(media).await?),
+		let photo = mime_type.trim().to_ascii_lowercase().starts_with("image/");
+		let (input, length) = match check.task {
+			LocalCheckTask::Sound => {
+				let (samples, length) = decode::audio(media).await?;
+				(Input::Sound(samples), Some(length))
+			}
+			LocalCheckTask::Gesture | LocalCheckTask::Object if photo => {
+				(Input::Frames(vec![decode::photo(media).await?]), None)
+			}
 			LocalCheckTask::Gesture | LocalCheckTask::Object => {
-				let photo = mime_type.trim().to_ascii_lowercase().starts_with("image/");
-				Input::Frames(decode::frames(media, photo).await?)
+				let (frames, length) = decode::video(media).await?;
+				(Input::Frames(frames), Some(length))
 			}
 		};
 		let check = check.clone();
-		tokio::task::spawn_blocking(move || infer(&runtime, &model, &check, input))
+		let scores = tokio::task::spawn_blocking(move || infer(&runtime, &model, &check, input))
 			.await
-			.map_err(|_| Unavailable::Replay)?
+			.map_err(|_| Unavailable::Replay)??;
+		Ok((scores, length))
 	}
 }
 
@@ -371,7 +395,7 @@ impl LocalCheckReplayer for MediaPipeReplayer {
 	) -> ReplayFuture<'a> {
 		Box::pin(async move {
 			match self.scores(check, media, mime_type).await {
-				Ok(scores) => LocalCheckReplay::Scored(scores),
+				Ok((scores, length)) => LocalCheckReplay::Scored { scores, length },
 				Err(reason) => LocalCheckReplay::Unavailable(reason),
 			}
 		})
@@ -536,12 +560,16 @@ mod tests {
 
 	#[test]
 	fn a_match_needs_enough_frames_at_the_score() {
-		let replay = LocalCheckReplay::Scored(vec![0.1, 0.61, 0.59, 0.9]);
+		let replay = LocalCheckReplay::Scored {
+			scores: vec![0.1, 0.61, 0.59, 0.9],
+			length: Some(Duration::from_secs(4)),
+		};
 		assert_eq!(replay.matched(&thumbs_up(0.6, 2)), Some(true));
 		assert_eq!(replay.matched(&thumbs_up(0.6, 3)), Some(false));
 		assert_eq!(replay.matched(&thumbs_up(0.95, 1)), Some(false));
 		assert_eq!(replay.matched(&thumbs_up(0.6, 0)), Some(false));
 		assert!((replay.confidence().unwrap() - 0.9).abs() < 1e-6);
+		assert_eq!(replay.length(), Some(Duration::from_secs(4)));
 	}
 
 	#[test]
@@ -549,8 +577,12 @@ mod tests {
 		let replay = LocalCheckReplay::Unavailable(Unavailable::Runtime);
 		assert_eq!(replay.matched(&thumbs_up(0.6, 1)), None);
 		assert_eq!(replay.confidence(), None);
+		assert_eq!(replay.length(), None);
 
-		let silent = LocalCheckReplay::Scored(Vec::new());
+		let silent = LocalCheckReplay::Scored {
+			scores: Vec::new(),
+			length: Some(Duration::from_secs(4)),
+		};
 		assert_eq!(silent.matched(&thumbs_up(0.6, 1)), Some(false));
 	}
 

@@ -15,7 +15,10 @@ use verily_api::AttemptStatus;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CompleteAttempt;
+use verily_app::ops::ResolveAppeal;
 use verily_app::ops::ReviewAttempt;
+use verily_app::ops::SubmitAppeal;
+use verily_app::ops::SubmitMotionProof;
 use verily_backend::jobs::run_evidence_verification_sweep;
 use verily_backend::schema::AbuseAssessmentRow;
 use verily_backend::schema::ActionRow;
@@ -27,6 +30,8 @@ use verily_backend::schema::NewEvidence;
 use verily_backend::schema::NewEvidenceDecision;
 use verily_backend::schema::RewardPayoutRow;
 use verily_backend::serve::AbuseGate;
+use verily_verification::motion::MotionSample;
+use verily_verification::motion::canonical_motion_trace_json;
 
 const SECRET: &str = "a secret only the abuse gate tests use";
 
@@ -108,10 +113,14 @@ impl Scene {
 
 	/// The action asks for a check-in instead of a recording.
 	async fn ask_for_location(&self) {
+		self.ask_for("location").await;
+	}
+
+	async fn ask_for(&self, kind: &str) {
 		let mut action = ActionRow::get(&self.db(), self.action.id).await.unwrap();
 		action.requirements_json = action
 			.requirements_json
-			.replace("\"audio\"", "\"location\"");
+			.replace("\"audio\"", &format!("\"{kind}\""));
 		action.save(&self.db()).await.unwrap();
 	}
 
@@ -150,6 +159,34 @@ impl Scene {
 		self.world
 			.submit_review_media(who, &attempt, &self.requirement, "audio/mp4")
 			.await;
+		self.proof_of(&attempt).await
+	}
+
+	/// Hands in one phone's movement, the same one every time.
+	async fn move_phone(&self, who: &Person) -> Evidence {
+		let attempt = self.begin(who).await;
+		let trace: Vec<_> = (0..40)
+			.map(|step| MotionSample {
+				elapsed_microseconds: step * 20_000,
+				gyroscope_x: 0.1,
+				gyroscope_y: 0.2,
+				gyroscope_z: 0.3,
+				acceleration_x: 0.0,
+				acceleration_y: 0.0,
+				acceleration_z: 9.81,
+			})
+			.collect();
+		self.world
+			.call(
+				&who.identity,
+				SubmitMotionProof {
+					attempt_id: attempt.clone(),
+					requirement_id: self.requirement.clone(),
+					trace_json: canonical_motion_trace_json(&trace).unwrap(),
+				},
+			)
+			.await
+			.unwrap();
 		self.proof_of(&attempt).await
 	}
 
@@ -282,6 +319,127 @@ async fn the_second_person_to_send_a_recording_is_refused_before_any_check_runs(
 		scene.complete(&ada, &original).await,
 		AttemptStatus::PendingReview
 	);
+}
+
+#[tokio::test]
+async fn a_movement_only_a_person_can_judge_is_still_refused_the_second_time() {
+	let scene = Scene::new().await;
+	scene.ask_for("motion").await;
+	let ada = scene.world.person("ada@example.com").await;
+	let bob = scene.world.person("bob@example.com").await;
+	let original = scene.move_phone(&ada).await;
+	assert_eq!(scene.decision(original.id).await.2, "manual_review");
+	assert_ne!(scene.decision(original.id).await, held());
+
+	let copy = scene.move_phone(&bob).await;
+	assert_eq!(scene.decision(copy.id).await, refused());
+	assert_eq!(scene.complete(&bob, &copy).await, AttemptStatus::Rejected);
+	assert_eq!(
+		scene.complete(&ada, &original).await,
+		AttemptStatus::PendingReview
+	);
+}
+
+/// Three accounts on one phone. The third one's proof was rejected by staff,
+/// and its appeal is open.
+async fn appeal_from_a_shared_phone(scene: &Scene, creator: &Person, staff: &Person) -> String {
+	scene.ask_for_location().await;
+	let mut action = ActionRow::get(&scene.db(), scene.action.id).await.unwrap();
+	action.creator_id = creator.account().uuid();
+	action.save(&scene.db()).await.unwrap();
+	scene.world.grant_reviewer(staff).await;
+	for email in ["one@example.com", "two@example.com", "three@example.com"] {
+		let who = scene.world.person(email).await;
+		let proof = scene
+			.accepted(&who, |proof| {
+				proof.kind = "location".into();
+				on_phone(proof, "strongBox");
+			})
+			.await;
+		if email != "three@example.com" {
+			assert_eq!(scene.complete(&who, &proof).await, AttemptStatus::Verified);
+			continue;
+		}
+		NewEvidenceDecision {
+			evidence_id: proof.id,
+			status: "rejected".into(),
+			verifier_type: "human-review".into(),
+			reason_code: "manual_review_rejected".into(),
+			summary: String::new(),
+			reviewed_by: Some(staff.account()),
+		}
+		.insert(&scene.db())
+		.await
+		.unwrap();
+		assert_eq!(scene.complete(&who, &proof).await, AttemptStatus::Rejected);
+		return scene
+			.world
+			.call(
+				&who.identity,
+				SubmitAppeal {
+					attempt_id: proof.attempt_id.to_string(),
+					reason: "I was standing at the stall.".into(),
+				},
+			)
+			.await
+			.unwrap()
+			.id;
+	}
+	unreachable!()
+}
+
+#[tokio::test]
+async fn a_creator_cannot_overturn_what_only_staff_can_see() {
+	for (by_staff, status, completions) in [(false, "pending_review", 2), (true, "verified", 3)] {
+		let scene = Scene::new().await;
+		let creator = scene.world.person("creator@example.com").await;
+		let staff = scene.world.person("staff@example.com").await;
+		let appeal_id = appeal_from_a_shared_phone(&scene, &creator, &staff).await;
+		let actor = if by_staff { &staff } else { &creator };
+		scene
+			.world
+			.call(
+				&actor.identity,
+				ResolveAppeal {
+					appeal_id,
+					overturn: true,
+					note: "The stall is in the picture.".into(),
+				},
+			)
+			.await
+			.unwrap();
+		let attempt = Attempt::query()
+			.order_by(|row| row.id.desc())
+			.first(&scene.db())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(attempt.status, status);
+		assert_eq!(scene.completions().await, completions);
+	}
+}
+
+#[tokio::test]
+async fn a_busy_action_does_not_send_everyone_to_a_person() {
+	let scene = Scene::new().await;
+	let ada = scene.world.person("ada@example.com").await;
+	let bob = scene.world.person("bob@example.com").await;
+	let other = scene.accepted(&bob, |_| {}).await;
+	scene
+		.db()
+		.execute(Statement::new(
+			"WITH RECURSIVE more(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM more WHERE n < 2100)
+			 INSERT INTO evidence (id, attempt_id, requirement_key, kind, provenance_level,
+				captured_at, submitted_at)
+			 SELECT randomblob(16), attempt_id, 'proof ' || n, kind, provenance_level,
+				captured_at, submitted_at
+			 FROM evidence, more WHERE id = $1",
+			vec![Value::Uuid(other.id.uuid())],
+		))
+		.await
+		.unwrap();
+	let proof = scene.accepted(&ada, |_| {}).await;
+	assert_eq!(scene.complete(&ada, &proof).await, AttemptStatus::Verified);
 }
 
 #[tokio::test]

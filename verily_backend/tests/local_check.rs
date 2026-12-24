@@ -6,6 +6,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use leptoskit_db::Db;
 use serde_json::Value;
@@ -169,9 +170,17 @@ fn decided(verifier: &str, reason: &str, status: &str) -> (String, String, Strin
 
 fn as_is(_: &mut Value) {}
 
+/// What the model saw in a ten-second recording.
+fn scored(scores: &[f32]) -> LocalCheckReplay {
+	LocalCheckReplay::Scored {
+		scores: scores.to_vec(),
+		length: Some(Duration::from_secs(10)),
+	}
+}
+
 #[tokio::test]
 async fn a_replay_that_finds_the_match_accepts_exactly_the_sealed_bytes() {
-	let scene = Scene::checked(LocalCheckReplay::Scored(vec![0.1, 0.8, 0.75]), as_is).await;
+	let scene = Scene::checked(scored(&[0.1, 0.8, 0.75]), as_is).await;
 	assert_eq!(
 		scene.decision().await,
 		decided("mediapipe-local-check", "local_check_matched", "accepted")
@@ -206,7 +215,7 @@ async fn a_replay_that_finds_the_match_accepts_exactly_the_sealed_bytes() {
 
 #[tokio::test]
 async fn a_replay_that_misses_the_match_rejects_the_proof() {
-	let scene = Scene::checked(LocalCheckReplay::Scored(vec![0.1, 0.8, 0.2]), as_is).await;
+	let scene = Scene::checked(scored(&[0.1, 0.8, 0.2]), as_is).await;
 	assert_eq!(
 		scene.decision().await,
 		decided(
@@ -252,25 +261,44 @@ async fn a_replay_that_cannot_run_leaves_the_proof_to_a_person_and_says_why() {
 
 #[tokio::test]
 async fn a_match_alone_never_covers_what_the_creator_described() {
-	for replay in [vec![0.9, 0.9], vec![0.1, 0.1]] {
-		let found = replay[0] > 0.5;
-		let scene = Scene::checked(LocalCheckReplay::Scored(replay), |rule| {
+	for (score, reason) in [
+		(0.9, "media_verifier_unavailable"),
+		(0.1, "local_check_not_matched"),
+	] {
+		let scene = Scene::checked(scored(&[score, score]), |rule| {
 			rule["verificationPrompt"] = json!("Clap in front of the statue in the square.");
 		})
 		.await;
-		// No model may run on this server, so a person decides, with the
-		// replay on record.
-		assert_eq!(
-			scene.decision().await,
-			decided(
-				"manual-review-fallback",
-				"media_verifier_unavailable",
-				"manual_review"
-			)
-		);
+		// No model may run on this server, so a person decides. They learn
+		// what the replay missed.
+		let (_, told, status) = scene.decision().await;
+		assert_eq!((told.as_str(), status.as_str()), (reason, "manual_review"));
 		let votes = scene.votes().await;
 		assert_eq!(votes.len(), 1);
-		assert_eq!(votes[0].verdict == "fulfilled", found);
+		assert_eq!(votes[0].verdict == "fulfilled", score > 0.5);
 		assert_eq!(scene.status().await, AttemptStatus::PendingReview);
+	}
+}
+
+#[tokio::test]
+async fn a_match_in_a_recording_of_the_wrong_length_waits_for_a_person() {
+	for (millis, reason, status) in [
+		(4_000, "media_duration_out_of_range", "manual_review"),
+		(12_000, "local_check_matched", "accepted"),
+		(31_500, "media_duration_out_of_range", "manual_review"),
+	] {
+		let replay = LocalCheckReplay::Scored {
+			scores: vec![0.9, 0.9],
+			length: Some(Duration::from_millis(millis)),
+		};
+		let scene = Scene::checked(replay, |rule| {
+			rule["minDurationSeconds"] = json!(8);
+			rule["maxDurationSeconds"] = json!(30);
+		})
+		.await;
+		assert_eq!(
+			scene.decision().await,
+			decided("mediapipe-local-check", reason, status)
+		);
 	}
 }

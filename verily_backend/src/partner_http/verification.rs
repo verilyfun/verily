@@ -326,13 +326,16 @@ fn state(fields: &Map<String, Value>) -> Result<Option<String>, Refusal> {
 	let Some(value) = fields.get("state") else {
 		return Ok(None);
 	};
+	// The phones refuse to open an address with an encoded backslash.
 	value
 		.as_str()
-		.filter(|state| (1..=256).contains(&state.len()) && !state.chars().any(char::is_control))
+		.filter(|state| {
+			(1..=256).contains(&state.len()) && !state.chars().any(|c| c.is_control() || c == '\\')
+		})
 		.map(|state| Some(state.to_owned()))
 		.ok_or(Refusal::field(
 			"state",
-			"state must be 1 to 256 bytes of printable text.",
+			"state must be 1 to 256 bytes of printable text, without backslashes.",
 		))
 }
 
@@ -581,13 +584,13 @@ async fn collect(
 		return Ok(problem(
 			StatusCode::CONFLICT,
 			"not_ready",
-			"Nobody has sent proof for this request yet.",
+			"This request has no result yet.",
 		));
 	}
 	let mut answer = json!({
 		"requestId": request.id.to_string(),
 		"status": receipts::status(&request, attempt.as_ref()),
-		"receipt": receipts::sign(&tx, signer, &request, attempt.as_ref(), now).await?,
+		"receipt": receipts::sign(&tx, backend, signer, &request, attempt.as_ref(), now).await?,
 	});
 	if let Some((evidence, kind)) = receipts::shared_media(&tx, &request, attempt.as_ref()).await?
 		&& let Some((path, version)) = media_pin(&evidence, kind)
@@ -724,7 +727,12 @@ mod tests {
 			(
 				"state",
 				vec!["s".repeat(256).into()],
-				vec!["é".repeat(129).into(), "".into(), "a\nb".into()],
+				vec![
+					"é".repeat(129).into(),
+					"".into(),
+					"a\nb".into(),
+					"a\\b".into(),
+				],
 			),
 			(
 				"expiresInSeconds",

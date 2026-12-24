@@ -3,6 +3,7 @@
 mod support;
 
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Duration;
 use chrono::Utc;
@@ -55,8 +56,11 @@ use verily_backend::jobs::run_request_expiry_sweep;
 use verily_backend::partner_http::router;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::Attempt;
+use verily_backend::schema::CaptureWindowRow;
 use verily_backend::schema::Evidence;
+use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewEvidenceDecision;
+use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::VerificationRequestRow;
 use verily_backend::schema::VerilyAppRow;
 use verily_backend::schema::VerilyAppWebhookDeliveryRow;
@@ -447,6 +451,57 @@ async fn only_the_apps_own_live_key_and_a_fresh_clock_open_a_request() {
 }
 
 #[tokio::test]
+async fn an_app_loses_its_access_with_its_owner_or_when_staff_hold_it() {
+	for ending in ["closed", "disabled", "held"] {
+		let scene = Scene::new().await;
+		let id = scene.open(|body| body["kind"] = "photo".into()).await;
+		let capture = scene.accept(&scene.ada, &id).await;
+		scene.film(&scene.ada, &capture, "image/jpeg").await;
+		let code = code(&scene.finish(&scene.ada, &id).await.unwrap());
+		let waiting = scene.open(|_| {}).await;
+		match ending {
+			"closed" => {
+				let account_id = scene.owner.account();
+				let closure = NewAccountClosureRow { account_id };
+				closure.insert(&scene.db()).await.unwrap();
+			}
+			"disabled" => scene
+				.world
+				.auth
+				.disable(
+					scene.owner.account(),
+					&leptoskit_auth::RequestInfo::default(),
+				)
+				.await
+				.unwrap(),
+			_ => {
+				NewModerationCaseRow {
+					reporter_id: scene.ada.account(),
+					owner_id: Some(scene.owner.account()),
+					target_kind: "app".to_owned(),
+					target_id: scene.app.app.id.clone(),
+					reason: "fraud".to_owned(),
+					holds_on_report: false,
+					status: "held".to_owned(),
+					notes: None,
+					assigned_moderator_id: None,
+				}
+				.insert(&scene.db())
+				.await
+				.unwrap();
+			}
+		}
+		let create = post(&scene.world, &scene.app, CREATE, &Scene::body(|_| {})).await;
+		refused(create, StatusCode::UNAUTHORIZED, "invalid_credentials").await;
+		let receipt = scene.receipt(&id, &json!({ "code": code })).await;
+		refused(receipt, StatusCode::UNAUTHORIZED, "invalid_credentials").await;
+		// Nobody can answer what the App already asked either.
+		assert!(scene.try_accept(&scene.ada, &waiting).await.is_err());
+		assert_eq!(scene.row(&waiting).await.status, "open");
+	}
+}
+
+#[tokio::test]
 async fn a_return_address_must_match_this_apps_registration_exactly() {
 	let scene = Scene::new().await;
 	let rival = scene.world.person("rival@example.com").await;
@@ -772,6 +827,9 @@ async fn a_reviewed_recording_reaches_the_app_through_its_one_time_code() {
 	let expires = chrono::DateTime::parse_from_rfc3339(expires).unwrap();
 	let left = expires.timestamp() - Utc::now().timestamp();
 	assert!((290..=301).contains(&left), "{left}");
+	// Opening the link shows its path, which must not say who this is.
+	let whole = answer.to_string();
+	assert!(!whole.contains(&scene.ada.account().to_string()), "{whole}");
 	assert_eq!(scene.get(&scene.ada, &id).await.state, State::Verified);
 }
 
@@ -869,6 +927,79 @@ async fn a_check_in_settles_by_itself_and_never_tells_the_app_where() {
 		assert!(!claims.to_string().contains("51."));
 		assert_eq!(scene.events().await.len(), 1);
 	}
+}
+
+#[tokio::test]
+async fn a_receipt_never_places_someone_no_phone_vouches_for() {
+	let mut scene = Scene::new().await;
+	let id = scene
+		.open(|body| {
+			body["kind"] = "photo".into();
+			place(body);
+		})
+		.await;
+	let capture = scene.accept(&scene.ada, &id).await;
+	let step = capture.place.clone().unwrap();
+	scene
+		.check_in(&scene.ada, &capture.attempt_id, &step, 51.5008)
+		.await;
+	scene.film(&scene.ada, &capture, "image/jpeg").await;
+	scene.finish(&scene.ada, &id).await.unwrap();
+
+	// The same request on a server that insists on signed captures.
+	let required = [(
+		"VERILY_CAPTURE_SIGNATURE_MODE".to_owned(),
+		"required".to_owned(),
+	)];
+	scene.world.backend = verily_backend::BackendHandle::new(verily_backend::Backend::for_test(
+		scene.world.rewards.clone(),
+		std::sync::Arc::new(
+			verily_verification::Verification::from_env(&required.into(), false).unwrap(),
+		),
+		Some(scene.world.auth.clone()),
+		Some(scene.world.db.clone()),
+	));
+	let place = async || scene.claims(&id).await.1["checks"]["place"].clone();
+	assert_eq!(place().await, "notChecked");
+
+	let mut proof = Evidence::query()
+		.filter(|row| row.requirement_key.eq(step.clone()))
+		.one(&scene.db())
+		.await
+		.unwrap();
+	let window = CaptureWindowRow::query()
+		.filter(|row| row.requirement_id.eq(step.clone()))
+		.one(&scene.db())
+		.await
+		.unwrap();
+	let digest = proof.sha256_digest.clone().unwrap();
+	let request = verily_shared::capture_integrity_request_hash(
+		&capture.attempt_id,
+		&step,
+		&window.challenge,
+		&digest,
+	)
+	.unwrap();
+	let manifest =
+		verily_shared::capture_provenance_manifest(&capture.attempt_id, &step, &request, &digest)
+			.unwrap();
+	let signed = json!({
+		"observation": proof.capture_manifest.clone().unwrap(),
+		"manifest_b64": STANDARD.encode(manifest),
+	});
+	// A label is not enough without the window's own signature, nor the
+	// signature without a phone Verily trusts.
+	proof.provenance_level = "secure_enclave_attested".to_owned();
+	proof.save(&scene.db()).await.unwrap();
+	assert_eq!(place().await, "notChecked");
+	proof.provenance_level = "basic".to_owned();
+	proof.capture_manifest = Some(signed.to_string());
+	proof.capture_signature = Some("signature".to_owned());
+	proof.save(&scene.db()).await.unwrap();
+	assert_eq!(place().await, "notChecked");
+	proof.provenance_level = "secure_enclave_attested".to_owned();
+	proof.save(&scene.db()).await.unwrap();
+	assert_eq!(place().await, "inside");
 }
 
 #[tokio::test]
@@ -1089,6 +1220,47 @@ async fn a_late_request_expires_once_and_the_app_hears_it() {
 }
 
 #[tokio::test]
+async fn proof_sent_in_time_waits_out_a_safety_hold() {
+	let scene = Scene::new().await;
+	let id = scene
+		.open(|body| {
+			body["kind"] = "location".into();
+			place(body);
+		})
+		.await;
+	let capture = scene.accept(&scene.ada, &id).await;
+	scene
+		.check_in(&scene.ada, &capture.attempt_id, &capture.proof, 51.5008)
+		.await;
+	let mut case = NewModerationCaseRow {
+		reporter_id: scene.owner.account(),
+		owner_id: Some(scene.ada.account()),
+		target_kind: "account".to_owned(),
+		target_id: scene.ada.account().to_string(),
+		reason: "fraud".to_owned(),
+		holds_on_report: false,
+		status: "held".to_owned(),
+		notes: None,
+		assigned_moderator_id: None,
+	}
+	.insert(&scene.db())
+	.await
+	.unwrap();
+	scene.run_out(&id).await;
+	assert_eq!(scene.sweep().await, 0);
+	let early = scene.receipt(&id, &json!({})).await;
+	refused(early, StatusCode::CONFLICT, "not_ready").await;
+	assert_eq!(scene.row(&id).await.status, "accepted");
+	assert_eq!(scene.events().await.len(), 0);
+
+	case.status = "cleared".to_owned();
+	case.save(&scene.db()).await.unwrap();
+	assert_eq!(scene.sweep().await, 1);
+	assert_eq!(scene.claims(&id).await.1["status"], "verified");
+	assert_eq!(scene.events().await[0]["status"], "verified");
+}
+
+#[tokio::test]
 async fn asking_for_a_late_receipt_expires_the_request_without_the_sweep() {
 	let scene = Scene::new().await;
 	let id = scene.open(|_| {}).await;
@@ -1276,14 +1448,18 @@ async fn only_verily_hears_an_appeal_and_the_app_hears_its_new_outcome() {
 async fn a_private_action_cannot_be_reported_or_found_by_its_id() {
 	let scene = Scene::new().await;
 	let id = scene.open(|_| {}).await;
-	scene.accept(&scene.ada, &id).await;
-	let action = scene.row(&id).await.action_id.unwrap();
-	for who in [&scene.ada, &scene.owner] {
+	let attempt = scene.accept(&scene.ada, &id).await.attempt_id;
+	let action = scene.row(&id).await.action_id.unwrap().to_string();
+	for (who, kind, target) in [
+		(&scene.ada, "action", &action),
+		(&scene.owner, "action", &action),
+		(&scene.owner, "attempt", &attempt),
+	] {
 		let report = ReportContent {
-			target_kind: "action".to_owned(),
-			target_id: action.to_string(),
+			target_kind: kind.to_owned(),
+			target_id: target.clone(),
 			category: ReportCategory::Spam,
-			details: "A report about a private action.".to_owned(),
+			details: "A report about a private request.".to_owned(),
 		};
 		assert_not_found(scene.world.call(&who.identity, report).await);
 	}

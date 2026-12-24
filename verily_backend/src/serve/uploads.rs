@@ -12,8 +12,12 @@ use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Connection;
 use leptoskit_db::Db;
+use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Tx;
+use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
 use verily_api::MediaUploadConfirmed;
@@ -25,6 +29,7 @@ use verily_verification::evidence::Expectation;
 use verily_verification::evidence::Seal;
 use verily_verification::evidence::max_bytes;
 use verily_verification::evidence::media_type;
+use verily_verification::evidence::stored_for;
 use verily_verification::storage::StorageError;
 
 use super::Backend;
@@ -105,7 +110,6 @@ pub async fn request_media_upload(
 	} else {
 		require_daily_room(cx.tx(), participant, byte_length, now).await?;
 		Expectation::new(
-			&participant.to_string(),
 			&attempt.id.to_string(),
 			&requirement_key,
 			&Uuid::new_v4().to_string(),
@@ -236,13 +240,54 @@ async fn claim(
 	digest: &str,
 	version: &str,
 ) -> rpc::Result<Claim> {
-	require_active(system, participant).await?;
-	let mut row = EvidenceUploadReservationRow::query()
+	system
+		.transaction(async |tx| {
+			require_active(tx, participant).await?;
+			let attempt = own_reservation(tx, participant, id).await?.attempt_id;
+			// The limits below cover every recording of one proof, so the
+			// checks of an attempt are claimed one after another.
+			lock_attempt(tx, attempt).await?;
+			let row = own_reservation(tx, participant, id).await?;
+			claim_locked(tx, row, digest, version).await
+		})
+		.await
+}
+
+async fn own_reservation(
+	connection: &impl Read,
+	participant: Id<AuthAccount>,
+	id: Id<EvidenceUploadReservationRow>,
+) -> rpc::Result<EvidenceUploadReservationRow> {
+	EvidenceUploadReservationRow::query()
 		.filter(|row| row.id.eq(id) & row.participant_id.eq(participant))
-		.first(system)
+		.first(connection)
 		.await
 		.map_err(db)?
-		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
+		.ok_or_else(|| rpc::Error::not_found("notFound"))
+}
+
+/// SQLite holds its write lock from the start of a transaction, so only
+/// Postgres has a row to lock.
+async fn lock_attempt(tx: &Tx, attempt: Id<Attempt>) -> rpc::Result<()> {
+	if tx.dialect() == Dialect::Postgres {
+		Statement::new(
+			"SELECT id FROM attempts WHERE id = $1 FOR UPDATE",
+			vec![Value::Uuid(attempt.uuid())],
+		)
+		.reads::<Attempt>()
+		.fetch(tx)
+		.await
+		.map_err(db)?;
+	}
+	Ok(())
+}
+
+async fn claim_locked(
+	tx: &Tx,
+	mut row: EvidenceUploadReservationRow,
+	digest: &str,
+	version: &str,
+) -> rpc::Result<Claim> {
 	if row.confirmed_at.is_some() {
 		return if row.sha256_digest.as_deref() == Some(digest)
 			&& row.version_id.as_deref() == Some(version)
@@ -253,8 +298,8 @@ async fn claim(
 		};
 	}
 	open_attempt(
-		system,
-		participant,
+		tx,
+		row.participant_id,
 		&row.attempt_id.to_string(),
 		&row.requirement_id,
 	)
@@ -265,29 +310,16 @@ async fn claim(
 	if is_expired(&row, now) {
 		return Err(rpc::Error::invalid("uploadExpired"));
 	}
-	let recordings = recordings(system, row.attempt_id, &row.requirement_id).await?;
+	let recordings = recordings(tx, row.attempt_id, &row.requirement_id).await?;
 	if recordings.iter().any(|row| is_being_checked(row, now)) {
 		return Err(rpc::Error::conflict("uploadBeingChecked"));
 	}
 	if recordings.iter().map(|row| row.check_count).sum::<i64>() >= CHECKS_PER_PROOF {
 		return Err(rpc::Error::conflict("uploadLimit"));
 	}
-
-	// The count seen here is the claim. Two checks that read the same count
-	// cannot both change it.
-	let seen = row.check_count;
-	let claimed = EvidenceUploadReservationRow::update()
-		.filter(|row| row.id.eq(id) & row.confirmed_at.is_null() & row.check_count.eq(seen))
-		.set(|row| row.check_count, seen + 1)
-		.set(|row| row.check_started_at, Some(now))
-		.run(system)
-		.await
-		.map_err(db)?;
-	if claimed != 1 {
-		return Err(rpc::Error::conflict("uploadBeingChecked"));
-	}
-	row.check_count = seen + 1;
+	row.check_count += 1;
 	row.check_started_at = Some(now);
+	row.save(tx).await.map_err(db)?;
 	Ok(Claim::Check(row))
 }
 
@@ -377,20 +409,27 @@ async fn inspect(
 	Err(rpc::Error::invalid(refused))
 }
 
-/// What the stored object must be, from the reservation alone.
+/// What the stored object must be, from the reservation alone. One reserved
+/// before the path lost its account folder keeps the path it was given.
 fn expectation(row: &EvidenceUploadReservationRow) -> Option<Expectation> {
 	let (_, file) = row.object_key.rsplit_once('/')?;
 	let (recording, _) = file.split_once('.')?;
-	Expectation::new(
-		&row.participant_id.to_string(),
-		&row.attempt_id.to_string(),
-		&row.requirement_id,
+	let (attempt, requirement) = (row.attempt_id.to_string(), &row.requirement_id);
+	let mut expected = Expectation::new(
+		&attempt,
+		requirement,
 		recording,
 		&row.mime_type,
 		u64::try_from(row.max_byte_length).ok()?,
 	)
-	.ok()
-	.filter(|expected| expected.storage_path == row.object_key)
+	.ok()?;
+	if !stored_for(&row.object_key, &attempt, requirement)
+		|| !expected.storage_path.ends_with(&format!("/{file}"))
+	{
+		return None;
+	}
+	expected.storage_path.clone_from(&row.object_key);
+	Some(expected)
 }
 
 fn confirmed(

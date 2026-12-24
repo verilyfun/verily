@@ -13,7 +13,8 @@ services:
       - verily_data:/var/lib/postgresql
       - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d verily"]
+      # Over TCP: the image answers on its socket while it is still setting up.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d verily"]
       interval: 2s
       timeout: 5s
       retries: 15
@@ -30,12 +31,21 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:${VERILY_KIT_PORT:-8184}:8184"
+    # The limits LeptosKit Cloud runs the container under.
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       VERILY_BIND_ADDRESS: "0.0.0.0"
       VERILY_PORT: "8184"
       VERILY_AUTH_ORIGIN:
       DATABASE_URL: "postgres://postgres@postgres:5432/verily"
       AUTH_ENCRYPTION_KEYS:
+      VERILY_RESEND_API_KEY:
       VERILY_ABUSE_RISK_SALT:
       VERILY_RECEIPT_SIGNING_PRIVATE_KEY:
       VERILY_WEBHOOK_SIGNING_MASTER_KEY:
