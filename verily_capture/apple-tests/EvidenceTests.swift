@@ -82,7 +82,7 @@ struct EvidenceTests {
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
         let stamp = formatter.string(from: Date().addingTimeInterval(-2))
-        return "https://s3.us-west-004.backblazeb2.com/test/evidence/a/b/\(name).png?"
+        return "https://s3.us-west-004.backblazeb2.com/test/action-evidence/a/b/c/\(name).png?"
             + "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=\(stamp)&X-Amz-Expires=300"
             + "&X-Amz-Credential=example%2F\(stamp.prefix(8))%2Fus-west-004%2Fs3%2Faws4_request"
             + "&X-Amz-SignedHeaders=host&versionId=v1&X-Amz-Signature=" + String(repeating: "a", count: 64)
@@ -106,7 +106,7 @@ struct EvidenceTests {
             precondition(decoded.kind == kind && decoded.url.absoluteString == url)
             precondition(decoded.expires == Date(timeIntervalSince1970: Double(deadline) / 1000))
         }
-        let unsigned = "http://127.0.0.1:8184/_verily/local-evidence/evidence/a/b/file.png?versionId=v1"
+        let unsigned = "http://127.0.0.1:8184/_verily/local-evidence/action-evidence/a/b/c/file.png?versionId=v1"
         let expiring = unsigned + "&expires=\(deadline)"
         let local = expiring + "&signature=-_" + String(repeating: "a", count: 41)
         var bad = [wire(url, 3), wire(url, 0, 0), wire(url, 0, .max), wire(url).dropLast(), wire(url) + [0],
@@ -124,7 +124,7 @@ struct EvidenceTests {
             ("b2.com", "b2.com:8080"), ("b2.com", "example.net"), ("/a/", "/%2e%2e/"),
             ("versionId=v1", "versionId="), ("versionId=v1", "versionId=null"), ("versionId=v1&", ""),
             ("X-Amz-Signature", "unsigned"), ("Expires=300", "Expires=1"), ("SHA256", "SHA1"),
-            (".png", ".m3u8"), ("s3.", "%733.")
+            (".png", ".m3u8"), ("s3.", "%733."), ("action-evidence", "evidence")
         ] {
             bad.append(wire(url.replacingOccurrences(of: before, with: after)))
         }
