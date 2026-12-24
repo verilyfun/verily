@@ -475,16 +475,22 @@ async fn assess_evidence(
 	// The replay judges exactly the sealed bytes. What the phone reported is
 	// never an input.
 	let replayed = if let Some(check) = requirement.local_check.clone() {
-		Some(replay_local_check(backend, check, bytes, mime_type).await)
+		let allowed = (
+			positive_seconds(requirement.min_duration_seconds),
+			positive_seconds(requirement.max_duration_seconds),
+		);
+		Some(replay_local_check(backend, check, allowed, bytes, mime_type).await)
 	} else {
 		drop(bytes);
 		None
 	};
 	if let Some(replayed) = &replayed
 		&& !asks_for_more(&requirement)
-		&& let Some(decision) = replayed.decision(evidence.id)
 	{
-		return (decision, vec![replayed.vote(evidence.id)]);
+		return (
+			replayed.decision(evidence.id),
+			vec![replayed.vote(evidence.id)],
+		);
 	}
 
 	let (decision, mut votes) = assess_with_models(
@@ -494,12 +500,13 @@ async fn assess_evidence(
 		requirement,
 		bound_spoken,
 		(storage_path, version_id),
+		replayed.as_ref().and_then(Replayed::seconds),
 	)
 	.await;
 	let Some(replayed) = replayed else {
 		return (decision, votes);
 	};
-	let decision = replayed.weigh(decision, !votes.is_empty());
+	let decision = replayed.weigh(decision);
 	votes.insert(0, replayed.vote(evidence.id));
 	(decision, votes)
 }
@@ -517,6 +524,7 @@ fn asks_for_more(requirement: &ActionRequirementView) -> bool {
 async fn replay_local_check(
 	backend: &BackendHandle,
 	check: ActionLocalCheck,
+	allowed: (Option<u32>, Option<u32>),
 	bytes: Vec<u8>,
 	mime_type: String,
 ) -> Replayed {
@@ -541,6 +549,7 @@ async fn replay_local_check(
 	}
 	Replayed {
 		check,
+		allowed,
 		replay,
 		took: started.elapsed(),
 	}
@@ -555,6 +564,7 @@ async fn assess_with_models(
 	requirement: ActionRequirementView,
 	bound_spoken: Option<SpokenChallengeRow>,
 	(storage_path, version_id): (&str, &str),
+	duration_seconds: Option<u32>,
 ) -> (NewEvidenceDecision, Vec<NewEvidenceVerificationVoteRow>) {
 	let issued_url = backend
 		.0
@@ -565,8 +575,9 @@ async fn assess_with_models(
 
 	let verification = backend.0.verification.clone();
 	let timeout = verification.config().timeout;
-	// A rule without words of its creator's gets the server's, so that the
-	// models have something to look for when the replay cannot decide.
+	// A rule that adds only a spoken word to its local check has no words of
+	// its creator's. The models get the server's, so that they know what the
+	// recording is meant to show.
 	let verification_prompt = requirement
 		.verification_prompt
 		.filter(|prompt| !prompt.trim().is_empty())
@@ -602,7 +613,7 @@ async fn assess_with_models(
 			policy,
 			kind,
 			mime_type: &mime_type,
-			duration_seconds: None,
+			duration_seconds,
 			min_duration_seconds,
 			max_duration_seconds,
 			minimum_confidence,

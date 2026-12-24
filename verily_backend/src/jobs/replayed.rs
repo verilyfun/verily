@@ -12,38 +12,88 @@ use crate::schema::Evidence;
 use crate::schema::NewEvidenceDecision;
 use crate::schema::NewEvidenceVerificationVoteRow;
 
+/// What a phone's own timer can differ from the length measured here.
+const LENGTH_LEEWAY: Duration = Duration::from_secs(1);
+const WRONG_LENGTH: &str = "media_duration_out_of_range";
+/// The reason when no model was there to ask.
+const NO_VERIFIER: &str = "media_verifier_unavailable";
+
 /// One finished replay, with the rule it answers.
 pub(super) struct Replayed {
 	pub(super) check: ActionLocalCheck,
+	/// The shortest and longest recording the rule allows, in seconds.
+	pub(super) allowed: (Option<u32>, Option<u32>),
 	pub(super) replay: LocalCheckReplay,
 	pub(super) took: Duration,
 }
 
 impl Replayed {
 	/// The decision, for a rule that asks for nothing but its local check.
-	/// `None` when the replay could not run.
-	pub(super) fn decision(&self, evidence: Id<Evidence>) -> Option<NewEvidenceDecision> {
-		let (status, reason_code, summary) = if self.replay.matched(&self.check)? {
-			(
+	pub(super) fn decision(&self, evidence: Id<Evidence>) -> NewEvidenceDecision {
+		let (status, reason_code, summary) = match self.objection() {
+			None => (
 				"accepted",
 				local_check::MATCHED,
 				"Proof matched the required check.",
-			)
-		} else {
-			(
+			),
+			Some(local_check::NOT_MATCHED) => (
 				"rejected",
 				local_check::NOT_MATCHED,
 				"Proof did not match the required visual or audio check.",
-			)
+			),
+			Some(reason_code) => return self.for_a_person(evidence, reason_code),
 		};
-		Some(NewEvidenceDecision {
+		NewEvidenceDecision {
 			evidence_id: evidence,
 			status: status.to_owned(),
 			verifier_type: local_check::VERIFIER.to_owned(),
 			reason_code: reason_code.to_owned(),
 			summary: summary.to_owned(),
 			reviewed_by: None,
-		})
+		}
+	}
+
+	/// Why this proof cannot be accepted without a person, whatever a model
+	/// says. A replay that could not run is one of the reasons. Otherwise a
+	/// file it cannot read would be a way around the check.
+	fn objection(&self) -> Option<&'static str> {
+		match self.replay.matched(&self.check) {
+			None => Some(local_check::REPLAY_UNAVAILABLE),
+			Some(false) => Some(local_check::NOT_MATCHED),
+			Some(true) if self.has_wrong_length() => Some(WRONG_LENGTH),
+			Some(true) => None,
+		}
+	}
+
+	/// The recording's length to the nearest second.
+	pub(super) fn seconds(&self) -> Option<u32> {
+		let length = self.replay.length()? + Duration::from_millis(500);
+		u32::try_from(length.as_secs()).ok()
+	}
+
+	fn has_wrong_length(&self) -> bool {
+		let Some(length) = self.replay.length() else {
+			return false;
+		};
+		let seconds = |limit: u32| Duration::from_secs(limit.into());
+		let (shortest, longest) = self.allowed;
+		shortest.is_some_and(|limit| length + LENGTH_LEEWAY < seconds(limit))
+			|| longest.is_some_and(|limit| length > seconds(limit) + LENGTH_LEEWAY)
+	}
+
+	fn for_a_person(&self, evidence: Id<Evidence>, reason_code: &str) -> NewEvidenceDecision {
+		let verifier_type = match self.replay {
+			LocalCheckReplay::Scored { .. } => local_check::VERIFIER,
+			LocalCheckReplay::Unavailable(_) => "manual-review-fallback",
+		};
+		NewEvidenceDecision {
+			evidence_id: evidence,
+			status: "manual_review".to_owned(),
+			verifier_type: verifier_type.to_owned(),
+			reason_code: reason_code.to_owned(),
+			summary: "A person will check this proof.".to_owned(),
+			reviewed_by: None,
+		}
 	}
 
 	/// The replay's own vote, kept beside whatever decides the proof.
@@ -56,7 +106,7 @@ impl Replayed {
 		};
 		let error_code = match self.replay {
 			LocalCheckReplay::Unavailable(reason) => Some(reason.code().to_owned()),
-			LocalCheckReplay::Scored(_) => None,
+			LocalCheckReplay::Scored { .. } => None,
 		};
 		NewEvidenceVerificationVoteRow {
 			evidence_id: evidence,
@@ -76,25 +126,15 @@ impl Replayed {
 		}
 	}
 
-	/// Holds the AI policy's decision against the replay. `asked` is whether
-	/// any model voted.
-	pub(super) fn weigh(
-		&self,
-		mut decision: NewEvidenceDecision,
-		asked: bool,
-	) -> NewEvidenceDecision {
-		match self.replay.matched(&self.check) {
-			// Both have to be satisfied. When they disagree, a person looks.
-			Some(false) if decision.status == "accepted" => NewEvidenceDecision {
-				status: "manual_review".to_owned(),
-				verifier_type: local_check::VERIFIER.to_owned(),
-				reason_code: local_check::NOT_MATCHED.to_owned(),
-				summary: "A person will check this proof.".to_owned(),
-				..decision
-			},
-			None if decision.status == "manual_review" && !asked => {
-				local_check::REPLAY_UNAVAILABLE.clone_into(&mut decision.reason_code);
-				decision
+	/// Holds the AI policy's decision against the replay. Both have to be
+	/// satisfied, so a person looks when only the models are.
+	pub(super) fn weigh(&self, decision: NewEvidenceDecision) -> NewEvidenceDecision {
+		let undecided = decision.status == "manual_review" && decision.reason_code == NO_VERIFIER;
+		match self.objection() {
+			// Any other reason for a review comes from the models or the input
+			// policy, and the reviewer has to see it.
+			Some(reason_code) if decision.status == "accepted" || undecided => {
+				self.for_a_person(decision.evidence_id, reason_code)
 			}
 			_ => decision,
 		}
@@ -108,7 +148,7 @@ mod tests {
 
 	use super::*;
 
-	fn replayed(replay: LocalCheckReplay) -> Replayed {
+	fn thumbs_up(replay: LocalCheckReplay) -> Replayed {
 		Replayed {
 			check: ActionLocalCheck {
 				task: LocalCheckTask::Gesture,
@@ -116,56 +156,112 @@ mod tests {
 				min_score: 0.6,
 				min_frames: 1,
 			},
+			allowed: (Some(5), Some(20)),
 			replay,
 			took: Duration::from_millis(12),
 		}
 	}
 
-	fn models(status: &str) -> NewEvidenceDecision {
+	fn scored(score: f32, millis: Option<u64>) -> Replayed {
+		thumbs_up(LocalCheckReplay::Scored {
+			scores: vec![score],
+			length: millis.map(Duration::from_millis),
+		})
+	}
+
+	fn silent() -> Replayed {
+		thumbs_up(LocalCheckReplay::Unavailable(Unavailable::MediaDecode))
+	}
+
+	fn evidence() -> Id<Evidence> {
+		Id::from_uuid(uuid::Uuid::nil())
+	}
+
+	fn models(status: &str, reason_code: &str) -> NewEvidenceDecision {
 		NewEvidenceDecision {
-			evidence_id: Id::from_uuid(uuid::Uuid::nil()),
+			evidence_id: evidence(),
 			status: status.into(),
 			verifier_type: "openrouter-single-model".into(),
-			reason_code: "from_the_models".into(),
+			reason_code: reason_code.into(),
 			summary: String::new(),
 			reviewed_by: None,
 		}
 	}
 
+	fn outcome(decision: &NewEvidenceDecision) -> (&str, &str) {
+		(&decision.status, &decision.reason_code)
+	}
+
 	#[test]
-	fn a_model_cannot_accept_what_the_replay_did_not_find() {
-		let missed = replayed(LocalCheckReplay::Scored(vec![0.2]));
-		let decision = missed.weigh(models("accepted"), true);
-		assert_eq!(decision.status, "manual_review");
-		assert_eq!(decision.verifier_type, "mediapipe-local-check");
-		assert_eq!(decision.reason_code, "local_check_not_matched");
-		for status in ["rejected", "manual_review"] {
-			let kept = missed.weigh(models(status), true);
-			assert_eq!(
-				(kept.status.as_str(), kept.reason_code.as_str()),
-				(status, "from_the_models")
-			);
+	fn a_model_cannot_accept_what_the_replay_did_not_confirm() {
+		for (replayed, reason) in [
+			(scored(0.2, Some(9_000)), "local_check_not_matched"),
+			(scored(0.9, Some(3_000)), "media_duration_out_of_range"),
+			(silent(), "mp_replay_unavailable"),
+		] {
+			let held = replayed.weigh(models("accepted", "media_requirements_met"));
+			assert_eq!(outcome(&held), ("manual_review", reason));
+			// With no model to ask, the reviewer still learns what the replay saw.
+			let held = replayed.weigh(models("manual_review", "media_verifier_unavailable"));
+			assert_eq!(outcome(&held), ("manual_review", reason));
+			// Nothing else is replaced, least of all a warning about the input.
+			for (status, reason) in [
+				("rejected", "media_requirements_not_met"),
+				("manual_review", "media_security_review_required"),
+				("manual_review", "media_verifier_uncertain"),
+			] {
+				let kept = replayed.weigh(models(status, reason));
+				assert_eq!(outcome(&kept), (status, reason));
+			}
 		}
 	}
 
 	#[test]
 	fn a_match_never_turns_the_models_answer_into_an_acceptance() {
-		let found = replayed(LocalCheckReplay::Scored(vec![0.9]));
-		for status in ["accepted", "rejected", "manual_review"] {
-			assert_eq!(found.weigh(models(status), true).status, status);
+		let found = scored(0.9, Some(9_000));
+		for (status, reason) in [
+			("accepted", "media_requirements_met"),
+			("rejected", "media_requirements_not_met"),
+			("manual_review", "media_verifier_unavailable"),
+		] {
+			let kept = found.weigh(models(status, reason));
+			assert_eq!(outcome(&kept), (status, reason));
 		}
 	}
 
 	#[test]
-	fn the_models_decide_when_the_replay_could_not_run() {
-		let silent = replayed(LocalCheckReplay::Unavailable(Unavailable::MediaDecode));
-		assert!(silent.decision(models("accepted").evidence_id).is_none());
-		let kept = silent.weigh(models("accepted"), true);
-		assert_eq!(kept.status, "accepted");
-		// Only when nobody was asked is the missing replay the reason.
-		let unsure = silent.weigh(models("manual_review"), true);
-		assert_eq!(unsure.reason_code, "from_the_models");
-		let nobody = silent.weigh(models("manual_review"), false);
-		assert_eq!(nobody.reason_code, "mp_replay_unavailable");
+	fn a_replay_that_could_not_run_accepts_and_rejects_nothing() {
+		let decision = silent().decision(evidence());
+		assert_eq!(
+			outcome(&decision),
+			("manual_review", "mp_replay_unavailable")
+		);
+		assert_eq!(decision.verifier_type, "manual-review-fallback");
+	}
+
+	#[test]
+	fn a_recording_of_the_wrong_length_waits_for_a_person() {
+		let accepted = ("accepted", "local_check_matched");
+		let held = ("manual_review", "media_duration_out_of_range");
+		for (millis, expected) in [
+			(Some(3_900), held),
+			// A phone that stopped at exactly five seconds can write a little less.
+			(Some(4_900), accepted),
+			(Some(20_600), accepted),
+			(Some(21_100), held),
+			// A photo has no length.
+			(None, accepted),
+		] {
+			let decision = scored(0.9, millis).decision(evidence());
+			assert_eq!(outcome(&decision), expected, "{millis:?}");
+		}
+		assert_eq!(scored(0.9, Some(4_900)).seconds(), Some(5));
+		assert_eq!(scored(0.9, None).seconds(), None);
+		let mut anything = scored(0.9, Some(900_000));
+		anything.allowed = (None, None);
+		assert_eq!(outcome(&anything.decision(evidence())), accepted);
+		// What the replay did not find is refused, however long it runs.
+		let missed = scored(0.2, Some(900_000)).decision(evidence());
+		assert_eq!(outcome(&missed), ("rejected", "local_check_not_matched"));
 	}
 }

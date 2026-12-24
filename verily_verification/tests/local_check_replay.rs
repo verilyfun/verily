@@ -78,7 +78,7 @@ fn rule(task: LocalCheckTask, label: &str, min_score: f64, min_frames: i64) -> A
 /// the rule was met.
 async fn matches(check: ActionLocalCheck, media: &Path, mime_type: &str) -> bool {
 	let replay = replayer().replay(&check, media, mime_type).await;
-	let LocalCheckReplay::Scored(scores) = &replay else {
+	let LocalCheckReplay::Scored { scores, .. } = &replay else {
 		panic!("the replay did not run: {replay:?}");
 	};
 	let passing = scores.iter().filter(|s| f64::from(**s) >= check.min_score);

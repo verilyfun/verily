@@ -526,27 +526,35 @@ evidence, in its own process, and that replay is what decides.
   re-checked; bytes that differ or cannot be read go straight to a person as
   `media_unavailable`) and decodes them with ffmpeg: a photo is one frame, a
   video 30 evenly spaced frames scaled to at most 640 px, audio 16 kHz mono PCM
-  capped at 300 s. ffmpeg runs with argument lists, no network, 20 seconds for
-  each run and 90 seconds in total, bounded output, and a private temp
-  directory that is always deleted.
+  of which at most 302 s is read. In a file with several video tracks, the
+  track that is measured is the one that is judged. ffmpeg runs with argument
+  lists, no network, 20 seconds for each run and 90 seconds in total, bounded
+  output, and a private temp directory that is always deleted.
 - **Decision.** When the rule asks for nothing else, the replay decides with
   `verifierType = mediapipe-local-check`: accepted (`local_check_matched`) when
   at least `minFrames` frames score at least `minScore` for the label,
   otherwise rejected (`local_check_not_matched`).
+- **Length.** The replay also measures the recording. A match in a recording
+  that is more than a second shorter or longer than the rule allows goes to a
+  person (`media_duration_out_of_range`).
 - **Vote.** Every replay is also kept as a vote with the model id, the model's
   SHA-256, the best score as its confidence, and how long it took.
 - **More than a label.** A model that knows labels cannot hear a spoken word or
   judge what a creator described. When the rule has either, the replay is a
-  vote and the AI policy or a person decides. A model that accepts proof the
-  replay did not match does not settle it: a person looks
-  (`local_check_not_matched`).
-- **No runtime, no shortcut.** When the replay cannot run, the rule's AI policy
-  decides, with a prompt the server writes from the label when the creator
-  wrote none. When no AI model was asked either, a person decides and the
-  reason is `mp_replay_unavailable`. The vote keeps the exact cause:
-  `mp_runtime_unavailable`, `mp_model_download_failed`,
-  `mp_model_digest_mismatch`, `mp_evidence_unreadable`,
-  `mp_decoder_unavailable`, `mp_media_decode_failed`, or `mp_replay_failed`.
+  vote and the AI policy or a person decides. An acceptance needs both: when
+  the AI policy accepts proof that the replay did not match, that has the wrong
+  length, or that could not be replayed, a person looks instead. They see the
+  replay's reason, also when no AI model was there to ask. A warning about the
+  proof or the prompt itself (`media_security_review_required`) is never
+  replaced.
+- **No replay, no acceptance.** Without a replay nothing is accepted
+  automatically, so a file that is too large or cannot be decoded is not a way
+  around the check. A rule with nothing but a local check goes to a person with
+  the reason `mp_replay_unavailable`, and no AI model is asked. The replay's
+  vote is kept either way, with the exact cause: `mp_runtime_unavailable`,
+  `mp_model_download_failed`, `mp_model_digest_mismatch`,
+  `mp_evidence_unreadable`, `mp_decoder_unavailable`, `mp_media_decode_failed`,
+  or `mp_replay_failed`.
 - **The phone is never asked.** The app does not run the check while the person
   captures, so it cannot yet say "we can't see your thumb". Whatever a phone
   reports would be advice to the person, never an input to the decision.

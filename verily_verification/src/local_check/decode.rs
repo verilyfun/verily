@@ -20,8 +20,13 @@ use super::Unavailable;
 
 /// What the sound model listens at.
 pub(super) const SAMPLE_RATE: u32 = 16_000;
-/// The longest recording a rule may ask for.
-const MAX_AUDIO_SECONDS: usize = 300;
+/// Past the five minutes a rule may ask for, so that a recording that is too
+/// long is measured as too long.
+const MAX_AUDIO_SECONDS: usize = 302;
+/// The first video track that is not a cover picture. The track that is
+/// measured has to be the track that is judged, and left alone `ffmpeg` picks
+/// the one with the most pixels.
+const VIDEO_TRACK: &str = "V:0";
 /// The longest side of a frame the picture models see.
 const MAX_SIDE: usize = 640;
 /// The largest picture that is decoded at all, above any phone's camera.
@@ -33,30 +38,36 @@ const RUN_LIMIT: Duration = Duration::from_secs(20);
 /// Every run for one proof, well inside the job's five-minute lease.
 const TOTAL_LIMIT: Duration = Duration::from_secs(90);
 
-/// The photo, or frames spread evenly over the whole video, upright and at
-/// most 640 pixels on the longer side.
-pub(super) async fn frames(media: &Path, photo: bool) -> Result<Vec<MpImage>, Unavailable> {
+/// The photo, upright and at most 640 pixels on the longer side.
+pub(super) async fn photo(media: &Path) -> Result<MpImage, Unavailable> {
+	// A phone can store one photo as many tiles, so `ffmpeg` chooses here.
+	frame_at(media, None, Instant::now() + TOTAL_LIMIT)
+		.await?
+		.ok_or(Unavailable::MediaDecode)
+}
+
+/// Frames spread evenly over the whole video, upright and at most 640 pixels
+/// on the longer side, and its length.
+pub(super) async fn video(media: &Path) -> Result<(Vec<MpImage>, Duration), Unavailable> {
 	let deadline = Instant::now() + TOTAL_LIMIT;
-	let times = if photo {
-		vec![0.0]
-	} else {
-		sample_times(video_seconds(media, deadline).await?)
-	};
+	let length = video_length(media, deadline).await?;
+	let times = sample_times(length.as_secs_f64());
 	let mut frames = Vec::with_capacity(times.len());
 	for time in times {
 		// A video can still end before its last packet says it does.
-		if let Some(frame) = frame_at(media, time, deadline).await? {
+		if let Some(frame) = frame_at(media, Some(time), deadline).await? {
 			frames.push(frame);
 		}
 	}
 	if frames.is_empty() {
 		return Err(Unavailable::MediaDecode);
 	}
-	Ok(frames)
+	Ok((frames, length))
 }
 
-/// Mono sound at [`SAMPLE_RATE`], at most five minutes of it.
-pub(super) async fn audio(media: &Path) -> Result<Vec<f32>, Unavailable> {
+/// Mono sound at [`SAMPLE_RATE`], and its length. Sound after
+/// [`MAX_AUDIO_SECONDS`] is not read.
+pub(super) async fn audio(media: &Path) -> Result<(Vec<f32>, Duration), Unavailable> {
 	let seconds = MAX_AUDIO_SECONDS.to_string();
 	let rate = SAMPLE_RATE.to_string();
 	let mut arguments = input(media);
@@ -68,10 +79,9 @@ pub(super) async fn audio(media: &Path) -> Result<Vec<f32>, Unavailable> {
 	if samples.is_empty() {
 		return Err(Unavailable::MediaDecode);
 	}
-	Ok(samples
-		.iter()
-		.map(|bytes| f32::from_le_bytes(*bytes))
-		.collect())
+	let length = Duration::from_secs(samples.len() as u64) / SAMPLE_RATE;
+	let samples = samples.iter().map(|bytes| f32::from_le_bytes(*bytes));
+	Ok((samples.collect(), length))
 }
 
 fn input(media: &Path) -> Vec<&OsStr> {
@@ -92,7 +102,7 @@ fn input(media: &Path) -> Vec<&OsStr> {
 /// The middle of each of [`MAX_FRAMES`] equal parts of the video, so that the
 /// beginning and the end both count and a dark first frame does not.
 fn sample_times(seconds: f64) -> Vec<f64> {
-	if !seconds.is_finite() || seconds <= 0.0 {
+	if seconds <= 0.0 {
 		return vec![0.0];
 	}
 	(0..MAX_FRAMES)
@@ -102,11 +112,11 @@ fn sample_times(seconds: f64) -> Vec<f64> {
 
 /// The time from the first frame to the last. A recording from a browser has
 /// no length in its header, so this reads the packets instead.
-async fn video_seconds(media: &Path, deadline: Instant) -> Result<f64, Unavailable> {
+async fn video_length(media: &Path, deadline: Instant) -> Result<Duration, Unavailable> {
 	let mut arguments = ["-v", "error", "-protocol_whitelist", "file"]
 		.map(OsStr::new)
 		.to_vec();
-	arguments.extend(["-select_streams", "v:0"].map(OsStr::new));
+	arguments.extend(["-select_streams", VIDEO_TRACK].map(OsStr::new));
 	arguments.extend(["-show_entries", "packet=pts_time"].map(OsStr::new));
 	arguments.extend(["-of", "csv=print_section=0"].map(OsStr::new));
 	arguments.push(media.as_os_str());
@@ -119,26 +129,32 @@ async fn video_seconds(media: &Path, deadline: Instant) -> Result<f64, Unavailab
 		.fold((f64::INFINITY, f64::NEG_INFINITY), |(first, last), time| {
 			(first.min(time), last.max(time))
 		});
-	if first > last {
-		return Err(Unavailable::MediaDecode);
-	}
-	Ok(last - first)
+	// Without a single packet the last is before the first, which is no length.
+	Duration::try_from_secs_f64(last - first).map_err(|_| Unavailable::MediaDecode)
 }
 
-/// `ffmpeg` turns the picture upright and says how large it came out, which
-/// the size stored in the file does not when a phone was held sideways.
+/// The frame at `time` in a video, or the photo. `ffmpeg` turns the picture
+/// upright and says how large it came out, which the size stored in the file
+/// does not when a phone was held sideways.
 async fn frame_at(
 	media: &Path,
-	time: f64,
+	time: Option<f64>,
 	deadline: Instant,
 ) -> Result<Option<MpImage>, Unavailable> {
-	let time = format!("{time:.3}");
+	let time = time.map(|time| format!("{time:.3}"));
+	let track = format!("0:{VIDEO_TRACK}");
 	let scale = format!(
 		"scale=w='min({MAX_SIDE},iw)':h='min({MAX_SIDE},ih)':\
 		 force_original_aspect_ratio=decrease:force_divisible_by=2"
 	);
-	let mut arguments = ["-ss", &time].map(OsStr::new).to_vec();
+	let mut arguments = Vec::new();
+	if let Some(time) = &time {
+		arguments.extend(["-ss", time].map(OsStr::new));
+	}
 	arguments.extend(input(media));
+	if time.is_some() {
+		arguments.extend(["-map", &track].map(OsStr::new));
+	}
 	arguments.extend(["-frames:v", "1", "-an", "-vf", &scale].map(OsStr::new));
 	arguments.extend(["-c:v", "ppm", "-pix_fmt", "rgb24"].map(OsStr::new));
 	arguments.extend(["-f", "image2pipe", "pipe:1"].map(OsStr::new));
@@ -243,6 +259,8 @@ mod tests {
 		}
 	}
 
+	/// A few frames of a video, which can go missing at its end.
+	const FRAMES: Duration = Duration::from_millis(200);
 	const PATTERN: &str = "testsrc=size=1280x720:rate=15:duration=3";
 
 	fn size(frame: &MpImage) -> (u32, u32) {
@@ -270,8 +288,12 @@ mod tests {
 				"yuv420p",
 			],
 		);
-		let seen = frames(&video, false).await.unwrap();
+		let (seen, length) = super::video(&video).await.unwrap();
 		assert_eq!(seen.len(), 30);
+		assert!(
+			length.abs_diff(Duration::from_secs(30)) < FRAMES,
+			"{length:?}"
+		);
 		let bright = seen.iter().filter(|frame| frame.data()[0] > 200).count();
 		assert_eq!(bright, 10, "a third of the video is white");
 	}
@@ -294,7 +316,45 @@ mod tests {
 				"webm",
 			],
 		);
-		assert_eq!(frames(&video, false).await.unwrap().len(), 30);
+		let (seen, length) = super::video(&video).await.unwrap();
+		assert_eq!(seen.len(), 30);
+		assert!(
+			length.abs_diff(Duration::from_secs(3)) < FRAMES,
+			"{length:?}"
+		);
+	}
+
+	/// A file can hold a short plain track beside a long, larger one. Judging
+	/// one and measuring the other would let the second stand in for the first.
+	#[tokio::test]
+	async fn the_track_that_is_measured_is_the_track_that_is_judged() {
+		let folder = Folder::new("tracks");
+		let two = folder.render(
+			"two.mp4",
+			&[
+				"-f",
+				"lavfi",
+				"-i",
+				"color=black:size=160x120:rate=15:duration=2",
+				"-f",
+				"lavfi",
+				"-i",
+				"color=white:size=640x480:rate=15:duration=8",
+				"-map",
+				"0:v",
+				"-map",
+				"1:v",
+				"-pix_fmt",
+				"yuv420p",
+			],
+		);
+		let (seen, length) = super::video(&two).await.unwrap();
+		assert!(
+			length.abs_diff(Duration::from_secs(2)) < FRAMES,
+			"{length:?}"
+		);
+		assert!(seen.iter().all(|frame| size(frame) == (160, 120)));
+		assert!(seen.iter().all(|frame| frame.data()[0] < 50));
 	}
 
 	#[tokio::test]
@@ -304,7 +364,7 @@ mod tests {
 			"wide.mp4",
 			&["-f", "lavfi", "-i", PATTERN, "-pix_fmt", "yuv420p"],
 		);
-		assert_eq!(size(&frames(&wide, false).await.unwrap()[0]), (640, 360));
+		assert_eq!(size(&super::video(&wide).await.unwrap().0[0]), (640, 360));
 
 		// A phone held upright stores a sideways picture and a note to turn it.
 		let turned = folder.render(
@@ -318,7 +378,7 @@ mod tests {
 				"copy",
 			],
 		);
-		assert_eq!(size(&frames(&turned, false).await.unwrap()[0]), (360, 640));
+		assert_eq!(size(&super::video(&turned).await.unwrap().0[0]), (360, 640));
 
 		let small = folder.render(
 			"small.png",
@@ -331,13 +391,12 @@ mod tests {
 				"1",
 			],
 		);
-		let photo = frames(&small, true).await.unwrap();
-		assert_eq!(photo.len(), 1);
-		assert_eq!(size(&photo[0]), (200, 100), "a small photo is not enlarged");
+		let photo = photo(&small).await.unwrap();
+		assert_eq!(size(&photo), (200, 100), "a small photo is not enlarged");
 	}
 
 	#[tokio::test]
-	async fn sound_is_mono_at_the_models_rate_and_stops_at_five_minutes() {
+	async fn sound_is_mono_at_the_models_rate_and_knows_when_it_is_too_long() {
 		let folder = Folder::new("sound");
 		let short = folder.render(
 			"short.wav",
@@ -350,7 +409,8 @@ mod tests {
 				"2",
 			],
 		);
-		assert_eq!(audio(&short).await.unwrap().len(), 32_000);
+		let (samples, length) = audio(&short).await.unwrap();
+		assert_eq!((samples.len(), length.as_secs()), (32_000, 2));
 
 		let long = folder.render(
 			"long.m4a",
@@ -361,7 +421,8 @@ mod tests {
 				"sine=frequency=440:sample_rate=16000:duration=310",
 			],
 		);
-		assert_eq!(audio(&long).await.unwrap().len(), 300 * 16_000);
+		let (samples, length) = audio(&long).await.unwrap();
+		assert_eq!((samples.len(), length.as_secs()), (302 * 16_000, 302));
 	}
 
 	#[tokio::test]
@@ -369,7 +430,8 @@ mod tests {
 		let folder = Folder::new("hostile");
 		let junk = folder.0.join("junk.mp4");
 		std::fs::write(&junk, b"not a video").unwrap();
-		assert_eq!(frames(&junk, false).await, Err(Unavailable::MediaDecode));
+		assert_eq!(video(&junk).await, Err(Unavailable::MediaDecode));
+		assert_eq!(photo(&junk).await, Err(Unavailable::MediaDecode));
 		assert_eq!(audio(&junk).await, Err(Unavailable::MediaDecode));
 
 		// A playlist would have the decoder fetch whatever address it names.
@@ -382,7 +444,8 @@ mod tests {
 			format!("#EXTM3U\n#EXTINF:1,\nhttp://{address}/secret.ts\n#EXT-X-ENDLIST\n"),
 		)
 		.unwrap();
-		assert!(frames(&playlist, false).await.is_err());
+		assert!(video(&playlist).await.is_err());
+		assert!(photo(&playlist).await.is_err());
 		assert!(listener.accept().is_err(), "the decoder called out");
 	}
 
@@ -416,6 +479,5 @@ mod tests {
 		assert_eq!(times.len(), 30);
 		assert!((times[0] - 0.5).abs() < 1e-9 && (times[29] - 29.5).abs() < 1e-9);
 		assert_eq!(sample_times(0.0), [0.0]);
-		assert_eq!(sample_times(f64::NAN), [0.0]);
 	}
 }
