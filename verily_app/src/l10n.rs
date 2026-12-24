@@ -435,6 +435,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Allow open actions only`
 	fn agent_allow_catalogue(&self) -> &'static str;
+	/// Button that lets an agent prepare actions for the person to confirm.
+	///
+	/// `Allow preparing actions`
+	fn agent_allow_create(&self) -> &'static str;
 	/// Grant access to actions and attempt summaries.
 	///
 	/// `Allow actions and my progress`
@@ -451,6 +455,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Connect an agent?`
 	fn agent_consent(&self) -> &'static str;
+	/// What an agent that prepares actions can do, on the consent page and in Settings.
+	///
+	/// `Prepare actions for you and read the ones you made. It can also read open actions and summaries of your own attempts.`
+	fn agent_create(&self) -> &'static str;
+	/// Limits of an agent that prepares actions, on the consent page.
+	///
+	/// `Nothing it prepares happens until you confirm it on your phone. It can’t see proof or spend money. You can disconnect it in Settings.`
+	fn agent_create_limits(&self) -> &'static str;
 	/// Warning when a callback goes to the device.
 	///
 	/// `Another app on this device could receive access. Only allow this if you just started connecting this agent.`
@@ -5714,6 +5726,9 @@ impl Messages for En {
 	fn agent_allow_catalogue(&self) -> &'static str {
 		"Allow open actions only"
 	}
+	fn agent_allow_create(&self) -> &'static str {
+		"Allow preparing actions"
+	}
 	fn agent_allow_progress(&self) -> &'static str {
 		"Allow actions and my progress"
 	}
@@ -5725,6 +5740,12 @@ impl Messages for En {
 	}
 	fn agent_consent(&self) -> &'static str {
 		"Connect an agent?"
+	}
+	fn agent_create(&self) -> &'static str {
+		"Prepare actions for you and read the ones you made. It can also read open actions and summaries of your own attempts."
+	}
+	fn agent_create_limits(&self) -> &'static str {
+		"Nothing it prepares happens until you confirm it on your phone. It can’t see proof or spend money. You can disconnect it in Settings."
 	}
 	fn agent_device(&self) -> &'static str {
 		"Another app on this device could receive access. Only allow this if you just started connecting this agent."

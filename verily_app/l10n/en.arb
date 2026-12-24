@@ -4191,9 +4191,17 @@
   "@agentProgress": {
     "description": "Progress access."
   },
+  "agentCreate": "Prepare actions for you and read the ones you made. It can also read open actions and summaries of your own attempts.",
+  "@agentCreate": {
+    "description": "What an agent that prepares actions can do, on the consent page and in Settings."
+  },
   "agentLimits": "The agent can’t change anything or see your proof. You can disconnect it in Settings.",
   "@agentLimits": {
     "description": "Limits of read access."
+  },
+  "agentCreateLimits": "Nothing it prepares happens until you confirm it on your phone. It can’t see proof or spend money. You can disconnect it in Settings.",
+  "@agentCreateLimits": {
+    "description": "Limits of an agent that prepares actions, on the consent page."
   },
   "agentAllowCatalogue": "Allow open actions only",
   "@agentAllowCatalogue": {
@@ -4202,6 +4210,10 @@
   "agentAllowProgress": "Allow actions and my progress",
   "@agentAllowProgress": {
     "description": "Grant access to actions and attempt summaries."
+  },
+  "agentAllowCreate": "Allow preparing actions",
+  "@agentAllowCreate": {
+    "description": "Button that lets an agent prepare actions for the person to confirm."
   },
   "agentUnknown": "This agent asked for access Verily can’t offer. Cancel and try again from the agent.",
   "@agentUnknown": {
