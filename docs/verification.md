@@ -591,16 +591,55 @@ builds of the runtime.
 - **Appeals** (`evidenceAppeal`) let a participant contest a rejection;
   the action's creator lists and resolves appeals on their own actions
   (`listOwned`, `resolve`). An open appeal extends evidence retention up to 30 days.
-- **Moderation** (`moderation`, `moderationReview` with scope
-  `moderation.review`) takes reports on actions, places safety holds, and keeps
-  an append-only audit trail (UPDATE and DELETE are rejected by trigger). A
-  hold covers every revision of the creator's action key: it blocks new
-  attempts and completion and removes the action from discovery lists.
+- **Moderation** (`report_content`, `review_moderation_case`,
+  `appeal_moderation` in `verily_backend/src/serve/moderation.rs`) takes
+  reports on actions, attempts, accounts, and apps, in a fixed list of
+  categories. Hate, sexual exploitation, child safety, violence, self-harm,
+  dangerous activity, privacy, and fraud hold the target at once, until a
+  person decides; the other categories wait without a hold. One account may
+  file 20 reports a day about any one other account.
+  - Once staff clear a report, its sender can't hold the same target again: a
+    new report from them waits without a hold, and the same report returns the
+    case that was already decided.
+  - A report never holds an App by itself, because that would stop every
+    person and partner who uses it. Only a staff decision does.
+  - A hold on an action covers every revision. It blocks publishing, resuming,
+    new attempts, new proof, and completion, and removes the action from
+    discovery and from the agent tools. Participants are told only that the
+    action is unavailable.
+  - Reviewers see the report and its audit trail; the owner sees the decision
+    but never who reported it. Nobody opens the staff view of a case they
+    reported or one about themselves, and nobody decides one.
+  - The owner may appeal a decision once, within seven days. The hold stays
+    while they wait, and someone other than the original reviewer decides.
+  - The audit trail is append-only: a trigger rejects UPDATE and DELETE.
 - **Abuse gate** (`VERILY_ABUSE_RUNTIME_MODE`) assesses value-bearing proof
   with rotating HMAC pseudonyms (`verily-abuse-v1`); replays of the same bytes
   across accounts are rejected and flagged completions go to review. Its
   device pseudonym is the attested `captureDeviceKeyId`, never a key the
   phone chose. Its assessments are append-only.
+
+## Reading a position
+
+`verily_app::location` reads every position the app uses:
+
+- A place check and a creator's pin listen for up to 30 seconds. A position
+  within 10 m ends the wait at once. One within 65 m starts an 8 second
+  settling time, after which the most accurate position heard is used. The
+  server still applies the action's own accuracy limit.
+- Nearby takes the first position within 300 m, up to a minute old.
+- iPhones and Macs answer through LeptosKit's location plugin. Android place
+  checks and pins use `verily-capture`, which asks every location source for
+  its highest accuracy in one session.
+- A browser keeps one watch open for the whole read, which also asks for
+  permission. `navigator.permissions` can't be trusted to say whether someone
+  agreed, and a computer that isn't moving may answer only once.
+- A position that software supplied ends the read, and a place check refuses
+  one the platform can't vouch for. Browsers can't tell, so a browser never
+  submits a place check.
+- The person hears why there is no position: access is off, only an
+  approximate position was shared, nothing arrived in time, or another app
+  supplied it.
 
 ## Nearby discovery
 
@@ -613,8 +652,9 @@ ID, a 0.005° grid cell and an optional distance for each placed result.
 Actions without coordinates stay in the list. Switching views needs no
 location permission.
 
-Nearby asks for a single fix when the participant chooses to share it. The
-app rounds it to a grid cell before keeping it in session state or sending
+Nearby reads one position when the participant chooses to share it, on a
+phone, a Mac, or in a browser. Approximate access is enough. The app rounds
+the position to a grid cell before keeping it in session state or sending
 it. The server snaps both the search point and each place to that grid.
 It uses only cell centres to decide which actions fall within 25 km and
 to sort them nearest first. Nearby distances are rounded to 500 m. The

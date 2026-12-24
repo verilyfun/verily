@@ -1995,18 +1995,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Location services are off`
 	fn do_nearby_services_off_title(&self) -> &'static str;
-	/// Body when no location arrived in time.
-	///
-	/// `Your phone didn't share a location in time. Try again, ideally near a window.`
-	fn do_nearby_timed_out_body(&self) -> &'static str;
 	/// Title when no location arrived in time.
 	///
 	/// `We couldn't find you`
 	fn do_nearby_timed_out_title(&self) -> &'static str;
-	/// Nearby without a location plugin.
-	///
-	/// `Open Verily on your phone to find nearby actions, or choose another filter.`
-	fn do_nearby_unavailable(&self) -> &'static str;
 	/// Reads the approximate location for Nearby.
 	///
 	/// `Use my location`
@@ -2359,14 +2351,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Opening your action…`
 	fn editor_loading(&self) -> &'static str;
-	/// Shown when the device position could not be read.
+	/// Confirms that the creator's device supplied the coordinates, and how exact they are.
 	///
-	/// `We couldn't find your location. Check location access or enter both coordinates.`
-	fn editor_location_failed(&self) -> &'static str;
-	/// Confirms that the creator's phone supplied the coordinates.
-	///
-	/// `Pin set to your phone’s last known location. Check the coordinates before saving.`
-	fn editor_location_found(&self) -> &'static str;
+	/// `Pin set to where you are, to within about {meters} m. Check it before saving.`
+	fn editor_location_found(&self, meters: i64) -> String;
 	/// Shown when location permission is denied or services are off.
 	///
 	/// `Location is off for Verily. Tap the map or enter the coordinates.`
@@ -3767,6 +3755,26 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Whistling`
 	fn local_check_sound_whistling(&self) -> &'static str;
+	/// Shown when an exact place is needed but only approximate location was allowed.
+	///
+	/// `Verily only has your approximate location. Allow your precise location in your device's settings, then try again.`
+	fn location_approximate(&self) -> &'static str;
+	/// Shown when location permission is denied or location services are off.
+	///
+	/// `Location is off for Verily. Turn it on in your device's settings, then try again.`
+	fn location_denied(&self) -> &'static str;
+	/// Shown when no location arrived in time.
+	///
+	/// `We couldn't get a clear location. Step outside or near a window, then try again.`
+	fn location_not_found(&self) -> &'static str;
+	/// Shown when the device reports a location that software supplied.
+	///
+	/// `Another app is changing this device's location. Turn that off, then try again.`
+	fn location_simulated(&self) -> &'static str;
+	/// Shown when someone asks to use their location on a device without a location source.
+	///
+	/// `This device can't share its location. Open Verily on your phone instead.`
+	fn location_unavailable(&self) -> &'static str;
 	/// Opens the appeal form for a rejected attempt.
 	///
 	/// `Appeal`
@@ -3955,10 +3963,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Clear case`
 	fn moderation_clear_case(&self) -> &'static str;
+	/// Shown to a reviewer when the reported item is out of use while the case is open.
+	///
+	/// `On hold until this is decided.`
+	fn moderation_held(&self) -> &'static str;
 	/// Records a removal decision for the reported item.
 	///
 	/// `Mark as removed`
 	fn moderation_mark_removed(&self) -> &'static str;
+	/// Why a reported item was reported, shown to a reviewer.
+	///
+	/// `{reason, select, spam{Spam} harassment{Harassment} hate{Hate} sexual_exploitation{Sexual exploitation} child_safety{Child safety} violence{Violence} self_harm{Self-harm} dangerous_activity{Dangerous activity} privacy{Privacy} fraud{Fraud} other{Something else}}`
+	fn moderation_reason(&self, reason: &str) -> String;
 	/// Explains that the live count is a guide and the recording is what gets checked.
 	///
 	/// `The live count helps you pace yourself. Your recording is what gets checked after you submit.`
@@ -6944,14 +6960,8 @@ impl Messages for En {
 	fn do_nearby_services_off_title(&self) -> &'static str {
 		"Location services are off"
 	}
-	fn do_nearby_timed_out_body(&self) -> &'static str {
-		"Your phone didn't share a location in time. Try again, ideally near a window."
-	}
 	fn do_nearby_timed_out_title(&self) -> &'static str {
 		"We couldn't find you"
-	}
-	fn do_nearby_unavailable(&self) -> &'static str {
-		"Open Verily on your phone to find nearby actions, or choose another filter."
 	}
 	fn do_nearby_use_location(&self) -> &'static str {
 		"Use my location"
@@ -7227,11 +7237,8 @@ impl Messages for En {
 	fn editor_loading(&self) -> &'static str {
 		"Opening your action…"
 	}
-	fn editor_location_failed(&self) -> &'static str {
-		"We couldn't find your location. Check location access or enter both coordinates."
-	}
-	fn editor_location_found(&self) -> &'static str {
-		"Pin set to your phone’s last known location. Check the coordinates before saving."
+	fn editor_location_found(&self, meters: i64) -> String {
+		format!("Pin set to where you are, to within about {meters} m. Check it before saving.")
 	}
 	fn editor_location_off(&self) -> &'static str {
 		"Location is off for Verily. Tap the map or enter the coordinates."
@@ -8299,6 +8306,21 @@ impl Messages for En {
 	fn local_check_sound_whistling(&self) -> &'static str {
 		"Whistling"
 	}
+	fn location_approximate(&self) -> &'static str {
+		"Verily only has your approximate location. Allow your precise location in your device's settings, then try again."
+	}
+	fn location_denied(&self) -> &'static str {
+		"Location is off for Verily. Turn it on in your device's settings, then try again."
+	}
+	fn location_not_found(&self) -> &'static str {
+		"We couldn't get a clear location. Step outside or near a window, then try again."
+	}
+	fn location_simulated(&self) -> &'static str {
+		"Another app is changing this device's location. Turn that off, then try again."
+	}
+	fn location_unavailable(&self) -> &'static str {
+		"This device can't share its location. Open Verily on your phone instead."
+	}
 	fn me_appeal(&self) -> &'static str {
 		"Appeal"
 	}
@@ -8445,8 +8467,26 @@ impl Messages for En {
 	fn moderation_clear_case(&self) -> &'static str {
 		"Clear case"
 	}
+	fn moderation_held(&self) -> &'static str {
+		"On hold until this is decided."
+	}
 	fn moderation_mark_removed(&self) -> &'static str {
 		"Mark as removed"
+	}
+	fn moderation_reason(&self, reason: &str) -> String {
+		match reason {
+			"spam" => "Spam".to_owned(),
+			"harassment" => "Harassment".to_owned(),
+			"hate" => "Hate".to_owned(),
+			"sexual_exploitation" => "Sexual exploitation".to_owned(),
+			"child_safety" => "Child safety".to_owned(),
+			"violence" => "Violence".to_owned(),
+			"self_harm" => "Self-harm".to_owned(),
+			"dangerous_activity" => "Dangerous activity".to_owned(),
+			"privacy" => "Privacy".to_owned(),
+			"fraud" => "Fraud".to_owned(),
+			_ => "Something else".to_owned(),
+		}
 	}
 	fn movement_capture_advisory(&self) -> &'static str {
 		"The live count helps you pace yourself. Your recording is what gets checked after you submit."
