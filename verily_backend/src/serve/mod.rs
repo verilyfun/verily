@@ -156,6 +156,7 @@ pub use review::list_review_queue;
 pub(crate) use review::lock_for_decision;
 pub(crate) use review::media_pin;
 pub use review::review_attempt;
+pub(crate) use review::settle_lost_rewards;
 pub use review::submit_appeal;
 pub use rewards_ops::confirm_reward_funding;
 pub use rewards_ops::end_reward_early;

@@ -1797,7 +1797,7 @@ async fn settle_in_transaction(
 			return Err(rpc::Error::conflict("reviewClosed"));
 		}
 		proofs.push(id);
-		latest.push(decision_history(id).first(connection).await.map_err(db)?);
+		latest.push(super::review::decision_on_proof(connection, id).await?);
 	}
 	let decisions = super::abuse::authorize(connection, backend, &latest).await?;
 

@@ -700,7 +700,9 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   `high_value_payout_review`, and the attempt waits. Nothing is reserved until
   a reviewer accepts it. A creator who overturns a rejection doesn't count as
   a reviewer. An attempt that can't win the reward, because the pool is empty
-  or the person has already won, isn't held.
+  or the person has already won, isn't held. When someone else takes the last
+  payout while it waits, it verifies within about five minutes, without a
+  reward.
   - A payout can still come back after its attempt verified: the reviewer who
     accepted the proof lost that role before it was sent, or the threshold was
     lowered. It then shows first in the queue, with each proof that no current
