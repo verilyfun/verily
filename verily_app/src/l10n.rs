@@ -5355,6 +5355,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn't close your account. Try again.`
 	fn settings_close_account_failed(&self) -> &'static str;
+	/// Shown when an account can't close because its owner still has a reward in escrow. Create and Your reward are the names of a tab and a button: use the same words as tabCreate and hubReward. Keep the words DELETE ANYWAY in English: the server expects them.
+	///
+	/// `Your account is still open, because a reward of yours still has an open escrow. Once your account is closed, we can't help you take back what's in it. Do that first: go to Create, then Your reward. If it's too early, you'll see the date there. If you'd rather leave now, type DELETE ANYWAY to close your account. You then give up all the money your rewards still have in escrow, and we can't get it back for you later. People who already earned a payout can still get theirs.`
+	fn settings_close_account_reward_in_escrow(&self) -> &'static str;
+	/// Shown when an account doesn't close because its owner may have paid a reward into escrow. Keep the words DELETE ANYWAY in English: the server expects them.
+	///
+	/// `Your account is still open, because you started to fund a reward and we can't tell whether the money left your wallet. Check your wallet first. If it did, keep your account: once it's closed, we can't help you take that money back. If it didn't, type DELETE ANYWAY to close your account.`
+	fn settings_close_account_reward_unsure(&self) -> &'static str;
 	/// Explains closing the account.
 	///
 	/// `Remove your sign-in details and end every session.`
@@ -10341,6 +10349,12 @@ impl Messages for En {
 	}
 	fn settings_close_account_failed(&self) -> &'static str {
 		"We couldn't close your account. Try again."
+	}
+	fn settings_close_account_reward_in_escrow(&self) -> &'static str {
+		"Your account is still open, because a reward of yours still has an open escrow. Once your account is closed, we can't help you take back what's in it. Do that first: go to Create, then Your reward. If it's too early, you'll see the date there. If you'd rather leave now, type DELETE ANYWAY to close your account. You then give up all the money your rewards still have in escrow, and we can't get it back for you later. People who already earned a payout can still get theirs."
+	}
+	fn settings_close_account_reward_unsure(&self) -> &'static str {
+		"Your account is still open, because you started to fund a reward and we can't tell whether the money left your wallet. Check your wallet first. If it did, keep your account: once it's closed, we can't help you take that money back. If it didn't, type DELETE ANYWAY to close your account."
 	}
 	fn settings_close_account_subtitle(&self) -> &'static str {
 		"Remove your sign-in details and end every session."

@@ -241,6 +241,20 @@ could not be undone.
 - **After a close** the pool keeps its payouts and its history, and offers,
   reserves and releases nothing. The action itself can stay live or go live
   again without a reward.
+- **An account stays open while its reward is in escrow.** Only a creator who can
+  sign in gets the transaction that returns the money, so `close_account`
+  refuses a plain `DELETE` first, by the stored status and without reading the
+  chain. `funded`, `ended` and a status the server can't read are refused with
+  `rewardInEscrow`, even when everyone was paid, because the SOL deposit still
+  comes back. `awaitingFunding` doesn't say whether the creator sent the
+  transaction, so `rewardMayBeInEscrow` tells them to check their wallet. `draft`
+  and `closed` hold nothing.
+- **Nobody is locked in.** `DELETE ANYWAY` closes the account all the same, for
+  someone who lost the wallet they paid with or doesn't want to wait. They give
+  up what is left in the escrow: Verily no longer builds the transaction that
+  returns it. Payouts people earned don't depend on the creator's account. They
+  are released until the refund date as before. One that is held needs a reviewer
+  whose own account is open.
 
 If the creator closes on chain without asking the server first, a payout the
 server had not settled yet expires, even if its last release did land. Only the

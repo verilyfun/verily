@@ -4346,6 +4346,14 @@
   "@settingsCloseAccountFailed": {
     "description": "Shown when closing the account fails."
   },
+  "settingsCloseAccountRewardInEscrow": "Your account is still open, because a reward of yours still has an open escrow. Once your account is closed, we can't help you take back what's in it. Do that first: go to Create, then Your reward. If it's too early, you'll see the date there. If you'd rather leave now, type DELETE ANYWAY to close your account. You then give up all the money your rewards still have in escrow, and we can't get it back for you later. People who already earned a payout can still get theirs.",
+  "@settingsCloseAccountRewardInEscrow": {
+    "description": "Shown when an account can't close because its owner still has a reward in escrow. Create and Your reward are the names of a tab and a button: use the same words as tabCreate and hubReward. Keep the words DELETE ANYWAY in English: the server expects them."
+  },
+  "settingsCloseAccountRewardUnsure": "Your account is still open, because you started to fund a reward and we can't tell whether the money left your wallet. Check your wallet first. If it did, keep your account: once it's closed, we can't help you take that money back. If it didn't, type DELETE ANYWAY to close your account.",
+  "@settingsCloseAccountRewardUnsure": {
+    "description": "Shown when an account doesn't close because its owner may have paid a reward into escrow. Keep the words DELETE ANYWAY in English: the server expects them."
+  },
   "reviewTitle": "Proof to review",
   "@reviewTitle": {
     "description": "Title of the review queue."

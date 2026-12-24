@@ -76,6 +76,7 @@ use verily_backend::schema::Attempt;
 use verily_backend::schema::Evidence;
 use verily_backend::schema::RewardPayoutRow;
 use verily_backend::schema::RewardPoolRow;
+use verily_rewards::ops::AcceptPayoutReview;
 
 /// The wallet a creator funds and ends an escrow with.
 const WALLET: [u8; 32] = [0x44; 32];
@@ -292,15 +293,7 @@ async fn a_closed_account_cannot_end_its_reward() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
 	let (action_id, _, _) = funded_action(&world, &ada, "Close then end").await;
-	world
-		.call(
-			&ada.identity,
-			CloseAccount {
-				confirmation: "DELETE".to_owned(),
-			},
-		)
-		.await
-		.unwrap();
+	close_account(&world, &ada, "DELETE ANYWAY").await.unwrap();
 
 	assert_forbidden(
 		world
@@ -454,15 +447,7 @@ async fn only_an_active_creator_reaches_their_escrow() {
 	}
 	assert_eq!(pool_row(&world, &action).await.status, "funded");
 
-	world
-		.call(
-			&ada.identity,
-			CloseAccount {
-				confirmation: "DELETE".to_owned(),
-			},
-		)
-		.await
-		.unwrap();
+	close_account(&world, &ada, "DELETE ANYWAY").await.unwrap();
 	assert_forbidden(
 		escrow_view(&world, &ada.identity, &action).await,
 		"accountClosed",
@@ -475,6 +460,196 @@ async fn only_an_active_creator_reaches_their_escrow() {
 		confirm_close(&world, &ada.identity, &action).await,
 		"accountClosed",
 	);
+}
+
+async fn close_account(
+	world: &World,
+	who: &Person,
+	confirmation: &str,
+) -> leptoskit_rpc::Result<()> {
+	let confirmation = confirmation.to_owned();
+	world
+		.call(&who.identity, CloseAccount { confirmation })
+		.await
+}
+
+/// Saves a rewarded draft and asks for the transaction that pays for it.
+async fn awaiting_action(world: &World, who: &Person, title: &str) -> String {
+	let saved = world
+		.call(
+			&who.identity,
+			SaveAction {
+				draft: rewarded_draft(title),
+			},
+		)
+		.await
+		.unwrap();
+	world
+		.call(
+			&who.identity,
+			PrepareRewardFunding {
+				action_id: saved.id.clone(),
+				creator_wallet: Address::from_bytes(WALLET).to_string(),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(pool_row(world, &saved.id).await.status, "awaitingFunding");
+	saved.id
+}
+
+#[tokio::test]
+async fn an_account_stays_open_until_its_reward_is_out_of_escrow() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let (action, _, escrow) = funded_action(&world, &ada, "Still in escrow").await;
+	world
+		.call(
+			&ada.identity,
+			PublishAction {
+				action_id: action.clone(),
+			},
+		)
+		.await
+		.unwrap();
+
+	for status in ["funded", "ended", "unheard-of"] {
+		change_pool(&world, &action, |pool| status.clone_into(&mut pool.status)).await;
+		assert_conflict(
+			close_account(&world, &ada, "DELETE").await,
+			"rewardInEscrow",
+		);
+	}
+	// It refused before it changed anything.
+	assert!(!detail(&world, &ada, &action).await.paused);
+
+	// Someone else's reward is no reason to stay.
+	close_account(&world, &bea, "DELETE").await.unwrap();
+
+	// She takes the money back, and then the account closes.
+	change_pool(&world, &action, |pool| "ended".clone_into(&mut pool.status)).await;
+	planted(&world).set_time((Utc::now() + Duration::days(365)).timestamp());
+	prepare_close(&world, &ada.identity, &action).await.unwrap();
+	planted(&world).remove(&escrow);
+	assert_conflict(
+		close_account(&world, &ada, "DELETE").await,
+		"rewardInEscrow",
+	);
+	confirm_close(&world, &ada.identity, &action).await.unwrap();
+	close_account(&world, &ada, "DELETE").await.unwrap();
+	assert_forbidden(
+		escrow_view(&world, &ada.identity, &action).await,
+		"accountClosed",
+	);
+}
+
+#[tokio::test]
+async fn a_reward_never_holds_an_account_for_good() {
+	let world = world().await;
+	// Nobody was ever asked to pay for a draft.
+	let bea = world.person("bea@example.com").await;
+	world
+		.call(
+			&bea.identity,
+			SaveAction {
+				draft: rewarded_draft("Only a draft"),
+			},
+		)
+		.await
+		.unwrap();
+	close_account(&world, &bea, "DELETE").await.unwrap();
+
+	// The wallet got a transaction, and only its owner knows what became of it.
+	let ada = world.person("ada@example.com").await;
+	awaiting_action(&world, &ada, "Paid, or not").await;
+	assert_conflict(
+		close_account(&world, &ada, " DELETE ").await,
+		"rewardMayBeInEscrow",
+	);
+	assert_invalid(
+		close_account(&world, &ada, "delete anyway").await,
+		"confirmationMismatch",
+	);
+	close_account(&world, &ada, " DELETE ANYWAY ")
+		.await
+		.unwrap();
+
+	// Someone who lost the wallet they paid with can still leave.
+	let dan = world.person("dan@example.com").await;
+	for status in ["funded", "ended", "unheard-of"] {
+		let cleo = world.person(&format!("{status}@example.com")).await;
+		let action = live_action(&world, &cleo, vec![ProofKind::Photo]).await;
+		change_pool(&world, &action, |pool| status.clone_into(&mut pool.status)).await;
+		assert_conflict(
+			close_account(&world, &cleo, "DELETE").await,
+			"rewardInEscrow",
+		);
+		close_account(&world, &cleo, "DELETE ANYWAY").await.unwrap();
+		assert_forbidden(
+			escrow_view(&world, &cleo.identity, &action).await,
+			"accountClosed",
+		);
+		// The escrow is still there, and nobody new starts on the action.
+		assert_eq!(pool_row(&world, &action).await.status, status);
+		assert!(detail(&world, &dan, &action).await.paused);
+	}
+}
+
+/// The words a creator reads before they give up the money promise this.
+#[tokio::test]
+async fn people_still_get_what_they_earned_after_the_creator_has_left() {
+	for held in [false, true] {
+		let mut rewards = planted_rewards();
+		if held {
+			// Every payout waits for a person.
+			rewards.review_threshold_atoms = 1;
+		}
+		let world = world_with(rewards).await;
+		let ada = world.person("ada@example.com").await;
+		let bea = world.person("bea@example.com").await;
+		let rex = world.person("rex@example.com").await;
+		world.grant_reviewer(&rex).await;
+		let action = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+		let (attempt, proofs) = start(&world, &bea, &action).await;
+		send(&world, &bea, &attempt, &proofs[0]).await;
+		complete(&world, &bea, &attempt).await;
+		decide_all(&world, &rex, true).await;
+		assert_outcome(&world, &attempt, "won").await;
+		if held {
+			// As it is when no person had to decide the proof itself.
+			let mut payout = payouts(&world, &attempt).await.remove(0);
+			"heldForReview".clone_into(&mut payout.status);
+			payout.person_accepted_by = None;
+			payout.person_accepted_at = None;
+			payout
+				.save(&world.db.system("hold a payout in a test"))
+				.await
+				.unwrap();
+		}
+
+		close_account(&world, &ada, "DELETE ANYWAY").await.unwrap();
+
+		let payout = payouts(&world, &attempt).await.remove(0);
+		if held {
+			world
+				.call(
+					&rex.identity,
+					AcceptPayoutReview {
+						payout_id: payout.id.to_string(),
+					},
+				)
+				.await
+				.unwrap();
+		}
+		link_wallet(&world, &bea).await;
+		assert_ne!(payouts(&world, &attempt).await[0].status, "releasing");
+		run_payout_recovery_sweep(&world.db, &world.backend)
+			.await
+			.unwrap();
+		// As far as a chain without a signer can take it.
+		assert_eq!(payouts(&world, &attempt).await[0].status, "releasing");
+	}
 }
 
 #[tokio::test]
@@ -953,6 +1128,31 @@ async fn complete(world: &World, who: &Person, attempt: &str) -> AttemptStatus {
 		.status
 }
 
+/// `who` proves that a wallet is theirs, and gets paid there from now on.
+async fn link_wallet(world: &World, who: &Person) {
+	let key = Keypair::from_seed(&[8; 32]);
+	let wallet_address = key.address().to_string();
+	let challenge = world
+		.call(
+			&who.identity,
+			CreateWalletLinkChallenge {
+				wallet_address: wallet_address.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	world
+		.call(
+			&who.identity,
+			LinkPayoutWallet {
+				wallet_address,
+				signature: key.sign(challenge.message.as_bytes()).to_string(),
+			},
+		)
+		.await
+		.unwrap();
+}
+
 async fn end_reward(world: &World, creator: &Person, action: &str) -> verily_shared::RewardEndPlan {
 	world
 		.call(
@@ -1258,27 +1458,7 @@ async fn proof_received_before_an_early_end_is_paid_when_it_is_accepted() {
 
 	// The creator never signs `EndEarly`, so the escrow keeps its first dates.
 	// The sweep still takes the payout as far as a chain without a signer can.
-	let key = Keypair::from_seed(&[8; 32]);
-	let wallet_address = key.address().to_string();
-	let challenge = world
-		.call(
-			&bea.identity,
-			CreateWalletLinkChallenge {
-				wallet_address: wallet_address.clone(),
-			},
-		)
-		.await
-		.unwrap();
-	world
-		.call(
-			&bea.identity,
-			LinkPayoutWallet {
-				wallet_address,
-				signature: key.sign(challenge.message.as_bytes()).to_string(),
-			},
-		)
-		.await
-		.unwrap();
+	link_wallet(&world, &bea).await;
 	run_payout_recovery_sweep(&world.db, &world.backend)
 		.await
 		.unwrap();
