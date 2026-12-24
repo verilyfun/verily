@@ -54,7 +54,7 @@ fn instant(text: &str) -> rpc::Result<Timestamp> {
 		.map_err(|_| rpc::Error::invalid("invalidScheduleDate"))
 }
 
-pub(super) fn window(
+pub(crate) fn window(
 	schedule: &DraftSchedule,
 ) -> rpc::Result<(Option<Timestamp>, Option<Timestamp>)> {
 	if schedule.time_zone.len() > 64 || schedule.time_zone.parse::<chrono_tz::Tz>().is_err() {

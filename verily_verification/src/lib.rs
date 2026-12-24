@@ -9,6 +9,7 @@
 //! Shared domain records come from [`verily_shared`]. Capture-only types such
 //! as key storage stay in this crate.
 
+pub mod abuse;
 pub mod app_attest;
 pub mod asn1;
 pub mod binding;
