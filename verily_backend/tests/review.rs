@@ -786,6 +786,89 @@ async fn a_large_payout_goes_to_another_reviewer_when_the_first_one_leaves() {
 	assert_eq!(tried.status, "releasing");
 }
 
+/// Two reviewers who each accept one of the two proofs, before the attempt
+/// was settled.
+async fn plant_shared_review(world: &World, attempt: &str, reviewers: [&Person; 2]) {
+	let db = world.db.system("share a review in a test");
+	let attempt = Id::<Attempt>::from_uuid(attempt.parse().unwrap());
+	let proofs = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt))
+		.all(&db)
+		.await
+		.unwrap();
+	assert_eq!(proofs.len(), 2);
+	for (proof, reviewer) in proofs.iter().zip(reviewers) {
+		NewEvidenceDecision {
+			evidence_id: proof.id,
+			status: "accepted".to_owned(),
+			verifier_type: "human-review".to_owned(),
+			reason_code: "manual_review_accepted".to_owned(),
+			summary: "It is there.".to_owned(),
+			reviewed_by: Some(reviewer.account()),
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+	}
+	Attempt::update()
+		.filter(|row| row.id.eq(attempt))
+		.set(|row| row.status, "collecting_evidence".to_owned())
+		.run(&db)
+		.await
+		.unwrap();
+}
+
+#[tokio::test]
+async fn two_reviewers_may_share_the_proof_of_a_large_reward() {
+	// The one who accepts the last proof settles the attempt, or its
+	// participant does. Neither can read the reviewers' accounts.
+	for by_participant in [false, true] {
+		let world = reviewed_world().await;
+		let ada = world.person("ada@example.com").await;
+		let rex = world.person("rex@example.com").await;
+		let moe = world.person("moe@example.com").await;
+		world.grant_reviewer(&rex).await;
+		world.grant_reviewer(&moe).await;
+		let attempt = pending_attempt(&world, &ada, "Westminster").await;
+		if by_participant {
+			plant_shared_review(&world, &attempt, [&rex, &moe]).await;
+			let outcome = world
+				.call(
+					&ada.identity,
+					CompleteAttempt {
+						attempt_id: attempt.clone(),
+					},
+				)
+				.await
+				.unwrap();
+			assert_eq!(outcome.status, AttemptStatus::Verified);
+		} else {
+			for (index, reviewer) in [&rex, &moe].into_iter().enumerate() {
+				let queue = world
+					.call(&reviewer.identity, ListReviewQueue {})
+					.await
+					.unwrap();
+				assert_eq!(queue.len(), 2 - index);
+				world
+					.call(
+						&reviewer.identity,
+						review(&queue[0].id, true, "It is there."),
+					)
+					.await
+					.unwrap();
+			}
+			let payout = RewardPayoutRow::query().one(&world.db).await.unwrap();
+			assert_eq!(payout.status, "awaitingWallet");
+			assert_eq!(payout.person_accepted_by, Some(moe.account().uuid()));
+			for reviewer in [&rex, &moe] {
+				let queue = world.call(&reviewer.identity, ListReviewQueue {}).await;
+				assert!(queue.unwrap().is_empty());
+			}
+		}
+		assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
+	}
+}
+
 #[tokio::test]
 async fn proof_accepted_by_a_reviewer_who_left_is_looked_at_again_before_a_large_reward() {
 	let world = reviewed_world().await;
