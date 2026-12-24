@@ -453,10 +453,13 @@ minutes, and `MEETS_DEVICE_INTEGRITY`. On top:
 - **Refused, or no verdict.** An app Play does not recognise, or a phone that
   falls short, is a refusal: it is recorded on the proof, the attempt settles
   as rejected, and participants see `capture_not_verified`. A token that was
-  not made for this evidence gets no verdict and answers `bound: false`. When
-  Google is unreachable the answer is `phoneCheckUnavailable`. Either way
-  nothing is recorded, the proof stays unsigned, and it can be bound again with
-  a fresh token.
+  not made for this evidence gets no verdict and answers `bound: false`. The
+  answer is `phoneCheckUnavailable` when Google is unreachable, and when it
+  vouches for the phone but answers `UNEVALUATED` for the app, which says nothing
+  against either. In all three cases nothing is recorded, the proof stays
+  unsigned, and it can be bound again with a fresh token. The app prepares a new
+  token provider for every token, because Google
+  [gives a fresh verdict only after that](https://developer.android.com/google/play/integrity/remediation).
 
 #### Provenance levels
 
@@ -848,10 +851,11 @@ from the same host as its TileJSON.
 
 OpenFreeMap promises no uptime. The server keeps up to 48 MB of squares in
 memory for a day, and answers `503` for a square that it has not kept while
-the service is down. It then leaves the service alone for five seconds, whatever
-square is asked for, and after that it tries again for every square. It fetches
-eight squares at once, and a request that waits ten seconds for its turn also
-gets a `503`.
+the service is down or its TileJSON can't be read. It then leaves the service
+alone for five seconds, whatever square is asked for, and after that it tries
+again for every square. It fetches eight squares at once. A request that waits
+ten seconds for its turn also gets a `503`, and so does one that finds 256
+squares in line before it.
 Pins do not depend on it. Set your own source before Verily relies on the map.
 
 Every map drawn from these squares must show "© OpenMapTiles" and
