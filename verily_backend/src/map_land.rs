@@ -56,6 +56,10 @@ const FETCHES: usize = 8;
 const MOST_BYTES: usize = 6 * 1024 * 1024;
 /// The most kept in memory.
 const MOST_KEPT: usize = 48 * 1024 * 1024;
+/// The most squares kept, however small they are.
+const MOST_SQUARES: usize = 4096;
+/// How long a source that failed is left alone.
+const PAUSE: Duration = Duration::from_secs(5);
 /// The source publishes a new planet about once a week.
 const FRESH: Duration = Duration::from_hours(24);
 
@@ -76,9 +80,11 @@ pub enum LandError {
 #[error("{SOURCE_ENV} must be `off` or an https address")]
 pub struct SourceError;
 
+/// Gzipped `GeoJSON`, or why there is none and since when.
+type Answer = Result<Bytes, (LandError, Instant)>;
+
 struct Kept {
-	/// `GeoJSON`, gzipped.
-	land: Arc<OnceCell<Bytes>>,
+	land: Arc<OnceCell<Answer>>,
 	since: Instant,
 	used: u64,
 }
@@ -93,7 +99,7 @@ struct Shelf {
 /// phone hangs up before there is an answer.
 struct Waiting<'a> {
 	land: &'a MapLand,
-	square: Arc<OnceCell<Bytes>>,
+	square: Arc<OnceCell<Answer>>,
 }
 
 impl Drop for Waiting<'_> {
@@ -109,9 +115,10 @@ pub struct MapLand {
 	source: Option<Url>,
 	http: reqwest::Client,
 	/// The source's current address for a square, and since when.
-	address: tokio::sync::Mutex<Option<(String, Instant)>>,
+	address: tokio::sync::Mutex<Option<(Result<String, LandError>, Instant)>>,
 	shelf: Mutex<Shelf>,
 	fetches: Semaphore,
+	pause: Duration,
 }
 
 impl MapLand {
@@ -145,7 +152,15 @@ impl MapLand {
 			address: tokio::sync::Mutex::new(None),
 			shelf: Mutex::default(),
 			fetches: Semaphore::new(FETCHES),
+			pause: PAUSE,
 		})
+	}
+
+	/// The same land, whose source is asked again `pause` after it failed.
+	#[must_use]
+	pub fn with_pause(mut self, pause: Duration) -> Self {
+		self.pause = pause;
+		self
 	}
 
 	/// One square as gzipped `GeoJSON`. People who ask for the same square at
@@ -153,8 +168,8 @@ impl MapLand {
 	///
 	/// # Errors
 	///
-	/// [`LandError`] when the land is off or its source failed. Nothing is
-	/// kept then, so the next request tries again.
+	/// [`LandError`] when the land is off or its source failed. Everyone who
+	/// asks in the next few seconds gets the same error at once.
 	pub async fn square(&self, tile: Tile) -> Result<Bytes, LandError> {
 		let source = self.source.as_ref().ok_or(LandError::Off)?;
 		let waiting = Waiting {
@@ -163,23 +178,29 @@ impl MapLand {
 		};
 		waiting
 			.square
-			.get_or_try_init(|| async {
-				let _turn = self
-					.fetches
-					.acquire()
-					.await
-					.map_err(|_| LandError::Source("closed"))?;
-				let data = self.fetch(source, tile).await?;
-				// A tile is someone else's data, so a panic over one stays here.
-				tokio::task::spawn_blocking(move || pack(&tile::geojson(tile, data)?))
-					.await
-					.map_err(|_| LandError::Source("an unreadable tile"))?
+			.get_or_init(|| async {
+				let drawn = self.draw(source, tile).await;
+				drawn.map_err(|error| (error, Instant::now()))
 			})
 			.await
-			.cloned()
+			.clone()
+			.map_err(|(error, _)| error)
 	}
 
-	fn slot(&self, tile: Tile) -> Arc<OnceCell<Bytes>> {
+	async fn draw(&self, source: &Url, tile: Tile) -> Result<Bytes, LandError> {
+		let _turn = self
+			.fetches
+			.acquire()
+			.await
+			.map_err(|_| LandError::Source("closed"))?;
+		let data = self.fetch(source, tile).await?;
+		// A tile is someone else's data, so a panic over one stays here.
+		tokio::task::spawn_blocking(move || pack(&tile::geojson(tile, data)?))
+			.await
+			.map_err(|_| LandError::Source("an unreadable tile"))?
+	}
+
+	fn slot(&self, tile: Tile) -> Arc<OnceCell<Answer>> {
 		let mut held = self.shelf.lock().unwrap_or_else(PoisonError::into_inner);
 		held.turn += 1;
 		let used = held.turn;
@@ -189,7 +210,11 @@ impl MapLand {
 			used,
 		};
 		let kept = held.squares.entry(tile).or_insert_with(new);
-		if kept.since.elapsed() > FRESH {
+		let old = match kept.land.get() {
+			Some(Err((_, failed))) => failed.elapsed() >= self.pause,
+			_ => kept.since.elapsed() > FRESH,
+		};
+		if old {
 			*kept = new();
 		}
 		kept.used = used;
@@ -197,14 +222,20 @@ impl MapLand {
 	}
 
 	/// Lets go of the squares nobody has asked for in the longest time, and of
-	/// the ones that failed.
+	/// the ones that failed a while ago.
 	fn tidy(&self) {
 		let mut held = self.shelf.lock().unwrap_or_else(PoisonError::into_inner);
-		let size = |kept: &Kept| kept.land.get().map_or(0, Bytes::len);
-		held.squares
-			.retain(|_, kept| kept.land.initialized() || Arc::strong_count(&kept.land) > 1);
+		let size = |kept: &Kept| match kept.land.get() {
+			Some(Ok(land)) => land.len(),
+			_ => 0,
+		};
+		held.squares.retain(|_, kept| match kept.land.get() {
+			Some(Ok(_)) => true,
+			Some(Err((_, failed))) => failed.elapsed() < self.pause,
+			None => Arc::strong_count(&kept.land) > 1,
+		});
 		let mut total: usize = held.squares.values().map(size).sum();
-		while total > MOST_KEPT {
+		while total > MOST_KEPT || held.squares.len() > MOST_SQUARES {
 			let Some(oldest) = held
 				.squares
 				.iter()
@@ -233,15 +264,17 @@ impl MapLand {
 	/// The address of a square, from the source's `TileJSON`.
 	async fn address(&self, source: &Url) -> Result<String, LandError> {
 		let mut known = self.address.lock().await;
-		if let Some((address, since)) = &*known
-			&& since.elapsed() < FRESH
-		{
-			return Ok(address.clone());
+		if let Some((address, since)) = &*known {
+			let lasts = if address.is_ok() { FRESH } else { self.pause };
+			if since.elapsed() < lasts {
+				return address.clone();
+			}
 		}
-		let about = self.get(source.clone()).await?;
-		let address = template(&about).ok_or(LandError::Source("not a TileJSON"))?;
+		let about = self.get(source.clone()).await;
+		let address =
+			about.and_then(|about| template(&about).ok_or(LandError::Source("not a TileJSON")));
 		*known = Some((address.clone(), Instant::now()));
-		Ok(address)
+		address
 	}
 
 	/// An answer of the source, unpacked here. `reqwest` could do it, but that
@@ -285,9 +318,14 @@ fn trusted(address: &Url) -> bool {
 	address.scheme() == "https" || (address.scheme() == "http" && local)
 }
 
-/// The first address in a `TileJSON`, with room for a square in it.
+/// The first address in a `TileJSON`, with room for a square in it. `None` for
+/// one that counts its squares from the south, which would come out upside
+/// down.
 fn template(about: &[u8]) -> Option<String> {
 	let about: serde_json::Value = serde_json::from_slice(about).ok()?;
+	if about.get("scheme").is_some_and(|scheme| scheme != "xyz") {
+		return None;
+	}
 	let address = about.get("tiles")?.get(0)?.as_str()?;
 	["{z}", "{x}", "{y}"]
 		.iter()
@@ -369,7 +407,11 @@ async fn get_square(
 		.flat_map(|value| value.split(','))
 		.map(|coding| coding.split(';').map(str::trim))
 		.any(|mut coding| {
-			coding.next() == Some("gzip") && !coding.any(|weight| matches!(weight, "q=0" | "q=0.0"))
+			let refused = |weight: &str| {
+				let weight = weight.strip_prefix("q=").map(str::parse::<f32>);
+				matches!(weight, Some(Ok(weight)) if weight <= 0.0)
+			};
+			coding.next() == Some("gzip") && !coding.any(refused)
 		});
 	if gzip {
 		return (about, [(header::CONTENT_ENCODING, "gzip")], packed).into_response();
@@ -389,12 +431,45 @@ mod tests {
 	async fn a_square_that_failed_takes_no_room() {
 		// Nothing listens here.
 		let source = HashMap::from([(SOURCE_ENV.to_owned(), "http://127.0.0.1:1/".to_owned())]);
-		let land = MapLand::from_env(&source).unwrap();
+		let land = MapLand::from_env(&source)
+			.unwrap()
+			.with_pause(Duration::ZERO);
 		for x in 0..4 {
 			let square = Tile::new(3, x, 0).unwrap();
 			assert!(land.square(square).await.is_err());
 		}
 		assert!(land.shelf.lock().unwrap().squares.is_empty());
+	}
+
+	#[test]
+	fn squares_with_nothing_in_them_do_not_pile_up() {
+		let land = MapLand::from_env(&HashMap::new()).unwrap();
+		let many = u32::try_from(MOST_SQUARES).unwrap() + 3;
+		let squares = (0..many).map(|x| Tile::new(MAX_ZOOM, x, 0).unwrap());
+		for (used, tile) in (0..).zip(squares.clone()) {
+			let kept = Kept {
+				land: Arc::new(OnceCell::new_with(Some(Ok(Bytes::new())))),
+				since: Instant::now(),
+				used,
+			};
+			land.shelf.lock().unwrap().squares.insert(tile, kept);
+		}
+		land.tidy();
+		let held = land.shelf.lock().unwrap();
+		assert_eq!(held.squares.len(), MOST_SQUARES);
+		let dropped = squares.filter(|tile| !held.squares.contains_key(tile));
+		assert_eq!(dropped.map(|tile| tile.x).collect::<Vec<_>>(), [0, 1, 2]);
+	}
+
+	#[test]
+	fn a_source_that_counts_from_the_south_is_refused() {
+		let about = |scheme: &str| {
+			let tiles = r#""tiles":["https://tiles.example/{z}/{x}/{y}"]"#;
+			template(format!("{{{scheme}{tiles}}}").as_bytes())
+		};
+		assert!(about("").is_some());
+		assert!(about(r#""scheme":"xyz","#).is_some());
+		assert!(about(r#""scheme":"tms","#).is_none());
 	}
 
 	#[tokio::test]

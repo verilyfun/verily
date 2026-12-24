@@ -179,8 +179,12 @@ async fn labelled_source(tile: Vec<u8>, coding: Option<&'static str>) -> Source 
 }
 
 fn land_from(address: &str) -> Router {
+	router(Arc::new(land(address)))
+}
+
+fn land(address: &str) -> MapLand {
 	let env = HashMap::from([(SOURCE_ENV.to_owned(), address.to_owned())]);
-	router(Arc::new(MapLand::from_env(&env).unwrap()))
+	MapLand::from_env(&env).unwrap()
 }
 
 async fn ask(app: &Router, path: &str, accepts: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
@@ -344,7 +348,7 @@ async fn people_who_ask_for_one_square_share_one_fetch() {
 	let together = tokio::join!(
 		ask(&app, path, "gzip, br"),
 		ask(&app, path, "br;q=1.0, gzip;q=0.8"),
-		ask(&app, path, "gzip;q=0, identity"),
+		ask(&app, path, "gzip;q=0.000, identity"),
 	);
 	let (_, headers, packed) = &together.0;
 	assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
@@ -372,7 +376,8 @@ async fn people_who_ask_for_one_square_share_one_fetch() {
 async fn a_source_that_fails_is_asked_again() {
 	let source = source(Vec::new()).await;
 	source.broken.store(true, SeqCst);
-	let app = land_from(&format!("{}/planet", source.origin));
+	let land = land(&format!("{}/planet", source.origin));
+	let app = router(Arc::new(land.with_pause(Duration::ZERO)));
 	let (status, headers, body) = ask(&app, "/api/map/3/4/2", "gzip").await;
 	assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 	assert_eq!(headers[header::CACHE_CONTROL], "no-store");
@@ -383,6 +388,41 @@ async fn a_source_that_fails_is_asked_again() {
 	let (status, _, land) = ask(&app, "/api/map/3/4/2", "identity").await;
 	assert_eq!(status, StatusCode::OK);
 	assert!(features(&land).is_empty(), "a square with nothing in it");
+}
+
+#[tokio::test]
+async fn a_source_that_failed_is_left_alone_for_a_while() {
+	let source = source(Vec::new()).await;
+	source.broken.store(true, SeqCst);
+	let app = land_from(&format!("{}/planet", source.origin));
+	let path = "/api/map/3/4/2";
+	let together = tokio::join!(
+		ask(&app, path, "gzip"),
+		ask(&app, path, "gzip"),
+		ask(&app, path, "gzip"),
+	);
+	let later = ask(&app, path, "gzip").await;
+	for (status, ..) in [together.0, together.1, together.2, later] {
+		assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+	}
+	assert_eq!(source.fetches.load(SeqCst), 1);
+
+	// Without its TileJSON no square has an address, so one try is enough for
+	// all of them.
+	let asked = Arc::new(AtomicUsize::new(0));
+	let counted = asked.clone();
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let app = land_from(&format!("http://{}/", listener.local_addr().unwrap()));
+	let down = Router::new().fallback(move || async move {
+		counted.fetch_add(1, SeqCst);
+		StatusCode::BAD_GATEWAY
+	});
+	tokio::spawn(async move { axum::serve(listener, down).await });
+	for x in 0..4 {
+		let (status, ..) = ask(&app, &format!("/api/map/3/{x}/2"), "gzip").await;
+		assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+	}
+	assert_eq!(asked.load(SeqCst), 1);
 }
 
 #[tokio::test]
