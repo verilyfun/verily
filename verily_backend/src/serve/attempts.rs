@@ -926,7 +926,7 @@ pub async fn submit_location_proof(
 
 	match (target_coords, radius_meters) {
 		(Some(target), Some(radius)) if radius > 0.0 => {
-			let distance_meters = super::catalogue::haversine_meters((latitude, longitude), target);
+			let distance_meters = super::catalogue::meters_between((latitude, longitude), target);
 			let obs = verily_verification::location::Observation {
 				accuracy_meters,
 				captured_at,
@@ -1013,7 +1013,7 @@ async fn previous_location_observation(
 	}
 	Ok(latest.map(|(captured_at, prev)| {
 		let distance_meters =
-			super::catalogue::haversine_meters((prev.latitude, prev.longitude), current_coords);
+			super::catalogue::meters_between((prev.latitude, prev.longitude), current_coords);
 		verily_verification::location::PreviousObservation {
 			distance_meters,
 			accuracy_meters: prev.accuracy_meters,

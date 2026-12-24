@@ -256,7 +256,7 @@ pub mod rewards {
 		fn mount_ops(server: Server) -> Server {
 			// Link `verily_rewards::ops` so its `#[rpc::*]` inventory entries
 			// register on this host. Do not reimplement the ops here.
-			let _ = verily_rewards::ops::templates;
+			let _ = verily_rewards::ops::into_rpc;
 			server
 		}
 	}

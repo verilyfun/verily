@@ -11,6 +11,7 @@ use uuid::Uuid;
 use verily_rewards::config::DEVNET_USDC_MINT;
 use verily_rewards::decide::{DecodedEscrow, encode_escrow, escrow_address};
 use verily_rewards::gateway::{PlantedGateway, RawAccount};
+use verily_rewards::schema::{ActionRow, RewardPoolRow};
 use verily_rewards::store::{
 	RewardsError, confirm_funding, create_action, create_wallet_challenge, end_early,
 	link_payout_wallet, prepare_funding, publish_action, release_payout, reserve_payout,
@@ -18,9 +19,9 @@ use verily_rewards::store::{
 };
 use verily_rewards::{Gateway, ReleaseCode, ReleaseOutcome, Rewards, RunMode};
 use verily_shared::{
-	ActionDefinitionStatus, ActionRecurrence, ActionRequirementDraft, ActionRequirementKind,
-	CreateActionDefinitionRequest, RewardPayoutStatus, RewardPoolStatus, RewardProblem,
-	RewardTermsDraft,
+	ActionAuthoringProblem, ActionDefinitionStatus, ActionRecurrence, ActionRequirementDraft,
+	ActionRequirementKind, CreateActionDefinitionRequest, RewardPayoutStatus, RewardPoolStatus,
+	RewardProblem, RewardTermsDraft, Timestamp,
 };
 
 fn request(key: &str) -> CreateActionDefinitionRequest {
@@ -134,6 +135,110 @@ async fn publish_waits_for_chain_state_and_an_index_is_assigned_once() {
 			retryable: false,
 		}
 	));
+}
+
+/// What publishing writes to an action.
+#[derive(Debug, PartialEq)]
+struct Published {
+	status: String,
+	revision: i64,
+	published_at: Option<Timestamp>,
+	updated_at: Timestamp,
+}
+
+async fn stored(db: &leptoskit_db::Db) -> Published {
+	let action = ActionRow::query().one(db).await.unwrap();
+	Published {
+		status: action.status,
+		revision: action.revision,
+		published_at: action.published_at,
+		updated_at: action.updated_at,
+	}
+}
+
+async fn force_status(db: &leptoskit_db::Db, status: &str) -> Published {
+	let mut action = ActionRow::query().one(db).await.unwrap();
+	action.status = status.to_owned();
+	action.save(db).await.unwrap();
+	stored(db).await
+}
+
+#[tokio::test]
+async fn a_publish_happens_once_and_only_from_a_draft_or_a_pause() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let creator = Uuid::new_v4();
+	let rewards = rewards();
+	let mut unrewarded = request("walk");
+	unrewarded.reward = None;
+	let created = create_action(&db, &rewards, creator, "Ada", &unrewarded)
+		.await
+		.unwrap();
+	publish_action(&db, &rewards, creator, created.id, created.revision)
+		.await
+		.unwrap();
+	let live = stored(&db).await;
+	assert_eq!((live.status.as_str(), live.revision), ("active", 2));
+	assert!(live.published_at.is_some());
+
+	// A retried request still carries the revision it read before publishing.
+	for revision in [created.revision, live.revision] {
+		let again = publish_action(&db, &rewards, creator, created.id, revision)
+			.await
+			.unwrap();
+		assert_eq!(again.status, ActionDefinitionStatus::Active);
+		assert_eq!(again.revision, live.revision);
+		assert_eq!(stored(&db).await, live);
+	}
+
+	// Resuming is a new revision of an action that was published before.
+	force_status(&db, "paused").await;
+	publish_action(&db, &rewards, creator, created.id, live.revision)
+		.await
+		.unwrap();
+	let resumed = stored(&db).await;
+	assert_eq!((resumed.status.as_str(), resumed.revision), ("active", 3));
+	assert_eq!(resumed.published_at, live.published_at);
+
+	let completed = force_status(&db, "completed").await;
+	assert!(matches!(
+		publish_action(&db, &rewards, creator, created.id, completed.revision).await,
+		Err(RewardsError::Conflict("revisionCompleted"))
+	));
+	assert_eq!(stored(&db).await, completed);
+
+	let unknown = force_status(&db, "archived").await;
+	assert!(matches!(
+		publish_action(&db, &rewards, creator, created.id, unknown.revision).await,
+		Err(RewardsError::Store)
+	));
+	assert_eq!(stored(&db).await, unknown);
+}
+
+#[tokio::test]
+async fn a_paused_action_without_a_funded_escrow_does_not_publish() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let creator = Uuid::new_v4();
+	let rewards = rewards();
+	let created = create_action(&db, &rewards, creator, "Ada", &request("plant"))
+		.await
+		.unwrap();
+	let paused = force_status(&db, "paused").await;
+	// A pool status this server cannot read is not a funded one.
+	for pool_status in ["draft", "awaitingFunding", "unknown"] {
+		let mut pool = RewardPoolRow::query().one(&db).await.unwrap();
+		pool.status = pool_status.to_owned();
+		pool.save(&db).await.unwrap();
+		assert!(
+			matches!(
+				publish_action(&db, &rewards, creator, created.id, paused.revision).await,
+				Err(RewardsError::Authoring(
+					ActionAuthoringProblem::RewardNotFunded
+				))
+			),
+			"{pool_status}"
+		);
+		assert_eq!(stored(&db).await, paused);
+	}
 }
 
 #[tokio::test]

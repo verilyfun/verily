@@ -459,60 +459,23 @@ in
         config.scripts."test:escrow".scriptPackage
       ];
     };
-    "test:server-image" = {
+    "test:postgres" = {
       exec = ''
         set -euo pipefail
-        cd "$DEVENV_ROOT"
-        if ! docker info >/dev/null 2>&1; then
-          echo "test:server-image needs a running Docker or Podman machine." >&2
-          exit 69
-        fi
-        export BUILDAH_FORMAT=docker
-        docker build --platform linux/amd64 --file Dockerfile --tag verily-kit:local .
-
-        free_port() {
-          local port="$1"
-          while nc -z 127.0.0.1 "$port" >/dev/null 2>&1; do
-            port=$((port + 1))
-          done
-          echo "$port"
-        }
-        export VERILY_POSTGRES_PORT="$(free_port 18191)"
-        export VERILY_KIT_PORT="$(free_port 18184)"
-        export VERILY_AUTH_ORIGIN="https://verily-image-check.example.test"
-        secret() { openssl rand -base64 "$1"; }
-        key_b64="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
-        export AUTH_ENCRYPTION_KEYS="2026-12:''${key_b64}"
-        export VERILY_ABUSE_RISK_SALT="$(secret 32)"
-        export VERILY_RECEIPT_SIGNING_PRIVATE_KEY="$(secret 32)"
-        export VERILY_WEBHOOK_SIGNING_MASTER_KEY="$(secret 32)"
-        export VERILY_EVIDENCE_STORAGE_MODE="b2"
-        export VERILY_B2_ENDPOINT="https://s3.us-west-004.backblazeb2.com"
-        export VERILY_B2_REGION="us-west-004"
-        export VERILY_B2_BUCKET="verily-image-check"
-        export VERILY_B2_KEY_ID="image-check"
-        export VERILY_B2_APPLICATION_KEY="$(secret 24)"
-
-        compose=(docker compose --file "$DEVENV_ROOT/docker-compose.yaml"
-          --project-name verily-image-check --profile server)
-        trap '"''${compose[@]}" down --volumes >/dev/null 2>&1 || true' EXIT
-        "''${compose[@]}" up --detach --no-build server
-        boot_started=$SECONDS
-        healthy=false
-        for _ in $(seq 1 90); do
-          if curl --fail --silent --show-error \
-            "http://127.0.0.1:$VERILY_KIT_PORT/healthz" >/dev/null 2>&1; then
-            healthy=true
-            break
-          fi
-          sleep 2
-        done
-        if [ "$healthy" != true ]; then
-          "''${compose[@]}" logs server >&2
-          echo "The production image did not become healthy." >&2
-          exit 1
-        fi
-        echo "The production image is serving /healthz after $((SECONDS - boot_started))s."
+        ${resolvePostgresPort}
+        export VERILY_TEST_POSTGRES_SERVER="''${VERILY_TEST_POSTGRES_SERVER:-postgres://postgres@127.0.0.1:$postgres_port}"
+        exec "$DEVENV_ROOT/tool/test_postgres.sh"
+      '';
+      description = "Run the backend tests that need PostGIS, each on an empty database of its own.";
+      binary = "bash";
+      packages = [
+        pkgs.postgresql_19
+        rustToolchain
+      ];
+    };
+    "test:server-image" = {
+      exec = ''
+        exec "$DEVENV_ROOT/tool/check_server_image.sh"
       '';
       description = "Build the linux/amd64 verily-kit Docker image and boot it against PostGIS.";
       binary = "bash";
