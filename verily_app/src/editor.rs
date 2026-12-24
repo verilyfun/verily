@@ -180,6 +180,7 @@ pub fn Editor(draft: Option<String>) -> Element {
 				pin.load(suggested.latitude, suggested.longitude);
 				rules.load(suggested.proof_rules, false);
 				motion.set(suggested.motion);
+				schedule.suggest(suggested.schedule);
 				if !suggested.proofs.is_empty() {
 					proofs.set(suggested.proofs);
 				}
