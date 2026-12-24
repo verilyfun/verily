@@ -35,6 +35,7 @@ use crate::host::HostFault;
 use crate::host::PlaceFault;
 use crate::host::SigningFault;
 use crate::host::coaching::{self, Counter, Target};
+use crate::host::recording::{self, Clock, Length};
 use crate::l10n::use_l10n;
 use crate::location::LocationFault;
 use crate::model::AttemptOutcome;
@@ -260,6 +261,10 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let captured = remember(&format!("{key}.media"), || None::<CapturedMediaInfo>);
 	let active_window = remember(&format!("{key}.window"), || None::<CaptureWindow>);
 	let counter = remember(&format!("{key}.counter"), || Counter::Loading);
+	let clock = Clock {
+		seconds: remember(&format!("{key}.seconds"), || 0),
+		length: remember(&format!("{key}.length"), || Length::TooShort),
+	};
 	let qr_code = remember(&format!("{key}.qr_code"), String::new);
 	let spoken = use_rpc_query({
 		let attempt_id = attempt_id.clone();
@@ -420,6 +425,15 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			HostFault::Rejected => phase.set(Phase::Failed),
 		}),
 	);
+	let stop_recording = move || {
+		if phase.try_get() == Some(Phase::Recording)
+			&& !stop_rec.is_pending()
+			&& let Some(window) = active_window.try_get().flatten()
+		{
+			phase.set(Phase::Working);
+			stop_rec.mutate(window);
+		}
+	};
 
 	let submit_qr = mutation(
 		&format!("{key}.submit_qr"),
@@ -549,19 +563,20 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 								Ok(()) => {
 									counter.set(Counter::Loading);
 									phase.set(Phase::Recording);
-									if let Some(target) = Target::from_window(&window) {
+									let limits = recording::limits(&window);
+									let target = Target::from_window(&window);
+									let recording = move || {
+										phase.try_get() == Some(Phase::Recording)
+											&& active_window
+												.try_get()
+												.flatten()
+												.is_some_and(|w| w.challenge == window.challenge)
+									};
+									clock.start(limits, recording.clone(), stop_recording);
+									if let Some(target) = target {
 										coaching::start(
 											target,
-											move || {
-												phase.try_get() == Some(Phase::Recording)
-													&& navigation.current() == expected
-													&& active_window
-														.try_get()
-														.flatten()
-														.is_some_and(|w| {
-															w.challenge == window.challenge
-														})
-											},
+											move || recording() && navigation.current() == expected,
 											move |next| counter.set(next),
 										);
 									}
@@ -594,6 +609,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		.filter(|_| phase.get() == Phase::Recording)
 		.and_then(Target::from_window)
 		.map(|target| coaching_panel(target, counter.get()));
+	let limits = window.as_ref().map(recording::limits);
 	let is_venue_code = window
 		.as_ref()
 		.is_some_and(|w| w.kind == ProofKind::VenueCode);
@@ -652,7 +668,21 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									"text-center {} {}",
 									theme::HEADLINE,
 									verily_ink::tone_class("text", verily_ink::CHALK)
-								))),
+								)))
+								.children(limits.map(|limits| {
+									let limit = recording::clock_label(limits.max_seconds);
+									Element::text_from(move || {
+										l10n.capture_elapsed(
+											&recording::clock_label(clock.seconds.get()),
+											&limit,
+										)
+									})
+									.class(format!(
+										"text-center font-[var(--mono)] {} {}",
+										theme::LABEL,
+										verily_ink::tone_class("text", verily_ink::CHALK)
+									))
+								})),
 						),
 					Phase::Review | Phase::PreviewFailed | Phase::Previewing => {
 						chrome::Heading(l10n.capture_review_title(), None)
@@ -734,19 +764,21 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							),
 					)
 				}))
+				.with(
+					limits
+						.filter(|_| {
+							phase.get() == Phase::Recording
+								&& clock.length.get() == Length::TooShort
+						})
+						.map(|limits| {
+							chrome::Muted(l10n.capture_minimum_hint(limits.min_seconds.into()))
+						}),
+				)
 				.with((phase.get() == Phase::Recording).then(|| {
 					chrome::Primary::builder()
 						.label(l10n.capture_record_stop())
 						.disabled(stop_rec.is_pending())
-						.on_press(move || {
-							if phase.try_get() == Some(Phase::Recording)
-								&& !stop_rec.is_pending()
-								&& let Some(window) = active_window.get()
-							{
-								phase.set(Phase::Working);
-								stop_rec.mutate(window);
-							}
-						})
+						.on_press(stop_recording)
 						.seed(817)
 						.build()
 				}))
@@ -823,13 +855,29 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					let attempt_id = attempt_id.clone();
 					let requirement_id = requirement_id.clone();
 					let media = captured.get();
-					let duration_note = media.as_ref().and_then(|media| {
-						(media.duration_ms > 0).then(|| {
-							l10n.capture_review_duration(i64::from(
-								media.duration_ms.div_ceil(1000),
-							))
-						})
+					// A photo has no length.
+					let recorded = media
+						.as_ref()
+						.filter(|media| media.duration_ms > 0)
+						.map(|media| recording::whole_seconds(media.duration_ms));
+					let duration_note =
+						recorded.map(|seconds| l10n.capture_review_duration(seconds.into()));
+					let misfit = recorded.zip(limits).and_then(|(seconds, limits)| {
+						if seconds < limits.min_seconds {
+							Some(l10n.capture_minimum_hint(limits.min_seconds.into()))
+						} else if seconds > limits.max_seconds {
+							let limit = recording::clock_label(limits.max_seconds);
+							Some(l10n.capture_review_too_long(&limit))
+						} else {
+							None
+						}
 					});
+					let fits = misfit.is_none();
+					let limit_note = limits
+						.filter(|_| recorded.is_some() && clock.length.get() == Length::AtLimit)
+						.map(|limits| {
+							l10n.capture_limit_reached(&recording::clock_label(limits.max_seconds))
+						});
 					View()
 						.class(theme::STACK)
 						.children((host::MOBILE_VIEWER && media.is_some()).then(|| {
@@ -865,12 +913,15 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 								theme::muted()
 							))
 						}))
+						.children(limit_note.map(chrome::Muted))
+						.children(misfit.map(|text| chrome::Body(text).aria_live(Live::Polite)))
 						.child(
 							chrome::Primary::builder()
 								.label(l10n.capture_review_send())
-								.disabled(media.is_none() || upload_pending())
+								.disabled(media.is_none() || !fits || upload_pending())
 								.on_press(move || {
-									if phase.try_get().is_some_and(|p| p.can_review())
+									if fits
+										&& phase.try_get().is_some_and(|p| p.can_review())
 										&& !upload_pending()
 										&& let Some(media) = captured.get()
 									{
@@ -1129,6 +1180,7 @@ mod tests {
 
 	fn photo_window() -> CaptureWindow {
 		CaptureWindow {
+			recording: None,
 			stored: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "photo".into(),
@@ -1347,6 +1399,7 @@ mod tests {
 			remember(&format!("{key}.phase"), || phase);
 			remember(&format!("{key}.window"), || {
 				kind.map(|kind| CaptureWindow {
+					recording: None,
 					stored: None,
 					attempt_id: "attempt1".into(),
 					requirement_id: "milestone2".into(),
@@ -1426,6 +1479,7 @@ mod tests {
 		Owner::new().with(|| {
 			let retry = PlaceRetry::OutsideArea { checks_left: 4 };
 			let window = RwSignal::new(Some(CaptureWindow {
+				recording: None,
 				attempt_id: "attempt1".into(),
 				requirement_id: "milestone2".into(),
 				challenge: "challenge".into(),
@@ -1784,6 +1838,7 @@ mod tests {
 	#[test]
 	fn phone_motion_shows_the_hold_target_without_the_sensor_margin() {
 		let window = CaptureWindow {
+			recording: None,
 			stored: None,
 			movement_kind: None,
 			target_repetitions: None,
@@ -1806,6 +1861,7 @@ mod tests {
 	#[test]
 	fn coaching_is_only_visible_while_recording_the_movement_video() {
 		let window = CaptureWindow {
+			recording: None,
 			stored: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "video".into(),
@@ -1894,6 +1950,7 @@ mod tests {
 
 	fn recording(word: Option<&str>, preview: Option<&str>) -> WidgetTester {
 		let window = CaptureWindow {
+			recording: None,
 			stored: None,
 			movement_kind: None,
 			target_repetitions: None,
@@ -1906,6 +1963,121 @@ mod tests {
 			kind: ProofKind::Video,
 		};
 		capture_screen(Phase::Recording, "video", Some(window), preview).0
+	}
+
+	fn sound_window() -> CaptureWindow {
+		CaptureWindow {
+			requirement_id: "sound".into(),
+			kind: ProofKind::Audio,
+			recording: Some(crate::model::RecordingLimits {
+				min_seconds: 8,
+				max_seconds: 90,
+			}),
+			..photo_window()
+		}
+	}
+
+	#[test]
+	fn a_recording_shows_its_time_its_limit_and_the_shortest_length() {
+		let store = crate::state::Store::default();
+		let window = Some(sound_window());
+		let (mut tester, _) = render_capture(
+			&store,
+			&QueryClient::new(),
+			Phase::Recording,
+			"sound",
+			window,
+			None,
+		);
+		let hint = Finder::text("Record at least 8 seconds");
+		assert!(tester.find(&Finder::text("0:00 of 1:30")).is_ok());
+		assert!(tester.find(&hint).is_ok());
+		// Someone who gives up on a take can stop it at any time.
+		let stop = Finder::aria_role(AriaRole::Button, "Stop recording");
+		assert!(tester.find(&stop).is_ok());
+
+		store
+			.signal("capture.attempt.sound.seconds", || 0_u32)
+			.set(65);
+		store
+			.signal("capture.attempt.sound.length", || Length::TooShort)
+			.set(Length::LongEnough);
+		tester.pump();
+		assert!(tester.find(&Finder::text("1:05 of 1:30")).is_ok());
+		assert!(tester.find_all(&hint).is_empty());
+	}
+
+	#[test]
+	fn only_a_recording_of_a_fitting_length_can_be_sent() {
+		for (duration_ms, length, note, sends) in [
+			(
+				7_400,
+				"7 seconds recorded",
+				Some("Record at least 8 seconds"),
+				false,
+			),
+			(7_600, "8 seconds recorded", None, true),
+			(90_400, "90 seconds recorded", None, true),
+			(
+				90_600,
+				"91 seconds recorded",
+				Some("This recording runs past the 1:30 limit. Retake a shorter one."),
+				false,
+			),
+		] {
+			let store = crate::state::Store::default();
+			let client = QueryClient::new();
+			store.signal("capture.attempt.sound.media", || {
+				Some(CapturedMediaInfo {
+					capture_file_id: "cap-1".into(),
+					sha256_hex: "a".repeat(64),
+					byte_length: 200,
+					mime_type: "audio/mp4".into(),
+					duration_ms,
+				})
+			});
+			let window = Some(sound_window());
+			let (mut tester, _) =
+				render_capture(&store, &client, Phase::Review, "sound", window, None);
+			assert!(tester.find(&Finder::text(length)).is_ok());
+			for text in [
+				"Record at least 8 seconds",
+				"This recording runs past the 1:30 limit. Retake a shorter one.",
+			] {
+				let shown = !tester.find_all(&Finder::text(text)).is_empty();
+				assert_eq!(shown, note == Some(text), "{duration_ms} ms: {text}");
+			}
+			assert!(
+				tester
+					.find(&Finder::aria_role(AriaRole::Button, "Retake"))
+					.is_ok()
+			);
+			let _ = tester.tap(&Finder::aria_role(AriaRole::Button, "Send proof"));
+			let sent = client.mutation_states(&mutation_scope::<RequestMediaUpload>());
+			assert_eq!(sent.len(), usize::from(sends), "{duration_ms} ms");
+		}
+	}
+
+	#[test]
+	fn a_recording_that_stopped_by_itself_says_so() {
+		for length in [Length::LongEnough, Length::AtLimit] {
+			let store = crate::state::Store::default();
+			store.signal("capture.attempt.sound.length", || length);
+			store.signal("capture.attempt.sound.media", || {
+				Some(CapturedMediaInfo {
+					capture_file_id: "cap-1".into(),
+					sha256_hex: "a".repeat(64),
+					byte_length: 200,
+					mime_type: "audio/mp4".into(),
+					duration_ms: 89_350,
+				})
+			});
+			let window = Some(sound_window());
+			let client = QueryClient::new();
+			let (tester, _) = render_capture(&store, &client, Phase::Review, "sound", window, None);
+			let note = tester.find_all(&Finder::text("Stopped at the 1:30 limit"));
+			assert_eq!(note.len(), usize::from(length == Length::AtLimit));
+		}
 	}
 
 	#[test]

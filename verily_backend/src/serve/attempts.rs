@@ -33,6 +33,7 @@ use verily_api::PhoneMotion;
 use verily_api::PlaceCheck;
 use verily_api::PlaceRetry;
 use verily_api::ProofReceipt;
+use verily_api::RecordingLimits;
 use verily_api::SpokenWord;
 use verily_api::StoredProof;
 use verily_rewards::RewardsError;
@@ -301,6 +302,8 @@ fn window_view(
 			.target_repetitions
 			.filter(|_| video)
 			.and_then(|count| u32::try_from(count).ok()),
+		recording: (video || requirement.kind == ActionRequirementKind::Audio)
+			.then(|| recording_limits(requirement)),
 		motion: rule.and_then(phone_motion),
 		motion_duration_ms: rule.map(motion_duration_ms),
 		attempt_id: attempt.to_string(),
@@ -309,6 +312,23 @@ fn window_view(
 		spoken_word: None,
 		kind: super::proof_kind(requirement.kind),
 		stored,
+	}
+}
+
+/// The lengths a recording for `requirement` may have. A rule without its own
+/// takes up to five minutes, the longest that any phone records.
+fn recording_limits(requirement: &ActionRequirementView) -> RecordingLimits {
+	const LONGEST: u32 = 300;
+	let seconds = |value: Option<i64>, otherwise: u32| {
+		value
+			.and_then(|seconds| u32::try_from(seconds).ok())
+			.filter(|seconds| (1..=LONGEST).contains(seconds))
+			.unwrap_or(otherwise)
+	};
+	let min_seconds = seconds(requirement.min_duration_seconds, 1);
+	RecordingLimits {
+		min_seconds,
+		max_seconds: seconds(requirement.max_duration_seconds, LONGEST).max(min_seconds),
 	}
 }
 
