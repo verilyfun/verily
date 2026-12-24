@@ -683,11 +683,13 @@ fn view(row: &AgentRequestRow, now: DateTime<Utc>) -> rpc::Result<AgentRequestVi
 		WITHDRAWN => AgentRequestStatus::Withdrawn,
 		_ => AgentRequestStatus::Outdated,
 	};
+	let change = change(row)?;
 	Ok(AgentRequestView {
 		id: row.id.to_string(),
 		agent_name: row.agent_name.clone(),
 		status,
-		change: change(row)?,
+		title: change.title().to_owned(),
+		change: Some(change),
 		action_id: row.action_id.map(|id| id.to_string()),
 		outcome: row
 			.outcome

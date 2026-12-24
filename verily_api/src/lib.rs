@@ -758,12 +758,28 @@ pub struct AgentRequestView {
 	/// The name the agent registered with. Verily has not checked it.
 	pub agent_name: String,
 	pub status: AgentRequestStatus,
-	pub change: AgentChange,
+	/// What the change calls its action.
+	pub title: String,
+	/// The change, or nothing when it is of a kind this build doesn't know. An
+	/// installed app can be older than the server, and one such request must
+	/// not hide the others or keep the app from asking for an update.
+	#[serde(default, deserialize_with = "if_known")]
+	pub change: Option<AgentChange>,
 	/// The action it changes, or the one it made.
 	pub action_id: Option<String>,
+	/// What confirming it did, with the same exception.
+	#[serde(default, deserialize_with = "if_known")]
 	pub outcome: Option<AgentRequestOutcome>,
 	pub created_at_unix: i64,
 	pub expires_at_unix: i64,
+}
+
+fn if_known<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+	T: serde::de::DeserializeOwned,
+{
+	serde_json::Value::deserialize(deserializer).map(|value| serde_json::from_value(value).ok())
 }
 
 /// What a phone needs to confirm one request.
@@ -1251,6 +1267,33 @@ impl std::fmt::Debug for AppLinkRedirect {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_older_build_still_reads_a_request_of_a_newer_kind() {
+		let request = |change: serde_json::Value, outcome: &str| {
+			serde_json::json!({
+				"id":"one", "agent_name":"Claude", "status":"confirmed", "title":"Fill a bag",
+				"change":change, "action_id":"act", "outcome":outcome,
+				"created_at_unix":0, "expires_at_unix":1
+			})
+		};
+		let known = serde_json::json!({"kind":"pause", "action_id":"act", "title":"Fill a bag"});
+		let requests: Vec<AgentRequestView> = serde_json::from_value(serde_json::json!([
+			request(
+				serde_json::json!({"kind":"transfer", "to":"someone"}),
+				"transferred"
+			),
+			request(known, "paused"),
+		]))
+		.unwrap();
+		assert_eq!(requests[0].title, "Fill a bag");
+		assert_eq!((&requests[0].change, requests[0].outcome), (&None, None));
+		assert_eq!(requests[1].outcome, Some(AgentRequestOutcome::Paused));
+		assert!(matches!(
+			requests[1].change,
+			Some(AgentChange::Pause { .. })
+		));
+	}
 
 	#[test]
 	fn the_server_names_the_action_a_change_is_about() {
