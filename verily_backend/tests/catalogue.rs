@@ -900,6 +900,7 @@ async fn a_rewarded_draft_waits_for_its_escrow_on_chain() {
 		pool.pool_id,
 		uuid::Uuid::new_v4(),
 		bea.account().uuid(),
+		chrono::Utc::now(),
 	)
 	.await
 	.unwrap();
