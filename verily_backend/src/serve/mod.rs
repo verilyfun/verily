@@ -124,6 +124,7 @@ pub use external::request_app_verification;
 pub use moderation::appeal_moderation;
 pub use moderation::get_moderation_case;
 pub use moderation::is_action_safety_held;
+pub(crate) use moderation::is_attempt_held;
 pub use moderation::list_moderation_queue;
 pub use moderation::list_my_appeals;
 pub use moderation::list_my_moderation_cases;

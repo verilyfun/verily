@@ -348,7 +348,7 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
     "liveChallenge": "passed",
     "content": "passed"
   },
-  "capturedAt": "2026-10-12T08:30:12Z",
+  "submittedAt": "2026-10-12T08:30:12Z",
   "evidence": { "sha256": "…", "mimeType": "video/mp4" }
 }
 ```
@@ -363,7 +363,10 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
   person's later requests. When the person disconnects the App in Verily, the
   App gets a new id the next time.
 - A `declined` or `expired` receipt says `notChecked` everywhere and carries no
-  `capturedAt` or `evidence`, even when a check-in was sent first.
+  `submittedAt` or `evidence`, even when a check-in was sent first.
+- `submittedAt` is when the proof reached Verily, not when it was recorded.
+  When `liveCapture` is `passed`, the recording was made at most 30 minutes
+  before that, inside the capture window Verily opened for this request.
 - With `shareEvidence` and consent, the receipt endpoint also returns a
   5-minute download URL for the pinned original. It is never in the JWS.
 - Codes work once and expire after 5 minutes; receipts can always be fetched
@@ -382,9 +385,11 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
   `{"code":"…"}` to redeem the code or `{}` to refetch with the key alone. It
   answers `{"requestId","status","receipt","evidence"?:{"url","expiresAt"}}`;
   a bad, used, or expired code is 400 `invalid_grant`, a request without a
-  result yet is 409 `not_ready`, also after its deadline while Verily staff hold
-  the proof for a safety review, and a server without a receipt key is 503
-  `receipts_unavailable`. Finishing again issues a new code and invalidates
+  result yet is 409 `not_ready`, and a server without a receipt key is 503
+  `receipts_unavailable`. While Verily staff hold the proof, the action or the
+  person for a safety review, the answer is 409 `not_ready` too, after the
+  deadline and even for a result that was ready before. A 409 does not use up
+  the code. Finishing again issues a new code and invalidates
   the old one.
 
 Under the hood a verification request is a private, single-use action with one

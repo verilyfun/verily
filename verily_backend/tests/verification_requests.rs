@@ -58,6 +58,7 @@ use verily_backend::schema::ActionRow;
 use verily_backend::schema::Attempt;
 use verily_backend::schema::CaptureWindowRow;
 use verily_backend::schema::Evidence;
+use verily_backend::schema::ModerationCaseRow;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewEvidenceDecision;
 use verily_backend::schema::NewModerationCaseRow;
@@ -303,6 +304,24 @@ impl Scene {
 				serde_json::from_str(&row.payload_json).unwrap()
 			})
 			.collect()
+	}
+
+	/// Staff put something of Ada's on a safety hold.
+	async fn hold(&self, kind: &str, id: String) -> ModerationCaseRow {
+		NewModerationCaseRow {
+			reporter_id: self.owner.account(),
+			owner_id: Some(self.ada.account()),
+			target_kind: kind.to_owned(),
+			target_id: id,
+			reason: "fraud".to_owned(),
+			holds_on_report: false,
+			status: "held".to_owned(),
+			notes: None,
+			assigned_moderator_id: None,
+		}
+		.insert(&self.db())
+		.await
+		.unwrap()
 	}
 
 	/// Moves a request's deadline into the past.
@@ -809,7 +828,8 @@ async fn a_reviewed_recording_reaches_the_app_through_its_one_time_code() {
 		claims["evidence"],
 		json!({"sha256": evidence.sha256_digest, "mimeType": "video/mp4"})
 	);
-	assert!(claims["capturedAt"].as_str().unwrap().ends_with('Z'));
+	assert!(claims["submittedAt"].as_str().unwrap().ends_with('Z'));
+	assert_eq!(claims.get("capturedAt"), None, "nobody knows that moment");
 	let text = claims.to_string();
 	for private in [
 		scene.ada.account().to_string(),
@@ -1131,7 +1151,7 @@ async fn declining_tells_the_app_that_and_never_who() {
 	let (_, claims) = scene.claims(&id).await;
 	assert_eq!(claims["status"], "declined");
 	assert_eq!(claims.get("sub"), None);
-	assert_eq!(claims.get("capturedAt"), None);
+	assert_eq!(claims.get("submittedAt"), None);
 	for (_, check) in claims["checks"].as_object().unwrap() {
 		assert_eq!(check, "notChecked");
 	}
@@ -1232,20 +1252,7 @@ async fn proof_sent_in_time_waits_out_a_safety_hold() {
 	scene
 		.check_in(&scene.ada, &capture.attempt_id, &capture.proof, 51.5008)
 		.await;
-	let mut case = NewModerationCaseRow {
-		reporter_id: scene.owner.account(),
-		owner_id: Some(scene.ada.account()),
-		target_kind: "account".to_owned(),
-		target_id: scene.ada.account().to_string(),
-		reason: "fraud".to_owned(),
-		holds_on_report: false,
-		status: "held".to_owned(),
-		notes: None,
-		assigned_moderator_id: None,
-	}
-	.insert(&scene.db())
-	.await
-	.unwrap();
+	let mut case = scene.hold("account", scene.ada.account().to_string()).await;
 	scene.run_out(&id).await;
 	assert_eq!(scene.sweep().await, 0);
 	let early = scene.receipt(&id, &json!({})).await;
@@ -1258,6 +1265,41 @@ async fn proof_sent_in_time_waits_out_a_safety_hold() {
 	assert_eq!(scene.sweep().await, 1);
 	assert_eq!(scene.claims(&id).await.1["status"], "verified");
 	assert_eq!(scene.events().await[0]["status"], "verified");
+}
+
+#[tokio::test]
+async fn a_result_on_a_safety_hold_stays_with_verily() {
+	let scene = Scene::new().await;
+	let id = scene
+		.open(|body| {
+			body["kind"] = "photo".into();
+			body["shareEvidence"] = true.into();
+		})
+		.await;
+	let capture = scene.accept(&scene.ada, &id).await;
+	scene.film(&scene.ada, &capture, "image/jpeg").await;
+	let code = json!({"code": code(&scene.finish(&scene.ada, &id).await.unwrap())});
+
+	// The proof waits for a reviewer when staff put it on hold.
+	let mut case = scene.hold("attempt", capture.attempt_id.clone()).await;
+	for body in [&code, &json!({})] {
+		let held = scene.receipt(&id, body).await;
+		refused(held, StatusCode::CONFLICT, "not_ready").await;
+	}
+	case.status = "cleared".to_owned();
+	case.save(&scene.db()).await.unwrap();
+	let answer = read(scene.receipt(&id, &code).await, StatusCode::OK).await;
+	assert_eq!(answer["status"], "pendingReview", "the code still worked");
+
+	// A result that was ready before is held back just the same.
+	scene.review(true).await;
+	let (answer, _) = scene.claims(&id).await;
+	assert_eq!(answer["status"], "verified");
+	assert!(answer["evidence"]["url"].is_string());
+	case.status = "held".to_owned();
+	case.save(&scene.db()).await.unwrap();
+	let held = scene.receipt(&id, &json!({})).await;
+	refused(held, StatusCode::CONFLICT, "not_ready").await;
 }
 
 #[tokio::test]
