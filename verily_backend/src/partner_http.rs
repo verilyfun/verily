@@ -47,6 +47,7 @@ use leptoskit_db::DbError;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
+use rand::Rng as _;
 use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha256;
@@ -467,6 +468,21 @@ fn database_status(error: &DbError) -> StatusCode {
 	}
 }
 
+/// Waits before a transaction that lost to another one runs again, and not at
+/// all before the first `attempt`, zero.
+///
+/// Postgres refuses the loser for as long as the winner takes to commit, so
+/// tries without a pause are all spent inside one slow commit. The wait doubles
+/// from 25-50 ms to 50-100 ms, and is random so that two losers part. Call it
+/// first in the loop, where the last try's transaction is already dropped.
+async fn wait_for_winner(attempt: u32) {
+	if attempt > 0 {
+		let longest = 25 << attempt.min(2);
+		let wait = rand::thread_rng().gen_range(longest / 2..=longest);
+		tokio::time::sleep(Duration::from_millis(wait)).await;
+	}
+}
+
 async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyAppRow, StatusCode> {
 	let auth = headers
 		.get("authorization")
@@ -525,7 +541,8 @@ async fn post_confirmation(
 	if let Some(error) = body.validation_error(&headers) {
 		return error;
 	}
-	for _ in 0..3 {
+	for attempt in 0..3 {
+		wait_for_winner(attempt).await;
 		let Ok(tx) = db.begin_serializable().await else {
 			return StatusCode::SERVICE_UNAVAILABLE.into_response();
 		};
@@ -622,7 +639,8 @@ async fn post_link_exchange(
 		return invalid_grant();
 	};
 	// Concurrent grants for the same pair must agree even on the first link.
-	for _ in 0..3 {
+	for attempt in 0..3 {
+		wait_for_winner(attempt).await;
 		match exchange_grant(&state.db, app.id, &headers, &body).await {
 			Ok(response) => return Json(response).into_response(),
 			Err(error) if error.is_contended() => {}

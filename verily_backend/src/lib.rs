@@ -338,7 +338,7 @@ pub fn start(
 
 	// Session layer wraps application routes; IdP layer wraps outside it.
 	let app = app.layer(auth.layer());
-	let mut app = layer_idp(app, db, idp.as_ref(), mcp, roles)?;
+	let mut app = layer_idp(app, db, idp.as_ref(), mcp, &backend, roles)?;
 	if roles.web() {
 		// Outside the sessions, so a shared cache never holds someone's cookie.
 		let land = MapLand::from_env(&std::env::vars().collect())?;
@@ -363,13 +363,14 @@ fn layer_idp(
 	db: &Db,
 	idp: Option<&Idp>,
 	mcp: Option<&McpConfig>,
+	backend: &BackendHandle,
 	roles: Roles,
 ) -> Result<Router, leptoskit_mcp::McpError> {
 	Ok(match (idp, mcp) {
 		(Some(idp), Some(config)) => {
 			// Auth consumes Delegation. MCP needs it directly from the IdP.
 			let app = if roles.web() {
-				app.merge(serve::mcp::router(db, idp, config)?)
+				app.merge(serve::mcp::router(db, idp, config, backend)?)
 			} else {
 				app
 			};
