@@ -40,7 +40,7 @@ pub use decide::{
 	publish_block, review_blocks_release,
 };
 pub use gateway::{Gateway, PlantedGateway, RawAccount};
-pub use ops::{CallerName, RewardsHandle};
+pub use ops::RewardsHandle;
 pub use store::{
 	ReservedPayout, RewardsError, accept_review, confirm_funding, create_action,
 	ensure_can_go_live, link_payout_wallet, prepare_funding, publish_action, release_payout,
