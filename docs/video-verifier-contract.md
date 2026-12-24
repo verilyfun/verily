@@ -40,8 +40,8 @@ cannot change what the verifier or a reviewer sees. The verifier must return
 the SHA-256 it observed, and a response that does not match the digest the
 server computed at confirmation is refused.
 
-The link itself holds the storage path, which contains the participant's
-account id. Only give the job to a service that may see it.
+The link itself holds the storage path. It names the attempt, the requirement
+and the recording by their ids, and never the participant's account.
 
 ## Request
 
