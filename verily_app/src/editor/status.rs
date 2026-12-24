@@ -157,7 +157,7 @@ pub(super) fn published(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use leptoskit::native::Role;
 	use leptoskit::query::{RetryPolicy, use_query_client};
 	use leptoskit::reactive::Owner;
@@ -170,16 +170,16 @@ mod tests {
 	use crate::test_runtime::{install, settle};
 	use crate::{Action, EditAction, Navigation, Route, Shared};
 
-	const PUBLISH: &str = "Publish";
+	pub(in crate::editor) const PUBLISH: &str = "Publish";
 	const PAUSE: &str = "Pause";
-	const SAVE: &str = "Save draft";
+	pub(in crate::editor) const SAVE: &str = "Save draft";
 	const VIEW: &str = "View as a participant";
 	const READ_ONLY: &str = "This action has been published, so its details can't change.";
 	const CONFIRM: &str = "Publish “Photograph the river”?";
 	// Calls can't leave a unit test, so a request that was made ends here.
 	const FAILED: &str = "Part of this action can't be saved yet. Check each step and try again.";
 
-	fn action(status: DraftStatus) -> DraftInput {
+	pub(in crate::editor) fn action(status: DraftStatus) -> DraftInput {
 		DraftInput {
 			id: Some("river".into()),
 			status,
@@ -197,14 +197,14 @@ mod tests {
 		}
 	}
 
-	struct Screen {
-		ui: WidgetTester,
+	pub(in crate::editor) struct Screen {
+		pub ui: WidgetTester,
 		navigation: Navigation,
-		owner: Owner,
+		pub owner: Owner,
 	}
 
 	impl Screen {
-		fn open(route: Route) -> Self {
+		pub fn open(route: Route) -> Self {
 			install();
 			let navigation = Navigation::new(Route::Create);
 			navigation.navigate(route);
@@ -240,7 +240,7 @@ mod tests {
 		}
 
 		/// The editor of an action the server has answered for.
-		fn editing(draft: DraftInput) -> Self {
+		pub fn editing(draft: DraftInput) -> Self {
 			let mut screen = Self::open(
 				EditAction {
 					action: "river".into(),
@@ -251,7 +251,7 @@ mod tests {
 			screen
 		}
 
-		fn answer(&mut self, draft: DraftInput) {
+		pub fn answer(&mut self, draft: DraftInput) {
 			self.owner.with(|| {
 				use_query_client().set_query_data(
 					&query_scope::<GetDraft>(),
@@ -265,7 +265,7 @@ mod tests {
 			self.ui.pump();
 		}
 
-		fn press(&mut self, name: &str) {
+		pub fn press(&mut self, name: &str) {
 			self.ui.tap(&button(name)).unwrap();
 			self.ui.pump();
 		}
@@ -282,7 +282,7 @@ mod tests {
 				.collect()
 		}
 
-		fn shows(&self, text: &str) -> usize {
+		pub fn shows(&self, text: &str) -> usize {
 			self.ui.find_all(&Finder::text(text)).len()
 		}
 	}

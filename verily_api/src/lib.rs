@@ -401,6 +401,28 @@ pub enum CameraMovement {
 	TableTennisBounces,
 }
 
+impl CameraMovement {
+	/// The most reps anyone could finish in a recording this long. The server
+	/// refuses a higher target, and has a test that both agree.
+	#[must_use]
+	pub const fn most_in(self, seconds: u32) -> u32 {
+		let milliseconds = match self {
+			Self::Squats | Self::PressUps => 1000,
+			Self::SitUps
+			| Self::Lunges
+			| Self::LateralRaises
+			| Self::BicepsCurls
+			| Self::SideBends => 1200,
+			Self::StarJumps => 700,
+			Self::Burpees => 2500,
+			Self::HighKnees => 400,
+			Self::FootballKickUps => 350,
+			Self::TableTennisBounces => 250,
+		};
+		seconds.saturating_mul(1000) / milliseconds
+	}
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfirmationMode {
@@ -529,12 +551,6 @@ impl DraftInput {
 			latitude: None,
 			longitude: None,
 		}
-	}
-
-	/// A title and a place name are the minimum the editor will send.
-	#[must_use]
-	pub fn ready_to_save(&self) -> bool {
-		!self.title.trim().is_empty() && !self.place_name.trim().is_empty()
 	}
 }
 

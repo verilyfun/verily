@@ -353,6 +353,7 @@ fn webhook(
 				None,
 				false,
 				755,
+				None,
 			))
 			.with(chrome::Field(
 				l10n.apps_webhook_label(),
@@ -361,6 +362,7 @@ fn webhook(
 				Some(l10n.apps_webhook_hint().into()),
 				false,
 				757,
+				None,
 			))
 			.with(webhook_preview(&webhook.get()))
 			.with(chrome::Primary(
@@ -478,6 +480,7 @@ fn redirects(
 				Some(l10n.apps_redirect_hint().into()),
 				false,
 				771,
+				None,
 			))
 			.with(duplicate.then(|| chrome::Body(l10n.apps_redirect_duplicate())))
 			.with(chrome::Quiet(
