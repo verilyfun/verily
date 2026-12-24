@@ -495,6 +495,33 @@ mod tests {
 	}
 
 	#[test]
+	fn the_editor_and_the_server_agree_on_how_many_reps_fit() {
+		use CameraMovement::*;
+		for movement in [
+			Squats,
+			PressUps,
+			SitUps,
+			Lunges,
+			StarJumps,
+			Burpees,
+			HighKnees,
+			LateralRaises,
+			BicepsCurls,
+			SideBends,
+			FootballKickUps,
+			TableTennisBounces,
+		] {
+			let (_, verifier) = movement_kinds(movement);
+			for seconds in [3, 7, 10, 60] {
+				let most = movement.most_in(seconds);
+				let fits = |reps| movement::validate_target(verifier, Some(reps), seconds).is_ok();
+				assert!(fits(most), "{movement:?} {seconds}");
+				assert!(!fits(most + 1), "{movement:?} {seconds}");
+			}
+		}
+	}
+
+	#[test]
 	fn incompatible_or_incomplete_rules_never_fall_back_to_a_default_check() {
 		let criteria = media("Show the gate.", None);
 		let mut input = draft(ProofKind::Photo, criteria.clone());
