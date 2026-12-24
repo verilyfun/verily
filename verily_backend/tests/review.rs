@@ -49,6 +49,7 @@ use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::Reviewer;
 use verily_backend::schema::RewardPayoutRow;
 use verily_backend::schema::RewardPoolRow;
+use verily_rewards::Rewards;
 use verily_rewards::RewardsError;
 use verily_rewards::schema::NewRewardPayoutRow;
 use verily_rewards::store::accept_review;
@@ -624,11 +625,16 @@ async fn a_rejection_can_be_appealed_once_by_its_participant() {
 }
 
 async fn reviewed_world() -> World {
-	let mut rewards = planted_rewards();
-	rewards.review_threshold_atoms = 1;
-	let world = world_with(rewards).await;
+	let world = world_with(low_threshold()).await;
 	world.seed().await;
 	world
+}
+
+/// Every reward is large enough to need a reviewer.
+fn low_threshold() -> Rewards {
+	let mut rewards = planted_rewards();
+	rewards.review_threshold_atoms = 1;
+	rewards
 }
 
 async fn link(world: &World, who: &Person, seed: u8) -> String {
@@ -1001,13 +1007,31 @@ async fn a_large_payout_goes_on_when_its_reviewer_is_enabled_again() {
 
 #[tokio::test]
 async fn closed_accounts_do_not_fill_the_queue() {
+	queue_leaves_out_closed_accounts(&reviewed_world().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_review_queue_test with PostGIS"]
+async fn postgres_leaves_closed_accounts_out_of_the_queue() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	assert!(url.ends_with("/verily_review_queue_test"));
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let world = build_world(db, low_threshold());
+	world.seed().await;
+	queue_leaves_out_closed_accounts(&world).await;
+}
+
+async fn queue_leaves_out_closed_accounts(world: &World) {
 	const MANY: i64 = 101;
-	let world = reviewed_world().await;
 	let rex = world.person("rex@example.com").await;
 	let gone = world.person("gone@example.com").await;
 	world.grant_reviewer(&rex).await;
 	let ada = world.person("ada@example.com").await;
-	pending_attempt(&world, &ada, "Westminster").await;
+	pending_attempt(world, &ada, "Westminster").await;
 	let db = world.db.system("fill the queue in a test");
 	let pool = RewardPoolRow::query().first(&db).await.unwrap().unwrap();
 	let before = chrono::Utc::now() - chrono::Duration::days(1);
@@ -1048,7 +1072,7 @@ async fn closed_accounts_do_not_fill_the_queue() {
 	.await
 	.unwrap();
 	assert_eq!(queue().await, 2);
-	hold_payout_of_ada(&world, &rex, &db).await;
+	hold_payout_of_ada(world, &rex, &db).await;
 	assert_eq!(queue().await, 2);
 }
 

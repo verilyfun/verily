@@ -11,6 +11,7 @@ use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
+use leptoskit_db::Table;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use verily_api::AppealReceipt;
@@ -330,46 +331,57 @@ async fn held_payout(
 }
 
 /// Up to 100 attempts of other people that wait for a reviewer, the oldest
-/// first. Nobody reviews the proof of a closed account, so those don't count.
+/// first.
 async fn pending_attempts(
 	connection: &impl Read,
 	reviewer: Id<AuthAccount>,
 ) -> rpc::Result<Vec<Attempt>> {
-	const PAGE: usize = 100;
-	let mut open = Vec::new();
-	for page in 0.. {
-		let attempts = Attempt::query()
-			.filter(|row| {
-				row.status.eq(status_name(AttemptStatus::PendingReview))
-					& row.participant_id.ne(reviewer)
-			})
-			.order_by(|row| row.submitted_at.asc())
-			.order_by(|row| row.id.asc())
-			.limit(PAGE as u64)
-			.offset(page * PAGE as u64)
-			.all(connection)
-			.await
-			.map_err(db)?;
-		let last = attempts.len() < PAGE;
-		for attempt in attempts {
-			if !is_closed(connection, attempt.participant_id).await? {
-				open.push(attempt);
-			}
-		}
-		if last || open.len() >= PAGE {
-			break;
-		}
-	}
-	open.truncate(PAGE);
-	Ok(open)
+	attempts_of_others(
+		connection,
+		reviewer,
+		"",
+		"t.status = $2",
+		"t.submitted_at, t.id LIMIT 100",
+		[Value::Text(
+			status_name(AttemptStatus::PendingReview).into(),
+		)],
+	)
+	.await
 }
 
-async fn is_closed(connection: &impl Read, account: Id<AuthAccount>) -> rpc::Result<bool> {
-	AccountClosureRow::query()
-		.filter(|row| row.account_id.eq(account))
-		.exists(connection)
-		.await
-		.map_err(db)
+/// Attempts of other people, without those of closed accounts, because nobody
+/// reviews their proof. It is raw SQL so that they are left out before any
+/// limit counts them. The attempts are `t`, and `args` start at `$2` in the
+/// filter; SQLite numbers them in the order they appear. The caller has checked
+/// that this is a reviewer.
+async fn attempts_of_others(
+	connection: &impl Read,
+	reviewer: Id<AuthAccount>,
+	join: &str,
+	filter: &str,
+	order: &str,
+	args: impl IntoIterator<Item = Value>,
+) -> rpc::Result<Vec<Attempt>> {
+	let mut all = vec![Value::Uuid(reviewer.uuid())];
+	all.extend(args);
+	let rows = Statement::new(
+		format!(
+			"SELECT t.{} FROM attempts t {join} WHERE t.participant_id <> $1
+			 AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = t.participant_id)
+			 AND {filter} ORDER BY {order}",
+			Attempt::COLUMNS.join(", t."),
+		),
+		all,
+	)
+	.reads::<Attempt>()
+	.reads::<RewardPayoutRow>()
+	.reads::<AccountClosureRow>()
+	.fetch(connection)
+	.await
+	.map_err(db)?;
+	rows.into_iter()
+		.map(|row| Attempt::from_values(row).map_err(|error| db(error.into())))
+		.collect()
 }
 
 /// Up to 100 verified attempts whose payouts wait for a reviewer other than
@@ -379,25 +391,21 @@ async fn attempts_with_held_payouts(
 	connection: &impl Read,
 	reviewer: Id<AuthAccount>,
 ) -> rpc::Result<Vec<Attempt>> {
-	let payouts = RewardPayoutRow::query()
-		.filter(|row| {
-			row.status.eq(name(&RewardPayoutStatus::HeldForReview))
-				& row.payable_until.gt(Utc::now())
-				& row.account_id.ne(reviewer.uuid())
-		})
-		.order_by(|row| row.created_at.asc())
-		.all(connection)
-		.await
-		.map_err(db)?;
+	let held = attempts_of_others(
+		connection,
+		reviewer,
+		"JOIN reward_payouts p ON p.attempt_id = t.id",
+		"p.status = $2 AND p.payable_until > $3",
+		"p.created_at, p.id",
+		[
+			Value::Text(name(&RewardPayoutStatus::HeldForReview)),
+			Value::Timestamp(Utc::now()),
+		],
+	)
+	.await?;
 	let mut attempts = Vec::new();
-	for payout in payouts {
-		let attempt = Attempt::find(connection, Id::from_uuid(payout.attempt_id))
-			.await
-			.map_err(db)?;
-		if let Some(attempt) = attempt
-			&& !is_closed(connection, attempt.participant_id).await?
-			&& held_payout(connection, &attempt).await?.is_some()
-		{
+	for attempt in held {
+		if held_payout(connection, &attempt).await?.is_some() {
 			attempts.push(attempt);
 		}
 		if attempts.len() == 100 {
