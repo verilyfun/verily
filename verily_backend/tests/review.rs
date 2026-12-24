@@ -703,6 +703,36 @@ async fn a_person_accepting_valuable_proof_leaves_only_the_wallet_to_link() {
 }
 
 #[tokio::test]
+async fn a_reviewer_sees_when_proof_arrived_and_what_it_would_pay() {
+	let world = reviewed_world().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let before = chrono::Utc::now();
+	pending_attempt(&world, &ada, "Westminster").await;
+	let after = chrono::Utc::now();
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	for proof in queue {
+		let sent = proof.submitted_at.unwrap();
+		let sent = sent.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+		let slack = chrono::Duration::milliseconds(1);
+		assert!(before - slack <= sent && sent <= after + slack, "{sent}");
+		assert_eq!(proof.pays.as_deref(), Some("2 USDC"));
+	}
+
+	// Others took every payout meanwhile, so accepting it pays nothing.
+	let db = world.db.system("empty a pool in a test");
+	for mut pool in RewardPoolRow::query().all(&db).await.unwrap() {
+		pool.payouts_reserved = pool.max_payouts;
+		pool.save(&db).await.unwrap();
+	}
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	assert!(queue.iter().all(|proof| proof.pays.is_none()));
+}
+
+#[tokio::test]
 async fn a_large_payout_goes_to_another_reviewer_when_the_first_one_leaves() {
 	let world = reviewed_world().await;
 	let ada = world.person("ada@example.com").await;
@@ -748,6 +778,7 @@ async fn a_large_payout_goes_to_another_reviewer_when_the_first_one_leaves() {
 	for proof in &queue {
 		assert!(proof.accept_only);
 		assert_eq!(proof.reason, "payout_review");
+		assert_eq!(proof.pays.as_deref(), Some("2 USDC"));
 	}
 	assert!(queue.iter().any(|proof| proof.media_review_url.is_some()));
 	assert_forbidden(

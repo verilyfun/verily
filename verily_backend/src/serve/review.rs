@@ -33,6 +33,7 @@ use verily_shared::RewardPayoutStatus;
 use verily_verification::evidence::stored_for;
 
 use super::Backend;
+use super::amount_label;
 use super::attempts::answers;
 use super::attempts::decision_history;
 use super::attempts::decision_status;
@@ -243,6 +244,7 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 		} else {
 			undecided_proof(cx.db(), &attempt).await?
 		};
+		let pays = pays(cx.db(), &attempt).await?;
 		for (evidence, reason) in proofs {
 			let Some(requirement) = requirements
 				.iter()
@@ -272,6 +274,8 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 				kind: proof_kind(requirement.kind),
 				reason: reason.to_owned(),
 				accept_only,
+				submitted_at: Some(evidence.submitted_at.to_rfc3339()),
+				pays: pays.clone(),
 				measured: from_stored(evidence.measurement.as_deref()),
 				media_expires_at_ms: link.as_ref().map(|read| read.expires_at.timestamp_millis()),
 				media_review_url: link.map(|read| read.url),
@@ -279,6 +283,29 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 		}
 	}
 	Ok(queue)
+}
+
+/// What an attempt is paid, or would win when it verifies now.
+async fn pays(connection: &impl Read, attempt: &Attempt) -> rpc::Result<Option<String>> {
+	let Some(newest) = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt.id))
+		.order_by(|row| row.submitted_at.desc())
+		.first(connection)
+		.await
+		.map_err(db)?
+	else {
+		return Ok(None);
+	};
+	let pool = verily_rewards::store::winnable_pool(
+		connection,
+		attempt.action_id,
+		attempt.id.uuid(),
+		attempt.participant_id.uuid(),
+		newest.submitted_at,
+	)
+	.await
+	.map_err(into_rpc)?;
+	Ok(pool.map(|pool| amount_label(pool.amount_per_payout, pool.decimals, &pool.token_symbol)))
 }
 
 /// Proof of a pending attempt that a person has to decide, and why.

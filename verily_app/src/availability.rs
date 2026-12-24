@@ -144,7 +144,7 @@ fn passed(instant: Option<&str>, now: Timestamp) -> bool {
 }
 
 /// `3 January, 09:00 UTC`, with the year when it isn't this one.
-fn words(instant: &str, now: Timestamp, l10n: &L10n) -> Option<String> {
+pub(crate) fn words(instant: &str, now: Timestamp, l10n: &L10n) -> Option<String> {
 	let date = instant.parse::<Timestamp>().ok()?;
 	let part = |format| date.format(format).to_string();
 	let year = part("%Y");

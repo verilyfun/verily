@@ -4187,26 +4187,11 @@
   "@reviewKindExternalApp": {
     "description": "Kind of proof."
   },
-  "reviewKindWithDuration": "{kind} · {seconds, plural, =1{1 second} other{{seconds} seconds}}",
-  "@reviewKindWithDuration": {
-    "description": "A kind of proof with its length.",
+  "reviewSent": "Sent {date}",
+  "@reviewSent": {
+    "description": "When a proof reached Verily, for its reviewer.",
     "placeholders": {
-      "kind": {
-        "type": "String"
-      },
-      "seconds": {
-        "type": "int"
-      }
-    }
-  },
-  "reviewTimes": "Captured {captured} · sent {submitted}",
-  "@reviewTimes": {
-    "description": "When the proof was captured and sent.",
-    "placeholders": {
-      "captured": {
-        "type": "String"
-      },
-      "submitted": {
+      "date": {
         "type": "String"
       }
     }
@@ -4220,14 +4205,11 @@
       }
     }
   },
-  "reviewPayout": "Pays {amount}, above the {threshold} review threshold",
+  "reviewPayout": "Pays {amount}",
   "@reviewPayout": {
-    "description": "Why a valuable payout waits for a person.",
+    "description": "What someone gets when a reviewer accepts their proof.",
     "placeholders": {
       "amount": {
-        "type": "String"
-      },
-      "threshold": {
         "type": "String"
       }
     }

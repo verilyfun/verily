@@ -344,6 +344,13 @@ pub struct ReviewRow {
 	/// reviewer. The proof can be accepted, which sends it, but not rejected.
 	#[serde(default)]
 	pub accept_only: bool,
+	/// When the server got this proof, as an RFC 3339 instant.
+	#[serde(default)]
+	pub submitted_at: Option<String>,
+	/// What the attempt is paid, or would win when it verifies now, such as
+	/// `2.5 USDC`.
+	#[serde(default)]
+	pub pays: Option<String>,
 	/// What Verily measured. Without a recording to open, this is all a
 	/// reviewer has to decide by.
 	#[serde(default)]
