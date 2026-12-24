@@ -559,15 +559,14 @@ async fn a_payment_is_found_after_the_refund_date_and_none_is_made() {
 #[tokio::test]
 async fn an_escrow_counts_as_closed_only_when_it_can_have_been() {
 	let funded_at = Utc::now() - Duration::days(1);
-	let past = (funded_at - Duration::seconds(1)).timestamp();
-	let later = Utc::now().timestamp();
+	let before = Utc::now().timestamp();
 	let refund = (funded_at + Duration::days(400)).timestamp();
+	// Until the refund date the program closes only an escrow that has paid
+	// every index. It still owes this one, even if every index is reserved.
 	for (all_reserved, unix_time, for_good) in [
-		// It has paid every index, unless the node is older than the funding.
-		(true, later, true),
-		(true, past, false),
-		// It still owes some, so nothing can have closed it yet.
-		(false, later, false),
+		(true, before, false),
+		(false, before, false),
+		(true, refund, true),
 		(false, refund, true),
 	] {
 		let db = leptoskit_db::testing::sqlite().await;

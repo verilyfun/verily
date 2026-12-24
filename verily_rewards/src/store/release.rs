@@ -653,10 +653,10 @@ fn decide_on_both(input: &ReleaseInput, recorded_confirmed: u16) -> ReleaseOutco
 /// Whether the creator can have closed the escrow by the time that a node says
 /// it is gone.
 ///
-/// A node that lags behind may not know the escrow yet. While the pool pays,
-/// the program closes an escrow only once it has paid every index, or from its
-/// refund date on. The creator may have ended it early without the server, so
-/// the earliest such date counts from the funding.
+/// A node that lags behind may not know the escrow yet. The program closes one
+/// once it has paid every index, which can't be while this payout is unpaid, or
+/// from its refund date on. The creator may have ended it early without the
+/// server, so the earliest such date counts from the funding.
 async fn closed_for_good(rewards: &Rewards, pool: &RewardPoolRow, escrow: Address) -> bool {
 	let (Some(funded_at), Ok(mint)) = (pool.funded_at, Address::from_str(&pool.mint)) else {
 		return false;
@@ -668,10 +668,7 @@ async fn closed_for_good(rewards: &Rewards, pool: &RewardPoolRow, escrow: Addres
 		return false;
 	};
 	let earliest_refund = funded_at.min(pool.expires_at) + Duration::days(pool.refund_delay_days);
-	let now = snapshot.unix_time;
-	snapshot.escrow.is_none()
-		&& (now >= earliest_refund.timestamp()
-			|| (now > funded_at.timestamp() && pool.payouts_reserved >= pool.max_payouts))
+	snapshot.escrow.is_none() && snapshot.unix_time >= earliest_refund.timestamp()
 }
 
 async fn settle(
