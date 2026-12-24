@@ -898,10 +898,16 @@ async fn a_large_reward_needs_an_android_phone_with_strong_integrity() {
 		);
 		if strong {
 			assert_eq!(capture.provenance(&world).await, "play_integrity_verified");
-			assert_eq!(capture.complete(&world).await, AttemptStatus::Verified);
 			// Strong integrity does not stand in for the person a large payout needs.
-			let payout = RewardPayoutRow::query().one(&system(&world)).await.unwrap();
-			assert_eq!(payout.status, "heldForReview");
+			assert_eq!(capture.complete(&world).await, AttemptStatus::PendingReview);
+			capture
+				.assert_decided(
+					&world,
+					"manual_review",
+					"payout-value-review",
+					"high_value_payout_review",
+				)
+				.await;
 		} else {
 			capture
 				.assert_decided(
@@ -913,12 +919,12 @@ async fn a_large_reward_needs_an_android_phone_with_strong_integrity() {
 				.await;
 			assert_eq!(capture.provenance(&world).await, "hardware_attested");
 			assert_eq!(capture.complete(&world).await, AttemptStatus::Rejected);
-			let payouts = RewardPayoutRow::query()
-				.count(&system(&world))
-				.await
-				.unwrap();
-			assert_eq!(payouts, 0);
 		}
+		let payouts = RewardPayoutRow::query()
+			.count(&system(&world))
+			.await
+			.unwrap();
+		assert_eq!(payouts, 0);
 	}
 }
 
