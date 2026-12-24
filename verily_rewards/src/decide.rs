@@ -186,11 +186,40 @@ pub enum ReleaseOutcome {
 	},
 }
 
+/// Where the pool row's `expires_at` came from, which decides what a release
+/// can ask of the escrow's.
+///
+/// Only the creator's `EndEarly` changes an escrow's expiry. It can only move
+/// it earlier, and the creator can sign it without the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredExpiry {
+	/// The pool is funded: the stored time matched the escrow's when funding
+	/// was confirmed. The escrow's may be earlier by now. A later one belongs
+	/// to an escrow that replaced it.
+	MatchedAtFunding,
+	/// The pool was ended here: the stored time is the server's clock, and the
+	/// escrow's is whatever `EndEarly` made it, or unchanged if the creator
+	/// never signed. The two are not comparable.
+	SetByServer,
+}
+
+impl StoredExpiry {
+	/// Whether the escrow this pool funded can now end at `on_chain`.
+	const fn allows(self, stored: i64, on_chain: i64) -> bool {
+		match self {
+			Self::MatchedAtFunding => on_chain <= stored,
+			Self::SetByServer => true,
+		}
+	}
+}
+
 /// Inputs for one release decision.
 #[derive(Clone, Debug)]
 pub struct ReleaseInput {
 	/// Terms stored for the pool.
 	pub expected: ExpectedEscrow,
+	/// How `expected.expires_at` relates to the escrow's.
+	pub stored_expiry: StoredExpiry,
 	/// Finalized escrow account, when the RPC returned one.
 	pub finalized: Option<RawAccount>,
 	/// Confirmed escrow account, when a finality check needs it.
@@ -484,7 +513,9 @@ pub fn decide_release(input: &ReleaseInput) -> ReleaseOutcome {
 		|| decoded.pool_id != input.expected.pool_id
 		|| decoded.amount_per_payout != input.expected.amount_per_payout
 		|| decoded.max_payouts != input.expected.max_payouts
-		|| decoded.expires_at != input.expected.expires_at
+		|| !input
+			.stored_expiry
+			.allows(input.expected.expires_at, decoded.expires_at)
 		|| decoded.refund_delay != input.expected.refund_delay
 	{
 		return failed(ReleaseCode::EscrowMismatch, false);
@@ -721,6 +752,7 @@ mod tests {
 		let vault = vault_account(&decoded, 2_000);
 		let input = ReleaseInput {
 			expected,
+			stored_expiry: StoredExpiry::MatchedAtFunding,
 			finalized: Some(account.clone()),
 			confirmed: Some(account),
 			vault: Some(vault.clone()),
@@ -740,6 +772,7 @@ mod tests {
 		};
 		let outcome = decide_release(&ReleaseInput {
 			expected,
+			stored_expiry: StoredExpiry::MatchedAtFunding,
 			finalized: Some(account),
 			confirmed: None,
 			vault: Some(vault),
@@ -765,6 +798,7 @@ mod tests {
 		confirmed.released = with_payout_bit(confirmed.released, 1);
 		let outcome = decide_release(&ReleaseInput {
 			expected,
+			stored_expiry: StoredExpiry::MatchedAtFunding,
 			finalized: Some(RawAccount {
 				owner: expected.program,
 				data: encode_escrow(&decoded).to_vec(),
@@ -789,5 +823,216 @@ mod tests {
 				retryable: true,
 			}
 		);
+	}
+
+	/// A release of index 0 that only waits for a signer.
+	fn releasable(stored_expiry: StoredExpiry) -> (ReleaseInput, DecodedEscrow) {
+		let (expected, decoded, escrow) = sample();
+		let input = ReleaseInput {
+			expected,
+			stored_expiry,
+			finalized: Some(escrow_account(&decoded)),
+			confirmed: Some(escrow_account(&decoded)),
+			vault: Some(vault_account(&decoded, 2_000)),
+			escrow_address: escrow,
+			index: 0,
+			recorded_released: 0,
+			now_unix: decoded.expires_at,
+			signer_available: true,
+		};
+		(input, decoded)
+	}
+
+	fn escrow_account(decoded: &DecodedEscrow) -> RawAccount {
+		RawAccount {
+			owner: address(9),
+			data: encode_escrow(decoded).to_vec(),
+			executable: false,
+		}
+	}
+
+	/// The same escrow with its end moved, the way `EndEarly` moves it.
+	fn moved(decoded: &DecodedEscrow, seconds: i64) -> DecodedEscrow {
+		DecodedEscrow {
+			expires_at: decoded.expires_at + seconds,
+			refund_after: decoded.refund_after + seconds,
+			..*decoded
+		}
+	}
+
+	const WAITS_FOR_SIGNER: ReleaseOutcome = ReleaseOutcome::Failed {
+		code: ReleaseCode::SignerUnavailable,
+		retryable: true,
+	};
+
+	#[test]
+	fn a_release_takes_every_expiry_this_escrow_can_have_and_no_other() {
+		let mismatch = failed(ReleaseCode::EscrowMismatch, false);
+		for (stored_expiry, seconds, outcome) in [
+			(StoredExpiry::MatchedAtFunding, 0, WAITS_FOR_SIGNER),
+			(StoredExpiry::MatchedAtFunding, -1, WAITS_FOR_SIGNER),
+			(StoredExpiry::MatchedAtFunding, -86_400, WAITS_FOR_SIGNER),
+			(StoredExpiry::MatchedAtFunding, 1, mismatch),
+			(StoredExpiry::SetByServer, 0, WAITS_FOR_SIGNER),
+			(StoredExpiry::SetByServer, -5, WAITS_FOR_SIGNER),
+			(StoredExpiry::SetByServer, 5, WAITS_FOR_SIGNER),
+			(StoredExpiry::SetByServer, 86_400, WAITS_FOR_SIGNER),
+		] {
+			let (mut input, decoded) = releasable(stored_expiry);
+			input.finalized = Some(escrow_account(&moved(&decoded, seconds)));
+			assert_eq!(
+				decide_release(&input),
+				outcome,
+				"{stored_expiry:?} {seconds}"
+			);
+		}
+	}
+
+	#[test]
+	fn funding_still_needs_the_exact_expiry() {
+		let (expected, decoded, escrow) = sample();
+		let vault = vault_account(&decoded, 2_000);
+		for seconds in [-1, 1] {
+			let account = escrow_account(&moved(&decoded, seconds));
+			let mismatch =
+				inspect_funding(&expected, escrow, Some(&account), Some(&vault)).unwrap_err();
+			assert_eq!(mismatch.fields, ["expiresAt", "refundAfter"]);
+		}
+	}
+
+	#[test]
+	fn ending_early_relaxes_no_other_term_of_a_release() {
+		type Change = fn(&mut ReleaseInput, &mut DecodedEscrow);
+		let changes: [(&str, Change, ReleaseCode, bool); 16] = [
+			(
+				"arbiter",
+				|_, escrow| escrow.arbiter = address(8),
+				ReleaseCode::ArbiterMismatch,
+				false,
+			),
+			(
+				"creator",
+				|_, escrow| escrow.creator = address(8),
+				ReleaseCode::EscrowMismatch,
+				false,
+			),
+			(
+				"mint",
+				|_, escrow| escrow.mint = address(8),
+				ReleaseCode::EscrowMismatch,
+				false,
+			),
+			(
+				"pool id",
+				|_, escrow| escrow.pool_id = [8; 16],
+				ReleaseCode::EscrowMismatch,
+				false,
+			),
+			(
+				"amount",
+				|_, escrow| escrow.amount_per_payout -= 1,
+				ReleaseCode::EscrowMismatch,
+				false,
+			),
+			(
+				"payout count",
+				|_, escrow| escrow.max_payouts += 1,
+				ReleaseCode::EscrowMismatch,
+				false,
+			),
+			(
+				"refund delay",
+				|_, escrow| {
+					escrow.refund_delay += 1;
+					escrow.refund_after += 1;
+				},
+				ReleaseCode::EscrowMismatch,
+				false,
+			),
+			(
+				"refund date that is not the end plus the delay",
+				|_, escrow| escrow.refund_after += 1,
+				ReleaseCode::EscrowMismatch,
+				false,
+			),
+			(
+				"bump",
+				|_, escrow| escrow.bump = escrow.bump.wrapping_sub(1),
+				ReleaseCode::EscrowMismatch,
+				false,
+			),
+			(
+				"address",
+				|input, _| input.escrow_address = address(8),
+				ReleaseCode::EscrowMismatch,
+				false,
+			),
+			(
+				"program",
+				|input, _| input.expected.program = address(8),
+				ReleaseCode::EscrowMismatch,
+				false,
+			),
+			(
+				"recorded releases",
+				|input, _| input.recorded_released = 1,
+				ReleaseCode::EscrowReplaced,
+				true,
+			),
+			(
+				"index",
+				|input, _| input.index = 2,
+				ReleaseCode::PayoutIndexOutOfRange,
+				false,
+			),
+			(
+				"refund date",
+				|input, escrow| input.now_unix = escrow.refund_after,
+				ReleaseCode::RefundWindowReached,
+				false,
+			),
+			(
+				"vault balance",
+				|input, escrow| input.vault = Some(vault_account(escrow, 999)),
+				ReleaseCode::VaultUnderfunded,
+				false,
+			),
+			(
+				"vault address",
+				|_, escrow| escrow.vault = address(8),
+				ReleaseCode::VaultUnderfunded,
+				false,
+			),
+		];
+		for stored_expiry in [StoredExpiry::MatchedAtFunding, StoredExpiry::SetByServer] {
+			for (term, change, code, retryable) in changes {
+				let (mut input, mut decoded) = releasable(stored_expiry);
+				change(&mut input, &mut decoded);
+				input.finalized = Some(escrow_account(&decoded));
+				assert_eq!(
+					decide_release(&input),
+					failed(code, retryable),
+					"{stored_expiry:?} {term}"
+				);
+			}
+
+			let (mut input, decoded) = releasable(stored_expiry);
+			input.finalized = None;
+			assert_eq!(
+				decide_release(&input),
+				failed(ReleaseCode::EscrowClosed, false)
+			);
+			let mut paid = decoded;
+			paid.released = with_payout_bit(paid.released, 0);
+			paid.released_count = 1;
+			input.finalized = Some(escrow_account(&decoded));
+			input.confirmed = Some(escrow_account(&paid));
+			assert_eq!(
+				decide_release(&input),
+				failed(ReleaseCode::ReleasePendingFinality, true)
+			);
+			input.finalized = Some(escrow_account(&paid));
+			assert_eq!(decide_release(&input), ReleaseOutcome::AlreadyReleased);
+		}
 	}
 }
