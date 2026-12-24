@@ -48,11 +48,30 @@ pub struct PreviousObservation {
 }
 
 impl LocationPolicy {
+	/// How long a position can contradict another. Nobody needs longer to get
+	/// anywhere on Earth, so older ones say nothing about the journey.
+	#[must_use]
+	pub fn longest_journey(self) -> Duration {
+		/// Half the way around, a little generously.
+		const FARTHEST_METERS: f64 = 20_050_000.0;
+		Duration::from_secs_f64(FARTHEST_METERS / self.maximum_plausible_speed_meters_per_second)
+	}
+
+	/// How long ago the server can have received a position that contradicts
+	/// one it receives now, with the phone's time for each as wrong as allowed.
+	#[must_use]
+	pub fn lookback(self) -> Duration {
+		self.longest_journey() + self.maximum_age + self.future_tolerance
+	}
+
+	/// `others` are the person's other recent positions, in any order. Real
+	/// travel is possible between every two of them, so one that isn't is
+	/// enough. An older position can't be hidden behind a newer one.
 	pub fn evaluate(
 		self,
 		now: DateTime<Utc>,
 		current: Observation,
-		previous: Option<PreviousObservation>,
+		others: &[PreviousObservation],
 	) -> LocationRisk {
 		if current.captured_at < now - self.maximum_age {
 			return LocationRisk::Stale;
@@ -60,30 +79,24 @@ impl LocationPolicy {
 		if current.captured_at > now + self.future_tolerance {
 			return LocationRisk::FromFuture;
 		}
-		let Some(previous) = previous else {
-			return LocationRisk::None;
-		};
-		if current.captured_at < previous.captured_at {
-			return LocationRisk::None;
-		}
-		let elapsed = current
-			.captured_at
-			.signed_duration_since(previous.captured_at);
-		let elapsed_seconds = elapsed.num_milliseconds() as f64 / 1000.0;
-		let effective =
-			(previous.distance_meters - previous.accuracy_meters - current.accuracy_meters)
-				.max(0.0);
-		if effective < self.minimum_travel_distance_meters {
-			return LocationRisk::None;
-		}
-		if elapsed_seconds <= 0.0 {
-			return LocationRisk::ImplausibleTravel;
-		}
-		if effective / elapsed_seconds > self.maximum_plausible_speed_meters_per_second {
+		if others
+			.iter()
+			.any(|other| self.is_implausible(current, *other))
+		{
 			LocationRisk::ImplausibleTravel
 		} else {
 			LocationRisk::None
 		}
+	}
+
+	fn is_implausible(self, current: Observation, other: PreviousObservation) -> bool {
+		let apart = current.captured_at.signed_duration_since(other.captured_at);
+		let seconds = apart.num_milliseconds().unsigned_abs() as f64 / 1000.0;
+		let effective =
+			(other.distance_meters - other.accuracy_meters - current.accuracy_meters).max(0.0);
+		effective >= self.minimum_travel_distance_meters
+			&& (seconds <= 0.0
+				|| effective / seconds > self.maximum_plausible_speed_meters_per_second)
 	}
 }
 
@@ -101,7 +114,7 @@ pub enum LocationError {
 	Refused,
 }
 
-/// `distance_meters` and `previous` come from PostGIS. Coordinates are not returned.
+/// The server measures `distance_meters` and `others`. Coordinates are not returned.
 pub fn decide(
 	policy: LocationPolicy,
 	now: DateTime<Utc>,
@@ -109,7 +122,7 @@ pub fn decide(
 	max_accuracy_meters: f64,
 	distance_meters: f64,
 	radius_meters: f64,
-	previous: Option<PreviousObservation>,
+	others: &[PreviousObservation],
 ) -> Result<LocationDecision, LocationError> {
 	if !current.accuracy_meters.is_finite()
 		|| current.accuracy_meters < 0.0
@@ -119,7 +132,7 @@ pub fn decide(
 	{
 		return Err(LocationError::Refused);
 	}
-	let freshness = policy.evaluate(now, current, None);
+	let freshness = policy.evaluate(now, current, &[]);
 	if freshness == LocationRisk::Stale {
 		return Ok(decision(
 			EvidenceDecisionStatus::Rejected,
@@ -145,7 +158,7 @@ pub fn decide(
 		));
 	}
 	let inside = distance_meters <= radius_meters;
-	if inside && policy.evaluate(now, current, previous) == LocationRisk::ImplausibleTravel {
+	if inside && policy.evaluate(now, current, others) == LocationRisk::ImplausibleTravel {
 		return Ok(decision(
 			EvidenceDecisionStatus::ManualReview,
 			"location-risk",
@@ -202,7 +215,7 @@ mod tests {
 			50.0,
 			10.0,
 			100.0,
-			None,
+			&[],
 		)
 		.unwrap();
 		assert_eq!(inside.reason_code, "inside_geofence");
@@ -213,9 +226,36 @@ mod tests {
 			50.0,
 			101.0,
 			100.0,
-			None,
+			&[],
 		)
 		.unwrap();
 		assert_eq!(outside.reason_code, "outside_geofence");
+	}
+
+	#[test]
+	fn no_position_from_before_the_longest_journey_contradicts_another() {
+		let policy = LocationPolicy::default();
+		let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+		let current = Observation {
+			accuracy_meters: 8.0,
+			captured_at: now,
+		};
+		let farthest = |captured_at| PreviousObservation {
+			distance_meters: 20_037_508.0,
+			accuracy_meters: 8.0,
+			captured_at,
+		};
+		let journey = policy.longest_journey();
+		let hour = Duration::from_secs(60 * 60);
+		let long_ago = farthest(now - journey);
+		assert_eq!(
+			policy.evaluate(now, current, &[long_ago]),
+			LocationRisk::None
+		);
+		assert_eq!(
+			policy.evaluate(now, current, &[long_ago, farthest(now - journey + hour)]),
+			LocationRisk::ImplausibleTravel
+		);
+		assert!(policy.lookback() < hour * 19);
 	}
 }
