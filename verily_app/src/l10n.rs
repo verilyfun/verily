@@ -451,6 +451,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This action can't be started right now.`
 	fn action_start_unavailable(&self) -> &'static str;
+	/// Shown beside Start, and read out, while the server starts the attempt.
+	///
+	/// `Starting…`
+	fn action_starting(&self) -> &'static str;
 	/// Instruction for proof confirmed by another app.
 	///
 	/// `Get confirmation from the app`
@@ -5832,6 +5836,9 @@ impl Messages for En {
 	}
 	fn action_start_unavailable(&self) -> &'static str {
 		"This action can't be started right now."
+	}
+	fn action_starting(&self) -> &'static str {
+		"Starting…"
 	}
 	fn action_step_app(&self) -> &'static str {
 		"Get confirmation from the app"

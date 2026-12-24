@@ -70,6 +70,10 @@ fn page(
 	};
 	// What the line above Start says while nothing keeps Start off.
 	let said = remember_keyed(&read.action_id, || None::<String>);
+	// Whether a press waits for its answer. `begin` can't say, because a browser
+	// makes it anew on every redraw. Nothing clears this after a success: that
+	// opens the capture page, and the value goes when the person leaves this one.
+	let starting = remember_keyed(&read.action_id, || false);
 	let answered = ask_when_due(read.clone());
 	let detail = use_rpc_query(move || read.clone());
 	let edit = navigation.clone();
@@ -102,6 +106,7 @@ fn page(
 				}
 				// The page may be gone by now.
 				let _ = said.try_set(Some(refusal(&args.error, &l10n)));
+				let _ = starting.try_set(false);
 			}),
 	);
 	View()
@@ -146,18 +151,28 @@ fn page(
 					}
 					let start = chrome::Primary::builder()
 						.label(l10n.action_start())
-						.disabled(begin.is_pending() || blocked.is_some())
+						.disabled(starting.get() || blocked.is_some())
 						.on_press(move || {
-							// First, because clearing the line redraws the page in a
-							// browser, and that ends `begin`.
+							if starting.get_untracked() {
+								return;
+							}
+							// First, because a write redraws the page in a browser, and
+							// that ends `begin`.
 							begin.mutate(BeginAttempt {
 								action_id: id.clone(),
 							});
+							starting.set(true);
 							said.set(None);
 						})
 						.seed(chrome::seed_for(&item.id) + 17)
 						.build();
-					let status = blocked.or_else(|| said.get());
+					let status = blocked.or_else(|| {
+						if starting.get() {
+							Some(l10n.action_starting().to_owned())
+						} else {
+							said.get()
+						}
+					});
 					details(item, now, &edit, Start(status, start))
 				},
 			)
@@ -523,7 +538,7 @@ fn Reward(label: String, funded: bool, remaining: Option<i64>, seed: i64) -> Ele
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use leptoskit::native::NativeKind;
+	use leptoskit::native::{NativeEvent, NativeKind};
 	use leptoskit::query::{QueryClient, QueryScope, use_query_client};
 	use leptoskit::reactive::{Owner, RenderEffect};
 	use leptoskit::remember::ScreenState;
@@ -1307,5 +1322,173 @@ mod tests {
 		page.pass(5);
 		assert_eq!(page.asked().len(), 1);
 		assert!(page.start().0);
+	}
+
+	/// The page of an open action whose server takes three seconds to start it.
+	struct Slow {
+		ui: WidgetTester,
+		navigation: Navigation,
+		sent: Arc<AtomicUsize>,
+	}
+
+	impl Slow {
+		fn open(reply: Result<&str, &str>) -> Self {
+			crate::test_runtime::set_clock(time(OPENS).timestamp_millis());
+			let reply = reply
+				.map(|attempt| AttemptOpened {
+					attempt_id: attempt.into(),
+					requirement_id: "photo".into(),
+				})
+				.map_err(|code| FnError::Server(code.into()));
+			let sent = Arc::new(AtomicUsize::new(0));
+			let counted = sent.clone();
+			let begin = MutationScope::new(move |_: BeginAttempt| {
+				counted.fetch_add(1, Ordering::SeqCst);
+				let reply = reply.clone();
+				async move {
+					leptoskit::query::sleep(Duration::from_secs(3)).await;
+					reply
+				}
+			});
+			let navigation = Navigation::new(crate::Route::Do);
+			navigation.navigate(Action {
+				action: "river".into(),
+			});
+			let (ui, _) = visit(&navigation, begin, || answer(action()));
+			Self {
+				ui,
+				navigation,
+				sent,
+			}
+		}
+
+		/// Presses Start this many times before the page shows the first press.
+		fn press(&mut self, times: usize) {
+			let frame = start(&self.ui).frame;
+			let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+			let surface = self.ui.surface();
+			let target = surface.hit_test(x, y).unwrap();
+			for _ in 0..times {
+				surface.dispatch_event(target, &NativeEvent::Press);
+			}
+			self.pass(0);
+		}
+
+		fn pass(&mut self, seconds: u64) {
+			crate::test_runtime::advance(Duration::from_secs(seconds));
+			self.ui.pump();
+		}
+
+		fn sent(&self) -> usize {
+			self.sent.load(Ordering::SeqCst)
+		}
+
+		/// Start is off, and the line above it says why.
+		fn assert_starting(&self) {
+			assert!(!enabled(&self.ui), "Start is still on");
+			assert_eq!(status(&self.ui), "Starting…");
+		}
+
+		/// Start is on, and one press sends one more request.
+		fn assert_start_works(&mut self) {
+			assert!(enabled(&self.ui), "Start is still off");
+			let before = self.sent();
+			self.press(1);
+			assert_eq!(self.sent(), before + 1);
+			self.assert_starting();
+		}
+
+		fn capture() -> crate::Route {
+			crate::Route::Capture(Capture {
+				attempt: "walk".into(),
+				requirement: "photo".into(),
+			})
+		}
+	}
+
+	#[test]
+	fn pressing_start_again_while_it_waits_sends_nothing() {
+		let mut page = Slow::open(Ok("walk"));
+		page.press(2);
+		assert_eq!(page.sent(), 1);
+		page.press(2);
+		page.pass(1);
+		page.press(1);
+		assert_eq!(page.sent(), 1);
+		page.pass(2);
+		assert_eq!(page.navigation.current(), Slow::capture());
+	}
+
+	#[test]
+	fn start_says_that_it_is_starting_until_the_answer_comes() {
+		let mut page = Slow::open(Ok("walk"));
+		page.press(1);
+		page.assert_starting();
+		page.pass(2);
+		page.assert_starting();
+		page.pass(1);
+		assert_eq!(page.navigation.current(), Slow::capture());
+	}
+
+	#[test]
+	fn a_slow_refusal_turns_start_on_again_with_its_reason() {
+		let mut page = Slow::open(Err("actionUnavailable"));
+		for _ in 0..2 {
+			page.assert_start_works();
+			page.pass(3);
+			assert!(enabled(&page.ui));
+			assert_eq!(status(&page.ui), "This action can't be started right now.");
+		}
+	}
+
+	#[test]
+	fn start_works_again_after_coming_back_from_the_capture_page() {
+		let mut page = Slow::open(Ok("walk"));
+		page.assert_start_works();
+		page.pass(3);
+		assert_eq!(page.navigation.current(), Slow::capture());
+		page.navigation.back();
+		page.ui.pump();
+		page.assert_start_works();
+	}
+
+	#[test]
+	fn start_works_again_after_leaving_while_it_waits() {
+		for answer in [Ok("walk"), Err("actionUnavailable")] {
+			let mut page = Slow::open(answer);
+			page.assert_start_works();
+			page.navigation.navigate(crate::Route::Do);
+			page.ui.pump();
+			page.pass(1);
+			page.navigation.back();
+			page.ui.pump();
+			page.assert_start_works();
+			page.pass(2);
+			if answer.is_err() {
+				// That was the refusal of the press before leaving.
+				page.assert_starting();
+			}
+			page.pass(1);
+			if answer.is_ok() {
+				assert_eq!(page.navigation.current(), Slow::capture());
+			} else {
+				assert!(enabled(&page.ui));
+			}
+		}
+	}
+
+	#[test]
+	fn an_answer_that_comes_after_leaving_changes_nothing() {
+		for answer in [Ok("walk"), Err("actionUnavailable")] {
+			let mut page = Slow::open(answer);
+			page.assert_start_works();
+			page.navigation.navigate(crate::Route::Do);
+			page.ui.pump();
+			page.pass(3);
+			assert_eq!(page.navigation.current(), crate::Route::Do);
+			page.navigation.back();
+			page.ui.pump();
+			page.assert_start_works();
+		}
 	}
 }
