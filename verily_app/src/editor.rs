@@ -3,6 +3,7 @@
 //! place radius + optional coordinates, reward escrow funding, pause/resume,
 //! and rotating venue code generation.
 
+mod pin_map;
 mod place;
 mod rules;
 mod schedule;

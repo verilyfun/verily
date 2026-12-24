@@ -24,6 +24,10 @@ use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::query::QueryScope;
 use leptoskit::query::use_queries;
+use leptoskit::yoga::Dimension;
+use leptoskit_skribble::FillStyle;
+use leptoskit_skribble::Shape;
+use leptoskit_skribble::Sketch;
 use leptoskit_skribble::maps::Basemap;
 use leptoskit_skribble::maps::Camera;
 use leptoskit_skribble::maps::MapStyle;
@@ -42,6 +46,8 @@ use crate::theme;
 const DEEPEST: f64 = 14.0;
 /// The server's own cache keeps a square this long.
 const FRESH: Duration = Duration::from_hours(24);
+/// Metres around the Earth.
+pub(crate) const EQUATOR: f64 = 40_075_016.7;
 /// Room for the zoom buttons at a map's right edge.
 pub(crate) const CONTROLS: f32 = 56.0;
 
@@ -79,6 +85,68 @@ impl Room {
 			self.0.set(Some(size));
 		}
 	}
+}
+
+/// Metres on the ground for each point of the map, at its centre.
+pub(crate) fn metres(camera: Camera) -> f64 {
+	EQUATOR * camera.center.lat.to_radians().cos() / camera.world_size()
+}
+
+/// A hatched circle on a map, both measured in the map's points.
+pub(crate) fn area((x, y): (f32, f32), radius: f32) -> Element {
+	let side = 2.0 * radius + 4.0;
+	let middle = f64::from(side) / 2.0;
+	Sketch::builder()
+		.width(side)
+		.height(side)
+		.shapes(vec![Shape::circle(middle, middle, f64::from(2.0 * radius))])
+		.theme(theme::Role::Place.pen())
+		.stroke(theme::Role::Place.tone())
+		.fill(theme::Role::Place.tone())
+		.fill_style(FillStyle::Hachure)
+		.seed(133)
+		.class("absolute opacity-60")
+		.build()
+		.with_style(|style| {
+			style.inset.left = Dimension::Points(x - side / 2.0);
+			style.inset.top = Dimension::Points(y - side / 2.0);
+		})
+}
+
+/// Where the tip of [`filled_pin`] is, from its top left corner.
+pub(crate) const PIN_TIP: (f32, f32) = (22.0, 40.0);
+
+/// A pin filled with place green, 44 points square.
+pub(crate) fn filled_pin(seed: i64) -> Element {
+	let part = |shape, tone, seed| {
+		Sketch::builder()
+			.width(44.0)
+			.height(44.0)
+			.shapes(vec![shape])
+			.theme(theme::Role::Place.pen())
+			.stroke(tone)
+			.fill(tone)
+			.fill_style(FillStyle::Solid)
+			.seed(seed)
+			.class("absolute left-0 top-0")
+			.build()
+	};
+	let body = Shape::polygon([
+		(22.0, 40.0),
+		(10.0, 24.0),
+		(8.0, 16.0),
+		(12.0, 8.0),
+		(22.0, 4.0),
+		(32.0, 8.0),
+		(36.0, 16.0),
+		(34.0, 24.0),
+	]);
+	let hole = Shape::circle(22.0, 17.0, 9.0);
+	View()
+		.class("absolute left-0 top-0 w-11 h-11")
+		.aria_hidden(true)
+		.child(part(body, theme::Role::Place.tone(), seed))
+		.child(part(hole, verily_ink::PAPER, seed + 1))
 }
 
 /// One square of the web's usual map grid.
@@ -258,6 +326,9 @@ pub(crate) fn StreetMap(
 	/// What the zoom buttons keep in its place, when it is on the map.
 	#[prop(optional)]
 	held: Option<(f32, f32)>,
+	/// How much closer one press of a zoom button goes.
+	#[prop(default = 1.0)]
+	zoom_step: f64,
 	/// What stands on the map, placed with [`Camera::project`].
 	#[prop(default = Vec::new())]
 	marks: Vec<Element>,
@@ -302,6 +373,7 @@ pub(crate) fn StreetMap(
 		.child(
 			WiredMapZoomControls::builder()
 				.zoom(camera.zoom)
+				.step(zoom_step)
 				.on_zoom(move |zoom: f64| {
 					zoom_to(camera.zoomed_at(zoom.min(closest), held, size.0, size.1));
 				})
@@ -323,11 +395,12 @@ pub(crate) fn StreetMap(
 		)
 }
 
-/// Four arrows that move a map without a drag.
-pub(crate) fn moves(camera: Camera, on_camera: OnCamera) -> Element {
+/// Four arrows that move a map without a drag, `step` points at a time.
+pub(crate) fn moves(camera: Camera, on_camera: OnCamera, step: f32) -> Element {
 	let l = use_l10n();
 	WiredMapPanControls::builder()
 		.camera(camera)
+		.step(step)
 		.on_camera(move |next| on_camera(next))
 		.labels(
 			[
