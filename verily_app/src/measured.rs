@@ -108,8 +108,8 @@ mod tests {
 					accuracy_meters: 12,
 				}
 			),
-			"The check-in was 34 m from the middle of the place. The action allows 1.5 km. \
-			 The phone gave its position to within 12 m."
+			"The check-in was 34\u{a0}m from the middle of the place. The action allows \
+			 1.5\u{a0}km. The phone gave its position to within 12\u{a0}m."
 		);
 		assert_eq!(
 			said(

@@ -4077,7 +4077,7 @@
   "@reviewMeasuredNothing": {
     "description": "Shown to a reviewer when a proof can't be opened and nothing was measured."
   },
-  "unitMeters": "{meters} m",
+  "unitMeters": "{meters}\u00a0m",
   "@unitMeters": {
     "description": "A distance in meters.",
     "placeholders": {
@@ -4086,7 +4086,7 @@
       }
     }
   },
-  "unitKilometers": "{km} km",
+  "unitKilometers": "{km}\u00a0km",
   "@unitKilometers": {
     "description": "A distance in kilometers, with one decimal.",
     "placeholders": {

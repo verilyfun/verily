@@ -5137,11 +5137,11 @@ pub trait Messages: Send + Sync {
 	fn trust_verified_on_phone(&self) -> &'static str;
 	/// A distance in kilometers, with one decimal.
 	///
-	/// `{km} km`
+	/// `{km} km`
 	fn unit_kilometers(&self, km: &str) -> String;
 	/// A distance in meters.
 	///
-	/// `{meters} m`
+	/// `{meters} m`
 	fn unit_meters(&self, meters: i64) -> String;
 	/// Explains the venue code to the creator.
 	///
@@ -9516,10 +9516,10 @@ impl Messages for En {
 		"Verified on your phone"
 	}
 	fn unit_kilometers(&self, km: &str) -> String {
-		format!("{km} km")
+		format!("{km}\u{a0}km")
 	}
 	fn unit_meters(&self, meters: i64) -> String {
-		format!("{meters} m")
+		format!("{meters}\u{a0}m")
 	}
 	fn venue_code_body(&self) -> &'static str {
 		"Keep this open at the venue. People scan it with Verily, and it changes every few minutes."

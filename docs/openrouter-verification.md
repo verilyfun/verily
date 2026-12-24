@@ -99,11 +99,11 @@ A call that is not approved is not sent. Its failed vote says why and abstains
 like any other failed vote: a `singleModel` proof goes to a person, and a
 council can still decide when two other models agree.
 
-| Code                              | Meaning                                       |
-| --------------------------------- | --------------------------------------------- |
-| `verification_budget_unapproved`  | No cost is approved for the model             |
-| `verification_budget_exhausted`   | The call would pass a limit                   |
-| `verification_budget_unavailable` | The reservation could not be read or written  |
+| Code                              | Meaning                                      |
+| --------------------------------- | -------------------------------------------- |
+| `verification_budget_unapproved`  | No cost is approved for the model            |
+| `verification_budget_exhausted`   | The call would pass a limit                  |
+| `verification_budget_unavailable` | The reservation could not be read or written |
 
 These limits cover checks of proof. Drafting has its own daily allowance.
 
