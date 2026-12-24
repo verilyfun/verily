@@ -3,8 +3,8 @@
 //! The first answer is usually a rough one from Wi-Fi or a mobile mast, and a
 //! satellite fix follows a few seconds later. Each read therefore keeps
 //! listening until a position is good enough, or until waiting longer stops
-//! paying off, and returns the most accurate one it heard. A place check never
-//! takes a position from before it asked.
+//! paying off, and returns the most accurate one it heard. Where the exact
+//! place matters, it asks for a new position rather than a remembered one.
 //!
 //! Android and Apple devices use their own location services, and a browser
 //! uses its Geolocation API. Windows and Linux have no location source, so
@@ -37,6 +37,10 @@ pub enum LocationFault {
 	/// The person, or the device's settings, said no.
 	Denied,
 	/// Only an approximate position was shared where an exact one is needed.
+	#[cfg_attr(
+		not(feature = "native"),
+		allow(dead_code, reason = "a browser can't tell")
+	)]
 	Approximate,
 	/// Nothing usable arrived in time.
 	NotFound,
@@ -83,7 +87,7 @@ impl Goal {
 		maximum_age_ms: 60_000,
 		precise: false,
 	};
-	/// A place check, which has to show where the phone is now.
+	/// A place check or a creator's pin.
 	const PLACE: Self = Self {
 		good_meters: 10,
 		usable_meters: 65,
@@ -91,13 +95,6 @@ impl Goal {
 		timeout_ms: 30_000,
 		maximum_age_ms: 0,
 		precise: true,
-	};
-	/// A creator's pin. A computer that isn't moving often repeats the position
-	/// it took for the permission question and has no newer one to give, so
-	/// this accepts one from a few seconds before.
-	const PIN: Self = Self {
-		maximum_age_ms: 10_000,
-		..Self::PLACE
 	};
 }
 
@@ -138,10 +135,36 @@ where
 	best.ok_or(LocationFault::NotFound)
 }
 
-#[cfg(any(
-	all(test, any(feature = "native", feature = "web")),
-	all(target_arch = "wasm32", any(feature = "native", feature = "web"))
-))]
+/// How long someone has to answer a browser's question about their location.
+#[cfg(any(test, not(feature = "native")))]
+const ANSWER_MS: u32 = 60_000;
+
+/// As [`best`], from a source that asks for permission before its first
+/// position. The clock starts once that has arrived.
+#[cfg(any(test, not(feature = "native")))]
+async fn best_once_asked<N, F>(
+	goal: Goal,
+	now: impl Fn() -> u64,
+	mut next: N,
+) -> Result<Fix, LocationFault>
+where
+	N: FnMut(u32) -> F,
+	F: Future<Output = Result<Fix, LocationFault>>,
+{
+	let mut first = Some(next(ANSWER_MS).await?);
+	best(goal, now, |wait, _| {
+		let heard = first.take().ok_or_else(|| next(wait));
+		async {
+			match heard {
+				Ok(fix) => Ok(fix),
+				Err(next) => next.await,
+			}
+		}
+	})
+	.await
+}
+
+#[cfg(all(feature = "native", any(test, target_arch = "wasm32")))]
 mod access {
 	use leptoskit_bridge::Error;
 	use leptoskit_plugin_location::{AccuracyPermission, Permission, Status};
@@ -168,10 +191,7 @@ mod access {
 	{
 		let permission = match current {
 			Ok(known) if !matches!(known.status, Status::Unknown | Status::Prompt) => known,
-			// Some browsers can't say whether they have asked yet.
-			Err(Error::Unavailable) if cfg!(not(feature = "web")) => {
-				return Err(LocationFault::Unavailable);
-			}
+			Err(Error::Unavailable) => return Err(LocationFault::Unavailable),
 			_ => request(precise).await.map_err(fault)?,
 		};
 		match (permission.status, permission.accuracy) {
@@ -184,63 +204,45 @@ mod access {
 	}
 }
 
-#[cfg(all(target_arch = "wasm32", any(feature = "native", feature = "web")))]
+#[cfg(all(target_arch = "wasm32", feature = "native"))]
 mod device {
 	use leptoskit::query::now_ms;
+	use leptoskit_plugin_location::guest::Location;
 	use leptoskit_plugin_location::{LocationError, Options};
-
-	#[cfg(not(feature = "native"))]
-	use leptoskit_plugin_location::web as source;
 
 	use super::access::{allow, fault};
 	use super::{Fix, Goal, LocationFault};
 
-	/// The native plugin, called the way the browser module is.
-	#[cfg(feature = "native")]
-	mod source {
-		use leptoskit_bridge::Error;
-		use leptoskit_plugin_location::guest::Location;
-		use leptoskit_plugin_location::{Fix, LocationError, Options, Permission};
-
-		pub async fn permission() -> Result<Permission, Error> {
-			Location::new()?.permission().await
-		}
-
-		pub async fn request_permission(precise: bool) -> Result<Permission, Error> {
-			Location::new()?.request_permission(precise).await
-		}
-
-		pub async fn current(options: Options) -> Result<Fix, LocationError> {
-			Location::new()?.current(options).await
-		}
-
-		pub async fn next(options: Options, after: f64) -> Result<Fix, LocationError> {
-			Location::new()?.next(options, after).await
-		}
-	}
-
 	pub(super) async fn allowed(goal: Goal) -> Result<(), LocationFault> {
-		allow(
-			source::permission().await,
-			goal.precise,
-			source::request_permission,
-		)
+		let location = Location::new().map_err(fault)?;
+		allow(location.permission().await, goal.precise, |precise| {
+			location.request_permission(precise)
+		})
 		.await
 	}
 
 	pub(super) async fn read(goal: Goal) -> Result<Fix, LocationFault> {
-		super::best(goal, now_ms, |wait, after| listen(goal, wait, after)).await
+		let location = Location::new().map_err(fault)?;
+		super::best(goal, now_ms, |wait, after| {
+			listen(&location, goal, wait, after)
+		})
+		.await
 	}
 
-	async fn listen(goal: Goal, wait: u32, after: Option<i64>) -> Result<Fix, LocationFault> {
+	async fn listen(
+		location: &Location,
+		goal: Goal,
+		wait: u32,
+		after: Option<i64>,
+	) -> Result<Fix, LocationFault> {
 		let options = Options::new(goal.precise, wait, goal.maximum_age_ms).map_err(fault)?;
 		let fix = match after {
-			None => source::current(options).await,
+			None => location.current(options).await,
 			#[expect(
 				clippy::cast_precision_loss,
 				reason = "a Unix time in milliseconds is far below 2^52"
 			)]
-			Some(after) => source::next(options, after as f64).await,
+			Some(after) => location.next(options, after as f64).await,
 		}
 		.map_err(|error| match error {
 			LocationError::TimedOut => LocationFault::NotFound,
@@ -262,30 +264,159 @@ mod device {
 	}
 }
 
+/// One watch for the whole read, which also asks for permission. LeptosKit's
+/// browser module asks `navigator.permissions` first and starts a watch for
+/// each position, and neither is reliable. Firefox [never reports a yes that it
+/// won't remember][firefox], and Safari [didn't for years][safari]. A computer
+/// that isn't moving can answer a second watch with the position it gave the
+/// first, or with nothing at all.
+///
+/// [firefox]: https://bugzilla.mozilla.org/show_bug.cgi?id=1719651
+/// [safari]: https://bugs.webkit.org/show_bug.cgi?id=258726
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+mod browser {
+	use std::cell::RefCell;
+	use std::collections::VecDeque;
+	use std::future::poll_fn;
+	use std::pin::pin;
+	use std::rc::Rc;
+	use std::task::{Poll, Waker};
+	use std::time::Duration;
+
+	use leptoskit::query::{now_ms, try_sleep};
+	use wasm_bindgen::JsCast as _;
+	use wasm_bindgen::closure::Closure;
+	use web_sys::{Geolocation, Position, PositionError, PositionOptions};
+
+	use super::{Fix, Goal, LocationFault};
+
+	/// What the browser said and nobody has listened to yet.
+	#[derive(Default)]
+	struct Heard {
+		answers: VecDeque<Result<Fix, LocationFault>>,
+		listener: Option<Waker>,
+	}
+
+	type Ear = Rc<RefCell<Heard>>;
+
+	fn tell(ear: &Ear, answer: Result<Fix, LocationFault>) {
+		let mut heard = ear.borrow_mut();
+		heard.answers.push_back(answer);
+		let listener = heard.listener.take();
+		drop(heard);
+		if let Some(listener) = listener {
+			listener.wake();
+		}
+	}
+
+	struct Watch {
+		geolocation: Geolocation,
+		id: i32,
+		ear: Ear,
+		_found: Closure<dyn FnMut(Position)>,
+		_failed: Closure<dyn FnMut(PositionError)>,
+	}
+
+	impl Drop for Watch {
+		fn drop(&mut self) {
+			self.geolocation.clear_watch(self.id);
+		}
+	}
+
+	impl Watch {
+		fn start(goal: Goal) -> Result<Self, LocationFault> {
+			let geolocation = web_sys::window()
+				.and_then(|window| window.navigator().geolocation().ok())
+				.ok_or(LocationFault::Unavailable)?;
+			let options = PositionOptions::new();
+			options.set_enable_high_accuracy(goal.precise);
+			options.set_maximum_age(goal.maximum_age_ms);
+			options.set_timeout(goal.timeout_ms);
+
+			let ear = Ear::default();
+			let found = Closure::<dyn FnMut(Position)>::new({
+				let ear = Rc::clone(&ear);
+				move |position| tell(&ear, Ok(fix(&position)))
+			});
+			let failed = Closure::<dyn FnMut(PositionError)>::new({
+				let ear = Rc::clone(&ear);
+				move |error: PositionError| {
+					tell(
+						&ear,
+						Err(if error.code() == PositionError::PERMISSION_DENIED {
+							LocationFault::Denied
+						} else {
+							LocationFault::NotFound
+						}),
+					);
+				}
+			});
+			let id = geolocation
+				.watch_position_with_error_callback_and_options(
+					found.as_ref().unchecked_ref(),
+					Some(failed.as_ref().unchecked_ref()),
+					&options,
+				)
+				.map_err(|_| LocationFault::Denied)?;
+			Ok(Self {
+				geolocation,
+				id,
+				ear,
+				_found: found,
+				_failed: failed,
+			})
+		}
+
+		async fn next(&self, wait: u32) -> Result<Fix, LocationFault> {
+			let mut late = pin!(try_sleep(Duration::from_millis(wait.into())));
+			poll_fn(|cx| {
+				let mut heard = self.ear.borrow_mut();
+				if let Some(answer) = heard.answers.pop_front() {
+					return Poll::Ready(answer);
+				}
+				heard.listener = Some(cx.waker().clone());
+				late.as_mut().poll(cx).map(|_| Err(LocationFault::NotFound))
+			})
+			.await
+		}
+	}
+
+	fn fix(position: &Position) -> Fix {
+		let coordinates = position.coords();
+		#[expect(
+			clippy::cast_possible_truncation,
+			reason = "a Unix time in milliseconds is far below 2^63"
+		)]
+		let captured_at_ms = position.timestamp() as i64;
+		Fix {
+			latitude: coordinates.latitude(),
+			longitude: coordinates.longitude(),
+			accuracy_meters: coordinates.accuracy(),
+			captured_at_ms,
+			simulated: None,
+		}
+	}
+
+	pub(super) async fn read(goal: Goal) -> Result<Fix, LocationFault> {
+		let watch = Watch::start(goal)?;
+		super::best_once_asked(goal, now_ms, |wait| watch.next(wait)).await
+	}
+}
+
 /// Roughly where someone is, for Nearby. Round it before keeping or sending it.
 pub async fn area() -> Result<Fix, LocationFault> {
 	locate(Goal::AREA).await
 }
 
-/// Exactly where someone is now, for a place check. Only an installed app
-/// submits one.
-#[cfg(feature = "native")]
+/// Exactly where someone is, for a place check or a creator's pin.
 pub async fn place() -> Result<Fix, LocationFault> {
-	exact(Goal::PLACE).await
-}
-
-/// Exactly where a creator is, for the action's pin.
-pub async fn pin() -> Result<Fix, LocationFault> {
-	exact(Goal::PIN).await
-}
-
-async fn exact(goal: Goal) -> Result<Fix, LocationFault> {
 	#[cfg(all(feature = "android", target_arch = "wasm32"))]
 	{
 		// The location plugin asks Android 12 and later for a balanced
 		// position, which can leave satellites off. The capture plugin asks for
 		// the most accurate one and holds the session open while it settles.
-		device::allowed(goal).await?;
+		device::allowed(Goal::PLACE).await?;
+		let goal = Goal::PLACE;
 		let fix = verily_capture::guest::VerilyCapture::new()
 			.map_err(access::fault)?
 			.capture_location(&verily_capture::LocationGoal {
@@ -310,15 +441,19 @@ async fn exact(goal: Goal) -> Result<Fix, LocationFault> {
 	}
 	#[cfg(not(all(feature = "android", target_arch = "wasm32")))]
 	{
-		locate(goal).await
+		locate(Goal::PLACE).await
 	}
 }
 
 async fn locate(goal: Goal) -> Result<Fix, LocationFault> {
-	#[cfg(all(target_arch = "wasm32", any(feature = "native", feature = "web")))]
+	#[cfg(all(target_arch = "wasm32", feature = "native"))]
 	{
 		device::allowed(goal).await?;
 		device::read(goal).await
+	}
+	#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+	{
+		browser::read(goal).await
 	}
 	#[cfg(not(all(target_arch = "wasm32", any(feature = "native", feature = "web"))))]
 	{
@@ -416,45 +551,45 @@ mod tests {
 		assert_eq!(took, u64::from(Goal::PLACE.timeout_ms));
 	}
 
-	/// A computer that isn't moving: every new listener hears the same position,
-	/// and the location plugin drops it when the goal finds it too old.
-	fn still(goal: Goal, taken_before_ms: u64) -> (Result<Fix, LocationFault>, u64) {
-		const ASKED: u64 = 1_000_000;
-		let clock = Cell::new(ASKED);
-		let taken = ASKED - taken_before_ms;
-		let result = run(best(
-			goal,
+	#[test]
+	fn a_browser_asks_first_and_its_one_position_is_enough() {
+		// Someone thinks about the question for 40 seconds, and a computer that
+		// isn't moving never says anything again.
+		let clock = Cell::new(1_000_000);
+		let mut heard = VecDeque::from([(40_000, 30.0)]);
+		let result = run(best_once_asked(
+			Goal::PLACE,
 			|| clock.get(),
-			|wait, after| {
-				let captured_at_ms = i64::try_from(taken).unwrap();
-				let oldest = clock.get() - u64::from(goal.maximum_age_ms);
-				if taken >= oldest && after.is_none_or(|after| captured_at_ms > after) {
-					return ready(Ok(Fix {
-						latitude: 51.5,
-						longitude: -0.12,
-						accuracy_meters: 30.0,
-						captured_at_ms,
-						simulated: None,
-					}));
-				}
-				clock.set(clock.get() + u64::from(wait));
-				ready(Err(LocationFault::NotFound))
+			|wait| {
+				let (delay, answer) = match heard.pop_front() {
+					Some((delay, accuracy_meters)) => {
+						assert_eq!(wait, ANSWER_MS);
+						let fix = Fix {
+							latitude: 51.5,
+							longitude: -0.12,
+							accuracy_meters,
+							// Browsers may repeat what they knew before.
+							captured_at_ms: 1,
+							simulated: None,
+						};
+						(delay, Ok(fix))
+					}
+					None => (u64::from(wait), Err(LocationFault::NotFound)),
+				};
+				clock.set(clock.get() + delay);
+				ready(answer)
 			},
 		));
-		(result, clock.get() - ASKED)
-	}
+		assert!((accuracy(result) - 30.0).abs() < f64::EPSILON);
+		let settled = u64::from(Goal::PLACE.settle_ms);
+		assert_eq!(clock.get() - 1_000_000, 40_000 + settled);
 
-	#[test]
-	fn a_pin_takes_the_position_a_still_computer_took_for_the_permission_question() {
-		let (fix, took) = still(Goal::PIN, 1_400);
-		assert!((accuracy(fix) - 30.0).abs() < f64::EPSILON);
-		assert_eq!(took, u64::from(Goal::PIN.settle_ms));
-		assert_eq!(still(Goal::PIN, 60_000).0, Err(LocationFault::NotFound));
-	}
-
-	#[test]
-	fn a_place_check_never_takes_a_position_from_before_it_asked() {
-		assert_eq!(still(Goal::PLACE, 1_400).0, Err(LocationFault::NotFound));
+		let refused = run(best_once_asked(
+			Goal::PLACE,
+			|| 0,
+			|_| ready(Err(LocationFault::Denied)),
+		));
+		assert_eq!(refused, Err(LocationFault::Denied));
 	}
 
 	#[test]
@@ -493,7 +628,7 @@ mod tests {
 		}
 	}
 
-	#[cfg(any(feature = "native", feature = "web"))]
+	#[cfg(feature = "native")]
 	mod access {
 		use leptoskit_bridge::Error;
 		use leptoskit_plugin_location::AccuracyPermission::{Full, Reduced, Unknown};
@@ -551,18 +686,6 @@ mod tests {
 					assert_eq!(result, expected);
 				}
 			}
-		}
-
-		#[cfg(feature = "web")]
-		#[test]
-		fn a_browser_that_cannot_say_whether_it_asked_is_asked() {
-			// Browsers don't report accuracy, so an exact read goes ahead.
-			let granted = Permission {
-				status: Status::Granted,
-				accuracy: Unknown,
-			};
-			let result = run(allow(Err(Error::Unavailable), true, |_| ready(Ok(granted))));
-			assert_eq!(result, Ok(()));
 		}
 	}
 }

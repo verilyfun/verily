@@ -125,9 +125,12 @@ private class LiveLocationSession(
         main.postDelayed(finish, goal.timeoutMs.toLong())
         try {
             sources.forEach(::listen)
-        } catch (_: SecurityException) {
+        } catch (error: RuntimeException) {
+            // Whatever went wrong, the sources that did start must stop.
             release()
-            continuation.resumeWithException(PluginException(PluginException.PERMISSION_DENIED))
+            val code =
+                if (error is SecurityException) PluginException.PERMISSION_DENIED else PluginException.UNAVAILABLE
+            continuation.resumeWithException(PluginException(code))
         }
     }
 

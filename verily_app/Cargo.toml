@@ -49,6 +49,15 @@ verily_ink = { workspace = true }
 verily_shared = { path = "../verily_shared" }
 # The CLI's embedded wasm-bindgen accepts exactly its matching library version.
 wasm-bindgen = { version = "=0.2.129", optional = true }
+web-sys = { version = "0.3", optional = true, features = [
+  "Coordinates",
+  "Geolocation",
+  "Navigator",
+  "Position",
+  "PositionError",
+  "PositionOptions",
+  "Window",
+] }
 
 [features]
 default = []
@@ -58,9 +67,8 @@ web = [
   "leptoskit/auth-ui",
   "leptoskit_l10n/web",
   "leptoskit_router/web",
-  "dep:leptoskit_bridge",
-  "dep:leptoskit_plugin_location",
   "dep:wasm-bindgen",
+  "dep:web-sys",
 ]
 # The browser renders on the client only, hydrates server markup, or is the server.
 csr = ["web", "leptoskit/csr"]
