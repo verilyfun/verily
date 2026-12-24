@@ -35,12 +35,14 @@ use crate::model::DraftSaved;
 use crate::model::FundingPlanView;
 use crate::model::MediaUploadConfirmed;
 use crate::model::MediaUploadPlan;
+use crate::model::ModerationCaseDetail;
 use crate::model::ModerationCaseRow;
 use crate::model::PayoutRow;
 use crate::model::PhoneApproval;
 use crate::model::ProofReceipt;
 use crate::model::PublishOutcome;
 use crate::model::QrChallengeView;
+use crate::model::ReportCategory;
 use crate::model::ReviewDecision;
 use crate::model::ReviewRow;
 use crate::model::RewardEndPlan;
@@ -565,13 +567,13 @@ pub async fn report_content(
 	cx: &leptoskit::rpc::MutationCx,
 	target_kind: String,
 	target_id: String,
-	reason: String,
-	notes: Option<String>,
+	category: ReportCategory,
+	details: String,
 ) -> leptoskit::rpc::Result<ModerationCaseRow> {
-	verily_backend::serve::report_content(cx, target_kind, target_id, reason, notes).await
+	verily_backend::serve::report_content(cx, target_kind, target_id, category, details).await
 }
 
-/// Lists moderation reports filed by the signed-in account.
+/// Lists moderation cases the signed-in account reported or must answer for.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_my_moderation_cases(
 	cx: &leptoskit::rpc::QueryCx,
@@ -585,6 +587,15 @@ pub async fn list_moderation_queue(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<ModerationCaseRow>> {
 	verily_backend::serve::list_moderation_queue(cx).await
+}
+
+/// One moderation case with its audit trail, for reviewers only.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn get_moderation_case(
+	cx: &leptoskit::rpc::QueryCx,
+	case_id: String,
+) -> leptoskit::rpc::Result<ModerationCaseDetail> {
+	verily_backend::serve::get_moderation_case(cx, case_id).await
 }
 
 /// Applies a moderation decision (`under_review`, `held`, `cleared`, `removed`).

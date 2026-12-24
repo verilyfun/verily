@@ -131,6 +131,7 @@ pub(crate) use device_risk::refresh_due_receipt;
 pub use external::app_proof_status;
 pub use external::request_app_verification;
 pub use moderation::appeal_moderation;
+pub use moderation::get_moderation_case;
 pub use moderation::is_action_safety_held;
 pub use moderation::is_subject_blocked;
 pub use moderation::list_moderation_queue;
