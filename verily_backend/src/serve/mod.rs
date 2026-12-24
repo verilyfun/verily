@@ -31,6 +31,7 @@ pub(crate) mod external;
 pub(crate) mod mcp;
 mod measurement;
 pub(crate) mod moderation;
+mod progress;
 pub(crate) mod receipts;
 mod review;
 mod rewards_ops;

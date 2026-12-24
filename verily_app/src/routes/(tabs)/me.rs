@@ -16,32 +16,24 @@ use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::QueryHandle;
 use leptoskit::rpc::FnError;
-use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
-use crate::availability;
+use crate::attempt;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
-use crate::model::AppealReceipt;
-use crate::model::AppealStatus;
 use crate::model::AttemptRow;
 use crate::model::AttemptStatus;
-use crate::model::NoReward;
 use crate::model::PayoutRow;
-use crate::model::PayoutStatus;
 use crate::model::WalletLink;
 use crate::ops::CanReview;
 use crate::ops::ListMyAttempts;
 use crate::ops::ListMyPayouts;
-use crate::ops::SubmitAppeal;
 use crate::ops::WalletStatus;
 use crate::routes::Action;
 use crate::routes::Navigation;
 use crate::routes::Route;
-use crate::state::mutation;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
@@ -279,11 +271,6 @@ fn wallet_fault(l10n: &L10n, fault: LinkFault) -> &'static str {
 	}
 }
 
-/// `Started 3 January, 09:00 UTC` and the like, or nothing without a date.
-fn dated(instant: Option<&str>, l10n: &L10n) -> Option<String> {
-	instant.and_then(|at| availability::words(at, availability::now(), l10n))
-}
-
 /// One attempt, whose title opens the action. A verified one gets the stamp, and
 /// says why it won nothing; one with a person says so in violet; an appeal, when
 /// the server allows it, stays on this card.
@@ -291,6 +278,7 @@ fn dated(instant: Option<&str>, l10n: &L10n) -> Option<String> {
 fn AttemptTile(navigation: Navigation, row: AttemptRow) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
+	let standing = attempt::standing(&row, seed);
 	let open = row.action_id.map(|action| {
 		move || {
 			navigation.navigate(Action {
@@ -320,199 +308,38 @@ fn AttemptTile(navigation: Navigation, row: AttemptRow) -> Element {
 				.seed(seed + 7)
 				.build()
 		});
-	let started = dated(row.started_at.as_deref(), &l10n)
+	let started = attempt::dated(row.started_at.as_deref(), &l10n)
 		.map(|date| chrome::Muted(l10n.me_attempt_started(&date)));
-	let no_reward = row.no_reward.map(|reason| {
-		chrome::Body(match reason {
-			NoReward::AllTaken => l10n.reward_outcome_pool_empty(),
-			NoReward::AccountLimit => l10n.reward_outcome_account_limit(),
-			NoReward::Ended => l10n.reward_outcome_pool_ended(),
-		})
-	});
-	let words = match row.status {
-		AttemptStatus::CollectingEvidence => l10n.attempt_status_collecting_evidence(),
-		AttemptStatus::Verifying => l10n.attempt_status_verifying(),
-		AttemptStatus::PendingReview => l10n.attempt_status_pending_review(),
-		AttemptStatus::Verified => l10n.attempt_status_verified(),
-		AttemptStatus::Rejected => l10n.action_rejected_body(),
-		AttemptStatus::CapacityReached => l10n.attempt_status_capacity_reached(),
-	};
-	let status = match row.status {
-		AttemptStatus::Verified => View()
-			.class(theme::ROW)
-			.child(
-				View()
-					.class("-rotate-[8deg]")
-					.child(sketches::stamp(72.0, seed + 1)),
-			)
-			.child(chrome::Label(words)),
-		AttemptStatus::PendingReview => chrome::Chip(Role::Review, words, seed + 1),
-		AttemptStatus::CollectingEvidence | AttemptStatus::Verifying => chrome::ProofRow::builder()
-			.text(words)
-			.outcome(chrome::Outcome::Open)
-			.seed(seed + 1)
-			.build(),
-		AttemptStatus::Rejected | AttemptStatus::CapacityReached => chrome::Label(words),
-	};
-	let appeal = match row.appeal {
-		AppealStatus::Available => Some(AppealForm(row.id.clone())),
-		AppealStatus::Pending => Some(chrome::Chip(
-			Role::Review,
-			l10n.me_appeal_pending(),
-			seed + 5,
-		)),
-		AppealStatus::Accepted => Some(chrome::Muted(l10n.me_appeal_accepted())),
-		AppealStatus::Rejected => Some(chrome::Muted(l10n.action_appeal_rejected())),
-		AppealStatus::Unavailable => None,
-	};
 	chrome::Card(
 		seed,
 		Fragment::new()
 			.with(View().class("gap-1").child(title).children(started))
-			.with(status)
-			.with(no_reward)
-			.with(carry_on)
-			.with(appeal),
+			.with(standing)
+			.with(carry_on),
 	)
 }
 
-/// The localized status already includes the amount.
+/// One payout. Its action is the title, because one person can win several.
 #[component]
 fn PayoutTile(row: PayoutRow) -> Element {
-	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
-	let amount = row.amount_label;
-	let status = match row.status {
-		PayoutStatus::AwaitingWallet => l10n.payout_awaiting_wallet(&amount),
-		PayoutStatus::OnItsWay => l10n.payout_on_its_way(&amount),
-		PayoutStatus::Released => l10n.payout_released(&amount),
-		PayoutStatus::HeldForReview => l10n.payout_held_for_review(&amount),
-		PayoutStatus::Failed => l10n.payout_failed(&amount),
-		PayoutStatus::Expired => l10n.payout_expired(&amount),
-	};
-	let outcome = match row.status {
-		PayoutStatus::HeldForReview => chrome::Chip(Role::Review, status, seed + 2),
-		PayoutStatus::Released => chrome::Chip(Role::Reward, status, seed + 2),
-		_ => chrome::Body(status),
-	};
-	// Nobody pays it after that.
-	let link_by = dated(row.link_wallet_by.as_deref(), &l10n)
-		.map(|date| chrome::Body(l10n.me_payout_payable_until(&date)));
 	chrome::Card(
 		seed,
 		Fragment::new()
-			.with(chrome::Title(row.action_title))
-			.with(outcome)
-			.with(link_by),
+			.with(chrome::Title(row.action_title.clone()))
+			.with(attempt::payout(&row, seed)),
 	)
-}
-
-/// Contest one decision: the reason stays on this attempt.
-#[component]
-fn AppealForm(attempt_id: String) -> Element {
-	appeal_form(attempt_id, mutation_scope::<SubmitAppeal>())
-}
-
-fn appeal_form(
-	attempt_id: String,
-	scope: leptoskit::query::MutationScope<SubmitAppeal, AppealReceipt, FnError>,
-) -> Element {
-	let l10n = use_l10n();
-	let key = format!("me.appeal.{attempt_id}");
-	let reason = remember(&format!("{key}.reason"), String::new);
-	let open = remember(&format!("{key}.open"), || false);
-	let sent = remember(&format!("{key}.sent"), || false);
-	let submit = mutation(
-		&format!("{key}.submit"),
-		scope.with_on_success_async(move |args| async move {
-			sent.set(true);
-			open.set(false);
-			reason.set(String::new());
-			args.client
-				.invalidate_scope(&query_scope::<ListMyAttempts>())
-				.await;
-		}),
-	);
-	if sent.get() {
-		return chrome::Chip(Role::Review, l10n.me_appeal_pending(), 209);
-	}
-	if !open.get() {
-		return View()
-			.class(theme::STACK)
-			.child(chrome::Body(l10n.action_appeal_invite()))
-			.child(
-				chrome::Quiet::builder()
-					.label(l10n.me_appeal())
-					.seed(201)
-					.on_press(move || open.set(true))
-					.build(),
-			);
-	}
-	let pending = submit.is_pending();
-	let disabled = pending || !crate::model::valid_appeal_reason(&reason.get());
-	View()
-		.class(theme::STACK)
-		.child(chrome::Title(l10n.me_appeal_title()))
-		.child(chrome::Muted(l10n.me_appeal_body()))
-		.child(
-			chrome::Field::builder()
-				.label(l10n.me_appeal_reason_label())
-				.placeholder(l10n.me_appeal_reason_hint())
-				.value(reason.get())
-				.seed(205)
-				.disabled(pending)
-				.on_change(move |next: &str| {
-					if !submit.is_pending() {
-						reason.set(next.to_owned());
-					}
-				})
-				.build(),
-		)
-		.child(chrome::Muted(l10n.me_appeal_reason_helper()))
-		.child(
-			View()
-				.class(theme::STACK)
-				.child(
-					chrome::Primary::builder()
-						.label(l10n.me_appeal_send())
-						.seed(207)
-						.disabled(disabled)
-						.on_press(move || {
-							if submit.is_pending()
-								|| !crate::model::valid_appeal_reason(&reason.get())
-							{
-								return;
-							}
-							submit.mutate(SubmitAppeal {
-								attempt_id: attempt_id.clone(),
-								reason: reason.get().trim().to_owned(),
-							});
-						})
-						.build(),
-				)
-				.child(
-					chrome::Quiet::builder()
-						.label(l10n.me_appeal_cancel())
-						.seed(211)
-						.disabled(pending)
-						.on_press(move || open.set(false))
-						.build(),
-				),
-		)
-		.child(Show(
-			move || submit.is_error(),
-			move || chrome::Body(l10n.me_appeal_failed()),
-		))
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::model::AppealStatus;
 	use leptoskit::native::Role as AriaRole;
-	use leptoskit::query::{MutationScope, QueryClient};
+	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::{Owner, provide_context};
+	use leptoskit::rpc::client::query_scope;
 	use leptoskit_testing::{Finder, WidgetTester};
-	use std::sync::{Arc, Mutex};
 
 	fn button(name: &str) -> Finder {
 		Finder::aria_role(AriaRole::Button, name)
@@ -547,30 +374,13 @@ mod tests {
 			appeal,
 			action_id: None,
 			started_at: None,
+			reason: None,
 			no_reward: None,
 		}
 	}
 
 	fn tile(row: AttemptRow) -> WidgetTester {
 		tester(move || AttemptTile(Navigation::new(Route::Me), row.clone()))
-	}
-
-	fn settle(tester: &mut WidgetTester, text: &str) {
-		let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
-		loop {
-			crate::test_runtime::settle();
-			tester.pump();
-			if !tester.find_all(&Finder::text(text)).is_empty() {
-				tester.pump();
-				return;
-			}
-			assert!(
-				std::time::Instant::now() < until,
-				"waiting for {text}: {}",
-				tester.tree()
-			);
-			std::thread::sleep(std::time::Duration::from_millis(1));
-		}
 	}
 
 	#[test]
@@ -652,40 +462,6 @@ mod tests {
 	}
 
 	#[test]
-	fn a_verified_attempt_says_why_it_won_nothing() {
-		let l10n = crate::l10n::L10n::new(&[]);
-		for (reason, words) in [
-			(NoReward::AllTaken, l10n.reward_outcome_pool_empty()),
-			(NoReward::AccountLimit, l10n.reward_outcome_account_limit()),
-			(NoReward::Ended, l10n.reward_outcome_pool_ended()),
-		] {
-			let shown = tile(AttemptRow {
-				status: AttemptStatus::Verified,
-				no_reward: Some(reason),
-				..row(AppealStatus::Unavailable)
-			});
-			assert!(shown.find(&Finder::text(words)).is_ok(), "{reason:?}");
-		}
-	}
-
-	#[test]
-	fn a_payout_says_until_when_a_wallet_can_be_linked() {
-		let payout = |link_wallet_by: Option<&str>| PayoutRow {
-			id: "payout".into(),
-			action_title: "Visit the market".into(),
-			amount_label: "5 USDC".into(),
-			status: PayoutStatus::AwaitingWallet,
-			link_wallet_by: link_wallet_by.map(ToOwned::to_owned),
-		};
-		let waiting = payout(Some("2026-01-03T09:00:00Z"));
-		let shown = tester(move || PayoutTile(waiting.clone()));
-		assert!(shown.tree().contains("Link a wallet by 3 January"));
-		let without = payout(None);
-		let shown = tester(move || PayoutTile(without.clone()));
-		assert!(!shown.tree().contains("Link a wallet by"));
-	}
-
-	#[test]
 	fn only_a_reviewer_is_offered_the_review_queue() {
 		for (answer, offered) in [(Some(true), 1), (Some(false), 0), (None, 0)] {
 			let navigation = Navigation::new(Route::Me);
@@ -729,182 +505,6 @@ mod tests {
 			tester
 				.find_all(&Finder::label("What should they know?"))
 				.is_empty()
-		);
-	}
-
-	#[test]
-	fn drafts_belong_to_their_attempt_and_submit_uses_the_selected_id() {
-		let active = Arc::new(Mutex::new("first".to_owned()));
-		let selected = active.clone();
-		let submitted = Arc::new(Mutex::new(Vec::new()));
-		let requests = submitted.clone();
-		let scope = MutationScope::new(move |input: SubmitAppeal| {
-			requests
-				.lock()
-				.unwrap()
-				.push((input.attempt_id, input.reason));
-			std::future::ready(Ok(AppealReceipt {
-				id: "stored".into(),
-			}))
-		});
-		let mut tester =
-			tester(move || appeal_form(selected.lock().unwrap().clone(), scope.clone()));
-		tester.tap(&button("Appeal")).unwrap();
-		tester.pump();
-		tester
-			.enter_text(&Finder::label("What should they know?"), "First draft")
-			.unwrap();
-		tester.pump();
-		tester.tap(&button("Cancel")).unwrap();
-		tester.pump();
-		assert!(
-			tester
-				.find_all(&Finder::label("What should they know?"))
-				.is_empty()
-		);
-		tester.tap(&button("Appeal")).unwrap();
-		tester.pump();
-		assert_eq!(
-			tester
-				.find(&Finder::label("What should they know?"))
-				.unwrap()
-				.props
-				.value
-				.as_deref(),
-			Some("First draft")
-		);
-		*active.lock().unwrap() = "second".into();
-		tester.pump();
-		tester.tap(&button("Appeal")).unwrap();
-		tester.pump();
-		assert!(tester.tree().contains("What should they know?"));
-		assert_eq!(
-			tester
-				.find(&Finder::label("What should they know?"))
-				.unwrap()
-				.props
-				.value
-				.as_deref(),
-			Some("")
-		);
-		tester
-			.enter_text(
-				&Finder::label("What should they know?"),
-				" Second explanation ",
-			)
-			.unwrap();
-		tester.pump();
-		tester.tap(&button("Send appeal")).unwrap();
-		settle(&mut tester, "Appeal sent · waiting for the creator");
-		assert_eq!(
-			*submitted.lock().unwrap(),
-			[("second".to_owned(), "Second explanation".to_owned())]
-		);
-		*active.lock().unwrap() = "first".into();
-		tester.pump();
-		assert_eq!(
-			tester
-				.find(&Finder::label("What should they know?"))
-				.unwrap()
-				.props
-				.value
-				.as_deref(),
-			Some("First draft")
-		);
-	}
-
-	#[test]
-	fn a_failed_send_keeps_the_draft_and_can_be_retried() {
-		let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
-		let offline = fail.clone();
-		let scope = MutationScope::new(move |_input: SubmitAppeal| {
-			std::future::ready(if offline.load(std::sync::atomic::Ordering::SeqCst) {
-				Err(leptoskit::rpc::FnError::Server("unavailable".into()))
-			} else {
-				Ok(AppealReceipt {
-					id: "stored".into(),
-				})
-			})
-		});
-		let mut tester = tester(move || appeal_form("attempt".into(), scope.clone()));
-		tester.tap(&button("Appeal")).unwrap();
-		tester.pump();
-		tester
-			.enter_text(
-				&Finder::label("What should they know?"),
-				"Please check the ending.",
-			)
-			.unwrap();
-		tester.pump();
-		tester.tap(&button("Send appeal")).unwrap();
-		settle(
-			&mut tester,
-			"We couldn't send your appeal. Please try again.",
-		);
-		assert_eq!(
-			tester
-				.find(&Finder::label("What should they know?"))
-				.unwrap()
-				.props
-				.value
-				.as_deref(),
-			Some("Please check the ending.")
-		);
-		fail.store(false, std::sync::atomic::Ordering::SeqCst);
-		tester.tap(&button("Send appeal")).unwrap();
-		settle(&mut tester, "Appeal sent · waiting for the creator");
-		assert!(tester.find_all(&button("Send appeal")).is_empty());
-	}
-
-	#[test]
-	fn a_send_runs_where_the_screen_renders() {
-		let rendered_on = Arc::new(Mutex::new(None));
-		let callback_thread = rendered_on.clone();
-		let scope = MutationScope::new(move |_: SubmitAppeal| {
-			*callback_thread.lock().unwrap() = Some(std::thread::current().id());
-			std::future::ready(Ok::<_, leptoskit::rpc::FnError>(AppealReceipt {
-				id: "stored".into(),
-			}))
-		});
-		let mut tester = tester(move || appeal_form("attempt".into(), scope.clone()));
-		tester.tap(&button("Appeal")).unwrap();
-		tester.pump();
-		tester
-			.enter_text(&Finder::label("What should they know?"), "Please check it.")
-			.unwrap();
-		tester.pump();
-		tester.tap(&button("Send appeal")).unwrap();
-		settle(&mut tester, "Appeal sent · waiting for the creator");
-		assert_eq!(
-			*rendered_on.lock().unwrap(),
-			Some(std::thread::current().id()),
-			"the send ran on another thread while the screen rendered here"
-		);
-	}
-
-	#[test]
-	fn pending_send_disables_repeated_submission_and_cancel() {
-		let scope = MutationScope::new(|_: SubmitAppeal| {
-			std::future::pending::<Result<AppealReceipt, leptoskit::rpc::FnError>>()
-		});
-		let mut tester = tester(move || appeal_form("attempt".into(), scope.clone()));
-		tester.tap(&button("Appeal")).unwrap();
-		tester.pump();
-		tester
-			.enter_text(&Finder::label("What should they know?"), "Please check it.")
-			.unwrap();
-		tester.pump();
-		tester.tap(&button("Send appeal")).unwrap();
-		tester.pump();
-		assert!(tester.tap(&button("Send appeal")).is_err());
-		assert!(tester.tap(&button("Cancel")).is_err());
-		assert!(
-			tester
-				.enter_text(
-					&Finder::label("What should they know?"),
-					"Changed while sending"
-				)
-				.is_err()
 		);
 	}
 }

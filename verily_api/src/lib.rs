@@ -121,6 +121,24 @@ pub struct ActionDetail {
 	/// How it's going. Only its creator gets this, once it's published.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub uptake: Option<ActionUptake>,
+	/// How often one person can win the reward on offer, and how often this one
+	/// has.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub win_limit: Option<WinLimit>,
+	/// The signed-in person's own attempt in this period, once they started.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mine: Option<AttemptRow>,
+	/// RFC 3339 instant from which they can do it again, after today's attempt
+	/// at a daily action.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub again_at: Option<String>,
+}
+
+/// How often one person can win a reward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WinLimit {
+	pub won: i64,
+	pub most: i64,
 }
 
 /// How an action is going, for its creator and nobody else. Counts only: never
@@ -186,6 +204,9 @@ pub struct ProofNeed {
 	/// Never what the proof is checked against.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub instructions: Option<String>,
+	/// The server has this proof for the person's current attempt.
+	#[serde(default)]
+	pub sent: bool,
 }
 
 /// Kinds of proof an action can ask for.
@@ -234,9 +255,39 @@ pub struct AttemptRow {
 	/// When it began, as an RFC 3339 instant.
 	#[serde(default)]
 	pub started_at: Option<String>,
+	/// Why the proof wasn't accepted, or waits for a person.
+	#[serde(default)]
+	pub reason: Option<ProofReason>,
 	/// Why a verified attempt at a rewarded action won nothing.
 	#[serde(default)]
 	pub no_reward: Option<NoReward>,
+}
+
+/// Why an attempt's proof wasn't accepted, or waits for a person. What a
+/// verifier found stays on the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProofReason {
+	/// The proof doesn't show what the action asks for.
+	NotShown,
+	RecordingLength,
+	/// The word to say while recording was missing, early, or not heard.
+	WordNotHeard,
+	OutsideArea,
+	/// The phone's location was too rough or too old.
+	LocationUnclear,
+	PhoneClock,
+	WrongCode,
+	MovementNotMatched,
+	/// The phone couldn't vouch for the capture.
+	CaptureNotVerified,
+	AppNotConfirmed,
+	AppNoAnswer,
+	/// It passed, and the reward is large enough for a person to look first.
+	PayoutReview,
+	/// A reason that this build of the app doesn't know.
+	#[serde(other)]
+	Other,
 }
 
 /// Why verified proof won no payout.
@@ -318,6 +369,9 @@ pub struct PayoutRow {
 	pub action_title: String,
 	pub amount_label: String,
 	pub status: PayoutStatus,
+	/// The attempt that won it.
+	#[serde(default)]
+	pub attempt_id: Option<String>,
 	/// Until when a payout that waits for a wallet can still be sent, as an RFC
 	/// 3339 instant. Nothing for any other payout.
 	#[serde(default)]
@@ -1149,6 +1203,12 @@ pub struct AttemptOutcome {
 	/// The first missing required proof while collecting. Capture still needs a new window.
 	#[serde(default)]
 	pub next_requirement_id: Option<String>,
+	/// As in [`AttemptRow`].
+	#[serde(default)]
+	pub reason: Option<ProofReason>,
+	/// As in [`AttemptRow`].
+	#[serde(default)]
+	pub no_reward: Option<NoReward>,
 }
 
 /// A review decision the server stored.

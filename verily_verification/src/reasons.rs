@@ -20,6 +20,8 @@ pub const CODE_NOT_MATCHED: &str = "code_not_matched";
 pub const MOTION_NOT_MATCHED: &str = "motion_not_matched";
 pub const CAPTURE_NOT_VERIFIED: &str = "capture_not_verified";
 pub const PAYOUT_REVIEW: &str = "payout_review";
+pub const APP_NOT_CONFIRMED: &str = "app_not_confirmed";
+pub const APP_NO_ANSWER: &str = "app_no_answer";
 
 pub fn public_decision_reason(
 	code: Option<&str>,
@@ -83,6 +85,8 @@ fn exact(code: &str) -> Option<&'static str> {
 		"missing_required_evidence" => PROOF_MISSING,
 		"action_capacity_reached" => ACTION_FULL,
 		"high_value_payout_review" => PAYOUT_REVIEW,
+		"partner_rejected" => APP_NOT_CONFIRMED,
+		"app_verification_expired" => APP_NO_ANSWER,
 		_ => return None,
 	})
 }
