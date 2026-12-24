@@ -600,9 +600,11 @@ builds of the runtime.
 
 ## Nearby discovery
 
-The Do list and map share the same signed-in catalogue. Both scan the 500
-newest active actions, apply the same opening, capacity, safety and proof
-filters, and take up to 50 results. `list_action_map` returns only the action
+The Do list and map share the same signed-in catalogue. Both look at 500
+active actions, apply the same opening, capacity, safety and proof filters,
+and take up to 50 results. Those are the 500 closest for Nearby and the 500
+newest otherwise, so a busy catalogue never hides an action next door.
+`list_action_map` returns only the action
 ID, a 0.005° grid cell and an optional distance for each placed result.
 Actions without coordinates stay in the list. Switching views needs no
 location permission.
@@ -614,6 +616,13 @@ It uses only cell centres to decide which actions fall within 25 km and
 to sort them nearest first. Nearby distances are rounded to 500 m. The
 server does not save the search point. Discovery leaves the original
 place and radius unchanged for proof checks.
+
+`action_places.search_point` holds each place's cell centre, never the exact
+point, and changes in the same write. On Postgres it is a PostGIS
+`geography(Point, 4326)` with a GiST index, so PostGIS finds, orders and
+measures the closest places along the WGS 84 ellipsoid. A local SQLite
+database uses an R*Tree and measures the same way in Rust. The exact
+`latitude` and `longitude` are private columns that only place checks read.
 
 ## AI usage without credits
 
