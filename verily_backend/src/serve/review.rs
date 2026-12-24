@@ -25,6 +25,7 @@ use verily_shared::RewardPayoutStatus;
 use verily_verification::evidence::stored_for;
 
 use super::Backend;
+use super::attempts::answers;
 use super::attempts::is_media;
 use super::attempts::latest_decision;
 use super::attempts::owned_attempt;
@@ -239,7 +240,7 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 			else {
 				continue;
 			};
-			if evidence.kind != name(&requirement.kind) {
+			if !answers(requirement.kind, &evidence.kind) {
 				continue;
 			}
 			let link = media_pin(&evidence, requirement.kind).and_then(|(path, version)| {
@@ -323,7 +324,7 @@ pub async fn review_attempt(
 		.map_err(db)?;
 	let requirement = requirements(&action)?
 		.into_iter()
-		.find(|r| r.id.to_string() == evidence.requirement_key && name(&r.kind) == evidence.kind)
+		.find(|r| r.id.to_string() == evidence.requirement_key && answers(r.kind, &evidence.kind))
 		.ok_or_else(|| rpc::Error::conflict("reviewClosed"))?;
 	if is_media(requirement.kind) {
 		check_original(

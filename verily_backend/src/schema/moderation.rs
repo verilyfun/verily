@@ -1,10 +1,11 @@
-//! Content moderation cases, audit history, abuse risk signals, AI drafting
+//! Content moderation cases, audit history, abuse assessments, AI drafting
 //! usage rate limits, and inference budget reservations.
 
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Id;
 use leptoskit_db::Timestamp;
 use leptoskit_db::table;
+use verily_rewards::schema::ActionRow;
 
 use crate::schema::Appeal;
 
@@ -77,17 +78,32 @@ pub struct ModerationAuditRow {
 	pub created_at: Timestamp,
 }
 
-/// Pseudonymized abuse risk assessment per account / device key.
-#[table(name = "abuse_risk_assessments", index(subject_hash))]
-pub struct AbuseRiskRow {
-	pub id: Id<AbuseRiskRow>,
-	#[db(private, min_len = 1, max_len = 64)]
-	pub subject_hash: String,
-	#[db(one_of("low", "elevated", "high", "blocked"))]
-	pub tier: String,
-	#[db(min_len = 1, max_len = 128)]
-	pub reason_code: String,
-	pub expires_at: Option<Timestamp>,
+/// One answer from the abuse gate. A row is never changed or removed, and
+/// names no account, attempt or phone.
+#[table(
+	name = "abuse_risk_assessments",
+	index(action_id, created_at),
+	unique(assessment_key)
+)]
+pub struct AbuseAssessmentRow {
+	pub id: Id<AbuseAssessmentRow>,
+	/// Kept so staff can see which actions attract abuse.
+	#[db(on_delete = restrict)]
+	pub action_id: Id<ActionRow>,
+	/// A keyed hash of the policy, the phase and the proof.
+	#[db(min_len = 64, max_len = 64)]
+	pub assessment_key: String,
+	#[db(one_of("evidence_submission", "value_authorization"))]
+	pub phase: String,
+	#[db(min_len = 1, max_len = 64)]
+	pub policy_version: String,
+	#[db(one_of("allow", "manual_review", "reject"))]
+	pub disposition: String,
+	#[db(min = 0, max = 100)]
+	pub score: i64,
+	/// The signals behind the score, separated by commas.
+	#[db(max_len = 512)]
+	pub signals: String,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 }
