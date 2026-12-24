@@ -107,7 +107,7 @@ Content-Type: application/json
   `expectedRevision`, returns the live action.
 - Rewards are not attached through the API in v1: the creator adds and funds
   them in the Verily app, then publishes with `expectedRevision`.
-- Codes: 403 `creator_inactive`; 404 for an action that is not this App's;
+- Codes: 401 `invalid_credentials`; 404 for an action that is not this App's;
   409 `action_key_taken`, `revision_conflict`, `not_live`,
   `revision_completed`, or `invalid_state` (publishing an action held for
   safety review, or posting the key of a published action); 422

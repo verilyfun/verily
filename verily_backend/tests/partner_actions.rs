@@ -830,7 +830,7 @@ async fn a_closed_or_disabled_creator_has_no_app_acting_for_them() {
 			change(&world, &app, &id, "publish", 2).await,
 			change(&world, &app, &id, "pause", 2).await,
 		] {
-			refused(response, StatusCode::FORBIDDEN, "creator_inactive").await;
+			refused(response, StatusCode::UNAUTHORIZED, "invalid_credentials").await;
 		}
 		assert_eq!(count(&world).await, 1);
 		assert_eq!(stored(&world, &id).await.status, "active");

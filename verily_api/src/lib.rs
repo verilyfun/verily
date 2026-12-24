@@ -118,6 +118,40 @@ pub struct ActionDetail {
 	/// How often one person can do it. Older answers don't say.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub recurrence: Option<DraftRecurrence>,
+	/// How it's going. Only its creator gets this, once it's published.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub uptake: Option<ActionUptake>,
+}
+
+/// How an action is going, for its creator and nobody else. Counts only: never
+/// who took part, their proof, when, or why something wasn't accepted.
+///
+/// The creator trying their own action isn't counted. It says nothing about
+/// whether people take it up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ActionUptake {
+	/// People who started, whatever came of it. Someone who does a daily action
+	/// on ten days is one person.
+	pub people_started: i64,
+	/// Attempts waiting for a decision now.
+	pub being_checked: i64,
+	/// Attempts that passed. One person can have several on a daily action.
+	pub verified: i64,
+	/// Attempts that didn't pass, unless an appeal has changed that.
+	pub not_accepted: i64,
+	/// Only when the action's reward has been funded, and also after it ends.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub payouts: Option<PayoutsTaken>,
+}
+
+/// How many of a reward's payouts have been won. A won payout stays taken
+/// while it waits for a wallet or a person.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PayoutsTaken {
+	pub taken: i64,
+	pub total: i64,
 }
 
 /// Whether an action can be started, and if not, why.
@@ -334,6 +368,9 @@ pub struct DraftRow {
 	pub live: bool,
 	#[serde(default)]
 	pub paused: bool,
+	/// How it's going, in the creator's list. A draft has nothing to say.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub uptake: Option<ActionUptake>,
 }
 
 /// A creator can describe evidence, but cannot choose a model, a live word,
@@ -1161,6 +1198,7 @@ mod tests {
 		assert_eq!(detail.availability, None);
 		assert_eq!((&detail.opens_at, &detail.closes_at), (&None, &None));
 		assert_eq!(detail.recurrence, None);
+		assert_eq!(detail.uptake, None);
 		assert!(!detail.viewer_is_creator);
 
 		// Every field an older client reads keeps its name and value.
@@ -1168,6 +1206,26 @@ mod tests {
 		for (field, value) in old.as_object().unwrap() {
 			assert_eq!(&new[field], value, "{field}");
 		}
+	}
+
+	#[test]
+	fn uptake_is_optional_and_a_missing_count_is_zero() {
+		let mut row = serde_json::json!({
+			"id": "river", "title": "River", "rewarded": false, "funded": false, "live": true
+		});
+		let old: DraftRow = serde_json::from_value(row.clone()).unwrap();
+		assert_eq!(old.uptake, None);
+		assert!(serde_json::to_value(&old).unwrap().get("uptake").is_none());
+
+		row["uptake"] = serde_json::json!({"people_started": 2, "later": true});
+		let new: DraftRow = serde_json::from_value(row).unwrap();
+		assert_eq!(
+			new.uptake,
+			Some(ActionUptake {
+				people_started: 2,
+				..ActionUptake::default()
+			})
+		);
 	}
 
 	#[test]
