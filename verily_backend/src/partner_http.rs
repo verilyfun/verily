@@ -694,6 +694,10 @@ async fn post_partner_pause(
 		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 		.ok_or(StatusCode::NOT_FOUND)?;
 	external::bound_rule(&action, &app).map_err(|_| StatusCode::NOT_FOUND)?;
+	// A paused draft could be resumed, which would skip publishing.
+	if serde_json::json!(ActionDefinitionStatus::Active) != action.status {
+		return Err(StatusCode::CONFLICT);
+	}
 	action.status = serde_json::to_value(ActionDefinitionStatus::Paused)
 		.ok()
 		.and_then(|v| v.as_str().map(str::to_owned))
