@@ -10,6 +10,7 @@
 //! a file picker.
 
 use leptoskit::component;
+use leptoskit::native::Live;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
@@ -21,6 +22,7 @@ use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
 use leptoskit::query::use_query_client;
 use leptoskit::reactive::Executor;
+use leptoskit::rpc::client::action_scope;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
@@ -30,9 +32,11 @@ use crate::chrome;
 use crate::host;
 use crate::host::CapturedMediaInfo;
 use crate::host::HostFault;
+use crate::host::PlaceFault;
 use crate::host::SigningFault;
 use crate::host::coaching::{self, Counter, Target};
 use crate::l10n::use_l10n;
+use crate::location::LocationFault;
 use crate::model::AttemptOutcome;
 use crate::model::AttemptStatus;
 use crate::model::CaptureWindow;
@@ -73,6 +77,8 @@ enum Phase {
 	Previewing,
 	PreviewFailed,
 	PluginMissing,
+	/// A place check has no position to send.
+	NoLocation(LocationFault),
 	Failed,
 	/// The server stored the proof, but it is not signed and finished yet.
 	/// Nothing replaces stored proof and only its window can sign it, so the
@@ -83,7 +89,10 @@ enum Phase {
 
 impl Phase {
 	fn can_start(&self) -> bool {
-		matches!(self, Self::Ready | Self::Failed | Self::PluginMissing)
+		matches!(
+			self,
+			Self::Ready | Self::Failed | Self::NoLocation(_) | Self::PluginMissing
+		)
 	}
 
 	fn can_review(&self) -> bool {
@@ -264,7 +273,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let requirement_for_confirm = requirement_id.clone();
 	let confirm_upload = mutation(
 		&format!("{key}.confirm_upload"),
-		mutation_scope::<ConfirmMediaUpload>()
+		action_scope::<ConfirmMediaUpload>()
 			.with_on_success(move |args| {
 				if args.data.reservation_id != args.variables.reservation_id
 					|| !args
@@ -425,11 +434,14 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									longitude: fix.longitude,
 									accuracy_meters: fix.accuracy_meters,
 									captured_at_ms: fix.captured_at_ms,
-									is_mock: fix.is_mock,
+									is_mock: false,
 								});
 							}
-							Err(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
-							Err(HostFault::Rejected) => phase.set(Phase::Failed),
+							Err(PlaceFault::Host(HostFault::PluginMissing)) => {
+								phase.set(Phase::PluginMissing);
+							}
+							Err(PlaceFault::Host(HostFault::Rejected)) => phase.set(Phase::Failed),
+							Err(PlaceFault::Location(fault)) => phase.set(Phase::NoLocation(fault)),
 						},
 						ProofKind::Video | ProofKind::Audio => {
 							match host::start_recording(&window).await {
@@ -501,7 +513,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		_ => None,
 	};
 	let start_label = match phase.get() {
-		Phase::PluginMissing | Phase::Failed => l10n.dialog_retry(),
+		Phase::PluginMissing | Phase::NoLocation(_) | Phase::Failed => l10n.dialog_retry(),
 		_ if word.is_some() => l10n.capture_record_start(),
 		_ => l10n.action_start(),
 	};
@@ -541,9 +553,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						chrome::Heading(l10n.capture_review_title(), None)
 					}
 					Phase::Finished(outcome) => return outcome_page(route, navigation, outcome),
-					Phase::Ready | Phase::PluginMissing | Phase::Failed | Phase::Unsent(_) => {
-						chrome::Heading(l10n.action_your_proof(), None)
-					}
+					Phase::Ready
+					| Phase::PluginMissing
+					| Phase::NoLocation(_)
+					| Phase::Failed
+					| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
 				})
 				.with(coaching)
 				.with(motion.map(|target| chrome::Title(crate::live::motion_target(target))))
@@ -639,10 +653,13 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					)
 				}))
 				.with(
-					(phase.get() == Phase::Failed)
+					matches!(phase.get(), Phase::Failed | Phase::NoLocation(_))
 						.then(|| chrome::Title(l10n.capture_problem_title())),
 				)
 				.with(match phase.get() {
+					Phase::NoLocation(fault) => {
+						Some(chrome::Body(fault.message(&l10n)).aria_live(Live::Polite))
+					}
 					Phase::Unsent(fault) => {
 						let client = use_query_client();
 						let (title, body, label) = match fault {

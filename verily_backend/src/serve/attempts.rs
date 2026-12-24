@@ -62,6 +62,7 @@ use super::device_risk::play_finding;
 use super::device_risk::play_verdict;
 use super::device_risk::record_finding;
 use super::me;
+use super::moderation::is_action_safety_held;
 use super::name;
 use super::parse_id;
 use super::require_active;
@@ -146,7 +147,9 @@ pub async fn begin_attempt(cx: &rpc::MutationCx, action_id: String) -> rpc::Resu
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 	let now = Utc::now();
-	if !is_open(&action, now) {
+	// Say the same as for a closed action: a participant is never told that
+	// something was reported.
+	if !is_open(&action, now) || is_action_safety_held(cx.tx(), &action.id.to_string()).await? {
 		return Err(rpc::Error::invalid("actionUnavailable"));
 	}
 	let requirements = requirements(&action)?;
@@ -561,7 +564,9 @@ pub async fn submit_media_proof(
 	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, now).await?;
 
 	if requirement.spoken_challenge_required {
-		let mut word = live_word(cx.tx(), &attempt, &requirement_key, now)
+		// The word had to be live when the recording was handed over, not
+		// after a slow upload of it.
+		let mut word = live_word(cx.tx(), &attempt, &requirement_key, reservation.created_at)
 			.await?
 			.ok_or_else(|| rpc::Error::invalid("spokenChallengeMissing"))?;
 		// A later preview may have replaced the word after this window opened.
@@ -1927,7 +1932,7 @@ pub(super) async fn owned_attempt(
 
 /// The caller's attempt, still collecting proof for a live action, and the
 /// requirement of that action's revision it names.
-async fn open_attempt(
+pub(super) async fn open_attempt(
 	connection: &impl Read,
 	participant: Id<AuthAccount>,
 	attempt_id: &str,
@@ -1943,7 +1948,9 @@ async fn open_attempt(
 		.await
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	if !is_open(&action, Utc::now()) {
+	if !is_open(&action, Utc::now())
+		|| is_action_safety_held(connection, &action.id.to_string()).await?
+	{
 		return Err(rpc::Error::invalid("actionUnavailable"));
 	}
 	let requirement_id = parse_id(requirement_id)?;
@@ -2044,7 +2051,7 @@ async fn issue_word(
 }
 
 /// The live, unbound word for this proof.
-async fn live_word(
+pub(super) async fn live_word(
 	connection: &impl Read,
 	attempt: &Attempt,
 	requirement_key: &str,
