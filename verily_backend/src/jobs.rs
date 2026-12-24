@@ -76,7 +76,7 @@ use crate::webhook::{OVERLAP, WebhookKeys, WebhookMaster};
 /// Estimated cost in micro-USD reserved per outbound AI verification model call (\$0.005).
 const ESTIMATED_VERIFICATION_CALL_MICRO_USD: i64 = 5_000;
 /// Evidence originals are deleted 7 days after submission once settled.
-const STANDARD_EVIDENCE_RETENTION_DAYS: i64 = 7;
+pub(crate) const STANDARD_EVIDENCE_RETENTION_DAYS: i64 = 7;
 /// Open appeals extend raw evidence retention to 30 days so human reviewers can inspect proof.
 const APPEAL_EVIDENCE_RETENTION_DAYS: i64 = 30;
 /// A request an agent made is deleted 30 days after its time to confirm ran out.
@@ -89,7 +89,6 @@ pub struct MaintenanceSummary {
 	pub expired_spoken_challenges: usize,
 	pub expired_qr_challenges: usize,
 	pub expired_wallet_challenges: usize,
-	pub expired_upload_reservations: usize,
 	pub expired_app_attest_challenges: usize,
 	pub expired_verification_requests: usize,
 	pub old_agent_requests: usize,
@@ -182,27 +181,26 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 		.await?;
 
 	for mut row in CaptureWindowRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.expires_at.lt(now) & r.consumed_at.is_null())
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.consumed_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_capture_windows += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_capture_windows += 1;
 	}
 
+	// A recording may still arrive with a word that ran out during its upload,
+	// for as long as the recording itself is kept.
+	let word_cutoff = now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS);
 	for mut row in SpokenChallengeRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.expires_at.lt(word_cutoff) & r.bound_at.is_null())
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.bound_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_spoken_challenges += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_spoken_challenges += 1;
 	}
 
 	for mut row in ActionQrChallengeRow::query()
@@ -225,18 +223,6 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 	{
 		row.delete(db).await?;
 		summary.expired_wallet_challenges += 1;
-	}
-
-	for mut row in EvidenceUploadReservationRow::query()
-		.filter(|r| r.expires_at.lt(now))
-		.limit(200)
-		.all(db)
-		.await?
-	{
-		if row.confirmed_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_upload_reservations += 1;
-		}
 	}
 
 	for mut row in AppAttestChallengeRow::query()
@@ -1224,6 +1210,48 @@ pub async fn run_evidence_retention_sweep_at(
 	Ok(purged)
 }
 
+/// Deletes recordings that never became proof, stored bytes first, once they
+/// are as old as proof may get. Returns how many were removed.
+pub async fn run_upload_cleanup_sweep(
+	db: &Db,
+	backend: &BackendHandle,
+	now: chrono::DateTime<Utc>,
+) -> Result<usize, DbError> {
+	let system = &db.system("verily upload cleanup sweep");
+	let cutoff = now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS);
+	// Bytes that proof still points at belong to the evidence sweep, which
+	// also knows about appeals.
+	let expired = Statement::new(
+		"SELECT id, object_key FROM evidence_upload_reservations
+		 WHERE created_at < $1 AND NOT EXISTS (
+			SELECT 1 FROM evidence WHERE evidence.storage_path = evidence_upload_reservations.object_key
+		 )
+		 ORDER BY created_at LIMIT 100",
+		vec![Value::Timestamp(cutoff)],
+	)
+	.reads::<EvidenceUploadReservationRow>()
+	.reads::<Evidence>()
+	.fetch(system)
+	.await?;
+
+	let mut removed = 0;
+	for row in &expired {
+		let [id, Value::Text(object_key)] = row.as_slice() else {
+			continue;
+		};
+		let id = Id::<EvidenceUploadReservationRow>::from_value(id.clone())?;
+		if let Err(error) = backend.0.evidence_store.delete_object(object_key).await {
+			tracing::warn!(%error, "an expired recording was not deleted; the next sweep retries");
+			continue;
+		}
+		removed += EvidenceUploadReservationRow::query()
+			.filter(|row| row.id.eq(id))
+			.delete(system)
+			.await?;
+	}
+	Ok(usize::try_from(removed).unwrap_or(usize::MAX))
+}
+
 /// Recurring maintenance cron registered with `leptoskit_rpc::server::Jobs`.
 #[rpc::cron("*/5 * * * *")]
 #[rpc::job]
@@ -1237,6 +1265,7 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 		let _ = run_payout_recovery_sweep(&db, backend).await;
 		let _ = run_app_attest_receipt_refresh_sweep(&db, backend).await;
 		let _ = run_evidence_retention_sweep(&db, backend).await;
+		let _ = run_upload_cleanup_sweep(&db, backend, Utc::now()).await;
 	}
 	Ok(())
 }
