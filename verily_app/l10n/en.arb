@@ -480,13 +480,14 @@
   "@editorUseMyLocation": {
     "description": "Button that moves the pin to the creator's position."
   },
-  "editorLocationFound": "Pin set to your phone’s last known location. Check the coordinates before saving.",
+  "editorLocationFound": "Pin set to where you are, to within about {meters} m. Check it before saving.",
   "@editorLocationFound": {
-    "description": "Confirms that the creator's phone supplied the coordinates."
-  },
-  "editorLocationFailed": "We couldn't find your location. Check location access or enter both coordinates.",
-  "@editorLocationFailed": {
-    "description": "Shown when the device position could not be read."
+    "description": "Confirms that the creator's device supplied the coordinates, and how exact they are.",
+    "placeholders": {
+      "meters": {
+        "type": "int"
+      }
+    }
   },
   "editorLocationOff": "Location is off for Verily. Tap the map or enter the coordinates.",
   "@editorLocationOff": {
@@ -1858,10 +1859,6 @@
   "@doNearbyExplainBody": {
     "description": "Explains why Nearby reads the location and what happens to it."
   },
-  "doNearbyUnavailable": "Open Verily on your phone to find nearby actions, or choose another filter.",
-  "@doNearbyUnavailable": {
-    "description": "Nearby without a location plugin."
-  },
   "doNearbyNotNow": "Not now",
   "@doNearbyNotNow": {
     "description": "Declines sharing the location for Nearby."
@@ -1918,9 +1915,25 @@
   "@doNearbyTimedOutTitle": {
     "description": "Title when no location arrived in time."
   },
-  "doNearbyTimedOutBody": "Your phone didn't share a location in time. Try again, ideally near a window.",
-  "@doNearbyTimedOutBody": {
-    "description": "Body when no location arrived in time."
+  "locationUnavailable": "This device can't share its location. Open Verily on your phone instead.",
+  "@locationUnavailable": {
+    "description": "Shown when someone asks to use their location on a device without a location source."
+  },
+  "locationDenied": "Location is off for Verily. Turn it on in your device's settings, then try again.",
+  "@locationDenied": {
+    "description": "Shown when location permission is denied or location services are off."
+  },
+  "locationApproximate": "Verily only has your approximate location. Allow your precise location in your device's settings, then try again.",
+  "@locationApproximate": {
+    "description": "Shown when an exact place is needed but only approximate location was allowed."
+  },
+  "locationNotFound": "We couldn't get a clear location. Step outside or near a window, then try again.",
+  "@locationNotFound": {
+    "description": "Shown when no location arrived in time."
+  },
+  "locationSimulated": "Another app is changing this device's location. Turn that off, then try again.",
+  "@locationSimulated": {
+    "description": "Shown when the device reports a location that software supplied."
   },
   "doMapEmptyTitle": "No places to show",
   "@doMapEmptyTitle": {
@@ -3340,6 +3353,15 @@
   "@captureTooLargeBody": {
     "description": "Explains the size problem."
   },
+  "captureChecksLeft": "{count, plural, =1{You can check in 1 more time.} other{You can check in {count} more times.}}",
+  "@captureChecksLeft": {
+    "description": "How many more times someone outside the action's area can check in.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "captureProblemTitle": "That didn't work",
   "@captureProblemTitle": {
     "description": "Title for an unexpected capture problem."
@@ -4045,9 +4067,22 @@
   "@moderationClearCase": {
     "description": "Clears the case without removing the reported item."
   },
+  "moderationHeld": "On hold until this is decided.",
+  "@moderationHeld": {
+    "description": "Shown to a reviewer when the reported item is out of use while the case is open."
+  },
   "moderationMarkRemoved": "Mark as removed",
   "@moderationMarkRemoved": {
     "description": "Records a removal decision for the reported item."
+  },
+  "moderationReason": "{reason, select, spam{Spam} harassment{Harassment} hate{Hate} sexual_exploitation{Sexual exploitation} child_safety{Child safety} violence{Violence} self_harm{Self-harm} dangerous_activity{Dangerous activity} privacy{Privacy} fraud{Fraud} other{Something else}}",
+  "@moderationReason": {
+    "description": "Why a reported item was reported, shown to a reviewer.",
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
   },
   "appealsTitle": "Appeals on your actions",
   "@appealsTitle": {
@@ -6356,7 +6391,7 @@
   "@proofReasonActionFull": {
     "description": "Public reason action_full."
   },
-  "proofReasonOutsideArea": "You weren't inside the area for this action. Go to the pin and try again.",
+  "proofReasonOutsideArea": "Your phone puts you outside this action's area. Move closer to the pin, into the open if you can, then try again.",
   "@proofReasonOutsideArea": {
     "description": "Public reason outside_area."
   },

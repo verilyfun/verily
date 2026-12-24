@@ -1,5 +1,4 @@
-//! Media upload reservations, venue QR challenges, Apple App Attest key
-//! registration & assertion verification, and Apple `DeviceCheck` operator tools.
+//! Venue QR challenges, Apple App Attest key registration & assertion verification, and Apple `DeviceCheck` operator tools.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -17,17 +16,13 @@ use sha2::Sha256;
 use verily_api::AppAttestChallengeView;
 use verily_api::AppAttestKeyRegistered;
 use verily_api::DeviceCheckBitsView;
-use verily_api::MediaUploadConfirmed;
-use verily_api::MediaUploadPlan;
 use verily_api::QrChallengeView;
 use verily_rewards::schema::ActionRow;
 use verily_verification::app_attest::AppleDeviceBits;
 use verily_verification::app_attest::valid_device_check_token;
 use verily_verification::asn1::hex_lower;
-use verily_verification::binding::normalize_sha256;
 
 use super::Backend;
-use super::attempts::owned_attempt;
 use super::backend;
 use super::catalogue::owned_action;
 use super::db;
@@ -39,15 +34,11 @@ use crate::schema::ActionQrChallengeRow;
 use crate::schema::AppAttestChallengeRow;
 use crate::schema::AppAttestKeyRow;
 use crate::schema::Attempt;
-use crate::schema::EvidenceUploadReservationRow;
 use crate::schema::NewActionQrChallengeRow;
 use crate::schema::NewAppAttestChallengeRow;
 use crate::schema::NewAppAttestKeyRow;
 use crate::schema::NewDeviceCheckAuditRow;
-use crate::schema::NewEvidenceUploadReservationRow;
 
-const MAX_UPLOAD_BYTES: i64 = 100 * 1024 * 1024;
-const UPLOAD_PRESIGN_TTL_SECONDS: u32 = 15 * 60;
 const QR_DEFAULT_TTL_SECONDS: i64 = 15 * 60;
 const APP_ATTEST_CHALLENGE_TTL_SECONDS: i64 = 5 * 60;
 /// An account may ask to register an iPhone key this many times an hour.
@@ -57,136 +48,6 @@ const APP_ATTEST_CHALLENGES_PER_HOUR: u64 = 10;
 /// limit, used or not, so the cleanup sweep leaves it alone.
 pub(crate) fn app_attest_limit_since(now: DateTime<Utc>) -> DateTime<Utc> {
 	now - Duration::hours(1)
-}
-
-/// Reserves a private, version-pinned object key and returns a short-lived
-/// presigned PUT upload plan.
-pub async fn request_media_upload(
-	cx: &rpc::MutationCx,
-	attempt_id: String,
-	requirement_id: String,
-	mime_type: String,
-	byte_length: i64,
-) -> rpc::Result<MediaUploadPlan> {
-	let participant = me(cx.context())?;
-	let backend = backend(cx.context())?;
-	require_active(cx.tx(), participant).await?;
-	let attempt = owned_attempt(cx.tx(), participant, &attempt_id).await?;
-
-	let mime_type = mime_type.trim().to_ascii_lowercase();
-	if !is_allowed_media_mime(&mime_type) {
-		return Err(rpc::Error::invalid("unsupportedMimeType"));
-	}
-	if !(1..=MAX_UPLOAD_BYTES).contains(&byte_length) {
-		return Err(rpc::Error::invalid("invalidByteLength"));
-	}
-	let req_uuid = parse_id(&requirement_id)?;
-	let ext = mime_extension(&mime_type);
-	let object_key = format!(
-		"evidence/{}/{}/{}-{}.{}",
-		attempt.id,
-		req_uuid,
-		Utc::now().timestamp(),
-		random_hex(6),
-		ext
-	);
-	let now = Utc::now();
-	let presigned = backend
-		.evidence_store
-		.presign_put(&object_key, &mime_type, now, UPLOAD_PRESIGN_TTL_SECONDS)
-		.map_err(|_| rpc::Error::retry("storageUnavailable"))?;
-
-	let reservation = NewEvidenceUploadReservationRow {
-		attempt_id: attempt.id,
-		participant_id: participant,
-		requirement_id: req_uuid.to_string(),
-		object_key: presigned.object_key.clone(),
-		mime_type,
-		max_byte_length: byte_length,
-		expires_at: presigned.expires_at,
-		confirmed_at: None,
-		version_id: None,
-		sha256_digest: None,
-		byte_length: None,
-	}
-	.insert(cx.tx())
-	.await
-	.map_err(db)?;
-
-	Ok(MediaUploadPlan {
-		reservation_id: reservation.id.to_string(),
-		object_key: presigned.object_key,
-		upload_url: presigned.upload_url,
-		headers: presigned.headers.into_iter().collect(),
-		expires_at_unix: presigned.expires_at.timestamp(),
-	})
-}
-
-/// Inspects the immutable storage version uploaded for `reservation_id`,
-/// checks its SHA-256 digest and byte size against the reservation, and seals it.
-pub async fn confirm_media_upload(
-	cx: &rpc::MutationCx,
-	reservation_id: String,
-	version_id: String,
-	expected_sha256_hex: String,
-) -> rpc::Result<MediaUploadConfirmed> {
-	let participant = me(cx.context())?;
-	let backend = backend(cx.context())?;
-	require_active(cx.tx(), participant).await?;
-	let res_id = Id::<EvidenceUploadReservationRow>::from_uuid(parse_id(&reservation_id)?);
-	let mut row = EvidenceUploadReservationRow::query()
-		.filter(|r| r.id.eq(res_id) & r.participant_id.eq(participant))
-		.first(cx.tx())
-		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-
-	let expected_digest =
-		normalize_sha256(&expected_sha256_hex).map_err(|_| rpc::Error::invalid("invalidDigest"))?;
-	if row.confirmed_at.is_some() {
-		if row.sha256_digest.as_deref() == Some(expected_digest.as_str())
-			&& row.version_id.as_deref() == Some(version_id.trim())
-		{
-			return Ok(MediaUploadConfirmed {
-				reservation_id: row.id.to_string(),
-				version_id: row.version_id.unwrap_or_default(),
-				sha256_hex: expected_digest,
-				byte_length: u64::try_from(row.byte_length.unwrap_or(0)).unwrap_or(0),
-			});
-		}
-		return Err(rpc::Error::conflict("uploadAlreadyConfirmed"));
-	}
-	if row.expires_at < Utc::now() {
-		return Err(rpc::Error::invalid("uploadExpired"));
-	}
-
-	let inspection = backend
-		.evidence_store
-		.inspect_version(&row.object_key, version_id.trim())
-		.await
-		.map_err(|_| rpc::Error::invalid("uploadNotFound"))?;
-
-	if inspection.sha256_digest.to_ascii_lowercase() != expected_digest {
-		return Err(rpc::Error::invalid("digestMismatch"));
-	}
-	let inspected_len = i64::try_from(inspection.byte_length)
-		.map_err(|_| rpc::Error::invalid("invalidByteLength"))?;
-	if inspected_len <= 0 || inspected_len > MAX_UPLOAD_BYTES {
-		return Err(rpc::Error::invalid("invalidByteLength"));
-	}
-
-	row.confirmed_at = Some(Utc::now());
-	row.version_id = Some(inspection.version_id.clone());
-	row.sha256_digest = Some(expected_digest.clone());
-	row.byte_length = Some(inspected_len);
-	row.save(cx.tx()).await.map_err(db)?;
-
-	Ok(MediaUploadConfirmed {
-		reservation_id: row.id.to_string(),
-		version_id: inspection.version_id,
-		sha256_hex: expected_digest,
-		byte_length: inspection.byte_length,
-	})
 }
 
 /// Issues a short-lived rotating venue QR code for an action's creator.
@@ -551,53 +412,10 @@ pub async fn update_device_check(
 	})
 }
 
-fn is_allowed_media_mime(mime: &str) -> bool {
-	matches!(
-		mime,
-		"image/jpeg"
-			| "image/png"
-			| "image/webp"
-			| "video/mp4"
-			| "video/quicktime"
-			| "video/webm"
-			| "audio/mp4"
-			| "audio/m4a"
-			| "audio/aac"
-			| "audio/wav"
-			| "audio/ogg"
-			| "audio/webm"
-			| "application/json"
-	)
-}
-
-fn mime_extension(mime: &str) -> &'static str {
-	match mime {
-		"image/jpeg" => "jpg",
-		"image/png" => "png",
-		"image/webp" => "webp",
-		"video/mp4" => "mp4",
-		"video/quicktime" => "mov",
-		"video/webm" => "webm",
-		"audio/mp4" | "audio/m4a" => "m4a",
-		"audio/aac" => "aac",
-		"audio/wav" => "wav",
-		"audio/ogg" => "ogg",
-		"audio/webm" => "weba",
-		"application/json" => "json",
-		_ => "bin",
-	}
-}
-
 fn random_token(bytes_len: usize) -> String {
 	let mut buf = vec![0u8; bytes_len];
 	rand::thread_rng().fill_bytes(&mut buf);
 	URL_SAFE_NO_PAD.encode(buf)
-}
-
-fn random_hex(bytes_len: usize) -> String {
-	let mut buf = vec![0u8; bytes_len];
-	rand::thread_rng().fill_bytes(&mut buf);
-	hex_lower(&buf)
 }
 
 #[cfg(test)]

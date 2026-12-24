@@ -188,7 +188,7 @@ impl World {
 		use verily_app::ops::SubmitMediaProof;
 		use verily_verification::storage::EvidenceStore;
 
-		let bytes = b"review fixture";
+		let bytes = &media_fixture(mime);
 		let plan = self
 			.call(
 				&who.identity,
@@ -226,6 +226,18 @@ impl World {
 		.await
 		.unwrap();
 	}
+}
+
+/// The shortest file whose container is `mime`, as storage sniffs it.
+pub fn media_fixture(mime: &str) -> Vec<u8> {
+	let start: &[u8] = match mime {
+		"image/jpeg" => &[0xff, 0xd8, 0xff, 0xe0],
+		"image/png" => b"\x89PNG\r\n\x1a\n",
+		"audio/mp4" => b"\0\0\0\x14ftypM4A \0\0\0\0isom",
+		"video/mp4" => b"\0\0\0\x14ftypmp42\0\0\0\0isom",
+		_ => panic!("no fixture for {mime}"),
+	};
+	[start, b"review fixture"].concat()
 }
 
 /// Waits up to two seconds for `check` to hold: work a mutation runs after
