@@ -16,7 +16,10 @@ use verily_shared::motion;
 use crate::model::{CaptureWindow, MotionRule};
 
 /// Time to put the thumb away and get a grip.
-const COUNTDOWN_SECONDS: u32 = 3;
+pub(crate) const COUNTDOWN_SECONDS: u32 = 3;
+
+/// Time to put the phone down and step back into frame.
+pub(crate) const STEP_BACK_SECONDS: u32 = 5;
 
 /// How often the progress moves on.
 const TICK: Duration = Duration::from_millis(250);
@@ -44,6 +47,24 @@ pub enum Miss {
 	NotMatched(&'static str),
 }
 
+/// Whether the person is still `here` after the last second.
+pub(crate) async fn count_down(
+	seconds: u32,
+	here: &impl Fn() -> bool,
+	show: &impl Fn(Stage),
+) -> bool {
+	for left in (1..=seconds).rev() {
+		if !here() {
+			return false;
+		}
+		show(Stage::Countdown(left));
+		if try_sleep(Duration::from_secs(1)).await.is_err() {
+			break;
+		}
+	}
+	here()
+}
+
 /// Counts down, measures, and checks the movement. `None` when `here` says
 /// that the person left, because then nothing may be measured or sent.
 pub(crate) async fn run<F>(
@@ -55,16 +76,7 @@ pub(crate) async fn run<F>(
 where
 	F: Future<Output = Result<String, Miss>>,
 {
-	for left in (1..=COUNTDOWN_SECONDS).rev() {
-		if !here() {
-			return None;
-		}
-		show(Stage::Countdown(left));
-		if try_sleep(Duration::from_secs(1)).await.is_err() {
-			break;
-		}
-	}
-	if !here() {
+	if !count_down(COUNTDOWN_SECONDS, &here, &show).await {
 		return None;
 	}
 	let duration_ms = window.motion_duration_ms.unwrap_or(USUAL_DURATION_MS);

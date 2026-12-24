@@ -9,6 +9,8 @@
 //! A missing plugin shows the integrity failure. It NEVER opens a gallery or
 //! a file picker.
 
+use std::cell::Cell;
+
 use leptoskit::component;
 use leptoskit::native::Live;
 use leptoskit::prelude::Element;
@@ -39,7 +41,7 @@ use crate::host::PlaceFault;
 use crate::host::SigningFault;
 use crate::host::StopFault;
 use crate::host::coaching::{self, Counter, Target};
-use crate::host::measuring::{self, Miss, Stage};
+use crate::host::measuring::{self, COUNTDOWN_SECONDS, Miss, STEP_BACK_SECONDS, Stage};
 use crate::host::recording::{self, Clock, Length};
 use crate::l10n::use_l10n;
 use crate::location::LocationFault;
@@ -85,6 +87,8 @@ enum Phase {
 	Recording,
 	/// The phone counts down to a movement, or measures it.
 	Moving,
+	/// Time to step back before a counted exercise is filmed.
+	SteppingBack,
 	/// The movement can't count, so the phone didn't send it.
 	Missed(Miss),
 	Review,
@@ -278,9 +282,10 @@ fn CheckAgainNote(retry: PlaceRetry) -> Element {
 		.children(left.map(chrome::Muted))
 }
 
-/// The countdown to a movement, then how much of its time has passed.
+/// The countdown to a movement and what to do until then, and how much of its
+/// time has passed.
 #[component]
-fn MovingPanel(stage: RwSignal<Stage>) -> Element {
+fn MovingPanel(stage: RwSignal<Stage>, prepare: String) -> Element {
 	let l10n = use_l10n();
 	let ink = verily_ink::tone_class("text", verily_ink::CHALK);
 	View()
@@ -302,7 +307,7 @@ fn MovingPanel(stage: RwSignal<Stage>) -> Element {
 				)
 				.child(
 					Element::text_from(move || match stage.get() {
-						Stage::Countdown(_) => l10n.capture_motion_countdown_body().to_owned(),
+						Stage::Countdown(_) => prepare.clone(),
 						Stage::Measuring(percent) => {
 							l10n.capture_motion_progress(i64::from(percent))
 						}
@@ -409,7 +414,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let active_window = remember(&format!("{key}.window"), || None::<CaptureWindow>);
 	let counter = remember(&format!("{key}.counter"), || Counter::Loading);
 	// Changes a few times a second, so only the text that shows it reads it.
-	let stage = remember(&format!("{key}.stage"), || Stage::Countdown(3));
+	let stage = remember(&format!("{key}.stage"), || {
+		Stage::Countdown(COUNTDOWN_SECONDS)
+	});
 	let opened_ms = remember(&format!("{key}.opened"), || 0_u64);
 	let clock = Clock {
 		seconds: remember(&format!("{key}.seconds"), || 0),
@@ -626,7 +633,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 
 	let measure_movement = move |window: CaptureWindow, navigation: Navigation| async move {
 		let expected = capture_route(&window);
-		stage.set(Stage::Countdown(3));
+		stage.set(Stage::Countdown(COUNTDOWN_SECONDS));
 		phase.set(Phase::Moving);
 		let here = || phase.try_get() == Some(Phase::Moving) && navigation.current() == expected;
 		let show = move |next| stage.set(next);
@@ -710,7 +717,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							Err(fault) => phase.set(fault.into()),
 						},
 						ProofKind::Movement => {
-							if let Err(fault) = host::prepare_motion(&window).await {
+							if let Err(fault) = host::prepare_capture(&window).await {
 								phase.set(fault.into());
 								return;
 							}
@@ -732,12 +739,30 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							Err(PlaceFault::Location(fault)) => phase.set(Phase::NoLocation(fault)),
 						},
 						ProofKind::Video | ProofKind::Audio => {
+							if let Err(fault) = host::prepare_capture(&window).await {
+								phase.set(fault.into());
+								return;
+							}
+							let target = Target::from_window(&window);
+							if target.is_some() {
+								stage.set(Stage::Countdown(STEP_BACK_SECONDS));
+								phase.set(Phase::SteppingBack);
+								let here = || {
+									phase.try_get() == Some(Phase::SteppingBack)
+										&& navigation.current() == expected
+								};
+								let show = |next| stage.set(next);
+								if !measuring::count_down(STEP_BACK_SECONDS, &here, &show).await {
+									phase.set(Phase::Ready);
+									return;
+								}
+								phase.set(Phase::Working);
+							}
 							match host::start_recording(&window).await {
 								Ok(()) => {
 									counter.set(Counter::Loading);
 									phase.set(Phase::Recording);
 									let limits = recording::limits(&window);
-									let target = Target::from_window(&window);
 									let recording = move || {
 										phase.try_get() == Some(Phase::Recording)
 											&& active_window
@@ -747,10 +772,17 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									};
 									clock.start(limits, recording.clone(), stop_recording);
 									if let Some(target) = target {
+										let reached = Cell::new(false);
+										let current = recording.clone();
 										coaching::start(
 											target,
-											move || recording() && navigation.current() == expected,
-											move |next| counter.set(next),
+											move || current() && navigation.current() == expected,
+											move |next| {
+												counter.set(next);
+												if next.reached(target) && !reached.replace(true) {
+													clock.finish(recording.clone(), stop_recording);
+												}
+											},
 										);
 									}
 								}
@@ -861,7 +893,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									))
 								})),
 						),
-					Phase::Moving => MovingPanel(stage),
+					Phase::Moving => {
+						MovingPanel(stage, l10n.capture_motion_countdown_body().to_owned())
+					}
+					Phase::SteppingBack => {
+						MovingPanel(stage, l10n.movement_capture_step_back().to_owned())
+					}
 					Phase::Review | Phase::PreviewFailed | Phase::Previewing => {
 						chrome::Heading(l10n.capture_review_title(), None)
 					}
@@ -1286,7 +1323,7 @@ fn coaching_panel(target: Target, counter: Counter) -> Element {
 			if is_ball_skill(target.kind) {
 				best_label = Some(l10n.movement_capture_best(i64::from(best)));
 			}
-			reached = best >= target.repetitions;
+			reached = counter.reached(target);
 			match cue {
 				_ if reached => l10n.movement_capture_target_reached(),
 				MovementCue::StepIntoFrame => l10n.movement_cue_step_into_frame(),
@@ -2177,6 +2214,24 @@ mod tests {
 					.is_empty()
 			);
 		}
+	}
+
+	#[test]
+	fn a_counted_exercise_leaves_time_to_step_back() {
+		let l10n = crate::l10n::L10n::new(&[]);
+		let (tester, _) = screen(Phase::SteppingBack);
+		for text in [
+			l10n.capture_motion_countdown(3).as_str(),
+			l10n.movement_capture_step_back(),
+		] {
+			assert!(tester.find(&Finder::text(text)).is_ok(), "{text}");
+		}
+		// Only a phone movement is measured without the camera.
+		assert!(
+			tester
+				.find_all(&Finder::text(l10n.capture_motion_privacy()))
+				.is_empty()
+		);
 	}
 
 	#[test]
