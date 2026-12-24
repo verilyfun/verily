@@ -63,6 +63,7 @@ fn draft(title: &str) -> DraftInput {
 		motion: None,
 		latitude: None,
 		longitude: None,
+		..DraftInput::blank()
 	}
 }
 

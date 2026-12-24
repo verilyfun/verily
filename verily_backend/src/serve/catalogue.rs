@@ -20,6 +20,7 @@ use verily_api::DraftInput;
 use verily_api::DraftRow;
 use verily_api::DraftSaved;
 use verily_api::DraftSchedule;
+use verily_api::DraftStatus;
 use verily_api::MapCell;
 use verily_api::PhoneMotion;
 use verily_api::ProofKind;
@@ -276,6 +277,12 @@ pub async fn get_draft(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Draf
 		.unwrap_or_default();
 	Ok(DraftInput {
 		id: Some(action.id.to_string()),
+		status: match opportunity.status {
+			ActionDefinitionStatus::Draft => DraftStatus::Draft,
+			ActionDefinitionStatus::Active => DraftStatus::Live,
+			ActionDefinitionStatus::Paused => DraftStatus::Paused,
+			ActionDefinitionStatus::Completed => DraftStatus::Completed,
+		},
 		title: action.title,
 		summary: action.description,
 		place_name: place

@@ -2195,9 +2195,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Draft ready. Check every field before you save.`
 	fn editor_draft_ready(&self) -> &'static str;
-	/// Breadcrumb under the edit-action title. Live actions keep their rules for attempts already started.
+	/// Breadcrumb under the edit-action title while the action is still a draft.
 	///
-	/// `Saving a live action starts its next version`
+	/// `Only you can see this until you publish. After that, its details can't change.`
 	fn editor_edit_subtitle(&self) -> &'static str;
 	/// Editor page title when editing an action.
 	///
@@ -2543,6 +2543,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `New action`
 	fn editor_new_title(&self) -> &'static str;
+	/// Shown when pausing or resuming fails because the action is a draft or has finished.
+	///
+	/// `This action isn't live, so there's nothing to pause or restart.`
+	fn editor_not_published(&self) -> &'static str;
 	/// Recurrence: each person does it once.
 	///
 	/// `Once`
@@ -2639,18 +2643,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Publish now`
 	fn editor_publish_confirm(&self) -> &'static str;
-	/// Body of the publish confirmation dialog.
+	/// Body of the publish confirmation. Says nothing about when it opens, because the action can have a later opening date.
 	///
-	/// `It goes live for everyone right away. You can pause it later.`
+	/// `Everyone will be able to see it, and its details can't change after that. You can pause it at any time.`
 	fn editor_publish_confirm_body(&self) -> &'static str;
 	/// Title of the publish confirmation dialog.
 	///
 	/// `Publish “{title}”?`
 	fn editor_publish_confirm_title(&self, title: &str) -> String;
-	/// Shown after publishing.
-	///
-	/// `It's live.`
-	fn editor_published(&self) -> &'static str;
 	/// Button on a photo, video, or audio proof in the action editor.
 	///
 	/// `Add a quick check`
@@ -2775,6 +2775,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Radius around the place`
 	fn editor_radius_semantic(&self) -> &'static str;
+	/// Shown once above a live, paused, or finished action's read-only form, and when the server refuses to save one.
+	///
+	/// `This action has been published, so its details can't change.`
+	fn editor_read_only(&self) -> &'static str;
 	/// Allowed delay before unused funds can be reclaimed.
 	///
 	/// `Allow 3 to 30 days after payouts end for checks and appeals.`
@@ -2883,6 +2887,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Before you publish`
 	fn editor_safety_heading(&self) -> &'static str;
+	/// Shown when publishing or resuming is refused while a person reviews the action.
+	///
+	/// `We're reviewing this action for safety, so it can't go live right now.`
+	fn editor_safety_hold(&self) -> &'static str;
 	/// Button that saves the action as a private draft.
 	///
 	/// `Save draft`
@@ -2891,6 +2899,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Save your changes before funding the reward.`
 	fn editor_save_before_funding(&self) -> &'static str;
+	/// Shown when someone presses Publish with unsaved edits. Only the saved draft can go live.
+	///
+	/// `Save your changes before you publish.`
+	fn editor_save_before_publishing(&self) -> &'static str;
 	/// Shown after saving a draft.
 	///
 	/// `Draft saved.`
@@ -7105,7 +7117,7 @@ impl Messages for En {
 		"Draft ready. Check every field before you save."
 	}
 	fn editor_edit_subtitle(&self) -> &'static str {
-		"Saving a live action starts its next version"
+		"Only you can see this until you publish. After that, its details can't change."
 	}
 	fn editor_edit_title(&self) -> &'static str {
 		"Edit action"
@@ -7365,6 +7377,9 @@ impl Messages for En {
 	fn editor_new_title(&self) -> &'static str {
 		"New action"
 	}
+	fn editor_not_published(&self) -> &'static str {
+		"This action isn't live, so there's nothing to pause or restart."
+	}
 	fn editor_once(&self) -> &'static str {
 		"Once"
 	}
@@ -7438,13 +7453,10 @@ impl Messages for En {
 		"Publish now"
 	}
 	fn editor_publish_confirm_body(&self) -> &'static str {
-		"It goes live for everyone right away. You can pause it later."
+		"Everyone will be able to see it, and its details can't change after that. You can pause it at any time."
 	}
 	fn editor_publish_confirm_title(&self, title: &str) -> String {
 		format!("Publish “{title}”?")
-	}
-	fn editor_published(&self) -> &'static str {
-		"It's live."
 	}
 	fn editor_quick_check_add(&self) -> &'static str {
 		"Add a quick check"
@@ -7543,6 +7555,9 @@ impl Messages for En {
 	fn editor_radius_semantic(&self) -> &'static str {
 		"Radius around the place"
 	}
+	fn editor_read_only(&self) -> &'static str {
+		"This action has been published, so its details can't change."
+	}
 	fn editor_refund_range(&self) -> &'static str {
 		"Allow 3 to 30 days after payouts end for checks and appeals."
 	}
@@ -7624,11 +7639,17 @@ impl Messages for En {
 	fn editor_safety_heading(&self) -> &'static str {
 		"Before you publish"
 	}
+	fn editor_safety_hold(&self) -> &'static str {
+		"We're reviewing this action for safety, so it can't go live right now."
+	}
 	fn editor_save(&self) -> &'static str {
 		"Save draft"
 	}
 	fn editor_save_before_funding(&self) -> &'static str {
 		"Save your changes before funding the reward."
+	}
+	fn editor_save_before_publishing(&self) -> &'static str {
+		"Save your changes before you publish."
 	}
 	fn editor_saved(&self) -> &'static str {
 		"Draft saved."
