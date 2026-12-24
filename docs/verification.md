@@ -643,6 +643,31 @@ builds of the runtime.
   approximate position was shared, nothing arrived in time, or another app
   supplied it.
 
+### A place check that doesn't count
+
+A phone can be tens of metres out, so one bad position never costs someone
+their attempt. A check from outside the area, too vague for the action's
+accuracy limit, too old, or timed by a wrong clock uses up its capture window
+and leaves the attempt open. The app says why, and the person checks again in a
+new window with a new challenge.
+
+- An attempt may check in from outside the area five times. The fifth is final:
+  it becomes the attempt's proof and the attempt is rejected. Every such answer
+  tells inside from outside, so more of them would help someone find the exact
+  place or try made-up positions. A check that is too vague or badly timed is
+  refused before the distance counts, so it doesn't use one up.
+- The answer never says how far away the place is.
+- `capture_windows` keeps the position of every check and the reason a check
+  was refused, both private. The travel check compares a check inside the area
+  with every other position of that person from the last 19 hours, refused ones
+  included unless their time was wrong. Nobody needs longer to reach any place
+  on Earth. If one is too far away for the time between the two, a person looks
+  at the proof. A made-up position near the place therefore can't hide where the
+  person was before, and neither can opening many attempts. A person also looks
+  when someone took more than 100 checks in that time.
+- A simulated position is still refused outright, and the position that counts
+  is still signed by the phone.
+
 ## Nearby discovery
 
 The Do list and map share the same signed-in catalogue. Both look at 500
