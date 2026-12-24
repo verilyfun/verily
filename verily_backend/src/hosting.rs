@@ -1,4 +1,4 @@
-//! What LeptosKit Cloud tells a process it runs.
+//! What `LeptosKit` Cloud tells a process it runs.
 //!
 //! The cloud sets a few variables of its own on every process, under names an
 //! app can't set itself. This module turns them into the host's settings, so

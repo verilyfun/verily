@@ -62,22 +62,24 @@ standard input. `--environment staging` sets it for staging. A change applies
 at the next deployment. Never reuse a development value, and use different
 values in staging and production.
 
-| Secret                               | Needed      | What it is                                                                   |
-| ------------------------------------ | ----------- | ---------------------------------------------------------------------------- |
-| `AUTH_ENCRYPTION_KEYS`               | Yes         | `<id>:<key>`, where the key is 32 random bytes in unpadded base64url         |
-| `VERILY_ABUSE_RISK_SALT`             | Yes         | 32 random bytes in base64                                                    |
-| `VERILY_WEBHOOK_SIGNING_MASTER_KEY`  | Yes         | 32 random bytes in base64. Replacing it breaks every App's webhook signature |
-| `VERILY_RECEIPT_SIGNING_PRIVATE_KEY` | Yes         | 32 random bytes in unpadded base64url. Without it no receipt is signed       |
-| `VERILY_B2_ENDPOINT`                 | Yes         | See [Backblaze setup](evidence-storage.md)                                   |
-| `VERILY_B2_REGION`                   | Yes         | See [Backblaze setup](evidence-storage.md)                                   |
-| `VERILY_B2_BUCKET`                   | Yes         | One private, versioned bucket for each environment                           |
-| `VERILY_B2_KEY_ID`                   | Yes         | A key for that bucket alone                                                  |
-| `VERILY_B2_APPLICATION_KEY`          | Yes         | A key for that bucket alone                                                  |
-| `VERILY_RESEND_API_KEY`              | One sign-in | Sends the email sign-in codes                                                |
-| `VERILY_GOOGLE_CLIENT_ID`            | One sign-in | Google sign-in, together with the next one                                   |
-| `VERILY_GOOGLE_CLIENT_SECRET`        | One sign-in | Google sign-in, together with the one before                                 |
+| Secret                               | Needed | What it is                                                                   |
+| ------------------------------------ | ------ | ---------------------------------------------------------------------------- |
+| `AUTH_ENCRYPTION_KEYS`               | Yes    | `<id>:<key>`, where the key is 32 random bytes in unpadded base64url         |
+| `VERILY_ABUSE_RISK_SALT`             | Yes    | 32 random bytes in base64                                                    |
+| `VERILY_WEBHOOK_SIGNING_MASTER_KEY`  | Yes    | 32 random bytes in base64. Replacing it breaks every App's webhook signature |
+| `VERILY_RECEIPT_SIGNING_PRIVATE_KEY` | Yes    | 32 random bytes in unpadded base64url. Without it no receipt is signed       |
+| `VERILY_B2_ENDPOINT`                 | Yes    | See [Backblaze setup](evidence-storage.md)                                   |
+| `VERILY_B2_REGION`                   | Yes    | See [Backblaze setup](evidence-storage.md)                                   |
+| `VERILY_B2_BUCKET`                   | Yes    | One private, versioned bucket for each environment                           |
+| `VERILY_B2_KEY_ID`                   | Yes    | A key for that bucket alone                                                  |
+| `VERILY_B2_APPLICATION_KEY`          | Yes    | A key for that bucket alone                                                  |
+| `VERILY_RESEND_API_KEY`              | Yes    | Sends the sign-in codes. The server stops at startup without it              |
+| `VERILY_GOOGLE_CLIENT_ID`            | No     | Adds Google sign-in, together with the next one                              |
+| `VERILY_GOOGLE_CLIENT_SECRET`        | No     | Adds Google sign-in, together with the one before                            |
 
-Set up at least one way to sign in: Resend, Google, or both.
+Sign-in mail comes from `Verily <no-reply@verily.fun>`, so verify that domain
+with Resend, or set another sender:
+`lk cloud var set VERILY_AUTH_EMAIL_FROM "Verily <hello@example.com>"`.
 
 `monosecret.toml` declares the optional ones, for AI verification, device
 attestation and rewards. Rewards stay disabled until they are configured.

@@ -115,9 +115,9 @@ project = "verily"
 [cloud.database]
 size = "shared"
 
-# Replaying a movement check decodes the clip with ffmpeg and runs MediaPipe
-# beside the server, which the smaller sizes have no memory for. Live screens
-# and the job worker need one replica awake.
+# The server idles near 30 MB, but checking a proof holds up to 150 MiB of
+# evidence in memory twice, beside ffmpeg, so it needs more than `m` gives. The
+# job worker runs inside the server, so production keeps one replica awake.
 [cloud.environments.production]
 size = "l"
 min = 1

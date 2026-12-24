@@ -78,7 +78,7 @@ const STANDARD_EVIDENCE_RETENTION_DAYS: i64 = 7;
 /// Open appeals extend raw evidence retention to 30 days so human reviewers can inspect proof.
 const APPEAL_EVIDENCE_RETENTION_DAYS: i64 = 30;
 /// The largest proof copied to `/tmp` for a replay, below the 128 MiB that
-/// LeptosKit Cloud gives it. Filling `/tmp` there restarts the server, so a
+/// `LeptosKit` Cloud gives it. Filling `/tmp` there restarts the server, so a
 /// larger proof is checked without a replay.
 const MAX_REPLAY_BYTES: usize = 112 * 1024 * 1024;
 
