@@ -655,10 +655,20 @@ pub struct CaptureWindow {
 	pub movement_kind: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub target_repetitions: Option<u32>,
+	/// How long a video or sound recording may run.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub recording: Option<RecordingLimits>,
 	/// Set when this window's proof is already stored, such as after the app
 	/// closed before finishing. No sensor opens for it again.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stored: Option<StoredProof>,
+}
+
+/// The shortest and longest recording a requirement takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordingLimits {
+	pub min_seconds: u32,
+	pub max_seconds: u32,
 }
 
 /// Proof the server holds for an attempt that is not finished.
