@@ -1440,7 +1440,7 @@ impl VerifiedCapture {
 
 /// Brings Google's revocation list up to date, because verifying a chain reads
 /// it from memory only.
-async fn refresh_revoked_keys(
+pub(super) async fn refresh_revoked_keys(
 	verifier: &AndroidKeyAttestationVerifier,
 	now: DateTime<Utc>,
 ) -> rpc::Result<()> {
