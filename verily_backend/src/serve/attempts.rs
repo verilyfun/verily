@@ -942,7 +942,7 @@ pub async fn submit_location_proof(
 					captured_at,
 				},
 				max_accuracy_meters,
-				super::catalogue::haversine_meters((latitude, longitude), target),
+				super::catalogue::meters_between((latitude, longitude), target),
 				radius,
 				&others,
 			)
@@ -1081,7 +1081,7 @@ async fn other_positions(
 		})
 		.filter_map(|other| {
 			Some(verily_verification::location::PreviousObservation {
-				distance_meters: super::catalogue::haversine_meters(
+				distance_meters: super::catalogue::meters_between(
 					(other.latitude, other.longitude),
 					current_coords,
 				),
