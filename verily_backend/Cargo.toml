@@ -12,6 +12,8 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 chrono-tz = "0.10"
 ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
+flate2 = "1"
+geo = { version = "0.33", default-features = false }
 hmac = "0.12"
 leptoskit_auth = { workspace = true, features = ["axum", "oauth", "postgres", "rpc", "sqlite"] }
 leptoskit_axum = { workspace = true }
@@ -23,8 +25,9 @@ leptoskit_idp = { workspace = true, default-features = false, features = ["axum"
 leptoskit_mcp = { workspace = true, features = ["postgres", "sqlite"] }
 leptoskit_rpc = { workspace = true, default-features = false, features = ["live", "postgres", "server", "sqlite"] }
 monosecret = { workspace = true }
+mvt-reader = "2.5"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["gzip", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = "0.10"
