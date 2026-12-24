@@ -28,6 +28,7 @@ pub const DISCARD_CAPTURED_FILE: MethodId = MethodId(9);
 pub const PREVIEW_CAPTURED_FILE: MethodId = MethodId(10);
 pub const INSPECT_REVIEW_MEDIA: MethodId = MethodId(11);
 pub const POLL_MOVEMENT: MethodId = MethodId(12);
+pub const SOUND_LEVEL: MethodId = MethodId(13);
 
 pub const METHODS: &[MethodId] = &[
 	CAPTURE_PHOTO,
@@ -43,6 +44,7 @@ pub const METHODS: &[MethodId] = &[
 	PREVIEW_CAPTURED_FILE,
 	INSPECT_REVIEW_MEDIA,
 	POLL_MOVEMENT,
+	SOUND_LEVEL,
 ];
 
 /// Wire tags shared with the mobile players.
@@ -415,6 +417,16 @@ pub mod guest {
 			Decoder::new(&reply).finish()
 		}
 
+		/// How many decibels the sound being recorded is below the loudest
+		/// one that the phone can record, from 0 to 160.
+		pub async fn sound_level(self) -> Result<u32, Error> {
+			let reply = self.0.call(super::SOUND_LEVEL, &[])?.await?;
+			let mut dec = Decoder::new(&reply);
+			let below_loudest = dec.u32()?;
+			dec.finish()?;
+			Ok(below_loudest)
+		}
+
 		pub async fn stop_audio(self) -> Result<CapturedMedia, Error> {
 			let reply = self.0.call(STOP_AUDIO, &[])?.await?;
 			CapturedMedia::decode(&reply)
@@ -497,9 +509,10 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn movement_poll_has_its_own_registered_method() {
-		assert_eq!(POLL_MOVEMENT, MethodId(12));
+	fn what_is_read_during_a_recording_has_its_own_registered_methods() {
+		assert_eq!([POLL_MOVEMENT, SOUND_LEVEL], [MethodId(12), MethodId(13)]);
 		assert!(METHODS.contains(&POLL_MOVEMENT));
+		assert!(METHODS.contains(&SOUND_LEVEL));
 	}
 
 	#[test]

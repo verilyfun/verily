@@ -60,6 +60,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.log10
+import kotlin.math.roundToInt
 
 /**
  * Verily live capture plugin for Android (`"verily-capture"`).
@@ -128,6 +130,7 @@ class VerilyCapturePlugin(
             8 -> handleUploadCapturedFile(bytes)
             9 -> handleDiscardCapturedFile(bytes)
             12 -> pollMovement(bytes, activeVideo?.tracking?.frames)
+            13 -> soundLevel(bytes)
             else -> throw PluginException(PluginException.UNAVAILABLE)
         }
     }
@@ -357,6 +360,20 @@ class VerilyCapturePlugin(
             }
         }
         return ByteArray(0)
+    }
+
+    /** How many decibels the loudest moment since the last call is below the loudest one possible. */
+    private fun soundLevel(payload: ByteArray): ByteArray {
+        val recorder = activeAudioRecorder
+        if (payload.isNotEmpty() || recorder == null) throw PluginException(PluginException.INVALID_ARGUMENT)
+        val loudest =
+            try {
+                recorder.maxAmplitude
+            } catch (error: RuntimeException) {
+                throw PluginException(PluginException.NATIVE, error)
+            }
+        val below = if (loudest > 0) 20 * log10(Short.MAX_VALUE.toDouble() / loudest) else 160.0
+        return WireWriter().apply { writeU32(below.roundToInt().coerceIn(0, 160)) }.toByteArray()
     }
 
     private suspend fun handleStopAudio(payload: ByteArray): ByteArray {
