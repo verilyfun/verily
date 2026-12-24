@@ -230,6 +230,7 @@ async fn closing_needs_the_phrase_then_stops_everything_and_keeps_history() {
 			&ada.identity,
 			PublishAction {
 				action_id: saved.id.clone(),
+				revision: saved.revision,
 			},
 		)
 		.await

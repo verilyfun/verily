@@ -119,6 +119,7 @@ async fn templates_draft_edit_pause_and_spatial_nearby_work() {
 			&ada.identity,
 			PublishAction {
 				action_id: saved.id.clone(),
+				revision: saved.revision,
 			},
 		)
 		.await
@@ -227,6 +228,7 @@ async fn venue_qr_challenge_redeems_once_and_verifies_attempt() {
 			&creator.identity,
 			PublishAction {
 				action_id: saved.id.clone(),
+				revision: saved.revision,
 			},
 		)
 		.await
@@ -386,6 +388,7 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 			&creator.identity,
 			PublishAction {
 				action_id: saved.id.clone(),
+				revision: saved.revision,
 			},
 		)
 		.await
@@ -702,6 +705,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 		None,
 		PublishAction {
 			action_id: saved.id.clone(),
+			revision: saved.revision,
 		},
 	)
 	.await
@@ -1311,6 +1315,7 @@ async fn an_unlinked_app_hears_nothing_and_retention_respects_appeals() {
 		None,
 		PublishAction {
 			action_id: saved.id.clone(),
+			revision: saved.revision,
 		},
 	)
 	.await
@@ -1565,6 +1570,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 		None,
 		PublishAction {
 			action_id: london.id.clone(),
+			revision: london.revision,
 		},
 	)
 	.await
@@ -1601,6 +1607,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 		None,
 		PublishAction {
 			action_id: nyc.id.clone(),
+			revision: nyc.revision,
 		},
 	)
 	.await
@@ -1844,6 +1851,7 @@ async fn venue_code_is_single_use_across_participants_with_fresh_windows() {
 		None,
 		PublishAction {
 			action_id: saved.id.clone(),
+			revision: saved.revision,
 		},
 	)
 	.await

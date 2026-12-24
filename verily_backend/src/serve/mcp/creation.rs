@@ -216,7 +216,7 @@ impl Tools {
 				"propose_draft_edit",
 				"Propose an edit",
 				"Prepare a replacement for one of the person's drafts, for them to confirm on \
-				 their phone. Send the whole draft and the revision you read.",
+				 their phone. Send the whole draft, and beside it the revision you read.",
 				Effect::Propose,
 				Self::propose_draft_edit,
 			),
@@ -599,8 +599,9 @@ impl Tools {
 		let action =
 			catalogue::owned_action(&caller.db, caller.account, parse_id(action_id)?).await?;
 		let mut draft = catalogue::get_draft(&caller.query(), action_id.to_owned()).await?;
-		// Both are reported beside the draft, and an agent sends it back whole.
+		// They are reported beside the draft, and an agent sends it back whole.
 		draft.id = None;
+		draft.revision = None;
 		draft.status = DraftStatus::Draft;
 		Ok((action, draft))
 	}

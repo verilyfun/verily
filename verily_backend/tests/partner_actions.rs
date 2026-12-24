@@ -978,6 +978,7 @@ async fn a_reward_locks_its_draft_and_goes_live_only_once_funded() {
 			PrepareRewardFunding {
 				action_id: id.clone(),
 				creator_wallet: wallet.to_string(),
+				revision: 2,
 			},
 		)
 		.await
@@ -1255,6 +1256,32 @@ async fn an_edit_the_creator_just_made_is_never_overwritten() {
 	// Resuming in the app keeps the revision, so the App may still pause it.
 	world.call(&owner.identity, pause(false)).await.unwrap();
 	action(change(&world, &app, &id, "pause", 2).await, StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn an_open_draft_never_overwrites_what_the_app_changed() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	let load = GetDraft {
+		action_id: id.clone(),
+	};
+	let mut open = world.call(&owner.identity, load).await.unwrap();
+	let mut body = sit_ups();
+	body["title"] = json!("Morning sit-ups");
+	action(post(&world, &app, ACTIONS, &body).await, StatusCode::OK).await;
+
+	"My own title".clone_into(&mut open.title);
+	"The gym".clone_into(&mut open.place_name);
+	support::assert_conflict(
+		world
+			.call(&owner.identity, SaveAction { draft: open })
+			.await,
+		"revisionConflict",
+	);
+	let row = stored(&world, &id).await;
+	assert_eq!((row.revision, row.title.as_str()), (2, "Morning sit-ups"));
 }
 
 /// One key never makes two actions, and neither caller hears about the race.

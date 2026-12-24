@@ -456,18 +456,25 @@ async fn apply(cx: &rpc::MutationCx, change: AgentChange) -> rpc::Result<Applied
 			mut draft, publish, ..
 		} => {
 			draft.id = None;
+			draft.revision = None;
 			save(cx, draft, publish).await
 		}
 		AgentChange::Edit {
 			action_id,
+			revision,
 			mut draft,
 			publish,
 			..
 		} => {
 			draft.id = Some(action_id);
+			draft.revision = Some(revision);
 			save(cx, draft, publish).await
 		}
-		AgentChange::Publish { action_id, .. } => publish_draft(cx, action_id).await,
+		AgentChange::Publish {
+			action_id,
+			revision,
+			..
+		} => publish_draft(cx, action_id, revision).await,
 		AgentChange::Pause { action_id, .. } => {
 			let row = catalogue::pause_action(cx, action_id, true).await?;
 			Ok(Applied {
@@ -492,7 +499,7 @@ async fn save(
 ) -> rpc::Result<Applied> {
 	let saved = catalogue::save_action(cx, draft).await?;
 	if publish {
-		return publish_draft(cx, saved.id).await;
+		return publish_draft(cx, saved.id, saved.revision).await;
 	}
 	Ok(Applied {
 		action_id: saved.id,
@@ -502,8 +509,13 @@ async fn save(
 
 /// A reward the wallet has not funded yet keeps the action a draft. That is
 /// the next step, not a failure.
-async fn publish_draft(cx: &rpc::MutationCx, action_id: String) -> rpc::Result<Applied> {
-	let outcome: PublishOutcome = catalogue::publish_action(cx, action_id.clone()).await?;
+async fn publish_draft(
+	cx: &rpc::MutationCx,
+	action_id: String,
+	revision: i64,
+) -> rpc::Result<Applied> {
+	let outcome: PublishOutcome =
+		catalogue::publish_action(cx, action_id.clone(), revision).await?;
 	Ok(Applied {
 		action_id,
 		outcome: if outcome.is_live() {

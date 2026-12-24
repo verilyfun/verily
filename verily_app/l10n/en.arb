@@ -1045,6 +1045,26 @@
   "@editorSaveBeforePublishing": {
     "description": "Shown when someone presses Publish with unsaved edits. Only the saved draft can go live."
   },
+  "editorChangedTitle": "This draft was changed somewhere else",
+  "@editorChangedTitle": {
+    "description": "Title of the card in place of Save and Publish when the draft was edited, funded or published on another device, by an App, or by an agent, while this form has unsaved edits."
+  },
+  "editorChangedBody": "Your edits are still on this page, but they aren't saved. Loading the newer version replaces them, so copy anything you want to keep first.",
+  "@editorChangedBody": {
+    "description": "Body of the card that says the draft was changed somewhere else."
+  },
+  "editorChangedLoad": "Load the newer version",
+  "@editorChangedLoad": {
+    "description": "Button that replaces this form's unsaved edits with the stored draft."
+  },
+  "editorChangedUnpublished": "This draft was changed somewhere else, so it wasn't published.",
+  "@editorChangedUnpublished": {
+    "description": "Shown when publishing is refused because a newer version of the draft is stored."
+  },
+  "editorNewerShown": "This draft was changed somewhere else. You're looking at the newer version now.",
+  "@editorNewerShown": {
+    "description": "Shown when a form without unsaved edits has just been updated to a newer version of the draft."
+  },
   "editorNotPublished": "This action isn't live, so there's nothing to pause or restart.",
   "@editorNotPublished": {
     "description": "Shown when pausing or resuming fails because the action is a draft or has finished."

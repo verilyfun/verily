@@ -180,6 +180,10 @@ impl Problems {
 			"Leave draft.status out. It changes nothing: `publish` is what puts an action live.",
 		);
 		self.say(
+			draft.revision.is_some(),
+			"Leave draft.revision out. An edit names the revision you read beside the draft.",
+		);
+		self.say(
 			!(1..=128).contains(&length(&draft.title)),
 			"title must have 1 to 128 characters.",
 		);

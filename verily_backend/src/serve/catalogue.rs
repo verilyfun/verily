@@ -33,6 +33,7 @@ use verily_api::PhoneMotion;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
 use verily_api::PublishOutcome;
+use verily_rewards::Rewards;
 use verily_rewards::RewardsError;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
@@ -352,9 +353,17 @@ pub async fn get_draft(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Draf
 	let creator = me(cx.context())?;
 	let backend = backend(cx.context())?;
 	let action = owned_action(cx.db(), creator, parse_id(&action_id)?).await?;
-	let reqs = requirements(&action)?;
-	let place = place_for(cx.db(), action.id).await?;
-	let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, creator.uuid())
+	stored_draft(cx.db(), &backend.rewards, &action).await
+}
+
+async fn stored_draft(
+	connection: &impl Read,
+	rewards: &Rewards,
+	action: &ActionRow,
+) -> rpc::Result<DraftInput> {
+	let reqs = requirements(action)?;
+	let place = place_for(connection, action.id).await?;
+	let opportunity = store::opportunity(connection, rewards, action, action.creator_id)
 		.await
 		.map_err(into_rpc)?;
 	let reward_amount = opportunity
@@ -364,6 +373,7 @@ pub async fn get_draft(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Draf
 		.unwrap_or_default();
 	Ok(DraftInput {
 		id: Some(action.id.to_string()),
+		revision: Some(action.revision),
 		status: match opportunity.status {
 			ActionDefinitionStatus::Draft => DraftStatus::Draft,
 			ActionDefinitionStatus::Active => DraftStatus::Live,
@@ -371,8 +381,8 @@ pub async fn get_draft(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Draf
 			ActionDefinitionStatus::Completed => DraftStatus::Completed,
 			ActionDefinitionStatus::Private => return Err(rpc::Error::not_found("notFound")),
 		},
-		title: action.title,
-		summary: action.description,
+		title: action.title.clone(),
+		summary: action.description.clone(),
 		place_name: place
 			.as_ref()
 			.map(|p| p.place_name.clone())
@@ -469,9 +479,11 @@ pub async fn pause_action(
 	})
 }
 
-/// Saves a new draft, or replaces one of the creator's own. Saving never
-/// funds anything: a reward becomes a draft pool that still has to be
-/// escrowed and read back from chain state.
+/// Saves a new draft, or replaces the version of the creator's own that they
+/// read. Anything newer stays, and the save is refused as `revisionConflict`.
+///
+/// Saving never funds anything: a reward becomes a draft pool that still has to
+/// be escrowed and read back from chain state.
 pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result<DraftSaved> {
 	let creator = me(cx.context())?;
 	let backend = backend(cx.context())?;
@@ -490,7 +502,22 @@ pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result
 		.map(requirements)
 		.transpose()?
 		.unwrap_or_default();
-	let content = DraftContent::parse(&draft, backend.rewards.decimals, &previous)?;
+	let decimals = backend.rewards.decimals;
+	if let Some(action) = existing
+		.as_ref()
+		.filter(|action| draft.revision != Some(action.revision))
+	{
+		let stored = stored_draft(cx.tx(), &backend.rewards, action).await?;
+		// Pressed again after the first answer got lost: it's what is stored.
+		if !stored.status.is_draft() || !same_contents(&draft, &stored, &previous, decimals) {
+			return Err(rpc::Error::conflict("revisionConflict"));
+		}
+		return Ok(DraftSaved {
+			id: action.id.to_string(),
+			revision: action.revision,
+		});
+	}
+	let content = DraftContent::parse(&draft, decimals, &previous)?;
 	if let Some(app) = content
 		.requirements
 		.iter()
@@ -551,7 +578,25 @@ pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result
 	.await?;
 	Ok(DraftSaved {
 		id: saved.id.to_string(),
+		revision: saved.revision,
 	})
+}
+
+/// Whether saving `sent` would store what `stored` already says.
+fn same_contents(
+	sent: &DraftInput,
+	stored: &DraftInput,
+	previous: &[ActionRequirementView],
+	decimals: i64,
+) -> bool {
+	let read = |draft: &DraftInput| {
+		let content = DraftContent::parse(draft, decimals, previous).ok()?;
+		let request = content
+			.request(String::new(), draft.schedule.clone()?)
+			.ok()?;
+		Some((content, request))
+	};
+	read(sent).is_some_and(|sent| read(stored) == Some(sent))
 }
 
 /// Saves where an action happens. The exact pin and the public search point
@@ -592,12 +637,14 @@ async fn save_place(
 	Ok(())
 }
 
-/// Publishes one of the creator's drafts. A rewarded draft publishes only
+/// Publishes one of the creator's drafts, if it's still at the `revision` they
+/// read. A rewarded draft publishes only
 /// once `verily_rewards` has read its escrow from chain state; until then the
 /// answer is "not published, not funded", and nothing changes.
 pub async fn publish_action(
 	cx: &rpc::MutationCx,
 	action_id: String,
+	revision: i64,
 ) -> rpc::Result<PublishOutcome> {
 	let creator = me(cx.context())?;
 	let backend = backend(cx.context())?;
@@ -610,7 +657,7 @@ pub async fn publish_action(
 		&backend.rewards,
 		creator.uuid(),
 		action.id.uuid(),
-		action.revision,
+		revision,
 	)
 	.await
 	{
@@ -634,6 +681,7 @@ pub async fn publish_action(
 }
 
 /// What the editor sent, checked: the text crosses no model unchecked.
+#[derive(PartialEq)]
 struct DraftContent {
 	title: String,
 	summary: String,

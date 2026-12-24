@@ -472,12 +472,16 @@ pub async fn save_action(
 }
 
 /// Publishes only when `verily_backend` has verified the escrow from chain state.
+///
+/// Refused as `revisionConflict` when the draft isn't the `revision` the creator
+/// saw.
 #[leptoskit::rpc::mutation(name = "verily.publish_action", crate = "leptoskit::rpc")]
 pub async fn publish_action(
 	cx: &leptoskit::rpc::MutationCx,
 	action_id: String,
+	revision: i64,
 ) -> leptoskit::rpc::Result<PublishOutcome> {
-	verily_backend::serve::publish_action(cx, action_id).await
+	verily_backend::serve::publish_action(cx, action_id, revision).await
 }
 
 /// Reads the creator's reward pool summary for an action.
@@ -490,13 +494,17 @@ pub async fn get_reward_pool(
 }
 
 /// Prepares the unsigned Solana escrow funding transaction for the creator's wallet.
+///
+/// Refused as `revisionConflict` when the draft isn't the `revision` whose terms
+/// the creator saw.
 #[leptoskit::rpc::mutation(name = "verily.prepare_reward_funding", crate = "leptoskit::rpc")]
 pub async fn prepare_reward_funding(
 	cx: &leptoskit::rpc::MutationCx,
 	action_id: String,
 	creator_wallet: String,
+	revision: i64,
 ) -> leptoskit::rpc::Result<FundingPlanView> {
-	verily_backend::serve::prepare_reward_funding(cx, action_id, creator_wallet).await
+	verily_backend::serve::prepare_reward_funding(cx, action_id, creator_wallet, revision).await
 }
 
 /// Verifies on-chain escrow funding state after wallet submission.

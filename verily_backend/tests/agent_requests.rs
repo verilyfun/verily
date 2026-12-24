@@ -41,6 +41,7 @@ use verily_app::ops::ConfirmAgentRequest;
 use verily_app::ops::CreateApp;
 use verily_app::ops::DeclineAgentRequest;
 use verily_app::ops::GetAgentRequest;
+use verily_app::ops::GetDraft;
 use verily_app::ops::ListAgentRequests;
 use verily_app::ops::ListMyActions;
 use verily_app::ops::PauseAction;
@@ -479,28 +480,111 @@ async fn a_change_that_hides_a_term_reaches_no_phone() {
 	let refusal = world.refusal(&ada, "propose_new_action", live).await;
 	assert!(refusal.contains("Leave draft.status out"), "{refusal}");
 
+	// Nor a revision. An edit's own stands beside the draft.
+	let id = world.propose(&ada, draft("Find the elm"), false).await;
+	let action = world.approve(&ada, &mut iphone, &id).await.action_id;
+	let mut numbered = draft("Find the ash");
+	numbered["revision"] = json!(1);
+	let before = world.stored_requests().await.len();
+	for (tool, arguments) in [
+		("check_action", json!({"draft":numbered, "publish":true})),
+		(
+			"propose_new_action",
+			json!({"draft":numbered, "publish":true}),
+		),
+		(
+			"propose_draft_edit",
+			json!({"action_id":action, "revision":1, "draft":numbered, "publish":true}),
+		),
+	] {
+		let refusal = world.refusal(&ada, tool, arguments).await;
+		assert!(
+			refusal.contains("Leave draft.revision out"),
+			"{tool}: {refusal}"
+		);
+	}
+	assert_eq!(world.stored_requests().await.len(), before);
+
 	// One that got into the database some other way still makes no change.
-	let id = world.propose(&ada, rewarded, true).await;
-	let mut row = world
-		.stored_requests()
+	for spoil in [
+		(|draft| drop(draft.remove("schedule"))) as fn(&mut serde_json::Map<String, Value>),
+		|draft| drop(draft.insert("revision".into(), json!(1))),
+	] {
+		let id = world.propose(&ada, rewarded.clone(), true).await;
+		let mut row = world
+			.stored_requests()
+			.await
+			.into_iter()
+			.find(|row| row.id.to_string() == id)
+			.unwrap();
+		let mut change: Value = serde_json::from_str(&row.change_json).unwrap();
+		spoil(change["draft"].as_object_mut().unwrap());
+		row.change_json = change.to_string();
+		row.save(&world.app.db.system("plant a spoilt change in a test"))
+			.await
+			.unwrap();
+		let actions = world.actions().await.len();
+		let confirmation = world.begin(&ada, &id).await;
+		let approval = iphone.confirm(&confirmation);
+		assert_refused(
+			&world.confirm(&ada, &confirmation, approval).await,
+			"incompleteChange",
+		);
+		assert_eq!(world.actions().await.len(), actions);
+	}
+}
+
+#[tokio::test]
+async fn a_draft_its_creator_changed_is_neither_replaced_nor_published() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let id = world.propose(&ada, draft("First words"), false).await;
+	let action = world.approve(&ada, &mut iphone, &id).await.action_id;
+	let mine = world
+		.tool(&ada, "get_my_action", json!({"action_id":action}))
+		.await;
+	assert_eq!(mine["draft"]["revision"], Value::Null);
+	let mut edited = mine["draft"].clone();
+	edited["title"] = json!("The agent's words");
+	let edit = |publish: bool| {
+		json!({
+			"action_id":action, "revision":mine["revision"], "draft":edited, "publish":publish
+		})
+	};
+	let mut waiting = Vec::new();
+	for (tool, arguments) in [
+		("propose_draft_edit", edit(false)),
+		("propose_draft_edit", edit(true)),
+		("propose_publish", json!({"action_id":action})),
+	] {
+		waiting.push(request_id(&world.tool(&ada, tool, arguments).await));
+	}
+
+	// Meanwhile she edits it herself.
+	let mut open = world
+		.app(
+			&ada,
+			GetDraft {
+				action_id: action.clone().unwrap(),
+			},
+		)
 		.await
-		.into_iter()
-		.find(|row| row.id.to_string() == id)
 		.unwrap();
-	let mut change: Value = serde_json::from_str(&row.change_json).unwrap();
-	change["draft"].as_object_mut().unwrap().remove("schedule");
-	row.change_json = change.to_string();
-	row.save(&world.app.db.system("plant a partial change in a test"))
-		.await
-		.unwrap();
-	let actions = world.actions().await.len();
-	let confirmation = world.begin(&ada, &id).await;
-	let approval = iphone.confirm(&confirmation);
-	assert_refused(
-		&world.confirm(&ada, &confirmation, approval).await,
-		"incompleteChange",
+	"Her own words".clone_into(&mut open.title);
+	world.app(&ada, SaveAction { draft: open }).await.unwrap();
+
+	for id in waiting {
+		let outdated = world.approve(&ada, &mut iphone, &id).await;
+		assert_eq!(outdated.status, AgentRequestStatus::Outdated);
+	}
+	let refusal = world.refusal(&ada, "propose_draft_edit", edit(true)).await;
+	assert!(refusal.contains("Read it again"), "{refusal}");
+	let row = world.actions().await.remove(0);
+	assert_eq!(
+		(row.title.as_str(), row.status.as_str(), row.revision),
+		("Her own words", "draft", 2)
 	);
-	assert_eq!(world.actions().await.len(), actions);
 }
 
 #[tokio::test]

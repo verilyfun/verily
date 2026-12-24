@@ -113,7 +113,7 @@ unspent money doesn't come back by itself: they take it back in Verily once the 
 
 const CHANGES: &str = "\
 - Read a draft with `get_my_action` first, change what they asked for, and send the whole draft \
-back with the `revision` you read to `propose_draft_edit`.
+back to `propose_draft_edit`. The `revision` you read goes beside the draft, not in it.
 - A published action can't be edited. Offer to pause it and make a new one.
 - `propose_publish` puts a saved draft live. `propose_pause` stops new attempts and can resume \
 them.

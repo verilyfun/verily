@@ -598,6 +598,11 @@ impl DraftStatus {
 pub struct DraftInput {
 	/// The draft to replace. Leave it out for a new action.
 	pub id: Option<String>,
+	/// The stored version Verily's own editor read. Leave it out: an agent's
+	/// edit names its revision beside the draft.
+	// The server saves over that version only, so a new draft has none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub revision: Option<i64>,
 	/// Verily reports this for an action that is no draft any more. Leave it
 	/// out: it changes nothing.
 	// Skipped for a draft, so older editors can still open one.
@@ -641,6 +646,7 @@ impl DraftInput {
 	pub fn blank() -> Self {
 		Self {
 			id: None,
+			revision: None,
 			status: DraftStatus::Draft,
 			title: String::new(),
 			summary: String::new(),
@@ -680,8 +686,9 @@ impl DraftInput {
 			_ => true,
 		});
 		let aimed = !self.proofs.contains(&ProofKind::Movement) || self.motion.is_some();
-		// A status would be signed without being shown, and do nothing.
-		self.status.is_draft() && scheduled && proved && judged && aimed
+		// A status or a revision would be signed without being shown. The first
+		// does nothing, and an edit names the second beside its draft.
+		self.status.is_draft() && self.revision.is_none() && scheduled && proved && judged && aimed
 	}
 
 	/// The App that confirms the proof, when one does.
@@ -948,6 +955,8 @@ pub enum PhoneApproval {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DraftSaved {
 	pub id: String,
+	/// The version that is stored now, for the next save, publish or funding.
+	pub revision: i64,
 }
 
 /// Publish is live only when the server says the escrow was funded on chain.

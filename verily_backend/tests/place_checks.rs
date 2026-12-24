@@ -60,6 +60,7 @@ async fn action_with(
 	let action_id = saved.id;
 	let publish = PublishAction {
 		action_id: action_id.clone(),
+		revision: saved.revision,
 	};
 	world.call(&creator.identity, publish).await.unwrap();
 	action_id

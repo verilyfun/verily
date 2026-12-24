@@ -2619,6 +2619,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The action`
 	fn editor_basics_heading(&self) -> &'static str;
+	/// Body of the card that says the draft was changed somewhere else.
+	///
+	/// `Your edits are still on this page, but they aren't saved. Loading the newer version replaces them, so copy anything you want to keep first.`
+	fn editor_changed_body(&self) -> &'static str;
+	/// Button that replaces this form's unsaved edits with the stored draft.
+	///
+	/// `Load the newer version`
+	fn editor_changed_load(&self) -> &'static str;
+	/// Title of the card in place of Save and Publish when the draft was edited, funded or published on another device, by an App, or by an agent, while this form has unsaved edits.
+	///
+	/// `This draft was changed somewhere else`
+	fn editor_changed_title(&self) -> &'static str;
+	/// Shown when publishing is refused because a newer version of the draft is stored.
+	///
+	/// `This draft was changed somewhere else, so it wasn't published.`
+	fn editor_changed_unpublished(&self) -> &'static str;
 	/// Validation for dates.
 	///
 	/// `It has to close after it opens.`
@@ -3043,6 +3059,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `New action`
 	fn editor_new_title(&self) -> &'static str;
+	/// Shown when a form without unsaved edits has just been updated to a newer version of the draft.
+	///
+	/// `This draft was changed somewhere else. You're looking at the newer version now.`
+	fn editor_newer_shown(&self) -> &'static str;
 	/// Shown when pausing or resuming fails because the action is a draft or has finished.
 	///
 	/// `This action isn't live, so there's nothing to pause or restart.`
@@ -8176,6 +8196,18 @@ impl Messages for En {
 	fn editor_basics_heading(&self) -> &'static str {
 		"The action"
 	}
+	fn editor_changed_body(&self) -> &'static str {
+		"Your edits are still on this page, but they aren't saved. Loading the newer version replaces them, so copy anything you want to keep first."
+	}
+	fn editor_changed_load(&self) -> &'static str {
+		"Load the newer version"
+	}
+	fn editor_changed_title(&self) -> &'static str {
+		"This draft was changed somewhere else"
+	}
+	fn editor_changed_unpublished(&self) -> &'static str {
+		"This draft was changed somewhere else, so it wasn't published."
+	}
 	fn editor_closes_before_opens(&self) -> &'static str {
 		"It has to close after it opens."
 	}
@@ -8505,6 +8537,9 @@ impl Messages for En {
 	}
 	fn editor_new_title(&self) -> &'static str {
 		"New action"
+	}
+	fn editor_newer_shown(&self) -> &'static str {
+		"This draft was changed somewhere else. You're looking at the newer version now."
 	}
 	fn editor_not_published(&self) -> &'static str {
 		"This action isn't live, so there's nothing to pause or restart."

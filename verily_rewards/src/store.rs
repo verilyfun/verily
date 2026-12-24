@@ -329,10 +329,15 @@ pub async fn publish_action(
 	let mut action = owned_action(connection, creator_id, action_id).await?;
 	match parse_action(&action.status) {
 		Some(ActionDefinitionStatus::Draft | ActionDefinitionStatus::Paused) => {}
-		// Before the revision check: a retried request still carries the
-		// revision it read before the publish that succeeded.
-		Some(ActionDefinitionStatus::Active) => {
+		// A retried request still carries the revision it read before the
+		// publish that succeeded. An older one saw other contents.
+		Some(ActionDefinitionStatus::Active)
+			if [expected_revision, expected_revision + 1].contains(&action.revision) =>
+		{
 			return opportunity(connection, rewards, &action, creator_id).await;
+		}
+		Some(ActionDefinitionStatus::Active) => {
+			return Err(RewardsError::Conflict("revisionConflict"));
 		}
 		Some(ActionDefinitionStatus::Completed) => {
 			return Err(RewardsError::Conflict("revisionCompleted"));
