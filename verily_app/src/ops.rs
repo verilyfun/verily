@@ -36,6 +36,7 @@ use crate::model::MediaUploadPlan;
 use crate::model::ModerationCaseDetail;
 use crate::model::ModerationCaseRow;
 use crate::model::PayoutRow;
+use crate::model::PlaceCheck;
 use crate::model::ProofReceipt;
 use crate::model::PublishOutcome;
 use crate::model::QrChallengeView;
@@ -311,7 +312,7 @@ pub async fn submit_location_proof(
 	accuracy_meters: f64,
 	captured_at_ms: i64,
 	is_mock: bool,
-) -> leptoskit::rpc::Result<ProofReceipt> {
+) -> leptoskit::rpc::Result<PlaceCheck> {
 	verily_backend::serve::submit_location_proof(
 		cx,
 		attempt_id,
@@ -363,7 +364,8 @@ pub async fn submit_attestation(
 ///
 /// On Android `manifest_b64` and `signature_b64` carry the canonical capture
 /// manifest and the window key's IEEE P1363 signature over it. iOS sends its
-/// assertion in `payload_b64` and leaves both unset.
+/// assertion in `payload_b64` and leaves both unset; `device_check_token` is
+/// the fresh DeviceCheck token (base64) that assertion also signed.
 #[allow(clippy::too_many_arguments)]
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_device_attestation(
@@ -378,6 +380,7 @@ pub async fn submit_device_attestation(
 	signature_b64: Option<String>,
 	key_id_b64: Option<String>,
 	integrity_token: Option<String>,
+	device_check_token: Option<String>,
 ) -> leptoskit::rpc::Result<AttestationReceipt> {
 	verily_backend::serve::submit_device_attestation(
 		cx,
@@ -391,6 +394,7 @@ pub async fn submit_device_attestation(
 		signature_b64,
 		key_id_b64,
 		integrity_token,
+		device_check_token,
 	)
 	.await
 }

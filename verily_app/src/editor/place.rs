@@ -14,7 +14,7 @@ use leptoskit_skribble::WiredRadio;
 
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
-use crate::location::{Fix, LocationFault};
+use crate::location::{Fix, LocationFault, PLACE_LIMIT_MS};
 use crate::state::remember;
 use crate::theme;
 
@@ -22,8 +22,6 @@ use crate::theme;
 const RADII: [i64; 16] = [
 	10, 25, 50, 75, 100, 150, 200, 250, 300, 500, 750, 1000, 1500, 2000, 3000, 5000,
 ];
-// Long enough to answer the permission question and then find the place.
-const TIMEOUT_MS: u64 = 90_000;
 
 /// Keep the saved distance available even after trying a different preset.
 fn radius_options(saved: Option<i64>, selected: i64) -> Vec<i64> {
@@ -129,7 +127,7 @@ impl Pin {
 		}
 		let id = last + 1;
 		self.request.set((id, Status::Locating));
-		let deadline = now_ms().saturating_add(TIMEOUT_MS);
+		let deadline = now_ms().saturating_add(PLACE_LIMIT_MS);
 		Executor::spawn_local(async move {
 			let mut fix = pin!(fix);
 			let mut timeout = pin!(timeout);
@@ -183,7 +181,7 @@ impl Pin {
 					.on_press(move || {
 						self.locate(
 							crate::location::place(),
-							try_sleep(Duration::from_millis(TIMEOUT_MS)),
+							try_sleep(Duration::from_millis(PLACE_LIMIT_MS)),
 						);
 					})
 					.build()
