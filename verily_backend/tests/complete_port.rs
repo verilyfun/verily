@@ -31,6 +31,7 @@ use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
 use verily_api::DraftInput;
 use verily_api::ProofKind;
+use verily_api::ReportCategory;
 use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
@@ -487,8 +488,8 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 			ReportContent {
 				target_kind: "action".into(),
 				target_id: saved.id.clone(),
-				reason: "unsafe_location".into(),
-				notes: Some("Construction zone".into()),
+				category: ReportCategory::Other,
+				details: "The bench is inside a construction zone.".into(),
 			},
 		)
 		.await
