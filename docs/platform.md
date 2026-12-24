@@ -79,7 +79,7 @@ action's requirements are `external` requirements bound to the App.
 
 ```http
 POST /api/v1/actions
-Authorization: Bearer vly_0123456789abcdef.<secret>
+Authorization: Bearer vk_<secret>
 Verily-Timestamp: 1791820800
 Content-Type: application/json
 
@@ -90,23 +90,29 @@ Content-Type: application/json
   `recurrence` (`once` or `daily`), `timeZone`, optional
   `maxVerifiedCompletions` (1 to 1,000,000), `opensAt`, and `closesAt`, and
   exactly one requirement with `requirementKey`, `title`, `instructions`,
-  optional `isRequired` (default true), and `verification` (`push`, the
+  optional `isRequired` (only `true`, the default), and `verification` (`push`, the
   default, or `pull`). The App never names an app id; the requirement is bound
   to the calling App.
-- 201 creates a new revision; 200 updates the current draft. Posting the key of
-  a published action drafts its next revision. The response is
+- 201 creates a draft; posting its key again is a 200 that updates that draft
+  and raises its revision, keeping a reward the creator added in the app. A
+  published action's terms are fixed: posting its key is a 409 `invalid_state`,
+  so use a new `actionKey`. The response is
   `{"action":{"id","actionKey","revision","status","title","recurrence","timeZone","maxVerifiedCompletions","opensAt","closesAt","publishedAt","requirements":[{"id","requirementKey","verification"}]}}`.
 - `POST /api/v1/actions/<id>/publish` and `/pause` take
-  `{"expectedRevision": n}` and return the same shape.
+  `{"expectedRevision": n}` and return the same shape. Publishing raises the
+  revision. Repeating a publish whose answer was lost, with the same
+  `expectedRevision`, returns the live action.
 - Rewards are not attached through the API in v1: the creator adds and funds
   them in the Verily app, then publishes with `expectedRevision`.
 - Codes: 403 `creator_inactive`; 404 for an action that is not this App's;
   409 `action_key_taken`, `revision_conflict`, `not_live`,
   `revision_completed`, or `invalid_state` (publishing an action held for
-  safety review); 422 authoring refusals in snake_case (`app_unavailable`,
-  `external_proof_mixed`, `reward_not_funded`, `unsafe_text`,
-  `invalid_request`, …). Any other failure is a 500 and is logged as an
-  error. At most 60 writes per minute per App.
+  safety review, or posting the key of a published action); 422
+  `invalid_request`, `unsafe_text`, `app_unavailable`, `reward_not_funded`, or
+  `reward_terms_locked` (updating a draft whose reward funding has started);
+  503 `unavailable` when Verily is too busy, which is safe to retry. Any other
+  failure is a 500 `internal_error` and is logged as an error. Action writes
+  and confirmations share one limit of 120 requests per minute per App.
 
 ### Linking participants
 

@@ -73,6 +73,7 @@ pub use account::link_payout_wallet;
 pub use account::list_my_payouts;
 pub use account::sign_out;
 pub use account::wallet_status;
+pub(crate) use apps::active_owner;
 pub use apps::add_app_redirect_uri;
 pub use apps::cancel_verification_request;
 pub use apps::create_app;
