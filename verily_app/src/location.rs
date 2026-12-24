@@ -140,10 +140,12 @@ where
 const ANSWER_MS: u32 = 60_000;
 
 /// As [`best`], from a source that asks for permission before its first
-/// position. The clock starts once that has arrived.
+/// position, which may take `answer_ms`. The clock starts once that has
+/// arrived.
 #[cfg(any(test, not(feature = "native")))]
 async fn best_once_asked<N, F>(
 	goal: Goal,
+	answer_ms: u32,
 	now: impl Fn() -> u64,
 	mut next: N,
 ) -> Result<Fix, LocationFault>
@@ -151,7 +153,7 @@ where
 	N: FnMut(u32) -> F,
 	F: Future<Output = Result<Fix, LocationFault>>,
 {
-	let mut first = Some(next(ANSWER_MS).await?);
+	let mut first = Some(next(answer_ms).await?);
 	best(goal, now, |wait, _| {
 		let heard = first.take().ok_or_else(|| next(wait));
 		async {
@@ -286,7 +288,9 @@ mod browser {
 	use leptoskit::query::{now_ms, try_sleep};
 	use wasm_bindgen::JsCast as _;
 	use wasm_bindgen::closure::Closure;
-	use web_sys::{Geolocation, Position, PositionError, PositionOptions};
+	use wasm_bindgen_futures::JsFuture;
+	use web_sys::{Geolocation, PermissionDescriptor, PermissionName, PermissionState};
+	use web_sys::{PermissionStatus, Position, PositionError, PositionOptions};
 
 	use super::{Fix, Goal, LocationFault};
 
@@ -331,7 +335,8 @@ mod browser {
 			let options = PositionOptions::new();
 			options.set_enable_high_accuracy(goal.precise);
 			options.set_maximum_age(goal.maximum_age_ms);
-			options.set_timeout(goal.timeout_ms);
+			// Without a timeout: Chromium counts the time that someone takes to
+			// answer its question.
 
 			let ear = Ear::default();
 			let found = Closure::<dyn FnMut(Position)>::new({
@@ -397,9 +402,22 @@ mod browser {
 		}
 	}
 
+	/// Whether the browser says it won't ask. Only a yes is worth anything.
+	async fn allowed() -> Option<bool> {
+		let permissions = web_sys::window()?.navigator().permissions().ok()?;
+		let location = PermissionDescriptor::new(PermissionName::Geolocation);
+		let status = JsFuture::from(permissions.query(&location).ok()?).await;
+		let status: PermissionStatus = status.ok()?.dyn_into().ok()?;
+		Some(status.state() == PermissionState::Granted)
+	}
+
 	pub(super) async fn read(goal: Goal) -> Result<Fix, LocationFault> {
+		let answer_ms = match allowed().await {
+			Some(true) => goal.timeout_ms,
+			_ => super::ANSWER_MS,
+		};
 		let watch = Watch::start(goal)?;
-		super::best_once_asked(goal, now_ms, |wait| watch.next(wait)).await
+		super::best_once_asked(goal, answer_ms, now_ms, |wait| watch.next(wait)).await
 	}
 }
 
@@ -559,6 +577,7 @@ mod tests {
 		let mut heard = VecDeque::from([(40_000, 30.0)]);
 		let result = run(best_once_asked(
 			Goal::PLACE,
+			ANSWER_MS,
 			|| clock.get(),
 			|wait| {
 				let (delay, answer) = match heard.pop_front() {
@@ -586,6 +605,7 @@ mod tests {
 
 		let refused = run(best_once_asked(
 			Goal::PLACE,
+			ANSWER_MS,
 			|| 0,
 			|_| ready(Err(LocationFault::Denied)),
 		));
