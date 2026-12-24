@@ -277,6 +277,33 @@ impl UploadCapturedFileRequest {
 	}
 }
 
+/// How accurate a live position has to be, and how long to listen for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocationGoal {
+	/// Take a position this accurate at once.
+	pub good_meters: u32,
+	/// Settle for a position this accurate once `settle_ms` has passed.
+	pub usable_meters: u32,
+	pub settle_ms: u32,
+	pub timeout_ms: u32,
+}
+
+impl LocationGoal {
+	#[must_use]
+	pub fn encode(&self) -> Bytes {
+		let mut enc = Encoder::with_capacity(16);
+		for value in [
+			self.good_meters,
+			self.usable_meters,
+			self.settle_ms,
+			self.timeout_ms,
+		] {
+			enc.u32(value);
+		}
+		enc.finish()
+	}
+}
+
 /// Captured live location fix with OS-reported mock/simulation flag.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapturedLocation {
@@ -346,8 +373,8 @@ pub mod guest {
 
 	use super::{
 		CAPTURE_LOCATION, CAPTURE_MOTION, CAPTURE_PHOTO, CameraFacing, CapturedLocation,
-		CapturedMedia, DISCARD_CAPTURED_FILE, SCAN_QR, START_AUDIO, START_VIDEO, STOP_AUDIO,
-		STOP_VIDEO, StartVideoRequest, UPLOAD_CAPTURED_FILE, UploadCapturedFileRequest,
+		CapturedMedia, DISCARD_CAPTURED_FILE, LocationGoal, SCAN_QR, START_AUDIO, START_VIDEO,
+		STOP_AUDIO, STOP_VIDEO, StartVideoRequest, UPLOAD_CAPTURED_FILE, UploadCapturedFileRequest,
 	};
 
 	#[derive(Clone, Copy)]
@@ -411,9 +438,18 @@ pub mod guest {
 			Ok(canonical_json)
 		}
 
-		pub async fn capture_location(self) -> Result<CapturedLocation, Error> {
-			let reply = self.0.call(CAPTURE_LOCATION, &[])?.await?;
-			CapturedLocation::decode(&reply)
+		/// The most accurate position the phone finds, or `None` when it finds
+		/// none in time. Android only: Apple devices answer through
+		/// `leptoskit_plugin_location`.
+		pub async fn capture_location(
+			self,
+			goal: &LocationGoal,
+		) -> Result<Option<CapturedLocation>, Error> {
+			let reply = self.0.call(CAPTURE_LOCATION, &goal.encode())?.await?;
+			if reply.is_empty() {
+				return Ok(None);
+			}
+			CapturedLocation::decode(&reply).map(Some)
 		}
 
 		pub async fn upload_captured_file(
@@ -556,5 +592,16 @@ mod tests {
 			is_mock: false,
 		};
 		assert_eq!(CapturedLocation::decode(&loc.encode()).unwrap(), loc);
+		// The four little-endian words `LiveLocation.kt` reads, in its order.
+		let goal = super::LocationGoal {
+			good_meters: 10,
+			usable_meters: 65,
+			settle_ms: 8_000,
+			timeout_ms: 30_000,
+		};
+		assert_eq!(
+			goal.encode().as_ref(),
+			[10u32, 65, 8_000, 30_000].map(u32::to_le_bytes).concat()
+		);
 	}
 }
