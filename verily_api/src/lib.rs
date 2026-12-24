@@ -205,7 +205,7 @@ pub struct ProofNeed {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub instructions: Option<String>,
 	/// The server has this proof for the person's current attempt.
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub sent: bool,
 }
 

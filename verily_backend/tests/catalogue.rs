@@ -469,9 +469,10 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 	);
 	assert!(!mine.to_string().contains(&bea.account().to_string()));
 	for proof in json["proofs"].as_array().unwrap() {
+		// Nobody sent this viewer's proof, so nothing says that it was sent.
 		assert_eq!(
 			fields(proof),
-			["id", "instructions", "kind", "live", "sent", "title"]
+			["id", "instructions", "kind", "live", "title"]
 		);
 	}
 	assert_no_point(&detail);
