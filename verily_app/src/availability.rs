@@ -182,6 +182,7 @@ mod tests {
 			opens_at: None,
 			closes_at: None,
 			recurrence: Some(DraftRecurrence::Once),
+			uptake: None,
 		}
 	}
 
