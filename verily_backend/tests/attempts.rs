@@ -13,7 +13,10 @@ mod support;
 use support::*;
 use verily_api::ActionFilter;
 use verily_api::AttemptStatus;
+use verily_api::DraftInput;
+use verily_api::PhoneMotion;
 use verily_api::ProofKind;
+use verily_api::ProofRule;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CompleteAttempt;
@@ -21,8 +24,12 @@ use verily_app::ops::GetAction;
 use verily_app::ops::IssueSpokenChallenge;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyAttempts;
+use verily_app::ops::PublishAction;
+use verily_app::ops::SaveAction;
 use verily_app::ops::SubmitAttestation;
 use verily_app::ops::SubmitLiveProof;
+use verily_app::ops::SubmitMotionProof;
+use verily_verification::motion;
 use verily_verification::spoken::SPOKEN_CHALLENGE_WORDS;
 
 /// The seeded action whose title contains `needle`, and its proofs.
@@ -495,7 +502,91 @@ async fn video_coaching_uses_the_stored_rule_even_when_the_title_says_squats() {
 	assert_eq!(window.kind, ProofKind::Video);
 	assert_eq!(window.movement_kind.as_deref(), Some("footballKickUps"));
 	assert_eq!(window.target_repetitions, Some(7));
-	assert_eq!(window.motion, None);
+	assert_eq!((window.motion, window.motion_rule), (None, None));
+}
+
+/// A phone that turns `speed` radians per second for three seconds.
+fn turning(speed: f64) -> Vec<motion::MotionSample> {
+	(0..=60)
+		.map(|step| motion::MotionSample {
+			elapsed_microseconds: step * 50_000,
+			gyroscope_x: 0.0,
+			gyroscope_y: 0.0,
+			gyroscope_z: speed,
+			acceleration_x: 0.0,
+			acceleration_y: 0.0,
+			acceleration_z: 9.81,
+		})
+		.collect()
+}
+
+#[tokio::test]
+async fn the_phone_can_check_a_movement_and_the_server_still_decides() {
+	let world = world().await;
+	let owner = world.person("owner@example.com").await;
+	let draft = DraftInput {
+		title: "Spin your phone".into(),
+		summary: "Turn your phone around twice.".into(),
+		place_name: "Anywhere".into(),
+		proofs: vec![ProofKind::Movement],
+		proof_rules: vec![ProofRule::new(
+			ProofKind::Movement,
+			"Spin",
+			"Turn your phone around twice.",
+		)],
+		motion: Some(PhoneMotion::Rotation { repetitions: 2 }),
+		..DraftInput::blank()
+	};
+	let action_id = world
+		.call(&owner.identity, SaveAction { draft })
+		.await
+		.unwrap()
+		.id;
+	world
+		.call(
+			&owner.identity,
+			PublishAction {
+				action_id: action_id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	for (email, speed, counts) in [
+		("ada@example.com", std::f64::consts::TAU, true),
+		("bea@example.com", std::f64::consts::FRAC_PI_2, false),
+	] {
+		let person = world.person(email).await;
+		let begin = BeginAttempt {
+			action_id: action_id.clone(),
+		};
+		let opened = world.call(&person.identity, begin).await.unwrap();
+		let capture = BeginCapture {
+			attempt_id: opened.attempt_id.clone(),
+			requirement_id: opened.requirement_id.clone(),
+		};
+		let window = world.call(&person.identity, capture).await.unwrap();
+		let trace = turning(speed);
+		let checked = motion::analyze(&trace, &window.motion_rule.unwrap()).unwrap();
+		assert_eq!(checked.accepted, counts, "{}", checked.reason_code);
+
+		// An app that sends a wrong movement anyway gets the same answer.
+		let proof = SubmitMotionProof {
+			attempt_id: opened.attempt_id.clone(),
+			requirement_id: opened.requirement_id,
+			trace_json: motion::canonical_motion_trace_json(&trace).unwrap(),
+		};
+		world.call(&person.identity, proof).await.unwrap();
+		let complete = CompleteAttempt {
+			attempt_id: opened.attempt_id,
+		};
+		let outcome = world.call(&person.identity, complete).await.unwrap();
+		let expected = if counts {
+			AttemptStatus::Verified
+		} else {
+			AttemptStatus::Rejected
+		};
+		assert_eq!(outcome.status, expected);
+	}
 }
 
 #[tokio::test]

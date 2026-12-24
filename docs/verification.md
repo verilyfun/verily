@@ -122,6 +122,12 @@ stateDiagram-v2
 
 - **Deterministic proof** (location, QR, motion) goes through `submitEvidence`
   and is decided in the request.
+  The phone measures a movement with the same rules first
+  (`verily_shared::motion`), after a countdown. It never sends one that can't
+  count, so a wrong movement costs a try and not the attempt. The server
+  recomputes the trace it gets and decides by itself, because an app can send
+  anything. Each try stays in the capture window it began in while that is
+  open.
 - **Media proof** goes through `requestMediaUpload` → upload →
   `confirmMediaUpload`. Confirmation queues a durable verification job in the
   same transaction as the evidence and returns `status: null` while the attempt

@@ -21,7 +21,6 @@ pub mod key_attestation;
 pub mod local_check;
 pub mod location;
 pub mod model_input;
-pub mod motion;
 pub mod movement;
 pub mod openrouter;
 pub mod openrouter_http;
@@ -35,6 +34,9 @@ pub mod spoken;
 pub mod storage;
 
 pub use ops::Verification;
+/// The rules for phone movements. The app checks a movement with them before
+/// it sends one, and the server decides with them again.
+pub use verily_shared::motion;
 
 /// What a provider boundary answers with: Apple's and Google's services sit
 /// behind small traits, so a test can stand in for the phone's platform.

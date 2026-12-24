@@ -306,6 +306,7 @@ fn window_view(
 			.then(|| recording_limits(requirement)),
 		motion: rule.and_then(phone_motion),
 		motion_duration_ms: rule.map(motion_duration_ms),
+		motion_rule: rule,
 		attempt_id: attempt.to_string(),
 		requirement_id: requirement.id.to_string(),
 		challenge,
