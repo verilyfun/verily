@@ -462,11 +462,34 @@ impl Default for DraftSchedule {
 	}
 }
 
+/// Where the creator's action stands. The server reports it and ignores
+/// whatever a client sends back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftStatus {
+	#[default]
+	Draft,
+	Live,
+	Paused,
+	Completed,
+}
+
+impl DraftStatus {
+	/// Only a draft can still be saved.
+	#[must_use]
+	pub const fn is_draft(&self) -> bool {
+		matches!(self, Self::Draft)
+	}
+}
+
 /// What the editor saves. Public views never expose exact coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DraftInput {
 	pub id: Option<String>,
+	/// Left out for a draft, so older editors can still open one.
+	#[serde(default, skip_serializing_if = "DraftStatus::is_draft")]
+	pub status: DraftStatus,
 	pub title: String,
 	pub summary: String,
 	pub place_name: String,
@@ -493,6 +516,7 @@ impl DraftInput {
 	pub fn blank() -> Self {
 		Self {
 			id: None,
+			status: DraftStatus::Draft,
 			title: String::new(),
 			summary: String::new(),
 			place_name: String::new(),
@@ -1048,6 +1072,29 @@ mod tests {
 			serde_json::json!({"kind":"phone_toss","repetitions":1}),
 		] {
 			assert!(serde_json::from_value::<PhoneMotion>(invalid).is_err());
+		}
+	}
+
+	#[test]
+	fn a_draft_keeps_its_older_shape_and_a_published_action_says_where_it_stands() {
+		let json = serde_json::to_value(DraftInput::blank()).unwrap();
+		assert!(json.get("status").is_none());
+		assert_eq!(
+			serde_json::from_value::<DraftInput>(json).unwrap().status,
+			DraftStatus::Draft
+		);
+		for (status, name) in [
+			(DraftStatus::Live, "live"),
+			(DraftStatus::Paused, "paused"),
+			(DraftStatus::Completed, "completed"),
+		] {
+			let draft = DraftInput {
+				status,
+				..DraftInput::blank()
+			};
+			let json = serde_json::to_value(&draft).unwrap();
+			assert_eq!(json["status"], name);
+			assert_eq!(serde_json::from_value::<DraftInput>(json).unwrap(), draft);
 		}
 	}
 

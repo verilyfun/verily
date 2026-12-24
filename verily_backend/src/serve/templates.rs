@@ -357,6 +357,7 @@ fn suggestion(
 	Ok(ActionDraftSuggestion {
 		draft: DraftInput {
 			id: None,
+			status: verily_api::DraftStatus::Draft,
 			title: generated.title,
 			summary: generated.description,
 			place_name: if radius_meters > 0 {
