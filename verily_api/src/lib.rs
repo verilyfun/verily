@@ -613,6 +613,29 @@ pub struct ProofReceipt {
 	pub stored: bool,
 }
 
+/// What the server made of a place check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceCheck {
+	/// It is this attempt's proof now, and nothing replaces it.
+	Stored(ProofReceipt),
+	/// It didn't count, and the person may check again.
+	Again(PlaceRetry),
+}
+
+/// Why a place check didn't count. It never says how far away the place is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceRetry {
+	OutsideArea {
+		/// Checks outside the area this attempt can still take.
+		checks_left: u32,
+	},
+	NotPrecise,
+	TooOld,
+	PhoneClock,
+}
+
 /// Attestation the shell produced for the digest the server stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AttestationReceipt {

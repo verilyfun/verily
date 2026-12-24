@@ -3369,6 +3369,15 @@
   "@captureTooLargeBody": {
     "description": "Explains the size problem."
   },
+  "captureChecksLeft": "{count, plural, =1{You can check in 1 more time.} other{You can check in {count} more times.}}",
+  "@captureChecksLeft": {
+    "description": "How many more times someone outside the action's area can check in.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "captureProblemTitle": "That didn't work",
   "@captureProblemTitle": {
     "description": "Title for an unexpected capture problem."
@@ -6397,7 +6406,7 @@
   "@proofReasonActionFull": {
     "description": "Public reason action_full."
   },
-  "proofReasonOutsideArea": "You weren't inside the area for this action. Go to the pin and try again.",
+  "proofReasonOutsideArea": "Your phone puts you outside this action's area. Move closer to the pin, into the open if you can, then try again.",
   "@proofReasonOutsideArea": {
     "description": "Public reason outside_area."
   },

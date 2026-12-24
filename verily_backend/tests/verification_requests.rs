@@ -24,6 +24,7 @@ use support::*;
 use tower::ServiceExt as _;
 use verily_api::ActionFilter;
 use verily_api::AttemptStatus;
+use verily_api::PlaceCheck;
 use verily_api::ReportCategory;
 use verily_api::VerificationRequestAnswer;
 use verily_api::VerificationRequestCapture;
@@ -193,23 +194,31 @@ impl Scene {
 			.await;
 	}
 
+	/// Checks in until the server keeps the answer. From outside the place that
+	/// takes every check the attempt may have.
 	async fn check_in(&self, who: &Person, attempt: &str, requirement: &str, latitude: f64) {
-		self.open_capture(who, attempt, requirement).await;
-		self.world
-			.call(
-				&who.identity,
-				SubmitLocationProof {
-					attempt_id: attempt.to_owned(),
-					requirement_id: requirement.to_owned(),
-					latitude,
-					longitude: -0.1246,
-					accuracy_meters: 8.0,
-					captured_at_ms: Utc::now().timestamp_millis(),
-					is_mock: false,
-				},
-			)
-			.await
-			.unwrap();
+		loop {
+			self.open_capture(who, attempt, requirement).await;
+			let check = self
+				.world
+				.call(
+					&who.identity,
+					SubmitLocationProof {
+						attempt_id: attempt.to_owned(),
+						requirement_id: requirement.to_owned(),
+						latitude,
+						longitude: -0.1246,
+						accuracy_meters: 8.0,
+						captured_at_ms: Utc::now().timestamp_millis(),
+						is_mock: false,
+					},
+				)
+				.await
+				.unwrap();
+			if matches!(check, PlaceCheck::Stored(_)) {
+				break;
+			}
+		}
 	}
 
 	async fn complete(&self, who: &Person, attempt: &str) -> AttemptStatus {

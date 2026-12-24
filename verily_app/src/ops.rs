@@ -36,6 +36,7 @@ use crate::model::MediaUploadPlan;
 use crate::model::ModerationCaseDetail;
 use crate::model::ModerationCaseRow;
 use crate::model::PayoutRow;
+use crate::model::PlaceCheck;
 use crate::model::ProofReceipt;
 use crate::model::PublishOutcome;
 use crate::model::QrChallengeView;
@@ -312,7 +313,7 @@ pub async fn submit_location_proof(
 	accuracy_meters: f64,
 	captured_at_ms: i64,
 	is_mock: bool,
-) -> leptoskit::rpc::Result<ProofReceipt> {
+) -> leptoskit::rpc::Result<PlaceCheck> {
 	verily_backend::serve::submit_location_proof(
 		cx,
 		attempt_id,

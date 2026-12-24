@@ -378,8 +378,10 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
   seed in `VERILY_RECEIPT_SIGNING_PRIVATE_KEY`.
 - Each check is `passed`, `failed`, or `notChecked`; `place` is `inside`,
   `outside`, or `notChecked`. A place counts only when the check-in carries the
-  phone's own signature. `sub` is omitted when nobody accepted or the
-  person declined, and `evidence` appears only for media. The receipt never
+  phone's own signature. A person whose check-in misses can check in again, so
+  `outside` means that every check-in they may take has missed; someone who
+  stops before that reads `notChecked`. `sub` is omitted when nobody accepted
+  or the person declined, and `evidence` appears only for media. The receipt never
   contains coordinates, storage paths, account ids, or the download URL.
 - The receipt call is `POST /api/v1/verification-requests/<id>/receipt` with
   `{"code":"…"}` to redeem the code or `{}` to refetch with the key alone. It
