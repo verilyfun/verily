@@ -25,6 +25,8 @@ use verily_shared::RewardPayoutStatus;
 use verily_verification::evidence::stored_for;
 
 use super::Backend;
+use super::attempts::decision_history;
+use super::attempts::decision_status;
 use super::attempts::is_media;
 use super::attempts::latest_decision;
 use super::attempts::owned_attempt;
@@ -47,6 +49,7 @@ use crate::schema::Evidence;
 use crate::schema::NewAppeal;
 use crate::schema::NewReviewer;
 use crate::schema::Reviewer;
+use crate::schema::SpokenChallengeRow;
 
 const REVIEW_LINK_SECONDS: u32 = 5 * 60;
 
@@ -203,6 +206,11 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 		.map_err(db)?;
 	let mut queue = Vec::new();
 	let now = chrono::Utc::now();
+	// The row itself stays the participant's. A reviewer gets only the word.
+	let words = cx
+		.db()
+		.connection()
+		.system("show a reviewer the spoken word");
 	for attempt in attempts {
 		if AccountClosureRow::query()
 			.filter(|row| row.account_id.eq(attempt.participant_id))
@@ -228,11 +236,16 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 			.await
 			.map_err(db)?;
 		for evidence in evidence {
-			if latest_decision(cx.db(), evidence.id).await?
-				!= Some(EvidenceDecisionStatus::ManualReview)
-			{
+			let Some(decision) = decision_history(evidence.id)
+				.first(cx.db())
+				.await
+				.map_err(db)?
+				.filter(|row| {
+					decision_status(&row.status) == Some(EvidenceDecisionStatus::ManualReview)
+				})
+			else {
 				continue;
-			}
+			};
 			let Some(requirement) = requirements
 				.iter()
 				.find(|requirement| requirement.id.to_string() == evidence.requirement_key)
@@ -250,16 +263,38 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 			});
 			queue.push(ReviewRow {
 				id: evidence.id.to_string(),
+				action: action.title.clone(),
 				creator: action.creator_display_name.clone(),
 				requirement: requirement.title.clone(),
+				instructions: requirement
+					.verification_prompt
+					.clone()
+					.unwrap_or_else(|| requirement.instructions.clone()),
+				spoken_word: recorded_word(&words, &evidence).await?,
 				kind: proof_kind(requirement.kind),
-				needs_person: true,
+				reason: verily_verification::reasons::public_review_reason(&decision.reason_code)
+					.to_owned(),
 				media_expires_at_ms: link.as_ref().map(|read| read.expires_at.timestamp_millis()),
 				media_review_url: link.map(|read| read.url),
 			});
 		}
 	}
 	Ok(queue)
+}
+
+/// The word the person was asked to say in this recording. A word that was
+/// never bound to one was never in it, so it is not shown.
+async fn recorded_word(connection: &impl Read, evidence: &Evidence) -> rpc::Result<Option<String>> {
+	Ok(SpokenChallengeRow::query()
+		.filter(|row| {
+			row.attempt_id.eq(evidence.attempt_id)
+				& row.requirement_id.eq(evidence.requirement_key.clone())
+				& row.bound_at.is_not_null()
+		})
+		.first(connection)
+		.await
+		.map_err(db)?
+		.map(|row| row.word))
 }
 
 /// A reviewer's accept or reject of one piece of proof, with a note.
