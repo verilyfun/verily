@@ -1,6 +1,7 @@
 //! The Do map: public grid cells on real streets. It never shows an exact
 //! place or the person's own position.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use leptoskit::native::{Live, Role as AriaRole};
@@ -98,6 +99,14 @@ fn group(cells: &[MapCell], camera: Camera, (width, height): Size) -> Vec<Marker
 		}
 	}
 	markers
+}
+
+/// Each cell once, wherever the actions in it are in the list.
+fn distinct(cells: impl Iterator<Item = MapCell>) -> impl Iterator<Item = MapCell> {
+	let cells: BTreeSet<_> = cells.map(|cell| (cell.north, cell.east)).collect();
+	cells
+		.into_iter()
+		.map(|(north, east)| MapCell { north, east })
 }
 
 /// Metres on the ground for each point of the map, at its centre.
@@ -198,10 +207,8 @@ pub(super) fn actions(
 		.aria_label(l.do_map_label());
 	if room.size().is_some() {
 		// Every place of the open group could be anywhere in its own circle.
-		let mut open: Vec<_> = markers[active].indices.iter().map(|&i| cells[i]).collect();
-		open.dedup();
-		let mut marks: Vec<_> = open
-			.into_iter()
+		let open = markers[active].indices.iter().map(|&i| cells[i]);
+		let mut marks: Vec<_> = distinct(open)
 			.filter_map(|cell| surroundings(cell, camera, size))
 			.collect();
 		let pins = markers
@@ -403,6 +410,32 @@ mod tests {
 		}
 		let across = f64::from(SMALLEST.0) * metres(camera);
 		assert!((15_000.0..25_000.0).contains(&across), "{across}");
+	}
+
+	#[test]
+	fn a_place_with_several_actions_counts_once() {
+		let [here, there] = [51.5, 51.52].map(|lat| MapCell::rounded(lat, -0.12).unwrap());
+		let once: Vec<_> = distinct([here, there, here].into_iter()).collect();
+		assert_eq!(once, [here, there]);
+	}
+
+	#[test]
+	fn places_all_over_the_world_fit_on_the_smallest_phone() {
+		let world = [
+			(51.5, -0.12),
+			(-33.87, 151.2),
+			(37.77, -122.42),
+			(-34.6, -58.38),
+			(64.15, -21.94),
+		];
+		let cells = world.map(|(lat, lng)| MapCell::rounded(lat, lng).unwrap());
+		let camera = fit(&cells, SMALLEST);
+		for marker in group(&cells, camera, SMALLEST) {
+			assert!((INSET - 1.0..=SMALLEST.1 - INSET + 1.0).contains(&marker.y));
+			assert!(marker.x >= INSET - 1.0, "{marker:?}");
+			let right = SMALLEST.0 - street_map::CONTROLS - INSET;
+			assert!(marker.x <= right + 1.0, "{marker:?}");
+		}
 	}
 
 	#[test]

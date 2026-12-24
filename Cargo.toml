@@ -110,4 +110,4 @@ strip = "none"
 
 # TEMPORARY, until leptoskit_skribble with skribble#365 is on crates.io.
 [patch.crates-io]
-leptoskit_skribble = { git = "https://github.com/openbudgetfun/skribble", rev = "8bd93cc" }
+leptoskit_skribble = { git = "https://github.com/openbudgetfun/skribble", rev = "63f6039" }

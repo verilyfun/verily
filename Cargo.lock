@@ -4369,7 +4369,7 @@ dependencies = [
 [[package]]
 name = "leptoskit_skribble"
 version = "0.5.1"
-source = "git+https://github.com/openbudgetfun/skribble?rev=8bd93cc#8bd93ccd67c122de56cc7803d256b726ac2be838"
+source = "git+https://github.com/openbudgetfun/skribble?rev=63f6039#63f60395b726b20d04194049c3b5a1c000928820"
 dependencies = [
  "leptoskit",
  "serde_json",
@@ -6812,7 +6812,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 [[package]]
 name = "skribble_core"
 version = "0.2.2"
-source = "git+https://github.com/openbudgetfun/skribble?rev=8bd93cc#8bd93ccd67c122de56cc7803d256b726ac2be838"
+source = "git+https://github.com/openbudgetfun/skribble?rev=63f6039#63f60395b726b20d04194049c3b5a1c000928820"
 dependencies = [
  "skribble_rough",
 ]
@@ -6820,7 +6820,7 @@ dependencies = [
 [[package]]
 name = "skribble_rough"
 version = "0.2.2"
-source = "git+https://github.com/openbudgetfun/skribble?rev=8bd93cc#8bd93ccd67c122de56cc7803d256b726ac2be838"
+source = "git+https://github.com/openbudgetfun/skribble?rev=63f6039#63f60395b726b20d04194049c3b5a1c000928820"
 
 [[package]]
 name = "slab"
