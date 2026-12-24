@@ -189,24 +189,36 @@ impl MapLand {
 			land: self,
 			square: self.slot(tile),
 		};
+		// Counted from here, also for a request that takes over the fetch of
+		// one that hung up.
+		let by = tokio::time::Instant::now() + self.queue;
 		waiting
 			.square
 			.get_or_init(|| async {
-				let drawn = self.draw(source, tile).await;
-				drawn.map_err(|error| (error, Instant::now()))
+				let drawn = self.draw(source, tile, by).await;
+				drawn.map_err(|error| {
+					// The square is asked for again as soon as the source is.
+					let down = self.down_since().filter(|_| error == LandError::Down);
+					(error, down.unwrap_or_else(Instant::now))
+				})
 			})
 			.await
 			.clone()
 			.map_err(|(error, _)| error)
 	}
 
-	async fn draw(&self, source: &Url, tile: Tile) -> Result<Bytes, LandError> {
-		let _turn = tokio::time::timeout(self.queue, self.fetches.acquire())
+	async fn draw(
+		&self,
+		source: &Url,
+		tile: Tile,
+		by: tokio::time::Instant,
+	) -> Result<Bytes, LandError> {
+		let _turn = tokio::time::timeout_at(by, self.fetches.acquire())
 			.await
 			.map_err(|_| LandError::Busy)?
 			.map_err(|_| LandError::Source("closed"))?;
 		// Whoever had the turn before may have found the source down.
-		if self.is_down() {
+		if self.down_since().is_some() {
 			return Err(LandError::Down);
 		}
 		let data = self.fetch(source, tile).await?;
@@ -216,9 +228,10 @@ impl MapLand {
 			.map_err(|_| LandError::Source("an unreadable tile"))?
 	}
 
-	fn is_down(&self) -> bool {
+	/// When the source was found to be down, while it is left alone for that.
+	fn down_since(&self) -> Option<Instant> {
 		let down = self.down.lock().unwrap_or_else(PoisonError::into_inner);
-		down.is_some_and(|since| since.elapsed() < self.pause)
+		down.filter(|since| since.elapsed() < self.pause)
 	}
 
 	fn slot(&self, tile: Tile) -> Arc<OnceCell<Answer>> {
@@ -275,12 +288,12 @@ impl MapLand {
 			Some(address) => self.get(address).await,
 			None => Err(LandError::Source("an address elsewhere")),
 		};
-		if let Err(error) = &data {
-			// The planet it names may be gone.
-			*self.address.lock().await = None;
-			if *error == LandError::Down {
-				let mut down = self.down.lock().unwrap_or_else(PoisonError::into_inner);
-				*down = Some(Instant::now());
+		if data.is_err() {
+			// The planet it names may be gone. Someone else may have found that
+			// out, and more, in the meantime.
+			let mut known = self.address.lock().await;
+			if matches!(&*known, Some((Ok(current), _)) if *current == address) {
+				*known = None;
 			}
 		}
 		data
@@ -295,17 +308,32 @@ impl MapLand {
 				return address.clone();
 			}
 		}
+		// Whoever read it before may have found the source down.
+		if self.down_since().is_some() {
+			return Err(LandError::Down);
+		}
 		let about = self.get(source.clone()).await;
 		let address =
 			about.and_then(|about| template(&about).ok_or(LandError::Source("not a TileJSON")));
-		*known = Some((address.clone(), Instant::now()));
+		// `down` says how long a source that is down is left alone.
+		*known = (address != Err(LandError::Down)).then(|| (address.clone(), Instant::now()));
 		address
 	}
 
-	/// An answer of the source, unpacked here. `reqwest` could do it, but that
-	/// feature turns itself on for every client of this server, and the one
-	/// that reads evidence must see the bytes as they are stored.
+	/// An answer of the source. Notes when it is down.
 	async fn get(&self, address: Url) -> Result<Vec<u8>, LandError> {
+		let data = self.ask(address).await;
+		if data == Err(LandError::Down) {
+			let mut down = self.down.lock().unwrap_or_else(PoisonError::into_inner);
+			*down = Some(Instant::now());
+		}
+		data
+	}
+
+	/// Unpacks the answer here. `reqwest` could do it, but that feature turns
+	/// itself on for every client of this server, and the one that reads
+	/// evidence must see the bytes as they are stored.
+	async fn ask(&self, address: Url) -> Result<Vec<u8>, LandError> {
 		let failed = |_| LandError::Down;
 		let asked = self
 			.http
@@ -477,6 +505,79 @@ mod tests {
 		let square = Tile::new(3, 1, 2).unwrap();
 		assert_eq!(land.square(square).await, Err(LandError::Busy));
 		drop(slow);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn taking_over_from_someone_who_hung_up_does_not_start_the_wait_again() {
+		let land = MapLand::from_env(&HashMap::new()).unwrap();
+		let all = u32::try_from(FETCHES).unwrap();
+		let _slow = land.fetches.acquire_many(all).await.unwrap();
+		let square = Tile::new(3, 1, 2).unwrap();
+		let nearly = Duration::from_secs(9);
+		let start = tokio::time::Instant::now();
+		let (first, second) = tokio::join!(
+			tokio::time::timeout(nearly, land.square(square)),
+			land.square(square),
+		);
+		assert!(first.is_err(), "hung up");
+		assert_eq!(second, Err(LandError::Busy));
+		let waited = start.elapsed();
+		assert!(waited < QUEUE + Duration::from_secs(1), "{waited:?}");
+	}
+
+	#[tokio::test]
+	async fn a_square_is_asked_for_again_as_soon_as_the_source_is() {
+		// Nothing listens here, so the source's own address can't be read.
+		let source = HashMap::from([(SOURCE_ENV.to_owned(), "http://127.0.0.1:1/".to_owned())]);
+		let land = MapLand::from_env(&source).unwrap();
+		let squares = [0, 1].map(|x| Tile::new(3, x, 0).unwrap());
+		assert_eq!(land.square(squares[0]).await, Err(LandError::Down));
+		let down = land.down_since().expect("the source is down");
+		tokio::time::sleep(Duration::from_millis(5)).await;
+		assert_eq!(land.square(squares[1]).await, Err(LandError::Down));
+		let held = land.shelf.lock().unwrap();
+		for square in &squares {
+			let answer = held.squares[square].land.get();
+			assert_eq!(answer, Some(&Err((LandError::Down, down))));
+		}
+	}
+
+	#[tokio::test]
+	async fn a_late_answer_does_not_forget_a_newer_address() {
+		use tokio::io::AsyncReadExt as _;
+		use tokio::io::AsyncWriteExt as _;
+
+		let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let host = format!("http://{}", slow.local_addr().unwrap());
+		let source = Url::parse(&host).unwrap();
+		let land = MapLand::from_env(&HashMap::new()).unwrap();
+		let address = |planet| {
+			Some((
+				Ok(format!("{host}/{planet}/{{z}}/{{x}}/{{y}}")),
+				Instant::now(),
+			))
+		};
+		*land.address.lock().await = address("old");
+		let square = Tile::new(3, 1, 2).unwrap();
+		let answer = async {
+			let (mut call, _) = slow.accept().await.unwrap();
+			let _ = call.read(&mut [0; 1024]).await.unwrap();
+			*land.address.lock().await = address("new");
+			let gone = b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+			call.write_all(gone).await.unwrap();
+		};
+		let (missing, ()) = tokio::join!(land.fetch(&source, square), answer);
+		assert_eq!(missing, Err(LandError::Source("refused")));
+		assert!(land.address.lock().await.is_some());
+
+		let (missing, ()) = tokio::join!(land.fetch(&source, square), async {
+			let (mut call, _) = slow.accept().await.unwrap();
+			let _ = call.read(&mut [0; 1024]).await.unwrap();
+			let gone = b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+			call.write_all(gone).await.unwrap();
+		});
+		assert_eq!(missing, Err(LandError::Source("refused")));
+		assert!(land.address.lock().await.is_none(), "it was this one");
 	}
 
 	#[test]
