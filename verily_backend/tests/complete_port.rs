@@ -1112,6 +1112,43 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 	assert!(prod_no_signer.receipt_signer.is_none());
 	assert!(prod_no_signer.abuse_gate.is_some());
 
+	// Rewards need the strong Android phone check, so they cannot be on while
+	// Android captures count and nothing can ask Google for it.
+	let play_key = "VERILY_GOOGLE_PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON";
+	let with_rewards = std::sync::Arc::new(planted_rewards());
+	for (rewards, android, play, starts) in [
+		(&with_rewards, true, false, false),
+		(&with_rewards, true, true, true),
+		(&with_rewards, false, false, true),
+		(&rewards, true, false, true),
+	] {
+		let mut env = b2_env.clone();
+		if android {
+			env.insert("VERILY_ANDROID_SIGNING_CERT_SHA256".into(), "ab".repeat(32));
+		}
+		if play {
+			env.insert(play_key.into(), "{}".into());
+		}
+		let backend = verily_backend::Backend::from_env_map(
+			rewards.clone(),
+			verification.clone(),
+			None,
+			None,
+			&env,
+			true,
+		);
+		match backend {
+			Ok(backend) => {
+				assert!(starts);
+				assert_eq!(backend.android_attestation.is_some(), android);
+			}
+			Err(error) => {
+				assert!(!starts);
+				assert!(error.to_string().contains(play_key));
+			}
+		}
+	}
+
 	// A real 32-byte Ed25519 seed signs receipts in whichever base64 form it was
 	// written. These bytes encode differently in each.
 	let receipt_key = "VERILY_RECEIPT_SIGNING_PRIVATE_KEY";

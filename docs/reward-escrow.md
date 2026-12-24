@@ -242,6 +242,10 @@ and every signature KMS returns is verified locally before it is attached.
 | `VERILY_REWARD_ESCROW_PROGRAM_ID`                                                     | Optional. Anything other than the generated client's program id is refused outside development and test.                                                |
 | `VERILY_REWARD_MAINNET_ENABLED`                                                       | Exactly `true` to allow mainnet, and only in the production run mode with KMS custody.                                                                  |
 
+A production server with rewards on also needs
+[Play Integrity](verification.md#play-integrity) if it accepts Android captures,
+or it refuses to start.
+
 **Mainnet has not been reviewed for real money.** The program, this gateway,
 and its custody have had no external audit; the mainnet flag exists so that
 enabling it is a reviewed, deliberate deployment change, not a default.
