@@ -40,6 +40,7 @@ use crate::model::ModerationCaseRow;
 use crate::model::PayoutRow;
 use crate::model::PhoneApproval;
 use crate::model::PlaceCheck;
+use crate::model::ProofNeed;
 use crate::model::ProofReceipt;
 use crate::model::PublishOutcome;
 use crate::model::QrChallengeView;
@@ -219,6 +220,16 @@ pub async fn app_link_code(
 	requirement_id: String,
 ) -> leptoskit::rpc::Result<String> {
 	verily_backend::serve::app_link_code(cx, attempt_id, requirement_id).await
+}
+
+/// What one step of the person's own attempt asks for.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn get_proof_step(
+	cx: &leptoskit::rpc::QueryCx,
+	attempt_id: String,
+	requirement_id: String,
+) -> leptoskit::rpc::Result<ProofNeed> {
+	verily_backend::serve::get_proof_step(cx, attempt_id, requirement_id).await
 }
 
 /// The spoken word for this window, from the server's list.

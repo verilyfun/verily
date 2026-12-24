@@ -63,16 +63,13 @@ pub(crate) fn standing(row: &AttemptRow, seed: i64) -> Fragment {
 			chrome::Chip(Role::Review, l10n.attempt_status_pending_review(), seed + 1)
 		}
 		AttemptStatus::CollectingEvidence | AttemptStatus::Verifying => chrome::ProofRow::builder()
-			.text(if row.status == AttemptStatus::Verifying {
-				l10n.attempt_status_verifying()
-			} else {
-				l10n.attempt_status_collecting_evidence()
-			})
+			.text(status_name(row.status))
 			.outcome(chrome::Outcome::Open)
 			.seed(seed + 1)
 			.build(),
-		AttemptStatus::Rejected => chrome::Label(l10n.attempt_status_rejected()),
-		AttemptStatus::CapacityReached => chrome::Label(l10n.attempt_status_capacity_reached()),
+		AttemptStatus::Rejected | AttemptStatus::CapacityReached => {
+			chrome::Label(status_name(row.status))
+		}
 	};
 	let appeal = match row.appeal {
 		AppealStatus::Available => Some(AppealForm(row.id.clone())),
@@ -89,6 +86,19 @@ pub(crate) fn standing(row: &AttemptRow, seed: i64) -> Fragment {
 		.with(status)
 		.with(why(row.status, row.reason, row.no_reward, &l10n).map(chrome::Body))
 		.with(appeal)
+}
+
+/// Where an attempt stands, in a few words.
+pub(crate) fn status_name(status: AttemptStatus) -> &'static str {
+	let l10n = use_l10n();
+	match status {
+		AttemptStatus::CollectingEvidence => l10n.attempt_status_collecting_evidence(),
+		AttemptStatus::Verifying => l10n.attempt_status_verifying(),
+		AttemptStatus::PendingReview => l10n.attempt_status_pending_review(),
+		AttemptStatus::Verified => l10n.attempt_status_verified(),
+		AttemptStatus::Rejected => l10n.attempt_status_rejected(),
+		AttemptStatus::CapacityReached => l10n.attempt_status_capacity_reached(),
+	}
 }
 
 /// Why proof wasn't accepted, waits for a person, or won nothing.

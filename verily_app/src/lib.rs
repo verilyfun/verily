@@ -34,6 +34,7 @@ mod routes;
 mod safety;
 mod sign_in;
 mod state;
+mod step;
 #[cfg(test)]
 mod test_runtime;
 mod wallet;

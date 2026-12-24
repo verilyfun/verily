@@ -338,6 +338,8 @@ mod tests {
 					creator: "Ada".into(),
 					reward_label: String::new(),
 					proof_count: 1,
+					proofs: Vec::new(),
+					mine: None,
 					radius_meters: 100,
 				});
 				pins.push(ActionMapPin {
@@ -435,6 +437,8 @@ mod tests {
 					creator: "Verily Field Notes".into(),
 					reward_label: reward.into(),
 					proof_count: 2,
+					proofs: Vec::new(),
+					mine: None,
 					radius_meters: 150,
 				});
 				pins.push(ActionMapPin {

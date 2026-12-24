@@ -253,6 +253,19 @@ pub async fn begin_capture(
 	Ok(view)
 }
 
+/// The movement a video counts, by its stored name, and how many are asked for.
+pub(super) fn video_target(requirement: &ActionRequirementView) -> (Option<String>, Option<u32>) {
+	if requirement.kind != ActionRequirementKind::Video {
+		return (None, None);
+	}
+	(
+		requirement.movement_kind.as_ref().map(name),
+		requirement
+			.target_repetitions
+			.and_then(|count| u32::try_from(count).ok()),
+	)
+}
+
 /// What the capture screen needs to know about a window for `requirement`.
 fn window_view(
 	requirement: &ActionRequirementView,
@@ -265,17 +278,10 @@ fn window_view(
 	} else {
 		None
 	};
-	let video = requirement.kind == ActionRequirementKind::Video;
+	let (movement_kind, target_repetitions) = video_target(requirement);
 	CaptureWindow {
-		movement_kind: requirement
-			.movement_kind
-			.filter(|_| video)
-			.as_ref()
-			.map(name),
-		target_repetitions: requirement
-			.target_repetitions
-			.filter(|_| video)
-			.and_then(|count| u32::try_from(count).ok()),
+		movement_kind,
+		target_repetitions,
 		motion: rule.and_then(phone_motion),
 		motion_duration_ms: rule.map(motion_duration_ms),
 		attempt_id: attempt.to_string(),

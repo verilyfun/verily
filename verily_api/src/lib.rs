@@ -81,6 +81,22 @@ pub struct ActionCard {
 	pub radius_meters: i64,
 	pub proof_count: i64,
 	pub reward_label: String,
+	/// Each kind of proof it asks for, once, in capture order. Older answers
+	/// have only the count.
+	#[serde(default)]
+	pub proofs: Vec<CardProof>,
+	/// How far the signed-in person's own attempt in this period got.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mine: Option<AttemptStatus>,
+}
+
+/// One kind of proof on a catalogue card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardProof {
+	pub kind: ProofKind,
+	/// A video whose repetitions are counted.
+	#[serde(default)]
+	pub counts_reps: bool,
 }
 
 /// A live action opened from the catalogue.
@@ -207,6 +223,12 @@ pub struct ProofNeed {
 	/// The server has this proof for the person's current attempt.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub sent: bool,
+	/// The movement a video counts, by its camelCase name. Older clients skip
+	/// a movement they don't know.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub movement_kind: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub target_repetitions: Option<u32>,
 }
 
 /// Kinds of proof an action can ask for.
