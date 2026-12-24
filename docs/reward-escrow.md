@@ -333,10 +333,10 @@ two answers count only when the node is known to be recent enough:
   which the blockhash had expired in finalized state. Every block that could
   hold the release is final by then.
 - **"There is no escrow"** ends a payout for good only when neither the
-  finalized nor the confirmed state has the escrow, and the program can have
-  closed it by the clock of the node that says so. That is once every index is
-  assigned and the clock is past the funding, or from the earliest refund date
-  on. The clock is read in the same request as the escrow.
+  finalized nor the confirmed state has the escrow, and the node that says so
+  has a clock at or past the earliest refund date. Until then the program closes
+  an escrow only once every index is paid, and this payout's isn't. The clock is
+  read in the same request as the escrow.
 
 | Code                                         | Retryable | Meaning                                                                                        |
 | -------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------- |
