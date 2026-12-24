@@ -1,5 +1,4 @@
 import AVFoundation
-import CoreLocation
 import CoreMotion
 import Foundation
 import LeptosKitBridge
@@ -7,12 +6,13 @@ import LeptosKitBridge
 /// Verily live capture plugin for iOS (`"verily-capture"`).
 ///
 /// Supports fresh photo, video, microphone audio, QR scanning, motion trace,
-/// location observation, and streaming upload of SHA-256-verified captures.
+/// and streaming upload of SHA-256-verified captures. Method 7, a live
+/// position, is Android's alone: Apple devices use LeptosKit's location plugin.
 /// Never opens the photo library or document picker.
 @MainActor
 public final class VerilyCapturePlugin: NSObject, NativePlugin {
     public let name = "verily-capture"
-    public let methods: [UInt32] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    public let methods: [UInt32] = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12]
 
     private struct StoredCapture {
         let file: CaptureFile
@@ -44,8 +44,6 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
             return try await handleStopAudio(data)
         case 6:
             return try await handleMotionTrace(data)
-        case 7:
-            return try handleLocation(data)
         case 8:
             return try await handleUploadCapture(data)
         case 9:
@@ -169,20 +167,6 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         return out
     }
 
-    private func handleLocation(_ data: Data) throws -> Data {
-        guard data.isEmpty else { throw PluginError.invalidArgument }
-        let manager = CLLocationManager()
-        guard let loc = manager.location else { throw PluginError.unavailable }
-        let isSimulated = loc.sourceInformation?.isSimulatedBySoftware ?? false
-        var out = Data()
-        appendF64(&out, loc.coordinate.latitude)
-        appendF64(&out, loc.coordinate.longitude)
-        appendF64(&out, loc.horizontalAccuracy)
-        appendI64(&out, Int64(loc.timestamp.timeIntervalSince1970 * 1000))
-        appendU32(&out, isSimulated ? 1 : 0)
-        return out
-    }
-
     private func handleUploadCapture(_ data: Data) async throws -> Data {
         var offset = 0
         let fileId = try readString(data, &offset)
@@ -255,11 +239,6 @@ extension VerilyCapturePlugin {
     private func appendI64(_ out: inout Data, _ value: Int64) {
         var littleEndian = value.littleEndian
         withUnsafeBytes(of: &littleEndian) { out.append(contentsOf: $0) }
-    }
-
-    private func appendF64(_ out: inout Data, _ value: Double) {
-        var bits = value.bitPattern.littleEndian
-        withUnsafeBytes(of: &bits) { out.append(contentsOf: $0) }
     }
 
     private func appendBytes(_ out: inout Data, _ bytes: Data) {

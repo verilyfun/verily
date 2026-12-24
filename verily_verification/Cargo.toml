@@ -31,4 +31,7 @@ uuid = "1"
 verily_shared = { path = "../verily_shared" }
 
 [dev-dependencies]
+flate2 = "1"
+# On in the tests, to show that evidence is read as it is stored even then.
+reqwest = { version = "0.12", default-features = false, features = ["gzip"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
