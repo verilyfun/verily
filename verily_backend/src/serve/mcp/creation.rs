@@ -607,7 +607,7 @@ impl Tools {
 			confirm_url: (request.status == AgentRequestStatus::Waiting)
 				.then(|| self.link(&request.id)),
 			action_url: request.action_id.as_deref().map(|id| self.action_url(id)),
-			title: model_input::validate_short_copy(request.change.title()).ok(),
+			title: model_input::validate_short_copy(&request.title).ok(),
 			request_id: request.id,
 			status: request.status,
 			outcome: request.outcome,

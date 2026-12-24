@@ -523,7 +523,7 @@ async fn the_phone_reads_which_app_confirms_the_proof() {
 	assert_eq!(shown["app_name"], "StepClub");
 	let mut iphone = world.iphone(&ada).await;
 	let done = world.approve(&ada, &mut iphone, &id).await;
-	assert_eq!(done.change.app_name(), Some("StepClub"));
+	assert_eq!(done.change.as_ref().unwrap().app_name(), Some("StepClub"));
 
 	// A new name is not the one the phone showed.
 	let id = world.propose(&ada, draft.clone(), false).await;
