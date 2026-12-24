@@ -672,9 +672,8 @@ async fn settle_locked(
 	pool: &RewardPoolRow,
 	settlement: Settlement<'_>,
 ) -> Result<RewardPoolRow, RewardsError> {
-	// Payouts before the pool, the order a release takes them in.
-	lock_payouts(connection, pool.id).await?;
 	lock_pool(connection, pool.chain_pool_id).await?;
+	lock_payouts(connection, pool.id).await?;
 	let mut pool = RewardPoolRow::get(connection, pool.id).await?;
 	if parse_status(&pool.status) == Some(RewardPoolStatus::Closed) {
 		return match settlement {
@@ -1052,6 +1051,10 @@ async fn reserve_locked(
 
 /// Locks the pool row for the rest of `connection`'s transaction.
 ///
+/// The pool comes before its payouts: a transaction that locks both takes this
+/// lock first. Two that took them in different orders could each hold what the
+/// other waits for.
+///
 /// Postgres locks the row itself. SQLite takes the database's write lock when
 /// a transaction begins and has no `FOR UPDATE`, so selecting the row is
 /// enough there.
@@ -1073,7 +1076,8 @@ async fn lock_pool(connection: &impl Connection, chain_pool_id: Uuid) -> Result<
 }
 
 /// Locks every payout of the pool for the rest of `connection`'s transaction,
-/// in one order, waiting for a release that is settling one of them.
+/// in one order, after [`lock_pool`]. A release, a review and a new wallet each
+/// change a payout without the pool's lock, so that one alone is not enough.
 async fn lock_payouts(
 	connection: &impl Connection,
 	pool: leptoskit_db::Id<RewardPoolRow>,

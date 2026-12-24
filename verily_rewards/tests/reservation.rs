@@ -981,9 +981,9 @@ async fn closing_waits_for_the_reservation(db: Db) {
 	));
 }
 
-/// A release settles its payout and then the pool. A close that starts in
-/// between waits for the payout before it takes the pool, so neither blocks
-/// the other for good, and the paid payout stays paid.
+/// A release settles the pool and then its payout. A close that starts in
+/// between waits for the pool before it takes a payout, so neither blocks the
+/// other for good, and the paid payout stays paid.
 async fn closing_waits_for_the_release(db: Db) {
 	let rewards = rewards();
 	closed_on_chain(&rewards);
@@ -993,11 +993,11 @@ async fn closing_waits_for_the_release(db: Db) {
 		.expect("the reservation");
 	let mut payout = payouts(&db, pool.pool_id).await.remove(0);
 	let transaction = db.begin().await.expect("the release's transaction");
-	payout.status = "released".to_owned();
-	payout
-		.save(&transaction)
+	let mut row = RewardPoolRow::get(&transaction, pool.pool_id)
 		.await
-		.expect("the released payout");
+		.expect("the pool row");
+	row.payouts_released += 1;
+	row.save(&transaction).await.expect("the released count");
 	let closing = async {
 		tokio::join!(
 			confirm_close(&db, &rewards, pool.creator, pool.action),
@@ -1009,16 +1009,13 @@ async fn closing_waits_for_the_release(db: Db) {
 		tokio::time::timeout(StdDuration::from_millis(200), &mut closing)
 			.await
 			.is_err(),
-		"the close waits while the release holds the payout"
+		"the close waits while the release holds the pool"
 	);
-	let mut row = RewardPoolRow::get(&transaction, pool.pool_id)
+	payout.status = "released".to_owned();
+	tokio::time::timeout(StdDuration::from_secs(5), payout.save(&transaction))
 		.await
-		.expect("the pool row");
-	row.payouts_released += 1;
-	tokio::time::timeout(StdDuration::from_secs(5), row.save(&transaction))
-		.await
-		.expect("the close does not hold the pool while it waits")
-		.expect("the released count");
+		.expect("the close holds no payout while it waits")
+		.expect("the released payout");
 	transaction.commit().await.expect("the release commits");
 	let (first, second) = closing.await;
 	let first = first.expect("the first close");
