@@ -165,7 +165,15 @@ impl EvidenceStore {
 				endpoint,
 				access_key_id,
 				secret_access_key,
-				http: reqwest::Client::new(),
+				// Digests and sizes are those of the stored bytes, so an object
+				// labelled as compressed must not be unpacked on the way.
+				http: reqwest::Client::builder()
+					.no_gzip()
+					.no_brotli()
+					.no_deflate()
+					.no_zstd()
+					.build()
+					.expect("an HTTP client without options builds"),
 			}),
 		}
 	}
@@ -1133,6 +1141,51 @@ mod tests {
 			Err(StorageError::NotFound)
 		));
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[tokio::test]
+	async fn evidence_labelled_as_compressed_is_read_as_it_is_stored() {
+		use std::io::Read as _;
+		use std::io::Write as _;
+
+		let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+		packed
+			.write_all(b"what the uploader wants us to see")
+			.unwrap();
+		let stored = packed.finish().unwrap();
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let endpoint = format!("http://{}", listener.local_addr().unwrap());
+		let answer = stored.clone();
+		let bucket = std::thread::spawn(move || {
+			let (mut stream, _) = listener.accept().unwrap();
+			let mut asked = Vec::new();
+			while !asked.ends_with(b"\r\n\r\n") {
+				let mut byte = [0];
+				stream.read_exact(&mut byte).unwrap();
+				asked.push(byte[0]);
+			}
+			let head = format!(
+				"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Encoding: \
+				 gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				answer.len()
+			);
+			stream.write_all(head.as_bytes()).unwrap();
+			stream.write_all(&answer).unwrap();
+			String::from_utf8(asked).unwrap()
+		});
+		let store = EvidenceStore::from_config(StorageConfig::BackblazeB2 {
+			bucket: "evidence".to_owned(),
+			region: "test".to_owned(),
+			endpoint,
+			access_key_id: "id".to_owned(),
+			secret_access_key: "key".to_owned(),
+		});
+		let seen = store.inspect_version("att/ev.mp4", "ver_1").await.unwrap();
+		assert_eq!(seen.byte_length, stored.len() as u64);
+		assert_eq!(seen.sha256_digest, sha256_hex(&stored));
+		let asked = bucket.join().unwrap().to_lowercase();
+		assert!(!asked.contains("accept-encoding"), "{asked}");
 	}
 
 	#[test]

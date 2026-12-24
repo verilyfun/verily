@@ -5,8 +5,9 @@ set -euo pipefail
 # into <directory>. The release image is built with this script, and a
 # developer can run it to replay checks locally:
 #
-#   tool/install_mediapipe.sh .devlogs/mediapipe
-#   export MEDIAPIPE_LIBRARY_PATH="$PWD/.devlogs/mediapipe/libmediapipe.so"
+#   export MEDIAPIPE_LIBRARY_PATH="$(tool/install_mediapipe.sh .devlogs/mediapipe)"
+#
+# It prints nothing but the library's path.
 #
 # The archives and their SHA-256 are the ones `mediapipe_core` publishes for
 # its own version; `verily_verification/tests/release_image.rs` fails when the
@@ -44,7 +45,7 @@ curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
 if command -v sha256sum >/dev/null 2>&1; then
 	echo "$checksum  $work/$archive" | sha256sum --check --strict --quiet
 else
-	echo "$checksum  $work/$archive" | shasum -a 256 -c -
+	echo "$checksum  $work/$archive" | shasum -a 256 -c - >&2
 fi
 
 # The library finds the OpenCV libraries beside it, so they stay together.

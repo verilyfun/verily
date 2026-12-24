@@ -16,6 +16,7 @@ mod host;
 mod l10n;
 #[allow(dead_code)]
 mod live;
+mod location;
 mod measured;
 mod partner_return;
 #[cfg(test)]
