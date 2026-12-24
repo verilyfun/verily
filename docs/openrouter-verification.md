@@ -95,8 +95,9 @@ that race cannot pass a limit together. A reservation is never given back:
 a call whose outcome is unknown stays charged. What the provider reports
 afterwards is stored on the vote for audit and changes no limit.
 
-A call that is not approved is not sent. Its failed vote says why, and the
-proof goes to a person:
+A call that is not approved is not sent. Its failed vote says why and abstains
+like any other failed vote: a `singleModel` proof goes to a person, and a
+council can still decide when two other models agree.
 
 | Code                              | Meaning                                       |
 | --------------------------------- | --------------------------------------------- |
@@ -112,8 +113,10 @@ These limits cover checks of proof. Drafting has its own daily allowance.
 pinned `google/gemini-2.5-flash` with a strict schema and zero data
 retention. The answer is validated again with `ModelInputSecurity` and the
 authoring rules, and refused when it names a reward, a venue code, an App,
-unknown fields, or anything that looks like an instruction. A draft only
-fills the editor. Nothing is saved or published until the creator does it.
+unknown fields, or anything that looks like an instruction. Coordinates are
+kept only when the idea holds that latitude and longitude. Otherwise the
+creator places the pin, because an invented one looks just like a real one. A
+draft only fills the editor. Nothing is saved or published until the creator does it.
 
 Each account gets `VERILY_AI_ACTION_DRAFT_DAILY_UNITS` drafts (20 by default,
 at most 1,000) a day, which ends at midnight UTC, and at most two at once. A

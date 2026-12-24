@@ -28,7 +28,7 @@ use verily_verification::drafting::Completion;
 use verily_verification::drafting::DraftError;
 use verily_verification::drafting::DraftModel;
 
-const IDEA: &str = "At the community garden, water one plant each day and show it on camera.";
+const IDEA: &str = "At the community garden (51.5, -0.12), water one plant each day on camera.";
 
 /// Answers once the test lets it.
 struct Scripted {

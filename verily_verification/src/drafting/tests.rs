@@ -35,11 +35,15 @@ fn answer(content: impl Into<String>) -> Value {
 }
 
 async fn drafted(draft: &Value) -> Result<DraftedAction, DraftError> {
+	drafted_from(IDEA, draft).await
+}
+
+async fn drafted_from(idea: &str, draft: &Value) -> Result<DraftedAction, DraftError> {
 	ActionDraftGenerator::with_model(
 		Some("test-only-key".into()),
 		scripted(Ok(answer(draft.to_string()))),
 	)
-	.generate(&check_idea(IDEA).unwrap())
+	.generate(&check_idea(idea).unwrap())
 	.await
 }
 
@@ -142,6 +146,31 @@ async fn a_draft_is_bounded_and_the_rest_is_the_servers() {
 			),
 		]
 	);
+}
+
+#[tokio::test]
+async fn a_place_keeps_only_the_coordinates_the_creator_wrote() {
+	let mut placed = with("/requirements/0/latitude", json!(51.5074));
+	placed["requirements"][0]["longitude"] = json!(-0.1278);
+	placed["requirements"][0]["radiusMeters"] = json!(80);
+	for (idea, point) in [
+		(IDEA, None),
+		("Water a plant in the garden at 48.8584, 2.2945.", None),
+		(
+			"Water a plant in the garden at 51.5074, -0.1278.",
+			Some((51.5074, -0.1278)),
+		),
+	] {
+		let draft = drafted_from(idea, &placed).await.unwrap();
+		assert_eq!(
+			draft.proofs[0].check,
+			DraftedCheck::Location {
+				point,
+				radius_meters: 80.0
+			},
+			"{idea}"
+		);
+	}
 }
 
 #[tokio::test]

@@ -3,7 +3,10 @@
 //! The idea is quoted data in one server-owned message. The model gets no
 //! tools, must answer in a strict schema, and may not keep the text. Every
 //! string it returns passes [`crate::model_input`] again before anyone sees
-//! it. A draft never carries a reward, a venue code, or an App.
+//! it. A draft never carries a reward, a venue code, or an App, and a place
+//! only has coordinates that the creator wrote.
+
+mod coordinates;
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -93,7 +96,7 @@ pub enum DraftedCheck {
 		verification_prompt: String,
 	},
 	Location {
-		/// Only when the creator gave exact coordinates.
+		/// Only when the creator's idea holds exactly these coordinates.
 		point: Option<(f64, f64)>,
 		radius_meters: f64,
 	},
@@ -118,6 +121,18 @@ pub struct DraftedAction {
 	pub proofs: Vec<DraftedProof>,
 	pub safety_notes: Vec<String>,
 	pub assumptions: Vec<String>,
+}
+
+impl DraftedAction {
+	/// Drops every point the creator did not write themselves. The creator
+	/// places the pin, as they would without a draft.
+	fn forget_invented_places(&mut self, idea: &CheckedIdea) {
+		for proof in &mut self.proofs {
+			if let DraftedCheck::Location { point, .. } = &mut proof.check {
+				*point = point.filter(|point| coordinates::wrote(&idea.0, *point));
+			}
+		}
+	}
 }
 
 /// The model's raw answer, still untrusted.
@@ -217,7 +232,9 @@ impl ActionDraftGenerator {
 	pub async fn generate(&self, idea: &CheckedIdea) -> Result<DraftedAction, DraftError> {
 		let key = self.api_key.as_deref().ok_or(DraftError::Unavailable)?;
 		let answer = self.model.complete(&request(idea), key).await?;
-		parse(&answer).ok_or(DraftError::Failed)
+		let mut draft = parse(&answer).ok_or(DraftError::Failed)?;
+		draft.forget_invented_places(idea);
+		Ok(draft)
 	}
 }
 
