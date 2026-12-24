@@ -708,6 +708,7 @@ async fn a_wallet_first_hold_needs_another_granted_reviewer_and_keeps_its_recipi
 		pool.chain_pool_id,
 		Uuid::new_v4(),
 		ada.account().uuid(),
+		chrono::Utc::now(),
 	)
 	.await
 	.unwrap();
@@ -757,6 +758,7 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 			pools[index % 2].chain_pool_id,
 			Uuid::new_v4(),
 			account,
+			chrono::Utc::now(),
 		)
 		.await
 		.unwrap();
@@ -811,6 +813,7 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 			pool.chain_pool_id,
 			Uuid::new_v4(),
 			ada.account().uuid(),
+			chrono::Utc::now(),
 		)
 		.await
 		.unwrap();
@@ -868,6 +871,7 @@ async fn recovery_rotates_a_full_batch_of_rolled_back_releases() {
 			pool.chain_pool_id,
 			Uuid::new_v4(),
 			Uuid::new_v4(),
+			chrono::Utc::now(),
 		)
 		.await
 		.unwrap();
@@ -1325,6 +1329,7 @@ async fn above_threshold_appeal_needs_a_scoped_reviewer() {
 		pool.chain_pool_id,
 		attempt.id.uuid(),
 		case.participant.account().uuid(),
+		chrono::Utc::now(),
 	)
 	.await
 	.unwrap();

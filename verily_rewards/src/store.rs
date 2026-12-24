@@ -31,8 +31,8 @@ use verily_shared::{
 use crate::chain::{self, OpenEscrowTerms};
 use crate::config::Rewards;
 use crate::decide::{
-	self, ExpectedEscrow, ReleaseOutcome, confirmed_release_signature, inspect_funding,
-	publish_block, review_blocks_release,
+	self, ExpectedEscrow, ReleaseOutcome, StoredExpiry, confirmed_release_signature,
+	inspect_funding, publish_block, review_blocks_release,
 };
 use crate::gateway::read_escrow_parts;
 use crate::schema::{
@@ -436,11 +436,13 @@ pub async fn confirm_funding(
 	Ok(pool_view(&pool))
 }
 
-/// Stops new reservations and returns the unsigned `EndEarly` transaction the
+/// Ends the reward now and returns the unsigned `EndEarly` transaction the
 /// creator's wallet signs.
 ///
-/// The stored expiry only ever moves earlier, and the refund window keeps the
-/// full refund delay after it, matching what the program does on chain. A
+/// Proof the server already has can still earn a payout until the refund
+/// window opens; proof that arrives later cannot. The stored expiry only ever
+/// moves earlier, and the refund window keeps the full refund delay after it,
+/// matching what the program does on chain. A
 /// missing gateway or endpoint fails closed and leaves the row untouched, so a
 /// retry rebuilds the plan.
 pub async fn end_early(
@@ -559,17 +561,42 @@ macro_rules! atomic {
 /// retried attempt waits for the first reservation and then returns the index
 /// it already has. A refused or failed reservation stores neither an index nor
 /// a payout.
+///
+/// `proof_received_at` is when the server received the last proof the decision
+/// rests on, by the server's own clock. A new index is refused as `poolEnded`
+/// when that is after the pool's end, or once refunds have opened.
 pub async fn reserve_payout(
 	connection: &impl Connection,
 	rewards: &Rewards,
 	chain_pool_id: Uuid,
 	attempt_id: Uuid,
 	account_id: Uuid,
+	proof_received_at: Timestamp,
 ) -> Result<ReservedPayout, RewardsError> {
 	atomic!(
 		connection,
-		reserve_locked(rewards, chain_pool_id, attempt_id, account_id)
+		reserve_locked(
+			rewards,
+			chain_pool_id,
+			attempt_id,
+			account_id,
+			proof_received_at
+		)
 	)
+}
+
+/// Whether proof the server received at `proof_received_at` can take a payout
+/// at `now`.
+///
+/// Ending early moves `expires_at` to that moment, so proof already waiting
+/// for review or appeal keeps the refund delay it was promised. The program
+/// releases nothing from `refund_after` on.
+fn is_payable(pool: &RewardPoolRow, proof_received_at: Timestamp, now: Timestamp) -> bool {
+	matches!(
+		parse_status(&pool.status),
+		Some(RewardPoolStatus::Funded | RewardPoolStatus::Ended)
+	) && proof_received_at <= pool.expires_at
+		&& now < pool.refund_after
 }
 
 /// [`reserve_payout`]'s work, run while the pool row is locked for the rest of
@@ -580,6 +607,7 @@ async fn reserve_locked(
 	chain_pool_id: Uuid,
 	attempt_id: Uuid,
 	account_id: Uuid,
+	proof_received_at: Timestamp,
 ) -> Result<ReservedPayout, RewardsError> {
 	lock_wallet(connection, account_id).await?;
 	lock_pool(connection, chain_pool_id).await?;
@@ -600,7 +628,8 @@ async fn reserve_locked(
 		}
 		return Ok(reserved(&existing, pool.chain_pool_id));
 	}
-	if parse_status(&pool.status) != Some(RewardPoolStatus::Funded) {
+	let now = Utc::now();
+	if !is_payable(&pool, proof_received_at, now) {
 		return Err(RewardsError::Reward(RewardProblem::PoolEnded));
 	}
 	let wins = RewardPayoutRow::query()
@@ -631,7 +660,6 @@ async fn reserve_locked(
 	} else {
 		RewardPayoutStatus::Reserved
 	};
-	let now = Utc::now();
 	let action = ActionRow::get(connection, pool.action_id).await?;
 	pool.payouts_reserved = i64::from(index) + 1;
 	pool.updated_at = now;
@@ -851,12 +879,14 @@ async fn release_locked(
 			outcome: ReleaseOutcome::AlreadyReleased,
 		});
 	}
+	let stored_expiry = match parse_status(&pool.status) {
+		Some(RewardPoolStatus::Funded) => StoredExpiry::MatchedAtFunding,
+		Some(RewardPoolStatus::Ended) => StoredExpiry::SetByServer,
+		_ => return Err(RewardsError::Conflict("payoutClosed")),
+	};
 	if matches!(
 		status,
 		None | Some(RewardPayoutStatus::Failed | RewardPayoutStatus::Expired)
-	) || !matches!(
-		parse_status(&pool.status),
-		Some(RewardPoolStatus::Funded | RewardPoolStatus::Ended)
 	) || payout.payable_until <= Utc::now()
 		|| pool.refund_after <= Utc::now()
 	{
@@ -925,6 +955,7 @@ async fn release_locked(
 	let payout_index = u16::try_from(payout.payout_index).unwrap_or(u16::MAX);
 	let mut outcome = decide::decide_release(&decide::ReleaseInput {
 		expected,
+		stored_expiry,
 		finalized,
 		confirmed,
 		vault,
@@ -1696,4 +1727,56 @@ fn parse_cluster(value: &str) -> Option<RewardCluster> {
 
 fn parse_recurrence(value: &str) -> Option<ActionRecurrence> {
 	serde_json::from_value(serde_json::Value::String(value.to_owned())).ok()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn pool(status: &str, expires_at: Timestamp, refund_after: Timestamp) -> RewardPoolRow {
+		RewardPoolRow {
+			id: leptoskit_db::Id::from_uuid(Uuid::nil()),
+			action_id: leptoskit_db::Id::from_uuid(Uuid::nil()),
+			creator_id: Uuid::nil(),
+			chain_pool_id: Uuid::nil(),
+			status: status.to_owned(),
+			cluster: "devnet".to_owned(),
+			mint: String::new(),
+			token_symbol: "USDC".to_owned(),
+			decimals: 6,
+			amount_per_payout: 1,
+			max_payouts: 1,
+			max_wins_per_account: 1,
+			payouts_reserved: 0,
+			payouts_released: 0,
+			expires_at,
+			refund_after,
+			refund_delay_days: 3,
+			creator_wallet: None,
+			escrow_address: None,
+			funding_signature: None,
+			funded_at: None,
+			arbiter_address: String::new(),
+			created_at: expires_at,
+			updated_at: expires_at,
+		}
+	}
+
+	#[test]
+	fn the_end_includes_its_own_moment_and_the_refund_date_does_not() {
+		let tick = Duration::milliseconds(1);
+		let end = Utc::now();
+		let refund = end + Duration::days(3);
+		for status in ["funded", "ended"] {
+			let pool = pool(status, end, refund);
+			assert!(is_payable(&pool, end - tick, end));
+			assert!(is_payable(&pool, end, refund - tick));
+			assert!(!is_payable(&pool, end + tick, end + tick));
+			assert!(!is_payable(&pool, end, refund));
+			assert!(!is_payable(&pool, end, refund + tick));
+		}
+		for status in ["draft", "awaitingFunding", "closed", "", "Funded"] {
+			assert!(!is_payable(&pool(status, end, refund), end - tick, end));
+		}
+	}
 }
