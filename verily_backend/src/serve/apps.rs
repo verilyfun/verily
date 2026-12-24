@@ -1,42 +1,38 @@
-//! Verily Apps partner management, account linking, and partner-initiated
-//! verification request operations on the app's RPC server.
+//! Verily Apps partner management and account linking on the app's RPC server.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Duration;
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
+use leptoskit_db::DbError;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use rand::RngCore;
 use sha2::Digest;
 use sha2::Sha256;
 use verily_api::AppLinkRedirect;
 use verily_api::AppLinkView;
-use verily_api::ProofNeed;
-use verily_api::VerificationRequestView;
 use verily_api::VerilyAppCreated;
 use verily_api::VerilyAppDeliveryRow as VerilyAppDeliveryDto;
 use verily_api::VerilyAppKey;
 use verily_api::VerilyAppKeyRotated;
 use verily_api::VerilyAppRow as VerilyAppDto;
 use verily_api::VerilyAppSecretRotated;
-use verily_rewards::schema::ActionRow;
 use verily_verification::asn1::hex_lower;
 
 use super::backend;
-use super::catalogue::{is_open, place_for};
 use super::db;
-use super::is_action_safety_held;
 use super::me;
+use super::moderation::held_targets;
 use super::parse_id;
-use super::proof_kind;
 use super::require_active;
-use super::requirements;
 use super::signed_in;
 use crate::partner_http::validate_outbound_url;
-use crate::schema::Attempt;
+use crate::schema::AccountClosureRow;
 use crate::schema::NewVerilyAppKeyRow;
 use crate::schema::NewVerilyAppLinkCodeRow;
 use crate::schema::NewVerilyAppRedirectUriRow;
@@ -473,7 +469,7 @@ pub async fn decide_app_link(
 }
 
 // Serializing a parsed URL would normalize the registered spelling.
-fn registered_return(mut redirect_to: String, params: &str) -> AppLinkRedirect {
+pub(super) fn registered_return(mut redirect_to: String, params: &str) -> AppLinkRedirect {
 	match redirect_to.split_once('?') {
 		None => redirect_to.push('?'),
 		Some((_, "")) => {}
@@ -486,7 +482,7 @@ fn registered_return(mut redirect_to: String, params: &str) -> AppLinkRedirect {
 
 // Auth normally exposes only the caller's own account. Read only the
 // eligibility of the two accounts involved, never the partner's profile.
-const ACCOUNT_CHECK: &str = "check account status for a registered app link";
+pub(super) const ACCOUNT_CHECK: &str = "check account status for a registered app link";
 
 pub(super) async fn check_accounts(
 	system: &impl Read,
@@ -505,6 +501,38 @@ pub(super) async fn check_accounts(
 		return Err(rpc::Error::forbidden("accountUnavailable"));
 	}
 	Ok(())
+}
+
+/// Whether an App is in use: its owner has not revoked it or closed their
+/// account, and staff are not holding it.
+pub(crate) async fn in_use(connection: &impl Read, app: &VerilyAppRow) -> Result<bool, DbError> {
+	Ok(app.active
+		&& !AccountClosureRow::query()
+			.filter(|row| row.account_id.eq(app.owner_id))
+			.exists(connection)
+			.await?
+		&& held_targets(connection, "app", [app.id.to_string()])
+			.await?
+			.is_empty())
+}
+
+/// Whether an App's keys still speak for it, which ends when Verily disables
+/// its owner's account too. No one is signed in when an App calls, so the
+/// account table's own rule would hide the owner.
+pub(crate) async fn keys_work(connection: &impl Read, app: &VerilyAppRow) -> Result<bool, DbError> {
+	let enabled = connection
+		.fetch(Statement::new(
+			format!(
+				"SELECT 1 FROM {} WHERE id = $1 AND (disabled_at IS NULL OR disabled_until <= $2)",
+				super::accounts_table(connection.dialect())
+			),
+			vec![
+				Value::Uuid(app.owner_id.uuid()),
+				Value::Timestamp(Utc::now()),
+			],
+		))
+		.await?;
+	Ok(!enabled.is_empty() && in_use(connection, app).await?)
 }
 
 /// Repeat the same checks at redemption, using only the grant's participant.
@@ -531,9 +559,13 @@ async fn link_partner(
 	state: Option<&str>,
 ) -> rpc::Result<VerilyAppRow> {
 	require_active(connection, participant).await?;
+	// The phones refuse to open an address with an encoded backslash.
 	if !safe_callback(uri)
 		|| state.is_some_and(|value| {
-			!(1..=256).contains(&value.len()) || !value.bytes().all(|b| matches!(b, b' '..=b'~'))
+			!(1..=256).contains(&value.len())
+				|| !value
+					.bytes()
+					.all(|b| matches!(b, b' '..=b'~') && b != b'\\')
 		}) {
 		return Err(rpc::Error::invalid("invalidRequest"));
 	}
@@ -555,10 +587,10 @@ async fn link_partner(
 	.await
 	.map_err(db)?
 	.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	if !app.active || app.name.chars().any(unsafe_display_char) {
+	require_active(connection, app.owner_id).await?;
+	if !in_use(connection, &app).await? || app.name.chars().any(unsafe_display_char) {
 		return Err(rpc::Error::forbidden("appInactive"));
 	}
-	require_active(connection, app.owner_id).await?;
 	if !VerilyAppRedirectUriRow::query()
 		.filter(|r| r.app_id.eq(app.id) & r.uri.eq(uri.to_owned()))
 		.exists(connection)
@@ -676,34 +708,25 @@ pub async fn revoke_app_link(cx: &rpc::MutationCx, app_id: String) -> rpc::Resul
 	for mut link in links {
 		link.delete(cx.tx()).await.map_err(db)?;
 	}
+	// A later request must not let the App recognise this person again.
+	VerificationRequestRow::update()
+		.filter(|r| r.app_id.eq(aid) & r.participant_id.eq(Some(account)))
+		.set(|r| r.subject, None::<String>)
+		.run(cx.tx())
+		.await
+		.map_err(db)?;
 	Ok(true)
 }
 
-/// Request returns retain the HTTPS restriction, plus the registered link
-/// checks. Never let an existing query override the status Verily appends.
-pub(crate) async fn request_callback_registered(
+/// Whether a verification request may return to this address: one the App
+/// registered, that the phone can open, and whose own query can't be mistaken
+/// for what Verily adds.
+pub(crate) async fn return_registered(
 	connection: &impl Read,
 	app: Id<VerilyAppRow>,
 	uri: &str,
 ) -> Result<bool, leptoskit_db::DbError> {
-	if !uri.starts_with("https://")
-		|| !uri.is_ascii()
-		|| !safe_callback(uri)
-		|| !validate_outbound_url(uri).is_ok_and(|url| {
-			url.port().is_none()
-				&& url.domain().is_some_and(|host| {
-					host != "verily.fun"
-						&& host.contains('.')
-						&& !host.ends_with(".localhost")
-						&& !host.ends_with('.')
-				})
-				&& !url.query_pairs().any(|(key, _)| {
-					matches!(
-						key.trim().to_ascii_lowercase().as_str(),
-						"status" | "request_id"
-					)
-				})
-		}) {
+	if !returnable(uri) {
 		return Ok(false);
 	}
 	VerilyAppRedirectUriRow::query()
@@ -712,239 +735,17 @@ pub(crate) async fn request_callback_registered(
 		.await
 }
 
-async fn load_verification_request(
-	connection: &impl Read,
-	system: &impl Read,
-	caller: Id<AuthAccount>,
-	request_id: &str,
-) -> rpc::Result<(VerificationRequestRow, VerilyAppRow, ActionRow)> {
-	require_active(connection, caller).await?;
-	let id = Id::<VerificationRequestRow>::from_uuid(parse_id(request_id)?);
-	let mut row = VerificationRequestRow::query()
-		.filter(|r| r.id.eq(id))
-		.first(connection)
-		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	let app = VerilyAppRow::query()
-		.filter(|a| a.id.eq(row.app_id))
-		.first(connection)
-		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	check_accounts(system, caller, app.owner_id).await?;
-	require_active(connection, app.owner_id).await?;
-	if !app.active || app.name.chars().any(unsafe_display_char) {
-		return Err(rpc::Error::not_found("notFound"));
-	}
-	if let Some(uri) = &row.callback_url
-		&& !request_callback_registered(connection, app.id, uri)
-			.await
-			.map_err(db)?
-	{
-		row.callback_url = None;
-	}
-	let action = ActionRow::query()
-		.filter(|a| a.id.eq(row.action_id))
-		.first(connection)
-		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	if action.status == "draft"
-		|| (unclaimed(&row) && !is_open(&action, Utc::now()))
-		|| is_action_safety_held(connection, &action.id.to_string()).await?
-	{
-		return Err(rpc::Error::not_found("notFound"));
-	}
-	Ok((row, app, action))
-}
-
-fn unclaimed(row: &VerificationRequestRow) -> bool {
-	row.status == "open"
-		&& row.participant_id.is_none()
-		&& row.attempt_id.is_none()
-		&& row.receipt_jws.is_none()
-}
-
-/// A link grants a preview until someone accepts. Only the participant can
-/// read private fields or reopen a claimed request.
-pub async fn get_verification_request(
-	cx: &rpc::QueryCx,
-	request_id: String,
-) -> rpc::Result<VerificationRequestView> {
-	let viewer = me(cx.context())?;
-	let (row, app, action) = load_verification_request(
-		cx.db(),
-		&cx.db().connection().system(ACCOUNT_CHECK),
-		viewer,
-		&request_id,
-	)
-	.await?;
-	if row.participant_id != Some(viewer) && (!unclaimed(&row) || row.expires_at <= Utc::now()) {
-		return Err(rpc::Error::not_found("notFound"));
-	}
-	verification_request_dto(cx.db(), row, app, action, viewer).await
-}
-
-/// Binds the signed-in participant to an open verification request.
-pub async fn start_verification_request(
-	cx: &rpc::MutationCx,
-	request_id: String,
-) -> rpc::Result<VerificationRequestView> {
-	let participant = me(cx.context())?;
-	let (mut row, app, action) = load_verification_request(
-		cx.tx(),
-		&cx.tx().system(ACCOUNT_CHECK).map_err(db)?,
-		participant,
-		&request_id,
-	)
-	.await?;
-	if row.receipt_jws.is_some() {
-		return Err(rpc::Error::conflict("requestUnavailable"));
-	}
-	if row.expires_at <= Utc::now() {
-		return Err(rpc::Error::invalid("requestExpired"));
-	}
-	if row.status == "in_progress" && row.participant_id == Some(participant) {
-		return verification_request_dto(cx.tx(), row, app, action, participant).await;
-	}
-	if !unclaimed(&row) {
-		return Err(rpc::Error::conflict("requestUnavailable"));
-	}
-	let claimed_at = Utc::now();
-	let claimed = VerificationRequestRow::update()
-		.filter(|r| {
-			r.id.eq(row.id)
-				& r.status.eq("open")
-				& r.participant_id.is_null()
-				& r.attempt_id.is_null()
-				& r.receipt_jws.is_null()
-				& r.expires_at.gt(Utc::now())
-		})
-		.set(|r| r.participant_id, Some(participant))
-		.set(|r| r.status, "in_progress")
-		.run(cx.tx())
-		.await
-		.map_err(db)?;
-	if claimed != 1 {
-		return Err(rpc::Error::conflict("requestUnavailable"));
-	}
-	"in_progress".clone_into(&mut row.status);
-	row.participant_id = Some(participant);
-	row.updated_at = claimed_at;
-	verification_request_dto(cx.tx(), row, app, action, participant).await
-}
-
-/// Only the claimant can withdraw before submitting proof.
-pub async fn cancel_verification_request(
-	cx: &rpc::MutationCx,
-	request_id: String,
-) -> rpc::Result<VerificationRequestView> {
-	let caller = me(cx.context())?;
-	let (mut row, app, action) = load_verification_request(
-		cx.tx(),
-		&cx.tx().system(ACCOUNT_CHECK).map_err(db)?,
-		caller,
-		&request_id,
-	)
-	.await?;
-	if row.participant_id != Some(caller) {
-		return Err(rpc::Error::forbidden("forbidden"));
-	}
-	if participant_status(cx.tx(), &row, caller).await? != "in_progress" {
-		return Err(rpc::Error::conflict("requestUnavailable"));
-	}
-	let cancelled = VerificationRequestRow::update()
-		.filter(|r| {
-			r.id.eq(row.id)
-				& r.status.eq("in_progress")
-				& r.participant_id.eq(Some(caller))
-				& r.updated_at.eq(row.updated_at)
-				& r.receipt_jws.is_null()
-				& r.expires_at.gt(Utc::now())
-		})
-		.set(|r| r.status, "cancelled")
-		.run(cx.tx())
-		.await
-		.map_err(db)?;
-	if cancelled != 1 {
-		return Err(rpc::Error::conflict("requestUnavailable"));
-	}
-	"cancelled".clone_into(&mut row.status);
-	verification_request_dto(cx.tx(), row, app, action, caller).await
-}
-
-/// A personal decline leaves an unclaimed link untouched. Once claimed,
-/// only its participant may return, using the outcome read here, never a
-/// destination or a verdict from the phone.
-pub async fn return_verification_request(
-	cx: &rpc::MutationCx,
-	request_id: String,
-	declined: bool,
-) -> rpc::Result<AppLinkRedirect> {
-	let caller = me(cx.context())?;
-	let (row, _, _) = load_verification_request(
-		cx.tx(),
-		&cx.tx().system(ACCOUNT_CHECK).map_err(db)?,
-		caller,
-		&request_id,
-	)
-	.await?;
-	if row.expires_at <= Utc::now() {
-		return Err(rpc::Error::invalid("requestExpired"));
-	}
-	let status = if declined && unclaimed(&row) {
-		"declined"
-	} else if !declined && row.participant_id == Some(caller) {
-		match participant_status(cx.tx(), &row, caller).await? {
-			"verified" => "verified",
-			"rejected" => "rejected",
-			"pending_review" | "verifying" => "pending",
-			"cancelled" => "cancelled",
-			_ => return Err(rpc::Error::conflict("requestUnavailable")),
-		}
-	} else {
-		return Err(rpc::Error::conflict("requestUnavailable"));
-	};
-	let uri = row
-		.callback_url
-		.ok_or_else(|| rpc::Error::invalid("redirectUriNotAllowed"))?;
-	Ok(registered_return(uri, &format!("status={status}")))
-}
-
-/// Settlement attaches the attempt only on a final verdict. While waiting,
-/// show an in-time submission for this participant instead of restarting it.
-async fn participant_status<'a>(
-	connection: &impl Read,
-	row: &'a VerificationRequestRow,
-	viewer: Id<AuthAccount>,
-) -> rpc::Result<&'a str> {
-	if matches!(row.status.as_str(), "open" | "in_progress") && row.expires_at <= Utc::now() {
-		return Ok("expired");
-	}
-	if row.status == "in_progress"
-		&& row.participant_id == Some(viewer)
-		&& let Some(attempt) = Attempt::query()
-			.filter(|a| {
-				a.action_id.eq(row.action_id)
-					& a.participant_id.eq(viewer)
-					& a.submitted_at.gte(row.updated_at)
-					& a.submitted_at.lt(row.expires_at)
+fn returnable(uri: &str) -> bool {
+	safe_callback(uri)
+		&& verily_shared::return_address::phones_open(uri)
+		&& url::Url::parse(uri).is_ok_and(|parsed| {
+			!parsed.query_pairs().any(|(key, _)| {
+				matches!(
+					key.trim().to_ascii_lowercase().as_str(),
+					"status" | "request_id"
+				)
 			})
-			.order_by(|a| a.submitted_at.desc())
-			.first(connection)
-			.await
-			.map_err(db)?
-		&& row.attempt_id.is_none_or(|id| id == attempt.id)
-	{
-		match attempt.status.as_str() {
-			"pending_review" => return Ok("pending_review"),
-			"verifying" => return Ok("verifying"),
-			"capacity_reached" => return Ok("capacity_reached"),
-			_ => {}
-		}
-	}
-	Ok(&row.status)
+		})
 }
 
 async fn app_dto(connection: &impl Read, row: VerilyAppRow) -> Result<VerilyAppDto, rpc::Error> {
@@ -987,60 +788,6 @@ async fn app_dto(connection: &impl Read, row: VerilyAppRow) -> Result<VerilyAppD
 	})
 }
 
-async fn verification_request_dto(
-	connection: &impl Read,
-	row: VerificationRequestRow,
-	app: VerilyAppRow,
-	action: ActionRow,
-	viewer: Id<AuthAccount>,
-) -> Result<VerificationRequestView, rpc::Error> {
-	let proofs = requirements(&action)?
-		.into_iter()
-		.filter(|step| step.is_required)
-		.map(|step| {
-			let kind = proof_kind(step.kind);
-			ProofNeed {
-				id: step.id.to_string(),
-				title: step.title,
-				kind,
-				live: kind.needs_live_capture(),
-				// The action's own page shows these.
-				instructions: None,
-			}
-		})
-		.collect();
-	let is_participant = row.participant_id == Some(viewer);
-	let place_name = place_for(connection, row.action_id)
-		.await?
-		.map(|p| p.place_name)
-		.unwrap_or_default();
-	let status = participant_status(connection, &row, viewer)
-		.await?
-		.to_owned();
-	Ok(VerificationRequestView {
-		id: row.id.to_string(),
-		app_name: app.name,
-		action_id: row.action_id.to_string(),
-		action_title: action.title,
-		proofs,
-		place_name,
-		is_participant,
-		can_return: row.callback_url.is_some()
-			&& row.expires_at > Utc::now()
-			&& (is_participant || unclaimed(&row)),
-		status,
-		expires_at_unix: row.expires_at.timestamp(),
-		callback_url: row
-			.callback_url
-			.filter(|_| is_participant && row.expires_at > Utc::now()),
-		receipt_jws: row.receipt_jws.filter(|jws| {
-			is_participant
-				&& row.status == "verified"
-				&& crate::partner_http::shareable_receipt(jws, row.external_subject.as_deref())
-		}),
-	})
-}
-
 /// `vly_<16 hex>.<43 base64url>`. The part before the dot names the key and is
 /// safe to show; the part after it is the secret.
 fn generate_api_key() -> (String, String, String) {
@@ -1050,7 +797,7 @@ fn generate_api_key() -> (String, String, String) {
 	(raw, prefix, hash)
 }
 
-fn random_token(bytes_len: usize) -> String {
+pub(super) fn random_token(bytes_len: usize) -> String {
 	let mut buf = vec![0u8; bytes_len];
 	rand::thread_rng().fill_bytes(&mut buf);
 	URL_SAFE_NO_PAD.encode(buf)
@@ -1058,6 +805,7 @@ fn random_token(bytes_len: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+	use super::returnable;
 	use super::safe_callback;
 
 	#[test]
@@ -1105,6 +853,33 @@ mod tests {
 			"x://cb",
 		] {
 			assert!(!safe_callback(uri), "{uri}");
+		}
+	}
+	#[test]
+	fn a_request_returns_only_where_the_answer_cannot_be_confused() {
+		for uri in [
+			"https://example.test/done?order=7",
+			"com.example.app://verified",
+			"com.example.app:/return",
+		] {
+			assert!(returnable(uri), "{uri}");
+		}
+		for uri in [
+			"https://verily.fun/done",
+			"https://localhost/done",
+			"https://10.0.0.1/done",
+			"https://example.test:8443/done",
+			"https://example.test./done",
+			"https://exämple.test/done",
+			"https://example.test/done?status=verified",
+			"https://example.test/done?x=1&Request_ID=7",
+			"com.example.app://verified?status=declined",
+			"hiker://verified",
+			"com.apple.hiker://verified",
+			"com.example.app://verified:8080",
+			"com.example.app:verified",
+		] {
+			assert!(!returnable(uri), "{uri}");
 		}
 	}
 }

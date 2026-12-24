@@ -4657,7 +4657,17 @@
   "@approvePauseEffect": {
     "description": "What confirming does: the action is paused."
   },
-  "approveResumeEffect": "People can start it again right away.",
+  "approveOpensEffect": "It’s published now, and people can start it from {date}.",
+  "@approveOpensEffect": {
+    "description": "What confirming does, when the action has an opening time that is still to come.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "2027-01-31 09:00 UTC"
+      }
+    }
+  },
+  "approveResumeEffect": "People can start it again whenever it’s open.",
   "@approveResumeEffect": {
     "description": "What confirming does: the action is open again."
   },
@@ -4888,6 +4898,24 @@
   "approveResumed": "Open again",
   "@approveResumed": {
     "description": "The change was confirmed and the action is open."
+  },
+  "approvePublishedEarly": "It’s published",
+  "@approvePublishedEarly": {
+    "description": "The change was confirmed, and the action opens later."
+  },
+  "approveOpensDone": "People can start it from {date}.",
+  "@approveOpensDone": {
+    "description": "Below approvePublishedEarly.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "2027-01-31 09:00 UTC"
+      }
+    }
+  },
+  "approveNoPlace": "No place named",
+  "@approveNoPlace": {
+    "description": "In the place part of a change, when the action has no place name."
   },
   "approveLiveDone": "Everyone can see it now.",
   "@approveLiveDone": {
@@ -5361,7 +5389,7 @@
       }
     }
   },
-  "verifyRequestSharesResult": "The result can include when it was issued and IDs for the request, action and attempt. This request doesn’t share proof files or your exact location.",
+  "verifyRequestSharesResult": "Whether it passed, and when it was captured.",
   "@verifyRequestSharesResult": {
     "description": "What a signed receipt or result notification can contain."
   },
@@ -5389,9 +5417,9 @@
       }
     }
   },
-  "verifyRequestSharesSubject": "If {app} supplied an ID, Verily returns it. Otherwise, Verily can include an ID just for this app if you’ve linked it. Accepting doesn’t link your account.",
+  "verifyRequestSharesSubject": "A private ID made only for {app}. Never your name, email, or account.",
   "@verifyRequestSharesSubject": {
-    "description": "When an app-supplied or linked ID can be shared.",
+    "description": "The id an App gets for this person. It differs for every App.",
     "placeholders": {
       "app": {
         "type": "String",
@@ -5399,13 +5427,12 @@
       }
     }
   },
-  "verifyRequestExpires": "Answer by {time}",
-  "@verifyRequestExpires": {
-    "description": "When the request stops working.",
+  "verifyRequestTimeLeft": "{minutes, plural, =1{Answer within 1 minute} other{Answer within {minutes} minutes}}",
+  "@verifyRequestTimeLeft": {
+    "description": "How long the request still works.",
     "placeholders": {
-      "time": {
-        "type": "String",
-        "example": "3:42 PM"
+      "minutes": {
+        "type": "int"
       }
     }
   },
@@ -5587,7 +5614,7 @@
   "@verifyRequestDeclinedTitle": {
     "description": "Shown after turning a request down."
   },
-  "verifyRequestDeclinedBody": "You haven’t claimed this request. Returning to {app} tells them you declined. The request stays open.",
+  "verifyRequestDeclinedBody": "Nothing was shared. {app} will be told you declined.",
   "@verifyRequestDeclinedBody": {
     "description": "Shown after turning a request down.",
     "placeholders": {
@@ -5665,7 +5692,7 @@
   "@verifyRequestYouDeclinedTitle": {
     "description": "The person reopened a request they turned down earlier."
   },
-  "verifyRequestYouDeclinedBody": "Nothing was captured or shared with {app}. Ask {app} for a new request if you change your mind.",
+  "verifyRequestYouDeclinedBody": "Nothing was shared with {app}. Ask {app} for a new request if you change your mind.",
   "@verifyRequestYouDeclinedBody": {
     "description": "The person reopened a request they turned down earlier.",
     "placeholders": {

@@ -975,6 +975,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Set a screen lock on this phone, then try again.`
 	fn approve_needs_lock(&self) -> &'static str;
+	/// In the place part of a change, when the action has no place name.
+	///
+	/// `No place named`
+	fn approve_no_place(&self) -> &'static str;
 	/// The action pays nothing.
 	///
 	/// `No reward`
@@ -1011,6 +1015,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Opens {date}`
 	fn approve_opens(&self, date: &str) -> String;
+	/// Below approvePublishedEarly.
+	///
+	/// `People can start it from {date}.`
+	fn approve_opens_done(&self, date: &str) -> String;
+	/// What confirming does, when the action has an opening time that is still to come.
+	///
+	/// `It’s published now, and people can start it from {date}.`
+	fn approve_opens_effect(&self, date: &str) -> String;
 	/// The action was edited after the agent read it.
 	///
 	/// `The action changed since your agent prepared this`
@@ -1043,6 +1055,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It’s live`
 	fn approve_published(&self) -> &'static str;
+	/// The change was confirmed, and the action opens later.
+	///
+	/// `It’s published`
+	fn approve_published_early(&self) -> &'static str;
 	/// How long a recording has to be.
 	///
 	/// `{shortest} to {longest} seconds long`
@@ -1069,7 +1085,7 @@ pub trait Messages: Send + Sync {
 	fn approve_resume(&self) -> &'static str;
 	/// What confirming does: the action is open again.
 	///
-	/// `People can start it again right away.`
+	/// `People can start it again whenever it’s open.`
 	fn approve_resume_effect(&self) -> &'static str;
 	/// The change was confirmed and the action is open.
 	///
@@ -5621,7 +5637,7 @@ pub trait Messages: Send + Sync {
 	fn verify_request_decline_instead(&self) -> &'static str;
 	/// Shown after turning a request down.
 	///
-	/// `You haven’t claimed this request. Returning to {app} tells them you declined. The request stays open.`
+	/// `Nothing was shared. {app} will be told you declined.`
 	fn verify_request_declined_body(&self, app: &str) -> String;
 	/// Shown after turning a request down.
 	///
@@ -5635,10 +5651,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This request has expired`
 	fn verify_request_expired_title(&self) -> &'static str;
-	/// When the request stops working.
-	///
-	/// `Answer by {time}`
-	fn verify_request_expires(&self, time: &str) -> String;
 	/// Under the header: which App sent the request.
 	///
 	/// `From {app}`
@@ -5793,11 +5805,11 @@ pub trait Messages: Send + Sync {
 	fn verify_request_shares_place(&self) -> &'static str;
 	/// What a signed receipt or result notification can contain.
 	///
-	/// `The result can include when it was issued and IDs for the request, action and attempt. This request doesn’t share proof files or your exact location.`
+	/// `Whether it passed, and when it was captured.`
 	fn verify_request_shares_result(&self) -> &'static str;
-	/// When an app-supplied or linked ID can be shared.
+	/// The id an App gets for this person. It differs for every App.
 	///
-	/// `If {app} supplied an ID, Verily returns it. Otherwise, Verily can include an ID just for this app if you’ve linked it. Accepting doesn’t link your account.`
+	/// `A private ID made only for {app}. Never your name, email, or account.`
 	fn verify_request_shares_subject(&self, app: &str) -> String;
 	/// Skips an optional place check.
 	///
@@ -5835,13 +5847,17 @@ pub trait Messages: Send + Sync {
 	///
 	/// `What they asked for`
 	fn verify_request_their_words(&self) -> &'static str;
+	/// How long the request still works.
+	///
+	/// `{minutes, plural, =1{Answer within 1 minute} other{Answer within {minutes} minutes}}`
+	fn verify_request_time_left(&self, minutes: i64) -> String;
 	/// Retries the last step after a failure.
 	///
 	/// `Try again`
 	fn verify_request_try_again(&self) -> &'static str;
 	/// The person reopened a request they turned down earlier.
 	///
-	/// `Nothing was captured or shared with {app}. Ask {app} for a new request if you change your mind.`
+	/// `Nothing was shared with {app}. Ask {app} for a new request if you change your mind.`
 	fn verify_request_you_declined_body(&self, app: &str) -> String;
 	/// The person reopened a request they turned down earlier.
 	///
@@ -6660,6 +6676,9 @@ impl Messages for En {
 	fn approve_needs_lock(&self) -> &'static str {
 		"Set a screen lock on this phone, then try again."
 	}
+	fn approve_no_place(&self) -> &'static str {
+		"No place named"
+	}
 	fn approve_no_reward(&self) -> &'static str {
 		"No reward"
 	}
@@ -6687,6 +6706,12 @@ impl Messages for En {
 	fn approve_opens(&self, date: &str) -> String {
 		format!("Opens {date}")
 	}
+	fn approve_opens_done(&self, date: &str) -> String {
+		format!("People can start it from {date}.")
+	}
+	fn approve_opens_effect(&self, date: &str) -> String {
+		format!("It’s published now, and people can start it from {date}.")
+	}
 	fn approve_outdated(&self) -> &'static str {
 		"The action changed since your agent prepared this"
 	}
@@ -6711,6 +6736,9 @@ impl Messages for En {
 	fn approve_published(&self) -> &'static str {
 		"It’s live"
 	}
+	fn approve_published_early(&self) -> &'static str {
+		"It’s published"
+	}
 	fn approve_recording(&self, shortest: i64, longest: i64) -> String {
 		format!("{shortest} to {longest} seconds long")
 	}
@@ -6730,7 +6758,7 @@ impl Messages for En {
 		"Resume your action"
 	}
 	fn approve_resume_effect(&self) -> &'static str {
-		"People can start it again right away."
+		"People can start it again whenever it’s open."
 	}
 	fn approve_resumed(&self) -> &'static str {
 		"Open again"
@@ -10349,9 +10377,7 @@ impl Messages for En {
 		"Cancel this request"
 	}
 	fn verify_request_declined_body(&self, app: &str) -> String {
-		format!(
-			"You haven’t claimed this request. Returning to {app} tells them you declined. The request stays open."
-		)
+		format!("Nothing was shared. {app} will be told you declined.")
 	}
 	fn verify_request_declined_title(&self) -> &'static str {
 		"Request declined"
@@ -10361,9 +10387,6 @@ impl Messages for En {
 	}
 	fn verify_request_expired_title(&self) -> &'static str {
 		"This request has expired"
-	}
-	fn verify_request_expires(&self, time: &str) -> String {
-		format!("Answer by {time}")
 	}
 	fn verify_request_from(&self, app: &str) -> String {
 		format!("From {app}")
@@ -10503,12 +10526,10 @@ impl Messages for En {
 		"Whether you were inside their place. Never where you were."
 	}
 	fn verify_request_shares_result(&self) -> &'static str {
-		"The result can include when it was issued and IDs for the request, action and attempt. This request doesn’t share proof files or your exact location."
+		"Whether it passed, and when it was captured."
 	}
 	fn verify_request_shares_subject(&self, app: &str) -> String {
-		format!(
-			"If {app} supplied an ID, Verily returns it. Otherwise, Verily can include an ID just for this app if you’ve linked it. Accepting doesn’t link your account."
-		)
+		format!("A private ID made only for {app}. Never your name, email, or account.")
 	}
 	fn verify_request_skip_place(&self) -> &'static str {
 		"Continue without it"
@@ -10541,12 +10562,19 @@ impl Messages for En {
 	fn verify_request_their_words(&self) -> &'static str {
 		"What they asked for"
 	}
+	fn verify_request_time_left(&self, minutes: i64) -> String {
+		if minutes == 1 {
+			"Answer within 1 minute".to_owned()
+		} else {
+			format!("Answer within {minutes} minutes")
+		}
+	}
 	fn verify_request_try_again(&self) -> &'static str {
 		"Try again"
 	}
 	fn verify_request_you_declined_body(&self, app: &str) -> String {
 		format!(
-			"Nothing was captured or shared with {app}. Ask {app} for a new request if you change your mind."
+			"Nothing was shared with {app}. Ask {app} for a new request if you change your mind."
 		)
 	}
 	fn verify_request_you_declined_title(&self) -> &'static str {

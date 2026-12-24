@@ -5,9 +5,12 @@
 mod actions;
 mod address;
 pub(crate) mod confirmation;
+mod verification;
 
 pub use address::validate_outbound_url;
 pub(crate) use confirmation::ConfirmationBody;
+use confirmation::fresh_timestamp;
+use confirmation::problem;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -46,7 +49,6 @@ use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
 use rand::Rng as _;
 use serde::Deserialize;
-use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 use verily_rewards::schema::ActionRow;
@@ -55,9 +57,7 @@ use verily_verification::storage::EvidenceStore;
 use verily_verification::storage::LocalEvidenceQuery;
 
 use crate::schema::EvidenceUploadReservationRow;
-use crate::schema::NewVerificationRequestRow;
 use crate::schema::NewVerilyAppLinkRow;
-use crate::schema::VerificationRequestRow;
 use crate::schema::VerilyAppKeyRow;
 use crate::schema::VerilyAppLinkCodeRow;
 use crate::schema::VerilyAppRow;
@@ -69,13 +69,12 @@ type HmacSha256 = Hmac<Sha256>;
 /// How long an App has to answer one call, resolving its host included.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Ed25519 JWS receipt signer supporting active key + retired verification keys
-/// published at `/.well-known/jwks.json`.
+/// Signs receipts with one Ed25519 key, and publishes it with every retired
+/// key at `/.well-known/jwks.json`, so older receipts keep verifying.
 #[derive(Clone)]
 pub struct ReceiptSigner {
-	kid: String,
 	signing_key: SigningKey,
-	retired_public_keys: Vec<(String, VerifyingKey)>,
+	retired: Vec<VerifyingKey>,
 }
 
 impl ReceiptSigner {
@@ -86,30 +85,22 @@ impl ReceiptSigner {
 	/// Deterministic development signer for debug/test hosts without secrets.
 	#[must_use]
 	pub fn development() -> Self {
-		Self::from_seed(
-			"verily-dev-ed25519-1".to_owned(),
-			Self::DEVELOPMENT_SEED,
-			Vec::new(),
-		)
+		Self::from_seed(Self::DEVELOPMENT_SEED, Vec::new())
 	}
 
-	/// Builds a signer from a 32-byte Ed25519 seed (e.g. decoded from
-	/// `VERILY_RECEIPT_SIGNING_PRIVATE_KEY`).
+	/// Builds a signer from a 32-byte Ed25519 seed and the public keys that
+	/// signed before it.
 	#[must_use]
-	pub fn from_seed(
-		kid: String,
-		seed: [u8; 32],
-		retired_public_keys: Vec<(String, VerifyingKey)>,
-	) -> Self {
+	pub fn from_seed(seed: [u8; 32], retired: Vec<VerifyingKey>) -> Self {
 		Self {
-			kid,
 			signing_key: SigningKey::from_bytes(&seed),
-			retired_public_keys,
+			retired,
 		}
 	}
 
 	/// The signer `VERILY_RECEIPT_SIGNING_PRIVATE_KEY` names: a 32-byte seed in
-	/// any base64 form, since secret managers write the padded one.
+	/// any base64 form, since secret managers write the padded one. The keys it
+	/// replaced are in `VERILY_RECEIPT_RETIRED_PUBLIC_KEYS`, split by commas.
 	///
 	/// Unset is `None`, and no receipts are signed. A value that is set but
 	/// cannot be used is an error, so a server never drops receipts silently.
@@ -117,25 +108,24 @@ impl ReceiptSigner {
 		env_map: &std::collections::HashMap<String, String>,
 		production: bool,
 	) -> Result<Option<Self>, &'static str> {
-		let value = |name: &str| {
-			env_map
-				.get(name)
-				.map(|value| value.trim())
-				.filter(|value| !value.is_empty())
-		};
-		let Some(raw) = value("VERILY_RECEIPT_SIGNING_PRIVATE_KEY") else {
+		let value = |name: &str| env_map.get(name).map_or("", |value| value.trim());
+		let raw = value("VERILY_RECEIPT_SIGNING_PRIVATE_KEY");
+		if raw.is_empty() {
 			return Ok(None);
-		};
-		let seed: [u8; 32] = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
-			.iter()
-			.find_map(|engine| engine.decode(raw).ok())
-			.and_then(|bytes| bytes.try_into().ok())
+		}
+		let seed = key_bytes(raw)
 			.ok_or("VERILY_RECEIPT_SIGNING_PRIVATE_KEY must encode exactly 32 bytes in base64")?;
 		if production && (seed == Self::DEVELOPMENT_SEED || seed == Self::TEST_SEED) {
 			return Err("VERILY_RECEIPT_SIGNING_PRIVATE_KEY must not use a public default");
 		}
-		let kid = value("VERILY_RECEIPT_SIGNING_KEY_ID").unwrap_or("verily-ed25519-1");
-		Ok(Some(Self::from_seed(kid.to_owned(), seed, Vec::new())))
+		let retired = value("VERILY_RECEIPT_RETIRED_PUBLIC_KEYS")
+			.split(',')
+			.map(str::trim)
+			.filter(|key| !key.is_empty())
+			.map(|key| VerifyingKey::from_bytes(&key_bytes(key)?).ok())
+			.collect::<Option<Vec<_>>>()
+			.ok_or("VERILY_RECEIPT_RETIRED_PUBLIC_KEYS must hold Ed25519 public keys in base64")?;
+		Ok(Some(Self::from_seed(seed, retired)))
 	}
 
 	/// Signs a compact `EdDSA` (Ed25519) JWS over `claims`.
@@ -144,7 +134,7 @@ impl ReceiptSigner {
 		let header = serde_json::json!({
 			"alg": "EdDSA",
 			"typ": "JWT",
-			"kid": self.kid,
+			"kid": key_id(&self.signing_key.verifying_key()),
 		});
 		let h = URL_SAFE_NO_PAD.encode(header.to_string().as_bytes());
 		let p = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
@@ -154,26 +144,45 @@ impl ReceiptSigner {
 		format!("{signing_input}.{s}")
 	}
 
-	/// Public JWKS document advertising the active key plus any retired keys.
+	/// The public keys that verify receipts: the active one, then the retired.
 	#[must_use]
 	pub fn jwks(&self) -> serde_json::Value {
-		let mut keys = Vec::with_capacity(1 + self.retired_public_keys.len());
-		keys.push(jwk_entry(&self.kid, &self.signing_key.verifying_key()));
-		for (kid, vk) in &self.retired_public_keys {
-			keys.push(jwk_entry(kid, vk));
+		let active = self.signing_key.verifying_key();
+		let mut keys = vec![jwk(&active)];
+		for retired in &self.retired {
+			let entry = jwk(retired);
+			if !keys.contains(&entry) {
+				keys.push(entry);
+			}
 		}
 		serde_json::json!({ "keys": keys })
 	}
 }
 
-fn jwk_entry(kid: &str, vk: &VerifyingKey) -> serde_json::Value {
+/// 32 bytes in any base64 form.
+fn key_bytes(value: &str) -> Option<[u8; 32]> {
+	[STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
+		.iter()
+		.find_map(|engine| engine.decode(value).ok())?
+		.try_into()
+		.ok()
+}
+
+/// The RFC 7638 thumbprint, so a key's id follows from the key itself.
+fn key_id(key: &VerifyingKey) -> String {
+	let x = URL_SAFE_NO_PAD.encode(key.to_bytes());
+	let canonical = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x}"}}"#);
+	URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()))
+}
+
+fn jwk(key: &VerifyingKey) -> serde_json::Value {
 	serde_json::json!({
 		"kty": "OKP",
 		"crv": "Ed25519",
 		"alg": "EdDSA",
 		"use": "sig",
-		"kid": kid,
-		"x": URL_SAFE_NO_PAD.encode(vk.to_bytes()),
+		"kid": key_id(key),
+		"x": URL_SAFE_NO_PAD.encode(key.to_bytes()),
 	})
 }
 
@@ -416,13 +425,10 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 		)
 		.route("/api/v1/actions/{action_id}/pause", post(actions::pause))
 		.route("/api/v1/links/exchange", post(post_link_exchange))
-		.route(
-			"/api/v1/verification-requests",
-			post(post_verification_request),
-		)
+		.route("/api/v1/verification-requests", post(verification::create))
 		.route(
 			"/api/v1/verification-requests/{request_id}/receipt",
-			get(get_verification_receipt),
+			post(verification::receipt),
 		)
 		.route(
 			"/_verily/local-evidence/{*path}",
@@ -501,7 +507,10 @@ async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyA
 		.await
 		.map_err(|error| database_status(&error))?
 		.ok_or(StatusCode::UNAUTHORIZED)?;
-	if !app.active {
+	if !crate::serve::keys_work(db, &app)
+		.await
+		.map_err(|error| database_status(&error))?
+	{
 		return Err(StatusCode::FORBIDDEN);
 	}
 	Ok(app)
@@ -587,11 +596,34 @@ fn external_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>
 }
 
 fn invalid_grant() -> Response {
-	(
+	problem(
 		StatusCode::BAD_REQUEST,
-		Json(serde_json::json!({"error": "invalid_grant"})),
+		"invalid_grant",
+		"The code is wrong, used or expired.",
 	)
-		.into_response()
+}
+
+/// The App whose live key and current clock a request carries, or the answer
+/// that refuses it. A revoked App gets the same answer as a wrong key.
+async fn calling_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyAppRow, Box<Response>> {
+	let app = authenticate_app(db, headers)
+		.await
+		.map_err(|status| match status {
+			StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => problem(
+				StatusCode::UNAUTHORIZED,
+				"invalid_credentials",
+				"The API key is missing, wrong or revoked.",
+			),
+			status => status.into_response(),
+		})?;
+	if !fresh_timestamp(headers) {
+		return Err(Box::new(problem(
+			StatusCode::UNAUTHORIZED,
+			"invalid_timestamp",
+			"Verily-Timestamp must be Unix seconds within 5 minutes of now.",
+		)));
+	}
+	Ok(app)
 }
 
 async fn post_link_exchange(
@@ -599,9 +631,9 @@ async fn post_link_exchange(
 	headers: HeaderMap,
 	body: Result<Json<LinkExchangeBody>, JsonRejection>,
 ) -> Response {
-	let app = match authenticate_app(&state.db, &headers).await {
+	let app = match calling_app(&state.db, &headers).await {
 		Ok(app) => app,
-		Err(status) => return status.into_response(),
+		Err(refused) => return *refused,
 	};
 	let Ok(Json(body)) = body else {
 		return invalid_grant();
@@ -657,10 +689,9 @@ async fn exchange_grant(
 		return Err(invalid());
 	}
 	let existing = links.pop();
-	let subject = existing
-		.as_ref()
-		.and_then(|link| link.subject.clone())
-		.unwrap_or_else(|| format!("vls_{}", URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>())));
+	// The same id the App already knows from this person's receipts.
+	let subject =
+		crate::serve::verification_requests::pairwise_subject(&tx, app_id, code.account_id).await?;
 	let now = Utc::now();
 	let claimed = VerilyAppLinkCodeRow::update()
 		.filter(|r| r.id.eq(code.id) & r.exchanged_at.is_null() & r.expires_at.gt(now))
@@ -701,174 +732,6 @@ async fn exchange_grant(
 		response["externalUserId"] = id.clone().into();
 	}
 	Ok(response)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateVerificationRequestBody {
-	action_id: String,
-	external_subject: Option<String>,
-	callback_url: Option<String>,
-	ttl_seconds: Option<i64>,
-}
-
-async fn post_verification_request(
-	State(state): State<Arc<HttpState>>,
-	headers: HeaderMap,
-	Json(body): Json<CreateVerificationRequestBody>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-	let app = authenticate_app(&state.db, &headers).await?;
-	let action_uuid: uuid::Uuid = body
-		.action_id
-		.parse()
-		.map_err(|_| StatusCode::BAD_REQUEST)?;
-	if let Some(cb) = &body.callback_url
-		&& !crate::serve::request_callback_registered(&state.db, app.id, cb)
-			.await
-			.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-	{
-		return Err(StatusCode::BAD_REQUEST);
-	}
-	let ttl = body.ttl_seconds.unwrap_or(3600).clamp(60, 86_400);
-	let expires_at = Utc::now() + chrono::Duration::seconds(ttl);
-	let row = NewVerificationRequestRow {
-		app_id: app.id,
-		action_id: Id::<ActionRow>::from_uuid(action_uuid),
-		participant_id: None,
-		attempt_id: None,
-		external_subject: body.external_subject,
-		callback_url: body.callback_url,
-		status: "open".to_owned(),
-		receipt_jws: None,
-		expires_at,
-	}
-	.insert(&state.db)
-	.await
-	.map_err(|_| StatusCode::BAD_REQUEST)?;
-
-	Ok(Json(serde_json::json!({
-		"id": row.id.to_string(),
-		"url": format!("/r/{}", row.id),
-		"expiresAt": expires_at.to_rfc3339(),
-	})))
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ReceiptResponse {
-	request_id: String,
-	status: String,
-	receipt: String,
-}
-
-/// A verification alone never creates an account link. Both signing paths
-/// omit the claim when the App provided no subject and has no pairwise ID.
-pub(crate) async fn set_receipt_subject(
-	connection: &impl Read,
-	request: &VerificationRequestRow,
-	claims: &mut serde_json::Value,
-) -> Result<(), leptoskit_db::DbError> {
-	let subject = if let Some(external) = &request.external_subject {
-		Some(external.clone())
-	} else if let Some(account) = request.participant_id {
-		VerilyAppLinkRow::query()
-			.filter(|r| {
-				r.app_id.eq(request.app_id) & r.account_id.eq(account) & r.subject.is_not_null()
-			})
-			.first(connection)
-			.await?
-			.and_then(|link| link.subject)
-	} else {
-		None
-	};
-	if let Some(subject) = subject {
-		claims["sub"] = subject.into();
-	}
-	Ok(())
-}
-
-/// Disclosure check only, never authentication. Keep already signed bytes
-/// intact, but withhold historical fallback receipts containing account IDs.
-pub(crate) fn shareable_receipt(jws: &str, external: Option<&str>) -> bool {
-	let Some(claims) = jws
-		.split('.')
-		.nth(1)
-		.and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
-		.and_then(|bytes| {
-			serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).ok()
-		})
-	else {
-		return false;
-	};
-	match claims.get("sub") {
-		None => true,
-		Some(serde_json::Value::String(sub)) => {
-			external == Some(sub.as_str())
-				|| sub.strip_prefix("vls_").is_some_and(|value| {
-					URL_SAFE_NO_PAD
-						.decode(value)
-						.is_ok_and(|bytes| bytes.len() == 16)
-				})
-		}
-		Some(_) => false,
-	}
-}
-
-async fn get_verification_receipt(
-	State(state): State<Arc<HttpState>>,
-	headers: HeaderMap,
-	Path(request_id): Path<String>,
-) -> Result<Json<ReceiptResponse>, StatusCode> {
-	let app = authenticate_app(&state.db, &headers).await?;
-	let req_uuid: uuid::Uuid = request_id.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
-	let row = VerificationRequestRow::query()
-		.filter(|r| {
-			r.id.eq(Id::<VerificationRequestRow>::from_uuid(req_uuid)) & r.app_id.eq(app.id)
-		})
-		.first(&state.db)
-		.await
-		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-		.ok_or(StatusCode::NOT_FOUND)?;
-	if row.status != "verified" {
-		return Err(StatusCode::CONFLICT);
-	}
-	let receipt = if let Some(existing) = &row.receipt_jws {
-		if !shareable_receipt(existing, row.external_subject.as_deref()) {
-			return Err(StatusCode::CONFLICT);
-		}
-		existing.clone()
-	} else {
-		let Some(signer) = &state.backend.0.receipt_signer else {
-			return Err(StatusCode::SERVICE_UNAVAILABLE);
-		};
-		let mut claims = serde_json::json!({
-			"iss": "https://verily.fun",
-			"aud": app.slug,
-			"jti": row.id.to_string(),
-			"actionId": row.action_id.to_string(),
-			"status": "verified",
-			"iat": Utc::now().timestamp(),
-		});
-		set_receipt_subject(&state.db, &row, &mut claims)
-			.await
-			.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-		let jws = signer.sign_jws(&claims);
-		let stored = VerificationRequestRow::update()
-			.filter(|r| r.id.eq(row.id) & r.status.eq("verified") & r.receipt_jws.is_null())
-			.set(|r| r.receipt_jws, Some(jws.clone()))
-			.run(&state.db)
-			.await
-			.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-		if stored != 1 {
-			return Err(StatusCode::CONFLICT);
-		}
-		jws
-	};
-	Ok(Json(ReceiptResponse {
-		request_id: row.id.to_string(),
-		status: row.status,
-		receipt,
-	}))
 }
 
 async fn private_evidence_response(mut response: Response) -> Response {
@@ -958,16 +821,81 @@ async fn get_local_evidence(
 mod tests {
 	use super::*;
 
+	/// What an App does: find the key by `kid`, then check the signature.
+	fn verifies(token: &str, jwks: &serde_json::Value) -> bool {
+		let (signed, signature) = token.rsplit_once('.').unwrap();
+		let header = URL_SAFE_NO_PAD
+			.decode(signed.split('.').next().unwrap())
+			.unwrap();
+		let header: serde_json::Value = serde_json::from_slice(&header).unwrap();
+		assert_eq!(
+			(&header["alg"], &header["typ"]),
+			(&"EdDSA".into(), &"JWT".into())
+		);
+		let signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+		let signature = ed25519_dalek::Signature::from_slice(&signature).unwrap();
+		jwks["keys"].as_array().unwrap().iter().any(|key| {
+			let x = key_bytes(key["x"].as_str().unwrap()).unwrap();
+			key["kid"] == header["kid"]
+				&& VerifyingKey::from_bytes(&x)
+					.unwrap()
+					.verify_strict(signed.as_bytes(), &signature)
+					.is_ok()
+		})
+	}
+
 	#[test]
-	fn receipt_signer_produces_verifiable_eddsa_jws_and_jwks() {
-		let signer = ReceiptSigner::development();
-		let jwks = signer.jwks();
-		let keys = jwks["keys"].as_array().unwrap();
-		assert_eq!(keys.len(), 1);
-		assert_eq!(keys[0]["crv"], "Ed25519");
-		let token = signer.sign_jws(&serde_json::json!({ "status": "verified" }));
-		let parts: Vec<&str> = token.split('.').collect();
-		assert_eq!(parts.len(), 3);
+	fn receipts_signed_before_a_rotation_keep_verifying() {
+		let claims = serde_json::json!({ "status": "verified" });
+		let old = ReceiptSigner::from_seed([7; 32], Vec::new());
+		let token = old.sign_jws(&claims);
+		assert!(verifies(&token, &old.jwks()));
+
+		let retired = old.signing_key.verifying_key();
+		let settings = std::collections::HashMap::from([
+			(
+				"VERILY_RECEIPT_SIGNING_PRIVATE_KEY".to_owned(),
+				STANDARD.encode([8; 32]),
+			),
+			(
+				"VERILY_RECEIPT_RETIRED_PUBLIC_KEYS".to_owned(),
+				format!(
+					"{0}, {1},",
+					STANDARD.encode(retired.to_bytes()),
+					URL_SAFE_NO_PAD.encode(retired.to_bytes())
+				),
+			),
+		]);
+		let new = ReceiptSigner::configured(&settings, true).unwrap().unwrap();
+		let jwks = new.jwks();
+		assert_eq!(jwks["keys"].as_array().unwrap().len(), 2);
+		assert!(verifies(&token, &jwks));
+		assert!(verifies(&new.sign_jws(&claims), &jwks));
+		assert!(!verifies(&new.sign_jws(&claims), &old.jwks()));
+	}
+
+	#[test]
+	fn a_key_id_is_the_rfc_7638_thumbprint() {
+		// The key and thumbprint printed in RFC 8037, appendix A.3.
+		let key = key_bytes("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo").unwrap();
+		let key = VerifyingKey::from_bytes(&key).unwrap();
+		assert_eq!(key_id(&key), "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k");
+	}
+
+	#[test]
+	fn an_unusable_retired_key_stops_the_server() {
+		let settings = std::collections::HashMap::from([
+			(
+				"VERILY_RECEIPT_SIGNING_PRIVATE_KEY".to_owned(),
+				STANDARD.encode([8; 32]),
+			),
+			(
+				"VERILY_RECEIPT_RETIRED_PUBLIC_KEYS".to_owned(),
+				"short".to_owned(),
+			),
+		]);
+		let error = ReceiptSigner::configured(&settings, true).err().unwrap();
+		assert!(error.contains("VERILY_RECEIPT_RETIRED_PUBLIC_KEYS"));
 	}
 
 	#[test]
