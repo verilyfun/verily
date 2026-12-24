@@ -87,10 +87,16 @@ use crate::serve::external::{self, AppDecision, PULL_LIFETIME};
 use crate::webhook::{OVERLAP, WebhookKeys, WebhookMaster};
 use replayed::Replayed;
 
-/// Evidence originals are deleted 7 days after submission once settled.
+/// Stored proof is deleted this long after it came in, unless somebody still
+/// needs it.
 pub(crate) const STANDARD_EVIDENCE_RETENTION_DAYS: i64 = 7;
-/// Open appeals extend raw evidence retention to 30 days so human reviewers can inspect proof.
-const APPEAL_EVIDENCE_RETENTION_DAYS: i64 = 30;
+/// The longest an open appeal or an unfinished attempt can keep it.
+const LONGEST_EVIDENCE_RETENTION_DAYS: i64 = 30;
+/// Proof the retention sweep reads at once.
+const RETENTION_PAGE: u64 = 100;
+/// Proof one retention sweep deletes, so that a long backlog can't hold up the
+/// rest of the maintenance.
+const PURGED_AT_ONCE: usize = 500;
 /// A request an agent made is deleted 30 days after its time to confirm ran out.
 const AGENT_REQUEST_RETENTION_DAYS: i64 = 30;
 
@@ -189,15 +195,13 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 	}
 
 	for mut row in ActionQrChallengeRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.expires_at.lt(now) & r.consumed_at.is_null())
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.consumed_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_qr_challenges += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_qr_challenges += 1;
 	}
 
 	for mut row in WalletLinkChallengeRow::query()
@@ -1319,97 +1323,125 @@ pub async fn run_pull_check_sweep(db: &Db, backend: &BackendHandle) -> Result<us
 	Ok(checked)
 }
 
-/// Deletes expired private evidence objects from storage past 7 days (or 30 days
-/// when an open appeal holds the attempt), clearing `storage_path` and
-/// `storage_version_id` while retaining `sha256_digest`, `EvidenceDecision`, and
-/// audit records.
+/// Deletes the stored photo, video or sound of proof that nobody needs any
+/// more, and keeps its digest, decisions and audit records. Returns how many
+/// were deleted.
+///
+/// # Errors
+///
+/// Returns the database's failure to list them. Bytes that could not be
+/// deleted are tried again on the next pass.
 pub async fn run_evidence_retention_sweep(
 	db: &Db,
 	backend: &BackendHandle,
-) -> Result<usize, leptoskit_db::DbError> {
+) -> Result<usize, DbError> {
 	run_evidence_retention_sweep_at(db, backend, Utc::now()).await
 }
 
-/// Deterministic clock variant of [`run_evidence_retention_sweep`].
+/// [`run_evidence_retention_sweep`] as of `now`.
+///
+/// # Errors
+///
+/// As for [`run_evidence_retention_sweep`].
 pub async fn run_evidence_retention_sweep_at(
 	db: &Db,
 	backend: &BackendHandle,
 	now: chrono::DateTime<Utc>,
-) -> Result<usize, leptoskit_db::DbError> {
-	let sys_db = &db.system("verily evidence retention sweep");
-	let standard_cutoff = now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS);
-	let appeal_cutoff = now - Duration::days(APPEAL_EVIDENCE_RETENTION_DAYS);
-
-	let candidates = Evidence::query()
-		.filter(|e| e.submitted_at.lt(standard_cutoff))
-		.order_by(|e| e.submitted_at.asc())
-		.limit(100)
-		.all(sys_db)
-		.await?;
-
-	let mut purged = 0usize;
-	for mut evidence in candidates {
-		let (Some(storage_path), Some(version_id)) = (
-			evidence.storage_path.clone(),
-			evidence.storage_version_id.clone(),
-		) else {
-			continue;
+) -> Result<usize, DbError> {
+	let db = &db.system("verily evidence retention sweep");
+	let cutoff = now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS);
+	let mut purged = 0;
+	let mut after = None;
+	// Page by page, because proof that is still needed stays in the list and
+	// would otherwise hide everything newer.
+	while purged < PURGED_AT_ONCE {
+		let page = Evidence::query()
+			.filter(|e| {
+				let stored = e.submitted_at.lt(cutoff)
+					& e.storage_path.is_not_null()
+					& e.storage_version_id.is_not_null();
+				match after {
+					Some((at, id)) => {
+						stored & (e.submitted_at.gt(at) | (e.submitted_at.eq(at) & e.id.gt(id)))
+					}
+					None => stored,
+				}
+			})
+			.order_by(|e| e.submitted_at.asc())
+			.order_by(|e| e.id.asc())
+			.limit(RETENTION_PAGE)
+			.all(db)
+			.await?;
+		let Some(last) = page.last() else {
+			break;
 		};
-
-		// Never purge raw evidence while its attempt is still collecting or awaiting review.
-		let active_attempt = Attempt::query()
-			.filter(|a| a.id.eq(evidence.attempt_id))
-			.first(sys_db)
-			.await?
-			.is_some_and(|a| {
-				matches!(
-					a.status.as_str(),
-					"collecting_evidence" | "verifying" | "pending_review"
-				)
-			});
-		if active_attempt {
-			continue;
-		}
-
-		// Nor while a large payout waits for a reviewer, who has to see it first.
-		let payout = RewardPayoutRow::query()
-			.filter(|row| row.attempt_id.eq(evidence.attempt_id.uuid()))
-			.first(sys_db)
-			.await?;
-		if let Some(payout) = payout
-			&& verily_rewards::store::waits_for_review(sys_db, &payout, now).await?
-		{
-			continue;
-		}
-
-		// Hold evidence for 30 days when an open appeal exists on this attempt.
-		let has_open_appeal = Appeal::query()
-			.filter(|ap| ap.attempt_id.eq(evidence.attempt_id) & ap.status.eq("open"))
-			.exists(sys_db)
-			.await?;
-		if has_open_appeal && evidence.submitted_at >= appeal_cutoff {
-			continue;
-		}
-
-		match backend
-			.0
-			.evidence_store
-			.delete_version(&storage_path, &version_id)
-			.await
-		{
-			Ok(()) | Err(StorageError::NotFound) => {
-				evidence.storage_path = None;
-				evidence.storage_version_id = None;
-				evidence.save(sys_db).await?;
-				purged += 1;
+		after = Some((last.submitted_at, last.id));
+		for mut evidence in page {
+			let (Some(path), Some(version)) =
+				(&evidence.storage_path, &evidence.storage_version_id)
+			else {
+				continue;
+			};
+			if still_needed(db, &evidence, now).await? {
+				continue;
 			}
-			Err(_) => {
-				// Leave intact to retry on next sweep.
+			match backend.0.evidence_store.delete_version(path, version).await {
+				Ok(()) | Err(StorageError::NotFound) => {
+					evidence.storage_path = None;
+					evidence.storage_version_id = None;
+					evidence.save(db).await?;
+					purged += 1;
+				}
+				Err(error) => {
+					tracing::warn!(%error, evidence_id = %evidence.id, "old proof was not deleted");
+				}
 			}
 		}
 	}
-
 	Ok(purged)
+}
+
+/// Whether somebody still has to see this proof, a week after it came in.
+async fn still_needed(
+	db: &Db,
+	evidence: &Evidence,
+	now: chrono::DateTime<Utc>,
+) -> Result<bool, DbError> {
+	let recent = evidence.submitted_at >= now - Duration::days(LONGEST_EVIDENCE_RETENTION_DAYS);
+	let attempt = Attempt::query()
+		.filter(|a| a.id.eq(evidence.attempt_id))
+		.first(db)
+		.await?;
+	if let Some(attempt) = attempt {
+		match attempt.status.as_str() {
+			"verifying" | "pending_review" => return Ok(true),
+			// The person may still send the rest, unless the action is over.
+			"collecting_evidence" => {
+				return Ok(recent
+					&& ActionRow::query()
+						.filter(|a| a.id.eq(attempt.action_id))
+						.first(db)
+						.await?
+						.is_some_and(|action| !crate::serve::is_over(&action, now)));
+			}
+			_ => {}
+		}
+	}
+	// A large payout waits for a reviewer, who has to see the proof first.
+	let payout = RewardPayoutRow::query()
+		.filter(|row| row.attempt_id.eq(evidence.attempt_id.uuid()))
+		.first(db)
+		.await?;
+	if let Some(payout) = payout
+		&& verily_rewards::store::waits_for_review(db, &payout, now).await?
+	{
+		return Ok(true);
+	}
+	Ok(recent
+		&& Appeal::query()
+			.filter(|appeal| appeal.attempt_id.eq(evidence.attempt_id) & appeal.status.eq("open"))
+			.exists(db)
+			.await?)
 }
 
 /// Deletes recordings that never became proof, stored bytes first, once they
@@ -1577,23 +1609,41 @@ mod tests {
 		);
 	}
 
-	/// However many recordings wait, a worker still finds the work behind them.
-	#[tokio::test]
-	async fn a_long_wait_never_makes_a_long_line() {
-		let db = leptoskit_db::testing::sqlite()
-			.await
-			.system("line up recordings");
+	async fn seeded(
+		why: &'static str,
+	) -> (Db, BackendHandle, ActionRow, Id<leptoskit_auth::Account>) {
+		let db = leptoskit_db::testing::sqlite().await.system(why);
 		let rewards = crate::rewards::mount_development().unwrap();
 		crate::seed_development(&db, &rewards).await.unwrap();
+		let backend = BackendHandle::new(crate::serve::Backend::for_test(
+			std::sync::Arc::new(rewards),
+			std::sync::Arc::new(verily_verification::Verification::closed().unwrap()),
+			None,
+			None,
+		));
 		let email = leptoskit_db::Email::parse("ada@example.com").unwrap();
-		let action = ActionRow::query().first(&db).await.unwrap().unwrap();
-		let attempt = NewAttempt {
+		let person = leptoskit_auth::ensure_verified_email_account(&db, &email)
+			.await
+			.unwrap();
+		let action = ActionRow::query()
+			.filter(|row| row.action_key.eq("seed-hyde-park-squats"))
+			.one(&db)
+			.await
+			.unwrap();
+		(db, backend, action, person)
+	}
+
+	async fn sent(
+		db: &Db,
+		action: &ActionRow,
+		person: Id<leptoskit_auth::Account>,
+		period: &str,
+	) -> Attempt {
+		NewAttempt {
 			action_id: action.id,
-			participant_id: leptoskit_auth::ensure_verified_email_account(&db, &email)
-				.await
-				.unwrap(),
-			period_key: "once".into(),
-			idempotency_key: "one".into(),
+			participant_id: person,
+			period_key: period.into(),
+			idempotency_key: period.into(),
 			status: "verifying".into(),
 			verification_score: None,
 			rejection_code: None,
@@ -1601,42 +1651,162 @@ mod tests {
 			submitted_at: None,
 			verified_at: None,
 		}
-		.insert(&db)
+		.insert(db)
+		.await
+		.unwrap()
+	}
+
+	async fn queued(
+		db: &Db,
+		attempt: &Attempt,
+		requirement: &str,
+		tries: i64,
+	) -> EvidenceVerificationJobRow {
+		let evidence = NewEvidence {
+			attempt_id: attempt.id,
+			requirement_key: requirement.into(),
+			kind: "video".into(),
+			storage_path: None,
+			storage_version_id: None,
+			mime_type: None,
+			sha256_digest: None,
+			byte_length: None,
+			provenance_level: "basic".into(),
+			capture_manifest: None,
+			capture_signature: None,
+			capture_public_key: None,
+			capture_key_id: None,
+			capture_key_storage: None,
+			measurement: None,
+			captured_at: Utc::now(),
+		}
+		.insert(db)
 		.await
 		.unwrap();
+		NewEvidenceVerificationJobRow {
+			attempt_id: attempt.id,
+			evidence_id: evidence.id,
+			status: "queued".into(),
+			attempt_count: tries,
+			last_error_code: None,
+		}
+		.insert(db)
+		.await
+		.unwrap()
+	}
+
+	/// A stored photo for `requirement`, whose bytes are on this disk.
+	async fn stored(
+		db: &Db,
+		backend: &BackendHandle,
+		attempt: &Attempt,
+		requirement: &str,
+	) -> Id<Evidence> {
+		let job = queued(db, attempt, requirement, 0).await;
+		let verily_verification::storage::EvidenceStore::Local(local) = &*backend.0.evidence_store
+		else {
+			panic!("the test keeps proof on this disk");
+		};
+		let path = format!("action-evidence/{}/{requirement}.jpg", attempt.id);
+		let (version, _) = local.put_bytes(&path, "image/jpeg", b"photo").unwrap();
+		Evidence::update()
+			.filter(|row| row.id.eq(job.evidence_id))
+			.set(|row| row.storage_path, Some(path))
+			.set(|row| row.storage_version_id, Some(version))
+			.run(db)
+			.await
+			.unwrap();
+		job.evidence_id
+	}
+
+	async fn is_stored(db: &Db, id: Id<Evidence>) -> bool {
+		let evidence = Evidence::get(db, id).await.unwrap();
+		assert_eq!(
+			evidence.storage_path.is_some(),
+			evidence.storage_version_id.is_some()
+		);
+		evidence.storage_path.is_some()
+	}
+
+	/// Proof that waits for a person may be old, and there may be a lot of it.
+	#[tokio::test]
+	async fn old_proof_that_is_still_needed_never_keeps_newer_proof() {
+		let (db, backend, action, person) = seeded("evidence retention").await;
+		let mut waiting = sent(&db, &action, person, "waiting").await;
+		waiting.status = "pending_review".into();
+		waiting.save(&db).await.unwrap();
+		let mut kept = Vec::new();
+		for index in 0..RETENTION_PAGE {
+			kept.push(stored(&db, &backend, &waiting, &format!("kept-{index}")).await);
+		}
+		// Proof that never had a file, such as a check-in, is no reason to stop
+		// either.
+		queued(&db, &waiting, "check-in", 0).await;
+		let mut decided = sent(&db, &action, person, "decided").await;
+		decided.status = "verified".into();
+		decided.save(&db).await.unwrap();
+		let photo = stored(&db, &backend, &decided, "photo").await;
+
+		let sweep = async |days| {
+			run_evidence_retention_sweep_at(&db, &backend, Utc::now() + Duration::days(days))
+				.await
+				.unwrap()
+		};
+		assert_eq!(sweep(6).await, 0);
+		assert_eq!(sweep(8).await, 1);
+		assert!(!is_stored(&db, photo).await);
+		assert!(is_stored(&db, kept[0]).await);
+
+		waiting.status = "rejected".into();
+		waiting.save(&db).await.unwrap();
+		assert_eq!(sweep(8).await, kept.len());
+		assert_eq!(sweep(8).await, 0);
+	}
+
+	/// Nobody is made to do it again while they can still finish, but a photo
+	/// isn't kept for an attempt that was given up.
+	#[tokio::test]
+	async fn an_unfinished_attempt_keeps_its_photo_until_it_can_no_longer_end() {
+		let (db, backend, mut action, person) = seeded("abandoned attempts").await;
+		let mut attempt = sent(&db, &action, person, "once").await;
+		attempt.status = "collecting_evidence".into();
+		attempt.save(&db).await.unwrap();
+		let first = stored(&db, &backend, &attempt, "first").await;
+		let sweep = async |days| {
+			run_evidence_retention_sweep_at(&db, &backend, Utc::now() + Duration::days(days))
+				.await
+				.unwrap()
+		};
+		assert_eq!(sweep(29).await, 0);
+		action.status = "paused".into();
+		action.save(&db).await.unwrap();
+		assert_eq!(sweep(29).await, 0);
+		assert_eq!(sweep(31).await, 1);
+		assert!(!is_stored(&db, first).await);
+
+		let second = stored(&db, &backend, &attempt, "second").await;
+		action.status = "private".into();
+		action.closes_at = Some(Utc::now() + Duration::hours(1));
+		action.save(&db).await.unwrap();
+		assert_eq!(sweep(6).await, 0);
+		assert_eq!(sweep(8).await, 1);
+		assert!(!is_stored(&db, second).await);
+	}
+
+	/// However many recordings wait, a worker still finds the work behind them.
+	#[tokio::test]
+	async fn a_long_wait_never_makes_a_long_line() {
+		let (db, _, action, person) = seeded("line up recordings").await;
+		let attempt = sent(&db, &action, person, "once").await;
 		for index in 0..20 {
-			let evidence = NewEvidence {
-				attempt_id: attempt.id,
-				requirement_key: format!("proof-{index}"),
-				kind: "video".into(),
-				storage_path: None,
-				storage_version_id: None,
-				mime_type: None,
-				sha256_digest: None,
-				byte_length: None,
-				provenance_level: "basic".into(),
-				capture_manifest: None,
-				capture_signature: None,
-				capture_public_key: None,
-				capture_key_id: None,
-				capture_key_storage: None,
-				measurement: None,
-				captured_at: Utc::now(),
-			}
-			.insert(&db)
-			.await
-			.unwrap();
-			NewEvidenceVerificationJobRow {
-				attempt_id: attempt.id,
-				evidence_id: evidence.id,
-				status: "queued".into(),
-				// The first one failed before, so the sweep tries it again.
-				attempt_count: i64::from(index == 0),
-				last_error_code: None,
-			}
-			.insert(&db)
-			.await
-			.unwrap();
+			// The first one failed before, so the sweep tries it again.
+			queued(
+				&db,
+				&attempt,
+				&format!("proof-{index}"),
+				i64::from(index == 0),
+			)
+			.await;
 		}
 		let cx = rpc::JobCx::new(db.clone(), rpc::Identity::anonymous(), "line".into(), 1);
 		let line = async || {
