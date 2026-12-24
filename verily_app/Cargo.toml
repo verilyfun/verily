@@ -24,6 +24,7 @@ leptoskit_bridge = { workspace = true, optional = true }
 leptoskit_l10n = { workspace = true }
 leptoskit_plugin_app_integrity = { workspace = true, optional = true }
 leptoskit_plugin_camera = { workspace = true, optional = true }
+leptoskit_plugin_clipboard = { workspace = true, optional = true }
 leptoskit_plugin_deep_link = { workspace = true, optional = true }
 leptoskit_plugin_location = { workspace = true, optional = true }
 leptoskit_plugin_permissions = { workspace = true, optional = true }
@@ -73,6 +74,7 @@ web = [
   "leptoskit/auth-ui",
   "leptoskit_l10n/web",
   "leptoskit_router/web",
+  "dep:leptoskit_plugin_clipboard",
   "dep:wasm-bindgen",
   "dep:wasm-bindgen-futures",
   "dep:web-sys",
@@ -87,6 +89,7 @@ native = [
   "dep:leptoskit_bridge",
   "dep:leptoskit_plugin_app_integrity",
   "dep:leptoskit_plugin_camera",
+  "dep:leptoskit_plugin_clipboard",
   "dep:leptoskit_plugin_deep_link",
   "dep:leptoskit_plugin_location",
   "dep:leptoskit_plugin_permissions",
@@ -95,6 +98,7 @@ native = [
   "dep:verily_capture",
   "leptoskit_plugin_app_integrity/guest",
   "leptoskit_plugin_camera/guest",
+  "leptoskit_plugin_clipboard/guest",
   "leptoskit_plugin_deep_link/guest",
   "leptoskit_plugin_location/guest",
   "leptoskit_plugin_permissions/guest",

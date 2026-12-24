@@ -25,6 +25,14 @@
   "@errorGeneric": {
     "description": "Fallback message for an unexpected failure. Never shows technical detail."
   },
+  "copied": "Copied",
+  "@copied": {
+    "description": "Shown for a moment beside a copy button once it copied."
+  },
+  "copyFailed": "That didn't copy. Select the text instead.",
+  "@copyFailed": {
+    "description": "Shown beside a copy button when the clipboard refused the text."
+  },
   "errorNotFound": "It may have been removed.",
   "@errorNotFound": {
     "description": "Shown when an action, App, or link no longer exists."
@@ -1456,13 +1464,53 @@
   "@appsKeyCopy": {
     "description": "Button that copies the new App key."
   },
-  "appsKeyCopied": "Copied",
-  "@appsKeyCopied": {
-    "description": "Shown after the new App key was copied."
-  },
   "appsKeySaved": "I've saved it",
   "@appsKeySaved": {
     "description": "Button that closes the new key dialog."
+  },
+  "appsKeysSaved": "I've saved both",
+  "@appsKeysSaved": {
+    "description": "Button that closes a new App's key and signing secret, which are shown once."
+  },
+  "appsNextTitle": "{appName} is registered",
+  "@appsNextTitle": {
+    "description": "Title of the card shown once a new App's key and secret are saved.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "appsNextBody": "Now post an action and tick “{proof}” as its proof.",
+  "@appsNextBody": {
+    "description": "Next step for a new App's owner. The proof is the name of the App choice in the action editor.",
+    "placeholders": {
+      "proof": {
+        "type": "String"
+      }
+    }
+  },
+  "appsNextReturn": "To take part, people link their account to {appName}. That needs a return address.",
+  "@appsNextReturn": {
+    "description": "Second step for a new App's owner: account linking sends people back to a registered address.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "appsNextReturnOpen": "Add a return address",
+  "@appsNextReturnOpen": {
+    "description": "Button that opens the new App's settings, where return addresses are added."
+  },
+  "appsManage": "Manage {appName}",
+  "@appsManage": {
+    "description": "Button on one App's card. Opens that App's settings.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
   },
   "appsBackToApps": "Back to your Apps",
   "@appsBackToApps": {
@@ -5947,9 +5995,9 @@
   "@appsWebhooksUnavailable": {
     "description": "The server has no webhook signing configured."
   },
-  "appsWebhookNotSending": "To receive events, your app needs a webhook address and a signing secret.",
-  "@appsWebhookNotSending": {
-    "description": "Shown while an App lacks a webhook URL or a signing secret."
+  "appsWebhookOptional": "Optional. You can add it later.",
+  "@appsWebhookOptional": {
+    "description": "Under the webhook address when registering an App."
   },
   "appsSecretVersion": "Signing secret: version {version}",
   "@appsSecretVersion": {
