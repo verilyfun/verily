@@ -827,6 +827,9 @@ async fn a_reviewed_recording_reaches_the_app_through_its_one_time_code() {
 	let expires = chrono::DateTime::parse_from_rfc3339(expires).unwrap();
 	let left = expires.timestamp() - Utc::now().timestamp();
 	assert!((290..=301).contains(&left), "{left}");
+	// Opening the link shows its path, which must not say who this is.
+	let whole = answer.to_string();
+	assert!(!whole.contains(&scene.ada.account().to_string()), "{whole}");
 	assert_eq!(scene.get(&scene.ada, &id).await.state, State::Verified);
 }
 
@@ -1214,6 +1217,47 @@ async fn a_late_request_expires_once_and_the_app_hears_it() {
 		scene.finish(&scene.ada, &accepted).await,
 		"requestUnavailable",
 	);
+}
+
+#[tokio::test]
+async fn proof_sent_in_time_waits_out_a_safety_hold() {
+	let scene = Scene::new().await;
+	let id = scene
+		.open(|body| {
+			body["kind"] = "location".into();
+			place(body);
+		})
+		.await;
+	let capture = scene.accept(&scene.ada, &id).await;
+	scene
+		.check_in(&scene.ada, &capture.attempt_id, &capture.proof, 51.5008)
+		.await;
+	let mut case = NewModerationCaseRow {
+		reporter_id: scene.owner.account(),
+		owner_id: Some(scene.ada.account()),
+		target_kind: "account".to_owned(),
+		target_id: scene.ada.account().to_string(),
+		reason: "fraud".to_owned(),
+		holds_on_report: false,
+		status: "held".to_owned(),
+		notes: None,
+		assigned_moderator_id: None,
+	}
+	.insert(&scene.db())
+	.await
+	.unwrap();
+	scene.run_out(&id).await;
+	assert_eq!(scene.sweep().await, 0);
+	let early = scene.receipt(&id, &json!({})).await;
+	refused(early, StatusCode::CONFLICT, "not_ready").await;
+	assert_eq!(scene.row(&id).await.status, "accepted");
+	assert_eq!(scene.events().await.len(), 0);
+
+	case.status = "cleared".to_owned();
+	case.save(&scene.db()).await.unwrap();
+	assert_eq!(scene.sweep().await, 1);
+	assert_eq!(scene.claims(&id).await.1["status"], "verified");
+	assert_eq!(scene.events().await[0]["status"], "verified");
 }
 
 #[tokio::test]

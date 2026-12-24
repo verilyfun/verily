@@ -57,6 +57,10 @@ the same. Its rule records `verificationMode`: `push` (the App calls
 `requestAppVerification` and Verily calls the App's webhook; see
 [platform](platform.md#verification-push-or-pull)).
 
+Checks for signed proofs from other sources (Reclaim claims and DKIM email
+receipts) exist but no requirement uses them. See
+[third-party proofs](third-party-proofs.md).
+
 A media requirement may also carry a `localCheck` (gesture, object, or sound),
 replayed on the server; see [below](#local-checks-replayed-on-the-server).
 

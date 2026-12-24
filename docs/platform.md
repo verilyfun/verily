@@ -381,8 +381,9 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
 - The receipt call is `POST /api/v1/verification-requests/<id>/receipt` with
   `{"code":"…"}` to redeem the code or `{}` to refetch with the key alone. It
   answers `{"requestId","status","receipt","evidence"?:{"url","expiresAt"}}`;
-  a bad, used, or expired code is 400 `invalid_grant`, a request that is still
-  open is 409 `not_ready`, and a server without a receipt key is 503
+  a bad, used, or expired code is 400 `invalid_grant`, a request without a
+  result yet is 409 `not_ready`, also after its deadline while Verily staff hold
+  the proof for a safety review, and a server without a receipt key is 503
   `receipts_unavailable`. Finishing again issues a new code and invalidates
   the old one.
 

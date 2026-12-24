@@ -51,6 +51,7 @@ use super::attempts::status_of;
 use super::backend;
 use super::db;
 use super::me;
+use super::moderation::is_attempt_held;
 use super::parse_id;
 use super::receipts;
 use super::require_active;
@@ -631,10 +632,16 @@ pub(crate) async fn expire_if_due(
 		return expire(connection, backend, request, now).await;
 	}
 	if status_of(&attempt.status) == AttemptStatus::CollectingEvidence {
+		// The proof came in time, so it is not late. It waits until staff have
+		// decided, and the App is told that there is no result yet.
+		if is_attempt_held(connection, &attempt).await? {
+			return Ok(request);
+		}
 		match settle(connection, backend, &mut attempt).await {
 			Ok(_) => {}
-			// The proof was never tied to a phone, so it is no proof.
-			Err(rpc::Error::Conflict(_)) => {
+			// The proof was never tied to a phone, so it is no proof, or the
+			// person has closed their account.
+			Err(rpc::Error::Conflict(_) | rpc::Error::Forbidden(_)) => {
 				return expire(connection, backend, request, now).await;
 			}
 			Err(error) => return Err(error),

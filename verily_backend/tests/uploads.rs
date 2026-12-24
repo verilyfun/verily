@@ -249,9 +249,8 @@ async fn a_confirmed_upload_pins_the_measured_version_and_becomes_proof() {
 	let scene = Scene::photo().await;
 	let bytes = media_fixture("image/jpeg");
 	let plan = scene.request(" IMAGE/JPEG ", length(&bytes)).await.unwrap();
-	let account = scene.ada.account();
 	let folder = format!(
-		"action-evidence/{account}/{}/{}/",
+		"action-evidence/recordings/{}/{}/",
 		scene.attempt, scene.proof
 	);
 	assert!(plan.object_key.starts_with(&folder), "{}", plan.object_key);

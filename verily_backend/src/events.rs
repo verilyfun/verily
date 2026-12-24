@@ -35,7 +35,7 @@ use crate::schema::VerilyAppLinkRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 use crate::serve::BackendHandle;
-use crate::serve::in_use;
+use crate::serve::keys_work;
 use crate::serve::name;
 use crate::serve::requirements;
 use crate::webhook::WebhookMaster;
@@ -52,6 +52,11 @@ pub(crate) const QUEUE: &str = "webhooks";
 /// Calls to Apps under way at once. Every queue shares one pool of workers, so
 /// this stays well below [`crate::jobs::WORKERS`].
 pub(crate) const CONCURRENCY: usize = 8;
+
+/// Below every other job. A worker looks for its next job among the few that
+/// come first, so a long line of events must stand behind the rest, or free
+/// workers would see only events they may not start yet.
+pub(crate) const PRIORITY: i32 = -1;
 
 /// Calls an event gets before Verily gives up. The waits between them double
 /// from 30 seconds to two hours, about eight hours in all.
@@ -241,14 +246,15 @@ async fn report_released(db: &Db, payout: &RewardPayoutRow) -> rpc::Result<()> {
 }
 
 /// Whether the App may still hear about this. Permission can end while an
-/// event waits: a person unlinks their account, or an App is revoked.
+/// event waits: a person unlinks their account, an App is revoked, or its
+/// owner's account is closed or disabled.
 async fn authorized(
 	db: &impl Read,
 	app: &VerilyAppRow,
 	row: &VerilyAppWebhookDeliveryRow,
 	data: &Value,
 ) -> Result<bool, DbError> {
-	if !in_use(db, app).await? {
+	if !keys_work(db, app).await? {
 		return Ok(false);
 	}
 	let id = |field: &str| data[field].as_str()?.parse::<Uuid>().ok();
@@ -438,6 +444,7 @@ pub(crate) async fn send_events(cx: &rpc::JobCx) -> rpc::Result<()> {
 	for row in queued {
 		// The key makes this a no-op for an event whose job is still waiting.
 		cx.enqueue(DeliverEvent { event_id: row.id })
+			.priority(PRIORITY)
 			.key(format!("partner-event:{}", row.id))
 			.await?;
 	}
