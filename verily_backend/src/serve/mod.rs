@@ -29,10 +29,12 @@ mod device_risk;
 pub(crate) mod external;
 pub(crate) mod mcp;
 mod moderation;
+pub(crate) mod receipts;
 mod review;
 mod rewards_ops;
 mod templates;
 mod uploads;
+pub(crate) mod verification_requests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -44,6 +46,7 @@ use leptoskit_auth::SignedIn;
 use leptoskit_db::Context;
 use leptoskit_db::Db;
 use leptoskit_db::DbError;
+use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
@@ -84,21 +87,19 @@ pub use agent_requests::get_agent_request;
 pub use agent_requests::list_agent_requests;
 pub(crate) use apps::active_owner;
 pub use apps::add_app_redirect_uri;
-pub use apps::cancel_verification_request;
 pub use apps::create_app;
 pub use apps::decide_app_link;
 pub use apps::describe_app_link;
-pub use apps::get_verification_request;
+pub(crate) use apps::in_use;
+pub(crate) use apps::keys_work;
 pub use apps::list_app_deliveries;
 pub use apps::list_my_apps;
 pub use apps::remove_app_redirect_uri;
-pub(crate) use apps::request_callback_registered;
-pub use apps::return_verification_request;
+pub(crate) use apps::return_registered;
 pub use apps::revoke_app_key;
 pub use apps::revoke_app_link;
 pub use apps::rotate_app_key;
 pub use apps::rotate_app_webhook_secret;
-pub use apps::start_verification_request;
 pub use apps::update_app;
 pub(crate) use apps::validate_link_grant;
 pub use attempts::begin_attempt;
@@ -135,6 +136,7 @@ pub use external::request_app_verification;
 pub use moderation::appeal_moderation;
 pub use moderation::get_moderation_case;
 pub use moderation::is_action_safety_held;
+pub(crate) use moderation::is_attempt_held;
 pub use moderation::list_moderation_queue;
 pub use moderation::list_my_appeals;
 pub use moderation::list_my_moderation_cases;
@@ -157,6 +159,10 @@ pub use templates::draft_action_from_prompt;
 pub use templates::list_templates;
 pub use uploads::confirm_media_upload;
 pub use uploads::request_media_upload;
+pub use verification_requests::accept_verification_request;
+pub use verification_requests::decline_verification_request;
+pub use verification_requests::finish_verification_request;
+pub use verification_requests::get_verification_request;
 
 use crate::MountedVerification;
 use crate::partner_http::ReceiptSigner;
@@ -520,6 +526,14 @@ pub(crate) fn proof_kind(kind: ActionRequirementKind) -> ProofKind {
 		ActionRequirementKind::QrCode => ProofKind::VenueCode,
 		ActionRequirementKind::Motion => ProofKind::Movement,
 		ActionRequirementKind::ExternalApp => ProofKind::App,
+	}
+}
+
+/// Where sign-in keeps its accounts, for a statement written by hand.
+pub(crate) const fn accounts_table(dialect: Dialect) -> &'static str {
+	match dialect {
+		Dialect::Postgres => "auth.accounts",
+		Dialect::Sqlite => "auth_accounts",
 	}
 }
 

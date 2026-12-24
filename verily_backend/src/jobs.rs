@@ -63,7 +63,6 @@ use crate::schema::EvidenceVerificationJobRow;
 use crate::schema::NewEvidenceDecision;
 use crate::schema::NewEvidenceVerificationVoteRow;
 use crate::schema::SpokenChallengeRow;
-use crate::schema::VerificationRequestRow;
 use crate::schema::VerilyAppLinkRow;
 use crate::schema::VerilyAppPullCheckRow;
 use crate::schema::VerilyAppRow;
@@ -89,7 +88,6 @@ pub struct MaintenanceSummary {
 	pub expired_qr_challenges: usize,
 	pub expired_wallet_challenges: usize,
 	pub expired_app_attest_challenges: usize,
-	pub expired_verification_requests: usize,
 	pub old_agent_requests: usize,
 }
 
@@ -232,19 +230,6 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 	{
 		row.delete(db).await?;
 		summary.expired_app_attest_challenges += 1;
-	}
-
-	for mut row in VerificationRequestRow::query()
-		.filter(|r| r.expires_at.lt(now))
-		.limit(200)
-		.all(db)
-		.await?
-	{
-		if matches!(row.status.as_str(), "open" | "in_progress") {
-			"expired".clone_into(&mut row.status);
-			row.save(db).await?;
-			summary.expired_verification_requests += 1;
-		}
 	}
 
 	summary.old_agent_requests = delete_old_agent_requests(db, now).await?;
@@ -678,9 +663,10 @@ pub async fn run_payout_recovery_sweep(
 	backend: &BackendHandle,
 ) -> Result<usize, leptoskit_db::DbError> {
 	let db = &db.system("verily payout recovery sweep");
-	let (bind, accounts) = match db.dialect() {
-		Dialect::Postgres => ("$", "auth.accounts"),
-		Dialect::Sqlite => ("?", "auth_accounts"),
+	let accounts = crate::serve::accounts_table(db.dialect());
+	let bind = match db.dialect() {
+		Dialect::Postgres => "$",
+		Dialect::Sqlite => "?",
 	};
 	let payouts = db
 		.fetch(Statement {
@@ -1107,6 +1093,16 @@ pub async fn run_upload_cleanup_sweep(
 	Ok(usize::try_from(removed).unwrap_or(usize::MAX))
 }
 
+/// Expires the partner requests that ran out of time, and tells their Apps.
+/// Returns how many ended.
+///
+/// # Errors
+///
+/// Returns an error when the due requests cannot be listed.
+pub async fn run_request_expiry_sweep(db: &Db, backend: &BackendHandle) -> rpc::Result<usize> {
+	crate::serve::verification_requests::run_expiry_sweep(db, &backend.0).await
+}
+
 /// Recurring maintenance cron registered with `leptoskit_rpc::server::Jobs`.
 #[rpc::cron("*/5 * * * *")]
 #[rpc::job]
@@ -1115,6 +1111,9 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 	let _ = run_cleanup_sweeps(&db).await;
 	if let Some(backend) = cx.state::<BackendHandle>() {
 		let _ = run_evidence_verification_sweep(&db, backend).await;
+		if let Err(error) = run_request_expiry_sweep(&db, backend).await {
+			tracing::warn!(%error, "partner requests were not expired");
+		}
 		let _ = run_pull_check_sweep(&db, backend).await;
 		let _ = run_payout_recovery_sweep(&db, backend).await;
 		let _ = run_app_attest_receipt_refresh_sweep(&db, backend).await;

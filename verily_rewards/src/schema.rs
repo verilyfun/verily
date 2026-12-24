@@ -26,7 +26,7 @@ pub struct ActionRow {
 	pub action_key: String,
 	/// Revision the client must send back.
 	pub revision: i64,
-	/// `draft`, `active`, `paused`, or `completed`.
+	/// `draft`, `active`, `paused`, `completed`, or `private`.
 	#[db(max_len = 32)]
 	pub status: String,
 	/// Title.

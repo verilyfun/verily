@@ -29,6 +29,7 @@ use verily_verification::evidence::Expectation;
 use verily_verification::evidence::Seal;
 use verily_verification::evidence::max_bytes;
 use verily_verification::evidence::media_type;
+use verily_verification::evidence::stored_for;
 use verily_verification::storage::StorageError;
 
 use super::Backend;
@@ -109,7 +110,6 @@ pub async fn request_media_upload(
 	} else {
 		require_daily_room(cx.tx(), participant, byte_length, now).await?;
 		Expectation::new(
-			&participant.to_string(),
 			&attempt.id.to_string(),
 			&requirement_key,
 			&Uuid::new_v4().to_string(),
@@ -409,20 +409,27 @@ async fn inspect(
 	Err(rpc::Error::invalid(refused))
 }
 
-/// What the stored object must be, from the reservation alone.
+/// What the stored object must be, from the reservation alone. One reserved
+/// before the path lost its account folder keeps the path it was given.
 fn expectation(row: &EvidenceUploadReservationRow) -> Option<Expectation> {
 	let (_, file) = row.object_key.rsplit_once('/')?;
 	let (recording, _) = file.split_once('.')?;
-	Expectation::new(
-		&row.participant_id.to_string(),
-		&row.attempt_id.to_string(),
-		&row.requirement_id,
+	let (attempt, requirement) = (row.attempt_id.to_string(), &row.requirement_id);
+	let mut expected = Expectation::new(
+		&attempt,
+		requirement,
 		recording,
 		&row.mime_type,
 		u64::try_from(row.max_byte_length).ok()?,
 	)
-	.ok()
-	.filter(|expected| expected.storage_path == row.object_key)
+	.ok()?;
+	if !stored_for(&row.object_key, &attempt, requirement)
+		|| !expected.storage_path.ends_with(&format!("/{file}"))
+	{
+		return None;
+	}
+	expected.storage_path.clone_from(&row.object_key);
+	Some(expected)
 }
 
 fn confirmed(

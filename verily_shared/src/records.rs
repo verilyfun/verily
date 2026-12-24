@@ -28,6 +28,9 @@ pub enum ActionDefinitionStatus {
 	Active,
 	Paused,
 	Completed,
+	/// Belongs to one App's verification request. It is in no list, and only
+	/// the person who accepted the request can send proof for it.
+	Private,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

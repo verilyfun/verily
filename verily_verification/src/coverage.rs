@@ -535,16 +535,12 @@ fn council_covers_single_model_spoken_and_budget_paths() {
 
 #[test]
 fn evidence_covers_limits_validate_and_change() {
-	let user = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 	let attempt = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 	let requirement = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 	let recording = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
-	assert!(
-		evidence::Expectation::new(user, attempt, requirement, recording, "image/jpeg", 0).is_err()
-	);
+	assert!(evidence::Expectation::new(attempt, requirement, recording, "image/jpeg", 0).is_err());
 	assert!(
 		evidence::Expectation::new(
-			user,
 			attempt,
 			requirement,
 			recording,
@@ -562,13 +558,10 @@ fn evidence_covers_limits_validate_and_change() {
 		"audio/mp4",
 		"audio/webm",
 	] {
-		assert!(
-			evidence::Expectation::new(user, attempt, requirement, recording, content, 12).is_ok()
-		);
+		assert!(evidence::Expectation::new(attempt, requirement, recording, content, 12).is_ok());
 	}
 	let expectation =
-		evidence::Expectation::new(user, attempt, requirement, recording, "image/jpeg", 12)
-			.unwrap();
+		evidence::Expectation::new(attempt, requirement, recording, "image/jpeg", 12).unwrap();
 	let digest = "ab".repeat(32);
 	let ok = evidence::Inspection {
 		version_id: format!("local-sha256-{digest}"),
@@ -625,7 +618,6 @@ fn evidence_covers_limits_validate_and_change() {
 	assert!(
 		evidence::Expectation::new(
 			"AAAAAAAA-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-			attempt,
 			requirement,
 			recording,
 			"image/jpeg",
@@ -956,13 +948,11 @@ fn model_input_movement_reasons_and_ops_cover_the_rest() {
 	assert!(closed.begin_capture("", "requirement-1", opened).is_err());
 	let spoken = closed.issue_spoken_challenge(None, 0, 2, opened).unwrap();
 	assert!(closed.issue_spoken_challenge(None, 5, 2, opened).is_err());
-	let user = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 	let attempt = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 	let requirement = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 	let recording = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 	let expectation =
-		evidence::Expectation::new(user, attempt, requirement, recording, "image/jpeg", 12)
-			.unwrap();
+		evidence::Expectation::new(attempt, requirement, recording, "image/jpeg", 12).unwrap();
 	let digest = "ab".repeat(32);
 	let inspection = evidence::Inspection {
 		version_id: format!("local-sha256-{digest}"),

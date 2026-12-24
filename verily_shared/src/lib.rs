@@ -12,6 +12,7 @@ pub mod approval;
 pub mod evidence;
 pub mod id;
 pub mod records;
+pub mod return_address;
 
 pub use account::{Account, AccountClosure, AccountClosureStatus};
 pub use approval::{

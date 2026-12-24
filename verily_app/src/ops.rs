@@ -49,6 +49,7 @@ use crate::model::ReviewRow;
 use crate::model::RewardEndPlan;
 use crate::model::RewardPoolStatusView;
 use crate::model::SpokenWord;
+use crate::model::VerificationRequestAnswer;
 use crate::model::VerificationRequestView;
 use crate::model::VerilyAppCreated;
 use crate::model::VerilyAppDeliveryRow;
@@ -738,7 +739,7 @@ pub async fn revoke_app_link(
 	verily_backend::serve::revoke_app_link(cx, app_id).await
 }
 
-/// Loads a partner-initiated verification request for `/r/:request`.
+/// Loads a partner's verification request for `/r/:request`.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn get_verification_request(
 	cx: &leptoskit::rpc::QueryCx,
@@ -747,32 +748,31 @@ pub async fn get_verification_request(
 	verily_backend::serve::get_verification_request(cx, request_id).await
 }
 
-/// Claims an open partner verification request for the signed-in participant.
+/// Accepts an open request for the signed-in person.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
-pub async fn start_verification_request(
+pub async fn accept_verification_request(
 	cx: &leptoskit::rpc::MutationCx,
 	request_id: String,
 ) -> leptoskit::rpc::Result<VerificationRequestView> {
-	verily_backend::serve::start_verification_request(cx, request_id).await
+	verily_backend::serve::accept_verification_request(cx, request_id).await
 }
 
-/// Cancels a partner verification request.
+/// Turns a request down, and gives the way back to the App.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
-pub async fn cancel_verification_request(
+pub async fn decline_verification_request(
 	cx: &leptoskit::rpc::MutationCx,
 	request_id: String,
-) -> leptoskit::rpc::Result<VerificationRequestView> {
-	verily_backend::serve::cancel_verification_request(cx, request_id).await
+) -> leptoskit::rpc::Result<VerificationRequestAnswer> {
+	verily_backend::serve::decline_verification_request(cx, request_id).await
 }
 
-/// Resolves a registered return after a personal decline or a participant outcome.
+/// Gives the way back to the App with a one-time receipt code.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
-pub async fn return_verification_request(
+pub async fn finish_verification_request(
 	cx: &leptoskit::rpc::MutationCx,
 	request_id: String,
-	declined: bool,
-) -> leptoskit::rpc::Result<AppLinkRedirect> {
-	verily_backend::serve::return_verification_request(cx, request_id, declined).await
+) -> leptoskit::rpc::Result<VerificationRequestAnswer> {
+	verily_backend::serve::finish_verification_request(cx, request_id).await
 }
 
 /// Ends the session. The shell owns the sign-in UI; this is the signed-in person's action.
