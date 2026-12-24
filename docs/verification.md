@@ -535,8 +535,8 @@ server with exactly the same model.
   default for a local check. When a creator turns it on, the replay is recorded
   as a vote and the AI policy or a person decides.
 - **No runtime, no shortcut.** When the replay cannot run (runtime missing,
-  model download or digest failure, unreadable evidence, decode failure) the
-  rule's AI policy decides; under manual review the reason is
+  model download or digest failure, unreadable evidence, a proof over 112 MiB,
+  decode failure) the rule's AI policy decides; under manual review the reason is
   `mp_replay_unavailable`. The failed replay is kept as a vote with its code
   (`mp_runtime_unavailable`, `mp_model_download_failed`,
   `mp_model_digest_mismatch`, `mp_evidence_unreadable`,
