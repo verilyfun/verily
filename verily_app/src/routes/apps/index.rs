@@ -6,6 +6,7 @@ use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::Text;
@@ -21,18 +22,20 @@ use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 
 use crate::chrome;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::VerilyAppRow;
 use crate::ops::CreateApp;
 use crate::ops::ListMyApps;
 use crate::routes::AppDetail;
 use crate::routes::Navigation;
+use crate::routes::NewAction;
 use crate::state::mutation;
 use crate::state::remember;
 use crate::theme;
-use crate::theme::Role;
 
-/// Derives a URL-safe slug from an app display name.
+/// Derives a URL-safe slug from an app display name. The server takes at most
+/// 64 characters, fewer than it takes for the name.
 fn slug_from_name(name: &str) -> String {
 	let mut out = String::new();
 	let mut prev_dash = false;
@@ -45,6 +48,7 @@ fn slug_from_name(name: &str) -> String {
 			prev_dash = true;
 		}
 	}
+	out.truncate(64);
 	out.trim_matches('-').to_owned()
 }
 
@@ -66,7 +70,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 							.child(sketches::underline(110.0, 701, verily_ink::INK_TONE)),
 					)
 					.child(chrome::Body(l10n.apps_intro_body()))
-					.child(registration(create_app))
+					.child(registration(navigation.clone(), create_app))
 					.child(
 						View()
 							.class(theme::STACK)
@@ -118,9 +122,18 @@ pub fn Page(navigation: &Navigation) -> Element {
 
 #[derive(Clone)]
 struct Credentials {
+	app_id: String,
 	name: String,
 	key: String,
 	secret: String,
+}
+
+/// What takes the form's place once an App is registered. Moving on to the
+/// next step drops the credentials.
+#[derive(Clone)]
+enum Registered {
+	Save(Credentials),
+	Next { app_id: String, name: String },
 }
 
 // As on the App detail page, avoid offline replay and idempotency receipts
@@ -128,43 +141,27 @@ struct Credentials {
 async fn create_app(input: CreateApp) -> Result<Credentials, FnError> {
 	let result = call_with(input, CallOptions::new()).await?;
 	Ok(Credentials {
+		app_id: result.app.id,
 		name: result.app.name,
 		key: result.api_key_once,
 		secret: result.webhook_secret_once,
 	})
 }
 
-fn registration<F>(create: impl Fn(CreateApp) -> F + Send + Sync + 'static) -> Element
+fn registration<F>(
+	navigation: Navigation,
+	create: impl Fn(CreateApp) -> F + Send + Sync + 'static,
+) -> Element
 where
 	F: Future<Output = Result<Credentials, FnError>> + Send + 'static,
 {
 	let l10n = use_l10n();
-	let created = remember("apps.create.once", || None::<Credentials>);
+	let registered = remember("apps.create.once", || None::<Registered>);
 	let visit = crate::partner_visit_active();
-	if let Some(credentials) = created.get() {
-		return chrome::RoleCard(
-			Role::Review,
-			703,
-			Fragment::new()
-				.with(chrome::Title(l10n.apps_key_title()))
-				.with(chrome::Body(l10n.apps_key_warning()))
-				.with(chrome::Body(l10n.apps_key_body(&credentials.name)))
-				.with(selectable_code(credentials.key, l10n.apps_key_title()))
-				.with(WiredDivider::builder().seed(704).theme(theme::PEN).build())
-				.with(chrome::Title(l10n.apps_secret_title()))
-				.with(chrome::Body(l10n.apps_secret_warning()))
-				.with(chrome::Body(l10n.apps_secret_body(&credentials.name)))
-				.with(selectable_code(
-					credentials.secret,
-					l10n.apps_secret_title(),
-				))
-				.with(chrome::Quiet(
-					l10n.apps_key_saved(),
-					move || created.set(None),
-					false,
-					705,
-				)),
-		);
+	match registered.get() {
+		Some(Registered::Save(credentials)) => return save_both(credentials, registered),
+		Some(Registered::Next { app_id, name }) => return next_steps(navigation, app_id, &name),
+		None => {}
 	}
 	let name = remember("apps.create.name", String::new);
 	let webhook = remember("apps.create.webhook", String::new);
@@ -174,13 +171,13 @@ where
 	let scope = MutationScope::new(move |input| {
 		let response = create(input);
 		async move {
-			let credentials = response.await.map_err(|_| ())?;
+			let credentials = response.await?;
 			if visit.try_get() == Some(true) {
 				name.set(String::new());
 				webhook.set(String::new());
-				created.set(Some(credentials));
+				registered.set(Some(Registered::Save(credentials)));
 			}
-			Ok::<(), ()>(())
+			Ok::<(), FnError>(())
 		}
 	})
 	.with_retry(false)
@@ -193,10 +190,10 @@ where
 	let pending = register.is_pending();
 	let error = if name_required.get() {
 		Some(l10n.apps_name_required())
-	} else if register.is_error() {
-		Some(l10n.apps_register_failed())
 	} else {
-		None
+		register
+			.error()
+			.map(|error| refusal(l10n, &error, l10n.apps_register_failed()))
 	};
 	chrome::Card(
 		707,
@@ -207,7 +204,10 @@ where
 					.label(l10n.apps_name_label())
 					.placeholder(l10n.apps_name_hint())
 					.value(name.get())
-					.on_change(move |next| name.set(next.to_owned()))
+					.on_change(move |next| {
+						name.set(next.to_owned());
+						name_required.set(false);
+					})
 					.disabled(pending)
 					.seed(709)
 					.build(),
@@ -223,7 +223,7 @@ where
 					.build(),
 			)
 			.with(webhook_preview(&webhook.get()))
-			.with(chrome::Muted(l10n.apps_webhook_not_sending()))
+			.with(chrome::Muted(l10n.apps_webhook_optional()))
 			.with(chrome::Primary(
 				l10n.apps_register(),
 				move || {
@@ -251,41 +251,127 @@ where
 	)
 }
 
+/// A new App's key and signing secret, shown together this once.
+fn save_both(credentials: Credentials, registered: RwSignal<Option<Registered>>) -> Element {
+	let l10n = use_l10n();
+	let Credentials {
+		app_id,
+		name,
+		key,
+		secret,
+	} = credentials;
+	chrome::Card(
+		703,
+		Fragment::new()
+			.with(chrome::Title(l10n.apps_key_title()))
+			.with(chrome::Body(l10n.apps_key_warning()))
+			.with(chrome::Muted(l10n.apps_key_body(&name)))
+			.with(copyable_code(
+				key,
+				l10n.apps_key_title(),
+				l10n.apps_key_copy(),
+				717,
+			))
+			.with(WiredDivider::builder().seed(704).theme(theme::PEN).build())
+			.with(chrome::Title(l10n.apps_secret_title()))
+			.with(chrome::Body(l10n.apps_secret_warning()))
+			.with(chrome::Muted(l10n.apps_secret_body(&name)))
+			.with(copyable_code(
+				secret,
+				l10n.apps_secret_title(),
+				l10n.apps_secret_copy(),
+				719,
+			))
+			.with(WiredDivider::builder().seed(706).theme(theme::PEN).build())
+			.with(chrome::Quiet(
+				l10n.apps_keys_saved(),
+				move || {
+					registered.set(Some(Registered::Next {
+						app_id: app_id.clone(),
+						name: name.clone(),
+					}))
+				},
+				false,
+				705,
+			)),
+	)
+}
+
+/// What a new App still needs before it can confirm anything: an action that
+/// asks for it, and a return address so people can link their accounts.
+fn next_steps(navigation: Navigation, app_id: String, name: &str) -> Element {
+	let l10n = use_l10n();
+	let settings = navigation.clone();
+	chrome::Card(
+		721,
+		Fragment::new()
+			.with(chrome::Title(l10n.apps_next_title(name)))
+			.with(chrome::Body(l10n.apps_next_body(l10n.do_proof_app())))
+			.with(chrome::Primary(
+				l10n.hub_post_action(),
+				move || navigation.navigate(NewAction),
+				false,
+				723,
+			))
+			.with(chrome::Muted(l10n.apps_next_return(name)))
+			.with(chrome::Quiet(
+				l10n.apps_next_return_open(),
+				move || {
+					settings.navigate(AppDetail {
+						app: app_id.clone(),
+					})
+				},
+				false,
+				725,
+			)),
+	)
+}
+
+/// The words for a change the server refused, when it said what to correct.
+pub(super) fn refusal(l10n: L10n, error: &FnError, otherwise: &'static str) -> &'static str {
+	match error.message() {
+		"invalidWebhookUrl" => l10n.apps_webhook_invalid(),
+		"invalidRedirectUri" => l10n.apps_redirect_invalid(),
+		_ => otherwise,
+	}
+}
+
 #[component]
 fn AppCard(navigation: Navigation, row: VerilyAppRow) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
 	let id = row.id.clone();
+	let label = l10n.apps_manage(&row.name);
 	chrome::Card(
 		seed,
-		Fragment::new()
-			.with(
-				View()
-					.class("flex flex-col gap-1")
-					.child(chrome::Title(row.name))
-					.child(plain_code(row.slug)),
-			)
-			.with(
-				View()
-					.class("flex flex-row flex-wrap items-center justify-between gap-3")
-					.child(app_status(row.active, seed + 1))
-					.child(
-						chrome::Quiet::builder()
-							.label(l10n.hub_apps_open())
-							.on_press(move || navigation.navigate(AppDetail { app: id.clone() }))
-							.seed(seed + 2)
-							.build(),
-					),
-			),
+		Fragment::new().with(
+			View()
+				.class("flex flex-row flex-wrap items-center justify-between gap-3")
+				.child(
+					View()
+						.class("grow shrink basis-40 min-w-0 gap-2")
+						.child(chrome::Title(row.name))
+						.child(app_status(row.active)),
+				)
+				// The button aligns itself to the top; this centres it.
+				.child(View().class("min-w-0 max-w-full").child(chrome::Quiet(
+					label,
+					move || navigation.navigate(AppDetail { app: id.clone() }),
+					false,
+					seed + 1,
+				))),
+		),
 	)
 }
 
-pub(super) fn app_status(active: bool, seed: i64) -> Element {
+/// Whether an App still works, as a word. A chip would read as one more
+/// button, and none of the colour roles means revoked.
+pub(super) fn app_status(active: bool) -> Element {
 	let l10n = use_l10n();
 	if active {
 		chrome::Label(l10n.apps_status_active())
 	} else {
-		chrome::Chip(Role::Review, l10n.apps_status_revoked(), seed)
+		chrome::Muted(l10n.apps_status_revoked())
 	}
 }
 
@@ -316,6 +402,14 @@ pub(super) fn selectable_code(value: String, label: &str) -> Element {
 	}
 }
 
+/// A credential shown once, with a button that copies it.
+pub(super) fn copyable_code(value: String, label: &str, copy: &str, seed: i64) -> Element {
+	View()
+		.class(theme::STACK)
+		.child(selectable_code(value.clone(), label))
+		.child(chrome::CopyButton(value, copy, seed))
+}
+
 pub(super) fn webhook_preview(raw: &str) -> Option<Element> {
 	let url = raw.trim();
 	(!url.is_empty()).then(|| selectable_code(url.to_owned(), use_l10n().apps_webhook_label()))
@@ -328,7 +422,7 @@ mod tests {
 
 	use leptoskit::query::use_query_client;
 	use leptoskit::reactive::Owner;
-	use leptoskit_testing::Finder;
+	use leptoskit_testing::{Finder, WidgetTester};
 
 	use super::*;
 	use crate::partner_test::{button, credential_count, tester};
@@ -337,6 +431,7 @@ mod tests {
 
 	fn credentials() -> Credentials {
 		Credentials {
+			app_id: "my-demo-id".into(),
 			name: "My Demo".into(),
 			key: "synthetic-app-key".into(),
 			secret: "synthetic-signing-secret".into(),
@@ -344,12 +439,22 @@ mod tests {
 	}
 
 	#[test]
+	fn a_long_name_still_makes_a_slug_the_server_takes() {
+		assert_eq!(slug_from_name(" My  Demo! "), "my-demo");
+		let slug = slug_from_name(&"Birds ".repeat(13));
+		assert_eq!(slug, "birds-".repeat(11).get(..64).unwrap());
+	}
+
+	#[test]
 	fn registration_survives_rebuilds_retries_once_and_dismisses_both_credentials() {
+		test_runtime::install();
+		let navigation = Navigation::new(Route::Apps);
+		let nav = navigation.clone();
 		let calls = Arc::new(AtomicUsize::new(0));
 		let seen = calls.clone();
 		let mut ui = tester(move || {
 			let seen = seen.clone();
-			registration(move |input| {
+			registration(nav.clone(), move |input| {
 				assert_eq!(input.name, "My Demo");
 				assert_eq!(input.slug, "my-demo");
 				std::future::ready(match seen.fetch_add(1, Ordering::SeqCst) {
@@ -380,6 +485,8 @@ mod tests {
 		assert_eq!(calls.load(Ordering::SeqCst), 0);
 		ui.enter_text(&Finder::label("App name"), " My Demo ")
 			.unwrap();
+		ui.pump();
+		assert!(ui.find_all(&Finder::text("Name your app.")).is_empty());
 		ui.tap(&submit).unwrap();
 		ui.pump();
 		assert!(ui.tap(&submit).is_err());
@@ -405,15 +512,102 @@ mod tests {
 		] {
 			assert_eq!(credential_count(&ui, label, &value), 1);
 		}
-		ui.tap(&button("I've saved it")).unwrap();
+		ui.tap(&button("I've saved both")).unwrap();
 		ui.pump();
-		assert!(ui.find(&submit).is_ok());
 		for (label, value) in [
 			("Save your app key", credentials().key),
 			("Save your signing secret", credentials().secret),
 		] {
 			assert_eq!(credential_count(&ui, label, &value), 0);
+			assert!(!ui.tree().contains(&value));
 		}
+		// The next step takes the form's place, and leads out of the page.
+		assert!(ui.find(&Finder::text("My Demo is registered")).is_ok());
+		assert!(ui.tree().contains("tick “App confirms”"));
+		assert!(ui.find_all(&submit).is_empty());
+		ui.tap(&button("Add a return address")).unwrap();
+		assert_eq!(
+			navigation.current(),
+			Route::AppDetail(AppDetail {
+				app: "my-demo-id".into()
+			})
+		);
+		ui.tap(&button("Post an action")).unwrap();
+		assert_eq!(navigation.current(), Route::NewAction);
+	}
+
+	fn register(answer: fn() -> Result<Credentials, FnError>) -> WidgetTester {
+		test_runtime::install();
+		let navigation = Navigation::new(Route::Apps);
+		let mut ui =
+			tester(move || registration(navigation.clone(), move |_| std::future::ready(answer())));
+		ui.resize(390.0, 1800.0).unwrap();
+		ui.enter_text(&Finder::label("App name"), "My Demo")
+			.unwrap();
+		ui.tap(&button("Register App")).unwrap();
+		test_runtime::settle();
+		ui.pump();
+		ui
+	}
+
+	#[test]
+	fn a_new_key_and_secret_each_have_a_copy_button_that_can_fail_alone() {
+		let failed = Finder::text("That didn't copy. Select the text instead.");
+		let mut ui = register(|| Ok(credentials()));
+		assert!(ui.find_all(&failed).is_empty());
+		// A test has no clipboard, so each copy fails and the text must stay.
+		for (count, copy) in [(1, "Copy key"), (2, "Copy secret")] {
+			ui.tap(&button(copy)).unwrap();
+			test_runtime::settle();
+			ui.pump();
+			assert_eq!(ui.find_all(&failed).len(), count);
+		}
+		for (label, value) in [
+			("Save your app key", credentials().key),
+			("Save your signing secret", credentials().secret),
+		] {
+			assert_eq!(credential_count(&ui, label, &value), 1);
+		}
+	}
+
+	#[test]
+	fn a_refused_webhook_address_is_explained() {
+		let ui = register(|| Err(FnError::Invalid("invalidWebhookUrl".into())));
+		assert!(ui.tree().contains("Use an https address"));
+	}
+
+	#[test]
+	fn each_app_opens_from_a_button_with_its_name() {
+		test_runtime::install();
+		let navigation = Navigation::new(Route::Apps);
+		let nav = navigation.clone();
+		let mut ui = tester(move || {
+			View().children(["Hiker", "Sunrise Run Club"].map(|name| {
+				AppCard(
+					nav.clone(),
+					VerilyAppRow {
+						id: slug_from_name(name),
+						name: name.into(),
+						slug: slug_from_name(name),
+						webhook_url: None,
+						active: name == "Hiker",
+						key_prefix: String::new(),
+						keys: Vec::new(),
+						redirect_uris: Vec::new(),
+					},
+				)
+			}))
+		});
+		assert!(ui.find(&Finder::text("Active")).is_ok());
+		assert!(ui.find(&Finder::text("Revoked")).is_ok());
+		assert!(ui.find(&button("Manage Hiker")).is_ok());
+		ui.tap(&button("Manage Sunrise Run Club")).unwrap();
+		assert_eq!(
+			navigation.current(),
+			Route::AppDetail(AppDetail {
+				app: "sunrise-run-club".into()
+			})
+		);
 	}
 
 	#[test]
@@ -428,10 +622,10 @@ mod tests {
 				Vec::new(),
 			);
 			let navigation = Navigation::new(Route::Apps);
-			let reveal = || remember("apps.create.once", || None::<Credentials>);
+			let reveal = || remember("apps.create.once", || None::<Registered>);
 			let _ = crate::route(&shared, &navigation);
 			let original = reveal();
-			original.set(Some(credentials()));
+			original.set(Some(Registered::Save(credentials())));
 			let _ = crate::route(&shared, &navigation);
 			assert!(reveal().get().is_some());
 			navigation.navigate(Route::Index);

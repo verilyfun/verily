@@ -28,6 +28,7 @@ leptoskit_plugin_camera = { workspace = true }
 leptoskit_plugin_recorder = { workspace = true }
 leptoskit_plugin_app_integrity = { workspace = true }
 leptoskit_plugin_web_auth = { workspace = true }
+leptoskit_plugin_clipboard = { workspace = true }
 mediapipe = { workspace = true, features = ["leptoskit-host"] }
 solana_kit_leptoskit = { workspace = true }
 verily_attest = { workspace = true }
