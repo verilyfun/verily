@@ -416,20 +416,26 @@ async fn a_source_that_failed_is_left_alone_for_a_while() {
 	// another host too.
 	let elsewhere = r#"{"tiles":["https://tiles.example/{z}/{x}/{y}"]}"#;
 	let nowhere = r#"{"tiles":["{z}/{x}/{y}"]}"#;
+	// On the right host for the square 0/0/0 alone.
+	let elsewhere_mostly = r#"{"tiles":["http://127.0.0.1:{z}{x}{y}PORT/"]}"#;
 	for (answer, about) in [
 		(StatusCode::BAD_GATEWAY, "sorry"),
 		(StatusCode::NOT_FOUND, "sorry"),
 		(StatusCode::OK, "sorry"),
 		(StatusCode::OK, elsewhere),
 		(StatusCode::OK, nowhere),
+		(StatusCode::OK, elsewhere_mostly),
 	] {
 		let asked = Arc::new(AtomicUsize::new(0));
 		let counted = asked.clone();
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let app = land_from(&format!("http://{}/", listener.local_addr().unwrap()));
+		let port = listener.local_addr().unwrap().port();
+		let about = about.replace("PORT", &port.to_string());
+		let says = about.clone();
+		let app = land_from(&format!("http://127.0.0.1:{port}/"));
 		let down = Router::new().fallback(move || async move {
 			counted.fetch_add(1, SeqCst);
-			(answer, about)
+			(answer, says)
 		});
 		tokio::spawn(async move { axum::serve(listener, down).await });
 		for x in 0..4 {
