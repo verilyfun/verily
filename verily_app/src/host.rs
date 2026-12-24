@@ -15,6 +15,11 @@ use crate::model::ProofKind;
 #[cfg(any(test, all(feature = "native", target_arch = "wasm32")))]
 mod app_attest;
 pub(crate) mod coaching;
+#[cfg_attr(
+	not(all(feature = "native", target_arch = "wasm32")),
+	allow(dead_code, reason = "only the native guest keeps the record")
+)]
+mod sent;
 
 #[cfg(any(
 	all(test, feature = "android"),
@@ -87,6 +92,21 @@ pub struct CapturedLocationFix {
 	pub accuracy_meters: f64,
 	pub captured_at_ms: i64,
 	pub is_mock: bool,
+}
+
+impl CapturedLocationFix {
+	/// The digest the server gives this fix.
+	#[must_use]
+	pub fn digest(&self) -> Option<String> {
+		let observation = verily_shared::LocationObservation {
+			latitude: self.latitude,
+			longitude: self.longitude,
+			accuracy_meters: self.accuracy_meters,
+			captured_at_ms: self.captured_at_ms,
+		};
+		let canonical = observation.canonical_json().ok()?;
+		Some(verily_shared::sha256_hex(canonical.as_bytes()))
+	}
 }
 
 /// Signed attestation bundle produced by `verily-attest` after capture.
@@ -334,6 +354,32 @@ pub async fn attest_captured_digest(
 	{
 		let _ = (window, digest_hex, account_id);
 		Err(HostFault::PluginMissing.into())
+	}
+}
+
+/// Notes that this phone is sending `digest_hex` as its capture in `window`, so
+/// that it can still sign it after the app closes.
+pub async fn remember_sent(window: &CaptureWindow, digest_hex: &str) {
+	#[cfg(all(feature = "native", target_arch = "wasm32"))]
+	{
+		sent::remember(window, digest_hex).await;
+	}
+	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+	{
+		let _ = (window, digest_hex);
+	}
+}
+
+/// Whether this phone captured `digest_hex` in `window`.
+pub async fn sent_from_here(window: &CaptureWindow, digest_hex: &str) -> bool {
+	#[cfg(all(feature = "native", target_arch = "wasm32"))]
+	{
+		sent::contains(window, digest_hex).await
+	}
+	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+	{
+		let _ = (window, digest_hex);
+		false
 	}
 }
 
@@ -1050,6 +1096,7 @@ mod tests {
 	#[test]
 	fn video_analysis_requires_a_recognized_movement_and_target() {
 		let mut window = CaptureWindow {
+			stored: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "video".into(),
 			challenge: "challenge".into(),
@@ -1084,6 +1131,7 @@ mod tests {
 	#[test]
 	fn a_different_sensor_cannot_borrow_the_window_for_a_prompt() {
 		let window = CaptureWindow {
+			stored: None,
 			movement_kind: None,
 			target_repetitions: None,
 			motion: None,
@@ -1103,6 +1151,7 @@ mod tests {
 	#[test]
 	fn android_key_alias_is_stable_only_within_one_window() {
 		let mut window = CaptureWindow {
+			stored: None,
 			movement_kind: None,
 			target_repetitions: None,
 			motion: None,

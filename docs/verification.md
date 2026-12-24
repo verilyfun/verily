@@ -201,6 +201,23 @@ sequenceDiagram
    to send the same proof again. A signature that verifies for proof already
    signed answers `bound: true` and changes nothing, so a lost answer cannot
    strand it.
+6. **Pick up later.** The app may close between storing proof and signing it.
+   Opening the action again leads back to that proof, and `beginCapture` then
+   answers with the window it was captured in and the stored digest (`stored`)
+   instead of opening another. Only the person whose attempt it is gets it, and
+   only until the window's own 30 minutes are up. No sensor opens and the
+   window stays consumed, so nothing but that signature can be added.
+
+   The phone keeps a record of its last eight captures (challenge and digest) in
+   secure storage, written before each one is submitted, and signs a stored
+   digest only when it is in that record. An iPhone's key belongs to the account
+   and not to one window, so without this a clean iPhone could sign what another
+   phone on the account uploaded. Any other phone says it can't vouch for the
+   capture. Proof that is already signed has nothing left to vouch for, so any of
+   the person's phones may complete it, at any time.
+
+   Proof nobody signs in time stays unsigned: `beginCapture` answers
+   `proofAlreadySubmitted`, and that attempt cannot be completed.
 
 The phone never says where its key lives: the key, its id, and its storage
 level come only from the attestation chain, or on an iPhone from the App

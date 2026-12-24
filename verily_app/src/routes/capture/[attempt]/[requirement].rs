@@ -38,6 +38,7 @@ use crate::model::AttemptStatus;
 use crate::model::CaptureWindow;
 use crate::model::ProofKind;
 use crate::model::ProofReceipt;
+use crate::model::StoredProof;
 use crate::movement::{MovementCue, is_ball_skill};
 use crate::ops::BeginCapture;
 use crate::ops::CompleteAttempt;
@@ -111,6 +112,11 @@ fn preview_finished(
 	}
 }
 
+/// The digest the server gives a venue code.
+fn venue_code_digest(code: &str) -> String {
+	verily_shared::sha256_hex(code.trim().as_bytes())
+}
+
 fn discard(captured: RwSignal<Option<CapturedMediaInfo>>) {
 	if let Some(media) = captured.try_get().flatten() {
 		captured.set(None);
@@ -176,6 +182,12 @@ fn binding_finished(
 	}
 }
 
+/// Whether this phone may finish proof an earlier capture stored. A signature
+/// says this phone captured the proof, so no other phone may add one.
+async fn can_finish(window: &CaptureWindow, stored: &StoredProof) -> bool {
+	!stored.needs_signature || host::sent_from_here(window, &stored.digest_hex).await
+}
+
 /// The capture screen for one requirement.
 #[component]
 pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
@@ -192,8 +204,6 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	}
 	let captured = remember(&format!("{key}.media"), || None::<CapturedMediaInfo>);
 	let active_window = remember(&format!("{key}.window"), || None::<CaptureWindow>);
-	// The digest the server stored for this proof, which its signature covers.
-	let stored_digest = remember(&format!("{key}.stored_digest"), String::new);
 	let counter = remember(&format!("{key}.counter"), || Counter::Loading);
 	let qr_code = remember(&format!("{key}.qr_code"), String::new);
 	let spoken = use_rpc_query({
@@ -223,9 +233,14 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			.with_on_error(move |_| phase.set(Phase::Unsent(SigningFault::Unreachable))),
 	);
 
-	let sign = move |window: CaptureWindow, client: QueryClient| async move {
-		let digest_hex = stored_digest.try_get().unwrap_or_default();
-		let binding = bind_capture(&window, &digest_hex, &client).await;
+	let send_stored = move |window: CaptureWindow, client: QueryClient| async move {
+		let binding = match &window.stored {
+			Some(stored) if stored.needs_signature => {
+				bind_capture(&window, &stored.digest_hex, &client).await
+			}
+			Some(_) => Ok(()),
+			None => Err(HostFault::Rejected.into()),
+		};
 		binding_finished(phase, active_window, window, binding, |input| {
 			finish.mutate(input);
 		});
@@ -235,7 +250,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		if phase.try_get() != Some(Phase::Working) {
 			return;
 		}
-		let Some(window) = active_window.try_get().flatten().filter(|_| receipt.stored) else {
+		let Some(mut window) = active_window.try_get().flatten().filter(|_| receipt.stored) else {
 			phase.set(Phase::Failed);
 			return;
 		};
@@ -250,8 +265,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			phase.set(Phase::Failed);
 			return;
 		}
-		stored_digest.set(receipt.digest_hex);
-		sign(window, client).await;
+		window.stored = Some(StoredProof {
+			digest_hex: receipt.digest_hex,
+			needs_signature: true,
+		});
+		active_window.set(Some(window.clone()));
+		send_stored(window, client).await;
 	};
 	let submit_media = mutation(
 		&format!("{key}.submit_media"),
@@ -295,10 +314,14 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				let phase = phase;
 				let plan = args.data;
 				async move {
-					let Some(media) = captured.try_get().flatten() else {
+					let (Some(media), Some(window)) = (
+						captured.try_get().flatten(),
+						active_window.try_get().flatten(),
+					) else {
 						phase.set(Phase::Failed);
 						return;
 					};
+					host::remember_sent(&window, &media.sha256_hex).await;
 					match host::upload_captured_file(
 						&media.capture_file_id,
 						&plan.upload_url,
@@ -370,6 +393,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				let submit_motion = submit_motion;
 				let submit_location = submit_location;
 				let navigation = capture_navigation.clone();
+				let client = args.client;
 				let window = args.data;
 				async move {
 					if phase.try_get() != Some(Phase::Working) {
@@ -390,9 +414,20 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						return;
 					}
 					active_window.set(Some(window.clone()));
+					// The server already holds this proof, so no sensor opens again.
+					if let Some(stored) = &window.stored {
+						if can_finish(&window, stored).await {
+							send_stored(window, client).await;
+						} else {
+							active_window.set(None);
+							phase.set(Phase::PluginMissing);
+						}
+						return;
+					}
 					match window.kind {
 						ProofKind::VenueCode => match host::scan_venue_qr(&window).await {
 							Ok(code) => {
+								host::remember_sent(&window, &venue_code_digest(&code)).await;
 								submit_qr.mutate(SubmitQrProof {
 									attempt_id: window.attempt_id,
 									requirement_id: window.requirement_id,
@@ -406,6 +441,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							let duration_ms = window.motion_duration_ms.unwrap_or(10_000);
 							match host::capture_motion_trace(&window, duration_ms).await {
 								Ok(trace_json) => {
+									if let Some(digest) =
+										verily_shared::motion_trace_digest(&trace_json)
+									{
+										host::remember_sent(&window, &digest).await;
+									}
 									submit_motion.mutate(SubmitMotionProof {
 										attempt_id: window.attempt_id,
 										requirement_id: window.requirement_id,
@@ -418,6 +458,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						}
 						ProofKind::Presence => match host::capture_location_fix(&window).await {
 							Ok(fix) => {
+								if let Some(digest) = fix.digest() {
+									host::remember_sent(&window, &digest).await;
+								}
 								submit_location.mutate(SubmitLocationProof {
 									attempt_id: window.attempt_id,
 									requirement_id: window.requirement_id,
@@ -511,6 +554,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				.with(match phase.get() {
 					Phase::Working => chrome::Loading(if stop_rec.is_pending() {
 						l10n.review_media_loading()
+					} else if window.as_ref().is_some_and(|w| w.stored.is_some()) {
+						l10n.capture_sending()
 					} else if window.is_none() {
 						l10n.capture_window_loading()
 					} else if submit_motion.is_pending() {
@@ -603,6 +648,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 										};
 										let code = qr_code.get();
 										phase.set(Phase::Working);
+										let (sent, digest) =
+											(window.clone(), venue_code_digest(&code));
+										Executor::spawn_local(async move {
+											host::remember_sent(&sent, &digest).await;
+										});
 										submit_qr.mutate(SubmitQrProof {
 											attempt_id: window.attempt_id,
 											requirement_id: window.requirement_id,
@@ -675,7 +725,10 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 													active_window.try_get().flatten()
 											{
 												phase.set(Phase::Working);
-												Executor::spawn_local(sign(window, client.clone()));
+												Executor::spawn_local(send_stored(
+													window,
+													client.clone(),
+												));
 											}
 										})
 										.seed(823)
@@ -983,6 +1036,7 @@ mod tests {
 	use leptoskit::prelude::GetUntracked;
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit_testing::{Finder, WidgetTester};
+	use std::sync::{Arc, Mutex};
 
 	fn seed_phone_proof(client: &QueryClient, route: &Capture) {
 		client.set_query_data(
@@ -998,6 +1052,7 @@ mod tests {
 
 	fn photo_window() -> CaptureWindow {
 		CaptureWindow {
+			stored: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "photo".into(),
 			challenge: "challenge".into(),
@@ -1041,9 +1096,19 @@ mod tests {
 		});
 	}
 
+	fn stored_window(needs_signature: bool) -> CaptureWindow {
+		CaptureWindow {
+			stored: Some(StoredProof {
+				digest_hex: "a".repeat(64),
+				needs_signature,
+			}),
+			..photo_window()
+		}
+	}
+
 	#[test]
 	fn stored_proof_can_only_be_sent_again() {
-		let window = photo_window();
+		let window = stored_window(true);
 		let store = crate::state::Store::default();
 		let client = QueryClient::new();
 		let (mut tester, _) = render_capture(
@@ -1100,6 +1165,45 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn proof_that_is_already_signed_only_has_to_be_finished() {
+		let client = QueryClient::new();
+		let (mut tester, _) = render_capture(
+			&crate::state::Store::default(),
+			&client,
+			Phase::Unsent(SigningFault::Unreachable),
+			"photo",
+			Some(stored_window(false)),
+			None,
+		);
+		// No session is known, so signing would have failed before this call.
+		tester
+			.tap(&Finder::aria_role(AriaRole::Button, "Send again"))
+			.unwrap();
+		crate::test_runtime::settle();
+		let calls = client.mutation_states(&mutation_scope::<CompleteAttempt>());
+		assert_eq!(calls.len(), 1);
+		assert_eq!(calls[0].variables.as_ref().unwrap().attempt_id, "attempt");
+	}
+
+	#[test]
+	fn a_phone_that_did_not_capture_the_proof_never_signs_it() {
+		crate::test_runtime::install();
+		// A test host has no record of any capture.
+		for needs_signature in [true, false] {
+			let window = stored_window(needs_signature);
+			let answer = Arc::new(Mutex::new(None));
+			let told = Arc::clone(&answer);
+			Executor::spawn_local(async move {
+				let stored = window.stored.as_ref().unwrap();
+				let can = can_finish(&window, stored).await;
+				*told.lock().unwrap() = Some(can);
+			});
+			crate::test_runtime::settle();
+			assert_eq!(*answer.lock().unwrap(), Some(!needs_signature));
+		}
+	}
+
 	// Keep the committed controls but dispose their render, as a synchronous
 	// phase write does on the web. Deliver both presses before the next frame.
 	fn press_twice(
@@ -1145,6 +1249,7 @@ mod tests {
 			remember(&format!("{key}.phase"), || phase);
 			remember(&format!("{key}.window"), || {
 				kind.map(|kind| CaptureWindow {
+					stored: None,
 					attempt_id: "attempt1".into(),
 					requirement_id: "milestone2".into(),
 					challenge: "challenge".into(),
@@ -1505,6 +1610,7 @@ mod tests {
 	#[test]
 	fn phone_motion_shows_the_hold_target_without_the_sensor_margin() {
 		let window = CaptureWindow {
+			stored: None,
 			movement_kind: None,
 			target_repetitions: None,
 			attempt_id: "attempt".into(),
@@ -1526,6 +1632,7 @@ mod tests {
 	#[test]
 	fn coaching_is_only_visible_while_recording_the_movement_video() {
 		let window = CaptureWindow {
+			stored: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "video".into(),
 			challenge: "challenge".into(),
@@ -1613,6 +1720,7 @@ mod tests {
 
 	fn recording(word: Option<&str>, preview: Option<&str>) -> WidgetTester {
 		let window = CaptureWindow {
+			stored: None,
 			movement_kind: None,
 			target_repetitions: None,
 			motion: None,

@@ -246,6 +246,7 @@ async fn identical_digests_cannot_cross_requirements_or_capture_windows() {
 		challenge: challenge.into(),
 		digest_hex: digest(3),
 	};
+	let unused = world.call(&ada.identity, open(&photo)).await.unwrap();
 	let mut windows = Vec::new();
 	for key in [&photo, &location] {
 		let window = world.call(&ada.identity, open(key)).await.unwrap();
@@ -269,7 +270,6 @@ async fn identical_digests_cannot_cross_requirements_or_capture_windows() {
 		);
 		windows.push(window);
 	}
-	let unused = world.call(&ada.identity, open(&photo)).await.unwrap();
 	for challenge in [&windows[1].challenge, &unused.challenge] {
 		assert!(
 			!world

@@ -7793,6 +7793,7 @@ dependencies = [
  "leptoskit_plugin_location",
  "leptoskit_plugin_permissions",
  "leptoskit_plugin_recorder",
+ "leptoskit_plugin_secure_store",
  "leptoskit_router",
  "leptoskit_skribble",
  "leptoskit_testing",

@@ -31,6 +31,7 @@ use verily_api::CaptureWindow;
 use verily_api::PhoneMotion;
 use verily_api::ProofReceipt;
 use verily_api::SpokenWord;
+use verily_api::StoredProof;
 use verily_rewards::RewardsError;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
@@ -40,6 +41,7 @@ use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
 use verily_shared::EvidenceDecisionStatus;
+use verily_shared::LocationObservation;
 use verily_shared::RewardPoolStatus;
 use verily_verification::capture::KeyStorage;
 use verily_verification::capture::SignatureMode;
@@ -134,7 +136,7 @@ pub async fn list_my_attempts(cx: &rpc::QueryCx) -> rpc::Result<Vec<AttemptRow>>
 }
 
 /// Opens, or returns, the signed-in person's attempt at a live action for
-/// this period, and the first proof it still needs.
+/// this period, and the first proof they still have to capture or sign.
 pub async fn begin_attempt(cx: &rpc::MutationCx, action_id: String) -> rpc::Result<AttemptOpened> {
 	let participant = me(cx.context())?;
 	require_active(cx.tx(), participant).await?;
@@ -184,7 +186,8 @@ pub async fn begin_attempt(cx: &rpc::MutationCx, action_id: String) -> rpc::Resu
 		.await
 		.map_err(db)?,
 	};
-	let next = first_missing_required(cx.tx(), &attempt, &requirements)
+	let backend = backend(cx.context())?;
+	let next = first_unfinished_required(cx.tx(), backend, &attempt, &requirements)
 		.await?
 		.or_else(|| requirements.first());
 	Ok(AttemptOpened {
@@ -209,6 +212,19 @@ pub async fn begin_capture(
 	let (attempt, _action, requirement) =
 		open_attempt(cx.tx(), participant, &attempt_id, &requirement_id).await?;
 	let now = Utc::now();
+	if let Some(evidence) = evidence_for(cx.tx(), &attempt, &requirement).await? {
+		// Another capture never replaces stored proof, so opening the sensors
+		// again would only waste the person's time.
+		let (window, stored) = stored_window(cx.tx(), backend, &attempt, &evidence, now)
+			.await?
+			.ok_or_else(|| rpc::Error::conflict("proofAlreadySubmitted"))?;
+		return Ok(window_view(
+			&requirement,
+			window.challenge,
+			attempt.id,
+			Some(stored),
+		));
+	}
 	let recent = CaptureWindowRow::query()
 		.filter(|row| {
 			row.attempt_id.eq(attempt.id) & row.opened_at.gt(now - chrono::Duration::hours(1))
@@ -236,18 +252,27 @@ pub async fn begin_capture(
 	.insert(cx.tx())
 	.await
 	.map_err(db)?;
-	let spoken_word = if requirement.spoken_challenge_required {
-		Some(issue_word(cx.tx(), backend, &attempt, &requirement, now).await?)
-	} else {
-		None
-	};
+	let mut view = window_view(&requirement, window.capture_challenge, attempt.id, None);
+	if requirement.spoken_challenge_required {
+		view.spoken_word = Some(issue_word(cx.tx(), backend, &attempt, &requirement, now).await?);
+	}
+	Ok(view)
+}
+
+/// What the capture screen needs to know about a window for `requirement`.
+fn window_view(
+	requirement: &ActionRequirementView,
+	challenge: String,
+	attempt: Id<Attempt>,
+	stored: Option<StoredProof>,
+) -> CaptureWindow {
 	let rule = if requirement.kind == ActionRequirementKind::Motion {
-		motion_rule_from_requirement(&requirement)
+		motion_rule_from_requirement(requirement)
 	} else {
 		None
 	};
 	let video = requirement.kind == ActionRequirementKind::Video;
-	Ok(CaptureWindow {
+	CaptureWindow {
 		movement_kind: requirement
 			.movement_kind
 			.filter(|_| video)
@@ -259,12 +284,51 @@ pub async fn begin_capture(
 			.and_then(|count| u32::try_from(count).ok()),
 		motion: rule.and_then(phone_motion),
 		motion_duration_ms: rule.map(motion_duration_ms),
-		attempt_id: window.attempt_id,
-		requirement_id: window.requirement_id,
-		challenge: window.capture_challenge,
-		spoken_word,
+		attempt_id: attempt.to_string(),
+		requirement_id: requirement.id.to_string(),
+		challenge,
+		spoken_word: None,
 		kind: super::proof_kind(requirement.kind),
-	})
+		stored,
+	}
+}
+
+/// The window `evidence` was captured in, when its participant can still finish
+/// it, and what is left to do.
+///
+/// Proof that still needs its signature is handed back only until its window
+/// would have closed. The window stays used up and keeps its pinned digest, so
+/// nothing else can be submitted or signed in it.
+async fn stored_window(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	evidence: &Evidence,
+	now: DateTime<Utc>,
+) -> rpc::Result<Option<(CaptureWindowRow, StoredProof)>> {
+	let Some(digest_hex) = evidence.sha256_digest.clone() else {
+		return Ok(None);
+	};
+	let window = CaptureWindowRow::query()
+		.filter(|row| {
+			row.attempt_id.eq(attempt.id)
+				& row.participant_id.eq(attempt.participant_id)
+				& row.requirement_id.eq(evidence.requirement_key.clone())
+				& row.consumed_at.is_not_null()
+				& row.sha256_digest.eq(Some(digest_hex.clone()))
+		})
+		.order_by(|row| row.opened_at.desc())
+		.first(connection)
+		.await
+		.map_err(db)?;
+	let needs_signature = evidence.capture_signature.is_none() && !allows_unsigned_capture(backend);
+	let stored = StoredProof {
+		digest_hex,
+		needs_signature,
+	};
+	Ok(window
+		.filter(|window| !needs_signature || now < window.expires_at)
+		.map(|window| (window, stored)))
 }
 
 /// The word to say while recording this proof, from the server's list.
@@ -815,14 +879,6 @@ struct SignedLocation {
 	manifest_b64: String,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StoredLocationObservation {
-	latitude: f64,
-	longitude: f64,
-	accuracy_meters: f64,
-	captured_at_ms: i64,
-}
-
 /// Evaluates a live device GPS fix against the action's geofence, accuracy,
 /// freshness, and implausible-travel rules via [`verily_verification::location::decide`].
 ///
@@ -865,12 +921,13 @@ pub async fn submit_location_proof(
 	let captured_at = DateTime::from_timestamp_millis(captured_at_ms)
 		.ok_or_else(|| rpc::Error::invalid("invalidLocation"))?;
 
-	let manifest_json = serde_json::to_string(&StoredLocationObservation {
+	let manifest_json = LocationObservation {
 		latitude,
 		longitude,
 		accuracy_meters,
 		captured_at_ms,
-	})
+	}
+	.canonical_json()
 	.map_err(|_| rpc::Error::invalid("invalidLocation"))?;
 	let digest = verily_shared::sha256_hex(manifest_json.as_bytes());
 
@@ -992,7 +1049,7 @@ async fn previous_location_observation(
 		.await
 		.map_err(db)?;
 	let location_kind = name(&ActionRequirementKind::Location);
-	let mut latest: Option<(DateTime<Utc>, StoredLocationObservation)> = None;
+	let mut latest: Option<(DateTime<Utc>, LocationObservation)> = None;
 	for attempt in attempts {
 		let rows = Evidence::query()
 			.filter(|row| row.attempt_id.eq(attempt.id) & row.kind.eq(location_kind.clone()))
@@ -1007,7 +1064,7 @@ async fn previous_location_observation(
 			};
 			let signed = serde_json::from_str::<SignedLocation>(raw).ok();
 			let observation = signed.as_ref().map_or(raw, |s| s.observation.as_str());
-			let Ok(parsed) = serde_json::from_str::<StoredLocationObservation>(observation) else {
+			let Ok(parsed) = serde_json::from_str::<LocationObservation>(observation) else {
 				continue;
 			};
 			let Some(ts) = DateTime::from_timestamp_millis(parsed.captured_at_ms) else {
@@ -1432,7 +1489,7 @@ pub async fn complete_attempt(
 			.map_err(db)?
 			.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 		let requirements = requirements(&action)?;
-		first_missing_required(cx.tx(), &attempt, &requirements)
+		first_unfinished_required(cx.tx(), backend, &attempt, &requirements)
 			.await?
 			.map(|requirement| requirement.id.to_string())
 	} else {
@@ -1971,19 +2028,25 @@ pub(super) async fn evidence_for(
 		.map_err(db)
 }
 
-/// The first required proof without evidence, in the action's order.
-async fn first_missing_required<'a>(
+/// The first required proof, in the action's order, that has no evidence or
+/// can still be signed.
+async fn first_unfinished_required<'a>(
 	connection: &impl Read,
+	backend: &Backend,
 	attempt: &Attempt,
 	requirements: &'a [ActionRequirementView],
 ) -> Result<Option<&'a ActionRequirementView>, rpc::Error> {
+	let now = Utc::now();
 	for requirement in requirements
 		.iter()
 		.filter(|requirement| requirement.is_required)
 	{
-		if evidence_for(connection, attempt, requirement)
+		let Some(evidence) = evidence_for(connection, attempt, requirement).await? else {
+			return Ok(Some(requirement));
+		};
+		if stored_window(connection, backend, attempt, &evidence, now)
 			.await?
-			.is_none()
+			.is_some_and(|(_, stored)| stored.needs_signature)
 		{
 			return Ok(Some(requirement));
 		}
