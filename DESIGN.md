@@ -25,32 +25,32 @@ colors:
   fire-edge: "#1E6BE6"
 typography:
   display:
-    fontFamily: "SkribblePlayful (skribble_font_recursive)"
+    fontFamily: "SkribblePlayful"
     fontSize: "40-64dp"
     fontWeight: 800
     lineHeight: 1.08
   headline:
-    fontFamily: "SkribblePlayful (skribble_font_recursive)"
+    fontFamily: "SkribblePlayful"
     fontSize: "24-32dp"
     fontWeight: 800
     lineHeight: 1.1
   title:
-    fontFamily: "SkribblePlayful (skribble_font_recursive)"
+    fontFamily: "SkribblePlayful"
     fontSize: "18-22dp"
     fontWeight: 700
     lineHeight: 1.2
   body:
-    fontFamily: "SkribbleLinearPlayful (skribble_font_recursive)"
+    fontFamily: "SkribbleLinearPlayful"
     fontSize: "16dp"
     fontWeight: 500
     lineHeight: 1.45
   label:
-    fontFamily: "SkribbleLinearPlayful (skribble_font_recursive)"
+    fontFamily: "SkribbleLinearPlayful"
     fontSize: "13-15dp"
     fontWeight: 700
     lineHeight: 1.2
   numeral:
-    fontFamily: "SkribbleMonoPlayful (skribble_font_recursive)"
+    fontFamily: "SkribbleMonoPlayful"
     fontSize: "matches context"
     fontWeight: 600
 rounded:

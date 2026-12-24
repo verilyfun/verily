@@ -15,8 +15,9 @@ Any signed-in account can create an action. There are no projects: a row in
 unique. Two creators can use the same key; one creator cannot reuse theirs.
 
 - **Revisions.** Only a draft can be edited, so every attempt is judged by the
-  rules it accepted. Each change raises `revision`, and a write carries the
-  revision it read, so a stale editor fails instead of overwriting.
+  rules it accepted. Each change raises `revision`. The app's `save_action`
+  reads the current revision itself, so when two editors have the same draft
+  open, the last save wins.
 - **Status.** `draft`, then `active` once it is published, then `paused` or
   `completed`. `private` marks the hidden action behind an App's
   [verification request](platform.md).
@@ -87,10 +88,10 @@ Kinds and verifiers are deliberately open-ended:
    exhaustive `match` that must decide what the kind means.
 2. Decide whether it is media (`is_media` in `serve/attempts.rs`) or
    deterministic, with a submission of its own.
-3. Record decisions with a new `verifier_type` string. Decisions store the
-   verifier type, model name, and model version as bounded text, so a new
-   verifier (for example `mediapipe-local-check`, below) needs no schema change to be
-   audited.
+3. Record decisions with a new `verifier_type` string. It is bounded text, so a
+   new verifier (for example `mediapipe-local-check`, below) needs no schema
+   change. Store what a model answered in `evidence_verification_votes`, which
+   keeps its name and exact version.
 
 ## Attempts
 
@@ -266,11 +267,10 @@ sequenceDiagram
   only, valid for five minutes, used once whatever the outcome, and limited
   to ten an hour. `app_attest/mod.rs` follows Apple's
   [validation steps](https://developer.apple.com/documentation/devicecheck/validating-apps-that-connect-to-your-server):
-  the attestation is strict CBOR (indefinite lengths, tags, floats, and
-  repeated keys are refused); the credential certificate chains by name and
-  signature to the pinned Apple App Attestation Root CA, every certificate
-  within its validity
-  (Apple writes three-day credential certificates); only the credential
+  the attestation is CBOR with nothing after it; the credential certificate
+  chains by name and signature to the pinned Apple App Attestation Root CA,
+  every certificate within its validity (Apple writes three-day credential
+  certificates); only the credential
   certificate may carry the nonce extension (OID `1.2.840.113635.100.8.2`),
   and it must equal `SHA-256(authData ‖ SHA-256(challenge))`; the
   certificate's key hashes to the key id the app named, which is also the
@@ -472,9 +472,11 @@ confirmed.
 
 ## Verifiers
 
-Each decision row records `status` (`accepted`, `rejected`, `manual_review`),
-`verifier_type`, a stable `reason_code`, short product copy, confidence, and
-model provenance. Participants only ever see the product copy.
+Each row in `evidence_decisions` records `status` (`accepted`, `rejected`,
+`manual_review`), `verifier_type`, a stable `reason_code`, a short summary, and
+the person who decided, if one did. A model's verdict, confidence, name and
+exact version are in `evidence_verification_votes`. Participants see neither:
+the app turns the reason into its own words.
 
 | `verifier_type`                                       | Source                                                       |
 | ----------------------------------------------------- | ------------------------------------------------------------ |
