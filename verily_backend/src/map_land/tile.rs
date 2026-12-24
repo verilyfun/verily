@@ -28,6 +28,8 @@ pub const MAX_ZOOM: u8 = 14;
 const EXTENT: f64 = 4096.0;
 /// The most names worth sending for one square.
 const MOST_NAMES: usize = 40;
+/// The longest name worth a map's room, in characters. Wales has one of 58.
+const LONGEST_NAME: usize = 80;
 
 /// One square of the world: a quarter of the one a zoom further out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,7 +174,8 @@ impl Land {
 		let name = about
 			.text("name_en")
 			.or_else(|| about.text("name:latin"))
-			.or_else(|| about.text("name"));
+			.or_else(|| about.text("name"))
+			.filter(|name| name.chars().nth(LONGEST_NAME).is_none());
 		if let Some(name) = name
 			&& inside(at.x)
 			&& inside(at.y)
