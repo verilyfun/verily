@@ -379,7 +379,7 @@ pub(super) fn actions(
 		.child(Text(l.do_map_hint()).class(format!("{} {}", theme::LABEL, theme::muted())))
 		.child(room.measure(frame))
 		.child(chrome::Label(l.do_map_scale(km)).class("self-center text-center"))
-		.children(around.map(|around| View().class("items-center py-1").child(around)))
+		.children(around.map(|around| View().class("flex-row justify-center py-1").child(around)))
 		// Everything is in view until someone moves the map.
 		.children(held.map(|_| {
 			View()
@@ -1030,6 +1030,8 @@ mod tests {
 
 		// There is one place, a little north of the middle.
 		answer(&[("Read", 4, 0)]);
+		let offered = ui.find(&search).unwrap().frame;
+		assert!((offered.x + offered.width / 2.0 - 195.0).abs() < 1.0);
 		ui.tap(&search).unwrap();
 		let map = ui.find(&Finder::test_id("do-map")).unwrap().frame;
 		let read = ui.find(&button("Show Read")).unwrap().frame;
