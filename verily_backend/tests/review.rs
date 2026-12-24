@@ -1381,9 +1381,11 @@ async fn safety_holds_and_integrity_rejections_cannot_be_overturned() {
 	] {
 		let mut hold = NewModerationCaseRow {
 			reporter_id: case.participant.account(),
+			owner_id: None,
 			target_kind: kind.into(),
 			target_id: id,
 			reason: "unsafe_location".into(),
+			holds_on_report: false,
 			status: "held".into(),
 			notes: None,
 			assigned_moderator_id: None,
