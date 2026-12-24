@@ -353,6 +353,12 @@ impl rpc::Operation for Propose {
 			None => None,
 		};
 		self.change.set_app_name(app_name);
+		let action = match self.change.action_id() {
+			Some(id) => Some(owned_action(cx.tx(), account, parse_id(id)?).await?),
+			None => None,
+		};
+		self.change
+			.set_current_title(action.as_ref().map(|action| action.title.clone()));
 		if !self.change.is_complete() {
 			return Err(rpc::Error::invalid("incompleteChange"));
 		}
@@ -386,24 +392,13 @@ impl rpc::Operation for Propose {
 		if waiting >= MAX_WAITING_PER_AGENT {
 			return Err(rpc::Error::invalid("tooManyWaiting"));
 		}
-		let action_id = match &self.change {
-			AgentChange::Create { .. } => None,
-			AgentChange::Edit { action_id, .. }
-			| AgentChange::Publish { action_id, .. }
-			| AgentChange::Pause { action_id, .. }
-			| AgentChange::Resume { action_id, .. } => Some(
-				owned_action(cx.tx(), account, parse_id(action_id)?)
-					.await?
-					.id,
-			),
-		};
 		let change_json = serde_json::to_string(&self.change)
 			.map_err(|_| rpc::Error::server("the change isn't JSON"))?;
 		let row = NewAgentRequestRow {
 			account_id: account,
 			client_id: self.agent.client_id,
 			agent_name: self.agent.name,
-			action_id,
+			action_id: action.map(|action| action.id),
 			change_json,
 			status: WAITING.to_owned(),
 			outcome: None,

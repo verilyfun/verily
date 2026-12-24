@@ -53,7 +53,8 @@ Tell the agent what you want done, for example:
    bothers you.
 3. It calls `propose_new_action` and shows you a QR code and a link.
 4. Scan the code with your phone. Verily opens and shows the whole action: the
-   place on the map, every proof, the reward and the total you would lock up.
+   place and its coordinates, every proof, the reward and the total you would
+   lock up. For an edit it also names the draft being replaced.
 5. Confirm with your fingerprint, face or passcode, or decline.
 6. For a rewarded action, fund the reward from your own wallet. An agent can't
    do this step. For now it needs Verily on an Android phone, with a Solana
