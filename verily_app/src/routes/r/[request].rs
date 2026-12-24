@@ -15,6 +15,7 @@ use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::View;
 use leptoskit::query::QueryScope;
+use leptoskit::query::Retry;
 use leptoskit::query::use_query_client;
 use leptoskit::query::{QueryFilter, QueryObserverOptions, use_query_in};
 use leptoskit::reactive::Executor;
@@ -103,6 +104,23 @@ impl Journey {
 
 pub(crate) fn requests() -> QueryScope<String, VerificationRequestView, FnError> {
 	QueryScope::new(|request_id| call(GetVerificationRequest { request_id }))
+		// Asking again never makes a wrong link right, so say so at once.
+		.with_retry(Retry::decide(|failures, error| {
+			failures < 3 && !is_missing(error)
+		}))
+}
+
+/// Whether the server has said there is no such request for this person.
+fn is_missing(error: &FnError) -> bool {
+	match error {
+		FnError::Server(code) => code == "notFound",
+		FnError::Invalid(_)
+		| FnError::Refused {
+			status: 400 | 403 | 404,
+			..
+		} => true,
+		_ => false,
+	}
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -196,15 +214,7 @@ fn load(route: &VerifyRequest, navigation: &Navigation) -> Element {
 	})
 	.get();
 	if let Some(error) = request.error() {
-		if matches!(&error, FnError::Server(code) if code == "notFound")
-			|| matches!(
-				error,
-				FnError::Invalid(_)
-					| FnError::Refused {
-						status: 400 | 403 | 404,
-						..
-					}
-			) {
+		if is_missing(&error) {
 			return unavailable();
 		}
 		return chrome::Failed(
@@ -703,6 +713,27 @@ mod tests {
 		let tree = ui.tree();
 		for label in labels {
 			assert!(tree.contains(label), "{label} is missing from {tree}");
+		}
+	}
+
+	#[test]
+	fn only_a_failure_that_could_pass_is_asked_again() {
+		let refused = |status| FnError::Refused {
+			status,
+			code: "refused".into(),
+			message: String::new(),
+			retry_after: None,
+		};
+		for error in [
+			FnError::Server("notFound".into()),
+			FnError::Invalid("invalidId".into()),
+			refused(400),
+			refused(404),
+		] {
+			assert!(is_missing(&error), "{error:?} is a wrong link");
+		}
+		for error in [FnError::Server("database".into()), refused(503)] {
+			assert!(!is_missing(&error), "{error:?} may pass");
 		}
 	}
 
