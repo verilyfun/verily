@@ -46,7 +46,7 @@ pub struct VerilyAppRow {
 	pub updated_at: Timestamp,
 }
 
-/// Hashed partner API key (`vk_...`). Only the prefix and SHA-256 hash are stored.
+/// Hashed partner API key (`vly_...`). Only the prefix and SHA-256 hash are stored.
 #[table(name = "verily_app_keys", unique(key_hash), index(app_id))]
 pub struct VerilyAppKeyRow {
 	pub id: Id<VerilyAppKeyRow>,
@@ -188,20 +188,29 @@ pub struct VerilyAppPullCheckRow {
 }
 
 /// Partner webhook event and delivery attempt tracking.
-#[table(name = "verily_app_webhook_deliveries", index(app_id), index(status))]
+#[table(
+	name = "verily_app_webhook_deliveries",
+	index(app_id),
+	index(status),
+	unique(app_id, dedupe_key)
+)]
 pub struct VerilyAppWebhookDeliveryRow {
 	pub id: Id<VerilyAppWebhookDeliveryRow>,
 	#[db(on_delete = cascade)]
 	pub app_id: Id<VerilyAppRow>,
 	#[db(min_len = 1, max_len = 64)]
 	pub event_type: String,
+	/// What the event reports, so the same fact is queued once. Null on rows
+	/// from before events had one.
+	#[db(max_len = 160)]
+	pub dedupe_key: Option<String>,
+	/// The event's `data`. The rest of the body comes from the other columns.
 	#[db(private)]
 	pub payload_json: String,
 	#[db(one_of("pending", "delivered", "failed"), default = "pending")]
 	pub status: String,
 	pub attempts: i64,
 	pub last_status_code: Option<i64>,
-	pub next_attempt_at: Timestamp,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 	#[db(updated_at)]

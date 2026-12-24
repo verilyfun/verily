@@ -15,7 +15,7 @@ use crate::schema::NewVerilyAppRow;
 use crate::schema::RewardPayoutRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 
-async fn fixture(db: &Db, limit: i64) -> (Backend, ActionRow, Auth) {
+pub(super) async fn fixture(db: &Db, limit: i64) -> (Backend, ActionRow, Auth) {
 	let mut rewards = crate::rewards::mount_development().unwrap();
 	rewards.review_threshold_atoms = 0;
 	crate::seed_development(db, &rewards).await.unwrap();
@@ -40,7 +40,7 @@ async fn fixture(db: &Db, limit: i64) -> (Backend, ActionRow, Auth) {
 	(backend, action, auth)
 }
 
-async fn accepted(db: &Db, auth: &Auth, action: &ActionRow, email: &str) -> Attempt {
+pub(super) async fn accepted(db: &Db, auth: &Auth, action: &ActionRow, email: &str) -> Attempt {
 	let participant = auth
 		.dev_sign_in(email, &RequestInfo::default())
 		.await
@@ -168,7 +168,7 @@ async fn stale_pool_retry_counts_reserves_and_notifies_once() {
 	assert_one_win(&db, &first).await;
 	let deliveries = VerilyAppWebhookDeliveryRow::query().all(&db).await.unwrap();
 	assert_eq!(deliveries.len(), 1);
-	assert_eq!(deliveries[0].event_type, "attempt.verified");
+	assert_eq!(deliveries[0].event_type, "verification_request.completed");
 }
 
 #[tokio::test]
