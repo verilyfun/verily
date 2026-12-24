@@ -1,0 +1,394 @@
+//! A report as a Verily reviewer decides it.
+//!
+//! The words of the report, the reported item and the appeal are other
+//! people's. They are only ever shown as plain text.
+
+use leptoskit::component;
+use leptoskit::prelude::Element;
+use leptoskit::prelude::Fragment;
+use leptoskit::prelude::Get;
+use leptoskit::prelude::RwSignal;
+use leptoskit::prelude::Set;
+use leptoskit::prelude::Show;
+use leptoskit::prelude::View;
+use leptoskit::rpc::client::mutation_scope;
+use leptoskit::rpc::client::query_scope;
+use leptoskit::rpc::client::use_rpc_query;
+
+use crate::chrome;
+use crate::l10n::L10n;
+use crate::l10n::use_l10n;
+use crate::model::ModerationCaseDetail;
+use crate::model::ModerationCaseRow;
+use crate::ops::GetModerationCase;
+use crate::ops::ListModerationQueue;
+use crate::ops::ReviewModerationCase;
+use crate::state::mutation;
+use crate::state::remember;
+use crate::theme;
+use crate::theme::Role;
+
+/// One report that waits for a decision. The buttons come with the reported
+/// item and the owner's appeal, so nobody decides without seeing them.
+#[component]
+pub(crate) fn CaseCard(case: ModerationCaseRow) -> Element {
+	let l10n = use_l10n();
+	let seed = chrome::seed_for(&case.id);
+	let key = format!("moderation.{}", case.id);
+	let open = remember(&format!("{key}.open"), || false);
+	let note = remember(&format!("{key}.note"), String::new);
+	let feedback = remember(&format!("{key}.feedback"), String::new);
+	let decide = mutation(
+		&format!("{key}.decision"),
+		mutation_scope::<ReviewModerationCase>()
+			.with_on_success_async(move |args| async move {
+				feedback.set(l10n.review_saved().to_owned());
+				args.client
+					.invalidate_scope(&query_scope::<ListModerationQueue>())
+					.await;
+				args.client
+					.invalidate_scope(&query_scope::<GetModerationCase>())
+					.await;
+			})
+			.with_on_error(move |_| {
+				feedback.set(l10n.review_save_failed().to_owned());
+			}),
+	);
+	let summary = summary(&l10n, &case, seed);
+	let details = if open.get() {
+		let id = case.id.clone();
+		let detail = use_rpc_query(move || GetModerationCase {
+			case_id: id.clone(),
+		});
+		View()
+			.class(theme::STACK)
+			.child(Show(
+				move || detail.is_loading(),
+				move || chrome::Loading(l10n.moderation_loading()),
+			))
+			.child(Show(
+				move || detail.is_error(),
+				move || {
+					chrome::Failed(
+						l10n.moderation_load_failed(),
+						l10n.dialog_retry(),
+						move || {
+							detail.refetch();
+						},
+					)
+				},
+			))
+			.child(Show(
+				move || detail.data().is_some(),
+				move || {
+					let id = case.id.clone();
+					View()
+						.class(theme::STACK)
+						.children(detail.data().map(|detail| {
+							decision(
+								&detail,
+								note,
+								decide.is_pending(),
+								seed,
+								move |new_status: &str| {
+									decide.mutate(ReviewModerationCase {
+										case_id: id.clone(),
+										new_status: new_status.to_owned(),
+										note: note.get(),
+									});
+								},
+							)
+						}))
+				},
+			))
+	} else {
+		chrome::Quiet::builder()
+			.label(l10n.moderation_open())
+			.on_press(move || open.set(true))
+			.seed(seed + 2)
+			.build()
+	};
+	chrome::Card(
+		seed,
+		Fragment::new().with(summary).with(details).with(Show(
+			move || !feedback.get().is_empty(),
+			move || chrome::Body(feedback.get()),
+		)),
+	)
+}
+
+/// What the queue already knows: the state, the reason, and the report's words.
+fn summary(l10n: &L10n, case: &ModerationCaseRow, seed: i64) -> Element {
+	View()
+		.class(theme::STACK)
+		.child(chrome::Chip(
+			Role::Review,
+			l10n.moderation_case_status(&case.status),
+			seed + 1,
+		))
+		.child(
+			View()
+				.class("flex flex-col gap-1")
+				.child(chrome::Muted(l10n.moderation_target(&case.target_kind)))
+				.child(chrome::Title(l10n.moderation_reason(&case.reason)))
+				.children(case.notes.clone().map(chrome::Body))
+				.children(
+					case.held
+						.then(|| chrome::Body(l10n.moderation_held().to_owned())),
+				),
+		)
+}
+
+/// The reported item, every step since the report, and the ways to decide.
+fn decision(
+	detail: &ModerationCaseDetail,
+	note: RwSignal<String>,
+	pending: bool,
+	seed: i64,
+	decide: impl Fn(&str) + Clone + Send + Sync + 'static,
+) -> Element {
+	let l10n = use_l10n();
+	let reported = match &detail.reported {
+		Some(reported) => View()
+			.class("flex flex-col gap-1")
+			.child(chrome::Label(l10n.moderation_reported_title()))
+			.child(chrome::Title(reported.title.clone()))
+			.children(reported.text.iter().cloned().map(chrome::Body)),
+		None => chrome::Body(l10n.moderation_gone()),
+	};
+	let steps = detail
+		.audit
+		.iter()
+		.filter(|step| step.action != "reported")
+		.map(|step| {
+			View()
+				.class("flex flex-col gap-1")
+				.child(chrome::Label(l10n.moderation_step(&step.action)))
+				.child(chrome::Body(step.note.clone()))
+		});
+	let ways = if detail.decided_by_viewer {
+		chrome::Muted(l10n.moderation_another_reviewer())
+	} else {
+		let disabled = pending || note.get().trim().is_empty();
+		let buttons = ways(&l10n, detail)
+			.into_iter()
+			.zip(3..)
+			.map(|((label, status), offset)| {
+				let decide = decide.clone();
+				chrome::Quiet::builder()
+					.label(label)
+					.disabled(disabled)
+					.on_press(move || decide(&status))
+					.seed(seed + offset)
+					.build()
+			});
+		View()
+			.class(theme::STACK)
+			.child(
+				chrome::Field::builder()
+					.label(l10n.review_note_label())
+					.value(note.get())
+					.placeholder(l10n.review_note_hint())
+					.on_change(move |next| note.set(next.to_owned()))
+					.seed(seed + 2)
+					.build(),
+			)
+			.child(
+				View()
+					.class("flex flex-row flex-wrap items-center justify-end gap-3")
+					.children(buttons),
+			)
+	};
+	View()
+		.class(theme::STACK)
+		.child(reported)
+		.children(steps)
+		.child(ways)
+}
+
+/// The decisions a reviewer can take now, each with the status it sets. An
+/// appeal is answered by keeping the decision it is against or by lifting it.
+fn ways(l10n: &L10n, detail: &ModerationCaseDetail) -> Vec<(&'static str, String)> {
+	if detail.case.status == "appealed" {
+		let against = detail
+			.audit
+			.iter()
+			.rev()
+			.map(|step| step.action.as_str())
+			.find(|action| matches!(*action, "held" | "removed"))
+			.unwrap_or("held");
+		return vec![
+			(l10n.moderation_lift(), "cleared".to_owned()),
+			(l10n.moderation_uphold(), against.to_owned()),
+		];
+	}
+	vec![
+		(l10n.moderation_clear_case(), "cleared".to_owned()),
+		(
+			if detail.case.held {
+				l10n.moderation_keep_hold()
+			} else {
+				l10n.moderation_hold()
+			},
+			"held".to_owned(),
+		),
+		(l10n.moderation_mark_removed(), "removed".to_owned()),
+	]
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+	use std::sync::Mutex;
+
+	use leptoskit::query::use_query_client;
+	use leptoskit_testing::Finder;
+	use leptoskit_testing::WidgetTester;
+
+	use super::*;
+	use crate::model::ModerationAuditItem;
+	use crate::model::ReportedContent;
+	use crate::partner_test::button;
+	use crate::partner_test::tester;
+
+	const APPEAL: &str = "The council reopened this crossing last week.";
+
+	fn detail(status: &str, steps: &[(&str, &str)]) -> ModerationCaseDetail {
+		ModerationCaseDetail {
+			case: ModerationCaseRow {
+				id: "case".into(),
+				target_kind: "action".into(),
+				target_id: "mural".into(),
+				reason: "dangerous_activity".into(),
+				status: status.into(),
+				notes: Some("The crossing has no signal.".into()),
+				held: true,
+				can_appeal: false,
+			},
+			reported: Some(ReportedContent {
+				title: "Mural crossing".into(),
+				text: vec!["Ada".into(), "Cross at the mural.".into()],
+			}),
+			decided_by_viewer: false,
+			audit: steps
+				.iter()
+				.map(|(action, note)| ModerationAuditItem {
+					action: (*action).into(),
+					note: (*note).into(),
+					actor_id: "someone".into(),
+					created_at_unix: 0,
+				})
+				.collect(),
+		}
+	}
+
+	fn appealed() -> ModerationCaseDetail {
+		detail(
+			"appealed",
+			&[
+				("reported", "A person needs to review it."),
+				("removed", "No signal on the street view."),
+				("appealed", APPEAL),
+			],
+		)
+	}
+
+	/// The decision part alone, with what it was asked to decide.
+	fn deciding(detail: ModerationCaseDetail) -> (WidgetTester, Arc<Mutex<Vec<String>>>) {
+		let decided = Arc::new(Mutex::new(Vec::new()));
+		let seen = decided.clone();
+		let ui = tester(move || {
+			let seen = seen.clone();
+			let note = remember("note", String::new);
+			decision(&detail, note, false, 1, move |status| {
+				seen.lock().unwrap().push(status.to_owned());
+			})
+		});
+		(ui, decided)
+	}
+
+	#[test]
+	fn a_report_opens_with_the_reported_item_before_anyone_can_decide() {
+		let detail = appealed();
+		let case = detail.case.clone();
+		let mut known = Some(detail);
+		let mut ui = tester(move || {
+			if let Some(detail) = known.take() {
+				use_query_client().set_query_data(
+					&query_scope::<GetModerationCase>(),
+					GetModerationCase {
+						case_id: "case".into(),
+					}
+					.into(),
+					detail,
+				);
+			}
+			CaseCard(case.clone())
+		});
+		let l10n = L10n::new(&[]);
+		assert_eq!(ui.find_all(&Finder::text("Reported action")).len(), 1);
+		assert_eq!(ui.find_all(&button(l10n.moderation_lift())).len(), 0);
+		assert_eq!(ui.find_all(&Finder::text(APPEAL)).len(), 0);
+		ui.tap(&button(l10n.moderation_open())).unwrap();
+		for shown in ["Mural crossing", "Cross at the mural.", APPEAL] {
+			assert_eq!(ui.find_all(&Finder::text(shown)).len(), 1, "{shown}");
+		}
+		assert_eq!(ui.find_all(&button(l10n.moderation_lift())).len(), 1);
+	}
+
+	#[test]
+	fn an_appeal_is_answered_by_lifting_or_keeping_the_decision_it_is_against() {
+		let l10n = L10n::new(&[]);
+		let (mut ui, decided) = deciding(appealed());
+		assert_eq!(ui.find_all(&button(l10n.moderation_hold())).len(), 0);
+		// The server wants a reason, so nothing is sent without one.
+		drop(ui.tap(&button(l10n.moderation_uphold())));
+		assert_eq!(decided.lock().unwrap().len(), 0);
+		ui.enter_text(
+			&Finder::aria_role(leptoskit::native::Role::TextBox, l10n.review_note_label()),
+			"The signal is still off.",
+		)
+		.unwrap();
+		ui.tap(&button(l10n.moderation_uphold())).unwrap();
+		ui.tap(&button(l10n.moderation_lift())).unwrap();
+		assert_eq!(*decided.lock().unwrap(), ["removed", "cleared"]);
+	}
+
+	#[test]
+	fn the_reviewer_who_decided_only_reads_the_appeal() {
+		let l10n = L10n::new(&[]);
+		let (ui, _) = deciding(ModerationCaseDetail {
+			decided_by_viewer: true,
+			..appealed()
+		});
+		assert_eq!(ui.find_all(&Finder::text(APPEAL)).len(), 1);
+		assert_eq!(ui.find_all(&button(l10n.moderation_uphold())).len(), 0);
+		let why = Finder::text(l10n.moderation_another_reviewer());
+		assert_eq!(ui.find_all(&why).len(), 1);
+	}
+
+	#[test]
+	fn a_new_report_can_be_cleared_held_or_removed() {
+		let l10n = L10n::new(&[]);
+		let mut fresh = detail("open", &[("reported", "Held until reviewed.")]);
+		let named = |detail: &ModerationCaseDetail| {
+			ways(&l10n, detail)
+				.into_iter()
+				.map(|(label, status)| format!("{label}: {status}"))
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(
+			named(&fresh),
+			[
+				"Clear case: cleared",
+				"Keep on hold: held",
+				"Mark as removed: removed"
+			]
+		);
+		fresh.case.held = false;
+		assert_eq!(named(&fresh)[1], "Put on hold: held");
+		fresh.reported = None;
+		let (ui, _) = deciding(fresh);
+		assert_eq!(ui.find_all(&Finder::text(l10n.moderation_gone())).len(), 1);
+	}
+}

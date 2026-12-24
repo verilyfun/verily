@@ -6,6 +6,7 @@ use support::*;
 use verily_api::ActionAvailability;
 use verily_api::ActionFilter;
 use verily_api::DraftInput;
+use verily_api::ModerationCaseDetail;
 use verily_api::ModerationCaseRow;
 use verily_api::ProofKind;
 use verily_api::ReportCategory;
@@ -122,6 +123,14 @@ impl Scene {
 		};
 		let detail = self.world.call(&who.identity, read).await?;
 		Ok(detail.availability.unwrap())
+	}
+
+	async fn detail(&self, who: &Person, case: &str) -> ModerationCaseDetail {
+		let case_id = case.to_owned();
+		self.world
+			.call(&who.identity, GetModerationCase { case_id })
+			.await
+			.unwrap()
 	}
 
 	async fn mine(&self, who: &Person) -> Vec<ModerationCaseRow> {
@@ -697,6 +706,10 @@ async fn an_appeal_keeps_the_hold_until_someone_else_decides_it() {
 	assert!(!scene.listed().await);
 	assert_conflict(scene.appeal(&scene.creator, &case.id).await, "cannotAppeal");
 
+	// Both reviewers can read it, and each knows who has to answer it.
+	for (who, decided) in [(&scene.staff, true), (&scene.other_staff, false)] {
+		assert_eq!(scene.detail(who, &case.id).await.decided_by_viewer, decided);
+	}
 	assert_forbidden(
 		scene.review(&scene.staff, &case.id, "cleared").await,
 		"independentReviewer",
@@ -760,4 +773,86 @@ async fn lifting_one_case_leaves_another_hold_in_place() {
 		.await
 		.unwrap();
 	assert!(!scene.listed().await);
+}
+
+#[tokio::test]
+async fn a_reviewer_reads_what_was_reported() {
+	let scene = Scene::new().await;
+	let app = scene
+		.world
+		.call(
+			&scene.creator.identity,
+			CreateApp {
+				name: "Mural club".into(),
+				slug: "mural-club".into(),
+				webhook_url: None,
+			},
+		)
+		.await
+		.unwrap();
+	let attempt = scene
+		.world
+		.call(
+			&scene.reporter.identity,
+			BeginAttempt {
+				action_id: scene.action.clone(),
+			},
+		)
+		.await
+		.unwrap()
+		.attempt_id;
+	let creator = scene.creator.account().to_string();
+	let mut reported = Vec::new();
+	for (kind, id) in [
+		("action", scene.action.as_str()),
+		("attempt", &attempt),
+		("app", &app.app.id),
+		("account", &creator),
+	] {
+		let category = ReportCategory::DangerousActivity;
+		let case = report(&scene.world, &scene.reporter, kind, id, category).await;
+		let detail = scene.detail(&scene.staff, &case.unwrap().id).await;
+		reported.push(detail.reported.unwrap());
+	}
+	// A held action is hidden from everyone else, but not from its reviewer.
+	assert_eq!(reported[0].title, "Mural crossing");
+	let shown = &reported[0].text;
+	assert!(
+		shown
+			.iter()
+			.any(|line| line == "Take a photo of the mural.")
+	);
+	assert!(shown.iter().any(|line| line == "Mill Lane"), "{shown:?}");
+	assert_eq!(reported[1].title, "Mural crossing");
+	assert_eq!(reported[2].title, "Mural club");
+	assert!(!reported[3].title.contains('@'), "{:?}", reported[3]);
+}
+
+#[tokio::test]
+async fn newer_reports_never_hide_a_decision_from_its_owner() {
+	let scene = Scene::new().await;
+	let case = scene.report(ReportCategory::DangerousActivity).await;
+	scene.review(&scene.staff, &case.id, "held").await.unwrap();
+	for index in 0..3 {
+		let who = scene.world.person(&format!("fan{index}@example.com")).await;
+		for count in 0..20 {
+			scene
+				.world
+				.call(
+					&who.identity,
+					ReportContent {
+						target_kind: "action".into(),
+						target_id: scene.action.clone(),
+						category: ReportCategory::Spam,
+						details: format!("{DETAILS} Report {count}."),
+					},
+				)
+				.await
+				.unwrap();
+		}
+	}
+	let mine = scene.mine(&scene.creator).await;
+	assert_eq!(mine[0].id, case.id);
+	assert!(mine[0].can_appeal);
+	assert_eq!(mine.iter().filter(|row| row.id == case.id).count(), 1);
 }

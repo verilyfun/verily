@@ -18,12 +18,10 @@ use leptoskit::query::MutateCallbacks;
 use leptoskit::query::QueryFilter;
 use leptoskit::query::QueryScope;
 use leptoskit::query::now_ms;
-use leptoskit::query::use_mutation;
 use leptoskit::query::use_query;
 use leptoskit::query::use_query_client;
 use leptoskit::rpc::client::call;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
@@ -32,10 +30,10 @@ use crate::l10n::use_l10n;
 use crate::model::ModerationCaseRow;
 use crate::model::ProofKind;
 use crate::model::ReviewRow;
+use crate::moderation::CaseCard;
 use crate::ops::ListModerationQueue;
 use crate::ops::ListReviewQueue;
 use crate::ops::ReviewAttempt;
-use crate::ops::ReviewModerationCase;
 use crate::state::Store;
 use crate::state::mutation;
 use crate::state::remember;
@@ -156,7 +154,7 @@ pub fn Page() -> Element {
 								For(
 									move || moderation.data().unwrap_or_default(),
 									|case: &ModerationCaseRow| case.id.clone(),
-									ModerationCard,
+									CaseCard,
 								)
 								.class(theme::STACK),
 							)
@@ -611,94 +609,6 @@ export function inspectProof(id, source, tag, label, lifetime, notify) {
 	if inspect_proof(host, url, tag, label, lifetime, notify.into_js_value()).is_err() {
 		inspection.set(Inspection::Failed);
 	}
-}
-
-/// One open moderation report awaiting reviewer action.
-#[component]
-fn ModerationCard(case: ModerationCaseRow) -> Element {
-	let l10n = use_l10n();
-	let seed = chrome::seed_for(&case.id);
-	let note = remember(&format!("moderation.{}.note", case.id), String::new);
-	let feedback = remember(&format!("moderation.{}.feedback", case.id), String::new);
-	let decide = use_mutation(
-		mutation_scope::<ReviewModerationCase>()
-			.with_on_success_async(move |args| async move {
-				feedback.set(l10n.review_saved().to_owned());
-				args.client
-					.invalidate_scope(&query_scope::<ListModerationQueue>())
-					.await;
-			})
-			.with_on_error(move |_| {
-				feedback.set(l10n.review_save_failed().to_owned());
-			}),
-	);
-	let clear_id = case.id.clone();
-	let remove_id = case.id.clone();
-	let notes = case.notes.clone();
-	chrome::Card(
-		seed,
-		Fragment::new()
-			.with(chrome::Chip(
-				Role::Review,
-				l10n.moderation_case_status(&case.status),
-				seed + 1,
-			))
-			.with(
-				View()
-					.class("flex flex-col gap-1")
-					.child(chrome::Title(l10n.moderation_reason(&case.reason)))
-					.children(notes.map(chrome::Body))
-					.children(
-						case.held
-							.then(|| chrome::Body(l10n.moderation_held().to_owned())),
-					),
-			)
-			.with(
-				chrome::Field::builder()
-					.label(l10n.review_note_label())
-					.value(note.get())
-					.placeholder(l10n.review_note_hint())
-					.on_change(move |next| note.set(next.to_owned()))
-					.seed(seed + 2)
-					.build(),
-			)
-			.with(
-				View()
-					.class("flex flex-row flex-wrap items-center justify-end gap-3")
-					.child(
-						chrome::Quiet::builder()
-							.label(l10n.moderation_clear_case())
-							.disabled(decide.is_pending())
-							.on_press(move || {
-								decide.mutate(ReviewModerationCase {
-									case_id: clear_id.clone(),
-									new_status: "cleared".to_owned(),
-									note: note.get(),
-								});
-							})
-							.seed(seed + 3)
-							.build(),
-					)
-					.child(
-						chrome::Quiet::builder()
-							.label(l10n.moderation_mark_removed())
-							.disabled(decide.is_pending())
-							.on_press(move || {
-								decide.mutate(ReviewModerationCase {
-									case_id: remove_id.clone(),
-									new_status: "removed".to_owned(),
-									note: note.get(),
-								});
-							})
-							.seed(seed + 4)
-							.build(),
-					),
-			)
-			.with(Show(
-				move || !feedback.get().is_empty(),
-				move || chrome::Body(feedback.get()),
-			)),
-	)
 }
 
 #[cfg(test)]

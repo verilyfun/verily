@@ -24,6 +24,7 @@ use verily_api::ModerationAuditItem;
 use verily_api::ModerationCaseDetail;
 use verily_api::ModerationCaseRow as ModerationCaseDto;
 use verily_api::ReportCategory;
+use verily_api::ReportedContent;
 use verily_rewards::PayoutGate;
 use verily_rewards::RewardsError;
 use verily_rewards::schema::ActionRow;
@@ -38,6 +39,8 @@ use super::attempts::proof_matches;
 use super::attempts::settle_with_appeal;
 use super::attempts::status_name;
 use super::backend;
+use super::catalogue::display_name;
+use super::catalogue::place_for;
 use super::db;
 use super::me;
 use super::parse_id;
@@ -690,16 +693,34 @@ async fn report_holds(
 
 /// Cases the signed-in account reported, and cases about what it owns. The
 /// owner sees the decision, never who reported it or what they wrote.
+///
+/// The owner's decided cases come first, the latest decision on top. An appeal
+/// has only a week, so newer reports must not push one off the list.
 pub async fn list_my_moderation_cases(cx: &rpc::QueryCx) -> rpc::Result<Vec<ModerationCaseDto>> {
+	const LISTED: u64 = 50;
 	let account = me(cx.context())?;
 	require_active(cx.db(), account).await?;
-	let rows = ModerationCaseRow::query()
-		.filter(|row| row.reporter_id.eq(account) | row.owner_id.eq(Some(account)))
-		.order_by(|row| row.created_at.desc())
-		.limit(50)
+	let mut rows = ModerationCaseRow::query()
+		.filter(|row| {
+			row.owner_id.eq(Some(account)) & row.status.in_list(["held", "removed", "appealed"])
+		})
+		.order_by(|row| row.updated_at.desc())
+		.limit(LISTED)
 		.all(cx.db())
 		.await
 		.map_err(db)?;
+	let decided = rows.iter().map(|row| row.id).collect::<HashSet<_>>();
+	rows.extend(
+		ModerationCaseRow::query()
+			.filter(|row| row.reporter_id.eq(account) | row.owner_id.eq(Some(account)))
+			.order_by(|row| row.created_at.desc())
+			.limit(LISTED)
+			.all(cx.db())
+			.await
+			.map_err(db)?
+			.into_iter()
+			.filter(|row| !decided.contains(&row.id)),
+	);
 	let mut cases = Vec::with_capacity(rows.len());
 	for row in rows {
 		cases.push(case_dto(cx.db(), row, account).await?);
@@ -742,8 +763,10 @@ pub async fn get_moderation_case(
 	}
 	let case = moderation_case(cx.db(), &case_id).await?;
 	require_independent(&case, reviewer)?;
-	let audit = trail(cx.db(), case.id)
-		.await?
+	let trail = trail(cx.db(), case.id).await?;
+	let decided_by_viewer = case.status == "appealed"
+		&& decision(&trail).is_some_and(|entry| entry.actor_id == reviewer);
+	let audit = trail
 		.into_iter()
 		.map(|entry| ModerationAuditItem {
 			action: entry.action,
@@ -753,9 +776,82 @@ pub async fn get_moderation_case(
 		})
 		.collect();
 	Ok(ModerationCaseDetail {
+		reported: reported_content(cx.db(), &case).await?,
 		case: staff_dto(case),
+		decided_by_viewer,
 		audit,
 	})
+}
+
+/// What a case is about, as other people see it. Private evidence is never part
+/// of it, nor what a proof is checked against.
+async fn reported_content(
+	connection: &impl Read,
+	case: &ModerationCaseRow,
+) -> rpc::Result<Option<ReportedContent>> {
+	let Ok(id) = parse_id(&case.target_id) else {
+		return Ok(None);
+	};
+	let action = match case.target_kind.as_str() {
+		"action" => id,
+		"attempt" => {
+			let Some(attempt) = Attempt::query()
+				.filter(|row| row.id.eq(Id::<Attempt>::from_uuid(id)))
+				.first(connection)
+				.await
+				.map_err(db)?
+			else {
+				return Ok(None);
+			};
+			attempt.action_id.uuid()
+		}
+		"account" => {
+			return Ok(Some(ReportedContent {
+				title: display_name(connection, Id::from_uuid(id)).await?,
+				text: Vec::new(),
+			}));
+		}
+		"app" => {
+			let app = VerilyAppRow::query()
+				.filter(|row| row.id.eq(Id::<VerilyAppRow>::from_uuid(id)))
+				.first(connection)
+				.await
+				.map_err(db)?;
+			return Ok(app.map(|app| ReportedContent {
+				title: app.name,
+				text: vec![app.slug],
+			}));
+		}
+		_ => return Ok(None),
+	};
+	let Some(action) = ActionRow::query()
+		.filter(|row| row.id.eq(Id::<ActionRow>::from_uuid(action)))
+		.first(connection)
+		.await
+		.map_err(db)?
+	else {
+		return Ok(None);
+	};
+	let mut text = vec![
+		action.creator_display_name.clone(),
+		action.description.clone(),
+	];
+	if case.target_kind == "action" {
+		text.extend(
+			place_for(connection, action.id)
+				.await?
+				.map(|place| place.place_name),
+		);
+		for requirement in requirements(&action)? {
+			text.push(requirement.title);
+			text.push(requirement.instructions);
+		}
+	}
+	text.retain(|line| !line.trim().is_empty());
+	Ok(Some(ReportedContent {
+		title: action.title,
+		text,
+	}))
 }
 
 fn require_independent(case: &ModerationCaseRow, staff: Id<AuthAccount>) -> rpc::Result<()> {
