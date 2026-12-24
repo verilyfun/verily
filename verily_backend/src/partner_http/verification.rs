@@ -39,6 +39,7 @@ use crate::schema::NewVerificationRequestRow;
 use crate::schema::VerificationRequestRow;
 use crate::schema::VerilyAppRow;
 use crate::serve::Backend;
+use crate::serve::is_attempt_held;
 use crate::serve::media_pin;
 use crate::serve::receipts;
 use crate::serve::return_registered;
@@ -555,15 +556,14 @@ async fn collect(
 	};
 	let now = Utc::now();
 	let mut request = expire_if_due(&tx, backend, request, now).await?;
-	if let Some(code) = code {
-		if !redeem(&mut request, code, now) {
-			return Ok(problem(
-				StatusCode::BAD_REQUEST,
-				"invalid_grant",
-				"The code is wrong, used or expired.",
-			));
-		}
-		request.save(&tx).await?;
+	if let Some(code) = code
+		&& !redeem(&mut request, code, now)
+	{
+		return Ok(problem(
+			StatusCode::BAD_REQUEST,
+			"invalid_grant",
+			"The code is wrong, used or expired.",
+		));
 	}
 	let attempt = match request.attempt_id {
 		Some(id) => {
@@ -574,18 +574,27 @@ async fn collect(
 		}
 		None => None,
 	};
-	let waiting = request.status == "open"
-		|| (request.status == "accepted"
-			&& attempt
-				.as_ref()
-				.is_none_or(|attempt| attempt.status == "collecting_evidence"));
+	let waiting = match (request.status.as_str(), &attempt) {
+		("open", _) | ("accepted", None) => true,
+		// While staff hold the proof, neither a receipt nor the recording
+		// leaves Verily, whatever was decided before.
+		("accepted" | "completed", Some(attempt)) => {
+			attempt.status == "collecting_evidence" || is_attempt_held(&tx, attempt).await?
+		}
+		_ => false,
+	};
 	if waiting {
+		// The code was not saved as used, so it still works once there is a
+		// result.
 		tx.commit().await?;
 		return Ok(problem(
 			StatusCode::CONFLICT,
 			"not_ready",
 			"This request has no result yet.",
 		));
+	}
+	if code.is_some() {
+		request.save(&tx).await?;
 	}
 	let mut answer = json!({
 		"requestId": request.id.to_string(),
