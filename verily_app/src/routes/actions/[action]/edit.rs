@@ -5,6 +5,7 @@ use leptoskit::prelude::Element;
 use leptoskit_router::Route;
 
 use crate::editor::Editor;
+use crate::routes::Navigation;
 
 /// `/actions/:action/edit`.
 #[derive(Route, Clone, Debug, PartialEq)]
@@ -12,8 +13,8 @@ pub struct EditAction {
 	pub action: String,
 }
 
-/// The saved draft.
+/// The saved draft, or the published action as it stands.
 #[component]
-pub fn Page(route: &EditAction) -> Element {
-	Editor(Some(route.action.clone()))
+pub fn Page(route: &EditAction, navigation: &Navigation) -> Element {
+	Editor(Some(route.action.clone()), navigation.clone())
 }

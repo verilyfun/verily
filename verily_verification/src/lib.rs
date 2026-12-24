@@ -39,5 +39,10 @@ pub mod storage;
 
 pub use ops::Verification;
 
+/// What a provider boundary answers with: Apple's and Google's services sit
+/// behind small traits, so a test can stand in for the phone's platform.
+pub type ProviderFuture<'a, T> =
+	std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 #[cfg(test)]
 mod coverage;

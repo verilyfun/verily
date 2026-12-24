@@ -77,10 +77,12 @@ public final class VerilyAttestPlugin: NativePlugin {
 
     private func handleAttestKey(_ data: Data) async throws -> Data {
         let (keyId, hash) = try readKeyHash(data)
-        let attestation = try await service.attestKey(keyId, clientDataHash: hash)
-        var out = Data()
-        appendBytes(&out, attestation)
-        return out
+        do {
+            return signedReply(try await service.attestKey(keyId, clientDataHash: hash))
+        } catch let error as DCError where error.code != .serverUnavailable {
+            // Apple asks for a new key after any error but this one.
+            return keyUnusableReply()
+        }
     }
 
     private func handleCompleteAccount(_ data: Data) throws -> Data {
@@ -99,9 +101,28 @@ public final class VerilyAttestPlugin: NativePlugin {
 
     private func handleGenerateAssertion(_ data: Data) async throws -> Data {
         let (keyId, hash) = try readKeyHash(data)
-        let assertion = try await service.generateAssertion(keyId, clientDataHash: hash)
+        do {
+            return signedReply(try await service.generateAssertion(keyId, clientDataHash: hash))
+        } catch let error as DCError where error.code == .invalidKey || error.code == .invalidInput {
+            // The id and the hash are well formed (`readKeyHash`), so either
+            // code is about the key: this phone cannot sign with it again.
+            return keyUnusableReply()
+        }
+    }
+
+    /// `1` and the bytes the key produced. A failure that may pass is thrown
+    /// instead of answered, so the app keeps the key.
+    private func signedReply(_ bytes: Data) -> Data {
         var out = Data()
-        appendBytes(&out, assertion)
+        appendU32(&out, 1)
+        appendBytes(&out, bytes)
+        return out
+    }
+
+    /// `0`: only another key will do.
+    private func keyUnusableReply() -> Data {
+        var out = Data()
+        appendU32(&out, 0)
         return out
     }
 
