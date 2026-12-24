@@ -7,24 +7,123 @@
 /// About ten centimetres.
 const SAME: f64 = 1e-6;
 
-/// The words that may stand between a latitude and its longitude.
-const LABELS: [&str; 7] = ["and", "lat", "latitude", "lng", "lon", "long", "longitude"];
-
-/// Whether `idea` holds `point` as a latitude followed by its longitude, both
-/// with decimals: `51.5074, -0.1278` or `51.5074° N, 0.1278° W`.
+/// Whether `idea` holds `point`, both numbers with decimals: `51.5074,
+/// -0.1278`, `51.5074° N, 0.1278° W`, or `longitude -0.1278, latitude 51.5074`.
+///
+/// Two bare numbers are a latitude and then a longitude. Words and compass
+/// letters win over that order, and a pair they leave unclear is no point.
 pub(super) fn wrote(idea: &str, point: (f64, f64)) -> bool {
 	let numbers = decimals(idea);
-	numbers.windows(2).any(|pair| {
-		(pair[0].value - point.0).abs() < SAME
-			&& (pair[1].value - point.1).abs() < SAME
-			&& only_labels(&idea[pair[0].end..pair[1].start])
+	let mut rest = numbers.as_slice();
+	let mut before = 0;
+	while let [first, second, ..] = rest {
+		let after = rest.get(2).map_or(idea.len(), |next| next.start);
+		let written = pair(
+			(first, second),
+			&idea[before..first.start],
+			&idea[first.end..second.start],
+			&idea[second.end..after],
+		);
+		// A number belongs to one place only.
+		let used = if let Some((latitude, longitude)) = written {
+			if (latitude - point.0).abs() < SAME && (longitude - point.1).abs() < SAME {
+				return true;
+			}
+			2
+		} else {
+			1
+		};
+		before = rest[used - 1].end;
+		rest = &rest[used..];
+	}
+	false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Axis {
+	Latitude,
+	Longitude,
+}
+
+impl Axis {
+	const fn other(self) -> Self {
+		match self {
+			Self::Latitude => Self::Longitude,
+			Self::Longitude => Self::Latitude,
+		}
+	}
+}
+
+/// The latitude and longitude that two numbers in a row stand for, given the
+/// text before, between, and after them.
+fn pair(
+	(first, second): (&Decimal, &Decimal),
+	before: &str,
+	between: &str,
+	after: &str,
+) -> Option<(f64, f64)> {
+	let between = words(between).map(label).collect::<Option<Vec<_>>>()?;
+	let between: Vec<_> = between.into_iter().flatten().collect();
+	let mut before: Vec<_> = words(before).rev().map_while(label).flatten().collect();
+	before.reverse();
+	let after: Vec<_> = words(after).map_while(label).flatten().collect();
+	let (first_word, second_word) = match (&before[..], &between[..], &after[..]) {
+		([], [], []) => (None, None),
+		([], [], [one]) => (None, Some(*one)),
+		([one], [], _) => (Some(*one), None),
+		([one], [two], _)
+		| ([one, two], [], _)
+		| ([], [], [one, two])
+		| ([], [one], [two])
+		| ([], [one, two], _) => (Some(*one), Some(*two)),
+		// One word between two numbers could belong to either.
+		_ => return None,
+	};
+	let first_axis = agreed(first.axis, first_word)?;
+	let second_axis = agreed(second.axis, second_word)?;
+	let first_axis = match (first_axis, second_axis) {
+		(None, None) => Axis::Latitude,
+		(Some(one), None) => one,
+		(None, Some(two)) => two.other(),
+		(Some(one), Some(two)) if one != two => one,
+		_ => return None,
+	};
+	Some(match first_axis {
+		Axis::Latitude => (first.value, second.value),
+		Axis::Longitude => (second.value, first.value),
 	})
+}
+
+/// What a compass letter and a word say together, or `None` when they
+/// disagree.
+fn agreed(compass: Option<Axis>, word: Option<Axis>) -> Option<Option<Axis>> {
+	match (compass, word) {
+		(Some(one), Some(two)) if one != two => None,
+		(one, two) => Some(one.or(two)),
+	}
+}
+
+fn words(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+	text.split(|c: char| !c.is_alphanumeric())
+		.filter(|word| !word.is_empty())
+}
+
+/// The axis a word names. `Some(None)` is a word that only joins, and `None`
+/// is any other word.
+fn label(word: &str) -> Option<Option<Axis>> {
+	match word.to_lowercase().as_str() {
+		"and" => Some(None),
+		"lat" | "latitude" => Some(Some(Axis::Latitude)),
+		"lng" | "lon" | "long" | "longitude" => Some(Some(Axis::Longitude)),
+		_ => None,
+	}
 }
 
 /// A number with a decimal point, and where it stands in the idea. `end` is
 /// after its compass letter.
 struct Decimal {
 	value: f64,
+	axis: Option<Axis>,
 	start: usize,
 	end: usize,
 }
@@ -59,6 +158,10 @@ fn decimals(idea: &str) -> Vec<Decimal> {
 			} else {
 				value
 			},
+			axis: compass.map(|letter| match letter {
+				'n' | 's' => Axis::Latitude,
+				_ => Axis::Longitude,
+			}),
 			start: digits - sign.map_or(0, char::len_utf8),
 			end,
 		});
@@ -82,13 +185,6 @@ fn compass(idea: &str, end: usize) -> (Option<char>, usize) {
 	}
 }
 
-fn only_labels(between: &str) -> bool {
-	between
-		.split(|c: char| !c.is_alphanumeric())
-		.filter(|word| !word.is_empty())
-		.all(|word| LABELS.contains(&word.to_lowercase().as_str()))
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -107,6 +203,13 @@ mod tests {
 			"Wave at latitude 51.5074 and longitude -0.1278",
 			"Lat: 51.5074; Lng: -0.1278. Wave 3 times.",
 			"Run 2.5 km, then wave at 51.507400, -0.127800",
+			"Wave at longitude -0.1278 and latitude 51.5074",
+			"Wave at 0.1278° W, 51.5074° N",
+			"Wave at lat/lng 51.5074, -0.1278",
+			"Wave at 51.5074, -0.1278 (lat, long)",
+			"Wave at 51.5074 latitude, -0.1278 longitude",
+			"Latitude and longitude: 51.5074, -0.1278",
+			"Start at 48.8584, 2.2945 and wave at 51.5074, -0.1278",
 		] {
 			assert!(wrote(idea, LONDON), "{idea}");
 		}
@@ -129,6 +232,17 @@ mod tests {
 			"Pay 51.5074 dollars at -0.1278",
 			"Wave at 51.5074.1, -0.1278",
 			"Wave at 151.5074, -0.1278",
+			// The words say the other way round.
+			"Wave at longitude 51.5074 and latitude -0.1278",
+			"Wave at lng, lat 51.5074, -0.1278",
+			"Wave at 51.5074° E, 0.1278° W",
+			"Wave at latitude 51.5074° E, -0.1278",
+			"Wave at latitude 51.5074, latitude -0.1278",
+			// Nobody can tell which number the word is about.
+			"Wave at 51.5074 longitude -0.1278",
+			// The end of one place and the start of the next.
+			"Go from 40.4168, 51.5074 to -0.1278, 3.7038",
+			"Go to 40.4168, 51.5074, -0.1278, 3.7038",
 		] {
 			assert!(!wrote(idea, LONDON), "{idea}");
 		}
