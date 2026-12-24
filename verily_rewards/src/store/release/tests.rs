@@ -8,7 +8,7 @@ use verily_shared::{
 
 use super::*;
 use crate::config::{RunMode, secrets_from_pairs};
-use crate::gateway::PlantedGateway;
+use crate::gateway::{PlantedGateway, RawAccount};
 use crate::schema::NewPayoutWalletRow;
 use crate::store::{create_action, reserve_payout};
 
@@ -256,4 +256,137 @@ fn the_waits_double_up_to_an_hour() {
 	assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
 	assert_eq!(wait_after(i64::MAX), LONGEST_WAIT);
 	assert_eq!(wait_after(0), FIRST_WAIT);
+}
+
+/// One view of an escrow for two payouts of 1,000 atoms, with `released` set.
+fn view(released: &[u16]) -> RawAccount {
+	let (program, creator, pool_id) = (key(9), key(3), [7; 16]);
+	let (escrow, bump) = decide::escrow_address(&program, &creator, &pool_id).unwrap();
+	let mut bitmap = [0; 256];
+	for index in released {
+		bitmap[usize::from(index / 8)] |= 1 << (index % 8);
+	}
+	let expires_at = 1_700_000_000;
+	let decoded = decide::DecodedEscrow {
+		creator,
+		arbiter: key(4),
+		mint: key(5),
+		vault: crate::chain::associated_token_address(escrow, key(5)).unwrap(),
+		pool_id,
+		amount_per_payout: 1_000,
+		max_payouts: 4,
+		released_count: u16::try_from(released.len()).unwrap(),
+		expires_at,
+		refund_delay: decide::MIN_REFUND_DELAY_SECONDS,
+		refund_after: expires_at + i64::from(decide::MIN_REFUND_DELAY_SECONDS),
+		bump,
+		released: bitmap,
+	};
+	RawAccount {
+		owner: program,
+		data: decide::encode_escrow(&decoded).to_vec(),
+		executable: false,
+	}
+}
+
+fn key(byte: u8) -> Address {
+	Address::from_bytes([byte; 32])
+}
+
+/// Decides on payout 3 with these two views of its escrow.
+fn decided(
+	finalized: Option<RawAccount>,
+	confirmed: Option<RawAccount>,
+	recorded_finalized: u16,
+	recorded_confirmed: u16,
+) -> ReleaseOutcome {
+	let decoded = decide::decode_escrow(&view(&[]).data).unwrap();
+	let (escrow_address, _) =
+		decide::escrow_address(&key(9), &decoded.creator, &decoded.pool_id).unwrap();
+	let mut vault = vec![0; decide::TOKEN_ACCOUNT_LEN];
+	vault[..32].copy_from_slice(decoded.mint.as_bytes());
+	vault[32..64].copy_from_slice(escrow_address.as_bytes());
+	vault[64..72].copy_from_slice(&4_000_u64.to_le_bytes());
+	vault[108] = 1;
+	decide_on_both(
+		&ReleaseInput {
+			expected: decide::ExpectedEscrow {
+				program: key(9),
+				creator: decoded.creator,
+				arbiter: decoded.arbiter,
+				mint: decoded.mint,
+				pool_id: decoded.pool_id,
+				amount_per_payout: decoded.amount_per_payout,
+				max_payouts: decoded.max_payouts,
+				expires_at: decoded.expires_at,
+				refund_after: decoded.refund_after,
+				refund_delay: decoded.refund_delay,
+			},
+			stored_expiry: StoredExpiry::MatchedAtFunding,
+			finalized,
+			confirmed,
+			vault: Some(RawAccount {
+				owner: solana_kit_associated_token_account::TOKEN_PROGRAM,
+				data: vault,
+				executable: false,
+			}),
+			escrow_address,
+			index: 3,
+			recorded_released: recorded_finalized,
+			now_unix: decoded.expires_at,
+			signer_available: true,
+		},
+		recorded_confirmed,
+	)
+}
+
+#[test]
+fn a_payout_right_after_another_does_not_wait_for_that_one_to_be_final() {
+	let (behind, latest) = (view(&[0]), view(&[0, 1]));
+	assert_eq!(decided(Some(behind), Some(latest), 1, 2), PAYABLE);
+}
+
+#[test]
+fn an_escrow_that_was_closed_and_opened_again_never_pays() {
+	let replaced = failed(ReleaseCode::EscrowReplaced, true);
+	// Payouts 0 to 2 were released within the last minute. Payout 3 was too,
+	// but its answer was lost.
+	let (old, new) = (view(&[0, 1, 2]), view(&[]));
+	assert_eq!(decided(Some(old), Some(new.clone()), 0, 3), replaced);
+	assert_eq!(
+		decided(Some(new.clone()), Some(new.clone()), 0, 3),
+		replaced
+	);
+	assert_eq!(decided(Some(new.clone()), Some(new), 3, 3), replaced);
+}
+
+#[test]
+fn an_escrow_that_is_being_closed_is_looked_at_again() {
+	let open = || Some(view(&[0]));
+	assert_eq!(
+		decided(open(), None, 1, 1),
+		failed(ReleaseCode::EscrowClosed, true)
+	);
+	assert_eq!(
+		decided(None, None, 1, 1),
+		failed(ReleaseCode::EscrowClosed, false)
+	);
+}
+
+#[test]
+fn only_a_final_release_settles_a_payout() {
+	let (before, paid) = (|| Some(view(&[0])), || Some(view(&[0, 3])));
+	assert_eq!(
+		decided(before(), paid(), 1, 1),
+		failed(ReleaseCode::ReleasePendingFinality, true)
+	);
+	assert_eq!(
+		decided(paid(), paid(), 1, 1),
+		ReleaseOutcome::AlreadyReleased
+	);
+	// It was paid before the creator opened another escrow.
+	assert_eq!(
+		decided(paid(), Some(view(&[])), 1, 1),
+		ReleaseOutcome::AlreadyReleased
+	);
 }

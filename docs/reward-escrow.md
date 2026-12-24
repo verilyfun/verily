@@ -176,6 +176,11 @@ sequenceDiagram
   creator and pool id can open a fresh escrow with an empty bitmap. The server
   never funds a pool id twice, and it stops a pool's release jobs once it has
   seen `EscrowClosed`, so a stale retry can never pay from a later escrow.
+- **A payout waits for staff.** While staff hold the winner's account or their
+  attempt, nothing is sent. The job looks again every ten minutes. A report that
+  nobody has decided yet doesn't stop a payout, because the creator gets back
+  what isn't paid in time and could file one. A hold on the action doesn't
+  either.
 - **No wallet, no loss.** A verified participant without a linked wallet keeps
   a reserved payout; it is released when they link one, until the refund
   window opens. An account that is closed or disabled later is still paid what
@@ -274,15 +279,16 @@ enabling it is a reviewed, deliberate deployment change, not a default.
 - **Release**: the pool must belong to the cluster and mint this server uses,
   because an escrow has the same address on every network. The escrow must still
   be the pool's (same creator, arbiter, mint, vault, pool id, and immutable
-  terms) and must never show fewer releases
-  than the server recorded more than a minute ago, which would mean a fresh
-  escrow was opened at the same address after this one closed. Newer releases
-  don't count, because finalized state is some seconds behind. An index already
-  set is settled without sending. Otherwise the gateway sends
+  terms) and must never show fewer releases than the server recorded, which
+  would mean a fresh escrow was opened at the same address after this one
+  closed. Both are checked at `finalized` and again at `confirmed`, which is
+  what a release acts on. Finalized state is some seconds behind, so only
+  releases older than a minute have to show there. An index already set is
+  settled without sending. Otherwise the gateway sends
   `[CreateIdempotent(recipient ATA, payer = fee payer), ReleasePayout(index)]`
   signed by the fee payer and the arbiter, with preflight, and the payout is
   released once that signature is `confirmed` without error, within a bounded
-  wait.
+  wait. A failure counts only once it is `confirmed` too.
 - **The released bitmap** is read at `finalized`, because the payout job marks
   a payout paid on it without a signature of its own. When the escrow account
   is gone, the bitmap is unknown, and the payout job never marks a payout paid
@@ -311,18 +317,19 @@ provider text. A retry always uses the same index.
 | `signer_unavailable`                         | yes       | KMS (or the local signer) could not sign.                                                      |
 | `escrow_replaced`                            | yes       | Fewer releases on chain than recorded: a fresh escrow, or a lagging RPC node. Never paid from. |
 | `refund_window_reached`                      | no        | `ReleaseWindowClosed`: the refund window opened.                                               |
-| `escrow_closed`                              | no        | The escrow account is gone.                                                                    |
+| `escrow_closed`                              | varies    | The escrow account is gone; retryable until that is final.                                     |
 | `escrow_mismatch`, `arbiter_mismatch`        | no        | The escrow is not this pool's or not Verily's arbiter's, or the pool is on another network.    |
 | `invalid_recipient`                          | no        | The wallet is not an address, or is the escrow itself.                                         |
 | `payout_index_out_of_range`                  | no        | The index is outside the escrow.                                                               |
 | `token_account_frozen`                       | no        | The vault or the recipient's token account is frozen (USDC has a freeze authority).            |
 | `vault_underfunded`, `token_transfer_failed` | no        | SPL Token refused the transfer.                                                                |
-| `release_rejected`                           | varies    | Any other rejection; retryable only for transaction-level errors.                              |
+| `release_rejected`                           | varies    | Any other rejection; retryable for transaction-level errors and when no logs say who refused.  |
 
 ### When a payout is tried again
 
 The server looks for due payouts every minute (`send_payouts` in
-`verily_backend/src/jobs.rs`). A try never holds a database transaction open
+`verily_backend/src/jobs.rs`). A large payout whose reviewer has since lost that
+role goes back to the reviewers. A try never holds a database transaction open
 while Solana answers:
 
 1. It claims the payout: the status becomes `releasing`, the try is counted, and

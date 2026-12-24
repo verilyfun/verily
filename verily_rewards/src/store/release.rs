@@ -23,7 +23,9 @@ use super::{
 	parse_cluster, parse_payout, parse_status, payout_view,
 };
 use crate::config::Rewards;
-use crate::decide::{self, ReleaseCode, ReleaseOutcome, StoredExpiry, review_blocks_release};
+use crate::decide::{
+	self, ReleaseCode, ReleaseInput, ReleaseOutcome, StoredExpiry, review_blocks_release,
+};
 use crate::gateway::{Gateway, read_escrow_parts};
 use crate::schema::{PayoutWalletRow, RewardPayoutRow, RewardPoolRow};
 
@@ -63,8 +65,16 @@ struct Claim {
 	pool: RewardPoolRow,
 	recipient: Address,
 	stored_expiry: StoredExpiry,
-	/// Payouts of the pool that must be released in finalized state by now.
-	final_releases: u16,
+	releases: Releases,
+}
+
+/// Payouts of the pool that are released already.
+#[derive(Clone, Copy)]
+struct Releases {
+	/// All of them, which confirmed state has to show.
+	confirmed: u16,
+	/// The ones that finalized state has to show by now.
+	finalized: u16,
 }
 
 enum Claimed {
@@ -232,13 +242,13 @@ async fn claim(
 	payout.last_error_code = None;
 	payout.release_due_at = Some(now + LEASE);
 	payout.save(tx).await?;
-	let final_releases = final_releases(tx, &pool, now).await?;
+	let releases = releases(tx, &pool, now).await?;
 	Ok(Claimed::Send(Box::new(Claim {
 		payout,
 		pool,
 		recipient,
 		stored_expiry,
-		final_releases,
+		releases,
 	})))
 }
 
@@ -249,24 +259,26 @@ fn in_flight(payout: &RewardPayoutRow, now: Timestamp) -> bool {
 		&& payout.release_due_at.is_some_and(|until| until > now)
 }
 
-/// Payouts of `pool` that were released long enough ago to be final.
+/// Counts the payouts of `pool` that are released.
 ///
-/// Counting the newer ones too would refuse every payout that follows another
-/// within seconds, because finalized state doesn't show that one yet.
-async fn final_releases(
+/// The ones from the last minute count only for confirmed state. Finalized
+/// state may not show them yet, and expecting them there would refuse every
+/// payout that follows another within seconds.
+async fn releases(
 	connection: &impl Connection,
 	pool: &RewardPoolRow,
 	now: Timestamp,
-) -> Result<u16, RewardsError> {
+) -> Result<Releases, RewardsError> {
 	let released = RewardPayoutRow::query()
-		.filter(|row| {
-			row.pool_id.eq(pool.id)
-				& row.status.eq(name(&RewardPayoutStatus::Released))
-				& row.updated_at.lte(now - FINAL_AFTER)
-		})
-		.count(connection)
-		.await?;
-	Ok(u16::try_from(released).unwrap_or(u16::MAX))
+		.filter(|row| row.pool_id.eq(pool.id) & row.status.eq(name(&RewardPayoutStatus::Released)));
+	let older = released
+		.clone()
+		.filter(|row| row.updated_at.lte(now - FINAL_AFTER));
+	let most = |count| u16::try_from(count).unwrap_or(u16::MAX);
+	Ok(Releases {
+		confirmed: most(released.count(connection).await?),
+		finalized: most(older.count(connection).await?),
+	})
 }
 
 /// Reads the escrow and, when it can pay this index, sends the payout.
@@ -299,22 +311,27 @@ async fn send(rewards: &Rewards, claim: &Claim) -> ReleaseOutcome {
 		.and_then(|account| decide::decode_escrow(&account.data))
 		.map(|decoded| decoded.vault);
 	let index = u16::try_from(claim.payout.payout_index).unwrap_or(u16::MAX);
-	let outcome = decide::decide_release(&decide::ReleaseInput {
-		expected,
-		stored_expiry: claim.stored_expiry,
-		finalized,
-		confirmed,
-		vault,
-		escrow_address,
-		index,
-		recorded_released: claim.final_releases,
-		now_unix: Utc::now().timestamp(),
-		signer_available: rewards.has_signers(),
-	});
+	let outcome = decide_on_both(
+		&ReleaseInput {
+			expected,
+			stored_expiry: claim.stored_expiry,
+			finalized,
+			confirmed,
+			vault,
+			escrow_address,
+			index,
+			recorded_released: claim.releases.finalized,
+			now_unix: Utc::now().timestamp(),
+			signer_available: rewards.has_signers(),
+		},
+		claim.releases.confirmed,
+	);
+	if outcome != PAYABLE {
+		return outcome;
+	}
 	// The escrow can pay. Only a configured signer makes that a payout.
-	if outcome == failed(ReleaseCode::SignerUnavailable, true)
-		&& let (Gateway::Solana(solana), Some(signers), Some(vault_address)) =
-			(&rewards.gateway, rewards.signers(), vault_address)
+	if let (Gateway::Solana(solana), Some(signers), Some(vault_address)) =
+		(&rewards.gateway, rewards.signers(), vault_address)
 	{
 		return solana
 			.submit_release(
@@ -327,6 +344,38 @@ async fn send(rewards: &Rewards, claim: &Claim) -> ReleaseOutcome {
 			.await;
 	}
 	outcome
+}
+
+/// What the escrow says when it can pay. Only a configured signer makes that a
+/// payout.
+const PAYABLE: ReleaseOutcome = ReleaseOutcome::Failed {
+	code: ReleaseCode::SignerUnavailable,
+	retryable: true,
+};
+
+/// Decides on the finalized escrow, and then on the confirmed one, which is
+/// what a release would act on.
+///
+/// The creator may have closed this pool's escrow and opened another at the
+/// same address, which would pay an index a second time. That one doesn't show
+/// every release so far, `recorded_confirmed`.
+fn decide_on_both(input: &ReleaseInput, recorded_confirmed: u16) -> ReleaseOutcome {
+	let settled = decide::decide_release(input);
+	if settled != PAYABLE {
+		return settled;
+	}
+	match decide::decide_release(&ReleaseInput {
+		finalized: input.confirmed.clone(),
+		recorded_released: recorded_confirmed,
+		..input.clone()
+	}) {
+		PAYABLE => PAYABLE,
+		// Not final yet, so the next try looks again.
+		ReleaseOutcome::Failed { code, .. } => failed(code, true),
+		ReleaseOutcome::Released { .. } | ReleaseOutcome::AlreadyReleased => {
+			failed(ReleaseCode::ReleasePendingFinality, true)
+		}
+	}
 }
 
 async fn settle(

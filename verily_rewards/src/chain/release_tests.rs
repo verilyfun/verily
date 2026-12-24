@@ -235,12 +235,7 @@ fn failures() -> Vec<(Value, Vec<String>, ReleaseCode, bool)> {
 			false,
 		),
 		// And nothing at all when the logs don't say who did.
-		(
-			custom(1, 1),
-			Vec::new(),
-			ReleaseCode::ReleaseRejected,
-			false,
-		),
+		(custom(1, 1), Vec::new(), ReleaseCode::ReleaseRejected, true),
 		(
 			json!({ "InstructionError": [1, "InvalidAccountData"] }),
 			escrow(),
@@ -338,7 +333,35 @@ async fn a_failure_that_landed_names_the_same_reason_from_its_logs() {
 	};
 	assert_eq!(
 		release(&without_logs).await,
-		failed(ReleaseCode::ReleaseRejected, false)
+		failed(ReleaseCode::ReleaseRejected, true)
+	);
+}
+
+#[tokio::test]
+async fn a_failure_counts_only_once_its_block_is_confirmed() {
+	let processed = |err: &Value| {
+		let mut status = landed(err);
+		status["confirmationStatus"] = json!("processed");
+		status["confirmations"] = json!(0);
+		status
+	};
+	// The block was dropped, and the transaction went through in another one.
+	let dropped = Node {
+		statuses: Mutex::new(vec![processed(&custom(1, 12)), landed(&Value::Null)]),
+		..Node::default()
+	};
+	assert!(matches!(
+		release(&dropped).await,
+		ReleaseOutcome::Released { .. }
+	));
+	let undecided = Node {
+		statuses: Mutex::new(vec![processed(&custom(1, 12))]),
+		logs: Some(failing(&[program()])),
+		..Node::default()
+	};
+	assert_eq!(
+		release(&undecided).await,
+		failed(ReleaseCode::ReleaseUnconfirmed, true)
 	);
 }
 

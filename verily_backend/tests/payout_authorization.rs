@@ -8,6 +8,7 @@ use support::*;
 use uuid::Uuid;
 use verily_backend::jobs::run_payout_recovery_sweep;
 use verily_backend::schema::NewAccountClosureRow;
+use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::Reviewer;
 use verily_rewards::ops::{AcceptPayoutReview, CreateWalletLinkChallenge, LinkPayoutWallet};
 use verily_rewards::schema::{
@@ -99,6 +100,65 @@ async fn an_account_that_can_no_longer_sign_in_is_still_paid_what_it_won() {
 }
 
 #[tokio::test]
+async fn a_payout_waits_while_staff_hold_its_winner_or_their_attempt() {
+	let world = world().await;
+	let owner = world.person("owner@example.com").await;
+	let creator = world.person("creator@example.com").await;
+	let link = signed_link(&world, &owner).await;
+	world.call(&owner.identity, link).await.unwrap();
+	let payout = reserve(&world, &owner).await;
+	let db = world.db.system("hold a payout in a test");
+	let sweep = async || {
+		// As if ten minutes had passed.
+		RewardPayoutRow::update()
+			.set(|row| row.release_due_at, None)
+			.run(&db)
+			.await
+			.unwrap();
+		run_payout_recovery_sweep(&world.db, &world.backend)
+			.await
+			.unwrap();
+		RewardPayoutRow::get(&db, payout.id).await.unwrap()
+	};
+	let account = owner.account().to_string();
+	let attempt = payout.attempt_id.to_string();
+	for (kind, target) in [("account", &account), ("attempt", &attempt)] {
+		let mut case = NewModerationCaseRow {
+			reporter_id: creator.account(),
+			owner_id: Some(owner.account()),
+			target_kind: kind.to_owned(),
+			target_id: target.clone(),
+			reason: "fraud".to_owned(),
+			holds_on_report: true,
+			status: "open".to_owned(),
+			notes: None,
+			assigned_moderator_id: None,
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		for status in ["held", "appealed", "removed"] {
+			case.status = status.to_owned();
+			case.save(&db).await.unwrap();
+			let before = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+			let waiting = sweep().await;
+			assert_eq!(waiting.status, before.status, "{kind} {status}");
+			assert_eq!(waiting.release_tries, before.release_tries);
+			assert!(waiting.release_due_at.unwrap() > chrono::Utc::now());
+		}
+		// The creator gets back what isn't paid in time, so their report alone
+		// must not stop a payout.
+		for status in ["open", "under_review", "cleared"] {
+			case.status = status.to_owned();
+			case.save(&db).await.unwrap();
+			let before = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+			let tried = sweep().await;
+			assert_eq!(tried.release_tries, before.release_tries + 1, "{status}");
+		}
+	}
+}
+
+#[tokio::test]
 async fn acceptance_requires_an_active_granted_reviewer_other_than_the_owner() {
 	let mut rewards = planted_rewards();
 	rewards.review_threshold_atoms = 1;
@@ -168,16 +228,22 @@ async fn release_rechecks_the_grant_and_reviewer_account_after_acceptance() {
 				.unwrap(),
 			_ => unreachable!(),
 		}
-		assert_eq!(
-			run_payout_recovery_sweep(&world.db, &world.backend)
-				.await
-				.unwrap(),
-			0
-		);
+		// The job puts it back in front of the reviewers, so another one can
+		// accept it.
+		for picked_up in [1, 0] {
+			assert_eq!(
+				run_payout_recovery_sweep(&world.db, &world.backend)
+					.await
+					.unwrap(),
+				picked_up,
+				"{reason}"
+			);
+		}
 		let report = release_payout(&world.db, &world.rewards, payout.id.uuid())
 			.await
 			.unwrap();
 		assert_eq!(report.payout.status, RewardPayoutStatus::HeldForReview);
+		assert_eq!(report.tries, 0);
 		let held = RewardPayoutRow::get(&world.db, payout.id).await.unwrap();
 		assert_eq!(held.payout_index, payout.payout_index);
 		assert_eq!(held.recipient_wallet, payout.recipient_wallet);

@@ -35,6 +35,7 @@ use verily_rewards::ReleaseOutcome;
 use verily_rewards::ReleaseReport;
 use verily_rewards::RewardsError;
 use verily_rewards::schema::ActionRow;
+use verily_rewards::schema::RewardPayoutRow;
 use verily_rewards::schema::WalletLinkChallengeRow;
 use verily_shared::ActionLocalCheck;
 use verily_shared::ActionRequirementKind;
@@ -917,7 +918,7 @@ pub async fn run_payout_recovery_sweep(db: &Db, backend: &BackendHandle) -> Resu
 	let mut seen = HashSet::new();
 	let mut first_error = None;
 	while started.elapsed() < PAYOUT_PASS {
-		let mut due = due_payouts(db, backend).await?;
+		let mut due = due_payouts(db).await?;
 		due.retain(|id| seen.insert(*id));
 		if due.is_empty() {
 			break;
@@ -949,7 +950,7 @@ pub async fn run_payout_recovery_sweep(db: &Db, backend: &BackendHandle) -> Resu
 
 /// The next payouts that are due and that nothing holds, the longest due
 /// first. Releasing one checks all of this again under its lock.
-async fn due_payouts(db: &Db, backend: &BackendHandle) -> Result<Vec<Uuid>, DbError> {
+async fn due_payouts(db: &Db) -> Result<Vec<Uuid>, DbError> {
 	let accounts = crate::serve::accounts_table(db.dialect());
 	let bind = match db.dialect() {
 		Dialect::Postgres => "$",
@@ -966,8 +967,7 @@ async fn due_payouts(db: &Db, backend: &BackendHandle) -> Result<Vec<Uuid>, DbEr
 			   AND p.payable_until > {bind}1 AND pool.refund_after > {bind}1
 			   AND (p.recipient_wallet IS NOT NULL OR EXISTS (
 			       SELECT 1 FROM payout_wallets w WHERE w.account_id = p.account_id))
-			   AND ((p.status <> 'heldForReview' AND pool.amount_per_payout <= {bind}2)
-			        OR EXISTS (SELECT 1 FROM reviewers r
+			   AND (p.status <> 'heldForReview' OR EXISTS (SELECT 1 FROM reviewers r
 			                   JOIN {accounts} a ON a.id = r.account_id
 			                   WHERE r.account_id = p.person_accepted_by
 			                     AND r.account_id <> p.account_id
@@ -977,10 +977,7 @@ async fn due_payouts(db: &Db, backend: &BackendHandle) -> Result<Vec<Uuid>, DbEr
 			                     AND r.granted_at <= p.person_accepted_at))
 			 ORDER BY COALESCE(p.release_due_at, p.created_at), p.id LIMIT 25"
 			),
-			args: vec![
-				Value::Timestamp(Utc::now()),
-				Value::Int(backend.0.rewards.review_threshold_atoms),
-			],
+			args: vec![Value::Timestamp(Utc::now())],
 		})
 		.await?;
 	rows.into_iter()
@@ -994,6 +991,18 @@ async fn due_payouts(db: &Db, backend: &BackendHandle) -> Result<Vec<Uuid>, DbEr
 /// Tries one payout and logs how that went. A try that broke off waits behind
 /// the others, so it can't hold them up.
 async fn send_payout(db: &Db, backend: &BackendHandle, id: Uuid) -> Result<(), DbError> {
+	let postpone = async || {
+		verily_rewards::postpone_payout(db, id)
+			.await
+			.map_err(|error| {
+				DbError::Query(format!("a payout was not postponed: {error:?}").into())
+			})
+	};
+	let payout = RewardPayoutRow::get(db, Id::from_uuid(id)).await?;
+	if crate::serve::moderation::is_payout_held(db, &payout).await? {
+		tracing::info!(%id, "a payout waits because staff hold the account or the attempt");
+		return postpone().await;
+	}
 	let error = match verily_rewards::release_due_payout(db, &backend.0.rewards, id).await {
 		Ok(report) => {
 			log_release(&report);
@@ -1008,9 +1017,7 @@ async fn send_payout(db: &Db, backend: &BackendHandle, id: Uuid) -> Result<(), D
 		Err(error) => error,
 	};
 	tracing::error!(?error, %id, "a payout could not be tried");
-	verily_rewards::postpone_payout(db, id)
-		.await
-		.map_err(|error| DbError::Query(format!("a payout was not postponed: {error:?}").into()))
+	postpone().await
 }
 
 fn log_release(report: &ReleaseReport) {

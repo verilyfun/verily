@@ -630,7 +630,8 @@ async fn await_release<T: Transport>(
 
 /// What a node knows about a sent transaction.
 enum Landing {
-	/// Not in a block it has confirmed yet.
+	/// Not in a confirmed block yet. What it did in a block that may still be
+	/// dropped says nothing.
 	Waiting,
 	Confirmed,
 	Failed(TransactionFailure),
@@ -673,14 +674,14 @@ async fn signature_status<T: Transport>(
 		))
 		.await?;
 	Ok(statuses.value.into_iter().next().flatten().map(|status| {
-		if let Some(failure) = status.err {
-			return Landing::Failed(failure);
-		}
-		match status.confirmation_status {
-			Some(ConfirmationStatus::Confirmed | ConfirmationStatus::Finalized) => {
-				Landing::Confirmed
-			}
-			_ => Landing::Waiting,
+		let confirmed = matches!(
+			status.confirmation_status,
+			Some(ConfirmationStatus::Confirmed | ConfirmationStatus::Finalized)
+		);
+		match status.err {
+			_ if !confirmed => Landing::Waiting,
+			Some(failure) => Landing::Failed(failure),
+			None => Landing::Confirmed,
 		}
 	}))
 }
@@ -752,7 +753,8 @@ fn release_failure(
 
 /// Names what one instruction failed with. A custom code means something only
 /// beside the program that raised it: the escrow's codes overlap the token
-/// program's.
+/// program's. When the logs don't name it, the cause is unknown, so it is tried
+/// again soon: the index may be paid already.
 fn instruction_failure(
 	index: u8,
 	cause: &InstructionFailure,
@@ -780,7 +782,10 @@ fn instruction_failure(
 			failed(ReleaseCode::VaultUnderfunded, false)
 		}
 		Some((TOKEN_PROGRAM, _)) => failed(ReleaseCode::TokenTransferFailed, false),
-		_ => failed(ReleaseCode::ReleaseRejected, false),
+		_ => failed(
+			ReleaseCode::ReleaseRejected,
+			raised.is_none() && matches!(cause, InstructionFailure::Custom(_)),
+		),
 	}
 }
 
