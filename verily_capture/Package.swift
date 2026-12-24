@@ -13,7 +13,6 @@ let package = Package(
             path: "apple",
             linkerSettings: [
                 .linkedFramework("AVFoundation"),
-                .linkedFramework("CoreLocation"),
                 .linkedFramework("CoreMotion")
             ]
         )

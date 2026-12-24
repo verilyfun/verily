@@ -619,6 +619,28 @@ builds of the runtime.
   device pseudonym is the attested `captureDeviceKeyId`, never a key the
   phone chose. Its assessments are append-only.
 
+## Reading a position
+
+`verily_app::location` reads every position the app uses:
+
+- A place check and a creator's pin listen for up to 30 seconds. A position
+  within 10 m ends the wait at once. One within 65 m starts an 8 second
+  settling time, after which the most accurate position heard is used. The
+  server still applies the action's own accuracy limit.
+- Nearby takes the first position within 300 m, up to a minute old.
+- iPhones and Macs answer through LeptosKit's location plugin. Android place
+  checks and pins use `verily-capture`, which asks every location source for
+  its highest accuracy in one session.
+- A browser keeps one watch open for the whole read, which also asks for
+  permission. `navigator.permissions` can't be trusted to say whether someone
+  agreed, and a computer that isn't moving may answer only once.
+- A position that software supplied ends the read, and a place check refuses
+  one the platform can't vouch for. Browsers can't tell, so a browser never
+  submits a place check.
+- The person hears why there is no position: access is off, only an
+  approximate position was shared, nothing arrived in time, or another app
+  supplied it.
+
 ## Nearby discovery
 
 The Do list and map share the same signed-in catalogue. Both look at 500
@@ -630,8 +652,9 @@ ID, a 0.005° grid cell and an optional distance for each placed result.
 Actions without coordinates stay in the list. Switching views needs no
 location permission.
 
-Nearby asks for a single fix when the participant chooses to share it. The
-app rounds it to a grid cell before keeping it in session state or sending
+Nearby reads one position when the participant chooses to share it, on a
+phone, a Mac, or in a browser. Approximate access is enough. The app rounds
+the position to a grid cell before keeping it in session state or sending
 it. The server snaps both the search point and each place to that grid.
 It uses only cell centres to decide which actions fall within 25 km and
 to sort them nearest first. Nearby distances are rounded to 500 m. The
