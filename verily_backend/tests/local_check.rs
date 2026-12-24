@@ -1,0 +1,276 @@
+//! What the server's replay of a local check decides, with a scripted model.
+
+mod support;
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+
+use leptoskit_db::Db;
+use serde_json::Value;
+use serde_json::json;
+use support::*;
+use verily_api::AttemptStatus;
+use verily_app::ops::BeginAttempt;
+use verily_app::ops::BeginCapture;
+use verily_app::ops::CompleteAttempt;
+use verily_app::ops::ListReviewQueue;
+use verily_backend::jobs::run_evidence_verification_sweep;
+use verily_backend::schema::ActionRow;
+use verily_backend::schema::EvidenceDecision;
+use verily_backend::schema::EvidenceVerificationVoteRow;
+use verily_shared::ActionLocalCheck;
+use verily_shared::LocalCheckTask;
+use verily_verification::local_check::LocalCheckReplay;
+use verily_verification::local_check::LocalCheckReplayer;
+use verily_verification::local_check::ReplayFuture;
+use verily_verification::local_check::Unavailable;
+use verily_verification::local_check::model_pin_for;
+
+/// One call: the rule, the bytes in the copy, its type, and where it was.
+type Seen = (ActionLocalCheck, Vec<u8>, String, PathBuf);
+
+struct Scripted {
+	answer: LocalCheckReplay,
+	seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl LocalCheckReplayer for Scripted {
+	fn replay<'a>(
+		&'a self,
+		check: &'a ActionLocalCheck,
+		media: &'a Path,
+		mime_type: &'a str,
+	) -> ReplayFuture<'a> {
+		self.seen.lock().unwrap().push((
+			check.clone(),
+			std::fs::read(media).unwrap(),
+			mime_type.to_owned(),
+			media.to_owned(),
+		));
+		Box::pin(async { self.answer.clone() })
+	}
+}
+
+/// An action that asks for a sound, and one person's recording for it.
+struct Scene {
+	world: World,
+	ada: Person,
+	attempt: String,
+	seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Scene {
+	/// Hands in a recording for a rule that `change` altered, on a server
+	/// whose model answers `answer`, and lets the worker check it.
+	async fn checked(answer: LocalCheckReplay, change: impl FnOnce(&mut Value)) -> Self {
+		let mut world = world().await;
+		let seen = Arc::new(Mutex::new(Vec::new()));
+		Arc::get_mut(&mut world.backend.0)
+			.unwrap()
+			.local_check_replayer = Arc::new(Scripted {
+			answer,
+			seen: seen.clone(),
+		});
+		world.seed().await;
+		let db = world.db.system("ask for a sound");
+		let mut action = ActionRow::query()
+			.filter(|row| row.action_key.eq("seed-book-market-hello"))
+			.one(&db)
+			.await
+			.unwrap();
+		let mut rules: Value = serde_json::from_str(&action.requirements_json).unwrap();
+		rules[0]["draft"]["localCheck"] = json!({
+			"task": "sound", "label": "Clapping", "minScore": 0.5, "minFrames": 2,
+		});
+		rules[0]["draft"]["verificationPrompt"] = Value::Null;
+		rules[0]["draft"]["spokenChallengeRequired"] = json!(false);
+		change(&mut rules[0]["draft"]);
+		action.requirements_json = rules.to_string();
+		action.save(&db).await.unwrap();
+		let requirement = rules[0]["id"].as_str().unwrap().to_owned();
+
+		let ada = world.person("ada@example.com").await;
+		let attempt = world
+			.call(
+				&ada.identity,
+				BeginAttempt {
+					action_id: action.id.to_string(),
+				},
+			)
+			.await
+			.unwrap()
+			.attempt_id;
+		world
+			.call(
+				&ada.identity,
+				BeginCapture {
+					attempt_id: attempt.clone(),
+					requirement_id: requirement.clone(),
+				},
+			)
+			.await
+			.unwrap();
+		world
+			.submit_review_media(&ada, &attempt, &requirement, "audio/mp4")
+			.await;
+		Box::pin(run_evidence_verification_sweep(&world.db, &world.backend))
+			.await
+			.unwrap();
+		Self {
+			world,
+			ada,
+			attempt,
+			seen,
+		}
+	}
+
+	fn db(&self) -> Db {
+		self.world.db.system("read what the replay decided")
+	}
+
+	/// The newest decision: its verifier, reason and status.
+	async fn decision(&self) -> (String, String, String) {
+		let row = EvidenceDecision::query()
+			.order_by(|row| row.created_at.desc())
+			.order_by(|row| row.id.desc())
+			.first(&self.db())
+			.await
+			.unwrap()
+			.unwrap();
+		(row.verifier_type, row.reason_code, row.status)
+	}
+
+	async fn votes(&self) -> Vec<EvidenceVerificationVoteRow> {
+		EvidenceVerificationVoteRow::query()
+			.all(&self.db())
+			.await
+			.unwrap()
+	}
+
+	async fn status(&self) -> AttemptStatus {
+		self.world
+			.call(
+				&self.ada.identity,
+				CompleteAttempt {
+					attempt_id: self.attempt.clone(),
+				},
+			)
+			.await
+			.unwrap()
+			.status
+	}
+}
+
+fn decided(verifier: &str, reason: &str, status: &str) -> (String, String, String) {
+	(verifier.into(), reason.into(), status.into())
+}
+
+fn as_is(_: &mut Value) {}
+
+#[tokio::test]
+async fn a_replay_that_finds_the_match_accepts_exactly_the_sealed_bytes() {
+	let scene = Scene::checked(LocalCheckReplay::Scored(vec![0.1, 0.8, 0.75]), as_is).await;
+	assert_eq!(
+		scene.decision().await,
+		decided("mediapipe-local-check", "local_check_matched", "accepted")
+	);
+	assert_eq!(scene.status().await, AttemptStatus::Verified);
+
+	let votes = scene.votes().await;
+	let pin = model_pin_for(LocalCheckTask::Sound);
+	assert_eq!(votes.len(), 1);
+	assert_eq!(votes[0].verdict, "fulfilled");
+	assert_eq!(votes[0].model_id, pin.id);
+	assert_eq!(votes[0].resolved_model_id.as_ref(), Some(&pin.sha256));
+	assert_eq!(
+		votes[0].provider_name.as_deref(),
+		Some("mediapipe-local-check")
+	);
+	assert!((votes[0].confidence.unwrap() - 0.8).abs() < 1e-6);
+
+	let seen = scene.seen.lock().unwrap();
+	let [(check, bytes, mime_type, copy)] = seen.as_slice() else {
+		panic!("the replay should run once");
+	};
+	assert_eq!(
+		(check.label.as_str(), check.min_frames),
+		("Clapping", 2),
+		"the rule comes from the action"
+	);
+	assert_eq!(bytes, &media_fixture("audio/mp4"));
+	assert_eq!(mime_type, "audio/mp4");
+	assert!(!copy.exists(), "the copy is deleted after the replay");
+}
+
+#[tokio::test]
+async fn a_replay_that_misses_the_match_rejects_the_proof() {
+	let scene = Scene::checked(LocalCheckReplay::Scored(vec![0.1, 0.8, 0.2]), as_is).await;
+	assert_eq!(
+		scene.decision().await,
+		decided(
+			"mediapipe-local-check",
+			"local_check_not_matched",
+			"rejected"
+		)
+	);
+	assert_eq!(scene.votes().await[0].verdict, "not_fulfilled");
+	assert_eq!(scene.status().await, AttemptStatus::Rejected);
+}
+
+#[tokio::test]
+async fn a_replay_that_cannot_run_leaves_the_proof_to_a_person_and_says_why() {
+	let scene = Scene::checked(LocalCheckReplay::Unavailable(Unavailable::Runtime), as_is).await;
+	assert_eq!(
+		scene.decision().await,
+		decided(
+			"manual-review-fallback",
+			"mp_replay_unavailable",
+			"manual_review"
+		)
+	);
+	let votes = scene.votes().await;
+	assert_eq!(votes.len(), 1);
+	assert_eq!(votes[0].verdict, "failed");
+	assert_eq!(votes[0].confidence, None);
+	assert_eq!(
+		votes[0].error_code.as_deref(),
+		Some("mp_runtime_unavailable")
+	);
+	assert_eq!(scene.status().await, AttemptStatus::PendingReview);
+
+	let rex = scene.world.person("rex@example.com").await;
+	scene.world.grant_reviewer(&rex).await;
+	let queue = scene
+		.world
+		.call(&rex.identity, ListReviewQueue {})
+		.await
+		.unwrap();
+	assert_eq!(queue.len(), 1);
+}
+
+#[tokio::test]
+async fn a_match_alone_never_covers_what_the_creator_described() {
+	for replay in [vec![0.9, 0.9], vec![0.1, 0.1]] {
+		let found = replay[0] > 0.5;
+		let scene = Scene::checked(LocalCheckReplay::Scored(replay), |rule| {
+			rule["verificationPrompt"] = json!("Clap in front of the statue in the square.");
+		})
+		.await;
+		// No model may run on this server, so a person decides, with the
+		// replay on record.
+		assert_eq!(
+			scene.decision().await,
+			decided(
+				"manual-review-fallback",
+				"media_verifier_unavailable",
+				"manual_review"
+			)
+		);
+		let votes = scene.votes().await;
+		assert_eq!(votes.len(), 1);
+		assert_eq!(votes[0].verdict == "fulfilled", found);
+		assert_eq!(scene.status().await, AttemptStatus::PendingReview);
+	}
+}

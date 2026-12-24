@@ -71,7 +71,8 @@ pub struct EvidenceVerificationJobRow {
 	pub updated_at: Timestamp,
 }
 
-/// One model vote recorded during media verification (zero prose persisted).
+/// One vote recorded during media verification: a model's, or the server's own
+/// replay of a local check. It holds no prose.
 #[table(name = "evidence_verification_votes", index(evidence_id))]
 pub struct EvidenceVerificationVoteRow {
 	pub id: Id<EvidenceVerificationVoteRow>,
@@ -87,6 +88,17 @@ pub struct EvidenceVerificationVoteRow {
 	pub error_code: Option<String>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
+	/// The exact model that answered: a provider's versioned name, or the
+	/// SHA-256 of the replay's model file.
+	pub resolved_model_id: Option<String>,
+	pub provider_name: Option<String>,
+	pub response_id: Option<String>,
+	/// `heard`, `not_heard`, `abstained` or `unclear`, when a word was asked for.
+	pub spoken_challenge: Option<String>,
+	pub input_tokens: Option<i64>,
+	pub output_tokens: Option<i64>,
+	/// What the provider says the call cost, in its credits.
+	pub cost_credits: Option<f64>,
 }
 
 /// Short-lived venue QR challenge created by an action's creator and redeemed once.

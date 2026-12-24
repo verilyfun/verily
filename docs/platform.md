@@ -402,40 +402,35 @@ Every media proof can add the **spoken challenge**: a word from Verily's own
 list that the person says while recording, so a pre-recorded or generated clip
 cannot contain it.
 
-## Local verification with MP
+## Local verification with MediaPipe
 
 Simple actions are checked by MediaPipe models running through
-[MP](https://github.com/ifiokjr/mediapipe) (`mp_vision`, `mp_audio`,
-`mp_camera`), following MP's own rule that a local result is guidance, never
-authorization:
+[`mediapipe_core`](https://github.com/ifiokjr/mediapipe), following its own
+rule that a result on the phone is guidance, never authorization:
 
-1. **On the phone,** the pinned model runs live while the person captures.
-   It guides ("we can't see your thumb yet") and finishes the capture the
-   moment the gesture, object, sound, or rep is detected.
-2. **The device result is advisory.** It is submitted with the evidence, the
-   model id, and the model's SHA-256, kept for calibration, and never used to
-   decide anything.
-3. **On the server,** Verily replays the same digest-pinned model over the
-   evidence it pinned in storage (frames sampled from the video, the photo, or
-   the decoded audio). That replay is the decision, recorded with
-   `verifierType = mp-replay` and the model digest.
+1. **On the phone,** a movement is counted live while the person captures, so
+   they see each rep land. Gestures, objects, and sounds are not recognized on
+   the phone yet; the person records and the server checks.
+2. **What a phone reports is advice.** It is never used to decide anything.
+3. **On the server,** Verily replays the digest-pinned model over the evidence
+   it pinned in storage (frames sampled from the video, the photo, or the
+   decoded audio). That replay is the decision, recorded with
+   `verifierType = mediapipe-local-check` and the model's digest.
 4. **No runtime, no shortcut.** Where the server cannot run the model, the
-   requirement falls back to its AI policy or to a person. It never trusts the
-   phone's result alone.
+   requirement falls back to its AI policy or to a person.
 
-Models are pinned by URL, byte length, and SHA-256, downloaded once, and
-verified on every load, on the phone and on the server.
+Models are pinned by URL, byte length, and SHA-256, and verified on every load.
 
 A media requirement declares its check as
 `localCheck: {task: gesture|object|sound, label, minScore 0.3–0.99, minFrames 1–30}`
 (always one frame for a photo). Labels come from allow-lists the server and
 the app share through `verily_shared` and `verily_verification`: the gesture recognizer's
 seven canned gestures, the 80 COCO classes, and a reviewed subset of YAMNet
-sounds. The phone receives the pinned model in
-`localCheckModel`. Because a model cannot hear a spoken word, the spoken
-challenge is off by default for a local check; when a creator turns it on, the
-replay is recorded as a vote and the AI policy or a person decides. See
-[verification](verification.md#on-device-checks-replayed-on-the-server-mp-replay).
+sounds. Because a model cannot hear a spoken word, the spoken challenge is off
+by default for a local check. When a creator turns it on, or describes
+something of their own, the replay is recorded as a vote and the AI policy or a
+person decides. See
+[verification](verification.md#local-checks-replayed-on-the-server).
 
 ## Security notes
 

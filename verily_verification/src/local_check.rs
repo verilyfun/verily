@@ -1,22 +1,47 @@
-//! MediaPipe local-check catalog and server-side replay.
+//! `MediaPipe` local checks: what a creator may ask for, and the server's
+//! replay of it over the sealed proof.
 //!
-//! Shares the exact SHA-256-pinned model definitions from `leptoskit/mediapipe`
-//! (`mediapipe::models`) and replays gesture, object, and sound checks via
-//! `mediapipe::native` + `ffmpeg` when the native runtime is installed, failing
-//! cleanly to `Unavailable` (AI/manual fallback) when it is not.
+//! The replay uses the models that `mediapipe::models` pins by SHA-256,
+//! `libmediapipe`, and `ffmpeg`. A host without one of them answers
+//! [`LocalCheckReplay::Unavailable`], and the AI policy or a person decides.
 
+mod decode;
+mod models;
+
+use std::future::Future;
 use std::path::Path;
-use std::process::Command;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::OnceLock;
 
-use mediapipe::models::{
-	ModelCache, ModelPin, efficientdet_lite0_pin, gesture_recognizer_pin, yamnet_pin,
-};
+use mediapipe::AudioBuffer;
+use mediapipe::AudioClassifierOptions;
+use mediapipe::Category;
+use mediapipe::ClassifierOptions;
+use mediapipe::GestureRecognizerOptions;
+use mediapipe::MpImage;
+use mediapipe::ObjectDetectorOptions;
+use mediapipe::RunningMode;
+use mediapipe::models::ModelPin;
+use mediapipe::models::efficientdet_lite0_pin;
+use mediapipe::models::gesture_recognizer_pin;
+use mediapipe::models::yamnet_pin;
 use mediapipe::native::NativeRuntime;
-use mediapipe::{
-	AudioBuffer, AudioClassifierOptions, ClassifierOptions, GestureRecognizerOptions, MpImage,
-	ObjectDetectorOptions, RunningMode,
-};
-use verily_shared::{ActionLocalCheck, LocalCheckModelView, LocalCheckTask};
+use verily_shared::ActionLocalCheck;
+use verily_shared::LocalCheckModelView;
+use verily_shared::LocalCheckTask;
+
+use self::models::ModelStore;
+
+/// `verifier_type` of a decision that the replay made, and `provider_name` of
+/// its vote.
+pub const VERIFIER: &str = "mediapipe-local-check";
+/// The replay found what the rule asks for.
+pub const MATCHED: &str = "local_check_matched";
+/// The replay ran and did not find it.
+pub const NOT_MATCHED: &str = "local_check_not_matched";
+/// The replay could not run, so a person decides.
+pub const REPLAY_UNAVAILABLE: &str = "mp_replay_unavailable";
 
 pub const MIN_SCORE: f64 = 0.3;
 pub const MAX_SCORE: f64 = 0.99;
@@ -190,292 +215,267 @@ pub fn validate_local_check(check: &ActionLocalCheck) -> Result<(), &'static str
 	Ok(())
 }
 
-/// Outcome of server-side MediaPipe replay on immutable evidence bytes.
-#[derive(Debug, Clone, PartialEq)]
-pub enum LocalCheckReplayOutcome {
-	Matched {
-		matched_frames: i32,
-		best_score: f32,
-		reason_code: &'static str,
-	},
-	NotMatched {
-		matched_frames: i32,
-		best_score: f32,
-		reason_code: &'static str,
-	},
-	Unavailable {
-		reason_code: &'static str,
-	},
+/// The verifier text the server writes for a check whose creator added no
+/// words. Labels come from the allow-list, so no creator text reaches a model.
+#[must_use]
+pub fn verification_prompt(check: &ActionLocalCheck) -> String {
+	let label = check.label.replace('_', " ").to_lowercase();
+	match check.task {
+		LocalCheckTask::Gesture => format!(
+			"Verify that a real hand clearly makes the \"{label}\" gesture in this live capture."
+		),
+		LocalCheckTask::Object => {
+			format!("Verify that a real {label} is clearly visible in this live capture.")
+		}
+		LocalCheckTask::Sound => {
+			format!("Verify that this live recording clearly contains the sound: {label}.")
+		}
+	}
 }
 
-/// Server-side MediaPipe replayer using `leptoskit/mediapipe` native C runtime + `ffmpeg`.
-#[derive(Debug, Clone)]
-pub struct MediaPipeLocalCheckReplayer {
-	cache: ModelCache,
+/// Why a replay could not run. The code is stable and safe to persist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+	/// `libmediapipe` is not installed here, or refused the model.
+	Runtime,
+	ModelDownload,
+	ModelDigest,
+	/// The proof could not be copied where the decoder can read it.
+	Evidence,
+	/// `ffmpeg` or `ffprobe` is not installed here.
+	Decoder,
+	MediaDecode,
+	Replay,
+}
+
+impl Unavailable {
+	#[must_use]
+	pub const fn code(self) -> &'static str {
+		match self {
+			Self::Runtime => "mp_runtime_unavailable",
+			Self::ModelDownload => "mp_model_download_failed",
+			Self::ModelDigest => "mp_model_digest_mismatch",
+			Self::Evidence => "mp_evidence_unreadable",
+			Self::Decoder => "mp_decoder_unavailable",
+			Self::MediaDecode => "mp_media_decode_failed",
+			Self::Replay => "mp_replay_failed",
+		}
+	}
+}
+
+/// What one replay produced.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocalCheckReplay {
+	/// The label's best score in each sampled frame or audio window, in order.
+	Scored(Vec<f32>),
+	/// Nothing was judged.
+	Unavailable(Unavailable),
+}
+
+impl LocalCheckReplay {
+	/// Whether enough frames or windows reached the rule's score. `None` when
+	/// the replay could not run.
+	#[must_use]
+	pub fn matched(&self, check: &ActionLocalCheck) -> Option<bool> {
+		let Self::Scored(scores) = self else {
+			return None;
+		};
+		let matching = scores
+			.iter()
+			.filter(|score| f64::from(**score) >= check.min_score)
+			.count();
+		// An empty rule would accept anything, so it accepts nothing.
+		Some(check.min_frames > 0 && i64::try_from(matching).is_ok_and(|n| n >= check.min_frames))
+	}
+
+	/// The highest score. `None` when the replay could not run.
+	#[must_use]
+	pub fn confidence(&self) -> Option<f64> {
+		let Self::Scored(scores) = self else {
+			return None;
+		};
+		let best = scores.iter().copied().fold(0.0_f32, f32::max);
+		Some(f64::from(best).clamp(0.0, 1.0))
+	}
+}
+
+/// The answer of a [`LocalCheckReplayer`].
+pub type ReplayFuture<'a> = Pin<Box<dyn Future<Output = LocalCheckReplay> + Send + 'a>>;
+
+/// Runs a pinned model over a copy of the sealed proof. A trait so that tests
+/// can script what the model saw.
+pub trait LocalCheckReplayer: Send + Sync {
+	/// Scores `check`'s label in every sampled frame or window of `media`.
+	/// A missing runtime, model or decoder is an answer, never a verdict.
+	fn replay<'a>(
+		&'a self,
+		check: &'a ActionLocalCheck,
+		media: &'a Path,
+		mime_type: &'a str,
+	) -> ReplayFuture<'a>;
+}
+
+/// Replays with `libmediapipe` and `ffmpeg`, using exactly the pinned models.
+#[derive(Debug)]
+pub struct MediaPipeReplayer {
+	models: ModelStore,
 	runtime: Option<NativeRuntime>,
 }
 
-impl MediaPipeLocalCheckReplayer {
-	/// Build a replayer backed by `model_dir`, probing `libmediapipe`.
+impl MediaPipeReplayer {
+	/// Loads `libmediapipe` from `MEDIAPIPE_LIBRARY_PATH` or the system's
+	/// library folders, and keeps models in `model_dir`.
 	#[must_use]
-	pub fn new(model_dir: impl Into<std::path::PathBuf>) -> Self {
+	pub fn new(model_dir: impl Into<PathBuf>) -> Self {
 		Self {
-			cache: ModelCache::new(model_dir),
-			runtime: NativeRuntime::load_default().ok(),
+			models: ModelStore::new(model_dir),
+			runtime: runtime(),
 		}
 	}
 
 	/// Whether `libmediapipe` is loaded on this host.
 	#[must_use]
-	pub fn is_runtime_available(&self) -> bool {
+	pub const fn is_runtime_available(&self) -> bool {
 		self.runtime.is_some()
 	}
 
-	/// Replay `check` against a local evidence file path.
-	///
-	/// Always fails honestly to [`LocalCheckReplayOutcome::Unavailable`] when
-	/// `libmediapipe`, the verified model file, or `ffmpeg` is absent.
-	#[must_use]
-	pub fn replay_file(
+	async fn scores(
 		&self,
 		check: &ActionLocalCheck,
-		media_path: &Path,
-	) -> LocalCheckReplayOutcome {
-		if validate_local_check(check).is_err() {
-			return LocalCheckReplayOutcome::NotMatched {
-				matched_frames: 0,
-				best_score: 0.0,
-				reason_code: "local_check_invalid_rule",
-			};
-		}
-		let Some(runtime) = &self.runtime else {
-			return LocalCheckReplayOutcome::Unavailable {
-				reason_code: "mp_replay_unavailable",
-			};
+		media: &Path,
+		mime_type: &str,
+	) -> Result<Vec<f32>, Unavailable> {
+		validate_local_check(check).map_err(|_| Unavailable::Replay)?;
+		let runtime = self.runtime.clone().ok_or(Unavailable::Runtime)?;
+		let model = self.models.load(&model_pin_for(check.task)).await?;
+		let input = match check.task {
+			LocalCheckTask::Sound => Input::Sound(decode::audio(media).await?),
+			LocalCheckTask::Gesture | LocalCheckTask::Object => {
+				let photo = mime_type.trim().to_ascii_lowercase().starts_with("image/");
+				Input::Frames(decode::frames(media, photo).await?)
+			}
 		};
-		let pin = model_pin_for(check.task);
-		let Ok((model_path, _)) = self.cache.load_verified(&pin) else {
-			return LocalCheckReplayOutcome::Unavailable {
-				reason_code: "mp_replay_model_unavailable",
-			};
-		};
-		match check.task {
-			LocalCheckTask::Sound => replay_audio(runtime, &model_path, check, media_path),
-			LocalCheckTask::Gesture => replay_gesture(runtime, &model_path, check, media_path),
-			LocalCheckTask::Object => replay_object(runtime, &model_path, check, media_path),
-		}
+		let check = check.clone();
+		tokio::task::spawn_blocking(move || infer(&runtime, &model, &check, input))
+			.await
+			.map_err(|_| Unavailable::Replay)?
 	}
 }
 
-fn replay_audio(
+impl LocalCheckReplayer for MediaPipeReplayer {
+	fn replay<'a>(
+		&'a self,
+		check: &'a ActionLocalCheck,
+		media: &'a Path,
+		mime_type: &'a str,
+	) -> ReplayFuture<'a> {
+		Box::pin(async move {
+			match self.scores(check, media, mime_type).await {
+				Ok(scores) => LocalCheckReplay::Scored(scores),
+				Err(reason) => LocalCheckReplay::Unavailable(reason),
+			}
+		})
+	}
+}
+
+/// The library, loaded once and never unloaded: its worker threads outlive the
+/// tasks, and taking the code away from under them crashes the process.
+fn runtime() -> Option<NativeRuntime> {
+	static RUNTIME: OnceLock<Option<NativeRuntime>> = OnceLock::new();
+	RUNTIME
+		.get_or_init(|| NativeRuntime::load_default().ok())
+		.clone()
+}
+
+enum Input {
+	Frames(Vec<MpImage>),
+	Sound(Vec<f32>),
+}
+
+/// Runs the model. It is created for one replay and closed afterwards. One
+/// frame that fails leaves the whole replay without an answer, because a
+/// missing score would count against the participant.
+fn infer(
 	runtime: &NativeRuntime,
-	model_path: &Path,
+	model: &Path,
 	check: &ActionLocalCheck,
-	media_path: &Path,
-) -> LocalCheckReplayOutcome {
-	let Some(pcm) = decode_audio_pcm_16k(media_path) else {
-		return LocalCheckReplayOutcome::Unavailable {
-			reason_code: "mp_replay_decode_unavailable",
-		};
+	input: Input,
+) -> Result<Vec<f32>, Unavailable> {
+	// No score threshold: the best score is worth keeping when nothing passes.
+	let classifier = ClassifierOptions {
+		category_allowlist: vec![check.label.clone()],
+		..ClassifierOptions::default()
 	};
-	let opts = AudioClassifierOptions {
-		classifier: ClassifierOptions {
-			max_results: 5,
-			score_threshold: check.min_score as f32,
-			category_allowlist: vec![check.label.clone()],
-			category_denylist: Vec::new(),
-		},
-	};
-	let Ok(mut classifier) = runtime.create_audio_classifier(model_path, &opts) else {
-		return LocalCheckReplayOutcome::Unavailable {
-			reason_code: "mp_replay_unavailable",
-		};
-	};
-	let buf = AudioBuffer {
-		sample_rate_hz: 16_000.0,
-		channels: 1,
-		samples: pcm,
-	};
-	let Ok(result) = classifier.classify(&buf) else {
-		return LocalCheckReplayOutcome::Unavailable {
-			reason_code: "mp_replay_unavailable",
-		};
-	};
-	let mut matched = 0_i32;
-	let mut best = 0.0_f32;
-	for chunk in result.results {
-		let chunk_best = chunk
-			.heads
-			.into_iter()
-			.flat_map(|h| h.categories)
-			.filter(|c| c.category_name.as_deref() == Some(check.label.as_str()))
-			.map(|c| c.score)
-			.fold(0.0_f32, f32::max);
-		best = best.max(chunk_best);
-		if f64::from(chunk_best) >= check.min_score {
-			matched += 1;
+	match (check.task, input) {
+		(LocalCheckTask::Gesture, Input::Frames(frames)) => {
+			let options = GestureRecognizerOptions {
+				running_mode: RunningMode::Image,
+				num_hands: 2,
+				canned_gestures: classifier,
+				..GestureRecognizerOptions::default()
+			};
+			let mut recognizer = runtime
+				.create_gesture_recognizer(model, &options)
+				.map_err(|_| Unavailable::Runtime)?;
+			frames
+				.iter()
+				.map(|frame| {
+					let seen = recognizer
+						.recognize_image(frame, 0)
+						.map_err(|_| Unavailable::Replay)?;
+					Ok(best(seen.gestures.into_iter().flatten(), &check.label))
+				})
+				.collect()
 		}
-	}
-	outcome(matched, best, check.min_frames)
-}
-
-fn replay_gesture(
-	runtime: &NativeRuntime,
-	model_path: &Path,
-	check: &ActionLocalCheck,
-	media_path: &Path,
-) -> LocalCheckReplayOutcome {
-	let Some(frames) = decode_rgb_frames(media_path, MAX_FRAMES as usize) else {
-		return LocalCheckReplayOutcome::Unavailable {
-			reason_code: "mp_replay_decode_unavailable",
-		};
-	};
-	let opts = GestureRecognizerOptions {
-		running_mode: RunningMode::Image,
-		num_hands: 2,
-		canned_gestures: ClassifierOptions {
-			max_results: 3,
-			score_threshold: check.min_score as f32,
-			category_allowlist: vec![check.label.clone()],
-			category_denylist: Vec::new(),
-		},
-		..GestureRecognizerOptions::default()
-	};
-	let Ok(mut recognizer) = runtime.create_gesture_recognizer(model_path, &opts) else {
-		return LocalCheckReplayOutcome::Unavailable {
-			reason_code: "mp_replay_unavailable",
-		};
-	};
-	let mut matched = 0_i32;
-	let mut best = 0.0_f32;
-	for frame in &frames {
-		let Ok(res) = recognizer.recognize_image(frame, 0) else {
-			continue;
-		};
-		let frame_best = res
-			.gestures
-			.into_iter()
-			.flatten()
-			.filter(|c| c.category_name.as_deref() == Some(check.label.as_str()))
-			.map(|c| c.score)
-			.fold(0.0_f32, f32::max);
-		best = best.max(frame_best);
-		if f64::from(frame_best) >= check.min_score {
-			matched += 1;
+		(LocalCheckTask::Object, Input::Frames(frames)) => {
+			let options = ObjectDetectorOptions {
+				running_mode: RunningMode::Image,
+				classifier: ClassifierOptions {
+					max_results: 5,
+					..classifier
+				},
+			};
+			let mut detector = runtime
+				.create_object_detector(model, &options)
+				.map_err(|_| Unavailable::Runtime)?;
+			frames
+				.iter()
+				.map(|frame| {
+					let seen = detector
+						.detect_image(frame, 0)
+						.map_err(|_| Unavailable::Replay)?;
+					let categories = seen.detections.into_iter().flat_map(|d| d.categories);
+					Ok(best(categories, &check.label))
+				})
+				.collect()
 		}
-	}
-	outcome(matched, best, check.min_frames)
-}
-
-fn replay_object(
-	runtime: &NativeRuntime,
-	model_path: &Path,
-	check: &ActionLocalCheck,
-	media_path: &Path,
-) -> LocalCheckReplayOutcome {
-	let Some(frames) = decode_rgb_frames(media_path, MAX_FRAMES as usize) else {
-		return LocalCheckReplayOutcome::Unavailable {
-			reason_code: "mp_replay_decode_unavailable",
-		};
-	};
-	let opts = ObjectDetectorOptions {
-		running_mode: RunningMode::Image,
-		classifier: ClassifierOptions {
-			max_results: 5,
-			score_threshold: check.min_score as f32,
-			category_allowlist: vec![check.label.clone()],
-			category_denylist: Vec::new(),
-		},
-	};
-	let Ok(mut detector) = runtime.create_object_detector(model_path, &opts) else {
-		return LocalCheckReplayOutcome::Unavailable {
-			reason_code: "mp_replay_unavailable",
-		};
-	};
-	let mut matched = 0_i32;
-	let mut best = 0.0_f32;
-	for frame in &frames {
-		let Ok(res) = detector.detect_image(frame, 0) else {
-			continue;
-		};
-		let frame_best = res
-			.detections
-			.into_iter()
-			.flat_map(|d| d.categories)
-			.filter(|c| c.category_name.as_deref() == Some(check.label.as_str()))
-			.map(|c| c.score)
-			.fold(0.0_f32, f32::max);
-		best = best.max(frame_best);
-		if f64::from(frame_best) >= check.min_score {
-			matched += 1;
+		(LocalCheckTask::Sound, Input::Sound(samples)) => {
+			let mut listener = runtime
+				.create_audio_classifier(model, &AudioClassifierOptions { classifier })
+				.map_err(|_| Unavailable::Runtime)?;
+			let heard = listener
+				.classify(&AudioBuffer {
+					sample_rate_hz: f64::from(decode::SAMPLE_RATE),
+					channels: 1,
+					samples,
+				})
+				.map_err(|_| Unavailable::Replay)?;
+			let windows = heard.results.into_iter().map(|window| {
+				let categories = window.heads.into_iter().flat_map(|head| head.categories);
+				best(categories, &check.label)
+			});
+			Ok(windows.collect())
 		}
-	}
-	outcome(matched, best, check.min_frames)
-}
-
-fn outcome(matched_frames: i32, best_score: f32, min_frames: i64) -> LocalCheckReplayOutcome {
-	if i64::from(matched_frames) >= min_frames {
-		LocalCheckReplayOutcome::Matched {
-			matched_frames,
-			best_score,
-			reason_code: "local_check_matched",
-		}
-	} else {
-		LocalCheckReplayOutcome::NotMatched {
-			matched_frames,
-			best_score,
-			reason_code: "local_check_not_matched",
-		}
+		_ => Err(Unavailable::Replay),
 	}
 }
 
-fn decode_audio_pcm_16k(path: &Path) -> Option<Vec<f32>> {
-	let output = Command::new("ffmpeg")
-		.args(["-v", "error", "-i"])
-		.arg(path)
-		.args(["-ac", "1", "-ar", "16000", "-f", "f32le", "-"])
-		.output()
-		.ok()?;
-	if !output.status.success() || output.stdout.len() < 4 {
-		return None;
-	}
-	let (chunks, _) = output.stdout.as_chunks::<4>();
-	Some(chunks.iter().map(|b| f32::from_le_bytes(*b)).collect())
-}
-
-fn decode_rgb_frames(path: &Path, max_frames: usize) -> Option<Vec<MpImage>> {
-	const W: u32 = 320;
-	const H: u32 = 240;
-	let output = Command::new("ffmpeg")
-		.args(["-v", "error", "-i"])
-		.arg(path)
-		.args([
-			"-vf",
-			&format!("fps=2,scale={W}:{H}"),
-			"-frames:v",
-			&max_frames.to_string(),
-			"-pix_fmt",
-			"rgb24",
-			"-f",
-			"rawvideo",
-			"-",
-		])
-		.output()
-		.ok()?;
-	if !output.status.success() {
-		return None;
-	}
-	let frame_bytes = (W as usize) * (H as usize) * 3;
-	if output.stdout.len() < frame_bytes {
-		return None;
-	}
-	let mut frames = Vec::new();
-	for chunk in output.stdout.chunks_exact(frame_bytes) {
-		if let Ok(img) = MpImage::from_srgb(W, H, chunk.to_vec()) {
-			frames.push(img);
-		}
-	}
-	(!frames.is_empty()).then_some(frames)
+fn best(categories: impl IntoIterator<Item = Category>, label: &str) -> f32 {
+	categories
+		.into_iter()
+		.filter(|category| category.category_name.as_deref() == Some(label))
+		.map(|category| category.score)
+		.fold(0.0, f32::max)
 }
 
 #[cfg(test)]
@@ -525,22 +525,67 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn replayer_fails_honestly_when_native_library_absent() {
-		let replayer = MediaPipeLocalCheckReplayer::new("/tmp/verily-nonexistent-models");
-		let check = ActionLocalCheck {
+	fn thumbs_up(min_score: f64, min_frames: i64) -> ActionLocalCheck {
+		ActionLocalCheck {
 			task: LocalCheckTask::Gesture,
 			label: "Thumb_Up".to_owned(),
-			min_score: 0.6,
-			min_frames: 1,
-		};
-		if !replayer.is_runtime_available() {
-			assert_eq!(
-				replayer.replay_file(&check, Path::new("/tmp/none.jpg")),
-				LocalCheckReplayOutcome::Unavailable {
-					reason_code: "mp_replay_unavailable",
-				}
-			);
+			min_score,
+			min_frames,
 		}
+	}
+
+	#[test]
+	fn a_match_needs_enough_frames_at_the_score() {
+		let replay = LocalCheckReplay::Scored(vec![0.1, 0.61, 0.59, 0.9]);
+		assert_eq!(replay.matched(&thumbs_up(0.6, 2)), Some(true));
+		assert_eq!(replay.matched(&thumbs_up(0.6, 3)), Some(false));
+		assert_eq!(replay.matched(&thumbs_up(0.95, 1)), Some(false));
+		assert_eq!(replay.matched(&thumbs_up(0.6, 0)), Some(false));
+		assert!((replay.confidence().unwrap() - 0.9).abs() < 1e-6);
+	}
+
+	#[test]
+	fn a_replay_that_did_not_run_has_no_opinion() {
+		let replay = LocalCheckReplay::Unavailable(Unavailable::Runtime);
+		assert_eq!(replay.matched(&thumbs_up(0.6, 1)), None);
+		assert_eq!(replay.confidence(), None);
+
+		let silent = LocalCheckReplay::Scored(Vec::new());
+		assert_eq!(silent.matched(&thumbs_up(0.6, 1)), Some(false));
+	}
+
+	#[test]
+	fn the_servers_own_words_pass_the_policy_it_holds_creators_to() {
+		for task in [
+			LocalCheckTask::Gesture,
+			LocalCheckTask::Object,
+			LocalCheckTask::Sound,
+		] {
+			for label in allowed_labels_for(task) {
+				let prompt = verification_prompt(&ActionLocalCheck {
+					task,
+					label: (*label).to_owned(),
+					min_score: 0.5,
+					min_frames: 1,
+				});
+				assert!(
+					crate::model_input::validate_verification_policy(&prompt).is_ok(),
+					"{prompt}"
+				);
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn a_host_without_the_library_never_gives_a_verdict() {
+		let replayer = MediaPipeReplayer {
+			models: ModelStore::new("/nonexistent"),
+			runtime: None,
+		};
+		let check = thumbs_up(0.6, 1);
+		let answer = replayer
+			.replay(&check, Path::new("/nonexistent"), "image/jpeg")
+			.await;
+		assert_eq!(answer, LocalCheckReplay::Unavailable(Unavailable::Runtime));
 	}
 }

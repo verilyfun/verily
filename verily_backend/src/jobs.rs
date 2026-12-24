@@ -10,6 +10,8 @@
 	reason = "background sweeps propagate leptoskit_db::DbError directly"
 )]
 
+mod replayed;
+
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -29,15 +31,20 @@ use uuid::Uuid;
 use verily_rewards::RewardsError;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::WalletLinkChallengeRow;
+use verily_shared::ActionLocalCheck;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
 use verily_shared::EvidenceDecisionStatus;
 use verily_verification::binding::sha256_hex;
 use verily_verification::council::PROMPT_INJECTION;
+use verily_verification::council::SpokenVerdict;
 use verily_verification::council::Verdict;
-use verily_verification::local_check::LocalCheckReplayOutcome;
+use verily_verification::local_check;
+use verily_verification::local_check::LocalCheckReplay;
+use verily_verification::local_check::Unavailable;
 use verily_verification::openrouter::Budget;
+use verily_verification::openrouter::CheckedVote;
 use verily_verification::openrouter::IssuedMediaUrl;
 use verily_verification::openrouter::MediaKind;
 use verily_verification::openrouter::MediaProof;
@@ -68,6 +75,7 @@ use crate::schema::VerilyAppRow;
 use crate::serve::BackendHandle;
 use crate::serve::external::{self, AppDecision, PULL_LIFETIME};
 use crate::webhook::{OVERLAP, WebhookKeys, WebhookMaster};
+use replayed::Replayed;
 
 /// Estimated cost in micro-USD reserved per outbound AI verification model call (\$0.005).
 const ESTIMATED_VERIFICATION_CALL_MICRO_USD: i64 = 5_000;
@@ -424,10 +432,6 @@ async fn verification_superseded(
 		.await
 }
 
-#[allow(
-	clippy::too_many_lines,
-	reason = "local-check replay and media assessment share the same fallback"
-)]
 async fn assess_evidence(
 	db: &Db,
 	backend: &BackendHandle,
@@ -469,60 +473,90 @@ async fn assess_evidence(
 	{
 		return unavailable();
 	}
-	// Step 1: Server-side MediaPipe local-check replay over immutable pinned evidence bytes.
-	if let Some(local_check) = requirement.local_check {
-		let replayer = backend.0.local_check_replayer.clone();
-		let replay = tokio::task::spawn_blocking(move || {
-			let temp = TempMediaFile::write(&bytes, &mime_type).ok()?;
-			Some(replayer.replay_file(&local_check, temp.path()))
-		})
-		.await
-		.ok()
-		.flatten();
-
-		if let Some(outcome) = replay {
-			let has_extra_checks = requirement.spoken_challenge_required
-				|| requirement
-					.verification_prompt
-					.as_deref()
-					.is_some_and(|p| !p.trim().is_empty());
-			match outcome {
-				LocalCheckReplayOutcome::NotMatched { reason_code, .. } => {
-					return (
-						NewEvidenceDecision {
-							evidence_id: evidence.id,
-							status: "rejected".to_owned(),
-							verifier_type: "mediapipe-local-check".to_owned(),
-							reason_code: reason_code.to_owned(),
-							summary: "Proof did not match the required visual or audio check."
-								.to_owned(),
-							reviewed_by: None,
-						},
-						Vec::new(),
-					);
-				}
-				LocalCheckReplayOutcome::Matched { reason_code, .. } if !has_extra_checks => {
-					return (
-						NewEvidenceDecision {
-							evidence_id: evidence.id,
-							status: "accepted".to_owned(),
-							verifier_type: "mediapipe-local-check".to_owned(),
-							reason_code: reason_code.to_owned(),
-							summary: "Proof matched the required check.".to_owned(),
-							reviewed_by: None,
-						},
-						Vec::new(),
-					);
-				}
-				LocalCheckReplayOutcome::Matched { .. }
-				| LocalCheckReplayOutcome::Unavailable { .. } => {}
-			}
-		}
+	// The replay judges exactly the sealed bytes. What the phone reported is
+	// never an input.
+	let replayed = if let Some(check) = requirement.local_check.clone() {
+		Some(replay_local_check(backend, check, bytes, mime_type).await)
 	} else {
 		drop(bytes);
+		None
+	};
+	if let Some(replayed) = &replayed
+		&& !asks_for_more(&requirement)
+		&& let Some(decision) = replayed.decision(evidence.id)
+	{
+		return (decision, vec![replayed.vote(evidence.id)]);
 	}
 
-	// Step 2: OpenRouter media assessment or manual-review fallback.
+	let (decision, mut votes) = assess_with_models(
+		db,
+		backend,
+		evidence,
+		requirement,
+		bound_spoken,
+		(storage_path, version_id),
+	)
+	.await;
+	let Some(replayed) = replayed else {
+		return (decision, votes);
+	};
+	let decision = replayed.weigh(decision, !votes.is_empty());
+	votes.insert(0, replayed.vote(evidence.id));
+	(decision, votes)
+}
+
+/// Whether the rule needs more than its local check: a spoken word, which the
+/// models here cannot hear, or something the creator described.
+fn asks_for_more(requirement: &ActionRequirementView) -> bool {
+	requirement.spoken_challenge_required
+		|| requirement
+			.verification_prompt
+			.as_deref()
+			.is_some_and(|prompt| !prompt.trim().is_empty())
+}
+
+async fn replay_local_check(
+	backend: &BackendHandle,
+	check: ActionLocalCheck,
+	bytes: Vec<u8>,
+	mime_type: String,
+) -> Replayed {
+	let started = Instant::now();
+	let kind = mime_type.clone();
+	let copy = tokio::task::spawn_blocking(move || TempMediaFile::write(&bytes, &kind))
+		.await
+		.ok()
+		.and_then(Result::ok);
+	let replay = match &copy {
+		Some(copy) => {
+			backend
+				.0
+				.local_check_replayer
+				.replay(&check, copy.path(), &mime_type)
+				.await
+		}
+		None => LocalCheckReplay::Unavailable(Unavailable::Evidence),
+	};
+	if let LocalCheckReplay::Unavailable(reason) = &replay {
+		tracing::warn!(code = reason.code(), "A local check could not be replayed");
+	}
+	Replayed {
+		check,
+		replay,
+		took: started.elapsed(),
+	}
+}
+
+/// Asks the models the rule's policy names, or leaves the proof to a person
+/// when none may run.
+async fn assess_with_models(
+	db: &Db,
+	backend: &BackendHandle,
+	evidence: &Evidence,
+	requirement: ActionRequirementView,
+	bound_spoken: Option<SpokenChallengeRow>,
+	(storage_path, version_id): (&str, &str),
+) -> (NewEvidenceDecision, Vec<NewEvidenceVerificationVoteRow>) {
 	let issued_url = backend
 		.0
 		.evidence_store
@@ -532,7 +566,17 @@ async fn assess_evidence(
 
 	let verification = backend.0.verification.clone();
 	let timeout = verification.config().timeout;
-	let verification_prompt = requirement.verification_prompt;
+	// A rule without words of its creator's gets the server's, so that the
+	// models have something to look for when the replay cannot decide.
+	let verification_prompt = requirement
+		.verification_prompt
+		.filter(|prompt| !prompt.trim().is_empty())
+		.or_else(|| {
+			requirement
+				.local_check
+				.as_ref()
+				.map(local_check::verification_prompt)
+		});
 	let policy = requirement
 		.verification_policy
 		.unwrap_or(ActionVerificationPolicy::SingleModel);
@@ -583,25 +627,11 @@ async fn assess_evidence(
 	let mut votes = Vec::new();
 	let decision = match outcome {
 		Outcome::Decided(assessment) => {
-			for checked_vote in assessment.votes {
-				let verdict_str = match checked_vote.vote.verdict {
-					Verdict::Fulfilled => "fulfilled",
-					Verdict::NotFulfilled => "not_fulfilled",
-					Verdict::Uncertain => "uncertain",
-					Verdict::Failed => "failed",
-				};
-				let prompt_injection_detected =
-					checked_vote.vote.error_code.as_deref() == Some(PROMPT_INJECTION);
-				votes.push(NewEvidenceVerificationVoteRow {
-					evidence_id: evidence.id,
-					model_id: checked_vote.vote.model_id,
-					verdict: verdict_str.to_owned(),
-					confidence: checked_vote.vote.confidence,
-					prompt_injection_detected,
-					latency_ms: elapsed_ms,
-					error_code: checked_vote.vote.error_code,
-				});
-			}
+			votes = assessment
+				.votes
+				.into_iter()
+				.map(|checked| model_vote(evidence.id, checked, elapsed_ms))
+				.collect();
 			let status_str = match assessment.decision.status {
 				EvidenceDecisionStatus::Accepted => "accepted",
 				EvidenceDecisionStatus::Rejected => "rejected",
@@ -626,6 +656,43 @@ async fn assess_evidence(
 		},
 	};
 	(decision, votes)
+}
+
+/// One model's vote as it is kept for audit. Its own words are never stored.
+fn model_vote(
+	evidence: Id<Evidence>,
+	checked: CheckedVote,
+	latency_ms: i64,
+) -> NewEvidenceVerificationVoteRow {
+	let vote = checked.vote;
+	let verdict = match vote.verdict {
+		Verdict::Fulfilled => "fulfilled",
+		Verdict::NotFulfilled => "not_fulfilled",
+		Verdict::Uncertain => "uncertain",
+		Verdict::Failed => "failed",
+	};
+	let spoken_challenge = vote.spoken.map(|word| match word {
+		SpokenVerdict::Heard => "heard",
+		SpokenVerdict::NotHeard => "not_heard",
+		SpokenVerdict::Abstained => "abstained",
+		SpokenVerdict::Unclear => "unclear",
+	});
+	NewEvidenceVerificationVoteRow {
+		evidence_id: evidence,
+		model_id: vote.model_id,
+		verdict: verdict.to_owned(),
+		confidence: vote.confidence,
+		prompt_injection_detected: vote.error_code.as_deref() == Some(PROMPT_INJECTION),
+		latency_ms,
+		error_code: vote.error_code,
+		resolved_model_id: vote.resolved_model_id,
+		provider_name: checked.provider_name,
+		response_id: checked.response_id,
+		spoken_challenge: spoken_challenge.map(str::to_owned),
+		input_tokens: checked.input_tokens.map(i64::from),
+		output_tokens: checked.output_tokens.map(i64::from),
+		cost_credits: checked.cost_credits,
+	}
 }
 
 fn positive_seconds(value: Option<i64>) -> Option<u32> {
