@@ -629,6 +629,7 @@ async fn progress_implies_catalogue_and_disconnect_revokes_only_its_owner() {
 	);
 	NewModerationCaseRow {
 		reporter_id: reviewer,
+		owner_id: None,
 		target_kind: "action".into(),
 		target_id: action.id.to_string(),
 		reason: "removed".into(),
@@ -708,6 +709,7 @@ async fn catalogue_withholds_closed_held_and_untrusted_content() {
 	full.save(&db).await.unwrap();
 	NewModerationCaseRow {
 		reporter_id: owner,
+		owner_id: None,
 		target_kind: "action".into(),
 		target_id: rows[0].id.to_string(),
 		reason: "unsafe".into(),

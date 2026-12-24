@@ -24,14 +24,24 @@ pub struct AppealResolutionRow {
 }
 
 /// Moderation report / safety hold case for an action, attempt, or account.
-#[table(name = "moderation_cases", index(target_id), index(status))]
+#[table(
+	name = "moderation_cases",
+	index(target_id),
+	index(status),
+	index(owner_id),
+	index(reporter_id)
+)]
 pub struct ModerationCaseRow {
 	pub id: Id<ModerationCaseRow>,
 	pub reporter_id: Id<AuthAccount>,
+	/// The account answerable for the target, and the only one that may appeal.
+	pub owner_id: Option<Id<AuthAccount>>,
 	#[db(one_of("action", "attempt", "account", "app"))]
 	pub target_kind: String,
 	#[db(min_len = 1, max_len = 64)]
 	pub target_id: String,
+	/// A `ReportCategory` name. It decides whether the report holds its target
+	/// before a person has looked.
 	#[db(min_len = 1, max_len = 128)]
 	pub reason: String,
 	#[db(
@@ -39,6 +49,7 @@ pub struct ModerationCaseRow {
 		default = "open"
 	)]
 	pub status: String,
+	/// What the reporter wrote. Only the reporter and staff may read it.
 	#[db(private, max_len = 1000)]
 	pub notes: Option<String>,
 	pub assigned_moderator_id: Option<Id<AuthAccount>>,

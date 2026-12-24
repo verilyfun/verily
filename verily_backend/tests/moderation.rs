@@ -1,0 +1,609 @@
+//! Reports, safety holds and their appeals, through the operations the app calls.
+
+mod support;
+
+use support::*;
+use verily_api::ActionFilter;
+use verily_api::DraftInput;
+use verily_api::ModerationCaseRow;
+use verily_api::ProofKind;
+use verily_api::ReportCategory;
+use verily_app::ops::AppealModeration;
+use verily_app::ops::BeginAttempt;
+use verily_app::ops::BeginCapture;
+use verily_app::ops::GetModerationCase;
+use verily_app::ops::ListAvailableActions;
+use verily_app::ops::ListModerationQueue;
+use verily_app::ops::ListMyModerationCases;
+use verily_app::ops::PauseAction;
+use verily_app::ops::PublishAction;
+use verily_app::ops::ReportContent;
+use verily_app::ops::ReviewModerationCase;
+use verily_app::ops::SaveAction;
+
+const DETAILS: &str = "The crossing beside the mural has no signal.";
+const REASON: &str = "The council reopened this crossing last week.";
+
+struct Scene {
+	world: World,
+	creator: Person,
+	reporter: Person,
+	staff: Person,
+	other_staff: Person,
+	action: String,
+}
+
+impl Scene {
+	async fn new() -> Self {
+		let world = world().await;
+		let creator = world.person("creator@example.com").await;
+		let reporter = world.person("reporter@example.com").await;
+		let staff = world.person("staff@example.com").await;
+		let other_staff = world.person("other-staff@example.com").await;
+		world.grant_reviewer(&staff).await;
+		world.grant_reviewer(&other_staff).await;
+		let action = draft(&world, &creator, "Mural crossing").await;
+		publish(&world, &creator, &action).await.unwrap();
+		Self {
+			world,
+			creator,
+			reporter,
+			staff,
+			other_staff,
+			action,
+		}
+	}
+
+	async fn report(&self, category: ReportCategory) -> ModerationCaseRow {
+		report(
+			&self.world,
+			&self.reporter,
+			"action",
+			&self.action,
+			category,
+		)
+		.await
+		.unwrap()
+	}
+
+	async fn review(
+		&self,
+		who: &Person,
+		case: &str,
+		status: &str,
+	) -> leptoskit_rpc::Result<ModerationCaseRow> {
+		self.world
+			.call(
+				&who.identity,
+				ReviewModerationCase {
+					case_id: case.to_owned(),
+					new_status: status.to_owned(),
+					note: "Checked against the street view.".into(),
+				},
+			)
+			.await
+	}
+
+	async fn appeal(&self, who: &Person, case: &str) -> leptoskit_rpc::Result<ModerationCaseRow> {
+		self.world
+			.call(
+				&who.identity,
+				AppealModeration {
+					case_id: case.to_owned(),
+					reason: REASON.into(),
+				},
+			)
+			.await
+	}
+
+	async fn listed(&self) -> bool {
+		self.world
+			.call(
+				&self.reporter.identity,
+				ListAvailableActions {
+					filter: ActionFilter::All,
+					latitude: None,
+					longitude: None,
+				},
+			)
+			.await
+			.unwrap()
+			.iter()
+			.any(|card| card.id == self.action)
+	}
+
+	async fn mine(&self, who: &Person) -> Vec<ModerationCaseRow> {
+		self.world
+			.call(&who.identity, ListMyModerationCases {})
+			.await
+			.unwrap()
+	}
+}
+
+async fn draft(world: &World, creator: &Person, title: &str) -> String {
+	world
+		.call(
+			&creator.identity,
+			SaveAction {
+				draft: DraftInput {
+					id: None,
+					title: title.into(),
+					summary: "Take a photo of the mural.".into(),
+					place_name: "Mill Lane".into(),
+					radius_meters: 100,
+					reward_amount: String::new(),
+					proofs: vec![ProofKind::Photo],
+					proof_rules: Vec::new(),
+					schedule: None,
+					motion: None,
+					latitude: None,
+					longitude: None,
+				},
+			},
+		)
+		.await
+		.unwrap()
+		.id
+}
+
+async fn publish(
+	world: &World,
+	creator: &Person,
+	action: &str,
+) -> leptoskit_rpc::Result<verily_api::PublishOutcome> {
+	world
+		.call(
+			&creator.identity,
+			PublishAction {
+				action_id: action.to_owned(),
+			},
+		)
+		.await
+}
+
+async fn report(
+	world: &World,
+	who: &Person,
+	kind: &str,
+	id: &str,
+	category: ReportCategory,
+) -> leptoskit_rpc::Result<ModerationCaseRow> {
+	world
+		.call(
+			&who.identity,
+			ReportContent {
+				target_kind: kind.to_owned(),
+				target_id: id.to_owned(),
+				category,
+				details: DETAILS.into(),
+			},
+		)
+		.await
+}
+
+#[tokio::test]
+async fn an_ordinary_report_waits_for_a_person_without_holding_the_action() {
+	let scene = Scene::new().await;
+	let case = scene.report(ReportCategory::Spam).await;
+	assert_eq!(case.status, "open");
+	assert!(!case.held);
+	assert!(scene.listed().await);
+}
+
+#[tokio::test]
+async fn a_high_risk_report_holds_the_action_until_a_person_decides() {
+	let scene = Scene::new().await;
+	let attempt = scene
+		.world
+		.call(
+			&scene.reporter.identity,
+			BeginAttempt {
+				action_id: scene.action.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	let second = draft(&scene.world, &scene.creator, "Second mural").await;
+	publish(&scene.world, &scene.creator, &second)
+		.await
+		.unwrap();
+
+	let case = scene.report(ReportCategory::DangerousActivity).await;
+	assert_eq!(case.status, "open");
+	assert!(case.held);
+	assert!(!scene.listed().await);
+
+	// Neither a new attempt nor one already under way can go on, and the
+	// answer is the one a closed action gives.
+	assert_invalid(
+		scene
+			.world
+			.call(
+				&scene.staff.identity,
+				BeginAttempt {
+					action_id: scene.action.clone(),
+				},
+			)
+			.await,
+		"actionUnavailable",
+	);
+	assert_invalid(
+		scene
+			.world
+			.call(
+				&scene.reporter.identity,
+				BeginCapture {
+					attempt_id: attempt.attempt_id.clone(),
+					requirement_id: attempt.requirement_id.clone(),
+				},
+			)
+			.await,
+		"actionUnavailable",
+	);
+	// The creator's other action is untouched.
+	scene
+		.world
+		.call(&scene.reporter.identity, BeginAttempt { action_id: second })
+		.await
+		.unwrap();
+
+	// Pausing is always allowed; putting it back in use is not.
+	let pause = |paused| PauseAction {
+		action_id: scene.action.clone(),
+		paused,
+	};
+	scene
+		.world
+		.call(&scene.creator.identity, pause(true))
+		.await
+		.unwrap();
+	assert_conflict(
+		scene
+			.world
+			.call(&scene.creator.identity, pause(false))
+			.await,
+		"safetyHold",
+	);
+
+	let cleared = scene
+		.review(&scene.staff, &case.id, "cleared")
+		.await
+		.unwrap();
+	assert!(!cleared.held);
+	scene
+		.world
+		.call(&scene.creator.identity, pause(false))
+		.await
+		.unwrap();
+	assert!(scene.listed().await);
+	scene
+		.world
+		.call(
+			&scene.reporter.identity,
+			BeginCapture {
+				attempt_id: attempt.attempt_id,
+				requirement_id: attempt.requirement_id,
+			},
+		)
+		.await
+		.unwrap();
+}
+
+#[tokio::test]
+async fn a_held_draft_cannot_be_published() {
+	let scene = Scene::new().await;
+	let own = draft(&scene.world, &scene.creator, "Unpublished mural").await;
+	report(
+		&scene.world,
+		&scene.creator,
+		"action",
+		&own,
+		ReportCategory::Privacy,
+	)
+	.await
+	.unwrap();
+	assert_conflict(
+		publish(&scene.world, &scene.creator, &own).await,
+		"safetyHold",
+	);
+}
+
+#[tokio::test]
+async fn a_repeated_report_returns_the_same_case_once() {
+	let scene = Scene::new().await;
+	let first = scene.report(ReportCategory::Spam).await;
+	assert_eq!(scene.report(ReportCategory::Spam).await.id, first.id);
+	let detail = scene
+		.world
+		.call(
+			&scene.staff.identity,
+			GetModerationCase {
+				case_id: first.id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(detail.audit.len(), 1);
+	assert_eq!(detail.audit[0].action, "reported");
+	assert_ne!(scene.report(ReportCategory::Fraud).await.id, first.id);
+}
+
+#[tokio::test]
+async fn what_the_reporter_cannot_see_is_not_found() {
+	let scene = Scene::new().await;
+	let hidden = draft(&scene.world, &scene.creator, "Private mural").await;
+	let missing = uuid::Uuid::new_v4().to_string();
+	for (kind, id) in [
+		("action", hidden.as_str()),
+		("action", &missing),
+		("attempt", &missing),
+		("account", &missing),
+		("app", &missing),
+	] {
+		assert_not_found(
+			report(
+				&scene.world,
+				&scene.reporter,
+				kind,
+				id,
+				ReportCategory::Violence,
+			)
+			.await,
+		);
+	}
+	// Someone else's attempt is private to them, the creator and staff.
+	let attempt = scene
+		.world
+		.call(
+			&scene.reporter.identity,
+			BeginAttempt {
+				action_id: scene.action.clone(),
+			},
+		)
+		.await
+		.unwrap()
+		.attempt_id;
+	let stranger = scene.world.person("stranger@example.com").await;
+	assert_not_found(
+		report(
+			&scene.world,
+			&stranger,
+			"attempt",
+			&attempt,
+			ReportCategory::Fraud,
+		)
+		.await,
+	);
+	report(
+		&scene.world,
+		&scene.creator,
+		"attempt",
+		&attempt,
+		ReportCategory::Fraud,
+	)
+	.await
+	.unwrap();
+}
+
+#[tokio::test]
+async fn a_malformed_report_is_refused() {
+	let scene = Scene::new().await;
+	for (kind, details) in [
+		("action", "too short".to_owned()),
+		("action", "x".repeat(1001)),
+		("mural", DETAILS.to_owned()),
+	] {
+		assert_invalid(
+			scene
+				.world
+				.call(
+					&scene.reporter.identity,
+					ReportContent {
+						target_kind: kind.into(),
+						target_id: scene.action.clone(),
+						category: ReportCategory::Other,
+						details,
+					},
+				)
+				.await,
+			"invalidRequest",
+		);
+	}
+}
+
+#[tokio::test]
+async fn reports_against_one_account_are_limited_each_day() {
+	let scene = Scene::new().await;
+	for count in 0..20 {
+		scene
+			.world
+			.call(
+				&scene.reporter.identity,
+				ReportContent {
+					target_kind: "action".into(),
+					target_id: scene.action.clone(),
+					category: ReportCategory::Spam,
+					details: format!("{DETAILS} Report {count}."),
+				},
+			)
+			.await
+			.unwrap();
+	}
+	assert_conflict(
+		report(
+			&scene.world,
+			&scene.reporter,
+			"account",
+			&scene.creator.account().to_string(),
+			ReportCategory::Spam,
+		)
+		.await,
+		"rateLimited",
+	);
+	report(
+		&scene.world,
+		&scene.reporter,
+		"account",
+		&scene.staff.account().to_string(),
+		ReportCategory::Spam,
+	)
+	.await
+	.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_reporter_and_the_owner_see_a_case() {
+	let scene = Scene::new().await;
+	let case = scene.report(ReportCategory::Fraud).await;
+	let reported = scene.mine(&scene.reporter).await;
+	assert_eq!(reported.len(), 1);
+	assert_eq!(reported[0].notes.as_deref(), Some(DETAILS));
+	let owned = scene.mine(&scene.creator).await;
+	assert_eq!(owned.len(), 1);
+	assert!(owned[0].held);
+	assert_eq!(owned[0].notes, None);
+	assert_eq!(scene.mine(&scene.other_staff).await, []);
+
+	for person in [&scene.creator, &scene.reporter] {
+		assert_forbidden(
+			scene
+				.world
+				.call(
+					&person.identity,
+					GetModerationCase {
+						case_id: case.id.clone(),
+					},
+				)
+				.await,
+			"notReviewer",
+		);
+		let queue = scene
+			.world
+			.call(&person.identity, ListModerationQueue {})
+			.await
+			.unwrap();
+		assert_eq!(queue, []);
+	}
+	let queue = scene
+		.world
+		.call(&scene.staff.identity, ListModerationQueue {})
+		.await
+		.unwrap();
+	assert_eq!(queue.len(), 1);
+	assert_eq!(queue[0].notes.as_deref(), Some(DETAILS));
+}
+
+#[tokio::test]
+async fn nobody_reviews_a_case_they_are_part_of() {
+	let scene = Scene::new().await;
+	scene.world.grant_reviewer(&scene.creator).await;
+	scene.world.grant_reviewer(&scene.reporter).await;
+	let case = scene.report(ReportCategory::Fraud).await;
+	for person in [&scene.creator, &scene.reporter] {
+		assert_forbidden(
+			scene.review(person, &case.id, "cleared").await,
+			"independentReviewer",
+		);
+	}
+	assert_invalid(
+		scene.review(&scene.staff, &case.id, "deleted").await,
+		"invalidRequest",
+	);
+	scene
+		.review(&scene.staff, &case.id, "cleared")
+		.await
+		.unwrap();
+	assert_conflict(
+		scene.review(&scene.staff, &case.id, "held").await,
+		"alreadyResolved",
+	);
+	assert_conflict(scene.appeal(&scene.creator, &case.id).await, "cannotAppeal");
+}
+
+#[tokio::test]
+async fn an_appeal_keeps_the_hold_until_someone_else_decides_it() {
+	let scene = Scene::new().await;
+	let case = scene.report(ReportCategory::DangerousActivity).await;
+	// There is no decision to appeal before a person has made one.
+	assert_conflict(scene.appeal(&scene.creator, &case.id).await, "cannotAppeal");
+	scene.review(&scene.staff, &case.id, "held").await.unwrap();
+	assert!(scene.mine(&scene.creator).await[0].can_appeal);
+	assert!(!scene.mine(&scene.reporter).await[0].can_appeal);
+
+	// Only the owner may appeal, and a stranger learns nothing.
+	assert_not_found(scene.appeal(&scene.other_staff, &case.id).await);
+	assert_conflict(
+		scene.appeal(&scene.reporter, &case.id).await,
+		"cannotAppeal",
+	);
+	let appealed = scene.appeal(&scene.creator, &case.id).await.unwrap();
+	assert_eq!(appealed.status, "appealed");
+	assert!(appealed.held);
+	assert!(!appealed.can_appeal);
+	assert!(!scene.listed().await);
+	assert_conflict(scene.appeal(&scene.creator, &case.id).await, "cannotAppeal");
+
+	assert_forbidden(
+		scene.review(&scene.staff, &case.id, "cleared").await,
+		"independentReviewer",
+	);
+	assert_invalid(
+		scene
+			.review(&scene.other_staff, &case.id, "under_review")
+			.await,
+		"invalidRequest",
+	);
+	let lifted = scene
+		.review(&scene.other_staff, &case.id, "cleared")
+		.await
+		.unwrap();
+	assert!(!lifted.held);
+	assert!(scene.listed().await);
+	let trail = scene
+		.world
+		.call(
+			&scene.staff.identity,
+			GetModerationCase { case_id: case.id },
+		)
+		.await
+		.unwrap()
+		.audit;
+	assert_eq!(
+		trail
+			.iter()
+			.map(|entry| entry.action.as_str())
+			.collect::<Vec<_>>(),
+		["reported", "held", "appealed", "cleared"]
+	);
+	assert_eq!(trail[2].note, REASON);
+}
+
+#[tokio::test]
+async fn an_upheld_appeal_is_final() {
+	let scene = Scene::new().await;
+	let case = scene.report(ReportCategory::Other).await;
+	scene
+		.review(&scene.staff, &case.id, "removed")
+		.await
+		.unwrap();
+	scene.appeal(&scene.creator, &case.id).await.unwrap();
+	let upheld = scene
+		.review(&scene.other_staff, &case.id, "removed")
+		.await
+		.unwrap();
+	assert!(upheld.held);
+	assert_conflict(scene.appeal(&scene.creator, &case.id).await, "cannotAppeal");
+	assert!(!scene.listed().await);
+}
+
+#[tokio::test]
+async fn lifting_one_case_leaves_another_hold_in_place() {
+	let scene = Scene::new().await;
+	let first = scene.report(ReportCategory::Fraud).await;
+	scene.report(ReportCategory::Privacy).await;
+	scene
+		.review(&scene.staff, &first.id, "cleared")
+		.await
+		.unwrap();
+	assert!(!scene.listed().await);
+}

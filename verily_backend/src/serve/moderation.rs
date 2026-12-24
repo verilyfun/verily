@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
 use hmac::Hmac;
@@ -17,10 +18,14 @@ use leptoskit_db::Table;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use sha2::Sha256;
+use uuid::Uuid;
 use verily_api::AppealItem;
 use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
+use verily_api::ModerationAuditItem;
+use verily_api::ModerationCaseDetail;
 use verily_api::ModerationCaseRow as ModerationCaseDto;
+use verily_api::ReportCategory;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPoolRow;
 use verily_shared::EvidenceDecisionStatus;
@@ -49,6 +54,7 @@ use crate::schema::Attempt;
 use crate::schema::Evidence;
 use crate::schema::EvidenceDecision;
 use crate::schema::InferenceReservationRow;
+use crate::schema::ModerationAuditRow;
 use crate::schema::ModerationCaseRow;
 use crate::schema::NewAbuseRiskRow;
 use crate::schema::NewAppealResolutionRow;
@@ -56,6 +62,7 @@ use crate::schema::NewInferenceReservationRow;
 use crate::schema::NewModerationAuditRow;
 use crate::schema::NewModerationCaseRow;
 use crate::schema::Reviewer;
+use crate::schema::VerilyAppRow;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -77,6 +84,29 @@ async fn is_safety_held(connection: &impl Read, kind: &str, id: &str) -> Result<
 		.is_empty())
 }
 
+/// Refuses a creator's change that would put a held action back in use.
+pub(super) async fn require_not_held(
+	connection: &impl Read,
+	action: Id<ActionRow>,
+) -> rpc::Result<()> {
+	if is_action_safety_held(connection, &action.to_string()).await? {
+		return Err(rpc::Error::conflict("safetyHold"));
+	}
+	Ok(())
+}
+
+/// Whether a case in this state keeps its target out of use. An appeal never
+/// lifts a hold, and a high-risk report holds until a person has decided it.
+fn holds(status: &str, reason: &str) -> bool {
+	match status {
+		"held" | "removed" | "appealed" => true,
+		"open" | "under_review" => ReportCategory::ALL
+			.iter()
+			.any(|category| category.holds_before_review() && category.as_str() == reason),
+		_ => false,
+	}
+}
+
 /// Apply the same hold rule to a page of targets in a single query.
 pub(super) async fn held_targets(
 	connection: &impl Read,
@@ -85,13 +115,15 @@ pub(super) async fn held_targets(
 ) -> Result<HashSet<String>, leptoskit_db::DbError> {
 	let cases = ModerationCaseRow::query()
 		.filter(|row| {
-			row.target_kind.eq(kind)
-				& row.target_id.in_list(ids)
-				& row.status.in_list(["held", "removed"])
+			row.target_kind.eq(kind) & row.target_id.in_list(ids) & row.status.ne("cleared")
 		})
 		.all(connection)
 		.await?;
-	Ok(cases.into_iter().map(|case| case.target_id).collect())
+	Ok(cases
+		.into_iter()
+		.filter(|case| holds(&case.status, &case.reason))
+		.map(|case| case.target_id)
+		.collect())
 }
 
 /// Pseudonymizes an account or device identifier using HMAC-SHA256 keyed by
@@ -539,67 +571,165 @@ async fn check_overturn(
 	Ok(())
 }
 
-/// Reports an action, attempt, account, or app for moderation review.
+/// Reports one account may make about one other account in a day.
+const REPORTS_PER_OWNER_PER_DAY: u64 = 20;
+
+/// How long the owner of a held target has to appeal a decision.
+const MODERATION_APPEAL_WINDOW: Duration = Duration::days(7);
+
+const REPORT_TARGET: &str = "find the account answerable for a reported item";
+
+/// The account answerable for a target. A draft, a proof or an id the
+/// reporter cannot see is not found, the same way, so a report never
+/// confirms that something private exists.
+async fn target_owner(
+	connection: &impl Read,
+	reporter: Id<AuthAccount>,
+	kind: &str,
+	id: Uuid,
+) -> rpc::Result<Id<AuthAccount>> {
+	let owner = match kind {
+		"action" => ActionRow::query()
+			.filter(|row| row.id.eq(Id::<ActionRow>::from_uuid(id)))
+			.first(connection)
+			.await
+			.map_err(db)?
+			.filter(|action| action.status != "draft" || action.creator_id == reporter.uuid())
+			.map(|action| Id::from_uuid(action.creator_id)),
+		"attempt" => {
+			let attempt = Attempt::query()
+				.filter(|row| row.id.eq(Id::<Attempt>::from_uuid(id)))
+				.first(connection)
+				.await
+				.map_err(db)?;
+			match attempt {
+				Some(attempt)
+					if attempt.participant_id == reporter
+						|| is_reviewer(connection, reporter).await?
+						|| ActionRow::query()
+							.filter(|row| {
+								row.id.eq(attempt.action_id) & row.creator_id.eq(reporter.uuid())
+							})
+							.exists(connection)
+							.await
+							.map_err(db)? =>
+				{
+					Some(attempt.participant_id)
+				}
+				_ => None,
+			}
+		}
+		"account" => AuthAccount::query()
+			.filter(|row| row.id.eq(Id::<AuthAccount>::from_uuid(id)))
+			.first(connection)
+			.await
+			.map_err(db)?
+			.map(|account| account.id),
+		"app" => VerilyAppRow::query()
+			.filter(|row| row.id.eq(Id::<VerilyAppRow>::from_uuid(id)))
+			.first(connection)
+			.await
+			.map_err(db)?
+			.map(|app| app.owner_id),
+		_ => return Err(rpc::Error::invalid("invalidRequest")),
+	};
+	owner.ok_or_else(|| rpc::Error::not_found("notFound"))
+}
+
+/// Reports an action, attempt, account, or app for a person to review.
+///
+/// A report never deletes anything. A high-risk category holds the target
+/// until staff decide. Sending the same report again returns the case it
+/// already opened.
 pub async fn report_content(
 	cx: &rpc::MutationCx,
 	target_kind: String,
 	target_id: String,
-	reason: String,
-	notes: Option<String>,
+	category: ReportCategory,
+	details: String,
 ) -> rpc::Result<ModerationCaseDto> {
 	let reporter = me(cx.context())?;
-	require_active(cx.tx(), reporter).await?;
-	if !matches!(
-		target_kind.as_str(),
-		"action" | "attempt" | "account" | "app"
-	) {
-		return Err(rpc::Error::invalid("invalidRequest"));
+	let tx = cx.tx();
+	require_active(tx, reporter).await?;
+	let details = bounded_text(&details, 1000)?;
+	let id = parse_id(&target_id)?;
+	let system = tx.system(REPORT_TARGET).map_err(db)?;
+	let owner = target_owner(&system, reporter, &target_kind, id).await?;
+	let target_id = id.to_string();
+
+	if let Some(existing) = ModerationCaseRow::query()
+		.filter(|row| {
+			row.reporter_id.eq(reporter)
+				& row.target_kind.eq(target_kind.clone())
+				& row.target_id.eq(target_id.clone())
+				& row.reason.eq(category.as_str())
+				& row.notes.eq(Some(details.to_owned()))
+				& row.status.ne("cleared")
+		})
+		.first(tx)
+		.await
+		.map_err(db)?
+	{
+		return case_dto(tx, existing, reporter).await;
 	}
-	let target_id = target_id.trim().to_owned();
-	let reason = reason.trim().to_owned();
-	if target_id.is_empty() || target_id.len() > 64 || reason.is_empty() || reason.len() > 128 {
-		return Err(rpc::Error::invalid("invalidRequest"));
+	let recent = ModerationCaseRow::query()
+		.filter(|row| {
+			row.reporter_id.eq(reporter)
+				& row.owner_id.eq(Some(owner))
+				& row.created_at.gt(Utc::now() - Duration::days(1))
+		})
+		.count(tx)
+		.await
+		.map_err(db)?;
+	if recent >= REPORTS_PER_OWNER_PER_DAY {
+		return Err(rpc::Error::conflict("rateLimited"));
 	}
-	let clean_notes = notes
-		.map(|n| n.trim().to_owned())
-		.filter(|n| !n.is_empty() && n.chars().count() <= 1000);
+
 	let row = NewModerationCaseRow {
 		reporter_id: reporter,
+		owner_id: Some(owner),
 		target_kind,
 		target_id,
-		reason: reason.clone(),
+		reason: category.as_str().to_owned(),
 		status: "open".to_owned(),
-		notes: clean_notes,
+		notes: Some(details.to_owned()),
 		assigned_moderator_id: None,
 	}
-	.insert(cx.tx())
+	.insert(tx)
 	.await
 	.map_err(db)?;
-
-	NewModerationAuditRow {
-		case_id: row.id,
-		actor_id: reporter,
-		action: "reported".to_owned(),
-		note: reason,
-	}
-	.insert(cx.tx())
-	.await
-	.map_err(db)?;
-
-	Ok(case_dto(row))
+	audit(
+		tx,
+		row.id,
+		reporter,
+		"reported",
+		if category.holds_before_review() {
+			"Held until a person has reviewed it."
+		} else {
+			"A person needs to review it."
+		},
+	)
+	.await?;
+	case_dto(tx, row, reporter).await
 }
 
-/// Lists moderation cases filed by the signed-in account.
+/// Cases the signed-in account reported, and cases about what it owns. The
+/// owner sees the decision, never who reported it or what they wrote.
 pub async fn list_my_moderation_cases(cx: &rpc::QueryCx) -> rpc::Result<Vec<ModerationCaseDto>> {
 	let account = me(cx.context())?;
+	require_active(cx.db(), account).await?;
 	let rows = ModerationCaseRow::query()
-		.filter(|row| row.reporter_id.eq(account))
+		.filter(|row| row.reporter_id.eq(account) | row.owner_id.eq(Some(account)))
 		.order_by(|row| row.created_at.desc())
 		.limit(50)
 		.all(cx.db())
 		.await
 		.map_err(db)?;
-	Ok(rows.into_iter().map(case_dto).collect())
+	let mut cases = Vec::with_capacity(rows.len());
+	for row in rows {
+		cases.push(case_dto(cx.db(), row, account).await?);
+	}
+	Ok(cases)
 }
 
 /// Lists open or appealed moderation cases for reviewers/moderators.
@@ -610,19 +740,47 @@ pub async fn list_moderation_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<Moderat
 		return Ok(Vec::new());
 	}
 	let rows = ModerationCaseRow::query()
+		.filter(|row| row.status.in_list(["open", "under_review", "appealed"]))
 		.order_by(|row| row.created_at.asc())
 		.limit(100)
 		.all(cx.db())
 		.await
 		.map_err(db)?;
-	Ok(rows
+	Ok(rows.into_iter().map(staff_dto).collect())
+}
+
+/// One case and every step taken on it, for staff only.
+pub async fn get_moderation_case(
+	cx: &rpc::QueryCx,
+	case_id: String,
+) -> rpc::Result<ModerationCaseDetail> {
+	let reviewer = me(cx.context())?;
+	require_active(cx.db(), reviewer).await?;
+	if !is_reviewer(cx.db(), reviewer).await? {
+		return Err(rpc::Error::forbidden("notReviewer"));
+	}
+	let case = moderation_case(cx.db(), &case_id).await?;
+	let audit = trail(cx.db(), case.id)
+		.await?
 		.into_iter()
-		.filter(|r| matches!(r.status.as_str(), "open" | "under_review" | "appealed"))
-		.map(case_dto)
-		.collect())
+		.map(|entry| ModerationAuditItem {
+			action: entry.action,
+			note: entry.note,
+			actor_id: entry.actor_id.to_string(),
+			created_at_unix: entry.created_at.timestamp(),
+		})
+		.collect();
+	Ok(ModerationCaseDetail {
+		case: staff_dto(case),
+		audit,
+	})
 }
 
 /// Applies a moderation decision (`held`, `cleared`, `removed`, `under_review`).
+///
+/// Nobody decides a case about themselves or one they reported, and an appeal
+/// goes to someone other than whoever made the decision. A decided case
+/// changes only through its owner's appeal.
 pub async fn review_moderation_case(
 	cx: &rpc::MutationCx,
 	case_id: String,
@@ -630,8 +788,9 @@ pub async fn review_moderation_case(
 	note: String,
 ) -> rpc::Result<ModerationCaseDto> {
 	let moderator = me(cx.context())?;
-	require_active(cx.tx(), moderator).await?;
-	if !is_reviewer(cx.tx(), moderator).await? {
+	let tx = cx.tx();
+	require_active(tx, moderator).await?;
+	if !is_reviewer(tx, moderator).await? {
 		return Err(rpc::Error::forbidden("notReviewer"));
 	}
 	if !matches!(
@@ -640,71 +799,139 @@ pub async fn review_moderation_case(
 	) {
 		return Err(rpc::Error::invalid("invalidRequest"));
 	}
-	let note = note.trim();
-	if note.is_empty() || note.chars().count() > 500 {
+	let note = verily_verification::review::review_note(&note)
+		.map_err(|_| rpc::Error::invalid("reviewNote"))?;
+	if note.is_empty() {
 		return Err(rpc::Error::invalid("reviewNote"));
 	}
-	let id = Id::<ModerationCaseRow>::from_uuid(parse_id(&case_id)?);
-	let mut case_row = ModerationCaseRow::query()
-		.filter(|row| row.id.eq(id))
-		.first(cx.tx())
-		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	case_row.status = new_status.clone();
-	case_row.assigned_moderator_id = Some(moderator);
-	case_row.notes = Some(note.to_owned());
-	case_row.save(cx.tx()).await.map_err(db)?;
-
-	NewModerationAuditRow {
-		case_id: case_row.id,
-		actor_id: moderator,
-		action: new_status,
-		note: note.to_owned(),
+	let mut case = moderation_case(tx, &case_id).await?;
+	if case.owner_id == Some(moderator) || case.reporter_id == moderator {
+		return Err(rpc::Error::forbidden("independentReviewer"));
 	}
-	.insert(cx.tx())
-	.await
-	.map_err(db)?;
-
-	Ok(case_dto(case_row))
+	match case.status.as_str() {
+		"open" | "under_review" => {}
+		"appealed" => {
+			let decided = decision(&trail(tx, case.id).await?).map(|entry| entry.actor_id);
+			if decided == Some(moderator) {
+				return Err(rpc::Error::forbidden("independentReviewer"));
+			}
+			// Claiming an appeal would lose that it is one.
+			if new_status == "under_review" {
+				return Err(rpc::Error::invalid("invalidRequest"));
+			}
+		}
+		_ => return Err(rpc::Error::conflict("alreadyResolved")),
+	}
+	new_status.clone_into(&mut case.status);
+	case.assigned_moderator_id = Some(moderator);
+	case.save(tx).await.map_err(db)?;
+	audit(tx, case.id, moderator, &new_status, note).await?;
+	Ok(staff_dto(case))
 }
 
-/// Appeals a moderation hold/removal on a case.
+/// Asks a different member of staff to look at a hold again. Only the owner
+/// may ask, once, within a week. The hold stays while they wait.
 pub async fn appeal_moderation(
 	cx: &rpc::MutationCx,
 	case_id: String,
 	reason: String,
 ) -> rpc::Result<ModerationCaseDto> {
 	let account = me(cx.context())?;
-	require_active(cx.tx(), account).await?;
-	let reason = reason.trim();
-	if reason.is_empty() || reason.chars().count() > 500 {
-		return Err(rpc::Error::invalid("invalidRequest"));
+	let tx = cx.tx();
+	require_active(tx, account).await?;
+	let reason = bounded_text(&reason, 500)?;
+	let mut case = moderation_case(tx, &case_id).await?;
+	if case.owner_id != Some(account) {
+		// Say nothing about a case that belongs to someone else, unless they
+		// reported it and so already know of it.
+		return Err(if case.reporter_id == account {
+			rpc::Error::conflict("cannotAppeal")
+		} else {
+			rpc::Error::not_found("notFound")
+		});
 	}
-	let id = Id::<ModerationCaseRow>::from_uuid(parse_id(&case_id)?);
-	let mut case_row = ModerationCaseRow::query()
-		.filter(|row| row.id.eq(id))
-		.first(cx.tx())
-		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	if !matches!(case_row.status.as_str(), "held" | "removed") {
+	if !can_appeal(&case, &trail(tx, case.id).await?, account, Utc::now()) {
 		return Err(rpc::Error::conflict("cannotAppeal"));
 	}
-	"appealed".clone_into(&mut case_row.status);
-	case_row.save(cx.tx()).await.map_err(db)?;
+	"appealed".clone_into(&mut case.status);
+	case.save(tx).await.map_err(db)?;
+	audit(tx, case.id, account, "appealed", reason).await?;
+	case_dto(tx, case, account).await
+}
 
+async fn moderation_case(connection: &impl Read, id: &str) -> rpc::Result<ModerationCaseRow> {
+	let id = Id::<ModerationCaseRow>::from_uuid(parse_id(id)?);
+	ModerationCaseRow::query()
+		.filter(|row| row.id.eq(id))
+		.first(connection)
+		.await
+		.map_err(db)?
+		.ok_or_else(|| rpc::Error::not_found("notFound"))
+}
+
+/// Every step taken on a case, oldest first.
+async fn trail(
+	connection: &impl Read,
+	case: Id<ModerationCaseRow>,
+) -> rpc::Result<Vec<ModerationAuditRow>> {
+	ModerationAuditRow::query()
+		.filter(|row| row.case_id.eq(case))
+		.order_by(|row| row.created_at.asc())
+		.order_by(|row| row.id.asc())
+		.all(connection)
+		.await
+		.map_err(db)
+}
+
+async fn audit(
+	connection: &impl Connection,
+	case_id: Id<ModerationCaseRow>,
+	actor_id: Id<AuthAccount>,
+	action: &str,
+	note: &str,
+) -> rpc::Result<()> {
 	NewModerationAuditRow {
-		case_id: case_row.id,
-		actor_id: account,
-		action: "appealed".to_owned(),
-		note: reason.to_owned(),
+		case_id,
+		actor_id,
+		action: action.to_owned(),
+		note: note.to_owned(),
 	}
-	.insert(cx.tx())
+	.insert(connection)
 	.await
 	.map_err(db)?;
+	Ok(())
+}
 
-	Ok(case_dto(case_row))
+/// The latest step that held or removed the target.
+fn decision(trail: &[ModerationAuditRow]) -> Option<&ModerationAuditRow> {
+	trail
+		.iter()
+		.rev()
+		.find(|entry| matches!(entry.action.as_str(), "held" | "removed"))
+}
+
+/// One timely appeal, from the owner, against a decision a person made. A
+/// hold that is still waiting for its first review has no decision to appeal.
+fn can_appeal(
+	case: &ModerationCaseRow,
+	trail: &[ModerationAuditRow],
+	account: Id<AuthAccount>,
+	now: DateTime<Utc>,
+) -> bool {
+	case.owner_id == Some(account)
+		&& matches!(case.status.as_str(), "held" | "removed")
+		&& !trail.iter().any(|entry| entry.action == "appealed")
+		&& decision(trail).is_some_and(|entry| now < entry.created_at + MODERATION_APPEAL_WINDOW)
+}
+
+/// Trimmed text a person wrote, long enough to act on.
+fn bounded_text(text: &str, most: usize) -> rpc::Result<&str> {
+	let text = text.trim();
+	if (10..=most).contains(&text.chars().count()) {
+		Ok(text)
+	} else {
+		Err(rpc::Error::invalid("invalidRequest"))
+	}
 }
 
 async fn build_appeal_items(
@@ -761,13 +988,96 @@ fn appeal_item(
 	}
 }
 
-fn case_dto(row: ModerationCaseRow) -> ModerationCaseDto {
+/// The case as the reporter or the owner sees it.
+async fn case_dto(
+	connection: &impl Read,
+	row: ModerationCaseRow,
+	viewer: Id<AuthAccount>,
+) -> rpc::Result<ModerationCaseDto> {
+	let can_appeal = row.owner_id == Some(viewer)
+		&& matches!(row.status.as_str(), "held" | "removed")
+		&& can_appeal(&row, &trail(connection, row.id).await?, viewer, Utc::now());
+	let reported = row.reporter_id == viewer;
+	let mut case = staff_dto(row);
+	case.can_appeal = can_appeal;
+	if !reported {
+		case.notes = None;
+	}
+	Ok(case)
+}
+
+fn staff_dto(row: ModerationCaseRow) -> ModerationCaseDto {
 	ModerationCaseDto {
+		held: holds(&row.status, &row.reason),
 		id: row.id.to_string(),
 		target_kind: row.target_kind,
 		target_id: row.target_id,
 		reason: row.reason,
 		status: row.status,
 		notes: row.notes,
+		can_appeal: false,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn entry(case: Id<ModerationCaseRow>, action: &str, at: DateTime<Utc>) -> ModerationAuditRow {
+		ModerationAuditRow {
+			id: Id::new(),
+			case_id: case,
+			actor_id: Id::new(),
+			action: action.to_owned(),
+			note: String::new(),
+			created_at: at,
+		}
+	}
+
+	#[test]
+	fn only_high_risk_reports_hold_before_review() {
+		for category in ReportCategory::ALL {
+			assert_eq!(
+				holds("open", category.as_str()),
+				category.holds_before_review()
+			);
+			assert!(holds("held", category.as_str()));
+			assert!(holds("appealed", category.as_str()));
+			assert!(!holds("cleared", category.as_str()));
+		}
+		assert!(!holds("open", "unsafe_location"));
+	}
+
+	#[test]
+	fn an_appeal_closes_a_week_after_the_decision() {
+		let owner = Id::new();
+		let decided = Utc::now();
+		let case = ModerationCaseRow {
+			id: Id::new(),
+			reporter_id: Id::new(),
+			owner_id: Some(owner),
+			target_kind: "action".to_owned(),
+			target_id: Uuid::nil().to_string(),
+			reason: "spam".to_owned(),
+			status: "held".to_owned(),
+			notes: None,
+			assigned_moderator_id: None,
+			created_at: decided,
+			updated_at: decided,
+		};
+		let trail = [
+			entry(case.id, "reported", decided),
+			entry(case.id, "held", decided),
+		];
+		let deadline = decided + MODERATION_APPEAL_WINDOW;
+		assert!(can_appeal(
+			&case,
+			&trail,
+			owner,
+			deadline - Duration::seconds(1)
+		));
+		assert!(!can_appeal(&case, &trail, owner, deadline));
+		assert!(!can_appeal(&case, &trail, Id::new(), decided));
+		assert!(!can_appeal(&case, &trail[..1], owner, decided));
 	}
 }

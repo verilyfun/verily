@@ -1551,6 +1551,7 @@ async fn blocked_settlement_rolls_back_the_receipt_and_proof_so_the_partner_can_
 	let sys = world.db.system("simulate held partner proof");
 	let mut hold = verily_backend::schema::NewModerationCaseRow {
 		reporter_id: owner.account(),
+		owner_id: None,
 		target_kind: "attempt".into(),
 		target_id: opened.attempt_id,
 		reason: "unsafe_location".into(),
@@ -3007,6 +3008,7 @@ async fn a_safety_hold_rolls_back_the_delivery_and_the_event_id_stays_unused() {
 	let sys = world.db.system("hold the participant's partner proof");
 	let mut hold = verily_backend::schema::NewModerationCaseRow {
 		reporter_id: owner.account(),
+		owner_id: None,
 		target_kind: "attempt".into(),
 		target_id: opened.attempt_id.clone(),
 		reason: "unsafe_location".into(),

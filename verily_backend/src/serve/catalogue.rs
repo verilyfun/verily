@@ -46,6 +46,7 @@ use super::backend;
 use super::db;
 use super::me;
 use super::moderation::is_action_safety_held;
+use super::moderation::require_not_held;
 use super::name;
 use super::parse_id;
 use super::proof_kind;
@@ -343,6 +344,7 @@ pub async fn pause_action(
 		return Err(rpc::Error::invalid("actionNotPublished"));
 	}
 	if !paused {
+		require_not_held(cx.tx(), action.id).await?;
 		proof_rules::authorize_stored(cx.tx(), creator, &action).await?;
 	}
 	action.status = if paused { paused_str } else { active_str };
@@ -480,6 +482,7 @@ pub async fn publish_action(
 	let backend = backend(cx.context())?;
 	require_active(cx.tx(), creator).await?;
 	let action = owned_action(cx.tx(), creator, parse_id(&action_id)?).await?;
+	require_not_held(cx.tx(), action.id).await?;
 	proof_rules::authorize_stored(cx.tx(), creator, &action).await?;
 	match store::publish_action(
 		cx.tx(),
