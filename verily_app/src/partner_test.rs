@@ -3,6 +3,7 @@
 use leptoskit::native::Role;
 use leptoskit::prelude::Element;
 use leptoskit::reactive::Owner;
+use leptoskit::remember::ScreenState;
 use leptoskit_testing::{Finder, WidgetTester};
 
 use crate::test_runtime::install;
@@ -15,12 +16,15 @@ pub(crate) fn tester(mut render: impl FnMut() -> Element + 'static) -> WidgetTes
 	install();
 	let owner = Owner::new();
 	let shared = crate::Shared::new();
+	// As the renderers do, keep what a screen remembers between builds.
+	let state = ScreenState::new();
 	WidgetTester::new(
 		move || {
 			owner.cleanup();
 			owner.with(|| {
 				shared.provide();
-				render()
+				state.provide();
+				state.build(&mut render)
 			})
 		},
 		390.0,

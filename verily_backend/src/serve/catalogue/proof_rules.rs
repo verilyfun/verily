@@ -320,7 +320,7 @@ pub(super) fn build(
 
 /// Check again at publication and resume. An App can be disabled or lose
 /// its webhook after the creator saved the draft.
-pub(super) async fn authorize_app(
+pub(crate) async fn authorize_app(
 	connection: &impl Read,
 	creator: Id<AuthAccount>,
 	app_id: Option<Uuid>,
@@ -348,7 +348,7 @@ pub(super) async fn authorize_app(
 	Ok(())
 }
 
-pub(super) async fn authorize_stored(
+pub(crate) async fn authorize_stored(
 	connection: &impl Read,
 	creator: Id<AuthAccount>,
 	action: &super::ActionRow,
