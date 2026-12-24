@@ -31,6 +31,14 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:${VERILY_KIT_PORT:-8184}:8184"
+    # The limits LeptosKit Cloud runs the container under.
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       VERILY_BIND_ADDRESS: "0.0.0.0"
       VERILY_PORT: "8184"

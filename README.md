@@ -140,7 +140,7 @@ devenv shell docs:check
 | `test:escrow`       | `verily_escrow` unit + doctest suites, SBF build, Pina IDL refresh, and Mollusk SPL Token suite                                                         |
 | `docs:check`        | Opt-in (also run by `lint:all`): `mdt check` against `templates/` plus `cargo test --test docs --locked`                                                |
 | `test:postgres`     | Opt-in: runs the backend tests that `cargo test` skips against PostGIS 3.7 on PostgreSQL 19 (start it with `devenv up`)                                 |
-| `test:server-image` | Opt-in: builds `Dockerfile` (`linux/amd64`), boots it against PostGIS 3.7 on PostgreSQL 19, verifies `/healthz`                                         |
+| `test:server-image` | Opt-in: builds `Dockerfile` (`linux/amd64`), boots it against PostGIS 3.7 on PostgreSQL 19, checks `/healthz`, `/readyz`                                |
 
 <!-- {/verilyCheckLanes} -->
 

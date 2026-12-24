@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # Builds the linux/amd64 release server image, boots it against a throwaway
-# PostGIS container, and waits for /healthz. `devenv shell test:server-image`
-# and the `server-image` job in .github/workflows/ci.yml both run this.
+# PostGIS container under LeptosKit Cloud's container limits, and waits for
+# /healthz and /readyz. `devenv shell test:server-image` and the
+# `server-image` job in .github/workflows/ci.yml both run this.
 #
 # The server runs its migrations before it listens, so a healthy answer also
 # proves that they apply to an empty database. The secrets below are random
@@ -58,19 +59,17 @@ if ! "${compose[@]}" up --detach --no-build server; then
 	exit 1
 fi
 
+answers() {
+	curl --fail --silent --output /dev/null "http://127.0.0.1:$VERILY_KIT_PORT$1"
+}
+
 boot_started=$SECONDS
-healthy=false
-for _ in $(seq 1 90); do
-	if curl --fail --silent --output /dev/null \
-		"http://127.0.0.1:$VERILY_KIT_PORT/healthz"; then
-		healthy=true
-		break
+until answers /healthz && answers /readyz; do
+	if ((SECONDS - boot_started >= 180)); then
+		"${compose[@]}" logs server >&2
+		echo "The production image did not become healthy and ready." >&2
+		exit 1
 	fi
 	sleep 2
 done
-if [[ "$healthy" != true ]]; then
-	"${compose[@]}" logs server >&2
-	echo "The production image did not become healthy." >&2
-	exit 1
-fi
-echo "The production image is serving /healthz after $((SECONDS - boot_started))s."
+echo "The production image is serving /healthz and /readyz after $((SECONDS - boot_started))s."

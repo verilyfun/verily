@@ -51,7 +51,8 @@ The Pina escrow program stays in a separate workspace under `programs/`.
   slot. Separate connections respected the reward pool row lock.
   CI repeats the migration, nearby and last-slot tests on every pull request.
 - **Release image** — On every pull request, CI builds the `linux/amd64` image,
-  boots it on an empty PostGIS database and waits for `/healthz`.
+  boots it on an empty PostGIS database under LeptosKit Cloud's container
+  limits, and waits for `/healthz` and `/readyz`.
 - **Native** — The Android APK and iOS Simulator app built successfully.
   The iOS build included ball coaching. On the earlier migration build, the
   Android emulator signed in against a local server and navigated the app.
