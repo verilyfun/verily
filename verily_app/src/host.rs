@@ -278,7 +278,36 @@ pub async fn upload_captured_file(
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
 		let _ = (capture_file_id, upload_url, mime_type, expected_sha256_hex);
+		#[cfg(test)]
+		if broken_uploads::next() {
+			return Err(HostFault::Rejected);
+		}
 		Err(HostFault::PluginMissing)
+	}
+}
+
+/// Uploads that break off in a test, as on a phone that loses its connection.
+#[cfg(test)]
+pub(crate) mod broken_uploads {
+	use std::cell::Cell;
+
+	thread_local! {
+		static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+	}
+
+	/// Breaks off every upload from this thread from now on.
+	pub(crate) fn start() {
+		COUNT.set(Some(0));
+	}
+
+	pub(crate) fn count() -> usize {
+		COUNT.get().unwrap_or_default()
+	}
+
+	/// Whether the upload that starts now breaks off.
+	pub(super) fn next() -> bool {
+		COUNT.set(COUNT.get().map(|count| count + 1));
+		COUNT.get().is_some()
 	}
 }
 

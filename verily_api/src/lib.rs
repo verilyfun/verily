@@ -1120,6 +1120,9 @@ pub struct QrChallengeView {
 	pub expires_at_unix: i64,
 }
 
+/// How long an upload may start on the address it was given.
+pub const UPLOAD_ADDRESS_SECONDS: u32 = 5 * 60;
+
 /// Presigned private upload target returned by `request_media_upload`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MediaUploadPlan {
@@ -1171,6 +1174,50 @@ pub struct RewardPoolStatusView {
 	pub escrow_address: Option<String>,
 	pub funding_signature: Option<String>,
 	pub funded: bool,
+}
+
+/// Where a creator's escrow stands. Each stage offers at most one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RewardEscrowStage {
+	/// Nothing is locked yet: the reward still waits for its funding.
+	NotFunded,
+	/// People can still earn it. `end_reward_early` is possible.
+	Running,
+	/// The reward ended here, and the escrow has not: the creator's wallet has
+	/// not signed that. `end_reward_early` returns the transaction again.
+	EndUnsigned,
+	/// It ended, and the money comes back from `returnable_from_unix`.
+	Ended,
+	/// `prepare_reward_close` is possible now.
+	Returnable,
+	/// The creator took the money back, and `confirm_reward_close` records it.
+	ClosedOnChain,
+	/// The creator took the money back.
+	Closed,
+}
+
+/// An amount of the reward's token: whole atoms, and as people read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RewardAmount {
+	pub atoms: i64,
+	pub label: String,
+}
+
+/// What the creator's escrow holds, read from the chain. Only for its creator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RewardEscrowView {
+	pub stage: RewardEscrowStage,
+	/// Everything still in the escrow: `owed` and `returning` together.
+	pub in_escrow: RewardAmount,
+	/// Reserved for people who earned it, or on its way to them.
+	pub owed: RewardAmount,
+	/// What comes back if nobody else earns any of it.
+	pub returning: RewardAmount,
+	/// When the creator can take back what is left, while that is still ahead.
+	pub returnable_from_unix: Option<i64>,
+	/// The wallet that funded the escrow. Only it can end or close it.
+	pub creator_wallet: Option<String>,
 }
 
 /// Chain funding parameters returned for wallet signing.
