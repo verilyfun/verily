@@ -16,6 +16,7 @@ use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
+use leptoskit::reactive::Executor;
 use leptoskit::rpc::client::use_rpc_query;
 use leptoskit::yoga::Dimension;
 use leptoskit_skribble::Shape;
@@ -25,6 +26,7 @@ use verily_ink::tone_class;
 
 use crate::chrome;
 use crate::l10n::use_l10n;
+use crate::location::LocationFault;
 use crate::model::ActionCard;
 use crate::model::ActionFilter;
 use crate::model::MapCell;
@@ -147,26 +149,19 @@ fn Nearby(point: RwSignal<Option<MapCell>>) -> Element {
 				.disabled(locating.get())
 				.seed(121)
 				.on_press(move || {
-					#[cfg(all(feature = "native", target_arch = "wasm32"))]
-					{
-						locating.set(true);
-						location_notice.set(String::new());
-						leptoskit::guest::spawn(async move {
-							let fix = crate::host::current_location()
-								.await
-								.and_then(|(lat, lon)| MapCell::rounded(lat, lon));
-							point.set(fix);
-							if fix.is_none() {
-								location_notice.set(l10n.do_nearby_timed_out_body().to_owned());
-							}
-							locating.set(false);
+					locating.set(true);
+					location_notice.set(String::new());
+					Executor::spawn_local(async move {
+						let found = crate::location::area().await.and_then(|fix| {
+							MapCell::rounded(fix.latitude, fix.longitude)
+								.ok_or(LocationFault::NotFound)
 						});
-					}
-					#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
-					{
-						let _ = point;
-						location_notice.set(l10n.do_nearby_unavailable().to_owned());
-					}
+						match found {
+							Ok(cell) => point.set(Some(cell)),
+							Err(fault) => location_notice.set(fault.message(&l10n).to_owned()),
+						}
+						locating.set(false);
+					});
 				})
 				.build(),
 		)

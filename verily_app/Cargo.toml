@@ -63,6 +63,8 @@ web = [
   "leptoskit/auth-ui",
   "leptoskit_l10n/web",
   "leptoskit_router/web",
+  "dep:leptoskit_bridge",
+  "dep:leptoskit_plugin_location",
   "dep:send_wrapper",
   "dep:wasm-bindgen",
   "dep:wasm-bindgen-futures",

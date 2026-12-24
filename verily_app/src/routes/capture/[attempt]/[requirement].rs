@@ -10,6 +10,7 @@
 //! a file picker.
 
 use leptoskit::component;
+use leptoskit::native::Live;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
@@ -28,8 +29,10 @@ use crate::chrome;
 use crate::host;
 use crate::host::CapturedMediaInfo;
 use crate::host::HostFault;
+use crate::host::PlaceFault;
 use crate::host::coaching::{self, Counter, Target};
 use crate::l10n::use_l10n;
+use crate::location::LocationFault;
 use crate::model::AttemptOutcome;
 use crate::model::AttemptStatus;
 use crate::model::CaptureWindow;
@@ -70,13 +73,18 @@ enum Phase {
 	Previewing,
 	PreviewFailed,
 	PluginMissing,
+	/// A place check has no position to send.
+	NoLocation(LocationFault),
 	Failed,
 	Finished(AttemptOutcome),
 }
 
 impl Phase {
 	fn can_start(&self) -> bool {
-		matches!(self, Self::Ready | Self::Failed | Self::PluginMissing)
+		matches!(
+			self,
+			Self::Ready | Self::Failed | Self::NoLocation(_) | Self::PluginMissing
+		)
 	}
 
 	fn can_review(&self) -> bool {
@@ -418,11 +426,14 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									longitude: fix.longitude,
 									accuracy_meters: fix.accuracy_meters,
 									captured_at_ms: fix.captured_at_ms,
-									is_mock: fix.is_mock,
+									is_mock: false,
 								});
 							}
-							Err(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
-							Err(HostFault::Rejected) => phase.set(Phase::Failed),
+							Err(PlaceFault::Host(HostFault::PluginMissing)) => {
+								phase.set(Phase::PluginMissing);
+							}
+							Err(PlaceFault::Host(HostFault::Rejected)) => phase.set(Phase::Failed),
+							Err(PlaceFault::Location(fault)) => phase.set(Phase::NoLocation(fault)),
 						},
 						ProofKind::Video | ProofKind::Audio => {
 							match host::start_recording(&window).await {
@@ -494,7 +505,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		_ => None,
 	};
 	let start_label = match phase.get() {
-		Phase::PluginMissing | Phase::Failed => l10n.dialog_retry(),
+		Phase::PluginMissing | Phase::NoLocation(_) | Phase::Failed => l10n.dialog_retry(),
 		_ if word.is_some() => l10n.capture_record_start(),
 		_ => l10n.action_start(),
 	};
@@ -534,7 +545,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						chrome::Heading(l10n.capture_review_title(), None)
 					}
 					Phase::Finished(outcome) => return outcome_page(route, navigation, outcome),
-					Phase::Ready | Phase::PluginMissing | Phase::Failed => {
+					Phase::Ready | Phase::PluginMissing | Phase::NoLocation(_) | Phase::Failed => {
 						chrome::Heading(l10n.action_your_proof(), None)
 					}
 				})
@@ -632,9 +643,15 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					)
 				}))
 				.with(
-					(phase.get() == Phase::Failed)
+					matches!(phase.get(), Phase::Failed | Phase::NoLocation(_))
 						.then(|| chrome::Title(l10n.capture_problem_title())),
 				)
+				.with(match phase.get() {
+					Phase::NoLocation(fault) => {
+						Some(chrome::Body(fault.message(&l10n)).aria_live(Live::Polite))
+					}
+					_ => None,
+				})
 				.with(
 					(phase.get() == Phase::Previewing)
 						.then(|| chrome::Loading(l10n.review_media_loading())),

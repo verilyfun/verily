@@ -11,7 +11,7 @@ description = "Verily live capture plugin: camera photo/video with MediaPipe fra
 name = "verily-capture"
 apple-module = "VerilyCapture"
 apple-type = "VerilyCapturePlugin"
-apple-frameworks = ["AVFoundation", "CoreLocation", "CoreMotion"]
+apple-frameworks = ["AVFoundation", "CoreMotion"]
 apple-usage-descriptions = [
   "NSCameraUsageDescription",
   "NSMicrophoneUsageDescription",

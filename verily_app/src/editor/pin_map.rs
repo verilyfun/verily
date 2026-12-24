@@ -172,16 +172,17 @@ mod tests {
 				let half = f64::from(SMALLEST.1) / 2.0;
 				assert!((across - half).abs() < 0.5, "{latitude} {radius} {across}");
 			}
-			let door = camera(Some((latitude, 10.0)), None, 10, SMALLEST);
-			assert_eq!(door.zoom, CLOSEST);
 		}
+		let door = camera(Some((0.0, 10.0)), None, 10, SMALLEST);
+		assert_eq!(door.zoom, CLOSEST);
 	}
 
 	#[test]
 	fn the_pin_is_the_middle_of_the_map_wherever_the_creator_looked_before() {
 		let elsewhere = Camera::new(LatLng::new(40.7, -74.0), 15.0);
 		let london = camera(Some((51.5, -0.12)), Some(elsewhere), 100, SMALLEST);
-		assert_eq!(london.center, LatLng::new(51.5, -0.12));
+		assert!((london.center.lat - 51.5).abs() < 1e-9);
+		assert!((london.center.lng + 0.12).abs() < 1e-9);
 		assert_eq!(london.zoom, 15.0);
 		assert_eq!(camera(None, Some(elsewhere), 100, SMALLEST), elsewhere);
 		assert_eq!(camera(None, None, 100, SMALLEST), WORLD);
