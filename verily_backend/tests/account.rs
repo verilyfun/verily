@@ -219,6 +219,7 @@ async fn closing_needs_the_phrase_then_stops_everything_and_keeps_history() {
 					motion: None,
 					latitude: None,
 					longitude: None,
+					..DraftInput::blank()
 				},
 			},
 		)
