@@ -46,6 +46,7 @@ use crate::schema::AccountClosureRow;
 use crate::schema::Appeal;
 use crate::schema::Attempt;
 use crate::schema::Evidence;
+use crate::schema::EvidenceDecision;
 use crate::schema::NewAppeal;
 use crate::schema::NewReviewer;
 use crate::schema::Reviewer;
@@ -393,6 +394,61 @@ pub async fn review_attempt(
 		accept_held_payout(cx.tx(), reviewer, &attempt).await?;
 	}
 	Ok(ReviewDecision { saved: true })
+}
+
+/// Whether a Verily reviewer made this decision. A creator who overturns a
+/// rejection is a person too, but not one who may speak for Verily.
+pub(super) async fn decided_by_reviewer(
+	connection: &impl Read,
+	decision: &EvidenceDecision,
+) -> rpc::Result<bool> {
+	match decision.reviewed_by {
+		Some(person) => is_reviewer(connection, person).await,
+		None => Ok(false),
+	}
+}
+
+/// Sends an accepted attempt to a person when it would win a payout above the
+/// review threshold and a reviewer has not seen all of its proof. Without
+/// this the payout would be reserved, held, and shown to nobody.
+pub(super) async fn hold_for_payout(
+	connection: &impl Connection,
+	backend: &Backend,
+	attempt: &Attempt,
+	accepted: &[Option<EvidenceDecision>],
+) -> rpc::Result<bool> {
+	let mut unseen = Vec::new();
+	for decision in accepted.iter().flatten() {
+		if !decided_by_reviewer(connection, decision).await? {
+			unseen.push(decision.evidence_id);
+		}
+	}
+	if unseen.is_empty()
+		|| !verily_rewards::store::wins_reviewed_payout(
+			connection,
+			&backend.rewards,
+			attempt.action_id,
+			attempt.id.uuid(),
+			attempt.participant_id.uuid(),
+		)
+		.await
+		.map_err(into_rpc)?
+	{
+		return Ok(false);
+	}
+	for evidence in unseen {
+		record_decision(
+			connection,
+			evidence,
+			EvidenceDecisionStatus::ManualReview,
+			"payout-value-review",
+			"high_value_payout_review",
+			None,
+			"A person checks this proof because its reward is large.",
+		)
+		.await?;
+	}
+	Ok(true)
 }
 
 /// Only a scoped reviewer deciding someone else's proof may accept a hold.

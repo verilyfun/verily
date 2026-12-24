@@ -451,6 +451,45 @@ pub async fn end_early(
 	})
 }
 
+/// Whether verifying this attempt would win a payout too large to go out
+/// without a person.
+///
+/// The caller asks before it reserves anything, so the proof can still wait for
+/// a reviewer. [`reserve_payout`] checks everything again under the pool lock.
+///
+/// # Errors
+///
+/// Returns [`RewardsError::Store`] or [`RewardsError::Contended`] when the
+/// database cannot be read.
+pub async fn wins_reviewed_payout(
+	connection: &impl Read,
+	rewards: &Rewards,
+	action_id: leptoskit_db::Id<ActionRow>,
+	attempt_id: Uuid,
+	account_id: Uuid,
+) -> Result<bool, RewardsError> {
+	let Some(pool) = pool_for_action(connection, action_id).await? else {
+		return Ok(false);
+	};
+	if parse_status(&pool.status) != Some(RewardPoolStatus::Funded)
+		|| !review_blocks_release(
+			pool.amount_per_payout,
+			Some(rewards.review_threshold_atoms),
+			false,
+		) {
+		return Ok(false);
+	}
+	let payouts = RewardPayoutRow::query()
+		.filter(|row| row.pool_id.eq(pool.id) & row.account_id.eq(account_id))
+		.all(connection)
+		.await?;
+	if let Some(own) = payouts.iter().find(|row| row.attempt_id == attempt_id) {
+		return Ok(own.person_accepted_by.is_none());
+	}
+	let wins = i64::try_from(payouts.len()).unwrap_or(i64::MAX);
+	Ok(wins < pool.max_wins_per_account && pool.payouts_reserved < pool.max_payouts)
+}
+
 // RPC mutations already own a transaction. Jobs and direct callers can also
 // pass a pool, in which case the locks and all writes must share a transaction.
 macro_rules! atomic {

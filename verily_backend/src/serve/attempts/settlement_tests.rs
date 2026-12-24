@@ -17,7 +17,7 @@ use crate::schema::VerilyAppWebhookDeliveryRow;
 
 pub(super) async fn fixture(db: &Db, limit: i64) -> (Backend, ActionRow, Auth) {
 	let mut rewards = crate::rewards::mount_development().unwrap();
-	rewards.review_threshold_atoms = 0;
+	rewards.review_threshold_atoms = i64::MAX;
 	crate::seed_development(db, &rewards).await.unwrap();
 	let backend = Backend::for_test(
 		Arc::new(rewards),
@@ -111,9 +111,8 @@ async fn assert_one_win(db: &Db, winner: &Attempt) {
 	assert_eq!(payout.payout_index, 0);
 	assert_eq!(
 		payout.status,
-		name(&verily_shared::RewardPayoutStatus::HeldForReview)
+		name(&verily_shared::RewardPayoutStatus::AwaitingWallet)
 	);
-	assert!(payout.person_accepted_by.is_none());
 }
 
 #[tokio::test]
@@ -249,4 +248,97 @@ async fn postgres_competing_attempts_share_the_last_slot() {
 	assert_eq!(saved.status, "capacity_reached");
 	assert!(saved.verified_at.is_none() && saved.reward_outcome.is_none());
 	assert_one_win(&db, &winner).await;
+}
+
+/// The newest decision on the attempt's only proof.
+async fn newest(db: &Db, attempt: &Attempt) -> EvidenceDecision {
+	let proof = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt.id))
+		.one(db)
+		.await
+		.unwrap();
+	decision_history(proof.id).first(db).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_large_reward_waits_for_a_reviewer_before_anything_is_reserved() {
+	let db = leptoskit_db::testing::sqlite()
+		.await
+		.system("large reward test");
+	let (mut backend, action, auth) = fixture(&db, 5).await;
+	let mut rewards = crate::rewards::mount_development().unwrap();
+	rewards.review_threshold_atoms = 0;
+	backend.rewards = Arc::new(rewards);
+	let mut attempt = accepted(&db, &auth, &action, "winner@example.com").await;
+	assert_eq!(
+		settle(&db, &backend, &mut attempt).await.unwrap(),
+		AttemptStatus::PendingReview
+	);
+	let hold = newest(&db, &attempt).await;
+	assert_eq!(
+		(hold.status.as_str(), hold.reason_code.as_str()),
+		("manual_review", "high_value_payout_review")
+	);
+	assert_eq!(RewardPayoutRow::query().count(&db).await.unwrap(), 0);
+	let action = ActionRow::get(&db, action.id).await.unwrap();
+	assert_eq!(action.verified_completions, 0);
+
+	// A creator's word does not release it; a reviewer's does.
+	let person = |email: &'static str| {
+		let auth = &auth;
+		async move {
+			auth.dev_sign_in(email, &RequestInfo::default())
+				.await
+				.unwrap()
+				.signed_in()
+				.account
+		}
+	};
+	let reviewer = person("staff@example.com").await;
+	crate::serve::grant_reviewer(&db, reviewer).await.unwrap();
+	for (decided_by, status) in [
+		(
+			person("creator@example.com").await,
+			AttemptStatus::PendingReview,
+		),
+		(reviewer, AttemptStatus::Verified),
+	] {
+		record_decision(
+			&db,
+			hold.evidence_id,
+			EvidenceDecisionStatus::Accepted,
+			"human-review",
+			"manual_review_accepted",
+			Some(decided_by),
+			"Looks right.",
+		)
+		.await
+		.unwrap();
+		assert_eq!(settle(&db, &backend, &mut attempt).await.unwrap(), status);
+	}
+	assert_eq!(RewardPayoutRow::query().count(&db).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_large_reward_that_cannot_be_won_holds_nobody_up() {
+	let db = leptoskit_db::testing::sqlite()
+		.await
+		.system("spent reward test");
+	let (mut backend, action, auth) = fixture(&db, 5).await;
+	let mut rewards = crate::rewards::mount_development().unwrap();
+	rewards.review_threshold_atoms = 0;
+	backend.rewards = Arc::new(rewards);
+	let mut pool = RewardPoolRow::query()
+		.filter(|row| row.action_id.eq(action.id))
+		.one(&db)
+		.await
+		.unwrap();
+	pool.payouts_reserved = pool.max_payouts;
+	pool.save(&db).await.unwrap();
+	let mut attempt = accepted(&db, &auth, &action, "late@example.com").await;
+	assert_eq!(
+		settle(&db, &backend, &mut attempt).await.unwrap(),
+		AttemptStatus::Verified
+	);
+	assert_eq!(attempt.reward_outcome.as_deref(), Some("pool_empty"));
 }

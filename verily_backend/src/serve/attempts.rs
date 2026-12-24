@@ -1560,6 +1560,8 @@ async fn settle_in_transaction(
 		.is_some_and(|limit| action.verified_completions >= limit)
 	{
 		AttemptStatus::CapacityReached
+	} else if super::review::hold_for_payout(connection, backend, attempt, &latest).await? {
+		AttemptStatus::PendingReview
 	} else {
 		if appeal.is_none() {
 			super::moderation::check_safety(connection, attempt).await?;
