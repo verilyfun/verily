@@ -1367,6 +1367,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Say the word {word} while you record`
 	fn capture_challenge_semantics(&self, word: &str) -> String;
+	/// How many more times someone outside the action's area can check in.
+	///
+	/// `{count, plural, =1{You can check in 1 more time.} other{You can check in {count} more times.}}`
+	fn capture_checks_left(&self, count: i64) -> String;
 	/// Tooltip of the button that leaves a capture without sending anything.
 	///
 	/// `Close without sending`
@@ -4437,7 +4441,7 @@ pub trait Messages: Send + Sync {
 	fn proof_reason_other(&self) -> &'static str;
 	/// Public reason outside_area.
 	///
-	/// `You weren't inside the area for this action. Go to the pin and try again.`
+	/// `Your phone puts you outside this action's area. Move closer to the pin, into the open if you can, then try again.`
 	fn proof_reason_outside_area(&self) -> &'static str;
 	/// Public reason payout_review.
 	///
@@ -6440,6 +6444,13 @@ impl Messages for En {
 	}
 	fn capture_challenge_semantics(&self, word: &str) -> String {
 		format!("Say the word {word} while you record")
+	}
+	fn capture_checks_left(&self, count: i64) -> String {
+		if count == 1 {
+			"You can check in 1 more time.".to_owned()
+		} else {
+			format!("You can check in {count} more times.")
+		}
 	}
 	fn capture_close(&self) -> &'static str {
 		"Close without sending"
@@ -8868,7 +8879,7 @@ impl Messages for En {
 		"Your proof wasn't accepted."
 	}
 	fn proof_reason_outside_area(&self) -> &'static str {
-		"You weren't inside the area for this action. Go to the pin and try again."
+		"Your phone puts you outside this action's area. Move closer to the pin, into the open if you can, then try again."
 	}
 	fn proof_reason_payout_review(&self) -> &'static str {
 		"Bigger rewards get a quick look from a person before they're sent."

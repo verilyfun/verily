@@ -6,3 +6,4 @@
 20261212T220000_webhook_signing
 20261213T090000_app_confirmation_rate_limit
 20261213T180000_confirmation_receipts
+20261224T120000_refused_place_checks
