@@ -46,6 +46,7 @@ use crate::ops::GetAction;
 use crate::routes::Capture;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
+use crate::safety;
 use crate::theme;
 use crate::theme::Role;
 
@@ -258,6 +259,10 @@ fn details(item: ActionDetail, now: Timestamp, navigation: &Navigation, start: E
 			seed + 19,
 		)
 	});
+	let decisions = (item.viewer_is_creator
+		&& availability::state(&item) == ActionAvailability::Held)
+		.then(|| safety::SafetyDecisions(Some(item.id.clone())));
+	let report = (!item.viewer_is_creator).then(|| safety::ReportAction(item.id.clone()));
 	let schedule = availability::schedule(&item, now, &l10n);
 	let schedule = (!schedule.is_empty()).then(|| {
 		View()
@@ -312,6 +317,7 @@ fn details(item: ActionDetail, now: Timestamp, navigation: &Navigation, start: E
 						))
 						.child(chrome::Heading(item.title, creator).class("max-sm:gap-1"))
 						.children(creator_panel)
+						.children(decisions)
 						.children(description)
 						.children(schedule)
 						.child(
@@ -323,7 +329,8 @@ fn details(item: ActionDetail, now: Timestamp, navigation: &Navigation, start: E
 										.class("grow shrink basis-80 min-w-0")
 										.child(requirements),
 								),
-						),
+						)
+						.children(report),
 				),
 		)
 		.child(
@@ -613,7 +620,9 @@ mod tests {
 	use std::time::Duration;
 
 	use crate::model::DraftRecurrence;
+	use crate::model::ModerationCaseRow;
 	use crate::model::PayoutsTaken;
+	use crate::ops::ListMyModerationCases;
 
 	fn action() -> ActionDetail {
 		ActionDetail {
@@ -656,6 +665,11 @@ mod tests {
 
 	// Use the actual route so Back and the notebook insets consume their normal space.
 	fn screen(item: ActionDetail) -> (WidgetTester, Navigation) {
+		screen_with(item, || {})
+	}
+
+	/// The same, after `known` has told the page what else the server answered.
+	fn screen_with(item: ActionDetail, known: impl FnOnce()) -> (WidgetTester, Navigation) {
 		crate::test_runtime::install();
 		let navigation = Navigation::new(crate::Route::Do);
 		navigation.navigate(Action {
@@ -667,6 +681,7 @@ mod tests {
 		owner.with(|| {
 			shared.provide();
 			answer(item);
+			known();
 		});
 		let tester = WidgetTester::new(
 			move || {
@@ -984,6 +999,66 @@ mod tests {
 		]
 		.map(y);
 		assert!(order.is_sorted(), "{order:?}");
+	}
+
+	#[test]
+	fn anyone_but_the_creator_can_report_an_action() {
+		let report = Finder::aria_role(AriaRole::Button, "Report this action");
+		let (mut ui, _) = screen(action());
+		ui.resize(390.0, 1600.0).unwrap();
+		ui.pump();
+		ui.tap(&report).unwrap();
+		ui.pump();
+		assert_eq!(
+			ui.find_all(&Finder::text("What's wrong with this action?"))
+				.len(),
+			1
+		);
+		let (ui, _) = screen(ActionDetail {
+			viewer_is_creator: true,
+			..action()
+		});
+		assert_eq!(ui.find_all(&report).len(), 0);
+	}
+
+	#[test]
+	fn a_held_action_shows_its_creator_the_decision() {
+		for held in [true, false] {
+			let mut item = action();
+			item.viewer_is_creator = true;
+			item.availability = Some(if held {
+				ActionAvailability::Held
+			} else {
+				ActionAvailability::Open
+			});
+			let (mut ui, _) = screen_with(item, || {
+				use_query_client().set_query_data(
+					&query_scope::<ListMyModerationCases>(),
+					ListMyModerationCases {}.into(),
+					vec![ModerationCaseRow {
+						id: "case".into(),
+						target_kind: "action".into(),
+						target_id: "river".into(),
+						reason: "privacy".into(),
+						status: "held".into(),
+						notes: None,
+						held: true,
+						can_appeal: true,
+						owned: true,
+						title: Some("River".into()),
+					}],
+				);
+			});
+			ui.resize(390.0, 1600.0).unwrap();
+			ui.pump();
+			for text in ["We put this on hold for safety.", "Reported for: Privacy"] {
+				assert_eq!(
+					ui.find_all(&Finder::text(text)).len(),
+					usize::from(held),
+					"{text}"
+				);
+			}
+		}
 	}
 
 	#[test]
