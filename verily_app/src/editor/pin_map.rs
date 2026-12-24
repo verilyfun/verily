@@ -2,7 +2,7 @@
 //!
 //! The pin stays in the middle and the map moves under it. A finger never
 //! covers the place that way, and the arrow and zoom buttons do everything a
-//! drag does, for the phones that can't drag a map.
+//! drag does, for a keyboard and for the phone apps, which can't drag a map yet.
 
 use std::sync::Arc;
 
