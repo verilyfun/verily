@@ -655,6 +655,19 @@ pub struct CaptureWindow {
 	pub movement_kind: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub target_repetitions: Option<u32>,
+	/// Set when this window's proof is already stored, such as after the app
+	/// closed before finishing. No sensor opens for it again.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stored: Option<StoredProof>,
+}
+
+/// Proof the server holds for an attempt that is not finished.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoredProof {
+	pub digest_hex: String,
+	/// Whether the phone that captured it still has to sign `digest_hex`.
+	/// Otherwise only the attempt is left to complete.
+	pub needs_signature: bool,
 }
 
 /// The spoken word for this window, from the server's list.
