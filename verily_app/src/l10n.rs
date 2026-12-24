@@ -2051,10 +2051,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Use this motion proof`
 	fn capture_motion_use_proof(&self) -> &'static str;
-	/// Button that opens this app's system settings.
-	///
-	/// `Open settings`
-	fn capture_open_settings(&self) -> &'static str;
 	/// Title for an unexpected capture problem.
 	///
 	/// `That didn't work`
@@ -2471,7 +2467,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Use my location`
 	fn do_nearby_use_location(&self) -> &'static str;
-	/// Opens the system settings for Verily.
+	/// Opens this app's page in the system settings.
 	///
 	/// `Open settings`
 	fn do_open_settings(&self) -> &'static str;
@@ -7526,9 +7522,6 @@ impl Messages for En {
 	}
 	fn capture_motion_use_proof(&self) -> &'static str {
 		"Use this motion proof"
-	}
-	fn capture_open_settings(&self) -> &'static str {
-		"Open settings"
 	}
 	fn capture_problem_title(&self) -> &'static str {
 		"That didn't work"

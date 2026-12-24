@@ -153,6 +153,16 @@ pub fn Quiet(
 	button(label.into(), on_press, disabled, false)
 }
 
+/// The way to Verily's page in the phone's settings.
+#[component]
+pub fn OpenSettings(seed: i64) -> Element {
+	Quiet::builder()
+		.label(use_l10n().do_open_settings())
+		.on_press(|| Executor::spawn_local(crate::host::open_settings()))
+		.seed(seed)
+		.build()
+}
+
 /// How long a copy button says it copied.
 const COPIED_FOR: Duration = Duration::from_secs(2);
 

@@ -5,6 +5,7 @@
 mod map;
 
 use leptoskit::component;
+use leptoskit::native::Live;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
@@ -25,6 +26,7 @@ use verily_ink::sketches;
 use verily_ink::tone_class;
 
 use crate::chrome;
+use crate::host;
 use crate::l10n::use_l10n;
 use crate::location::LocationFault;
 use crate::model::ActionCard;
@@ -135,7 +137,7 @@ fn tab_outline() -> Element {
 fn Nearby(point: RwSignal<Option<MapCell>>) -> Element {
 	let l10n = use_l10n();
 	let locating = remember("do.locating", || false);
-	let location_notice = remember("do.location_notice", String::new);
+	let fault = remember("do.location_fault", || None::<LocationFault>);
 	View()
 		.class(theme::STACK)
 		.child(chrome::Body(l10n.do_nearby_explain_body()))
@@ -150,15 +152,13 @@ fn Nearby(point: RwSignal<Option<MapCell>>) -> Element {
 				.seed(121)
 				.on_press(move || {
 					locating.set(true);
-					location_notice.set(String::new());
+					fault.set(None);
 					Executor::spawn_local(async move {
 						let found = crate::location::area().await.and_then(|fix| {
 							MapCell::rounded(fix.latitude, fix.longitude)
 								.ok_or(LocationFault::NotFound)
 						});
-						if let Err(fault) = found {
-							location_notice.set(fault.message(&l10n).to_owned());
-						}
+						fault.set(found.err());
 						// What is near an earlier place says nothing about this one.
 						point.set(found.ok());
 						locating.set(false);
@@ -166,7 +166,17 @@ fn Nearby(point: RwSignal<Option<MapCell>>) -> Element {
 				})
 				.build(),
 		)
-		.children((!location_notice.get().is_empty()).then(|| chrome::Muted(location_notice.get())))
+		.children(
+			fault
+				.get()
+				.map(|fault| chrome::Muted(fault.message(&l10n)).aria_live(Live::Polite)),
+		)
+		.children(
+			fault
+				.get()
+				.filter(|fault| host::HAS_SETTINGS && fault.needs_settings())
+				.map(|_| chrome::OpenSettings(123)),
+		)
 }
 
 #[component]

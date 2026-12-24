@@ -59,6 +59,12 @@ impl LocationFault {
 			Self::Simulated => l10n.location_simulated(),
 		}
 	}
+
+	/// Whether the settings hold the way on. A phone stops asking after a no,
+	/// so trying again changes nothing.
+	pub const fn needs_settings(self) -> bool {
+		matches!(self, Self::Denied | Self::Approximate)
+	}
 }
 
 /// How accurate a position has to be, and how long to wait for it.

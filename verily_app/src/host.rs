@@ -554,6 +554,10 @@ fn capture_ready() -> bool {
 	}
 }
 
+/// Whether this device has a page of settings for Verily that the app can open.
+/// A browser keeps its permissions to itself.
+pub const HAS_SETTINGS: bool = cfg!(any(feature = "android", feature = "ios"));
+
 /// Opens Verily's page in the phone's settings. A phone that can't leaves the
 /// person where they are, next to the words that say what to change.
 pub async fn open_settings() {

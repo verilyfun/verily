@@ -759,7 +759,10 @@ builds of the runtime.
   submits a place check.
 - The person hears why there is no position: access is off, only an
   approximate position was shared, nothing arrived in time, or another app
-  supplied it.
+  supplied it. A phone stops asking after a no, so when access is off or
+  approximate the app offers **Open settings** next to those words, in Nearby,
+  a place check and the creator's pin alike. A browser keeps its own settings,
+  so it shows only the words.
 
 ### A place check that doesn't count
 

@@ -632,6 +632,41 @@ mod tests {
 	}
 
 	#[test]
+	fn location_that_is_off_leads_to_the_settings_on_a_phone() {
+		use crate::location::LocationFault;
+		let l10n = crate::l10n::L10n::new(&[]);
+		for (fault, settings) in [
+			(LocationFault::Denied, true),
+			(LocationFault::NotFound, false),
+		] {
+			crate::test_runtime::install();
+			let owner = Owner::new();
+			let shared = Shared::new();
+			let nav = Navigation::new(Route::Do);
+			owner.with(|| {
+				shared.provide();
+				let _ = remember("do.filter", || ActionFilter::Nearby);
+				let _ = remember("do.location_fault", || Some(fault));
+			});
+			let ui = WidgetTester::new(
+				move || {
+					owner.cleanup();
+					owner.with(|| crate::route(&shared, &nav))
+				},
+				320.0,
+				844.0,
+			)
+			.unwrap();
+			assert!(ui.find(&Finder::text(fault.message(&l10n))).is_ok());
+			assert!(ui.find(&button("Use my location")).is_ok());
+			assert_eq!(
+				ui.find_all(&button("Open settings")).len(),
+				usize::from(settings && crate::host::HAS_SETTINGS)
+			);
+		}
+	}
+
+	#[test]
 	fn switching_views_keeps_nearby_and_opens_either_action_under_a_pin() {
 		for width in [320.0, 1280.0] {
 			let (mut tester, nav) = nearby(width);
