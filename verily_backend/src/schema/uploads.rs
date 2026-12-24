@@ -133,10 +133,19 @@ pub struct AppAttestKeyRow {
 	pub public_key_b64: String,
 	/// Monotonic `WebAuthn` assertion counter to prevent assertion replay.
 	pub sign_count: i64,
-	/// Latest Apple receipt in base64 for background refresh.
+	/// Latest Apple receipt in base64. Only one that verified under Apple's
+	/// pinned receipt root is stored.
 	#[db(private)]
 	pub receipt_b64: Option<String>,
+	/// When Apple will next refresh the receipt. Its risk metric counts until then.
+	pub receipt_not_before: Option<Timestamp>,
+	/// When the server may next ask Apple: `receipt_not_before`, or an hour
+	/// after a refresh that failed. Empty means now.
+	pub receipt_refresh_after: Option<Timestamp>,
+	/// Apple refuses to refresh the receipt after this.
 	pub receipt_expires_at: Option<Timestamp>,
+	/// About how many keys this phone attested in 30 days, from a verified
+	/// refreshed receipt.
 	pub risk_metric: Option<i64>,
 	pub revoked_at: Option<Timestamp>,
 	#[db(created_at)]

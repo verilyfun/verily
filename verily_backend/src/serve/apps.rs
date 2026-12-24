@@ -49,7 +49,10 @@ use crate::schema::VerilyAppRedirectUriRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 
-async fn active_owner(connection: &impl Read, owner: Id<AuthAccount>) -> rpc::Result<()> {
+pub(crate) async fn active_owner(
+	connection: &impl Read,
+	owner: Id<AuthAccount>,
+) -> rpc::Result<()> {
 	require_active(connection, owner).await?;
 	check_accounts(connection, owner, owner).await
 }
@@ -1001,6 +1004,8 @@ async fn verification_request_dto(
 				title: step.title,
 				kind,
 				live: kind.needs_live_capture(),
+				// The action's own page shows these.
+				instructions: None,
 			}
 		})
 		.collect();

@@ -17,6 +17,7 @@ use chrono::Utc;
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::ProviderFuture;
 use crate::asn1::DerElement;
 use crate::asn1::DerError;
 use crate::asn1::TagClass;
@@ -413,6 +414,13 @@ pub trait AttestationStatusSource: Send + Sync {
 		&self,
 		now: DateTime<Utc>,
 	) -> Result<AttestationStatusList, AttestationStatusUnavailable>;
+
+	/// Brings the list up to date before [`status_at`](Self::status_at) reads
+	/// it. A source that fetches nothing has nothing to do. A failed fetch is
+	/// not reported here: `status_at` decides whether an older list still counts.
+	fn refresh(&self, _now: DateTime<Utc>) -> ProviderFuture<'_, ()> {
+		Box::pin(async {})
+	}
 }
 
 /// Fixed in-memory status source for tests or offline pinned snapshots.
@@ -574,8 +582,15 @@ impl AttestationStatusSource for GoogleAttestationStatusSource {
 			}
 		}
 		Err(AttestationStatusUnavailable(
-			"Status list cache is empty or expired; call refresh_async first.".to_string(),
+			"Status list cache is empty or expired; call refresh first.".to_string(),
 		))
+	}
+
+	fn refresh(&self, now: DateTime<Utc>) -> ProviderFuture<'_, ()> {
+		Box::pin(async move {
+			// An error leaves the cache as it was, and `status_at` fails closed.
+			let _ = self.refresh_async(now).await;
+		})
 	}
 }
 

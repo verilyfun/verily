@@ -127,7 +127,19 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This usually takes a minute or two. You can leave this page; Verily keeps checking and updates your attempt.`
 	fn action_checking_body(&self) -> &'static str;
-	/// Creator panel: completed status.
+	/// When an action that is over closed. date is actionDateTime.
+	///
+	/// `Closed {date}`
+	fn action_closed_at(&self, date: &str) -> String;
+	/// When an action that can't be started yet will close. date is actionDateTime.
+	///
+	/// `Closes {date}`
+	fn action_closes_at(&self, date: &str) -> String;
+	/// On an action that isn't open, such as a draft, whose closing date is already over. date is actionDateTime.
+	///
+	/// `The closing date has passed: {date}`
+	fn action_closing_date_passed(&self, date: &str) -> String;
+	/// Why nobody can start a finished action, shown to everyone beside Start.
 	///
 	/// `It's finished.`
 	fn action_creator_completed(&self) -> &'static str;
@@ -139,11 +151,15 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Edit`
 	fn action_creator_edit(&self) -> &'static str;
+	/// Tells the creator beside Start that a safety review hides their action. Never says who reported it or why.
+	///
+	/// `We're reviewing this action for safety, so people can't see it right now.`
+	fn action_creator_held(&self) -> &'static str;
 	/// Creator panel: live status.
 	///
 	/// `It's live. This is what people see.`
 	fn action_creator_live(&self) -> &'static str;
-	/// Creator panel: paused status.
+	/// Why nobody can start a paused action, shown to everyone beside Start.
 	///
 	/// `It's paused, so nobody can start it.`
 	fn action_creator_paused(&self) -> &'static str;
@@ -159,6 +175,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This is your action`
 	fn action_creator_title(&self) -> &'static str;
+	/// A date and time in UTC. month is 1 to 12. year is current for a date this year, which is then left out.
+	///
+	/// `{day} {month, select, 1{January} 2{February} 3{March} 4{April} 5{May} 6{June} 7{July} 8{August} 9{September} 10{October} 11{November} other{December}}{year, select, current{} other{ {year}}}, {time} UTC`
+	fn action_date_time(&self, day: &str, month: &str, year: &str, time: &str) -> String;
 	/// Finishes an attempt whose proof is all accepted.
 	///
 	/// `Finish`
@@ -235,6 +255,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This action isn't live`
 	fn action_not_live_title(&self) -> &'static str;
+	/// One person can do this action once every day.
+	///
+	/// `Once a day`
+	fn action_once_a_day(&self) -> &'static str;
+	/// Shown beside Start, and read out, when the action opens while its page is on screen.
+	///
+	/// `It's open now, so you can start.`
+	fn action_open_now(&self) -> &'static str;
+	/// When an action that is open now closes. date is actionDateTime.
+	///
+	/// `Open until {date}`
+	fn action_open_until(&self, date: &str) -> String;
+	/// When an action that isn't open yet opens. date is actionDateTime.
+	///
+	/// `Opens {date}`
+	fn action_opens_at(&self, date: &str) -> String;
 	/// Explains a payout held for review.
 	///
 	/// `Bigger rewards get a quick look from a person before they're sent.`
@@ -411,6 +447,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Start`
 	fn action_start(&self) -> &'static str;
+	/// Tells the creator why Start is off on their own draft.
+	///
+	/// `Publish it first, then you can start it.`
+	fn action_start_draft(&self) -> &'static str;
+	/// Tells the creator why Start is off on their own action when their App confirms the proof.
+	///
+	/// `Your App can't confirm you, so you can't do this one yourself.`
+	fn action_start_own_app(&self) -> &'static str;
+	/// Shown beside Start when the server refused to start the action.
+	///
+	/// `This action can't be started right now.`
+	fn action_start_unavailable(&self) -> &'static str;
+	/// Shown beside Start, and read out, while the server starts the attempt.
+	///
+	/// `Starting…`
+	fn action_starting(&self) -> &'static str;
 	/// Instruction for proof confirmed by another app.
 	///
 	/// `Get confirmation from the app`
@@ -947,10 +999,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{appName} uses this key to confirm actions. Keep it on your server. Never ship it in the app.`
 	fn apps_key_body(&self, app_name: &str) -> String;
-	/// Shown after the new App key was copied.
-	///
-	/// `Copied`
-	fn apps_key_copied(&self) -> &'static str;
 	/// Button that copies the new App key.
 	///
 	/// `Copy key`
@@ -995,6 +1043,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Keys`
 	fn apps_keys_heading(&self) -> &'static str;
+	/// Button that closes a new App's key and signing secret, which are shown once.
+	///
+	/// `I've saved both`
+	fn apps_keys_saved(&self) -> &'static str;
 	/// Heading above the list of Apps.
 	///
 	/// `Registered apps`
@@ -1007,6 +1059,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading your apps…`
 	fn apps_loading(&self) -> &'static str;
+	/// Button on one App's card. Opens that App's settings.
+	///
+	/// `Manage {appName}`
+	fn apps_manage(&self, app_name: &str) -> String;
 	/// Example App name.
 	///
 	/// `e.g. Sunrise Run Club`
@@ -1027,6 +1083,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `New key`
 	fn apps_new_key(&self) -> &'static str;
+	/// Next step for a new App's owner. The proof is the name of the App choice in the action editor.
+	///
+	/// `Now post an action and tick “{proof}” as its proof.`
+	fn apps_next_body(&self, proof: &str) -> String;
+	/// Second step for a new App's owner: account linking sends people back to a registered address.
+	///
+	/// `To take part, people link their account to {appName}. That needs a return address.`
+	fn apps_next_return(&self, app_name: &str) -> String;
+	/// Button that opens the new App's settings, where return addresses are added.
+	///
+	/// `Add a return address`
+	fn apps_next_return_open(&self) -> &'static str;
+	/// Title of the card shown once a new App's key and secret are saved.
+	///
+	/// `{appName} is registered`
+	fn apps_next_title(&self, app_name: &str) -> String;
 	/// The server is rate limiting the caller.
 	///
 	/// `That's a lot of requests in a short time. Wait a little, then try again.`
@@ -1255,10 +1327,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Webhook address`
 	fn apps_webhook_label(&self) -> &'static str;
-	/// Shown while an App lacks a webhook URL or a signing secret.
+	/// Under the webhook address when registering an App.
 	///
-	/// `To receive events, your app needs a webhook address and a signing secret.`
-	fn apps_webhook_not_sending(&self) -> &'static str;
+	/// `Optional. You can add it later.`
+	fn apps_webhook_optional(&self) -> &'static str;
 	/// Clears the webhook URL.
 	///
 	/// `Remove address`
@@ -1723,6 +1795,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Getting ready to capture…`
 	fn capture_window_loading(&self) -> &'static str;
+	/// Shown for a moment beside a copy button once it copied.
+	///
+	/// `Copied`
+	fn copied(&self) -> &'static str;
+	/// Shown beside a copy button when the clipboard refused the text.
+	///
+	/// `That didn't copy. Select the text instead.`
+	fn copy_failed(&self) -> &'static str;
 	/// Closes a debug-only developer surface.
 	///
 	/// `Close`
@@ -2191,9 +2271,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Draft ready. Check every field before you save.`
 	fn editor_draft_ready(&self) -> &'static str;
-	/// Breadcrumb under the edit-action title. Live actions keep their rules for attempts already started.
+	/// Breadcrumb under the edit-action title while the action is still a draft.
 	///
-	/// `Saving a live action starts its next version`
+	/// `Only you can see this until you publish. After that, its details can't change.`
 	fn editor_edit_subtitle(&self) -> &'static str;
 	/// Editor page title when editing an action.
 	///
@@ -2535,6 +2615,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `New action`
 	fn editor_new_title(&self) -> &'static str;
+	/// Shown when pausing or resuming fails because the action is a draft or has finished.
+	///
+	/// `This action isn't live, so there's nothing to pause or restart.`
+	fn editor_not_published(&self) -> &'static str;
 	/// Recurrence: each person does it once.
 	///
 	/// `Once`
@@ -2631,18 +2715,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Publish now`
 	fn editor_publish_confirm(&self) -> &'static str;
-	/// Body of the publish confirmation dialog.
+	/// Body of the publish confirmation. Says nothing about when it opens, because the action can have a later opening date.
 	///
-	/// `It goes live for everyone right away. You can pause it later.`
+	/// `Everyone will be able to see it, and its details can't change after that. You can pause it at any time.`
 	fn editor_publish_confirm_body(&self) -> &'static str;
 	/// Title of the publish confirmation dialog.
 	///
 	/// `Publish “{title}”?`
 	fn editor_publish_confirm_title(&self, title: &str) -> String;
-	/// Shown after publishing.
-	///
-	/// `It's live.`
-	fn editor_published(&self) -> &'static str;
 	/// Button on a photo, video, or audio proof in the action editor.
 	///
 	/// `Add a quick check`
@@ -2767,6 +2847,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Radius around the place`
 	fn editor_radius_semantic(&self) -> &'static str;
+	/// Shown once above a live, paused, or finished action's read-only form, and when the server refuses to save one.
+	///
+	/// `This action has been published, so its details can't change.`
+	fn editor_read_only(&self) -> &'static str;
 	/// Allowed delay before unused funds can be reclaimed.
 	///
 	/// `Allow 3 to 30 days after payouts end for checks and appeals.`
@@ -2875,6 +2959,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Before you publish`
 	fn editor_safety_heading(&self) -> &'static str;
+	/// Shown when publishing or resuming is refused while a person reviews the action.
+	///
+	/// `We're reviewing this action for safety, so it can't go live right now.`
+	fn editor_safety_hold(&self) -> &'static str;
 	/// Button that saves the action as a private draft.
 	///
 	/// `Save draft`
@@ -2883,6 +2971,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Save your changes before funding the reward.`
 	fn editor_save_before_funding(&self) -> &'static str;
+	/// Shown when someone presses Publish with unsaved edits. Only the saved draft can go live.
+	///
+	/// `Save your changes before you publish.`
+	fn editor_save_before_publishing(&self) -> &'static str;
 	/// Shown after saving a draft.
 	///
 	/// `Draft saved.`
@@ -5491,6 +5583,15 @@ impl Messages for En {
 	fn action_checking_body(&self) -> &'static str {
 		"This usually takes a minute or two. You can leave this page; Verily keeps checking and updates your attempt."
 	}
+	fn action_closed_at(&self, date: &str) -> String {
+		format!("Closed {date}")
+	}
+	fn action_closes_at(&self, date: &str) -> String {
+		format!("Closes {date}")
+	}
+	fn action_closing_date_passed(&self, date: &str) -> String {
+		format!("The closing date has passed: {date}")
+	}
 	fn action_creator_completed(&self) -> &'static str {
 		"It's finished."
 	}
@@ -5499,6 +5600,9 @@ impl Messages for En {
 	}
 	fn action_creator_edit(&self) -> &'static str {
 		"Edit"
+	}
+	fn action_creator_held(&self) -> &'static str {
+		"We're reviewing this action for safety, so people can't see it right now."
 	}
 	fn action_creator_live(&self) -> &'static str {
 		"It's live. This is what people see."
@@ -5514,6 +5618,28 @@ impl Messages for En {
 	}
 	fn action_creator_title(&self) -> &'static str {
 		"This is your action"
+	}
+	fn action_date_time(&self, day: &str, month: &str, year: &str, time: &str) -> String {
+		let month_form = match month {
+			"1" => "January".to_owned(),
+			"2" => "February".to_owned(),
+			"3" => "March".to_owned(),
+			"4" => "April".to_owned(),
+			"5" => "May".to_owned(),
+			"6" => "June".to_owned(),
+			"7" => "July".to_owned(),
+			"8" => "August".to_owned(),
+			"9" => "September".to_owned(),
+			"10" => "October".to_owned(),
+			"11" => "November".to_owned(),
+			_ => "December".to_owned(),
+		};
+		let year_form = if year == "current" {
+			::std::string::String::new()
+		} else {
+			format!(" {year}")
+		};
+		format!("{day} {month_form}{year_form}, {time} UTC")
 	}
 	fn action_finish(&self) -> &'static str {
 		"Finish"
@@ -5571,6 +5697,18 @@ impl Messages for En {
 	}
 	fn action_not_live_title(&self) -> &'static str {
 		"This action isn't live"
+	}
+	fn action_once_a_day(&self) -> &'static str {
+		"Once a day"
+	}
+	fn action_open_now(&self) -> &'static str {
+		"It's open now, so you can start."
+	}
+	fn action_open_until(&self, date: &str) -> String {
+		format!("Open until {date}")
+	}
+	fn action_opens_at(&self, date: &str) -> String {
+		format!("Opens {date}")
 	}
 	fn action_payout_held_body(&self) -> &'static str {
 		"Bigger rewards get a quick look from a person before they're sent."
@@ -5715,6 +5853,18 @@ impl Messages for En {
 	}
 	fn action_start(&self) -> &'static str {
 		"Start"
+	}
+	fn action_start_draft(&self) -> &'static str {
+		"Publish it first, then you can start it."
+	}
+	fn action_start_own_app(&self) -> &'static str {
+		"Your App can't confirm you, so you can't do this one yourself."
+	}
+	fn action_start_unavailable(&self) -> &'static str {
+		"This action can't be started right now."
+	}
+	fn action_starting(&self) -> &'static str {
+		"Starting…"
 	}
 	fn action_step_app(&self) -> &'static str {
 		"Get confirmation from the app"
@@ -6134,9 +6284,6 @@ impl Messages for En {
 			"{app_name} uses this key to confirm actions. Keep it on your server. Never ship it in the app."
 		)
 	}
-	fn apps_key_copied(&self) -> &'static str {
-		"Copied"
-	}
 	fn apps_key_copy(&self) -> &'static str {
 		"Copy key"
 	}
@@ -6170,6 +6317,9 @@ impl Messages for En {
 	fn apps_keys_heading(&self) -> &'static str {
 		"Keys"
 	}
+	fn apps_keys_saved(&self) -> &'static str {
+		"I've saved both"
+	}
 	fn apps_list_heading(&self) -> &'static str {
 		"Registered apps"
 	}
@@ -6178,6 +6328,9 @@ impl Messages for En {
 	}
 	fn apps_loading(&self) -> &'static str {
 		"Loading your apps…"
+	}
+	fn apps_manage(&self, app_name: &str) -> String {
+		format!("Manage {app_name}")
 	}
 	fn apps_name_hint(&self) -> &'static str {
 		"e.g. Sunrise Run Club"
@@ -6193,6 +6346,20 @@ impl Messages for En {
 	}
 	fn apps_new_key(&self) -> &'static str {
 		"New key"
+	}
+	fn apps_next_body(&self, proof: &str) -> String {
+		format!("Now post an action and tick “{proof}” as its proof.")
+	}
+	fn apps_next_return(&self, app_name: &str) -> String {
+		format!(
+			"To take part, people link their account to {app_name}. That needs a return address."
+		)
+	}
+	fn apps_next_return_open(&self) -> &'static str {
+		"Add a return address"
+	}
+	fn apps_next_title(&self, app_name: &str) -> String {
+		format!("{app_name} is registered")
 	}
 	fn apps_rate_limited(&self) -> &'static str {
 		"That's a lot of requests in a short time. Wait a little, then try again."
@@ -6369,8 +6536,8 @@ impl Messages for En {
 	fn apps_webhook_label(&self) -> &'static str {
 		"Webhook address"
 	}
-	fn apps_webhook_not_sending(&self) -> &'static str {
-		"To receive events, your app needs a webhook address and a signing secret."
+	fn apps_webhook_optional(&self) -> &'static str {
+		"Optional. You can add it later."
 	}
 	fn apps_webhook_remove(&self) -> &'static str {
 		"Remove address"
@@ -6760,6 +6927,12 @@ impl Messages for En {
 	fn capture_window_loading(&self) -> &'static str {
 		"Getting ready to capture…"
 	}
+	fn copied(&self) -> &'static str {
+		"Copied"
+	}
+	fn copy_failed(&self) -> &'static str {
+		"That didn't copy. Select the text instead."
+	}
 	fn developer_close(&self) -> &'static str {
 		"Close"
 	}
@@ -7126,7 +7299,7 @@ impl Messages for En {
 		"Draft ready. Check every field before you save."
 	}
 	fn editor_edit_subtitle(&self) -> &'static str {
-		"Saving a live action starts its next version"
+		"Only you can see this until you publish. After that, its details can't change."
 	}
 	fn editor_edit_title(&self) -> &'static str {
 		"Edit action"
@@ -7383,6 +7556,9 @@ impl Messages for En {
 	fn editor_new_title(&self) -> &'static str {
 		"New action"
 	}
+	fn editor_not_published(&self) -> &'static str {
+		"This action isn't live, so there's nothing to pause or restart."
+	}
 	fn editor_once(&self) -> &'static str {
 		"Once"
 	}
@@ -7456,13 +7632,10 @@ impl Messages for En {
 		"Publish now"
 	}
 	fn editor_publish_confirm_body(&self) -> &'static str {
-		"It goes live for everyone right away. You can pause it later."
+		"Everyone will be able to see it, and its details can't change after that. You can pause it at any time."
 	}
 	fn editor_publish_confirm_title(&self, title: &str) -> String {
 		format!("Publish “{title}”?")
-	}
-	fn editor_published(&self) -> &'static str {
-		"It's live."
 	}
 	fn editor_quick_check_add(&self) -> &'static str {
 		"Add a quick check"
@@ -7561,6 +7734,9 @@ impl Messages for En {
 	fn editor_radius_semantic(&self) -> &'static str {
 		"Radius around the place"
 	}
+	fn editor_read_only(&self) -> &'static str {
+		"This action has been published, so its details can't change."
+	}
 	fn editor_refund_range(&self) -> &'static str {
 		"Allow 3 to 30 days after payouts end for checks and appeals."
 	}
@@ -7642,11 +7818,17 @@ impl Messages for En {
 	fn editor_safety_heading(&self) -> &'static str {
 		"Before you publish"
 	}
+	fn editor_safety_hold(&self) -> &'static str {
+		"We're reviewing this action for safety, so it can't go live right now."
+	}
 	fn editor_save(&self) -> &'static str {
 		"Save draft"
 	}
 	fn editor_save_before_funding(&self) -> &'static str {
 		"Save your changes before funding the reward."
+	}
+	fn editor_save_before_publishing(&self) -> &'static str {
+		"Save your changes before you publish."
 	}
 	fn editor_saved(&self) -> &'static str {
 		"Draft saved."

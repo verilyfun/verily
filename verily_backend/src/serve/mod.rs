@@ -24,6 +24,7 @@ mod apps;
 mod attempts;
 mod attest;
 pub(crate) mod catalogue;
+mod device_risk;
 pub(crate) mod external;
 pub(crate) mod mcp;
 mod moderation;
@@ -53,7 +54,9 @@ use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_verification::app_attest::AppAttestEnvironment;
 use verily_verification::app_attest::AppAttestPolicy;
+use verily_verification::app_attest::AppAttestReceiptVerifier;
 use verily_verification::app_attest::AppAttestVerifier;
+use verily_verification::app_attest::AppleDeviceService;
 use verily_verification::app_attest::HttpAppleDeviceClient;
 use verily_verification::app_attest::VERILY_IOS_BUNDLE_ID;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
@@ -73,6 +76,7 @@ pub use account::link_payout_wallet;
 pub use account::list_my_payouts;
 pub use account::sign_out;
 pub use account::wallet_status;
+pub(crate) use apps::active_owner;
 pub use apps::add_app_redirect_uri;
 pub use apps::cancel_verification_request;
 pub use apps::create_app;
@@ -105,6 +109,7 @@ pub use attempts::submit_location_proof;
 pub use attempts::submit_media_proof;
 pub use attempts::submit_motion_proof;
 pub use attempts::submit_qr_proof;
+pub(crate) use attest::app_attest_limit_since;
 pub use attest::begin_app_attest_registration;
 pub use attest::create_qr_challenge;
 pub use attest::query_device_check;
@@ -118,6 +123,7 @@ pub use catalogue::list_my_actions;
 pub use catalogue::pause_action;
 pub use catalogue::publish_action;
 pub use catalogue::save_action;
+pub(crate) use device_risk::refresh_due_receipt;
 pub use external::app_proof_status;
 pub use external::request_app_verification;
 pub use moderation::appeal_moderation;
@@ -175,8 +181,11 @@ pub struct Backend {
 	pub local_check_replayer: Arc<MediaPipeLocalCheckReplayer>,
 	/// Apple App Attest verifier (pinned to Apple App Attestation Root CA).
 	pub app_attest: Option<Arc<AppAttestVerifier>>,
-	/// Apple `DeviceCheck` & App Attest receipt refresh HTTP client.
-	pub apple_device_client: Option<Arc<HttpAppleDeviceClient>>,
+	/// Verifies Apple's fraud receipts (pinned to Apple Root CA - G3).
+	pub app_attest_receipts: AppAttestReceiptVerifier,
+	/// Apple `DeviceCheck` & App Attest receipt refresh. `None` holds every
+	/// iPhone's proof for a person.
+	pub apple_device_client: Option<Arc<dyn AppleDeviceService>>,
 	/// Google Play Integrity HTTP verifier.
 	pub play_integrity: Option<Arc<GooglePlayIntegrityVerifier>>,
 	/// Android Hardware Key Attestation verifier (pinned to Google roots).
@@ -281,6 +290,15 @@ impl Backend {
 				};
 				AppAttestPolicy::with_environment(team_id, bundle, env_mode)
 			});
+		if is_production
+			&& app_attest_policy
+				.as_ref()
+				.is_some_and(|p| p.environment == AppAttestEnvironment::Development)
+		{
+			return Err(StorageError::Config(
+				"Apple's App Attest sandbox cannot be used in production",
+			));
+		}
 
 		let app_attest = app_attest_policy
 			.clone()
@@ -295,7 +313,8 @@ impl Backend {
 				.get("VERILY_APPLE_DEVICECHECK_PRIVATE_KEY")
 				.map(|s| s.trim().to_owned())
 				.filter(|s| !s.is_empty());
-			Some(Arc::new(HttpAppleDeviceClient::new(policy, key_id, pem)))
+			let client = HttpAppleDeviceClient::new(policy, key_id, pem);
+			Some(Arc::new(client) as Arc<dyn AppleDeviceService>)
 		});
 
 		let android_policy = KeyAttestationPolicy::from_env(env_map).ok();
@@ -320,6 +339,17 @@ impl Backend {
 					.unwrap_or_default();
 				Arc::new(GooglePlayIntegrityVerifier::new(Some(sa_json), digests))
 			});
+		// Without Play Integrity nothing asks for the strong phone check that a
+		// large reward needs.
+		if is_production
+			&& !rewards.gateway.is_disabled()
+			&& android_attestation.is_some()
+			&& play_integrity.is_none()
+		{
+			return Err(StorageError::Config(
+				"VERILY_GOOGLE_PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON is required when rewards are on and Android captures are accepted",
+			));
+		}
 
 		let openrouter_key = env_map
 			.get("VERILY_OPENROUTER_API_KEY")
@@ -353,6 +383,7 @@ impl Backend {
 			evidence_store,
 			local_check_replayer,
 			app_attest,
+			app_attest_receipts: AppAttestReceiptVerifier::default(),
 			apple_device_client,
 			play_integrity,
 			android_attestation,
@@ -387,6 +418,7 @@ impl Backend {
 			evidence_store,
 			local_check_replayer: Arc::new(MediaPipeLocalCheckReplayer::new(model_dir)),
 			app_attest: None,
+			app_attest_receipts: AppAttestReceiptVerifier::default(),
 			apple_device_client: None,
 			play_integrity: None,
 			android_attestation: None,
