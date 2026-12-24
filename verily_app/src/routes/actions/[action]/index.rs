@@ -37,6 +37,7 @@ use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ActionAvailability;
 use crate::model::ActionDetail;
+use crate::model::ActionUptake;
 use crate::model::AttemptOpened;
 use crate::model::ProofKind;
 use crate::model::ProofNeed;
@@ -76,6 +77,12 @@ fn page(
 	let starting = remember_keyed(&read.action_id, || false);
 	let answered = ask_when_due(read.clone());
 	let detail = use_rpc_query(move || read.clone());
+	// It was withdrawn, or never was here. The query tries again a few times
+	// before it calls that an error, but the first answer is clear enough.
+	let gone = move || {
+		let error = detail.error().or_else(|| detail.failure_reason());
+		error.is_some_and(|error| error.message() == "notFound")
+	};
 	let edit = navigation.clone();
 	let navigation = navigation.clone();
 	let journey = crate::routes::r::request::Journey::current();
@@ -96,9 +103,9 @@ fn page(
 			.with_on_error(move |args| {
 				if matches!(
 					args.error.message(),
-					"actionUnavailable" | "appProofUnavailable"
+					"actionUnavailable" | "appProofUnavailable" | "notFound"
 				) {
-					// It changed since this page loaded. Ask again for the reason.
+					// It changed since this page loaded. Ask what is true now.
 					let read = GetAction {
 						action_id: args.variables.action_id,
 					};
@@ -119,12 +126,12 @@ fn page(
 			View()
 				.class(theme::COLUMN)
 				.child(Show(
-					move || detail.is_loading(),
+					move || detail.is_pending() && !gone(),
 					move || chrome::Loading(l10n.action_loading()).class("pt-6"),
 				))
 				.child(Show(
 					// A page that has loaded stays as it is when asking again fails.
-					move || detail.is_loading_error(),
+					move || detail.is_loading_error() && !gone(),
 					move || {
 						chrome::Failed(
 							l10n.action_load_failed_title(),
@@ -135,14 +142,18 @@ fn page(
 						)
 					},
 				))
-				.child(Show(
-					move || detail.data().is_none() && !detail.is_loading() && !detail.is_error(),
-					move || chrome::Heading(l10n.action_not_found_title(), None).class("pt-6"),
-				)),
+				.child(Show(gone, move || {
+					chrome::Heading(l10n.action_not_found_title(), None)
+						.class("pt-6")
+						.role(AriaRole::Alert)
+				})),
 		)
 		.child(
 			For(
-				move || detail.data().into_iter().collect::<Vec<_>>(),
+				move || {
+					let shown = detail.data().filter(|_| !gone());
+					shown.into_iter().collect::<Vec<_>>()
+				},
 				|item: &ActionDetail| item.id.clone(),
 				move |item| {
 					answered();
@@ -244,6 +255,7 @@ fn details(item: ActionDetail, now: Timestamp, navigation: &Navigation, start: E
 		CreatorPanel(
 			item.id.clone(),
 			availability::state(&item),
+			item.uptake,
 			navigation.clone(),
 			seed + 19,
 		)
@@ -355,11 +367,13 @@ fn Start(status: Option<String>, button: Element) -> Element {
 		.child(button)
 }
 
-/// Tells the creator what they are looking at, with the way to change it.
+/// Tells the creator what they are looking at and how it's going, with the way
+/// to change it.
 #[component]
 fn CreatorPanel(
 	id: String,
 	state: ActionAvailability,
+	uptake: Option<ActionUptake>,
 	navigation: Navigation,
 	seed: i64,
 ) -> Element {
@@ -372,25 +386,74 @@ fn CreatorPanel(
 	};
 	chrome::Card(
 		seed,
-		Fragment::new().with(
-			View()
-				.class("flex-row flex-wrap items-center gap-2 sm:gap-3")
-				.child(
-					View()
-						.class("grow shrink basis-48 min-w-0 gap-1")
-						.child(chrome::Title(l10n.action_creator_title()))
-						.children(status.map(chrome::Muted)),
-				)
-				.child(
-					chrome::Quiet::builder()
-						.label(l10n.action_creator_edit())
-						.on_press(move || navigation.navigate(EditAction { action: id.clone() }))
-						.seed(seed + 1)
-						.build(),
-				),
-		),
+		Fragment::new()
+			.with(
+				View()
+					.class("flex-row flex-wrap items-center gap-2 sm:gap-3")
+					.child(
+						View()
+							.class("grow shrink basis-48 min-w-0 gap-1")
+							.child(chrome::Title(l10n.action_creator_title()))
+							.children(status.map(chrome::Muted)),
+					)
+					.child(
+						chrome::Quiet::builder()
+							.label(l10n.action_creator_edit())
+							.on_press(move || {
+								navigation.navigate(EditAction { action: id.clone() })
+							})
+							.seed(seed + 1)
+							.build(),
+					),
+			)
+			.with(uptake.map(|uptake| Uptake(uptake, state))),
 	)
 	.class("max-sm:p-3")
+}
+
+/// Whether people take the action up: a line for each thing that has happened,
+/// so a new action doesn't open on a row of zeroes. Counts, never who.
+#[component]
+fn Uptake(uptake: ActionUptake, state: ActionAvailability) -> Element {
+	let l10n = use_l10n();
+	let mut lines = Vec::new();
+	if uptake.people_started > 0 {
+		lines.push(l10n.action_uptake_started(uptake.people_started));
+		if uptake.being_checked > 0 {
+			lines.push(l10n.action_uptake_checking(uptake.being_checked));
+		}
+		lines.push(l10n.hub_verified_count(uptake.verified));
+		if uptake.not_accepted > 0 {
+			lines.push(l10n.action_uptake_not_accepted(uptake.not_accepted));
+		}
+	} else {
+		let ended = matches!(
+			state,
+			ActionAvailability::Closed | ActionAvailability::Full | ActionAvailability::Completed
+		);
+		let nobody = if ended {
+			l10n.hub_uptake_nobody()
+		} else {
+			l10n.action_uptake_nobody()
+		};
+		lines.push(nobody.to_owned());
+	}
+	// The creator can win one of their own rewards.
+	if let Some(payouts) = uptake.payouts
+		&& (uptake.people_started > 0 || payouts.taken > 0)
+	{
+		lines.push(l10n.action_uptake_rewards(payouts.total, payouts.taken));
+	}
+	View()
+		.test_id("action-uptake")
+		.role(AriaRole::List)
+		.class("gap-1 sm:flex-row sm:flex-wrap sm:gap-x-4")
+		.children(lines.into_iter().map(|line| {
+			View()
+				.test_id("action-uptake-line")
+				.role(AriaRole::ListItem)
+				.child(chrome::Label(line))
+		}))
 }
 
 /// The place: a sketched map with the pin and the hatched radius, its name,
@@ -552,6 +615,7 @@ mod tests {
 	use std::time::Duration;
 
 	use crate::model::DraftRecurrence;
+	use crate::model::PayoutsTaken;
 
 	fn action() -> ActionDetail {
 		ActionDetail {
@@ -588,6 +652,7 @@ mod tests {
 			opens_at: None,
 			closes_at: None,
 			recurrence: Some(DraftRecurrence::Once),
+			uptake: None,
 		}
 	}
 
@@ -940,6 +1005,16 @@ mod tests {
 			proof.instructions = Some(long.clone());
 		}
 		item.viewer_is_creator = true;
+		item.uptake = Some(ActionUptake {
+			people_started: 5,
+			being_checked: 2,
+			verified: 12,
+			not_accepted: 3,
+			payouts: Some(PayoutsTaken {
+				taken: 4,
+				total: 10,
+			}),
+		});
 		item.closes_at = Some("2999-01-03T18:30:00+00:00".into());
 		item.recurrence = Some(DraftRecurrence::Daily);
 		for availability in [
@@ -1117,6 +1192,164 @@ mod tests {
 		);
 	}
 
+	const NOBODY: &str = "Nobody else has started this yet. When someone does, you'll see it here.";
+
+	/// The creator's page, saying `uptake` about an action in `state`.
+	fn creators(state: ActionAvailability, uptake: Option<ActionUptake>) -> ActionDetail {
+		ActionDetail {
+			viewer_is_creator: true,
+			availability: Some(state),
+			uptake,
+			..action()
+		}
+	}
+
+	#[test]
+	fn a_creator_reads_how_people_take_it_up_one_line_at_a_time() {
+		let taken = |taken, total| Some(PayoutsTaken { taken, total });
+		for (uptake, lines) in [
+			(ActionUptake::default(), &[NOBODY][..]),
+			(
+				ActionUptake {
+					people_started: 1,
+					payouts: taken(0, 1),
+					..ActionUptake::default()
+				},
+				&[
+					"1 person started",
+					"No verified completions yet",
+					"0 of 1 reward taken",
+				],
+			),
+			(
+				ActionUptake {
+					people_started: 5,
+					being_checked: 1,
+					verified: 1,
+					not_accepted: 1,
+					payouts: None,
+				},
+				&[
+					"5 people started",
+					"1 attempt being checked",
+					"1 verified completion",
+					"1 attempt not accepted",
+				],
+			),
+			(
+				ActionUptake {
+					people_started: 5,
+					being_checked: 2,
+					verified: 12,
+					not_accepted: 3,
+					payouts: taken(4, 10),
+				},
+				&[
+					"5 people started",
+					"2 attempts being checked",
+					"12 verified completions",
+					"3 attempts not accepted",
+					"4 of 10 rewards taken",
+				],
+			),
+			// The creator can win one of their own rewards.
+			(
+				ActionUptake {
+					payouts: taken(1, 10),
+					..ActionUptake::default()
+				},
+				&[NOBODY, "1 of 10 rewards taken"],
+			),
+		] {
+			let (mut ui, _) = screen(creators(ActionAvailability::Open, Some(uptake)));
+			for width in [320.0, 390.0, 1200.0] {
+				ui.resize(width, 1400.0).unwrap();
+				ui.pump();
+				let list = ui.find(&Finder::test_id("action-uptake")).unwrap().frame;
+				let places: Vec<_> = lines
+					.iter()
+					.map(|line| ui.find(&Finder::text(*line)).unwrap().frame)
+					.collect();
+				assert!(
+					places.is_sorted_by(|a, b| (a.y, a.x) < (b.y, b.x)),
+					"{places:?}"
+				);
+				for place in places {
+					assert!(place.x >= list.x && place.x + place.width <= width - 16.0);
+					assert!(place.y >= list.y && place.y + place.height <= list.y + list.height);
+				}
+			}
+			assert_eq!(
+				ui.find_all(&Finder::test_id("action-uptake-line")).len(),
+				lines.len(),
+				"nothing else is said: {}",
+				ui.tree()
+			);
+		}
+	}
+
+	#[test]
+	fn an_action_nobody_can_start_any_more_promises_no_news() {
+		for (state, words) in [
+			(ActionAvailability::NotYetOpen, NOBODY),
+			(ActionAvailability::Paused, NOBODY),
+			(ActionAvailability::Closed, "Nobody else has started this."),
+			(ActionAvailability::Full, "Nobody else has started this."),
+			(
+				ActionAvailability::Completed,
+				"Nobody else has started this.",
+			),
+		] {
+			let (ui, _) = screen(creators(state, Some(ActionUptake::default())));
+			ui.find(&Finder::text(words)).unwrap();
+		}
+	}
+
+	#[test]
+	fn rewards_taken_stay_on_the_page_after_the_reward_ends() {
+		let (ui, _) = screen(ActionDetail {
+			rewarded: false,
+			funded: false,
+			reward_label: String::new(),
+			payouts_remaining: None,
+			..creators(
+				ActionAvailability::Open,
+				Some(ActionUptake {
+					people_started: 4,
+					verified: 4,
+					payouts: Some(PayoutsTaken {
+						taken: 3,
+						total: 10,
+					}),
+					..ActionUptake::default()
+				}),
+			)
+		});
+		ui.find(&Finder::text("3 of 10 rewards taken")).unwrap();
+		assert!(!ui.tree().contains("in escrow"));
+	}
+
+	#[test]
+	fn only_the_creator_of_a_published_action_sees_uptake() {
+		let counts = Some(ActionUptake {
+			people_started: 5,
+			..ActionUptake::default()
+		});
+		let mut leaked = creators(ActionAvailability::Open, counts);
+		leaked.viewer_is_creator = false;
+		for item in [
+			action(),
+			leaked,
+			creators(ActionAvailability::Draft, None),
+			// An older server doesn't say.
+			creators(ActionAvailability::Open, None),
+		] {
+			let (ui, _) = screen(item);
+			assert!(ui.find_all(&Finder::test_id("action-uptake")).is_empty());
+			assert!(!ui.tree().contains("people started"));
+		}
+	}
+
 	#[test]
 	fn a_refused_start_is_explained_and_can_be_tried_again() {
 		for (code, words) in [
@@ -1156,8 +1389,8 @@ mod tests {
 				assert!(!ui.tree().contains(code));
 				assert!(enabled(&ui), "{code}");
 			}
-			// Only an action that can't be started has a new reason to load.
-			let changed = matches!(code, "actionUnavailable" | "appProofUnavailable");
+			// Only a refusal about the action itself has something new to load.
+			let changed = code != "somethingNew";
 			let read = GetAction {
 				action_id: "river".into(),
 			};
@@ -1165,6 +1398,131 @@ mod tests {
 				.get_query_state(&query_scope::<GetAction>(), &read.into())
 				.unwrap();
 			assert_eq!(page.meta.is_invalidated, changed, "{code}");
+		}
+	}
+
+	type Answer = Result<ActionDetail, FnError>;
+
+	/// A server that gives this answer to everyone who asks for the action.
+	fn server(answer: Answer) -> QueryScope<Args<GetAction>, ActionDetail, FnError> {
+		QueryScope::new(move |_: Args<GetAction>| std::future::ready(answer.clone()))
+			.with_name(query_scope::<GetAction>().name())
+	}
+
+	fn gone() -> FnError {
+		FnError::Server("notFound".into())
+	}
+
+	/// The page after a press of Start that is refused. It shows the action as
+	/// it was, and the server gives `now` to whoever asks again.
+	fn refused(refusal: FnError, now: Answer) -> WidgetTester {
+		crate::test_runtime::set_clock(time(OPENS).timestamp_millis());
+		let begin = MutationScope::new(move |_: BeginAttempt| {
+			std::future::ready(Err::<AttemptOpened, _>(refusal.clone()))
+		});
+		let navigation = Navigation::new(Action {
+			action: "river".into(),
+		});
+		let (mut ui, _) = visit(&navigation, begin, || answer_from(&server(now), action()));
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+			.unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		ui
+	}
+
+	/// The page of someone who comes to an action that isn't there.
+	fn fresh_visit_to_nothing() -> WidgetTester {
+		let navigation = Navigation::new(Action {
+			action: "river".into(),
+		});
+		let (mut ui, _) = visit(&navigation, mutation_scope::<BeginAttempt>(), || {
+			let client = use_query_client();
+			Executor::spawn_local(async move {
+				let read = GetAction {
+					action_id: "river".into(),
+				};
+				client
+					.prefetch_query(&server(Err(gone())), read.into())
+					.await;
+			});
+			// So that the page finds this server, not the real one.
+			crate::test_runtime::settle();
+		});
+		crate::test_runtime::settle();
+		ui.pump();
+		ui
+	}
+
+	const OUT_OF_DATE: [&str; 3] = ["actionUnavailable", "appProofUnavailable", "notFound"];
+
+	#[test]
+	fn a_refused_start_shows_what_became_of_the_action() {
+		for code in OUT_OF_DATE {
+			for (availability, words) in [
+				(
+					ActionAvailability::Paused,
+					"It's paused, so nobody can start it.",
+				),
+				(
+					ActionAvailability::AppUnavailable,
+					"This action can't be started right now.",
+				),
+			] {
+				let now = ActionDetail {
+					availability: Some(availability),
+					..action()
+				};
+				let ui = refused(FnError::Server(code.into()), Ok(now));
+				assert!(!enabled(&ui), "{code}");
+				assert!(status(&ui).contains(words), "{}", status(&ui));
+			}
+		}
+	}
+
+	#[test]
+	fn a_refused_start_on_a_withdrawn_action_leaves_nothing_of_it() {
+		let fresh = fresh_visit_to_nothing();
+		fresh.find(&Finder::text("This action isn't here")).unwrap();
+		for words in ["Opening", "We couldn't open this action", "Start"] {
+			assert!(!fresh.tree().contains(words), "{}", fresh.tree());
+		}
+		for code in OUT_OF_DATE {
+			let ui = refused(FnError::Server(code.into()), Err(gone()));
+			assert_eq!(ui.tree(), fresh.tree(), "{code}");
+		}
+	}
+
+	#[test]
+	fn a_withdrawn_action_stays_away_while_the_page_asks_again() {
+		let mut ui = refused(gone(), Err(gone()));
+		for _ in 0..20 {
+			crate::test_runtime::advance(Duration::from_secs(1));
+			ui.pump();
+			ui.find(&Finder::text("This action isn't here")).unwrap();
+			assert!(!ui.tree().contains(&action().title));
+		}
+	}
+
+	#[test]
+	fn a_start_that_fails_for_another_reason_keeps_the_page() {
+		let offline = || FnError::Network("offline".into());
+		for (refusal, now) in [
+			// It says nothing about the action, so nobody asks again.
+			(offline(), Err(gone())),
+			(FnError::Server("accountClosed".into()), Err(gone())),
+			(FnError::Server("something went wrong".into()), Err(gone())),
+			// Asking again fails.
+			(FnError::Server("actionUnavailable".into()), Err(offline())),
+			(gone(), Err(FnError::Server("something went wrong".into()))),
+		] {
+			let mut ui = refused(refusal.clone(), now);
+			for _ in 0..20 {
+				ui.find(&Finder::text(action().title)).unwrap();
+				assert!(enabled(&ui), "{refusal:?}");
+				crate::test_runtime::advance(Duration::from_secs(1));
+				ui.pump();
+			}
 		}
 	}
 

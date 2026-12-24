@@ -27,12 +27,14 @@ use uuid::Uuid;
 use verily_api::ActionCard;
 use verily_api::ActionDetail;
 use verily_api::ActionFilter;
+use verily_api::ActionUptake;
 use verily_api::AttemptStatus;
 use verily_api::DraftFunding;
 use verily_api::DraftInput;
 use verily_api::DraftRecurrence;
 use verily_api::DraftSchedule;
 use verily_api::DraftStatus;
+use verily_api::PayoutsTaken;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
 use verily_app::ops::BeginAttempt;
@@ -1345,6 +1347,77 @@ async fn an_ended_reward_keeps_its_limits_and_the_indexes_it_gave_out() {
 	decide(&attempts[2]).await;
 	assert_outcome(&world, &attempts[2], "pool_empty").await;
 	assert_eq!(pool_row(&world, &action).await.payouts_reserved, 2);
+}
+
+#[tokio::test]
+async fn a_creator_sees_how_many_rewards_were_taken_even_after_the_reward_ends() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let cal = world.person("cal@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let action = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+	let total = pool_row(&world, &action).await.max_payouts;
+	let uptake = async || {
+		let page = detail(&world, &ada, &action).await.uptake;
+		let rows = world.call(&ada.identity, ListMyActions {}).await.unwrap();
+		assert_eq!(rows[0].uptake, page, "the list and the page agree");
+		page.unwrap()
+	};
+	let expected = |started, checked, verified, refused, taken| ActionUptake {
+		people_started: started,
+		being_checked: checked,
+		verified,
+		not_accepted: refused,
+		payouts: Some(PayoutsTaken { taken, total }),
+	};
+	assert_eq!(uptake().await, expected(0, 0, 0, 0, 0));
+
+	let (accepted, proofs) = start(&world, &bea, &action).await;
+	assert_eq!(uptake().await, expected(1, 0, 0, 0, 0));
+	send(&world, &bea, &accepted, &proofs[0]).await;
+	complete(&world, &bea, &accepted).await;
+	assert_eq!(uptake().await, expected(1, 1, 0, 0, 0));
+	decide_all(&world, &rex, true).await;
+	assert_eq!(uptake().await, expected(1, 0, 1, 0, 1));
+
+	let (refused, _) = start(&world, &cal, &action).await;
+	send(&world, &cal, &refused, &proofs[0]).await;
+	complete(&world, &cal, &refused).await;
+	decide_all(&world, &rex, false).await;
+	assert_eq!(uptake().await, expected(2, 0, 1, 1, 1));
+
+	end_reward(&world, &ada, &action).await;
+	assert_eq!(uptake().await, expected(2, 0, 1, 1, 1));
+
+	// An appeal changes the count once it is answered, not when it is asked.
+	let appeal = world
+		.call(
+			&cal.identity,
+			SubmitAppeal {
+				attempt_id: refused.clone(),
+				reason: "The oak is on the left.".to_owned(),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(uptake().await, expected(2, 0, 1, 1, 1));
+	world
+		.call(
+			&ada.identity,
+			ResolveAppeal {
+				appeal_id: appeal.id,
+				overturn: true,
+				note: "It is there after all.".to_owned(),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(uptake().await, expected(2, 0, 2, 0, 2));
+
+	// The people who took them are told nothing about the others.
+	assert_eq!(detail(&world, &bea, &action).await.uptake, None);
 }
 
 #[tokio::test]

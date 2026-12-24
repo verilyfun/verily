@@ -898,10 +898,16 @@ async fn a_large_reward_needs_an_android_phone_with_strong_integrity() {
 		);
 		if strong {
 			assert_eq!(capture.provenance(&world).await, "play_integrity_verified");
-			assert_eq!(capture.complete(&world).await, AttemptStatus::Verified);
 			// Strong integrity does not stand in for the person a large payout needs.
-			let payout = RewardPayoutRow::query().one(&system(&world)).await.unwrap();
-			assert_eq!(payout.status, "heldForReview");
+			assert_eq!(capture.complete(&world).await, AttemptStatus::PendingReview);
+			capture
+				.assert_decided(
+					&world,
+					"manual_review",
+					"payout-value-review",
+					"high_value_payout_review",
+				)
+				.await;
 		} else {
 			capture
 				.assert_decided(
@@ -913,12 +919,12 @@ async fn a_large_reward_needs_an_android_phone_with_strong_integrity() {
 				.await;
 			assert_eq!(capture.provenance(&world).await, "hardware_attested");
 			assert_eq!(capture.complete(&world).await, AttemptStatus::Rejected);
-			let payouts = RewardPayoutRow::query()
-				.count(&system(&world))
-				.await
-				.unwrap();
-			assert_eq!(payouts, 0);
 		}
+		let payouts = RewardPayoutRow::query()
+			.count(&system(&world))
+			.await
+			.unwrap();
+		assert_eq!(payouts, 0);
 	}
 }
 
@@ -973,7 +979,7 @@ async fn an_android_phone_play_flags_waits_for_a_person() {
 #[tokio::test]
 async fn an_app_play_does_not_recognise_is_refused() {
 	let (world, google) = android_world(PAYOUT).await;
-	google.set(|state| state.app_recognised = false);
+	google.set(|state| state.app = "UNRECOGNIZED_VERSION");
 	let capture = android_capture(&world, REWARDED).await;
 	let token = capture.request_hash();
 	assert!(
@@ -1004,7 +1010,15 @@ async fn without_a_verdict_from_google_nothing_is_recorded_and_the_proof_can_be_
 			.assert_phone_check_unavailable(&world, Some(token.clone()))
 			.await;
 	}
-	google.set(|state| state.outage = None);
+	// Google answers, but could not evaluate the app.
+	google.set(|state| {
+		state.outage = None;
+		state.app = "UNEVALUATED";
+	});
+	capture
+		.assert_phone_check_unavailable(&world, Some(token.clone()))
+		.await;
+	google.set(|state| state.app = "PLAY_RECOGNIZED");
 	for bad in [None, Some("a token for other evidence".to_owned())] {
 		assert!(!capture.send(&world, capture.android_submission(bad)).await);
 	}

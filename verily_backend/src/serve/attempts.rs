@@ -357,6 +357,7 @@ async fn stored_window(
 				& row.sha256_digest.eq(Some(digest_hex.clone()))
 		})
 		.order_by(|row| row.opened_at.desc())
+		.order_by(|row| row.id.desc())
 		.first(connection)
 		.await
 		.map_err(db)?;
@@ -427,6 +428,8 @@ async fn open_window(
 				& row.expires_at.gt(now)
 		})
 		.order_by(|row| row.opened_at.desc())
+		// As in `decision_history`: two windows can open in one millisecond.
+		.order_by(|row| row.id.desc())
 		.first(connection)
 		.await
 		.map_err(db)?
@@ -1427,7 +1430,7 @@ impl VerifiedCapture {
 
 /// Brings Google's revocation list up to date, because verifying a chain reads
 /// it from memory only.
-async fn refresh_revoked_keys(
+pub(super) async fn refresh_revoked_keys(
 	verifier: &AndroidKeyAttestationVerifier,
 	now: DateTime<Utc>,
 ) -> rpc::Result<()> {
@@ -1767,6 +1770,8 @@ async fn settle_in_transaction(
 		.is_some_and(|limit| action.verified_completions >= limit)
 	{
 		AttemptStatus::CapacityReached
+	} else if super::review::hold_for_payout(connection, backend, attempt, &latest).await? {
+		AttemptStatus::PendingReview
 	} else {
 		if appeal.is_none() {
 			super::moderation::check_safety(connection, attempt).await?;
@@ -1903,7 +1908,7 @@ pub(crate) async fn notify_attempt_outcome(
 /// the server had what the decision rests on. `captured_at` can come from the
 /// phone, and the attempt's own `submitted_at` is when it was first settled.
 /// Read by id: a creator answering an appeal has no general access to proof.
-async fn proof_received_at(
+pub(super) async fn proof_received_at(
 	connection: &impl Read,
 	proofs: &[Id<Evidence>],
 ) -> rpc::Result<Option<DateTime<Utc>>> {
