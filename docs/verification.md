@@ -600,13 +600,15 @@ builds of the runtime.
 
 ## Reading a position
 
-`verily_app::location` reads every position the app uses, and never from a
-cache where the exact place matters:
+`verily_app::location` reads every position the app uses:
 
 - A place check and a creator's pin listen for up to 30 seconds. A position
   within 10 m ends the wait at once. One within 65 m starts an 8 second
   settling time, after which the most accurate position heard is used. The
   server still applies the action's own accuracy limit.
+- A place check never uses a position from before it asked. A creator's pin
+  accepts one up to 10 seconds old, because a computer that isn't moving often
+  has no newer one to give.
 - Nearby takes the first position within 300 m, up to a minute old.
 - iPhones, Macs and browsers answer through LeptosKit's location plugin.
   Android place checks use `verily-capture`, which asks every location source
