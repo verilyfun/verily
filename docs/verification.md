@@ -44,7 +44,7 @@ stored as JSON in `actions.requirements_json`:
 | ------------------------------ | ------------------------------------------------------------------- |
 | `video`, `photo`, `audio`      | Upload pipeline, then a media verifier or a person                  |
 | `location`                     | Radius, accuracy, freshness, and travel plausibility                |
-| `qrCode`                       | Server-issued, single-use, short-lived codes (`verily:v1:` prefix)  |
+| `qrCode`                       | Server-issued, single-use, short-lived codes (`vqr_` prefix)        |
 | `motion`                       | The phone's sensor trace, recomputed on the server                  |
 | `externalApp`                  | The creator's Verily App: it pushes a confirmation, or Verily pulls |
 
