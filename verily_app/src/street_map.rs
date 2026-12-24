@@ -23,7 +23,9 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::query::QueryScope;
+use leptoskit::query::try_sleep;
 use leptoskit::query::use_queries;
+use leptoskit::reactive::Executor;
 use leptoskit_skribble::maps::Basemap;
 use leptoskit_skribble::maps::Camera;
 use leptoskit_skribble::maps::MapStyle;
@@ -48,35 +50,84 @@ pub(crate) const CONTROLS: f32 = 56.0;
 /// Width and height, in points.
 pub(crate) type Size = (f32, f32);
 
+/// How often a frame is moved until it hears its size, and how long it waits
+/// each time.
+const NUDGES: u32 = 20;
+const NUDGE_EVERY: Duration = Duration::from_millis(100);
+
 /// The room a map has on its screen, known once it is laid out.
+///
+/// LeptosKit 0.5.1's phone apps lose the first layout of a screen that
+/// someone opened with a button that is gone from the new screen. Its host
+/// lays the screen out a second time to let go of the button, and forgets
+/// what changed the first time. Only a frame that changes again is reported,
+/// so a frame nobody measured moves by a point until its size arrives.
 #[derive(Clone, Copy)]
-pub(crate) struct Room(RwSignal<Option<Size>>);
+pub(crate) struct Room {
+	size: RwSignal<Option<Size>>,
+	nudged: RwSignal<bool>,
+	nudging: RwSignal<bool>,
+}
 
 impl Room {
 	pub(crate) fn new(key: &str) -> Self {
-		Self(remember(&format!("{key}.room"), || None))
+		Self {
+			size: remember(&format!("{key}.room"), || None),
+			nudged: remember(&format!("{key}.nudged"), || false),
+			nudging: remember(&format!("{key}.nudging"), || false),
+		}
 	}
 
 	pub(crate) fn size(self) -> Option<Size> {
-		self.0.get()
+		self.size.get()
 	}
 
 	/// `frame`, which tells this room its size.
 	pub(crate) fn measure(self, frame: Element) -> Element {
-		frame.on_layout(move |rect| {
+		let frame = frame.on_layout(move |rect| {
 			if rect.width > 0.0 && rect.height > 0.0 {
 				self.set((rect.width, rect.height));
 			}
-		})
+		});
+		if !cfg!(all(target_arch = "wasm32", feature = "native")) || self.size.get().is_some() {
+			return frame;
+		}
+		if !self.nudging.get_untracked() {
+			self.nudging.set(true);
+			Executor::spawn_local(self.nudge(|| try_sleep(NUDGE_EVERY)));
+		}
+		if self.nudged.get() {
+			frame.class("mt-px")
+		} else {
+			frame
+		}
+	}
+
+	/// Moves the frame there and back until its size is known, or until it
+	/// clearly isn't on the screen.
+	async fn nudge<F: Future>(self, wait: impl Fn() -> F) {
+		for _ in 0..NUDGES {
+			wait().await;
+			if self.size.try_get_untracked() != Some(None) {
+				break;
+			}
+			let Some(nudged) = self.nudged.try_get_untracked() else {
+				break;
+			};
+			self.nudged.set(!nudged);
+		}
+		if self.nudging.try_get_untracked().is_some() {
+			self.nudging.set(false);
+		}
 	}
 
 	pub(crate) fn set(self, size: Size) {
 		if self
-			.0
+			.size
 			.try_get_untracked()
 			.is_some_and(|known| known != Some(size))
 		{
-			self.0.set(Some(size));
+			self.size.set(Some(size));
 		}
 	}
 }
@@ -352,6 +403,12 @@ pub(crate) fn moves(camera: Camera, on_camera: OnCamera) -> Element {
 
 #[cfg(test)]
 mod tests {
+	use std::cell::Cell;
+	use std::future::ready;
+	use std::pin::pin;
+	use std::task::Context;
+	use std::task::Waker;
+
 	use leptoskit::query::use_query_client;
 	use leptoskit::reactive::Owner;
 	use leptoskit_skribble::maps::LatLng;
@@ -372,6 +429,39 @@ mod tests {
 		let ours = include_str!("../../assets/app.css");
 		let rule = format!("[data-testid=\"{STREET_MAP}\"] {{\n\ttouch-action: none;\n}}");
 		assert!(ours.contains(&rule), "{rule}");
+	}
+
+	#[test]
+	fn a_frame_moves_until_its_size_arrives() {
+		let owner = Owner::new();
+		owner.set();
+		let room = Room::new("test.map");
+		let waits = Cell::new(0);
+		let run = |answer_after: Option<u32>| {
+			waits.set(0);
+			let nudge = room.nudge(|| {
+				waits.set(waits.get() + 1);
+				if Some(waits.get()) == answer_after {
+					room.set(PHONE);
+				}
+				ready(())
+			});
+			assert!(
+				pin!(nudge)
+					.poll(&mut Context::from_waker(Waker::noop()))
+					.is_ready()
+			);
+		};
+
+		// A map that isn't on the screen gives up, and may start again later.
+		run(None);
+		assert_eq!((waits.get(), room.size()), (NUDGES, None));
+		assert!(!room.nudging.get_untracked());
+
+		run(Some(3));
+		assert_eq!((waits.get(), room.size()), (3, Some(PHONE)));
+		assert!(!room.nudged.get_untracked() && !room.nudging.get_untracked());
+		drop(owner);
 	}
 
 	#[test]
