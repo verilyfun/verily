@@ -3,8 +3,10 @@
 Use this checklist to accept the App Attest fraud-risk receipt and DeviceCheck
 implementation from [the iOS device-risk PR](https://github.com/verilyfun/verily/pull/9).
 Read [Apple App Attest](verification.md#apple-app-attest) for the verification
-contract and [`verily_backend::serve::attest`](../verily_backend/src/serve/attest.rs)
-for operator RPC permissions.
+contract [`verily_backend::serve::attest`](../verily_backend/src/serve/attest.rs) for
+registration and operator RPC permissions, and
+[`verily_backend::serve::device_risk`](../verily_backend/src/serve/device_risk.rs)
+for what each finding does to the proof.
 
 **Status: not run.** No physical iPhone or live Apple risk API was used to prepare
 this checklist. Automated tests and a simulator build do not satisfy these cases.
@@ -76,8 +78,8 @@ and entitlements being tested; record that build separately.
       Store the downloaded PKCS#8 `.p8` through Monosecret's approved provider. Keep
       the original in approved private storage, outside the repository. Do not put
       its contents in a command argument, issue, PR, or mobile build.
-- [ ] **CRED-3.** Provision `VERILY_DEVICE_CHECK_PRIVATE_KEY` and
-      `VERILY_DEVICE_CHECK_KEY_ID` together through Monosecret. For development,
+- [ ] **CRED-3.** Provision `VERILY_APPLE_DEVICECHECK_PRIVATE_KEY` and
+      `VERILY_APPLE_DEVICECHECK_KEY_ID` together through Monosecret. For development,
       their configured routes are `dotenv` then `injected`, with no 1Password
       fallback. The local dotenv store is the ignored root `.env`, mode `0600`.
       The resolved value must contain PKCS#8 PEM, with real line breaks rather than
@@ -88,15 +90,14 @@ and entitlements being tested; record that build separately.
       nonsecret fields to `.env` exports them; supply them in the server's launch
       environment.
 
-| Setting                              | Acceptance value                                                                                                      |
-| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
-| `VERILY_APPLE_TEAM_ID`               | The app's ten-character Apple Team ID                                                                                 |
-| `VERILY_IOS_BUNDLE_ID`               | The signed app's bundle ID, normally `fun.verily.app`                                                                 |
-| `VERILY_APP_ATTEST_ENVIRONMENT`      | `development` for sandbox, `production` for TestFlight                                                                |
-| `VERILY_CAPTURE_SIGNATURE_MODE`      | `required`                                                                                                            |
-| `VERILY_ANDROID_SIGNING_CERT_SHA256` | The project's valid Android signing digest allowlist; current startup validation requires it even for this iPhone run |
-| `VERILY_DEVICE_CHECK_KEY_ID`         | Identifier of the DeviceCheck-enabled signing key, resolved through Monosecret                                        |
-| `VERILY_DEVICE_CHECK_PRIVATE_KEY`    | The matching backend-only PEM value, resolved through Monosecret                                                      |
+| Setting                                | Acceptance value                                                               |
+| -------------------------------------- | ------------------------------------------------------------------------------ |
+| `VERILY_APPLE_TEAM_ID`                 | The app's ten-character Apple Team ID                                          |
+| `VERILY_IOS_BUNDLE_ID`                 | The signed app's bundle ID, normally `fun.verily.app`                          |
+| `VERILY_APPLE_APP_ATTEST_ENV`          | `development` for sandbox, `production` for TestFlight                         |
+| `VERILY_CAPTURE_SIGNATURE_MODE`        | `required`                                                                     |
+| `VERILY_APPLE_DEVICECHECK_KEY_ID`      | Identifier of the DeviceCheck-enabled signing key, resolved through Monosecret |
+| `VERILY_APPLE_DEVICECHECK_PRIVATE_KEY` | The matching backend-only PEM value, resolved through Monosecret               |
 
 For local provisioning, run these from the repository root only when preparing
 the acceptance environment. Replace the `.p8` path with its private location.
@@ -104,12 +105,12 @@ The second command prompts for the key ID. Neither command sends a value to
 1Password, because the provider is explicitly `dotenv`.
 
 ```bash
-devenv shell -- monosecret set VERILY_DEVICE_CHECK_PRIVATE_KEY \
+devenv shell -- monosecret set VERILY_APPLE_DEVICECHECK_PRIVATE_KEY \
   --profile development --provider dotenv \
   --from-file /secure/path/AuthKey.p8 \
   --reason "Provision Apple key for iPhone acceptance"
 
-devenv shell -- monosecret set VERILY_DEVICE_CHECK_KEY_ID \
+devenv shell -- monosecret set VERILY_APPLE_DEVICECHECK_KEY_ID \
   --profile development --provider dotenv \
   --reason "Provision Apple key identifier for iPhone acceptance"
 ```
@@ -119,10 +120,9 @@ needed. Stop after a failed write; do not retry it in a loop. The `--from-file`
 option reads the key bytes without exposing them in the command line.
 
 - [ ] **CRED-5.** Resolve credentials once at server bootstrap through Monosecret.
-      For a local development server, use `devenv shell server:start` after the
-      database is ready. The bootstrap loads the private key as the Serverpod password
-      `deviceCheckPrivateKey`. Do not resolve secrets in capture handlers or a test
-      loop. Do not use `op` directly. Stop on a missing, throttled, or unauthorized
+      The `verily-kit` server reads both values from its environment when it starts,
+      so restart it after changing them. Do not resolve secrets in capture handlers
+      or a test loop. Do not use `op` directly. Stop on a missing, throttled, or unauthorized
       secret read and fix the cause before another attempt.
 - [ ] **CRED-6.** Confirm clock synchronization, outbound HTTPS access to the
       selected Apple hosts and successful server startup. Check credential presence
@@ -135,17 +135,17 @@ a prerequisite here; this checklist does not provision or read any credentials.
 
 ## 3. Run both signing environments
 
-| Run          | iPhone build                                                          | Server policy                                         | Receipt host                           | DeviceCheck host                        |
-| ------------ | --------------------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------- | --------------------------------------- |
-| Sandbox      | Development-signed build using the development App Attest environment | `development`, Serverpod development or test run mode | `data-development.appattest.apple.com` | `api.development.devicecheck.apple.com` |
-| Distribution | Installed through TestFlight                                          | `production`                                          | `data.appattest.apple.com`             | `api.devicecheck.apple.com`             |
+| Run          | iPhone build                                                          | Server policy                          | Receipt host                           | DeviceCheck host                        |
+| ------------ | --------------------------------------------------------------------- | -------------------------------------- | -------------------------------------- | --------------------------------------- |
+| Sandbox      | Development-signed build using the development App Attest environment | `development`, not a production server | `data-development.appattest.apple.com` | `api.development.devicecheck.apple.com` |
+| Distribution | Installed through TestFlight                                          | `production`                           | `data.appattest.apple.com`             | `api.devicecheck.apple.com`             |
 
 - [ ] **ENV-1.** Inspect the signed build's effective App Attest entitlement and
-      provisioning profile. `Runner.entitlements` currently has no explicit App
-      Attest environment entry, so the source file alone is not proof of the build's
+      provisioning profile. The iOS host declares no App Attest
+      environment entitlement, so the source alone is not proof of the build's
       environment. TestFlight uses production regardless of a development setting.
-- [ ] **ENV-2.** Point the app's `SERVER_URL` at the acceptance API reachable from
-      the phone. A Mac's `localhost` is not the phone's server. Confirm authenticated
+- [ ] **ENV-2.** Build the app against the acceptance API, at an address
+      reachable from the phone. A Mac's `localhost` is not the phone's server. Confirm authenticated
       requests reach the intended isolated server before opening a capture window.
 - [ ] **ENV-3.** Run the cases below separately for sandbox and TestFlight. Keep
       their key rows, receipts, tokens and original-bit records separate. Do not
@@ -164,24 +164,25 @@ registration. Record the initial row before submitting any capture; a capture or
 the scheduled job can obtain the first refreshed receipt immediately when due.
 
 - [ ] **KEY-1.** On phone-A, sign in as participant-A and open the first capture
-      window. Observe registration through `appAttest.beginRegistration` and
-      `appAttest.registerKey`. The server stores one new key with counter zero and a
-      verified initial receipt. Its environment, App ID and attested public key must
-      match the signed app and registration. Receipt creation must be within the
-      verifier's five-minute freshness limit. An initial `ATTEST` is not a risk metric.
-      Before the first capture, save the initial receipt deadlines and null
-      `riskMetric` for RISK-1. If the scheduler refreshes it first, collect this
+      window. Observe registration through `begin_app_attest_registration` and
+      `register_app_attest_key`, once the first proof is stored. The server stores one
+      new `app_attest_keys` row with counter zero and a verified initial receipt. Its
+      attested public key must match the registration, and the App ID in its receipt
+      must match the signed app. Receipt creation must be within the verifier's
+      five-minute freshness limit. An initial `ATTEST` is not a risk metric.
+      At registration, save the initial receipt deadlines and null `risk_metric` for
+      RISK-1. If the scheduler refreshes it first, collect this
       snapshot at the registration write boundary without logging the receipt.
 - [ ] **KEY-2.** Submit two otherwise-valid captures in separate windows. Observe
-      a fresh DeviceCheck token from the Swift channel on each capture, assertions
+      a fresh DeviceCheck token from the Swift plugin on each capture, assertions
       accepted under the same registered key, and a strictly increasing persisted
-      `signCount`. Provenance must be `secureEnclaveAttested`. Reopening the app and
+      `sign_count`. Provenance must be `secure_enclave_attested`. Reopening the app and
       opening another window must reuse the key, without a new attestation each time.
 - [ ] **KEY-3.** Use two separate unrewarded actions with active attempts for the
       same participant and key. With the controlled test client, sign proof in
       window A and withhold its submission. Sign and submit proof in window B,
-      then submit A while its window is still valid. The lower counter must be
-      refused as `capture_app_attest_replayed`. In separate unused windows, change a
+      then submit A while its window is still valid. The lower counter must answer
+      `bound: false` and leave proof A unsigned. In separate unused windows, change a
       proof's bound token or manifest after signing; neither may verify. A reused
       window may fail its own replay check first, so it does not establish that the
       assertion-counter or token-binding check ran.
@@ -191,11 +192,11 @@ the scheduled job can obtain the first refreshed receipt immediately when due.
 
 ## 5. Obtain and refresh a live fraud-risk receipt
 
-- [ ] **RISK-1.** Use the initial snapshot from KEY-1 to record `receiptCreatedAt`,
-      `receiptNotBefore`, `receiptRefreshAfter`, `receiptExpiresAt` and null
-      `riskMetric`. Accept a first refresh already observed during KEY-2; do not
+- [ ] **RISK-1.** Use the initial snapshot from KEY-1 to record `created_at`,
+      `receipt_not_before`, `receipt_refresh_after`, `receipt_expires_at` and null
+      `risk_metric`. Accept a first refresh already observed during KEY-2; do not
       register another key just to restart this section. Otherwise wait until
-      `receiptRefreshAfter` is due and the receipt is still unexpired, then use a
+      `receipt_refresh_after` is due and the receipt is still unexpired, then use a
       normal signed capture or the scheduled task to obtain the first live
       `RECEIPT`. Until a current metric exists, otherwise-valid signed proof must
       remain in review as `apple_device_risk_unavailable`.
@@ -208,8 +209,9 @@ the scheduled job can obtain the first refreshed receipt immediately when due.
 - [ ] **RISK-3.** After Apple's 200 response, confirm the server replaces the
       stored receipt only after signature and chain verification to Apple Root CA -
       G3, App ID and public-key matching, and creation-time validation. Observe a
-      nonnegative `riskMetric` from field 17, new receipt timestamps, and
-      `receiptRefreshAfter == receiptNotBefore`. A 200 response alone is not a pass.
+      nonnegative `risk_metric` from field 17, new receipt timestamps, and
+      `receipt_refresh_after` equal to `receipt_not_before`. A 200 response alone is
+      not a pass.
 - [ ] **RISK-4.** With both DeviceCheck bits false and a current metric below 10,
       submit otherwise-valid proof. The Apple risk gate must permit automatic
       verification. If the real metric is at least 10, expect manual review with
@@ -222,9 +224,9 @@ the scheduled job can obtain the first refreshed receipt immediately when due.
       reused without another receipt POST. The original creation timestamp becoming
       five minutes old must not invalidate an already-verified cached receipt.
 - [ ] **RISK-6.** Keep the server running and leave the app closed through the
-      next signed not-before date. Observe `app-attest-receipt-refresh` obtain and
+      next signed not-before date. Observe the maintenance job obtain and
       persist a second real receipt before expiration, without a capture. The job
-      runs every ten minutes in batches of at most 100. With one due test row and a
+      runs every five minutes in batches of at most 50. With one due test row and a
       healthy worker, inspect the next scheduled sweep. Record any scheduling delay
       or Apple error rather than silently extending the result to `PASS`.
 
@@ -236,9 +238,9 @@ refresh time and field 21 as expiration in
 
 ## 6. Exercise the operator permissions and durable bits
 
-Use a new token from the affected iPhone for each query or update. The generated
-client calls are `deviceCheck.query(deviceToken: ...)` and
-`deviceCheck.update(deviceToken: ..., banned: ..., reviewRequired: ..., note: ...)`.
+Use a new token from the affected iPhone for each query or update. The RPC
+mutations are `query_device_check(device_token)` and
+`update_device_check(device_token, banned, review_required, note)`.
 Set both flags explicitly and use a bounded, nonempty audit note with the test
 case alias. Read back the result after every update.
 
@@ -246,8 +248,9 @@ case alias. Read back the result after every update.
       changing anything. Apple's `Bit State Not Found` maps to `false, false`.
       A transport error or malformed response must not map to clean bits.
 - [ ] **BITS-2.** Try query and update as an unauthenticated client, an ordinary
-      participant, and a reviewer with only `evidence.review`. Each must be denied.
-      Confirm the authorized active operator succeeds. Check denial independently
+      participant, and an action creator. Each must be denied. Confirm an account with
+      a row in the `reviewers` table succeeds: the reviewer grant is the only
+      operator permission today. Check denial independently
       of token validity so a malformed token cannot mask a permissions failure.
 - [ ] **BITS-3.** On the dedicated test phone, exercise every row below. Use new
       otherwise-valid proof after each successful readback. Keep its receipt current
@@ -265,9 +268,9 @@ case alias. Read back the result after every update.
       explicitly sets that flag false too. Participants see `needs_review` for a
       review hold and `capture_not_verified` for a ban. Reviewers see `security_review`
       for the review hold.
-- [ ] **BITS-5.** Inspect `verily_device_check_audit` privately. Each successful
-      update must have the operator, requested flags, note, token hash, creation time
-      and completion time. No raw token may appear in the audit or server logs.
+- [ ] **BITS-5.** Inspect `device_check_audits` privately. Each query or update
+      Apple answered must have the operator, the operation, both flags, the note and
+      a creation time. No raw token may appear in the audit or server logs.
 
 Apple describes the query/update protocol in
 [Accessing and modifying per-device data](https://developer.apple.com/documentation/devicecheck/accessing-and-modifying-per-device-data).
@@ -279,9 +282,9 @@ Apple describes the query/update protocol in
       bundle through the same signing channel. Sign back in as participant-A. Do
       not reset the phone, change environment or restore a backup during this case.
 - [ ] **REINSTALL-2.** Obtain a fresh token after reinstall and query the flags.
-      Both must still be true. Observe a newly registered App Attest key when the
-      old installation's key is unavailable. A stale Keychain ID may cause an initial
-      `invalid_key`; the app should discard it and register on the next window.
+      Both must still be true. Observe a newly registered App Attest key: the
+      Keychain still names the old installation's key, which the phone can no longer
+      sign with, so the app must drop it, register once, and sign the same proof.
       Once there is a valid assertion from the new installation, capture must still
       be refused for `capture_device_banned`. An unsigned-proof rejection alone
       does not establish persistence of the ban.
@@ -307,8 +310,8 @@ failed secret operation to create a failure case.
       API must report unavailable, with no simulated successful update. Restore the
       configured server before continuing.
 - [ ] **FAIL-2.** Block server egress to the selected DeviceCheck host while the
-      phone can still reach Verily. A signed capture must hold for review. For a
-      failed update after audit insertion, `completedAt` must remain null. A timeout
+      phone can still reach Verily. A signed capture must hold for review. A failed
+      update must report unavailable and write no `device_check_audits` row. A timeout
       can mean Apple applied the update: restore connectivity, obtain a fresh token
       and query before deciding whether another update is necessary.
 - [ ] **FAIL-3.** When a receipt is naturally due, block only the receipt host.
@@ -336,6 +339,7 @@ Attest key came from the same phone; a successful run does not eliminate a
 compromised phone relaying a clean phone's token.
 
 Keep automated evidence separate, especially
+[`device_risk.rs`](../verily_backend/tests/device_risk.rs),
 [`app_attest_vectors.rs`](../verily_verification/tests/app_attest_vectors.rs),
 [`app_attest/mod.rs`](../verily_verification/src/app_attest/mod.rs),
 and [`complete_port.rs`](../verily_backend/tests/complete_port.rs).
