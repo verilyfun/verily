@@ -308,7 +308,7 @@ async fn only_the_proofs_own_media_within_its_size_is_reserved() {
 }
 
 #[tokio::test]
-async fn one_proof_gets_three_upload_urls() {
+async fn one_proof_gets_ten_upload_urls() {
 	let scene = Scene::photo().await;
 	let first = scene.request("image/jpeg", 100).await.unwrap();
 	// The same recording again is the same object; a retake is another.
@@ -317,7 +317,12 @@ async fn one_proof_gets_three_upload_urls() {
 	assert_eq!(again.object_key, first.object_key);
 	let retake = scene.request("image/jpeg", 101).await.unwrap();
 	assert_ne!(retake.object_key, first.object_key);
-	assert_conflict(scene.request("image/jpeg", 102).await, "uploadLimit");
+	for _ in 3..10 {
+		scene.request("image/jpeg", 100).await.unwrap();
+	}
+	for size in [100, 102] {
+		assert_conflict(scene.request("image/jpeg", size).await, "uploadLimit");
+	}
 }
 
 #[tokio::test]

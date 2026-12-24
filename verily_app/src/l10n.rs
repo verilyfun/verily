@@ -1447,6 +1447,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Close without sending`
 	fn capture_close(&self) -> &'static str;
+	/// Reassures that the capture was kept and can be sent once there is room.
+	///
+	/// `You've sent as much as you can in one day. This one is still on this phone, so send it again later.`
+	fn capture_daily_limit_body(&self) -> &'static str;
+	/// Title when a person sent as many recordings as one day allows.
+	///
+	/// `You've reached today's limit`
+	fn capture_daily_limit_title(&self) -> &'static str;
 	/// Recording time out of the limit, such as 0:12 of 2:00.
 	///
 	/// `{elapsed} of {limit}`
@@ -1759,6 +1767,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your proof didn't send`
 	fn capture_send_failed_title(&self) -> &'static str;
+	/// Explains that neither this capture nor another one can be sent.
+	///
+	/// `Verily can't take any more uploads for this proof.`
+	fn capture_send_limit_body(&self) -> &'static str;
+	/// Title when one proof was uploaded as often as Verily allows.
+	///
+	/// `That's too many tries`
+	fn capture_send_limit_title(&self) -> &'static str;
 	/// Shown while the capture uploads.
 	///
 	/// `Sending your proof…`
@@ -6630,6 +6646,12 @@ impl Messages for En {
 	fn capture_close(&self) -> &'static str {
 		"Close without sending"
 	}
+	fn capture_daily_limit_body(&self) -> &'static str {
+		"You've sent as much as you can in one day. This one is still on this phone, so send it again later."
+	}
+	fn capture_daily_limit_title(&self) -> &'static str {
+		"You've reached today's limit"
+	}
 	fn capture_elapsed(&self, elapsed: &str, limit: &str) -> String {
 		format!("{elapsed} of {limit}")
 	}
@@ -6899,6 +6921,12 @@ impl Messages for En {
 	}
 	fn capture_send_failed_title(&self) -> &'static str {
 		"Your proof didn't send"
+	}
+	fn capture_send_limit_body(&self) -> &'static str {
+		"Verily can't take any more uploads for this proof."
+	}
+	fn capture_send_limit_title(&self) -> &'static str {
+		"That's too many tries"
 	}
 	fn capture_sending(&self) -> &'static str {
 		"Sending your proof…"

@@ -127,8 +127,10 @@ stateDiagram-v2
   same transaction as the evidence and returns `status: null` while the attempt
   is `verifying`.
   When a step gets no answer, the app keeps the recording and offers to send it
-  again, from the step that failed, because each step can be repeated. It asks
-  for a new recording only when the server refuses this one.
+  again, from the step that failed, because each step can be repeated. A broken
+  upload starts again on the same address while that lasts (five minutes), and
+  one proof gets at most ten addresses. The app asks for a new recording only
+  when the server refuses this one.
 - **Completion.** `completeAttempt` checks that every required proof has an
   accepted latest decision, ranks the completion, enforces capacity, and
   reserves any payout. For media, the verification worker calls the same

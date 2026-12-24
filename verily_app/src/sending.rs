@@ -4,8 +4,13 @@
 //! reason to do the action twice. Only a capture that the server can't take has
 //! to be made again.
 
+use leptoskit::native::Live;
+use leptoskit::prelude::*;
+use leptoskit::query::now_ms;
 use leptoskit::rpc::FnError;
+use verily_api::{MediaUploadPlan, UPLOAD_ADDRESS_SECONDS};
 
+use crate::chrome;
 use crate::l10n::L10n;
 use crate::ops::{ConfirmMediaUpload, SubmitMediaProof};
 
@@ -13,9 +18,62 @@ use crate::ops::{ConfirmMediaUpload, SubmitMediaProof};
 /// first time, so nothing that arrived is sent twice.
 #[derive(Clone)]
 pub(crate) enum NextStep {
-	Upload,
+	/// The server gives out few addresses for one proof, so a broken upload
+	/// starts again on the one it had.
+	Upload(Option<Address>),
+	/// The person's uploads for one day are used up.
+	UploadLater,
 	Confirm(ConfirmMediaUpload),
 	Submit(SubmitMediaProof),
+}
+
+impl NextStep {
+	/// Why the capture is still on this phone.
+	pub(crate) fn note(&self, l10n: L10n) -> Element {
+		let (title, body) = match self {
+			Self::UploadLater => (
+				l10n.capture_daily_limit_title(),
+				l10n.capture_daily_limit_body(),
+			),
+			_ => (
+				l10n.capture_send_failed_title(),
+				l10n.capture_send_failed_body(),
+			),
+		};
+		chrome::Card(
+			801,
+			Fragment::new()
+				.with(chrome::Title(title))
+				.with(chrome::Body(body).aria_live(Live::Polite)),
+		)
+	}
+}
+
+/// Where the server takes one capture, for a short time.
+#[derive(Clone)]
+pub(crate) struct Address {
+	pub(crate) plan: MediaUploadPlan,
+	received_ms: u64,
+}
+
+impl Address {
+	/// How long an upload may start on it, less the time its answer may have
+	/// been on the way.
+	const USABLE_MS: u64 = (UPLOAD_ADDRESS_SECONDS as u64 - 30) * 1_000;
+
+	pub(crate) fn new(plan: MediaUploadPlan) -> Self {
+		Self {
+			plan,
+			received_ms: now_ms(),
+		}
+	}
+
+	/// It counts from the answer, because the phone's clock may be wrong.
+	pub(crate) fn is_usable(&self) -> bool {
+		now_ms()
+			.checked_sub(self.received_ms)
+			.is_some_and(|age| age < Self::USABLE_MS)
+	}
 }
 
 /// Why the server can't take a capture.
@@ -25,11 +83,18 @@ pub(crate) enum Unsuitable {
 	TooLarge,
 	/// The live word wasn't the one shown while it was recorded.
 	Word,
-	/// The attempt, its window or its uploads are over.
+	/// The attempt, its window or the account is closed.
 	Closed,
+	/// The proof was uploaded as often as Verily allows.
+	Limit,
 }
 
 impl Unsuitable {
+	/// Whether making the capture again can help.
+	pub(crate) fn can_retry(self) -> bool {
+		self != Self::Limit
+	}
+
 	/// What happened, and what to do about it.
 	pub(crate) fn words(self, l10n: L10n) -> (&'static str, Option<&'static str>) {
 		match self {
@@ -46,6 +111,10 @@ impl Unsuitable {
 				Some(l10n.proof_reason_challenge_word_missing()),
 			),
 			Self::Closed => (l10n.capture_problem_title(), None),
+			Self::Limit => (
+				l10n.capture_send_limit_title(),
+				Some(l10n.capture_send_limit_body()),
+			),
 		}
 	}
 }
@@ -61,10 +130,10 @@ pub(crate) fn after(error: &FnError, step: NextStep) -> Result<NextStep, Unsuita
 		| "uploadAlreadyConfirmed"
 		| "uploadExpired"
 		| "uploadNotConfirmed"
-		| "uploadNotFound" => Ok(NextStep::Upload),
-		"notFound" | "proofAlreadySubmitted" | "uploadDailyLimit" | "uploadLimit" => {
-			Err(Unsuitable::Closed)
-		}
+		| "uploadNotFound" => Ok(NextStep::Upload(None)),
+		"uploadDailyLimit" => Ok(NextStep::UploadLater),
+		"uploadLimit" => Err(Unsuitable::Limit),
+		"accountClosed" | "notFound" | "proofAlreadySubmitted" => Err(Unsuitable::Closed),
 		_ if matches!(error, FnError::Invalid(_)) => Err(Unsuitable::Closed),
 		// No answer, or the server couldn't work just then.
 		_ => Ok(step),
@@ -107,7 +176,7 @@ mod tests {
 			"uploadNotFound",
 		] {
 			let next = after(&FnError::Invalid(code.into()), step());
-			assert!(matches!(next, Ok(NextStep::Upload)), "{code}");
+			assert!(matches!(next, Ok(NextStep::Upload(None))), "{code}");
 		}
 	}
 
@@ -138,7 +207,8 @@ mod tests {
 				FnError::Server("proofAlreadySubmitted".into()),
 				Unsuitable::Closed,
 			),
-			(FnError::Server("uploadLimit".into()), Unsuitable::Closed),
+			(FnError::Server("accountClosed".into()), Unsuitable::Closed),
+			(FnError::Server("uploadLimit".into()), Unsuitable::Limit),
 		] {
 			assert_eq!(after(&error, step()).err(), Some(expected), "{error:?}");
 		}

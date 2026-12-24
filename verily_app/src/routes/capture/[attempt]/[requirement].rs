@@ -62,7 +62,7 @@ use crate::ops::SubmitQrProof;
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::r::request::{self, Journey};
-use crate::sending::{self, NextStep, Unsuitable};
+use crate::sending::{self, Address, NextStep, Unsuitable};
 use crate::state::{mutation, remember};
 use crate::theme;
 use crate::theme::Role;
@@ -99,15 +99,15 @@ enum Phase {
 
 impl Phase {
 	fn can_start(&self) -> bool {
-		matches!(
-			self,
+		match self {
 			Self::Ready
-				| Self::Failed
-				| Self::Refused(_)
-				| Self::NoLocation(_)
-				| Self::CheckAgain(_)
-				| Self::PluginMissing
-		)
+			| Self::Failed
+			| Self::NoLocation(_)
+			| Self::CheckAgain(_)
+			| Self::PluginMissing => true,
+			Self::Refused(reason) => reason.can_retry(),
+			_ => false,
+		}
 	}
 
 	fn can_review(&self) -> bool {
@@ -352,7 +352,13 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			unsent.set(Some(next));
 			phase.set(Phase::Review);
 		}
-		Err(reason) => phase.set(Phase::Refused(reason)),
+		Err(reason) => {
+			if !reason.can_retry() {
+				discard(captured);
+				unsent.set(None);
+			}
+			phase.set(Phase::Refused(reason));
+		}
 	};
 	let submit_media = mutation(
 		&format!("{key}.submit_media"),
@@ -388,41 +394,44 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			.with_on_error(move |args| not_sent(&args.error, NextStep::Confirm(args.variables))),
 	);
 
+	let upload = mutation(
+		&format!("{key}.upload"),
+		MutationScope::new(
+			|(media, address): (CapturedMediaInfo, Address)| async move {
+				host::upload_captured_file(
+					&media.capture_file_id,
+					&address.plan.upload_url,
+					&media.mime_type,
+					&media.sha256_hex,
+				)
+				.await
+			},
+		)
+		.with_on_success(move |args| {
+			let (media, address) = args.variables;
+			confirm_upload.mutate(ConfirmMediaUpload {
+				reservation_id: address.plan.reservation_id,
+				version_id: args.data,
+				expected_sha256_hex: media.sha256_hex,
+			});
+		})
+		.with_on_error(move |args| match args.error {
+			HostFault::PluginMissing => phase.set(Phase::PluginMissing),
+			HostFault::Rejected => {
+				unsent.set(Some(NextStep::Upload(Some(args.variables.1))));
+				phase.set(Phase::Review);
+			}
+		}),
+	);
+
 	let request_upload = mutation(
 		&format!("{key}.request_upload"),
 		mutation_scope::<RequestMediaUpload>()
-			.with_on_success_async(move |args| {
-				let confirm_upload = confirm_upload;
-				let captured = captured;
-				let phase = phase;
-				let plan = args.data;
-				async move {
-					let Some(media) = captured.try_get().flatten() else {
-						phase.set(Phase::Failed);
-						return;
-					};
-					match host::upload_captured_file(
-						&media.capture_file_id,
-						&plan.upload_url,
-						&media.mime_type,
-						&media.sha256_hex,
-					)
-					.await
-					{
-						Ok(version_id) => confirm_upload.mutate(ConfirmMediaUpload {
-							reservation_id: plan.reservation_id,
-							version_id,
-							expected_sha256_hex: media.sha256_hex,
-						}),
-						Err(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
-						Err(HostFault::Rejected) => {
-							unsent.set(Some(NextStep::Upload));
-							phase.set(Phase::Review);
-						}
-					}
-				}
+			.with_on_success(move |args| match captured.try_get().flatten() {
+				Some(media) => upload.mutate((media, Address::new(args.data))),
+				None => phase.set(Phase::Failed),
 			})
-			.with_on_error(move |args| not_sent(&args.error, NextStep::Upload)),
+			.with_on_error(move |args| not_sent(&args.error, NextStep::Upload(None))),
 	);
 
 	let stop_rec = mutation(
@@ -628,7 +637,10 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		.as_ref()
 		.is_some_and(|w| w.kind == ProofKind::VenueCode);
 	let upload_pending = move || {
-		request_upload.is_pending() || confirm_upload.is_pending() || submit_media.is_pending()
+		request_upload.is_pending()
+			|| upload.is_pending()
+			|| confirm_upload.is_pending()
+			|| submit_media.is_pending()
 	};
 	let can_send_code = move || {
 		phase.try_get().is_some_and(|p| p.can_start())
@@ -911,17 +923,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					} else {
 						l10n.capture_review_send()
 					};
-					let send_failed = unsent.get().map(|_| {
-						chrome::Card(
-							801,
-							Fragment::new()
-								.with(chrome::Title(l10n.capture_send_failed_title()))
-								.with(
-									chrome::Body(l10n.capture_send_failed_body())
-										.aria_live(Live::Polite),
-								),
-						)
-					});
+					let send_failed = unsent.get().map(|step| step.note(l10n));
+					// Another one couldn't be sent either.
+					let can_retake = !matches!(unsent.get(), Some(NextStep::UploadLater));
 					View()
 						.class(theme::STACK)
 						.children(send_failed)
@@ -980,7 +984,13 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 											Some(NextStep::Submit(input)) => {
 												submit_media.mutate(input);
 											}
-											Some(NextStep::Upload) | None => {
+											Some(NextStep::Upload(Some(address)))
+												if address.is_usable() =>
+											{
+												upload.mutate((media, address));
+											}
+											Some(NextStep::Upload(_) | NextStep::UploadLater)
+											| None => {
 												request_upload.mutate(RequestMediaUpload {
 													attempt_id: attempt_id.clone(),
 													requirement_id: requirement_id.clone(),
@@ -994,7 +1004,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 								.seed(803)
 								.build(),
 						)
-						.child(
+						.children(can_retake.then(|| {
 							chrome::Quiet::builder()
 								.label(l10n.capture_review_retake())
 								.on_press(move || {
@@ -1006,8 +1016,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									}
 								})
 								.seed(805)
-								.build(),
-						)
+								.build()
+						}))
 				}))
 				.with(
 					(phase.get() == Phase::Ready)
@@ -2143,7 +2153,7 @@ mod tests {
 	fn a_recording_that_did_not_send_is_kept_and_sent_again() {
 		let store = crate::state::Store::default();
 		let client = QueryClient::new();
-		let mut tester = kept(&store, &client, NextStep::Upload);
+		let mut tester = kept(&store, &client, NextStep::Upload(None));
 		let again = Finder::aria_role(AriaRole::Button, "Send again");
 		let requests = || {
 			client
@@ -2174,6 +2184,66 @@ mod tests {
 				.is_none()
 		);
 		assert_ready_to_start(&tester, "Start");
+	}
+
+	fn address() -> Address {
+		Address::new(verily_api::MediaUploadPlan {
+			reservation_id: "reservation".into(),
+			object_key: "recording.m4a".into(),
+			upload_url: "https://storage.example/recording.m4a".into(),
+			headers: Vec::new(),
+			expires_at_unix: 0,
+		})
+	}
+
+	#[test]
+	fn a_broken_upload_starts_again_on_the_same_address_while_it_lasts() {
+		crate::test_runtime::set_clock(1_800_000_000_000);
+		host::broken_uploads::start();
+		let store = crate::state::Store::default();
+		let client = QueryClient::new();
+		let mut tester = kept(&store, &client, NextStep::Upload(Some(address())));
+		let again = Finder::aria_role(AriaRole::Button, "Send again");
+		let requests = || {
+			client
+				.mutation_states(&mutation_scope::<RequestMediaUpload>())
+				.len()
+		};
+		for broken in 1..=3 {
+			tester.tap(&again).unwrap();
+			crate::test_runtime::settle();
+			tester.pump();
+			assert_eq!(host::broken_uploads::count(), broken);
+		}
+		assert_eq!(requests(), 0, "the server gives out only a few addresses");
+
+		crate::test_runtime::advance(std::time::Duration::from_mins(5));
+		tester.tap(&again).unwrap();
+		assert_eq!(requests(), 1);
+		assert_eq!(host::broken_uploads::count(), 3);
+	}
+
+	#[test]
+	fn a_recording_waits_when_the_uploads_of_a_day_are_used_up() {
+		let store = crate::state::Store::default();
+		let client = QueryClient::new();
+		let tester = kept(&store, &client, NextStep::UploadLater);
+		let title = Finder::text("You've reached today's limit");
+		assert!(tester.find(&title).is_ok());
+		let button = |label| Finder::aria_role(AriaRole::Button, label);
+		assert!(tester.find(&button("Send again")).is_ok());
+		// The server would refuse another one, too.
+		assert!(tester.find(&button("Retake")).is_err());
+	}
+
+	#[test]
+	fn a_proof_that_takes_no_more_uploads_offers_no_new_recording() {
+		let (tester, _) = screen(Phase::Refused(Unsuitable::Limit));
+		assert!(tester.find(&Finder::text("That's too many tries")).is_ok());
+		for label in ["Start", "Try again", "Send again"] {
+			let button = Finder::aria_role(AriaRole::Button, label);
+			assert!(tester.find(&button).is_err(), "{label}");
+		}
 	}
 
 	#[test]
