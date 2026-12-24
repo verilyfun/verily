@@ -2171,6 +2171,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Clear {label}`
 	fn editor_date_clear(&self, label: &str) -> String;
+	/// Validation for one date field.
+	///
+	/// `That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.`
+	fn editor_date_invalid(&self) -> &'static str;
 	/// Label of the action description field.
 	///
 	/// `What people do`
@@ -2183,9 +2187,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Draft ready. Check every field before you save.`
 	fn editor_draft_ready(&self) -> &'static str;
-	/// Breadcrumb under the edit-action title. Live actions keep their rules for attempts already started.
+	/// Breadcrumb under the edit-action title while the action is still a draft.
 	///
-	/// `Saving a live action starts its next version`
+	/// `Only you can see this until you publish. After that, its details can't change.`
 	fn editor_edit_subtitle(&self) -> &'static str;
 	/// Editor page title when editing an action.
 	///
@@ -2195,10 +2199,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Fill this in.`
 	fn editor_field_required(&self) -> &'static str;
-	/// Shown when saving finds invalid fields.
+	/// Says beside Save and Publish where to look. Up to three fields are all named; past that, fields holds only the first.
 	///
-	/// `A few fields need a look before saving.`
-	fn editor_fix_errors(&self) -> &'static str;
+	/// `{count, plural, =1{One thing to fix: {fields}.} =2{Two things to fix: {fields}.} =3{Three things to fix: {fields}.} other{{count} things to fix, starting with {fields}.}}`
+	fn editor_fix_errors(&self, count: i64, fields: &str) -> String;
+	/// Names a field that every proof has, in editorFixErrors. The proof is its heading, such as 'Take a photo'.
+	///
+	/// `{field} under “{proof}”`
+	fn editor_fix_in_proof(&self, field: &str, proof: &str) -> String;
+	/// Adds the next field to the list in editorFixErrors.
+	///
+	/// `{fields}, {next}`
+	fn editor_fix_list(&self, fields: &str, next: &str) -> String;
 	/// Button that funds the reward and then publishes.
 	///
 	/// `Fund and publish`
@@ -2515,6 +2527,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `How many`
 	fn editor_movement_target_label(&self) -> &'static str;
+	/// Validation for a repetition target nobody could reach before the recording ends.
+	///
+	/// `{max, plural, =1{Only 1 fits in the longest time you allow.} other{Only {max} fit in the longest time you allow.}}`
+	fn editor_movement_target_too_many(&self, max: i64) -> String;
 	/// Breadcrumb under the new-action title.
 	///
 	/// `A place, a proof, and an optional reward`
@@ -2523,6 +2539,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `New action`
 	fn editor_new_title(&self) -> &'static str;
+	/// Shown when pausing or resuming fails because the action is a draft or has finished.
+	///
+	/// `This action isn't live, so there's nothing to pause or restart.`
+	fn editor_not_published(&self) -> &'static str;
 	/// Recurrence: each person does it once.
 	///
 	/// `Once`
@@ -2611,6 +2631,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `What people do for it`
 	fn editor_proof_instructions_label(&self) -> &'static str;
+	/// Shown under the proof choices when the server refuses one without saying which.
+	///
+	/// `Something about the proof can't be saved. Check each choice below.`
+	fn editor_proof_invalid(&self) -> &'static str;
 	/// Shown when five proofs already exist.
 	///
 	/// `An action can ask for five proofs at most.`
@@ -2635,18 +2659,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Publish now`
 	fn editor_publish_confirm(&self) -> &'static str;
-	/// Body of the publish confirmation dialog.
+	/// Body of the publish confirmation. Says nothing about when it opens, because the action can have a later opening date.
 	///
-	/// `It goes live for everyone right away. You can pause it later.`
+	/// `Everyone will be able to see it, and its details can't change after that. You can pause it at any time.`
 	fn editor_publish_confirm_body(&self) -> &'static str;
 	/// Title of the publish confirmation dialog.
 	///
 	/// `Publish “{title}”?`
 	fn editor_publish_confirm_title(&self, title: &str) -> String;
-	/// Shown after publishing.
-	///
-	/// `It's live.`
-	fn editor_published(&self) -> &'static str;
 	/// Button on a photo, video, or audio proof in the action editor.
 	///
 	/// `Add a quick check`
@@ -2771,6 +2791,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Radius around the place`
 	fn editor_radius_semantic(&self) -> &'static str;
+	/// Shown once above a live, paused, or finished action's read-only form, and when the server refuses to save one.
+	///
+	/// `This action has been published, so its details can't change.`
+	fn editor_read_only(&self) -> &'static str;
 	/// Allowed delay before unused funds can be reclaimed.
 	///
 	/// `Allow 3 to 30 days after payouts end for checks and appeals.`
@@ -2785,7 +2809,7 @@ pub trait Messages: Send + Sync {
 	fn editor_remove_target(&self) -> &'static str;
 	/// Validation for the payout amount.
 	///
-	/// `Enter an amount above zero with at most 6 decimal places.`
+	/// `Enter an amount above zero, such as 0.5, with at most 6 decimal places.`
 	fn editor_reward_amount_invalid(&self) -> &'static str;
 	/// Label of the payout amount field.
 	///
@@ -2879,6 +2903,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Before you publish`
 	fn editor_safety_heading(&self) -> &'static str;
+	/// Shown when publishing or resuming is refused while a person reviews the action.
+	///
+	/// `We're reviewing this action for safety, so it can't go live right now.`
+	fn editor_safety_hold(&self) -> &'static str;
 	/// Button that saves the action as a private draft.
 	///
 	/// `Save draft`
@@ -2887,6 +2915,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Save your changes before funding the reward.`
 	fn editor_save_before_funding(&self) -> &'static str;
+	/// Shown when someone presses Publish with unsaved edits. Only the saved draft can go live.
+	///
+	/// `Save your changes before you publish.`
+	fn editor_save_before_publishing(&self) -> &'static str;
 	/// Shown after saving a draft.
 	///
 	/// `Draft saved.`
@@ -2947,10 +2979,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading templates…`
 	fn editor_templates_loading(&self) -> &'static str;
+	/// Validation for text past its limit: how much to take out.
+	///
+	/// `{count, plural, =1{Too long by 1 character.} other{Too long by {count} characters.}}`
+	fn editor_text_too_long(&self, count: i64) -> String;
 	/// Helper for the time zone field.
 	///
 	/// `An IANA name, such as Europe/London or America/New_York.`
 	fn editor_time_zone_help(&self) -> &'static str;
+	/// Validation for the time zone. editorTimeZoneHelp is still shown under it.
+	///
+	/// `That isn't a time zone we know.`
+	fn editor_time_zone_invalid(&self) -> &'static str;
 	/// Label of the time zone field.
 	///
 	/// `Time zone for daily resets`
@@ -7134,6 +7174,9 @@ impl Messages for En {
 	fn editor_date_clear(&self, label: &str) -> String {
 		format!("Clear {label}")
 	}
+	fn editor_date_invalid(&self) -> &'static str {
+		"That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM."
+	}
 	fn editor_description_label(&self) -> &'static str {
 		"What people do"
 	}
@@ -7144,7 +7187,7 @@ impl Messages for En {
 		"Draft ready. Check every field before you save."
 	}
 	fn editor_edit_subtitle(&self) -> &'static str {
-		"Saving a live action starts its next version"
+		"Only you can see this until you publish. After that, its details can't change."
 	}
 	fn editor_edit_title(&self) -> &'static str {
 		"Edit action"
@@ -7152,8 +7195,22 @@ impl Messages for En {
 	fn editor_field_required(&self) -> &'static str {
 		"Fill this in."
 	}
-	fn editor_fix_errors(&self) -> &'static str {
-		"A few fields need a look before saving."
+	fn editor_fix_errors(&self, count: i64, fields: &str) -> String {
+		if count == 1 {
+			format!("One thing to fix: {fields}.")
+		} else if count == 2 {
+			format!("Two things to fix: {fields}.")
+		} else if count == 3 {
+			format!("Three things to fix: {fields}.")
+		} else {
+			format!("{count} things to fix, starting with {fields}.")
+		}
+	}
+	fn editor_fix_in_proof(&self, field: &str, proof: &str) -> String {
+		format!("{field} under “{proof}”")
+	}
+	fn editor_fix_list(&self, fields: &str, next: &str) -> String {
+		format!("{fields}, {next}")
 	}
 	fn editor_fund_and_publish(&self) -> &'static str {
 		"Fund and publish"
@@ -7392,11 +7449,21 @@ impl Messages for En {
 	fn editor_movement_target_label(&self) -> &'static str {
 		"How many"
 	}
+	fn editor_movement_target_too_many(&self, max: i64) -> String {
+		if max == 1 {
+			"Only 1 fits in the longest time you allow.".to_owned()
+		} else {
+			format!("Only {max} fit in the longest time you allow.")
+		}
+	}
 	fn editor_new_subtitle(&self) -> &'static str {
 		"A place, a proof, and an optional reward"
 	}
 	fn editor_new_title(&self) -> &'static str {
 		"New action"
+	}
+	fn editor_not_published(&self) -> &'static str {
+		"This action isn't live, so there's nothing to pause or restart."
 	}
 	fn editor_once(&self) -> &'static str {
 		"Once"
@@ -7464,6 +7531,9 @@ impl Messages for En {
 	fn editor_proof_instructions_label(&self) -> &'static str {
 		"What people do for it"
 	}
+	fn editor_proof_invalid(&self) -> &'static str {
+		"Something about the proof can't be saved. Check each choice below."
+	}
 	fn editor_proof_max_reached(&self) -> &'static str {
 		"An action can ask for five proofs at most."
 	}
@@ -7483,13 +7553,10 @@ impl Messages for En {
 		"Publish now"
 	}
 	fn editor_publish_confirm_body(&self) -> &'static str {
-		"It goes live for everyone right away. You can pause it later."
+		"Everyone will be able to see it, and its details can't change after that. You can pause it at any time."
 	}
 	fn editor_publish_confirm_title(&self, title: &str) -> String {
 		format!("Publish “{title}”?")
-	}
-	fn editor_published(&self) -> &'static str {
-		"It's live."
 	}
 	fn editor_quick_check_add(&self) -> &'static str {
 		"Add a quick check"
@@ -7588,6 +7655,9 @@ impl Messages for En {
 	fn editor_radius_semantic(&self) -> &'static str {
 		"Radius around the place"
 	}
+	fn editor_read_only(&self) -> &'static str {
+		"This action has been published, so its details can't change."
+	}
 	fn editor_refund_range(&self) -> &'static str {
 		"Allow 3 to 30 days after payouts end for checks and appeals."
 	}
@@ -7598,7 +7668,7 @@ impl Messages for En {
 		"Remove the rep target"
 	}
 	fn editor_reward_amount_invalid(&self) -> &'static str {
-		"Enter an amount above zero with at most 6 decimal places."
+		"Enter an amount above zero, such as 0.5, with at most 6 decimal places."
 	}
 	fn editor_reward_amount_label(&self) -> &'static str {
 		"Per completion (USDC)"
@@ -7669,11 +7739,17 @@ impl Messages for En {
 	fn editor_safety_heading(&self) -> &'static str {
 		"Before you publish"
 	}
+	fn editor_safety_hold(&self) -> &'static str {
+		"We're reviewing this action for safety, so it can't go live right now."
+	}
 	fn editor_save(&self) -> &'static str {
 		"Save draft"
 	}
 	fn editor_save_before_funding(&self) -> &'static str {
 		"Save your changes before funding the reward."
+	}
+	fn editor_save_before_publishing(&self) -> &'static str {
+		"Save your changes before you publish."
 	}
 	fn editor_saved(&self) -> &'static str {
 		"Draft saved."
@@ -7720,8 +7796,18 @@ impl Messages for En {
 	fn editor_templates_loading(&self) -> &'static str {
 		"Loading templates…"
 	}
+	fn editor_text_too_long(&self, count: i64) -> String {
+		if count == 1 {
+			"Too long by 1 character.".to_owned()
+		} else {
+			format!("Too long by {count} characters.")
+		}
+	}
 	fn editor_time_zone_help(&self) -> &'static str {
 		"An IANA name, such as Europe/London or America/New_York."
+	}
+	fn editor_time_zone_invalid(&self) -> &'static str {
+		"That isn't a time zone we know."
 	}
 	fn editor_time_zone_label(&self) -> &'static str {
 		"Time zone for daily resets"

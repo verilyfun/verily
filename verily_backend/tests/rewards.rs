@@ -23,14 +23,18 @@ use verily_api::DraftFunding;
 use verily_api::DraftInput;
 use verily_api::DraftRecurrence;
 use verily_api::DraftSchedule;
+use verily_api::DraftStatus;
 use verily_api::ProofKind;
 use verily_app::ops::CloseAccount;
 use verily_app::ops::ConfirmRewardFunding;
 use verily_app::ops::EndRewardEarly;
 use verily_app::ops::GetDraft;
 use verily_app::ops::GetRewardPool;
+use verily_app::ops::PauseAction;
 use verily_app::ops::PrepareRewardFunding;
+use verily_app::ops::PublishAction;
 use verily_app::ops::SaveAction;
+use verily_backend::schema::ActionRow;
 
 /// The wallet a creator funds and ends an escrow with.
 const WALLET: [u8; 32] = [0x44; 32];
@@ -49,6 +53,7 @@ fn rewarded_draft(title: &str) -> DraftInput {
 		motion: None,
 		latitude: None,
 		longitude: None,
+		..DraftInput::blank()
 	}
 }
 
@@ -526,4 +531,94 @@ async fn a_forged_editable_state_cannot_change_a_funded_pool() {
 		"rewardTermsLocked",
 	);
 	assert_eq!(reload(&world, &ada, &id).await, original);
+}
+
+#[tokio::test]
+async fn a_draft_reports_where_the_action_stands_at_every_step() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let mut draft = rewarded_draft("Find the oak");
+	draft.reward_amount.clear();
+	let id = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap()
+		.id;
+	assert_eq!(reload(&world, &ada, &id).await.status, DraftStatus::Draft);
+	world
+		.call(
+			&ada.identity,
+			PublishAction {
+				action_id: id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(reload(&world, &ada, &id).await.status, DraftStatus::Live);
+	for (paused, status) in [(true, DraftStatus::Paused), (false, DraftStatus::Live)] {
+		world
+			.call(
+				&ada.identity,
+				PauseAction {
+					action_id: id.clone(),
+					paused,
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(reload(&world, &ada, &id).await.status, status);
+	}
+	// Nothing in the app completes an action yet, so set the row itself.
+	let sys = world.db.system("complete an action");
+	let mut row = ActionRow::query().first(&sys).await.unwrap().unwrap();
+	"completed".clone_into(&mut row.status);
+	row.save(&sys).await.unwrap();
+	assert_eq!(
+		reload(&world, &ada, &id).await.status,
+		DraftStatus::Completed
+	);
+}
+
+#[tokio::test]
+async fn a_forged_status_neither_publishes_a_draft_nor_reopens_a_live_action() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let mut draft = rewarded_draft("Find the oak");
+	draft.reward_amount.clear();
+	draft.status = DraftStatus::Live;
+	let id = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap()
+		.id;
+	let mut saved = reload(&world, &ada, &id).await;
+	assert_eq!(saved.status, DraftStatus::Draft);
+
+	saved.status = DraftStatus::Completed;
+	world
+		.call(&ada.identity, SaveAction { draft: saved })
+		.await
+		.unwrap();
+	assert_eq!(reload(&world, &ada, &id).await.status, DraftStatus::Draft);
+
+	world
+		.call(
+			&ada.identity,
+			PublishAction {
+				action_id: id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	let live = reload(&world, &ada, &id).await;
+	let mut forged = live.clone();
+	forged.status = DraftStatus::Draft;
+	"Changed after publishing".clone_into(&mut forged.title);
+	assert_invalid(
+		world
+			.call(&ada.identity, SaveAction { draft: forged })
+			.await,
+		"rewardTermsLocked",
+	);
+	assert_eq!(reload(&world, &ada, &id).await, live);
 }

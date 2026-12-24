@@ -802,7 +802,7 @@ mod tests {
 
 	#[test]
 	fn a_search_that_finds_no_location_takes_the_old_distances_away() {
-		let (mut ui, _) = nearby(390.0);
+		let (mut ui, ..) = nearby(390.0);
 		let away = Finder::text("About 1.5 km away");
 		assert!(!ui.find_all(&away).is_empty());
 		// A test has no location to find.

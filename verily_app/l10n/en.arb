@@ -203,9 +203,13 @@
   "@editorNewSubtitle": {
     "description": "Breadcrumb under the new-action title."
   },
-  "editorEditSubtitle": "Saving a live action starts its next version",
+  "editorEditSubtitle": "Only you can see this until you publish. After that, its details can't change.",
   "@editorEditSubtitle": {
-    "description": "Breadcrumb under the edit-action title. Live actions keep their rules for attempts already started."
+    "description": "Breadcrumb under the edit-action title while the action is still a draft."
+  },
+  "editorReadOnly": "This action has been published, so its details can't change.",
+  "@editorReadOnly": {
+    "description": "Shown once above a live, paused, or finished action's read-only form, and when the server refuses to save one."
   },
   "editorLoading": "Opening your action…",
   "@editorLoading": {
@@ -287,9 +291,50 @@
   "@editorFieldRequired": {
     "description": "Validation message for an empty required field."
   },
-  "editorFixErrors": "A few fields need a look before saving.",
+  "editorFixErrors": "{count, plural, =1{One thing to fix: {fields}.} =2{Two things to fix: {fields}.} =3{Three things to fix: {fields}.} other{{count} things to fix, starting with {fields}.}}",
   "@editorFixErrors": {
-    "description": "Shown when saving finds invalid fields."
+    "description": "Says beside Save and Publish where to look. Up to three fields are all named; past that, fields holds only the first.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "fields": {
+        "type": "String"
+      }
+    }
+  },
+  "editorFixList": "{fields}, {next}",
+  "@editorFixList": {
+    "description": "Adds the next field to the list in editorFixErrors.",
+    "placeholders": {
+      "fields": {
+        "type": "String"
+      },
+      "next": {
+        "type": "String"
+      }
+    }
+  },
+  "editorFixInProof": "{field} under “{proof}”",
+  "@editorFixInProof": {
+    "description": "Names a field that every proof has, in editorFixErrors. The proof is its heading, such as 'Take a photo'.",
+    "placeholders": {
+      "field": {
+        "type": "String"
+      },
+      "proof": {
+        "type": "String"
+      }
+    }
+  },
+  "editorTextTooLong": "{count, plural, =1{Too long by 1 character.} other{Too long by {count} characters.}}",
+  "@editorTextTooLong": {
+    "description": "Validation for text past its limit: how much to take out.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
   },
   "editorProofHeading": "Proof",
   "@editorProofHeading": {
@@ -302,6 +347,10 @@
   "editorProofNone": "Add at least one proof.",
   "@editorProofNone": {
     "description": "Shown when an action has no requirements."
+  },
+  "editorProofInvalid": "Something about the proof can't be saved. Check each choice below.",
+  "@editorProofInvalid": {
+    "description": "Shown under the proof choices when the server refuses one without saying which."
   },
   "editorAddProof": "Add proof",
   "@editorAddProof": {
@@ -641,6 +690,15 @@
   "@editorMovementTargetInvalid": {
     "description": "Validation for repetition targets."
   },
+  "editorMovementTargetTooMany": "{max, plural, =1{Only 1 fits in the longest time you allow.} other{Only {max} fit in the longest time you allow.}}",
+  "@editorMovementTargetTooMany": {
+    "description": "Validation for a repetition target nobody could reach before the recording ends.",
+    "placeholders": {
+      "max": {
+        "type": "int"
+      }
+    }
+  },
   "editorMovementSquats": "Squats",
   "@editorMovementSquats": {
     "description": "Name of the squats movement."
@@ -811,9 +869,17 @@
   "@editorTimeZoneHelp": {
     "description": "Helper for the time zone field."
   },
+  "editorTimeZoneInvalid": "That isn't a time zone we know.",
+  "@editorTimeZoneInvalid": {
+    "description": "Validation for the time zone. editorTimeZoneHelp is still shown under it."
+  },
   "editorScheduleDates": "Use YYYY-MM-DD or YYYY-MM-DD HH:MM in UTC. Dates alone open at midnight and end at 23:59. Leave either date blank for no limit.",
   "@editorScheduleDates": {
     "description": "How to enter the optional action window in UTC."
+  },
+  "editorDateInvalid": "That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.",
+  "@editorDateInvalid": {
+    "description": "Validation for one date field."
   },
   "editorOpensLabel": "Opens",
   "@editorOpensLabel": {
@@ -910,7 +976,7 @@
   "@editorRewardBudgetIncomplete": {
     "description": "Shown before the budget can be computed."
   },
-  "editorRewardAmountInvalid": "Enter an amount above zero with at most 6 decimal places.",
+  "editorRewardAmountInvalid": "Enter an amount above zero, such as 0.5, with at most 6 decimal places.",
   "@editorRewardAmountInvalid": {
     "description": "Validation for the payout amount."
   },
@@ -963,6 +1029,18 @@
   "@editorSaveBeforeFunding": {
     "description": "The wallet can only fund the saved reward terms."
   },
+  "editorSaveBeforePublishing": "Save your changes before you publish.",
+  "@editorSaveBeforePublishing": {
+    "description": "Shown when someone presses Publish with unsaved edits. Only the saved draft can go live."
+  },
+  "editorNotPublished": "This action isn't live, so there's nothing to pause or restart.",
+  "@editorNotPublished": {
+    "description": "Shown when pausing or resuming fails because the action is a draft or has finished."
+  },
+  "editorSafetyHold": "We're reviewing this action for safety, so it can't go live right now.",
+  "@editorSafetyHold": {
+    "description": "Shown when publishing or resuming is refused while a person reviews the action."
+  },
   "editorSave": "Save draft",
   "@editorSave": {
     "description": "Button that saves the action as a private draft."
@@ -988,9 +1066,9 @@
       }
     }
   },
-  "editorPublishConfirmBody": "It goes live for everyone right away. You can pause it later.",
+  "editorPublishConfirmBody": "Everyone will be able to see it, and its details can't change after that. You can pause it at any time.",
   "@editorPublishConfirmBody": {
-    "description": "Body of the publish confirmation dialog."
+    "description": "Body of the publish confirmation. Says nothing about when it opens, because the action can have a later opening date."
   },
   "editorPublishConfirm": "Publish now",
   "@editorPublishConfirm": {
@@ -999,10 +1077,6 @@
   "editorSaved": "Draft saved.",
   "@editorSaved": {
     "description": "Shown after saving a draft."
-  },
-  "editorPublished": "It's live.",
-  "@editorPublished": {
-    "description": "Shown after publishing."
   },
   "editorFundFirst": "Fund the reward to publish this action.",
   "@editorFundFirst": {

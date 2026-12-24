@@ -13,11 +13,20 @@ use verily_api::DraftRecurrence;
 use verily_api::DraftSchedule;
 use verily_shared::Timestamp;
 
+use super::budget;
+use super::problems::Issue;
+use super::problems::Problem;
+use super::problems::Problems;
+use super::problems::Spot;
 use crate::chrome;
-use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::state::remember;
 use crate::theme;
+
+/// The most times one reward can be paid.
+const MAX_PAYOUTS: i64 = 2048;
+/// The most times one person can win it.
+const MAX_WINS: i64 = 365;
 
 #[derive(Clone, Copy)]
 pub(super) struct Schedule {
@@ -89,83 +98,98 @@ impl Schedule {
 		self.pending.get() || self.funding.get() != DraftFunding::Editable
 	}
 
-	pub fn can_fund(self, amount: &str, l10n: &L10n) -> bool {
+	pub fn can_fund(self, amount: &str) -> bool {
 		!self.pending.get()
 			&& self.funding.get() != DraftFunding::Locked
 			&& self.saved.get().is_some_and(|(saved, terms)| {
 				!saved.is_empty()
 					&& amount == saved
-					&& self.input(true, l10n).as_ref() == Ok(&terms)
+					&& self.terms(amount, false).as_ref() == Ok(&terms)
 			})
 	}
 
-	pub fn for_save(self, rewarded: bool, l10n: &L10n) -> Result<DraftSchedule, String> {
-		let input = self.input(rewarded, l10n)?;
-		// Only new saves require a full hour. A previously saved pool can
-		// still be funded during its final hour.
-		if let Some(expiry) = &input.expires_at {
-			let expiry = expiry
-				.parse::<Timestamp>()
-				.map_err(|_| l10n.editor_schedule_dates().to_owned())?;
-			let remaining = expiry
-				.timestamp_millis()
-				.saturating_sub(i64::try_from(now_ms()).unwrap_or(i64::MAX));
-			if remaining < 3_600_000 {
-				return Err(l10n.editor_reward_end_too_soon().to_owned());
-			}
-			if remaining > 365 * 86_400_000_i64 {
-				return Err(l10n.editor_reward_end_too_late().to_owned());
-			}
-		}
-		Ok(input)
-	}
-
-	fn input(self, rewarded: bool, l10n: &L10n) -> Result<DraftSchedule, String> {
-		let date_error = || l10n.editor_schedule_dates().to_owned();
-		let opens = date(&self.opens.get(), false).map_err(|()| date_error())?;
-		let closes = date(&self.closes.get(), true).map_err(|()| date_error())?;
-		if opens.zip(closes).is_some_and(|(start, end)| end <= start) {
-			return Err(l10n.editor_closes_before_opens().to_owned());
-		}
-		let capacity = self.capacity.get();
-		let max_verified_completions = if capacity.trim().is_empty() {
-			None
-		} else {
-			Some(
-				positive(&capacity, i64::MAX)
-					.ok_or_else(|| l10n.editor_whole_number_invalid().to_owned())?,
-			)
-		};
-		let mut schedule = DraftSchedule {
+	/// The terms for a reward of `amount`, or for none while that's blank.
+	/// Otherwise everything wrong with them, in the order the form asks.
+	///
+	/// Only `saving` needs a full hour before the reward ends. A previously
+	/// saved pool can still be funded during its final hour.
+	pub fn terms(self, amount: &str, saving: bool) -> Result<DraftSchedule, Vec<Problem>> {
+		let mut found = Vec::new();
+		let mut wrong = |spot, issue| found.push(Problem::new(spot, issue));
+		let mut terms = DraftSchedule {
 			recurrence: self.recurrence.get(),
 			time_zone: self.zone.get().trim().to_owned(),
-			max_verified_completions,
-			opens_at: opens.map(|d| d.to_rfc3339()),
-			closes_at: closes.map(|d| d.to_rfc3339()),
 			funding: self.funding.get(),
 			..DraftSchedule::default()
 		};
-		if schedule.time_zone.is_empty() || schedule.time_zone.len() > 64 {
-			return Err(l10n.editor_time_zone_help().to_owned());
+		if terms.time_zone.is_empty() {
+			wrong(Spot::TimeZone, Issue::Empty);
+		} else if terms.time_zone.len() > 64 {
+			wrong(Spot::TimeZone, Issue::TimeZone);
 		}
-		if rewarded {
-			schedule.max_payouts = positive(&self.payouts.get(), 2048)
-				.ok_or_else(|| l10n.editor_reward_max_payouts_invalid().to_owned())?;
-			let cap = schedule.max_payouts.min(365);
-			schedule.max_wins_per_account = positive(&self.wins.get(), cap)
-				.ok_or_else(|| l10n.editor_reward_max_wins_invalid(cap))?;
-			schedule.refund_delay_days = positive(&self.delay.get(), 30)
-				.filter(|days| *days >= 3)
-				.ok_or_else(|| l10n.editor_refund_range().to_owned())?;
-			let expiry = date(&self.expiry.get(), true)
-				.map_err(|()| date_error())?
-				.ok_or_else(date_error)?;
-			schedule.expires_at = Some(expiry.to_rfc3339());
+		let opens = date(&self.opens.get(), false);
+		let closes = date(&self.closes.get(), true);
+		if opens.is_err() {
+			wrong(Spot::Opens, Issue::Date);
 		}
-		Ok(schedule)
+		if closes.is_err() {
+			wrong(Spot::Closes, Issue::Date);
+		}
+		let (opens, closes) = (opens.ok().flatten(), closes.ok().flatten());
+		if opens.zip(closes).is_some_and(|(start, end)| end <= start) {
+			wrong(Spot::Closes, Issue::ClosesFirst);
+		}
+		terms.opens_at = opens.map(|at| at.to_rfc3339());
+		terms.closes_at = closes.map(|at| at.to_rfc3339());
+		let capacity = self.capacity.get();
+		if !capacity.trim().is_empty() {
+			terms.max_verified_completions = positive(&capacity, i64::MAX);
+			if terms.max_verified_completions.is_none() {
+				wrong(Spot::Capacity, Issue::WholeNumber);
+			}
+		}
+		if !amount.trim().is_empty() {
+			if let Err(issue) = budget::payout(amount) {
+				wrong(Spot::Amount, issue);
+			}
+			match self.payouts() {
+				Some(payouts) => terms.max_payouts = payouts,
+				None => wrong(Spot::Payouts, Issue::Payouts),
+			}
+			// While that's wrong, hold this to the most any number would allow.
+			let most = self.payouts().unwrap_or(MAX_PAYOUTS).min(MAX_WINS);
+			match positive(&self.wins.get(), most) {
+				Some(wins) => terms.max_wins_per_account = wins,
+				None => wrong(Spot::Wins, Issue::Wins { most }),
+			}
+			let expiry = date(&self.expiry.get(), true);
+			terms.expires_at = expiry.ok().flatten().map(|at| at.to_rfc3339());
+			let issue = match expiry {
+				Err(()) => Some(Issue::Date),
+				Ok(None) => Some(Issue::Empty),
+				Ok(Some(expiry)) if saving => too_near_or_far(expiry),
+				Ok(Some(_)) => None,
+			};
+			if let Some(issue) = issue {
+				wrong(Spot::Ends, issue);
+			}
+			match positive(&self.delay.get(), 30).filter(|days| *days >= 3) {
+				Some(days) => terms.refund_delay_days = days,
+				None => wrong(Spot::Refund, Issue::Refund),
+			}
+		}
+		if found.is_empty() {
+			Ok(terms)
+		} else {
+			Err(found)
+		}
 	}
 
-	pub fn timing(self) -> Element {
+	fn payouts(self) -> Option<i64> {
+		positive(&self.payouts.get(), MAX_PAYOUTS)
+	}
+
+	pub fn timing(self, problems: Problems) -> Element {
 		let l10n = use_l10n();
 		let choice = |value, label: &'static str, seed| {
 			chrome::Choice::builder()
@@ -181,6 +205,9 @@ impl Schedule {
 									.get()
 									.map_or_else(|| "UTC".to_owned(), |(_, saved)| saved.time_zone),
 							);
+						}
+						if value == DraftRecurrence::Once {
+							problems.clear(Spot::TimeZone);
 						}
 						self.recurrence.set(value);
 					}
@@ -201,35 +228,45 @@ impl Schedule {
 				.with((self.recurrence.get() == DraftRecurrence::Daily).then(|| {
 					View()
 						.class(theme::STACK)
-						.child(self.field(l10n.editor_time_zone_label(), self.zone, 303))
+						.child(self.field(Spot::TimeZone, self.zone, problems))
 						.child(chrome::Muted(l10n.editor_time_zone_help()))
 				}))
 				.with(chrome::Muted(l10n.editor_schedule_dates()))
-				.with(self.field(l10n.editor_opens_label(), self.opens, 304))
-				.with(self.field(l10n.editor_closes_label(), self.closes, 305))
-				.with(self.field(l10n.editor_max_completions_label(), self.capacity, 306)),
+				.with(self.field(Spot::Opens, self.opens, problems))
+				.with(self.field(Spot::Closes, self.closes, problems))
+				.with(self.field(Spot::Capacity, self.capacity, problems)),
 		)
 	}
 
-	pub fn reward(self) -> Element {
+	/// The terms of a reward of `amount`, and what it costs in total.
+	pub fn reward(self, amount: &str, problems: Problems) -> Element {
 		let l10n = use_l10n();
 		View()
 			.class(theme::STACK)
-			.child(self.field(l10n.editor_reward_max_payouts_label(), self.payouts, 307))
-			.child(self.field(l10n.editor_reward_max_wins_label(), self.wins, 308))
-			.child(self.field(l10n.editor_reward_ends_label(), self.expiry, 309))
-			.child(self.field(l10n.editor_reward_refund_semantic(), self.delay, 310))
+			.child(self.field(Spot::Payouts, self.payouts, problems))
+			.child(budget::line(amount, self.payouts()))
+			.child(self.field(Spot::Wins, self.wins, problems))
+			.child(self.field(Spot::Ends, self.expiry, problems))
+			.child(self.field(Spot::Refund, self.delay, problems))
 			.child(chrome::Muted(l10n.editor_refund_range()))
 	}
 
-	fn field(self, label: &'static str, value: RwSignal<String>, seed: i64) -> Element {
-		chrome::Field::builder()
-			.label(label)
-			.value(value.get())
-			.disabled(self.locked())
-			.on_change(move |next| value.set(next.to_owned()))
-			.seed(seed)
-			.build()
+	fn field(self, spot: Spot, value: RwSignal<String>, problems: Problems) -> Element {
+		problems.field(spot, value.get(), self.locked(), move |next| {
+			value.set(next.to_owned());
+		})
+	}
+}
+
+/// A new reward has to run for at least an hour, and at most a year.
+fn too_near_or_far(expiry: Timestamp) -> Option<Issue> {
+	let remaining = expiry
+		.timestamp_millis()
+		.saturating_sub(i64::try_from(now_ms()).unwrap_or(i64::MAX));
+	if remaining < 3_600_000 {
+		Some(Issue::EndsTooSoon)
+	} else {
+		(remaining > 365 * 86_400_000_i64).then_some(Issue::EndsTooLate)
 	}
 }
 
@@ -272,25 +309,105 @@ mod tests {
 	#[test]
 	fn loaded_terms_are_fundable_only_until_the_form_changes() {
 		leptoskit::reactive::Owner::new().with(|| {
-			let l10n = L10n::new(&[]);
 			let editor = Schedule::new("test");
-			let mut terms = editor.for_save(true, &l10n).unwrap();
+			let mut terms = editor.terms("2.5", true).unwrap();
 			terms.recurrence = DraftRecurrence::Daily;
 			terms.time_zone = "Europe/London".to_owned();
 			terms.max_verified_completions = Some(20);
 			terms.max_wins_per_account = 5;
 			editor.load("2.5".to_owned(), terms.clone());
-			assert_eq!(editor.for_save(true, &l10n), Ok(terms.clone()));
-			assert!(editor.can_fund("2.5", &l10n));
-			assert!(!editor.can_fund("3", &l10n));
+			assert_eq!(editor.terms("2.5", true), Ok(terms.clone()));
+			assert!(editor.can_fund("2.5"));
+			assert!(!editor.can_fund("3"));
 			editor.payouts.set("4".to_owned());
-			assert!(editor.for_save(true, &l10n).is_err());
+			assert_eq!(
+				editor.terms("2.5", true),
+				Err(vec![Problem::new(Spot::Wins, Issue::Wins { most: 4 })])
+			);
 			editor.payouts.set("6".to_owned());
-			assert!(!editor.can_fund("2.5", &l10n));
+			assert!(!editor.can_fund("2.5"));
 			terms.funding = DraftFunding::Locked;
 			editor.load("2.5".to_owned(), terms);
 			assert!(editor.locked());
-			assert!(!editor.can_fund("2.5", &l10n));
+			assert!(!editor.can_fund("2.5"));
+		});
+	}
+
+	#[test]
+	fn the_terms_report_everything_wrong_with_them_in_page_order() {
+		leptoskit::reactive::Owner::new().with(|| {
+			let editor = Schedule::new("test");
+			let found = |amount: &str| {
+				editor
+					.terms(amount, true)
+					.err()
+					.unwrap_or_default()
+					.into_iter()
+					.map(|problem| (problem.spot, problem.issue))
+					.collect::<Vec<_>>()
+			};
+			let ends_in = |seconds: u64| {
+				let at = i64::try_from(now_ms() / 1000 + seconds).unwrap();
+				let at = Timestamp::from_timestamp(at, 0).unwrap();
+				editor
+					.expiry
+					.set(at.format("%Y-%m-%d %H:%M:%S").to_string());
+			};
+			assert_eq!(found(""), []);
+			assert_eq!(found("2.5"), []);
+
+			editor.zone.set("x".repeat(65));
+			editor.opens.set("soon".into());
+			editor.closes.set("2030-02-30".into());
+			editor.capacity.set("0".into());
+			editor.payouts.set("2049".into());
+			editor.wins.set("366".into());
+			editor.expiry.set(" ".into());
+			editor.delay.set("2".into());
+			let timing = [
+				(Spot::TimeZone, Issue::TimeZone),
+				(Spot::Opens, Issue::Date),
+				(Spot::Closes, Issue::Date),
+				(Spot::Capacity, Issue::WholeNumber),
+			];
+			// Without a reward, its terms aren't asked for.
+			assert_eq!(found(" "), timing);
+			let reward = [
+				(Spot::Amount, Issue::Amount),
+				(Spot::Payouts, Issue::Payouts),
+				(Spot::Wins, Issue::Wins { most: 365 }),
+				(Spot::Ends, Issue::Empty),
+				(Spot::Refund, Issue::Refund),
+			];
+			assert_eq!(found("two"), [&timing[..], &reward[..]].concat());
+
+			editor.zone.set("UTC".into());
+			editor.opens.set("2030-06-12".into());
+			editor.closes.set("2030-06-11".into());
+			editor.capacity.set(String::new());
+			editor.payouts.set("2048".into());
+			editor.wins.set("365".into());
+			ends_in(60);
+			assert_eq!(
+				editor.terms("1", false).unwrap_err().len(),
+				2,
+				"a saved reward can be funded in its last hour"
+			);
+			assert_eq!(
+				found("1000000.1"),
+				[
+					(Spot::Closes, Issue::ClosesFirst),
+					(Spot::Amount, Issue::AmountTooLarge),
+					(Spot::Ends, Issue::EndsTooSoon),
+					(Spot::Refund, Issue::Refund),
+				]
+			);
+			editor.closes.set(String::new());
+			editor.delay.set("30".into());
+			ends_in(366 * 86_400);
+			assert_eq!(found("1000000"), [(Spot::Ends, Issue::EndsTooLate)]);
+			ends_in(364 * 86_400);
+			assert_eq!(found("1000000"), []);
 		});
 	}
 
