@@ -1088,6 +1088,21 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 		webhook_key.into(),
 		base64::engine::general_purpose::STANDARD.encode([0xfb; 32]),
 	);
+	// The abuse gate is on in production, and needs a secret of its own.
+	let no_abuse_secret = verily_backend::Backend::from_env_map(
+		rewards.clone(),
+		verification.clone(),
+		None,
+		None,
+		&b2_env,
+		true,
+	);
+	let refusal = no_abuse_secret.err().unwrap().to_string();
+	assert!(refusal.contains("VERILY_ABUSE_RISK_SALT"));
+	b2_env.insert(
+		"VERILY_ABUSE_RISK_SALT".into(),
+		base64::engine::general_purpose::STANDARD.encode([0x5c; 32]),
+	);
 	let prod_no_signer = verily_backend::Backend::from_env_map(
 		rewards.clone(),
 		verification.clone(),
@@ -1098,6 +1113,7 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 	)
 	.unwrap();
 	assert!(prod_no_signer.receipt_signer.is_none());
+	assert!(prod_no_signer.abuse_gate.is_some());
 
 	// Providing a real 32-byte base64url Ed25519 seed enables receipt signing.
 	let key_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x2a_u8; 32]);

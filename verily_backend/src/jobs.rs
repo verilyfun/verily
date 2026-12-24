@@ -989,7 +989,7 @@ pub async fn ask_partner(
 	else {
 		return Ok(());
 	};
-	let response = match external::pull_target(db, &backend.0, &row).await {
+	let response = match external::pull_target(db, &row).await {
 		Ok((attempt, app, link)) if row.created_at + PULL_LIFETIME > Utc::now() => {
 			let keys = job_webhook_keys(&backend.0.webhook_master, &app)
 				.ok_or_else(|| rpc::Error::retry("webhooksUnavailable"))?;
@@ -1043,7 +1043,7 @@ async fn finish_pull(
 	let tx = db.begin_serializable().await?;
 	let mut status = "failed";
 	let mut decision = None;
-	match external::pull_target(&tx, &backend.0, row).await {
+	match external::pull_target(&tx, row).await {
 		Ok((attempt, app, link)) => {
 			if row.created_at + PULL_LIFETIME <= Utc::now() {
 				status = "rejected";
@@ -1116,7 +1116,7 @@ pub async fn run_pull_check_sweep(db: &Db, backend: &BackendHandle) -> Result<us
 	let mut checked = 0;
 	for row in pending {
 		if row.created_at > cutoff {
-			match external::pull_target(db, &backend.0, &row).await {
+			match external::pull_target(db, &row).await {
 				Ok(_) => continue,
 				Err(error) if error.status() >= 500 || error.is_contended() => {
 					return Err(DbError::Query(Box::new(error)));

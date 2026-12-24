@@ -18,6 +18,7 @@
 	reason = "every operation fails with an rpc::Error carrying a stable code"
 )]
 
+mod abuse;
 mod account;
 mod apps;
 mod attempts;
@@ -65,6 +66,7 @@ use verily_verification::storage::EvidenceStore;
 use verily_verification::storage::StorageConfig;
 use verily_verification::storage::StorageError;
 
+pub use abuse::AbuseGate;
 pub use account::close_account;
 pub use account::create_wallet_link_challenge;
 pub use account::link_payout_wallet;
@@ -121,13 +123,10 @@ pub use external::request_app_verification;
 pub use moderation::appeal_moderation;
 pub use moderation::get_moderation_case;
 pub use moderation::is_action_safety_held;
-pub use moderation::is_subject_blocked;
 pub use moderation::list_moderation_queue;
 pub use moderation::list_my_appeals;
 pub use moderation::list_my_moderation_cases;
 pub use moderation::list_review_appeals;
-pub use moderation::pseudonymize_subject;
-pub use moderation::record_abuse_risk;
 pub use moderation::report_content;
 pub use moderation::reserve_inference_call;
 pub use moderation::resolve_appeal;
@@ -188,8 +187,9 @@ pub struct Backend {
 	/// `None` in production when `VERILY_RECEIPT_SIGNING_PRIVATE_KEY` is unset (never signs with dev keys).
 	pub receipt_signer: Option<Arc<ReceiptSigner>>,
 	pub(crate) webhook_master: WebhookMaster,
-	/// HMAC salt for pseudonymizing accounts/devices in abuse-risk rows.
-	pub abuse_salt: Vec<u8>,
+	/// Refuses replayed proof and holds suspicious proof for a person. `None`
+	/// where it is switched off.
+	pub abuse_gate: Option<AbuseGate>,
 }
 
 impl Backend {
@@ -336,13 +336,8 @@ impl Backend {
 		)
 		.map_err(StorageError::Config)?;
 
-		let abuse_salt = env_map
-			.get("VERILY_ABUSE_RISK_SALT")
-			.filter(|s| !s.trim().is_empty())
-			.map_or_else(
-				|| b"verily-dev-abuse-salt".to_vec(),
-				|s| s.as_bytes().to_vec(),
-			);
+		let abuse_gate =
+			AbuseGate::configured(env_map, is_production).map_err(StorageError::Config)?;
 
 		Ok(Self {
 			rewards,
@@ -358,7 +353,7 @@ impl Backend {
 			draft_generator,
 			receipt_signer,
 			webhook_master,
-			abuse_salt,
+			abuse_gate,
 		})
 	}
 
@@ -392,7 +387,7 @@ impl Backend {
 			draft_generator: Arc::new(ActionDraftGenerator::new(None)),
 			receipt_signer: Some(Arc::new(ReceiptSigner::development())),
 			webhook_master: WebhookMaster::development(),
-			abuse_salt: b"verily-test-abuse-salt".to_vec(),
+			abuse_gate: None,
 		}
 	}
 }

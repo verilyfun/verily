@@ -618,6 +618,7 @@ pub async fn submit_media_proof(
 		decision.3,
 	)
 	.await?;
+	super::abuse::screen(cx.tx(), backend, &attempt, evidence.id).await?;
 
 	Ok(ProofReceipt {
 		digest_hex: digest,
@@ -821,6 +822,19 @@ struct StoredLocationObservation {
 	captured_at_ms: i64,
 }
 
+/// The observation in a location's manifest, before or after its signature
+/// was attached.
+fn stored_observation(manifest: &str) -> Option<StoredLocationObservation> {
+	let signed = serde_json::from_str::<SignedLocation>(manifest).ok();
+	let observation = signed.as_ref().map_or(manifest, |s| s.observation.as_str());
+	serde_json::from_str(observation).ok()
+}
+
+/// Latitude and longitude from a location's manifest.
+pub(super) fn observed_location(manifest: &str) -> Option<(f64, f64)> {
+	stored_observation(manifest).map(|place| (place.latitude, place.longitude))
+}
+
 /// Evaluates a live device GPS fix against the action's geofence, accuracy,
 /// freshness, and implausible-travel rules via [`verily_verification::location::decide`].
 ///
@@ -1003,9 +1017,7 @@ async fn previous_location_observation(
 			let Some(raw) = row.capture_manifest.as_deref() else {
 				continue;
 			};
-			let signed = serde_json::from_str::<SignedLocation>(raw).ok();
-			let observation = signed.as_ref().map_or(raw, |s| s.observation.as_str());
-			let Ok(parsed) = serde_json::from_str::<StoredLocationObservation>(observation) else {
+			let Some(parsed) = stored_observation(raw) else {
 				continue;
 			};
 			let Some(ts) = DateTime::from_timestamp_millis(parsed.captured_at_ms) else {
@@ -1502,7 +1514,7 @@ async fn settle_in_transaction(
 	{
 		super::external::requirement(&requirements)?;
 	}
-	let mut decisions = Vec::new();
+	let mut latest = Vec::new();
 	for requirement in requirements
 		.iter()
 		.filter(|requirement| requirement.is_required)
@@ -1527,8 +1539,9 @@ async fn settle_in_transaction(
 		{
 			return Err(rpc::Error::conflict("reviewClosed"));
 		}
-		decisions.push(latest_decision(connection, id).await?);
+		latest.push(decision_history(id).first(connection).await.map_err(db)?);
 	}
+	let decisions = super::abuse::authorize(connection, backend, &latest).await?;
 
 	let now = Utc::now();
 	let status = if decisions
@@ -1549,7 +1562,7 @@ async fn settle_in_transaction(
 		AttemptStatus::CapacityReached
 	} else {
 		if appeal.is_none() {
-			super::moderation::check_safety(connection, backend, attempt).await?;
+			super::moderation::check_safety(connection, attempt).await?;
 		}
 		action.verified_completions += 1;
 		action.updated_at = now;
@@ -1827,7 +1840,7 @@ pub(super) const fn decision_name(status: EvidenceDecisionStatus) -> &'static st
 	}
 }
 
-fn decision_status(value: &str) -> Option<EvidenceDecisionStatus> {
+pub(super) fn decision_status(value: &str) -> Option<EvidenceDecisionStatus> {
 	match value {
 		"accepted" => Some(EvidenceDecisionStatus::Accepted),
 		"rejected" => Some(EvidenceDecisionStatus::Rejected),
