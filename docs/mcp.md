@@ -85,7 +85,7 @@ connection, and is also there as the `create_a_rewarded_action` prompt and the
 | Pause or resume an action                      | The agent prepares it, your phone confirms |
 | Read, check, list, or withdraw its own request | The agent alone                            |
 | Fund a reward, link a wallet                   | Only you, in Verily on Android for now     |
-| End a reward early, take back what is left     | Not in Verily yet                          |
+| End a reward early, take back what is left     | Only you, in Verily on Android for now     |
 | Make venue codes, decide appeals               | Only you, in Verily                        |
 | Decide proof that needs a second look          | Verily's reviewers                         |
 | Take part in an action                         | Only you, live on your phone               |
