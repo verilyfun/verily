@@ -48,6 +48,22 @@ pub struct PreviousObservation {
 }
 
 impl LocationPolicy {
+	/// How long a position can contradict another. Nobody needs longer to get
+	/// anywhere on Earth, so older ones say nothing about the journey.
+	#[must_use]
+	pub fn longest_journey(self) -> Duration {
+		/// Half the way around, a little generously.
+		const FARTHEST_METERS: f64 = 20_050_000.0;
+		Duration::from_secs_f64(FARTHEST_METERS / self.maximum_plausible_speed_meters_per_second)
+	}
+
+	/// How long ago the server can have received a position that contradicts
+	/// one it receives now, with the phone's time for each as wrong as allowed.
+	#[must_use]
+	pub fn lookback(self) -> Duration {
+		self.longest_journey() + self.maximum_age + self.future_tolerance
+	}
+
 	/// `others` are the person's other recent positions, in any order. Real
 	/// travel is possible between every two of them, so one that isn't is
 	/// enough. An older position can't be hidden behind a newer one.
@@ -214,5 +230,32 @@ mod tests {
 		)
 		.unwrap();
 		assert_eq!(outside.reason_code, "outside_geofence");
+	}
+
+	#[test]
+	fn no_position_from_before_the_longest_journey_contradicts_another() {
+		let policy = LocationPolicy::default();
+		let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+		let current = Observation {
+			accuracy_meters: 8.0,
+			captured_at: now,
+		};
+		let farthest = |captured_at| PreviousObservation {
+			distance_meters: 20_037_508.0,
+			accuracy_meters: 8.0,
+			captured_at,
+		};
+		let journey = policy.longest_journey();
+		let hour = Duration::from_secs(60 * 60);
+		let long_ago = farthest(now - journey);
+		assert_eq!(
+			policy.evaluate(now, current, &[long_ago]),
+			LocationRisk::None
+		);
+		assert_eq!(
+			policy.evaluate(now, current, &[long_ago, farthest(now - journey + hour)]),
+			LocationRisk::ImplausibleTravel
+		);
+		assert!(policy.lookback() < hour * 19);
 	}
 }

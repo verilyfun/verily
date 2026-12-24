@@ -634,12 +634,14 @@ new window with a new challenge.
   place or try made-up positions. A check that is too vague or badly timed is
   refused before the distance counts, so it doesn't use one up.
 - The answer never says how far away the place is.
-- `capture_windows` keeps the refused position and the reason, both private.
-  The travel check compares a check inside the area with every recent position
-  of that person, refused ones included unless their time was wrong. If any is
-  too far away for the time between the two, a person looks at the proof. A
-  made-up position near the place therefore can't hide where the person was
-  before.
+- `capture_windows` keeps the position of every check and the reason a check
+  was refused, both private. The travel check compares a check inside the area
+  with every other position of that person from the last 19 hours, refused ones
+  included unless their time was wrong. Nobody needs longer to reach any place
+  on Earth. If one is too far away for the time between the two, a person looks
+  at the proof. A made-up position near the place therefore can't hide where the
+  person was before, and neither can opening many attempts. A person also looks
+  when someone took more than 100 checks in that time.
 - A simulated position is still refused outright, and the position that counts
   is still signed by the phone.
 

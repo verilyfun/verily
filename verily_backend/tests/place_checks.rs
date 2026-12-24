@@ -202,6 +202,27 @@ async fn the_fifth_check_outside_the_place_is_final() {
 	assert_eq!(visit.complete().await.status, AttemptStatus::Rejected);
 }
 
+/// The journey is found however many attempts were opened since.
+#[tokio::test]
+async fn empty_attempts_never_push_a_position_out_of_view() {
+	let world = world().await;
+	let london = action_at(&world, LONDON).await;
+	let new_york = action_at(&world, NEW_YORK).await;
+	let ada = world.person("ada@example.com").await;
+
+	let visit = Visit::begin(&world, &ada, &london).await;
+	assert!(matches!(visit.check(LONDON).await, PlaceCheck::Stored(_)));
+	assert_eq!(visit.complete().await.status, AttemptStatus::Verified);
+	for _ in 0..30 {
+		let elsewhere = action_at(&world, LONDON).await;
+		Visit::begin(&world, &ada, &elsewhere).await;
+	}
+
+	let visit = Visit::begin(&world, &ada, &new_york).await;
+	assert!(matches!(visit.check(NEW_YORK).await, PlaceCheck::Stored(_)));
+	assert_eq!(visit.complete().await.status, AttemptStatus::PendingReview);
+}
+
 /// Without this, a made-up check just outside New York would make the next
 /// one inside it look like a short walk.
 #[tokio::test]

@@ -85,6 +85,9 @@ const WINDOWS_PER_HOUR: u64 = 10;
 /// one is final. Each answer tells inside from outside, so more of them would
 /// help someone guess where the exact place is.
 const CHECKS_OUTSIDE: u32 = 5;
+/// The most place checks to compare a new one with. Nobody takes as many in the
+/// time that a journey needs, so a person looks at proof from someone who did.
+const MOST_CHECKS: usize = 100;
 /// Confidence a model must reach when one is configured. The default
 /// verifier is a person, so this only matters in a model mode.
 const MIN_CONFIDENCE: f64 = 0.7;
@@ -809,7 +812,8 @@ pub async fn submit_qr_proof(
 	})
 }
 
-// Keep the exact observation bytes for travel checks when attaching a signature.
+// Keep the exact observation bytes, which the proof's digest covers, when
+// attaching a signature.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SignedLocation {
 	observation: String,
@@ -926,9 +930,12 @@ pub async fn submit_location_proof(
 
 	let decision = match (target_coords, radius_meters) {
 		(Some(target), Some(radius)) if radius > 0.0 => {
-			let others = other_positions(cx.tx(), participant, (latitude, longitude)).await?;
-			verily_verification::location::decide(
-				verily_verification::location::LocationPolicy::default(),
+			let policy = verily_verification::location::LocationPolicy::default();
+			let since = now - policy.lookback();
+			let others =
+				other_positions(cx.tx(), participant, since, (latitude, longitude)).await?;
+			let decision = verily_verification::location::decide(
+				policy,
 				now,
 				verily_verification::location::Observation {
 					accuracy_meters,
@@ -939,7 +946,17 @@ pub async fn submit_location_proof(
 				radius,
 				&others,
 			)
-			.map_err(|_| rpc::Error::invalid("invalidLocation"))?
+			.map_err(|_| rpc::Error::invalid("invalidLocation"))?;
+			if decision.status == EvidenceDecisionStatus::Accepted && others.len() > MOST_CHECKS {
+				verily_verification::location::LocationDecision {
+					status: EvidenceDecisionStatus::ManualReview,
+					verifier_type: "location-risk",
+					reason_code: "location_travel_needs_review",
+					summary: "A person will check this proof.",
+				}
+			} else {
+				decision
+			}
 		}
 		_ => verily_verification::location::LocationDecision {
 			status: EvidenceDecisionStatus::ManualReview,
@@ -954,10 +971,11 @@ pub async fn submit_location_proof(
 
 	window.consumed_at = Some(now);
 	window.sha256_digest = Some(digest.clone());
+	// A position without a trustworthy time says nothing about travel.
+	window.place_observation =
+		(!matches!(retry, Some(PlaceRetry::TooOld | PlaceRetry::PhoneClock)))
+			.then(|| manifest_json.clone());
 	if let Some(retry) = retry {
-		// A position without a trustworthy time says nothing about travel.
-		window.place_observation = (!matches!(retry, PlaceRetry::TooOld | PlaceRetry::PhoneClock))
-			.then_some(manifest_json);
 		window.place_reason = Some(decision.reason_code.to_owned());
 		window.save(cx.tx()).await.map_err(db)?;
 		return Ok(PlaceCheck::Again(retry));
@@ -1035,52 +1053,32 @@ async fn refused_checks(
 		.map_err(db)
 }
 
-/// The person's other recent positions, from proof and from checks that
-/// didn't count, with how far each is from `current_coords`.
+/// The person's other positions since `since`, whether their checks counted or
+/// not, with how far each is from `current_coords`. One more than
+/// [`MOST_CHECKS`] means that there are too many to know them all.
 async fn other_positions(
 	connection: &impl Read,
 	participant: Id<AuthAccount>,
+	since: DateTime<Utc>,
 	current_coords: (f64, f64),
 ) -> Result<Vec<verily_verification::location::PreviousObservation>, rpc::Error> {
-	let mut observations: Vec<StoredLocationObservation> = CaptureWindowRow::query()
-		.filter(|row| row.participant_id.eq(participant) & row.place_observation.is_not_null())
-		.order_by(|row| row.opened_at.desc())
-		.limit(50)
-		.all(connection)
-		.await
-		.map_err(db)?
-		.iter()
-		.filter_map(|window| serde_json::from_str(window.place_observation.as_deref()?).ok())
-		.collect();
-	let attempts = Attempt::query()
-		.filter(|row| row.participant_id.eq(participant))
-		.order_by(|row| row.started_at.desc())
-		.limit(25)
+	let windows = CaptureWindowRow::query()
+		.filter(|row| {
+			row.participant_id.eq(participant)
+				& row.consumed_at.gt(since)
+				& row.place_observation.is_not_null()
+		})
+		.order_by(|row| row.consumed_at.desc())
+		.limit(MOST_CHECKS as u64 + 1)
 		.all(connection)
 		.await
 		.map_err(db)?;
-	let location_kind = name(&ActionRequirementKind::Location);
-	for attempt in attempts {
-		let rows = Evidence::query()
-			.filter(|row| row.attempt_id.eq(attempt.id) & row.kind.eq(location_kind.clone()))
-			.order_by(|row| row.captured_at.desc())
-			.limit(5)
-			.all(connection)
-			.await
-			.map_err(db)?;
-		for row in rows {
-			let Some(raw) = row.capture_manifest.as_deref() else {
-				continue;
-			};
-			let signed = serde_json::from_str::<SignedLocation>(raw).ok();
-			let observation = signed.as_ref().map_or(raw, |s| s.observation.as_str());
-			observations.extend(serde_json::from_str::<StoredLocationObservation>(
-				observation,
-			));
-		}
-	}
-	Ok(observations
-		.into_iter()
+	Ok(windows
+		.iter()
+		.filter_map(|window| {
+			serde_json::from_str::<StoredLocationObservation>(window.place_observation.as_deref()?)
+				.ok()
+		})
 		.filter_map(|other| {
 			Some(verily_verification::location::PreviousObservation {
 				distance_meters: super::catalogue::haversine_meters(
