@@ -200,8 +200,22 @@ code instead. It moves nothing, and staging and production refuse it.
 `SolanaGateway` (`verily_rewards/src/chain.rs`) is built directly
 on `pina-rs/solana_kit` and `verily_rewards::custody` (Google Cloud KMS
 Ed25519 in staging/production, devnet-only local keypairs in development).
-Startup (`verily_rewards/src/config.rs`) validates the config
-before the server accepts traffic; any failure stops startup.
+Startup (`verily_rewards/src/config.rs`) validates the settings
+before the server accepts traffic, and an invalid one stops startup. The server
+then asks the network and the keys themselves, in the background
+(`verily_rewards/src/startup.rs`).
+
+Rewards stay off until those answers are right: nobody can fund one, and nothing
+is paid out. The rest of the server works meanwhile. The log tells the two
+reasons apart:
+
+- **No answer** is a warning (`rewards are off for now`), and from the sixth
+  time on an error. The server asks again after 5 seconds, then after ever longer
+  waits of up to 5 minutes.
+- **A wrong answer** is an error (`rewards are off until their configuration is
+  corrected`). Someone has to correct a setting, a permission in Google Cloud, or
+  the deployed program. The server asks again every hour. A changed setting needs
+  a restart.
 
 ### Keys
 
@@ -251,7 +265,7 @@ enabling it is a reviewed, deliberate deployment change, not a default.
 - **At startup**, at `finalized`: the RPC endpoint's genesis hash is the
   cluster's pinned hash, the escrow program account is executable, and the
   reward mint is a classic SPL Token mint (owner, exact size, initialized)
-  with the expected decimals. Mints come only from the per-cluster allow-list
+  with the expected decimals. Each signing key must sign a fresh challenge. Mints come only from the per-cluster allow-list
   (devnet and mainnet USDC); a pool for another mint or cluster is refused.
 - **Funding**, at `finalized`, because a published reward cannot be taken back
   from participants if its funding block were dropped: the escrow is read at

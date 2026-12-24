@@ -27,7 +27,10 @@ pub mod decide;
 pub mod gateway;
 pub mod ops;
 pub mod schema;
+pub mod startup;
 pub mod store;
+#[cfg(test)]
+mod stub;
 
 leptoskit_db::packs!(leptoskit_rpc);
 
@@ -41,6 +44,7 @@ pub use decide::{
 };
 pub use gateway::{Gateway, PlantedGateway, RawAccount};
 pub use ops::RewardsHandle;
+pub use startup::StartupFailure;
 pub use store::{
 	ReservedPayout, RewardsError, accept_review, confirm_funding, create_action,
 	ensure_can_go_live, link_payout_wallet, prepare_funding, publish_action, release_payout,
