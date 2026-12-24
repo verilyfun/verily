@@ -1512,28 +1512,36 @@ pub async fn complete_attempt(
 	})
 }
 
-/// Whether an automatic check of one of these proofs can still answer.
-/// Without a model or a local check, only a person can.
-async fn still_checking(
+/// What an attempt with undecided proof waits for: an automatic check that can
+/// still answer, or else a person. Without a model or a local check, only a
+/// person can, and an appeal is always a person's to decide.
+async fn waiting_for(
 	connection: &impl Read,
 	backend: &Backend,
 	attempt: &Attempt,
 	requirements: &[ActionRequirementView],
-) -> rpc::Result<bool> {
+	appeal: Option<&super::moderation::AppealProofs>,
+) -> rpc::Result<AttemptStatus> {
 	let manual = backend.verification.config().mode == VerifierMode::ManualReview;
-	if !requirements
-		.iter()
-		.any(|rule| is_media(rule.kind) && (!manual || rule.local_check.is_some()))
+	if appeal.is_some()
+		|| !requirements
+			.iter()
+			.any(|rule| is_media(rule.kind) && (!manual || rule.local_check.is_some()))
 	{
-		return Ok(false);
+		return Ok(AttemptStatus::PendingReview);
 	}
-	EvidenceVerificationJobRow::query()
+	let checking = EvidenceVerificationJobRow::query()
 		.filter(|row| {
 			row.attempt_id.eq(attempt.id) & (row.status.eq("queued") | row.status.eq("running"))
 		})
 		.exists(connection)
 		.await
-		.map_err(db)
+		.map_err(db)?;
+	Ok(if checking {
+		AttemptStatus::Verifying
+	} else {
+		AttemptStatus::PendingReview
+	})
 }
 
 /// Moves an attempt that is collecting evidence or pending review to where
@@ -1683,11 +1691,7 @@ async fn settle_in_transaction(
 		.iter()
 		.any(|decision| decision != &Some(EvidenceDecisionStatus::Accepted))
 	{
-		if appeal.is_none() && still_checking(connection, backend, attempt, &requirements).await? {
-			AttemptStatus::Verifying
-		} else {
-			AttemptStatus::PendingReview
-		}
+		waiting_for(connection, backend, attempt, &requirements, appeal).await?
 	} else if action
 		.max_verified_completions
 		.is_some_and(|limit| action.verified_completions >= limit)
