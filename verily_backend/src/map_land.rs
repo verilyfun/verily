@@ -52,6 +52,8 @@ const OPEN_FREE_MAP: &str = "https://tiles.openfreemap.org/planet";
 
 /// Squares fetched at once. The rest wait their turn.
 const FETCHES: usize = 8;
+/// The longest a square waits for its turn.
+const QUEUE: Duration = Duration::from_secs(10);
 /// The most one answer of the source may hold, unpacked.
 const MOST_BYTES: usize = 6 * 1024 * 1024;
 /// The most kept in memory.
@@ -73,6 +75,12 @@ pub enum LandError {
 	/// the place that was asked for.
 	#[error("the map's land source failed: {0}")]
 	Source(&'static str),
+	/// The source doesn't answer at all, or says that it can't right now.
+	#[error("the map's land source is down")]
+	Down,
+	/// Too many other squares are being fetched.
+	#[error("too many squares of the map's land were asked for at once")]
+	Busy,
 }
 
 /// The configured source cannot be used.
@@ -116,8 +124,11 @@ pub struct MapLand {
 	http: reqwest::Client,
 	/// The source's current address for a square, and since when.
 	address: tokio::sync::Mutex<Option<(Result<String, LandError>, Instant)>>,
+	/// When the source was last found to be down.
+	down: Mutex<Option<Instant>>,
 	shelf: Mutex<Shelf>,
 	fetches: Semaphore,
+	queue: Duration,
 	pause: Duration,
 }
 
@@ -150,8 +161,10 @@ impl MapLand {
 			source,
 			http,
 			address: tokio::sync::Mutex::new(None),
+			down: Mutex::default(),
 			shelf: Mutex::default(),
 			fetches: Semaphore::new(FETCHES),
+			queue: QUEUE,
 			pause: PAUSE,
 		})
 	}
@@ -188,16 +201,24 @@ impl MapLand {
 	}
 
 	async fn draw(&self, source: &Url, tile: Tile) -> Result<Bytes, LandError> {
-		let _turn = self
-			.fetches
-			.acquire()
+		let _turn = tokio::time::timeout(self.queue, self.fetches.acquire())
 			.await
+			.map_err(|_| LandError::Busy)?
 			.map_err(|_| LandError::Source("closed"))?;
+		// Whoever had the turn before may have found the source down.
+		if self.is_down() {
+			return Err(LandError::Down);
+		}
 		let data = self.fetch(source, tile).await?;
 		// A tile is someone else's data, so a panic over one stays here.
 		tokio::task::spawn_blocking(move || pack(&tile::geojson(tile, data)?))
 			.await
 			.map_err(|_| LandError::Source("an unreadable tile"))?
+	}
+
+	fn is_down(&self) -> bool {
+		let down = self.down.lock().unwrap_or_else(PoisonError::into_inner);
+		down.is_some_and(|since| since.elapsed() < self.pause)
 	}
 
 	fn slot(&self, tile: Tile) -> Arc<OnceCell<Answer>> {
@@ -254,9 +275,13 @@ impl MapLand {
 			Some(address) => self.get(address).await,
 			None => Err(LandError::Source("an address elsewhere")),
 		};
-		if data.is_err() {
+		if let Err(error) = &data {
 			// The planet it names may be gone.
 			*self.address.lock().await = None;
+			if *error == LandError::Down {
+				let mut down = self.down.lock().unwrap_or_else(PoisonError::into_inner);
+				*down = Some(Instant::now());
+			}
 		}
 		data
 	}
@@ -281,7 +306,7 @@ impl MapLand {
 	/// feature turns itself on for every client of this server, and the one
 	/// that reads evidence must see the bytes as they are stored.
 	async fn get(&self, address: Url) -> Result<Vec<u8>, LandError> {
-		let failed = |_| LandError::Source("no answer");
+		let failed = |_| LandError::Down;
 		let asked = self
 			.http
 			.get(address)
@@ -290,6 +315,8 @@ impl MapLand {
 		match response.status() {
 			StatusCode::OK => {}
 			StatusCode::NO_CONTENT => return Ok(Vec::new()),
+			StatusCode::TOO_MANY_REQUESTS => return Err(LandError::Down),
+			status if status.is_server_error() => return Err(LandError::Down),
 			_ => return Err(LandError::Source("refused")),
 		}
 		let mut data = Vec::new();
@@ -439,6 +466,17 @@ mod tests {
 			assert!(land.square(square).await.is_err());
 		}
 		assert!(land.shelf.lock().unwrap().squares.is_empty());
+	}
+
+	#[tokio::test]
+	async fn a_square_does_not_wait_forever_for_its_turn() {
+		let mut land = MapLand::from_env(&HashMap::new()).unwrap();
+		land.queue = Duration::from_millis(20);
+		let all = u32::try_from(FETCHES).unwrap();
+		let slow = land.fetches.acquire_many(all).await.unwrap();
+		let square = Tile::new(3, 1, 2).unwrap();
+		assert_eq!(land.square(square).await, Err(LandError::Busy));
+		drop(slow);
 	}
 
 	#[test]
