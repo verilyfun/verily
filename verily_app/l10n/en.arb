@@ -4428,6 +4428,15 @@
       }
     }
   },
+  "approveRefund": "Unused funds stay in escrow until {days} days after it ends",
+  "@approveRefund": {
+    "description": "How long the escrow holds what nobody earned.",
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
   "approveOnce": "Each person can do it once",
   "@approveOnce": {
     "description": "The action can be completed once per person."

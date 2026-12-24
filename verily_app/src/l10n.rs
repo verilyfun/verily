@@ -963,6 +963,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{shortest} to {longest} seconds long`
 	fn approve_recording(&self, shortest: i64, longest: i64) -> String;
+	/// How long the escrow holds what nobody earned.
+	///
+	/// `Unused funds stay in escrow until {days} days after it ends`
+	fn approve_refund(&self, days: i64) -> String;
 	/// The change broke a rule when it was applied.
 	///
 	/// `Verily couldn’t make this change. Ask your agent to check it and prepare it again.`
@@ -6435,6 +6439,9 @@ impl Messages for En {
 	}
 	fn approve_recording(&self, shortest: i64, longest: i64) -> String {
 		format!("{shortest} to {longest} seconds long")
+	}
+	fn approve_refund(&self, days: i64) -> String {
+		format!("Unused funds stay in escrow until {days} days after it ends")
 	}
 	fn approve_refused(&self) -> &'static str {
 		"Verily couldn’t make this change. Ask your agent to check it and prepare it again."

@@ -277,7 +277,7 @@ fn reward(draft: &DraftInput, seed: i64) -> Element {
 						.map(|end| chrome::Body(l10n.approve_until(&date(end)))),
 				)
 				.with(chrome::Body(
-					l10n.editor_reward_refund_delay(schedule.refund_delay_days),
+					l10n.approve_refund(schedule.refund_delay_days),
 				)),
 		}
 	};
@@ -432,7 +432,7 @@ mod tests {
 			"You lock 50 USDC in escrow",
 			"Each person can be paid up to 3 times",
 			"Payouts end 2030-07-01 23:59 UTC",
-			"Unused funds come back 7 days after it ends",
+			"Unused funds stay in escrow until 7 days after it ends",
 		] {
 			assert!(tree.contains(term), "{term} is missing from {tree}");
 		}

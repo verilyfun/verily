@@ -58,6 +58,7 @@ use crate::routes::Route;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
+use crate::wallet::mobile_link_supported;
 
 /// A phone build confirms. Every other build hands over to one.
 const PHONE: bool = cfg!(any(feature = "android", feature = "ios"));
@@ -208,10 +209,15 @@ fn answer(route: &Approve, navigation: &Navigation, item: &AgentRequestView) -> 
 		.ok()
 		.is_none_or(|limit| limit <= now_ms() / 1000);
 	if item.status != AgentRequestStatus::Waiting {
-		return closed(navigation, item, item.status);
+		return closed(navigation, item, item.status, mobile_link_supported());
 	}
 	if expired {
-		return closed(navigation, item, AgentRequestStatus::Expired);
+		return closed(
+			navigation,
+			item,
+			AgentRequestStatus::Expired,
+			mobile_link_supported(),
+		);
 	}
 	let visit = Visit::current(route);
 	if PHONE {
@@ -630,8 +636,14 @@ fn page_origin() -> Option<String> {
 	}
 }
 
-/// What became of a request, and the next step when there is one.
-fn closed(navigation: &Navigation, item: &AgentRequestView, status: AgentRequestStatus) -> Element {
+/// What became of a request, and the next step when there is one. Only some
+/// builds can open the wallet that funds a reward, so the rest say what can.
+fn closed(
+	navigation: &Navigation,
+	item: &AgentRequestView,
+	status: AgentRequestStatus,
+	can_fund: bool,
+) -> Element {
 	use AgentRequestOutcome::NeedsFunding;
 	use AgentRequestOutcome::Paused;
 	use AgentRequestOutcome::Published;
@@ -662,6 +674,8 @@ fn closed(navigation: &Navigation, item: &AgentRequestView, status: AgentRequest
 			(l10n.approve_expired(), l10n.approve_ask_again())
 		}
 	};
+	let elsewhere =
+		status == AgentRequestStatus::Confirmed && item.outcome == Some(NeedsFunding) && !can_fund;
 	let next = item
 		.action_id
 		.clone()
@@ -671,8 +685,8 @@ fn closed(navigation: &Navigation, item: &AgentRequestView, status: AgentRequest
 				action: action.clone(),
 			});
 			let (label, to) = match item.outcome {
-				Some(Saved) => (l10n.approve_open_draft(), edit),
-				Some(NeedsFunding) => (l10n.approve_fund(), edit),
+				Some(NeedsFunding) if can_fund => (l10n.approve_fund(), edit),
+				Some(Saved | NeedsFunding) => (l10n.approve_open_draft(), edit),
 				_ => (l10n.approve_open_action(), Route::Action(Action { action })),
 			};
 			let navigation = navigation.clone();
@@ -684,6 +698,7 @@ fn closed(navigation: &Navigation, item: &AgentRequestView, status: AgentRequest
 			.with(chrome::Label(item.change.title()))
 			.with(chrome::Title(title))
 			.with(chrome::Body(body))
+			.with(elsewhere.then(|| chrome::Body(l10n.funding_needs_android())))
 			.with(next),
 	)
 	.aria_live(Live::Polite)
@@ -1000,8 +1015,8 @@ mod tests {
 			(
 				Confirmed,
 				Some(NeedsFunding),
-				"Now fund the reward",
-				Some("Fund the reward"),
+				"Funding needs the Verily Android app",
+				Some("Open the draft"),
 				"/actions/act/edit",
 			),
 			(
@@ -1041,6 +1056,20 @@ mod tests {
 				assert_eq!(nav.current(), crate::initial_route(to));
 			}
 		}
+	}
+
+	#[test]
+	fn a_phone_that_can_open_a_wallet_goes_on_to_fund() {
+		let nav = Navigation::new(route());
+		let router = nav.clone();
+		let mut ui = tester(move || {
+			let status = AgentRequestStatus::Confirmed;
+			let funding = item(status, Some(AgentRequestOutcome::NeedsFunding));
+			closed(&router, &funding, status, true)
+		});
+		assert!(!ui.tree().contains("Funding needs the Verily Android app"));
+		ui.tap(&button("Fund the reward")).unwrap();
+		assert_eq!(nav.current(), crate::initial_route("/actions/act/edit"));
 	}
 
 	#[test]
