@@ -268,7 +268,6 @@ final class LiveCamera: NSObject, CameraDriver {
     }
 
     private func releaseCamera() {
-        UIApplication.shared.isIdleTimerDisabled = false
         poseStartup?.cancel()
         poseStartup = nil
         poseOutput?.setSampleBufferDelegate(nil, queue: nil)
@@ -280,6 +279,9 @@ final class LiveCamera: NSObject, CameraDriver {
     }
 
     func close() {
+        // A movie that ended by itself still waits for Stop, and a locked phone
+        // would lose it.
+        UIApplication.shared.isIdleTimerDisabled = false
         operation = nil
         startup?.cancel()
         for token in observers { NotificationCenter.default.removeObserver(token) }
