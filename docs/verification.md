@@ -453,10 +453,13 @@ minutes, and `MEETS_DEVICE_INTEGRITY`. On top:
 - **Refused, or no verdict.** An app Play does not recognise, or a phone that
   falls short, is a refusal: it is recorded on the proof, the attempt settles
   as rejected, and participants see `capture_not_verified`. A token that was
-  not made for this evidence gets no verdict and answers `bound: false`. When
-  Google is unreachable the answer is `phoneCheckUnavailable`. Either way
-  nothing is recorded, the proof stays unsigned, and it can be bound again with
-  a fresh token.
+  not made for this evidence gets no verdict and answers `bound: false`. The
+  answer is `phoneCheckUnavailable` when Google is unreachable, and when it
+  vouches for the phone but answers `UNEVALUATED` for the app, which says nothing
+  against either. In all three cases nothing is recorded, the proof stays
+  unsigned, and it can be bound again with a fresh token. The app prepares a new
+  token provider for every token, because Google
+  [gives a fresh verdict only after that](https://developer.android.com/google/play/integrity/remediation).
 
 #### Provenance levels
 
