@@ -71,6 +71,7 @@ pub use account::link_payout_wallet;
 pub use account::list_my_payouts;
 pub use account::sign_out;
 pub use account::wallet_status;
+pub(crate) use apps::active_owner;
 pub use apps::add_app_redirect_uri;
 pub use apps::cancel_verification_request;
 pub use apps::create_app;
@@ -491,7 +492,7 @@ pub(crate) fn proof_kind(kind: ActionRequirementKind) -> ProofKind {
 }
 
 /// The JSON name of a serde enum value, the way the tables store it.
-fn name<T: serde::Serialize>(value: &T) -> String {
+pub(crate) fn name<T: serde::Serialize>(value: &T) -> String {
 	serde_json::to_value(value)
 		.ok()
 		.and_then(|value| value.as_str().map(str::to_owned))
