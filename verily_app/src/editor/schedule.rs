@@ -120,7 +120,8 @@ impl Schedule {
 		Ok(input)
 	}
 
-	fn input(self, rewarded: bool, l10n: &L10n) -> Result<DraftSchedule, String> {
+	/// The terms as typed, without asking whether there is still time to save them.
+	pub fn input(self, rewarded: bool, l10n: &L10n) -> Result<DraftSchedule, String> {
 		let date_error = || l10n.editor_schedule_dates().to_owned();
 		let opens = date(&self.opens.get(), false).map_err(|()| date_error())?;
 		let closes = date(&self.closes.get(), true).map_err(|()| date_error())?;

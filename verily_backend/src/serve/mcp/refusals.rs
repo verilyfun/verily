@@ -176,6 +176,10 @@ impl Problems {
 
 	fn basics(&mut self, draft: &DraftInput) {
 		self.say(
+			!draft.status.is_draft(),
+			"Leave draft.status out. It changes nothing: `publish` is what puts an action live.",
+		);
+		self.say(
 			!(1..=128).contains(&length(&draft.title)),
 			"title must have 1 to 128 characters.",
 		);

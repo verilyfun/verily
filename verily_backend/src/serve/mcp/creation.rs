@@ -28,6 +28,7 @@ use verily_api::AgentRequestStatus;
 use verily_api::AgentRequestView;
 use verily_api::DraftInput;
 use verily_api::DraftSchedule;
+use verily_api::DraftStatus;
 use verily_api::ProofKind;
 use verily_verification::model_input;
 
@@ -598,7 +599,9 @@ impl Tools {
 		let action =
 			catalogue::owned_action(&caller.db, caller.account, parse_id(action_id)?).await?;
 		let mut draft = catalogue::get_draft(&caller.query(), action_id.to_owned()).await?;
+		// Both are reported beside the draft, and an agent sends it back whole.
 		draft.id = None;
+		draft.status = DraftStatus::Draft;
 		Ok((action, draft))
 	}
 
