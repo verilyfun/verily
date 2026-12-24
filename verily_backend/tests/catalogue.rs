@@ -14,11 +14,19 @@ use leptoskit_db::Db;
 use leptoskit_db::Dialect;
 use leptoskit_db::Migration;
 use support::*;
+use verily_api::ActionAvailability;
 use verily_api::ActionFilter;
 use verily_api::DraftInput;
+use verily_api::DraftRecurrence;
+use verily_api::DraftSchedule;
 use verily_api::MapCell;
 use verily_api::PhoneMotion;
+use verily_api::ProofCheck;
 use verily_api::ProofKind;
+use verily_api::ProofRule;
+use verily_api::QuickCheck;
+use verily_api::QuickTask;
+use verily_app::ops::BeginAttempt;
 use verily_app::ops::GetAction;
 use verily_app::ops::GetDraft;
 use verily_app::ops::ListActionMap;
@@ -324,6 +332,193 @@ async fn no_card_or_detail_carries_a_point() {
 			.await
 			.unwrap();
 		assert_no_point(&detail);
+	}
+}
+
+#[tokio::test]
+async fn a_participant_reads_the_instructions_and_never_the_checks() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let mut photo = ProofRule::new(
+		ProofKind::Photo,
+		"You at the gate",
+		"Stand beside the gate.\nHold your thumb up.",
+	);
+	photo.check = ProofCheck::Media {
+		prompt: "A person stands beside a green iron gate.".to_owned(),
+		local_check: Some(QuickCheck {
+			task: QuickTask::Gesture,
+			label: "Thumb_Up".to_owned(),
+			min_score: 0.73,
+			min_frames: 1,
+		}),
+	};
+	let presence = ProofRule::new(ProofKind::Presence, "Check in", "Share your location.");
+	let mut input = draft("Visit the gate");
+	input.proofs = vec![ProofKind::Photo, ProofKind::Presence];
+	input.proof_rules = vec![photo, presence];
+	input.latitude = Some(51.5074);
+	input.longitude = Some(-0.1278);
+	input.schedule = Some(DraftSchedule {
+		recurrence: DraftRecurrence::Daily,
+		time_zone: "Europe/London".to_owned(),
+		opens_at: Some("2020-01-03T09:00:00Z".to_owned()),
+		closes_at: Some("2999-01-03T18:30:00Z".to_owned()),
+		..DraftSchedule::default()
+	});
+	let action_id = world
+		.call(&ada.identity, SaveAction { draft: input })
+		.await
+		.unwrap()
+		.id;
+	let publish = PublishAction {
+		action_id: action_id.clone(),
+	};
+	assert!(world.call(&ada.identity, publish).await.unwrap().published);
+
+	let read = GetAction { action_id };
+	let detail = world.call(&bea.identity, read).await.unwrap();
+	let instructions: Vec<_> = detail
+		.proofs
+		.iter()
+		.map(|proof| proof.instructions.as_deref())
+		.collect();
+	assert_eq!(
+		instructions,
+		[
+			Some("Stand beside the gate.\nHold your thumb up."),
+			Some("Share your location."),
+		]
+	);
+	assert_eq!(detail.recurrence, Some(DraftRecurrence::Daily));
+	assert_eq!(
+		detail.opens_at.as_deref(),
+		Some("2020-01-03T09:00:00+00:00")
+	);
+	assert_eq!(
+		detail.closes_at.as_deref(),
+		Some("2999-01-03T18:30:00+00:00")
+	);
+
+	// A new field has to be added here on purpose.
+	let json = serde_json::to_value(&detail).unwrap();
+	let fields = |value: &serde_json::Value| {
+		let mut names: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+		names.sort();
+		names
+	};
+	assert_eq!(
+		fields(&json),
+		[
+			"availability",
+			"closes_at",
+			"creator",
+			"funded",
+			"id",
+			"opens_at",
+			"paused",
+			"place_name",
+			"proofs",
+			"radius_meters",
+			"recurrence",
+			"reward_label",
+			"rewarded",
+			"summary",
+			"title",
+			"viewer_is_creator",
+		]
+	);
+	for proof in json["proofs"].as_array().unwrap() {
+		assert_eq!(
+			fields(proof),
+			["id", "instructions", "kind", "live", "title"]
+		);
+	}
+	assert_no_point(&detail);
+	let text = json.to_string();
+	for private in [
+		"green iron gate",
+		"Thumb_Up",
+		"gesture",
+		"0.73",
+		"Europe/London",
+		&ada.account().to_string(),
+	] {
+		assert!(!text.contains(private), "{private} in {text}");
+	}
+}
+
+/// The page explains a refusal before it happens, so both read one rule.
+#[tokio::test]
+async fn availability_says_what_starting_would() {
+	use chrono::Duration;
+	use chrono::Utc;
+	use verily_rewards::schema::ActionRow;
+
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let action_id = world
+		.call(
+			&ada.identity,
+			SaveAction {
+				draft: draft("Find the oak"),
+			},
+		)
+		.await
+		.unwrap()
+		.id;
+	let read = || GetAction {
+		action_id: action_id.clone(),
+	};
+	let start = || BeginAttempt {
+		action_id: action_id.clone(),
+	};
+
+	// Only the creator sees a draft, and not even they can start it.
+	assert_not_found(world.call(&bea.identity, read()).await);
+	let mine = world.call(&ada.identity, read()).await.unwrap();
+	assert!(mine.viewer_is_creator);
+	assert_eq!(mine.availability, Some(ActionAvailability::Draft));
+	assert_invalid(
+		world.call(&ada.identity, start()).await,
+		"actionUnavailable",
+	);
+
+	let row = leptoskit_db::Id::<ActionRow>::from_uuid(action_id.parse().unwrap());
+	let mut row = ActionRow::get(&world.db, row).await.unwrap();
+	let (before, after) = (
+		Some(Utc::now() - Duration::days(1)),
+		Some(Utc::now() + Duration::days(1)),
+	);
+	for (status, opens_at, closes_at, limit, expected) in [
+		("active", after, None, None, ActionAvailability::NotYetOpen),
+		("active", before, before, None, ActionAvailability::Closed),
+		("active", None, None, Some(0), ActionAvailability::Full),
+		("paused", None, None, None, ActionAvailability::Paused),
+		("paused", after, None, None, ActionAvailability::Paused),
+		("paused", None, before, None, ActionAvailability::Closed),
+		("completed", None, None, None, ActionAvailability::Completed),
+		("active", before, after, Some(1), ActionAvailability::Open),
+	] {
+		status.clone_into(&mut row.status);
+		row.opens_at = opens_at;
+		row.closes_at = closes_at;
+		row.max_verified_completions = limit;
+		row.save(&world.db).await.unwrap();
+		for person in [&ada, &bea] {
+			let detail = world.call(&person.identity, read()).await.unwrap();
+			assert_eq!(detail.availability, Some(expected));
+			assert_eq!(detail.viewer_is_creator, person.account() == ada.account());
+			let started = world.call(&person.identity, start()).await;
+			if expected == ActionAvailability::Open {
+				// Creators can try their own live action.
+				started.unwrap();
+			} else {
+				assert_invalid(started, "actionUnavailable");
+			}
+		}
 	}
 }
 

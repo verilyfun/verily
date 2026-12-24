@@ -22,6 +22,7 @@ use support::assert_not_found;
 use support::assert_unauthorized;
 use support::world;
 use tower::ServiceExt as _;
+use verily_api::ActionAvailability;
 use verily_api::AppProofPhase;
 use verily_api::AttemptOpened;
 use verily_api::AttemptStatus;
@@ -35,6 +36,7 @@ use verily_app::ops::CompleteAttempt;
 use verily_app::ops::CreateApp;
 use verily_app::ops::DecideAppLink;
 use verily_app::ops::DescribeAppLink;
+use verily_app::ops::GetAction;
 use verily_app::ops::ListMyApps;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::RemoveAppRedirectUri;
@@ -1349,8 +1351,12 @@ async fn write_action(
 }
 
 async fn draft(world: &World, app: &VerilyAppCreated) -> String {
+	draft_as(world, app, "walk").await
+}
+
+async fn draft_as(world: &World, app: &VerilyAppCreated, key: &str) -> String {
 	let body = json!({
-		"actionKey": "walk",
+		"actionKey": key,
 		"title": "Take a walk",
 		"description": "Log your walk.",
 		"recurrence": "once",
@@ -1366,7 +1372,11 @@ async fn draft(world: &World, app: &VerilyAppCreated) -> String {
 }
 
 async fn publish(world: &World, app: &VerilyAppCreated) -> String {
-	let id = draft(world, app).await;
+	publish_as(world, app, "walk").await
+}
+
+async fn publish_as(world: &World, app: &VerilyAppCreated, key: &str) -> String {
+	let id = draft_as(world, app, key).await;
 	let path = format!("/api/v1/actions/{id}/publish");
 	let live = write_action(
 		world,
@@ -1929,6 +1939,55 @@ async fn pull_action(world: &World, owner: &Person, app: &VerilyAppCreated) -> S
 	.await
 	.unwrap();
 	draft.id.to_string()
+}
+
+/// The page explains a refusal before it happens, so both read one rule.
+#[tokio::test]
+async fn an_action_says_when_its_app_cannot_confirm_it() {
+	use ActionAvailability::{AppUnavailable, Draft, Open};
+
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let unpublished = draft(&world, &app).await;
+	let push = publish_as(&world, &app, "stroll").await;
+	let pull = pull_action(&world, &owner, &app).await;
+	let availability = async |person: &Person, action_id: &str| {
+		let read = GetAction {
+			action_id: action_id.to_owned(),
+		};
+		let detail = world.call(&person.identity, read).await.unwrap();
+		detail.availability.unwrap()
+	};
+	// Verily only calls the App for a pull. A push comes from the App itself.
+	let hook = Some("https://partner.example/verify");
+	for (webhook_url, active, pushed, pulled) in [
+		(hook, true, Open, Open),
+		(None, true, Open, AppUnavailable),
+		(hook, false, AppUnavailable, AppUnavailable),
+	] {
+		let change = UpdateApp {
+			app_id: app.app.id.clone(),
+			name: "hiker".into(),
+			webhook_url: webhook_url.map(Into::into),
+			active,
+		};
+		// Turning an App off is final, so that comes last.
+		world.call(&owner.identity, change).await.unwrap();
+		for (action, expected) in [(&push, pushed), (&pull, pulled)] {
+			for person in [&owner, &walker] {
+				assert_eq!(availability(person, action).await, expected);
+			}
+			let start = BeginAttempt {
+				action_id: action.clone(),
+			};
+			let started = world.call(&walker.identity, start).await;
+			assert_eq!(started.is_ok(), expected == Open, "{started:?}");
+		}
+		// Nobody can start a draft anyway, and that is the first thing to change.
+		assert_eq!(availability(&owner, &unpublished).await, Draft);
+	}
 }
 
 fn ask(opened: &AttemptOpened) -> RequestAppVerification {

@@ -32,10 +32,11 @@ that creator, including rewards it attaches to actions.
 literal, no credentials and no fragment. Names such as `localhost`, `.local`,
 `.internal`, and single-label hosts are refused, and the host must resolve only
 to public addresses (no loopback, private, link-local, shared, documentation,
-multicast, or reserved ranges, including IPv4 embedded in IPv6). The check runs
-when the URL is saved and again on every call, and each connection is pinned to
-the address that passed, so a DNS change cannot redirect a call into a private
-network. Redirects are never followed.
+multicast, or reserved ranges, including IPv4 embedded in IPv6). The URL is
+checked when it is saved. The addresses its host resolves to are checked on
+every call, and each connection is pinned to the address that passed, so a DNS
+change cannot redirect a call into a private network. Redirects are never
+followed.
 
 **Webhook secret.** Each secret is derived from a server master key and a
 per-App version, so Verily stores no secret: `rotateWebhookSecret` bumps the
@@ -237,6 +238,10 @@ Content-Type: application/json
   `{"request","status","receipt"}` with the signed receipt.
 - Events are queued only once the App has a webhook URL and an issued secret,
   and never carry evidence bytes, storage paths, coordinates, or account ids.
+- Attempt and payout events go to the creator's App only for a participant who
+  linked their account to it before it happened. If they unlink, or the App is
+  revoked, events still waiting are dropped.
+- A new event is sent within a minute.
 - A 2xx answer within 10 seconds delivers the event; response bodies are
   ignored. Anything else is retried with the same body and id, 30 s doubling
   to at most 2 hours, up to 12 attempts. Deduplicate on `id`. A revoked App

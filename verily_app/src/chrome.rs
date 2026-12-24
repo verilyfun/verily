@@ -409,7 +409,6 @@ pub fn seed_for(id: &str) -> i64 {
 mod tests {
 	use std::sync::Arc;
 	use std::sync::Mutex;
-	use std::time::Instant;
 
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
@@ -417,6 +416,8 @@ mod tests {
 	use super::*;
 	use crate::partner_test::button;
 	use crate::partner_test::tester;
+	use crate::test_runtime::advance;
+	use crate::test_runtime::set_clock;
 	use crate::test_runtime::settle;
 
 	const COPIED: &str = "Copied";
@@ -464,6 +465,7 @@ mod tests {
 
 	#[test]
 	fn a_copy_is_announced_and_the_button_returns_to_normal() {
+		set_clock(0);
 		let (mut ui, clipboard) = screen();
 		let quiet = ui.semantics();
 		assert_eq!(quiet.matches("polite").count(), 2, "{quiet}");
@@ -472,13 +474,8 @@ mod tests {
 		assert_eq!((shown(&ui, COPIED), shown(&ui, FAILED)), (1, 0));
 		assert!(ui.find(&button("Copy key")).is_ok());
 
-		let deadline = Instant::now() + Duration::from_secs(30);
-		while shown(&ui, COPIED) > 0 {
-			assert!(Instant::now() < deadline, "it still says it copied");
-			std::thread::sleep(Duration::from_millis(50));
-			settle();
-			ui.pump();
-		}
+		advance(COPIED_FOR);
+		ui.pump();
 		assert_eq!(ui.semantics(), quiet);
 	}
 

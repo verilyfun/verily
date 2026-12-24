@@ -3,12 +3,14 @@
 //! (`/_verily/local-evidence/*`), and SSRF-safe HMAC-SHA256 webhook delivery.
 
 mod actions;
+mod address;
 pub(crate) mod confirmation;
 
+pub use address::validate_outbound_url;
 pub(crate) use confirmation::ConfirmationBody;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use crate::schema::VerilyAppLinkRow;
 use crate::webhook::WebhookKeys;
@@ -38,6 +40,7 @@ use leptoskit_axum::axum::response::Response;
 use leptoskit_axum::axum::routing::get;
 use leptoskit_axum::axum::routing::post;
 use leptoskit_db::Db;
+use leptoskit_db::DbError;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
@@ -61,6 +64,9 @@ use crate::serve::BackendHandle;
 use crate::serve::external;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// How long an App has to answer one call, resolving its host included.
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Ed25519 JWS receipt signer supporting active key + retired verification keys
 /// published at `/.well-known/jwks.json`.
@@ -170,64 +176,6 @@ fn jwk_entry(kid: &str, vk: &VerifyingKey) -> serde_json::Value {
 	})
 }
 
-/// Validates an outbound partner webhook / pull-check URL against SSRF:
-/// must be `https://`, no userinfo, and cannot literal-target loopback/private/link-local IPs.
-///
-/// # Errors
-///
-/// Returns a static error code when the URL is malformed, non-HTTPS, contains
-/// userinfo, or targets a private/loopback host or IP literal.
-pub fn validate_outbound_url(raw: &str) -> Result<url::Url, &'static str> {
-	let parsed = url::Url::parse(raw.trim()).map_err(|_| "invalid_url")?;
-	if parsed.scheme() != "https" {
-		return Err("https_required");
-	}
-	if !parsed.username().is_empty() || parsed.password().is_some() {
-		return Err("userinfo_forbidden");
-	}
-	let host = parsed.host_str().ok_or("missing_host")?;
-	let host_lower = host.to_ascii_lowercase();
-	let private_tld = host_lower
-		.rsplit('.')
-		.next()
-		.is_some_and(|tld| matches!(tld, "local" | "internal"));
-	if host_lower == "localhost" || private_tld {
-		return Err("private_host_forbidden");
-	}
-	if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
-		&& is_forbidden_ip(ip)
-	{
-		return Err("private_ip_forbidden");
-	}
-	Ok(parsed)
-}
-
-/// Checks whether a resolved IP address is private, loopback, link-local, or unspecified.
-#[must_use]
-pub const fn is_forbidden_ip(ip: IpAddr) -> bool {
-	match ip {
-		IpAddr::V4(v4) => {
-			v4.is_loopback()
-				|| v4.is_private()
-				|| v4.is_link_local()
-				|| v4.is_unspecified()
-				|| v4.is_broadcast()
-				|| v4.is_multicast()
-				|| (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
-		}
-		IpAddr::V6(v6) => {
-			if let Some(v4) = v6.to_ipv4_mapped() {
-				return is_forbidden_ip(IpAddr::V4(v4));
-			}
-			v6.is_loopback()
-				|| v6.is_unspecified()
-				|| v6.is_multicast()
-				|| (v6.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-				|| (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-		}
-	}
-}
-
 /// Computes `sha256=<hex>` HMAC-SHA256 webhook signature over `timestamp.payload`.
 ///
 /// # Panics
@@ -322,31 +270,31 @@ pub(crate) async fn post_signed(
 		return Err("webhook_secret_missing");
 	}
 	let parsed = validate_outbound_url(url_str)?;
-	let host = parsed.host_str().ok_or("missing_host")?;
-	let port = parsed.port_or_known_default().unwrap_or(443);
-
-	let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+	let started = Instant::now();
+	let address = tokio::time::timeout(CALL_TIMEOUT, address::resolve(&parsed))
 		.await
-		.map_err(|_| "dns_failed")?
-		.collect();
-	if addrs.is_empty() || addrs.iter().any(|addr| is_forbidden_ip(addr.ip())) {
-		return Err("private_ip_forbidden");
-	}
-	let pinned_addr = addrs[0];
-
-	let client = reqwest::Client::builder()
-		.timeout(Duration::from_secs(10))
+		.map_err(|_| "timeout")??;
+	let mut client = reqwest::Client::builder()
+		.timeout(CALL_TIMEOUT.saturating_sub(started.elapsed()))
+		.user_agent("Verily-Webhooks/1")
 		.no_proxy()
-		.redirect(reqwest::redirect::Policy::none())
-		.resolve(host, pinned_addr)
-		.build()
-		.map_err(|_| "http_client_failed")?;
+		.redirect(reqwest::redirect::Policy::none());
+	if let Some(name) = parsed.domain() {
+		client = client.resolve(name, address);
+	}
+	let client = client.build().map_err(|_| "http_client_failed")?;
 
 	event
 		.signed_request(client.post(parsed), keys, Utc::now(), payload)
 		.send()
 		.await
-		.map_err(|_| "delivery_failed")
+		.map_err(|error| {
+			if error.is_timeout() {
+				"timeout"
+			} else {
+				"delivery_failed"
+			}
+		})
 }
 
 /// Strict verdict returned by a partner pull-check endpoint.
@@ -502,6 +450,17 @@ async fn jwks(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
 	Json(doc)
 }
 
+/// An unreachable database, or a transaction that lost a race, is over soon,
+/// so the App is told to try again. Anything else is Verily's fault.
+fn database_status(error: &DbError) -> StatusCode {
+	if error.is_contended() || matches!(error, DbError::Connection(_)) {
+		StatusCode::SERVICE_UNAVAILABLE
+	} else {
+		tracing::error!(%error, "a partner request failed to read the database");
+		StatusCode::INTERNAL_SERVER_ERROR
+	}
+}
+
 async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyAppRow, StatusCode> {
 	let auth = headers
 		.get("authorization")
@@ -515,7 +474,7 @@ async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyA
 		.filter(|k| k.key_hash.eq(key_hash))
 		.first(db)
 		.await
-		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+		.map_err(|error| database_status(&error))?
 		.ok_or(StatusCode::UNAUTHORIZED)?;
 	if key.revoked_at.is_some() {
 		return Err(StatusCode::UNAUTHORIZED);
@@ -524,7 +483,7 @@ async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyA
 		.filter(|a| a.id.eq(key.app_id))
 		.first(db)
 		.await
-		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+		.map_err(|error| database_status(&error))?
 		.ok_or(StatusCode::UNAUTHORIZED)?;
 	if !app.active {
 		return Err(StatusCode::FORBIDDEN);
@@ -565,6 +524,7 @@ async fn post_confirmation(
 		// could have been revoked since the budget was spent.
 		let app = match authenticate_app(&tx, &headers).await {
 			Ok(app) => app,
+			Err(StatusCode::SERVICE_UNAVAILABLE) => continue,
 			Err(status) => return status.into_response(),
 		};
 		// Only a decided outcome commits: a confirmation with everything it
@@ -661,7 +621,9 @@ async fn exchange_grant(
 	// Include key revocations in the same serializable snapshot as the grant.
 	match authenticate_app(&tx, headers).await {
 		Ok(app) if app.id == app_id => {}
-		Err(StatusCode::INTERNAL_SERVER_ERROR) => return Err(rpc::Error::retry("authUnavailable")),
+		Err(status) if status.is_server_error() => {
+			return Err(rpc::Error::retry("authUnavailable"));
+		}
 		_ => return Err(invalid()),
 	}
 	crate::serve::validate_link_grant(&tx, &code).await?;
@@ -977,19 +939,6 @@ async fn get_local_evidence(
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn ssrf_validator_rejects_loopback_private_and_http_urls() {
-		assert!(validate_outbound_url("http://example.com/hook").is_err());
-		assert!(validate_outbound_url("https://localhost/hook").is_err());
-		assert!(validate_outbound_url("https://127.0.0.1/hook").is_err());
-		assert!(validate_outbound_url("https://169.254.169.254/latest").is_err());
-		assert!(validate_outbound_url("https://10.0.0.1/hook").is_err());
-		assert!(validate_outbound_url("https://[::1]/hook").is_err());
-		assert!(validate_outbound_url("https://[::ffff:127.0.0.1]/hook").is_err());
-		assert!(validate_outbound_url("https://user:pass@partner.example/hook").is_err());
-		assert!(validate_outbound_url("https://partner.example/webhooks/verily").is_ok());
-	}
 
 	#[test]
 	fn receipt_signer_produces_verifiable_eddsa_jws_and_jwks() {

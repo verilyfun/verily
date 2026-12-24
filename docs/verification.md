@@ -201,6 +201,24 @@ sequenceDiagram
    to send the same proof again. A signature that verifies for proof already
    signed answers `bound: true` and changes nothing, so a lost answer cannot
    strand it.
+6. **Pick up later.** The app may close between storing proof and signing it.
+   Opening the action again leads back to that proof, and `beginCapture` then
+   answers with the window it was captured in and the stored digest (`stored`)
+   instead of opening another. Only the person whose attempt it is gets it, and
+   only until the window's own 30 minutes are up. No sensor opens and the
+   window stays consumed, so nothing but that signature can be added. An app
+   that stayed open still has its window, and may sign after the 30 minutes.
+
+   The phone keeps a record of its last eight captures (challenge and digest) in
+   secure storage, saved before each one is submitted, and signs a stored
+   digest only when it is in that record. An iPhone's key belongs to the account
+   and not to one window, so without this a clean iPhone could sign what another
+   phone on the account uploaded. Any other phone says it can't vouch for the
+   capture. Proof that is already signed has nothing left to vouch for, so any of
+   the person's phones may complete it, at any time.
+
+   Proof nobody signs in time stays unsigned: `beginCapture` answers
+   `proofAlreadySubmitted`, and that attempt cannot be completed.
 
 The phone never says where its key lives: the key, its id, and its storage
 level come only from the attestation chain, or on an iPhone from the App
@@ -801,8 +819,9 @@ from the same host as its TileJSON.
 OpenFreeMap promises no uptime. The server keeps up to 48 MB of squares in
 memory for a day, and answers `503` for a square that it has not kept while
 the service is down. It then leaves the service alone for five seconds, whatever
-square is asked for. It fetches eight squares at once, and one that waits ten
-seconds for its turn also gets a `503`.
+square is asked for, and after that it tries again for every square. It fetches
+eight squares at once, and a request that waits ten seconds for its turn also
+gets a `503`.
 Pins do not depend on it. Set your own source before Verily relies on the map.
 
 Every map drawn from these squares must show "© OpenMapTiles" and
