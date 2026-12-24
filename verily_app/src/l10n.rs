@@ -947,10 +947,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{appName} uses this key to confirm actions. Keep it on your server. Never ship it in the app.`
 	fn apps_key_body(&self, app_name: &str) -> String;
-	/// Shown after the new App key was copied.
-	///
-	/// `Copied`
-	fn apps_key_copied(&self) -> &'static str;
 	/// Button that copies the new App key.
 	///
 	/// `Copy key`
@@ -995,6 +991,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Keys`
 	fn apps_keys_heading(&self) -> &'static str;
+	/// Button that closes a new App's key and signing secret, which are shown once.
+	///
+	/// `I've saved both`
+	fn apps_keys_saved(&self) -> &'static str;
 	/// Heading above the list of Apps.
 	///
 	/// `Registered apps`
@@ -1007,6 +1007,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading your apps…`
 	fn apps_loading(&self) -> &'static str;
+	/// Button on one App's card. Opens that App's settings.
+	///
+	/// `Manage {appName}`
+	fn apps_manage(&self, app_name: &str) -> String;
 	/// Example App name.
 	///
 	/// `e.g. Sunrise Run Club`
@@ -1027,6 +1031,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `New key`
 	fn apps_new_key(&self) -> &'static str;
+	/// Next step for a new App's owner. The proof is the name of the App choice in the action editor.
+	///
+	/// `Now post an action and tick “{proof}” as its proof.`
+	fn apps_next_body(&self, proof: &str) -> String;
+	/// Second step for a new App's owner: account linking sends people back to a registered address.
+	///
+	/// `To take part, people link their account to {appName}. That needs a return address.`
+	fn apps_next_return(&self, app_name: &str) -> String;
+	/// Button that opens the new App's settings, where return addresses are added.
+	///
+	/// `Add a return address`
+	fn apps_next_return_open(&self) -> &'static str;
+	/// Title of the card shown once a new App's key and secret are saved.
+	///
+	/// `{appName} is registered`
+	fn apps_next_title(&self, app_name: &str) -> String;
 	/// The server is rate limiting the caller.
 	///
 	/// `That's a lot of requests in a short time. Wait a little, then try again.`
@@ -1255,10 +1275,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Webhook address`
 	fn apps_webhook_label(&self) -> &'static str;
-	/// Shown while an App lacks a webhook URL or a signing secret.
+	/// Under the webhook address when registering an App.
 	///
-	/// `To receive events, your app needs a webhook address and a signing secret.`
-	fn apps_webhook_not_sending(&self) -> &'static str;
+	/// `Optional. You can add it later.`
+	fn apps_webhook_optional(&self) -> &'static str;
 	/// Clears the webhook URL.
 	///
 	/// `Remove address`
@@ -1367,6 +1387,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Say the word {word} while you record`
 	fn capture_challenge_semantics(&self, word: &str) -> String;
+	/// How many more times someone outside the action's area can check in.
+	///
+	/// `{count, plural, =1{You can check in 1 more time.} other{You can check in {count} more times.}}`
+	fn capture_checks_left(&self, count: i64) -> String;
 	/// Tooltip of the button that leaves a capture without sending anything.
 	///
 	/// `Close without sending`
@@ -1719,6 +1743,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Getting ready to capture…`
 	fn capture_window_loading(&self) -> &'static str;
+	/// Shown for a moment beside a copy button once it copied.
+	///
+	/// `Copied`
+	fn copied(&self) -> &'static str;
+	/// Shown beside a copy button when the clipboard refused the text.
+	///
+	/// `That didn't copy. Select the text instead.`
+	fn copy_failed(&self) -> &'static str;
 	/// Closes a debug-only developer surface.
 	///
 	/// `Close`
@@ -4473,7 +4505,7 @@ pub trait Messages: Send + Sync {
 	fn proof_reason_other(&self) -> &'static str;
 	/// Public reason outside_area.
 	///
-	/// `You weren't inside the area for this action. Go to the pin and try again.`
+	/// `Your phone puts you outside this action's area. Move closer to the pin, into the open if you can, then try again.`
 	fn proof_reason_outside_area(&self) -> &'static str;
 	/// Public reason payout_review.
 	///
@@ -6158,9 +6190,6 @@ impl Messages for En {
 			"{app_name} uses this key to confirm actions. Keep it on your server. Never ship it in the app."
 		)
 	}
-	fn apps_key_copied(&self) -> &'static str {
-		"Copied"
-	}
 	fn apps_key_copy(&self) -> &'static str {
 		"Copy key"
 	}
@@ -6194,6 +6223,9 @@ impl Messages for En {
 	fn apps_keys_heading(&self) -> &'static str {
 		"Keys"
 	}
+	fn apps_keys_saved(&self) -> &'static str {
+		"I've saved both"
+	}
 	fn apps_list_heading(&self) -> &'static str {
 		"Registered apps"
 	}
@@ -6202,6 +6234,9 @@ impl Messages for En {
 	}
 	fn apps_loading(&self) -> &'static str {
 		"Loading your apps…"
+	}
+	fn apps_manage(&self, app_name: &str) -> String {
+		format!("Manage {app_name}")
 	}
 	fn apps_name_hint(&self) -> &'static str {
 		"e.g. Sunrise Run Club"
@@ -6217,6 +6252,20 @@ impl Messages for En {
 	}
 	fn apps_new_key(&self) -> &'static str {
 		"New key"
+	}
+	fn apps_next_body(&self, proof: &str) -> String {
+		format!("Now post an action and tick “{proof}” as its proof.")
+	}
+	fn apps_next_return(&self, app_name: &str) -> String {
+		format!(
+			"To take part, people link their account to {app_name}. That needs a return address."
+		)
+	}
+	fn apps_next_return_open(&self) -> &'static str {
+		"Add a return address"
+	}
+	fn apps_next_title(&self, app_name: &str) -> String {
+		format!("{app_name} is registered")
 	}
 	fn apps_rate_limited(&self) -> &'static str {
 		"That's a lot of requests in a short time. Wait a little, then try again."
@@ -6393,8 +6442,8 @@ impl Messages for En {
 	fn apps_webhook_label(&self) -> &'static str {
 		"Webhook address"
 	}
-	fn apps_webhook_not_sending(&self) -> &'static str {
-		"To receive events, your app needs a webhook address and a signing secret."
+	fn apps_webhook_optional(&self) -> &'static str {
+		"Optional. You can add it later."
 	}
 	fn apps_webhook_remove(&self) -> &'static str {
 		"Remove address"
@@ -6476,6 +6525,13 @@ impl Messages for En {
 	}
 	fn capture_challenge_semantics(&self, word: &str) -> String {
 		format!("Say the word {word} while you record")
+	}
+	fn capture_checks_left(&self, count: i64) -> String {
+		if count == 1 {
+			"You can check in 1 more time.".to_owned()
+		} else {
+			format!("You can check in {count} more times.")
+		}
 	}
 	fn capture_close(&self) -> &'static str {
 		"Close without sending"
@@ -6776,6 +6832,12 @@ impl Messages for En {
 	}
 	fn capture_window_loading(&self) -> &'static str {
 		"Getting ready to capture…"
+	}
+	fn copied(&self) -> &'static str {
+		"Copied"
+	}
+	fn copy_failed(&self) -> &'static str {
+		"That didn't copy. Select the text instead."
 	}
 	fn developer_close(&self) -> &'static str {
 		"Close"
@@ -8943,7 +9005,7 @@ impl Messages for En {
 		"Your proof wasn't accepted."
 	}
 	fn proof_reason_outside_area(&self) -> &'static str {
-		"You weren't inside the area for this action. Go to the pin and try again."
+		"Your phone puts you outside this action's area. Move closer to the pin, into the open if you can, then try again."
 	}
 	fn proof_reason_payout_review(&self) -> &'static str {
 		"Bigger rewards get a quick look from a person before they're sent."

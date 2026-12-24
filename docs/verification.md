@@ -468,7 +468,9 @@ turned off per requirement, and is never allowed on photos.
    council with fewer than two hearing members sends the proof to a person,
    never guesses.
 
-Words expire through a daily cleanup future call.
+A recording may still be uploading when its word runs out, so an unused word is
+deleted seven days after it expired, when the recording could no longer be
+confirmed.
 
 ## Verifiers
 
@@ -613,11 +615,30 @@ builds of the runtime.
   - The owner may appeal a decision once, within seven days. The hold stays
     while they wait, and someone other than the original reviewer decides.
   - The audit trail is append-only: a trigger rejects UPDATE and DELETE.
-- **Abuse gate** (`VERILY_ABUSE_RUNTIME_MODE`) assesses value-bearing proof
-  with rotating HMAC pseudonyms (`verily-abuse-v1`); replays of the same bytes
-  across accounts are rejected and flagged completions go to review. Its
-  device pseudonym is the attested `captureDeviceKeyId`, never a key the
-  phone chose. Its assessments are append-only.
+- **Abuse gate** (`verily-abuse-v1`) compares a proof with the last 24 hours
+  of proof, and with every recording ever handed in.
+  - Media and motion are checked as they arrive, before a model is paid or a
+    person is asked to look at them. All proof is checked again just before its
+    attempt verifies, unless a Verily reviewer already accepted it. A creator
+    who overturns a rejection does not skip that check. A failed check fails
+    the transaction, so nothing verifies without an answer.
+  - The bytes of a photo, video, recording or motion trace that already came in
+    with another attempt are refused. Only the later proof is a replay, and an
+    appeal cannot waive it.
+  - These wait for a person: five attempts by one account in ten minutes, three
+    accounts on one phone or four phones on one account in a day, eight accounts
+    at one place (about a kilometre) for one action within two minutes, a
+    capture whose signature never verified, media without a pinned version, and
+    a capture time more than five minutes ahead or a day behind.
+  - A phone is recognised only by the key id from its Android attestation,
+    never by a key the phone chose. An iPhone's key belongs to one account, so
+    iPhones are left to Apple's own signals.
+  - Each answer is stored once under a keyed hash, with the action, the score
+    and the signals, and names no account, attempt or phone. A trigger rejects
+    UPDATE and DELETE.
+  - `VERILY_ABUSE_RUNTIME_MODE` is `enforced` or `disabled`. Unset, production
+    enforces it and development does not. When it is on, the server starts only
+    with a `VERILY_ABUSE_RISK_SALT` of at least 32 bytes.
 
 ## Reading a position
 
@@ -640,6 +661,31 @@ builds of the runtime.
 - The person hears why there is no position: access is off, only an
   approximate position was shared, nothing arrived in time, or another app
   supplied it.
+
+### A place check that doesn't count
+
+A phone can be tens of metres out, so one bad position never costs someone
+their attempt. A check from outside the area, too vague for the action's
+accuracy limit, too old, or timed by a wrong clock uses up its capture window
+and leaves the attempt open. The app says why, and the person checks again in a
+new window with a new challenge.
+
+- An attempt may check in from outside the area five times. The fifth is final:
+  it becomes the attempt's proof and the attempt is rejected. Every such answer
+  tells inside from outside, so more of them would help someone find the exact
+  place or try made-up positions. A check that is too vague or badly timed is
+  refused before the distance counts, so it doesn't use one up.
+- The answer never says how far away the place is.
+- `capture_windows` keeps the position of every check and the reason a check
+  was refused, both private. The travel check compares a check inside the area
+  with every other position of that person from the last 19 hours, refused ones
+  included unless their time was wrong. Nobody needs longer to reach any place
+  on Earth. If one is too far away for the time between the two, a person looks
+  at the proof. A made-up position near the place therefore can't hide where the
+  person was before, and neither can opening many attempts. A person also looks
+  when someone took more than 100 checks in that time.
+- A simulated position is still refused outright, and the position that counts
+  is still signed by the phone.
 
 ## Nearby discovery
 
@@ -697,7 +743,9 @@ from the same host as its TileJSON.
 
 OpenFreeMap promises no uptime. The server keeps up to 48 MB of squares in
 memory for a day, and answers `503` for a square that it has not kept while
-the service is down. It leaves a service that failed alone for five seconds.
+the service is down. It then leaves the service alone for five seconds, whatever
+square is asked for. It fetches eight squares at once, and one that waits ten
+seconds for its turn also gets a `503`.
 Pins do not depend on it. Set your own source before Verily relies on the map.
 
 Every map drawn from these squares must show "© OpenMapTiles" and

@@ -25,6 +25,7 @@ leptoskit_bridge = { workspace = true, optional = true }
 leptoskit_l10n = { workspace = true }
 leptoskit_plugin_app_integrity = { workspace = true, optional = true }
 leptoskit_plugin_camera = { workspace = true, optional = true }
+leptoskit_plugin_clipboard = { workspace = true, optional = true }
 leptoskit_plugin_deep_link = { workspace = true, optional = true }
 leptoskit_plugin_http = { workspace = true, optional = true }
 leptoskit_plugin_location = { workspace = true, optional = true }
@@ -53,7 +54,7 @@ verily_shared = { path = "../verily_shared" }
 # The CLI's embedded wasm-bindgen accepts exactly its matching library version.
 wasm-bindgen = { version = "=0.2.129", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
-web-sys = { version = "0.3", optional = true, features = ["Coordinates", "Geolocation", "Navigator", "Position", "PositionError", "PositionOptions", "Response", "Window"] }
+web-sys = { version = "0.3", optional = true, features = ["Coordinates", "Geolocation", "Navigator", "PermissionDescriptor", "PermissionName", "PermissionState", "PermissionStatus", "Permissions", "Position", "PositionError", "PositionOptions", "Response", "Window"] }
 
 [features]
 default = []
@@ -63,6 +64,7 @@ web = [
   "leptoskit/auth-ui",
   "leptoskit_l10n/web",
   "leptoskit_router/web",
+  "dep:leptoskit_plugin_clipboard",
   "dep:send_wrapper",
   "dep:wasm-bindgen",
   "dep:wasm-bindgen-futures",
@@ -79,6 +81,7 @@ native = [
   "dep:leptoskit_bridge",
   "dep:leptoskit_plugin_app_integrity",
   "dep:leptoskit_plugin_camera",
+  "dep:leptoskit_plugin_clipboard",
   "dep:leptoskit_plugin_deep_link",
   "dep:leptoskit_plugin_http",
   "dep:leptoskit_plugin_location",
@@ -88,6 +91,7 @@ native = [
   "dep:verily_capture",
   "leptoskit_plugin_app_integrity/guest",
   "leptoskit_plugin_camera/guest",
+  "leptoskit_plugin_clipboard/guest",
   "leptoskit_plugin_deep_link/guest",
   "leptoskit_plugin_http/guest",
   "leptoskit_plugin_location/guest",

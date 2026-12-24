@@ -2,7 +2,8 @@ import Foundation
 import LeptosKitBridge
 
 extension ReviewLink {
-    static let byteLimit = 100 * 1024 * 1024
+    /// The largest file the server accepts: `MAX_BYTES` in `verily_verification::evidence`.
+    static let byteLimit = 150 * 1024 * 1024
 
     func accepts(_ response: URLResponse?) -> Bool {
         guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == url,

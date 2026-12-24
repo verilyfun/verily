@@ -13,6 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::DateTime;
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
+use leptoskit_db::Column;
 use leptoskit_db::Connection;
 use leptoskit_db::Dialect;
 use leptoskit_db::Id;
@@ -29,6 +30,8 @@ use verily_api::AttemptStatus;
 use verily_api::AttestationReceipt;
 use verily_api::CaptureWindow;
 use verily_api::PhoneMotion;
+use verily_api::PlaceCheck;
+use verily_api::PlaceRetry;
 use verily_api::ProofReceipt;
 use verily_api::SpokenWord;
 use verily_rewards::RewardsError;
@@ -40,12 +43,13 @@ use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
 use verily_shared::EvidenceDecisionStatus;
-use verily_shared::RewardPoolStatus;
+use verily_shared::RewardProblem;
 use verily_verification::capture::KeyStorage;
 use verily_verification::capture::SignatureMode;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
 use verily_verification::key_attestation::KeySecurityLevel;
 use verily_verification::motion;
+use verily_verification::motion::MotionSample;
 use verily_verification::ops::OpError;
 use verily_verification::spoken::SpokenChallenge;
 
@@ -80,6 +84,13 @@ mod settlement_tests;
 
 /// An attempt may open this many capture windows an hour.
 const WINDOWS_PER_HOUR: u64 = 10;
+/// An attempt may check in from outside the place this many times. The last
+/// one is final. Each answer tells inside from outside, so more of them would
+/// help someone guess where the exact place is.
+const CHECKS_OUTSIDE: u32 = 5;
+/// The most place checks to compare a new one with. Nobody takes as many in the
+/// time that a journey needs, so a person looks at proof from someone who did.
+const MOST_CHECKS: usize = 100;
 /// Confidence a model must reach when one is configured. The default
 /// verifier is a person, so this only matters in a model mode.
 const MIN_CONFIDENCE: f64 = 0.7;
@@ -228,6 +239,8 @@ pub async fn begin_capture(
 		expires_at: window.expires_at,
 		consumed_at: None,
 		sha256_digest: None,
+		place_observation: None,
+		place_reason: None,
 	}
 	.insert(cx.tx())
 	.await
@@ -557,7 +570,9 @@ pub async fn submit_media_proof(
 	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, now).await?;
 
 	if requirement.spoken_challenge_required {
-		let mut word = live_word(cx.tx(), &attempt, &requirement_key, now)
+		// The word had to be live when the recording was handed over, not
+		// after a slow upload of it.
+		let mut word = live_word(cx.tx(), &attempt, &requirement_key, reservation.created_at)
 			.await?
 			.ok_or_else(|| rpc::Error::invalid("spokenChallengeMissing"))?;
 		// A later preview may have replaced the word after this window opened.
@@ -616,11 +631,41 @@ pub async fn submit_media_proof(
 		decision.3,
 	)
 	.await?;
+	super::abuse::screen(cx.tx(), backend, &attempt, evidence.id).await?;
 
 	Ok(ProofReceipt {
 		digest_hex: digest,
 		stored: true,
 	})
+}
+
+/// What the action's own rule makes of a trace. Without a rule, a person
+/// decides.
+fn motion_decision(
+	samples: &[MotionSample],
+	requirement: &ActionRequirementView,
+) -> (EvidenceDecisionStatus, &'static str, &'static str) {
+	let Some(rule) = motion_rule_from_requirement(requirement) else {
+		let hold = motion::hold_for_review(0);
+		return (hold.status, hold.reason_code, hold.summary);
+	};
+	match motion::analyze(samples, &rule) {
+		Ok(analysis) if analysis.accepted => (
+			EvidenceDecisionStatus::Accepted,
+			analysis.reason_code,
+			"Motion trace satisfied the action rule.",
+		),
+		Ok(analysis) => (
+			EvidenceDecisionStatus::Rejected,
+			analysis.reason_code,
+			"Motion trace did not meet the action rule.",
+		),
+		Err(_) => (
+			EvidenceDecisionStatus::Rejected,
+			"motion_trace_invalid",
+			"Motion trace failed validation.",
+		),
+	}
 }
 
 /// Evaluates a canonical device gyroscope + accelerometer motion trace
@@ -687,54 +732,21 @@ pub async fn submit_motion_proof(
 	.await
 	.map_err(db)?;
 
-	if let Some(rule) = motion_rule_from_requirement(&requirement) {
-		match motion::analyze(&samples, &rule) {
-			Ok(analysis) => {
-				let status = if analysis.accepted {
-					EvidenceDecisionStatus::Accepted
-				} else {
-					EvidenceDecisionStatus::Rejected
-				};
-				record_decision(
-					cx.tx(),
-					evidence.id,
-					status,
-					"motion-deterministic",
-					analysis.reason_code,
-					None,
-					if analysis.accepted {
-						"Motion trace satisfied the action rule."
-					} else {
-						"Motion trace did not meet the action rule."
-					},
-				)
-				.await?;
-			}
-			Err(_) => {
-				record_decision(
-					cx.tx(),
-					evidence.id,
-					EvidenceDecisionStatus::Rejected,
-					"motion-deterministic",
-					"motion_trace_invalid",
-					None,
-					"Motion trace failed validation.",
-				)
-				.await?;
-			}
-		}
-	} else {
-		let hold = motion::hold_for_review(0);
-		record_decision(
-			cx.tx(),
-			evidence.id,
-			hold.status,
-			"motion-deterministic",
-			hold.reason_code,
-			None,
-			hold.summary,
-		)
-		.await?;
+	let (status, reason_code, summary) = motion_decision(&samples, &requirement);
+	record_decision(
+		cx.tx(),
+		evidence.id,
+		status,
+		"motion-deterministic",
+		reason_code,
+		None,
+		summary,
+	)
+	.await?;
+	// A trace no rule can decide goes straight to a person, who can't tell that
+	// it was used before.
+	if status != EvidenceDecisionStatus::Rejected {
+		super::abuse::screen(cx.tx(), backend(cx.context())?, &attempt, evidence.id).await?;
 	}
 
 	Ok(ProofReceipt {
@@ -804,7 +816,8 @@ pub async fn submit_qr_proof(
 	})
 }
 
-// Keep the exact observation bytes for travel checks when attaching a signature.
+// Keep the exact observation bytes, which the proof's digest covers, when
+// attaching a signature.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SignedLocation {
 	observation: String,
@@ -819,10 +832,29 @@ struct StoredLocationObservation {
 	captured_at_ms: i64,
 }
 
+/// The observation in a location's manifest, before or after its signature
+/// was attached.
+fn stored_observation(manifest: &str) -> Option<StoredLocationObservation> {
+	let signed = serde_json::from_str::<SignedLocation>(manifest).ok();
+	let observation = signed.as_ref().map_or(manifest, |s| s.observation.as_str());
+	serde_json::from_str(observation).ok()
+}
+
+/// Latitude and longitude from a location's manifest.
+pub(super) fn observed_location(manifest: &str) -> Option<(f64, f64)> {
+	stored_observation(manifest).map(|place| (place.latitude, place.longitude))
+}
+
 /// Evaluates a live device GPS fix against the action's geofence, accuracy,
 /// freshness, and implausible-travel rules via [`verily_verification::location::decide`].
 ///
-/// Coordinates stay private on the server (`capture_manifest` is `#[db(private)]`)
+/// A phone's position can be tens of metres out, so a check that fails leaves
+/// the attempt open: its window is used up, and the person may take another.
+/// [`CHECKS_OUTSIDE`] limits the checks from outside the place. A position with
+/// a trustworthy time stays part of the travel rules even when its check didn't
+/// count.
+///
+/// Coordinates stay private on the server (their columns are `#[db(private)]`)
 /// and mock/simulated fixes are rejected unconditionally.
 #[allow(
 	clippy::too_many_arguments,
@@ -838,7 +870,7 @@ pub async fn submit_location_proof(
 	accuracy_meters: f64,
 	captured_at_ms: i64,
 	is_mock: bool,
-) -> rpc::Result<ProofReceipt> {
+) -> rpc::Result<PlaceCheck> {
 	let participant = me(cx.context())?;
 	require_active(cx.tx(), participant).await?;
 	let (attempt, action, requirement) =
@@ -872,10 +904,10 @@ pub async fn submit_location_proof(
 
 	if let Some(existing) = evidence_for(cx.tx(), &attempt, &requirement).await? {
 		return if existing.sha256_digest.as_deref() == Some(digest.as_str()) {
-			Ok(ProofReceipt {
+			Ok(PlaceCheck::Stored(ProofReceipt {
 				digest_hex: digest,
 				stored: true,
-			})
+			}))
 		} else {
 			Err(rpc::Error::conflict("proofAlreadySubmitted"))
 		};
@@ -883,11 +915,21 @@ pub async fn submit_location_proof(
 
 	let now = Utc::now();
 	let requirement_key = requirement.id.to_string();
+	let refused = refused_checks(cx.tx(), &attempt, &requirement_key).await?;
+	let outside = refused
+		.iter()
+		.filter(|window| window.place_reason.as_deref() == Some("outside_geofence"))
+		.count();
+	let outside = u32::try_from(outside).unwrap_or(u32::MAX);
+	// The answer to this very check may not have reached the phone.
+	if let Some(retry) = refused
+		.iter()
+		.find(|window| window.sha256_digest.as_deref() == Some(digest.as_str()))
+		.and_then(|window| place_retry(window.place_reason.as_deref()?, outside))
+	{
+		return Ok(PlaceCheck::Again(retry));
+	}
 	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, captured_at).await?;
-
-	window.consumed_at = Some(now);
-	window.sha256_digest = Some(digest.clone());
-	window.save(cx.tx()).await.map_err(db)?;
 
 	let place = super::catalogue::place_for(cx.tx(), action.id).await?;
 	let target_coords = requirement
@@ -903,8 +945,59 @@ pub async fn submit_location_proof(
 	});
 	let max_accuracy_meters = requirement.max_accuracy_meters.unwrap_or(100.0);
 
-	let previous =
-		previous_location_observation(cx.tx(), participant, (latitude, longitude)).await?;
+	let decision = match (target_coords, radius_meters) {
+		(Some(target), Some(radius)) if radius > 0.0 => {
+			let policy = verily_verification::location::LocationPolicy::default();
+			let since = now - policy.lookback();
+			let others =
+				other_positions(cx.tx(), participant, since, (latitude, longitude)).await?;
+			let decision = verily_verification::location::decide(
+				policy,
+				now,
+				verily_verification::location::Observation {
+					accuracy_meters,
+					captured_at,
+				},
+				max_accuracy_meters,
+				super::catalogue::meters_between((latitude, longitude), target),
+				radius,
+				&others,
+			)
+			.map_err(|_| rpc::Error::invalid("invalidLocation"))?;
+			if decision.status == EvidenceDecisionStatus::Accepted && others.len() > MOST_CHECKS {
+				verily_verification::location::LocationDecision {
+					status: EvidenceDecisionStatus::ManualReview,
+					verifier_type: "location-risk",
+					reason_code: "location_travel_needs_review",
+					summary: "A person will check this proof.",
+				}
+			} else {
+				decision
+			}
+		}
+		_ => verily_verification::location::LocationDecision {
+			status: EvidenceDecisionStatus::ManualReview,
+			verifier_type: "geofence",
+			reason_code: "location_target_missing",
+			summary: "A person will check this location proof.",
+		},
+	};
+	let retry = (decision.status == EvidenceDecisionStatus::Rejected)
+		.then(|| place_retry(decision.reason_code, outside + 1))
+		.flatten();
+
+	window.consumed_at = Some(now);
+	window.sha256_digest = Some(digest.clone());
+	// A position without a trustworthy time says nothing about travel.
+	window.place_observation =
+		(!matches!(retry, Some(PlaceRetry::TooOld | PlaceRetry::PhoneClock)))
+			.then(|| manifest_json.clone());
+	if let Some(retry) = retry {
+		window.place_reason = Some(decision.reason_code.to_owned());
+		window.save(cx.tx()).await.map_err(db)?;
+		return Ok(PlaceCheck::Again(retry));
+	}
+	window.save(cx.tx()).await.map_err(db)?;
 
 	let evidence = NewEvidence {
 		attempt_id: attempt.id,
@@ -927,102 +1020,93 @@ pub async fn submit_location_proof(
 	.await
 	.map_err(db)?;
 
-	match (target_coords, radius_meters) {
-		(Some(target), Some(radius)) if radius > 0.0 => {
-			let distance_meters = super::catalogue::meters_between((latitude, longitude), target);
-			let obs = verily_verification::location::Observation {
-				accuracy_meters,
-				captured_at,
-			};
-			let decision = verily_verification::location::decide(
-				verily_verification::location::LocationPolicy::default(),
-				now,
-				obs,
-				max_accuracy_meters,
-				distance_meters,
-				radius,
-				previous,
-			)
-			.map_err(|_| rpc::Error::invalid("invalidLocation"))?;
-			record_decision(
-				cx.tx(),
-				evidence.id,
-				decision.status,
-				decision.verifier_type,
-				decision.reason_code,
-				None,
-				decision.summary,
-			)
-			.await?;
-		}
-		_ => {
-			record_decision(
-				cx.tx(),
-				evidence.id,
-				EvidenceDecisionStatus::ManualReview,
-				"geofence",
-				"location_target_missing",
-				None,
-				"A person will check this location proof.",
-			)
-			.await?;
-		}
-	}
+	record_decision(
+		cx.tx(),
+		evidence.id,
+		decision.status,
+		decision.verifier_type,
+		decision.reason_code,
+		None,
+		decision.summary,
+	)
+	.await?;
 
-	Ok(ProofReceipt {
+	Ok(PlaceCheck::Stored(ProofReceipt {
 		digest_hex: digest,
 		stored: true,
-	})
+	}))
 }
 
-async fn previous_location_observation(
+/// What the person hears about a check that didn't count, when they may take
+/// another. `outside` counts this attempt's checks from outside the place,
+/// this one included.
+fn place_retry(reason_code: &str, outside: u32) -> Option<PlaceRetry> {
+	match reason_code {
+		"outside_geofence" => CHECKS_OUTSIDE
+			.checked_sub(outside)
+			.filter(|left| *left > 0)
+			.map(|checks_left| PlaceRetry::OutsideArea { checks_left }),
+		"location_accuracy_too_low" => Some(PlaceRetry::NotPrecise),
+		"location_capture_stale" => Some(PlaceRetry::TooOld),
+		"location_capture_time_invalid" => Some(PlaceRetry::PhoneClock),
+		_ => None,
+	}
+}
+
+/// The windows of this proof's checks that didn't count.
+async fn refused_checks(
+	connection: &impl Read,
+	attempt: &Attempt,
+	requirement_key: &str,
+) -> rpc::Result<Vec<CaptureWindowRow>> {
+	CaptureWindowRow::query()
+		.filter(|row| {
+			row.attempt_id.eq(attempt.id)
+				& row.requirement_id.eq(requirement_key.to_owned())
+				& row.place_reason.is_not_null()
+		})
+		.all(connection)
+		.await
+		.map_err(db)
+}
+
+/// The person's other positions since `since`, whether their checks counted or
+/// not, with how far each is from `current_coords`. One more than
+/// [`MOST_CHECKS`] means that there are too many to know them all.
+async fn other_positions(
 	connection: &impl Read,
 	participant: Id<AuthAccount>,
+	since: DateTime<Utc>,
 	current_coords: (f64, f64),
-) -> Result<Option<verily_verification::location::PreviousObservation>, rpc::Error> {
-	let attempts = Attempt::query()
-		.filter(|row| row.participant_id.eq(participant))
-		.order_by(|row| row.started_at.desc())
-		.limit(25)
+) -> Result<Vec<verily_verification::location::PreviousObservation>, rpc::Error> {
+	let windows = CaptureWindowRow::query()
+		.filter(|row| {
+			row.participant_id.eq(participant)
+				& row.consumed_at.gt(since)
+				& row.place_observation.is_not_null()
+		})
+		.order_by(|row| row.consumed_at.desc())
+		.limit(MOST_CHECKS as u64 + 1)
 		.all(connection)
 		.await
 		.map_err(db)?;
-	let location_kind = name(&ActionRequirementKind::Location);
-	let mut latest: Option<(DateTime<Utc>, StoredLocationObservation)> = None;
-	for attempt in attempts {
-		let rows = Evidence::query()
-			.filter(|row| row.attempt_id.eq(attempt.id) & row.kind.eq(location_kind.clone()))
-			.order_by(|row| row.captured_at.desc())
-			.limit(5)
-			.all(connection)
-			.await
-			.map_err(db)?;
-		for row in rows {
-			let Some(raw) = row.capture_manifest.as_deref() else {
-				continue;
-			};
-			let signed = serde_json::from_str::<SignedLocation>(raw).ok();
-			let observation = signed.as_ref().map_or(raw, |s| s.observation.as_str());
-			let Ok(parsed) = serde_json::from_str::<StoredLocationObservation>(observation) else {
-				continue;
-			};
-			let Some(ts) = DateTime::from_timestamp_millis(parsed.captured_at_ms) else {
-				continue;
-			};
-			if latest.as_ref().is_none_or(|(prev_ts, _)| ts > *prev_ts) {
-				latest = Some((ts, parsed));
-			}
-		}
-	}
-	Ok(latest.map(|(captured_at, prev)| {
-		let distance_meters =
-			super::catalogue::meters_between((prev.latitude, prev.longitude), current_coords);
-		verily_verification::location::PreviousObservation {
-			distance_meters,
-			accuracy_meters: prev.accuracy_meters,
-			captured_at,
-		}
-	}))
+	Ok(windows
+		.iter()
+		.filter_map(|window| {
+			serde_json::from_str::<StoredLocationObservation>(window.place_observation.as_deref()?)
+				.ok()
+		})
+		.filter_map(|other| {
+			Some(verily_verification::location::PreviousObservation {
+				distance_meters: super::catalogue::meters_between(
+					(other.latitude, other.longitude),
+					current_coords,
+				),
+				accuracy_meters: other.accuracy_meters,
+				captured_at: DateTime::from_timestamp_millis(other.captured_at_ms)?,
+			})
+		})
+		.collect())
 }
 
 /// Cryptographically verifies Android Key Attestation + Play Integrity OR
@@ -1500,7 +1584,8 @@ async fn settle_in_transaction(
 	{
 		super::external::requirement(&requirements)?;
 	}
-	let mut decisions = Vec::new();
+	let mut latest = Vec::new();
+	let mut proofs = Vec::new();
 	for requirement in requirements
 		.iter()
 		.filter(|requirement| requirement.is_required)
@@ -1525,8 +1610,10 @@ async fn settle_in_transaction(
 		{
 			return Err(rpc::Error::conflict("reviewClosed"));
 		}
-		decisions.push(latest_decision(connection, id).await?);
+		proofs.push(id);
+		latest.push(decision_history(id).first(connection).await.map_err(db)?);
 	}
+	let decisions = super::abuse::authorize(connection, backend, &latest).await?;
 
 	let now = Utc::now();
 	let status = if decisions
@@ -1547,14 +1634,15 @@ async fn settle_in_transaction(
 		AttemptStatus::CapacityReached
 	} else {
 		if appeal.is_none() {
-			super::moderation::check_safety(connection, backend, attempt).await?;
+			super::moderation::check_safety(connection, attempt).await?;
 		}
 		action.verified_completions += 1;
 		action.updated_at = now;
 		action.save(connection).await.map_err(db)?;
 		attempt.verified_at.get_or_insert(now);
 		if attempt.reward_outcome.is_none() {
-			attempt.reward_outcome = reserve_reward(connection, backend, &action, attempt).await?;
+			attempt.reward_outcome =
+				reserve_reward(connection, backend, &action, attempt, &proofs).await?;
 		}
 		AttemptStatus::Verified
 	};
@@ -1740,13 +1828,44 @@ pub(crate) async fn notify_attempt_outcome(
 	Ok(())
 }
 
+/// When the server stored the last of `proofs`, or `None` without any.
+///
+/// Proof is stored once, with its digest, and never replaced, so this is when
+/// the server had what the decision rests on. `captured_at` can come from the
+/// phone, and the attempt's own `submitted_at` is when it was first settled.
+/// Read by id: a creator answering an appeal has no general access to proof.
+async fn proof_received_at(
+	connection: &impl Read,
+	proofs: &[Id<Evidence>],
+) -> rpc::Result<Option<DateTime<Utc>>> {
+	let mut latest = None;
+	for proof in proofs {
+		let rows = connection
+			.fetch(Statement::new(
+				"SELECT submitted_at FROM evidence WHERE id = $1",
+				vec![Value::Uuid(proof.uuid())],
+			))
+			.await
+			.map_err(db)?;
+		let Some([stored]) = rows.first().map(Vec::as_slice) else {
+			return Err(rpc::Error::retry("backendUnavailable"));
+		};
+		let stored =
+			DateTime::<Utc>::from_value(stored.clone()).map_err(|error| db(error.into()))?;
+		latest = latest.max(Some(stored));
+	}
+	Ok(latest)
+}
+
 /// Reserves the payout index a verified attempt earned, in this transaction,
 /// under the pool row `verily_rewards` updates. A retry gets the same index.
+/// The store decides, under that lock, whether `proofs` arrived in time.
 async fn reserve_reward(
 	connection: &impl Connection,
 	backend: &Backend,
 	action: &ActionRow,
 	attempt: &Attempt,
+	proofs: &[Id<Evidence>],
 ) -> Result<Option<String>, rpc::Error> {
 	let Some(pool) = RewardPoolRow::query()
 		.filter(|row| row.action_id.eq(action.id))
@@ -1756,19 +1875,22 @@ async fn reserve_reward(
 	else {
 		return Ok(None);
 	};
-	if pool.status != name(&RewardPoolStatus::Funded) {
-		return Ok(Some("pool_closed".to_owned()));
-	}
+	// An action that requires no proof is only as early as this decision.
+	let received_at = proof_received_at(connection, proofs)
+		.await?
+		.unwrap_or_else(Utc::now);
 	match verily_rewards::store::reserve_payout(
 		connection,
 		&backend.rewards,
 		pool.chain_pool_id,
 		attempt.id.uuid(),
 		attempt.participant_id.uuid(),
+		received_at,
 	)
 	.await
 	{
 		Ok(_) => Ok(Some("won".to_owned())),
+		Err(RewardsError::Reward(RewardProblem::PoolEnded)) => Ok(Some("pool_closed".to_owned())),
 		Err(RewardsError::Conflict("accountLimitReached")) => Ok(Some("account_limit".to_owned())),
 		Err(RewardsError::Conflict("poolEmpty")) => Ok(Some("pool_empty".to_owned())),
 		Err(error) => Err(into_rpc(error)),
@@ -1825,7 +1947,7 @@ pub(super) const fn decision_name(status: EvidenceDecisionStatus) -> &'static st
 	}
 }
 
-fn decision_status(value: &str) -> Option<EvidenceDecisionStatus> {
+pub(super) fn decision_status(value: &str) -> Option<EvidenceDecisionStatus> {
 	match value {
 		"accepted" => Some(EvidenceDecisionStatus::Accepted),
 		"rejected" => Some(EvidenceDecisionStatus::Rejected),
@@ -1874,7 +1996,7 @@ pub(super) async fn owned_attempt(
 
 /// The caller's attempt, still collecting proof for a live action, and the
 /// requirement of that action's revision it names.
-async fn open_attempt(
+pub(super) async fn open_attempt(
 	connection: &impl Read,
 	participant: Id<AuthAccount>,
 	attempt_id: &str,
@@ -1993,7 +2115,7 @@ async fn issue_word(
 }
 
 /// The live, unbound word for this proof.
-async fn live_word(
+pub(super) async fn live_word(
 	connection: &impl Read,
 	attempt: &Attempt,
 	requirement_key: &str,
@@ -2083,14 +2205,20 @@ pub(super) fn proof_matches(
 	kind: &str,
 	level: &str,
 ) -> bool {
-	if required_kind == ActionRequirementKind::ExternalApp {
+	answers(required_kind, kind)
 		// Partner milestones come from the server's confirmation worker.
-		return matches!(kind, "external_app" | "externalApp");
-	}
-	kind == name(&required_kind)
-		&& (allows_unsigned_capture(backend)
+		&& (required_kind == ActionRequirementKind::ExternalApp
+			|| allows_unsigned_capture(backend)
 			|| matches!(level, "play_integrity_verified" | "secure_enclave_attested")
 			|| (level == "hardware_attested" && backend.play_integrity.is_none()))
+}
+
+/// Whether stored proof is of the kind a requirement asks for. An App's
+/// confirmation is stored as `external_app`, unlike the requirement's own
+/// `externalApp`.
+pub(super) fn answers(required: ActionRequirementKind, stored: &str) -> bool {
+	stored == name(&required)
+		|| (required == ActionRequirementKind::ExternalApp && stored == "external_app")
 }
 
 /// Rebuild the verified manifest before settlement. Older provenance labels

@@ -24,7 +24,6 @@ use super::apps::unsafe_display_char;
 use super::attempts::owned_attempt;
 use super::attempts::period_key;
 use super::attempts::status_of;
-use super::backend;
 use super::catalogue::is_open;
 use super::me;
 use super::parse_id;
@@ -270,15 +269,7 @@ pub async fn request_app_verification(
 	let system = cx
 		.tx()
 		.system("check eligibility for the participant's app proof")?;
-	check_pull(
-		&system,
-		backend(cx.context())?,
-		&attempt,
-		&action,
-		rule,
-		&requirement_id,
-	)
-	.await?;
+	check_pull(&system, &attempt, &action, rule, &requirement_id).await?;
 	let link = eligible_link(&system, &app, &attempt)
 		.await?
 		.ok_or_else(unavailable)?;
@@ -698,7 +689,7 @@ async fn confirm_delivery(
 		});
 	}
 	if verified && rule.app_verification_mode != Some(AppVerificationMode::Pull) {
-		super::moderation::check_safety(tx, backend, &attempt).await?;
+		super::moderation::check_safety(tx, &attempt).await?;
 	}
 	record_confirmation(
 		tx,
@@ -771,7 +762,7 @@ async fn record_confirmation(
 				durable,
 			});
 		};
-		pull_target(tx, backend, &check).await?;
+		pull_target(tx, &check).await?;
 		if verified { "verified" } else { "rejected" }.clone_into(&mut check.status);
 		check.save(tx).await?;
 	}
@@ -882,7 +873,6 @@ pub(crate) async fn decide(
 /// network round trip. A stale check must never answer a push requirement.
 pub(crate) async fn pull_target(
 	db: &impl Read,
-	backend: &Backend,
 	row: &VerilyAppPullCheckRow,
 ) -> rpc::Result<(Attempt, VerilyAppRow, VerilyAppLinkRow)> {
 	let app = VerilyAppRow::get(db, row.app_id).await?;
@@ -892,7 +882,7 @@ pub(crate) async fn pull_target(
 	if !can_pull(&app) || row.status != "pending" {
 		return Err(unavailable());
 	}
-	check_pull(db, backend, &attempt, &action, &rule, &row.requirement_id).await?;
+	check_pull(db, &attempt, &action, &rule, &row.requirement_id).await?;
 	let link = eligible_link(db, &app, &attempt)
 		.await?
 		.filter(|link| link.created_at <= row.created_at)
@@ -905,7 +895,6 @@ pub(crate) async fn pull_target(
 
 async fn check_pull(
 	db: &impl Read,
-	backend: &Backend,
 	attempt: &Attempt,
 	action: &ActionRow,
 	rule: &ActionRequirementView,
@@ -920,7 +909,7 @@ async fn check_pull(
 	{
 		return Err(unavailable());
 	}
-	super::moderation::check_safety(db, backend, attempt).await
+	super::moderation::check_safety(db, attempt).await
 }
 
 #[cfg(test)]
