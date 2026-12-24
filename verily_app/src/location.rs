@@ -3,8 +3,8 @@
 //! The first answer is usually a rough one from Wi-Fi or a mobile mast, and a
 //! satellite fix follows a few seconds later. Each read therefore keeps
 //! listening until a position is good enough, or until waiting longer stops
-//! paying off, and returns the most accurate one it heard. A cached position is
-//! never used where the exact place matters.
+//! paying off, and returns the most accurate one it heard. A place check never
+//! takes a position from before it asked.
 //!
 //! Android and Apple devices use their own location services, and a browser
 //! uses its Geolocation API. Windows and Linux have no location source, so
@@ -83,7 +83,7 @@ impl Goal {
 		maximum_age_ms: 60_000,
 		precise: false,
 	};
-	/// A place check or a creator's pin.
+	/// A place check, which has to show where the phone is now.
 	const PLACE: Self = Self {
 		good_meters: 10,
 		usable_meters: 65,
@@ -91,6 +91,13 @@ impl Goal {
 		timeout_ms: 30_000,
 		maximum_age_ms: 0,
 		precise: true,
+	};
+	/// A creator's pin. A computer that isn't moving often repeats the position
+	/// it took for the permission question and has no newer one to give, so
+	/// this accepts one from a few seconds before.
+	const PIN: Self = Self {
+		maximum_age_ms: 10_000,
+		..Self::PLACE
 	};
 }
 
@@ -260,15 +267,25 @@ pub async fn area() -> Result<Fix, LocationFault> {
 	locate(Goal::AREA).await
 }
 
-/// Exactly where someone is, for a place check or a creator's pin.
+/// Exactly where someone is now, for a place check. Only an installed app
+/// submits one.
+#[cfg(feature = "native")]
 pub async fn place() -> Result<Fix, LocationFault> {
+	exact(Goal::PLACE).await
+}
+
+/// Exactly where a creator is, for the action's pin.
+pub async fn pin() -> Result<Fix, LocationFault> {
+	exact(Goal::PIN).await
+}
+
+async fn exact(goal: Goal) -> Result<Fix, LocationFault> {
 	#[cfg(all(feature = "android", target_arch = "wasm32"))]
 	{
 		// The location plugin asks Android 12 and later for a balanced
 		// position, which can leave satellites off. The capture plugin asks for
 		// the most accurate one and holds the session open while it settles.
-		device::allowed(Goal::PLACE).await?;
-		let goal = Goal::PLACE;
+		device::allowed(goal).await?;
 		let fix = verily_capture::guest::VerilyCapture::new()
 			.map_err(access::fault)?
 			.capture_location(&verily_capture::LocationGoal {
@@ -293,7 +310,7 @@ pub async fn place() -> Result<Fix, LocationFault> {
 	}
 	#[cfg(not(all(feature = "android", target_arch = "wasm32")))]
 	{
-		locate(Goal::PLACE).await
+		locate(goal).await
 	}
 }
 
@@ -397,6 +414,47 @@ mod tests {
 		let (fix, took) = play(Goal::PLACE, &[]);
 		assert_eq!(fix, Err(LocationFault::NotFound));
 		assert_eq!(took, u64::from(Goal::PLACE.timeout_ms));
+	}
+
+	/// A computer that isn't moving: every new listener hears the same position,
+	/// and the location plugin drops it when the goal finds it too old.
+	fn still(goal: Goal, taken_before_ms: u64) -> (Result<Fix, LocationFault>, u64) {
+		const ASKED: u64 = 1_000_000;
+		let clock = Cell::new(ASKED);
+		let taken = ASKED - taken_before_ms;
+		let result = run(best(
+			goal,
+			|| clock.get(),
+			|wait, after| {
+				let captured_at_ms = i64::try_from(taken).unwrap();
+				let oldest = clock.get() - u64::from(goal.maximum_age_ms);
+				if taken >= oldest && after.is_none_or(|after| captured_at_ms > after) {
+					return ready(Ok(Fix {
+						latitude: 51.5,
+						longitude: -0.12,
+						accuracy_meters: 30.0,
+						captured_at_ms,
+						simulated: None,
+					}));
+				}
+				clock.set(clock.get() + u64::from(wait));
+				ready(Err(LocationFault::NotFound))
+			},
+		));
+		(result, clock.get() - ASKED)
+	}
+
+	#[test]
+	fn a_pin_takes_the_position_a_still_computer_took_for_the_permission_question() {
+		let (fix, took) = still(Goal::PIN, 1_400);
+		assert!((accuracy(fix) - 30.0).abs() < f64::EPSILON);
+		assert_eq!(took, u64::from(Goal::PIN.settle_ms));
+		assert_eq!(still(Goal::PIN, 60_000).0, Err(LocationFault::NotFound));
+	}
+
+	#[test]
+	fn a_place_check_never_takes_a_position_from_before_it_asked() {
+		assert_eq!(still(Goal::PLACE, 1_400).0, Err(LocationFault::NotFound));
 	}
 
 	#[test]
