@@ -90,22 +90,23 @@ pub async fn request_media_upload(
 
 	let now = Utc::now();
 	let requirement_key = requirement.id.to_string();
-	// Proof without the live word is refused later, so refuse it before the
-	// phone sends the whole recording.
-	if requirement.spoken_challenge_required
-		&& live_word(cx.tx(), &attempt, &requirement_key, now)
-			.await?
-			.is_none()
-	{
-		return Err(rpc::Error::invalid("spokenChallengeMissing"));
-	}
-
 	let same = same_recording(
 		recordings(cx.tx(), attempt.id, &requirement_key).await?,
 		media.content_type,
 		byte_length,
 		now,
 	)?;
+	// Proof without the live word is refused later, so refuse it before the
+	// phone sends the whole recording. One that was reserved in time still
+	// counts when it's sent again after the word ran out.
+	if same.is_none()
+		&& requirement.spoken_challenge_required
+		&& live_word(cx.tx(), &attempt, &requirement_key, now)
+			.await?
+			.is_none()
+	{
+		return Err(rpc::Error::invalid("spokenChallengeMissing"));
+	}
 	let object_key = if let Some(row) = &same {
 		row.object_key.clone()
 	} else {

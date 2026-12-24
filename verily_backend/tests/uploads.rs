@@ -392,6 +392,30 @@ async fn a_recording_that_needs_a_word_is_not_reserved_without_one() {
 }
 
 #[tokio::test]
+async fn a_recording_can_be_sent_again_after_its_word_ran_out() {
+	let scene = Scene::before_capture("squats", ProofKind::Video).await;
+	scene.open_capture().await;
+	let bytes = media_fixture("video/mp4");
+	let first = scene.request("video/mp4", length(&bytes)).await.unwrap();
+	let system = scene.world.db.system("expire a word in a test");
+	let mut word = SpokenChallengeRow::query().one(&system).await.unwrap();
+	word.expires_at =
+		scene.reservation(&first).await.unwrap().created_at + Duration::milliseconds(2);
+	word.save(&system).await.unwrap();
+
+	let again = scene.request("video/mp4", length(&bytes)).await.unwrap();
+	assert_eq!(again.reservation_id, first.reservation_id);
+	// Another recording would have been made without a live word.
+	assert_invalid(
+		scene.request("video/mp4", length(&bytes) + 1).await,
+		"spokenChallengeMissing",
+	);
+	let (version, digest) = scene.put(&again, "video/mp4", &bytes);
+	scene.confirm(&again, &version, &digest).await.unwrap();
+	scene.submit(&again).await.unwrap();
+}
+
+#[tokio::test]
 async fn an_unused_word_is_kept_as_long_as_its_recording_could_be() {
 	let scene = Scene::new("squats", ProofKind::Video).await;
 	let system = scene.world.db.system("age a word in a test");
