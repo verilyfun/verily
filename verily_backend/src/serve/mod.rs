@@ -18,6 +18,7 @@
 	reason = "every operation fails with an rpc::Error carrying a stable code"
 )]
 
+mod abuse;
 mod account;
 mod apps;
 mod attempts;
@@ -29,6 +30,7 @@ mod moderation;
 mod review;
 mod rewards_ops;
 mod templates;
+mod uploads;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -64,12 +66,14 @@ use verily_verification::storage::EvidenceStore;
 use verily_verification::storage::StorageConfig;
 use verily_verification::storage::StorageError;
 
+pub use abuse::AbuseGate;
 pub use account::close_account;
 pub use account::create_wallet_link_challenge;
 pub use account::link_payout_wallet;
 pub use account::list_my_payouts;
 pub use account::sign_out;
 pub use account::wallet_status;
+pub(crate) use apps::active_owner;
 pub use apps::add_app_redirect_uri;
 pub use apps::cancel_verification_request;
 pub use apps::create_app;
@@ -103,11 +107,9 @@ pub use attempts::submit_media_proof;
 pub use attempts::submit_motion_proof;
 pub use attempts::submit_qr_proof;
 pub use attest::begin_app_attest_registration;
-pub use attest::confirm_media_upload;
 pub use attest::create_qr_challenge;
 pub use attest::query_device_check;
 pub use attest::register_app_attest_key;
-pub use attest::request_media_upload;
 pub use attest::update_device_check;
 pub use catalogue::get_action;
 pub use catalogue::get_draft;
@@ -122,13 +124,10 @@ pub use external::request_app_verification;
 pub use moderation::appeal_moderation;
 pub use moderation::get_moderation_case;
 pub use moderation::is_action_safety_held;
-pub use moderation::is_subject_blocked;
 pub use moderation::list_moderation_queue;
 pub use moderation::list_my_appeals;
 pub use moderation::list_my_moderation_cases;
 pub use moderation::list_review_appeals;
-pub use moderation::pseudonymize_subject;
-pub use moderation::record_abuse_risk;
 pub use moderation::report_content;
 pub use moderation::reserve_inference_call;
 pub use moderation::resolve_appeal;
@@ -145,6 +144,8 @@ pub use rewards_ops::get_reward_pool;
 pub use rewards_ops::prepare_reward_funding;
 pub use templates::draft_action_from_prompt;
 pub use templates::list_templates;
+pub use uploads::confirm_media_upload;
+pub use uploads::request_media_upload;
 
 use crate::MountedVerification;
 use crate::partner_http::ReceiptSigner;
@@ -187,8 +188,9 @@ pub struct Backend {
 	/// `None` in production when `VERILY_RECEIPT_SIGNING_PRIVATE_KEY` is unset (never signs with dev keys).
 	pub receipt_signer: Option<Arc<ReceiptSigner>>,
 	pub(crate) webhook_master: WebhookMaster,
-	/// HMAC salt for pseudonymizing accounts/devices in abuse-risk rows.
-	pub abuse_salt: Vec<u8>,
+	/// Refuses replayed proof and holds suspicious proof for a person. `None`
+	/// where it is switched off.
+	pub abuse_gate: Option<AbuseGate>,
 }
 
 impl Backend {
@@ -341,13 +343,8 @@ impl Backend {
 		)
 		.map_err(StorageError::Config)?;
 
-		let abuse_salt = env_map
-			.get("VERILY_ABUSE_RISK_SALT")
-			.filter(|s| !s.trim().is_empty())
-			.map_or_else(
-				|| b"verily-dev-abuse-salt".to_vec(),
-				|s| s.as_bytes().to_vec(),
-			);
+		let abuse_gate =
+			AbuseGate::configured(env_map, is_production).map_err(StorageError::Config)?;
 
 		Ok(Self {
 			rewards,
@@ -363,7 +360,7 @@ impl Backend {
 			draft_generator,
 			receipt_signer,
 			webhook_master,
-			abuse_salt,
+			abuse_gate,
 		})
 	}
 
@@ -397,7 +394,7 @@ impl Backend {
 			draft_generator: Arc::new(ActionDraftGenerator::new(None)),
 			receipt_signer: Some(Arc::new(ReceiptSigner::development())),
 			webhook_master: WebhookMaster::development(),
-			abuse_salt: b"verily-test-abuse-salt".to_vec(),
+			abuse_gate: None,
 		}
 	}
 }
@@ -490,7 +487,7 @@ pub(crate) fn proof_kind(kind: ActionRequirementKind) -> ProofKind {
 }
 
 /// The JSON name of a serde enum value, the way the tables store it.
-fn name<T: serde::Serialize>(value: &T) -> String {
+pub(crate) fn name<T: serde::Serialize>(value: &T) -> String {
 	serde_json::to_value(value)
 		.ok()
 		.and_then(|value| value.as_str().map(str::to_owned))

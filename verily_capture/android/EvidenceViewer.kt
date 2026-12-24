@@ -334,7 +334,9 @@ private fun decodePhoto(fd: FileDescriptor): Bitmap {
             inSampleSize = 1
         }
     BitmapFactory.decodeFileDescriptor(fd, null, options)
-    if (options.outWidth <= 0 || options.outHeight <= 0 || options.outMimeType !in EvidenceKind.PHOTO.types) throw IOException()
+    // Android reports a HEIC photo by the name of its container.
+    val type = if (options.outMimeType == "image/heif") "image/heic" else options.outMimeType
+    if (options.outWidth <= 0 || options.outHeight <= 0 || type !in EvidenceKind.PHOTO.types) throw IOException()
     while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > 2048) {
         options.inSampleSize *= 2
     }

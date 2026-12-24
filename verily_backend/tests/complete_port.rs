@@ -30,6 +30,8 @@ use verily_api::ActionFilter;
 use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
 use verily_api::DraftInput;
+use verily_api::PlaceCheck;
+use verily_api::PlaceRetry;
 use verily_api::ProofKind;
 use verily_api::ReportCategory;
 use verily_app::ops::AddAppRedirectUri;
@@ -720,7 +722,8 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	.unwrap();
 
 	// Exercise a recording-sized body above Axum's default 2 MiB extractor limit.
-	let bytes = vec![0x42; (2 << 20) + 1];
+	let mut bytes = vec![0x42; (2 << 20) + 1];
+	bytes[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
 	let sha_hex = hex_lower(&Sha256::digest(&bytes));
 	let plan = leptoskit_rpc::server::call_as(
 		&db,
@@ -749,6 +752,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 		.presign_put(
 			&plan.object_key,
 			"image/jpeg",
+			1,
 			chrono::Utc::now() - chrono::Duration::minutes(1),
 			1,
 		)
@@ -1084,6 +1088,18 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 		assert!(result.err().unwrap().to_string().contains(webhook_key));
 	}
 	b2_env.insert(webhook_key.into(), STANDARD.encode([0xfb; 32]));
+	// The abuse gate is on in production, and needs a secret of its own.
+	let no_abuse_secret = verily_backend::Backend::from_env_map(
+		rewards.clone(),
+		verification.clone(),
+		None,
+		None,
+		&b2_env,
+		true,
+	);
+	let refusal = no_abuse_secret.err().unwrap().to_string();
+	assert!(refusal.contains("VERILY_ABUSE_RISK_SALT"));
+	b2_env.insert("VERILY_ABUSE_RISK_SALT".into(), STANDARD.encode([0x5c; 32]));
 	let prod_no_signer = verily_backend::Backend::from_env_map(
 		rewards.clone(),
 		verification.clone(),
@@ -1094,6 +1110,7 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 	)
 	.unwrap();
 	assert!(prod_no_signer.receipt_signer.is_none());
+	assert!(prod_no_signer.abuse_gate.is_some());
 
 	// A real 32-byte Ed25519 seed signs receipts in whichever base64 form it was
 	// written. These bytes encode differently in each.
@@ -1639,7 +1656,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
-	assert!(receipt.stored);
+	assert!(matches!(receipt, PlaceCheck::Stored(_)));
 	// Both fixes used to round to the same digest despite different inputs.
 	assert_conflict(
 		leptoskit_rpc::server::call_as(
@@ -1719,7 +1736,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	.unwrap();
 	assert_eq!(nyc_outcome.status, AttemptStatus::PendingReview);
 
-	// 4. Bob checks in 2 km outside London geofence -> Rejected!
+	// 4. Bob checks in 2 km outside London geofence -> not counted, still open.
 	let bob_london = leptoskit_rpc::server::call_as(
 		&db,
 		bob_id.clone(),
@@ -1741,7 +1758,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
-	leptoskit_rpc::server::call_as(
+	let bob_check = leptoskit_rpc::server::call_as(
 		&db,
 		bob_id.clone(),
 		None,
@@ -1757,6 +1774,10 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
+	assert_eq!(
+		bob_check,
+		PlaceCheck::Again(PlaceRetry::OutsideArea { checks_left: 4 })
+	);
 	let bob_outcome = leptoskit_rpc::server::call_as(
 		&db,
 		bob_id,
@@ -1767,7 +1788,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
-	assert_eq!(bob_outcome.status, AttemptStatus::Rejected);
+	assert_eq!(bob_outcome.status, AttemptStatus::CollectingEvidence);
 }
 
 #[tokio::test]

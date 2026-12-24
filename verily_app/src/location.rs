@@ -135,15 +135,30 @@ where
 	best.ok_or(LocationFault::NotFound)
 }
 
-/// How long someone has to answer a browser's question about their location.
-#[cfg(any(test, not(feature = "native")))]
+/// How long someone has to answer a question about their location.
 const ANSWER_MS: u32 = 60_000;
 
+/// When a screen may stop waiting for [`place`]. Later than any answer that
+/// comes in time, so it only ends a read that got stuck.
+pub const PLACE_LIMIT_MS: u64 = (ANSWER_MS + Goal::PLACE.timeout_ms + 15_000) as u64;
+
+/// How long a browser may take over its first position. `allowed` is whether it
+/// says that it won't ask: only a yes means that nobody has to answer first.
+#[cfg(any(test, not(feature = "native")))]
+const fn first_wait_ms(goal: Goal, allowed: Option<bool>) -> u32 {
+	match allowed {
+		Some(true) => goal.timeout_ms,
+		Some(false) | None => ANSWER_MS,
+	}
+}
+
 /// As [`best`], from a source that asks for permission before its first
-/// position. The clock starts once that has arrived.
+/// position, which may take `answer_ms`. The clock starts once that has
+/// arrived.
 #[cfg(any(test, not(feature = "native")))]
 async fn best_once_asked<N, F>(
 	goal: Goal,
+	answer_ms: u32,
 	now: impl Fn() -> u64,
 	mut next: N,
 ) -> Result<Fix, LocationFault>
@@ -151,7 +166,7 @@ where
 	N: FnMut(u32) -> F,
 	F: Future<Output = Result<Fix, LocationFault>>,
 {
-	let mut first = Some(next(ANSWER_MS).await?);
+	let mut first = Some(next(answer_ms).await?);
 	best(goal, now, |wait, _| {
 		let heard = first.take().ok_or_else(|| next(wait));
 		async {
@@ -286,7 +301,9 @@ mod browser {
 	use leptoskit::query::{now_ms, try_sleep};
 	use wasm_bindgen::JsCast as _;
 	use wasm_bindgen::closure::Closure;
-	use web_sys::{Geolocation, Position, PositionError, PositionOptions};
+	use wasm_bindgen_futures::JsFuture;
+	use web_sys::{Geolocation, PermissionDescriptor, PermissionName, PermissionState};
+	use web_sys::{PermissionStatus, Position, PositionError, PositionOptions};
 
 	use super::{Fix, Goal, LocationFault};
 
@@ -331,7 +348,8 @@ mod browser {
 			let options = PositionOptions::new();
 			options.set_enable_high_accuracy(goal.precise);
 			options.set_maximum_age(goal.maximum_age_ms);
-			options.set_timeout(goal.timeout_ms);
+			// Without a timeout: Chromium counts the time that someone takes to
+			// answer its question.
 
 			let ear = Ear::default();
 			let found = Closure::<dyn FnMut(Position)>::new({
@@ -397,9 +415,19 @@ mod browser {
 		}
 	}
 
+	/// Whether the browser says it won't ask. Only a yes is worth anything.
+	async fn allowed() -> Option<bool> {
+		let permissions = web_sys::window()?.navigator().permissions().ok()?;
+		let location = PermissionDescriptor::new(PermissionName::Geolocation);
+		let status = JsFuture::from(permissions.query(&location).ok()?).await;
+		let status: PermissionStatus = status.ok()?.dyn_into().ok()?;
+		Some(status.state() == PermissionState::Granted)
+	}
+
 	pub(super) async fn read(goal: Goal) -> Result<Fix, LocationFault> {
+		let answer_ms = super::first_wait_ms(goal, allowed().await);
 		let watch = Watch::start(goal)?;
-		super::best_once_asked(goal, now_ms, |wait| watch.next(wait)).await
+		super::best_once_asked(goal, answer_ms, now_ms, |wait| watch.next(wait)).await
 	}
 }
 
@@ -552,18 +580,30 @@ mod tests {
 	}
 
 	#[test]
-	fn a_browser_asks_first_and_its_one_position_is_enough() {
-		// Someone thinks about the question for 40 seconds, and a computer that
-		// isn't moving never says anything again.
+	fn only_a_browser_that_will_not_ask_gets_the_shorter_wait() {
+		for goal in [Goal::AREA, Goal::PLACE] {
+			assert_eq!(first_wait_ms(goal, Some(true)), goal.timeout_ms);
+			// It will ask, or it refused, or it can't tell.
+			assert_eq!(first_wait_ms(goal, Some(false)), ANSWER_MS);
+			assert_eq!(first_wait_ms(goal, None), ANSWER_MS);
+		}
+	}
+
+	/// As [`play`], in a browser that has to ask first.
+	fn ask(goal: Goal, heard: &[(u64, f64)]) -> (Result<Fix, LocationFault>, u64) {
 		let clock = Cell::new(1_000_000);
-		let mut heard = VecDeque::from([(40_000, 30.0)]);
+		let first = Cell::new(true);
+		let mut heard = VecDeque::from(heard.to_vec());
 		let result = run(best_once_asked(
-			Goal::PLACE,
+			goal,
+			first_wait_ms(goal, None),
 			|| clock.get(),
 			|wait| {
+				if first.replace(false) {
+					assert_eq!(wait, ANSWER_MS);
+				}
 				let (delay, answer) = match heard.pop_front() {
 					Some((delay, accuracy_meters)) => {
-						assert_eq!(wait, ANSWER_MS);
 						let fix = Fix {
 							latitude: 51.5,
 							longitude: -0.12,
@@ -580,12 +620,29 @@ mod tests {
 				ready(answer)
 			},
 		));
+		(result, clock.get() - 1_000_000)
+	}
+
+	#[test]
+	fn a_screen_waits_for_the_slowest_answer_that_still_counts() {
+		// The question is answered at the last moment, and nothing better than
+		// a rough position follows.
+		let (result, took) = ask(Goal::PLACE, &[(u64::from(ANSWER_MS) - 1, 900.0)]);
+		assert!((accuracy(result) - 900.0).abs() < f64::EPSILON);
+		assert!(took < PLACE_LIMIT_MS, "{took}");
+	}
+
+	#[test]
+	fn a_browser_asks_first_and_its_one_position_is_enough() {
+		// Someone thinks about the question for 40 seconds, and a computer that
+		// isn't moving never says anything again.
+		let (result, took) = ask(Goal::PLACE, &[(40_000, 30.0)]);
 		assert!((accuracy(result) - 30.0).abs() < f64::EPSILON);
-		let settled = u64::from(Goal::PLACE.settle_ms);
-		assert_eq!(clock.get() - 1_000_000, 40_000 + settled);
+		assert_eq!(took, 40_000 + u64::from(Goal::PLACE.settle_ms));
 
 		let refused = run(best_once_asked(
 			Goal::PLACE,
+			ANSWER_MS,
 			|| 0,
 			|_| ready(Err(LocationFault::Denied)),
 		));
