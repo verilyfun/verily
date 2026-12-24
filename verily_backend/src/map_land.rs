@@ -89,6 +89,21 @@ struct Shelf {
 	turn: u64,
 }
 
+/// A request that waits for a square. It tidies up when it ends, also when the
+/// phone hangs up before there is an answer.
+struct Waiting<'a> {
+	land: &'a MapLand,
+	square: Arc<OnceCell<Bytes>>,
+}
+
+impl Drop for Waiting<'_> {
+	fn drop(&mut self) {
+		// Tidying keeps a square that someone still waits for.
+		drop(std::mem::take(&mut self.square));
+		self.land.tidy();
+	}
+}
+
 /// Where the land comes from, and what has been fetched of it.
 pub struct MapLand {
 	source: Option<Url>,
@@ -142,8 +157,12 @@ impl MapLand {
 	/// kept then, so the next request tries again.
 	pub async fn square(&self, tile: Tile) -> Result<Bytes, LandError> {
 		let source = self.source.as_ref().ok_or(LandError::Off)?;
-		let land = self.slot(tile);
-		let packed = land
+		let waiting = Waiting {
+			land: self,
+			square: self.slot(tile),
+		};
+		waiting
+			.square
 			.get_or_try_init(|| async {
 				let _turn = self
 					.fetches
@@ -157,11 +176,7 @@ impl MapLand {
 					.map_err(|_| LandError::Source("an unreadable tile"))?
 			})
 			.await
-			.cloned();
-		// Tidying keeps a square that someone still waits for.
-		drop(land);
-		self.tidy();
-		packed
+			.cloned()
 	}
 
 	fn slot(&self, tile: Tile) -> Arc<OnceCell<Bytes>> {
@@ -379,6 +394,22 @@ mod tests {
 			let square = Tile::new(3, x, 0).unwrap();
 			assert!(land.square(square).await.is_err());
 		}
+		assert!(land.shelf.lock().unwrap().squares.is_empty());
+	}
+
+	#[tokio::test]
+	async fn a_square_nobody_waits_for_any_more_takes_no_room() {
+		// This one takes the call and never says a word.
+		let quiet = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = format!("http://{}/", quiet.local_addr().unwrap());
+		let land = MapLand::from_env(&HashMap::from([(SOURCE_ENV.to_owned(), address)])).unwrap();
+		let square = Tile::new(3, 1, 2).unwrap();
+		let hang_up = Duration::from_millis(50);
+		let (first, second) = tokio::join!(
+			tokio::time::timeout(hang_up, land.square(square)),
+			tokio::time::timeout(hang_up, land.square(square)),
+		);
+		assert!(first.is_err() && second.is_err(), "nobody got an answer");
 		assert!(land.shelf.lock().unwrap().squares.is_empty());
 	}
 

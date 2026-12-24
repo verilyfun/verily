@@ -268,6 +268,10 @@ fn busy_square() -> Vec<u8> {
 					Shape::Point(260, 9),
 				),
 				(json!({ "class": "city", "rank": 1 }), Shape::Point(9, 9)),
+				(
+					json!({ "class": "city", "name": "La".repeat(41), "rank": 1 }),
+					Shape::Point(9, 9),
+				),
 			],
 		)
 		.layer(
