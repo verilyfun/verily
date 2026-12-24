@@ -319,6 +319,35 @@ async fn the_seed_fills_the_catalogue_once_and_funds_rewards_from_chain_state() 
 	assert!(detail.proofs.iter().all(|proof| proof.live));
 }
 
+/// A phone movement's target is the task itself. How the server measures it
+/// stays on the server until a capture begins.
+#[tokio::test]
+async fn a_step_says_how_to_move_the_phone() {
+	let world = world().await;
+	let owner = world.person("owner@example.com").await;
+	let draft = DraftInput {
+		title: "Spin".into(),
+		summary: "Turn around twice.".into(),
+		place_name: "Anywhere".into(),
+		proofs: vec![ProofKind::Movement],
+		proof_rules: vec![ProofRule::new(ProofKind::Movement, "Spin", "Turn around.")],
+		motion: Some(PhoneMotion::Rotation { repetitions: 2 }),
+		..DraftInput::blank()
+	};
+	let saved = world
+		.call(&owner.identity, SaveAction { draft })
+		.await
+		.unwrap();
+	let action = GetAction {
+		action_id: saved.id,
+	};
+	let proofs = world.call(&owner.identity, action).await.unwrap().proofs;
+	assert_eq!(
+		serde_json::to_value(proofs[0].motion).unwrap(),
+		serde_json::json!({ "kind": "rotation", "repetitions": 2 })
+	);
+}
+
 /// A card names each kind of proof, and tells only the person themselves how
 /// far they got. Counting reps on camera is movement too.
 #[tokio::test]

@@ -687,7 +687,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						.then(|| step::Step(route.attempt.clone(), route.requirement.clone())),
 				)
 				.with(coaching)
-				.with(motion.map(|target| chrome::Title(crate::live::motion_target(target))))
+				// The step above says it before a try, and after one that failed.
+				.with(
+					motion
+						.filter(|_| !phase.get().can_start())
+						.map(|target| chrome::Title(crate::live::motion_target(target))),
+				)
 				.with(word.map(|word| {
 					if phase.get().can_review() {
 						chrome::Body(l10n.capture_review_word_check(&word))
@@ -1991,6 +1996,7 @@ mod tests {
 					sent: false,
 					movement_kind: movement.map(ToOwned::to_owned),
 					target_repetitions: movement.map(|_| 10),
+					motion: None,
 				},
 			);
 			let store = crate::state::Store::default();

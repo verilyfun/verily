@@ -217,7 +217,6 @@ pub struct ProofNeed {
 	/// Fresh capture. The screen opens the shell plugin and never a library.
 	pub live: bool,
 	/// What the creator asks people to do for it, in the creator's words.
-	/// Never what the proof is checked against.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub instructions: Option<String>,
 	/// The server has this proof for the person's current attempt.
@@ -229,6 +228,9 @@ pub struct ProofNeed {
 	pub movement_kind: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub target_repetitions: Option<u32>,
+	/// How the phone itself has to move.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub motion: Option<PhoneMotion>,
 }
 
 /// Kinds of proof an action can ask for.
