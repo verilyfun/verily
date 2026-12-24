@@ -791,6 +791,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Confirm`
 	fn approve_confirm(&self) -> &'static str;
+	/// The change was made, but this build doesn't know what kind it was.
+	///
+	/// `You confirmed this`
+	fn approve_confirmed(&self) -> &'static str;
+	/// Below approveConfirmed.
+	///
+	/// `This version of Verily can’t show what it changed. Update the app to see it.`
+	fn approve_confirmed_help(&self) -> &'static str;
 	/// The exact point where the action happens, in degrees.
 	///
 	/// `Pin: {latitude}, {longitude}`
@@ -6330,6 +6338,12 @@ impl Messages for En {
 	}
 	fn approve_confirm(&self) -> &'static str {
 		"Confirm"
+	}
+	fn approve_confirmed(&self) -> &'static str {
+		"You confirmed this"
+	}
+	fn approve_confirmed_help(&self) -> &'static str {
+		"This version of Verily can’t show what it changed. Update the app to see it."
 	}
 	fn approve_coordinates(&self, latitude: &str, longitude: &str) -> String {
 		format!("Pin: {latitude}, {longitude}")

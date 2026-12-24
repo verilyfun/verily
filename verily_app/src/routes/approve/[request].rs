@@ -209,7 +209,8 @@ fn load(
 		watch.set(waits);
 	}
 	if let Some(item) = data {
-		return if item.id == route.request {
+		// A link may spell the id in capitals. The server answers with its own.
+		return if item.id.eq_ignore_ascii_case(&route.request) {
 			answer(route, navigation, &item)
 		} else {
 			unavailable()
@@ -460,7 +461,7 @@ impl Visit {
 	/// it. The editor would show the old text and save it over the change. Any
 	/// other answer left the draft alone, so what the person typed stays.
 	fn forget_replaced(&self, item: &AgentRequestView) {
-		let AgentChange::Edit { action_id, .. } = &item.change else {
+		let Some(AgentChange::Edit { action_id, .. }) = &item.change else {
 			return;
 		};
 		if item.status != AgentRequestStatus::Confirmed {
@@ -625,17 +626,7 @@ fn on_phone(visit: Visit, item: &AgentRequestView) -> Element {
 			})
 		}
 		Some(Ok(text)) => match AgentChange::from_json(&text) {
-			// Never offer to sign terms that aren't on the page.
-			Ok(change) if !change.is_complete() => View()
-				.class(theme::STACK)
-				.child(prepared_by(item))
-				.child(chrome::Card(
-					945,
-					Fragment::new().with(chrome::Body(l10n.approve_incomplete())),
-				))
-				.children(problem(visit.step.get()))
-				.child(decline_button(visit.step.get(), move || visit.decline())),
-			Ok(change) => {
+			Ok(change) if agent_change::says_everything(&change) => {
 				let decline = visit.clone();
 				let step = visit.step.get();
 				review(
@@ -646,17 +637,27 @@ fn on_phone(visit: Visit, item: &AgentRequestView) -> Element {
 					move || decline.decline(),
 				)
 			}
+			// Never offer to sign terms that aren't on the page.
+			Ok(_) => unreadable(visit, item, l10n.approve_incomplete()),
 			// A newer server can prepare changes that this build can't show.
-			// Never offer to sign one.
-			Err(_) => View()
-				.class(theme::STACK)
-				.child(prepared_by(item))
-				.child(chrome::Card(
-					933,
-					Fragment::new().with(chrome::Body(l10n.approve_update())),
-				)),
+			Err(_) => unreadable(visit, item, l10n.approve_update()),
 		},
 	}
+}
+
+/// A request this page can't show in full. Turning it down is still safe.
+fn unreadable(visit: Visit, item: &AgentRequestView, why: &'static str) -> Element {
+	let step = visit.step.get();
+	View()
+		.class(theme::STACK)
+		.child(prepared_by(item))
+		.child(notice(why))
+		.children(problem(step))
+		.child(decline_button(step, move || visit.decline()))
+}
+
+fn notice(why: &'static str) -> Element {
+	chrome::Card(933, Fragment::new().with(chrome::Body(why)))
 }
 
 fn review(
@@ -724,7 +725,10 @@ fn elsewhere(visit: Visit, item: &AgentRequestView, origin: Option<&str>) -> Ele
 	View()
 		.class(theme::STACK)
 		.child(prepared_by(item))
-		.child(agent_change::details(&item.change))
+		.child(match &item.change {
+			Some(change) => agent_change::details(change),
+			None => notice(l10n.approve_update()),
+		})
 		.child(chrome::RoleCard(
 			Role::Review,
 			939,
@@ -791,8 +795,12 @@ fn closed(
 		(AgentRequestStatus::Confirmed, Some(Resumed)) => {
 			(l10n.approve_resumed(), l10n.approve_resume_effect())
 		}
-		(AgentRequestStatus::Confirmed, Some(Published) | None) => {
+		(AgentRequestStatus::Confirmed, Some(Published)) => {
 			(l10n.approve_published(), l10n.approve_live_done())
+		}
+		// A newer server did something this build has no words for.
+		(AgentRequestStatus::Confirmed, None) => {
+			(l10n.approve_confirmed(), l10n.approve_confirmed_help())
 		}
 		(AgentRequestStatus::Declined, _) => (l10n.approve_declined(), l10n.approve_nothing()),
 		(AgentRequestStatus::Withdrawn, _) => (l10n.approve_withdrawn(), l10n.approve_nothing()),
@@ -806,7 +814,7 @@ fn closed(
 	let next = item
 		.action_id
 		.clone()
-		.filter(|_| status == AgentRequestStatus::Confirmed)
+		.filter(|_| status == AgentRequestStatus::Confirmed && item.outcome.is_some())
 		.map(|action| {
 			let edit = Route::EditAction(EditAction {
 				action: action.clone(),
@@ -822,7 +830,7 @@ fn closed(
 	chrome::Card(
 		943,
 		Fragment::new()
-			.with(chrome::Label(item.change.title()))
+			.with(chrome::Label(item.title.clone()))
 			.with(chrome::Title(title))
 			.with(chrome::Body(body))
 			.with(elsewhere.then(|| chrome::Body(l10n.funding_needs_android())))
@@ -870,11 +878,12 @@ mod tests {
 			id: ID.into(),
 			agent_name: "Claude".into(),
 			status,
-			change: AgentChange::Create {
+			title: agent_change::fixture::draft().title,
+			change: Some(AgentChange::Create {
 				draft: agent_change::fixture::draft(),
 				publish: true,
 				app_name: None,
-			},
+			}),
 			action_id: outcome.map(|_| "act".into()),
 			outcome,
 			created_at_unix: 0,
@@ -1011,13 +1020,56 @@ mod tests {
 			});
 			assert!(ui.tree().contains("needs a newer version of Verily"));
 			assert!(ui.find(&button("Confirm")).is_err(), "{text}");
+			ui.find(&button("Decline")).unwrap();
 		}
+	}
+
+	#[test]
+	fn a_newer_kind_of_request_asks_for_an_update_everywhere() {
+		let newer = |status| AgentRequestView {
+			change: None,
+			..item(status, None)
+		};
+		let nav = Navigation::new(route());
+		let router = nav.clone();
+		let ui = tester(move || answer(&route(), &router, &newer(AgentRequestStatus::Confirmed)));
+		assert!(ui.tree().contains("Fill a bag of litter"));
+		assert!(ui.tree().contains("You confirmed this"));
+		assert!(!ui.tree().contains("It’s live"));
+		let ui = tester(move || {
+			elsewhere(
+				Visit::current(&route()),
+				&newer(AgentRequestStatus::Waiting),
+				Some("https://verily.fun"),
+			)
+		});
+		assert!(ui.tree().contains("needs a newer version of Verily"));
+		ui.find(&button("Decline")).unwrap();
+	}
+
+	#[test]
+	fn a_link_in_capitals_opens_the_same_request() {
+		let shouted = Approve {
+			request: ID.to_uppercase(),
+		};
+		assert!(shouted.valid() && shouted != route());
+		let mut ui = tester(move || {
+			let scope = QueryScope::new(|_: Args<GetAgentRequest>| {
+				ready(Ok(item(AgentRequestStatus::Declined, None)))
+			})
+			.with_name("approve.test");
+			load(scope, &shouted, &Navigation::new(shouted.clone()))
+		});
+		crate::test_runtime::settle();
+		ui.pump();
+		assert!(ui.tree().contains("Fill a bag of litter"), "{}", ui.tree());
 	}
 
 	#[test]
 	fn a_change_that_leaves_a_term_out_has_nothing_to_confirm() {
 		let mut draft = agent_change::fixture::draft();
-		draft.schedule = None;
+		// The total can't be worked out, so the page can't say it.
+		draft.reward_amount = "about 2".into();
 		let text = serde_json::to_string(&AgentChange::Create {
 			draft,
 			publish: true,
@@ -1069,7 +1121,7 @@ mod tests {
 				let count = count.clone();
 				review(
 					&waiting(),
-					&waiting().change,
+					waiting().change.as_ref().unwrap(),
 					step,
 					move || {
 						count.fetch_add(1, Ordering::Relaxed);
@@ -1217,7 +1269,7 @@ mod tests {
 			let root = Owner::new();
 			let shown = root.with(|| {
 				RwSignal::new(AgentRequestView {
-					change: change.clone(),
+					change: Some(change.clone()),
 					..item(status, None)
 				})
 			});
@@ -1299,7 +1351,7 @@ mod tests {
 				let typed = Typed::new(&change, first);
 				typed.visit.active.set(false);
 				run(typed.visit.finish(Ok(AgentRequestView {
-					change: change.clone(),
+					change: Some(change.clone()),
 					..item(last, None)
 				})));
 				assert_eq!(typed.keeps_the_form(), keeps, "{last:?} on the phone");

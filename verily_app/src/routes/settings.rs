@@ -28,6 +28,8 @@ use crate::agents::Access;
 use crate::chrome;
 #[cfg(any(feature = "android", feature = "ios"))]
 use crate::host;
+#[cfg(any(feature = "android", feature = "ios"))]
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AgentRequestStatus;
 use crate::ops::CloseAccount;
@@ -229,7 +231,7 @@ fn waiting(navigation: &Navigation) -> Option<Element> {
 						.class("gap-2")
 						.child(chrome::Label(l10n.approve_from(&request.agent_name)))
 						.child(chrome::Quiet(
-							l10n.agent_review(request.change.title()),
+							l10n.agent_review(&request.title),
 							move || navigation.navigate(route.clone()),
 							false,
 							chrome::seed_for(&request.id),
@@ -282,22 +284,35 @@ fn scanner(navigation: &Navigation) -> Element {
 				return;
 			}
 			scanning.set(false);
-			match code {
-				Ok(code) => match phone_links::scanned(&code, crate::native_origin()) {
-					Some(request) if navigation.current() == Route::Settings => {
-						navigation.navigate(request);
-					}
-					Some(_) => {}
-					None => problem.set(Some(l10n.agent_scan_wrong())),
-				},
-				Err(_) => problem.set(Some(l10n.agent_scan_failed())),
-			}
+			problem.set(follow(&navigation, code, &l10n));
 		});
 	};
 	View()
 		.class(theme::STACK)
 		.child(chrome::Quiet(l10n.agent_scan(), scan, scanning.get(), 629))
 		.children(problem.get().map(chrome::Body))
+}
+
+/// Opens the request in a scanned code, or says why there is none. A scan that
+/// ends after the person left Settings is one they no longer want, so it takes
+/// them nowhere and leaves no error for their next visit.
+#[cfg(any(feature = "android", feature = "ios"))]
+fn follow(
+	navigation: &Navigation,
+	code: Result<String, host::HostFault>,
+	l10n: &L10n,
+) -> Option<&'static str> {
+	if navigation.current() != Route::Settings {
+		return None;
+	}
+	let Ok(code) = code else {
+		return Some(l10n.agent_scan_failed());
+	};
+	let Some(request) = phone_links::scanned(&code, crate::native_origin()) else {
+		return Some(l10n.agent_scan_wrong());
+	};
+	navigation.navigate(request);
+	None
 }
 
 /// The IdP refreshes the grants after a disconnect, including when another
@@ -480,17 +495,15 @@ mod tests {
 		use leptoskit::rpc::client::Args;
 		use leptoskit::rpc::client::query_scope;
 
-		use crate::model::AgentChange;
 		use crate::model::AgentRequestView;
 
 		let request = |id: &str, title: &str, status, expires_at_unix| AgentRequestView {
 			id: id.into(),
 			agent_name: "Hiker".into(),
 			status,
-			change: AgentChange::Pause {
-				action_id: "act".into(),
-				title: title.into(),
-			},
+			title: title.into(),
+			// Of a kind this build doesn't know, which must not hide the row.
+			change: None,
 			action_id: None,
 			outcome: None,
 			created_at_unix: 0,
@@ -522,6 +535,44 @@ mod tests {
 		);
 		ui.tap(&button("Review “Canal walk”")).unwrap();
 		assert_eq!(nav.current(), crate::initial_route("/approve/one"));
+	}
+
+	#[cfg(any(feature = "android", feature = "ios"))]
+	#[test]
+	fn a_scan_that_ends_after_leaving_settings_does_nothing() {
+		const REQUEST: &str = "/approve/6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+		let scans = || {
+			[
+				Ok(format!("https://verily.fun{REQUEST}")),
+				Ok("https://example.com/menu".to_owned()),
+				Err(host::HostFault::Rejected),
+			]
+		};
+		let _ui = tester(move || {
+			let l10n = use_l10n();
+			let here = || Navigation::new(Route::Settings);
+			let said = scans().map(|code| follow(&here(), code, &l10n));
+			assert_eq!(
+				said,
+				[
+					None,
+					Some(l10n.agent_scan_wrong()),
+					Some(l10n.agent_scan_failed())
+				]
+			);
+			let nav = here();
+			assert_eq!(
+				follow(&nav, scans().into_iter().next().unwrap(), &l10n),
+				None
+			);
+			assert_eq!(nav.current(), crate::initial_route(REQUEST));
+			let left = Navigation::new(Route::Do);
+			for code in scans() {
+				assert_eq!(follow(&left, code, &l10n), None);
+				assert_eq!(left.current(), Route::Do);
+			}
+			View()
+		});
 	}
 
 	#[test]

@@ -4696,6 +4696,14 @@
   "@approveIncomplete": {
     "description": "The change does not say every term, so there is no Confirm button."
   },
+  "approveConfirmed": "You confirmed this",
+  "@approveConfirmed": {
+    "description": "The change was made, but this build doesn't know what kind it was."
+  },
+  "approveConfirmedHelp": "This version of Verily can’t show what it changed. Update the app to see it.",
+  "@approveConfirmedHelp": {
+    "description": "Below approveConfirmed."
+  },
   "approveUpdate": "This request needs a newer version of Verily. Update the app, then open it again.",
   "@approveUpdate": {
     "description": "This build cannot show every part of the change."

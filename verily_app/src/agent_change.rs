@@ -60,6 +60,20 @@ pub(crate) fn details(change: &AgentChange) -> Element {
 		.child(reward(draft, seed + 4))
 }
 
+/// Whether [`details`] puts every term of `change` on the page. Nobody can
+/// confirm one that it leaves out.
+pub(crate) fn says_everything(change: &AgentChange) -> bool {
+	change.is_complete()
+		&& change.draft().is_none_or(|draft| {
+			let amount = draft.reward_amount.trim();
+			amount.is_empty()
+				|| draft
+					.schedule
+					.as_ref()
+					.is_some_and(|schedule| total(amount, schedule.max_payouts).is_some())
+		})
+}
+
 /// What the draft an edit replaces is called now. Its new title says nothing
 /// about which draft that is.
 fn replaces(change: &AgentChange) -> Option<&str> {
@@ -584,6 +598,30 @@ mod tests {
 		let tree = ui.tree();
 		assert!(tree.contains("Replaces your draft “First words”"));
 		assert!(tree.contains("Fill a bag of litter"));
+	}
+
+	#[test]
+	fn a_change_with_a_term_missing_does_not_say_everything() {
+		let create = |spoil: fn(&mut DraftInput)| {
+			let mut draft = fixture::draft();
+			spoil(&mut draft);
+			AgentChange::Create {
+				draft,
+				publish: true,
+				app_name: None,
+			}
+		};
+		assert!(says_everything(&create(|_| {})));
+		assert!(says_everything(&create(|draft| draft
+			.reward_amount
+			.clear())));
+		for spoil in [
+			(|draft| draft.schedule = None) as fn(&mut DraftInput),
+			|draft| draft.reward_amount = "about 2".into(),
+			|draft| draft.reward_amount = "0.0000001".into(),
+		] {
+			assert!(!says_everything(&create(spoil)));
+		}
 	}
 
 	#[test]
