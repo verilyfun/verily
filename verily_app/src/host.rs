@@ -25,7 +25,7 @@ mod sent;
 pub use sent::{remember_sent, sent_from_here};
 
 #[cfg(any(
-	all(test, feature = "android"),
+	all(test, any(feature = "android", feature = "ios")),
 	all(feature = "native", target_arch = "wasm32")
 ))]
 const VIDEO_RECORD_AUDIO: bool = true;
@@ -49,12 +49,30 @@ pub const fn next_capture_step(plugin_ready: bool) -> CaptureStep {
 	}
 }
 
+/// What a person can keep the app from using.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+	not(any(test, all(feature = "native", target_arch = "wasm32"))),
+	allow(dead_code, reason = "only a phone asks for access")
+)]
+pub enum Access {
+	Camera,
+	Microphone,
+}
+
 /// Why a live capture, upload, or attestation did not finish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+	not(any(test, all(feature = "native", target_arch = "wasm32"))),
+	allow(dead_code, reason = "only a phone asks for access")
+)]
 pub enum HostFault {
 	/// The shell did not register the plugin. Not a reason to pick a file.
 	PluginMissing,
-	/// Access was refused or cancelled, or capture did not yield valid live proof.
+	/// The person said no. Asking again shows nothing, so only the phone's
+	/// settings can change it.
+	AccessOff(Access),
+	/// A prompt was dismissed, or capture did not yield valid live proof.
 	Rejected,
 }
 
@@ -412,8 +430,7 @@ pub async fn scan_venue_qr(window: &CaptureWindow) -> Result<String, HostFault> 
 pub async fn scan_code() -> Result<String, HostFault> {
 	#[cfg(target_arch = "wasm32")]
 	{
-		#[cfg(feature = "android")]
-		android_permissions::require(ProofKind::VenueCode).await?;
+		access::require(ProofKind::VenueCode).await?;
 		let plugin =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
 		plugin.scan_qr().await.map_err(|_| HostFault::Rejected)
@@ -537,14 +554,28 @@ fn capture_ready() -> bool {
 	}
 }
 
-// The Apple camera and recorder ask for their own access.
-#[cfg(all(feature = "android", any(test, target_arch = "wasm32")))]
-mod android_permissions {
+/// Opens Verily's page in the phone's settings. A phone that can't leaves the
+/// person where they are, next to the words that say what to change.
+pub async fn open_settings() {
+	#[cfg(all(target_arch = "wasm32", any(feature = "android", feature = "ios")))]
+	if let Ok(linking) = leptoskit_plugin_linking::guest::Linking::new() {
+		let _ = linking.open_settings().await;
+	}
+}
+
+/// Asks for the camera and the microphone before either opens, so that the
+/// app knows which of them was refused.
+#[cfg(any(
+	all(test, any(feature = "android", feature = "ios")),
+	all(target_arch = "wasm32", any(feature = "android", feature = "ios"))
+))]
+mod access {
 	use leptoskit_bridge::Error;
 	use leptoskit_plugin_permissions::Authorization;
 	use leptoskit_plugin_permissions::Permission;
 	use leptoskit_plugin_permissions::Status;
 
+	use super::Access;
 	use super::HostFault;
 	use super::ProofKind;
 
@@ -557,6 +588,13 @@ mod android_permissions {
 			// `crate::location` asks for location access itself.
 			ProofKind::Presence | ProofKind::Movement | ProofKind::Note | ProofKind::App => &[],
 		}
+	}
+
+	fn refused(permission: Permission) -> HostFault {
+		HostFault::AccessOff(match permission {
+			Permission::Camera => Access::Camera,
+			Permission::Microphone => Access::Microphone,
+		})
 	}
 
 	fn fault(error: Error) -> HostFault {
@@ -588,7 +626,7 @@ mod android_permissions {
 				|| current.can_prompt == Some(false)
 				|| request(permission).await.map_err(fault)?.status != Status::Granted
 			{
-				return Err(HostFault::Rejected);
+				return Err(refused(permission));
 			}
 		}
 		Ok(())
@@ -655,7 +693,12 @@ mod android_permissions {
 
 		#[test]
 		fn video_stops_at_the_first_refusal_or_cancellation() {
-			for result in [Ok(DENIED), Ok(FRESH), Err(Error::Cancelled)] {
+			let off = HostFault::AccessOff(Access::Camera);
+			for (result, expected) in [
+				(Ok(DENIED), off),
+				(Ok(FRESH), off),
+				(Err(Error::Cancelled), HostFault::Rejected),
+			] {
 				let mut prompts = Vec::new();
 				let outcome = run(require_media(
 					&[Camera, Microphone],
@@ -668,7 +711,7 @@ mod android_permissions {
 						ready(result)
 					},
 				));
-				assert_eq!(outcome, Err(HostFault::Rejected));
+				assert_eq!(outcome, Err(expected));
 				assert_eq!(prompts, [Camera]);
 			}
 		}
@@ -678,7 +721,12 @@ mod android_permissions {
 			for (camera, microphone, expected, outcome) in [
 				(FRESH, GRANTED, &[Camera, Microphone][..], Ok(())),
 				(GRANTED, GRANTED, &[Microphone], Ok(())),
-				(GRANTED, DENIED, &[Microphone], Err(HostFault::Rejected)),
+				(
+					GRANTED,
+					DENIED,
+					&[Microphone],
+					Err(HostFault::AccessOff(Access::Microphone)),
+				),
 			] {
 				let mut prompts = Vec::new();
 				let result = run(require_media(
@@ -701,13 +749,13 @@ mod android_permissions {
 		#[test]
 		fn known_denials_and_missing_plugins_never_prompt() {
 			for (status, expected) in [
-				(Ok(DENIED), HostFault::Rejected),
+				(Ok(DENIED), HostFault::AccessOff(Access::Camera)),
 				(
 					Ok(Authorization {
 						can_prompt: Some(false),
 						..FRESH
 					}),
-					HostFault::Rejected,
+					HostFault::AccessOff(Access::Camera),
 				),
 				(Err(Error::Unavailable), HostFault::PluginMissing),
 			] {
@@ -767,8 +815,8 @@ mod native_capture {
 				.await
 				.map_err(|_| HostFault::Rejected)?;
 		}
-		#[cfg(feature = "android")]
-		super::android_permissions::require(window.kind).await?;
+		#[cfg(any(feature = "android", feature = "ios"))]
+		super::access::require(window.kind).await?;
 		Ok(())
 	}
 
@@ -1122,9 +1170,8 @@ mod native_approval {
 				.await
 				.map_err(|fault| match fault {
 					SigningFault::Failed(HostFault::PluginMissing) => ApprovalFault::Unsupported,
-					SigningFault::Failed(HostFault::Rejected) | SigningFault::Unreachable => {
-						ApprovalFault::Failed
-					}
+					SigningFault::Failed(HostFault::AccessOff(_) | HostFault::Rejected)
+					| SigningFault::Unreachable => ApprovalFault::Failed,
 				})?;
 		Ok(PhoneApproval::Ios {
 			key_id,

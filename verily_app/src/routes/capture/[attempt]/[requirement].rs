@@ -31,6 +31,7 @@ use verily_ink::sketches;
 
 use crate::chrome;
 use crate::host;
+use crate::host::Access;
 use crate::host::CapturedMediaInfo;
 use crate::host::HostFault;
 use crate::host::PlaceFault;
@@ -84,6 +85,8 @@ enum Phase {
 	Previewing,
 	PreviewFailed,
 	PluginMissing,
+	/// The person keeps Verily from using the camera or the microphone.
+	AccessOff(Access),
 	/// A place check has no position to send.
 	NoLocation(LocationFault),
 	/// The place check didn't count, and there may be another.
@@ -109,6 +112,7 @@ impl Phase {
 			| Self::NoLocation(_)
 			| Self::CheckAgain(_)
 			| Self::Interrupted
+			| Self::AccessOff(_)
 			| Self::PluginMissing => true,
 			Self::Refused(reason) => reason.can_retry(),
 			_ => false,
@@ -117,6 +121,25 @@ impl Phase {
 
 	fn can_review(&self) -> bool {
 		matches!(self, Self::Review | Self::PreviewFailed)
+	}
+
+	/// Whether the phone's settings hold the way on.
+	fn needs_settings(&self) -> bool {
+		matches!(
+			self,
+			Self::AccessOff(_)
+				| Self::NoLocation(LocationFault::Denied | LocationFault::Approximate)
+		)
+	}
+}
+
+impl From<HostFault> for Phase {
+	fn from(fault: HostFault) -> Self {
+		match fault {
+			HostFault::PluginMissing => Self::PluginMissing,
+			HostFault::AccessOff(access) => Self::AccessOff(access),
+			HostFault::Rejected => Self::Failed,
+		}
 	}
 }
 
@@ -246,6 +269,26 @@ fn CheckAgainNote(retry: PlaceRetry) -> Element {
 		.class(theme::STACK)
 		.child(chrome::Body(reason).aria_live(Live::Polite))
 		.children(left.map(chrome::Muted))
+}
+
+/// Which access is off, and why this proof needs it.
+#[component]
+fn AccessOffNote(access: Access) -> Element {
+	let l10n = use_l10n();
+	let (title, body) = match access {
+		Access::Camera => (
+			l10n.capture_camera_permission_title(),
+			l10n.capture_camera_permission_body(),
+		),
+		Access::Microphone => (
+			l10n.capture_microphone_permission_title(),
+			l10n.capture_microphone_permission_body(),
+		),
+	};
+	View()
+		.class(theme::STACK)
+		.child(chrome::Title(title))
+		.child(chrome::Body(body).aria_live(Live::Polite))
 }
 
 /// Whether this phone may finish proof an earlier capture stored. A signature
@@ -422,7 +465,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		})
 		.with_on_error(move |args| match args.error {
 			HostFault::PluginMissing => phase.set(Phase::PluginMissing),
-			HostFault::Rejected => {
+			HostFault::AccessOff(_) | HostFault::Rejected => {
 				unsent.set(Some(NextStep::Upload(Some(args.variables.1))));
 				phase.set(Phase::Review);
 			}
@@ -450,8 +493,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		})
 		.with_on_error(move |args| match args.error {
 			StopFault::Interrupted => phase.set(Phase::Interrupted),
-			StopFault::Host(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
-			StopFault::Host(HostFault::Rejected) => phase.set(Phase::Failed),
+			StopFault::Host(fault) => phase.set(fault.into()),
 		}),
 	);
 	let stop_recording = move || {
@@ -552,8 +594,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									code,
 								});
 							}
-							Err(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
-							Err(HostFault::Rejected) => phase.set(Phase::Failed),
+							Err(fault) => phase.set(fault.into()),
 						},
 						ProofKind::Movement => {
 							let duration_ms = window.motion_duration_ms.unwrap_or(10_000);
@@ -565,8 +606,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 										trace_json,
 									});
 								}
-								Err(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
-								Err(HostFault::Rejected) => phase.set(Phase::Failed),
+								Err(fault) => phase.set(fault.into()),
 							}
 						}
 						ProofKind::Presence => match host::capture_location_fix(&window).await {
@@ -581,10 +621,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									is_mock: false,
 								});
 							}
-							Err(PlaceFault::Host(HostFault::PluginMissing)) => {
-								phase.set(Phase::PluginMissing);
-							}
-							Err(PlaceFault::Host(HostFault::Rejected)) => phase.set(Phase::Failed),
+							Err(PlaceFault::Host(fault)) => phase.set(fault.into()),
 							Err(PlaceFault::Location(fault)) => phase.set(Phase::NoLocation(fault)),
 						},
 						ProofKind::Video | ProofKind::Audio => {
@@ -610,8 +647,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 										);
 									}
 								}
-								Err(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
-								Err(HostFault::Rejected) => phase.set(Phase::Failed),
+								Err(fault) => phase.set(fault.into()),
 							}
 						}
 						ProofKind::Photo => match host::capture_photo(&window).await {
@@ -619,8 +655,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 								captured.set(Some(media));
 								phase.set(Phase::Review);
 							}
-							Err(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
-							Err(HostFault::Rejected) => phase.set(Phase::Failed),
+							Err(fault) => phase.set(fault.into()),
 						},
 						ProofKind::Note | ProofKind::App => phase.set(Phase::Failed),
 					}
@@ -663,6 +698,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	};
 	let start_label = match phase.get() {
 		Phase::PluginMissing
+		| Phase::AccessOff(_)
 		| Phase::NoLocation(_)
 		| Phase::CheckAgain(_)
 		| Phase::Interrupted
@@ -725,6 +761,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					Phase::Finished(outcome) => return outcome_page(route, navigation, outcome),
 					Phase::Ready
 					| Phase::PluginMissing
+					| Phase::AccessOff(_)
 					| Phase::NoLocation(_)
 					| Phase::CheckAgain(_)
 					| Phase::Interrupted
@@ -841,6 +878,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					Phase::NoLocation(fault) => {
 						Some(chrome::Body(fault.message(&l10n)).aria_live(Live::Polite))
 					}
+					Phase::AccessOff(access) => Some(AccessOffNote(access)),
 					Phase::CheckAgain(retry) => Some(CheckAgainNote(retry)),
 					Phase::Interrupted => {
 						Some(chrome::Body(l10n.capture_interrupted()).aria_live(Live::Polite))
@@ -901,6 +939,13 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					}
 					_ => None,
 				})
+				.with(phase.get().needs_settings().then(|| {
+					chrome::Quiet::builder()
+						.label(l10n.capture_open_settings())
+						.on_press(|| Executor::spawn_local(host::open_settings()))
+						.seed(825)
+						.build()
+				}))
 				.with(
 					(phase.get() == Phase::Previewing)
 						.then(|| chrome::Loading(l10n.review_media_loading())),
@@ -1921,6 +1966,69 @@ mod tests {
 					.find_all(&Finder::test_id("verified-stamp"))
 					.is_empty()
 			);
+		}
+	}
+
+	#[test]
+	fn access_that_is_off_is_named_and_leads_to_the_settings() {
+		let l10n = crate::l10n::L10n::new(&[]);
+		for (phase, title, settings) in [
+			(
+				Phase::AccessOff(Access::Camera),
+				l10n.capture_camera_permission_title(),
+				true,
+			),
+			(
+				Phase::AccessOff(Access::Microphone),
+				l10n.capture_microphone_permission_title(),
+				true,
+			),
+			(
+				Phase::NoLocation(LocationFault::Denied),
+				l10n.location_denied(),
+				true,
+			),
+			(
+				Phase::NoLocation(LocationFault::Approximate),
+				l10n.location_approximate(),
+				true,
+			),
+			// Nothing in the settings helps with these.
+			(
+				Phase::NoLocation(LocationFault::NotFound),
+				l10n.location_not_found(),
+				false,
+			),
+			(Phase::Failed, l10n.capture_problem_title(), false),
+		] {
+			let access = matches!(phase, Phase::AccessOff(_));
+			let (tester, _) = screen(phase);
+			assert!(tester.find(&Finder::text(title)).is_ok(), "{title}");
+			assert_eq!(
+				tester
+					.find_all(&Finder::aria_role(AriaRole::Button, "Open settings"))
+					.len(),
+				usize::from(settings),
+				"{title}"
+			);
+			// The person is told what is wrong, not that something is.
+			let vague = tester.find_all(&Finder::text(l10n.capture_problem_title()));
+			assert_eq!(vague.is_empty(), access, "{title}");
+			assert_ready_to_start(&tester, "Try again");
+		}
+	}
+
+	#[test]
+	fn a_refused_sensor_is_not_a_failed_capture() {
+		for (fault, phase) in [
+			(HostFault::PluginMissing, Phase::PluginMissing),
+			(
+				HostFault::AccessOff(Access::Microphone),
+				Phase::AccessOff(Access::Microphone),
+			),
+			(HostFault::Rejected, Phase::Failed),
+		] {
+			assert_eq!(Phase::from(fault), phase);
 		}
 	}
 
