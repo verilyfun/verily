@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <!-- The local server over `adb reverse`. -->
+        <domain>127.0.0.1</domain>
+        <domain>localhost</domain>
+        <!-- The computer an Android emulator runs on. -->
+        <domain>10.0.2.2</domain>
+    </domain-config>
+</network-security-config>

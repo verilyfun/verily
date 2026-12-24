@@ -1,7 +1,8 @@
 //! The Do catalogue, one action, and the creator's drafts.
 
-mod proof_rules;
-mod schedule;
+pub(crate) mod proof_rules;
+pub(crate) mod schedule;
+mod uptake;
 
 use std::collections::HashMap;
 
@@ -17,6 +18,7 @@ use leptoskit_db::geo::algorithms::Distance;
 use leptoskit_db::geo::algorithms::Geodesic;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
+use verily_api::ActionAvailability;
 use verily_api::ActionCard;
 use verily_api::ActionDetail;
 use verily_api::ActionFilter;
@@ -25,6 +27,7 @@ use verily_api::DraftInput;
 use verily_api::DraftRow;
 use verily_api::DraftSaved;
 use verily_api::DraftSchedule;
+use verily_api::DraftStatus;
 use verily_api::MapCell;
 use verily_api::PhoneMotion;
 use verily_api::ProofKind;
@@ -50,6 +53,7 @@ use verily_verification::model_input;
 use super::amount_label;
 use super::backend;
 use super::db;
+use super::external::confirming_app;
 use super::me;
 use super::moderation::is_action_safety_held;
 use super::moderation::require_not_held;
@@ -265,12 +269,10 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 	let is_creator = action.creator_id == viewer.uuid();
-	if (!is_creator && action.status == name(&ActionDefinitionStatus::Draft))
-		|| action.status == name(&ActionDefinitionStatus::Private)
+	let held = is_action_safety_held(cx.db(), &action.id.to_string()).await?;
+	if action.status == name(&ActionDefinitionStatus::Private)
+		|| (!is_creator && (held || action.status == name(&ActionDefinitionStatus::Draft)))
 	{
-		return Err(rpc::Error::not_found("notFound"));
-	}
-	if !is_creator && is_action_safety_held(cx.db(), &action.id.to_string()).await? {
 		return Err(rpc::Error::not_found("notFound"));
 	}
 	let requirements = requirements(&action)?;
@@ -281,6 +283,29 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	let now = Utc::now();
 	let offered = offered_reward(&opportunity, now);
 	let (rewarded, funded) = reward_state(&opportunity, now);
+	let schedule = schedule::read(&opportunity);
+	let mut availability = availability(&action, now);
+	if held {
+		availability = ActionAvailability::Held;
+	} else if availability == ActionAvailability::Open
+		&& requirements
+			.iter()
+			.any(|rule| rule.kind == ActionRequirementKind::ExternalApp)
+	{
+		match confirming_app(cx.db(), &action, &requirements).await {
+			Ok(_) => {}
+			Err(error) if error.message() == "appProofUnavailable" => {
+				availability = ActionAvailability::AppUnavailable;
+			}
+			Err(error) => return Err(error),
+		}
+	}
+	let uptake = if is_creator {
+		let counts = uptake::counts(cx.db(), viewer, Some(action.id)).await?;
+		uptake::of(&opportunity, &counts)
+	} else {
+		None
+	};
 	Ok(ActionDetail {
 		id: action.id.to_string(),
 		title: action.title.clone(),
@@ -300,6 +325,11 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 					kind,
 					title: requirement.title.clone(),
 					live: kind.needs_live_capture(),
+					// Only the creator's words to people. What the proof is
+					// checked against never leaves the server.
+					instructions: Some(requirement.instructions.trim())
+						.filter(|text| !text.is_empty())
+						.map(ToOwned::to_owned),
 				}
 			})
 			.collect(),
@@ -308,6 +338,12 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		funded,
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
 		payouts_remaining: offered.map(|reward| reward.payouts_remaining),
+		viewer_is_creator: is_creator,
+		availability: Some(availability),
+		opens_at: schedule.opens_at,
+		closes_at: schedule.closes_at,
+		recurrence: Some(schedule.recurrence),
+		uptake,
 	})
 }
 
@@ -328,6 +364,13 @@ pub async fn get_draft(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Draf
 		.unwrap_or_default();
 	Ok(DraftInput {
 		id: Some(action.id.to_string()),
+		status: match opportunity.status {
+			ActionDefinitionStatus::Draft => DraftStatus::Draft,
+			ActionDefinitionStatus::Active => DraftStatus::Live,
+			ActionDefinitionStatus::Paused => DraftStatus::Paused,
+			ActionDefinitionStatus::Completed => DraftStatus::Completed,
+			ActionDefinitionStatus::Private => return Err(rpc::Error::not_found("notFound")),
+		},
 		title: action.title,
 		summary: action.description,
 		place_name: place
@@ -363,6 +406,7 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 		.all(cx.db())
 		.await
 		.map_err(db)?;
+	let counts = uptake::counts(cx.db(), creator, None).await?;
 	let mut rows = Vec::with_capacity(actions.len());
 	for action in actions {
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, creator.uuid())
@@ -376,6 +420,7 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 			funded,
 			live: action.status == name(&ActionDefinitionStatus::Active),
 			paused: action.status == name(&ActionDefinitionStatus::Paused),
+			uptake: uptake::of(&opportunity, &counts),
 		});
 	}
 	Ok(rows)
@@ -417,6 +462,8 @@ pub async fn pause_action(
 		funded,
 		live: action.status == name(&ActionDefinitionStatus::Active),
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
+		// The list asks again after a pause, which doesn't change any count.
+		uptake: None,
 	})
 }
 
@@ -926,7 +973,7 @@ pub(super) async fn owned_action(
 		.ok_or_else(|| rpc::Error::not_found("notFound"))
 }
 
-async fn display_name(
+pub(crate) async fn display_name(
 	connection: &impl Connection,
 	account: Id<AuthAccount>,
 ) -> Result<String, rpc::Error> {
@@ -954,7 +1001,7 @@ pub(super) async fn place_for(
 
 /// Published, inside its open and close times, and not yet full.
 pub(super) fn is_open(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
-	action.status == name(&ActionDefinitionStatus::Active) && within_limits(action, now)
+	availability(action, now) == ActionAvailability::Open
 }
 
 /// Whether an attempt that already began may still send proof. The action
@@ -970,6 +1017,30 @@ fn within_limits(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
 		&& action
 			.max_verified_completions
 			.is_none_or(|limit| action.verified_completions < limit)
+}
+
+/// Whether the action can be started, or the most lasting reason it can't. A
+/// closed action isn't called paused, because resuming it wouldn't open it.
+fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailability {
+	let is = |status| action.status == name(&status);
+	if is(ActionDefinitionStatus::Completed) {
+		ActionAvailability::Completed
+	} else if !is(ActionDefinitionStatus::Active) && !is(ActionDefinitionStatus::Paused) {
+		ActionAvailability::Draft
+	} else if action.closes_at.is_some_and(|closes| closes <= now) {
+		ActionAvailability::Closed
+	} else if action
+		.max_verified_completions
+		.is_some_and(|limit| action.verified_completions >= limit)
+	{
+		ActionAvailability::Full
+	} else if is(ActionDefinitionStatus::Paused) {
+		ActionAvailability::Paused
+	} else if action.opens_at.is_some_and(|opens| opens > now) {
+		ActionAvailability::NotYetOpen
+	} else {
+		ActionAvailability::Open
+	}
 }
 
 fn matches_filter(filter: &ActionFilter, requirements: &[ActionRequirementView]) -> bool {

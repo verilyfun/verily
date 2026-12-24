@@ -19,11 +19,17 @@ pub(super) fn from_stored(stored: Option<&str>) -> Option<ProofMeasurement> {
 	serde_json::from_str(stored?).ok()
 }
 
-/// Rounded so that a check-in just outside the place never reads as inside.
+/// Rounded so that a check-in reads as inside the place exactly when it was.
 pub(super) fn place(distance: f64, radius: f64, accuracy: f64) -> ProofMeasurement {
+	let allowed = radius.ceil();
+	let away = if distance > radius {
+		distance.ceil().max(allowed + 1.0)
+	} else {
+		distance.ceil()
+	};
 	ProofMeasurement::Place {
-		distance_meters: whole(distance.ceil()),
-		radius_meters: whole(radius.floor()),
+		distance_meters: whole(away),
+		radius_meters: whole(allowed),
 		accuracy_meters: whole(accuracy.ceil()),
 	}
 }
@@ -59,15 +65,25 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn a_check_in_just_outside_never_reads_as_inside() {
-		assert_eq!(
-			place(100.2, 100.9, 7.1),
-			ProofMeasurement::Place {
-				distance_meters: 101,
-				radius_meters: 100,
-				accuracy_meters: 8,
-			}
-		);
+	fn a_check_in_reads_as_inside_exactly_when_it_was() {
+		for (distance, radius, distance_meters, radius_meters) in [
+			(100.2, 100.9, 101, 101),
+			(100.9, 100.9, 101, 101),
+			(100.95, 100.9, 102, 101),
+			(100.2, 100.0, 101, 100),
+			(100.0, 100.0, 100, 100),
+			(0.0, 25.0, 0, 25),
+		] {
+			assert_eq!(
+				place(distance, radius, 7.1),
+				ProofMeasurement::Place {
+					distance_meters,
+					radius_meters,
+					accuracy_meters: 8,
+				},
+				"{distance} of {radius}"
+			);
+		}
 	}
 
 	#[test]
