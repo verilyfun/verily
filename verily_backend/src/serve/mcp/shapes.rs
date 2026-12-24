@@ -11,7 +11,7 @@ use verily_api::DraftInput;
 use verily_api::ProofKind;
 use verily_verification::model_input;
 
-use super::refusals::require_rules;
+use super::refusals::require_terms;
 
 // --- Arguments ---
 
@@ -50,10 +50,11 @@ impl NewAction {
 					.into(),
 			);
 		}
-		require_rules(&self.draft)?;
+		require_terms(&self.draft)?;
 		Ok(AgentChange::Create {
 			draft: self.draft,
 			publish: self.publish,
+			app_name: None,
 		})
 	}
 }
@@ -145,7 +146,7 @@ pub(super) struct MyAction {
 #[serde(rename_all = "snake_case")]
 pub(super) enum ActionState {
 	Draft,
-	/// The person has to fund its reward before it can go live.
+	/// The person has to fund its reward before it can be published.
 	DraftNeedsFunding,
 	Live,
 	Paused,

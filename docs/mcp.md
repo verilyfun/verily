@@ -59,9 +59,12 @@ Tell the agent what you want done, for example:
 5. Confirm with your fingerprint, face or passcode, or decline.
 6. For a rewarded action, fund the reward from your own wallet. An agent can't
    do this step. For now it needs Verily on an Android phone, with a Solana
-   wallet app on the same phone. The action goes live once Verily has read the
-   escrow on chain. See [Reward escrow](reward-escrow.md).
-7. The agent calls `get_my_request`, sees what happened and tells you the
+   wallet app on the same phone. Verily then reads the escrow on chain. See
+   [Reward escrow](reward-escrow.md).
+7. Publish the funded action in Verily, or ask the agent to. It calls
+   `propose_publish`, and you confirm that on your phone too. Funding alone
+   doesn't put it live.
+8. The agent calls `get_my_request`, sees what happened and tells you the
    action's link to share.
 
 An action without a reward is live as soon as you confirm it.

@@ -27,15 +27,17 @@ use verily_api::AgentRequestOutcome;
 use verily_api::AgentRequestStatus;
 use verily_api::AgentRequestView;
 use verily_api::DraftInput;
+use verily_api::DraftSchedule;
 use verily_api::ProofKind;
 use verily_verification::model_input;
 
 use super::Access;
 use super::qr;
+use super::refusals::UNFUNDED;
 use super::refusals::UNREADABLE;
 use super::refusals::explain;
 use super::refusals::failed;
-use super::refusals::require_rules;
+use super::refusals::require_terms;
 use super::refusals::safe_to_read;
 use super::shapes::ActionId;
 use super::shapes::ActionState;
@@ -221,9 +223,9 @@ impl Tools {
 				Access::Create,
 				"propose_publish",
 				"Propose publishing a draft",
-				"Prepare to put a saved draft live, for the person to confirm on their phone. A \
-				 rewarded draft goes live only after they have funded it, which for now needs \
-				 Verily on an Android phone.",
+				"Prepare to put a saved draft live, for the person to confirm on their phone. \
+				 They have to fund a rewarded draft first, which for now needs Verily on an \
+				 Android phone.",
 				Effect::Propose,
 				Self::propose_publish,
 			),
@@ -369,6 +371,7 @@ impl Tools {
 						proofs: template.proofs,
 						proof_rules: template.proof_rules,
 						motion: template.motion,
+						schedule: Some(DraftSchedule::default()),
 						..DraftInput::blank()
 					},
 				})
@@ -450,7 +453,7 @@ impl Tools {
 			));
 		}
 		draft.id = None;
-		if let Err(message) = require_rules(&draft) {
+		if let Err(message) = require_terms(&draft) {
 			return Ok(Reply::Refused(message));
 		}
 		let change = AgentChange::Edit {
@@ -458,6 +461,7 @@ impl Tools {
 			revision: args.revision,
 			draft,
 			publish: args.publish,
+			app_name: None,
 		};
 		self.propose(caller, change).await
 	}
@@ -472,6 +476,7 @@ impl Tools {
 			action_id: args.action_id,
 			revision: action.revision,
 			draft,
+			app_name: None,
 		};
 		self.propose(caller, change).await
 	}
@@ -542,6 +547,12 @@ impl Tools {
 			Ok(outcome) => outcome,
 			Err(error) => return refuse(&error, change.draft()),
 		};
+		if matches!(change, AgentChange::Publish { .. })
+			&& after_confirming == AgentRequestOutcome::NeedsFunding
+		{
+			// Confirming it would do nothing, so don't send anyone to their phone.
+			return Ok(Reply::Refused(UNFUNDED.into()));
+		}
 		let draft = change.draft().cloned();
 		let request = match agent_requests::propose(&caller.db, caller.context, agent, change).await
 		{
@@ -551,8 +562,9 @@ impl Tools {
 		let link = self.link(&request.id);
 		let after = match after_confirming {
 			AgentRequestOutcome::NeedsFunding => {
-				" Confirming saves it as a draft. It goes live after they fund the reward from \
-				 their own wallet, which for now needs Verily on an Android phone."
+				" Confirming saves it as a draft. To put it live, they fund the reward from \
+				 their own wallet, which for now needs Verily on an Android phone, and then \
+				 publish it. Funding alone doesn't publish it."
 			}
 			_ => "",
 		};

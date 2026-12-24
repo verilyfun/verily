@@ -480,7 +480,8 @@ pub struct DraftInput {
 	/// What each verified person is paid, as a token amount such as "2.5".
 	/// Empty for no reward.
 	pub reward_amount: String,
-	/// Older editors omit this field. On edit, retain the stored schedule.
+	/// When people can do it, and a reward's payouts and end date. An agent has
+	/// to send it. Older editors omit it, and an edit then keeps the stored one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub schedule: Option<DraftSchedule>,
 	/// What people have to prove: 1 to 5 different kinds.
@@ -519,6 +520,42 @@ impl DraftInput {
 		}
 	}
 
+	/// Whether it says every term out loud, with nothing left for the server to
+	/// default or to keep from an earlier version. A person can only confirm
+	/// terms they can read, so an agent's change has to pass this.
+	#[must_use]
+	pub fn is_complete(&self) -> bool {
+		let rewarded = !self.reward_amount.trim().is_empty();
+		let scheduled = self
+			.schedule
+			.as_ref()
+			.is_some_and(|schedule| !rewarded || schedule.expires_at.is_some());
+		let proved = !self.proofs.is_empty()
+			&& self.proofs.len() == self.proof_rules.len()
+			&& self
+				.proofs
+				.iter()
+				.all(|kind| self.proof_rules.iter().any(|rule| rule.kind == *kind));
+		let judged = self.proof_rules.iter().all(|rule| match &rule.check {
+			ProofCheck::Media {
+				prompt,
+				local_check,
+			} => !prompt.trim().is_empty() || local_check.is_some(),
+			_ => true,
+		});
+		let aimed = !self.proofs.contains(&ProofKind::Movement) || self.motion.is_some();
+		scheduled && proved && judged && aimed
+	}
+
+	/// The App that confirms the proof, when one does.
+	#[must_use]
+	pub fn app_id(&self) -> Option<&str> {
+		self.proof_rules.iter().find_map(|rule| match &rule.check {
+			ProofCheck::Partner { app_id, .. } => Some(app_id.as_str()),
+			_ => None,
+		})
+	}
+
 	/// A title and a place name are the minimum the editor will send.
 	#[must_use]
 	pub fn ready_to_save(&self) -> bool {
@@ -532,7 +569,13 @@ impl DraftInput {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentChange {
 	/// Saves a new action, and publishes it when `publish` is set.
-	Create { draft: DraftInput, publish: bool },
+	Create {
+		draft: DraftInput,
+		publish: bool,
+		/// The name of the App in the draft's proof. The server looks it up.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		app_name: Option<String>,
+	},
 	/// Replaces a draft, and publishes it when `publish` is set.
 	Edit {
 		action_id: String,
@@ -540,12 +583,16 @@ pub enum AgentChange {
 		revision: i64,
 		draft: DraftInput,
 		publish: bool,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		app_name: Option<String>,
 	},
 	/// Publishes a draft as it stands, shown in full.
 	Publish {
 		action_id: String,
 		revision: i64,
 		draft: DraftInput,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		app_name: Option<String>,
 	},
 	/// Stops new attempts at a published action.
 	Pause { action_id: String, title: String },
@@ -589,6 +636,38 @@ impl AgentChange {
 		}
 	}
 
+	/// The name of the App that confirms the proof, when one does.
+	#[must_use]
+	pub fn app_name(&self) -> Option<&str> {
+		match self {
+			Self::Create { app_name, .. }
+			| Self::Edit { app_name, .. }
+			| Self::Publish { app_name, .. } => app_name.as_deref(),
+			Self::Pause { .. } | Self::Resume { .. } => None,
+		}
+	}
+
+	/// Names the App in the draft, so the person reads a name and not an id.
+	pub fn set_app_name(&mut self, name: Option<String>) {
+		match self {
+			Self::Create { app_name, .. }
+			| Self::Edit { app_name, .. }
+			| Self::Publish { app_name, .. } => *app_name = name,
+			Self::Pause { .. } | Self::Resume { .. } => {}
+		}
+	}
+
+	/// Whether a phone can show everything that confirming it would do. The
+	/// server refuses a change that fails this, and a phone won't sign it.
+	#[must_use]
+	pub fn is_complete(&self) -> bool {
+		self.draft().is_none_or(|draft| {
+			draft.is_complete()
+				&& (draft.app_id().is_none()
+					|| self.app_name().is_some_and(|name| !name.trim().is_empty()))
+		})
+	}
+
 	/// Whether confirming it can put the action in front of other people.
 	#[must_use]
 	pub const fn goes_live(&self) -> bool {
@@ -624,7 +703,8 @@ pub enum AgentRequestOutcome {
 	Saved,
 	/// Live on Verily.
 	Published,
-	/// Saved, and it goes live once its reward is funded from the person's wallet.
+	/// Saved as a draft. The person funds its reward from their wallet, and
+	/// then it still has to be published.
 	NeedsFunding,
 	Paused,
 	Resumed,

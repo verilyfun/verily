@@ -31,6 +31,7 @@ use verily_api::AgentConfirmation;
 use verily_api::AgentRequestOutcome;
 use verily_api::AgentRequestStatus;
 use verily_api::AgentRequestView;
+use verily_api::DraftInput;
 use verily_api::PhoneApproval;
 use verily_api::PublishOutcome;
 use verily_shared::ActionDefinitionStatus;
@@ -48,6 +49,7 @@ use super::require_active;
 use crate::schema::ActionRow;
 use crate::schema::AgentRequestRow;
 use crate::schema::NewAgentRequestRow;
+use crate::schema::VerilyAppRow;
 
 /// How long a person has to confirm. They are often away from the agent.
 const REQUEST_HOURS: i64 = 24;
@@ -60,7 +62,7 @@ const MAX_WAITING_PER_AGENT: u64 = 5;
 const MAX_PER_HOUR: u64 = 20;
 /// How long a finished request stays readable.
 const KEEP_DAYS: i64 = 30;
-/// The most requests a list returns.
+/// The most finished requests a list returns.
 const PAGE: u64 = 50;
 
 const WAITING: &str = "waiting";
@@ -74,20 +76,7 @@ const OUTDATED: &str = "outdated";
 /// The person's requests, waiting ones first, then newest first.
 pub async fn list_agent_requests(cx: &rpc::QueryCx) -> rpc::Result<Vec<AgentRequestView>> {
 	let account = me(cx.context())?;
-	let rows = AgentRequestRow::query()
-		.filter(|row| row.account_id.eq(account))
-		.order_by(|row| row.created_at.desc())
-		.limit(PAGE)
-		.all(cx.db())
-		.await
-		.map_err(db)?;
-	let now = Utc::now();
-	let mut requests = rows
-		.iter()
-		.map(|row| view(row, now))
-		.collect::<rpc::Result<Vec<_>>>()?;
-	requests.sort_by_key(|request| request.status != AgentRequestStatus::Waiting);
-	Ok(requests)
+	list(cx.db(), account, None, PAGE).await
 }
 
 /// One of the person's own requests.
@@ -160,6 +149,9 @@ pub async fn confirm_agent_request(
 	let phone = verify_phone(cx, backend, account, &row, &challenge, &approval, now).await?;
 
 	let change = change(&row)?;
+	if !change.is_complete() {
+		return Err(rpc::Error::invalid("incompleteChange"));
+	}
 	if is_outdated(cx.tx(), account, &change).await? {
 		close(cx, &row, OUTDATED, now).await?;
 		OUTDATED.clone_into(&mut row.status);
@@ -272,24 +264,14 @@ pub(crate) async fn withdraw(
 	.await
 }
 
-/// This agent's own requests for the person, newest first. What the person's
-/// other agents asked for is none of its business.
+/// This agent's own requests for the person, in the same order. What the
+/// person's other agents asked for is none of its business.
 pub(crate) async fn list_for_agent(
 	connection: &impl Read,
 	account: Id<AuthAccount>,
 	client_id: &str,
 ) -> rpc::Result<Vec<AgentRequestView>> {
-	let now = Utc::now();
-	AgentRequestRow::query()
-		.filter(|row| row.account_id.eq(account) & row.client_id.eq(client_id))
-		.order_by(|row| row.created_at.desc())
-		.limit(20)
-		.all(connection)
-		.await
-		.map_err(db)?
-		.iter()
-		.map(|row| view(row, now))
-		.collect()
+	list(connection, account, Some(client_id), 20).await
 }
 
 /// One of this agent's own requests.
@@ -332,6 +314,13 @@ impl rpc::Operation for Rehearse {
 
 	async fn run(self, cx: &rpc::MutationCx) -> rpc::Result<Never> {
 		let account = me(cx.context())?;
+		if self
+			.change
+			.draft()
+			.is_some_and(|draft| !draft.is_complete())
+		{
+			return Err(rpc::Error::invalid("incompleteChange"));
+		}
 		if is_outdated(cx.tx(), account, &self.change).await? {
 			return Err(rpc::Error::conflict("revisionConflict"));
 		}
@@ -356,9 +345,17 @@ impl rpc::Operation for Propose {
 	const KIND: rpc::Kind = rpc::Kind::Mutation;
 	const NAME: &'static str = "verily.internal.propose_agent_change";
 
-	async fn run(self, cx: &rpc::MutationCx) -> rpc::Result<AgentRequestView> {
+	async fn run(mut self, cx: &rpc::MutationCx) -> rpc::Result<AgentRequestView> {
 		let account = me(cx.context())?;
 		require_active(cx.tx(), account).await?;
+		let app_name = match self.change.draft().and_then(DraftInput::app_id) {
+			Some(id) => Some(own_app_name(cx.tx(), account, id).await?),
+			None => None,
+		};
+		self.change.set_app_name(app_name);
+		if !self.change.is_complete() {
+			return Err(rpc::Error::invalid("incompleteChange"));
+		}
 		let now = Utc::now();
 		AgentRequestRow::query()
 			.filter(|row| {
@@ -461,7 +458,9 @@ struct Applied {
 /// Runs a change through the functions the app's own screens call.
 async fn apply(cx: &rpc::MutationCx, change: AgentChange) -> rpc::Result<Applied> {
 	match change {
-		AgentChange::Create { mut draft, publish } => {
+		AgentChange::Create {
+			mut draft, publish, ..
+		} => {
 			draft.id = None;
 			save(cx, draft, publish).await
 		}
@@ -546,6 +545,59 @@ async fn is_outdated(
 	let action = owned_action(connection, account, parse_id(action_id)?).await?;
 	Ok(action.status != name(&expected)
 		|| revision.is_some_and(|revision| action.revision != revision))
+}
+
+/// Requests that still wait come first and are never cut off: agents can make
+/// only [`MAX_PER_HOUR`] and each lasts a day. Of the finished ones, the
+/// newest `finished` follow.
+async fn list(
+	connection: &impl Read,
+	account: Id<AuthAccount>,
+	client_id: Option<&str>,
+	finished: u64,
+) -> rpc::Result<Vec<AgentRequestView>> {
+	let now = Utc::now();
+	let requests = || {
+		let all = AgentRequestRow::query()
+			.filter(|row| row.account_id.eq(account))
+			.order_by(|row| row.created_at.desc());
+		match client_id {
+			Some(client_id) => all.filter(|row| row.client_id.eq(client_id)),
+			None => all,
+		}
+	};
+	let mut rows = requests()
+		.filter(|row| row.status.eq(WAITING) & row.expires_at.gt(now))
+		.all(connection)
+		.await
+		.map_err(db)?;
+	let finished = requests()
+		.filter(|row| row.status.ne(WAITING) | row.expires_at.lte(now))
+		.limit(finished)
+		.all(connection)
+		.await
+		.map_err(db)?;
+	// One that was answered between the two reads is in both.
+	rows.retain(|row| finished.iter().all(|other| other.id != row.id));
+	rows.iter()
+		.chain(&finished)
+		.map(|row| view(row, now))
+		.collect()
+}
+
+async fn own_app_name(
+	connection: &impl Read,
+	account: Id<AuthAccount>,
+	app_id: &str,
+) -> rpc::Result<String> {
+	let id = Id::<VerilyAppRow>::from_uuid(parse_id(app_id)?);
+	VerilyAppRow::query()
+		.filter(|row| row.id.eq(id) & row.owner_id.eq(account))
+		.first(connection)
+		.await
+		.map_err(db)?
+		.map(|app| app.name)
+		.ok_or_else(|| rpc::Error::invalid("appUnavailable"))
 }
 
 async fn owned_request(

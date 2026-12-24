@@ -35,6 +35,7 @@ use verily_api::AgentRequestStatus;
 use verily_api::PhoneApproval;
 use verily_app::ops::BeginAgentConfirmation;
 use verily_app::ops::ConfirmAgentRequest;
+use verily_app::ops::CreateApp;
 use verily_app::ops::DeclineAgentRequest;
 use verily_app::ops::GetAgentRequest;
 use verily_app::ops::ListAgentRequests;
@@ -46,6 +47,7 @@ use verily_backend::Backend;
 use verily_backend::BackendHandle;
 use verily_backend::schema::AgentRequestRow;
 use verily_backend::schema::NewAccountClosureRow;
+use verily_backend::schema::NewAgentRequestRow;
 use verily_rewards::RewardsHandle;
 
 const EVERY_TOOL: [&str; 14] = [
@@ -277,6 +279,17 @@ fn draft(title: &str) -> Value {
 		"longitude": -0.1,
 		"radius_meters": 80,
 		"reward_amount": "",
+		"schedule": {
+			"recurrence": "once",
+			"time_zone": "Europe/London",
+			"opens_at": null,
+			"closes_at": null,
+			"max_verified_completions": null,
+			"max_payouts": 10,
+			"max_wins_per_account": 1,
+			"expires_at": null,
+			"refund_delay_days": 3
+		},
 		"proofs": ["photo"],
 		"proof_rules": [{
 			"kind": "photo",
@@ -392,6 +405,158 @@ async fn an_agent_prepares_a_rewarded_action_and_the_iphone_makes_it() {
 	assert_eq!(mine["action_id"], actions[0].id.to_string());
 	let listed = world.tool(&ada, "list_my_actions", json!({})).await;
 	assert_eq!(listed["actions"][0]["state"], "draft_needs_funding");
+	let publish = json!({"action_id":mine["action_id"]});
+	let refusal = world.refusal(&ada, "propose_publish", publish).await;
+	assert!(refusal.contains("isn't funded yet"), "{refusal}");
+	assert_eq!(world.stored_requests().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_change_that_hides_a_term_reaches_no_phone() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let rewarded = guide_example(&world, &ada).await["draft"].clone();
+	let mut shaken = draft("Shake it");
+	shaken["proofs"] = json!(["movement"]);
+	shaken["motion"] = json!({"kind":"shake", "repetitions":5});
+	shaken["proof_rules"] = json!([{
+		"kind":"movement", "title":"Shake", "instructions":"Shake your phone.",
+		"check":{"type":"standard"}
+	}]);
+
+	// Verily's own editor may leave these out and keep what is stored. The
+	// phone would show nothing about them.
+	for (whole, field, hint) in [
+		(&rewarded, "schedule", "how many payouts"),
+		(
+			&draft("Find the oak"),
+			"schedule",
+			"Send the whole schedule",
+		),
+		(&shaken, "motion", "needs motion"),
+	] {
+		let id = world.propose(&ada, whole.clone(), false).await;
+		let action = world.approve(&ada, &mut iphone, &id).await.action_id;
+		let mine = world
+			.tool(&ada, "get_my_action", json!({"action_id":action}))
+			.await;
+		let mut partial = whole.clone();
+		partial.as_object_mut().unwrap().remove(field);
+		let before = world.stored_requests().await.len();
+		for (tool, arguments) in [
+			("check_action", json!({"draft":partial, "publish":true})),
+			(
+				"propose_new_action",
+				json!({"draft":partial, "publish":true}),
+			),
+			(
+				"propose_draft_edit",
+				json!({
+					"action_id":action, "revision":mine["revision"], "draft":partial,
+					"publish":true
+				}),
+			),
+		] {
+			let refusal = world.refusal(&ada, tool, arguments).await;
+			assert!(refusal.contains(hint), "{tool} without {field}: {refusal}");
+		}
+		assert_eq!(world.stored_requests().await.len(), before);
+	}
+
+	// One that got into the database some other way still makes no change.
+	let id = world.propose(&ada, rewarded, true).await;
+	let mut row = world
+		.stored_requests()
+		.await
+		.into_iter()
+		.find(|row| row.id.to_string() == id)
+		.unwrap();
+	let mut change: Value = serde_json::from_str(&row.change_json).unwrap();
+	change["draft"].as_object_mut().unwrap().remove("schedule");
+	row.change_json = change.to_string();
+	row.save(&world.app.db.system("plant a partial change in a test"))
+		.await
+		.unwrap();
+	let actions = world.actions().await.len();
+	let confirmation = world.begin(&ada, &id).await;
+	let approval = iphone.confirm(&confirmation);
+	assert_refused(
+		&world.confirm(&ada, &confirmation, approval).await,
+		"incompleteChange",
+	);
+	assert_eq!(world.actions().await.len(), actions);
+}
+
+#[tokio::test]
+async fn the_phone_reads_which_app_confirms_the_proof() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let bob = world.person("bob@example.com").await;
+	let app = world
+		.app(
+			&ada,
+			CreateApp {
+				name: "StepClub".into(),
+				slug: "stepclub".into(),
+				webhook_url: None,
+			},
+		)
+		.await
+		.unwrap();
+	let mut draft = draft("Walk with StepClub");
+	draft["proofs"] = json!(["app"]);
+	draft["proof_rules"] = json!([{
+		"kind":"app", "title":"A finished walk", "instructions":"Finish a walk in StepClub.",
+		"check":{"type":"partner", "app_id":app.app.id, "mode":"push"}
+	}]);
+	let id = world.propose(&ada, draft.clone(), false).await;
+	let confirmation = world.begin(&ada, &id).await;
+	let shown: Value = serde_json::from_str(&confirmation.change_json).unwrap();
+	assert_eq!(shown["app_name"], "StepClub");
+	let mut iphone = world.iphone(&ada).await;
+	let done = world.approve(&ada, &mut iphone, &id).await;
+	assert_eq!(done.change.app_name(), Some("StepClub"));
+
+	// Someone else's App can't be used, or have its name read this way.
+	let arguments = json!({"draft":draft, "publish":false});
+	let refusal = world.refusal(&bob, "propose_new_action", arguments).await;
+	assert!(refusal.contains("isn't one of this person's"), "{refusal}");
+	assert!(!refusal.contains("StepClub"));
+}
+
+#[tokio::test]
+async fn finished_requests_never_push_out_one_that_waits() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let id = world.propose(&ada, draft("Find the oak"), true).await;
+	let row = world.stored_requests().await.remove(0);
+	let db = world.app.db.system("fill the list in a test");
+	for _ in 0..60 {
+		NewAgentRequestRow {
+			account_id: row.account_id,
+			client_id: row.client_id.clone(),
+			agent_name: row.agent_name.clone(),
+			action_id: None,
+			change_json: row.change_json.clone(),
+			status: "declined".to_owned(),
+			outcome: None,
+			challenge: None,
+			challenge_expires_at: None,
+			expires_at: row.expires_at,
+			decided_at: Some(Utc::now()),
+			confirmed_platform: None,
+			confirmed_key_id: None,
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+	}
+	let all = world.app(&ada, ListAgentRequests {}).await.unwrap();
+	assert_eq!((all.len(), all[0].id.as_str()), (51, id.as_str()));
+	let mine = world.tool(&ada, "list_my_requests", json!({})).await;
+	let mine = mine["requests"].as_array().unwrap();
+	assert_eq!((mine.len(), &mine[0]["request_id"]), (21, &json!(id)));
 }
 
 #[tokio::test]
