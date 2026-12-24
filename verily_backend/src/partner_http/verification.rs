@@ -584,7 +584,7 @@ async fn collect(
 		return Ok(problem(
 			StatusCode::CONFLICT,
 			"not_ready",
-			"Nobody has sent proof for this request yet.",
+			"This request has no result yet.",
 		));
 	}
 	let mut answer = json!({

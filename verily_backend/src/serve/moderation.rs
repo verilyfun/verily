@@ -458,13 +458,22 @@ fn eligible_rejection(rejection: &EvidenceDecision, attempt: &Attempt) -> bool {
 
 pub(super) async fn check_safety(connection: &impl Read, attempt: &Attempt) -> rpc::Result<()> {
 	require_active(connection, attempt.participant_id).await?;
-	if is_action_safety_held(connection, &attempt.action_id.to_string()).await?
-		|| is_safety_held(connection, "attempt", &attempt.id.to_string()).await?
-		|| is_safety_held(connection, "account", &attempt.participant_id.to_string()).await?
-	{
+	if is_attempt_held(connection, attempt).await? {
 		return Err(rpc::Error::conflict("reviewClosed"));
 	}
 	Ok(())
+}
+
+/// Whether staff hold the attempt, its action, or the person who made it.
+pub(super) async fn is_attempt_held(
+	connection: &impl Read,
+	attempt: &Attempt,
+) -> rpc::Result<bool> {
+	Ok(
+		is_action_safety_held(connection, &attempt.action_id.to_string()).await?
+			|| is_safety_held(connection, "attempt", &attempt.id.to_string()).await?
+			|| is_safety_held(connection, "account", &attempt.participant_id.to_string()).await?,
+	)
 }
 
 async fn check_overturn(

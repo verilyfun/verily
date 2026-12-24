@@ -35,7 +35,7 @@ use crate::schema::VerilyAppLinkRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 use crate::serve::BackendHandle;
-use crate::serve::in_use;
+use crate::serve::keys_work;
 use crate::serve::name;
 use crate::serve::requirements;
 use crate::webhook::WebhookMaster;
@@ -246,14 +246,15 @@ async fn report_released(db: &Db, payout: &RewardPayoutRow) -> rpc::Result<()> {
 }
 
 /// Whether the App may still hear about this. Permission can end while an
-/// event waits: a person unlinks their account, or an App is revoked.
+/// event waits: a person unlinks their account, an App is revoked, or its
+/// owner's account is closed or disabled.
 async fn authorized(
 	db: &impl Read,
 	app: &VerilyAppRow,
 	row: &VerilyAppWebhookDeliveryRow,
 	data: &Value,
 ) -> Result<bool, DbError> {
-	if !in_use(db, app).await? {
+	if !keys_work(db, app).await? {
 		return Ok(false);
 	}
 	let id = |field: &str| data[field].as_str()?.parse::<Uuid>().ok();
