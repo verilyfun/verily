@@ -7777,6 +7777,7 @@ dependencies = [
  "verily_ink",
  "verily_shared",
  "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

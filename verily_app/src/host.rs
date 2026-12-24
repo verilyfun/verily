@@ -367,10 +367,11 @@ pub async fn capture_location_fix(window: &CaptureWindow) -> Result<Fix, PlaceFa
 	{
 		native_capture::prepare_capture(window, &challenge).await?;
 		let fix = crate::location::place().await?;
-		if fix.simulated != Some(false) {
-			return Err(LocationFault::Simulated.into());
+		match fix.simulated {
+			Some(false) => Ok(fix),
+			Some(true) => Err(LocationFault::Simulated.into()),
+			None => Err(LocationFault::Unavailable.into()),
 		}
-		Ok(fix)
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
