@@ -83,6 +83,7 @@ pub use moderation::NewModerationAuditRow;
 pub use moderation::NewModerationCaseRow;
 pub use places::ActionPlace;
 pub use places::NewActionPlace;
+pub use places::search_point;
 pub use review::Appeal;
 pub use review::EvidenceDecision;
 pub use review::NewAppeal;
