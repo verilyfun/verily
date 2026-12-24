@@ -25,6 +25,9 @@ Any creator can register an App from the Create tab or the API.
 | Redirect URIs  | Exact-match list for deep-link returns (`https://…` or a registered custom scheme)         |
 | Status         | `active` or `revoked`; revoking an App revokes its keys and pauses its actions             |
 
+An App's keys, links, requests, and events also stop when its owner's account
+is closed or disabled, and while Verily staff hold the App for a safety review.
+
 An App belongs to one creator account. Everything it does is attributed to
 that creator, including rewards it attaches to actions.
 
@@ -135,7 +138,8 @@ different for every App so two Apps cannot correlate people.
   The answer is `{"subject":"vls_…"}`. Codes expire after 5 minutes, work
   once, and are bound to the App, the account, the redirect URI, and the state.
   Any failed check returns the same 400 `invalid_grant` and does not use the
-  code up. `state` is optional, 1 to 256 printable characters.
+  code up. `state` is optional, 1 to 256 printable characters without a
+  backslash, which phones refuse in an address.
 
 ### Verification: push or pull
 
@@ -233,8 +237,8 @@ Content-Type: application/json
 - Events are queued only once the App has a webhook URL and an issued secret,
   and never carry evidence bytes, storage paths, coordinates, or account ids.
 - Attempt and payout events go to the creator's App only for a participant who
-  linked their account to it. If they unlink, or the App is revoked, events
-  still waiting are dropped.
+  linked their account to it before it happened. If they unlink, or the App is
+  revoked, events still waiting are dropped.
 - A new event is sent within a minute.
 - A 2xx answer within 10 seconds delivers the event; response bodies are
   ignored. Anything else is retried with the same body and id, 30 s doubling
@@ -277,8 +281,8 @@ sequenceDiagram
 | `place`            | Optional `{latitude, longitude, radiusMeters}`; the receipt says inside or outside, not where |
 | `liveChallenge`    | `spokenWord` (default for video and audio) or `none`                                          |
 | `shareEvidence`    | Whether the App may download the capture; the person sees this before consenting              |
-| `redirectUri`      | Must exactly match one of the App's registered redirect URIs                                  |
-| `state`            | Opaque, 1 to 256 bytes of UTF-8 without control characters, returned unchanged                |
+| `redirectUri`      | Must exactly match a registered redirect URI that phones can open (below)                     |
+| `state`            | Opaque, 1 to 256 bytes of UTF-8 without control characters or `\`, returned unchanged         |
 | `expiresInSeconds` | 60 to 3600                                                                                    |
 
 The deep link carries only the request id. The Verily app loads everything
@@ -289,6 +293,10 @@ else from the server, so a forged link can only point at a real request.
   `spokenWord` for `photo`. Unknown fields, nulls, and wrong types return 422
   with the field named; an unregistered redirect returns 422
   `redirect_uri_not_registered`.
+- The redirect must be one that iPhone and Android will open: an `https` page on
+  a public host, or an App's own reverse-domain scheme with at least three
+  parts, such as `com.example.app://done`. Any other address gets the same 422,
+  even when it is registered, because the person could not get back to the App.
 - The answer is 201
   `{"requestId","url":"https://verily.fun/r/<id>","appUrl":"verily://r/<id>","status":"open","expiresAt"}`.
 - At most 60 requests per minute per App, and 20 acceptances per hour per App
@@ -366,7 +374,8 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
   `VERILY_RECEIPT_RETIRED_PUBLIC_KEYS` (base64, separated by commas) and the new
   seed in `VERILY_RECEIPT_SIGNING_PRIVATE_KEY`.
 - Each check is `passed`, `failed`, or `notChecked`; `place` is `inside`,
-  `outside`, or `notChecked`. `sub` is omitted when nobody accepted or the
+  `outside`, or `notChecked`. A place counts only when the check-in carries the
+  phone's own signature. `sub` is omitted when nobody accepted or the
   person declined, and `evidence` appears only for media. The receipt never
   contains coordinates, storage paths, account ids, or the download URL.
 - The receipt call is `POST /api/v1/verification-requests/<id>/receipt` with

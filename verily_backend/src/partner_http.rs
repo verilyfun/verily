@@ -494,7 +494,10 @@ async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyA
 		.await
 		.map_err(|error| database_status(&error))?
 		.ok_or(StatusCode::UNAUTHORIZED)?;
-	if !app.active {
+	if !crate::serve::keys_work(db, &app)
+		.await
+		.map_err(|error| database_status(&error))?
+	{
 		return Err(StatusCode::FORBIDDEN);
 	}
 	Ok(app)
@@ -660,6 +663,10 @@ async fn post_partner_pause(
 		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 		.ok_or(StatusCode::NOT_FOUND)?;
 	external::bound_rule(&action, &app).map_err(|_| StatusCode::NOT_FOUND)?;
+	// A paused draft could be resumed, which would skip publishing.
+	if serde_json::json!(ActionDefinitionStatus::Active) != action.status {
+		return Err(StatusCode::CONFLICT);
+	}
 	action.status = serde_json::to_value(ActionDefinitionStatus::Paused)
 		.ok()
 		.and_then(|v| v.as_str().map(str::to_owned))

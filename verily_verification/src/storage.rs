@@ -714,7 +714,10 @@ impl BackblazeB2Storage {
 		if !resp.status().is_success() {
 			return Err(StorageError::Transport(format!("HTTP {}", resp.status())));
 		}
-		let versions = listed_versions(&resp.text().await.map_err(transport)?, object_key);
+		let versions = listed_versions(&resp.text().await.map_err(transport)?, object_key)
+			.ok_or_else(|| {
+				StorageError::Transport("the list of stored versions could not be read".to_owned())
+			})?;
 		for version in &versions {
 			validate_version_id(version)?;
 		}
@@ -878,21 +881,23 @@ fn too_large() -> StorageError {
 /// The version ids a `ListObjectVersions` reply gives for exactly
 /// `object_key`, delete markers included. Keys are server-made and hold
 /// nothing XML escapes, so an escaped key is never ours.
-fn listed_versions(xml: &str, object_key: &str) -> Vec<String> {
-	["Version", "DeleteMarker"]
-		.into_iter()
-		.flat_map(|tag| {
-			let close = format!("</{tag}>");
-			xml.split(&format!("<{tag}>"))
-				.skip(1)
-				.filter_map(move |entry| {
-					let entry = entry.split_once(&close)?.0;
-					(xml_text(entry, "Key")? == object_key)
-						.then(|| xml_text(entry, "VersionId").map(str::to_owned))?
-				})
-				.collect::<Vec<_>>()
-		})
-		.collect()
+///
+/// `None` when the reply is anything but a complete list. Reading that as an
+/// empty one would forget a recording that is still stored.
+fn listed_versions(xml: &str, object_key: &str) -> Option<Vec<String>> {
+	let (_, list) = xml.split_once("<ListVersionsResult")?;
+	let (list, _) = list.split_once("</ListVersionsResult>")?;
+	let mut versions = Vec::new();
+	for tag in ["Version", "DeleteMarker"] {
+		let close = format!("</{tag}>");
+		for entry in list.split(&format!("<{tag}>")).skip(1) {
+			let (entry, _) = entry.split_once(&close)?;
+			if xml_text(entry, "Key")? == object_key {
+				versions.push(xml_text(entry, "VersionId")?.to_owned());
+			}
+		}
+	}
+	Some(versions)
 }
 
 fn xml_text<'a>(entry: &'a str, tag: &str) -> Option<&'a str> {
@@ -1033,10 +1038,20 @@ mod tests {
 			<Version><Key>a/clip.mp4</Key><VersionId>4_z1</VersionId></Version>\
 			<Version><Key>a/clip.mp4.bak</Key><VersionId>4_z2</VersionId></Version>\
 			<DeleteMarker><Key>a/clip.mp4</Key><VersionId>4_z3</VersionId></DeleteMarker>\
-			<Version><Key>a/clip.mp4</Key></Version>\
 			</ListVersionsResult>";
-		assert_eq!(listed_versions(xml, "a/clip.mp4"), ["4_z1", "4_z3"]);
-		assert_eq!(listed_versions("<html>", "a/clip.mp4"), [""; 0]);
+		let read = |xml: &str| listed_versions(xml, "a/clip.mp4");
+		assert_eq!(read(xml).unwrap(), ["4_z1", "4_z3"]);
+		let empty = "<ListVersionsResult><Name>verily</Name></ListVersionsResult>";
+		assert_eq!(read(empty).unwrap(), [""; 0]);
+		for unreadable in [
+			"",
+			"<html>",
+			xml.strip_suffix("</ListVersionsResult>").unwrap(),
+			&xml.replace("<VersionId>4_z3</VersionId>", ""),
+			&xml.replace("</DeleteMarker>", ""),
+		] {
+			assert_eq!(read(unreadable), None, "{unreadable}");
+		}
 	}
 
 	#[tokio::test]

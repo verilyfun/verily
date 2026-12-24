@@ -257,7 +257,26 @@ pub async fn save_action(
 	opportunity(connection, rewards, &action, creator_id).await
 }
 
-/// Publishes a draft. A reward pool must already be funded from chain state.
+/// Refuses to let an action go live while its reward waits for its escrow.
+///
+/// Every path that makes an action active asks here first: a publish and a
+/// resume. An action without a pool has no reward to fund.
+pub async fn ensure_can_go_live(
+	connection: &impl Read,
+	action_id: leptoskit_db::Id<ActionRow>,
+) -> Result<(), RewardsError> {
+	let pool = pool_for_action(connection, action_id).await?;
+	// A pool whose status cannot be read is unfunded, not missing.
+	let status = pool.map(|pool| parse_status(&pool.status).unwrap_or(RewardPoolStatus::Draft));
+	match publish_block(status) {
+		Some(problem) => Err(RewardsError::Authoring(problem)),
+		None => Ok(()),
+	}
+}
+
+/// Publishes a draft, or resumes a paused action as a new revision that keeps
+/// its first publish time. A reward pool must already be funded from chain
+/// state. Publishing a live action again changes nothing.
 pub async fn publish_action(
 	connection: &impl Connection,
 	rewards: &Rewards,
@@ -266,17 +285,26 @@ pub async fn publish_action(
 	expected_revision: i64,
 ) -> Result<ActionOpportunity, RewardsError> {
 	let mut action = owned_action(connection, creator_id, action_id).await?;
+	match parse_action(&action.status) {
+		Some(ActionDefinitionStatus::Draft | ActionDefinitionStatus::Paused) => {}
+		// Before the revision check: a retried request still carries the
+		// revision it read before the publish that succeeded.
+		Some(ActionDefinitionStatus::Active) => {
+			return opportunity(connection, rewards, &action, creator_id).await;
+		}
+		Some(ActionDefinitionStatus::Completed) => {
+			return Err(RewardsError::Conflict("revisionCompleted"));
+		}
+		Some(ActionDefinitionStatus::Private) => return Err(RewardsError::NotFound),
+		None => return Err(RewardsError::Store),
+	}
 	if action.revision != expected_revision {
 		return Err(RewardsError::Conflict("revisionConflict"));
 	}
-	let pool = pool_for_action(connection, action.id).await?;
-	if let Some(problem) = publish_block(pool.as_ref().and_then(|pool| parse_status(&pool.status)))
-	{
-		return Err(RewardsError::Authoring(problem));
-	}
+	ensure_can_go_live(connection, action.id).await?;
 	let now = Utc::now();
 	action.status = name(&ActionDefinitionStatus::Active);
-	action.published_at = Some(now);
+	action.published_at.get_or_insert(now);
 	action.revision += 1;
 	action.updated_at = now;
 	action.save(connection).await?;
@@ -464,6 +492,45 @@ pub async fn end_early(
 		refund_after: pool.refund_after,
 		unsigned_transaction,
 	})
+}
+
+/// Whether verifying this attempt would win a payout too large to go out
+/// without a person.
+///
+/// The caller asks before it reserves anything, so the proof can still wait for
+/// a reviewer. [`reserve_payout`] checks everything again under the pool lock.
+///
+/// # Errors
+///
+/// Returns [`RewardsError::Store`] or [`RewardsError::Contended`] when the
+/// database cannot be read.
+pub async fn wins_reviewed_payout(
+	connection: &impl Read,
+	rewards: &Rewards,
+	action_id: leptoskit_db::Id<ActionRow>,
+	attempt_id: Uuid,
+	account_id: Uuid,
+) -> Result<bool, RewardsError> {
+	let Some(pool) = pool_for_action(connection, action_id).await? else {
+		return Ok(false);
+	};
+	if parse_status(&pool.status) != Some(RewardPoolStatus::Funded)
+		|| !review_blocks_release(
+			pool.amount_per_payout,
+			Some(rewards.review_threshold_atoms),
+			false,
+		) {
+		return Ok(false);
+	}
+	let payouts = RewardPayoutRow::query()
+		.filter(|row| row.pool_id.eq(pool.id) & row.account_id.eq(account_id))
+		.all(connection)
+		.await?;
+	if let Some(own) = payouts.iter().find(|row| row.attempt_id == attempt_id) {
+		return Ok(own.person_accepted_by.is_none());
+	}
+	let wins = i64::try_from(payouts.len()).unwrap_or(i64::MAX);
+	Ok(wins < pool.max_wins_per_account && pool.payouts_reserved < pool.max_payouts)
 }
 
 // RPC mutations already own a transaction. Jobs and direct callers can also

@@ -44,6 +44,7 @@ use leptoskit_auth::SignedIn;
 use leptoskit_db::Context;
 use leptoskit_db::Db;
 use leptoskit_db::DbError;
+use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
@@ -80,6 +81,8 @@ pub use apps::add_app_redirect_uri;
 pub use apps::create_app;
 pub use apps::decide_app_link;
 pub use apps::describe_app_link;
+pub(crate) use apps::in_use;
+pub(crate) use apps::keys_work;
 pub use apps::list_app_deliveries;
 pub use apps::list_my_apps;
 pub use apps::remove_app_redirect_uri;
@@ -493,6 +496,14 @@ pub(crate) fn proof_kind(kind: ActionRequirementKind) -> ProofKind {
 		ActionRequirementKind::QrCode => ProofKind::VenueCode,
 		ActionRequirementKind::Motion => ProofKind::Movement,
 		ActionRequirementKind::ExternalApp => ProofKind::App,
+	}
+}
+
+/// Where sign-in keeps its accounts, for a statement written by hand.
+pub(crate) const fn accounts_table(dialect: Dialect) -> &'static str {
+	match dialect {
+		Dialect::Postgres => "auth.accounts",
+		Dialect::Sqlite => "auth_accounts",
 	}
 }
 

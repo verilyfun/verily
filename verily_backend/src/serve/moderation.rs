@@ -88,13 +88,11 @@ pub(super) async fn require_not_held(
 }
 
 /// Whether a case in this state keeps its target out of use. An appeal never
-/// lifts a hold, and a high-risk report holds until a person has decided it.
-fn holds(status: &str, reason: &str) -> bool {
-	match status {
+/// lifts a hold, and a report that holds does so until a person has decided it.
+fn holds(case: &ModerationCaseRow) -> bool {
+	match case.status.as_str() {
 		"held" | "removed" | "appealed" => true,
-		"open" | "under_review" => ReportCategory::ALL
-			.iter()
-			.any(|category| category.holds_before_review() && category.as_str() == reason),
+		"open" | "under_review" => case.holds_on_report,
 		_ => false,
 	}
 }
@@ -113,7 +111,7 @@ pub(super) async fn held_targets(
 		.await?;
 	Ok(cases
 		.into_iter()
-		.filter(|case| holds(&case.status, &case.reason))
+		.filter(holds)
 		.map(|case| case.target_id)
 		.collect())
 }
@@ -537,7 +535,9 @@ async fn target_owner(
 						|| is_reviewer(connection, reporter).await?
 						|| ActionRow::query()
 							.filter(|row| {
-								row.id.eq(attempt.action_id) & row.creator_id.eq(reporter.uuid())
+								row.id.eq(attempt.action_id)
+									& row.creator_id.eq(reporter.uuid())
+									& row.status.ne("private")
 							})
 							.exists(connection)
 							.await
@@ -568,8 +568,9 @@ async fn target_owner(
 /// Reports an action, attempt, account, or app for a person to review.
 ///
 /// A report never deletes anything. A high-risk category holds the target
-/// until staff decide. Sending the same report again returns the case it
-/// already opened.
+/// until staff decide, except that nobody can hold a target again after staff
+/// cleared their earlier report of it, and only staff can hold an App. Sending
+/// the same report again returns the case it already opened, decided or not.
 pub async fn report_content(
 	cx: &rpc::MutationCx,
 	target_kind: String,
@@ -593,7 +594,6 @@ pub async fn report_content(
 				& row.target_id.eq(target_id.clone())
 				& row.reason.eq(category.as_str())
 				& row.notes.eq(Some(details.to_owned()))
-				& row.status.ne("cleared")
 		})
 		.first(tx)
 		.await
@@ -614,12 +614,14 @@ pub async fn report_content(
 		return Err(rpc::Error::conflict("rateLimited"));
 	}
 
+	let holds_on_report = report_holds(tx, reporter, &target_kind, &target_id, category).await?;
 	let row = NewModerationCaseRow {
 		reporter_id: reporter,
 		owner_id: Some(owner),
 		target_kind,
 		target_id,
 		reason: category.as_str().to_owned(),
+		holds_on_report,
 		status: "open".to_owned(),
 		notes: Some(details.to_owned()),
 		assigned_moderator_id: None,
@@ -632,7 +634,7 @@ pub async fn report_content(
 		row.id,
 		reporter,
 		"reported",
-		if category.holds_before_review() {
+		if holds_on_report {
 			"Held until a person has reviewed it."
 		} else {
 			"A person needs to review it."
@@ -640,6 +642,34 @@ pub async fn report_content(
 	)
 	.await?;
 	case_dto(tx, row, reporter).await
+}
+
+/// Whether a new report keeps its target out of use before anyone has looked.
+///
+/// One report must not undo a decision, so a person whose report of this target
+/// staff already cleared only gets another look at it. Nor can one report cut
+/// off an App, because that would stop every person and partner who uses it.
+async fn report_holds(
+	connection: &impl Read,
+	reporter: Id<AuthAccount>,
+	target_kind: &str,
+	target_id: &str,
+	category: ReportCategory,
+) -> rpc::Result<bool> {
+	if target_kind == "app" || !category.holds_before_review() {
+		return Ok(false);
+	}
+	let cleared = ModerationCaseRow::query()
+		.filter(|row| {
+			row.reporter_id.eq(reporter)
+				& row.target_kind.eq(target_kind.to_owned())
+				& row.target_id.eq(target_id.to_owned())
+				& row.status.eq("cleared")
+		})
+		.exists(connection)
+		.await
+		.map_err(db)?;
+	Ok(!cleared)
 }
 
 /// Cases the signed-in account reported, and cases about what it owns. The
@@ -661,7 +691,8 @@ pub async fn list_my_moderation_cases(cx: &rpc::QueryCx) -> rpc::Result<Vec<Mode
 	Ok(cases)
 }
 
-/// Lists open or appealed moderation cases for reviewers/moderators.
+/// Lists open or appealed moderation cases for reviewers/moderators, without
+/// the ones they are part of.
 pub async fn list_moderation_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ModerationCaseDto>> {
 	let reviewer = me(cx.context())?;
 	require_active(cx.db(), reviewer).await?;
@@ -669,7 +700,11 @@ pub async fn list_moderation_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<Moderat
 		return Ok(Vec::new());
 	}
 	let rows = ModerationCaseRow::query()
-		.filter(|row| row.status.in_list(["open", "under_review", "appealed"]))
+		.filter(|row| {
+			row.status.in_list(["open", "under_review", "appealed"])
+				& row.reporter_id.ne(reviewer)
+				& (row.owner_id.is_null() | row.owner_id.ne(Some(reviewer)))
+		})
 		.order_by(|row| row.created_at.asc())
 		.limit(100)
 		.all(cx.db())
@@ -678,7 +713,8 @@ pub async fn list_moderation_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<Moderat
 	Ok(rows.into_iter().map(staff_dto).collect())
 }
 
-/// One case and every step taken on it, for staff only.
+/// One case and every step taken on it, for staff who aren't part of it. The
+/// owner must never learn who reported them, nor either side who decided.
 pub async fn get_moderation_case(
 	cx: &rpc::QueryCx,
 	case_id: String,
@@ -689,6 +725,7 @@ pub async fn get_moderation_case(
 		return Err(rpc::Error::forbidden("notReviewer"));
 	}
 	let case = moderation_case(cx.db(), &case_id).await?;
+	require_independent(&case, reviewer)?;
 	let audit = trail(cx.db(), case.id)
 		.await?
 		.into_iter()
@@ -703,6 +740,13 @@ pub async fn get_moderation_case(
 		case: staff_dto(case),
 		audit,
 	})
+}
+
+fn require_independent(case: &ModerationCaseRow, staff: Id<AuthAccount>) -> rpc::Result<()> {
+	if case.owner_id == Some(staff) || case.reporter_id == staff {
+		return Err(rpc::Error::forbidden("independentReviewer"));
+	}
+	Ok(())
 }
 
 /// Applies a moderation decision (`held`, `cleared`, `removed`, `under_review`).
@@ -734,9 +778,7 @@ pub async fn review_moderation_case(
 		return Err(rpc::Error::invalid("reviewNote"));
 	}
 	let mut case = moderation_case(tx, &case_id).await?;
-	if case.owner_id == Some(moderator) || case.reporter_id == moderator {
-		return Err(rpc::Error::forbidden("independentReviewer"));
-	}
+	require_independent(&case, moderator)?;
 	match case.status.as_str() {
 		"open" | "under_review" => {}
 		"appealed" => {
@@ -937,7 +979,7 @@ async fn case_dto(
 
 fn staff_dto(row: ModerationCaseRow) -> ModerationCaseDto {
 	ModerationCaseDto {
-		held: holds(&row.status, &row.reason),
+		held: holds(&row),
 		id: row.id.to_string(),
 		target_kind: row.target_kind,
 		target_id: row.target_id,
@@ -963,37 +1005,40 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn only_high_risk_reports_hold_before_review() {
-		for category in ReportCategory::ALL {
-			assert_eq!(
-				holds("open", category.as_str()),
-				category.holds_before_review()
-			);
-			assert!(holds("held", category.as_str()));
-			assert!(holds("appealed", category.as_str()));
-			assert!(!holds("cleared", category.as_str()));
+	fn case(status: &str, holds_on_report: bool) -> ModerationCaseRow {
+		ModerationCaseRow {
+			id: Id::new(),
+			reporter_id: Id::new(),
+			owner_id: Some(Id::new()),
+			target_kind: "action".to_owned(),
+			target_id: Uuid::nil().to_string(),
+			reason: "spam".to_owned(),
+			holds_on_report,
+			status: status.to_owned(),
+			notes: None,
+			assigned_moderator_id: None,
+			created_at: Utc::now(),
+			updated_at: Utc::now(),
 		}
-		assert!(!holds("open", "unsafe_location"));
+	}
+
+	#[test]
+	fn a_report_holds_only_until_it_is_decided() {
+		for held in ["held", "removed", "appealed"] {
+			assert!(holds(&case(held, false)), "{held}");
+		}
+		for waiting in ["open", "under_review"] {
+			assert!(holds(&case(waiting, true)), "{waiting}");
+			assert!(!holds(&case(waiting, false)), "{waiting}");
+		}
+		assert!(!holds(&case("cleared", true)));
 	}
 
 	#[test]
 	fn an_appeal_closes_a_week_after_the_decision() {
-		let owner = Id::new();
 		let decided = Utc::now();
-		let case = ModerationCaseRow {
-			id: Id::new(),
-			reporter_id: Id::new(),
-			owner_id: Some(owner),
-			target_kind: "action".to_owned(),
-			target_id: Uuid::nil().to_string(),
-			reason: "spam".to_owned(),
-			status: "held".to_owned(),
-			notes: None,
-			assigned_moderator_id: None,
-			created_at: decided,
-			updated_at: decided,
-		};
+		let case = case("held", false);
+		let owner = case.owner_id.unwrap();
 		let trail = [
 			entry(case.id, "reported", decided),
 			entry(case.id, "held", decided),
