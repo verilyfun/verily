@@ -37,6 +37,7 @@ use verily_api::PublishOutcome;
 use verily_shared::ActionDefinitionStatus;
 
 use super::Backend;
+use super::attest::IphoneCaptureInput;
 use super::attest::verify_registered_app_attest_assertion;
 use super::backend;
 use super::catalogue;
@@ -739,18 +740,16 @@ async fn verify_phone(
 			if backend.app_attest.is_none() {
 				return Err(rpc::Error::retry("phoneCheckUnavailable"));
 			}
-			if !verify_registered_app_attest_assertion(
-				cx.tx(),
-				backend,
+			let signed = IphoneCaptureInput {
 				account,
-				key_id,
-				assertion,
-				&manifest,
-			)
-			.await?
-			{
-				return Err(refused());
-			}
+				key_id_b64: key_id,
+				assertion_b64: assertion,
+				manifest: &manifest,
+				device_check_token: None,
+			};
+			verify_registered_app_attest_assertion(cx.tx(), backend, &signed)
+				.await?
+				.ok_or_else(refused)?;
 			Ok(ConfirmedPhone {
 				platform: "ios",
 				key_id: STANDARD

@@ -21,6 +21,7 @@ use p256::pkcs8::DecodePrivateKey;
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::ProviderFuture;
 use crate::asn1::DerError;
 use crate::asn1::X509Certificate;
 use crate::asn1::algorithm_oid;
@@ -1026,6 +1027,37 @@ pub struct AppleDeviceBits {
 #[error("Apple DeviceCheck or App Attest service unavailable")]
 pub struct AppleDeviceUnavailable;
 
+/// Apple's App Attest receipt and DeviceCheck services. Only
+/// [`HttpAppleDeviceClient`] reaches Apple; tests answer for it.
+///
+/// An error means Apple gave no usable answer. It is never a clean result.
+pub trait AppleDeviceService: Send + Sync {
+	/// Trades the latest receipt (base64) for one that carries a risk metric.
+	/// The answer is Apple's raw text: verify it before trusting any of it.
+	fn refresh_receipt<'a>(
+		&'a self,
+		receipt_b64: &'a str,
+		now: DateTime<Utc>,
+	) -> ProviderFuture<'a, Result<String, AppleDeviceUnavailable>>;
+
+	/// Reads the two bits Apple keeps for the phone that made `device_token`.
+	fn query_bits<'a>(
+		&'a self,
+		device_token: &'a str,
+		transaction_id: &'a str,
+		now: DateTime<Utc>,
+	) -> ProviderFuture<'a, Result<AppleDeviceBits, AppleDeviceUnavailable>>;
+
+	/// Writes both bits for the phone that made `device_token`.
+	fn update_bits<'a>(
+		&'a self,
+		device_token: &'a str,
+		transaction_id: &'a str,
+		bits: AppleDeviceBits,
+		now: DateTime<Utc>,
+	) -> ProviderFuture<'a, Result<(), AppleDeviceUnavailable>>;
+}
+
 pub fn valid_device_check_token(token: &str) -> bool {
 	if token.is_empty() || token.len() > 8192 {
 		return false;
@@ -1098,74 +1130,6 @@ impl HttpAppleDeviceClient {
 
 	fn is_development(&self) -> bool {
 		self.policy.environment == AppAttestEnvironment::Development
-	}
-
-	pub async fn refresh_receipt(
-		&self,
-		receipt_b64: &str,
-		now: DateTime<Utc>,
-	) -> Result<String, AppleDeviceUnavailable> {
-		let host = if self.is_development() {
-			"data-development.appattest.apple.com"
-		} else {
-			"data.appattest.apple.com"
-		};
-		let body = self
-			.post(host, "/v1/attestationData", receipt_b64, false, now)
-			.await?;
-		if body.is_empty() || body.len() > MAX_APPLE_RESPONSE_BYTES {
-			return Err(AppleDeviceUnavailable);
-		}
-		Ok(body.trim().to_string())
-	}
-
-	pub async fn query_bits(
-		&self,
-		device_token: &str,
-		transaction_id: &str,
-		now: DateTime<Utc>,
-	) -> Result<AppleDeviceBits, AppleDeviceUnavailable> {
-		let body = self
-			.device_check("query_two_bits", device_token, transaction_id, None, now)
-			.await?;
-		if body.trim() == "Bit State Not Found" {
-			return Ok(AppleDeviceBits {
-				banned: false,
-				review_required: false,
-			});
-		}
-		let parsed: serde_json::Value =
-			serde_json::from_str(&body).map_err(|_| AppleDeviceUnavailable)?;
-		let banned = parsed
-			.get("bit0")
-			.and_then(serde_json::Value::as_bool)
-			.ok_or(AppleDeviceUnavailable)?;
-		let review_required = parsed
-			.get("bit1")
-			.and_then(serde_json::Value::as_bool)
-			.ok_or(AppleDeviceUnavailable)?;
-		Ok(AppleDeviceBits {
-			banned,
-			review_required,
-		})
-	}
-
-	pub async fn update_bits(
-		&self,
-		device_token: &str,
-		transaction_id: &str,
-		bits: AppleDeviceBits,
-		now: DateTime<Utc>,
-	) -> Result<(), AppleDeviceUnavailable> {
-		self.device_check(
-			"update_two_bits",
-			device_token,
-			transaction_id,
-			Some(bits),
-			now,
-		)
-		.await?;
-		Ok(())
 	}
 
 	async fn device_check(
@@ -1241,4 +1205,84 @@ impl HttpAppleDeviceClient {
 		}
 		String::from_utf8(bytes.to_vec()).map_err(|_| AppleDeviceUnavailable)
 	}
+}
+
+impl AppleDeviceService for HttpAppleDeviceClient {
+	fn refresh_receipt<'a>(
+		&'a self,
+		receipt_b64: &'a str,
+		now: DateTime<Utc>,
+	) -> ProviderFuture<'a, Result<String, AppleDeviceUnavailable>> {
+		Box::pin(async move {
+			let host = if self.is_development() {
+				"data-development.appattest.apple.com"
+			} else {
+				"data.appattest.apple.com"
+			};
+			let body = self
+				.post(host, "/v1/attestationData", receipt_b64, false, now)
+				.await?;
+			if body.is_empty() || body.len() > MAX_APPLE_RESPONSE_BYTES {
+				return Err(AppleDeviceUnavailable);
+			}
+			Ok(body.trim().to_string())
+		})
+	}
+
+	fn query_bits<'a>(
+		&'a self,
+		device_token: &'a str,
+		transaction_id: &'a str,
+		now: DateTime<Utc>,
+	) -> ProviderFuture<'a, Result<AppleDeviceBits, AppleDeviceUnavailable>> {
+		Box::pin(async move {
+			let body = self
+				.device_check("query_two_bits", device_token, transaction_id, None, now)
+				.await?;
+			parse_device_bits(&body)
+		})
+	}
+
+	fn update_bits<'a>(
+		&'a self,
+		device_token: &'a str,
+		transaction_id: &'a str,
+		bits: AppleDeviceBits,
+		now: DateTime<Utc>,
+	) -> ProviderFuture<'a, Result<(), AppleDeviceUnavailable>> {
+		Box::pin(async move {
+			self.device_check(
+				"update_two_bits",
+				device_token,
+				transaction_id,
+				Some(bits),
+				now,
+			)
+			.await?;
+			Ok(())
+		})
+	}
+}
+
+/// Reads Apple's answer to `query_two_bits`. A phone nobody has marked has no
+/// state yet; anything else without both bits is not an answer.
+fn parse_device_bits(body: &str) -> Result<AppleDeviceBits, AppleDeviceUnavailable> {
+	if body.trim() == "Bit State Not Found" {
+		return Ok(AppleDeviceBits {
+			banned: false,
+			review_required: false,
+		});
+	}
+	let parsed: serde_json::Value =
+		serde_json::from_str(body).map_err(|_| AppleDeviceUnavailable)?;
+	let bit = |name: &str| {
+		parsed
+			.get(name)
+			.and_then(serde_json::Value::as_bool)
+			.ok_or(AppleDeviceUnavailable)
+	};
+	Ok(AppleDeviceBits {
+		banned: bit("bit0")?,
+		review_required: bit("bit1")?,
+	})
 }

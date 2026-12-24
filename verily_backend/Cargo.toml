@@ -48,6 +48,7 @@ default = ["server"]
 server = []
 
 [dev-dependencies]
+ciborium = "0.2"
 leptoskit_auth = { workspace = true, features = ["axum", "rpc", "sqlite"] }
 leptoskit_db = { workspace = true, features = ["geo", "sqlite"] }
 p256 = { version = "0.13", features = ["ecdsa"] }

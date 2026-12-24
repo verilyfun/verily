@@ -79,6 +79,8 @@ impl IPhone {
 			public_key_b64: STANDARD.encode(public(&phone.key)),
 			sign_count: 0,
 			receipt_b64: None,
+			receipt_not_before: None,
+			receipt_refresh_after: None,
 			receipt_expires_at: None,
 			risk_metric: None,
 			revoked_at: None,
