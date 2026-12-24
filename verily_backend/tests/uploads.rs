@@ -179,7 +179,7 @@ impl Scene {
 	}
 
 	/// `created_at` is the table's own, so `save` leaves it alone.
-	async fn age(&self, plan: &MediaUploadPlan, days: i64) {
+	async fn age(&self, plan: &MediaUploadPlan, by: Duration) {
 		let row = self.reservation(plan).await.unwrap();
 		self.world
 			.db
@@ -187,7 +187,7 @@ impl Scene {
 			.execute(Statement::new(
 				"UPDATE evidence_upload_reservations SET created_at = $1 WHERE id = $2",
 				vec![
-					Value::Timestamp(row.created_at - Duration::days(days)),
+					Value::Timestamp(row.created_at - by),
 					Value::Uuid(row.id.uuid()),
 				],
 			))
@@ -567,13 +567,50 @@ async fn an_upload_outlives_its_url_but_not_its_retention_or_its_owner() {
 			row.expires_at = Utc::now() - Duration::minutes(1);
 		})
 		.await;
-	scene.age(&plan, 8).await;
+	scene.age(&plan, Duration::days(8)).await;
 	assert_invalid(
 		scene.confirm(&plan, &version, &digest).await,
 		"uploadExpired",
 	);
-	scene.age(&plan, -8).await;
+	scene.age(&plan, Duration::days(-8)).await;
 	scene.confirm(&plan, &version, &digest).await.unwrap();
+}
+
+/// The sweep may delete the bytes at seven days, whatever was started before.
+#[tokio::test]
+async fn nothing_starts_on_a_recording_that_is_about_to_be_deleted() {
+	let scene = Scene::photo().await;
+	let bytes = media_fixture("image/jpeg");
+	let plan = scene.request("image/jpeg", length(&bytes)).await.unwrap();
+	let (version, digest) = scene.put(&plan, "image/jpeg", &bytes);
+	let nearly = Duration::days(7) - Duration::minutes(30);
+	scene.age(&plan, nearly).await;
+	assert_invalid(
+		scene.confirm(&plan, &version, &digest).await,
+		"uploadExpired",
+	);
+	let again = scene.request("image/jpeg", length(&bytes)).await.unwrap();
+	assert_ne!(again.object_key, plan.object_key, "it gets a new place");
+
+	scene.age(&plan, -nearly).await;
+	scene.confirm(&plan, &version, &digest).await.unwrap();
+	scene.age(&plan, nearly).await;
+	assert_invalid(scene.submit(&plan).await, "uploadExpired");
+	scene.age(&plan, -nearly).await;
+	scene.submit(&plan).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_recording_from_before_its_window_opened_is_not_proof() {
+	let scene = Scene::photo().await;
+	let bytes = media_fixture("image/jpeg");
+	let plan = scene.request("image/jpeg", length(&bytes)).await.unwrap();
+	let (version, digest) = scene.put(&plan, "image/jpeg", &bytes);
+	scene.confirm(&plan, &version, &digest).await.unwrap();
+	scene.age(&plan, Duration::minutes(10)).await;
+	assert_invalid(scene.submit(&plan).await, "captureWindowClosed");
+	scene.age(&plan, -Duration::minutes(9)).await;
+	scene.submit(&plan).await.unwrap();
 }
 
 #[tokio::test]
