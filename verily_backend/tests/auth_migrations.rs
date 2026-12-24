@@ -241,7 +241,7 @@ async fn sqlite_gives_existing_moderation_cases_their_owner() {
 		 INSERT INTO moderation_cases (id, reporter_id, target_kind, target_id, reason, status,
 			created_at, updated_at) VALUES
 			(x'{one}', x'{one}', 'action', '{action}', 'spam', 'held', {at}, {at}),
-			(x'{two}', x'{one}', 'account', '{creator}', 'spam', 'open', {at}, {at}),
+			(x'{two}', x'{one}', 'account', '{creator}', 'fraud', 'open', {at}, {at}),
 			(x'{three}', x'{one}', 'account', 'not an id', 'spam', 'open', {at}, {at});
 		 INSERT INTO moderation_audit_entries (id, case_id, actor_id, action, note, created_at)
 			VALUES (x'{one}', x'{one}', x'{one}', 'held', 'Unsafe.', {at});",
@@ -267,6 +267,15 @@ async fn sqlite_gives_existing_moderation_cases_their_owner() {
 	let owner = Value::Text(creator.replace('-', "").to_uppercase());
 	assert_eq!(owners[..2], [vec![owner.clone()], vec![owner.clone()]]);
 	assert_ne!(owners[2], [owner]);
+	// Only the report in a high-risk category was holding its target.
+	let holding = db
+		.fetch(Statement::new(
+			"SELECT hex(id) FROM moderation_cases WHERE holds_on_report = 1",
+			Vec::<Value>::new(),
+		))
+		.await
+		.unwrap();
+	assert_eq!(holding, [vec![Value::Text("02".repeat(16))]]);
 	for rewrite in [
 		"UPDATE moderation_audit_entries SET action = 'cleared'",
 		"DELETE FROM moderation_audit_entries",

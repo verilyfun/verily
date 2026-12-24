@@ -327,9 +327,15 @@ impl Backend {
 			.filter(|s| !s.is_empty());
 		let draft_generator = Arc::new(ActionDraftGenerator::new(openrouter_key));
 
-		let receipt_signer = ReceiptSigner::from_env_map(env_map)
+		let receipt_signer = ReceiptSigner::configured(env_map, is_production)
+			.map_err(StorageError::Config)?
 			.or_else(|| (!is_production).then(ReceiptSigner::development))
 			.map(Arc::new);
+		if receipt_signer.is_none() {
+			tracing::warn!(
+				"VERILY_RECEIPT_SIGNING_PRIVATE_KEY is not set; Apps get no signed receipts"
+			);
+		}
 		let webhook_master = WebhookMaster::configured(
 			env_map.get(WebhookMaster::ENV).map(String::as_str),
 			is_production,

@@ -12,8 +12,12 @@ use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Connection;
 use leptoskit_db::Db;
+use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Tx;
+use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
 use verily_api::MediaUploadConfirmed;
@@ -236,13 +240,54 @@ async fn claim(
 	digest: &str,
 	version: &str,
 ) -> rpc::Result<Claim> {
-	require_active(system, participant).await?;
-	let mut row = EvidenceUploadReservationRow::query()
+	system
+		.transaction(async |tx| {
+			require_active(tx, participant).await?;
+			let attempt = own_reservation(tx, participant, id).await?.attempt_id;
+			// The limits below cover every recording of one proof, so the
+			// checks of an attempt are claimed one after another.
+			lock_attempt(tx, attempt).await?;
+			let row = own_reservation(tx, participant, id).await?;
+			claim_locked(tx, row, digest, version).await
+		})
+		.await
+}
+
+async fn own_reservation(
+	connection: &impl Read,
+	participant: Id<AuthAccount>,
+	id: Id<EvidenceUploadReservationRow>,
+) -> rpc::Result<EvidenceUploadReservationRow> {
+	EvidenceUploadReservationRow::query()
 		.filter(|row| row.id.eq(id) & row.participant_id.eq(participant))
-		.first(system)
+		.first(connection)
 		.await
 		.map_err(db)?
-		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
+		.ok_or_else(|| rpc::Error::not_found("notFound"))
+}
+
+/// SQLite holds its write lock from the start of a transaction, so only
+/// Postgres has a row to lock.
+async fn lock_attempt(tx: &Tx, attempt: Id<Attempt>) -> rpc::Result<()> {
+	if tx.dialect() == Dialect::Postgres {
+		Statement::new(
+			"SELECT id FROM attempts WHERE id = $1 FOR UPDATE",
+			vec![Value::Uuid(attempt.uuid())],
+		)
+		.reads::<Attempt>()
+		.fetch(tx)
+		.await
+		.map_err(db)?;
+	}
+	Ok(())
+}
+
+async fn claim_locked(
+	tx: &Tx,
+	mut row: EvidenceUploadReservationRow,
+	digest: &str,
+	version: &str,
+) -> rpc::Result<Claim> {
 	if row.confirmed_at.is_some() {
 		return if row.sha256_digest.as_deref() == Some(digest)
 			&& row.version_id.as_deref() == Some(version)
@@ -253,8 +298,8 @@ async fn claim(
 		};
 	}
 	open_attempt(
-		system,
-		participant,
+		tx,
+		row.participant_id,
 		&row.attempt_id.to_string(),
 		&row.requirement_id,
 	)
@@ -265,29 +310,16 @@ async fn claim(
 	if is_expired(&row, now) {
 		return Err(rpc::Error::invalid("uploadExpired"));
 	}
-	let recordings = recordings(system, row.attempt_id, &row.requirement_id).await?;
+	let recordings = recordings(tx, row.attempt_id, &row.requirement_id).await?;
 	if recordings.iter().any(|row| is_being_checked(row, now)) {
 		return Err(rpc::Error::conflict("uploadBeingChecked"));
 	}
 	if recordings.iter().map(|row| row.check_count).sum::<i64>() >= CHECKS_PER_PROOF {
 		return Err(rpc::Error::conflict("uploadLimit"));
 	}
-
-	// The count seen here is the claim. Two checks that read the same count
-	// cannot both change it.
-	let seen = row.check_count;
-	let claimed = EvidenceUploadReservationRow::update()
-		.filter(|row| row.id.eq(id) & row.confirmed_at.is_null() & row.check_count.eq(seen))
-		.set(|row| row.check_count, seen + 1)
-		.set(|row| row.check_started_at, Some(now))
-		.run(system)
-		.await
-		.map_err(db)?;
-	if claimed != 1 {
-		return Err(rpc::Error::conflict("uploadBeingChecked"));
-	}
-	row.check_count = seen + 1;
+	row.check_count += 1;
 	row.check_started_at = Some(now);
+	row.save(tx).await.map_err(db)?;
 	Ok(Claim::Check(row))
 }
 
