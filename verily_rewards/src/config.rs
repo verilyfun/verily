@@ -302,6 +302,12 @@ fn load_signers(
 		let fee_addr = Address::from_str(&fee_addr_raw).map_err(|_| {
 			ConfigError::new("VERILY_REWARD_FEE_PAYER_ADDRESS", "must be an address")
 		})?;
+		if fee_addr == expected_arbiter {
+			return Err(ConfigError::new(
+				"VERILY_REWARD_FEE_PAYER_ADDRESS",
+				"must not be the arbiter's",
+			));
+		}
 		let kms_json = optional(secrets, "VERILY_REWARD_KMS_CREDENTIALS_JSON");
 		let kms_file = optional(secrets, "VERILY_REWARD_KMS_CREDENTIALS_FILE");
 		let (arb_signer, fee_signer) = match (kms_json, kms_file) {
@@ -489,6 +495,37 @@ mod tests {
 		assert!(!rewards.chain_ready());
 		assert!(rewards.with_planted(PlantedGateway::new()).is_err());
 		assert_eq!(crate::PREFIX, "/rewards");
+	}
+
+	#[test]
+	fn the_arbiter_does_not_pay_the_fees_with_a_kms_key() {
+		let arbiter = Address::from_bytes([4; 32]).to_string();
+		let secrets = values(&[
+			("VERILY_REWARD_ESCROW_MODE", "solana"),
+			("VERILY_REWARD_CLUSTER", "devnet"),
+			("VERILY_REWARD_SOLANA_RPC_URL", "https://rpc.example.com"),
+			("VERILY_REWARD_ARBITER_ADDRESS", &arbiter),
+			("VERILY_REWARD_FEE_PAYER_ADDRESS", &arbiter),
+			(
+				"VERILY_REWARD_ARBITER_KMS_KEY",
+				"projects/p/cryptoKeyVersions/1",
+			),
+			(
+				"VERILY_REWARD_FEE_PAYER_KMS_KEY",
+				"projects/p/cryptoKeyVersions/2",
+			),
+			("VERILY_REWARD_KMS_CREDENTIALS_JSON", "{}"),
+		]);
+		let error = Rewards::from_secrets(&secrets, RunMode::Production)
+			.err()
+			.unwrap();
+		assert_eq!(
+			(error.variable, error.reason),
+			(
+				"VERILY_REWARD_FEE_PAYER_ADDRESS",
+				"must not be the arbiter's"
+			)
+		);
 	}
 
 	#[test]

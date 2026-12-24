@@ -234,7 +234,7 @@ impl KmsTransactionSigner {
 	}
 
 	async fn prove_public_key(&self, token: &str) -> Result<(), CustodyError> {
-		let url = format!("{}{}:getPublicKey", self.api_root, self.key_version_name);
+		let url = format!("{}{}/publicKey", self.api_root, self.key_version_name);
 		let resp = self
 			.http
 			.get(url)
@@ -455,7 +455,7 @@ mod tests {
 			{
 				return (status, "{}".to_owned());
 			}
-			let answer = if path.ends_with(":getPublicKey") {
+			let answer = if path == "/projects/p/cryptoKeyVersions/1/publicKey" {
 				let mut der = Vec::from(ED25519_SPKI_PREFIX);
 				der.extend_from_slice(key.address().as_bytes());
 				serde_json::json!({
@@ -465,6 +465,8 @@ mod tests {
 						STANDARD.encode(&der)
 					),
 				})
+			} else if path != "/projects/p/cryptoKeyVersions/1:asymmetricSign" {
+				return (404, "{}".to_owned());
 			} else {
 				let request: Value = serde_json::from_str(body).unwrap();
 				let message = STANDARD.decode(request["data"].as_str().unwrap()).unwrap();
@@ -506,7 +508,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_refusal_from_google_is_told_apart_from_an_outage() {
 		let key = || Keypair::from_seed(&[7; 32]);
-		for method in [":getPublicKey", ":asymmetricSign"] {
+		for method in ["/publicKey", ":asymmetricSign"] {
 			for (status, refused) in [
 				(401, true),
 				(403, true),

@@ -230,10 +230,10 @@ unsigned v0 transaction with the creator as fee payer and only signer, and
 the app signs and sends it through Mobile Wallet Adapter. Verily's keys never
 appear in a creator's transaction.
 
-| `VERILY_REWARD_SIGNER` | Custody                                                              | Allowed                                                          |
-| ---------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `kms`                  | Cloud KMS Ed25519 key versions; the key bytes never reach the server | Every run mode; the only option for staging, production, mainnet |
-| `local-keypair`        | Solana CLI keypair JSON from Monosecret secrets                      | Development and test, devnet                                     |
+| Keys set        | Custody                                                              | Allowed                                                          |
+| --------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Both KMS keys   | Cloud KMS Ed25519 key versions; the key bytes never reach the server | Every run mode; the only option for staging, production, mainnet |
+| Arbiter keypair | Solana CLI keypair JSON from Monosecret secrets                      | Development and test, devnet                                     |
 
 Both modes pin each key's public address. A local keypair must be internally
 consistent and match its pinned address. A KMS key must report the pinned
@@ -248,10 +248,10 @@ and every signature KMS returns is verified locally before it is attached.
 | `VERILY_REWARD_CLUSTER`                                                               | `devnet` or `mainnet`.                                                                                                                                  |
 | `VERILY_REWARD_SOLANA_RPC_URL` (secret)                                               | HTTPS without credentials in the authority; plain HTTP only for a loopback validator in development and test. Never logged: providers embed keys in it. |
 | `VERILY_REWARD_ARBITER_ADDRESS`, `VERILY_REWARD_FEE_PAYER_ADDRESS`                    | Pinned public keys.                                                                                                                                     |
-| `VERILY_REWARD_SIGNER`                                                                | `kms` or `local-keypair`.                                                                                                                               |
-| `VERILY_REWARD_ARBITER_KEYPAIR`, `VERILY_REWARD_FEE_PAYER_KEYPAIR` (secrets)          | Local keypairs, development and test only.                                                                                                              |
-| `VERILY_REWARD_KMS_ARBITER_KEY`, `VERILY_REWARD_KMS_FEE_PAYER_KEY`                    | `projects/…/cryptoKeyVersions/N` resource names; different keys.                                                                                        |
+| `VERILY_REWARD_ARBITER_KEYPAIR`, `VERILY_REWARD_FEE_PAYER_KEYPAIR` (secrets)          | Local keypairs, development and test only. Without a fee payer's, the arbiter pays the fees too.                                                        |
+| `VERILY_REWARD_ARBITER_KMS_KEY`, `VERILY_REWARD_FEE_PAYER_KMS_KEY`                    | `projects/…/cryptoKeyVersions/N` resource names. Use different keys.                                                                                    |
 | `VERILY_REWARD_KMS_CREDENTIALS_FILE` or `VERILY_REWARD_KMS_CREDENTIALS_JSON` (secret) | Exactly one service-account source; a file must be `0600`.                                                                                              |
+| `VERILY_REWARD_REVIEW_THRESHOLD_ATOMS`                                                | A payout above this needs proof that a person accepted.                                                                                                 |
 | `VERILY_REWARD_SOLANA_GENESIS_HASH`                                                   | Development and test only, for a local validator on devnet settings. Otherwise the cluster's pinned genesis hash is required.                           |
 | `VERILY_REWARD_ESCROW_PROGRAM_ID`                                                     | Optional. Anything other than the generated client's program id is refused outside development and test.                                                |
 | `VERILY_REWARD_MAINNET_ENABLED`                                                       | Exactly `true` to allow mainnet, and only in the production run mode with KMS custody.                                                                  |
