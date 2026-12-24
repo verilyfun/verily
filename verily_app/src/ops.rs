@@ -210,6 +210,17 @@ pub async fn request_app_verification(
 	verily_backend::serve::request_app_verification(cx, attempt_id, requirement_id, reference).await
 }
 
+/// The code this person gives the App that confirms the proof, so that it
+/// knows who they are. The App gets nothing else.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn app_link_code(
+	cx: &leptoskit::rpc::MutationCx,
+	attempt_id: String,
+	requirement_id: String,
+) -> leptoskit::rpc::Result<String> {
+	verily_backend::serve::app_link_code(cx, attempt_id, requirement_id).await
+}
+
 /// The spoken word for this window, from the server's list.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn issue_spoken_challenge(

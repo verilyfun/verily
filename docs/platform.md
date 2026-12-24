@@ -123,8 +123,12 @@ Verily never shares account ids. Each participant gets a pairwise **subject**
 per App: `vls_` plus 22 base64url characters (128 random bits), stable, and
 different for every App so two Apps cannot correlate people.
 
-- **Link code.** The participant copies their subject from the action sheet
-  into the App, as KickJump's providers did.
+- **Link code.** The participant starts the action, taps **Show my link code**
+  on the step that waits for the App, and pastes the code into the App. The code
+  is their subject, so there is nothing to exchange, and it stays the same.
+  Asking for it links the account, and the App needs no redirect URI. Nothing
+  proves that the person who pasted a code is the one it belongs to: it only
+  says whom a confirmation is for.
 - **Deep link.** The App opens
   `https://verily.fun/link?app=<appId>&redirect_uri=<registered URI>&state=…`.
   Verily checks that the redirect URI exactly matches one the App registered,

@@ -199,6 +199,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This phone couldn't vouch for the capture. Check your phone is up to date, then try again.`
 	fn action_integrity_unavailable(&self) -> &'static str;
+	/// Says when a link code is needed, above the button that shows it.
+	///
+	/// `If {appName} asks for a code, get it here.`
+	fn action_link_code_ask(&self, app_name: &str) -> String;
 	/// Explains what to do with the link code.
 	///
 	/// `Paste this into {appName} so it can confirm you.`
@@ -211,15 +215,19 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Copy code`
 	fn action_link_code_copy(&self) -> &'static str;
-	/// Explains that exchanging the link code gives the app the participant's Verily account ID.
+	/// The link code didn't load.
 	///
-	/// `When {appName} uses this code, it gets your Verily account ID.`
+	/// `We couldn't get your code. Try again.`
+	fn action_link_code_failed(&self) -> &'static str;
+	/// Explains that each App gets a code of its own that says nothing else about the participant.
+	///
+	/// `This code is only for {appName}. It doesn't show your Verily account, email, proof or payouts.`
 	fn action_link_code_privacy(&self, app_name: &str) -> String;
 	/// Opens the participant's link code for an App.
 	///
 	/// `Show my link code`
 	fn action_link_code_show(&self) -> &'static str;
-	/// Title of the link code dialog.
+	/// Title above the link code.
 	///
 	/// `Your code for {appName}`
 	fn action_link_code_title(&self, app_name: &str) -> String;
@@ -6272,6 +6280,9 @@ impl Messages for En {
 	fn action_integrity_unavailable(&self) -> &'static str {
 		"This phone couldn't vouch for the capture. Check your phone is up to date, then try again."
 	}
+	fn action_link_code_ask(&self, app_name: &str) -> String {
+		format!("If {app_name} asks for a code, get it here.")
+	}
 	fn action_link_code_body(&self, app_name: &str) -> String {
 		format!("Paste this into {app_name} so it can confirm you.")
 	}
@@ -6281,8 +6292,13 @@ impl Messages for En {
 	fn action_link_code_copy(&self) -> &'static str {
 		"Copy code"
 	}
+	fn action_link_code_failed(&self) -> &'static str {
+		"We couldn't get your code. Try again."
+	}
 	fn action_link_code_privacy(&self, app_name: &str) -> String {
-		format!("When {app_name} uses this code, it gets your Verily account ID.")
+		format!(
+			"This code is only for {app_name}. It doesn't show your Verily account, email, proof or payouts."
+		)
 	}
 	fn action_link_code_show(&self) -> &'static str {
 		"Show my link code"
