@@ -105,6 +105,16 @@ async fn browser_sessions_work_on_app_and_legacy_routes() {
 	assert_eq!(health.status(), StatusCode::OK);
 	assert_eq!(body(health).await, "ok");
 
+	// A square outside the world, so nothing is fetched to answer.
+	let square = app
+		.clone()
+		.oneshot(Request::get("/api/map/15/0/0").body(Body::empty()).unwrap())
+		.await
+		.unwrap();
+	assert_eq!(square.status(), StatusCode::NOT_FOUND);
+	assert!(!square.headers().contains_key(header::SET_COOKIE));
+	assert_eq!(body(square).await, "no such square");
+
 	let signed_in = app
 		.clone()
 		.oneshot(post(

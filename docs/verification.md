@@ -525,7 +525,9 @@ turned off per requirement, and is never allowed on photos.
    council with fewer than two hearing members sends the proof to a person,
    never guesses.
 
-Words expire through a daily cleanup future call.
+A recording may still be uploading when its word runs out, so an unused word is
+deleted seven days after it expired, when the recording could no longer be
+confirmed.
 
 ## Verifiers
 
@@ -676,6 +678,53 @@ builds of the runtime.
   device pseudonym is the attested `captureDeviceKeyId`, never a key the
   phone chose. Its assessments are append-only.
 
+## Reading a position
+
+`verily_app::location` reads every position the app uses:
+
+- A place check and a creator's pin listen for up to 30 seconds. A position
+  within 10 m ends the wait at once. One within 65 m starts an 8 second
+  settling time, after which the most accurate position heard is used. The
+  server still applies the action's own accuracy limit.
+- Nearby takes the first position within 300 m, up to a minute old.
+- iPhones and Macs answer through LeptosKit's location plugin. Android place
+  checks and pins use `verily-capture`, which asks every location source for
+  its highest accuracy in one session.
+- A browser keeps one watch open for the whole read, which also asks for
+  permission. `navigator.permissions` can't be trusted to say whether someone
+  agreed, and a computer that isn't moving may answer only once.
+- A position that software supplied ends the read, and a place check refuses
+  one the platform can't vouch for. Browsers can't tell, so a browser never
+  submits a place check.
+- The person hears why there is no position: access is off, only an
+  approximate position was shared, nothing arrived in time, or another app
+  supplied it.
+
+### A place check that doesn't count
+
+A phone can be tens of metres out, so one bad position never costs someone
+their attempt. A check from outside the area, too vague for the action's
+accuracy limit, too old, or timed by a wrong clock uses up its capture window
+and leaves the attempt open. The app says why, and the person checks again in a
+new window with a new challenge.
+
+- An attempt may check in from outside the area five times. The fifth is final:
+  it becomes the attempt's proof and the attempt is rejected. Every such answer
+  tells inside from outside, so more of them would help someone find the exact
+  place or try made-up positions. A check that is too vague or badly timed is
+  refused before the distance counts, so it doesn't use one up.
+- The answer never says how far away the place is.
+- `capture_windows` keeps the position of every check and the reason a check
+  was refused, both private. The travel check compares a check inside the area
+  with every other position of that person from the last 19 hours, refused ones
+  included unless their time was wrong. Nobody needs longer to reach any place
+  on Earth. If one is too far away for the time between the two, a person looks
+  at the proof. A made-up position near the place therefore can't hide where the
+  person was before, and neither can opening many attempts. A person also looks
+  when someone took more than 100 checks in that time.
+- A simulated position is still refused outright, and the position that counts
+  is still signed by the phone.
+
 ## Nearby discovery
 
 The Do list and map share the same signed-in catalogue. Both look at 500
@@ -687,8 +736,9 @@ ID, a 0.005° grid cell and an optional distance for each placed result.
 Actions without coordinates stay in the list. Switching views needs no
 location permission.
 
-Nearby asks for a single fix when the participant chooses to share it. The
-app rounds it to a grid cell before keeping it in session state or sending
+Nearby reads one position when the participant chooses to share it, on a
+phone, a Mac, or in a browser. Approximate access is enough. The app rounds
+the position to a grid cell before keeping it in session state or sending
 it. The server snaps both the search point and each place to that grid.
 It uses only cell centres to decide which actions fall within 25 km and
 to sort them nearest first. Nearby distances are rounded to 500 m. The
@@ -701,6 +751,45 @@ point, and changes in the same write. On Postgres it is a PostGIS
 measures the closest places along the WGS 84 ellipsoid. A local SQLite
 database uses an R*Tree and measures the same way in Rust. The exact
 `latitude` and `longitude` are private columns that only place checks read.
+
+### The map's streets
+
+`GET /api/map/{zoom}/{x}/{y}` answers with the streets, railways, water,
+parks, buildings and place names in one square of the map, as GeoJSON. The
+squares are the usual web map tiles, from zoom 0 to 14. Every feature has a
+`kind`: `water`, `park` and `building` are areas, `river`, `rail`, `path`,
+`minor_road` and `major_road` are lines, and `place` is a point with a `name`
+and a `rank`, where 1 is the most important.
+
+The server fetches vector tiles from a map data service and redraws them as
+that GeoJSON. A phone only ever talks to Verily, so the service never learns
+who looks at the map or from where. The answer is the same for everyone, sets
+no cookie, and never says which actions are nearby. Verily stores nothing about
+who asked for a square, but the address names it, so the request log of a proxy
+or a host can hold it. The smallest square is about 2.4 km across at the
+equator and 1.2 km at 60° north, where a grid cell is about 550 m tall.
+
+| `VERILY_MAP_TILEJSON` | What happens                                                                           |
+| --------------------- | -------------------------------------------------------------------------------------- |
+| unset                 | Tiles come from [OpenFreeMap](https://openfreemap.org), which is free and needs no key |
+| an `https` address    | Tiles come from the service that this TileJSON describes                               |
+| `off`                 | Every square answers `404`, and the map is plain paper with its pins                   |
+
+Your own service must have the
+[OpenMapTiles layers](https://openmaptiles.org/schema/) and serve its tiles
+from the same host as its TileJSON.
+
+OpenFreeMap promises no uptime. The server keeps up to 48 MB of squares in
+memory for a day, and answers `503` for a square that it has not kept while
+the service is down. It then leaves the service alone for five seconds, whatever
+square is asked for. It fetches eight squares at once, and one that waits ten
+seconds for its turn also gets a `503`.
+Pins do not depend on it. Set your own source before Verily relies on the map.
+
+Every map drawn from these squares must show "© OpenMapTiles" and
+"© OpenStreetMap contributors", with links to
+[OpenMapTiles](https://openmaptiles.org/) and
+[OpenStreetMap's copyright page](https://www.openstreetmap.org/copyright).
 
 ## AI usage without credits
 

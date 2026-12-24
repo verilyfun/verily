@@ -1,5 +1,6 @@
-//! Calls the shell's native live-capture, attestation, MediaPipe, and location
-//! plugins (`verily-capture`, `verily-attest`, `mediapipe`, `location`).
+//! Calls the shell's native live-capture, attestation, and MediaPipe plugins
+//! (`verily-capture`, `verily-attest`, `mediapipe`), and reads positions through
+//! [`crate::location`].
 //!
 //! `beginCapture` must have already succeeded before any capture function runs.
 //! On Android, the key attestation challenge (`SHA-256(captureChallenge || attemptId)`)
@@ -9,6 +10,7 @@
 //! opens an image picker, document picker, or photo gallery.
 
 use crate::live;
+use crate::location::{Fix, LocationFault};
 use crate::model::CaptureWindow;
 use crate::model::ProofKind;
 
@@ -77,16 +79,6 @@ pub struct CapturedMediaInfo {
 	pub byte_length: u64,
 	pub mime_type: String,
 	pub duration_ms: u32,
-}
-
-/// Live device GPS fix returned by `verily-capture`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CapturedLocationFix {
-	pub latitude: f64,
-	pub longitude: f64,
-	pub accuracy_meters: f64,
-	pub captured_at_ms: i64,
-	pub is_mock: bool,
 }
 
 /// Signed attestation bundle produced by `verily-attest` after capture.
@@ -379,57 +371,44 @@ pub async fn capture_motion_trace(
 	}
 }
 
-/// Prepares the per-window attested key (on Android) and captures one live GPS
-/// fix for a location proof requirement. Rejects OS-reported mock locations.
-pub async fn capture_location_fix(
-	window: &CaptureWindow,
-) -> Result<CapturedLocationFix, HostFault> {
+/// Why a place check has no position to send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceFault {
+	Host(HostFault),
+	Location(LocationFault),
+}
+
+impl From<HostFault> for PlaceFault {
+	fn from(fault: HostFault) -> Self {
+		Self::Host(fault)
+	}
+}
+
+impl From<LocationFault> for PlaceFault {
+	fn from(fault: LocationFault) -> Self {
+		Self::Location(fault)
+	}
+}
+
+/// Prepares the per-window attested key (on Android) and reads one live
+/// position for a place check. Refuses a position that software supplied, or
+/// that the platform can't vouch for.
+pub async fn capture_location_fix(window: &CaptureWindow) -> Result<Fix, PlaceFault> {
 	let challenge = ensure_capture_policy(window, &[ProofKind::Presence])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
 		native_capture::prepare_capture(window, &challenge).await?;
-		#[cfg(feature = "ios")]
-		let fix = mobile_permissions::fresh_location().await?;
-		#[cfg(not(feature = "ios"))]
-		let fix = verily_capture::guest::VerilyCapture::new()
-			.map_err(|_| HostFault::PluginMissing)?
-			.capture_location()
-			.await
-			.map_err(|_| HostFault::Rejected)?;
-		if fix.is_mock {
-			return Err(HostFault::Rejected);
+		let fix = crate::location::place().await?;
+		match fix.simulated {
+			Some(false) => Ok(fix),
+			Some(true) => Err(LocationFault::Simulated.into()),
+			None => Err(LocationFault::Unavailable.into()),
 		}
-		Ok(CapturedLocationFix {
-			latitude: fix.latitude,
-			longitude: fix.longitude,
-			accuracy_meters: fix.accuracy_meters,
-			captured_at_ms: fix.captured_at_ms,
-			is_mock: fix.is_mock,
-		})
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
 		let _ = challenge;
-		Err(HostFault::PluginMissing)
-	}
-}
-
-/// Fetches a one-shot device GPS fix for Nearby catalogue ranking (coordinates
-/// are coarsened on the server and never exposed on public cards).
-#[cfg_attr(not(all(feature = "native", target_arch = "wasm32")), allow(dead_code))]
-pub async fn current_location() -> Option<(f64, f64)> {
-	#[cfg(all(feature = "native", target_arch = "wasm32"))]
-	{
-		let plugin = verily_capture::guest::VerilyCapture::new().ok()?;
-		let fix = plugin.capture_location().await.ok()?;
-		if fix.is_mock {
-			return None;
-		}
-		Some((fix.latitude, fix.longitude))
-	}
-	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
-	{
-		None
+		Err(HostFault::PluginMissing.into())
 	}
 }
 
@@ -444,13 +423,10 @@ fn capture_ready() -> bool {
 	}
 }
 
-#[cfg(any(
-	all(feature = "android", test),
-	all(any(feature = "android", feature = "ios"), target_arch = "wasm32")
-))]
-mod mobile_permissions {
+// The Apple camera and recorder ask for their own access.
+#[cfg(all(feature = "android", any(test, target_arch = "wasm32")))]
+mod android_permissions {
 	use leptoskit_bridge::Error;
-	use leptoskit_plugin_location as location;
 	use leptoskit_plugin_permissions::Authorization;
 	use leptoskit_plugin_permissions::Permission;
 	use leptoskit_plugin_permissions::Status;
@@ -458,21 +434,14 @@ mod mobile_permissions {
 	use super::HostFault;
 	use super::ProofKind;
 
-	#[derive(Debug, PartialEq, Eq)]
-	enum Needs {
-		Media(&'static [Permission]),
-		PreciseLocation,
-		None,
-	}
-
-	fn needs(kind: ProofKind, record_audio: bool) -> Needs {
+	fn needs(kind: ProofKind, record_audio: bool) -> &'static [Permission] {
 		use Permission::{Camera, Microphone};
 		match kind {
-			ProofKind::Video if record_audio => Needs::Media(&[Camera, Microphone]),
-			ProofKind::Video | ProofKind::Photo | ProofKind::VenueCode => Needs::Media(&[Camera]),
-			ProofKind::Audio => Needs::Media(&[Microphone]),
-			ProofKind::Presence => Needs::PreciseLocation,
-			ProofKind::Movement | ProofKind::Note | ProofKind::App => Needs::None,
+			ProofKind::Video if record_audio => &[Camera, Microphone],
+			ProofKind::Video | ProofKind::Photo | ProofKind::VenueCode => &[Camera],
+			ProofKind::Audio => &[Microphone],
+			// `crate::location` asks for location access itself.
+			ProofKind::Presence | ProofKind::Movement | ProofKind::Note | ProofKind::App => &[],
 		}
 	}
 
@@ -511,78 +480,19 @@ mod mobile_permissions {
 		Ok(())
 	}
 
-	async fn require_location(
-		current: location::Permission,
-		request: impl AsyncFnOnce(bool) -> Result<location::Permission, Error>,
-	) -> Result<(), HostFault> {
-		// The foreground plugin pairs coarse and fine for a precise request.
-		// Respect an existing approximate choice. The proof plugin requires fine.
-		let permission = match current.status {
-			location::Status::Unknown | location::Status::Prompt => {
-				request(true).await.map_err(fault)?
-			}
-			_ => current,
-		};
-		if permission.status == location::Status::Granted
-			&& permission.accuracy == location::AccuracyPermission::Full
-		{
-			Ok(())
-		} else {
-			Err(HostFault::Rejected)
-		}
-	}
-
 	#[cfg(target_arch = "wasm32")]
 	pub(super) async fn require(kind: ProofKind) -> Result<(), HostFault> {
-		// The Apple camera and recorder request their own media permissions.
-		if cfg!(feature = "ios") && kind != ProofKind::Presence {
+		let permissions = needs(kind, super::VIDEO_RECORD_AUDIO);
+		if permissions.is_empty() {
 			return Ok(());
 		}
-		match needs(kind, super::VIDEO_RECORD_AUDIO) {
-			Needs::Media(permissions) => {
-				let client =
-					leptoskit_plugin_permissions::guest::Permissions::new().map_err(fault)?;
-				require_media(
-					permissions,
-					|permission| client.status(permission),
-					|permission| client.request(permission),
-				)
-				.await
-			}
-			Needs::PreciseLocation => {
-				let client = location::guest::Location::new().map_err(fault)?;
-				require_location(client.permission().await.map_err(fault)?, async |precise| {
-					client.request_permission(precise).await
-				})
-				.await
-			}
-			Needs::None => Ok(()),
-		}
-	}
-
-	// The Apple capture bridge reads CLLocationManager.location, which may
-	// predate this window. Ask for one foreground fix with zero cached age.
-	#[cfg(all(feature = "ios", target_arch = "wasm32"))]
-	pub(super) async fn fresh_location() -> Result<verily_capture::CapturedLocation, HostFault> {
-		let options = location::Options::new(true, 30_000, 0).map_err(fault)?;
-		let fix = location::guest::Location::new()
-			.map_err(fault)?
-			.current(options)
-			.await
-			.map_err(|_| HostFault::Rejected)?;
-		// The plugin validates the Unix timestamp and reports fractional milliseconds.
-		#[allow(
-			clippy::cast_possible_truncation,
-			reason = "capture timestamps use whole milliseconds"
-		)]
-		let captured_at_ms = fix.timestamp_ms as i64;
-		Ok(verily_capture::CapturedLocation {
-			latitude: fix.latitude,
-			longitude: fix.longitude,
-			accuracy_meters: fix.accuracy_m,
-			captured_at_ms,
-			is_mock: fix.simulated.ok_or(HostFault::Rejected)?,
-		})
+		let client = leptoskit_plugin_permissions::guest::Permissions::new().map_err(fault)?;
+		require_media(
+			permissions,
+			|permission| client.status(permission),
+			|permission| client.request(permission),
+		)
+		.await
 	}
 
 	#[cfg(test)]
@@ -592,7 +502,6 @@ mod mobile_permissions {
 
 		use super::*;
 		use Permission::{Camera, Microphone};
-		use location::AccuracyPermission::{Full, Reduced, Unknown};
 
 		// The fake broker answers synchronously. A pending gate is a test failure.
 		fn run<T>(future: impl Future<Output = T>) -> T {
@@ -607,14 +516,13 @@ mod mobile_permissions {
 		fn only_the_selected_sensor_requires_access() {
 			use ProofKind::*;
 			let required = |kind| needs(kind, super::super::VIDEO_RECORD_AUDIO);
-			assert_eq!(required(Photo), Needs::Media(&[Camera]));
-			assert_eq!(required(VenueCode), Needs::Media(&[Camera]));
-			assert_eq!(required(Video), Needs::Media(&[Camera, Microphone]));
-			assert_eq!(needs(Video, false), Needs::Media(&[Camera]));
-			assert_eq!(required(Audio), Needs::Media(&[Microphone]));
-			assert_eq!(required(Presence), Needs::PreciseLocation);
-			for kind in [Movement, Note, App] {
-				assert_eq!(required(kind), Needs::None);
+			assert_eq!(required(Photo), [Camera]);
+			assert_eq!(required(VenueCode), [Camera]);
+			assert_eq!(required(Video), [Camera, Microphone]);
+			assert_eq!(needs(Video, false), [Camera]);
+			assert_eq!(required(Audio), [Microphone]);
+			for kind in [Presence, Movement, Note, App] {
+				assert_eq!(required(kind), []);
 			}
 		}
 
@@ -699,42 +607,6 @@ mod mobile_permissions {
 				);
 			}
 		}
-
-		#[test]
-		fn location_asks_once_and_never_upgrades_approximate_access() {
-			let fresh = location::Permission {
-				status: location::Status::Unknown,
-				accuracy: Unknown,
-			};
-			let precise = location::Permission {
-				status: location::Status::Granted,
-				accuracy: Full,
-			};
-			let coarse = location::Permission {
-				accuracy: Reduced,
-				..precise
-			};
-			for answer in [Ok(precise), Ok(coarse), Err(Error::Cancelled)] {
-				let outcome = run(require_location(fresh, async |fine: bool| {
-					assert!(fine);
-					answer
-				}));
-				assert_eq!(outcome.is_ok(), answer == Ok(precise));
-			}
-			for current in [
-				precise,
-				coarse,
-				location::Permission {
-					status: location::Status::Denied,
-					..fresh
-				},
-			] {
-				let outcome = run(require_location(current, async |_| {
-					panic!("unexpected upgrade")
-				}));
-				assert_eq!(outcome.is_ok(), current == precise);
-			}
-		}
 	}
 }
 
@@ -780,8 +652,8 @@ mod native_capture {
 				.await
 				.map_err(|_| HostFault::Rejected)?;
 		}
-		#[cfg(any(feature = "android", feature = "ios"))]
-		super::mobile_permissions::require(window.kind).await?;
+		#[cfg(feature = "android")]
+		super::android_permissions::require(window.kind).await?;
 		Ok(())
 	}
 

@@ -31,6 +31,7 @@ mod moderation;
 mod review;
 mod rewards_ops;
 mod templates;
+mod uploads;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -113,11 +114,9 @@ pub use attempts::submit_motion_proof;
 pub use attempts::submit_qr_proof;
 pub(crate) use attest::app_attest_limit_since;
 pub use attest::begin_app_attest_registration;
-pub use attest::confirm_media_upload;
 pub use attest::create_qr_challenge;
 pub use attest::query_device_check;
 pub use attest::register_app_attest_key;
-pub use attest::request_media_upload;
 pub use attest::update_device_check;
 pub use catalogue::get_action;
 pub use catalogue::get_draft;
@@ -156,6 +155,8 @@ pub use rewards_ops::get_reward_pool;
 pub use rewards_ops::prepare_reward_funding;
 pub use templates::draft_action_from_prompt;
 pub use templates::list_templates;
+pub use uploads::confirm_media_upload;
+pub use uploads::request_media_upload;
 
 use crate::MountedVerification;
 use crate::partner_http::ReceiptSigner;
