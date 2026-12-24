@@ -480,13 +480,14 @@
   "@editorUseMyLocation": {
     "description": "Button that moves the pin to the creator's position."
   },
-  "editorLocationFound": "Pin set to your phone’s last known location. Check the coordinates before saving.",
+  "editorLocationFound": "Pin set to where you are, to within about {meters} m. Check it before saving.",
   "@editorLocationFound": {
-    "description": "Confirms that the creator's phone supplied the coordinates."
-  },
-  "editorLocationFailed": "We couldn't find your location. Check location access or enter both coordinates.",
-  "@editorLocationFailed": {
-    "description": "Shown when the device position could not be read."
+    "description": "Confirms that the creator's device supplied the coordinates, and how exact they are.",
+    "placeholders": {
+      "meters": {
+        "type": "int"
+      }
+    }
   },
   "editorLocationOff": "Location is off for Verily. Tap the map or enter the coordinates.",
   "@editorLocationOff": {
@@ -1858,10 +1859,6 @@
   "@doNearbyExplainBody": {
     "description": "Explains why Nearby reads the location and what happens to it."
   },
-  "doNearbyUnavailable": "Open Verily on your phone to find nearby actions, or choose another filter.",
-  "@doNearbyUnavailable": {
-    "description": "Nearby without a location plugin."
-  },
   "doNearbyNotNow": "Not now",
   "@doNearbyNotNow": {
     "description": "Declines sharing the location for Nearby."
@@ -1918,9 +1915,25 @@
   "@doNearbyTimedOutTitle": {
     "description": "Title when no location arrived in time."
   },
-  "doNearbyTimedOutBody": "Your phone didn't share a location in time. Try again, ideally near a window.",
-  "@doNearbyTimedOutBody": {
-    "description": "Body when no location arrived in time."
+  "locationUnavailable": "This device can't share its location. Open Verily on your phone instead.",
+  "@locationUnavailable": {
+    "description": "Shown when someone asks to use their location on a device without a location source."
+  },
+  "locationDenied": "Location is off for Verily. Turn it on in your device's settings, then try again.",
+  "@locationDenied": {
+    "description": "Shown when location permission is denied or location services are off."
+  },
+  "locationApproximate": "Verily only has your approximate location. Allow your precise location in your device's settings, then try again.",
+  "@locationApproximate": {
+    "description": "Shown when an exact place is needed but only approximate location was allowed."
+  },
+  "locationNotFound": "We couldn't get a clear location. Step outside or near a window, then try again.",
+  "@locationNotFound": {
+    "description": "Shown when no location arrived in time."
+  },
+  "locationSimulated": "Another app is changing this device's location. Turn that off, then try again.",
+  "@locationSimulated": {
+    "description": "Shown when the device reports a location that software supplied."
   },
   "doMapEmptyTitle": "No places to show",
   "@doMapEmptyTitle": {
