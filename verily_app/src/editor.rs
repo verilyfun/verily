@@ -3,6 +3,7 @@
 //! place radius + optional coordinates, reward escrow funding, publishing,
 //! pause/resume, and rotating venue code generation.
 
+mod notes;
 mod place;
 mod rules;
 mod schedule;
@@ -249,12 +250,14 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	let starter = remember(&format!("{key}.starter"), || None::<Starter>);
 	let templates = use_rpc_query(|| ListTemplates {});
 
+	let notes = notes::Notes::new(&key);
 	let ai_draft = use_mutation(
 		action_scope::<DraftActionFromPrompt>()
 			.with_on_success(move |args| {
 				if !can_change() {
 					return;
 				}
+				notes.set(args.data.assumptions, args.data.safety_notes);
 				let suggested = args.data.draft;
 				title.set(suggested.title);
 				summary.set(suggested.summary);
@@ -654,6 +657,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 																	proofs.set(tpl.proofs.clone());
 																}
 																starter.set(None);
+																notes.clear();
 																notice.set(
 																	l10n.editor_draft_ready()
 																		.to_owned(),
@@ -672,6 +676,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 								.class("mt-3")
 							},
 						))
+						.children(notes.card(&l10n))
 				}))
 				.with(
 					View()
