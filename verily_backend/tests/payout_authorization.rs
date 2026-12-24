@@ -331,6 +331,32 @@ async fn release_rechecks_the_grant_and_reviewer_account_after_acceptance() {
 }
 
 #[tokio::test]
+async fn a_broken_threshold_holds_even_a_payout_that_a_reviewer_accepted() {
+	let mut rewards = planted_rewards();
+	rewards.review_threshold_atoms = 1;
+	let world = world_with(rewards).await;
+	let owner = world.person("owner@example.com").await;
+	let link = signed_link(&world, &owner).await;
+	world.call(&owner.identity, link).await.unwrap();
+	let payout = reserve(&world, &owner).await;
+	let reviewer = world.person("reviewer@example.com").await;
+	world.grant_reviewer(&reviewer).await;
+	let accepted = accept_review(&world.db, reviewer.account().uuid(), payout.id.uuid())
+		.await
+		.unwrap();
+	assert_eq!(accepted.status, RewardPayoutStatus::Reserved);
+
+	// The settings refuse this value, and the last check doesn't rely on that.
+	let mut broken = planted_rewards();
+	broken.review_threshold_atoms = -1;
+	let report = release_payout(&world.db, &broken, payout.id.uuid())
+		.await
+		.unwrap();
+	assert_eq!(report.payout.status, RewardPayoutStatus::HeldForReview);
+	assert_eq!(report.tries, 0);
+}
+
+#[tokio::test]
 async fn closure_blocks_both_a_new_challenge_and_a_valid_outstanding_signature() {
 	let world = world().await;
 	let owner = world.person("owner@example.com").await;

@@ -33,6 +33,7 @@ use super::attempts::answers;
 use super::attempts::decision_history;
 use super::attempts::decision_status;
 use super::attempts::evidence_for;
+use super::attempts::first_missing_required;
 use super::attempts::is_media;
 use super::attempts::latest_decision;
 use super::attempts::owned_attempt;
@@ -440,7 +441,14 @@ pub(super) async fn all_proof_accepted(
 	let action = ActionRow::get(connection, attempt.action_id)
 		.await
 		.map_err(db)?;
-	let proof = accepted_proof(connection, &attempt, &requirements(&action)?).await?;
+	let requirements = requirements(&action)?;
+	if first_missing_required(connection, &attempt, &requirements)
+		.await?
+		.is_some()
+	{
+		return Ok(false);
+	}
+	let proof = accepted_proof(connection, &attempt, &requirements).await?;
 	Ok(!proof.seen.is_empty() && proof.unseen.is_empty())
 }
 

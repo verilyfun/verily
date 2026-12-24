@@ -1957,7 +1957,7 @@ pub(super) async fn evidence_for(
 }
 
 /// The first required proof without evidence, in the action's order.
-async fn first_missing_required<'a>(
+pub(super) async fn first_missing_required<'a>(
 	connection: &impl Read,
 	attempt: &Attempt,
 	requirements: &'a [ActionRequirementView],

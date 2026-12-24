@@ -941,6 +941,37 @@ async fn a_large_payout_needs_every_reviewer_who_accepted_its_proof() {
 }
 
 #[tokio::test]
+async fn a_large_payout_is_held_when_required_proof_is_missing() {
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let payout = shared_payout(&world, [&rex, &moe]).await;
+	let db = world.db.system("lose proof in a test");
+	let lost = Evidence::query()
+		.filter(|row| {
+			row.attempt_id
+				.eq(Id::<Attempt>::from_uuid(payout.attempt_id))
+		})
+		.first(&db)
+		.await
+		.unwrap()
+		.unwrap();
+	Evidence::query()
+		.filter(|row| row.id.eq(lost.id))
+		.delete(&db)
+		.await
+		.unwrap();
+
+	// A reviewer accepted all that is left.
+	assert_eq!(sweep(&world).await, 1);
+	let held = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(
+		(held.status.as_str(), held.release_tries),
+		("heldForReview", 0)
+	);
+}
+
+#[tokio::test]
 async fn a_large_payout_goes_on_when_its_reviewer_is_enabled_again() {
 	let world = reviewed_world().await;
 	let rex = world.person("rex@example.com").await;

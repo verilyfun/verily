@@ -384,15 +384,15 @@ async fn prepare(
 		payout.save(tx).await?;
 		return Ok(Claimed::Kept);
 	}
-	let needs_reviewer = parse_payout(&payout.status) == Some(RewardPayoutStatus::HeldForReview)
-		|| review_blocks_release(
-			owed.pool.amount_per_payout,
-			Some(rewards.review_threshold_atoms),
-			false,
-		);
-	if needs_reviewer && !(has_review(tx, payout).await? && gate.proof_accepted(tx, payout).await?)
-	{
-		return hold(tx, owed, Hold::Review).await;
+	let amount = owed.pool.amount_per_payout;
+	let blocks =
+		|accepted| review_blocks_release(amount, Some(rewards.review_threshold_atoms), accepted);
+	if parse_payout(&payout.status) == Some(RewardPayoutStatus::HeldForReview) || blocks(false) {
+		let accepted = has_review(tx, payout).await? && gate.proof_accepted(tx, payout).await?;
+		// A broken threshold blocks even what a reviewer accepted.
+		if !accepted || blocks(true) {
+			return hold(tx, owed, Hold::Review).await;
+		}
 	}
 	// Also repair reservations made before linking updated waiting payouts.
 	if payout.recipient_wallet.is_none() {
