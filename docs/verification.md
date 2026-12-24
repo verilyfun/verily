@@ -744,8 +744,8 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   - The owner may appeal a decision once, within seven days. The hold stays
     while they wait, and someone other than the original reviewer decides.
   - The audit trail is append-only: a trigger rejects UPDATE and DELETE.
-- **Abuse gate** (`verily-abuse-v1`) compares a proof with the last 24 hours
-  of proof, and with every recording ever handed in.
+- **Abuse gate** (`verily-abuse-v2`) compares a proof with what came in within
+  a day of it, and with every recording ever handed in.
   - Media and motion are checked as they arrive, before a model is paid or a
     person is asked to look at them. All proof is checked again just before its
     attempt verifies, unless a Verily reviewer already accepted it. A creator
@@ -758,7 +758,8 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     accounts on one phone or four phones on one account in a day, eight accounts
     at one place (about a kilometre) for one action within two minutes, a
     capture whose signature never verified, media without a pinned version, and
-    a capture time more than five minutes ahead or a day behind.
+    a capture time more than five minutes ahead or a day behind. Times count
+    from when proof came in, so a slow check never makes a burst look old.
   - A phone is recognised only by the key id from its Android attestation,
     never by a key the phone chose. An iPhone's key belongs to one account, so
     iPhones are left to Apple's own signals.
