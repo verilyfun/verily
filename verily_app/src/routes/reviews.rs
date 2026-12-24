@@ -704,6 +704,7 @@ fn ModerationCard(case: ModerationCaseRow) -> Element {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::model::ProofMeasurement;
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};
@@ -893,7 +894,11 @@ mod tests {
 
 	#[test]
 	fn proof_that_cannot_be_opened_says_what_was_measured() {
-		let code = card(ProofKind::VenueCode, false).tree();
+		let row = ReviewRow {
+			measured: Some(ProofMeasurement::VenueCode),
+			..proof(ProofKind::VenueCode, false)
+		};
+		let code = card_of(row, Inspection::Idle).tree();
 		assert!(code.contains("What Verily measured"));
 		assert!(code.contains("The venue code was right."));
 		// A recording speaks for itself until the server measured something.

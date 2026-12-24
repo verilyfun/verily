@@ -69,10 +69,20 @@ impl Replayed {
 		}
 	}
 
-	/// The recording's length to the nearest second.
+	/// The recording's length to the nearest second. One that passes for the
+	/// leeway reads as inside the rule, because it was not refused.
 	pub(super) fn seconds(&self) -> Option<u32> {
 		let length = self.replay.length()? + Duration::from_millis(500);
-		u32::try_from(length.as_secs()).ok()
+		let seconds = u32::try_from(length.as_secs()).ok()?;
+		if self.has_wrong_length() {
+			return Some(seconds);
+		}
+		let (shortest, longest) = self.allowed;
+		Some(
+			seconds
+				.max(shortest.unwrap_or(0))
+				.min(longest.unwrap_or(u32::MAX)),
+		)
 	}
 
 	fn has_wrong_length(&self) -> bool {
@@ -287,7 +297,17 @@ mod tests {
 			let decision = scored(0.9, millis).decision(evidence());
 			assert_eq!(outcome(&decision), expected, "{millis:?}");
 		}
-		assert_eq!(scored(0.9, Some(4_900)).seconds(), Some(5));
+		for (millis, seconds) in [
+			(3_900, 4),
+			(4_100, 5),
+			(4_900, 5),
+			(12_400, 12),
+			(20_600, 20),
+			(21_100, 21),
+			(21_600, 22),
+		] {
+			assert_eq!(scored(0.9, Some(millis)).seconds(), Some(seconds));
+		}
 		assert_eq!(scored(0.9, None).seconds(), None);
 		let mut anything = scored(0.9, Some(900_000));
 		anything.allowed = (None, None);

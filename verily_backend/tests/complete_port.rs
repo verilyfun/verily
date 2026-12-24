@@ -291,6 +291,14 @@ async fn venue_qr_challenge_redeems_once_and_verifies_attempt() {
 		.await
 		.unwrap();
 	assert!(receipt.stored);
+	let proof = verily_backend::Evidence::query()
+		.one(&world.db.system("read what was measured"))
+		.await
+		.unwrap();
+	assert_eq!(
+		proof.measurement.as_deref(),
+		Some(r#"{"kind":"venue_code"}"#)
+	);
 
 	// Reusing the same single-use venue code fails with conflict.
 	let other = world.person("other@example.com").await;

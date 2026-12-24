@@ -29,6 +29,7 @@ use verily_api::AppProofPhase;
 use verily_api::AttemptOpened;
 use verily_api::AttemptStatus;
 use verily_api::ProofKind;
+use verily_api::ProofMeasurement;
 use verily_api::VerilyAppCreated;
 use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::AppProofStatus;
@@ -1216,6 +1217,10 @@ async fn a_confirmation_the_abuse_gate_holds_reaches_a_reviewer() {
 			.unwrap();
 		assert_eq!(queue.len(), 1);
 		assert_eq!(queue[0].kind, ProofKind::App);
+		assert_eq!(
+			queue[0].measured,
+			Some(ProofMeasurement::App { confirmed: true })
+		);
 		assert_eq!(queue[0].media_review_url, None);
 		world
 			.call(

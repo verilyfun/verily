@@ -32,6 +32,7 @@ use verily_api::CaptureWindow;
 use verily_api::PhoneMotion;
 use verily_api::PlaceCheck;
 use verily_api::PlaceRetry;
+use verily_api::ProofMeasurement;
 use verily_api::ProofReceipt;
 use verily_api::SpokenWord;
 use verily_api::StoredProof;
@@ -889,7 +890,7 @@ pub async fn submit_qr_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
-		measurement: None,
+		measurement: measurement::to_stored(&ProofMeasurement::VenueCode),
 		captured_at: now,
 	}
 	.insert(cx.tx())

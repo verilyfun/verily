@@ -685,7 +685,7 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   to look at, so the queue says how they came out: how far the check-in was
   from the place, next to the radius and the accuracy the phone gave; how many
   movements were counted out of how many, or whether the phone was held still;
-  that the code was right; that the App confirmed. For a recording with a local
+  that the code was right; whether the App confirmed. For a recording with a local
   check it says whether the check matched and how long the recording runs. The
   server works these out when the proof comes in and stores them with it
   (`evidence.measurement`). They hold no coordinates and no model's score, only

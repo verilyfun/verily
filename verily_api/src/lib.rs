@@ -377,6 +377,12 @@ pub enum ProofMeasurement {
 		/// How exact the phone said its position was.
 		accuracy_meters: u32,
 	},
+	/// The code at the place was right, and can't be used again.
+	VenueCode,
+	/// What the App answered.
+	App {
+		confirmed: bool,
+	},
 	/// Turns, shakes or tosses that Verily counted in the sensor trace.
 	Repetitions {
 		counted: u32,
