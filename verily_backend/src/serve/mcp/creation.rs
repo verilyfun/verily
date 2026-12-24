@@ -415,7 +415,7 @@ impl Tools {
 			return Ok(Reply::Refused(UNREADABLE.into()));
 		}
 		Ok(Reply::Data(MyActionDetail {
-			url: self.action_url(&args.action_id),
+			url: self.action_url(&action.id.to_string()),
 			action_id: action.id.to_string(),
 			revision: action.revision,
 			status: action.status,
