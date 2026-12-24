@@ -67,14 +67,15 @@ people can be paid, and when it ends. Don't invent a place, an amount or a date:
 the person gave you or a map lookup they agreed with, never a guess from a city name.
 4. Call `check_action`. It tells you what to fix without bothering the person.
 5. Call `propose_new_action` with `publish` true to put it live once confirmed, or false to \
-save a draft.
+save a draft. An action with a reward is always saved as a draft first. Send every field of \
+`schedule`, also when nothing is paid: the person can only confirm terms they can read.
 6. Show the person the QR code, or the link if you can't show an image. They scan it with their \
 phone, read exactly what you prepared, and confirm or decline.
 7. Call `get_my_request` when they say they're done. Don't poll faster than every 30 seconds.
 8. If the outcome is `needs_funding`, the action is saved but not live. The person funds the \
 reward from their own wallet. You can't do that step, and for now it only works in Verily on an \
-Android phone with a Solana wallet app. Once it is funded they publish it there, or you call \
-`propose_publish`.";
+Android phone with a Solana wallet app. Funding doesn't publish it. Once it is funded they \
+publish it there, or you call `propose_publish` and they confirm that on their phone too.";
 
 const PROOF: &str = "\
 Pick the smallest set of proofs that would convince a stranger, at most five, each a different \

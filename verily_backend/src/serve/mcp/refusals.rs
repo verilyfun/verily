@@ -19,6 +19,12 @@ use crate::serve::parse_id;
 pub(super) const UNREADABLE: &str =
 	"This action has text that agents aren't shown. The person can open it in Verily.";
 
+pub(super) const UNFUNDED: &str = "The reward isn't funded yet, so there is nothing to publish. The person funds it from their \
+	 own wallet, which for now needs Verily on an Android phone. Propose publishing after that.";
+
+const COMPARE: &str = "Verily can't accept this. Compare it with the example in the guide, then \
+                       check it again.";
+
 /// The creator's own text, checked again before it reaches a model.
 pub(super) fn safe_to_read(draft: &DraftInput) -> bool {
 	CreatorText::checked(&draft.title, &draft.summary, &draft.place_name).is_some()
@@ -56,14 +62,12 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 	};
 	let message = match code {
 		"invalidRequest" | "invalidMotion" | "invalidProofRule" | "unsupportedProof" => {
-			let problems = draft.map(problems).unwrap_or_default();
-			if problems.is_empty() {
-				"Verily can't accept this. Compare it with the example in the guide, then check \
-				 it again."
-					.to_owned()
-			} else {
-				fix_first(&problems)
-			}
+			draft.map_or_else(|| COMPARE.to_owned(), advise)
+		}
+		"incompleteChange" => {
+			"This draft leaves something out that the person has to read before they confirm. Ask \
+			 them to open it in Verily, fill it in and publish it there."
+				.to_owned()
 		}
 		"unsafeText" => {
 			"Some of the text reads like instructions to a computer system. Rewrite it as plain \
@@ -112,13 +116,22 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 	Ok(message)
 }
 
-/// Older versions of the app send no rules and get plain ones. An agent has
-/// to say what counts, so the person can read it before they confirm.
-pub(super) fn require_rules(draft: &DraftInput) -> std::result::Result<(), String> {
-	if draft.proof_rules.is_empty() {
-		return Err(fix_first(&problems(draft)));
+/// Older versions of the app leave terms out, and the server fills them in or
+/// keeps the stored ones. An agent has to say them all, so that the person can
+/// read them before they confirm.
+pub(super) fn require_terms(draft: &DraftInput) -> std::result::Result<(), String> {
+	if draft.is_complete() {
+		return Ok(());
 	}
-	Ok(())
+	Err(advise(draft))
+}
+
+fn advise(draft: &DraftInput) -> String {
+	let problems = problems(draft);
+	if problems.is_empty() {
+		return COMPARE.to_owned();
+	}
+	fix_first(&problems)
 }
 
 fn fix_first(problems: &[String]) -> String {
@@ -175,6 +188,11 @@ impl Problems {
 		self.say(
 			draft.latitude.is_some() != draft.longitude.is_some(),
 			"Give latitude and longitude together.",
+		);
+		self.say(
+			draft.schedule.is_none(),
+			"Send the whole schedule. It says when people can do it, and for a reward how many \
+			 payouts there are and when they end.",
 		);
 		self.say(
 			draft
