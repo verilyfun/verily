@@ -464,7 +464,9 @@ turned off per requirement, and is never allowed on photos.
    council with fewer than two hearing members sends the proof to a person,
    never guesses.
 
-Words expire through a daily cleanup future call.
+A recording may still be uploading when its word runs out, so an unused word is
+deleted seven days after it expired, when the recording could no longer be
+confirmed.
 
 ## Verifiers
 
@@ -583,7 +585,14 @@ builds of the runtime.
 - **Evidence review** (`evidenceReview`, scope `evidence.review`) lists proofs
   that need a person, with a five-minute private link to the exact pinned
   version, and records `accepted` or `rejected`. Accepting completes the
-  attempt; payouts above the review threshold are reserved only after this.
+  attempt.
+- **Large rewards** always reach that queue. When every proof is accepted and
+  the attempt would win a payout above the review threshold, each proof that no
+  reviewer has decided gets a `payout-value-review` decision with the reason
+  `high_value_payout_review`, and the attempt waits. Nothing is reserved until
+  a reviewer accepts it. A creator who overturns a rejection doesn't count as
+  a reviewer. An attempt that can't win the reward, because the pool is empty
+  or the person has already won, isn't held.
 - **Appeals** (`evidenceAppeal`) let a participant contest a rejection;
   the action's creator lists and resolves appeals on their own actions
   (`listOwned`, `resolve`). An open appeal extends evidence retention up to 30 days.
@@ -594,22 +603,28 @@ builds of the runtime.
   dangerous activity, privacy, and fraud hold the target at once, until a
   person decides; the other categories wait without a hold. One account may
   file 20 reports a day about any one other account.
+  - Once staff clear a report, its sender can't hold the same target again: a
+    new report from them waits without a hold, and the same report returns the
+    case that was already decided.
+  - A report never holds an App by itself, because that would stop every
+    person and partner who uses it. Only a staff decision does.
   - A hold on an action covers every revision. It blocks publishing, resuming,
     new attempts, new proof, and completion, and removes the action from
     discovery and from the agent tools. Participants are told only that the
     action is unavailable.
   - Reviewers see the report and its audit trail; the owner sees the decision
-    but never who reported it. Nobody decides a case they reported or one about
-    themselves.
+    but never who reported it. Nobody opens the staff view of a case they
+    reported or one about themselves, and nobody decides one.
   - The owner may appeal a decision once, within seven days. The hold stays
     while they wait, and someone other than the original reviewer decides.
   - The audit trail is append-only: a trigger rejects UPDATE and DELETE.
 - **Abuse gate** (`verily-abuse-v1`) compares a proof with the last 24 hours
   of proof, and with every recording ever handed in.
-  - Media is checked as it arrives, before a model is paid to look at it. All
-    proof is checked again just before its attempt verifies, unless a person
-    already accepted it. A failed check fails the transaction, so nothing
-    verifies without an answer.
+  - Media and motion are checked as they arrive, before a model is paid or a
+    person is asked to look at them. All proof is checked again just before its
+    attempt verifies, unless a Verily reviewer already accepted it. A creator
+    who overturns a rejection does not skip that check. A failed check fails
+    the transaction, so nothing verifies without an answer.
   - The bytes of a photo, video, recording or motion trace that already came in
     with another attempt are refused. Only the later proof is a replay, and an
     appeal cannot waive it.
@@ -630,9 +645,11 @@ builds of the runtime.
 
 ## Nearby discovery
 
-The Do list and map share the same signed-in catalogue. Both scan the 500
-newest active actions, apply the same opening, capacity, safety and proof
-filters, and take up to 50 results. `list_action_map` returns only the action
+The Do list and map share the same signed-in catalogue. Both look at 500
+active actions, apply the same opening, capacity, safety and proof filters,
+and take up to 50 results. Those are the 500 closest for Nearby and the 500
+newest otherwise, so a busy catalogue never hides an action next door.
+`list_action_map` returns only the action
 ID, a 0.005° grid cell and an optional distance for each placed result.
 Actions without coordinates stay in the list. Switching views needs no
 location permission.
@@ -644,6 +661,13 @@ It uses only cell centres to decide which actions fall within 25 km and
 to sort them nearest first. Nearby distances are rounded to 500 m. The
 server does not save the search point. Discovery leaves the original
 place and radius unchanged for proof checks.
+
+`action_places.search_point` holds each place's cell centre, never the exact
+point, and changes in the same write. On Postgres it is a PostGIS
+`geography(Point, 4326)` with a GiST index, so PostGIS finds, orders and
+measures the closest places along the WGS 84 ellipsoid. A local SQLite
+database uses an R*Tree and measures the same way in Rust. The exact
+`latitude` and `longitude` are private columns that only place checks read.
 
 ## AI usage without credits
 

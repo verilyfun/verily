@@ -41,10 +41,13 @@ pub struct ModerationCaseRow {
 	pub target_kind: String,
 	#[db(min_len = 1, max_len = 64)]
 	pub target_id: String,
-	/// A `ReportCategory` name. It decides whether the report holds its target
-	/// before a person has looked.
+	/// A `ReportCategory` name.
 	#[db(min_len = 1, max_len = 128)]
 	pub reason: String,
+	/// Whether the report alone keeps its target out of use until a person has
+	/// decided it. Set once, when the report arrives.
+	#[db(default = false)]
+	pub holds_on_report: bool,
 	#[db(
 		one_of("open", "under_review", "held", "cleared", "removed", "appealed"),
 		default = "open"

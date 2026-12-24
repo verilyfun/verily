@@ -173,27 +173,26 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 		.await?;
 
 	for mut row in CaptureWindowRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.expires_at.lt(now) & r.consumed_at.is_null())
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.consumed_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_capture_windows += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_capture_windows += 1;
 	}
 
+	// A recording may still arrive with a word that ran out during its upload,
+	// for as long as the recording itself is kept.
+	let word_cutoff = now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS);
 	for mut row in SpokenChallengeRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.expires_at.lt(word_cutoff) & r.bound_at.is_null())
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.bound_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_spoken_challenges += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_spoken_challenges += 1;
 	}
 
 	for mut row in ActionQrChallengeRow::query()
@@ -1132,13 +1131,20 @@ pub fn link_jobs() {
 	let _ = crate::events::send_events;
 }
 
+/// Jobs one server runs at once, whichever queue they came from.
+pub(crate) const WORKERS: usize = 16;
+
+// An App that is slow to answer must never hold up verification or payouts.
+const _: () = assert!(crate::events::CONCURRENCY <= WORKERS / 2);
+
 /// Starts the `leptoskit_rpc::server::Jobs` worker with `BackendHandle` state
 /// attached so every background cron and job can access verification & rewards.
 #[must_use]
 pub fn start_worker(db: Db, backend: BackendHandle) -> rpc::server::JobsHandle {
 	link_jobs();
 	rpc::server::Jobs::new(db)
-		.queue(crate::events::QUEUE, 16)
+		.workers(WORKERS)
+		.queue(crate::events::QUEUE, crate::events::CONCURRENCY)
 		.state(backend)
 		.start()
 }

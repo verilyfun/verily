@@ -25,6 +25,7 @@ use verily_shared::RewardPayoutStatus;
 use verily_verification::evidence::stored_for;
 
 use super::Backend;
+use super::attempts::answers;
 use super::attempts::decision_history;
 use super::attempts::decision_status;
 use super::attempts::is_media;
@@ -46,6 +47,7 @@ use crate::schema::AccountClosureRow;
 use crate::schema::Appeal;
 use crate::schema::Attempt;
 use crate::schema::Evidence;
+use crate::schema::EvidenceDecision;
 use crate::schema::NewAppeal;
 use crate::schema::NewReviewer;
 use crate::schema::Reviewer;
@@ -252,7 +254,7 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 			else {
 				continue;
 			};
-			if evidence.kind != name(&requirement.kind) {
+			if !answers(requirement.kind, &evidence.kind) {
 				continue;
 			}
 			let link = media_pin(&evidence, requirement.kind).and_then(|(path, version)| {
@@ -358,7 +360,7 @@ pub async fn review_attempt(
 		.map_err(db)?;
 	let requirement = requirements(&action)?
 		.into_iter()
-		.find(|r| r.id.to_string() == evidence.requirement_key && name(&r.kind) == evidence.kind)
+		.find(|r| r.id.to_string() == evidence.requirement_key && answers(r.kind, &evidence.kind))
 		.ok_or_else(|| rpc::Error::conflict("reviewClosed"))?;
 	if is_media(requirement.kind) {
 		check_original(
@@ -393,6 +395,61 @@ pub async fn review_attempt(
 		accept_held_payout(cx.tx(), reviewer, &attempt).await?;
 	}
 	Ok(ReviewDecision { saved: true })
+}
+
+/// Whether a Verily reviewer made this decision. A creator who overturns a
+/// rejection is a person too, but not one who may speak for Verily.
+pub(super) async fn decided_by_reviewer(
+	connection: &impl Read,
+	decision: &EvidenceDecision,
+) -> rpc::Result<bool> {
+	match decision.reviewed_by {
+		Some(person) => is_reviewer(connection, person).await,
+		None => Ok(false),
+	}
+}
+
+/// Sends an accepted attempt to a person when it would win a payout above the
+/// review threshold and a reviewer has not seen all of its proof. Without
+/// this the payout would be reserved, held, and shown to nobody.
+pub(super) async fn hold_for_payout(
+	connection: &impl Connection,
+	backend: &Backend,
+	attempt: &Attempt,
+	accepted: &[Option<EvidenceDecision>],
+) -> rpc::Result<bool> {
+	let mut unseen = Vec::new();
+	for decision in accepted.iter().flatten() {
+		if !decided_by_reviewer(connection, decision).await? {
+			unseen.push(decision.evidence_id);
+		}
+	}
+	if unseen.is_empty()
+		|| !verily_rewards::store::wins_reviewed_payout(
+			connection,
+			&backend.rewards,
+			attempt.action_id,
+			attempt.id.uuid(),
+			attempt.participant_id.uuid(),
+		)
+		.await
+		.map_err(into_rpc)?
+	{
+		return Ok(false);
+	}
+	for evidence in unseen {
+		record_decision(
+			connection,
+			evidence,
+			EvidenceDecisionStatus::ManualReview,
+			"payout-value-review",
+			"high_value_payout_review",
+			None,
+			"A person checks this proof because its reward is large.",
+		)
+		.await?;
+	}
+	Ok(true)
 }
 
 /// Only a scoped reviewer deciding someone else's proof may accept a hold.

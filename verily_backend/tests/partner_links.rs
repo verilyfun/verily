@@ -25,6 +25,7 @@ use tower::ServiceExt as _;
 use verily_api::AppProofPhase;
 use verily_api::AttemptOpened;
 use verily_api::AttemptStatus;
+use verily_api::ProofKind;
 use verily_api::VerilyAppCreated;
 use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::AppProofStatus;
@@ -35,18 +36,22 @@ use verily_app::ops::CreateApp;
 use verily_app::ops::DecideAppLink;
 use verily_app::ops::DescribeAppLink;
 use verily_app::ops::ListMyApps;
+use verily_app::ops::ListReviewQueue;
 use verily_app::ops::RemoveAppRedirectUri;
 use verily_app::ops::RequestAppVerification;
+use verily_app::ops::ReviewAttempt;
 use verily_app::ops::RevokeAppKey;
 use verily_app::ops::RotateAppKey;
 use verily_app::ops::RotateAppWebhookSecret;
 use verily_app::ops::UpdateApp;
 use verily_backend::partner_http::router;
 use verily_backend::schema::ActionRow;
+use verily_backend::schema::Attempt;
 use verily_backend::schema::Evidence;
 use verily_backend::schema::EvidenceDecision;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewAttempt;
+use verily_backend::schema::NewEvidence;
 use verily_backend::schema::NewVerilyAppLinkRow;
 use verily_backend::schema::VerilyAppConfirmationReceiptRow;
 use verily_backend::schema::VerilyAppConfirmationRow;
@@ -55,6 +60,7 @@ use verily_backend::schema::VerilyAppLinkRow;
 use verily_backend::schema::VerilyAppPullCheckRow;
 use verily_backend::schema::VerilyAppRedirectUriRow;
 use verily_backend::schema::VerilyAppRow;
+use verily_backend::serve::AbuseGate;
 
 const URI: &str = "https://Partner.example:443/link?keep=%2f";
 
@@ -826,20 +832,67 @@ async fn both_accounts_must_still_be_eligible_at_the_link_decision() {
 
 const CONFIRM: &str = "/api/v1/confirmations";
 
-async fn publish(world: &World, app: &VerilyAppCreated) -> String {
+async fn draft(world: &World, app: &VerilyAppCreated) -> String {
 	let body = json!({"actionKey":"walk", "title":"Take a walk", "description":"Log your walk."});
 	let draft = read(
 		post(world, app, "/api/v1/actions", &body).await,
 		StatusCode::OK,
 	)
 	.await;
-	let id = draft["id"].as_str().unwrap();
+	draft["id"].as_str().unwrap().to_owned()
+}
+
+async fn publish(world: &World, app: &VerilyAppCreated) -> String {
+	let id = draft(world, app).await;
 	let path = format!("/api/v1/actions/{id}/publish");
 	assert_eq!(
 		post(world, app, &path, &json!({})).await.status(),
 		StatusCode::OK
 	);
-	id.to_owned()
+	id
+}
+
+#[tokio::test]
+async fn a_partner_pauses_a_live_action_and_nothing_else() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let id = draft(&world, &app).await;
+	let pause = format!("/api/v1/actions/{id}/pause");
+	let stored = async || {
+		ActionRow::get(&world.db, Id::from_uuid(id.parse().unwrap()))
+			.await
+			.unwrap()
+	};
+
+	// A paused draft could be resumed, which would skip publishing.
+	assert_eq!(
+		post(&world, &app, &pause, &json!({})).await.status(),
+		StatusCode::CONFLICT
+	);
+	assert_eq!(stored().await.status, "draft");
+
+	let publish = format!("/api/v1/actions/{id}/publish");
+	assert_eq!(
+		post(&world, &app, &publish, &json!({})).await.status(),
+		StatusCode::OK
+	);
+	assert_eq!(
+		read(post(&world, &app, &pause, &json!({})).await, StatusCode::OK).await,
+		json!({"id": id, "status": "paused"})
+	);
+	assert_eq!(stored().await.status, "paused");
+
+	for status in ["paused", "completed"] {
+		let mut action = stored().await;
+		action.status = status.to_owned();
+		action.save(&world.db).await.unwrap();
+		assert_eq!(
+			post(&world, &app, &pause, &json!({})).await.status(),
+			StatusCode::CONFLICT
+		);
+		assert_eq!(stored().await.status, status);
+	}
 }
 
 async fn begin(world: &World, person: &Person, action: &str) -> AttemptOpened {
@@ -1039,6 +1092,102 @@ async fn confirmations_are_idempotent_and_never_transfer_to_another_participant(
 	);
 }
 
+/// Proof this person already sent, one attempt a period, all just now.
+async fn busy(world: &World, person: &Person, action: &str) {
+	let db = world.db.system("make someone busy");
+	for period in 0..5 {
+		let attempt = NewAttempt {
+			action_id: Id::from_uuid(action.parse().unwrap()),
+			participant_id: person.account(),
+			period_key: format!("earlier-{period}"),
+			idempotency_key: format!("busy-{period}"),
+			status: "verified".into(),
+			verification_score: None,
+			rejection_code: None,
+			reward_outcome: None,
+			submitted_at: Some(Utc::now()),
+			verified_at: Some(Utc::now()),
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		NewEvidence {
+			attempt_id: attempt.id,
+			requirement_key: "earlier".into(),
+			kind: "external_app".into(),
+			storage_path: None,
+			storage_version_id: None,
+			mime_type: None,
+			sha256_digest: None,
+			byte_length: None,
+			provenance_level: "basic".into(),
+			capture_manifest: None,
+			capture_signature: None,
+			capture_public_key: None,
+			capture_key_id: None,
+			capture_key_storage: None,
+			captured_at: Utc::now(),
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+	}
+}
+
+#[tokio::test]
+async fn a_confirmation_the_abuse_gate_holds_reaches_a_reviewer() {
+	for accept in [true, false] {
+		let mut world = world().await;
+		std::sync::Arc::get_mut(&mut world.backend.0)
+			.unwrap()
+			.abuse_gate = Some(AbuseGate::new("a test secret for the abuse gate"));
+		let owner = world.person("owner@example.test").await;
+		let walker = world.person("walker@example.test").await;
+		let staff = world.person("staff@example.test").await;
+		world.grant_reviewer(&staff).await;
+		let app = register(&world, &owner, "hiker").await;
+		let action = publish(&world, &app).await;
+		let opened = begin(&world, &walker, &action).await;
+		link(&world, &walker, &app, "member").await;
+		busy(&world, &walker, &action).await;
+		let body = confirmation(&action, "member", "walk-1", true);
+		read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
+		let attempt = async || {
+			Attempt::get(
+				&world.db.system("read the held attempt"),
+				Id::from_uuid(opened.attempt_id.parse().unwrap()),
+			)
+			.await
+			.unwrap()
+			.status
+		};
+		assert_eq!(attempt().await, "pending_review");
+
+		let queue = world
+			.call(&staff.identity, ListReviewQueue {})
+			.await
+			.unwrap();
+		assert_eq!(queue.len(), 1);
+		assert_eq!(queue[0].kind, ProofKind::App);
+		assert_eq!(queue[0].media_review_url, None);
+		world
+			.call(
+				&staff.identity,
+				ReviewAttempt {
+					review_id: queue[0].id.clone(),
+					accept,
+					note: "Asked the partner.".into(),
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(
+			attempt().await,
+			if accept { "verified" } else { "rejected" }
+		);
+	}
+}
+
 #[tokio::test]
 async fn blocked_settlement_rolls_back_the_receipt_and_proof_so_the_partner_can_retry() {
 	let world = world().await;
@@ -1060,6 +1209,7 @@ async fn blocked_settlement_rolls_back_the_receipt_and_proof_so_the_partner_can_
 		target_kind: "attempt".into(),
 		target_id: opened.attempt_id,
 		reason: "unsafe_location".into(),
+		holds_on_report: false,
 		status: "held".into(),
 		notes: None,
 		assigned_moderator_id: None,
@@ -2517,6 +2667,7 @@ async fn a_safety_hold_rolls_back_the_delivery_and_the_event_id_stays_unused() {
 		target_kind: "attempt".into(),
 		target_id: opened.attempt_id.clone(),
 		reason: "unsafe_location".into(),
+		holds_on_report: false,
 		status: "held".into(),
 		notes: None,
 		assigned_moderator_id: None,

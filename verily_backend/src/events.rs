@@ -48,6 +48,10 @@ pub(crate) const REQUEST_COMPLETED: &str = "verification_request.completed";
 /// that hangs holds up only other Apps.
 pub(crate) const QUEUE: &str = "webhooks";
 
+/// Calls to Apps under way at once. Every queue shares one pool of workers, so
+/// this stays well below [`crate::jobs::WORKERS`].
+pub(crate) const CONCURRENCY: usize = 8;
+
 /// Calls an event gets before Verily gives up. The waits between them double
 /// from 30 seconds to two hours, about eight hours in all.
 const MAX_CALLS: i64 = 12;
@@ -100,13 +104,15 @@ pub(crate) fn subject(link: &VerilyAppLinkRow) -> &str {
 	link.subject.as_deref().unwrap_or(&link.external_user_id)
 }
 
-/// The Apps that hear about an attempt: the creator's, once the participant
-/// linked their account to it. Creating the action alone is not permission.
+/// The Apps that hear what happened to an attempt at `at`: the creator's, if
+/// the participant had linked their account to it by then. Creating the action
+/// alone is not permission, and a link says nothing about what came before it.
 /// An action one App confirms is only that App's to hear about.
 async fn audience(
 	connection: &impl Read,
 	action: &ActionRow,
 	attempt: &Attempt,
+	at: Timestamp,
 ) -> rpc::Result<Vec<(VerilyAppRow, VerilyAppLinkRow)>> {
 	let confirming = requirements(action)?
 		.into_iter()
@@ -127,7 +133,9 @@ async fn audience(
 		{
 			continue;
 		}
-		if let Some(link) = creator_link(connection, &app, attempt).await? {
+		if let Some(link) = creator_link(connection, &app, attempt).await?
+			&& link.created_at <= at
+		{
 			audience.push((app, link));
 		}
 	}
@@ -145,7 +153,7 @@ pub(crate) async fn attempt_settled(
 	} else {
 		ATTEMPT_REJECTED
 	};
-	for (app, link) in audience(connection, action, attempt).await? {
+	for (app, link) in audience(connection, action, attempt, Utc::now()).await? {
 		let mut data = json!({
 			"attempt": attempt.id.to_string(),
 			"action": action.action_key,
@@ -214,7 +222,7 @@ async fn report_released(db: &Db, payout: &RewardPayoutRow) -> rpc::Result<()> {
 	{
 		let action = ActionRow::get(&tx, attempt.action_id).await?;
 		let pool = RewardPoolRow::get(&tx, payout.pool_id).await?;
-		for (app, link) in audience(&tx, &action, &attempt).await? {
+		for (app, link) in audience(&tx, &action, &attempt, payout.updated_at).await? {
 			let data = json!({
 				"payout": payout.id.to_string(),
 				"attempt": attempt.id.to_string(),

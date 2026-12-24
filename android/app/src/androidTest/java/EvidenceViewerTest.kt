@@ -32,7 +32,7 @@ class EvidenceViewerTest {
     @get:Rule val directory = TemporaryFolder()
 
     private val now = Instant.parse("2026-12-12T12:00:00Z").toEpochMilli()
-    private val path = "evidence/attempt/requirement/123-456.jpg?versionId=v1-abc"
+    private val path = "action-evidence/account/attempt/requirement/123-456.jpg?versionId=v1-abc"
     private val signed =
         "https://s3.us-west-004.backblazeb2.com/verily-private/$path" +
             "&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key%2F20261212%2Fus-west-004%2Fs3%2Faws4_request" +
@@ -115,7 +115,9 @@ class EvidenceViewerTest {
             signed.replace(".com/", ".com:8080/"),
             signed.replace("https://", "https://user@"),
             signed.replace("attempt", "%2E%2E"),
-            signed.replace("evidence", "other"),
+            signed.replace("action-evidence", "other"),
+            signed.replace("action-evidence", "evidence"),
+            signed.replace("account/", ""),
             signed.replace("versionId", "unversioned"),
             signed.replace("v1-abc", ""),
             signed.replace("v1-abc", "null"),
