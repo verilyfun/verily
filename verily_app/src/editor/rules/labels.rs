@@ -1,6 +1,35 @@
-//! Localized names for the verifier's pinned category labels.
+//! Localized names for the verifier's pinned category labels and movements.
 use crate::l10n::use_l10n;
+use crate::model::CameraMovement;
 use crate::model::QuickTask;
+
+/// What a quick check looks for, or its raw label if this build has no name.
+pub(crate) fn quick_name(task: QuickTask, label: &str) -> String {
+	options(task)
+		.into_iter()
+		.find(|(id, _)| *id == label)
+		.map_or(label, |(_, name)| name)
+		.to_owned()
+}
+
+pub(crate) fn movement_name(movement: CameraMovement) -> &'static str {
+	use CameraMovement::*;
+	let l = use_l10n();
+	match movement {
+		Squats => l.editor_movement_squats(),
+		PressUps => l.editor_movement_press_ups(),
+		SitUps => l.editor_movement_sit_ups(),
+		Lunges => l.editor_movement_lunges(),
+		StarJumps => l.editor_movement_star_jumps(),
+		Burpees => l.editor_movement_burpees(),
+		HighKnees => l.editor_movement_high_knees(),
+		LateralRaises => l.editor_movement_lateral_raises(),
+		BicepsCurls => l.editor_movement_biceps_curls(),
+		SideBends => l.editor_movement_side_bends(),
+		FootballKickUps => l.editor_movement_football_kick_ups(),
+		TableTennisBounces => l.editor_movement_table_tennis_bounces(),
+	}
+}
 
 pub(super) fn options(task: QuickTask) -> Vec<(&'static str, &'static str)> {
 	let l = use_l10n();

@@ -57,6 +57,7 @@ use crate::partner_http::parse_pull_check_verdict;
 use crate::partner_http::post_pull_check;
 use crate::partner_http::webhook_event_id;
 use crate::schema::ActionQrChallengeRow;
+use crate::schema::AgentRequestRow;
 use crate::schema::AppAttestChallengeRow;
 use crate::schema::AppAttestKeyRow;
 use crate::schema::Appeal;
@@ -84,6 +85,8 @@ const ESTIMATED_VERIFICATION_CALL_MICRO_USD: i64 = 5_000;
 pub(crate) const STANDARD_EVIDENCE_RETENTION_DAYS: i64 = 7;
 /// Open appeals extend raw evidence retention to 30 days so human reviewers can inspect proof.
 const APPEAL_EVIDENCE_RETENTION_DAYS: i64 = 30;
+/// A request an agent made is deleted 30 days after its time to confirm ran out.
+const AGENT_REQUEST_RETENTION_DAYS: i64 = 30;
 
 /// Summary returned by a maintenance sweep pass (useful for tests & metrics).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -93,6 +96,7 @@ pub struct MaintenanceSummary {
 	pub expired_qr_challenges: usize,
 	pub expired_wallet_challenges: usize,
 	pub expired_app_attest_challenges: usize,
+	pub old_agent_requests: usize,
 }
 
 /// RAII temporary media file written for `MediaPipe` replay and always removed on drop.
@@ -165,7 +169,7 @@ impl Budget for DbInferenceBudget {
 	}
 }
 
-/// Runs all 7 expiry cleanup sweeps in one bounded pass.
+/// Runs all 8 expiry cleanup sweeps in one bounded pass.
 pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit_db::DbError> {
 	let db = &db.system("verily cleanup sweeps");
 	let now = Utc::now();
@@ -236,7 +240,27 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 		summary.expired_app_attest_challenges += 1;
 	}
 
+	summary.old_agent_requests = delete_old_agent_requests(db, now).await?;
 	Ok(summary)
+}
+
+async fn delete_old_agent_requests(
+	db: &impl Connection,
+	now: chrono::DateTime<Utc>,
+) -> Result<usize, DbError> {
+	let old = AgentRequestRow::query()
+		.filter(|r| {
+			r.expires_at
+				.lt(now - Duration::days(AGENT_REQUEST_RETENTION_DAYS))
+		})
+		.limit(200)
+		.all(db)
+		.await?;
+	let count = old.len();
+	for mut row in old {
+		row.delete(db).await?;
+	}
+	Ok(count)
 }
 
 const MAX_VERIFICATION_ATTEMPTS: i64 = 3;
