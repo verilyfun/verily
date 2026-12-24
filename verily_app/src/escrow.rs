@@ -644,6 +644,7 @@ mod tests {
 	use leptoskit::native::reactive::defer_regions_scope;
 	use leptoskit::prelude::For;
 	use leptoskit::reactive::Owner;
+	use leptoskit::reactive::RenderEffect;
 	use leptoskit::remember::ScreenState;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
@@ -876,23 +877,32 @@ mod tests {
 			session
 		}
 
+		/// The page as a browser shows it. A write redraws it at once, even
+		/// halfway through a press, and ends what only that drawing held.
 		fn open(&self) -> WidgetTester {
 			let owner = Owner::new();
 			let shared = self.shared.clone();
 			let fake = self.fake.clone();
 			let state = ScreenState::new();
+			let draw = Arc::new(move || {
+				owner.cleanup();
+				owner.with(|| {
+					shared.provide();
+					state.provide();
+					// The page's build ends before its regions are built.
+					let mut page = defer_regions_scope(|| state.build(|| page(fake.clone())));
+					page.expand_regions();
+					page
+				})
+			});
+			let browser = Owner::new();
+			let redraw = draw.clone();
+			browser.with(|| RenderEffect::new(move |_| drop(redraw())));
 			let mut ui = WidgetTester::new(
 				move || {
-					owner.cleanup();
-					owner.with(|| {
-						shared.provide();
-						state.provide();
-						// As in a browser: the page's build ends before its
-						// regions are built.
-						let mut page = defer_regions_scope(|| state.build(|| page(fake.clone())));
-						page.expand_regions();
-						page
-					})
+					// The effect runs for as long as its owner lives.
+					let _ = &browser;
+					draw()
 				},
 				390.0,
 				1200.0,
