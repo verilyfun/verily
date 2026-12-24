@@ -161,6 +161,12 @@ sequenceDiagram
    start (`T0`) and returns `captureChallenge`: 32 random bytes, unpadded
    base64url. A window stays open for 30 minutes (time on the capture screen,
    the longest recording, and its upload); an attempt may open ten an hour.
+   For a video or sound recording it also returns the shortest and longest
+   length the rule takes. The app shows the time against that limit, stops just
+   before it, and offers only a retake for a recording of another length. The
+   phone records a video of more than a minute at a lower bit rate, so that
+   even five minutes fit the 150 MiB the server accepts, and keeps its screen on,
+   because locking itself would end the recording.
 2. **Key.** The app generates a fresh P-256 signing key for this window in
    the Android Keystore, in StrongBox when the device has it and the Trusted
    Execution Environment otherwise, with

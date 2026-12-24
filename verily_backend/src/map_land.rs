@@ -297,7 +297,8 @@ impl MapLand {
 		let address = self.address(source).await?;
 		let data = match filled(source, &address, tile) {
 			Some(address) => self.get(address).await,
-			None => Err(LandError::Source("an address elsewhere")),
+			// The next squares would only ask for the same address again.
+			None => Err(self.found_down("an address elsewhere")),
 		};
 		if data.is_err() {
 			// The planet it names may be gone. Someone else may have found that
