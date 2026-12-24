@@ -4350,6 +4350,15 @@
   "@approveEdit": {
     "description": "The change edits a draft and publishes it."
   },
+  "approveReplaces": "Replaces your draft “{title}”",
+  "@approveReplaces": {
+    "description": "An agent’s edit. The title is what the draft is called now.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
   "approvePublish": "Publish your draft",
   "@approvePublish": {
     "description": "The change publishes a draft as it stands."

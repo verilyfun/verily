@@ -143,6 +143,7 @@ impl Shared {
 		let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
 		cache.query.provide();
 		self.l10n.provide();
+		leptoskit::reactive::provide_context(state::Session(cache.state.clone()));
 		leptoskit::reactive::provide_context(cache.state.clone());
 	}
 

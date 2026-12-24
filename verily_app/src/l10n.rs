@@ -975,6 +975,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Verily couldn’t make this change. Ask your agent to check it and prepare it again.`
 	fn approve_refused(&self) -> &'static str;
+	/// An agent’s edit. The title is what the draft is called now.
+	///
+	/// `Replaces your draft “{title}”`
+	fn approve_replaces(&self, title: &str) -> String;
 	/// A movement and how many times to do it.
 	///
 	/// `{movement}: {count}`
@@ -6452,6 +6456,9 @@ impl Messages for En {
 	}
 	fn approve_refused(&self) -> &'static str {
 		"Verily couldn’t make this change. Ask your agent to check it and prepare it again."
+	}
+	fn approve_replaces(&self, title: &str) -> String {
+		format!("Replaces your draft “{title}”")
 	}
 	fn approve_reps(&self, movement: &str, count: i64) -> String {
 		format!("{movement}: {count}")

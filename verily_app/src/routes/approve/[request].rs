@@ -21,10 +21,13 @@ use leptoskit::prelude::View;
 use leptoskit::query::QueryClient;
 use leptoskit::query::QueryFilter;
 use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::QueryScope;
+use leptoskit::query::Retry;
 use leptoskit::query::now_ms;
 use leptoskit::query::use_query_client;
 use leptoskit::query::use_query_in;
 use leptoskit::reactive::Executor;
+use leptoskit::reactive::use_context;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::call;
@@ -55,6 +58,7 @@ use crate::routes::Action;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::routes::Route;
+use crate::state::Session;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
@@ -94,7 +98,7 @@ pub fn Page(route: &Approve, navigation: &Navigation) -> Element {
 	let content = if !route.valid() {
 		unavailable()
 	} else if account.data().flatten().is_some() {
-		load(route, navigation)
+		load(query_scope::<GetAgentRequest>(), route, navigation)
 	} else {
 		signed_out(route)
 	};
@@ -165,19 +169,28 @@ fn open_app(route: &Approve) -> Element {
 	)
 }
 
-fn load(route: &Approve, navigation: &Navigation) -> Element {
+fn load(
+	scope: QueryScope<Args<GetAgentRequest>, AgentRequestView, FnError>,
+	route: &Approve,
+	navigation: &Navigation,
+) -> Element {
 	let l10n = use_l10n();
 	let client = use_query_client();
+	// Only a request that still waits is worth asking about again. Asking
+	// after a failure would hide what went wrong every few seconds.
+	let watch = remember("approve.watch", || true);
 	let args = Args::new(GetAgentRequest {
 		request_id: route.request.clone(),
 	});
 	// Each visit needs a fresh answer: the agent may have taken it back.
 	let request = remember("approve.details", || {
-		client.remove_queries(QueryFilter::key(&query_scope::<GetAgentRequest>(), &args));
-		let options = QueryObserverOptions::default();
+		client.remove_queries(QueryFilter::key(&scope, &args));
+		// A refusal is an answer. Asking again only delays it.
+		let retry = Retry::decide(|failures, error: &FnError| failures < 3 && error.retryable());
+		let options = QueryObserverOptions::default().with_enabled(move || watch.get());
 		use_query_in(
 			client,
-			query_scope::<GetAgentRequest>(),
+			scope.with_retry(retry),
 			move || args.clone(),
 			if PHONE {
 				options
@@ -187,7 +200,15 @@ fn load(route: &Approve, navigation: &Navigation) -> Element {
 		)
 	})
 	.get();
-	if let Some(item) = request.data() {
+	let data = request.data();
+	let waits = data.as_ref().map_or_else(
+		|| request.error().is_none(),
+		|item| item.status == AgentRequestStatus::Waiting,
+	);
+	if watch.get_untracked() != waits {
+		watch.set(waits);
+	}
+	if let Some(item) = data {
 		return if item.id == route.request {
 			answer(route, navigation, &item)
 		} else {
@@ -208,7 +229,18 @@ fn answer(route: &Approve, navigation: &Navigation, item: &AgentRequestView) -> 
 	let expired = u64::try_from(item.expires_at_unix)
 		.ok()
 		.is_none_or(|limit| limit <= now_ms() / 1000);
-	if item.status != AgentRequestStatus::Waiting {
+	// A browser learns here what the phone decided. An old request that was
+	// opened again changes nothing now.
+	let waited = remember("approve.waited", || false);
+	if item.status == AgentRequestStatus::Waiting {
+		if !waited.get_untracked() {
+			waited.set(true);
+		}
+	} else {
+		if waited.get_untracked() {
+			waited.set(false);
+			settled(&Visit::current(route), item);
+		}
 		return closed(navigation, item, item.status, mobile_link_supported());
 	}
 	if expired {
@@ -225,6 +257,17 @@ fn answer(route: &Approve, navigation: &Navigation, item: &AgentRequestView) -> 
 	} else {
 		elsewhere(visit, item, page_origin().as_deref())
 	}
+}
+
+/// Catches the rest of the app up once a request that waited is answered.
+fn settled(visit: &Visit, item: &AgentRequestView) {
+	if item.status == AgentRequestStatus::Confirmed
+		&& let Some(draft) = edited_draft(&item.change)
+	{
+		visit.forget_draft(draft);
+	}
+	let visit = visit.clone();
+	Executor::spawn_local(async move { visit.refresh_lists().await });
 }
 
 /// What confirming or declining has got to.
@@ -265,11 +308,15 @@ impl Stop {
 		}
 	}
 
+	fn after_declining(error: &FnError) -> Self {
+		if answer_lost(error) {
+			return Self::Unsure;
+		}
+		Self::before_signing(error)
+	}
+
 	fn after_signing(error: &FnError) -> Self {
-		if matches!(
-			error,
-			FnError::Network(_) | FnError::Decode(_) | FnError::Other(_)
-		) {
+		if answer_lost(error) {
 			return Self::Unsure;
 		}
 		match error.message() {
@@ -297,6 +344,14 @@ impl Stop {
 	}
 }
 
+/// Whether the server may have done what it was asked without us hearing so.
+const fn answer_lost(error: &FnError) -> bool {
+	matches!(
+		error,
+		FnError::Network(_) | FnError::Decode(_) | FnError::Other(_)
+	)
+}
+
 impl From<ApprovalFault> for Stop {
 	fn from(fault: ApprovalFault) -> Self {
 		match fault {
@@ -320,6 +375,8 @@ struct Visit {
 	step: RwSignal<Step>,
 	text: RwSignal<Text>,
 	active: RwSignal<bool>,
+	/// The forms of the whole session, which outlive this visit.
+	session: Option<Session>,
 	/// What the phone's own prompt says.
 	prompt: &'static str,
 }
@@ -332,6 +389,7 @@ impl Visit {
 			step: remember("approve.step", || Step::Ready),
 			text: remember("approve.text", || None),
 			active: crate::partner_visit_active(),
+			session: use_context(),
 			prompt: use_l10n().approve_prompt(),
 		}
 	}
@@ -386,6 +444,9 @@ impl Visit {
 		let begin = call(BeginAgentConfirmation {
 			request_id: self.request.clone(),
 		});
+		let edited = AgentChange::from_json(&shown)
+			.ok()
+			.and_then(|change| edited_draft(&change).map(str::to_owned));
 		let visit = self.clone();
 		Executor::spawn_local(async move {
 			let result = sign_and_send(
@@ -398,8 +459,28 @@ impl Visit {
 				async |signed: ConfirmAgentRequest| call(signed).await,
 			)
 			.await;
+			// Even after the person left: the draft on the server is a new one.
+			if let Some(draft) = edited
+				&& matches!(&result, Ok(_) | Err(Stop::Unsure))
+			{
+				visit.forget_draft(&draft);
+			}
 			visit.finish(result).await;
 		});
+	}
+
+	/// Drops this session's copies of a draft that was replaced. The editor
+	/// would show the old text and save it over the change.
+	fn forget_draft(&self, action_id: &str) {
+		if let Some(Session(store)) = &self.session {
+			store.forget_draft(action_id);
+		}
+		self.client.remove_queries(QueryFilter::key(
+			&query_scope::<GetDraft>(),
+			&Args::new(GetDraft {
+				action_id: action_id.to_owned(),
+			}),
+		));
 	}
 
 	fn decline(&self) {
@@ -412,13 +493,16 @@ impl Visit {
 		});
 		let visit = self.clone();
 		Executor::spawn_local(async move {
-			let result = answer.await.map_err(|error| Stop::before_signing(&error));
+			let result = answer.await.map_err(|error| Stop::after_declining(&error));
 			visit.finish(result).await;
 		});
 	}
 
 	async fn finish(&self, result: Result<AgentRequestView, Stop>) {
 		if !self.is_active() {
+			if matches!(result, Ok(_) | Err(Stop::Unsure)) {
+				self.refresh_lists().await;
+			}
 			return;
 		}
 		match result {
@@ -443,7 +527,11 @@ impl Visit {
 				self.refresh().await;
 			}
 		}
-		// Lists on other screens show the same request and the same action.
+		self.refresh_lists().await;
+	}
+
+	/// Lists on other screens show the same request and the same action.
+	async fn refresh_lists(&self) {
 		self.client
 			.invalidate_scope(&query_scope::<ListAgentRequests>())
 			.await;
@@ -459,6 +547,14 @@ impl Visit {
 		self.client
 			.invalidate_scope(&query_scope::<GetAgentRequest>())
 			.await;
+	}
+}
+
+/// The draft that confirming `change` replaces.
+fn edited_draft(change: &AgentChange) -> Option<&str> {
+	match change {
+		AgentChange::Edit { action_id, .. } => Some(action_id),
+		_ => None,
 	}
 }
 
@@ -731,12 +827,15 @@ mod tests {
 	use std::future::ready;
 	use std::pin::pin;
 	use std::sync::Arc;
+	use std::sync::Mutex;
 	use std::sync::atomic::AtomicUsize;
 	use std::sync::atomic::Ordering;
 	use std::task::Context;
 	use std::task::Poll;
 	use std::task::Waker;
 
+	use leptoskit::prelude::Update;
+	use leptoskit::reactive::Owner;
 	use leptoskit_testing::Finder;
 
 	use super::*;
@@ -823,6 +922,42 @@ mod tests {
 		assert!(!tree.contains("Claude") && !tree.contains("litter"));
 		assert_eq!(ui.find(&button("Open the Verily app")).is_ok(), !PHONE);
 		assert_eq!(route().app_link(), format!("verily://approve/{ID}"));
+	}
+
+	#[test]
+	fn a_missing_request_says_so_after_one_look() {
+		for (error, says) in [
+			(
+				FnError::Server("notFound".into()),
+				"We couldn’t find this request",
+			),
+			(
+				FnError::Invalid("invalidRequest".into()),
+				"We couldn’t find this request",
+			),
+			(
+				FnError::Server("down".into()),
+				"We couldn’t open this request.",
+			),
+		] {
+			let asked = Arc::new(AtomicUsize::new(0));
+			let count = asked.clone();
+			let mut ui = tester(move || {
+				let (count, error) = (count.clone(), error.clone());
+				let scope = QueryScope::new(move |_: Args<GetAgentRequest>| {
+					count.fetch_add(1, Ordering::Relaxed);
+					ready(Err(error.clone()))
+				})
+				.with_name("approve.test");
+				load(scope, &route(), &Navigation::new(route()))
+			});
+			for _ in 0..3 {
+				crate::test_runtime::settle();
+				ui.pump();
+			}
+			assert!(ui.tree().contains(says), "{says}: {}", ui.tree());
+			assert_eq!(asked.load(Ordering::Relaxed), 1);
+		}
 	}
 
 	#[test]
@@ -1040,6 +1175,96 @@ mod tests {
 		assert_eq!(sent[0].approval, approval());
 	}
 
+	/// Shows a request that turns from `first` into `last`, over a form that
+	/// was filled in earlier, and says whether the form and the cached draft
+	/// are still there.
+	fn keeps_old_draft(
+		change: &AgentChange,
+		first: AgentRequestStatus,
+		last: AgentRequestStatus,
+	) -> bool {
+		let root = Owner::new();
+		let shown = root.with(|| {
+			RwSignal::new(AgentRequestView {
+				change: change.clone(),
+				..item(first, None)
+			})
+		});
+		let kept = Arc::new(Mutex::new(None));
+		let session = kept.clone();
+		let nav = Navigation::new(route());
+		let mut ui = tester(move || {
+			let client = use_query_client();
+			let store = use_context::<Session>().unwrap().0;
+			let mut session = session.lock().unwrap();
+			if session.is_none() {
+				store.signal("editor.act.saved", || Some("act".to_owned()));
+				store.signal("editor.act.title", || "Old words".to_owned());
+				client.set_query_data(
+					&query_scope::<GetDraft>(),
+					Args::new(GetDraft {
+						action_id: "act".into(),
+					}),
+					agent_change::fixture::draft(),
+				);
+				*session = Some((store, client));
+			}
+			drop(session);
+			answer(&route(), &nav, &shown.get())
+		});
+		shown.update(|item| item.status = last);
+		ui.pump();
+		crate::test_runtime::settle();
+		let (store, client) = kept.lock().unwrap().take().unwrap();
+		let form = store
+			.signal("editor.act.title", String::new)
+			.get_untracked()
+			== "Old words";
+		let cached = client
+			.get_query_data(
+				&query_scope::<GetDraft>(),
+				&Args::new(GetDraft {
+					action_id: "act".into(),
+				}),
+			)
+			.is_some();
+		assert_eq!(form, cached);
+		form
+	}
+
+	#[test]
+	fn a_confirmed_edit_leaves_no_old_draft_to_save_over_it() {
+		use AgentRequestStatus::Confirmed;
+		use AgentRequestStatus::Declined;
+		use AgentRequestStatus::Waiting;
+		let edit = AgentChange::Edit {
+			action_id: "act".into(),
+			revision: 2,
+			current_title: Some("Old words".into()),
+			draft: agent_change::fixture::draft(),
+			publish: false,
+			app_name: None,
+		};
+		assert!(!keeps_old_draft(&edit, Waiting, Confirmed));
+		// Nothing was replaced, or it was and the person has typed since.
+		assert!(keeps_old_draft(&edit, Waiting, Declined));
+		assert!(keeps_old_draft(&edit, Confirmed, Confirmed));
+		let pause = AgentChange::from_json(SHOWN).unwrap();
+		assert!(keeps_old_draft(&pause, Waiting, Confirmed));
+	}
+
+	#[test]
+	fn a_lost_answer_to_a_decline_is_not_a_failure() {
+		for (error, stop) in [
+			(FnError::Network("reset".into()), Stop::Unsure),
+			(FnError::Decode("cut off".into()), Stop::Unsure),
+			(FnError::Server("requestClosed".into()), Stop::Closed),
+			(FnError::Server("down".into()), Stop::Failed),
+		] {
+			assert_eq!(Stop::after_declining(&error), stop, "{error:?}");
+		}
+	}
+
 	#[test]
 	fn a_lost_answer_never_claims_that_nothing_changed() {
 		let l10n = L10n::new(&[]);
@@ -1119,7 +1344,7 @@ mod tests {
 			let nav = Navigation::new(route());
 			let router = nav.clone();
 			let mut ui = tester(move || answer(&route(), &router, &item(status, outcome)));
-			assert!(ui.tree().contains(says), "{says}");
+			assert!(ui.tree().contains(says), "{says}: {}", ui.tree());
 			for absent in ["Confirm", "Decline"] {
 				assert!(ui.find(&button(absent)).is_err());
 			}

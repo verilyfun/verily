@@ -35,6 +35,7 @@ pub(crate) fn details(change: &AgentChange) -> Element {
 		.class("gap-1")
 		.child(chrome::Label(what(change, &l10n)))
 		.child(chrome::Title(title))
+		.children(replaces(change).map(|draft| chrome::Body(l10n.approve_replaces(draft))))
 		.child(chrome::Muted(effect(change, &l10n)));
 	let Some(draft) = change.draft() else {
 		return chrome::Card(seed, Fragment::new().with(heading));
@@ -57,6 +58,15 @@ pub(crate) fn details(change: &AgentChange) -> Element {
 				.map(|schedule| timing(schedule, seed + 3)),
 		)
 		.child(reward(draft, seed + 4))
+}
+
+/// What the draft an edit replaces is called now. Its new title says nothing
+/// about which draft that is.
+fn replaces(change: &AgentChange) -> Option<&str> {
+	match change {
+		AgentChange::Edit { current_title, .. } => current_title.as_deref(),
+		_ => None,
+	}
 }
 
 fn what(change: &AgentChange, l10n: &L10n) -> &'static str {
@@ -501,6 +511,7 @@ mod tests {
 				AgentChange::Edit {
 					action_id: id(),
 					revision: 2,
+					current_title: Some("First words".into()),
 					draft: free.clone(),
 					publish: true,
 					app_name: None,
@@ -546,6 +557,25 @@ mod tests {
 	}
 
 	#[test]
+	fn an_edit_names_the_draft_it_replaces() {
+		let mut edit = AgentChange::Edit {
+			action_id: "act".into(),
+			revision: 2,
+			current_title: None,
+			draft: fixture::draft(),
+			publish: false,
+			app_name: None,
+		};
+		assert!(!edit.is_complete(), "a phone could not name the draft");
+		edit.set_current_title(Some("First words".into()));
+		assert!(edit.is_complete());
+		let ui = tester(move || details(&edit));
+		let tree = ui.tree();
+		assert!(tree.contains("Replaces your draft “First words”"));
+		assert!(tree.contains("Fill a bag of litter"));
+	}
+
+	#[test]
 	fn a_reward_goes_live_only_when_a_funded_draft_is_published() {
 		let publish = |funding| {
 			let mut draft = fixture::draft();
@@ -562,6 +592,7 @@ mod tests {
 		let edit = AgentChange::Edit {
 			action_id: "act".into(),
 			revision: 2,
+			current_title: Some("First words".into()),
 			draft: fixture::draft(),
 			publish: true,
 			app_name: None,
