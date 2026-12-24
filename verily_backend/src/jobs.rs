@@ -262,20 +262,27 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 		}
 	}
 
-	for mut row in AgentRequestRow::query()
+	summary.old_agent_requests = delete_old_agent_requests(db, now).await?;
+	Ok(summary)
+}
+
+async fn delete_old_agent_requests(
+	db: &impl Connection,
+	now: chrono::DateTime<Utc>,
+) -> Result<usize, DbError> {
+	let old = AgentRequestRow::query()
 		.filter(|r| {
 			r.expires_at
 				.lt(now - Duration::days(AGENT_REQUEST_RETENTION_DAYS))
 		})
 		.limit(200)
 		.all(db)
-		.await?
-	{
+		.await?;
+	let count = old.len();
+	for mut row in old {
 		row.delete(db).await?;
-		summary.old_agent_requests += 1;
 	}
-
-	Ok(summary)
+	Ok(count)
 }
 
 const MAX_VERIFICATION_ATTEMPTS: i64 = 3;
