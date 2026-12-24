@@ -178,6 +178,14 @@ pub enum RewardProblem {
 	EscrowNotFound,
 	EscrowMismatch,
 	PoolEnded,
+	/// The server never saw this pool's escrow funded.
+	PoolNotFunded,
+	/// The program would still refuse to close the escrow.
+	EscrowStillOpen,
+	/// The chain still has the escrow, or its close is not finalized yet.
+	EscrowNotClosed,
+	/// The creator already took back what was left.
+	EscrowClosed,
 }
 
 /// What a local check looks for. The label and thresholds come from the server.
@@ -594,7 +602,7 @@ pub struct RewardFundingPlan {
 }
 
 /// The unsigned `EndEarly` transaction. The server already pays only for proof
-/// it had by `expires_at`; the wallet moves the on-chain expiry to match.
+/// it had by [`Self::expires_at`]; the wallet moves the on-chain expiry to match.
 ///
 /// [`Self::unsigned_transaction`] is a base64 v0 wire transaction with the
 /// creator as fee payer and only signer.
@@ -603,7 +611,23 @@ pub struct RewardFundingPlan {
 pub struct RewardEndPlan {
 	pub pool_id: Uuid,
 	pub expires_at: Timestamp,
+	/// When the escrow lets the creator take back what is left, if they sign
+	/// now. Signing later moves it later, so read the escrow after that.
 	pub refund_after: Timestamp,
+	pub unsigned_transaction: String,
+}
+
+/// The unsigned `CloseEscrow` transaction. Building it closes nothing: the pool
+/// is closed once the finalized chain says so.
+///
+/// [`Self::unsigned_transaction`] is a base64 v0 wire transaction with the
+/// creator as fee payer and only signer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewardClosePlan {
+	pub pool_id: Uuid,
+	/// Atoms the vault held, which is what the creator gets back.
+	pub amount: i64,
 	pub unsigned_transaction: String,
 }
 
