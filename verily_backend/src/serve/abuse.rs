@@ -40,7 +40,7 @@ use super::attempts::observed_location;
 use super::attempts::record_decision;
 use super::db;
 use super::name;
-use super::review::is_reviewer;
+use super::review::decided_by_reviewer;
 use crate::schema::AbuseAssessmentRow;
 use crate::schema::Attempt;
 use crate::schema::Evidence;
@@ -187,9 +187,7 @@ pub(super) async fn authorize(
 		return Ok(decisions);
 	}
 	for row in latest.iter().flatten() {
-		if let Some(person) = row.reviewed_by
-			&& is_reviewer(connection, person).await?
-		{
+		if decided_by_reviewer(connection, row).await? {
 			continue;
 		}
 		let blocked = block(connection, gate, row.evidence_id, Phase::ValueAuthorization).await?;

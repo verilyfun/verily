@@ -1747,6 +1747,8 @@ async fn settle_in_transaction(
 		.is_some_and(|limit| action.verified_completions >= limit)
 	{
 		AttemptStatus::CapacityReached
+	} else if super::review::hold_for_payout(connection, backend, attempt, &latest).await? {
+		AttemptStatus::PendingReview
 	} else {
 		if appeal.is_none() {
 			super::moderation::check_safety(connection, attempt).await?;
@@ -1883,7 +1885,7 @@ pub(crate) async fn notify_attempt_outcome(
 /// the server had what the decision rests on. `captured_at` can come from the
 /// phone, and the attempt's own `submitted_at` is when it was first settled.
 /// Read by id: a creator answering an appeal has no general access to proof.
-async fn proof_received_at(
+pub(super) async fn proof_received_at(
 	connection: &impl Read,
 	proofs: &[Id<Evidence>],
 ) -> rpc::Result<Option<DateTime<Utc>>> {
