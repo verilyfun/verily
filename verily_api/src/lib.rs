@@ -1120,6 +1120,9 @@ pub struct QrChallengeView {
 	pub expires_at_unix: i64,
 }
 
+/// How long an upload may start on the address it was given.
+pub const UPLOAD_ADDRESS_SECONDS: u32 = 5 * 60;
+
 /// Presigned private upload target returned by `request_media_upload`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MediaUploadPlan {
