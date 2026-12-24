@@ -37,6 +37,8 @@ use crate::location::LocationFault;
 use crate::model::AttemptOutcome;
 use crate::model::AttemptStatus;
 use crate::model::CaptureWindow;
+use crate::model::PlaceCheck;
+use crate::model::PlaceRetry;
 use crate::model::ProofKind;
 use crate::model::ProofReceipt;
 use crate::movement::{MovementCue, is_ball_skill};
@@ -76,6 +78,8 @@ enum Phase {
 	PluginMissing,
 	/// A place check has no position to send.
 	NoLocation(LocationFault),
+	/// The place check didn't count, and there may be another.
+	CheckAgain(PlaceRetry),
 	Failed,
 	Finished(AttemptOutcome),
 }
@@ -84,7 +88,11 @@ impl Phase {
 	fn can_start(&self) -> bool {
 		matches!(
 			self,
-			Self::Ready | Self::Failed | Self::NoLocation(_) | Self::PluginMissing
+			Self::Ready
+				| Self::Failed
+				| Self::NoLocation(_)
+				| Self::CheckAgain(_)
+				| Self::PluginMissing
 		)
 	}
 
@@ -180,6 +188,37 @@ fn binding_finished(
 			});
 		}
 	}
+}
+
+/// The server used up the window of a check that didn't count.
+fn check_again(
+	phase: RwSignal<Phase>,
+	active_window: RwSignal<Option<CaptureWindow>>,
+	retry: PlaceRetry,
+) {
+	if phase.try_get() == Some(Phase::Working) {
+		active_window.set(None);
+		phase.set(Phase::CheckAgain(retry));
+	}
+}
+
+/// Why a place check didn't count, and what to do about it.
+#[component]
+fn CheckAgainNote(retry: PlaceRetry) -> Element {
+	let l10n = use_l10n();
+	let (reason, left) = match retry {
+		PlaceRetry::OutsideArea { checks_left } => (
+			l10n.proof_reason_outside_area(),
+			Some(l10n.capture_checks_left(i64::from(checks_left))),
+		),
+		PlaceRetry::NotPrecise => (l10n.proof_reason_location_not_precise(), None),
+		PlaceRetry::TooOld => (l10n.proof_reason_location_too_old(), None),
+		PlaceRetry::PhoneClock => (l10n.proof_reason_phone_clock(), None),
+	};
+	View()
+		.class(theme::STACK)
+		.child(chrome::Body(reason).aria_live(Live::Polite))
+		.children(left.map(chrome::Muted))
 }
 
 /// The capture screen for one requirement.
@@ -356,7 +395,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let submit_location = mutation(
 		&format!("{key}.submit_location"),
 		mutation_scope::<SubmitLocationProof>()
-			.with_on_success_async(move |args| attest_stored(args.data, args.client))
+			.with_on_success_async(move |args| async move {
+				match args.data {
+					PlaceCheck::Stored(receipt) => attest_stored(receipt, args.client).await,
+					PlaceCheck::Again(retry) => check_again(phase, active_window, retry),
+				}
+			})
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
@@ -506,7 +550,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		_ => None,
 	};
 	let start_label = match phase.get() {
-		Phase::PluginMissing | Phase::NoLocation(_) | Phase::Failed => l10n.dialog_retry(),
+		Phase::PluginMissing | Phase::NoLocation(_) | Phase::CheckAgain(_) | Phase::Failed => {
+			l10n.dialog_retry()
+		}
 		_ if word.is_some() => l10n.capture_record_start(),
 		_ => l10n.action_start(),
 	};
@@ -546,9 +592,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						chrome::Heading(l10n.capture_review_title(), None)
 					}
 					Phase::Finished(outcome) => return outcome_page(route, navigation, outcome),
-					Phase::Ready | Phase::PluginMissing | Phase::NoLocation(_) | Phase::Failed => {
-						chrome::Heading(l10n.action_your_proof(), None)
-					}
+					Phase::Ready
+					| Phase::PluginMissing
+					| Phase::NoLocation(_)
+					| Phase::CheckAgain(_)
+					| Phase::Failed => chrome::Heading(l10n.action_your_proof(), None),
 				})
 				.with(coaching)
 				.with(motion.map(|target| chrome::Title(crate::live::motion_target(target))))
@@ -644,13 +692,17 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					)
 				}))
 				.with(
-					matches!(phase.get(), Phase::Failed | Phase::NoLocation(_))
-						.then(|| chrome::Title(l10n.capture_problem_title())),
+					matches!(
+						phase.get(),
+						Phase::Failed | Phase::NoLocation(_) | Phase::CheckAgain(_)
+					)
+					.then(|| chrome::Title(l10n.capture_problem_title())),
 				)
 				.with(match phase.get() {
 					Phase::NoLocation(fault) => {
 						Some(chrome::Body(fault.message(&l10n)).aria_live(Live::Polite))
 					}
+					Phase::CheckAgain(retry) => Some(CheckAgainNote(retry)),
 					_ => None,
 				})
 				.with(
@@ -1112,6 +1164,81 @@ mod tests {
 		tester
 			.tap(&Finder::aria_role(AriaRole::Button, "Try again"))
 			.unwrap();
+		assert_eq!(
+			client
+				.mutation_states(&mutation_scope::<BeginCapture>())
+				.len(),
+			1
+		);
+	}
+
+	#[test]
+	fn a_check_that_did_not_count_closes_its_window_and_offers_another() {
+		crate::test_runtime::install();
+		Owner::new().with(|| {
+			let retry = PlaceRetry::OutsideArea { checks_left: 4 };
+			let window = RwSignal::new(Some(CaptureWindow {
+				attempt_id: "attempt1".into(),
+				requirement_id: "milestone2".into(),
+				challenge: "challenge".into(),
+				spoken_word: None,
+				kind: ProofKind::Presence,
+				motion: None,
+				motion_duration_ms: None,
+				movement_kind: None,
+				target_repetitions: None,
+			}));
+			let phase = RwSignal::new(Phase::Working);
+			check_again(phase, window, retry);
+			assert_eq!(phase.get(), Phase::CheckAgain(retry));
+			assert_eq!(window.get(), None);
+			// A late answer doesn't disturb what the screen shows by then.
+			phase.set(Phase::Ready);
+			check_again(phase, window, retry);
+			assert_eq!(phase.get(), Phase::Ready);
+		});
+
+		let outside = "Your phone puts you outside this action's area. Move closer to the pin, \
+		               into the open if you can, then try again.";
+		for (retry, reason, left) in [
+			(
+				PlaceRetry::OutsideArea { checks_left: 4 },
+				outside,
+				Some("You can check in 4 more times."),
+			),
+			(
+				PlaceRetry::OutsideArea { checks_left: 1 },
+				outside,
+				Some("You can check in 1 more time."),
+			),
+			(
+				PlaceRetry::NotPrecise,
+				"Your location wasn't precise enough. Step outside or near a window and try again.",
+				None,
+			),
+		] {
+			let owner = Owner::new();
+			let note = WidgetTester::new(
+				move || {
+					owner.with(|| {
+						crate::l10n::L10n::new(&[]).provide();
+						CheckAgainNote(retry)
+					})
+				},
+				320.0,
+				600.0,
+			)
+			.unwrap();
+			assert!(note.find(&Finder::text(reason)).is_ok(), "{retry:?}");
+			assert_eq!(note.tree().contains("more time"), left.is_some());
+			assert!(left.is_none_or(|left| note.find(&Finder::text(left)).is_ok()));
+		}
+
+		let (_, client) = press_twice(
+			Phase::CheckAgain(PlaceRetry::NotPrecise),
+			Some(ProofKind::Presence),
+			"Try again",
+		);
 		assert_eq!(
 			client
 				.mutation_states(&mutation_scope::<BeginCapture>())
