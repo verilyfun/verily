@@ -1,8 +1,13 @@
 # Deploys `main` to LeptosKit Cloud once its checks have passed.
 #
-# A merge runs `ci` on `main`; when that succeeds, this workflow ships the
-# same commit to the `production` environment of the cloud project named in
+# A merge runs `ci` on `main`; when that succeeds, this workflow ships the tip
+# of `main` to the `production` environment of the cloud project named in
 # leptoskit.toml. A failed deployment leaves the version before it serving.
+#
+# Whatever started it, a run deploys the newest commit and only if that one's
+# checks passed. So neither a run by hand nor a rerun of an older commit's
+# checks ships something unchecked or out of date, and a rerun that takes the
+# place of a waiting deployment does that deployment's work.
 #
 # `LEPTOSKIT_CLOUD_TOKEN` is a secret of the GitHub environment `production`,
 # which only `main` may use: a cloud API token bound to this one project, with
@@ -19,12 +24,8 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  group: deploy-production
-  # A second merge waits for the deployment under way, and only the newest
-  # waits.
-  cancel-in-progress: false
+  # Reads whether the commit's checks passed.
+  actions: read
 
 jobs:
   production:
@@ -39,39 +40,50 @@ jobs:
           github.event.workflow_run.head_repository.full_name == github.repository
         )
       )
+    # A second merge waits for the deployment under way, and only the newest
+    # waits. On the job rather than the workflow, so a run that the condition
+    # above skips takes nobody's place.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     # The cloud gives one build an hour.
     timeout-minutes: 90
     environment: production
-    env:
-      COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ env.COMMIT }}
-          persist-credentials: false
-
-      - name: Skip a commit that main has moved past
+      - name: Find the newest commit whose checks passed
         id: head
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tip="$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)"
-          if [ "$tip" = "$COMMIT" ]; then
-            echo "current=true" >> "$GITHUB_OUTPUT"
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          passed="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f status=success -f head_sha="$tip" --jq .total_count)"
+          if [ "$passed" -gt 0 ]; then
+            echo "commit=$tip" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "::error::the checks of $tip, the tip of main, haven't passed, so it isn't deployed."
+            exit 1
           else
-            echo "::notice::$COMMIT is no longer the tip of main. $tip deploys once its own checks pass."
-            echo "current=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::the checks of $tip, the tip of main, haven't passed yet. It deploys once they do."
           fi
 
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.head.outputs.commit
+        with:
+          ref: ${{ steps.head.outputs.commit }}
+          persist-credentials: false
+
       - name: Install the pinned LeptosKit CLI
-        if: steps.head.outputs.current == 'true'
+        if: steps.head.outputs.commit
         run: |
           tool/install_leptoskit_cli.sh "$RUNNER_TEMP/leptoskit"
           echo "$RUNNER_TEMP/leptoskit" >> "$GITHUB_PATH"
 
       - name: Deploy to LeptosKit Cloud
-        if: steps.head.outputs.current == 'true'
+        if: steps.head.outputs.commit
         shell: bash
         env:
           LEPTOSKIT_CLOUD_TOKEN: ${{ secrets.LEPTOSKIT_CLOUD_TOKEN }}

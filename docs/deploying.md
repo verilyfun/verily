@@ -9,16 +9,17 @@ the cloud holds the secrets.
 
 1. A push to `main` runs the [`ci`](../.github/workflows/ci.yml) workflow.
 2. When every job passes, [`deploy`](../.github/workflows/deploy.yml) checks
-   out the same commit and runs `lk cloud deploy --environment production`.
-   A commit that `main` has already moved past is skipped, because the newer
-   one deploys once its own checks pass.
+   out the tip of `main` and runs `lk cloud deploy --environment production`.
+   It deploys nothing when that commit's own checks haven't passed yet, because
+   it runs again once they do.
 3. The cloud builds the [`Dockerfile`](../Dockerfile), starts the new version
    beside the old one, and moves traffic once `/readyz` answers. The new
    version applies any database migrations as it starts.
 
 A deployment that fails to build or start leaves the version before it
 serving, and the workflow run turns red. To deploy the tip of `main` again by
-hand, run the `deploy` workflow from the repository's Actions tab.
+hand, run the `deploy` workflow from the repository's Actions tab. It refuses
+a commit whose checks haven't passed.
 
 Two versions share the database for a short time in every rollout, so a
 migration must keep the version before it working. Remove a column or table
