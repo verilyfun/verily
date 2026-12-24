@@ -275,15 +275,9 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, viewer.uuid())
 		.await
 		.map_err(into_rpc)?;
-	let offered = offered_reward(&opportunity, Utc::now());
-	// Only its creator sees a reward that is still waiting for its escrow. One
-	// that has ended is not waiting for anything.
-	let needs_funding = opportunity.reward.as_ref().is_some_and(|reward| {
-		matches!(
-			reward.status,
-			RewardPoolStatus::Draft | RewardPoolStatus::AwaitingFunding
-		)
-	});
+	let now = Utc::now();
+	let offered = offered_reward(&opportunity, now);
+	let (rewarded, funded) = reward_state(&opportunity, now);
 	Ok(ActionDetail {
 		id: action.id.to_string(),
 		title: action.title.clone(),
@@ -307,8 +301,8 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 			})
 			.collect(),
 		reward_label: reward_label(offered),
-		rewarded: offered.is_some() || needs_funding,
-		funded: offered.is_some(),
+		rewarded,
+		funded,
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
 		payouts_remaining: offered.map(|reward| reward.payouts_remaining),
 	})
@@ -370,11 +364,12 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, creator.uuid())
 			.await
 			.map_err(into_rpc)?;
+		let (rewarded, funded) = reward_state(&opportunity, Utc::now());
 		rows.push(DraftRow {
 			id: action.id.to_string(),
 			title: action.title.clone(),
-			rewarded: opportunity.reward.is_some(),
-			funded: escrow_funded(&opportunity),
+			rewarded,
+			funded,
 			live: action.status == name(&ActionDefinitionStatus::Active),
 			paused: action.status == name(&ActionDefinitionStatus::Paused),
 		});
@@ -409,11 +404,12 @@ pub async fn pause_action(
 	let opportunity = store::opportunity(cx.tx(), &backend.rewards, &action, creator.uuid())
 		.await
 		.map_err(into_rpc)?;
+	let (rewarded, funded) = reward_state(&opportunity, Utc::now());
 	Ok(DraftRow {
 		id: action.id.to_string(),
 		title: action.title,
-		rewarded: opportunity.reward.is_some(),
-		funded: escrow_funded(&opportunity),
+		rewarded,
+		funded,
 		live: action.status == name(&ActionDefinitionStatus::Active),
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
 	})
@@ -563,11 +559,14 @@ pub async fn publish_action(
 	)
 	.await
 	{
-		Ok(published) => Ok(PublishOutcome {
-			published: published.status == ActionDefinitionStatus::Active,
-			rewarded: published.reward.is_some(),
-			funded: escrow_funded(&published),
-		}),
+		Ok(published) => {
+			let (rewarded, funded) = reward_state(&published, Utc::now());
+			Ok(PublishOutcome {
+				published: published.status == ActionDefinitionStatus::Active,
+				rewarded,
+				funded,
+			})
+		}
 		Err(RewardsError::Authoring(ActionAuthoringProblem::RewardNotFunded)) => {
 			Ok(PublishOutcome {
 				published: false,
@@ -1015,17 +1014,20 @@ fn reward_label(offered: Option<&RewardSummary>) -> String {
 		.unwrap_or_default()
 }
 
-/// Whether the action's reward sits in an escrow the server read from chain
-/// state. An action without a reward has no escrow and is not "funded".
+/// `(rewarded, funded)` at `now`, as every view of an action says it.
 ///
-/// This is the creator's answer, and it stays true after the reward expires:
-/// the escrow is still there, and must not be funded again. What participants
-/// see is [`offered_reward`].
-fn escrow_funded(opportunity: &ActionOpportunity) -> bool {
-	opportunity
-		.reward
-		.as_ref()
-		.is_some_and(|reward| reward.status == RewardPoolStatus::Funded)
+/// A reward is named while it is offered, and to its creator while it still
+/// waits for its escrow. One that has ended is neither, however it ended: its
+/// escrow may still be there, and nothing may ask to fund it again.
+fn reward_state(opportunity: &ActionOpportunity, now: chrono::DateTime<Utc>) -> (bool, bool) {
+	let funded = offered_reward(opportunity, now).is_some();
+	let needs_funding = opportunity.reward.as_ref().is_some_and(|reward| {
+		matches!(
+			reward.status,
+			RewardPoolStatus::Draft | RewardPoolStatus::AwaitingFunding
+		)
+	});
+	(funded || needs_funding, funded)
 }
 
 /// Snap even a custom client's search to the public grid.
@@ -1151,13 +1153,20 @@ mod tests {
 		assert_eq!(reward_label(offered), "2.5 USDC");
 		for now in [end, end + tick] {
 			assert!(offered_reward(&funded, now).is_none());
-			assert!(
-				escrow_funded(&funded),
-				"the creator's escrow is still there"
-			);
+			assert_eq!(reward_state(&funded, now), (false, false));
 		}
-		for status in ["draft", "awaitingFunding", "ended", "closed"] {
-			assert!(offered_reward(&action(status), end - tick).is_none());
+		assert_eq!(reward_state(&funded, end - tick), (true, true));
+		for (status, needs_funding) in [
+			("draft", true),
+			("awaitingFunding", true),
+			("ended", false),
+			("closed", false),
+		] {
+			let action = action(status);
+			assert!(offered_reward(&action, end - tick).is_none());
+			for now in [end - tick, end] {
+				assert_eq!(reward_state(&action, now), (needs_funding, false));
+			}
 		}
 		assert_eq!(reward_label(None), "");
 	}

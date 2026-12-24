@@ -16,6 +16,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chrono::Duration;
 use chrono::Utc;
+use leptoskit_db::Db;
+use leptoskit_db::Read as _;
+use leptoskit_db::Statement;
 use solana_kit_core::Address;
 use solana_kit_core::crypto::Keypair;
 use solana_kit_core::transaction::Transaction;
@@ -748,7 +751,7 @@ async fn received_at(world: &World, attempt: &str) -> chrono::DateTime<Utc> {
 }
 
 #[tokio::test]
-async fn an_expired_reward_is_not_offered_and_its_creator_still_sees_it_funded() {
+async fn an_expired_reward_is_not_offered_and_stays_locked_for_its_creator() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
 	let bea = world.person("bea@example.com").await;
@@ -805,7 +808,7 @@ async fn an_expired_reward_is_not_offered_and_its_creator_still_sees_it_funded()
 	// The escrow is still the creator's and still locked: nothing they see may
 	// suggest funding it again.
 	let mine = world.call(&ada.identity, ListMyActions {}).await.unwrap();
-	assert!(mine[0].live && mine[0].rewarded && mine[0].funded);
+	assert!(mine[0].live && !mine[0].rewarded && !mine[0].funded);
 	let draft = reload(&world, &ada, &action).await;
 	assert_eq!(draft.reward_amount, "2.5");
 	assert_eq!(draft.schedule.unwrap().funding, DraftFunding::Locked);
@@ -830,7 +833,100 @@ async fn an_expired_reward_is_not_offered_and_its_creator_still_sees_it_funded()
 			)
 			.await
 			.unwrap();
-		assert!(row.rewarded && row.funded);
+		assert!(!row.rewarded && !row.funded);
+	}
+}
+
+/// `(rewarded, funded)` as the creator's list and the action's own screen say
+/// it, which is always the same.
+async fn reward_state(world: &World, creator: &Person, action: &str) -> (bool, bool) {
+	let listed = world
+		.call(&creator.identity, ListMyActions {})
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|row| row.id == action)
+		.unwrap();
+	let shown = detail(world, creator, action).await;
+	assert_eq!(
+		(listed.rewarded, listed.funded),
+		(shown.rewarded, shown.funded)
+	);
+	(listed.rewarded, listed.funded)
+}
+
+#[tokio::test]
+async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let publish = async |action: &str| {
+		let action_id = action.to_owned();
+		world
+			.call(&ada.identity, PublishAction { action_id })
+			.await
+			.unwrap()
+	};
+	let pause = async |action: &str, paused| {
+		let action_id = action.to_owned();
+		let row = world
+			.call(&ada.identity, PauseAction { action_id, paused })
+			.await
+			.unwrap();
+		(row.rewarded, row.funded)
+	};
+
+	let needs_funding = (true, false);
+	let draft = world
+		.call(
+			&ada.identity,
+			SaveAction {
+				draft: rewarded_draft("Fund me first"),
+			},
+		)
+		.await
+		.unwrap()
+		.id;
+	assert_eq!(reward_state(&world, &ada, &draft).await, needs_funding);
+	world
+		.call(
+			&ada.identity,
+			PrepareRewardFunding {
+				action_id: draft.clone(),
+				creator_wallet: Address::from_bytes(WALLET).to_string(),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(reward_state(&world, &ada, &draft).await, needs_funding);
+	let refused = publish(&draft).await;
+	assert!(!refused.published && !refused.is_live());
+	assert_eq!((refused.rewarded, refused.funded), needs_funding);
+
+	// Ended early, or past its end: either way there is nothing left to fund.
+	for early in [true, false] {
+		let action = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+		let offered = (true, true);
+		assert_eq!(reward_state(&world, &ada, &action).await, offered);
+		assert_eq!(pause(&action, true).await, offered);
+		let live = publish(&action).await;
+		assert!(live.is_live());
+		assert_eq!((live.rewarded, live.funded), offered);
+
+		if early {
+			end_reward(&world, &ada, &action).await;
+		} else {
+			change_pool(&world, &action, |pool| {
+				pool.expires_at = Utc::now() - Duration::seconds(1);
+			})
+			.await;
+		}
+		let over = (false, false);
+		assert_eq!(reward_state(&world, &ada, &action).await, over, "{early}");
+		assert_eq!(pause(&action, true).await, over);
+		// The action goes live again without a reward, and says that it did.
+		let live = publish(&action).await;
+		assert!(live.is_live());
+		assert_eq!((live.rewarded, live.funded), over);
 	}
 }
 
@@ -887,6 +983,93 @@ async fn proof_received_before_an_early_end_is_paid_when_it_is_accepted() {
 		.await
 		.unwrap();
 	assert_eq!(payouts(&world, &attempt).await[0].status, "releasing");
+}
+
+/// The end reads the pool before a reservation commits, and saves the whole row
+/// after it. The mutation is serializable, so Postgres refuses that save and
+/// the operation runs again, instead of giving the same index out twice.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_early_end_test with PostGIS"]
+async fn postgres_an_end_keeps_the_index_a_reservation_takes_meanwhile() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let parsed = url::Url::parse(&url).unwrap();
+	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
+	assert_eq!(parsed.path(), "/verily_early_end_test");
+	assert!(parsed.query().is_none());
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(
+		db.applied_migrations().await.unwrap(),
+		Vec::<String>::new(),
+		"use a fresh test database"
+	);
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let world = world_on(db);
+	let ada = world.person("ada@example.com").await;
+	let (action, _, _) = funded_action(&world, &ada, "End the reward").await;
+	let pool = pool_row(&world, &action).await.chain_pool_id;
+	let in_time = Utc::now();
+	let (attempt, account) = (Uuid::new_v4(), Uuid::new_v4());
+
+	let tx = world.db.begin().await.unwrap();
+	verily_rewards::store::reserve_payout(&tx, &world.rewards, pool, attempt, account, in_time)
+		.await
+		.unwrap();
+	// Commit only once Postgres has the end waiting for the pool.
+	let commit = async {
+		tokio::time::timeout(std::time::Duration::from_secs(30), async {
+			while tx
+				.fetch(Statement::new(
+					"SELECT 1 FROM pg_locks WHERE NOT granted
+					 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1",
+					vec![],
+				))
+				.await
+				.unwrap()
+				.is_empty()
+			{
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("the end must wait for the reservation");
+		tx.commit().await.unwrap();
+	};
+	let (plan, ()) = tokio::join!(end_reward(&world, &ada, &action), commit);
+	let stored = pool_row(&world, &action).await;
+	assert_eq!(
+		(stored.status.as_str(), stored.payouts_reserved),
+		("ended", 1)
+	);
+
+	// Proof from before the end, settled after it, takes the next index.
+	let next = verily_rewards::store::reserve_payout(
+		&world.db,
+		&world.rewards,
+		pool,
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		in_time,
+	)
+	.await
+	.unwrap();
+	assert_eq!(next.payout_index, 1);
+	assert_invalid(
+		world
+			.call(
+				&ada.identity,
+				EndRewardEarly {
+					action_id: action.clone(),
+				},
+			)
+			.await,
+		"poolEnded",
+	);
+	let stored = pool_row(&world, &action).await;
+	assert_eq!(stored.payouts_reserved, 2);
+	assert_eq!(stored.expires_at, plan.expires_at);
+	assert_eq!(stored.refund_after, plan.refund_after);
 }
 
 #[tokio::test]
