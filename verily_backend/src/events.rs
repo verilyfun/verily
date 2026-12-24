@@ -53,6 +53,11 @@ pub(crate) const QUEUE: &str = "webhooks";
 /// this stays well below [`crate::jobs::WORKERS`].
 pub(crate) const CONCURRENCY: usize = 8;
 
+/// Below every other job. A worker looks for its next job among the few that
+/// come first, so a long line of events must stand behind the rest, or free
+/// workers would see only events they may not start yet.
+pub(crate) const PRIORITY: i32 = -1;
+
 /// Calls an event gets before Verily gives up. The waits between them double
 /// from 30 seconds to two hours, about eight hours in all.
 const MAX_CALLS: i64 = 12;
@@ -438,6 +443,7 @@ pub(crate) async fn send_events(cx: &rpc::JobCx) -> rpc::Result<()> {
 	for row in queued {
 		// The key makes this a no-op for an event whose job is still waiting.
 		cx.enqueue(DeliverEvent { event_id: row.id })
+			.priority(PRIORITY)
 			.key(format!("partner-event:{}", row.id))
 			.await?;
 	}
