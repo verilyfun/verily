@@ -4058,9 +4058,22 @@
   "@moderationClearCase": {
     "description": "Clears the case without removing the reported item."
   },
+  "moderationHeld": "On hold until this is decided.",
+  "@moderationHeld": {
+    "description": "Shown to a reviewer when the reported item is out of use while the case is open."
+  },
   "moderationMarkRemoved": "Mark as removed",
   "@moderationMarkRemoved": {
     "description": "Records a removal decision for the reported item."
+  },
+  "moderationReason": "{reason, select, spam{Spam} harassment{Harassment} hate{Hate} sexual_exploitation{Sexual exploitation} child_safety{Child safety} violence{Violence} self_harm{Self-harm} dangerous_activity{Dangerous activity} privacy{Privacy} fraud{Fraud} other{Something else}}",
+  "@moderationReason": {
+    "description": "Why a reported item was reported, shown to a reviewer.",
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
   },
   "appealsTitle": "Appeals on your actions",
   "@appealsTitle": {
