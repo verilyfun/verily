@@ -126,6 +126,9 @@ stateDiagram-v2
   `confirmMediaUpload`. Confirmation queues a durable verification job in the
   same transaction as the evidence and returns `status: null` while the attempt
   is `verifying`.
+  When a step gets no answer, the app keeps the recording and offers to send it
+  again, from the step that failed, because each step can be repeated. It asks
+  for a new recording only when the server refuses this one.
 - **Completion.** `completeAttempt` checks that every required proof has an
   accepted latest decision, ranks the completion, enforces capacity, and
   reserves any payout. For media, the verification worker calls the same
