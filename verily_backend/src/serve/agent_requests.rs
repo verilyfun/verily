@@ -34,7 +34,9 @@ use verily_api::AgentRequestView;
 use verily_api::DraftInput;
 use verily_api::PhoneApproval;
 use verily_api::PublishOutcome;
+use verily_rewards::schema::RewardPoolRow;
 use verily_shared::ActionDefinitionStatus;
+use verily_shared::RewardPoolStatus;
 use verily_verification::play_integrity::DeviceIntegrityVerdict;
 
 use super::Backend;
@@ -154,7 +156,7 @@ pub async fn confirm_agent_request(
 	if !change.is_complete() {
 		return Err(rpc::Error::invalid("incompleteChange"));
 	}
-	if is_outdated(cx.tx(), account, &change).await? {
+	if is_outdated(cx.tx(), account, &change).await? || is_locked(cx.tx(), &change).await? {
 		close(cx, &row, OUTDATED, now).await?;
 		OUTDATED.clone_into(&mut row.status);
 		return view(&row, now);
@@ -359,8 +361,10 @@ impl rpc::Operation for Propose {
 			Some(id) => Some(owned_action(cx.tx(), account, parse_id(id)?).await?),
 			None => None,
 		};
-		self.change
-			.set_current_title(action.as_ref().map(|action| action.title.clone()));
+		if let Some(action) = &action {
+			self.change
+				.set_action(action.id.to_string(), action.title.clone());
+		}
 		if !self.change.is_complete() {
 			return Err(rpc::Error::invalid("incompleteChange"));
 		}
@@ -543,6 +547,23 @@ async fn is_outdated(
 	let action = owned_action(connection, account, parse_id(action_id)?).await?;
 	Ok(action.status != name(&expected)
 		|| revision.is_some_and(|revision| action.revision != revision))
+}
+
+/// Whether the person began funding the draft's reward, which locks the draft
+/// for good without giving it a new revision. An agent that asks after that is
+/// told so by the save itself.
+async fn is_locked(connection: &impl Read, change: &AgentChange) -> rpc::Result<bool> {
+	let AgentChange::Edit { action_id, .. } = change else {
+		return Ok(false);
+	};
+	let action = Id::<ActionRow>::from_uuid(parse_id(action_id)?);
+	let editable = name(&RewardPoolStatus::Draft);
+	RewardPoolRow::query()
+		.filter(|pool| pool.action_id.eq(action) & pool.status.ne(editable))
+		.count(connection)
+		.await
+		.map(|locked| locked > 0)
+		.map_err(db)
 }
 
 /// Requests that still wait come first and are never cut off: agents can make

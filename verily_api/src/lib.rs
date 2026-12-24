@@ -641,10 +641,24 @@ impl AgentChange {
 		}
 	}
 
-	/// Names the draft an edit replaces, as it is called now.
-	pub fn set_current_title(&mut self, title: Option<String>) {
-		if let Self::Edit { current_title, .. } = self {
-			*current_title = title;
+	/// Fills in what the server knows about the action this changes: the id as
+	/// the server writes it, and what the action is called now.
+	pub fn set_action(&mut self, id: String, now_called: String) {
+		match self {
+			Self::Create { .. } => {}
+			Self::Edit {
+				action_id,
+				current_title,
+				..
+			} => {
+				*action_id = id;
+				*current_title = Some(now_called);
+			}
+			Self::Publish { action_id, .. } => *action_id = id,
+			Self::Pause { action_id, title } | Self::Resume { action_id, title } => {
+				*action_id = id;
+				*title = now_called;
+			}
 		}
 	}
 
@@ -1237,6 +1251,17 @@ impl std::fmt::Debug for AppLinkRedirect {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_server_names_the_action_a_change_is_about() {
+		let pause = |id: &str, title: &str| AgentChange::Pause {
+			action_id: id.into(),
+			title: title.into(),
+		};
+		let mut change = pause("ACT", "First words");
+		change.set_action("act".into(), "Better words".into());
+		assert_eq!(change, pause("act", "Better words"));
+	}
 
 	#[test]
 	fn older_funded_actions_have_unknown_availability() {

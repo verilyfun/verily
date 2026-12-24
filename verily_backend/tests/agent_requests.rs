@@ -55,6 +55,7 @@ use verily_backend::schema::AgentRequestRow;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewAgentRequestRow;
 use verily_rewards::RewardsHandle;
+use verily_rewards::schema::RewardPoolRow;
 
 const EVERY_TOOL: [&str; 14] = [
 	"check_action",
@@ -546,6 +547,80 @@ async fn the_phone_reads_which_app_confirms_the_proof() {
 }
 
 #[tokio::test]
+async fn an_edit_is_out_of_date_once_the_reward_is_being_funded() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let example = guide_example(&world, &ada).await;
+	let proposed = world.tool(&ada, "propose_new_action", example).await;
+	let saved = world
+		.approve(&ada, &mut iphone, &request_id(&proposed))
+		.await;
+	let action = saved.action_id.unwrap();
+	let mine = world
+		.tool(&ada, "get_my_action", json!({"action_id":action}))
+		.await;
+	let mut edited = mine["draft"].clone();
+	edited["title"] = json!("Better words");
+	let edit = json!({
+		"action_id":action, "revision":mine["revision"], "draft":edited, "publish":false
+	});
+	let waiting = world.tool(&ada, "propose_draft_edit", edit.clone()).await;
+
+	// Preparing the escrow locks the draft without giving it a new revision.
+	let db = world.app.db.system("start funding in a test");
+	RewardPoolRow::update()
+		.filter(|pool| pool.creator_id.eq(ada.signed_in.account.uuid()))
+		.set(|pool| pool.status, "awaitingFunding".to_owned())
+		.run(&db)
+		.await
+		.unwrap();
+	let before = world.actions().await;
+	assert_eq!(before[0].revision, mine["revision"]);
+	let outdated = world
+		.approve(&ada, &mut iphone, &request_id(&waiting))
+		.await;
+	assert_eq!(outdated.status, AgentRequestStatus::Outdated);
+	assert_eq!(world.actions().await[0].title, before[0].title);
+	let refusal = world.refusal(&ada, "propose_draft_edit", edit).await;
+	assert!(refusal.contains("being funded"), "{refusal}");
+}
+
+#[tokio::test]
+async fn an_action_keeps_one_id_however_the_agent_writes_it() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let id = world.propose(&ada, draft("First words"), false).await;
+	let action = world
+		.approve(&ada, &mut iphone, &id)
+		.await
+		.action_id
+		.unwrap();
+	let shouted = action.to_uppercase();
+	assert_ne!(shouted, action);
+
+	let mine = world
+		.tool(&ada, "get_my_action", json!({"action_id":shouted}))
+		.await;
+	assert_eq!(mine["action_id"], action);
+	assert_eq!(mine["url"], format!("{ORIGIN}/actions/{action}"));
+	let edit = json!({
+		"action_id":shouted, "revision":mine["revision"],
+		"draft":draft("Better words"), "publish":false
+	});
+	for (tool, arguments) in [
+		("propose_draft_edit", edit),
+		("propose_publish", json!({"action_id":shouted})),
+	] {
+		let proposed = world.tool(&ada, tool, arguments).await;
+		let confirmation = world.begin(&ada, &request_id(&proposed)).await;
+		let change = AgentChange::from_json(&confirmation.change_json).unwrap();
+		assert_eq!(change.action_id(), Some(&action), "{tool}");
+	}
+}
+
+#[tokio::test]
 async fn finished_requests_never_push_out_one_that_waits() {
 	let world = World::new().await;
 	let ada = world.person("ada@example.com").await;
@@ -959,7 +1034,9 @@ async fn an_agent_edits_publishes_pauses_and_resumes_through_the_phone() {
 	assert_eq!(shown["current_title"], "First words");
 	let mut unnamed = AgentChange::from_json(&confirmation.change_json).unwrap();
 	assert!(unnamed.is_complete());
-	unnamed.set_current_title(None);
+	if let AgentChange::Edit { current_title, .. } = &mut unnamed {
+		*current_title = None;
+	}
 	assert!(
 		!unnamed.is_complete(),
 		"a phone would not say what it replaces"
