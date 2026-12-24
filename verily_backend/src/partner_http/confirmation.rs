@@ -19,24 +19,24 @@ use crate::schema::VerilyAppRow;
 use crate::serve::external::ConfirmationReceipt;
 use receipt::StoredRejection;
 
-/// The largest confirmation body accepted, read by hand after the App is
-/// charged so a body the App gets wrong still spends its slot.
+/// The largest body accepted, read by hand after the App is charged so a
+/// body the App gets wrong still spends its slot.
 pub(super) const MAX_BODY_BYTES: usize = 16 * 1024;
 
-/// Authenticated deliveries one App may make in [`RATE_WINDOW`], shared by
-/// every key it holds.
+/// Confirmations and action writes one App may make in [`RATE_WINDOW`],
+/// together, shared by every key it holds.
 const RATE_LIMIT: i64 = 120;
 
-/// The fixed window a confirmation budget is measured over.
+/// The fixed window an App's budget is measured over.
 const RATE_WINDOW: Duration = Duration::minutes(1);
 
 /// How often a budget transaction that loses its race is restarted before
 /// the delivery is refused rather than counted.
 const RATE_ATTEMPTS: usize = 8;
 
-/// What one authenticated delivery may do with its App's budget.
+/// What one authenticated request may do with its App's budget.
 pub(super) enum Budget {
-	/// A slot was taken, so the delivery may proceed.
+	/// A slot was taken, so the request may proceed.
 	Charged,
 	/// The App has used its window, and may try again in this many seconds.
 	Limited(u32),
@@ -73,7 +73,7 @@ fn attempt_id<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Uuid>, D::Error
 	Ok(Some(id))
 }
 
-fn event_time<'de, D: Deserializer<'de>>(de: D) -> Result<DateTime<Utc>, D::Error> {
+pub(super) fn event_time<'de, D: Deserializer<'de>>(de: D) -> Result<DateTime<Utc>, D::Error> {
 	let value = String::deserialize(de)?;
 	// Chrono also accepts a space, lowercase separators, leap seconds and
 	// arbitrary fractions. Reject those before normalizing to UTC microseconds.
@@ -105,16 +105,35 @@ pub(super) fn fresh_timestamp(headers: &HeaderMap) -> bool {
 			.is_some_and(|sent| (Utc::now() - sent).abs() <= Duration::minutes(5))
 }
 
+/// The refusal for a request without one current `Verily-Timestamp`.
+pub(super) fn invalid_timestamp() -> Response {
+	problem(
+		StatusCode::UNAUTHORIZED,
+		"invalid_timestamp",
+		"Send a current Verily-Timestamp in Unix seconds.",
+	)
+}
+
+/// The key an App names its action by, both to create it and to confirm it.
+pub(super) fn valid_action_key(key: &str) -> bool {
+	(3..=64).contains(&key.len())
+		&& !key.starts_with('-')
+		&& !key.ends_with('-')
+		&& key
+			.bytes()
+			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 pub(super) fn problem(status: StatusCode, code: &str, message: &str) -> Response {
 	(status, Json(json!({"error": code, "message": message}))).into_response()
 }
 
-/// Spends one slot of the App's confirmation budget.
+/// Spends one slot of the App's budget for confirmations and action writes.
 ///
 /// The budget belongs to the App, never the key: every key it holds shares
-/// one window, so rotating keys cannot buy more deliveries. The slot commits
-/// on its own, before the body is read, so a delivery the App gets wrong still
-/// counts and the settlement retry loop cannot charge it twice. A transaction
+/// one window, so rotating keys cannot buy more requests. The slot commits
+/// on its own, before the body is read, so a request the App gets wrong still
+/// counts and the caller's own retry loop cannot charge it twice. A transaction
 /// that loses its compare-and-set is rolled back and reread, so an abandoned
 /// attempt is never counted.
 ///
@@ -122,7 +141,7 @@ pub(super) fn problem(status: StatusCode, code: &str, message: &str) -> Response
 ///
 /// Returns the status to answer with when the key cannot be authenticated or
 /// the budget cannot be read and written. Contention is retried, and then
-/// answered as a temporary failure rather than let an uncounted delivery in.
+/// answered as a temporary failure rather than let an uncounted request in.
 pub(super) async fn consume(db: &Db, headers: &HeaderMap) -> Result<Budget, StatusCode> {
 	for _ in 0..RATE_ATTEMPTS {
 		let tx = db
@@ -130,9 +149,13 @@ pub(super) async fn consume(db: &Db, headers: &HeaderMap) -> Result<Budget, Stat
 			.await
 			.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 		let app = super::authenticate_app(&tx, headers).await?;
-		let spent = spend(&tx, &app).await.map_err(|error| status_of(&error))?;
-		let Some(budget) = spent else {
-			continue;
+		let budget = match spend(&tx, &app).await {
+			Ok(Some(budget)) => budget,
+			Ok(None) => continue,
+			// Postgres refuses the update itself when another request got there
+			// first, instead of letting it match no row.
+			Err(error) if error.is_contended() => continue,
+			Err(error) => return Err(status_of(&error)),
 		};
 		return match tx.commit().await {
 			Ok(()) => Ok(budget),
@@ -196,7 +219,7 @@ pub(super) fn rate_limited(retry_after: u32) -> Response {
 	let mut response = problem(
 		StatusCode::TOO_MANY_REQUESTS,
 		"rate_limited",
-		"Too many confirmations for this app. Retry later.",
+		"Too many requests for this app. Retry later.",
 	);
 	response
 		.headers_mut()
@@ -264,7 +287,7 @@ pub(super) fn json_content_type(headers: &HeaderMap) -> bool {
 				.is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json")))
 }
 
-fn invalid_json() -> Response {
+pub(super) fn invalid_json() -> Response {
 	problem(
 		StatusCode::UNPROCESSABLE_ENTITY,
 		"invalid_json",
@@ -329,22 +352,13 @@ impl ConfirmationBody {
 				..
 			} => {
 				if !fresh_timestamp(headers) {
-					return Some(problem(
-						StatusCode::UNAUTHORIZED,
-						"invalid_timestamp",
-						"Send a current Verily-Timestamp in Unix seconds.",
-					));
+					return Some(invalid_timestamp());
 				}
 				if !(1..=128).contains(&event_id.len())
 					|| !event_id
 						.bytes()
 						.all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-					|| !(3..=64).contains(&action.len())
-					|| action.starts_with('-')
-					|| action.ends_with('-')
-					|| !action
-						.bytes()
-						.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+					|| !valid_action_key(action)
 					|| !subject.strip_prefix("vls_").is_some_and(|s| {
 						s.len() == 22
 							&& s.bytes()
