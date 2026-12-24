@@ -222,7 +222,8 @@ impl Tools {
 				"propose_publish",
 				"Propose publishing a draft",
 				"Prepare to put a saved draft live, for the person to confirm on their phone. A \
-				 rewarded draft goes live only after they have funded it in Verily.",
+				 rewarded draft goes live only after they have funded it, which for now needs \
+				 Verily on an Android phone.",
 				Effect::Propose,
 				Self::propose_publish,
 			),
@@ -551,7 +552,7 @@ impl Tools {
 		let after = match after_confirming {
 			AgentRequestOutcome::NeedsFunding => {
 				" Confirming saves it as a draft. It goes live after they fund the reward from \
-				 their own wallet in Verily."
+				 their own wallet, which for now needs Verily on an Android phone."
 			}
 			_ => "",
 		};

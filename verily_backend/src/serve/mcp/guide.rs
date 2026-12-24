@@ -71,9 +71,10 @@ save a draft.
 6. Show the person the QR code, or the link if you can't show an image. They scan it with their \
 phone, read exactly what you prepared, and confirm or decline.
 7. Call `get_my_request` when they say they're done. Don't poll faster than every 30 seconds.
-8. If the outcome is `needs_funding`, the action is saved but not live. The person opens it in \
-Verily and funds the reward from their own wallet. You can't do that step. Once it is funded \
-they publish it there, or you call `propose_publish`.";
+8. If the outcome is `needs_funding`, the action is saved but not live. The person funds the \
+reward from their own wallet. You can't do that step, and for now it only works in Verily on an \
+Android phone with a Solana wallet app. Once it is funded they publish it there, or you call \
+`propose_publish`.";
 
 const PROOF: &str = "\
 Pick the smallest set of proofs that would convince a stranger, at most five, each a different \
@@ -102,8 +103,12 @@ const REWARD: &str = "\
 `reward_amount` is what each verified person gets, as a token amount such as \"2.5\". Leave it \
 empty for no reward. With a reward, `schedule.expires_at` is required, between one hour and one \
 year away. `max_payouts` times the amount is what the person will lock up, so say that total \
-before you propose it. `refund_delay_days` is 3 to 30: unspent money can be taken back that \
-long after the reward ends.";
+before you propose it. `refund_delay_days` is 3 to 30: the escrow holds unspent money until that \
+long after the reward ends.
+
+Tell the person two things before you propose a reward. Funding it needs Verily on an Android \
+phone with a Solana wallet app. And Verily can't yet end a reward early or give back what is \
+left, so they shouldn't count on getting unspent money back through the app.";
 
 const CHANGES: &str = "\
 - Read a draft with `get_my_action` first, change what they asked for, and send the whole draft \
@@ -116,8 +121,10 @@ them.
 `withdraw_my_request`.";
 
 const LIMITS: &str = "\
-Tell the person to do these in Verily: fund or end a reward, link a wallet, make venue codes, \
-review proof, and take part in an action. Proof only counts when it is captured live on a phone.";
+Tell the person to do these in Verily: fund a reward or link a wallet, which work on Android only \
+for now, make venue codes, decide appeals, and take part in an action. Proof only counts when it \
+is captured live on a phone, and Verily's reviewers decide proof that needs a second look. Ending \
+a reward early and taking back what is left aren't in Verily yet.";
 
 pub(super) fn guide() -> Guide {
 	Guide::new("verily")
