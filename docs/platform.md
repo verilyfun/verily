@@ -278,7 +278,7 @@ sequenceDiagram
 | `liveChallenge`    | `spokenWord` (default for video and audio) or `none`                                          |
 | `shareEvidence`    | Whether the App may download the capture; the person sees this before consenting              |
 | `redirectUri`      | Must exactly match one of the App's registered redirect URIs                                  |
-| `state`            | Opaque, at most 256 characters, returned unchanged                                            |
+| `state`            | Opaque, 1 to 256 bytes of UTF-8 without control characters, returned unchanged                |
 | `expiresInSeconds` | 60 to 3600                                                                                    |
 
 The deep link carries only the request id. The Verily app loads everything
@@ -301,7 +301,12 @@ else from the server, so a forged link can only point at a real request.
   first; otherwise the attempt can finish before the place is known and the
   receipt says `notChecked`.
 - Expiry applies to open requests and to accepted ones with no proof yet.
-  Proof that arrived in time settles through verification.
+  Proof that arrived in time settles through verification. The Verily app
+  shows how many minutes are left.
+- The person comes back to `redirectUri` with `request_id`, `state` when it was
+  sent, and then either `code` or `status=declined`. A registered address may be
+  `https` or the App's own reverse-domain scheme. It can't already have a
+  `request_id` or `status` parameter.
 
 ### Consent
 
@@ -336,20 +341,30 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
     "content": "passed"
   },
   "capturedAt": "2026-10-12T08:30:12Z",
-  "evidence": { "sha256": "…", "mimeType": "video/mp4", "durationSeconds": 14 }
+  "evidence": { "sha256": "…", "mimeType": "video/mp4" }
 }
 ```
 
 - `status` is `verified`, `rejected`, `pendingReview`, `declined`, or
   `expired`. A pending receipt can be fetched again; the final one is also
-  delivered as a `verification_request.completed` event.
+  delivered as a `verification_request.completed` event. A person can appeal a
+  rejection to Verily. If that changes the outcome, a second event with its own
+  id carries the new receipt, so keep the newest `iat` for a `jti`.
+- `sub` is the same `vls_…` id the App gets from a linked account. Accepting a
+  request does not link an account, and the App gets the same id for that
+  person's later requests. When the person disconnects the App in Verily, the
+  App gets a new id the next time.
+- A `declined` or `expired` receipt says `notChecked` everywhere and carries no
+  `capturedAt` or `evidence`, even when a check-in was sent first.
 - With `shareEvidence` and consent, the receipt endpoint also returns a
   5-minute download URL for the pinned original. It is never in the JWS.
 - Codes work once and expire after 5 minutes; receipts can always be fetched
   again with the App's key.
 - The header is `{"alg":"EdDSA","typ":"JWT","kid":"<RFC 7638 thumbprint>"}`.
   The JWKS publishes the active key and every retired key, so receipts signed
-  before a rotation keep verifying.
+  before a rotation keep verifying. To rotate, put the old public key in
+  `VERILY_RECEIPT_RETIRED_PUBLIC_KEYS` (base64, separated by commas) and the new
+  seed in `VERILY_RECEIPT_SIGNING_PRIVATE_KEY`.
 - Each check is `passed`, `failed`, or `notChecked`; `place` is `inside`,
   `outside`, or `notChecked`. `sub` is omitted when nobody accepted or the
   person declined, and `evidence` appears only for media. The receipt never

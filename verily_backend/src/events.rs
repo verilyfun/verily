@@ -134,13 +134,11 @@ async fn audience(
 	Ok(audience)
 }
 
-/// Queues `attempt.verified` or `attempt.rejected`, except for an App in
-/// `told`, which already gets the outcome with its verification request.
+/// Queues `attempt.verified` or `attempt.rejected`.
 pub(crate) async fn attempt_settled(
 	connection: &impl Connection,
 	action: &ActionRow,
 	attempt: &Attempt,
-	told: &[Id<VerilyAppRow>],
 ) -> rpc::Result<()> {
 	let kind = if attempt.status == "verified" {
 		ATTEMPT_VERIFIED
@@ -148,9 +146,6 @@ pub(crate) async fn attempt_settled(
 		ATTEMPT_REJECTED
 	};
 	for (app, link) in audience(connection, action, attempt).await? {
-		if told.contains(&app.id) {
-			continue;
-		}
 		let mut data = json!({
 			"attempt": attempt.id.to_string(),
 			"action": action.action_key,
@@ -252,12 +247,12 @@ async fn authorized(
 		let Some(request) = id("request") else {
 			return Ok(false);
 		};
-		// Accepting the request was the consent, and it needs no account link.
+		// Answering the request was the consent, and it needs no account link.
 		return VerificationRequestRow::query()
 			.filter(|r| {
 				r.id.eq(Id::from_uuid(request))
 					& r.app_id.eq(app.id)
-					& (r.status.eq("verified") | r.status.eq("rejected"))
+					& (r.status.eq("completed") | r.status.eq("declined") | r.status.eq("expired"))
 			})
 			.exists(db)
 			.await;

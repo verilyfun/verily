@@ -41,7 +41,6 @@ pub fn Page(route: &Action, navigation: &Navigation) -> Element {
 		action_id: action_id.clone(),
 	});
 	let navigation = navigation.clone();
-	let journey = crate::routes::r::request::Journey::current();
 	let begin = use_mutation(
 		mutation_scope::<BeginAttempt>().with_on_success(move |args| {
 			let current = navigation.current();
@@ -51,7 +50,6 @@ pub fn Page(route: &Action, navigation: &Navigation) -> Element {
 					attempt: args.data.attempt_id,
 					requirement: args.data.requirement_id,
 				});
-				journey.advance(&current, &next);
 				navigation.navigate(next);
 			}
 		}),

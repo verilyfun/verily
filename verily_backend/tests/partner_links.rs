@@ -41,19 +41,13 @@ use verily_app::ops::RevokeAppKey;
 use verily_app::ops::RotateAppKey;
 use verily_app::ops::RotateAppWebhookSecret;
 use verily_app::ops::UpdateApp;
-use verily_app::ops::{
-	CancelVerificationRequest, GetVerificationRequest, ReturnVerificationRequest,
-	StartVerificationRequest,
-};
-use verily_backend::partner_http::ReceiptSigner;
 use verily_backend::partner_http::router;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::Evidence;
 use verily_backend::schema::EvidenceDecision;
 use verily_backend::schema::NewAccountClosureRow;
-use verily_backend::schema::NewVerificationRequestRow;
+use verily_backend::schema::NewAttempt;
 use verily_backend::schema::NewVerilyAppLinkRow;
-use verily_backend::schema::VerificationRequestRow;
 use verily_backend::schema::VerilyAppConfirmationReceiptRow;
 use verily_backend::schema::VerilyAppConfirmationRow;
 use verily_backend::schema::VerilyAppLinkCodeRow;
@@ -61,7 +55,6 @@ use verily_backend::schema::VerilyAppLinkRow;
 use verily_backend::schema::VerilyAppPullCheckRow;
 use verily_backend::schema::VerilyAppRedirectUriRow;
 use verily_backend::schema::VerilyAppRow;
-use verily_backend::schema::{NewAttempt, NewVerilyAppRedirectUriRow};
 
 const URI: &str = "https://Partner.example:443/link?keep=%2f";
 
@@ -126,9 +119,23 @@ async fn exchange(world: &World, app: &VerilyAppCreated, body: &Value) -> Respon
 }
 
 async fn post(world: &World, app: &VerilyAppCreated, path: &str, body: &Value) -> Response {
+	post_at(world, app, Some(Utc::now().timestamp()), path, body).await
+}
+
+async fn post_at(
+	world: &World,
+	app: &VerilyAppCreated,
+	timestamp: Option<i64>,
+	path: &str,
+	body: &Value,
+) -> Response {
+	let mut request = Request::post(path);
+	if let Some(timestamp) = timestamp {
+		request = request.header("verily-timestamp", timestamp);
+	}
 	router(world.db.clone(), world.backend.clone())
 		.oneshot(
-			Request::post(path)
+			request
 				.header("authorization", format!("Bearer {}", app.api_key_once))
 				.header("content-type", "application/json")
 				.body(Body::from(body.to_string()))
@@ -144,10 +151,27 @@ async fn read(response: Response, expected: StatusCode) -> Value {
 }
 
 async fn invalid(response: Response) {
-	assert_eq!(
-		read(response, StatusCode::BAD_REQUEST).await,
-		json!({"error":"invalid_grant"})
-	);
+	let answer = read(response, StatusCode::BAD_REQUEST).await;
+	assert_eq!(answer["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn an_exchange_needs_a_current_clock_and_a_stale_one_keeps_the_code() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "clock").await;
+	let body = grant(&world, &owner, &app).await;
+	let path = "/api/v1/links/exchange";
+	let now = Utc::now().timestamp();
+	for at in [None, Some(now - 310), Some(now + 310)] {
+		let answer = read(
+			post_at(&world, &app, at, path, &body).await,
+			StatusCode::UNAUTHORIZED,
+		)
+		.await;
+		assert_eq!(answer["error"], "invalid_timestamp");
+	}
+	read(exchange(&world, &app, &body).await, StatusCode::OK).await;
 }
 
 #[tokio::test]
@@ -610,7 +634,7 @@ async fn exchange_rechecks_expiry_registration_app_and_both_accounts() {
 					)
 					.await
 					.unwrap();
-				StatusCode::FORBIDDEN
+				StatusCode::UNAUTHORIZED
 			}
 			"closed" => {
 				world
@@ -646,75 +670,6 @@ async fn exchange_rechecks_expiry_registration_app_and_both_accounts() {
 				.is_none()
 		);
 		assert!(!VerilyAppLinkRow::query().exists(&world.db).await.unwrap());
-	}
-}
-
-#[tokio::test]
-async fn signed_receipts_use_the_link_or_explicit_subject_and_withhold_legacy_account_ids() {
-	let world = world().await;
-	world.seed().await;
-	let owner = world.person("owner@example.test").await;
-	let app = register(&world, &owner, "receipt").await;
-	let other = register(&world, &owner, "elsewhere").await;
-	let body = grant(&world, &owner, &app).await;
-	let linked = read(exchange(&world, &app, &body).await, StatusCode::OK).await;
-	let action = ActionRow::query().first(&world.db).await.unwrap().unwrap();
-	let legacy = ReceiptSigner::development().sign_jws(&json!({"sub":owner.account().to_string()}));
-	for (partner, external, cached, expected) in [
-		(&app, None, None, Some(linked["subject"].as_str().unwrap())),
-		(&other, None, None, None),
-		(&app, Some("member_99"), None, Some("member_99")),
-		(&app, None, Some(legacy.clone()), None),
-	] {
-		let request = NewVerificationRequestRow {
-			app_id: Id::from_uuid(partner.app.id.parse().unwrap()),
-			action_id: action.id,
-			participant_id: Some(owner.account()),
-			attempt_id: None,
-			external_subject: external.map(str::to_owned),
-			callback_url: None,
-			status: "verified".into(),
-			receipt_jws: cached.clone(),
-			expires_at: Utc::now() + chrono::Duration::minutes(5),
-		}
-		.insert(&world.db)
-		.await
-		.unwrap();
-		let fetch = || {
-			router(world.db.clone(), world.backend.clone()).oneshot(
-				Request::get(format!(
-					"/api/v1/verification-requests/{}/receipt",
-					request.id
-				))
-				.header("authorization", format!("Bearer {}", partner.api_key_once))
-				.body(Body::empty())
-				.unwrap(),
-			)
-		};
-		let response = fetch().await.unwrap();
-		if cached.is_some() {
-			assert_eq!(response.status(), StatusCode::CONFLICT);
-			assert_eq!(
-				VerificationRequestRow::get(&world.db, request.id)
-					.await
-					.unwrap()
-					.receipt_jws,
-				cached
-			);
-			continue;
-		}
-		let reply = read(response, StatusCode::OK).await;
-		let payload = reply["receipt"]
-			.as_str()
-			.unwrap()
-			.split('.')
-			.nth(1)
-			.unwrap();
-		let claims: Value =
-			serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
-		assert_eq!(claims.get("sub"), expected.map(Value::from).as_ref());
-		assert!(!claims.to_string().contains(&owner.account().to_string()));
-		assert_eq!(read(fetch().await.unwrap(), StatusCode::OK).await, reply);
 	}
 }
 
@@ -867,456 +822,6 @@ async fn both_accounts_must_still_be_eligible_at_the_link_decision() {
 				.unwrap()
 		);
 	}
-}
-
-async fn open_request(world: &World, owner: &Person) -> VerificationRequestRow {
-	world.seed().await;
-	let app = register(world, owner, "request").await;
-	let action = ActionRow::query().first(&world.db).await.unwrap().unwrap();
-	NewVerificationRequestRow {
-		app_id: Id::from_uuid(app.app.id.parse().unwrap()),
-		action_id: action.id,
-		participant_id: None,
-		attempt_id: None,
-		external_subject: None,
-		callback_url: Some(URI.into()),
-		status: "open".into(),
-		receipt_jws: None,
-		expires_at: Utc::now() + chrono::Duration::minutes(5),
-	}
-	.insert(&world.db)
-	.await
-	.unwrap()
-}
-
-#[tokio::test]
-async fn an_open_link_grants_a_preview_and_one_claim_only() {
-	let world = world().await;
-	let owner = world.person("owner@example.test").await;
-	let first = world.person("first@example.test").await;
-	let second = world.person("second@example.test").await;
-	let request = open_request(&world, &owner).await;
-	let get = || GetVerificationRequest {
-		request_id: request.id.to_string(),
-	};
-	let start = || StartVerificationRequest {
-		request_id: request.id.to_string(),
-	};
-	let cancel = || CancelVerificationRequest {
-		request_id: request.id.to_string(),
-	};
-	assert_unauthorized(world.call(&world.anonymous(), get()).await);
-	assert_unauthorized(world.call(&world.anonymous(), start()).await);
-	assert_unauthorized(world.call(&world.anonymous(), cancel()).await);
-	assert_invalid(
-		world
-			.call(
-				&first.identity,
-				GetVerificationRequest {
-					request_id: "invalid".into(),
-				},
-			)
-			.await,
-		"invalidRequest",
-	);
-	let preview = world.call(&first.identity, get()).await.unwrap();
-	assert_eq!(preview.app_name, "request");
-	assert_eq!(preview.action_id, request.action_id.to_string());
-	assert!(preview.callback_url.is_none());
-	assert!(preview.receipt_jws.is_none());
-	assert!(!preview.is_participant);
-	assert!(preview.can_return);
-	assert_ne!(preview.proofs.len(), 0);
-	assert_ne!(preview.place_name.len(), 0);
-	assert_forbidden(world.call(&first.identity, cancel()).await, "forbidden");
-	let decline = || ReturnVerificationRequest {
-		request_id: request.id.to_string(),
-		declined: true,
-	};
-	assert_unauthorized(world.call(&world.anonymous(), decline()).await);
-	let reply = world.call(&first.identity, decline()).await.unwrap();
-	assert_eq!(reply.redirect_to, format!("{URI}&status=declined"));
-	assert_eq!(world.call(&second.identity, get()).await.unwrap(), preview);
-
-	let (a, b) = tokio::join!(
-		world.call(&first.identity, start()),
-		world.call(&second.identity, start())
-	);
-	let (winner, other) = match (a, b) {
-		(Ok(_), Err(_)) => (first, second),
-		(Err(_), Ok(_)) => (second, first),
-		results => panic!("expected one claim: {results:?}"),
-	};
-	assert_conflict(
-		world.call(&other.identity, start()).await,
-		"requestUnavailable",
-	);
-	assert_not_found(world.call(&other.identity, get()).await);
-	assert_conflict(
-		world.call(&other.identity, decline()).await,
-		"requestUnavailable",
-	);
-	let resumed = world.call(&winner.identity, start()).await.unwrap();
-	assert!(resumed.is_participant && resumed.can_return);
-	assert_eq!(resumed.status, "in_progress");
-	assert_forbidden(world.call(&other.identity, cancel()).await, "forbidden");
-	assert_not_found(world.call(&owner.identity, get()).await);
-	assert_forbidden(world.call(&owner.identity, cancel()).await, "forbidden");
-	let view = world.call(&winner.identity, get()).await.unwrap();
-	assert_eq!(view, resumed);
-	assert_eq!(view.callback_url, request.callback_url);
-	assert!(!format!("{view:?}").contains(URI));
-	assert_eq!(
-		world.call(&winner.identity, cancel()).await.unwrap().status,
-		"cancelled"
-	);
-	assert_conflict(
-		world.call(&winner.identity, start()).await,
-		"requestUnavailable",
-	);
-	assert_forbidden(world.call(&owner.identity, cancel()).await, "forbidden");
-	assert_not_found(world.call(&other.identity, get()).await);
-	let back = ReturnVerificationRequest {
-		request_id: request.id.to_string(),
-		declined: false,
-	};
-	assert_eq!(
-		world
-			.call(&winner.identity, back)
-			.await
-			.unwrap()
-			.redirect_to,
-		format!("{URI}&status=cancelled")
-	);
-}
-
-#[tokio::test]
-async fn request_creation_requires_exact_safe_registration_for_the_calling_app() {
-	let world = world().await;
-	world.seed().await;
-	let owner = world.person("owner@example.test").await;
-	let app = register(&world, &owner, "hiker").await;
-	let other = register(&world, &owner, "other").await;
-	let action = ActionRow::query().first(&world.db).await.unwrap().unwrap();
-	let post = |uri: &str| {
-		router(world.db.clone(), world.backend.clone()).oneshot(
-			Request::post("/api/v1/verification-requests")
-				.header("authorization", format!("Bearer {}", app.api_key_once))
-				.header("content-type", "application/json")
-				.body(Body::from(
-					json!({"actionId": action.id.to_string(), "callbackUrl": uri}).to_string(),
-				))
-				.unwrap(),
-		)
-	};
-	for (partner, uri) in [
-		(&other, "https://elsewhere.example/cb"),
-		(&app, "https://partner.example/cb?%73tatus=verified"),
-		(&app, "https://partner.example/cb#here"),
-		(&app, "https://127.0.0.1/cb"),
-		(&app, "javascript:alert(1)"),
-		(&app, "com.example.app://return"),
-		(&app, "https://partner.example/cb?request_id=other"),
-		(&app, "https://partner.example:8443/cb"),
-		(&app, "https://verily.fun/r/other"),
-	] {
-		// Even a legacy registration must pass the current return policy.
-		NewVerilyAppRedirectUriRow {
-			app_id: Id::from_uuid(partner.app.id.parse().unwrap()),
-			uri: uri.into(),
-		}
-		.insert(&world.db)
-		.await
-		.unwrap();
-		assert_eq!(post(uri).await.unwrap().status(), StatusCode::BAD_REQUEST);
-	}
-	assert_eq!(
-		post(&URI.replace("%2f", "%2F")).await.unwrap().status(),
-		StatusCode::BAD_REQUEST
-	);
-	assert!(
-		!VerificationRequestRow::query()
-			.exists(&world.db)
-			.await
-			.unwrap()
-	);
-	assert_eq!(post(URI).await.unwrap().status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn pending_submission_is_visible_only_to_the_claimant_and_returns_no_receipt() {
-	let world = world().await;
-	let owner = world.person("owner@example.test").await;
-	let participant = world.person("participant@example.test").await;
-	let request = open_request(&world, &owner).await;
-	let get = || GetVerificationRequest {
-		request_id: request.id.to_string(),
-	};
-	world
-		.call(
-			&participant.identity,
-			StartVerificationRequest {
-				request_id: request.id.to_string(),
-			},
-		)
-		.await
-		.unwrap();
-	NewAttempt {
-		action_id: request.action_id,
-		participant_id: participant.account(),
-		period_key: "once".into(),
-		idempotency_key: "awaiting-review".into(),
-		status: "pending_review".into(),
-		verification_score: None,
-		rejection_code: None,
-		reward_outcome: None,
-		submitted_at: Some(Utc::now()),
-		verified_at: None,
-	}
-	.insert(&world.db.system("seed pending partner submission"))
-	.await
-	.unwrap();
-	let waiting = world.call(&participant.identity, get()).await.unwrap();
-	assert_eq!(waiting.status, "pending_review");
-	assert!(waiting.receipt_jws.is_none());
-	assert_not_found(world.call(&owner.identity, get()).await);
-	assert_conflict(
-		world
-			.call(
-				&participant.identity,
-				CancelVerificationRequest {
-					request_id: request.id.to_string(),
-				},
-			)
-			.await,
-		"requestUnavailable",
-	);
-	let reply = world
-		.call(
-			&participant.identity,
-			ReturnVerificationRequest {
-				request_id: request.id.to_string(),
-				declined: false,
-			},
-		)
-		.await
-		.unwrap();
-	assert_eq!(reply.redirect_to, format!("{URI}&status=pending"));
-}
-
-#[tokio::test]
-async fn participant_return_rechecks_registration_and_never_carries_a_receipt_or_subject() {
-	let world = world().await;
-	let owner = world.person("owner@example.test").await;
-	let participant = world.person("participant@example.test").await;
-	let other = world.person("other@example.test").await;
-	let mut request = open_request(&world, &owner).await;
-	let id = request.id.to_string();
-	let back = || ReturnVerificationRequest {
-		request_id: id.clone(),
-		declined: false,
-	};
-	request.participant_id = Some(participant.account());
-	request.status = "in_progress".into();
-	request.external_subject = Some("private-subject".into());
-	request.save(&world.db).await.unwrap();
-	assert_conflict(
-		world.call(&participant.identity, back()).await,
-		"requestUnavailable",
-	);
-	request.status = "verified".into();
-	request.receipt_jws =
-		Some(ReceiptSigner::development().sign_jws(&json!({"status":"verified"})));
-	request.save(&world.db).await.unwrap();
-	for bystander in [&owner, &other] {
-		assert_conflict(
-			world.call(&bystander.identity, back()).await,
-			"requestUnavailable",
-		);
-	}
-	let reply = world.call(&participant.identity, back()).await.unwrap();
-	assert_eq!(reply.redirect_to, format!("{URI}&status=verified"));
-	assert!(!format!("{reply:?}").contains(URI));
-	VerilyAppRedirectUriRow::query()
-		.first(&world.db)
-		.await
-		.unwrap()
-		.unwrap()
-		.delete(&world.db)
-		.await
-		.unwrap();
-	support::assert_invalid(
-		world.call(&participant.identity, back()).await,
-		"redirectUriNotAllowed",
-	);
-	let view = world
-		.call(
-			&participant.identity,
-			GetVerificationRequest { request_id: id },
-		)
-		.await
-		.unwrap();
-	assert!(!view.can_return);
-	assert!(view.callback_url.is_none());
-	assert_eq!(view.receipt_jws, request.receipt_jws);
-}
-
-#[tokio::test]
-async fn disabled_callers_and_expired_links_cannot_claim_a_request() {
-	let world = world().await;
-	let owner = world.person("owner@example.test").await;
-	let person = world.person("person@example.test").await;
-	let mut request = open_request(&world, &owner).await;
-	let id = request.id;
-	let get = || GetVerificationRequest {
-		request_id: id.to_string(),
-	};
-	let start = || StartVerificationRequest {
-		request_id: id.to_string(),
-	};
-	world
-		.auth
-		.disable(person.account(), &leptoskit_auth::RequestInfo::default())
-		.await
-		.unwrap();
-	assert_forbidden(
-		world.call(&person.identity, get()).await,
-		"accountUnavailable",
-	);
-	assert_forbidden(
-		world.call(&person.identity, start()).await,
-		"accountUnavailable",
-	);
-	request.expires_at = Utc::now() - chrono::Duration::seconds(1);
-	request.save(&world.db).await.unwrap();
-	let stranger = world.person("stranger@example.test").await;
-	assert_invalid(
-		world
-			.call(
-				&stranger.identity,
-				ReturnVerificationRequest {
-					request_id: id.to_string(),
-					declined: true,
-				},
-			)
-			.await,
-		"requestExpired",
-	);
-	assert_not_found(world.call(&stranger.identity, get()).await);
-	support::assert_invalid(
-		world.call(&stranger.identity, start()).await,
-		"requestExpired",
-	);
-	assert!(
-		VerificationRequestRow::get(&world.db, id)
-			.await
-			.unwrap()
-			.participant_id
-			.is_none()
-	);
-}
-
-#[tokio::test]
-async fn settled_requests_and_receipts_are_private_and_cannot_be_reopened() {
-	let world = world().await;
-	let owner = world.person("owner@example.test").await;
-	let person = world.person("person@example.test").await;
-	let stranger = world.person("stranger@example.test").await;
-	let mut request = open_request(&world, &owner).await;
-	let id = request.id;
-	let get = || GetVerificationRequest {
-		request_id: id.to_string(),
-	};
-	request.receipt_jws =
-		Some(ReceiptSigner::development().sign_jws(&json!({"status":"verified"})));
-	request.save(&world.db).await.unwrap();
-	assert_not_found(world.call(&stranger.identity, get()).await);
-	request.participant_id = Some(person.account());
-	request.status = "verified".into();
-	request.save(&world.db).await.unwrap();
-	assert_not_found(world.call(&stranger.identity, get()).await);
-	assert_not_found(world.call(&owner.identity, get()).await);
-	let view = world.call(&person.identity, get()).await.unwrap();
-	assert_eq!(view.receipt_jws, request.receipt_jws);
-	let start = || StartVerificationRequest {
-		request_id: request.id.to_string(),
-	};
-	let cancel = || CancelVerificationRequest {
-		request_id: request.id.to_string(),
-	};
-	assert_conflict(
-		world.call(&person.identity, start()).await,
-		"requestUnavailable",
-	);
-	assert_forbidden(world.call(&owner.identity, cancel()).await, "forbidden");
-	assert_conflict(
-		world.call(&person.identity, cancel()).await,
-		"requestUnavailable",
-	);
-	let stored = VerificationRequestRow::get(&world.db, request.id)
-		.await
-		.unwrap();
-	assert_eq!(stored.status, "verified");
-	assert_eq!(stored.receipt_jws, request.receipt_jws);
-	NewAccountClosureRow {
-		account_id: person.account(),
-	}
-	.insert(&world.db)
-	.await
-	.unwrap();
-	assert_forbidden(world.call(&person.identity, get()).await, "accountClosed");
-	assert_forbidden(world.call(&person.identity, start()).await, "accountClosed");
-	assert_forbidden(
-		world.call(&person.identity, cancel()).await,
-		"accountClosed",
-	);
-}
-
-#[tokio::test]
-async fn expired_claim_does_not_resume_or_disclose_a_callback() {
-	let world = world().await;
-	let owner = world.person("owner@example.test").await;
-	let person = world.person("person@example.test").await;
-	let mut row = open_request(&world, &owner).await;
-	row.participant_id = Some(person.account());
-	row.status = "in_progress".into();
-	row.expires_at = Utc::now() - chrono::Duration::seconds(1);
-	row.save(&world.db).await.unwrap();
-	let id = row.id.to_string();
-	let view = world
-		.call(
-			&person.identity,
-			GetVerificationRequest {
-				request_id: id.clone(),
-			},
-		)
-		.await
-		.unwrap();
-	assert_eq!(view.status, "expired");
-	assert!(!view.can_return && view.callback_url.is_none() && view.receipt_jws.is_none());
-	assert_invalid(
-		world
-			.call(
-				&person.identity,
-				StartVerificationRequest {
-					request_id: id.clone(),
-				},
-			)
-			.await,
-		"requestExpired",
-	);
-	assert_invalid(
-		world
-			.call(
-				&person.identity,
-				ReturnVerificationRequest {
-					request_id: id,
-					declined: false,
-				},
-			)
-			.await,
-		"requestExpired",
-	);
 }
 
 const CONFIRM: &str = "/api/v1/confirmations";
@@ -2173,7 +1678,7 @@ async fn events_require_a_strict_object_and_fresh_timestamp_and_event() {
 	begin(&world, &person, &action).await;
 	let body = event(&link(&world, &person, &app, "member").await);
 	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
+		post_at(&world, &app, None, CONFIRM, &body).await.status(),
 		StatusCode::UNAUTHORIZED
 	);
 	let now = Utc::now();

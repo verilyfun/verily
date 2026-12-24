@@ -90,7 +90,7 @@ fn event_time<'de, D: Deserializer<'de>>(de: D) -> Result<DateTime<Utc>, D::Erro
 	Ok(parsed.to_utc())
 }
 
-fn fresh_timestamp(headers: &HeaderMap) -> bool {
+pub(super) fn fresh_timestamp(headers: &HeaderMap) -> bool {
 	let mut values = headers.get_all("verily-timestamp").iter();
 	let Some(raw) = values.next().and_then(|v| v.to_str().ok()).map(str::trim) else {
 		return false;
@@ -105,7 +105,7 @@ fn fresh_timestamp(headers: &HeaderMap) -> bool {
 			.is_some_and(|sent| (Utc::now() - sent).abs() <= Duration::minutes(5))
 }
 
-fn problem(status: StatusCode, code: &str, message: &str) -> Response {
+pub(super) fn problem(status: StatusCode, code: &str, message: &str) -> Response {
 	(status, Json(json!({"error": code, "message": message}))).into_response()
 }
 
@@ -246,7 +246,7 @@ pub(super) fn parse(headers: &HeaderMap, body: &[u8]) -> Result<ConfirmationBody
 	})
 }
 
-fn json_content_type(headers: &HeaderMap) -> bool {
+pub(super) fn json_content_type(headers: &HeaderMap) -> bool {
 	let Some(value) = headers
 		.get(header::CONTENT_TYPE)
 		.and_then(|v| v.to_str().ok())

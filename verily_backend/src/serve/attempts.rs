@@ -53,6 +53,7 @@ use super::Backend;
 use super::attest::redeem_qr_challenge;
 use super::attest::verify_registered_app_attest_assertion;
 use super::backend;
+use super::catalogue::accepts_proof;
 use super::catalogue::is_open;
 use super::db;
 use super::me;
@@ -61,7 +62,6 @@ use super::name;
 use super::parse_id;
 use super::require_active;
 use super::requirements;
-use crate::events::REQUEST_COMPLETED;
 use crate::schema::Appeal;
 use crate::schema::Attempt;
 use crate::schema::CaptureWindowRow;
@@ -1586,110 +1586,23 @@ async fn settle_in_transaction(
 
 	if prev_status != status && matches!(status, AttemptStatus::Verified | AttemptStatus::Rejected)
 	{
-		notify_attempt_outcome(connection, backend, &action, attempt, status).await?;
+		notify_attempt_outcome(connection, backend, &action, attempt).await?;
 	}
 	Ok(status)
 }
 
-/// Signs a receipt for each partner [`crate::schema::VerificationRequestRow`]
-/// this attempt answers, then queues the events partner Apps get about it.
+/// Queues what partner Apps hear about a settled attempt. An attempt that
+/// answers one App's request is only that App's to hear about.
 pub(crate) async fn notify_attempt_outcome(
 	connection: &impl Connection,
 	backend: &Backend,
 	action: &ActionRow,
 	attempt: &Attempt,
-	status: AttemptStatus,
 ) -> Result<(), rpc::Error> {
-	let status_str = match status {
-		AttemptStatus::Verified => "verified",
-		AttemptStatus::Rejected => "rejected",
-		_ => return Ok(()),
-	};
-	let now = Utc::now();
-	let mut told = Vec::new();
-
-	let requests = crate::schema::VerificationRequestRow::query()
-		.filter(|r| {
-			r.action_id.eq(attempt.action_id)
-				& r.participant_id.eq(Some(attempt.participant_id))
-				& (r.attempt_id.is_null() | r.attempt_id.eq(Some(attempt.id)))
-		})
-		.all(connection)
-		.await
-		.map_err(db)?;
-	for req in requests {
-		// An appeal can overturn the same attempt's rejection, but cannot
-		// reopen a cancelled request or bind another participant's proof.
-		let overturned = req.status == "rejected"
-			&& req.attempt_id == Some(attempt.id)
-			&& status == AttemptStatus::Verified;
-		let pending = req.status == "in_progress"
-			&& attempt
-				.submitted_at
-				.is_some_and(|at| at >= req.updated_at && at < req.expires_at);
-		if !pending && !overturned {
-			continue;
-		}
-		let app = crate::schema::VerilyAppRow::query()
-			.filter(|a| a.id.eq(req.app_id))
-			.first(connection)
-			.await
-			.map_err(db)?;
-		let mut signed_receipt = req.receipt_jws.clone().filter(|jws| {
-			crate::partner_http::shareable_receipt(jws, req.external_subject.as_deref())
-		});
-		if status == AttemptStatus::Verified
-			&& req.receipt_jws.is_none()
-			&& let (Some(signer), Some(app_row)) = (&backend.receipt_signer, &app)
-		{
-			let mut claims = serde_json::json!({
-				"iss": "https://verily.fun",
-				"aud": app_row.slug,
-				"jti": req.id.to_string(),
-				"actionId": req.action_id.to_string(),
-				"attemptId": attempt.id.to_string(),
-				"status": "verified",
-				"iat": now.timestamp(),
-			});
-			crate::partner_http::set_receipt_subject(connection, &req, &mut claims)
-				.await
-				.map_err(db)?;
-			signed_receipt = Some(signer.sign_jws(&claims));
-		}
-		let settled = crate::schema::VerificationRequestRow::update()
-			.filter(|r| {
-				r.id.eq(req.id) & r.status.eq(req.status.clone()) & r.updated_at.eq(req.updated_at)
-			})
-			.set(|r| r.attempt_id, Some(attempt.id))
-			.set(|r| r.status, status_str)
-			.set(
-				|r| r.receipt_jws,
-				req.receipt_jws.or_else(|| signed_receipt.clone()),
-			)
-			.run(connection)
-			.await
-			.map_err(db)?;
-		if settled != 1 {
-			continue;
-		}
-
-		if let Some(app) = app {
-			let mut data = serde_json::json!({
-				"request": req.id.to_string(),
-				"status": status_str,
-			});
-			if let Some(receipt) = signed_receipt {
-				data["receipt"] = receipt.into();
-			}
-			let fact = format!("{}:{status_str}", req.id);
-			crate::events::record(connection, &app, REQUEST_COMPLETED, &fact, &data)
-				.await
-				.map_err(db)?;
-			told.push(app.id);
-		}
+	if super::verification_requests::attempt_settled(connection, backend, attempt).await? {
+		return Ok(());
 	}
-
-	crate::events::attempt_settled(connection, action, attempt, &told).await
+	crate::events::attempt_settled(connection, action, attempt).await
 }
 
 /// Reserves the payout index a verified attempt earned, in this transaction,
@@ -1842,7 +1755,7 @@ pub(super) async fn open_attempt(
 		.await
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	if !is_open(&action, Utc::now())
+	if !accepts_proof(&action, Utc::now())
 		|| is_action_safety_held(connection, &action.id.to_string()).await?
 	{
 		return Err(rpc::Error::invalid("actionUnavailable"));

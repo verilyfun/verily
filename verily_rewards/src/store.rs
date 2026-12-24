@@ -126,12 +126,58 @@ pub async fn create_action(
 			ActionAuthoringProblem::ActionKeyTaken,
 		));
 	}
+	let action = insert_action(
+		connection,
+		creator_id,
+		display_name,
+		request,
+		ActionDefinitionStatus::Draft,
+	)
+	.await?;
+	if let Some(terms) = &request.reward {
+		insert_pool(connection, rewards, &action, terms, action.created_at).await?;
+	}
+	opportunity(connection, rewards, &action, creator_id).await
+}
+
+/// Creates the private action behind one App's verification request.
+///
+/// It pays nothing and is never published. The server writes its text and its
+/// rules, so the ones a creator's draft must follow do not apply.
+pub async fn create_private_action(
+	connection: &impl Connection,
+	creator_id: Uuid,
+	display_name: &str,
+	request: &CreateActionDefinitionRequest,
+) -> Result<ActionRow, RewardsError> {
+	if request.reward.is_some() {
+		return Err(RewardsError::Authoring(
+			ActionAuthoringProblem::InvalidRequest,
+		));
+	}
+	insert_action(
+		connection,
+		creator_id,
+		display_name,
+		request,
+		ActionDefinitionStatus::Private,
+	)
+	.await
+}
+
+async fn insert_action(
+	connection: &impl Connection,
+	creator_id: Uuid,
+	display_name: &str,
+	request: &CreateActionDefinitionRequest,
+	status: ActionDefinitionStatus,
+) -> Result<ActionRow, RewardsError> {
 	let now = Utc::now();
-	let action = NewActionRow {
+	Ok(NewActionRow {
 		creator_id,
 		action_key: request.action_key.clone(),
 		revision: 1,
-		status: name(&ActionDefinitionStatus::Draft),
+		status: name(&status),
 		title: request.title.clone(),
 		description: request.description.clone(),
 		recurrence: name(&request.recurrence),
@@ -147,11 +193,7 @@ pub async fn create_action(
 		updated_at: now,
 	}
 	.insert(connection)
-	.await?;
-	if let Some(terms) = &request.reward {
-		insert_pool(connection, rewards, &action, terms, now).await?;
-	}
-	opportunity(connection, rewards, &action, creator_id).await
+	.await?)
 }
 
 /// Replaces a draft. Reward terms lock once funding has been prepared.
@@ -1521,7 +1563,9 @@ async fn owned_action(
 	action_id: Uuid,
 ) -> Result<ActionRow, RewardsError> {
 	let action = ActionRow::get(connection, leptoskit_db::Id::from_uuid(action_id)).await?;
-	if action.creator_id != creator_id {
+	// The action behind a verification request is Verily's to run, not the
+	// App owner's to edit or publish.
+	if action.creator_id != creator_id || action.status == name(&ActionDefinitionStatus::Private) {
 		return Err(RewardsError::NotFound);
 	}
 	Ok(action)

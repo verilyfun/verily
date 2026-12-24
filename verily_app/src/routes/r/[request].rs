@@ -1,4 +1,9 @@
-//! Partner-initiated verification request handoff, `/r/:request`.
+//! A partner's verification request, `/r/:request`.
+//!
+//! The page says who is asking, for what, and exactly what they will get,
+//! before anything is captured. Accepting runs the normal live capture on the
+//! request's own attempt. Declining or finishing hands the person back to the
+//! App.
 
 use leptoskit::component;
 use leptoskit::native::Role as AriaRole;
@@ -24,14 +29,17 @@ use verily_ink::sketches;
 
 use crate::chrome;
 use crate::l10n::use_l10n;
-use crate::model::ProofKind;
+use crate::model::VerificationRequestAnswer;
+use crate::model::VerificationRequestCapture;
+use crate::model::VerificationRequestKind;
+use crate::model::VerificationRequestState;
 use crate::model::VerificationRequestView;
-use crate::ops::CancelVerificationRequest;
+use crate::ops::AcceptVerificationRequest;
+use crate::ops::DeclineVerificationRequest;
+use crate::ops::FinishVerificationRequest;
 use crate::ops::GetVerificationRequest;
-use crate::ops::ReturnVerificationRequest;
-use crate::ops::StartVerificationRequest;
 use crate::partner_return;
-use crate::routes::Action;
+use crate::routes::Capture;
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::state::remember;
@@ -53,8 +61,8 @@ impl VerifyRequest {
 	}
 }
 
-/// Only a successful claim creates a continuation. It stays in this session
-/// and follows the exact action, then each capture on the same attempt.
+/// Capturing for an accepted request creates a continuation. It stays in this
+/// session and follows each capture on the same attempt back to the request.
 #[derive(Clone, Copy)]
 pub(crate) struct Journey(RwSignal<Option<(Route, VerifyRequest)>>);
 
@@ -84,36 +92,23 @@ impl Journey {
 
 	pub(crate) fn advance(self, from: &Route, to: &Route) {
 		if let Some(request) = self.request(from) {
-			let follows = match (from, to) {
-				(Route::Action(_), Route::Capture(_)) => true,
-				(Route::Capture(a), Route::Capture(b)) => a.attempt == b.attempt,
-				_ => false,
-			};
+			let follows = matches!(
+				(from, to),
+				(Route::Capture(a), Route::Capture(b)) if a.attempt == b.attempt
+			);
 			self.0.set(follows.then(|| (to.clone(), request)));
 		}
 	}
 }
 
-// The request screen never needs the private fields, even after a claim.
-// Keep them out of the query cache, including serialized snapshots.
-fn for_display(mut view: VerificationRequestView) -> VerificationRequestView {
-	view.callback_url = None;
-	view.receipt_jws = None;
-	view
-}
-
 pub(crate) fn requests() -> QueryScope<String, VerificationRequestView, FnError> {
-	QueryScope::new(|request_id| {
-		let response = call(GetVerificationRequest { request_id });
-		async move { response.await.map(for_display) }
-	})
+	QueryScope::new(|request_id| call(GetVerificationRequest { request_id }))
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
-	Start,
+	Accept,
 	Decline,
-	Cancel,
 	Return,
 }
 
@@ -122,8 +117,26 @@ enum Answer {
 	Ready,
 	Sending,
 	Failed,
+	/// Too many requests from this App in the last hour.
+	RateLimited,
+	/// The App cannot be told yet, because the proof is not in.
+	ProofMissing,
 	OpenFailed,
 	Returned,
+}
+
+impl Answer {
+	/// Why an answer was refused, from the server's code.
+	fn refused(error: &FnError) -> Self {
+		match error {
+			FnError::Server(code) if code == "tooManyRequests" => Self::RateLimited,
+			FnError::Invalid(code) if code == "proofMissing" => Self::ProofMissing,
+			// The request itself changed, and its new state says how.
+			FnError::Server(code) if code == "requestUnavailable" => Self::Ready,
+			FnError::Invalid(code) if code == "requestExpired" => Self::Ready,
+			_ => Self::Failed,
+		}
+	}
 }
 
 #[component]
@@ -209,428 +222,661 @@ fn load(route: &VerifyRequest, navigation: &Navigation) -> Element {
 	}
 }
 
+fn expired(expires_at: i64) -> bool {
+	u64::try_from(expires_at)
+		.ok()
+		.is_none_or(|limit| limit <= leptoskit::query::now_ms() / 1000)
+}
+
+/// Whether the clock has ended a request the server last called live.
+fn out_of_time(item: &VerificationRequestView) -> bool {
+	matches!(
+		item.state,
+		VerificationRequestState::Open | VerificationRequestState::Accepted
+	) && expired(item.expires_at_unix)
+}
+
 fn answer(
 	route: &VerifyRequest,
 	navigation: &Navigation,
 	item: &VerificationRequestView,
 ) -> Element {
 	let l10n = use_l10n();
-	let expired = |expires_at: i64| {
-		u64::try_from(expires_at)
-			.ok()
-			.is_none_or(|limit| limit <= leptoskit::query::now_ms() / 1000)
-	};
-	let expires_at = item.expires_at_unix;
-	if matches!(item.status.as_str(), "open" | "in_progress") && expired(expires_at) {
-		return chrome::Card(
-			883,
-			Fragment::new()
-				.with(chrome::Title(l10n.verify_request_expired_title()))
-				.with(chrome::Body(
-					l10n.verify_request_expired_body(&item.app_name),
-				)),
-		);
+	if out_of_time(item) {
+		return ended(item, VerificationRequestState::Expired);
 	}
-	let visit = crate::partner_visit_active();
 	let state = remember("request.answer", || Answer::Ready);
-	let personal = remember("request.declined", || false);
-	let declined = personal.get() && item.status == "open";
+	let app = &item.app_name;
 	let notice = match state.get() {
+		Answer::Ready => None,
 		Answer::Sending => return chrome::Loading(l10n.verify_request_sending()),
 		Answer::Returned => {
-			return chrome::Body(l10n.verify_request_returning_title(&item.app_name));
+			return chrome::Card(
+				883,
+				Fragment::new()
+					.with(chrome::Title(l10n.verify_request_returning_title(app)))
+					.with(chrome::Body(progress(item))),
+			);
 		}
-		Answer::Failed => Some(chrome::Body(l10n.verify_request_load_failed_title())),
-		Answer::OpenFailed => Some(chrome::Body(
-			l10n.verify_request_open_failed(&item.app_name),
-		)),
-		Answer::Ready => None,
+		Answer::RateLimited => {
+			return chrome::Card(
+				883,
+				Fragment::new()
+					.with(chrome::Title(l10n.verify_request_rate_limited_title()))
+					.with(chrome::Body(l10n.verify_request_rate_limited_body(app))),
+			);
+		}
+		Answer::Failed => Some(l10n.error_generic().to_owned()),
+		Answer::ProofMissing => Some(l10n.verify_request_proof_missing(app)),
+		Answer::OpenFailed => Some(l10n.verify_request_open_failed(app)),
 	};
+	View()
+		.class(theme::STACK)
+		.children(notice.map(|message| chrome::Body(message).role(AriaRole::Alert)))
+		.child(choices(
+			item,
+			chooser(route, navigation, item, state),
+			capturer(route, navigation, item),
+		))
+}
+
+/// Sends an answer. Only the visit that asked, for the same person, hears back.
+fn chooser(
+	route: &VerifyRequest,
+	navigation: &Navigation,
+	item: &VerificationRequestView,
+	state: RwSignal<Answer>,
+) -> impl Fn(Choice) + Clone + Send + Sync + 'static {
+	let visit = crate::partner_visit_active();
 	let nav = navigation.clone();
 	let expected = Route::VerifyRequest(route.clone());
-	let id = item.id.clone();
-	let action_id = item.action_id.clone();
+	let item = item.clone();
 	let client = use_query_client();
 	let session = partner_return::session_id(&client);
-	let journey = Journey::current();
-	let choose = move |choice| {
+	move |choice| {
 		if visit.try_get() != Some(true)
 			|| nav.current() != expected
 			|| !matches!(
 				state.try_get(),
-				Some(Answer::Ready | Answer::Failed | Answer::OpenFailed)
-			) {
+				Some(Answer::Ready | Answer::Failed | Answer::ProofMissing | Answer::OpenFailed)
+			)
+			|| !partner_return::current(&client, session.as_deref())
+		{
 			return;
 		}
-		if expired(expires_at) {
+		if out_of_time(&item) {
 			state.set(Answer::Failed);
 			return;
 		}
-		if choice == Choice::Decline {
-			personal.set(true);
-			state.set(Answer::Ready);
-			return;
-		}
-		if !partner_return::current(&client, session.as_deref()) {
-			return;
-		}
 		state.set(Answer::Sending);
-		let navigation = nav.clone();
-		let nav = nav.clone();
-		let expected = expected.clone();
-		let session = session.clone();
-		let auth = client.clone();
-		let active = move || {
-			visit.try_get() == Some(true)
-				&& nav.current() == expected
-				&& state.try_get() == Some(Answer::Sending)
-				&& partner_return::current(&auth, session.as_deref())
+		let active = {
+			let (nav, expected) = (nav.clone(), expected.clone());
+			let (auth, session) = (client.clone(), session.clone());
+			move || {
+				visit.try_get() == Some(true)
+					&& nav.current() == expected
+					&& state.try_get() == Some(Answer::Sending)
+					&& partner_return::current(&auth, session.as_deref())
+			}
 		};
-		let request_id = id.clone();
-		if choice == Choice::Return {
-			let response = call_with(
-				ReturnVerificationRequest {
-					request_id,
-					declined,
-				},
-				CallOptions::new(),
-			);
-			Executor::spawn_local(async move {
-				let result = response.await;
-				if !active() {
-					return;
-				}
-				let opened = match result {
-					Ok(reply) if !expired(expires_at) => {
-						partner_return::open_verification(reply, declined).await
-					}
-					_ => false,
-				};
-				if active() {
-					state.set(if opened {
-						Answer::Returned
-					} else {
-						Answer::OpenFailed
-					});
-				}
-			});
-			return;
-		}
 		// Resolve the session's RPC client while still in the click handler.
-		let response: PinnedLocalFuture<Result<VerificationRequestView, FnError>> = match choice {
-			Choice::Start => Box::pin(call_with(
-				StartVerificationRequest { request_id },
-				CallOptions::new(),
-			)),
-			Choice::Cancel => Box::pin(call_with(
-				CancelVerificationRequest { request_id },
-				CallOptions::new(),
-			)),
-			_ => return,
-		};
+		let response = send(choice, item.id.clone());
 		let client = client.clone();
-		let expected_id = id.clone();
-		let expected_action = action_id.clone();
+		let expected_id = item.id.clone();
 		Executor::spawn_local(async move {
 			let result = response.await;
 			if !active() {
 				return;
 			}
-			let Ok(view) = result.map(for_display) else {
-				state.set(Answer::Failed);
-				client.invalidate_scope(&requests()).await;
-				return;
+			let reply = match result {
+				Ok(reply) if reply.view.id == expected_id => reply,
+				Ok(_) => return state.set(Answer::Failed),
+				Err(error) => {
+					// Someone else may have answered, or it ran out of time.
+					client.invalidate_scope(&requests()).await;
+					if active() {
+						state.set(Answer::refused(&error));
+					}
+					return;
+				}
 			};
-			if view.id != expected_id || view.action_id != expected_action {
-				state.set(Answer::Failed);
+			client.set_query_data(&requests(), expected_id.clone(), reply.view);
+			if choice == Choice::Accept {
+				state.set(Answer::Ready);
 				return;
 			}
-			let id = view.id.clone();
-			let action = Action {
-				action: view.action_id.clone(),
+			// The address may hold a one-time code. Open it once, and keep nothing.
+			let opened = match reply.redirect_to {
+				Some(address) => {
+					let declined = choice == Choice::Decline;
+					partner_return::open_verification(address, &expected_id, declined).await
+				}
+				None => false,
 			};
-			let start = choice == Choice::Start
-				&& view.is_participant
-				&& view.status == "in_progress"
-				&& !expired(view.expires_at_unix);
-			client.set_query_data(&requests(), id.clone(), view);
-			state.set(Answer::Ready);
-			if start {
-				journey.0.set(Some((
-					Route::Action(action.clone()),
-					VerifyRequest { request: id },
-				)));
-				navigation.navigate(action);
+			if active() {
+				state.set(if opened {
+					Answer::Returned
+				} else {
+					Answer::OpenFailed
+				});
 			}
 		});
-	};
-	View()
-		.class(theme::STACK)
-		.children(notice.map(|message| message.role(AriaRole::Alert)))
-		.child(choices(item, declined, choose))
+	}
+}
+
+fn send(
+	choice: Choice,
+	request_id: String,
+) -> PinnedLocalFuture<Result<VerificationRequestAnswer, FnError>> {
+	let options = CallOptions::new();
+	match choice {
+		Choice::Accept => {
+			let accepted = call_with(AcceptVerificationRequest { request_id }, options);
+			Box::pin(async move {
+				accepted.await.map(|view| VerificationRequestAnswer {
+					view,
+					redirect_to: None,
+				})
+			})
+		}
+		Choice::Decline => Box::pin(call_with(
+			DeclineVerificationRequest { request_id },
+			options,
+		)),
+		Choice::Return => Box::pin(call_with(FinishVerificationRequest { request_id }, options)),
+	}
+}
+
+/// Opens the live capture for one step, and remembers the way back here.
+fn capturer(
+	route: &VerifyRequest,
+	navigation: &Navigation,
+	item: &VerificationRequestView,
+) -> impl Fn(String) + Clone + Send + Sync + 'static {
+	let journey = Journey::current();
+	let navigation = navigation.clone();
+	let request = route.clone();
+	let attempt = item
+		.capture
+		.as_ref()
+		.map(|capture| capture.attempt_id.clone());
+	move |requirement| {
+		if navigation.current() != Route::VerifyRequest(request.clone()) {
+			return;
+		}
+		if let Some(attempt) = attempt.clone() {
+			let capture = Capture {
+				attempt,
+				requirement,
+			};
+			journey
+				.0
+				.set(Some((Route::Capture(capture.clone()), request.clone())));
+			navigation.navigate(capture);
+		}
+	}
+}
+
+/// How the proof went, as far as this phone knows.
+fn progress(item: &VerificationRequestView) -> String {
+	let l10n = use_l10n();
+	match item.state {
+		VerificationRequestState::Verified => l10n.verify_request_returning_passed().to_owned(),
+		VerificationRequestState::Rejected => l10n.verify_request_returning_failed(&item.app_name),
+		VerificationRequestState::Declined => l10n.verify_request_declined_body(&item.app_name),
+		_ => l10n.verify_request_returning_checking(&item.app_name),
+	}
 }
 
 fn choices(
 	item: &VerificationRequestView,
-	declined: bool,
+	choose: impl Fn(Choice) + Clone + Send + Sync + 'static,
+	capture: impl Fn(String) + Clone + Send + Sync + 'static,
+) -> Element {
+	let l10n = use_l10n();
+	let seed = chrome::seed_for(&item.id);
+	let app = &item.app_name;
+	match (item.state, &item.capture) {
+		(VerificationRequestState::Open, _) => consent(item, choose),
+		(VerificationRequestState::Accepted, Some(steps)) => View()
+			.class("gap-6")
+			.child(chrome::Title(l10n.verify_request_proof_title(app)))
+			.child(next_step(item, steps, capture))
+			.child(chrome::Quiet(
+				l10n.verify_request_decline_instead(),
+				move || choose(Choice::Decline),
+				false,
+				seed + 2,
+			)),
+		(
+			VerificationRequestState::Checking
+			| VerificationRequestState::Verified
+			| VerificationRequestState::Rejected,
+			_,
+		) => View()
+			.class("gap-6")
+			.child(chrome::Card(
+				seed,
+				Fragment::new()
+					.with(
+						(item.state == VerificationRequestState::Verified)
+							.then(|| sketches::stamp(88.0, seed + 1)),
+					)
+					.with(chrome::Title(l10n.verify_request_proof_in()))
+					.with(chrome::Body(progress(item))),
+			))
+			.child(chrome::Primary(
+				l10n.verify_request_return(app),
+				move || choose(Choice::Return),
+				false,
+				seed + 3,
+			)),
+		// Declining again gives the same address, so the App still hears it.
+		(VerificationRequestState::Declined, _) => View()
+			.class("gap-6")
+			.child(ended(item, item.state))
+			.child(chrome::Primary(
+				l10n.verify_request_return(app),
+				move || choose(Choice::Decline),
+				false,
+				seed + 3,
+			)),
+		(state, _) => ended(item, state),
+	}
+}
+
+/// A request this person can no longer answer, in plain words.
+fn ended(item: &VerificationRequestView, state: VerificationRequestState) -> Element {
+	let l10n = use_l10n();
+	let app = &item.app_name;
+	let (title, body) = match state {
+		VerificationRequestState::Expired => (
+			l10n.verify_request_expired_title(),
+			l10n.verify_request_expired_body(app),
+		),
+		VerificationRequestState::Taken => (
+			l10n.verify_request_taken_title(),
+			l10n.verify_request_taken_body(app),
+		),
+		VerificationRequestState::Declined => (
+			l10n.verify_request_you_declined_title(),
+			l10n.verify_request_you_declined_body(app),
+		),
+		_ => (
+			l10n.verify_request_closed_title(),
+			l10n.verify_request_closed_body(app),
+		),
+	};
+	chrome::Card(
+		chrome::seed_for(&item.id),
+		Fragment::new()
+			.with(chrome::Title(title))
+			.with(chrome::Body(body)),
+	)
+}
+
+/// Who is asking, for what, and exactly what they will get.
+fn consent(
+	item: &VerificationRequestView,
 	choose: impl Fn(Choice) + Clone + Send + Sync + 'static,
 ) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
 	let app = &item.app_name;
-	let mut body = View().class("gap-6").child(
-		View()
-			.class("gap-1")
-			.child(chrome::Label(l10n.verify_request_from(app)))
-			.child(chrome::Title(item.action_title.clone())),
-	);
-	let resume = item.status == "in_progress" && item.is_participant;
-	if (item.status == "open" && !item.is_participant && !declined) || resume {
-		let start = choose.clone();
-		if resume {
-			body = body.child(chrome::Label(l10n.attempt_status_collecting_evidence()));
-		}
-		body = body
-			.child(action_scope(item))
-			.child(chrome::RoleCard(
-				Role::Review,
+	let kind = item.kind.as_str();
+	let media = item.kind != VerificationRequestKind::Location;
+	let accept = choose.clone();
+	let left = u64::try_from(item.expires_at_unix)
+		.unwrap_or_default()
+		.saturating_sub(leptoskit::query::now_ms() / 1000)
+		/ 60;
+	let how = [
+		Some(l10n.verify_request_how_capture(kind)),
+		item.spoken_word
+			.then(|| l10n.verify_request_how_word().to_owned()),
+		(media && item.checks_place).then(|| l10n.verify_request_how_place().to_owned()),
+		media.then(|| {
+			if item.checks_content {
+				l10n.verify_request_how_content()
+			} else {
+				l10n.verify_request_how_capture_only()
+			}
+			.to_owned()
+		}),
+	];
+	let shared = [
+		Some(l10n.verify_request_shares_result().to_owned()),
+		item.checks_place
+			.then(|| l10n.verify_request_shares_place().to_owned()),
+		media.then(|| {
+			if item.shares_media {
+				l10n.verify_request_shares_media(kind)
+			} else {
+				l10n.verify_request_keeps_media(kind)
+			}
+		}),
+		Some(l10n.verify_request_shares_subject(app)),
+	];
+	let lines = |lines: [Option<String>; 4]| {
+		lines
+			.into_iter()
+			.flatten()
+			.map(chrome::Body)
+			.collect::<Vec<_>>()
+	};
+	View()
+		.class("gap-6")
+		.child(
+			View()
+				.class("gap-1")
+				.child(chrome::Label(l10n.verify_request_from(app)))
+				.child(chrome::Title(l10n.verify_request_asks(kind, app))),
+		)
+		// The App's own words, quoted so they never read as Verily's.
+		.children(item.instructions.as_deref().map(|words| {
+			chrome::Card(
 				seed,
 				Fragment::new()
-					.with(chrome::Title(l10n.verify_request_shared_heading(app)))
-					.with(chrome::Body(l10n.verify_request_shares_result()))
-					.with(chrome::Body(l10n.verify_request_shares_subject(app))),
-			))
-			.child(chrome::Primary(
-				if resume {
-					l10n.do_nearby_continue()
-				} else {
-					l10n.verify_request_accept()
-				},
-				move || start(Choice::Start),
-				false,
-				seed + 1,
-			))
-			.child(chrome::Quiet(
-				if resume {
-					l10n.verify_request_decline_instead()
-				} else {
-					l10n.verify_request_decline()
-				},
-				move || {
-					choose(if resume {
-						Choice::Cancel
-					} else {
-						Choice::Decline
-					})
-				},
-				false,
-				seed + 2,
-			));
-	} else {
-		let label = match item.status.as_str() {
-			"open" if declined => l10n.verify_request_declined_title(),
-			"expired" => l10n.verify_request_expired_title(),
-			"verified" => l10n.attempt_status_verified(),
-			"rejected" => l10n.attempt_status_rejected(),
-			"pending_review" => l10n.attempt_status_pending_review(),
-			"verifying" => l10n.attempt_status_verifying(),
-			"capacity_reached" => l10n.attempt_status_capacity_reached(),
-			"in_progress" => l10n.verify_request_taken_title(),
-			_ => l10n.verify_request_closed_title(),
-		};
-		let detail = match item.status.as_str() {
-			"expired" => Some(l10n.verify_request_expired_body(app)),
-			"cancelled" => Some(l10n.verify_request_closed_body(app)),
-			"open" if declined && item.can_return => Some(l10n.verify_request_declined_body(app)),
-			_ => None,
-		};
-		body = body.child(chrome::Card(
-			seed,
+					.with(chrome::Label(l10n.verify_request_their_words()))
+					.with(chrome::Body(l10n.verify_request_instructions(words))),
+			)
+		}))
+		.child(chrome::Card(
+			seed + 1,
 			Fragment::new()
-				.with(
-					(item.status == "verified" && item.is_participant)
-						.then(|| sketches::stamp(88.0, seed + 1)),
-				)
-				.with(chrome::Title(label))
-				.with(detail.map(chrome::Body)),
-		));
-		if item.can_return
-			&& (declined
-				|| (item.is_participant
-					&& matches!(
-						item.status.as_str(),
-						"verified" | "rejected" | "pending_review" | "verifying" | "cancelled"
-					))) {
-			body = body.child(chrome::Primary(
-				l10n.verify_request_return(app),
-				move || choose(Choice::Return),
-				false,
-				seed + 3,
-			));
-		}
-	}
-	body
+				.with(chrome::Title(l10n.verify_request_how_heading()))
+				.with(lines(how)),
+		))
+		.child(chrome::RoleCard(
+			Role::Review,
+			seed + 2,
+			Fragment::new()
+				.with(chrome::Title(l10n.verify_request_shared_heading(app)))
+				.with(lines(shared)),
+		))
+		.child(chrome::Muted(l10n.verify_request_time_left(
+			i64::try_from(left.max(1)).unwrap_or(i64::MAX),
+		)))
+		.child(chrome::Primary(
+			l10n.verify_request_accept(),
+			move || accept(Choice::Accept),
+			false,
+			seed + 3,
+		))
+		.child(chrome::Quiet(
+			l10n.verify_request_decline(),
+			move || choose(Choice::Decline),
+			false,
+			seed + 4,
+		))
 }
 
-/// Only show what the action actually specifies, without coordinates or a
-/// second way to start the action.
-fn action_scope(action: &VerificationRequestView) -> Element {
+/// What to capture now. The optional check-in comes first, because the
+/// attempt can settle as soon as the proof is in.
+fn next_step(
+	item: &VerificationRequestView,
+	steps: &VerificationRequestCapture,
+	capture: impl Fn(String) + Clone + Send + Sync + 'static,
+) -> Element {
 	let l10n = use_l10n();
-	let seed = chrome::seed_for(&action.id);
-	let proofs = action
-		.proofs
-		.iter()
-		.map(|proof| {
-			let kind = match proof.kind {
-				ProofKind::Photo => l10n.review_kind_photo(),
-				ProofKind::Video => l10n.review_kind_video(),
-				ProofKind::Audio => l10n.review_kind_audio(),
-				ProofKind::Presence => l10n.review_kind_location(),
-				ProofKind::Movement => l10n.review_kind_motion(),
-				ProofKind::VenueCode => l10n.review_kind_qr_code(),
-				ProofKind::App => l10n.review_kind_external_app(),
-				ProofKind::Note => l10n.review_kind_note(),
-			};
-			chrome::ProofRow::builder()
-				.text(proof.title.clone())
-				.detail(kind)
-				.outcome(chrome::Outcome::Open)
-				.seed(chrome::seed_for(&proof.id))
-				.build()
-		})
-		.collect::<Vec<_>>();
-	View()
-		.class("w-full min-w-0 gap-2")
-		.children((!action.place_name.trim().is_empty()).then(|| {
-			View()
-				.class("flex flex-row items-center gap-2")
-				.child(sketches::pin(22.0, seed))
-				.child(
-					View()
-						.class("flex-1 min-w-0")
-						.child(chrome::Label(action.place_name.clone())),
-				)
-		}))
-		.children(Fragment::new().with(proofs))
+	let seed = chrome::seed_for(&item.id);
+	let app = &item.app_name;
+	let kind = item.kind.as_str();
+	let skipped = remember("request.place_skipped", || false);
+	let optional = steps.place.clone().filter(|_| !skipped.get());
+	let place = if item.kind == VerificationRequestKind::Location {
+		Some(steps.proof.clone())
+	} else {
+		optional.clone()
+	};
+	if let Some(requirement) = place {
+		return chrome::Card(
+			seed,
+			Fragment::new()
+				.with(chrome::Title(l10n.verify_request_step_place()))
+				.with(chrome::Body(l10n.verify_request_step_place_body(app)))
+				.with(chrome::Primary(
+					l10n.verify_request_share_place(),
+					move || capture(requirement.clone()),
+					false,
+					seed + 1,
+				))
+				.with(optional.is_some().then(|| {
+					chrome::Quiet(
+						l10n.verify_request_skip_place(),
+						move || skipped.set(true),
+						false,
+						seed + 4,
+					)
+				})),
+		);
+	}
+	let proof = steps.proof.clone();
+	chrome::Card(
+		seed,
+		Fragment::new()
+			.with(
+				steps
+					.place
+					.is_some()
+					.then(|| chrome::Muted(l10n.verify_request_place_skipped(app))),
+			)
+			.with(chrome::Title(l10n.verify_request_step_media(kind)))
+			.with(chrome::Body(l10n.verify_request_step_media_body()))
+			.with(chrome::Primary(
+				l10n.verify_request_open_capture(kind),
+				move || capture(proof.clone()),
+				false,
+				seed + 1,
+			)),
+	)
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::model::ProofNeed;
 	use crate::partner_test::{button, tester};
 
-	fn view(status: &str, participant: bool) -> VerificationRequestView {
+	fn view(state: VerificationRequestState) -> VerificationRequestView {
 		VerificationRequestView {
 			id: "request-7".into(),
 			app_name: "Hiker".into(),
-			action_id: "walk".into(),
-			action_title: "Visit the gardens".into(),
-			place_name: "The gardens".into(),
-			proofs: vec![
-				ProofNeed {
-					id: "place".into(),
-					kind: ProofKind::Presence,
-					title: "Check in with your location".into(),
-					live: true,
-				},
-				ProofNeed {
-					id: "photo".into(),
-					kind: ProofKind::Photo,
-					title: "Take a photo".into(),
-					live: true,
-				},
-			],
-			is_participant: participant,
-			can_return: true,
-			status: status.into(),
+			kind: VerificationRequestKind::Video,
+			instructions: Some("Show the view from the summit.".into()),
+			checks_content: true,
+			checks_place: true,
+			spoken_word: true,
+			shares_media: true,
+			state,
+			capture: (state == VerificationRequestState::Accepted).then(|| {
+				VerificationRequestCapture {
+					attempt_id: "attempt-1".into(),
+					place: Some("place-1".into()),
+					proof: "proof-1".into(),
+				}
+			}),
 			expires_at_unix: 4_070_908_800,
-			callback_url: Some("https://private.example/return".into()),
-			receipt_jws: Some("signed-private-receipt".into()),
 		}
 	}
 
-	#[test]
-	fn declining_an_open_link_is_personal_and_offers_a_separate_return() {
-		crate::test_runtime::install();
-		let request = VerifyRequest {
-			request: "request-7".into(),
-		};
-		let nav = Navigation::new(request.clone());
-		let mut ui = tester(move || answer(&request, &nav, &view("open", false)));
+	fn shows(ui: &leptoskit_testing::WidgetTester, labels: &[&str]) {
 		let tree = ui.tree();
-		for label in [
-			"Visit the gardens",
-			"Check in with your location",
-			"Take a photo",
-			"What Hiker gets",
-		] {
-			assert!(tree.contains(label), "{label}");
+		for label in labels {
+			assert!(tree.contains(label), "{label} is missing from {tree}");
 		}
-		assert!(!tree.contains("private.example") && !tree.contains("signed-private-receipt"));
-		assert!(ui.find(&button("Return to Hiker")).is_err());
-		ui.tap(&button("Decline")).unwrap();
+	}
+
+	#[test]
+	fn consent_says_who_asks_what_happens_and_exactly_what_is_shared() {
+		let item = view(VerificationRequestState::Open);
+		let ui = tester(move || choices(&item, |_| {}, |_| {}));
+		shows(
+			&ui,
+			&[
+				"From Hiker",
+				"Hiker wants a live video",
+				"“Show the view from the summit.”",
+				"Verily gives you a word to say while you record.",
+				"Verily checks your location once, to see if you're at their place.",
+				"Verily checks it shows what they asked for.",
+				"What Hiker gets",
+				"Whether you were inside their place. Never where you were.",
+				"A copy of your video to download.",
+				"A private ID made only for Hiker.",
+			],
+		);
+		assert!(ui.find(&button("Accept and start")).is_ok());
+		assert!(ui.find(&button("Decline")).is_ok());
+	}
+
+	#[test]
+	fn consent_never_promises_a_check_or_a_share_the_app_did_not_ask_for() {
+		let mut item = view(VerificationRequestState::Open);
+		item.kind = VerificationRequestKind::Photo;
+		item.instructions = None;
+		item.checks_content = false;
+		item.checks_place = false;
+		item.spoken_word = false;
+		item.shares_media = false;
+		let ui = tester(move || choices(&item, |_| {}, |_| {}));
+		shows(
+			&ui,
+			&[
+				"Hiker wants a live photo",
+				"Verily checks it's a genuine live capture.",
+				"Not your photo. It stays with Verily.",
+			],
+		);
+		let tree = ui.tree();
+		for absent in [
+			"What they asked for",
+			"a word to say",
+			"their place",
+			"A copy of your",
+		] {
+			assert!(!tree.contains(absent), "{absent}");
+		}
+
+		let mut item = view(VerificationRequestState::Open);
+		item.kind = VerificationRequestKind::Location;
+		item.spoken_word = false;
+		item.shares_media = false;
+		let ui = tester(move || choices(&item, |_| {}, |_| {}));
+		shows(&ui, &["Hiker wants to check you're at their place"]);
+		assert!(!ui.tree().contains("It stays with Verily"));
+	}
+
+	#[test]
+	fn the_optional_check_in_comes_first_and_can_be_skipped() {
+		let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let seen = opened.clone();
+		let item = view(VerificationRequestState::Accepted);
+		let mut ui = tester(move || {
+			let seen = seen.clone();
+			choices(&item, |_| {}, move |step| seen.lock().unwrap().push(step))
+		});
+		assert!(ui.find(&button("Open the camera")).is_err());
+		ui.tap(&button("Share my location")).unwrap();
+		ui.tap(&button("Continue without it")).unwrap();
 		ui.pump();
-		assert!(ui.tree().contains("Request declined"));
-		assert!(ui.find(&button("Return to Hiker")).is_ok());
-		assert!(ui.find(&button("Accept and start")).is_err());
+		assert!(ui.find(&button("Share my location")).is_err());
+		shows(&ui, &["Skipped. Hiker will see your place wasn't checked."]);
+		ui.tap(&button("Open the camera")).unwrap();
+		assert_eq!(*opened.lock().unwrap(), ["place-1", "proof-1"]);
+		assert!(ui.find(&button("Cancel this request")).is_ok());
 	}
 
 	#[test]
-	fn only_the_participant_can_resume_or_return_from_a_claimed_link() {
-		for (status, participant, label, resume, back) in [
-			("in_progress", true, "In progress", true, false),
-			("in_progress", false, "Someone else answered", false, false),
-			("started", true, "This request is closed", false, false),
-			("pending_review", true, "With a reviewer", false, true),
-			("verified", true, "Verified", false, true),
-			("verified", false, "Verified", false, false),
-			("rejected", true, "Not accepted", false, true),
-			("expired", true, "This request has expired", false, false),
+	fn a_location_request_captures_its_place_as_the_proof() {
+		let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let seen = opened.clone();
+		let mut item = view(VerificationRequestState::Accepted);
+		item.kind = VerificationRequestKind::Location;
+		item.capture.as_mut().unwrap().place = None;
+		let mut ui = tester(move || {
+			let seen = seen.clone();
+			choices(&item, |_| {}, move |step| seen.lock().unwrap().push(step))
+		});
+		assert!(ui.find(&button("Continue without it")).is_err());
+		ui.tap(&button("Share my location")).unwrap();
+		assert_eq!(*opened.lock().unwrap(), ["proof-1"]);
+	}
+
+	#[test]
+	fn only_a_finished_or_declined_request_offers_the_way_back() {
+		use VerificationRequestState as State;
+		for (state, label, back) in [
+			(State::Accepted, "Your proof for Hiker", false),
+			(State::Checking, "Verily is still checking your proof", true),
+			(
+				State::Verified,
+				"Verily checked your proof and it passed",
+				true,
+			),
+			(State::Rejected, "Your proof didn't pass", true),
+			(State::Declined, "You declined this request", true),
+			(State::Expired, "This request has expired", false),
+			(State::Taken, "Someone else answered this request", false),
 		] {
-			let item = for_display(view(status, participant));
-			assert!(item.callback_url.is_none() && item.receipt_jws.is_none());
-			let ui = tester(move || choices(&item, false, |_| {}));
-			assert!(ui.tree().contains(label), "{status}");
-			assert_eq!(ui.find(&button("Continue")).is_ok(), resume);
-			assert_eq!(ui.find(&button("Return to Hiker")).is_ok(), back);
+			let item = view(state);
+			let ui = tester(move || choices(&item, |_| {}, |_| {}));
+			shows(&ui, &[label]);
+			assert_eq!(ui.find(&button("Return to Hiker")).is_ok(), back, "{label}");
 			assert!(ui.find(&button("Accept and start")).is_err());
+			assert!(ui.find(&button("Decline")).is_err());
 		}
 	}
 
 	#[test]
-	fn malformed_and_expired_links_have_no_decision_or_return() {
+	fn malformed_and_late_links_offer_nothing_to_answer() {
 		crate::test_runtime::install();
 		let invalid = VerifyRequest {
 			request: "../outside".into(),
 		};
 		let nav = Navigation::new(invalid.clone());
 		let ui = tester(move || Page(&invalid, &nav));
-		assert!(ui.tree().contains("We couldn't find this request"));
+		shows(&ui, &["We couldn't find this request"]);
 		assert!(ui.find(&button("Accept and start")).is_err());
-		for (status, participant) in [("open", false), ("in_progress", true)] {
-			let mut item = view(status, participant);
+		for state in [
+			VerificationRequestState::Open,
+			VerificationRequestState::Accepted,
+		] {
+			let mut item = view(state);
 			item.expires_at_unix = 1;
 			let request = VerifyRequest {
 				request: item.id.clone(),
 			};
 			let nav = Navigation::new(request.clone());
 			let ui = tester(move || answer(&request, &nav, &item));
-			assert!(ui.tree().contains("This request has expired"));
-			for label in ["Continue", "Accept and start", "Decline", "Return to Hiker"] {
-				assert!(ui.find(&button(label)).is_err());
+			shows(&ui, &["This request has expired"]);
+			for label in [
+				"Accept and start",
+				"Decline",
+				"Share my location",
+				"Cancel this request",
+				"Return to Hiker",
+			] {
+				assert!(ui.find(&button(label)).is_err(), "{label}");
 			}
 		}
 	}
 
 	#[test]
-	fn only_the_claimed_action_and_same_attempt_keep_the_continuation() {
-		use crate::Capture;
+	fn a_refusal_says_what_the_person_can_do() {
+		let server = |code: &str| Answer::refused(&FnError::Server(code.into()));
+		let invalid = |code: &str| Answer::refused(&FnError::Invalid(code.into()));
+		assert!(server("tooManyRequests") == Answer::RateLimited);
+		assert!(invalid("proofMissing") == Answer::ProofMissing);
+		// The reloaded request explains these two by itself.
+		assert!(server("requestUnavailable") == Answer::Ready);
+		assert!(invalid("requestExpired") == Answer::Ready);
+		assert!(server("anything else") == Answer::Failed);
+	}
+
+	#[test]
+	fn only_captures_on_the_same_attempt_keep_the_continuation() {
 		crate::test_runtime::install();
 		leptoskit::reactive::Owner::new().with(|| {
-			let action = Route::Action(Action {
-				action: "walk".into(),
-			});
 			let capture = |attempt: &str, step: &str| {
 				Route::Capture(Capture {
 					attempt: attempt.into(),
@@ -640,14 +886,13 @@ mod tests {
 			let request = VerifyRequest {
 				request: "req_99".into(),
 			};
-			track(&action);
-			let journey = Journey::current();
-			journey.0.set(Some((action.clone(), request.clone())));
 			let first = capture("one", "place");
 			let second = capture("one", "photo");
-			journey.advance(&action, &first);
-			assert_eq!(journey.request(&action), None);
+			track(&first);
+			let journey = Journey::current();
+			journey.0.set(Some((first.clone(), request.clone())));
 			journey.advance(&first, &second);
+			assert_eq!(journey.request(&first), None);
 			assert_eq!(journey.request(&second), Some(request));
 			let unrelated = capture("two", "photo");
 			journey.advance(&second, &unrelated);
