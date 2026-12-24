@@ -167,25 +167,27 @@ sequenceDiagram
   alone, but never later: that would be another escrow. Once the server has
   ended the pool, its `expires_at` is the server's own clock and is not compared
   with the escrow's. Every other term must still match.
-- **Release is a durable, idempotent job.** A retry of the same index either
-  succeeds or fails with `PayoutAlreadyReleased`, which the job resolves by
-  reading the bitmap. It never pays twice. Once the escrow is closed, the job
-  reads the final bitmap from its `EscrowClosed` event instead.
+- **Release is a durable, idempotent job.** Every try of a payout sends the
+  same index, and the escrow pays an index once, so a retry never pays twice.
+  Once an index is set, the job settles the payout from the bitmap. Only the
+  server sends payouts: no public operation does. See
+  [When a payout is tried again](#when-a-payout-is-tried-again).
 - **One escrow per pool row.** Closing removes the escrow account, so the same
   creator and pool id can open a fresh escrow with an empty bitmap. The server
   never funds a pool id twice, and it stops a pool's release jobs once it has
   seen `EscrowClosed`, so a stale retry can never pay from a later escrow.
 - **No wallet, no loss.** A verified participant without a linked wallet keeps
   a reserved payout; it is released when they link one, until the refund
-  window closes.
-- **Valuable payouts need a person.** A payout above the configured review
-  threshold is only released on proof a person accepted. An attempt that would
+  window opens. An account that is closed or disabled later is still paid what
+  it won, to the wallet it linked before.
+- **Valuable payouts need a person.** A payout above the review threshold
+  (`VERILY_REWARD_REVIEW_THRESHOLD_ATOMS`) is only released on proof a person accepted. An attempt that would
   win one waits for a reviewer before anything is reserved, even when every
   proof was accepted automatically.
 
 ## Server gateway
 
-The server reaches the program only through the `RewardGateway` trait in
+The server reaches the program only through the `Gateway` in
 `verily_rewards/src/gateway.rs`. `VERILY_REWARD_ESCROW_MODE` picks
 the implementation:
 
@@ -218,10 +220,10 @@ unsigned v0 transaction with the creator as fee payer and only signer, and
 the app signs and sends it through Mobile Wallet Adapter. Verily's keys never
 appear in a creator's transaction.
 
-| `VERILY_REWARD_SIGNER` | Custody                                                              | Allowed                                                          |
-| ---------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `kms`                  | Cloud KMS Ed25519 key versions; the key bytes never reach the server | Every run mode; the only option for staging, production, mainnet |
-| `local-keypair`        | Solana CLI keypair JSON from Monosecret secrets                      | Development and test, devnet                                     |
+| Keys set        | Custody                                                              | Allowed                                                          |
+| --------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Both KMS keys   | Cloud KMS Ed25519 key versions; the key bytes never reach the server | Every run mode; the only option for staging, production, mainnet |
+| Arbiter keypair | Solana CLI keypair JSON from Monosecret secrets                      | Development and test, devnet                                     |
 
 Both modes pin each key's public address. A local keypair must be internally
 consistent and match its pinned address. A KMS key must report the pinned
@@ -236,10 +238,10 @@ and every signature KMS returns is verified locally before it is attached.
 | `VERILY_REWARD_CLUSTER`                                                               | `devnet` or `mainnet`.                                                                                                                                  |
 | `VERILY_REWARD_SOLANA_RPC_URL` (secret)                                               | HTTPS without credentials in the authority; plain HTTP only for a loopback validator in development and test. Never logged: providers embed keys in it. |
 | `VERILY_REWARD_ARBITER_ADDRESS`, `VERILY_REWARD_FEE_PAYER_ADDRESS`                    | Pinned public keys.                                                                                                                                     |
-| `VERILY_REWARD_SIGNER`                                                                | `kms` or `local-keypair`.                                                                                                                               |
-| `VERILY_REWARD_ARBITER_KEYPAIR`, `VERILY_REWARD_FEE_PAYER_KEYPAIR` (secrets)          | Local keypairs, development and test only.                                                                                                              |
-| `VERILY_REWARD_KMS_ARBITER_KEY`, `VERILY_REWARD_KMS_FEE_PAYER_KEY`                    | `projects/…/cryptoKeyVersions/N` resource names; different keys.                                                                                        |
+| `VERILY_REWARD_ARBITER_KEYPAIR`, `VERILY_REWARD_FEE_PAYER_KEYPAIR` (secrets)          | Local keypairs, development and test only. Without a fee payer's, the arbiter pays the fees too.                                                        |
+| `VERILY_REWARD_ARBITER_KMS_KEY`, `VERILY_REWARD_FEE_PAYER_KMS_KEY`                    | `projects/…/cryptoKeyVersions/N` resource names. Use different keys.                                                                                    |
 | `VERILY_REWARD_KMS_CREDENTIALS_FILE` or `VERILY_REWARD_KMS_CREDENTIALS_JSON` (secret) | Exactly one service-account source; a file must be `0600`.                                                                                              |
+| `VERILY_REWARD_REVIEW_THRESHOLD_ATOMS`                                                | A payout above this needs proof that a person accepted.                                                                                                 |
 | `VERILY_REWARD_SOLANA_GENESIS_HASH`                                                   | Development and test only, for a local validator on devnet settings. Otherwise the cluster's pinned genesis hash is required.                           |
 | `VERILY_REWARD_ESCROW_PROGRAM_ID`                                                     | Optional. Anything other than the generated client's program id is refused outside development and test.                                                |
 | `VERILY_REWARD_MAINNET_ENABLED`                                                       | Exactly `true` to allow mainnet, and only in the production run mode with KMS custody.                                                                  |
@@ -269,33 +271,34 @@ enabling it is a reviewed, deliberate deployment change, not a default.
   the vault is missing, is not the escrow's associated token account for its
   mint, is not an SPL Token account of that mint owned by the escrow, or is
   frozen.
-- **Release**, against `confirmed` state: the escrow must still be the pool's
-  (same creator, arbiter, mint, vault, pool id, and immutable terms) and must
-  never show fewer releases than the server recorded, which would mean a
-  fresh escrow was opened at the same address after this one closed. An index
-  already set is settled without sending. Otherwise the gateway sends
+- **Release**: the pool must belong to the cluster and mint this server uses,
+  because an escrow has the same address on every network. The escrow must still
+  be the pool's (same creator, arbiter, mint, vault, pool id, and immutable
+  terms) and must never show fewer releases
+  than the server recorded more than a minute ago, which would mean a fresh
+  escrow was opened at the same address after this one closed. Newer releases
+  don't count, because finalized state is some seconds behind. An index already
+  set is settled without sending. Otherwise the gateway sends
   `[CreateIdempotent(recipient ATA, payer = fee payer), ReleasePayout(index)]`
-  signed by the fee payer and the arbiter, with preflight, and reports
-  `RewardReleased` once that signature is `confirmed` without error, within a
-  bounded wait.
-- **The released bitmap** (`isPayoutReleased`) is read at `finalized`, because
-  the payout job marks a payout paid on it without a signature of its own.
-  When the escrow account is gone, the answer is unknown and the call throws:
-  the final bitmap lives only in the `EscrowClosed` event, which the server
-  does not record yet, and the payout job never marks a payout paid on an
-  unknown.
+  signed by the fee payer and the arbiter, with preflight, and the payout is
+  released once that signature is `confirmed` without error, within a bounded
+  wait.
+- **The released bitmap** is read at `finalized`, because the payout job marks
+  a payout paid on it without a signature of its own. When the escrow account
+  is gone, the bitmap is unknown, and the payout job never marks a payout paid
+  on an unknown.
 - Custom error codes are attributed through the logs: the escrow's codes
   overlap SPL Token's, so a code counts as the escrow's only when the
-  innermost failing program in the logs is the escrow program. Events are
-  decoded only through `parseVerilyEscrowEventsFromLogs` over complete logs,
-  which follows the runtime's invoke frames.
+  innermost failing program in the logs is the escrow program. A refused
+  preflight carries those logs. For a transaction that landed and failed, the
+  server fetches them.
 
 ### Release outcomes
 
-`PayoutAlreadyReleased` becomes `RewardAlreadyReleased` only after the
-finalized bitmap confirms the bit. Every other failure is a
-`RewardReleaseFailed` with a stable code and never RPC or provider text. A
-retry always uses the same index.
+A payout counts as released once its transaction is confirmed, or once the
+finalized bitmap shows its index. Everything else is a failure with a stable
+code (`ReleaseCode` in `verily_rewards/src/decide.rs`), and never RPC or
+provider text. A retry always uses the same index.
 
 | Code                                         | Retryable | Meaning                                                                                        |
 | -------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------- |
@@ -309,12 +312,44 @@ retry always uses the same index.
 | `escrow_replaced`                            | yes       | Fewer releases on chain than recorded: a fresh escrow, or a lagging RPC node. Never paid from. |
 | `refund_window_reached`                      | no        | `ReleaseWindowClosed`: the refund window opened.                                               |
 | `escrow_closed`                              | no        | The escrow account is gone.                                                                    |
-| `escrow_mismatch`, `arbiter_mismatch`        | no        | The escrow is not this pool's, or not Verily's arbiter's.                                      |
+| `escrow_mismatch`, `arbiter_mismatch`        | no        | The escrow is not this pool's or not Verily's arbiter's, or the pool is on another network.    |
 | `invalid_recipient`                          | no        | The wallet is not an address, or is the escrow itself.                                         |
 | `payout_index_out_of_range`                  | no        | The index is outside the escrow.                                                               |
 | `token_account_frozen`                       | no        | The vault or the recipient's token account is frozen (USDC has a freeze authority).            |
 | `vault_underfunded`, `token_transfer_failed` | no        | SPL Token refused the transfer.                                                                |
 | `release_rejected`                           | varies    | Any other rejection; retryable only for transaction-level errors.                              |
+
+### When a payout is tried again
+
+The server looks for due payouts every minute (`send_payouts` in
+`verily_backend/src/jobs.rs`). A try never holds a database transaction open
+while Solana answers:
+
+1. It claims the payout: the status becomes `releasing`, the try is counted, and
+   nobody else may try for ten minutes.
+2. It reads the escrow and sends the release, for five minutes at most.
+3. It stores how that went, but only while the payout is still in that same
+   try. A late answer never changes a payout that was released or expired in the
+   meantime.
+
+If the server stops halfway, the claim ends after ten minutes. The next try
+reads the escrow first, so it finds out whether the last one paid.
+
+| Column in `reward_payouts` | Meaning                                                            |
+| -------------------------- | ------------------------------------------------------------------ |
+| `release_tries`            | How often the payout was tried                                     |
+| `release_due_at`           | When it is tried next, or when the claim of the current try ends   |
+| `last_error_code`          | Why the last try failed; empty during a try and once it is settled |
+
+After a failure that can pass by itself (`yes` in the table above), the payout
+stays `releasing` and the wait doubles from one minute up to an hour. Any other
+failure makes it `failed`. It is still tried once a day, because someone may
+have thawed an account or corrected a setting. All of this stops at
+`refund_after`.
+
+The log has a warning for each failed try, and an error (`a payout needs
+attention`) for a failure that someone has to repair, or from the sixth try on.
+Both name the payout and the code.
 
 ### Testing
 
@@ -344,8 +379,8 @@ Before mainnet:
 - Production KMS keys (HSM protection level) provisioned, pinned, and covered
   by IAM that only the server's service account holds; the program's upgrade
   authority held by a reviewed multisig.
-- A watcher that records every `EscrowClosed` final bitmap (so
-  `isPayoutReleased` can settle payouts after a close) and compares every
+- A watcher that records every `EscrowClosed` final bitmap (so that payouts can
+  be settled after a close) and compares every
   `PayoutReleased` event with the database by escrow address and index,
   alerting on any release the server did not record.
 - Frozen-account handling: USDC's freeze authority can freeze a vault or a

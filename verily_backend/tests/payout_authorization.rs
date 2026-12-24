@@ -1,20 +1,19 @@
-//! Call the standalone rewards mutations directly, without the app's guards.
+//! Who may act on a payout, and who still gets paid.
 
 mod support;
 
+use leptoskit_db::Db;
 use solana_kit_core::crypto::Keypair;
 use support::*;
 use uuid::Uuid;
 use verily_backend::jobs::run_payout_recovery_sweep;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::Reviewer;
-use verily_rewards::ops::{
-	AcceptPayoutReview, CreateWalletLinkChallenge, LinkPayoutWallet, ReleasePayout,
-};
+use verily_rewards::ops::{AcceptPayoutReview, CreateWalletLinkChallenge, LinkPayoutWallet};
 use verily_rewards::schema::{
 	PayoutWalletRow, RewardPayoutRow, RewardPoolRow, WalletLinkChallengeRow,
 };
-use verily_rewards::store::reserve_payout;
+use verily_rewards::store::{release_payout, reserve_payout};
 use verily_shared::RewardPayoutStatus;
 
 async fn reserve(world: &World, owner: &Person) -> RewardPayoutRow {
@@ -69,81 +68,34 @@ async fn signed_link(world: &World, owner: &Person) -> LinkPayoutWallet {
 }
 
 #[tokio::test]
-async fn only_the_active_owner_can_retry_a_payout() {
-	let world = world().await;
-	let owner = world.person("owner@example.com").await;
-	let other = world.person("other@example.com").await;
-	world.grant_reviewer(&other).await;
-	let link = signed_link(&world, &owner).await;
-	let wallet = world.call(&owner.identity, link).await.unwrap();
-	let payout = reserve(&world, &owner).await;
-	let retry = || ReleasePayout {
-		payout_id: payout.id.uuid().to_string(),
-	};
-
-	assert_unauthorized(world.call(&world.anonymous(), retry()).await);
-	assert_not_found(world.call(&other.identity, retry()).await);
-	assert_not_found(
+async fn an_account_that_can_no_longer_sign_in_is_still_paid_what_it_won() {
+	for closed in [false, true] {
+		let world = world().await;
+		let owner = world.person("owner@example.com").await;
+		let link = signed_link(&world, &owner).await;
+		world.call(&owner.identity, link).await.unwrap();
+		let payout = reserve(&world, &owner).await;
+		if closed {
+			close(&world, &owner).await;
+		}
 		world
-			.call(
-				&other.identity,
-				ReleasePayout {
-					payout_id: Uuid::new_v4().to_string(),
-				},
-			)
-			.await,
-	);
-	let untouched = RewardPayoutRow::get(&world.db, payout.id).await.unwrap();
-	assert_eq!(untouched.status, "reserved");
-	assert_eq!(untouched.updated_at, payout.updated_at);
-
-	let report = world.call(&owner.identity, retry()).await.unwrap();
-	assert_eq!(report.payout.id, payout.id.uuid());
-	assert_eq!(report.payout.recipient_wallet, Some(wallet.wallet_address));
-	assert_eq!(report.payout.status, RewardPayoutStatus::Releasing);
-	assert_eq!(report.code, "signer_unavailable");
-	assert!(report.retryable);
-	assert!(report.payout.release_signature.is_none());
-
-	close(&world, &owner).await;
-	assert_forbidden(world.call(&owner.identity, retry()).await, "accountClosed");
-}
-
-#[tokio::test]
-async fn disabling_sign_in_stops_a_stale_session_but_preserves_system_recovery() {
-	let world = world().await;
-	let owner = world.person("owner@example.com").await;
-	let link = signed_link(&world, &owner).await;
-	world.call(&owner.identity, link).await.unwrap();
-	let payout = reserve(&world, &owner).await;
-	world
-		.auth
-		.disable(owner.account(), &leptoskit_auth::RequestInfo::default())
-		.await
-		.unwrap();
-	assert_forbidden(
-		world
-			.call(
-				&owner.identity,
-				ReleasePayout {
-					payout_id: payout.id.uuid().to_string(),
-				},
-			)
-			.await,
-		"accountClosed",
-	);
-	let untouched = RewardPayoutRow::get(&world.db, payout.id).await.unwrap();
-	assert_eq!(untouched.status, "reserved");
-	assert_eq!(
-		run_payout_recovery_sweep(&world.db, &world.backend)
+			.auth
+			.disable(owner.account(), &leptoskit_auth::RequestInfo::default())
 			.await
-			.unwrap(),
-		1
-	);
-	let recovered = RewardPayoutRow::get(&world.db, payout.id).await.unwrap();
-	assert_eq!(recovered.payout_index, payout.payout_index);
-	assert_eq!(recovered.status, "releasing");
-	assert!(recovered.release_signature.is_none());
+			.unwrap();
+		assert_eq!(
+			run_payout_recovery_sweep(&world.db, &world.backend)
+				.await
+				.unwrap(),
+			1
+		);
+		let tried = RewardPayoutRow::get(&world.db, payout.id).await.unwrap();
+		assert_eq!(tried.payout_index, payout.payout_index);
+		assert_eq!(tried.status, "releasing");
+		assert_eq!(tried.release_tries, 1);
+		assert_eq!(tried.last_error_code.as_deref(), Some("signer_unavailable"));
+		assert!(tried.release_signature.is_none());
+	}
 }
 
 #[tokio::test]
@@ -222,13 +174,7 @@ async fn release_rechecks_the_grant_and_reviewer_account_after_acceptance() {
 				.unwrap(),
 			0
 		);
-		let report = world
-			.call(
-				&owner.identity,
-				ReleasePayout {
-					payout_id: payout.id.uuid().to_string(),
-				},
-			)
+		let report = release_payout(&world.db, &world.rewards, payout.id.uuid())
 			.await
 			.unwrap();
 		assert_eq!(report.payout.status, RewardPayoutStatus::HeldForReview);
@@ -270,4 +216,73 @@ async fn closure_blocks_both_a_new_challenge_and_a_valid_outstanding_signature()
 	let pending = RewardPayoutRow::get(&world.db, payout.id).await.unwrap();
 	assert_eq!(pending.status, "awaitingWallet");
 	assert!(pending.recipient_wallet.is_none());
+}
+
+/// Every pass reads the due payouts before it claims one, so all of them see
+/// the same list. The claim decides who sends, and whoever comes later has to
+/// leave a payout alone that was just tried.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_payout_passes_test with PostGIS"]
+async fn postgres_passes_on_several_servers_try_each_due_payout_once() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let parsed = url::Url::parse(&url).unwrap();
+	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
+	assert_eq!(parsed.path(), "/verily_payout_passes_test");
+	assert!(parsed.query().is_none());
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(
+		db.applied_migrations().await.unwrap(),
+		Vec::<String>::new(),
+		"use a fresh test database"
+	);
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let world = world_on(db);
+	world.seed().await;
+	let mut pool = RewardPoolRow::query()
+		.first(&world.db)
+		.await
+		.unwrap()
+		.unwrap();
+	pool.max_payouts = 60;
+	pool.save(&world.db).await.unwrap();
+	for _ in 0..60 {
+		reserve_payout(
+			&world.db,
+			&world.rewards,
+			pool.chain_pool_id,
+			Uuid::new_v4(),
+			Uuid::new_v4(),
+			chrono::Utc::now(),
+		)
+		.await
+		.unwrap();
+	}
+	let wallet = Keypair::from_seed(&[7; 32]).address().to_string();
+	RewardPayoutRow::update()
+		.set(|row| row.recipient_wallet, Some(wallet))
+		.set(|row| row.status, "reserved".to_owned())
+		.run(&world.db)
+		.await
+		.unwrap();
+
+	// A pass gives up a claim that another one made at the same moment, and
+	// the next minute's pass takes it.
+	for _ in 0..3 {
+		let pass = || run_payout_recovery_sweep(&world.db, &world.backend);
+		let (a, b, c) = tokio::join!(pass(), pass(), pass());
+		a.unwrap();
+		b.unwrap();
+		c.unwrap();
+	}
+
+	let mut rows = RewardPayoutRow::query().all(&world.db).await.unwrap();
+	rows.sort_by_key(|row| row.payout_index);
+	assert_eq!(rows.len(), 60);
+	for (index, row) in rows.iter().enumerate() {
+		assert_eq!(usize::try_from(row.payout_index).unwrap(), index);
+		assert_eq!(row.release_tries, 1, "payout {index}");
+		assert!(row.last_error_code.is_some(), "payout {index}");
+	}
 }

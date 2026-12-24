@@ -778,8 +778,11 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 		if index % 5 < 3 {
 			row.recipient_wallet = Some(Keypair::from_seed(&[3; 32]).address().to_string());
 		}
+		if row.status == "failed" {
+			row.release_due_at = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+		}
 		row.save(&world.db).await.unwrap();
-		if index % 5 < 3 {
+		if matches!(row.status.as_str(), "released" | "expired") {
 			let result = release_payout(&world.db, &world.rewards, row.id.uuid()).await;
 			if row.status == "released" {
 				assert_eq!(
@@ -836,7 +839,7 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 		row.save(&world.db).await.unwrap();
 	}
 	assert_eq!(sweep(&world).await, 2);
-	assert_eq!(sweep(&world).await, 2);
+	assert_eq!(sweep(&world).await, 0, "the next try waits a minute");
 	let rows = RewardPayoutRow::query()
 		.filter(|p| p.account_id.eq(ada.account().uuid()))
 		.all(&world.db)
@@ -851,16 +854,23 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 }
 
 #[tokio::test]
-async fn recovery_rotates_a_full_batch_of_rolled_back_releases() {
+async fn payouts_that_cannot_be_tried_do_not_hold_up_the_others() {
 	let world = world().await;
 	world.seed().await;
 	let mut pools = RewardPoolRow::query().all(&world.db).await.unwrap();
 	let mut broken = pools.pop().unwrap();
 	let healthy = pools.pop().unwrap();
-	// Still selectable, but release rolls back before reading the planted escrow.
 	broken.max_payouts = 25;
-	broken.escrow_address = None;
 	broken.save(&world.db).await.unwrap();
+	world
+		.db
+		.run_script(&format!(
+			"CREATE TRIGGER fail_claim BEFORE UPDATE OF status ON reward_payouts
+			 WHEN OLD.pool_id = x'{}' BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+			broken.id.uuid().simple()
+		))
+		.await
+		.unwrap();
 	let wallet = Keypair::from_seed(&[7; 32]).address().to_string();
 	let mut rows = Vec::new();
 	for index in 0..=25 {
@@ -875,40 +885,75 @@ async fn recovery_rotates_a_full_batch_of_rolled_back_releases() {
 		)
 		.await
 		.unwrap();
-		let mut row = RewardPayoutRow::get(&world.db, Id::from_uuid(payout.view.id))
+		let id = Id::from_uuid(payout.view.id);
+		RewardPayoutRow::update()
+			.filter(|row| row.id.eq(id))
+			.set(|row| row.recipient_wallet, Some(wallet.clone()))
+			.run(&world.db)
 			.await
 			.unwrap();
-		row.status = "reserved".into();
-		row.recipient_wallet = Some(wallet.clone());
-		row.updated_at = chrono::DateTime::UNIX_EPOCH + chrono::Duration::seconds(index);
-		row.save(&world.db).await.unwrap();
-		rows.push(row);
+		rows.push(RewardPayoutRow::get(&world.db, id).await.unwrap());
 	}
 	let ready = rows.pop().unwrap();
 
-	assert_eq!(sweep(&world).await, 25);
-	let waiting = RewardPayoutRow::get(&world.db, ready.id).await.unwrap();
-	assert_eq!(waiting.status, "reserved");
-	assert_eq!(waiting.updated_at, ready.updated_at);
-	assert_eq!(sweep(&world).await, 25);
-	let retried = RewardPayoutRow::get(&world.db, ready.id).await.unwrap();
-	assert_eq!(retried.status, "releasing");
-	assert_eq!(retried.payout_index, ready.payout_index);
-	assert_eq!(retried.recipient_wallet, ready.recipient_wallet);
-	assert!(retried.release_signature.is_none());
+	assert_eq!(sweep(&world).await, 26);
+	assert_eq!(sweep(&world).await, 0);
+	let tried = RewardPayoutRow::get(&world.db, ready.id).await.unwrap();
+	assert_eq!(tried.release_tries, 1);
+	assert_eq!(tried.payout_index, ready.payout_index);
+	assert_eq!(tried.recipient_wallet, ready.recipient_wallet);
+	assert!(tried.release_signature.is_none());
 	for before in rows {
 		let after = RewardPayoutRow::get(&world.db, before.id).await.unwrap();
-		assert!(after.updated_at > waiting.updated_at);
+		assert!(after.release_due_at.unwrap() > chrono::Utc::now());
+		assert_eq!(after.release_tries, 0);
 		assert_eq!(after.status, before.status);
-		assert_eq!(after.attempt_id, before.attempt_id);
 		assert_eq!(after.payout_index, before.payout_index);
-		assert_eq!(after.recipient_wallet, before.recipient_wallet);
-		assert!(after.release_signature.is_none());
 	}
 	for (pool, reserved) in [(broken, 25), (healthy, 1)] {
 		let pool = RewardPoolRow::get(&world.db, pool.id).await.unwrap();
 		assert_eq!(pool.payouts_reserved, reserved);
 		assert_eq!(pool.payouts_released, 0);
+	}
+}
+
+#[tokio::test]
+async fn a_payout_that_failed_is_tried_again_once_it_is_due() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	link(&world, &ada, 7).await;
+	let pool = RewardPoolRow::query()
+		.first(&world.db)
+		.await
+		.unwrap()
+		.unwrap();
+	let payout = reserve_payout(
+		&world.db,
+		&world.rewards,
+		pool.chain_pool_id,
+		Uuid::new_v4(),
+		ada.account().uuid(),
+		chrono::Utc::now(),
+	)
+	.await
+	.unwrap();
+	let id = Id::from_uuid(payout.view.id);
+	// Someone thawed the token account, or topped up the escrow.
+	for (status, tries) in [("reserved", 0), ("releasing", 1), ("failed", 2)] {
+		let mut row = RewardPayoutRow::get(&world.db, id).await.unwrap();
+		assert_eq!(row.release_tries, tries);
+		row.status = status.to_owned();
+		row.release_due_at = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+		row.save(&world.db).await.unwrap();
+		assert_eq!(sweep(&world).await, 0, "{status} isn't due");
+		row.release_due_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+		row.save(&world.db).await.unwrap();
+		assert_eq!(sweep(&world).await, 1, "{status} is due");
+		let tried = RewardPayoutRow::get(&world.db, id).await.unwrap();
+		assert_eq!(tried.status, "releasing");
+		assert_eq!(tried.last_error_code.as_deref(), Some("signer_unavailable"));
+		assert_eq!(tried.payout_index, 0);
 	}
 }
 

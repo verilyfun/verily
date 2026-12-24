@@ -132,7 +132,8 @@ pub struct RewardPoolRow {
 	unique(pool_id, payout_index),
 	unique(attempt_id),
 	index(account_id),
-	index(status, reported_at)
+	index(status, reported_at),
+	index(status, release_due_at)
 )]
 pub struct RewardPayoutRow {
 	/// Row id.
@@ -166,6 +167,16 @@ pub struct RewardPayoutRow {
 	pub person_accepted_by: Option<Uuid>,
 	/// Last time a release may be sent.
 	pub payable_until: Timestamp,
+	/// How often a release was tried. A try stores its outcome only while this
+	/// is still the count it claimed.
+	#[db(default = 0)]
+	pub release_tries: i64,
+	/// When the next try is due, or by when the one under way has given up.
+	/// Unset means now.
+	pub release_due_at: Option<Timestamp>,
+	/// Why the last try did not pay. Unset while a try is under way.
+	#[db(max_len = 64)]
+	pub last_error_code: Option<String>,
 	/// When a released payout was reported to the creator's partner Apps.
 	pub reported_at: Option<Timestamp>,
 	/// When the row was created.

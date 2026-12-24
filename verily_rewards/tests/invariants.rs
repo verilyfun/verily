@@ -9,10 +9,10 @@ use solana_kit_core::Address;
 use solana_kit_core::crypto::Keypair;
 use solana_kit_core::transaction::{Transaction, Version};
 use uuid::Uuid;
-use verily_rewards::config::DEVNET_USDC_MINT;
+use verily_rewards::config::{DEVNET_USDC_MINT, MAINNET_USDC_MINT};
 use verily_rewards::decide::{DecodedEscrow, encode_escrow, escrow_address};
 use verily_rewards::gateway::{PlantedGateway, RawAccount};
-use verily_rewards::schema::{ActionRow, RewardPoolRow};
+use verily_rewards::schema::{ActionRow, RewardPayoutRow, RewardPoolRow};
 use verily_rewards::store::{
 	RewardsError, confirm_funding, create_action, create_wallet_challenge, end_early,
 	link_payout_wallet, prepare_funding, publish_action, release_payout, reserve_payout,
@@ -429,12 +429,19 @@ async fn retries_reconcile_only_the_reserved_bit_and_count_it_once() {
 		release_payout(&db, &rewards, id),
 		release_payout(&db, &rewards, id)
 	);
+	let mut settled = 0;
 	for result in [left, right] {
-		let report = result.unwrap();
-		assert_eq!(report.outcome, ReleaseOutcome::AlreadyReleased);
-		assert_eq!(report.payout.status, RewardPayoutStatus::Released);
-		assert_eq!(report.payout.recipient_wallet.as_ref(), Some(&address));
+		match result {
+			Ok(report) => {
+				assert_eq!(report.outcome, ReleaseOutcome::AlreadyReleased);
+				assert_eq!(report.payout.status, RewardPayoutStatus::Released);
+				assert_eq!(report.payout.recipient_wallet.as_ref(), Some(&address));
+				settled += 1;
+			}
+			Err(error) => assert!(matches!(error, RewardsError::Conflict("payoutInFlight"))),
+		}
 	}
+	assert_ne!(settled, 0);
 	let stored = reward_pool(&db, creator, action.id).await.unwrap();
 	assert_eq!((stored.payouts_reserved, stored.payouts_released), (2, 1));
 	let again = reserve_payout(&db, &rewards, pool.pool_id, attempt, account, Utc::now())
@@ -921,5 +928,78 @@ async fn nothing_is_released_once_either_refund_date_has_passed() {
 		);
 		let stored = reward_pool(&db, pool.creator, pool.action).await.unwrap();
 		assert_eq!(stored.payouts_released, 0);
+	}
+}
+
+#[tokio::test]
+async fn a_payout_right_after_another_is_not_taken_for_a_replaced_escrow() {
+	let wallet = Address::from_bytes(CREATOR_WALLET);
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	let first = pool.reserve(&db, &rewards).await;
+	let second = pool.reserve(&db, &rewards).await;
+	plant_with_releases(&rewards, &pool.funded, wallet, 0b01);
+	release_payout(&db, &rewards, first).await.unwrap();
+
+	// Finalized state is some seconds behind, and shows no release yet.
+	plant(&rewards, &pool.funded, wallet);
+	let report = release_payout(&db, &rewards, second).await.unwrap();
+	assert_eq!(
+		report.outcome,
+		ReleaseOutcome::Failed {
+			code: ReleaseCode::SignerUnavailable,
+			retryable: true
+		}
+	);
+
+	// A minute later it must. An escrow that still shows none is another one.
+	RewardPayoutRow::update()
+		.filter(|row| row.id.eq(leptoskit_db::Id::from_uuid(first)))
+		.set(|row| row.updated_at, Utc::now() - Duration::minutes(1))
+		.run(&db)
+		.await
+		.unwrap();
+	let report = release_payout(&db, &rewards, second).await.unwrap();
+	assert_eq!(
+		report.outcome,
+		ReleaseOutcome::Failed {
+			code: ReleaseCode::EscrowReplaced,
+			retryable: true
+		}
+	);
+}
+
+#[tokio::test]
+async fn a_pool_of_another_network_is_never_paid_from_what_this_one_shows() {
+	let wallet = Address::from_bytes(CREATOR_WALLET);
+	for (mint, cluster) in [(None, Some("mainnet")), (Some(MAINNET_USDC_MINT), None)] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let (rewards, pool) = payable(&db).await;
+		let paid = pool.reserve(&db, &rewards).await;
+		let owed = pool.reserve(&db, &rewards).await;
+		// This network has an escrow at the same address, with the same terms.
+		plant_with_releases(&rewards, &pool.funded, wallet, 0b01);
+		let mut row = RewardPoolRow::query().one(&db).await.unwrap();
+		if let Some(mint) = mint {
+			row.mint = mint.to_owned();
+		}
+		if let Some(cluster) = cluster {
+			row.cluster = cluster.to_owned();
+		}
+		row.save(&db).await.unwrap();
+
+		for payout in [paid, owed] {
+			let report = release_payout(&db, &rewards, payout).await.unwrap();
+			assert_eq!(
+				report.outcome,
+				ReleaseOutcome::Failed {
+					code: ReleaseCode::EscrowMismatch,
+					retryable: false
+				}
+			);
+			assert_eq!(report.payout.status, RewardPayoutStatus::Failed);
+		}
+		let row = RewardPoolRow::query().one(&db).await.unwrap();
+		assert_eq!(row.payouts_released, 0);
 	}
 }
