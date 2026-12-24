@@ -205,7 +205,11 @@ optional: a `funded` pool whose dates pass is closed the same way.
 | `confirm_reward_close` | `funded` or `ended` → `closed`                      | Escrow, vault and clock: the escrow is gone              |
 
 Only the action's creator can call them. A read that fails, or that cannot be
-right, is `rewardsUnavailable` and changes nothing.
+right, is `rewardsUnavailable` and changes nothing. So is a pool on another
+network, or in another token, than the server uses now, and then nothing is
+read at all: an escrow has the same address on every network, so after a move
+an empty address says nothing about the pool, and a close recorded from it
+could not be undone.
 
 - **The escrow's dates decide, not the stored ones.** They differ when the
   creator ended the escrow on chain without the server (the escrow is earlier)
@@ -221,6 +225,12 @@ right, is `rewardsUnavailable` and changes nothing.
   `refund_after` on the program pays nobody, so waiting would help nobody. A
   payout that was not released by then expires, whether it was waiting for a
   wallet, for a person's review, or for a retry.
+- **What the creator is shown as owed is what can still be paid.** A payout
+  counts until it expires, a failed one included, but only before the server's
+  own `refund_after`: only its arbiter can release, and it stops there. After an
+  end that was never signed the escrow's date is later, so from the server's
+  date on the whole balance is shown as coming back, on the escrow's date. A
+  payout that was released counts until `finalized` shows it.
 - **Payouts are settled before the creator signs.** From the finalized slot
   that allows a close, the bitmap cannot change any more, and the close deletes
   it. `prepare_reward_close` marks each payout `released` if its bit is set,
@@ -352,8 +362,11 @@ enabling it is a reviewed, deliberate deployment change, not a default.
   read in one request, so they describe one slot of one node. An escrow that is
   there must be the pool's, with every check a release makes, except that its
   arbiter is compared with the one stored at funding: a new arbiter must not
-  strand a creator's money. An escrow that is not there counts as closed only
-  when all of this holds, because a missing account does not say why:
+  strand a creator's money. Its `released_count` must also be the number of bits
+  set below `max_payouts`, with none above: the count decides whether a close is
+  allowed, the bitmap which payouts were paid, and `ReleasePayout` changes both
+  together. An escrow that is not there counts as closed only when all of this
+  holds, because a missing account does not say why:
   - the server read this escrow at `finalized` before, at the address it still
     derives from the stored creator and pool id. A pool that was never funded
     is `poolNotFunded`;

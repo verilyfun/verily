@@ -574,7 +574,8 @@ impl OpenEscrow {
 /// Why a read cannot say what became of an escrow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscrowUnknown {
-	/// Something is there, and it is not this pool's escrow or cannot pay.
+	/// Something is there, and it is not this pool's escrow, cannot pay, or
+	/// contradicts itself.
 	Mismatch,
 	/// Nothing is there, at a slot when the program could not have closed it.
 	/// The node is behind, or wrong.
@@ -607,7 +608,9 @@ pub fn inspect_escrow(input: &EscrowInput) -> Result<EscrowState, EscrowUnknown>
 			input.stored_expiry,
 			input.escrow_address,
 			&escrow,
-		) {
+		)
+		|| !count_matches_bitmap(&escrow)
+	{
 		return Err(EscrowUnknown::Mismatch);
 	}
 	let VaultState::Payable(balance) = vault_state(
@@ -630,6 +633,18 @@ pub fn inspect_escrow(input: &EscrowInput) -> Result<EscrowState, EscrowUnknown>
 		return Err(EscrowUnknown::Mismatch);
 	}
 	Ok(EscrowState::Open(open))
+}
+
+/// Whether the escrow counts exactly the payouts its bitmap has set.
+///
+/// The count decides whether a close is allowed, and the bitmap which payouts
+/// were paid. `ReleasePayout` is the only instruction that changes either. It
+/// changes both, once for each index below `max_payouts`, so an escrow where
+/// they differ is not one the program wrote.
+fn count_matches_bitmap(escrow: &DecodedEscrow) -> bool {
+	let paid = || (0..MAX_PAYOUTS).filter(|index| payout_bit_set(&escrow.released, *index));
+	paid().count() == usize::from(escrow.released_count)
+		&& paid().all(|index| index < escrow.max_payouts)
 }
 
 /// Whether the program could have closed the escrow by the snapshot's clock.
@@ -1204,6 +1219,17 @@ mod tests {
 		}
 	}
 
+	/// The escrow after the program released `indexes`.
+	fn paid(escrow: &DecodedEscrow, indexes: &[u16]) -> DecodedEscrow {
+		DecodedEscrow {
+			released: indexes
+				.iter()
+				.fold(escrow.released, |bits, index| with_payout_bit(bits, *index)),
+			released_count: u16::try_from(indexes.len()).unwrap(),
+			..*escrow
+		}
+	}
+
 	#[test]
 	fn a_close_is_allowed_exactly_when_the_program_allows_it() {
 		let (_, decoded, _) = sample();
@@ -1219,11 +1245,35 @@ mod tests {
 		assert!(open_at(refund - 86_400, &sooner).can_close());
 
 		// Once every index is paid there is nothing to wait for.
-		let mut paid = decoded;
-		paid.released_count = 1;
-		assert!(!open_at(decoded.expires_at - 1, &paid).can_close());
-		paid.released_count = 2;
-		assert!(open_at(decoded.expires_at - 1, &paid).can_close());
+		let first = paid(&decoded, &[0]);
+		assert!(!open_at(decoded.expires_at - 1, &first).can_close());
+		let all = paid(&decoded, &[0, 1]);
+		assert!(open_at(decoded.expires_at - 1, &all).can_close());
+	}
+
+	#[test]
+	fn an_escrow_whose_count_is_not_its_bitmap_is_not_read() {
+		let (_, decoded, _) = sample();
+		let counted = |count, indexes: &[u16]| DecodedEscrow {
+			released_count: count,
+			..paid(&decoded, indexes)
+		};
+		for (what, escrow) in [
+			("every index counted and none set", counted(2, &[])),
+			("one more counted than set", counted(2, &[1])),
+			("one more set than counted", counted(1, &[0, 1])),
+			("every index set and none counted", counted(0, &[0, 1])),
+			("an index the escrow does not have", counted(2, &[0, 5])),
+			("the last bit of the bitmap", counted(1, &[MAX_PAYOUTS - 1])),
+		] {
+			for unix_time in [decoded.expires_at - 1, decoded.refund_after] {
+				assert_eq!(
+					inspect_escrow(&read_at(unix_time, Some(escrow_account(&escrow)))),
+					Err(EscrowUnknown::Mismatch),
+					"{what}"
+				);
+			}
+		}
 	}
 
 	#[test]
@@ -1233,9 +1283,7 @@ mod tests {
 		assert!(open_at(end - 1, &decoded).can_end_early());
 		assert!(!open_at(end, &decoded).can_end_early());
 		assert!(!open_at(end - 1, &moved(&decoded, -1)).can_end_early());
-		let mut paid = decoded;
-		paid.released_count = 2;
-		assert!(!open_at(end - 1, &paid).can_end_early());
+		assert!(!open_at(end - 1, &paid(&decoded, &[0, 1])).can_end_early());
 	}
 
 	#[test]

@@ -522,7 +522,7 @@ pub async fn end_early(
 		}
 		_ => return Err(RewardsError::Reward(RewardProblem::PoolEnded)),
 	};
-	if !rewards.chain_ready() {
+	if !on_this_network(rewards, &pool) || !rewards.chain_ready() {
 		return Err(RewardsError::Unavailable);
 	}
 	let (creator, escrow) = creator_escrow(rewards, &pool)?;
@@ -781,13 +781,17 @@ pub async fn creator_escrow_status(
 /// Atoms still in the vault that belong to people who earned them.
 ///
 /// A release is recorded at `confirmed`, so a released payout counts until its
-/// index is set at `finalized` too: until then the vault still holds it. One
-/// that failed for good or expired is never tried again.
+/// index is set at `finalized` too: until then the vault still holds it. Any
+/// other one counts while it can still be sent, a failed one included. Only the
+/// server's arbiter can release, and the server stops at its own dates. Those
+/// come before the escrow's when the server ended the pool and the creator
+/// never signed: the program would still pay then, and nobody asks it to.
 async fn owed_atoms(
 	connection: &impl Read,
 	pool: &RewardPoolRow,
 	open: &OpenEscrow,
 ) -> Result<u64, RewardsError> {
+	let now = Utc::now();
 	let owed = RewardPayoutRow::query()
 		.filter(|row| row.pool_id.eq(pool.id))
 		.all(connection)
@@ -795,10 +799,11 @@ async fn owed_atoms(
 		.iter()
 		.filter(|payout| {
 			!is_released(&open.escrow, payout)
-				&& !matches!(
-					parse_payout(&payout.status),
-					None | Some(RewardPayoutStatus::Failed | RewardPayoutStatus::Expired)
-				)
+				&& match parse_payout(&payout.status) {
+					Some(RewardPayoutStatus::Released) => true,
+					None | Some(RewardPayoutStatus::Expired) => false,
+					Some(_) => now < payout.payable_until && now < pool.refund_after,
+				}
 		})
 		.count();
 	Ok(u64::try_from(owed)
@@ -817,7 +822,8 @@ fn is_released(escrow: &decide::DecodedEscrow, payout: &RewardPayoutRow) -> bool
 /// Only a pool the server once saw funded has one to read. The arbiter is
 /// compared with the one the row stored, not with today's: a creator gets
 /// their money back whoever releases payouts now. A failed or implausible read
-/// is `rewardsUnavailable`, so nobody mistakes it for an answer.
+/// is `rewardsUnavailable`, so nobody mistakes it for an answer. So is a pool
+/// of another network, whose escrow this server cannot see.
 async fn read_escrow(rewards: &Rewards, pool: &RewardPoolRow) -> Result<EscrowState, RewardsError> {
 	let stored_expiry = match parse_status(&pool.status) {
 		Some(RewardPoolStatus::Funded) => StoredExpiry::MatchedAtFunding,
@@ -830,7 +836,7 @@ async fn read_escrow(rewards: &Rewards, pool: &RewardPoolRow) -> Result<EscrowSt
 	let funded_at = pool
 		.funded_at
 		.ok_or(RewardsError::Reward(RewardProblem::PoolNotFunded))?;
-	if !rewards.chain_ready() {
+	if !on_this_network(rewards, pool) || !rewards.chain_ready() {
 		return Err(RewardsError::Unavailable);
 	}
 	let mismatch = || RewardsError::Reward(RewardProblem::EscrowMismatch);
@@ -857,6 +863,15 @@ async fn read_escrow(rewards: &Rewards, pool: &RewardPoolRow) -> Result<EscrowSt
 		EscrowUnknown::Mismatch => mismatch(),
 		EscrowUnknown::Implausible => RewardsError::Unavailable,
 	})
+}
+
+/// Whether the pool's escrow is on the network this server reads, in the token
+/// it pays now.
+///
+/// An escrow has the same address on every network. After a move to another
+/// one, an empty account there says nothing about this pool.
+fn on_this_network(rewards: &Rewards, pool: &RewardPoolRow) -> bool {
+	pool.mint == rewards.mint && parse_cluster(&pool.cluster) == Some(rewards.cluster)
 }
 
 /// The wallet that funded the pool, and the escrow address the server derives

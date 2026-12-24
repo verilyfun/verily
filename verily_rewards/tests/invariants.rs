@@ -9,7 +9,7 @@ use solana_kit_core::Address;
 use solana_kit_core::crypto::Keypair;
 use solana_kit_core::transaction::{Transaction, Version};
 use uuid::Uuid;
-use verily_rewards::config::DEVNET_USDC_MINT;
+use verily_rewards::config::{DEVNET_USDC_MINT, MAINNET_USDC_MINT};
 use verily_rewards::decide::{DecodedEscrow, encode_escrow, escrow_address};
 use verily_rewards::gateway::{PlantedGateway, RawAccount};
 use verily_rewards::schema::{ActionRow, RewardPayoutRow, RewardPoolRow};
@@ -1171,6 +1171,68 @@ async fn a_missing_escrow_is_not_a_closed_one_before_the_program_allows_a_close(
 }
 
 #[tokio::test]
+async fn an_escrow_on_another_network_is_never_taken_for_a_closed_one() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	pool.reserve(&db, &rewards).await;
+	// On this network the address is empty, late enough for a close. That is
+	// what a server sees after a move away from the escrow's own network.
+	pool.close_on_chain(&rewards);
+	chain(&rewards).set_time(pool.funded.refund_after.timestamp());
+	// One read is all a wrong answer would need.
+	chain(&rewards).answer_only(Some(1));
+	let home = ("devnet", DEVNET_USDC_MINT);
+	for status in ["funded", "ended"] {
+		for (cluster, mint) in [
+			("mainnet", MAINNET_USDC_MINT),
+			("mainnet", DEVNET_USDC_MINT),
+			("devnet", MAINNET_USDC_MINT),
+			("elsewhere", DEVNET_USDC_MINT),
+		] {
+			pool.change(&db, |row| {
+				assert_eq!((row.cluster.as_str(), row.mint.as_str()), home);
+				status.clone_into(&mut row.status);
+				cluster.clone_into(&mut row.cluster);
+				mint.clone_into(&mut row.mint);
+			})
+			.await;
+			let before = pool.rows(&db).await;
+			let what = format!("{status} on {cluster}, paying {mint}");
+			assert!(
+				is_unavailable(&confirm_close(&db, &rewards, pool.creator, pool.action).await),
+				"{what}"
+			);
+			assert!(
+				is_unavailable(&prepare_close(&db, &rewards, pool.creator, pool.action).await),
+				"{what}"
+			);
+			assert!(
+				is_unavailable(
+					&creator_escrow_status(&db, &rewards, pool.creator, pool.action).await
+				),
+				"{what}"
+			);
+			assert!(
+				is_unavailable(&end_early(&db, &rewards, pool.creator, pool.action).await),
+				"{what}"
+			);
+			assert_eq!(pool.rows(&db).await, before, "{what}");
+			pool.change(&db, |row| {
+				home.0.clone_into(&mut row.cluster);
+				home.1.clone_into(&mut row.mint);
+			})
+			.await;
+		}
+	}
+
+	// The one read is still there, and on the pool's own network it counts.
+	let closed = confirm_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	assert_eq!(closed.status, RewardPoolStatus::Closed);
+}
+
+#[tokio::test]
 async fn a_failed_read_changes_nothing_at_any_step() {
 	let db = leptoskit_db::testing::sqlite().await;
 	let (rewards, pool) = payable(&db).await;
@@ -1535,7 +1597,9 @@ async fn the_creator_sees_where_their_escrow_stands() {
 		(RewardPayoutStatus::Releasing, 1_000),
 		// Recorded at `confirmed`, and still in the vault at `finalized`.
 		(RewardPayoutStatus::Released, 1_000),
-		(RewardPayoutStatus::Failed, 0),
+		// Someone can repair what stopped it, and it is tried again.
+		(RewardPayoutStatus::Failed, 1_000),
+		(RewardPayoutStatus::Expired, 0),
 	] {
 		pool.set_payout(&db, payout, status).await;
 		assert_eq!(
@@ -1601,4 +1665,72 @@ async fn the_creator_sees_where_their_escrow_stands() {
 		seen(pool.escrow(&db, &rewards).await),
 		(EscrowStage::NotFunded, (0, 0, 0), None)
 	);
+}
+
+#[tokio::test]
+async fn a_payout_is_owed_only_while_the_server_would_still_send_it() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	let payout = pool.reserve(&db, &rewards).await;
+	// The server ends the reward and the creator never signs, so the escrow
+	// keeps its first dates while the server's own window closes sooner.
+	end_early(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	let server = reward_pool(&db, pool.creator, pool.action)
+		.await
+		.unwrap()
+		.refund_after;
+	assert!(server < pool.funded.refund_after);
+	for (time, stage) in [
+		(Utc::now(), EscrowStage::EndUnsigned),
+		(pool.funded.expires_at, EscrowStage::Ended),
+	] {
+		chain(&rewards).set_time(time.timestamp());
+		for (status, owed_after) in [
+			(RewardPayoutStatus::Reserved, 0),
+			(RewardPayoutStatus::AwaitingWallet, 0),
+			(RewardPayoutStatus::HeldForReview, 0),
+			(RewardPayoutStatus::Releasing, 0),
+			(RewardPayoutStatus::Failed, 0),
+			// It was sent in time, and `finalized` still has to show it.
+			(RewardPayoutStatus::Released, 1_000),
+		] {
+			pool.set_payout(&db, payout, status).await;
+			for (refund_after, owed) in [(server, 1_000), (Utc::now(), owed_after)] {
+				pool.change(&db, |row| row.refund_after = refund_after)
+					.await;
+				let escrow = pool.escrow(&db, &rewards).await;
+				assert_eq!(escrow.stage, stage);
+				assert_eq!(
+					(escrow.in_escrow, escrow.owed, escrow.returning),
+					(2_000, owed, 2_000 - owed),
+					"{stage:?} {status:?}"
+				);
+				// The money itself still waits for the escrow's own date.
+				assert_eq!(
+					escrow.returnable_from.map(|from| from.timestamp()),
+					Some(pool.funded.refund_after.timestamp())
+				);
+			}
+			if status != RewardPayoutStatus::Released {
+				assert!(matches!(
+					release_payout(&db, &rewards, payout).await,
+					Err(RewardsError::Conflict("payoutClosed"))
+				));
+			}
+		}
+	}
+
+	// From the escrow's own date on, nobody is paid from it.
+	chain(&rewards).set_time(pool.funded.refund_after.timestamp());
+	for refund_after in [server, Utc::now()] {
+		pool.change(&db, |row| row.refund_after = refund_after)
+			.await;
+		pool.set_payout(&db, payout, RewardPayoutStatus::Failed)
+			.await;
+		let escrow = pool.escrow(&db, &rewards).await;
+		assert_eq!(escrow.stage, EscrowStage::Returnable);
+		assert_eq!((escrow.owed, escrow.returning), (0, 2_000));
+	}
 }
