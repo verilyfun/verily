@@ -752,7 +752,8 @@ Verily has no credit ledger. Model spend is bounded three ways:
   cost of one attempt, and the cost of any 24 hours (`VERILY_AI_*`). Without
   one, no model checks proof;
 - each call is reserved against its attempt under a lock before it is sent. A
-  call over a limit becomes a failed vote, which routes to a person;
+  call over a limit is not sent, and its vote abstains: a single model's proof
+  goes to a person, and a council can still decide with its other votes;
 - AI drafting is limited per account per UTC day
   (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), two drafts at a time. Failed work
   still counts.
