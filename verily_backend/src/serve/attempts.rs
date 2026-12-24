@@ -337,6 +337,7 @@ async fn stored_window(
 				& row.sha256_digest.eq(Some(digest_hex.clone()))
 		})
 		.order_by(|row| row.opened_at.desc())
+		.order_by(|row| row.id.desc())
 		.first(connection)
 		.await
 		.map_err(db)?;
@@ -407,6 +408,8 @@ async fn open_window(
 				& row.expires_at.gt(now)
 		})
 		.order_by(|row| row.opened_at.desc())
+		// As in `decision_history`: two windows can open in one millisecond.
+		.order_by(|row| row.id.desc())
 		.first(connection)
 		.await
 		.map_err(db)?
