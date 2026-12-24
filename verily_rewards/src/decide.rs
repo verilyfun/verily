@@ -12,8 +12,8 @@ use crate::gateway::{EscrowSnapshot, RawAccount};
 
 /// Account discriminator for `RewardEscrow`.
 pub const ESCROW_DISCRIMINATOR: u8 = 1;
-/// Schema version of the 435-byte layout.
-pub const ESCROW_SCHEMA_VERSION: u8 = 1;
+/// Schema version of the 435-byte layout. The program counts them from 0.
+pub const ESCROW_SCHEMA_VERSION: u8 = 0;
 /// Packed size of a reward escrow account.
 pub const ESCROW_ACCOUNT_LEN: usize = 435;
 /// SPL token account size.

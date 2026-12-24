@@ -37,8 +37,8 @@ hooks are out of scope until reviewed.
 
 PDA with seeds `["reward-escrow", creator, pool_id]`, where `pool_id` is the
 16-byte UUID of the server's reward pool row. The account starts with Pina's
-one-byte `RewardEscrow` discriminator (`1`) and one-byte schema version, then
-the fields below, packed in order (435 bytes in all).
+one-byte `RewardEscrow` discriminator (`1`) and one-byte schema version (`0`),
+then the fields below, packed in order (435 bytes in all).
 
 | Field               | Type        | Notes                                                              |
 | ------------------- | ----------- | ------------------------------------------------------------------ |
@@ -502,8 +502,11 @@ retry always uses the same index.
 - Unit tests (`verily_rewards/src/{chain,custody,decide,config,store}.rs`)
   run every method against in-memory gateways and real `pina-rs/solana_kit`
   transaction serialization, with no network. PDA and vault vectors come from
-  Agave's Rust derivation, and account and event layouts match
-  `programs/verily_escrow`.
+  Agave's Rust derivation.
+- The server and the program are tested against the same files, in
+  `programs/verily_escrow/tests/mollusk/src/*.b64`: the open and close
+  transactions that the server builds and the Mollusk suite runs, and the escrow
+  and vault accounts that the program then writes and the server reads.
 - `devenv shell test:escrow` runs the `verily_escrow` unit tests, builds the
   SBF program (`verily_escrow_sbf`), refreshes the Pina IDL, and runs the
   Mollusk SPL Token integration suite.
