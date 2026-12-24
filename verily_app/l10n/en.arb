@@ -2341,6 +2341,102 @@
   "@actionStart": {
     "description": "Starts an attempt."
   },
+  "actionStarting": "Starting…",
+  "@actionStarting": {
+    "description": "Shown beside Start, and read out, while the server starts the attempt."
+  },
+  "actionStartUnavailable": "This action can't be started right now.",
+  "@actionStartUnavailable": {
+    "description": "Shown beside Start when the server refused to start the action."
+  },
+  "actionOpenNow": "It's open now, so you can start.",
+  "@actionOpenNow": {
+    "description": "Shown beside Start, and read out, when the action opens while its page is on screen."
+  },
+  "actionStartDraft": "Publish it first, then you can start it.",
+  "@actionStartDraft": {
+    "description": "Tells the creator why Start is off on their own draft."
+  },
+  "actionStartOwnApp": "Your App can't confirm you, so you can't do this one yourself.",
+  "@actionStartOwnApp": {
+    "description": "Tells the creator why Start is off on their own action when their App confirms the proof."
+  },
+  "actionDateTime": "{day} {month, select, 1{January} 2{February} 3{March} 4{April} 5{May} 6{June} 7{July} 8{August} 9{September} 10{October} 11{November} other{December}}{year, select, current{} other{ {year}}}, {time} UTC",
+  "@actionDateTime": {
+    "description": "A date and time in UTC. month is 1 to 12. year is current for a date this year, which is then left out.",
+    "placeholders": {
+      "day": {
+        "type": "String",
+        "example": "3"
+      },
+      "month": {
+        "type": "String",
+        "example": "1"
+      },
+      "year": {
+        "type": "String",
+        "example": "2027"
+      },
+      "time": {
+        "type": "String",
+        "example": "09:00"
+      }
+    }
+  },
+  "actionOpensAt": "Opens {date}",
+  "@actionOpensAt": {
+    "description": "When an action that isn't open yet opens. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 09:00 UTC"
+      }
+    }
+  },
+  "actionOpenUntil": "Open until {date}",
+  "@actionOpenUntil": {
+    "description": "When an action that is open now closes. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 18:30 UTC"
+      }
+    }
+  },
+  "actionClosesAt": "Closes {date}",
+  "@actionClosesAt": {
+    "description": "When an action that can't be started yet will close. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 18:30 UTC"
+      }
+    }
+  },
+  "actionClosingDatePassed": "The closing date has passed: {date}",
+  "@actionClosingDatePassed": {
+    "description": "On an action that isn't open, such as a draft, whose closing date is already over. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 18:30 UTC"
+      }
+    }
+  },
+  "actionClosedAt": "Closed {date}",
+  "@actionClosedAt": {
+    "description": "When an action that is over closed. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 18:30 UTC"
+      }
+    }
+  },
+  "actionOnceADay": "Once a day",
+  "@actionOnceADay": {
+    "description": "One person can do this action once every day."
+  },
   "actionFinish": "Finish",
   "@actionFinish": {
     "description": "Finishes an attempt whose proof is all accepted."
@@ -2424,11 +2520,15 @@
   },
   "actionCreatorPaused": "It's paused, so nobody can start it.",
   "@actionCreatorPaused": {
-    "description": "Creator panel: paused status."
+    "description": "Why nobody can start a paused action, shown to everyone beside Start."
   },
   "actionCreatorCompleted": "It's finished.",
   "@actionCreatorCompleted": {
-    "description": "Creator panel: completed status."
+    "description": "Why nobody can start a finished action, shown to everyone beside Start."
+  },
+  "actionCreatorHeld": "We're reviewing this action for safety, so people can't see it right now.",
+  "@actionCreatorHeld": {
+    "description": "Tells the creator beside Start that a safety review hides their action. Never says who reported it or why."
   },
   "actionCreatorEdit": "Edit",
   "@actionCreatorEdit": {
