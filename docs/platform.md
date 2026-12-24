@@ -402,16 +402,16 @@ carries no reward in v1.
 These action kinds can only be verified by Verily on a phone. They are the
 heart of the product and the reason Apps send people here.
 
-| Kind                  | Proof                                                    | How it is checked                                      |
-| --------------------- | -------------------------------------------------------- | ------------------------------------------------------ |
-| Place check-in        | A fresh, accurate location fix                           | PostGIS radius, freshness, travel plausibility         |
-| Venue or event code   | A QR code that only exists at the place, rotating        | Server-issued, single-use, short-lived codes           |
-| Show a gesture        | Photo or short video: thumbs up, victory, open palm, …   | MP gesture recognizer, replayed on server              |
-| Show a thing          | Photo or short video of an object (bicycle, dog, cup, …) | MP object detector, replayed on server                 |
-| Make a sound          | Audio: clapping, whistling, a bell, a dog barking, …     | MP audio classifier, replayed on server                |
-| Do the reps           | Video of squats, press-ups, kick-ups, and nine more      | MP pose (and ball) tracking live, AI or person checks  |
-| Move the phone        | Toss and catch, spins, shakes, a steady hand             | Sensor trace recomputed on the server                  |
-| Describe it on camera | Video or photo with free-form instructions               | AI verifier or council, people for the hard cases      |
+| Kind                  | Proof                                                    | How it is checked                                     |
+| --------------------- | -------------------------------------------------------- | ----------------------------------------------------- |
+| Place check-in        | A fresh, accurate location fix                           | PostGIS radius, freshness, travel plausibility        |
+| Venue or event code   | A QR code that only exists at the place, rotating        | Server-issued, single-use, short-lived codes          |
+| Show a gesture        | Photo or short video: thumbs up, victory, open palm, …   | MP gesture recognizer, replayed on server             |
+| Show a thing          | Photo or short video of an object (bicycle, dog, cup, …) | MP object detector, replayed on server                |
+| Make a sound          | Audio: clapping, whistling, a bell, a dog barking, …     | MP audio classifier, replayed on server               |
+| Do the reps           | Video of squats, press-ups, kick-ups, and nine more      | MP pose (and ball) tracking live, AI or person checks |
+| Move the phone        | Toss and catch, spins, shakes, a steady hand             | Sensor trace recomputed on the server                 |
+| Describe it on camera | Video or photo with free-form instructions               | AI verifier or council, people for the hard cases     |
 
 Every media proof can add the **spoken challenge**: a word from Verily's own
 list that the person says while recording, so a pre-recorded or generated clip
