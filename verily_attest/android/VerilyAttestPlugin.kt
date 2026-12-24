@@ -42,9 +42,6 @@ class VerilyAttestPlugin(
     private val appContext = context.applicationContext
 
     @Volatile
-    private var integrityTokenProvider: StandardIntegrityManager.StandardIntegrityTokenProvider? = null
-
-    @Volatile
     private var closed = false
 
     override suspend fun invoke(
@@ -63,7 +60,6 @@ class VerilyAttestPlugin(
 
     override fun close() {
         closed = true
-        integrityTokenProvider = null
     }
 
     private suspend fun handlePrepareCaptureKey(payload: ByteArray): ByteArray {
@@ -136,15 +132,13 @@ class VerilyAttestPlugin(
             throw PluginException(PluginException.INVALID_ARGUMENT)
         }
 
-        val provider =
-            integrityTokenProvider ?: prepareIntegrityProvider(cloudProjectNumber).also {
-                integrityTokenProvider = it
-            }
+        // A provider answers from what Google learned when it was prepared, so a
+        // proof that is sent again needs a new one to get another verdict.
+        val provider = prepareIntegrityProvider(cloudProjectNumber)
         val token =
             try {
                 requestToken(provider, requestHash)
             } catch (err: Exception) {
-                integrityTokenProvider = null
                 throw PluginException(PluginException.NATIVE)
             }
 
