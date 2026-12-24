@@ -4470,7 +4470,17 @@
   "@approvePauseEffect": {
     "description": "What confirming does: the action is paused."
   },
-  "approveResumeEffect": "People can start it again right away.",
+  "approveOpensEffect": "It’s published now, and people can start it from {date}.",
+  "@approveOpensEffect": {
+    "description": "What confirming does, when the action has an opening time that is still to come.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "2027-01-31 09:00 UTC"
+      }
+    }
+  },
+  "approveResumeEffect": "People can start it again whenever it’s open.",
   "@approveResumeEffect": {
     "description": "What confirming does: the action is open again."
   },
@@ -4701,6 +4711,24 @@
   "approveResumed": "Open again",
   "@approveResumed": {
     "description": "The change was confirmed and the action is open."
+  },
+  "approvePublishedEarly": "It’s published",
+  "@approvePublishedEarly": {
+    "description": "The change was confirmed, and the action opens later."
+  },
+  "approveOpensDone": "People can start it from {date}.",
+  "@approveOpensDone": {
+    "description": "Below approvePublishedEarly.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "2027-01-31 09:00 UTC"
+      }
+    }
+  },
+  "approveNoPlace": "No place named",
+  "@approveNoPlace": {
+    "description": "In the place part of a change, when the action has no place name."
   },
   "approveLiveDone": "Everyone can see it now.",
   "@approveLiveDone": {
