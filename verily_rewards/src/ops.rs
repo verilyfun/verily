@@ -1,17 +1,16 @@
-//! RPC operations `verily_backend` serves.
+//! Payout and wallet RPC operations `verily_backend` serves.
+//!
+//! Every operation declared here is public as soon as the crate is linked, so
+//! it must check its caller itself. Authoring and funding are not here: the
+//! app's operations check the account and the text, then call [`crate::store`].
 //!
 //! The caller is the actor on the database context. Reward settings are the
-//! [`RewardsHandle`] the backend installs on that context. Arguments that
-//! are domain records are [`verily_shared`] values carried as JSON.
+//! [`RewardsHandle`] the backend installs on that context.
 
 use leptoskit_db::Context;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
-use verily_shared::{
-	ActionOpportunity, ActionRecurrence, ActionRequirementDraft, ActionRequirementKind,
-	ActionTemplate, CreateActionDefinitionRequest, PayoutWalletLinkChallengeView, PayoutWalletView,
-	RewardEndPlan, RewardFundingPlan, RewardPayoutView, RewardPoolView,
-};
+use verily_shared::{PayoutWalletLinkChallengeView, PayoutWalletView, RewardPayoutView};
 
 use crate::config::Rewards;
 use crate::store::{self, ReleaseReport, RewardsError};
@@ -19,162 +18,6 @@ use crate::store::{self, ReleaseReport, RewardsError};
 /// Reward settings for the signed-in request.
 #[derive(Clone)]
 pub struct RewardsHandle(pub std::sync::Arc<Rewards>);
-
-/// Server-owned starting points. None of them include a reward or a spoken word.
-#[must_use]
-pub fn templates() -> Vec<ActionTemplate> {
-	vec![ActionTemplate {
-		template_key: "photo".to_owned(),
-		title: "Take a photo".to_owned(),
-		description: "A photo taken in the app.".to_owned(),
-		suggested_recurrence: ActionRecurrence::Once,
-		requirements: vec![ActionRequirementDraft::new(
-			"photo",
-			ActionRequirementKind::Photo,
-			"Photo",
-			"Take the photo in the app.",
-			true,
-		)],
-	}]
-}
-
-/// Lists the server-owned templates.
-#[rpc::query]
-pub async fn list_templates(_cx: &rpc::QueryCx) -> rpc::Result<Vec<ActionTemplate>> {
-	Ok(templates())
-}
-
-/// Creates a draft for the signed-in account.
-#[rpc::mutation]
-pub async fn create_action(
-	cx: &rpc::MutationCx,
-	request: serde_json::Value,
-) -> rpc::Result<ActionOpportunity> {
-	let request: CreateActionDefinitionRequest =
-		serde_json::from_value(request).map_err(|_| rpc::Error::invalid("invalidRequest"))?;
-	let (creator, name) = caller(cx.context())?;
-	let rewards = rewards(cx)?;
-	store::create_action(cx.tx(), &rewards, creator, &name, &request)
-		.await
-		.map_err(into_rpc)
-}
-
-/// Saves a draft.
-#[rpc::mutation]
-pub async fn save_action_draft(
-	cx: &rpc::MutationCx,
-	action_id: String,
-	expected_revision: i64,
-	request: serde_json::Value,
-) -> rpc::Result<ActionOpportunity> {
-	let request: CreateActionDefinitionRequest =
-		serde_json::from_value(request).map_err(|_| rpc::Error::invalid("invalidRequest"))?;
-	let (creator, _) = caller(cx.context())?;
-	let rewards = rewards(cx)?;
-	store::save_action(
-		cx.tx(),
-		&rewards,
-		creator,
-		parse_uuid(&action_id)?,
-		expected_revision,
-		&request,
-	)
-	.await
-	.map_err(into_rpc)
-}
-
-/// Publishes a draft. The arguments are the action and the revision the
-/// caller read. No signature and no funded flag are accepted here.
-#[rpc::mutation]
-pub async fn publish_action(
-	cx: &rpc::MutationCx,
-	action_id: String,
-	expected_revision: i64,
-) -> rpc::Result<ActionOpportunity> {
-	let (creator, _) = caller(cx.context())?;
-	let rewards = rewards(cx)?;
-	store::publish_action(
-		cx.tx(),
-		&rewards,
-		creator,
-		parse_uuid(&action_id)?,
-		expected_revision,
-	)
-	.await
-	.map_err(into_rpc)
-}
-
-/// Prepares funding. The returned plan does not mark the pool funded.
-#[rpc::mutation]
-pub async fn prepare_reward_funding(
-	cx: &rpc::MutationCx,
-	action_id: String,
-	creator_wallet: String,
-) -> rpc::Result<RewardFundingPlan> {
-	let (creator, _) = caller(cx.context())?;
-	let rewards = rewards(cx)?;
-	store::prepare_funding(
-		cx.tx(),
-		&rewards,
-		creator,
-		parse_uuid(&action_id)?,
-		&creator_wallet,
-	)
-	.await
-	.map_err(into_rpc)
-}
-
-/// Reads the escrow from chain state and funds the pool only on a match.
-#[rpc::mutation]
-pub async fn confirm_reward_funding(
-	cx: &rpc::MutationCx,
-	action_id: String,
-	signature: String,
-) -> rpc::Result<RewardPoolView> {
-	let (creator, _) = caller(cx.context())?;
-	let rewards = rewards(cx)?;
-	store::confirm_funding(
-		cx.tx(),
-		&rewards,
-		creator,
-		parse_uuid(&action_id)?,
-		&signature,
-	)
-	.await
-	.map_err(into_rpc)
-}
-
-/// Stops new reservations and returns the base64 `EndEarly` transaction the
-/// creator's wallet signs.
-#[rpc::mutation]
-pub async fn end_reward_early(
-	cx: &rpc::MutationCx,
-	action_id: String,
-) -> rpc::Result<RewardEndPlan> {
-	let (creator, _) = caller(cx.context())?;
-	let rewards = rewards(cx)?;
-	store::end_early(cx.tx(), &rewards, creator, parse_uuid(&action_id)?)
-		.await
-		.map_err(into_rpc)
-}
-
-/// The creator's pool.
-#[rpc::query]
-pub async fn get_reward_pool(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<RewardPoolView> {
-	let (creator, _) = caller(cx.context())?;
-	store::reward_pool(cx.db(), creator, parse_uuid(&action_id)?)
-		.await
-		.map_err(into_rpc)
-}
-
-/// The caller's payouts.
-#[rpc::query]
-pub async fn list_my_payouts(cx: &rpc::QueryCx) -> rpc::Result<Vec<RewardPayoutView>> {
-	let (account, _) = caller(cx.context())?;
-	store::list_payouts(cx.db(), account)
-		.await
-		.map_err(into_rpc)
-}
 
 /// Retries the caller's own payout from chain state, reusing its stored index.
 #[rpc::mutation]
@@ -268,7 +111,7 @@ fn rewards(cx: &rpc::MutationCx) -> Result<std::sync::Arc<Rewards>, rpc::Error> 
 }
 
 async fn active_caller(cx: &rpc::MutationCx) -> rpc::Result<Uuid> {
-	let (account, _) = caller(cx.context())?;
+	let account = caller(cx.context())?;
 	if !store::active_account(cx.tx(), account)
 		.await
 		.map_err(into_rpc)?
@@ -278,21 +121,12 @@ async fn active_caller(cx: &rpc::MutationCx) -> rpc::Result<Uuid> {
 	Ok(account)
 }
 
-fn caller(context: &Context) -> Result<(Uuid, String), rpc::Error> {
-	let actor = context
+fn caller(context: &Context) -> Result<Uuid, rpc::Error> {
+	context
 		.actor()
 		.map(|actor| actor.uuid())
-		.ok_or_else(|| rpc::Error::unauthorized("sign in"))?;
-	let name = context
-		.get::<CallerName>()
-		.map(|name| name.0.clone())
-		.unwrap_or_else(|| "Member".to_owned());
-	Ok((actor, name))
+		.ok_or_else(|| rpc::Error::unauthorized("sign in"))
 }
-
-/// Display name the backend puts on the request context.
-#[derive(Clone, Debug)]
-pub struct CallerName(pub String);
 
 fn parse_uuid(value: &str) -> Result<Uuid, rpc::Error> {
 	value

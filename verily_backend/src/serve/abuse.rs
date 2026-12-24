@@ -1,9 +1,10 @@
 //! Runs the rules in [`verily_verification::abuse`] on stored proof.
 //!
-//! Media is checked as it is handed in, before a model is paid to look at it.
-//! All proof is checked again just before its attempt verifies, once the
-//! phone's signature is in, unless a person already accepted it. A failure
-//! here fails the transaction, so nothing verifies without an answer.
+//! Media and motion are checked as they are handed in, before a model is paid
+//! or a person is asked to look at them. All proof is checked again just before
+//! its attempt verifies, once the phone's signature is in, unless a Verily
+//! reviewer already accepted it. A failure here fails the transaction, so
+//! nothing verifies without an answer.
 
 use std::collections::HashMap;
 
@@ -39,6 +40,7 @@ use super::attempts::observed_location;
 use super::attempts::record_decision;
 use super::db;
 use super::name;
+use super::review::is_reviewer;
 use crate::schema::AbuseAssessmentRow;
 use crate::schema::Attempt;
 use crate::schema::Evidence;
@@ -132,7 +134,7 @@ impl Phase {
 	}
 }
 
-/// Checks media the moment it is stored. A replay or a hold replaces the
+/// Checks media or motion the moment it is stored. A replay or a hold replaces the
 /// provisional decision, and with it the queued automatic check.
 pub(super) async fn screen(
 	connection: &impl Connection,
@@ -162,8 +164,10 @@ pub(super) async fn screen(
 /// Takes the newest decision on every proof an attempt needs, and returns what
 /// the attempt settles on.
 ///
-/// Once all of them are accepted, the proof no person has looked at is checked
-/// here first. A hold or a refusal joins the decisions and stops the attempt.
+/// Once all of them are accepted, the proof no Verily reviewer has looked at is
+/// checked here first. A creator who overturns a rejection judges what the proof
+/// shows, and never sees who else used it. A hold or a refusal joins the
+/// decisions and stops the attempt.
 pub(super) async fn authorize(
 	connection: &impl Connection,
 	backend: &Backend,
@@ -183,11 +187,13 @@ pub(super) async fn authorize(
 		return Ok(decisions);
 	}
 	for row in latest.iter().flatten() {
-		if row.reviewed_by.is_none() {
-			let blocked =
-				block(connection, gate, row.evidence_id, Phase::ValueAuthorization).await?;
-			decisions.extend(blocked.map(Some));
+		if let Some(person) = row.reviewed_by
+			&& is_reviewer(connection, person).await?
+		{
+			continue;
 		}
+		let blocked = block(connection, gate, row.evidence_id, Phase::ValueAuthorization).await?;
+		decisions.extend(blocked.map(Some));
 	}
 	Ok(decisions)
 }
@@ -403,8 +409,9 @@ async fn replayed(
 	Ok(!earlier.is_empty())
 }
 
-/// The last day of proof that shares this one's account, phone, or action and
-/// moment.
+/// The last day of proof that shares this one's account or phone, and of
+/// check-ins for the same action at the same moment as this one, if it is one.
+/// Reading a busy action's other proof would only use up the limit.
 async fn history(
 	connection: &impl Read,
 	evidence: Id<Evidence>,
@@ -419,7 +426,8 @@ async fn history(
 					a.participant_id = $3
 					OR (e.capture_key_id = $4
 						AND e.capture_key_storage IN ('strongBox', 'trustedEnvironment'))
-					OR (a.action_id = $5 AND e.captured_at BETWEEN $6 AND $7)
+					OR (a.action_id = $5 AND e.kind = 'location'
+						AND e.captured_at BETWEEN $6 AND $7)
 				 )
 				 ORDER BY e.submitted_at DESC LIMIT {}",
 				abuse::HISTORY_LIMIT + 1
@@ -429,7 +437,9 @@ async fn history(
 				Value::Uuid(evidence.uuid()),
 				Value::Uuid(proof.account),
 				proof.device.clone().map_or(Value::Null, Value::Text),
-				Value::Uuid(proof.action),
+				proof
+					.cell
+					.map_or(Value::Null, |_| Value::Uuid(proof.action)),
 				Value::Timestamp(proof.captured_at - abuse::SAME_MOMENT),
 				Value::Timestamp(proof.captured_at + abuse::SAME_MOMENT),
 			],
