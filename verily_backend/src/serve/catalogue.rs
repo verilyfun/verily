@@ -3,13 +3,18 @@
 mod proof_rules;
 mod schedule;
 
+use std::collections::HashMap;
+
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Connection;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
-use leptoskit_db::geo::Geography;
+use leptoskit_db::Tx;
+use leptoskit_db::geo::Meters;
 use leptoskit_db::geo::Point;
+use leptoskit_db::geo::algorithms::Distance;
+use leptoskit_db::geo::algorithms::Geodesic;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
 use verily_api::ActionCard;
@@ -54,10 +59,12 @@ use super::requirements;
 use crate::schema::Account;
 use crate::schema::ActionPlace;
 use crate::schema::NewActionPlace;
+use crate::schema::search_point;
 
 /// The most actions one catalogue page shows.
 const PAGE: usize = 50;
-/// How many live actions a catalogue read looks at before filtering.
+/// How many live actions a catalogue read looks at before filtering: the
+/// closest ones for Nearby, and otherwise the newest.
 const SCAN: u64 = 500;
 /// Nearby search looks this far from the coarsened point.
 const NEARBY_METERS: f64 = 25_000.0;
@@ -135,69 +142,111 @@ async fn available(
 	latitude: Option<f64>,
 	longitude: Option<f64>,
 ) -> rpc::Result<Vec<Available>> {
-	let origin = match filter {
-		ActionFilter::Nearby => Some(coarse_point(latitude, longitude)?),
-		_ => None,
+	let candidates = match filter {
+		ActionFilter::Nearby => closest(cx.db(), coarse_cell(latitude, longitude)?).await?,
+		_ => newest(cx.db()).await?,
 	};
 	let now = Utc::now();
-	let active = name(&ActionDefinitionStatus::Active);
-	let actions = ActionRow::query()
-		.filter(|row| row.status.eq(active))
-		.order_by(|row| row.created_at.desc())
-		.order_by(|row| row.id.desc())
-		.limit(SCAN)
-		.all(cx.db())
-		.await
-		.map_err(db)?;
-
-	let mut ranked = Vec::new();
-	for action in actions {
+	let mut found = Vec::new();
+	for (action, place, distance) in candidates {
 		if !is_open(&action, now) {
-			continue;
-		}
-		if is_action_safety_held(cx.db(), &action.id.to_string()).await? {
 			continue;
 		}
 		let requirements = requirements(&action)?;
 		if !matches_filter(&filter, &requirements) {
 			continue;
 		}
-		let place = place_for(cx.db(), action.id).await?;
-		// The cutoff and ordering are observable too. Neither may depend
-		// on which side of the public cell a private place falls on.
+		if is_action_safety_held(cx.db(), &action.id.to_string()).await? {
+			continue;
+		}
 		let cell = place
 			.as_ref()
 			.and_then(|p| MapCell::rounded(p.latitude?, p.longitude?));
-		let distance = if let Some(origin) = origin {
-			let Some(cell) = cell else { continue };
-			let meters = haversine_meters(origin, cell.center());
-			if !(0.0..=NEARBY_METERS).contains(&meters) {
-				continue;
-			}
-			Some(meters)
-		} else {
-			None
-		};
-		ranked.push(Available {
+		found.push(Available {
 			action,
 			place,
 			requirements,
 			cell,
 			distance,
 		});
-		if origin.is_none() && ranked.len() == PAGE {
+		if found.len() == PAGE {
 			break;
 		}
 	}
-	if origin.is_some() {
-		ranked.sort_by(|a, b| {
-			a.distance
-				.unwrap_or_default()
-				.total_cmp(&b.distance.unwrap_or_default())
-		});
-	}
-	ranked.truncate(PAGE);
-	Ok(ranked)
+	Ok(found)
+}
+
+/// A live action, its place, and how far that is from the search point.
+type Candidate = (ActionRow, Option<ActionPlace>, Option<f64>);
+
+/// The live actions closest to `cell`, nearest first and then newest.
+///
+/// The database measures between cell centres, never from the exact place:
+/// the cutoff and the order can both be observed.
+async fn closest(connection: &impl Read, cell: MapCell) -> rpc::Result<Vec<Candidate>> {
+	let origin = search_point(cell);
+	let places = ActionPlace::query()
+		.filter(|place| {
+			place
+				.search_point
+				.within_distance(&origin, Meters(NEARBY_METERS))
+		})
+		.filter(|place| {
+			let active = name(&ActionDefinitionStatus::Active);
+			place.action_id.has(|action| action.status.eq(active))
+		})
+		.nearest(|place| place.search_point, &origin)
+		.order_by(|place| place.created_at.desc())
+		.with_distance()
+		.limit(SCAN)
+		.all(connection)
+		.await
+		.map_err(db)?;
+	let ids: Vec<_> = places.iter().map(|(place, _)| place.action_id).collect();
+	let mut actions: HashMap<_, _> = ActionRow::query()
+		.filter(|row| row.id.in_list(ids))
+		.all(connection)
+		.await
+		.map_err(db)?
+		.into_iter()
+		.map(|action| (action.id, action))
+		.collect();
+	Ok(places
+		.into_iter()
+		.filter_map(|(place, Meters(distance))| {
+			let action = actions.remove(&place.action_id)?;
+			Some((action, Some(place), Some(distance)))
+		})
+		.collect())
+}
+
+/// The newest live actions, with or without a place.
+async fn newest(connection: &impl Read) -> rpc::Result<Vec<Candidate>> {
+	let active = name(&ActionDefinitionStatus::Active);
+	let actions = ActionRow::query()
+		.filter(|row| row.status.eq(active))
+		.order_by(|row| row.created_at.desc())
+		.order_by(|row| row.id.desc())
+		.limit(SCAN)
+		.all(connection)
+		.await
+		.map_err(db)?;
+	let ids: Vec<_> = actions.iter().map(|action| action.id).collect();
+	let mut places: HashMap<_, _> = ActionPlace::query()
+		.filter(|place| place.action_id.in_list(ids))
+		.all(connection)
+		.await
+		.map_err(db)?
+		.into_iter()
+		.map(|place| (place.action_id, place))
+		.collect();
+	Ok(actions
+		.into_iter()
+		.map(|action| {
+			let place = places.remove(&action.id);
+			(action, place, None)
+		})
+		.collect())
 }
 
 /// One action. Published actions are visible to everyone signed in; a draft
@@ -433,40 +482,55 @@ pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result
 		}
 	};
 
-	let action_id = Id::<ActionRow>::from_uuid(saved.id);
-	let location = content
-		.latitude
-		.zip(content.longitude)
-		.map(|(lat, lon)| Geography(Point::new(lon, lat)));
-	match place_for(cx.tx(), action_id).await? {
-		Some(mut place) => {
-			place.place_name = content.place_name;
-			place.radius_meters = content.radius_meters;
-			// Only a rules-aware editor can explicitly clear an optional pin.
-			if content.latitude.is_some() || !draft.proof_rules.is_empty() {
-				place.latitude = content.latitude;
-				place.longitude = content.longitude;
-				place.location = location;
-			}
-			place.save(cx.tx()).await.map_err(db)?;
-		}
-		None => {
-			NewActionPlace {
-				action_id,
-				place_name: content.place_name,
-				radius_meters: content.radius_meters,
-				latitude: content.latitude,
-				longitude: content.longitude,
-				location,
-			}
-			.insert(cx.tx())
-			.await
-			.map_err(db)?;
-		}
-	}
+	save_place(
+		cx.tx(),
+		Id::from_uuid(saved.id),
+		content,
+		// Only a rules-aware editor can explicitly clear an optional pin.
+		!draft.proof_rules.is_empty(),
+	)
+	.await?;
 	Ok(DraftSaved {
 		id: saved.id.to_string(),
 	})
+}
+
+/// Saves where an action happens. The exact pin and the public search point
+/// always change together, so a search can never point at an old place.
+async fn save_place(
+	tx: &Tx,
+	action_id: Id<ActionRow>,
+	content: DraftContent,
+	may_clear: bool,
+) -> rpc::Result<()> {
+	let search_point = content
+		.latitude
+		.zip(content.longitude)
+		.and_then(|(lat, lon)| MapCell::rounded(lat, lon))
+		.map(search_point);
+	if let Some(mut place) = place_for(tx, action_id).await? {
+		place.place_name = content.place_name;
+		place.radius_meters = content.radius_meters;
+		if content.latitude.is_some() || may_clear {
+			place.latitude = content.latitude;
+			place.longitude = content.longitude;
+			place.search_point = search_point;
+		}
+		place.save(tx).await.map_err(db)?;
+	} else {
+		NewActionPlace {
+			action_id,
+			place_name: content.place_name,
+			radius_meters: content.radius_meters,
+			latitude: content.latitude,
+			longitude: content.longitude,
+			search_point,
+		}
+		.insert(tx)
+		.await
+		.map_err(db)?;
+	}
+	Ok(())
 }
 
 /// Publishes one of the creator's drafts. A rewarded draft publishes only
@@ -943,23 +1007,19 @@ fn escrow_funded(opportunity: &ActionOpportunity) -> bool {
 }
 
 /// Snap even a custom client's search to the public grid.
-fn coarse_point(latitude: Option<f64>, longitude: Option<f64>) -> Result<(f64, f64), rpc::Error> {
+fn coarse_cell(latitude: Option<f64>, longitude: Option<f64>) -> Result<MapCell, rpc::Error> {
 	let (Some(latitude), Some(longitude)) = (latitude, longitude) else {
 		return Err(rpc::Error::invalid("locationNeeded"));
 	};
-	MapCell::rounded(latitude, longitude)
-		.map(MapCell::center)
-		.ok_or_else(|| rpc::Error::invalid("invalidRequest"))
+	MapCell::rounded(latitude, longitude).ok_or_else(|| rpc::Error::invalid("invalidRequest"))
 }
 
-/// Great-circle distance in metres on a sphere the size of the Earth.
-pub(super) fn haversine_meters(from: (f64, f64), to: (f64, f64)) -> f64 {
-	const EARTH_RADIUS_METERS: f64 = 6_371_008.8;
-	let (lat1, lon1) = (from.0.to_radians(), from.1.to_radians());
-	let (lat2, lon2) = (to.0.to_radians(), to.1.to_radians());
-	let a = ((lat2 - lat1) / 2.0).sin().powi(2)
-		+ lat1.cos() * lat2.cos() * ((lon2 - lon1) / 2.0).sin().powi(2);
-	2.0 * EARTH_RADIUS_METERS * a.sqrt().asin()
+/// Metres between two latitude and longitude pairs on the WGS 84 ellipsoid:
+/// the figure `PostGIS` gives for the same two geography points. Treating the
+/// Earth as a sphere is out by up to 0.5%, which is 25 m at the edge of a 5 km
+/// place.
+pub(super) fn meters_between(from: (f64, f64), to: (f64, f64)) -> f64 {
+	Geodesic.distance(Point::new(from.1, from.0), Point::new(to.1, to.0))
 }
 
 #[cfg(test)]
@@ -988,22 +1048,29 @@ mod tests {
 
 	#[test]
 	fn a_search_point_is_coarsened_and_checked() {
+		let cell = coarse_cell(Some(51.507_44), Some(-0.127_76)).unwrap();
+		assert_eq!(cell.center(), (51.505, -0.13));
+		// GeoJSON and PostGIS both put the longitude first.
 		assert_eq!(
-			coarse_point(Some(51.507_44), Some(-0.127_76)).unwrap(),
-			(51.505, -0.13)
+			serde_json::to_value(search_point(cell)).unwrap(),
+			serde_json::json!({"type": "Point", "coordinates": [-0.13, 51.505]})
 		);
-		assert!(coarse_point(None, Some(1.0)).is_err());
-		assert!(coarse_point(Some(91.0), Some(0.0)).is_err());
-		assert!(coarse_point(Some(f64::NAN), Some(0.0)).is_err());
+		assert!(coarse_cell(None, Some(1.0)).is_err());
+		assert!(coarse_cell(Some(91.0), Some(0.0)).is_err());
+		assert!(coarse_cell(Some(f64::NAN), Some(0.0)).is_err());
 	}
 
 	#[test]
-	fn distances_are_great_circle_metres() {
-		let london = (51.5074, -0.1278);
-		let greenwich = (51.4769, -0.0005);
-		let meters = haversine_meters(london, greenwich);
-		assert!((9_000.0..10_000.0).contains(&meters), "{meters}");
-		assert!(haversine_meters(london, london) < 1e-6);
+	fn distances_follow_the_ellipsoid() {
+		// One degree along the equator and along a meridian from it. A sphere
+		// gives 111,195 m for both.
+		for (to, meters) in [((0.0, 1.0), 111_319.491), ((1.0, 0.0), 110_574.389)] {
+			let measured = meters_between((0.0, 0.0), to);
+			assert!((measured - meters).abs() < 0.001, "{measured} for {to:?}");
+		}
+		assert!(meters_between((51.5, -0.12), (51.5, -0.12)) < 1e-6);
+		// Two sides of the date line are neighbours.
+		assert!(meters_between((0.0, 179.999), (0.0, -179.999)) < 223.0);
 	}
 
 	#[test]
