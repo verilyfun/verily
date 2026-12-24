@@ -1,25 +1,11 @@
-//! Twelve built-in starter templates and rate-limited AI action drafting.
+//! Twelve built-in starter templates.
 
-use chrono::Duration;
-use chrono::Utc;
-use leptoskit_rpc as rpc;
-use verily_api::ActionDraftSuggestion;
 use verily_api::ActionTemplateItem;
 use verily_api::CameraMovement;
-use verily_api::DraftInput;
 use verily_api::PhoneMotion;
 use verily_api::ProofCheck;
 use verily_api::ProofKind;
 use verily_api::ProofRule;
-
-use super::backend;
-use super::db;
-use super::me;
-use super::require_active;
-use crate::schema::AiUsageRow;
-use crate::schema::NewAiUsageRow;
-
-const MAX_DRAFTS_PER_HOUR: usize = 10;
 
 fn presence() -> ProofRule {
 	ProofRule::new(
@@ -238,142 +224,4 @@ pub fn list_templates() -> Vec<ActionTemplateItem> {
 			motion: None,
 		},
 	]
-}
-
-/// Drafts an editable action proposal from a plain-language creator idea,
-/// enforcing per-account hourly quotas and `ModelInputSecurity`.
-pub async fn draft_action_from_prompt(
-	cx: &rpc::MutationCx,
-	prompt: String,
-) -> rpc::Result<ActionDraftSuggestion> {
-	let creator = me(cx.context())?;
-	require_active(cx.tx(), creator).await?;
-	let backend = backend(cx.context())?;
-
-	let cutoff = Utc::now() - Duration::hours(1);
-	let recent = AiUsageRow::query()
-		.filter(|row| row.account_id.eq(creator) & row.created_at.gte(cutoff))
-		.all(cx.tx())
-		.await
-		.map_err(db)?;
-	if recent.len() >= MAX_DRAFTS_PER_HOUR {
-		return Err(rpc::Error::invalid("rateLimited"));
-	}
-
-	NewAiUsageRow {
-		account_id: creator,
-		feature: "action_draft".to_owned(),
-	}
-	.insert(cx.tx())
-	.await
-	.map_err(db)?;
-
-	let generated = backend
-		.draft_generator
-		.generate(&prompt)
-		.await
-		.map_err(|err| match err {
-			verily_verification::openrouter_http::DraftError::Rejected(_) => {
-				rpc::Error::invalid("promptRefused")
-			}
-			verily_verification::openrouter_http::DraftError::Unavailable(_) => {
-				rpc::Error::retry("draftingUnavailable")
-			}
-		})?;
-
-	suggestion(generated)
-}
-
-fn suggestion(
-	generated: verily_verification::openrouter_http::GeneratedActionDraft,
-) -> rpc::Result<ActionDraftSuggestion> {
-	let mut proofs = Vec::new();
-	let mut proof_rules = Vec::new();
-	let mut motion = None;
-	let refused = || rpc::Error::invalid("promptRefused");
-	let mut radius_meters = 0_i64;
-	let mut latitude = None;
-	let mut longitude = None;
-	for req in &generated.requirements {
-		let kind = match req.kind.as_str() {
-			"video" => ProofKind::Video,
-			"audio" => ProofKind::Audio,
-			"location" => {
-				if let Some(r) = req.radius_meters {
-					#[allow(
-						clippy::cast_possible_truncation,
-						reason = "clamped into 10.0..=50_000.0 before rounding to i64"
-					)]
-					{
-						radius_meters = r.clamp(10.0, 50_000.0).round() as i64;
-					}
-				}
-				latitude = req.latitude;
-				longitude = req.longitude;
-				ProofKind::Presence
-			}
-			"motion" => {
-				motion = match (req.motion_type.as_deref(), req.target_repetitions) {
-					(Some("rotation"), Some(repetitions)) => {
-						Some(PhoneMotion::Rotation { repetitions })
-					}
-					(Some("shake"), Some(repetitions)) => Some(PhoneMotion::Shake { repetitions }),
-					(Some("stillness"), _) => req
-						.min_duration_seconds
-						.map(|seconds| PhoneMotion::Stillness { seconds }),
-					_ => None,
-				}
-				.filter(|target| target.is_valid());
-				if motion.is_none() {
-					return Err(refused());
-				}
-				ProofKind::Movement
-			}
-			"photo" => ProofKind::Photo,
-			_ => return Err(refused()),
-		};
-		if proofs.contains(&kind) {
-			return Err(refused());
-		}
-		let mut rule = ProofRule::new(kind, &req.title, &req.instructions);
-		if let Some(text) = &req.verification_prompt {
-			let ProofCheck::Media { prompt, .. } = &mut rule.check else {
-				return Err(refused());
-			};
-			*prompt = verily_verification::model_input::validate_verification_policy(text)
-				.map_err(|_| refused())?;
-		}
-		if let Some(recording) = &mut rule.recording {
-			recording.min_seconds = req.min_duration_seconds.unwrap_or(recording.min_seconds);
-			recording.max_seconds = req.max_duration_seconds.unwrap_or(recording.max_seconds);
-		}
-		proofs.push(kind);
-		proof_rules.push(rule);
-	}
-	if proofs.is_empty() {
-		return Err(refused());
-	}
-
-	Ok(ActionDraftSuggestion {
-		draft: DraftInput {
-			id: None,
-			title: generated.title,
-			summary: generated.description,
-			place_name: if radius_meters > 0 {
-				"Choose a place".to_owned()
-			} else {
-				"Anywhere".to_owned()
-			},
-			radius_meters,
-			reward_amount: String::new(), // AI drafts never propose money terms.
-			schedule: None,
-			proofs,
-			proof_rules,
-			motion,
-			latitude,
-			longitude,
-		},
-		safety_notes: generated.safety_notes,
-		assumptions: generated.assumptions,
-	})
 }

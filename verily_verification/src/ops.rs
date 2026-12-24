@@ -318,7 +318,7 @@ mod tests {
 		assert_eq!(prod_default.config().mode, VerifierMode::ManualReview);
 		assert_eq!(prod_default.signature_mode(), SignatureMode::Optional);
 
-		let mut env = std::collections::HashMap::new();
+		let mut env = crate::cost::tests::approved();
 		env.insert("VERILY_MEDIA_VERIFIER_MODE".into(), "openrouter".into());
 		env.insert("VERILY_OPENROUTER_API_KEY".into(), "sk-or-test".into());
 		env.insert(

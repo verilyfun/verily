@@ -53,6 +53,8 @@ pub fn public_review_reason(code: &str) -> &'static str {
 		"mp_replay_unavailable" => "local_check_unavailable",
 		"media_verifier_unavailable"
 		| "media_council_quorum_unavailable"
+		| "verification_budget_unapproved"
+		| "verification_budget_exhausted"
 		| "verification_budget_unavailable"
 		| "media_verifier_retry_exhausted" => "verifier_unavailable",
 		// A model accepted what the server's own replay did not find.

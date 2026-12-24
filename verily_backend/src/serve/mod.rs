@@ -24,6 +24,7 @@ mod apps;
 mod attempts;
 mod attest;
 pub(crate) mod catalogue;
+mod drafting;
 pub(crate) mod external;
 pub(crate) mod mcp;
 mod moderation;
@@ -58,12 +59,12 @@ use verily_verification::app_attest::AppAttestPolicy;
 use verily_verification::app_attest::AppAttestVerifier;
 use verily_verification::app_attest::HttpAppleDeviceClient;
 use verily_verification::app_attest::VERILY_IOS_BUNDLE_ID;
+use verily_verification::drafting::ActionDraftGenerator;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
 use verily_verification::key_attestation::GoogleAttestationStatusSource;
 use verily_verification::key_attestation::KeyAttestationPolicy;
 use verily_verification::local_check::LocalCheckReplayer;
 use verily_verification::local_check::MediaPipeReplayer;
-use verily_verification::openrouter_http::ActionDraftGenerator;
 use verily_verification::play_integrity::GooglePlayIntegrityVerifier;
 use verily_verification::storage::EvidenceStore;
 use verily_verification::storage::StorageConfig;
@@ -117,6 +118,8 @@ pub use catalogue::list_my_actions;
 pub use catalogue::pause_action;
 pub use catalogue::publish_action;
 pub use catalogue::save_action;
+pub use drafting::DraftAllowance;
+pub use drafting::draft_action_from_prompt;
 pub use external::app_proof_status;
 pub use external::request_app_verification;
 pub use moderation::appeal_moderation;
@@ -127,7 +130,6 @@ pub use moderation::list_my_appeals;
 pub use moderation::list_my_moderation_cases;
 pub use moderation::list_review_appeals;
 pub use moderation::report_content;
-pub use moderation::reserve_inference_call;
 pub use moderation::resolve_appeal;
 pub use moderation::review_moderation_case;
 pub use review::grant_reviewer;
@@ -140,7 +142,6 @@ pub use rewards_ops::confirm_reward_funding;
 pub use rewards_ops::end_reward_early;
 pub use rewards_ops::get_reward_pool;
 pub use rewards_ops::prepare_reward_funding;
-pub use templates::draft_action_from_prompt;
 pub use templates::list_templates;
 pub use uploads::confirm_media_upload;
 pub use uploads::request_media_upload;
@@ -185,7 +186,8 @@ pub struct Backend {
 	/// Android Hardware Key Attestation verifier (pinned to Google roots).
 	pub android_attestation: Option<Arc<AndroidKeyAttestationVerifier>>,
 	/// `OpenRouter` plain-language action draft generator (optional, zero tools).
-	pub draft_generator: Arc<ActionDraftGenerator>,
+	pub draft_generator: ActionDraftGenerator,
+	pub draft_allowance: DraftAllowance,
 	/// Ed25519 JWS signer for partner verification receipts (`/.well-known/jwks.json`).
 	/// `None` in production when `VERILY_RECEIPT_SIGNING_PRIVATE_KEY` is unset (never signs with dev keys).
 	pub receipt_signer: Option<Arc<ReceiptSigner>>,
@@ -336,7 +338,9 @@ impl Backend {
 			.get("VERILY_OPENROUTER_API_KEY")
 			.map(|s| s.trim().to_owned())
 			.filter(|s| !s.is_empty());
-		let draft_generator = Arc::new(ActionDraftGenerator::new(openrouter_key));
+		let draft_generator = ActionDraftGenerator::new(openrouter_key);
+		let draft_allowance =
+			DraftAllowance::configured(env_map, is_production).map_err(StorageError::Config)?;
 
 		let receipt_signer = ReceiptSigner::configured(env_map, is_production)
 			.map_err(StorageError::Config)?
@@ -368,6 +372,7 @@ impl Backend {
 			play_integrity,
 			android_attestation,
 			draft_generator,
+			draft_allowance,
 			receipt_signer,
 			webhook_master,
 			abuse_gate,
@@ -401,7 +406,8 @@ impl Backend {
 			apple_device_client: None,
 			play_integrity: None,
 			android_attestation: None,
-			draft_generator: Arc::new(ActionDraftGenerator::new(None)),
+			draft_generator: ActionDraftGenerator::new(None),
+			draft_allowance: DraftAllowance::default(),
 			receipt_signer: Some(Arc::new(ReceiptSigner::development())),
 			webhook_master: WebhookMaster::development(),
 			abuse_gate: None,

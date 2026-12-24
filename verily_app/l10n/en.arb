@@ -247,6 +247,22 @@
   "@editorDraftFailed": {
     "description": "An automatic draft was unavailable or could not be used."
   },
+  "editorDraftUnavailable": "Drafting isn’t available right now. Start from a template instead.",
+  "@editorDraftUnavailable": {
+    "description": "AI drafting is switched off or can't be reached."
+  },
+  "editorDraftAllowanceUsed": "You’ve used today’s drafts. Try again tomorrow or start from a template.",
+  "@editorDraftAllowanceUsed": {
+    "description": "The account asked for as many AI drafts as one day allows."
+  },
+  "editorDraftsRunning": "Your other drafts are still being written. Let one finish first.",
+  "@editorDraftsRunning": {
+    "description": "The account already has as many AI drafts running as it may."
+  },
+  "editorDraftRefused": "We can’t draft from that text. Describe the action in your own words.",
+  "@editorDraftRefused": {
+    "description": "The idea looked like instructions for the AI model instead of an action."
+  },
   "editorTemplatesHeading": "Or start from a template",
   "@editorTemplatesHeading": {
     "description": "Heading above the action templates."

@@ -43,7 +43,6 @@ use verily_verification::council::Verdict;
 use verily_verification::local_check;
 use verily_verification::local_check::LocalCheckReplay;
 use verily_verification::local_check::Unavailable;
-use verily_verification::openrouter::Budget;
 use verily_verification::openrouter::CheckedVote;
 use verily_verification::openrouter::IssuedMediaUrl;
 use verily_verification::openrouter::MediaKind;
@@ -52,6 +51,7 @@ use verily_verification::openrouter::Outcome;
 use verily_verification::openrouter_http::ReqwestOpenRouterProvider;
 use verily_verification::storage::StorageError;
 
+use crate::budget::AttemptBudget;
 use crate::partner_http::PullCheckVerdict;
 use crate::partner_http::parse_pull_check_verdict;
 use crate::partner_http::post_pull_check;
@@ -77,8 +77,6 @@ use crate::serve::external::{self, AppDecision, PULL_LIFETIME};
 use crate::webhook::{OVERLAP, WebhookKeys, WebhookMaster};
 use replayed::Replayed;
 
-/// Estimated cost in micro-USD reserved per outbound AI verification model call (\$0.005).
-const ESTIMATED_VERIFICATION_CALL_MICRO_USD: i64 = 5_000;
 /// Evidence originals are deleted 7 days after submission once settled.
 pub(crate) const STANDARD_EVIDENCE_RETENTION_DAYS: i64 = 7;
 /// Open appeals extend raw evidence retention to 30 days so human reviewers can inspect proof.
@@ -135,32 +133,6 @@ impl TempMediaFile {
 impl Drop for TempMediaFile {
 	fn drop(&mut self) {
 		let _ = std::fs::remove_file(&self.path);
-	}
-}
-
-/// Database-backed inference budget enforcing daily micro-USD caps before every model call.
-struct DbInferenceBudget {
-	db: Db,
-	handle: tokio::runtime::Handle,
-	daily_budget_micro_usd: Option<i64>,
-}
-
-impl Budget for DbInferenceBudget {
-	fn reserve(&mut self, model_id: &str) -> bool {
-		let db = self.db.clone();
-		let model_id = model_id.to_owned();
-		let cap = self.daily_budget_micro_usd;
-		self.handle.block_on(async move {
-			let sys = db.system("verily inference budget");
-			crate::serve::reserve_inference_call(
-				&sys,
-				&model_id,
-				ESTIMATED_VERIFICATION_CALL_MICRO_USD,
-				cap,
-			)
-			.await
-			.unwrap_or(false)
-		})
 	}
 }
 
@@ -382,8 +354,14 @@ async fn verify_claim(
 		.find(|s| s.bound_at.is_some());
 
 	// Storage, replay, model calls and their budget reservations run outside the transaction.
+	let budget = AttemptBudget::new(
+		db.clone(),
+		backend.0.verification.config().cost_policy.clone(),
+		job.attempt_id,
+		format!("{}:{}", job.id, job.attempt_count),
+	);
 	let (decision, votes) =
-		assess_evidence(db, backend, &evidence, requirement, bound_spoken).await;
+		assess_evidence(budget, backend, &evidence, requirement, bound_spoken).await;
 
 	db.transaction(async |tx| {
 		// This conditional write locks the claim. Completion is visible only if
@@ -433,7 +411,7 @@ async fn verification_superseded(
 }
 
 async fn assess_evidence(
-	db: &Db,
+	budget: AttemptBudget,
 	backend: &BackendHandle,
 	evidence: &Evidence,
 	requirement: ActionRequirementView,
@@ -489,7 +467,7 @@ async fn assess_evidence(
 	}
 
 	let (decision, mut votes) = assess_with_models(
-		db,
+		budget,
 		backend,
 		evidence,
 		requirement,
@@ -550,7 +528,7 @@ async fn replay_local_check(
 /// Asks the models the rule's policy names, or leaves the proof to a person
 /// when none may run.
 async fn assess_with_models(
-	db: &Db,
+	mut budget: AttemptBudget,
 	backend: &BackendHandle,
 	evidence: &Evidence,
 	requirement: ActionRequirementView,
@@ -594,9 +572,6 @@ async fn assess_with_models(
 	let minimum_confidence = requirement.min_confidence.unwrap_or(0.7);
 	let spoken_word = bound_spoken.map(|s| s.word);
 
-	let budget_db = db.clone();
-	let rt_handle = tokio::runtime::Handle::current();
-	let started = Instant::now();
 	let outcome = tokio::task::spawn_blocking(move || {
 		let proof = MediaProof {
 			verification_prompt: verification_prompt.as_deref(),
@@ -611,18 +586,12 @@ async fn assess_with_models(
 			media: issued_url.as_ref(),
 		};
 		let mut provider = ReqwestOpenRouterProvider::new(timeout);
-		let mut budget = DbInferenceBudget {
-			db: budget_db,
-			handle: rt_handle,
-			daily_budget_micro_usd: None,
-		};
 		verification.assess_media_with(&proof, &mut provider, &mut budget)
 	})
 	.await
 	.unwrap_or_else(|_| Outcome::Unreadable {
 		code: "worker_join_failed".to_owned(),
 	});
-	let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
 
 	let mut votes = Vec::new();
 	let decision = match outcome {
@@ -630,7 +599,7 @@ async fn assess_with_models(
 			votes = assessment
 				.votes
 				.into_iter()
-				.map(|checked| model_vote(evidence.id, checked, elapsed_ms))
+				.map(|checked| model_vote(evidence.id, checked))
 				.collect();
 			let status_str = match assessment.decision.status {
 				EvidenceDecisionStatus::Accepted => "accepted",
@@ -659,11 +628,7 @@ async fn assess_with_models(
 }
 
 /// One model's vote as it is kept for audit. Its own words are never stored.
-fn model_vote(
-	evidence: Id<Evidence>,
-	checked: CheckedVote,
-	latency_ms: i64,
-) -> NewEvidenceVerificationVoteRow {
+fn model_vote(evidence: Id<Evidence>, checked: CheckedVote) -> NewEvidenceVerificationVoteRow {
 	let vote = checked.vote;
 	let verdict = match vote.verdict {
 		Verdict::Fulfilled => "fulfilled",
@@ -683,7 +648,7 @@ fn model_vote(
 		verdict: verdict.to_owned(),
 		confidence: vote.confidence,
 		prompt_injection_detected: vote.error_code.as_deref() == Some(PROMPT_INJECTION),
-		latency_ms,
+		latency_ms: i64::try_from(checked.latency.as_millis()).unwrap_or(i64::MAX),
 		error_code: vote.error_code,
 		resolved_model_id: vote.resolved_model_id,
 		provider_name: checked.provider_name,

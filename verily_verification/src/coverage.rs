@@ -311,6 +311,7 @@ fn config_covers_cloud_openrouter_and_every_refusal() {
 	assert!(format!("{:?}", cloud.token.as_ref().unwrap()).contains("redacted"));
 	assert_eq!(cloud.token.as_ref().unwrap().expose(), "tok");
 
+	env.extend(crate::cost::tests::approved());
 	env.insert("VERILY_MEDIA_VERIFIER_MODE".into(), "openrouter".into());
 	env.insert(
 		"VERILY_OPENROUTER_PROMPT_INJECTION_GUARD".into(),
@@ -974,7 +975,7 @@ fn model_input_movement_reasons_and_ops_cover_the_rest() {
 		closed.decide_media(&[], 0.5, false).status,
 		EvidenceDecisionStatus::ManualReview
 	);
-	let mut env = HashMap::new();
+	let mut env = crate::cost::tests::approved();
 	env.insert("VERILY_MEDIA_VERIFIER_MODE".into(), "openrouter".into());
 	env.insert(
 		"VERILY_OPENROUTER_PROMPT_INJECTION_GUARD".into(),

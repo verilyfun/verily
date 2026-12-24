@@ -8,6 +8,7 @@ use leptoskit_db::table;
 use verily_rewards::schema::ActionRow;
 
 use crate::schema::Appeal;
+use crate::schema::Attempt;
 
 /// Appeal resolution note recorded when a reviewer decides an appeal.
 #[table(name = "appeal_resolutions", unique(appeal_id))]
@@ -105,27 +106,45 @@ pub struct AbuseAssessmentRow {
 	pub created_at: Timestamp,
 }
 
-/// Hourly/daily AI drafting usage ledger per account.
-#[table(name = "ai_usage_requests", index(account_id))]
+/// One piece of AI work an account asked for. It counts against the day
+/// whether or not it worked.
+#[table(name = "ai_usage_requests", index(account_id, created_at))]
 pub struct AiUsageRow {
 	pub id: Id<AiUsageRow>,
 	#[db(on_delete = cascade)]
 	pub account_id: Id<AuthAccount>,
 	#[db(min_len = 1, max_len = 64)]
 	pub feature: String,
+	#[db(one_of("reserved", "succeeded", "failed"), default = "reserved")]
+	pub status: String,
+	pub completed_at: Option<Timestamp>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 }
 
-/// Per-call inference cost reservation ledger for `OpenRouter` budget caps.
-#[table(name = "inference_cost_reservations", index(created_at))]
+/// The approved cost of one model call, committed before the call is sent.
+#[table(
+	name = "inference_cost_reservations",
+	index(attempt_id),
+	index(created_at),
+	unique(call_reference)
+)]
 pub struct InferenceReservationRow {
 	pub id: Id<InferenceReservationRow>,
+	/// Whose proof the call checked. Kept without it, so that the day's total
+	/// stays right after an attempt is deleted.
+	#[db(on_delete = set_null)]
+	pub attempt_id: Option<Id<Attempt>>,
+	/// The job, its try, and the call within it.
+	#[db(min_len = 1, max_len = 240)]
+	pub call_reference: String,
 	#[db(min_len = 1, max_len = 128)]
 	pub model_id: String,
-	/// Estimated micro-USD reserved before sending the model call.
-	pub estimated_micro_usd: i64,
-	pub settled_micro_usd: Option<i64>,
+	#[db(min_len = 1, max_len = 80)]
+	pub policy_version: String,
+	/// Millionths of a US dollar.
+	#[db(min = 1)]
+	pub reserved_micros: i64,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 }

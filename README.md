@@ -104,8 +104,10 @@ Or on a connected Seeker Android device:
 devenv shell dev:seeker
 ```
 
-Add `VERILY_OPENROUTER_API_KEY` to the ignored `.env` (mode `0600`) to try AI
-verification. In a debug build, sign-in emails stay in LeptosKit's development
+Add `VERILY_OPENROUTER_API_KEY` to the ignored `.env` (mode `0600`) to let the
+action editor draft an action for you. For AI checks of proof, also add the
+[settings that approve their cost](docs/openrouter-verification.md#configuration).
+In a debug build, sign-in emails stay in LeptosKit's development
 mailbox at `http://localhost:8184/_leptoskit/mail` (absent from release builds),
 and the server seeds four live actions in central London
 (`verily_backend::DEFAULT_LOCATION`) on first start.

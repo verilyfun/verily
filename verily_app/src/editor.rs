@@ -22,6 +22,7 @@ use leptoskit::prelude::Text;
 use leptoskit::prelude::TextArea;
 use leptoskit::prelude::View;
 use leptoskit::query::use_mutation;
+use leptoskit::rpc::client::action_scope;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_skribble::WiredCheckbox;
@@ -29,6 +30,7 @@ use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 
 use crate::chrome;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ActionTemplateItem;
 use crate::model::DraftFunding;
@@ -48,6 +50,17 @@ use crate::wallet;
 
 /// The radius every new action starts with, in metres.
 const RADIUS_METERS: i64 = 100;
+
+/// Why there is no draft, in words that say what to do next.
+fn draft_error(code: &str, l10n: &L10n) -> &'static str {
+	match code {
+		"draftingPaused" | "draftingUnavailable" => l10n.editor_draft_unavailable(),
+		"draftAllowanceUsed" => l10n.editor_draft_allowance_used(),
+		"draftsRunning" => l10n.editor_drafts_running(),
+		"promptRefused" => l10n.editor_draft_refused(),
+		_ => l10n.editor_draft_failed(),
+	}
+}
 
 /// Optional drafting aids. Closing one leaves every input intact.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,7 +168,7 @@ pub fn Editor(draft: Option<String>) -> Element {
 	let templates = use_rpc_query(|| ListTemplates {});
 
 	let ai_draft = use_mutation(
-		mutation_scope::<DraftActionFromPrompt>()
+		action_scope::<DraftActionFromPrompt>()
 			.with_on_success(move |args| {
 				let suggested = args.data.draft;
 				title.set(suggested.title);
@@ -170,8 +183,8 @@ pub fn Editor(draft: Option<String>) -> Element {
 				}
 				notice.set(l10n.editor_draft_ready().to_owned());
 			})
-			.with_on_error(move |_| {
-				notice.set(l10n.editor_draft_failed().to_owned());
+			.with_on_error(move |args| {
+				notice.set(draft_error(args.error.message(), &l10n).to_owned());
 			}),
 	);
 

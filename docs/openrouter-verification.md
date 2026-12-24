@@ -3,8 +3,8 @@
 Verily can judge media proof and draft actions through OpenRouter, with a
 person as the fail-closed outcome. Both are off until a backend-only
 `VERILY_OPENROUTER_API_KEY` is configured: without it, media proof goes to
-manual review and drafting returns `ActionDraftingUnavailableException` with
-friendly copy while templates keep working.
+manual review, and drafting says that it isn't available while templates keep
+working.
 
 ## Policies
 
@@ -79,56 +79,97 @@ reservation stay deterministic server decisions with their own checks.
 
 ## Cost bounds
 
-There are no credits. `InferenceCostPolicy` caps cost per model call, calls per
-attempt, and micros per attempt; `InferenceReservationService` reserves each
-call against the attempt under an advisory lock before it is sent. A call that
-would exceed the budget is a failed vote (`verification_budget_unavailable`),
-which sends the proof to a person. With no approved cost policy, every call is
-refused.
+There are no credits. Whoever deploys the server approves the most that one
+call to each pinned model can cost, and the server never spends more than
+that approval allows:
+
+- one attempt gets a fixed number of calls and a fixed cost, counting every
+  proof, council member, and retry. No deployment can approve more than 12
+  calls or 50,000 micros (US$0.05) for one attempt;
+- all attempts together get a fixed cost in any 24 hours, 25,000,000 micros
+  (US$25) unless `VERILY_AI_MAX_MICROS_PER_DAY` says otherwise.
+
+`verily_backend::budget` commits the approved maximum in its own transaction
+before each call is sent, and one lock covers every reservation, so calls
+that race cannot pass a limit together. A reservation is never given back:
+a call whose outcome is unknown stays charged. What the provider reports
+afterwards is stored on the vote for audit and changes no limit.
+
+A call that is not approved is not sent. Its failed vote says why, and the
+proof goes to a person:
+
+| Code                              | Meaning                                       |
+| --------------------------------- | --------------------------------------------- |
+| `verification_budget_unapproved`  | No cost is approved for the model             |
+| `verification_budget_exhausted`   | The call would pass a limit                   |
+| `verification_budget_unavailable` | The reservation could not be read or written  |
+
+These limits cover checks of proof. Drafting has its own daily allowance.
 
 ## Drafting
 
-`draftActionFromPrompt` sends the creator's idea, quoted as data, to the pinned
-`google/gemini-2.5-flash` with a strict schema and ZDR. The output is validated
-again with `ModelInputSecurity` and the authoring rules, and refused when it
-names a reward, a venue code, an App, unknown fields, or anything that looks
-like an instruction. Motion thresholds in a draft are server-owned. Each
-account gets `VERILY_AI_ACTION_DRAFT_DAILY_UNITS` (default 20) per UTC day,
-with at most two drafts in flight; failed work still spends its units.
-`VERILY_AI_ENABLED` defaults to off in production.
+`draft_action_from_prompt` sends the creator's idea, quoted as data, to the
+pinned `google/gemini-2.5-flash` with a strict schema and zero data
+retention. The answer is validated again with `ModelInputSecurity` and the
+authoring rules, and refused when it names a reward, a venue code, an App,
+unknown fields, or anything that looks like an instruction. A draft only
+fills the editor. Nothing is saved or published until the creator does it.
+
+Each account gets `VERILY_AI_ACTION_DRAFT_DAILY_UNITS` drafts (20 by default,
+at most 1,000) a day, which ends at midnight UTC, and at most two at once. A
+draft counts from the moment it is asked for, so one that fails still counts.
+An idea that is refused before any model is called does not. A draft that
+never reported back, such as one that a restart interrupted, stops counting
+as running after 15 minutes.
+
+`VERILY_AI_ENABLED` switches drafting on or off. It is off in production
+unless it is set to `true`, and then the server starts only when the
+guardrail below is confirmed.
 
 ## Configuration
+
+Checks by OpenRouter need all of these. A missing or malformed value stops
+the server at startup, in development too:
 
 ```text
 VERILY_MEDIA_VERIFIER_MODE=openrouter
 VERILY_OPENROUTER_API_KEY=<backend-only secret, via Monosecret>
+VERILY_OPENROUTER_PROMPT_INJECTION_GUARD=block
+VERILY_AI_COST_POLICY_VERSION=<a name for the approved costs, 8 to 80 characters>
+VERILY_AI_MODEL_MAX_COST_MICROS=<model>=<micros>,<model>=<micros>
+VERILY_AI_MAX_CALLS_PER_ATTEMPT=<1 to 12>
+VERILY_AI_MAX_MICROS_PER_ATTEMPT=<1 to 50000>
+```
+
+`VERILY_AI_MODEL_MAX_COST_MICROS` must price the primary model and every
+council member, and no other model. Work out each maximum from OpenRouter's
+[current prices](https://openrouter.ai/models), the longest recording a rule
+may ask for, and the output limit. The limits for one attempt must leave room
+for one check by the whole council. Change
+`VERILY_AI_COST_POLICY_VERSION` with every change to the costs, because each
+reservation keeps it.
+
+In production the server also needs
+`VERILY_OPENROUTER_PROMPT_INJECTION_GUARD_CONFIRMED=true`, zero data
+retention, and OpenRouter's own address. These have defaults:
+
+```text
 VERILY_OPENROUTER_URL=https://openrouter.ai/api/v1/chat/completions
 VERILY_OPENROUTER_PRIMARY_MODEL=google/gemini-2.5-flash-lite
 VERILY_OPENROUTER_COUNCIL_MODELS=google/gemini-2.5-flash-lite,google/gemma-4-26b-a4b-it,z-ai/glm-5.3-flash
 VERILY_OPENROUTER_REQUIRE_ZDR=true
-VERILY_OPENROUTER_PROMPT_INJECTION_GUARD=block
 VERILY_MEDIA_VERIFIER_TIMEOUT_SECONDS=90
+VERILY_AI_MAX_MICROS_PER_DAY=25000000
+VERILY_AI_ACTION_DRAFT_DAILY_UNITS=20
 ```
-
-Any mode other than `manual-review` also requires the attested deployment
-policy `verily.ai-deployment.production.v1`, in every run mode:
-`VERILY_AI_DEPLOYMENT_ENABLED=true`, `VERILY_AI_DEPLOYMENT_POLICY_VERSION`,
-`VERILY_AI_DEPLOYMENT_ID`, `VERILY_AI_GUARDRAIL_ID`,
-`VERILY_AI_GUARDRAIL_POLICY_DIGEST`, `VERILY_AI_ZDR_POLICY_ID`,
-`VERILY_AI_RATE_CARD_DIGEST`, `VERILY_AI_RATE_CARD_MEASURED_AT`,
-`VERILY_AI_ATTESTATION_MAX_AGE_SECONDS`, the request limits
-(`VERILY_AI_MAX_CONCURRENT_REQUESTS`, `VERILY_AI_MODEL_REQUESTS_PER_MINUTE`,
-`VERILY_AI_HEALTH_WINDOW_MINUTES`), and the cost policy
-(`VERILY_AI_COST_POLICY_VERSION`, `VERILY_AI_MODEL_MAX_COST_MICROS`,
-`VERILY_AI_MAX_CALLS_PER_ATTEMPT`, `VERILY_AI_MAX_MICROS_PER_ATTEMPT`).
-Without `VERILY_AI_DEPLOYMENT_ENABLED=true` the cost policy is disabled and every
-model call is refused. Partial or stale configuration stops startup.
 
 Before setting `VERILY_OPENROUTER_PROMPT_INJECTION_GUARD=block`, assign the key
 to an OpenRouter guardrail whose prompt-injection action is **Block**, pin the
 allowed models, and require ZDR for every provider group. Do not allowlist
-phrases from creator or media content. The variable is a deployment assertion
-that makes partial setups fail closed; it cannot prove the remote assignment.
+phrases from creator or media content. Set
+`VERILY_OPENROUTER_PROMPT_INJECTION_GUARD_CONFIRMED=true` only after checking
+the assignment. Both variables are statements by whoever deploys the server.
+They make a partial setup fail closed, and cannot prove what OpenRouter does.
 
 ## Rollout gate
 
