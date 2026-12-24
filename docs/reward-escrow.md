@@ -148,6 +148,25 @@ sequenceDiagram
   take the same index, no account exceeds `maxWinsPerAccount`, and a retried
   completion waits for the first reservation and then returns the index it
   stored.
+- **A reward is offered until it ends.** People looking for something to do see
+  a reward only while its pool is funded and `expires_at` has not come. The
+  creator's own list follows the same rule, and also shows a reward that still
+  needs funding. Once a reward has ended, early or on its date, its terms stay
+  locked in the editor, and nothing offers to fund it again.
+- **Proof that arrived in time earns an index.** An accepted attempt takes one
+  when the pool was funded (even if the creator has since ended it early), every
+  required proof reached the server at or before `expires_at`, and
+  `refund_after` has not come. The time is the server's own record of storing
+  each proof; for a partner app, of its confirmation arriving. A time reported
+  by a phone or a partner is never used, and proof cannot be replaced once it is
+  sent. Later proof can still verify the attempt, but earns nothing.
+- **An early end does not stop a release.** A reserved payout is still released
+  until `refund_after`, by both the server's date and the escrow's, whether or
+  not the creator signed `EndEarly`. While the pool is funded, the escrow may
+  end earlier than the server recorded, because the creator can end it on chain
+  alone, but never later: that would be another escrow. Once the server has
+  ended the pool, its `expires_at` is the server's own clock and is not compared
+  with the escrow's. Every other term must still match.
 - **Release is a durable, idempotent job.** A retry of the same index either
   succeeds or fails with `PayoutAlreadyReleased`, which the job resolves by
   reading the bitmap. It never pays twice. Once the escrow is closed, the job
@@ -170,11 +189,15 @@ The server reaches the program only through the `RewardGateway` trait in
 `verily_rewards/src/gateway.rs`. `VERILY_REWARD_ESCROW_MODE` picks
 the implementation:
 
-| Mode                | Gateway                                  | Where                               |
-| ------------------- | ---------------------------------------- | ----------------------------------- |
-| `disabled`          | Refuses every call; rewards fail closed  | The default everywhere              |
-| `local-development` | A labelled simulation that moves nothing | Development and test only, devnet   |
-| `solana`            | `SolanaGateway`                          | Devnet; mainnet only as noted below |
+| Mode       | Gateway                                 | Where                               |
+| ---------- | --------------------------------------- | ----------------------------------- |
+| `disabled` | Refuses every call; rewards fail closed | The default everywhere              |
+| `solana`   | `SolanaGateway`                         | Devnet; mainnet only as noted below |
+
+There is no other mode. `verily_rewards/src/config.rs` refuses any other value,
+`local-development` included, and a release server leaves rewards disabled for
+anything but `solana`. Debug builds and tests install an in-memory gateway in
+code instead. It moves nothing, and staging and production refuse it.
 
 `SolanaGateway` (`verily_rewards/src/chain.rs`) is built directly
 on `pina-rs/solana_kit` and `verily_rewards::custody` (Google Cloud KMS

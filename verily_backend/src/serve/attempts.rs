@@ -13,6 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::DateTime;
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
+use leptoskit_db::Column;
 use leptoskit_db::Connection;
 use leptoskit_db::Dialect;
 use leptoskit_db::Id;
@@ -40,7 +41,7 @@ use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
 use verily_shared::EvidenceDecisionStatus;
-use verily_shared::RewardPoolStatus;
+use verily_shared::RewardProblem;
 use verily_verification::capture::KeyStorage;
 use verily_verification::capture::SignatureMode;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
@@ -1515,6 +1516,7 @@ async fn settle_in_transaction(
 		super::external::requirement(&requirements)?;
 	}
 	let mut latest = Vec::new();
+	let mut proofs = Vec::new();
 	for requirement in requirements
 		.iter()
 		.filter(|requirement| requirement.is_required)
@@ -1539,6 +1541,7 @@ async fn settle_in_transaction(
 		{
 			return Err(rpc::Error::conflict("reviewClosed"));
 		}
+		proofs.push(id);
 		latest.push(decision_history(id).first(connection).await.map_err(db)?);
 	}
 	let decisions = super::abuse::authorize(connection, backend, &latest).await?;
@@ -1571,7 +1574,8 @@ async fn settle_in_transaction(
 		action.save(connection).await.map_err(db)?;
 		attempt.verified_at.get_or_insert(now);
 		if attempt.reward_outcome.is_none() {
-			attempt.reward_outcome = reserve_reward(connection, backend, &action, attempt).await?;
+			attempt.reward_outcome =
+				reserve_reward(connection, backend, &action, attempt, &proofs).await?;
 		}
 		AttemptStatus::Verified
 	};
@@ -1691,13 +1695,44 @@ pub(crate) async fn notify_attempt_outcome(
 	crate::events::attempt_settled(connection, action, attempt, &told).await
 }
 
+/// When the server stored the last of `proofs`, or `None` without any.
+///
+/// Proof is stored once, with its digest, and never replaced, so this is when
+/// the server had what the decision rests on. `captured_at` can come from the
+/// phone, and the attempt's own `submitted_at` is when it was first settled.
+/// Read by id: a creator answering an appeal has no general access to proof.
+async fn proof_received_at(
+	connection: &impl Read,
+	proofs: &[Id<Evidence>],
+) -> rpc::Result<Option<DateTime<Utc>>> {
+	let mut latest = None;
+	for proof in proofs {
+		let rows = connection
+			.fetch(Statement::new(
+				"SELECT submitted_at FROM evidence WHERE id = $1",
+				vec![Value::Uuid(proof.uuid())],
+			))
+			.await
+			.map_err(db)?;
+		let Some([stored]) = rows.first().map(Vec::as_slice) else {
+			return Err(rpc::Error::retry("backendUnavailable"));
+		};
+		let stored =
+			DateTime::<Utc>::from_value(stored.clone()).map_err(|error| db(error.into()))?;
+		latest = latest.max(Some(stored));
+	}
+	Ok(latest)
+}
+
 /// Reserves the payout index a verified attempt earned, in this transaction,
 /// under the pool row `verily_rewards` updates. A retry gets the same index.
+/// The store decides, under that lock, whether `proofs` arrived in time.
 async fn reserve_reward(
 	connection: &impl Connection,
 	backend: &Backend,
 	action: &ActionRow,
 	attempt: &Attempt,
+	proofs: &[Id<Evidence>],
 ) -> Result<Option<String>, rpc::Error> {
 	let Some(pool) = RewardPoolRow::query()
 		.filter(|row| row.action_id.eq(action.id))
@@ -1707,19 +1742,22 @@ async fn reserve_reward(
 	else {
 		return Ok(None);
 	};
-	if pool.status != name(&RewardPoolStatus::Funded) {
-		return Ok(Some("pool_closed".to_owned()));
-	}
+	// An action that requires no proof is only as early as this decision.
+	let received_at = proof_received_at(connection, proofs)
+		.await?
+		.unwrap_or_else(Utc::now);
 	match verily_rewards::store::reserve_payout(
 		connection,
 		&backend.rewards,
 		pool.chain_pool_id,
 		attempt.id.uuid(),
 		attempt.participant_id.uuid(),
+		received_at,
 	)
 	.await
 	{
 		Ok(_) => Ok(Some("won".to_owned())),
+		Err(RewardsError::Reward(RewardProblem::PoolEnded)) => Ok(Some("pool_closed".to_owned())),
 		Err(RewardsError::Conflict("accountLimitReached")) => Ok(Some("account_limit".to_owned())),
 		Err(RewardsError::Conflict("poolEmpty")) => Ok(Some("pool_empty".to_owned())),
 		Err(error) => Err(into_rpc(error)),
