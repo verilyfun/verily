@@ -102,6 +102,37 @@ pub struct ActionDetail {
 	/// Unreserved payouts at read time, if known. This does not reserve one for the viewer.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub payouts_remaining: Option<i64>,
+	/// The signed-in person created this action.
+	#[serde(default)]
+	pub viewer_is_creator: bool,
+	/// Whether the action could be started when the server answered. It explains
+	/// the page; starting still asks the server. Older answers don't have it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub availability: Option<ActionAvailability>,
+	/// RFC 3339 instant. Without one the action opens as soon as it is live.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub opens_at: Option<String>,
+	/// RFC 3339 instant. Without one the action has no closing date.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub closes_at: Option<String>,
+	/// How often one person can do it. Older answers don't say.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub recurrence: Option<DraftRecurrence>,
+}
+
+/// Whether an action can be started, and if not, why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionAvailability {
+	/// Only its creator sees a draft.
+	Draft,
+	NotYetOpen,
+	Open,
+	Closed,
+	/// It has every verified completion its creator asked for.
+	Full,
+	Paused,
+	Completed,
 }
 
 /// One proof the action asks for.
@@ -112,6 +143,10 @@ pub struct ProofNeed {
 	pub title: String,
 	/// Fresh capture. The screen opens the shell plugin and never a library.
 	pub live: bool,
+	/// What the creator asks people to do for it, in the creator's words.
+	/// Never what the proof is checked against.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub instructions: Option<String>,
 }
 
 /// Kinds of proof an action can ask for.
@@ -993,14 +1028,26 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn older_funded_actions_have_unknown_availability() {
-		let detail: ActionDetail = serde_json::from_value(serde_json::json!({
+	fn older_action_answers_still_parse_and_say_nothing_they_do_not_know() {
+		let old = serde_json::json!({
 			"id": "river", "title": "River", "summary": "", "creator": "Verily",
-			"place_name": "", "radius_meters": 0, "proofs": [],
+			"place_name": "", "radius_meters": 0,
+			"proofs": [{"id": "photo", "kind": "photo", "title": "Photo", "live": true}],
 			"reward_label": "2 USDC", "rewarded": true, "funded": true
-		}))
-		.unwrap();
+		});
+		let detail: ActionDetail = serde_json::from_value(old.clone()).unwrap();
 		assert_eq!(detail.payouts_remaining, None);
+		assert_eq!(detail.proofs[0].instructions, None);
+		assert_eq!(detail.availability, None);
+		assert_eq!((&detail.opens_at, &detail.closes_at), (&None, &None));
+		assert_eq!(detail.recurrence, None);
+		assert!(!detail.viewer_is_creator);
+
+		// Every field an older client reads keeps its name and value.
+		let new = serde_json::to_value(&detail).unwrap();
+		for (field, value) in old.as_object().unwrap() {
+			assert_eq!(&new[field], value, "{field}");
+		}
 	}
 
 	#[test]

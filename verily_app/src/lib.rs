@@ -8,6 +8,7 @@
 //! [`theme`], which draws with the ink in `verily_ink`.
 
 mod agents;
+mod availability;
 mod chrome;
 mod editor;
 mod external;

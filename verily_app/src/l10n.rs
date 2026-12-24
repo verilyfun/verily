@@ -127,7 +127,15 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This usually takes a minute or two. You can leave this page; Verily keeps checking and updates your attempt.`
 	fn action_checking_body(&self) -> &'static str;
-	/// Creator panel: completed status.
+	/// When an action that is over closed. date is actionDateTime.
+	///
+	/// `Closed {date}`
+	fn action_closed_at(&self, date: &str) -> String;
+	/// When an action that can't be started yet will close. date is actionDateTime.
+	///
+	/// `Closes {date}`
+	fn action_closes_at(&self, date: &str) -> String;
+	/// Why nobody can start a finished action, shown to everyone beside Start.
 	///
 	/// `It's finished.`
 	fn action_creator_completed(&self) -> &'static str;
@@ -143,7 +151,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It's live. This is what people see.`
 	fn action_creator_live(&self) -> &'static str;
-	/// Creator panel: paused status.
+	/// Why nobody can start a paused action, shown to everyone beside Start.
 	///
 	/// `It's paused, so nobody can start it.`
 	fn action_creator_paused(&self) -> &'static str;
@@ -159,6 +167,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This is your action`
 	fn action_creator_title(&self) -> &'static str;
+	/// A date and time in UTC. month is 1 to 12. year is current for a date this year, which is then left out.
+	///
+	/// `{day} {month, select, 1{January} 2{February} 3{March} 4{April} 5{May} 6{June} 7{July} 8{August} 9{September} 10{October} 11{November} other{December}}{year, select, current{} other{ {year}}}, {time} UTC`
+	fn action_date_time(&self, day: &str, month: &str, year: &str, time: &str) -> String;
 	/// Finishes an attempt whose proof is all accepted.
 	///
 	/// `Finish`
@@ -235,6 +247,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This action isn't live`
 	fn action_not_live_title(&self) -> &'static str;
+	/// One person can do this action once every day.
+	///
+	/// `Once a day`
+	fn action_once_a_day(&self) -> &'static str;
+	/// When an action that is open now closes. date is actionDateTime.
+	///
+	/// `Open until {date}`
+	fn action_open_until(&self, date: &str) -> String;
+	/// When an action that isn't open yet opens. date is actionDateTime.
+	///
+	/// `Opens {date}`
+	fn action_opens_at(&self, date: &str) -> String;
 	/// Explains a payout held for review.
 	///
 	/// `Bigger rewards get a quick look from a person before they're sent.`
@@ -411,6 +435,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Start`
 	fn action_start(&self) -> &'static str;
+	/// Tells the creator why Start is off on their own draft.
+	///
+	/// `Publish it first, then you can start it.`
+	fn action_start_draft(&self) -> &'static str;
+	/// Tells the creator why Start is off on their own action when their App confirms the proof.
+	///
+	/// `Your App can't confirm you, so you can't do this one yourself.`
+	fn action_start_own_app(&self) -> &'static str;
+	/// Shown beside Start when the server refused to start the action.
+	///
+	/// `This action can't be started right now.`
+	fn action_start_unavailable(&self) -> &'static str;
 	/// Instruction for proof confirmed by another app.
 	///
 	/// `Get confirmation from the app`
@@ -5519,6 +5555,12 @@ impl Messages for En {
 	fn action_checking_body(&self) -> &'static str {
 		"This usually takes a minute or two. You can leave this page; Verily keeps checking and updates your attempt."
 	}
+	fn action_closed_at(&self, date: &str) -> String {
+		format!("Closed {date}")
+	}
+	fn action_closes_at(&self, date: &str) -> String {
+		format!("Closes {date}")
+	}
 	fn action_creator_completed(&self) -> &'static str {
 		"It's finished."
 	}
@@ -5542,6 +5584,28 @@ impl Messages for En {
 	}
 	fn action_creator_title(&self) -> &'static str {
 		"This is your action"
+	}
+	fn action_date_time(&self, day: &str, month: &str, year: &str, time: &str) -> String {
+		let month_form = match month {
+			"1" => "January".to_owned(),
+			"2" => "February".to_owned(),
+			"3" => "March".to_owned(),
+			"4" => "April".to_owned(),
+			"5" => "May".to_owned(),
+			"6" => "June".to_owned(),
+			"7" => "July".to_owned(),
+			"8" => "August".to_owned(),
+			"9" => "September".to_owned(),
+			"10" => "October".to_owned(),
+			"11" => "November".to_owned(),
+			_ => "December".to_owned(),
+		};
+		let year_form = if year == "current" {
+			::std::string::String::new()
+		} else {
+			format!(" {year}")
+		};
+		format!("{day} {month_form}{year_form}, {time} UTC")
 	}
 	fn action_finish(&self) -> &'static str {
 		"Finish"
@@ -5599,6 +5663,15 @@ impl Messages for En {
 	}
 	fn action_not_live_title(&self) -> &'static str {
 		"This action isn't live"
+	}
+	fn action_once_a_day(&self) -> &'static str {
+		"Once a day"
+	}
+	fn action_open_until(&self, date: &str) -> String {
+		format!("Open until {date}")
+	}
+	fn action_opens_at(&self, date: &str) -> String {
+		format!("Opens {date}")
 	}
 	fn action_payout_held_body(&self) -> &'static str {
 		"Bigger rewards get a quick look from a person before they're sent."
@@ -5743,6 +5816,15 @@ impl Messages for En {
 	}
 	fn action_start(&self) -> &'static str {
 		"Start"
+	}
+	fn action_start_draft(&self) -> &'static str {
+		"Publish it first, then you can start it."
+	}
+	fn action_start_own_app(&self) -> &'static str {
+		"Your App can't confirm you, so you can't do this one yourself."
+	}
+	fn action_start_unavailable(&self) -> &'static str {
+		"This action can't be started right now."
 	}
 	fn action_step_app(&self) -> &'static str {
 		"Get confirmation from the app"

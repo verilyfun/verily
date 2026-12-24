@@ -17,6 +17,7 @@ use leptoskit_db::geo::algorithms::Distance;
 use leptoskit_db::geo::algorithms::Geodesic;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
+use verily_api::ActionAvailability;
 use verily_api::ActionCard;
 use verily_api::ActionDetail;
 use verily_api::ActionFilter;
@@ -279,6 +280,7 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	let now = Utc::now();
 	let offered = offered_reward(&opportunity, now);
 	let (rewarded, funded) = reward_state(&opportunity, now);
+	let schedule = schedule::read(&opportunity);
 	Ok(ActionDetail {
 		id: action.id.to_string(),
 		title: action.title.clone(),
@@ -298,6 +300,11 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 					kind,
 					title: requirement.title.clone(),
 					live: kind.needs_live_capture(),
+					// Only the creator's words to people. What the proof is
+					// checked against never leaves the server.
+					instructions: Some(requirement.instructions.trim())
+						.filter(|text| !text.is_empty())
+						.map(ToOwned::to_owned),
 				}
 			})
 			.collect(),
@@ -306,6 +313,11 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		funded,
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
 		payouts_remaining: offered.map(|reward| reward.payouts_remaining),
+		viewer_is_creator: is_creator,
+		availability: Some(availability(&action, now)),
+		opens_at: schedule.opens_at,
+		closes_at: schedule.closes_at,
+		recurrence: Some(schedule.recurrence),
 	})
 }
 
@@ -949,12 +961,31 @@ pub(super) async fn place_for(
 
 /// Published, inside its open and close times, and not yet full.
 pub(super) fn is_open(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
-	action.status == name(&ActionDefinitionStatus::Active)
-		&& action.opens_at.is_none_or(|opens| opens <= now)
-		&& action.closes_at.is_none_or(|closes| closes > now)
-		&& action
-			.max_verified_completions
-			.is_none_or(|limit| action.verified_completions < limit)
+	availability(action, now) == ActionAvailability::Open
+}
+
+/// Whether the action can be started, or the most lasting reason it can't. A
+/// closed action isn't called paused, because resuming it wouldn't open it.
+fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailability {
+	let is = |status| action.status == name(&status);
+	if is(ActionDefinitionStatus::Completed) {
+		ActionAvailability::Completed
+	} else if !is(ActionDefinitionStatus::Active) && !is(ActionDefinitionStatus::Paused) {
+		ActionAvailability::Draft
+	} else if action.closes_at.is_some_and(|closes| closes <= now) {
+		ActionAvailability::Closed
+	} else if action
+		.max_verified_completions
+		.is_some_and(|limit| action.verified_completions >= limit)
+	{
+		ActionAvailability::Full
+	} else if is(ActionDefinitionStatus::Paused) {
+		ActionAvailability::Paused
+	} else if action.opens_at.is_some_and(|opens| opens > now) {
+		ActionAvailability::NotYetOpen
+	} else {
+		ActionAvailability::Open
+	}
 }
 
 fn matches_filter(filter: &ActionFilter, requirements: &[ActionRequirementView]) -> bool {

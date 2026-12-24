@@ -1004,6 +1004,8 @@ async fn verification_request_dto(
 				title: step.title,
 				kind,
 				live: kind.needs_live_capture(),
+				// The action's own page shows these.
+				instructions: None,
 			}
 		})
 		.collect();
