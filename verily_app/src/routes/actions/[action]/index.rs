@@ -94,7 +94,10 @@ fn page(
 				}
 			})
 			.with_on_error(move |args| {
-				if args.error.message() == "actionUnavailable" {
+				if matches!(
+					args.error.message(),
+					"actionUnavailable" | "appProofUnavailable"
+				) {
 					// It changed since this page loaded. Ask again for the reason.
 					let read = GetAction {
 						action_id: args.variables.action_id,
@@ -939,7 +942,11 @@ mod tests {
 		item.viewer_is_creator = true;
 		item.closes_at = Some("2999-01-03T18:30:00+00:00".into());
 		item.recurrence = Some(DraftRecurrence::Daily);
-		for availability in [ActionAvailability::Open, ActionAvailability::Full] {
+		for availability in [
+			ActionAvailability::Open,
+			ActionAvailability::Full,
+			ActionAvailability::Held,
+		] {
 			item.availability = Some(availability);
 			let (mut ui, _) = screen(item.clone());
 			for (width, height) in [(320.0, 700.0), (320.0, 568.0)] {
@@ -1004,6 +1011,18 @@ mod tests {
 				"Publish it first, then you can start it.",
 			),
 			(
+				ActionAvailability::Held,
+				true,
+				None,
+				"We're reviewing this action for safety, so people can't see it right now.",
+			),
+			(
+				ActionAvailability::AppUnavailable,
+				false,
+				Some(own_app.clone()),
+				"This action can't be started right now.",
+			),
+			(
 				ActionAvailability::Open,
 				true,
 				Some(own_app),
@@ -1018,6 +1037,9 @@ mod tests {
 			item.closes_at = Some("2999-01-05T18:30:00+00:00".into());
 			let (ui, navigation) = screen(item);
 			assert!(!enabled(&ui), "{availability:?}");
+			// Only true while other people can open it.
+			let live = creator && availability == ActionAvailability::Open;
+			assert_eq!(ui.tree().contains("It's live."), live, "{availability:?}");
 			let beside = ui
 				.find(&Finder::test_id("action-start-reason"))
 				.unwrap()
@@ -1135,13 +1157,14 @@ mod tests {
 				assert!(enabled(&ui), "{code}");
 			}
 			// Only an action that can't be started has a new reason to load.
+			let changed = matches!(code, "actionUnavailable" | "appProofUnavailable");
 			let read = GetAction {
 				action_id: "river".into(),
 			};
 			let page = client
 				.get_query_state(&query_scope::<GetAction>(), &read.into())
 				.unwrap();
-			assert_eq!(page.meta.is_invalidated, code == "actionUnavailable");
+			assert_eq!(page.meta.is_invalidated, changed, "{code}");
 		}
 	}
 

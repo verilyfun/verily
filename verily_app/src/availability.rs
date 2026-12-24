@@ -91,7 +91,13 @@ pub(crate) fn blocked(item: &ActionDetail, now: Timestamp, l10n: &L10n) -> Optio
 		ActionAvailability::Full => l10n.action_capacity_body(),
 		ActionAvailability::Paused => l10n.action_creator_paused(),
 		ActionAvailability::Completed => l10n.action_creator_completed(),
+		ActionAvailability::Held => l10n.action_creator_held(),
+		// Publishing it wouldn't open it any more.
+		ActionAvailability::Draft if passed(item.closes_at.as_deref(), now) => {
+			l10n.action_start_unavailable()
+		}
 		ActionAvailability::Draft => l10n.action_start_draft(),
+		ActionAvailability::AppUnavailable => l10n.action_start_unavailable(),
 	};
 	Some(reason.to_owned())
 }
@@ -120,6 +126,8 @@ pub(crate) fn schedule(item: &ActionDetail, now: Timestamp, l10n: &L10n) -> Vec<
 		.map(|date| {
 			if state == ActionAvailability::Open {
 				l10n.action_open_until(&date)
+			} else if passed(item.closes_at.as_deref(), now) {
+				l10n.action_closing_date_passed(&date)
 			} else {
 				l10n.action_closes_at(&date)
 			}
@@ -127,6 +135,12 @@ pub(crate) fn schedule(item: &ActionDetail, now: Timestamp, l10n: &L10n) -> Vec<
 	let daily = (item.recurrence == Some(DraftRecurrence::Daily))
 		.then(|| l10n.action_once_a_day().to_owned());
 	opens.into_iter().chain(closes).chain(daily).collect()
+}
+
+fn passed(instant: Option<&str>, now: Timestamp) -> bool {
+	instant
+		.and_then(|at| at.parse::<Timestamp>().ok())
+		.is_some_and(|at| at <= now)
 }
 
 /// `3 January, 09:00 UTC`, with the year when it isn't this one.
@@ -246,6 +260,24 @@ mod tests {
 				&[],
 			),
 			(ActionAvailability::Completed, Some("It's finished."), &[]),
+			(
+				ActionAvailability::Held,
+				Some("We're reviewing this action for safety, so people can't see it right now."),
+				&[
+					"Opens 26 December, 09:00 UTC",
+					"Closes 28 December, 18:30 UTC",
+					"Once a day",
+				],
+			),
+			(
+				ActionAvailability::AppUnavailable,
+				Some("This action can't be started right now."),
+				&[
+					"Opens 26 December, 09:00 UTC",
+					"Closes 28 December, 18:30 UTC",
+					"Once a day",
+				],
+			),
 		] {
 			let mut action = item(state);
 			action.closes_at = Some("2026-12-28T18:30:00Z".into());
@@ -262,6 +294,37 @@ mod tests {
 			assert_eq!(said_reason.as_deref(), reason, "{state:?}");
 			assert_eq!(said_schedule, schedule, "{state:?}");
 		}
+	}
+
+	#[test]
+	fn a_closing_date_that_has_passed_is_never_still_to_come() {
+		const PASSED: &str = "The closing date has passed: 20 December, 18:30 UTC";
+		for (state, reason) in [
+			// Publishing it wouldn't open it.
+			(
+				ActionAvailability::Draft,
+				"This action can't be started right now.",
+			),
+			(
+				ActionAvailability::Held,
+				"We're reviewing this action for safety, so people can't see it right now.",
+			),
+		] {
+			let mut action = item(state);
+			action.closes_at = Some("2026-12-20T18:30:00Z".into());
+			assert_eq!(
+				said(&action),
+				(Some(reason.into()), vec![PASSED.into()]),
+				"{state:?}"
+			);
+		}
+		// It passes at its own second, as it does on the server.
+		let mut action = item(ActionAvailability::Draft);
+		action.closes_at = Some(NOW.into());
+		assert_eq!(
+			said(&action).1,
+			["The closing date has passed: 24 December, 08:00 UTC"]
+		);
 	}
 
 	#[test]

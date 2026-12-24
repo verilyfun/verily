@@ -51,6 +51,7 @@ use verily_verification::model_input;
 use super::amount_label;
 use super::backend;
 use super::db;
+use super::external::confirming_app;
 use super::me;
 use super::moderation::is_action_safety_held;
 use super::moderation::require_not_held;
@@ -266,10 +267,8 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 	let is_creator = action.creator_id == viewer.uuid();
-	if !is_creator && action.status == name(&ActionDefinitionStatus::Draft) {
-		return Err(rpc::Error::not_found("notFound"));
-	}
-	if !is_creator && is_action_safety_held(cx.db(), &action.id.to_string()).await? {
+	let held = is_action_safety_held(cx.db(), &action.id.to_string()).await?;
+	if !is_creator && (held || action.status == name(&ActionDefinitionStatus::Draft)) {
 		return Err(rpc::Error::not_found("notFound"));
 	}
 	let requirements = requirements(&action)?;
@@ -281,6 +280,19 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	let offered = offered_reward(&opportunity, now);
 	let (rewarded, funded) = reward_state(&opportunity, now);
 	let schedule = schedule::read(&opportunity);
+	let mut availability = availability(&action, now);
+	if held {
+		availability = ActionAvailability::Held;
+	} else if availability == ActionAvailability::Open
+		&& requirements
+			.iter()
+			.any(|rule| rule.kind == ActionRequirementKind::ExternalApp)
+		&& confirming_app(cx.db(), &action, &requirements)
+			.await
+			.is_err_and(|error| error.message() == "appProofUnavailable")
+	{
+		availability = ActionAvailability::AppUnavailable;
+	}
 	Ok(ActionDetail {
 		id: action.id.to_string(),
 		title: action.title.clone(),
@@ -314,7 +326,7 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
 		payouts_remaining: offered.map(|reward| reward.payouts_remaining),
 		viewer_is_creator: is_creator,
-		availability: Some(availability(&action, now)),
+		availability: Some(availability),
 		opens_at: schedule.opens_at,
 		closes_at: schedule.closes_at,
 		recurrence: Some(schedule.recurrence),

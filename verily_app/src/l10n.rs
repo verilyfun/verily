@@ -135,6 +135,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Closes {date}`
 	fn action_closes_at(&self, date: &str) -> String;
+	/// On an action that isn't open, such as a draft, whose closing date is already over. date is actionDateTime.
+	///
+	/// `The closing date has passed: {date}`
+	fn action_closing_date_passed(&self, date: &str) -> String;
 	/// Why nobody can start a finished action, shown to everyone beside Start.
 	///
 	/// `It's finished.`
@@ -147,6 +151,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Edit`
 	fn action_creator_edit(&self) -> &'static str;
+	/// Tells the creator beside Start that a safety review hides their action. Never says who reported it or why.
+	///
+	/// `We're reviewing this action for safety, so people can't see it right now.`
+	fn action_creator_held(&self) -> &'static str;
 	/// Creator panel: live status.
 	///
 	/// `It's live. This is what people see.`
@@ -5569,6 +5577,9 @@ impl Messages for En {
 	fn action_closes_at(&self, date: &str) -> String {
 		format!("Closes {date}")
 	}
+	fn action_closing_date_passed(&self, date: &str) -> String {
+		format!("The closing date has passed: {date}")
+	}
 	fn action_creator_completed(&self) -> &'static str {
 		"It's finished."
 	}
@@ -5577,6 +5588,9 @@ impl Messages for En {
 	}
 	fn action_creator_edit(&self) -> &'static str {
 		"Edit"
+	}
+	fn action_creator_held(&self) -> &'static str {
+		"We're reviewing this action for safety, so people can't see it right now."
 	}
 	fn action_creator_live(&self) -> &'static str {
 		"It's live. This is what people see."

@@ -2401,6 +2401,16 @@
       }
     }
   },
+  "actionClosingDatePassed": "The closing date has passed: {date}",
+  "@actionClosingDatePassed": {
+    "description": "On an action that isn't open, such as a draft, whose closing date is already over. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 18:30 UTC"
+      }
+    }
+  },
   "actionClosedAt": "Closed {date}",
   "@actionClosedAt": {
     "description": "When an action that is over closed. date is actionDateTime.",
@@ -2503,6 +2513,10 @@
   "actionCreatorCompleted": "It's finished.",
   "@actionCreatorCompleted": {
     "description": "Why nobody can start a finished action, shown to everyone beside Start."
+  },
+  "actionCreatorHeld": "We're reviewing this action for safety, so people can't see it right now.",
+  "@actionCreatorHeld": {
+    "description": "Tells the creator beside Start that a safety review hides their action. Never says who reported it or why."
   },
   "actionCreatorEdit": "Edit",
   "@actionCreatorEdit": {

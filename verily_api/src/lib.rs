@@ -133,6 +133,11 @@ pub enum ActionAvailability {
 	Full,
 	Paused,
 	Completed,
+	/// Verily is reviewing it for safety. Only its creator is told: for
+	/// everyone else it isn't found.
+	Held,
+	/// The App that confirms it is turned off, or can't be asked.
+	AppUnavailable,
 }
 
 /// One proof the action asks for.
