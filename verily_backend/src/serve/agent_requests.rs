@@ -35,14 +35,17 @@ use verily_api::DraftInput;
 use verily_api::PhoneApproval;
 use verily_api::PublishOutcome;
 use verily_shared::ActionDefinitionStatus;
+use verily_verification::play_integrity::DeviceIntegrityVerdict;
 
 use super::Backend;
+use super::attempts::refresh_revoked_keys;
 use super::attest::IphoneCaptureInput;
 use super::attest::verify_registered_app_attest_assertion;
 use super::backend;
 use super::catalogue;
 use super::catalogue::owned_action;
 use super::db;
+use super::device_risk::phone_check_unavailable;
 use super::me;
 use super::name;
 use super::parse_id;
@@ -61,8 +64,6 @@ const CHALLENGE_MINUTES: i64 = 10;
 const MAX_WAITING_PER_AGENT: u64 = 5;
 /// Requests every agent of one person may make in an hour, together.
 const MAX_PER_HOUR: u64 = 20;
-/// How long a finished request stays readable.
-const KEEP_DAYS: i64 = 30;
 /// The most finished requests a list returns.
 const PAGE: u64 = 50;
 
@@ -364,13 +365,6 @@ impl rpc::Operation for Propose {
 			return Err(rpc::Error::invalid("incompleteChange"));
 		}
 		let now = Utc::now();
-		AgentRequestRow::query()
-			.filter(|row| {
-				row.account_id.eq(account) & row.expires_at.lt(now - Duration::days(KEEP_DAYS))
-			})
-			.delete(cx.tx())
-			.await
-			.map_err(db)?;
 		let recent = AgentRequestRow::query()
 			.filter(|row| row.account_id.eq(account) & row.created_at.gt(now - Duration::hours(1)))
 			.count(cx.tx())
@@ -516,13 +510,21 @@ async fn publish_draft(cx: &rpc::MutationCx, action_id: String) -> rpc::Result<A
 	})
 }
 
-/// Whether the action moved on after the agent read it. The person would
-/// otherwise confirm a change to something they aren't being shown.
+/// Whether the action, or the App that checks its proof, moved on after the
+/// agent asked. The person would otherwise confirm something other than what
+/// they are being shown.
 async fn is_outdated(
 	connection: &impl Read,
 	account: Id<AuthAccount>,
 	change: &AgentChange,
 ) -> rpc::Result<bool> {
+	if let (Some(app), Some(shown)) = (
+		change.draft().and_then(DraftInput::app_id),
+		change.app_name(),
+	) && own_app_name(connection, account, app).await? != shown
+	{
+		return Ok(true);
+	}
 	let (action_id, revision, expected) = match change {
 		AgentChange::Create { .. } => return Ok(false),
 		AgentChange::Edit {
@@ -704,8 +706,9 @@ async fn verify_phone(
 			integrity_token,
 		} => {
 			let Some(verifier) = &backend.android_attestation else {
-				return Err(rpc::Error::retry("phoneCheckUnavailable"));
+				return Err(phone_check_unavailable());
 			};
+			refresh_revoked_keys(verifier, now).await?;
 			let expected = verily_shared::agent_approval_key_challenge(&request_id, challenge)
 				.map_err(|_| refused())?;
 			let chain = certificate_chain
@@ -727,6 +730,9 @@ async fn verify_phone(
 				let token = integrity_token.as_deref().ok_or_else(refused)?;
 				let hash = verily_shared::agent_approval_integrity_hash(&manifest);
 				let verdict = play_integrity.verify(token, &hash, now, false).await;
+				if verdict == DeviceIntegrityVerdict::unavailable() {
+					return Err(phone_check_unavailable());
+				}
 				if !verdict.trusted || verdict.review_reason_code.is_some() {
 					return Err(refused());
 				}
@@ -738,7 +744,7 @@ async fn verify_phone(
 		}
 		PhoneApproval::Ios { key_id, assertion } => {
 			if backend.app_attest.is_none() {
-				return Err(rpc::Error::retry("phoneCheckUnavailable"));
+				return Err(phone_check_unavailable());
 			}
 			let signed = IphoneCaptureInput {
 				account,

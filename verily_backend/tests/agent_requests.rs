@@ -12,6 +12,7 @@ mod agent;
 mod phone;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use agent::*;
 use base64::Engine as _;
@@ -43,9 +44,11 @@ use verily_app::ops::ListAgentRequests;
 use verily_app::ops::ListMyActions;
 use verily_app::ops::PauseAction;
 use verily_app::ops::SaveAction;
+use verily_app::ops::UpdateApp;
 use verily_backend::ActionRow;
 use verily_backend::Backend;
 use verily_backend::BackendHandle;
+use verily_backend::jobs::run_cleanup_sweeps;
 use verily_backend::schema::AgentRequestRow;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewAgentRequestRow;
@@ -519,6 +522,20 @@ async fn the_phone_reads_which_app_confirms_the_proof() {
 	let done = world.approve(&ada, &mut iphone, &id).await;
 	assert_eq!(done.change.app_name(), Some("StepClub"));
 
+	// A new name is not the one the phone showed.
+	let id = world.propose(&ada, draft.clone(), false).await;
+	let renamed = UpdateApp {
+		app_id: app.app.id.clone(),
+		name: "StepClub Plus".into(),
+		webhook_url: None,
+		active: true,
+	};
+	world.app(&ada, renamed).await.unwrap();
+	let actions = world.actions().await.len();
+	let outdated = world.approve(&ada, &mut iphone, &id).await;
+	assert_eq!(outdated.status, AgentRequestStatus::Outdated);
+	assert_eq!(world.actions().await.len(), actions);
+
 	// Someone else's App can't be used, or have its name read this way.
 	let arguments = json!({"draft":draft, "publish":false});
 	let refusal = world.refusal(&bob, "propose_new_action", arguments).await;
@@ -584,6 +601,47 @@ async fn an_android_phone_confirms_with_a_fresh_attested_key() {
 	assert_eq!(detail["written_by_creator"]["title"], "Find the oak");
 	assert_eq!(detail["text_withheld"], false);
 	assert_eq!(detail["reward"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_android_phone_waits_for_the_list_of_revoked_keys() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let id = world.propose(&ada, draft("Find the oak"), true).await;
+	let unreachable = &world.makers.revoked.unreachable;
+
+	unreachable.store(true, Ordering::Relaxed);
+	let confirmation = world.begin(&ada, &id).await;
+	let approval = world.makers.confirm(AndroidPhone::TRUSTED, &confirmation);
+	assert_refused(
+		&world.confirm(&ada, &confirmation, approval.clone()).await,
+		"phoneCheckUnavailable",
+	);
+	assert!(world.actions().await.is_empty());
+
+	// Nothing was used up, so the same signature works once the list is there.
+	unreachable.store(false, Ordering::Relaxed);
+	let done = world.confirm(&ada, &confirmation, approval).await.unwrap();
+	assert_eq!(done.outcome, Some(AgentRequestOutcome::Published));
+}
+
+#[tokio::test]
+async fn old_requests_are_cleaned_up_for_everyone() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let old = world.propose(&ada, draft("Find the oak"), true).await;
+	let recent = world.propose(&ada, draft("Find the elm"), true).await;
+	let db = world.app.db.system("age requests in a test");
+	for mut row in world.stored_requests().await {
+		let days = if row.id.to_string() == old { 31 } else { 29 };
+		row.expires_at = Utc::now() - Duration::days(days);
+		row.save(&db).await.unwrap();
+	}
+	let summary = run_cleanup_sweeps(&world.app.db).await.unwrap();
+	assert_eq!(summary.old_agent_requests, 1);
+	let left = world.stored_requests().await;
+	assert_eq!(left.len(), 1);
+	assert_eq!(left[0].id.to_string(), recent);
 }
 
 #[tokio::test]
