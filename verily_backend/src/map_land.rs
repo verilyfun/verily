@@ -156,10 +156,12 @@ impl MapLand {
 					.await
 					.map_err(|_| LandError::Source("an unreadable tile"))?
 			})
-			.await?
-			.clone();
+			.await
+			.cloned();
+		// Tidying keeps a square that someone still waits for.
+		drop(land);
 		self.tidy();
-		Ok(packed)
+		packed
 	}
 
 	fn slot(&self, tile: Tile) -> Arc<OnceCell<Bytes>> {
@@ -201,13 +203,11 @@ impl MapLand {
 	}
 
 	async fn fetch(&self, source: &Url, tile: Tile) -> Result<Vec<u8>, LandError> {
-		let address = self
-			.address(source)
-			.await?
-			.replace("{z}", &tile.zoom.to_string())
-			.replace("{x}", &tile.x.to_string())
-			.replace("{y}", &tile.y.to_string());
-		let data = self.get(&address).await;
+		let address = self.address(source).await?;
+		let data = match filled(source, &address, tile) {
+			Some(address) => self.get(address).await,
+			None => Err(LandError::Source("an address elsewhere")),
+		};
 		if data.is_err() {
 			// The planet it names may be gone.
 			*self.address.lock().await = None;
@@ -223,15 +223,22 @@ impl MapLand {
 		{
 			return Ok(address.clone());
 		}
-		let about = self.get(source.as_str()).await?;
-		let address = template(source, &about).ok_or(LandError::Source("not a TileJSON"))?;
+		let about = self.get(source.clone()).await?;
+		let address = template(&about).ok_or(LandError::Source("not a TileJSON"))?;
 		*known = Some((address.clone(), Instant::now()));
 		Ok(address)
 	}
 
-	async fn get(&self, address: &str) -> Result<Vec<u8>, LandError> {
+	/// An answer of the source, unpacked here. `reqwest` could do it, but that
+	/// feature turns itself on for every client of this server, and the one
+	/// that reads evidence must see the bytes as they are stored.
+	async fn get(&self, address: Url) -> Result<Vec<u8>, LandError> {
 		let failed = |_| LandError::Source("no answer");
-		let mut response = self.http.get(address).send().await.map_err(failed)?;
+		let asked = self
+			.http
+			.get(address)
+			.header(header::ACCEPT_ENCODING, "gzip");
+		let mut response = asked.send().await.map_err(failed)?;
 		match response.status() {
 			StatusCode::OK => {}
 			StatusCode::NO_CONTENT => return Ok(Vec::new()),
@@ -244,7 +251,11 @@ impl MapLand {
 			}
 			data.extend_from_slice(&chunk);
 		}
-		Ok(data)
+		match response.headers().get(header::CONTENT_ENCODING) {
+			None => Ok(data),
+			Some(coding) if coding == "gzip" => unpack(&data),
+			Some(_) => Err(LandError::Source("an unknown encoding")),
+		}
 	}
 }
 
@@ -259,17 +270,37 @@ fn trusted(address: &Url) -> bool {
 	address.scheme() == "https" || (address.scheme() == "http" && local)
 }
 
-/// The first address in a `TileJSON`, which must stay on the source's own host.
-fn template(source: &Url, about: &[u8]) -> Option<String> {
+/// The first address in a `TileJSON`, with room for a square in it.
+fn template(about: &[u8]) -> Option<String> {
 	let about: serde_json::Value = serde_json::from_slice(about).ok()?;
 	let address = about.get("tiles")?.get(0)?.as_str()?;
-	let filled = ["{z}", "{x}", "{y}"]
+	["{z}", "{x}", "{y}"]
 		.iter()
-		.try_fold(address.to_owned(), |address, part| {
-			address.contains(part).then(|| address.replace(part, "0"))
-		})?;
-	let filled = Url::parse(&filled).ok()?;
-	(filled.origin() == source.origin()).then(|| address.to_owned())
+		.all(|part| address.contains(part))
+		.then(|| address.to_owned())
+}
+
+/// The address of `tile`, which must be on the source's own host.
+fn filled(source: &Url, template: &str, tile: Tile) -> Option<Url> {
+	let address = template
+		.replace("{z}", &tile.zoom.to_string())
+		.replace("{x}", &tile.x.to_string())
+		.replace("{y}", &tile.y.to_string());
+	Url::parse(&address)
+		.ok()
+		.filter(|address| address.origin() == source.origin())
+}
+
+fn unpack(packed: &[u8]) -> Result<Vec<u8>, LandError> {
+	let mut data = Vec::new();
+	GzDecoder::new(packed)
+		.take(MOST_BYTES as u64 + 1)
+		.read_to_end(&mut data)
+		.map_err(|_| LandError::Source("an unreadable answer"))?;
+	if data.len() > MOST_BYTES {
+		return Err(LandError::Source("too large an answer"));
+	}
+	Ok(data)
 }
 
 fn pack(land: &str) -> Result<Bytes, LandError> {
@@ -332,5 +363,36 @@ async fn get_square(
 	match GzDecoder::new(&*packed).read_to_string(&mut plain) {
 		Ok(_) => (about, plain).into_response(),
 		Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn a_square_that_failed_takes_no_room() {
+		// Nothing listens here.
+		let source = HashMap::from([(SOURCE_ENV.to_owned(), "http://127.0.0.1:1/".to_owned())]);
+		let land = MapLand::from_env(&source).unwrap();
+		for x in 0..4 {
+			let square = Tile::new(3, x, 0).unwrap();
+			assert!(land.square(square).await.is_err());
+		}
+		assert!(land.shelf.lock().unwrap().squares.is_empty());
+	}
+
+	#[test]
+	fn no_square_has_an_address_away_from_the_source() {
+		let source = Url::parse("https://tiles.example/planet").unwrap();
+		let square = |zoom| Tile::new(zoom, 0, 0).unwrap();
+		let at = |template, zoom| filled(&source, template, square(zoom));
+		let own = at("https://tiles.example/{z}/{x}/{y}.pbf", 3).unwrap();
+		assert_eq!(own.as_str(), "https://tiles.example/3/0/0.pbf");
+		// Port 0443 is the source's own, and port 1443 is not.
+		let port = "https://tiles.example:{z}443/{x}/{y}";
+		assert!(at(port, 0).is_some());
+		assert!(at(port, 1).is_none());
+		assert!(at("https://tiles.example.{x}.example/{z}/{y}", 0).is_none());
 	}
 }

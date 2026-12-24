@@ -2,13 +2,16 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
+use flate2::Compression;
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use leptoskit_axum::axum;
 use leptoskit_axum::axum::Router;
 use leptoskit_axum::axum::body::Body;
@@ -140,6 +143,11 @@ struct Source {
 }
 
 async fn source(tile: Vec<u8>) -> Source {
+	labelled_source(tile, None).await
+}
+
+/// A source whose tiles carry a `Content-Encoding`.
+async fn labelled_source(tile: Vec<u8>, coding: Option<&'static str>) -> Source {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let origin = format!("http://{}", listener.local_addr().unwrap());
 	let fetches = Arc::new(AtomicUsize::new(0));
@@ -157,7 +165,8 @@ async fn source(tile: Vec<u8>) -> Source {
 				if refuses.load(SeqCst) {
 					Err(StatusCode::BAD_GATEWAY)
 				} else {
-					Ok(tile)
+					let coding = coding.map(|coding| [(header::CONTENT_ENCODING, coding)]);
+					Ok((coding, tile))
 				}
 			}),
 		);
@@ -383,6 +392,35 @@ async fn an_answer_that_is_not_a_tile_is_refused() {
 		let app = land_from(&format!("{}/planet", source.origin));
 		let (status, ..) = ask(&app, "/api/map/3/4/2", "gzip").await;
 		assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+	}
+}
+
+#[tokio::test]
+async fn a_compressed_tile_is_unpacked_as_far_as_it_may_be() {
+	let pack = |data: &[u8]| {
+		let mut packed = GzEncoder::new(Vec::new(), Compression::default());
+		packed.write_all(data).unwrap();
+		packed.finish().unwrap()
+	};
+	let water = TileWriter::default().layer("water", 4096, &[(json!({}), Shape::Area(&[SQUARE]))]);
+	for (tile, coding, expected) in [
+		(pack(&water.0), "gzip", StatusCode::OK),
+		// A few kilobytes that would fill the server's memory.
+		(
+			pack(&vec![0; 7 * 1024 * 1024]),
+			"gzip",
+			StatusCode::SERVICE_UNAVAILABLE,
+		),
+		(water.0.clone(), "gzip", StatusCode::SERVICE_UNAVAILABLE),
+		(water.0.clone(), "br", StatusCode::SERVICE_UNAVAILABLE),
+	] {
+		let source = labelled_source(tile, Some(coding)).await;
+		let app = land_from(&format!("{}/planet", source.origin));
+		let (status, _, land) = ask(&app, "/api/map/3/4/2", "identity").await;
+		assert_eq!(status, expected, "{coding}");
+		if status == StatusCode::OK {
+			assert_eq!(features(&land).len(), 1);
+		}
 	}
 }
 
