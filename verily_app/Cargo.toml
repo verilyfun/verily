@@ -53,7 +53,15 @@ wasm-bindgen = { version = "=0.2.129", optional = true }
 [features]
 default = []
 # Browser host. The capture screen still refuses a file picker.
-web = ["leptoskit/web", "leptoskit/auth-ui", "leptoskit_l10n/web", "leptoskit_router/web", "dep:wasm-bindgen"]
+web = [
+  "leptoskit/web",
+  "leptoskit/auth-ui",
+  "leptoskit_l10n/web",
+  "leptoskit_router/web",
+  "dep:leptoskit_bridge",
+  "dep:leptoskit_plugin_location",
+  "dep:wasm-bindgen",
+]
 # The browser renders on the client only, hydrates server markup, or is the server.
 csr = ["web", "leptoskit/csr"]
 hydrate = ["web", "leptoskit/hydrate"]
