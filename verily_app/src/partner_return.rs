@@ -164,80 +164,17 @@ async fn open_checked(address: String, method: u32) -> bool {
 /// A conservative subset of server registrations that both OS parsers can
 /// hand off verbatim: an HTTPS page, or an App's own reverse-domain scheme.
 pub(crate) fn safe_destination(base: &str) -> bool {
-	if base.len() > 512
-		|| !base.bytes().all(|b| b.is_ascii_graphic())
-		|| base.contains(['#', '\\', '*'])
-		|| base.split('%').skip(1).any(|escape| {
-			escape
-				.get(..2)
-				.and_then(|digits| u8::from_str_radix(digits, 16).ok())
-				.is_none_or(|b| b.is_ascii_control() || b == b'\\')
-		}) {
-		return false;
-	}
-	let Some((scheme, target)) = base.split_once(":/") else {
-		return false;
-	};
-	let (path, query) = target.split_once('?').unwrap_or((target, ""));
-	if path.is_empty()
-		|| query.contains(';')
-		|| path.split('/').any(|part| {
-			matches!(
-				part.to_ascii_lowercase().replace("%2e", ".").as_str(),
-				"." | ".."
-			)
-		})
-		|| RouteUrl::parse(base).query().iter().any(|(key, _)| {
+	let query = base.split_once('?').map_or("", |(_, query)| query);
+	verily_shared::return_address::phones_open(base)
+		&& !query.contains(';')
+		&& !RouteUrl::parse(base).query().iter().any(|(key, _)| {
 			let key = key.trim().to_ascii_lowercase();
 			key.contains(['%', '[', ']', '\u{fffd}'])
 				|| matches!(
 					key.as_str(),
 					"code" | "state" | "error" | "error_uri" | "error_description"
 				)
-		}) {
-		return false;
-	}
-	let authority = path
-		.strip_prefix('/')
-		.and_then(|rest| rest.split('/').next());
-	if scheme == "https" {
-		let Some(host) = authority else { return false };
-		let host = host
-			.strip_suffix(":443")
-			.unwrap_or(host)
-			.to_ascii_lowercase();
-		return host != "verily.fun"
-			&& host.contains('.')
-			&& host.split('.').all(label)
-			&& host.rsplit('.').next().is_some_and(|tld| {
-				tld.bytes().all(|b| b.is_ascii_alphabetic())
-					&& !matches!(tld, "local" | "internal" | "localhost")
-			});
-	}
-	// Require a reverse-domain namespace. A denylist of system URL
-	// handlers cannot cover every OS version and installed service.
-	scheme.len() <= 63
-		&& scheme.starts_with(|c: char| c.is_ascii_lowercase())
-		&& scheme.split('.').count() >= 3
-		&& scheme.split('.').all(label)
-		&& ![
-			"com.apple.",
-			"com.android.",
-			"com.google.android.",
-			"fun.verily.",
-		]
-		.iter()
-		.any(|&prefix| scheme.starts_with(prefix))
-		&& authority.is_none_or(|host| host.split('.').all(label))
-}
-
-fn label(value: &str) -> bool {
-	(1..=63).contains(&value.len())
-		&& !value.starts_with('-')
-		&& !value.ends_with('-')
-		&& value
-			.bytes()
-			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+		})
 }
 
 #[cfg(test)]

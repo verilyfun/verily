@@ -17,6 +17,8 @@ use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::EvidenceDecisionStatus;
 
+use super::Backend;
+use super::attempts::attested;
 use super::attempts::decision_history;
 use super::attempts::decision_status;
 use super::attempts::evidence_for;
@@ -56,6 +58,8 @@ struct Proof {
 	live: bool,
 	/// A word Verily picked belongs to this recording.
 	word: bool,
+	/// The proof came through the phone and the capture window it claims.
+	attested: bool,
 }
 
 impl Proof {
@@ -93,6 +97,7 @@ pub(crate) fn status(request: &VerificationRequestRow, attempt: Option<&Attempt>
 /// Signs what Verily knows about this request now.
 pub(crate) async fn sign(
 	connection: &impl Read,
+	backend: &Backend,
 	signer: &ReceiptSigner,
 	request: &VerificationRequestRow,
 	attempt: Option<&Attempt>,
@@ -101,7 +106,7 @@ pub(crate) async fn sign(
 	// A request that was declined or ran out shares nothing about its proof.
 	let proofs = match attempt {
 		Some(attempt) if !matches!(request.status.as_str(), "declined" | "expired") => {
-			load(connection, attempt).await?
+			load(connection, backend, attempt).await?
 		}
 		_ => Proofs::default(),
 	};
@@ -143,10 +148,10 @@ async fn rules(
 	requirements(&action)
 }
 
-async fn load(connection: &impl Read, attempt: &Attempt) -> rpc::Result<Proofs> {
+async fn load(connection: &impl Read, backend: &Backend, attempt: &Attempt) -> rpc::Result<Proofs> {
 	let mut proofs = Proofs::default();
 	for rule in rules(connection, attempt).await? {
-		let proof = proof(connection, attempt, &rule).await?;
+		let proof = proof(connection, backend, attempt, &rule).await?;
 		if rule.is_required {
 			proofs.primary = proof;
 		} else {
@@ -158,6 +163,7 @@ async fn load(connection: &impl Read, attempt: &Attempt) -> rpc::Result<Proofs> 
 
 async fn proof(
 	connection: &impl Read,
+	backend: &Backend,
 	attempt: &Attempt,
 	rule: &ActionRequirementView,
 ) -> rpc::Result<Option<Proof>> {
@@ -189,11 +195,13 @@ async fn proof(
 		 WHERE e.id = $1 AND c.bound_at IS NOT NULL LIMIT 1",
 	)
 	.await?;
+	let attested = attested(connection, backend, attempt, rule, &evidence).await?;
 	Ok(Some(Proof {
 		evidence,
 		decisions,
 		live,
 		word,
+		attested,
 	}))
 }
 
@@ -259,8 +267,10 @@ fn checks(request: &VerificationRequestRow, proofs: &Proofs) -> serde_json::Valu
 	})
 }
 
+/// A check-in beside another proof is optional, so nothing has refused one
+/// that no phone vouches for. The App is not told where it claims to be.
 fn place(proof: Option<&Proof>) -> &'static str {
-	let Some(proof) = proof else {
+	let Some(proof) = proof.filter(|proof| proof.attested) else {
 		return NOT_CHECKED;
 	};
 	proof

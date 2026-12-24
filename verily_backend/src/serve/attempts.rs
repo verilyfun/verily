@@ -1963,6 +1963,24 @@ pub(super) fn answers(required: ActionRequirementKind, stored: &str) -> bool {
 		|| (required == ActionRequirementKind::ExternalApp && stored == "external_app")
 }
 
+/// Whether this proof came through the phone and the capture window it claims.
+/// Settlement insists on the same of every required proof.
+pub(super) async fn attested(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	requirement: &ActionRequirementView,
+	proof: &Evidence,
+) -> rpc::Result<bool> {
+	Ok(proof_matches(
+		backend,
+		requirement.kind,
+		&proof.kind,
+		&proof.provenance_level,
+	) && (allows_unsigned_capture(backend)
+		|| has_bound_capture(connection, attempt, requirement, proof.id).await?))
+}
+
 /// Rebuild the verified manifest before settlement. Older provenance labels
 /// alone cannot establish which window was signed. A reviewer or creator has
 /// no general read access to a participant's windows.

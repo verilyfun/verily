@@ -35,6 +35,7 @@ use crate::schema::VerilyAppLinkRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 use crate::serve::BackendHandle;
+use crate::serve::in_use;
 use crate::serve::name;
 use crate::serve::requirements;
 use crate::webhook::WebhookMaster;
@@ -247,7 +248,7 @@ async fn authorized(
 	row: &VerilyAppWebhookDeliveryRow,
 	data: &Value,
 ) -> Result<bool, DbError> {
-	if !app.active {
+	if !in_use(db, app).await? {
 		return Ok(false);
 	}
 	let id = |field: &str| data[field].as_str()?.parse::<Uuid>().ok();

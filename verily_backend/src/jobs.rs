@@ -640,9 +640,10 @@ pub async fn run_payout_recovery_sweep(
 	backend: &BackendHandle,
 ) -> Result<usize, leptoskit_db::DbError> {
 	let db = &db.system("verily payout recovery sweep");
-	let (bind, accounts) = match db.dialect() {
-		Dialect::Postgres => ("$", "auth.accounts"),
-		Dialect::Sqlite => ("?", "auth_accounts"),
+	let accounts = crate::serve::accounts_table(db.dialect());
+	let bind = match db.dialect() {
+		Dialect::Postgres => "$",
+		Dialect::Sqlite => "?",
 	};
 	let payouts = db
 		.fetch(Statement {

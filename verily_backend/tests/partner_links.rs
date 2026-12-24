@@ -652,7 +652,7 @@ async fn exchange_rechecks_expiry_registration_app_and_both_accounts() {
 					)
 					.await
 					.unwrap();
-				StatusCode::BAD_REQUEST
+				StatusCode::UNAUTHORIZED
 			}
 			_ => {
 				world
@@ -731,7 +731,13 @@ async fn link_denial_preserves_the_registered_query_and_never_mints_a_code() {
 		answer.redirect_to,
 		format!("{uri}&error=access_denied&state=+%2B%26%3D%25+")
 	);
-	for state in [String::new(), "a".repeat(257), "a\n".into(), "☀".into()] {
+	for state in [
+		String::new(),
+		"a".repeat(257),
+		"a\n".into(),
+		"a\\b".into(),
+		"☀".into(),
+	] {
 		let bad = DescribeAppLink {
 			state: Some(state),
 			..input.clone()

@@ -39,6 +39,7 @@ use verily_verification::asn1::hex_lower;
 use super::Backend;
 use super::apps::ACCOUNT_CHECK;
 use super::apps::check_accounts;
+use super::apps::in_use;
 use super::apps::random_token;
 use super::apps::registered_return;
 use super::apps::return_registered;
@@ -283,7 +284,7 @@ async fn load(
 		.ok_or_else(not_found)?;
 	check_accounts(system, caller, app.owner_id).await?;
 	require_active(connection, app.owner_id).await?;
-	if !app.active || app.name.chars().any(unsafe_display_char) {
+	if !in_use(connection, &app).await? || app.name.chars().any(unsafe_display_char) {
 		return Err(not_found());
 	}
 	Ok((request, app))
@@ -600,7 +601,7 @@ async fn announce(
 	});
 	// Without a receipt key the App can still fetch the receipt later.
 	if let Some(signer) = &backend.receipt_signer {
-		data["receipt"] = receipts::sign(connection, signer, request, attempt, now)
+		data["receipt"] = receipts::sign(connection, backend, signer, request, attempt, now)
 			.await?
 			.into();
 	}

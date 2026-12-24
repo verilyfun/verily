@@ -494,7 +494,10 @@ async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyA
 		.await
 		.map_err(|error| database_status(&error))?
 		.ok_or(StatusCode::UNAUTHORIZED)?;
-	if !app.active {
+	if !crate::serve::keys_work(db, &app)
+		.await
+		.map_err(|error| database_status(&error))?
+	{
 		return Err(StatusCode::FORBIDDEN);
 	}
 	Ok(app)

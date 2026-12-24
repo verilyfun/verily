@@ -535,7 +535,9 @@ async fn target_owner(
 						|| is_reviewer(connection, reporter).await?
 						|| ActionRow::query()
 							.filter(|row| {
-								row.id.eq(attempt.action_id) & row.creator_id.eq(reporter.uuid())
+								row.id.eq(attempt.action_id)
+									& row.creator_id.eq(reporter.uuid())
+									& row.status.ne("private")
 							})
 							.exists(connection)
 							.await
