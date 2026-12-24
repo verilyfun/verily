@@ -19,7 +19,11 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
+use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::use_query_client;
+use leptoskit::query::use_query_with;
 use leptoskit::reactive::Executor;
+use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
@@ -35,6 +39,7 @@ use crate::host::coaching::{self, Counter, Target};
 use crate::l10n::use_l10n;
 use crate::location::LocationFault;
 use crate::model::AttemptOutcome;
+use crate::model::AttemptRow;
 use crate::model::AttemptStatus;
 use crate::model::CaptureWindow;
 use crate::model::ProofKind;
@@ -191,7 +196,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let key = format!("capture.{attempt_id}.{requirement_id}");
 	let phase = remember(&format!("{key}.phase"), || Phase::Ready);
 	if let Phase::Finished(outcome) = phase.get() {
-		return outcome_page(route, navigation, outcome);
+		return outcome_page(route, navigation, latest_outcome(&attempt_id, outcome));
 	}
 	if let Some(page) = crate::external::page(route, navigation) {
 		return page;
@@ -899,6 +904,33 @@ fn ResultCard(status: AttemptStatus) -> Element {
 	)
 }
 
+/// Follows an automatic check to its answer, so that a person who waits on
+/// this page sees it arrive.
+fn latest_outcome(attempt_id: &str, outcome: AttemptOutcome) -> AttemptOutcome {
+	if outcome.status != AttemptStatus::Verifying {
+		return outcome;
+	}
+	let scope = query_scope::<ListMyAttempts>();
+	let args = Args::new(ListMyAttempts {});
+	let status_in = |rows: Vec<AttemptRow>| {
+		rows.into_iter()
+			.find(|row| row.id == attempt_id)
+			.map(|row| row.status)
+	};
+	let known = use_query_client()
+		.get_query_data(&scope, &args)
+		.and_then(status_in);
+	let mut options = QueryObserverOptions::new();
+	if known.is_none_or(|status| status == AttemptStatus::Verifying) {
+		options = options.with_refetch_interval(std::time::Duration::from_secs(3));
+	}
+	let attempts = use_query_with(scope, move || args.clone(), options);
+	match attempts.data().and_then(status_in) {
+		Some(status) => AttemptOutcome { status, ..outcome },
+		None => outcome,
+	}
+}
+
 fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcome) -> Element {
 	let l10n = use_l10n();
 	let current = Route::Capture(route.clone());
@@ -948,7 +980,7 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 mod tests {
 	use super::*;
 	use leptoskit::native::Role as AriaRole;
-	use leptoskit::query::{QueryClient, use_query_client};
+	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit_testing::{Finder, WidgetTester};
 
@@ -1300,6 +1332,47 @@ mod tests {
 				.tap(&Finder::aria_role(AriaRole::Button, label))
 				.unwrap();
 			assert_eq!(navigation.current(), destination);
+		}
+	}
+
+	#[test]
+	fn a_page_left_open_shows_the_answer_of_the_check() {
+		let owner = Owner::new();
+		for (known, title) in [
+			(AttemptStatus::Verifying, "Checking your proof"),
+			(AttemptStatus::Verified, "Verified"),
+			(AttemptStatus::Rejected, "Not accepted"),
+			(AttemptStatus::PendingReview, "With a reviewer"),
+		] {
+			crate::test_runtime::install();
+			owner.with(|| {
+				let client = QueryClient::new();
+				client.set_query_data(
+					&query_scope::<ListMyAttempts>(),
+					ListMyAttempts {}.into(),
+					vec![AttemptRow {
+						id: "attempt".into(),
+						action_title: "Clap".into(),
+						status: known,
+						appeal: crate::model::AppealStatus::Unavailable,
+					}],
+				);
+				client.provide();
+				let shown = latest_outcome(
+					"attempt",
+					AttemptOutcome {
+						status: AttemptStatus::Verifying,
+						next_requirement_id: None,
+					},
+				);
+				assert_eq!(shown.status, known, "{title}");
+				let decided = AttemptOutcome {
+					status: AttemptStatus::CapacityReached,
+					next_requirement_id: None,
+				};
+				assert_eq!(latest_outcome("attempt", decided.clone()), decided);
+			});
+			owner.cleanup();
 		}
 	}
 

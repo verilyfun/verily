@@ -292,6 +292,7 @@ async fn an_open_attempt_does_not_let_a_worker_supersede_a_person() {
 	);
 	assert_eq!(
 		Attempt::get(&db, job.attempt_id).await.unwrap().status,
-		"verifying"
+		"rejected",
+		"the person's decision settles it"
 	);
 }

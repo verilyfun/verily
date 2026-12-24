@@ -20,8 +20,10 @@ use verily_app::ops::BeginCapture;
 use verily_app::ops::CompleteAttempt;
 use verily_app::ops::ListReviewQueue;
 use verily_backend::jobs::run_evidence_verification_sweep;
+use verily_backend::jobs::start_worker;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::EvidenceDecision;
+use verily_backend::schema::EvidenceVerificationJobRow;
 use verily_backend::schema::EvidenceVerificationVoteRow;
 use verily_shared::ActionLocalCheck;
 use verily_shared::LocalCheckTask;
@@ -66,8 +68,15 @@ struct Scene {
 
 impl Scene {
 	/// Hands in a recording for a rule that `change` altered, on a server
-	/// whose model answers `answer`, and lets the worker check it.
+	/// whose model answers `answer`, and lets the recovery sweep check it.
 	async fn checked(answer: LocalCheckReplay, change: impl FnOnce(&mut Value)) -> Self {
+		let scene = Self::sent(answer, change).await;
+		scene.sweep().await;
+		scene
+	}
+
+	/// The same, before anything looked at the recording.
+	async fn sent(answer: LocalCheckReplay, change: impl FnOnce(&mut Value)) -> Self {
 		let mut world = world().await;
 		let seen = Arc::new(Mutex::new(Vec::new()));
 		Arc::get_mut(&mut world.backend.0)
@@ -118,15 +127,32 @@ impl Scene {
 		world
 			.submit_review_media(&ada, &attempt, &requirement, "audio/mp4")
 			.await;
-		Box::pin(run_evidence_verification_sweep(&world.db, &world.backend))
-			.await
-			.unwrap();
 		Self {
 			world,
 			ada,
 			attempt,
 			seen,
 		}
+	}
+
+	async fn sweep(&self) {
+		Box::pin(run_evidence_verification_sweep(
+			&self.world.db,
+			&self.world.backend,
+		))
+		.await
+		.unwrap();
+	}
+
+	/// How many proofs a reviewer is asked to decide.
+	async fn waiting_for_a_person(&self) -> usize {
+		let rex = self.world.person("rex@example.com").await;
+		self.world.grant_reviewer(&rex).await;
+		self.world
+			.call(&rex.identity, ListReviewQueue {})
+			.await
+			.unwrap()
+			.len()
 	}
 
 	fn db(&self) -> Db {
@@ -216,6 +242,61 @@ async fn a_replay_that_finds_the_match_accepts_exactly_the_sealed_bytes() {
 }
 
 #[tokio::test]
+async fn a_recording_is_checked_as_soon_as_its_sender_finishes() {
+	let scene = Scene::sent(scored(&[0.8, 0.75]), as_is).await;
+	let worker = start_worker(scene.world.db.clone(), scene.world.backend.clone());
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	assert_eq!(
+		scene.seen.lock().unwrap().len(),
+		0,
+		"the phone may still be signing the recording"
+	);
+	assert_eq!(scene.status().await, AttemptStatus::Verifying);
+
+	tokio::time::timeout(Duration::from_secs(20), async {
+		while scene.status().await == AttemptStatus::Verifying {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("the check should not wait for the recovery sweep");
+	assert_eq!(scene.status().await, AttemptStatus::Verified);
+	worker.shutdown().await;
+	scene.sweep().await;
+	assert_eq!(scene.seen.lock().unwrap().len(), 1, "it is checked once");
+}
+
+#[tokio::test]
+async fn nobody_is_asked_to_review_what_is_still_being_checked() {
+	let scene = Scene::sent(scored(&[0.8, 0.75]), as_is).await;
+	assert_eq!(scene.status().await, AttemptStatus::Verifying);
+	assert_eq!(scene.waiting_for_a_person().await, 0);
+
+	// Every try failed, or the server stopped on the last one.
+	EvidenceVerificationJobRow::update()
+		.filter(|row| row.status.eq("queued"))
+		.set(|row| row.status, "failed")
+		.run(&scene.db())
+		.await
+		.unwrap();
+	scene.sweep().await;
+	assert_eq!(scene.status().await, AttemptStatus::PendingReview);
+	assert_eq!(scene.waiting_for_a_person().await, 1);
+}
+
+#[tokio::test]
+async fn a_server_that_can_only_ask_a_person_says_so_at_once() {
+	let scene = Scene::sent(scored(&[]), |rule| {
+		rule["localCheck"] = Value::Null;
+	})
+	.await;
+	assert_eq!(scene.status().await, AttemptStatus::PendingReview);
+	assert_eq!(scene.waiting_for_a_person().await, 1);
+	scene.sweep().await;
+	assert_eq!(scene.status().await, AttemptStatus::PendingReview);
+}
+
+#[tokio::test]
 async fn a_replay_that_misses_the_match_rejects_the_proof() {
 	let scene = Scene::checked(scored(&[0.1, 0.8, 0.2]), as_is).await;
 	assert_eq!(
@@ -251,14 +332,7 @@ async fn a_replay_that_cannot_run_leaves_the_proof_to_a_person_and_says_why() {
 	);
 	assert_eq!(scene.status().await, AttemptStatus::PendingReview);
 
-	let rex = scene.world.person("rex@example.com").await;
-	scene.world.grant_reviewer(&rex).await;
-	let queue = scene
-		.world
-		.call(&rex.identity, ListReviewQueue {})
-		.await
-		.unwrap();
-	assert_eq!(queue.len(), 1);
+	assert_eq!(scene.waiting_for_a_person().await, 1);
 }
 
 #[tokio::test]
