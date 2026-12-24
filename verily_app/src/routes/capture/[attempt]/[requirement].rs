@@ -19,6 +19,7 @@ use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
 use leptoskit::reactive::Executor;
+use leptoskit::rpc::client::action_scope;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
@@ -257,7 +258,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let requirement_for_confirm = requirement_id.clone();
 	let confirm_upload = mutation(
 		&format!("{key}.confirm_upload"),
-		mutation_scope::<ConfirmMediaUpload>()
+		action_scope::<ConfirmMediaUpload>()
 			.with_on_success(move |args| {
 				if args.data.reservation_id != args.variables.reservation_id
 					|| !args

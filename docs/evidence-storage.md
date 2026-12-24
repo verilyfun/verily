@@ -26,7 +26,7 @@ sequenceDiagram
   participant Worker as Background jobs
 
   App->>API: request_media_upload(attempt, requirement, mime_type, byte_length)
-  API->>DB: lock or create upload reservation (binds the spoken word)
+  API->>DB: reserve one recording (a required spoken word must be live)
   API-->>App: upload plan, 5 minutes, exact size and type
   App->>Store: PUT the bytes to the signed URL
   App->>API: confirm_media_upload(reservation_id, version_id, expected_sha256_hex)
@@ -39,21 +39,24 @@ sequenceDiagram
 ```
 
 - **Paths are server-derived:**
-  `action-evidence/<accountId>/<attemptId>/<requirementId>.<ext>`. Clients
-  never choose a path, bucket, or storage id.
+  `action-evidence/<accountId>/<attemptId>/<requirementId>/<recordingId>.<ext>`.
+  Clients never choose a path, bucket, or storage id. A retake is a new
+  recording with its own object, so it never shares versions with the last one.
+- **One type and one size.** The B2 upload URL signs `Content-Type` and
+  `Content-Length`, so storage itself refuses any other file.
 - **Version pinning.** B2 versions every PUT and does not support
   `If-None-Match`, so confirmation stores the exact `x-amz-version-id` it read
   and every later reader (models, reviewers) requests that version. Local
-  storage issues a synthetic `local-sha256-<digest>` version and verifies the
-  bytes on read.
-- **Integrity seal.** `verily_verification::storage` checks the storage
+  storage issues a synthetic version from the digest and verifies the bytes on
+  read.
+- **Integrity seal.** `verily_verification::evidence` checks the storage
   response against the reservation and refuses any later path, version,
   checksum, size, or type substitution. The device's binding hash commits to
   the same digest for every media kind.
 
 ## Accepted media
 
-The allow-list in `verily_verification/src/storage.rs` is the only
+The allow-list in `verily_verification/src/evidence.rs` is the only
 source of truth; a type absent from it can never be reserved, confirmed,
 verified, or reviewed.
 
@@ -75,7 +78,7 @@ media shows.
 
 | Limit                                   | Value                                 |
 | --------------------------------------- | ------------------------------------- |
-| Reservations per account per 24 hours   | 12                                    |
+| Recordings per account per 24 hours     | 12                                    |
 | Bytes reserved per account per 24 hours | 500 MiB                               |
 | Upload URLs per proof                   | 3                                     |
 | Confirmation attempts per proof         | 5                                     |
@@ -83,15 +86,22 @@ media shows.
 | Upload URL lifetime                     | 5 minutes                             |
 | Review link lifetime                    | at most 10 minutes (5 by default)     |
 
-One reservation exists per attempt and requirement. A row-locked `reserved` →
-`confirming` lease lets only one inspection run at a time; an abandoned lease
-recovers after ten minutes.
+Asking again for the same recording signs the same object again; a different
+type or size is a new recording. All of a proof's recordings share its limits.
+Once proof is submitted, nothing more can be uploaded for it.
+
+Only one confirmation reads a proof's bytes at a time. Each one counts, whether
+it passes or not, and holds a lease that lapses after ten minutes if the server
+stops halfway. An upload can still be confirmed after its URL expires, until
+retention removes it.
 
 ## Retention
 
 Evidence is kept for 7 days; an open appeal extends it to at most 30 days.
-`verily_backend::jobs` sweeps expired reservations and evidence in bounded
-batches via `rpc::cron`. Decisions, digests, and audit rows outlive the bytes.
+`verily_backend::jobs` sweeps evidence, and recordings that never became proof,
+in bounded batches via `rpc::cron`. A recording's row goes only after every
+stored version of it is deleted, so a storage failure is retried. Decisions,
+digests, and audit rows outlive the bytes.
 
 ## Backblaze setup (staging and production)
 

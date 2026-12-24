@@ -557,7 +557,9 @@ pub async fn submit_media_proof(
 	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, now).await?;
 
 	if requirement.spoken_challenge_required {
-		let mut word = live_word(cx.tx(), &attempt, &requirement_key, now)
+		// The word had to be live when the recording was handed over, not
+		// after a slow upload of it.
+		let mut word = live_word(cx.tx(), &attempt, &requirement_key, reservation.created_at)
 			.await?
 			.ok_or_else(|| rpc::Error::invalid("spokenChallengeMissing"))?;
 		// A later preview may have replaced the word after this window opened.
@@ -1874,7 +1876,7 @@ pub(super) async fn owned_attempt(
 
 /// The caller's attempt, still collecting proof for a live action, and the
 /// requirement of that action's revision it names.
-async fn open_attempt(
+pub(super) async fn open_attempt(
 	connection: &impl Read,
 	participant: Id<AuthAccount>,
 	attempt_id: &str,
@@ -1993,7 +1995,7 @@ async fn issue_word(
 }
 
 /// The live, unbound word for this proof.
-async fn live_word(
+pub(super) async fn live_word(
 	connection: &impl Read,
 	attempt: &Attempt,
 	requirement_key: &str,
