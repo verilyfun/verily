@@ -145,7 +145,7 @@ pub(super) struct MyAction {
 #[serde(rename_all = "snake_case")]
 pub(super) enum ActionState {
 	Draft,
-	/// The person has to fund its reward in Verily before it can go live.
+	/// The person has to fund its reward before it can go live.
 	DraftNeedsFunding,
 	Live,
 	Paused,

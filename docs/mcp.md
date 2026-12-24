@@ -57,8 +57,9 @@ Tell the agent what you want done, for example:
    the Verily app**. Verily shows the whole action: the place and its exact
    pin, every proof, the reward and the total you would lock up.
 5. Confirm with your fingerprint, face or passcode, or decline.
-6. For a rewarded action, fund the reward from your own wallet in Verily. An
-   agent can't do this step. The action goes live once Verily has read the
+6. For a rewarded action, fund the reward from your own wallet. An agent can't
+   do this step. For now it needs Verily on an Android phone, with a Solana
+   wallet app on the same phone. The action goes live once Verily has read the
    escrow on chain. See [Reward escrow](reward-escrow.md).
 7. The agent calls `get_my_request`, sees what happened and tells you the
    action's link to share.
@@ -78,8 +79,10 @@ connection, and is also there as the `create_a_rewarded_action` prompt and the
 | Publish a draft                                | The agent prepares it, your phone confirms |
 | Pause or resume an action                      | The agent prepares it, your phone confirms |
 | Read, check, list, or withdraw its own request | The agent alone                            |
-| Fund or end a reward, link a wallet            | Only you, in Verily                        |
-| Make venue codes, review proof                 | Only you, in Verily                        |
+| Fund a reward, link a wallet                   | Only you, in Verily on Android for now     |
+| End a reward early, take back what is left     | Not in Verily yet                          |
+| Make venue codes, decide appeals               | Only you, in Verily                        |
+| Decide proof that needs a second look          | Verily's reviewers                         |
 | Take part in an action                         | Only you, live on your phone               |
 
 A request waits for 24 hours. One agent can have 5 waiting, and all your
