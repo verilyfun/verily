@@ -136,6 +136,7 @@ async fn bind_capture(
 		signature_b64: bundle.signature_b64,
 		key_id_b64: bundle.key_id_b64,
 		integrity_token: bundle.integrity_token,
+		device_check_token: bundle.device_check_token,
 	})
 	.await
 	.map_err(|_| HostFault::Rejected)?;

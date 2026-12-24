@@ -45,8 +45,10 @@ default = ["server"]
 server = []
 
 [dev-dependencies]
+ciborium = "0.2"
 leptoskit_auth = { workspace = true, features = ["axum", "rpc", "sqlite"] }
 leptoskit_db = { workspace = true, features = ["geo", "sqlite"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }
 verily_app = { path = "../verily_app", features = ["service"] }

@@ -76,7 +76,7 @@ pub struct CapturedLocationFix {
 /// On Android `payload_b64` is the certificate chain (base64 JSON array) and
 /// `manifest_b64`/`signature_b64` are the canonical capture manifest and the
 /// window key's IEEE P1363 signature over it. iOS keeps its assertion in
-/// `payload_b64`.
+/// `payload_b64`, and `device_check_token` is the token that assertion signed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceAttestationPayload {
 	pub platform: &'static str,
@@ -85,6 +85,20 @@ pub struct DeviceAttestationPayload {
 	pub signature_b64: Option<String>,
 	pub key_id_b64: Option<String>,
 	pub integrity_token: Option<String>,
+	pub device_check_token: Option<String>,
+}
+
+/// What an iPhone's assertion signs: the manifest, bound to the DeviceCheck
+/// token when the phone could make one.
+#[cfg_attr(
+	not(all(feature = "native", target_arch = "wasm32")),
+	allow(dead_code, reason = "only the native guest signs captures")
+)]
+fn app_attest_client_data(manifest: &[u8], device_check_token: Option<&str>) -> Vec<u8> {
+	device_check_token.map_or_else(
+		|| manifest.to_vec(),
+		|token| verily_shared::app_attest_device_client_data(manifest, token),
+	)
 }
 
 fn ensure_capture_policy(
@@ -860,6 +874,36 @@ mod native_capture {
 		Ok(key_id)
 	}
 
+	/// Signs `client_data_hash` with the account's App Attest key, and returns
+	/// that key's id with the assertion.
+	///
+	/// Deleting the app destroys the key, but the Keychain still names it. When
+	/// the phone cannot sign with the key it remembers, it registers a new one,
+	/// once, so a reinstalled app can still sign the proof it just stored.
+	async fn sign_with_app_attest(
+		attest: verily_attest::guest::VerilyAttest,
+		account_id: &str,
+		client_data_hash: [u8; 32],
+	) -> Result<(String, Vec<u8>), HostFault> {
+		let mut request = verily_attest::KeyHashRequest {
+			key_id: ensure_ios_app_attest_key(attest, account_id).await?,
+			client_data_hash,
+		};
+		if let Ok(assertion) = attest.generate_app_attest_assertion(&request).await {
+			return Ok((request.key_id, assertion));
+		}
+		attest
+			.discard_app_attest_key(account_id)
+			.await
+			.map_err(|_| HostFault::Rejected)?;
+		request.key_id = ensure_ios_app_attest_key(attest, account_id).await?;
+		let assertion = attest
+			.generate_app_attest_assertion(&request)
+			.await
+			.map_err(|_| HostFault::Rejected)?;
+		Ok((request.key_id, assertion))
+	}
+
 	pub(super) async fn attest_digest(
 		window: &CaptureWindow,
 		digest_hex: &str,
@@ -919,19 +963,25 @@ mod native_capture {
 				signature_b64: Some(STANDARD.encode(&proof.signature_p1363)),
 				key_id_b64: None,
 				integrity_token,
+				device_check_token: None,
 			});
 		}
 		if cfg!(feature = "ios") {
-			let key_id = ensure_ios_app_attest_key(attest, account_id).await?;
-			let manifest_hash = verily_shared::app_attest_assertion_client_data_hash(&manifest)
-				.map_err(|_| HostFault::Rejected)?;
-			let assertion = attest
-				.generate_app_attest_assertion(&verily_attest::KeyHashRequest {
-					key_id: key_id.clone(),
-					client_data_hash: manifest_hash,
-				})
+			// The proof is already stored, so a phone that cannot make a token
+			// (offline from Apple, say) still signs. The server then has a person
+			// check it instead of losing the capture.
+			let device_check_token = attest
+				.generate_device_check_token()
 				.await
+				.ok()
+				.filter(|token| !token.is_empty())
+				.map(|token| STANDARD.encode(token));
+			let client_data =
+				super::app_attest_client_data(&manifest, device_check_token.as_deref());
+			let manifest_hash = verily_shared::app_attest_assertion_client_data_hash(&client_data)
 				.map_err(|_| HostFault::Rejected)?;
+			let (key_id, assertion) =
+				sign_with_app_attest(attest, account_id, manifest_hash).await?;
 			return Ok(DeviceAttestationPayload {
 				platform: "ios",
 				payload_b64: STANDARD.encode(assertion),
@@ -939,6 +989,7 @@ mod native_capture {
 				signature_b64: None,
 				key_id_b64: Some(key_id),
 				integrity_token: None,
+				device_check_token,
 			});
 		}
 		Err(HostFault::PluginMissing)
@@ -1028,6 +1079,18 @@ mod tests {
 		);
 		window.challenge = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
 		assert_ne!(alias, capture_key_alias(&window));
+	}
+
+	#[test]
+	fn an_iphone_signs_its_device_check_token_with_the_manifest() {
+		let manifest = b"manifest";
+		assert_eq!(app_attest_client_data(manifest, None), manifest);
+		let bound = app_attest_client_data(manifest, Some("dG9rZW4="));
+		assert_eq!(
+			bound,
+			verily_shared::app_attest_device_client_data(manifest, "dG9rZW4=")
+		);
+		assert_ne!(bound, app_attest_client_data(manifest, Some("b3RoZXI=")));
 	}
 
 	#[test]

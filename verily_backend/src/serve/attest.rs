@@ -21,6 +21,7 @@ use verily_api::MediaUploadPlan;
 use verily_api::QrChallengeView;
 use verily_rewards::schema::ActionRow;
 use verily_verification::app_attest::AppleDeviceBits;
+use verily_verification::app_attest::valid_device_check_token;
 use verily_verification::asn1::hex_lower;
 use verily_verification::binding::normalize_sha256;
 
@@ -47,7 +48,9 @@ use crate::schema::NewEvidenceUploadReservationRow;
 const MAX_UPLOAD_BYTES: i64 = 100 * 1024 * 1024;
 const UPLOAD_PRESIGN_TTL_SECONDS: u32 = 15 * 60;
 const QR_DEFAULT_TTL_SECONDS: i64 = 15 * 60;
-const APP_ATTEST_CHALLENGE_TTL_SECONDS: i64 = 10 * 60;
+const APP_ATTEST_CHALLENGE_TTL_SECONDS: i64 = 5 * 60;
+/// An account may ask to register an iPhone key this many times an hour.
+const APP_ATTEST_CHALLENGES_PER_HOUR: u64 = 10;
 
 /// Reserves a private, version-pinned object key and returns a short-lived
 /// presigned PUT upload plan.
@@ -250,8 +253,17 @@ pub async fn begin_app_attest_registration(
 ) -> rpc::Result<AppAttestChallengeView> {
 	let account = me(cx.context())?;
 	require_active(cx.tx(), account).await?;
+	let now = Utc::now();
+	let recent = AppAttestChallengeRow::query()
+		.filter(|r| r.account_id.eq(account) & r.created_at.gt(now - Duration::hours(1)))
+		.count(cx.tx())
+		.await
+		.map_err(db)?;
+	if recent >= APP_ATTEST_CHALLENGES_PER_HOUR {
+		return Err(rpc::Error::conflict("tooManyRegistrations"));
+	}
 	let nonce = random_token(32);
-	let expires_at = Utc::now() + Duration::seconds(APP_ATTEST_CHALLENGE_TTL_SECONDS);
+	let expires_at = now + Duration::seconds(APP_ATTEST_CHALLENGE_TTL_SECONDS);
 	let row = NewAppAttestChallengeRow {
 		account_id: account,
 		nonce: nonce.clone(),
@@ -270,6 +282,11 @@ pub async fn begin_app_attest_registration(
 
 /// Verifies an Apple App Attest CBOR attestation object against Apple's pinned
 /// App Attestation Root CA and registers the hardware P-256 key on the account.
+///
+/// The challenge is spent whatever the attestation says, so a refusal answers
+/// `registered: false` instead of an error, which would undo that. Registering
+/// a key the account already holds changes nothing; a key another account
+/// holds is refused.
 pub async fn register_app_attest_key(
 	cx: &rpc::MutationCx,
 	challenge_id: String,
@@ -303,25 +320,54 @@ pub async fn register_app_attest_key(
 		.map_err(|_| rpc::Error::invalid("invalidAttestation"))?;
 	let client_data_hash = Sha256::digest(challenge.nonce.as_bytes());
 
-	let verdict = verifier.verify_attestation(&attestation_object, &key_id, &client_data_hash, now);
-	let Some(attested) = verdict.key else {
-		return Err(rpc::Error::invalid(verdict.reason_code));
-	};
-
 	challenge.consumed_at = Some(now);
 	challenge.save(cx.tx()).await.map_err(db)?;
+	let answer = |registered| AppAttestKeyRegistered {
+		key_id: key_id_b64.trim().to_owned(),
+		registered,
+	};
+
+	let verdict = verifier.verify_attestation(&attestation_object, &key_id, &client_data_hash, now);
+	let Some(attested) = verdict.key else {
+		tracing::info!(
+			reason = verdict.reason_code,
+			"App Attest registration refused"
+		);
+		return Ok(answer(false));
+	};
+	// The receipt travels beside the attestation, outside its signature, so it
+	// has to verify on its own before the server keeps it and asks Apple with it.
+	let Ok(receipt) = backend.app_attest_receipts.verify(
+		&attested.receipt,
+		&verifier.policy.app_id(),
+		&attested.public_key,
+		now,
+		false,
+	) else {
+		tracing::info!("App Attest registration refused: its receipt did not verify");
+		return Ok(answer(false));
+	};
 
 	let key_id_hash = hex_lower(&Sha256::digest(&key_id));
-	let receipt_b64 = STANDARD.encode(&attested.receipt);
-	let public_key_b64 = STANDARD.encode(&attested.public_key);
-
+	if let Some(held) = AppAttestKeyRow::query()
+		.filter(|r| r.key_id_hash.eq(key_id_hash.as_str()))
+		.first(cx.tx())
+		.await
+		.map_err(db)?
+	{
+		return Ok(answer(
+			held.account_id == account && held.revoked_at.is_none(),
+		));
+	}
 	NewAppAttestKeyRow {
 		account_id: account,
 		key_id_hash,
-		public_key_b64,
+		public_key_b64: STANDARD.encode(&attested.public_key),
 		sign_count: 0,
-		receipt_b64: Some(receipt_b64),
-		receipt_expires_at: Some(now + Duration::days(30)),
+		receipt_b64: Some(STANDARD.encode(&attested.receipt)),
+		receipt_not_before: Some(receipt.not_before),
+		receipt_refresh_after: Some(receipt.not_before),
+		receipt_expires_at: Some(receipt.expires_at),
 		risk_metric: None,
 		revoked_at: None,
 	}
@@ -329,52 +375,69 @@ pub async fn register_app_attest_key(
 	.await
 	.map_err(db)?;
 
-	Ok(AppAttestKeyRegistered {
-		key_id: key_id_b64.trim().to_owned(),
-		registered: true,
-	})
+	Ok(answer(true))
+}
+
+/// What an iPhone sends to sign one stored proof, and the manifest the server
+/// rebuilt for it.
+pub(crate) struct IphoneCaptureInput<'a> {
+	pub account: Id<AuthAccount>,
+	pub key_id_b64: &'a str,
+	pub assertion_b64: &'a str,
+	pub manifest: &'a [u8],
+	pub device_check_token: Option<&'a str>,
 }
 
 /// Verifies a signed Apple App Attest assertion against a registered key and
-/// atomically advances its monotonic `WebAuthn` signature counter.
+/// atomically advances its monotonic `WebAuthn` signature counter. Returns the
+/// key that signed, or `None` for anything short of that.
+///
+/// A `DeviceCheck` token has to be the one the assertion signed over, so
+/// nobody can swap in another phone's token on the way here.
 pub(crate) async fn verify_registered_app_attest_assertion(
 	connection: &impl Connection,
 	backend: &Backend,
-	account: Id<AuthAccount>,
-	key_id_b64: &str,
-	assertion_b64: &str,
-	client_data: &[u8],
-) -> Result<bool, rpc::Error> {
+	capture: &IphoneCaptureInput<'_>,
+) -> Result<Option<AppAttestKeyRow>, rpc::Error> {
 	let Some(verifier) = &backend.app_attest else {
-		return Ok(false);
+		return Ok(None);
 	};
-	let Ok(key_id) = STANDARD.decode(key_id_b64.trim().as_bytes()) else {
-		return Ok(false);
+	let token = capture.device_check_token;
+	if token.is_some_and(|token| !valid_device_check_token(token)) {
+		return Ok(None);
+	}
+	let Ok(key_id) = STANDARD.decode(capture.key_id_b64.trim().as_bytes()) else {
+		return Ok(None);
 	};
-	let Ok(assertion) = STANDARD.decode(assertion_b64.trim().as_bytes()) else {
-		return Ok(false);
+	let Ok(assertion) = STANDARD.decode(capture.assertion_b64.trim().as_bytes()) else {
+		return Ok(None);
 	};
 	let key_id_hash = hex_lower(&Sha256::digest(&key_id));
 	let Some(key_row) = AppAttestKeyRow::query()
-		.filter(|r| r.key_id_hash.eq(key_id_hash) & r.account_id.eq(account))
+		.filter(|r| r.key_id_hash.eq(key_id_hash) & r.account_id.eq(capture.account))
 		.first(connection)
 		.await
 		.map_err(db)?
 	else {
-		return Ok(false);
+		return Ok(None);
 	};
 	if key_row.revoked_at.is_some() {
-		return Ok(false);
+		return Ok(None);
 	}
 	let Ok(public_key) = STANDARD.decode(key_row.public_key_b64.as_bytes()) else {
-		return Ok(false);
+		return Ok(None);
 	};
+	let client_data = token.map_or_else(
+		|| capture.manifest.to_vec(),
+		|token| verily_shared::app_attest_device_client_data(capture.manifest, token),
+	);
 	let prev = u32::try_from(key_row.sign_count.max(0)).unwrap_or(u32::MAX);
-	let verdict = verifier.verify_assertion(&assertion, client_data, &public_key, prev);
+	let verdict = verifier.verify_assertion(&assertion, &client_data, &public_key, prev);
 	let Some(next_counter) = verdict.counter else {
-		return Ok(false);
+		return Ok(None);
 	};
-	advance_app_attest_counter(connection, &key_row, next_counter).await
+	let advanced = advance_app_attest_counter(connection, &key_row, next_counter).await?;
+	Ok(advanced.then_some(key_row))
 }
 
 // Accept only the registration and counter used for signature verification.
@@ -549,6 +612,8 @@ mod tests {
 			public_key_b64: "cHVibGlj".into(),
 			sign_count: 0,
 			receipt_b64: None,
+			receipt_not_before: None,
+			receipt_refresh_after: None,
 			receipt_expires_at: None,
 			risk_metric: None,
 			revoked_at: None,
