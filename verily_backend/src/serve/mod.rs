@@ -56,10 +56,12 @@ use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
 use verily_api::ProofKind;
+use verily_api::QuickTask;
 use verily_rewards::Rewards;
 use verily_rewards::schema::ActionRow;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
+use verily_shared::LocalCheckTask;
 use verily_verification::app_attest::AppAttestEnvironment;
 use verily_verification::app_attest::AppAttestPolicy;
 use verily_verification::app_attest::AppAttestReceiptVerifier;
@@ -551,6 +553,15 @@ pub(crate) fn proof_kind(kind: ActionRequirementKind) -> ProofKind {
 		ActionRequirementKind::QrCode => ProofKind::VenueCode,
 		ActionRequirementKind::Motion => ProofKind::Movement,
 		ActionRequirementKind::ExternalApp => ProofKind::App,
+	}
+}
+
+/// What the screens call the task of a quick check.
+pub(crate) fn quick_task(task: LocalCheckTask) -> QuickTask {
+	match task {
+		LocalCheckTask::Gesture => QuickTask::Gesture,
+		LocalCheckTask::Object => QuickTask::Object,
+		LocalCheckTask::Sound => QuickTask::Sound,
 	}
 }
 

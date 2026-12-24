@@ -6407,6 +6407,10 @@
   "@editorQuickCheckPromptHelp": {
     "description": "Helper under the verification prompt when a quick check is set."
   },
+  "editorQuickCheckSeen": "People see what this checks for, so don't pick the answer to a riddle.",
+  "@editorQuickCheckSeen": {
+    "description": "Help under the quick check's choices in the action editor. The step names the gesture, thing or sound to everyone who opens the action."
+  },
   "editorQuickCheckSpokenHelp": "A quick check can't hear words, so with the word on, Verily's other checks or a person decide.",
   "@editorQuickCheckSpokenHelp": {
     "description": "Help under the spoken-word switch when a quick check is set."

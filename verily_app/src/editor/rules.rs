@@ -483,7 +483,7 @@ impl Edit {
 		};
 		let search_text = form.search.trim().to_lowercase();
 		let mut labels = labels::options(check.task);
-		let mut panel = panel;
+		let mut panel = panel.child(chrome::Muted(l.editor_quick_check_seen()));
 		if form.rule.recording.is_some_and(|rule| rule.spoken_word) {
 			panel = panel.child(chrome::Muted(l.editor_quick_check_spoken_help()));
 		}
@@ -585,8 +585,23 @@ impl Form {
 #[cfg(test)]
 mod tests {
 	use leptoskit::reactive::Owner;
+	use leptoskit_testing::Finder;
 
 	use super::*;
+	use crate::partner_test::button;
+	use crate::partner_test::tester_with_height;
+
+	#[test]
+	fn a_creator_reads_that_people_see_what_a_quick_check_looks_for() {
+		let mut ui =
+			tester_with_height(|| Forms::remember("seen").fields(ProofKind::Photo), 4000.0);
+		let l = L10n::new(&[]);
+		let seen = Finder::text(l.editor_quick_check_seen());
+		assert!(ui.find(&seen).is_err(), "nothing is checked for yet");
+		ui.tap(&button(l.editor_quick_check_task_gesture()))
+			.unwrap();
+		assert_eq!(ui.find_all(&seen).len(), 1, "{}", ui.tree());
+	}
 
 	#[test]
 	fn edits_are_keyed_by_kind_and_incomplete_numbers_do_not_overwrite_targets() {

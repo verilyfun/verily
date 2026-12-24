@@ -3247,6 +3247,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Search`
 	fn editor_quick_check_search(&self) -> &'static str;
+	/// Help under the quick check's choices in the action editor. The step names the gesture, thing or sound to everyone who opens the action.
+	///
+	/// `People see what this checks for, so don't pick the answer to a riddle.`
+	fn editor_quick_check_seen(&self) -> &'static str;
 	/// Label of the button that picks which sound to listen for.
 	///
 	/// `Sound`
@@ -8736,6 +8740,9 @@ impl Messages for En {
 	}
 	fn editor_quick_check_search(&self) -> &'static str {
 		"Search"
+	}
+	fn editor_quick_check_seen(&self) -> &'static str {
+		"People see what this checks for, so don't pick the answer to a riddle."
 	}
 	fn editor_quick_check_sound_label(&self) -> &'static str {
 		"Sound"
