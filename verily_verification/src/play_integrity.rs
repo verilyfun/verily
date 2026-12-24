@@ -43,22 +43,30 @@ pub struct DeviceIntegrityVerdict {
 }
 
 impl DeviceIntegrityVerdict {
-	pub const fn unavailable() -> Self {
+	const fn untrusted(reason_code: &'static str) -> Self {
 		Self {
 			trusted: false,
-			reason_code: "device_integrity_unavailable",
+			reason_code,
 			provider: "google-play-integrity",
 			review_reason_code: None,
 		}
 	}
 
+	pub const fn unavailable() -> Self {
+		Self::untrusted("device_integrity_unavailable")
+	}
+
 	pub const fn invalid() -> Self {
-		Self {
-			trusted: false,
-			reason_code: "device_integrity_invalid",
-			provider: "google-play-integrity",
-			review_reason_code: None,
-		}
+		Self::untrusted("device_integrity_invalid")
+	}
+
+	/// Google gave no judgment of this app and phone, which another token may
+	/// bring.
+	pub fn is_undecided(&self) -> bool {
+		matches!(
+			self.reason_code,
+			"device_integrity_unavailable" | "app_integrity_not_evaluated"
+		)
 	}
 
 	/// Google judged this app and phone, and they fall short. An unavailable
@@ -105,22 +113,18 @@ pub fn evaluate_google_play_integrity_payload(
 	}
 
 	let app_integrity = payload.get("appIntegrity").and_then(Value::as_object);
-	let app_recognized = app_integrity
+	let app = app_integrity
 		.and_then(|a| a.get("appRecognitionVerdict"))
-		.and_then(Value::as_str)
-		== Some("PLAY_RECOGNIZED");
+		.and_then(Value::as_str);
 	let cert_ok = signing_certificate_digests.is_empty()
 		|| signed_with_release_certificate(
 			app_integrity.and_then(|a| a.get("certificateSha256Digest")),
 			signing_certificate_digests,
 		);
-	if !app_recognized || !cert_ok {
-		return DeviceIntegrityVerdict {
-			trusted: false,
-			reason_code: "app_integrity_not_recognised",
-			provider: "google-play-integrity",
-			review_reason_code: None,
-		};
+	// Google leaves the certificate out when it did not evaluate the app.
+	let not_evaluated = app == Some("UNEVALUATED");
+	if !not_evaluated && (app != Some("PLAY_RECOGNIZED") || !cert_ok) {
+		return DeviceIntegrityVerdict::untrusted("app_integrity_not_recognised");
 	}
 
 	let device_integrity = payload.get("deviceIntegrity").and_then(Value::as_object);
@@ -130,21 +134,16 @@ pub fn evaluate_google_play_integrity_payload(
 		.map(|arr| arr.iter().filter_map(Value::as_str).collect())
 		.unwrap_or_default();
 	if !labels.contains("MEETS_DEVICE_INTEGRITY") {
-		return DeviceIntegrityVerdict {
-			trusted: false,
-			reason_code: "device_integrity_not_met",
-			provider: "google-play-integrity",
-			review_reason_code: None,
-		};
+		return DeviceIntegrityVerdict::untrusted("device_integrity_not_met");
+	}
+	// Google trusts the phone and says nothing against the app. The labels a
+	// recognised app would add, strong integrity included, may be missing too.
+	if not_evaluated {
+		return DeviceIntegrityVerdict::untrusted("app_integrity_not_evaluated");
 	}
 	let strong = labels.contains("MEETS_STRONG_INTEGRITY");
 	if require_strong_integrity && !strong {
-		return DeviceIntegrityVerdict {
-			trusted: false,
-			reason_code: "device_integrity_not_strong",
-			provider: "google-play-integrity",
-			review_reason_code: None,
-		};
+		return DeviceIntegrityVerdict::untrusted("device_integrity_not_strong");
 	}
 
 	let risky_app = payload
@@ -473,5 +472,47 @@ mod tests {
 			evaluate_google_play_integrity_payload(&payload, "other", now, true, &HashSet::new());
 		assert!(!not_strong.trusted);
 		assert_eq!(not_strong.reason_code, "device_integrity_not_strong");
+	}
+
+	#[test]
+	fn an_app_google_did_not_evaluate_is_neither_trusted_nor_refused() {
+		let now = Utc::now();
+		let certificates = HashSet::from([hex_lower(&[0xab_u8; 32])]);
+		let judge = |app: &str, labels: &[&str], strong| {
+			let payload = serde_json::json!({
+				"requestDetails": {
+					"requestPackageName": VERILY_ANDROID_PACKAGE_NAME,
+					"requestHash": "hash",
+					"timestampMillis": now.timestamp_millis().to_string(),
+				},
+				"appIntegrity": { "appRecognitionVerdict": app },
+				"deviceIntegrity": { "deviceRecognitionVerdict": labels },
+			});
+			evaluate_google_play_integrity_payload(&payload, "hash", now, strong, &certificates)
+		};
+		let device = ["MEETS_DEVICE_INTEGRITY"];
+		for strong in [false, true] {
+			let verdict = judge("UNEVALUATED", &device, strong);
+			assert_eq!(verdict.reason_code, "app_integrity_not_evaluated");
+			assert!(verdict.is_undecided() && !verdict.trusted && !verdict.refuses_device());
+		}
+		// What Google does say still counts: against the phone, or the app.
+		for (app, labels, reason) in [
+			("UNEVALUATED", &[][..], "device_integrity_not_met"),
+			(
+				"UNRECOGNIZED_VERSION",
+				&device[..],
+				"app_integrity_not_recognised",
+			),
+			(
+				"PLAY_RECOGNIZED",
+				&device[..],
+				"app_integrity_not_recognised",
+			),
+		] {
+			let verdict = judge(app, labels, false);
+			assert_eq!(verdict.reason_code, reason);
+			assert!(verdict.refuses_device() && !verdict.is_undecided());
+		}
 	}
 }

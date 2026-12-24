@@ -113,6 +113,8 @@ async fn eligible_link(
 		.filter(|other| other.id == link.id))
 }
 
+/// The App that has to confirm this action, or `appProofUnavailable` when it
+/// can't. Any other error means that nobody knows.
 pub(super) async fn confirming_app(
 	db: &impl Read,
 	action: &ActionRow,
@@ -120,7 +122,9 @@ pub(super) async fn confirming_app(
 ) -> rpc::Result<VerilyAppRow> {
 	let rule = requirement(rules)?;
 	let app_id = rule.app_id.ok_or_else(unavailable)?;
-	let app = VerilyAppRow::get(db, Id::from_uuid(app_id)).await?;
+	let app = VerilyAppRow::find(db, Id::from_uuid(app_id))
+		.await?
+		.ok_or_else(unavailable)?;
 	if !app.active
 		|| action.creator_id != app.owner_id.uuid()
 		|| app.name.chars().any(unsafe_display_char)

@@ -453,10 +453,13 @@ minutes, and `MEETS_DEVICE_INTEGRITY`. On top:
 - **Refused, or no verdict.** An app Play does not recognise, or a phone that
   falls short, is a refusal: it is recorded on the proof, the attempt settles
   as rejected, and participants see `capture_not_verified`. A token that was
-  not made for this evidence gets no verdict and answers `bound: false`. When
-  Google is unreachable the answer is `phoneCheckUnavailable`. Either way
-  nothing is recorded, the proof stays unsigned, and it can be bound again with
-  a fresh token.
+  not made for this evidence gets no verdict and answers `bound: false`. The
+  answer is `phoneCheckUnavailable` when Google is unreachable, and when it
+  vouches for the phone but answers `UNEVALUATED` for the app, which says nothing
+  against either. In all three cases nothing is recorded, the proof stays
+  unsigned, and it can be bound again with a fresh token. The app prepares a new
+  token provider for every token, because Google
+  [gives a fresh verdict only after that](https://developer.android.com/google/play/integrity/remediation).
 
 #### Provenance levels
 
@@ -664,7 +667,14 @@ builds of the runtime.
 - **Evidence review** (`evidenceReview`, scope `evidence.review`) lists proofs
   that need a person, with a five-minute private link to the exact pinned
   version, and records `accepted` or `rejected`. Accepting completes the
-  attempt; payouts above the review threshold are reserved only after this.
+  attempt.
+- **Large rewards** always reach that queue. When every proof is accepted and
+  the attempt would win a payout above the review threshold, each proof that no
+  reviewer has decided gets a `payout-value-review` decision with the reason
+  `high_value_payout_review`, and the attempt waits. Nothing is reserved until
+  a reviewer accepts it. A creator who overturns a rejection doesn't count as
+  a reviewer. An attempt that can't win the reward, because the pool is empty
+  or the person has already won, isn't held.
 - **Appeals** (`evidenceAppeal`) let a participant contest a rejection;
   the action's creator lists and resolves appeals on their own actions
   (`listOwned`, `resolve`). An open appeal extends evidence retention up to 30 days.
@@ -821,10 +831,11 @@ from the same host as its TileJSON.
 
 OpenFreeMap promises no uptime. The server keeps up to 48 MB of squares in
 memory for a day, and answers `503` for a square that it has not kept while
-the service is down. It then leaves the service alone for five seconds, whatever
-square is asked for, and after that it tries again for every square. It fetches
-eight squares at once, and a request that waits ten seconds for its turn also
-gets a `503`.
+the service is down or its TileJSON can't be read. It then leaves the service
+alone for five seconds, whatever square is asked for, and after that it tries
+again for every square. It fetches eight squares at once. A request that waits
+ten seconds for its turn also gets a `503`, and so does one that finds 256
+squares in line before it.
 Pins do not depend on it. Set your own source before Verily relies on the map.
 
 Every map drawn from these squares must show "© OpenMapTiles" and

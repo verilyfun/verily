@@ -179,7 +179,9 @@ sequenceDiagram
   a reserved payout; it is released when they link one, until the refund
   window closes.
 - **Valuable payouts need a person.** A payout above the configured review
-  threshold is only released on proof a person accepted.
+  threshold is only released on proof a person accepted. An attempt that would
+  win one waits for a reviewer before anything is reserved, even when every
+  proof was accepted automatically.
 
 ## Server gateway
 
