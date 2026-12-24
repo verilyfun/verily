@@ -800,9 +800,16 @@ mod tests {
 		let json = canonical_motion_trace_json(&steady).unwrap();
 		let parsed = parse_canonical_trace_json(&json).unwrap();
 		assert_eq!(parsed.len(), steady.len());
-		assert_eq!(
-			motion_trace_sha256(&steady).unwrap(),
-			motion_trace_sha256(&parsed).unwrap()
-		);
+		let digest = motion_trace_sha256(&steady).unwrap();
+		assert_eq!(motion_trace_sha256(&parsed).unwrap(), digest);
+
+		// The phone works out the same digest, however it wrote the trace.
+		let trace: serde_json::Value = serde_json::from_str(&json).unwrap();
+		let spaced = format!("{{ \"samples\": {}, \"version\": 1 }}", trace["samples"]);
+		for written in [json, spaced] {
+			let on_phone = verily_shared::motion_trace_digest(&written);
+			assert_eq!(on_phone.as_deref(), Some(digest.as_str()));
+		}
+		assert_eq!(verily_shared::motion_trace_digest("{}"), None);
 	}
 }

@@ -881,18 +881,26 @@ fn non_negative_number(value: &Value) -> Option<f64> {
 	}
 }
 
+/// A short text from outside that is stored beside a vote. Characters that
+/// nobody sees, or that turn the text around them, could make a stored name
+/// read as another one.
 pub(crate) fn bounded_string(value: Option<&Value>, maximum: usize) -> Option<String> {
 	let text = value?.as_str()?.trim();
-	if text.is_empty() || text.chars().count() > maximum {
+	let hidden = |character: char| {
+		character.is_control()
+			|| matches!(
+				character,
+				'\u{61c}'
+					| '\u{200b}'..='\u{200f}'
+					| '\u{202a}'..='\u{202e}'
+					| '\u{2060}'..='\u{206f}'
+					| '\u{feff}'
+			)
+	};
+	if text.is_empty() || text.chars().count() > maximum || text.chars().any(hidden) {
 		return None;
 	}
-	if text.chars().any(|character| {
-		let code = character as u32;
-		(0x00..=0x1f).contains(&code) || code == 0x7f
-	}) {
-		return None;
-	}
-	Some(text.to_string())
+	Some(text.to_owned())
 }
 
 pub(crate) fn failed(model_id: &str, code: &str) -> CheckedVote {
@@ -961,6 +969,25 @@ mod tests {
 		fn reserve(&mut self, _model_id: &str) -> Result<(), BudgetError> {
 			self.0 = self.0.checked_sub(1).ok_or(BudgetError::Exhausted)?;
 			Ok(())
+		}
+	}
+
+	#[test]
+	fn a_stored_name_has_no_characters_that_hide_or_turn_it() {
+		let name = |text: &str| bounded_string(Some(&Value::from(text)), 8);
+		assert_eq!(name(" modèle 2 "), Some("modèle 2".to_owned()));
+		for refused in [
+			"",
+			"nine long",
+			"a\nb",
+			"a\u{7f}b",
+			"a\u{85}b",
+			"a\u{200b}b",
+			"a\u{202e}b",
+			"a\u{2067}b",
+			"a\u{feff}b",
+		] {
+			assert_eq!(name(refused), None, "{refused:?}");
 		}
 	}
 

@@ -334,7 +334,11 @@ in
         fi
         cd "$DEVENV_ROOT"
         export VERILY_API_ORIGIN="http://127.0.0.1:${kitPort}"
-        exec "$leptoskit_cli" run android --device "$device_id"
+        ${resolvePostgresPort}
+        # Without a database URL, `lk dev` downloads and starts its own Postgres.
+        export DATABASE_URL="''${DATABASE_URL:-postgres://postgres@127.0.0.1:$postgres_port/verily}"
+        # The phone app takes no secrets, so nothing here asks 1Password.
+        exec "$leptoskit_cli" dev --no-secrets --platform android --device "$device_id"
       '';
       description = "Start PostGIS, the LeptosKit server, adb reverse, and launch the Android host on Seeker.";
       binary = "bash";
