@@ -228,6 +228,27 @@ pub struct AttemptRow {
 	/// Server-owned eligibility and the outcome of any existing appeal.
 	#[serde(default)]
 	pub appeal: AppealStatus,
+	/// The action, unless it has no page, as one that a partner App asked for.
+	#[serde(default)]
+	pub action_id: Option<String>,
+	/// When it began, as an RFC 3339 instant.
+	#[serde(default)]
+	pub started_at: Option<String>,
+	/// Why a verified attempt at a rewarded action won nothing.
+	#[serde(default)]
+	pub no_reward: Option<NoReward>,
+}
+
+/// Why verified proof won no payout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NoReward {
+	/// Others took every payout.
+	AllTaken,
+	/// This account has won as often as the action allows.
+	AccountLimit,
+	/// The reward ended before the proof arrived.
+	Ended,
 }
 
 /// An attempt's appeal, as the server permits it. Missing data fails closed.
@@ -297,6 +318,10 @@ pub struct PayoutRow {
 	pub action_title: String,
 	pub amount_label: String,
 	pub status: PayoutStatus,
+	/// Until when a payout that waits for a wallet can still be sent, as an RFC
+	/// 3339 instant. Nothing for any other payout.
+	#[serde(default)]
+	pub link_wallet_by: Option<String>,
 }
 
 /// Payout state. The screen never invents a successful release.

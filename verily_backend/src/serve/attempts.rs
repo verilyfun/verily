@@ -29,6 +29,7 @@ use verily_api::AttemptRow;
 use verily_api::AttemptStatus;
 use verily_api::AttestationReceipt;
 use verily_api::CaptureWindow;
+use verily_api::NoReward;
 use verily_api::PhoneMotion;
 use verily_api::PlaceCheck;
 use verily_api::PlaceRetry;
@@ -139,21 +140,38 @@ pub async fn list_my_attempts(cx: &rpc::QueryCx) -> rpc::Result<Vec<AttemptRow>>
 			}
 			_ => AppealStatus::Unavailable,
 		};
-		let title = ActionRow::query()
+		let action = ActionRow::query()
 			.filter(|row| row.id.eq(attempt.action_id))
 			.first(cx.db())
 			.await
-			.map_err(db)?
-			.map(|action| action.title)
-			.unwrap_or_default();
+			.map_err(db)?;
+		let status = status_of(&attempt.status);
 		rows.push(AttemptRow {
 			id: attempt.id.to_string(),
-			action_title: title,
-			status: status_of(&attempt.status),
+			action_id: action
+				.as_ref()
+				.filter(|action| action.status != name(&ActionDefinitionStatus::Private))
+				.map(|action| action.id.to_string()),
+			action_title: action.map(|action| action.title).unwrap_or_default(),
+			status,
 			appeal,
+			started_at: Some(attempt.started_at.to_rfc3339()),
+			no_reward: (status == AttemptStatus::Verified)
+				.then(|| no_reward(attempt.reward_outcome.as_deref()))
+				.flatten(),
 		});
 	}
 	Ok(rows)
+}
+
+/// Why a verified attempt won nothing, from what [`reserve_reward`] stored.
+fn no_reward(outcome: Option<&str>) -> Option<NoReward> {
+	match outcome {
+		Some(POOL_EMPTY) => Some(NoReward::AllTaken),
+		Some(ACCOUNT_LIMIT) => Some(NoReward::AccountLimit),
+		Some(POOL_CLOSED) => Some(NoReward::Ended),
+		_ => None,
+	}
 }
 
 /// Opens, or returns, the signed-in person's attempt at a live action for
@@ -1892,6 +1910,11 @@ pub(super) async fn proof_received_at(
 	Ok(latest)
 }
 
+/// Stored outcomes of an attempt that won no payout.
+const POOL_EMPTY: &str = "pool_empty";
+const ACCOUNT_LIMIT: &str = "account_limit";
+const POOL_CLOSED: &str = "pool_closed";
+
 /// Reserves the payout index a verified attempt earned, in this transaction,
 /// under the pool row `verily_rewards` updates. A retry gets the same index.
 /// The store decides, under that lock, whether `proofs` arrived in time.
@@ -1925,9 +1948,9 @@ async fn reserve_reward(
 	.await
 	{
 		Ok(_) => Ok(Some("won".to_owned())),
-		Err(RewardsError::Reward(RewardProblem::PoolEnded)) => Ok(Some("pool_closed".to_owned())),
-		Err(RewardsError::Conflict("accountLimitReached")) => Ok(Some("account_limit".to_owned())),
-		Err(RewardsError::Conflict("poolEmpty")) => Ok(Some("pool_empty".to_owned())),
+		Err(RewardsError::Reward(RewardProblem::PoolEnded)) => Ok(Some(POOL_CLOSED.to_owned())),
+		Err(RewardsError::Conflict("accountLimitReached")) => Ok(Some(ACCOUNT_LIMIT.to_owned())),
+		Err(RewardsError::Conflict("poolEmpty")) => Ok(Some(POOL_EMPTY.to_owned())),
 		Err(error) => Err(into_rpc(error)),
 	}
 }

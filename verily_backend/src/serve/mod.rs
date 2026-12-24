@@ -151,6 +151,7 @@ pub use moderation::list_review_appeals;
 pub use moderation::report_content;
 pub use moderation::resolve_appeal;
 pub use moderation::review_moderation_case;
+pub use review::can_review;
 pub use review::grant_reviewer;
 pub use review::list_review_queue;
 pub(crate) use review::lock_for_decision;

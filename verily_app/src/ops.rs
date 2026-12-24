@@ -575,6 +575,12 @@ pub async fn report_content(
 	verily_backend::serve::report_content(cx, target_kind, target_id, category, details).await
 }
 
+/// Whether the signed-in account decides proof and reports.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn can_review(cx: &leptoskit::rpc::QueryCx) -> leptoskit::rpc::Result<bool> {
+	verily_backend::serve::can_review(cx).await
+}
+
 /// Lists moderation cases the signed-in account reported or must answer for.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_my_moderation_cases(

@@ -4323,6 +4323,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Appeal this decision`
 	fn me_appeal_title(&self) -> &'static str;
+	/// Opens the action of an attempt that isn't finished.
+	///
+	/// `Carry on`
+	fn me_attempt_continue(&self) -> &'static str;
 	/// When an attempt began.
 	///
 	/// `Started {date}`
@@ -9485,6 +9489,9 @@ impl Messages for En {
 	}
 	fn me_appeal_title(&self) -> &'static str {
 		"Appeal this decision"
+	}
+	fn me_attempt_continue(&self) -> &'static str {
+		"Carry on"
 	}
 	fn me_attempt_started(&self, date: &str) -> String {
 		format!("Started {date}")
