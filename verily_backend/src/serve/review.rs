@@ -205,18 +205,9 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 	if !is_reviewer(cx.db(), reviewer).await? {
 		return Ok(Vec::new());
 	}
-	let pending = status_name(AttemptStatus::PendingReview);
 	// Somebody won these already, and the time to pay them runs out.
 	let mut attempts = attempts_with_held_payouts(cx.db(), reviewer).await?;
-	attempts.extend(
-		Attempt::query()
-			.filter(|row| row.status.eq(pending) & row.participant_id.ne(reviewer))
-			.order_by(|row| row.submitted_at.asc())
-			.limit(100)
-			.all(cx.db())
-			.await
-			.map_err(db)?,
-	);
+	attempts.extend(pending_attempts(cx.db(), reviewer).await?);
 	let mut queue = Vec::new();
 	let now = chrono::Utc::now();
 	// The row itself stays the participant's. A reviewer gets only the word.
@@ -225,14 +216,6 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 		.connection()
 		.system("show a reviewer the spoken word");
 	for attempt in attempts {
-		if AccountClosureRow::query()
-			.filter(|row| row.account_id.eq(attempt.participant_id))
-			.exists(cx.db())
-			.await
-			.map_err(db)?
-		{
-			continue;
-		}
 		let Some(action) = ActionRow::query()
 			.filter(|row| row.id.eq(attempt.action_id))
 			.first(cx.db())
@@ -345,8 +328,52 @@ async fn held_payout(
 	}
 }
 
+/// Up to 100 attempts of other people that wait for a reviewer, the oldest
+/// first. Nobody reviews the proof of a closed account, so those don't count.
+async fn pending_attempts(
+	connection: &impl Read,
+	reviewer: Id<AuthAccount>,
+) -> rpc::Result<Vec<Attempt>> {
+	const PAGE: usize = 100;
+	let mut open = Vec::new();
+	for page in 0.. {
+		let attempts = Attempt::query()
+			.filter(|row| {
+				row.status.eq(status_name(AttemptStatus::PendingReview))
+					& row.participant_id.ne(reviewer)
+			})
+			.order_by(|row| row.submitted_at.asc())
+			.order_by(|row| row.id.asc())
+			.limit(PAGE as u64)
+			.offset(page * PAGE as u64)
+			.all(connection)
+			.await
+			.map_err(db)?;
+		let last = attempts.len() < PAGE;
+		for attempt in attempts {
+			if !is_closed(connection, attempt.participant_id).await? {
+				open.push(attempt);
+			}
+		}
+		if last || open.len() >= PAGE {
+			break;
+		}
+	}
+	open.truncate(PAGE);
+	Ok(open)
+}
+
+async fn is_closed(connection: &impl Read, account: Id<AuthAccount>) -> rpc::Result<bool> {
+	AccountClosureRow::query()
+		.filter(|row| row.account_id.eq(account))
+		.exists(connection)
+		.await
+		.map_err(db)
+}
+
 /// Up to 100 verified attempts whose payouts wait for a reviewer other than
-/// their winner, the oldest first.
+/// their winner, the oldest first. Nobody reviews the proof of a closed
+/// account, so those don't count.
 async fn attempts_with_held_payouts(
 	connection: &impl Read,
 	reviewer: Id<AuthAccount>,
@@ -367,6 +394,7 @@ async fn attempts_with_held_payouts(
 			.await
 			.map_err(db)?;
 		if let Some(attempt) = attempt
+			&& !is_closed(connection, attempt.participant_id).await?
 			&& held_payout(connection, &attempt).await?.is_some()
 		{
 			attempts.push(attempt);
@@ -395,6 +423,25 @@ impl AcceptedProof {
 			self.unseen
 		}
 	}
+}
+
+/// Whether each required proof behind the payout was accepted by a reviewer
+/// whose word still counts.
+pub(super) async fn all_proof_accepted(
+	connection: &impl Read,
+	payout: &RewardPayoutRow,
+) -> rpc::Result<bool> {
+	let Some(attempt) = Attempt::find(connection, Id::from_uuid(payout.attempt_id))
+		.await
+		.map_err(db)?
+	else {
+		return Ok(false);
+	};
+	let action = ActionRow::get(connection, attempt.action_id)
+		.await
+		.map_err(db)?;
+	let proof = accepted_proof(connection, &attempt, &requirements(&action)?).await?;
+	Ok(!proof.seen.is_empty() && proof.unseen.is_empty())
 }
 
 async fn accepted_proof(

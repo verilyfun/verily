@@ -318,6 +318,10 @@ async fn a_payout_that_is_kept_back_waits_and_is_not_tried() {
 		async fn keeps(&self, _: &Tx, _: &RewardPayoutRow) -> Result<bool, DbError> {
 			Ok(true)
 		}
+
+		async fn proof_accepted(&self, _: &Tx, _: &RewardPayoutRow) -> Result<bool, RewardsError> {
+			unreachable!("it is kept back before")
+		}
 	}
 	let db = leptoskit_db::testing::sqlite().await;
 	let (rewards, payout) = owed(&db).await;

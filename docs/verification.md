@@ -628,6 +628,12 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     date stays with the creator.
   - Originals are deleted seven days after they came in, but not while such a
     payout waits, because the next reviewer has to see them.
+    An accepted payout that only waits for a wallet doesn't keep them. If its
+    reviewer loses the role after they are gone, nobody can accept the proof
+    again, and the reward stays with the creator.
+  - Several reviewers may share the proof of one attempt. The payout is sent
+    only while each of them still has the role and an open account. That is
+    checked again right before it is sent.
 - **Appeals** (`submit_appeal`) let a participant contest a rejection. The
   action's creator or a Verily reviewer lists and resolves them
   (`list_review_appeals`, `resolve_appeal`), and nobody decides their own. An

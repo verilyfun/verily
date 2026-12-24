@@ -9,6 +9,7 @@
 
 mod support;
 
+use leptoskit_db::Db;
 use leptoskit_db::Id;
 use solana_kit_core::crypto::Keypair;
 use support::*;
@@ -42,12 +43,14 @@ use verily_backend::schema::Evidence;
 use verily_backend::schema::EvidenceDecision;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewAppealResolutionRow;
+use verily_backend::schema::NewAttempt;
 use verily_backend::schema::NewEvidenceDecision;
 use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::Reviewer;
 use verily_backend::schema::RewardPayoutRow;
 use verily_backend::schema::RewardPoolRow;
 use verily_rewards::RewardsError;
+use verily_rewards::schema::NewRewardPayoutRow;
 use verily_rewards::store::accept_review;
 use verily_rewards::store::release_payout;
 use verily_rewards::store::reserve_payout;
@@ -869,6 +872,206 @@ async fn two_reviewers_may_share_the_proof_of_a_large_reward() {
 	}
 }
 
+/// Rex and Moe each accepted one of the two proofs, Moe the last one.
+async fn shared_payout(world: &World, reviewers: [&Person; 2]) -> RewardPayoutRow {
+	let ada = world.person("ada@example.com").await;
+	pending_attempt(world, &ada, "Westminster").await;
+	for reviewer in reviewers {
+		world.grant_reviewer(reviewer).await;
+		let queue = world
+			.call(&reviewer.identity, ListReviewQueue {})
+			.await
+			.unwrap();
+		world
+			.call(
+				&reviewer.identity,
+				review(&queue[0].id, true, "It is there."),
+			)
+			.await
+			.unwrap();
+	}
+	link(world, &ada, 7).await;
+	let payout = RewardPayoutRow::query().one(&world.db).await.unwrap();
+	assert_eq!(payout.status, "reserved");
+	assert_eq!(
+		payout.person_accepted_by,
+		Some(reviewers[1].account().uuid())
+	);
+	payout
+}
+
+#[tokio::test]
+async fn a_large_payout_needs_every_reviewer_who_accepted_its_proof() {
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let payout = shared_payout(&world, [&rex, &moe]).await;
+	let db = world.db.system("read a payout in a test");
+	Reviewer::query()
+		.filter(|row| row.account_id.eq(rex.account()))
+		.delete(&db)
+		.await
+		.unwrap();
+
+	// Moe accepted the payout, but only one of its proofs.
+	assert_eq!(sweep(&world).await, 1);
+	let held = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(
+		(held.status.as_str(), held.release_tries),
+		("heldForReview", 0)
+	);
+	assert_eq!(held.person_accepted_by, payout.person_accepted_by);
+	assert_eq!(sweep(&world).await, 0, "it doesn't crowd out the others");
+
+	let queue = world.call(&moe.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 1);
+	assert!(queue[0].accept_only);
+	world
+		.call(&moe.identity, review(&queue[0].id, true, "It is there."))
+		.await
+		.unwrap();
+	let accepted = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(accepted.status, "reserved");
+	assert_eq!(sweep(&world).await, 1, "it is due at once");
+	let tried = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(
+		(tried.status.as_str(), tried.release_tries),
+		("releasing", 1)
+	);
+}
+
+#[tokio::test]
+async fn a_large_payout_goes_on_when_its_reviewer_is_enabled_again() {
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let payout = shared_payout(&world, [&rex, &moe]).await;
+	let db = world.db.system("disable a reviewer in a test");
+	world
+		.auth
+		.disable(rex.account(), &leptoskit_auth::RequestInfo::default())
+		.await
+		.unwrap();
+	assert_eq!(sweep(&world).await, 1);
+	let held = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(held.status, "heldForReview");
+
+	world.auth.enable(rex.account()).await.unwrap();
+	// As if ten minutes had passed.
+	RewardPayoutRow::update()
+		.set(|row| row.release_due_at, None)
+		.run(&db)
+		.await
+		.unwrap();
+	assert_eq!(sweep(&world).await, 1);
+	let tried = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(tried.status, "releasing");
+}
+
+#[tokio::test]
+async fn closed_accounts_do_not_fill_the_queue() {
+	const MANY: i64 = 101;
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	let gone = world.person("gone@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let ada = world.person("ada@example.com").await;
+	pending_attempt(&world, &ada, "Westminster").await;
+	let db = world.db.system("fill the queue in a test");
+	let pool = RewardPoolRow::query().first(&db).await.unwrap().unwrap();
+	let before = chrono::Utc::now() - chrono::Duration::days(1);
+	for index in 0..MANY {
+		for (status, held) in [("pending_review", false), ("verified", true)] {
+			let attempt = NewAttempt {
+				action_id: pool.action_id,
+				participant_id: gone.account(),
+				period_key: format!("{status}-{index}"),
+				idempotency_key: format!("{status}-{index}"),
+				status: status.to_owned(),
+				verification_score: None,
+				rejection_code: None,
+				reward_outcome: None,
+				submitted_at: Some(before),
+				verified_at: None,
+			}
+			.insert(&db)
+			.await
+			.unwrap();
+			if held {
+				hold_payout(&db, &pool, &attempt, index, before).await;
+			}
+		}
+	}
+	let queue = async || {
+		world
+			.call(&rex.identity, ListReviewQueue {})
+			.await
+			.unwrap()
+			.len()
+	};
+	assert_eq!(queue().await, 0, "the oldest hundred have no proof");
+	NewAccountClosureRow {
+		account_id: gone.account(),
+	}
+	.insert(&db)
+	.await
+	.unwrap();
+	assert_eq!(queue().await, 2);
+	hold_payout_of_ada(&world, &rex, &db).await;
+	assert_eq!(queue().await, 2);
+}
+
+/// Ada's reward is held because its threshold was lowered after a reviewer
+/// accepted the proof.
+async fn hold_payout_of_ada(world: &World, rex: &Person, db: &Db) {
+	for proof in world.call(&rex.identity, ListReviewQueue {}).await.unwrap() {
+		world
+			.call(&rex.identity, review(&proof.id, true, "It is there."))
+			.await
+			.unwrap();
+	}
+	RewardPayoutRow::update()
+		.filter(|row| row.status.eq("awaitingWallet"))
+		.set(|row| row.status, "heldForReview".to_owned())
+		.run(db)
+		.await
+		.unwrap();
+}
+
+async fn hold_payout(
+	db: &Db,
+	pool: &RewardPoolRow,
+	attempt: &Attempt,
+	index: i64,
+	created_at: chrono::DateTime<chrono::Utc>,
+) {
+	NewRewardPayoutRow {
+		pool_id: pool.id,
+		attempt_id: attempt.id.uuid(),
+		account_id: attempt.participant_id.uuid(),
+		payout_index: 1_000 + index,
+		amount: pool.amount_per_payout,
+		status: "heldForReview".to_owned(),
+		action_title: "Photograph the river".to_owned(),
+		recipient_wallet: None,
+		release_signature: None,
+		person_accepted_at: None,
+		person_accepted_by: None,
+		payable_until: pool.refund_after,
+		release_tries: 0,
+		release_due_at: None,
+		last_error_code: None,
+		sent_signature: None,
+		sent_last_valid_height: None,
+		reported_at: None,
+		created_at,
+		updated_at: created_at,
+	}
+	.insert(db)
+	.await
+	.unwrap();
+}
+
 #[tokio::test]
 async fn proof_accepted_by_a_reviewer_who_left_is_looked_at_again_before_a_large_reward() {
 	let world = reviewed_world().await;
@@ -1041,7 +1244,10 @@ async fn a_wallet_first_hold_needs_another_granted_reviewer_and_keeps_its_recipi
 		accept(&rex).await,
 		Err(RewardsError::Conflict("reviewClosed"))
 	));
-	assert_eq!(sweep(&world).await, 1);
+	// This payout has no attempt whose proof the server's own job could check.
+	release_payout(&world.db, &world.rewards, payout.view.id)
+		.await
+		.unwrap();
 	let retry = RewardPayoutRow::get(&world.db, held.id).await.unwrap();
 	assert_eq!(retry.status, "releasing");
 	assert_eq!(retry.payout_index, held.payout_index);
@@ -1151,9 +1357,15 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 		.unwrap();
 	for row in rows {
 		assert_eq!(row.payout_index, 15);
+		assert!(row.release_signature.is_none());
+		if row.person_accepted_by.is_some() {
+			// Rex accepted the payout, but nobody the proof behind it.
+			assert_eq!(row.status, "heldForReview");
+			assert_eq!(row.release_tries, 0);
+			continue;
+		}
 		assert_eq!(row.recipient_wallet.as_ref(), Some(&wallet));
 		assert_eq!(row.status, "releasing");
-		assert!(row.release_signature.is_none());
 	}
 }
 

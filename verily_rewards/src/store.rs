@@ -824,6 +824,7 @@ async fn accept_locked(
 		payout.person_accepted_at = Some(now);
 		payout.person_accepted_by = Some(reviewer_id);
 	}
+	payout.release_due_at = None;
 	payout.status = if payout.recipient_wallet.is_some() {
 		name(&RewardPayoutStatus::Reserved)
 	} else {

@@ -950,7 +950,8 @@ pub async fn run_payout_recovery_sweep(db: &Db, backend: &BackendHandle) -> Resu
 
 /// The next payouts that are due and that nothing holds, the longest due
 /// first. While it isn't known whether an earlier release paid one, it is due
-/// whatever holds it, and also after its time to be paid. Releasing one checks all of this again under its lock.
+/// whatever holds it, and also after its time to be paid. Releasing one checks
+/// all of this again under its lock, and also who accepted its proof.
 async fn due_payouts(db: &Db) -> Result<Vec<Uuid>, DbError> {
 	let accounts = crate::serve::accounts_table(db.dialect());
 	let bind = match db.dialect() {
@@ -997,7 +998,7 @@ async fn send_payout(db: &Db, backend: &BackendHandle, id: Uuid) -> Result<(), D
 	let error = match verily_rewards::release_due_payout(
 		db,
 		&backend.0.rewards,
-		&crate::serve::moderation::StaffHolds,
+		&crate::serve::moderation::StaffDecisions,
 		id,
 	)
 	.await

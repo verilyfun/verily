@@ -378,6 +378,10 @@ impl PayoutGate for Shut {
 	async fn keeps(&self, _: &Tx, _: &RewardPayoutRow) -> Result<bool, DbError> {
 		Ok(true)
 	}
+
+	async fn proof_accepted(&self, _: &Tx, _: &RewardPayoutRow) -> Result<bool, RewardsError> {
+		unreachable!("it is kept back before")
+	}
 }
 
 /// Loses the answer to a first release, then holds the payout as `status` and

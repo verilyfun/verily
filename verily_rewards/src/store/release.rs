@@ -102,15 +102,23 @@ enum Claimed {
 }
 
 /// Says whether a payout has to wait for something that rewards don't know
-/// about, such as staff who look into its winner.
+/// about, such as staff who look into its winner. Both are asked in the
+/// transaction that claims the payout, right before it is sent.
 pub trait PayoutGate: Sync {
-	/// Asked in the transaction that claims the payout, right before it is
-	/// sent.
+	/// Whether anything keeps the payout back.
 	fn keeps(
 		&self,
 		tx: &Tx,
 		payout: &RewardPayoutRow,
 	) -> impl Future<Output = Result<bool, DbError>> + Send;
+
+	/// Whether a reviewer whose word still counts accepted each required proof
+	/// behind a large payout. It may not be the one who accepted the payout.
+	fn proof_accepted(
+		&self,
+		tx: &Tx,
+		payout: &RewardPayoutRow,
+	) -> impl Future<Output = Result<bool, RewardsError>> + Send;
 }
 
 /// Keeps nothing back.
@@ -119,6 +127,10 @@ struct OpenGate;
 impl PayoutGate for OpenGate {
 	async fn keeps(&self, _: &Tx, _: &RewardPayoutRow) -> Result<bool, DbError> {
 		Ok(false)
+	}
+
+	async fn proof_accepted(&self, _: &Tx, _: &RewardPayoutRow) -> Result<bool, RewardsError> {
+		Ok(true)
 	}
 }
 
@@ -372,13 +384,14 @@ async fn prepare(
 		payout.save(tx).await?;
 		return Ok(Claimed::Kept);
 	}
-	let accepted = has_review(tx, payout).await?;
-	if (parse_payout(&payout.status) == Some(RewardPayoutStatus::HeldForReview) && !accepted)
+	let needs_reviewer = parse_payout(&payout.status) == Some(RewardPayoutStatus::HeldForReview)
 		|| review_blocks_release(
 			owed.pool.amount_per_payout,
 			Some(rewards.review_threshold_atoms),
-			accepted,
-		) {
+			false,
+		);
+	if needs_reviewer && !(has_review(tx, payout).await? && gate.proof_accepted(tx, payout).await?)
+	{
 		return hold(tx, owed, Hold::Review).await;
 	}
 	// Also repair reservations made before linking updated waiting payouts.
@@ -761,10 +774,16 @@ async fn hold(tx: &Tx, mut owed: Owed, hold: Hold) -> Result<Claimed, RewardsErr
 			ReleaseCode::InvalidRecipient,
 		),
 	};
+	let now = Utc::now();
 	owed.payout.status = name(&status);
-	// Due as soon as the person or the wallet is there.
-	owed.payout.release_due_at = None;
-	owed.payout.updated_at = Utc::now();
+	owed.payout.release_due_at = match hold {
+		// Accepting it makes it due at once. A reviewer whose account was only
+		// disabled may also be back.
+		Hold::Review => Some(now + LEASE),
+		// Due as soon as the wallet is there.
+		Hold::Wallet => None,
+	};
+	owed.payout.updated_at = now;
 	owed.payout.save(tx).await?;
 	Ok(answered(&owed.payout, &owed.pool, failed(code, false)))
 }

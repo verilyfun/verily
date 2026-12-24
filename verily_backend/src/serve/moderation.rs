@@ -25,6 +25,7 @@ use verily_api::ModerationCaseDetail;
 use verily_api::ModerationCaseRow as ModerationCaseDto;
 use verily_api::ReportCategory;
 use verily_rewards::PayoutGate;
+use verily_rewards::RewardsError;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPayoutRow;
 use verily_rewards::schema::RewardPoolRow;
@@ -442,14 +443,15 @@ pub(crate) async fn is_attempt_held(
 	)
 }
 
-/// Keeps a payout back while staff hold its winner's account or their attempt.
-///
-/// Only what a person decided counts. A report alone doesn't, because the
-/// creator gets back what isn't paid in time and could file one. Neither does
-/// a hold on the action, which isn't the winner's fault.
-pub(crate) struct StaffHolds;
+/// What staff decided about a payout's winner, their attempt and its proof.
+pub(crate) struct StaffDecisions;
 
-impl PayoutGate for StaffHolds {
+impl PayoutGate for StaffDecisions {
+	/// Whether staff hold the winner's account or their attempt.
+	///
+	/// Only what a person decided counts. A report alone doesn't, because the
+	/// creator gets back what isn't paid in time and could file one. Neither
+	/// does a hold on the action, which isn't the winner's fault.
 	async fn keeps(&self, tx: &Tx, payout: &RewardPayoutRow) -> Result<bool, DbError> {
 		let decided = ["held", "removed", "appealed"];
 		ModerationCaseRow::query()
@@ -462,6 +464,22 @@ impl PayoutGate for StaffHolds {
 			})
 			.exists(tx)
 			.await
+	}
+
+	async fn proof_accepted(
+		&self,
+		tx: &Tx,
+		payout: &RewardPayoutRow,
+	) -> Result<bool, RewardsError> {
+		super::review::all_proof_accepted(tx, payout)
+			.await
+			.map_err(|error| {
+				if error.is_contended() {
+					return RewardsError::Contended;
+				}
+				tracing::error!(%error, id = %payout.id, "a payout's proof could not be read");
+				RewardsError::Store
+			})
 	}
 }
 
