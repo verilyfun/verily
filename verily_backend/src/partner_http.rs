@@ -14,7 +14,7 @@ use std::time::Instant;
 use crate::schema::VerilyAppLinkRow;
 use crate::webhook::WebhookKeys;
 use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use chrono::Utc;
 use ed25519_dalek::Signer;
 use ed25519_dalek::SigningKey;
@@ -78,11 +78,18 @@ pub struct ReceiptSigner {
 }
 
 impl ReceiptSigner {
+	const DEVELOPMENT_SEED: [u8; 32] = [0x56; 32];
+	// Decoded public default from [profiles.test] in monosecret.toml.
+	const TEST_SEED: [u8; 32] = *b"public-test-only-receipt-seed-00";
+
 	/// Deterministic development signer for debug/test hosts without secrets.
 	#[must_use]
 	pub fn development() -> Self {
-		let seed = [0x56_u8; 32];
-		Self::from_seed("verily-dev-ed25519-1".to_owned(), seed, Vec::new())
+		Self::from_seed(
+			"verily-dev-ed25519-1".to_owned(),
+			Self::DEVELOPMENT_SEED,
+			Vec::new(),
+		)
 	}
 
 	/// Builds a signer from a 32-byte Ed25519 seed (e.g. decoded from
@@ -100,26 +107,34 @@ impl ReceiptSigner {
 		}
 	}
 
-	/// Resolves from `VERILY_RECEIPT_SIGNING_PRIVATE_KEY` (base64url 32-byte seed).
-	/// Returns `None` when unset so release builds can fail closed if needed.
-	#[must_use]
-	pub fn from_env() -> Option<Self> {
-		let env_map: std::collections::HashMap<String, String> = std::env::vars().collect();
-		Self::from_env_map(&env_map)
-	}
-
-	/// Resolves from an explicit environment map (for deterministic startup & tests).
-	#[must_use]
-	pub fn from_env_map(env_map: &std::collections::HashMap<String, String>) -> Option<Self> {
-		let raw = env_map.get("VERILY_RECEIPT_SIGNING_PRIVATE_KEY")?;
-		let bytes = URL_SAFE_NO_PAD.decode(raw.trim().as_bytes()).ok()?;
-		let seed: [u8; 32] = bytes.try_into().ok()?;
-		let kid = env_map
-			.get("VERILY_RECEIPT_SIGNING_KEY_ID")
-			.map(|s| s.trim().to_owned())
-			.filter(|s| !s.is_empty())
-			.unwrap_or_else(|| "verily-ed25519-1".to_owned());
-		Some(Self::from_seed(kid, seed, Vec::new()))
+	/// The signer `VERILY_RECEIPT_SIGNING_PRIVATE_KEY` names: a 32-byte seed in
+	/// any base64 form, since secret managers write the padded one.
+	///
+	/// Unset is `None`, and no receipts are signed. A value that is set but
+	/// cannot be used is an error, so a server never drops receipts silently.
+	pub(crate) fn configured(
+		env_map: &std::collections::HashMap<String, String>,
+		production: bool,
+	) -> Result<Option<Self>, &'static str> {
+		let value = |name: &str| {
+			env_map
+				.get(name)
+				.map(|value| value.trim())
+				.filter(|value| !value.is_empty())
+		};
+		let Some(raw) = value("VERILY_RECEIPT_SIGNING_PRIVATE_KEY") else {
+			return Ok(None);
+		};
+		let seed: [u8; 32] = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
+			.iter()
+			.find_map(|engine| engine.decode(raw).ok())
+			.and_then(|bytes| bytes.try_into().ok())
+			.ok_or("VERILY_RECEIPT_SIGNING_PRIVATE_KEY must encode exactly 32 bytes in base64")?;
+		if production && (seed == Self::DEVELOPMENT_SEED || seed == Self::TEST_SEED) {
+			return Err("VERILY_RECEIPT_SIGNING_PRIVATE_KEY must not use a public default");
+		}
+		let kid = value("VERILY_RECEIPT_SIGNING_KEY_ID").unwrap_or("verily-ed25519-1");
+		Ok(Some(Self::from_seed(kid.to_owned(), seed, Vec::new())))
 	}
 
 	/// Signs a compact `EdDSA` (Ed25519) JWS over `claims`.
