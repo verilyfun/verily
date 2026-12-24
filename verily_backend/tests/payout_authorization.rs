@@ -10,11 +10,12 @@ use verily_backend::jobs::run_payout_recovery_sweep;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::Reviewer;
-use verily_rewards::ops::{AcceptPayoutReview, CreateWalletLinkChallenge, LinkPayoutWallet};
+use verily_rewards::RewardsError;
+use verily_rewards::ops::{CreateWalletLinkChallenge, LinkPayoutWallet};
 use verily_rewards::schema::{
 	PayoutWalletRow, RewardPayoutRow, RewardPoolRow, WalletLinkChallengeRow,
 };
-use verily_rewards::store::{release_payout, reserve_payout};
+use verily_rewards::store::{accept_review, release_payout, reserve_payout};
 use verily_shared::RewardPayoutStatus;
 
 async fn reserve(world: &World, owner: &Person) -> RewardPayoutRow {
@@ -246,27 +247,26 @@ async fn acceptance_requires_an_active_granted_reviewer_other_than_the_owner() {
 	let reviewer = world.person("reviewer@example.com").await;
 	let former = world.person("former@example.com").await;
 	let payout = reserve(&world, &owner).await;
-	let accept = || AcceptPayoutReview {
-		payout_id: payout.id.uuid().to_string(),
+	let accept = async |person: &Person| {
+		accept_review(&world.db, person.account().uuid(), payout.id.uuid()).await
 	};
 	world.grant_reviewer(&owner).await;
 	world.grant_reviewer(&former).await;
 	close(&world, &former).await;
 
-	assert_unauthorized(world.call(&world.anonymous(), accept()).await);
-	assert_unauthorized(world.call(&owner.identity, accept()).await);
-	assert_unauthorized(world.call(&reviewer.identity, accept()).await);
-	assert_forbidden(
-		world.call(&former.identity, accept()).await,
-		"accountClosed",
-	);
+	for person in [&owner, &reviewer, &former] {
+		assert!(matches!(
+			accept(person).await,
+			Err(RewardsError::Unauthorized)
+		));
+	}
 	let held = RewardPayoutRow::get(&world.db, payout.id).await.unwrap();
 	assert_eq!(held.status, "heldForReview");
 	assert!(held.person_accepted_at.is_none());
 	assert!(held.person_accepted_by.is_none());
 
 	world.grant_reviewer(&reviewer).await;
-	let accepted = world.call(&reviewer.identity, accept()).await.unwrap();
+	let accepted = accept(&reviewer).await.unwrap();
 	assert_eq!(accepted.status, RewardPayoutStatus::AwaitingWallet);
 	let stored = RewardPayoutRow::get(&world.db, payout.id).await.unwrap();
 	assert_eq!(stored.person_accepted_by, Some(reviewer.account().uuid()));
@@ -282,13 +282,13 @@ async fn release_rechecks_the_grant_and_reviewer_account_after_acceptance() {
 	let link = signed_link(&world, &owner).await;
 	world.call(&owner.identity, link).await.unwrap();
 	let payout = reserve(&world, &owner).await;
-	let accept = || AcceptPayoutReview {
-		payout_id: payout.id.uuid().to_string(),
+	let accept = async |person: &Person| {
+		accept_review(&world.db, person.account().uuid(), payout.id.uuid()).await
 	};
 	for reason in ["revoked", "closed", "disabled"] {
 		let reviewer = world.person(&format!("{reason}@example.com")).await;
 		world.grant_reviewer(&reviewer).await;
-		let accepted = world.call(&reviewer.identity, accept()).await.unwrap();
+		let accepted = accept(&reviewer).await.unwrap();
 		assert_eq!(accepted.status, RewardPayoutStatus::Reserved);
 		match reason {
 			"revoked" => {

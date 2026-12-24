@@ -11,7 +11,7 @@
 use leptoskit_db::Context;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
-use verily_shared::{PayoutWalletLinkChallengeView, PayoutWalletView, RewardPayoutView};
+use verily_shared::{PayoutWalletLinkChallengeView, PayoutWalletView};
 
 use crate::config::Rewards;
 use crate::store::{self, RewardsError};
@@ -19,18 +19,6 @@ use crate::store::{self, RewardsError};
 /// Reward settings for the signed-in request.
 #[derive(Clone)]
 pub struct RewardsHandle(pub std::sync::Arc<Rewards>);
-
-/// Records a reviewer's acceptance. The reviewer cannot be the participant.
-#[rpc::mutation]
-pub async fn accept_payout_review(
-	cx: &rpc::MutationCx,
-	payout_id: String,
-) -> rpc::Result<RewardPayoutView> {
-	let reviewer = active_caller(cx).await?;
-	store::accept_review(cx.tx(), reviewer, parse_uuid(&payout_id)?)
-		.await
-		.map_err(into_rpc)
-}
 
 /// The text a wallet signs. Signing does not move funds.
 #[rpc::mutation]
@@ -73,12 +61,6 @@ fn caller(context: &Context) -> Result<Uuid, rpc::Error> {
 		.actor()
 		.map(|actor| actor.uuid())
 		.ok_or_else(|| rpc::Error::unauthorized("sign in"))
-}
-
-fn parse_uuid(value: &str) -> Result<Uuid, rpc::Error> {
-	value
-		.parse()
-		.map_err(|_| rpc::Error::invalid("invalidRequest"))
 }
 
 /// A rewards failure as the caller hears it: a stable code, no store details.

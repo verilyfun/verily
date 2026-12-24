@@ -168,9 +168,12 @@ sequenceDiagram
   ended the pool, its `expires_at` is the server's own clock and is not compared
   with the escrow's. Every other term must still match.
 - **Release is a durable, idempotent job.** Every try of a payout sends the
-  same index, and the escrow pays an index once, so a retry never pays twice.
-  Once an index is set, the job settles the payout from the bitmap. Only the
-  server sends payouts: no public operation does. See
+  same index, and an escrow pays an index once. That alone doesn't make a retry
+  safe, because the creator may have opened the same escrow again. So a try
+  first looks for the release that the one before it signed, and signs another
+  one only when that one paid nothing and never will. Once an index is set, the
+  job settles the payout from the bitmap. Only the server sends payouts: no
+  public operation does. See
   [When a payout is tried again](#when-a-payout-is-tried-again).
 - **One escrow per pool row.** Closing removes the escrow account, so the same
   creator and pool id can open a fresh escrow with an empty bitmap. The server
@@ -185,7 +188,9 @@ sequenceDiagram
 - **No wallet, no loss.** A verified participant without a linked wallet keeps
   a reserved payout; it is released when they link one, until the refund
   window opens. An account that is closed or disabled later is still paid what
-  it won, to the wallet it linked before.
+  it won, to the wallet it linked before. A large payout is an exception: what a
+  reviewer accepted before is still paid, but nobody reviews the proof of an
+  account that has closed, so what still waits for a reviewer isn't.
 - **Valuable payouts need a person.** A payout above the review threshold
   (`VERILY_REWARD_REVIEW_THRESHOLD_ATOMS`) is only released on proof a person accepted. An attempt that would
   win one waits for a reviewer before anything is reserved, even when every
@@ -386,8 +391,9 @@ After a failure that can pass by itself (`yes` in the table above), the payout
 stays `releasing` and the wait doubles from one minute up to an hour. Any other
 failure makes it `failed`. It is still tried once a day, because someone may
 have thawed an account or corrected a setting. An escrow that is closed for good
-ends the tries, and so does `refund_after`. Only a release that was already sent
-is still looked for after that date.
+ends the tries, and so does `refund_after`. The winner then sees the reward as
+expired. Only a release that was already signed is still looked for after that
+date, and until it is settled the reward isn't shown as expired.
 
 The log has a warning for each failed try, and an error (`a payout needs
 attention`) for a failure that someone has to repair, or from the sixth try on.

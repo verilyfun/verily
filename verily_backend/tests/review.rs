@@ -47,7 +47,8 @@ use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::Reviewer;
 use verily_backend::schema::RewardPayoutRow;
 use verily_backend::schema::RewardPoolRow;
-use verily_rewards::ops::AcceptPayoutReview;
+use verily_rewards::RewardsError;
+use verily_rewards::store::accept_review;
 use verily_rewards::store::release_payout;
 use verily_rewards::store::reserve_payout;
 use verily_shared::RewardPayoutStatus;
@@ -786,6 +787,48 @@ async fn a_large_payout_goes_to_another_reviewer_when_the_first_one_leaves() {
 }
 
 #[tokio::test]
+async fn proof_accepted_by_a_reviewer_who_left_is_looked_at_again_before_a_large_reward() {
+	let world = reviewed_world().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	world.grant_reviewer(&rex).await;
+	world.grant_reviewer(&moe).await;
+	pending_attempt(&world, &ada, "Westminster").await;
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	world
+		.call(&rex.identity, review(&queue[0].id, true, "It is there."))
+		.await
+		.unwrap();
+	// The role is still theirs, but the account is not.
+	NewAccountClosureRow {
+		account_id: rex.account(),
+	}
+	.insert(&world.db.system("close a reviewer in a test"))
+	.await
+	.unwrap();
+	world
+		.call(&moe.identity, review(&queue[1].id, true, "It is there."))
+		.await
+		.unwrap();
+	assert_eq!(status(&world, &ada).await, AttemptStatus::PendingReview);
+	let again = world.call(&moe.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(again.len(), 1);
+	assert_eq!(again[0].id, queue[0].id);
+	assert_eq!(again[0].reason, "payout_review");
+	assert!(!again[0].accept_only);
+	world
+		.call(&moe.identity, review(&again[0].id, true, "I agree."))
+		.await
+		.unwrap();
+	assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
+	let payout = RewardPayoutRow::query().one(&world.db).await.unwrap();
+	assert_eq!(payout.status, "awaitingWallet");
+	assert_eq!(payout.person_accepted_by, Some(moe.account().uuid()));
+}
+
+#[tokio::test]
 async fn a_payout_held_by_a_lower_threshold_only_needs_a_reviewer_to_accept_it() {
 	let world = world().await;
 	world.seed().await;
@@ -822,10 +865,31 @@ async fn a_payout_held_by_a_lower_threshold_only_needs_a_reviewer_to_accept_it()
 			.is_empty()
 	);
 
-	// Once it can no longer be paid, there is nothing left to accept.
+	// The photo stays for as long as somebody still has to see it, and no
+	// longer. Creators can end a reward early, which moves the pool's date only.
+	let retain = async || {
+		verily_backend::jobs::run_evidence_retention_sweep_at(
+			&world.db,
+			&world.backend,
+			chrono::Utc::now() + chrono::Duration::days(8),
+		)
+		.await
+		.unwrap()
+	};
 	row.status = "heldForReview".to_owned();
-	row.payable_until = chrono::Utc::now();
 	row.save(&db).await.unwrap();
+	assert_eq!(retain().await, 0);
+	let mut pool = RewardPoolRow::get(&db, row.pool_id).await.unwrap();
+	pool.status = "ended".to_owned();
+	pool.refund_after = chrono::Utc::now();
+	pool.save(&db).await.unwrap();
+	assert_conflict(
+		world
+			.call(&rex.identity, review(&queue[1].id, true, "Too late."))
+			.await,
+		"reviewClosed",
+	);
+	assert_eq!(retain().await, 1);
 	assert!(
 		world
 			.call(&rex.identity, ListReviewQueue {})
@@ -864,11 +928,15 @@ async fn a_wallet_first_hold_needs_another_granted_reviewer_and_keeps_its_recipi
 	.unwrap();
 	let wallet = link(&world, &ada, 8).await;
 	link(&world, &ada, 9).await;
-	let accept = || AcceptPayoutReview {
-		payout_id: payout.view.id.to_string(),
+	let accept = async |person: &Person| {
+		accept_review(&world.db, person.account().uuid(), payout.view.id).await
 	};
-	assert_unauthorized(world.call(&ada.identity, accept()).await);
-	assert_unauthorized(world.call(&rex.identity, accept()).await);
+	for person in [&ada, &rex] {
+		assert!(matches!(
+			accept(person).await,
+			Err(RewardsError::Unauthorized)
+		));
+	}
 	assert_eq!(sweep(&world).await, 0);
 	let mut held = RewardPayoutRow::query().one(&world.db).await.unwrap();
 	assert_eq!(held.status, "heldForReview");
@@ -883,10 +951,13 @@ async fn a_wallet_first_hold_needs_another_granted_reviewer_and_keeps_its_recipi
 		.await
 		.unwrap();
 	assert_eq!(blocked.payout.status, RewardPayoutStatus::HeldForReview);
-	let ready = world.call(&rex.identity, accept()).await.unwrap();
+	let ready = accept(&rex).await.unwrap();
 	assert_eq!(ready.status, RewardPayoutStatus::Reserved);
 	assert_eq!(ready.recipient_wallet, Some(wallet));
-	assert_conflict(world.call(&rex.identity, accept()).await, "reviewClosed");
+	assert!(matches!(
+		accept(&rex).await,
+		Err(RewardsError::Conflict("reviewClosed"))
+	));
 	assert_eq!(sweep(&world).await, 1);
 	let retry = RewardPayoutRow::get(&world.db, held.id).await.unwrap();
 	assert_eq!(retry.status, "releasing");

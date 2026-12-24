@@ -10,7 +10,7 @@ use super::*;
 use crate::config::{RunMode, secrets_from_pairs};
 use crate::gateway::{PlantedGateway, RawAccount};
 use crate::schema::NewPayoutWalletRow;
-use crate::store::{create_action, reserve_payout};
+use crate::store::{create_action, list_payouts, reserve_payout};
 
 fn address(byte: u8) -> String {
 	Address::from_bytes([byte; 32]).to_string()
@@ -98,6 +98,13 @@ pub(super) async fn claimed(db: &Db, rewards: &Rewards, payout: &RewardPayoutRow
 		Claimed::Kept => panic!("an open gate keeps nothing back"),
 		Claimed::Look(_) => panic!("nothing was sent before"),
 	}
+}
+
+/// What its winner sees.
+async fn shown(db: &Db, payout: &RewardPayoutRow) -> RewardPayoutStatus {
+	let payouts = list_payouts(db, payout.account_id).await.unwrap();
+	assert_eq!(payouts.len(), 1);
+	payouts[0].status
 }
 
 async fn settled(db: &Db, claim: &Claim, outcome: &ReleaseOutcome) -> ReleaseReport {
@@ -262,8 +269,11 @@ async fn an_escrow_that_is_closed_for_good_ends_the_tries() {
 	// Not final yet, so it is looked at again.
 	let claim = claimed(&db, &rewards, &payout).await;
 	settled(&db, &claim, &failed(ReleaseCode::EscrowClosed, true)).await;
+	assert_eq!(shown(&db, &payout).await, RewardPayoutStatus::Releasing);
 	let claim = claimed(&db, &rewards, &payout).await;
 	settled(&db, &claim, &failed(ReleaseCode::EscrowClosed, false)).await;
+	// Its winner isn't told that the server keeps trying.
+	assert_eq!(shown(&db, &payout).await, RewardPayoutStatus::Expired);
 	let row = stored(&db, &payout).await;
 	assert_eq!((row.status.as_str(), row.release_due_at), ("failed", None));
 	assert_eq!(row.last_error_code.as_deref(), Some("escrow_closed"));
@@ -278,6 +288,27 @@ async fn an_escrow_that_is_closed_for_good_ends_the_tries() {
 		));
 	}
 	assert_eq!(stored(&db, &payout).await.release_tries, 2);
+}
+
+#[tokio::test]
+async fn a_payout_nobody_can_send_any_more_is_shown_as_expired() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (_, payout) = owed(&db).await;
+	assert_eq!(shown(&db, &payout).await, RewardPayoutStatus::Reserved);
+	let mut pool = RewardPoolRow::get(&db, payout.pool_id).await.unwrap();
+	pool.refund_after = Utc::now() - Duration::minutes(1);
+	pool.save(&db).await.unwrap();
+	assert_eq!(shown(&db, &payout).await, RewardPayoutStatus::Expired);
+
+	// A release that was signed may have paid it.
+	let mut row = stored(&db, &payout).await;
+	row.sent_signature = Some("signed".to_owned());
+	row.save(&db).await.unwrap();
+	assert_eq!(shown(&db, &payout).await, RewardPayoutStatus::Reserved);
+	row.sent_signature = None;
+	row.status = name(&RewardPayoutStatus::Released);
+	row.save(&db).await.unwrap();
+	assert_eq!(shown(&db, &payout).await, RewardPayoutStatus::Released);
 }
 
 #[tokio::test]

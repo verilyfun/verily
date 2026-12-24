@@ -41,7 +41,10 @@ use crate::schema::{
 
 mod release;
 
-pub use release::{PayoutGate, ReleaseReport, postpone_payout, release_due_payout, release_payout};
+pub use release::{
+	PayoutGate, ReleaseReport, postpone_payout, release_due_payout, release_payout,
+	waits_for_review,
+};
 
 /// A payout index that will not be replaced on retry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -982,10 +985,17 @@ pub async fn list_payouts(
 		.order_by(|row| row.created_at.desc())
 		.all(connection)
 		.await?;
+	let now = Utc::now();
 	let mut views = Vec::with_capacity(payouts.len());
 	for payout in payouts {
 		let pool = RewardPoolRow::get(connection, payout.pool_id).await?;
-		views.push(payout_view(&payout, &pool));
+		let mut view = payout_view(&payout, &pool);
+		// The row says why it wasn't paid. Its winner needs to know that nobody
+		// is trying any more.
+		if release::is_over(&payout, &pool, now) {
+			view.status = RewardPayoutStatus::Expired;
+		}
+		views.push(view);
 	}
 	Ok(views)
 }
