@@ -12,7 +12,15 @@ pub(crate) fn button(name: &str) -> Finder {
 	Finder::aria_role(Role::Button, name)
 }
 
-pub(crate) fn tester(mut render: impl FnMut() -> Element + 'static) -> WidgetTester {
+pub(crate) fn tester(render: impl FnMut() -> Element + 'static) -> WidgetTester {
+	tester_with_height(render, 1000.0)
+}
+
+/// For a page longer than a phone's screen, whose end a test has to reach.
+pub(crate) fn tester_with_height(
+	mut render: impl FnMut() -> Element + 'static,
+	height: f32,
+) -> WidgetTester {
 	install();
 	let owner = Owner::new();
 	let shared = crate::Shared::new();
@@ -28,7 +36,7 @@ pub(crate) fn tester(mut render: impl FnMut() -> Element + 'static) -> WidgetTes
 			})
 		},
 		390.0,
-		1000.0,
+		height,
 	)
 	.unwrap()
 }

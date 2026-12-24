@@ -34,12 +34,32 @@ pub(super) fn listen(navigation: Navigation) {
 	});
 }
 
+#[cfg_attr(
+	not(target_arch = "wasm32"),
+	allow(dead_code, reason = "only a phone receives links")
+)]
 pub(super) fn deliver(navigation: &Navigation, url: &str, mode: OpenMode) {
 	if let Some(route) = destination(url) {
 		match mode {
 			OpenMode::Replace => navigation.replace(route),
 			OpenMode::Navigate => navigation.navigate(route),
 		}
+	}
+}
+
+/// The request in a code the person scanned inside the app. An agent's code
+/// names the server it is connected to, which can be any address, so accept
+/// the one this build talks to as well. Nothing else a code says is followed.
+pub(super) fn scanned(code: &str, origin: Option<&str>) -> Option<crate::Approve> {
+	let code = code.trim();
+	let path = origin.and_then(|origin| code.strip_prefix(origin)?.strip_prefix('/'));
+	let route = match path {
+		Some(path) => destination(&format!("verily://{path}")),
+		None => destination(code),
+	};
+	match route? {
+		Route::Approve(request) => Some(request),
+		_ => None,
 	}
 }
 
@@ -68,6 +88,9 @@ fn destination(url: &str) -> Option<Route> {
 		"r" => Some(Route::VerifyRequest(crate::VerifyRequest {
 			request: id.into(),
 		})),
+		"approve" => Some(crate::Approve { request: id.into() })
+			.filter(crate::Approve::valid)
+			.map(Route::Approve),
 		_ => None,
 	}
 }
@@ -106,6 +129,7 @@ mod tests {
 			"actions/act_123",
 			"actions/hill-walk-0123abcd",
 			"r/req_99",
+			"approve/6f9619ff-8b86-4d01-b42d-00cf4fc964ff",
 			"link?app=demo&redirect_uri=demo%3A%2F%2Fcb%3Fx%3Da%252Fb%26y%3D2&state=a%2Bb+c",
 		] {
 			for origin in ["verily://", "https://verily.fun/"] {
@@ -137,6 +161,9 @@ mod tests {
 			"verily://r/one#fragment",
 			"verily://r/one?return_to=//other.test",
 			"verily://sign-in?return_to=//other.test",
+			"verily://approve/one",
+			"verily://approve/6f9619ff-8b86-4d01-b42d-00cf4fc964ff/confirm",
+			"verily://approve/6f9619ff-8b86-4d01-b42d-00cf4fc964ff?confirm=1",
 			"verily://link/other?app=a&redirect_uri=demo://cb",
 			"verily://link?app=a",
 			"verily://link?app=a&redirect_uri=demo://cb&redirect%5Furi=demo://cb",
@@ -146,6 +173,33 @@ mod tests {
 			assert!(destination(url).is_none());
 		}
 		assert!(destination(&format!("verily://r/{}", "a".repeat(129))).is_none());
+	}
+
+	#[test]
+	fn a_scan_opens_only_a_request_on_this_apps_own_server() {
+		const ID: &str = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+		let origin = Some("https://app.example.com");
+		for code in [
+			format!("https://app.example.com/approve/{ID}"),
+			format!("https://verily.fun/approve/{ID}"),
+			format!(" verily://approve/{ID}\n"),
+		] {
+			assert_eq!(scanned(&code, origin).unwrap().request, ID, "{code}");
+		}
+		for code in [
+			format!("https://app.example.com.evil.test/approve/{ID}"),
+			format!("https://app.example.com@evil.test/approve/{ID}"),
+			format!("https://evil.test/approve/{ID}"),
+			format!("https://app.example.com//approve/{ID}"),
+			format!("https://app.example.com/approve/{ID}?next=//evil.test"),
+			"https://app.example.com/actions/one".into(),
+			"verily://r/one".into(),
+			"vqr_aB9-T_f2AZh6cs-xNgp9UVa2".into(),
+			String::new(),
+		] {
+			assert!(scanned(&code, origin).is_none(), "{code}");
+		}
+		assert!(scanned(&format!("https://app.example.com/approve/{ID}"), None).is_none());
 	}
 
 	#[test]
