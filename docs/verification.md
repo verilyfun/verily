@@ -127,13 +127,16 @@ stateDiagram-v2
   after it is stored. Without a model or a local check only a person can
   answer, so the attempt goes straight to `pendingReview`.
 - **The check.** The worker checks two recordings at a time, on a queue of
-  their own that keeps at most 16 in line, and settles the attempt in the same
-  transaction as its decision. The app asks for the answer every three seconds
+  their own that keeps at most 16 in line, oldest first, and settles the attempt
+  in the same transaction as its decision. A check that ends without a decision
+  of its own, because a person decided first or the proof can't be checked,
+  settles the attempt too. The app asks for the answer every three seconds
   while the person waits on the result, and the attempt finishes without them
   too.
 - **Recovery.** Every five minutes a sweep retries checks that failed or whose
   server stopped, up to three tries, and checks recordings whose sender never
-  completed the attempt. A check may take ten minutes, and counts as abandoned
+  completed the attempt. It runs on the same queue, so it never adds a third
+  check. A check may take ten minutes, and counts as abandoned
   after twelve. After the last try, or once a safety hold is lifted,
   it hands a `verifying` attempt to a person. The proof is never lost.
 
