@@ -8,10 +8,12 @@ use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Column;
 use leptoskit_db::Connection;
+use leptoskit_db::DbError;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
 use leptoskit_db::Table;
+use leptoskit_db::Tx;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
@@ -22,6 +24,7 @@ use verily_api::ModerationAuditItem;
 use verily_api::ModerationCaseDetail;
 use verily_api::ModerationCaseRow as ModerationCaseDto;
 use verily_api::ReportCategory;
+use verily_rewards::PayoutGate;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPayoutRow;
 use verily_rewards::schema::RewardPoolRow;
@@ -439,25 +442,27 @@ pub(crate) async fn is_attempt_held(
 	)
 }
 
-/// Whether a payout has to wait for staff. Only what a person decided about
-/// its winner or their attempt counts. A report alone doesn't, because the
+/// Keeps a payout back while staff hold its winner's account or their attempt.
+///
+/// Only what a person decided counts. A report alone doesn't, because the
 /// creator gets back what isn't paid in time and could file one. Neither does
 /// a hold on the action, which isn't the winner's fault.
-pub(crate) async fn is_payout_held(
-	connection: &impl Read,
-	payout: &RewardPayoutRow,
-) -> Result<bool, leptoskit_db::DbError> {
-	let decided = ["held", "removed", "appealed"];
-	ModerationCaseRow::query()
-		.filter(|row| {
-			row.status.in_list(decided)
-				& ((row.target_kind.eq("account")
-					& row.target_id.eq(payout.account_id.to_string()))
-					| (row.target_kind.eq("attempt")
-						& row.target_id.eq(payout.attempt_id.to_string())))
-		})
-		.exists(connection)
-		.await
+pub(crate) struct StaffHolds;
+
+impl PayoutGate for StaffHolds {
+	async fn keeps(&self, tx: &Tx, payout: &RewardPayoutRow) -> Result<bool, DbError> {
+		let decided = ["held", "removed", "appealed"];
+		ModerationCaseRow::query()
+			.filter(|row| {
+				row.status.in_list(decided)
+					& ((row.target_kind.eq("account")
+						& row.target_id.eq(payout.account_id.to_string()))
+						| (row.target_kind.eq("attempt")
+							& row.target_id.eq(payout.attempt_id.to_string())))
+			})
+			.exists(tx)
+			.await
+	}
 }
 
 async fn check_overturn(

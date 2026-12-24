@@ -177,6 +177,12 @@ pub struct RewardPayoutRow {
 	/// Why the last try did not pay. Unset while a try is under way.
 	#[db(max_len = 64)]
 	pub last_error_code: Option<String>,
+	/// Signature of the release that was last about to be sent, stored before
+	/// it was. Nothing else is sent until what became of it is known.
+	#[db(max_len = 128)]
+	pub sent_signature: Option<String>,
+	/// The block height after which that release can no longer land.
+	pub sent_last_valid_height: Option<i64>,
 	/// When a released payout was reported to the creator's partner Apps.
 	pub reported_at: Option<Timestamp>,
 	/// When the row was created.

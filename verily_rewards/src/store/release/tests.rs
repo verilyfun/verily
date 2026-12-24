@@ -16,13 +16,19 @@ fn address(byte: u8) -> String {
 	Address::from_bytes([byte; 32]).to_string()
 }
 
-/// A funded pool of two payouts, and one it owes to an account with a wallet.
+/// A payout owed on a chain without any accounts.
 async fn owed(db: &Db) -> (Rewards, RewardPayoutRow) {
 	let secrets = secrets_from_pairs([("VERILY_REWARD_REVIEW_THRESHOLD_ATOMS", "1000")]);
 	let rewards = Rewards::from_secrets(&secrets, RunMode::Test)
 		.unwrap()
 		.with_planted(PlantedGateway::new())
 		.unwrap();
+	let payout = owed_by(db, &rewards).await;
+	(rewards, payout)
+}
+
+/// A funded pool of two payouts, and one it owes to an account with a wallet.
+pub(super) async fn owed_by(db: &Db, rewards: &Rewards) -> RewardPayoutRow {
 	let creator = Uuid::new_v4();
 	let request = CreateActionDefinitionRequest {
 		action_key: "release".to_owned(),
@@ -48,7 +54,7 @@ async fn owed(db: &Db) -> (Rewards, RewardPayoutRow) {
 			refund_delay_days: 3,
 		}),
 	};
-	create_action(db, &rewards, creator, "Ada", &request)
+	create_action(db, rewards, creator, "Ada", &request)
 		.await
 		.unwrap();
 	let mut pool = RewardPoolRow::query().one(db).await.unwrap();
@@ -66,7 +72,7 @@ async fn owed(db: &Db) -> (Rewards, RewardPayoutRow) {
 	.unwrap();
 	reserve_payout(
 		db,
-		&rewards,
+		rewards,
 		pool.chain_pool_id,
 		Uuid::new_v4(),
 		account,
@@ -74,22 +80,22 @@ async fn owed(db: &Db) -> (Rewards, RewardPayoutRow) {
 	)
 	.await
 	.unwrap();
-	let payout = RewardPayoutRow::query().one(db).await.unwrap();
-	(rewards, payout)
+	RewardPayoutRow::query().one(db).await.unwrap()
 }
 
-async fn stored(db: &Db, payout: &RewardPayoutRow) -> RewardPayoutRow {
+pub(super) async fn stored(db: &Db, payout: &RewardPayoutRow) -> RewardPayoutRow {
 	RewardPayoutRow::get(db, payout.id).await.unwrap()
 }
 
-async fn claimed(db: &Db, rewards: &Rewards, payout: &RewardPayoutRow) -> Claim {
+pub(super) async fn claimed(db: &Db, rewards: &Rewards, payout: &RewardPayoutRow) -> Claim {
 	let claimed = db
-		.transaction(async |tx| claim(tx, rewards, payout.id.uuid(), Timing::Now).await)
+		.transaction(async |tx| claim(tx, rewards, &OpenGate, payout.id.uuid(), Timing::Now).await)
 		.await
 		.unwrap();
 	match claimed {
 		Claimed::Send(claim) => *claim,
 		Claimed::Answered(report) => panic!("nothing to send: {report:?}"),
+		Claimed::Kept => panic!("an open gate keeps nothing back"),
 	}
 }
 
@@ -167,7 +173,7 @@ async fn a_failure_says_why_and_when_and_a_payment_clears_both() {
 		assert!(due >= before + wait && due <= Utc::now() + wait, "{code:?}");
 	}
 
-	let early = release_due_payout(&db, &rewards, payout.id.uuid()).await;
+	let early = release_due_payout(&db, &rewards, &OpenGate, payout.id.uuid()).await;
 	assert!(matches!(early, Err(RewardsError::Conflict("payoutNotDue"))));
 	let claim = claimed(&db, &rewards, &payout).await;
 	settled(&db, &claim, &paid()).await;
@@ -246,6 +252,48 @@ async fn a_try_that_broke_off_waits_behind_the_others() {
 	settled(&db, &claim, &paid()).await;
 	postpone_payout(&db, payout.id.uuid()).await.unwrap();
 	assert_eq!(stored(&db, &payout).await.release_due_at, None);
+}
+
+#[tokio::test]
+async fn an_escrow_that_is_closed_for_good_ends_the_tries() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, payout) = owed(&db).await;
+	// Not final yet, so it is looked at again.
+	let claim = claimed(&db, &rewards, &payout).await;
+	settled(&db, &claim, &failed(ReleaseCode::EscrowClosed, true)).await;
+	let claim = claimed(&db, &rewards, &payout).await;
+	settled(&db, &claim, &failed(ReleaseCode::EscrowClosed, false)).await;
+	let row = stored(&db, &payout).await;
+	assert_eq!((row.status.as_str(), row.release_due_at), ("failed", None));
+	assert_eq!(row.last_error_code.as_deref(), Some("escrow_closed"));
+
+	for answer in [
+		release_payout(&db, &rewards, payout.id.uuid()).await,
+		release_due_payout(&db, &rewards, &OpenGate, payout.id.uuid()).await,
+	] {
+		assert!(matches!(
+			answer,
+			Err(RewardsError::Conflict("payoutClosed"))
+		));
+	}
+	assert_eq!(stored(&db, &payout).await.release_tries, 2);
+}
+
+#[tokio::test]
+async fn a_payout_that_is_kept_back_waits_and_is_not_tried() {
+	struct Shut;
+	impl PayoutGate for Shut {
+		async fn keeps(&self, _: &Tx, _: &RewardPayoutRow) -> Result<bool, DbError> {
+			Ok(true)
+		}
+	}
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, payout) = owed(&db).await;
+	let kept = release_due_payout(&db, &rewards, &Shut, payout.id.uuid()).await;
+	assert!(matches!(kept, Err(RewardsError::Conflict("payoutKept"))));
+	let row = stored(&db, &payout).await;
+	assert_eq!((row.status.as_str(), row.release_tries), ("reserved", 0));
+	assert!(row.release_due_at.unwrap() > Utc::now() + Duration::minutes(9));
 }
 
 #[test]

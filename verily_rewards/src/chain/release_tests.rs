@@ -137,14 +137,15 @@ impl Transport for &Node {
 	}
 }
 
-async fn release(node: &Node) -> ReleaseOutcome {
+async fn submission(node: &Node) -> Submission {
 	let signer = |seed| {
 		CustodySigner::Local(LocalKeypairSigner::from_keypair(Keypair::from_seed(
 			&[seed; 32],
 		)))
 	};
-	submit_and_confirm_release(
-		&Client::new(node, solana_kit_client::Limits::default()),
+	let client = Client::new(node, solana_kit_client::Limits::default());
+	let signed = sign_release(
+		&client,
 		program(),
 		Address::from_bytes([5; 32]),
 		Address::from_bytes([6; 32]),
@@ -152,10 +153,26 @@ async fn release(node: &Node) -> ReleaseOutcome {
 		Keypair::from_seed(&[33; 32]).address(),
 		0,
 		&PayoutSigners::new(signer(11), signer(22)),
+	)
+	.await
+	.unwrap_or_else(|outcome| panic!("not signed: {outcome:?}"));
+	assert_eq!(*node.sent.lock().unwrap(), 0, "signing sends nothing");
+	submit_and_confirm_release(
+		&client,
+		program(),
+		&signed,
 		Duration::from_millis(40),
 		Duration::from_millis(5),
 	)
 	.await
+}
+
+/// How a release that was sent went.
+async fn release(node: &Node) -> ReleaseOutcome {
+	match submission(node).await {
+		Submission::Sent(outcome) => outcome,
+		Submission::Refused(outcome) => panic!("it was sent: {outcome:?}"),
+	}
 }
 
 fn landed(err: &Value) -> Value {
@@ -312,7 +329,11 @@ async fn a_failed_simulation_names_its_reason_and_sends_nothing_more() {
 			statuses: Mutex::new(vec![landed(&Value::Null)]),
 			..Node::default()
 		};
-		assert_eq!(release(&node).await, failed(code, retryable), "{err}");
+		assert_eq!(
+			submission(&node).await,
+			Submission::Refused(failed(code, retryable)),
+			"{err}"
+		);
 		assert_eq!(*node.sent.lock().unwrap(), 1);
 	}
 }
@@ -416,4 +437,47 @@ async fn a_release_that_is_not_seen_is_unconfirmed_until_it_can_no_longer_land()
 		release(&failed_late).await,
 		failed(ReleaseCode::RefundWindowReached, false)
 	);
+}
+
+#[tokio::test]
+async fn a_later_try_finds_out_what_became_of_a_release() {
+	let trace = ReleaseTrace {
+		signature: Signature::from_bytes([8; 64]),
+		last_valid_block_height: LAST_HEIGHT,
+	};
+	let find = async |node: Node| {
+		find_release(
+			&Client::new(&node, solana_kit_client::Limits::default()),
+			trace,
+		)
+		.await
+	};
+	let mut processed = landed(&Value::Null);
+	processed["confirmationStatus"] = json!("processed");
+	for (status, found) in [
+		(landed(&Value::Null), EarlierRelease::Paid),
+		(processed, EarlierRelease::Pending),
+		(landed(&custom(1, 12)), EarlierRelease::Dead),
+		// Not seen, and it may still be on its way.
+		(Value::Null, EarlierRelease::Pending),
+	] {
+		let node = Node {
+			statuses: Mutex::new(vec![status.clone()]),
+			..Node::default()
+		};
+		assert_eq!(find(node).await, Ok(found), "{status}");
+	}
+	// The recent statuses no longer have it, but the history does.
+	for (history, found) in [
+		(landed(&Value::Null), EarlierRelease::Paid),
+		(landed(&custom(1, 12)), EarlierRelease::Dead),
+		(Value::Null, EarlierRelease::Dead),
+	] {
+		let node = Node {
+			height: LAST_HEIGHT + 1,
+			history: history.clone(),
+			..Node::default()
+		};
+		assert_eq!(find(node).await, Ok(found), "{history}");
+	}
 }

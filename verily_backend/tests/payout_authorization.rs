@@ -159,6 +159,34 @@ async fn a_payout_waits_while_staff_hold_its_winner_or_their_attempt() {
 }
 
 #[tokio::test]
+async fn a_payout_is_no_longer_tried_once_its_escrow_is_closed_for_good() {
+	let world = world().await;
+	let owner = world.person("owner@example.com").await;
+	let link = signed_link(&world, &owner).await;
+	world.call(&owner.identity, link).await.unwrap();
+	let payout = reserve(&world, &owner).await;
+	let db = world.db.system("fail a payout in a test");
+	for (code, picked_up) in [("escrow_mismatch", 1), ("escrow_closed", 0)] {
+		RewardPayoutRow::update()
+			.set(|row| row.status, "failed")
+			.set(|row| row.last_error_code, Some(code.to_owned()))
+			.set(|row| row.release_due_at, None)
+			.run(&db)
+			.await
+			.unwrap();
+		assert_eq!(
+			run_payout_recovery_sweep(&world.db, &world.backend)
+				.await
+				.unwrap(),
+			picked_up,
+			"{code}"
+		);
+	}
+	let row = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(row.release_tries, 1);
+}
+
+#[tokio::test]
 async fn acceptance_requires_an_active_granted_reviewer_other_than_the_owner() {
 	let mut rewards = planted_rewards();
 	rewards.review_threshold_atoms = 1;

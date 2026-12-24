@@ -494,10 +494,55 @@ pub async fn build_and_sign_release_transaction(
 	Ok((wire, fee_sig))
 }
 
-/// Fetches a fresh blockhash, signs, submits, and polls `ReleasePayout` until
-/// confirmed or finalized on chain. Never fakes a signature.
-#[allow(clippy::too_many_arguments)]
-pub async fn submit_and_confirm_release<T: Transport>(
+/// What finds a release on Solana again after it was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseTrace {
+	/// The transaction's signature.
+	pub signature: Signature,
+	/// The block height after which it can no longer land.
+	pub last_valid_block_height: u64,
+}
+
+/// A signed `ReleasePayout` transaction that has not been sent.
+pub struct SignedRelease {
+	wire: Vec<u8>,
+	trace: ReleaseTrace,
+}
+
+impl SignedRelease {
+	/// What to store before it is sent.
+	#[must_use]
+	pub const fn trace(&self) -> ReleaseTrace {
+		self.trace
+	}
+}
+
+/// How sending a release went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Submission {
+	/// The node proved that it was not sent, so it can't land any more.
+	Refused(ReleaseOutcome),
+	/// It was sent, or may have been.
+	Sent(ReleaseOutcome),
+}
+
+/// What became of a release that an earlier try sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EarlierRelease {
+	/// It paid.
+	Paid,
+	/// It may still land.
+	Pending,
+	/// It paid nothing, and it never will.
+	Dead,
+}
+
+/// Signs `ReleasePayout` for a fresh blockhash. Nothing is sent.
+#[allow(
+	clippy::too_many_arguments,
+	reason = "explicit Solana release accounts, payout index, and dual signers"
+)]
+pub async fn sign_release<T: Transport>(
 	client: &Client<T>,
 	program: Address,
 	mint: Address,
@@ -506,20 +551,11 @@ pub async fn submit_and_confirm_release<T: Transport>(
 	recipient_wallet: Address,
 	payout_index: u16,
 	signers: &PayoutSigners,
-	confirmation_timeout: Duration,
-	poll_interval: Duration,
-) -> ReleaseOutcome {
-	let recent = match fetch_recent_blockhash(client).await {
-		Ok(recent) => recent,
-		Err(failure) => {
-			return ReleaseOutcome::Failed {
-				code: failure.release_code(),
-				retryable: true,
-			};
-		}
-	};
-
-	let (wire_bytes, signature) = match build_and_sign_release_transaction(
+) -> Result<SignedRelease, ReleaseOutcome> {
+	let recent = fetch_recent_blockhash(client)
+		.await
+		.map_err(|failure| failed(failure.release_code(), true))?;
+	let (wire, signature) = build_and_sign_release_transaction(
 		program,
 		mint,
 		escrow,
@@ -530,31 +566,53 @@ pub async fn submit_and_confirm_release<T: Transport>(
 		recent.last_valid_block_height,
 		signers,
 	)
-	.await
-	{
-		Ok(pair) => pair,
-		Err(outcome) => return outcome,
-	};
+	.await?;
+	Ok(SignedRelease {
+		wire,
+		trace: ReleaseTrace {
+			signature,
+			last_valid_block_height: recent.last_valid_block_height,
+		},
+	})
+}
 
-	let Ok(signed_wire) = SignedWire::new(&wire_bytes) else {
-		return ReleaseOutcome::Failed {
-			code: ReleaseCode::ReleaseRejected,
-			retryable: false,
-		};
+/// Sends a signed release and polls until it is confirmed or finalized on
+/// chain. Never fakes a signature.
+pub async fn submit_and_confirm_release<T: Transport>(
+	client: &Client<T>,
+	program: Address,
+	release: &SignedRelease,
+	confirmation_timeout: Duration,
+	poll_interval: Duration,
+) -> Submission {
+	let Ok(wire) = SignedWire::new(&release.wire) else {
+		return Submission::Refused(failed(ReleaseCode::ReleaseRejected, false));
 	};
-
-	if let Some(refused) = send_release(client, signed_wire, program).await {
-		return refused;
+	if let Some(refused) = send_release(client, wire, program).await {
+		return Submission::Refused(refused);
 	}
-	await_release(
-		client,
-		signature,
-		recent.last_valid_block_height,
-		program,
-		confirmation_timeout,
-		poll_interval,
+	Submission::Sent(
+		await_release(
+			client,
+			release.trace,
+			program,
+			confirmation_timeout,
+			poll_interval,
+		)
+		.await,
 	)
-	.await
+}
+
+/// Finds out what became of a release that an earlier try sent.
+pub async fn find_release<T: Transport>(
+	client: &Client<T>,
+	trace: ReleaseTrace,
+) -> Result<EarlierRelease, ChainFailure> {
+	Ok(match look_up(client, trace).await.map_err(classify)? {
+		Some(Landing::Confirmed) => EarlierRelease::Paid,
+		Some(Landing::Waiting) => EarlierRelease::Pending,
+		Some(Landing::Failed(_)) | None => EarlierRelease::Dead,
+	})
 }
 
 /// Sends the signed release. `Some` means the node proved that it was not
@@ -590,21 +648,21 @@ async fn send_release<T: Transport>(
 	}
 }
 
-/// Asks for `signature` until it confirms, fails, can no longer land, or the
+/// Asks for a sent release until it confirms, fails, can no longer land, or the
 /// wait ends. An unknown outcome can be tried again: the escrow pays an index
 /// once.
 async fn await_release<T: Transport>(
 	client: &Client<T>,
-	signature: Signature,
-	last_valid_block_height: u64,
+	trace: ReleaseTrace,
 	program: Address,
 	confirmation_timeout: Duration,
 	poll_interval: Duration,
 ) -> ReleaseOutcome {
+	let signature = trace.signature;
 	let start = Instant::now();
 	loop {
 		// An endpoint that fails to answer says nothing about the transaction.
-		if let Ok(found) = look_up(client, signature, last_valid_block_height).await {
+		if let Ok(found) = look_up(client, trace).await {
 			let Some(status) = found else {
 				return failed(ReleaseCode::BlockhashExpired, true);
 			};
@@ -637,12 +695,16 @@ enum Landing {
 	Failed(TransactionFailure),
 }
 
-/// Looks for `signature`. `None` means that it never landed and no longer can.
+/// Looks for a sent release. `None` means that it never landed and no longer
+/// can.
 async fn look_up<T: Transport>(
 	client: &Client<T>,
-	signature: Signature,
-	last_valid_block_height: u64,
+	trace: ReleaseTrace,
 ) -> Result<Option<Landing>, solana_kit_client::Error> {
+	let ReleaseTrace {
+		signature,
+		last_valid_block_height,
+	} = trace;
 	if let Some(found) = signature_status(client, signature, false).await? {
 		return Ok(Some(found));
 	}
@@ -1148,7 +1210,7 @@ mod tests {
 			},
 			solana_kit_client::Limits::default(),
 		);
-		let outcome = submit_and_confirm_release(
+		let signed = sign_release(
 			&rpc,
 			program,
 			mint,
@@ -1157,13 +1219,21 @@ mod tests {
 			recipient_kp.address(),
 			0,
 			&signers,
+		)
+		.await
+		.unwrap_or_else(|outcome| panic!("not signed: {outcome:?}"));
+		assert_eq!(signed.trace().last_valid_block_height, 500);
+		let sent = submit_and_confirm_release(
+			&rpc,
+			program,
+			&signed,
 			Duration::from_secs(5),
 			Duration::from_millis(10),
 		)
 		.await;
-		match outcome {
-			ReleaseOutcome::Released { signature } => {
-				assert!(!signature.is_empty());
+		match sent {
+			Submission::Sent(ReleaseOutcome::Released { signature }) => {
+				assert_eq!(signature, signed.trace().signature.to_string());
 				assert!(!signature.starts_with("local-dev-"));
 			}
 			other => panic!("expected Released, got {other:?}"),

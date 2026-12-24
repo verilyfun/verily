@@ -35,7 +35,6 @@ use verily_rewards::ReleaseOutcome;
 use verily_rewards::ReleaseReport;
 use verily_rewards::RewardsError;
 use verily_rewards::schema::ActionRow;
-use verily_rewards::schema::RewardPayoutRow;
 use verily_rewards::schema::WalletLinkChallengeRow;
 use verily_shared::ActionLocalCheck;
 use verily_shared::ActionRequirementKind;
@@ -965,6 +964,7 @@ async fn due_payouts(db: &Db) -> Result<Vec<Uuid>, DbError> {
 			   AND (p.release_due_at IS NULL OR p.release_due_at <= {bind}1)
 			   AND pool.status IN ('funded', 'ended')
 			   AND p.payable_until > {bind}1 AND pool.refund_after > {bind}1
+			   AND NOT (p.status = 'failed' AND COALESCE(p.last_error_code, '') = 'escrow_closed')
 			   AND (p.recipient_wallet IS NOT NULL OR EXISTS (
 			       SELECT 1 FROM payout_wallets w WHERE w.account_id = p.account_id))
 			   AND (p.status <> 'heldForReview' OR EXISTS (SELECT 1 FROM reviewers r
@@ -991,21 +991,20 @@ async fn due_payouts(db: &Db) -> Result<Vec<Uuid>, DbError> {
 /// Tries one payout and logs how that went. A try that broke off waits behind
 /// the others, so it can't hold them up.
 async fn send_payout(db: &Db, backend: &BackendHandle, id: Uuid) -> Result<(), DbError> {
-	let postpone = async || {
-		verily_rewards::postpone_payout(db, id)
-			.await
-			.map_err(|error| {
-				DbError::Query(format!("a payout was not postponed: {error:?}").into())
-			})
-	};
-	let payout = RewardPayoutRow::get(db, Id::from_uuid(id)).await?;
-	if crate::serve::moderation::is_payout_held(db, &payout).await? {
-		tracing::info!(%id, "a payout waits because staff hold the account or the attempt");
-		return postpone().await;
-	}
-	let error = match verily_rewards::release_due_payout(db, &backend.0.rewards, id).await {
+	let error = match verily_rewards::release_due_payout(
+		db,
+		&backend.0.rewards,
+		&crate::serve::moderation::StaffHolds,
+		id,
+	)
+	.await
+	{
 		Ok(report) => {
 			log_release(&report);
+			return Ok(());
+		}
+		Err(RewardsError::Conflict("payoutKept")) => {
+			tracing::info!(%id, "a payout waits because staff hold the account or the attempt");
 			return Ok(());
 		}
 		// Another server was faster, or rewards were switched off meanwhile.
@@ -1017,7 +1016,9 @@ async fn send_payout(db: &Db, backend: &BackendHandle, id: Uuid) -> Result<(), D
 		Err(error) => error,
 	};
 	tracing::error!(?error, %id, "a payout could not be tried");
-	postpone().await
+	verily_rewards::postpone_payout(db, id)
+		.await
+		.map_err(|error| DbError::Query(format!("a payout was not postponed: {error:?}").into()))
 }
 
 fn log_release(report: &ReleaseReport) {

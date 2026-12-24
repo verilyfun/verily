@@ -6,15 +6,17 @@
 //! outcome is stored only while the payout is still in that try, so a late
 //! answer never overwrites what a later try or the pool's end has settled.
 //!
-//! Every try sends the index the payout was reserved with. The escrow pays an
-//! index once, so a try that follows an unclear answer is safe.
+//! Every try sends the index the payout was reserved with, and the escrow pays
+//! an index once. The signature of a release is stored before it is sent, so a
+//! try that follows an unclear answer first finds out what became of the last
+//! one. That holds even if the creator has replaced the escrow meanwhile.
 
 use std::str::FromStr;
 
 use chrono::{Duration, Utc};
-use leptoskit_db::{Connection, Db, Tx};
+use leptoskit_db::{Connection, Db, DbError, Tx};
 use solana_kit_client::methods::Commitment;
-use solana_kit_core::Address;
+use solana_kit_core::{Address, Signature};
 use uuid::Uuid;
 use verily_shared::{RewardPayoutStatus, RewardPayoutView, RewardPoolStatus, Timestamp};
 
@@ -22,6 +24,7 @@ use super::{
 	RewardsError, expected_address, expected_from_pool, has_review, lock_pool, locked_payout, name,
 	parse_cluster, parse_payout, parse_status, payout_view,
 };
+use crate::chain::{EarlierRelease, ReleaseTrace, Submission};
 use crate::config::Rewards;
 use crate::decide::{
 	self, ReleaseCode, ReleaseInput, ReleaseOutcome, StoredExpiry, review_blocks_release,
@@ -80,10 +83,34 @@ struct Releases {
 enum Claimed {
 	/// Nothing to send. The report says why.
 	Answered(Box<ReleaseReport>),
+	/// The gate keeps it back. It is looked at again after a while.
+	Kept,
 	Send(Box<Claim>),
 }
 
-/// Tries to pay `payout_id` now, even when its next try is due later.
+/// Says whether a payout has to wait for something that rewards don't know
+/// about, such as staff who look into its winner.
+pub trait PayoutGate: Sync {
+	/// Asked in the transaction that claims the payout, right before it is
+	/// sent.
+	fn keeps(
+		&self,
+		tx: &Tx,
+		payout: &RewardPayoutRow,
+	) -> impl Future<Output = Result<bool, DbError>> + Send;
+}
+
+/// Keeps nothing back.
+struct OpenGate;
+
+impl PayoutGate for OpenGate {
+	async fn keeps(&self, _: &Tx, _: &RewardPayoutRow) -> Result<bool, DbError> {
+		Ok(false)
+	}
+}
+
+/// Tries to pay `payout_id` now, even when its next try is due later. It asks
+/// no [`PayoutGate`], so it is for tests and tools.
 ///
 /// A missing signer, a review hold, or a chain mismatch does not mark the
 /// payout released. A failure stores its code and when to try again.
@@ -98,21 +125,23 @@ pub async fn release_payout(
 	rewards: &Rewards,
 	payout_id: Uuid,
 ) -> Result<ReleaseReport, RewardsError> {
-	try_payout(db, rewards, payout_id, Timing::Now).await
+	try_payout(db, rewards, &OpenGate, payout_id, Timing::Now).await
 }
 
 /// Like [`release_payout`], but leaves a payout alone until its next try is
-/// due. Servers that work on the same list share it this way.
+/// due, and while `gate` keeps it back. Servers that work on the same list
+/// share it this way.
 ///
 /// # Errors
 ///
-/// Also `payoutNotDue`, which doesn't count as a try either.
+/// Also `payoutNotDue` and `payoutKept`, which don't count as a try either.
 pub async fn release_due_payout(
 	db: &Db,
 	rewards: &Rewards,
+	gate: &impl PayoutGate,
 	payout_id: Uuid,
 ) -> Result<ReleaseReport, RewardsError> {
-	try_payout(db, rewards, payout_id, Timing::WhenDue).await
+	try_payout(db, rewards, gate, payout_id, Timing::WhenDue).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,20 +153,22 @@ enum Timing {
 async fn try_payout(
 	db: &Db,
 	rewards: &Rewards,
+	gate: &impl PayoutGate,
 	payout_id: Uuid,
 	timing: Timing,
 ) -> Result<ReleaseReport, RewardsError> {
 	let claimed = db
-		.transaction(async |tx| claim(tx, rewards, payout_id, timing).await)
+		.transaction(async |tx| claim(tx, rewards, gate, payout_id, timing).await)
 		.await?;
 	let claim = match claimed {
 		Claimed::Answered(report) => return Ok(*report),
+		Claimed::Kept => return Err(RewardsError::Conflict("payoutKept")),
 		Claimed::Send(claim) => claim,
 	};
-	let outcome = tokio::time::timeout(SEND_LIMIT, send(rewards, &claim))
+	let outcome = tokio::time::timeout(SEND_LIMIT, send(db, rewards, &claim))
 		.await
-		// It may have been sent. The next try reads the escrow first.
-		.unwrap_or_else(|_| failed(ReleaseCode::ReleaseUnconfirmed, true));
+		// It may have been sent. The next try looks for it first.
+		.unwrap_or_else(|_| Ok(failed(ReleaseCode::ReleaseUnconfirmed, true)))?;
 	// Money may have moved, so a busy database gets more than one chance to
 	// store that. If all fail, the lease ends and the next try finds out.
 	let mut tries = 0;
@@ -180,6 +211,7 @@ pub async fn postpone_payout(
 async fn claim(
 	tx: &Tx,
 	rewards: &Rewards,
+	gate: &impl PayoutGate,
 	payout_id: Uuid,
 	timing: Timing,
 ) -> Result<Claimed, RewardsError> {
@@ -196,6 +228,7 @@ async fn claim(
 		_ => return Err(RewardsError::Conflict("payoutClosed")),
 	};
 	if matches!(status, None | Some(RewardPayoutStatus::Expired))
+		|| gave_up(&payout)
 		|| payout.payable_until <= now
 		|| pool.refund_after <= now
 	{
@@ -206,6 +239,11 @@ async fn claim(
 	}
 	if timing == Timing::WhenDue && payout.release_due_at.is_some_and(|due| due > now) {
 		return Err(RewardsError::Conflict("payoutNotDue"));
+	}
+	if gate.keeps(tx, &payout).await? {
+		payout.release_due_at = Some(now + LEASE);
+		payout.save(tx).await?;
+		return Ok(Claimed::Kept);
 	}
 	let accepted = has_review(tx, &payout).await?;
 	if (status == Some(RewardPayoutStatus::HeldForReview) && !accepted)
@@ -259,6 +297,13 @@ fn in_flight(payout: &RewardPayoutRow, now: Timestamp) -> bool {
 		&& payout.release_due_at.is_some_and(|until| until > now)
 }
 
+/// Whether the last try found that the escrow is closed for good. Whatever is
+/// at its address later is another one, which owes this payout nothing.
+fn gave_up(payout: &RewardPayoutRow) -> bool {
+	parse_payout(&payout.status) == Some(RewardPayoutStatus::Failed)
+		&& payout.last_error_code.as_deref() == Some(&*name(&ReleaseCode::EscrowClosed))
+}
+
 /// Counts the payouts of `pool` that are released.
 ///
 /// The ones from the last minute count only for confirmed state. Finalized
@@ -282,29 +327,35 @@ async fn releases(
 }
 
 /// Reads the escrow and, when it can pay this index, sends the payout.
-async fn send(rewards: &Rewards, claim: &Claim) -> ReleaseOutcome {
+///
+/// An error means that nothing was sent. The payout then waits for the end of
+/// its claim.
+async fn send(db: &Db, rewards: &Rewards, claim: &Claim) -> Result<ReleaseOutcome, RewardsError> {
 	// An escrow has the same address on every network. After a move to another
 	// one, what is there says nothing about this pool.
 	if claim.pool.mint != rewards.mint
 		|| parse_cluster(&claim.pool.cluster) != Some(rewards.cluster)
 	{
-		return failed(ReleaseCode::EscrowMismatch, false);
+		return Ok(failed(ReleaseCode::EscrowMismatch, false));
+	}
+	if let Some(outcome) = settle_earlier(rewards, &claim.payout).await {
+		return Ok(outcome);
 	}
 	let (Ok(expected), Ok(escrow_address)) = (
 		expected_from_pool(rewards, &claim.pool),
 		expected_address(&claim.pool),
 	) else {
-		return failed(ReleaseCode::EscrowMismatch, false);
+		return Ok(failed(ReleaseCode::EscrowMismatch, false));
 	};
 	let read =
 		|commitment| read_escrow_parts(&rewards.gateway, &expected, escrow_address, commitment);
 	let (finalized, vault) = match read(Commitment::Finalized).await {
 		Ok(parts) => parts,
-		Err(failure) => return failed(failure.release_code(), true),
+		Err(failure) => return Ok(failed(failure.release_code(), true)),
 	};
 	let confirmed = match read(Commitment::Confirmed).await {
 		Ok((confirmed, _)) => confirmed,
-		Err(failure) => return failed(failure.release_code(), true),
+		Err(failure) => return Ok(failed(failure.release_code(), true)),
 	};
 	let vault_address = finalized
 		.as_ref()
@@ -327,23 +378,95 @@ async fn send(rewards: &Rewards, claim: &Claim) -> ReleaseOutcome {
 		claim.releases.confirmed,
 	);
 	if outcome != PAYABLE {
-		return outcome;
+		return Ok(outcome);
 	}
 	// The escrow can pay. Only a configured signer makes that a payout.
-	if let (Gateway::Solana(solana), Some(signers), Some(vault_address)) =
+	let (Gateway::Solana(solana), Some(signers), Some(vault_address)) =
 		(&rewards.gateway, rewards.signers(), vault_address)
+	else {
+		return Ok(outcome);
+	};
+	let release = match solana
+		.sign_release(
+			escrow_address,
+			vault_address,
+			claim.recipient,
+			index,
+			signers,
+		)
+		.await
 	{
-		return solana
-			.submit_release(
-				escrow_address,
-				vault_address,
-				claim.recipient,
-				index,
-				signers,
-			)
-			.await;
+		Ok(release) => release,
+		Err(outcome) => return Ok(outcome),
+	};
+	store_trace(db, claim, Some(release.trace())).await?;
+	Ok(match solana.submit_release(&release).await {
+		Submission::Sent(outcome) => outcome,
+		Submission::Refused(outcome) => {
+			// If this fails, the next try only waits until the release can no
+			// longer land.
+			store_trace(db, claim, None).await.ok();
+			outcome
+		}
+	})
+}
+
+/// Settles what an earlier try sent. `None` means that this one may send.
+async fn settle_earlier(rewards: &Rewards, payout: &RewardPayoutRow) -> Option<ReleaseOutcome> {
+	let signature = payout.sent_signature.as_deref()?;
+	let trace = signature
+		.parse::<Signature>()
+		.ok()
+		.zip(payout.sent_last_valid_height)
+		.and_then(|(signature, height)| {
+			Some(ReleaseTrace {
+				signature,
+				last_valid_block_height: u64::try_from(height).ok()?,
+			})
+		});
+	let (Some(trace), Gateway::Solana(solana)) = (trace, &rewards.gateway) else {
+		return Some(failed(ReleaseCode::ReleaseUnconfirmed, false));
+	};
+	match solana.find_release(trace).await {
+		Ok(EarlierRelease::Paid) => Some(ReleaseOutcome::Released {
+			signature: signature.to_owned(),
+		}),
+		Ok(EarlierRelease::Pending) => Some(failed(ReleaseCode::ReleaseUnconfirmed, true)),
+		Ok(EarlierRelease::Dead) => None,
+		Err(failure) => Some(failed(failure.release_code(), true)),
 	}
-	outcome
+}
+
+/// Stores what this try is about to send, or that nothing was sent after all.
+/// It must not send anything when this fails or the payout is no longer in
+/// this try.
+async fn store_trace(
+	connection: &impl Connection,
+	claim: &Claim,
+	trace: Option<ReleaseTrace>,
+) -> Result<(), RewardsError> {
+	let height = trace
+		.map(|trace| i64::try_from(trace.last_valid_block_height))
+		.transpose()
+		.map_err(|_| RewardsError::Store)?;
+	let stored = RewardPayoutRow::update()
+		.filter(|row| {
+			row.id.eq(claim.payout.id)
+				& row.status.eq(name(&RewardPayoutStatus::Releasing))
+				& row.release_tries.eq(claim.payout.release_tries)
+		})
+		.set(
+			|row| row.sent_signature,
+			trace.map(|trace| trace.signature.to_string()),
+		)
+		.set(|row| row.sent_last_valid_height, height)
+		.run(connection)
+		.await?;
+	if stored == 1 {
+		Ok(())
+	} else {
+		Err(RewardsError::Conflict("payoutClosed"))
+	}
 }
 
 /// What the escrow says when it can pay. Only a configured signer makes that a
@@ -431,7 +554,11 @@ fn record(payout: &mut RewardPayoutRow, outcome: &ReleaseOutcome, now: Timestamp
 	payout.status = name(&status);
 	payout.release_signature = signature;
 	payout.last_error_code = failure.map(|(code, _)| name(code));
-	payout.release_due_at = failure.map(|(_, wait)| now + wait);
+	payout.release_due_at = if gave_up(payout) {
+		None
+	} else {
+		failure.map(|(_, wait)| now + wait)
+	};
 }
 
 /// The wait after failed try number `tries`: 1, 2, 4 and so on up to 60
@@ -484,3 +611,5 @@ fn failed(code: ReleaseCode, retryable: bool) -> ReleaseOutcome {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trace_tests;

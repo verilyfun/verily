@@ -14,7 +14,9 @@ use solana_kit_core::Address;
 use solana_kit_core::Hash;
 use solana_kit_native::{HttpConfig, NativeHttp};
 
-use crate::chain::{self, ChainFailure, RecentBlockhash};
+use crate::chain::{
+	self, ChainFailure, EarlierRelease, RecentBlockhash, ReleaseTrace, SignedRelease, Submission,
+};
 use crate::decide::ExpectedEscrow;
 
 /// One account body returned by a gateway.
@@ -150,16 +152,17 @@ impl SolanaGateway {
 		chain::fetch_account(&self.client, AccountInfo(*address, config)).await
 	}
 
-	/// Signs, submits, and confirms a `ReleasePayout` transaction on Solana.
-	pub async fn submit_release(
+	/// Signs a `ReleasePayout` transaction. Its trace has to be stored before
+	/// [`Self::submit_release`] sends it.
+	pub async fn sign_release(
 		&self,
 		escrow: Address,
 		vault: Address,
 		recipient_wallet: Address,
 		payout_index: u16,
 		signers: &crate::custody::PayoutSigners,
-	) -> crate::decide::ReleaseOutcome {
-		chain::submit_and_confirm_release(
+	) -> Result<SignedRelease, crate::decide::ReleaseOutcome> {
+		chain::sign_release(
 			&self.client,
 			self.program,
 			self.mint,
@@ -168,10 +171,25 @@ impl SolanaGateway {
 			recipient_wallet,
 			payout_index,
 			signers,
+		)
+		.await
+	}
+
+	/// Sends a signed release and waits a while for its confirmation.
+	pub async fn submit_release(&self, release: &SignedRelease) -> Submission {
+		chain::submit_and_confirm_release(
+			&self.client,
+			self.program,
+			release,
 			std::time::Duration::from_secs(45),
 			std::time::Duration::from_millis(750),
 		)
 		.await
+	}
+
+	/// Finds out what became of a release that an earlier try sent.
+	pub async fn find_release(&self, trace: ReleaseTrace) -> Result<EarlierRelease, ChainFailure> {
+		chain::find_release(&self.client, trace).await
 	}
 }
 

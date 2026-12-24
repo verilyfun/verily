@@ -177,7 +177,8 @@ sequenceDiagram
   never funds a pool id twice, and it stops a pool's release jobs once it has
   seen `EscrowClosed`, so a stale retry can never pay from a later escrow.
 - **A payout waits for staff.** While staff hold the winner's account or their
-  attempt, nothing is sent. The job looks again every ten minutes. A report that
+  attempt, nothing is sent. That is checked in the transaction that claims the
+  payout, and the job looks again every ten minutes. A report that
   nobody has decided yet doesn't stop a payout, because the creator gets back
   what isn't paid in time and could file one. A hold on the action doesn't
   either.
@@ -306,10 +307,20 @@ finalized bitmap shows its index. Everything else is a failure with a stable
 code (`ReleaseCode` in `verily_rewards/src/decide.rs`), and never RPC or
 provider text. A retry always uses the same index.
 
+The signature of a release is stored before it is sent. Every later try looks
+for that transaction first. If it paid, the payout is settled with it. While it
+may still land, or Solana doesn't answer, nothing else is sent. Only once its
+blockhash has expired without it landing, or it landed and failed, does the
+server read the escrow and sign another one. The bitmap alone can't promise
+that: after the last payout, the creator may close the escrow and open the same
+one again, and the new one shows nothing as paid. The node has to keep its
+transaction history for as long as a payout may wait, which is at most a day
+between tries.
+
 | Code                                         | Retryable | Meaning                                                                                        |
 | -------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------- |
 | `release_pending_finality`                   | yes       | The bit is set at `confirmed` but not yet at `finalized`.                                      |
-| `release_unconfirmed`                        | yes       | Sent, but not confirmed within the bounded wait. The bitmap makes the retry safe.              |
+| `release_unconfirmed`                        | yes       | Sent, but not confirmed within the bounded wait. The next try looks for it first.              |
 | `blockhash_expired`                          | yes       | The transaction can no longer land.                                                            |
 | `fee_payer_underfunded`                      | yes       | The fee payer cannot pay fees or rent.                                                         |
 | `recipient_account_failed`                   | yes       | The recipient's token account could not be created.                                            |
@@ -317,7 +328,7 @@ provider text. A retry always uses the same index.
 | `signer_unavailable`                         | yes       | KMS (or the local signer) could not sign.                                                      |
 | `escrow_replaced`                            | yes       | Fewer releases on chain than recorded: a fresh escrow, or a lagging RPC node. Never paid from. |
 | `refund_window_reached`                      | no        | `ReleaseWindowClosed`: the refund window opened.                                               |
-| `escrow_closed`                              | varies    | The escrow account is gone; retryable until that is final.                                     |
+| `escrow_closed`                              | varies    | The escrow account is gone; retryable until that is final, and then never tried again.         |
 | `escrow_mismatch`, `arbiter_mismatch`        | no        | The escrow is not this pool's or not Verily's arbiter's, or the pool is on another network.    |
 | `invalid_recipient`                          | no        | The wallet is not an address, or is the escrow itself.                                         |
 | `payout_index_out_of_range`                  | no        | The index is outside the escrow.                                                               |
@@ -334,25 +345,28 @@ while Solana answers:
 
 1. It claims the payout: the status becomes `releasing`, the try is counted, and
    nobody else may try for ten minutes.
-2. It reads the escrow and sends the release, for five minutes at most.
+2. It settles what the last try sent, reads the escrow, stores the signature of
+   the new release and sends it. This takes five minutes at most.
 3. It stores how that went, but only while the payout is still in that same
    try. A late answer never changes a payout that was released or expired in the
    meantime.
 
 If the server stops halfway, the claim ends after ten minutes. The next try
-reads the escrow first, so it finds out whether the last one paid.
+looks for the last release first, so it finds out whether that one paid.
 
 | Column in `reward_payouts` | Meaning                                                            |
 | -------------------------- | ------------------------------------------------------------------ |
 | `release_tries`            | How often the payout was tried                                     |
 | `release_due_at`           | When it is tried next, or when the claim of the current try ends   |
 | `last_error_code`          | Why the last try failed; empty during a try and once it is settled |
+| `sent_signature`           | The release that was last about to be sent                         |
+| `sent_last_valid_height`   | The block height after which that release can no longer land       |
 
 After a failure that can pass by itself (`yes` in the table above), the payout
 stays `releasing` and the wait doubles from one minute up to an hour. Any other
 failure makes it `failed`. It is still tried once a day, because someone may
-have thawed an account or corrected a setting. All of this stops at
-`refund_after`.
+have thawed an account or corrected a setting. An escrow that is closed for good
+ends the tries, and so does `refund_after`.
 
 The log has a warning for each failed try, and an error (`a payout needs
 attention`) for a failure that someone has to repair, or from the sixth try on.

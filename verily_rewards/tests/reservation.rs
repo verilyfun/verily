@@ -635,6 +635,8 @@ async fn a_failed_insert_rolls_the_index_back() {
 		release_tries: 0,
 		release_due_at: None,
 		last_error_code: None,
+		sent_signature: None,
+		sent_last_valid_height: None,
 		reported_at: None,
 		created_at: now,
 		updated_at: now,

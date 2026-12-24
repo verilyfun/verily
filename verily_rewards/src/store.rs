@@ -41,7 +41,7 @@ use crate::schema::{
 
 mod release;
 
-pub use release::{ReleaseReport, postpone_payout, release_due_payout, release_payout};
+pub use release::{PayoutGate, ReleaseReport, postpone_payout, release_due_payout, release_payout};
 
 /// A payout index that will not be replaced on retry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -676,6 +676,8 @@ async fn reserve_locked(
 		release_tries: 0,
 		release_due_at: None,
 		last_error_code: None,
+		sent_signature: None,
+		sent_last_valid_height: None,
 		reported_at: None,
 		created_at: now,
 		updated_at: now,
