@@ -257,10 +257,7 @@ class VerilyCapturePlugin(
                                     event.error == VideoRecordEvent.Finalize.ERROR_FILE_SIZE_LIMIT_REACHED
                             val awaitingStop = activeVideo?.session === session
                             if (!atLimit && (awaitingStop || event.hasError())) {
-                                if (awaitingStop) {
-                                    activeVideo = null
-                                    interrupted = session.interruption == PluginException.CANCELLED
-                                }
+                                if (awaitingStop) activeVideo = null
                                 file.delete()
                                 events.finalized.completeExceptionally(PluginException(PluginException.NATIVE, event.cause))
                             } else if (!events.finalized.complete(Unit)) {
@@ -700,7 +697,11 @@ class VerilyCapturePlugin(
         try {
             view.show(bound.cameraInfo.cameraState) { code ->
                 val video = activeVideo?.takeIf { it.session === session }
-                if (video != null) activeVideo = null
+                if (video != null) {
+                    // Finalize comes later and finds no video, so note the reason here.
+                    activeVideo = null
+                    interrupted = code == PluginException.CANCELLED
+                }
                 try {
                     video?.recording?.stop()
                 } finally {
