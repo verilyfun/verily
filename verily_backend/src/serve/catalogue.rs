@@ -2,6 +2,7 @@
 
 pub(crate) mod proof_rules;
 pub(crate) mod schedule;
+mod uptake;
 
 use std::collections::HashMap;
 
@@ -294,6 +295,12 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	{
 		availability = ActionAvailability::AppUnavailable;
 	}
+	let uptake = if is_creator {
+		let counts = uptake::counts(cx.db(), viewer, Some(action.id)).await?;
+		uptake::of(&opportunity, &counts)
+	} else {
+		None
+	};
 	Ok(ActionDetail {
 		id: action.id.to_string(),
 		title: action.title.clone(),
@@ -331,6 +338,7 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		opens_at: schedule.opens_at,
 		closes_at: schedule.closes_at,
 		recurrence: Some(schedule.recurrence),
+		uptake,
 	})
 }
 
@@ -391,6 +399,7 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 		.all(cx.db())
 		.await
 		.map_err(db)?;
+	let counts = uptake::counts(cx.db(), creator, None).await?;
 	let mut rows = Vec::with_capacity(actions.len());
 	for action in actions {
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, creator.uuid())
@@ -404,6 +413,7 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 			funded,
 			live: action.status == name(&ActionDefinitionStatus::Active),
 			paused: action.status == name(&ActionDefinitionStatus::Paused),
+			uptake: uptake::of(&opportunity, &counts),
 		});
 	}
 	Ok(rows)
@@ -445,6 +455,8 @@ pub async fn pause_action(
 		funded,
 		live: action.status == name(&ActionDefinitionStatus::Active),
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
+		// The list asks again after a pause, which doesn't change any count.
+		uptake: None,
 	})
 }
 

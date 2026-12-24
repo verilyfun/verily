@@ -37,6 +37,7 @@ use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ActionAvailability;
 use crate::model::ActionDetail;
+use crate::model::ActionUptake;
 use crate::model::AttemptOpened;
 use crate::model::ProofKind;
 use crate::model::ProofNeed;
@@ -244,6 +245,7 @@ fn details(item: ActionDetail, now: Timestamp, navigation: &Navigation, start: E
 		CreatorPanel(
 			item.id.clone(),
 			availability::state(&item),
+			item.uptake,
 			navigation.clone(),
 			seed + 19,
 		)
@@ -355,11 +357,13 @@ fn Start(status: Option<String>, button: Element) -> Element {
 		.child(button)
 }
 
-/// Tells the creator what they are looking at, with the way to change it.
+/// Tells the creator what they are looking at and how it's going, with the way
+/// to change it.
 #[component]
 fn CreatorPanel(
 	id: String,
 	state: ActionAvailability,
+	uptake: Option<ActionUptake>,
 	navigation: Navigation,
 	seed: i64,
 ) -> Element {
@@ -372,25 +376,74 @@ fn CreatorPanel(
 	};
 	chrome::Card(
 		seed,
-		Fragment::new().with(
-			View()
-				.class("flex-row flex-wrap items-center gap-2 sm:gap-3")
-				.child(
-					View()
-						.class("grow shrink basis-48 min-w-0 gap-1")
-						.child(chrome::Title(l10n.action_creator_title()))
-						.children(status.map(chrome::Muted)),
-				)
-				.child(
-					chrome::Quiet::builder()
-						.label(l10n.action_creator_edit())
-						.on_press(move || navigation.navigate(EditAction { action: id.clone() }))
-						.seed(seed + 1)
-						.build(),
-				),
-		),
+		Fragment::new()
+			.with(
+				View()
+					.class("flex-row flex-wrap items-center gap-2 sm:gap-3")
+					.child(
+						View()
+							.class("grow shrink basis-48 min-w-0 gap-1")
+							.child(chrome::Title(l10n.action_creator_title()))
+							.children(status.map(chrome::Muted)),
+					)
+					.child(
+						chrome::Quiet::builder()
+							.label(l10n.action_creator_edit())
+							.on_press(move || {
+								navigation.navigate(EditAction { action: id.clone() })
+							})
+							.seed(seed + 1)
+							.build(),
+					),
+			)
+			.with(uptake.map(|uptake| Uptake(uptake, state))),
 	)
 	.class("max-sm:p-3")
+}
+
+/// Whether people take the action up: a line for each thing that has happened,
+/// so a new action doesn't open on a row of zeroes. Counts, never who.
+#[component]
+fn Uptake(uptake: ActionUptake, state: ActionAvailability) -> Element {
+	let l10n = use_l10n();
+	let mut lines = Vec::new();
+	if uptake.people_started > 0 {
+		lines.push(l10n.action_uptake_started(uptake.people_started));
+		if uptake.being_checked > 0 {
+			lines.push(l10n.action_uptake_checking(uptake.being_checked));
+		}
+		lines.push(l10n.hub_verified_count(uptake.verified));
+		if uptake.not_accepted > 0 {
+			lines.push(l10n.action_uptake_not_accepted(uptake.not_accepted));
+		}
+	} else {
+		let ended = matches!(
+			state,
+			ActionAvailability::Closed | ActionAvailability::Full | ActionAvailability::Completed
+		);
+		let nobody = if ended {
+			l10n.hub_uptake_nobody()
+		} else {
+			l10n.action_uptake_nobody()
+		};
+		lines.push(nobody.to_owned());
+	}
+	// The creator can win one of their own rewards.
+	if let Some(payouts) = uptake.payouts
+		&& (uptake.people_started > 0 || payouts.taken > 0)
+	{
+		lines.push(l10n.action_uptake_rewards(payouts.total, payouts.taken));
+	}
+	View()
+		.test_id("action-uptake")
+		.role(AriaRole::List)
+		.class("gap-1 sm:flex-row sm:flex-wrap sm:gap-x-4")
+		.children(lines.into_iter().map(|line| {
+			View()
+				.test_id("action-uptake-line")
+				.role(AriaRole::ListItem)
+				.child(chrome::Label(line))
+		}))
 }
 
 /// The place: a sketched map with the pin and the hatched radius, its name,
@@ -552,6 +605,7 @@ mod tests {
 	use std::time::Duration;
 
 	use crate::model::DraftRecurrence;
+	use crate::model::PayoutsTaken;
 
 	fn action() -> ActionDetail {
 		ActionDetail {
@@ -588,6 +642,7 @@ mod tests {
 			opens_at: None,
 			closes_at: None,
 			recurrence: Some(DraftRecurrence::Once),
+			uptake: None,
 		}
 	}
 
@@ -940,6 +995,16 @@ mod tests {
 			proof.instructions = Some(long.clone());
 		}
 		item.viewer_is_creator = true;
+		item.uptake = Some(ActionUptake {
+			people_started: 5,
+			being_checked: 2,
+			verified: 12,
+			not_accepted: 3,
+			payouts: Some(PayoutsTaken {
+				taken: 4,
+				total: 10,
+			}),
+		});
 		item.closes_at = Some("2999-01-03T18:30:00+00:00".into());
 		item.recurrence = Some(DraftRecurrence::Daily);
 		for availability in [
@@ -1115,6 +1180,164 @@ mod tests {
 			ui.find_all(&Finder::aria_role(AriaRole::Button, "Edit"))
 				.is_empty()
 		);
+	}
+
+	const NOBODY: &str = "Nobody else has started this yet. When someone does, you'll see it here.";
+
+	/// The creator's page, saying `uptake` about an action in `state`.
+	fn creators(state: ActionAvailability, uptake: Option<ActionUptake>) -> ActionDetail {
+		ActionDetail {
+			viewer_is_creator: true,
+			availability: Some(state),
+			uptake,
+			..action()
+		}
+	}
+
+	#[test]
+	fn a_creator_reads_how_people_take_it_up_one_line_at_a_time() {
+		let taken = |taken, total| Some(PayoutsTaken { taken, total });
+		for (uptake, lines) in [
+			(ActionUptake::default(), &[NOBODY][..]),
+			(
+				ActionUptake {
+					people_started: 1,
+					payouts: taken(0, 1),
+					..ActionUptake::default()
+				},
+				&[
+					"1 person started",
+					"No verified completions yet",
+					"0 of 1 reward taken",
+				],
+			),
+			(
+				ActionUptake {
+					people_started: 5,
+					being_checked: 1,
+					verified: 1,
+					not_accepted: 1,
+					payouts: None,
+				},
+				&[
+					"5 people started",
+					"1 attempt being checked",
+					"1 verified completion",
+					"1 attempt not accepted",
+				],
+			),
+			(
+				ActionUptake {
+					people_started: 5,
+					being_checked: 2,
+					verified: 12,
+					not_accepted: 3,
+					payouts: taken(4, 10),
+				},
+				&[
+					"5 people started",
+					"2 attempts being checked",
+					"12 verified completions",
+					"3 attempts not accepted",
+					"4 of 10 rewards taken",
+				],
+			),
+			// The creator can win one of their own rewards.
+			(
+				ActionUptake {
+					payouts: taken(1, 10),
+					..ActionUptake::default()
+				},
+				&[NOBODY, "1 of 10 rewards taken"],
+			),
+		] {
+			let (mut ui, _) = screen(creators(ActionAvailability::Open, Some(uptake)));
+			for width in [320.0, 390.0, 1200.0] {
+				ui.resize(width, 1400.0).unwrap();
+				ui.pump();
+				let list = ui.find(&Finder::test_id("action-uptake")).unwrap().frame;
+				let places: Vec<_> = lines
+					.iter()
+					.map(|line| ui.find(&Finder::text(*line)).unwrap().frame)
+					.collect();
+				assert!(
+					places.is_sorted_by(|a, b| (a.y, a.x) < (b.y, b.x)),
+					"{places:?}"
+				);
+				for place in places {
+					assert!(place.x >= list.x && place.x + place.width <= width - 16.0);
+					assert!(place.y >= list.y && place.y + place.height <= list.y + list.height);
+				}
+			}
+			assert_eq!(
+				ui.find_all(&Finder::test_id("action-uptake-line")).len(),
+				lines.len(),
+				"nothing else is said: {}",
+				ui.tree()
+			);
+		}
+	}
+
+	#[test]
+	fn an_action_nobody_can_start_any_more_promises_no_news() {
+		for (state, words) in [
+			(ActionAvailability::NotYetOpen, NOBODY),
+			(ActionAvailability::Paused, NOBODY),
+			(ActionAvailability::Closed, "Nobody else has started this."),
+			(ActionAvailability::Full, "Nobody else has started this."),
+			(
+				ActionAvailability::Completed,
+				"Nobody else has started this.",
+			),
+		] {
+			let (ui, _) = screen(creators(state, Some(ActionUptake::default())));
+			ui.find(&Finder::text(words)).unwrap();
+		}
+	}
+
+	#[test]
+	fn rewards_taken_stay_on_the_page_after_the_reward_ends() {
+		let (ui, _) = screen(ActionDetail {
+			rewarded: false,
+			funded: false,
+			reward_label: String::new(),
+			payouts_remaining: None,
+			..creators(
+				ActionAvailability::Open,
+				Some(ActionUptake {
+					people_started: 4,
+					verified: 4,
+					payouts: Some(PayoutsTaken {
+						taken: 3,
+						total: 10,
+					}),
+					..ActionUptake::default()
+				}),
+			)
+		});
+		ui.find(&Finder::text("3 of 10 rewards taken")).unwrap();
+		assert!(!ui.tree().contains("in escrow"));
+	}
+
+	#[test]
+	fn only_the_creator_of_a_published_action_sees_uptake() {
+		let counts = Some(ActionUptake {
+			people_started: 5,
+			..ActionUptake::default()
+		});
+		let mut leaked = creators(ActionAvailability::Open, counts);
+		leaked.viewer_is_creator = false;
+		for item in [
+			action(),
+			leaked,
+			creators(ActionAvailability::Draft, None),
+			// An older server doesn't say.
+			creators(ActionAvailability::Open, None),
+		] {
+			let (ui, _) = screen(item);
+			assert!(ui.find_all(&Finder::test_id("action-uptake")).is_empty());
+			assert!(!ui.tree().contains("people started"));
+		}
 	}
 
 	#[test]

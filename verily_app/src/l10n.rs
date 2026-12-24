@@ -471,6 +471,26 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your proof didn't finish uploading. It's still on your phone; try again.`
 	fn action_upload_failed(&self) -> &'static str;
+	/// Creator panel: how many attempts are waiting for a decision.
+	///
+	/// `{count, plural, =1{1 attempt being checked} other{{count} attempts being checked}}`
+	fn action_uptake_checking(&self, count: i64) -> String;
+	/// Creator panel: nobody but perhaps the creator has started a published action.
+	///
+	/// `Nobody else has started this yet. When someone does, you'll see it here.`
+	fn action_uptake_nobody(&self) -> &'static str;
+	/// Creator panel: how many attempts didn't pass.
+	///
+	/// `{count, plural, =1{1 attempt not accepted} other{{count} attempts not accepted}}`
+	fn action_uptake_not_accepted(&self, count: i64) -> String;
+	/// Creator panel: how many of the action's rewards have been won, including ones not sent yet.
+	///
+	/// `{total, plural, =1{{taken} of 1 reward taken} other{{taken} of {total} rewards taken}}`
+	fn action_uptake_rewards(&self, total: i64, taken: i64) -> String;
+	/// Creator panel: how many people other than the creator have started the action.
+	///
+	/// `{count, plural, =1{1 person started} other{{count} people started}}`
+	fn action_uptake_started(&self, count: i64) -> String;
 	/// Body of a verified attempt. Never claims the proof shows something is real.
 	///
 	/// `Verily checked your proof and it passed.`
@@ -3331,11 +3351,19 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Create`
 	fn hub_title(&self) -> &'static str;
+	/// One line under an action in the creator's list, once somebody else has started it. The people exclude the creator. One person can complete a daily action many times.
+	///
+	/// `{started, plural, =1{1 person started} other{{started} people started}}, {verified, plural, =0{none verified yet} =1{1 verified completion} other{{verified} verified completions}}`
+	fn hub_uptake(&self, started: i64, verified: i64) -> String;
+	/// Tells a creator that nobody but perhaps themselves has started their action. Also used once nobody can start it any more.
+	///
+	/// `Nobody else has started this.`
+	fn hub_uptake_nobody(&self) -> &'static str;
 	/// Button that shows the QR code people scan at the venue.
 	///
 	/// `Show venue code`
 	fn hub_venue_code(&self) -> &'static str;
-	/// How many people completed the action with verified proof.
+	/// How many times an action was completed with verified proof. One person can complete a daily action many times.
 	///
 	/// `{count, plural, =0{No verified completions yet} =1{1 verified completion} other{{count} verified completions}}`
 	fn hub_verified_count(&self, count: i64) -> String;
@@ -5872,6 +5900,37 @@ impl Messages for En {
 	fn action_upload_failed(&self) -> &'static str {
 		"Your proof didn't finish uploading. It's still on your phone; try again."
 	}
+	fn action_uptake_checking(&self, count: i64) -> String {
+		if count == 1 {
+			"1 attempt being checked".to_owned()
+		} else {
+			format!("{count} attempts being checked")
+		}
+	}
+	fn action_uptake_nobody(&self) -> &'static str {
+		"Nobody else has started this yet. When someone does, you'll see it here."
+	}
+	fn action_uptake_not_accepted(&self, count: i64) -> String {
+		if count == 1 {
+			"1 attempt not accepted".to_owned()
+		} else {
+			format!("{count} attempts not accepted")
+		}
+	}
+	fn action_uptake_rewards(&self, total: i64, taken: i64) -> String {
+		if total == 1 {
+			format!("{taken} of 1 reward taken")
+		} else {
+			format!("{taken} of {total} rewards taken")
+		}
+	}
+	fn action_uptake_started(&self, count: i64) -> String {
+		if count == 1 {
+			"1 person started".to_owned()
+		} else {
+			format!("{count} people started")
+		}
+	}
 	fn action_verified_body(&self) -> &'static str {
 		"Verily checked your proof and it passed."
 	}
@@ -8102,6 +8161,24 @@ impl Messages for En {
 	}
 	fn hub_title(&self) -> &'static str {
 		"Create"
+	}
+	fn hub_uptake(&self, started: i64, verified: i64) -> String {
+		let started_form = if started == 1 {
+			"1 person started".to_owned()
+		} else {
+			format!("{started} people started")
+		};
+		let verified_form = if verified == 0 {
+			"none verified yet".to_owned()
+		} else if verified == 1 {
+			"1 verified completion".to_owned()
+		} else {
+			format!("{verified} verified completions")
+		};
+		format!("{started_form}, {verified_form}")
+	}
+	fn hub_uptake_nobody(&self) -> &'static str {
+		"Nobody else has started this."
 	}
 	fn hub_venue_code(&self) -> &'static str {
 		"Show venue code"
