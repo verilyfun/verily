@@ -620,8 +620,12 @@ fn ModerationCard(case: ModerationCaseRow) -> Element {
 			.with(
 				View()
 					.class("flex flex-col gap-1")
-					.child(chrome::Title(case.reason))
-					.children(notes.map(chrome::Body)),
+					.child(chrome::Title(l10n.moderation_reason(&case.reason)))
+					.children(notes.map(chrome::Body))
+					.children(
+						case.held
+							.then(|| chrome::Body(l10n.moderation_held().to_owned())),
+					),
 			)
 			.with(
 				chrome::Field::builder()

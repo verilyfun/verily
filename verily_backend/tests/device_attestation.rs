@@ -329,7 +329,7 @@ async fn a_configured_verifier_cannot_be_bypassed_in_optional_mode() {
 		)
 		.await
 		.unwrap();
-	let digest_hex = verily_shared::sha256_hex(b"review fixture");
+	let digest_hex = verily_shared::sha256_hex(&media_fixture("audio/mp4"));
 	assert_invalid(
 		world
 			.call(
@@ -370,7 +370,7 @@ async fn a_configured_verifier_cannot_be_bypassed_in_optional_mode() {
 }
 
 // Synthetic P-256 assertion over the app's canonical manifest for the fixed
-// IDs below, SHA-256("review fixture"), TESTTEAM01.fun.verily.app, counter 1.
+// IDs below, SHA-256 of `media_fixture("audio/mp4")`, TESTTEAM01.fun.verily.app, counter 1.
 // Only the public point and assertion are retained. No Apple service is used.
 #[tokio::test]
 #[allow(
@@ -389,8 +389,8 @@ async fn app_attest_requires_the_consumed_window_and_cannot_be_replayed() {
 	const PROOF: &str = "00000000-0000-4000-8000-000000000002";
 	const CHALLENGE: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 	const PUBLIC: &str =
-		"BCVJEZ9W/Xto9gESebnMzDgRn82BnRKxqw7ByGhkUzDiKev+lJs4nGPi7r84BqvYdFsCXwpAlB1Aof0LuHA78YQ=";
-	const ASSERTION: &str = "omlzaWduYXR1cmVYSDBGAiEAxfMW46iOLhmeAe3o3DhhDykEhLglMmWe1JNEhWk9tXYCIQDqkGKclEEtd+MexeOTaTeIU4/cznMsTyXtDKOYAjtFsnFhdXRoZW50aWNhdG9yRGF0YVgl7x4VVlT2/cJZzqinCEAvUbpDBABTiYpWYjUG+3sa270AAAAAAQ==";
+		"BDBXSRNMBZu9ERVP4dCiFAvQ/LiiuRHQWldMxHIZUXd4EvWB0ZLzi6jgPg972lA0FAD6wCet4s4Tp0xJ7VlONR4=";
+	const ASSERTION: &str = "omlzaWduYXR1cmVYSDBGAiEArq7VGb+0U/1v1+wcTlEV+xbLVxug56YUI6TnTzLBNBECIQCvhq4Iv9rfTYejF0ny94sLKqWj24d+0sJFGG+9nhDDD3FhdXRoZW50aWNhdG9yRGF0YVgl7x4VVlT2/cJZzqinCEAvUbpDBABTiYpWYjUG+3sa270AAAAAAQ==";
 
 	let mut world = world().await;
 	let backend = Arc::get_mut(&mut world.backend.0).unwrap();
@@ -463,7 +463,7 @@ async fn app_attest_requires_the_consumed_window_and_cannot_be_replayed() {
 	.insert(&sys)
 	.await
 	.unwrap();
-	let digest = verily_shared::sha256_hex(b"review fixture");
+	let digest = verily_shared::sha256_hex(&media_fixture("audio/mp4"));
 	let sign = |challenge: &str| SubmitDeviceAttestation {
 		attempt_id: ATTEMPT.into(),
 		requirement_id: PROOF.into(),

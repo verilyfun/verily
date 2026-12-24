@@ -10,6 +10,7 @@
 //! a file picker.
 
 use leptoskit::component;
+use leptoskit::native::Live;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
@@ -21,6 +22,7 @@ use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
 use leptoskit::query::use_query_client;
 use leptoskit::reactive::Executor;
+use leptoskit::rpc::client::action_scope;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
@@ -30,12 +32,16 @@ use crate::chrome;
 use crate::host;
 use crate::host::CapturedMediaInfo;
 use crate::host::HostFault;
+use crate::host::PlaceFault;
 use crate::host::SigningFault;
 use crate::host::coaching::{self, Counter, Target};
 use crate::l10n::use_l10n;
+use crate::location::LocationFault;
 use crate::model::AttemptOutcome;
 use crate::model::AttemptStatus;
 use crate::model::CaptureWindow;
+use crate::model::PlaceCheck;
+use crate::model::PlaceRetry;
 use crate::model::ProofKind;
 use crate::model::ProofReceipt;
 use crate::model::StoredProof;
@@ -74,6 +80,10 @@ enum Phase {
 	Previewing,
 	PreviewFailed,
 	PluginMissing,
+	/// A place check has no position to send.
+	NoLocation(LocationFault),
+	/// The place check didn't count, and there may be another.
+	CheckAgain(PlaceRetry),
 	Failed,
 	/// The server stored the proof, but it is not signed and finished yet.
 	/// Nothing replaces stored proof and only its window can sign it, so the
@@ -84,7 +94,14 @@ enum Phase {
 
 impl Phase {
 	fn can_start(&self) -> bool {
-		matches!(self, Self::Ready | Self::Failed | Self::PluginMissing)
+		matches!(
+			self,
+			Self::Ready
+				| Self::Failed
+				| Self::NoLocation(_)
+				| Self::CheckAgain(_)
+				| Self::PluginMissing
+		)
 	}
 
 	fn can_review(&self) -> bool {
@@ -112,9 +129,16 @@ fn preview_finished(
 	}
 }
 
-/// The digest the server gives a venue code.
-fn venue_code_digest(code: &str) -> String {
-	verily_shared::sha256_hex(code.trim().as_bytes())
+/// The digest the server gives a fix.
+fn location_digest(fix: &SubmitLocationProof) -> Option<String> {
+	let observation = verily_shared::LocationObservation {
+		latitude: fix.latitude,
+		longitude: fix.longitude,
+		accuracy_meters: fix.accuracy_meters,
+		captured_at_ms: fix.captured_at_ms,
+	};
+	let canonical = observation.canonical_json().ok()?;
+	Some(verily_shared::sha256_hex(canonical.as_bytes()))
 }
 
 fn discard(captured: RwSignal<Option<CapturedMediaInfo>>) {
@@ -180,6 +204,37 @@ fn binding_finished(
 		}),
 		Err(fault) => phase.set(Phase::Unsent(fault)),
 	}
+}
+
+/// The server used up the window of a check that didn't count.
+fn check_again(
+	phase: RwSignal<Phase>,
+	active_window: RwSignal<Option<CaptureWindow>>,
+	retry: PlaceRetry,
+) {
+	if phase.try_get() == Some(Phase::Working) {
+		active_window.set(None);
+		phase.set(Phase::CheckAgain(retry));
+	}
+}
+
+/// Why a place check didn't count, and what to do about it.
+#[component]
+fn CheckAgainNote(retry: PlaceRetry) -> Element {
+	let l10n = use_l10n();
+	let (reason, left) = match retry {
+		PlaceRetry::OutsideArea { checks_left } => (
+			l10n.proof_reason_outside_area(),
+			Some(l10n.capture_checks_left(i64::from(checks_left))),
+		),
+		PlaceRetry::NotPrecise => (l10n.proof_reason_location_not_precise(), None),
+		PlaceRetry::TooOld => (l10n.proof_reason_location_too_old(), None),
+		PlaceRetry::PhoneClock => (l10n.proof_reason_phone_clock(), None),
+	};
+	View()
+		.class(theme::STACK)
+		.child(chrome::Body(reason).aria_live(Live::Polite))
+		.children(left.map(chrome::Muted))
 }
 
 /// Whether this phone may finish proof an earlier capture stored. A signature
@@ -272,9 +327,19 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		active_window.set(Some(window.clone()));
 		send_stored(window, client).await;
 	};
+	// Every submission waits for this, because the app may close at any point
+	// after the server has the proof.
+	let remember_sent = move |digest_hex: Option<String>| async move {
+		if let (Some(digest_hex), Some(window)) = (digest_hex, active_window.try_get().flatten()) {
+			host::remember_sent(&window, &digest_hex).await;
+		}
+	};
 	let submit_media = mutation(
 		&format!("{key}.submit_media"),
 		mutation_scope::<SubmitMediaProof>()
+			.with_on_mutate(move |_| {
+				remember_sent(captured.try_get().flatten().map(|media| media.sha256_hex))
+			})
 			.with_on_success_async(move |args| attest_stored(args.data, args.client))
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
@@ -283,7 +348,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let requirement_for_confirm = requirement_id.clone();
 	let confirm_upload = mutation(
 		&format!("{key}.confirm_upload"),
-		mutation_scope::<ConfirmMediaUpload>()
+		action_scope::<ConfirmMediaUpload>()
 			.with_on_success(move |args| {
 				if args.data.reservation_id != args.variables.reservation_id
 					|| !args
@@ -314,14 +379,10 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				let phase = phase;
 				let plan = args.data;
 				async move {
-					let (Some(media), Some(window)) = (
-						captured.try_get().flatten(),
-						active_window.try_get().flatten(),
-					) else {
+					let Some(media) = captured.try_get().flatten() else {
 						phase.set(Phase::Failed);
 						return;
 					};
-					host::remember_sent(&window, &media.sha256_hex).await;
 					match host::upload_captured_file(
 						&media.capture_file_id,
 						&plan.upload_url,
@@ -363,6 +424,10 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let submit_qr = mutation(
 		&format!("{key}.submit_qr"),
 		mutation_scope::<SubmitQrProof>()
+			.with_on_mutate(move |args| {
+				let code = args.variables.code.trim();
+				remember_sent(Some(verily_shared::sha256_hex(code.as_bytes())))
+			})
 			.with_on_success_async(move |args| attest_stored(args.data, args.client))
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
@@ -370,6 +435,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let submit_motion = mutation(
 		&format!("{key}.submit_motion"),
 		mutation_scope::<SubmitMotionProof>()
+			.with_on_mutate(move |args| {
+				remember_sent(verily_shared::motion_trace_digest(
+					&args.variables.trace_json,
+				))
+			})
 			.with_on_success_async(move |args| attest_stored(args.data, args.client))
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
@@ -377,7 +447,13 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let submit_location = mutation(
 		&format!("{key}.submit_location"),
 		mutation_scope::<SubmitLocationProof>()
-			.with_on_success_async(move |args| attest_stored(args.data, args.client))
+			.with_on_mutate(move |args| remember_sent(location_digest(&args.variables)))
+			.with_on_success_async(move |args| async move {
+				match args.data {
+					PlaceCheck::Stored(receipt) => attest_stored(receipt, args.client).await,
+					PlaceCheck::Again(retry) => check_again(phase, active_window, retry),
+				}
+			})
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
@@ -427,7 +503,6 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					match window.kind {
 						ProofKind::VenueCode => match host::scan_venue_qr(&window).await {
 							Ok(code) => {
-								host::remember_sent(&window, &venue_code_digest(&code)).await;
 								submit_qr.mutate(SubmitQrProof {
 									attempt_id: window.attempt_id,
 									requirement_id: window.requirement_id,
@@ -441,11 +516,6 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							let duration_ms = window.motion_duration_ms.unwrap_or(10_000);
 							match host::capture_motion_trace(&window, duration_ms).await {
 								Ok(trace_json) => {
-									if let Some(digest) =
-										verily_shared::motion_trace_digest(&trace_json)
-									{
-										host::remember_sent(&window, &digest).await;
-									}
 									submit_motion.mutate(SubmitMotionProof {
 										attempt_id: window.attempt_id,
 										requirement_id: window.requirement_id,
@@ -458,9 +528,6 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						}
 						ProofKind::Presence => match host::capture_location_fix(&window).await {
 							Ok(fix) => {
-								if let Some(digest) = fix.digest() {
-									host::remember_sent(&window, &digest).await;
-								}
 								submit_location.mutate(SubmitLocationProof {
 									attempt_id: window.attempt_id,
 									requirement_id: window.requirement_id,
@@ -468,11 +535,14 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									longitude: fix.longitude,
 									accuracy_meters: fix.accuracy_meters,
 									captured_at_ms: fix.captured_at_ms,
-									is_mock: fix.is_mock,
+									is_mock: false,
 								});
 							}
-							Err(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
-							Err(HostFault::Rejected) => phase.set(Phase::Failed),
+							Err(PlaceFault::Host(HostFault::PluginMissing)) => {
+								phase.set(Phase::PluginMissing);
+							}
+							Err(PlaceFault::Host(HostFault::Rejected)) => phase.set(Phase::Failed),
+							Err(PlaceFault::Location(fault)) => phase.set(Phase::NoLocation(fault)),
 						},
 						ProofKind::Video | ProofKind::Audio => {
 							match host::start_recording(&window).await {
@@ -544,7 +614,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		_ => None,
 	};
 	let start_label = match phase.get() {
-		Phase::PluginMissing | Phase::Failed => l10n.dialog_retry(),
+		Phase::PluginMissing | Phase::NoLocation(_) | Phase::CheckAgain(_) | Phase::Failed => {
+			l10n.dialog_retry()
+		}
 		_ if word.is_some() => l10n.capture_record_start(),
 		_ => l10n.action_start(),
 	};
@@ -586,9 +658,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						chrome::Heading(l10n.capture_review_title(), None)
 					}
 					Phase::Finished(outcome) => return outcome_page(route, navigation, outcome),
-					Phase::Ready | Phase::PluginMissing | Phase::Failed | Phase::Unsent(_) => {
-						chrome::Heading(l10n.action_your_proof(), None)
-					}
+					Phase::Ready
+					| Phase::PluginMissing
+					| Phase::NoLocation(_)
+					| Phase::CheckAgain(_)
+					| Phase::Failed
+					| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
 				})
 				.with(coaching)
 				.with(motion.map(|target| chrome::Title(crate::live::motion_target(target))))
@@ -648,11 +723,6 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 										};
 										let code = qr_code.get();
 										phase.set(Phase::Working);
-										let (sent, digest) =
-											(window.clone(), venue_code_digest(&code));
-										Executor::spawn_local(async move {
-											host::remember_sent(&sent, &digest).await;
-										});
 										submit_qr.mutate(SubmitQrProof {
 											attempt_id: window.attempt_id,
 											requirement_id: window.requirement_id,
@@ -689,10 +759,17 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					)
 				}))
 				.with(
-					(phase.get() == Phase::Failed)
-						.then(|| chrome::Title(l10n.capture_problem_title())),
+					matches!(
+						phase.get(),
+						Phase::Failed | Phase::NoLocation(_) | Phase::CheckAgain(_)
+					)
+					.then(|| chrome::Title(l10n.capture_problem_title())),
 				)
 				.with(match phase.get() {
+					Phase::NoLocation(fault) => {
+						Some(chrome::Body(fault.message(&l10n)).aria_live(Live::Polite))
+					}
+					Phase::CheckAgain(retry) => Some(CheckAgainNote(retry)),
 					Phase::Unsent(fault) => {
 						let client = use_query_client();
 						let (title, body, label) = match fault {
@@ -1186,22 +1263,43 @@ mod tests {
 		assert_eq!(calls[0].variables.as_ref().unwrap().attempt_id, "attempt");
 	}
 
+	fn finishes(window: CaptureWindow) -> bool {
+		crate::test_runtime::install();
+		let answer = Arc::new(Mutex::new(None));
+		let told = Arc::clone(&answer);
+		Executor::spawn_local(async move {
+			let stored = window.stored.as_ref().unwrap();
+			let can = can_finish(&window, stored).await;
+			*told.lock().unwrap() = Some(can);
+		});
+		crate::test_runtime::settle();
+		answer.lock().unwrap().unwrap()
+	}
+
 	#[test]
 	fn a_phone_that_did_not_capture_the_proof_never_signs_it() {
-		crate::test_runtime::install();
-		// A test host has no record of any capture.
-		for needs_signature in [true, false] {
-			let window = stored_window(needs_signature);
-			let answer = Arc::new(Mutex::new(None));
-			let told = Arc::clone(&answer);
-			Executor::spawn_local(async move {
-				let stored = window.stored.as_ref().unwrap();
-				let can = can_finish(&window, stored).await;
-				*told.lock().unwrap() = Some(can);
-			});
-			crate::test_runtime::settle();
-			assert_eq!(*answer.lock().unwrap(), Some(!needs_signature));
-		}
+		assert!(!finishes(stored_window(true)));
+		assert!(finishes(stored_window(false)));
+	}
+
+	#[test]
+	fn a_venue_code_is_noted_before_it_is_sent() {
+		let (_, client) = press_twice(
+			Phase::PluginMissing,
+			Some(ProofKind::VenueCode),
+			"Send proof",
+		);
+		let scope = mutation_scope::<SubmitQrProof>();
+		assert!(client.mutation_states(&scope)[0].error.is_none());
+		// No server answers, so the code may or may not have been stored. The
+		// phone can still finish it, in the window it was typed for.
+		crate::test_runtime::settle();
+		assert!(client.mutation_states(&scope)[0].error.is_some());
+		let mut window = stored_window(true);
+		window.stored.as_mut().unwrap().digest_hex = verily_shared::sha256_hex(b"venue-code");
+		assert!(finishes(window.clone()));
+		window.challenge = "another window".into();
+		assert!(!finishes(window));
 	}
 
 	// Keep the committed controls but dispose their render, as a synchronous
@@ -1314,6 +1412,82 @@ mod tests {
 		tester
 			.tap(&Finder::aria_role(AriaRole::Button, "Try again"))
 			.unwrap();
+		assert_eq!(
+			client
+				.mutation_states(&mutation_scope::<BeginCapture>())
+				.len(),
+			1
+		);
+	}
+
+	#[test]
+	fn a_check_that_did_not_count_closes_its_window_and_offers_another() {
+		crate::test_runtime::install();
+		Owner::new().with(|| {
+			let retry = PlaceRetry::OutsideArea { checks_left: 4 };
+			let window = RwSignal::new(Some(CaptureWindow {
+				attempt_id: "attempt1".into(),
+				requirement_id: "milestone2".into(),
+				challenge: "challenge".into(),
+				stored: None,
+				spoken_word: None,
+				kind: ProofKind::Presence,
+				motion: None,
+				motion_duration_ms: None,
+				movement_kind: None,
+				target_repetitions: None,
+			}));
+			let phase = RwSignal::new(Phase::Working);
+			check_again(phase, window, retry);
+			assert_eq!(phase.get(), Phase::CheckAgain(retry));
+			assert_eq!(window.get(), None);
+			// A late answer doesn't disturb what the screen shows by then.
+			phase.set(Phase::Ready);
+			check_again(phase, window, retry);
+			assert_eq!(phase.get(), Phase::Ready);
+		});
+
+		let outside = "Your phone puts you outside this action's area. Move closer to the pin, \
+		               into the open if you can, then try again.";
+		for (retry, reason, left) in [
+			(
+				PlaceRetry::OutsideArea { checks_left: 4 },
+				outside,
+				Some("You can check in 4 more times."),
+			),
+			(
+				PlaceRetry::OutsideArea { checks_left: 1 },
+				outside,
+				Some("You can check in 1 more time."),
+			),
+			(
+				PlaceRetry::NotPrecise,
+				"Your location wasn't precise enough. Step outside or near a window and try again.",
+				None,
+			),
+		] {
+			let owner = Owner::new();
+			let note = WidgetTester::new(
+				move || {
+					owner.with(|| {
+						crate::l10n::L10n::new(&[]).provide();
+						CheckAgainNote(retry)
+					})
+				},
+				320.0,
+				600.0,
+			)
+			.unwrap();
+			assert!(note.find(&Finder::text(reason)).is_ok(), "{retry:?}");
+			assert_eq!(note.tree().contains("more time"), left.is_some());
+			assert!(left.is_none_or(|left| note.find(&Finder::text(left)).is_ok()));
+		}
+
+		let (_, client) = press_twice(
+			Phase::CheckAgain(PlaceRetry::NotPrecise),
+			Some(ProofKind::Presence),
+			"Try again",
+		);
 		assert_eq!(
 			client
 				.mutation_states(&mutation_scope::<BeginCapture>())

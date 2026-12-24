@@ -30,7 +30,10 @@ use verily_api::ActionFilter;
 use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
 use verily_api::DraftInput;
+use verily_api::PlaceCheck;
+use verily_api::PlaceRetry;
 use verily_api::ProofKind;
+use verily_api::ReportCategory;
 use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
@@ -484,8 +487,8 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 			ReportContent {
 				target_kind: "action".into(),
 				target_id: saved.id.clone(),
-				reason: "unsafe_location".into(),
-				notes: Some("Construction zone".into()),
+				category: ReportCategory::Other,
+				details: "The bench is inside a construction zone.".into(),
 			},
 		)
 		.await
@@ -719,7 +722,8 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	.unwrap();
 
 	// Exercise a recording-sized body above Axum's default 2 MiB extractor limit.
-	let bytes = vec![0x42; (2 << 20) + 1];
+	let mut bytes = vec![0x42; (2 << 20) + 1];
+	bytes[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
 	let sha_hex = hex_lower(&Sha256::digest(&bytes));
 	let plan = leptoskit_rpc::server::call_as(
 		&db,
@@ -748,6 +752,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 		.presign_put(
 			&plan.object_key,
 			"image/jpeg",
+			1,
 			chrono::Utc::now() - chrono::Duration::minutes(1),
 			1,
 		)
@@ -1675,7 +1680,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
-	assert!(receipt.stored);
+	assert!(matches!(receipt, PlaceCheck::Stored(_)));
 	// Both fixes used to round to the same digest despite different inputs.
 	assert_conflict(
 		leptoskit_rpc::server::call_as(
@@ -1755,7 +1760,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	.unwrap();
 	assert_eq!(nyc_outcome.status, AttemptStatus::PendingReview);
 
-	// 4. Bob checks in 2 km outside London geofence -> Rejected!
+	// 4. Bob checks in 2 km outside London geofence -> not counted, still open.
 	let bob_london = leptoskit_rpc::server::call_as(
 		&db,
 		bob_id.clone(),
@@ -1777,7 +1782,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
-	leptoskit_rpc::server::call_as(
+	let bob_check = leptoskit_rpc::server::call_as(
 		&db,
 		bob_id.clone(),
 		None,
@@ -1793,6 +1798,10 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
+	assert_eq!(
+		bob_check,
+		PlaceCheck::Again(PlaceRetry::OutsideArea { checks_left: 4 })
+	);
 	let bob_outcome = leptoskit_rpc::server::call_as(
 		&db,
 		bob_id,
@@ -1803,7 +1812,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
-	assert_eq!(bob_outcome.status, AttemptStatus::Rejected);
+	assert_eq!(bob_outcome.status, AttemptStatus::CollectingEvidence);
 }
 
 #[tokio::test]
