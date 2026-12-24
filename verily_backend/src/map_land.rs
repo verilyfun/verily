@@ -321,8 +321,17 @@ impl MapLand {
 		// Whoever asked for it before may have found the source down.
 		self.up()?;
 		let about = self.get(source.clone()).await;
-		let address =
-			about.and_then(|about| template(&about).ok_or(LandError::Source("not a TileJSON")));
+		let address = about.and_then(|about| {
+			let address = template(&about).ok_or(LandError::Source("not a TileJSON"))?;
+			let world = Tile {
+				zoom: 0,
+				x: 0,
+				y: 0,
+			};
+			filled(source, &address, world)
+				.map(|_| address)
+				.ok_or(LandError::Source("a TileJSON for elsewhere"))
+		});
 		// Without it there is no square to be had at all.
 		let address = address.map_err(|error| match error {
 			LandError::Source(why) => self.found_down(why),

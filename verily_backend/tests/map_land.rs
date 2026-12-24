@@ -412,11 +412,16 @@ async fn a_source_that_failed_is_left_alone_for_a_while() {
 	assert_eq!(source.fetches.load(SeqCst), 1);
 
 	// Without its TileJSON no square has an address, so one try is enough for
-	// all of them. That is so for one that is broken or gone too.
-	for answer in [
-		StatusCode::BAD_GATEWAY,
-		StatusCode::NOT_FOUND,
-		StatusCode::OK,
+	// all of them. That is so for one that is gone, broken, or names squares on
+	// another host too.
+	let elsewhere = r#"{"tiles":["https://tiles.example/{z}/{x}/{y}"]}"#;
+	let nowhere = r#"{"tiles":["{z}/{x}/{y}"]}"#;
+	for (answer, about) in [
+		(StatusCode::BAD_GATEWAY, "sorry"),
+		(StatusCode::NOT_FOUND, "sorry"),
+		(StatusCode::OK, "sorry"),
+		(StatusCode::OK, elsewhere),
+		(StatusCode::OK, nowhere),
 	] {
 		let asked = Arc::new(AtomicUsize::new(0));
 		let counted = asked.clone();
@@ -424,14 +429,14 @@ async fn a_source_that_failed_is_left_alone_for_a_while() {
 		let app = land_from(&format!("http://{}/", listener.local_addr().unwrap()));
 		let down = Router::new().fallback(move || async move {
 			counted.fetch_add(1, SeqCst);
-			(answer, "sorry")
+			(answer, about)
 		});
 		tokio::spawn(async move { axum::serve(listener, down).await });
 		for x in 0..4 {
 			let (status, ..) = ask(&app, &format!("/api/map/3/{x}/2"), "gzip").await;
 			assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 		}
-		assert_eq!(asked.load(SeqCst), 1, "{answer}");
+		assert_eq!(asked.load(SeqCst), 1, "{answer} {about}");
 	}
 }
 
