@@ -267,8 +267,11 @@ area, never at the exact place, and a hatched circle shows how far off it can
 be once that is larger than the pin.
 
 A map has zoom buttons at its top right and links to its data credits at its
-bottom left. Arrow buttons sit under it once it has been moved or zoomed,
-because not every phone can drag it. Zooming keeps the chosen pin where it is.
+bottom left. In a phone's browser a finger drags the map and two fingers zoom
+it, so leave some of the page beside or below it to scroll by. Arrow buttons sit
+under it once it has been moved or zoomed, for the keyboard and for the iPhone
+and Android apps, which can't drag a map yet. Zooming keeps the chosen pin where
+it is.
 
 ### Escrow jar and reward chip
 

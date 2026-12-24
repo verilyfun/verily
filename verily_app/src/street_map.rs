@@ -240,9 +240,14 @@ fn land_under(key: &str, camera: Camera, size: Size) -> Arc<Basemap> {
 	Arc::clone(&shown.land)
 }
 
+/// Names every street map for `app.css`, which keeps the browser from
+/// scrolling or zooming the page with a finger on one. `LeptosKit` has no class
+/// for that.
+const STREET_MAP: &str = "street-map";
+
 /// A map that fills its frame, with zoom buttons and the credit its data asks
-/// for. Fingers can't drag it on every platform yet, so put [`Moves`] beside
-/// it.
+/// for. Fingers drag it in a browser, and not yet in the iPhone and Android
+/// apps, so put [`moves`] beside it.
 #[component]
 pub(crate) fn StreetMap(
 	/// Names what this map remembers between rebuilds.
@@ -283,6 +288,7 @@ pub(crate) fn StreetMap(
 			)
 	};
 	View()
+		.test_id(STREET_MAP)
 		.class("absolute inset-0 overflow-hidden rounded-3xl")
 		.child(
 			WiredMap::builder()
@@ -359,6 +365,13 @@ mod tests {
 			.into_iter()
 			.map(|square| (square.zoom, square.x, square.y))
 			.collect()
+	}
+
+	#[test]
+	fn a_finger_moves_the_map_and_not_the_page() {
+		let ours = include_str!("../../assets/app.css");
+		let rule = format!("[data-testid=\"{STREET_MAP}\"] {{\n\ttouch-action: none;\n}}");
+		assert!(ours.contains(&rule), "{rule}");
 	}
 
 	#[test]
