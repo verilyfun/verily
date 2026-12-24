@@ -457,7 +457,9 @@ pub async fn end_early(
 /// without a person.
 ///
 /// The caller asks before it reserves anything, so the proof can still wait for
-/// a reviewer. [`reserve_payout`] checks everything again under the pool lock.
+/// a reviewer. [`reserve_payout`] checks everything again under the pool lock,
+/// by the same `proof_received_at`: proof sent in time can win from a reward
+/// that has ended since, and later proof wins nothing.
 ///
 /// # Errors
 ///
@@ -469,11 +471,12 @@ pub async fn wins_reviewed_payout(
 	action_id: leptoskit_db::Id<ActionRow>,
 	attempt_id: Uuid,
 	account_id: Uuid,
+	proof_received_at: Timestamp,
 ) -> Result<bool, RewardsError> {
 	let Some(pool) = pool_for_action(connection, action_id).await? else {
 		return Ok(false);
 	};
-	if parse_status(&pool.status) != Some(RewardPoolStatus::Funded)
+	if !is_payable(&pool, proof_received_at, Utc::now())
 		|| !review_blocks_release(
 			pool.amount_per_payout,
 			Some(rewards.review_threshold_atoms),

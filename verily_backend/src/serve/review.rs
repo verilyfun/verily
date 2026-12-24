@@ -4,6 +4,7 @@
 //! proof in it. A model verdict is not this: a decision here is a person's,
 //! and it is the only path that accepts proof the verifier sent to review.
 
+use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Connection;
 use leptoskit_db::Dialect;
@@ -31,6 +32,7 @@ use super::attempts::decision_status;
 use super::attempts::is_media;
 use super::attempts::latest_decision;
 use super::attempts::owned_attempt;
+use super::attempts::proof_received_at;
 use super::attempts::record_decision;
 use super::attempts::settle;
 use super::attempts::status_name;
@@ -424,17 +426,28 @@ pub(super) async fn hold_for_payout(
 			unseen.push(decision.evidence_id);
 		}
 	}
-	if unseen.is_empty()
-		|| !verily_rewards::store::wins_reviewed_payout(
-			connection,
-			&backend.rewards,
-			attempt.action_id,
-			attempt.id.uuid(),
-			attempt.participant_id.uuid(),
-		)
-		.await
-		.map_err(into_rpc)?
-	{
+	if unseen.is_empty() {
+		return Ok(false);
+	}
+	let proofs: Vec<_> = accepted
+		.iter()
+		.flatten()
+		.map(|decision| decision.evidence_id)
+		.collect();
+	let received_at = proof_received_at(connection, &proofs)
+		.await?
+		.unwrap_or_else(Utc::now);
+	let wins = verily_rewards::store::wins_reviewed_payout(
+		connection,
+		&backend.rewards,
+		attempt.action_id,
+		attempt.id.uuid(),
+		attempt.participant_id.uuid(),
+		received_at,
+	)
+	.await
+	.map_err(into_rpc)?;
+	if !wins {
 		return Ok(false);
 	}
 	for evidence in unseen {
