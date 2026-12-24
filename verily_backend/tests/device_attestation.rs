@@ -134,6 +134,7 @@ async fn an_android_signature_without_a_trusted_chain_never_raises_provenance() 
 				signature_b64: Some(STANDARD.encode([7_u8; 64])),
 				key_id_b64: None,
 				integrity_token: None,
+				device_check_token: None,
 			},
 		)
 		.await
@@ -205,6 +206,7 @@ async fn another_participants_digest_is_not_attested_through_this_attempt() {
 				signature_b64: Some(STANDARD.encode([7_u8; 64])),
 				key_id_b64: None,
 				integrity_token: None,
+				device_check_token: None,
 			},
 		)
 		.await;
@@ -244,6 +246,7 @@ async fn identical_digests_cannot_cross_requirements_or_capture_windows() {
 		challenge: challenge.into(),
 		digest_hex: digest(3),
 	};
+	let unused = world.call(&ada.identity, open(&photo)).await.unwrap();
 	let mut windows = Vec::new();
 	for key in [&photo, &location] {
 		let window = world.call(&ada.identity, open(key)).await.unwrap();
@@ -267,7 +270,6 @@ async fn identical_digests_cannot_cross_requirements_or_capture_windows() {
 		);
 		windows.push(window);
 	}
-	let unused = world.call(&ada.identity, open(&photo)).await.unwrap();
 	for challenge in [&windows[1].challenge, &unused.challenge] {
 		assert!(
 			!world
@@ -452,6 +454,8 @@ async fn app_attest_requires_the_consumed_window_and_cannot_be_replayed() {
 		public_key_b64: PUBLIC.into(),
 		sign_count: 0,
 		receipt_b64: None,
+		receipt_not_before: None,
+		receipt_refresh_after: None,
 		receipt_expires_at: None,
 		risk_metric: None,
 		revoked_at: None,
@@ -471,6 +475,7 @@ async fn app_attest_requires_the_consumed_window_and_cannot_be_replayed() {
 		signature_b64: None,
 		key_id_b64: Some(STANDARD.encode(key_id)),
 		integrity_token: None,
+		device_check_token: None,
 	};
 	let complete = || CompleteAttempt {
 		attempt_id: ATTEMPT.into(),

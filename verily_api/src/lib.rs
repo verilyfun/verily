@@ -102,6 +102,42 @@ pub struct ActionDetail {
 	/// Unreserved payouts at read time, if known. This does not reserve one for the viewer.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub payouts_remaining: Option<i64>,
+	/// The signed-in person created this action.
+	#[serde(default)]
+	pub viewer_is_creator: bool,
+	/// Whether the action could be started when the server answered. It explains
+	/// the page; starting still asks the server. Older answers don't have it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub availability: Option<ActionAvailability>,
+	/// RFC 3339 instant. Without one the action opens as soon as it is live.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub opens_at: Option<String>,
+	/// RFC 3339 instant. Without one the action has no closing date.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub closes_at: Option<String>,
+	/// How often one person can do it. Older answers don't say.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub recurrence: Option<DraftRecurrence>,
+}
+
+/// Whether an action can be started, and if not, why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionAvailability {
+	/// Only its creator sees a draft.
+	Draft,
+	NotYetOpen,
+	Open,
+	Closed,
+	/// It has every verified completion its creator asked for.
+	Full,
+	Paused,
+	Completed,
+	/// Verily is reviewing it for safety. Only its creator is told: for
+	/// everyone else it isn't found.
+	Held,
+	/// The App that confirms it is turned off, or can't be asked.
+	AppUnavailable,
 }
 
 /// One proof the action asks for.
@@ -112,6 +148,10 @@ pub struct ProofNeed {
 	pub title: String,
 	/// Fresh capture. The screen opens the shell plugin and never a library.
 	pub live: bool,
+	/// What the creator asks people to do for it, in the creator's words.
+	/// Never what the proof is checked against.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub instructions: Option<String>,
 }
 
 /// Kinds of proof an action can ask for.
@@ -469,11 +509,34 @@ impl Default for DraftSchedule {
 	}
 }
 
+/// Where the creator's action stands. The server reports it and ignores
+/// whatever a client sends back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftStatus {
+	#[default]
+	Draft,
+	Live,
+	Paused,
+	Completed,
+}
+
+impl DraftStatus {
+	/// Only a draft can still be saved.
+	#[must_use]
+	pub const fn is_draft(&self) -> bool {
+		matches!(self, Self::Draft)
+	}
+}
+
 /// What the editor saves. Public views never expose exact coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DraftInput {
 	pub id: Option<String>,
+	/// Left out for a draft, so older editors can still open one.
+	#[serde(default, skip_serializing_if = "DraftStatus::is_draft")]
+	pub status: DraftStatus,
 	pub title: String,
 	pub summary: String,
 	pub place_name: String,
@@ -500,6 +563,7 @@ impl DraftInput {
 	pub fn blank() -> Self {
 		Self {
 			id: None,
+			status: DraftStatus::Draft,
 			title: String::new(),
 			summary: String::new(),
 			place_name: String::new(),
@@ -598,6 +662,19 @@ pub struct CaptureWindow {
 	pub movement_kind: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub target_repetitions: Option<u32>,
+	/// Set when this window's proof is already stored, such as after the app
+	/// closed before finishing. No sensor opens for it again.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stored: Option<StoredProof>,
+}
+
+/// Proof the server holds for an attempt that is not finished.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoredProof {
+	pub digest_hex: String,
+	/// Whether the phone that captured it still has to sign `digest_hex`.
+	/// Otherwise only the attempt is left to complete.
+	pub needs_signature: bool,
 }
 
 /// The spoken word for this window, from the server's list.
@@ -1071,14 +1148,26 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn older_funded_actions_have_unknown_availability() {
-		let detail: ActionDetail = serde_json::from_value(serde_json::json!({
+	fn older_action_answers_still_parse_and_say_nothing_they_do_not_know() {
+		let old = serde_json::json!({
 			"id": "river", "title": "River", "summary": "", "creator": "Verily",
-			"place_name": "", "radius_meters": 0, "proofs": [],
+			"place_name": "", "radius_meters": 0,
+			"proofs": [{"id": "photo", "kind": "photo", "title": "Photo", "live": true}],
 			"reward_label": "2 USDC", "rewarded": true, "funded": true
-		}))
-		.unwrap();
+		});
+		let detail: ActionDetail = serde_json::from_value(old.clone()).unwrap();
 		assert_eq!(detail.payouts_remaining, None);
+		assert_eq!(detail.proofs[0].instructions, None);
+		assert_eq!(detail.availability, None);
+		assert_eq!((&detail.opens_at, &detail.closes_at), (&None, &None));
+		assert_eq!(detail.recurrence, None);
+		assert!(!detail.viewer_is_creator);
+
+		// Every field an older client reads keeps its name and value.
+		let new = serde_json::to_value(&detail).unwrap();
+		for (field, value) in old.as_object().unwrap() {
+			assert_eq!(&new[field], value, "{field}");
+		}
 	}
 
 	#[test]
@@ -1126,6 +1215,29 @@ mod tests {
 			serde_json::json!({"kind":"phone_toss","repetitions":1}),
 		] {
 			assert!(serde_json::from_value::<PhoneMotion>(invalid).is_err());
+		}
+	}
+
+	#[test]
+	fn a_draft_keeps_its_older_shape_and_a_published_action_says_where_it_stands() {
+		let json = serde_json::to_value(DraftInput::blank()).unwrap();
+		assert!(json.get("status").is_none());
+		assert_eq!(
+			serde_json::from_value::<DraftInput>(json).unwrap().status,
+			DraftStatus::Draft
+		);
+		for (status, name) in [
+			(DraftStatus::Live, "live"),
+			(DraftStatus::Paused, "paused"),
+			(DraftStatus::Completed, "completed"),
+		] {
+			let draft = DraftInput {
+				status,
+				..DraftInput::blank()
+			};
+			let json = serde_json::to_value(&draft).unwrap();
+			assert_eq!(json["status"], name);
+			assert_eq!(serde_json::from_value::<DraftInput>(json).unwrap(), draft);
 		}
 	}
 

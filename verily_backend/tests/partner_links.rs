@@ -22,6 +22,7 @@ use support::assert_not_found;
 use support::assert_unauthorized;
 use support::world;
 use tower::ServiceExt as _;
+use verily_api::ActionAvailability;
 use verily_api::AppProofPhase;
 use verily_api::AttemptOpened;
 use verily_api::AttemptStatus;
@@ -35,6 +36,7 @@ use verily_app::ops::CompleteAttempt;
 use verily_app::ops::CreateApp;
 use verily_app::ops::DecideAppLink;
 use verily_app::ops::DescribeAppLink;
+use verily_app::ops::GetAction;
 use verily_app::ops::ListMyApps;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::RemoveAppRedirectUri;
@@ -838,23 +840,64 @@ async fn both_accounts_must_still_be_eligible_at_the_link_decision() {
 
 const CONFIRM: &str = "/api/v1/confirmations";
 
+/// Sends one signed action write and reads its answer.
+async fn write_action(
+	world: &World,
+	app: &VerilyAppCreated,
+	path: &str,
+	body: &Value,
+	expected: StatusCode,
+) -> Value {
+	let request = Request::post(path)
+		.header("authorization", format!("Bearer {}", app.api_key_once))
+		.header("content-type", "application/json")
+		.header("Verily-Timestamp", Utc::now().timestamp())
+		.body(Body::from(body.to_string()))
+		.unwrap();
+	let response = router(world.db.clone(), world.backend.clone())
+		.oneshot(request)
+		.await
+		.unwrap();
+	read(response, expected).await
+}
+
 async fn draft(world: &World, app: &VerilyAppCreated) -> String {
-	let body = json!({"actionKey":"walk", "title":"Take a walk", "description":"Log your walk."});
-	let draft = read(
-		post(world, app, "/api/v1/actions", &body).await,
-		StatusCode::OK,
-	)
-	.await;
-	draft["id"].as_str().unwrap().to_owned()
+	draft_as(world, app, "walk").await
+}
+
+async fn draft_as(world: &World, app: &VerilyAppCreated, key: &str) -> String {
+	let body = json!({
+		"actionKey": key,
+		"title": "Take a walk",
+		"description": "Log your walk.",
+		"recurrence": "once",
+		"timeZone": "UTC",
+		"requirements": [{
+			"requirementKey": "walk",
+			"title": "Log your walk",
+			"instructions": "Log your walk in the app.",
+		}],
+	});
+	let draft = write_action(world, app, "/api/v1/actions", &body, StatusCode::CREATED).await;
+	draft["action"]["id"].as_str().unwrap().to_owned()
 }
 
 async fn publish(world: &World, app: &VerilyAppCreated) -> String {
-	let id = draft(world, app).await;
+	publish_as(world, app, "walk").await
+}
+
+async fn publish_as(world: &World, app: &VerilyAppCreated, key: &str) -> String {
+	let id = draft_as(world, app, key).await;
 	let path = format!("/api/v1/actions/{id}/publish");
-	assert_eq!(
-		post(world, app, &path, &json!({})).await.status(),
-		StatusCode::OK
-	);
+	let live = write_action(
+		world,
+		app,
+		&path,
+		&json!({"expectedRevision": 1}),
+		StatusCode::OK,
+	)
+	.await;
+	assert_eq!(live["action"]["status"], "active");
 	id
 }
 
@@ -864,7 +907,11 @@ async fn a_partner_pauses_a_live_action_and_nothing_else() {
 	let owner = world.person("owner@example.test").await;
 	let app = register(&world, &owner, "hiker").await;
 	let id = draft(&world, &app).await;
-	let pause = format!("/api/v1/actions/{id}/pause");
+	let write = async |verb: &str, revision: i64, expected| {
+		let path = format!("/api/v1/actions/{id}/{verb}");
+		let body = json!({"expectedRevision": revision});
+		write_action(&world, &app, &path, &body, expected).await
+	};
 	let stored = async || {
 		ActionRow::get(&world.db, Id::from_uuid(id.parse().unwrap()))
 			.await
@@ -872,31 +919,22 @@ async fn a_partner_pauses_a_live_action_and_nothing_else() {
 	};
 
 	// A paused draft could be resumed, which would skip publishing.
-	assert_eq!(
-		post(&world, &app, &pause, &json!({})).await.status(),
-		StatusCode::CONFLICT
-	);
+	let refused = write("pause", 1, StatusCode::CONFLICT).await;
+	assert_eq!(refused["error"], "not_live");
 	assert_eq!(stored().await.status, "draft");
 
-	let publish = format!("/api/v1/actions/{id}/publish");
-	assert_eq!(
-		post(&world, &app, &publish, &json!({})).await.status(),
-		StatusCode::OK
-	);
-	assert_eq!(
-		read(post(&world, &app, &pause, &json!({})).await, StatusCode::OK).await,
-		json!({"id": id, "status": "paused"})
-	);
+	write("publish", 1, StatusCode::OK).await;
+	let paused = write("pause", 2, StatusCode::OK).await;
+	assert_eq!(paused["action"]["id"], id);
+	assert_eq!(paused["action"]["status"], "paused");
 	assert_eq!(stored().await.status, "paused");
 
 	for status in ["paused", "completed"] {
 		let mut action = stored().await;
 		action.status = status.to_owned();
 		action.save(&world.db).await.unwrap();
-		assert_eq!(
-			post(&world, &app, &pause, &json!({})).await.status(),
-			StatusCode::CONFLICT
-		);
+		let refused = write("pause", 2, StatusCode::CONFLICT).await;
+		assert_eq!(refused["error"], "not_live");
 		assert_eq!(stored().await.status, status);
 	}
 }
@@ -1412,6 +1450,55 @@ async fn pull_action(world: &World, owner: &Person, app: &VerilyAppCreated) -> S
 	.await
 	.unwrap();
 	draft.id.to_string()
+}
+
+/// The page explains a refusal before it happens, so both read one rule.
+#[tokio::test]
+async fn an_action_says_when_its_app_cannot_confirm_it() {
+	use ActionAvailability::{AppUnavailable, Draft, Open};
+
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let unpublished = draft(&world, &app).await;
+	let push = publish_as(&world, &app, "stroll").await;
+	let pull = pull_action(&world, &owner, &app).await;
+	let availability = async |person: &Person, action_id: &str| {
+		let read = GetAction {
+			action_id: action_id.to_owned(),
+		};
+		let detail = world.call(&person.identity, read).await.unwrap();
+		detail.availability.unwrap()
+	};
+	// Verily only calls the App for a pull. A push comes from the App itself.
+	let hook = Some("https://partner.example/verify");
+	for (webhook_url, active, pushed, pulled) in [
+		(hook, true, Open, Open),
+		(None, true, Open, AppUnavailable),
+		(hook, false, AppUnavailable, AppUnavailable),
+	] {
+		let change = UpdateApp {
+			app_id: app.app.id.clone(),
+			name: "hiker".into(),
+			webhook_url: webhook_url.map(Into::into),
+			active,
+		};
+		// Turning an App off is final, so that comes last.
+		world.call(&owner.identity, change).await.unwrap();
+		for (action, expected) in [(&push, pushed), (&pull, pulled)] {
+			for person in [&owner, &walker] {
+				assert_eq!(availability(person, action).await, expected);
+			}
+			let start = BeginAttempt {
+				action_id: action.clone(),
+			};
+			let started = world.call(&walker.identity, start).await;
+			assert_eq!(started.is_ok(), expected == Open, "{started:?}");
+		}
+		// Nobody can start a draft anyway, and that is the first thing to change.
+		assert_eq!(availability(&owner, &unpublished).await, Draft);
+	}
 }
 
 fn ask(opened: &AttemptOpened) -> RequestAppVerification {
@@ -2476,6 +2563,8 @@ async fn a_settlement_the_server_must_retry_spends_exactly_one_slot() {
 	let action = publish(&world, &app).await;
 	begin(&world, &person, &action).await;
 	let body = event(&link(&world, &person, &app, "member").await);
+	// Creating and publishing the action spent slots of the same budget.
+	arrange_budget(&world, &app, None, 0).await;
 	world
 		.db
 		.run_script(
