@@ -2034,14 +2034,20 @@ pub(super) fn proof_matches(
 	kind: &str,
 	level: &str,
 ) -> bool {
-	if required_kind == ActionRequirementKind::ExternalApp {
+	answers(required_kind, kind)
 		// Partner milestones come from the server's confirmation worker.
-		return matches!(kind, "external_app" | "externalApp");
-	}
-	kind == name(&required_kind)
-		&& (allows_unsigned_capture(backend)
+		&& (required_kind == ActionRequirementKind::ExternalApp
+			|| allows_unsigned_capture(backend)
 			|| matches!(level, "play_integrity_verified" | "secure_enclave_attested")
 			|| (level == "hardware_attested" && backend.play_integrity.is_none()))
+}
+
+/// Whether stored proof is of the kind a requirement asks for. An App's
+/// confirmation is stored as `external_app`, unlike the requirement's own
+/// `externalApp`.
+pub(super) fn answers(required: ActionRequirementKind, stored: &str) -> bool {
+	stored == name(&required)
+		|| (required == ActionRequirementKind::ExternalApp && stored == "external_app")
 }
 
 /// Rebuild the verified manifest before settlement. Older provenance labels
