@@ -37,14 +37,21 @@ lk cloud env create staging
 ```
 
 The database needs PostGIS 3, which an environment's own database role isn't
-allowed to create. The cluster has to run a Postgres image with PostGIS, which
-`[postgres].image` in its platform configuration sets.
+allowed to create. The cluster needs two things for it:
 
-From the LeptosKit release after 0.5.1, `lk cloud deploy` tells the cloud which
-extensions the migrations create, and the cloud creates them before the app
-starts. With 0.5.1, the cluster's operator does that once in each environment's
-database, after its first deployment has made the database and stopped at the
-migration. The next deployment then goes through:
+- A Postgres image with PostGIS, which `[postgres].image` in its platform
+  configuration sets.
+- A LeptosKit Cloud with
+  [leptoskit#1621](https://github.com/leptoskit/leptoskit/pull/1621), which puts
+  the schema `extensions` on every database's search path. An older one clears a
+  database's settings at each deployment, so a search path set by hand is gone
+  before the migrations run.
+
+From the LeptosKit release after 0.5.1, `lk cloud deploy` also tells the cloud
+which extensions the migrations create, and the cloud creates them before the
+app starts. With 0.5.1, the cluster's operator does that once in each
+environment's database, after its first deployment has made the database and
+stopped at the migration. The next deployment then goes through:
 
 ```sql
 CREATE SCHEMA extensions;
