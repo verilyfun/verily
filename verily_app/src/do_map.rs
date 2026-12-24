@@ -1,8 +1,12 @@
-//! A north-up plot of public cells. No tiles, geocoding or device location.
+//! The Do map: public grid cells on real streets. It never shows an exact
+//! place or the person's own position.
+
+use std::sync::Arc;
 
 use leptoskit::native::{Live, Role as AriaRole};
 use leptoskit::prelude::{Element, Get, Pressable, Set, Text, View};
 use leptoskit::yoga::Dimension;
+use leptoskit_skribble::maps::{Camera, LatLng, LatLngBounds, OnCamera};
 use leptoskit_skribble::{FillStyle, Shape, Sketch};
 use verily_ink::sketches;
 
@@ -12,51 +16,77 @@ use crate::l10n::use_l10n;
 use crate::model::{ActionCard, ActionMapPin, MapCell};
 use crate::routes::Navigation;
 use crate::state::remember;
+use crate::street_map::{self, Room, Size, StreetMap};
 use crate::theme::{self, Role};
 
-// Group at the smallest plot size. The same 5:4 extent grows with the
-// notebook, so resizing never separates a group or changes the scale label.
-const WIDTH: f64 = 280.0;
-const HEIGHT: f64 = 224.0;
-const INSET: f64 = 26.0;
+/// Until the map is laid out, group as on the smallest phone.
+const SMALLEST: Size = (280.0, 224.0);
+/// Half a pin and its halo, so no pin starts at an edge.
+const INSET: f32 = 28.0;
+/// Half the side of a pin's target.
+const REACH: f32 = 22.0;
+/// How close the map opens: enough streets to know the area by.
+const OPENING_ZOOM: f64 = 13.5;
+/// Places are rounded to about half a kilometre, so closer streets would
+/// promise an exact spot.
+const CLOSEST: f64 = 15.0;
 
 #[derive(Debug)]
 struct Marker {
-	x: i32,
-	y: i32,
+	x: f32,
+	y: f32,
 	indices: Vec<usize>,
 }
 
-/// Fit a local equirectangular projection, with one scale for both axes.
-/// Cut the longitude circle in its largest empty gap so neighbouring cells
-/// across the date line stay together.
-fn project(cells: &[MapCell]) -> (Vec<Marker>, i64) {
+fn center(cell: MapCell) -> LatLng {
+	let (latitude, longitude) = cell.center();
+	LatLng::new(latitude, longitude)
+}
+
+/// The camera that shows every cell beside the zoom buttons.
+///
+/// It cuts the longitude circle in its largest empty gap, so neighbouring
+/// cells across the date line stay together.
+fn fit(cells: &[MapCell], (width, height): Size) -> Camera {
 	const WORLD: i32 = 360 * MapCell::PER_DEGREE;
-	let mut east: Vec<_> = cells.iter().map(|c| c.east).collect();
+	let mut east: Vec<_> = cells.iter().map(|cell| cell.east).collect();
 	east.sort_unstable();
-	let Some(&first) = east.first() else {
-		return (Vec::new(), 0);
+	let north = cells.iter().map(|cell| cell.north);
+	let (Some(&first), Some(south), Some(north)) = (east.first(), north.clone().min(), north.max())
+	else {
+		return Camera::default();
 	};
 	east.push(first + WORLD);
-	let west = east.windows(2).max_by_key(|w| w[1] - w[0]).unwrap()[1];
-	let across = |c: &MapCell| f64::from((c.east - west).rem_euclid(WORLD));
-	let span = cells.iter().map(across).fold(0.0, f64::max);
-	let north = f64::from(cells.iter().map(|c| c.north).max().unwrap());
-	let south = f64::from(cells.iter().map(|c| c.north).min().unwrap());
-	let middle = (north + south) / 2.0;
-	let degree = f64::from(MapCell::PER_DEGREE);
-	let aspect = (middle / degree).to_radians().cos();
-	let scale = ((WIDTH - 2.0 * INSET) / (span * aspect).max(2.0))
-		.min((HEIGHT - 2.0 * INSET) / (north - south).max(2.0));
+	let (last, west) = east
+		.windows(2)
+		.map(|pair| (pair[0], pair[1]))
+		.max_by_key(|(from, to)| to - from)
+		.unwrap_or((first, first));
+	let bounds = LatLngBounds::new(
+		center(MapCell {
+			north: south,
+			east: west,
+		})
+		.wrapped(),
+		center(MapCell { north, east: last }).wrapped(),
+	);
+	let free = width - street_map::CONTROLS;
+	let camera = Camera::fit(bounds, free, height, INSET);
+	Camera::new(camera.center, camera.zoom.min(OPENING_ZOOM))
+		.dragged(-street_map::CONTROLS / 2.0, 0.0)
+}
+
+/// Pins whose targets would overlap share one. Moving the map keeps the
+/// groups, and zooming in splits them.
+fn group(cells: &[MapCell], camera: Camera, (width, height): Size) -> Vec<Marker> {
 	let mut markers: Vec<Marker> = Vec::new();
 	for (index, cell) in cells.iter().enumerate() {
-		let x = (WIDTH / 2.0 + (across(cell) - span / 2.0) * aspect * scale).round() as i32;
-		let y = (HEIGHT / 2.0 + (middle - f64::from(cell.north)) * scale).round() as i32;
+		let (x, y) = camera.project(center(*cell), width, height);
 		// Keep each group anchored at its first actual cell. Moving an
 		// anchor after a merge could cover another button.
 		if let Some(marker) = markers
 			.iter_mut()
-			.find(|m| (m.x - x).abs() < 48 && (m.y - y).abs() < 48)
+			.find(|m| (m.x - x).abs() < 48.0 && (m.y - y).abs() < 48.0)
 		{
 			marker.indices.push(index);
 		} else {
@@ -67,8 +97,50 @@ fn project(cells: &[MapCell]) -> (Vec<Marker>, i64) {
 			});
 		}
 	}
-	let km_across = (WIDTH / scale * 111.2 / degree).round() as i64;
-	(markers, km_across)
+	markers
+}
+
+/// Metres on the ground for each point of the map, at its centre.
+fn metres(camera: Camera) -> f64 {
+	40_075_016.7 * camera.center.lat.to_radians().cos() / camera.world_size()
+}
+
+/// How far from the middle of `cell` its place can be, in points of the map.
+fn doubt(cell: MapCell, camera: Camera) -> f32 {
+	let (latitude, _) = cell.center();
+	let half = 0.5 / f64::from(MapCell::PER_DEGREE);
+	// Reaches the corners of the cell.
+	let degrees = half.hypot(half * latitude.to_radians().cos());
+	(degrees * 40_075_016.7 / 360.0 / metres(camera)) as f32
+}
+
+/// The hatched circle that the place under a pin is somewhere inside of. It
+/// appears once it is larger than the pin.
+fn surroundings(cell: MapCell, camera: Camera, (width, height): Size) -> Option<Element> {
+	let radius = doubt(cell, camera);
+	if radius < REACH * 1.5 {
+		return None;
+	}
+	let (x, y) = camera.project(center(cell), width, height);
+	let side = 2.0 * radius + 4.0;
+	let middle = f64::from(side) / 2.0;
+	Some(
+		Sketch::builder()
+			.width(side)
+			.height(side)
+			.shapes(vec![Shape::circle(middle, middle, f64::from(2.0 * radius))])
+			.theme(Role::Place.pen())
+			.stroke(Role::Place.tone())
+			.fill(Role::Place.tone())
+			.fill_style(FillStyle::Hachure)
+			.seed(133)
+			.class("absolute opacity-60")
+			.build()
+			.with_style(|style| {
+				style.inset.left = Dimension::Points(x - side / 2.0);
+				style.inset.top = Dimension::Points(y - side / 2.0);
+			}),
+	)
 }
 
 pub(super) fn actions(
@@ -94,50 +166,92 @@ pub(super) fn actions(
 		);
 	}
 	let cells: Vec<_> = placed.iter().map(|(_, pin)| pin.cell).collect();
-	let (markers, km) = project(&cells);
+	let room = Room::new("do.map");
+	let size = room.size().unwrap_or(SMALLEST);
+	// Where someone moved the map to, for as long as it shows these places.
+	let moved = remember("do.map.camera", || None::<(Vec<MapCell>, Camera)>);
+	let held = moved
+		.get()
+		.filter(|(places, _)| *places == cells)
+		.map(|(_, camera)| camera);
+	let camera = held.unwrap_or_else(|| fit(&cells, size));
+	let move_to: OnCamera = {
+		let cells = cells.clone();
+		Arc::new(move |camera| moved.set(Some((cells.clone(), camera))))
+	};
+	let markers = group(&cells, camera, size);
 	let selection = remember("do.map.selection", String::new);
 	let selected = selection.get();
 	let active = markers
 		.iter()
 		.position(|marker| marker.indices.iter().any(|&i| placed[i].0.id == selected))
 		.unwrap_or(0);
-	let mut plot = View()
-		.class(format!(
-			"relative w-full aspect-[5/4] shrink-0 rounded-3xl {}",
-			theme::RAISED
-		))
+
+	let mut frame = View()
+		.class(
+			"relative w-full max-[360px]:max-w-[280px] aspect-[5/4] sm:aspect-[16/9] self-center \
+			 shrink-0 rounded-3xl",
+		)
+		.class(verily_ink::tone_class("bg", verily_ink::LAND))
 		.role(AriaRole::Group)
 		.test_id("do-map")
-		.aria_label(l.do_map_label())
-		.child(grid());
-	for (index, marker) in markers.iter().enumerate() {
-		let card = &placed[marker.indices[0]].0;
-		let count = marker.indices.len();
-		let label = if count == 1 {
-			l.do_map_pin(&card.title)
-		} else {
-			l.do_map_cluster(count as i64, &card.title)
-		};
-		let id = card.id.clone();
-		let halo = format!("do-pin-halo-{}", card.id);
-		let seed = chrome::seed_for(&id);
-		plot = plot.child(
-			Pressable(label)
-				.test_id(format!("do-pin-{id}"))
-				.aria_pressed(index == active)
-				.class(format!(
-					"absolute w-11 h-11 items-center justify-center {}",
-					theme::PRESS
-				))
-				.class(format!(
-					"left-[{:.3}%] top-[{:.3}%] -ml-[22px] -mt-[22px]",
-					100.0 * f64::from(marker.x) / WIDTH,
-					100.0 * f64::from(marker.y) / HEIGHT,
-				))
-				.on_press(move || selection.set(id.clone()))
-				.child(symbol(count, index == active, seed, &halo)),
+		.aria_label(l.do_map_label());
+	if room.size().is_some() {
+		// Every place of the open group could be anywhere in its own circle.
+		let mut open: Vec<_> = markers[active].indices.iter().map(|&i| cells[i]).collect();
+		open.dedup();
+		let mut marks: Vec<_> = open
+			.into_iter()
+			.filter_map(|cell| surroundings(cell, camera, size))
+			.collect();
+		let pins = markers
+			.iter()
+			.enumerate()
+			.filter(|(_, marker)| {
+				(-REACH..size.0 + REACH).contains(&marker.x)
+					&& (-REACH..size.1 + REACH).contains(&marker.y)
+			})
+			.map(|(index, marker)| {
+				let card = &placed[marker.indices[0]].0;
+				let count = marker.indices.len();
+				let label = if count == 1 {
+					l.do_map_pin(&card.title)
+				} else {
+					l.do_map_cluster(count as i64, &card.title)
+				};
+				let id = card.id.clone();
+				let halo = format!("do-pin-halo-{id}");
+				let (left, top) = (marker.x - REACH, marker.y - REACH);
+				let symbol = symbol(count, index == active, chrome::seed_for(&id), &halo);
+				Pressable(label)
+					.test_id(format!("do-pin-{id}"))
+					.aria_pressed(index == active)
+					.class("absolute w-11 h-11 items-center justify-center")
+					.class(theme::PRESS)
+					.on_press(move || selection.set(id.clone()))
+					.child(symbol)
+					.with_style(move |style| {
+						style.inset.left = Dimension::Points(left);
+						style.inset.top = Dimension::Points(top);
+					})
+			});
+		marks.extend(pins);
+		frame = frame.child(
+			StreetMap::builder()
+				.key("do.map")
+				.size(size)
+				.camera(camera)
+				.on_camera(Arc::clone(&move_to))
+				.closest(CLOSEST)
+				.held((markers[active].x, markers[active].y))
+				.marks(marks)
+				.build(),
 		);
 	}
+
+	let km = (f64::from(size.0) * metres(camera) / 1000.0)
+		.round()
+		.max(1.0) as i64;
 	let entries = markers[active]
 		.indices
 		.iter()
@@ -149,55 +263,27 @@ pub(super) fn actions(
 	View()
 		.class("gap-1 md:gap-3")
 		.child(Text(l.do_map_hint()).class(format!("{} {}", theme::LABEL, theme::muted())))
+		.child(room.measure(frame))
+		.child(chrome::Label(l.do_map_scale(km)).class("self-center text-center"))
+		// Everything is in view until someone moves the map.
+		.children(held.map(|_| {
+			View()
+				.class("flex-row flex-wrap items-center justify-center gap-3 py-1")
+				.child(street_map::moves(camera, move_to))
+				.child(
+					chrome::Quiet::builder()
+						.label(l.do_map_show_all())
+						.on_press(move || moved.set(None))
+						.seed(131)
+						.build(),
+				)
+		}))
 		.child(
 			View()
-				.class("gap-2 max-[360px]:gap-1 md:flex-row md:gap-6")
-				.child(
-					View()
-						.class("w-full max-w-[408px] max-[360px]:max-w-[280px] self-center gap-1 shrink-0 md:w-[408px] md:self-start")
-						.child(plot)
-						.child(
-							View()
-								.class("flex-row items-center justify-between gap-1")
-								.child(chrome::Label(l.do_map_west()))
-								.child(chrome::Label(l.do_map_scale(km)).class("shrink min-w-0 text-center"))
-								.child(chrome::Label(l.do_map_east())),
-						),
-				)
-				.child(
-					View()
-						.class("min-w-0 md:flex-1 gap-3")
-						.aria_live(Live::Polite)
-						.children(entries),
-				),
+				.class("min-w-0 gap-3 pt-1")
+				.aria_live(Live::Polite)
+				.children(entries),
 		)
-}
-
-fn grid() -> Element {
-	let mut lines = Vec::new();
-	// Equal spacing in both directions on the north-up projection.
-	let step = WIDTH / 5.0;
-	for tick in 1..5 {
-		let x = step * f64::from(tick);
-		lines.push(Shape::line((x, 6.0), (x, HEIGHT - 6.0)));
-	}
-	for tick in 1..4 {
-		let y = step * f64::from(tick);
-		lines.push(Shape::line((6.0, y), (WIDTH - 6.0, y)));
-	}
-	Sketch::builder()
-		.width(WIDTH as f32)
-		.height(HEIGHT as f32)
-		.shapes(lines)
-		.stroke(Role::Place.wash())
-		.theme(theme::PEN)
-		.seed(125)
-		.class("absolute left-0 top-0")
-		.build()
-		.with_style(|style| {
-			style.width = Dimension::Percent(1.0);
-			style.height = Dimension::Percent(1.0);
-		})
 }
 
 fn symbol(count: usize, active: bool, seed: i64, halo: &str) -> Element {
@@ -305,20 +391,61 @@ mod tests {
 			MapCell::rounded(0.0, 179.96).unwrap(),
 			MapCell::rounded(0.1, -179.95).unwrap(),
 		];
-		let (markers, km) = project(&cells);
+		let camera = fit(&cells, SMALLEST);
+		let markers = group(&cells, camera, SMALLEST);
 		assert_eq!(markers.len(), 2);
 		assert_eq!(markers[0].indices, [0, 1]);
 		assert!(markers[0].x < markers[1].x && markers[0].y > markers[1].y);
-		assert!((15..=18).contains(&km));
+		for marker in markers {
+			assert!((INSET - 1.0..=SMALLEST.1 - INSET + 1.0).contains(&marker.y));
+			assert!(marker.x >= INSET - 1.0);
+			assert!(marker.x <= SMALLEST.0 - street_map::CONTROLS - INSET + 1.0);
+		}
+		let across = f64::from(SMALLEST.0) * metres(camera);
+		assert!((15_000.0..25_000.0).contains(&across), "{across}");
 	}
 
-	fn nearby(width: f32) -> (WidgetTester, Navigation) {
+	#[test]
+	fn one_place_opens_on_its_streets_and_closer_shows_how_rough_it_is() {
+		let place = MapCell::rounded(51.5, -0.12).unwrap();
+		let camera = fit(&[place], SMALLEST);
+		assert_eq!(camera.zoom, OPENING_ZOOM);
+		let corner = center(place);
+		let corner = LatLng::new(corner.lat + 0.002_499, corner.lng + 0.002_499);
+		assert_eq!(MapCell::rounded(corner.lat, corner.lng), Some(place));
+		for zoom in [camera.zoom, CLOSEST] {
+			let camera = Camera::new(camera.center, zoom);
+			let (width, height) = SMALLEST;
+			let middle = camera.project(center(place), width, height);
+			let corner = camera.project(corner, width, height);
+			let away = (corner.0 - middle.0).hypot(corner.1 - middle.1);
+			let radius = doubt(place, camera);
+			assert!((0.98..1.02).contains(&(away / radius)), "{away} {radius}");
+			assert!(surroundings(place, camera, SMALLEST).is_some());
+		}
+		let far = Camera::new(camera.center, 10.0);
+		assert!(surroundings(place, far, SMALLEST).is_none());
+	}
+
+	/// Opens the map and tells it its size, as every host does after a layout.
+	fn open_map(ui: &mut WidgetTester, room: Room) {
+		ui.tap(&button("Map")).unwrap();
+		lay_out(ui, room);
+	}
+
+	fn lay_out(ui: &mut WidgetTester, room: Room) {
+		let frame = ui.find(&Finder::test_id("do-map")).unwrap().frame;
+		room.set((frame.width, frame.height));
+		ui.pump();
+	}
+
+	fn nearby(width: f32) -> (WidgetTester, Navigation, Room) {
 		crate::test_runtime::install();
 		let owner = Owner::new();
 		let shared = Shared::new();
 		let nav = Navigation::new(Route::Do);
 		let router = nav.clone();
-		owner.with(|| {
+		let room = owner.with(|| {
 			shared.provide();
 			let here = MapCell::rounded(51.5, -0.12).unwrap();
 			let (lat, lon) = here.center();
@@ -372,6 +499,7 @@ mod tests {
 					if nearby { pins.clone() } else { Vec::new() },
 				);
 			}
+			Room::new("do.map")
 		});
 		let tester = WidgetTester::new(
 			move || {
@@ -382,7 +510,7 @@ mod tests {
 			1600.0,
 		)
 		.unwrap();
-		(tester, nav)
+		(tester, nav, room)
 	}
 
 	fn button(name: &str) -> Finder {
@@ -396,7 +524,7 @@ mod tests {
 		let shared = Shared::new();
 		let nav = Navigation::new(Route::Do);
 		let river = "Photograph the river from Westminster Bridge";
-		owner.with(|| {
+		let room = owner.with(|| {
 			shared.provide();
 			let client = use_query_client();
 			let mut cards = Vec::new();
@@ -463,6 +591,7 @@ mod tests {
 				.into(),
 				pins,
 			);
+			Room::new("do.map")
 		});
 		let mut ui = WidgetTester::new(
 			move || {
@@ -473,16 +602,16 @@ mod tests {
 			700.0,
 		)
 		.unwrap();
-		ui.tap(&button("Map")).unwrap();
+		open_map(&mut ui, room);
 		let pin = Finder::test_id("do-pin-river");
 		assert_eq!(
 			ui.find(&pin).unwrap().props.aria().pressed,
 			Some(Tristate::False)
 		);
 		ui.tap(&pin).unwrap();
-		for (width, height) in [(320.0, 700.0), (390.0, 844.0)] {
+		for (width, height, km) in [(320.0, 700.0, 8), (390.0, 844.0, 7)] {
 			ui.resize(width, height).unwrap();
-			ui.pump();
+			lay_out(&mut ui, room);
 			assert_eq!(
 				ui.find(&pin).unwrap().props.aria().pressed,
 				Some(Tristate::True)
@@ -512,7 +641,7 @@ mod tests {
 				.unwrap()
 				.frame;
 			let scale = ui
-				.find(&Finder::text("↑ North · About 6 km across"))
+				.find(&Finder::text(format!("↑ North · About {km} km across")))
 				.unwrap()
 				.frame;
 			for id in ["code", "book", "park", "river"] {
@@ -553,20 +682,93 @@ mod tests {
 			}
 		}
 		ui.resize(1280.0, 900.0).unwrap();
-		ui.pump();
+		lay_out(&mut ui, room);
 		let map = ui.find(&Finder::test_id("do-map")).unwrap().frame;
 		let card = ui.find(&button(river)).unwrap().frame;
+		assert!(map.width >= 640.0, "{map:?}");
 		assert!(
-			map.width >= 400.0 && map.x + map.width <= card.x,
+			map.y + map.height <= card.y && card.y + card.height <= 900.0,
 			"{map:?} {card:?}"
 		);
 	}
 
 	#[test]
-	fn selected_group_survives_a_round_trip_to_list() {
-		let (mut ui, _) = nearby(320.0);
+	fn moving_the_map_splits_groups_and_the_way_back_shows_every_place() {
+		let (mut ui, _, room) = nearby(320.0);
+		open_map(&mut ui, room);
+		let pin = |ui: &WidgetTester| ui.find(&button("Show Walk")).unwrap().frame;
+		let everything = button("Show every place");
+		let start = pin(&ui);
+		let zoom_in = ui.find(&button("Zoom in")).unwrap().frame;
+		let map = ui.find(&Finder::test_id("do-map")).unwrap().frame;
+		for id in ["Walk", "Sing"] {
+			let pin = ui.find(&Finder::test_id(format!("do-pin-{id}"))).unwrap();
+			assert!(
+				pin.frame.x + pin.frame.width <= zoom_in.x,
+				"{id} is covered"
+			);
+		}
+		assert!(ui.find_all(&everything).is_empty(), "nothing to go back to");
+
+		ui.tap(&button("Zoom out")).unwrap();
+		ui.tap(&button("Zoom out")).unwrap();
+		let all = button("Show 3 actions including Walk");
+		assert!(ui.find(&all).is_ok(), "the places are now too close");
+		ui.tap(&everything).unwrap();
+		assert_eq!(pin(&ui), start);
+
+		// Zooming in keeps the chosen pin where it is, and brings the arrows
+		// for everyone who can't drag the map.
+		ui.tap(&button("Zoom in")).unwrap();
+		assert!((pin(&ui).x - start.x).abs() < 0.1 && (pin(&ui).y - start.y).abs() < 0.1);
 		let group = button("Show 2 actions including Sing");
-		ui.tap(&button("Map")).unwrap();
+		assert!(ui.find_all(&group).is_empty(), "it left the top edge");
+		ui.tap(&button("Move the map west")).unwrap();
+		assert!((pin(&ui).x - start.x - 96.0).abs() < 0.1);
+		ui.tap(&button("Move the map east")).unwrap();
+		assert!((pin(&ui).x - start.x).abs() < 0.1);
+
+		// A pin that leaves the map can't be pressed outside of it, and its
+		// card stays.
+		for _ in 0..4 {
+			ui.tap(&button("Move the map north")).unwrap();
+		}
+		assert!(ui.find_all(&button("Show Walk")).is_empty());
+		assert!(ui.find(&button("Walk")).is_ok());
+		let after = ui.find(&Finder::test_id("do-map")).unwrap().frame;
+		assert_eq!(after, map, "the map stays put while it moves");
+		for _ in 0..9 {
+			ui.tap(&button("Zoom in")).unwrap();
+		}
+		ui.tap(&everything).unwrap();
+		assert_eq!(pin(&ui), start);
+		assert!(ui.find_all(&everything).is_empty());
+	}
+
+	#[test]
+	fn the_map_credits_its_data() {
+		let (mut ui, _, room) = nearby(320.0);
+		open_map(&mut ui, room);
+		let map = ui.find(&Finder::test_id("do-map")).unwrap().frame;
+		for (words, address) in [
+			("© OpenMapTiles", "https://openmaptiles.org/"),
+			(
+				"© OpenStreetMap contributors",
+				"https://www.openstreetmap.org/copyright",
+			),
+		] {
+			let credit = ui.find(&Finder::aria_role(AriaRole::Link, words)).unwrap();
+			assert_eq!(credit.props.href(), Some(address));
+			assert!(credit.frame.x + credit.frame.width <= map.x + map.width);
+			assert!(credit.frame.y + credit.frame.height <= map.y + map.height);
+		}
+	}
+
+	#[test]
+	fn selected_group_survives_a_round_trip_to_list() {
+		let (mut ui, _, room) = nearby(320.0);
+		let group = button("Show 2 actions including Sing");
+		open_map(&mut ui, room);
 		ui.tap(&group).unwrap();
 		ui.tap(&button("List")).unwrap();
 		ui.tap(&button("Map")).unwrap();
@@ -620,11 +822,11 @@ mod tests {
 	#[test]
 	fn switching_views_keeps_nearby_and_opens_either_action_under_a_pin() {
 		for width in [320.0, 1280.0] {
-			let (mut tester, nav) = nearby(width);
+			let (mut tester, nav, room) = nearby(width);
 			assert_eq!(tester.find_all(&Finder::text("About 1.5 km away")).len(), 2);
 			assert!(tester.find(&Finder::text("In your area")).is_ok());
 			assert!(tester.find(&Finder::test_id("entry-arrow-Walk")).is_ok());
-			tester.tap(&button("Map")).unwrap();
+			open_map(&mut tester, room);
 			for label in ["Map", "Nearby", "Show Walk"] {
 				assert_eq!(
 					tester.find(&button(label)).unwrap().props.aria().pressed,
@@ -654,7 +856,7 @@ mod tests {
 
 	#[test]
 	fn no_matching_pins_leaves_the_list_available() {
-		let (mut tester, _) = nearby(320.0);
+		let (mut tester, ..) = nearby(320.0);
 		tester.tap(&button("Map")).unwrap();
 		tester.tap(&button("All")).unwrap();
 		assert!(tester.find(&Finder::text("No places to show")).is_ok());
@@ -666,8 +868,8 @@ mod tests {
 
 	#[test]
 	fn the_selected_pin_paints_its_halo_inside_its_own_target() {
-		let (mut tester, _) = nearby(320.0);
-		tester.tap(&button("Map")).unwrap();
+		let (mut tester, _, room) = nearby(320.0);
+		open_map(&mut tester, room);
 		let target = tester.find(&button("Show Walk")).unwrap().frame;
 		assert!(
 			target.width >= 44.0 && target.height >= 44.0,
@@ -695,7 +897,7 @@ mod tests {
 
 	#[test]
 	fn the_view_switch_is_one_row_of_equal_tabs() {
-		let (tester, _) = nearby(320.0);
+		let (tester, ..) = nearby(320.0);
 		let list = tester.find(&button("List")).unwrap().frame;
 		let map = tester.find(&button("Map")).unwrap().frame;
 		assert!((list.height - 44.0).abs() < 0.01, "{list:?}");

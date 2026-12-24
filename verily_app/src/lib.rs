@@ -30,6 +30,7 @@ mod phone_links;
 mod routes;
 mod sign_in;
 mod state;
+mod street_map;
 #[cfg(test)]
 mod test_runtime;
 mod wallet;

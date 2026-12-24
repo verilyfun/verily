@@ -1,0 +1,447 @@
+//! A map with streets, for every screen that shows a place.
+//!
+//! Skribble draws it. The streets, water, parks and names come from Verily's
+//! own server, one square at a time, so no map company learns who looks
+//! where. A map without them is plain paper with its pins, so nothing on a
+//! screen waits for them.
+
+use std::f64::consts::PI;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::time::Duration;
+
+use leptoskit::component;
+use leptoskit::native::LinkTarget;
+use leptoskit::native::Role;
+use leptoskit::prelude::Element;
+use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
+use leptoskit::prelude::Pressable;
+use leptoskit::prelude::RwSignal;
+use leptoskit::prelude::Set;
+use leptoskit::prelude::Text;
+use leptoskit::prelude::View;
+use leptoskit::query::QueryScope;
+use leptoskit::query::use_queries;
+use leptoskit_skribble::maps::Basemap;
+use leptoskit_skribble::maps::Camera;
+use leptoskit_skribble::maps::MapStyle;
+use leptoskit_skribble::maps::OnCamera;
+use leptoskit_skribble::maps::TILE_SIZE;
+use leptoskit_skribble::maps::WiredMap;
+use leptoskit_skribble::maps::WiredMapPanControls;
+use leptoskit_skribble::maps::WiredMapZoomControls;
+use leptoskit_skribble::maps::geojson;
+
+use crate::l10n::use_l10n;
+use crate::state::remember;
+use crate::theme;
+
+/// The smallest squares the server answers with. Closer maps enlarge them.
+const DEEPEST: f64 = 14.0;
+/// The server's own cache keeps a square this long.
+const FRESH: Duration = Duration::from_hours(24);
+/// Room for the zoom buttons at a map's right edge.
+pub(crate) const CONTROLS: f32 = 56.0;
+
+/// Width and height, in points.
+pub(crate) type Size = (f32, f32);
+
+/// The room a map has on its screen, known once it is laid out.
+#[derive(Clone, Copy)]
+pub(crate) struct Room(RwSignal<Option<Size>>);
+
+impl Room {
+	pub(crate) fn new(key: &str) -> Self {
+		Self(remember(&format!("{key}.room"), || None))
+	}
+
+	pub(crate) fn size(self) -> Option<Size> {
+		self.0.get()
+	}
+
+	/// `frame`, which tells this room its size.
+	pub(crate) fn measure(self, frame: Element) -> Element {
+		frame.on_layout(move |rect| {
+			if rect.width > 0.0 && rect.height > 0.0 {
+				self.set((rect.width, rect.height));
+			}
+		})
+	}
+
+	pub(crate) fn set(self, size: Size) {
+		if self
+			.0
+			.try_get_untracked()
+			.is_some_and(|known| known != Some(size))
+		{
+			self.0.set(Some(size));
+		}
+	}
+}
+
+/// One square of the web's usual map grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Square {
+	zoom: u32,
+	x: u32,
+	y: u32,
+}
+
+impl Square {
+	/// The squares under a map that shows `camera`: at most four on a phone.
+	#[expect(
+		clippy::cast_possible_truncation,
+		clippy::cast_sign_loss,
+		reason = "a square's place in a grid of at most 16,384 by 16,384"
+	)]
+	fn under(camera: Camera, (width, height): Size) -> Vec<Self> {
+		let zoom = camera.zoom.clamp(0.0, DEEPEST).floor();
+		let grid = 2f64.powf(zoom);
+		let side = TILE_SIZE * 2f64.powf(camera.zoom - zoom);
+		let latitude = camera.center.lat.to_radians();
+		let east = (camera.center.lng / 360.0 + 0.5) * grid;
+		let south = (0.5 - latitude.tan().asinh() / (2.0 * PI)) * grid;
+		let reach_x = (f64::from(width) / side / 2.0).min(grid / 2.0);
+		let reach_y = f64::from(height) / side / 2.0;
+		let first = |edge: f64| edge.floor().max(0.0) as u32;
+		let last = |edge: f64| (edge.ceil() - 1.0).clamp(0.0, grid - 1.0) as u32;
+
+		let columns = (east + reach_x).ceil() - (east - reach_x).floor();
+		let columns = columns.min(grid) as u32;
+		// Past the date line comes the other side of the world.
+		let west = (east - reach_x).floor().rem_euclid(grid) as u32;
+		let rows = first(south - reach_y)..=last(south + reach_y);
+		rows.flat_map(|y| {
+			(0..columns).map(move |column| Self {
+				zoom: zoom as u32,
+				x: (west + column) % grid as u32,
+				y,
+			})
+		})
+		.collect()
+	}
+}
+
+/// The square could not be fetched.
+#[derive(Clone, Copy, Debug)]
+struct Unavailable;
+
+fn land() -> QueryScope<Square, Arc<Basemap>, Unavailable> {
+	QueryScope::new(|Square { zoom, x, y }: Square| async move {
+		match get(format!("/api/map/{zoom}/{x}/{y}")).await {
+			Some((200, text)) => geojson::basemap(&text)
+				.map(Arc::new)
+				.map_err(|_| Unavailable),
+			// This server has no streets.
+			Some((404, _)) => Ok(Arc::default()),
+			_ => Err(Unavailable),
+		}
+	})
+	.with_name("map.land")
+	.with_stale_time(FRESH)
+}
+
+/// The status and the text of an answer from Verily's server.
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
+fn get(path: String) -> impl Future<Output = Option<(u16, String)>> + Send {
+	use wasm_bindgen::JsCast as _;
+	use wasm_bindgen_futures::JsFuture;
+
+	// The browser runs one thread, so its futures needn't be `Send`.
+	send_wrapper::SendWrapper::new(async move {
+		let asked = web_sys::window()?.fetch_with_str(&path);
+		let answer: web_sys::Response = JsFuture::from(asked).await.ok()?.dyn_into().ok()?;
+		let text = JsFuture::from(answer.text().ok()?).await.ok()?;
+		Some((answer.status(), text.as_string()?))
+	})
+}
+
+/// The status and the text of an answer from Verily's server.
+#[cfg(all(target_arch = "wasm32", feature = "native"))]
+async fn get(path: String) -> Option<(u16, String)> {
+	use std::io::Read as _;
+
+	use leptoskit_plugin_http::Header;
+	use leptoskit_plugin_http::Request;
+	use leptoskit_plugin_http::guest::HttpClient;
+
+	let mut request = Request::get(format!("{}{path}", crate::native_origin()?));
+	// A quarter of the bytes on a phone's connection. The plugin hands over
+	// what arrived, still packed.
+	request.headers.push(Header {
+		name: "accept-encoding".to_owned(),
+		value: b"gzip".to_vec(),
+	});
+	let answer = HttpClient::connect().ok()?.execute(request).await.ok()?;
+	let packed = answer.headers.iter().any(|header| {
+		header.name.eq_ignore_ascii_case("content-encoding") && header.value == b"gzip"
+	});
+	let text = if packed {
+		let mut text = String::new();
+		flate2::read::GzDecoder::new(&answer.body[..])
+			.read_to_string(&mut text)
+			.ok()?;
+		text
+	} else {
+		String::from_utf8(answer.body).ok()?
+	};
+	Some((answer.status, text))
+}
+
+/// Nothing fetches streets on the server or in a test.
+#[cfg(not(all(target_arch = "wasm32", any(feature = "web", feature = "native"))))]
+async fn get(_: String) -> Option<(u16, String)> {
+	None
+}
+
+/// The land a map drew last.
+#[derive(Default)]
+struct Shown {
+	squares: Vec<Square>,
+	land: Arc<Basemap>,
+}
+
+/// The land under a map, from whichever of its squares have arrived.
+///
+/// A new zoom needs new squares. The old ones stay until all of those are
+/// here, so the map never blinks.
+fn land_under(key: &str, camera: Camera, size: Size) -> Arc<Basemap> {
+	let wanted = Square::under(camera, size);
+	let asked = wanted.clone();
+	let answers = use_queries(land(), move || asked.clone()).handles();
+	let settled = answers.iter().all(|answer| !answer.is_pending());
+	let (squares, lands): (Vec<_>, Vec<_>) = wanted
+		.iter()
+		.zip(&answers)
+		.filter_map(|(square, answer)| Some((*square, answer.data()?)))
+		.unzip();
+
+	let shown = remember(&format!("{key}.land"), || {
+		Arc::new(Mutex::new(Shown::default()))
+	});
+	let shown = shown.get_untracked();
+	let mut shown = shown.lock().unwrap_or_else(PoisonError::into_inner);
+	let same_zoom = shown
+		.squares
+		.first()
+		.zip(squares.first())
+		.is_none_or(|(old, new)| old.zoom == new.zoom);
+	if !squares.is_empty() && squares != shown.squares && (settled || same_zoom) {
+		let land = lands
+			.iter()
+			.fold(Basemap::default(), |land, square| land.join(square));
+		*shown = Shown {
+			squares,
+			land: Arc::new(land),
+		};
+	}
+	Arc::clone(&shown.land)
+}
+
+/// A map that fills its frame, with zoom buttons and the credit its data asks
+/// for. Fingers can't drag it on every platform yet, so put [`Moves`] beside
+/// it.
+#[component]
+pub(crate) fn StreetMap(
+	/// Names what this map remembers between rebuilds.
+	key: &'static str,
+	/// The frame's size, from its [`Room`].
+	size: Size,
+	/// Where the map looks.
+	camera: Camera,
+	/// Receives where someone moved it to.
+	on_camera: OnCamera,
+	/// How close it goes.
+	closest: f64,
+	/// What the zoom buttons keep in its place, when it is on the map.
+	#[prop(optional)]
+	held: Option<(f32, f32)>,
+	/// What stands on the map, placed with [`Camera::project`].
+	#[prop(default = Vec::new())]
+	marks: Vec<Element>,
+) -> Element {
+	let l = use_l10n();
+	let move_to: OnCamera = Arc::new(move |next: Camera| {
+		on_camera(Camera::new(next.center, next.zoom.min(closest)));
+	});
+	let zoom_to = Arc::clone(&move_to);
+	let held = held
+		.filter(|(x, y)| (0.0..size.0).contains(x) && (0.0..size.1).contains(y))
+		.unwrap_or((size.0 / 2.0, size.1 / 2.0));
+	let credit = |words: &str, address: &str| {
+		Pressable(words)
+			.href(address)
+			.target(LinkTarget::NewTab)
+			.role(Role::Link)
+			.child(
+				Text(words)
+					.class("text-[10px] leading-[1.4]")
+					.class(theme::ink()),
+			)
+	};
+	View()
+		.class("absolute inset-0 overflow-hidden rounded-3xl")
+		.child(
+			WiredMap::builder()
+				.camera(camera)
+				.width(size.0)
+				.height(size.1)
+				.basemap(land_under(key, camera, size))
+				.background(MapStyle {
+					graticule: Some(theme::Role::Place.wash()),
+					..MapStyle::tinted(verily_ink::LAND, theme::PEN)
+				})
+				.on_camera(move_to)
+				.theme(verily_ink::MAP)
+				.seed(125)
+				.build(),
+		)
+		.children(marks)
+		.child(
+			WiredMapZoomControls::builder()
+				.zoom(camera.zoom)
+				.on_zoom(move |zoom: f64| {
+					zoom_to(camera.zoomed_at(zoom.min(closest), held, size.0, size.1));
+				})
+				.labels([l.map_zoom_in().to_owned(), l.map_zoom_out().to_owned()])
+				.theme(theme::PEN)
+				.seed(127)
+				.class("absolute right-1.5 top-1.5")
+				.build(),
+		)
+		.child(
+			View()
+				.class("absolute left-0 bottom-0 flex-row gap-1.5 rounded-tr-xl pl-3 pr-2 py-0.5")
+				.class(verily_ink::tone_class("bg", verily_ink::LAND))
+				.child(credit(l.map_credit_tiles(), "https://openmaptiles.org/"))
+				.child(credit(
+					l.map_credit_data(),
+					"https://www.openstreetmap.org/copyright",
+				)),
+		)
+}
+
+/// Four arrows that move a map without a drag.
+pub(crate) fn moves(camera: Camera, on_camera: OnCamera) -> Element {
+	let l = use_l10n();
+	WiredMapPanControls::builder()
+		.camera(camera)
+		.on_camera(move |next| on_camera(next))
+		.labels(
+			[
+				l.map_move_west(),
+				l.map_move_north(),
+				l.map_move_south(),
+				l.map_move_east(),
+			]
+			.map(str::to_owned),
+		)
+		.theme(theme::PEN)
+		.seed(129)
+		.build()
+}
+
+#[cfg(test)]
+mod tests {
+	use leptoskit::query::use_query_client;
+	use leptoskit::reactive::Owner;
+	use leptoskit_skribble::maps::LatLng;
+
+	use super::*;
+
+	const PHONE: Size = (358.0, 286.0);
+
+	fn under(latitude: f64, longitude: f64, zoom: f64, size: Size) -> Vec<(u32, u32, u32)> {
+		Square::under(Camera::new(LatLng::new(latitude, longitude), zoom), size)
+			.into_iter()
+			.map(|square| (square.zoom, square.x, square.y))
+			.collect()
+	}
+
+	#[test]
+	fn a_map_asks_for_the_squares_under_it_and_no_more() {
+		// Trafalgar Square, near the middle of its square.
+		assert_eq!(
+			under(51.508, -0.128, 14.0, (40.0, 40.0)),
+			[(14, 8186, 5448)]
+		);
+		// Closer than the server's smallest squares.
+		assert_eq!(
+			under(51.508, -0.128, 16.0, (40.0, 40.0)),
+			[(14, 8186, 5448)]
+		);
+		// Between two zooms a square is drawn larger, never smaller.
+		assert_eq!(
+			under(51.508, -0.128, 13.9, (40.0, 40.0)),
+			[(13, 4093, 2724)]
+		);
+		for zoom in [2.0, 7.3, 11.5, 14.0, 15.0] {
+			let squares = under(51.5, -0.12, zoom, PHONE);
+			assert!((1..=4).contains(&squares.len()), "{zoom}: {squares:?}");
+		}
+	}
+
+	#[test]
+	fn a_map_at_the_edge_of_the_world_stays_on_the_grid() {
+		// West of the date line, then what lies east of it.
+		assert_eq!(
+			under(10.0, 180.0, 1.0, (40.0, 40.0)),
+			[(1, 1, 0), (1, 0, 0)]
+		);
+		assert_eq!(
+			under(10.0, -180.0, 1.0, (40.0, 40.0)),
+			[(1, 1, 0), (1, 0, 0)]
+		);
+		assert_eq!(under(0.0, 0.0, 0.0, (1200.0, 800.0)), [(0, 0, 0)]);
+		assert_eq!(under(0.0, 0.0, 1.0, (4000.0, 3000.0)).len(), 4);
+		for latitude in [-90.0, 90.0] {
+			for (zoom, x, y) in under(latitude, 0.0, 5.0, PHONE) {
+				assert!(zoom == 5 && x < 32 && y < 32);
+			}
+		}
+	}
+
+	#[test]
+	fn the_old_streets_stay_until_every_new_one_is_here() {
+		crate::test_runtime::install();
+		let owner = Owner::new();
+		owner.with(|| {
+			crate::Shared::new().provide();
+			let client = use_query_client();
+			let arrive = |(zoom, x, y): (u32, u32, u32)| {
+				let street = format!(
+					r#"{{"type": "Feature", "properties": {{"kind": "minor_road"}}, "geometry":
+						{{"type": "LineString", "coordinates": [[{x}, {y}], [{x}.5, {y}]]}}}}"#,
+				);
+				let street = Arc::new(geojson::basemap(&street).unwrap());
+				client.set_query_data(&land(), Square { zoom, x, y }, street);
+			};
+			let far = Camera::new(LatLng::new(0.0, 0.0), 2.0);
+			let close = Camera::new(LatLng::new(0.0, 0.0), 3.0);
+			let look = |camera| land_under("test", camera, PHONE);
+
+			assert!(look(far).is_empty(), "nothing has arrived");
+			arrive((2, 1, 1));
+			let first = look(far);
+			assert!(!first.is_empty(), "one square is better than none");
+			for square in [(2, 2, 1), (2, 1, 2), (2, 2, 2)] {
+				arrive(square);
+			}
+			let all = look(far);
+			assert!(!Arc::ptr_eq(&first, &all));
+			assert!(
+				Arc::ptr_eq(&all, &look(far)),
+				"a rebuild draws nothing again"
+			);
+
+			arrive((3, 3, 3));
+			assert!(Arc::ptr_eq(&all, &look(close)), "the map blinked");
+			for square in [(3, 4, 3), (3, 3, 4), (3, 4, 4)] {
+				arrive(square);
+			}
+			assert!(!Arc::ptr_eq(&all, &look(close)));
+		});
+	}
+}

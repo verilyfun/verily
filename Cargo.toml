@@ -107,3 +107,7 @@ codegen-units = 1
 # Keep host proc-macros loadable on macOS 27 (rust-lang/rust#157750).
 [profile.release.build-override]
 strip = "none"
+
+# TEMPORARY, until leptoskit_skribble with skribble#365 is on crates.io.
+[patch.crates-io]
+leptoskit_skribble = { git = "https://github.com/openbudgetfun/skribble", rev = "620f060" }

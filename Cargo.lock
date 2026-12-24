@@ -4346,10 +4346,10 @@ dependencies = [
 [[package]]
 name = "leptoskit_skribble"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da748a03b279936a2dff360329e83cb0023d2ae704b56f9ef6e3bf4f498d0902"
+source = "git+https://github.com/openbudgetfun/skribble?rev=620f060#620f0601628926f9be82edce5c05787d010a78ed"
 dependencies = [
  "leptoskit",
+ "serde_json",
  "skribble_core",
 ]
 
@@ -6778,18 +6778,16 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skribble_core"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf1a43222898b585e747871f97b7381154fc46b47e35fa52a7c94c3411484286"
+version = "0.2.2"
+source = "git+https://github.com/openbudgetfun/skribble?rev=620f060#620f0601628926f9be82edce5c05787d010a78ed"
 dependencies = [
  "skribble_rough",
 ]
 
 [[package]]
 name = "skribble_rough"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bd9f40e61977a43ea7c052f0dc6fbf55816da9bdf57a1e6a5a77806abb206d1"
+version = "0.2.2"
+source = "git+https://github.com/openbudgetfun/skribble?rev=620f060#620f0601628926f9be82edce5c05787d010a78ed"
 
 [[package]]
 name = "slab"
@@ -7815,6 +7813,7 @@ name = "verily_app"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "leptoskit",
  "leptoskit_bridge",
  "leptoskit_build",
@@ -7822,6 +7821,7 @@ dependencies = [
  "leptoskit_plugin_app_integrity",
  "leptoskit_plugin_camera",
  "leptoskit_plugin_deep_link",
+ "leptoskit_plugin_http",
  "leptoskit_plugin_location",
  "leptoskit_plugin_permissions",
  "leptoskit_plugin_recorder",
@@ -7830,6 +7830,7 @@ dependencies = [
  "leptoskit_testing",
  "mediapipe_core",
  "schemars",
+ "send_wrapper",
  "serde",
  "serde_json",
  "solana_kit_core",
@@ -7842,6 +7843,8 @@ dependencies = [
  "verily_ink",
  "verily_shared",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
