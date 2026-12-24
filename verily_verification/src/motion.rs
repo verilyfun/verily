@@ -1,8 +1,7 @@
 //! Deterministic server-reproducible device motion analysis.
 //!
-//! Ported from `packages/verily_evidence/lib/src/motion_evidence.dart`. Client
-//! repetition counts are never trusted as proof: the server validates and
-//! re-analyzes the bounded monotonic gyroscope + accelerometer trace.
+//! Client repetition counts are never trusted as proof: the server validates
+//! and re-analyzes the bounded monotonic gyroscope + accelerometer trace.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

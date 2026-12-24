@@ -119,10 +119,9 @@ needed. Stop after a failed write; do not retry it in a loop. The `--from-file`
 option reads the key bytes without exposing them in the command line.
 
 - [ ] **CRED-5.** Resolve credentials once at server bootstrap through Monosecret.
-      For a local development server, use `devenv shell server:start` after the
-      database is ready. The bootstrap loads the private key as the Serverpod password
-      `deviceCheckPrivateKey`. Do not resolve secrets in capture handlers or a test
-      loop. Do not use `op` directly. Stop on a missing, throttled, or unauthorized
+      The `verily-kit` server reads both values from its environment when it starts,
+      so restart it after changing them. Do not resolve secrets in capture handlers
+      or a test loop. Do not use `op` directly. Stop on a missing, throttled, or unauthorized
       secret read and fix the cause before another attempt.
 - [ ] **CRED-6.** Confirm clock synchronization, outbound HTTPS access to the
       selected Apple hosts and successful server startup. Check credential presence
@@ -135,10 +134,10 @@ a prerequisite here; this checklist does not provision or read any credentials.
 
 ## 3. Run both signing environments
 
-| Run          | iPhone build                                                          | Server policy                                         | Receipt host                           | DeviceCheck host                        |
-| ------------ | --------------------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------- | --------------------------------------- |
-| Sandbox      | Development-signed build using the development App Attest environment | `development`, Serverpod development or test run mode | `data-development.appattest.apple.com` | `api.development.devicecheck.apple.com` |
-| Distribution | Installed through TestFlight                                          | `production`                                          | `data.appattest.apple.com`             | `api.devicecheck.apple.com`             |
+| Run          | iPhone build                                                          | Server policy                          | Receipt host                           | DeviceCheck host                        |
+| ------------ | --------------------------------------------------------------------- | -------------------------------------- | -------------------------------------- | --------------------------------------- |
+| Sandbox      | Development-signed build using the development App Attest environment | `development`, not a production server | `data-development.appattest.apple.com` | `api.development.devicecheck.apple.com` |
+| Distribution | Installed through TestFlight                                          | `production`                           | `data.appattest.apple.com`             | `api.devicecheck.apple.com`             |
 
 - [ ] **ENV-1.** Inspect the signed build's effective App Attest entitlement and
       provisioning profile. `Runner.entitlements` currently has no explicit App

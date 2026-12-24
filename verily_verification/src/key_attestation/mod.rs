@@ -1,8 +1,6 @@
 //! Android Key Attestation chain verifier pinned to Google's Hardware
-//! Attestation roots.
-//!
-//! Ported from `verily_server/lib/src/action_verification/key_attestation/` and
-//! validated against the byte-identical vectors from `android/keyattestation`.
+//! Attestation roots, and validated against the byte-identical vectors from
+//! `android/keyattestation`.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;

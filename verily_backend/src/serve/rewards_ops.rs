@@ -129,8 +129,8 @@ pub async fn confirm_reward_funding(
 ///
 /// The store ends the reward for later proof, moves the stored expiry and refund
 /// window, and builds the transaction from the escrow it derives itself. A
-/// retry after the pool has ended returns `poolEnded`, as the `Serverpod`
-/// endpoint did, and never extends the window.
+/// retry after the pool has ended returns `poolEnded` and never extends the
+/// window.
 pub async fn end_reward_early(
 	cx: &rpc::MutationCx,
 	action_id: String,

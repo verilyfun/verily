@@ -364,8 +364,8 @@ async fn ending_again_keeps_the_legacy_rejection_and_the_first_window() {
 		.await
 		.unwrap();
 
-	// `Serverpod`'s endpoint ended only a funded pool, so a retry after a lost
-	// response or an expired wallet transaction is refused. It never extends
+	// Only a funded pool can end, so a retry after a lost response or an
+	// expired wallet transaction is refused. It never extends
 	// the window the first call stored.
 	assert_invalid(
 		world
