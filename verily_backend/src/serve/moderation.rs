@@ -163,6 +163,9 @@ pub async fn list_my_appeals(cx: &rpc::QueryCx) -> rpc::Result<Vec<AppealItem>> 
 	build_appeal_items(cx.db(), appeals).await
 }
 
+/// An App never sees who answered its verification request, so a private
+/// action's appeals go to Verily's reviewers alone.
+///
 /// Creator access is confined to this join. The normal attempt, evidence and
 /// appeal policies intentionally give creators no general access to those rows.
 /// Both the queue and the mutation scope the result *before* applying a limit.
@@ -186,7 +189,8 @@ async fn reviewable_appeals(
 			 JOIN attempts t ON t.id = p.attempt_id AND t.participant_id = p.participant_id
 			 JOIN actions a ON a.id = t.action_id
 			 WHERE p.participant_id <> $1
-			 AND (a.creator_id = $1 OR EXISTS (SELECT 1 FROM reviewers WHERE account_id = $1))
+			 AND ((a.creator_id = $1 AND a.status <> 'private')
+				OR EXISTS (SELECT 1 FROM reviewers WHERE account_id = $1))
 			 AND NOT EXISTS (SELECT 1 FROM account_closures WHERE account_id = p.participant_id)
 			 AND {filter} ORDER BY p.created_at, p.id LIMIT 100",
 			Appeal::COLUMNS.join(", p."),
@@ -454,13 +458,22 @@ fn eligible_rejection(rejection: &EvidenceDecision, attempt: &Attempt) -> bool {
 
 pub(super) async fn check_safety(connection: &impl Read, attempt: &Attempt) -> rpc::Result<()> {
 	require_active(connection, attempt.participant_id).await?;
-	if is_action_safety_held(connection, &attempt.action_id.to_string()).await?
-		|| is_safety_held(connection, "attempt", &attempt.id.to_string()).await?
-		|| is_safety_held(connection, "account", &attempt.participant_id.to_string()).await?
-	{
+	if is_attempt_held(connection, attempt).await? {
 		return Err(rpc::Error::conflict("reviewClosed"));
 	}
 	Ok(())
+}
+
+/// Whether staff hold the attempt, its action, or the person who made it.
+pub(crate) async fn is_attempt_held(
+	connection: &impl Read,
+	attempt: &Attempt,
+) -> rpc::Result<bool> {
+	Ok(
+		is_action_safety_held(connection, &attempt.action_id.to_string()).await?
+			|| is_safety_held(connection, "attempt", &attempt.id.to_string()).await?
+			|| is_safety_held(connection, "account", &attempt.participant_id.to_string()).await?,
+	)
 }
 
 async fn check_overturn(
@@ -514,7 +527,10 @@ async fn target_owner(
 			.first(connection)
 			.await
 			.map_err(db)?
-			.filter(|action| action.status != "draft" || action.creator_id == reporter.uuid())
+			.filter(|action| {
+				action.status != "private"
+					&& (action.status != "draft" || action.creator_id == reporter.uuid())
+			})
 			.map(|action| Id::from_uuid(action.creator_id)),
 		"attempt" => {
 			let attempt = Attempt::query()
@@ -528,7 +544,9 @@ async fn target_owner(
 						|| is_reviewer(connection, reporter).await?
 						|| ActionRow::query()
 							.filter(|row| {
-								row.id.eq(attempt.action_id) & row.creator_id.eq(reporter.uuid())
+								row.id.eq(attempt.action_id)
+									& row.creator_id.eq(reporter.uuid())
+									& row.status.ne("private")
 							})
 							.exists(connection)
 							.await

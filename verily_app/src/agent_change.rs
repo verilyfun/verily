@@ -5,6 +5,7 @@ use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::View;
+use leptoskit::query::now_ms;
 use verily_ink::sketches;
 use verily_shared::Timestamp;
 
@@ -95,16 +96,30 @@ fn what(change: &AgentChange, l10n: &L10n) -> &'static str {
 	}
 }
 
-fn effect(change: &AgentChange, l10n: &L10n) -> &'static str {
+fn effect(change: &AgentChange, l10n: &L10n) -> String {
 	match change {
 		AgentChange::Pause { .. } => l10n.approve_pause_effect(),
 		AgentChange::Resume { .. } => l10n.approve_resume_effect(),
-		_ if goes_live(change) => l10n.approve_live_effect(),
+		_ if goes_live(change) => match opens_later(change) {
+			Some(date) => return l10n.approve_opens_effect(&date),
+			None => l10n.approve_live_effect(),
+		},
 		AgentChange::Create { publish: false, .. } | AgentChange::Edit { publish: false, .. } => {
 			l10n.approve_draft_effect()
 		}
 		_ => l10n.approve_fund_effect(),
 	}
+	.to_owned()
+}
+
+/// When people can start the action, if that is still to come.
+pub(crate) fn opens_later(change: &AgentChange) -> Option<String> {
+	let opens = change.draft()?.schedule.as_ref()?.opens_at.as_deref()?;
+	let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+	opens
+		.parse::<Timestamp>()
+		.is_ok_and(|at| at.timestamp_millis() > now)
+		.then(|| date(opens))
 }
 
 /// Whether confirming it puts the action in front of everyone. A reward has to
@@ -141,11 +156,12 @@ fn place(draft: &DraftInput, seed: i64) -> Element {
 				View()
 					.class("flex flex-row items-center gap-2")
 					.child(sketches::pin(24.0, seed))
-					.child(
-						View()
-							.class("flex-1 min-w-0")
-							.child(chrome::Title(draft.place_name.clone())),
-					),
+					.child(View().class("flex-1 min-w-0").child(chrome::Title(
+						match draft.place_name.trim() {
+							"" => l10n.approve_no_place().to_owned(),
+							name => name.to_owned(),
+						},
+					))),
 			)
 			.with(
 				(draft.radius_meters > 0)
@@ -521,6 +537,12 @@ mod tests {
 	fn each_change_says_what_it_does_and_what_follows() {
 		let mut free = fixture::draft();
 		free.reward_amount = String::new();
+		let mut later = free.clone();
+		let opens = |draft: &mut DraftInput, at: Option<&str>| {
+			draft.schedule.as_mut().unwrap().opens_at = at.map(str::to_owned);
+		};
+		opens(&mut free, None);
+		opens(&mut later, Some("2999-06-01T09:00:00Z"));
 		let id = || "act".to_owned();
 		for (change, what, effect) in [
 			(
@@ -555,6 +577,24 @@ mod tests {
 				"It goes live for everyone right away.",
 			),
 			(
+				AgentChange::Create {
+					draft: later.clone(),
+					publish: true,
+					app_name: None,
+				},
+				"Publish a new action",
+				"people can start it from 2999-06-01 09:00 UTC.",
+			),
+			(
+				AgentChange::Create {
+					draft: later,
+					publish: false,
+					app_name: None,
+				},
+				"Save a new draft",
+				"Only you can see a draft.",
+			),
+			(
 				AgentChange::Pause {
 					action_id: id(),
 					title: "Fill a bag of litter".into(),
@@ -568,7 +608,7 @@ mod tests {
 					title: "Fill a bag of litter".into(),
 				},
 				"Resume your action",
-				"People can start it again right away.",
+				"People can start it again whenever it’s open.",
 			),
 		] {
 			let rewardless = change.draft().is_some();
@@ -598,6 +638,20 @@ mod tests {
 		let tree = ui.tree();
 		assert!(tree.contains("Replaces your draft “First words”"));
 		assert!(tree.contains("Fill a bag of litter"));
+	}
+
+	#[test]
+	fn an_action_without_a_place_name_says_so() {
+		let mut draft = fixture::draft();
+		draft.place_name = String::new();
+		let publish = AgentChange::Publish {
+			action_id: "act".into(),
+			revision: 2,
+			draft,
+			app_name: None,
+		};
+		let ui = tester(move || details(&publish));
+		assert!(ui.tree().contains("No place named"));
 	}
 
 	#[test]
@@ -644,6 +698,7 @@ mod tests {
 			let mut draft = fixture::draft();
 			if let Some(schedule) = &mut draft.schedule {
 				schedule.funding = funding;
+				schedule.opens_at = Some("2020-06-01T09:00:00Z".into());
 			}
 			AgentChange::Publish {
 				action_id: "act".into(),
