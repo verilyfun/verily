@@ -227,7 +227,9 @@ fn claims(
 		claims["sub"] = subject.as_str().into();
 	}
 	if let Some(Proof { evidence, .. }) = &proofs.primary {
-		claims["capturedAt"] = timestamp(evidence.captured_at).into();
+		// When it arrived. Verily knows no exact moment for a recording, only
+		// that it was made inside the capture window before this.
+		claims["submittedAt"] = timestamp(evidence.submitted_at).into();
 		if kind_of(request) != VerificationRequestKind::Location {
 			claims["evidence"] = json!({
 				"sha256": evidence.sha256_digest,

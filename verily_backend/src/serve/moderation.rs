@@ -427,7 +427,7 @@ pub(super) async fn check_safety(connection: &impl Read, attempt: &Attempt) -> r
 }
 
 /// Whether staff hold the attempt, its action, or the person who made it.
-pub(super) async fn is_attempt_held(
+pub(crate) async fn is_attempt_held(
 	connection: &impl Read,
 	attempt: &Attempt,
 ) -> rpc::Result<bool> {
