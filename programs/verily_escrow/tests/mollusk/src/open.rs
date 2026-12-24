@@ -107,20 +107,30 @@ fn opening_locks_the_whole_budget_in_the_vault() {
 }
 
 #[test]
-fn the_largest_budget_and_longest_delay_are_accepted() {
+fn the_largest_terms_the_server_offers_are_accepted() {
+	let (max_payouts, max_amount, shortest_delay, longest_delay) = include!("server_limits.rs");
+	assert_eq!(max_payouts, MAX_PAYOUTS);
+	assert_eq!(shortest_delay, MIN_REFUND_DELAY);
+	assert_eq!(longest_delay, MAX_REFUND_DELAY);
+
 	let mut harness = Harness::new();
 	let mut open = harness.open_escrow();
-	open.terms.max_payouts = MAX_PAYOUTS;
-	open.terms.amount_per_payout = 1;
-	open.terms.refund_delay = MAX_REFUND_DELAY;
+	open.terms.max_payouts = max_payouts;
+	open.terms.amount_per_payout = max_amount;
+	open.terms.refund_delay = longest_delay;
+	let budget = open.terms.budget();
+	harness.set_account(
+		harness.creator_token,
+		token_account(&harness.mint, &harness.creator, budget),
+	);
 	harness.process(&open.instruction()).assert_ok();
 	let state = harness.escrow_state();
-	assert_eq!(state.max_payouts, MAX_PAYOUTS);
+	assert_eq!(state.max_payouts, max_payouts);
 	assert_eq!(
 		state.refund_after,
-		open.terms.expires_at + i64::from(MAX_REFUND_DELAY)
+		open.terms.expires_at + i64::from(longest_delay)
 	);
-	assert_eq!(harness.token_amount(&harness.vault), u64::from(MAX_PAYOUTS));
+	assert_eq!(harness.token_amount(&harness.vault), budget);
 }
 
 #[test]
@@ -329,13 +339,12 @@ fn the_vault_cannot_double_as_the_funding_account() {
 const SERVER_TRANSACTION: &str = include_str!("open_transaction.b64");
 const OPENED_ESCROW: &str = include_str!("opened_escrow.b64");
 const OPENED_VAULT: &str = include_str!("opened_vault.b64");
-/// The same escrow after index 10 was released and its creator ended it.
-const USED_ESCROW: &str = include_str!("used_escrow.b64");
-const SERVER_ARBITER: Pubkey = Pubkey::new_from_array([4; 32]);
+pub const SERVER_ARBITER: Pubkey =
+	Pubkey::from_str_const("EdmxWPmx2WH6WgFfTdu9xfkYf3k1g5wD1zccTVySEEh1");
 
 /// Require the program to have written exactly `file` at `address`.
 #[track_caller]
-fn assert_written(harness: &Harness, address: &Pubkey, file: &str) {
+pub fn assert_written(harness: &Harness, address: &Pubkey, file: &str) {
 	let account = harness.account(address).expect("the account exists");
 	assert_eq!(
 		BASE64.encode(account.data),
@@ -344,8 +353,8 @@ fn assert_written(harness: &Harness, address: &Pubkey, file: &str) {
 	);
 }
 
-#[test]
-fn the_servers_transaction_opens_the_escrow_the_server_reads() {
+/// The escrow that the server's transaction opens.
+pub fn opened_by_the_server() -> Harness {
 	let (signers, instructions) = decode_transaction(SERVER_TRANSACTION);
 	assert_eq!(signers, [SERVER_CREATOR], "only the creator signs");
 	let mut harness = Harness::with_addresses(SERVER_CREATOR, SERVER_MINT, SERVER_POOL_ID);
@@ -358,6 +367,12 @@ fn the_servers_transaction_opens_the_escrow_the_server_reads() {
 		"transaction failed; logs:\n{}",
 		logs.join("\n")
 	);
+	harness
+}
+
+#[test]
+fn the_servers_transaction_opens_the_escrow_the_server_reads() {
+	let harness = opened_by_the_server();
 	let budget = 300 * 2_500_000;
 	assert_eq!(harness.token_amount(&harness.vault), budget);
 	assert_eq!(
@@ -368,12 +383,4 @@ fn the_servers_transaction_opens_the_escrow_the_server_reads() {
 	assert_eq!(escrow.owner, PROGRAM);
 	assert_written(&harness, &harness.escrow, OPENED_ESCROW);
 	assert_written(&harness, &harness.vault, OPENED_VAULT);
-
-	let recipient = harness.participant();
-	harness.release(10, recipient);
-	harness.set_time(START + 2 * DAY);
-	harness
-		.process(&harness.end_early().instruction())
-		.assert_ok();
-	assert_written(&harness, &harness.escrow, USED_ESCROW);
 }
