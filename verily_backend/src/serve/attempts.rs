@@ -1956,7 +1956,8 @@ fn proof_decision(
 	}
 	let proof = media_proof(requirement);
 	let decided = match backend.verification.assess_media(&proof) {
-		verily_verification::openrouter::Outcome::Decided(assessment) => assessment.decision,
+		verily_verification::openrouter::Outcome::Decided(assessment)
+		| verily_verification::openrouter::Outcome::Unanswered { assessment, .. } => assessment.decision,
 		verily_verification::openrouter::Outcome::Unreadable { .. } => {
 			verily_verification::council::manual_review()
 		}

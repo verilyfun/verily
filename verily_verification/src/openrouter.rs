@@ -27,6 +27,7 @@ use crate::council::ModelVote;
 use crate::council::SpokenVerdict;
 use crate::council::Verdict;
 use crate::model_input;
+use crate::storage::uri_encode_component;
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_AUDIO_BYTES: usize = 50 * 1024 * 1024;
@@ -100,7 +101,7 @@ impl IssuedMediaUrl {
 			return None;
 		}
 		let (_, query) = rest.split_once('?')?;
-		let pinned = format!("versionId={version_id}");
+		let pinned = format!("versionId={}", uri_encode_component(version_id));
 		if !query.split('&').any(|pair| pair == pinned) {
 			return None;
 		}
@@ -218,6 +219,12 @@ pub enum Outcome {
 	/// provider error is not this code.
 	Unreadable {
 		code: String,
+	},
+	/// The verification service didn't answer, or broke its contract. Asking
+	/// again may help. The assessment is what holds if nobody does.
+	Unanswered {
+		code: &'static str,
+		assessment: Assessment,
 	},
 }
 
@@ -839,7 +846,7 @@ fn strip_code_fence(value: &str) -> &str {
 	trimmed[first_newline + 1..end].trim()
 }
 
-fn finite_unit(value: &Value) -> Option<f64> {
+pub(crate) fn finite_unit(value: &Value) -> Option<f64> {
 	let number = value.as_f64()?;
 	if number.is_finite() && (0.0..=1.0).contains(&number) {
 		Some(number)
@@ -874,7 +881,7 @@ fn non_negative_number(value: &Value) -> Option<f64> {
 	}
 }
 
-fn bounded_string(value: Option<&Value>, maximum: usize) -> Option<String> {
+pub(crate) fn bounded_string(value: Option<&Value>, maximum: usize) -> Option<String> {
 	let text = value?.as_str()?.trim();
 	if text.is_empty() || text.chars().count() > maximum {
 		return None;
@@ -888,7 +895,7 @@ fn bounded_string(value: Option<&Value>, maximum: usize) -> Option<String> {
 	Some(text.to_string())
 }
 
-fn failed(model_id: &str, code: &str) -> CheckedVote {
+pub(crate) fn failed(model_id: &str, code: &str) -> CheckedVote {
 	CheckedVote {
 		vote: ModelVote {
 			model_id: model_id.to_string(),
@@ -907,7 +914,7 @@ fn failed(model_id: &str, code: &str) -> CheckedVote {
 	}
 }
 
-fn input_policy_decision(verifier_type: &'static str) -> MediaDecision {
+pub(crate) fn input_policy_decision(verifier_type: &'static str) -> MediaDecision {
 	MediaDecision {
 		status: EvidenceDecisionStatus::ManualReview,
 		verifier_type,
@@ -1025,6 +1032,7 @@ mod tests {
 		match outcome {
 			Outcome::Decided(assessment) => assessment,
 			Outcome::Unreadable { code } => panic!("unreadable {code}"),
+			Outcome::Unanswered { code, .. } => panic!("unanswered {code}"),
 		}
 	}
 
@@ -1040,6 +1048,10 @@ mod tests {
 		);
 		assert!(IssuedMediaUrl::issue("https://storage.example/a", "v").is_none());
 		assert!(issued().as_str().contains("versionId=pinned-version"));
+		// Our own links encode the id, and the encoded one still has to match.
+		let link = "https://storage.example/a?versionId=sha256%3Aab&signature=x";
+		assert!(IssuedMediaUrl::issue(link, "sha256:ab").is_some());
+		assert!(IssuedMediaUrl::issue(link, "sha256:abc").is_none());
 	}
 
 	#[test]

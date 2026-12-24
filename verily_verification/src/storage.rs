@@ -959,7 +959,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 	out
 }
 
-fn uri_encode_component(input: &str) -> String {
+pub(crate) fn uri_encode_component(input: &str) -> String {
 	let mut out = String::with_capacity(input.len());
 	for byte in input.bytes() {
 		if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {

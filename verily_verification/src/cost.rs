@@ -231,6 +231,26 @@ pub(crate) mod tests {
 		.into()
 	}
 
+	/// Settings for a deployment with a verification service of its own.
+	pub(crate) fn own_service() -> HashMap<String, String> {
+		[
+			("VERILY_MEDIA_VERIFIER_MODE", "cloud".to_owned()),
+			(
+				"VERILY_MEDIA_VERIFIER_URL",
+				"https://verifier.example.test/verify".to_owned(),
+			),
+			("VERILY_AI_COST_POLICY_VERSION", "test-costs-1".to_owned()),
+			(
+				"VERILY_AI_MODEL_MAX_COST_MICROS",
+				format!("{}=9000", crate::cloud_verifier::COST_ID),
+			),
+			("VERILY_AI_MAX_CALLS_PER_ATTEMPT", "3".to_owned()),
+			("VERILY_AI_MAX_MICROS_PER_ATTEMPT", "27000".to_owned()),
+		]
+		.map(|(name, value)| (name.to_owned(), value))
+		.into()
+	}
+
 	fn policy(change: &[(&str, &str)]) -> Result<CostPolicy, ConfigError> {
 		let mut environment = approved();
 		for (name, value) in change {
