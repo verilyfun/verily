@@ -1310,9 +1310,9 @@
   "@hubEdit": {
     "description": "Button that opens the action editor."
   },
-  "hubView": "View as a participant",
+  "hubView": "View action",
   "@hubView": {
-    "description": "Button that opens the action as participants see it."
+    "description": "Button that opens the action's own page, where its creator also sees how it's going."
   },
   "hubPublished": "{title} is live.",
   "@hubPublished": {

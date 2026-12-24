@@ -3367,9 +3367,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{count, plural, =0{No verified completions yet} =1{1 verified completion} other{{count} verified completions}}`
 	fn hub_verified_count(&self, count: i64) -> String;
-	/// Button that opens the action as participants see it.
+	/// Button that opens the action's own page, where its creator also sees how it's going.
 	///
-	/// `View as a participant`
+	/// `View action`
 	fn hub_view(&self) -> &'static str;
 	/// On the audio recorder: the sound is checked on the server after recording.
 	///
@@ -8193,7 +8193,7 @@ impl Messages for En {
 		}
 	}
 	fn hub_view(&self) -> &'static str {
-		"View as a participant"
+		"View action"
 	}
 	fn local_check_after_finish_listen(&self, label: &str) -> String {
 		format!("Verily listens for “{label}” after you finish")

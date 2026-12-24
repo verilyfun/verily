@@ -8,7 +8,9 @@ use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
+use leptoskit::query::MutationScope;
 use leptoskit::query::use_mutation;
+use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
@@ -17,6 +19,7 @@ use verily_ink::sketches;
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::DraftRow;
+use crate::ops::GetAction;
 use crate::ops::GetDraft;
 use crate::ops::ListMyActions;
 use crate::ops::PauseAction;
@@ -159,6 +162,14 @@ pub fn Page(navigation: &Navigation) -> Element {
 /// One of the creator's actions, with how it's going and what it needs next.
 #[component]
 fn DraftCard(navigation: Navigation, row: DraftRow) -> Element {
+	draft_card(navigation, row, mutation_scope::<PauseAction>())
+}
+
+fn draft_card(
+	navigation: Navigation,
+	row: DraftRow,
+	pause: MutationScope<PauseAction, DraftRow, FnError>,
+) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
 	let id = row.id.clone();
@@ -166,15 +177,21 @@ fn DraftCard(navigation: Navigation, row: DraftRow) -> Element {
 	let view = navigation.clone();
 	let pause_id = row.id.clone();
 	let is_paused = row.paused;
-	let pause = use_mutation(mutation_scope::<PauseAction>().with_on_success_async(
-		move |args| async move {
+	let pause = use_mutation(pause.with_on_success_async(move |args| async move {
+		// Its page says whether it's paused, too.
+		let page = GetAction {
+			action_id: args.variables.action_id,
+		};
+		drop(
 			args.client
-				.invalidate_scope(&query_scope::<ListMyActions>())
-				.await;
-			// The editor shows the same status.
-			drop(args.client.invalidate_scope(&query_scope::<GetDraft>()));
-		},
-	));
+				.invalidate_query(&query_scope::<GetAction>(), &page.into()),
+		);
+		args.client
+			.invalidate_scope(&query_scope::<ListMyActions>())
+			.await;
+		// The editor shows the same status.
+		drop(args.client.invalidate_scope(&query_scope::<GetDraft>()));
+	}));
 	let status = if row.paused {
 		l10n.hub_status_paused()
 	} else if row.live {
@@ -261,6 +278,7 @@ mod tests {
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};
 
+	use crate::model::ActionDetail;
 	use crate::model::ActionUptake;
 
 	fn row(id: &str, uptake: Option<ActionUptake>) -> DraftRow {
@@ -345,11 +363,68 @@ mod tests {
 			.unwrap();
 	}
 
+	/// The action's page keeps what it read for a while, and says there whether
+	/// the action is paused.
 	#[test]
-	fn an_action_opens_as_a_participant_sees_it() {
+	fn pausing_or_resuming_makes_the_page_of_that_action_ask_again() {
+		for (paused, button) in [(false, "Pause"), (true, "Publish")] {
+			crate::test_runtime::install();
+			let owner = Owner::new();
+			let shared = crate::Shared::new();
+			let page = |id: &str| GetAction {
+				action_id: id.into(),
+			};
+			let read: ActionDetail = serde_json::from_value(serde_json::json!({
+				"id": "", "title": "", "summary": "", "creator": "", "place_name": "",
+				"radius_meters": 0, "proofs": [], "reward_label": "", "rewarded": false,
+				"funded": false, "paused": paused,
+			}))
+			.unwrap();
+			let pages = query_scope::<GetAction>();
+			let client = owner.with(|| {
+				shared.provide();
+				use_query_client()
+			});
+			for id in ["bridge", "gate"] {
+				client.set_query_data(&pages, page(id).into(), read.clone());
+			}
+			let old = |id: &str| {
+				let state = client.get_query_state(&pages, &page(id).into()).unwrap();
+				state.meta.is_invalidated
+			};
+			let navigation = Navigation::new(Route::Create);
+			let mut ui = WidgetTester::new(
+				move || {
+					owner.cleanup();
+					owner.with(|| {
+						let mut shown = row("bridge", Some(uptake(0, 0)));
+						(shown.live, shown.paused) = (!paused, paused);
+						let server = MutationScope::new(|change: PauseAction| {
+							let mut saved = row(&change.action_id, None);
+							(saved.live, saved.paused) = (!change.paused, change.paused);
+							std::future::ready(Ok::<_, FnError>(saved))
+						});
+						draft_card(navigation.clone(), shown, server)
+					})
+				},
+				390.0,
+				844.0,
+			)
+			.unwrap();
+			assert!(!old("bridge"));
+			ui.tap(&Finder::aria_role(AriaRole::Button, button))
+				.unwrap();
+			crate::test_runtime::settle();
+			assert!(old("bridge"), "{button}");
+			assert!(!old("gate"), "{button}");
+		}
+	}
+
+	#[test]
+	fn each_action_opens_its_own_page() {
 		for counts in [None, Some(uptake(0, 0))] {
 			let (mut ui, navigation) = screen(vec![row("bridge", counts)]);
-			let view = Finder::aria_role(AriaRole::Button, "View as a participant");
+			let view = Finder::aria_role(AriaRole::Button, "View action");
 			let frame = ui.find(&view).unwrap().frame;
 			assert!(frame.height >= 44.0 && frame.x + frame.width <= 304.0);
 			ui.tap(&view).unwrap();
