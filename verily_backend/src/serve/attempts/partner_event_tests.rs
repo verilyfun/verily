@@ -314,6 +314,18 @@ async fn each_event_gets_one_delivery_job_however_often_the_sweep_runs() {
 	assert_eq!(deliveries.len(), 1);
 	assert_eq!(deliveries[0].queue, events::QUEUE);
 	assert_eq!(deliveries[0].max_attempts, 12);
+	let others = leptoskit_rpc::server::jobs::JobRow::query()
+		.filter(|job| job.name.ne("deliver_event"))
+		.all(&partner.db)
+		.await
+		.unwrap();
+	assert!(!others.is_empty());
+	assert!(
+		others
+			.iter()
+			.all(|job| job.priority > deliveries[0].priority),
+		"a line of events must never hide other work"
+	);
 
 	// An event whose job was lost does not wait forever.
 	partner
