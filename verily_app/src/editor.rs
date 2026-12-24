@@ -8,6 +8,10 @@ mod rules;
 mod schedule;
 mod venue_code;
 
+pub(crate) use rules::movement_name;
+pub(crate) use rules::quick_name;
+pub(crate) use venue_code::drawing as qr_drawing;
+
 use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::FocusRequest;

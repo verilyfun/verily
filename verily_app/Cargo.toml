@@ -25,6 +25,7 @@ leptoskit_l10n = { workspace = true }
 leptoskit_plugin_app_integrity = { workspace = true, optional = true }
 leptoskit_plugin_camera = { workspace = true, optional = true }
 leptoskit_plugin_deep_link = { workspace = true, optional = true }
+leptoskit_plugin_local_authentication = { workspace = true, optional = true }
 leptoskit_plugin_location = { workspace = true, optional = true }
 leptoskit_plugin_permissions = { workspace = true, optional = true }
 leptoskit_plugin_recorder = { workspace = true, optional = true }
@@ -65,6 +66,7 @@ native = [
   "dep:leptoskit_plugin_app_integrity",
   "dep:leptoskit_plugin_camera",
   "dep:leptoskit_plugin_deep_link",
+  "dep:leptoskit_plugin_local_authentication",
   "dep:leptoskit_plugin_location",
   "dep:leptoskit_plugin_permissions",
   "dep:leptoskit_plugin_recorder",
@@ -73,6 +75,7 @@ native = [
   "leptoskit_plugin_app_integrity/guest",
   "leptoskit_plugin_camera/guest",
   "leptoskit_plugin_deep_link/guest",
+  "leptoskit_plugin_local_authentication/guest",
   "leptoskit_plugin_location/guest",
   "leptoskit_plugin_permissions/guest",
   "leptoskit_plugin_recorder/guest",

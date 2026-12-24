@@ -10,18 +10,34 @@ use leptoskit::idp::client::use_connected_apps;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+#[cfg(any(feature = "android", feature = "ios"))]
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::MutateCallbacks;
 use leptoskit::query::MutationScope;
+use leptoskit::query::now_ms;
+#[cfg(any(feature = "android", feature = "ios"))]
+use leptoskit::reactive::Executor;
 use leptoskit::rpc::client::mutation_scope;
+use leptoskit::rpc::client::use_rpc_query;
 
 use crate::agents;
 use crate::agents::Access;
 use crate::chrome;
+#[cfg(any(feature = "android", feature = "ios"))]
+use crate::host;
 use crate::l10n::use_l10n;
+use crate::model::AgentRequestStatus;
 use crate::ops::CloseAccount;
+use crate::ops::ListAgentRequests;
+#[cfg(any(feature = "android", feature = "ios"))]
+use crate::phone_links;
+use crate::routes::Approve;
+use crate::routes::Navigation;
+#[cfg(any(feature = "android", feature = "ios"))]
+use crate::routes::Route;
 use crate::state::mutation;
 use crate::state::remember;
 use crate::theme;
@@ -32,7 +48,7 @@ fn can_close_account(confirmation: &str, pending: bool) -> bool {
 
 /// Appearance and account actions.
 #[component]
-pub fn Page() -> Element {
+pub fn Page(navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
 	let notice = remember("settings.notice", String::new);
 	let confirmation = remember("settings.confirmation", String::new);
@@ -89,6 +105,7 @@ pub fn Page() -> Element {
 						)
 						.child(AppearanceChoices()),
 				)
+				.with(waiting(navigation))
 				.with(connected_agents(disconnect_app()))
 				.with(
 					View()
@@ -187,6 +204,100 @@ pub fn Page() -> Element {
 				)),
 		)
 		.build()
+}
+
+/// What agents prepared and the person has not answered yet. It takes no room
+/// until there is something, except on a phone, which can scan a code.
+fn waiting(navigation: &Navigation) -> Option<Element> {
+	let l10n = use_l10n();
+	let requests = use_rpc_query(|| ListAgentRequests {});
+	let mut rows = Vec::new();
+	if let Some(requests) = requests.data() {
+		let now = i64::try_from(now_ms() / 1000).unwrap_or(i64::MAX);
+		rows.extend(
+			requests
+				.into_iter()
+				.filter(|request| {
+					request.status == AgentRequestStatus::Waiting && request.expires_at_unix > now
+				})
+				.map(|request| {
+					let navigation = navigation.clone();
+					let route = Approve {
+						request: request.id.clone(),
+					};
+					View()
+						.class("gap-2")
+						.child(chrome::Label(l10n.approve_from(&request.agent_name)))
+						.child(chrome::Quiet(
+							l10n.agent_review(request.change.title()),
+							move || navigation.navigate(route.clone()),
+							false,
+							chrome::seed_for(&request.id),
+						))
+				}),
+		);
+	} else if requests.is_error() {
+		rows.push(chrome::Body(l10n.agent_waiting_failed()));
+		rows.push(chrome::Quiet(
+			l10n.dialog_retry(),
+			move || {
+				requests.refetch();
+			},
+			false,
+			625,
+		));
+	}
+	#[cfg(any(feature = "android", feature = "ios"))]
+	rows.push(scanner(navigation));
+	(!rows.is_empty()).then(|| {
+		chrome::RoleCard(
+			theme::Role::Review,
+			627,
+			Fragment::new()
+				.with(chrome::Title(l10n.agent_waiting()))
+				.with(rows),
+		)
+	})
+}
+
+/// Reads the code an agent shows, for a phone whose camera app doesn't open
+/// it in Verily.
+#[cfg(any(feature = "android", feature = "ios"))]
+fn scanner(navigation: &Navigation) -> Element {
+	let l10n = use_l10n();
+	let scanning = remember("settings.scanning", || false);
+	let problem = remember("settings.scan_problem", || None::<&'static str>);
+	let navigation = navigation.clone();
+	let scan = move || {
+		if scanning.get_untracked() {
+			return;
+		}
+		scanning.set(true);
+		problem.set(None);
+		let navigation = navigation.clone();
+		Executor::spawn_local(async move {
+			let code = host::scan_code().await;
+			// The person may have left Settings while the camera was open.
+			if scanning.try_get_untracked() != Some(true) {
+				return;
+			}
+			scanning.set(false);
+			match code {
+				Ok(code) => match phone_links::scanned(&code, crate::native_origin()) {
+					Some(request) if navigation.current() == Route::Settings => {
+						navigation.navigate(request);
+					}
+					Some(_) => {}
+					None => problem.set(Some(l10n.agent_scan_wrong())),
+				},
+				Err(_) => problem.set(Some(l10n.agent_scan_failed())),
+			}
+		});
+	};
+	View()
+		.class(theme::STACK)
+		.child(chrome::Quiet(l10n.agent_scan(), scan, scanning.get(), 629))
+		.children(problem.get().map(chrome::Body))
 }
 
 /// The IdP refreshes the grants after a disconnect, including when another
@@ -362,6 +473,55 @@ mod tests {
 		);
 		assert!(ui.tree().contains("No agents have access."));
 		assert!(ui.find_all(&action).is_empty());
+	}
+
+	#[test]
+	fn only_live_requests_wait_and_each_opens_its_own_page() {
+		use leptoskit::rpc::client::Args;
+		use leptoskit::rpc::client::query_scope;
+
+		use crate::model::AgentChange;
+		use crate::model::AgentRequestView;
+
+		let request = |id: &str, title: &str, status, expires_at_unix| AgentRequestView {
+			id: id.into(),
+			agent_name: "Hiker".into(),
+			status,
+			change: AgentChange::Pause {
+				action_id: "act".into(),
+				title: title.into(),
+			},
+			action_id: None,
+			outcome: None,
+			created_at_unix: 0,
+			expires_at_unix,
+		};
+		let mut requests = Some(vec![
+			request("one", "Canal walk", AgentRequestStatus::Waiting, i64::MAX),
+			request("two", "Old walk", AgentRequestStatus::Waiting, 1),
+			request("three", "Done walk", AgentRequestStatus::Declined, i64::MAX),
+		]);
+		let nav = Navigation::new(crate::Route::Settings);
+		let router = nav.clone();
+		let mut ui = tester(move || {
+			if let Some(requests) = requests.take() {
+				use_query_client().set_query_data(
+					&query_scope::<ListAgentRequests>(),
+					Args::new(ListAgentRequests {}),
+					requests,
+				);
+			}
+			View().children(waiting(&router))
+		});
+		let tree = ui.tree();
+		assert!(tree.contains("Waiting for you") && tree.contains("Prepared by Hiker"));
+		assert!(!tree.contains("Old walk") && !tree.contains("Done walk"));
+		assert_eq!(
+			ui.find(&button("Scan your agent’s code")).is_ok(),
+			cfg!(any(feature = "android", feature = "ios"))
+		);
+		ui.tap(&button("Review “Canal walk”")).unwrap();
+		assert_eq!(nav.current(), crate::initial_route("/approve/one"));
 	}
 
 	#[test]

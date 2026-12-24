@@ -7757,6 +7757,7 @@ dependencies = [
  "leptoskit_plugin_app_integrity",
  "leptoskit_plugin_camera",
  "leptoskit_plugin_deep_link",
+ "leptoskit_plugin_local_authentication",
  "leptoskit_plugin_location",
  "leptoskit_plugin_permissions",
  "leptoskit_plugin_recorder",

@@ -4272,6 +4272,396 @@
   "@agentDisconnectFailed": {
     "description": "Disconnect was not confirmed."
   },
+  "agentWaiting": "Waiting for you",
+  "@agentWaiting": {
+    "description": "Heading above the changes an agent prepared that the person has not answered."
+  },
+  "agentWaitingFailed": "We couldn’t load the requests waiting for you.",
+  "@agentWaitingFailed": {
+    "description": "The list of changes to confirm is unavailable."
+  },
+  "agentReview": "Review “{title}”",
+  "@agentReview": {
+    "description": "Button that opens one change an agent prepared.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "agentScan": "Scan your agent’s code",
+  "@agentScan": {
+    "description": "Button that opens the camera to scan the QR code an agent shows."
+  },
+  "agentScanWrong": "That code isn’t a request from your agent. Scan the one it showed you.",
+  "@agentScanWrong": {
+    "description": "The scanned QR code opens something else."
+  },
+  "agentScanFailed": "We couldn’t scan a code. Allow the camera for Verily, then try again.",
+  "@agentScanFailed": {
+    "description": "The scanner closed, or the camera is not allowed."
+  },
+  "approveHeading": "Confirm it’s you",
+  "@approveHeading": {
+    "description": "Title of the page that shows a change an agent prepared."
+  },
+  "approveLoading": "Opening the request…",
+  "@approveLoading": {
+    "description": "The prepared change is loading."
+  },
+  "approveLoadFailed": "We couldn’t open this request.",
+  "@approveLoadFailed": {
+    "description": "The prepared change could not be loaded."
+  },
+  "approveNotFound": "We couldn’t find this request",
+  "@approveNotFound": {
+    "description": "The request does not exist or belongs to someone else."
+  },
+  "approveNotFoundHelp": "Sign in to the Verily account your agent is connected to, then open it again.",
+  "@approveNotFoundHelp": {
+    "description": "Explains why a request may be missing."
+  },
+  "approveFrom": "Prepared by {agent}",
+  "@approveFrom": {
+    "description": "Who prepared the change. The agent chose its own name.",
+    "placeholders": {
+      "agent": {
+        "type": "String"
+      }
+    }
+  },
+  "approveFromHelp": "The agent chose this name. Verily hasn’t checked it.",
+  "@approveFromHelp": {
+    "description": "Warns that an agent’s name is not verified."
+  },
+  "approveCreateDraft": "Save a new draft",
+  "@approveCreateDraft": {
+    "description": "The change creates a private draft."
+  },
+  "approveCreate": "Publish a new action",
+  "@approveCreate": {
+    "description": "The change creates an action and publishes it."
+  },
+  "approveEditDraft": "Change your draft",
+  "@approveEditDraft": {
+    "description": "The change edits a private draft."
+  },
+  "approveEdit": "Change your draft and publish it",
+  "@approveEdit": {
+    "description": "The change edits a draft and publishes it."
+  },
+  "approvePublish": "Publish your draft",
+  "@approvePublish": {
+    "description": "The change publishes a draft as it stands."
+  },
+  "approvePause": "Pause your action",
+  "@approvePause": {
+    "description": "The change stops new attempts."
+  },
+  "approveResume": "Resume your action",
+  "@approveResume": {
+    "description": "The change allows new attempts again."
+  },
+  "approveDraftEffect": "Only you can see a draft.",
+  "@approveDraftEffect": {
+    "description": "What confirming does: a draft stays private."
+  },
+  "approveLiveEffect": "It goes live for everyone right away.",
+  "@approveLiveEffect": {
+    "description": "What confirming does: the action is public."
+  },
+  "approveFundEffect": "It goes live once you’ve funded the reward from your wallet.",
+  "@approveFundEffect": {
+    "description": "What confirming does for an action with a reward."
+  },
+  "approvePauseEffect": "Nobody can start it until you resume it.",
+  "@approvePauseEffect": {
+    "description": "What confirming does: the action is paused."
+  },
+  "approveResumeEffect": "People can start it again right away.",
+  "@approveResumeEffect": {
+    "description": "What confirming does: the action is open again."
+  },
+  "approveCoordinates": "Pin: {latitude}, {longitude}",
+  "@approveCoordinates": {
+    "description": "The exact point where the action happens, in degrees.",
+    "placeholders": {
+      "latitude": {
+        "type": "String"
+      },
+      "longitude": {
+        "type": "String"
+      }
+    }
+  },
+  "approveNoReward": "No reward",
+  "@approveNoReward": {
+    "description": "The action pays nothing."
+  },
+  "approveReward": "{amount} each, for up to {count, plural, =1{1 payout} other{{count} payouts}}",
+  "@approveReward": {
+    "description": "What each completion pays and how many can be paid. Amount includes the token, such as '2.50 USDC'.",
+    "placeholders": {
+      "amount": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "approveWins": "{count, plural, =1{Each person can be paid once} other{Each person can be paid up to {count} times}}",
+  "@approveWins": {
+    "description": "The most payouts one person can earn.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "approveUntil": "Payouts end {date}",
+  "@approveUntil": {
+    "description": "When rewards stop, such as '2030-06-12 23:59 UTC'.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "approveOnce": "Each person can do it once",
+  "@approveOnce": {
+    "description": "The action can be completed once per person."
+  },
+  "approveDaily": "Each person can do it every day ({zone} time)",
+  "@approveDaily": {
+    "description": "The action resets daily in this time zone.",
+    "placeholders": {
+      "zone": {
+        "type": "String"
+      }
+    }
+  },
+  "approveOpens": "Opens {date}",
+  "@approveOpens": {
+    "description": "When the action opens.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "approveCloses": "Closes {date}",
+  "@approveCloses": {
+    "description": "When the action closes.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "approveCapacity": "{count, plural, =1{Closes after 1 completion} other{Closes after {count} completions}}",
+  "@approveCapacity": {
+    "description": "The most completions the action accepts.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "approveCheckedBy": "How it’s checked: {criteria}",
+  "@approveCheckedBy": {
+    "description": "The creator's criteria for a photo or recording.",
+    "placeholders": {
+      "criteria": {
+        "type": "String"
+      }
+    }
+  },
+  "approveLooksFor": "The phone looks for: {target}",
+  "@approveLooksFor": {
+    "description": "The quick check on a photo or recording.",
+    "placeholders": {
+      "target": {
+        "type": "String"
+      }
+    }
+  },
+  "approveRecording": "{shortest} to {longest} seconds long",
+  "@approveRecording": {
+    "description": "How long a recording has to be.",
+    "placeholders": {
+      "shortest": {
+        "type": "int"
+      },
+      "longest": {
+        "type": "int"
+      }
+    }
+  },
+  "approveSpokenWord": "People say a word Verily gives them",
+  "@approveSpokenWord": {
+    "description": "The recording includes a fresh spoken word."
+  },
+  "approveReps": "{movement}: {count}",
+  "@approveReps": {
+    "description": "A movement and how many times to do it.",
+    "placeholders": {
+      "movement": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "approveApp": "Confirmed by one of your Apps",
+  "@approveApp": {
+    "description": "A partner app of the creator confirms this proof."
+  },
+  "approveScanTitle": "Confirm on your phone",
+  "@approveScanTitle": {
+    "description": "Heading above the QR code on a computer."
+  },
+  "approveScanBody": "Only the Verily app on your phone can confirm, so nobody can do it for you here.",
+  "@approveScanBody": {
+    "description": "Explains why a browser has no confirm button."
+  },
+  "approveScan": "Scan this code with your phone.",
+  "@approveScan": {
+    "description": "Instruction above the QR code."
+  },
+  "approveCode": "Code that opens this request on your phone",
+  "@approveCode": {
+    "description": "Accessible label of the QR code."
+  },
+  "approveOpenApp": "Open the Verily app",
+  "@approveOpenApp": {
+    "description": "Button that opens this request in the app on the same phone."
+  },
+  "approveSignIn": "Sign in here instead",
+  "@approveSignIn": {
+    "description": "Button that opens sign-in in the browser to read the request."
+  },
+  "approveHandoff": "If you have Verily on this phone, open the request there to confirm it.",
+  "@approveHandoff": {
+    "description": "Shown to a signed-out visitor who scanned the code."
+  },
+  "approveConfirm": "Confirm",
+  "@approveConfirm": {
+    "description": "Button that confirms the change on the phone."
+  },
+  "approveDecline": "Decline",
+  "@approveDecline": {
+    "description": "Button that turns the change down."
+  },
+  "approveWorking": "Confirming…",
+  "@approveWorking": {
+    "description": "The phone is confirming the change."
+  },
+  "approveDeclining": "Declining…",
+  "@approveDeclining": {
+    "description": "The request is being turned down."
+  },
+  "approvePrompt": "Confirm this change to your Verily account",
+  "@approvePrompt": {
+    "description": "Reason shown in the phone’s fingerprint, face or passcode prompt."
+  },
+  "approveSaved": "Saved as a draft",
+  "@approveSaved": {
+    "description": "The change was confirmed and saved privately."
+  },
+  "approvePublished": "It’s live",
+  "@approvePublished": {
+    "description": "The change was confirmed and the action is public."
+  },
+  "approveNeedsFunding": "Saved. Now fund the reward",
+  "@approveNeedsFunding": {
+    "description": "The change was confirmed; the reward needs money."
+  },
+  "approvePaused": "Paused",
+  "@approvePaused": {
+    "description": "The change was confirmed and the action is paused."
+  },
+  "approveResumed": "Open again",
+  "@approveResumed": {
+    "description": "The change was confirmed and the action is open."
+  },
+  "approveLiveDone": "Everyone can see it now.",
+  "@approveLiveDone": {
+    "description": "The action is public."
+  },
+  "approveDeclined": "You declined this",
+  "@approveDeclined": {
+    "description": "The person turned the change down."
+  },
+  "approveWithdrawn": "Your agent took this back",
+  "@approveWithdrawn": {
+    "description": "The agent withdrew the request."
+  },
+  "approveOutdated": "The action changed since your agent prepared this",
+  "@approveOutdated": {
+    "description": "The action was edited after the agent read it."
+  },
+  "approveExpired": "This request has expired",
+  "@approveExpired": {
+    "description": "Nobody answered the request in time."
+  },
+  "approveNothing": "Nothing changed.",
+  "@approveNothing": {
+    "description": "The request closed without doing anything."
+  },
+  "approveAskAgain": "Nothing changed. Ask your agent to prepare it again.",
+  "@approveAskAgain": {
+    "description": "The request closed without doing anything, and the agent can retry."
+  },
+  "approveOpenDraft": "Open the draft",
+  "@approveOpenDraft": {
+    "description": "Button that opens the saved draft."
+  },
+  "approveFund": "Fund the reward",
+  "@approveFund": {
+    "description": "Button that opens the draft to fund its reward."
+  },
+  "approveOpenAction": "See the action",
+  "@approveOpenAction": {
+    "description": "Button that opens the published action."
+  },
+  "approveNeedsLock": "Set a screen lock on this phone, then try again.",
+  "@approveNeedsLock": {
+    "description": "The phone has no passcode, fingerprint or face set up."
+  },
+  "approveUnsupported": "This phone can’t confirm changes. Use an up-to-date iPhone or Android phone with Verily installed.",
+  "@approveUnsupported": {
+    "description": "The phone lacks what a confirmation needs."
+  },
+  "approvePhoneRefused": "We couldn’t confirm this phone, so nothing changed. Update Verily from your app store and try again.",
+  "@approvePhoneRefused": {
+    "description": "The server did not accept the phone’s proof."
+  },
+  "approveCheckDown": "We can’t check phones right now, so nothing changed. Try again in a few minutes.",
+  "@approveCheckDown": {
+    "description": "The phone check is unavailable."
+  },
+  "approveFailed": "That didn’t go through, so nothing changed. Try again.",
+  "@approveFailed": {
+    "description": "The confirmation failed before it reached the server."
+  },
+  "approveUpdate": "This request needs a newer version of Verily. Update the app, then open it again.",
+  "@approveUpdate": {
+    "description": "This build cannot show every part of the change."
+  },
+  "approveChanged": "This request is different from the one you read. Check it again before you confirm.",
+  "@approveChanged": {
+    "description": "The text to sign is not the text that was shown."
+  },
+  "approveRefused": "Verily couldn’t make this change. Ask your agent to check it and prepare it again.",
+  "@approveRefused": {
+    "description": "The change broke a rule when it was applied."
+  },
+  "approveUnsure": "We lost the connection before Verily answered. Check the request again.",
+  "@approveUnsure": {
+    "description": "The result of the confirmation is unknown."
+  },
   "settingsTitle": "Settings",
   "@settingsTitle": {
     "description": "Title of the settings page or sheet."

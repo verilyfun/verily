@@ -52,8 +52,10 @@ Tell the agent what you want done, for example:
    app's own editor and saves nothing, so the agent fixes problems before it
    bothers you.
 3. It calls `propose_new_action` and shows you a QR code and a link.
-4. Scan the code with your phone. Verily opens and shows the whole action: the
-   place on the map, every proof, the reward and the total you would lock up.
+4. Scan the code with **Scan your agent's code** under **Settings** in Verily,
+   or with your phone's camera. If the camera opens your browser, select **Open
+   the Verily app**. Verily shows the whole action: the place and its exact
+   pin, every proof, the reward and the total you would lock up.
 5. Confirm with your fingerprint, face or passcode, or decline.
 6. For a rewarded action, fund the reward from your own wallet in Verily. An
    agent can't do this step. The action goes live once Verily has read the
@@ -84,7 +86,7 @@ A request waits for 24 hours. One agent can have 5 waiting, and all your
 agents together can make 20 an hour. If the action changed after the agent
 read it, confirming changes nothing and the request is marked `outdated`.
 
-You can also find waiting requests under **Settings → Connected agents**. A
+You can also find waiting requests under **Settings → Waiting for you**. A
 signed-in browser can show or decline one but can't confirm it, so an agent
 that controls your browser can't confirm its own request either.
 
@@ -132,7 +134,8 @@ different words.
 
 These are the same checks that guard [captured proof](verification.md). The
 app asks for your fingerprint, face or passcode before it signs. That prompt is
-enforced by the app, not by the signing key.
+enforced by the app, not by the signing key. It needs a screen lock, and
+Android 11 or later.
 
 This protects against an agent acting alone. It does not stop someone who holds
 your unlocked phone and knows its passcode, and it covers what agents do over

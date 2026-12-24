@@ -70,6 +70,9 @@ The Pina escrow program stays in a separate workspace under `programs/`.
   and payout retries without double payment.
 - Open partner `/link` and `/r/:request` links on cold and running phones.
   Verify domain association, consent, denial and return to a registered callback.
+- Confirm an [agent's request](mcp.md) on an iPhone and an Android phone: scan
+  the code with the system camera and inside Verily, on cold and running
+  phones, then confirm, decline and cancel the fingerprint or face prompt.
 - Boot the release image and check `/healthz`.
 - Check HTTPS auth and API origins, the native HTTP allowlist, receipt signing,
   Cloud KMS custody and OpenRouter guardrails. Confirm missing configuration
