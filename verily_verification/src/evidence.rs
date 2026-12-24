@@ -580,4 +580,32 @@ mod tests {
 			crate::binding::sha256_hex(b"jpeg-bytes!!")
 		);
 	}
+
+	/// The phones refuse a review link they don't expect, and nothing else
+	/// notices when the server starts to write different ones.
+	#[test]
+	fn the_phone_viewers_open_everything_the_server_accepts() {
+		let mebibytes = MAX_BYTES / (1024 * 1024);
+		let android = include_str!("../../verily_capture/android/EvidenceSource.kt");
+		let apple = [
+			include_str!("../../verily_capture/apple/EvidenceRequest.swift"),
+			include_str!("../../verily_capture/apple/EvidenceDownload.swift"),
+		]
+		.concat();
+		assert!(android.contains(&format!("MAX_BYTES = {mebibytes}L * 1024 * 1024")));
+		assert!(apple.contains(&format!("byteLimit = {mebibytes} * 1024 * 1024")));
+		for viewer in [android, &apple] {
+			assert!(viewer.contains(&format!("/{OBJECT_PREFIX}")));
+			for media in MEDIA_TYPES {
+				assert!(
+					viewer.contains(&format!("\"{}\"", media.content_type)),
+					"{}",
+					media.content_type
+				);
+			}
+		}
+		for media in MEDIA_TYPES {
+			assert!(apple.contains(&format!("\"{}\"", media.extension)));
+		}
+	}
 }

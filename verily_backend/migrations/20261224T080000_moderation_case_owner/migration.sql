@@ -1,6 +1,11 @@
 -- A case names the account answerable for its target. Only that account may
 -- appeal, and nobody reviews a case about themselves.
 ALTER TABLE "moderation_cases" ADD COLUMN "owner_id" BLOB CHECK (length("owner_id") = 16);
+-- Whether a report holds its target before a person has looked is decided once,
+-- when it arrives.
+ALTER TABLE "moderation_cases" ADD COLUMN "holds_on_report" INTEGER NOT NULL DEFAULT 0 CHECK ("holds_on_report" IN (0, 1));
+UPDATE "moderation_cases" SET "holds_on_report" = 1
+WHERE "target_kind" <> 'app' AND "reason" IN ('hate', 'sexual_exploitation', 'child_safety', 'violence', 'self_harm', 'dangerous_activity', 'privacy', 'fraud');
 CREATE INDEX "moderation_cases_owner_id_idx" ON "moderation_cases" ("owner_id");
 CREATE INDEX "moderation_cases_reporter_id_idx" ON "moderation_cases" ("reporter_id");
 

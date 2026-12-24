@@ -58,7 +58,8 @@ sequenceDiagram
 
 The allow-list in `verily_verification/src/evidence.rs` is the only
 source of truth; a type absent from it can never be reserved, confirmed,
-verified, or reviewed.
+verified, or reviewed. The phone viewers in `verily_capture` repeat the path
+prefix, types, and largest size, and a test beside the allow-list compares them.
 
 | Kind  | Content types                                | Largest upload | Duration                  |
 | ----- | -------------------------------------------- | -------------- | ------------------------- |
@@ -92,16 +93,18 @@ Once proof is submitted, nothing more can be uploaded for it.
 
 Only one confirmation reads a proof's bytes at a time. Each one counts, whether
 it passes or not, and holds a lease that lapses after ten minutes if the server
-stops halfway. An upload can still be confirmed after its URL expires, until
-retention removes it.
+stops halfway. When two recordings of one proof arrive together, one is checked
+and the other is told to try again. An upload can still be confirmed after its
+URL expires, until retention removes it.
 
 ## Retention
 
 Evidence is kept for 7 days; an open appeal extends it to at most 30 days.
 `verily_backend::jobs` sweeps evidence, and recordings that never became proof,
 in bounded batches via `rpc::cron`. A recording's row goes only after every
-stored version of it is deleted, so a storage failure is retried. Decisions,
-digests, and audit rows outlive the bytes.
+stored version of it is deleted, so a storage failure, or a list of versions
+that can't be read in full, is retried. Decisions, digests, and audit rows
+outlive the bytes.
 
 ## Backblaze setup (staging and production)
 

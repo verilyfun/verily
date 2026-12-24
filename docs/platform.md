@@ -233,8 +233,8 @@ Content-Type: application/json
 - Events are queued only once the App has a webhook URL and an issued secret,
   and never carry evidence bytes, storage paths, coordinates, or account ids.
 - Attempt and payout events go to the creator's App only for a participant who
-  linked their account to it. If they unlink, or the App is revoked, events
-  still waiting are dropped.
+  linked their account to it before it happened. If they unlink, or the App is
+  revoked, events still waiting are dropped.
 - A new event is sent within a minute.
 - A 2xx answer within 10 seconds delivers the event; response bodies are
   ignored. Anything else is retried with the same body and id, 30 s doubling
