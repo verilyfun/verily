@@ -16,11 +16,13 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::MutateCallbacks;
+use leptoskit::query::MutationScope;
 use leptoskit::query::QueryFilter;
 use leptoskit::query::QueryScope;
 use leptoskit::query::now_ms;
 use leptoskit::query::use_query;
 use leptoskit::query::use_query_client;
+use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::call;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
@@ -31,8 +33,11 @@ use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::ModerationCaseRow;
 use crate::model::ProofKind;
+use crate::model::ReviewDecision;
 use crate::model::ReviewRow;
+use crate::ops::GetAction;
 use crate::ops::ListModerationQueue;
+use crate::ops::ListMyActions;
 use crate::ops::ListReviewQueue;
 use crate::ops::ReviewAttempt;
 use crate::ops::ReviewModerationCase;
@@ -70,7 +75,7 @@ impl ReviewQueue {
 }
 
 // Keep bearer links out of server-rendered HTML and persisted query snapshots.
-fn private_queue() -> QueryScope<(), ReviewQueue, leptoskit::rpc::FnError> {
+fn private_queue() -> QueryScope<(), ReviewQueue, FnError> {
 	QueryScope::new(|()| async { call(ListReviewQueue {}).await.map(ReviewQueue::new) })
 		.with_gc_time(std::time::Duration::ZERO)
 }
@@ -135,7 +140,8 @@ pub fn Page() -> Element {
 								},
 								|(_, state)| *state,
 								move |(row, state)| {
-									review_card(row, state, mounted, reload_queue())
+									let decide = mutation_scope::<ReviewAttempt>();
+									review_card(row, state, mounted, reload_queue(), decide)
 								},
 							)
 							.class(theme::STACK),
@@ -172,6 +178,7 @@ fn review_card(
 	inspection: RwSignal<Inspection>,
 	mounted: RwSignal<bool>,
 	reload: impl Fn() + Send + Sync + 'static,
+	decide: MutationScope<ReviewAttempt, ReviewDecision, FnError>,
 ) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
@@ -182,10 +189,17 @@ fn review_card(
 		.and_then(|ms| u64::try_from(ms).ok());
 	let decide = mutation(
 		&format!("review.{}.decision", row.id),
-		mutation_scope::<ReviewAttempt>()
+		decide
 			.with_on_success_async(move |args| async move {
 				if args.data.saved {
 					message.set(l10n.review_saved().to_owned());
+					// It changes how the action is going, and that can be the
+					// reviewer's own. Its counts don't wait for the queue.
+					drop(args.client.invalidate_scope(&query_scope::<GetAction>()));
+					drop(
+						args.client
+							.invalidate_scope(&query_scope::<ListMyActions>()),
+					);
 					args.client
 						.reset_queries(QueryFilter::scope(&private_queue()))
 						.await;
@@ -265,16 +279,13 @@ fn review_card(
 							accept,
 							note: note.get(),
 						},
-						MutateCallbacks::<
-							ReviewAttempt,
-							crate::model::ReviewDecision,
-							leptoskit::rpc::FnError,
-						>::new()
-						.on_error(move |args| {
-							if args.error.message() == "reviewMediaUnavailable" {
-								inspection.set(Inspection::Failed);
-							}
-						}),
+						MutateCallbacks::<ReviewAttempt, ReviewDecision, FnError>::new().on_error(
+							move |args| {
+								if args.error.message() == "reviewMediaUnavailable" {
+									inspection.set(Inspection::Failed);
+								}
+							},
+						),
 					);
 					message.set(String::new());
 				}
@@ -706,7 +717,7 @@ mod tests {
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};
 
-	use crate::partner_test::{Visit, assert_one_request_per_press};
+	use crate::partner_test::{Visit, any_action, assert_one_request_per_press};
 	use crate::routes::Route;
 
 	#[test]
@@ -863,6 +874,7 @@ mod tests {
 						RwSignal::new(state),
 						mounted_review(),
 						reload_queue(),
+						mutation_scope::<ReviewAttempt>(),
 					)
 				})
 			},
@@ -978,6 +990,65 @@ mod tests {
 			ListModerationQueue {}.into(),
 			cases.collect(),
 		);
+	}
+
+	/// A reviewer can decide proof on their own action, whose page and row in
+	/// "Your actions" say how many are being checked.
+	#[test]
+	fn a_saved_decision_makes_the_creators_counts_ask_again() {
+		for saved in [true, false] {
+			crate::test_runtime::install();
+			let owner = Owner::new();
+			let shared = crate::Shared::new();
+			let client = owner.with(|| {
+				shared.provide();
+				use_query_client()
+			});
+			let page = GetAction {
+				action_id: "river".into(),
+			};
+			client.set_query_data(
+				&query_scope::<GetAction>(),
+				page.clone().into(),
+				any_action(),
+			);
+			client.set_query_data(
+				&query_scope::<ListMyActions>(),
+				ListMyActions {}.into(),
+				Vec::new(),
+			);
+			let mut ui = WidgetTester::new(
+				move || {
+					owner.cleanup();
+					owner.with(|| {
+						review_card(
+							proof(ProofKind::Presence, false),
+							RwSignal::new(Inspection::Idle),
+							mounted_review(),
+							reload_queue(),
+							MutationScope::new(move |_| {
+								std::future::ready(Ok(ReviewDecision { saved }))
+							}),
+						)
+					})
+				},
+				390.0,
+				844.0,
+			)
+			.unwrap();
+			ui.tap(&Finder::aria_role(AriaRole::Button, "Accept"))
+				.unwrap();
+			crate::test_runtime::settle();
+			let page = client.get_query_state(&query_scope::<GetAction>(), &page.into());
+			let hub =
+				client.get_query_state(&query_scope::<ListMyActions>(), &ListMyActions {}.into());
+			assert_eq!(
+				page.unwrap().meta.is_invalidated,
+				saved,
+				"the action's page"
+			);
+			assert_eq!(hub.unwrap().meta.is_invalidated, saved, "your actions");
+		}
 	}
 
 	const FAILED: &str = "We couldn't save that decision. Try again.";

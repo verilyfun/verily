@@ -321,7 +321,7 @@ mod tests {
 	use crate::model::ActionDetail;
 	use crate::model::ActionUptake;
 	use crate::model::PayoutsTaken;
-	use crate::partner_test::{Visit, assert_one_request_per_press};
+	use crate::partner_test::{Visit, any_action, assert_one_request_per_press};
 
 	fn row(id: &str, uptake: Option<ActionUptake>) -> DraftRow {
 		DraftRow {
@@ -417,12 +417,10 @@ mod tests {
 			let page = |id: &str| GetAction {
 				action_id: id.into(),
 			};
-			let read: ActionDetail = serde_json::from_value(serde_json::json!({
-				"id": "", "title": "", "summary": "", "creator": "", "place_name": "",
-				"radius_meters": 0, "proofs": [], "reward_label": "", "rewarded": false,
-				"funded": false, "paused": paused,
-			}))
-			.unwrap();
+			let read = ActionDetail {
+				paused,
+				..any_action()
+			};
 			let pages = query_scope::<GetAction>();
 			let client = owner.with(|| {
 				shared.provide();

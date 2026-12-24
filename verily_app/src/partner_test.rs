@@ -9,6 +9,7 @@ use leptoskit::rpc::Operation;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit_testing::{Finder, Widget, WidgetTester};
 
+use crate::model::ActionDetail;
 use crate::test_runtime::{install, settle};
 use crate::{Navigation, Route};
 
@@ -55,6 +56,16 @@ pub(crate) fn credential_count(ui: &WidgetTester, label: &str, value: &str) -> u
 	} else {
 		ui.find_all(&Finder::text(value)).len()
 	}
+}
+
+/// What `GetAction` answers for an action that a test says nothing about.
+pub(crate) fn any_action() -> ActionDetail {
+	serde_json::from_value(serde_json::json!({
+		"id": "", "title": "", "summary": "", "creator": "", "place_name": "",
+		"radius_meters": 0, "proofs": [], "reward_label": "", "rewarded": false,
+		"funded": false, "paused": false,
+	}))
+	.unwrap()
 }
 
 /// What a button lets a person do.
