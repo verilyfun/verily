@@ -3420,6 +3420,10 @@
       }
     }
   },
+  "captureInterrupted": "The recording stopped when you left the app. Start again when you’re ready.",
+  "@captureInterrupted": {
+    "description": "Shown after Stop when leaving the app, or a phone call, ended the recording early. Nothing of it is kept."
+  },
   "captureLimitReached": "Stopped at the {limit} limit",
   "@captureLimitReached": {
     "description": "Shown when a recording stopped itself at the maximum length.",

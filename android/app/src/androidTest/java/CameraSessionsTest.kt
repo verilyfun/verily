@@ -91,6 +91,8 @@ class CameraSessionsTest {
         assertFalse(camera.isActive)
         val next = open()
         session.interrupt(PluginException.NATIVE)
+        assertEquals(PluginException.CANCELLED, session.interruption)
+        assertNull(next.interruption)
         assertFalse(session.result.complete("late"))
         val failure = assertThrows(PluginException::class.java) { runBlocking { session.result.await() } }
         assertEquals(PluginException.CANCELLED, failure.code)

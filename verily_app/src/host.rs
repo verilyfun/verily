@@ -168,11 +168,30 @@ pub async fn start_recording(window: &CaptureWindow) -> Result<(), HostFault> {
 	}
 }
 
+/// Why there is no recording to look at after Stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+	not(all(target_arch = "wasm32", any(feature = "android", feature = "ios"))),
+	allow(dead_code, reason = "only a phone can report these")
+)]
+pub enum StopFault {
+	Host(HostFault),
+	/// The person left the app, or something took the camera or microphone.
+	/// The phone deleted what it had, because it's no longer one recording.
+	Interrupted,
+}
+
+impl From<HostFault> for StopFault {
+	fn from(fault: HostFault) -> Self {
+		Self::Host(fault)
+	}
+}
+
 /// Stops an active video or audio recording and returns its verified digest and
 /// host capture file handle.
-pub async fn stop_recording(window: &CaptureWindow) -> Result<CapturedMediaInfo, HostFault> {
+pub async fn stop_recording(window: &CaptureWindow) -> Result<CapturedMediaInfo, StopFault> {
 	if next_capture_step(capture_ready()) != CaptureStep::OpenPlugin {
-		return Err(HostFault::PluginMissing);
+		return Err(HostFault::PluginMissing.into());
 	}
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
@@ -181,7 +200,7 @@ pub async fn stop_recording(window: &CaptureWindow) -> Result<CapturedMediaInfo,
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
 		let _ = window;
-		Err(HostFault::PluginMissing)
+		Err(HostFault::PluginMissing.into())
 	}
 }
 
@@ -714,6 +733,7 @@ mod native_capture {
 	use super::DeviceAttestationPayload;
 	use super::HostFault;
 	use super::SigningFault;
+	use super::StopFault;
 	use super::app_attest;
 	use crate::model::CaptureWindow;
 	use crate::model::ProofKind;
@@ -795,21 +815,18 @@ mod native_capture {
 
 	pub(super) async fn stop_recording(
 		window: &CaptureWindow,
-	) -> Result<CapturedMediaInfo, HostFault> {
+	) -> Result<CapturedMediaInfo, StopFault> {
 		let capture =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
-		let media = match window.kind {
-			ProofKind::Video => capture
-				.stop_video()
-				.await
-				.map_err(|_| HostFault::Rejected)?,
-			ProofKind::Audio => capture
-				.stop_audio()
-				.await
-				.map_err(|_| HostFault::Rejected)?,
-			_ => return Err(HostFault::Rejected),
+		let stopped = match window.kind {
+			ProofKind::Video => capture.stop_video().await,
+			ProofKind::Audio => capture.stop_audio().await,
+			_ => return Err(HostFault::Rejected.into()),
 		};
-		Ok(media_info(media))
+		stopped.map(media_info).map_err(|error| match error {
+			leptoskit_bridge::Error::Cancelled => StopFault::Interrupted,
+			_ => HostFault::Rejected.into(),
+		})
 	}
 
 	/// `None` when this build has no Play Integrity project to ask.

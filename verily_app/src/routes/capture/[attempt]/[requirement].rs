@@ -35,6 +35,7 @@ use crate::host::CapturedMediaInfo;
 use crate::host::HostFault;
 use crate::host::PlaceFault;
 use crate::host::SigningFault;
+use crate::host::StopFault;
 use crate::host::coaching::{self, Counter, Target};
 use crate::host::recording::{self, Clock, Length};
 use crate::l10n::use_l10n;
@@ -87,6 +88,9 @@ enum Phase {
 	NoLocation(LocationFault),
 	/// The place check didn't count, and there may be another.
 	CheckAgain(PlaceRetry),
+	/// The recording ended when the person left the app, and nothing is left
+	/// of it.
+	Interrupted,
 	Failed,
 	/// The server can't take this photo or recording.
 	Refused(Unsuitable),
@@ -104,6 +108,7 @@ impl Phase {
 			| Self::Failed
 			| Self::NoLocation(_)
 			| Self::CheckAgain(_)
+			| Self::Interrupted
 			| Self::PluginMissing => true,
 			Self::Refused(reason) => reason.can_retry(),
 			_ => false,
@@ -444,8 +449,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			phase.set(Phase::Review);
 		})
 		.with_on_error(move |args| match args.error {
-			HostFault::PluginMissing => phase.set(Phase::PluginMissing),
-			HostFault::Rejected => phase.set(Phase::Failed),
+			StopFault::Interrupted => phase.set(Phase::Interrupted),
+			StopFault::Host(HostFault::PluginMissing) => phase.set(Phase::PluginMissing),
+			StopFault::Host(HostFault::Rejected) => phase.set(Phase::Failed),
 		}),
 	);
 	let stop_recording = move || {
@@ -659,6 +665,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		Phase::PluginMissing
 		| Phase::NoLocation(_)
 		| Phase::CheckAgain(_)
+		| Phase::Interrupted
 		| Phase::Failed
 		| Phase::Refused(_) => l10n.dialog_retry(),
 		_ if word.is_some() => l10n.capture_record_start(),
@@ -720,6 +727,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					| Phase::PluginMissing
 					| Phase::NoLocation(_)
 					| Phase::CheckAgain(_)
+					| Phase::Interrupted
 					| Phase::Failed
 					| Phase::Refused(_)
 					| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
@@ -822,7 +830,10 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				.with(
 					matches!(
 						phase.get(),
-						Phase::Failed | Phase::NoLocation(_) | Phase::CheckAgain(_)
+						Phase::Failed
+							| Phase::Interrupted
+							| Phase::NoLocation(_)
+							| Phase::CheckAgain(_)
 					)
 					.then(|| chrome::Title(l10n.capture_problem_title())),
 				)
@@ -831,6 +842,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						Some(chrome::Body(fault.message(&l10n)).aria_live(Live::Polite))
 					}
 					Phase::CheckAgain(retry) => Some(CheckAgainNote(retry)),
+					Phase::Interrupted => {
+						Some(chrome::Body(l10n.capture_interrupted()).aria_live(Live::Polite))
+					}
 					Phase::Refused(reason) => {
 						let (title, body) = reason.words(l10n);
 						Some(
@@ -1865,7 +1879,13 @@ mod tests {
 
 	#[test]
 	fn only_a_started_recording_is_live() {
-		for phase in [Phase::Ready, Phase::Failed, Phase::PluginMissing] {
+		for phase in [
+			Phase::Ready,
+			Phase::Interrupted,
+			Phase::Failed,
+			Phase::PluginMissing,
+		] {
+			let told = phase == Phase::Interrupted;
 			let label = if phase == Phase::Ready {
 				"Start"
 			} else {
@@ -1873,6 +1893,8 @@ mod tests {
 			};
 			let (tester, _) = screen(phase);
 			assert_ready_to_start(&tester, label);
+			let why = crate::l10n::L10n::new(&[]).capture_interrupted();
+			assert_eq!(tester.find_all(&Finder::text(why)).len(), usize::from(told));
 		}
 		for phase in [Phase::Working, Phase::Recording, Phase::Review] {
 			let recording = phase == Phase::Recording;
