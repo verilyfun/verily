@@ -43,6 +43,8 @@ export VERILY_POSTGRES_PORT VERILY_KIT_PORT AUTH_ENCRYPTION_KEYS \
 	VERILY_ABUSE_RISK_SALT VERILY_RECEIPT_SIGNING_PRIVATE_KEY \
 	VERILY_WEBHOOK_SIGNING_MASTER_KEY VERILY_B2_APPLICATION_KEY
 export VERILY_AUTH_ORIGIN="https://verily-image-check.example.test"
+# A release server refuses to start without a mailer. Nothing is sent.
+export VERILY_RESEND_API_KEY="image-check"
 export VERILY_EVIDENCE_STORAGE_MODE="b2"
 export VERILY_B2_ENDPOINT="https://s3.us-west-004.backblazeb2.com"
 export VERILY_B2_REGION="us-west-004"
@@ -65,7 +67,8 @@ answers() {
 
 boot_started=$SECONDS
 until answers /healthz && answers /readyz; do
-	if ((SECONDS - boot_started >= 180)); then
+	if [[ -z "$("${compose[@]}" ps --status running --quiet server)" ]] ||
+		((SECONDS - boot_started >= 180)); then
 		"${compose[@]}" logs server >&2
 		echo "The production image did not become healthy and ready." >&2
 		exit 1
