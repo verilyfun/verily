@@ -77,6 +77,12 @@ fn page(
 	let starting = remember_keyed(&read.action_id, || false);
 	let answered = ask_when_due(read.clone());
 	let detail = use_rpc_query(move || read.clone());
+	// It was withdrawn, or never was here. The query tries again a few times
+	// before it calls that an error, but the first answer is clear enough.
+	let gone = move || {
+		let error = detail.error().or_else(|| detail.failure_reason());
+		error.is_some_and(|error| error.message() == "notFound")
+	};
 	let edit = navigation.clone();
 	let navigation = navigation.clone();
 	let journey = crate::routes::r::request::Journey::current();
@@ -97,9 +103,9 @@ fn page(
 			.with_on_error(move |args| {
 				if matches!(
 					args.error.message(),
-					"actionUnavailable" | "appProofUnavailable"
+					"actionUnavailable" | "appProofUnavailable" | "notFound"
 				) {
-					// It changed since this page loaded. Ask again for the reason.
+					// It changed since this page loaded. Ask what is true now.
 					let read = GetAction {
 						action_id: args.variables.action_id,
 					};
@@ -120,12 +126,12 @@ fn page(
 			View()
 				.class(theme::COLUMN)
 				.child(Show(
-					move || detail.is_loading(),
+					move || detail.is_pending() && !gone(),
 					move || chrome::Loading(l10n.action_loading()).class("pt-6"),
 				))
 				.child(Show(
 					// A page that has loaded stays as it is when asking again fails.
-					move || detail.is_loading_error(),
+					move || detail.is_loading_error() && !gone(),
 					move || {
 						chrome::Failed(
 							l10n.action_load_failed_title(),
@@ -136,14 +142,18 @@ fn page(
 						)
 					},
 				))
-				.child(Show(
-					move || detail.data().is_none() && !detail.is_loading() && !detail.is_error(),
-					move || chrome::Heading(l10n.action_not_found_title(), None).class("pt-6"),
-				)),
+				.child(Show(gone, move || {
+					chrome::Heading(l10n.action_not_found_title(), None)
+						.class("pt-6")
+						.role(AriaRole::Alert)
+				})),
 		)
 		.child(
 			For(
-				move || detail.data().into_iter().collect::<Vec<_>>(),
+				move || {
+					let shown = detail.data().filter(|_| !gone());
+					shown.into_iter().collect::<Vec<_>>()
+				},
 				|item: &ActionDetail| item.id.clone(),
 				move |item| {
 					answered();
@@ -1379,8 +1389,8 @@ mod tests {
 				assert!(!ui.tree().contains(code));
 				assert!(enabled(&ui), "{code}");
 			}
-			// Only an action that can't be started has a new reason to load.
-			let changed = matches!(code, "actionUnavailable" | "appProofUnavailable");
+			// Only a refusal about the action itself has something new to load.
+			let changed = code != "somethingNew";
 			let read = GetAction {
 				action_id: "river".into(),
 			};
@@ -1388,6 +1398,131 @@ mod tests {
 				.get_query_state(&query_scope::<GetAction>(), &read.into())
 				.unwrap();
 			assert_eq!(page.meta.is_invalidated, changed, "{code}");
+		}
+	}
+
+	type Answer = Result<ActionDetail, FnError>;
+
+	/// A server that gives this answer to everyone who asks for the action.
+	fn server(answer: Answer) -> QueryScope<Args<GetAction>, ActionDetail, FnError> {
+		QueryScope::new(move |_: Args<GetAction>| std::future::ready(answer.clone()))
+			.with_name(query_scope::<GetAction>().name())
+	}
+
+	fn gone() -> FnError {
+		FnError::Server("notFound".into())
+	}
+
+	/// The page after a press of Start that is refused. It shows the action as
+	/// it was, and the server gives `now` to whoever asks again.
+	fn refused(refusal: FnError, now: Answer) -> WidgetTester {
+		crate::test_runtime::set_clock(time(OPENS).timestamp_millis());
+		let begin = MutationScope::new(move |_: BeginAttempt| {
+			std::future::ready(Err::<AttemptOpened, _>(refusal.clone()))
+		});
+		let navigation = Navigation::new(Action {
+			action: "river".into(),
+		});
+		let (mut ui, _) = visit(&navigation, begin, || answer_from(&server(now), action()));
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+			.unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		ui
+	}
+
+	/// The page of someone who comes to an action that isn't there.
+	fn fresh_visit_to_nothing() -> WidgetTester {
+		let navigation = Navigation::new(Action {
+			action: "river".into(),
+		});
+		let (mut ui, _) = visit(&navigation, mutation_scope::<BeginAttempt>(), || {
+			let client = use_query_client();
+			Executor::spawn_local(async move {
+				let read = GetAction {
+					action_id: "river".into(),
+				};
+				client
+					.prefetch_query(&server(Err(gone())), read.into())
+					.await;
+			});
+			// So that the page finds this server, not the real one.
+			crate::test_runtime::settle();
+		});
+		crate::test_runtime::settle();
+		ui.pump();
+		ui
+	}
+
+	const OUT_OF_DATE: [&str; 3] = ["actionUnavailable", "appProofUnavailable", "notFound"];
+
+	#[test]
+	fn a_refused_start_shows_what_became_of_the_action() {
+		for code in OUT_OF_DATE {
+			for (availability, words) in [
+				(
+					ActionAvailability::Paused,
+					"It's paused, so nobody can start it.",
+				),
+				(
+					ActionAvailability::AppUnavailable,
+					"This action can't be started right now.",
+				),
+			] {
+				let now = ActionDetail {
+					availability: Some(availability),
+					..action()
+				};
+				let ui = refused(FnError::Server(code.into()), Ok(now));
+				assert!(!enabled(&ui), "{code}");
+				assert!(status(&ui).contains(words), "{}", status(&ui));
+			}
+		}
+	}
+
+	#[test]
+	fn a_refused_start_on_a_withdrawn_action_leaves_nothing_of_it() {
+		let fresh = fresh_visit_to_nothing();
+		fresh.find(&Finder::text("This action isn't here")).unwrap();
+		for words in ["Opening", "We couldn't open this action", "Start"] {
+			assert!(!fresh.tree().contains(words), "{}", fresh.tree());
+		}
+		for code in OUT_OF_DATE {
+			let ui = refused(FnError::Server(code.into()), Err(gone()));
+			assert_eq!(ui.tree(), fresh.tree(), "{code}");
+		}
+	}
+
+	#[test]
+	fn a_withdrawn_action_stays_away_while_the_page_asks_again() {
+		let mut ui = refused(gone(), Err(gone()));
+		for _ in 0..20 {
+			crate::test_runtime::advance(Duration::from_secs(1));
+			ui.pump();
+			ui.find(&Finder::text("This action isn't here")).unwrap();
+			assert!(!ui.tree().contains(&action().title));
+		}
+	}
+
+	#[test]
+	fn a_start_that_fails_for_another_reason_keeps_the_page() {
+		let offline = || FnError::Network("offline".into());
+		for (refusal, now) in [
+			// It says nothing about the action, so nobody asks again.
+			(offline(), Err(gone())),
+			(FnError::Server("accountClosed".into()), Err(gone())),
+			(FnError::Server("something went wrong".into()), Err(gone())),
+			// Asking again fails.
+			(FnError::Server("actionUnavailable".into()), Err(offline())),
+			(gone(), Err(FnError::Server("something went wrong".into()))),
+		] {
+			let mut ui = refused(refusal.clone(), now);
+			for _ in 0..20 {
+				ui.find(&Finder::text(action().title)).unwrap();
+				assert!(enabled(&ui), "{refusal:?}");
+				crate::test_runtime::advance(Duration::from_secs(1));
+				ui.pump();
+			}
 		}
 	}
 

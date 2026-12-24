@@ -289,11 +289,14 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		&& requirements
 			.iter()
 			.any(|rule| rule.kind == ActionRequirementKind::ExternalApp)
-		&& confirming_app(cx.db(), &action, &requirements)
-			.await
-			.is_err_and(|error| error.message() == "appProofUnavailable")
 	{
-		availability = ActionAvailability::AppUnavailable;
+		match confirming_app(cx.db(), &action, &requirements).await {
+			Ok(_) => {}
+			Err(error) if error.message() == "appProofUnavailable" => {
+				availability = ActionAvailability::AppUnavailable;
+			}
+			Err(error) => return Err(error),
+		}
 	}
 	let uptake = if is_creator {
 		let counts = uptake::counts(cx.db(), viewer, Some(action.id)).await?;
