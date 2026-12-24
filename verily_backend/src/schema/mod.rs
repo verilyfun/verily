@@ -26,6 +26,7 @@ use leptoskit_db_macros as _;
 use leptoskit_db_schema as _;
 
 mod accounts;
+mod agents;
 mod apps;
 mod attempts;
 mod capture;
@@ -38,6 +39,8 @@ mod uploads;
 pub use accounts::Account;
 pub use accounts::AccountClosureRow;
 pub use accounts::NewAccountClosureRow;
+pub use agents::AgentRequestRow;
+pub use agents::NewAgentRequestRow;
 pub use apps::NewVerificationRequestRow;
 pub use apps::NewVerilyAppConfirmationReceiptRow;
 pub use apps::NewVerilyAppConfirmationRow;

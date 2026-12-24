@@ -117,10 +117,12 @@ plus a matching entry in `[native.plugin-options.http].origins`).
 
 ## Connect an agent
 
-Add `http://localhost:8184/mcp` to a Streamable HTTP client in development.
-Sign in and choose what the agent can read. To revoke access, open
+Add `http://localhost:8184/mcp` to an MCP client in development. Sign in and
+choose what the agent may do. It can browse, and prepare actions for you, but
+every change waits until you confirm it on your phone. To revoke access, open
 **Settings → Connected agents** and select **Disconnect** for that agent.
-See [MCP setup](docs/mcp.md) for OAuth and scopes.
+See [Run Verily from an agent](docs/mcp.md) for the tools, how to create a
+rewarded action, and how confirmations are checked.
 
 ## Checks & documentation sync
 

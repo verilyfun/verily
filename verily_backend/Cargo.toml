@@ -23,8 +23,11 @@ leptoskit_idp = { workspace = true, default-features = false, features = ["axum"
 leptoskit_mcp = { workspace = true, features = ["postgres", "sqlite"] }
 leptoskit_rpc = { workspace = true, default-features = false, features = ["live", "postgres", "server", "sqlite"] }
 monosecret = { workspace = true }
+png = "0.17"
+qrcode = { version = "0.14", default-features = false }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = "0.10"
@@ -47,6 +50,7 @@ server = []
 [dev-dependencies]
 leptoskit_auth = { workspace = true, features = ["axum", "rpc", "sqlite"] }
 leptoskit_db = { workspace = true, features = ["geo", "sqlite"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }
 verily_app = { path = "../verily_app", features = ["service"] }

@@ -19,6 +19,7 @@
 )]
 
 mod account;
+mod agent_requests;
 mod apps;
 mod attempts;
 mod attest;
@@ -70,6 +71,11 @@ pub use account::link_payout_wallet;
 pub use account::list_my_payouts;
 pub use account::sign_out;
 pub use account::wallet_status;
+pub use agent_requests::begin_agent_confirmation;
+pub use agent_requests::confirm_agent_request;
+pub use agent_requests::decline_agent_request;
+pub use agent_requests::get_agent_request;
+pub use agent_requests::list_agent_requests;
 pub use apps::add_app_redirect_uri;
 pub use apps::cancel_verification_request;
 pub use apps::create_app;

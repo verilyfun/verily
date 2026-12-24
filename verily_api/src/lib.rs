@@ -466,23 +466,35 @@ impl Default for DraftSchedule {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DraftInput {
+	/// The draft to replace. Leave it out for a new action.
 	pub id: Option<String>,
+	/// What people see first: 1 to 128 characters of plain text.
 	pub title: String,
+	/// What to do, step by step: at most 4000 characters of plain text.
 	pub summary: String,
+	/// The name of the place, or where it can be done, such as "Anywhere".
 	pub place_name: String,
+	/// How far from the point still counts, in metres: 0 to 50000. A presence
+	/// proof needs at least 1.
 	pub radius_meters: i64,
+	/// What each verified person is paid, as a token amount such as "2.5".
+	/// Empty for no reward.
 	pub reward_amount: String,
 	/// Older editors omit this field. On edit, retain the stored schedule.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub schedule: Option<DraftSchedule>,
+	/// What people have to prove: 1 to 5 different kinds.
 	pub proofs: Vec<ProofKind>,
 	/// One rule per selected kind. Legacy clients omit the entire set.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub proof_rules: Vec<ProofRule>,
+	/// The target of a movement proof done with the phone itself.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub motion: Option<PhoneMotion>,
+	/// Degrees, with `longitude`. A presence proof needs both.
 	#[serde(default)]
 	pub latitude: Option<f64>,
+	/// Degrees, with `latitude`.
 	#[serde(default)]
 	pub longitude: Option<f64>,
 }
@@ -512,6 +524,156 @@ impl DraftInput {
 	pub fn ready_to_save(&self) -> bool {
 		!self.title.trim().is_empty() && !self.place_name.trim().is_empty()
 	}
+}
+
+/// One change an agent prepared. It does nothing until the person it was
+/// prepared for confirms it on their phone, which shows and signs this record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentChange {
+	/// Saves a new action, and publishes it when `publish` is set.
+	Create { draft: DraftInput, publish: bool },
+	/// Replaces a draft, and publishes it when `publish` is set.
+	Edit {
+		action_id: String,
+		/// The revision the agent read. A newer one makes the request outdated.
+		revision: i64,
+		draft: DraftInput,
+		publish: bool,
+	},
+	/// Publishes a draft as it stands, shown in full.
+	Publish {
+		action_id: String,
+		revision: i64,
+		draft: DraftInput,
+	},
+	/// Stops new attempts at a published action.
+	Pause { action_id: String, title: String },
+	/// Opens a paused action again.
+	Resume { action_id: String, title: String },
+}
+
+impl AgentChange {
+	/// Reads a change from the text a phone signs.
+	///
+	/// It goes through [`serde_json::Value`] because the server's Solana
+	/// crates make serde_json keep numbers at full precision, and then a
+	/// tagged enum can't read a coordinate straight from text.
+	///
+	/// # Errors
+	///
+	/// When the text is not a change this version knows.
+	pub fn from_json(text: &str) -> serde_json::Result<Self> {
+		serde_json::from_str::<serde_json::Value>(text).and_then(serde_json::from_value)
+	}
+
+	/// The title of the action this changes, as it will read afterwards.
+	#[must_use]
+	pub fn title(&self) -> &str {
+		match self {
+			Self::Create { draft, .. } | Self::Edit { draft, .. } | Self::Publish { draft, .. } => {
+				&draft.title
+			}
+			Self::Pause { title, .. } | Self::Resume { title, .. } => title,
+		}
+	}
+
+	/// The action as it will read afterwards, when the change carries one.
+	#[must_use]
+	pub const fn draft(&self) -> Option<&DraftInput> {
+		match self {
+			Self::Create { draft, .. } | Self::Edit { draft, .. } | Self::Publish { draft, .. } => {
+				Some(draft)
+			}
+			Self::Pause { .. } | Self::Resume { .. } => None,
+		}
+	}
+
+	/// Whether confirming it can put the action in front of other people.
+	#[must_use]
+	pub const fn goes_live(&self) -> bool {
+		match self {
+			Self::Create { publish, .. } | Self::Edit { publish, .. } => *publish,
+			Self::Publish { .. } | Self::Resume { .. } => true,
+			Self::Pause { .. } => false,
+		}
+	}
+}
+
+/// Where one agent request stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRequestStatus {
+	/// Waiting for the person's phone.
+	Waiting,
+	Confirmed,
+	Declined,
+	/// The agent took it back.
+	Withdrawn,
+	/// The action changed after the agent asked.
+	Outdated,
+	/// Nobody confirmed it in time.
+	Expired,
+}
+
+/// What confirming a request did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRequestOutcome {
+	/// Saved as a draft nobody else can see.
+	Saved,
+	/// Live on Verily.
+	Published,
+	/// Saved, and it goes live once its reward is funded from the person's wallet.
+	NeedsFunding,
+	Paused,
+	Resumed,
+}
+
+/// One agent request as the person it was prepared for sees it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentRequestView {
+	pub id: String,
+	/// The name the agent registered with. Verily has not checked it.
+	pub agent_name: String,
+	pub status: AgentRequestStatus,
+	pub change: AgentChange,
+	/// The action it changes, or the one it made.
+	pub action_id: Option<String>,
+	pub outcome: Option<AgentRequestOutcome>,
+	pub created_at_unix: i64,
+	pub expires_at_unix: i64,
+}
+
+/// What a phone needs to confirm one request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentConfirmation {
+	pub request_id: String,
+	/// Good for one confirmation, for ten minutes.
+	pub challenge: String,
+	/// The [`AgentChange`] exactly as it is signed. The phone shows what it
+	/// parses from this text, never a separate copy.
+	pub change_json: String,
+}
+
+/// A phone's proof that the person confirmed one request on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "platform", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PhoneApproval {
+	Android {
+		/// The approval key's certificates, leaf first, as base64 DER.
+		certificate_chain: Vec<String>,
+		/// IEEE P1363 signature over the approval, as base64.
+		signature: String,
+		#[serde(default)]
+		integrity_token: Option<String>,
+	},
+	Ios {
+		/// The App Attest key registered to this account.
+		key_id: String,
+		/// The App Attest assertion over the approval, as base64.
+		assertion: String,
+	},
 }
 
 /// The server's answer after a save.
