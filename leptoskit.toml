@@ -60,6 +60,7 @@ plugins = [
   "recorder",
   "app-integrity",
   "web-auth",
+  "clipboard",
   "mediapipe",
   "solana-wallet",
   "verily-attest",
