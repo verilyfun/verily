@@ -342,13 +342,15 @@ at most unless it is off for longer.
 
 The server looks for due payouts every minute (`send_payouts` in
 `verily_backend/src/jobs.rs`). A large payout whose reviewer has since lost that
-role goes back to the reviewers. A try never holds a database transaction open
-while Solana answers:
+role goes back to the review queue, where another reviewer
+[accepts the proof again](verification.md#review-appeals-and-moderation). A try
+never holds a database transaction open while Solana answers:
 
-1. It claims the payout: the status becomes `releasing`, the try is counted, and
-   nobody else may try for ten minutes.
+1. It claims the payout: the try is counted, and nobody else may try for ten
+   minutes.
 2. It settles what the last try sent, for one minute at most. If that one may
-   still pay, the try ends here.
+   still pay, the try ends here. Otherwise, and unless something holds the
+   payout, its status becomes `releasing`.
 3. It reads the escrow, stores the signature of the new release and sends it,
    for five minutes at most.
 4. It stores how that went, but only while the payout is still in that same

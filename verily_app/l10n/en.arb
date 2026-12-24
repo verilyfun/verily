@@ -4162,6 +4162,10 @@
   "@reviewReject": {
     "description": "Rejects the proof."
   },
+  "reviewAcceptOnly": "This attempt is already verified. Accept the proof to send its large reward. If something looks wrong, leave it here, and nothing is sent.",
+  "@reviewAcceptOnly": {
+    "description": "Shown in place of the reject button when only a large reward waits for a reviewer."
+  },
   "reviewAcceptTitle": "Accept this proof?",
   "@reviewAcceptTitle": {
     "description": "Title of the accept confirmation."
