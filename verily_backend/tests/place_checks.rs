@@ -273,6 +273,30 @@ async fn an_accepted_place_still_waits_for_the_other_proof() {
 	assert!(outcome.next_requirement_id.is_some());
 }
 
+/// The phone's time is any number it likes to send, up to the ends of the
+/// calendar.
+#[tokio::test]
+async fn an_impossible_time_is_an_answer_not_a_crash() {
+	let world = world().await;
+	let action = action_at(&world, LONDON).await;
+	let ada = world.person("ada@example.com").await;
+	let visit = Visit::begin(&world, &ada, &action).await;
+
+	for (time, retry) in [
+		(
+			chrono::DateTime::<chrono::Utc>::MAX_UTC,
+			PlaceRetry::PhoneClock,
+		),
+		(chrono::DateTime::<chrono::Utc>::MIN_UTC, PlaceRetry::TooOld),
+	] {
+		visit.open_window().await;
+		let mut fix = visit.fix(LONDON, 12.0);
+		fix.captured_at_ms = time.timestamp_millis();
+		assert_eq!(visit.submit(fix).await.unwrap(), PlaceCheck::Again(retry));
+	}
+	assert!(matches!(visit.check(LONDON).await, PlaceCheck::Stored(_)));
+}
+
 /// A phone may answer with a position it already had. The person hears why it
 /// didn't count, and the check doesn't use up one of the five.
 #[tokio::test]
