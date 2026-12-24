@@ -194,8 +194,11 @@ mod access {
 		}
 	}
 
-	/// Asks at most once, and only where the person hasn't answered before.
-	/// An earlier choice to share an approximate position stands.
+	/// Asks at most once. A yes or a no that settles the matter is never asked
+	/// about again, but approximate access doesn't settle it for an exact
+	/// place: Nearby asks for nothing more, so the person may never have been
+	/// asked. Android then offers to change to precise location, and an iPhone
+	/// answers with what it already has.
 	pub(super) async fn allow<F>(
 		current: Result<Permission, Error>,
 		precise: bool,
@@ -205,7 +208,7 @@ mod access {
 		F: Future<Output = Result<Permission, Error>>,
 	{
 		let permission = match current {
-			Ok(known) if !matches!(known.status, Status::Unknown | Status::Prompt) => known,
+			Ok(known) if answered(known, precise) => known,
 			Err(Error::Unavailable) => return Err(LocationFault::Unavailable),
 			_ => request(precise).await.map_err(fault)?,
 		};
@@ -215,6 +218,15 @@ mod access {
 			}
 			(Status::Granted, _) => Ok(()),
 			_ => Err(LocationFault::Denied),
+		}
+	}
+
+	/// Whether the permission so far already answers this request.
+	fn answered(known: Permission, precise: bool) -> bool {
+		match known.status {
+			Status::Unknown | Status::Prompt => false,
+			Status::Granted => !precise || known.accuracy != AccuracyPermission::Reduced,
+			_ => true,
 		}
 	}
 }
@@ -711,14 +723,29 @@ mod tests {
 		fn a_known_answer_is_never_asked_again() {
 			for (current, precise, expected) in [
 				(PRECISE, true, Ok(())),
-				(COARSE, true, Err(LocationFault::Approximate)),
 				(COARSE, false, Ok(())),
+				(DENIED, true, Err(LocationFault::Denied)),
 				(DENIED, false, Err(LocationFault::Denied)),
 			] {
 				let result = run(allow(Ok(current), precise, |_| -> std::future::Ready<_> {
 					panic!("unexpected prompt")
 				}));
 				assert_eq!(result, expected, "{current:?}, precise: {precise}");
+			}
+		}
+
+		#[test]
+		fn an_exact_place_asks_someone_who_only_shared_an_area() {
+			for (answer, expected) in [
+				(Ok(PRECISE), Ok(())),
+				(Ok(COARSE), Err(LocationFault::Approximate)),
+				(Err(Error::Cancelled), Err(LocationFault::NotFound)),
+			] {
+				let result = run(allow(Ok(COARSE), true, |precise| {
+					assert!(precise);
+					ready(answer)
+				}));
+				assert_eq!(result, expected);
 			}
 		}
 
