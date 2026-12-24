@@ -18,6 +18,7 @@
 #![recursion_limit = "256"]
 
 mod auth;
+mod hosting;
 pub mod jobs;
 pub mod mail;
 mod mounts;
@@ -56,6 +57,8 @@ pub use auth::AuthSetup;
 pub use auth::build_auth;
 pub use auth::build_idp;
 pub use auth::configure_auth_origin;
+pub use hosting::Hosting;
+pub use hosting::HostingError;
 pub use mounts::DomainMount;
 pub use mounts::HostIdentify;
 pub use mounts::identify;
