@@ -14,6 +14,8 @@ use crate::editor::quick_name;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AgentChange;
+use crate::model::ConfirmationMode;
+use crate::model::DraftFunding;
 use crate::model::DraftInput;
 use crate::model::DraftRecurrence;
 use crate::model::DraftSchedule;
@@ -47,7 +49,7 @@ pub(crate) fn details(change: &AgentChange) -> Element {
 				.with((!summary.is_empty()).then(|| chrome::Body(summary))),
 		))
 		.child(place(draft, seed + 1))
-		.child(proofs(draft, seed + 2))
+		.child(proofs(draft, change.app_name(), seed + 2))
 		.children(
 			draft
 				.schedule
@@ -59,10 +61,10 @@ pub(crate) fn details(change: &AgentChange) -> Element {
 
 fn what(change: &AgentChange, l10n: &L10n) -> &'static str {
 	match change {
-		AgentChange::Create { publish: false, .. } => l10n.approve_create_draft(),
-		AgentChange::Create { publish: true, .. } => l10n.approve_create(),
-		AgentChange::Edit { publish: false, .. } => l10n.approve_edit_draft(),
-		AgentChange::Edit { publish: true, .. } => l10n.approve_edit(),
+		AgentChange::Create { .. } if goes_live(change) => l10n.approve_create(),
+		AgentChange::Create { .. } => l10n.approve_create_draft(),
+		AgentChange::Edit { .. } if goes_live(change) => l10n.approve_edit(),
+		AgentChange::Edit { .. } => l10n.approve_edit_draft(),
 		AgentChange::Publish { .. } => l10n.approve_publish(),
 		AgentChange::Pause { .. } => l10n.approve_pause(),
 		AgentChange::Resume { .. } => l10n.approve_resume(),
@@ -73,18 +75,31 @@ fn effect(change: &AgentChange, l10n: &L10n) -> &'static str {
 	match change {
 		AgentChange::Pause { .. } => l10n.approve_pause_effect(),
 		AgentChange::Resume { .. } => l10n.approve_resume_effect(),
+		_ if goes_live(change) => l10n.approve_live_effect(),
 		AgentChange::Create { publish: false, .. } | AgentChange::Edit { publish: false, .. } => {
 			l10n.approve_draft_effect()
 		}
-		AgentChange::Create { draft, .. }
-		| AgentChange::Edit { draft, .. }
-		| AgentChange::Publish { draft, .. } => {
-			if draft.reward_amount.trim().is_empty() {
-				l10n.approve_live_effect()
-			} else {
-				l10n.approve_fund_effect()
-			}
+		_ => l10n.approve_fund_effect(),
+	}
+}
+
+/// Whether confirming it puts the action in front of everyone. A reward has to
+/// be funded first, and only a saved draft can be. Publishing is a step of its
+/// own after that.
+fn goes_live(change: &AgentChange) -> bool {
+	let unpaid = |draft: &DraftInput| draft.reward_amount.trim().is_empty();
+	match change {
+		AgentChange::Create { draft, publish, .. } | AgentChange::Edit { draft, publish, .. } => {
+			*publish && unpaid(draft)
 		}
+		AgentChange::Publish { draft, .. } => {
+			unpaid(draft)
+				|| draft
+					.schedule
+					.as_ref()
+					.is_some_and(|schedule| schedule.funding == DraftFunding::Locked)
+		}
+		AgentChange::Pause { .. } | AgentChange::Resume { .. } => false,
 	}
 }
 
@@ -116,7 +131,7 @@ fn place(draft: &DraftInput, seed: i64) -> Element {
 	)
 }
 
-fn proofs(draft: &DraftInput, seed: i64) -> Element {
+fn proofs(draft: &DraftInput, app_name: Option<&str>, seed: i64) -> Element {
 	let l10n = use_l10n();
 	let rows = if draft.proof_rules.is_empty() {
 		// A draft saved before proofs had rules of their own.
@@ -129,7 +144,7 @@ fn proofs(draft: &DraftInput, seed: i64) -> Element {
 		draft
 			.proof_rules
 			.iter()
-			.map(|rule| proof(rule, draft.motion, seed))
+			.map(|rule| proof(rule, draft.motion, app_name, seed))
 			.collect()
 	};
 	chrome::Card(
@@ -158,7 +173,12 @@ fn row(title: &str, lines: Vec<String>, seed: i64) -> Element {
 		)
 }
 
-fn proof(rule: &ProofRule, motion: Option<PhoneMotion>, seed: i64) -> Element {
+fn proof(
+	rule: &ProofRule,
+	motion: Option<PhoneMotion>,
+	app_name: Option<&str>,
+	seed: i64,
+) -> Element {
 	let l10n = use_l10n();
 	let mut lines = vec![kind_name(rule.kind, &l10n).to_owned()];
 	if !rule.instructions.trim().is_empty() {
@@ -177,17 +197,30 @@ fn proof(rule: &ProofRule, motion: Option<PhoneMotion>, seed: i64) -> Element {
 			if !prompt.trim().is_empty() {
 				lines.push(l10n.approve_checked_by(prompt));
 			}
-			lines.extend(
-				local_check
-					.as_ref()
-					.map(|check| l10n.approve_looks_for(&quick_name(check.task, &check.label))),
-			);
+			if let Some(check) = local_check {
+				lines.push(l10n.approve_looks_for(&quick_name(check.task, &check.label)));
+				lines.push(l10n.editor_quick_check_score(percent(check.min_score)));
+				if rule.kind != ProofKind::Photo {
+					lines.push(l10n.editor_quick_check_frames(check.min_frames));
+				}
+			}
 		}
 		ProofCheck::Repetitions {
 			movement,
 			repetitions,
 		} => lines.push(l10n.approve_reps(movement_name(*movement), i64::from(*repetitions))),
-		ProofCheck::Partner { .. } => lines.push(l10n.approve_app().to_owned()),
+		ProofCheck::Partner { mode, .. } => {
+			// A change that doesn't name its App is not complete, so a phone
+			// never offers to confirm it.
+			lines.extend(app_name.map(|name| l10n.approve_app(name)));
+			lines.push(
+				match mode {
+					ConfirmationMode::Push => l10n.editor_app_mode_push(),
+					ConfirmationMode::Pull => l10n.editor_app_mode_pull(),
+				}
+				.to_owned(),
+			);
+		}
 	}
 	if let Some(recording) = rule.recording {
 		lines.push(l10n.approve_recording(
@@ -199,6 +232,14 @@ fn proof(rule: &ProofRule, motion: Option<PhoneMotion>, seed: i64) -> Element {
 		}
 	}
 	row(&rule.title, lines, seed)
+}
+
+#[allow(
+	clippy::cast_possible_truncation,
+	reason = "a share of one, as a whole number of percent"
+)]
+fn percent(share: f64) -> i64 {
+	(share * 100.0).round() as i64
 }
 
 fn kind_name(kind: ProofKind, l10n: &L10n) -> &'static str {
@@ -404,13 +445,15 @@ mod tests {
 		let change = AgentChange::Create {
 			draft: fixture::draft(),
 			publish: true,
+			app_name: None,
 		};
+		assert!(change.is_complete());
 		let ui = tester(move || details(&change));
 		let tree = ui.tree();
 		for term in [
-			"Publish a new action",
+			"Save a new draft",
 			"Fill a bag of litter",
-			"It goes live once you’ve funded the reward from your wallet.",
+			"Only you can see it until you fund the reward from your wallet and then publish it.",
 			"Collect litter along the canal path.",
 			"Lock 7",
 			"120 m",
@@ -420,6 +463,7 @@ mod tests {
 			"The full bag",
 			"How it’s checked: A tied bag of litter beside the canal",
 			"The phone looks for: Backpack",
+			"How sure: 55%",
 			"Squats: 10",
 			"5 to 60 seconds long",
 			"People say a word Verily gives them",
@@ -448,6 +492,7 @@ mod tests {
 				AgentChange::Create {
 					draft: free.clone(),
 					publish: false,
+					app_name: None,
 				},
 				"Save a new draft",
 				"Only you can see a draft.",
@@ -458,6 +503,7 @@ mod tests {
 					revision: 2,
 					draft: free.clone(),
 					publish: true,
+					app_name: None,
 				},
 				"Change your draft and publish it",
 				"It goes live for everyone right away.",
@@ -467,6 +513,7 @@ mod tests {
 					action_id: id(),
 					revision: 2,
 					draft: free.clone(),
+					app_name: None,
 				},
 				"Publish your draft",
 				"It goes live for everyone right away.",
@@ -496,6 +543,65 @@ mod tests {
 			assert_eq!(tree.contains("No reward"), rewardless);
 			assert!(!tree.contains("in escrow"));
 		}
+	}
+
+	#[test]
+	fn a_reward_goes_live_only_when_a_funded_draft_is_published() {
+		let publish = |funding| {
+			let mut draft = fixture::draft();
+			if let Some(schedule) = &mut draft.schedule {
+				schedule.funding = funding;
+			}
+			AgentChange::Publish {
+				action_id: "act".into(),
+				revision: 2,
+				draft,
+				app_name: None,
+			}
+		};
+		let edit = AgentChange::Edit {
+			action_id: "act".into(),
+			revision: 2,
+			draft: fixture::draft(),
+			publish: true,
+			app_name: None,
+		};
+		for (change, live) in [
+			(publish(DraftFunding::Locked), true),
+			(publish(DraftFunding::AwaitingFunding), false),
+			(edit, false),
+		] {
+			let ui = tester(move || details(&change));
+			let tree = ui.tree();
+			assert_eq!(tree.contains("It goes live for everyone right away."), live);
+			assert_eq!(tree.contains("and then publish it."), !live);
+		}
+	}
+
+	#[test]
+	fn an_app_is_named_with_the_way_it_confirms() {
+		let mut draft = fixture::draft();
+		let mut rule = ProofRule::new(ProofKind::App, "A finished walk", "Finish a walk.");
+		rule.check = ProofCheck::Partner {
+			app_id: "6f9619ff-8b86-4d01-b42d-00cf4fc964ff".into(),
+			mode: ConfirmationMode::Pull,
+		};
+		draft.proofs = vec![ProofKind::App];
+		draft.proof_rules = vec![rule];
+		draft.motion = None;
+		let mut change = AgentChange::Create {
+			draft,
+			publish: false,
+			app_name: None,
+		};
+		assert!(!change.is_complete(), "a phone could not name the App");
+		change.set_app_name(Some("StepClub".into()));
+		assert!(change.is_complete());
+		let ui = tester(move || details(&change));
+		let tree = ui.tree();
+		assert!(tree.contains("Confirmed by your App “StepClub”"));
+		assert!(tree.contains("Verily asks it"));
+		assert!(!tree.contains("6f9619ff"));
 	}
 
 	#[test]

@@ -390,6 +390,7 @@ impl Visit {
 		Executor::spawn_local(async move {
 			let result = sign_and_send(
 				&shown,
+				|| visit.is_active(),
 				begin,
 				async |confirmation: &AgentConfirmation| {
 					approve_change(confirmation, &person, visit.prompt).await
@@ -463,8 +464,12 @@ impl Visit {
 
 /// Signs only when the fresh confirmation carries the very text that was
 /// `shown`, so nothing can be swapped between reading and confirming.
+///
+/// Leaving the page takes the tap back. The prompt must never appear over a
+/// different request, and nothing is sent once the page is no longer `open`.
 async fn sign_and_send(
 	shown: &str,
+	open: impl Fn() -> bool,
 	begin: impl Future<Output = Result<AgentConfirmation, FnError>>,
 	approve: impl AsyncFnOnce(&AgentConfirmation) -> Result<PhoneApproval, ApprovalFault>,
 	send: impl AsyncFnOnce(ConfirmAgentRequest) -> Result<AgentRequestView, FnError>,
@@ -473,7 +478,13 @@ async fn sign_and_send(
 	if confirmation.change_json != shown {
 		return Err(Stop::Changed);
 	}
+	if !open() {
+		return Err(Stop::Cancelled);
+	}
 	let approval = approve(&confirmation).await?;
+	if !open() {
+		return Err(Stop::Cancelled);
+	}
 	send(ConfirmAgentRequest {
 		request_id: confirmation.request_id,
 		challenge: confirmation.challenge,
@@ -508,6 +519,15 @@ fn on_phone(visit: Visit, item: &AgentRequestView) -> Element {
 			})
 		}
 		Some(Ok(text)) => match AgentChange::from_json(&text) {
+			// Never offer to sign terms that aren't on the page.
+			Ok(change) if !change.is_complete() => View()
+				.class(theme::STACK)
+				.child(prepared_by(item))
+				.child(chrome::Card(
+					945,
+					Fragment::new().with(chrome::Body(l10n.approve_incomplete())),
+				))
+				.child(decline_button(visit.step.get(), move || visit.decline())),
 			Ok(change) => {
 				let decline = visit.clone();
 				let step = visit.step.get();
@@ -706,6 +726,7 @@ fn closed(
 
 #[cfg(test)]
 mod tests {
+	use std::cell::Cell;
 	use std::cell::RefCell;
 	use std::future::ready;
 	use std::pin::pin;
@@ -742,6 +763,7 @@ mod tests {
 			change: AgentChange::Create {
 				draft: agent_change::fixture::draft(),
 				publish: true,
+				app_name: None,
 			},
 			action_id: outcome.map(|_| "act".into()),
 			outcome,
@@ -775,7 +797,7 @@ mod tests {
 		for text in [
 			"Prepared by Claude",
 			"Verily hasn’t checked it.",
-			"Publish a new action",
+			"Save a new draft",
 			"You lock 50 USDC in escrow",
 			"Confirm on your phone",
 		] {
@@ -825,7 +847,7 @@ mod tests {
 			on_phone(Visit::current(&route()), &waiting())
 		});
 		assert!(ui.tree().contains("Pause your action"));
-		assert!(!ui.tree().contains("Publish a new action"));
+		assert!(!ui.tree().contains("Save a new draft"));
 		ui.find(&button("Confirm")).unwrap();
 	}
 
@@ -844,6 +866,27 @@ mod tests {
 			assert!(ui.tree().contains("needs a newer version of Verily"));
 			assert!(ui.find(&button("Confirm")).is_err(), "{text}");
 		}
+	}
+
+	#[test]
+	fn a_change_that_leaves_a_term_out_has_nothing_to_confirm() {
+		let mut draft = agent_change::fixture::draft();
+		draft.schedule = None;
+		let text = serde_json::to_string(&AgentChange::Create {
+			draft,
+			publish: true,
+			app_name: None,
+		})
+		.unwrap();
+		let ui = tester(move || {
+			let _ = remember("approve.opened", || true);
+			let text = text.clone();
+			let _ = remember("approve.text", move || Text::Some(Ok(text)));
+			on_phone(Visit::current(&route()), &waiting())
+		});
+		assert!(ui.tree().contains("leaves out something you need to read"));
+		assert!(ui.find(&button("Confirm")).is_err());
+		ui.find(&button("Decline")).unwrap();
 	}
 
 	#[test]
@@ -916,11 +959,37 @@ mod tests {
 		] {
 			let result = run(sign_and_send(
 				SHOWN,
+				|| true,
 				ready(begin),
 				async |_: &AgentConfirmation| panic!("asked to sign"),
 				async |_| panic!("sent"),
 			));
 			assert_eq!(result, Err(expected));
+		}
+	}
+
+	#[test]
+	fn leaving_the_page_takes_the_tap_back() {
+		// Gone before the prompt, then gone while the prompt was up.
+		for (checks, prompts) in [(0, 0), (1, 1)] {
+			let left = Cell::new(checks);
+			let prompted = Cell::new(0);
+			let result = run(sign_and_send(
+				SHOWN,
+				|| {
+					let open = left.get() > 0;
+					left.set(left.get() - i32::from(open));
+					open
+				},
+				ready(fresh(SHOWN)),
+				async |_: &AgentConfirmation| {
+					prompted.set(prompted.get() + 1);
+					Ok(approval())
+				},
+				async |_| panic!("sent"),
+			));
+			assert_eq!(result, Err(Stop::Cancelled));
+			assert_eq!(prompted.get(), prompts);
 		}
 	}
 
@@ -934,6 +1003,7 @@ mod tests {
 		] {
 			let result = run(sign_and_send(
 				SHOWN,
+				|| true,
 				ready(fresh(SHOWN)),
 				async |_: &AgentConfirmation| Err(fault),
 				async |_| panic!("sent"),
@@ -951,6 +1021,7 @@ mod tests {
 		);
 		let result = run(sign_and_send(
 			SHOWN,
+			|| true,
 			ready(fresh(SHOWN)),
 			async |confirmation: &AgentConfirmation| {
 				assert_eq!(confirmation.change_json, SHOWN);
@@ -989,6 +1060,7 @@ mod tests {
 		] {
 			let result = run(sign_and_send(
 				SHOWN,
+				|| true,
 				ready(fresh(SHOWN)),
 				async |_: &AgentConfirmation| Ok(approval()),
 				async |_| Err(error.clone()),

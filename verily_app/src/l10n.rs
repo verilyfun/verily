@@ -757,8 +757,8 @@ pub trait Messages: Send + Sync {
 	fn appearance_title(&self) -> &'static str;
 	/// A partner app of the creator confirms this proof.
 	///
-	/// `Confirmed by one of your Apps`
-	fn approve_app(&self) -> &'static str;
+	/// `Confirmed by your App “{appName}”`
+	fn approve_app(&self, app_name: &str) -> String;
 	/// The request closed without doing anything, and the agent can retry.
 	///
 	/// `Nothing changed. Ask your agent to prepare it again.`
@@ -853,7 +853,7 @@ pub trait Messages: Send + Sync {
 	fn approve_fund(&self) -> &'static str;
 	/// What confirming does for an action with a reward.
 	///
-	/// `It goes live once you’ve funded the reward from your wallet.`
+	/// `Only you can see it until you fund the reward from your wallet and then publish it.`
 	fn approve_fund_effect(&self) -> &'static str;
 	/// Shown to a signed-out visitor who scanned the code.
 	///
@@ -863,6 +863,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Confirm it’s you`
 	fn approve_heading(&self) -> &'static str;
+	/// The change does not say every term, so there is no Confirm button.
+	///
+	/// `This request leaves out something you need to read first, so you can’t confirm it. Ask your agent to prepare it again.`
+	fn approve_incomplete(&self) -> &'static str;
 	/// The action is public.
 	///
 	/// `Everyone can see it now.`
@@ -6280,8 +6284,8 @@ impl Messages for En {
 	fn appearance_title(&self) -> &'static str {
 		"Appearance"
 	}
-	fn approve_app(&self) -> &'static str {
-		"Confirmed by one of your Apps"
+	fn approve_app(&self, app_name: &str) -> String {
+		format!("Confirmed by your App “{app_name}”")
 	}
 	fn approve_ask_again(&self) -> &'static str {
 		"Nothing changed. Ask your agent to prepare it again."
@@ -6357,13 +6361,16 @@ impl Messages for En {
 		"Fund the reward"
 	}
 	fn approve_fund_effect(&self) -> &'static str {
-		"It goes live once you’ve funded the reward from your wallet."
+		"Only you can see it until you fund the reward from your wallet and then publish it."
 	}
 	fn approve_handoff(&self) -> &'static str {
 		"If you have Verily on this phone, open the request there to confirm it."
 	}
 	fn approve_heading(&self) -> &'static str {
 		"Confirm it’s you"
+	}
+	fn approve_incomplete(&self) -> &'static str {
+		"This request leaves out something you need to read first, so you can’t confirm it. Ask your agent to prepare it again."
 	}
 	fn approve_live_done(&self) -> &'static str {
 		"Everyone can see it now."

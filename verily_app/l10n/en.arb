@@ -4370,7 +4370,7 @@
   "@approveLiveEffect": {
     "description": "What confirming does: the action is public."
   },
-  "approveFundEffect": "It goes live once you’ve funded the reward from your wallet.",
+  "approveFundEffect": "Only you can see it until you fund the reward from your wallet and then publish it.",
   "@approveFundEffect": {
     "description": "What confirming does for an action with a reward."
   },
@@ -4523,9 +4523,14 @@
       }
     }
   },
-  "approveApp": "Confirmed by one of your Apps",
+  "approveApp": "Confirmed by your App “{appName}”",
   "@approveApp": {
-    "description": "A partner app of the creator confirms this proof."
+    "description": "A partner app of the creator confirms this proof.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
   },
   "approveScanTitle": "Confirm on your phone",
   "@approveScanTitle": {
@@ -4654,6 +4659,10 @@
   "approveFailed": "That didn’t go through, so nothing changed. Try again.",
   "@approveFailed": {
     "description": "The confirmation failed before it reached the server."
+  },
+  "approveIncomplete": "This request leaves out something you need to read first, so you can’t confirm it. Ask your agent to prepare it again.",
+  "@approveIncomplete": {
+    "description": "The change does not say every term, so there is no Confirm button."
   },
   "approveUpdate": "This request needs a newer version of Verily. Update the app, then open it again.",
   "@approveUpdate": {
