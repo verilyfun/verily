@@ -964,10 +964,12 @@ fn latest_outcome(attempt_id: &str, outcome: AttemptOutcome) -> AttemptOutcome {
 	}
 	let scope = query_scope::<ListMyAttempts>();
 	let args = Args::new(ListMyAttempts {});
+	// A list from before the last proof was sent still says that it is missing.
 	let status_in = |rows: Vec<AttemptRow>| {
 		rows.into_iter()
 			.find(|row| row.id == attempt_id)
 			.map(|row| row.status)
+			.filter(|status| *status != AttemptStatus::CollectingEvidence)
 	};
 	let known = use_query_client()
 		.get_query_data(&scope, &args)
@@ -1465,11 +1467,13 @@ mod tests {
 	#[test]
 	fn a_page_left_open_shows_the_answer_of_the_check() {
 		let owner = Owner::new();
-		for (known, title) in [
-			(AttemptStatus::Verifying, "Checking your proof"),
-			(AttemptStatus::Verified, "Verified"),
-			(AttemptStatus::Rejected, "Not accepted"),
-			(AttemptStatus::PendingReview, "With a reviewer"),
+		for (known, expected) in [
+			// This list is older than the proof that was just sent.
+			(AttemptStatus::CollectingEvidence, AttemptStatus::Verifying),
+			(AttemptStatus::Verifying, AttemptStatus::Verifying),
+			(AttemptStatus::Verified, AttemptStatus::Verified),
+			(AttemptStatus::Rejected, AttemptStatus::Rejected),
+			(AttemptStatus::PendingReview, AttemptStatus::PendingReview),
 		] {
 			crate::test_runtime::install();
 			owner.with(|| {
@@ -1492,7 +1496,7 @@ mod tests {
 						next_requirement_id: None,
 					},
 				);
-				assert_eq!(shown.status, known, "{title}");
+				assert_eq!(shown.status, expected, "{known:?}");
 				let decided = AttemptOutcome {
 					status: AttemptStatus::CapacityReached,
 					next_requirement_id: None,
