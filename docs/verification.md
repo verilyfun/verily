@@ -626,6 +626,8 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     so. If something looks wrong, nobody accepts it, and a safety hold on the
     attempt or the account keeps the payout back. What isn't sent by the refund
     date stays with the creator.
+  - Originals are deleted seven days after they came in, but not while such a
+    payout waits, because the next reviewer has to see them.
 - **Appeals** (`submit_appeal`) let a participant contest a rejection. The
   action's creator or a Verily reviewer lists and resolves them
   (`list_review_appeals`, `resolve_appeal`), and nobody decides their own. An

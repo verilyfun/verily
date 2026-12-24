@@ -20,6 +20,7 @@ use verily_api::ReviewRow;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPayoutRow;
+use verily_rewards::store::waits_for_review;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::EvidenceDecisionStatus;
@@ -315,16 +316,10 @@ async fn undecided_proof(
 	Ok(undecided)
 }
 
-/// Payouts that wait for a reviewer and can still be sent. A payout comes back
-/// here when the reviewer who accepted its proof lost that role before it was
-/// sent, or when the threshold was lowered meanwhile.
-fn held_payouts() -> leptoskit_db::Query<RewardPayoutRow> {
-	RewardPayoutRow::query().filter(|row| {
-		row.status.eq(name(&RewardPayoutStatus::HeldForReview)) & row.payable_until.gt(Utc::now())
-	})
-}
-
-/// The payout of a verified attempt, while it waits for a reviewer.
+/// The payout of a verified attempt, while it waits for a reviewer and can
+/// still be sent. A payout comes back here when the reviewer who accepted its
+/// proof lost that role before it was sent, or when the threshold was lowered
+/// meanwhile.
 async fn held_payout(
 	connection: &impl Read,
 	attempt: &Attempt,
@@ -332,37 +327,52 @@ async fn held_payout(
 	if status_of(&attempt.status) != AttemptStatus::Verified {
 		return Ok(None);
 	}
-	held_payouts()
+	let payout = RewardPayoutRow::query()
 		.filter(|row| row.attempt_id.eq(attempt.id.uuid()))
 		.first(connection)
 		.await
-		.map_err(db)
+		.map_err(db)?;
+	match payout {
+		Some(payout)
+			if waits_for_review(connection, &payout, Utc::now())
+				.await
+				.map_err(db)? =>
+		{
+			Ok(Some(payout))
+		}
+		_ => Ok(None),
+	}
 }
 
-/// The verified attempts whose payouts wait for a reviewer other than their
-/// winner, the oldest first.
+/// Up to 100 verified attempts whose payouts wait for a reviewer other than
+/// their winner, the oldest first.
 async fn attempts_with_held_payouts(
 	connection: &impl Read,
 	reviewer: Id<AuthAccount>,
 ) -> rpc::Result<Vec<Attempt>> {
-	let payouts = held_payouts()
-		.filter(|row| row.account_id.ne(reviewer.uuid()))
+	let payouts = RewardPayoutRow::query()
+		.filter(|row| {
+			row.status.eq(name(&RewardPayoutStatus::HeldForReview))
+				& row.payable_until.gt(Utc::now())
+				& row.account_id.ne(reviewer.uuid())
+		})
 		.order_by(|row| row.created_at.asc())
-		.limit(100)
 		.all(connection)
 		.await
 		.map_err(db)?;
 	let mut attempts = Vec::new();
 	for payout in payouts {
-		let attempt = Attempt::query()
-			.filter(|row| {
-				row.id.eq(Id::from_uuid(payout.attempt_id))
-					& row.status.eq(status_name(AttemptStatus::Verified))
-			})
-			.first(connection)
+		let attempt = Attempt::find(connection, Id::from_uuid(payout.attempt_id))
 			.await
 			.map_err(db)?;
-		attempts.extend(attempt);
+		if let Some(attempt) = attempt
+			&& held_payout(connection, &attempt).await?.is_some()
+		{
+			attempts.push(attempt);
+		}
+		if attempts.len() == 100 {
+			break;
+		}
 	}
 	Ok(attempts)
 }
@@ -404,37 +414,13 @@ async fn accepted_proof(
 			.await
 			.map_err(db)?;
 		match decision {
-			Some(decision) if still_counts(connection, &decision).await? => {
+			Some(decision) if decided_by_reviewer(connection, &decision).await? => {
 				proof.seen.push(evidence);
 			}
 			_ => proof.unseen.push(evidence),
 		}
 	}
 	Ok(proof)
-}
-
-/// Whether a reviewer made this decision and has kept that role since. A large
-/// payout is sent only on such a decision.
-async fn still_counts(connection: &impl Read, decision: &EvidenceDecision) -> rpc::Result<bool> {
-	let Some(person) = decision.reviewed_by else {
-		return Ok(false);
-	};
-	let granted = Reviewer::query()
-		.filter(|row| row.account_id.eq(person) & row.granted_at.lte(decision.created_at))
-		.exists(connection)
-		.await
-		.map_err(db)?;
-	let enabled = AuthAccount::query()
-		.filter(|row| row.id.eq(person) & row.disabled_at.is_null())
-		.exists(connection)
-		.await
-		.map_err(db)?;
-	let closed = AccountClosureRow::query()
-		.filter(|row| row.account_id.eq(person))
-		.exists(connection)
-		.await
-		.map_err(db)?;
-	Ok(granted && enabled && !closed)
 }
 
 /// The word the person was asked to say in this recording. A word that was
@@ -565,16 +551,32 @@ pub async fn review_attempt(
 	Ok(ReviewDecision { saved: true })
 }
 
-/// Whether a Verily reviewer made this decision. A creator who overturns a
-/// rejection is a person too, but not one who may speak for Verily.
+/// Whether a Verily reviewer made this decision and still speaks for Verily:
+/// they had the role by then and have it now, and their account is open. A
+/// creator who overturns a rejection is a person too, but not a reviewer.
 pub(super) async fn decided_by_reviewer(
 	connection: &impl Read,
 	decision: &EvidenceDecision,
 ) -> rpc::Result<bool> {
-	match decision.reviewed_by {
-		Some(person) => is_reviewer(connection, person).await,
-		None => Ok(false),
-	}
+	let Some(person) = decision.reviewed_by else {
+		return Ok(false);
+	};
+	let granted = Reviewer::query()
+		.filter(|row| row.account_id.eq(person) & row.granted_at.lte(decision.created_at))
+		.exists(connection)
+		.await
+		.map_err(db)?;
+	let enabled = AuthAccount::query()
+		.filter(|row| row.id.eq(person) & row.disabled_at.is_null())
+		.exists(connection)
+		.await
+		.map_err(db)?;
+	let closed = AccountClosureRow::query()
+		.filter(|row| row.account_id.eq(person))
+		.exists(connection)
+		.await
+		.map_err(db)?;
+	Ok(granted && enabled && !closed)
 }
 
 /// Sends an accepted attempt to a person when it would win a payout above the

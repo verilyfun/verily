@@ -35,6 +35,7 @@ use verily_rewards::ReleaseOutcome;
 use verily_rewards::ReleaseReport;
 use verily_rewards::RewardsError;
 use verily_rewards::schema::ActionRow;
+use verily_rewards::schema::RewardPayoutRow;
 use verily_rewards::schema::WalletLinkChallengeRow;
 use verily_shared::ActionLocalCheck;
 use verily_shared::ActionRequirementKind;
@@ -1359,6 +1360,17 @@ pub async fn run_evidence_retention_sweep_at(
 				)
 			});
 		if active_attempt {
+			continue;
+		}
+
+		// Nor while a large payout waits for a reviewer, who has to see it first.
+		let payout = RewardPayoutRow::query()
+			.filter(|row| row.attempt_id.eq(evidence.attempt_id.uuid()))
+			.first(sys_db)
+			.await?;
+		if let Some(payout) = payout
+			&& verily_rewards::store::waits_for_review(sys_db, &payout, now).await?
+		{
 			continue;
 		}
 

@@ -15,7 +15,7 @@
 use std::str::FromStr;
 
 use chrono::{Duration, Utc};
-use leptoskit_db::{Connection, Db, DbError, Tx};
+use leptoskit_db::{Connection, Db, DbError, Read, Tx};
 use solana_kit_client::methods::Commitment;
 use solana_kit_core::{Address, Signature};
 use uuid::Uuid;
@@ -302,25 +302,56 @@ async fn still_owed(
 	now: Timestamp,
 ) -> Result<Owed, RewardsError> {
 	let pool = RewardPoolRow::get(tx, payout.pool_id).await?;
-	let stored_expiry = match parse_status(&pool.status) {
-		Some(RewardPoolStatus::Funded) => StoredExpiry::MatchedAtFunding,
-		Some(RewardPoolStatus::Ended) => StoredExpiry::SetByServer,
-		_ => return Err(RewardsError::Conflict("payoutClosed")),
-	};
-	if matches!(
-		parse_payout(&payout.status),
-		None | Some(RewardPayoutStatus::Expired)
-	) || gave_up(&payout)
-		|| payout.payable_until <= now
-		|| pool.refund_after <= now
-	{
-		return Err(RewardsError::Conflict("payoutClosed"));
-	}
+	let stored_expiry =
+		payable(&payout, &pool, now).ok_or(RewardsError::Conflict("payoutClosed"))?;
 	Ok(Owed {
 		payout,
 		pool,
 		stored_expiry,
 	})
+}
+
+/// Whether a release may still be sent for the payout, and then what the
+/// stored expiry says about the escrow's.
+fn payable(payout: &RewardPayoutRow, pool: &RewardPoolRow, now: Timestamp) -> Option<StoredExpiry> {
+	let stored_expiry = match parse_status(&pool.status) {
+		Some(RewardPoolStatus::Funded) => StoredExpiry::MatchedAtFunding,
+		Some(RewardPoolStatus::Ended) => StoredExpiry::SetByServer,
+		_ => return None,
+	};
+	let over = matches!(
+		parse_payout(&payout.status),
+		None | Some(RewardPayoutStatus::Expired)
+	) || gave_up(payout)
+		|| payout.payable_until <= now
+		|| pool.refund_after <= now;
+	(!over).then_some(stored_expiry)
+}
+
+/// Whether nobody will pay the payout any more. While it isn't known what
+/// became of a release, it may still turn out to be paid.
+pub(super) fn is_over(payout: &RewardPayoutRow, pool: &RewardPoolRow, now: Timestamp) -> bool {
+	parse_payout(&payout.status) != Some(RewardPayoutStatus::Released)
+		&& payout.sent_signature.is_none()
+		&& payable(payout, pool, now).is_none()
+}
+
+/// Whether the payout waits for a reviewer at `now` and can still be sent once
+/// one accepts its proof.
+///
+/// # Errors
+///
+/// When the database fails.
+pub async fn waits_for_review(
+	connection: &impl Read,
+	payout: &RewardPayoutRow,
+	now: Timestamp,
+) -> Result<bool, DbError> {
+	if parse_payout(&payout.status) != Some(RewardPayoutStatus::HeldForReview) {
+		return Ok(false);
+	}
+	let pool = RewardPoolRow::get(connection, payout.pool_id).await?;
+	Ok(payable(payout, &pool, now).is_some())
 }
 
 /// Whether a try is in the payout's count already.
