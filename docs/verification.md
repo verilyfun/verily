@@ -116,9 +116,20 @@ stateDiagram-v2
 
 - **Deterministic proof** is decided in the request that sends it:
   `submit_location_proof`, `submit_qr_proof`, or `submit_motion_proof`.
+  The phone measures a movement with the same rules first
+  (`verily_shared::motion`), after a countdown. It never sends one that can't
+  count, so a wrong movement costs a try and not the attempt. The server
+  recomputes the trace it gets and decides by itself, because an app can send
+  anything. Each try stays in the capture window it began in while that is
+  open.
 - **Media proof** goes through `request_media_upload`, the upload itself, and
   `submit_media_proof`, which queues a durable check in the same transaction as
   the evidence.
+  When a step gets no answer, the app keeps the recording and offers to send it
+  again, from the step that failed, because each step can be repeated. A broken
+  upload starts again on the same address while that lasts (five minutes), and
+  one proof gets at most ten addresses. The app asks for a new recording only
+  when the server refuses this one.
 - **Completion.** `complete_attempt` runs once every required proof is sent.
   When each has an accepted latest decision, it ranks the completion, enforces
   capacity, and reserves any payout. When a recording still waits for a model
@@ -166,6 +177,12 @@ sequenceDiagram
    start (`T0`) and returns `captureChallenge`: 32 random bytes, unpadded
    base64url. A window stays open for 30 minutes (time on the capture screen,
    the longest recording, and its upload); an attempt may open ten an hour.
+   For a video or sound recording it also returns the shortest and longest
+   length the rule takes. The app shows the time against that limit, stops just
+   before it, and offers only a retake for a recording of another length. The
+   phone records a video of more than a minute at a lower bit rate, so that
+   even five minutes fit the 150 MiB the server accepts, and keeps its screen on,
+   because locking itself would end the recording.
 2. **Key.** The app generates a fresh P-256 signing key for this window in
    the Android Keystore, in StrongBox when the device has it and the Trusted
    Execution Environment otherwise, with

@@ -239,11 +239,13 @@ mod tests {
 
 	fn window() -> CaptureWindow {
 		CaptureWindow {
+			recording: None,
 			stored: None,
 			movement_kind: None,
 			target_repetitions: None,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "requirement".into(),
 			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),

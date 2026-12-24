@@ -141,7 +141,7 @@ internal fun reviewSource(
 }
 
 /** The largest file the server accepts: `MAX_BYTES` in `verily_verification::evidence`. */
-private const val MAX_BYTES = 150L * 1024 * 1024
+internal const val MAX_BYTES = 150L * 1024 * 1024
 
 /** A capture is read-only. Unlink a review file before writing any private bytes, even on process death. */
 internal suspend fun EvidenceSource.withDescriptor(

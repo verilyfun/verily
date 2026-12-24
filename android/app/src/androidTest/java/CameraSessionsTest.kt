@@ -7,6 +7,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -90,6 +91,8 @@ class CameraSessionsTest {
         assertFalse(camera.isActive)
         val next = open()
         session.interrupt(PluginException.NATIVE)
+        assertEquals(PluginException.CANCELLED, session.interruption)
+        assertNull(next.interruption)
         assertFalse(session.result.complete("late"))
         val failure = assertThrows(PluginException::class.java) { runBlocking { session.result.await() } }
         assertEquals(PluginException.CANCELLED, failure.code)
@@ -115,4 +118,18 @@ class CameraSessionsTest {
             photo.close()
             assertEquals(2, releases)
         }
+
+    @Test
+    fun longVideosFitTheServersLimitAndShortOnesKeepThePhonesBitRate() {
+        assertNull(longVideoBitRate(3, null))
+        assertNull(longVideoBitRate(60, 20_000_000))
+        for (seconds in listOf(61, 120, 300)) {
+            for (usual in listOf(null, 20_000_000)) {
+                val bytes = longVideoBitRate(seconds, usual)!!.toLong() * seconds / 8
+                assertTrue(bytes in 90L * 1024 * 1024..100L * 1024 * 1024)
+            }
+            assertNull("the phone's own is lower already", longVideoBitRate(seconds, 1_200_000))
+        }
+        assertTrue(100L * 1024 * 1024 < MAX_BYTES)
+    }
 }

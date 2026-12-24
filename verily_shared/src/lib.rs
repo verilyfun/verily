@@ -11,6 +11,7 @@ pub mod account;
 pub mod approval;
 pub mod evidence;
 pub mod id;
+pub mod motion;
 pub mod records;
 pub mod return_address;
 

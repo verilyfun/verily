@@ -49,6 +49,13 @@ pub(crate) enum Counter {
 	Unavailable,
 }
 
+impl Counter {
+	/// Whether the longest run so far has every repetition.
+	pub fn reached(self, target: Target) -> bool {
+		matches!(self, Self::Counting { best, .. } if best >= target.repetitions)
+	}
+}
+
 impl From<crate::movement::MovementProgress> for Counter {
 	fn from(progress: crate::movement::MovementProgress) -> Self {
 		Self::Counting {

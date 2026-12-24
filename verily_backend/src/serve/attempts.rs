@@ -33,6 +33,7 @@ use verily_api::PlaceCheck;
 use verily_api::PlaceRetry;
 use verily_api::ProofMeasurement;
 use verily_api::ProofReceipt;
+use verily_api::RecordingLimits;
 use verily_api::SpokenWord;
 use verily_api::StoredProof;
 use verily_rewards::RewardsError;
@@ -282,14 +283,37 @@ fn window_view(
 	CaptureWindow {
 		movement_kind,
 		target_repetitions,
+		recording: matches!(
+			requirement.kind,
+			ActionRequirementKind::Video | ActionRequirementKind::Audio
+		)
+		.then(|| recording_limits(requirement)),
 		motion: rule.and_then(phone_motion),
 		motion_duration_ms: rule.map(motion_duration_ms),
+		motion_rule: rule,
 		attempt_id: attempt.to_string(),
 		requirement_id: requirement.id.to_string(),
 		challenge,
 		spoken_word: None,
 		kind: super::proof_kind(requirement.kind),
 		stored,
+	}
+}
+
+/// The lengths a recording for `requirement` may have. A rule without its own
+/// takes up to five minutes, the longest that any phone records.
+fn recording_limits(requirement: &ActionRequirementView) -> RecordingLimits {
+	const LONGEST: u32 = 300;
+	let seconds = |value: Option<i64>, otherwise: u32| {
+		value
+			.and_then(|seconds| u32::try_from(seconds).ok())
+			.filter(|seconds| (1..=LONGEST).contains(seconds))
+			.unwrap_or(otherwise)
+	};
+	let min_seconds = seconds(requirement.min_duration_seconds, 1);
+	RecordingLimits {
+		min_seconds,
+		max_seconds: seconds(requirement.max_duration_seconds, LONGEST).max(min_seconds),
 	}
 }
 
@@ -318,6 +342,7 @@ async fn stored_window(
 				& row.sha256_digest.eq(Some(digest_hex.clone()))
 		})
 		.order_by(|row| row.opened_at.desc())
+		.order_by(|row| row.id.desc())
 		.first(connection)
 		.await
 		.map_err(db)?;
@@ -331,7 +356,8 @@ async fn stored_window(
 		.map(|window| (window, stored)))
 }
 
-/// The word to say while recording this proof, from the server's list.
+/// The word to say while recording this proof, from the server's list, or
+/// nothing when the proof asks for none.
 ///
 /// It is a query the capture screen reads as it opens, so it issues in its
 /// own transaction as the caller. Issuing is idempotent: a word that is
@@ -341,7 +367,7 @@ pub async fn issue_spoken_challenge(
 	cx: &rpc::QueryCx,
 	attempt_id: String,
 	requirement_id: String,
-) -> rpc::Result<SpokenWord> {
+) -> rpc::Result<Option<SpokenWord>> {
 	let participant = me(cx.context())?;
 	let backend = backend(cx.context())?;
 	let tx = cx
@@ -355,15 +381,17 @@ pub async fn issue_spoken_challenge(
 		let (attempt, _action, requirement) =
 			open_attempt(&tx, participant, &attempt_id, &requirement_id).await?;
 		if !requirement.spoken_challenge_required {
-			return Err(rpc::Error::invalid("noSpokenChallenge"));
+			return Ok(None);
 		}
-		issue_word(&tx, backend, &attempt, &requirement, Utc::now()).await
+		issue_word(&tx, backend, &attempt, &requirement, Utc::now())
+			.await
+			.map(Some)
 	}
 	.await;
 	match word {
 		Ok(word) => {
 			tx.commit().await.map_err(db)?;
-			Ok(SpokenWord { word })
+			Ok(word.map(|word| SpokenWord { word }))
 		}
 		Err(error) => {
 			let _ = tx.rollback().await;
@@ -388,6 +416,8 @@ async fn open_window(
 				& row.expires_at.gt(now)
 		})
 		.order_by(|row| row.opened_at.desc())
+		// As in `decision_history`: two windows can open in one millisecond.
+		.order_by(|row| row.id.desc())
 		.first(connection)
 		.await
 		.map_err(db)?

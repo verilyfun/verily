@@ -3475,6 +3475,10 @@
       }
     }
   },
+  "captureInterrupted": "The recording stopped when you left the app. Start again when you’re ready.",
+  "@captureInterrupted": {
+    "description": "Shown after Stop when leaving the app, or a phone call, ended the recording early. Nothing of it is kept."
+  },
   "captureLimitReached": "Stopped at the {limit} limit",
   "@captureLimitReached": {
     "description": "Shown when a recording stopped itself at the maximum length.",
@@ -3602,6 +3606,22 @@
   "captureSendAgain": "Send again",
   "@captureSendAgain": {
     "description": "Retries sending the kept capture."
+  },
+  "captureSendLimitTitle": "That's too many tries",
+  "@captureSendLimitTitle": {
+    "description": "Title when one proof was uploaded as often as Verily allows."
+  },
+  "captureSendLimitBody": "Verily can't take any more uploads for this proof.",
+  "@captureSendLimitBody": {
+    "description": "Explains that neither this capture nor another one can be sent."
+  },
+  "captureDailyLimitTitle": "You've reached today's limit",
+  "@captureDailyLimitTitle": {
+    "description": "Title when a person sent as many recordings as one day allows."
+  },
+  "captureDailyLimitBody": "You've sent as much as you can in one day. This one is still on this phone, so send it again later.",
+  "@captureDailyLimitBody": {
+    "description": "Reassures that the capture was kept and can be sent once there is room."
   },
   "captureIntegrityTitle": "This phone couldn't vouch for the capture",
   "@captureIntegrityTitle": {

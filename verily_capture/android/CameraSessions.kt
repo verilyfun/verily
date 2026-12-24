@@ -33,7 +33,12 @@ internal class CameraSessions : AutoCloseable {
     ) : AutoCloseable {
         val result = CompletableDeferred<T>()
 
+        /** Why something other than the capture itself ended this session. */
+        var interruption: Int? = null
+            private set
+
         fun interrupt(code: Int) {
+            if (active === this) interruption = code
             // A local interruption needs a bridge reply, even when nobody is waiting for Stop.
             result.completeExceptionally(PluginException(code))
             close()
