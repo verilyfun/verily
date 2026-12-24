@@ -30,6 +30,17 @@ pub struct RawAccount {
 	pub executable: bool,
 }
 
+/// An escrow, its vault and the cluster's clock, all from one finalized slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscrowSnapshot {
+	/// Whatever is at the escrow's address.
+	pub escrow: Option<RawAccount>,
+	/// Whatever is at the vault's address.
+	pub vault: Option<RawAccount>,
+	/// The clock the program would have read at that slot, unix seconds.
+	pub unix_time: i64,
+}
+
 /// Where escrow reads come from.
 pub enum Gateway {
 	/// Rewards are off. Reads fail closed.
@@ -63,6 +74,29 @@ impl Gateway {
 			Self::Disabled => Err(ChainFailure::Unavailable),
 			Self::Solana(gateway) => gateway.account(address, commitment).await,
 			Self::Planted(planted) => Ok(planted.account(address)),
+		}
+	}
+
+	/// Reads an escrow, its vault and the cluster's clock at `finalized`.
+	///
+	/// One request, so they describe the same slot of the same node: the clock
+	/// says when "there is no escrow" was true, and separate reads could come
+	/// from nodes that are minutes apart.
+	pub async fn escrow_snapshot(
+		&self,
+		escrow: Address,
+		vault: Address,
+	) -> Result<EscrowSnapshot, ChainFailure> {
+		match self {
+			Self::Disabled => Err(ChainFailure::Unavailable),
+			Self::Solana(gateway) => {
+				chain::fetch_escrow_snapshot(&gateway.client, escrow, vault).await
+			}
+			Self::Planted(planted) => Ok(EscrowSnapshot {
+				escrow: planted.account(&escrow),
+				vault: planted.account(&vault),
+				unix_time: chrono::Utc::now().timestamp(),
+			}),
 		}
 	}
 

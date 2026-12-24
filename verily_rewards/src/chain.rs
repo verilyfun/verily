@@ -12,8 +12,11 @@ use solana_kit_associated_token_account::{
 	AssociatedTokenInstruction, AssociatedTokenSeeds, CreateAccounts,
 	PROGRAM as ASSOCIATED_TOKEN_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM,
 };
+use solana_kit_client::methods::accounts::{
+	AccountConfig, AccountData, AccountEncoding, MultipleAccounts,
+};
 use solana_kit_client::methods::history::{ConfirmationStatus, HistoricalCommitment};
-use solana_kit_client::methods::node::{BlockHeight, GenesisHash};
+use solana_kit_client::methods::node::{GenesisHash, GetEpochInfo};
 use solana_kit_client::methods::submission::{
 	InstructionFailure, KnownTransactionFailure, SendConfig, SendTransaction, SignatureStatuses,
 	SignedWire, StatusesConfig, TransactionFailure, WireEncoding,
@@ -24,7 +27,8 @@ use solana_kit_client::methods::transaction_results::{
 use solana_kit_client::methods::{AccountInfo, Commitment, LatestBlockhash, ReadConfig};
 use solana_kit_client::{Client, Presence, Transport};
 use solana_kit_core::accounts::MaybeAccount;
-use solana_kit_core::codecs::Limits;
+use solana_kit_core::codecs::{Decoder, Limits};
+use solana_kit_core::sysvars::{CLOCK_ADDRESS, CLOCK_SIZE, Clock, OWNER_ADDRESS, SysvarCodec};
 use solana_kit_core::transaction::{Lifetime, Message, Transaction, Version};
 use solana_kit_core::{AccountMeta, AccountRole, Address, Hash, Instruction, Signature};
 
@@ -32,7 +36,7 @@ use crate::custody::PayoutSigners;
 use crate::decide::{
 	self, ReleaseCode, ReleaseOutcome, confirmed_release_signature, mint_is_classic_usdc,
 };
-use crate::gateway::RawAccount;
+use crate::gateway::{EscrowSnapshot, RawAccount};
 
 /// Instruction discriminator for `EscrowInstruction::OpenEscrow` in `programs/verily_escrow`.
 pub const OPEN_ESCROW_DISCRIMINATOR: u8 = 0;
@@ -280,6 +284,62 @@ pub async fn fetch_account<T: Transport>(
 			executable: account.executable,
 		})),
 	}
+}
+
+/// Reads an escrow, its vault and the clock in one request at `finalized`.
+///
+/// An answer without a readable clock is not usable: it could not say when it
+/// was true.
+pub async fn fetch_escrow_snapshot<T: Transport>(
+	client: &Client<T>,
+	escrow: Address,
+	vault: Address,
+) -> Result<EscrowSnapshot, ChainFailure> {
+	let response = client
+		.call(MultipleAccounts(
+			vec![escrow, vault, CLOCK_ADDRESS],
+			Some(AccountConfig {
+				read: ReadConfig {
+					commitment: Some(Commitment::Finalized),
+					..ReadConfig::default()
+				},
+				encoding: Some(AccountEncoding::Base64),
+				data_slice: None,
+			}),
+		))
+		.await
+		.map_err(classify)?;
+	let accounts = response
+		.value
+		.into_iter()
+		.map(|account| match account {
+			MaybeAccount::Missing(_) => Ok(None),
+			MaybeAccount::Present(account) => match account.data {
+				AccountData::Bytes { bytes, slice: None } => Ok(Some(RawAccount {
+					owner: account.owner,
+					data: bytes,
+					executable: account.executable,
+				})),
+				_ => Err(ChainFailure::RpcInvalid),
+			},
+		})
+		.collect::<Result<Vec<_>, _>>()?;
+	let [escrow, vault, Some(clock)] =
+		<[_; 3]>::try_from(accounts).map_err(|_| ChainFailure::RpcInvalid)?
+	else {
+		return Err(ChainFailure::RpcInvalid);
+	};
+	if clock.owner != OWNER_ADDRESS {
+		return Err(ChainFailure::RpcInvalid);
+	}
+	let clock = SysvarCodec::<Clock>::NEW
+		.decode(&clock.data, Limits::new(CLOCK_SIZE, 1))
+		.map_err(|_| ChainFailure::RpcInvalid)?;
+	Ok(EscrowSnapshot {
+		escrow,
+		vault,
+		unix_time: clock.unix_timestamp,
+	})
 }
 
 /// Checks the cluster genesis hash, that the program account is executable,
@@ -697,6 +757,11 @@ enum Landing {
 
 /// Looks for a sent release. `None` means that it never landed and no longer
 /// can.
+///
+/// Two nodes may answer, and one of them may lag behind. So "not found" counts
+/// only from a node that has reached the slot at which the blockhash had
+/// expired in finalized state. Every block that could hold the release is
+/// final by then.
 async fn look_up<T: Transport>(
 	client: &Client<T>,
 	trace: ReleaseTrace,
@@ -705,28 +770,32 @@ async fn look_up<T: Transport>(
 		signature,
 		last_valid_block_height,
 	} = trace;
-	if let Some(found) = signature_status(client, signature, false).await? {
+	if let (_, Some(found)) = signature_status(client, signature, false).await? {
 		return Ok(Some(found));
 	}
-	let height = client
-		.call(BlockHeight(Some(ReadConfig {
-			commitment: Some(Commitment::Confirmed),
+	let epoch = client
+		.call(GetEpochInfo(Some(ReadConfig {
+			commitment: Some(Commitment::Finalized),
 			..ReadConfig::default()
 		})))
 		.await?;
-	if height <= last_valid_block_height {
+	if epoch.block_height <= last_valid_block_height {
 		return Ok(Some(Landing::Waiting));
 	}
-	// Its blockhash has expired. A last look, with history, finds one that
-	// landed just before.
-	signature_status(client, signature, true).await
+	// A last look, with history, finds one that landed just before.
+	let (slot, found) = signature_status(client, signature, true).await?;
+	Ok(match found {
+		None if slot < epoch.absolute_slot => Some(Landing::Waiting),
+		found => found,
+	})
 }
 
+/// What a node knows about `signature`, and the slot it has reached.
 async fn signature_status<T: Transport>(
 	client: &Client<T>,
 	signature: Signature,
 	history: bool,
-) -> Result<Option<Landing>, solana_kit_client::Error> {
+) -> Result<(u64, Option<Landing>), solana_kit_client::Error> {
 	let statuses = client
 		.call(SignatureStatuses(
 			&[signature],
@@ -735,7 +804,8 @@ async fn signature_status<T: Transport>(
 			}),
 		))
 		.await?;
-	Ok(statuses.value.into_iter().next().flatten().map(|status| {
+	let slot = statuses.context.slot;
+	let landing = statuses.value.into_iter().next().flatten().map(|status| {
 		let confirmed = matches!(
 			status.confirmation_status,
 			Some(ConfirmationStatus::Confirmed | ConfirmationStatus::Finalized)
@@ -745,7 +815,8 @@ async fn signature_status<T: Transport>(
 			Some(failure) => Landing::Failed(failure),
 			None => Landing::Confirmed,
 		}
-	}))
+	});
+	Ok((slot, landing))
 }
 
 /// The logs of a transaction that landed, or none when they can't be read.

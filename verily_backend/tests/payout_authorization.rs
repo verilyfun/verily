@@ -185,6 +185,28 @@ async fn a_payout_for_review_is_picked_up_while_an_earlier_release_may_have_paid
 	let row = RewardPayoutRow::get(&db, payout.id).await.unwrap();
 	assert_eq!(row.status, "heldForReview");
 	assert_eq!(row.sent_signature.as_deref(), Some("lost"));
+
+	// The refund date doesn't end the search either.
+	RewardPoolRow::update()
+		.set(|row| row.refund_after, chrono::Utc::now())
+		.set(|row| row.status, "closed")
+		.run(&db)
+		.await
+		.unwrap();
+	for (signature, picked_up) in [(None, 0), (Some("lost".to_owned()), 1)] {
+		RewardPayoutRow::update()
+			.set(|row| row.sent_signature, signature)
+			.set(|row| row.release_due_at, None)
+			.run(&db)
+			.await
+			.unwrap();
+		assert_eq!(
+			run_payout_recovery_sweep(&world.db, &world.backend)
+				.await
+				.unwrap(),
+			picked_up
+		);
+	}
 }
 
 #[tokio::test]

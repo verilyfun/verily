@@ -13,6 +13,8 @@ use crate::custody::{CustodySigner, LocalKeypairSigner};
 const BLOCKHASH: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 /// The height after which the scripted blockhash is dead.
 const LAST_HEIGHT: u64 = 500;
+/// The slot that is final when the node tells its height.
+const EXPIRED_SLOT: u64 = 900;
 
 fn program() -> Address {
 	Address::from_bytes([9; 32])
@@ -34,6 +36,8 @@ struct Node {
 	statuses: Mutex<Vec<Value>>,
 	/// The answer when the whole history is searched.
 	history: Value,
+	/// The slot that the node with the history has reached.
+	history_slot: u64,
 	height: u64,
 	/// Logs of the landed transaction.
 	logs: Option<Vec<String>>,
@@ -46,6 +50,7 @@ impl Default for Node {
 			send: Send::Accepted,
 			statuses: Mutex::new(vec![Value::Null]),
 			history: Value::Null,
+			history_slot: EXPIRED_SLOT,
 			height: LAST_HEIGHT,
 			logs: None,
 			sent: Mutex::new(0),
@@ -85,7 +90,7 @@ impl Node {
 				}
 			}
 			"getSignatureStatuses" if params[1]["searchTransactionHistory"] == json!(true) => {
-				context(json!([self.history]))
+				json!({ "context": { "slot": self.history_slot }, "value": [self.history] })
 			}
 			"getSignatureStatuses" => {
 				let mut statuses = self.statuses.lock().unwrap();
@@ -96,7 +101,17 @@ impl Node {
 				};
 				context(json!([next]))
 			}
-			"getBlockHeight" => json!(self.height),
+			"getEpochInfo" => {
+				assert_eq!(params[0]["commitment"], "finalized");
+				json!({
+					"absoluteSlot": EXPIRED_SLOT,
+					"blockHeight": self.height,
+					"epoch": 1,
+					"slotIndex": 0,
+					"slotsInEpoch": 432_000,
+					"transactionCount": null,
+				})
+			}
 			"getTransaction" => self.logs.as_ref().map_or(Value::Null, |logs| {
 				json!({
 					"slot": 11,
@@ -480,4 +495,11 @@ async fn a_later_try_finds_out_what_became_of_a_release() {
 		};
 		assert_eq!(find(node).await, Ok(found), "{history}");
 	}
+	// A node that hasn't reached the slot of the expiry may only be behind.
+	let behind = Node {
+		height: LAST_HEIGHT + 1,
+		history_slot: EXPIRED_SLOT - 1,
+		..Node::default()
+	};
+	assert_eq!(find(behind).await, Ok(EarlierRelease::Pending));
 }

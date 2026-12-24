@@ -948,8 +948,8 @@ pub async fn run_payout_recovery_sweep(db: &Db, backend: &BackendHandle) -> Resu
 }
 
 /// The next payouts that are due and that nothing holds, the longest due
-/// first. One that is held for review is due too while it isn't known whether
-/// an earlier release paid it. Releasing one checks all of this again under its lock.
+/// first. While it isn't known whether an earlier release paid one, it is due
+/// whatever holds it, and also after its time to be paid. Releasing one checks all of this again under its lock.
 async fn due_payouts(db: &Db) -> Result<Vec<Uuid>, DbError> {
 	let accounts = crate::serve::accounts_table(db.dialect());
 	let bind = match db.dialect() {
@@ -961,21 +961,22 @@ async fn due_payouts(db: &Db) -> Result<Vec<Uuid>, DbError> {
 			sql: format!(
 				"SELECT p.id FROM reward_payouts p
 			 JOIN reward_pools pool ON pool.id = p.pool_id
-			 WHERE p.status IN ('reserved', 'releasing', 'failed', 'awaitingWallet', 'heldForReview')
-			   AND (p.release_due_at IS NULL OR p.release_due_at <= {bind}1)
+			 WHERE (p.release_due_at IS NULL OR p.release_due_at <= {bind}1)
+			   AND ((p.sent_signature IS NOT NULL AND p.status <> 'released')
+			   OR (p.status IN ('reserved', 'releasing', 'failed', 'awaitingWallet', 'heldForReview')
 			   AND pool.status IN ('funded', 'ended')
 			   AND p.payable_until > {bind}1 AND pool.refund_after > {bind}1
 			   AND NOT (p.status = 'failed' AND COALESCE(p.last_error_code, '') = 'escrow_closed')
 			   AND (p.recipient_wallet IS NOT NULL OR EXISTS (
 			       SELECT 1 FROM payout_wallets w WHERE w.account_id = p.account_id))
-			   AND (p.status <> 'heldForReview' OR p.sent_signature IS NOT NULL OR EXISTS (SELECT 1 FROM reviewers r
+			   AND (p.status <> 'heldForReview' OR EXISTS (SELECT 1 FROM reviewers r
 			                   JOIN {accounts} a ON a.id = r.account_id
 			                   WHERE r.account_id = p.person_accepted_by
 			                     AND r.account_id <> p.account_id
 			                     AND a.disabled_at IS NULL
 			                     AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id)
 			                     AND p.person_accepted_at <= {bind}1
-			                     AND r.granted_at <= p.person_accepted_at))
+			                     AND r.granted_at <= p.person_accepted_at))))
 			 ORDER BY COALESCE(p.release_due_at, p.created_at), p.id LIMIT 25"
 			),
 			args: vec![Value::Timestamp(Utc::now())],

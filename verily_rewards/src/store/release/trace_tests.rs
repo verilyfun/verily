@@ -17,6 +17,8 @@ use crate::config::{
 const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 /// The height after which every blockhash of this chain is dead.
 const LAST_HEIGHT: u64 = 500;
+/// The slot that is final.
+const SLOT: u64 = 900;
 
 /// How the endpoint answers a transaction.
 #[derive(Clone, Copy, Default)]
@@ -37,6 +39,11 @@ struct Chain {
 	/// Whether what was sent is in a confirmed block.
 	landed: bool,
 	height: u64,
+	/// How far the node that has the signatures lags behind the one that
+	/// knows the height.
+	lag: u64,
+	/// The clock beside the accounts, or the host's.
+	unix_time: Option<i64>,
 	down: bool,
 	/// Signatures of what the endpoint was asked to send.
 	sent: Vec<String>,
@@ -59,15 +66,28 @@ impl Chain {
 		let method = request["method"].as_str().unwrap();
 		let params = &request["params"];
 		self.calls.push(method.to_owned());
-		let context = |value: Value| json!({ "context": { "slot": 11 }, "value": value });
+		let slot = SLOT - self.lag;
+		let context = |value: Value| json!({ "context": { "slot": slot }, "value": value });
+		let found = |address: &Value| {
+			self.accounts
+				.iter()
+				.find(|(known, _)| address == known)
+				.map_or(Value::Null, |(_, account)| account.clone())
+		};
 		Ok(match method {
 			"getGenesisHash" => json!(DEVNET_GENESIS),
-			"getAccountInfo" => context(
-				self.accounts
-					.iter()
-					.find(|(address, _)| params[0] == json!(address))
-					.map_or(Value::Null, |(_, account)| account.clone()),
-			),
+			"getAccountInfo" => context(found(&params[0])),
+			"getMultipleAccounts" => {
+				let [escrow, vault, clock] = params[0].as_array().unwrap().as_slice() else {
+					panic!("an escrow is read with its vault and the clock");
+				};
+				assert_eq!(clock, "SysvarC1ock11111111111111111111111111111111");
+				let mut time = [0; 40];
+				let now = self.unix_time.unwrap_or_else(|| Utc::now().timestamp());
+				time[32..].copy_from_slice(&now.to_le_bytes());
+				let clock = account("Sysvar1111111111111111111111111111111111111", false, &time);
+				context(json!([found(escrow), found(vault), clock]))
+			}
 			"getLatestBlockhash" => {
 				// A new one each time, so no two transactions are the same.
 				let byte = u8::try_from(self.sent.len()).unwrap() + 1;
@@ -102,7 +122,14 @@ impl Chain {
 					"confirmationStatus": "confirmed",
 				})
 			})])),
-			"getBlockHeight" => json!(self.height),
+			"getEpochInfo" => json!({
+				"absoluteSlot": SLOT,
+				"blockHeight": self.height,
+				"epoch": 1,
+				"slotIndex": 0,
+				"slotsInEpoch": 432_000,
+				"transactionCount": null,
+			}),
 			other => panic!("unexpected call to {other}"),
 		})
 	}
@@ -450,6 +477,119 @@ async fn nobody_else_gets_a_payout_that_is_sent_again_after_a_failure() {
 		other,
 		Err(RewardsError::Conflict("payoutInFlight"))
 	));
+}
+
+#[tokio::test]
+async fn a_node_that_lags_behind_cannot_say_that_a_release_never_landed() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let chain = Arc::new(Mutex::new(Chain::default()));
+	let (rewards, payout) = lost_and_held(&db, &chain, "releasing").await;
+	chain.lock().unwrap().lag = 1;
+	assert_eq!(
+		tried(&db, &rewards, &payout).await,
+		failed(ReleaseCode::ReleaseUnconfirmed, true)
+	);
+	let row = stored(&db, &payout).await;
+	assert_eq!(row.sent_signature, payout.sent_signature);
+	assert_eq!(chain.lock().unwrap().sent.len(), 1);
+}
+
+/// Moves the pool past its refund date.
+async fn past_the_refund_date(db: &Db) {
+	let mut pool = RewardPoolRow::query().one(db).await.unwrap();
+	pool.refund_after = Utc::now() - Duration::seconds(1);
+	pool.save(db).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_payment_is_found_after_the_refund_date_and_none_is_made() {
+	// `expired` is what the pool's end leaves when it can't know better.
+	for (status, pool_status) in [
+		("releasing", "funded"),
+		("heldForReview", "ended"),
+		("releasing", "closed"),
+		("expired", "closed"),
+	] {
+		for landed in [true, false] {
+			let db = leptoskit_db::testing::sqlite().await;
+			let chain = Arc::new(Mutex::new(Chain::default()));
+			let (rewards, payout) = lost_and_held(&db, &chain, status).await;
+			past_the_refund_date(&db).await;
+			let mut pool = RewardPoolRow::query().one(&db).await.unwrap();
+			pool.status = pool_status.to_owned();
+			pool.save(&db).await.unwrap();
+
+			// It may still land, so nothing changes yet.
+			chain.lock().unwrap().height = LAST_HEIGHT;
+			let report = release_due_payout(&db, &rewards, &Shut, payout.id.uuid())
+				.await
+				.unwrap();
+			assert_eq!(
+				report.outcome,
+				failed(ReleaseCode::ReleaseUnconfirmed, true)
+			);
+			assert_eq!(name(&report.payout.status), status);
+
+			{
+				let mut chain = chain.lock().unwrap();
+				chain.height = LAST_HEIGHT + 1;
+				chain.landed = landed;
+			}
+			let outcome = tried(&db, &rewards, &payout).await;
+			let row = stored(&db, &payout).await;
+			let pool = RewardPoolRow::query().one(&db).await.unwrap();
+			if landed {
+				assert_eq!(row.status, "released");
+				assert_eq!(row.release_signature, payout.sent_signature);
+				assert_eq!(pool.payouts_released, 1);
+			} else {
+				assert_eq!(outcome, failed(ReleaseCode::RefundWindowReached, false));
+				assert_eq!(row.status, "expired");
+				assert_eq!((row.sent_signature, row.release_due_at), (None, None));
+				assert_eq!(pool.payouts_released, 0);
+				// Nothing is left to look for.
+				let again = release_payout(&db, &rewards, payout.id.uuid()).await;
+				assert!(matches!(again, Err(RewardsError::Conflict("payoutClosed"))));
+			}
+			assert_eq!(chain.lock().unwrap().sent.len(), 1);
+		}
+	}
+}
+
+#[tokio::test]
+async fn an_escrow_counts_as_closed_only_when_it_can_have_been() {
+	let funded_at = Utc::now() - Duration::days(1);
+	let past = (funded_at - Duration::seconds(1)).timestamp();
+	let later = Utc::now().timestamp();
+	let refund = (funded_at + Duration::days(400)).timestamp();
+	for (all_reserved, unix_time, for_good) in [
+		// It has paid every index, unless the node is older than the funding.
+		(true, later, true),
+		(true, past, false),
+		// It still owes some, so nothing can have closed it yet.
+		(false, later, false),
+		(false, refund, true),
+	] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let chain = Arc::new(Mutex::new(Chain::default()));
+		let (rewards, payout) = on(&db, &chain).await;
+		let mut pool = RewardPoolRow::query().one(&db).await.unwrap();
+		pool.funded_at = Some(funded_at);
+		pool.payouts_reserved = if all_reserved { pool.max_payouts } else { 1 };
+		assert!(all_reserved || pool.max_payouts > 1);
+		pool.save(&db).await.unwrap();
+		{
+			let mut chain = chain.lock().unwrap();
+			chain.accounts.clear();
+			chain.unix_time = Some(unix_time);
+		}
+		assert_eq!(
+			tried(&db, &rewards, &payout).await,
+			failed(ReleaseCode::EscrowClosed, !for_good),
+			"{all_reserved} {unix_time}"
+		);
+		assert!(chain.lock().unwrap().sent.is_empty());
+	}
 }
 
 #[tokio::test]

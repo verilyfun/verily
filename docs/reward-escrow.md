@@ -313,11 +313,25 @@ may still land, or Solana doesn't answer, nothing else is sent. Only once its
 blockhash has expired without it landing, or it landed and failed, does the
 server read the escrow and sign another one. That look comes before anything
 that may hold the payout, such as a missing review or staff, because no hold
-undoes a payment. The bitmap alone can't promise
-that: after the last payout, the creator may close the escrow and open the same
-one again, and the new one shows nothing as paid. The node has to keep its
-transaction history for as long as the server may take to look, which is a day
-at most unless it is off for longer.
+undoes a payment. It also goes on after the refund date, when nothing is sent
+any more: the payout is released if the transaction paid it, and expires if not.
+The bitmap alone can't promise that nothing is paid twice: after the last
+payout, the creator may close the escrow and open the same one again, and the
+new one shows nothing as paid. The node has to keep its transaction history for
+as long as the server may take to look, which is a day at most unless it is off
+for longer.
+
+An endpoint may answer from several nodes, and one of them may lag behind. So
+two answers count only when the node is known to be recent enough:
+
+- **"It never landed"** counts only from a node that has reached the slot at
+  which the blockhash had expired in finalized state. Every block that could
+  hold the release is final by then.
+- **"There is no escrow"** ends a payout for good only when neither the
+  finalized nor the confirmed state has the escrow, and the program can have
+  closed it by the clock of the node that says so. That is once every index is
+  assigned and the clock is past the funding, or from the earliest refund date
+  on. The clock is read in the same request as the escrow.
 
 | Code                                         | Retryable | Meaning                                                                                        |
 | -------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------- |
@@ -330,7 +344,7 @@ at most unless it is off for longer.
 | `signer_unavailable`                         | yes       | KMS (or the local signer) could not sign.                                                      |
 | `escrow_replaced`                            | yes       | Fewer releases on chain than recorded: a fresh escrow, or a lagging RPC node. Never paid from. |
 | `refund_window_reached`                      | no        | `ReleaseWindowClosed`: the refund window opened.                                               |
-| `escrow_closed`                              | varies    | The escrow account is gone; retryable until that is final, and then never tried again.         |
+| `escrow_closed`                              | varies    | The escrow account is gone; retryable until that is certain, and then never tried again.       |
 | `escrow_mismatch`, `arbiter_mismatch`        | no        | The escrow is not this pool's or not Verily's arbiter's, or the pool is on another network.    |
 | `invalid_recipient`                          | no        | The wallet is not an address, or is the escrow itself.                                         |
 | `payout_index_out_of_range`                  | no        | The index is outside the escrow.                                                               |
@@ -372,7 +386,8 @@ After a failure that can pass by itself (`yes` in the table above), the payout
 stays `releasing` and the wait doubles from one minute up to an hour. Any other
 failure makes it `failed`. It is still tried once a day, because someone may
 have thawed an account or corrected a setting. An escrow that is closed for good
-ends the tries, and so does `refund_after`.
+ends the tries, and so does `refund_after`. Only a release that was already sent
+is still looked for after that date.
 
 The log has a warning for each failed try, and an error (`a payout needs
 attention`) for a failure that someone has to repair, or from the sixth try on.
