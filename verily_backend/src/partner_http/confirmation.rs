@@ -32,7 +32,7 @@ const RATE_WINDOW: Duration = Duration::minutes(1);
 
 /// How often a budget transaction that loses its race is restarted before
 /// the delivery is refused rather than counted.
-const RATE_ATTEMPTS: usize = 8;
+const RATE_ATTEMPTS: u32 = 8;
 
 /// What one authenticated request may do with its App's budget.
 pub(super) enum Budget {
@@ -143,7 +143,8 @@ pub(super) fn problem(status: StatusCode, code: &str, message: &str) -> Response
 /// the budget cannot be read and written. Contention is retried, and then
 /// answered as a temporary failure rather than let an uncounted request in.
 pub(super) async fn consume(db: &Db, headers: &HeaderMap) -> Result<Budget, StatusCode> {
-	for _ in 0..RATE_ATTEMPTS {
+	for attempt in 0..RATE_ATTEMPTS {
+		super::wait_for_winner(attempt).await;
 		let tx = db
 			.begin_serializable()
 			.await
