@@ -52,7 +52,9 @@ use crate::wallet::StepFault;
 
 /// The wait between two reads of the chain, and how many reads a step gets.
 /// Together they outlast the 90 seconds or so in which a sent transaction can
-/// still land, and the half minute it can take to become final.
+/// usually still land, and the half minute it can take to become final. That is
+/// an estimate: the real limit is a block height, and a slow network takes
+/// longer to reach it.
 const PAUSE: Duration = Duration::from_secs(3);
 const READS: usize = 45;
 
@@ -84,8 +86,7 @@ impl Outside for Live {
 	}
 
 	fn escrow(&self) -> EscrowScope {
-		// Most of a creator's actions have no escrow, and asking again won't
-		// change that. Every other failure has a button.
+		// Every failure has a button to ask again.
 		query_scope::<GetRewardEscrow>().with_retry(false)
 	}
 
@@ -120,9 +121,11 @@ enum Seen {
 	Unread,
 }
 
-/// Reads until the chain shows a step, for as long as it can still arrive.
+/// Reads until the chain shows a step, for as long as it usually can arrive.
 ///
-/// Only [`Seen::NotYet`] makes it safe to ask for another signature.
+/// Only [`Seen::NotYet`] offers another signature. If the first step lands
+/// after all, the second changes nothing: the program never moves an end later,
+/// and there is no escrow left to close.
 async fn watch(read: impl AsyncFn() -> Seen, pause: impl AsyncFn() -> bool) -> Seen {
 	let mut seen = Seen::Unread;
 	for _ in 0..READS {
@@ -385,7 +388,6 @@ fn show<O: Outside>(
 				)
 			});
 		}
-		Some(Err(error)) if error.message() == "notFound" => return None,
 		Some(Err(_)) => {
 			return Some(chrome::Failed(
 				l10n.escrow_load_failed(),
@@ -680,7 +682,6 @@ mod tests {
 		dropped: bool,
 		/// Failures of the next reads and closes.
 		unreadable: usize,
-		read_fault: &'static str,
 		confirms: VecDeque<Result<(), FnError>>,
 		timer: bool,
 		/// The clock stands still until [`Fake::release`].
@@ -702,7 +703,6 @@ mod tests {
 				lag: 0,
 				dropped: false,
 				unreadable: 0,
-				read_fault: "rewardsUnavailable",
 				confirms: VecDeque::new(),
 				timer: true,
 				held: false,
@@ -717,7 +717,7 @@ mod tests {
 			self.reads += 1;
 			if self.unreadable > 0 {
 				self.unreadable -= 1;
-				return Err(refused(self.read_fault));
+				return Err(refused("rewardsUnavailable"));
 			}
 			if let Some(step) = self.sent
 				&& !self.dropped
@@ -973,7 +973,7 @@ mod tests {
 	}
 
 	const RUNNING: &[&str] = &[
-		"People can still earn this reward.",
+		"This reward is still running.",
 		"You can take back what's left from 3 January 2999, 09:00 UTC. It doesn't come back by \
 		 itself.",
 	];
@@ -1103,11 +1103,6 @@ mod tests {
 	fn an_action_without_an_escrow_shows_nothing() {
 		let (ui, _) = open(World::at(Stage::NotFunded));
 		assert!(ui.find_all(&Finder::test_id("escrow")).is_empty());
-		let (ui, _) = open(World {
-			unreadable: 1,
-			read_fault: "notFound",
-			..World::at(Stage::Running)
-		});
 		assert!(!ui.tree().contains("Your reward"));
 		assert!(!ui.tree().contains("Try again"));
 	}
@@ -1276,7 +1271,7 @@ mod tests {
 				"We can't reach the escrow right now. Nothing was sent. Try again in a moment.",
 			),
 			(
-				"poolNotFunded",
+				"the server was too busy to finish this; try again",
 				"Something went wrong. Try again in a moment.",
 			),
 			(
@@ -1394,13 +1389,32 @@ mod tests {
 		status(
 			&ui,
 			&[
-				"It didn't go through, so no money has moved. You can try again.",
+				"We can't see it on the network yet. You can try again.",
 				RETURNABLE,
 			],
 		);
 		fake.world().dropped = false;
 		press(&mut ui, TAKE_BACK);
 		status(&ui, &[CLOSED]);
+		assert_eq!(fake.signatures(), 2);
+
+		// An end moves no money, so the words mention none.
+		let (mut ui, fake) = open(World {
+			dropped: true,
+			..World::at(Stage::EndUnsigned)
+		});
+		press(&mut ui, APPROVE);
+		status(
+			&ui,
+			&[
+				"We can't see it on the network yet. You can try again.",
+				END_UNSIGNED[0],
+				END_UNSIGNED[1],
+			],
+		);
+		fake.world().dropped = false;
+		press(&mut ui, APPROVE);
+		status(&ui, &[ENDED]);
 		assert_eq!(fake.signatures(), 2);
 	}
 

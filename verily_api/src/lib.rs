@@ -365,6 +365,10 @@ pub struct DraftRow {
 	/// The draft pays a reward, so it must be funded before it goes live.
 	pub rewarded: bool,
 	pub funded: bool,
+	/// Its escrow can still hold the creator's money, whether or not the reward
+	/// is still on offer.
+	#[serde(default)]
+	pub has_escrow: bool,
 	pub live: bool,
 	#[serde(default)]
 	pub paused: bool,
@@ -1196,7 +1200,8 @@ pub struct RewardPoolStatusView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RewardEscrowStage {
-	/// Nothing is locked yet: the reward still waits for its funding.
+	/// Nothing is locked: the action has no reward, or one that still waits for
+	/// its funding.
 	NotFunded,
 	/// People can still earn it. `end_reward_early` is possible.
 	Running,
@@ -1622,12 +1627,13 @@ mod tests {
 	}
 
 	#[test]
-	fn uptake_is_optional_and_a_missing_count_is_zero() {
+	fn an_older_row_has_no_uptake_or_escrow_and_a_missing_count_is_zero() {
 		let mut row = serde_json::json!({
 			"id": "river", "title": "River", "rewarded": false, "funded": false, "live": true
 		});
 		let old: DraftRow = serde_json::from_value(row.clone()).unwrap();
 		assert_eq!(old.uptake, None);
+		assert!(!old.has_escrow);
 		assert!(serde_json::to_value(&old).unwrap().get("uptake").is_none());
 
 		row["uptake"] = serde_json::json!({"people_started": 2, "later": true});

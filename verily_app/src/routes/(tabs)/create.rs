@@ -208,8 +208,6 @@ fn draft_card(
 			chrome::Body(l10n.hub_reward_needs_funding())
 		}
 	});
-	// Once a reward has ended it isn't funded any more, but it can still hold money.
-	let has_escrow = row.funded || row.uptake.is_some_and(|uptake| uptake.payouts.is_some());
 	let uptake = row.uptake.map(|uptake| {
 		let line = if uptake.people_started > 0 {
 			l10n.hub_uptake(uptake.people_started, uptake.verified)
@@ -241,7 +239,7 @@ fn draft_card(
 							.seed(seed + 2)
 							.build(),
 					)
-					.children(has_escrow.then(|| {
+					.children(row.has_escrow.then(|| {
 						chrome::Quiet::builder()
 							.label(l10n.hub_reward())
 							.on_press(move || {
@@ -303,6 +301,7 @@ mod tests {
 			title: format!("Visit the {id}"),
 			rewarded: false,
 			funded: false,
+			has_escrow: false,
 			live: uptake.is_some(),
 			paused: false,
 			uptake,
@@ -446,21 +445,30 @@ mod tests {
 			..uptake(4, 3)
 		});
 		let reward = Finder::aria_role(AriaRole::Button, "Your reward");
-		for (rewarded, funded, uptake, shown) in [
-			(true, true, None, true),
-			(true, true, taken, true),
-			// Ended or closed: no longer on offer.
-			(false, false, taken, true),
-			(true, false, None, false),
-			(false, false, Some(uptake(4, 3)), false),
+		for (rewarded, funded, has_escrow, uptake) in [
+			// On offer, before and after it went live.
+			(true, true, true, None),
+			(true, true, true, taken),
+			// Ended, also when the action never went live.
+			(false, false, true, taken),
+			(false, false, true, None),
+			// The money is back, and the page still counts what was taken.
+			(false, false, false, taken),
+			(true, false, false, None),
+			(false, false, false, Some(uptake(4, 3))),
 		] {
 			let (mut ui, navigation) = screen(vec![DraftRow {
 				rewarded,
 				funded,
+				has_escrow,
 				..row("bridge", uptake)
 			}]);
-			assert_eq!(ui.find(&reward).is_ok(), shown, "{rewarded} {funded}");
-			if shown {
+			assert_eq!(
+				ui.find(&reward).is_ok(),
+				has_escrow,
+				"{rewarded} {uptake:?}"
+			);
+			if has_escrow {
 				let frame = ui.find(&reward).unwrap().frame;
 				assert!(frame.height >= 44.0 && frame.x + frame.width <= 304.0);
 				ui.tap(&reward).unwrap();

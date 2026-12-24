@@ -201,15 +201,24 @@ optional: a `funded` pool whose dates pass is closed the same way.
 | ---------------------- | --------------------------------------------------- | -------------------------------------------------------- |
 | `end_reward_early`     | `funded` → `ended`, and the window moves to now     | Only a blockhash; the whole escrow when `ended` already  |
 | `get_reward_escrow`    | None                                                | Escrow, vault and clock                                  |
-| `prepare_reward_close` | Every payout gets its last status; the pool doesn't | Escrow, vault and clock: the program would allow a close |
+| `prepare_reward_close` | Last payout statuses; earlier dates from the escrow | Escrow, vault and clock: the program would allow a close |
 | `confirm_reward_close` | `funded` or `ended` → `closed`                      | Escrow, vault and clock: the escrow is gone              |
 
-Only the action's creator can call them. A read that fails, or that cannot be
-right, is `rewardsUnavailable` and changes nothing. So is a pool on another
-network, or in another token, than the server uses now, and then nothing is
-read at all: an escrow has the same address on every network, so after a move
-an empty address says nothing about the pool, and a close recorded from it
-could not be undone.
+Only the action's creator can call them. An action without a reward has no
+escrow to read, so `get_reward_escrow` answers `NotFunded`, as it does before
+the money is there.
+
+A refused read changes nothing, and its code says why:
+
+- `rewardsUnavailable`: the read failed, or the escrow is missing at a time when
+  the program could not have closed it, so the node is behind. A pool on another
+  network, or in another token, than the server uses now gets this too, and then
+  nothing is read at all: an escrow has the same address on every network, so
+  after a move an empty address says nothing about the pool, and a close
+  recorded from it could not be undone.
+- `escrowMismatch`: something is there, and it is not this pool's escrow or
+  contradicts itself, such as a count of paid payouts that differs from the
+  bitmap.
 
 - **The escrow's dates decide, not the stored ones.** They differ when the
   creator ended the escrow on chain without the server (the escrow is earlier)
@@ -234,7 +243,9 @@ could not be undone.
 - **Payouts are settled before the creator signs.** From the finalized slot
   that allows a close, the bitmap cannot change any more, and the close deletes
   it. `prepare_reward_close` marks each payout `released` if its bit is set,
-  whatever the server last heard, and `expired` if not.
+  whatever the server last heard, and `expired` if not. If the escrow ended
+  before the stored dates, the pool takes its dates over, so nothing more is
+  reserved from an escrow that won't pay. Its status stays.
 - **A close is recorded only when the escrow is gone at `finalized`.** The
   client sends no signature, because nothing it says would count. See
   [What is verified from chain](#what-is-verified-from-chain) for what does.

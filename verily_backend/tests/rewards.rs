@@ -656,38 +656,118 @@ async fn people_still_get_what_they_earned_after_the_creator_has_left() {
 async fn an_unfunded_reward_has_no_escrow_to_take_back() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
-	let saved = world
-		.call(
-			&ada.identity,
-			SaveAction {
-				draft: rewarded_draft("Still a draft"),
-			},
-		)
-		.await
-		.unwrap();
+	let bea = world.person("bea@example.com").await;
 	let nothing = RewardAmount {
 		atoms: 0,
 		label: "0 USDC".to_owned(),
 	};
-	assert_eq!(
-		escrow_view(&world, &ada.identity, &saved.id).await.unwrap(),
-		RewardEscrowView {
-			stage: RewardEscrowStage::NotFunded,
-			in_escrow: nothing.clone(),
-			owed: nothing.clone(),
-			returning: nothing,
-			returnable_from_unix: None,
-			creator_wallet: None,
-		}
-	);
-	assert_invalid(
-		prepare_close(&world, &ada.identity, &saved.id).await,
-		"poolNotFunded",
-	);
-	assert_invalid(
-		confirm_close(&world, &ada.identity, &saved.id).await,
-		"poolNotFunded",
-	);
+	// Most actions have no reward at all. That is an answer, not a failure.
+	for (reward_amount, refusal) in [("2.5", "poolNotFunded"), ("", "poolNotFound")] {
+		let saved = world
+			.call(
+				&ada.identity,
+				SaveAction {
+					draft: DraftInput {
+						reward_amount: reward_amount.to_owned(),
+						..rewarded_draft("Still a draft")
+					},
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(
+			escrow_view(&world, &ada.identity, &saved.id).await.unwrap(),
+			RewardEscrowView {
+				stage: RewardEscrowStage::NotFunded,
+				in_escrow: nothing.clone(),
+				owed: nothing.clone(),
+				returning: nothing.clone(),
+				returnable_from_unix: None,
+				creator_wallet: None,
+			}
+		);
+		assert_not_found(escrow_view(&world, &bea.identity, &saved.id).await);
+		assert_invalid(
+			prepare_close(&world, &ada.identity, &saved.id).await,
+			refusal,
+		);
+		assert_invalid(
+			confirm_close(&world, &ada.identity, &saved.id).await,
+			refusal,
+		);
+	}
+}
+
+/// The creator's list offers the way to a reward by this, and closing an
+/// account sends people there.
+#[tokio::test]
+async fn the_creators_list_marks_a_reward_until_its_money_is_back() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let marked = async |action: &str| {
+		world
+			.call(&ada.identity, ListMyActions {})
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|row| row.id == action)
+			.unwrap()
+			.has_escrow
+	};
+	for reward_amount in ["2.5", ""] {
+		let draft = DraftInput {
+			reward_amount: reward_amount.to_owned(),
+			..rewarded_draft("Never funded")
+		};
+		let saved = world
+			.call(&ada.identity, SaveAction { draft })
+			.await
+			.unwrap();
+		assert!(!marked(&saved.id).await);
+	}
+	// Its page has nothing to show before the server has seen the money.
+	let waiting = awaiting_action(&world, &ada, "Maybe paid").await;
+	assert!(!marked(&waiting).await);
+
+	let (never_live, _, _) = funded_action(&world, &ada, "Never published").await;
+	let live = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+	for action in [&never_live, &live] {
+		assert!(marked(action).await);
+		// Its dates pass, and nobody has ended it.
+		change_pool(&world, action, |pool| {
+			pool.expires_at = Utc::now() - Duration::days(2);
+			pool.refund_after = Utc::now() - Duration::days(1);
+		})
+		.await;
+		assert_eq!(
+			reward_state(&world, &ada, action).await,
+			(false, false),
+			"no longer on offer"
+		);
+		assert!(marked(action).await);
+		change_pool(&world, action, |pool| "ended".clone_into(&mut pool.status)).await;
+		assert!(marked(action).await);
+	}
+	for (status, has_escrow) in [("ended", true), ("closed", false)] {
+		change_pool(&world, &live, |pool| status.clone_into(&mut pool.status)).await;
+		assert_eq!(marked(&live).await, has_escrow);
+		let paused = world
+			.call(
+				&ada.identity,
+				PauseAction {
+					action_id: live.clone(),
+					paused: true,
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(paused.has_escrow, has_escrow);
+	}
+	change_pool(&world, &never_live, |pool| {
+		"closed".clone_into(&mut pool.status);
+	})
+	.await;
+	assert!(!marked(&never_live).await);
 }
 
 #[tokio::test]

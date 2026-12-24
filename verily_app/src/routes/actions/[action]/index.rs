@@ -1392,8 +1392,8 @@ mod tests {
 				in_escrow: amount("40 USDC"),
 				owed: amount("4 USDC"),
 				returning: amount("36 USDC"),
-				returnable_from_unix: None,
-				creator_wallet: None,
+				returnable_from_unix: Some(32_472_349_200),
+				creator_wallet: Some("7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU".into()),
 			},
 		);
 	}
@@ -1412,7 +1412,7 @@ mod tests {
 			(
 				creators(ActionAvailability::Open, None),
 				RewardEscrowStage::Running,
-				"People can still earn this reward.",
+				"This reward is still running.",
 			),
 			(
 				ended,

@@ -3583,9 +3583,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This escrow doesn't match what we have on record, so we stopped. Nothing was sent.`
 	fn escrow_mismatch(&self) -> &'static str;
-	/// Creator's reward card: the network was read for as long as the transaction could still arrive, and it never did.
+	/// Creator's reward card: the network was read for about two minutes and doesn't show the transaction. It could still arrive, so don't say that it failed. Trying again is safe.
 	///
-	/// `It didn't go through, so no money has moved. You can try again.`
+	/// `We can't see it on the network yet. You can try again.`
 	fn escrow_missed(&self) -> &'static str;
 	/// Creator's reward card in a browser or on an iPhone, where Verily can't open a wallet. The address is shortened.
 	///
@@ -3615,9 +3615,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{amount} · left for you if nobody else earns it`
 	fn escrow_returning(&self, amount: &str) -> String;
-	/// Creator's reward card: the reward is funded and has not ended.
+	/// Creator's reward card: the reward is funded and has not ended. Every payout may already be taken, so don't say that people can still earn it.
 	///
-	/// `People can still earn this reward.`
+	/// `This reward is still running.`
 	fn escrow_running(&self) -> &'static str;
 	/// Creator's reward card: button that opens the wallet to take back what nobody earned. Amount includes the token, such as '5 USDC'.
 	///
@@ -8912,7 +8912,7 @@ impl Messages for En {
 		"This escrow doesn't match what we have on record, so we stopped. Nothing was sent."
 	}
 	fn escrow_missed(&self) -> &'static str {
-		"It didn't go through, so no money has moved. You can try again."
+		"We can't see it on the network yet. You can try again."
 	}
 	fn escrow_needs_wallet(&self, address: &str) -> String {
 		format!(
@@ -8940,7 +8940,7 @@ impl Messages for En {
 		format!("{amount} · left for you if nobody else earns it")
 	}
 	fn escrow_running(&self) -> &'static str {
-		"People can still earn this reward."
+		"This reward is still running."
 	}
 	fn escrow_take_back(&self, amount: &str) -> String {
 		format!("Take back {amount}")

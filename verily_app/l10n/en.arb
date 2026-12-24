@@ -2667,9 +2667,9 @@
   "@escrowLoadFailed": {
     "description": "Creator's reward card: the server or the network didn't answer. A retry button follows."
   },
-  "escrowRunning": "People can still earn this reward.",
+  "escrowRunning": "This reward is still running.",
   "@escrowRunning": {
-    "description": "Creator's reward card: the reward is funded and has not ended."
+    "description": "Creator's reward card: the reward is funded and has not ended. Every payout may already be taken, so don't say that people can still earn it."
   },
   "escrowTakeBackFrom": "You can take back what's left from {date}. It doesn't come back by itself.",
   "@escrowTakeBackFrom": {
@@ -2806,9 +2806,9 @@
   "@escrowUnsettled": {
     "description": "Creator's reward card: the network couldn't be read after the wallet was asked to send. A button to check again follows."
   },
-  "escrowMissed": "It didn't go through, so no money has moved. You can try again.",
+  "escrowMissed": "We can't see it on the network yet. You can try again.",
   "@escrowMissed": {
-    "description": "Creator's reward card: the network was read for as long as the transaction could still arrive, and it never did."
+    "description": "Creator's reward card: the network was read for about two minutes and doesn't show the transaction. It could still arrive, so don't say that it failed. Trying again is safe."
   },
   "escrowOtherWallet": "That's a different wallet, so nothing was sent. Choose {address}, the one that funded this reward, and try again.",
   "@escrowOtherWallet": {
