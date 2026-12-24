@@ -668,6 +668,43 @@ measures the closest places along the WGS 84 ellipsoid. A local SQLite
 database uses an R*Tree and measures the same way in Rust. The exact
 `latitude` and `longitude` are private columns that only place checks read.
 
+### The map's streets
+
+`GET /api/map/{zoom}/{x}/{y}` answers with the streets, railways, water,
+parks, buildings and place names in one square of the map, as GeoJSON. The
+squares are the usual web map tiles, from zoom 0 to 14. Every feature has a
+`kind`: `water`, `park` and `building` are areas, `river`, `rail`, `path`,
+`minor_road` and `major_road` are lines, and `place` is a point with a `name`
+and a `rank`, where 1 is the most important.
+
+The server fetches vector tiles from a map data service and redraws them as
+that GeoJSON. A phone only ever talks to Verily, so the service never learns
+who looks at the map or from where. The answer is the same for everyone, sets
+no cookie, and never says which actions are nearby. Verily stores nothing about
+who asked for a square, but the address names it, so the request log of a proxy
+or a host can hold it. The smallest square is about 2.4 km across at the
+equator and 1.2 km at 60° north, where a grid cell is about 550 m tall.
+
+| `VERILY_MAP_TILEJSON` | What happens                                                                           |
+| --------------------- | -------------------------------------------------------------------------------------- |
+| unset                 | Tiles come from [OpenFreeMap](https://openfreemap.org), which is free and needs no key |
+| an `https` address    | Tiles come from the service that this TileJSON describes                               |
+| `off`                 | Every square answers `404`, and the map is plain paper with its pins                   |
+
+Your own service must have the
+[OpenMapTiles layers](https://openmaptiles.org/schema/) and serve its tiles
+from the same host as its TileJSON.
+
+OpenFreeMap promises no uptime. The server keeps up to 48 MB of squares in
+memory for a day, and answers `503` for a square that it has not kept while
+the service is down. It leaves a service that failed alone for five seconds.
+Pins do not depend on it. Set your own source before Verily relies on the map.
+
+Every map drawn from these squares must show "© OpenMapTiles" and
+"© OpenStreetMap contributors", with links to
+[OpenMapTiles](https://openmaptiles.org/) and
+[OpenStreetMap's copyright page](https://www.openstreetmap.org/copyright).
+
 ## AI usage without credits
 
 Verily has no credit ledger. Model spend is bounded three ways:
