@@ -45,6 +45,14 @@ impl BudgetError {
 			Self::Unavailable => "verification_budget_unavailable",
 		}
 	}
+
+	/// The refusal that a stored code names.
+	#[must_use]
+	pub fn from_code(code: &str) -> Option<Self> {
+		[Self::Unapproved, Self::Exhausted, Self::Unavailable]
+			.into_iter()
+			.find(|refusal| refusal.code() == code)
+	}
 }
 
 /// What was already reserved when one more call is asked for.
