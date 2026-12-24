@@ -34,6 +34,45 @@ jobs:
       - name: Verify mdt-managed documentation blocks
         run: mdt check
 
+      - name: Install dprint 0.67.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --silent --show-error --location \
+            -o "$tmp/dprint.tgz" \
+            "https://registry.npmjs.org/@dprint/linux-x64-glibc/-/linux-x64-glibc-0.67.2.tgz"
+          got="sha256-$(openssl dgst -sha256 -binary "$tmp/dprint.tgz" | base64)"
+          test "$got" = "sha256-LzFcBgglgyOH9xTS3YYoyZod7atKkiwfPQIW2rcD0JE="
+          tar -xzf "$tmp/dprint.tgz" -C "$tmp"
+          sudo install -m 0755 "$tmp/package/dprint" /usr/local/bin/dprint
+          dprint --version
+
+      # The rest of `lint:format` runs elsewhere: rustfmt in the kit and escrow
+      # jobs, and nixfmt in the commit hook.
+      - name: Check Markdown, TOML, JSON, and YAML formatting
+        run: dprint check
+
+      - name: Install ktlint 1.8.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/ktlint.jar"
+          # Maven Central sometimes turns a shared address away for a moment.
+          curl --fail --silent --show-error --location --retry 5 --retry-delay 5 \
+            -o "$jar" \
+            "https://repo1.maven.org/maven2/com/pinterest/ktlint/ktlint-cli/1.8.0/ktlint-cli-1.8.0-all.jar"
+          got="sha256-$(openssl dgst -sha256 -binary "$jar" | base64)"
+          test "$got" = "sha256-NprSt4n5WgEfgH4fy2kMzvgL180BT9E55zroLcwLrqs="
+
+      # As `lint:native` does. SwiftLint needs a Mac.
+      - name: Lint the Android sources
+        run: |
+          find android verily_attest/android verily_capture/android \
+            \( -name '*.kt' -o -name '*.kts' \) -type f -print0 |
+            xargs -0 java --add-opens=java.base/java.lang=ALL-UNNAMED -jar "$RUNNER_TEMP/ktlint.jar"
+
   kit:
     runs-on: ubuntu-latest
     timeout-minutes: 45

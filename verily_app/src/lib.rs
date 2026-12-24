@@ -8,6 +8,7 @@
 //! [`theme`], which draws with the ink in `verily_ink`.
 
 mod agents;
+mod availability;
 mod chrome;
 mod editor;
 mod external;
@@ -256,9 +257,8 @@ pub fn route(shared: &Shared, navigation: &Navigation) -> Element {
 
 /// Points sign-in, and the operations that run as the signed-in person, at
 /// the server: the page's own origin in the browser, and in a native app the
-/// origin `VERILY_API_ORIGIN` named at build time. A debug build falls back
-/// to the kit server as the iOS Simulator and the Android emulator reach it.
-/// A release build without one says sign-in isn't available.
+/// origin `VERILY_API_ORIGIN` named at build time. A native build without one
+/// says sign-in isn't available.
 pub fn connect() {
 	let config = leptoskit::auth::client::ClientConfig::new();
 	let config = match native_origin() {
@@ -269,18 +269,17 @@ pub fn connect() {
 }
 
 /// The server a native build talks to, if any.
+///
+/// There is no local fallback: the CLI compiles the app's Wasm guest with
+/// optimizations and without debug assertions even inside a debug host, so
+/// nothing here could tell a development build from a release.
 #[must_use]
 pub fn native_origin() -> Option<&'static str> {
-	if !cfg!(feature = "native") {
-		return None;
-	}
-	option_env!("VERILY_API_ORIGIN").or(if !cfg!(debug_assertions) {
-		None
-	} else if cfg!(feature = "android") {
-		Some("http://10.0.2.2:8184")
+	if cfg!(feature = "native") {
+		option_env!("VERILY_API_ORIGIN")
 	} else {
-		Some("http://127.0.0.1:8184")
-	})
+		None
+	}
 }
 
 /// The root a test or a single render mounts, inside a reactive owner:
@@ -419,7 +418,7 @@ mod session_tests {
 
 	use super::*;
 
-	fn signed_in(id: &str) -> PublicSession {
+	pub(crate) fn signed_in(id: &str) -> PublicSession {
 		serde_json::from_value(serde_json::json!({
 			"id": id,
 			"account_id": id,
