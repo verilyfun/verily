@@ -270,18 +270,10 @@ A map has zoom buttons at its top right and links to its data credits at its
 bottom left. Arrow buttons sit under it once it has been moved or zoomed,
 because not every phone can drag it. Zooming keeps the chosen pin where it is.
 
-### Map
-
-Land is warm paper, or dusk at night. Parks are a soft green and water a soft
-blue, both only tints, so the pins stay the loudest things on it. Those two
-colours belong to the map (`verily_ink::MAP`) and to nothing else. Pins and
-circles are place green. A pin stands in the middle of its rounded area, never
-at the exact place, and a hatched circle shows how far off it can be once that
-is larger than the pin.
-
-A map has zoom buttons at its top right and links to its data credits at its
-bottom left. Arrow buttons sit under it once it has been moved or zoomed,
-because not every phone can drag it. Zooming keeps the chosen pin where it is.
+When a creator places a pin, it stays in the middle and the map moves under it,
+so a thumb never covers the spot. An outlined pin means nothing is placed yet;
+a filled one is placed. The hatched circle is then the exact area where proof
+counts, and takes up about half the map.
 
 ### Escrow jar and reward chip
 
