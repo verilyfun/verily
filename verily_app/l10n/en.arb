@@ -215,9 +215,13 @@
   "@editorNewSubtitle": {
     "description": "Breadcrumb under the new-action title."
   },
-  "editorEditSubtitle": "Saving a live action starts its next version",
+  "editorEditSubtitle": "Only you can see this until you publish. After that, its details can't change.",
   "@editorEditSubtitle": {
-    "description": "Breadcrumb under the edit-action title. Live actions keep their rules for attempts already started."
+    "description": "Breadcrumb under the edit-action title while the action is still a draft."
+  },
+  "editorReadOnly": "This action has been published, so its details can't change.",
+  "@editorReadOnly": {
+    "description": "Shown once above a live, paused, or finished action's read-only form, and when the server refuses to save one."
   },
   "editorLoading": "Opening your action…",
   "@editorLoading": {
@@ -959,6 +963,18 @@
   "@editorSaveBeforeFunding": {
     "description": "The wallet can only fund the saved reward terms."
   },
+  "editorSaveBeforePublishing": "Save your changes before you publish.",
+  "@editorSaveBeforePublishing": {
+    "description": "Shown when someone presses Publish with unsaved edits. Only the saved draft can go live."
+  },
+  "editorNotPublished": "This action isn't live, so there's nothing to pause or restart.",
+  "@editorNotPublished": {
+    "description": "Shown when pausing or resuming fails because the action is a draft or has finished."
+  },
+  "editorSafetyHold": "We're reviewing this action for safety, so it can't go live right now.",
+  "@editorSafetyHold": {
+    "description": "Shown when publishing or resuming is refused while a person reviews the action."
+  },
   "editorSave": "Save draft",
   "@editorSave": {
     "description": "Button that saves the action as a private draft."
@@ -984,9 +1000,9 @@
       }
     }
   },
-  "editorPublishConfirmBody": "It goes live for everyone right away. You can pause it later.",
+  "editorPublishConfirmBody": "Everyone will be able to see it, and its details can't change after that. You can pause it at any time.",
   "@editorPublishConfirmBody": {
-    "description": "Body of the publish confirmation dialog."
+    "description": "Body of the publish confirmation. Says nothing about when it opens, because the action can have a later opening date."
   },
   "editorPublishConfirm": "Publish now",
   "@editorPublishConfirm": {
@@ -995,10 +1011,6 @@
   "editorSaved": "Draft saved.",
   "@editorSaved": {
     "description": "Shown after saving a draft."
-  },
-  "editorPublished": "It's live.",
-  "@editorPublished": {
-    "description": "Shown after publishing."
   },
   "editorFundFirst": "Fund the reward to publish this action.",
   "@editorFundFirst": {

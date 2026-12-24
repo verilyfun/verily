@@ -94,6 +94,7 @@ async fn templates_draft_edit_pause_and_spatial_nearby_work() {
 					motion: None,
 					latitude: Some(50.8169),
 					longitude: Some(-0.1367),
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -215,6 +216,7 @@ async fn venue_qr_challenge_redeems_once_and_verifies_attempt() {
 					motion: None,
 					latitude: None,
 					longitude: None,
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -373,6 +375,7 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 					motion: None,
 					latitude: None,
 					longitude: None,
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -683,6 +686,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 				motion: None,
 				latitude: None,
 				longitude: None,
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1301,6 +1305,7 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 				motion: None,
 				latitude: None,
 				longitude: None,
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1617,6 +1622,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 				motion: None,
 				latitude: Some(51.5074),
 				longitude: Some(-0.1278),
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1652,6 +1658,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 				motion: None,
 				latitude: Some(40.7128),
 				longitude: Some(-74.0060),
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1894,6 +1901,7 @@ async fn venue_code_is_single_use_across_participants_with_fresh_windows() {
 				motion: None,
 				latitude: None,
 				longitude: None,
+				..DraftInput::blank()
 			},
 		},
 	)
