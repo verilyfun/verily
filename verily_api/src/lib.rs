@@ -254,11 +254,18 @@ pub struct WalletChallenge {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReviewRow {
 	pub id: String,
+	/// The action's title.
+	pub action: String,
 	pub creator: String,
 	pub requirement: String,
+	/// What the proof has to show for a reviewer to accept it.
+	pub instructions: String,
+	/// The word the person was asked to say in this recording.
+	#[serde(default)]
+	pub spoken_word: Option<String>,
 	pub kind: ProofKind,
 	/// Server-owned reason key, shown with a translated sentence.
-	pub needs_person: bool,
+	pub reason: String,
 	/// Short-lived version-pinned URL minted by the server for reviewers only.
 	#[serde(default)]
 	pub media_review_url: Option<String>,
