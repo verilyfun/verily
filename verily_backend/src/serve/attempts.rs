@@ -46,7 +46,8 @@ use verily_verification::capture::SignatureMode;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
 use verily_verification::key_attestation::KeySecurityLevel;
 use verily_verification::motion;
-use verily_verification::motion::MotionSample;
+use verily_verification::motion::MotionAnalysis;
+use verily_verification::motion::MotionError;
 use verily_verification::ops::OpError;
 use verily_verification::spoken::SpokenChallenge;
 
@@ -58,6 +59,7 @@ use super::catalogue::accepts_proof;
 use super::catalogue::is_open;
 use super::db;
 use super::me;
+use super::measurement;
 use super::moderation::is_action_safety_held;
 use super::name;
 use super::parse_id;
@@ -407,6 +409,7 @@ pub async fn submit_live_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
+		measurement: None,
 		captured_at: now,
 	}
 	.insert(cx.tx())
@@ -594,6 +597,7 @@ pub async fn submit_media_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
+		measurement: None,
 		captured_at: now,
 	}
 	.insert(cx.tx())
@@ -633,14 +637,13 @@ pub async fn submit_media_proof(
 /// What the action's own rule makes of a trace. Without a rule, a person
 /// decides.
 fn motion_decision(
-	samples: &[MotionSample],
-	requirement: &ActionRequirementView,
+	analysis: Option<&Result<MotionAnalysis, MotionError>>,
 ) -> (EvidenceDecisionStatus, &'static str, &'static str) {
-	let Some(rule) = motion_rule_from_requirement(requirement) else {
+	let Some(analysis) = analysis else {
 		let hold = motion::hold_for_review(0);
 		return (hold.status, hold.reason_code, hold.summary);
 	};
-	match motion::analyze(samples, &rule) {
+	match analysis {
 		Ok(analysis) if analysis.accepted => (
 			EvidenceDecisionStatus::Accepted,
 			analysis.reason_code,
@@ -702,6 +705,15 @@ pub async fn submit_motion_proof(
 	window.sha256_digest = Some(digest.clone());
 	window.save(cx.tx()).await.map_err(db)?;
 
+	let rule = motion_rule_from_requirement(&requirement);
+	let analysis = rule.map(|rule| motion::analyze(&samples, &rule));
+	let measurement = rule
+		.zip(
+			analysis
+				.as_ref()
+				.and_then(|analysis| analysis.as_ref().ok()),
+		)
+		.and_then(|(rule, analysis)| measurement::to_stored(&measurement::motion(&rule, analysis)));
 	let evidence = NewEvidence {
 		attempt_id: attempt.id,
 		requirement_key,
@@ -717,13 +729,14 @@ pub async fn submit_motion_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
+		measurement,
 		captured_at: now,
 	}
 	.insert(cx.tx())
 	.await
 	.map_err(db)?;
 
-	let (status, reason_code, summary) = motion_decision(&samples, &requirement);
+	let (status, reason_code, summary) = motion_decision(analysis.as_ref());
 	record_decision(
 		cx.tx(),
 		evidence.id,
@@ -784,6 +797,7 @@ pub async fn submit_qr_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
+		measurement: None,
 		captured_at: now,
 	}
 	.insert(cx.tx())
@@ -922,6 +936,12 @@ pub async fn submit_location_proof(
 	let previous =
 		previous_location_observation(cx.tx(), participant, (latitude, longitude)).await?;
 
+	let measured = target_coords
+		.zip(radius_meters.filter(|radius| *radius > 0.0))
+		.map(|(target, radius)| {
+			let distance = super::catalogue::meters_between((latitude, longitude), target);
+			(distance, radius)
+		});
 	let evidence = NewEvidence {
 		attempt_id: attempt.id,
 		requirement_key,
@@ -937,15 +957,17 @@ pub async fn submit_location_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
+		measurement: measured.and_then(|(distance, radius)| {
+			measurement::to_stored(&measurement::place(distance, radius, accuracy_meters))
+		}),
 		captured_at,
 	}
 	.insert(cx.tx())
 	.await
 	.map_err(db)?;
 
-	match (target_coords, radius_meters) {
-		(Some(target), Some(radius)) if radius > 0.0 => {
-			let distance_meters = super::catalogue::meters_between((latitude, longitude), target);
+	match measured {
+		Some((distance_meters, radius)) => {
 			let obs = verily_verification::location::Observation {
 				accuracy_meters,
 				captured_at,
@@ -971,7 +993,7 @@ pub async fn submit_location_proof(
 			)
 			.await?;
 		}
-		_ => {
+		None => {
 			record_decision(
 				cx.tx(),
 				evidence.id,

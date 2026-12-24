@@ -266,6 +266,10 @@ pub struct ReviewRow {
 	pub kind: ProofKind,
 	/// Server-owned reason key, shown with a translated sentence.
 	pub reason: String,
+	/// What Verily measured. Without a recording to open, this is all a
+	/// reviewer has to decide by.
+	#[serde(default)]
+	pub measured: Option<ProofMeasurement>,
 	/// Short-lived version-pinned URL minted by the server for reviewers only.
 	#[serde(default)]
 	pub media_review_url: Option<String>,
@@ -281,6 +285,44 @@ impl std::fmt::Debug for ReviewRow {
 			.field("kind", &self.kind)
 			.finish_non_exhaustive()
 	}
+}
+
+/// What Verily measured in one proof. It holds no coordinates, no model and no
+/// confidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProofMeasurement {
+	/// A check-in, measured from the middle of the place.
+	Place {
+		distance_meters: u32,
+		radius_meters: u32,
+		/// How exact the phone said its position was.
+		accuracy_meters: u32,
+	},
+	/// Turns, shakes or tosses that Verily counted in the sensor trace.
+	Repetitions {
+		counted: u32,
+		wanted: u32,
+		seconds: u32,
+	},
+	Stillness {
+		steady: bool,
+		seconds: u32,
+	},
+	/// A photo or recording that a check on the server looked at.
+	Media {
+		/// `None` for a photo.
+		#[serde(default)]
+		seconds: Option<u32>,
+		#[serde(default)]
+		shortest_seconds: Option<u32>,
+		#[serde(default)]
+		longest_seconds: Option<u32>,
+		/// What the check looked or listened for, from Verily's own list.
+		task: QuickTask,
+		label: String,
+		found: bool,
+	},
 }
 
 /// A creator's draft or live action.

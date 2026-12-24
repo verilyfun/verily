@@ -1132,6 +1132,7 @@ async fn busy(world: &World, person: &Person, action: &str) {
 			capture_public_key: None,
 			capture_key_id: None,
 			capture_key_storage: None,
+			measurement: None,
 			captured_at: Utc::now(),
 		}
 		.insert(&db)

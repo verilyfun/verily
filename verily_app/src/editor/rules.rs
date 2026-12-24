@@ -2,6 +2,8 @@
 //! in the form, but only selected proofs are sent to the server.
 mod labels;
 
+pub(crate) use labels::check_name;
+
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::RwSignal;

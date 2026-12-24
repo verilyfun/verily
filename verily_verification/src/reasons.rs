@@ -57,9 +57,9 @@ pub fn public_review_reason(code: &str) -> &'static str {
 		| "verification_budget_exhausted"
 		| "verification_budget_unavailable"
 		| "media_verifier_retry_exhausted" => "verifier_unavailable",
-		// A model accepted what the server's own replay did not find.
-		"local_check_not_matched"
-		| "media_confidence_below_threshold"
+		"media_duration_out_of_range" => "recording_length",
+		"local_check_not_matched" => "local_check_missed",
+		"media_confidence_below_threshold"
 		| "media_verifier_uncertain"
 		| "media_council_no_consensus" => "low_confidence",
 		_ => "needs_review",
@@ -123,6 +123,13 @@ mod tests {
 		assert_eq!(
 			public_review_reason("media_prompt_injection_detected"),
 			"security_review"
+		);
+		assert_eq!(
+			[
+				public_review_reason("local_check_not_matched"),
+				public_review_reason("media_duration_out_of_range"),
+			],
+			["local_check_missed", "recording_length"]
 		);
 		assert!(
 			!public_decision_reason(Some("openrouter-model-council"), None).contains("openrouter")

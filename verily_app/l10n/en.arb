@@ -3979,6 +3979,122 @@
       }
     }
   },
+  "reviewMeasuredTitle": "What Verily measured",
+  "@reviewMeasuredTitle": {
+    "description": "Heading over the sentences that say what the server measured in a proof."
+  },
+  "reviewMeasuredPlace": "The check-in was {distance} from the middle of the place. The action allows {radius}.",
+  "@reviewMeasuredPlace": {
+    "description": "How far a check-in was from its place. distance and radius are unitMeters or unitKilometers.",
+    "placeholders": {
+      "distance": {
+        "type": "String"
+      },
+      "radius": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredAccuracy": "The phone gave its position to within {accuracy}.",
+  "@reviewMeasuredAccuracy": {
+    "description": "How exact the phone said its position was. accuracy is unitMeters or unitKilometers.",
+    "placeholders": {
+      "accuracy": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredCode": "The venue code was right. It can't be used again.",
+  "@reviewMeasuredCode": {
+    "description": "Shown to a reviewer for a venue code proof."
+  },
+  "reviewMeasuredApp": "The App confirmed this.",
+  "@reviewMeasuredApp": {
+    "description": "Shown to a reviewer for proof that a connected App confirmed."
+  },
+  "reviewMeasuredRepetitions": "Verily counted {counted} of {wanted} movements in {seconds, plural, =1{1 second} other{{seconds} seconds}}.",
+  "@reviewMeasuredRepetitions": {
+    "description": "Turns, shakes or tosses counted in the sensor trace, for a reviewer.",
+    "placeholders": {
+      "counted": {
+        "type": "int"
+      },
+      "seconds": {
+        "type": "int"
+      },
+      "wanted": {
+        "type": "int"
+      }
+    }
+  },
+  "reviewMeasuredSteady": "{seconds, plural, =1{The phone was held steady for 1 second.} other{The phone was held steady for {seconds} seconds.}}",
+  "@reviewMeasuredSteady": {
+    "description": "Shown to a reviewer for a hold-still proof that stayed steady.",
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
+  "reviewMeasuredUnsteady": "The phone moved too much to count as held still.",
+  "@reviewMeasuredUnsteady": {
+    "description": "Shown to a reviewer for a hold-still proof that moved."
+  },
+  "reviewMeasuredFound": "Verily's check found “{label}”.",
+  "@reviewMeasuredFound": {
+    "description": "The automatic check matched. label is one of the localCheck names.",
+    "placeholders": {
+      "label": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredNotFound": "Verily's check didn't find “{label}”.",
+  "@reviewMeasuredNotFound": {
+    "description": "The automatic check did not match. label is one of the localCheck names.",
+    "placeholders": {
+      "label": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredLength": "{seconds, plural, =1{The recording runs 1 second.} other{The recording runs {seconds} seconds.}} The action asks for {shortest} to {longest}.",
+  "@reviewMeasuredLength": {
+    "description": "How long a recording is, next to the seconds that the action allows.",
+    "placeholders": {
+      "longest": {
+        "type": "int"
+      },
+      "seconds": {
+        "type": "int"
+      },
+      "shortest": {
+        "type": "int"
+      }
+    }
+  },
+  "reviewMeasuredNothing": "Verily has no measurement for this proof.",
+  "@reviewMeasuredNothing": {
+    "description": "Shown to a reviewer when a proof can't be opened and nothing was measured."
+  },
+  "unitMeters": "{meters} m",
+  "@unitMeters": {
+    "description": "A distance in meters.",
+    "placeholders": {
+      "meters": {
+        "type": "int"
+      }
+    }
+  },
+  "unitKilometers": "{km} km",
+  "@unitKilometers": {
+    "description": "A distance in kilometers, with one decimal.",
+    "placeholders": {
+      "km": {
+        "type": "String"
+      }
+    }
+  },
   "reviewMediaExpires": "Private link. It expires five minutes after loading.",
   "@reviewMediaExpires": {
     "description": "Explains that evidence links are short-lived."
@@ -6479,6 +6595,14 @@
   "reviewReasonLocalCheck": "Quick check didn't run",
   "@reviewReasonLocalCheck": {
     "description": "Review queue category local_check_unavailable."
+  },
+  "reviewReasonLocalCheckMissed": "Automatic check found no match",
+  "@reviewReasonLocalCheckMissed": {
+    "description": "Review queue category local_check_missed."
+  },
+  "reviewReasonRecordingLength": "Recording too short or too long",
+  "@reviewReasonRecordingLength": {
+    "description": "Review queue category recording_length."
   },
   "reviewReasonVerifier": "Automatic check unavailable",
   "@reviewReasonVerifier": {

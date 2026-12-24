@@ -13,6 +13,8 @@ use serde_json::Value;
 use serde_json::json;
 use support::*;
 use verily_api::AttemptStatus;
+use verily_api::ProofMeasurement;
+use verily_api::QuickTask;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CompleteAttempt;
@@ -299,6 +301,30 @@ async fn a_match_in_a_recording_of_the_wrong_length_waits_for_a_person() {
 		assert_eq!(
 			scene.decision().await,
 			decided("mediapipe-local-check", reason, status)
+		);
+		if status == "accepted" {
+			continue;
+		}
+		// The reviewer reads why, next to what the action asked for.
+		assert_eq!(scene.status().await, AttemptStatus::PendingReview);
+		let rex = scene.world.person("rex@example.com").await;
+		scene.world.grant_reviewer(&rex).await;
+		let queue = scene
+			.world
+			.call(&rex.identity, ListReviewQueue {})
+			.await
+			.unwrap();
+		assert_eq!(queue[0].reason, "recording_length");
+		assert_eq!(
+			queue[0].measured,
+			Some(ProofMeasurement::Media {
+				seconds: Some(u32::try_from((millis + 500) / 1000).unwrap()),
+				shortest_seconds: Some(8),
+				longest_seconds: Some(30),
+				task: QuickTask::Sound,
+				label: "Clapping".into(),
+				found: true,
+			})
 		);
 	}
 }

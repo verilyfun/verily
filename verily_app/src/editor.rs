@@ -8,6 +8,8 @@ mod rules;
 mod schedule;
 mod venue_code;
 
+pub(crate) use rules::check_name;
+
 use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::FocusRequest;

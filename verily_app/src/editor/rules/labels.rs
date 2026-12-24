@@ -2,6 +2,15 @@
 use crate::l10n::use_l10n;
 use crate::model::QuickTask;
 
+/// The name people see for a label. One that this app doesn't know yet, such as
+/// a label a newer server added, is shown as the server wrote it.
+pub(crate) fn check_name(task: QuickTask, label: &str) -> String {
+	options(task)
+		.into_iter()
+		.find(|(known, _)| *known == label)
+		.map_or_else(|| label.replace('_', " "), |(_, name)| name.to_owned())
+}
+
 pub(super) fn options(task: QuickTask) -> Vec<(&'static str, &'static str)> {
 	let l = use_l10n();
 	match task {

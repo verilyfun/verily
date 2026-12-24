@@ -225,10 +225,13 @@ fn review_card(
 		"location_review" => l10n.review_reason_location(),
 		"abuse_review" => l10n.review_reason_abuse(),
 		"local_check_unavailable" => l10n.review_reason_local_check(),
+		"local_check_missed" => l10n.review_reason_local_check_missed(),
+		"recording_length" => l10n.review_reason_recording_length(),
 		"verifier_unavailable" => l10n.review_reason_verifier(),
 		"low_confidence" => l10n.review_reason_low_confidence(),
 		_ => l10n.review_reason_needs_person(),
 	};
+	let measured = crate::measured::sentences(row.kind, row.measured.as_ref());
 	let media = media_tag(row.kind);
 	let link = row
 		.media_review_url
@@ -293,6 +296,12 @@ fn review_card(
 					)
 					.child(chrome::Muted(l10n.review_reason_label(reason))),
 			)
+			.with((!measured.is_empty()).then(|| {
+				View()
+					.class("flex flex-col gap-1")
+					.child(chrome::Label(l10n.review_measured_title()))
+					.children(measured.into_iter().map(chrome::Body))
+			}))
 			.with(media.map(|_| media_view(&row, link, kind, inspection, mounted, reload)))
 			.with(Show(can_decide, move || {
 				View()
@@ -794,6 +803,7 @@ mod tests {
 			spoken_word: (kind == ProofKind::Audio).then(|| "lantern".into()),
 			kind,
 			reason: "challenge_word_unclear".into(),
+			measured: None,
 			media_review_url: linked
 				.then(|| "https://example.invalid/?versionId=private-version".into()),
 			media_expires_at_ms: linked.then_some(i64::MAX),
@@ -870,6 +880,16 @@ mod tests {
 			assert!(audio.contains(text), "{text}");
 		}
 		assert!(!card(ProofKind::Photo, true).tree().contains("Listen for"));
+	}
+
+	#[test]
+	fn proof_that_cannot_be_opened_says_what_was_measured() {
+		let code = card(ProofKind::VenueCode, false).tree();
+		assert!(code.contains("What Verily measured"));
+		assert!(code.contains("The venue code was right."));
+		// A recording speaks for itself until the server measured something.
+		let video = card(ProofKind::Video, true).tree();
+		assert!(!video.contains("What Verily measured"));
 	}
 
 	#[test]
