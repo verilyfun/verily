@@ -126,9 +126,9 @@ sleep = "never"
 
 [cloud.environments.staging]
 size = "l"
-min = 1
+min = 0
 max = 1
-sleep = "never"
+sleep = "when-idle"
 
 # A capitalized function that returns a view is a component, so it carries
 # `#[component]`. `lk lint` denies a missing attribute.

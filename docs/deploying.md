@@ -144,5 +144,6 @@ yourself. Take one before a risky migration.
 - `lk cloud deploy` refuses to upload files named like secrets.
   [`.leptoskitignore`](../.leptoskitignore) names the public test certificates
   and the example environment file that it would otherwise stop at.
-- One replica runs at all times (`min = 1`, `sleep = "never"`), because the
-  background jobs that check proofs run inside the server.
+- Production keeps one replica awake (`min = 1`, `sleep = "never"`), because the
+  background jobs that check proofs run inside the server. Staging sleeps when
+  idle, so its jobs run only while somebody uses it.
