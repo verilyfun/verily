@@ -291,6 +291,7 @@ async fn milestones_require_one_active_owned_app_and_pull_requires_a_webhook() {
 				PublishAction {
 					action_id: saved.id.unwrap(),
 					revision: saved.revision.unwrap(),
+					with_reward: false,
 				},
 			)
 			.await,

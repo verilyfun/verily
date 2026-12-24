@@ -3175,6 +3175,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Publish “{title}”?`
 	fn editor_publish_confirm_title(&self, title: &str) -> String;
+	/// In the publish confirmation of a draft whose reward is in escrow and still on offer.
+	///
+	/// `It goes live with its reward.`
+	fn editor_publish_with_reward(&self) -> &'static str;
+	/// In the publish confirmation of a draft whose funded reward has ended.
+	///
+	/// `Its reward has ended, so it goes live without one.`
+	fn editor_publish_without_reward(&self) -> &'static str;
 	/// Button on a photo, video, or audio proof in the action editor.
 	///
 	/// `Add a quick check`
@@ -3343,6 +3351,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Give it at least an hour.`
 	fn editor_reward_end_too_soon(&self) -> &'static str;
+	/// Under the reward terms of an action whose funded reward has ended.
+	///
+	/// `This reward has ended, so nobody can earn it any more.`
+	fn editor_reward_ended(&self) -> &'static str;
+	/// Shown when publishing is refused because the reward ended after the creator confirmed it.
+	///
+	/// `The reward ended before this went live, so it wasn't published. You can still publish it without a reward.`
+	fn editor_reward_ended_unpublished(&self) -> &'static str;
 	/// Label of the reward end date.
 	///
 	/// `Payouts end (UTC)`
@@ -8625,6 +8641,12 @@ impl Messages for En {
 	fn editor_publish_confirm_title(&self, title: &str) -> String {
 		format!("Publish “{title}”?")
 	}
+	fn editor_publish_with_reward(&self) -> &'static str {
+		"It goes live with its reward."
+	}
+	fn editor_publish_without_reward(&self) -> &'static str {
+		"Its reward has ended, so it goes live without one."
+	}
 	fn editor_quick_check_add(&self) -> &'static str {
 		"Add a quick check"
 	}
@@ -8754,6 +8776,12 @@ impl Messages for En {
 	}
 	fn editor_reward_end_too_soon(&self) -> &'static str {
 		"Give it at least an hour."
+	}
+	fn editor_reward_ended(&self) -> &'static str {
+		"This reward has ended, so nobody can earn it any more."
+	}
+	fn editor_reward_ended_unpublished(&self) -> &'static str {
+		"The reward ended before this went live, so it wasn't published. You can still publish it without a reward."
 	}
 	fn editor_reward_ends_label(&self) -> &'static str {
 		"Payouts end (UTC)"

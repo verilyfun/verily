@@ -87,6 +87,7 @@ pub(super) fn refusal(code: &str, rewarded: bool, l10n: &L10n) -> Option<&'stati
 		"rewardTermsLocked" if rewarded => l10n.editor_reward_locked(),
 		"rewardTermsLocked" => l10n.editor_read_only(),
 		"revisionConflict" => l10n.editor_changed_unpublished(),
+		"poolEnded" => l10n.editor_reward_ended_unpublished(),
 		"actionNotPublished" => l10n.editor_not_published(),
 		"safetyHold" => l10n.editor_safety_hold(),
 		_ => return None,
@@ -120,18 +121,26 @@ pub(super) fn outdated(on_load: impl Fn() + Send + Sync + 'static) -> Element {
 	.role(Role::Alert)
 }
 
-/// Asks once before an action goes live, in place of the buttons.
+/// Asks once before an action goes live, in place of the buttons. A draft that
+/// was funded says whether its reward is still on offer.
 pub(super) fn confirmation(
 	title: &str,
+	funding: Option<DraftFunding>,
 	busy: bool,
 	on_cancel: impl Fn() + Send + Sync + 'static,
 	on_publish: impl Fn() + Send + Sync + 'static,
 ) -> Element {
 	let l10n = use_l10n();
+	let reward = match funding {
+		Some(DraftFunding::Locked) => Some(l10n.editor_publish_with_reward()),
+		Some(DraftFunding::Ended) => Some(l10n.editor_publish_without_reward()),
+		_ => None,
+	};
 	chrome::Card(
 		232,
 		Fragment::new()
 			.with(chrome::Title(l10n.editor_publish_confirm_title(title)))
+			.with(reward.map(chrome::Body))
 			.with(chrome::Body(l10n.editor_publish_confirm_body()))
 			.with(chrome::Quiet(l10n.dialog_cancel(), on_cancel, busy, 233))
 			.with(chrome::Primary(
@@ -525,6 +534,58 @@ pub(super) mod tests {
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows(CONFIRM), 1);
 		assert_eq!(screen.shows(L10n::new(&[]).editor_fund_first()), 0);
+	}
+
+	const WITH: &str = "It goes live with its reward.";
+	const WITHOUT: &str = "Its reward has ended, so it goes live without one.";
+
+	#[test]
+	fn publishing_says_whether_it_was_confirmed_with_a_reward() {
+		for (draft, with, without) in [
+			(action(DraftStatus::Draft), 0, 0),
+			(rewarded(DraftFunding::Locked), 1, 0),
+			(rewarded(DraftFunding::Ended), 0, 1),
+		] {
+			let mut screen = Screen::editing(draft);
+			screen.settle();
+			screen.press(PUBLISH);
+			assert_eq!([screen.shows(WITH), screen.shows(WITHOUT)], [with, without]);
+			screen.press("Publish now");
+			screen.settle();
+			assert_eq!(sent::<PublishAction>().with_reward, with == 1);
+		}
+		// Bringing a paused action back asks nothing about its reward.
+		let mut screen = Screen::editing(DraftInput {
+			status: DraftStatus::Paused,
+			..rewarded(DraftFunding::Ended)
+		});
+		screen.press(PUBLISH);
+		assert_eq!(screen.shows(CONFIRM), 1);
+		assert_eq!(screen.shows(WITHOUT), 0);
+	}
+
+	#[test]
+	fn a_reward_that_ended_after_she_confirmed_is_said_before_anything_goes_live() {
+		let l10n = L10n::new(&[]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::Locked));
+		screen.settle();
+		screen.press(PUBLISH);
+		server_answers::<PublishAction>(Err(refused("poolEnded")));
+		screen.press("Publish now");
+		screen.settle();
+		let ended = "The reward ended before this went live, so it wasn't published. You can still publish it without a reward.";
+		assert_eq!(screen.shows(ended), 1);
+		assert_eq!(screen.buttons(&["Publish now", PUBLISH]), [0, 1]);
+		assert!(asked_again(&screen));
+
+		screen.later(rewarded(DraftFunding::Ended));
+		assert_eq!(screen.shows(ended), 1);
+		let over = "This reward has ended, so nobody can earn it any more.";
+		assert_eq!(screen.shows(over), 1);
+		assert_eq!(screen.shows(l10n.editor_reward_locked()), 0);
+		assert_eq!(screen.buttons(&[l10n.hub_fund()]), [0]);
+		screen.press(PUBLISH);
+		assert_eq!([screen.shows(WITH), screen.shows(WITHOUT)], [0, 1]);
 	}
 
 	/// Presses Fund on the saved draft, and hands back how its wallet answers.

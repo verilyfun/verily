@@ -356,7 +356,7 @@ pub async fn get_draft(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Draf
 	stored_draft(cx.db(), &backend.rewards, &action).await
 }
 
-async fn stored_draft(
+pub(super) async fn stored_draft(
 	connection: &impl Read,
 	rewards: &Rewards,
 	action: &ActionRow,
@@ -641,10 +641,15 @@ async fn save_place(
 /// read. A rewarded draft publishes only
 /// once `verily_rewards` has read its escrow from chain state; until then the
 /// answer is "not published, not funded", and nothing changes.
+///
+/// `with_reward` is what they confirmed. A draft goes live only if that's still
+/// true: `poolEnded` when its reward has ended since. A repeated request and a
+/// paused action publish nothing new, so neither is asked.
 pub async fn publish_action(
 	cx: &rpc::MutationCx,
 	action_id: String,
 	revision: i64,
+	with_reward: bool,
 ) -> rpc::Result<PublishOutcome> {
 	let creator = me(cx.context())?;
 	let backend = backend(cx.context())?;
@@ -652,6 +657,7 @@ pub async fn publish_action(
 	let action = owned_action(cx.tx(), creator, parse_id(&action_id)?).await?;
 	require_not_held(cx.tx(), action.id).await?;
 	proof_rules::authorize_stored(cx.tx(), creator, &action).await?;
+	let draft = action.status == name(&ActionDefinitionStatus::Draft);
 	match store::publish_action(
 		cx.tx(),
 		&backend.rewards,
@@ -663,6 +669,14 @@ pub async fn publish_action(
 	{
 		Ok(published) => {
 			let (rewarded, funded) = reward_state(&published, Utc::now());
+			// An error rolls the publishing back.
+			if draft && with_reward != funded {
+				return Err(if with_reward {
+					rpc::Error::invalid("poolEnded")
+				} else {
+					rpc::Error::conflict("revisionConflict")
+				});
+			}
 			Ok(PublishOutcome {
 				published: published.status == ActionDefinitionStatus::Active,
 				rewarded,

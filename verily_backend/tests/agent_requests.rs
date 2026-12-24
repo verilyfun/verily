@@ -45,6 +45,7 @@ use verily_app::ops::GetDraft;
 use verily_app::ops::ListAgentRequests;
 use verily_app::ops::ListMyActions;
 use verily_app::ops::PauseAction;
+use verily_app::ops::PublishAction;
 use verily_app::ops::ReportContent;
 use verily_app::ops::SaveAction;
 use verily_app::ops::UpdateApp;
@@ -676,6 +677,134 @@ async fn an_edit_is_out_of_date_once_the_reward_is_being_funded() {
 	assert_eq!(world.actions().await[0].title, before[0].title);
 	let refusal = world.refusal(&ada, "propose_draft_edit", edit).await;
 	assert!(refusal.contains("being funded"), "{refusal}");
+}
+
+/// Moves the reward of `action` on, as its escrow, its creator or time would.
+async fn change_pool(world: &World, action: &str, change: impl FnOnce(&mut RewardPoolRow)) {
+	let db = world.app.db.system("move a reward on in a test");
+	let action = Id::<ActionRow>::from_uuid(action.parse().unwrap());
+	let mut pool = RewardPoolRow::query()
+		.filter(|pool| pool.action_id.eq(action))
+		.one(&db)
+		.await
+		.unwrap();
+	change(&mut pool);
+	pool.save(&db).await.unwrap();
+}
+
+fn funded(pool: &mut RewardPoolRow) {
+	"funded".clone_into(&mut pool.status);
+}
+
+/// The two ways a funded reward is over. Time writes nothing down.
+const OVER: [fn(&mut RewardPoolRow); 2] = [
+	|pool| "ended".clone_into(&mut pool.status),
+	|pool| pool.expires_at = Utc::now() - Duration::seconds(1),
+];
+
+/// A rewarded draft that waits for its creator's wallet.
+async fn rewarded_draft(world: &World, person: &Person, phone: &mut IPhone) -> String {
+	let example = guide_example(world, person).await;
+	let proposed = world.tool(person, "propose_new_action", example).await;
+	let saved = world.approve(person, phone, &request_id(&proposed)).await;
+	assert_eq!(saved.outcome, Some(AgentRequestOutcome::NeedsFunding));
+	saved.action_id.unwrap()
+}
+
+#[tokio::test]
+async fn an_edit_with_an_unfunded_reward_is_saved_and_still_needs_funding() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let action = rewarded_draft(&world, &ada, &mut iphone).await;
+	let mine = world
+		.tool(&ada, "get_my_action", json!({"action_id":action}))
+		.await;
+	let mut edited = mine["draft"].clone();
+	edited["title"] = json!("Better words");
+	let edit = json!({
+		"action_id":action, "revision":mine["revision"], "draft":edited, "publish":true
+	});
+	let proposed = world.tool(&ada, "propose_draft_edit", edit).await;
+	assert_eq!(proposed["after_confirming"], "needs_funding");
+	let saved = world
+		.approve(&ada, &mut iphone, &request_id(&proposed))
+		.await;
+	assert_eq!(saved.outcome, Some(AgentRequestOutcome::NeedsFunding));
+	let row = world.actions().await.remove(0);
+	assert_eq!(
+		(row.title.as_str(), row.status.as_str()),
+		("Better words", "draft")
+	);
+}
+
+#[tokio::test]
+async fn a_funded_draft_goes_live_with_its_reward() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let action = rewarded_draft(&world, &ada, &mut iphone).await;
+	change_pool(&world, &action, funded).await;
+	let publish = json!({"action_id":action});
+	let proposed = world.tool(&ada, "propose_publish", publish.clone()).await;
+	assert_eq!(proposed["after_confirming"], "published");
+	let done = world
+		.approve(&ada, &mut iphone, &request_id(&proposed))
+		.await;
+	assert_eq!(done.outcome, Some(AgentRequestOutcome::Published));
+	let open = world.tool(&ada, "get_open_action", publish).await;
+	assert_eq!(open["reward"], "2.5 USDC");
+}
+
+#[tokio::test]
+async fn an_agent_never_asks_to_publish_a_draft_whose_reward_has_ended() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	for end in OVER {
+		let action = rewarded_draft(&world, &ada, &mut iphone).await;
+		change_pool(&world, &action, funded).await;
+		change_pool(&world, &action, end).await;
+		let asked = world.stored_requests().await.len();
+		let publish = json!({"action_id":action});
+		let refusal = world.refusal(&ada, "propose_publish", publish).await;
+		assert!(refusal.contains("reward has ended"), "{refusal}");
+		assert_eq!(world.stored_requests().await.len(), asked);
+
+		// She can, once the app has told her that it pays nothing.
+		let publish = PublishAction {
+			action_id: action,
+			revision: 1,
+			with_reward: false,
+		};
+		assert!(world.app(&ada, publish).await.unwrap().published);
+	}
+}
+
+#[tokio::test]
+async fn a_reward_that_ends_while_a_request_waits_closes_it() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	for end in OVER {
+		let action = rewarded_draft(&world, &ada, &mut iphone).await;
+		change_pool(&world, &action, funded).await;
+		let publish = json!({"action_id":action});
+		let proposed = world.tool(&ada, "propose_publish", publish.clone()).await;
+		let id = request_id(&proposed);
+		let confirmation = world.begin(&ada, &id).await;
+		change_pool(&world, &action, end).await;
+
+		let approval = iphone.confirm(&confirmation);
+		let closed = world.confirm(&ada, &confirmation, approval).await.unwrap();
+		assert_eq!(closed.status, AgentRequestStatus::Outdated);
+		assert_eq!(closed.outcome, None);
+		assert_eq!(world.status(&ada, &id).await, AgentRequestStatus::Outdated);
+		let rows = world.actions().await;
+		assert!(rows.iter().all(|row| row.status == "draft"));
+		let refusal = world.refusal(&ada, "propose_publish", publish).await;
+		assert!(refusal.contains("reward has ended"), "{refusal}");
+	}
 }
 
 #[tokio::test]

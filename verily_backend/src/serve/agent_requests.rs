@@ -31,6 +31,7 @@ use verily_api::AgentConfirmation;
 use verily_api::AgentRequestOutcome;
 use verily_api::AgentRequestStatus;
 use verily_api::AgentRequestView;
+use verily_api::DraftFunding;
 use verily_api::DraftInput;
 use verily_api::PhoneApproval;
 use verily_api::PublishOutcome;
@@ -156,7 +157,7 @@ pub async fn confirm_agent_request(
 	if !change.is_complete() {
 		return Err(rpc::Error::invalid("incompleteChange"));
 	}
-	if is_outdated(cx.tx(), account, &change).await? || is_locked(cx.tx(), &change).await? {
+	if is_outdated(cx, account, &change).await? || is_locked(cx.tx(), &change).await? {
 		close(cx, &row, OUTDATED, now).await?;
 		OUTDATED.clone_into(&mut row.status);
 		return view(&row, now);
@@ -325,7 +326,7 @@ impl rpc::Operation for Rehearse {
 		{
 			return Err(rpc::Error::invalid("incompleteChange"));
 		}
-		if is_outdated(cx.tx(), account, &self.change).await? {
+		if is_outdated(cx, account, &self.change).await? {
 			return Err(rpc::Error::conflict("revisionConflict"));
 		}
 		let applied = apply(cx, self.change).await?;
@@ -473,8 +474,17 @@ async fn apply(cx: &rpc::MutationCx, change: AgentChange) -> rpc::Result<Applied
 		AgentChange::Publish {
 			action_id,
 			revision,
+			draft,
 			..
-		} => publish_draft(cx, action_id, revision).await,
+		} => {
+			let funding = funding(&draft);
+			// Going live without the reward it was given is for its creator to
+			// decide, in the app.
+			if funding == DraftFunding::Ended {
+				return Err(rpc::Error::invalid("poolEnded"));
+			}
+			publish_draft(cx, action_id, revision, funding == DraftFunding::Locked).await
+		}
 		AgentChange::Pause { action_id, .. } => {
 			let row = catalogue::pause_action(cx, action_id, true).await?;
 			Ok(Applied {
@@ -492,6 +502,15 @@ async fn apply(cx: &rpc::MutationCx, change: AgentChange) -> rpc::Result<Applied
 	}
 }
 
+/// Where a draft's reward stood when it was read.
+fn funding(draft: &DraftInput) -> DraftFunding {
+	draft
+		.schedule
+		.as_ref()
+		.map(|schedule| schedule.funding)
+		.unwrap_or_default()
+}
+
 async fn save(
 	cx: &rpc::MutationCx,
 	draft: verily_api::DraftInput,
@@ -499,7 +518,8 @@ async fn save(
 ) -> rpc::Result<Applied> {
 	let saved = catalogue::save_action(cx, draft).await?;
 	if publish {
-		return publish_draft(cx, saved.id, saved.revision).await;
+		// Nobody can have funded the terms that were just saved.
+		return publish_draft(cx, saved.id, saved.revision, false).await;
 	}
 	Ok(Applied {
 		action_id: saved.id,
@@ -513,9 +533,10 @@ async fn publish_draft(
 	cx: &rpc::MutationCx,
 	action_id: String,
 	revision: i64,
+	with_reward: bool,
 ) -> rpc::Result<Applied> {
 	let outcome: PublishOutcome =
-		catalogue::publish_action(cx, action_id.clone(), revision).await?;
+		catalogue::publish_action(cx, action_id.clone(), revision, with_reward).await?;
 	Ok(Applied {
 		action_id,
 		outcome: if outcome.is_live() {
@@ -526,18 +547,18 @@ async fn publish_draft(
 	})
 }
 
-/// Whether the action, or the App that checks its proof, moved on after the
-/// agent asked. The person would otherwise confirm something other than what
-/// they are being shown.
+/// Whether the action, its reward, or the App that checks its proof, moved on
+/// after the agent asked. The person would otherwise confirm something other
+/// than what they are being shown.
 async fn is_outdated(
-	connection: &impl Read,
+	cx: &rpc::MutationCx,
 	account: Id<AuthAccount>,
 	change: &AgentChange,
 ) -> rpc::Result<bool> {
 	if let (Some(app), Some(shown)) = (
 		change.draft().and_then(DraftInput::app_id),
 		change.app_name(),
-	) && own_app_name(connection, account, app).await? != shown
+	) && own_app_name(cx.tx(), account, app).await? != shown
 	{
 		return Ok(true);
 	}
@@ -556,9 +577,19 @@ async fn is_outdated(
 		AgentChange::Pause { action_id, .. } => (action_id, None, ActionDefinitionStatus::Active),
 		AgentChange::Resume { action_id, .. } => (action_id, None, ActionDefinitionStatus::Paused),
 	};
-	let action = owned_action(connection, account, parse_id(action_id)?).await?;
-	Ok(action.status != name(&expected)
-		|| revision.is_some_and(|revision| action.revision != revision))
+	let action = owned_action(cx.tx(), account, parse_id(action_id)?).await?;
+	if action.status != name(&expected)
+		|| revision.is_some_and(|revision| action.revision != revision)
+	{
+		return Ok(true);
+	}
+	// Funding a reward changes no revision, and time alone can end one.
+	let AgentChange::Publish { draft: shown, .. } = change else {
+		return Ok(false);
+	};
+	let rewards = &backend(cx.context())?.rewards;
+	let now = catalogue::stored_draft(cx.tx(), rewards, &action).await?;
+	Ok(funding(&now) != funding(shown))
 }
 
 /// Whether the person began funding the draft's reward, which locks the draft

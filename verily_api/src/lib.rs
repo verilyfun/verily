@@ -534,7 +534,18 @@ pub enum DraftFunding {
 	#[default]
 	Editable,
 	AwaitingFunding,
+	/// Funded, and on offer once the action is live.
 	Locked,
+	/// It was funded and has ended, so nobody can earn it any more.
+	Ended,
+}
+
+impl DraftFunding {
+	/// Whether the escrow was ever opened, so there's nothing left to fund.
+	#[must_use]
+	pub const fn was_funded(self) -> bool {
+		matches!(self, Self::Locked | Self::Ended)
+	}
 }
 
 /// Dates are RFC 3339 instants. The time zone sets the daily reset boundary.
@@ -868,7 +879,7 @@ pub enum AgentRequestStatus {
 	Declined,
 	/// The agent took it back.
 	Withdrawn,
-	/// The action changed after the agent asked.
+	/// The action changed, or its reward ended, after the agent asked.
 	Outdated,
 	/// Nobody confirmed it in time.
 	Expired,

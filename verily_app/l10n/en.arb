@@ -1021,6 +1021,14 @@
   "@editorRewardLocked": {
     "description": "Shown when reward terms can no longer change."
   },
+  "editorRewardEnded": "This reward has ended, so nobody can earn it any more.",
+  "@editorRewardEnded": {
+    "description": "Under the reward terms of an action whose funded reward has ended."
+  },
+  "editorRewardEndedUnpublished": "The reward ended before this went live, so it wasn't published. You can still publish it without a reward.",
+  "@editorRewardEndedUnpublished": {
+    "description": "Shown when publishing is refused because the reward ended after the creator confirmed it."
+  },
   "editorRewardStatusAwaiting": "Waiting for escrow",
   "@editorRewardStatusAwaiting": {
     "description": "Reward pool status: funding prepared, not confirmed."
@@ -1101,6 +1109,14 @@
   "editorPublishConfirmBody": "Everyone will be able to see it, and its details can't change after that. You can pause it at any time.",
   "@editorPublishConfirmBody": {
     "description": "Body of the publish confirmation. Says nothing about when it opens, because the action can have a later opening date."
+  },
+  "editorPublishWithReward": "It goes live with its reward.",
+  "@editorPublishWithReward": {
+    "description": "In the publish confirmation of a draft whose reward is in escrow and still on offer."
+  },
+  "editorPublishWithoutReward": "Its reward has ended, so it goes live without one.",
+  "@editorPublishWithoutReward": {
+    "description": "In the publish confirmation of a draft whose funded reward has ended."
   },
   "editorPublishConfirm": "Publish now",
   "@editorPublishConfirm": {

@@ -415,8 +415,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			pause.mutate(PauseAction { action_id, paused });
 		}
 	};
-	let unfunded =
-		move || !reward.get().trim().is_empty() && schedule.funding.get() != DraftFunding::Locked;
+	let unfunded = move || !reward.get().trim().is_empty() && !schedule.funding.get().was_funded();
 	let ask = move || {
 		notice.set(String::new());
 		confirming.set(true);
@@ -483,6 +482,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	} else if confirming.get() {
 		status::confirmation(
 			&title.get(),
+			status.get().is_draft().then(|| schedule.funding.get()),
 			publishing,
 			move || confirming.set(false),
 			move || {
@@ -492,6 +492,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 					publish.mutate(PublishAction {
 						action_id,
 						revision,
+						with_reward: schedule.funding.get() == DraftFunding::Locked,
 					});
 				}
 			},
@@ -830,24 +831,27 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 												}),
 											)
 											.with(chrome::Body(l10n.editor_reward_help()))
-											.with(if schedule.locked() {
-												Some(chrome::Muted(l10n.editor_reward_locked()))
-											} else if !reward.get().trim().is_empty()
-												&& !asked_or_published()
-												&& !can_fund()
-											{
-												Some(chrome::Muted(
-													l10n.editor_save_before_funding(),
-												))
-											} else {
-												None
-											})
+											.with(
+												if schedule.funding.get() == DraftFunding::Ended {
+													Some(chrome::Muted(l10n.editor_reward_ended()))
+												} else if schedule.locked() {
+													Some(chrome::Muted(l10n.editor_reward_locked()))
+												} else if !reward.get().trim().is_empty()
+													&& !asked_or_published()
+													&& !can_fund()
+												{
+													Some(chrome::Muted(
+														l10n.editor_save_before_funding(),
+													))
+												} else {
+													None
+												},
+											)
 											.with(Show(
 												move || {
 													saved_id.get().is_some()
 														&& !reward.get().trim().is_empty()
-														&& schedule.funding.get()
-															!= DraftFunding::Locked
+														&& !schedule.funding.get().was_funded()
 												},
 												move || {
 													chrome::Quiet::builder()

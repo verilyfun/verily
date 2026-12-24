@@ -474,14 +474,16 @@ pub async fn save_action(
 /// Publishes only when `verily_backend` has verified the escrow from chain state.
 ///
 /// Refused as `revisionConflict` when the draft isn't the `revision` the creator
-/// saw.
+/// saw, and as `poolEnded` when they confirmed it `with_reward` and that has
+/// ended since.
 #[leptoskit::rpc::mutation(name = "verily.publish_action", crate = "leptoskit::rpc")]
 pub async fn publish_action(
 	cx: &leptoskit::rpc::MutationCx,
 	action_id: String,
 	revision: i64,
+	with_reward: bool,
 ) -> leptoskit::rpc::Result<PublishOutcome> {
-	verily_backend::serve::publish_action(cx, action_id, revision).await
+	verily_backend::serve::publish_action(cx, action_id, revision, with_reward).await
 }
 
 /// Reads the creator's reward pool summary for an action.

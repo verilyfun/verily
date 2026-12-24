@@ -264,6 +264,7 @@ async fn nobody_signed_out_reads_or_writes_the_catalogue() {
 				PublishAction {
 					action_id: uuid::Uuid::new_v4().to_string(),
 					revision: 1,
+					with_reward: false,
 				},
 			)
 			.await,
@@ -381,6 +382,7 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 	let publish = PublishAction {
 		action_id: action_id.clone(),
 		revision: 1,
+		with_reward: false,
 	};
 	assert!(world.call(&ada.identity, publish).await.unwrap().published);
 	attempted(&world, &bea, &action_id, "2026-12-24", "rejected").await;
@@ -933,6 +935,7 @@ async fn a_draft_is_its_creators_alone() {
 				PublishAction {
 					action_id: saved.id.clone(),
 					revision: saved.revision,
+					with_reward: false,
 				},
 			)
 			.await,
@@ -989,6 +992,7 @@ async fn an_unrewarded_draft_publishes_and_a_published_action_does_not_change() 
 			PublishAction {
 				action_id: saved.id.clone(),
 				revision: saved.revision,
+				with_reward: false,
 			},
 		)
 		.await
@@ -1045,6 +1049,7 @@ async fn a_rewarded_draft_waits_for_its_escrow_on_chain() {
 			PublishAction {
 				action_id: saved.id.clone(),
 				revision: saved.revision,
+				with_reward: false,
 			},
 		)
 		.await
@@ -1090,6 +1095,7 @@ async fn a_rewarded_draft_waits_for_its_escrow_on_chain() {
 			PublishAction {
 				action_id: saved.id.clone(),
 				revision: saved.revision,
+				with_reward: false,
 			},
 		)
 		.await
@@ -1108,6 +1114,7 @@ async fn a_rewarded_draft_waits_for_its_escrow_on_chain() {
 			PublishAction {
 				action_id: saved.id.clone(),
 				revision: saved.revision,
+				with_reward: true,
 			},
 		)
 		.await
@@ -1384,6 +1391,7 @@ async fn only_the_current_version_of_a_draft_is_saved_or_published() {
 		let request = PublishAction {
 			action_id: id.clone(),
 			revision,
+			with_reward: false,
 		};
 		world.call(&ada.identity, request).await
 	};
@@ -1514,6 +1522,7 @@ async fn live(world: &World, who: &Person, draft: DraftInput) -> String {
 	let publish = PublishAction {
 		action_id: saved.id.clone(),
 		revision: saved.revision,
+		with_reward: false,
 	};
 	assert!(world.call(&who.identity, publish).await.unwrap().published);
 	saved.id
