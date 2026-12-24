@@ -261,11 +261,7 @@ fn answer(route: &Approve, navigation: &Navigation, item: &AgentRequestView) -> 
 
 /// Catches the rest of the app up once a request that waited is answered.
 fn settled(visit: &Visit, item: &AgentRequestView) {
-	if item.status == AgentRequestStatus::Confirmed
-		&& let Some(draft) = edited_draft(&item.change)
-	{
-		visit.forget_draft(draft);
-	}
+	visit.forget_replaced(item);
 	let visit = visit.clone();
 	Executor::spawn_local(async move { visit.refresh_lists().await });
 }
@@ -444,9 +440,6 @@ impl Visit {
 		let begin = call(BeginAgentConfirmation {
 			request_id: self.request.clone(),
 		});
-		let edited = AgentChange::from_json(&shown)
-			.ok()
-			.and_then(|change| edited_draft(&change).map(str::to_owned));
 		let visit = self.clone();
 		Executor::spawn_local(async move {
 			let result = sign_and_send(
@@ -459,26 +452,27 @@ impl Visit {
 				async |signed: ConfirmAgentRequest| call(signed).await,
 			)
 			.await;
-			// Even after the person left: the draft on the server is a new one.
-			if let Some(draft) = edited
-				&& matches!(&result, Ok(_) | Err(Stop::Unsure))
-			{
-				visit.forget_draft(&draft);
-			}
 			visit.finish(result).await;
 		});
 	}
 
-	/// Drops this session's copies of a draft that was replaced. The editor
-	/// would show the old text and save it over the change.
-	fn forget_draft(&self, action_id: &str) {
+	/// Drops this session's copies of a draft once a confirmed request replaced
+	/// it. The editor would show the old text and save it over the change. Any
+	/// other answer left the draft alone, so what the person typed stays.
+	fn forget_replaced(&self, item: &AgentRequestView) {
+		let AgentChange::Edit { action_id, .. } = &item.change else {
+			return;
+		};
+		if item.status != AgentRequestStatus::Confirmed {
+			return;
+		}
 		if let Some(Session(store)) = &self.session {
 			store.forget_draft(action_id);
 		}
 		self.client.remove_queries(QueryFilter::key(
 			&query_scope::<GetDraft>(),
 			&Args::new(GetDraft {
-				action_id: action_id.to_owned(),
+				action_id: action_id.clone(),
 			}),
 		));
 	}
@@ -499,6 +493,19 @@ impl Visit {
 	}
 
 	async fn finish(&self, result: Result<AgentRequestView, Stop>) {
+		let result = match result {
+			Err(Stop::Unsure) => {
+				look_again(call(GetAgentRequest {
+					request_id: self.request.clone(),
+				}))
+				.await
+			}
+			known => known,
+		};
+		// Even after the person left, so before looking at the page.
+		if let Ok(view) = &result {
+			self.forget_replaced(view);
+		}
 		if !self.is_active() {
 			if matches!(result, Ok(_) | Err(Stop::Unsure)) {
 				self.refresh_lists().await;
@@ -550,12 +557,15 @@ impl Visit {
 	}
 }
 
-/// The draft that confirming `change` replaces.
-fn edited_draft(change: &AgentChange) -> Option<&str> {
-	match change {
-		AgentChange::Edit { action_id, .. } => Some(action_id),
-		_ => None,
-	}
+/// What became of a request after its answer got lost. One that still waits may
+/// yet be answered, so that is no more certain than hearing nothing.
+async fn look_again(
+	look: impl Future<Output = Result<AgentRequestView, FnError>>,
+) -> Result<AgentRequestView, Stop> {
+	look.await
+		.ok()
+		.filter(|view| view.status != AgentRequestStatus::Waiting)
+		.ok_or(Stop::Unsure)
 }
 
 /// Signs only when the fresh confirmation carries the very text that was
@@ -623,6 +633,7 @@ fn on_phone(visit: Visit, item: &AgentRequestView) -> Element {
 					945,
 					Fragment::new().with(chrome::Body(l10n.approve_incomplete())),
 				))
+				.children(problem(visit.step.get()))
 				.child(decline_button(visit.step.get(), move || visit.decline())),
 			Ok(change) => {
 				let decline = visit.clone();
@@ -1013,15 +1024,25 @@ mod tests {
 			app_name: None,
 		})
 		.unwrap();
-		let ui = tester(move || {
+		let root = Owner::new();
+		let stopped = root.with(|| RwSignal::new(false));
+		let mut ui = tester(move || {
 			let _ = remember("approve.opened", || true);
 			let text = text.clone();
 			let _ = remember("approve.text", move || Text::Some(Ok(text)));
-			on_phone(Visit::current(&route()), &waiting())
+			let visit = Visit::current(&route());
+			if stopped.get() {
+				visit.step.set(Step::Stopped(Stop::Failed));
+			}
+			on_phone(visit, &waiting())
 		});
 		assert!(ui.tree().contains("leaves out something you need to read"));
 		assert!(ui.find(&button("Confirm")).is_err());
 		ui.find(&button("Decline")).unwrap();
+		// Declining it can fail like any other.
+		stopped.set(true);
+		ui.pump();
+		assert!(ui.tree().contains("That didn’t go through"));
 	}
 
 	#[test]
@@ -1175,82 +1196,127 @@ mod tests {
 		assert_eq!(sent[0].approval, approval());
 	}
 
-	/// Shows a request that turns from `first` into `last`, over a form that
-	/// was filled in earlier, and says whether the form and the cached draft
-	/// are still there.
-	fn keeps_old_draft(
-		change: &AgentChange,
-		first: AgentRequestStatus,
-		last: AgentRequestStatus,
-	) -> bool {
-		let root = Owner::new();
-		let shown = root.with(|| {
-			RwSignal::new(AgentRequestView {
-				change: change.clone(),
-				..item(first, None)
-			})
-		});
-		let kept = Arc::new(Mutex::new(None));
-		let session = kept.clone();
-		let nav = Navigation::new(route());
-		let mut ui = tester(move || {
-			let client = use_query_client();
-			let store = use_context::<Session>().unwrap().0;
-			let mut session = session.lock().unwrap();
-			if session.is_none() {
-				store.signal("editor.act.saved", || Some("act".to_owned()));
-				store.signal("editor.act.title", || "Old words".to_owned());
-				client.set_query_data(
-					&query_scope::<GetDraft>(),
-					Args::new(GetDraft {
-						action_id: "act".into(),
-					}),
-					agent_change::fixture::draft(),
-				);
-				*session = Some((store, client));
-			}
-			drop(session);
-			answer(&route(), &nav, &shown.get())
-		});
-		shown.update(|item| item.status = last);
-		ui.pump();
-		crate::test_runtime::settle();
-		let (store, client) = kept.lock().unwrap().take().unwrap();
-		let form = store
-			.signal("editor.act.title", String::new)
-			.get_untracked()
-			== "Old words";
-		let cached = client
-			.get_query_data(
-				&query_scope::<GetDraft>(),
-				&Args::new(GetDraft {
-					action_id: "act".into(),
-				}),
-			)
-			.is_some();
-		assert_eq!(form, cached);
-		form
+	/// A session where the person opened the draft `act` in the editor and typed.
+	struct Typed {
+		ui: leptoskit_testing::WidgetTester,
+		shown: RwSignal<AgentRequestView>,
+		visit: Visit,
+		store: crate::state::Store,
+		_root: Owner,
 	}
 
-	#[test]
-	fn a_confirmed_edit_leaves_no_old_draft_to_save_over_it() {
-		use AgentRequestStatus::Confirmed;
-		use AgentRequestStatus::Declined;
-		use AgentRequestStatus::Waiting;
-		let edit = AgentChange::Edit {
+	fn draft_key() -> Args<GetDraft> {
+		Args::new(GetDraft {
+			action_id: "act".into(),
+		})
+	}
+
+	impl Typed {
+		/// Then opened this request, which is still `status`.
+		fn new(change: &AgentChange, status: AgentRequestStatus) -> Self {
+			let root = Owner::new();
+			let shown = root.with(|| {
+				RwSignal::new(AgentRequestView {
+					change: change.clone(),
+					..item(status, None)
+				})
+			});
+			let opened = Arc::new(Mutex::new(None));
+			let session = opened.clone();
+			let nav = Navigation::new(route());
+			let ui = tester(move || {
+				let visit = Visit::current(&route());
+				session.lock().unwrap().get_or_insert_with(|| {
+					let store = use_context::<Session>().unwrap().0;
+					store.signal("editor.act.saved", || Some("act".to_owned()));
+					store.signal("editor.act.title", || "Old words".to_owned());
+					visit.client.set_query_data(
+						&query_scope::<GetDraft>(),
+						draft_key(),
+						agent_change::fixture::draft(),
+					);
+					(visit, store)
+				});
+				answer(&route(), &nav, &shown.get())
+			});
+			let (visit, store) = opened.lock().unwrap().take().unwrap();
+			Self {
+				ui,
+				shown,
+				visit,
+				store,
+				_root: root,
+			}
+		}
+
+		/// Whether the editor would still show what it held before.
+		fn keeps_the_form(&self) -> bool {
+			let form = self.store.signal("editor.act.title", String::new);
+			let kept = form.get_untracked() == "Old words";
+			let cached = self
+				.visit
+				.client
+				.get_query_data(&query_scope::<GetDraft>(), &draft_key());
+			assert_eq!(kept, cached.is_some());
+			kept
+		}
+	}
+
+	fn edit() -> AgentChange {
+		AgentChange::Edit {
 			action_id: "act".into(),
 			revision: 2,
 			current_title: Some("Old words".into()),
 			draft: agent_change::fixture::draft(),
 			publish: false,
 			app_name: None,
-		};
-		assert!(!keeps_old_draft(&edit, Waiting, Confirmed));
-		// Nothing was replaced, or it was and the person has typed since.
-		assert!(keeps_old_draft(&edit, Waiting, Declined));
-		assert!(keeps_old_draft(&edit, Confirmed, Confirmed));
+		}
+	}
+
+	#[test]
+	fn only_a_confirmed_edit_empties_the_editor() {
+		use AgentRequestStatus::*;
 		let pause = AgentChange::from_json(SHOWN).unwrap();
-		assert!(keeps_old_draft(&pause, Waiting, Confirmed));
+		for (change, first, last, keeps) in [
+			(edit(), Waiting, Confirmed, false),
+			(edit(), Waiting, Declined, true),
+			// The server changed nothing, so the person's own words stay.
+			(edit(), Waiting, Outdated, true),
+			(edit(), Waiting, Withdrawn, true),
+			// An old request, opened again after the person typed more.
+			(edit(), Confirmed, Confirmed, true),
+			(pause.clone(), Waiting, Confirmed, true),
+		] {
+			// A browser notices what the phone decided.
+			let mut typed = Typed::new(&change, first);
+			typed.shown.update(|item| item.status = last);
+			typed.ui.pump();
+			crate::test_runtime::settle();
+			assert_eq!(typed.keeps_the_form(), keeps, "{first:?} to {last:?}");
+
+			if first == Waiting {
+				// The phone hears it itself, even after the person has left.
+				let typed = Typed::new(&change, first);
+				typed.visit.active.set(false);
+				run(typed.visit.finish(Ok(AgentRequestView {
+					change: change.clone(),
+					..item(last, None)
+				})));
+				assert_eq!(typed.keeps_the_form(), keeps, "{last:?} on the phone");
+			}
+		}
+	}
+
+	#[test]
+	fn a_lost_answer_is_looked_up_before_anything_is_dropped() {
+		use AgentRequestStatus::*;
+		for status in [Confirmed, Declined, Outdated, Expired] {
+			let found = run(look_again(ready(Ok(item(status, None)))));
+			assert_eq!(found.map(|view| view.status), Ok(status));
+		}
+		for unknown in [Ok(waiting()), Err(FnError::Network("offline".into()))] {
+			assert_eq!(run(look_again(ready(unknown))), Err(Stop::Unsure));
+		}
 	}
 
 	#[test]

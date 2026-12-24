@@ -370,12 +370,21 @@ fn total(amount: &str, payouts: i64) -> Option<String> {
 	})
 }
 
-/// One instant in UTC, as the editor writes them. Text that is not a date is
-/// shown as it is instead of hiding a term.
+/// One instant in UTC, as the editor writes them. The editor has no seconds,
+/// but an agent can send some, and then they are part of the terms. Text that
+/// is not a date is shown as it is instead of hiding a term.
 fn date(text: &str) -> String {
 	text.parse::<Timestamp>().map_or_else(
 		|_| text.to_owned(),
-		|date| date.format("%Y-%m-%d %H:%M UTC").to_string(),
+		|date| {
+			let whole_minute = date.timestamp() % 60 == 0 && date.timestamp_subsec_nanos() == 0;
+			let format = if whole_minute {
+				"%Y-%m-%d %H:%M UTC"
+			} else {
+				"%Y-%m-%d %H:%M:%S%.f UTC"
+			};
+			date.format(format).to_string()
+		},
 	)
 }
 
@@ -633,6 +642,19 @@ mod tests {
 		assert!(tree.contains("Confirmed by your App “StepClub”"));
 		assert!(tree.contains("Verily asks it"));
 		assert!(!tree.contains("6f9619ff"));
+	}
+
+	#[test]
+	fn a_time_is_shown_to_the_second_when_it_has_one() {
+		for (text, shown) in [
+			("2027-01-31T23:59:00Z", "2027-01-31 23:59 UTC"),
+			("2027-01-31T23:59:59Z", "2027-01-31 23:59:59 UTC"),
+			("2027-01-31T23:59:00.5Z", "2027-01-31 23:59:00.500 UTC"),
+			("2027-01-31T23:59:00+02:00", "2027-01-31 21:59 UTC"),
+			("soon", "soon"),
+		] {
+			assert_eq!(date(text), shown);
+		}
 	}
 
 	#[test]
