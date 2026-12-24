@@ -52,13 +52,17 @@ pub struct VerifyRequest {
 	pub request: String,
 }
 
+/// Whether an id from a link looks like one of Verily's own.
+pub(crate) fn valid_id(id: &str) -> bool {
+	(1..=128).contains(&id.len())
+		&& id
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 impl VerifyRequest {
 	pub(crate) fn valid(&self) -> bool {
-		(1..=128).contains(&self.request.len())
-			&& self
-				.request
-				.bytes()
-				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+		valid_id(&self.request)
 	}
 }
 
