@@ -828,10 +828,11 @@ from the same host as its TileJSON.
 
 OpenFreeMap promises no uptime. The server keeps up to 48 MB of squares in
 memory for a day, and answers `503` for a square that it has not kept while
-the service is down. It then leaves the service alone for five seconds, whatever
-square is asked for, and after that it tries again for every square. It fetches
-eight squares at once, and a request that waits ten seconds for its turn also
-gets a `503`.
+the service is down or its TileJSON can't be read. It then leaves the service
+alone for five seconds, whatever square is asked for, and after that it tries
+again for every square. It fetches eight squares at once. A request that waits
+ten seconds for its turn also gets a `503`, and so does one that finds 256
+squares in line before it.
 Pins do not depend on it. Set your own source before Verily relies on the map.
 
 Every map drawn from these squares must show "© OpenMapTiles" and
