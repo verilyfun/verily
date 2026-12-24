@@ -197,8 +197,10 @@ impl MapLand {
 			.get_or_init(|| async {
 				let drawn = self.draw(source, tile, by).await;
 				drawn.map_err(|error| {
-					// The square is asked for again as soon as the source is.
-					let down = self.down_since().filter(|_| error == LandError::Down);
+					// The square is asked for again as soon as the source is, so
+					// also at once when that pause is over by now.
+					let down = *self.down.lock().unwrap_or_else(PoisonError::into_inner);
+					let down = down.filter(|_| error == LandError::Down);
 					(error, down.unwrap_or_else(Instant::now))
 				})
 			})
@@ -540,6 +542,20 @@ mod tests {
 			let answer = held.squares[square].land.get();
 			assert_eq!(answer, Some(&Err((LandError::Down, down))));
 		}
+	}
+
+	#[tokio::test]
+	async fn an_answer_after_the_pause_does_not_start_another() {
+		let source = HashMap::from([(SOURCE_ENV.to_owned(), "http://127.0.0.1:1/".to_owned())]);
+		let land = MapLand::from_env(&source)
+			.unwrap()
+			.with_pause(Duration::ZERO);
+		let square = Tile::new(3, 1, 2).unwrap();
+		let answer = land.slot(square);
+		assert_eq!(land.square(square).await, Err(LandError::Down));
+		assert!(land.down_since().is_none(), "the pause is over");
+		let down = land.down.lock().unwrap().expect("when it went down");
+		assert_eq!(answer.get(), Some(&Err((LandError::Down, down))));
 	}
 
 	#[tokio::test]
