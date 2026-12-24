@@ -371,7 +371,8 @@ async fn stored_window(
 		.map(|window| (window, stored)))
 }
 
-/// The word to say while recording this proof, from the server's list.
+/// The word to say while recording this proof, from the server's list, or
+/// nothing when the proof asks for none.
 ///
 /// It is a query the capture screen reads as it opens, so it issues in its
 /// own transaction as the caller. Issuing is idempotent: a word that is
@@ -381,7 +382,7 @@ pub async fn issue_spoken_challenge(
 	cx: &rpc::QueryCx,
 	attempt_id: String,
 	requirement_id: String,
-) -> rpc::Result<SpokenWord> {
+) -> rpc::Result<Option<SpokenWord>> {
 	let participant = me(cx.context())?;
 	let backend = backend(cx.context())?;
 	let tx = cx
@@ -395,15 +396,17 @@ pub async fn issue_spoken_challenge(
 		let (attempt, _action, requirement) =
 			open_attempt(&tx, participant, &attempt_id, &requirement_id).await?;
 		if !requirement.spoken_challenge_required {
-			return Err(rpc::Error::invalid("noSpokenChallenge"));
+			return Ok(None);
 		}
-		issue_word(&tx, backend, &attempt, &requirement, Utc::now()).await
+		issue_word(&tx, backend, &attempt, &requirement, Utc::now())
+			.await
+			.map(Some)
 	}
 	.await;
 	match word {
 		Ok(word) => {
 			tx.commit().await.map_err(db)?;
-			Ok(SpokenWord { word })
+			Ok(word.map(|word| SpokenWord { word }))
 		}
 		Err(error) => {
 			let _ = tx.rollback().await;

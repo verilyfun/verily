@@ -592,9 +592,15 @@ async fn the_spoken_word_comes_from_the_server_list_and_stays_put() {
 	};
 
 	// The screen reads it as it opens, and again on a refetch: one word.
-	let word = world.call(&ada.identity, ask()).await.unwrap().word;
+	let word = world
+		.call(&ada.identity, ask())
+		.await
+		.unwrap()
+		.unwrap()
+		.word;
 	assert!(SPOKEN_CHALLENGE_WORDS.contains(&word.as_str()));
-	assert_eq!(world.call(&ada.identity, ask()).await.unwrap().word, word);
+	let again = world.call(&ada.identity, ask()).await.unwrap().unwrap();
+	assert_eq!(again.word, word);
 
 	// Proof without a window is still refused; the window carries the word.
 	let window = world
@@ -648,7 +654,8 @@ async fn the_spoken_word_comes_from_the_server_list_and_stays_put() {
 		.await
 		.unwrap();
 	// Bound to the proof, the word does not change.
-	assert_eq!(world.call(&ada.identity, ask()).await.unwrap().word, word);
+	let again = world.call(&ada.identity, ask()).await.unwrap().unwrap();
+	assert_eq!(again.word, word);
 
 	// A photo has no word, and someone else's attempt has none for them.
 	let river = seeded(&world, &ada, "Westminster").await;
@@ -661,18 +668,17 @@ async fn the_spoken_word_comes_from_the_server_list_and_stays_put() {
 		)
 		.await
 		.unwrap();
-	assert_invalid(
-		world
-			.call(
-				&ada.identity,
-				IssueSpokenChallenge {
-					attempt_id: river_attempt.attempt_id,
-					requirement_id: proof_of(&river, ProofKind::Photo),
-				},
-			)
-			.await,
-		"noSpokenChallenge",
-	);
+	let river_word = world
+		.call(
+			&ada.identity,
+			IssueSpokenChallenge {
+				attempt_id: river_attempt.attempt_id,
+				requirement_id: proof_of(&river, ProofKind::Photo),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(river_word, None);
 	let eve = world.person("eve@example.com").await;
 	assert_not_found(world.call(&eve.identity, ask()).await);
 }

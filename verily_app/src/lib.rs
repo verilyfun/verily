@@ -204,7 +204,8 @@ pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 			let signed_in = current.is_some();
 			shared.synchronize_session(current);
 			if signed_in {
-				if matches!(current_route, Route::SignIn(_)) {
+				// The front door is for people who aren't in yet.
+				if matches!(current_route, Route::SignIn(_) | Route::Index) {
 					navigation.replace(Route::Do);
 				}
 				route(shared, navigation)
@@ -445,10 +446,11 @@ mod session_tests {
 
 	#[cfg(feature = "web")]
 	#[test]
-	fn only_an_authorization_keeps_an_existing_session_on_the_sign_in_page() {
+	fn someone_signed_in_only_sees_the_sign_in_page_for_an_authorization() {
 		crate::test_runtime::install();
 		Owner::new().with(|| {
 			for (path, stay) in [
+				("/", false),
 				("/sign-in", false),
 				("/sign-in?return_to=//example.org", false),
 				(
