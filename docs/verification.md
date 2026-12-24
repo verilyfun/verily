@@ -139,7 +139,8 @@ stateDiagram-v2
   too.
 - **Recovery.** Every five minutes a sweep retries checks that failed or whose
   server stopped, up to three tries, and checks recordings whose sender never
-  completed the attempt. After the last try, or once a safety hold is lifted,
+  completed the attempt. A check may take ten minutes, and counts as abandoned
+  after twelve. After the last try, or once a safety hold is lifted,
   it hands a `verifying` attempt to a person. The proof is never lost.
 
 ### Capture integrity

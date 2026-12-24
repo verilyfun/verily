@@ -13,6 +13,7 @@
 mod replayed;
 
 use std::path::PathBuf;
+use std::time::Duration as StdDuration;
 use std::time::Instant;
 
 use chrono::Duration;
@@ -214,6 +215,13 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 }
 
 const MAX_VERIFICATION_ATTEMPTS: i64 = 3;
+/// How long one check may take, with its download, its replay and every model
+/// asked.
+const CHECK_LIMIT: StdDuration = StdDuration::from_mins(10);
+/// When a check counts as abandoned. Past [`CHECK_LIMIT`], or a slow one would
+/// be started again beside itself and its models paid twice.
+const ABANDONED_AFTER: Duration = Duration::minutes(12);
+const _: () = assert!(CHECK_LIMIT.as_secs().cast_signed() < ABANDONED_AFTER.num_seconds());
 /// The queue recordings are checked on, apart from Verily's other work.
 const RECORDINGS: &str = "recordings";
 /// Few, because a check can hold a whole recording in memory.
@@ -233,7 +241,7 @@ pub async fn run_evidence_verification_sweep(
 	backend: &BackendHandle,
 ) -> Result<usize, DbError> {
 	let db = &db.system("verily evidence verification sweep");
-	let stale_cutoff = Utc::now() - Duration::minutes(5);
+	let stale_cutoff = Utc::now() - ABANDONED_AFTER;
 	// A crash on the last try leaves no worker to record its failure.
 	EvidenceVerificationJobRow::update()
 		.filter(|r| {
@@ -313,7 +321,7 @@ pub(crate) async fn line_up_recordings(cx: &rpc::JobCx) -> rpc::Result<()> {
 
 /// Checks one recording. The row keeps the tries, so a failure is left to the
 /// recovery sweep.
-#[rpc::job(queue = "recordings", retries = 0, timeout = 10m)]
+#[rpc::job(queue = "recordings", retries = 0)]
 pub(crate) async fn check_recording(
 	cx: &rpc::JobCx,
 	job_id: Id<EvidenceVerificationJobRow>,
@@ -370,18 +378,23 @@ async fn check_recording_once(
 		return Ok(false);
 	}
 	job.attempt_count += 1;
-	let error = match verify_claim(db, backend, &job).await {
-		Ok(completed) => return Ok(completed),
-		Err(error) => error,
+	let checked = tokio::time::timeout(CHECK_LIMIT, verify_claim(db, backend, &job));
+	let error = match checked.await {
+		Ok(Ok(completed)) => return Ok(completed),
+		Ok(Err(error)) => error,
+		Err(_) => VerificationError::Unanswered("verification_timed_out"),
 	};
-	let (code, cause) = match error {
-		VerificationError::Invalid(code) => (code, None),
-		VerificationError::Database(error) => ("verification_failed", Some(error)),
-		VerificationError::Settlement(error) => {
-			("settlement_failed", Some(DbError::Query(Box::new(error))))
-		}
+	let (code, cause, again) = match error {
+		VerificationError::Invalid(code) => (code, None, false),
+		VerificationError::Unanswered(code) => (code, None, true),
+		VerificationError::Database(error) => ("verification_failed", Some(error), true),
+		VerificationError::Settlement(error) => (
+			"settlement_failed",
+			Some(DbError::Query(Box::new(error))),
+			true,
+		),
 	};
-	let status = if cause.is_some() && job.attempt_count < MAX_VERIFICATION_ATTEMPTS {
+	let status = if again && job.attempt_count < MAX_VERIFICATION_ATTEMPTS {
 		"queued"
 	} else {
 		"failed"
@@ -441,6 +454,9 @@ enum VerificationError {
 	Database(#[from] DbError),
 	#[error(transparent)]
 	Settlement(#[from] rpc::Error),
+	/// The check gave no usable answer, and a try is left.
+	#[error("{0}")]
+	Unanswered(&'static str),
 }
 
 async fn finish_claim(
