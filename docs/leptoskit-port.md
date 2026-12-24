@@ -49,6 +49,10 @@ The Pina escrow program stays in a separate workspace under `programs/`.
   only from rounded cell centres, and cards, details and pins carried a cell,
   never a point. Only one of two competing attempts claimed the last reward
   slot. Separate connections respected the reward pool row lock.
+  CI repeats the migration, nearby and last-slot tests on every pull request.
+- **Release image** — On every pull request, CI builds the `linux/amd64` image,
+  boots it on an empty PostGIS database under LeptosKit Cloud's container
+  limits, and waits for `/healthz` and `/readyz`.
 - **Native** — The Android APK and iOS Simulator app built successfully.
   The iOS build included ball coaching. On the earlier migration build, the
   Android emulator signed in against a local server and navigated the app.
@@ -73,7 +77,6 @@ The Pina escrow program stays in a separate workspace under `programs/`.
 - Confirm an [agent's request](mcp.md) on an iPhone and an Android phone: scan
   the code with the system camera and inside Verily, on cold and running
   phones, then confirm, decline and cancel the fingerprint or face prompt.
-- Boot the release image and check `/healthz`.
 - Check HTTPS auth and API origins, the native HTTP allowlist, receipt signing,
   Cloud KMS custody and OpenRouter guardrails. Confirm missing configuration
   blocks the affected operations and production rejects local storage and
