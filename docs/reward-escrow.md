@@ -233,7 +233,11 @@ appear in a creator's transaction.
 | Keys set        | Custody                                                              | Allowed                                                          |
 | --------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | Both KMS keys   | Cloud KMS Ed25519 key versions; the key bytes never reach the server | Every run mode; the only option for staging, production, mainnet |
-| Arbiter keypair | Solana CLI keypair JSON from Monosecret secrets                      | Development and test, devnet                                     |
+| Arbiter keypair | Solana CLI keypair JSON from Monosecret secrets                      | Code in the development or test run mode, on devnet; no server   |
+
+No server starts with a local keypair today: a debug build always uses the
+pretend chain, and a release build runs in the production mode, which refuses
+one. A run against devnet therefore needs a release build with both KMS keys.
 
 Both modes pin each key's public address. A local keypair must be internally
 consistent and match its pinned address. A KMS key must report the pinned
