@@ -343,3 +343,131 @@ async fn nothing_is_sent_before_its_signature_is_stored() {
 	assert!(chain.calls.contains(&"getLatestBlockhash".to_owned()));
 	assert!(chain.sent.is_empty());
 }
+
+/// Keeps every payout back, as staff may.
+struct Shut;
+
+impl PayoutGate for Shut {
+	async fn keeps(&self, _: &Tx, _: &RewardPayoutRow) -> Result<bool, DbError> {
+		Ok(true)
+	}
+}
+
+/// Loses the answer to a first release, then holds the payout as `status` and
+/// makes it due.
+async fn lost_and_held(
+	db: &Db,
+	chain: &Arc<Mutex<Chain>>,
+	status: &str,
+) -> (Rewards, RewardPayoutRow) {
+	chain.lock().unwrap().height = LAST_HEIGHT + 1;
+	let (rewards, payout) = on(db, chain).await;
+	tried(db, &rewards, &payout).await;
+	let mut row = stored(db, &payout).await;
+	row.status = status.to_owned();
+	row.release_due_at = None;
+	row.save(db).await.unwrap();
+	(rewards, row)
+}
+
+#[tokio::test]
+async fn a_payment_is_found_whatever_holds_the_payout_by_then() {
+	// For a reviewer or by staff.
+	for status in ["heldForReview", "releasing"] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let chain = Arc::new(Mutex::new(Chain::default()));
+		let (rewards, payout) = lost_and_held(&db, &chain, status).await;
+		chain.lock().unwrap().landed = true;
+		let report = release_due_payout(&db, &rewards, &Shut, payout.id.uuid())
+			.await
+			.unwrap();
+		let signature = payout.sent_signature.unwrap();
+		assert_eq!(report.outcome, ReleaseOutcome::Released { signature });
+		assert_eq!(report.payout.status, RewardPayoutStatus::Released);
+	}
+}
+
+#[tokio::test]
+async fn a_held_payout_stays_held_and_is_not_sent_while_its_last_release_is_looked_for() {
+	for status in ["heldForReview", "releasing"] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let chain = Arc::new(Mutex::new(Chain::default()));
+		let (rewards, payout) = lost_and_held(&db, &chain, status).await;
+		chain.lock().unwrap().height = LAST_HEIGHT;
+		let report = release_due_payout(&db, &rewards, &Shut, payout.id.uuid())
+			.await
+			.unwrap();
+		assert_eq!(
+			report.outcome,
+			failed(ReleaseCode::ReleaseUnconfirmed, true)
+		);
+		let mut row = stored(&db, &payout).await;
+		assert_eq!(row.status, status);
+		assert_eq!(row.sent_signature, payout.sent_signature);
+		assert!(row.release_due_at.unwrap() > Utc::now());
+
+		// Once it can't land any more, the payout only waits for the people.
+		row.release_due_at = None;
+		row.save(&db).await.unwrap();
+		chain.lock().unwrap().height = LAST_HEIGHT + 1;
+		let kept = release_due_payout(&db, &rewards, &Shut, payout.id.uuid()).await;
+		assert!(matches!(kept, Err(RewardsError::Conflict("payoutKept"))));
+		let kept = stored(&db, &payout).await;
+		assert_eq!(kept.status, status);
+		assert_eq!(
+			(kept.sent_signature, kept.sent_last_valid_height),
+			(None, None)
+		);
+		// Counts never go back, so a late answer can't pass for a newer one.
+		assert_eq!(kept.release_tries, row.release_tries + 1);
+		assert_eq!(chain.lock().unwrap().sent.len(), 1);
+	}
+}
+
+#[tokio::test]
+async fn nobody_else_gets_a_payout_that_is_sent_again_after_a_failure() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let chain = Arc::new(Mutex::new(Chain::default()));
+	let (rewards, payout) = lost_and_held(&db, &chain, "failed").await;
+	assert!(payout.last_error_code.is_some());
+	let looked = db
+		.transaction(async |tx| claim(tx, &rewards, &OpenGate, payout.id.uuid(), Timing::Now).await)
+		.await
+		.unwrap();
+	let Claimed::Look(owed) = looked else {
+		panic!("the earlier release comes first");
+	};
+	let next = db
+		.transaction(async |tx| claim_after(tx, &rewards, &OpenGate, &owed).await)
+		.await
+		.unwrap();
+	assert!(matches!(next, Claimed::Send(_)));
+	let row = stored(&db, &payout).await;
+	assert_eq!(row.release_tries, payout.release_tries + 1);
+	assert_eq!(row.last_error_code, None);
+	let other = release_payout(&db, &rewards, payout.id.uuid()).await;
+	assert!(matches!(
+		other,
+		Err(RewardsError::Conflict("payoutInFlight"))
+	));
+}
+
+#[tokio::test]
+async fn a_release_is_not_looked_for_on_another_network() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let chain = Arc::new(Mutex::new(Chain::default()));
+	let (rewards, payout) = lost_and_held(&db, &chain, "releasing").await;
+	let mut pool = RewardPoolRow::query().one(&db).await.unwrap();
+	pool.cluster = "mainnet".to_owned();
+	pool.save(&db).await.unwrap();
+	chain.lock().unwrap().calls.clear();
+	assert_eq!(
+		tried(&db, &rewards, &payout).await,
+		failed(ReleaseCode::EscrowMismatch, false)
+	);
+	assert!(chain.lock().unwrap().calls.is_empty());
+	assert_eq!(
+		stored(&db, &payout).await.sent_signature,
+		payout.sent_signature
+	);
+}

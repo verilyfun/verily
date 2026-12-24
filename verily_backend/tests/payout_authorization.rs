@@ -159,6 +159,35 @@ async fn a_payout_waits_while_staff_hold_its_winner_or_their_attempt() {
 }
 
 #[tokio::test]
+async fn a_payout_for_review_is_picked_up_while_an_earlier_release_may_have_paid_it() {
+	let mut rewards = planted_rewards();
+	rewards.review_threshold_atoms = 1;
+	let world = world_with(rewards).await;
+	let owner = world.person("owner@example.com").await;
+	let link = signed_link(&world, &owner).await;
+	world.call(&owner.identity, link).await.unwrap();
+	let payout = reserve(&world, &owner).await;
+	assert_eq!(payout.status, "heldForReview");
+	let db = world.db.system("lose an answer in a test");
+	for (signature, picked_up) in [(None, 0), (Some("lost".to_owned()), 1)] {
+		RewardPayoutRow::update()
+			.set(|row| row.sent_signature, signature)
+			.run(&db)
+			.await
+			.unwrap();
+		assert_eq!(
+			run_payout_recovery_sweep(&world.db, &world.backend)
+				.await
+				.unwrap(),
+			picked_up
+		);
+	}
+	let row = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(row.status, "heldForReview");
+	assert_eq!(row.sent_signature.as_deref(), Some("lost"));
+}
+
+#[tokio::test]
 async fn a_payout_is_no_longer_tried_once_its_escrow_is_closed_for_good() {
 	let world = world().await;
 	let owner = world.person("owner@example.com").await;

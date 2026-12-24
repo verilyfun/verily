@@ -96,11 +96,12 @@ pub(super) async fn claimed(db: &Db, rewards: &Rewards, payout: &RewardPayoutRow
 		Claimed::Send(claim) => *claim,
 		Claimed::Answered(report) => panic!("nothing to send: {report:?}"),
 		Claimed::Kept => panic!("an open gate keeps nothing back"),
+		Claimed::Look(_) => panic!("nothing was sent before"),
 	}
 }
 
 async fn settled(db: &Db, claim: &Claim, outcome: &ReleaseOutcome) -> ReleaseReport {
-	db.transaction(async |tx| settle(tx, claim, outcome).await)
+	db.transaction(async |tx| settle(tx, &claim.owed, outcome).await)
 		.await
 		.unwrap()
 }
@@ -116,8 +117,8 @@ async fn only_one_try_at_a_time_and_always_with_the_same_index() {
 	let db = leptoskit_db::testing::sqlite().await;
 	let (rewards, payout) = owed(&db).await;
 	let first = claimed(&db, &rewards, &payout).await;
-	assert_eq!(first.payout.release_tries, 1);
-	assert_eq!(first.payout.status, "releasing");
+	assert_eq!(first.owed.payout.release_tries, 1);
+	assert_eq!(first.owed.payout.status, "releasing");
 
 	let second = release_payout(&db, &rewards, payout.id.uuid()).await;
 	assert!(matches!(
@@ -131,9 +132,9 @@ async fn only_one_try_at_a_time_and_always_with_the_same_index() {
 	lost.release_due_at = Some(Utc::now() - Duration::seconds(1));
 	lost.save(&db).await.unwrap();
 	let next = claimed(&db, &rewards, &payout).await;
-	assert_eq!(next.payout.release_tries, 2);
-	assert_eq!(next.payout.payout_index, payout.payout_index);
-	assert_eq!(next.payout.recipient_wallet, Some(address(7)));
+	assert_eq!(next.owed.payout.release_tries, 2);
+	assert_eq!(next.owed.payout.payout_index, payout.payout_index);
+	assert_eq!(next.owed.payout.recipient_wallet, Some(address(7)));
 }
 
 #[tokio::test]
@@ -162,10 +163,10 @@ async fn a_failure_says_why_and_when_and_a_payment_clears_both() {
 	] {
 		// A person may ask for a try before the next one is due.
 		let claim = claimed(&db, &rewards, &payout).await;
-		assert_eq!(claim.payout.last_error_code, None);
+		assert_eq!(claim.owed.payout.last_error_code, None);
 		let before = Utc::now().trunc_subsecs(3);
 		let report = settled(&db, &claim, &failed(code, retryable)).await;
-		assert_eq!(report.tries, claim.payout.release_tries);
+		assert_eq!(report.tries, claim.owed.payout.release_tries);
 		let row = stored(&db, &payout).await;
 		assert_eq!(row.status, status);
 		assert_eq!(row.last_error_code, Some(name(&code)));
@@ -418,6 +419,14 @@ fn an_escrow_that_is_being_closed_is_looked_at_again() {
 	assert_eq!(
 		decided(None, None, 1, 1),
 		failed(ReleaseCode::EscrowClosed, false)
+	);
+}
+
+#[test]
+fn a_node_that_lags_behind_does_not_close_an_escrow() {
+	assert_eq!(
+		decided(None, Some(view(&[0])), 1, 1),
+		failed(ReleaseCode::EscrowClosed, true)
 	);
 }
 

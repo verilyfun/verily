@@ -948,7 +948,8 @@ pub async fn run_payout_recovery_sweep(db: &Db, backend: &BackendHandle) -> Resu
 }
 
 /// The next payouts that are due and that nothing holds, the longest due
-/// first. Releasing one checks all of this again under its lock.
+/// first. One that is held for review is due too while it isn't known whether
+/// an earlier release paid it. Releasing one checks all of this again under its lock.
 async fn due_payouts(db: &Db) -> Result<Vec<Uuid>, DbError> {
 	let accounts = crate::serve::accounts_table(db.dialect());
 	let bind = match db.dialect() {
@@ -967,7 +968,7 @@ async fn due_payouts(db: &Db) -> Result<Vec<Uuid>, DbError> {
 			   AND NOT (p.status = 'failed' AND COALESCE(p.last_error_code, '') = 'escrow_closed')
 			   AND (p.recipient_wallet IS NOT NULL OR EXISTS (
 			       SELECT 1 FROM payout_wallets w WHERE w.account_id = p.account_id))
-			   AND (p.status <> 'heldForReview' OR EXISTS (SELECT 1 FROM reviewers r
+			   AND (p.status <> 'heldForReview' OR p.sent_signature IS NOT NULL OR EXISTS (SELECT 1 FROM reviewers r
 			                   JOIN {accounts} a ON a.id = r.account_id
 			                   WHERE r.account_id = p.person_accepted_by
 			                     AND r.account_id <> p.account_id

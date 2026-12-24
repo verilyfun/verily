@@ -311,11 +311,13 @@ The signature of a release is stored before it is sent. Every later try looks
 for that transaction first. If it paid, the payout is settled with it. While it
 may still land, or Solana doesn't answer, nothing else is sent. Only once its
 blockhash has expired without it landing, or it landed and failed, does the
-server read the escrow and sign another one. The bitmap alone can't promise
+server read the escrow and sign another one. That look comes before anything
+that may hold the payout, such as a missing review or staff, because no hold
+undoes a payment. The bitmap alone can't promise
 that: after the last payout, the creator may close the escrow and open the same
 one again, and the new one shows nothing as paid. The node has to keep its
-transaction history for as long as a payout may wait, which is at most a day
-between tries.
+transaction history for as long as the server may take to look, which is a day
+at most unless it is off for longer.
 
 | Code                                         | Retryable | Meaning                                                                                        |
 | -------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------- |
@@ -345,9 +347,11 @@ while Solana answers:
 
 1. It claims the payout: the status becomes `releasing`, the try is counted, and
    nobody else may try for ten minutes.
-2. It settles what the last try sent, reads the escrow, stores the signature of
-   the new release and sends it. This takes five minutes at most.
-3. It stores how that went, but only while the payout is still in that same
+2. It settles what the last try sent, for one minute at most. If that one may
+   still pay, the try ends here.
+3. It reads the escrow, stores the signature of the new release and sends it,
+   for five minutes at most.
+4. It stores how that went, but only while the payout is still in that same
    try. A late answer never changes a payout that was released or expired in the
    meantime.
 
