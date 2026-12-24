@@ -50,7 +50,7 @@ pub(crate) fn sentences(kind: ProofKind, measured: Option<&ProofMeasurement>) ->
 			label,
 			found,
 		} => {
-			let label = crate::editor::check_name(*task, label);
+			let label = crate::editor::quick_name(*task, label);
 			let mut said = vec![if *found {
 				l10n.review_measured_found(&label)
 			} else {

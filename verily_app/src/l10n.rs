@@ -507,6 +507,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Allow open actions only`
 	fn agent_allow_catalogue(&self) -> &'static str;
+	/// Button that lets an agent prepare actions for the person to confirm.
+	///
+	/// `Allow preparing actions`
+	fn agent_allow_create(&self) -> &'static str;
 	/// Grant access to actions and attempt summaries.
 	///
 	/// `Allow actions and my progress`
@@ -523,6 +527,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Connect an agent?`
 	fn agent_consent(&self) -> &'static str;
+	/// What an agent that prepares actions can do, on the consent page and in Settings.
+	///
+	/// `Prepare actions for you and read the ones you made. It can also read open actions and summaries of your own attempts.`
+	fn agent_create(&self) -> &'static str;
+	/// Limits of an agent that prepares actions, on the consent page.
+	///
+	/// `Nothing it prepares happens until you confirm it on your phone. It can’t see proof or spend money. You can disconnect it in Settings.`
+	fn agent_create_limits(&self) -> &'static str;
 	/// Warning when a callback goes to the device.
 	///
 	/// `Another app on this device could receive access. Only allow this if you just started connecting this agent.`
@@ -575,6 +587,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `You’ll return to {host}.`
 	fn agent_returns(&self, host: &str) -> String;
+	/// Button that opens one change an agent prepared.
+	///
+	/// `Review “{title}”`
+	fn agent_review(&self, title: &str) -> String;
+	/// Button that opens the camera to scan the QR code an agent shows.
+	///
+	/// `Scan your agent’s code`
+	fn agent_scan(&self) -> &'static str;
+	/// The scanner closed, or the camera is not allowed.
+	///
+	/// `We couldn’t scan a code. Allow the camera for Verily, then try again.`
+	fn agent_scan_failed(&self) -> &'static str;
+	/// The scanned QR code opens something else.
+	///
+	/// `That code isn’t a request from your agent. Scan the one it showed you.`
+	fn agent_scan_wrong(&self) -> &'static str;
 	/// Account settings section for active grants.
 	///
 	/// `Connected agents`
@@ -591,6 +619,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We can’t show all the permissions this agent has.`
 	fn agent_unknown_grant(&self) -> &'static str;
+	/// Heading above the changes an agent prepared that the person has not answered.
+	///
+	/// `Waiting for you`
+	fn agent_waiting(&self) -> &'static str;
+	/// The list of changes to confirm is unavailable.
+	///
+	/// `We couldn’t load the requests waiting for you.`
+	fn agent_waiting_failed(&self) -> &'static str;
 	/// The account is already linked to this App.
 	///
 	/// `You've linked {app} before. Linking again confirms it's still you.`
@@ -791,6 +827,314 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Appearance`
 	fn appearance_title(&self) -> &'static str;
+	/// A partner app of the creator confirms this proof.
+	///
+	/// `Confirmed by your App “{appName}”`
+	fn approve_app(&self, app_name: &str) -> String;
+	/// The request closed without doing anything, and the agent can retry.
+	///
+	/// `Nothing changed. Ask your agent to prepare it again.`
+	fn approve_ask_again(&self) -> &'static str;
+	/// The most completions the action accepts.
+	///
+	/// `{count, plural, =1{Closes after 1 completion} other{Closes after {count} completions}}`
+	fn approve_capacity(&self, count: i64) -> String;
+	/// The text to sign is not the text that was shown.
+	///
+	/// `This request is different from the one you read. Check it again before you confirm.`
+	fn approve_changed(&self) -> &'static str;
+	/// The phone check is unavailable.
+	///
+	/// `We can’t check phones right now, so nothing changed. Try again in a few minutes.`
+	fn approve_check_down(&self) -> &'static str;
+	/// The creator's criteria for a photo or recording.
+	///
+	/// `How it’s checked: {criteria}`
+	fn approve_checked_by(&self, criteria: &str) -> String;
+	/// When the action closes.
+	///
+	/// `Closes {date}`
+	fn approve_closes(&self, date: &str) -> String;
+	/// Accessible label of the QR code.
+	///
+	/// `Code that opens this request on your phone`
+	fn approve_code(&self) -> &'static str;
+	/// Button that confirms the change on the phone.
+	///
+	/// `Confirm`
+	fn approve_confirm(&self) -> &'static str;
+	/// The change was made, but this build doesn't know what kind it was.
+	///
+	/// `You confirmed this`
+	fn approve_confirmed(&self) -> &'static str;
+	/// Below approveConfirmed.
+	///
+	/// `This version of Verily can’t show what it changed. Update the app to see it.`
+	fn approve_confirmed_help(&self) -> &'static str;
+	/// The exact point where the action happens, in degrees.
+	///
+	/// `Pin: {latitude}, {longitude}`
+	fn approve_coordinates(&self, latitude: &str, longitude: &str) -> String;
+	/// The change creates an action and publishes it.
+	///
+	/// `Publish a new action`
+	fn approve_create(&self) -> &'static str;
+	/// The change creates a private draft.
+	///
+	/// `Save a new draft`
+	fn approve_create_draft(&self) -> &'static str;
+	/// The action resets daily in this time zone.
+	///
+	/// `Each person can do it every day ({zone} time)`
+	fn approve_daily(&self, zone: &str) -> String;
+	/// Button that turns the change down.
+	///
+	/// `Decline`
+	fn approve_decline(&self) -> &'static str;
+	/// The person turned the change down.
+	///
+	/// `You declined this`
+	fn approve_declined(&self) -> &'static str;
+	/// The request is being turned down.
+	///
+	/// `Declining…`
+	fn approve_declining(&self) -> &'static str;
+	/// What confirming does: a draft stays private.
+	///
+	/// `Only you can see a draft.`
+	fn approve_draft_effect(&self) -> &'static str;
+	/// The change edits a draft and publishes it.
+	///
+	/// `Change your draft and publish it`
+	fn approve_edit(&self) -> &'static str;
+	/// The change edits a private draft.
+	///
+	/// `Change your draft`
+	fn approve_edit_draft(&self) -> &'static str;
+	/// Nobody answered the request in time.
+	///
+	/// `This request has expired`
+	fn approve_expired(&self) -> &'static str;
+	/// The confirmation failed before it reached the server.
+	///
+	/// `That didn’t go through, so nothing changed. Try again.`
+	fn approve_failed(&self) -> &'static str;
+	/// Who prepared the change. The agent chose its own name.
+	///
+	/// `Prepared by {agent}`
+	fn approve_from(&self, agent: &str) -> String;
+	/// Warns that an agent’s name is not verified.
+	///
+	/// `The agent chose this name. Verily hasn’t checked it.`
+	fn approve_from_help(&self) -> &'static str;
+	/// Button that opens the draft to fund its reward.
+	///
+	/// `Fund the reward`
+	fn approve_fund(&self) -> &'static str;
+	/// What confirming does for an action with a reward.
+	///
+	/// `Only you can see it until you fund the reward from your wallet and then publish it.`
+	fn approve_fund_effect(&self) -> &'static str;
+	/// Shown to a signed-out visitor who scanned the code.
+	///
+	/// `If you have Verily on this phone, open the request there to confirm it.`
+	fn approve_handoff(&self) -> &'static str;
+	/// Title of the page that shows a change an agent prepared.
+	///
+	/// `Confirm it’s you`
+	fn approve_heading(&self) -> &'static str;
+	/// The change does not say every term, so there is no Confirm button.
+	///
+	/// `This request leaves out something you need to read first, so you can’t confirm it. Ask your agent to prepare it again.`
+	fn approve_incomplete(&self) -> &'static str;
+	/// The action is public.
+	///
+	/// `Everyone can see it now.`
+	fn approve_live_done(&self) -> &'static str;
+	/// What confirming does: the action is public.
+	///
+	/// `It goes live for everyone right away.`
+	fn approve_live_effect(&self) -> &'static str;
+	/// The prepared change could not be loaded.
+	///
+	/// `We couldn’t open this request.`
+	fn approve_load_failed(&self) -> &'static str;
+	/// The prepared change is loading.
+	///
+	/// `Opening the request…`
+	fn approve_loading(&self) -> &'static str;
+	/// The quick check on a photo or recording.
+	///
+	/// `The phone looks for: {target}`
+	fn approve_looks_for(&self, target: &str) -> String;
+	/// The change was confirmed; the reward needs money.
+	///
+	/// `Saved. Now fund the reward`
+	fn approve_needs_funding(&self) -> &'static str;
+	/// The phone has no passcode, fingerprint or face set up.
+	///
+	/// `Set a screen lock on this phone, then try again.`
+	fn approve_needs_lock(&self) -> &'static str;
+	/// The action pays nothing.
+	///
+	/// `No reward`
+	fn approve_no_reward(&self) -> &'static str;
+	/// The request does not exist or belongs to someone else.
+	///
+	/// `We couldn’t find this request`
+	fn approve_not_found(&self) -> &'static str;
+	/// Explains why a request may be missing.
+	///
+	/// `Sign in to the Verily account your agent is connected to, then open it again.`
+	fn approve_not_found_help(&self) -> &'static str;
+	/// The request closed without doing anything.
+	///
+	/// `Nothing changed.`
+	fn approve_nothing(&self) -> &'static str;
+	/// The action can be completed once per person.
+	///
+	/// `Each person can do it once`
+	fn approve_once(&self) -> &'static str;
+	/// Button that opens the published action.
+	///
+	/// `See the action`
+	fn approve_open_action(&self) -> &'static str;
+	/// Button that opens this request in the app on the same phone.
+	///
+	/// `Open the Verily app`
+	fn approve_open_app(&self) -> &'static str;
+	/// Button that opens the saved draft.
+	///
+	/// `Open the draft`
+	fn approve_open_draft(&self) -> &'static str;
+	/// When the action opens.
+	///
+	/// `Opens {date}`
+	fn approve_opens(&self, date: &str) -> String;
+	/// The action was edited after the agent read it.
+	///
+	/// `The action changed since your agent prepared this`
+	fn approve_outdated(&self) -> &'static str;
+	/// The change stops new attempts.
+	///
+	/// `Pause your action`
+	fn approve_pause(&self) -> &'static str;
+	/// What confirming does: the action is paused.
+	///
+	/// `Nobody can start it until you resume it.`
+	fn approve_pause_effect(&self) -> &'static str;
+	/// The change was confirmed and the action is paused.
+	///
+	/// `Paused`
+	fn approve_paused(&self) -> &'static str;
+	/// The server did not accept the phone’s proof.
+	///
+	/// `We couldn’t confirm this phone, so nothing changed. Update Verily from your app store and try again.`
+	fn approve_phone_refused(&self) -> &'static str;
+	/// Reason shown in the phone’s fingerprint, face or passcode prompt.
+	///
+	/// `Confirm this change to your Verily account`
+	fn approve_prompt(&self) -> &'static str;
+	/// The change publishes a draft as it stands.
+	///
+	/// `Publish your draft`
+	fn approve_publish(&self) -> &'static str;
+	/// The change was confirmed and the action is public.
+	///
+	/// `It’s live`
+	fn approve_published(&self) -> &'static str;
+	/// How long a recording has to be.
+	///
+	/// `{shortest} to {longest} seconds long`
+	fn approve_recording(&self, shortest: i64, longest: i64) -> String;
+	/// How long the escrow holds what nobody earned.
+	///
+	/// `Unused funds stay in escrow until {days} days after it ends`
+	fn approve_refund(&self, days: i64) -> String;
+	/// The change broke a rule when it was applied.
+	///
+	/// `Verily couldn’t make this change. Ask your agent to check it and prepare it again.`
+	fn approve_refused(&self) -> &'static str;
+	/// An agent’s edit. The title is what the draft is called now.
+	///
+	/// `Replaces your draft “{title}”`
+	fn approve_replaces(&self, title: &str) -> String;
+	/// A movement and how many times to do it.
+	///
+	/// `{movement}: {count}`
+	fn approve_reps(&self, movement: &str, count: i64) -> String;
+	/// The change allows new attempts again.
+	///
+	/// `Resume your action`
+	fn approve_resume(&self) -> &'static str;
+	/// What confirming does: the action is open again.
+	///
+	/// `People can start it again right away.`
+	fn approve_resume_effect(&self) -> &'static str;
+	/// The change was confirmed and the action is open.
+	///
+	/// `Open again`
+	fn approve_resumed(&self) -> &'static str;
+	/// What each completion pays and how many can be paid. Amount includes the token, such as '2.50 USDC'.
+	///
+	/// `{amount} each, for up to {count, plural, =1{1 payout} other{{count} payouts}}`
+	fn approve_reward(&self, amount: &str, count: i64) -> String;
+	/// The change was confirmed and saved privately.
+	///
+	/// `Saved as a draft`
+	fn approve_saved(&self) -> &'static str;
+	/// Instruction above the QR code.
+	///
+	/// `Scan this code with your phone.`
+	fn approve_scan(&self) -> &'static str;
+	/// Explains why a browser has no confirm button.
+	///
+	/// `Only the Verily app on your phone can confirm, so nobody can do it for you here.`
+	fn approve_scan_body(&self) -> &'static str;
+	/// Heading above the QR code on a computer.
+	///
+	/// `Confirm on your phone`
+	fn approve_scan_title(&self) -> &'static str;
+	/// The lowest score a quick check accepts, exactly as the change says it.
+	///
+	/// `How sure: {percent}%`
+	fn approve_score(&self, percent: &str) -> String;
+	/// Button that opens sign-in in the browser to read the request.
+	///
+	/// `Sign in here instead`
+	fn approve_sign_in(&self) -> &'static str;
+	/// The recording includes a fresh spoken word.
+	///
+	/// `People say a word Verily gives them`
+	fn approve_spoken_word(&self) -> &'static str;
+	/// The phone lacks what a confirmation needs.
+	///
+	/// `This phone can’t confirm changes. Use an up-to-date iPhone or Android phone with Verily installed.`
+	fn approve_unsupported(&self) -> &'static str;
+	/// The result of the confirmation is unknown.
+	///
+	/// `We lost the connection before Verily answered. Check the request again.`
+	fn approve_unsure(&self) -> &'static str;
+	/// When rewards stop, such as '2030-06-12 23:59 UTC'.
+	///
+	/// `Payouts end {date}`
+	fn approve_until(&self, date: &str) -> String;
+	/// This build cannot show every part of the change.
+	///
+	/// `This request needs a newer version of Verily. Update the app, then open it again.`
+	fn approve_update(&self) -> &'static str;
+	/// The most payouts one person can earn.
+	///
+	/// `{count, plural, =1{Each person can be paid once} other{Each person can be paid up to {count} times}}`
+	fn approve_wins(&self, count: i64) -> String;
+	/// The agent withdrew the request.
+	///
+	/// `Your agent took this back`
+	fn approve_withdrawn(&self) -> &'static str;
+	/// The phone is confirming the change.
+	///
+	/// `Confirming…`
+	fn approve_working(&self) -> &'static str;
 	/// How many of an App's keys still work.
 	///
 	/// `{count, plural, =0{No active keys} =1{1 active key} other{{count} active keys}}`
@@ -6027,6 +6371,9 @@ impl Messages for En {
 	fn agent_allow_catalogue(&self) -> &'static str {
 		"Allow open actions only"
 	}
+	fn agent_allow_create(&self) -> &'static str {
+		"Allow preparing actions"
+	}
 	fn agent_allow_progress(&self) -> &'static str {
 		"Allow actions and my progress"
 	}
@@ -6038,6 +6385,12 @@ impl Messages for En {
 	}
 	fn agent_consent(&self) -> &'static str {
 		"Connect an agent?"
+	}
+	fn agent_create(&self) -> &'static str {
+		"Prepare actions for you and read the ones you made. It can also read open actions and summaries of your own attempts."
+	}
+	fn agent_create_limits(&self) -> &'static str {
+		"Nothing it prepares happens until you confirm it on your phone. It can’t see proof or spend money. You can disconnect it in Settings."
 	}
 	fn agent_device(&self) -> &'static str {
 		"Another app on this device could receive access. Only allow this if you just started connecting this agent."
@@ -6078,6 +6431,18 @@ impl Messages for En {
 	fn agent_returns(&self, host: &str) -> String {
 		format!("You’ll return to {host}.")
 	}
+	fn agent_review(&self, title: &str) -> String {
+		format!("Review “{title}”")
+	}
+	fn agent_scan(&self) -> &'static str {
+		"Scan your agent’s code"
+	}
+	fn agent_scan_failed(&self) -> &'static str {
+		"We couldn’t scan a code. Allow the camera for Verily, then try again."
+	}
+	fn agent_scan_wrong(&self) -> &'static str {
+		"That code isn’t a request from your agent. Scan the one it showed you."
+	}
 	fn agent_settings(&self) -> &'static str {
 		"Connected agents"
 	}
@@ -6089,6 +6454,12 @@ impl Messages for En {
 	}
 	fn agent_unknown_grant(&self) -> &'static str {
 		"We can’t show all the permissions this agent has."
+	}
+	fn agent_waiting(&self) -> &'static str {
+		"Waiting for you"
+	}
+	fn agent_waiting_failed(&self) -> &'static str {
+		"We couldn’t load the requests waiting for you."
 	}
 	fn app_link_already_linked(&self, app: &str) -> String {
 		format!("You've linked {app} before. Linking again confirms it's still you.")
@@ -6241,6 +6612,250 @@ impl Messages for En {
 	}
 	fn appearance_title(&self) -> &'static str {
 		"Appearance"
+	}
+	fn approve_app(&self, app_name: &str) -> String {
+		format!("Confirmed by your App “{app_name}”")
+	}
+	fn approve_ask_again(&self) -> &'static str {
+		"Nothing changed. Ask your agent to prepare it again."
+	}
+	fn approve_capacity(&self, count: i64) -> String {
+		if count == 1 {
+			"Closes after 1 completion".to_owned()
+		} else {
+			format!("Closes after {count} completions")
+		}
+	}
+	fn approve_changed(&self) -> &'static str {
+		"This request is different from the one you read. Check it again before you confirm."
+	}
+	fn approve_check_down(&self) -> &'static str {
+		"We can’t check phones right now, so nothing changed. Try again in a few minutes."
+	}
+	fn approve_checked_by(&self, criteria: &str) -> String {
+		format!("How it’s checked: {criteria}")
+	}
+	fn approve_closes(&self, date: &str) -> String {
+		format!("Closes {date}")
+	}
+	fn approve_code(&self) -> &'static str {
+		"Code that opens this request on your phone"
+	}
+	fn approve_confirm(&self) -> &'static str {
+		"Confirm"
+	}
+	fn approve_confirmed(&self) -> &'static str {
+		"You confirmed this"
+	}
+	fn approve_confirmed_help(&self) -> &'static str {
+		"This version of Verily can’t show what it changed. Update the app to see it."
+	}
+	fn approve_coordinates(&self, latitude: &str, longitude: &str) -> String {
+		format!("Pin: {latitude}, {longitude}")
+	}
+	fn approve_create(&self) -> &'static str {
+		"Publish a new action"
+	}
+	fn approve_create_draft(&self) -> &'static str {
+		"Save a new draft"
+	}
+	fn approve_daily(&self, zone: &str) -> String {
+		format!("Each person can do it every day ({zone} time)")
+	}
+	fn approve_decline(&self) -> &'static str {
+		"Decline"
+	}
+	fn approve_declined(&self) -> &'static str {
+		"You declined this"
+	}
+	fn approve_declining(&self) -> &'static str {
+		"Declining…"
+	}
+	fn approve_draft_effect(&self) -> &'static str {
+		"Only you can see a draft."
+	}
+	fn approve_edit(&self) -> &'static str {
+		"Change your draft and publish it"
+	}
+	fn approve_edit_draft(&self) -> &'static str {
+		"Change your draft"
+	}
+	fn approve_expired(&self) -> &'static str {
+		"This request has expired"
+	}
+	fn approve_failed(&self) -> &'static str {
+		"That didn’t go through, so nothing changed. Try again."
+	}
+	fn approve_from(&self, agent: &str) -> String {
+		format!("Prepared by {agent}")
+	}
+	fn approve_from_help(&self) -> &'static str {
+		"The agent chose this name. Verily hasn’t checked it."
+	}
+	fn approve_fund(&self) -> &'static str {
+		"Fund the reward"
+	}
+	fn approve_fund_effect(&self) -> &'static str {
+		"Only you can see it until you fund the reward from your wallet and then publish it."
+	}
+	fn approve_handoff(&self) -> &'static str {
+		"If you have Verily on this phone, open the request there to confirm it."
+	}
+	fn approve_heading(&self) -> &'static str {
+		"Confirm it’s you"
+	}
+	fn approve_incomplete(&self) -> &'static str {
+		"This request leaves out something you need to read first, so you can’t confirm it. Ask your agent to prepare it again."
+	}
+	fn approve_live_done(&self) -> &'static str {
+		"Everyone can see it now."
+	}
+	fn approve_live_effect(&self) -> &'static str {
+		"It goes live for everyone right away."
+	}
+	fn approve_load_failed(&self) -> &'static str {
+		"We couldn’t open this request."
+	}
+	fn approve_loading(&self) -> &'static str {
+		"Opening the request…"
+	}
+	fn approve_looks_for(&self, target: &str) -> String {
+		format!("The phone looks for: {target}")
+	}
+	fn approve_needs_funding(&self) -> &'static str {
+		"Saved. Now fund the reward"
+	}
+	fn approve_needs_lock(&self) -> &'static str {
+		"Set a screen lock on this phone, then try again."
+	}
+	fn approve_no_reward(&self) -> &'static str {
+		"No reward"
+	}
+	fn approve_not_found(&self) -> &'static str {
+		"We couldn’t find this request"
+	}
+	fn approve_not_found_help(&self) -> &'static str {
+		"Sign in to the Verily account your agent is connected to, then open it again."
+	}
+	fn approve_nothing(&self) -> &'static str {
+		"Nothing changed."
+	}
+	fn approve_once(&self) -> &'static str {
+		"Each person can do it once"
+	}
+	fn approve_open_action(&self) -> &'static str {
+		"See the action"
+	}
+	fn approve_open_app(&self) -> &'static str {
+		"Open the Verily app"
+	}
+	fn approve_open_draft(&self) -> &'static str {
+		"Open the draft"
+	}
+	fn approve_opens(&self, date: &str) -> String {
+		format!("Opens {date}")
+	}
+	fn approve_outdated(&self) -> &'static str {
+		"The action changed since your agent prepared this"
+	}
+	fn approve_pause(&self) -> &'static str {
+		"Pause your action"
+	}
+	fn approve_pause_effect(&self) -> &'static str {
+		"Nobody can start it until you resume it."
+	}
+	fn approve_paused(&self) -> &'static str {
+		"Paused"
+	}
+	fn approve_phone_refused(&self) -> &'static str {
+		"We couldn’t confirm this phone, so nothing changed. Update Verily from your app store and try again."
+	}
+	fn approve_prompt(&self) -> &'static str {
+		"Confirm this change to your Verily account"
+	}
+	fn approve_publish(&self) -> &'static str {
+		"Publish your draft"
+	}
+	fn approve_published(&self) -> &'static str {
+		"It’s live"
+	}
+	fn approve_recording(&self, shortest: i64, longest: i64) -> String {
+		format!("{shortest} to {longest} seconds long")
+	}
+	fn approve_refund(&self, days: i64) -> String {
+		format!("Unused funds stay in escrow until {days} days after it ends")
+	}
+	fn approve_refused(&self) -> &'static str {
+		"Verily couldn’t make this change. Ask your agent to check it and prepare it again."
+	}
+	fn approve_replaces(&self, title: &str) -> String {
+		format!("Replaces your draft “{title}”")
+	}
+	fn approve_reps(&self, movement: &str, count: i64) -> String {
+		format!("{movement}: {count}")
+	}
+	fn approve_resume(&self) -> &'static str {
+		"Resume your action"
+	}
+	fn approve_resume_effect(&self) -> &'static str {
+		"People can start it again right away."
+	}
+	fn approve_resumed(&self) -> &'static str {
+		"Open again"
+	}
+	fn approve_reward(&self, amount: &str, count: i64) -> String {
+		let count_form = if count == 1 {
+			"1 payout".to_owned()
+		} else {
+			format!("{count} payouts")
+		};
+		format!("{amount} each, for up to {count_form}")
+	}
+	fn approve_saved(&self) -> &'static str {
+		"Saved as a draft"
+	}
+	fn approve_scan(&self) -> &'static str {
+		"Scan this code with your phone."
+	}
+	fn approve_scan_body(&self) -> &'static str {
+		"Only the Verily app on your phone can confirm, so nobody can do it for you here."
+	}
+	fn approve_scan_title(&self) -> &'static str {
+		"Confirm on your phone"
+	}
+	fn approve_score(&self, percent: &str) -> String {
+		format!("How sure: {percent}%")
+	}
+	fn approve_sign_in(&self) -> &'static str {
+		"Sign in here instead"
+	}
+	fn approve_spoken_word(&self) -> &'static str {
+		"People say a word Verily gives them"
+	}
+	fn approve_unsupported(&self) -> &'static str {
+		"This phone can’t confirm changes. Use an up-to-date iPhone or Android phone with Verily installed."
+	}
+	fn approve_unsure(&self) -> &'static str {
+		"We lost the connection before Verily answered. Check the request again."
+	}
+	fn approve_until(&self, date: &str) -> String {
+		format!("Payouts end {date}")
+	}
+	fn approve_update(&self) -> &'static str {
+		"This request needs a newer version of Verily. Update the app, then open it again."
+	}
+	fn approve_wins(&self, count: i64) -> String {
+		if count == 1 {
+			"Each person can be paid once".to_owned()
+		} else {
+			format!("Each person can be paid up to {count} times")
+		}
+	}
+	fn approve_withdrawn(&self) -> &'static str {
+		"Your agent took this back"
+	}
+	fn approve_working(&self) -> &'static str {
+		"Confirming…"
 	}
 	fn apps_active_keys(&self, count: i64) -> String {
 		if count == 0 {
