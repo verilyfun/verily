@@ -1088,6 +1088,18 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 		assert!(result.err().unwrap().to_string().contains(webhook_key));
 	}
 	b2_env.insert(webhook_key.into(), STANDARD.encode([0xfb; 32]));
+	// The abuse gate is on in production, and needs a secret of its own.
+	let no_abuse_secret = verily_backend::Backend::from_env_map(
+		rewards.clone(),
+		verification.clone(),
+		None,
+		None,
+		&b2_env,
+		true,
+	);
+	let refusal = no_abuse_secret.err().unwrap().to_string();
+	assert!(refusal.contains("VERILY_ABUSE_RISK_SALT"));
+	b2_env.insert("VERILY_ABUSE_RISK_SALT".into(), STANDARD.encode([0x5c; 32]));
 	let prod_no_signer = verily_backend::Backend::from_env_map(
 		rewards.clone(),
 		verification.clone(),
@@ -1098,6 +1110,44 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 	)
 	.unwrap();
 	assert!(prod_no_signer.receipt_signer.is_none());
+	assert!(prod_no_signer.abuse_gate.is_some());
+
+	// Rewards need the strong Android phone check, so they cannot be on while
+	// Android captures count and nothing can ask Google for it.
+	let play_key = "VERILY_GOOGLE_PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON";
+	let with_rewards = std::sync::Arc::new(planted_rewards());
+	for (rewards, android, play, starts) in [
+		(&with_rewards, true, false, false),
+		(&with_rewards, true, true, true),
+		(&with_rewards, false, false, true),
+		(&rewards, true, false, true),
+	] {
+		let mut env = b2_env.clone();
+		if android {
+			env.insert("VERILY_ANDROID_SIGNING_CERT_SHA256".into(), "ab".repeat(32));
+		}
+		if play {
+			env.insert(play_key.into(), "{}".into());
+		}
+		let backend = verily_backend::Backend::from_env_map(
+			rewards.clone(),
+			verification.clone(),
+			None,
+			None,
+			&env,
+			true,
+		);
+		match backend {
+			Ok(backend) => {
+				assert!(starts);
+				assert_eq!(backend.android_attestation.is_some(), android);
+			}
+			Err(error) => {
+				assert!(!starts);
+				assert!(error.to_string().contains(play_key));
+			}
+		}
+	}
 
 	// Rewards need the strong Android phone check, so they cannot be on while
 	// Android captures count and nothing can ask Google for it.

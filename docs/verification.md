@@ -672,11 +672,30 @@ builds of the runtime.
   - The owner may appeal a decision once, within seven days. The hold stays
     while they wait, and someone other than the original reviewer decides.
   - The audit trail is append-only: a trigger rejects UPDATE and DELETE.
-- **Abuse gate** (`VERILY_ABUSE_RUNTIME_MODE`) assesses value-bearing proof
-  with rotating HMAC pseudonyms (`verily-abuse-v1`); replays of the same bytes
-  across accounts are rejected and flagged completions go to review. Its
-  device pseudonym is the attested `captureDeviceKeyId`, never a key the
-  phone chose. Its assessments are append-only.
+- **Abuse gate** (`verily-abuse-v1`) compares a proof with the last 24 hours
+  of proof, and with every recording ever handed in.
+  - Media and motion are checked as they arrive, before a model is paid or a
+    person is asked to look at them. All proof is checked again just before its
+    attempt verifies, unless a Verily reviewer already accepted it. A creator
+    who overturns a rejection does not skip that check. A failed check fails
+    the transaction, so nothing verifies without an answer.
+  - The bytes of a photo, video, recording or motion trace that already came in
+    with another attempt are refused. Only the later proof is a replay, and an
+    appeal cannot waive it.
+  - These wait for a person: five attempts by one account in ten minutes, three
+    accounts on one phone or four phones on one account in a day, eight accounts
+    at one place (about a kilometre) for one action within two minutes, a
+    capture whose signature never verified, media without a pinned version, and
+    a capture time more than five minutes ahead or a day behind.
+  - A phone is recognised only by the key id from its Android attestation,
+    never by a key the phone chose. An iPhone's key belongs to one account, so
+    iPhones are left to Apple's own signals.
+  - Each answer is stored once under a keyed hash, with the action, the score
+    and the signals, and names no account, attempt or phone. A trigger rejects
+    UPDATE and DELETE.
+  - `VERILY_ABUSE_RUNTIME_MODE` is `enforced` or `disabled`. Unset, production
+    enforces it and development does not. When it is on, the server starts only
+    with a `VERILY_ABUSE_RISK_SALT` of at least 32 bytes.
 
 ## Reading a position
 
