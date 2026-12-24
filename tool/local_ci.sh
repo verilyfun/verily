@@ -15,6 +15,7 @@ DEFAULT_LANES=(
 )
 OPT_IN_LANES=(
 	"docs:check"
+	"test:postgres"
 	"test:server-image"
 )
 ALL_LANES=("${DEFAULT_LANES[@]}" "${OPT_IN_LANES[@]}")
