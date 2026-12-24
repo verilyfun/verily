@@ -219,7 +219,7 @@ impl Pin {
 					.label(l.editor_use_my_location())
 					.on_press(move || {
 						self.locate(
-							crate::location::pin(),
+							crate::location::place(),
 							try_sleep(Duration::from_millis(TIMEOUT_MS)),
 						);
 					})

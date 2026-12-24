@@ -606,13 +606,13 @@ builds of the runtime.
   within 10 m ends the wait at once. One within 65 m starts an 8 second
   settling time, after which the most accurate position heard is used. The
   server still applies the action's own accuracy limit.
-- A place check never uses a position from before it asked. A creator's pin
-  accepts one up to 10 seconds old, because a computer that isn't moving often
-  has no newer one to give.
 - Nearby takes the first position within 300 m, up to a minute old.
-- iPhones, Macs and browsers answer through LeptosKit's location plugin.
-  Android place checks use `verily-capture`, which asks every location source
-  for its highest accuracy in one session.
+- iPhones and Macs answer through LeptosKit's location plugin. Android place
+  checks and pins use `verily-capture`, which asks every location source for
+  its highest accuracy in one session.
+- A browser keeps one watch open for the whole read, which also asks for
+  permission. `navigator.permissions` can't be trusted to say whether someone
+  agreed, and a computer that isn't moving may answer only once.
 - A position that software supplied ends the read, and a place check refuses
   one the platform can't vouch for. Browsers can't tell, so a browser never
   submits a place check.

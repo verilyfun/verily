@@ -768,6 +768,20 @@ mod tests {
 	}
 
 	#[test]
+	fn a_search_that_finds_no_location_takes_the_old_distances_away() {
+		let (mut ui, _) = nearby(390.0);
+		let away = Finder::text("About 1.5 km away");
+		assert!(!ui.find_all(&away).is_empty());
+		// A test has no location to find.
+		ui.tap(&button("Use my location")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		let notice = "This device can't share its location. Open Verily on your phone instead.";
+		assert!(ui.find(&Finder::text(notice)).is_ok());
+		assert!(ui.find_all(&away).is_empty());
+	}
+
+	#[test]
 	fn switching_views_keeps_nearby_and_opens_either_action_under_a_pin() {
 		for width in [320.0, 1280.0] {
 			let (mut tester, nav, room) = nearby(width);

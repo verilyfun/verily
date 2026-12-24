@@ -156,10 +156,11 @@ fn Nearby(point: RwSignal<Option<MapCell>>) -> Element {
 							MapCell::rounded(fix.latitude, fix.longitude)
 								.ok_or(LocationFault::NotFound)
 						});
-						match found {
-							Ok(cell) => point.set(Some(cell)),
-							Err(fault) => location_notice.set(fault.message(&l10n).to_owned()),
+						if let Err(fault) = found {
+							location_notice.set(fault.message(&l10n).to_owned());
 						}
+						// What is near an earlier place says nothing about this one.
+						point.set(found.ok());
 						locating.set(false);
 					});
 				})
