@@ -179,7 +179,9 @@ sequenceDiagram
   a reserved payout; it is released when they link one, until the refund
   window closes.
 - **Valuable payouts need a person.** A payout above the configured review
-  threshold is only released on proof a person accepted.
+  threshold is only released on proof a person accepted. An attempt that would
+  win one waits for a reviewer before anything is reserved, even when every
+  proof was accepted automatically.
 
 ## Server gateway
 
@@ -241,6 +243,10 @@ and every signature KMS returns is verified locally before it is attached.
 | `VERILY_REWARD_SOLANA_GENESIS_HASH`                                                   | Development and test only, for a local validator on devnet settings. Otherwise the cluster's pinned genesis hash is required.                           |
 | `VERILY_REWARD_ESCROW_PROGRAM_ID`                                                     | Optional. Anything other than the generated client's program id is refused outside development and test.                                                |
 | `VERILY_REWARD_MAINNET_ENABLED`                                                       | Exactly `true` to allow mainnet, and only in the production run mode with KMS custody.                                                                  |
+
+A production server with rewards on also needs
+[Play Integrity](verification.md#play-integrity) if it accepts Android captures,
+or it refuses to start.
 
 **Mainnet has not been reviewed for real money.** The program, this gateway,
 and its custody have had no external audit; the mainnet flag exists so that

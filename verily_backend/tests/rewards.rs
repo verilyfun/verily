@@ -27,11 +27,14 @@ use uuid::Uuid;
 use verily_api::ActionCard;
 use verily_api::ActionDetail;
 use verily_api::ActionFilter;
+use verily_api::ActionUptake;
 use verily_api::AttemptStatus;
 use verily_api::DraftFunding;
 use verily_api::DraftInput;
 use verily_api::DraftRecurrence;
 use verily_api::DraftSchedule;
+use verily_api::DraftStatus;
+use verily_api::PayoutsTaken;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
 use verily_app::ops::BeginAttempt;
@@ -59,6 +62,7 @@ use verily_app::ops::SubmitAppeal;
 use verily_app::ops::SubmitLiveProof;
 use verily_app::ops::SubmitLocationProof;
 use verily_backend::jobs::run_payout_recovery_sweep;
+use verily_backend::schema::ActionRow;
 use verily_backend::schema::Attempt;
 use verily_backend::schema::Evidence;
 use verily_backend::schema::RewardPayoutRow;
@@ -81,6 +85,7 @@ fn rewarded_draft(title: &str) -> DraftInput {
 		motion: None,
 		latitude: None,
 		longitude: None,
+		..DraftInput::blank()
 	}
 }
 
@@ -1342,4 +1347,165 @@ async fn an_ended_reward_keeps_its_limits_and_the_indexes_it_gave_out() {
 	decide(&attempts[2]).await;
 	assert_outcome(&world, &attempts[2], "pool_empty").await;
 	assert_eq!(pool_row(&world, &action).await.payouts_reserved, 2);
+}
+
+#[tokio::test]
+async fn a_creator_sees_how_many_rewards_were_taken_even_after_the_reward_ends() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let cal = world.person("cal@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let action = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+	let total = pool_row(&world, &action).await.max_payouts;
+	let uptake = async || {
+		let page = detail(&world, &ada, &action).await.uptake;
+		let rows = world.call(&ada.identity, ListMyActions {}).await.unwrap();
+		assert_eq!(rows[0].uptake, page, "the list and the page agree");
+		page.unwrap()
+	};
+	let expected = |started, checked, verified, refused, taken| ActionUptake {
+		people_started: started,
+		being_checked: checked,
+		verified,
+		not_accepted: refused,
+		payouts: Some(PayoutsTaken { taken, total }),
+	};
+	assert_eq!(uptake().await, expected(0, 0, 0, 0, 0));
+
+	let (accepted, proofs) = start(&world, &bea, &action).await;
+	assert_eq!(uptake().await, expected(1, 0, 0, 0, 0));
+	send(&world, &bea, &accepted, &proofs[0]).await;
+	complete(&world, &bea, &accepted).await;
+	assert_eq!(uptake().await, expected(1, 1, 0, 0, 0));
+	decide_all(&world, &rex, true).await;
+	assert_eq!(uptake().await, expected(1, 0, 1, 0, 1));
+
+	let (refused, _) = start(&world, &cal, &action).await;
+	send(&world, &cal, &refused, &proofs[0]).await;
+	complete(&world, &cal, &refused).await;
+	decide_all(&world, &rex, false).await;
+	assert_eq!(uptake().await, expected(2, 0, 1, 1, 1));
+
+	end_reward(&world, &ada, &action).await;
+	assert_eq!(uptake().await, expected(2, 0, 1, 1, 1));
+
+	// An appeal changes the count once it is answered, not when it is asked.
+	let appeal = world
+		.call(
+			&cal.identity,
+			SubmitAppeal {
+				attempt_id: refused.clone(),
+				reason: "The oak is on the left.".to_owned(),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(uptake().await, expected(2, 0, 1, 1, 1));
+	world
+		.call(
+			&ada.identity,
+			ResolveAppeal {
+				appeal_id: appeal.id,
+				overturn: true,
+				note: "It is there after all.".to_owned(),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(uptake().await, expected(2, 0, 2, 0, 2));
+
+	// The people who took them are told nothing about the others.
+	assert_eq!(detail(&world, &bea, &action).await.uptake, None);
+}
+
+#[tokio::test]
+async fn a_draft_reports_where_the_action_stands_at_every_step() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let mut draft = rewarded_draft("Find the oak");
+	draft.reward_amount.clear();
+	let id = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap()
+		.id;
+	assert_eq!(reload(&world, &ada, &id).await.status, DraftStatus::Draft);
+	world
+		.call(
+			&ada.identity,
+			PublishAction {
+				action_id: id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(reload(&world, &ada, &id).await.status, DraftStatus::Live);
+	for (paused, status) in [(true, DraftStatus::Paused), (false, DraftStatus::Live)] {
+		world
+			.call(
+				&ada.identity,
+				PauseAction {
+					action_id: id.clone(),
+					paused,
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(reload(&world, &ada, &id).await.status, status);
+	}
+	// Nothing in the app completes an action yet, so set the row itself.
+	let sys = world.db.system("complete an action");
+	let mut row = ActionRow::query().first(&sys).await.unwrap().unwrap();
+	"completed".clone_into(&mut row.status);
+	row.save(&sys).await.unwrap();
+	assert_eq!(
+		reload(&world, &ada, &id).await.status,
+		DraftStatus::Completed
+	);
+}
+
+#[tokio::test]
+async fn a_forged_status_neither_publishes_a_draft_nor_reopens_a_live_action() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let mut draft = rewarded_draft("Find the oak");
+	draft.reward_amount.clear();
+	draft.status = DraftStatus::Live;
+	let id = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap()
+		.id;
+	let mut saved = reload(&world, &ada, &id).await;
+	assert_eq!(saved.status, DraftStatus::Draft);
+
+	saved.status = DraftStatus::Completed;
+	world
+		.call(&ada.identity, SaveAction { draft: saved })
+		.await
+		.unwrap();
+	assert_eq!(reload(&world, &ada, &id).await.status, DraftStatus::Draft);
+
+	world
+		.call(
+			&ada.identity,
+			PublishAction {
+				action_id: id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	let live = reload(&world, &ada, &id).await;
+	let mut forged = live.clone();
+	forged.status = DraftStatus::Draft;
+	"Changed after publishing".clone_into(&mut forged.title);
+	assert_invalid(
+		world
+			.call(&ada.identity, SaveAction { draft: forged })
+			.await,
+		"rewardTermsLocked",
+	);
+	assert_eq!(reload(&world, &ada, &id).await, live);
 }

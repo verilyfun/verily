@@ -181,11 +181,23 @@ pub fn begin_fund_escrow(action_id: String, done: impl FnOnce(Result<(), LinkFau
 	{
 		session::start_fund(action_id, done);
 	}
-	#[cfg(not(all(feature = "android", target_arch = "wasm32")))]
+	#[cfg(test)]
+	FUNDING.with_borrow_mut(|open| *open = Some((action_id, Box::new(done))));
+	#[cfg(not(any(test, all(feature = "android", target_arch = "wasm32"))))]
 	{
 		let _ = action_id;
 		done(Err(LinkFault::Unsupported));
 	}
+}
+
+/// The action a test is funding, and how to answer for its wallet.
+#[cfg(test)]
+pub(crate) type OpenFunding = (String, Box<dyn FnOnce(Result<(), LinkFault>)>);
+
+#[cfg(test)]
+thread_local! {
+	pub(crate) static FUNDING: std::cell::RefCell<Option<OpenFunding>> =
+		const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(feature = "android", target_arch = "wasm32"))]

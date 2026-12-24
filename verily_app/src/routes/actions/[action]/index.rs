@@ -1,28 +1,50 @@
 //! One action, `/actions/:action`: what to do, where, the proof requirements,
 //! and the reward already in escrow, then the way to start.
 
+use std::time::Duration;
+
 use leptoskit::component;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
+use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
+use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
+use leptoskit::prelude::remember_keyed;
+use leptoskit::query::MutationScope;
+use leptoskit::query::QueryFilter;
+use leptoskit::query::RefetchOptions;
+use leptoskit::query::try_sleep;
 use leptoskit::query::use_mutation;
+use leptoskit::query::use_query_client;
+use leptoskit::reactive::Executor;
+use leptoskit::rpc::FnError;
+use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::mutation_scope;
+use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_router::Route;
 use verily_ink::sketches;
+use verily_shared::Timestamp;
 
+use crate::availability;
 use crate::chrome;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
+use crate::model::ActionAvailability;
 use crate::model::ActionDetail;
+use crate::model::ActionUptake;
+use crate::model::AttemptOpened;
 use crate::model::ProofKind;
 use crate::model::ProofNeed;
 use crate::ops::BeginAttempt;
 use crate::ops::GetAction;
 use crate::routes::Capture;
+use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::theme;
 use crate::theme::Role;
@@ -35,26 +57,67 @@ pub struct Action {
 /// One action.
 #[component]
 pub fn Page(route: &Action, navigation: &Navigation) -> Element {
+	page(route, navigation, mutation_scope::<BeginAttempt>())
+}
+
+fn page(
+	route: &Action,
+	navigation: &Navigation,
+	scope: MutationScope<BeginAttempt, AttemptOpened, FnError>,
+) -> Element {
 	let l10n = use_l10n();
-	let action_id = route.action.clone();
-	let detail = use_rpc_query(move || GetAction {
-		action_id: action_id.clone(),
-	});
+	let read = GetAction {
+		action_id: route.action.clone(),
+	};
+	// What the line above Start says while nothing keeps Start off.
+	let said = remember_keyed(&read.action_id, || None::<String>);
+	// Whether a press waits for its answer. `begin` can't say, because a browser
+	// makes it anew on every redraw. Nothing clears this after a success: that
+	// opens the capture page, and the value goes when the person leaves this one.
+	let starting = remember_keyed(&read.action_id, || false);
+	let answered = ask_when_due(read.clone());
+	let detail = use_rpc_query(move || read.clone());
+	// It was withdrawn, or never was here. The query tries again a few times
+	// before it calls that an error, but the first answer is clear enough.
+	let gone = move || {
+		let error = detail.error().or_else(|| detail.failure_reason());
+		error.is_some_and(|error| error.message() == "notFound")
+	};
+	let edit = navigation.clone();
 	let navigation = navigation.clone();
 	let journey = crate::routes::r::request::Journey::current();
 	let begin = use_mutation(
-		mutation_scope::<BeginAttempt>().with_on_success(move |args| {
-			let current = navigation.current();
-			if matches!(&current, crate::Route::Action(route) if route.action == args.variables.action_id)
-			{
-				let next = crate::Route::Capture(Capture {
-					attempt: args.data.attempt_id,
-					requirement: args.data.requirement_id,
-				});
-				journey.advance(&current, &next);
-				navigation.navigate(next);
-			}
-		}),
+		scope
+			.with_on_success(move |args| {
+				let current = navigation.current();
+				if matches!(&current, crate::Route::Action(route) if route.action == args.variables.action_id)
+				{
+					let next = crate::Route::Capture(Capture {
+						attempt: args.data.attempt_id,
+						requirement: args.data.requirement_id,
+					});
+					journey.advance(&current, &next);
+					navigation.navigate(next);
+				}
+			})
+			.with_on_error(move |args| {
+				if matches!(
+					args.error.message(),
+					"actionUnavailable" | "appProofUnavailable" | "notFound"
+				) {
+					// It changed since this page loaded. Ask what is true now.
+					let read = GetAction {
+						action_id: args.variables.action_id,
+					};
+					drop(
+						args.client
+							.invalidate_query(&query_scope::<GetAction>(), &read.into()),
+					);
+				}
+				// The page may be gone by now.
+				let _ = said.try_set(Some(refusal(&args.error, &l10n)));
+				let _ = starting.try_set(false);
+			}),
 	);
 	View()
 		.class(format!("{} {}", theme::PANE, theme::TYPE))
@@ -63,11 +126,12 @@ pub fn Page(route: &Action, navigation: &Navigation) -> Element {
 			View()
 				.class(theme::COLUMN)
 				.child(Show(
-					move || detail.is_loading(),
+					move || detail.is_pending() && !gone(),
 					move || chrome::Loading(l10n.action_loading()).class("pt-6"),
 				))
 				.child(Show(
-					move || detail.is_error(),
+					// A page that has loaded stays as it is when asking again fails.
+					move || detail.is_loading_error() && !gone(),
 					move || {
 						chrome::Failed(
 							l10n.action_load_failed_title(),
@@ -78,37 +142,131 @@ pub fn Page(route: &Action, navigation: &Navigation) -> Element {
 						)
 					},
 				))
-				.child(Show(
-					move || detail.data().is_none() && !detail.is_loading() && !detail.is_error(),
-					move || chrome::Heading(l10n.action_not_found_title(), None).class("pt-6"),
-				)),
+				.child(Show(gone, move || {
+					chrome::Heading(l10n.action_not_found_title(), None)
+						.class("pt-6")
+						.role(AriaRole::Alert)
+				})),
 		)
 		.child(
 			For(
-				move || detail.data().into_iter().collect::<Vec<_>>(),
+				move || {
+					let shown = detail.data().filter(|_| !gone());
+					shown.into_iter().collect::<Vec<_>>()
+				},
 				|item: &ActionDetail| item.id.clone(),
 				move |item| {
+					answered();
+					let now = availability::now();
 					let id = item.id.clone();
+					let blocked = availability::blocked(&item, now, &l10n);
+					if availability::state(&item) == ActionAvailability::NotYetOpen {
+						said.set(Some(l10n.action_open_now().to_owned()));
+					}
 					let start = chrome::Primary::builder()
 						.label(l10n.action_start())
-						.disabled(begin.is_pending())
+						.disabled(starting.get() || blocked.is_some())
 						.on_press(move || {
+							if starting.get_untracked() {
+								return;
+							}
+							// First, because a write redraws the page in a browser, and
+							// that ends `begin`.
 							begin.mutate(BeginAttempt {
 								action_id: id.clone(),
 							});
+							starting.set(true);
+							said.set(None);
 						})
 						.seed(chrome::seed_for(&item.id) + 17)
 						.build();
-					details(item, start)
+					let status = blocked.or_else(|| {
+						if starting.get() {
+							Some(l10n.action_starting().to_owned())
+						} else {
+							said.get()
+						}
+					});
+					details(item, now, &edit, Start(status, start))
 				},
 			)
 			.class(theme::PANE),
 		)
 }
 
-fn details(item: ActionDetail, start: Element) -> Element {
+/// What to call when an answer arrives. It asks the server again once the
+/// action is due to open or close, for as long as the page is on screen.
+///
+/// The query's own refetch interval has one fixed length. This wait depends on
+/// every answer.
+fn ask_when_due(read: GetAction) -> impl Fn() + Clone + Send + Sync + 'static {
+	// Timers stop while a phone sleeps, so look at its clock this often.
+	const LOOK: Duration = Duration::from_secs(5);
+
+	let asking = remember_keyed(&read.action_id, || false);
+	let client = use_query_client();
+	let args = Args::new(read);
+	move || {
+		if asking.get_untracked() {
+			return;
+		}
+		asking.set(true);
+		let (client, args) = (client.clone(), args.clone());
+		Executor::spawn_local(async move {
+			let scope = query_scope::<GetAction>();
+			// The signal goes when the page does.
+			while asking.try_get_untracked().is_some() {
+				let known = client.get_query_state(&scope, &args);
+				let Some(mut wait) = known.as_ref().and_then(availability::ask_again_in) else {
+					asking.set(false);
+					return;
+				};
+				if wait.is_zero() {
+					let join = RefetchOptions {
+						cancel_refetch: false,
+					};
+					client
+						.refetch_queries_with(QueryFilter::key(&scope, &args), join)
+						.await;
+					wait = availability::SOONEST;
+				}
+				if try_sleep(wait.min(LOOK)).await.is_err() {
+					return;
+				}
+			}
+		});
+	}
+}
+
+/// A refused start in plain words. Codes stay out of the page.
+fn refusal(error: &FnError, l10n: &L10n) -> String {
+	match error.message() {
+		"actionUnavailable" | "appProofUnavailable" => l10n.action_start_unavailable(),
+		"notFound" => l10n.action_not_found_title(),
+		_ => l10n.error_generic(),
+	}
+	.to_owned()
+}
+
+fn details(item: ActionDetail, now: Timestamp, navigation: &Navigation, start: Element) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
+	let creator_panel = item.viewer_is_creator.then(|| {
+		CreatorPanel(
+			item.id.clone(),
+			availability::state(&item),
+			item.uptake,
+			navigation.clone(),
+			seed + 19,
+		)
+	});
+	let schedule = availability::schedule(&item, now, &l10n);
+	let schedule = (!schedule.is_empty()).then(|| {
+		View()
+			.test_id("action-schedule")
+			.class("flex-row flex-wrap gap-2 sm:gap-3")
+			.children(schedule.into_iter().map(chrome::Label))
+	});
 	let creator = (!item.creator.trim().is_empty()).then(|| l10n.do_creator_by(&item.creator));
 	let summary = item.summary.trim();
 	let description = (!summary.is_empty() && !summary.eq_ignore_ascii_case(item.title.trim()))
@@ -155,7 +313,9 @@ fn details(item: ActionDetail, start: Element) -> Element {
 							theme::COLUMN
 						))
 						.child(chrome::Heading(item.title, creator).class("max-sm:gap-1"))
+						.children(creator_panel)
 						.children(description)
+						.children(schedule)
 						.child(
 							View()
 								.class("flex-row flex-wrap items-start gap-2 sm:gap-3")
@@ -189,6 +349,111 @@ fn details(item: ActionDetail, start: Element) -> Element {
 				}))
 				.child(start),
 		)
+}
+
+/// Start, with why it is off or was refused, or that it has come on, right
+/// above it. The line is there while it is empty, because a screen reader only
+/// speaks up when a line it already knows changes.
+#[component]
+fn Start(status: Option<String>, button: Element) -> Element {
+	View()
+		.class("w-full")
+		.child(
+			View()
+				.test_id("action-start-reason")
+				.role(AriaRole::Status)
+				.children(status.map(|status| chrome::Body(status).class("pb-2"))),
+		)
+		.child(button)
+}
+
+/// Tells the creator what they are looking at and how it's going, with the way
+/// to change it.
+#[component]
+fn CreatorPanel(
+	id: String,
+	state: ActionAvailability,
+	uptake: Option<ActionUptake>,
+	navigation: Navigation,
+	seed: i64,
+) -> Element {
+	let l10n = use_l10n();
+	// Beside Start is the reason for every other state.
+	let status = match state {
+		ActionAvailability::Draft => Some(l10n.action_creator_draft()),
+		ActionAvailability::Open => Some(l10n.action_creator_live()),
+		_ => None,
+	};
+	chrome::Card(
+		seed,
+		Fragment::new()
+			.with(
+				View()
+					.class("flex-row flex-wrap items-center gap-2 sm:gap-3")
+					.child(
+						View()
+							.class("grow shrink basis-48 min-w-0 gap-1")
+							.child(chrome::Title(l10n.action_creator_title()))
+							.children(status.map(chrome::Muted)),
+					)
+					.child(
+						chrome::Quiet::builder()
+							.label(l10n.action_creator_edit())
+							.on_press(move || {
+								navigation.navigate(EditAction { action: id.clone() })
+							})
+							.seed(seed + 1)
+							.build(),
+					),
+			)
+			.with(uptake.map(|uptake| Uptake(uptake, state))),
+	)
+	.class("max-sm:p-3")
+}
+
+/// Whether people take the action up: a line for each thing that has happened,
+/// so a new action doesn't open on a row of zeroes. Counts, never who.
+#[component]
+fn Uptake(uptake: ActionUptake, state: ActionAvailability) -> Element {
+	let l10n = use_l10n();
+	let mut lines = Vec::new();
+	if uptake.people_started > 0 {
+		lines.push(l10n.action_uptake_started(uptake.people_started));
+		if uptake.being_checked > 0 {
+			lines.push(l10n.action_uptake_checking(uptake.being_checked));
+		}
+		lines.push(l10n.hub_verified_count(uptake.verified));
+		if uptake.not_accepted > 0 {
+			lines.push(l10n.action_uptake_not_accepted(uptake.not_accepted));
+		}
+	} else {
+		let ended = matches!(
+			state,
+			ActionAvailability::Closed | ActionAvailability::Full | ActionAvailability::Completed
+		);
+		let nobody = if ended {
+			l10n.hub_uptake_nobody()
+		} else {
+			l10n.action_uptake_nobody()
+		};
+		lines.push(nobody.to_owned());
+	}
+	// The creator can win one of their own rewards.
+	if let Some(payouts) = uptake.payouts
+		&& (uptake.people_started > 0 || payouts.taken > 0)
+	{
+		lines.push(l10n.action_uptake_rewards(payouts.total, payouts.taken));
+	}
+	View()
+		.test_id("action-uptake")
+		.role(AriaRole::List)
+		.class("gap-1 sm:flex-row sm:flex-wrap sm:gap-x-4")
+		.children(lines.into_iter().map(|line| {
+			View()
+				.test_id("action-uptake-line")
+				.role(AriaRole::ListItem)
+				.child(chrome::Label(line))
+		}))
 }
 
 /// The place: a sketched map with the pin and the hatched radius, its name,
@@ -229,7 +494,8 @@ fn Place(name: String, radius_meters: i64, seed: i64) -> Element {
 	.class("max-sm:p-3 max-[360px]:py-2")
 }
 
-/// Before the attempt these are instructions, in capture order.
+/// Before the attempt these are instructions, in capture order, with what the
+/// creator asks people to do for each.
 #[component]
 fn Proof(proof: ProofNeed, number: usize) -> Element {
 	let l10n = use_l10n();
@@ -245,11 +511,25 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 	};
 	let title = proof.title.trim();
 	let custom = !title.is_empty() && !title.eq_ignore_ascii_case(kind);
+	let instructions: Vec<_> = proof
+		.instructions
+		.as_deref()
+		.unwrap_or_default()
+		.lines()
+		.map(str::trim)
+		.filter(|line| !line.is_empty() && !line.eq_ignore_ascii_case(title))
+		.map(chrome::Muted)
+		.collect();
 	View()
 		.role(AriaRole::ListItem)
-		.class("flex-row items-center gap-2 min-h-8 sm:min-h-11")
+		.class("flex-row gap-2 min-h-8 sm:min-h-11")
+		.class(if instructions.is_empty() {
+			"items-center"
+		} else {
+			"items-start pb-2"
+		})
 		// Short steps can share a line. Creator instructions keep the full measure.
-		.class(if custom {
+		.class(if custom || !instructions.is_empty() {
 			"max-[360px]:w-full"
 		} else {
 			"max-[360px]:grow max-[360px]:basis-28"
@@ -270,7 +550,8 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 			View()
 				.class("flex-1 min-w-0")
 				.child(chrome::Body(if custom { title } else { kind }))
-				.children(custom.then(|| chrome::Muted(kind))),
+				.children(custom.then(|| chrome::Label(kind)))
+				.children(instructions),
 		)
 }
 
@@ -323,11 +604,18 @@ fn Reward(label: String, funded: bool, remaining: Option<i64>, seed: i64) -> Ele
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use leptoskit::native::NativeKind;
-	use leptoskit::query::use_query_client;
-	use leptoskit::reactive::Owner;
-	use leptoskit::rpc::client::query_scope;
+	use leptoskit::native::{NativeEvent, NativeKind};
+	use leptoskit::query::{QueryClient, QueryScope, use_query_client};
+	use leptoskit::reactive::{Owner, RenderEffect};
+	use leptoskit::remember::ScreenState;
+	use leptoskit::rpc::client::Args;
 	use leptoskit_testing::{Finder, WidgetTester};
+	use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+	use std::sync::{Arc, Mutex};
+	use std::time::Duration;
+
+	use crate::model::DraftRecurrence;
+	use crate::model::PayoutsTaken;
 
 	fn action() -> ActionDetail {
 		ActionDetail {
@@ -344,12 +632,14 @@ mod tests {
 					kind: ProofKind::Photo,
 					title: "Photo".into(),
 					live: true,
+					instructions: None,
 				},
 				ProofNeed {
 					id: "place".into(),
 					kind: ProofKind::Presence,
 					title: " Be there ".into(),
 					live: true,
+					instructions: None,
 				},
 			],
 			rewarded: true,
@@ -357,6 +647,12 @@ mod tests {
 			reward_label: "2 USDC".into(),
 			paused: false,
 			payouts_remaining: Some(20),
+			viewer_is_creator: false,
+			availability: Some(ActionAvailability::Open),
+			opens_at: None,
+			closes_at: None,
+			recurrence: Some(DraftRecurrence::Once),
+			uptake: None,
 		}
 	}
 
@@ -372,14 +668,7 @@ mod tests {
 		let shared = crate::Shared::new();
 		owner.with(|| {
 			shared.provide();
-			use_query_client().set_query_data(
-				&query_scope::<GetAction>(),
-				GetAction {
-					action_id: item.id.clone(),
-				}
-				.into(),
-				item,
-			);
+			answer(item);
 		});
 		let tester = WidgetTester::new(
 			move || {
@@ -509,6 +798,7 @@ mod tests {
 			title: "Describe the weather".into(),
 			kind: ProofKind::Note,
 			live: false,
+			instructions: None,
 		});
 		let (mut ui, _) = screen(item);
 		ui.resize(390.0, 844.0).unwrap();
@@ -584,6 +874,1002 @@ mod tests {
 				ui.find(&Finder::aria_role(AriaRole::Button, "Start"))
 					.is_ok()
 			);
+		}
+	}
+
+	/// What the server answers for this action from now on.
+	fn answer(item: ActionDetail) {
+		answer_from(&query_scope::<GetAction>(), item);
+	}
+
+	/// The same, when the page asks `server` for later answers.
+	fn answer_from(
+		server: &QueryScope<Args<GetAction>, ActionDetail, FnError>,
+		item: ActionDetail,
+	) {
+		let action_id = item.id.clone();
+		use_query_client().set_query_data(server, GetAction { action_id }.into(), item);
+	}
+
+	/// The page as a browser shows it. A write redraws it at once, even halfway
+	/// through a press. What it remembers outlives that, but not the visit.
+	fn visit(
+		navigation: &Navigation,
+		begin: MutationScope<BeginAttempt, AttemptOpened, FnError>,
+		answer: impl FnOnce(),
+	) -> (WidgetTester, QueryClient) {
+		crate::test_runtime::install();
+		let owner = Owner::new();
+		let shared = crate::Shared::new();
+		let (state, client) = owner.with(|| {
+			shared.provide();
+			answer();
+			(ScreenState::new(), use_query_client())
+		});
+		let navigation = navigation.clone();
+		let draw = Arc::new(move || {
+			owner.cleanup();
+			owner.with(|| {
+				shared.provide();
+				state.provide();
+				state.build(|| {
+					let mut shown = match navigation.current() {
+						crate::Route::Action(route) => page(&route, &navigation, begin.clone()),
+						_ => View(),
+					};
+					shown.expand_regions();
+					shown
+				})
+			})
+		});
+		let browser = Owner::new();
+		let redraw = draw.clone();
+		browser.with(|| RenderEffect::new(move |_| drop(redraw())));
+		let ui = WidgetTester::new(
+			move || {
+				// The effect runs for as long as its owner lives.
+				let _ = &browser;
+				draw()
+			},
+			320.0,
+			700.0,
+		)
+		.unwrap();
+		(ui, client)
+	}
+
+	/// What a screen reader is told about Start.
+	fn status(ui: &WidgetTester) -> String {
+		let line = ui.find(&Finder::test_id("action-start-reason")).unwrap();
+		line.props.aria().live_text.clone().unwrap()
+	}
+
+	fn start(ui: &WidgetTester) -> leptoskit_testing::Widget {
+		ui.find(&Finder::aria_role(AriaRole::Button, "Start"))
+			.unwrap()
+	}
+
+	fn enabled(ui: &WidgetTester) -> bool {
+		start(ui).props.enabled.unwrap_or(true)
+	}
+
+	/// Start is on the screen, below the scrolling details.
+	fn assert_start_is_on_screen(ui: &WidgetTester, height: f32) {
+		let details = ui.find(&Finder::test_id("action-details")).unwrap().frame;
+		let footer = ui.find(&Finder::test_id("action-footer")).unwrap().frame;
+		let start = start(ui).frame;
+		assert!(details.height > 0.0, "{details:?}");
+		assert!(details.y + details.height <= footer.y + 0.1);
+		assert!(start.height >= 44.0 && start.x >= 16.0);
+		assert!(start.y + start.height <= height, "{start:?} in {height}");
+	}
+
+	#[test]
+	fn each_proof_shows_what_people_do_for_it() {
+		let mut item = action();
+		item.proofs[0].instructions =
+			Some("Stand in the middle.\n\n Keep the water in view. ".into());
+		item.proofs[1].instructions = Some("Share your location on the bridge.".into());
+		let (mut ui, _) = screen(item);
+		assert_start_is_on_screen(&ui, 700.0);
+		assert!(enabled(&ui));
+		// Tall enough to see every step without scrolling.
+		ui.resize(390.0, 1200.0).unwrap();
+		ui.pump();
+		let y = |label: &str| ui.find(&Finder::text(label)).unwrap().frame.y;
+		let order = [
+			"Photo",
+			"Stand in the middle.",
+			"Keep the water in view.",
+			"Be there",
+			"Share your location on the bridge.",
+		]
+		.map(y);
+		assert!(order.is_sorted(), "{order:?}");
+	}
+
+	#[test]
+	fn instructions_that_only_repeat_the_title_are_not_shown_twice() {
+		let mut item = action();
+		item.proofs[1].instructions = Some("Be there".into());
+		let (ui, _) = screen(item);
+		assert_eq!(ui.find_all(&Finder::text("Be there")).len(), 1);
+	}
+
+	#[test]
+	fn a_small_phone_keeps_start_on_screen_under_the_longest_instructions() {
+		let long = "Walk to the gate and wait. ".repeat(37);
+		assert!(long.len() > 990);
+		let mut item = action();
+		for proof in &mut item.proofs {
+			proof.instructions = Some(long.clone());
+		}
+		item.viewer_is_creator = true;
+		item.uptake = Some(ActionUptake {
+			people_started: 5,
+			being_checked: 2,
+			verified: 12,
+			not_accepted: 3,
+			payouts: Some(PayoutsTaken {
+				taken: 4,
+				total: 10,
+			}),
+		});
+		item.closes_at = Some("2999-01-03T18:30:00+00:00".into());
+		item.recurrence = Some(DraftRecurrence::Daily);
+		for availability in [
+			ActionAvailability::Open,
+			ActionAvailability::Full,
+			ActionAvailability::Held,
+		] {
+			item.availability = Some(availability);
+			let (mut ui, _) = screen(item.clone());
+			for (width, height) in [(320.0, 700.0), (320.0, 568.0)] {
+				ui.resize(width, height).unwrap();
+				ui.pump();
+				assert_start_is_on_screen(&ui, height);
+			}
+			// The whole text is there to scroll to, wrapped inside the gutters.
+			ui.resize(320.0, 5000.0).unwrap();
+			ui.pump();
+			let steps = ui.find_all(&Finder::text(long.trim()));
+			assert_eq!(steps.len(), 2);
+			for step in steps {
+				let frame = step.frame;
+				assert!(
+					frame.x >= 16.0 && frame.x + frame.width <= 304.0 && frame.height > 400.0,
+					"{frame:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn start_is_off_with_the_reason_beside_it_while_the_server_would_refuse() {
+		let own_app = ProofNeed {
+			id: "app".into(),
+			kind: ProofKind::App,
+			title: "Trail club".into(),
+			live: false,
+			instructions: None,
+		};
+		for (availability, creator, proof, reason) in [
+			(
+				ActionAvailability::NotYetOpen,
+				false,
+				None,
+				"Opens 3 January 2999, 09:00 UTC",
+			),
+			(
+				ActionAvailability::Closed,
+				false,
+				None,
+				"Closed 5 January 2999, 18:30 UTC",
+			),
+			(
+				ActionAvailability::Full,
+				false,
+				None,
+				"Everyone this action could take has already finished it.",
+			),
+			(
+				ActionAvailability::Paused,
+				false,
+				None,
+				"It's paused, so nobody can start it.",
+			),
+			(ActionAvailability::Completed, false, None, "It's finished."),
+			(
+				ActionAvailability::Draft,
+				true,
+				None,
+				"Publish it first, then you can start it.",
+			),
+			(
+				ActionAvailability::Held,
+				true,
+				None,
+				"We're reviewing this action for safety, so people can't see it right now.",
+			),
+			(
+				ActionAvailability::AppUnavailable,
+				false,
+				Some(own_app.clone()),
+				"This action can't be started right now.",
+			),
+			(
+				ActionAvailability::Open,
+				true,
+				Some(own_app),
+				"Your App can't confirm you, so you can't do this one yourself.",
+			),
+		] {
+			let mut item = action();
+			item.availability = Some(availability);
+			item.viewer_is_creator = creator;
+			item.proofs.extend(proof);
+			item.opens_at = Some("2999-01-03T09:00:00+00:00".into());
+			item.closes_at = Some("2999-01-05T18:30:00+00:00".into());
+			let (ui, navigation) = screen(item);
+			assert!(!enabled(&ui), "{availability:?}");
+			// Only true while other people can open it.
+			let live = creator && availability == ActionAvailability::Open;
+			assert_eq!(ui.tree().contains("It's live."), live, "{availability:?}");
+			let beside = ui
+				.find(&Finder::test_id("action-start-reason"))
+				.unwrap()
+				.frame;
+			let text = ui.find(&Finder::text(reason)).unwrap().frame;
+			let start = start(&ui).frame;
+			assert!(beside.y <= text.y && text.y + text.height <= start.y);
+			assert!(start.y - (beside.y + beside.height) <= 16.0);
+			assert_start_is_on_screen(&ui, 700.0);
+			assert_eq!(
+				navigation.current(),
+				crate::Route::Action(Action {
+					action: "river".into()
+				})
+			);
+		}
+	}
+
+	#[test]
+	fn an_open_action_says_until_when_and_how_often_only_if_it_has_limits() {
+		let (ui, _) = screen(action());
+		assert!(ui.find_all(&Finder::test_id("action-schedule")).is_empty());
+		assert!(
+			ui.find_all(&Finder::test_id("action-start-reason"))
+				.is_empty()
+		);
+		assert!(!ui.tree().contains("UTC"));
+
+		let (ui, _) = screen(ActionDetail {
+			closes_at: Some("2999-01-05T18:30:00+00:00".into()),
+			recurrence: Some(DraftRecurrence::Daily),
+			..action()
+		});
+		ui.find(&Finder::text("Open until 5 January 2999, 18:30 UTC"))
+			.unwrap();
+		ui.find(&Finder::text("Once a day")).unwrap();
+		assert!(enabled(&ui));
+	}
+
+	#[test]
+	fn the_creator_sees_whose_it_is_and_can_edit_it() {
+		for (availability, status) in [
+			(
+				ActionAvailability::Draft,
+				"It's a draft, so nobody can see it yet.",
+			),
+			(
+				ActionAvailability::Open,
+				"It's live. This is what people see.",
+			),
+		] {
+			let (mut ui, navigation) = screen(ActionDetail {
+				viewer_is_creator: true,
+				availability: Some(availability),
+				..action()
+			});
+			ui.find(&Finder::text("This is your action")).unwrap();
+			ui.find(&Finder::text(status)).unwrap();
+			// The server lets a creator try their own live action.
+			assert_eq!(enabled(&ui), availability == ActionAvailability::Open);
+			ui.tap(&Finder::aria_role(AriaRole::Button, "Edit"))
+				.unwrap();
+			assert_eq!(
+				navigation.current(),
+				crate::Route::EditAction(EditAction {
+					action: "river".into()
+				})
+			);
+		}
+		let (ui, _) = screen(action());
+		assert!(!ui.tree().contains("This is your action"));
+		assert!(
+			ui.find_all(&Finder::aria_role(AriaRole::Button, "Edit"))
+				.is_empty()
+		);
+	}
+
+	const NOBODY: &str = "Nobody else has started this yet. When someone does, you'll see it here.";
+
+	/// The creator's page, saying `uptake` about an action in `state`.
+	fn creators(state: ActionAvailability, uptake: Option<ActionUptake>) -> ActionDetail {
+		ActionDetail {
+			viewer_is_creator: true,
+			availability: Some(state),
+			uptake,
+			..action()
+		}
+	}
+
+	#[test]
+	fn a_creator_reads_how_people_take_it_up_one_line_at_a_time() {
+		let taken = |taken, total| Some(PayoutsTaken { taken, total });
+		for (uptake, lines) in [
+			(ActionUptake::default(), &[NOBODY][..]),
+			(
+				ActionUptake {
+					people_started: 1,
+					payouts: taken(0, 1),
+					..ActionUptake::default()
+				},
+				&[
+					"1 person started",
+					"No verified completions yet",
+					"0 of 1 reward taken",
+				],
+			),
+			(
+				ActionUptake {
+					people_started: 5,
+					being_checked: 1,
+					verified: 1,
+					not_accepted: 1,
+					payouts: None,
+				},
+				&[
+					"5 people started",
+					"1 attempt being checked",
+					"1 verified completion",
+					"1 attempt not accepted",
+				],
+			),
+			(
+				ActionUptake {
+					people_started: 5,
+					being_checked: 2,
+					verified: 12,
+					not_accepted: 3,
+					payouts: taken(4, 10),
+				},
+				&[
+					"5 people started",
+					"2 attempts being checked",
+					"12 verified completions",
+					"3 attempts not accepted",
+					"4 of 10 rewards taken",
+				],
+			),
+			// The creator can win one of their own rewards.
+			(
+				ActionUptake {
+					payouts: taken(1, 10),
+					..ActionUptake::default()
+				},
+				&[NOBODY, "1 of 10 rewards taken"],
+			),
+		] {
+			let (mut ui, _) = screen(creators(ActionAvailability::Open, Some(uptake)));
+			for width in [320.0, 390.0, 1200.0] {
+				ui.resize(width, 1400.0).unwrap();
+				ui.pump();
+				let list = ui.find(&Finder::test_id("action-uptake")).unwrap().frame;
+				let places: Vec<_> = lines
+					.iter()
+					.map(|line| ui.find(&Finder::text(*line)).unwrap().frame)
+					.collect();
+				assert!(
+					places.is_sorted_by(|a, b| (a.y, a.x) < (b.y, b.x)),
+					"{places:?}"
+				);
+				for place in places {
+					assert!(place.x >= list.x && place.x + place.width <= width - 16.0);
+					assert!(place.y >= list.y && place.y + place.height <= list.y + list.height);
+				}
+			}
+			assert_eq!(
+				ui.find_all(&Finder::test_id("action-uptake-line")).len(),
+				lines.len(),
+				"nothing else is said: {}",
+				ui.tree()
+			);
+		}
+	}
+
+	#[test]
+	fn an_action_nobody_can_start_any_more_promises_no_news() {
+		for (state, words) in [
+			(ActionAvailability::NotYetOpen, NOBODY),
+			(ActionAvailability::Paused, NOBODY),
+			(ActionAvailability::Closed, "Nobody else has started this."),
+			(ActionAvailability::Full, "Nobody else has started this."),
+			(
+				ActionAvailability::Completed,
+				"Nobody else has started this.",
+			),
+		] {
+			let (ui, _) = screen(creators(state, Some(ActionUptake::default())));
+			ui.find(&Finder::text(words)).unwrap();
+		}
+	}
+
+	#[test]
+	fn rewards_taken_stay_on_the_page_after_the_reward_ends() {
+		let (ui, _) = screen(ActionDetail {
+			rewarded: false,
+			funded: false,
+			reward_label: String::new(),
+			payouts_remaining: None,
+			..creators(
+				ActionAvailability::Open,
+				Some(ActionUptake {
+					people_started: 4,
+					verified: 4,
+					payouts: Some(PayoutsTaken {
+						taken: 3,
+						total: 10,
+					}),
+					..ActionUptake::default()
+				}),
+			)
+		});
+		ui.find(&Finder::text("3 of 10 rewards taken")).unwrap();
+		assert!(!ui.tree().contains("in escrow"));
+	}
+
+	#[test]
+	fn only_the_creator_of_a_published_action_sees_uptake() {
+		let counts = Some(ActionUptake {
+			people_started: 5,
+			..ActionUptake::default()
+		});
+		let mut leaked = creators(ActionAvailability::Open, counts);
+		leaked.viewer_is_creator = false;
+		for item in [
+			action(),
+			leaked,
+			creators(ActionAvailability::Draft, None),
+			// An older server doesn't say.
+			creators(ActionAvailability::Open, None),
+		] {
+			let (ui, _) = screen(item);
+			assert!(ui.find_all(&Finder::test_id("action-uptake")).is_empty());
+			assert!(!ui.tree().contains("people started"));
+		}
+	}
+
+	#[test]
+	fn a_refused_start_is_explained_and_can_be_tried_again() {
+		for (code, words) in [
+			(
+				"actionUnavailable",
+				"This action can't be started right now.",
+			),
+			(
+				"appProofUnavailable",
+				"This action can't be started right now.",
+			),
+			("notFound", "This action isn't here"),
+			(
+				"somethingNew",
+				"Something went wrong. Try again in a moment.",
+			),
+		] {
+			let calls = Arc::new(AtomicUsize::new(0));
+			let counted = calls.clone();
+			let scope = MutationScope::new(move |_: BeginAttempt| {
+				counted.fetch_add(1, Ordering::SeqCst);
+				std::future::ready(Err::<AttemptOpened, _>(FnError::Server(code.into())))
+			});
+			let navigation = Navigation::new(Action {
+				action: "river".into(),
+			});
+			let (mut ui, client) = visit(&navigation, scope, || answer(action()));
+			for attempt in 1..=2 {
+				ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+					.unwrap();
+				crate::test_runtime::settle();
+				ui.pump();
+				assert_eq!(calls.load(Ordering::SeqCst), attempt, "{code}");
+				let reason = ui.find(&Finder::test_id("action-start-reason")).unwrap();
+				let text = ui.find(&Finder::text(words)).unwrap();
+				assert!(reason.frame.y <= text.frame.y);
+				assert!(!ui.tree().contains(code));
+				assert!(enabled(&ui), "{code}");
+			}
+			// Only a refusal about the action itself has something new to load.
+			let changed = code != "somethingNew";
+			let read = GetAction {
+				action_id: "river".into(),
+			};
+			let page = client
+				.get_query_state(&query_scope::<GetAction>(), &read.into())
+				.unwrap();
+			assert_eq!(page.meta.is_invalidated, changed, "{code}");
+		}
+	}
+
+	type Answer = Result<ActionDetail, FnError>;
+
+	/// A server that gives this answer to everyone who asks for the action.
+	fn server(answer: Answer) -> QueryScope<Args<GetAction>, ActionDetail, FnError> {
+		QueryScope::new(move |_: Args<GetAction>| std::future::ready(answer.clone()))
+			.with_name(query_scope::<GetAction>().name())
+	}
+
+	fn gone() -> FnError {
+		FnError::Server("notFound".into())
+	}
+
+	/// The page after a press of Start that is refused. It shows the action as
+	/// it was, and the server gives `now` to whoever asks again.
+	fn refused(refusal: FnError, now: Answer) -> WidgetTester {
+		crate::test_runtime::set_clock(time(OPENS).timestamp_millis());
+		let begin = MutationScope::new(move |_: BeginAttempt| {
+			std::future::ready(Err::<AttemptOpened, _>(refusal.clone()))
+		});
+		let navigation = Navigation::new(Action {
+			action: "river".into(),
+		});
+		let (mut ui, _) = visit(&navigation, begin, || answer_from(&server(now), action()));
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+			.unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		ui
+	}
+
+	/// The page of someone who comes to an action that isn't there.
+	fn fresh_visit_to_nothing() -> WidgetTester {
+		let navigation = Navigation::new(Action {
+			action: "river".into(),
+		});
+		let (mut ui, _) = visit(&navigation, mutation_scope::<BeginAttempt>(), || {
+			let client = use_query_client();
+			Executor::spawn_local(async move {
+				let read = GetAction {
+					action_id: "river".into(),
+				};
+				client
+					.prefetch_query(&server(Err(gone())), read.into())
+					.await;
+			});
+			// So that the page finds this server, not the real one.
+			crate::test_runtime::settle();
+		});
+		crate::test_runtime::settle();
+		ui.pump();
+		ui
+	}
+
+	const OUT_OF_DATE: [&str; 3] = ["actionUnavailable", "appProofUnavailable", "notFound"];
+
+	#[test]
+	fn a_refused_start_shows_what_became_of_the_action() {
+		for code in OUT_OF_DATE {
+			for (availability, words) in [
+				(
+					ActionAvailability::Paused,
+					"It's paused, so nobody can start it.",
+				),
+				(
+					ActionAvailability::AppUnavailable,
+					"This action can't be started right now.",
+				),
+			] {
+				let now = ActionDetail {
+					availability: Some(availability),
+					..action()
+				};
+				let ui = refused(FnError::Server(code.into()), Ok(now));
+				assert!(!enabled(&ui), "{code}");
+				assert!(status(&ui).contains(words), "{}", status(&ui));
+			}
+		}
+	}
+
+	#[test]
+	fn a_refused_start_on_a_withdrawn_action_leaves_nothing_of_it() {
+		let fresh = fresh_visit_to_nothing();
+		fresh.find(&Finder::text("This action isn't here")).unwrap();
+		for words in ["Opening", "We couldn't open this action", "Start"] {
+			assert!(!fresh.tree().contains(words), "{}", fresh.tree());
+		}
+		for code in OUT_OF_DATE {
+			let ui = refused(FnError::Server(code.into()), Err(gone()));
+			assert_eq!(ui.tree(), fresh.tree(), "{code}");
+		}
+	}
+
+	#[test]
+	fn a_withdrawn_action_stays_away_while_the_page_asks_again() {
+		let mut ui = refused(gone(), Err(gone()));
+		for _ in 0..20 {
+			crate::test_runtime::advance(Duration::from_secs(1));
+			ui.pump();
+			ui.find(&Finder::text("This action isn't here")).unwrap();
+			assert!(!ui.tree().contains(&action().title));
+		}
+	}
+
+	#[test]
+	fn a_start_that_fails_for_another_reason_keeps_the_page() {
+		let offline = || FnError::Network("offline".into());
+		for (refusal, now) in [
+			// It says nothing about the action, so nobody asks again.
+			(offline(), Err(gone())),
+			(FnError::Server("accountClosed".into()), Err(gone())),
+			(FnError::Server("something went wrong".into()), Err(gone())),
+			// Asking again fails.
+			(FnError::Server("actionUnavailable".into()), Err(offline())),
+			(gone(), Err(FnError::Server("something went wrong".into()))),
+		] {
+			let mut ui = refused(refusal.clone(), now);
+			for _ in 0..20 {
+				ui.find(&Finder::text(action().title)).unwrap();
+				assert!(enabled(&ui), "{refusal:?}");
+				crate::test_runtime::advance(Duration::from_secs(1));
+				ui.pump();
+			}
+		}
+	}
+
+	const OPENS: &str = "2026-12-24T09:00:00+00:00";
+	const CLOSES: &str = "2026-12-24T09:30:00+00:00";
+
+	fn time(at: &str) -> Timestamp {
+		at.parse().unwrap()
+	}
+
+	/// The page of an action with dates, and the server that keeps to them.
+	struct Dated {
+		ui: WidgetTester,
+		navigation: Navigation,
+		/// When the page asked, in seconds after the action opens on the phone.
+		asked: Arc<Mutex<Vec<i64>>>,
+		down: Arc<AtomicBool>,
+		/// How many seconds the phone's clock is ahead of the server's.
+		fast: Arc<AtomicI64>,
+	}
+
+	impl Dated {
+		/// Opens the page when the phone, `fast` seconds ahead, shows `at`.
+		fn open(at: &str, fast: i64) -> Self {
+			crate::test_runtime::set_clock(time(at).timestamp_millis());
+			let asked = Arc::new(Mutex::new(Vec::new()));
+			let down = Arc::new(AtomicBool::new(false));
+			let fast = Arc::new(AtomicI64::new(fast));
+			let ahead = fast.clone();
+			let current = move || {
+				let now = leptoskit::query::now_ms() / 1000;
+				let now = i64::try_from(now).unwrap() - ahead.load(Ordering::SeqCst);
+				ActionDetail {
+					availability: Some(if now >= time(CLOSES).timestamp() {
+						ActionAvailability::Closed
+					} else if now >= time(OPENS).timestamp() {
+						ActionAvailability::Open
+					} else {
+						ActionAvailability::NotYetOpen
+					}),
+					opens_at: Some(OPENS.into()),
+					closes_at: Some(CLOSES.into()),
+					..action()
+				}
+			};
+			let first = current();
+			let (requests, broken) = (asked.clone(), down.clone());
+			let server = QueryScope::new(move |_: Args<GetAction>| {
+				let after = availability::now() - time(OPENS);
+				requests.lock().unwrap().push(after.num_seconds());
+				std::future::ready(if broken.load(Ordering::SeqCst) {
+					Err(FnError::Server("unavailable".into()))
+				} else {
+					Ok(current())
+				})
+			})
+			.with_name(query_scope::<GetAction>().name());
+			let navigation = Navigation::new(crate::Route::Do);
+			navigation.navigate(Action {
+				action: "river".into(),
+			});
+			let (ui, _) = visit(&navigation, mutation_scope::<BeginAttempt>(), || {
+				answer_from(&server, first);
+			});
+			Self {
+				ui,
+				navigation,
+				asked,
+				down,
+				fast,
+			}
+		}
+
+		/// Lets time pass and shows what came of it. Nobody touches the page.
+		fn pass(&mut self, seconds: u64) {
+			crate::test_runtime::advance(Duration::from_secs(seconds));
+			self.ui.pump();
+		}
+
+		fn asked(&self) -> Vec<i64> {
+			self.asked.lock().unwrap().clone()
+		}
+
+		/// Whether Start is on, and what the line above it says.
+		fn start(&self) -> (bool, String) {
+			(enabled(&self.ui), status(&self.ui))
+		}
+	}
+
+	fn said(on: bool, words: &str) -> (bool, String) {
+		(on, words.to_owned())
+	}
+
+	#[test]
+	fn start_follows_the_server_when_the_action_opens_and_closes_on_screen() {
+		let mut page = Dated::open("2026-12-24T08:59:40Z", 0);
+		let not_yet = said(false, "Opens 24 December, 09:00 UTC");
+		assert_eq!(page.start(), not_yet);
+		page.pass(19);
+		assert_eq!((page.asked(), page.start()), (vec![], not_yet));
+		page.pass(1);
+		assert_eq!(page.asked(), [0]);
+		assert_eq!(page.start(), said(true, "It's open now, so you can start."));
+		page.ui
+			.find(&Finder::text("Open until 24 December, 09:30 UTC"))
+			.unwrap();
+
+		page.pass(30 * 60);
+		assert_eq!(page.asked(), [0, 30 * 60]);
+		assert_eq!(page.start(), said(false, "Closed 24 December, 09:30 UTC"));
+		// It won't open again, so there is nothing left to ask.
+		page.pass(24 * 60 * 60);
+		assert_eq!(page.asked().len(), 2);
+	}
+
+	#[test]
+	fn a_fast_phone_asks_less_and_less_often_until_the_server_opens_it() {
+		let mut page = Dated::open("2026-12-24T08:59:40Z", 150);
+		page.pass(20 + 149);
+		assert_eq!(page.asked(), [0, 1, 2, 4, 8, 16, 32, 64, 124]);
+		assert_eq!(page.start(), said(false, "Opens 24 December, 09:00 UTC"));
+		page.pass(35);
+		assert_eq!(page.asked().last(), Some(&184));
+		assert!(page.start().0);
+	}
+
+	#[test]
+	fn a_clock_that_is_corrected_does_not_delay_the_question() {
+		let mut page = Dated::open("2026-12-24T08:59:40Z", 150);
+		page.pass(20 + 30);
+		let early = page.asked().len();
+		page.fast.store(0, Ordering::SeqCst);
+		crate::test_runtime::set_clock(time("2026-12-24T08:58:00Z").timestamp_millis());
+		page.pass(119);
+		assert_eq!(page.asked().len(), early);
+		page.pass(1);
+		assert_eq!(page.asked()[early..], [0]);
+		assert!(page.start().0);
+	}
+
+	#[test]
+	fn a_page_that_was_left_stops_asking_and_catches_up_on_return() {
+		let mut page = Dated::open("2026-12-24T08:59:50Z", 0);
+		page.navigation.navigate(crate::Route::Do);
+		page.ui.pump();
+		page.pass(15);
+		assert!(page.asked().is_empty());
+		// The answer it kept is new enough to show, but the action has opened.
+		page.navigation.back();
+		page.ui.pump();
+		assert!(!page.start().0);
+		page.pass(0);
+		assert_eq!(page.asked(), [5]);
+		assert!(page.start().0);
+	}
+
+	#[test]
+	fn a_failed_question_leaves_the_page_alone_and_is_asked_again() {
+		let mut page = Dated::open("2026-12-24T08:59:50Z", 0);
+		page.down.store(true, Ordering::SeqCst);
+		page.pass(5 * 60);
+		let failed = page.asked().len();
+		assert!((2..40).contains(&failed), "{failed}");
+		assert_eq!(page.start(), said(false, "Opens 24 December, 09:00 UTC"));
+		page.ui.find(&Finder::text(action().title)).unwrap();
+		assert!(!page.ui.tree().contains("We couldn't open this action"));
+		page.down.store(false, Ordering::SeqCst);
+		page.pass(70);
+		assert!(page.start().0);
+	}
+
+	#[test]
+	fn a_phone_that_slept_past_the_opening_time_asks_when_it_wakes() {
+		let mut page = Dated::open("2026-12-20T09:00:00Z", 0);
+		page.pass(20);
+		assert!(page.asked().is_empty());
+		crate::test_runtime::set_clock(time("2026-12-24T09:10:00Z").timestamp_millis());
+		page.pass(5);
+		assert_eq!(page.asked().len(), 1);
+		assert!(page.start().0);
+	}
+
+	/// The page of an open action whose server takes three seconds to start it.
+	struct Slow {
+		ui: WidgetTester,
+		navigation: Navigation,
+		sent: Arc<AtomicUsize>,
+	}
+
+	impl Slow {
+		fn open(reply: Result<&str, &str>) -> Self {
+			crate::test_runtime::set_clock(time(OPENS).timestamp_millis());
+			let reply = reply
+				.map(|attempt| AttemptOpened {
+					attempt_id: attempt.into(),
+					requirement_id: "photo".into(),
+				})
+				.map_err(|code| FnError::Server(code.into()));
+			let sent = Arc::new(AtomicUsize::new(0));
+			let counted = sent.clone();
+			let begin = MutationScope::new(move |_: BeginAttempt| {
+				counted.fetch_add(1, Ordering::SeqCst);
+				let reply = reply.clone();
+				async move {
+					leptoskit::query::sleep(Duration::from_secs(3)).await;
+					reply
+				}
+			});
+			let navigation = Navigation::new(crate::Route::Do);
+			navigation.navigate(Action {
+				action: "river".into(),
+			});
+			let (ui, _) = visit(&navigation, begin, || answer(action()));
+			Self {
+				ui,
+				navigation,
+				sent,
+			}
+		}
+
+		/// Presses Start this many times before the page shows the first press.
+		fn press(&mut self, times: usize) {
+			let frame = start(&self.ui).frame;
+			let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+			let surface = self.ui.surface();
+			let target = surface.hit_test(x, y).unwrap();
+			for _ in 0..times {
+				surface.dispatch_event(target, &NativeEvent::Press);
+			}
+			self.pass(0);
+		}
+
+		fn pass(&mut self, seconds: u64) {
+			crate::test_runtime::advance(Duration::from_secs(seconds));
+			self.ui.pump();
+		}
+
+		fn sent(&self) -> usize {
+			self.sent.load(Ordering::SeqCst)
+		}
+
+		/// Start is off, and the line above it says why.
+		fn assert_starting(&self) {
+			assert!(!enabled(&self.ui), "Start is still on");
+			assert_eq!(status(&self.ui), "Starting…");
+		}
+
+		/// Start is on, and one press sends one more request.
+		fn assert_start_works(&mut self) {
+			assert!(enabled(&self.ui), "Start is still off");
+			let before = self.sent();
+			self.press(1);
+			assert_eq!(self.sent(), before + 1);
+			self.assert_starting();
+		}
+
+		fn capture() -> crate::Route {
+			crate::Route::Capture(Capture {
+				attempt: "walk".into(),
+				requirement: "photo".into(),
+			})
+		}
+	}
+
+	#[test]
+	fn pressing_start_again_while_it_waits_sends_nothing() {
+		let mut page = Slow::open(Ok("walk"));
+		page.press(2);
+		assert_eq!(page.sent(), 1);
+		page.press(2);
+		page.pass(1);
+		page.press(1);
+		assert_eq!(page.sent(), 1);
+		page.pass(2);
+		assert_eq!(page.navigation.current(), Slow::capture());
+	}
+
+	#[test]
+	fn start_says_that_it_is_starting_until_the_answer_comes() {
+		let mut page = Slow::open(Ok("walk"));
+		page.press(1);
+		page.assert_starting();
+		page.pass(2);
+		page.assert_starting();
+		page.pass(1);
+		assert_eq!(page.navigation.current(), Slow::capture());
+	}
+
+	#[test]
+	fn a_slow_refusal_turns_start_on_again_with_its_reason() {
+		let mut page = Slow::open(Err("actionUnavailable"));
+		for _ in 0..2 {
+			page.assert_start_works();
+			page.pass(3);
+			assert!(enabled(&page.ui));
+			assert_eq!(status(&page.ui), "This action can't be started right now.");
+		}
+	}
+
+	#[test]
+	fn start_works_again_after_coming_back_from_the_capture_page() {
+		let mut page = Slow::open(Ok("walk"));
+		page.assert_start_works();
+		page.pass(3);
+		assert_eq!(page.navigation.current(), Slow::capture());
+		page.navigation.back();
+		page.ui.pump();
+		page.assert_start_works();
+	}
+
+	#[test]
+	fn start_works_again_after_leaving_while_it_waits() {
+		for answer in [Ok("walk"), Err("actionUnavailable")] {
+			let mut page = Slow::open(answer);
+			page.assert_start_works();
+			page.navigation.navigate(crate::Route::Do);
+			page.ui.pump();
+			page.pass(1);
+			page.navigation.back();
+			page.ui.pump();
+			page.assert_start_works();
+			page.pass(2);
+			if answer.is_err() {
+				// That was the refusal of the press before leaving.
+				page.assert_starting();
+			}
+			page.pass(1);
+			if answer.is_ok() {
+				assert_eq!(page.navigation.current(), Slow::capture());
+			} else {
+				assert!(enabled(&page.ui));
+			}
+		}
+	}
+
+	#[test]
+	fn an_answer_that_comes_after_leaving_changes_nothing() {
+		for answer in [Ok("walk"), Err("actionUnavailable")] {
+			let mut page = Slow::open(answer);
+			page.assert_start_works();
+			page.navigation.navigate(crate::Route::Do);
+			page.ui.pump();
+			page.pass(3);
+			assert_eq!(page.navigation.current(), crate::Route::Do);
+			page.navigation.back();
+			page.ui.pump();
+			page.assert_start_works();
 		}
 	}
 }

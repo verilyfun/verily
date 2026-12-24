@@ -14,6 +14,8 @@ use crate::model::ActionDraftSuggestion;
 use crate::model::ActionFilter;
 use crate::model::ActionMapPin;
 use crate::model::ActionTemplateItem;
+use crate::model::AgentConfirmation;
+use crate::model::AgentRequestView;
 use crate::model::AppAttestChallengeView;
 use crate::model::AppAttestKeyRegistered;
 use crate::model::AppLinkRedirect;
@@ -36,6 +38,7 @@ use crate::model::MediaUploadPlan;
 use crate::model::ModerationCaseDetail;
 use crate::model::ModerationCaseRow;
 use crate::model::PayoutRow;
+use crate::model::PhoneApproval;
 use crate::model::PlaceCheck;
 use crate::model::ProofReceipt;
 use crate::model::PublishOutcome;
@@ -364,7 +367,8 @@ pub async fn submit_attestation(
 ///
 /// On Android `manifest_b64` and `signature_b64` carry the canonical capture
 /// manifest and the window key's IEEE P1363 signature over it. iOS sends its
-/// assertion in `payload_b64` and leaves both unset.
+/// assertion in `payload_b64` and leaves both unset; `device_check_token` is
+/// the fresh DeviceCheck token (base64) that assertion also signed.
 #[allow(clippy::too_many_arguments)]
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_device_attestation(
@@ -379,6 +383,7 @@ pub async fn submit_device_attestation(
 	signature_b64: Option<String>,
 	key_id_b64: Option<String>,
 	integrity_token: Option<String>,
+	device_check_token: Option<String>,
 ) -> leptoskit::rpc::Result<AttestationReceipt> {
 	verily_backend::serve::submit_device_attestation(
 		cx,
@@ -392,6 +397,7 @@ pub async fn submit_device_attestation(
 		signature_b64,
 		key_id_b64,
 		integrity_token,
+		device_check_token,
 	)
 	.await
 }
@@ -782,4 +788,50 @@ pub async fn close_account(
 	confirmation: String,
 ) -> leptoskit::rpc::Result<()> {
 	verily_backend::serve::close_account(cx, confirmation).await
+}
+
+/// Changes the person's agents prepared, waiting ones first.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn list_agent_requests(
+	cx: &leptoskit::rpc::QueryCx,
+) -> leptoskit::rpc::Result<Vec<AgentRequestView>> {
+	verily_backend::serve::list_agent_requests(cx).await
+}
+
+/// One change an agent prepared for the signed-in person.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn get_agent_request(
+	cx: &leptoskit::rpc::QueryCx,
+	request_id: String,
+) -> leptoskit::rpc::Result<AgentRequestView> {
+	verily_backend::serve::get_agent_request(cx, request_id).await
+}
+
+/// Issues the challenge this phone signs to confirm a request.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn begin_agent_confirmation(
+	cx: &leptoskit::rpc::MutationCx,
+	request_id: String,
+) -> leptoskit::rpc::Result<AgentConfirmation> {
+	verily_backend::serve::begin_agent_confirmation(cx, request_id).await
+}
+
+/// Makes the change, only with proof from the person's own phone.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn confirm_agent_request(
+	cx: &leptoskit::rpc::MutationCx,
+	request_id: String,
+	challenge: String,
+	approval: PhoneApproval,
+) -> leptoskit::rpc::Result<AgentRequestView> {
+	verily_backend::serve::confirm_agent_request(cx, request_id, challenge, approval).await
+}
+
+/// Turns a request down. Nothing changes.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn decline_agent_request(
+	cx: &leptoskit::rpc::MutationCx,
+	request_id: String,
+) -> leptoskit::rpc::Result<AgentRequestView> {
+	verily_backend::serve::decline_agent_request(cx, request_id).await
 }
