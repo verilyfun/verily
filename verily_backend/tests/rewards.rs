@@ -536,6 +536,33 @@ async fn a_creator_takes_back_what_nobody_earned() {
 	.await
 	.unwrap();
 
+	// Until she takes the rest back, people are offered one of the other nine.
+	let listed = async || {
+		let cards = world
+			.call(
+				&bea.identity,
+				ListAvailableActions {
+					filter: ActionFilter::All,
+					latitude: None,
+					longitude: None,
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(cards.len(), 1);
+		cards[0].reward_label.clone()
+	};
+	let one_of_ten = Some(PayoutsTaken {
+		taken: 1,
+		total: 10,
+	});
+	assert_eq!(listed().await, "2.5 USDC");
+	let offered = detail(&world, &bea, &action).await;
+	assert!(offered.rewarded && offered.funded);
+	assert_eq!(offered.payouts_remaining, Some(9));
+	let hers = detail(&world, &ada, &action).await.uptake.unwrap();
+	assert_eq!(hers.payouts, one_of_ten);
+
 	let running = escrow_view(&world, &ada.identity, &action).await.unwrap();
 	assert_eq!(running.stage, RewardEscrowStage::Running);
 	assert_eq!(
@@ -657,6 +684,10 @@ async fn a_creator_takes_back_what_nobody_earned() {
 		assert!(!seen.rewarded && !seen.funded);
 		assert_eq!(seen.payouts_remaining, None);
 	}
+	assert_eq!(listed().await, "");
+	// She still reads how many were taken, which is not all of them.
+	let hers = detail(&world, &ada, &action).await.uptake.unwrap();
+	assert_eq!(hers.payouts, one_of_ten);
 }
 
 fn scheduled_reward() -> DraftSchedule {
@@ -1607,7 +1638,7 @@ async fn an_ended_reward_keeps_its_limits_and_the_indexes_it_gave_out() {
 }
 
 #[tokio::test]
-async fn a_creator_sees_how_many_rewards_were_taken_even_after_the_reward_ends() {
+async fn a_creator_sees_how_many_rewards_were_taken_even_after_taking_the_rest_back() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
 	let bea = world.person("bea@example.com").await;
@@ -1671,6 +1702,16 @@ async fn a_creator_sees_how_many_rewards_were_taken_even_after_the_reward_ends()
 		)
 		.await
 		.unwrap();
+	assert_eq!(uptake().await, expected(2, 0, 2, 0, 2));
+
+	// Taking back the rest gives out no more of them, and takes none back.
+	planted(&world).set_time((Utc::now() + Duration::days(365)).timestamp());
+	prepare_close(&world, &ada.identity, &action).await.unwrap();
+	assert_eq!(uptake().await, expected(2, 0, 2, 0, 2));
+	let escrow = pool_row(&world, &action).await.escrow_address.unwrap();
+	planted(&world).remove(&escrow.parse().unwrap());
+	let closed = confirm_close(&world, &ada.identity, &action).await.unwrap();
+	assert_eq!(closed.status, "closed");
 	assert_eq!(uptake().await, expected(2, 0, 2, 0, 2));
 
 	// The people who took them are told nothing about the others.

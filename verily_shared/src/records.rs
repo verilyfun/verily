@@ -485,6 +485,10 @@ pub struct RewardSummary {
 	pub decimals: i64,
 	pub amount_per_payout: i64,
 	pub max_payouts: i64,
+	/// `max_payouts` less every payout reserved so far, whatever `status` is.
+	/// It counts what nobody took, not what can still be won: an ended or
+	/// closed reward keeps its number and gives out no more. Only `status` and
+	/// `expires_at` say whether one is on offer.
 	pub payouts_remaining: i64,
 	pub max_wins_per_account: i64,
 	pub my_wins: i64,

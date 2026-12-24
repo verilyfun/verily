@@ -1374,7 +1374,8 @@ async fn a_closed_pool_reserves_releases_and_advertises_nothing() {
 		.reward
 		.unwrap();
 	assert_eq!(seen.status, RewardPoolStatus::Closed);
-	assert_eq!(seen.payouts_remaining, 0);
+	// One of the two was reserved. Closing gives out no more and hides none.
+	assert_eq!(seen.payouts_remaining, 1);
 }
 
 #[tokio::test]

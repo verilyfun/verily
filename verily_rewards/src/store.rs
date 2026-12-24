@@ -1722,12 +1722,7 @@ async fn summary(
 		decimals: pool.decimals,
 		amount_per_payout: pool.amount_per_payout,
 		max_payouts: pool.max_payouts,
-		// Nothing is left in an escrow its creator took back.
-		payouts_remaining: if parse_status(&pool.status) == Some(RewardPoolStatus::Closed) {
-			0
-		} else {
-			pool.max_payouts.saturating_sub(pool.payouts_reserved)
-		},
+		payouts_remaining: pool.max_payouts.saturating_sub(pool.payouts_reserved),
 		max_wins_per_account: pool.max_wins_per_account,
 		my_wins: i64::try_from(mine).unwrap_or(i64::MAX),
 		status: parse_status(&pool.status).unwrap_or(RewardPoolStatus::Draft),
