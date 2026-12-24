@@ -363,8 +363,9 @@ async fn proof_needs_an_open_window_and_is_pinned_to_its_digest() {
 		.await
 		.unwrap();
 	assert_eq!(same.digest_hex, digest(1));
-	// Another capture never replaces the pinned one, even through a new window.
-	world
+	// Another capture never replaces the pinned one, and starting again hands
+	// back its own window instead of opening one.
+	let again = world
 		.call(
 			&ada.identity,
 			BeginCapture {
@@ -374,6 +375,8 @@ async fn proof_needs_an_open_window_and_is_pinned_to_its_digest() {
 		)
 		.await
 		.unwrap();
+	assert_eq!(again.challenge, window.challenge);
+	assert_eq!(again.stored.unwrap().digest_hex, digest(1));
 	assert_conflict(
 		world.call(&ada.identity, submit(2)).await,
 		"proofAlreadySubmitted",
@@ -493,6 +496,78 @@ async fn video_coaching_uses_the_stored_rule_even_when_the_title_says_squats() {
 	assert_eq!(window.movement_kind.as_deref(), Some("footballKickUps"));
 	assert_eq!(window.target_repetitions, Some(7));
 	assert_eq!(window.motion, None);
+}
+
+#[tokio::test]
+async fn a_window_says_how_long_its_recording_may_run() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let db = world
+		.db
+		.system("change the lengths of a seeded requirement");
+	let mut action = verily_backend::ActionRow::query()
+		.filter(|row| row.action_key.eq("seed-hyde-park-squats"))
+		.one(&db)
+		.await
+		.unwrap();
+	let river = seeded(&world, &ada, "Westminster").await;
+	let opened = world
+		.call(
+			&ada.identity,
+			BeginAttempt {
+				action_id: action.id.to_string(),
+			},
+		)
+		.await
+		.unwrap();
+	for (stored, expected) in [
+		((Some(90), Some(240)), (90, 240)),
+		((Some(5), None), (5, 300)),
+		// Written before the editor checked them.
+		((None, Some(900)), (1, 300)),
+		((Some(20), Some(10)), (20, 20)),
+	] {
+		let mut rule: serde_json::Value = serde_json::from_str(&action.requirements_json).unwrap();
+		rule[0]["draft"]["minDurationSeconds"] = serde_json::json!(stored.0);
+		rule[0]["draft"]["maxDurationSeconds"] = serde_json::json!(stored.1);
+		action.requirements_json = rule.to_string();
+		action.save(&db).await.unwrap();
+		let window = world
+			.call(
+				&ada.identity,
+				BeginCapture {
+					attempt_id: opened.attempt_id.clone(),
+					requirement_id: opened.requirement_id.clone(),
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(window.kind, ProofKind::Video);
+		let limits = window.recording.unwrap();
+		assert_eq!((limits.min_seconds, limits.max_seconds), expected);
+	}
+
+	let opened = world
+		.call(
+			&ada.identity,
+			BeginAttempt {
+				action_id: river.id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	let window = world
+		.call(
+			&ada.identity,
+			BeginCapture {
+				attempt_id: opened.attempt_id,
+				requirement_id: proof_of(&river, ProofKind::Photo),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(window.recording, None);
 }
 
 #[tokio::test]

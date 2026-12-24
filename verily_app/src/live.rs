@@ -239,6 +239,8 @@ mod tests {
 
 	fn window() -> CaptureWindow {
 		CaptureWindow {
+			recording: None,
+			stored: None,
 			movement_kind: None,
 			target_repetitions: None,
 			motion: None,

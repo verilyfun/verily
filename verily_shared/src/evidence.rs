@@ -138,6 +138,56 @@ pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
 	Sha256::digest(bytes).into()
 }
 
+/// The fix a location proof reports, in the form the server stores and hashes.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LocationObservation {
+	/// Degrees north.
+	pub latitude: f64,
+	/// Degrees east.
+	pub longitude: f64,
+	/// Radius the phone is confident in.
+	pub accuracy_meters: f64,
+	/// Unix time of the fix.
+	pub captured_at_ms: i64,
+}
+
+impl LocationObservation {
+	/// The exact bytes whose SHA-256 is the proof's digest.
+	///
+	/// ```
+	/// use verily_shared::LocationObservation;
+	///
+	/// let fix = LocationObservation {
+	///     latitude: 51.5075,
+	///     longitude: -0.1279,
+	///     accuracy_meters: 12.0,
+	///     captured_at_ms: 1_700_000_000_000,
+	/// };
+	/// assert_eq!(
+	///     fix.canonical_json().unwrap(),
+	///     r#"{"latitude":51.5075,"longitude":-0.1279,"accuracy_meters":12.0,"captured_at_ms":1700000000000}"#
+	/// );
+	/// ```
+	pub fn canonical_json(&self) -> Result<String, serde_json::Error> {
+		serde_json::to_string(self)
+	}
+}
+
+/// The digest the server gives a motion trace: the SHA-256 of its canonical
+/// JSON, whatever order and spacing the phone wrote it in. `None` when it is
+/// not a trace.
+#[must_use]
+pub fn motion_trace_digest(trace_json: &str) -> Option<String> {
+	#[derive(serde::Serialize, serde::Deserialize)]
+	struct Trace {
+		version: u32,
+		samples: Vec<[i64; 7]>,
+	}
+	let trace: Trace = serde_json::from_str(trace_json).ok()?;
+	let canonical = serde_json::to_string(&trace).ok()?;
+	Some(sha256_hex(canonical.as_bytes()))
+}
+
 /// Play Integrity request hash for one capture.
 ///
 /// The token can vouch only for this attempt, requirement, binding, and

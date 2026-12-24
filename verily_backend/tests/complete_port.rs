@@ -94,6 +94,7 @@ async fn templates_draft_edit_pause_and_spatial_nearby_work() {
 					motion: None,
 					latitude: Some(50.8169),
 					longitude: Some(-0.1367),
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -215,6 +216,7 @@ async fn venue_qr_challenge_redeems_once_and_verifies_attempt() {
 					motion: None,
 					latitude: None,
 					longitude: None,
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -373,6 +375,7 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 					motion: None,
 					latitude: None,
 					longitude: None,
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -587,7 +590,10 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	)
 	.await
 	.unwrap();
-	assert!(created_app.api_key_once.starts_with("vk_"));
+	let (key_id, secret) = created_app.api_key_once.split_once('.').unwrap();
+	assert_eq!(key_id, created_app.app.key_prefix);
+	assert_eq!((key_id.len(), secret.len()), (20, 43));
+	assert!(key_id.starts_with("vly_"));
 
 	leptoskit_rpc::server::call_as(
 		&db,
@@ -683,6 +689,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 				motion: None,
 				latitude: None,
 				longitude: None,
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1112,6 +1119,80 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 	assert!(prod_no_signer.receipt_signer.is_none());
 	assert!(prod_no_signer.abuse_gate.is_some());
 
+	// Rewards need the strong Android phone check, so they cannot be on while
+	// Android captures count and nothing can ask Google for it.
+	let play_key = "VERILY_GOOGLE_PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON";
+	let with_rewards = std::sync::Arc::new(planted_rewards());
+	for (rewards, android, play, starts) in [
+		(&with_rewards, true, false, false),
+		(&with_rewards, true, true, true),
+		(&with_rewards, false, false, true),
+		(&rewards, true, false, true),
+	] {
+		let mut env = b2_env.clone();
+		if android {
+			env.insert("VERILY_ANDROID_SIGNING_CERT_SHA256".into(), "ab".repeat(32));
+		}
+		if play {
+			env.insert(play_key.into(), "{}".into());
+		}
+		let backend = verily_backend::Backend::from_env_map(
+			rewards.clone(),
+			verification.clone(),
+			None,
+			None,
+			&env,
+			true,
+		);
+		match backend {
+			Ok(backend) => {
+				assert!(starts);
+				assert_eq!(backend.android_attestation.is_some(), android);
+			}
+			Err(error) => {
+				assert!(!starts);
+				assert!(error.to_string().contains(play_key));
+			}
+		}
+	}
+
+	// Rewards need the strong Android phone check, so they cannot be on while
+	// Android captures count and nothing can ask Google for it.
+	let play_key = "VERILY_GOOGLE_PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON";
+	let with_rewards = std::sync::Arc::new(planted_rewards());
+	for (rewards, android, play, starts) in [
+		(&with_rewards, true, false, false),
+		(&with_rewards, true, true, true),
+		(&with_rewards, false, false, true),
+		(&rewards, true, false, true),
+	] {
+		let mut env = b2_env.clone();
+		if android {
+			env.insert("VERILY_ANDROID_SIGNING_CERT_SHA256".into(), "ab".repeat(32));
+		}
+		if play {
+			env.insert(play_key.into(), "{}".into());
+		}
+		let backend = verily_backend::Backend::from_env_map(
+			rewards.clone(),
+			verification.clone(),
+			None,
+			None,
+			&env,
+			true,
+		);
+		match backend {
+			Ok(backend) => {
+				assert!(starts);
+				assert_eq!(backend.android_attestation.is_some(), android);
+			}
+			Err(error) => {
+				assert!(!starts);
+				assert!(error.to_string().contains(play_key));
+			}
+		}
+	}
+
 	// A real 32-byte Ed25519 seed signs receipts in whichever base64 form it was
 	// written. These bytes encode differently in each.
 	let receipt_key = "VERILY_RECEIPT_SIGNING_PRIVATE_KEY";
@@ -1227,6 +1308,7 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 				motion: None,
 				latitude: None,
 				longitude: None,
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1362,7 +1444,7 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 		3
 	);
 
-	// Webhook delivery (`attempt.verified`) was automatically queued for StepClub!
+	// The App hears that its request is complete, and nothing else about the attempt.
 	let deliveries = leptoskit_rpc::server::call_as(
 		&db,
 		creator_id.clone(),
@@ -1374,7 +1456,7 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 	.await
 	.unwrap();
 	assert_eq!(deliveries.len(), 1);
-	assert_eq!(deliveries[0].event_type, "attempt.verified");
+	assert_eq!(deliveries[0].event_type, "verification_request.completed");
 	assert_eq!(deliveries[0].status, "pending");
 
 	// Test pull-check sweep fails cleanly when an app has no webhook URL.
@@ -1543,6 +1625,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 				motion: None,
 				latitude: Some(51.5074),
 				longitude: Some(-0.1278),
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1578,6 +1661,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 				motion: None,
 				latitude: Some(40.7128),
 				longitude: Some(-74.0060),
+				..DraftInput::blank()
 			},
 		},
 	)
@@ -1820,6 +1904,7 @@ async fn venue_code_is_single_use_across_participants_with_fresh_windows() {
 				motion: None,
 				latitude: None,
 				longitude: None,
+				..DraftInput::blank()
 			},
 		},
 	)

@@ -412,21 +412,27 @@ async fn a_source_that_failed_is_left_alone_for_a_while() {
 	assert_eq!(source.fetches.load(SeqCst), 1);
 
 	// Without its TileJSON no square has an address, so one try is enough for
-	// all of them.
-	let asked = Arc::new(AtomicUsize::new(0));
-	let counted = asked.clone();
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let app = land_from(&format!("http://{}/", listener.local_addr().unwrap()));
-	let down = Router::new().fallback(move || async move {
-		counted.fetch_add(1, SeqCst);
-		StatusCode::BAD_GATEWAY
-	});
-	tokio::spawn(async move { axum::serve(listener, down).await });
-	for x in 0..4 {
-		let (status, ..) = ask(&app, &format!("/api/map/3/{x}/2"), "gzip").await;
-		assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+	// all of them. That is so for one that is broken or gone too.
+	for answer in [
+		StatusCode::BAD_GATEWAY,
+		StatusCode::NOT_FOUND,
+		StatusCode::OK,
+	] {
+		let asked = Arc::new(AtomicUsize::new(0));
+		let counted = asked.clone();
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let app = land_from(&format!("http://{}/", listener.local_addr().unwrap()));
+		let down = Router::new().fallback(move || async move {
+			counted.fetch_add(1, SeqCst);
+			(answer, "sorry")
+		});
+		tokio::spawn(async move { axum::serve(listener, down).await });
+		for x in 0..4 {
+			let (status, ..) = ask(&app, &format!("/api/map/3/{x}/2"), "gzip").await;
+			assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+		}
+		assert_eq!(asked.load(SeqCst), 1, "{answer}");
 	}
-	assert_eq!(asked.load(SeqCst), 1);
 }
 
 /// Those who wait for a turn hear that the source is down from those who had

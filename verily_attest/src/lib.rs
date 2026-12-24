@@ -287,6 +287,39 @@ impl KeyHashRequest {
 }
 
 /// Wasm guest client for calling `"verily-attest"`.
+/// The iPhone's answer after using an App Attest key.
+///
+/// `None` means the phone can never use that key again, so the app has to make
+/// another. A failure that may pass, such as Apple being out of reach, is an
+/// [`Error`] and says nothing about the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppAttestKeyUse(pub Option<Vec<u8>>);
+
+impl AppAttestKeyUse {
+	pub fn encode(&self) -> Result<Bytes, Error> {
+		let mut enc = Encoder::with_capacity(64);
+		match &self.0 {
+			None => enc.u32(0),
+			Some(bytes) => {
+				enc.u32(1);
+				enc.bytes(bytes)?;
+			}
+		}
+		Ok(enc.finish())
+	}
+
+	pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+		let mut dec = Decoder::new(bytes);
+		let signed = match dec.u32()? {
+			0 => None,
+			1 => Some(dec.bytes()?.to_vec()),
+			_ => return Err(Error::InvalidArgument),
+		};
+		dec.finish()?;
+		Ok(Self(signed))
+	}
+}
+
 #[cfg(all(feature = "guest", target_arch = "wasm32"))]
 pub mod guest {
 	use leptoskit_bridge::Error;
@@ -294,7 +327,7 @@ pub mod guest {
 	use leptoskit_bridge::guest::Client;
 
 	use super::{
-		APP_ATTEST_SUPPORTED, ATTEST_APP_ATTEST_KEY, DISCARD_APP_ATTEST_KEY,
+		APP_ATTEST_SUPPORTED, ATTEST_APP_ATTEST_KEY, AppAttestKeyUse, DISCARD_APP_ATTEST_KEY,
 		GENERATE_APP_ATTEST_ASSERTION, GENERATE_APP_ATTEST_KEY, GENERATE_DEVICE_CHECK_TOKEN,
 		KeyHashRequest, MARK_APP_ATTEST_REGISTERED, PREPARE_CAPTURE_KEY, PlayIntegrityRequest,
 		PrepareCaptureKey, READ_APP_ATTEST_KEY, REQUEST_PLAY_INTEGRITY, SIGN_CAPTURE_MANIFEST,
@@ -365,12 +398,12 @@ pub mod guest {
 			Ok(key_id)
 		}
 
-		pub async fn attest_app_attest_key(self, req: &KeyHashRequest) -> Result<Vec<u8>, Error> {
+		pub async fn attest_app_attest_key(
+			self,
+			req: &KeyHashRequest,
+		) -> Result<AppAttestKeyUse, Error> {
 			let reply = self.0.call(ATTEST_APP_ATTEST_KEY, &req.encode()?)?.await?;
-			let mut dec = Decoder::new(&reply);
-			let bytes = dec.bytes()?.to_vec();
-			dec.finish()?;
-			Ok(bytes)
+			AppAttestKeyUse::decode(&reply)
 		}
 
 		pub async fn mark_app_attest_registered(
@@ -391,15 +424,12 @@ pub mod guest {
 		pub async fn generate_app_attest_assertion(
 			self,
 			req: &KeyHashRequest,
-		) -> Result<Vec<u8>, Error> {
+		) -> Result<AppAttestKeyUse, Error> {
 			let reply = self
 				.0
 				.call(GENERATE_APP_ATTEST_ASSERTION, &req.encode()?)?
 				.await?;
-			let mut dec = Decoder::new(&reply);
-			let bytes = dec.bytes()?.to_vec();
-			dec.finish()?;
-			Ok(bytes)
+			AppAttestKeyUse::decode(&reply)
 		}
 
 		pub async fn discard_app_attest_key(self, account_id: &str) -> Result<(), Error> {
@@ -482,5 +512,14 @@ mod tests {
 			client_data_hash: [0x55; 32],
 		};
 		assert_eq!(KeyHashRequest::decode(&req.encode().unwrap()).unwrap(), req);
+
+		for reply in [None, Some(b"assertion".to_vec())] {
+			let reply = AppAttestKeyUse(reply);
+			assert_eq!(
+				AppAttestKeyUse::decode(&reply.encode().unwrap()).unwrap(),
+				reply
+			);
+		}
+		assert!(AppAttestKeyUse::decode(&[2, 0, 0, 0]).is_err());
 	}
 }
