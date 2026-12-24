@@ -139,6 +139,7 @@ async fn draft(world: &World, creator: &Person, title: &str) -> String {
 					motion: None,
 					latitude: None,
 					longitude: None,
+					..DraftInput::blank()
 				},
 			},
 		)
