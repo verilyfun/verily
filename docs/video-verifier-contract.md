@@ -125,8 +125,11 @@ see short product copy, and the decision row keeps the verifier type
 (`cloud-ai-media`) and a stable reason code. The model's name, version and
 confidence are kept as a vote.
 
-The service gives one verdict, also when the creator chose a council. Whether
-it asks several models is its own matter.
+An answer with a warning in `promptInjectionDetected` sends the proof to a
+person, whatever else is missing from it, and the service isn't asked again.
+
+The service gives one verdict. Proof whose creator asked for several
+independent checks is never sent, and a person decides.
 
 Malformed JSON, a digest or contract-version mismatch, missing provenance, an
 unknown verdict, a missing injection or word signal, non-JSON content, an
