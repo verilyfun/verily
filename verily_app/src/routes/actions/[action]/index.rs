@@ -1,20 +1,29 @@
 //! One action, `/actions/:action`: what to do, where, the proof requirements,
 //! and the reward already in escrow, then the way to start.
 
+use std::time::Duration;
+
 use leptoskit::component;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
+use leptoskit::query::QueryFilter;
+use leptoskit::query::RefetchOptions;
+use leptoskit::query::try_sleep;
 use leptoskit::query::use_mutation;
+use leptoskit::query::use_query_client;
+use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
+use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
@@ -56,11 +65,13 @@ fn page(
 	scope: MutationScope<BeginAttempt, AttemptOpened, FnError>,
 ) -> Element {
 	let l10n = use_l10n();
-	let action_id = route.action.clone();
-	let refused = remember_keyed(&action_id, || None::<FnError>);
-	let detail = use_rpc_query(move || GetAction {
-		action_id: action_id.clone(),
-	});
+	let read = GetAction {
+		action_id: route.action.clone(),
+	};
+	// What the line above Start says while nothing keeps Start off.
+	let said = remember_keyed(&read.action_id, || None::<String>);
+	let answered = ask_when_due(read.clone());
+	let detail = use_rpc_query(move || read.clone());
 	let edit = navigation.clone();
 	let navigation = navigation.clone();
 	let journey = crate::routes::r::request::Journey::current();
@@ -90,7 +101,7 @@ fn page(
 					);
 				}
 				// The page may be gone by now.
-				let _ = refused.try_set(Some(args.error));
+				let _ = said.try_set(Some(refusal(&args.error, &l10n)));
 			}),
 	);
 	View()
@@ -104,7 +115,8 @@ fn page(
 					move || chrome::Loading(l10n.action_loading()).class("pt-6"),
 				))
 				.child(Show(
-					move || detail.is_error(),
+					// A page that has loaded stays as it is when asking again fails.
+					move || detail.is_loading_error(),
 					move || {
 						chrome::Failed(
 							l10n.action_load_failed_title(),
@@ -125,27 +137,76 @@ fn page(
 				move || detail.data().into_iter().collect::<Vec<_>>(),
 				|item: &ActionDetail| item.id.clone(),
 				move |item| {
+					answered();
 					let now = availability::now();
 					let id = item.id.clone();
 					let blocked = availability::blocked(&item, now, &l10n);
+					if availability::state(&item) == ActionAvailability::NotYetOpen {
+						said.set(Some(l10n.action_open_now().to_owned()));
+					}
 					let start = chrome::Primary::builder()
 						.label(l10n.action_start())
 						.disabled(begin.is_pending() || blocked.is_some())
 						.on_press(move || {
-							refused.set(None);
+							// First, because clearing the line redraws the page in a
+							// browser, and that ends `begin`.
 							begin.mutate(BeginAttempt {
 								action_id: id.clone(),
 							});
+							said.set(None);
 						})
 						.seed(chrome::seed_for(&item.id) + 17)
 						.build();
-					let reason =
-						blocked.or_else(|| refused.get().map(|error| refusal(&error, &l10n)));
-					details(item, now, &edit, Start(reason, start))
+					let status = blocked.or_else(|| said.get());
+					details(item, now, &edit, Start(status, start))
 				},
 			)
 			.class(theme::PANE),
 		)
+}
+
+/// What to call when an answer arrives. It asks the server again once the
+/// action is due to open or close, for as long as the page is on screen.
+///
+/// The query's own refetch interval has one fixed length. This wait depends on
+/// every answer.
+fn ask_when_due(read: GetAction) -> impl Fn() + Clone + Send + Sync + 'static {
+	// Timers stop while a phone sleeps, so look at its clock this often.
+	const LOOK: Duration = Duration::from_secs(5);
+
+	let asking = remember_keyed(&read.action_id, || false);
+	let client = use_query_client();
+	let args = Args::new(read);
+	move || {
+		if asking.get_untracked() {
+			return;
+		}
+		asking.set(true);
+		let (client, args) = (client.clone(), args.clone());
+		Executor::spawn_local(async move {
+			let scope = query_scope::<GetAction>();
+			// The signal goes when the page does.
+			while asking.try_get_untracked().is_some() {
+				let known = client.get_query_state(&scope, &args);
+				let Some(mut wait) = known.as_ref().and_then(availability::ask_again_in) else {
+					asking.set(false);
+					return;
+				};
+				if wait.is_zero() {
+					let join = RefetchOptions {
+						cancel_refetch: false,
+					};
+					client
+						.refetch_queries_with(QueryFilter::key(&scope, &args), join)
+						.await;
+					wait = availability::SOONEST;
+				}
+				if try_sleep(wait.min(LOOK)).await.is_err() {
+					return;
+				}
+			}
+		});
+	}
 }
 
 /// A refused start in plain words. Codes stay out of the page.
@@ -260,17 +321,19 @@ fn details(item: ActionDetail, now: Timestamp, navigation: &Navigation, start: E
 		)
 }
 
-/// Start, with the reason it is off or was refused right above it.
+/// Start, with why it is off or was refused, or that it has come on, right
+/// above it. The line is there while it is empty, because a screen reader only
+/// speaks up when a line it already knows changes.
 #[component]
-fn Start(reason: Option<String>, button: Element) -> Element {
+fn Start(status: Option<String>, button: Element) -> Element {
 	View()
-		.class("w-full gap-2")
-		.children(reason.map(|reason| {
+		.class("w-full")
+		.child(
 			View()
 				.test_id("action-start-reason")
 				.role(AriaRole::Status)
-				.child(chrome::Body(reason))
-		}))
+				.children(status.map(|status| chrome::Body(status).class("pb-2"))),
+		)
 		.child(button)
 }
 
@@ -461,12 +524,14 @@ fn Reward(label: String, funded: bool, remaining: Option<i64>, seed: i64) -> Ele
 mod tests {
 	use super::*;
 	use leptoskit::native::NativeKind;
-	use leptoskit::query::use_query_client;
-	use leptoskit::reactive::Owner;
+	use leptoskit::query::{QueryClient, QueryScope, use_query_client};
+	use leptoskit::reactive::{Owner, RenderEffect};
 	use leptoskit::remember::ScreenState;
+	use leptoskit::rpc::client::Args;
 	use leptoskit_testing::{Finder, WidgetTester};
-	use std::sync::Arc;
-	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+	use std::sync::{Arc, Mutex};
+	use std::time::Duration;
 
 	use crate::model::DraftRecurrence;
 
@@ -731,14 +796,69 @@ mod tests {
 
 	/// What the server answers for this action from now on.
 	fn answer(item: ActionDetail) {
-		use_query_client().set_query_data(
-			&query_scope::<GetAction>(),
-			GetAction {
-				action_id: item.id.clone(),
-			}
-			.into(),
-			item,
-		);
+		answer_from(&query_scope::<GetAction>(), item);
+	}
+
+	/// The same, when the page asks `server` for later answers.
+	fn answer_from(
+		server: &QueryScope<Args<GetAction>, ActionDetail, FnError>,
+		item: ActionDetail,
+	) {
+		let action_id = item.id.clone();
+		use_query_client().set_query_data(server, GetAction { action_id }.into(), item);
+	}
+
+	/// The page as a browser shows it. A write redraws it at once, even halfway
+	/// through a press. What it remembers outlives that, but not the visit.
+	fn visit(
+		navigation: &Navigation,
+		begin: MutationScope<BeginAttempt, AttemptOpened, FnError>,
+		answer: impl FnOnce(),
+	) -> (WidgetTester, QueryClient) {
+		crate::test_runtime::install();
+		let owner = Owner::new();
+		let shared = crate::Shared::new();
+		let (state, client) = owner.with(|| {
+			shared.provide();
+			answer();
+			(ScreenState::new(), use_query_client())
+		});
+		let navigation = navigation.clone();
+		let draw = Arc::new(move || {
+			owner.cleanup();
+			owner.with(|| {
+				shared.provide();
+				state.provide();
+				state.build(|| {
+					let mut shown = match navigation.current() {
+						crate::Route::Action(route) => page(&route, &navigation, begin.clone()),
+						_ => View(),
+					};
+					shown.expand_regions();
+					shown
+				})
+			})
+		});
+		let browser = Owner::new();
+		let redraw = draw.clone();
+		browser.with(|| RenderEffect::new(move |_| drop(redraw())));
+		let ui = WidgetTester::new(
+			move || {
+				// The effect runs for as long as its owner lives.
+				let _ = &browser;
+				draw()
+			},
+			320.0,
+			700.0,
+		)
+		.unwrap();
+		(ui, client)
+	}
+
+	/// What a screen reader is told about Start.
+	fn status(ui: &WidgetTester) -> String {
+		let line = ui.find(&Finder::test_id("action-start-reason")).unwrap();
+		line.props.aria().live_text.clone().unwrap()
 	}
 
 	fn start(ui: &WidgetTester) -> leptoskit_testing::Widget {
@@ -977,37 +1097,16 @@ mod tests {
 				"Something went wrong. Try again in a moment.",
 			),
 		] {
-			crate::test_runtime::install();
 			let calls = Arc::new(AtomicUsize::new(0));
 			let counted = calls.clone();
 			let scope = MutationScope::new(move |_: BeginAttempt| {
 				counted.fetch_add(1, Ordering::SeqCst);
 				std::future::ready(Err::<AttemptOpened, _>(FnError::Server(code.into())))
 			});
-			let route = Action {
+			let navigation = Navigation::new(Action {
 				action: "river".into(),
-			};
-			let navigation = Navigation::new(route.clone());
-			let owner = Owner::new();
-			let shared = crate::Shared::new();
-			let (state, client) = owner.with(|| {
-				shared.provide();
-				answer(action());
-				(ScreenState::new(), use_query_client())
 			});
-			let mut ui = WidgetTester::new(
-				move || {
-					owner.cleanup();
-					owner.with(|| {
-						shared.provide();
-						state.provide();
-						state.build(|| page(&route, &navigation, scope.clone()))
-					})
-				},
-				320.0,
-				700.0,
-			)
-			.unwrap();
+			let (mut ui, client) = visit(&navigation, scope, || answer(action()));
 			for attempt in 1..=2 {
 				ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
 					.unwrap();
@@ -1029,5 +1128,184 @@ mod tests {
 				.unwrap();
 			assert_eq!(page.meta.is_invalidated, code == "actionUnavailable");
 		}
+	}
+
+	const OPENS: &str = "2026-12-24T09:00:00+00:00";
+	const CLOSES: &str = "2026-12-24T09:30:00+00:00";
+
+	fn time(at: &str) -> Timestamp {
+		at.parse().unwrap()
+	}
+
+	/// The page of an action with dates, and the server that keeps to them.
+	struct Dated {
+		ui: WidgetTester,
+		navigation: Navigation,
+		/// When the page asked, in seconds after the action opens on the phone.
+		asked: Arc<Mutex<Vec<i64>>>,
+		down: Arc<AtomicBool>,
+		/// How many seconds the phone's clock is ahead of the server's.
+		fast: Arc<AtomicI64>,
+	}
+
+	impl Dated {
+		/// Opens the page when the phone, `fast` seconds ahead, shows `at`.
+		fn open(at: &str, fast: i64) -> Self {
+			crate::test_runtime::set_clock(time(at).timestamp_millis());
+			let asked = Arc::new(Mutex::new(Vec::new()));
+			let down = Arc::new(AtomicBool::new(false));
+			let fast = Arc::new(AtomicI64::new(fast));
+			let ahead = fast.clone();
+			let current = move || {
+				let now = leptoskit::query::now_ms() / 1000;
+				let now = i64::try_from(now).unwrap() - ahead.load(Ordering::SeqCst);
+				ActionDetail {
+					availability: Some(if now >= time(CLOSES).timestamp() {
+						ActionAvailability::Closed
+					} else if now >= time(OPENS).timestamp() {
+						ActionAvailability::Open
+					} else {
+						ActionAvailability::NotYetOpen
+					}),
+					opens_at: Some(OPENS.into()),
+					closes_at: Some(CLOSES.into()),
+					..action()
+				}
+			};
+			let first = current();
+			let (requests, broken) = (asked.clone(), down.clone());
+			let server = QueryScope::new(move |_: Args<GetAction>| {
+				let after = availability::now() - time(OPENS);
+				requests.lock().unwrap().push(after.num_seconds());
+				std::future::ready(if broken.load(Ordering::SeqCst) {
+					Err(FnError::Server("unavailable".into()))
+				} else {
+					Ok(current())
+				})
+			})
+			.with_name(query_scope::<GetAction>().name());
+			let navigation = Navigation::new(crate::Route::Do);
+			navigation.navigate(Action {
+				action: "river".into(),
+			});
+			let (ui, _) = visit(&navigation, mutation_scope::<BeginAttempt>(), || {
+				answer_from(&server, first);
+			});
+			Self {
+				ui,
+				navigation,
+				asked,
+				down,
+				fast,
+			}
+		}
+
+		/// Lets time pass and shows what came of it. Nobody touches the page.
+		fn pass(&mut self, seconds: u64) {
+			crate::test_runtime::advance(Duration::from_secs(seconds));
+			self.ui.pump();
+		}
+
+		fn asked(&self) -> Vec<i64> {
+			self.asked.lock().unwrap().clone()
+		}
+
+		/// Whether Start is on, and what the line above it says.
+		fn start(&self) -> (bool, String) {
+			(enabled(&self.ui), status(&self.ui))
+		}
+	}
+
+	fn said(on: bool, words: &str) -> (bool, String) {
+		(on, words.to_owned())
+	}
+
+	#[test]
+	fn start_follows_the_server_when_the_action_opens_and_closes_on_screen() {
+		let mut page = Dated::open("2026-12-24T08:59:40Z", 0);
+		let not_yet = said(false, "Opens 24 December, 09:00 UTC");
+		assert_eq!(page.start(), not_yet);
+		page.pass(19);
+		assert_eq!((page.asked(), page.start()), (vec![], not_yet));
+		page.pass(1);
+		assert_eq!(page.asked(), [0]);
+		assert_eq!(page.start(), said(true, "It's open now, so you can start."));
+		page.ui
+			.find(&Finder::text("Open until 24 December, 09:30 UTC"))
+			.unwrap();
+
+		page.pass(30 * 60);
+		assert_eq!(page.asked(), [0, 30 * 60]);
+		assert_eq!(page.start(), said(false, "Closed 24 December, 09:30 UTC"));
+		// It won't open again, so there is nothing left to ask.
+		page.pass(24 * 60 * 60);
+		assert_eq!(page.asked().len(), 2);
+	}
+
+	#[test]
+	fn a_fast_phone_asks_less_and_less_often_until_the_server_opens_it() {
+		let mut page = Dated::open("2026-12-24T08:59:40Z", 150);
+		page.pass(20 + 149);
+		assert_eq!(page.asked(), [0, 1, 2, 4, 8, 16, 32, 64, 124]);
+		assert_eq!(page.start(), said(false, "Opens 24 December, 09:00 UTC"));
+		page.pass(35);
+		assert_eq!(page.asked().last(), Some(&184));
+		assert!(page.start().0);
+	}
+
+	#[test]
+	fn a_clock_that_is_corrected_does_not_delay_the_question() {
+		let mut page = Dated::open("2026-12-24T08:59:40Z", 150);
+		page.pass(20 + 30);
+		let early = page.asked().len();
+		page.fast.store(0, Ordering::SeqCst);
+		crate::test_runtime::set_clock(time("2026-12-24T08:58:00Z").timestamp_millis());
+		page.pass(119);
+		assert_eq!(page.asked().len(), early);
+		page.pass(1);
+		assert_eq!(page.asked()[early..], [0]);
+		assert!(page.start().0);
+	}
+
+	#[test]
+	fn a_page_that_was_left_stops_asking_and_catches_up_on_return() {
+		let mut page = Dated::open("2026-12-24T08:59:50Z", 0);
+		page.navigation.navigate(crate::Route::Do);
+		page.ui.pump();
+		page.pass(15);
+		assert!(page.asked().is_empty());
+		// The answer it kept is new enough to show, but the action has opened.
+		page.navigation.back();
+		page.ui.pump();
+		assert!(!page.start().0);
+		page.pass(0);
+		assert_eq!(page.asked(), [5]);
+		assert!(page.start().0);
+	}
+
+	#[test]
+	fn a_failed_question_leaves_the_page_alone_and_is_asked_again() {
+		let mut page = Dated::open("2026-12-24T08:59:50Z", 0);
+		page.down.store(true, Ordering::SeqCst);
+		page.pass(5 * 60);
+		let failed = page.asked().len();
+		assert!((2..40).contains(&failed), "{failed}");
+		assert_eq!(page.start(), said(false, "Opens 24 December, 09:00 UTC"));
+		page.ui.find(&Finder::text(action().title)).unwrap();
+		assert!(!page.ui.tree().contains("We couldn't open this action"));
+		page.down.store(false, Ordering::SeqCst);
+		page.pass(70);
+		assert!(page.start().0);
+	}
+
+	#[test]
+	fn a_phone_that_slept_past_the_opening_time_asks_when_it_wakes() {
+		let mut page = Dated::open("2026-12-20T09:00:00Z", 0);
+		page.pass(20);
+		assert!(page.asked().is_empty());
+		crate::test_runtime::set_clock(time("2026-12-24T09:10:00Z").timestamp_millis());
+		page.pass(5);
+		assert_eq!(page.asked().len(), 1);
+		assert!(page.start().0);
 	}
 }

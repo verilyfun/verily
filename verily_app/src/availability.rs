@@ -2,9 +2,13 @@
 //!
 //! LeptosKit doesn't tell a screen the viewer's time zone, so every date is in
 //! UTC and says so. The server decides whether an action can be started. The
-//! phone's clock only picks the words around a date.
+//! phone's clock only picks the words around a date and when to ask again.
 
+use std::time::Duration;
+
+use leptoskit::query::QueryState;
 use leptoskit::query::now_ms;
+use leptoskit::rpc::FnError;
 use verily_shared::Timestamp;
 
 use crate::l10n::L10n;
@@ -13,9 +17,18 @@ use crate::model::ActionDetail;
 use crate::model::DraftRecurrence;
 use crate::model::ProofKind;
 
+/// The least and the most time between questions the server has answered the
+/// same way.
+pub(crate) const SOONEST: Duration = Duration::from_secs(1);
+const LATEST: Duration = Duration::from_mins(1);
+
 /// The phone's clock.
 pub(crate) fn now() -> Timestamp {
-	i64::try_from(now_ms())
+	time(now_ms())
+}
+
+fn time(unix_ms: u64) -> Timestamp {
+	i64::try_from(unix_ms)
 		.ok()
 		.and_then(Timestamp::from_timestamp_millis)
 		.unwrap_or_default()
@@ -28,6 +41,31 @@ pub(crate) fn state(item: &ActionDetail) -> ActionAvailability {
 	} else {
 		ActionAvailability::Open
 	})
+}
+
+/// How long until the server should be asked again because the action was due
+/// to open or close, or nothing when no date will change its state.
+///
+/// The phone's clock can be fast, and a question can fail. The longer the last
+/// one came after the date without an answer that moves on, the longer the
+/// next one waits.
+pub(crate) fn ask_again_in(known: &QueryState<ActionDetail, FnError>) -> Option<Duration> {
+	let item = known.data.as_ref()?;
+	let due = match state(item) {
+		ActionAvailability::NotYetOpen => &item.opens_at,
+		ActionAvailability::Open => &item.closes_at,
+		_ => return None,
+	};
+	let due = due.as_deref()?.parse::<Timestamp>().ok()?;
+	let now = now();
+	let meta = &known.meta;
+	let asked = time(meta.data_updated_at.max(meta.error_updated_at)?);
+	let next = match (asked - due).to_std() {
+		// Unless the clock was set back, and the last question is in the future.
+		Ok(late) if asked <= now => asked + late.clamp(SOONEST, LATEST),
+		_ => due,
+	};
+	Some((next - now).to_std().unwrap_or_default())
 }
 
 /// Why Start is off, or nothing when it can be tried.

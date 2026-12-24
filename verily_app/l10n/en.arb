@@ -2333,6 +2333,10 @@
   "@actionStartUnavailable": {
     "description": "Shown beside Start when the server refused to start the action."
   },
+  "actionOpenNow": "It's open now, so you can start.",
+  "@actionOpenNow": {
+    "description": "Shown beside Start, and read out, when the action opens while its page is on screen."
+  },
   "actionStartDraft": "Publish it first, then you can start it.",
   "@actionStartDraft": {
     "description": "Tells the creator why Start is off on their own draft."

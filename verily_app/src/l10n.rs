@@ -251,6 +251,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Once a day`
 	fn action_once_a_day(&self) -> &'static str;
+	/// Shown beside Start, and read out, when the action opens while its page is on screen.
+	///
+	/// `It's open now, so you can start.`
+	fn action_open_now(&self) -> &'static str;
 	/// When an action that is open now closes. date is actionDateTime.
 	///
 	/// `Open until {date}`
@@ -5666,6 +5670,9 @@ impl Messages for En {
 	}
 	fn action_once_a_day(&self) -> &'static str {
 		"Once a day"
+	}
+	fn action_open_now(&self) -> &'static str {
+		"It's open now, so you can start."
 	}
 	fn action_open_until(&self, date: &str) -> String {
 		format!("Open until {date}")
