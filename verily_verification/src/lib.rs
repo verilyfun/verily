@@ -29,6 +29,7 @@ pub mod payout;
 pub mod play_integrity;
 pub mod reasons;
 pub mod review;
+pub mod signed_source_proof;
 pub mod spoken;
 pub mod storage;
 
