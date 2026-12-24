@@ -731,6 +731,9 @@ mod tests {
 		let (mut ui, _, room) = nearby(320.0);
 		open_map(&mut ui, room);
 		let map = ui.find(&Finder::test_id("do-map")).unwrap().frame;
+		// The name that `app.css` knows it by.
+		let streets = ui.find(&Finder::test_id("street-map")).unwrap().frame;
+		assert_eq!((streets.width, streets.height), (map.width, map.height));
 		for (words, address) in [
 			("© OpenMapTiles", "https://openmaptiles.org/"),
 			(
