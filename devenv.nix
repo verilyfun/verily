@@ -334,7 +334,7 @@ in
         fi
         cd "$DEVENV_ROOT"
         export VERILY_API_ORIGIN="http://127.0.0.1:${kitPort}"
-        exec "$leptoskit_cli" run android --device "$device_id"
+        exec "$leptoskit_cli" dev --platform android --device "$device_id"
       '';
       description = "Start PostGIS, the LeptosKit server, adb reverse, and launch the Android host on Seeker.";
       binary = "bash";
