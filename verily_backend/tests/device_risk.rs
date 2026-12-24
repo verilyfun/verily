@@ -23,8 +23,11 @@ use platforms::Outage;
 use platforms::ReceiptFault;
 use support::*;
 use verily_api::ActionFilter;
+use verily_api::AttemptOutcome;
 use verily_api::AttemptStatus;
 use verily_api::AttestationReceipt;
+use verily_api::CaptureWindow;
+use verily_api::StoredProof;
 use verily_app::ops::BeginAppAttestRegistration;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
@@ -36,12 +39,14 @@ use verily_app::ops::ResolveAppeal;
 use verily_app::ops::ReviewAttempt;
 use verily_app::ops::SubmitAppeal;
 use verily_app::ops::SubmitDeviceAttestation;
+use verily_backend::Attempt;
 use verily_backend::Evidence;
 use verily_backend::jobs::run_app_attest_receipt_refresh_sweep;
 use verily_backend::jobs::run_cleanup_sweeps;
 use verily_backend::jobs::run_evidence_verification_sweep;
 use verily_backend::schema::AppAttestChallengeRow;
 use verily_backend::schema::AppAttestKeyRow;
+use verily_backend::schema::CaptureWindowRow;
 use verily_backend::schema::EvidenceDecision;
 use verily_backend::schema::NewEvidenceDecision;
 use verily_rewards::schema::RewardPayoutRow;
@@ -261,7 +266,7 @@ impl Capture {
 			.provenance_level
 	}
 
-	async fn complete(&self, world: &World) -> AttemptStatus {
+	async fn outcome(&self, world: &World) -> AttemptOutcome {
 		world
 			.call(
 				&self.who.identity,
@@ -271,7 +276,45 @@ impl Capture {
 			)
 			.await
 			.unwrap()
-			.status
+	}
+
+	async fn complete(&self, world: &World) -> AttemptStatus {
+		self.outcome(world).await.status
+	}
+
+	/// What `who` gets for starting this capture again.
+	async fn begin(
+		&self,
+		world: &World,
+		who: &Person,
+	) -> Result<CaptureWindow, leptoskit_rpc::Error> {
+		world
+			.call(
+				&who.identity,
+				BeginCapture {
+					attempt_id: self.attempt.clone(),
+					requirement_id: self.requirement.clone(),
+				},
+			)
+			.await
+	}
+
+	/// The proof the action leads back to when the person opens it again.
+	async fn reopen(&self, world: &World) -> String {
+		let attempt = Attempt::get(&system(world), self.evidence.attempt_id)
+			.await
+			.unwrap();
+		let opened = world
+			.call(
+				&self.who.identity,
+				BeginAttempt {
+					action_id: attempt.action_id.to_string(),
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(opened.attempt_id, self.attempt);
+		opened.requirement_id
 	}
 }
 
@@ -855,10 +898,16 @@ async fn a_large_reward_needs_an_android_phone_with_strong_integrity() {
 		);
 		if strong {
 			assert_eq!(capture.provenance(&world).await, "play_integrity_verified");
-			assert_eq!(capture.complete(&world).await, AttemptStatus::Verified);
 			// Strong integrity does not stand in for the person a large payout needs.
-			let payout = RewardPayoutRow::query().one(&system(&world)).await.unwrap();
-			assert_eq!(payout.status, "heldForReview");
+			assert_eq!(capture.complete(&world).await, AttemptStatus::PendingReview);
+			capture
+				.assert_decided(
+					&world,
+					"manual_review",
+					"payout-value-review",
+					"high_value_payout_review",
+				)
+				.await;
 		} else {
 			capture
 				.assert_decided(
@@ -870,12 +919,12 @@ async fn a_large_reward_needs_an_android_phone_with_strong_integrity() {
 				.await;
 			assert_eq!(capture.provenance(&world).await, "hardware_attested");
 			assert_eq!(capture.complete(&world).await, AttemptStatus::Rejected);
-			let payouts = RewardPayoutRow::query()
-				.count(&system(&world))
-				.await
-				.unwrap();
-			assert_eq!(payouts, 0);
 		}
+		let payouts = RewardPayoutRow::query()
+			.count(&system(&world))
+			.await
+			.unwrap();
+		assert_eq!(payouts, 0);
 	}
 }
 
@@ -1019,5 +1068,81 @@ async fn a_signature_sent_again_after_a_lost_answer_changes_nothing() {
 	assert!(!send(2).await);
 	assert_eq!(capture.decisions(&world).await, decided);
 	assert_eq!(stored_key(&world).await.sign_count, 2);
+	assert_eq!(capture.complete(&world).await, AttemptStatus::Verified);
+}
+
+/// A proof of two, so that finishing the first leaves one to capture.
+const TWO_PROOFS: (&str, &str) = ("Westminster", "image/jpeg");
+
+#[tokio::test]
+async fn proof_left_unsigned_is_handed_back_to_the_same_person_to_finish() {
+	let (world, _google) = android_world(PAYOUT).await;
+	let ada = world.person("ada@example.com").await;
+	let capture = Capture::new(&world, &ada, TWO_PROOFS).await;
+	let stored = |needs_signature| {
+		Some(StoredProof {
+			digest_hex: capture.digest.clone(),
+			needs_signature,
+		})
+	};
+
+	// Opening the action again leads back to it.
+	assert_eq!(capture.reopen(&world).await, capture.requirement);
+
+	// It is always the window the proof was captured in, never another one, so
+	// asking often is not rationed either.
+	for _ in 0..12 {
+		let window = capture.begin(&world, &ada).await.unwrap();
+		assert_eq!(window.challenge, capture.challenge);
+		assert_eq!(window.stored, stored(true));
+	}
+	let windows = CaptureWindowRow::query();
+	assert_eq!(windows.count(&system(&world)).await.unwrap(), 1);
+	let eve = world.person("eve@example.com").await;
+	assert_not_found(capture.begin(&world, &eve).await);
+
+	let token = capture.request_hash();
+	assert!(
+		capture
+			.send(&world, capture.android_submission(Some(token)))
+			.await
+	);
+	assert_eq!(
+		capture.begin(&world, &ada).await.unwrap().stored,
+		stored(false)
+	);
+	let next = capture.outcome(&world).await.next_requirement_id.unwrap();
+	assert_ne!(next, capture.requirement);
+	assert_eq!(capture.reopen(&world).await, next);
+}
+
+#[tokio::test]
+async fn unsigned_proof_is_handed_back_only_until_its_window_closes() {
+	let (world, _google) = android_world(PAYOUT).await;
+	let capture = android_capture(&world, REWARDED).await;
+	let mut window = CaptureWindowRow::query()
+		.one(&system(&world))
+		.await
+		.unwrap();
+	let shift = window.expires_at - Utc::now();
+	window.opened_at -= shift;
+	window.consumed_at = window.consumed_at.map(|time| time - shift);
+	window.expires_at -= shift;
+	window.save(&system(&world)).await.unwrap();
+	assert_conflict(
+		capture.begin(&world, &capture.who).await,
+		"proofAlreadySubmitted",
+	);
+
+	// An app that stayed open can still sign what it captured in time. After
+	// that nothing is left for the window to allow.
+	let token = capture.request_hash();
+	assert!(
+		capture
+			.send(&world, capture.android_submission(Some(token)))
+			.await
+	);
+	let window = capture.begin(&world, &capture.who).await.unwrap();
+	assert!(!window.stored.unwrap().needs_signature);
 	assert_eq!(capture.complete(&world).await, AttemptStatus::Verified);
 }

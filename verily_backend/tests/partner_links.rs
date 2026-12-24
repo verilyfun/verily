@@ -10,7 +10,9 @@ use leptoskit_axum::axum::body::to_bytes;
 use leptoskit_axum::axum::http::Request;
 use leptoskit_axum::axum::http::StatusCode;
 use leptoskit_axum::axum::response::Response;
+use leptoskit_db::Connection as _;
 use leptoskit_db::Id;
+use leptoskit_db::Statement;
 use serde_json::Value;
 use serde_json::json;
 use support::Person;
@@ -1988,6 +1990,71 @@ async fn an_action_says_when_its_app_cannot_confirm_it() {
 		// Nobody can start a draft anyway, and that is the first thing to change.
 		assert_eq!(availability(&owner, &unpublished).await, Draft);
 	}
+}
+
+/// An App can disappear from under an action, whose rules only name it.
+#[tokio::test]
+async fn an_action_says_when_its_app_is_gone() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish_as(&world, &app, "stroll").await;
+	let system = world.db.system("delete an App in a test");
+	let id = Id::from_uuid(app.app.id.parse().unwrap());
+	let mut row = VerilyAppRow::get(&system, id).await.unwrap();
+	row.delete(&system).await.unwrap();
+
+	for person in [&owner, &walker] {
+		let read = GetAction {
+			action_id: action.clone(),
+		};
+		let detail = world.call(&person.identity, read).await.unwrap();
+		assert_eq!(
+			detail.availability,
+			Some(ActionAvailability::AppUnavailable)
+		);
+	}
+	let start = BeginAttempt { action_id: action };
+	let refused = world.call(&walker.identity, start).await.unwrap_err();
+	assert!(matches!(refused, leptoskit_rpc::Error::NotFound(_)));
+	assert_eq!(refused.message(), "appProofUnavailable");
+}
+
+/// Without an answer about the App, the page mustn't promise that it's open.
+#[tokio::test]
+async fn an_app_check_that_fails_is_an_error() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish_as(&world, &app, "stroll").await;
+	world
+		.db
+		.system("break the Apps table in a test")
+		.execute(Statement::new(
+			"ALTER TABLE verily_apps RENAME TO broken_apps",
+			Vec::new(),
+		))
+		.await
+		.unwrap();
+
+	let read = GetAction {
+		action_id: action.clone(),
+	};
+	let start = BeginAttempt { action_id: action };
+	for person in [&owner, &walker] {
+		let failed = world.call(&person.identity, read.clone()).await;
+		assert!(
+			matches!(failed, Err(leptoskit_rpc::Error::Server(_))),
+			"{failed:?}"
+		);
+	}
+	let failed = world.call(&walker.identity, start).await;
+	assert!(
+		matches!(failed, Err(leptoskit_rpc::Error::Server(_))),
+		"{failed:?}"
+	);
 }
 
 fn ask(opened: &AttemptOpened) -> RequestAppVerification {

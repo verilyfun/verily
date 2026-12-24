@@ -500,7 +500,7 @@ fn parse_id(value: &str) -> Result<Uuid, rpc::Error> {
 }
 
 /// The action's requirements, as `verily_rewards` stored them.
-fn requirements(action: &ActionRow) -> Result<Vec<ActionRequirementView>, rpc::Error> {
+pub(crate) fn requirements(action: &ActionRow) -> Result<Vec<ActionRequirementView>, rpc::Error> {
 	verily_rewards::store::requirements(action).map_err(verily_rewards::ops::into_rpc)
 }
 

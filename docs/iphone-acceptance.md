@@ -193,6 +193,13 @@ the scheduled job can obtain the first refreshed receipt immediately when due.
       signature is submitted. The app must say the proof didn't send and offer
       **Send again**. Start the server and send again: the same proof must be signed
       in the same window under the same registered key, with no new registration.
+- [ ] **KEY-6.** Repeat KEY-5, but close the app instead of pressing **Send
+      again**. Start the server, reopen the app and the same action within the
+      window's 30 minutes, and press **Start**: no camera or other sensor may open,
+      and the stored proof must be signed in its original window and completed.
+- [ ] **KEY-7.** Repeat KEY-6, but reopen the action on a second iPhone signed in to
+      the same account. It must say that phone couldn't vouch for the capture and
+      send no signature. The first iPhone must still be able to finish.
 
 ## 5. Obtain and refresh a live fraud-risk receipt
 
@@ -370,7 +377,7 @@ and [`complete_port.rs`](../verily_backend/tests/complete_port.rs).
 | SETUP-1 through SETUP-4         | NOT RUN | NOT RUN    |                                                                   |
 | CRED-1 through CRED-6           | NOT RUN | NOT RUN    |                                                                   |
 | ENV-1 through ENV-3             | NOT RUN | NOT RUN    |                                                                   |
-| KEY-1 through KEY-5             | NOT RUN | NOT RUN    |                                                                   |
+| KEY-1 through KEY-7             | NOT RUN | NOT RUN    |                                                                   |
 | RISK-1 through RISK-6           | NOT RUN | NOT RUN    | Record both live receipt exchanges and scheduled refresh deadline |
 | BITS-1 through BITS-5           | NOT RUN | NOT RUN    |                                                                   |
 | REINSTALL-1 through REINSTALL-4 | NOT RUN | NOT RUN    | Require valid signed captures after reinstall                     |

@@ -1251,12 +1251,28 @@
   },
   "hubVerifiedCount": "{count, plural, =0{No verified completions yet} =1{1 verified completion} other{{count} verified completions}}",
   "@hubVerifiedCount": {
-    "description": "How many people completed the action with verified proof.",
+    "description": "How many times an action was completed with verified proof. One person can complete a daily action many times.",
     "placeholders": {
       "count": {
         "type": "int"
       }
     }
+  },
+  "hubUptake": "{started, plural, =1{1 person started} other{{started} people started}}, {verified, plural, =0{none verified yet} =1{1 verified completion} other{{verified} verified completions}}",
+  "@hubUptake": {
+    "description": "One line under an action in the creator's list, once somebody else has started it. The people exclude the creator. One person can complete a daily action many times.",
+    "placeholders": {
+      "started": {
+        "type": "int"
+      },
+      "verified": {
+        "type": "int"
+      }
+    }
+  },
+  "hubUptakeNobody": "Nobody else has started this.",
+  "@hubUptakeNobody": {
+    "description": "Tells a creator that nobody but perhaps themselves has started their action. Also used once nobody can start it any more."
   },
   "hubRewardNeedsFunding": "The reward needs funding before this action can go live.",
   "@hubRewardNeedsFunding": {
@@ -1294,9 +1310,9 @@
   "@hubEdit": {
     "description": "Button that opens the action editor."
   },
-  "hubView": "View as a participant",
+  "hubView": "View action",
   "@hubView": {
-    "description": "Button that opens the action as participants see it."
+    "description": "Button that opens the action's own page, where its creator also sees how it's going."
   },
   "hubPublished": "{title} is live.",
   "@hubPublished": {
@@ -2529,6 +2545,49 @@
   "actionCreatorHeld": "We're reviewing this action for safety, so people can't see it right now.",
   "@actionCreatorHeld": {
     "description": "Tells the creator beside Start that a safety review hides their action. Never says who reported it or why."
+  },
+  "actionUptakeNobody": "Nobody else has started this yet. When someone does, you'll see it here.",
+  "@actionUptakeNobody": {
+    "description": "Creator panel: nobody but perhaps the creator has started a published action."
+  },
+  "actionUptakeStarted": "{count, plural, =1{1 person started} other{{count} people started}}",
+  "@actionUptakeStarted": {
+    "description": "Creator panel: how many people other than the creator have started the action.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "actionUptakeChecking": "{count, plural, =1{1 attempt being checked} other{{count} attempts being checked}}",
+  "@actionUptakeChecking": {
+    "description": "Creator panel: how many attempts are waiting for a decision.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "actionUptakeNotAccepted": "{count, plural, =1{1 attempt not accepted} other{{count} attempts not accepted}}",
+  "@actionUptakeNotAccepted": {
+    "description": "Creator panel: how many attempts didn't pass.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "actionUptakeRewards": "{total, plural, =1{{taken} of 1 reward taken} other{{taken} of {total} rewards taken}}",
+  "@actionUptakeRewards": {
+    "description": "Creator panel: how many of the action's rewards have been won, including ones not sent yet.",
+    "placeholders": {
+      "taken": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
   },
   "actionCreatorEdit": "Edit",
   "@actionCreatorEdit": {

@@ -92,7 +92,7 @@ pub async fn list_my_apps(cx: &rpc::QueryCx) -> rpc::Result<Vec<VerilyAppDto>> {
 	Ok(out)
 }
 
-/// Registers a new Verily App, generating a one-time API key (`vk_...`) and
+/// Registers a new Verily App, generating a one-time API key (`vly_...`) and
 /// webhook HMAC secret. Only hashes are persisted for the API key.
 pub async fn create_app(
 	cx: &rpc::MutationCx,
@@ -1041,9 +1041,11 @@ async fn verification_request_dto(
 	})
 }
 
+/// `vly_<16 hex>.<43 base64url>`. The part before the dot names the key and is
+/// safe to show; the part after it is the secret.
 fn generate_api_key() -> (String, String, String) {
-	let raw = format!("vk_{}", random_token(28));
-	let prefix = raw.chars().take(12).collect::<String>();
+	let prefix = format!("vly_{}", hex_lower(&rand::random::<[u8; 8]>()));
+	let raw = format!("{prefix}.{}", random_token(32));
 	let hash = hex_lower(&Sha256::digest(raw.as_bytes()));
 	(raw, prefix, hash)
 }

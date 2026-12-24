@@ -201,6 +201,24 @@ sequenceDiagram
    to send the same proof again. A signature that verifies for proof already
    signed answers `bound: true` and changes nothing, so a lost answer cannot
    strand it.
+6. **Pick up later.** The app may close between storing proof and signing it.
+   Opening the action again leads back to that proof, and `beginCapture` then
+   answers with the window it was captured in and the stored digest (`stored`)
+   instead of opening another. Only the person whose attempt it is gets it, and
+   only until the window's own 30 minutes are up. No sensor opens and the
+   window stays consumed, so nothing but that signature can be added. An app
+   that stayed open still has its window, and may sign after the 30 minutes.
+
+   The phone keeps a record of its last eight captures (challenge and digest) in
+   secure storage, saved before each one is submitted, and signs a stored
+   digest only when it is in that record. An iPhone's key belongs to the account
+   and not to one window, so without this a clean iPhone could sign what another
+   phone on the account uploaded. Any other phone says it can't vouch for the
+   capture. Proof that is already signed has nothing left to vouch for, so any of
+   the person's phones may complete it, at any time.
+
+   Proof nobody signs in time stays unsigned: `beginCapture` answers
+   `proofAlreadySubmitted`, and that attempt cannot be completed.
 
 The phone never says where its key lives: the key, its id, and its storage
 level come only from the attestation chain, or on an iPhone from the App
@@ -646,7 +664,14 @@ builds of the runtime.
 - **Evidence review** (`evidenceReview`, scope `evidence.review`) lists proofs
   that need a person, with a five-minute private link to the exact pinned
   version, and records `accepted` or `rejected`. Accepting completes the
-  attempt; payouts above the review threshold are reserved only after this.
+  attempt.
+- **Large rewards** always reach that queue. When every proof is accepted and
+  the attempt would win a payout above the review threshold, each proof that no
+  reviewer has decided gets a `payout-value-review` decision with the reason
+  `high_value_payout_review`, and the attempt waits. Nothing is reserved until
+  a reviewer accepts it. A creator who overturns a rejection doesn't count as
+  a reviewer. An attempt that can't win the reward, because the pool is empty
+  or the person has already won, isn't held.
 - **Appeals** (`evidenceAppeal`) let a participant contest a rejection;
   the action's creator lists and resolves appeals on their own actions
   (`listOwned`, `resolve`). An open appeal extends evidence retention up to 30 days.
@@ -706,6 +731,9 @@ builds of the runtime.
   settling time, after which the most accurate position heard is used. The
   server still applies the action's own accuracy limit.
 - Nearby takes the first position within 300 m, up to a minute old.
+- A place check asks for precise location even when Nearby was already allowed
+  an approximate one, because Nearby never asks for more. Someone who keeps
+  approximate location is told how to change it in the device's settings.
 - iPhones and Macs answer through LeptosKit's location plugin. Android place
   checks and pins use `verily-capture`, which asks every location source for
   its highest accuracy in one session.

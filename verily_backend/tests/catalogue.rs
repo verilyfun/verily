@@ -10,12 +10,16 @@
 
 mod support;
 
+use std::collections::HashMap;
+
 use leptoskit_db::Db;
 use leptoskit_db::Dialect;
+use leptoskit_db::Id;
 use leptoskit_db::Migration;
 use support::*;
 use verily_api::ActionAvailability;
 use verily_api::ActionFilter;
+use verily_api::ActionUptake;
 use verily_api::DraftInput;
 use verily_api::DraftRecurrence;
 use verily_api::DraftSchedule;
@@ -39,6 +43,7 @@ use verily_backend::DEFAULT_LOCATION;
 use verily_backend::MIGRATIONS;
 use verily_backend::POSTGRES_MIGRATIONS;
 use verily_backend::schema::ActionPlace;
+use verily_backend::schema::NewAttempt;
 use verily_backend::schema::search_point;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::NewActionRow;
@@ -376,9 +381,12 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 		action_id: action_id.clone(),
 	};
 	assert!(world.call(&ada.identity, publish).await.unwrap().published);
+	attempted(&world, &bea, &action_id, "2026-12-24", "rejected").await;
 
-	let read = GetAction { action_id };
-	let detail = world.call(&bea.identity, read).await.unwrap();
+	let read = || GetAction {
+		action_id: action_id.clone(),
+	};
+	let detail = world.call(&bea.identity, read()).await.unwrap();
 	let instructions: Vec<_> = detail
 		.proofs
 		.iter()
@@ -429,6 +437,19 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 			"viewer_is_creator",
 		]
 	);
+	// Its creator also gets counts, and only counts.
+	let mine = world.call(&ada.identity, read()).await.unwrap();
+	let mine = serde_json::to_value(&mine).unwrap();
+	let mut creators = fields(&json);
+	creators.insert(creators.len() - 1, "uptake".to_owned());
+	assert_eq!(fields(&mine), creators);
+	assert_eq!(
+		mine["uptake"],
+		serde_json::json!({
+			"people_started": 1, "being_checked": 0, "verified": 0, "not_accepted": 1
+		})
+	);
+	assert!(!mine.to_string().contains(&bea.account().to_string()));
 	for proof in json["proofs"].as_array().unwrap() {
 		assert_eq!(
 			fields(proof),
@@ -1314,4 +1335,200 @@ async fn a_draft_names_proof_the_server_can_ask_for() {
 			.await,
 		"invalidRequest",
 	);
+}
+
+/// Saves and publishes `draft` for `who`.
+async fn live(world: &World, who: &Person, draft: DraftInput) -> String {
+	let id = world
+		.call(&who.identity, SaveAction { draft })
+		.await
+		.unwrap()
+		.id;
+	let publish = PublishAction {
+		action_id: id.clone(),
+	};
+	assert!(world.call(&who.identity, publish).await.unwrap().published);
+	id
+}
+
+/// Stores an attempt the way the server leaves one in `status`.
+async fn attempted(world: &World, who: &Person, action: &str, period: &str, status: &str) {
+	NewAttempt {
+		action_id: Id::from_uuid(action.parse().unwrap()),
+		participant_id: who.account(),
+		period_key: period.to_owned(),
+		idempotency_key: format!("{action}:{period}"),
+		status: status.to_owned(),
+		verification_score: None,
+		rejection_code: None,
+		reward_outcome: None,
+		submitted_at: None,
+		verified_at: None,
+	}
+	.insert(&world.db.system("store an attempt in a test"))
+	.await
+	.unwrap();
+}
+
+fn uptake(started: i64, checked: i64, verified: i64, refused: i64) -> ActionUptake {
+	ActionUptake {
+		people_started: started,
+		being_checked: checked,
+		verified,
+		not_accepted: refused,
+		payouts: None,
+	}
+}
+
+/// What `who` is told on the action's page.
+async fn told(world: &World, who: &Person, action: &str) -> Option<ActionUptake> {
+	let read = GetAction {
+		action_id: action.to_owned(),
+	};
+	world.call(&who.identity, read).await.unwrap().uptake
+}
+
+/// What `who` is told in their own list, by action.
+async fn listed(world: &World, who: &Person) -> HashMap<String, Option<ActionUptake>> {
+	let rows = world.call(&who.identity, ListMyActions {}).await.unwrap();
+	rows.into_iter().map(|row| (row.id, row.uptake)).collect()
+}
+
+async fn only_creators_see_how_their_actions_are_taken_up(world: World) {
+	let ada = world.person("ada@example.com").await;
+	let cal = world.person("cal@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let mut people = Vec::new();
+	for name in ["bea", "dan", "eve", "fay", "gus", "hal", "ivy"] {
+		people.push(world.person(&format!("{name}@example.com")).await);
+	}
+	let (bea, dan) = (&people[0], &people[1]);
+	let mut expected = HashMap::new();
+
+	// One person, in every state an attempt can be in.
+	for (status, counts) in [
+		// Started, and nothing more to say until their proof is in.
+		("collecting_evidence", uptake(1, 0, 0, 0)),
+		("verifying", uptake(1, 1, 0, 0)),
+		("pending_review", uptake(1, 1, 0, 0)),
+		("verified", uptake(1, 0, 1, 0)),
+		("rejected", uptake(1, 0, 0, 1)),
+		// Good proof after the last place went. Neither done nor refused.
+		("capacity_reached", uptake(1, 0, 0, 0)),
+	] {
+		let action = live(&world, &ada, draft(&format!("One person {status}"))).await;
+		attempted(&world, bea, &action, "once", status).await;
+		expected.insert(action, Some(counts));
+	}
+
+	// Many people, and the creator trying it themselves.
+	let popular = live(&world, &ada, draft("Seven people")).await;
+	for (person, status) in people.iter().zip([
+		"collecting_evidence",
+		"verifying",
+		"pending_review",
+		"verified",
+		"verified",
+		"rejected",
+		"capacity_reached",
+	]) {
+		attempted(&world, person, &popular, "once", status).await;
+	}
+	attempted(&world, &ada, &popular, "once", "verified").await;
+	expected.insert(popular.clone(), Some(uptake(7, 2, 2, 1)));
+
+	// Somebody who comes back every day is one person with several attempts.
+	let mut every_day = draft("Every day");
+	every_day.schedule = Some(DraftSchedule {
+		recurrence: DraftRecurrence::Daily,
+		..DraftSchedule::default()
+	});
+	let daily = live(&world, &ada, every_day).await;
+	for (person, day, status) in [
+		(bea, "2026-12-20", "verified"),
+		(bea, "2026-12-21", "verified"),
+		(bea, "2026-12-22", "rejected"),
+		(bea, "2026-12-23", "pending_review"),
+		(dan, "2026-12-20", "verified"),
+	] {
+		attempted(&world, person, &daily, day, status).await;
+	}
+	expected.insert(daily, Some(uptake(2, 1, 3, 1)));
+
+	// Nobody, or nobody but the creator.
+	let quiet = live(&world, &ada, draft("Nobody yet")).await;
+	expected.insert(quiet, Some(uptake(0, 0, 0, 0)));
+	let tried = live(&world, &ada, draft("Only its creator")).await;
+	attempted(&world, &ada, &tried, "once", "pending_review").await;
+	expected.insert(tried, Some(uptake(0, 0, 0, 0)));
+	let unpublished = SaveAction {
+		draft: draft("Not published"),
+	};
+	let unpublished = world.call(&ada.identity, unpublished).await.unwrap().id;
+	expected.insert(unpublished, None);
+
+	// Another creator's action stays out of Ada's numbers.
+	let other = live(&world, &cal, draft("Somebody else's")).await;
+	attempted(&world, &ada, &other, "once", "verified").await;
+	attempted(&world, bea, &other, "once", "rejected").await;
+
+	assert_eq!(listed(&world, &ada).await, expected);
+	assert_eq!(
+		listed(&world, &cal).await,
+		HashMap::from([(other.clone(), Some(uptake(2, 0, 1, 1)))])
+	);
+	assert_eq!(listed(&world, bea).await, HashMap::new());
+	for (action, counts) in &expected {
+		assert_eq!(&told(&world, &ada, action).await, counts);
+		if counts.is_none() {
+			continue;
+		}
+		// Someone who took part, another creator, and a Verily reviewer.
+		for stranger in [bea, &cal, &rex] {
+			assert_eq!(told(&world, stranger, action).await, None);
+		}
+	}
+	assert_eq!(told(&world, &ada, &other).await, None);
+	assert_eq!(told(&world, &cal, &other).await, Some(uptake(2, 0, 1, 1)));
+
+	// A pause changes nothing about what already happened.
+	let pause = PauseAction {
+		action_id: popular.clone(),
+		paused: true,
+	};
+	world.call(&ada.identity, pause).await.unwrap();
+	assert_eq!(told(&world, &ada, &popular).await, Some(uptake(7, 2, 2, 1)));
+	assert_eq!(listed(&world, &ada).await, expected);
+}
+
+#[tokio::test]
+async fn a_creator_sees_how_their_actions_are_taken_up_and_nobody_else_does() {
+	Box::pin(only_creators_see_how_their_actions_are_taken_up(
+		world().await,
+	))
+	.await;
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_uptake_test with PostGIS"]
+async fn postgres_counts_uptake_the_same_way() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let parsed = url::Url::parse(&url).unwrap();
+	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
+	assert_eq!(parsed.path(), "/verily_uptake_test");
+	assert!(parsed.query().is_none());
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(
+		db.applied_migrations().await.unwrap(),
+		Vec::<String>::new(),
+		"use a fresh test database"
+	);
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	Box::pin(only_creators_see_how_their_actions_are_taken_up(world_on(
+		db,
+	)))
+	.await;
 }
