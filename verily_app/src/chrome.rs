@@ -5,19 +5,29 @@
 //! washes behind the colour roles, ink for the one filled button,
 //! and vermilion only on a verified tick or stamp.
 
+use std::time::Duration;
+
 use leptoskit::component;
+use leptoskit::native::Live;
 use leptoskit::native::Role as AccessibilityRole;
 use leptoskit::prelude::Children;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
+use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::Heading as NativeHeading;
 use leptoskit::prelude::Pressable;
 use leptoskit::prelude::ScrollView;
+use leptoskit::prelude::Set;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::TextInput;
 use leptoskit::prelude::View;
+use leptoskit::prelude::remember_keyed;
+use leptoskit::query::sleep;
+use leptoskit::reactive::Executor;
 use verily_ink::sketches;
 
+use crate::l10n::use_l10n;
 use crate::theme;
 use crate::theme::Role;
 
@@ -141,6 +151,95 @@ pub fn Quiet(
 ) -> Element {
 	let _ = seed;
 	button(label.into(), on_press, disabled, false)
+}
+
+/// How long a copy button says it copied.
+const COPIED_FOR: Duration = Duration::from_secs(2);
+
+/// A secondary action that copies `value` and says beside itself how that
+/// went.
+///
+/// `label` names what is copied, such as "Copy key". `seed` tells this
+/// button's outcome from another's, so copy buttons on one screen each need
+/// their own. The value goes to the clipboard and nowhere else: the screen
+/// remembers only the outcome.
+#[component]
+pub fn CopyButton(value: impl Into<String>, label: impl Into<String>, seed: i64) -> Element {
+	copy_button(value.into(), label.into(), seed, write_clipboard)
+}
+
+fn copy_button<F>(
+	value: String,
+	label: String,
+	seed: i64,
+	write: impl Fn(String) -> F + Send + Sync + 'static,
+) -> Element
+where
+	F: Future<Output = bool> + 'static,
+{
+	let l10n = use_l10n();
+	// The latest press and whether it copied. A late answer or timer from an
+	// earlier press no longer matches, so it can't change what is shown.
+	let latest = remember_keyed(&seed, || (0_u32, None::<bool>));
+	let copy = move || {
+		let press = latest.get_untracked().0.wrapping_add(1);
+		latest.set((press, None));
+		let written = write(value.clone());
+		Executor::spawn_local(async move {
+			let copied = written.await;
+			if latest.try_get_untracked() != Some((press, None)) {
+				return;
+			}
+			latest.set((press, Some(copied)));
+			if !copied {
+				return;
+			}
+			sleep(COPIED_FOR).await;
+			if latest.try_get_untracked() == Some((press, Some(true))) {
+				latest.set((press, None));
+			}
+		});
+	};
+	// The live region is there before it has anything to say, so a screen
+	// reader hears each change.
+	let outcome = Element::text_from(move || {
+		match latest.get().1 {
+			Some(true) => l10n.copied(),
+			Some(false) => l10n.copy_failed(),
+			None => "",
+		}
+		.to_owned()
+	})
+	.class(format!("{} {}", theme::LABEL, theme::ink()))
+	.aria_live(Live::Polite);
+	View()
+		.class(theme::ROW)
+		.child(Quiet(label, copy, false, seed))
+		.child(outcome)
+}
+
+/// Puts `text` on the device's clipboard. The plugin can't mark it as
+/// sensitive, so Android may preview it.
+#[cfg(all(target_arch = "wasm32", feature = "native"))]
+async fn write_clipboard(text: String) -> bool {
+	match leptoskit_plugin_clipboard::guest::Clipboard::new() {
+		Ok(clipboard) => clipboard.write_text(&text).await.is_ok(),
+		Err(_) => false,
+	}
+}
+
+/// Puts `text` on the clipboard, which the browser may refuse.
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+async fn write_clipboard(text: String) -> bool {
+	leptoskit_plugin_clipboard::web::write_text(&text)
+		.await
+		.is_ok()
+}
+
+/// Only a browser or a device has a clipboard.
+#[cfg(not(all(target_arch = "wasm32", any(feature = "native", feature = "web"))))]
+async fn write_clipboard(_text: String) -> bool {
+	false
 }
 
 /// A choice among several, filled when it is the chosen one.
@@ -298,4 +397,102 @@ pub fn Empty(
 pub fn seed_for(id: &str) -> i64 {
 	id.bytes()
 		.fold(7_i64, |seed, byte| (seed * 31 + i64::from(byte)) % 10_007)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+	use std::sync::Mutex;
+
+	use leptoskit_testing::Finder;
+	use leptoskit_testing::WidgetTester;
+
+	use super::*;
+	use crate::partner_test::button;
+	use crate::partner_test::tester;
+	use crate::test_runtime::advance;
+	use crate::test_runtime::set_clock;
+	use crate::test_runtime::settle;
+
+	const COPIED: &str = "Copied";
+	const FAILED: &str = "That didn't copy. Select the text instead.";
+
+	/// Two copy buttons on one screen. The clipboard takes only the key.
+	fn screen() -> (WidgetTester, Arc<Mutex<Vec<String>>>) {
+		let clipboard = Arc::new(Mutex::new(Vec::new()));
+		let writes = clipboard.clone();
+		let ui = tester(move || {
+			let write = {
+				let writes = writes.clone();
+				move |text: String| {
+					let taken = text == "made-up-key";
+					writes.lock().unwrap().push(text);
+					std::future::ready(taken)
+				}
+			};
+			View()
+				.child(copy_button(
+					"made-up-key".into(),
+					"Copy key".into(),
+					1,
+					write.clone(),
+				))
+				.child(copy_button(
+					"made-up-secret".into(),
+					"Copy secret".into(),
+					2,
+					write,
+				))
+		});
+		(ui, clipboard)
+	}
+
+	fn press(ui: &mut WidgetTester, name: &str) {
+		ui.tap(&button(name)).unwrap();
+		settle();
+		ui.pump();
+	}
+
+	fn shown(ui: &WidgetTester, text: &str) -> usize {
+		ui.find_all(&Finder::text(text)).len()
+	}
+
+	#[test]
+	fn a_copy_is_announced_and_the_button_returns_to_normal() {
+		set_clock(0);
+		let (mut ui, clipboard) = screen();
+		let quiet = ui.semantics();
+		assert_eq!(quiet.matches("polite").count(), 2, "{quiet}");
+		press(&mut ui, "Copy key");
+		assert_eq!(*clipboard.lock().unwrap(), ["made-up-key"]);
+		assert_eq!((shown(&ui, COPIED), shown(&ui, FAILED)), (1, 0));
+		assert!(ui.find(&button("Copy key")).is_ok());
+
+		advance(COPIED_FOR);
+		ui.pump();
+		assert_eq!(ui.semantics(), quiet);
+	}
+
+	#[test]
+	fn a_failed_copy_says_so_beside_its_own_button_until_the_next_try() {
+		let (mut ui, clipboard) = screen();
+		press(&mut ui, "Copy secret");
+		press(&mut ui, "Copy key");
+		assert_eq!((shown(&ui, COPIED), shown(&ui, FAILED)), (1, 1));
+		press(&mut ui, "Copy secret");
+		assert_eq!(shown(&ui, FAILED), 1);
+		assert_eq!(
+			*clipboard.lock().unwrap(),
+			["made-up-secret", "made-up-key", "made-up-secret"]
+		);
+	}
+
+	#[test]
+	fn the_copied_value_never_reaches_the_screen() {
+		let (mut ui, _) = screen();
+		press(&mut ui, "Copy key");
+		press(&mut ui, "Copy secret");
+		let seen = ui.tree() + &ui.semantics();
+		assert!(!seen.contains("made-up"), "{seen}");
+	}
 }

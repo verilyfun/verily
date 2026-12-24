@@ -189,12 +189,18 @@ async fn last_abandoned_claim_gets_one_retry_and_stops_on_failure() {
 	let queue = Queue::new().await;
 	let db = queue.world.db.system("expire lease");
 	let job = queue.insert(&queue.requirement, "running", 2).await;
+	let started = async |minutes| {
+		Job::update()
+			.set(|j| j.updated_at, Utc::now() - Duration::minutes(minutes))
+			.run(&db)
+			.await
+			.unwrap();
+	};
+	// A check may take ten minutes, and nobody may start it again meanwhile.
+	started(11).await;
 	assert_eq!(queue.sweep().await.unwrap(), 0);
-	Job::update()
-		.set(|j| j.updated_at, Utc::now() - Duration::minutes(6))
-		.run(&db)
-		.await
-		.unwrap();
+	assert_eq!(Job::get(&db, job.id).await.unwrap().attempt_count, 2);
+	started(13).await;
 	queue.block_settlement().await;
 	assert!(queue.sweep().await.is_err());
 	assert_eq!(queue.sweep().await.unwrap(), 0);

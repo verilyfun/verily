@@ -13,6 +13,7 @@
 mod replayed;
 
 use std::path::PathBuf;
+use std::time::Duration as StdDuration;
 use std::time::Instant;
 
 use chrono::Duration;
@@ -75,6 +76,7 @@ use crate::schema::VerilyAppLinkRow;
 use crate::schema::VerilyAppPullCheckRow;
 use crate::schema::VerilyAppRow;
 use crate::serve::BackendHandle;
+use crate::serve::app_attest_limit_since;
 use crate::serve::external::{self, AppDecision, PULL_LIFETIME};
 use crate::webhook::{OVERLAP, WebhookKeys, WebhookMaster};
 use replayed::Replayed;
@@ -200,21 +202,26 @@ pub async fn run_cleanup_sweeps(db: &Db) -> Result<MaintenanceSummary, leptoskit
 	}
 
 	for mut row in AppAttestChallengeRow::query()
-		.filter(|r| r.expires_at.lt(now))
+		.filter(|r| r.created_at.lt(app_attest_limit_since(now)))
 		.limit(200)
 		.all(db)
 		.await?
 	{
-		if row.consumed_at.is_none() {
-			row.delete(db).await?;
-			summary.expired_app_attest_challenges += 1;
-		}
+		row.delete(db).await?;
+		summary.expired_app_attest_challenges += 1;
 	}
 
 	Ok(summary)
 }
 
 const MAX_VERIFICATION_ATTEMPTS: i64 = 3;
+/// How long one check may take, with its download, its replay and every model
+/// asked.
+const CHECK_LIMIT: StdDuration = StdDuration::from_mins(10);
+/// When a check counts as abandoned. Past [`CHECK_LIMIT`], or a slow one would
+/// be started again beside itself and its models paid twice.
+const ABANDONED_AFTER: Duration = Duration::minutes(12);
+const _: () = assert!(CHECK_LIMIT.as_secs().cast_signed() < ABANDONED_AFTER.num_seconds());
 /// The queue recordings are checked on, apart from Verily's other work.
 const RECORDINGS: &str = "recordings";
 /// Few, because a check can hold a whole recording in memory.
@@ -234,7 +241,7 @@ pub async fn run_evidence_verification_sweep(
 	backend: &BackendHandle,
 ) -> Result<usize, DbError> {
 	let db = &db.system("verily evidence verification sweep");
-	let stale_cutoff = Utc::now() - Duration::minutes(5);
+	let stale_cutoff = Utc::now() - ABANDONED_AFTER;
 	// A crash on the last try leaves no worker to record its failure.
 	EvidenceVerificationJobRow::update()
 		.filter(|r| {
@@ -314,7 +321,7 @@ pub(crate) async fn line_up_recordings(cx: &rpc::JobCx) -> rpc::Result<()> {
 
 /// Checks one recording. The row keeps the tries, so a failure is left to the
 /// recovery sweep.
-#[rpc::job(queue = "recordings", retries = 0, timeout = 10m)]
+#[rpc::job(queue = "recordings", retries = 0)]
 pub(crate) async fn check_recording(
 	cx: &rpc::JobCx,
 	job_id: Id<EvidenceVerificationJobRow>,
@@ -371,9 +378,11 @@ async fn check_recording_once(
 		return Ok(false);
 	}
 	job.attempt_count += 1;
-	let error = match verify_claim(db, backend, &job).await {
-		Ok(completed) => return Ok(completed),
-		Err(error) => error,
+	let checked = tokio::time::timeout(CHECK_LIMIT, verify_claim(db, backend, &job));
+	let error = match checked.await {
+		Ok(Ok(completed)) => return Ok(completed),
+		Ok(Err(error)) => error,
+		Err(_) => VerificationError::Unanswered("verification_timed_out"),
 	};
 	let (code, cause, again) = match error {
 		VerificationError::Invalid(code) => (code, None, false),
@@ -445,7 +454,7 @@ enum VerificationError {
 	Database(#[from] DbError),
 	#[error(transparent)]
 	Settlement(#[from] rpc::Error),
-	/// The verification service gave no usable answer, and a try is left.
+	/// The check gave no usable answer, and a try is left.
 	#[error("{0}")]
 	Unanswered(&'static str),
 }
@@ -968,62 +977,36 @@ pub async fn run_payout_recovery_sweep(
 	first_error.map_or(Ok(touched), Err)
 }
 
-/// Refreshes expiring Apple App Attest receipts when `apple_device_client` is configured.
+/// Refreshes due Apple App Attest receipts, so a phone nobody has used for a
+/// while keeps a receipt Apple still accepts. Only receipts that verify are
+/// stored.
 #[tracing::instrument(skip_all, err)]
 pub async fn run_app_attest_receipt_refresh_sweep(
 	db: &Db,
 	backend: &BackendHandle,
 ) -> Result<usize, leptoskit_db::DbError> {
 	let db = &db.system("verily app attest receipt refresh");
-	let Some(client) = &backend.0.apple_device_client else {
+	if backend.0.app_attest.is_none() || backend.0.apple_device_client.is_none() {
 		return Ok(0);
-	};
-	let threshold = Utc::now() + Duration::days(3);
+	}
+	let now = Utc::now();
 	let keys = AppAttestKeyRow::query()
 		.filter(|r| {
 			r.revoked_at.is_null()
 				& r.receipt_b64.is_not_null()
-				& (r.receipt_expires_at.is_null() | r.receipt_expires_at.lte(threshold))
+				& (r.receipt_refresh_after.is_null() | r.receipt_refresh_after.lte(now))
+				& (r.receipt_expires_at.is_null() | r.receipt_expires_at.gt(now))
 		})
+		.order_by(|r| r.receipt_refresh_after.asc())
 		.limit(50)
 		.all(db)
 		.await?;
 	let mut refreshed = 0usize;
-	for key in keys {
-		let Some(receipt_b64) = key.receipt_b64.as_deref() else {
-			continue;
-		};
-		let Ok(next_receipt) = client.refresh_receipt(receipt_b64, Utc::now()).await else {
-			tracing::warn!("Apple App Attest receipt refresh failed");
-			continue;
-		};
-		refreshed += usize::from(store_refreshed_receipt(db, &key, next_receipt).await?);
+	for mut key in keys {
+		let fresh = crate::serve::refresh_due_receipt(db, &backend.0, &mut key).await?;
+		refreshed += usize::from(fresh);
 	}
 	Ok(refreshed)
-}
-
-// The registration and receipt must still match the request sent to Apple.
-// Assertions can advance the counter independently while that request is in flight.
-async fn store_refreshed_receipt(
-	db: &Db,
-	key: &AppAttestKeyRow,
-	next_receipt: String,
-) -> Result<bool, DbError> {
-	let changed = AppAttestKeyRow::update()
-		.filter(|r| {
-			r.id.eq(key.id)
-				& r.account_id.eq(key.account_id)
-				& r.key_id_hash.eq(key.key_id_hash.as_str())
-				& r.public_key_b64.eq(key.public_key_b64.as_str())
-				& r.revoked_at.is_null()
-				& r.receipt_b64.eq(&key.receipt_b64)
-				& r.receipt_expires_at.eq(key.receipt_expires_at)
-		})
-		.set(|r| r.receipt_b64, next_receipt)
-		.set(|r| r.receipt_expires_at, Utc::now() + Duration::days(30))
-		.run(db)
-		.await?;
-	Ok(changed == 1)
 }
 
 /// Older integrations could leave several mappings for a pair. As at link
@@ -1409,7 +1392,6 @@ pub fn start_worker(db: Db, backend: BackendHandle) -> rpc::server::JobsHandle {
 mod tests {
 
 	use super::*;
-	use crate::schema::NewAppAttestKeyRow;
 	use crate::schema::NewAttempt;
 	use crate::schema::NewEvidence;
 	use crate::schema::NewEvidenceVerificationJobRow;
@@ -1562,85 +1544,5 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(line().await.len(), 17, "the next one takes its place");
-	}
-
-	#[tokio::test]
-	async fn app_attest_receipt_refresh_preserves_counter_and_discards_stale_responses() {
-		let db = leptoskit_db::testing::sqlite()
-			.await
-			.system("test App Attest receipt refresh");
-		let email = leptoskit_db::Email::parse("attest@example.com").unwrap();
-		let account_id = leptoskit_auth::ensure_verified_email_account(&db, &email)
-			.await
-			.unwrap();
-		let original = NewAppAttestKeyRow {
-			account_id,
-			key_id_hash: "key-id".into(),
-			public_key_b64: "cHVibGlj".into(),
-			sign_count: 0,
-			receipt_b64: Some("original".into()),
-			receipt_expires_at: None,
-			risk_metric: None,
-			revoked_at: None,
-		}
-		.insert(&db)
-		.await
-		.unwrap();
-		let id = original.id;
-		let update = || AppAttestKeyRow::update().filter(|r| r.id.eq(id));
-		let refresh = async |key: &AppAttestKeyRow, receipt: &str| {
-			store_refreshed_receipt(&db, key, receipt.into())
-				.await
-				.unwrap()
-		};
-
-		// An assertion and a risk assessment finished while Apple was responding.
-		update()
-			.set(|r| r.sign_count, 7)
-			.set(|r| r.risk_metric, Some(12))
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(refresh(&original, "fresh").await);
-		let fresh = AppAttestKeyRow::get(&db, id).await.unwrap();
-		assert_eq!(fresh.receipt_b64.as_deref(), Some("fresh"));
-		assert!(fresh.receipt_expires_at.is_some_and(|exp| exp > Utc::now()));
-		assert_eq!(fresh.sign_count, 7);
-		assert_eq!(fresh.risk_metric, Some(12));
-		assert!(!refresh(&original, "late").await);
-
-		// Change one input at a time so each stale response has a single reason to fail.
-		update()
-			.set(|r| r.receipt_b64, "newer")
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(!refresh(&fresh, "late").await);
-		let newer = AppAttestKeyRow::get(&db, id).await.unwrap();
-		update()
-			.set(|r| r.receipt_expires_at, None)
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(!refresh(&newer, "late").await);
-		let without_expiry = AppAttestKeyRow::get(&db, id).await.unwrap();
-		update()
-			.set(|r| r.public_key_b64, "cmVwbGFjZWQ=")
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(!refresh(&without_expiry, "late").await);
-		let replaced = AppAttestKeyRow::get(&db, id).await.unwrap();
-		update()
-			.set(|r| r.revoked_at, Some(Utc::now()))
-			.run(&db)
-			.await
-			.unwrap();
-		assert!(!refresh(&replaced, "late").await);
-		let revoked = AppAttestKeyRow::get(&db, id).await.unwrap();
-		assert!(revoked.revoked_at.is_some());
-		assert_eq!(revoked.receipt_b64.as_deref(), Some("newer"));
-		assert_eq!(revoked.receipt_expires_at, None);
-		assert_eq!(revoked.sign_count, 7);
 	}
 }

@@ -273,11 +273,18 @@ private fun partnerCallback(
     }
     val pattern =
         when (method) {
-            2 -> """(?:^|&)(?:code=vlc_[A-Za-z0-9_-]{32}|error=access_denied)(?:&state=[A-Za-z0-9*_.%+-]{1,768})?$"""
-            3 ->
+            2 -> {
+                """(?:^|&)(?:code=vlc_[A-Za-z0-9_-]{32}|error=access_denied)(?:&state=[A-Za-z0-9*_.%+-]{1,768})?$"""
+            }
+
+            3 -> {
                 """(?:^|&)request_id=[0-9a-f-]{36}(?:&state=[A-Za-z0-9*_.%+-]{1,768})?&""" +
                     """(?:code=[A-Za-z0-9_-]{43}|status=declined)$"""
-            else -> return false
+            }
+
+            else -> {
+                return false
+            }
         }
     return Regex(pattern).containsMatchIn(query)
 }

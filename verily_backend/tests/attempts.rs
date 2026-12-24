@@ -363,8 +363,9 @@ async fn proof_needs_an_open_window_and_is_pinned_to_its_digest() {
 		.await
 		.unwrap();
 	assert_eq!(same.digest_hex, digest(1));
-	// Another capture never replaces the pinned one, even through a new window.
-	world
+	// Another capture never replaces the pinned one, and starting again hands
+	// back its own window instead of opening one.
+	let again = world
 		.call(
 			&ada.identity,
 			BeginCapture {
@@ -374,6 +375,8 @@ async fn proof_needs_an_open_window_and_is_pinned_to_its_digest() {
 		)
 		.await
 		.unwrap();
+	assert_eq!(again.challenge, window.challenge);
+	assert_eq!(again.stored.unwrap().digest_hex, digest(1));
 	assert_conflict(
 		world.call(&ada.identity, submit(2)).await,
 		"proofAlreadySubmitted",
