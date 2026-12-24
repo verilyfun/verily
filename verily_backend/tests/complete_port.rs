@@ -30,6 +30,8 @@ use verily_api::ActionFilter;
 use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
 use verily_api::DraftInput;
+use verily_api::PlaceCheck;
+use verily_api::PlaceRetry;
 use verily_api::ProofKind;
 use verily_api::ReportCategory;
 use verily_app::ops::AddAppRedirectUri;
@@ -1585,7 +1587,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
-	assert!(receipt.stored);
+	assert!(matches!(receipt, PlaceCheck::Stored(_)));
 	// Both fixes used to round to the same digest despite different inputs.
 	assert_conflict(
 		leptoskit_rpc::server::call_as(
@@ -1665,7 +1667,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	.unwrap();
 	assert_eq!(nyc_outcome.status, AttemptStatus::PendingReview);
 
-	// 4. Bob checks in 2 km outside London geofence -> Rejected!
+	// 4. Bob checks in 2 km outside London geofence -> not counted, still open.
 	let bob_london = leptoskit_rpc::server::call_as(
 		&db,
 		bob_id.clone(),
@@ -1687,7 +1689,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
-	leptoskit_rpc::server::call_as(
+	let bob_check = leptoskit_rpc::server::call_as(
 		&db,
 		bob_id.clone(),
 		None,
@@ -1703,6 +1705,10 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
+	assert_eq!(
+		bob_check,
+		PlaceCheck::Again(PlaceRetry::OutsideArea { checks_left: 4 })
+	);
 	let bob_outcome = leptoskit_rpc::server::call_as(
 		&db,
 		bob_id,
@@ -1713,7 +1719,7 @@ async fn submit_location_proof_enforces_geofence_mock_and_travel_rules() {
 	)
 	.await
 	.unwrap();
-	assert_eq!(bob_outcome.status, AttemptStatus::Rejected);
+	assert_eq!(bob_outcome.status, AttemptStatus::CollectingEvidence);
 }
 
 #[tokio::test]
