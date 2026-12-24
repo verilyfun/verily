@@ -11,10 +11,18 @@
 
 use crate::live;
 use crate::location::{Fix, LocationFault};
+use crate::model::AgentConfirmation;
 use crate::model::CaptureWindow;
+use crate::model::PhoneApproval;
 use crate::model::ProofKind;
 
+#[cfg(any(test, all(feature = "native", target_arch = "wasm32")))]
+mod app_attest;
 pub(crate) mod coaching;
+pub(crate) mod recording;
+mod sent;
+
+pub use sent::{remember_sent, sent_from_here};
 
 #[cfg(any(
 	all(test, feature = "android"),
@@ -50,6 +58,22 @@ pub enum HostFault {
 	Rejected,
 }
 
+/// Why proof the server already stored is not signed yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SigningFault {
+	/// Apple, Google, or Verily could not be reached, or failed for now. The
+	/// same window can still sign the proof.
+	Unreachable,
+	/// The phone cannot sign it. Only a new capture can help.
+	Failed(HostFault),
+}
+
+impl From<HostFault> for SigningFault {
+	fn from(fault: HostFault) -> Self {
+		Self::Failed(fault)
+	}
+}
+
 /// Metadata and host handle for one captured photo, video, or audio file.
 ///
 /// The raw bytes remain in host storage and are streamed directly to the
@@ -68,7 +92,7 @@ pub struct CapturedMediaInfo {
 /// On Android `payload_b64` is the certificate chain (base64 JSON array) and
 /// `manifest_b64`/`signature_b64` are the canonical capture manifest and the
 /// window key's IEEE P1363 signature over it. iOS keeps its assertion in
-/// `payload_b64`.
+/// `payload_b64`, and `device_check_token` is the token that assertion signed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceAttestationPayload {
 	pub platform: &'static str,
@@ -77,6 +101,20 @@ pub struct DeviceAttestationPayload {
 	pub signature_b64: Option<String>,
 	pub key_id_b64: Option<String>,
 	pub integrity_token: Option<String>,
+	pub device_check_token: Option<String>,
+}
+
+/// What an iPhone's assertion signs: the manifest, bound to the DeviceCheck
+/// token when the phone could make one.
+#[cfg_attr(
+	not(all(feature = "native", target_arch = "wasm32")),
+	allow(dead_code, reason = "only the native guest signs captures")
+)]
+fn app_attest_client_data(manifest: &[u8], device_check_token: Option<&str>) -> Vec<u8> {
+	device_check_token.map_or_else(
+		|| manifest.to_vec(),
+		|token| verily_shared::app_attest_device_client_data(manifest, token),
+	)
 }
 
 fn ensure_capture_policy(
@@ -240,7 +278,36 @@ pub async fn upload_captured_file(
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
 		let _ = (capture_file_id, upload_url, mime_type, expected_sha256_hex);
+		#[cfg(test)]
+		if broken_uploads::next() {
+			return Err(HostFault::Rejected);
+		}
 		Err(HostFault::PluginMissing)
+	}
+}
+
+/// Uploads that break off in a test, as on a phone that loses its connection.
+#[cfg(test)]
+pub(crate) mod broken_uploads {
+	use std::cell::Cell;
+
+	thread_local! {
+		static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+	}
+
+	/// Breaks off every upload from this thread from now on.
+	pub(crate) fn start() {
+		COUNT.set(Some(0));
+	}
+
+	pub(crate) fn count() -> usize {
+		COUNT.get().unwrap_or_default()
+	}
+
+	/// Whether the upload that starts now breaks off.
+	pub(super) fn next() -> bool {
+		COUNT.set(COUNT.get().map(|count| count + 1));
+		COUNT.get().is_some()
 	}
 }
 
@@ -264,7 +331,13 @@ pub async fn discard_captured_file(capture_file_id: &str) {
 // existing key for an alias. A new challenge must always select a new key.
 #[cfg(any(test, all(feature = "native", target_arch = "wasm32")))]
 fn capture_key_alias(window: &CaptureWindow) -> String {
-	let hash = verily_shared::sha256_hex(window.challenge.as_bytes());
+	key_alias(&window.challenge)
+}
+
+/// The plugin names a key by a UUID. One per challenge keeps each key fresh.
+#[cfg(any(test, all(feature = "native", target_arch = "wasm32")))]
+fn key_alias(challenge: &str) -> String {
+	let hash = verily_shared::sha256_hex(challenge.as_bytes());
 	format!(
 		"{}-{}-{}-{}-{}",
 		&hash[..8],
@@ -285,7 +358,7 @@ pub async fn attest_captured_digest(
 	window: &CaptureWindow,
 	digest_hex: &str,
 	account_id: &str,
-) -> Result<DeviceAttestationPayload, HostFault> {
+) -> Result<DeviceAttestationPayload, SigningFault> {
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
 		native_capture::attest_digest(window, digest_hex, account_id).await
@@ -293,7 +366,7 @@ pub async fn attest_captured_digest(
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
 		let _ = (window, digest_hex, account_id);
-		Err(HostFault::PluginMissing)
+		Err(HostFault::PluginMissing.into())
 	}
 }
 
@@ -312,6 +385,60 @@ pub async fn scan_venue_qr(window: &CaptureWindow) -> Result<String, HostFault> 
 	{
 		let _ = challenge;
 		Err(HostFault::PluginMissing)
+	}
+}
+
+/// Reads one QR code that is not proof, such as the one an agent shows.
+#[cfg(any(feature = "android", feature = "ios"))]
+pub async fn scan_code() -> Result<String, HostFault> {
+	#[cfg(target_arch = "wasm32")]
+	{
+		#[cfg(feature = "android")]
+		android_permissions::require(ProofKind::VenueCode).await?;
+		let plugin =
+			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
+		plugin.scan_qr().await.map_err(|_| HostFault::Rejected)
+	}
+	#[cfg(not(target_arch = "wasm32"))]
+	{
+		Err(HostFault::PluginMissing)
+	}
+}
+
+/// Why a phone did not sign a confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+	not(all(target_arch = "wasm32", any(feature = "android", feature = "ios"))),
+	allow(dead_code, reason = "only a phone can report these")
+)]
+pub enum ApprovalFault {
+	/// The person closed the fingerprint, face or passcode prompt.
+	Cancelled,
+	/// The phone has no screen lock, so nothing can tell who is holding it.
+	NoScreenLock,
+	/// This device has no way to confirm.
+	Unsupported,
+	Failed,
+}
+
+/// Asks for a fingerprint, face or passcode, then signs `confirmation` with
+/// a key Apple or Google vouches for. `reason` is shown in the prompt.
+///
+/// The signature covers `change_json` itself, so pass on exactly the text
+/// that the person was shown.
+pub async fn approve_change(
+	confirmation: &AgentConfirmation,
+	account_id: &str,
+	reason: &str,
+) -> Result<PhoneApproval, ApprovalFault> {
+	#[cfg(all(target_arch = "wasm32", any(feature = "android", feature = "ios")))]
+	{
+		native_approval::approve(confirmation, account_id, reason).await
+	}
+	#[cfg(not(all(target_arch = "wasm32", any(feature = "android", feature = "ios"))))]
+	{
+		let _ = (confirmation, account_id, reason);
+		Err(ApprovalFault::Unsupported)
 	}
 }
 
@@ -586,6 +713,8 @@ mod native_capture {
 	use super::CapturedMediaInfo;
 	use super::DeviceAttestationPayload;
 	use super::HostFault;
+	use super::SigningFault;
+	use super::app_attest;
 	use crate::model::CaptureWindow;
 	use crate::model::ProofKind;
 	use crate::ops::BeginAppAttestRegistration;
@@ -644,18 +773,20 @@ mod native_capture {
 		prepare_capture(window, challenge).await?;
 		let capture =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
+		// The screen stops the recording. The phone does it when the screen can't.
+		let max_duration_seconds = super::recording::limits(window).max_seconds;
 		match window.kind {
 			ProofKind::Video => capture
 				.start_video(verily_capture::StartVideoRequest {
 					facing: verily_capture::CameraFacing::Back,
-					max_duration_seconds: 60,
+					max_duration_seconds,
 					camera_session_id: super::coaching::camera_session_id(window),
 					record_audio: super::VIDEO_RECORD_AUDIO,
 				})
 				.await
 				.map_err(|_| HostFault::Rejected),
 			ProofKind::Audio => capture
-				.start_audio(60)
+				.start_audio(max_duration_seconds)
 				.await
 				.map_err(|_| HostFault::Rejected),
 			_ => Err(HostFault::Rejected),
@@ -681,62 +812,137 @@ mod native_capture {
 		Ok(media_info(media))
 	}
 
-	async fn ensure_ios_app_attest_key(
+	/// `None` when this build has no Play Integrity project to ask.
+	pub(super) async fn play_integrity(
 		attest: verily_attest::guest::VerilyAttest,
-		account_id: &str,
-	) -> Result<String, HostFault> {
-		if let Some(stored) = attest
-			.read_app_attest_key(account_id)
-			.await
-			.map_err(|_| HostFault::Rejected)?
-			&& stored.registered
-		{
-			return Ok(stored.key_id);
-		}
-		if !attest
-			.app_attest_supported()
-			.await
-			.map_err(|_| HostFault::Rejected)?
-		{
-			return Err(HostFault::PluginMissing);
-		}
-		let challenge = leptoskit::rpc::client::call(BeginAppAttestRegistration {})
-			.await
-			.map_err(|_| HostFault::Rejected)?;
-		let key_id = attest
-			.generate_app_attest_key(account_id)
-			.await
-			.map_err(|_| HostFault::Rejected)?;
-		let client_data_hash = verily_shared::sha256_bytes(challenge.nonce.as_bytes());
-		let attestation_object = attest
-			.attest_app_attest_key(&verily_attest::KeyHashRequest {
-				key_id: key_id.clone(),
-				client_data_hash,
-			})
-			.await
-			.map_err(|_| HostFault::Rejected)?;
-		let registered = leptoskit::rpc::client::call(RegisterAppAttestKey {
-			challenge_id: challenge.challenge_id,
-			key_id_b64: key_id.clone(),
-			attestation_object_b64: STANDARD.encode(&attestation_object),
-		})
-		.await
-		.map_err(|_| HostFault::Rejected)?;
-		if !registered.registered {
-			return Err(HostFault::Rejected);
+		request_hash: String,
+	) -> Result<Option<String>, SigningFault> {
+		let cloud_project_number = option_env!("VERILY_PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER")
+			.and_then(|s| s.parse::<u64>().ok())
+			.unwrap_or(0);
+		if cloud_project_number == 0 {
+			return Ok(None);
 		}
 		attest
-			.mark_app_attest_registered(account_id, &key_id)
+			.request_play_integrity(&verily_attest::PlayIntegrityRequest {
+				request_hash,
+				cloud_project_number,
+			})
 			.await
-			.map_err(|_| HostFault::Rejected)?;
-		Ok(key_id)
+			.map(Some)
+			.map_err(unreachable)
+	}
+
+	/// The iPhone's App Attest plugin and Verily's registration, for one account.
+	pub(super) struct IphoneKeys<'a> {
+		pub plugin: verily_attest::guest::VerilyAttest,
+		pub account_id: &'a str,
+	}
+
+	// A plugin or server failure says nothing about the key, so it stays.
+	fn unreachable<E>(_: E) -> SigningFault {
+		SigningFault::Unreachable
+	}
+
+	impl app_attest::AppAttest for IphoneKeys<'_> {
+		async fn supported(&self) -> Result<bool, SigningFault> {
+			self.plugin
+				.app_attest_supported()
+				.await
+				.map_err(unreachable)
+		}
+
+		async fn stored(&self) -> Result<Option<app_attest::StoredKey>, SigningFault> {
+			let stored = self
+				.plugin
+				.read_app_attest_key(self.account_id)
+				.await
+				.map_err(unreachable)?;
+			Ok(stored.map(|key| app_attest::StoredKey {
+				key_id: key.key_id,
+				registered: key.registered,
+			}))
+		}
+
+		async fn generate(&self) -> Result<String, SigningFault> {
+			self.plugin
+				.generate_app_attest_key(self.account_id)
+				.await
+				.map_err(unreachable)
+		}
+
+		async fn attest(
+			&self,
+			key_id: &str,
+			client_data_hash: [u8; 32],
+		) -> Result<Option<Vec<u8>>, SigningFault> {
+			self.plugin
+				.attest_app_attest_key(&verily_attest::KeyHashRequest {
+					key_id: key_id.to_owned(),
+					client_data_hash,
+				})
+				.await
+				.map(|used| used.0)
+				.map_err(unreachable)
+		}
+
+		async fn assert(
+			&self,
+			key_id: &str,
+			client_data_hash: [u8; 32],
+		) -> Result<Option<Vec<u8>>, SigningFault> {
+			self.plugin
+				.generate_app_attest_assertion(&verily_attest::KeyHashRequest {
+					key_id: key_id.to_owned(),
+					client_data_hash,
+				})
+				.await
+				.map(|used| used.0)
+				.map_err(unreachable)
+		}
+
+		async fn mark_registered(&self, key_id: &str) -> Result<(), SigningFault> {
+			self.plugin
+				.mark_app_attest_registered(self.account_id, key_id)
+				.await
+				.map_err(unreachable)
+		}
+
+		async fn discard(&self) -> Result<(), SigningFault> {
+			self.plugin
+				.discard_app_attest_key(self.account_id)
+				.await
+				.map_err(unreachable)
+		}
+
+		async fn challenge(&self) -> Result<verily_api::AppAttestChallengeView, SigningFault> {
+			leptoskit::rpc::client::call(BeginAppAttestRegistration {})
+				.await
+				.map_err(unreachable)
+		}
+
+		async fn register(
+			&self,
+			challenge_id: String,
+			key_id: &str,
+			attestation: &[u8],
+		) -> Result<bool, SigningFault> {
+			leptoskit::rpc::client::call(RegisterAppAttestKey {
+				challenge_id,
+				key_id_b64: key_id.to_owned(),
+				attestation_object_b64: STANDARD.encode(attestation),
+			})
+			.await
+			.map(|answer| answer.registered)
+			.map_err(unreachable)
+		}
 	}
 
 	pub(super) async fn attest_digest(
 		window: &CaptureWindow,
 		digest_hex: &str,
 		account_id: &str,
-	) -> Result<DeviceAttestationPayload, HostFault> {
+	) -> Result<DeviceAttestationPayload, SigningFault> {
 		let attest =
 			verily_attest::guest::VerilyAttest::new().map_err(|_| HostFault::PluginMissing)?;
 		let request_hash = verily_shared::capture_integrity_request_hash(
@@ -768,22 +974,7 @@ mod native_capture {
 				.map(|der| STANDARD.encode(der))
 				.collect();
 			let chain_json = serde_json::to_vec(&chain_b64).map_err(|_| HostFault::Rejected)?;
-			let cloud_project = option_env!("VERILY_PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER")
-				.and_then(|s| s.parse::<u64>().ok())
-				.unwrap_or(0);
-			let integrity_token = if cloud_project > 0 {
-				Some(
-					attest
-						.request_play_integrity(&verily_attest::PlayIntegrityRequest {
-							request_hash,
-							cloud_project_number: cloud_project,
-						})
-						.await
-						.map_err(|_| HostFault::Rejected)?,
-				)
-			} else {
-				None
-			};
+			let integrity_token = play_integrity(attest, request_hash).await?;
 			return Ok(DeviceAttestationPayload {
 				platform: "android",
 				payload_b64: STANDARD.encode(chain_json),
@@ -791,19 +982,28 @@ mod native_capture {
 				signature_b64: Some(STANDARD.encode(&proof.signature_p1363)),
 				key_id_b64: None,
 				integrity_token,
+				device_check_token: None,
 			});
 		}
 		if cfg!(feature = "ios") {
-			let key_id = ensure_ios_app_attest_key(attest, account_id).await?;
-			let manifest_hash = verily_shared::app_attest_assertion_client_data_hash(&manifest)
-				.map_err(|_| HostFault::Rejected)?;
-			let assertion = attest
-				.generate_app_attest_assertion(&verily_attest::KeyHashRequest {
-					key_id: key_id.clone(),
-					client_data_hash: manifest_hash,
-				})
+			// The proof is already stored, so a phone that cannot make a token
+			// (offline from Apple, say) still signs. The server then has a person
+			// check it instead of losing the capture.
+			let device_check_token = attest
+				.generate_device_check_token()
 				.await
+				.ok()
+				.filter(|token| !token.is_empty())
+				.map(|token| STANDARD.encode(token));
+			let client_data =
+				super::app_attest_client_data(&manifest, device_check_token.as_deref());
+			let manifest_hash = verily_shared::app_attest_assertion_client_data_hash(&client_data)
 				.map_err(|_| HostFault::Rejected)?;
+			let keys = IphoneKeys {
+				plugin: attest,
+				account_id,
+			};
+			let (key_id, assertion) = app_attest::sign(&keys, manifest_hash).await?;
 			return Ok(DeviceAttestationPayload {
 				platform: "ios",
 				payload_b64: STANDARD.encode(assertion),
@@ -811,9 +1011,143 @@ mod native_capture {
 				signature_b64: None,
 				key_id_b64: Some(key_id),
 				integrity_token: None,
+				device_check_token,
 			});
 		}
-		Err(HostFault::PluginMissing)
+		Err(HostFault::PluginMissing.into())
+	}
+}
+
+#[cfg(all(target_arch = "wasm32", any(feature = "android", feature = "ios")))]
+mod native_approval {
+	use base64::Engine;
+	use base64::engine::general_purpose::STANDARD;
+	use leptoskit_plugin_local_authentication::Outcome;
+	use leptoskit_plugin_local_authentication::Policy;
+	use leptoskit_plugin_local_authentication::Request;
+	use leptoskit_plugin_local_authentication::guest::LocalAuthentication;
+	use verily_attest::guest::VerilyAttest;
+
+	use super::ApprovalFault;
+	use super::HostFault;
+	use super::SigningFault;
+	use super::app_attest;
+	use super::native_capture::IphoneKeys;
+	use super::native_capture::play_integrity;
+	use crate::model::AgentConfirmation;
+	use crate::model::PhoneApproval;
+
+	pub(super) async fn approve(
+		confirmation: &AgentConfirmation,
+		account_id: &str,
+		reason: &str,
+	) -> Result<PhoneApproval, ApprovalFault> {
+		// Build everything that can fail on its own before asking the person.
+		let AgentConfirmation {
+			request_id,
+			challenge,
+			change_json,
+		} = confirmation;
+		let manifest = verily_shared::agent_approval_manifest(request_id, challenge, change_json)
+			.map_err(|_| ApprovalFault::Failed)?;
+		let attest = VerilyAttest::new().map_err(|_| ApprovalFault::Unsupported)?;
+		present(reason).await?;
+		if cfg!(feature = "ios") {
+			return sign_with_app_attest(attest, account_id, &manifest).await;
+		}
+		let key_challenge = verily_shared::agent_approval_key_challenge(request_id, challenge)
+			.map_err(|_| ApprovalFault::Failed)?;
+		sign_with_new_key(
+			attest,
+			super::key_alias(challenge),
+			key_challenge.to_vec(),
+			manifest,
+		)
+		.await
+	}
+
+	/// The holder of an unlocked phone still has to show it is theirs.
+	async fn present(reason: &str) -> Result<(), ApprovalFault> {
+		let request = Request::new(Policy::BiometricOrCredential, reason)
+			.map_err(|_| ApprovalFault::Failed)?;
+		let outcome = LocalAuthentication::new()
+			.map_err(|_| ApprovalFault::Unsupported)?
+			.authenticate(&request)
+			.await
+			.map_err(|_| ApprovalFault::Failed)?;
+		match outcome {
+			Outcome::Authenticated(_) => Ok(()),
+			Outcome::UserCancelled
+			| Outcome::SystemCancelled
+			| Outcome::AppCancelled
+			| Outcome::TimedOut => Err(ApprovalFault::Cancelled),
+			Outcome::NotEnrolled | Outcome::CredentialNotSet => Err(ApprovalFault::NoScreenLock),
+			Outcome::Unavailable | Outcome::SecurityUpdateRequired => {
+				Err(ApprovalFault::Unsupported)
+			}
+			Outcome::Failed | Outcome::LockedOut => Err(ApprovalFault::Failed),
+		}
+	}
+
+	async fn sign_with_app_attest(
+		attest: VerilyAttest,
+		account_id: &str,
+		manifest: &[u8],
+	) -> Result<PhoneApproval, ApprovalFault> {
+		let client_data_hash = verily_shared::app_attest_assertion_client_data_hash(manifest)
+			.map_err(|_| ApprovalFault::Failed)?;
+		let keys = IphoneKeys {
+			plugin: attest,
+			account_id,
+		};
+		let (key_id, assertion) =
+			app_attest::sign(&keys, client_data_hash)
+				.await
+				.map_err(|fault| match fault {
+					SigningFault::Failed(HostFault::PluginMissing) => ApprovalFault::Unsupported,
+					SigningFault::Failed(HostFault::Rejected) | SigningFault::Unreachable => {
+						ApprovalFault::Failed
+					}
+				})?;
+		Ok(PhoneApproval::Ios {
+			key_id,
+			assertion: STANDARD.encode(assertion),
+		})
+	}
+
+	async fn sign_with_new_key(
+		attest: VerilyAttest,
+		capture_id: String,
+		attestation_challenge: Vec<u8>,
+		manifest: Vec<u8>,
+	) -> Result<PhoneApproval, ApprovalFault> {
+		attest
+			.prepare_capture_key(&verily_attest::PrepareCaptureKey {
+				capture_id: capture_id.clone(),
+				attestation_challenge,
+			})
+			.await
+			.map_err(|_| ApprovalFault::Failed)?;
+		let request_hash = verily_shared::agent_approval_integrity_hash(&manifest);
+		let proof = attest
+			.sign_capture_manifest(&verily_attest::SignCaptureManifest {
+				capture_id,
+				manifest,
+			})
+			.await
+			.map_err(|_| ApprovalFault::Failed)?;
+		let integrity_token = play_integrity(attest, request_hash)
+			.await
+			.map_err(|_| ApprovalFault::Failed)?;
+		Ok(PhoneApproval::Android {
+			certificate_chain: proof
+				.certificate_chain_der
+				.iter()
+				.map(|der| STANDARD.encode(der))
+				.collect(),
+			signature: STANDARD.encode(&proof.signature_p1363),
+			integrity_token,
+		})
 	}
 }
 
@@ -824,6 +1158,8 @@ mod tests {
 	#[test]
 	fn video_analysis_requires_a_recognized_movement_and_target() {
 		let mut window = CaptureWindow {
+			recording: None,
+			stored: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "video".into(),
 			challenge: "challenge".into(),
@@ -858,6 +1194,8 @@ mod tests {
 	#[test]
 	fn a_different_sensor_cannot_borrow_the_window_for_a_prompt() {
 		let window = CaptureWindow {
+			recording: None,
+			stored: None,
 			movement_kind: None,
 			target_repetitions: None,
 			motion: None,
@@ -877,6 +1215,8 @@ mod tests {
 	#[test]
 	fn android_key_alias_is_stable_only_within_one_window() {
 		let mut window = CaptureWindow {
+			recording: None,
+			stored: None,
 			movement_kind: None,
 			target_repetitions: None,
 			motion: None,
@@ -900,6 +1240,18 @@ mod tests {
 		);
 		window.challenge = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
 		assert_ne!(alias, capture_key_alias(&window));
+	}
+
+	#[test]
+	fn an_iphone_signs_its_device_check_token_with_the_manifest() {
+		let manifest = b"manifest";
+		assert_eq!(app_attest_client_data(manifest, None), manifest);
+		let bound = app_attest_client_data(manifest, Some("dG9rZW4="));
+		assert_eq!(
+			bound,
+			verily_shared::app_attest_device_client_data(manifest, "dG9rZW4=")
+		);
+		assert_ne!(bound, app_attest_client_data(manifest, Some("b3RoZXI=")));
 	}
 
 	#[test]

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Merged into debug builds only, so a phone or an emulator can send proof to
+     the local server. Release builds keep Android's default, HTTPS alone. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:networkSecurityConfig="@xml/local_server"/>
+</manifest>

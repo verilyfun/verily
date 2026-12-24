@@ -31,6 +31,7 @@ use super::proof_kind;
 use super::unsafe_text;
 use crate::partner_http::validate_outbound_url;
 use crate::schema::VerilyAppRow;
+use crate::serve::in_use;
 
 fn invalid() -> rpc::Error {
 	rpc::Error::invalid("invalidProofRule")
@@ -319,7 +320,7 @@ pub(super) fn build(
 
 /// Check again at publication and resume. An App can be disabled or lose
 /// its webhook after the creator saved the draft.
-pub(super) async fn authorize_app(
+pub(crate) async fn authorize_app(
 	connection: &impl Read,
 	creator: Id<AuthAccount>,
 	app_id: Option<Uuid>,
@@ -332,8 +333,10 @@ pub(super) async fn authorize_app(
 		.first(connection)
 		.await
 		.map_err(db)?
-		.filter(|app| app.active)
 		.ok_or_else(unavailable)?;
+	if !in_use(connection, &app).await? {
+		return Err(unavailable());
+	}
 	if mode == Some(AppVerificationMode::Pull)
 		&& app
 			.webhook_url
@@ -345,7 +348,7 @@ pub(super) async fn authorize_app(
 	Ok(())
 }
 
-pub(super) async fn authorize_stored(
+pub(crate) async fn authorize_stored(
 	connection: &impl Read,
 	creator: Id<AuthAccount>,
 	action: &super::ActionRow,

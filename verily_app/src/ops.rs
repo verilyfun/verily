@@ -14,6 +14,8 @@ use crate::model::ActionDraftSuggestion;
 use crate::model::ActionFilter;
 use crate::model::ActionMapPin;
 use crate::model::ActionTemplateItem;
+use crate::model::AgentConfirmation;
+use crate::model::AgentRequestView;
 use crate::model::AppAttestChallengeView;
 use crate::model::AppAttestKeyRegistered;
 use crate::model::AppLinkRedirect;
@@ -36,15 +38,20 @@ use crate::model::MediaUploadPlan;
 use crate::model::ModerationCaseDetail;
 use crate::model::ModerationCaseRow;
 use crate::model::PayoutRow;
+use crate::model::PhoneApproval;
+use crate::model::PlaceCheck;
 use crate::model::ProofReceipt;
 use crate::model::PublishOutcome;
 use crate::model::QrChallengeView;
 use crate::model::ReportCategory;
 use crate::model::ReviewDecision;
 use crate::model::ReviewRow;
+use crate::model::RewardClosePlan;
 use crate::model::RewardEndPlan;
+use crate::model::RewardEscrowView;
 use crate::model::RewardPoolStatusView;
 use crate::model::SpokenWord;
+use crate::model::VerificationRequestAnswer;
 use crate::model::VerificationRequestView;
 use crate::model::VerilyAppCreated;
 use crate::model::VerilyAppDeliveryRow;
@@ -254,9 +261,9 @@ pub async fn request_media_upload(
 }
 
 /// Confirms an uploaded immutable storage version and seals its SHA-256 digest.
-#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+#[leptoskit::rpc::action(crate = "leptoskit::rpc")]
 pub async fn confirm_media_upload(
-	cx: &leptoskit::rpc::MutationCx,
+	cx: &leptoskit::rpc::ActionCx,
 	reservation_id: String,
 	version_id: String,
 	expected_sha256_hex: String,
@@ -311,7 +318,7 @@ pub async fn submit_location_proof(
 	accuracy_meters: f64,
 	captured_at_ms: i64,
 	is_mock: bool,
-) -> leptoskit::rpc::Result<ProofReceipt> {
+) -> leptoskit::rpc::Result<PlaceCheck> {
 	verily_backend::serve::submit_location_proof(
 		cx,
 		attempt_id,
@@ -363,7 +370,8 @@ pub async fn submit_attestation(
 ///
 /// On Android `manifest_b64` and `signature_b64` carry the canonical capture
 /// manifest and the window key's IEEE P1363 signature over it. iOS sends its
-/// assertion in `payload_b64` and leaves both unset.
+/// assertion in `payload_b64` and leaves both unset; `device_check_token` is
+/// the fresh DeviceCheck token (base64) that assertion also signed.
 #[allow(clippy::too_many_arguments)]
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn submit_device_attestation(
@@ -378,6 +386,7 @@ pub async fn submit_device_attestation(
 	signature_b64: Option<String>,
 	key_id_b64: Option<String>,
 	integrity_token: Option<String>,
+	device_check_token: Option<String>,
 ) -> leptoskit::rpc::Result<AttestationReceipt> {
 	verily_backend::serve::submit_device_attestation(
 		cx,
@@ -391,6 +400,7 @@ pub async fn submit_device_attestation(
 		signature_b64,
 		key_id_b64,
 		integrity_token,
+		device_check_token,
 	)
 	.await
 }
@@ -505,6 +515,33 @@ pub async fn end_reward_early(
 	action_id: String,
 ) -> leptoskit::rpc::Result<RewardEndPlan> {
 	verily_backend::serve::end_reward_early(cx, action_id).await
+}
+
+/// Reads what the creator's escrow holds and what they can do about it now.
+#[leptoskit::rpc::query(name = "verily.get_reward_escrow", crate = "leptoskit::rpc")]
+pub async fn get_reward_escrow(
+	cx: &leptoskit::rpc::QueryCx,
+	action_id: String,
+) -> leptoskit::rpc::Result<RewardEscrowView> {
+	verily_backend::serve::get_reward_escrow(cx, action_id).await
+}
+
+/// Returns the transaction that gives a creator back what is left in their escrow.
+#[leptoskit::rpc::mutation(name = "verily.prepare_reward_close", crate = "leptoskit::rpc")]
+pub async fn prepare_reward_close(
+	cx: &leptoskit::rpc::MutationCx,
+	action_id: String,
+) -> leptoskit::rpc::Result<RewardClosePlan> {
+	verily_backend::serve::prepare_reward_close(cx, action_id).await
+}
+
+/// Records a closed escrow, once the finalized chain shows it is gone.
+#[leptoskit::rpc::mutation(name = "verily.confirm_reward_close", crate = "leptoskit::rpc")]
+pub async fn confirm_reward_close(
+	cx: &leptoskit::rpc::MutationCx,
+	action_id: String,
+) -> leptoskit::rpc::Result<RewardPoolStatusView> {
+	verily_backend::serve::confirm_reward_close(cx, action_id).await
 }
 
 /// A person's accept or reject. A model verdict is not this call.
@@ -731,7 +768,7 @@ pub async fn revoke_app_link(
 	verily_backend::serve::revoke_app_link(cx, app_id).await
 }
 
-/// Loads a partner-initiated verification request for `/r/:request`.
+/// Loads a partner's verification request for `/r/:request`.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn get_verification_request(
 	cx: &leptoskit::rpc::QueryCx,
@@ -740,32 +777,31 @@ pub async fn get_verification_request(
 	verily_backend::serve::get_verification_request(cx, request_id).await
 }
 
-/// Claims an open partner verification request for the signed-in participant.
+/// Accepts an open request for the signed-in person.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
-pub async fn start_verification_request(
+pub async fn accept_verification_request(
 	cx: &leptoskit::rpc::MutationCx,
 	request_id: String,
 ) -> leptoskit::rpc::Result<VerificationRequestView> {
-	verily_backend::serve::start_verification_request(cx, request_id).await
+	verily_backend::serve::accept_verification_request(cx, request_id).await
 }
 
-/// Cancels a partner verification request.
+/// Turns a request down, and gives the way back to the App.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
-pub async fn cancel_verification_request(
+pub async fn decline_verification_request(
 	cx: &leptoskit::rpc::MutationCx,
 	request_id: String,
-) -> leptoskit::rpc::Result<VerificationRequestView> {
-	verily_backend::serve::cancel_verification_request(cx, request_id).await
+) -> leptoskit::rpc::Result<VerificationRequestAnswer> {
+	verily_backend::serve::decline_verification_request(cx, request_id).await
 }
 
-/// Resolves a registered return after a personal decline or a participant outcome.
+/// Gives the way back to the App with a one-time receipt code.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
-pub async fn return_verification_request(
+pub async fn finish_verification_request(
 	cx: &leptoskit::rpc::MutationCx,
 	request_id: String,
-	declined: bool,
-) -> leptoskit::rpc::Result<AppLinkRedirect> {
-	verily_backend::serve::return_verification_request(cx, request_id, declined).await
+) -> leptoskit::rpc::Result<VerificationRequestAnswer> {
+	verily_backend::serve::finish_verification_request(cx, request_id).await
 }
 
 /// Ends the session. The shell owns the sign-in UI; this is the signed-in person's action.
@@ -781,4 +817,50 @@ pub async fn close_account(
 	confirmation: String,
 ) -> leptoskit::rpc::Result<()> {
 	verily_backend::serve::close_account(cx, confirmation).await
+}
+
+/// Changes the person's agents prepared, waiting ones first.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn list_agent_requests(
+	cx: &leptoskit::rpc::QueryCx,
+) -> leptoskit::rpc::Result<Vec<AgentRequestView>> {
+	verily_backend::serve::list_agent_requests(cx).await
+}
+
+/// One change an agent prepared for the signed-in person.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn get_agent_request(
+	cx: &leptoskit::rpc::QueryCx,
+	request_id: String,
+) -> leptoskit::rpc::Result<AgentRequestView> {
+	verily_backend::serve::get_agent_request(cx, request_id).await
+}
+
+/// Issues the challenge this phone signs to confirm a request.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn begin_agent_confirmation(
+	cx: &leptoskit::rpc::MutationCx,
+	request_id: String,
+) -> leptoskit::rpc::Result<AgentConfirmation> {
+	verily_backend::serve::begin_agent_confirmation(cx, request_id).await
+}
+
+/// Makes the change, only with proof from the person's own phone.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn confirm_agent_request(
+	cx: &leptoskit::rpc::MutationCx,
+	request_id: String,
+	challenge: String,
+	approval: PhoneApproval,
+) -> leptoskit::rpc::Result<AgentRequestView> {
+	verily_backend::serve::confirm_agent_request(cx, request_id, challenge, approval).await
+}
+
+/// Turns a request down. Nothing changes.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn decline_agent_request(
+	cx: &leptoskit::rpc::MutationCx,
+	request_id: String,
+) -> leptoskit::rpc::Result<AgentRequestView> {
+	verily_backend::serve::decline_agent_request(cx, request_id).await
 }

@@ -15,7 +15,11 @@ use leptoskit_db::table;
 use crate::schema::Attempt;
 
 /// One capture window for one requirement of an attempt.
-#[table(name = "capture_windows", index(attempt_id))]
+#[table(
+	name = "capture_windows",
+	index(attempt_id),
+	index(participant_id, consumed_at)
+)]
 #[policy(select, insert, update, |window, cx| {
 	cx.signed_in(|me| window.participant_id.eq(me.account))
 })]
@@ -33,11 +37,18 @@ pub struct CaptureWindowRow {
 	pub challenge: String,
 	pub opened_at: Timestamp,
 	pub expires_at: Timestamp,
-	/// When proof captured in this window was accepted. A window is used once.
+	/// When something captured in this window arrived. A window is used once.
 	pub consumed_at: Option<Timestamp>,
-	/// SHA-256 hex of the proof accepted in this window.
+	/// SHA-256 hex of what arrived in this window.
 	#[db(private, max_len = 64)]
 	pub sha256_digest: Option<String>,
+	/// The position of a place check, whether it counted or not, for the travel
+	/// check of later ones. Absent when its time couldn't be trusted.
+	#[db(private, max_len = 1024)]
+	pub place_observation: Option<String>,
+	/// The verifier's reason code for a place check that didn't count.
+	#[db(private, max_len = 64)]
+	pub place_reason: Option<String>,
 }
 
 /// A word the participant says while recording one proof.

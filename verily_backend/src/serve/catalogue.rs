@@ -1,7 +1,8 @@
 //! The Do catalogue, one action, and the creator's drafts.
 
-mod proof_rules;
-mod schedule;
+pub(crate) mod proof_rules;
+pub(crate) mod schedule;
+mod uptake;
 
 use std::collections::HashMap;
 
@@ -17,6 +18,7 @@ use leptoskit_db::geo::algorithms::Distance;
 use leptoskit_db::geo::algorithms::Geodesic;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
+use verily_api::ActionAvailability;
 use verily_api::ActionCard;
 use verily_api::ActionDetail;
 use verily_api::ActionFilter;
@@ -45,11 +47,13 @@ use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::CreateActionDefinitionRequest;
 use verily_shared::RewardPoolStatus;
+use verily_shared::RewardSummary;
 use verily_verification::model_input;
 
 use super::amount_label;
 use super::backend;
 use super::db;
+use super::external::confirming_app;
 use super::me;
 use super::moderation::is_action_safety_held;
 use super::moderation::require_not_held;
@@ -265,10 +269,10 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 	let is_creator = action.creator_id == viewer.uuid();
-	if !is_creator && action.status == name(&ActionDefinitionStatus::Draft) {
-		return Err(rpc::Error::not_found("notFound"));
-	}
-	if !is_creator && is_action_safety_held(cx.db(), &action.id.to_string()).await? {
+	let held = is_action_safety_held(cx.db(), &action.id.to_string()).await?;
+	if action.status == name(&ActionDefinitionStatus::Private)
+		|| (!is_creator && (held || action.status == name(&ActionDefinitionStatus::Draft)))
+	{
 		return Err(rpc::Error::not_found("notFound"));
 	}
 	let requirements = requirements(&action)?;
@@ -276,6 +280,32 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, viewer.uuid())
 		.await
 		.map_err(into_rpc)?;
+	let now = Utc::now();
+	let offered = offered_reward(&opportunity, now);
+	let (rewarded, funded) = reward_state(&opportunity, now);
+	let schedule = schedule::read(&opportunity);
+	let mut availability = availability(&action, now);
+	if held {
+		availability = ActionAvailability::Held;
+	} else if availability == ActionAvailability::Open
+		&& requirements
+			.iter()
+			.any(|rule| rule.kind == ActionRequirementKind::ExternalApp)
+	{
+		match confirming_app(cx.db(), &action, &requirements).await {
+			Ok(_) => {}
+			Err(error) if error.message() == "appProofUnavailable" => {
+				availability = ActionAvailability::AppUnavailable;
+			}
+			Err(error) => return Err(error),
+		}
+	}
+	let uptake = if is_creator {
+		let counts = uptake::counts(cx.db(), viewer, Some(action.id)).await?;
+		uptake::of(&opportunity, &counts)
+	} else {
+		None
+	};
 	Ok(ActionDetail {
 		id: action.id.to_string(),
 		title: action.title.clone(),
@@ -295,18 +325,25 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 					kind,
 					title: requirement.title.clone(),
 					live: kind.needs_live_capture(),
+					// Only the creator's words to people. What the proof is
+					// checked against never leaves the server.
+					instructions: Some(requirement.instructions.trim())
+						.filter(|text| !text.is_empty())
+						.map(ToOwned::to_owned),
 				}
 			})
 			.collect(),
-		reward_label: reward_label(&opportunity),
-		rewarded: opportunity.reward.is_some(),
-		funded: escrow_funded(&opportunity),
+		reward_label: reward_label(offered),
+		rewarded,
+		funded,
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
-		payouts_remaining: opportunity
-			.reward
-			.as_ref()
-			.filter(|reward| reward.status == RewardPoolStatus::Funded)
-			.map(|reward| reward.payouts_remaining),
+		payouts_remaining: offered.map(|reward| reward.payouts_remaining),
+		viewer_is_creator: is_creator,
+		availability: Some(availability),
+		opens_at: schedule.opens_at,
+		closes_at: schedule.closes_at,
+		recurrence: Some(schedule.recurrence),
+		uptake,
 	})
 }
 
@@ -332,6 +369,7 @@ pub async fn get_draft(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Draf
 			ActionDefinitionStatus::Active => DraftStatus::Live,
 			ActionDefinitionStatus::Paused => DraftStatus::Paused,
 			ActionDefinitionStatus::Completed => DraftStatus::Completed,
+			ActionDefinitionStatus::Private => return Err(rpc::Error::not_found("notFound")),
 		},
 		title: action.title,
 		summary: action.description,
@@ -360,25 +398,29 @@ pub async fn get_draft(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Draf
 pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 	let creator = me(cx.context())?;
 	let backend = backend(cx.context())?;
+	let private = name(&ActionDefinitionStatus::Private);
 	let actions = ActionRow::query()
-		.filter(|row| row.creator_id.eq(creator.uuid()))
+		.filter(|row| row.creator_id.eq(creator.uuid()) & row.status.ne(private))
 		.order_by(|row| row.updated_at.desc())
 		.limit(200)
 		.all(cx.db())
 		.await
 		.map_err(db)?;
+	let counts = uptake::counts(cx.db(), creator, None).await?;
 	let mut rows = Vec::with_capacity(actions.len());
 	for action in actions {
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, creator.uuid())
 			.await
 			.map_err(into_rpc)?;
+		let (rewarded, funded) = reward_state(&opportunity, Utc::now());
 		rows.push(DraftRow {
 			id: action.id.to_string(),
 			title: action.title.clone(),
-			rewarded: opportunity.reward.is_some(),
-			funded: escrow_funded(&opportunity),
+			rewarded,
+			funded,
 			live: action.status == name(&ActionDefinitionStatus::Active),
 			paused: action.status == name(&ActionDefinitionStatus::Paused),
+			uptake: uptake::of(&opportunity, &counts),
 		});
 	}
 	Ok(rows)
@@ -412,13 +454,16 @@ pub async fn pause_action(
 	let opportunity = store::opportunity(cx.tx(), &backend.rewards, &action, creator.uuid())
 		.await
 		.map_err(into_rpc)?;
+	let (rewarded, funded) = reward_state(&opportunity, Utc::now());
 	Ok(DraftRow {
 		id: action.id.to_string(),
 		title: action.title,
-		rewarded: opportunity.reward.is_some(),
-		funded: escrow_funded(&opportunity),
+		rewarded,
+		funded,
 		live: action.status == name(&ActionDefinitionStatus::Active),
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
+		// The list asks again after a pause, which doesn't change any count.
+		uptake: None,
 	})
 }
 
@@ -567,11 +612,14 @@ pub async fn publish_action(
 	)
 	.await
 	{
-		Ok(published) => Ok(PublishOutcome {
-			published: published.status == ActionDefinitionStatus::Active,
-			rewarded: published.reward.is_some(),
-			funded: escrow_funded(&published),
-		}),
+		Ok(published) => {
+			let (rewarded, funded) = reward_state(&published, Utc::now());
+			Ok(PublishOutcome {
+				published: published.status == ActionDefinitionStatus::Active,
+				rewarded,
+				funded,
+			})
+		}
 		Err(RewardsError::Authoring(ActionAuthoringProblem::RewardNotFunded)) => {
 			Ok(PublishOutcome {
 				published: false,
@@ -915,7 +963,9 @@ pub(super) async fn owned_action(
 ) -> Result<ActionRow, rpc::Error> {
 	ActionRow::query()
 		.filter(|row| {
-			row.id.eq(Id::<ActionRow>::from_uuid(action_id)) & row.creator_id.eq(creator.uuid())
+			row.id.eq(Id::<ActionRow>::from_uuid(action_id))
+				& row.creator_id.eq(creator.uuid())
+				& row.status.ne(name(&ActionDefinitionStatus::Private))
 		})
 		.first(connection)
 		.await
@@ -923,7 +973,7 @@ pub(super) async fn owned_action(
 		.ok_or_else(|| rpc::Error::not_found("notFound"))
 }
 
-async fn display_name(
+pub(crate) async fn display_name(
 	connection: &impl Connection,
 	account: Id<AuthAccount>,
 ) -> Result<String, rpc::Error> {
@@ -951,12 +1001,46 @@ pub(super) async fn place_for(
 
 /// Published, inside its open and close times, and not yet full.
 pub(super) fn is_open(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
-	action.status == name(&ActionDefinitionStatus::Active)
-		&& action.opens_at.is_none_or(|opens| opens <= now)
+	availability(action, now) == ActionAvailability::Open
+}
+
+/// Whether an attempt that already began may still send proof. The action
+/// behind an App's request takes proof only this way, so nobody else joins it.
+pub(super) fn accepts_proof(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
+	is_open(action, now)
+		|| (action.status == name(&ActionDefinitionStatus::Private) && within_limits(action, now))
+}
+
+fn within_limits(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
+	action.opens_at.is_none_or(|opens| opens <= now)
 		&& action.closes_at.is_none_or(|closes| closes > now)
 		&& action
 			.max_verified_completions
 			.is_none_or(|limit| action.verified_completions < limit)
+}
+
+/// Whether the action can be started, or the most lasting reason it can't. A
+/// closed action isn't called paused, because resuming it wouldn't open it.
+fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailability {
+	let is = |status| action.status == name(&status);
+	if is(ActionDefinitionStatus::Completed) {
+		ActionAvailability::Completed
+	} else if !is(ActionDefinitionStatus::Active) && !is(ActionDefinitionStatus::Paused) {
+		ActionAvailability::Draft
+	} else if action.closes_at.is_some_and(|closes| closes <= now) {
+		ActionAvailability::Closed
+	} else if action
+		.max_verified_completions
+		.is_some_and(|limit| action.verified_completions >= limit)
+	{
+		ActionAvailability::Full
+	} else if is(ActionDefinitionStatus::Paused) {
+		ActionAvailability::Paused
+	} else if action.opens_at.is_some_and(|opens| opens > now) {
+		ActionAvailability::NotYetOpen
+	} else {
+		ActionAvailability::Open
+	}
 }
 
 fn matches_filter(filter: &ActionFilter, requirements: &[ActionRequirementView]) -> bool {
@@ -989,17 +1073,26 @@ fn card(
 			.unwrap_or_default(),
 		radius_meters: place.map_or(0, |place| place.radius_meters),
 		proof_count: i64::try_from(requirements.len()).unwrap_or(i64::MAX),
-		reward_label: reward_label(opportunity),
+		reward_label: reward_label(offered_reward(opportunity, Utc::now())),
 	}
 }
 
-/// The reward a viewer may see, or nothing: a pool that is not funded from
-/// chain state is shown only to its creator, and is not advertised here.
-fn reward_label(opportunity: &ActionOpportunity) -> String {
+/// The reward someone doing the action can still earn at `now`, or nothing.
+/// Its escrow was read from chain state, and it has not ended: proof that
+/// arrives after `expires_at` is never paid, so it must not be advertised.
+fn offered_reward(
+	opportunity: &ActionOpportunity,
+	now: chrono::DateTime<Utc>,
+) -> Option<&RewardSummary> {
 	opportunity
 		.reward
 		.as_ref()
-		.filter(|reward| reward.status == RewardPoolStatus::Funded)
+		.filter(|reward| reward.status == RewardPoolStatus::Funded && now < reward.expires_at)
+}
+
+/// What an offered reward pays, or empty without one.
+fn reward_label(offered: Option<&RewardSummary>) -> String {
+	offered
 		.map(|reward| {
 			amount_label(
 				reward.amount_per_payout,
@@ -1010,13 +1103,20 @@ fn reward_label(opportunity: &ActionOpportunity) -> String {
 		.unwrap_or_default()
 }
 
-/// Whether the action's reward sits in an escrow the server read from chain
-/// state. An action without a reward has no escrow and is not "funded".
-fn escrow_funded(opportunity: &ActionOpportunity) -> bool {
-	opportunity
-		.reward
-		.as_ref()
-		.is_some_and(|reward| reward.status == RewardPoolStatus::Funded)
+/// `(rewarded, funded)` at `now`, as every view of an action says it.
+///
+/// A reward is named while it is offered, and to its creator while it still
+/// waits for its escrow. One that has ended is neither, however it ended: its
+/// escrow may still be there, and nothing may ask to fund it again.
+fn reward_state(opportunity: &ActionOpportunity, now: chrono::DateTime<Utc>) -> (bool, bool) {
+	let funded = offered_reward(opportunity, now).is_some();
+	let needs_funding = opportunity.reward.as_ref().is_some_and(|reward| {
+		matches!(
+			reward.status,
+			RewardPoolStatus::Draft | RewardPoolStatus::AwaitingFunding
+		)
+	});
+	(funded || needs_funding, funded)
 }
 
 /// Snap even a custom client's search to the public grid.
@@ -1115,6 +1215,49 @@ mod tests {
 		assert_eq!(next.target_repetitions, Some(4));
 		assert_eq!(next.min_axis_dominance, Some(0.8));
 		assert_eq!(next.max_duration_seconds, Some(12));
+	}
+
+	#[test]
+	fn a_reward_is_offered_only_while_funded_and_before_its_end() {
+		let tick = chrono::Duration::milliseconds(1);
+		let end = Utc::now();
+		let action = |status: &str| -> ActionOpportunity {
+			serde_json::from_value(serde_json::json!({
+				"id": Uuid::new_v4(), "creatorDisplayName": "Ada", "viewerIsCreator": false,
+				"actionKey": "oak", "revision": 1, "status": "active", "title": "Oak",
+				"description": "", "recurrence": "once", "timeZone": "UTC",
+				"verifiedCompletions": 0, "updatedAt": end, "requirements": [],
+				"reward": {
+					"cluster": "devnet", "mint": "", "tokenSymbol": "USDC", "decimals": 6,
+					"amountPerPayout": 2_500_000, "maxPayouts": 1, "payoutsRemaining": 0,
+					"maxWinsPerAccount": 1, "myWins": 0, "status": status, "expiresAt": end
+				}
+			}))
+			.unwrap()
+		};
+		let funded = action("funded");
+		// An empty pool is still offered, with a count of zero.
+		let offered = offered_reward(&funded, end - tick);
+		assert_eq!(offered.unwrap().payouts_remaining, 0);
+		assert_eq!(reward_label(offered), "2.5 USDC");
+		for now in [end, end + tick] {
+			assert!(offered_reward(&funded, now).is_none());
+			assert_eq!(reward_state(&funded, now), (false, false));
+		}
+		assert_eq!(reward_state(&funded, end - tick), (true, true));
+		for (status, needs_funding) in [
+			("draft", true),
+			("awaitingFunding", true),
+			("ended", false),
+			("closed", false),
+		] {
+			let action = action(status);
+			assert!(offered_reward(&action, end - tick).is_none());
+			for now in [end - tick, end] {
+				assert_eq!(reward_state(&action, now), (needs_funding, false));
+			}
+		}
+		assert_eq!(reward_label(None), "");
 	}
 
 	#[test]

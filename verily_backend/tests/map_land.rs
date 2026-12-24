@@ -406,23 +406,62 @@ async fn a_source_that_failed_is_left_alone_for_a_while() {
 		assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 	}
 	assert_eq!(source.fetches.load(SeqCst), 1);
+	// Nor is it asked for another square.
+	let (status, ..) = ask(&app, "/api/map/3/5/2", "gzip").await;
+	assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+	assert_eq!(source.fetches.load(SeqCst), 1);
 
 	// Without its TileJSON no square has an address, so one try is enough for
-	// all of them.
-	let asked = Arc::new(AtomicUsize::new(0));
-	let counted = asked.clone();
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let app = land_from(&format!("http://{}/", listener.local_addr().unwrap()));
-	let down = Router::new().fallback(move || async move {
-		counted.fetch_add(1, SeqCst);
-		StatusCode::BAD_GATEWAY
-	});
-	tokio::spawn(async move { axum::serve(listener, down).await });
-	for x in 0..4 {
-		let (status, ..) = ask(&app, &format!("/api/map/3/{x}/2"), "gzip").await;
+	// all of them. That is so for one that is gone, broken, or names squares on
+	// another host too.
+	let elsewhere = r#"{"tiles":["https://tiles.example/{z}/{x}/{y}"]}"#;
+	let nowhere = r#"{"tiles":["{z}/{x}/{y}"]}"#;
+	// On the right host for the square 0/0/0 alone.
+	let elsewhere_mostly = r#"{"tiles":["http://127.0.0.1:{z}{x}{y}PORT/"]}"#;
+	for (answer, about) in [
+		(StatusCode::BAD_GATEWAY, "sorry"),
+		(StatusCode::NOT_FOUND, "sorry"),
+		(StatusCode::OK, "sorry"),
+		(StatusCode::OK, elsewhere),
+		(StatusCode::OK, nowhere),
+		(StatusCode::OK, elsewhere_mostly),
+	] {
+		let asked = Arc::new(AtomicUsize::new(0));
+		let counted = asked.clone();
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let about = about.replace("PORT", &port.to_string());
+		let says = about.clone();
+		let app = land_from(&format!("http://127.0.0.1:{port}/"));
+		let down = Router::new().fallback(move || async move {
+			counted.fetch_add(1, SeqCst);
+			(answer, says)
+		});
+		tokio::spawn(async move { axum::serve(listener, down).await });
+		for x in 0..4 {
+			let (status, ..) = ask(&app, &format!("/api/map/3/{x}/2"), "gzip").await;
+			assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+		}
+		assert_eq!(asked.load(SeqCst), 1, "{answer} {about}");
+	}
+}
+
+/// Those who wait for a turn hear that the source is down from those who had
+/// theirs.
+#[tokio::test]
+async fn a_crowd_does_not_ask_a_source_that_is_down_one_by_one() {
+	let source = source(Vec::new()).await;
+	source.broken.store(true, SeqCst);
+	let app = land_from(&format!("{}/planet", source.origin));
+	let mut crowd = tokio::task::JoinSet::new();
+	for x in 0..40 {
+		let app = app.clone();
+		crowd.spawn(async move { ask(&app, &format!("/api/map/8/{x}/2"), "gzip").await.0 });
+	}
+	for status in crowd.join_all().await {
 		assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 	}
-	assert_eq!(asked.load(SeqCst), 1);
+	assert_eq!(source.fetches.load(SeqCst), 8);
 }
 
 #[tokio::test]

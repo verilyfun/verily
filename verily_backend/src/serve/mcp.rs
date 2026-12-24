@@ -1,5 +1,14 @@
-//! Read-only, delegated tools. Explicit registration keeps these off the
-//! first-party RPC, service and live-query dispatch tables.
+//! Delegated tools for a person's own agents. Explicit registration keeps
+//! these off the first-party RPC, service and live-query dispatch tables.
+//!
+//! An agent can read, and can prepare changes. It can't make one: that takes
+//! the person's phone, in [`agent_requests`](super::agent_requests).
+
+mod creation;
+mod guide;
+mod qr;
+mod refusals;
+mod shapes;
 
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
@@ -44,6 +53,7 @@ use super::name;
 use super::proof_kind;
 use super::require_active;
 use super::requirements;
+use crate::BackendHandle;
 use crate::schema::ActionRow;
 use crate::schema::Attempt;
 
@@ -56,13 +66,21 @@ leptoskit_mcp::levels! {
 		/// Browse open actions and see the status of your own recent attempts.
 		#[title = "Open actions and my progress"]
 		Progress = "verily:progress",
+		/// Prepare actions for you to confirm on your phone, and read your own actions.
+		#[title = "Prepare my actions"]
+		Create = "verily:create",
 	}
 }
 
 const PATH: &str = "/mcp";
 const PAGE: usize = 20;
 
-pub(crate) fn router(db: &Db, idp: &Idp, config: &McpConfig) -> Result<Router> {
+pub(crate) fn router(
+	db: &Db,
+	idp: &Idp,
+	config: &McpConfig,
+	backend: &BackendHandle,
+) -> Result<Router> {
 	if config.path != PATH
 		|| config.auth != McpAuthMode::Idp
 		|| config.expose != McpExpose::Annotated
@@ -74,7 +92,12 @@ pub(crate) fn router(db: &Db, idp: &Idp, config: &McpConfig) -> Result<Router> {
 	{
 		return Err(McpError::Config("Verily requires filtered, annotated IdP tools at /mcp with apps, tasks and events disabled".into()));
 	}
-	let server = Server::builder()
+	let creation = creation::Tools {
+		db: db.clone(),
+		backend: backend.clone(),
+		origin: idp.issuer().to_owned(),
+	};
+	let mut server = Server::builder()
 		.mcp_config(config)?
 		.site_url(idp.issuer())
 		.idp(idp)
@@ -82,10 +105,14 @@ pub(crate) fn router(db: &Db, idp: &Idp, config: &McpConfig) -> Result<Router> {
 		// would also mount personal access token management routes.
 		.collect_inventory(false)
 		.levels::<Access>()
-		.tool(read_tool(db, Access::Catalogue))
-		.tool(read_tool(db, Access::Progress))
-		.build()?;
+		.guide(guide::guide())
+		.tool(open_actions_tool(db))
+		.tool(attempt_statuses_tool(db));
+	for tool in creation.all() {
+		server = server.tool(tool);
+	}
 	Ok(server
+		.build()?
 		.router()
 		.route_layer(middleware::from_fn_with_state(db.clone(), active_account)))
 }
@@ -208,17 +235,31 @@ async fn register_public_client(request: Request, next: Next) -> Response {
 	next.run(Request::from_parts(parts, Body::from(data))).await
 }
 
-fn read_tool(db: &Db, level: Access) -> DynamicTool {
-	let (name, description) = match level {
-		Access::Catalogue => (
-			"list_open_actions",
-			"Browse up to 20 open actions by proof type. Open the action in Verily for details.",
-		),
-		Access::Progress => (
-			"list_my_attempt_statuses",
-			"See the status of up to 20 of your own most recent attempts.",
-		),
-	};
+fn open_actions_tool(db: &Db) -> DynamicTool {
+	read_tool(
+		db,
+		Access::Catalogue,
+		"list_open_actions",
+		"Browse up to 20 open actions by proof type. Call get_open_action for what one asks for.",
+		|db, _| async move { open_actions(&db).await },
+	)
+}
+
+fn attempt_statuses_tool(db: &Db) -> DynamicTool {
+	read_tool(
+		db,
+		Access::Progress,
+		"list_my_attempt_statuses",
+		"See the status of up to 20 of your own most recent attempts.",
+		|db, account| async move { my_attempt_statuses(&db, account).await },
+	)
+}
+
+fn read_tool<F, Fut>(db: &Db, level: Access, name: &str, description: &str, read: F) -> DynamicTool
+where
+	F: Fn(Db, Id<AuthAccount>) -> Fut + Clone + Send + Sync + 'static,
+	Fut: Future<Output = Result<Value>> + Send + 'static,
+{
 	let db = db.clone();
 	DynamicTool::new(
 		name,
@@ -226,6 +267,7 @@ fn read_tool(db: &Db, level: Access) -> DynamicTool {
 		json!({"type":"object","properties":{},"additionalProperties":false}),
 		move |cx, arguments| {
 			let db = db.clone();
+			let read = read.clone();
 			async move {
 				if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
 					return Err(McpError::invalid_params("This tool accepts no arguments"));
@@ -235,11 +277,7 @@ fn read_tool(db: &Db, level: Access) -> DynamicTool {
 					.ok_or_else(|| McpError::Unauthorized("Sign in to Verily".into()))?;
 				let account = person.account;
 				let db = db.with_context(leptoskit_auth::context(Some(person)));
-				let data = match level {
-					Access::Catalogue => open_actions(&db).await?,
-					Access::Progress => my_attempt_statuses(&db, account).await?,
-				};
-				Ok(CallToolResult::structured(data))
+				Ok(CallToolResult::structured(read(db, account).await?))
 			}
 		},
 	)

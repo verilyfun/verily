@@ -12,6 +12,10 @@ mod schedule;
 mod status;
 mod venue_code;
 
+pub(crate) use rules::movement_name;
+pub(crate) use rules::quick_name;
+pub(crate) use venue_code::drawing as qr_drawing;
+
 use leptoskit::component;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
@@ -159,7 +163,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	};
 
 	// Every answer says where the action stands. It fills the form the first
-	// time, and again whenever there is nothing left here to edit.
+	// time, and again whenever nothing here could have been edited.
 	let answered = existing.data_updated_at();
 	if let Some(loaded) = saved
 		&& synced.get() != answered
@@ -169,7 +173,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			status.set(loaded.status);
 			confirming.set(false);
 		}
-		if (!is_new && !hydrated.get()) || !status::can_edit(&loaded) {
+		if (!is_new && !hydrated.get()) || schedule.locked() || !status::can_edit(&loaded) {
 			title.set(loaded.title);
 			summary.set(loaded.summary);
 			place.set(loaded.place_name);
@@ -309,25 +313,33 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			&& schedule.can_fund(&reward.get())
 			&& compose(false).is_ok_and(|draft| saved_form.matches(&draft))
 	};
+	let client = leptoskit::query::use_query_client();
 	let fund = move || {
 		let Some(action_id) = saved_id.get() else {
 			return;
 		};
-		if save.is_pending() || !can_fund() {
+		if save.is_pending() || pin.locating() || !can_fund() {
 			return;
 		}
 		schedule.pending.set(true);
+		let client = client.clone();
 		wallet::begin_fund_escrow(action_id, move |result| {
 			schedule.pending.set(false);
-			let message = match result {
-				Ok(()) => {
-					schedule.funding.set(DraftFunding::Locked);
-					l10n.hub_reward_funded()
-				}
-				Err(wallet::LinkFault::Unsupported) => l10n.me_wallet_unsupported(),
-				Err(_) => l10n.me_wallet_failure_failed(),
+			let (funding, message) = match result {
+				Ok(()) => (Some(DraftFunding::Locked), l10n.hub_reward_funded()),
+				Err(wallet::LinkFault::Unsupported) => (None, l10n.me_wallet_unsupported()),
+				// The server may have fixed the terms before this went wrong,
+				// so nothing can be edited until it answers.
+				Err(_) => (
+					Some(DraftFunding::AwaitingFunding),
+					l10n.me_wallet_failure_failed(),
+				),
 			};
+			if let Some((funding, (amount, terms))) = funding.zip(schedule.saved.get()) {
+				schedule.load(amount, DraftSchedule { funding, ..terms });
+			}
 			notice.set(message.to_owned());
+			status::refresh(&client);
 		});
 	};
 	let pause = crate::state::mutation(
@@ -783,8 +795,12 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 												move || {
 													chrome::Quiet::builder()
 														.label(l10n.hub_fund())
-														.disabled(save.is_pending() || !can_fund())
-														.on_press(fund)
+														.disabled(
+															save.is_pending()
+																|| pin.locating()
+																|| !can_fund(),
+														)
+														.on_press(fund.clone())
 														.seed(222)
 														.build()
 												},

@@ -1,25 +1,184 @@
-# Connect a client to Verily
+# Run Verily from an agent
+
+Verily has an [MCP](https://modelcontextprotocol.io) server. Connect an agent
+such as Claude to it and you can create and manage actions without opening
+Verily. The agent does the preparing. You confirm each change on your phone,
+and until you do, nothing about your account changes.
+
+- [Connect an agent](#connect-an-agent)
+- [Create an action people are paid for](#create-an-action-people-are-paid-for)
+- [What needs your phone](#what-needs-your-phone)
+- [Tools](#tools)
+- [How a confirmation is checked](#how-a-confirmation-is-checked)
+- [Run your own server](#run-your-own-server)
+- [Write a client](#write-a-client)
+
+## Connect an agent
+
+Give your agent the app's address followed by `/mcp`. In development that is
+`http://localhost:8184/mcp`. For a
+[release container](../README.md#production-container) with
+`VERILY_AUTH_ORIGIN=https://app.example.com` it is
+`https://app.example.com/mcp`.
+
+In [Claude Code](https://code.claude.com/docs/en/mcp), for example:
+
+```sh
+claude mcp add --transport http verily https://app.example.com/mcp
+```
+
+Your browser opens Verily. Sign in and choose what the agent may do:
+
+| Permission         | The agent can                                          |
+| ------------------ | ------------------------------------------------------ |
+| `verily:catalogue` | Browse open actions                                    |
+| `verily:progress`  | Also see how your own attempts are going               |
+| `verily:create`    | Also read your own actions and prepare changes to them |
+
+Each permission includes the ones above it. None of them lets an agent see
+proof, money or your wallet. To disconnect an agent, open
+**Settings → Connected agents** in Verily and select **Disconnect**.
+
+## Create an action people are paid for
+
+Tell the agent what you want done, for example:
+
+> Pay people 2.50 to fill a bag of litter on the canal path by Lock 7. Up to
+> 20 people, until the end of next month.
+
+1. The agent asks for what is missing: the exact place, how someone proves it,
+   how many people can be paid and when it ends.
+2. It writes a draft and calls `check_action`. This runs the same rules as the
+   app's own editor and saves nothing, so the agent fixes problems before it
+   bothers you.
+3. It calls `propose_new_action` and shows you a QR code and a link.
+4. Scan the code with **Scan your agent's code** under **Settings** in Verily,
+   or with your phone's camera. If the camera opens your browser, select **Open
+   the Verily app**. Verily shows the whole action: the place and its exact
+   pin, every proof, the reward and the total you would lock up. For an edit
+   it also names the draft being replaced.
+5. Confirm with your fingerprint, face or passcode, or decline.
+6. For a rewarded action, fund the reward from your own wallet. An agent can't
+   do this step. For now it needs Verily on an Android phone, with a Solana
+   wallet app on the same phone. Verily then reads the escrow on chain. See
+   [Reward escrow](reward-escrow.md).
+7. Publish the funded action in Verily, or ask the agent to. It calls
+   `propose_publish`, and you confirm that on your phone too. Funding alone
+   doesn't put it live.
+8. The agent calls `get_my_request`, sees what happened and tells you the
+   action's link to share.
+
+An action without a reward is published as soon as you confirm it. If it has an
+opening time, people can start it from then on.
+
+An agent learns all of this from the server itself. The guide is sent with the
+connection, and is also there as the `create_a_rewarded_action` prompt and the
+`verily://guide` resource, with a complete example that the tests run.
+
+## What needs your phone
+
+| Change                                         | Who can do it                              |
+| ---------------------------------------------- | ------------------------------------------ |
+| Create an action or a draft                    | The agent prepares it, your phone confirms |
+| Edit a draft                                   | The agent prepares it, your phone confirms |
+| Publish a draft                                | The agent prepares it, your phone confirms |
+| Pause or resume an action                      | The agent prepares it, your phone confirms |
+| Read, check, list, or withdraw its own request | The agent alone                            |
+| Fund a reward, link a wallet                   | Only you, in Verily on Android for now     |
+| End a reward early, take back what is left     | Not in Verily yet                          |
+| Make venue codes, decide appeals               | Only you, in Verily                        |
+| Decide proof that needs a second look          | Verily's reviewers                         |
+| Take part in an action                         | Only you, live on your phone               |
+
+A request waits for 24 hours. One agent can have 5 waiting, and all your
+agents together can make 20 an hour. If the action changed after the agent
+read it, confirming changes nothing and the request is marked `outdated`.
+
+You can also find waiting requests under **Settings → Waiting for you**. A
+signed-in browser can show or decline one but can't confirm it, so an agent
+that controls your browser can't confirm its own request either.
+
+## Tools
+
+| Tool                       | Needs              | What it does                                            |
+| -------------------------- | ------------------ | ------------------------------------------------------- |
+| `list_open_actions`        | `verily:catalogue` | Lists open actions: path, proof kinds, closing time     |
+| `get_open_action`          | `verily:catalogue` | Reads one open action                                   |
+| `list_my_attempt_statuses` | `verily:progress`  | Lists your own recent attempts and their status         |
+| `list_templates`           | `verily:create`    | Lists ready-made drafts to start from                   |
+| `list_my_actions`          | `verily:create`    | Lists your drafts, live and paused actions              |
+| `get_my_action`            | `verily:create`    | Reads one of your actions, with its revision            |
+| `check_action`             | `verily:create`    | Checks a new action and says what to fix. Saves nothing |
+| `propose_new_action`       | `verily:create`    | Asks you to confirm a new action                        |
+| `propose_draft_edit`       | `verily:create`    | Asks you to confirm an edit to a draft                  |
+| `propose_publish`          | `verily:create`    | Asks you to confirm publishing a draft                  |
+| `propose_pause`            | `verily:create`    | Asks you to confirm pausing or resuming                 |
+| `list_my_requests`         | `verily:create`    | Lists what this agent asked you to confirm              |
+| `get_my_request`           | `verily:create`    | Reads one request and its outcome                       |
+| `withdraw_my_request`      | `verily:create`    | Takes back a request that is still waiting              |
+
+A refusal says what to change, such as "title must have 1 to 128 characters".
+Text written by other people is checked for prompt injection before an agent
+sees it. When it doesn't pass, `get_open_action` sets `text_withheld` and
+returns only the facts. Text that agents send is checked the same way before it
+is stored.
+
+## How a confirmation is checked
+
+The server issues a fresh challenge when you open a request on your phone. It
+is valid for ten minutes, works once, and is never in anything an agent
+receives. The phone signs the challenge together with the exact text of the
+change it showed you, so a signature can't be moved to another request or to
+different words.
+
+- An iPhone signs with the
+  [App Attest](https://developer.apple.com/documentation/devicecheck/establishing-your-app-s-integrity)
+  key registered to your account.
+- An Android phone makes a new hardware key for each confirmation. Its
+  [attestation](https://developer.android.com/privacy-and-security/security-key-attestation)
+  must come from a locked, verified phone running Verily's own release build,
+  and a [Play Integrity](https://developer.android.com/google/play/integrity)
+  verdict is required too where the server has it set up.
+
+An iPhone key belongs to one account. An Android key is new each time, so on
+Android any phone that passes these checks and is signed in to your account can
+confirm, not only one you have used before.
+
+These are the same checks that guard [captured proof](verification.md). The
+app asks for your fingerprint, face or passcode before it signs. That prompt is
+enforced by the app, not by the signing key. It needs a screen lock, and
+Android 11 or later.
+
+This protects against an agent acting alone. It does not stop someone who holds
+your unlocked phone and knows its passcode, and it covers what agents do over
+MCP. Creating an action yourself in the web app, or with a
+partner API key, works as before.
+
+## Run your own server
+
+Confirmations need the phone checks to be configured. Without them the server
+still takes requests from agents but refuses every confirmation, in development
+too. [Verification](verification.md) lists the settings for App Attest, Android
+key attestation and Play Integrity.
+
+`[mcp]` in [`leptoskit.toml`](../leptoskit.toml) turns the server on. It limits
+each connection to 60 requests a minute and each request to 64 KiB.
+
+## Write a client
 
 Use a Streamable HTTP client with OAuth discovery, dynamic registration and
-S256 PKCE. Enter the app's canonical origin followed by `/mcp`, for example
-`http://localhost:8184/mcp` in development. For a
-[release container](../README.md#production-container) with
-`VERILY_AUTH_ORIGIN=https://app.example.com`, connect to
-`https://app.example.com/mcp`. The issuer is `https://app.example.com`.
-Use the same origin throughout the flow, including the port. A desktop or
-server client can send requests without a browser Origin header. Direct
-browser calls are same-origin by default.
-
-Agents have read-only access and cannot see proof. To withdraw a grant,
-open **Settings → Connected agents** in Verily and select **Disconnect**
-next to the agent's name.
+S256 PKCE. The issuer is the app's canonical origin, such as
+`https://app.example.com`. Use the same origin throughout the flow, including
+the port. A desktop or server client can send requests without a browser Origin
+header. Direct browser calls are same-origin by default.
 
 1. POST to `/mcp`. The 401 challenge points to
    `/.well-known/oauth-protected-resource/mcp`. Check its resource and issuer,
    then read `/.well-known/oauth-authorization-server` on that issuer.
 2. POST JSON to `/oauth/register` with your own HTTPS callback. For example,
-   `{"client_name":"My reader","redirect_uris":["https://client.example/callback"],"token_endpoint_auth_method":"none","scope":"verily:catalogue"}`.
+   `{"client_name":"My agent","redirect_uris":["https://client.example/callback"],"token_endpoint_auth_method":"none","scope":"verily:catalogue verily:progress verily:create"}`.
    Use the returned `client_id`. Keep the registration management token private.
+   The name you register is the one people see when they confirm.
 3. Open `/oauth/authorize` in the browser. URL-encode `response_type=code`,
    the client ID and exact redirect URI, a fresh random `state`, a fresh
    PKCE `code_challenge` and `code_challenge_method=S256`, `scope`, and
@@ -32,15 +191,16 @@ next to the agent's name.
    `Authorization: Bearer …` to that MCP URL. To renew, POST a form to
    `/oauth/token` with `grant_type=refresh_token`, `client_id`, the latest
    `refresh_token` and the same `resource`. Replace the previous token pair.
-5. Call `tools/list`, then `tools/call` with the tool name and empty
-   `arguments` object. Each grant allows 60 requests per minute. To revoke
-   the token, POST a form with `client_id` and `token` to `/oauth/revoke`.
+5. Call `tools/list`, then `tools/call`. To revoke the token, POST a form with
+   `client_id` and `token` to `/oauth/revoke`.
 
-Omitting scope during registration or direct MCP authorization defaults to
-`verily:catalogue`. This grants `list_open_actions`, which returns action
-paths, proof types and closing times. To offer progress as an optional extra,
-register and request `verily:catalogue verily:progress`. Approving
-`verily:progress` includes catalogue access and adds `list_my_attempt_statuses`
-for the signed-in person's own action paths and statuses. Each tool returns
-up to 20 results from the latest 100 candidates. Resolve paths on the app
-origin and open them in Verily without forwarding the token.
+Leaving scope out during registration or authorization gives
+`verily:catalogue` only. Ask for every permission your client can use: the
+person picks which to allow, and may allow fewer. The lists return up to 20
+results from the latest 100 candidates. Resolve paths on the app origin and
+open them in Verily without forwarding the token.
+
+A propose tool returns the request as structured content, plus the QR code
+twice: as a PNG image, and as text for a terminal. Show either one, or the
+`confirm_url`. Then wait for the person instead of polling. `get_my_request`
+once every 30 seconds is plenty.

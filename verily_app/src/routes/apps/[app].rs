@@ -1,6 +1,7 @@
 //! Owner settings for one partner App, including one-time credential reveals.
 
 use leptoskit::component;
+use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
@@ -20,7 +21,9 @@ use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 
-use super::index::{app_status, plain_code, selectable_code, webhook_preview};
+use super::index::{
+	app_status, copyable_code, plain_code, refusal, selectable_code, webhook_preview,
+};
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::VerilyAppDeliveryRow;
@@ -61,7 +64,7 @@ enum Panel {
 	Confirm(Change),
 	Pending,
 	Saved,
-	Failed,
+	Failed(&'static str),
 	Key(String),
 	Secret(String),
 }
@@ -148,7 +151,7 @@ pub fn Page(route: &AppDetail, navigation: &Navigation) -> Element {
 						.children(current.as_ref().map(|app| {
 							View()
 								.class("flex flex-col gap-2")
-								.child(app_status(app.active, 749))
+								.child(app_status(app.active))
 								.child(plain_code(app.slug.clone()))
 						}))
 						.child(chrome::Quiet(
@@ -164,6 +167,7 @@ pub fn Page(route: &AppDetail, navigation: &Navigation) -> Element {
 }
 
 fn detail(app: &VerilyAppRow) -> Element {
+	let l10n = use_l10n();
 	let client = use_query_client();
 	let panel = remember("app_detail.panel", || Panel::Ready);
 	let visit = crate::partner_visit_active();
@@ -173,7 +177,7 @@ fn detail(app: &VerilyAppRow) -> Element {
 		if visit.try_get() != Some(true)
 			|| !matches!(
 				panel.try_get(),
-				Some(Panel::Ready | Panel::Confirm(_) | Panel::Saved | Panel::Failed)
+				Some(Panel::Ready | Panel::Confirm(_) | Panel::Saved | Panel::Failed(_))
 			) {
 			return;
 		}
@@ -192,7 +196,9 @@ fn detail(app: &VerilyAppRow) -> Element {
 				if adding && result.is_ok() {
 					redirect.set(String::new());
 				}
-				panel.set(result.unwrap_or(Panel::Failed));
+				panel.set(result.unwrap_or_else(|error| {
+					Panel::Failed(refusal(l10n, &error, l10n.error_generic()))
+				}));
 			}
 		});
 	};
@@ -223,19 +229,30 @@ fn controls(
 	match panel.get() {
 		Panel::Confirm(change) => return confirmation(change, panel, submit),
 		Panel::Key(value) => {
-			return reveal(l10n.apps_key_title(), l10n.apps_key_warning(), value, panel);
+			return reveal(
+				l10n.apps_key_title(),
+				l10n.apps_key_warning(),
+				l10n.apps_key_copy(),
+				value,
+				panel,
+			);
 		}
 		Panel::Secret(value) => {
 			return reveal(
 				l10n.apps_secret_title(),
 				l10n.apps_secret_warning(),
+				l10n.apps_secret_copy(),
 				value,
 				panel,
 			);
 		}
 		Panel::Pending => return chrome::Loading(l10n.apps_loading()),
-		Panel::Failed => body = body.child(chrome::Body(l10n.error_generic())),
-		Panel::Saved => body = body.child(chrome::Body(l10n.apps_webhook_saved())),
+		Panel::Failed(message) => {
+			body = body.child(chrome::Body(message).role(AriaRole::Alert));
+		}
+		Panel::Saved => {
+			body = body.child(chrome::Body(l10n.apps_webhook_saved()).role(AriaRole::Status));
+		}
 		Panel::Ready => {}
 	}
 	let revoke = UpdateApp {
@@ -257,13 +274,19 @@ fn controls(
 		))
 }
 
-fn reveal(title: &str, warning: &str, value: String, panel: RwSignal<Panel>) -> Element {
+fn reveal(
+	title: &str,
+	warning: &str,
+	copy: &str,
+	value: String,
+	panel: RwSignal<Panel>,
+) -> Element {
 	chrome::Card(
 		765,
 		Fragment::new()
 			.with(chrome::Title(title))
 			.with(chrome::Muted(warning))
-			.with(selectable_code(value, title))
+			.with(copyable_code(value, title, copy, 766))
 			.with(chrome::Quiet(
 				use_l10n().apps_key_saved(),
 				move || panel.set(Panel::Ready),
@@ -587,16 +610,16 @@ mod tests {
 			slug: "hiker".into(),
 			active,
 			webhook_url: None,
-			key_prefix: "vk_current".into(),
+			key_prefix: "vly_current".into(),
 			keys: vec![
 				VerilyAppKey {
 					id: "old".into(),
-					prefix: "vk_old".into(),
+					prefix: "vly_old".into(),
 					revoked: true,
 				},
 				VerilyAppKey {
 					id: "current".into(),
-					prefix: "vk_current".into(),
+					prefix: "vly_current".into(),
 					revoked: false,
 				},
 			],
@@ -607,7 +630,7 @@ mod tests {
 	#[test]
 	fn destructive_changes_wait_for_confirmation_and_cancel_discards_the_selection() {
 		for (action, confirm) in [
-			("Revoke vk_current", "Revoke"),
+			("Revoke vly_current", "Revoke"),
 			("Revoke this App", "Revoke"),
 			("Remove demo://return", "Remove"),
 			("Rotate secret", "Rotate secret"),
@@ -624,7 +647,7 @@ mod tests {
 				)
 			});
 			ui.resize(390.0, 2400.0).unwrap();
-			assert!(ui.find_all(&button("Revoke vk_old")).is_empty());
+			assert!(ui.find_all(&button("Revoke vly_old")).is_empty());
 			ui.tap(&button(action)).unwrap();
 			ui.tap(&button("Cancel")).unwrap();
 			ui.tap(&button(action)).unwrap();
@@ -632,7 +655,7 @@ mod tests {
 			ui.tap(&button(confirm)).unwrap();
 			let changes = sent.lock().unwrap();
 			assert!(match changes.as_slice() {
-				[Change::Revoke(key)] => action == "Revoke vk_current" && key.id == "current",
+				[Change::Revoke(key)] => action == "Revoke vly_current" && key.id == "current",
 				[Change::Update(edit)] =>
 					action == "Revoke this App" && edit.app_id == "first" && !edit.active,
 				[Change::Remove(uri)] => action == "Remove demo://return" && uri == "demo://return",
@@ -652,9 +675,9 @@ mod tests {
 				|_| panic!(),
 			)
 		});
-		assert!(ui.find(&Finder::text("vk_current")).is_ok());
+		assert!(ui.find(&Finder::text("vly_current")).is_ok());
 		for label in [
-			"Revoke vk_current",
+			"Revoke vly_current",
 			"Revoke this App",
 			"New key",
 			"Save changes",
@@ -682,6 +705,48 @@ mod tests {
 		ui.tap(&button("I've saved it")).unwrap();
 		ui.pump();
 		assert_eq!(count(&ui), 0);
+	}
+
+	#[test]
+	fn each_reveal_offers_a_copy_that_names_the_credential() {
+		for (panel, copy, other) in [
+			(
+				Panel::Key("synthetic-once".into()),
+				"Copy key",
+				"Copy secret",
+			),
+			(
+				Panel::Secret("synthetic-once".into()),
+				"Copy secret",
+				"Copy key",
+			),
+		] {
+			let ui = tester(move || {
+				let panel = panel.clone();
+				controls(
+					&app(true),
+					remember("panel", || panel),
+					remember("uri", String::new),
+					|_| panic!(),
+				)
+			});
+			assert!(ui.find(&button(copy)).is_ok(), "{copy}");
+			assert!(ui.find_all(&button(other)).is_empty());
+		}
+	}
+
+	#[test]
+	fn a_refused_change_says_what_to_correct() {
+		crate::test_runtime::install();
+		Owner::new().with(|| {
+			crate::Shared::new().provide();
+			let l10n = use_l10n();
+			let words =
+				|code: &str| refusal(l10n, &FnError::Invalid(code.into()), l10n.error_generic());
+			assert_eq!(words("invalidWebhookUrl"), l10n.apps_webhook_invalid());
+			assert_eq!(words("invalidRedirectUri"), l10n.apps_redirect_invalid());
+			assert_eq!(words("private diagnostic"), l10n.error_generic());
+		});
 	}
 
 	#[test]

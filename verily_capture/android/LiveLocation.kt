@@ -156,9 +156,7 @@ private class LiveLocationSession(
         val accuracy = if (location.hasAccuracy()) location.accuracy else null
         when (best.hear(location, accuracy, location.elapsedRealtimeNanos, isMock(location))) {
             BestLocation.Next.Listen -> Unit
-
             BestLocation.Next.Settle -> settle()
-
             BestLocation.Next.Stop -> stop()
         }
     }

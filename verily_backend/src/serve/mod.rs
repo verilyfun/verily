@@ -18,17 +18,23 @@
 	reason = "every operation fails with an rpc::Error carrying a stable code"
 )]
 
+mod abuse;
 mod account;
+mod agent_requests;
 mod apps;
 mod attempts;
 mod attest;
 pub(crate) mod catalogue;
+mod device_risk;
 pub(crate) mod external;
 pub(crate) mod mcp;
 mod moderation;
+pub(crate) mod receipts;
 mod review;
 mod rewards_ops;
 mod templates;
+mod uploads;
+pub(crate) mod verification_requests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -40,6 +46,7 @@ use leptoskit_auth::SignedIn;
 use leptoskit_db::Context;
 use leptoskit_db::Db;
 use leptoskit_db::DbError;
+use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
@@ -51,7 +58,9 @@ use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_verification::app_attest::AppAttestEnvironment;
 use verily_verification::app_attest::AppAttestPolicy;
+use verily_verification::app_attest::AppAttestReceiptVerifier;
 use verily_verification::app_attest::AppAttestVerifier;
+use verily_verification::app_attest::AppleDeviceService;
 use verily_verification::app_attest::HttpAppleDeviceClient;
 use verily_verification::app_attest::VERILY_IOS_BUNDLE_ID;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
@@ -64,28 +73,33 @@ use verily_verification::storage::EvidenceStore;
 use verily_verification::storage::StorageConfig;
 use verily_verification::storage::StorageError;
 
+pub use abuse::AbuseGate;
 pub use account::close_account;
 pub use account::create_wallet_link_challenge;
 pub use account::link_payout_wallet;
 pub use account::list_my_payouts;
 pub use account::sign_out;
 pub use account::wallet_status;
+pub use agent_requests::begin_agent_confirmation;
+pub use agent_requests::confirm_agent_request;
+pub use agent_requests::decline_agent_request;
+pub use agent_requests::get_agent_request;
+pub use agent_requests::list_agent_requests;
+pub(crate) use apps::active_owner;
 pub use apps::add_app_redirect_uri;
-pub use apps::cancel_verification_request;
 pub use apps::create_app;
 pub use apps::decide_app_link;
 pub use apps::describe_app_link;
-pub use apps::get_verification_request;
+pub(crate) use apps::in_use;
+pub(crate) use apps::keys_work;
 pub use apps::list_app_deliveries;
 pub use apps::list_my_apps;
 pub use apps::remove_app_redirect_uri;
-pub(crate) use apps::request_callback_registered;
-pub use apps::return_verification_request;
+pub(crate) use apps::return_registered;
 pub use apps::revoke_app_key;
 pub use apps::revoke_app_link;
 pub use apps::rotate_app_key;
 pub use apps::rotate_app_webhook_secret;
-pub use apps::start_verification_request;
 pub use apps::update_app;
 pub(crate) use apps::validate_link_grant;
 pub use attempts::begin_attempt;
@@ -102,12 +116,11 @@ pub use attempts::submit_location_proof;
 pub use attempts::submit_media_proof;
 pub use attempts::submit_motion_proof;
 pub use attempts::submit_qr_proof;
+pub(crate) use attest::app_attest_limit_since;
 pub use attest::begin_app_attest_registration;
-pub use attest::confirm_media_upload;
 pub use attest::create_qr_challenge;
 pub use attest::query_device_check;
 pub use attest::register_app_attest_key;
-pub use attest::request_media_upload;
 pub use attest::update_device_check;
 pub use catalogue::get_action;
 pub use catalogue::get_draft;
@@ -117,18 +130,17 @@ pub use catalogue::list_my_actions;
 pub use catalogue::pause_action;
 pub use catalogue::publish_action;
 pub use catalogue::save_action;
+pub(crate) use device_risk::refresh_due_receipt;
 pub use external::app_proof_status;
 pub use external::request_app_verification;
 pub use moderation::appeal_moderation;
 pub use moderation::get_moderation_case;
 pub use moderation::is_action_safety_held;
-pub use moderation::is_subject_blocked;
+pub(crate) use moderation::is_attempt_held;
 pub use moderation::list_moderation_queue;
 pub use moderation::list_my_appeals;
 pub use moderation::list_my_moderation_cases;
 pub use moderation::list_review_appeals;
-pub use moderation::pseudonymize_subject;
-pub use moderation::record_abuse_risk;
 pub use moderation::report_content;
 pub use moderation::reserve_inference_call;
 pub use moderation::resolve_appeal;
@@ -139,12 +151,21 @@ pub(crate) use review::lock_for_decision;
 pub(crate) use review::media_pin;
 pub use review::review_attempt;
 pub use review::submit_appeal;
+pub use rewards_ops::confirm_reward_close;
 pub use rewards_ops::confirm_reward_funding;
 pub use rewards_ops::end_reward_early;
+pub use rewards_ops::get_reward_escrow;
 pub use rewards_ops::get_reward_pool;
+pub use rewards_ops::prepare_reward_close;
 pub use rewards_ops::prepare_reward_funding;
 pub use templates::draft_action_from_prompt;
 pub use templates::list_templates;
+pub use uploads::confirm_media_upload;
+pub use uploads::request_media_upload;
+pub use verification_requests::accept_verification_request;
+pub use verification_requests::decline_verification_request;
+pub use verification_requests::finish_verification_request;
+pub use verification_requests::get_verification_request;
 
 use crate::MountedVerification;
 use crate::partner_http::ReceiptSigner;
@@ -175,8 +196,11 @@ pub struct Backend {
 	pub local_check_replayer: Arc<MediaPipeLocalCheckReplayer>,
 	/// Apple App Attest verifier (pinned to Apple App Attestation Root CA).
 	pub app_attest: Option<Arc<AppAttestVerifier>>,
-	/// Apple `DeviceCheck` & App Attest receipt refresh HTTP client.
-	pub apple_device_client: Option<Arc<HttpAppleDeviceClient>>,
+	/// Verifies Apple's fraud receipts (pinned to Apple Root CA - G3).
+	pub app_attest_receipts: AppAttestReceiptVerifier,
+	/// Apple `DeviceCheck` & App Attest receipt refresh. `None` holds every
+	/// iPhone's proof for a person.
+	pub apple_device_client: Option<Arc<dyn AppleDeviceService>>,
 	/// Google Play Integrity HTTP verifier.
 	pub play_integrity: Option<Arc<GooglePlayIntegrityVerifier>>,
 	/// Android Hardware Key Attestation verifier (pinned to Google roots).
@@ -187,8 +211,9 @@ pub struct Backend {
 	/// `None` in production when `VERILY_RECEIPT_SIGNING_PRIVATE_KEY` is unset (never signs with dev keys).
 	pub receipt_signer: Option<Arc<ReceiptSigner>>,
 	pub(crate) webhook_master: WebhookMaster,
-	/// HMAC salt for pseudonymizing accounts/devices in abuse-risk rows.
-	pub abuse_salt: Vec<u8>,
+	/// Refuses replayed proof and holds suspicious proof for a person. `None`
+	/// where it is switched off.
+	pub abuse_gate: Option<AbuseGate>,
 }
 
 impl Backend {
@@ -280,6 +305,15 @@ impl Backend {
 				};
 				AppAttestPolicy::with_environment(team_id, bundle, env_mode)
 			});
+		if is_production
+			&& app_attest_policy
+				.as_ref()
+				.is_some_and(|p| p.environment == AppAttestEnvironment::Development)
+		{
+			return Err(StorageError::Config(
+				"Apple's App Attest sandbox cannot be used in production",
+			));
+		}
 
 		let app_attest = app_attest_policy
 			.clone()
@@ -294,7 +328,8 @@ impl Backend {
 				.get("VERILY_APPLE_DEVICECHECK_PRIVATE_KEY")
 				.map(|s| s.trim().to_owned())
 				.filter(|s| !s.is_empty());
-			Some(Arc::new(HttpAppleDeviceClient::new(policy, key_id, pem)))
+			let client = HttpAppleDeviceClient::new(policy, key_id, pem);
+			Some(Arc::new(client) as Arc<dyn AppleDeviceService>)
 		});
 
 		let android_policy = KeyAttestationPolicy::from_env(env_map).ok();
@@ -319,6 +354,17 @@ impl Backend {
 					.unwrap_or_default();
 				Arc::new(GooglePlayIntegrityVerifier::new(Some(sa_json), digests))
 			});
+		// Without Play Integrity nothing asks for the strong phone check that a
+		// large reward needs.
+		if is_production
+			&& !rewards.gateway.is_disabled()
+			&& android_attestation.is_some()
+			&& play_integrity.is_none()
+		{
+			return Err(StorageError::Config(
+				"VERILY_GOOGLE_PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON is required when rewards are on and Android captures are accepted",
+			));
+		}
 
 		let openrouter_key = env_map
 			.get("VERILY_OPENROUTER_API_KEY")
@@ -341,13 +387,8 @@ impl Backend {
 		)
 		.map_err(StorageError::Config)?;
 
-		let abuse_salt = env_map
-			.get("VERILY_ABUSE_RISK_SALT")
-			.filter(|s| !s.trim().is_empty())
-			.map_or_else(
-				|| b"verily-dev-abuse-salt".to_vec(),
-				|s| s.as_bytes().to_vec(),
-			);
+		let abuse_gate =
+			AbuseGate::configured(env_map, is_production).map_err(StorageError::Config)?;
 
 		Ok(Self {
 			rewards,
@@ -357,13 +398,14 @@ impl Backend {
 			evidence_store,
 			local_check_replayer,
 			app_attest,
+			app_attest_receipts: AppAttestReceiptVerifier::default(),
 			apple_device_client,
 			play_integrity,
 			android_attestation,
 			draft_generator,
 			receipt_signer,
 			webhook_master,
-			abuse_salt,
+			abuse_gate,
 		})
 	}
 
@@ -391,13 +433,14 @@ impl Backend {
 			evidence_store,
 			local_check_replayer: Arc::new(MediaPipeLocalCheckReplayer::new(model_dir)),
 			app_attest: None,
+			app_attest_receipts: AppAttestReceiptVerifier::default(),
 			apple_device_client: None,
 			play_integrity: None,
 			android_attestation: None,
 			draft_generator: Arc::new(ActionDraftGenerator::new(None)),
 			receipt_signer: Some(Arc::new(ReceiptSigner::development())),
 			webhook_master: WebhookMaster::development(),
-			abuse_salt: b"verily-test-abuse-salt".to_vec(),
+			abuse_gate: None,
 		}
 	}
 }
@@ -472,7 +515,7 @@ fn parse_id(value: &str) -> Result<Uuid, rpc::Error> {
 }
 
 /// The action's requirements, as `verily_rewards` stored them.
-fn requirements(action: &ActionRow) -> Result<Vec<ActionRequirementView>, rpc::Error> {
+pub(crate) fn requirements(action: &ActionRow) -> Result<Vec<ActionRequirementView>, rpc::Error> {
 	verily_rewards::store::requirements(action).map_err(verily_rewards::ops::into_rpc)
 }
 
@@ -489,8 +532,16 @@ pub(crate) fn proof_kind(kind: ActionRequirementKind) -> ProofKind {
 	}
 }
 
+/// Where sign-in keeps its accounts, for a statement written by hand.
+pub(crate) const fn accounts_table(dialect: Dialect) -> &'static str {
+	match dialect {
+		Dialect::Postgres => "auth.accounts",
+		Dialect::Sqlite => "auth_accounts",
+	}
+}
+
 /// The JSON name of a serde enum value, the way the tables store it.
-fn name<T: serde::Serialize>(value: &T) -> String {
+pub(crate) fn name<T: serde::Serialize>(value: &T) -> String {
 	serde_json::to_value(value)
 		.ok()
 		.and_then(|value| value.as_str().map(str::to_owned))

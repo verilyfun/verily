@@ -7,7 +7,9 @@
 //! Copy comes from `l10n/en.arb`. Colours and the Skribble pen come from
 //! [`theme`], which draws with the ink in `verily_ink`.
 
+mod agent_change;
 mod agents;
+mod availability;
 mod chrome;
 mod editor;
 mod external;
@@ -20,15 +22,13 @@ mod location;
 mod partner_return;
 #[cfg(test)]
 mod partner_test;
-#[cfg(any(
-	test,
-	all(target_arch = "wasm32", any(feature = "android", feature = "ios"))
-))]
+#[cfg(any(test, feature = "android", feature = "ios"))]
 mod phone_links;
 // The generated module publishes `axum_route_list`, which this app does not
 // call, and each path is built with `.into()` the router generator emits.
 #[allow(dead_code, clippy::useless_conversion)]
 mod routes;
+mod sending;
 mod sign_in;
 mod state;
 mod street_map;
@@ -47,6 +47,7 @@ pub mod theme;
 
 pub use routes::Action;
 pub use routes::AppDetail;
+pub use routes::Approve;
 pub use routes::Capture;
 pub use routes::Consent;
 pub use routes::EditAction;
@@ -146,6 +147,7 @@ impl Shared {
 		let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
 		cache.query.provide();
 		self.l10n.provide();
+		leptoskit::reactive::provide_context(state::Session(cache.state.clone()));
 		leptoskit::reactive::provide_context(cache.state.clone());
 	}
 
@@ -191,7 +193,10 @@ pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 	{
 		return route(shared, navigation);
 	}
-	let public = matches!(current_route, Route::Index | Route::Consent(_));
+	// A phone's camera opens an agent's code in the browser. That page offers
+	// the app before it asks anyone to sign in.
+	let public = matches!(current_route, Route::Index | Route::Consent(_))
+		|| (cfg!(feature = "web") && matches!(current_route, Route::Approve(_)));
 	// Every screen is someone's: their attempts, drafts, and payouts. Until
 	// the session query says who, nothing below asks the server anything.
 	let session = leptoskit::auth::client::use_auth();
@@ -236,7 +241,11 @@ pub fn route(shared: &Shared, navigation: &Navigation) -> Element {
 		let mut cache = shared.cache.lock().unwrap_or_else(PoisonError::into_inner);
 		if matches!(
 			route,
-			Route::Link(_) | Route::VerifyRequest(_) | Route::Apps | Route::AppDetail(_)
+			Route::Link(_)
+				| Route::VerifyRequest(_)
+				| Route::Approve(_)
+				| Route::Apps
+				| Route::AppDetail(_)
 		) {
 			if cache
 				.visit
@@ -257,9 +266,8 @@ pub fn route(shared: &Shared, navigation: &Navigation) -> Element {
 
 /// Points sign-in, and the operations that run as the signed-in person, at
 /// the server: the page's own origin in the browser, and in a native app the
-/// origin `VERILY_API_ORIGIN` named at build time. A debug build falls back
-/// to the kit server as the iOS Simulator and the Android emulator reach it.
-/// A release build without one says sign-in isn't available.
+/// origin `VERILY_API_ORIGIN` named at build time. A native build without one
+/// says sign-in isn't available.
 pub fn connect() {
 	let config = leptoskit::auth::client::ClientConfig::new();
 	let config = match native_origin() {
@@ -270,18 +278,17 @@ pub fn connect() {
 }
 
 /// The server a native build talks to, if any.
+///
+/// There is no local fallback: the CLI compiles the app's Wasm guest with
+/// optimizations and without debug assertions even inside a debug host, so
+/// nothing here could tell a development build from a release.
 #[must_use]
 pub fn native_origin() -> Option<&'static str> {
-	if !cfg!(feature = "native") {
-		return None;
-	}
-	option_env!("VERILY_API_ORIGIN").or(if !cfg!(debug_assertions) {
-		None
-	} else if cfg!(feature = "android") {
-		Some("http://10.0.2.2:8184")
+	if cfg!(feature = "native") {
+		option_env!("VERILY_API_ORIGIN")
 	} else {
-		Some("http://127.0.0.1:8184")
-	})
+		None
+	}
 }
 
 /// The root a test or a single render mounts, inside a reactive owner:
@@ -420,7 +427,7 @@ mod session_tests {
 
 	use super::*;
 
-	fn signed_in(id: &str) -> PublicSession {
+	pub(crate) fn signed_in(id: &str) -> PublicSession {
 		serde_json::from_value(serde_json::json!({
 			"id": id,
 			"account_id": id,
@@ -551,6 +558,7 @@ mod session_tests {
 		for target in [
 			"actions/act_123",
 			"r/req_99",
+			"approve/6f9619ff-8b86-4d01-b42d-00cf4fc964ff",
 			"link?app=demo&redirect_uri=demo://cb&state=opaque",
 		] {
 			Owner::new().with(|| {
