@@ -35,6 +35,7 @@ use verily_api::AgentConfirmation;
 use verily_api::AgentRequestOutcome;
 use verily_api::AgentRequestStatus;
 use verily_api::PhoneApproval;
+use verily_api::ReportCategory;
 use verily_app::ops::BeginAgentConfirmation;
 use verily_app::ops::ConfirmAgentRequest;
 use verily_app::ops::CreateApp;
@@ -43,6 +44,7 @@ use verily_app::ops::GetAgentRequest;
 use verily_app::ops::ListAgentRequests;
 use verily_app::ops::ListMyActions;
 use verily_app::ops::PauseAction;
+use verily_app::ops::ReportContent;
 use verily_app::ops::SaveAction;
 use verily_app::ops::UpdateApp;
 use verily_backend::ActionRow;
@@ -1025,6 +1027,19 @@ async fn an_agent_edits_publishes_pauses_and_resumes_through_the_phone() {
 		.approve(&ada, &mut iphone, &request_id(&proposed))
 		.await;
 	assert_eq!(outdated.status, AgentRequestStatus::Outdated);
+
+	// Held for a safety review: nobody is asked to confirm what can't happen.
+	let bob = world.person("bob@example.com").await;
+	let report = ReportContent {
+		target_kind: "action".into(),
+		target_id: action.clone(),
+		category: ReportCategory::DangerousActivity,
+		details: "The path is flooded and the bridge is out.".into(),
+	};
+	world.app(&bob, report).await.unwrap();
+	let resume = json!({"action_id":action, "paused":false});
+	let refusal = world.refusal(&ada, "propose_pause", resume).await;
+	assert!(refusal.contains("on hold"), "{refusal}");
 }
 
 #[tokio::test]
