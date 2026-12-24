@@ -589,9 +589,8 @@ Every verdict agrees; scores differ by at most 0.02 (the object detector on
 `cat`), well inside the 0.3 to 0.99 range creators may set. To repeat them:
 
 ```sh
-tool/install_mediapipe.sh .devlogs/mediapipe
-# On macOS the library is libmediapipe.dylib.
-export MEDIAPIPE_LIBRARY_PATH="$PWD/.devlogs/mediapipe/libmediapipe.so"
+# Prints the library's path, which ends in .so on Linux and .dylib on macOS.
+export MEDIAPIPE_LIBRARY_PATH="$(tool/install_mediapipe.sh .devlogs/mediapipe)"
 cargo test -p verily_verification --test local_check_replay -- --ignored --nocapture
 ```
 

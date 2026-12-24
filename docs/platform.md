@@ -406,7 +406,7 @@ heart of the product and the reason Apps send people here.
 | --------------------- | -------------------------------------------------------- | ------------------------------------------------------ |
 | Place check-in        | A fresh, accurate location fix                           | PostGIS radius, freshness, travel plausibility         |
 | Venue or event code   | A QR code that only exists at the place, rotating        | Server-issued, single-use, short-lived codes           |
-| Show a gesture        | Photo or short video: thumbs up, victory, open palm, …   | MP gesture recognizer on the phone, replayed on server |
+| Show a gesture        | Photo or short video: thumbs up, victory, open palm, …   | MP gesture recognizer, replayed on server              |
 | Show a thing          | Photo or short video of an object (bicycle, dog, cup, …) | MP object detector, replayed on server                 |
 | Make a sound          | Audio: clapping, whistling, a bell, a dog barking, …     | MP audio classifier, replayed on server                |
 | Do the reps           | Video of squats, press-ups, kick-ups, and nine more      | MP pose (and ball) tracking live, AI or person checks  |
