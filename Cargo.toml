@@ -58,6 +58,7 @@ leptoskit_l10n = { version = "=0.5.1", default-features = false }
 leptoskit_mcp = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_app_integrity = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_camera = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_clipboard = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_crypto = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_deep_link = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_device = { version = "=0.5.1", default-features = false }
@@ -65,6 +66,7 @@ leptoskit_plugin_device_keys = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_device_motion = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_filesystem = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_http = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_linking = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_local_authentication = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_location = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_permissions = { version = "=0.5.1", default-features = false }
@@ -75,7 +77,7 @@ leptoskit_plugin_speech = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_web_auth = { version = "=0.5.1", default-features = false }
 leptoskit_router = { version = "=0.5.1", default-features = false }
 leptoskit_rpc = { version = "=0.5.1", default-features = false }
-leptoskit_skribble = { version = "=0.5.1", default-features = false }
+leptoskit_skribble = { version = "=0.5.2", default-features = false }
 leptoskit_testing = { version = "=0.5.1", default-features = false }
 # Native hosts enable `leptoskit-host` and require a matching bridge.
 mediapipe = { package = "mediapipe_core", version = "=0.3.0", default-features = false }

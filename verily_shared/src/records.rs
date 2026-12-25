@@ -179,8 +179,24 @@ pub enum RewardProblem {
 	PayoutWalletRequired,
 	PoolNotAwaitingFunding,
 	EscrowNotFound,
+	/// The chain has the escrow, and could still drop it: it is not finalized.
+	EscrowNotFinal,
+	/// The escrow is on chain already, so there is nothing left to sign.
+	EscrowExists,
+	/// What another wallet was given to sign could still open its escrow.
+	FundingPending,
+	/// No escrow was opened, and what the wallet was given can no longer land.
+	FundingLapsed,
 	EscrowMismatch,
 	PoolEnded,
+	/// The server never saw this pool's escrow funded.
+	PoolNotFunded,
+	/// The program would still refuse to close the escrow.
+	EscrowStillOpen,
+	/// The chain still has the escrow, or its close is not finalized yet.
+	EscrowNotClosed,
+	/// The creator already took back what was left.
+	EscrowClosed,
 }
 
 /// What a local check looks for. The label and thresholds come from the server.
@@ -319,6 +335,20 @@ pub struct RewardTermsDraft {
 	pub expires_at: Timestamp,
 	#[serde(default = "seven_days")]
 	pub refund_delay_days: i64,
+}
+
+/// What the app offers and the server accepts. The escrow program has its own
+/// copy of all but the amount, which it leaves open. `verily_rewards` tests
+/// that they agree.
+impl RewardTermsDraft {
+	/// The most payouts one escrow can hold.
+	pub const MAX_PAYOUTS: u16 = 2_048;
+	/// One payout is at most 1,000,000 USDC.
+	pub const MAX_AMOUNT_PER_PAYOUT_ATOMS: i64 = 1_000_000_000_000;
+	/// Shortest refund delay, in days.
+	pub const MIN_REFUND_DELAY_DAYS: i64 = 3;
+	/// Longest refund delay, in days.
+	pub const MAX_REFUND_DELAY_DAYS: i64 = 30;
 }
 
 /// Create or save a draft. An optional [`RewardTermsDraft`] is stored by
@@ -480,6 +510,10 @@ pub struct RewardSummary {
 	pub decimals: i64,
 	pub amount_per_payout: i64,
 	pub max_payouts: i64,
+	/// `max_payouts` less every payout reserved so far, whatever `status` is.
+	/// It counts what nobody took, not what can still be won: an ended or
+	/// closed reward keeps its number and gives out no more. Only `status` and
+	/// `expires_at` say whether one is on offer.
 	pub payouts_remaining: i64,
 	pub max_wins_per_account: i64,
 	pub my_wins: i64,
@@ -597,7 +631,7 @@ pub struct RewardFundingPlan {
 }
 
 /// The unsigned `EndEarly` transaction. The server already pays only for proof
-/// it had by `expires_at`; the wallet moves the on-chain expiry to match.
+/// it had by [`Self::expires_at`]; the wallet moves the on-chain expiry to match.
 ///
 /// [`Self::unsigned_transaction`] is a base64 v0 wire transaction with the
 /// creator as fee payer and only signer.
@@ -606,7 +640,23 @@ pub struct RewardFundingPlan {
 pub struct RewardEndPlan {
 	pub pool_id: Uuid,
 	pub expires_at: Timestamp,
+	/// When the escrow lets the creator take back what is left, if they sign
+	/// now. Signing later moves it later, so read the escrow after that.
 	pub refund_after: Timestamp,
+	pub unsigned_transaction: String,
+}
+
+/// The unsigned `CloseEscrow` transaction. Building it closes nothing: the pool
+/// is closed once the finalized chain says so.
+///
+/// [`Self::unsigned_transaction`] is a base64 v0 wire transaction with the
+/// creator as fee payer and only signer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewardClosePlan {
+	pub pool_id: Uuid,
+	/// Atoms the vault held, which is what the creator gets back.
+	pub amount: i64,
 	pub unsigned_transaction: String,
 }
 

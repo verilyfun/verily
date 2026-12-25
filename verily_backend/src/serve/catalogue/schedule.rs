@@ -12,7 +12,7 @@ use verily_shared::RewardPoolStatus;
 use verily_shared::RewardTermsDraft;
 use verily_shared::Timestamp;
 
-pub(super) fn read(action: &ActionOpportunity) -> DraftSchedule {
+pub(crate) fn read(action: &ActionOpportunity) -> DraftSchedule {
 	let mut schedule = DraftSchedule {
 		recurrence: match action.recurrence {
 			ActionRecurrence::Once => DraftRecurrence::Once,
@@ -32,8 +32,9 @@ pub(super) fn read(action: &ActionOpportunity) -> DraftSchedule {
 		schedule.funding = match pool.status {
 			RewardPoolStatus::Draft => DraftFunding::Editable,
 			RewardPoolStatus::AwaitingFunding => DraftFunding::AwaitingFunding,
+			_ if super::offered_reward(action, Utc::now()).is_some() => DraftFunding::Locked,
 			RewardPoolStatus::Funded | RewardPoolStatus::Ended | RewardPoolStatus::Closed => {
-				DraftFunding::Locked
+				DraftFunding::Ended
 			}
 		};
 	}
@@ -54,7 +55,7 @@ fn instant(text: &str) -> rpc::Result<Timestamp> {
 		.map_err(|_| rpc::Error::invalid("invalidScheduleDate"))
 }
 
-pub(super) fn window(
+pub(crate) fn window(
 	schedule: &DraftSchedule,
 ) -> rpc::Result<(Option<Timestamp>, Option<Timestamp>)> {
 	if schedule.time_zone.len() > 64 || schedule.time_zone.parse::<chrono_tz::Tz>().is_err() {

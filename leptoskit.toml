@@ -60,6 +60,8 @@ plugins = [
   "recorder",
   "app-integrity",
   "web-auth",
+  "clipboard",
+  "linking",
   "mediapipe",
   "solana-wallet",
   "verily-attest",
@@ -102,7 +104,7 @@ auth = "idp"
 expose = "annotated"
 scope_visibility = "filtered"
 rate_limit_per_minute = 60
-max_body_bytes = 16384
+max_body_bytes = 65536
 apps = false
 tasks = false
 events = false

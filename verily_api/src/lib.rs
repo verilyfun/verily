@@ -10,6 +10,7 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
+pub use verily_shared::motion::MotionRule;
 
 /// Which catalogue a person is browsing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -30,6 +31,11 @@ impl ActionFilter {
 		Self::All
 	}
 }
+
+/// The most actions one catalogue read answers with.
+pub const CATALOGUE_PAGE: usize = 50;
+/// How far a Nearby search looks from the middle of its cell.
+pub const NEARBY_METERS: f64 = 25_000.0;
 
 /// A fixed 0.005° grid, about 560 m north to south. The same grid is used
 /// before sending a Nearby search and before publishing a place on the map.
@@ -102,6 +108,76 @@ pub struct ActionDetail {
 	/// Unreserved payouts at read time, if known. This does not reserve one for the viewer.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub payouts_remaining: Option<i64>,
+	/// The signed-in person created this action.
+	#[serde(default)]
+	pub viewer_is_creator: bool,
+	/// Whether the action could be started when the server answered. It explains
+	/// the page; starting still asks the server. Older answers don't have it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub availability: Option<ActionAvailability>,
+	/// RFC 3339 instant. Without one the action opens as soon as it is live.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub opens_at: Option<String>,
+	/// RFC 3339 instant. Without one the action has no closing date.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub closes_at: Option<String>,
+	/// How often one person can do it. Older answers don't say.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub recurrence: Option<DraftRecurrence>,
+	/// How it's going. Only its creator gets this, once it's published.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub uptake: Option<ActionUptake>,
+}
+
+/// How an action is going, for its creator and nobody else. Counts only: never
+/// who took part, their proof, when, or why something wasn't accepted.
+///
+/// The creator trying their own action isn't counted. It says nothing about
+/// whether people take it up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ActionUptake {
+	/// People who started, whatever came of it. Someone who does a daily action
+	/// on ten days is one person.
+	pub people_started: i64,
+	/// Attempts waiting for a decision now.
+	pub being_checked: i64,
+	/// Attempts that passed. One person can have several on a daily action.
+	pub verified: i64,
+	/// Attempts that didn't pass, unless an appeal has changed that.
+	pub not_accepted: i64,
+	/// Only when the action's reward has been funded, and also after it ends.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub payouts: Option<PayoutsTaken>,
+}
+
+/// How many of a reward's payouts have been won. A won payout stays taken
+/// while it waits for a wallet or a person.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PayoutsTaken {
+	pub taken: i64,
+	pub total: i64,
+}
+
+/// Whether an action can be started, and if not, why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionAvailability {
+	/// Only its creator sees a draft.
+	Draft,
+	NotYetOpen,
+	Open,
+	Closed,
+	/// It has every verified completion its creator asked for.
+	Full,
+	Paused,
+	Completed,
+	/// Verily is reviewing it for safety. Only its creator is told: for
+	/// everyone else it isn't found.
+	Held,
+	/// The App that confirms it is turned off, or can't be asked.
+	AppUnavailable,
 }
 
 /// One proof the action asks for.
@@ -112,6 +188,10 @@ pub struct ProofNeed {
 	pub title: String,
 	/// Fresh capture. The screen opens the shell plugin and never a library.
 	pub live: bool,
+	/// What the creator asks people to do for it, in the creator's words.
+	/// Never what the proof is checked against.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub instructions: Option<String>,
 }
 
 /// Kinds of proof an action can ask for.
@@ -337,9 +417,16 @@ pub struct DraftRow {
 	/// The draft pays a reward, so it must be funded before it goes live.
 	pub rewarded: bool,
 	pub funded: bool,
+	/// Its escrow can still hold the creator's money, whether or not the reward
+	/// is still on offer.
+	#[serde(default)]
+	pub has_escrow: bool,
 	pub live: bool,
 	#[serde(default)]
 	pub paused: bool,
+	/// How it's going, in the creator's list. A draft has nothing to say.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub uptake: Option<ActionUptake>,
 }
 
 /// A creator can describe evidence, but cannot choose a model, a live word,
@@ -454,6 +541,28 @@ pub enum CameraMovement {
 	TableTennisBounces,
 }
 
+impl CameraMovement {
+	/// The most reps anyone could finish in a recording this long. The server
+	/// refuses a higher target, and has a test that both agree.
+	#[must_use]
+	pub const fn most_in(self, seconds: u32) -> u32 {
+		let milliseconds = match self {
+			Self::Squats | Self::PressUps => 1000,
+			Self::SitUps
+			| Self::Lunges
+			| Self::LateralRaises
+			| Self::BicepsCurls
+			| Self::SideBends => 1200,
+			Self::StarJumps => 700,
+			Self::Burpees => 2500,
+			Self::HighKnees => 400,
+			Self::FootballKickUps => 350,
+			Self::TableTennisBounces => 250,
+		};
+		seconds.saturating_mul(1000) / milliseconds
+	}
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfirmationMode {
@@ -477,7 +586,18 @@ pub enum DraftFunding {
 	#[default]
 	Editable,
 	AwaitingFunding,
+	/// Funded, and on offer once the action is live.
 	Locked,
+	/// It was funded and has ended, so nobody can earn it any more.
+	Ended,
+}
+
+impl DraftFunding {
+	/// Whether the escrow was ever opened, so there's nothing left to fund.
+	#[must_use]
+	pub const fn was_funded(self) -> bool {
+		matches!(self, Self::Locked | Self::Ended)
+	}
 }
 
 /// Dates are RFC 3339 instants. The time zone sets the daily reset boundary.
@@ -494,6 +614,7 @@ pub struct DraftSchedule {
 	/// Required when the creator specifies a reward.
 	pub expires_at: Option<String>,
 	pub refund_delay_days: i64,
+	/// Verily reports this. Leave it out: funding the reward is what sets it.
 	#[serde(default)]
 	pub funding: DraftFunding,
 }
@@ -515,27 +636,70 @@ impl Default for DraftSchedule {
 	}
 }
 
+/// Where the creator's action stands. The server reports it and ignores
+/// whatever a client sends back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftStatus {
+	#[default]
+	Draft,
+	Live,
+	Paused,
+	Completed,
+}
+
+impl DraftStatus {
+	/// Only a draft can still be saved.
+	#[must_use]
+	pub const fn is_draft(&self) -> bool {
+		matches!(self, Self::Draft)
+	}
+}
+
 /// What the editor saves. Public views never expose exact coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DraftInput {
+	/// The draft to replace. Leave it out for a new action.
 	pub id: Option<String>,
+	/// The stored version Verily's own editor read. Leave it out: an agent's
+	/// edit names its revision beside the draft.
+	// The server saves over that version only, so a new draft has none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub revision: Option<i64>,
+	/// Verily reports this for an action that is no draft any more. Leave it
+	/// out: it changes nothing.
+	// Skipped for a draft, so older editors can still open one.
+	#[serde(default, skip_serializing_if = "DraftStatus::is_draft")]
+	pub status: DraftStatus,
+	/// What people see first: 1 to 128 characters of plain text.
 	pub title: String,
+	/// What to do, step by step: at most 4000 characters of plain text.
 	pub summary: String,
+	/// The name of the place, or where it can be done, such as "Anywhere".
 	pub place_name: String,
+	/// How far from the point still counts, in metres: 0 to 50000. A presence
+	/// proof needs at least 1.
 	pub radius_meters: i64,
+	/// What each verified person is paid, as a token amount such as "2.5".
+	/// Empty for no reward.
 	pub reward_amount: String,
-	/// Older editors omit this field. On edit, retain the stored schedule.
+	/// When people can do it, and a reward's payouts and end date. An agent has
+	/// to send it. Older editors omit it, and an edit then keeps the stored one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub schedule: Option<DraftSchedule>,
+	/// What people have to prove: 1 to 5 different kinds.
 	pub proofs: Vec<ProofKind>,
 	/// One rule per selected kind. Legacy clients omit the entire set.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub proof_rules: Vec<ProofRule>,
+	/// The target of a movement proof done with the phone itself.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub motion: Option<PhoneMotion>,
+	/// Degrees, with `longitude`. A presence proof needs both.
 	#[serde(default)]
 	pub latitude: Option<f64>,
+	/// Degrees, with `latitude`.
 	#[serde(default)]
 	pub longitude: Option<f64>,
 }
@@ -546,6 +710,8 @@ impl DraftInput {
 	pub fn blank() -> Self {
 		Self {
 			id: None,
+			revision: None,
+			status: DraftStatus::Draft,
 			title: String::new(),
 			summary: String::new(),
 			place_name: String::new(),
@@ -560,17 +726,329 @@ impl DraftInput {
 		}
 	}
 
-	/// A title and a place name are the minimum the editor will send.
+	/// Whether it says every term out loud, with nothing left for the server to
+	/// default or to keep from an earlier version. A person can only confirm
+	/// terms they can read, so an agent's change has to pass this.
 	#[must_use]
-	pub fn ready_to_save(&self) -> bool {
-		!self.title.trim().is_empty() && !self.place_name.trim().is_empty()
+	pub fn is_complete(&self) -> bool {
+		let rewarded = !self.reward_amount.trim().is_empty();
+		let scheduled = self
+			.schedule
+			.as_ref()
+			.is_some_and(|schedule| !rewarded || schedule.expires_at.is_some());
+		let proved = !self.proofs.is_empty()
+			&& self.proofs.len() == self.proof_rules.len()
+			&& self
+				.proofs
+				.iter()
+				.all(|kind| self.proof_rules.iter().any(|rule| rule.kind == *kind));
+		let judged = self.proof_rules.iter().all(|rule| match &rule.check {
+			ProofCheck::Media {
+				prompt,
+				local_check,
+			} => !prompt.trim().is_empty() || local_check.is_some(),
+			_ => true,
+		});
+		let aimed = !self.proofs.contains(&ProofKind::Movement) || self.motion.is_some();
+		// A status or a revision would be signed without being shown. The first
+		// does nothing, and an edit names the second beside its draft.
+		self.status.is_draft() && self.revision.is_none() && scheduled && proved && judged && aimed
 	}
+
+	/// Whether it says that its reward is funded or being funded. Only the
+	/// server knows that, so nobody can propose it.
+	#[must_use]
+	pub fn claims_funding(&self) -> bool {
+		self.schedule
+			.as_ref()
+			.is_some_and(|schedule| schedule.funding != DraftFunding::Editable)
+	}
+
+	/// The App that confirms the proof, when one does.
+	#[must_use]
+	pub fn app_id(&self) -> Option<&str> {
+		self.proof_rules.iter().find_map(|rule| match &rule.check {
+			ProofCheck::Partner { app_id, .. } => Some(app_id.as_str()),
+			_ => None,
+		})
+	}
+}
+
+/// One change an agent prepared. It does nothing until the person it was
+/// prepared for confirms it on their phone, which shows and signs this record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentChange {
+	/// Saves a new action, and publishes it when `publish` is set.
+	Create {
+		draft: DraftInput,
+		publish: bool,
+		/// The name of the App in the draft's proof. The server looks it up.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		app_name: Option<String>,
+	},
+	/// Replaces a draft, and publishes it when `publish` is set.
+	Edit {
+		action_id: String,
+		/// The revision the agent read. A newer one makes the request outdated.
+		revision: i64,
+		/// What the draft is called now, so that a new title can't hide which
+		/// draft this replaces. The server looks it up.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		current_title: Option<String>,
+		draft: DraftInput,
+		publish: bool,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		app_name: Option<String>,
+	},
+	/// Publishes a draft as it stands, shown in full.
+	Publish {
+		action_id: String,
+		revision: i64,
+		draft: DraftInput,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		app_name: Option<String>,
+	},
+	/// Stops new attempts at a published action.
+	Pause { action_id: String, title: String },
+	/// Opens a paused action again.
+	Resume { action_id: String, title: String },
+}
+
+impl AgentChange {
+	/// Reads a change from the text a phone signs.
+	///
+	/// It goes through [`serde_json::Value`] because the server's Solana
+	/// crates make serde_json keep numbers at full precision, and then a
+	/// tagged enum can't read a coordinate straight from text.
+	///
+	/// # Errors
+	///
+	/// When the text is not a change this version knows.
+	pub fn from_json(text: &str) -> serde_json::Result<Self> {
+		serde_json::from_str::<serde_json::Value>(text).and_then(serde_json::from_value)
+	}
+
+	/// The title of the action this changes, as it will read afterwards.
+	#[must_use]
+	pub fn title(&self) -> &str {
+		match self {
+			Self::Create { draft, .. } | Self::Edit { draft, .. } | Self::Publish { draft, .. } => {
+				&draft.title
+			}
+			Self::Pause { title, .. } | Self::Resume { title, .. } => title,
+		}
+	}
+
+	/// The existing action this changes, if it isn't a new one.
+	#[must_use]
+	pub const fn action_id(&self) -> Option<&String> {
+		match self {
+			Self::Create { .. } => None,
+			Self::Edit { action_id, .. }
+			| Self::Publish { action_id, .. }
+			| Self::Pause { action_id, .. }
+			| Self::Resume { action_id, .. } => Some(action_id),
+		}
+	}
+
+	/// Fills in what the server knows about the action this changes: the id as
+	/// the server writes it, and what the action is called now.
+	pub fn set_action(&mut self, id: String, now_called: String) {
+		match self {
+			Self::Create { .. } => {}
+			Self::Edit {
+				action_id,
+				current_title,
+				..
+			} => {
+				*action_id = id;
+				*current_title = Some(now_called);
+			}
+			Self::Publish { action_id, .. } => *action_id = id,
+			Self::Pause { action_id, title } | Self::Resume { action_id, title } => {
+				*action_id = id;
+				*title = now_called;
+			}
+		}
+	}
+
+	/// The action as it will read afterwards, when the change carries one.
+	#[must_use]
+	pub const fn draft(&self) -> Option<&DraftInput> {
+		match self {
+			Self::Create { draft, .. } | Self::Edit { draft, .. } | Self::Publish { draft, .. } => {
+				Some(draft)
+			}
+			Self::Pause { .. } | Self::Resume { .. } => None,
+		}
+	}
+
+	/// The name of the App that confirms the proof, when one does.
+	#[must_use]
+	pub fn app_name(&self) -> Option<&str> {
+		match self {
+			Self::Create { app_name, .. }
+			| Self::Edit { app_name, .. }
+			| Self::Publish { app_name, .. } => app_name.as_deref(),
+			Self::Pause { .. } | Self::Resume { .. } => None,
+		}
+	}
+
+	/// Names the App in the draft, so the person reads a name and not an id.
+	pub fn set_app_name(&mut self, name: Option<String>) {
+		match self {
+			Self::Create { app_name, .. }
+			| Self::Edit { app_name, .. }
+			| Self::Publish { app_name, .. } => *app_name = name,
+			Self::Pause { .. } | Self::Resume { .. } => {}
+		}
+	}
+
+	/// Whether a phone can show everything that confirming it would do. The
+	/// server refuses a change that fails this, and a phone won't sign it.
+	#[must_use]
+	pub fn is_complete(&self) -> bool {
+		let named = |name: Option<&str>| name.is_some_and(|name| !name.trim().is_empty());
+		let says_what_it_replaces = match self {
+			Self::Edit { current_title, .. } => named(current_title.as_deref()),
+			_ => true,
+		};
+		says_what_it_replaces
+			&& self.has_every_term()
+			&& self
+				.draft()
+				.is_none_or(|draft| draft.app_id().is_none() || named(self.app_name()))
+	}
+
+	/// The part of [`is_complete`](Self::is_complete) that is up to the agent.
+	/// The names are the server's to fill in.
+	#[must_use]
+	pub fn has_every_term(&self) -> bool {
+		match self {
+			Self::Create { draft, .. } | Self::Edit { draft, .. } => {
+				draft.is_complete() && !draft.claims_funding()
+			}
+			// The server read this one, and says how far its funding is.
+			Self::Publish { draft, .. } => draft.is_complete(),
+			Self::Pause { .. } | Self::Resume { .. } => true,
+		}
+	}
+
+	/// Whether confirming it can put the action in front of other people.
+	#[must_use]
+	pub const fn goes_live(&self) -> bool {
+		match self {
+			Self::Create { publish, .. } | Self::Edit { publish, .. } => *publish,
+			Self::Publish { .. } | Self::Resume { .. } => true,
+			Self::Pause { .. } => false,
+		}
+	}
+}
+
+/// Where one agent request stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRequestStatus {
+	/// Waiting for the person's phone.
+	Waiting,
+	Confirmed,
+	Declined,
+	/// The agent took it back.
+	Withdrawn,
+	/// The action changed, or its reward ended, after the agent asked.
+	Outdated,
+	/// Nobody confirmed it in time.
+	Expired,
+}
+
+/// What confirming a request did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRequestOutcome {
+	/// Saved as a draft nobody else can see.
+	Saved,
+	/// Live on Verily.
+	Published,
+	/// Saved as a draft. The person funds its reward from their wallet, and
+	/// then it still has to be published.
+	NeedsFunding,
+	Paused,
+	Resumed,
+}
+
+/// One agent request as the person it was prepared for sees it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentRequestView {
+	pub id: String,
+	/// The name the agent registered with. Verily has not checked it.
+	pub agent_name: String,
+	pub status: AgentRequestStatus,
+	/// What the change calls its action.
+	pub title: String,
+	/// The change, or nothing when it is of a kind this build doesn't know. An
+	/// installed app can be older than the server, and one such request must
+	/// not hide the others or keep the app from asking for an update.
+	#[serde(default, deserialize_with = "if_known")]
+	pub change: Option<AgentChange>,
+	/// The action it changes, or the one it made.
+	pub action_id: Option<String>,
+	/// What confirming it did, with the same exception.
+	#[serde(default, deserialize_with = "if_known")]
+	pub outcome: Option<AgentRequestOutcome>,
+	/// Whether it is outdated because the draft's reward has ended, and the
+	/// person can still publish the draft without one. A list leaves it out.
+	#[serde(default)]
+	pub reward_ended: bool,
+	pub created_at_unix: i64,
+	pub expires_at_unix: i64,
+}
+
+fn if_known<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+	T: serde::de::DeserializeOwned,
+{
+	serde_json::Value::deserialize(deserializer).map(|value| serde_json::from_value(value).ok())
+}
+
+/// What a phone needs to confirm one request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentConfirmation {
+	pub request_id: String,
+	/// Good for one confirmation, for ten minutes.
+	pub challenge: String,
+	/// The [`AgentChange`] exactly as it is signed. The phone shows what it
+	/// parses from this text, never a separate copy.
+	pub change_json: String,
+}
+
+/// A phone's proof that the person confirmed one request on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "platform", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PhoneApproval {
+	Android {
+		/// The approval key's certificates, leaf first, as base64 DER.
+		certificate_chain: Vec<String>,
+		/// IEEE P1363 signature over the approval, as base64.
+		signature: String,
+		#[serde(default)]
+		integrity_token: Option<String>,
+	},
+	Ios {
+		/// The App Attest key registered to this account.
+		key_id: String,
+		/// The App Attest assertion over the approval, as base64.
+		assertion: String,
+	},
 }
 
 /// The server's answer after a save.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DraftSaved {
 	pub id: String,
+	/// The version that is stored now, for the next save, publish or funding.
+	pub revision: i64,
 }
 
 /// Publish is live only when the server says the escrow was funded on chain.
@@ -625,7 +1103,7 @@ impl PhoneMotion {
 
 /// The capture window `beginCapture` returns. `challenge` binds the signature.
 /// The screen shows `spoken_word` and does not show `challenge`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CaptureWindow {
 	pub attempt_id: String,
 	pub requirement_id: String,
@@ -638,12 +1116,41 @@ pub struct CaptureWindow {
 	/// Recording time including sampling margin, bounded by the stored rule.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub motion_duration_ms: Option<u32>,
+	/// What the movement is measured against, so that the phone can tell
+	/// someone to try again before it sends one that can't count. The server
+	/// measures it again.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(with = "Option<serde_json::Value>")]
+	pub motion_rule: Option<MotionRule>,
 	/// Stored movement's camelCase name for live video coaching. Older
 	/// clients can still record when they don't recognize the movement.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub movement_kind: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub target_repetitions: Option<u32>,
+	/// How long a video or sound recording may run.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub recording: Option<RecordingLimits>,
+	/// Set when this window's proof is already stored, such as after the app
+	/// closed before finishing. No sensor opens for it again.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stored: Option<StoredProof>,
+}
+
+/// The shortest and longest recording a requirement takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordingLimits {
+	pub min_seconds: u32,
+	pub max_seconds: u32,
+}
+
+/// Proof the server holds for an attempt that is not finished.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoredProof {
+	pub digest_hex: String,
+	/// Whether the phone that captured it still has to sign `digest_hex`.
+	/// Otherwise only the attempt is left to complete.
+	pub needs_signature: bool,
 }
 
 /// The spoken word for this window, from the server's list.
@@ -740,6 +1247,9 @@ pub struct QrChallengeView {
 	pub expires_at_unix: i64,
 }
 
+/// How long an upload may start on the address it was given.
+pub const UPLOAD_ADDRESS_SECONDS: u32 = 5 * 60;
+
 /// Presigned private upload target returned by `request_media_upload`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MediaUploadPlan {
@@ -791,6 +1301,51 @@ pub struct RewardPoolStatusView {
 	pub escrow_address: Option<String>,
 	pub funding_signature: Option<String>,
 	pub funded: bool,
+}
+
+/// Where a creator's escrow stands. Each stage offers at most one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RewardEscrowStage {
+	/// Nothing is locked: the action has no reward, or one that still waits for
+	/// its funding.
+	NotFunded,
+	/// People can still earn it. `end_reward_early` is possible.
+	Running,
+	/// The reward ended here, and the escrow has not: the creator's wallet has
+	/// not signed that. `end_reward_early` returns the transaction again.
+	EndUnsigned,
+	/// It ended, and the money comes back from `returnable_from_unix`.
+	Ended,
+	/// `prepare_reward_close` is possible now.
+	Returnable,
+	/// The creator took the money back, and `confirm_reward_close` records it.
+	ClosedOnChain,
+	/// The creator took the money back.
+	Closed,
+}
+
+/// An amount of the reward's token: whole atoms, and as people read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RewardAmount {
+	pub atoms: i64,
+	pub label: String,
+}
+
+/// What the creator's escrow holds, read from the chain. Only for its creator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RewardEscrowView {
+	pub stage: RewardEscrowStage,
+	/// Everything still in the escrow: `owed` and `returning` together.
+	pub in_escrow: RewardAmount,
+	/// Reserved for people who earned it, or on its way to them.
+	pub owed: RewardAmount,
+	/// What comes back if nobody else earns any of it.
+	pub returning: RewardAmount,
+	/// When the creator can take back what is left, while that is still ahead.
+	pub returnable_from_unix: Option<i64>,
+	/// The wallet that funded the escrow. Only it can end or close it.
+	pub creator_wallet: Option<String>,
 }
 
 /// Chain funding parameters returned for wallet signing.
@@ -1117,14 +1672,86 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn older_funded_actions_have_unknown_availability() {
-		let detail: ActionDetail = serde_json::from_value(serde_json::json!({
-			"id": "river", "title": "River", "summary": "", "creator": "Verily",
-			"place_name": "", "radius_meters": 0, "proofs": [],
-			"reward_label": "2 USDC", "rewarded": true, "funded": true
-		}))
+	fn an_older_build_still_reads_a_request_of_a_newer_kind() {
+		let request = |change: serde_json::Value, outcome: &str| {
+			serde_json::json!({
+				"id":"one", "agent_name":"Claude", "status":"confirmed", "title":"Fill a bag",
+				"change":change, "action_id":"act", "outcome":outcome,
+				"created_at_unix":0, "expires_at_unix":1
+			})
+		};
+		let known = serde_json::json!({"kind":"pause", "action_id":"act", "title":"Fill a bag"});
+		let requests: Vec<AgentRequestView> = serde_json::from_value(serde_json::json!([
+			request(
+				serde_json::json!({"kind":"transfer", "to":"someone"}),
+				"transferred"
+			),
+			request(known, "paused"),
+		]))
 		.unwrap();
+		assert_eq!(requests[0].title, "Fill a bag");
+		assert_eq!((&requests[0].change, requests[0].outcome), (&None, None));
+		assert_eq!(requests[1].outcome, Some(AgentRequestOutcome::Paused));
+		assert!(matches!(
+			requests[1].change,
+			Some(AgentChange::Pause { .. })
+		));
+	}
+
+	#[test]
+	fn the_server_names_the_action_a_change_is_about() {
+		let pause = |id: &str, title: &str| AgentChange::Pause {
+			action_id: id.into(),
+			title: title.into(),
+		};
+		let mut change = pause("ACT", "First words");
+		change.set_action("act".into(), "Better words".into());
+		assert_eq!(change, pause("act", "Better words"));
+	}
+
+	#[test]
+	fn older_action_answers_still_parse_and_say_nothing_they_do_not_know() {
+		let old = serde_json::json!({
+			"id": "river", "title": "River", "summary": "", "creator": "Verily",
+			"place_name": "", "radius_meters": 0,
+			"proofs": [{"id": "photo", "kind": "photo", "title": "Photo", "live": true}],
+			"reward_label": "2 USDC", "rewarded": true, "funded": true
+		});
+		let detail: ActionDetail = serde_json::from_value(old.clone()).unwrap();
 		assert_eq!(detail.payouts_remaining, None);
+		assert_eq!(detail.proofs[0].instructions, None);
+		assert_eq!(detail.availability, None);
+		assert_eq!((&detail.opens_at, &detail.closes_at), (&None, &None));
+		assert_eq!(detail.recurrence, None);
+		assert_eq!(detail.uptake, None);
+		assert!(!detail.viewer_is_creator);
+
+		// Every field an older client reads keeps its name and value.
+		let new = serde_json::to_value(&detail).unwrap();
+		for (field, value) in old.as_object().unwrap() {
+			assert_eq!(&new[field], value, "{field}");
+		}
+	}
+
+	#[test]
+	fn an_older_row_has_no_uptake_or_escrow_and_a_missing_count_is_zero() {
+		let mut row = serde_json::json!({
+			"id": "river", "title": "River", "rewarded": false, "funded": false, "live": true
+		});
+		let old: DraftRow = serde_json::from_value(row.clone()).unwrap();
+		assert_eq!(old.uptake, None);
+		assert!(!old.has_escrow);
+		assert!(serde_json::to_value(&old).unwrap().get("uptake").is_none());
+
+		row["uptake"] = serde_json::json!({"people_started": 2, "later": true});
+		let new: DraftRow = serde_json::from_value(row).unwrap();
+		assert_eq!(
+			new.uptake,
+			Some(ActionUptake {
+				people_started: 2,
+				..ActionUptake::default()
+			})
+		);
 	}
 
 	#[test]
@@ -1172,6 +1799,29 @@ mod tests {
 			serde_json::json!({"kind":"phone_toss","repetitions":1}),
 		] {
 			assert!(serde_json::from_value::<PhoneMotion>(invalid).is_err());
+		}
+	}
+
+	#[test]
+	fn a_draft_keeps_its_older_shape_and_a_published_action_says_where_it_stands() {
+		let json = serde_json::to_value(DraftInput::blank()).unwrap();
+		assert!(json.get("status").is_none());
+		assert_eq!(
+			serde_json::from_value::<DraftInput>(json).unwrap().status,
+			DraftStatus::Draft
+		);
+		for (status, name) in [
+			(DraftStatus::Live, "live"),
+			(DraftStatus::Paused, "paused"),
+			(DraftStatus::Completed, "completed"),
+		] {
+			let draft = DraftInput {
+				status,
+				..DraftInput::blank()
+			};
+			let json = serde_json::to_value(&draft).unwrap();
+			assert_eq!(json["status"], name);
+			assert_eq!(serde_json::from_value::<DraftInput>(json).unwrap(), draft);
 		}
 	}
 

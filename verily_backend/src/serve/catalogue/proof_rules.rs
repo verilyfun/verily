@@ -320,7 +320,7 @@ pub(super) fn build(
 
 /// Check again at publication and resume. An App can be disabled or lose
 /// its webhook after the creator saved the draft.
-pub(super) async fn authorize_app(
+pub(crate) async fn authorize_app(
 	connection: &impl Read,
 	creator: Id<AuthAccount>,
 	app_id: Option<Uuid>,
@@ -348,7 +348,7 @@ pub(super) async fn authorize_app(
 	Ok(())
 }
 
-pub(super) async fn authorize_stored(
+pub(crate) async fn authorize_stored(
 	connection: &impl Read,
 	creator: Id<AuthAccount>,
 	action: &super::ActionRow,
@@ -495,6 +495,33 @@ mod tests {
 			req.verification_prompt,
 			Some(movement::verification_prompt(MovementKind::Burpees, 10).unwrap())
 		);
+	}
+
+	#[test]
+	fn the_editor_and_the_server_agree_on_how_many_reps_fit() {
+		use CameraMovement::*;
+		for movement in [
+			Squats,
+			PressUps,
+			SitUps,
+			Lunges,
+			StarJumps,
+			Burpees,
+			HighKnees,
+			LateralRaises,
+			BicepsCurls,
+			SideBends,
+			FootballKickUps,
+			TableTennisBounces,
+		] {
+			let (_, verifier) = movement_kinds(movement);
+			for seconds in [3, 7, 10, 60] {
+				let most = movement.most_in(seconds);
+				let fits = |reps| movement::validate_target(verifier, Some(reps), seconds).is_ok();
+				assert!(fits(most), "{movement:?} {seconds}");
+				assert!(!fits(most + 1), "{movement:?} {seconds}");
+			}
+		}
 	}
 
 	#[test]

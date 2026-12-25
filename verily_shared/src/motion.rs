@@ -3,32 +3,51 @@
 //! Client repetition counts are never trusted as proof: the server validates
 //! and re-analyzes the bounded monotonic gyroscope + accelerometer trace.
 
+use crate::EvidenceDecisionStatus;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use verily_shared::EvidenceDecisionStatus;
 
+/// Fewer samples than this say nothing.
 pub const MINIMUM_SAMPLES: usize = 10;
+/// The most samples a trace may hold.
 pub const MAXIMUM_SAMPLES: usize = 1000;
+/// The longest a trace may run.
 pub const MAXIMUM_DURATION_SECONDS: u32 = 30;
+/// A longer pause between two samples is a gap in the trace.
 pub const MAXIMUM_SAMPLE_GAP_MICROS: i64 = 250_000;
+/// Faster than any phone turns, in radians per second.
 pub const MAXIMUM_GYROSCOPE_MAGNITUDE: f64 = 100.0;
+/// Harder than any phone is moved, in metres per second squared.
 pub const MAXIMUM_ACCELERATION_MAGNITUDE: f64 = 200.0;
+/// The most repetitions a rule may ask for.
 pub const MAXIMUM_RULE_REPETITIONS: u32 = 20;
+/// The fastest turn a rule may allow, in radians per second.
 pub const MAXIMUM_RULE_ANGULAR_SPEED: f64 = 25.0;
+/// The longest fall a rule may allow, so that nobody throws a phone high.
 pub const MAXIMUM_RULE_FREE_FALL_MS: u32 = 700;
+/// The hardest movement a rule may allow, in metres per second squared.
 pub const MAXIMUM_RULE_PEAK_ACCELERATION: f64 = 60.0;
+/// The softest launch and catch a toss may count.
 pub const MINIMUM_PHONE_TOSS_PEAK_ACCELERATION: f64 = 8.0;
+/// The most a phone may turn while a rule still calls it steady.
 pub const MAXIMUM_STILLNESS_ANGULAR_SPEED: f64 = 2.0;
+/// Slower turning than this is sensor noise, in radians per second.
 pub const ROTATION_DEADBAND: f64 = 0.35;
+/// Below this acceleration a phone is falling.
 pub const FREE_FALL_ACCELERATION: f64 = 3.0;
+/// How close to the fall the launch and the catch have to be.
 pub const TOSS_IMPULSE_WINDOW_MICROS: i64 = 600_000;
+/// Two peaks closer together than this are one.
 pub const SHAKE_PEAK_SEPARATION_MICROS: i64 = 120_000;
 
 /// Legacy hold structure kept for callers without a raw motion trace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MotionHold {
+	/// What to record for the proof.
 	pub status: EvidenceDecisionStatus,
+	/// Why, as a stable code.
 	pub reason_code: &'static str,
+	/// Why, for whoever reviews it.
 	pub summary: &'static str,
 }
 
@@ -52,9 +71,13 @@ pub fn hold_for_review(_client_repetitions: u32) -> MotionHold {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MotionActionType {
+	/// A low toss that is caught again.
 	PhoneToss,
+	/// Full turns around one axis.
 	Rotation,
+	/// Back and forth along one axis.
 	Shake,
+	/// Holding the phone steady.
 	Stillness,
 }
 
@@ -62,25 +85,37 @@ pub enum MotionActionType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MotionAxis {
+	/// Around the line out of the screen, like a steering wheel.
 	Yaw,
+	/// Around the short edge.
 	Pitch,
+	/// Around the long edge.
 	Roll,
+	/// Whichever way the phone moves.
 	Any,
 }
 
 /// One bounded monotonic gyroscope + accelerometer sample.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MotionSample {
+	/// Time since the first sample.
 	pub elapsed_microseconds: i64,
+	/// Turning around the short edge, in radians per second.
 	pub gyroscope_x: f64,
+	/// Turning around the long edge, in radians per second.
 	pub gyroscope_y: f64,
+	/// Turning in the plane of the screen, in radians per second.
 	pub gyroscope_z: f64,
+	/// Along the short edge, in metres per second squared.
 	pub acceleration_x: f64,
+	/// Along the long edge, in metres per second squared.
 	pub acceleration_y: f64,
+	/// Out of the screen, in metres per second squared.
 	pub acceleration_z: f64,
 }
 
 impl MotionSample {
+	/// The whole numbers that a trace is written and hashed with.
 	pub fn to_canonical_values(&self) -> Result<[i64; 7], MotionError> {
 		Ok([
 			self.elapsed_microseconds,
@@ -93,6 +128,7 @@ impl MotionSample {
 		])
 	}
 
+	/// Reads back what [`Self::to_canonical_values`] wrote.
 	pub fn from_canonical_values(values: [i64; 7]) -> Self {
 		Self {
 			elapsed_microseconds: values[0],
@@ -109,39 +145,64 @@ impl MotionSample {
 /// Creator-authored motion thresholds validated by the server.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MotionRule {
+	/// Which movement counts.
 	pub kind: MotionActionType,
+	/// Around or along which axis.
 	pub axis: MotionAxis,
+	/// How many complete movements it takes.
 	pub target_repetitions: u32,
+	/// The shortest trace that counts.
 	pub minimum_duration_seconds: u32,
+	/// The longest trace that counts.
 	pub maximum_duration_seconds: u32,
+	/// A turn has to be at least this fast once.
 	pub minimum_angular_speed_radians_per_second: f64,
+	/// And never faster than this.
 	pub maximum_angular_speed_radians_per_second: f64,
+	/// The share of the turning that has to be around `axis`.
 	pub minimum_axis_dominance: f64,
+	/// The shortest toss that counts.
 	pub minimum_free_fall_milliseconds: u32,
+	/// The longest toss that counts.
 	pub maximum_free_fall_milliseconds: u32,
+	/// How hard a shake, a launch or a catch has to be.
 	pub minimum_peak_acceleration_meters_per_second_squared: f64,
+	/// And no harder than this.
 	pub maximum_peak_acceleration_meters_per_second_squared: f64,
 }
 
 /// Privacy-safe deterministic analysis outcome.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MotionAnalysis {
+	/// Whether the movement meets the rule.
 	pub accepted: bool,
+	/// Why, as a stable code.
 	pub reason_code: &'static str,
+	/// How much of the target was reached, from 0 to 1.
 	pub score: f64,
+	/// How many samples were read.
 	pub sample_count: usize,
+	/// How long the trace ran.
 	pub duration_milliseconds: u32,
+	/// Complete movements found.
 	pub repetition_count: u32,
+	/// The fastest turn.
 	pub peak_angular_speed_radians_per_second: f64,
+	/// The hardest movement.
 	pub peak_acceleration_meters_per_second_squared: f64,
+	/// The share of the turning around the axis of the rule.
 	pub axis_dominance: f64,
+	/// The longest fall.
 	pub free_fall_milliseconds: u32,
 }
 
+/// Why a trace could not be measured.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MotionError {
+	/// The rule itself makes no sense.
 	#[error("{0}")]
 	InvalidRule(&'static str),
+	/// The trace is not one that a phone writes.
 	#[error("{0}")]
 	InvalidTrace(&'static str),
 }
@@ -800,9 +861,16 @@ mod tests {
 		let json = canonical_motion_trace_json(&steady).unwrap();
 		let parsed = parse_canonical_trace_json(&json).unwrap();
 		assert_eq!(parsed.len(), steady.len());
-		assert_eq!(
-			motion_trace_sha256(&steady).unwrap(),
-			motion_trace_sha256(&parsed).unwrap()
-		);
+		let digest = motion_trace_sha256(&steady).unwrap();
+		assert_eq!(motion_trace_sha256(&parsed).unwrap(), digest);
+
+		// The phone works out the same digest, however it wrote the trace.
+		let trace: serde_json::Value = serde_json::from_str(&json).unwrap();
+		let spaced = format!("{{ \"samples\": {}, \"version\": 1 }}", trace["samples"]);
+		for written in [json, spaced] {
+			let on_phone = crate::motion_trace_digest(&written);
+			assert_eq!(on_phone.as_deref(), Some(digest.as_str()));
+		}
+		assert_eq!(crate::motion_trace_digest("{}"), None);
 	}
 }

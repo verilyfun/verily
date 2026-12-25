@@ -5,6 +5,7 @@
 //! endpoint, and evaluates the decrypted payload against Verily's policy.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -20,6 +21,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::Sha256;
 
+use crate::ProviderFuture;
 use crate::asn1::hex_lower;
 use crate::key_attestation::VERILY_ANDROID_PACKAGE_NAME;
 
@@ -41,22 +43,41 @@ pub struct DeviceIntegrityVerdict {
 }
 
 impl DeviceIntegrityVerdict {
-	pub const fn unavailable() -> Self {
+	const fn untrusted(reason_code: &'static str) -> Self {
 		Self {
 			trusted: false,
-			reason_code: "device_integrity_unavailable",
+			reason_code,
 			provider: "google-play-integrity",
 			review_reason_code: None,
 		}
 	}
 
+	pub const fn unavailable() -> Self {
+		Self::untrusted("device_integrity_unavailable")
+	}
+
 	pub const fn invalid() -> Self {
-		Self {
-			trusted: false,
-			reason_code: "device_integrity_invalid",
-			provider: "google-play-integrity",
-			review_reason_code: None,
-		}
+		Self::untrusted("device_integrity_invalid")
+	}
+
+	/// Google gave no judgment of this app and phone, which another token may
+	/// bring.
+	pub fn is_undecided(&self) -> bool {
+		matches!(
+			self.reason_code,
+			"device_integrity_unavailable" | "app_integrity_not_evaluated"
+		)
+	}
+
+	/// Google judged this app and phone, and they fall short. An unavailable
+	/// or unusable token says nothing about the phone, so it is not a refusal.
+	pub fn refuses_device(&self) -> bool {
+		matches!(
+			self.reason_code,
+			"app_integrity_not_recognised"
+				| "device_integrity_not_met"
+				| "device_integrity_not_strong"
+		)
 	}
 }
 
@@ -92,22 +113,18 @@ pub fn evaluate_google_play_integrity_payload(
 	}
 
 	let app_integrity = payload.get("appIntegrity").and_then(Value::as_object);
-	let app_recognized = app_integrity
+	let app = app_integrity
 		.and_then(|a| a.get("appRecognitionVerdict"))
-		.and_then(Value::as_str)
-		== Some("PLAY_RECOGNIZED");
+		.and_then(Value::as_str);
 	let cert_ok = signing_certificate_digests.is_empty()
 		|| signed_with_release_certificate(
 			app_integrity.and_then(|a| a.get("certificateSha256Digest")),
 			signing_certificate_digests,
 		);
-	if !app_recognized || !cert_ok {
-		return DeviceIntegrityVerdict {
-			trusted: false,
-			reason_code: "app_integrity_not_recognised",
-			provider: "google-play-integrity",
-			review_reason_code: None,
-		};
+	// Google leaves the certificate out when it did not evaluate the app.
+	let not_evaluated = app == Some("UNEVALUATED");
+	if !not_evaluated && (app != Some("PLAY_RECOGNIZED") || !cert_ok) {
+		return DeviceIntegrityVerdict::untrusted("app_integrity_not_recognised");
 	}
 
 	let device_integrity = payload.get("deviceIntegrity").and_then(Value::as_object);
@@ -117,21 +134,16 @@ pub fn evaluate_google_play_integrity_payload(
 		.map(|arr| arr.iter().filter_map(Value::as_str).collect())
 		.unwrap_or_default();
 	if !labels.contains("MEETS_DEVICE_INTEGRITY") {
-		return DeviceIntegrityVerdict {
-			trusted: false,
-			reason_code: "device_integrity_not_met",
-			provider: "google-play-integrity",
-			review_reason_code: None,
-		};
+		return DeviceIntegrityVerdict::untrusted("device_integrity_not_met");
+	}
+	// Google trusts the phone and says nothing against the app. The labels a
+	// recognised app would add, strong integrity included, may be missing too.
+	if not_evaluated {
+		return DeviceIntegrityVerdict::untrusted("app_integrity_not_evaluated");
 	}
 	let strong = labels.contains("MEETS_STRONG_INTEGRITY");
 	if require_strong_integrity && !strong {
-		return DeviceIntegrityVerdict {
-			trusted: false,
-			reason_code: "device_integrity_not_strong",
-			provider: "google-play-integrity",
-			review_reason_code: None,
-		};
+		return DeviceIntegrityVerdict::untrusted("device_integrity_not_strong");
 	}
 
 	let risky_app = payload
@@ -236,19 +248,34 @@ pub fn google_service_account_jwt(
 	))
 }
 
+/// Why Google returned no payload for a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrityDecodeError {
+	/// Not configured, unreachable, or Google refused the request.
+	Unavailable,
+	/// Google answered with something that is not a decoded token.
+	Invalid,
+}
+
+/// Decrypts an integrity token through Google. Only [`HttpIntegrityDecoder`]
+/// reaches Google; tests answer for it. The payload is not judged here:
+/// [`evaluate_google_play_integrity_payload`] does that.
+pub trait IntegrityDecoder: Send + Sync {
+	fn decode<'a>(
+		&'a self,
+		token: &'a str,
+		now: DateTime<Utc>,
+	) -> ProviderFuture<'a, Result<Value, IntegrityDecodeError>>;
+}
+
 /// Live Google Play Integrity client calling `decodeIntegrityToken`.
-#[derive(Clone)]
-pub struct GooglePlayIntegrityVerifier {
+pub struct HttpIntegrityDecoder {
 	service_account_json: Option<String>,
-	signing_certificate_digests: HashSet<String>,
 	client: reqwest::Client,
 }
 
-impl GooglePlayIntegrityVerifier {
-	pub fn new(
-		service_account_json: Option<String>,
-		signing_certificate_digests: HashSet<String>,
-	) -> Self {
+impl HttpIntegrityDecoder {
+	pub fn new(service_account_json: Option<String>) -> Self {
 		let client = reqwest::Client::builder()
 			.timeout(Duration::from_secs(10))
 			.redirect(reqwest::redirect::Policy::none())
@@ -256,15 +283,102 @@ impl GooglePlayIntegrityVerifier {
 			.expect("reqwest client builds");
 		Self {
 			service_account_json,
-			signing_certificate_digests,
 			client,
 		}
 	}
 
-	pub fn is_configured(&self) -> bool {
-		self.service_account_json
+	async fn access_token(&self, now: DateTime<Utc>) -> Option<String> {
+		let raw = self
+			.service_account_json
 			.as_deref()
-			.is_some_and(|s| !s.trim().is_empty())
+			.map(str::trim)
+			.filter(|s| !s.is_empty())?;
+		let account = serde_json::from_str::<GoogleServiceAccount>(raw).ok()?;
+		let assertion = google_service_account_jwt(&account, PLAY_INTEGRITY_SCOPE, now).ok()?;
+		let token_uri = account
+			.token_uri
+			.as_deref()
+			.filter(|s| !s.trim().is_empty())
+			.unwrap_or(GOOGLE_TOKEN_URI);
+		let response = self
+			.client
+			.post(token_uri)
+			.form(&[
+				("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+				("assertion", assertion.as_str()),
+			])
+			.send()
+			.await
+			.ok()
+			.filter(|response| response.status().is_success())?;
+		let body = response.json::<Value>().await.ok()?;
+		body.get("access_token")
+			.and_then(Value::as_str)
+			.map(str::to_owned)
+	}
+}
+
+impl IntegrityDecoder for HttpIntegrityDecoder {
+	fn decode<'a>(
+		&'a self,
+		token: &'a str,
+		now: DateTime<Utc>,
+	) -> ProviderFuture<'a, Result<Value, IntegrityDecodeError>> {
+		Box::pin(async move {
+			let access_token = self
+				.access_token(now)
+				.await
+				.ok_or(IntegrityDecodeError::Unavailable)?;
+			let url = format!(
+				"https://playintegrity.googleapis.com/v1/{VERILY_ANDROID_PACKAGE_NAME}:decodeIntegrityToken"
+			);
+			let response = self
+				.client
+				.post(url)
+				.bearer_auth(access_token)
+				.json(&serde_json::json!({ "integrity_token": token }))
+				.send()
+				.await
+				.ok()
+				.filter(|response| response.status().is_success())
+				.ok_or(IntegrityDecodeError::Unavailable)?;
+			let mut body = response
+				.json::<Value>()
+				.await
+				.map_err(|_| IntegrityDecodeError::Invalid)?;
+			body.get_mut("tokenPayloadExternal")
+				.map(Value::take)
+				.ok_or(IntegrityDecodeError::Invalid)
+		})
+	}
+}
+
+/// Asks Google to decode a token, then holds the payload to Verily's policy.
+#[derive(Clone)]
+pub struct GooglePlayIntegrityVerifier {
+	decoder: Arc<dyn IntegrityDecoder>,
+	signing_certificate_digests: HashSet<String>,
+}
+
+impl GooglePlayIntegrityVerifier {
+	pub fn new(
+		service_account_json: Option<String>,
+		signing_certificate_digests: HashSet<String>,
+	) -> Self {
+		Self::with_decoder(
+			Arc::new(HttpIntegrityDecoder::new(service_account_json)),
+			signing_certificate_digests,
+		)
+	}
+
+	pub fn with_decoder(
+		decoder: Arc<dyn IntegrityDecoder>,
+		signing_certificate_digests: HashSet<String>,
+	) -> Self {
+		Self {
+			decoder,
+			signing_certificate_digests,
+		}
 	}
 
 	pub async fn verify(
@@ -274,76 +388,17 @@ impl GooglePlayIntegrityVerifier {
 		now: DateTime<Utc>,
 		require_strong_integrity: bool,
 	) -> DeviceIntegrityVerdict {
-		let Some(raw) = self
-			.service_account_json
-			.as_deref()
-			.map(str::trim)
-			.filter(|s| !s.is_empty())
-		else {
-			return DeviceIntegrityVerdict::unavailable();
-		};
-		let Ok(account) = serde_json::from_str::<GoogleServiceAccount>(raw) else {
-			return DeviceIntegrityVerdict::unavailable();
-		};
-		let Ok(assertion) = google_service_account_jwt(&account, PLAY_INTEGRITY_SCOPE, now) else {
-			return DeviceIntegrityVerdict::unavailable();
-		};
-		let token_uri = account
-			.token_uri
-			.as_deref()
-			.filter(|s| !s.trim().is_empty())
-			.unwrap_or(GOOGLE_TOKEN_URI);
-		let token_res = self
-			.client
-			.post(token_uri)
-			.form(&[
-				("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-				("assertion", assertion.as_str()),
-			])
-			.send()
-			.await;
-		let Ok(token_res) = token_res else {
-			return DeviceIntegrityVerdict::unavailable();
-		};
-		if !token_res.status().is_success() {
-			return DeviceIntegrityVerdict::unavailable();
+		match self.decoder.decode(token, now).await {
+			Ok(payload) => evaluate_google_play_integrity_payload(
+				&payload,
+				request_hash,
+				now,
+				require_strong_integrity,
+				&self.signing_certificate_digests,
+			),
+			Err(IntegrityDecodeError::Unavailable) => DeviceIntegrityVerdict::unavailable(),
+			Err(IntegrityDecodeError::Invalid) => DeviceIntegrityVerdict::invalid(),
 		}
-		let Ok(token_json) = token_res.json::<Value>().await else {
-			return DeviceIntegrityVerdict::unavailable();
-		};
-		let Some(access_token) = token_json.get("access_token").and_then(Value::as_str) else {
-			return DeviceIntegrityVerdict::unavailable();
-		};
-
-		let url = format!(
-			"https://playintegrity.googleapis.com/v1/{VERILY_ANDROID_PACKAGE_NAME}:decodeIntegrityToken"
-		);
-		let Ok(res) = self
-			.client
-			.post(url)
-			.bearer_auth(access_token)
-			.json(&serde_json::json!({ "integrity_token": token }))
-			.send()
-			.await
-		else {
-			return DeviceIntegrityVerdict::unavailable();
-		};
-		if !res.status().is_success() {
-			return DeviceIntegrityVerdict::unavailable();
-		}
-		let Ok(body) = res.json::<Value>().await else {
-			return DeviceIntegrityVerdict::invalid();
-		};
-		let Some(payload) = body.get("tokenPayloadExternal") else {
-			return DeviceIntegrityVerdict::invalid();
-		};
-		evaluate_google_play_integrity_payload(
-			payload,
-			request_hash,
-			now,
-			require_strong_integrity,
-			&self.signing_certificate_digests,
-		)
 	}
 }
 
@@ -417,5 +472,47 @@ mod tests {
 			evaluate_google_play_integrity_payload(&payload, "other", now, true, &HashSet::new());
 		assert!(!not_strong.trusted);
 		assert_eq!(not_strong.reason_code, "device_integrity_not_strong");
+	}
+
+	#[test]
+	fn an_app_google_did_not_evaluate_is_neither_trusted_nor_refused() {
+		let now = Utc::now();
+		let certificates = HashSet::from([hex_lower(&[0xab_u8; 32])]);
+		let judge = |app: &str, labels: &[&str], strong| {
+			let payload = serde_json::json!({
+				"requestDetails": {
+					"requestPackageName": VERILY_ANDROID_PACKAGE_NAME,
+					"requestHash": "hash",
+					"timestampMillis": now.timestamp_millis().to_string(),
+				},
+				"appIntegrity": { "appRecognitionVerdict": app },
+				"deviceIntegrity": { "deviceRecognitionVerdict": labels },
+			});
+			evaluate_google_play_integrity_payload(&payload, "hash", now, strong, &certificates)
+		};
+		let device = ["MEETS_DEVICE_INTEGRITY"];
+		for strong in [false, true] {
+			let verdict = judge("UNEVALUATED", &device, strong);
+			assert_eq!(verdict.reason_code, "app_integrity_not_evaluated");
+			assert!(verdict.is_undecided() && !verdict.trusted && !verdict.refuses_device());
+		}
+		// What Google does say still counts: against the phone, or the app.
+		for (app, labels, reason) in [
+			("UNEVALUATED", &[][..], "device_integrity_not_met"),
+			(
+				"UNRECOGNIZED_VERSION",
+				&device[..],
+				"app_integrity_not_recognised",
+			),
+			(
+				"PLAY_RECOGNIZED",
+				&device[..],
+				"app_integrity_not_recognised",
+			),
+		] {
+			let verdict = judge(app, labels, false);
+			assert_eq!(verdict.reason_code, reason);
+			assert!(verdict.refuses_device() && !verdict.is_undecided());
+		}
 	}
 }

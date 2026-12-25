@@ -2,6 +2,7 @@
 //! database health probe (`/healthz`), local development evidence upload route
 //! (`/_verily/local-evidence/*`), and SSRF-safe HMAC-SHA256 webhook delivery.
 
+mod actions;
 mod address;
 pub(crate) mod confirmation;
 mod verification;
@@ -46,11 +47,11 @@ use leptoskit_db::DbError;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
+use rand::Rng as _;
 use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha256;
 use verily_rewards::schema::ActionRow;
-use verily_shared::ActionDefinitionStatus;
 use verily_verification::asn1::hex_lower;
 use verily_verification::storage::EvidenceStore;
 use verily_verification::storage::LocalEvidenceQuery;
@@ -417,15 +418,12 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 		.route("/api/v1/health", get(healthz))
 		.route("/.well-known/jwks.json", get(jwks))
 		.route("/api/v1/confirmations", post(post_confirmation))
-		.route("/api/v1/actions", post(post_partner_action))
+		.route("/api/v1/actions", post(actions::create))
 		.route(
 			"/api/v1/actions/{action_id}/publish",
-			post(post_partner_publish),
+			post(actions::publish),
 		)
-		.route(
-			"/api/v1/actions/{action_id}/pause",
-			post(post_partner_pause),
-		)
+		.route("/api/v1/actions/{action_id}/pause", post(actions::pause))
 		.route("/api/v1/links/exchange", post(post_link_exchange))
 		.route("/api/v1/verification-requests", post(verification::create))
 		.route(
@@ -467,6 +465,21 @@ fn database_status(error: &DbError) -> StatusCode {
 	} else {
 		tracing::error!(%error, "a partner request failed to read the database");
 		StatusCode::INTERNAL_SERVER_ERROR
+	}
+}
+
+/// Waits before a transaction that lost to another one runs again, and not at
+/// all before the first `attempt`, zero.
+///
+/// Postgres refuses the loser for as long as the winner takes to commit, so
+/// tries without a pause are all spent inside one slow commit. The wait doubles
+/// from 25-50 ms to 50-100 ms, and is random so that two losers part. Call it
+/// first in the loop, where the last try's transaction is already dropped.
+async fn wait_for_winner(attempt: u32) {
+	if attempt > 0 {
+		let longest = 25 << attempt.min(2);
+		let wait = rand::thread_rng().gen_range(longest / 2..=longest);
+		tokio::time::sleep(Duration::from_millis(wait)).await;
 	}
 }
 
@@ -528,7 +541,8 @@ async fn post_confirmation(
 	if let Some(error) = body.validation_error(&headers) {
 		return error;
 	}
-	for _ in 0..3 {
+	for attempt in 0..3 {
+		wait_for_winner(attempt).await;
 		let Ok(tx) = db.begin_serializable().await else {
 			return StatusCode::SERVICE_UNAVAILABLE.into_response();
 		};
@@ -561,125 +575,6 @@ async fn post_confirmation(
 		}
 	}
 	StatusCode::SERVICE_UNAVAILABLE.into_response()
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PartnerActionBody {
-	action_key: String,
-	title: String,
-	description: String,
-}
-
-async fn post_partner_action(
-	State(state): State<Arc<HttpState>>,
-	headers: HeaderMap,
-	Json(body): Json<PartnerActionBody>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-	let app = authenticate_app(&state.db, &headers).await?;
-	if body.title.trim().is_empty() || body.action_key.trim().is_empty() {
-		return Err(StatusCode::BAD_REQUEST);
-	}
-	let mut proof = verily_shared::ActionRequirementDraft::new(
-		"app-proof",
-		verily_shared::ActionRequirementKind::ExternalApp,
-		"Partner verification",
-		"Complete in partner app",
-		true,
-	);
-	proof.app_id = Some(app.id.uuid());
-	proof.app_verification_mode = Some(verily_shared::AppVerificationMode::Push);
-	let req = verily_shared::CreateActionDefinitionRequest {
-		action_key: body.action_key.trim().to_owned(),
-		title: body.title.trim().to_owned(),
-		description: body.description.trim().to_owned(),
-		recurrence: verily_shared::ActionRecurrence::Once,
-		time_zone: "UTC".to_owned(),
-		max_verified_completions: None,
-		opens_at: None,
-		closes_at: None,
-		requirements: vec![proof],
-		reward: None,
-	};
-	let created = verily_rewards::store::create_action(
-		&state.db,
-		&state.backend.0.rewards,
-		app.owner_id.uuid(),
-		&app.name,
-		&req,
-	)
-	.await
-	.map_err(|_| StatusCode::BAD_REQUEST)?;
-	Ok(Json(serde_json::json!({
-		"id": created.id.to_string(),
-		"status": "draft",
-	})))
-}
-
-async fn post_partner_publish(
-	State(state): State<Arc<HttpState>>,
-	headers: HeaderMap,
-	Path(action_id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-	let app = authenticate_app(&state.db, &headers).await?;
-	let action_uuid: uuid::Uuid = action_id.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
-	let action = ActionRow::query()
-		.filter(|r| {
-			r.id.eq(Id::<ActionRow>::from_uuid(action_uuid)) & r.creator_id.eq(app.owner_id.uuid())
-		})
-		.first(&state.db)
-		.await
-		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-		.ok_or(StatusCode::NOT_FOUND)?;
-	external::bound_rule(&action, &app).map_err(|_| StatusCode::NOT_FOUND)?;
-	let published = verily_rewards::store::publish_action(
-		&state.db,
-		&state.backend.0.rewards,
-		app.owner_id.uuid(),
-		action.id.uuid(),
-		action.revision,
-	)
-	.await
-	.map_err(|_| StatusCode::CONFLICT)?;
-	Ok(Json(serde_json::json!({
-		"id": published.id.to_string(),
-		"status": "active",
-	})))
-}
-
-async fn post_partner_pause(
-	State(state): State<Arc<HttpState>>,
-	headers: HeaderMap,
-	Path(action_id): Path<String>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-	let app = authenticate_app(&state.db, &headers).await?;
-	let action_uuid: uuid::Uuid = action_id.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
-	let mut action = ActionRow::query()
-		.filter(|r| {
-			r.id.eq(Id::<ActionRow>::from_uuid(action_uuid)) & r.creator_id.eq(app.owner_id.uuid())
-		})
-		.first(&state.db)
-		.await
-		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-		.ok_or(StatusCode::NOT_FOUND)?;
-	external::bound_rule(&action, &app).map_err(|_| StatusCode::NOT_FOUND)?;
-	// A paused draft could be resumed, which would skip publishing.
-	if serde_json::json!(ActionDefinitionStatus::Active) != action.status {
-		return Err(StatusCode::CONFLICT);
-	}
-	action.status = serde_json::to_value(ActionDefinitionStatus::Paused)
-		.ok()
-		.and_then(|v| v.as_str().map(str::to_owned))
-		.unwrap_or_else(|| "paused".to_owned());
-	action.updated_at = Utc::now();
-	action
-		.save(&state.db)
-		.await
-		.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-	Ok(Json(serde_json::json!({
-		"id": action.id.to_string(),
-		"status": "paused",
-	})))
 }
 
 #[derive(Deserialize)]
@@ -744,7 +639,8 @@ async fn post_link_exchange(
 		return invalid_grant();
 	};
 	// Concurrent grants for the same pair must agree even on the first link.
-	for _ in 0..3 {
+	for attempt in 0..3 {
+		wait_for_winner(attempt).await;
 		match exchange_grant(&state.db, app.id, &headers, &body).await {
 			Ok(response) => return Json(response).into_response(),
 			Err(error) if error.is_contended() => {}

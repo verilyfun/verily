@@ -23,7 +23,7 @@ use verily_shared::{RewardPayoutStatus, RewardPayoutView, RewardPoolStatus, Time
 
 use super::{
 	RewardsError, expected_address, expected_from_pool, has_review, lock_pool, locked_payout, name,
-	parse_cluster, parse_payout, parse_status, payout_view,
+	parse_payout, parse_status, payout_view, same_network,
 };
 use crate::chain::{EarlierRelease, ReleaseTrace, Submission, associated_token_address};
 use crate::config::Rewards;
@@ -480,7 +480,7 @@ async fn releases(
 /// its claim.
 async fn send(db: &Db, rewards: &Rewards, claim: &Claim) -> Result<ReleaseOutcome, RewardsError> {
 	let Owed { payout, pool } = &claim.owed;
-	if !on_this_network(rewards, pool) {
+	if !same_network(rewards, pool) {
 		return Ok(failed(ReleaseCode::EscrowMismatch, false));
 	}
 	let (Ok(expected), Ok(escrow_address)) =
@@ -556,19 +556,12 @@ async fn send(db: &Db, rewards: &Rewards, claim: &Claim) -> Result<ReleaseOutcom
 	})
 }
 
-/// Whether the pool belongs to the network this server uses. An escrow has the
-/// same address on every one, so after a move to another, what is there says
-/// nothing about this pool.
-fn on_this_network(rewards: &Rewards, pool: &RewardPoolRow) -> bool {
-	pool.mint == rewards.mint && parse_cluster(&pool.cluster) == Some(rewards.cluster)
-}
-
 /// Finds out what became of the release that an earlier try stored. `None`
 /// means that it paid nothing and never will, so another one may be sent.
 async fn settle_earlier(rewards: &Rewards, owed: &Owed) -> Option<ReleaseOutcome> {
 	let payout = &owed.payout;
 	let signature = payout.sent_signature.as_deref()?;
-	if !on_this_network(rewards, &owed.pool) {
+	if !same_network(rewards, &owed.pool) {
 		return Some(failed(ReleaseCode::EscrowMismatch, false));
 	}
 	let trace = signature

@@ -518,8 +518,8 @@ fn retired_names_are_found_as_whole_words() {
 	assert_eq!(retired_names("a dartboard, darting, flutters").len(), 0);
 }
 
-/// Verily is Rust on `LeptosKit`. Only the history of the port, and this test,
-/// may still name what it replaced.
+/// Verily is Rust on `LeptosKit`. Only the history of the port, the list of old
+/// commits that hold a test key, and this test may still name what it replaced.
 #[test]
 fn nothing_from_the_retired_stack_is_tracked() {
 	let root = repo_root();
@@ -538,7 +538,10 @@ fn nothing_from_the_retired_stack_is_tracked() {
 		for name in retired_names(file) {
 			errors.push(format!("{file}: the path names `{name}`"));
 		}
-		if matches!(file, "docs/leptoskit-port.md" | "tests/docs.rs") {
+		if matches!(
+			file,
+			".gitleaks.toml" | "docs/leptoskit-port.md" | "tests/docs.rs"
+		) {
 			continue;
 		}
 		// A file deleted but not yet committed is still listed, and images and
@@ -878,11 +881,14 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 			continue;
 		};
 		if is_leptoskit(name) && !spec.contains("workspace = true") {
+			let pin = if name == SKRIBBLE {
+				"version = \"=".to_owned()
+			} else {
+				format!("version = \"={version}\"")
+			};
 			assert!(
-				spec.contains(&format!("version = \"={version}\""))
-					&& !spec.contains("git =")
-					&& !spec.contains("path ="),
-				"{name} must use crates.io version ={version}"
+				spec.contains(&pin) && !spec.contains("git =") && !spec.contains("path ="),
+				"{name} must use one crates.io version: {pin}"
 			);
 			pins.insert(name);
 		}
@@ -891,6 +897,9 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 		assert!(pins.contains(required), "missing {required} workspace pin");
 	}
 }
+
+/// Skribble releases this crate itself, so its version isn't LeptosKit's.
+const SKRIBBLE: &str = "leptoskit_skribble";
 
 fn is_leptoskit(name: &str) -> bool {
 	name == "leptoskit" || name.starts_with("leptoskit_") || name == "solana_kit_leptoskit"
@@ -907,11 +916,13 @@ fn locked_leptoskit_crates_share_one_registry_release() {
 		let package = format!("[package]{package}");
 		let name = extract_toml_string(&package, "package", "name").unwrap();
 		if is_leptoskit(&name) {
-			assert_eq!(
-				extract_toml_string(&package, "package", "version").as_ref(),
-				Some(&version),
-				"{name}"
-			);
+			if name != SKRIBBLE {
+				assert_eq!(
+					extract_toml_string(&package, "package", "version").as_ref(),
+					Some(&version),
+					"{name}"
+				);
+			}
 			assert_eq!(
 				extract_toml_string(&package, "package", "source").as_deref(),
 				Some("registry+https://github.com/rust-lang/crates.io-index"),

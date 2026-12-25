@@ -1,5 +1,7 @@
 //! `OpenEscrow`: funding, the vault, and every rejected term or account.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use pina::PinaProgramError;
 use solana_program_error::ProgramError;
 use solana_pubkey::Pubkey;
@@ -11,6 +13,10 @@ use verily_escrow::MIN_REFUND_DELAY;
 use verily_escrow::RELEASED_BITMAP_BYTES;
 use verily_escrow::RewardEscrow;
 
+use crate::close::SERVER_CREATOR;
+use crate::close::SERVER_MINT;
+use crate::close::SERVER_POOL_ID;
+use crate::close::decode_transaction;
 use crate::harness::ATA_PROGRAM;
 use crate::harness::CREATOR_FUNDS;
 use crate::harness::DAY;
@@ -18,6 +24,7 @@ use crate::harness::DECIMALS;
 use crate::harness::Harness;
 use crate::harness::OpenEscrow;
 use crate::harness::PROGRAM;
+use crate::harness::SOL;
 use crate::harness::START;
 use crate::harness::TOKEN;
 use crate::harness::TOKEN_2022_PROGRAM;
@@ -26,6 +33,7 @@ use crate::harness::ata;
 use crate::harness::escrow_address;
 use crate::harness::mint_account;
 use crate::harness::token_account;
+use crate::harness::wallet_account;
 
 /// Run `open` and require it to fail with `error`, leaving no escrow and the
 /// creator's balance untouched.
@@ -99,20 +107,30 @@ fn opening_locks_the_whole_budget_in_the_vault() {
 }
 
 #[test]
-fn the_largest_budget_and_longest_delay_are_accepted() {
+fn the_largest_terms_the_server_offers_are_accepted() {
+	let (max_payouts, max_amount, shortest_delay, longest_delay) = include!("server_limits.rs");
+	assert_eq!(max_payouts, MAX_PAYOUTS);
+	assert_eq!(shortest_delay, MIN_REFUND_DELAY);
+	assert_eq!(longest_delay, MAX_REFUND_DELAY);
+
 	let mut harness = Harness::new();
 	let mut open = harness.open_escrow();
-	open.terms.max_payouts = MAX_PAYOUTS;
-	open.terms.amount_per_payout = 1;
-	open.terms.refund_delay = MAX_REFUND_DELAY;
+	open.terms.max_payouts = max_payouts;
+	open.terms.amount_per_payout = max_amount;
+	open.terms.refund_delay = longest_delay;
+	let budget = open.terms.budget();
+	harness.set_account(
+		harness.creator_token,
+		token_account(&harness.mint, &harness.creator, budget),
+	);
 	harness.process(&open.instruction()).assert_ok();
 	let state = harness.escrow_state();
-	assert_eq!(state.max_payouts, MAX_PAYOUTS);
+	assert_eq!(state.max_payouts, max_payouts);
 	assert_eq!(
 		state.refund_after,
-		open.terms.expires_at + i64::from(MAX_REFUND_DELAY)
+		open.terms.expires_at + i64::from(longest_delay)
 	);
-	assert_eq!(harness.token_amount(&harness.vault), u64::from(MAX_PAYOUTS));
+	assert_eq!(harness.token_amount(&harness.vault), budget);
 }
 
 #[test]
@@ -313,4 +331,56 @@ fn the_vault_cannot_double_as_the_funding_account() {
 	open.creator_token = open.vault;
 	let outcome = harness.process(&open.instruction());
 	outcome.assert_err(PinaProgramError::DuplicateMutableAccount);
+}
+
+/// The transaction `verily_rewards` builds for a creator's wallet, whole, and
+/// the accounts it leaves. The server's own tests pin that it still builds
+/// exactly this, and that it reads exactly these.
+const SERVER_TRANSACTION: &str = include_str!("open_transaction.b64");
+const OPENED_ESCROW: &str = include_str!("opened_escrow.b64");
+const OPENED_VAULT: &str = include_str!("opened_vault.b64");
+pub const SERVER_ARBITER: Pubkey =
+	Pubkey::from_str_const("EdmxWPmx2WH6WgFfTdu9xfkYf3k1g5wD1zccTVySEEh1");
+
+/// Require the program to have written exactly `file` at `address`.
+#[track_caller]
+pub fn assert_written(harness: &Harness, address: &Pubkey, file: &str) {
+	let account = harness.account(address).expect("the account exists");
+	assert_eq!(
+		BASE64.encode(account.data),
+		file.trim_end(),
+		"verily_rewards reads this file as the program's account"
+	);
+}
+
+/// The escrow that the server's transaction opens.
+pub fn opened_by_the_server() -> Harness {
+	let (signers, instructions) = decode_transaction(SERVER_TRANSACTION);
+	assert_eq!(signers, [SERVER_CREATOR], "only the creator signs");
+	let mut harness = Harness::with_addresses(SERVER_CREATOR, SERVER_MINT, SERVER_POOL_ID);
+	harness.arbiter = SERVER_ARBITER;
+	harness.set_account(SERVER_ARBITER, wallet_account(SOL));
+
+	let (result, logs) = harness.process_transaction(&instructions);
+	assert!(
+		result.program_result.is_ok(),
+		"transaction failed; logs:\n{}",
+		logs.join("\n")
+	);
+	harness
+}
+
+#[test]
+fn the_servers_transaction_opens_the_escrow_the_server_reads() {
+	let harness = opened_by_the_server();
+	let budget = 300 * 2_500_000;
+	assert_eq!(harness.token_amount(&harness.vault), budget);
+	assert_eq!(
+		harness.token_amount(&harness.creator_token),
+		CREATOR_FUNDS - budget
+	);
+	let escrow = harness.account(&harness.escrow).expect("escrow exists");
+	assert_eq!(escrow.owner, PROGRAM);
+	assert_written(&harness, &harness.escrow, OPENED_ESCROW);
+	assert_written(&harness, &harness.vault, OPENED_VAULT);
 }

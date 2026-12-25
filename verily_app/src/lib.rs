@@ -7,9 +7,12 @@
 //! Copy comes from `l10n/en.arb`. Colours and the Skribble pen come from
 //! [`theme`], which draws with the ink in `verily_ink`.
 
+mod agent_change;
 mod agents;
+mod availability;
 mod chrome;
 mod editor;
+mod escrow;
 mod external;
 mod host;
 #[allow(dead_code)]
@@ -21,17 +24,16 @@ mod measured;
 mod partner_return;
 #[cfg(test)]
 mod partner_test;
-#[cfg(any(
-	test,
-	all(target_arch = "wasm32", any(feature = "android", feature = "ios"))
-))]
+#[cfg(any(test, feature = "android", feature = "ios"))]
 mod phone_links;
 // The generated module publishes `axum_route_list`, which this app does not
 // call, and each path is built with `.into()` the router generator emits.
 #[allow(dead_code, clippy::useless_conversion)]
 mod routes;
+mod sending;
 mod sign_in;
 mod state;
+mod street_map;
 #[cfg(test)]
 mod test_runtime;
 mod wallet;
@@ -47,6 +49,7 @@ pub mod theme;
 
 pub use routes::Action;
 pub use routes::AppDetail;
+pub use routes::Approve;
 pub use routes::Capture;
 pub use routes::Consent;
 pub use routes::EditAction;
@@ -146,6 +149,7 @@ impl Shared {
 		let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
 		cache.query.provide();
 		self.l10n.provide();
+		leptoskit::reactive::provide_context(state::Session(cache.state.clone()));
 		leptoskit::reactive::provide_context(cache.state.clone());
 	}
 
@@ -191,16 +195,31 @@ pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 	{
 		return route(shared, navigation);
 	}
-	let public = matches!(current_route, Route::Index | Route::Consent(_));
-	// Every screen is someone's: their attempts, drafts, and payouts. Until
-	// the session query says who, nothing below asks the server anything.
-	let session = leptoskit::auth::client::use_auth();
+	gate(shared, navigation, leptoskit::auth::client::use_auth())
+}
+
+/// Every screen is someone's: their attempts, drafts, and payouts. Until the
+/// session query says who, nothing below asks the server anything.
+fn gate(
+	shared: &Shared,
+	navigation: &Navigation,
+	session: leptoskit::query::QueryHandle<
+		Option<leptoskit::auth::PublicSession>,
+		leptoskit::auth::ErrorResponse,
+	>,
+) -> Element {
+	let current_route = navigation.current();
+	// A phone's camera opens an agent's code in the browser. That page offers
+	// the app before it asks anyone to sign in.
+	let public = matches!(current_route, Route::Index | Route::Consent(_))
+		|| (cfg!(feature = "web") && matches!(current_route, Route::Approve(_)));
 	match session.data() {
 		Some(current) => {
 			let signed_in = current.is_some();
 			shared.synchronize_session(current);
 			if signed_in {
-				if matches!(current_route, Route::SignIn(_)) {
+				// The front door is for people who aren't in yet.
+				if matches!(current_route, Route::SignIn(_) | Route::Index) {
 					navigation.replace(Route::Do);
 				}
 				route(shared, navigation)
@@ -210,15 +229,28 @@ pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 				sign_in::page(navigation)
 			}
 		}
-		None if session.is_error() => {
-			shared.synchronize_session(None);
-			if public {
-				route(shared, navigation)
-			} else {
-				sign_in::page(navigation)
+		None => match session.error() {
+			None => sign_in::checking(),
+			// The device may well be signed in, so don't greet a stranger. The
+			// other public pages say themselves that they got no answer.
+			Some(error)
+				if sign_in::is_unanswered(&error) && (!public || current_route == Route::Index) =>
+			{
+				sign_in::unreachable(move || {
+					// The fetch runs without its handle, and the answer rebuilds
+					// this screen.
+					drop(session.refetch());
+				})
 			}
-		}
-		None => sign_in::checking(),
+			Some(_) => {
+				shared.synchronize_session(None);
+				if public {
+					route(shared, navigation)
+				} else {
+					sign_in::page(navigation)
+				}
+			}
+		},
 	}
 }
 
@@ -236,7 +268,11 @@ pub fn route(shared: &Shared, navigation: &Navigation) -> Element {
 		let mut cache = shared.cache.lock().unwrap_or_else(PoisonError::into_inner);
 		if matches!(
 			route,
-			Route::Link(_) | Route::VerifyRequest(_) | Route::Apps | Route::AppDetail(_)
+			Route::Link(_)
+				| Route::VerifyRequest(_)
+				| Route::Approve(_)
+				| Route::Apps
+				| Route::AppDetail(_)
 		) {
 			if cache
 				.visit
@@ -257,9 +293,8 @@ pub fn route(shared: &Shared, navigation: &Navigation) -> Element {
 
 /// Points sign-in, and the operations that run as the signed-in person, at
 /// the server: the page's own origin in the browser, and in a native app the
-/// origin `VERILY_API_ORIGIN` named at build time. A debug build falls back
-/// to the kit server as the iOS Simulator and the Android emulator reach it.
-/// A release build without one says sign-in isn't available.
+/// origin `VERILY_API_ORIGIN` named at build time. A native build without one
+/// says sign-in isn't available.
 pub fn connect() {
 	let config = leptoskit::auth::client::ClientConfig::new();
 	let config = match native_origin() {
@@ -270,18 +305,17 @@ pub fn connect() {
 }
 
 /// The server a native build talks to, if any.
+///
+/// There is no local fallback: the CLI compiles the app's Wasm guest with
+/// optimizations and without debug assertions even inside a debug host, so
+/// nothing here could tell a development build from a release.
 #[must_use]
 pub fn native_origin() -> Option<&'static str> {
-	if !cfg!(feature = "native") {
-		return None;
-	}
-	option_env!("VERILY_API_ORIGIN").or(if !cfg!(debug_assertions) {
-		None
-	} else if cfg!(feature = "android") {
-		Some("http://10.0.2.2:8184")
+	if cfg!(feature = "native") {
+		option_env!("VERILY_API_ORIGIN")
 	} else {
-		Some("http://127.0.0.1:8184")
-	})
+		None
+	}
 }
 
 /// The root a test or a single render mounts, inside a reactive owner:
@@ -357,7 +391,23 @@ pub extern "C" fn leptoskit_main() {
 	phone_links::listen(navigation);
 	// Mount queues the session query. Start it so the first plugin request
 	// can reach the host, which only polls us after a reply.
-	leptoskit::guest::poll();
+	run_tasks();
+}
+
+/// Runs the tasks that wait, and the ones that a screen queues as it opens.
+///
+/// `guest::poll` in LeptosKit 0.5.1 runs the tasks first and builds the view
+/// last. A query that the new view starts then waited for the next reply or
+/// touch, so a screen that a reply opened kept loading for up to 23 seconds.
+/// Later versions run those tasks themselves, and one call is enough there.
+#[cfg(all(target_arch = "wasm32", feature = "native"))]
+fn run_tasks() {
+	/// Each round starts what the one before it queued. A round without
+	/// tasks costs next to nothing.
+	const ROUNDS: usize = 4;
+	for _ in 0..ROUNDS {
+		leptoskit::guest::poll();
+	}
 }
 
 /// Android system Back and similar host signals: 1 when the router popped a
@@ -366,7 +416,10 @@ pub extern "C" fn leptoskit_main() {
 #[unsafe(no_mangle)]
 pub extern "C" fn leptoskit_system_back() -> i32 {
 	match leptoskit_router::dispatch_system_back() {
-		leptoskit_router::SystemBack::Consumed => 1,
+		leptoskit_router::SystemBack::Consumed => {
+			run_tasks();
+			1
+		}
 		leptoskit_router::SystemBack::Propagate => 0,
 	}
 }
@@ -376,7 +429,7 @@ pub extern "C" fn leptoskit_system_back() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn leptoskit_event(node: i64, kind: i32, ptr: i32, len: i32) -> i32 {
 	let handled = leptoskit::guest::dispatch(node, kind, ptr, len);
-	leptoskit::guest::poll();
+	run_tasks();
 	handled
 }
 
@@ -392,7 +445,7 @@ pub extern "C" fn leptoskit_flush() {
 #[cfg(all(target_arch = "wasm32", feature = "native"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn leptoskit_poll() {
-	leptoskit::guest::poll();
+	run_tasks();
 }
 
 /// Allocates the native runtime's event payload buffer.
@@ -413,14 +466,17 @@ pub extern "C" fn leptoskit_abi_version() -> i32 {
 mod session_tests {
 	use leptoskit::auth::PublicSession;
 	use leptoskit::auth::client::session;
+	use leptoskit::native::Role;
 	use leptoskit::prelude::Get;
 	use leptoskit::prelude::Set;
 	use leptoskit::query::QueryScope;
 	use leptoskit::reactive::Owner;
+	use leptoskit_testing::Finder;
+	use leptoskit_testing::WidgetTester;
 
 	use super::*;
 
-	fn signed_in(id: &str) -> PublicSession {
+	pub(crate) fn signed_in(id: &str) -> PublicSession {
 		serde_json::from_value(serde_json::json!({
 			"id": id,
 			"account_id": id,
@@ -439,10 +495,11 @@ mod session_tests {
 
 	#[cfg(feature = "web")]
 	#[test]
-	fn only_an_authorization_keeps_an_existing_session_on_the_sign_in_page() {
+	fn someone_signed_in_only_sees_the_sign_in_page_for_an_authorization() {
 		crate::test_runtime::install();
 		Owner::new().with(|| {
 			for (path, stay) in [
+				("/", false),
 				("/sign-in", false),
 				("/sign-in?return_to=//example.org", false),
 				(
@@ -479,10 +536,8 @@ mod session_tests {
 	}
 
 	#[test]
-	fn a_failed_session_check_opens_the_welcome_page_but_keeps_actions_private() {
-		use leptoskit::native::Role;
+	fn a_build_without_sign_in_opens_the_welcome_page_but_keeps_actions_private() {
 		use leptoskit::query::RetryPolicy;
-		use leptoskit_testing::{Finder, WidgetTester};
 
 		crate::test_runtime::install();
 		Owner::new().with(|| {
@@ -506,6 +561,106 @@ mod session_tests {
 				.find(&Finder::aria_role(Role::TextBox, "Email"))
 				.unwrap();
 		});
+	}
+
+	/// Opens the app at `path` on a server that answers the first question
+	/// about the session with `code`, and names the person after that.
+	fn opened_with(path: &str, code: &str) -> (WidgetTester, Navigation) {
+		use std::sync::atomic::AtomicBool;
+		use std::sync::atomic::Ordering;
+
+		use leptoskit::auth::ErrorResponse;
+		use leptoskit::query::RetryPolicy;
+		use leptoskit::query::use_query;
+
+		let shared = Shared::new();
+		let query = shared.cache.lock().unwrap().query.clone();
+		query.set_defaults(query.defaults().with_retry(RetryPolicy::Never));
+		let error = ErrorResponse {
+			error: code.to_owned(),
+			message: "502 Bad Gateway".to_owned(),
+			retry_after: None,
+		};
+		let asked = Arc::new(AtomicBool::new(false));
+		let server = QueryScope::new(move |()| {
+			std::future::ready(if asked.swap(true, Ordering::SeqCst) {
+				Ok(Some(signed_in("00000000-0000-4000-8000-000000000001")))
+			} else {
+				Err(error.clone())
+			})
+		})
+		.with_name("test.session");
+		let navigation = Navigation::new(initial_route(path));
+		let shown = navigation.clone();
+		let mut tester = WidgetTester::new(
+			move || {
+				shared.provide();
+				gate(&shared, &shown, use_query(server.clone(), || ()))
+			},
+			390.0,
+			844.0,
+		)
+		.unwrap();
+		assert!(tester.tree().contains("Checking who you are…"));
+		crate::test_runtime::settle();
+		tester.pump();
+		(tester, navigation)
+	}
+
+	#[test]
+	fn a_server_that_does_not_answer_signs_nobody_out() {
+		for code in [
+			"network",
+			"server",
+			"storage",
+			"rate_limited",
+			"bad_gateway",
+		] {
+			for path in ["/", "/create", "/sign-in"] {
+				crate::test_runtime::install();
+				Owner::new().with(|| {
+					let (mut tester, navigation) = opened_with(path, code);
+					let shown = tester.tree();
+					assert!(shown.contains("We couldn't reach Verily"), "{code} {path}");
+					for wrong in ["Get started", "Email", "502"] {
+						assert!(!shown.contains(wrong), "{code} {path} {wrong}");
+					}
+					assert_eq!(navigation.current(), initial_route(path));
+
+					// The same screen then opens for the person who was signed
+					// in all along.
+					tester
+						.tap(&Finder::aria_role(Role::Button, "Try again"))
+						.unwrap();
+					assert!(tester.tree().contains("Checking who you are…"));
+					for _ in 0..3 {
+						crate::test_runtime::settle();
+						tester.pump();
+					}
+					let shown = tester.tree();
+					assert!(!shown.contains("We couldn't reach Verily"));
+					assert!(!shown.contains("Checking who you are…"));
+					let opened = match path {
+						"/create" => Route::Create,
+						_ => Route::Do,
+					};
+					assert_eq!(navigation.current(), opened, "{code} {path}");
+				});
+			}
+		}
+	}
+
+	#[test]
+	fn someone_the_server_signed_out_can_sign_in() {
+		for code in ["signed_out", "disabled", "locked", "config", "unsupported"] {
+			crate::test_runtime::install();
+			Owner::new().with(|| {
+				let (tester, _) = opened_with("/create", code);
+				tester
+					.find(&Finder::aria_role(Role::TextBox, "Email"))
+					.unwrap();
+			});
+		}
 	}
 
 	#[test]
@@ -551,6 +706,7 @@ mod session_tests {
 		for target in [
 			"actions/act_123",
 			"r/req_99",
+			"approve/6f9619ff-8b86-4d01-b42d-00cf4fc964ff",
 			"link?app=demo&redirect_uri=demo://cb&state=opaque",
 		] {
 			Owner::new().with(|| {

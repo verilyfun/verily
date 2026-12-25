@@ -13,7 +13,10 @@ mod support;
 use support::*;
 use verily_api::ActionFilter;
 use verily_api::AttemptStatus;
+use verily_api::DraftInput;
+use verily_api::PhoneMotion;
 use verily_api::ProofKind;
+use verily_api::ProofRule;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CompleteAttempt;
@@ -21,8 +24,12 @@ use verily_app::ops::GetAction;
 use verily_app::ops::IssueSpokenChallenge;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyAttempts;
+use verily_app::ops::PublishAction;
+use verily_app::ops::SaveAction;
 use verily_app::ops::SubmitAttestation;
 use verily_app::ops::SubmitLiveProof;
+use verily_app::ops::SubmitMotionProof;
+use verily_verification::motion;
 use verily_verification::spoken::SPOKEN_CHALLENGE_WORDS;
 
 /// The seeded action whose title contains `needle`, and its proofs.
@@ -363,8 +370,9 @@ async fn proof_needs_an_open_window_and_is_pinned_to_its_digest() {
 		.await
 		.unwrap();
 	assert_eq!(same.digest_hex, digest(1));
-	// Another capture never replaces the pinned one, even through a new window.
-	world
+	// Another capture never replaces the pinned one, and starting again hands
+	// back its own window instead of opening one.
+	let again = world
 		.call(
 			&ada.identity,
 			BeginCapture {
@@ -374,6 +382,8 @@ async fn proof_needs_an_open_window_and_is_pinned_to_its_digest() {
 		)
 		.await
 		.unwrap();
+	assert_eq!(again.challenge, window.challenge);
+	assert_eq!(again.stored.unwrap().digest_hex, digest(1));
 	assert_conflict(
 		world.call(&ada.identity, submit(2)).await,
 		"proofAlreadySubmitted",
@@ -492,7 +502,165 @@ async fn video_coaching_uses_the_stored_rule_even_when_the_title_says_squats() {
 	assert_eq!(window.kind, ProofKind::Video);
 	assert_eq!(window.movement_kind.as_deref(), Some("footballKickUps"));
 	assert_eq!(window.target_repetitions, Some(7));
-	assert_eq!(window.motion, None);
+	assert_eq!((window.motion, window.motion_rule), (None, None));
+}
+
+/// A phone that turns `speed` radians per second for three seconds.
+fn turning(speed: f64) -> Vec<motion::MotionSample> {
+	(0..=60)
+		.map(|step| motion::MotionSample {
+			elapsed_microseconds: step * 50_000,
+			gyroscope_x: 0.0,
+			gyroscope_y: 0.0,
+			gyroscope_z: speed,
+			acceleration_x: 0.0,
+			acceleration_y: 0.0,
+			acceleration_z: 9.81,
+		})
+		.collect()
+}
+
+#[tokio::test]
+async fn the_phone_can_check_a_movement_and_the_server_still_decides() {
+	let world = world().await;
+	let owner = world.person("owner@example.com").await;
+	let draft = DraftInput {
+		title: "Spin your phone".into(),
+		summary: "Turn your phone around twice.".into(),
+		place_name: "Anywhere".into(),
+		proofs: vec![ProofKind::Movement],
+		proof_rules: vec![ProofRule::new(
+			ProofKind::Movement,
+			"Spin",
+			"Turn your phone around twice.",
+		)],
+		motion: Some(PhoneMotion::Rotation { repetitions: 2 }),
+		..DraftInput::blank()
+	};
+	let action_id = world
+		.call(&owner.identity, SaveAction { draft })
+		.await
+		.unwrap()
+		.id;
+	world
+		.call(
+			&owner.identity,
+			PublishAction {
+				action_id: action_id.clone(),
+				revision: 1,
+				with_reward: false,
+			},
+		)
+		.await
+		.unwrap();
+	for (email, speed, counts) in [
+		("ada@example.com", std::f64::consts::TAU, true),
+		("bea@example.com", std::f64::consts::FRAC_PI_2, false),
+	] {
+		let person = world.person(email).await;
+		let begin = BeginAttempt {
+			action_id: action_id.clone(),
+		};
+		let opened = world.call(&person.identity, begin).await.unwrap();
+		let capture = BeginCapture {
+			attempt_id: opened.attempt_id.clone(),
+			requirement_id: opened.requirement_id.clone(),
+		};
+		let window = world.call(&person.identity, capture).await.unwrap();
+		let trace = turning(speed);
+		let checked = motion::analyze(&trace, &window.motion_rule.unwrap()).unwrap();
+		assert_eq!(checked.accepted, counts, "{}", checked.reason_code);
+
+		// An app that sends a wrong movement anyway gets the same answer.
+		let proof = SubmitMotionProof {
+			attempt_id: opened.attempt_id.clone(),
+			requirement_id: opened.requirement_id,
+			trace_json: motion::canonical_motion_trace_json(&trace).unwrap(),
+		};
+		world.call(&person.identity, proof).await.unwrap();
+		let complete = CompleteAttempt {
+			attempt_id: opened.attempt_id,
+		};
+		let outcome = world.call(&person.identity, complete).await.unwrap();
+		let expected = if counts {
+			AttemptStatus::Verified
+		} else {
+			AttemptStatus::Rejected
+		};
+		assert_eq!(outcome.status, expected);
+	}
+}
+
+#[tokio::test]
+async fn a_window_says_how_long_its_recording_may_run() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let db = world
+		.db
+		.system("change the lengths of a seeded requirement");
+	let mut action = verily_backend::ActionRow::query()
+		.filter(|row| row.action_key.eq("seed-hyde-park-squats"))
+		.one(&db)
+		.await
+		.unwrap();
+	let river = seeded(&world, &ada, "Westminster").await;
+	let opened = world
+		.call(
+			&ada.identity,
+			BeginAttempt {
+				action_id: action.id.to_string(),
+			},
+		)
+		.await
+		.unwrap();
+	for (stored, expected) in [
+		((Some(90), Some(240)), (90, 240)),
+		((Some(5), None), (5, 300)),
+		// Written before the editor checked them.
+		((None, Some(900)), (1, 300)),
+		((Some(20), Some(10)), (20, 20)),
+	] {
+		let mut rule: serde_json::Value = serde_json::from_str(&action.requirements_json).unwrap();
+		rule[0]["draft"]["minDurationSeconds"] = serde_json::json!(stored.0);
+		rule[0]["draft"]["maxDurationSeconds"] = serde_json::json!(stored.1);
+		action.requirements_json = rule.to_string();
+		action.save(&db).await.unwrap();
+		let window = world
+			.call(
+				&ada.identity,
+				BeginCapture {
+					attempt_id: opened.attempt_id.clone(),
+					requirement_id: opened.requirement_id.clone(),
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(window.kind, ProofKind::Video);
+		let limits = window.recording.unwrap();
+		assert_eq!((limits.min_seconds, limits.max_seconds), expected);
+	}
+
+	let opened = world
+		.call(
+			&ada.identity,
+			BeginAttempt {
+				action_id: river.id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	let window = world
+		.call(
+			&ada.identity,
+			BeginCapture {
+				attempt_id: opened.attempt_id,
+				requirement_id: proof_of(&river, ProofKind::Photo),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(window.recording, None);
 }
 
 #[tokio::test]
@@ -517,9 +685,15 @@ async fn the_spoken_word_comes_from_the_server_list_and_stays_put() {
 	};
 
 	// The screen reads it as it opens, and again on a refetch: one word.
-	let word = world.call(&ada.identity, ask()).await.unwrap().word;
+	let word = world
+		.call(&ada.identity, ask())
+		.await
+		.unwrap()
+		.unwrap()
+		.word;
 	assert!(SPOKEN_CHALLENGE_WORDS.contains(&word.as_str()));
-	assert_eq!(world.call(&ada.identity, ask()).await.unwrap().word, word);
+	let again = world.call(&ada.identity, ask()).await.unwrap().unwrap();
+	assert_eq!(again.word, word);
 
 	// Proof without a window is still refused; the window carries the word.
 	let window = world
@@ -573,7 +747,8 @@ async fn the_spoken_word_comes_from_the_server_list_and_stays_put() {
 		.await
 		.unwrap();
 	// Bound to the proof, the word does not change.
-	assert_eq!(world.call(&ada.identity, ask()).await.unwrap().word, word);
+	let again = world.call(&ada.identity, ask()).await.unwrap().unwrap();
+	assert_eq!(again.word, word);
 
 	// A photo has no word, and someone else's attempt has none for them.
 	let river = seeded(&world, &ada, "Westminster").await;
@@ -586,18 +761,17 @@ async fn the_spoken_word_comes_from_the_server_list_and_stays_put() {
 		)
 		.await
 		.unwrap();
-	assert_invalid(
-		world
-			.call(
-				&ada.identity,
-				IssueSpokenChallenge {
-					attempt_id: river_attempt.attempt_id,
-					requirement_id: proof_of(&river, ProofKind::Photo),
-				},
-			)
-			.await,
-		"noSpokenChallenge",
-	);
+	let river_word = world
+		.call(
+			&ada.identity,
+			IssueSpokenChallenge {
+				attempt_id: river_attempt.attempt_id,
+				requirement_id: proof_of(&river, ProofKind::Photo),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(river_word, None);
 	let eve = world.person("eve@example.com").await;
 	assert_not_found(world.call(&eve.identity, ask()).await);
 }

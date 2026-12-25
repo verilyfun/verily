@@ -40,6 +40,9 @@ to one crates.io release. Update the exact versions in `Cargo.toml`,
 `.github/workflows/release.yml` together. Check the resolved workspace for
 duplicate bridges, including MediaPipe's native host dependency.
 
+`leptoskit_skribble` is the exception. Skribble releases it from its own
+repository, so its exact version moves apart from the others.
+
 The CLI is project-local and keyed by that version. Run
 `devenv shell -- cli:install` after each upgrade. The shell puts
 `.devlogs/lk-<version>/bin` first on `PATH` and shows the install command if
@@ -167,6 +170,17 @@ can eliminate by itself. Every AI integration must preserve these controls:
   instruction override, control-token injection, encoded/obfuscated input,
   malformed output, and provider guardrail rejection. Keep the manual-review
   fallback available because no filter or model provides a zero-bypass proof.
+
+## Agents and phone confirmation
+
+Read [`docs/mcp.md`](docs/mcp.md) before changing the MCP server.
+
+- An agent prepares a change; only the person's own phone makes it. Every MCP
+  tool that would change an account goes through `serve::agent_requests` and
+  waits there. Never add a tool, scope or setting that skips it.
+- Nothing an agent receives may contain the challenge a phone signs, and MCP
+  access tokens must stay refused on every other route.
+- A confirmation without a configured phone check fails, in debug builds too.
 
 ## User-facing vs developer-facing information
 

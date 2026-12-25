@@ -34,6 +34,45 @@ jobs:
       - name: Verify mdt-managed documentation blocks
         run: mdt check
 
+      - name: Install dprint 0.67.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --silent --show-error --location \
+            -o "$tmp/dprint.tgz" \
+            "https://registry.npmjs.org/@dprint/linux-x64-glibc/-/linux-x64-glibc-0.67.2.tgz"
+          got="sha256-$(openssl dgst -sha256 -binary "$tmp/dprint.tgz" | base64)"
+          test "$got" = "sha256-LzFcBgglgyOH9xTS3YYoyZod7atKkiwfPQIW2rcD0JE="
+          tar -xzf "$tmp/dprint.tgz" -C "$tmp"
+          sudo install -m 0755 "$tmp/package/dprint" /usr/local/bin/dprint
+          dprint --version
+
+      # The rest of `lint:format` runs elsewhere: rustfmt in the kit and escrow
+      # jobs, and nixfmt in the commit hook.
+      - name: Check Markdown, TOML, JSON, and YAML formatting
+        run: dprint check
+
+      - name: Install ktlint 1.8.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/ktlint.jar"
+          # Maven Central sometimes turns a shared address away for a moment.
+          curl --fail --silent --show-error --location --retry 5 --retry-delay 5 \
+            -o "$jar" \
+            "https://repo1.maven.org/maven2/com/pinterest/ktlint/ktlint-cli/1.8.0/ktlint-cli-1.8.0-all.jar"
+          got="sha256-$(openssl dgst -sha256 -binary "$jar" | base64)"
+          test "$got" = "sha256-NprSt4n5WgEfgH4fy2kMzvgL180BT9E55zroLcwLrqs="
+
+      # As `lint:native` does. SwiftLint needs a Mac.
+      - name: Lint the Android sources
+        run: |
+          find android verily_attest/android verily_capture/android \
+            \( -name '*.kt' -o -name '*.kts' \) -type f -print0 |
+            xargs -0 java --add-opens=java.base/java.lang=ALL-UNNAMED -jar "$RUNNER_TEMP/ktlint.jar"
+
   kit:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -224,3 +263,45 @@ jobs:
         run: |
           cargo test -p verily_escrow --locked
           cargo test -p verily_escrow --doc --locked
+
+      # The release and hashes that devenv.nix pins through its nixpkgs.
+      # Without the platform tools in place, cargo-build-sbf downloads them
+      # itself and checks no hash.
+      - name: Install cargo-build-sbf from Agave 4.4.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --silent --show-error --location --retry 5 --retry-delay 5 \
+            -o "$tmp/agave.tar.bz2" \
+            "https://github.com/anza-xyz/agave/releases/download/v4.4.1/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          got="sha256-$(openssl dgst -sha256 -binary "$tmp/agave.tar.bz2" | base64)"
+          test "$got" = "sha256-Ww8Px+Tu2s4F9kVd4Aqh8vPRZCBo8ejVB2C6SREsOUE="
+          tar -xjf "$tmp/agave.tar.bz2" -C "$tmp" solana-release/bin/cargo-build-sbf
+          sudo install -m 0755 "$tmp/solana-release/bin/cargo-build-sbf" /usr/local/bin/cargo-build-sbf
+          curl --fail --silent --show-error --location --retry 5 --retry-delay 5 \
+            -o "$tmp/platform-tools.tar.bz2" \
+            "https://github.com/anza-xyz/platform-tools/releases/download/v1.57/platform-tools-linux-x86_64.tar.bz2"
+          got="sha256-$(openssl dgst -sha256 -binary "$tmp/platform-tools.tar.bz2" | base64)"
+          test "$got" = "sha256-sPevEErfcm//KmoJ6i6y8tKWXJIpX01ziMCNFA4MKwA="
+          mkdir -p "$HOME/.cache/solana/v1.57/platform-tools"
+          tar -xjf "$tmp/platform-tools.tar.bz2" -C "$HOME/.cache/solana/v1.57/platform-tools"
+          cargo-build-sbf --version | grep -Fx "Default platform-tools: v1.57"
+
+      # As `build:escrow` and `test:escrow` do.
+      - name: Build the escrow program
+        working-directory: programs
+        run: |
+          cargo-build-sbf \
+            --lto \
+            --manifest-path verily_escrow_sbf/Cargo.toml \
+            --sbf-out-dir ../target/deploy \
+            --no-default-features \
+            --features bpf-entrypoint
+
+      - name: Run the built program in Mollusk
+        working-directory: programs
+        env:
+          RUST_LOG: error
+        run: cargo test --manifest-path verily_escrow/tests/mollusk/Cargo.toml --locked

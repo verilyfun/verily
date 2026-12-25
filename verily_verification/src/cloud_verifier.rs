@@ -86,6 +86,18 @@ pub fn verify(
 			code: "evidence_digest_invalid".to_owned(),
 		};
 	}
+	// The service gives one verdict. A creator who asked for several
+	// independent checks gets a person instead of a weaker check.
+	if proof.policy == ActionVerificationPolicy::ModelCouncil {
+		return Outcome::Decided(Assessment {
+			decision: MediaDecision {
+				verifier_type: VERIFIER_TYPE,
+				reason_code: "media_council_quorum_unavailable",
+				..council::manual_review()
+			},
+			votes: Vec::new(),
+		});
+	}
 	if let Err(refused) = budget.reserve(COST_ID) {
 		return decided(failed(COST_ID, refused.code()), proof);
 	}
@@ -175,8 +187,9 @@ fn read(
 	}
 	if body.len() > MAX_RESPONSE_BYTES
 		|| !content_type
-			.to_ascii_lowercase()
-			.starts_with("application/json")
+			.split(';')
+			.next()
+			.is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
 	{
 		return Err("cloud_verifier_answer_invalid");
 	}
@@ -188,15 +201,46 @@ fn read(
 	{
 		return Err("cloud_verifier_evidence_mismatch");
 	}
+	// Before the rest of the answer is read: a broken answer is asked for
+	// again, and a clean one must not replace this warning.
+	if warns_of_injection(&answer) {
+		return Ok(injected(&answer));
+	}
 	vote(&answer, proof.spoken_word.is_some()).ok_or("cloud_verifier_answer_invalid")
 }
 
+/// Whether the answer reports instructions in the media. Only a plain `false`
+/// says that there are none, and [`vote`] refuses an answer without the field.
+fn warns_of_injection(answer: &Map<String, Value>) -> bool {
+	!matches!(
+		answer.get("promptInjectionDetected"),
+		None | Some(Value::Null | Value::Bool(false))
+	)
+}
+
+/// Media that gives instructions says nothing about the action, so the rest of
+/// the answer doesn't count.
+fn injected(answer: &Map<String, Value>) -> CheckedVote {
+	let model = |field: &str| bounded_string(answer.get("model")?.get(field), 128);
+	CheckedVote {
+		vote: ModelVote {
+			model_id: model("name").unwrap_or_else(|| COST_ID.to_owned()),
+			resolved_model_id: model("version"),
+			verdict: Verdict::Uncertain,
+			confidence: None,
+			spoken: None,
+			error_code: Some(council::PROMPT_INJECTION.to_owned()),
+		},
+		..failed(COST_ID, "")
+	}
+}
+
 fn vote(answer: &Map<String, Value>, spoken: bool) -> Option<CheckedVote> {
+	answer.get("promptInjectionDetected")?.as_bool()?;
 	let model = answer.get("model")?.as_object()?;
 	let name = bounded_string(model.get("name"), 128)?;
 	let version = bounded_string(model.get("version"), 128)?;
 	let confidence = finite_unit(answer.get("confidence")?)?;
-	let injected = answer.get("promptInjectionDetected")?.as_bool()?;
 	let verdict = match answer.get("verdict")?.as_str()? {
 		"accepted" => Verdict::Fulfilled,
 		"rejected" => Verdict::NotFulfilled,
@@ -213,25 +257,14 @@ fn vote(answer: &Map<String, Value>, spoken: bool) -> Option<CheckedVote> {
 	} else {
 		None
 	};
-	// Media that gives instructions says nothing about the action.
 	Some(CheckedVote {
 		vote: ModelVote {
 			model_id: name,
 			resolved_model_id: Some(version),
-			verdict: if injected {
-				Verdict::Uncertain
-			} else {
-				verdict
-			},
+			verdict,
 			confidence: Some(confidence),
-			spoken: heard.map(|heard| {
-				if injected {
-					SpokenVerdict::Unclear
-				} else {
-					heard
-				}
-			}),
-			error_code: injected.then(|| council::PROMPT_INJECTION.to_owned()),
+			spoken: heard,
+			error_code: None,
 		},
 		..failed(COST_ID, "")
 	})

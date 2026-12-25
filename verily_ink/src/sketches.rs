@@ -408,6 +408,25 @@ pub fn arrow_back(size: f32, seed: i64) -> Element {
 	)
 }
 
+/// A small doodled arrow that starts beside the words on its right and hooks
+/// up to what's above them. It's drawn at one size, about a line of a label:
+/// [`arrow_up`] fills in when it's this small.
+pub fn arrow_hook(seed: i64) -> Element {
+	let shapes = vec![
+		Shape::curve([(16.0, 14.5), (10.0, 14.0), (7.0, 10.0), (7.0, 3.0)]),
+		Shape::linear_path([(2.5, 7.5), (7.0, 2.5), (11.5, 7.5)]),
+	];
+	View().aria_hidden(true).child(
+		Sketch::builder()
+			.width(18.0)
+			.height(18.0)
+			.shapes(shapes)
+			.seed(seed)
+			.theme(brand::APP)
+			.build(),
+	)
+}
+
 /// A hand-drawn underline, as wide as the words it sits under.
 pub fn underline(width: f32, seed: i64, tone: Tone) -> Element {
 	let w = f64::from(width);
@@ -481,12 +500,16 @@ pub fn open_box(seed: i64) -> Element {
 		.child(layer("left-0 top-0", sketch(34.0, 32.0, seed, boxed)))
 }
 
+/// How far down its square the tip of [`pin`] is, as a share of its size.
+pub const PIN_TIP: f32 = 0.96;
+
 /// A small place pin in place green, for cards and chips.
 pub fn pin(size: f32, seed: i64) -> Element {
 	let s = f64::from(size);
+	let tip = (s * 0.5, s * f64::from(PIN_TIP));
 	let outline = vec![
 		Shape::curve([
-			(s * 0.5, s * 0.96),
+			tip,
 			(s * 0.24, s * 0.62),
 			(s * 0.14, s * 0.46),
 			(s * 0.18, s * 0.3),
@@ -501,7 +524,7 @@ pub fn pin(size: f32, seed: i64) -> Element {
 			(s * 0.82, s * 0.3),
 			(s * 0.86, s * 0.46),
 			(s * 0.76, s * 0.62),
-			(s * 0.5, s * 0.96),
+			tip,
 		]),
 	];
 	let dot = vec![Shape::Circle {

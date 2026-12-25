@@ -34,7 +34,6 @@ use super::attempts::answers;
 use super::attempts::decision_history;
 use super::attempts::decision_status;
 use super::attempts::evidence_for;
-use super::attempts::first_missing_required;
 use super::attempts::is_media;
 use super::attempts::latest_decision;
 use super::attempts::owned_attempt;
@@ -420,6 +419,8 @@ struct AcceptedProof {
 	/// What a reviewer accepted whose word still counts for a payout.
 	seen: Vec<Evidence>,
 	unseen: Vec<Evidence>,
+	/// Whether a required proof was never sent.
+	is_missing: bool,
 }
 
 impl AcceptedProof {
@@ -450,14 +451,8 @@ pub(super) async fn all_proof_accepted(
 		.await
 		.map_err(db)?;
 	let requirements = requirements(&action)?;
-	if first_missing_required(connection, &attempt, &requirements)
-		.await?
-		.is_some()
-	{
-		return Ok(false);
-	}
 	let proof = accepted_proof(connection, &attempt, &requirements).await?;
-	Ok(!proof.seen.is_empty() && proof.unseen.is_empty())
+	Ok(!proof.is_missing && !proof.seen.is_empty() && proof.unseen.is_empty())
 }
 
 async fn accepted_proof(
@@ -468,9 +463,11 @@ async fn accepted_proof(
 	let mut proof = AcceptedProof {
 		seen: Vec::new(),
 		unseen: Vec::new(),
+		is_missing: false,
 	};
 	for requirement in requirements.iter().filter(|row| row.is_required) {
 		let Some(evidence) = evidence_for(connection, attempt, requirement).await? else {
+			proof.is_missing = true;
 			continue;
 		};
 		let decision = decision_history(evidence.id)

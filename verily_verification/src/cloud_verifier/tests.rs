@@ -408,7 +408,6 @@ fn a_malformed_answer_is_not_guessed_at() {
 		json!({ "confidence": "0.94" }),
 		json!({ "confidence": null }),
 		json!({ "promptInjectionDetected": null }),
-		json!({ "promptInjectionDetected": "false" }),
 		json!({ "model": null }),
 		json!({ "model": "approved-media-model" }),
 		json!({ "model": { "name": "approved-media-model" } }),
@@ -429,6 +428,69 @@ fn a_malformed_answer_is_not_guessed_at() {
 			"{body}"
 		);
 	}
+}
+
+#[test]
+fn a_warning_counts_however_broken_the_answer_is() {
+	let media = link();
+	for changes in [
+		json!({}),
+		json!({ "verdict": "rejected" }),
+		json!({ "verdict": "auto_accept" }),
+		json!({ "verdict": null, "confidence": null, "model": null }),
+		json!({ "model": { "name": "model\u{0}", "version": "1" } }),
+		json!({ "promptInjectionDetected": "true" }),
+		json!({ "promptInjectionDetected": 1 }),
+	] {
+		let mut warning = json!({ "promptInjectionDetected": true });
+		for (name, value) in changes.as_object().unwrap() {
+			warning[name] = value.clone();
+		}
+		let decision = decision(&proof(&media), says(warning));
+		assert_eq!(
+			(decision.status, decision.reason_code),
+			(
+				EvidenceDecisionStatus::ManualReview,
+				"media_security_review_required"
+			),
+			"{changes}"
+		);
+	}
+	// A warning about other bytes says nothing about this proof.
+	assert_eq!(
+		unanswered(
+			&proof(&media),
+			says(json!({ "promptInjectionDetected": true, "observedSha256": "0".repeat(64) }))
+		),
+		"cloud_verifier_evidence_mismatch"
+	);
+}
+
+#[test]
+fn several_independent_checks_need_a_person() {
+	let media = link();
+	let proof = MediaProof {
+		policy: ActionVerificationPolicy::ModelCouncil,
+		..proof(&media)
+	};
+	let (outcome, service) = ask(&proof, says(json!({})));
+	let Outcome::Decided(assessment) = outcome else {
+		panic!("not decided");
+	};
+	assert_eq!(
+		(
+			assessment.decision.status,
+			assessment.decision.reason_code,
+			assessment.votes.len(),
+			service.asked.len()
+		),
+		(
+			EvidenceDecisionStatus::ManualReview,
+			"media_council_quorum_unavailable",
+			0,
+			0
+		)
+	);
 }
 
 #[test]
@@ -453,6 +515,10 @@ fn a_service_that_fails_is_asked_again_later() {
 		),
 		(
 			http(200, "text/html", &valid),
+			"cloud_verifier_answer_invalid",
+		),
+		(
+			http(200, "application/jsonp", &valid),
 			"cloud_verifier_answer_invalid",
 		),
 		(http(200, "", &valid), "cloud_verifier_answer_invalid"),

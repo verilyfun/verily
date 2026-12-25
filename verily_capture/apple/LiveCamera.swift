@@ -128,7 +128,7 @@ final class LiveCamera: NSObject, CameraDriver {
             facing = lens
             let recorder = AVCaptureMovieFileOutput()
             recorder.maxRecordedDuration = CMTime(value: Int64(seconds), timescale: 1)
-            recorder.maxRecordedFileSize = 100 * 1024 * 1024
+            recorder.maxRecordedFileSize = Int64(ReviewLink.byteLimit)
             movie = recorder
             output = recorder
             preset = .hd1280x720
@@ -256,6 +256,9 @@ final class LiveCamera: NSObject, CameraDriver {
             }
         })
         recording = delegate
+        movie.limitBitRate(forSeconds: seconds)
+        // A phone locks itself when nobody touches it, and that ends the recording.
+        UIApplication.shared.isIdleTimerDisabled = true
         movie.startRecording(to: delegate.file.url, recordingDelegate: delegate)
     }
 
@@ -276,6 +279,9 @@ final class LiveCamera: NSObject, CameraDriver {
     }
 
     func close() {
+        // A movie that ended by itself still waits for Stop, and a locked phone
+        // would lose it.
+        UIApplication.shared.isIdleTimerDisabled = false
         operation = nil
         startup?.cancel()
         for token in observers { NotificationCenter.default.removeObserver(token) }

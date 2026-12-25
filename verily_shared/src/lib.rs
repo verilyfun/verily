@@ -8,19 +8,26 @@
 #![deny(unsafe_code)]
 
 pub mod account;
+pub mod approval;
 pub mod evidence;
 pub mod id;
+pub mod motion;
 pub mod records;
 pub mod return_address;
 
 pub use account::{Account, AccountClosure, AccountClosureStatus};
+pub use approval::{
+	AGENT_APPROVAL_DOMAIN, AGENT_APPROVAL_KEY_DOMAIN, agent_approval_integrity_hash,
+	agent_approval_key_challenge, agent_approval_manifest,
+};
 pub use evidence::{
 	CAPTURE_MANIFEST_DOMAIN, CAPTURE_REQUEST_DOMAIN, CaptureChallenge, EVIDENCE_BINDING_DOMAIN,
-	EvidenceBinding, EvidenceError, MediaEvidenceKind, app_attest_assertion_client_data_hash,
-	app_attest_device_client_data, app_attest_registration_client_data_hash,
-	capture_integrity_request_hash, capture_integrity_request_nonce,
-	capture_key_attestation_challenge, capture_provenance_manifest, capture_public_key_id,
-	location_evidence_binding_hash, media_evidence_binding_hash, motion_evidence_binding_hash,
+	EvidenceBinding, EvidenceError, LocationObservation, MediaEvidenceKind,
+	app_attest_assertion_client_data_hash, app_attest_device_client_data,
+	app_attest_registration_client_data_hash, capture_integrity_request_hash,
+	capture_integrity_request_nonce, capture_key_attestation_challenge,
+	capture_provenance_manifest, capture_public_key_id, location_evidence_binding_hash,
+	media_evidence_binding_hash, motion_evidence_binding_hash, motion_trace_digest,
 	normalize_capture_challenge, normalize_evidence_binding_hash, qr_evidence_binding_hash,
 	sha256_bytes, sha256_hex,
 };
@@ -36,7 +43,7 @@ pub use records::{
 	EvidenceDecisionStatus, EvidenceProvenanceLevel, EvidenceReviewQueueItem,
 	EvidenceSubmissionResult, LocalCheckModelView, LocalCheckTask, MediaUploadConfirmation,
 	MissingResource, PayoutReviewView, PayoutWalletLinkChallengeView, PayoutWalletView,
-	RewardCluster, RewardEndPlan, RewardFundingPlan, RewardOutcome, RewardPayoutStatus,
-	RewardPayoutView, RewardPoolStatus, RewardPoolView, RewardProblem, RewardSummary,
-	RewardTermsDraft, Timestamp, payout_needs_person,
+	RewardClosePlan, RewardCluster, RewardEndPlan, RewardFundingPlan, RewardOutcome,
+	RewardPayoutStatus, RewardPayoutView, RewardPoolStatus, RewardPoolView, RewardProblem,
+	RewardSummary, RewardTermsDraft, Timestamp, payout_needs_person,
 };
