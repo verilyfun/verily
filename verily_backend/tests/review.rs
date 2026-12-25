@@ -19,6 +19,7 @@ use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
 use verily_api::PayoutStatus;
 use verily_api::ProofKind;
+use verily_api::ProofMeasurement;
 use verily_api::ProofNeed;
 use verily_api::ProofReason;
 use verily_app::ops::BeginAttempt;
@@ -27,6 +28,7 @@ use verily_app::ops::CanReview;
 use verily_app::ops::CompleteAttempt;
 use verily_app::ops::CreateWalletLinkChallenge;
 use verily_app::ops::GetAction;
+use verily_app::ops::GetAppealProof;
 use verily_app::ops::LinkPayoutWallet;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyAppeals;
@@ -1864,6 +1866,67 @@ async fn only_the_creator_and_other_scoped_reviewers_can_answer_an_appeal() {
 			.resolved_by,
 		case.creator.account()
 	);
+}
+
+/// Whoever decides sees what they decide about, and nobody else does. Verily's
+/// site tells people that a creator may look at their proof for an appeal.
+#[tokio::test]
+async fn an_appealed_proof_is_shown_to_whoever_decides_it() {
+	let world = world().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	let other = world.person("other@example.com").await;
+	let ask = || GetAppealProof {
+		appeal_id: case.id.clone(),
+	};
+	let sys = world.db.system("find the proof and what was measured");
+	let mut evidence = Evidence::query().one(&sys).await.unwrap();
+	let measured = ProofMeasurement::VenueCode;
+	evidence.measurement = Some(serde_json::to_string(&measured).unwrap());
+	evidence.save(&sys).await.unwrap();
+	for actor in [&case.creator, &case.reviewer] {
+		let shown = world.call(&actor.identity, ask()).await.unwrap();
+		let [proof] = shown.as_slice() else {
+			panic!("one rejected proof: {shown:?}")
+		};
+		assert_eq!(proof.id, evidence.id.to_string());
+		assert_eq!(proof.kind, ProofKind::Audio);
+		assert_eq!(proof.measured, Some(measured.clone()));
+		assert!(proof.media_review_url.is_some() && proof.media_expires_at_ms.is_some());
+		let printed = format!("{shown:?}");
+		assert!(!printed.contains("http"), "{printed}");
+	}
+	// A place leaves nothing to look at, and a creator isn't told how far away
+	// someone was.
+	let mut action = ActionRow::get(&sys, case.action.id).await.unwrap();
+	let audio = action.requirements_json.clone();
+	let mut stored: serde_json::Value = serde_json::from_str(&audio).unwrap();
+	stored[0]["draft"]["kind"] = serde_json::json!("location");
+	action.requirements_json = stored.to_string();
+	action.save(&sys).await.unwrap();
+	for (actor, measured) in [
+		(&case.creator, None),
+		(&case.reviewer, Some(measured.clone())),
+	] {
+		let shown = world.call(&actor.identity, ask()).await.unwrap();
+		assert_eq!(shown[0].kind, ProofKind::Presence);
+		assert_eq!(shown[0].measured, measured);
+		assert_eq!(shown[0].media_review_url, None);
+	}
+	let mut action = ActionRow::get(&sys, case.action.id).await.unwrap();
+	action.requirements_json = audio;
+	action.save(&sys).await.unwrap();
+
+	assert_unauthorized(world.call(&world.anonymous(), ask()).await);
+	for actor in [&other, &case.participant] {
+		assert_not_found(world.call(&actor.identity, ask()).await);
+	}
+	world
+		.call(&case.creator.identity, case.resolve(false))
+		.await
+		.unwrap();
+	for actor in [&case.creator, &case.reviewer] {
+		assert_conflict(world.call(&actor.identity, ask()).await, "alreadyResolved");
+	}
 }
 
 #[tokio::test]

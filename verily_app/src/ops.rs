@@ -22,6 +22,7 @@ use crate::model::AppLinkRedirect;
 use crate::model::AppLinkView;
 use crate::model::AppProofPhase;
 use crate::model::AppealItem;
+use crate::model::AppealProof;
 use crate::model::AppealReceipt;
 use crate::model::AttemptOpened;
 use crate::model::AttemptOutcome;
@@ -618,6 +619,15 @@ pub async fn list_review_appeals(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<AppealItem>> {
 	verily_backend::serve::list_review_appeals(cx).await
+}
+
+/// The rejected proof of an open appeal, for whoever may decide it.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn get_appeal_proof(
+	cx: &leptoskit::rpc::QueryCx,
+	appeal_id: String,
+) -> leptoskit::rpc::Result<Vec<AppealProof>> {
+	verily_backend::serve::get_appeal_proof(cx, appeal_id).await
 }
 
 /// Resolves an open appeal (`overturn = true` verifies the attempt).

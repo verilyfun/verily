@@ -9,6 +9,7 @@
 
 mod agent_change;
 mod agents;
+mod appeal_proof;
 mod attempt;
 mod availability;
 mod chrome;
@@ -28,6 +29,7 @@ mod partner_return;
 mod partner_test;
 #[cfg(any(test, feature = "android", feature = "ios"))]
 mod phone_links;
+mod proof_media;
 // The generated module publishes `axum_route_list`, which this app does not
 // call, and each path is built with `.into()` the router generator emits.
 #[allow(dead_code, clippy::useless_conversion)]
