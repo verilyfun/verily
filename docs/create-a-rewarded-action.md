@@ -707,8 +707,11 @@ confirm it.
 
 **If you see "The action changed since your agent prepared this", nothing was
 changed.** You, your App, or another agent changed the action after this agent
-read it, or its reward ended. The agent sees the request as `outdated`. It has
-to read the action again and make a new request.
+read it. The agent sees the request as `outdated`. It has to read the action
+again and make a new request.
+
+**If you see "The reward ended before you confirmed", nothing was published.**
+Open the draft and publish it yourself, without the reward.
 
 An agent can edit a draft until you start to fund it. After an action is
 published, an agent can only prepare a pause, a resume, or a new action.
