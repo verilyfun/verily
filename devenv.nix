@@ -108,8 +108,13 @@ let
     # `remerge`, and ask it for the commit first.
     export PATH="${pkgs.git}/bin:$PATH"
     pushed="$(git rev-parse --verify "''${PRE_COMMIT_TO_REF:-HEAD}^{commit}")"
-    exec ${pkgs.gitleaks}/bin/gitleaks detect --verbose --redact --config .gitleaks.toml \
-      --log-opts="--diff-merges=remerge $pushed --not --remotes=''${PRE_COMMIT_REMOTE_NAME:-origin}"
+    scan() {
+      ${pkgs.gitleaks}/bin/gitleaks detect --verbose --redact --config .gitleaks.toml \
+        --log-opts="$1 $pushed --not --remotes=''${PRE_COMMIT_REMOTE_NAME:-origin}"
+    }
+    scan --diff-merges=remerge
+    # `remerge` shows nothing for a merge of more than two branches.
+    scan "--diff-merges=first-parent --min-parents=3"
   '';
   # Reads the port of this checkout's running Postgres from its pid file, so
   # several worktrees can each run a private database.

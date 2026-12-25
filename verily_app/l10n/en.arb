@@ -5346,7 +5346,7 @@
   "@approveLookAgain": {
     "description": "Below approveOutdated. The agent may not be able to repeat the request, so it doesn't say that it can."
   },
-  "approveRewardEnded": "The reward ended before you confirmed",
+  "approveRewardEnded": "The reward has ended",
   "@approveRewardEnded": {
     "description": "The request was to publish a draft with its reward."
   },
