@@ -42,9 +42,9 @@ fn valid((lat, lon): Point) -> bool {
 	(-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
 }
 
-/// Both coordinates, when someone pastes what another map app copied, such as
+/// Both coordinates in one field, as other map apps copy them, such as
 /// "51.507400, -0.127800". Three decimal places tell that from a decimal comma.
-fn pasted(text: &str) -> Option<(String, String)> {
+fn pair(text: &str) -> Option<(String, String)> {
 	let (latitude, longitude) = text.split_once(',')?;
 	let exact = |part: &str| {
 		let part = part.trim();
@@ -71,6 +71,8 @@ enum Status {
 
 #[derive(Clone, Copy)]
 pub(super) struct Pin {
+	/// What each field shows. Someone who types both coordinates into one field
+	/// keeps them there, so that every digit lands where it was typed.
 	text: RwSignal<(String, String)>,
 	// Screen-scoped so leaving the editor also invalidates a pending request.
 	request: RwSignal<(u64, Status)>,
@@ -101,7 +103,7 @@ impl Pin {
 		required: bool,
 		radius: i64,
 	) -> Result<Option<Point>, Vec<Problem>> {
-		let (lat, lon) = self.text.get();
+		let (lat, lon) = self.coordinates();
 		let (lat, lon) = (lat.trim(), lon.trim());
 		let mut found = Vec::new();
 		let mut read = |spot, text: &str, in_range: fn(f64) -> bool| {
@@ -137,9 +139,41 @@ impl Pin {
 		}
 	}
 
+	/// Each coordinate on its own, also when one field holds both.
+	fn coordinates(self) -> (String, String) {
+		let (latitude, longitude) = self.text.get();
+		pair(&latitude)
+			.or_else(|| pair(&longitude))
+			.unwrap_or((latitude, longitude))
+	}
+
+	/// One field now says `next`, and the other keeps its own coordinate.
+	fn edit(self, field: Spot, next: &str) {
+		self.cancel();
+		let shown = self.text.get_untracked();
+		let (latitude, longitude) = self.coordinates();
+		let (last, latitude_field) = match field {
+			Spot::Latitude => (shown.0, true),
+			_ => (shown.1, false),
+		};
+		let both = pair(next);
+		// Someone who types gets to the comma first, so this was pasted.
+		let pasted = both.is_some() && !last.contains(',');
+		let (latitude, longitude) = both.unwrap_or((latitude, longitude));
+		self.text.set(match latitude_field {
+			_ if pasted => (latitude, longitude),
+			true => (next.to_owned(), longitude),
+			false => (latitude, next.to_owned()),
+		});
+		// The pin is somewhere else now, so show its whole area.
+		if self.point().is_some() {
+			self.view.set(None);
+		}
+	}
+
 	/// Where the pin is, once both coordinates make sense.
 	fn point(self) -> Option<Point> {
-		let (latitude, longitude) = self.text.get();
+		let (latitude, longitude) = self.coordinates();
 		let point = latitude
 			.trim()
 			.parse()
@@ -258,16 +292,10 @@ impl Pin {
 		}
 		fields
 			.child(problems.field(Spot::Latitude, lat, false, move |next| {
-				self.cancel();
-				self.text.set(
-					pasted(next).unwrap_or_else(|| (next.to_owned(), self.text.get_untracked().1)),
-				);
+				self.edit(Spot::Latitude, next);
 			}))
 			.child(problems.field(Spot::Longitude, lon, false, move |next| {
-				self.cancel();
-				self.text.set(
-					pasted(next).unwrap_or_else(|| (self.text.get_untracked().0, next.to_owned())),
-				);
+				self.edit(Spot::Longitude, next);
 			}))
 			.child(chrome::Label(l.editor_radius(radius.get())))
 			.child(
@@ -486,13 +514,10 @@ mod tests {
 	}
 
 	#[test]
-	fn a_pasted_pair_fills_both_fields_and_a_decimal_comma_does_not() {
+	fn a_pair_has_three_decimals_each_and_a_decimal_comma_is_none() {
 		let both = |lat: &str, lon: &str| Some((lat.to_owned(), lon.to_owned()));
-		assert_eq!(
-			pasted("51.507400, -0.127800"),
-			both("51.507400", "-0.127800")
-		);
-		assert_eq!(pasted(" -33.8568,151.2153 "), both("-33.8568", "151.2153"));
+		assert_eq!(pair("51.507400, -0.127800"), both("51.507400", "-0.127800"));
+		assert_eq!(pair(" -33.8568,151.2153 "), both("-33.8568", "151.2153"));
 		for text in [
 			"51.5074",
 			"51,5074",
@@ -503,8 +528,41 @@ mod tests {
 			"51.5074N, 0.1278W",
 			"",
 		] {
-			assert_eq!(pasted(text), None, "{text}");
+			assert_eq!(pair(text), None, "{text}");
 		}
+	}
+
+	#[test]
+	fn a_pair_typed_by_hand_keeps_every_digit_where_it_was_typed() {
+		test_runtime::install();
+		Owner::new().with(|| {
+			let pin = Pin::new("test");
+			let texts = |lat: &str, lon: &str| (lat.to_owned(), lon.to_owned());
+			let type_in = |field, text: &str| {
+				for end in 1..=text.len() {
+					pin.edit(field, &text[..end]);
+				}
+			};
+			let london = "51.507400, -0.127800";
+			type_in(Spot::Latitude, london);
+			assert_eq!(pin.text.get(), texts(london, "-0.127800"));
+			assert_eq!(pin.for_save(true, 100), Ok(Some((51.5074, -0.1278))));
+
+			// Changing one coordinate leaves the other as it is.
+			pin.edit(Spot::Longitude, "-0.1279");
+			assert_eq!(pin.text.get(), texts("51.507400", "-0.1279"));
+			type_in(Spot::Longitude, "-33.8568,151.2153");
+			assert_eq!(pin.text.get(), texts("-33.8568", "-33.8568,151.2153"));
+			pin.edit(Spot::Latitude, "-33.9");
+			assert_eq!(pin.text.get(), texts("-33.9", "151.2153"));
+
+			// Pasted into either field, also over a coordinate, it fills both.
+			for field in [Spot::Latitude, Spot::Longitude] {
+				pin.edit(field, "1.5");
+				pin.edit(field, london);
+				assert_eq!(pin.text.get(), texts("51.507400", "-0.127800"));
+			}
+		});
 	}
 
 	#[test]
@@ -586,6 +644,36 @@ mod tests {
 			))
 			.unwrap();
 			assert_eq!(pin.view.get(), None);
+
+			// So does another place, typed while the map looks far around.
+			for _ in 0..4 {
+				ui.tap(&button(l.map_zoom_out())).unwrap();
+			}
+			assert!(ui.find_all(&area).is_empty());
+			ui.find(&Finder::text(l.editor_pin_map_hint())).unwrap();
+			let field = |label| Finder::aria_role(Role::TextBox, label);
+			ui.enter_text(&field(l.editor_latitude_label()), "48.85837")
+				.unwrap();
+			ui.find(&area).unwrap();
+			ui.find(&Finder::text(l.editor_pin_map_area_hint()))
+				.unwrap();
+
+			// The map ends before the poles, and leaves a pin there alone.
+			ui.enter_text(&field(l.editor_latitude_label()), "89.5")
+				.unwrap();
+			assert!(ui.find_all(&area).is_empty());
+			ui.tap(&button(l.map_move_east())).unwrap();
+			ui.tap(&button(l.map_zoom_in())).unwrap();
+			assert_eq!(pin.point(), Some((89.5, -0.987_654_321)));
+
+			// One moved as far as the map goes stays on it.
+			pin.load(Some(85.0511), Some(10.0));
+			ui.pump();
+			for _ in 0..3 {
+				ui.tap(&button(l.map_move_north())).unwrap();
+			}
+			assert_eq!(pin.point(), Some((85.051_129, 10.0)));
+			ui.find(&area).unwrap();
 
 			// The phone's own answer still arrives while the map is open.
 			pin.locate(ready(found(1.0, 2.0)), pending::<()>());
