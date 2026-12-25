@@ -51,6 +51,8 @@ pub async fn list_my_payouts(cx: &rpc::QueryCx) -> rpc::Result<Vec<PayoutRow>> {
 	Ok(payouts
 		.into_iter()
 		.map(|payout| PayoutRow {
+			link_wallet_by: (payout.status == RewardPayoutStatus::AwaitingWallet)
+				.then(|| payout.payable_until.to_rfc3339()),
 			id: payout.id.to_string(),
 			action_title: payout.action_title,
 			amount_label: amount_label(payout.amount, payout.decimals, &payout.token_symbol),

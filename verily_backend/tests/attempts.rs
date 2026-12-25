@@ -204,6 +204,9 @@ async fn an_attempt_is_opened_once_per_period() {
 	assert_eq!(mine.len(), 1);
 	assert_eq!(mine[0].status, AttemptStatus::CollectingEvidence);
 	assert_eq!(mine[0].action_title, river.title);
+	assert_eq!(mine[0].action_id.as_ref(), Some(&river.id));
+	let started = mine[0].started_at.as_deref().unwrap();
+	assert!(chrono::DateTime::parse_from_rfc3339(started).is_ok());
 
 	assert_not_found(
 		world

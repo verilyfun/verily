@@ -22,6 +22,7 @@ use verily_api::ProofKind;
 use verily_api::ProofNeed;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
+use verily_app::ops::CanReview;
 use verily_app::ops::CompleteAttempt;
 use verily_app::ops::CreateWalletLinkChallenge;
 use verily_app::ops::GetAction;
@@ -176,6 +177,17 @@ fn review(id: &str, accept: bool, note: &str) -> ReviewAttempt {
 
 async fn status(world: &World, who: &Person) -> AttemptStatus {
 	world.call(&who.identity, ListMyAttempts {}).await.unwrap()[0].status
+}
+
+#[tokio::test]
+async fn only_a_reviewer_is_told_about_the_queue() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	assert!(!world.call(&ada.identity, CanReview {}).await.unwrap());
+	assert!(world.call(&rex.identity, CanReview {}).await.unwrap());
+	assert_unauthorized(world.call(&world.anonymous(), CanReview {}).await);
 }
 
 #[tokio::test]

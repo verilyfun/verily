@@ -9,6 +9,7 @@ use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::Pressable;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
@@ -20,19 +21,24 @@ use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
+use crate::availability;
 use crate::chrome;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AppealReceipt;
 use crate::model::AppealStatus;
 use crate::model::AttemptRow;
 use crate::model::AttemptStatus;
+use crate::model::NoReward;
 use crate::model::PayoutRow;
 use crate::model::PayoutStatus;
 use crate::model::WalletLink;
+use crate::ops::CanReview;
 use crate::ops::ListMyAttempts;
 use crate::ops::ListMyPayouts;
 use crate::ops::SubmitAppeal;
 use crate::ops::WalletStatus;
+use crate::routes::Action;
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::state::mutation;
@@ -50,6 +56,8 @@ pub fn Page(navigation: &Navigation) -> Element {
 	let attempts = use_rpc_query(|| ListMyAttempts {});
 	let payouts = use_rpc_query(|| ListMyPayouts {});
 	let wallet = use_rpc_query(|| WalletStatus {});
+	let can_review = use_rpc_query(|| CanReview {});
+	let actions = navigation.clone();
 	let review = navigation.clone();
 	let appeals = navigation.clone();
 	let apps = navigation.clone();
@@ -105,7 +113,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 							For(
 								move || attempts.data().unwrap_or_default(),
 								|row: &AttemptRow| row.id.clone(),
-								AttemptTile,
+								move |row| AttemptTile(actions.clone(), row),
 							)
 							.class(theme::STACK),
 						),
@@ -141,13 +149,13 @@ pub fn Page(navigation: &Navigation) -> Element {
 				.with(
 					View()
 						.class(theme::ROW)
-						.child(
+						.children((can_review.data() == Some(true)).then(|| {
 							chrome::Quiet::builder()
 								.label(l10n.me_link_review())
 								.on_press(move || review.navigate(Route::Reviews))
 								.seed(401)
-								.build(),
-						)
+								.build()
+						}))
 						.child(
 							chrome::Quiet::builder()
 								.label(l10n.apps_title())
@@ -229,6 +237,7 @@ fn WalletCard(wallet: QueryHandle<WalletLink, FnError>) -> Element {
 							.child(chrome::Label(title)),
 					),
 			)
+			.with((!linked && can_link).then(|| chrome::Body(l10n.me_wallet_unlinked_body())))
 			.with(button)
 			.with(fault_line.map(chrome::Body)),
 	)
@@ -258,7 +267,7 @@ fn press_wallet_link(
 	});
 }
 
-fn wallet_fault(l10n: &crate::l10n::L10n, fault: LinkFault) -> &'static str {
+fn wallet_fault(l10n: &L10n, fault: LinkFault) -> &'static str {
 	match fault {
 		LinkFault::Unsupported => l10n.me_wallet_unsupported(),
 		LinkFault::Unavailable => l10n.me_wallet_failure_unavailable(),
@@ -270,12 +279,56 @@ fn wallet_fault(l10n: &crate::l10n::L10n, fault: LinkFault) -> &'static str {
 	}
 }
 
-/// One attempt. A verified one gets the stamp; one with a person says so in
-/// violet; an appeal, when the server allows it, stays on this card.
+/// `Started 3 January, 09:00 UTC` and the like, or nothing without a date.
+fn dated(instant: Option<&str>, l10n: &L10n) -> Option<String> {
+	instant.and_then(|at| availability::words(at, availability::now(), l10n))
+}
+
+/// One attempt, whose title opens the action. A verified one gets the stamp, and
+/// says why it won nothing; one with a person says so in violet; an appeal, when
+/// the server allows it, stays on this card.
 #[component]
-fn AttemptTile(row: AttemptRow) -> Element {
+fn AttemptTile(navigation: Navigation, row: AttemptRow) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
+	let open = row.action_id.map(|action| {
+		move || {
+			navigation.navigate(Action {
+				action: action.clone(),
+			});
+		}
+	});
+	let name = if row.action_title.is_empty() {
+		l10n.me_attempt_unknown_action().to_owned()
+	} else {
+		row.action_title
+	};
+	let title = match open.clone() {
+		Some(open) => Pressable(name.clone())
+			.class(theme::PRESS)
+			.class("min-h-11 max-w-full self-start justify-center rounded-2xl")
+			.on_press(open)
+			.child(chrome::Title(name)),
+		None => chrome::Title(name),
+	};
+	let carry_on = open
+		.filter(|_| row.status == AttemptStatus::CollectingEvidence)
+		.map(|open| {
+			chrome::Quiet::builder()
+				.label(l10n.me_attempt_continue())
+				.on_press(open)
+				.seed(seed + 7)
+				.build()
+		});
+	let started = dated(row.started_at.as_deref(), &l10n)
+		.map(|date| chrome::Muted(l10n.me_attempt_started(&date)));
+	let no_reward = row.no_reward.map(|reason| {
+		chrome::Body(match reason {
+			NoReward::AllTaken => l10n.reward_outcome_pool_empty(),
+			NoReward::AccountLimit => l10n.reward_outcome_account_limit(),
+			NoReward::Ended => l10n.reward_outcome_pool_ended(),
+		})
+	});
 	let words = match row.status {
 		AttemptStatus::CollectingEvidence => l10n.attempt_status_collecting_evidence(),
 		AttemptStatus::Verifying => l10n.attempt_status_verifying(),
@@ -315,8 +368,10 @@ fn AttemptTile(row: AttemptRow) -> Element {
 	chrome::Card(
 		seed,
 		Fragment::new()
-			.with(chrome::Title(row.action_title))
+			.with(View().class("gap-1").child(title).children(started))
 			.with(status)
+			.with(no_reward)
+			.with(carry_on)
 			.with(appeal),
 	)
 }
@@ -340,11 +395,15 @@ fn PayoutTile(row: PayoutRow) -> Element {
 		PayoutStatus::Released => chrome::Chip(Role::Reward, status, seed + 2),
 		_ => chrome::Body(status),
 	};
+	// Nobody pays it after that.
+	let link_by = dated(row.link_wallet_by.as_deref(), &l10n)
+		.map(|date| chrome::Body(l10n.me_payout_payable_until(&date)));
 	chrome::Card(
 		seed,
 		Fragment::new()
 			.with(chrome::Title(row.action_title))
-			.with(outcome),
+			.with(outcome)
+			.with(link_by),
 	)
 }
 
@@ -486,7 +545,14 @@ mod tests {
 			action_title: "Visit the market".into(),
 			status: AttemptStatus::Rejected,
 			appeal,
+			action_id: None,
+			started_at: None,
+			no_reward: None,
 		}
+	}
+
+	fn tile(row: AttemptRow) -> WidgetTester {
+		tester(move || AttemptTile(Navigation::new(Route::Me), row.clone()))
 	}
 
 	fn settle(tester: &mut WidgetTester, text: &str) {
@@ -515,7 +581,7 @@ mod tests {
 			AppealStatus::Accepted,
 			AppealStatus::Rejected,
 		] {
-			let tester = tester(move || AttemptTile(row(status)));
+			let tester = tile(row(status));
 			assert!(tester.find_all(&button("Appeal")).is_empty());
 			assert!(
 				tester
@@ -523,7 +589,7 @@ mod tests {
 					.is_empty()
 			);
 		}
-		let mut tester = tester(|| AttemptTile(row(AppealStatus::Available)));
+		let mut tester = tile(row(AppealStatus::Available));
 		assert!(tester.find(&button("Appeal")).is_ok());
 		assert!(
 			tester
@@ -542,6 +608,102 @@ mod tests {
 			tester.tap(&button("Send appeal")).is_err(),
 			"blank appeal is disabled"
 		);
+	}
+
+	#[test]
+	fn an_attempt_opens_its_action_and_an_unfinished_one_asks_to_carry_on() {
+		for (status, name) in [
+			(AttemptStatus::CollectingEvidence, "Visit the market"),
+			(AttemptStatus::CollectingEvidence, "Carry on"),
+			(AttemptStatus::Rejected, "Visit the market"),
+		] {
+			let navigation = Navigation::new(Route::Me);
+			let moved = navigation.clone();
+			let row = AttemptRow {
+				status,
+				action_id: Some("the-action".into()),
+				started_at: Some("2026-01-03T09:00:00Z".into()),
+				..row(AppealStatus::Unavailable)
+			};
+			let mut tester = tester(move || AttemptTile(navigation.clone(), row.clone()));
+			assert!(tester.tree().contains("Started 3 January"), "{status:?}");
+			assert_eq!(
+				tester.find_all(&button("Carry on")).len(),
+				usize::from(status == AttemptStatus::CollectingEvidence)
+			);
+			tester.tap(&button(name)).unwrap();
+			let page = Route::from(Action {
+				action: "the-action".into(),
+			});
+			assert_eq!(moved.current(), page, "{name}");
+		}
+	}
+
+	#[test]
+	fn an_attempt_without_a_page_opens_nothing() {
+		let shown = tile(AttemptRow {
+			status: AttemptStatus::CollectingEvidence,
+			action_title: String::new(),
+			..row(AppealStatus::Unavailable)
+		});
+		assert!(shown.find(&Finder::text("An action you tried")).is_ok());
+		assert!(shown.find_all(&button("An action you tried")).is_empty());
+		assert!(shown.find_all(&button("Carry on")).is_empty());
+	}
+
+	#[test]
+	fn a_verified_attempt_says_why_it_won_nothing() {
+		let l10n = crate::l10n::L10n::new(&[]);
+		for (reason, words) in [
+			(NoReward::AllTaken, l10n.reward_outcome_pool_empty()),
+			(NoReward::AccountLimit, l10n.reward_outcome_account_limit()),
+			(NoReward::Ended, l10n.reward_outcome_pool_ended()),
+		] {
+			let shown = tile(AttemptRow {
+				status: AttemptStatus::Verified,
+				no_reward: Some(reason),
+				..row(AppealStatus::Unavailable)
+			});
+			assert!(shown.find(&Finder::text(words)).is_ok(), "{reason:?}");
+		}
+	}
+
+	#[test]
+	fn a_payout_says_until_when_a_wallet_can_be_linked() {
+		let payout = |link_wallet_by: Option<&str>| PayoutRow {
+			id: "payout".into(),
+			action_title: "Visit the market".into(),
+			amount_label: "5 USDC".into(),
+			status: PayoutStatus::AwaitingWallet,
+			link_wallet_by: link_wallet_by.map(ToOwned::to_owned),
+		};
+		let waiting = payout(Some("2026-01-03T09:00:00Z"));
+		let shown = tester(move || PayoutTile(waiting.clone()));
+		assert!(shown.tree().contains("Link a wallet by 3 January"));
+		let without = payout(None);
+		let shown = tester(move || PayoutTile(without.clone()));
+		assert!(!shown.tree().contains("Link a wallet by"));
+	}
+
+	#[test]
+	fn only_a_reviewer_is_offered_the_review_queue() {
+		for (answer, offered) in [(Some(true), 1), (Some(false), 0), (None, 0)] {
+			let navigation = Navigation::new(Route::Me);
+			let mut tester = tester(move || {
+				if let Some(answer) = answer {
+					leptoskit::query::use_query_client().set_query_data(
+						&query_scope::<CanReview>(),
+						CanReview {}.into(),
+						answer,
+					);
+				}
+				Page::builder().navigation(&navigation).build()
+			});
+			tester.resize(390.0, 3000.0).unwrap();
+			tester.pump();
+			assert_eq!(tester.find_all(&button("Review proof")).len(), offered);
+			assert_eq!(tester.find_all(&button("Appeals on your actions")).len(), 1);
+		}
 	}
 
 	#[test]

@@ -2132,6 +2132,9 @@ mod tests {
 						action_title: "Clap".into(),
 						status: known,
 						appeal: crate::model::AppealStatus::Unavailable,
+						action_id: None,
+						started_at: None,
+						no_reward: None,
 					}],
 				);
 				client.provide();

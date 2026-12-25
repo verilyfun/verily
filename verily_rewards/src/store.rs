@@ -1655,6 +1655,8 @@ pub async fn list_payouts(
 	for payout in payouts {
 		let pool = RewardPoolRow::get(connection, payout.pool_id).await?;
 		let mut view = payout_view(&payout, &pool);
+		// A creator who ends the reward early brings its refund date forward.
+		view.payable_until = view.payable_until.min(pool.refund_after);
 		// The row says why it wasn't paid. Its winner needs to know that nobody
 		// is trying any more.
 		if release::is_over(&payout, &pool, now) {
