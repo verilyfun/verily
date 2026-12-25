@@ -44,6 +44,7 @@ use crate::host::PlaceFault;
 use crate::host::SigningFault;
 use crate::host::StopFault;
 use crate::host::coaching::{self, Counter, Target};
+use crate::host::loudness;
 use crate::host::measuring::{self, COUNTDOWN_SECONDS, Miss, STEP_BACK_SECONDS, Stage};
 use crate::host::recording::{self, Clock, Length};
 use crate::l10n::use_l10n;
@@ -321,6 +322,26 @@ fn MovingPanel(stage: RwSignal<Stage>, prepare: String) -> Element {
 		)
 }
 
+/// How loud the sound is: marks that light up from the left. The recording's
+/// clock says the rest to somebody who can't see them.
+#[component]
+fn SoundMeter(level: RwSignal<u8>) -> Element {
+	let marks = (1..=loudness::MARKS).map(|mark| {
+		View()
+			.test_id("sound-mark")
+			.class(format!(
+				"w-2 h-5 rounded-full {}",
+				verily_ink::tone_class("bg", verily_ink::CHALK)
+			))
+			.bind_opacity(move || if level.get() >= mark { 1.0 } else { 0.25 })
+	});
+	View()
+		.test_id("sound-level")
+		.aria_hidden(true)
+		.class("flex-row items-center justify-center gap-1 pt-3")
+		.children(marks)
+}
+
 /// Why a movement wasn't sent, and what to do differently.
 #[component]
 fn MissNote(miss: Miss) -> Element {
@@ -421,6 +442,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let stage = remember(&format!("{key}.stage"), || {
 		Stage::Countdown(COUNTDOWN_SECONDS)
 	});
+	// Changes even more often.
+	let sound_level = remember(&format!("{key}.sound_level"), || 0_u8);
 	let opened_ms = remember(&format!("{key}.opened"), || 0_u64);
 	let clock = Clock {
 		seconds: remember(&format!("{key}.seconds"), || 0),
@@ -767,6 +790,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									counter.set(Counter::Loading);
 									phase.set(Phase::Recording);
 									let limits = recording::limits(&window);
+									let is_sound = window.kind == ProofKind::Audio;
 									let recording = move || {
 										phase.try_get() == Some(Phase::Recording)
 											&& active_window
@@ -775,6 +799,13 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 												.is_some_and(|w| w.challenge == window.challenge)
 									};
 									clock.start(limits, recording.clone(), stop_recording);
+									if is_sound {
+										Executor::spawn_local(loudness::watch(
+											recording.clone(),
+											move |level| sound_level.set(level),
+											host::sound_level,
+										));
+									}
 									if let Some(target) = target {
 										let reached = Cell::new(false);
 										let current = recording.clone();
@@ -895,7 +926,13 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 										theme::LABEL,
 										verily_ink::tone_class("text", verily_ink::CHALK)
 									))
-								})),
+								}))
+								.children(
+									window
+										.as_ref()
+										.filter(|window| window.kind == ProofKind::Audio)
+										.map(|_| SoundMeter(sound_level)),
+								),
 						),
 					Phase::Moving => {
 						MovingPanel(stage, l10n.capture_motion_countdown_body().to_owned())
@@ -2553,6 +2590,41 @@ mod tests {
 		tester.pump();
 		assert!(tester.find(&Finder::text("1:05 of 1:30")).is_ok());
 		assert!(tester.find_all(&hint).is_empty());
+	}
+
+	#[test]
+	fn a_sound_recording_shows_that_the_phone_hears_it() {
+		let store = crate::state::Store::default();
+		let client = QueryClient::new();
+		let window = sound_window();
+		let level = store.signal("capture.attempt.sound.sound_level", || 0_u8);
+		let (mut tester, _) = render_capture(
+			&store,
+			&client,
+			Phase::Recording,
+			"sound",
+			Some(window),
+			None,
+		);
+		let lit = |tester: &WidgetTester| {
+			let marks = tester.find_all(&Finder::test_id("sound-mark"));
+			assert_eq!(marks.len(), usize::from(loudness::MARKS));
+			let lit = |mark: &leptoskit_testing::Widget| mark.props.opacity == Some(1.0);
+			assert!(marks.is_sorted_by_key(|mark| !lit(mark)));
+			marks.into_iter().filter(lit).count()
+		};
+		assert_eq!(lit(&tester), 0);
+		for loud in [7, loudness::MARKS, 0] {
+			level.set(loud);
+			tester.pump();
+			assert_eq!(lit(&tester), usize::from(loud));
+		}
+		// A video shows the scene itself.
+		let mut window = sound_window();
+		window.kind = ProofKind::Video;
+		window.requirement_id = "video".into();
+		let (tester, _) = capture_screen(Phase::Recording, "video", Some(window), None);
+		assert!(tester.find_all(&Finder::test_id("sound-level")).is_empty());
 	}
 
 	#[test]

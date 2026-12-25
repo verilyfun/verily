@@ -19,6 +19,7 @@ use crate::model::ProofKind;
 #[cfg(any(test, all(feature = "native", target_arch = "wasm32")))]
 mod app_attest;
 pub(crate) mod coaching;
+pub(crate) mod loudness;
 pub(crate) mod measuring;
 pub(crate) mod recording;
 mod sent;
@@ -179,6 +180,21 @@ pub async fn start_recording(window: &CaptureWindow) -> Result<(), HostFault> {
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
 		native_capture::start_recording(window).await
+	}
+	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+	{
+		Err(HostFault::PluginMissing)
+	}
+}
+
+/// How many decibels the sound being recorded is below the loudest one that
+/// the phone can record.
+pub async fn sound_level() -> Result<u32, HostFault> {
+	#[cfg(all(feature = "native", target_arch = "wasm32"))]
+	{
+		let plugin =
+			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
+		plugin.sound_level().await.map_err(|_| HostFault::Rejected)
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{

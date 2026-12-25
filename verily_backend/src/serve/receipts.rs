@@ -41,12 +41,11 @@ const NOT_CHECKED: &str = "notChecked";
 
 /// Verifiers that judge what a capture shows. Another one can refuse proof
 /// for a different reason, which says nothing about the content.
-const CONTENT_VERIFIERS: [&str; 6] = [
+const CONTENT_VERIFIERS: [&str; 5] = [
 	"openrouter",
 	"cloud-ai-media",
 	"human-review",
 	"appeal-review",
-	"mp-replay",
 	"mediapipe-local-check",
 ];
 
