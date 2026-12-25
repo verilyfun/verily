@@ -111,7 +111,11 @@ pub struct AbuseAssessmentRow {
 
 /// One piece of AI work an account asked for. It counts against the day
 /// whether or not it worked.
-#[table(name = "ai_usage_requests", index(account_id, created_at))]
+#[table(
+	name = "ai_usage_requests",
+	index(account_id, created_at),
+	index(created_at)
+)]
 pub struct AiUsageRow {
 	pub id: Id<AiUsageRow>,
 	#[db(on_delete = cascade)]

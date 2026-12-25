@@ -105,7 +105,7 @@ council can still decide when two other models agree.
 | `verification_budget_exhausted`   | The call would pass a limit                  |
 | `verification_budget_unavailable` | The reservation could not be read or written |
 
-These limits cover checks of proof. Drafting has its own daily allowance.
+These limits cover checks of proof. Drafting has its own daily limits.
 
 ## Drafting
 
@@ -124,6 +124,12 @@ draft counts from the moment it is asked for, so one that fails still counts.
 An idea that is refused before any model is called does not. A draft that
 never reported back, such as one that a restart interrupted, stops counting
 as running after 15 minutes.
+
+All accounts together get `VERILY_AI_ACTION_DRAFT_SHARED_DAILY_UNITS` drafts (500
+by default, at most 100,000) in the same day, so many accounts can't run up a
+bill together. When they are used, everyone reads that drafting isn't available
+right now, and the server logs a warning. Set the number from what one draft
+can cost at OpenRouter's [current prices](https://openrouter.ai/models).
 
 `VERILY_AI_ENABLED` switches drafting on or off. It is off in production
 unless it is set to `true`, and then the server starts only when the
@@ -164,6 +170,7 @@ VERILY_OPENROUTER_REQUIRE_ZDR=true
 VERILY_MEDIA_VERIFIER_TIMEOUT_SECONDS=90
 VERILY_AI_MAX_MICROS_PER_DAY=25000000
 VERILY_AI_ACTION_DRAFT_DAILY_UNITS=20
+VERILY_AI_ACTION_DRAFT_SHARED_DAILY_UNITS=500
 ```
 
 Before setting `VERILY_OPENROUTER_PROMPT_INJECTION_GUARD=block`, assign the key

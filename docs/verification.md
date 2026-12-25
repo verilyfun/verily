@@ -898,8 +898,9 @@ Verily has no credit ledger. Model spend is bounded three ways:
 - each call is reserved against its attempt under a lock before it is sent. A
   call over a limit is not sent, and its vote abstains: a single model's proof
   goes to a person, and a council can still decide with its other votes;
-- AI drafting is limited per account per UTC day
-  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), two drafts at a time. Failed work
+- AI drafting is limited per UTC day, for each account
+  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`, two drafts at a time) and for all of
+  them together (`VERILY_AI_ACTION_DRAFT_SHARED_DAILY_UNITS`). Failed work
   still counts.
 
 See [Cost bounds](openrouter-verification.md#cost-bounds).
