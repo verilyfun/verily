@@ -856,6 +856,10 @@
   "@editorAppPickerLabel": {
     "description": "Label of the App picker for App-confirmed proof."
   },
+  "editorAppUnavailable": "The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App.",
+  "@editorAppUnavailable": {
+    "description": "Shown when an action can't go live because of its App, and the action can't be changed any more."
+  },
   "editorAppNone": "You have no active Apps yet. Create one under Apps first.",
   "@editorAppNone": {
     "description": "Shown when the creator has no active Apps."
@@ -4852,6 +4856,10 @@
   "appealsSaveFailed": "We couldn't save that. Try again.",
   "@appealsSaveFailed": {
     "description": "Shown when an appeal decision fails."
+  },
+  "appealsCannotAccept": "You can't accept this one. You can still reject it and explain why.",
+  "@appealsCannotAccept": {
+    "description": "Shown on an appeal the reader isn't allowed to accept, before or after they try."
   },
   "appTitle": "Verily",
   "@appTitle": {

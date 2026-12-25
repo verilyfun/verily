@@ -317,6 +317,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			return;
 		}
 		notice.set(match (found.first(), code) {
+			(_, "appUnavailable") => l10n.editor_app_unavailable().to_owned(),
 			(Some(problem), _) => problem.issue.text(&l10n),
 			(None, "unsafeText") => l10n.error_action_unsafe_text().to_owned(),
 			(None, code) => status::refusal(code, !reward.get().trim().is_empty(), &l10n)

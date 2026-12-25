@@ -184,11 +184,43 @@ async fn reviewable_appeals(
 /// Open appeals on the caller's actions, or all others' for a Verily reviewer.
 pub async fn list_review_appeals(cx: &rpc::QueryCx) -> rpc::Result<Vec<AppealItem>> {
 	let actor = me(cx.context())?;
-	Ok(reviewable_appeals(cx.db(), actor, None)
-		.await?
-		.into_iter()
-		.map(|(appeal, _, title)| appeal_item(appeal, title, None))
-		.collect())
+	let backend = backend(cx.context())?;
+	let appeals = reviewable_appeals(cx.db(), actor, None).await?;
+	let reviewer = is_reviewer(cx.db(), actor).await?;
+	let mut items = Vec::with_capacity(appeals.len());
+	for (appeal, attempt, title) in appeals {
+		let mut item = appeal_item(appeal, title, None);
+		item.accept_blocked = is_accept_blocked(cx.db(), backend, &attempt, reviewer).await?;
+		items.push(item);
+	}
+	Ok(items)
+}
+
+/// Whether `resolve_appeal` is known to refuse to accept this appeal, by the
+/// checks it makes first. The stored original isn't looked at, because storage
+/// can be out of reach for a moment, and settling the attempt can still refuse.
+async fn is_accept_blocked(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	reviewer: bool,
+) -> rpc::Result<bool> {
+	let accepted = async {
+		check_overturn(connection, backend, attempt, reviewer).await?;
+		AppealProofs::load(connection, attempt)
+			.await?
+			.rejection(connection, attempt, backend, true, false)
+			.await
+	};
+	match accepted.await {
+		Ok(_) => Ok(false),
+		Err(error) => match error.message() {
+			"reviewClosed" | "missingProof" | "ambiguousProof" | "notReviewer" => Ok(true),
+			// Rejecting it would be refused as well.
+			"notRejected" => Ok(false),
+			_ => Err(error),
+		},
+	}
 }
 
 /// Resolves one open appeal. A successful challenge changes one decision,
@@ -243,7 +275,9 @@ pub async fn resolve_appeal(
 		check_overturn(tx, backend, &attempt, reviewer).await?;
 	}
 	let proofs = AppealProofs::load(tx, &attempt).await?;
-	let rejection = proofs.rejection(tx, &attempt, backend, overturn).await?;
+	let rejection = proofs
+		.rejection(tx, &attempt, backend, overturn, overturn)
+		.await?;
 	if overturn {
 		record_decision(
 			tx,
@@ -285,13 +319,14 @@ pub(super) struct AppealProofs {
 
 impl AppealProofs {
 	async fn load(connection: &impl Read, attempt: &Attempt) -> rpc::Result<Self> {
-		let rows = connection
-			.fetch(Statement::new(
-				"SELECT id, requirement_key, provenance_level, kind FROM evidence WHERE attempt_id = $1",
-				vec![Value::Uuid(attempt.id.uuid())],
-			))
-			.await
-			.map_err(db)?;
+		let rows = Statement::new(
+			"SELECT id, requirement_key, provenance_level, kind FROM evidence WHERE attempt_id = $1",
+			vec![Value::Uuid(attempt.id.uuid())],
+		)
+		.reads::<Evidence>()
+		.fetch(connection)
+		.await
+		.map_err(db)?;
 		let mut proofs = Vec::with_capacity(rows.len());
 		for row in rows {
 			let [id, Value::Text(key), Value::Text(level), Value::Text(kind)] = row.as_slice()
@@ -322,6 +357,7 @@ impl AppealProofs {
 		attempt: &Attempt,
 		backend: &Backend,
 		overturn: bool,
+		check_file: bool,
 	) -> rpc::Result<Id<Evidence>> {
 		let action = ActionRow::get(connection, attempt.action_id)
 			.await
@@ -356,7 +392,7 @@ impl AppealProofs {
 				if overturn && rejected.is_some() {
 					return Err(rpc::Error::conflict("ambiguousProof"));
 				}
-				if overturn && is_media(requirement.kind) {
+				if check_file && is_media(requirement.kind) {
 					check_original(connection, backend, attempt, *id, &key, kind).await?;
 				}
 				rejected = Some(*id);
@@ -932,6 +968,7 @@ fn appeal_item(
 		reason: appeal.reason,
 		status,
 		resolution_note,
+		accept_blocked: false,
 	}
 }
 

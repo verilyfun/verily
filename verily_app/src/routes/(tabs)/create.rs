@@ -234,6 +234,7 @@ fn draft_card(
 			chrome::Body(match error.message() {
 				"safetyHold" => l10n.editor_safety_hold(),
 				"actionNotPublished" => l10n.editor_not_published(),
+				"appUnavailable" => l10n.editor_app_unavailable(),
 				_ => l10n.error_generic(),
 			})
 			.role(AriaRole::Alert)
@@ -338,7 +339,7 @@ mod tests {
 	use crate::model::ActionDetail;
 	use crate::model::ActionUptake;
 	use crate::model::PayoutsTaken;
-	use crate::partner_test::{Visit, any_action, assert_one_request_per_press};
+	use crate::partner_test::{Visit, any_action, assert_one_request_per_press, button, tester};
 
 	fn row(id: &str, uptake: Option<ActionUptake>) -> DraftRow {
 		DraftRow {
@@ -571,6 +572,30 @@ mod tests {
 			"Publishing…",
 			FAILED,
 		);
+	}
+
+	#[test]
+	fn an_action_whose_app_is_off_says_what_to_do_about_it() {
+		let mut ui = tester(|| {
+			let paused = DraftRow {
+				paused: true,
+				..row("bridge", None)
+			};
+			let server = MutationScope::new(|_: PauseAction| {
+				let refusal = FnError::Invalid("appUnavailable".into());
+				std::future::ready(Err::<DraftRow, _>(refusal))
+			});
+			let navigation = Navigation::new(Route::Create);
+			let seen = remember_keyed("hub.seen", Seen::new);
+			draft_card(navigation, paused, seen, server)
+		});
+		ui.tap(&button("Publish")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		let said = "The App that confirms this action is turned off or has no webhook \
+			address. Check it under Your Apps, or post a new action with another App.";
+		ui.find(&Finder::aria_role(AriaRole::Alert, said)).unwrap();
+		assert!(ui.find_all(&Finder::text(FAILED)).is_empty());
 	}
 
 	#[test]

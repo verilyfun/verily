@@ -434,6 +434,23 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn a_fixed_form_whose_app_is_off_says_what_to_do_about_it() {
+		let off = "The App that confirms this action is turned off or has no webhook \
+			address. Check it under Your Apps, or post a new action with another App.";
+		let choose = "Choose the App that confirms this.";
+		for draft in [rewarded(DraftFunding::Locked), action(DraftStatus::Paused)] {
+			let mut screen = Screen::editing(draft);
+			screen.settle();
+			screen.press(PUBLISH);
+			server_answers::<PublishAction>(Err(refused("appUnavailable")));
+			server_answers::<PauseAction>(Err(refused("appUnavailable")));
+			screen.press("Publish now");
+			screen.settle();
+			assert_eq!([screen.shows(off), screen.shows(choose)], [1, 0]);
+		}
+	}
+
+	#[test]
 	fn a_finished_action_can_only_be_seen() {
 		let screen = Screen::editing(action(DraftStatus::Completed));
 		assert_eq!(screen.buttons(&[SAVE, PUBLISH, PAUSE, VIEW]), [0, 0, 0, 1]);

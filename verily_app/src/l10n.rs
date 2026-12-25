@@ -723,6 +723,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Accept this appeal?`
 	fn appeals_accept_title(&self) -> &'static str;
+	/// Shown on an appeal the reader isn't allowed to accept, before or after they try.
+	///
+	/// `You can't accept this one. You can still reject it and explain why.`
+	fn appeals_cannot_accept(&self) -> &'static str;
 	/// Explains an empty appeals list.
 	///
 	/// `When someone contests a rejection on one of your actions, it shows up here.`
@@ -2647,6 +2651,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `People will see “Confirmed by {appName}”.`
 	fn editor_app_trust(&self, app_name: &str) -> String;
+	/// Shown when an action can't go live because of its App, and the action can't be changed any more.
+	///
+	/// `The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App.`
+	fn editor_app_unavailable(&self) -> &'static str;
 	/// Shown when the creator's Apps fail to load.
 	///
 	/// `Your Apps didn't load.`
@@ -6823,6 +6831,9 @@ impl Messages for En {
 	fn appeals_accept_title(&self) -> &'static str {
 		"Accept this appeal?"
 	}
+	fn appeals_cannot_accept(&self) -> &'static str {
+		"You can't accept this one. You can still reject it and explain why."
+	}
 	fn appeals_empty_body(&self) -> &'static str {
 		"When someone contests a rejection on one of your actions, it shows up here."
 	}
@@ -8354,6 +8365,9 @@ impl Messages for En {
 	}
 	fn editor_app_trust(&self, app_name: &str) -> String {
 		format!("People will see “Confirmed by {app_name}”.")
+	}
+	fn editor_app_unavailable(&self) -> &'static str {
+		"The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App."
 	}
 	fn editor_apps_failed(&self) -> &'static str {
 		"Your Apps didn't load."

@@ -143,8 +143,17 @@ fn review_card(
 					.invalidate_scope(&query_scope::<GetRewardEscrow>())
 					.await;
 			})
-			.with_on_error(move |_| {
-				feedback.set(l10n.appeals_save_failed().to_owned());
+			.with_on_error(move |args| {
+				let refusal = match args.error.message() {
+					// Trying again can't help with these.
+					"reviewClosed" | "missingProof" | "ambiguousProof" | "notReviewer"
+						if args.variables.overturn =>
+					{
+						l10n.appeals_cannot_accept()
+					}
+					_ => l10n.appeals_save_failed(),
+				};
+				feedback.set(refusal.to_owned());
 			}),
 	);
 	let sent = resolve.variables().filter(|_| resolve.is_pending());
@@ -157,7 +166,7 @@ fn review_card(
 		let appeal_id = item.id.clone();
 		chrome::Quiet::builder()
 			.label(label)
-			.disabled(sent.is_some())
+			.disabled(sent.is_some() || (overturn && item.accept_blocked))
 			.on_press(move || {
 				if !resolve.is_pending() {
 					resolve.mutate(ResolveAppeal {
@@ -187,6 +196,10 @@ fn review_card(
 					.child(chrome::Body(item.reason)),
 			)
 			.with(
+				item.accept_blocked
+					.then(|| chrome::Body(l10n.appeals_cannot_accept())),
+			)
+			.with(
 				View()
 					.class("flex flex-col gap-2")
 					.child(
@@ -206,7 +219,12 @@ fn review_card(
 					.child(button(false, l10n.appeals_reject(), 4)),
 			)
 			.with(Show(
-				move || !feedback.get().is_empty(),
+				move || {
+					let feedback = feedback.get();
+					// The card says that itself once the list knows it.
+					let said = item.accept_blocked && feedback == l10n.appeals_cannot_accept();
+					!feedback.is_empty() && !said
+				},
 				move || chrome::Body(feedback.get()).role(AriaRole::Alert),
 			)),
 	)
@@ -248,13 +266,16 @@ fn MyAppealCard(item: AppealItem) -> Element {
 
 #[cfg(test)]
 mod tests {
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicBool, Ordering};
+
 	use super::*;
 	use leptoskit::query::{QueryClient, use_query_client};
 	use leptoskit::reactive::Owner;
-	use leptoskit_testing::WidgetTester;
+	use leptoskit_testing::{Finder, WidgetTester};
 
 	use crate::partner_test::{
-		Visit, any_action, any_escrow, assert_one_request_per_press, button,
+		ButtonState, Visit, any_action, any_escrow, assert_one_request_per_press, button,
 	};
 	use crate::routes::Route;
 	use crate::test_runtime::{install, settle};
@@ -267,11 +288,15 @@ mod tests {
 			reason: "The rooftops are at the bottom of my photo.".into(),
 			status: AppealStatus::Pending,
 			resolution_note: None,
+			accept_blocked: false,
 		}
 	}
 
 	/// One appeal's card, and what the server says to every decision.
-	fn card(answer: Result<AppealItem, FnError>) -> (WidgetTester, QueryClient) {
+	fn card(
+		item: impl Fn() -> AppealItem + 'static,
+		answer: Result<AppealItem, FnError>,
+	) -> (WidgetTester, QueryClient) {
 		install();
 		let owner = Owner::new();
 		let shared = crate::Shared::new();
@@ -284,7 +309,7 @@ mod tests {
 			owner.with(|| {
 				let answer = answer.clone();
 				let server = MutationScope::new(move |_| std::future::ready(answer.clone()));
-				review_card(appeal("bridge"), server)
+				review_card(item(), server)
 			})
 		};
 		(WidgetTester::new(render, 390.0, 844.0).unwrap(), client)
@@ -294,7 +319,7 @@ mod tests {
 	/// a payout from their escrow.
 	#[test]
 	fn a_saved_decision_makes_the_actions_counts_and_reward_ask_again() {
-		let (mut ui, client) = card(Ok(appeal("bridge")));
+		let (mut ui, client) = card(|| appeal("bridge"), Ok(appeal("bridge")));
 		let page = GetAction {
 			action_id: "river".into(),
 		};
@@ -317,6 +342,64 @@ mod tests {
 		assert!(page.unwrap().meta.is_invalidated, "the action's page");
 		let reward = client.get_query_state(&query_scope::<GetRewardEscrow>(), &escrow.into());
 		assert!(reward.unwrap().meta.is_invalidated, "its reward");
+	}
+
+	const CANNOT_ACCEPT: &str =
+		"You can't accept this one. You can still reject it and explain why.";
+	const TRY_AGAIN: &str = "We couldn't save that. Try again.";
+
+	#[test]
+	fn a_refused_accept_says_what_is_left_to_do_when_trying_again_cannot_help() {
+		for (code, choice, said, unsaid) in [
+			("reviewClosed", "Accept", CANNOT_ACCEPT, TRY_AGAIN),
+			("missingProof", "Accept", CANNOT_ACCEPT, TRY_AGAIN),
+			("ambiguousProof", "Accept", CANNOT_ACCEPT, TRY_AGAIN),
+			("notReviewer", "Accept", CANNOT_ACCEPT, TRY_AGAIN),
+			("reviewMediaUnavailable", "Accept", TRY_AGAIN, CANNOT_ACCEPT),
+			("network", "Accept", TRY_AGAIN, CANNOT_ACCEPT),
+			("network", "Reject", TRY_AGAIN, CANNOT_ACCEPT),
+		] {
+			let refusal = FnError::Server(code.into());
+			let (mut ui, _) = card(|| appeal("bridge"), Err(refusal));
+			ui.tap(&button(choice)).unwrap();
+			settle();
+			ui.pump();
+			let alerts = ui.find_all(&Finder::aria_role(AriaRole::Alert, said));
+			assert_eq!(alerts.len(), 1, "{choice}: {code}");
+			assert!(ui.find_all(&Finder::text(unsaid)).is_empty(), "{code}");
+			let reject = ui.find(&button("Reject")).unwrap();
+			assert_eq!(ButtonState::of(&reject), ButtonState::Ready, "{code}");
+		}
+	}
+
+	#[test]
+	fn an_appeal_that_cannot_be_accepted_says_so_before_anyone_presses() {
+		let blocked = Arc::new(AtomicBool::new(false));
+		let known = blocked.clone();
+		let item = move || AppealItem {
+			accept_blocked: known.load(Ordering::Relaxed),
+			..appeal("bridge")
+		};
+		let state = |ui: &WidgetTester, name| ButtonState::of(&ui.find(&button(name)).unwrap());
+		let (mut ui, _) = card(item, Err(FnError::Server("reviewClosed".into())));
+		assert!(ui.find_all(&Finder::text(CANNOT_ACCEPT)).is_empty());
+		assert_eq!(state(&ui, "Accept"), ButtonState::Ready);
+
+		ui.tap(&button("Accept")).unwrap();
+		settle();
+		blocked.store(true, Ordering::Relaxed);
+		ui.pump();
+		// Once, although the refusal said it too.
+		assert_eq!(ui.find_all(&Finder::text(CANNOT_ACCEPT)).len(), 1);
+		assert_eq!(state(&ui, "Accept"), ButtonState::Disabled);
+		assert_eq!(state(&ui, "Reject"), ButtonState::Ready);
+
+		ui.tap(&button("Reject")).unwrap();
+		settle();
+		ui.pump();
+		assert_eq!(ui.find_all(&Finder::text(TRY_AGAIN)).len(), 1);
+		assert_eq!(ui.find_all(&Finder::text(CANNOT_ACCEPT)).len(), 1);
+		assert_eq!(state(&ui, "Accept"), ButtonState::Disabled);
 	}
 
 	#[test]

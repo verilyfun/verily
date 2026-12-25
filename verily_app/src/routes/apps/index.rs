@@ -410,7 +410,7 @@ pub(super) fn copyable_code(value: String, label: &str, copy: &str, seed: i64) -
 		.child(chrome::CopyButton(value, copy, seed))
 }
 
-pub(super) fn webhook_preview(raw: &str) -> Option<Element> {
+fn webhook_preview(raw: &str) -> Option<Element> {
 	let url = raw.trim();
 	(!url.is_empty()).then(|| selectable_code(url.to_owned(), use_l10n().apps_webhook_label()))
 }
