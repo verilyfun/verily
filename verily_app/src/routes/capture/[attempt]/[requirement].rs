@@ -1292,16 +1292,17 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 /// While a video records, the phone lays the camera's picture over the app: at
 /// the top right, 42% of the width and 38% of the height inside the safe area
 /// (`CameraViewfinder.kt` and `CameraPreview.swift`). So `beside` stays to its
-/// left, and the `page` scrolls below it.
+/// left, and the `page` scrolls below it. The margin at the bottom is as wide
+/// as the picture's gap at the top.
 fn around_picture(beside: Element, page: Element) -> Element {
 	View()
 		.class(theme::PANE)
 		.child(
 			View()
-				.class(format!("{} shrink-0 min-h-[38%] pt-3", theme::COLUMN))
+				.class(format!("{} shrink-0 min-h-[38%] pt-3 mb-3", theme::COLUMN))
 				.child(View().class("w-1/2").child(beside)),
 		)
-		.child(page)
+		.child(page.test_id("capture-below-picture"))
 }
 
 /// Says that the phone is recording, and for how long. The camera's picture
@@ -2483,6 +2484,11 @@ mod tests {
 					"{shown:?} at {frame:?} on {width} × {height}"
 				);
 			}
+			// Nothing scrolls up behind it either.
+			let page = tester
+				.find(&Finder::test_id("capture-below-picture"))
+				.unwrap();
+			assert!(page.frame.y >= bottom - 0.1, "{:?}", page.frame);
 			let (live, line) = (
 				tester.find(&Finder::test_id("capture-live")).unwrap().frame,
 				tester.find(&clock).unwrap().frame,
