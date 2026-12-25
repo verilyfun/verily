@@ -3639,6 +3639,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It may have been removed.`
 	fn error_not_found(&self) -> &'static str;
+	/// Said when a step on an escrow that doesn't match stops before the wallet signs, because the reward was funded, or the escrow ended or closed, since the page showed it. What is true now follows. An earlier try can have been signed.
+	///
+	/// `Something has changed, so we stopped. Nothing was signed this time.`
+	fn escrow_changed(&self) -> &'static str;
 	/// Creator's reward card: the wallet sent the transaction, or may have, and the network is being read.
 	///
 	/// `Checking whether it went through. This can take a minute or two. You don't need to approve anything again.`
@@ -9186,6 +9190,9 @@ impl Messages for En {
 	}
 	fn error_not_found(&self) -> &'static str {
 		"It may have been removed."
+	}
+	fn escrow_changed(&self) -> &'static str {
+		"Something has changed, so we stopped. Nothing was signed this time."
 	}
 	fn escrow_checking(&self) -> &'static str {
 		"Checking whether it went through. This can take a minute or two. You don't need to approve anything again."

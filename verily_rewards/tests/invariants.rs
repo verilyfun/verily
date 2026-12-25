@@ -15,9 +15,9 @@ use verily_rewards::gateway::{PlantedGateway, RawAccount};
 use verily_rewards::schema::{ActionRow, RewardPayoutRow, RewardPoolRow};
 use verily_rewards::store::{
 	CreatorEscrow, EscrowStage, MismatchedEscrow, RewardsError, confirm_close, confirm_funding,
-	create_action, create_wallet_challenge, creator_escrow_status, end_early, link_payout_wallet,
-	opportunity, prepare_close, prepare_funding, publish_action, release_payout, reserve_payout,
-	reward_pool, save_action,
+	create_action, create_wallet_challenge, creator_escrow_status, end_early, end_mismatched,
+	link_payout_wallet, opportunity, prepare_close, prepare_funding, publish_action,
+	release_payout, reserve_payout, reward_pool, save_action,
 };
 use verily_rewards::{Gateway, ReleaseCode, ReleaseOutcome, Rewards, RunMode};
 use verily_shared::{
@@ -2175,7 +2175,17 @@ impl Asked {
 		creator_escrow_status(db, rewards, self.creator, self.action).await
 	}
 
+	/// Ends an escrow that doesn't match, as the draft asks for it.
 	async fn end(
+		&self,
+		db: &Db,
+		rewards: &Rewards,
+	) -> Result<verily_shared::RewardEndPlan, RewardsError> {
+		end_mismatched(db, rewards, self.creator, self.action).await
+	}
+
+	/// Ends a funded reward, as its own page asks for it.
+	async fn end_reward(
 		&self,
 		db: &Db,
 		rewards: &Rewards,
@@ -2197,11 +2207,12 @@ impl Asked {
 		let escrow = self.escrow(db, rewards).await.unwrap();
 		assert_eq!(escrow.stage, EscrowStage::NotFunded, "{what}");
 		assert_eq!((escrow.in_escrow, escrow.mismatch), (0, None), "{what}");
-		assert_eq!(
+		for refused in [
 			refusal(self.end(db, rewards).await),
-			RewardProblem::PoolEnded,
-			"{what}"
-		);
+			refusal(self.end_reward(db, rewards).await),
+		] {
+			assert_eq!(refused, RewardProblem::PoolEnded, "{what}");
+		}
 		for refused in [
 			refusal(self.close(db, rewards).await),
 			refusal(confirm_close(db, rewards, self.creator, self.action).await),
@@ -2397,6 +2408,72 @@ async fn an_escrow_that_does_not_match_closes_once_it_has_paid_everyone() {
 		RewardProblem::PoolEnded
 	);
 	assert_eq!(pool_row(&db).await, before);
+}
+
+/// Only the request that names such an escrow ends it. The other one means a
+/// reward that people can earn, and says so before anyone agrees to it.
+#[tokio::test]
+async fn an_escrow_that_does_not_match_is_not_ended_as_a_reward() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	let waiting = asked.pool(&db).await;
+	let (escrow, _) = plant_changed(&rewards, &waiting, |escrow| escrow.max_payouts = 5);
+	chain(&rewards).set_time(escrow.expires_at - 1);
+	let before = pool_row(&db).await;
+	assert_eq!(
+		refusal(asked.end_reward(&db, &rewards).await),
+		RewardProblem::PoolEnded
+	);
+	assert_eq!(pool_row(&db).await, before);
+	asked.end(&db, &rewards).await.unwrap();
+}
+
+/// A wrong setting on our side made a good escrow a mismatch. While its creator
+/// decides in their wallet, the setting is fixed and another device checks.
+#[tokio::test]
+async fn a_reward_that_was_funded_meanwhile_is_not_ended_as_a_mismatch() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let arbiter = rewards().arbiter_address().unwrap();
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	let waiting = asked.pool(&db).await;
+	plant(&rewards, &waiting, Address::from_bytes(CREATOR_WALLET));
+	let running = waiting.expires_at.timestamp() - 1;
+	chain(&rewards).set_time(running);
+
+	let rewards = rewards.with_arbiter(Address::from_bytes([5; 32]));
+	let seen = asked.escrow(&db, &rewards).await.unwrap();
+	assert_eq!(seen.stage, EscrowStage::Running);
+	assert!(seen.mismatch.is_some());
+
+	let rewards = rewards.with_arbiter(arbiter);
+	let funded = asked.confirm(&db, &rewards).await.unwrap();
+	assert_eq!(funded.status, RewardPoolStatus::Funded);
+	let before = pool_row(&db).await;
+	assert_eq!(
+		refusal(asked.end(&db, &rewards).await),
+		RewardProblem::PoolEnded
+	);
+	// The program allows no close either while people can still earn it.
+	for now in [running, waiting.refund_after.timestamp() - 1] {
+		chain(&rewards).set_time(now);
+		assert_eq!(
+			refusal(asked.close(&db, &rewards).await),
+			RewardProblem::EscrowStillOpen
+		);
+	}
+	assert_eq!(pool_row(&db).await, before);
+
+	// From the refund date on it pays nobody, so what is left is the creator's.
+	chain(&rewards).set_time(waiting.refund_after.timestamp());
+	assert_eq!(asked.close(&db, &rewards).await.unwrap().amount, 2_000);
+	assert_eq!(asked.pool(&db).await.status, RewardPoolStatus::Funded);
+
+	// Its own page can still end it.
+	chain(&rewards).set_time(running);
+	asked.end_reward(&db, &rewards).await.unwrap();
+	assert_eq!(asked.pool(&db).await.status, RewardPoolStatus::Ended);
 }
 
 /// It funds the reward as soon as somebody checks. Until then nothing here may
@@ -2643,6 +2720,10 @@ async fn a_funded_pool_never_takes_the_way_of_an_escrow_that_does_not_match() {
 		let before = pool.rows(&db).await;
 		let seen = creator_escrow_status(&db, &rewards, pool.creator, pool.action).await;
 		let closed = prepare_close(&db, &rewards, pool.creator, pool.action).await;
+		assert_eq!(
+			refusal(end_mismatched(&db, &rewards, pool.creator, pool.action).await),
+			RewardProblem::PoolEnded
+		);
 		if status == "closed" {
 			let seen = seen.unwrap();
 			assert_eq!((seen.stage, seen.mismatch), (EscrowStage::Closed, None));

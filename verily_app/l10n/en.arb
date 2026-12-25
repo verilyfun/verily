@@ -2915,6 +2915,10 @@
   "@escrowUnavailable": {
     "description": "Creator's reward card: the server couldn't read the network or prepare the transaction."
   },
+  "escrowChanged": "Something has changed, so we stopped. Nothing was signed this time.",
+  "@escrowChanged": {
+    "description": "Said when a step on an escrow that doesn't match stops before the wallet signs, because the reward was funded, or the escrow ended or closed, since the page showed it. What is true now follows. An earlier try can have been signed."
+  },
   "escrowMismatchTitle": "Get your money back",
   "@escrowMismatchTitle": {
     "description": "Heading of the card on a draft whose wallet opened an escrow with other terms than the reward's. It comes after fundingMismatch, which says what is wrong."

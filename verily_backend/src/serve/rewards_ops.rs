@@ -133,10 +133,8 @@ pub async fn confirm_reward_funding(
 /// window, and builds the transaction from the escrow it derives itself. Asking
 /// again returns the transaction again while the escrow still runs, for a
 /// creator who did not sign the first one, and never moves the stored window.
-/// Once the escrow has ended there is nothing left to sign: `poolEnded`.
-///
-/// A draft whose wallet opened an escrow that doesn't match it can end that one
-/// here too. That stores nothing: the plan has the escrow's own dates.
+/// Once the escrow has ended there is nothing left to sign: `poolEnded`. A draft
+/// gets that too, whatever its escrow is.
 pub async fn end_reward_early(
 	cx: &rpc::MutationCx,
 	action_id: String,
@@ -150,12 +148,31 @@ pub async fn end_reward_early(
 		.map_err(into_rpc)
 }
 
+/// Returns the unsigned `EndEarly` transaction for a draft's escrow that doesn't
+/// match its reward. It stores nothing: the plan has the escrow's own dates.
+///
+/// Every other action is `poolEnded`, and stays as it is. A reward that was
+/// funded while its creator's page still showed a mismatch is one of them.
+pub async fn end_mismatched_escrow(
+	cx: &rpc::MutationCx,
+	action_id: String,
+) -> rpc::Result<RewardEndPlan> {
+	let creator = me(cx.context())?;
+	require_active(cx.tx(), creator).await?;
+	let backend = backend(cx.context())?;
+	let action_uuid = parse_id(&action_id)?;
+	store::end_mismatched(cx.tx(), &backend.rewards, creator.uuid(), action_uuid)
+		.await
+		.map_err(into_rpc)
+}
+
 /// Reads what the creator's escrow holds and what they can do about it now.
 ///
 /// The chain decides, not the stored dates, so this reads it. An action without
 /// a reward is `NotFunded`, because most have none and that is no failure. So is
 /// one that waits for its escrow, unless the one that came doesn't match it:
-/// `mismatch` is set then, and the same operations give the money back.
+/// `mismatch` is set then, and `end_mismatched_escrow` and
+/// `prepare_reward_close` give the money back.
 /// Anyone but the creator gets `notFound`.
 pub async fn get_reward_escrow(
 	cx: &rpc::QueryCx,

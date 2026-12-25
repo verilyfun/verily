@@ -1310,8 +1310,8 @@ pub enum RewardEscrowStage {
 	/// Nothing is locked: the action has no reward, or one that still waits for
 	/// its funding.
 	NotFunded,
-	/// It hasn't ended, so people can still earn it, unless it is a mismatch.
-	/// `end_reward_early` is possible.
+	/// It hasn't ended, so people can still earn it, and `end_reward_early` is
+	/// possible. For a mismatch, `end_mismatched_escrow` is.
 	Running,
 	/// The reward ended here, and the escrow has not: the creator's wallet has
 	/// not signed that. `end_reward_early` returns the transaction again.

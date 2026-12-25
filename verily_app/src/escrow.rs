@@ -190,6 +190,7 @@ struct Steps<O> {
 	progress: RwSignal<Progress>,
 	/// Why the last step stopped, in words.
 	notice: RwSignal<Option<String>>,
+	card: CardState,
 }
 
 impl<O: Outside> Steps<O> {
@@ -200,16 +201,17 @@ impl<O: Outside> Steps<O> {
 			return;
 		}
 		self.notice.set(None);
+		self.card.forget();
 		self.progress.set(Progress::Signing);
 		let steps = self.clone();
 		let funded_by = funded_by.to_owned();
 		Executor::spawn_local(async move {
-			// By now the escrow may match, and then this would end a good reward.
+			// By now the escrow may match, or be gone. This only saves opening the
+			// wallet for nothing: it can still change until the server is asked.
 			if steps.shown == Shown::Mismatch {
 				match steps.view().await {
 					Ok(view) if view.mismatch.is_some() => {}
-					Ok(view) if view.stage == Stage::NotFunded => return steps.settle(step).await,
-					Ok(_) => return steps.stop(Progress::Idle, None),
+					Ok(_) => return steps.leave(step).await,
 					Err(_) => {
 						let why = steps.l10n.escrow_unavailable().to_owned();
 						return steps.stop(Progress::Idle, Some(why));
@@ -219,16 +221,27 @@ impl<O: Outside> Steps<O> {
 			let signed = steps.outside.sign(step, &steps.action_id, &funded_by).await;
 			let fault = match signed {
 				Ok(()) => return steps.settle(step).await,
-				// It has already happened, so it only needs reading.
+				// It has already happened, so it only needs reading. On a draft,
+				// something else can have happened too.
 				Err(StepFault::Refused(error))
-					if matches!(error.message(), "poolEnded" | "escrowClosed") =>
+					if matches!(
+						error.message(),
+						"poolEnded" | "escrowClosed" | "poolNotFunded"
+					) =>
 				{
-					return steps.settle(step).await;
+					return match steps.shown {
+						Shown::Reward => steps.settle(step).await,
+						Shown::Mismatch => steps.leave(step).await,
+					};
 				}
 				Err(fault) => fault,
 			};
-			// Asking to end a reward ends it, even if the wallet then says no.
-			let _ = steps.view().await;
+			// Asking to end a reward ends it, even if the wallet then says no. And
+			// the escrow of a draft can match since.
+			let view = steps.view().await;
+			if steps.shown == Shown::Mismatch && view.is_ok_and(|view| view.mismatch.is_none()) {
+				return steps.leave(step).await;
+			}
 			steps.stop(
 				Progress::Idle,
 				Some(fault_words(&fault, &funded_by, &steps.l10n)),
@@ -247,6 +260,13 @@ impl<O: Outside> Steps<O> {
 		self.progress.set(Progress::Checking(step));
 		let steps = self.clone();
 		Executor::spawn_local(async move { steps.settle(step).await });
+	}
+
+	/// Reads what became of a draft's escrow that isn't what the card showed.
+	/// Nothing was signed for it.
+	async fn leave(&self, step: EscrowStep) {
+		self.card.stop();
+		self.settle(step).await;
 	}
 
 	async fn settle(&self, step: EscrowStep) {
@@ -271,6 +291,16 @@ impl<O: Outside> Steps<O> {
 			return Seen::Unread;
 		};
 		match view.stage {
+			// The escrow that didn't match is gone, or matches after all. The
+			// server decides which when it looks at the draft's funding again.
+			Stage::NotFunded if self.shown == Shown::Mismatch => {
+				match self.outside.confirm_funding(&self.action_id).await {
+					Ok(()) => Seen::Done,
+					Err(_) => Seen::Unread,
+				}
+			}
+			// It funds the reward by now, so there is no step to wait for.
+			_ if self.shown == Shown::Mismatch && view.mismatch.is_none() => Seen::Done,
 			Stage::Closed => Seen::Done,
 			// The server saves the close only when it is asked to. If its
 			// answer gets lost, the next read shows whether it did.
@@ -281,15 +311,7 @@ impl<O: Outside> Steps<O> {
 				let _ = self.view().await;
 				Seen::Done
 			}
-			// The escrow that didn't match is gone, or matches after all. The
-			// server decides which when it looks at the draft's funding again.
-			Stage::NotFunded if self.shown == Shown::Mismatch => {
-				match self.outside.confirm_funding(&self.action_id).await {
-					Ok(()) => Seen::Done,
-					Err(_) => Seen::Unread,
-				}
-			}
-			Stage::Ended | Stage::Returnable if step == EscrowStep::End => Seen::Done,
+			Stage::Ended | Stage::Returnable if step != EscrowStep::TakeBack => Seen::Done,
 			_ => Seen::NotYet,
 		}
 	}
@@ -369,6 +391,7 @@ fn short(address: &str) -> String {
 pub(crate) struct CardState {
 	asking: RwSignal<bool>,
 	followed: RwSignal<bool>,
+	stopped: RwSignal<bool>,
 	status: FocusRequest,
 	question: FocusRequest,
 	end: FocusRequest,
@@ -379,6 +402,7 @@ impl CardState {
 		Self {
 			asking: remember_keyed(action_id, || false),
 			followed: remember_keyed(action_id, || false),
+			stopped: remember_keyed(action_id, || false),
 			status: FocusRequest::new(),
 			question: FocusRequest::new(),
 			end: FocusRequest::new(),
@@ -395,6 +419,23 @@ impl CardState {
 	/// else when the card leaves.
 	pub(crate) fn was_followed(self) -> bool {
 		self.followed.get_untracked()
+	}
+
+	/// Whether the last step on a draft's escrow stopped before anyone signed,
+	/// because that escrow wasn't what the card showed any more. The draft says
+	/// so when the card has left.
+	pub(crate) fn was_stopped(self) -> bool {
+		self.stopped.get()
+	}
+
+	pub(crate) fn stop(self) {
+		// The page can be gone by now.
+		let _ = self.stopped.try_set(true);
+	}
+
+	/// Drops [`Self::was_stopped`], because the draft moves on.
+	pub(crate) fn forget(self) {
+		self.stopped.set(false);
 	}
 }
 
@@ -435,6 +476,7 @@ fn show<O: Outside>(
 		l10n,
 		progress: remember(&format!("escrow.{action_id}.progress"), Progress::default),
 		notice: remember(&format!("escrow.{action_id}.notice"), || None),
+		card: state,
 	};
 	let id = steps.action_id.clone();
 	let escrow = use_query(steps.outside.escrow(), move || {
@@ -484,7 +526,11 @@ fn show<O: Outside>(
 		Progress::Checking(_) => vec![l10n.escrow_checking().to_owned()],
 		Progress::Unsettled(_) => vec![l10n.escrow_unsettled().to_owned()],
 		Progress::Idle => {
-			let notice = steps.notice.get();
+			let changed = || l10n.escrow_changed().to_owned();
+			let notice = steps
+				.notice
+				.get()
+				.or_else(|| state.was_stopped().then(changed));
 			let stands = view
 				.as_ref()
 				.map(|view| stands(view, notice.is_some(), availability::now(), &l10n));
@@ -495,7 +541,7 @@ fn show<O: Outside>(
 		}
 	};
 	let amounts = view.as_ref().and_then(|view| amounts(view, &l10n));
-	let controls = controls(&steps, view, state, seed);
+	let controls = controls(&steps, view, seed);
 	let content = Fragment::new()
 		.with(chrome::Title(match shown {
 			Shown::Reward => l10n.escrow_title(),
@@ -604,10 +650,10 @@ fn amounts(view: &RewardEscrowView, l10n: &L10n) -> Option<Element> {
 fn controls<O: Outside>(
 	steps: &Steps<O>,
 	view: Option<RewardEscrowView>,
-	state: CardState,
 	seed: i64,
 ) -> Option<Element> {
 	let l10n = steps.l10n;
+	let state = steps.card;
 	let button = |label: String, press: Box<dyn Fn() + Send + Sync>| {
 		chrome::Quiet::builder()
 			.label(label)
@@ -650,12 +696,17 @@ fn controls<O: Outside>(
 			let terms = use_rpc_query(move || GetDraft {
 				action_id: id.clone(),
 			});
-			let (early, confirmed) = match view.mismatch {
+			let (step, early, confirmed) = match view.mismatch {
 				Some(_) => (
+					EscrowStep::EndMismatched,
 					l10n.escrow_mismatch_end(),
 					l10n.escrow_mismatch_end_confirm(),
 				),
-				None => (l10n.escrow_end_early(), l10n.escrow_end_confirm()),
+				None => (
+					EscrowStep::End,
+					l10n.escrow_end_early(),
+					l10n.escrow_end_confirm(),
+				),
 			};
 			if !state.asking.get() {
 				let open = move || {
@@ -674,7 +725,7 @@ fn controls<O: Outside>(
 					&l10n,
 				),
 			};
-			let end = sign(EscrowStep::End);
+			let end = sign(step);
 			let confirm = move || {
 				state.asking.set(false);
 				end();
@@ -768,6 +819,7 @@ mod tests {
 
 	use leptoskit::native::reactive::defer_regions_scope;
 	use leptoskit::prelude::For;
+	use leptoskit::prelude::Text;
 	use leptoskit::reactive::Owner;
 	use leptoskit::reactive::RenderEffect;
 	use leptoskit::remember::ScreenState;
@@ -801,6 +853,8 @@ mod tests {
 		mismatch: Option<RewardEscrowMismatch>,
 		/// What the wallet or the server says to each signature asked for.
 		signs: VecDeque<Result<(), StepFault>>,
+		/// What happens while the wallet opens, before the server is asked.
+		meanwhile: Option<fn(&mut World)>,
 		/// The step on its way, and the reads until it is final.
 		sent: Option<EscrowStep>,
 		lag: usize,
@@ -828,6 +882,7 @@ mod tests {
 				all_paid: false,
 				mismatch: None,
 				signs: VecDeque::new(),
+				meanwhile: None,
 				sent: None,
 				lag: 0,
 				dropped: false,
@@ -860,6 +915,17 @@ mod tests {
 			self.stage = stage;
 		}
 
+		/// Why the server gives nothing to sign for `step` on a draft's escrow.
+		fn refuses(&self, step: EscrowStep) -> Option<&'static str> {
+			match (step, self.stage) {
+				(EscrowStep::EndMismatched, Stage::Running) if self.mismatch.is_some() => None,
+				(EscrowStep::EndMismatched, _) => Some("poolEnded"),
+				(EscrowStep::TakeBack, Stage::NotFunded) => Some("poolNotFunded"),
+				(EscrowStep::TakeBack, Stage::Running) => Some("escrowStillOpen"),
+				_ => None,
+			}
+		}
+
 		fn read(&mut self) -> Result<RewardEscrowView, FnError> {
 			self.reads += 1;
 			if self.unreadable > 0 {
@@ -871,7 +937,7 @@ mod tests {
 			{
 				if self.lag == 0 {
 					match step {
-						EscrowStep::End => self.stage = Stage::Ended,
+						EscrowStep::End | EscrowStep::EndMismatched => self.stage = Stage::Ended,
 						EscrowStep::TakeBack if self.mismatch.is_some() => {
 							self.gone(Stage::NotFunded);
 						}
@@ -984,6 +1050,12 @@ mod tests {
 		) -> Result<(), StepFault> {
 			assert_eq!(action_id, "river");
 			let mut world = self.world();
+			if let Some(meanwhile) = world.meanwhile.take() {
+				meanwhile(&mut world);
+				if let Some(code) = world.refuses(step) {
+					return Err(StepFault::Refused(refused(code)));
+				}
+			}
 			world.signed.push((step, funded_by.to_owned()));
 			let answer = world.signs.pop_front().unwrap_or(Ok(()));
 			// The server ends the reward before the wallet signs anything.
@@ -994,7 +1066,7 @@ mod tests {
 						| StepFault::Refused(_)
 				)
 			);
-			if reached_server && step == EscrowStep::End && world.mismatch.is_none() {
+			if reached_server && step == EscrowStep::End {
 				world.stage = Stage::EndUnsigned;
 			}
 			if answer.is_ok() {
@@ -1093,17 +1165,21 @@ mod tests {
 		}
 	}
 
-	/// The card in a region, where the action page has it.
+	/// The card in a region, where the action page has it. A draft says itself
+	/// that a step stopped once the card has left.
 	fn page(fake: Fake, shown: Shown) -> Element {
 		let state = CardState::new("river");
-		View().class(theme::COLUMN).child(
-			For(
-				|| vec!["river"],
-				|id| *id,
-				move |id| View().children(show(fake.clone(), shown, state, id, true, 7)),
+		View()
+			.class(theme::COLUMN)
+			.child(
+				For(
+					|| vec!["river"],
+					|id| *id,
+					move |id| View().children(show(fake.clone(), shown, state, id, true, 7)),
+				)
+				.class(theme::COLUMN),
 			)
-			.class(theme::COLUMN),
-		)
+			.children(state.was_stopped().then(|| Text("stopped")))
 	}
 
 	fn open(world: World) -> (WidgetTester, Fake) {
@@ -1358,6 +1434,7 @@ mod tests {
 				l10n: L10n::new(&[]),
 				progress: RwSignal::new(Progress::Idle),
 				notice: RwSignal::new(None),
+				card: ScreenState::new().build(|| CardState::new("river")),
 			};
 			steps.take(EscrowStep::TakeBack, WALLET);
 			steps.take(EscrowStep::TakeBack, WALLET);
@@ -1799,7 +1876,10 @@ mod tests {
 
 		press(&mut ui, END_ESCROW);
 		press(&mut ui, "End the escrow");
-		assert_eq!(fake.world().signed, [(EscrowStep::End, WALLET.to_owned())]);
+		assert_eq!(
+			fake.world().signed,
+			[(EscrowStep::EndMismatched, WALLET.to_owned())]
+		);
 		status(&ui, &[MISMATCH_ENDED]);
 		let region = ui.find(&Finder::test_id("escrow-status")).unwrap();
 		assert!(region.props.focus_request > end.props.focus_request);
@@ -1855,6 +1935,15 @@ mod tests {
 		assert!(ui.find_all(&Finder::test_id("escrow")).is_empty());
 	}
 
+	const CHANGED: &str = "Something has changed, so we stopped. Nothing was signed this time.";
+
+	/// The card has left, and what is true now is for the draft to say.
+	fn assert_left_to_the_draft(ui: &WidgetTester, stopped: bool) {
+		assert!(ui.find_all(&Finder::test_id("escrow")).is_empty());
+		let said = ui.find_all(&Finder::text("stopped")).len();
+		assert_eq!(said, usize::from(stopped), "nothing was signed");
+	}
+
 	#[test]
 	fn a_page_that_is_out_of_date_never_ends_or_closes_a_good_reward() {
 		for (stage, released) in [
@@ -1879,7 +1968,7 @@ mod tests {
 				);
 				assert_eq!(fake.signatures(), 0, "{shown:?} and then {stage:?}");
 				assert_eq!(fake.world().released, released);
-				assert!(ui.find_all(&Finder::test_id("escrow")).is_empty());
+				assert_left_to_the_draft(&ui, true);
 			}
 		}
 
@@ -1896,6 +1985,133 @@ mod tests {
 				MISMATCH_RETURNABLE,
 			],
 		);
+	}
+
+	/// The second look can't know what happens while the wallet opens.
+	#[test]
+	fn a_reward_that_is_funded_while_the_wallet_opens_is_not_ended() {
+		for answer in [Ok(()), Err(StepFault::Unsent(LinkFault::Cancelled))] {
+			let mut world = World::mismatched(Stage::Running, false);
+			world.meanwhile = Some(|world| world.gone(Stage::Running));
+			world.signs.push_back(answer);
+			let (mut ui, fake) = open(world);
+			press(&mut ui, END_ESCROW);
+			press(&mut ui, "End the escrow");
+			assert_eq!(fake.world().stage, Stage::Running, "it was a good reward");
+			assert_eq!(fake.signatures(), 0);
+			assert!(fake.world().reads < 6, "nothing is coming to wait for");
+			assert_left_to_the_draft(&ui, true);
+			let tree = ui.tree().to_lowercase();
+			assert!(!tree.contains("ended"), "{tree}");
+		}
+	}
+
+	#[test]
+	fn a_reward_that_is_funded_while_the_wallet_opens_is_not_closed() {
+		for (meanwhile, stage, asked) in [
+			// The server refuses until the refund date.
+			(
+				(|world| world.gone(Stage::Running)) as fn(&mut World),
+				Stage::Running,
+				0,
+			),
+			// From then on it's an ordinary close, and the person declines it.
+			(|world| world.gone(Stage::Returnable), Stage::Returnable, 1),
+		] {
+			let mut world = World::mismatched(Stage::Returnable, false);
+			world.meanwhile = Some(meanwhile);
+			world
+				.signs
+				.push_back(Err(StepFault::Unsent(LinkFault::Cancelled)));
+			let (mut ui, fake) = open(world);
+			press(&mut ui, TAKE_BACK);
+			assert_eq!((fake.signatures(), fake.world().released), (asked, 0));
+			assert_eq!(fake.world().stage, stage);
+			assert_left_to_the_draft(&ui, true);
+		}
+	}
+
+	#[test]
+	fn an_escrow_that_goes_away_while_the_wallet_opens_gives_the_draft_back() {
+		let mut world = World::mismatched(Stage::Returnable, false);
+		world.meanwhile = Some(|world| world.gone(Stage::NotFunded));
+		let (mut ui, fake) = open(world);
+		press(&mut ui, TAKE_BACK);
+		assert_eq!((fake.signatures(), fake.world().released), (0, 1));
+		assert_left_to_the_draft(&ui, true);
+	}
+
+	#[test]
+	fn an_escrow_that_ends_while_the_wallet_opens_says_that_nothing_was_signed() {
+		let mut world = World::mismatched(Stage::Running, false);
+		world.meanwhile = Some(|world| world.stage = Stage::Ended);
+		let session = Session::new(world);
+		let (mut ui, fake) = (session.open(), &session.fake);
+		press(&mut ui, END_ESCROW);
+		press(&mut ui, "End the escrow");
+		assert_eq!(fake.signatures(), 0);
+		status(&ui, &[CHANGED, MISMATCH_ENDED]);
+		assert!(buttons(&ui).is_empty());
+
+		// The next step has its own answer.
+		fake.world().stage = Stage::Returnable;
+		Owner::new().with(|| {
+			session.shared.provide();
+			drop(use_query_client().invalidate_scope(&fake.escrow()));
+		});
+		turn(&mut ui);
+		status(&ui, &[CHANGED, MISMATCH_RETURNABLE]);
+		fake.world()
+			.signs
+			.push_back(Err(StepFault::Unsent(LinkFault::Cancelled)));
+		press(&mut ui, TAKE_BACK);
+		status(
+			&ui,
+			&[
+				"You declined in your wallet. Nothing was sent.",
+				MISMATCH_RETURNABLE,
+			],
+		);
+		assert_eq!(ui.find_all(&Finder::text(CHANGED)).len(), 0);
+	}
+
+	/// A server from before this request doesn't know it. It ends nothing then,
+	/// and the person can try again.
+	#[test]
+	fn a_server_that_does_not_know_the_request_ends_nothing() {
+		let mut world = World::mismatched(Stage::Running, false);
+		world.signs.push_back(Err(StepFault::Refused(FnError::Other(
+			"the server answered HTTP 404".into(),
+		))));
+		let (mut ui, _) = open(world);
+		press(&mut ui, END_ESCROW);
+		press(&mut ui, "End the escrow");
+		status(
+			&ui,
+			&[
+				"Something went wrong. Try again in a moment.",
+				MISMATCH_RUNNING,
+			],
+		);
+		ui.find(&button(END_ESCROW)).unwrap();
+	}
+
+	/// Funded after the wallet had sent, so it has no end to wait for here.
+	#[test]
+	fn a_step_is_not_followed_once_the_escrow_matches() {
+		let mut world = World::mismatched(Stage::Running, false);
+		world.dropped = true;
+		world.held = true;
+		let (mut ui, fake) = open(world);
+		press(&mut ui, END_ESCROW);
+		press(&mut ui, "End the escrow");
+		status(&ui, &[CHECKING]);
+		fake.world().gone(Stage::Running);
+		fake.release();
+		turn(&mut ui);
+		assert!(fake.world().reads < 6, "{}", fake.world().reads);
+		// The wallet did sign, so nobody says that it didn't.
+		assert_left_to_the_draft(&ui, false);
 	}
 
 	#[test]

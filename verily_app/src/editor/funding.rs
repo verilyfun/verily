@@ -165,6 +165,7 @@ impl Funding {
 		self.schedule.pending.set(true);
 		self.tries.set(self.tries.get_untracked() + 1);
 		self.notice.set(None);
+		self.card.forget();
 		if self.progress.get_untracked() == Progress::Unknown {
 			self.progress.set(Progress::Idle);
 		}
@@ -221,6 +222,7 @@ impl Funding {
 			return;
 		}
 		self.notice.set(None);
+		self.card.forget();
 		self.progress.set(Progress::Checking { landed: false });
 		let funding = self.clone();
 		Executor::spawn_local(async move {
@@ -343,7 +345,10 @@ impl Funding {
 				} else {
 					self.notice.get()
 				};
-			notice.into_iter().chain(checking).collect()
+			// While the card is there, it says this itself.
+			let stopped = progress != Progress::Mismatch && self.card.was_stopped();
+			let stopped = stopped.then(|| l10n.escrow_changed());
+			stopped.into_iter().chain(notice).chain(checking).collect()
 		};
 		let card = draft
 			.as_ref()
@@ -798,8 +803,81 @@ mod tests {
 		for gone in [CARD, GONE, l10n.funding_mismatch()] {
 			assert_eq!(screen.shows(gone), 0, "{gone}");
 		}
+		assert_eq!(screen.shows("Your reward is in escrow."), 1);
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows("Publish now"), 1);
+	}
+
+	/// The card stopped a step and has left, or leaves before the step stops.
+	#[test]
+	fn a_step_that_stopped_says_so_beside_what_is_true_now() {
+		const STOPPED: &str = "Something has changed, so we stopped. Nothing was signed this time.";
+		let shows = |ui: &WidgetTester, text: &str| ui.find_all(&Finder::text(text)).len();
+		for (now, truth) in [
+			(DraftFunding::Locked, "Your reward is in escrow."),
+			(DraftFunding::Editable, GONE),
+		] {
+			for card_first in [true, false] {
+				server(&["escrowMismatch"]);
+				let shared = Shared::new();
+				let session = Owner::new();
+				session.with(|| shared.provide());
+				mismatched(&session);
+				let visit = session.with(ScreenState::new);
+				let page = session.with(Owner::new);
+				let shown = Arc::new(std::sync::Mutex::new(None::<Funding>));
+				let last = shown.clone();
+				let mut ui = WidgetTester::new(
+					move || {
+						page.cleanup();
+						page.with(|| {
+							visit.provide();
+							visit.build(|| {
+								let schedule = Schedule::new("river");
+								let editor = remember_keyed("river", String::new);
+								let funding = Funding::new("river", schedule, editor);
+								funding.resume("river");
+								*last.lock().unwrap() = Some(funding.clone());
+								funding.show(Some(("river".into(), 1)), true, || true)
+							})
+						})
+					},
+					390.0,
+					1200.0,
+				)
+				.unwrap();
+				let funding = || shown.lock().unwrap().clone().unwrap();
+				funding()
+					.schedule
+					.funding
+					.set(DraftFunding::AwaitingFunding);
+				let turn = |ui: &mut WidgetTester| {
+					ui.pump();
+					crate::test_runtime::settle();
+					ui.pump();
+				};
+				turn(&mut ui);
+				assert_eq!((shows(&ui, CARD), shows(&ui, STOPPED)), (1, 0));
+
+				if card_first {
+					funding().card.stop();
+				}
+				funding().schedule.funding.set(now);
+				turn(&mut ui);
+				if !card_first {
+					assert_eq!(shows(&ui, STOPPED), 0);
+					funding().card.stop();
+					turn(&mut ui);
+				}
+				assert_eq!(shows(&ui, CARD), 0);
+				assert_eq!((shows(&ui, STOPPED), shows(&ui, truth)), (1, 1));
+
+				// It's about that step only.
+				funding().check("river");
+				turn(&mut ui);
+				assert_eq!(shows(&ui, STOPPED), 0);
+			}
+		}
 	}
 
 	#[test]

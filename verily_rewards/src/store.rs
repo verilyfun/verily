@@ -738,9 +738,8 @@ async fn replace_locked(
 /// call put it. The program keeps the earlier end whatever it is sent, so
 /// signing twice extends nothing.
 ///
-/// A pool that still waits for its funding can have an escrow to end too: see
-/// [`mismatched_escrow`]. The plan then has that escrow's dates, and nothing is
-/// stored, because the row never described it.
+/// A pool that was never funded is `poolEnded`, also while its escrow doesn't
+/// match: [`end_mismatched`] ends that one.
 pub async fn end_early(
 	connection: &impl Connection,
 	rewards: &Rewards,
@@ -758,7 +757,7 @@ pub async fn end_early(
 		{
 			true
 		}
-		_ => return end_mismatched(rewards, &pool).await,
+		_ => return Err(RewardsError::Reward(RewardProblem::PoolEnded)),
 	};
 	if !same_network(rewards, &pool) || !rewards.chain_ready() {
 		return Err(RewardsError::Unavailable);
@@ -781,11 +780,24 @@ pub async fn end_early(
 	})
 }
 
-/// The `EndEarly` transaction for an escrow that can't fund `pool`.
-async fn end_mismatched(
+/// Returns the unsigned `EndEarly` transaction for an escrow that can't fund
+/// the reward its creator opened it for.
+///
+/// It is not a part of [`end_early`], because that ends a funded reward at once,
+/// whatever the wallet says afterwards. A creator who was shown an escrow that
+/// doesn't match agreed to something else, and by the time their wallet opens,
+/// somebody can have funded the reward with it. That pool is `poolEnded` here,
+/// like every other one without such an escrow.
+///
+/// The plan has the escrow's own dates. Nothing is stored, because the row never
+/// described it.
+pub async fn end_mismatched(
+	connection: &impl Connection,
 	rewards: &Rewards,
-	pool: &RewardPoolRow,
+	creator_id: Uuid,
+	action_id: Uuid,
 ) -> Result<RewardEndPlan, RewardsError> {
+	let pool = &owned_pool(connection, creator_id, action_id).await?;
 	let open = mismatched_escrow(rewards, pool)
 		.await?
 		.filter(OpenEscrow::can_end_early)
