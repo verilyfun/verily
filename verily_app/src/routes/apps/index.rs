@@ -403,7 +403,7 @@ pub(super) fn selectable_code(value: String, label: &str) -> Element {
 }
 
 /// A credential shown once, with a button that copies it.
-pub(super) fn copyable_code(value: String, label: &str, copy: &str, seed: i64) -> Element {
+pub(crate) fn copyable_code(value: String, label: &str, copy: &str, seed: i64) -> Element {
 	View()
 		.class(theme::STACK)
 		.child(selectable_code(value.clone(), label))

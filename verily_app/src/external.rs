@@ -11,10 +11,12 @@ use verily_ink::sketches;
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::{AppProofPhase, AttemptStatus, valid_pull_reference};
-use crate::ops::{AppProofStatus, ListMyAttempts, RequestAppVerification};
+use crate::ops::{AppLinkCode, AppProofStatus, ListMyAttempts, RequestAppVerification};
+use crate::routes::apps::index::copyable_code;
 use crate::routes::r::request::{self, Journey};
 use crate::routes::{Capture, Navigation, Route};
 use crate::state::{mutation, remember};
+use crate::theme;
 use crate::theme::Role;
 
 /// Only a resolved phone requirement can fall through to the viewfinder.
@@ -85,10 +87,13 @@ pub(crate) fn page(route: &Capture, navigation: &Navigation) -> Option<Element> 
 		),
 	};
 
+	let code = matches!(state, AppProofPhase::LinkFirst | AppProofPhase::AwaitPush)
+		.then(|| link_code(route, &partner, mutation_scope::<AppLinkCode>()));
 	Some(chrome::Page(
 		Fragment::new()
 			.with(chrome::Heading(title, None))
 			.with(chrome::Body(body))
+			.with(code)
 			.with(if state == AppProofPhase::Expired {
 				outcome_button(route, navigation, AttemptStatus::Rejected)
 			} else {
@@ -100,6 +105,56 @@ pub(crate) fn page(route: &Capture, navigation: &Navigation) -> Option<Element> 
 					.build()
 			}),
 	))
+}
+
+/// The code that tells the App whom to confirm, once the person asks for it.
+/// Apps that link accounts by themselves don't need it.
+fn link_code(
+	route: &Capture,
+	partner: &str,
+	scope: MutationScope<AppLinkCode, String, FnError>,
+) -> Element {
+	let l10n = use_l10n();
+	let key = format!("capture.{}.{}.code", route.attempt, route.requirement);
+	let code = mutation(&key, scope);
+	if let Some(code) = code.data() {
+		return chrome::Card(
+			827,
+			Fragment::new()
+				.with(chrome::Title(l10n.action_link_code_title(partner)))
+				.with(chrome::Body(l10n.action_link_code_body(partner)))
+				.with(copyable_code(
+					code,
+					&l10n.action_link_code_title(partner),
+					l10n.action_link_code_copy(),
+					829,
+				))
+				.with(chrome::Muted(l10n.action_link_code_privacy(partner))),
+		);
+	}
+	let route = route.clone();
+	View()
+		.class(theme::STACK)
+		.child(chrome::Muted(l10n.action_link_code_ask(partner)))
+		.children(
+			code.is_error()
+				.then(|| chrome::Body(l10n.action_link_code_failed())),
+		)
+		.child(
+			chrome::Quiet::builder()
+				.label(l10n.action_link_code_show())
+				.disabled(code.is_pending())
+				.on_press(move || {
+					if !code.is_pending() {
+						code.mutate(AppLinkCode {
+							attempt_id: route.attempt.clone(),
+							requirement_id: route.requirement.clone(),
+						});
+					}
+				})
+				.seed(831)
+				.build(),
+		)
 }
 
 fn ask_partner(
@@ -128,6 +183,7 @@ fn ask_partner(
 	let busy = refreshing || ask.is_pending();
 	let reference_label = l10n.action_pull_reference_label();
 	let valid = valid_pull_reference(&reference.get());
+	let code = link_code(route, partner, mutation_scope::<AppLinkCode>());
 	let route = route.clone();
 	let (title, body, label) = if retry {
 		(
@@ -181,7 +237,9 @@ fn ask_partner(
 						})
 						.seed(825)
 						.build(),
-				),
+				)
+				// Once the App has been asked, how that went matters more.
+				.with((!retry).then_some(code)),
 		)
 		.build()
 }
@@ -288,6 +346,8 @@ mod tests {
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit_testing::{Finder, WidgetTester};
 
+	use crate::partner_test::{button, tester};
+
 	fn proof_screen(phase: AppProofPhase) -> WidgetTester {
 		crate::test_runtime::install();
 		let owner = Owner::new();
@@ -376,6 +436,75 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn the_link_code_is_offered_until_the_app_was_asked() {
+		for (phase, offered) in [
+			(AppProofPhase::LinkFirst, true),
+			(AppProofPhase::AwaitPush, true),
+			(AppProofPhase::Ready, true),
+			(AppProofPhase::Checking, false),
+			(AppProofPhase::Retry, false),
+			(AppProofPhase::Expired, false),
+			(AppProofPhase::Outcome(AttemptStatus::Rejected), false),
+			(AppProofPhase::Outcome(AttemptStatus::Verified), false),
+		] {
+			let ui = proof_screen(phase);
+			assert_eq!(
+				ui.tree().contains("If Hiker asks for a code, get it here."),
+				offered,
+				"{phase:?}"
+			);
+			assert_eq!(
+				ui.find_all(&button("Show my link code")).len(),
+				usize::from(offered)
+			);
+		}
+	}
+
+	#[test]
+	fn the_link_code_appears_when_asked_for_and_a_failure_can_be_repeated() {
+		use std::sync::Arc;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		let calls = Arc::new(AtomicUsize::new(0));
+		let seen = calls.clone();
+		let scope = MutationScope::new(move |input: AppLinkCode| {
+			assert_eq!(
+				(input.attempt_id.as_str(), input.requirement_id.as_str()),
+				("attempt", "partner")
+			);
+			std::future::ready(if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+				Err(FnError::Server("private diagnostic".into()))
+			} else {
+				Ok("vls_ABCDEFGHIJKLMNOPQRSTUV".to_owned())
+			})
+		});
+		let route = Capture {
+			attempt: "attempt".into(),
+			requirement: "partner".into(),
+		};
+		let mut ui = tester(move || link_code(&route, "Hiker", scope.clone()));
+		assert_eq!(calls.load(Ordering::SeqCst), 0, "nobody asked for it yet");
+		ui.tap(&button("Show my link code")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert!(ui.tree().contains("We couldn't get your code. Try again."));
+		assert!(!ui.tree().contains("private diagnostic"));
+		ui.tap(&button("Show my link code")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		for words in [
+			"Your code for Hiker",
+			"Paste this into Hiker so it can confirm you.",
+			"vls_ABCDEFGHIJKLMNOPQRSTUV",
+			"This code is only for Hiker.",
+		] {
+			assert!(ui.tree().contains(words), "{words}: {}", ui.tree());
+		}
+		ui.find(&button("Copy code")).unwrap();
+		assert!(ui.find_all(&button("Show my link code")).is_empty());
 	}
 
 	#[test]
