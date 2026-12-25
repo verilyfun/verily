@@ -206,6 +206,11 @@ async fn a_publish_happens_once_and_only_from_a_draft_or_a_pause() {
 	let resumed = stored(&db).await;
 	assert_eq!((resumed.status.as_str(), resumed.revision), ("active", 3));
 	assert_eq!(resumed.published_at, live.published_at);
+	// This one read a version that others have replaced since.
+	assert!(matches!(
+		publish_action(&db, &rewards, creator, created.id, created.revision).await,
+		Err(RewardsError::Conflict("revisionConflict"))
+	));
 
 	let completed = force_status(&db, "completed").await;
 	assert!(matches!(
@@ -326,7 +331,18 @@ fn plant_with_releases(
 	creator: Address,
 	bits: u8,
 ) {
-	let planted = chain(rewards);
+	for (address, account) in open_escrow(rewards, pool, creator, bits) {
+		chain(rewards).insert(address, account);
+	}
+}
+
+/// The accounts `OpenEscrow` leaves for `pool`, with `bits` released since.
+fn open_escrow(
+	rewards: &Rewards,
+	pool: &verily_shared::RewardPoolView,
+	creator: Address,
+	bits: u8,
+) -> [(Address, RawAccount); 2] {
 	let program = rewards.program_id();
 	let mint = rewards.mint_address();
 	let arbiter = rewards.arbiter_address().unwrap();
@@ -358,22 +374,24 @@ fn plant_with_releases(
 	let unpaid = u64::from(decoded.max_payouts - decoded.released_count);
 	vault_data[64..72].copy_from_slice(&(decoded.amount_per_payout * unpaid).to_le_bytes());
 	vault_data[108] = 1;
-	planted.insert(
-		escrow,
-		RawAccount {
-			owner: program,
-			data: encode_escrow(&decoded).to_vec(),
-			executable: false,
-		},
-	);
-	planted.insert(
-		vault,
-		RawAccount {
-			owner: TOKEN_PROGRAM,
-			data: vault_data,
-			executable: false,
-		},
-	);
+	[
+		(
+			escrow,
+			RawAccount {
+				owner: program,
+				data: encode_escrow(&decoded).to_vec(),
+				executable: false,
+			},
+		),
+		(
+			vault,
+			RawAccount {
+				owner: TOKEN_PROGRAM,
+				data: vault_data,
+				executable: false,
+			},
+		),
+	]
 }
 
 #[tokio::test]
@@ -1733,4 +1751,416 @@ async fn a_payout_is_owed_only_while_the_server_would_still_send_it() {
 		assert_eq!(escrow.stage, EscrowStage::Returnable);
 		assert_eq!((escrow.owed, escrow.returning), (0, 2_000));
 	}
+}
+
+/// Another wallet of the same creator.
+const OTHER_WALLET: [u8; 32] = [6; 32];
+
+/// The height of the newest finalized block when a draft's funding is first
+/// prepared.
+const ASKED_AT: u64 = 1_000;
+
+/// The first height at which nothing the wallet could have sent can land: its
+/// blockhash's lifetime, and one more for a wallet that put in its own.
+const LAPSED_AT: u64 = ASKED_AT + 2 * 150 + 1;
+
+/// A draft whose creator was given an `OpenEscrow` to sign.
+struct Asked {
+	creator: Uuid,
+	action: Uuid,
+}
+
+async fn asked(db: &Db, rewards: &Rewards) -> Asked {
+	let creator = Uuid::new_v4();
+	let action = create_action(db, rewards, creator, "Ada", &request("asked"))
+		.await
+		.unwrap()
+		.id;
+	chain(rewards).set_block_height(ASKED_AT);
+	let asked = Asked { creator, action };
+	asked.prepare(db, rewards, CREATOR_WALLET).await.unwrap();
+	asked
+}
+
+impl Asked {
+	async fn prepare(
+		&self,
+		db: &Db,
+		rewards: &Rewards,
+		wallet: [u8; 32],
+	) -> Result<verily_shared::RewardFundingPlan, RewardsError> {
+		let wallet = Address::from_bytes(wallet).to_string();
+		prepare_funding(db, rewards, self.creator, self.action, &wallet).await
+	}
+
+	async fn confirm(
+		&self,
+		db: &Db,
+		rewards: &Rewards,
+	) -> Result<verily_shared::RewardPoolView, RewardsError> {
+		confirm_funding(db, rewards, self.creator, self.action, "").await
+	}
+
+	async fn pool(&self, db: &Db) -> verily_shared::RewardPoolView {
+		reward_pool(db, self.creator, self.action).await.unwrap()
+	}
+}
+
+/// The pool row, whole, to show what a call changed.
+async fn pool_row(db: &Db) -> String {
+	format!("{:?}", RewardPoolRow::query().one(db).await.unwrap())
+}
+
+/// `OpenEscrow` landed, and its slot is not finalized yet.
+fn plant_unfinalized(rewards: &Rewards, pool: &verily_shared::RewardPoolView, creator: [u8; 32]) {
+	for (address, account) in open_escrow(rewards, pool, Address::from_bytes(creator), 0) {
+		chain(rewards).insert_unfinalized(address, account);
+	}
+}
+
+#[tokio::test]
+async fn a_pool_is_funded_only_once_its_escrow_is_finalized() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	let waiting = asked.pool(&db).await;
+	let before = pool_row(&db).await;
+
+	// The wallet has sent, and no node has it yet.
+	assert_eq!(
+		refusal(asked.confirm(&db, &rewards).await),
+		RewardProblem::EscrowNotFound
+	);
+	// It landed, and could still be dropped.
+	plant_unfinalized(&rewards, &waiting, CREATOR_WALLET);
+	assert_eq!(
+		refusal(asked.confirm(&db, &rewards).await),
+		RewardProblem::EscrowNotFinal
+	);
+	assert_eq!(pool_row(&db).await, before);
+
+	plant(&rewards, &waiting, Address::from_bytes(CREATOR_WALLET));
+	let funded = asked.confirm(&db, &rewards).await.unwrap();
+	assert_eq!(funded.status, RewardPoolStatus::Funded);
+	assert!(funded.funding_signature.is_none());
+
+	// A second check says the same, and changes nothing.
+	let recorded = pool_row(&db).await;
+	assert_eq!(asked.confirm(&db, &rewards).await.unwrap(), funded);
+	assert_eq!(pool_row(&db).await, recorded);
+}
+
+#[tokio::test]
+async fn an_escrow_that_never_appears_lapses_and_can_be_funded_again() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	let before = pool_row(&db).await;
+
+	for height in [ASKED_AT, ASKED_AT + 150, ASKED_AT + 151, LAPSED_AT - 1] {
+		chain(&rewards).set_block_height(height);
+		assert_eq!(
+			refusal(asked.confirm(&db, &rewards).await),
+			RewardProblem::EscrowNotFound,
+			"at {height}"
+		);
+	}
+	chain(&rewards).set_block_height(LAPSED_AT);
+	assert_eq!(
+		refusal(asked.confirm(&db, &rewards).await),
+		RewardProblem::FundingLapsed
+	);
+	assert_eq!(pool_row(&db).await, before);
+
+	// What the wallet is given now can land, so it is waited for again.
+	let again = asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
+	assert_eq!(
+		Some(again.escrow_address),
+		asked.pool(&db).await.escrow_address
+	);
+	assert_eq!(
+		refusal(asked.confirm(&db, &rewards).await),
+		RewardProblem::EscrowNotFound
+	);
+}
+
+#[tokio::test]
+async fn an_escrow_with_other_terms_never_funds_the_pool() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	let mut other = asked.pool(&db).await;
+	other.amount_per_payout -= 1;
+	plant(&rewards, &other, Address::from_bytes(CREATOR_WALLET));
+	let before = pool_row(&db).await;
+
+	for height in [ASKED_AT, LAPSED_AT] {
+		chain(&rewards).set_block_height(height);
+		assert_eq!(
+			refusal(asked.confirm(&db, &rewards).await),
+			RewardProblem::EscrowMismatch
+		);
+		// Money is in it all the same, so nothing else is signed.
+		for wallet in [CREATOR_WALLET, OTHER_WALLET] {
+			assert_eq!(
+				refusal(asked.prepare(&db, &rewards, wallet).await),
+				RewardProblem::EscrowExists
+			);
+		}
+	}
+	assert_eq!(pool_row(&db).await, before);
+}
+
+#[tokio::test]
+async fn nothing_is_signed_again_while_the_recorded_escrow_is_on_chain() {
+	for finalized in [false, true] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let rewards = rewards();
+		let asked = asked(&db, &rewards).await;
+		let waiting = asked.pool(&db).await;
+		if finalized {
+			plant(&rewards, &waiting, Address::from_bytes(CREATOR_WALLET));
+		} else {
+			plant_unfinalized(&rewards, &waiting, CREATOR_WALLET);
+		}
+		let before = pool_row(&db).await;
+
+		// However long ago it was sent.
+		for height in [ASKED_AT, LAPSED_AT] {
+			chain(&rewards).set_block_height(height);
+			for wallet in [CREATOR_WALLET, OTHER_WALLET] {
+				assert_eq!(
+					refusal(asked.prepare(&db, &rewards, wallet).await),
+					RewardProblem::EscrowExists,
+					"finalized: {finalized}, at {height}"
+				);
+			}
+		}
+		assert_eq!(pool_row(&db).await, before);
+	}
+}
+
+#[tokio::test]
+async fn another_wallet_waits_until_the_first_escrow_can_no_longer_open() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	let first = asked.pool(&db).await;
+	let before = pool_row(&db).await;
+
+	for height in [ASKED_AT, ASKED_AT + 150, ASKED_AT + 151, LAPSED_AT - 1] {
+		chain(&rewards).set_block_height(height);
+		assert_eq!(
+			refusal(asked.prepare(&db, &rewards, OTHER_WALLET).await),
+			RewardProblem::FundingPending,
+			"at {height}"
+		);
+	}
+	assert_eq!(pool_row(&db).await, before);
+
+	// The first wallet asks again, so its new transaction counts from here.
+	asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
+	chain(&rewards).set_block_height(LAPSED_AT);
+	assert_eq!(
+		refusal(asked.prepare(&db, &rewards, OTHER_WALLET).await),
+		RewardProblem::FundingPending
+	);
+
+	chain(&rewards).set_block_height(LAPSED_AT - 1 + 2 * 150 + 1);
+	let plan = asked.prepare(&db, &rewards, OTHER_WALLET).await.unwrap();
+	assert_ne!(Some(&plan.escrow_address), first.escrow_address.as_ref());
+	let second = asked.pool(&db).await;
+	assert_eq!(second.escrow_address, Some(plan.escrow_address));
+	assert_eq!(
+		second.creator_wallet,
+		Some(Address::from_bytes(OTHER_WALLET).to_string())
+	);
+
+	// Now the first wallet is the other one.
+	assert_eq!(
+		refusal(asked.prepare(&db, &rewards, CREATOR_WALLET).await),
+		RewardProblem::FundingPending
+	);
+}
+
+#[tokio::test]
+async fn a_pool_without_a_stored_height_stays_with_its_wallet() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	let mut row = RewardPoolRow::query().one(&db).await.unwrap();
+	row.funding_last_valid_height = None;
+	row.save(&db).await.unwrap();
+
+	chain(&rewards).set_block_height(1_000_000);
+	assert_eq!(
+		refusal(asked.prepare(&db, &rewards, OTHER_WALLET).await),
+		RewardProblem::FundingPending
+	);
+	assert_eq!(
+		refusal(asked.confirm(&db, &rewards).await),
+		RewardProblem::EscrowNotFound
+	);
+
+	// Its own wallet can ask again, and that stores one. Heights only grow, so
+	// nothing sent before can land later than this.
+	asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
+	chain(&rewards).set_block_height(1_000_301);
+	asked.prepare(&db, &rewards, OTHER_WALLET).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_chain_that_cannot_be_read_allows_no_second_escrow() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	chain(&rewards).set_block_height(LAPSED_AT);
+	let before = pool_row(&db).await;
+
+	// The endpoint stops at each read a switch needs.
+	let mut answered = 0;
+	loop {
+		chain(&rewards).answer_only(Some(answered));
+		let prepared = asked.prepare(&db, &rewards, OTHER_WALLET).await;
+		if prepared.is_ok() {
+			break;
+		}
+		assert!(is_unavailable(&prepared), "after {answered}: {prepared:?}");
+		assert_eq!(pool_row(&db).await, before);
+		answered += 1;
+	}
+	assert!(answered >= 4, "only {answered} reads");
+}
+
+/// An escrow's address is the same on every network, so its absence means
+/// something only on the network the pool was prepared for.
+#[tokio::test]
+async fn another_network_says_nothing_about_a_pool() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	let waiting = asked.pool(&db).await;
+	let before = pool_row(&db).await;
+
+	let mut other_cluster = self::rewards();
+	other_cluster.cluster = verily_shared::RewardCluster::Mainnet;
+	let mut other_mint = self::rewards();
+	other_mint.mint = Address::from_bytes([7; 32]).to_string();
+	for elsewhere in [other_cluster, other_mint] {
+		// The escrow is absent there, long after the transaction's last height.
+		chain(&elsewhere).set_block_height(LAPSED_AT);
+		assert!(is_unavailable(&asked.confirm(&db, &elsewhere).await));
+		for wallet in [CREATOR_WALLET, OTHER_WALLET] {
+			assert!(is_unavailable(
+				&asked.prepare(&db, &elsewhere, wallet).await
+			));
+		}
+		// One that is there isn't this pool's either.
+		plant(&elsewhere, &waiting, Address::from_bytes(CREATOR_WALLET));
+		assert!(is_unavailable(&asked.confirm(&db, &elsewhere).await));
+		assert_eq!(pool_row(&db).await, before);
+	}
+
+	// Back on its own network, the first transaction can still land.
+	assert_eq!(
+		refusal(asked.prepare(&db, &rewards, OTHER_WALLET).await),
+		RewardProblem::FundingPending
+	);
+	plant(&rewards, &waiting, Address::from_bytes(CREATOR_WALLET));
+	assert!(asked.confirm(&db, &rewards).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_new_arbiter_is_a_mismatch_only_once_there_is_an_escrow() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let asked = asked(&db, &rewards()).await;
+	let rotated = rewards().with_arbiter(Address::from_bytes([5; 32]));
+	assert_eq!(
+		refusal(asked.confirm(&db, &rotated).await),
+		RewardProblem::EscrowNotFound
+	);
+	plant(
+		&rotated,
+		&asked.pool(&db).await,
+		Address::from_bytes(CREATOR_WALLET),
+	);
+	assert_eq!(
+		refusal(asked.confirm(&db, &rotated).await),
+		RewardProblem::EscrowMismatch
+	);
+}
+
+/// Rewards are switched off, or the server hasn't checked its network yet.
+#[tokio::test]
+async fn a_server_that_is_not_ready_has_not_seen_funding_fail() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let asked = asked(&db, &rewards()).await;
+	let before = pool_row(&db).await;
+	let closed = Rewards::closed().unwrap();
+	assert!(!closed.chain_ready());
+	assert!(is_unavailable(&asked.confirm(&db, &closed).await));
+	assert!(is_unavailable(
+		&asked.prepare(&db, &closed, OTHER_WALLET).await
+	));
+	assert_eq!(pool_row(&db).await, before);
+}
+
+#[tokio::test]
+async fn a_check_that_cannot_read_the_chain_says_so() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	chain(&rewards).set_block_height(LAPSED_AT);
+	let before = pool_row(&db).await;
+
+	let mut answered = 0;
+	loop {
+		chain(&rewards).answer_only(Some(answered));
+		let checked = asked.confirm(&db, &rewards).await;
+		if !is_unavailable(&checked) {
+			assert_eq!(refusal(checked), RewardProblem::FundingLapsed);
+			break;
+		}
+		answered += 1;
+	}
+	assert!(answered >= 4, "only {answered} reads");
+	assert_eq!(pool_row(&db).await, before);
+
+	// With the escrow there, one unread chain is still not a refusal.
+	plant(
+		&rewards,
+		&asked.pool(&db).await,
+		Address::from_bytes(CREATOR_WALLET),
+	);
+	chain(&rewards).answer_only(Some(0));
+	assert!(is_unavailable(&asked.confirm(&db, &rewards).await));
+	chain(&rewards).answer_only(None);
+	assert!(asked.confirm(&db, &rewards).await.is_ok());
+}
+
+#[tokio::test]
+async fn lamports_sent_to_the_escrows_address_are_not_an_escrow() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	let (escrow, _) = accounts(&rewards, &asked.pool(&db).await);
+	chain(&rewards).insert(
+		escrow,
+		RawAccount {
+			owner: SYSTEM_PROGRAM,
+			data: Vec::new(),
+			executable: false,
+		},
+	);
+	assert_eq!(
+		refusal(asked.confirm(&db, &rewards).await),
+		RewardProblem::EscrowNotFound
+	);
+	asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
+	chain(&rewards).set_block_height(LAPSED_AT);
+	assert_eq!(
+		refusal(asked.confirm(&db, &rewards).await),
+		RewardProblem::FundingLapsed
+	);
+	asked.prepare(&db, &rewards, OTHER_WALLET).await.unwrap();
 }

@@ -9,6 +9,8 @@
 //! flag forces a person to review, and a vote never releases a reward.
 
 use std::fmt;
+use std::time::Duration;
+use std::time::Instant;
 
 use base64::Engine;
 use serde_json::Map;
@@ -18,12 +20,14 @@ use verily_shared::EvidenceDecisionStatus;
 
 use crate::config::VerifierConfig;
 use crate::config::VerifierMode;
+use crate::cost::BudgetError;
 use crate::council;
 use crate::council::MediaDecision;
 use crate::council::ModelVote;
 use crate::council::SpokenVerdict;
 use crate::council::Verdict;
 use crate::model_input;
+use crate::storage::uri_encode_component;
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_AUDIO_BYTES: usize = 50 * 1024 * 1024;
@@ -97,7 +101,7 @@ impl IssuedMediaUrl {
 			return None;
 		}
 		let (_, query) = rest.split_once('?')?;
-		let pinned = format!("versionId={version_id}");
+		let pinned = format!("versionId={}", uri_encode_component(version_id));
 		if !query.split('&').any(|pair| pair == pinned) {
 			return None;
 		}
@@ -175,8 +179,8 @@ impl Provider for RefusingProvider {
 }
 
 pub trait Budget {
-	/// Reserve one call before it is sent. `false` means the call is not made.
-	fn reserve(&mut self, model_id: &str) -> bool;
+	/// Reserve one call before it is sent. On an error the call is not made.
+	fn reserve(&mut self, model_id: &str) -> Result<(), BudgetError>;
 }
 
 /// No approved cost policy. Every model call is refused.
@@ -184,8 +188,8 @@ pub trait Budget {
 pub struct Unbudgeted;
 
 impl Budget for Unbudgeted {
-	fn reserve(&mut self, _model_id: &str) -> bool {
-		false
+	fn reserve(&mut self, _model_id: &str) -> Result<(), BudgetError> {
+		Err(BudgetError::Unapproved)
 	}
 }
 
@@ -199,6 +203,7 @@ pub struct CheckedVote {
 	pub input_tokens: Option<u32>,
 	pub output_tokens: Option<u32>,
 	pub cost_credits: Option<f64>,
+	pub latency: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -214,6 +219,12 @@ pub enum Outcome {
 	/// provider error is not this code.
 	Unreadable {
 		code: String,
+	},
+	/// The verification service didn't answer, or broke its contract. Asking
+	/// again may help. The assessment is what holds if nobody does.
+	Unanswered {
+		code: &'static str,
+		assessment: Assessment,
 	},
 }
 
@@ -336,7 +347,8 @@ pub fn verify(
 	let spoken = proof.spoken_word.is_some();
 	let mut votes = Vec::with_capacity(model_ids.len());
 	for model_id in &model_ids {
-		votes.push(one_vote(
+		let started = Instant::now();
+		let mut vote = one_vote(
 			provider,
 			budget,
 			&VoteInput {
@@ -347,7 +359,9 @@ pub fn verify(
 				modality,
 				media_content: media_content.as_ref(),
 			},
-		));
+		);
+		vote.latency = started.elapsed();
+		votes.push(vote);
 	}
 	let decision = council::decide(
 		proof.policy,
@@ -473,8 +487,8 @@ fn one_vote(
 	if !model.supports(modality) || media_content.is_none() {
 		return failed(model_id, "unsupported_media_model");
 	}
-	if !budget.reserve(model_id) {
-		return failed(model_id, "verification_budget_unavailable");
+	if let Err(refused) = budget.reserve(model_id) {
+		return failed(model_id, refused.code());
 	}
 	let Some(media_content) = media_content else {
 		return failed(model_id, "unsupported_media_model");
@@ -780,6 +794,7 @@ fn decode_vote(
 		cost_credits: usage
 			.and_then(|usage| usage.get("cost"))
 			.and_then(non_negative_number),
+		latency: Duration::ZERO,
 	}
 }
 
@@ -831,7 +846,7 @@ fn strip_code_fence(value: &str) -> &str {
 	trimmed[first_newline + 1..end].trim()
 }
 
-fn finite_unit(value: &Value) -> Option<f64> {
+pub(crate) fn finite_unit(value: &Value) -> Option<f64> {
 	let number = value.as_f64()?;
 	if number.is_finite() && (0.0..=1.0).contains(&number) {
 		Some(number)
@@ -866,21 +881,29 @@ fn non_negative_number(value: &Value) -> Option<f64> {
 	}
 }
 
-fn bounded_string(value: Option<&Value>, maximum: usize) -> Option<String> {
+/// A short text from outside that is stored beside a vote. Characters that
+/// nobody sees, or that turn the text around them, could make a stored name
+/// read as another one.
+pub(crate) fn bounded_string(value: Option<&Value>, maximum: usize) -> Option<String> {
 	let text = value?.as_str()?.trim();
-	if text.is_empty() || text.chars().count() > maximum {
+	let hidden = |character: char| {
+		character.is_control()
+			|| matches!(
+				character,
+				'\u{61c}'
+					| '\u{200b}'..='\u{200f}'
+					| '\u{202a}'..='\u{202e}'
+					| '\u{2060}'..='\u{206f}'
+					| '\u{feff}'
+			)
+	};
+	if text.is_empty() || text.chars().count() > maximum || text.chars().any(hidden) {
 		return None;
 	}
-	if text.chars().any(|character| {
-		let code = character as u32;
-		(0x00..=0x1f).contains(&code) || code == 0x7f
-	}) {
-		return None;
-	}
-	Some(text.to_string())
+	Some(text.to_owned())
 }
 
-fn failed(model_id: &str, code: &str) -> CheckedVote {
+pub(crate) fn failed(model_id: &str, code: &str) -> CheckedVote {
 	CheckedVote {
 		vote: ModelVote {
 			model_id: model_id.to_string(),
@@ -895,10 +918,11 @@ fn failed(model_id: &str, code: &str) -> CheckedVote {
 		input_tokens: None,
 		output_tokens: None,
 		cost_credits: None,
+		latency: Duration::ZERO,
 	}
 }
 
-fn input_policy_decision(verifier_type: &'static str) -> MediaDecision {
+pub(crate) fn input_policy_decision(verifier_type: &'static str) -> MediaDecision {
 	MediaDecision {
 		status: EvidenceDecisionStatus::ManualReview,
 		verifier_type,
@@ -912,7 +936,6 @@ fn input_policy_decision(verifier_type: &'static str) -> MediaDecision {
 
 #[cfg(test)]
 mod tests {
-	use std::collections::HashMap;
 
 	use super::*;
 	use crate::config::VerifierConfig;
@@ -943,17 +966,33 @@ mod tests {
 	struct Allowance(u32);
 
 	impl Budget for Allowance {
-		fn reserve(&mut self, _model_id: &str) -> bool {
-			if self.0 == 0 {
-				return false;
-			}
-			self.0 -= 1;
-			true
+		fn reserve(&mut self, _model_id: &str) -> Result<(), BudgetError> {
+			self.0 = self.0.checked_sub(1).ok_or(BudgetError::Exhausted)?;
+			Ok(())
+		}
+	}
+
+	#[test]
+	fn a_stored_name_has_no_characters_that_hide_or_turn_it() {
+		let name = |text: &str| bounded_string(Some(&Value::from(text)), 8);
+		assert_eq!(name(" modèle 2 "), Some("modèle 2".to_owned()));
+		for refused in [
+			"",
+			"nine long",
+			"a\nb",
+			"a\u{7f}b",
+			"a\u{85}b",
+			"a\u{200b}b",
+			"a\u{202e}b",
+			"a\u{2067}b",
+			"a\u{feff}b",
+		] {
+			assert_eq!(name(refused), None, "{refused:?}");
 		}
 	}
 
 	fn openrouter_config() -> VerifierConfig {
-		let mut env = HashMap::new();
+		let mut env = crate::cost::tests::approved();
 		env.insert("VERILY_MEDIA_VERIFIER_MODE".into(), "openrouter".into());
 		env.insert(
 			"VERILY_OPENROUTER_PROMPT_INJECTION_GUARD".into(),
@@ -1020,6 +1059,7 @@ mod tests {
 		match outcome {
 			Outcome::Decided(assessment) => assessment,
 			Outcome::Unreadable { code } => panic!("unreadable {code}"),
+			Outcome::Unanswered { code, .. } => panic!("unanswered {code}"),
 		}
 	}
 
@@ -1035,6 +1075,10 @@ mod tests {
 		);
 		assert!(IssuedMediaUrl::issue("https://storage.example/a", "v").is_none());
 		assert!(issued().as_str().contains("versionId=pinned-version"));
+		// Our own links encode the id, and the encoded one still has to match.
+		let link = "https://storage.example/a?versionId=sha256%3Aab&signature=x";
+		assert!(IssuedMediaUrl::issue(link, "sha256:ab").is_some());
+		assert!(IssuedMediaUrl::issue(link, "sha256:abc").is_none());
 	}
 
 	#[test]
@@ -1068,7 +1112,7 @@ mod tests {
 			EvidenceDecisionStatus::ManualReview
 		);
 		assert!(unbudgeted.votes.iter().all(|vote| {
-			vote.vote.error_code.as_deref() == Some("verification_budget_unavailable")
+			vote.vote.error_code.as_deref() == Some("verification_budget_unapproved")
 		}));
 	}
 

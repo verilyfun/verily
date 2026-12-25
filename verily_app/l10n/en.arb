@@ -25,6 +25,10 @@
   "@errorGeneric": {
     "description": "Fallback message for an unexpected failure. Never shows technical detail."
   },
+  "saving": "Saving…",
+  "@saving": {
+    "description": "In place of a button's own words, such as Accept or Reject, while its decision is being saved."
+  },
   "copied": "Copied",
   "@copied": {
     "description": "Shown for a moment beside a copy button once it copied."
@@ -258,6 +262,22 @@
   "editorDraftFailed": "We couldn’t draft that action. Try rewording it or start from a template.",
   "@editorDraftFailed": {
     "description": "An automatic draft was unavailable or could not be used."
+  },
+  "editorDraftUnavailable": "Drafting isn’t available right now. Start from a template instead.",
+  "@editorDraftUnavailable": {
+    "description": "AI drafting is switched off or can't be reached."
+  },
+  "editorDraftAllowanceUsed": "You’ve used today’s drafts. Try again tomorrow or start from a template.",
+  "@editorDraftAllowanceUsed": {
+    "description": "The account asked for as many AI drafts as one day allows."
+  },
+  "editorDraftsRunning": "Your other drafts are still being written. Let one finish first.",
+  "@editorDraftsRunning": {
+    "description": "The account already has as many AI drafts running as it may."
+  },
+  "editorDraftRefused": "We can’t draft from that text. Describe the action in your own words.",
+  "@editorDraftRefused": {
+    "description": "The idea looked like instructions for the AI model instead of an action."
   },
   "editorTemplatesHeading": "Or start from a template",
   "@editorTemplatesHeading": {
@@ -938,7 +958,7 @@
   "@editorRewardEndsLabel": {
     "description": "Label of the reward end date."
   },
-  "editorRewardRefundDelay": "Unused funds come back {days} days after it ends",
+  "editorRewardRefundDelay": "{days, plural, =1{You can take back unused funds 1 day after it ends} other{You can take back unused funds {days} days after it ends}}",
   "@editorRewardRefundDelay": {
     "description": "The refund delay in days.",
     "placeholders": {
@@ -947,7 +967,7 @@
       }
     }
   },
-  "editorRewardRefundDelayHelp": "Time for checks and appeals to finish before the escrow can close.",
+  "editorRewardRefundDelayHelp": "Time for checks and appeals to finish. After that, you can take back what nobody earned. It doesn't come back by itself.",
   "@editorRewardRefundDelayHelp": {
     "description": "Explains the refund delay."
   },
@@ -955,7 +975,7 @@
   "@editorRefundRange": {
     "description": "Allowed delay before unused funds can be reclaimed."
   },
-  "editorRewardRefundSemantic": "Days until unused funds come back",
+  "editorRewardRefundSemantic": "Days until you can take back unused funds",
   "@editorRewardRefundSemantic": {
     "description": "Accessible label of the refund delay slider."
   },
@@ -1005,6 +1025,14 @@
   "@editorRewardLocked": {
     "description": "Shown when reward terms can no longer change."
   },
+  "editorRewardEnded": "This reward has ended, so nobody can earn it any more.",
+  "@editorRewardEnded": {
+    "description": "Under the reward terms of an action whose funded reward has ended."
+  },
+  "editorRewardEndedUnpublished": "The reward ended before this went live, so it wasn't published. You can still publish it without a reward.",
+  "@editorRewardEndedUnpublished": {
+    "description": "Shown when publishing is refused because the reward ended after the creator confirmed it."
+  },
   "editorRewardStatusAwaiting": "Waiting for escrow",
   "@editorRewardStatusAwaiting": {
     "description": "Reward pool status: funding prepared, not confirmed."
@@ -1028,6 +1056,26 @@
   "editorSaveBeforePublishing": "Save your changes before you publish.",
   "@editorSaveBeforePublishing": {
     "description": "Shown when someone presses Publish with unsaved edits. Only the saved draft can go live."
+  },
+  "editorChangedTitle": "This draft was changed somewhere else",
+  "@editorChangedTitle": {
+    "description": "Title of the card in place of Save and Publish when the draft was edited, funded or published on another device, by an App, or by an agent, while this form has unsaved edits."
+  },
+  "editorChangedBody": "Your edits are still on this page, but they aren't saved. Loading the newer version replaces them, so copy anything you want to keep first.",
+  "@editorChangedBody": {
+    "description": "Body of the card that says the draft was changed somewhere else."
+  },
+  "editorChangedLoad": "Load the newer version",
+  "@editorChangedLoad": {
+    "description": "Button that replaces this form's unsaved edits with the stored draft."
+  },
+  "editorChangedUnpublished": "This draft was changed somewhere else, so it wasn't published.",
+  "@editorChangedUnpublished": {
+    "description": "Shown when publishing is refused because a newer version of the draft is stored."
+  },
+  "editorNewerShown": "This draft was changed somewhere else. You're looking at the newer version now.",
+  "@editorNewerShown": {
+    "description": "Shown when a form without unsaved edits has just been updated to a newer version of the draft."
   },
   "editorNotPublished": "This action isn't live, so there's nothing to pause or restart.",
   "@editorNotPublished": {
@@ -1065,6 +1113,14 @@
   "editorPublishConfirmBody": "Everyone will be able to see it, and its details can't change after that. You can pause it at any time.",
   "@editorPublishConfirmBody": {
     "description": "Body of the publish confirmation. Says nothing about when it opens, because the action can have a later opening date."
+  },
+  "editorPublishWithReward": "It goes live with its reward.",
+  "@editorPublishWithReward": {
+    "description": "In the publish confirmation of a draft whose reward is in escrow and still on offer."
+  },
+  "editorPublishWithoutReward": "Its reward has ended, so it goes live without one.",
+  "@editorPublishWithoutReward": {
+    "description": "In the publish confirmation of a draft whose funded reward has ended."
   },
   "editorPublishConfirm": "Publish now",
   "@editorPublishConfirm": {
@@ -1128,119 +1184,45 @@
       }
     }
   },
-  "fundingTitle": "Lock the reward in escrow",
-  "@fundingTitle": {
-    "description": "Title of the reward funding sheet."
-  },
-  "fundingIntro": "Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Unused funds come back to you after the action ends.",
-  "@fundingIntro": {
-    "description": "Explains escrow funding."
-  },
-  "fundingWalletHeading": "Your payout wallet",
-  "@fundingWalletHeading": {
-    "description": "Heading for the creator's linked wallet."
-  },
-  "fundingWalletNeeded": "Link the Solana wallet you'll fund the reward from. Refunds come back to it too.",
-  "@fundingWalletNeeded": {
-    "description": "Shown when no payout wallet is linked."
-  },
-  "fundingLinkWallet": "Link a wallet",
-  "@fundingLinkWallet": {
-    "description": "Button that links a wallet through Mobile Wallet Adapter."
-  },
-  "fundingWalletLinked": "Linked wallet {address}",
-  "@fundingWalletLinked": {
-    "description": "Shows the linked wallet's shortened address.",
-    "placeholders": {
-      "address": {
-        "type": "String"
-      }
-    }
-  },
-  "fundingNeedsAndroid": "Funding needs the Verily Android app and a Solana wallet, such as Phantom or Solflare, on the same phone.",
+  "fundingNeedsAndroid": "To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.",
   "@fundingNeedsAndroid": {
     "description": "Shown on platforms that cannot sign the funding transaction."
-  },
-  "fundingLoading": "Checking your wallet…",
-  "@fundingLoading": {
-    "description": "Shown while the linked wallet loads."
-  },
-  "fundingPreparing": "Preparing the escrow…",
-  "@fundingPreparing": {
-    "description": "Shown while the server prepares funding."
-  },
-  "fundingPerCompletion": "Per completion",
-  "@fundingPerCompletion": {
-    "description": "Escrow summary row: payout amount."
-  },
-  "fundingPayouts": "Payouts",
-  "@fundingPayouts": {
-    "description": "Escrow summary row: number of payouts."
-  },
-  "fundingTotal": "Total locked",
-  "@fundingTotal": {
-    "description": "Escrow summary row: total budget."
-  },
-  "fundingEnds": "Payouts end",
-  "@fundingEnds": {
-    "description": "Escrow summary row: end of payouts."
-  },
-  "fundingRefundFrom": "Refund available from",
-  "@fundingRefundFrom": {
-    "description": "Escrow summary row: when unused funds can be reclaimed."
   },
   "fundingApprove": "Approve in your wallet",
   "@fundingApprove": {
     "description": "Button that opens the wallet to sign and send the escrow transaction."
   },
-  "fundingConfirming": "Checking the escrow…",
-  "@fundingConfirming": {
-    "description": "Shown while the server verifies the escrow from chain state."
-  },
-  "fundingFunded": "Locked in escrow",
-  "@fundingFunded": {
-    "description": "Shown when the server reports the reward funded."
-  },
-  "fundingFundedBody": "{total} is in escrow. You can publish the action now.",
-  "@fundingFundedBody": {
-    "description": "Shown after funding succeeds.",
-    "placeholders": {
-      "total": {
-        "type": "String"
-      }
-    }
-  },
-  "fundingNotYet": "The escrow isn't confirmed yet. Try again in a moment.",
-  "@fundingNotYet": {
-    "description": "Shown when the server has not verified the escrow."
-  },
-  "fundingSentNotVisible": "Your wallet sent the escrow, but it isn't visible yet. Check again in a moment; there's no need to approve it twice.",
+  "fundingSentNotVisible": "We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice.",
   "@fundingSentNotVisible": {
-    "description": "Shown when the wallet sent the funding transaction but the server can't see the escrow on chain yet."
+    "description": "Shown when the wallet may have sent the funding transaction, and the server still can't see the escrow after a few minutes."
+  },
+  "fundingAlmostThere": "Solana has your escrow, and it's almost final. You don't need to approve anything again.",
+  "@fundingAlmostThere": {
+    "description": "Shown while the escrow is on chain but not finalized, so the reward doesn't count as funded yet."
+  },
+  "fundingMismatch": "There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again.",
+  "@fundingMismatch": {
+    "description": "Shown when the escrow on chain has other terms than the draft. The money in it is locked."
+  },
+  "fundingLapsed": "No money reached the escrow. You can fund this reward again.",
+  "@fundingLapsed": {
+    "description": "Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more."
+  },
+  "fundingDraftChanged": "This draft was changed somewhere else, so no money was sent.",
+  "@fundingDraftChanged": {
+    "description": "Shown when funding is refused because a newer version of the draft is stored. The wallet signed nothing."
+  },
+  "fundingOtherWallet": "You started funding this reward with another wallet, so nothing was sent from this one. Use the first wallet, or try again in a few minutes.",
+  "@fundingOtherWallet": {
+    "description": "Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one."
   },
   "fundingCheckAgain": "Check the escrow again",
   "@fundingCheckAgain": {
     "description": "Button that asks the server to look for an escrow the wallet already sent, without signing again."
   },
-  "fundingDevHeading": "Development escrow (developer only)",
-  "@fundingDevHeading": {
-    "description": "Heading of the debug-only local development funding step."
-  },
-  "fundingDevBody": "This server uses a local development escrow with no blockchain. Confirming records a development signature, and no money moves.",
-  "@fundingDevBody": {
-    "description": "Explains the debug-only development escrow."
-  },
-  "fundingDevConfirm": "Confirm development escrow",
-  "@fundingDevConfirm": {
-    "description": "Debug-only button that confirms a development escrow."
-  },
   "fundingUnavailable": "Rewards aren't available on this server yet.",
   "@fundingUnavailable": {
-    "description": "Shown in release builds when the server has no real escrow."
-  },
-  "fundingWalletUnavailable": "No Solana wallet answered. Install one that supports Mobile Wallet Adapter and try again.",
-  "@fundingWalletUnavailable": {
-    "description": "Wallet failure: no wallet available."
+    "description": "Shown when the server has no real escrow."
   },
   "fundingWalletCancelled": "You declined in your wallet. Nothing was sent.",
   "@fundingWalletCancelled": {
@@ -1249,10 +1231,6 @@
   "fundingWalletTimedOut": "Your wallet didn't answer in time. Try again.",
   "@fundingWalletTimedOut": {
     "description": "Wallet failure: timeout."
-  },
-  "fundingWalletWrongAccount": "That's a different wallet account. Approve with the wallet you linked.",
-  "@fundingWalletWrongAccount": {
-    "description": "Wallet failure: wrong account."
   },
   "fundingWalletInvalid": "Your wallet sent back something we couldn't use. Try again.",
   "@fundingWalletInvalid": {
@@ -1340,13 +1318,13 @@
   "@hubRewardNeedsFunding": {
     "description": "Shown on an action whose escrowed reward has not been funded."
   },
-  "hubRewardEnded": "The reward has ended. Anything unclaimed returns to you after the refund delay.",
+  "hubRewardEnded": "This reward has ended, so new proof doesn't earn it.",
   "@hubRewardEnded": {
-    "description": "Shown on an action whose reward period ended."
+    "description": "Creator's reward card: the reward ended, by its date or early. When the rest can be taken back follows."
   },
-  "hubRewardClosed": "The reward is closed.",
+  "hubRewardClosed": "This reward is closed. Anything that was left went back to the wallet that funded it.",
   "@hubRewardClosed": {
-    "description": "Shown on an action whose escrow has been closed."
+    "description": "Creator's reward card: the server has confirmed that the escrow is closed."
   },
   "hubRewardFunded": "Your reward is in escrow.",
   "@hubRewardFunded": {
@@ -1364,6 +1342,14 @@
   "@hubPause": {
     "description": "Button that stops new attempts on a live action."
   },
+  "hubPublishing": "Publishing…",
+  "@hubPublishing": {
+    "description": "In place of Publish on a paused action, until the server answers."
+  },
+  "hubPausing": "Pausing…",
+  "@hubPausing": {
+    "description": "In place of Pause on a live action, until the server answers."
+  },
   "hubVenueCode": "Show venue code",
   "@hubVenueCode": {
     "description": "Button that shows the QR code people scan at the venue."
@@ -1375,6 +1361,10 @@
   "hubView": "View action",
   "@hubView": {
     "description": "Button that opens the action's own page, where its creator also sees how it's going."
+  },
+  "hubReward": "Your reward",
+  "@hubReward": {
+    "description": "Button on a creator's action that opens it where they manage its reward."
   },
   "hubPublished": "{title} is live.",
   "@hubPublished": {
@@ -2089,14 +2079,6 @@
   "@doMapHint": {
     "description": "Visible instructions for the Do map."
   },
-  "doMapWest": "W",
-  "@doMapWest": {
-    "description": "Abbreviation for west, the left edge of the north-up map."
-  },
-  "doMapEast": "E",
-  "@doMapEast": {
-    "description": "Abbreviation for east, the right edge of the north-up map."
-  },
   "doMapScale": "↑ North · About {km} km across",
   "@doMapScale": {
     "description": "Direction and approximate width of the map at its centre.",
@@ -2105,6 +2087,42 @@
         "type": "int"
       }
     }
+  },
+  "mapZoomIn": "Zoom in",
+  "@mapZoomIn": {
+    "description": "Accessible label of the button that shows a smaller area of a map in more detail."
+  },
+  "mapZoomOut": "Zoom out",
+  "@mapZoomOut": {
+    "description": "Accessible label of the button that shows a larger area of a map."
+  },
+  "mapMoveWest": "Move the map west",
+  "@mapMoveWest": {
+    "description": "Accessible label of the left arrow under a map."
+  },
+  "mapMoveNorth": "Move the map north",
+  "@mapMoveNorth": {
+    "description": "Accessible label of the up arrow under a map."
+  },
+  "mapMoveSouth": "Move the map south",
+  "@mapMoveSouth": {
+    "description": "Accessible label of the down arrow under a map."
+  },
+  "mapMoveEast": "Move the map east",
+  "@mapMoveEast": {
+    "description": "Accessible label of the right arrow under a map."
+  },
+  "mapCreditTiles": "© OpenMapTiles",
+  "@mapCreditTiles": {
+    "description": "Credit in the corner of a map, which links to openmaptiles.org. Its licence asks for these words."
+  },
+  "mapCreditData": "© OpenStreetMap contributors",
+  "@mapCreditData": {
+    "description": "Credit in the corner of a map, which links to OpenStreetMap's copyright page. Its licence asks for these words."
+  },
+  "doMapShowAll": "Show every place",
+  "@doMapShowAll": {
+    "description": "Button under the Do map that brings every pin back into view after moving the map."
   },
   "doMapPin": "Show {title}",
   "@doMapPin": {
@@ -2650,6 +2668,183 @@
         "type": "int"
       }
     }
+  },
+  "escrowTitle": "Your reward",
+  "@escrowTitle": {
+    "description": "Heading of the card where a creator sees and manages their own reward."
+  },
+  "escrowLoading": "Checking your reward…",
+  "@escrowLoading": {
+    "description": "Creator's reward card: shown while its state is read."
+  },
+  "escrowLoadFailed": "We can't read your reward right now.",
+  "@escrowLoadFailed": {
+    "description": "Creator's reward card: the server or the network didn't answer. A retry button follows."
+  },
+  "escrowRunning": "This reward is still running.",
+  "@escrowRunning": {
+    "description": "Creator's reward card: the reward is funded and has not ended. Every payout may already be taken, so don't say that people can still earn it."
+  },
+  "escrowTakeBackFrom": "You can take back what's left from {date}. It doesn't come back by itself.",
+  "@escrowTakeBackFrom": {
+    "description": "Creator's reward card: when the creator can take back what nobody earned. The date is formatted by actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 09:00 UTC"
+      }
+    }
+  },
+  "escrowPaidUntil": "Until then, people who've already earned it can still be paid.",
+  "@escrowPaidUntil": {
+    "description": "Creator's reward card, after the reward ended. Follows escrowTakeBackFrom."
+  },
+  "escrowEndUnsigned": "You ended this reward, so new proof doesn't earn it. Your wallet still has to approve that.",
+  "@escrowEndUnsigned": {
+    "description": "Creator's reward card: Verily ended the reward, and the creator's wallet has not signed it yet."
+  },
+  "escrowEndUnsignedFrom": "Without that approval, you can take back what's left from {date}.",
+  "@escrowEndUnsignedFrom": {
+    "description": "Creator's reward card: the later date that counts while the wallet has not signed the early end. The date is formatted by actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 09:00 UTC"
+      }
+    }
+  },
+  "escrowEndUnsignedWait": "If you've just approved it, give it a minute to show here.",
+  "@escrowEndUnsignedWait": {
+    "description": "Creator's reward card: a wallet's approval takes some seconds to show."
+  },
+  "escrowOwed": "{amount} · owed to people who earned it",
+  "@escrowOwed": {
+    "description": "Creator's reward card: the part of the reward that people have earned and not received yet. Amount includes the token, such as '5 USDC'.",
+    "placeholders": {
+      "amount": {
+        "type": "String"
+      }
+    }
+  },
+  "escrowReturning": "{amount} · left for you if nobody else earns it",
+  "@escrowReturning": {
+    "description": "Creator's reward card: the part of the reward the creator can take back later. Amount includes the token, such as '5 USDC'.",
+    "placeholders": {
+      "amount": {
+        "type": "String"
+      }
+    }
+  },
+  "escrowReturnable": "This reward is over. {amount} is left, and it's yours to take back.",
+  "@escrowReturnable": {
+    "description": "Creator's reward card: the creator can take the rest back now. Amount includes the token, such as '5 USDC'.",
+    "placeholders": {
+      "amount": {
+        "type": "String"
+      }
+    }
+  },
+  "escrowNothingLeft": "The whole reward has been paid out, so there's nothing to take back. Closing the escrow returns the small SOL deposit your wallet paid to open it.",
+  "@escrowNothingLeft": {
+    "description": "Creator's reward card: every payout was sent. The escrow account can still be closed for its deposit."
+  },
+  "escrowNeedsWallet": "Only the wallet that funded this reward, {address}, can end it or take money back. To do that, open this action in Verily on an Android phone with that wallet.",
+  "@escrowNeedsWallet": {
+    "description": "Creator's reward card in a browser or on an iPhone, where Verily can't open a wallet. The address is shortened.",
+    "placeholders": {
+      "address": {
+        "type": "String",
+        "example": "7xKX…gAsU"
+      }
+    }
+  },
+  "escrowEndEarly": "End this reward early",
+  "@escrowEndEarly": {
+    "description": "Creator's reward card: button that asks before it ends the reward."
+  },
+  "escrowTakeBack": "Take back {amount}",
+  "@escrowTakeBack": {
+    "description": "Creator's reward card: button that opens the wallet to take back what nobody earned. Amount includes the token, such as '5 USDC'.",
+    "placeholders": {
+      "amount": {
+        "type": "String"
+      }
+    }
+  },
+  "escrowClose": "Close the escrow",
+  "@escrowClose": {
+    "description": "Creator's reward card: button that opens the wallet to close an empty escrow."
+  },
+  "escrowEndQuestion": "End this reward early?",
+  "@escrowEndQuestion": {
+    "description": "Heading of the question before a reward ends early."
+  },
+  "escrowEndNewProof": "New proof won't earn it.",
+  "@escrowEndNewProof": {
+    "description": "Question before a reward ends early: the first of four consequences."
+  },
+  "escrowEndOldProof": "Proof we've already received can still be paid.",
+  "@escrowEndOldProof": {
+    "description": "Question before a reward ends early: the second of four consequences."
+  },
+  "escrowEndRest": "{days, plural, =1{You can take back the rest 1 day after it ends.} other{You can take back the rest {days} days after it ends.}}",
+  "@escrowEndRest": {
+    "description": "Question before a reward ends early: the third of four consequences. The days come from the reward's terms.",
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
+  "escrowEndRestLater": "You can take back the rest later. Once it has ended, we'll show the date here.",
+  "@escrowEndRestLater": {
+    "description": "Replaces escrowEndRest when the reward's terms aren't loaded."
+  },
+  "escrowEndFinal": "You can't undo this, even if you then decline in your wallet.",
+  "@escrowEndFinal": {
+    "description": "Question before a reward ends early: the last of four consequences. Verily ends the reward before the wallet signs."
+  },
+  "escrowEndConfirm": "End the reward",
+  "@escrowEndConfirm": {
+    "description": "Question before a reward ends early: button that ends it and opens the wallet."
+  },
+  "escrowEndKeep": "Keep it running",
+  "@escrowEndKeep": {
+    "description": "Question before a reward ends early: button that changes nothing."
+  },
+  "escrowChecking": "Checking whether it went through. This can take a minute or two. You don't need to approve anything again.",
+  "@escrowChecking": {
+    "description": "Creator's reward card: the wallet sent the transaction, or may have, and the network is being read."
+  },
+  "escrowUnsettled": "We can't tell yet whether it went through. Check again before you approve anything else.",
+  "@escrowUnsettled": {
+    "description": "Creator's reward card: the network couldn't be read after the wallet was asked to send. A button to check again follows."
+  },
+  "escrowMissed": "We can't see it on the network yet. You can try again.",
+  "@escrowMissed": {
+    "description": "Creator's reward card: the network was read for about two minutes and doesn't show the transaction. It could still arrive, so don't say that it failed. Trying again is safe."
+  },
+  "escrowOtherWallet": "That's a different wallet, so nothing was sent. Choose {address}, the one that funded this reward, and try again.",
+  "@escrowOtherWallet": {
+    "description": "Creator's reward card: the wallet offered another account. The address is shortened.",
+    "placeholders": {
+      "address": {
+        "type": "String",
+        "example": "7xKX…gAsU"
+      }
+    }
+  },
+  "escrowTooEarly": "It's too early to take this back. Nothing was sent.",
+  "@escrowTooEarly": {
+    "description": "Creator's reward card: the server refused because the date has not come. The card shows the date."
+  },
+  "escrowMismatch": "This escrow doesn't match what we have on record, so we stopped. Nothing was sent.",
+  "@escrowMismatch": {
+    "description": "Creator's reward card: the server refused because the escrow differs from the stored reward."
+  },
+  "escrowUnavailable": "We can't reach the escrow right now. Nothing was sent. Try again in a moment.",
+  "@escrowUnavailable": {
+    "description": "Creator's reward card: the server couldn't read the network or prepare the transaction."
   },
   "actionCreatorEdit": "Edit",
   "@actionCreatorEdit": {
@@ -3894,6 +4089,14 @@
   "@signInChecking": {
     "description": "Shown while the app reads whether someone is signed in."
   },
+  "signInUnreachableTitle": "We couldn't reach Verily",
+  "@signInUnreachableTitle": {
+    "description": "Shown while the app opens, when the server doesn't say who is signed in."
+  },
+  "signInUnreachableBody": "Check your connection and try again. This doesn't sign you out.",
+  "@signInUnreachableBody": {
+    "description": "Below signInUnreachableTitle, above a button that tries again."
+  },
   "signInIntentKept": "Your place is saved. Sign in when you're ready and we'll bring you back.",
   "@signInIntentKept": {
     "description": "Shown above the button that leaves sign-in without an account."
@@ -4169,6 +4372,14 @@
   "@settingsCloseAccountFailed": {
     "description": "Shown when closing the account fails."
   },
+  "settingsCloseAccountRewardInEscrow": "Your account is still open, because a reward of yours still has an open escrow. Once your account is closed, we can't help you take back what's in it. Do that first: go to Create, then Your reward. If it's too early, you'll see the date there. If you'd rather leave now, type DELETE ANYWAY to close your account. You then give up all the money your rewards still have in escrow, and we can't get it back for you later. People who already earned a payout can still get theirs.",
+  "@settingsCloseAccountRewardInEscrow": {
+    "description": "Shown when an account can't close because its owner still has a reward in escrow. Create and Your reward are the names of a tab and a button: use the same words as tabCreate and hubReward. Keep the words DELETE ANYWAY in English: the server expects them."
+  },
+  "settingsCloseAccountRewardUnsure": "Your account is still open, because you started to fund a reward and we can't tell whether the money left your wallet. Check your wallet first. If it did, keep your account: once it's closed, we can't help you take that money back. If it didn't, type DELETE ANYWAY to close your account.",
+  "@settingsCloseAccountRewardUnsure": {
+    "description": "Shown when an account doesn't close because its owner may have paid a reward into escrow. Keep the words DELETE ANYWAY in English: the server expects them."
+  },
   "reviewTitle": "Proof to review",
   "@reviewTitle": {
     "description": "Title of the review queue."
@@ -4282,6 +4493,122 @@
         "type": "String"
       },
       "threshold": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredTitle": "What Verily measured",
+  "@reviewMeasuredTitle": {
+    "description": "Heading over the sentences that say what the server measured in a proof."
+  },
+  "reviewMeasuredPlace": "The check-in was {distance} from the middle of the place. The action allows {radius}.",
+  "@reviewMeasuredPlace": {
+    "description": "How far a check-in was from its place. distance and radius are unitMeters or unitKilometers.",
+    "placeholders": {
+      "distance": {
+        "type": "String"
+      },
+      "radius": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredAccuracy": "The phone gave its position to within {accuracy}.",
+  "@reviewMeasuredAccuracy": {
+    "description": "How exact the phone said its position was. accuracy is unitMeters or unitKilometers.",
+    "placeholders": {
+      "accuracy": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredCode": "The venue code was right. It can't be used again.",
+  "@reviewMeasuredCode": {
+    "description": "Shown to a reviewer for a venue code proof."
+  },
+  "reviewMeasuredApp": "The App confirmed this.",
+  "@reviewMeasuredApp": {
+    "description": "Shown to a reviewer for proof that a connected App confirmed."
+  },
+  "reviewMeasuredRepetitions": "Verily counted {counted} of {wanted} movements in {seconds, plural, =1{1 second} other{{seconds} seconds}}.",
+  "@reviewMeasuredRepetitions": {
+    "description": "Turns, shakes or tosses counted in the sensor trace, for a reviewer.",
+    "placeholders": {
+      "counted": {
+        "type": "int"
+      },
+      "seconds": {
+        "type": "int"
+      },
+      "wanted": {
+        "type": "int"
+      }
+    }
+  },
+  "reviewMeasuredSteady": "{seconds, plural, =1{The phone was held steady for 1 second.} other{The phone was held steady for {seconds} seconds.}}",
+  "@reviewMeasuredSteady": {
+    "description": "Shown to a reviewer for a hold-still proof that stayed steady.",
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
+  "reviewMeasuredUnsteady": "The phone moved too much to count as held still.",
+  "@reviewMeasuredUnsteady": {
+    "description": "Shown to a reviewer for a hold-still proof that moved."
+  },
+  "reviewMeasuredFound": "Verily's check found “{label}”.",
+  "@reviewMeasuredFound": {
+    "description": "The automatic check matched. label is one of the localCheck names.",
+    "placeholders": {
+      "label": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredNotFound": "Verily's check didn't find “{label}”.",
+  "@reviewMeasuredNotFound": {
+    "description": "The automatic check did not match. label is one of the localCheck names.",
+    "placeholders": {
+      "label": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredLength": "{seconds, plural, =1{The recording runs 1 second.} other{The recording runs {seconds} seconds.}} The action asks for {shortest} to {longest}.",
+  "@reviewMeasuredLength": {
+    "description": "How long a recording is, next to the seconds that the action allows.",
+    "placeholders": {
+      "longest": {
+        "type": "int"
+      },
+      "seconds": {
+        "type": "int"
+      },
+      "shortest": {
+        "type": "int"
+      }
+    }
+  },
+  "reviewMeasuredNothing": "Verily has no measurement for this proof.",
+  "@reviewMeasuredNothing": {
+    "description": "Shown to a reviewer when a proof can't be opened and nothing was measured."
+  },
+  "unitMeters": "{meters}\u00a0m",
+  "@unitMeters": {
+    "description": "A distance in meters.",
+    "placeholders": {
+      "meters": {
+        "type": "int"
+      }
+    }
+  },
+  "unitKilometers": "{km}\u00a0km",
+  "@unitKilometers": {
+    "description": "A distance in kilometers, with one decimal.",
+    "placeholders": {
+      "km": {
         "type": "String"
       }
     }
@@ -4998,6 +5325,28 @@
   "approveOutdated": "The action changed since your agent prepared this",
   "@approveOutdated": {
     "description": "The action was edited after the agent read it."
+  },
+  "approveLookAgain": "This request did nothing. Ask your agent to look at the action again.",
+  "@approveLookAgain": {
+    "description": "Below approveOutdated. The agent may not be able to repeat the request, so it doesn't say that it can."
+  },
+  "approveRewardEnded": "The reward ended before you confirmed",
+  "@approveRewardEnded": {
+    "description": "The request was to publish a draft with its reward."
+  },
+  "approveWithoutReward": "Nothing was published. You can still publish the draft yourself, without the reward.",
+  "@approveWithoutReward": {
+    "description": "Below approveRewardEnded. An agent can't do it."
+  },
+  "approveLockedAlready": "{total} is already locked in escrow",
+  "@approveLockedAlready": {
+    "description": "In the reward part of a change that publishes a draft whose reward was funded before. Confirming takes no more money.",
+    "placeholders": {
+      "total": {
+        "type": "String",
+        "example": "50 USDC"
+      }
+    }
   },
   "approveExpired": "This request has expired",
   "@approveExpired": {
@@ -7261,6 +7610,14 @@
   "reviewReasonLocalCheck": "Quick check didn't run",
   "@reviewReasonLocalCheck": {
     "description": "Review queue category local_check_unavailable."
+  },
+  "reviewReasonLocalCheckMissed": "Automatic check found no match",
+  "@reviewReasonLocalCheckMissed": {
+    "description": "Review queue category local_check_missed."
+  },
+  "reviewReasonRecordingLength": "Recording too short or too long",
+  "@reviewReasonRecordingLength": {
+    "description": "Review queue category recording_length."
   },
   "reviewReasonVerifier": "Automatic check unavailable",
   "@reviewReasonVerifier": {

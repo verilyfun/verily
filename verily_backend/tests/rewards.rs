@@ -76,6 +76,7 @@ use verily_backend::schema::Attempt;
 use verily_backend::schema::Evidence;
 use verily_backend::schema::RewardPayoutRow;
 use verily_backend::schema::RewardPoolRow;
+use verily_rewards::ops::AcceptPayoutReview;
 
 /// The wallet a creator funds and ends an escrow with.
 const WALLET: [u8; 32] = [0x44; 32];
@@ -120,6 +121,7 @@ async fn funded_draft(
 			PrepareRewardFunding {
 				action_id: saved.id.clone(),
 				creator_wallet: wallet.to_string(),
+				revision: saved.revision,
 			},
 		)
 		.await
@@ -142,6 +144,138 @@ async fn funded_draft(
 		.unwrap();
 	assert!(confirmed.funded, "the planted escrow reads back as funded");
 	(saved.id, wallet, escrow)
+}
+
+/// The app decides what to say, and whether to ask again, from these codes.
+#[tokio::test]
+async fn funding_answers_the_app_from_the_chain_alone() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let draft = rewarded_draft("Sent and waiting");
+	let action_id = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap()
+		.id;
+	let prepare = async |wallet: [u8; 32]| {
+		let request = PrepareRewardFunding {
+			action_id: action_id.clone(),
+			creator_wallet: Address::from_bytes(wallet).to_string(),
+			revision: 1,
+		};
+		world.call(&ada.identity, request).await
+	};
+	// Whatever the app says about a signature changes nothing.
+	let confirm = async |signature: &str| {
+		let request = ConfirmRewardFunding {
+			action_id: action_id.clone(),
+			funding_signature: signature.to_owned(),
+		};
+		world.call(&ada.identity, request).await
+	};
+	let chain = planted(&world);
+	chain.set_block_height(1_000);
+	let plan = prepare(WALLET).await.unwrap();
+	let escrow: Address = plan.escrow_address.parse().unwrap();
+	let vault: Address = plan.vault_address.parse().unwrap();
+	assert_invalid(confirm("sent").await, "escrowNotFound");
+	assert_invalid(confirm("").await, "escrowNotFound");
+	assert_invalid(prepare([0x55; 32]).await, "fundingPending");
+
+	// The blockhash lives 150 blocks, and one the wallet put in 150 more.
+	chain.set_block_height(1_301);
+	assert_invalid(confirm("").await, "fundingLapsed");
+
+	let action = Uuid::parse_str(&action_id).unwrap();
+	let pool = verily_rewards::store::reward_pool(&world.db, ada.account().uuid(), action)
+		.await
+		.unwrap();
+	verily_backend::plant_funded_escrow(&world.rewards, &pool, Address::from_bytes(WALLET));
+	let opened = world
+		.rewards
+		.gateway
+		.escrow_snapshot(escrow, vault)
+		.await
+		.unwrap()
+		.escrow
+		.unwrap();
+	chain.remove(&escrow);
+	chain.insert_unfinalized(escrow, opened.clone());
+	assert_invalid(confirm("sent").await, "escrowNotFinal");
+	assert_invalid(prepare(WALLET).await, "escrowExists");
+	assert_invalid(prepare([0x55; 32]).await, "escrowExists");
+	assert!(
+		!world
+			.call(
+				&ada.identity,
+				GetRewardPool {
+					action_id: action_id.clone(),
+				},
+			)
+			.await
+			.unwrap()
+			.funded
+	);
+
+	chain.insert(escrow, opened);
+	for _ in 0..2 {
+		assert!(confirm("").await.unwrap().funded);
+	}
+	assert_invalid(prepare([0x55; 32]).await, "rewardTermsLocked");
+}
+
+/// Once a wallet has sent, the money may be in escrow. No later change to the
+/// draft may keep the server from finding it, or open another escrow.
+#[tokio::test]
+async fn a_draft_that_moved_on_still_confirms_its_escrow() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let draft = rewarded_draft("Sent, then changed");
+	let id = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap()
+		.id;
+	let prepare = async |revision| {
+		let request = PrepareRewardFunding {
+			action_id: id.clone(),
+			creator_wallet: Address::from_bytes(WALLET).to_string(),
+			revision,
+		};
+		world.call(&ada.identity, request).await
+	};
+	let confirm = async || {
+		let request = ConfirmRewardFunding {
+			action_id: id.clone(),
+			funding_signature: String::new(),
+		};
+		world.call(&ada.identity, request).await
+	};
+	prepare(1).await.unwrap();
+	let mut action = ActionRow::query().first(&world.db).await.unwrap().unwrap();
+	action.revision += 1;
+	action.save(&world.db).await.unwrap();
+
+	let asked = pool_row(&world, &id).await;
+	assert_conflict(prepare(1).await, "revisionConflict");
+	assert_eq!(pool_row(&world, &id).await, asked);
+	assert_invalid(confirm().await, "escrowNotFound");
+
+	let action = Uuid::parse_str(&id).unwrap();
+	let pool = verily_rewards::store::reward_pool(&world.db, ada.account().uuid(), action)
+		.await
+		.unwrap();
+	verily_backend::plant_funded_escrow(&world.rewards, &pool, Address::from_bytes(WALLET));
+	assert!(confirm().await.unwrap().funded);
+
+	// Publishing moves it on too, and an app that was closed asks after that.
+	let request = PublishAction {
+		action_id: id.clone(),
+		revision: 2,
+		with_reward: true,
+	};
+	assert!(world.call(&ada.identity, request).await.unwrap().is_live());
+	assert!(confirm().await.unwrap().funded);
 }
 
 #[tokio::test]
@@ -292,15 +426,7 @@ async fn a_closed_account_cannot_end_its_reward() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
 	let (action_id, _, _) = funded_action(&world, &ada, "Close then end").await;
-	world
-		.call(
-			&ada.identity,
-			CloseAccount {
-				confirmation: "DELETE".to_owned(),
-			},
-		)
-		.await
-		.unwrap();
+	close_account(&world, &ada, "DELETE ANYWAY").await.unwrap();
 
 	assert_forbidden(
 		world
@@ -454,15 +580,7 @@ async fn only_an_active_creator_reaches_their_escrow() {
 	}
 	assert_eq!(pool_row(&world, &action).await.status, "funded");
 
-	world
-		.call(
-			&ada.identity,
-			CloseAccount {
-				confirmation: "DELETE".to_owned(),
-			},
-		)
-		.await
-		.unwrap();
+	close_account(&world, &ada, "DELETE ANYWAY").await.unwrap();
 	assert_forbidden(
 		escrow_view(&world, &ada.identity, &action).await,
 		"accountClosed",
@@ -477,42 +595,315 @@ async fn only_an_active_creator_reaches_their_escrow() {
 	);
 }
 
-#[tokio::test]
-async fn an_unfunded_reward_has_no_escrow_to_take_back() {
-	let world = world().await;
-	let ada = world.person("ada@example.com").await;
+async fn close_account(
+	world: &World,
+	who: &Person,
+	confirmation: &str,
+) -> leptoskit_rpc::Result<()> {
+	let confirmation = confirmation.to_owned();
+	world
+		.call(&who.identity, CloseAccount { confirmation })
+		.await
+}
+
+/// Saves a rewarded draft and asks for the transaction that pays for it.
+async fn awaiting_action(world: &World, who: &Person, title: &str) -> String {
 	let saved = world
 		.call(
-			&ada.identity,
+			&who.identity,
 			SaveAction {
-				draft: rewarded_draft("Still a draft"),
+				draft: rewarded_draft(title),
 			},
 		)
 		.await
 		.unwrap();
+	world
+		.call(
+			&who.identity,
+			PrepareRewardFunding {
+				action_id: saved.id.clone(),
+				creator_wallet: Address::from_bytes(WALLET).to_string(),
+				revision: saved.revision,
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(pool_row(world, &saved.id).await.status, "awaitingFunding");
+	saved.id
+}
+
+#[tokio::test]
+async fn an_account_stays_open_until_its_reward_is_out_of_escrow() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let (action, _, escrow) = funded_action(&world, &ada, "Still in escrow").await;
+	world
+		.call(
+			&ada.identity,
+			PublishAction {
+				action_id: action.clone(),
+				revision: 1,
+				with_reward: true,
+			},
+		)
+		.await
+		.unwrap();
+
+	for status in ["funded", "ended", "unheard-of"] {
+		change_pool(&world, &action, |pool| status.clone_into(&mut pool.status)).await;
+		assert_conflict(
+			close_account(&world, &ada, "DELETE").await,
+			"rewardInEscrow",
+		);
+	}
+	// It refused before it changed anything.
+	assert!(!detail(&world, &ada, &action).await.paused);
+
+	// Someone else's reward is no reason to stay.
+	close_account(&world, &bea, "DELETE").await.unwrap();
+
+	// She takes the money back, and then the account closes.
+	change_pool(&world, &action, |pool| "ended".clone_into(&mut pool.status)).await;
+	planted(&world).set_time((Utc::now() + Duration::days(365)).timestamp());
+	prepare_close(&world, &ada.identity, &action).await.unwrap();
+	planted(&world).remove(&escrow);
+	assert_conflict(
+		close_account(&world, &ada, "DELETE").await,
+		"rewardInEscrow",
+	);
+	confirm_close(&world, &ada.identity, &action).await.unwrap();
+	close_account(&world, &ada, "DELETE").await.unwrap();
+	assert_forbidden(
+		escrow_view(&world, &ada.identity, &action).await,
+		"accountClosed",
+	);
+}
+
+#[tokio::test]
+async fn a_reward_never_holds_an_account_for_good() {
+	let world = world().await;
+	// Nobody was ever asked to pay for a draft.
+	let bea = world.person("bea@example.com").await;
+	world
+		.call(
+			&bea.identity,
+			SaveAction {
+				draft: rewarded_draft("Only a draft"),
+			},
+		)
+		.await
+		.unwrap();
+	close_account(&world, &bea, "DELETE").await.unwrap();
+
+	// The wallet got a transaction, and only its owner knows what became of it.
+	let ada = world.person("ada@example.com").await;
+	awaiting_action(&world, &ada, "Paid, or not").await;
+	assert_conflict(
+		close_account(&world, &ada, " DELETE ").await,
+		"rewardMayBeInEscrow",
+	);
+	assert_invalid(
+		close_account(&world, &ada, "delete anyway").await,
+		"confirmationMismatch",
+	);
+	close_account(&world, &ada, " DELETE ANYWAY ")
+		.await
+		.unwrap();
+
+	// Someone who lost the wallet they paid with can still leave.
+	let dan = world.person("dan@example.com").await;
+	for status in ["funded", "ended", "unheard-of"] {
+		let cleo = world.person(&format!("{status}@example.com")).await;
+		let action = live_action(&world, &cleo, vec![ProofKind::Photo]).await;
+		change_pool(&world, &action, |pool| status.clone_into(&mut pool.status)).await;
+		assert_conflict(
+			close_account(&world, &cleo, "DELETE").await,
+			"rewardInEscrow",
+		);
+		close_account(&world, &cleo, "DELETE ANYWAY").await.unwrap();
+		assert_forbidden(
+			escrow_view(&world, &cleo.identity, &action).await,
+			"accountClosed",
+		);
+		// The escrow is still there, and nobody new starts on the action.
+		assert_eq!(pool_row(&world, &action).await.status, status);
+		assert!(detail(&world, &dan, &action).await.paused);
+	}
+}
+
+/// The words a creator reads before they give up the money promise this.
+#[tokio::test]
+async fn people_still_get_what_they_earned_after_the_creator_has_left() {
+	for held in [false, true] {
+		let mut rewards = planted_rewards();
+		if held {
+			// Every payout waits for a person.
+			rewards.review_threshold_atoms = 1;
+		}
+		let world = world_with(rewards).await;
+		let ada = world.person("ada@example.com").await;
+		let bea = world.person("bea@example.com").await;
+		let rex = world.person("rex@example.com").await;
+		world.grant_reviewer(&rex).await;
+		let action = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+		let (attempt, proofs) = start(&world, &bea, &action).await;
+		send(&world, &bea, &attempt, &proofs[0]).await;
+		complete(&world, &bea, &attempt).await;
+		decide_all(&world, &rex, true).await;
+		assert_outcome(&world, &attempt, "won").await;
+		if held {
+			// As it is when no person had to decide the proof itself.
+			let mut payout = payouts(&world, &attempt).await.remove(0);
+			"heldForReview".clone_into(&mut payout.status);
+			payout.person_accepted_by = None;
+			payout.person_accepted_at = None;
+			payout
+				.save(&world.db.system("hold a payout in a test"))
+				.await
+				.unwrap();
+		}
+
+		close_account(&world, &ada, "DELETE ANYWAY").await.unwrap();
+
+		let payout = payouts(&world, &attempt).await.remove(0);
+		if held {
+			world
+				.call(
+					&rex.identity,
+					AcceptPayoutReview {
+						payout_id: payout.id.to_string(),
+					},
+				)
+				.await
+				.unwrap();
+		}
+		link_wallet(&world, &bea).await;
+		assert_ne!(payouts(&world, &attempt).await[0].status, "releasing");
+		run_payout_recovery_sweep(&world.db, &world.backend)
+			.await
+			.unwrap();
+		// As far as a chain without a signer can take it.
+		assert_eq!(payouts(&world, &attempt).await[0].status, "releasing");
+	}
+}
+
+#[tokio::test]
+async fn an_unfunded_reward_has_no_escrow_to_take_back() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
 	let nothing = RewardAmount {
 		atoms: 0,
 		label: "0 USDC".to_owned(),
 	};
-	assert_eq!(
-		escrow_view(&world, &ada.identity, &saved.id).await.unwrap(),
-		RewardEscrowView {
-			stage: RewardEscrowStage::NotFunded,
-			in_escrow: nothing.clone(),
-			owed: nothing.clone(),
-			returning: nothing,
-			returnable_from_unix: None,
-			creator_wallet: None,
-		}
-	);
-	assert_invalid(
-		prepare_close(&world, &ada.identity, &saved.id).await,
-		"poolNotFunded",
-	);
-	assert_invalid(
-		confirm_close(&world, &ada.identity, &saved.id).await,
-		"poolNotFunded",
-	);
+	// Most actions have no reward at all. That is an answer, not a failure.
+	for (reward_amount, refusal) in [("2.5", "poolNotFunded"), ("", "poolNotFound")] {
+		let saved = world
+			.call(
+				&ada.identity,
+				SaveAction {
+					draft: DraftInput {
+						reward_amount: reward_amount.to_owned(),
+						..rewarded_draft("Still a draft")
+					},
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(
+			escrow_view(&world, &ada.identity, &saved.id).await.unwrap(),
+			RewardEscrowView {
+				stage: RewardEscrowStage::NotFunded,
+				in_escrow: nothing.clone(),
+				owed: nothing.clone(),
+				returning: nothing.clone(),
+				returnable_from_unix: None,
+				creator_wallet: None,
+			}
+		);
+		assert_not_found(escrow_view(&world, &bea.identity, &saved.id).await);
+		assert_invalid(
+			prepare_close(&world, &ada.identity, &saved.id).await,
+			refusal,
+		);
+		assert_invalid(
+			confirm_close(&world, &ada.identity, &saved.id).await,
+			refusal,
+		);
+	}
+}
+
+/// The creator's list offers the way to a reward by this, and closing an
+/// account sends people there.
+#[tokio::test]
+async fn the_creators_list_marks_a_reward_until_its_money_is_back() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let marked = async |action: &str| {
+		world
+			.call(&ada.identity, ListMyActions {})
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|row| row.id == action)
+			.unwrap()
+			.has_escrow
+	};
+	for reward_amount in ["2.5", ""] {
+		let draft = DraftInput {
+			reward_amount: reward_amount.to_owned(),
+			..rewarded_draft("Never funded")
+		};
+		let saved = world
+			.call(&ada.identity, SaveAction { draft })
+			.await
+			.unwrap();
+		assert!(!marked(&saved.id).await);
+	}
+	// Its page has nothing to show before the server has seen the money.
+	let waiting = awaiting_action(&world, &ada, "Maybe paid").await;
+	assert!(!marked(&waiting).await);
+
+	let (never_live, _, _) = funded_action(&world, &ada, "Never published").await;
+	let live = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+	for action in [&never_live, &live] {
+		assert!(marked(action).await);
+		// Its dates pass, and nobody has ended it.
+		change_pool(&world, action, |pool| {
+			pool.expires_at = Utc::now() - Duration::days(2);
+			pool.refund_after = Utc::now() - Duration::days(1);
+		})
+		.await;
+		assert_eq!(
+			reward_state(&world, &ada, action).await,
+			(false, false),
+			"no longer on offer"
+		);
+		assert!(marked(action).await);
+		change_pool(&world, action, |pool| "ended".clone_into(&mut pool.status)).await;
+		assert!(marked(action).await);
+	}
+	for (status, has_escrow) in [("ended", true), ("closed", false)] {
+		change_pool(&world, &live, |pool| status.clone_into(&mut pool.status)).await;
+		assert_eq!(marked(&live).await, has_escrow);
+		let paused = world
+			.call(
+				&ada.identity,
+				PauseAction {
+					action_id: live.clone(),
+					paused: true,
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(paused.has_escrow, has_escrow);
+	}
+	change_pool(&world, &never_live, |pool| {
+		"closed".clone_into(&mut pool.status);
+	})
+	.await;
+	assert!(!marked(&never_live).await);
 }
 
 #[tokio::test]
@@ -771,6 +1162,7 @@ async fn schedules_round_trip_on_create_edit_and_legacy_saves() {
 			PrepareRewardFunding {
 				action_id: draft.id.clone().unwrap(),
 				creator_wallet: Address::from_bytes(WALLET).to_string(),
+				revision: draft.revision.unwrap(),
 			},
 		)
 		.await
@@ -863,6 +1255,89 @@ async fn a_forged_editable_state_cannot_change_a_funded_pool() {
 	assert_eq!(reload(&world, &ada, &id).await, original);
 }
 
+#[tokio::test]
+async fn a_draft_confirmed_with_a_reward_never_goes_live_without_it() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	for early in [true, false] {
+		let (id, ..) = funded_action(&world, &ada, "Find the oak").await;
+		let publish = async |with_reward| {
+			let request = PublishAction {
+				action_id: id.clone(),
+				revision: 1,
+				with_reward,
+			};
+			world.call(&ada.identity, request).await
+		};
+		let shown = reload(&world, &ada, &id).await;
+		assert_eq!(shown.schedule.unwrap().funding, DraftFunding::Locked);
+		// She confirmed an action that pays nothing, and this one would pay.
+		assert_conflict(publish(false).await, "revisionConflict");
+
+		if early {
+			end_reward(&world, &ada, &id).await;
+		} else {
+			change_pool(&world, &id, |pool| {
+				pool.expires_at = Utc::now() - Duration::seconds(1);
+			})
+			.await;
+		}
+		assert_invalid(publish(true).await, "poolEnded");
+		let refused = reload(&world, &ada, &id).await;
+		assert_eq!(refused.status, DraftStatus::Draft);
+		assert_eq!(refused.revision, Some(1));
+		assert_eq!(refused.schedule.unwrap().funding, DraftFunding::Ended);
+
+		// She knows now, and may still want the action. Once it's live, its
+		// reward is no news to a repeated request.
+		for with_reward in [false, true] {
+			let live = publish(with_reward).await.unwrap();
+			assert!(live.is_live());
+			assert!(!live.rewarded && !live.funded);
+		}
+		// Pausing and resuming asks nothing about a reward that has ended.
+		for (paused, status) in [(true, DraftStatus::Paused), (false, DraftStatus::Live)] {
+			let action_id = id.clone();
+			let request = PauseAction { action_id, paused };
+			world.call(&ada.identity, request).await.unwrap();
+			assert_eq!(reload(&world, &ada, &id).await.status, status);
+		}
+	}
+}
+
+#[tokio::test]
+async fn funding_never_starts_for_terms_the_creator_did_not_see() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let draft = rewarded_draft("Find the oak");
+	let saved = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap();
+	let mut elsewhere = reload(&world, &ada, &saved.id).await;
+	"9".clone_into(&mut elsewhere.reward_amount);
+	let newer = world
+		.call(&ada.identity, SaveAction { draft: elsewhere })
+		.await
+		.unwrap();
+	let before = pool_row(&world, &saved.id).await;
+	let prepare = async |revision| {
+		let request = PrepareRewardFunding {
+			action_id: saved.id.clone(),
+			creator_wallet: Address::from_bytes(WALLET).to_string(),
+			revision,
+		};
+		world.call(&ada.identity, request).await
+	};
+	assert_conflict(prepare(saved.revision).await, "revisionConflict");
+	let after = pool_row(&world, &saved.id).await;
+	assert_eq!(after.status, "draft");
+	assert_eq!(after.escrow_address, None);
+	assert_eq!(after.updated_at, before.updated_at);
+	let plan = prepare(newer.revision).await.unwrap();
+	assert_eq!(plan.amount_per_payout, 9_000_000);
+}
+
 /// Publishes a funded action by `creator` that asks for `proofs`.
 async fn live_action(world: &World, creator: &Person, proofs: Vec<ProofKind>) -> String {
 	let mut draft = rewarded_draft("Find the old oak");
@@ -875,6 +1350,8 @@ async fn live_action(world: &World, creator: &Person, proofs: Vec<ProofKind>) ->
 			&creator.identity,
 			PublishAction {
 				action_id: id.clone(),
+				revision: 1,
+				with_reward: true,
 			},
 		)
 		.await
@@ -951,6 +1428,31 @@ async fn complete(world: &World, who: &Person, attempt: &str) -> AttemptStatus {
 		.await
 		.unwrap()
 		.status
+}
+
+/// `who` proves that a wallet is theirs, and gets paid there from now on.
+async fn link_wallet(world: &World, who: &Person) {
+	let key = Keypair::from_seed(&[8; 32]);
+	let wallet_address = key.address().to_string();
+	let challenge = world
+		.call(
+			&who.identity,
+			CreateWalletLinkChallenge {
+				wallet_address: wallet_address.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	world
+		.call(
+			&who.identity,
+			LinkPayoutWallet {
+				wallet_address,
+				signature: key.sign(challenge.message.as_bytes()).to_string(),
+			},
+		)
+		.await
+		.unwrap();
 }
 
 async fn end_reward(world: &World, creator: &Person, action: &str) -> verily_shared::RewardEndPlan {
@@ -1111,7 +1613,7 @@ async fn an_expired_reward_is_not_offered_and_stays_locked_for_its_creator() {
 	assert!(mine[0].live && !mine[0].rewarded && !mine[0].funded);
 	let draft = reload(&world, &ada, &action).await;
 	assert_eq!(draft.reward_amount, "2.5");
-	assert_eq!(draft.schedule.unwrap().funding, DraftFunding::Locked);
+	assert_eq!(draft.schedule.unwrap().funding, DraftFunding::Ended);
 	let pool = world
 		.call(
 			&ada.identity,
@@ -1159,12 +1661,13 @@ async fn reward_state(world: &World, creator: &Person, action: &str) -> (bool, b
 async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
-	let publish = async |action: &str| {
-		let action_id = action.to_owned();
-		world
-			.call(&ada.identity, PublishAction { action_id })
-			.await
-			.unwrap()
+	let publish = async |action: &str, revision| {
+		let request = PublishAction {
+			action_id: action.to_owned(),
+			revision,
+			with_reward: false,
+		};
+		world.call(&ada.identity, request).await.unwrap()
 	};
 	let pause = async |action: &str, paused| {
 		let action_id = action.to_owned();
@@ -1193,12 +1696,13 @@ async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow(
 			PrepareRewardFunding {
 				action_id: draft.clone(),
 				creator_wallet: Address::from_bytes(WALLET).to_string(),
+				revision: 1,
 			},
 		)
 		.await
 		.unwrap();
 	assert_eq!(reward_state(&world, &ada, &draft).await, needs_funding);
-	let refused = publish(&draft).await;
+	let refused = publish(&draft, 1).await;
 	assert!(!refused.published && !refused.is_live());
 	assert_eq!((refused.rewarded, refused.funded), needs_funding);
 
@@ -1208,7 +1712,7 @@ async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow(
 		let offered = (true, true);
 		assert_eq!(reward_state(&world, &ada, &action).await, offered);
 		assert_eq!(pause(&action, true).await, offered);
-		let live = publish(&action).await;
+		let live = publish(&action, 2).await;
 		assert!(live.is_live());
 		assert_eq!((live.rewarded, live.funded), offered);
 
@@ -1224,7 +1728,7 @@ async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow(
 		assert_eq!(reward_state(&world, &ada, &action).await, over, "{early}");
 		assert_eq!(pause(&action, true).await, over);
 		// The action goes live again without a reward, and says that it did.
-		let live = publish(&action).await;
+		let live = publish(&action, 3).await;
 		assert!(live.is_live());
 		assert_eq!((live.rewarded, live.funded), over);
 	}
@@ -1258,27 +1762,7 @@ async fn proof_received_before_an_early_end_is_paid_when_it_is_accepted() {
 
 	// The creator never signs `EndEarly`, so the escrow keeps its first dates.
 	// The sweep still takes the payout as far as a chain without a signer can.
-	let key = Keypair::from_seed(&[8; 32]);
-	let wallet_address = key.address().to_string();
-	let challenge = world
-		.call(
-			&bea.identity,
-			CreateWalletLinkChallenge {
-				wallet_address: wallet_address.clone(),
-			},
-		)
-		.await
-		.unwrap();
-	world
-		.call(
-			&bea.identity,
-			LinkPayoutWallet {
-				wallet_address,
-				signature: key.sign(challenge.message.as_bytes()).to_string(),
-			},
-		)
-		.await
-		.unwrap();
+	link_wallet(&world, &bea).await;
 	run_payout_recovery_sweep(&world.db, &world.backend)
 		.await
 		.unwrap();
@@ -1735,6 +2219,8 @@ async fn a_draft_reports_where_the_action_stands_at_every_step() {
 			&ada.identity,
 			PublishAction {
 				action_id: id.clone(),
+				revision: 1,
+				with_reward: false,
 			},
 		)
 		.await
@@ -1791,6 +2277,8 @@ async fn a_forged_status_neither_publishes_a_draft_nor_reopens_a_live_action() {
 			&ada.identity,
 			PublishAction {
 				action_id: id.clone(),
+				revision: 2,
+				with_reward: false,
 			},
 		)
 		.await

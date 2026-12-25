@@ -32,10 +32,10 @@ is unique. Two creators can use the same key; one creator cannot reuse theirs.
   `venue-visit`, `event-code`, `gentle-phone-toss`, `yaw-five`, `pitch-three`,
   `roll-three`, `shake-five`, `steady-hand`). They never carry a venue code, an
   App, or a reward.
-- **AI drafting.** `draftActionFromPrompt` turns a plain idea into a draft
-  proposal through OpenRouter. It is off without `VERILY_OPENROUTER_API_KEY`
-  and then throws `ActionDraftingUnavailableException` with friendly copy;
-  templates always work. See [OpenRouter verification](openrouter-verification.md).
+- **AI drafting.** `draft_action_from_prompt` turns a plain idea into a draft
+  proposal through OpenRouter. Without `VERILY_OPENROUTER_API_KEY` the editor
+  says that drafting isn't available; templates always work. See
+  [OpenRouter verification](openrouter-verification.md).
 
 ## Requirements
 
@@ -108,11 +108,11 @@ the key returns the same attempt.
 ```mermaid
 stateDiagram-v2
   [*] --> collectingEvidence
-  collectingEvidence --> verifying: media uploaded, waiting for the worker
-  verifying --> collectingEvidence: proof decided, more required proof missing
+  collectingEvidence --> verifying: every proof sent, a recording is being checked
   collectingEvidence --> verified: every required proof accepted
   verifying --> verified: worker accepted the last proof
   verifying --> pendingReview: verifier routed to a person
+  verifying --> rejected: worker rejected a proof
   collectingEvidence --> pendingReview: safety or value review
   pendingReview --> verified: reviewer accepted
   pendingReview --> rejected: reviewer rejected
@@ -128,23 +128,30 @@ stateDiagram-v2
   recomputes the trace it gets and decides by itself, because an app can send
   anything. Each try stays in the capture window it began in while that is
   open.
-- **Media proof** goes through `requestMediaUpload` → upload →
-  `confirmMediaUpload`. Confirmation queues a durable verification job in the
-  same transaction as the evidence and returns `status: null` while the attempt
-  is `verifying`.
-  When a step gets no answer, the app keeps the recording and offers to send it
-  again, from the step that failed, because each step can be repeated. A broken
-  upload starts again on the same address while that lasts (five minutes), and
-  one proof gets at most ten addresses. The app asks for a new recording only
-  when the server refuses this one.
-- **Completion.** `completeAttempt` checks that every required proof has an
-  accepted latest decision, ranks the completion, enforces capacity, and
-  reserves any payout. For media, the verification worker calls the same
-  completion on the participant's behalf right after it commits its decision,
-  so a verified recording finishes its attempt without the participant coming
-  back. If completion cannot run yet (for example under a safety hold), the
-  attempt stays `verifying` and the recovery sweep retries it every five
-  minutes. The decision is never lost.
+- **Media proof** goes through `request_media_upload`, the upload itself, and
+  `submit_media_proof`, which queues a durable check in the same transaction as
+  the evidence. When a step gets no answer, the app keeps the recording and
+  offers to send it again, from the step that failed, because each step can be
+  repeated. A broken upload starts again on the same address while that lasts
+  (five minutes), and one proof gets at most ten addresses. The app asks for a
+  new recording only when the server refuses this one.
+- **Completion.** `complete_attempt` runs once every required proof is sent.
+  When each has an accepted latest decision, it ranks the completion, enforces
+  capacity, and reserves any payout. When a recording still waits for a model
+  or a local check, the attempt becomes `verifying` and the check starts at
+  once. It doesn't start earlier, because the phone signs a recording only
+  after it is stored. Without a model or a local check only a person can
+  answer, so the attempt goes straight to `pendingReview`.
+- **The check.** The worker checks two recordings at a time, on a queue of
+  their own that keeps at most 16 in line, and settles the attempt in the same
+  transaction as its decision. The app asks for the answer every three seconds
+  while the person waits on the result, and the attempt finishes without them
+  too.
+- **Recovery.** Every five minutes a sweep retries checks that failed or whose
+  server stopped, up to three tries, and checks recordings whose sender never
+  completed the attempt. A check may take ten minutes, and counts as abandoned
+  after twelve. After the last try, or once a safety hold is lifted,
+  it hands a `verifying` attempt to a person. The proof is never lost.
 
 ### Capture integrity
 
@@ -631,7 +638,7 @@ evidence, in its own process, and that replay is what decides.
   otherwise rejected (`local_check_not_matched`).
 - **Length.** The replay also measures the recording. A match in a recording
   that is more than a second shorter or longer than the rule allows goes to a
-  person (`media_duration_out_of_range`).
+  person (`media_duration_out_of_range`, shown to them as `recording_length`).
 - **Vote.** Every replay is also kept as a vote with the model id, the model's
   SHA-256, the best score as its confidence, and how long it took.
 - **More than a label.** A model that knows labels cannot hear a spoken word or
@@ -695,6 +702,16 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   that need a person, with a five-minute private link to the exact pinned
   version, and records `accepted` or `rejected`. Accepting completes the
   attempt.
+- **What was measured.** A check-in, a venue code and a movement leave nothing
+  to look at, so the queue says how they came out: how far the check-in was
+  from the place, next to the radius and the accuracy the phone gave; how many
+  movements were counted out of how many, or whether the phone was held still;
+  that the code was right; that the App confirmed. For a recording with a local
+  check it says whether the check matched and how long the recording runs. The
+  server works these out when the proof comes in and stores them with it
+  (`evidence.measurement`). They hold no coordinates and no model's score, only
+  reviewers see them, and they decide nothing. Older proof says that there is
+  no measurement.
 - **Large rewards** always reach that queue. When every proof is accepted and
   the attempt would win a payout above the review threshold, each proof that no
   reviewer has decided gets a `payout-value-review` decision with the reason
@@ -875,14 +892,17 @@ Every map drawn from these squares must show "© OpenMapTiles" and
 
 Verily has no credit ledger. Model spend is bounded three ways:
 
-- `InferenceCostPolicy` pins per-model maximum cost, calls per attempt, and
-  micros per attempt (`VERILY_AI_*`).
-- `InferenceReservationService` reserves cost per attempt under an advisory
-  lock before every external model call; a call over budget becomes a failed
-  vote, which routes to a person.
-- `AiUsageGuard` limits AI drafting per account per UTC day
-  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), one active draft at a time; failed
-  work still spends its units.
+- a cost policy pins the maximum cost of a call to each model, the calls and
+  cost of one attempt, and the cost of any 24 hours (`VERILY_AI_*`). Without
+  one, no model checks proof;
+- each call is reserved against its attempt under a lock before it is sent. A
+  call over a limit is not sent, and its vote abstains: a single model's proof
+  goes to a person, and a council can still decide with its other votes;
+- AI drafting is limited per account per UTC day
+  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), two drafts at a time. Failed work
+  still counts.
+
+See [Cost bounds](openrouter-verification.md#cost-bounds).
 
 ## Locking
 

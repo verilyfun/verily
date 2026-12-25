@@ -298,12 +298,25 @@ fn config_covers_cloud_openrouter_and_every_refusal() {
 	let mut env = HashMap::new();
 	env.insert("VERILY_MEDIA_VERIFIER_MODE".into(), "nope".into());
 	assert!(VerifierConfig::from_resolved(&env, None, None).is_err());
-	env.insert("VERILY_MEDIA_VERIFIER_MODE".into(), "cloud".into());
-	assert!(VerifierConfig::from_resolved(&env, Some("tok"), None).is_err());
-	env.insert(
+	let mut env = crate::cost::tests::own_service();
+	for missing in [
+		"VERILY_MEDIA_VERIFIER_URL",
+		"VERILY_AI_COST_POLICY_VERSION",
+		"VERILY_AI_MODEL_MAX_COST_MICROS",
+	] {
+		let mut partial = env.clone();
+		partial.remove(missing);
+		assert!(
+			VerifierConfig::from_resolved(&partial, Some("tok"), None).is_err(),
+			"{missing}"
+		);
+	}
+	let mut plain = env.clone();
+	plain.insert(
 		"VERILY_MEDIA_VERIFIER_URL".into(),
-		"https://verifier.example/v1".into(),
+		"http://verifier.example.test/verify".into(),
 	);
+	assert!(VerifierConfig::from_resolved(&plain, Some("tok"), None).is_err());
 	assert!(VerifierConfig::from_resolved(&env, None, None).is_err());
 	assert!(VerifierConfig::from_resolved(&env, Some("  "), None).is_err());
 	let cloud = VerifierConfig::from_resolved(&env, Some("tok"), None).unwrap();
@@ -311,6 +324,7 @@ fn config_covers_cloud_openrouter_and_every_refusal() {
 	assert!(format!("{:?}", cloud.token.as_ref().unwrap()).contains("redacted"));
 	assert_eq!(cloud.token.as_ref().unwrap().expose(), "tok");
 
+	env.extend(crate::cost::tests::approved());
 	env.insert("VERILY_MEDIA_VERIFIER_MODE".into(), "openrouter".into());
 	env.insert(
 		"VERILY_OPENROUTER_PROMPT_INJECTION_GUARD".into(),
@@ -981,7 +995,7 @@ fn model_input_movement_reasons_and_ops_cover_the_rest() {
 		closed.decide_media(&[], 0.5, false).status,
 		EvidenceDecisionStatus::ManualReview
 	);
-	let mut env = HashMap::new();
+	let mut env = crate::cost::tests::approved();
 	env.insert("VERILY_MEDIA_VERIFIER_MODE".into(), "openrouter".into());
 	env.insert(
 		"VERILY_OPENROUTER_PROMPT_INJECTION_GUARD".into(),

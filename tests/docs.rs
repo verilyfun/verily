@@ -807,11 +807,14 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 			continue;
 		};
 		if is_leptoskit(name) && !spec.contains("workspace = true") {
+			let pin = if name == SKRIBBLE {
+				"version = \"=".to_owned()
+			} else {
+				format!("version = \"={version}\"")
+			};
 			assert!(
-				spec.contains(&format!("version = \"={version}\""))
-					&& !spec.contains("git =")
-					&& !spec.contains("path ="),
-				"{name} must use crates.io version ={version}"
+				spec.contains(&pin) && !spec.contains("git =") && !spec.contains("path ="),
+				"{name} must use one crates.io version: {pin}"
 			);
 			pins.insert(name);
 		}
@@ -820,6 +823,9 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 		assert!(pins.contains(required), "missing {required} workspace pin");
 	}
 }
+
+/// Skribble releases this crate itself, so its version isn't LeptosKit's.
+const SKRIBBLE: &str = "leptoskit_skribble";
 
 fn is_leptoskit(name: &str) -> bool {
 	name == "leptoskit" || name.starts_with("leptoskit_") || name == "solana_kit_leptoskit"
@@ -836,11 +842,13 @@ fn locked_leptoskit_crates_share_one_registry_release() {
 		let package = format!("[package]{package}");
 		let name = extract_toml_string(&package, "package", "name").unwrap();
 		if is_leptoskit(&name) {
-			assert_eq!(
-				extract_toml_string(&package, "package", "version").as_ref(),
-				Some(&version),
-				"{name}"
-			);
+			if name != SKRIBBLE {
+				assert_eq!(
+					extract_toml_string(&package, "package", "version").as_ref(),
+					Some(&version),
+					"{name}"
+				);
+			}
 			assert_eq!(
 				extract_toml_string(&package, "package", "source").as_deref(),
 				Some("registry+https://github.com/rust-lang/crates.io-index"),

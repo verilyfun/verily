@@ -163,7 +163,7 @@ pub(super) enum ActionState {
 pub(super) struct MyActionDetail {
 	pub action_id: String,
 	pub url: String,
-	/// Send this back when you propose an edit.
+	/// Send this back beside the draft when you propose an edit.
 	pub revision: i64,
 	pub status: String,
 	pub verified_completions: i64,

@@ -179,6 +179,14 @@ pub enum RewardProblem {
 	PayoutWalletRequired,
 	PoolNotAwaitingFunding,
 	EscrowNotFound,
+	/// The chain has the escrow, and could still drop it: it is not finalized.
+	EscrowNotFinal,
+	/// The escrow is on chain already, so there is nothing left to sign.
+	EscrowExists,
+	/// What another wallet was given to sign could still open its escrow.
+	FundingPending,
+	/// No escrow was opened, and what the wallet was given can no longer land.
+	FundingLapsed,
 	EscrowMismatch,
 	PoolEnded,
 	/// The server never saw this pool's escrow funded.

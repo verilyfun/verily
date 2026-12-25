@@ -37,8 +37,8 @@ hooks are out of scope until reviewed.
 
 PDA with seeds `["reward-escrow", creator, pool_id]`, where `pool_id` is the
 16-byte UUID of the server's reward pool row. The account starts with Pina's
-one-byte `RewardEscrow` discriminator (`1`) and one-byte schema version, then
-the fields below, packed in order (435 bytes in all).
+one-byte `RewardEscrow` discriminator (`1`) and one-byte schema version (`0`),
+then the fields below, packed in order (435 bytes in all).
 
 | Field               | Type        | Notes                                                              |
 | ------------------- | ----------- | ------------------------------------------------------------------ |
@@ -127,11 +127,14 @@ sequenceDiagram
   actor P as Participant
 
   C->>App: Add a reward to the action
-  App->>API: prepareRewardFunding(actionId)
+  App->>API: prepareRewardFunding(actionId, revision)
   API-->>App: unsigned OpenEscrow transaction
   App->>Chain: sign and send with the creator's wallet
-  App->>API: confirmRewardFunding(actionId, signature)
-  API->>Chain: read escrow: owner, creator, arbiter, mint, amount, expiry
+  loop until the escrow is final
+    App->>API: confirmRewardFunding(actionId)
+    API->>Chain: read escrow: owner, creator, arbiter, mint, amount, expiry
+    API-->>App: not there yet, not final yet, or it can't arrive any more
+  end
   API-->>App: funded, action can publish
   P->>API: completes the action, proof verified
   API->>API: reserve the next payout index (row-locked)
@@ -150,7 +153,7 @@ sequenceDiagram
 
 - **Funding is verified from chain state, never from the client.** The
   server derives the escrow address itself and checks every field against the
-  pool row before the action can publish.
+  pool row before the action can publish. See [Funding](#funding).
 - **Payout indexes are assigned in the database** in the same transaction that
   completes the attempt, under the pool row lock, so two completions can never
   take the same index, no account exceeds `maxWinsPerAccount`, and a retried
@@ -192,6 +195,66 @@ sequenceDiagram
   win one waits for a reviewer before anything is reserved, even when every
   proof was accepted automatically.
 
+### Funding
+
+The creator signs once, for the terms they saw. The app names the version of the
+draft on its page, and `prepare_reward_funding` refuses any other as
+`revisionConflict` before it builds a transaction. Once it has built one, the
+draft can't be edited any more.
+
+A wallet's answer proves nothing, and finalizing takes longer than the wallet
+does, so the app then asks `confirm_reward_funding` until the server is certain.
+The app asks 15 times over three minutes, less and less often, and only while the
+draft is open. Opening the draft asks again, on any device, and so does its
+"Check the escrow again" button. None of these funds anything. They need no
+signature, and name no version of the draft, because by then the money may be in
+the escrow whatever happened to the draft since.
+
+| `confirm_reward_funding` says | What the chain showed                                    | Pool      |
+| ----------------------------- | -------------------------------------------------------- | --------- |
+| The pool                      | The escrow and its vault match at `finalized`            | `funded`  |
+| `escrowNotFinal`              | The escrow is there at `confirmed`, and could be dropped | Unchanged |
+| `escrowNotFound`              | No escrow, and one could still appear                    | Unchanged |
+| `fundingLapsed`               | No escrow, and what was signed can't open it any more    | Unchanged |
+| `escrowMismatch`              | An escrow at `finalized` that isn't this pool's          | Unchanged |
+| `rewardsUnavailable`          | Nothing: a read failed, or this server can't tell        | Unchanged |
+
+A pool that is `funded` already is returned without reading the chain. One that
+was never prepared, or has ended or closed, waits for no escrow:
+`poolNotAwaitingFunding`.
+
+**One pool gets one escrow.** The escrow's address comes from the creator's
+wallet and the pool id, so another wallet would open a second escrow and lock
+the money twice. Before it builds another transaction,
+`prepare_reward_funding` looks for the escrow it recorded:
+
+- It is on chain, at `confirmed` or later: `escrowExists`. The app checks it
+  and doesn't ask for a signature.
+- It isn't, and the same wallet asks: a new transaction for the same address.
+  The program opens an address only once, so at most one of them can land.
+- It isn't, and another wallet asks: `fundingPending`, unless the first
+  transaction can no longer land. That is so when the finalized block height is
+  more than 150 blocks past the pool's `funding_last_valid_height`, and the
+  escrow is absent at a finalized slot no older than that height.
+
+`funding_last_valid_height` is the highest `last_valid_block_height` of the
+transactions built for the recorded escrow. A pool without one (it was prepared
+before the server kept it) stays with its wallet until that wallet asks again. A
+read that fails refuses too.
+
+An escrow has the same address on every Solana network, so its absence counts
+only on the network the pool was prepared for. A server set to another cluster
+or mint than the pool's, or one that hasn't verified its own network yet, reads
+nothing and answers `rewardsUnavailable`.
+
+The 150 blocks are one more blockhash lifetime. Some wallets put in a newer
+blockhash before they send, and one fetched while the server's was still valid
+lives at most that much longer. The rule can't cover a wallet that is approved
+after the server's blockhash expired and also puts in a new one, because then
+nobody knows a last height. If that happens after another wallet has taken over,
+the first escrow opens as well, and its money stays there until its own refund
+date, when only that wallet can take it back.
+
 ### Ending and closing
 
 A pool is `draft`, `awaitingFunding`, `funded`, `ended` or `closed`. Ending is
@@ -201,15 +264,24 @@ optional: a `funded` pool whose dates pass is closed the same way.
 | ---------------------- | --------------------------------------------------- | -------------------------------------------------------- |
 | `end_reward_early`     | `funded` → `ended`, and the window moves to now     | Only a blockhash; the whole escrow when `ended` already  |
 | `get_reward_escrow`    | None                                                | Escrow, vault and clock                                  |
-| `prepare_reward_close` | Every payout gets its last status; the pool doesn't | Escrow, vault and clock: the program would allow a close |
+| `prepare_reward_close` | Last payout statuses; earlier dates from the escrow | Escrow, vault and clock: the program would allow a close |
 | `confirm_reward_close` | `funded` or `ended` → `closed`                      | Escrow, vault and clock: the escrow is gone              |
 
-Only the action's creator can call them. A read that fails, or that cannot be
-right, is `rewardsUnavailable` and changes nothing. So is a pool on another
-network, or in another token, than the server uses now, and then nothing is
-read at all: an escrow has the same address on every network, so after a move
-an empty address says nothing about the pool, and a close recorded from it
-could not be undone.
+Only the action's creator can call them. An action without a reward has no
+escrow to read, so `get_reward_escrow` answers `NotFunded`, as it does before
+the money is there.
+
+A refused read changes nothing, and its code says why:
+
+- `rewardsUnavailable`: the read failed, or the escrow is missing at a time when
+  the program could not have closed it, so the node is behind. A pool on another
+  network, or in another token, than the server uses now gets this too, and then
+  nothing is read at all: an escrow has the same address on every network, so
+  after a move an empty address says nothing about the pool, and a close
+  recorded from it could not be undone.
+- `escrowMismatch`: something is there, and it is not this pool's escrow or
+  contradicts itself, such as a count of paid payouts that differs from the
+  bitmap.
 
 - **The escrow's dates decide, not the stored ones.** They differ when the
   creator ended the escrow on chain without the server (the escrow is earlier)
@@ -234,13 +306,29 @@ could not be undone.
 - **Payouts are settled before the creator signs.** From the finalized slot
   that allows a close, the bitmap cannot change any more, and the close deletes
   it. `prepare_reward_close` marks each payout `released` if its bit is set,
-  whatever the server last heard, and `expired` if not.
+  whatever the server last heard, and `expired` if not. If the escrow ended
+  before the stored dates, the pool takes its dates over, so nothing more is
+  reserved from an escrow that won't pay. Its status stays.
 - **A close is recorded only when the escrow is gone at `finalized`.** The
   client sends no signature, because nothing it says would count. See
   [What is verified from chain](#what-is-verified-from-chain) for what does.
 - **After a close** the pool keeps its payouts and its history, and offers,
   reserves and releases nothing. The action itself can stay live or go live
   again without a reward.
+- **An account stays open while its reward is in escrow.** Only a creator who can
+  sign in gets the transaction that returns the money, so `close_account`
+  refuses a plain `DELETE` first, by the stored status and without reading the
+  chain. `funded`, `ended` and a status the server can't read are refused with
+  `rewardInEscrow`, even when everyone was paid, because the SOL deposit still
+  comes back. `awaitingFunding` doesn't say whether the creator sent the
+  transaction, so `rewardMayBeInEscrow` tells them to check their wallet. `draft`
+  and `closed` hold nothing.
+- **Nobody is locked in.** `DELETE ANYWAY` closes the account all the same, for
+  someone who lost the wallet they paid with or doesn't want to wait. They give
+  up what is left in the escrow: Verily no longer builds the transaction that
+  returns it. Payouts people earned don't depend on the creator's account. They
+  are released until the refund date as before. One that is held needs a reviewer
+  whose own account is open.
 
 If the creator closes on chain without asking the server first, a payout the
 server had not settled yet expires, even if its last release did land. Only the
@@ -330,7 +418,8 @@ enabling it is a reviewed, deliberate deployment change, not a default.
   with the expected decimals. Mints come only from the per-cluster allow-list
   (devnet and mainnet USDC); a pool for another mint or cluster is refused.
 - **Funding**, at `finalized`, because a published reward cannot be taken back
-  from participants if its funding block were dropped: the escrow is read at
+  from participants if its funding block were dropped. `confirmed` is read too,
+  but only to say that the escrow is on its way. The escrow is read at
   the address the server derives itself; its owner must be the program; the
   data must be exactly 435 bytes with the `RewardEscrow` discriminator and
   schema version; the address must re-derive from the stored creator and pool
@@ -413,8 +502,11 @@ retry always uses the same index.
 - Unit tests (`verily_rewards/src/{chain,custody,decide,config,store}.rs`)
   run every method against in-memory gateways and real `pina-rs/solana_kit`
   transaction serialization, with no network. PDA and vault vectors come from
-  Agave's Rust derivation, and account and event layouts match
-  `programs/verily_escrow`.
+  Agave's Rust derivation.
+- The server and the program are tested against the same files, in
+  `programs/verily_escrow/tests/mollusk/src/*.b64`: the open and close
+  transactions that the server builds and the Mollusk suite runs, and the escrow
+  and vault accounts that the program then writes and the server reads.
 - `devenv shell test:escrow` runs the `verily_escrow` unit tests, builds the
   SBF program (`verily_escrow_sbf`), refreshes the Pina IDL, and runs the
   Mollusk SPL Token integration suite.
@@ -429,7 +521,8 @@ Before devnet:
   provider.
 - Wire the app's Mobile Wallet Adapter flow to sign and send the funding,
   end-early and close transactions, then call `confirmRewardFunding` or
-  `confirmRewardClose`.
+  `confirmRewardClose` until the chain has settled it. The app does this;
+  nobody has yet watched a real wallet and cluster go through it.
 
 Before mainnet:
 
