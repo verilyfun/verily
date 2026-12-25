@@ -13,6 +13,7 @@
 mod replayed;
 
 use std::path::PathBuf;
+use std::time::Duration as StdDuration;
 use std::time::Instant;
 
 use chrono::Duration;
@@ -237,6 +238,23 @@ async fn delete_old_agent_requests(
 }
 
 const MAX_VERIFICATION_ATTEMPTS: i64 = 3;
+/// How long one check may take, with its download, its replay and every model
+/// asked.
+const CHECK_LIMIT: StdDuration = StdDuration::from_mins(10);
+/// When a check counts as abandoned. Past [`CHECK_LIMIT`], or a slow one would
+/// be started again beside itself and its models paid twice.
+const ABANDONED_AFTER: Duration = Duration::minutes(12);
+const _: () = assert!(CHECK_LIMIT.as_secs().cast_signed() < ABANDONED_AFTER.num_seconds());
+/// The queue recordings are checked on, apart from Verily's other work.
+const RECORDINGS: &str = "recordings";
+/// Few, because a check can hold a whole recording in memory.
+const RECORDINGS_AT_ONCE: usize = 2;
+/// Recordings lined up at once. A worker looks for its next job among 32, so a
+/// longer line would hide the events for Apps behind it.
+const RECORDINGS_IN_LINE: u64 = 16;
+/// Below Verily's other work and above events for Apps.
+const RECORDING_PRIORITY: i32 = -1;
+const _: () = assert!(crate::events::PRIORITY < RECORDING_PRIORITY);
 
 /// Claims up to 25 queued or abandoned jobs. Returns the number completed,
 /// or the first processing error after recording failures and draining the batch.
@@ -246,7 +264,7 @@ pub async fn run_evidence_verification_sweep(
 	backend: &BackendHandle,
 ) -> Result<usize, DbError> {
 	let db = &db.system("verily evidence verification sweep");
-	let stale_cutoff = Utc::now() - Duration::minutes(5);
+	let stale_cutoff = Utc::now() - ABANDONED_AFTER;
 	// A crash on the last try leaves no worker to record its failure.
 	EvidenceVerificationJobRow::update()
 		.filter(|r| {
@@ -270,48 +288,185 @@ pub async fn run_evidence_verification_sweep(
 		.await?;
 	let mut processed = 0;
 	let mut first_error = None;
-	for mut job in jobs {
-		// Claim just before assessment. The incremented count fences both success
-		// and failure writes if a slow worker outlives its lease.
-		let claimed = EvidenceVerificationJobRow::update()
-			.filter(|r| {
-				r.id.eq(job.id)
-					& r.status.eq(job.status.clone())
-					& r.attempt_count.eq(job.attempt_count)
-					& r.updated_at.eq(job.updated_at)
-			})
-			.set(|r| r.status, "running")
-			.set(|r| r.attempt_count, job.attempt_count + 1)
-			.run(db)
-			.await?;
-		if claimed == 0 {
-			continue;
-		}
-		job.attempt_count += 1;
-		match verify_claim(db, backend, &job).await {
+	for job in jobs {
+		match check_recording_once(db, backend, job).await {
 			Ok(completed) => processed += usize::from(completed),
 			Err(error) => {
-				let (code, cause) = match error {
-					VerificationError::Invalid(code) => (code, None),
-					VerificationError::Database(error) => ("verification_failed", Some(error)),
-					VerificationError::Settlement(error) => {
-						("settlement_failed", Some(DbError::Query(Box::new(error))))
-					}
-				};
-				let status = if cause.is_some() && job.attempt_count < MAX_VERIFICATION_ATTEMPTS {
-					"queued"
-				} else {
-					"failed"
-				};
-				tracing::warn!(job_id = %job.id, attempt = job.attempt_count, code, "Evidence verification failed");
-				finish_claim(db, &job, status, Some(code)).await?;
-				if let Some(error) = cause {
-					first_error.get_or_insert(error);
-				}
+				first_error.get_or_insert(error);
 			}
 		}
 	}
+	if let Err(error) = settle_unchecked(db, backend).await {
+		first_error.get_or_insert(error);
+	}
 	first_error.map_or(Ok(processed), Err)
+}
+
+/// Lines up the recordings that wait for their first check, oldest first.
+///
+/// It runs when a sender finishes and after every check, so the line stays
+/// short however many wait, and every minute for an attempt that something
+/// else settled, such as an App's confirmation. A recording that failed a
+/// check is left to the recovery sweep, and so is one whose sender never
+/// finishes.
+#[rpc::cron("* * * * *")]
+#[rpc::job]
+pub(crate) async fn line_up_recordings(cx: &rpc::JobCx) -> rpc::Result<()> {
+	let db = &cx.db().system("line up recordings");
+	let sent = Attempt::query()
+		.filter(|row| row.status.eq("verifying"))
+		.order_by(|row| row.updated_at.asc())
+		.limit(200)
+		.all(db)
+		.await?;
+	let waiting = EvidenceVerificationJobRow::query()
+		.filter(|row| {
+			row.status.eq("queued")
+				& row.attempt_count.eq(0)
+				& row
+					.attempt_id
+					.in_list(sent.iter().map(|attempt| attempt.id))
+		})
+		.order_by(|row| row.created_at.asc())
+		.order_by(|row| row.id.asc())
+		.limit(RECORDINGS_IN_LINE)
+		.all(db)
+		.await?;
+	for row in waiting {
+		// The key makes this a no-op for a recording that is in line already.
+		cx.enqueue(CheckRecording { job_id: row.id })
+			.priority(RECORDING_PRIORITY)
+			.key(format!("check-recording:{}", row.id))
+			.await?;
+	}
+	Ok(())
+}
+
+/// Checks one recording. The row keeps the tries, so a failure is left to the
+/// recovery sweep.
+#[rpc::job(queue = "recordings", retries = 0)]
+pub(crate) async fn check_recording(
+	cx: &rpc::JobCx,
+	job_id: Id<EvidenceVerificationJobRow>,
+) -> rpc::Result<()> {
+	let backend = cx
+		.state::<BackendHandle>()
+		.ok_or_else(|| rpc::Error::retry("backendUnavailable"))?;
+	let checked = check_queued_recording(cx.db(), backend, job_id).await;
+	cx.enqueue(LineUpRecordings {}).await?;
+	checked?;
+	Ok(())
+}
+
+/// Checks a recording that is still waiting. Returns whether it was decided.
+///
+/// # Errors
+///
+/// When the database fails. The recording then waits for the next sweep.
+pub async fn check_queued_recording(
+	db: &Db,
+	backend: &BackendHandle,
+	job_id: Id<EvidenceVerificationJobRow>,
+) -> Result<bool, DbError> {
+	let db = &db.system("verily evidence verification");
+	let job = EvidenceVerificationJobRow::query()
+		.filter(|r| r.id.eq(job_id) & r.status.eq("queued"))
+		.first(db)
+		.await?;
+	match job {
+		Some(job) => check_recording_once(db, backend, job).await,
+		None => Ok(false),
+	}
+}
+
+/// Claims a job just before its assessment. The incremented count fences both
+/// success and failure writes if a slow worker outlives its lease.
+async fn check_recording_once(
+	db: &Db,
+	backend: &BackendHandle,
+	mut job: EvidenceVerificationJobRow,
+) -> Result<bool, DbError> {
+	let claimed = EvidenceVerificationJobRow::update()
+		.filter(|r| {
+			r.id.eq(job.id)
+				& r.status.eq(job.status.clone())
+				& r.attempt_count.eq(job.attempt_count)
+				& r.updated_at.eq(job.updated_at)
+		})
+		.set(|r| r.status, "running")
+		.set(|r| r.attempt_count, job.attempt_count + 1)
+		.run(db)
+		.await?;
+	if claimed == 0 {
+		return Ok(false);
+	}
+	job.attempt_count += 1;
+	let checked = tokio::time::timeout(CHECK_LIMIT, verify_claim(db, backend, &job));
+	let error = match checked.await {
+		Ok(Ok(completed)) => return Ok(completed),
+		Ok(Err(error)) => error,
+		Err(_) => VerificationError::Unanswered("verification_timed_out"),
+	};
+	let (code, cause, again) = match error {
+		VerificationError::Invalid(code) => (code, None, false),
+		VerificationError::Unanswered(code) => (code, None, true),
+		VerificationError::Database(error) => ("verification_failed", Some(error), true),
+		VerificationError::Settlement(error) => (
+			"settlement_failed",
+			Some(DbError::Query(Box::new(error))),
+			true,
+		),
+	};
+	let status = if again && job.attempt_count < MAX_VERIFICATION_ATTEMPTS {
+		"queued"
+	} else {
+		"failed"
+	};
+	tracing::warn!(job_id = %job.id, attempt = job.attempt_count, code, "Evidence verification failed");
+	finish_claim(db, &job, status, Some(code)).await?;
+	cause.map_or(Ok(false), Err)
+}
+
+/// Hands attempts to a person once no check of theirs is left to answer,
+/// such as after the last try failed or its server stopped.
+async fn settle_unchecked(db: &Db, backend: &BackendHandle) -> Result<(), DbError> {
+	let stranded = Attempt::query()
+		.filter(|row| row.status.eq("verifying"))
+		.order_by(|row| row.updated_at.asc())
+		.limit(100)
+		.all(db)
+		.await?;
+	for mut attempt in stranded {
+		let checking = EvidenceVerificationJobRow::query()
+			.filter(|r| {
+				r.attempt_id.eq(attempt.id) & (r.status.eq("queued") | r.status.eq("running"))
+			})
+			.exists(db)
+			.await?;
+		if checking {
+			continue;
+		}
+		let settled = db
+			.transaction(async |tx| {
+				crate::serve::settle(tx, &backend.0, &mut attempt)
+					.await
+					.map_err(|error| DbError::Query(Box::new(error)))
+			})
+			.await;
+		if let Err(error) = settled {
+			tracing::warn!(%error, attempt = %attempt.id, "An attempt with no check left was not settled");
+			// Behind the others, because a safety hold can last.
+			let moved = Attempt::update()
+				.filter(|row| row.id.eq(attempt.id))
+				.set(|row| row.updated_at, Utc::now())
+				.run(db)
+				.await;
+			if let Err(error) = moved {
+				tracing::warn!(%error, attempt = %attempt.id, "An attempt keeps its place in the sweep");
+			}
+		}
+	}
+	Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -322,6 +477,9 @@ enum VerificationError {
 	Database(#[from] DbError),
 	#[error(transparent)]
 	Settlement(#[from] rpc::Error),
+	/// The check gave no usable answer, and a try is left.
+	#[error("{0}")]
+	Unanswered(&'static str),
 }
 
 async fn finish_claim(
@@ -1198,6 +1356,7 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 /// Links `#[rpc::cron]` inventory registrations onto the host process.
 pub fn link_jobs() {
 	let _ = verily_maintenance_cron;
+	let _ = line_up_recordings;
 	let _ = crate::events::send_events;
 }
 
@@ -1215,6 +1374,7 @@ pub fn start_worker(db: Db, backend: BackendHandle) -> rpc::server::JobsHandle {
 	rpc::server::Jobs::new(db)
 		.workers(WORKERS)
 		.queue(crate::events::QUEUE, crate::events::CONCURRENCY)
+		.queue(RECORDINGS, RECORDINGS_AT_ONCE)
 		.state(backend)
 		.start()
 }
@@ -1223,6 +1383,9 @@ pub fn start_worker(db: Db, backend: BackendHandle) -> rpc::server::JobsHandle {
 mod tests {
 
 	use super::*;
+	use crate::schema::NewAttempt;
+	use crate::schema::NewEvidence;
+	use crate::schema::NewEvidenceVerificationJobRow;
 
 	#[tokio::test]
 	async fn a_pull_question_has_the_seven_documented_fields_and_no_account() {
@@ -1280,5 +1443,97 @@ mod tests {
 				"requestedAt": "2026-10-12T08:31:00Z",
 			})
 		);
+	}
+
+	/// However many recordings wait, a worker still finds the work behind them.
+	#[tokio::test]
+	async fn a_long_wait_never_makes_a_long_line() {
+		let db = leptoskit_db::testing::sqlite()
+			.await
+			.system("line up recordings");
+		let rewards = crate::rewards::mount_development().unwrap();
+		crate::seed_development(&db, &rewards).await.unwrap();
+		let email = leptoskit_db::Email::parse("ada@example.com").unwrap();
+		let action = ActionRow::query().first(&db).await.unwrap().unwrap();
+		let attempt = NewAttempt {
+			action_id: action.id,
+			participant_id: leptoskit_auth::ensure_verified_email_account(&db, &email)
+				.await
+				.unwrap(),
+			period_key: "once".into(),
+			idempotency_key: "one".into(),
+			status: "verifying".into(),
+			verification_score: None,
+			rejection_code: None,
+			reward_outcome: None,
+			submitted_at: None,
+			verified_at: None,
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		for index in 0..20 {
+			let evidence = NewEvidence {
+				attempt_id: attempt.id,
+				requirement_key: format!("proof-{index}"),
+				kind: "video".into(),
+				storage_path: None,
+				storage_version_id: None,
+				mime_type: None,
+				sha256_digest: None,
+				byte_length: None,
+				provenance_level: "basic".into(),
+				capture_manifest: None,
+				capture_signature: None,
+				capture_public_key: None,
+				capture_key_id: None,
+				capture_key_storage: None,
+				measurement: None,
+				captured_at: Utc::now(),
+			}
+			.insert(&db)
+			.await
+			.unwrap();
+			NewEvidenceVerificationJobRow {
+				attempt_id: attempt.id,
+				evidence_id: evidence.id,
+				status: "queued".into(),
+				// The first one failed before, so the sweep tries it again.
+				attempt_count: i64::from(index == 0),
+				last_error_code: None,
+			}
+			.insert(&db)
+			.await
+			.unwrap();
+		}
+		let cx = rpc::JobCx::new(db.clone(), rpc::Identity::anonymous(), "line".into(), 1);
+		let line = async || {
+			line_up_recordings(&cx).await.unwrap();
+			rpc::server::jobs::JobRow::query()
+				.filter(|row| row.name.eq("check_recording"))
+				.all(&db)
+				.await
+				.unwrap()
+		};
+		for _ in 0..2 {
+			let line = line().await;
+			assert_eq!(line.len(), 16);
+			assert!(line.iter().all(|row| row.priority == RECORDING_PRIORITY));
+		}
+		let first = EvidenceVerificationJobRow::query()
+			.filter(|row| row.attempt_count.eq(0))
+			.order_by(|row| row.created_at.asc())
+			.order_by(|row| row.id.asc())
+			.first(&db)
+			.await
+			.unwrap()
+			.unwrap();
+		EvidenceVerificationJobRow::update()
+			.filter(|row| row.id.eq(first.id))
+			.set(|row| row.status, "completed")
+			.run(&db)
+			.await
+			.unwrap();
+		assert_eq!(line().await.len(), 17, "the next one takes its place");
 	}
 }
