@@ -34,6 +34,7 @@ use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
+use verily_shared::ActionMovementKind;
 
 use crate::attempt;
 use crate::chrome;
@@ -64,6 +65,7 @@ use crate::ops::CompleteAttempt;
 use crate::ops::ConfirmMediaUpload;
 use crate::ops::GetAction;
 use crate::ops::IssueSpokenChallenge;
+use crate::ops::ListAvailableActions;
 use crate::ops::ListMyAttempts;
 use crate::ops::RequestMediaUpload;
 use crate::ops::SubmitDeviceAttestation;
@@ -76,6 +78,7 @@ use crate::routes::Route;
 use crate::routes::r::request::{self, Journey};
 use crate::sending::{self, Address, NextStep, Unsuitable};
 use crate::state::{mutation, remember};
+use crate::step;
 use crate::theme;
 use crate::theme::Role;
 
@@ -452,6 +455,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				args.client.invalidate_scope(&request::requests()).await;
 				args.client
 					.invalidate_scope(&query_scope::<GetAction>())
+					.await;
+				args.client
+					.invalidate_scope(&query_scope::<ListAvailableActions>())
 					.await;
 				args.client
 					.invalidate_scope(&query_scope::<ListMyAttempts>())
@@ -923,6 +929,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					| Phase::Refused(_)
 					| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
 				})
+				.with(
+					phase
+						.get()
+						.can_start()
+						.then(|| step::Step(route.attempt.clone(), route.requirement.clone())),
+				)
 				.with(coaching)
 				.with(motion.map(|target| chrome::Title(crate::live::motion_target(target))))
 				.with(word.map(|word| {
@@ -1279,48 +1291,29 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		.build()
 }
 
+/// What to do for one more repetition.
+fn perform_cue(kind: ActionMovementKind) -> &'static str {
+	use ActionMovementKind::*;
+	let l10n = use_l10n();
+	match kind {
+		Squats => l10n.movement_cue_squats(),
+		PressUps => l10n.movement_cue_press_ups(),
+		SitUps => l10n.movement_cue_sit_ups(),
+		Lunges => l10n.movement_cue_lunges(),
+		StarJumps => l10n.movement_cue_star_jumps(),
+		Burpees => l10n.movement_cue_burpees(),
+		HighKnees => l10n.movement_cue_high_knees(),
+		LateralRaises => l10n.movement_cue_lateral_raises(),
+		BicepsCurls => l10n.movement_cue_biceps_curls(),
+		SideBends => l10n.movement_cue_side_bends(),
+		FootballKickUps => l10n.movement_cue_football_kick_ups(),
+		TableTennisBounces => l10n.movement_cue_table_tennis_bounces(),
+	}
+}
+
 fn coaching_panel(target: Target, counter: Counter) -> Element {
-	use verily_shared::ActionMovementKind::*;
 	let l10n = use_l10n();
 	let n = i64::from(target.repetitions);
-	let (goal, perform) = match target.kind {
-		Squats => (l10n.movement_target_squats(n), l10n.movement_cue_squats()),
-		PressUps => (
-			l10n.movement_target_press_ups(n),
-			l10n.movement_cue_press_ups(),
-		),
-		SitUps => (l10n.movement_target_sit_ups(n), l10n.movement_cue_sit_ups()),
-		Lunges => (l10n.movement_target_lunges(n), l10n.movement_cue_lunges()),
-		StarJumps => (
-			l10n.movement_target_star_jumps(n),
-			l10n.movement_cue_star_jumps(),
-		),
-		Burpees => (l10n.movement_target_burpees(n), l10n.movement_cue_burpees()),
-		HighKnees => (
-			l10n.movement_target_high_knees(n),
-			l10n.movement_cue_high_knees(),
-		),
-		LateralRaises => (
-			l10n.movement_target_lateral_raises(n),
-			l10n.movement_cue_lateral_raises(),
-		),
-		BicepsCurls => (
-			l10n.movement_target_biceps_curls(n),
-			l10n.movement_cue_biceps_curls(),
-		),
-		SideBends => (
-			l10n.movement_target_side_bends(n),
-			l10n.movement_cue_side_bends(),
-		),
-		FootballKickUps => (
-			l10n.movement_target_football_kick_ups(n),
-			l10n.movement_cue_football_kick_ups(),
-		),
-		TableTennisBounces => (
-			l10n.movement_target_table_tennis_bounces(n),
-			l10n.movement_cue_table_tennis_bounces(),
-		),
-	};
 	let mut count_label = None;
 	let mut best_label = None;
 	let mut reached = false;
@@ -1337,7 +1330,7 @@ fn coaching_panel(target: Target, counter: Counter) -> Element {
 				_ if reached => l10n.movement_capture_target_reached(),
 				MovementCue::StepIntoFrame => l10n.movement_cue_step_into_frame(),
 				MovementCue::GetIntoPosition => l10n.movement_cue_get_into_position(),
-				MovementCue::Perform => perform,
+				MovementCue::Perform => perform_cue(target.kind),
 				MovementCue::ReturnToStart => l10n.movement_cue_return_to_start(),
 				MovementCue::Crouch => l10n.movement_cue_crouch(),
 				MovementCue::Plank => l10n.movement_cue_plank(),
@@ -1349,6 +1342,17 @@ fn coaching_panel(target: Target, counter: Counter) -> Element {
 			}
 		}
 	};
+	// Until a repetition can count, where the phone stands is what helps.
+	let placement = matches!(
+		counter,
+		Counter::Loading
+			| Counter::Counting {
+				cue: MovementCue::StepIntoFrame | MovementCue::GetIntoPosition,
+				..
+			}
+	)
+	.then(|| step::placement(target.kind))
+	.filter(|_| !reached);
 	let (paper, ink) = if reached {
 		(verily_ink::CHALK, verily_ink::CHALK_INK)
 	} else {
@@ -1362,10 +1366,11 @@ fn coaching_panel(target: Target, counter: Counter) -> Element {
 			"w-full min-w-0 flex flex-col gap-1 p-3 rounded-xl {}",
 			verily_ink::tone_class("bg", paper)
 		))
-		.child(Text(goal).class(label.clone()))
+		.child(Text(step::goal(target)).class(label.clone()))
 		.children(count_label.map(|count| Text(count).class(format!("{} {text}", theme::TITLE))))
 		.children(best_label.map(|best| Text(best).class(label.clone())))
-		.child(Text(cue).class(label))
+		.child(Text(cue).class(label.clone()))
+		.children(placement.map(|line| Text(line).class(label)))
 }
 
 /// A successful request can still leave proof outstanding or with a reviewer.
@@ -1515,7 +1520,9 @@ mod tests {
 	use crate::model::NoReward;
 	use crate::model::PayoutRow;
 	use crate::model::PayoutStatus;
+	use crate::model::ProofNeed;
 	use crate::model::ProofReason;
+	use crate::ops::GetProofStep;
 	use crate::ops::ListMyPayouts;
 
 	fn seed_phone_proof(client: &QueryClient, route: &Capture) {
@@ -2488,6 +2495,93 @@ mod tests {
 				.find(&Finder::aria_role(AriaRole::Button, "Stop recording"))
 				.is_ok()
 		);
+	}
+
+	/// Verily's page said what to do, but the person may have come from an
+	/// App, or put the phone down in between.
+	#[test]
+	fn the_step_is_said_before_capturing_and_goes_once_it_starts() {
+		let step = |phase: Phase, movement: Option<&str>| {
+			let client = QueryClient::new();
+			client.set_query_data(
+				&query_scope::<GetProofStep>(),
+				GetProofStep {
+					attempt_id: "attempt".into(),
+					requirement_id: "video".into(),
+				}
+				.into(),
+				ProofNeed {
+					id: "video".into(),
+					kind: ProofKind::Video,
+					title: "Down by the river".into(),
+					live: true,
+					instructions: Some("Wear a hat.\n\nFace the bridge.".into()),
+					sent: false,
+					movement_kind: movement.map(ToOwned::to_owned),
+					target_repetitions: movement.map(|_| 10),
+				},
+			);
+			let store = crate::state::Store::default();
+			render_capture(&store, &client, phase, "video", None, None).0
+		};
+		let creator = ["Down by the river", "Wear a hat.", "Face the bridge."];
+		let counted = [
+			"10 squats",
+			"Side view · keep your hips, knees and ankles in frame",
+		];
+		for phase in [Phase::Ready, Phase::Failed] {
+			let ui = step(phase.clone(), Some("squats"));
+			for text in creator.iter().chain(&counted) {
+				assert!(ui.find(&Finder::text(*text)).is_ok(), "{}", ui.tree());
+			}
+			// One that this build doesn't know is still a video to record.
+			let ui = step(phase, Some("cartwheels"));
+			for text in creator {
+				assert!(ui.find(&Finder::text(text)).is_ok(), "{}", ui.tree());
+			}
+			assert!(!ui.tree().contains("Side view"));
+		}
+		let ui = step(Phase::Working, Some("squats"));
+		assert!(ui.find_all(&Finder::test_id("proof-step")).is_empty());
+		// Without an answer, Start is still there.
+		let (ui, _) = capture_screen(Phase::Ready, "video", None, None);
+		assert!(ui.find_all(&Finder::test_id("proof-step")).is_empty());
+		assert!(
+			ui.find(&Finder::aria_role(AriaRole::Button, "Start"))
+				.is_ok()
+		);
+	}
+
+	#[test]
+	fn the_coach_says_where_the_phone_goes_until_a_repetition_can_count() {
+		let counting = |cue| Counter::Counting {
+			count: 0,
+			best: 0,
+			cue,
+		};
+		for (counter, helps) in [
+			(Counter::Loading, true),
+			(counting(MovementCue::StepIntoFrame), true),
+			(counting(MovementCue::GetIntoPosition), true),
+			(counting(MovementCue::Perform), false),
+			(Counter::Unavailable, false),
+		] {
+			let ui = crate::partner_test::tester(move || {
+				coaching_panel(
+					Target {
+						kind: ActionMovementKind::PressUps,
+						repetitions: 5,
+					},
+					counter,
+				)
+			});
+			assert_eq!(
+				ui.tree()
+					.contains("Side view · set the phone low, near the floor"),
+				helps,
+				"{counter:?}"
+			);
+		}
 	}
 
 	#[test]

@@ -128,6 +128,7 @@ pub use attest::register_app_attest_key;
 pub use attest::update_device_check;
 pub use catalogue::get_action;
 pub use catalogue::get_draft;
+pub use catalogue::get_proof_step;
 pub(crate) use catalogue::is_over;
 pub use catalogue::list_action_map;
 pub use catalogue::list_available_actions;
