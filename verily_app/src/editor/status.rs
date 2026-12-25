@@ -203,7 +203,7 @@ pub(super) mod tests {
 
 	use super::*;
 	use crate::model::{DraftSaved, DraftSchedule, ProofKind, ProofRule};
-	use crate::ops::{PublishAction, SaveAction};
+	use crate::ops::{PauseAction, PublishAction, SaveAction};
 	use crate::partner_test::button;
 	use crate::test_runtime::{install, settle};
 	use crate::wallet::{FUNDING, LinkFault, StepFault};
@@ -403,6 +403,54 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn a_safety_hold_is_not_repeated_once_the_action_has_moved_on() {
+		let held = "We're reviewing this action for safety, so it can't go live right now.";
+		let refused = || {
+			let mut screen = Screen::editing(action(DraftStatus::Paused));
+			screen.settle();
+			screen.press(PUBLISH);
+			server_answers::<PauseAction>(Err(refused("safetyHold")));
+			screen.press("Publish now");
+			screen.settle();
+			assert_eq!(screen.shows(held), 1);
+			screen
+		};
+		// It was published from the hub, and then paused again.
+		let mut screen = refused();
+		for status in [DraftStatus::Live, DraftStatus::Paused] {
+			screen.later(action(status));
+			assert_eq!(screen.shows(held), 0, "{status:?}");
+		}
+		// The same, while this page was out of sight.
+		let mut screen = refused();
+		screen.navigation.navigate(Route::Create);
+		screen.ui.pump();
+		screen.navigation.navigate(EditAction {
+			action: "river".into(),
+		});
+		screen.ui.pump();
+		assert_eq!(screen.buttons(&[PUBLISH]), [1]);
+		assert_eq!(screen.shows(held), 0);
+	}
+
+	#[test]
+	fn a_fixed_form_whose_app_is_off_says_what_to_do_about_it() {
+		let off = "The App that confirms this action is turned off or has no webhook \
+			address. Check it under Your Apps, or post a new action with another App.";
+		let choose = "Choose the App that confirms this.";
+		for draft in [rewarded(DraftFunding::Locked), action(DraftStatus::Paused)] {
+			let mut screen = Screen::editing(draft);
+			screen.settle();
+			screen.press(PUBLISH);
+			server_answers::<PublishAction>(Err(refused("appUnavailable")));
+			server_answers::<PauseAction>(Err(refused("appUnavailable")));
+			screen.press("Publish now");
+			screen.settle();
+			assert_eq!([screen.shows(off), screen.shows(choose)], [1, 0]);
+		}
+	}
+
+	#[test]
 	fn a_finished_action_can_only_be_seen() {
 		let screen = Screen::editing(action(DraftStatus::Completed));
 		assert_eq!(screen.buttons(&[SAVE, PUBLISH, PAUSE, VIEW]), [0, 0, 0, 1]);
@@ -526,6 +574,20 @@ pub(super) mod tests {
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows(CONFIRM), 1);
 		assert_eq!(screen.shows(L10n::new(&[]).editor_fund_first()), 0);
+	}
+
+	#[test]
+	fn publishing_stands_out_once_there_is_nothing_left_to_save() {
+		let fills = |funding| {
+			let screen = Screen::editing(rewarded(funding));
+			[SAVE, PUBLISH].map(|name| screen.ui.find(&button(name)).unwrap().props.background)
+		};
+		let [main, quiet] = fills(DraftFunding::Editable);
+		assert_ne!(main, quiet);
+		assert_eq!(fills(DraftFunding::AwaitingFunding), [main, quiet]);
+		for funding in [DraftFunding::Locked, DraftFunding::Ended] {
+			assert_eq!(fills(funding), [quiet, main], "{funding:?}");
+		}
 	}
 
 	const WITH: &str = "It goes live with its reward.";
@@ -913,6 +975,35 @@ pub(super) mod tests {
 		screen.settle();
 		assert_eq!(screen.shows(CHANGED), 1);
 		assert_eq!(screen.title(), "Film the river");
+	}
+
+	#[test]
+	fn what_the_buttons_said_goes_when_the_action_moved_on_elsewhere() {
+		let l10n = L10n::new(&[]);
+		let save_first = l10n.editor_save_before_publishing();
+		for later in [
+			elsewhere(DraftStatus::Live),
+			rewarded(DraftFunding::AwaitingFunding),
+			rewarded(DraftFunding::Locked),
+		] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.type_title("Film the river");
+			screen.press(PUBLISH);
+			// It can still be saved, so that's still what to do.
+			screen.later(action(DraftStatus::Draft));
+			assert_eq!([screen.shows(CHANGED), screen.shows(save_first)], [0, 1]);
+
+			screen.later(later.clone());
+			assert_eq!([screen.shows(CHANGED), screen.shows(save_first)], [1, 0]);
+
+			// The form still answers a tap, whenever the action is read again.
+			let app = Finder::aria_role(Role::Checkbox, l10n.do_proof_app());
+			screen.ui.tap(&app).unwrap();
+			screen.later(later);
+			assert_eq!(screen.shows(CHANGED), 1);
+			assert_eq!(screen.shows(l10n.editor_proof_phone_only()), 1);
+			assert_eq!(screen.title(), "Film the river");
+		}
 	}
 
 	#[test]

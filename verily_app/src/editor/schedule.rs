@@ -28,7 +28,7 @@ use crate::theme;
 /// The most times one reward can be paid.
 const MAX_PAYOUTS: i64 = RewardTermsDraft::MAX_PAYOUTS as i64;
 /// The most times one person can win it.
-const MAX_WINS: i64 = 365;
+const MAX_WINS: i64 = RewardTermsDraft::MAX_WINS_PER_ACCOUNT;
 
 #[derive(Clone, Copy)]
 pub(super) struct Schedule {
@@ -374,6 +374,34 @@ mod tests {
 			assert!(editor.locked());
 			assert!(!editor.can_fund("2.5"));
 		});
+	}
+
+	#[test]
+	fn the_limits_people_read_are_the_ones_that_count() {
+		let l10n = crate::l10n::L10n::new(&[]);
+		for (says, limit) in [
+			(
+				l10n.editor_reward_amount_too_large(),
+				format!(
+					"at most {} USDC",
+					RewardTermsDraft::MAX_AMOUNT_PER_PAYOUT_ATOMS / 1_000_000
+				),
+			),
+			(
+				l10n.editor_reward_max_payouts_invalid(),
+				format!("1 and {MAX_PAYOUTS} payouts"),
+			),
+			(
+				l10n.editor_refund_range(),
+				format!(
+					"{} to {} days",
+					RewardTermsDraft::MIN_REFUND_DELAY_DAYS,
+					RewardTermsDraft::MAX_REFUND_DELAY_DAYS
+				),
+			),
+		] {
+			assert!(says.replace(',', "").contains(&limit), "{says} {limit}");
+		}
 	}
 
 	#[test]
