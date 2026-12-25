@@ -20,8 +20,8 @@ use verily_shared::RewardPoolStatus;
 use crate::schema::Attempt;
 use crate::serve::db;
 
-/// Attempts at `creator`'s actions, or at one of them, counted by action. An
-/// action nobody else has started has no entry.
+/// Attempts at these of `creator`'s actions, counted by action. An action
+/// nobody else has started has no entry.
 ///
 /// Policies give creators no access to attempts, and raw SQL skips policies.
 /// So the query itself keeps to `creator`'s own actions, and no attempt leaves
@@ -30,24 +30,31 @@ use crate::serve::db;
 pub(super) async fn counts(
 	connection: &impl Read,
 	creator: Id<AuthAccount>,
-	action: Option<Id<ActionRow>>,
+	actions: impl IntoIterator<Item = Id<ActionRow>>,
 ) -> rpc::Result<HashMap<Uuid, ActionUptake>> {
 	let mut args = vec![Value::Uuid(creator.uuid())];
-	let one = if let Some(action) = action {
-		args.push(Value::Uuid(action.uuid()));
-		"AND a.id = $2"
-	} else {
-		""
-	};
+	args.extend(actions.into_iter().map(|action| Value::Uuid(action.uuid())));
+	if args.len() == 1 {
+		return Ok(HashMap::new());
+	}
+	let listed = (2..=args.len())
+		.map(|n| format!("${n}"))
+		.collect::<Vec<_>>()
+		.join(", ");
+	// Counted first and joined last, so Postgres reads the attempts in one go.
+	// Joined first, it expects a few rows, and once it keeps one plan for every
+	// creator, it fetches a big creator's attempts action by action.
 	let rows = Statement::new(
 		format!(
-			"SELECT t.action_id, COUNT(DISTINCT t.participant_id),
-			 COUNT(*) FILTER (WHERE t.status IN ('verifying', 'pending_review')),
-			 COUNT(*) FILTER (WHERE t.status = 'verified'),
-			 COUNT(*) FILTER (WHERE t.status = 'rejected')
-			 FROM actions a JOIN attempts t ON t.action_id = a.id
-			 WHERE a.creator_id = $1 AND t.participant_id <> $1 {one}
-			 GROUP BY t.action_id"
+			"SELECT counted.* FROM (
+			 SELECT action_id, COUNT(DISTINCT participant_id),
+			 COUNT(*) FILTER (WHERE status IN ('verifying', 'pending_review')),
+			 COUNT(*) FILTER (WHERE status = 'verified'),
+			 COUNT(*) FILTER (WHERE status = 'rejected')
+			 FROM attempts WHERE participant_id <> $1 AND action_id IN ({listed})
+			 GROUP BY action_id
+			 ) counted JOIN actions a ON a.id = counted.action_id
+			 WHERE a.creator_id = $1"
 		),
 		args,
 	)
