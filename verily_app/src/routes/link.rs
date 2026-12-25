@@ -2,6 +2,7 @@
 
 use leptoskit::auth::client::use_auth;
 use leptoskit::component;
+use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
@@ -11,6 +12,7 @@ use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::QueryScope;
 use leptoskit::query::use_query_in;
 use leptoskit::reactive::Executor;
+use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::CallOptions;
 use leptoskit::rpc::client::call;
@@ -118,8 +120,45 @@ fn invalid() -> Element {
 enum Decision {
 	Ready,
 	Pending,
-	Returned,
+	/// The App opened; whether the person agreed to link.
+	Returned(bool),
+	/// The answer may not have arrived. Sending it again is safe, because each
+	/// one brings its own code.
 	Failed,
+	/// The answer arrived and the App didn't open.
+	OpenFailed,
+	/// Too many links with this App in the last hour.
+	RateLimited,
+	/// The App was switched off meanwhile.
+	Unavailable,
+	/// The link itself no longer works.
+	Invalid,
+}
+
+impl Decision {
+	fn refused(error: &FnError) -> Self {
+		match error.message() {
+			"tooManyLinks" => Self::RateLimited,
+			"appInactive" => Self::Unavailable,
+			_ if never_works(error) => Self::Invalid,
+			_ => Self::Failed,
+		}
+	}
+}
+
+/// Whether the server turned the link itself down. Anything else, such as a
+/// lost connection, can still pass.
+fn never_works(error: &FnError) -> bool {
+	matches!(
+		error.message(),
+		"notFound"
+			| "invalidId"
+			| "invalidRequest"
+			| "redirectUriNotAllowed"
+			| "appInactive"
+			| "accountClosed"
+			| "accountUnavailable"
+	)
 }
 
 fn decision() -> leptoskit::prelude::RwSignal<Decision> {
@@ -136,10 +175,9 @@ fn consent(
 	let status = decision();
 	let visit = crate::partner_visit_active();
 	match status.get() {
-		Decision::Failed => return invalid(),
-		Decision::Returned => return chrome::Body(l10n.app_link_returning()),
+		Decision::Invalid => return invalid(),
 		Decision::Pending => return chrome::Loading(l10n.app_link_returning()),
-		Decision::Ready => {}
+		_ => {}
 	}
 	// Keep the opaque request out of persisted query snapshots.
 	let client = leptoskit::query::use_query_client();
@@ -152,8 +190,17 @@ fn consent(
 		)
 	})
 	.get();
-	if details.is_error() {
-		return invalid();
+	if let Some(error) = details.error() {
+		if never_works(&error) {
+			return invalid();
+		}
+		return chrome::Failed(
+			l10n.app_link_load_failed_title(),
+			l10n.dialog_retry(),
+			move || {
+				details.refetch();
+			},
+		);
 	}
 	let Some(view) = details.data() else {
 		return chrome::Loading(l10n.app_link_loading());
@@ -165,13 +212,24 @@ fn consent(
 	{
 		return invalid();
 	}
+	if let Some(outcome) = outcome(status.get(), &view.app_name) {
+		return outcome;
+	}
+	let notice = match status.get() {
+		Decision::Failed => Some(l10n.error_generic().to_owned()),
+		Decision::OpenFailed => Some(l10n.verify_request_open_failed(&view.app_name)),
+		_ => None,
+	};
 	let nav = navigation.clone();
 	let expected = Route::Link(route.clone());
 	let shown = view.clone();
-	choices(&view, move |approve| {
+	let choices = choices(&view, move |approve| {
 		if visit.try_get() != Some(true)
 			|| nav.current() != expected
-			|| status.try_get() != Some(Decision::Ready)
+			|| !matches!(
+				status.try_get(),
+				Some(Decision::Ready | Decision::Failed | Decision::OpenFailed)
+			)
 			|| !partner_return::current(&client, Some(&shown.session_id))
 		{
 			return;
@@ -201,19 +259,59 @@ fn consent(
 			if !active() {
 				return;
 			}
-			let opened = match response {
-				Ok(reply) => partner_return::Consent(&shown, approve).open(reply).await,
-				Err(_) => false,
+			let next = match response {
+				Ok(reply) => {
+					if partner_return::Consent(&shown, approve).open(reply).await {
+						Decision::Returned(approve)
+					} else {
+						Decision::OpenFailed
+					}
+				}
+				Err(error) => {
+					// The App may have a new name. Show that before asking again.
+					if error.message() == "appChanged" {
+						details.refetch();
+					}
+					Decision::refused(&error)
+				}
 			};
 			if active() {
-				status.set(if opened {
-					Decision::Returned
-				} else {
-					Decision::Failed
-				});
+				status.set(next);
 			}
 		});
-	})
+	});
+	View()
+		.class(theme::STACK)
+		.children(notice.map(|message| chrome::Body(message).role(AriaRole::Alert)))
+		.child(choices)
+}
+
+/// What an answer came to, once there is nothing left to choose.
+fn outcome(decision: Decision, app: &str) -> Option<Element> {
+	let l10n = use_l10n();
+	let (title, body) = match decision {
+		// The App still has to finish the link, so this doesn't say it's done.
+		Decision::Returned(true) => (l10n.verify_request_returning_title(app), None),
+		Decision::Returned(false) => (
+			l10n.app_link_declined_title().to_owned(),
+			Some(l10n.app_link_declined_body(app)),
+		),
+		Decision::RateLimited => (
+			l10n.app_link_rate_limited_title().to_owned(),
+			Some(l10n.app_link_rate_limited_body(app)),
+		),
+		Decision::Unavailable => (
+			l10n.verify_request_app_unavailable_title(app),
+			Some(l10n.app_link_unavailable_body().to_owned()),
+		),
+		_ => return None,
+	};
+	Some(chrome::Card(
+		857,
+		Fragment::new()
+			.with(chrome::Title(title))
+			.with(body.map(chrome::Body)),
+	))
 }
 
 fn choices(view: &AppLinkView, answer: impl Fn(bool) + Clone + Send + Sync + 'static) -> Element {
@@ -226,7 +324,11 @@ fn choices(view: &AppLinkView, answer: impl Fn(bool) + Clone + Send + Sync + 'st
 			View()
 				.class(theme::STACK)
 				.child(chrome::Title(l10n.app_link_asks(name)))
-				.child(chrome::Body(l10n.app_link_how(name)))
+				.child(chrome::Body(if view.already_linked {
+					l10n.app_link_already_linked(name)
+				} else {
+					l10n.app_link_how(name)
+				}))
 				.child(chrome::Body(l10n.app_link_shares_subject(name)))
 				.child(chrome::Muted(l10n.app_link_shares_nothing_else()))
 				.child(chrome::Label(l10n.app_link_destination()))
@@ -310,6 +412,7 @@ mod tests {
 		let request = link.request().unwrap();
 		assert_eq!(request.redirect_uri, uri);
 		let view = AppLinkView {
+			already_linked: false,
 			app_id: "private-app-id".into(),
 			app_name: "Hiker".into(),
 			redirect_uri: request.redirect_uri,
@@ -329,6 +432,73 @@ mod tests {
 		};
 		let json = serde_json::to_value(decision).unwrap();
 		assert_eq!(json["request"]["redirect_uri"], uri);
+	}
+
+	#[test]
+	fn a_lost_connection_never_reads_as_a_broken_link() {
+		for error in [
+			FnError::Network("offline".into()),
+			FnError::Decode("cut off".into()),
+			FnError::Server("internal".into()),
+		] {
+			assert!(!never_works(&error));
+			assert!(Decision::refused(&error) == Decision::Failed);
+		}
+		for code in ["notFound", "accountUnavailable"] {
+			assert!(Decision::refused(&FnError::Server(code.into())) == Decision::Invalid);
+		}
+		for code in ["invalidRequest", "redirectUriNotAllowed"] {
+			let error = FnError::Invalid(code.into());
+			assert!(never_works(&error));
+			assert!(Decision::refused(&error) == Decision::Invalid);
+		}
+	}
+
+	#[test]
+	fn an_answer_says_what_it_came_to() {
+		let refused = |code: &str| Decision::refused(&FnError::Server(code.into()));
+		for (decision, words) in [
+			(Decision::Returned(true), "Returning you to Hiker"),
+			(
+				Decision::Returned(false),
+				"Hiker wasn't linked. Nothing was shared.",
+			),
+			(
+				refused("tooManyLinks"),
+				"You've tried to link with Hiker many times. Try again later.",
+			),
+			(refused("appInactive"), "Hiker isn't available"),
+		] {
+			let ui = tester(move || outcome(decision, "Hiker").unwrap());
+			assert!(ui.tree().contains(words), "{words}");
+			assert!(!ui.tree().contains("is linked"));
+		}
+		let _ui = tester(|| {
+			for decision in [Decision::Ready, Decision::Failed, Decision::OpenFailed] {
+				assert!(outcome(decision, "Hiker").is_none());
+			}
+			chrome::Body("done")
+		});
+	}
+
+	#[test]
+	fn someone_who_linked_before_is_told_so() {
+		for (already_linked, words) in [
+			(true, "You've linked Hiker before"),
+			(false, "Once linked, Hiker can tell Verily"),
+		] {
+			let view = AppLinkView {
+				already_linked,
+				app_id: "private-app-id".into(),
+				app_name: "Hiker".into(),
+				redirect_uri: "https://hiker.example/return".into(),
+				state: None,
+				session_id: "session-id".into(),
+			};
+			let ui = tester(move || choices(&view, |_| {}));
+			assert!(ui.tree().contains(words));
+			ui.find(&button("Link Hiker")).unwrap();
+		}
 	}
 
 	#[test]
@@ -359,6 +529,7 @@ mod tests {
 				let seen = seen.clone();
 				choices(
 					&AppLinkView {
+						already_linked: false,
 						app_id: "private-app-id".into(),
 						app_name: "Hiker".into(),
 						redirect_uri: "https://hiker.example/return?from=here".into(),

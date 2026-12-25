@@ -1728,6 +1728,10 @@ pub struct VerificationRequestCapture {
 	/// The optional check-in, until it is sent. It comes first, because the
 	/// attempt can settle as soon as the proof is in.
 	pub place: Option<String>,
+	/// The check-in was sent from outside the place. The App will see that,
+	/// and the proof itself still counts.
+	#[serde(default)]
+	pub outside_place: bool,
 	pub proof: String,
 }
 
@@ -1786,6 +1790,9 @@ pub struct AppLinkView {
 	pub redirect_uri: String,
 	pub state: Option<String>,
 	pub session_id: String,
+	/// The App already knows this person, from an earlier link.
+	#[serde(default)]
+	pub already_linked: bool,
 }
 
 /// A single navigation. The address may contain a one-time code.

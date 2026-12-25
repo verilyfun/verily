@@ -6479,6 +6479,14 @@
   "@appLinkLoadFailedTitle": {
     "description": "A generic failure while loading a link request; can be retried."
   },
+  "appLinkUnavailableBody": "It can't link accounts at the moment. Nothing was shared.",
+  "@appLinkUnavailableBody": {
+    "description": "Under 'Slopper isn't available': the App was switched off after the page opened."
+  },
+  "appLinkRateLimitedTitle": "Too many tries for now",
+  "@appLinkRateLimitedTitle": {
+    "description": "The person asked the same App for a link many times in an hour."
+  },
   "appLinkRateLimitedBody": "You've tried to link with {app} many times. Try again later.",
   "@appLinkRateLimitedBody": {
     "description": "Too many link attempts.",
