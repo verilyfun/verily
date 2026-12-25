@@ -12,11 +12,11 @@ use uuid::Uuid;
 use verily_rewards::config::{DEVNET_USDC_MINT, MAINNET_USDC_MINT};
 use verily_rewards::decide::{DecodedEscrow, encode_escrow, escrow_address};
 use verily_rewards::gateway::{PlantedGateway, RawAccount};
-use verily_rewards::schema::{ActionRow, RewardPoolRow};
+use verily_rewards::schema::{ActionRow, RewardPayoutRow, RewardPoolRow};
 use verily_rewards::store::{
-	RewardsError, confirm_funding, create_action, create_wallet_challenge, end_early,
-	link_payout_wallet, prepare_funding, publish_action, release_payout, reserve_payout,
-	reward_pool,
+	CreatorEscrow, EscrowStage, RewardsError, confirm_close, confirm_funding, create_action,
+	create_wallet_challenge, creator_escrow_status, end_early, link_payout_wallet, opportunity,
+	prepare_close, prepare_funding, publish_action, release_payout, reserve_payout, reward_pool,
 };
 use verily_rewards::{Gateway, ReleaseCode, ReleaseOutcome, Rewards, RunMode};
 use verily_shared::{
@@ -206,6 +206,11 @@ async fn a_publish_happens_once_and_only_from_a_draft_or_a_pause() {
 	let resumed = stored(&db).await;
 	assert_eq!((resumed.status.as_str(), resumed.revision), ("active", 3));
 	assert_eq!(resumed.published_at, live.published_at);
+	// This one read a version that others have replaced since.
+	assert!(matches!(
+		publish_action(&db, &rewards, creator, created.id, created.revision).await,
+		Err(RewardsError::Conflict("revisionConflict"))
+	));
 
 	let completed = force_status(&db, "completed").await;
 	assert!(matches!(
@@ -291,6 +296,31 @@ async fn linking_a_wallet_checks_the_signature_and_does_not_fund_anything() {
 	);
 }
 
+/// The planted chain, for what a test does to it.
+fn chain(rewards: &Rewards) -> &PlantedGateway {
+	let Gateway::Planted(planted) = &rewards.gateway else {
+		panic!("the test gateway is planted");
+	};
+	planted
+}
+
+/// The pool's escrow and its vault.
+fn accounts(rewards: &Rewards, pool: &verily_shared::RewardPoolView) -> (Address, Address) {
+	let escrow: Address = pool.escrow_address.clone().unwrap().parse().unwrap();
+	(escrow, token_account(escrow, rewards.mint_address()))
+}
+
+fn token_account(owner: Address, mint: Address) -> Address {
+	AssociatedTokenSeeds {
+		owner,
+		token_program: TOKEN_PROGRAM,
+		mint,
+	}
+	.find()
+	.unwrap()
+	.address()
+}
+
 fn plant(rewards: &Rewards, pool: &verily_shared::RewardPoolView, creator: Address) {
 	plant_with_releases(rewards, pool, creator, 0);
 }
@@ -301,24 +331,14 @@ fn plant_with_releases(
 	creator: Address,
 	bits: u8,
 ) {
-	let Gateway::Planted(planted) = &rewards.gateway else {
-		panic!("the test gateway is planted");
-	};
+	let planted = chain(rewards);
 	let program = rewards.program_id();
 	let mint = rewards.mint_address();
 	let arbiter = rewards.arbiter_address().unwrap();
-	let escrow: Address = pool.escrow_address.clone().unwrap().parse().unwrap();
+	let (escrow, vault) = accounts(rewards, pool);
 	let pool_id = *pool.pool_id.as_bytes();
 	let (derived, bump) = escrow_address(&program, &creator, &pool_id).unwrap();
 	assert_eq!(derived, escrow);
-	let vault = AssociatedTokenSeeds {
-		owner: escrow,
-		token_program: TOKEN_PROGRAM,
-		mint,
-	}
-	.find()
-	.unwrap()
-	.address();
 	let delay = u32::try_from((pool.refund_after - pool.expires_at).num_seconds()).unwrap();
 	let mut released = [0; 256];
 	released[0] = bits;
@@ -340,9 +360,8 @@ fn plant_with_releases(
 	let mut vault_data = vec![0u8; 165];
 	vault_data[0..32].copy_from_slice(mint.as_bytes());
 	vault_data[32..64].copy_from_slice(escrow.as_bytes());
-	vault_data[64..72].copy_from_slice(
-		&(decoded.amount_per_payout * u64::from(decoded.max_payouts)).to_le_bytes(),
-	);
+	let unpaid = u64::from(decoded.max_payouts - decoded.released_count);
+	vault_data[64..72].copy_from_slice(&(decoded.amount_per_payout * unpaid).to_le_bytes());
 	vault_data[108] = 1;
 	planted.insert(
 		escrow,
@@ -497,28 +516,26 @@ async fn requirement_ids_survive_a_save_and_an_unfunded_reward_is_the_creators_a
 	);
 }
 
-/// The single instruction a base64 creator transaction carries, with its
-/// account positions resolved to addresses.
+/// One instruction of a base64 creator transaction, with its account positions
+/// resolved to addresses.
 struct CreatorInstruction {
 	program: Address,
 	accounts: Vec<Address>,
 	data: Vec<u8>,
 }
 
-fn decode_creator_transaction(wire: &str) -> (Transaction, CreatorInstruction) {
+fn decode_creator_transaction(wire: &str) -> (Transaction, Vec<CreatorInstruction>) {
 	use base64::Engine;
 
 	let bytes = base64::engine::general_purpose::STANDARD
 		.decode(wire)
 		.expect("base64 wire transaction");
 	let tx = Transaction::decode(&bytes).expect("v0 transaction packet");
-	let decoded = {
-		let instruction = tx
-			.message()
-			.instructions()
-			.first()
-			.expect("one instruction");
-		CreatorInstruction {
+	let decoded = tx
+		.message()
+		.instructions()
+		.iter()
+		.map(|instruction| CreatorInstruction {
 			program: tx.message().static_accounts()[usize::from(instruction.program_index())],
 			accounts: instruction
 				.accounts()
@@ -526,8 +543,8 @@ fn decode_creator_transaction(wire: &str) -> (Transaction, CreatorInstruction) {
 				.map(|index| tx.message().static_accounts()[usize::from(*index)])
 				.collect(),
 			data: instruction.data().to_vec(),
-		}
-	};
+		})
+		.collect();
 	(tx, decoded)
 }
 
@@ -544,7 +561,10 @@ async fn funding_and_ending_carry_the_creator_signer_and_the_program_accounts() 
 	let plan = prepare_funding(&db, &rewards, creator, created.id, &wallet.to_string())
 		.await
 		.unwrap();
-	let (tx, instruction) = decode_creator_transaction(&plan.unsigned_transaction);
+	let (tx, instructions) = decode_creator_transaction(&plan.unsigned_transaction);
+	let [instruction] = instructions.as_slice() else {
+		panic!("one instruction");
+	};
 	assert_eq!(tx.message().version(), Version::V0);
 	assert_eq!(tx.message().signers(), core::slice::from_ref(&wallet));
 	assert_eq!(tx.signatures().len(), 1);
@@ -553,22 +573,8 @@ async fn funding_and_ending_carry_the_creator_signer_and_the_program_accounts() 
 
 	let escrow: Address = plan.escrow_address.parse().unwrap();
 	let mint = rewards.mint_address();
-	let vault = AssociatedTokenSeeds {
-		owner: escrow,
-		token_program: TOKEN_PROGRAM,
-		mint,
-	}
-	.find()
-	.unwrap()
-	.address();
-	let creator_token = AssociatedTokenSeeds {
-		owner: wallet,
-		token_program: TOKEN_PROGRAM,
-		mint,
-	}
-	.find()
-	.unwrap()
-	.address();
+	let vault = token_account(escrow, mint);
+	let creator_token = token_account(wallet, mint);
 	assert_eq!(
 		instruction.accounts,
 		vec![
@@ -582,7 +588,7 @@ async fn funding_and_ending_carry_the_creator_signer_and_the_program_accounts() 
 			SYSTEM_PROGRAM,
 		]
 	);
-	let data = instruction.data;
+	let data = &instruction.data;
 	assert_eq!(data.len(), 71);
 	assert_eq!(data[0], verily_rewards::chain::OPEN_ESCROW_DISCRIMINATOR);
 	assert_eq!(&data[1..17], &plan.pool_id.as_bytes()[..]);
@@ -618,7 +624,10 @@ async fn funding_and_ending_carry_the_creator_signer_and_the_program_accounts() 
 		.unwrap();
 
 	let ended = end_early(&db, &rewards, creator, created.id).await.unwrap();
-	let (tx, instruction) = decode_creator_transaction(&ended.unsigned_transaction);
+	let (tx, instructions) = decode_creator_transaction(&ended.unsigned_transaction);
+	let [instruction] = instructions.as_slice() else {
+		panic!("one instruction");
+	};
 	assert_eq!(tx.message().signers(), core::slice::from_ref(&wallet));
 	assert!(tx.signatures().iter().all(Option::is_none));
 	assert_eq!(instruction.program, rewards.program_id());
@@ -632,15 +641,6 @@ async fn funding_and_ending_carry_the_creator_signer_and_the_program_accounts() 
 	let pool = reward_pool(&db, creator, created.id).await.unwrap();
 	assert_eq!(pool.status, RewardPoolStatus::Ended);
 	assert_eq!(pool.expires_at.timestamp(), ended.expires_at.timestamp());
-	assert!(end_early(&db, &rewards, creator, created.id).await.is_err());
-	assert_eq!(
-		reward_pool(&db, creator, created.id)
-			.await
-			.unwrap()
-			.expires_at
-			.timestamp(),
-		ended.expires_at.timestamp()
-	);
 }
 
 #[tokio::test]
@@ -928,6 +928,822 @@ async fn nothing_is_released_once_either_refund_date_has_passed() {
 		);
 		let stored = reward_pool(&db, pool.creator, pool.action).await.unwrap();
 		assert_eq!(stored.payouts_released, 0);
+	}
+}
+
+impl Payable {
+	/// The stored pool and its payouts, whole, to show what a call changed.
+	async fn rows(&self, db: &Db) -> String {
+		let pool = RewardPoolRow::query().all(db).await.unwrap();
+		let payouts = RewardPayoutRow::query().all(db).await.unwrap();
+		format!("{pool:?} {payouts:?}")
+	}
+
+	async fn payout_status(&self, db: &Db, payout: Uuid) -> String {
+		RewardPayoutRow::get(db, leptoskit_db::Id::from_uuid(payout))
+			.await
+			.unwrap()
+			.status
+	}
+
+	async fn set_payout(&self, db: &Db, payout: Uuid, status: RewardPayoutStatus) {
+		let mut row = RewardPayoutRow::get(db, leptoskit_db::Id::from_uuid(payout))
+			.await
+			.unwrap();
+		row.status = serde_json::to_value(status)
+			.unwrap()
+			.as_str()
+			.unwrap()
+			.to_owned();
+		row.save(db).await.unwrap();
+	}
+
+	/// The creator's `CloseEscrow` is finalized.
+	fn close_on_chain(&self, rewards: &Rewards) {
+		let (escrow, vault) = accounts(rewards, &self.funded);
+		chain(rewards).remove(&escrow);
+		chain(rewards).remove(&vault);
+	}
+
+	async fn escrow(&self, db: &Db, rewards: &Rewards) -> CreatorEscrow {
+		creator_escrow_status(db, rewards, self.creator, self.action)
+			.await
+			.unwrap()
+	}
+}
+
+/// The refusal a reward operation gave.
+fn refusal<T: std::fmt::Debug>(result: Result<T, RewardsError>) -> RewardProblem {
+	match result {
+		Err(RewardsError::Reward(problem)) => problem,
+		other => panic!("expected a refusal, got {other:?}"),
+	}
+}
+
+fn is_unavailable<T>(result: &Result<T, RewardsError>) -> bool {
+	matches!(result, Err(RewardsError::Unavailable))
+}
+
+#[tokio::test]
+async fn a_close_waits_for_the_escrows_own_date_on_the_clusters_clock() {
+	let wallet = Address::from_bytes(CREATOR_WALLET);
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	let refund = pool.funded.refund_after.timestamp();
+
+	// The stored date has passed, and the escrow's own has not.
+	pool.change(&db, |row| row.refund_after = Utc::now() - Duration::days(1))
+		.await;
+	chain(&rewards).set_time(refund - 1);
+	let before = pool.rows(&db).await;
+	assert_eq!(
+		refusal(prepare_close(&db, &rewards, pool.creator, pool.action).await),
+		RewardProblem::EscrowStillOpen
+	);
+	assert_eq!(pool.rows(&db).await, before);
+
+	// One second later the program allows it, and so does the server.
+	chain(&rewards).set_time(refund);
+	let plan = prepare_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	assert_eq!((plan.pool_id, plan.amount), (pool.funded.pool_id, 2_000));
+
+	let (tx, instructions) = decode_creator_transaction(&plan.unsigned_transaction);
+	assert_eq!(tx.message().signers(), core::slice::from_ref(&wallet));
+	assert_eq!(tx.message().static_accounts()[0], wallet);
+	assert!(tx.signatures().iter().all(Option::is_none));
+	let [create, close] = instructions.as_slice() else {
+		panic!("the creator's token account, then the close");
+	};
+	let mint = rewards.mint_address();
+	let (escrow, vault) = accounts(&rewards, &pool.funded);
+	let creator_token = token_account(wallet, mint);
+	assert_eq!(create.program, ASSOCIATED_TOKEN_PROGRAM);
+	assert_eq!(create.accounts[..3], [wallet, creator_token, wallet]);
+	assert_eq!(close.program, rewards.program_id());
+	assert_eq!(
+		close.accounts,
+		[wallet, escrow, vault, creator_token, mint, TOKEN_PROGRAM]
+	);
+
+	// Asking for the transaction closes nothing, and it can be asked for again.
+	let stored = reward_pool(&db, pool.creator, pool.action).await.unwrap();
+	assert_eq!(stored.status, RewardPoolStatus::Funded);
+	let again = prepare_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	assert_eq!(again.unsigned_transaction, plan.unsigned_transaction);
+}
+
+#[tokio::test]
+async fn an_escrow_ended_on_chain_closes_by_its_earlier_date() {
+	let wallet = Address::from_bytes(CREATOR_WALLET);
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	let ended = pool.ended_on_chain(Utc::now());
+	plant(&rewards, &ended, wallet);
+	let refund = ended.refund_after.timestamp();
+	assert!(refund < pool.funded.refund_after.timestamp());
+
+	chain(&rewards).set_time(refund - 1);
+	assert_eq!(
+		refusal(prepare_close(&db, &rewards, pool.creator, pool.action).await),
+		RewardProblem::EscrowStillOpen
+	);
+	chain(&rewards).set_time(refund);
+	prepare_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+
+	// The server takes the escrow's dates, so it stops offering the reward.
+	let stored = reward_pool(&db, pool.creator, pool.action).await.unwrap();
+	assert_eq!(stored.expires_at.timestamp(), ended.expires_at.timestamp());
+	assert_eq!(stored.refund_after.timestamp(), refund);
+	assert_eq!(
+		refusal(
+			reserve_payout(
+				&db,
+				&rewards,
+				pool.funded.pool_id,
+				Uuid::new_v4(),
+				pool.account,
+				Utc::now() + Duration::hours(1),
+			)
+			.await
+		),
+		RewardProblem::PoolEnded
+	);
+}
+
+#[tokio::test]
+async fn a_fully_paid_escrow_closes_before_any_date() {
+	let wallet = Address::from_bytes(CREATOR_WALLET);
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	let first = pool.reserve(&db, &rewards).await;
+	let second = pool.reserve(&db, &rewards).await;
+	plant_with_releases(&rewards, &pool.funded, wallet, 0b01);
+	assert_eq!(
+		refusal(prepare_close(&db, &rewards, pool.creator, pool.action).await),
+		RewardProblem::EscrowStillOpen
+	);
+
+	plant_with_releases(&rewards, &pool.funded, wallet, 0b11);
+	let plan = prepare_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	assert_eq!(plan.amount, 0, "only the accounts' rent comes back");
+	for payout in [first, second] {
+		assert_eq!(pool.payout_status(&db, payout).await, "released");
+	}
+	let stored = reward_pool(&db, pool.creator, pool.action).await.unwrap();
+	assert_eq!((stored.payouts_reserved, stored.payouts_released), (2, 2));
+
+	pool.close_on_chain(&rewards);
+	chain(&rewards).set_time(Utc::now().timestamp() + 60);
+	let closed = confirm_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	assert_eq!(closed.status, RewardPoolStatus::Closed);
+}
+
+#[tokio::test]
+async fn a_close_is_recorded_only_once_the_finalized_chain_shows_it() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	let refund = pool.funded.refund_after.timestamp();
+	let confirm = || confirm_close(&db, &rewards, pool.creator, pool.action);
+
+	// The creator says they closed it, before and after they could have.
+	let before = pool.rows(&db).await;
+	for time in [refund - 1, refund] {
+		chain(&rewards).set_time(time);
+		assert_eq!(refusal(confirm().await), RewardProblem::EscrowNotClosed);
+	}
+	assert_eq!(pool.rows(&db).await, before);
+
+	// They signed, and the transaction is only confirmed.
+	prepare_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	let before = pool.rows(&db).await;
+	let (escrow, vault) = accounts(&rewards, &pool.funded);
+	chain(&rewards).remove_unfinalized(escrow);
+	chain(&rewards).remove_unfinalized(vault);
+	assert_eq!(refusal(confirm().await), RewardProblem::EscrowNotClosed);
+	assert_eq!(pool.rows(&db).await, before);
+
+	// Finalized, and the endpoint is down.
+	pool.close_on_chain(&rewards);
+	chain(&rewards).answer_only(Some(0));
+	assert!(is_unavailable(&confirm().await));
+	assert_eq!(pool.rows(&db).await, before);
+	chain(&rewards).answer_only(None);
+
+	let closed = confirm().await.unwrap();
+	assert_eq!(closed.status, RewardPoolStatus::Closed);
+
+	// The answer was lost and the creator asks again. The stored close is
+	// enough, so this needs no chain.
+	let after = pool.rows(&db).await;
+	chain(&rewards).answer_only(Some(0));
+	assert_eq!(confirm().await.unwrap(), closed);
+	assert_eq!(pool.rows(&db).await, after);
+	assert_eq!(
+		refusal(prepare_close(&db, &rewards, pool.creator, pool.action).await),
+		RewardProblem::EscrowClosed
+	);
+}
+
+#[tokio::test]
+async fn a_missing_escrow_is_not_a_closed_one_before_the_program_allows_a_close() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	pool.close_on_chain(&rewards);
+	let before = pool.rows(&db).await;
+	// A node that lost the account, or has not caught up with the funding.
+	for time in [
+		Utc::now() - Duration::days(1),
+		Utc::now(),
+		Utc::now() + Duration::days(2),
+	] {
+		chain(&rewards).set_time(time.timestamp());
+		assert!(is_unavailable(
+			&confirm_close(&db, &rewards, pool.creator, pool.action).await
+		));
+		assert!(is_unavailable(
+			&prepare_close(&db, &rewards, pool.creator, pool.action).await
+		));
+		assert!(is_unavailable(
+			&creator_escrow_status(&db, &rewards, pool.creator, pool.action).await
+		));
+	}
+	assert_eq!(pool.rows(&db).await, before);
+}
+
+#[tokio::test]
+async fn an_escrow_on_another_network_is_never_taken_for_a_closed_one() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	pool.reserve(&db, &rewards).await;
+	// On this network the address is empty, late enough for a close. That is
+	// what a server sees after a move away from the escrow's own network.
+	pool.close_on_chain(&rewards);
+	chain(&rewards).set_time(pool.funded.refund_after.timestamp());
+	// One read is all a wrong answer would need.
+	chain(&rewards).answer_only(Some(1));
+	let home = ("devnet", DEVNET_USDC_MINT);
+	for status in ["funded", "ended"] {
+		for (cluster, mint) in [
+			("mainnet", MAINNET_USDC_MINT),
+			("mainnet", DEVNET_USDC_MINT),
+			("devnet", MAINNET_USDC_MINT),
+			("elsewhere", DEVNET_USDC_MINT),
+		] {
+			pool.change(&db, |row| {
+				assert_eq!((row.cluster.as_str(), row.mint.as_str()), home);
+				status.clone_into(&mut row.status);
+				cluster.clone_into(&mut row.cluster);
+				mint.clone_into(&mut row.mint);
+			})
+			.await;
+			let before = pool.rows(&db).await;
+			let what = format!("{status} on {cluster}, paying {mint}");
+			assert!(
+				is_unavailable(&confirm_close(&db, &rewards, pool.creator, pool.action).await),
+				"{what}"
+			);
+			assert!(
+				is_unavailable(&prepare_close(&db, &rewards, pool.creator, pool.action).await),
+				"{what}"
+			);
+			assert!(
+				is_unavailable(
+					&creator_escrow_status(&db, &rewards, pool.creator, pool.action).await
+				),
+				"{what}"
+			);
+			assert!(
+				is_unavailable(&end_early(&db, &rewards, pool.creator, pool.action).await),
+				"{what}"
+			);
+			assert_eq!(pool.rows(&db).await, before, "{what}");
+			pool.change(&db, |row| {
+				home.0.clone_into(&mut row.cluster);
+				home.1.clone_into(&mut row.mint);
+			})
+			.await;
+		}
+	}
+
+	// The one read is still there, and on the pool's own network it counts.
+	let closed = confirm_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	assert_eq!(closed.status, RewardPoolStatus::Closed);
+}
+
+#[tokio::test]
+async fn a_failed_read_changes_nothing_at_any_step() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	pool.reserve(&db, &rewards).await;
+	let chain = chain(&rewards);
+	let closed = Rewards::closed().unwrap();
+
+	// Ending for the first time reads only a blockhash.
+	let before = pool.rows(&db).await;
+	chain.answer_only(Some(0));
+	assert!(is_unavailable(
+		&end_early(&db, &rewards, pool.creator, pool.action).await
+	));
+	assert_eq!(pool.rows(&db).await, before);
+	chain.answer_only(None);
+	end_early(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+
+	// Ending again reads the escrow and then a blockhash.
+	let before = pool.rows(&db).await;
+	for reads in [0, 1] {
+		chain.answer_only(Some(reads));
+		assert!(is_unavailable(
+			&end_early(&db, &rewards, pool.creator, pool.action).await
+		));
+	}
+
+	// So does the close.
+	chain.set_time(pool.funded.refund_after.timestamp());
+	for reads in [0, 1] {
+		chain.answer_only(Some(reads));
+		assert!(is_unavailable(
+			&prepare_close(&db, &rewards, pool.creator, pool.action).await
+		));
+	}
+	chain.answer_only(Some(0));
+	assert!(is_unavailable(
+		&confirm_close(&db, &rewards, pool.creator, pool.action).await
+	));
+	assert!(is_unavailable(
+		&creator_escrow_status(&db, &rewards, pool.creator, pool.action).await
+	));
+
+	// A server with no chain at all.
+	chain.answer_only(None);
+	assert!(is_unavailable(
+		&prepare_close(&db, &closed, pool.creator, pool.action).await
+	));
+	assert!(is_unavailable(
+		&confirm_close(&db, &closed, pool.creator, pool.action).await
+	));
+	assert_eq!(pool.rows(&db).await, before);
+}
+
+#[tokio::test]
+async fn a_close_settles_every_payout_from_the_final_bitmap() {
+	let wallet = Address::from_bytes(CREATOR_WALLET);
+	// The last release of a payout landed on chain, and the server never heard;
+	// or it did not land, and the refund date closed it.
+	for status in [
+		RewardPayoutStatus::Reserved,
+		RewardPayoutStatus::AwaitingWallet,
+		RewardPayoutStatus::HeldForReview,
+		RewardPayoutStatus::Releasing,
+		RewardPayoutStatus::Failed,
+	] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let (rewards, pool) = payable(&db).await;
+		let paid = pool.reserve(&db, &rewards).await;
+		let unpaid = pool.reserve(&db, &rewards).await;
+		pool.set_payout(&db, paid, status).await;
+		pool.set_payout(&db, unpaid, status).await;
+		plant_with_releases(&rewards, &pool.funded, wallet, 0b01);
+		chain(&rewards).set_time(pool.funded.refund_after.timestamp());
+
+		let plan = prepare_close(&db, &rewards, pool.creator, pool.action)
+			.await
+			.unwrap();
+		assert_eq!(plan.amount, 1_000, "{status:?}");
+		// Asking twice settles once.
+		prepare_close(&db, &rewards, pool.creator, pool.action)
+			.await
+			.unwrap();
+		assert_eq!(
+			pool.payout_status(&db, paid).await,
+			"released",
+			"{status:?}"
+		);
+		assert_eq!(
+			pool.payout_status(&db, unpaid).await,
+			"expired",
+			"{status:?}"
+		);
+		let stored = reward_pool(&db, pool.creator, pool.action).await.unwrap();
+		assert_eq!((stored.payouts_reserved, stored.payouts_released), (2, 1));
+
+		// The sweep and the participant's own retry find nothing left to send.
+		assert!(matches!(
+			release_payout(&db, &rewards, unpaid).await,
+			Err(RewardsError::Conflict("payoutClosed"))
+		));
+
+		pool.close_on_chain(&rewards);
+		confirm_close(&db, &rewards, pool.creator, pool.action)
+			.await
+			.unwrap();
+		assert_eq!(pool.payout_status(&db, paid).await, "released");
+		assert_eq!(pool.payout_status(&db, unpaid).await, "expired");
+	}
+}
+
+#[tokio::test]
+async fn an_escrow_closed_without_the_server_expires_what_it_never_settled() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	let paid = pool.reserve(&db, &rewards).await;
+	let waiting = pool.reserve(&db, &rewards).await;
+	pool.set_payout(&db, paid, RewardPayoutStatus::Released)
+		.await;
+	pool.change(&db, |row| row.payouts_released = 1).await;
+
+	pool.close_on_chain(&rewards);
+	chain(&rewards).set_time(pool.funded.refund_after.timestamp());
+	let closed = confirm_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	assert_eq!(closed.status, RewardPoolStatus::Closed);
+	assert_eq!(closed.payouts_released, 1);
+	assert_eq!(pool.payout_status(&db, paid).await, "released");
+	assert_eq!(pool.payout_status(&db, waiting).await, "expired");
+}
+
+#[tokio::test]
+async fn a_closed_pool_reserves_releases_and_advertises_nothing() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	let attempt = Uuid::new_v4();
+	let reserve = |attempt| {
+		reserve_payout(
+			&db,
+			&rewards,
+			pool.funded.pool_id,
+			attempt,
+			pool.account,
+			Utc::now() - Duration::hours(1),
+		)
+	};
+	let payout = reserve(attempt).await.unwrap();
+	pool.close_on_chain(&rewards);
+	chain(&rewards).set_time(pool.funded.refund_after.timestamp());
+	confirm_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+
+	// The stored window is still open by the host's clock: the status alone
+	// has to stop all of it.
+	assert_eq!(
+		refusal(reserve(Uuid::new_v4()).await),
+		RewardProblem::PoolEnded
+	);
+	let retried = reserve(attempt).await.unwrap();
+	assert_eq!(retried.payout_index, payout.payout_index);
+	assert_eq!(retried.view.status, RewardPayoutStatus::Expired);
+	pool.set_payout(&db, payout.view.id, RewardPayoutStatus::Releasing)
+		.await;
+	assert!(matches!(
+		release_payout(&db, &rewards, payout.view.id).await,
+		Err(RewardsError::Conflict("payoutClosed"))
+	));
+	assert_eq!(
+		refusal(end_early(&db, &rewards, pool.creator, pool.action).await),
+		RewardProblem::PoolEnded
+	);
+	assert_eq!(
+		refusal(confirm_funding(&db, &rewards, pool.creator, pool.action, "again").await),
+		RewardProblem::PoolNotAwaitingFunding
+	);
+	assert!(matches!(
+		prepare_funding(
+			&db,
+			&rewards,
+			pool.creator,
+			pool.action,
+			&Address::from_bytes(CREATOR_WALLET).to_string()
+		)
+		.await,
+		Err(RewardsError::Authoring(
+			ActionAuthoringProblem::RewardTermsLocked
+		))
+	));
+
+	// The action itself can still go live, with nothing left to win.
+	let action = ActionRow::query().one(&db).await.unwrap();
+	publish_action(&db, &rewards, pool.creator, pool.action, action.revision)
+		.await
+		.unwrap();
+	let seen = opportunity(&db, &rewards, &action, pool.account)
+		.await
+		.unwrap()
+		.reward
+		.unwrap();
+	assert_eq!(seen.status, RewardPoolStatus::Closed);
+	// One of the two was reserved. Closing gives out no more and hides none.
+	assert_eq!(seen.payouts_remaining, 1);
+}
+
+#[tokio::test]
+async fn a_creator_who_did_not_sign_the_end_gets_it_again_and_nothing_moves() {
+	let wallet = Address::from_bytes(CREATOR_WALLET);
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	let end = || end_early(&db, &rewards, pool.creator, pool.action);
+	let first = end().await.unwrap();
+	assert_eq!(first.refund_after - first.expires_at, Duration::days(3));
+	let stored = pool.rows(&db).await;
+
+	let again = end().await.unwrap();
+	assert_eq!(again.unsigned_transaction, first.unsigned_transaction);
+	assert_eq!(
+		again.expires_at.timestamp_micros(),
+		first.expires_at.timestamp_micros()
+	);
+	assert!(again.refund_after >= first.refund_after);
+	assert_eq!(pool.rows(&db).await, stored);
+
+	// They signed it. There is nothing left to end.
+	plant(&rewards, &pool.ended_on_chain(Utc::now()), wallet);
+	assert_eq!(refusal(end().await), RewardProblem::PoolEnded);
+
+	// They never signed it, and the escrow ran to its own end.
+	plant(&rewards, &pool.funded, wallet);
+	chain(&rewards).set_time(pool.funded.expires_at.timestamp());
+	assert_eq!(refusal(end().await), RewardProblem::PoolEnded);
+	pool.close_on_chain(&rewards);
+	chain(&rewards).set_time(pool.funded.refund_after.timestamp());
+	assert_eq!(refusal(end().await), RewardProblem::PoolEnded);
+	assert_eq!(pool.rows(&db).await, stored);
+}
+
+#[tokio::test]
+async fn only_the_creator_reads_ends_or_closes_an_escrow() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	chain(&rewards).set_time(pool.funded.refund_after.timestamp());
+	let before = pool.rows(&db).await;
+	let not_found = |refused| assert!(matches!(refused, Some(RewardsError::NotFound)));
+	for stranger in [pool.account, Uuid::new_v4()] {
+		not_found(
+			creator_escrow_status(&db, &rewards, stranger, pool.action)
+				.await
+				.err(),
+		);
+		not_found(
+			prepare_close(&db, &rewards, stranger, pool.action)
+				.await
+				.err(),
+		);
+		not_found(
+			confirm_close(&db, &rewards, stranger, pool.action)
+				.await
+				.err(),
+		);
+		not_found(end_early(&db, &rewards, stranger, pool.action).await.err());
+	}
+	assert_eq!(pool.rows(&db).await, before);
+}
+
+#[tokio::test]
+async fn an_escrow_the_server_never_saw_funded_is_neither_open_nor_closed() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	pool.close_on_chain(&rewards);
+	chain(&rewards).set_time(pool.funded.refund_after.timestamp());
+	for (status, funded_at) in [
+		("draft", None),
+		("awaitingFunding", None),
+		("unknown", Some(Utc::now())),
+		("ended", None),
+	] {
+		pool.change(&db, |row| {
+			row.status = status.to_owned();
+			row.funded_at = funded_at;
+		})
+		.await;
+		let before = pool.rows(&db).await;
+		for refused in [
+			refusal(prepare_close(&db, &rewards, pool.creator, pool.action).await),
+			refusal(confirm_close(&db, &rewards, pool.creator, pool.action).await),
+		] {
+			assert_eq!(refused, RewardProblem::PoolNotFunded, "{status}");
+		}
+		assert_eq!(pool.rows(&db).await, before);
+	}
+}
+
+#[tokio::test]
+async fn a_new_arbiter_does_not_strand_the_creators_money() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	chain(&rewards).set_time(pool.funded.refund_after.timestamp());
+	let rewards = rewards.with_arbiter(Address::from_bytes([6; 32]));
+	prepare_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	pool.close_on_chain(&rewards);
+	confirm_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+}
+
+#[tokio::test]
+async fn a_stored_wallet_or_address_that_does_not_derive_is_refused() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	pool.close_on_chain(&rewards);
+	chain(&rewards).set_time(pool.funded.refund_after.timestamp());
+	let other = Address::from_bytes([8; 32]).to_string();
+	for wrong_wallet in [true, false] {
+		pool.change(&db, |row| {
+			row.creator_wallet = Some(Address::from_bytes(CREATOR_WALLET).to_string());
+			row.escrow_address.clone_from(&pool.funded.escrow_address);
+			if wrong_wallet {
+				row.creator_wallet = Some(other.clone());
+			} else {
+				row.escrow_address = Some(other.clone());
+			}
+		})
+		.await;
+		let before = pool.rows(&db).await;
+		assert_eq!(
+			refusal(confirm_close(&db, &rewards, pool.creator, pool.action).await),
+			RewardProblem::EscrowMismatch
+		);
+		assert_eq!(pool.rows(&db).await, before);
+	}
+}
+
+#[tokio::test]
+async fn the_creator_sees_where_their_escrow_stands() {
+	let wallet = Address::from_bytes(CREATOR_WALLET);
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	let seen = |escrow: CreatorEscrow| {
+		(
+			escrow.stage,
+			(escrow.in_escrow, escrow.owed, escrow.returning),
+			escrow.returnable_from.map(|from| from.timestamp()),
+		)
+	};
+	let refund = pool.funded.refund_after.timestamp();
+	assert_eq!(
+		seen(pool.escrow(&db, &rewards).await),
+		(EscrowStage::Running, (2_000, 0, 2_000), Some(refund))
+	);
+
+	let payout = pool.reserve(&db, &rewards).await;
+	for (status, owed) in [
+		(RewardPayoutStatus::Reserved, 1_000),
+		(RewardPayoutStatus::AwaitingWallet, 1_000),
+		(RewardPayoutStatus::HeldForReview, 1_000),
+		(RewardPayoutStatus::Releasing, 1_000),
+		// Recorded at `confirmed`, and still in the vault at `finalized`.
+		(RewardPayoutStatus::Released, 1_000),
+		// Someone can repair what stopped it, and it is tried again.
+		(RewardPayoutStatus::Failed, 1_000),
+		(RewardPayoutStatus::Expired, 0),
+	] {
+		pool.set_payout(&db, payout, status).await;
+		assert_eq!(
+			seen(pool.escrow(&db, &rewards).await),
+			(
+				EscrowStage::Running,
+				(2_000, owed, 2_000 - owed),
+				Some(refund)
+			),
+			"{status:?}"
+		);
+	}
+	pool.set_payout(&db, payout, RewardPayoutStatus::Released)
+		.await;
+	plant_with_releases(&rewards, &pool.funded, wallet, 0b01);
+	assert_eq!(
+		seen(pool.escrow(&db, &rewards).await),
+		(EscrowStage::Running, (1_000, 0, 1_000), Some(refund))
+	);
+
+	// Ended here, and not signed: the money still waits for the first date.
+	end_early(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	assert_eq!(
+		seen(pool.escrow(&db, &rewards).await),
+		(EscrowStage::EndUnsigned, (1_000, 0, 1_000), Some(refund))
+	);
+
+	let ended = pool.ended_on_chain(Utc::now());
+	let refund = ended.refund_after.timestamp();
+	plant_with_releases(&rewards, &ended, wallet, 0b01);
+	assert_eq!(
+		seen(pool.escrow(&db, &rewards).await),
+		(EscrowStage::Ended, (1_000, 0, 1_000), Some(refund))
+	);
+
+	// From the refund date on, a payout still reserved is owed nothing.
+	pool.set_payout(&db, payout, RewardPayoutStatus::Reserved)
+		.await;
+	pool.reserve(&db, &rewards).await;
+	chain(&rewards).set_time(refund);
+	assert_eq!(
+		seen(pool.escrow(&db, &rewards).await),
+		(EscrowStage::Returnable, (1_000, 0, 1_000), None)
+	);
+
+	pool.close_on_chain(&rewards);
+	let gone = pool.escrow(&db, &rewards).await;
+	assert_eq!(gone.creator_wallet, Some(wallet.to_string()));
+	assert_eq!(seen(gone), (EscrowStage::ClosedOnChain, (0, 0, 0), None));
+	confirm_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	chain(&rewards).answer_only(Some(0));
+	assert_eq!(
+		seen(pool.escrow(&db, &rewards).await),
+		(EscrowStage::Closed, (0, 0, 0), None)
+	);
+	pool.change(&db, |row| row.status = "awaitingFunding".to_owned())
+		.await;
+	assert_eq!(
+		seen(pool.escrow(&db, &rewards).await),
+		(EscrowStage::NotFunded, (0, 0, 0), None)
+	);
+}
+
+#[tokio::test]
+async fn a_payout_is_owed_only_while_the_server_would_still_send_it() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	let payout = pool.reserve(&db, &rewards).await;
+	// The server ends the reward and the creator never signs, so the escrow
+	// keeps its first dates while the server's own window closes sooner.
+	end_early(&db, &rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	let server = reward_pool(&db, pool.creator, pool.action)
+		.await
+		.unwrap()
+		.refund_after;
+	assert!(server < pool.funded.refund_after);
+	for (time, stage) in [
+		(Utc::now(), EscrowStage::EndUnsigned),
+		(pool.funded.expires_at, EscrowStage::Ended),
+	] {
+		chain(&rewards).set_time(time.timestamp());
+		for (status, owed_after) in [
+			(RewardPayoutStatus::Reserved, 0),
+			(RewardPayoutStatus::AwaitingWallet, 0),
+			(RewardPayoutStatus::HeldForReview, 0),
+			(RewardPayoutStatus::Releasing, 0),
+			(RewardPayoutStatus::Failed, 0),
+			// It was sent in time, and `finalized` still has to show it.
+			(RewardPayoutStatus::Released, 1_000),
+		] {
+			pool.set_payout(&db, payout, status).await;
+			for (refund_after, owed) in [(server, 1_000), (Utc::now(), owed_after)] {
+				pool.change(&db, |row| row.refund_after = refund_after)
+					.await;
+				let escrow = pool.escrow(&db, &rewards).await;
+				assert_eq!(escrow.stage, stage);
+				assert_eq!(
+					(escrow.in_escrow, escrow.owed, escrow.returning),
+					(2_000, owed, 2_000 - owed),
+					"{stage:?} {status:?}"
+				);
+				// The money itself still waits for the escrow's own date.
+				assert_eq!(
+					escrow.returnable_from.map(|from| from.timestamp()),
+					Some(pool.funded.refund_after.timestamp())
+				);
+			}
+			if status != RewardPayoutStatus::Released {
+				assert!(matches!(
+					release_payout(&db, &rewards, payout).await,
+					Err(RewardsError::Conflict("payoutClosed"))
+				));
+			}
+		}
+	}
+
+	// From the escrow's own date on, nobody is paid from it.
+	chain(&rewards).set_time(pool.funded.refund_after.timestamp());
+	for refund_after in [server, Utc::now()] {
+		pool.change(&db, |row| row.refund_after = refund_after)
+			.await;
+		pool.set_payout(&db, payout, RewardPayoutStatus::Failed)
+			.await;
+		let escrow = pool.escrow(&db, &rewards).await;
+		assert_eq!(escrow.stage, EscrowStage::Returnable);
+		assert_eq!((escrow.owed, escrow.returning), (0, 2_000));
 	}
 }
 

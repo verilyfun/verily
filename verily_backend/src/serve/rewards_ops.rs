@@ -7,14 +7,21 @@ use leptoskit_rpc as rpc;
 use solana_kit_associated_token_account::AssociatedTokenSeeds;
 use solana_kit_associated_token_account::TOKEN_PROGRAM;
 use verily_api::FundingPlanView;
+use verily_api::RewardAmount;
+use verily_api::RewardEscrowStage;
+use verily_api::RewardEscrowView;
 use verily_api::RewardPoolStatusView;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::store;
+use verily_rewards::store::EscrowStage;
+use verily_shared::RewardClosePlan;
 use verily_shared::RewardEndPlan;
 use verily_shared::RewardPoolStatus;
+use verily_shared::RewardPoolView;
 
 use super::amount_label;
 use super::backend;
+use super::catalogue::owned_action;
 use super::me;
 use super::name;
 use super::parse_id;
@@ -30,28 +37,25 @@ pub async fn get_reward_pool(
 	let pool = store::reward_pool(cx.db(), creator.uuid(), action_uuid)
 		.await
 		.map_err(into_rpc)?;
-	Ok(RewardPoolStatusView {
-		pool_id: pool.pool_id.to_string(),
-		status: name(&pool.status),
-		amount_label: amount_label(pool.amount_per_payout, pool.decimals, &pool.token_symbol),
-		max_payouts: pool.max_payouts,
-		payouts_released: pool.payouts_released,
-		escrow_address: pool.escrow_address,
-		funding_signature: pool.funding_signature,
-		funded: pool.status == RewardPoolStatus::Funded,
-	})
+	Ok(pool_status(pool))
 }
 
-/// Derives the escrow and vault addresses a creator wallet signs `OpenEscrow` for.
+/// Derives the escrow and vault addresses a creator wallet signs `OpenEscrow` for,
+/// if the draft is still at the `revision` whose terms they read.
 pub async fn prepare_reward_funding(
 	cx: &rpc::MutationCx,
 	action_id: String,
 	creator_wallet: String,
+	revision: i64,
 ) -> rpc::Result<FundingPlanView> {
 	let creator = me(cx.context())?;
 	require_active(cx.tx(), creator).await?;
 	let backend = backend(cx.context())?;
 	let action_uuid = parse_id(&action_id)?;
+	let action = owned_action(cx.tx(), creator, action_uuid).await?;
+	if action.revision != revision {
+		return Err(rpc::Error::conflict("revisionConflict"));
+	}
 	let plan = store::prepare_funding(
 		cx.tx(),
 		&backend.rewards,
@@ -112,25 +116,17 @@ pub async fn confirm_reward_funding(
 	)
 	.await
 	.map_err(into_rpc)?;
-	Ok(RewardPoolStatusView {
-		pool_id: pool.pool_id.to_string(),
-		status: name(&pool.status),
-		amount_label: amount_label(pool.amount_per_payout, pool.decimals, &pool.token_symbol),
-		max_payouts: pool.max_payouts,
-		payouts_released: pool.payouts_released,
-		escrow_address: pool.escrow_address,
-		funding_signature: pool.funding_signature,
-		funded: pool.status == RewardPoolStatus::Funded,
-	})
+	Ok(pool_status(pool))
 }
 
 /// Ends a creator's funded reward early and returns the unsigned `EndEarly`
 /// transaction their wallet signs.
 ///
 /// The store ends the reward for later proof, moves the stored expiry and refund
-/// window, and builds the transaction from the escrow it derives itself. A
-/// retry after the pool has ended returns `poolEnded` and never extends the
-/// window.
+/// window, and builds the transaction from the escrow it derives itself. Asking
+/// again returns the transaction again while the escrow still runs, for a
+/// creator who did not sign the first one, and never moves the stored window.
+/// Once the escrow has ended there is nothing left to sign: `poolEnded`.
 pub async fn end_reward_early(
 	cx: &rpc::MutationCx,
 	action_id: String,
@@ -142,4 +138,92 @@ pub async fn end_reward_early(
 	store::end_early(cx.tx(), &backend.rewards, creator.uuid(), action_uuid)
 		.await
 		.map_err(into_rpc)
+}
+
+/// Reads what the creator's escrow holds and what they can do about it now.
+///
+/// The chain decides, not the stored dates, so this reads it. An action without
+/// a reward is `NotFunded`, because most have none and that is no failure.
+/// Anyone but the creator gets `notFound`.
+pub async fn get_reward_escrow(
+	cx: &rpc::QueryCx,
+	action_id: String,
+) -> rpc::Result<RewardEscrowView> {
+	let creator = me(cx.context())?;
+	require_active(cx.db(), creator).await?;
+	let backend = backend(cx.context())?;
+	let action_uuid = parse_id(&action_id)?;
+	let escrow =
+		store::creator_escrow_status(cx.db(), &backend.rewards, creator.uuid(), action_uuid)
+			.await
+			.map_err(into_rpc)?;
+	let amount = |atoms| RewardAmount {
+		atoms,
+		label: amount_label(atoms, escrow.decimals, &escrow.token_symbol),
+	};
+	Ok(RewardEscrowView {
+		stage: match escrow.stage {
+			EscrowStage::NotFunded => RewardEscrowStage::NotFunded,
+			EscrowStage::Running => RewardEscrowStage::Running,
+			EscrowStage::EndUnsigned => RewardEscrowStage::EndUnsigned,
+			EscrowStage::Ended => RewardEscrowStage::Ended,
+			EscrowStage::Returnable => RewardEscrowStage::Returnable,
+			EscrowStage::ClosedOnChain => RewardEscrowStage::ClosedOnChain,
+			EscrowStage::Closed => RewardEscrowStage::Closed,
+		},
+		in_escrow: amount(escrow.in_escrow),
+		owed: amount(escrow.owed),
+		returning: amount(escrow.returning),
+		returnable_from_unix: escrow.returnable_from.map(|from| from.timestamp()),
+		creator_wallet: escrow.creator_wallet,
+	})
+}
+
+/// Returns the unsigned `CloseEscrow` transaction that gives the creator back
+/// what is left, once the program would allow it.
+///
+/// The pool stays as it is until [`confirm_reward_close`] reads the closed
+/// escrow from the chain, so a creator who never signs can ask again.
+pub async fn prepare_reward_close(
+	cx: &rpc::MutationCx,
+	action_id: String,
+) -> rpc::Result<RewardClosePlan> {
+	let creator = me(cx.context())?;
+	require_active(cx.tx(), creator).await?;
+	let backend = backend(cx.context())?;
+	let action_uuid = parse_id(&action_id)?;
+	store::prepare_close(cx.tx(), &backend.rewards, creator.uuid(), action_uuid)
+		.await
+		.map_err(into_rpc)
+}
+
+/// Marks the pool closed once the finalized chain no longer has its escrow.
+///
+/// It takes no signature: the caller's word is not evidence, and the chain is
+/// read whatever they say.
+pub async fn confirm_reward_close(
+	cx: &rpc::MutationCx,
+	action_id: String,
+) -> rpc::Result<RewardPoolStatusView> {
+	let creator = me(cx.context())?;
+	require_active(cx.tx(), creator).await?;
+	let backend = backend(cx.context())?;
+	let action_uuid = parse_id(&action_id)?;
+	let pool = store::confirm_close(cx.tx(), &backend.rewards, creator.uuid(), action_uuid)
+		.await
+		.map_err(into_rpc)?;
+	Ok(pool_status(pool))
+}
+
+fn pool_status(pool: RewardPoolView) -> RewardPoolStatusView {
+	RewardPoolStatusView {
+		pool_id: pool.pool_id.to_string(),
+		status: name(&pool.status),
+		amount_label: amount_label(pool.amount_per_payout, pool.decimals, &pool.token_symbol),
+		max_payouts: pool.max_payouts,
+		payouts_released: pool.payouts_released,
+		escrow_address: pool.escrow_address,
+		funding_signature: pool.funding_signature,
+		funded: pool.status == RewardPoolStatus::Funded,
+	}
 }

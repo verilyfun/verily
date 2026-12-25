@@ -975,6 +975,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Set a screen lock on this phone, then try again.`
 	fn approve_needs_lock(&self) -> &'static str;
+	/// In the place part of a change, when the action has no place name.
+	///
+	/// `No place named`
+	fn approve_no_place(&self) -> &'static str;
 	/// The action pays nothing.
 	///
 	/// `No reward`
@@ -1011,6 +1015,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Opens {date}`
 	fn approve_opens(&self, date: &str) -> String;
+	/// Below approvePublishedEarly.
+	///
+	/// `People can start it from {date}.`
+	fn approve_opens_done(&self, date: &str) -> String;
+	/// What confirming does, when the action has an opening time that is still to come.
+	///
+	/// `It’s published now, and people can start it from {date}.`
+	fn approve_opens_effect(&self, date: &str) -> String;
 	/// The action was edited after the agent read it.
 	///
 	/// `The action changed since your agent prepared this`
@@ -1043,6 +1055,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It’s live`
 	fn approve_published(&self) -> &'static str;
+	/// The change was confirmed, and the action opens later.
+	///
+	/// `It’s published`
+	fn approve_published_early(&self) -> &'static str;
 	/// How long a recording has to be.
 	///
 	/// `{shortest} to {longest} seconds long`
@@ -1069,7 +1085,7 @@ pub trait Messages: Send + Sync {
 	fn approve_resume(&self) -> &'static str;
 	/// What confirming does: the action is open again.
 	///
-	/// `People can start it again right away.`
+	/// `People can start it again whenever it’s open.`
 	fn approve_resume_effect(&self) -> &'static str;
 	/// The change was confirmed and the action is open.
 	///
@@ -1811,6 +1827,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Close without sending`
 	fn capture_close(&self) -> &'static str;
+	/// Reassures that the capture was kept and can be sent once there is room.
+	///
+	/// `You've sent as much as you can in one day. This one is still on this phone, so send it again later.`
+	fn capture_daily_limit_body(&self) -> &'static str;
+	/// Title when a person sent as many recordings as one day allows.
+	///
+	/// `You've reached today's limit`
+	fn capture_daily_limit_title(&self) -> &'static str;
 	/// Recording time out of the limit, such as 0:12 of 2:00.
 	///
 	/// `{elapsed} of {limit}`
@@ -1827,6 +1851,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This phone couldn't vouch for the capture`
 	fn capture_integrity_title(&self) -> &'static str;
+	/// Shown after Stop when leaving the app, or a phone call, ended the recording early. Nothing of it is kept.
+	///
+	/// `The recording was interrupted. Start again when you’re ready.`
+	fn capture_interrupted(&self) -> &'static str;
 	/// Shown when a recording stopped itself at the maximum length.
 	///
 	/// `Stopped at the {limit} limit`
@@ -2123,6 +2151,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your proof didn't send`
 	fn capture_send_failed_title(&self) -> &'static str;
+	/// Explains that neither this capture nor another one can be sent.
+	///
+	/// `Verily can't take any more uploads for this proof.`
+	fn capture_send_limit_body(&self) -> &'static str;
+	/// Title when one proof was uploaded as often as Verily allows.
+	///
+	/// `That's too many tries`
+	fn capture_send_limit_title(&self) -> &'static str;
 	/// Shown while the capture uploads.
 	///
 	/// `Sending your proof…`
@@ -2587,6 +2623,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The action`
 	fn editor_basics_heading(&self) -> &'static str;
+	/// Body of the card that says the draft was changed somewhere else.
+	///
+	/// `Your edits are still on this page, but they aren't saved. Loading the newer version replaces them, so copy anything you want to keep first.`
+	fn editor_changed_body(&self) -> &'static str;
+	/// Button that replaces this form's unsaved edits with the stored draft.
+	///
+	/// `Load the newer version`
+	fn editor_changed_load(&self) -> &'static str;
+	/// Title of the card in place of Save and Publish when the draft was edited, funded or published on another device, by an App, or by an agent, while this form has unsaved edits.
+	///
+	/// `This draft was changed somewhere else`
+	fn editor_changed_title(&self) -> &'static str;
+	/// Shown when publishing is refused because a newer version of the draft is stored.
+	///
+	/// `This draft was changed somewhere else, so it wasn't published.`
+	fn editor_changed_unpublished(&self) -> &'static str;
 	/// Validation for dates.
 	///
 	/// `It has to close after it opens.`
@@ -2623,6 +2675,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Clear {label}`
 	fn editor_date_clear(&self, label: &str) -> String;
+	/// Validation for one date field.
+	///
+	/// `That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.`
+	fn editor_date_invalid(&self) -> &'static str;
 	/// Label of the action description field.
 	///
 	/// `What people do`
@@ -2663,10 +2719,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Fill this in.`
 	fn editor_field_required(&self) -> &'static str;
-	/// Shown when saving finds invalid fields.
+	/// Says beside Save and Publish where to look. Up to three fields are all named; past that, fields holds only the first.
 	///
-	/// `A few fields need a look before saving.`
-	fn editor_fix_errors(&self) -> &'static str;
+	/// `{count, plural, =1{One thing to fix: {fields}.} =2{Two things to fix: {fields}.} =3{Three things to fix: {fields}.} other{{count} things to fix, starting with {fields}.}}`
+	fn editor_fix_errors(&self, count: i64, fields: &str) -> String;
+	/// Names a field that every proof has, in editorFixErrors. The proof is its heading, such as 'Take a photo'.
+	///
+	/// `{field} under “{proof}”`
+	fn editor_fix_in_proof(&self, field: &str, proof: &str) -> String;
+	/// Adds the next field to the list in editorFixErrors.
+	///
+	/// `{fields}, {next}`
+	fn editor_fix_list(&self, fields: &str, next: &str) -> String;
 	/// Button that funds the reward and then publishes.
 	///
 	/// `Fund and publish`
@@ -2987,6 +3051,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `How many`
 	fn editor_movement_target_label(&self) -> &'static str;
+	/// Validation for a repetition target nobody could reach before the recording ends.
+	///
+	/// `{max, plural, =1{Only 1 fits in the longest time you allow.} other{Only {max} fit in the longest time you allow.}}`
+	fn editor_movement_target_too_many(&self, max: i64) -> String;
 	/// Breadcrumb under the new-action title.
 	///
 	/// `A place, a proof, and an optional reward`
@@ -2995,6 +3063,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `New action`
 	fn editor_new_title(&self) -> &'static str;
+	/// Shown when a form without unsaved edits has just been updated to a newer version of the draft.
+	///
+	/// `This draft was changed somewhere else. You're looking at the newer version now.`
+	fn editor_newer_shown(&self) -> &'static str;
 	/// Shown when pausing or resuming fails because the action is a draft or has finished.
 	///
 	/// `This action isn't live, so there's nothing to pause or restart.`
@@ -3071,6 +3143,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `What people do for it`
 	fn editor_proof_instructions_label(&self) -> &'static str;
+	/// Shown under the proof choices when the server refuses one without saying which.
+	///
+	/// `Something about the proof can't be saved. Check each choice below.`
+	fn editor_proof_invalid(&self) -> &'static str;
 	/// Shown when five proofs already exist.
 	///
 	/// `An action can ask for five proofs at most.`
@@ -3103,6 +3179,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Publish “{title}”?`
 	fn editor_publish_confirm_title(&self, title: &str) -> String;
+	/// In the publish confirmation of a draft whose reward is in escrow and still on offer.
+	///
+	/// `It goes live with its reward.`
+	fn editor_publish_with_reward(&self) -> &'static str;
+	/// In the publish confirmation of a draft whose funded reward has ended.
+	///
+	/// `Its reward has ended, so it goes live without one.`
+	fn editor_publish_without_reward(&self) -> &'static str;
 	/// Button on a photo, video, or audio proof in the action editor.
 	///
 	/// `Add a quick check`
@@ -3245,7 +3329,7 @@ pub trait Messages: Send + Sync {
 	fn editor_remove_target(&self) -> &'static str;
 	/// Validation for the payout amount.
 	///
-	/// `Enter an amount above zero with at most 6 decimal places.`
+	/// `Enter an amount above zero, such as 0.5, with at most 6 decimal places.`
 	fn editor_reward_amount_invalid(&self) -> &'static str;
 	/// Label of the payout amount field.
 	///
@@ -3271,6 +3355,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Give it at least an hour.`
 	fn editor_reward_end_too_soon(&self) -> &'static str;
+	/// Under the reward terms of an action whose funded reward has ended.
+	///
+	/// `This reward has ended, so nobody can earn it any more.`
+	fn editor_reward_ended(&self) -> &'static str;
+	/// Shown when publishing is refused because the reward ended after the creator confirmed it.
+	///
+	/// `The reward ended before this went live, so it wasn't published. You can still publish it without a reward.`
+	fn editor_reward_ended_unpublished(&self) -> &'static str;
 	/// Label of the reward end date.
 	///
 	/// `Payouts end (UTC)`
@@ -3305,15 +3397,15 @@ pub trait Messages: Send + Sync {
 	fn editor_reward_max_wins_label(&self) -> &'static str;
 	/// The refund delay in days.
 	///
-	/// `Unused funds come back {days} days after it ends`
+	/// `{days, plural, =1{You can take back unused funds 1 day after it ends} other{You can take back unused funds {days} days after it ends}}`
 	fn editor_reward_refund_delay(&self, days: i64) -> String;
 	/// Explains the refund delay.
 	///
-	/// `Time for checks and appeals to finish before the escrow can close.`
+	/// `Time for checks and appeals to finish. After that, you can take back what nobody earned. It doesn't come back by itself.`
 	fn editor_reward_refund_delay_help(&self) -> &'static str;
 	/// Accessible label of the refund delay slider.
 	///
-	/// `Days until unused funds come back`
+	/// `Days until you can take back unused funds`
 	fn editor_reward_refund_semantic(&self) -> &'static str;
 	/// Reward pool status: funding prepared, not confirmed.
 	///
@@ -3415,10 +3507,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading templates…`
 	fn editor_templates_loading(&self) -> &'static str;
+	/// Validation for text past its limit: how much to take out.
+	///
+	/// `{count, plural, =1{Too long by 1 character.} other{Too long by {count} characters.}}`
+	fn editor_text_too_long(&self, count: i64) -> String;
 	/// Helper for the time zone field.
 	///
 	/// `An IANA name, such as Europe/London or America/New_York.`
 	fn editor_time_zone_help(&self) -> &'static str;
+	/// Validation for the time zone. editorTimeZoneHelp is still shown under it.
+	///
+	/// `That isn't a time zone we know.`
+	fn editor_time_zone_invalid(&self) -> &'static str;
 	/// Label of the time zone field.
 	///
 	/// `Time zone for daily resets`
@@ -3471,6 +3571,134 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It may have been removed.`
 	fn error_not_found(&self) -> &'static str;
+	/// Creator's reward card: the wallet sent the transaction, or may have, and the network is being read.
+	///
+	/// `Checking whether it went through. This can take a minute or two. You don't need to approve anything again.`
+	fn escrow_checking(&self) -> &'static str;
+	/// Creator's reward card: button that opens the wallet to close an empty escrow.
+	///
+	/// `Close the escrow`
+	fn escrow_close(&self) -> &'static str;
+	/// Question before a reward ends early: button that ends it and opens the wallet.
+	///
+	/// `End the reward`
+	fn escrow_end_confirm(&self) -> &'static str;
+	/// Creator's reward card: button that asks before it ends the reward.
+	///
+	/// `End this reward early`
+	fn escrow_end_early(&self) -> &'static str;
+	/// Question before a reward ends early: the last of four consequences. Verily ends the reward before the wallet signs.
+	///
+	/// `You can't undo this, even if you then decline in your wallet.`
+	fn escrow_end_final(&self) -> &'static str;
+	/// Question before a reward ends early: button that changes nothing.
+	///
+	/// `Keep it running`
+	fn escrow_end_keep(&self) -> &'static str;
+	/// Question before a reward ends early: the first of four consequences.
+	///
+	/// `New proof won't earn it.`
+	fn escrow_end_new_proof(&self) -> &'static str;
+	/// Question before a reward ends early: the second of four consequences.
+	///
+	/// `Proof we've already received can still be paid.`
+	fn escrow_end_old_proof(&self) -> &'static str;
+	/// Heading of the question before a reward ends early.
+	///
+	/// `End this reward early?`
+	fn escrow_end_question(&self) -> &'static str;
+	/// Question before a reward ends early: the third of four consequences. The days come from the reward's terms.
+	///
+	/// `{days, plural, =1{You can take back the rest 1 day after it ends.} other{You can take back the rest {days} days after it ends.}}`
+	fn escrow_end_rest(&self, days: i64) -> String;
+	/// Replaces escrowEndRest when the reward's terms aren't loaded.
+	///
+	/// `You can take back the rest later. Once it has ended, we'll show the date here.`
+	fn escrow_end_rest_later(&self) -> &'static str;
+	/// Creator's reward card: Verily ended the reward, and the creator's wallet has not signed it yet.
+	///
+	/// `You ended this reward, so new proof doesn't earn it. Your wallet still has to approve that.`
+	fn escrow_end_unsigned(&self) -> &'static str;
+	/// Creator's reward card: the later date that counts while the wallet has not signed the early end. The date is formatted by actionDateTime.
+	///
+	/// `Without that approval, you can take back what's left from {date}.`
+	fn escrow_end_unsigned_from(&self, date: &str) -> String;
+	/// Creator's reward card: a wallet's approval takes some seconds to show.
+	///
+	/// `If you've just approved it, give it a minute to show here.`
+	fn escrow_end_unsigned_wait(&self) -> &'static str;
+	/// Creator's reward card: the server or the network didn't answer. A retry button follows.
+	///
+	/// `We can't read your reward right now.`
+	fn escrow_load_failed(&self) -> &'static str;
+	/// Creator's reward card: shown while its state is read.
+	///
+	/// `Checking your reward…`
+	fn escrow_loading(&self) -> &'static str;
+	/// Creator's reward card: the server refused because the escrow differs from the stored reward.
+	///
+	/// `This escrow doesn't match what we have on record, so we stopped. Nothing was sent.`
+	fn escrow_mismatch(&self) -> &'static str;
+	/// Creator's reward card: the network was read for about two minutes and doesn't show the transaction. It could still arrive, so don't say that it failed. Trying again is safe.
+	///
+	/// `We can't see it on the network yet. You can try again.`
+	fn escrow_missed(&self) -> &'static str;
+	/// Creator's reward card in a browser or on an iPhone, where Verily can't open a wallet. The address is shortened.
+	///
+	/// `Only the wallet that funded this reward, {address}, can end it or take money back. To do that, open this action in Verily on an Android phone with that wallet.`
+	fn escrow_needs_wallet(&self, address: &str) -> String;
+	/// Creator's reward card: every payout was sent. The escrow account can still be closed for its deposit.
+	///
+	/// `The whole reward has been paid out, so there's nothing to take back. Closing the escrow returns the small SOL deposit your wallet paid to open it.`
+	fn escrow_nothing_left(&self) -> &'static str;
+	/// Creator's reward card: the wallet offered another account. The address is shortened.
+	///
+	/// `That's a different wallet, so nothing was sent. Choose {address}, the one that funded this reward, and try again.`
+	fn escrow_other_wallet(&self, address: &str) -> String;
+	/// Creator's reward card: the part of the reward that people have earned and not received yet. Amount includes the token, such as '5 USDC'.
+	///
+	/// `{amount} · owed to people who earned it`
+	fn escrow_owed(&self, amount: &str) -> String;
+	/// Creator's reward card, after the reward ended. Follows escrowTakeBackFrom.
+	///
+	/// `Until then, people who've already earned it can still be paid.`
+	fn escrow_paid_until(&self) -> &'static str;
+	/// Creator's reward card: the creator can take the rest back now. Amount includes the token, such as '5 USDC'.
+	///
+	/// `This reward is over. {amount} is left, and it's yours to take back.`
+	fn escrow_returnable(&self, amount: &str) -> String;
+	/// Creator's reward card: the part of the reward the creator can take back later. Amount includes the token, such as '5 USDC'.
+	///
+	/// `{amount} · left for you if nobody else earns it`
+	fn escrow_returning(&self, amount: &str) -> String;
+	/// Creator's reward card: the reward is funded and has not ended. Every payout may already be taken, so don't say that people can still earn it.
+	///
+	/// `This reward is still running.`
+	fn escrow_running(&self) -> &'static str;
+	/// Creator's reward card: button that opens the wallet to take back what nobody earned. Amount includes the token, such as '5 USDC'.
+	///
+	/// `Take back {amount}`
+	fn escrow_take_back(&self, amount: &str) -> String;
+	/// Creator's reward card: when the creator can take back what nobody earned. The date is formatted by actionDateTime.
+	///
+	/// `You can take back what's left from {date}. It doesn't come back by itself.`
+	fn escrow_take_back_from(&self, date: &str) -> String;
+	/// Heading of the card where a creator sees and manages their own reward.
+	///
+	/// `Your reward`
+	fn escrow_title(&self) -> &'static str;
+	/// Creator's reward card: the server refused because the date has not come. The card shows the date.
+	///
+	/// `It's too early to take this back. Nothing was sent.`
+	fn escrow_too_early(&self) -> &'static str;
+	/// Creator's reward card: the server couldn't read the network or prepare the transaction.
+	///
+	/// `We can't reach the escrow right now. Nothing was sent. Try again in a moment.`
+	fn escrow_unavailable(&self) -> &'static str;
+	/// Creator's reward card: the network couldn't be read after the wallet was asked to send. A button to check again follows.
+	///
+	/// `We can't tell yet whether it went through. Check again before you approve anything else.`
+	fn escrow_unsettled(&self) -> &'static str;
 	/// Button that opens the wallet to sign and send the escrow transaction.
 	///
 	/// `Approve in your wallet`
@@ -3509,7 +3737,7 @@ pub trait Messages: Send + Sync {
 	fn funding_funded_body(&self, total: &str) -> String;
 	/// Explains escrow funding.
 	///
-	/// `Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Unused funds come back to you after the action ends.`
+	/// `Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned.`
 	fn funding_intro(&self) -> &'static str;
 	/// Button that links a wallet through Mobile Wallet Adapter.
 	///
@@ -3581,7 +3809,7 @@ pub trait Messages: Send + Sync {
 	fn funding_wallet_linked(&self, address: &str) -> String;
 	/// Shown when no payout wallet is linked.
 	///
-	/// `Link the Solana wallet you'll fund the reward from. Refunds come back to it too.`
+	/// `Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns.`
 	fn funding_wallet_needed(&self) -> &'static str;
 	/// Wallet failure: timeout.
 	///
@@ -3671,13 +3899,17 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{title} is live.`
 	fn hub_published(&self, title: &str) -> String;
-	/// Shown on an action whose escrow has been closed.
+	/// Button on a creator's action that opens it where they manage its reward.
 	///
-	/// `The reward is closed.`
+	/// `Your reward`
+	fn hub_reward(&self) -> &'static str;
+	/// Creator's reward card: the server has confirmed that the escrow is closed.
+	///
+	/// `This reward is closed. Anything that was left went back to the wallet that funded it.`
 	fn hub_reward_closed(&self) -> &'static str;
-	/// Shown on an action whose reward period ended.
+	/// Creator's reward card: the reward ended, by its date or early. When the rest can be taken back follows.
 	///
-	/// `The reward has ended. Anything unclaimed returns to you after the refund delay.`
+	/// `This reward has ended, so new proof doesn't earn it.`
 	fn hub_reward_ended(&self) -> &'static str;
 	/// Confirmation after the server verified the reward's escrow.
 	///
@@ -4905,7 +5137,7 @@ pub trait Messages: Send + Sync {
 	fn proof_reason_location_not_precise(&self) -> &'static str;
 	/// Public reason location_too_old.
 	///
-	/// `Your location was too old by the time it arrived. Try again.`
+	/// `Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic.`
 	fn proof_reason_location_too_old(&self) -> &'static str;
 	/// Public reason proof_missing.
 	///
@@ -5239,6 +5471,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn't close your account. Try again.`
 	fn settings_close_account_failed(&self) -> &'static str;
+	/// Shown when an account can't close because its owner still has a reward in escrow. Create and Your reward are the names of a tab and a button: use the same words as tabCreate and hubReward. Keep the words DELETE ANYWAY in English: the server expects them.
+	///
+	/// `Your account is still open, because a reward of yours still has an open escrow. Once your account is closed, we can't help you take back what's in it. Do that first: go to Create, then Your reward. If it's too early, you'll see the date there. If you'd rather leave now, type DELETE ANYWAY to close your account. You then give up all the money your rewards still have in escrow, and we can't get it back for you later. People who already earned a payout can still get theirs.`
+	fn settings_close_account_reward_in_escrow(&self) -> &'static str;
+	/// Shown when an account doesn't close because its owner may have paid a reward into escrow. Keep the words DELETE ANYWAY in English: the server expects them.
+	///
+	/// `Your account is still open, because you started to fund a reward and we can't tell whether the money left your wallet. Check your wallet first. If it did, keep your account: once it's closed, we can't help you take that money back. If it didn't, type DELETE ANYWAY to close your account.`
+	fn settings_close_account_reward_unsure(&self) -> &'static str;
 	/// Explains closing the account.
 	///
 	/// `Remove your sign-in details and end every session.`
@@ -6728,6 +6968,9 @@ impl Messages for En {
 	fn approve_needs_lock(&self) -> &'static str {
 		"Set a screen lock on this phone, then try again."
 	}
+	fn approve_no_place(&self) -> &'static str {
+		"No place named"
+	}
 	fn approve_no_reward(&self) -> &'static str {
 		"No reward"
 	}
@@ -6755,6 +6998,12 @@ impl Messages for En {
 	fn approve_opens(&self, date: &str) -> String {
 		format!("Opens {date}")
 	}
+	fn approve_opens_done(&self, date: &str) -> String {
+		format!("People can start it from {date}.")
+	}
+	fn approve_opens_effect(&self, date: &str) -> String {
+		format!("It’s published now, and people can start it from {date}.")
+	}
 	fn approve_outdated(&self) -> &'static str {
 		"The action changed since your agent prepared this"
 	}
@@ -6779,6 +7028,9 @@ impl Messages for En {
 	fn approve_published(&self) -> &'static str {
 		"It’s live"
 	}
+	fn approve_published_early(&self) -> &'static str {
+		"It’s published"
+	}
 	fn approve_recording(&self, shortest: i64, longest: i64) -> String {
 		format!("{shortest} to {longest} seconds long")
 	}
@@ -6798,7 +7050,7 @@ impl Messages for En {
 		"Resume your action"
 	}
 	fn approve_resume_effect(&self) -> &'static str {
-		"People can start it again right away."
+		"People can start it again whenever it’s open."
 	}
 	fn approve_resumed(&self) -> &'static str {
 		"Open again"
@@ -7388,6 +7640,12 @@ impl Messages for En {
 	fn capture_close(&self) -> &'static str {
 		"Close without sending"
 	}
+	fn capture_daily_limit_body(&self) -> &'static str {
+		"You've sent as much as you can in one day. This one is still on this phone, so send it again later."
+	}
+	fn capture_daily_limit_title(&self) -> &'static str {
+		"You've reached today's limit"
+	}
 	fn capture_elapsed(&self, elapsed: &str, limit: &str) -> String {
 		format!("{elapsed} of {limit}")
 	}
@@ -7399,6 +7657,9 @@ impl Messages for En {
 	}
 	fn capture_integrity_title(&self) -> &'static str {
 		"This phone couldn't vouch for the capture"
+	}
+	fn capture_interrupted(&self) -> &'static str {
+		"The recording was interrupted. Start again when you’re ready."
 	}
 	fn capture_limit_reached(&self, limit: &str) -> String {
 		format!("Stopped at the {limit} limit")
@@ -7657,6 +7918,12 @@ impl Messages for En {
 	}
 	fn capture_send_failed_title(&self) -> &'static str {
 		"Your proof didn't send"
+	}
+	fn capture_send_limit_body(&self) -> &'static str {
+		"Verily can't take any more uploads for this proof."
+	}
+	fn capture_send_limit_title(&self) -> &'static str {
+		"That's too many tries"
 	}
 	fn capture_sending(&self) -> &'static str {
 		"Sending your proof…"
@@ -8020,6 +8287,18 @@ impl Messages for En {
 	fn editor_basics_heading(&self) -> &'static str {
 		"The action"
 	}
+	fn editor_changed_body(&self) -> &'static str {
+		"Your edits are still on this page, but they aren't saved. Loading the newer version replaces them, so copy anything you want to keep first."
+	}
+	fn editor_changed_load(&self) -> &'static str {
+		"Load the newer version"
+	}
+	fn editor_changed_title(&self) -> &'static str {
+		"This draft was changed somewhere else"
+	}
+	fn editor_changed_unpublished(&self) -> &'static str {
+		"This draft was changed somewhere else, so it wasn't published."
+	}
 	fn editor_closes_before_opens(&self) -> &'static str {
 		"It has to close after it opens."
 	}
@@ -8046,6 +8325,9 @@ impl Messages for En {
 	}
 	fn editor_date_clear(&self, label: &str) -> String {
 		format!("Clear {label}")
+	}
+	fn editor_date_invalid(&self) -> &'static str {
+		"That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM."
 	}
 	fn editor_description_label(&self) -> &'static str {
 		"What people do"
@@ -8077,8 +8359,22 @@ impl Messages for En {
 	fn editor_field_required(&self) -> &'static str {
 		"Fill this in."
 	}
-	fn editor_fix_errors(&self) -> &'static str {
-		"A few fields need a look before saving."
+	fn editor_fix_errors(&self, count: i64, fields: &str) -> String {
+		if count == 1 {
+			format!("One thing to fix: {fields}.")
+		} else if count == 2 {
+			format!("Two things to fix: {fields}.")
+		} else if count == 3 {
+			format!("Three things to fix: {fields}.")
+		} else {
+			format!("{count} things to fix, starting with {fields}.")
+		}
+	}
+	fn editor_fix_in_proof(&self, field: &str, proof: &str) -> String {
+		format!("{field} under “{proof}”")
+	}
+	fn editor_fix_list(&self, fields: &str, next: &str) -> String {
+		format!("{fields}, {next}")
 	}
 	fn editor_fund_and_publish(&self) -> &'static str {
 		"Fund and publish"
@@ -8320,11 +8616,21 @@ impl Messages for En {
 	fn editor_movement_target_label(&self) -> &'static str {
 		"How many"
 	}
+	fn editor_movement_target_too_many(&self, max: i64) -> String {
+		if max == 1 {
+			"Only 1 fits in the longest time you allow.".to_owned()
+		} else {
+			format!("Only {max} fit in the longest time you allow.")
+		}
+	}
 	fn editor_new_subtitle(&self) -> &'static str {
 		"A place, a proof, and an optional reward"
 	}
 	fn editor_new_title(&self) -> &'static str {
 		"New action"
+	}
+	fn editor_newer_shown(&self) -> &'static str {
+		"This draft was changed somewhere else. You're looking at the newer version now."
 	}
 	fn editor_not_published(&self) -> &'static str {
 		"This action isn't live, so there's nothing to pause or restart."
@@ -8383,6 +8689,9 @@ impl Messages for En {
 	fn editor_proof_instructions_label(&self) -> &'static str {
 		"What people do for it"
 	}
+	fn editor_proof_invalid(&self) -> &'static str {
+		"Something about the proof can't be saved. Check each choice below."
+	}
 	fn editor_proof_max_reached(&self) -> &'static str {
 		"An action can ask for five proofs at most."
 	}
@@ -8406,6 +8715,12 @@ impl Messages for En {
 	}
 	fn editor_publish_confirm_title(&self, title: &str) -> String {
 		format!("Publish “{title}”?")
+	}
+	fn editor_publish_with_reward(&self) -> &'static str {
+		"It goes live with its reward."
+	}
+	fn editor_publish_without_reward(&self) -> &'static str {
+		"Its reward has ended, so it goes live without one."
 	}
 	fn editor_quick_check_add(&self) -> &'static str {
 		"Add a quick check"
@@ -8517,7 +8832,7 @@ impl Messages for En {
 		"Remove the rep target"
 	}
 	fn editor_reward_amount_invalid(&self) -> &'static str {
-		"Enter an amount above zero with at most 6 decimal places."
+		"Enter an amount above zero, such as 0.5, with at most 6 decimal places."
 	}
 	fn editor_reward_amount_label(&self) -> &'static str {
 		"Per completion (USDC)"
@@ -8536,6 +8851,12 @@ impl Messages for En {
 	}
 	fn editor_reward_end_too_soon(&self) -> &'static str {
 		"Give it at least an hour."
+	}
+	fn editor_reward_ended(&self) -> &'static str {
+		"This reward has ended, so nobody can earn it any more."
+	}
+	fn editor_reward_ended_unpublished(&self) -> &'static str {
+		"The reward ended before this went live, so it wasn't published. You can still publish it without a reward."
 	}
 	fn editor_reward_ends_label(&self) -> &'static str {
 		"Payouts end (UTC)"
@@ -8562,13 +8883,17 @@ impl Messages for En {
 		"Most payouts one person can earn"
 	}
 	fn editor_reward_refund_delay(&self, days: i64) -> String {
-		format!("Unused funds come back {days} days after it ends")
+		if days == 1 {
+			"You can take back unused funds 1 day after it ends".to_owned()
+		} else {
+			format!("You can take back unused funds {days} days after it ends")
+		}
 	}
 	fn editor_reward_refund_delay_help(&self) -> &'static str {
-		"Time for checks and appeals to finish before the escrow can close."
+		"Time for checks and appeals to finish. After that, you can take back what nobody earned. It doesn't come back by itself."
 	}
 	fn editor_reward_refund_semantic(&self) -> &'static str {
-		"Days until unused funds come back"
+		"Days until you can take back unused funds"
 	}
 	fn editor_reward_status_awaiting(&self) -> &'static str {
 		"Waiting for escrow"
@@ -8645,8 +8970,18 @@ impl Messages for En {
 	fn editor_templates_loading(&self) -> &'static str {
 		"Loading templates…"
 	}
+	fn editor_text_too_long(&self, count: i64) -> String {
+		if count == 1 {
+			"Too long by 1 character.".to_owned()
+		} else {
+			format!("Too long by {count} characters.")
+		}
+	}
 	fn editor_time_zone_help(&self) -> &'static str {
 		"An IANA name, such as Europe/London or America/New_York."
+	}
+	fn editor_time_zone_invalid(&self) -> &'static str {
+		"That isn't a time zone we know."
 	}
 	fn editor_time_zone_label(&self) -> &'static str {
 		"Time zone for daily resets"
@@ -8687,6 +9022,110 @@ impl Messages for En {
 	fn error_not_found(&self) -> &'static str {
 		"It may have been removed."
 	}
+	fn escrow_checking(&self) -> &'static str {
+		"Checking whether it went through. This can take a minute or two. You don't need to approve anything again."
+	}
+	fn escrow_close(&self) -> &'static str {
+		"Close the escrow"
+	}
+	fn escrow_end_confirm(&self) -> &'static str {
+		"End the reward"
+	}
+	fn escrow_end_early(&self) -> &'static str {
+		"End this reward early"
+	}
+	fn escrow_end_final(&self) -> &'static str {
+		"You can't undo this, even if you then decline in your wallet."
+	}
+	fn escrow_end_keep(&self) -> &'static str {
+		"Keep it running"
+	}
+	fn escrow_end_new_proof(&self) -> &'static str {
+		"New proof won't earn it."
+	}
+	fn escrow_end_old_proof(&self) -> &'static str {
+		"Proof we've already received can still be paid."
+	}
+	fn escrow_end_question(&self) -> &'static str {
+		"End this reward early?"
+	}
+	fn escrow_end_rest(&self, days: i64) -> String {
+		if days == 1 {
+			"You can take back the rest 1 day after it ends.".to_owned()
+		} else {
+			format!("You can take back the rest {days} days after it ends.")
+		}
+	}
+	fn escrow_end_rest_later(&self) -> &'static str {
+		"You can take back the rest later. Once it has ended, we'll show the date here."
+	}
+	fn escrow_end_unsigned(&self) -> &'static str {
+		"You ended this reward, so new proof doesn't earn it. Your wallet still has to approve that."
+	}
+	fn escrow_end_unsigned_from(&self, date: &str) -> String {
+		format!("Without that approval, you can take back what's left from {date}.")
+	}
+	fn escrow_end_unsigned_wait(&self) -> &'static str {
+		"If you've just approved it, give it a minute to show here."
+	}
+	fn escrow_load_failed(&self) -> &'static str {
+		"We can't read your reward right now."
+	}
+	fn escrow_loading(&self) -> &'static str {
+		"Checking your reward…"
+	}
+	fn escrow_mismatch(&self) -> &'static str {
+		"This escrow doesn't match what we have on record, so we stopped. Nothing was sent."
+	}
+	fn escrow_missed(&self) -> &'static str {
+		"We can't see it on the network yet. You can try again."
+	}
+	fn escrow_needs_wallet(&self, address: &str) -> String {
+		format!(
+			"Only the wallet that funded this reward, {address}, can end it or take money back. To do that, open this action in Verily on an Android phone with that wallet."
+		)
+	}
+	fn escrow_nothing_left(&self) -> &'static str {
+		"The whole reward has been paid out, so there's nothing to take back. Closing the escrow returns the small SOL deposit your wallet paid to open it."
+	}
+	fn escrow_other_wallet(&self, address: &str) -> String {
+		format!(
+			"That's a different wallet, so nothing was sent. Choose {address}, the one that funded this reward, and try again."
+		)
+	}
+	fn escrow_owed(&self, amount: &str) -> String {
+		format!("{amount} · owed to people who earned it")
+	}
+	fn escrow_paid_until(&self) -> &'static str {
+		"Until then, people who've already earned it can still be paid."
+	}
+	fn escrow_returnable(&self, amount: &str) -> String {
+		format!("This reward is over. {amount} is left, and it's yours to take back.")
+	}
+	fn escrow_returning(&self, amount: &str) -> String {
+		format!("{amount} · left for you if nobody else earns it")
+	}
+	fn escrow_running(&self) -> &'static str {
+		"This reward is still running."
+	}
+	fn escrow_take_back(&self, amount: &str) -> String {
+		format!("Take back {amount}")
+	}
+	fn escrow_take_back_from(&self, date: &str) -> String {
+		format!("You can take back what's left from {date}. It doesn't come back by itself.")
+	}
+	fn escrow_title(&self) -> &'static str {
+		"Your reward"
+	}
+	fn escrow_too_early(&self) -> &'static str {
+		"It's too early to take this back. Nothing was sent."
+	}
+	fn escrow_unavailable(&self) -> &'static str {
+		"We can't reach the escrow right now. Nothing was sent. Try again in a moment."
+	}
+	fn escrow_unsettled(&self) -> &'static str {
+		"We can't tell yet whether it went through. Check again before you approve anything else."
+	}
 	fn funding_approve(&self) -> &'static str {
 		"Approve in your wallet"
 	}
@@ -8715,7 +9154,7 @@ impl Messages for En {
 		format!("{total} is in escrow. You can publish the action now.")
 	}
 	fn funding_intro(&self) -> &'static str {
-		"Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Unused funds come back to you after the action ends."
+		"Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned."
 	}
 	fn funding_link_wallet(&self) -> &'static str {
 		"Link a wallet"
@@ -8769,7 +9208,7 @@ impl Messages for En {
 		format!("Linked wallet {address}")
 	}
 	fn funding_wallet_needed(&self) -> &'static str {
-		"Link the Solana wallet you'll fund the reward from. Refunds come back to it too."
+		"Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns."
 	}
 	fn funding_wallet_timed_out(&self) -> &'static str {
 		"Your wallet didn't answer in time. Try again."
@@ -8843,11 +9282,14 @@ impl Messages for En {
 	fn hub_published(&self, title: &str) -> String {
 		format!("{title} is live.")
 	}
+	fn hub_reward(&self) -> &'static str {
+		"Your reward"
+	}
 	fn hub_reward_closed(&self) -> &'static str {
-		"The reward is closed."
+		"This reward is closed. Anything that was left went back to the wallet that funded it."
 	}
 	fn hub_reward_ended(&self) -> &'static str {
-		"The reward has ended. Anything unclaimed returns to you after the refund delay."
+		"This reward has ended, so new proof doesn't earn it."
 	}
 	fn hub_reward_funded(&self) -> &'static str {
 		"Your reward is in escrow."
@@ -9857,7 +10299,7 @@ impl Messages for En {
 		"Your location wasn't precise enough. Step outside or near a window and try again."
 	}
 	fn proof_reason_location_too_old(&self) -> &'static str {
-		"Your location was too old by the time it arrived. Try again."
+		"Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic."
 	}
 	fn proof_reason_missing(&self) -> &'static str {
 		"Some proof is still missing. Finish every step first."
@@ -10134,6 +10576,12 @@ impl Messages for En {
 	}
 	fn settings_close_account_failed(&self) -> &'static str {
 		"We couldn't close your account. Try again."
+	}
+	fn settings_close_account_reward_in_escrow(&self) -> &'static str {
+		"Your account is still open, because a reward of yours still has an open escrow. Once your account is closed, we can't help you take back what's in it. Do that first: go to Create, then Your reward. If it's too early, you'll see the date there. If you'd rather leave now, type DELETE ANYWAY to close your account. You then give up all the money your rewards still have in escrow, and we can't get it back for you later. People who already earned a payout can still get theirs."
+	}
+	fn settings_close_account_reward_unsure(&self) -> &'static str {
+		"Your account is still open, because you started to fund a reward and we can't tell whether the money left your wallet. Check your wallet first. If it did, keep your account: once it's closed, we can't help you take that money back. If it didn't, type DELETE ANYWAY to close your account."
 	}
 	fn settings_close_account_subtitle(&self) -> &'static str {
 		"Remove your sign-in details and end every session."

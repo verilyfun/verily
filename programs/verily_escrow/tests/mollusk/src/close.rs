@@ -1,6 +1,12 @@
 //! `CloseEscrow`: the creator gets back what is left, and both rents, once
 //! nothing can still be paid.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use mollusk_svm::result::types::TransactionProgramResult;
+use solana_account::Account;
+use solana_instruction::AccountMeta;
+use solana_instruction::Instruction;
 use solana_program_error::ProgramError;
 use solana_pubkey::Pubkey;
 use verily_escrow::EscrowClosed;
@@ -221,4 +227,159 @@ fn only_the_spl_token_program_is_accepted() {
 		close.token_program = token_program;
 		assert_rejected(&mut harness, &close, ProgramError::InvalidAccountData);
 	}
+}
+
+/// The transaction `verily_rewards` builds for a creator's wallet, whole. Its
+/// own tests pin that it still builds exactly this, for these addresses.
+const SERVER_TRANSACTION: &str = include_str!("close_transaction.b64");
+const SERVER_CREATOR: Pubkey = Pubkey::new_from_array([3; 32]);
+const SERVER_MINT: Pubkey =
+	Pubkey::from_str_const("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
+const SERVER_POOL_ID: [u8; 16] = [7; 16];
+
+/// Reads the front of a serialized transaction.
+struct Wire<'a>(&'a [u8]);
+
+impl<'a> Wire<'a> {
+	fn take(&mut self, count: usize) -> &'a [u8] {
+		let (taken, rest) = self.0.split_at(count);
+		self.0 = rest;
+		taken
+	}
+
+	fn byte(&mut self) -> usize {
+		usize::from(self.take(1)[0])
+	}
+
+	/// A compact length. Everything in this transaction is short enough for
+	/// one byte.
+	fn length(&mut self) -> usize {
+		let length = self.byte();
+		assert!(length < 0x80, "a one-byte length");
+		length
+	}
+}
+
+/// The instructions of an unsigned v0 transaction, and the accounts that have
+/// to sign it.
+fn decode_transaction(base64: &str) -> (Vec<Pubkey>, Vec<Instruction>) {
+	let bytes = BASE64.decode(base64.trim_end()).expect("base64");
+	let mut wire = Wire(&bytes);
+	let signatures = wire.length();
+	assert!(
+		wire.take(64 * signatures).iter().all(|byte| *byte == 0),
+		"nobody has signed it"
+	);
+	assert_eq!(wire.byte(), 0x80, "a v0 message");
+	let signers = wire.byte();
+	let readonly_signers = wire.byte();
+	let readonly_others = wire.byte();
+	assert_eq!(signatures, signers);
+	let count = wire.length();
+	let accounts: Vec<Pubkey> = (0..count)
+		.map(|_| Pubkey::try_from(wire.take(32)).expect("32 bytes"))
+		.collect();
+	wire.take(32); // the blockhash
+	let instructions = (0..wire.length())
+		.map(|_| {
+			let program = accounts[wire.byte()];
+			let metas = (0..wire.length())
+				.map(|_| {
+					let index = wire.byte();
+					let writable = if index < signers {
+						index < signers - readonly_signers
+					} else {
+						index < count - readonly_others
+					};
+					AccountMeta {
+						pubkey: accounts[index],
+						is_signer: index < signers,
+						is_writable: writable,
+					}
+				})
+				.collect();
+			let length = wire.length();
+			Instruction::new_with_bytes(program, wire.take(length), metas)
+		})
+		.collect();
+	assert_eq!(wire.length(), 0, "no lookup tables");
+	assert!(wire.0.is_empty(), "nothing follows the message");
+	(accounts[..signers].to_vec(), instructions)
+}
+
+/// The escrow the server's transaction closes, with three payouts sent.
+fn opened_for_the_server() -> (Harness, u64) {
+	let mut harness = Harness::with_addresses(SERVER_CREATOR, SERVER_MINT, SERVER_POOL_ID);
+	harness.open();
+	let recipient = harness.participant();
+	for index in [0, 1, 4] {
+		harness.release(index, recipient);
+	}
+	let left = harness.terms.budget() - 3 * harness.terms.amount_per_payout;
+	assert_eq!(harness.token_amount(&harness.vault), left);
+	(harness, left)
+}
+
+#[test]
+fn the_servers_transaction_returns_the_whole_remainder_to_the_creator() {
+	let (signers, instructions) = decode_transaction(SERVER_TRANSACTION);
+	assert_eq!(signers, [SERVER_CREATOR], "only the creator signs");
+	for token_account_closed in [false, true] {
+		let (mut harness, left) = opened_for_the_server();
+		if token_account_closed {
+			harness.set_account(harness.creator_token, Account::default());
+		}
+		let had = if token_account_closed {
+			0
+		} else {
+			harness.token_amount(&harness.creator_token)
+		};
+
+		// One second early the program refuses all of it.
+		harness.set_time(harness.terms.refund_after() - 1);
+		let (result, logs) = harness.process_transaction(&instructions);
+		assert_eq!(
+			result.program_result,
+			TransactionProgramResult::Failure(1, EscrowError::EscrowStillOpen.into()),
+			"{}",
+			logs.join("\n")
+		);
+		assert_eq!(harness.token_amount(&harness.vault), left);
+
+		harness.set_time(harness.terms.refund_after());
+		let (result, logs) = harness.process_transaction(&instructions);
+		assert_eq!(
+			result.program_result,
+			TransactionProgramResult::Success,
+			"{}",
+			logs.join("\n")
+		);
+		assert_eq!(harness.token_amount(&harness.creator_token), had + left);
+		assert!(harness.is_closed(&harness.escrow));
+		assert!(harness.is_closed(&harness.vault));
+	}
+}
+
+#[test]
+fn the_servers_transaction_pays_nobody_else() {
+	let (_, instructions) = decode_transaction(SERVER_TRANSACTION);
+	let (mut harness, left) = opened_for_the_server();
+	harness.set_time(harness.terms.refund_after());
+	// The creator gave their token account away. The program alone would pay
+	// into it: it checks only the mint.
+	let stranger = Pubkey::new_unique();
+	harness.set_account(
+		harness.creator_token,
+		token_account(&harness.mint, &stranger, 0),
+	);
+	let (result, _) = harness.process_transaction(&instructions);
+	assert!(matches!(
+		result.program_result,
+		TransactionProgramResult::Failure(0, _)
+	));
+	assert_eq!(harness.token_amount(&harness.vault), left);
+	assert_eq!(harness.token_amount(&harness.creator_token), 0);
+
+	harness.process(&instructions[1]).assert_ok();
+	assert_eq!(harness.token_amount(&harness.creator_token), left);
 }

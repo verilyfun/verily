@@ -3,7 +3,9 @@
 //! place radius + optional coordinates, reward escrow funding, publishing,
 //! pause/resume, and rotating venue code generation.
 
+mod budget;
 mod place;
+mod problems;
 mod rules;
 mod schedule;
 mod status;
@@ -14,25 +16,29 @@ pub(crate) use rules::quick_name;
 pub(crate) use venue_code::drawing as qr_drawing;
 
 use leptoskit::component;
+use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
-use leptoskit::prelude::FocusRequest;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
-use leptoskit::prelude::Gesture;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
-use leptoskit::prelude::Text;
-use leptoskit::prelude::TextArea;
 use leptoskit::prelude::View;
 use leptoskit::query::use_mutation;
+use leptoskit::query::use_query;
+use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
+#[cfg(not(test))]
 use leptoskit::rpc::client::mutation_scope;
+use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_skribble::WiredCheckbox;
 use verily_ink::sketches;
 
+use self::problems::{Issue, Length, Problem, Problems, Spot, passed};
+#[cfg(test)]
+use self::status::tests::mutation_scope;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
@@ -89,33 +95,6 @@ fn section(number: usize, title: &str, seed: i64) -> Element {
 		)
 }
 
-/// The same inset and focus target as chrome::Field, with room for several lines.
-fn instructions(summary: RwSignal<String>) -> Element {
-	let label = use_l10n().editor_description_label();
-	let focus = FocusRequest::new();
-	let input = TextArea()
-		.focus_on(focus)
-		.class(theme::INPUT)
-		.class("h-28 leading-[1.45]")
-		.class(theme::ink())
-		.aria_label(label)
-		.value(summary.get())
-		.on_change(move |next: &str| summary.set(next.to_owned()));
-	View()
-		.class("w-full min-w-0 gap-2")
-		.child(
-			Text(label)
-				.class(format!("{} {}", theme::LABEL, theme::ink()))
-				.aria_hidden(true),
-		)
-		.child(
-			View()
-				.class(theme::FRAME)
-				.gesture(Gesture::tap().on_end(move |_| focus.request()))
-				.child(input),
-		)
-}
-
 /// Writes a new draft, or opens the creator's own action `draft`: editable
 /// while it's a draft, and as published after that.
 #[component]
@@ -142,36 +121,52 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
 	let notice = remember(&format!("{key}.notice"), String::new);
-	let hydrated = remember(&format!("{key}.hydrated"), || false);
+	let problems = Problems::new(&key);
+	// The stored version this form is based on. Every request about the draft
+	// names it, and the server refuses one that isn't the current version.
+	let revision = remember(&format!("{key}.revision"), || None::<i64>);
+	// Another version is stored by now, and this form holds unsaved edits.
+	let outdated = remember(&format!("{key}.outdated"), || false);
 	let is_new = draft.is_none();
 	let saved_id = remember(&format!("{key}.saved"), move || draft.clone());
 
-	let existing = use_rpc_query(move || GetDraft {
-		action_id: saved_id.get().unwrap_or_default(),
+	// A new action has nothing to read until it's saved.
+	let existing = use_query(query_scope::<GetDraft>(), move || {
+		saved_id
+			.get()
+			.map(|action_id| Args::new(GetDraft { action_id }))
 	});
 	let saved = existing.data();
 	let saved_radius = saved.as_ref().map(|draft| draft.radius_meters);
 
-	// The form as the server would store it, or what to fix first.
-	let compose = move || -> Result<DraftInput, String> {
-		if proofs.get().is_empty() {
-			return Err(l10n.editor_proof_none().to_owned());
+	// The form as the server would store it, or everything to fix first, in
+	// page order.
+	let compose = move |saving: bool| -> Result<DraftInput, Vec<Problem>> {
+		let mut found = Vec::new();
+		found.extend(Length::TITLE.check(Spot::Title, &title.get()));
+		found.extend(Length::DESCRIPTION.check(Spot::Description, &summary.get()));
+		found.extend(Length::NAME.check(Spot::Place, &place.get()));
+		let chosen = proofs.get();
+		let located = chosen.contains(&ProofKind::Presence);
+		let point = passed(pin.for_save(located, radius.get()), &mut found);
+		if chosen.is_empty() {
+			found.push(Problem::new(Spot::Proofs, Issue::NoProof));
 		}
-		let proof_rules = rules.finish(&proofs.get())?;
-		let phone = proofs.get().contains(&ProofKind::Movement);
+		let proof_rules = passed(rules.finish(&chosen), &mut found);
+		let phone = chosen.contains(&ProofKind::Movement);
 		if phone && motion.get().is_none() && !keep_motion.get() {
-			return Err(l10n.editor_motion_choose().to_owned());
+			found.push(Problem::new(Spot::MOTION, Issue::Motion));
 		}
-		let terms = schedule.input(!reward.get().trim().is_empty(), &l10n)?;
-		let (latitude, longitude) = pin
-			.for_save(
-				proofs.get().contains(&ProofKind::Presence),
-				radius.get(),
-				&l10n,
-			)?
-			.unzip();
-		let draft = DraftInput {
+		let terms = passed(schedule.terms(&reward.get(), saving), &mut found);
+		let (Some(point), Some(proof_rules), Some(terms), true) =
+			(point, proof_rules, terms, found.is_empty())
+		else {
+			return Err(found);
+		};
+		let (latitude, longitude) = point.unzip();
+		Ok(DraftInput {
 			id: saved_id.get(),
+			revision: revision.get(),
 			status: DraftStatus::Draft,
 			title: title.get(),
 			summary: summary.get(),
@@ -179,30 +174,50 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			radius_meters: radius.get(),
 			reward_amount: reward.get(),
 			schedule: Some(terms),
-			proofs: proofs.get(),
+			proofs: chosen,
 			proof_rules,
 			motion: if phone { motion.get() } else { None },
 			latitude,
 			longitude,
-		};
-		if !draft.ready_to_save() {
-			return Err(l10n.editor_field_required().to_owned());
-		}
-		Ok(draft)
+		})
 	};
 
 	// Every answer says where the action stands. It fills the form the first
-	// time, and again whenever nothing here could have been edited.
+	// time, and again with anything new, but never replaces unsaved edits.
 	let answered = existing.data_updated_at();
 	if let Some(loaded) = saved
 		&& synced.get() != answered
 	{
 		synced.set(answered);
-		if status.get() != loaded.status {
-			status.set(loaded.status);
+		let shown = revision.get();
+		let unsaved = shown.is_some()
+			&& status.get().is_draft()
+			&& !schedule.locked()
+			&& !compose(false).is_ok_and(|form| saved_form.matches(&form));
+		if unsaved {
+			// It's published, or its funding has started: no save can succeed.
+			if !status::can_edit(&loaded) {
+				problems.show(Vec::new());
+				outdated.set(true);
+			}
+		} else if shown != loaded.revision
+			|| status.get() != loaded.status
+			|| loaded
+				.schedule
+				.as_ref()
+				.is_some_and(|terms| terms.funding != schedule.funding.get())
+		{
+			if shown.is_some() && shown != loaded.revision {
+				notice.set(if status::can_edit(&loaded) {
+					l10n.editor_newer_shown().to_owned()
+				} else {
+					String::new()
+				});
+			}
+			revision.set(loaded.revision);
+			outdated.set(false);
 			confirming.set(false);
-		}
-		if (!is_new && !hydrated.get()) || schedule.locked() || !status::can_edit(&loaded) {
+			status.set(loaded.status);
 			title.set(loaded.title);
 			summary.set(loaded.summary);
 			place.set(loaded.place_name);
@@ -225,12 +240,12 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			if !loaded.proofs.is_empty() {
 				proofs.set(loaded.proofs);
 			}
-			saved_form.set(compose().ok());
-			hydrated.set(true);
+			saved_form.set(compose(false).ok());
+			problems.show(Vec::new());
 		}
 	}
 	// Until the action arrives there is nothing true to show about it.
-	if !is_new && !hydrated.get() {
+	if saved_id.get().is_some() && revision.get().is_none() {
 		return chrome::Page(Fragment::new().with(if existing.is_error() {
 			chrome::Failed(l10n.editor_load_failed(), l10n.dialog_retry(), move || {
 				existing.refetch();
@@ -239,6 +254,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			chrome::Loading(l10n.editor_loading())
 		}));
 	}
+	problems.settle(|| compose(true).err().unwrap_or_default());
 	// A confirmation asks about the form as it is, so it holds still too.
 	let asked_or_published = move || confirming.get() || !status.get().is_draft();
 	let can_change = move || !asked_or_published() && !schedule.locked();
@@ -264,9 +280,11 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 				rules.load(suggested.proof_rules, false);
 				motion.set(suggested.motion);
 				schedule.suggest(suggested.schedule);
+				problems.clear(Spot::TimeZone);
 				if !suggested.proofs.is_empty() {
 					proofs.set(suggested.proofs);
 				}
+				problems.clear_refused_proofs();
 				notice.set(l10n.editor_draft_ready().to_owned());
 			})
 			.with_on_error(move |args| {
@@ -274,27 +292,29 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			}),
 	);
 
-	let show_error = move |message: &str| {
-		notice.set(
-			match message {
-				"unsafeText" => l10n.error_action_unsafe_text(),
-				"appUnavailable" => l10n.editor_app_missing(),
-				"invalidTimeZone" => l10n.editor_time_zone_help(),
-				"invalidScheduleDate" => l10n.editor_schedule_dates(),
-				"invalidActionWindow" => l10n.editor_closes_before_opens(),
-				"invalidCapacity" => l10n.editor_whole_number_invalid(),
-				code => status::refusal(code, !reward.get().trim().is_empty(), &l10n)
-					.unwrap_or_else(|| l10n.error_action_invalid()),
-			}
-			.to_owned(),
-		);
+	let show_error = move |code: &str, sent: Option<&DraftSchedule>| {
+		let found = problems::refused(code, sent);
+		// A form that can't change has no field to fix.
+		if can_change() && !found.is_empty() {
+			notice.set(String::new());
+			problems.refuse(found);
+			return;
+		}
+		notice.set(match (found.first(), code) {
+			(Some(problem), _) => problem.issue.text(&l10n),
+			(None, "unsafeText") => l10n.error_action_unsafe_text().to_owned(),
+			(None, code) => status::refusal(code, !reward.get().trim().is_empty(), &l10n)
+				.unwrap_or_else(|| l10n.error_action_invalid())
+				.to_owned(),
+		});
 	};
 	let publish = crate::state::mutation(
 		&format!("{key}.publish"),
 		mutation_scope::<PublishAction>()
 			.with_on_error(move |args| {
 				confirming.set(false);
-				show_error(args.error.message());
+				let sent = schedule.saved.get().map(|(_, terms)| terms);
+				show_error(args.error.message(), sent.as_ref());
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
@@ -312,11 +332,15 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		&format!("{key}.save"),
 		mutation_scope::<SaveAction>()
 			.with_on_error(move |args| {
-				show_error(args.error.message());
+				match args.error.message() {
+					"revisionConflict" | "rewardTermsLocked" => outdated.set(true),
+					code => show_error(code, args.variables.draft.schedule.as_ref()),
+				}
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
 				let draft = args.variables.draft;
+				revision.set(Some(args.data.revision));
 				saved_form.set(Some(draft.clone()));
 				saved_venue.set(
 					draft
@@ -335,12 +359,12 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	// Funding fixes the whole draft, so every edit has to be saved by then.
 	let can_fund = move || {
 		!confirming.get()
-			&& schedule.can_fund(&reward.get(), &l10n)
-			&& compose().is_ok_and(|draft| saved_form.matches(&draft))
+			&& schedule.can_fund(&reward.get())
+			&& compose(false).is_ok_and(|draft| saved_form.matches(&draft))
 	};
 	let client = leptoskit::query::use_query_client();
 	let fund = move || {
-		let Some(action_id) = saved_id.get() else {
+		let Some((action_id, revision)) = saved_id.get().zip(revision.get()) else {
 			return;
 		};
 		if save.is_pending() || pin.locating() || !can_fund() {
@@ -348,7 +372,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		}
 		schedule.pending.set(true);
 		let client = client.clone();
-		wallet::begin_fund_escrow(action_id, move |result| {
+		wallet::begin_fund_escrow(action_id, revision, move |result| {
 			schedule.pending.set(false);
 			let (funding, message) = match result {
 				Ok(()) => (Some(DraftFunding::Locked), l10n.hub_reward_funded()),
@@ -372,7 +396,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		mutation_scope::<PauseAction>()
 			.with_on_error(move |args| {
 				confirming.set(false);
-				show_error(args.error.message());
+				show_error(args.error.message(), None);
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
@@ -391,8 +415,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			pause.mutate(PauseAction { action_id, paused });
 		}
 	};
-	let unfunded =
-		move || !reward.get().trim().is_empty() && schedule.funding.get() != DraftFunding::Locked;
+	let unfunded = move || !reward.get().trim().is_empty() && !schedule.funding.get().was_funded();
 	let ask = move || {
 		notice.set(String::new());
 		confirming.set(true);
@@ -443,6 +466,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 						current.push(kind);
 					}
 					proofs.set(current);
+					problems.clear_refused_proofs();
 					notice.set(String::new());
 				})
 				.build()
@@ -450,16 +474,26 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		.collect::<Vec<_>>();
 
 	let publishing = publish.is_pending() || pause.is_pending();
-	let steps = if confirming.get() {
+	let steps = if outdated.get() {
+		status::outdated(move || {
+			existing.refetch();
+			revision.set(None);
+		})
+	} else if confirming.get() {
 		status::confirmation(
 			&title.get(),
+			status.get().is_draft().then(|| schedule.funding.get()),
 			publishing,
 			move || confirming.set(false),
 			move || {
 				if status.get() == DraftStatus::Paused {
 					set_paused(false);
-				} else if let Some(action_id) = saved_id.get() {
-					publish.mutate(PublishAction { action_id });
+				} else if let Some((action_id, revision)) = saved_id.get().zip(revision.get()) {
+					publish.mutate(PublishAction {
+						action_id,
+						revision,
+						with_reward: schedule.funding.get() == DraftFunding::Locked,
+					});
 				}
 			},
 		)
@@ -472,18 +506,13 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 						.label(l10n.editor_save())
 						.disabled(schedule.locked() || pin.locating() || save.is_pending())
 						.on_press(move || {
-							let draft = compose().and_then(|draft| {
-								// Only a new save needs a reward to outlast the hour.
-								let terms =
-									schedule.for_save(!reward.get().trim().is_empty(), &l10n)?;
-								Ok(DraftInput {
-									schedule: Some(terms),
-									..draft
-								})
-							});
-							match draft {
-								Ok(draft) => save.mutate(SaveAction { draft }),
-								Err(message) => notice.set(message),
+							notice.set(String::new());
+							match compose(true) {
+								Ok(draft) => {
+									problems.show(Vec::new());
+									save.mutate(SaveAction { draft });
+								}
+								Err(found) => problems.show(found),
 							}
 						})
 						.seed(223)
@@ -501,17 +530,21 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 							|| saved_id.get().is_none(),
 					)
 					// Once funding starts, what's here is what was saved.
-					.on_press(move || match compose() {
-						Err(message) if !schedule.locked() => notice.set(message),
-						Ok(draft) if !schedule.locked() && !saved_form.matches(&draft) => {
-							notice.set(l10n.editor_save_before_publishing().to_owned());
+					.on_press(move || {
+						notice.set(String::new());
+						problems.show(Vec::new());
+						match compose(false) {
+							Err(found) if !schedule.locked() => problems.show(found),
+							Ok(draft) if !schedule.locked() && !saved_form.matches(&draft) => {
+								notice.set(l10n.editor_save_before_publishing().to_owned());
+							}
+							_ if unfunded() => {
+								notice.set(l10n.editor_fund_first().to_owned());
+								// It may have been funded elsewhere since this was read.
+								existing.refetch();
+							}
+							_ => ask(),
 						}
-						_ if unfunded() => {
-							notice.set(l10n.editor_fund_first().to_owned());
-							// It may have been funded elsewhere since this was read.
-							existing.refetch();
-						}
-						_ => ask(),
 					})
 					.seed(225)
 					.build(),
@@ -653,6 +686,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 																if !tpl.proofs.is_empty() {
 																	proofs.set(tpl.proofs.clone());
 																}
+																problems.clear_refused_proofs();
 																starter.set(None);
 																notice.set(
 																	l10n.editor_draft_ready()
@@ -682,15 +716,21 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 									201,
 									Fragment::new()
 										.with(section(1, l10n.editor_basics_heading(), 202))
-										.with(
-											chrome::Field::builder()
-												.label(l10n.editor_title_label())
-												.value(title.get())
-												.on_change(move |next| title.set(next.to_owned()))
-												.seed(203)
-												.build(),
-										)
-										.with(instructions(summary)),
+										.with(problems.field(
+											Spot::Title,
+											title.get(),
+											false,
+											move |next| {
+												title.set(next.to_owned());
+											},
+										))
+										.with(problems.text_area(
+											Spot::Description,
+											summary.get(),
+											move |next| {
+												summary.set(next.to_owned());
+											},
+										)),
 								))
 								.child(chrome::RoleCard(
 									Role::Place,
@@ -702,15 +742,15 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 												.class("items-center")
 												.child(sketches::place_map(209)),
 										)
-										.with(
-											chrome::Field::builder()
-												.label(l10n.editor_place_pin())
-												.value(place.get())
-												.on_change(move |next| place.set(next.to_owned()))
-												.seed(211)
-												.build(),
-										)
-										.with(pin.fields(radius, saved_radius)),
+										.with(problems.field(
+											Spot::Place,
+											place.get(),
+											false,
+											move |next| {
+												place.set(next.to_owned());
+											},
+										))
+										.with(pin.fields(radius, saved_radius, problems)),
 								)),
 						)
 						.child(
@@ -723,29 +763,45 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 											.with(section(3, l10n.editor_proof_heading(), 215))
 											.with(chrome::Muted(l10n.editor_proof_help()))
 											.with(
-												View()
-													.class(
-														"flex flex-row flex-wrap gap-x-3 gap-y-1",
-													)
-													.children(Fragment::new().with(proof_choices)),
+												problems.choices(
+													Spot::Proofs,
+													View()
+														.class(
+															"flex flex-row flex-wrap gap-x-3 gap-y-1",
+														)
+														.role(AriaRole::Group)
+														.aria_label(l10n.editor_proof_heading())
+														.children(
+															Fragment::new().with(proof_choices),
+														),
+												),
 											)
 											.with(
 												View().class(theme::STACK).children(
 													proofs
 														.get()
 														.into_iter()
-														.map(|kind| rules.fields(kind))
+														.map(|kind| rules.fields(kind, problems))
 														.collect::<Vec<_>>(),
 												),
 											)
 											.with(
 												proofs.get().contains(&ProofKind::Movement).then(
-													|| motion_picker(motion, keep_motion.get()),
+													|| {
+														motion_picker(
+															motion,
+															keep_motion.get(),
+															problems,
+														)
+													},
 												),
 											),
 									)),
 								)
-								.child(status::part("mt-3", dim_terms).child(schedule.timing()))
+								.child(
+									status::part("mt-3", dim_terms)
+										.child(schedule.timing(problems)),
+								)
 								.child(
 									status::part("pt-3", dim_terms).child(chrome::RoleCard(
 										Role::Reward,
@@ -763,40 +819,39 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 													))
 													.child(sketches::coin(32.0, 219)),
 											)
+											.with(problems.field(
+												Spot::Amount,
+												reward.get(),
+												schedule.locked(),
+												move |next| reward.set(next.to_owned()),
+											))
 											.with(
-												chrome::Field::builder()
-													.label(l10n.editor_reward_amount_label())
-													.value(reward.get())
-													.disabled(schedule.locked())
-													.on_change(move |next| {
-														reward.set(next.to_owned())
-													})
-													.seed(221)
-													.build(),
-											)
-											.with(
-												(!reward.get().trim().is_empty())
-													.then(|| schedule.reward()),
+												(!reward.get().trim().is_empty()).then(|| {
+													schedule.reward(&reward.get(), problems)
+												}),
 											)
 											.with(chrome::Body(l10n.editor_reward_help()))
-											.with(if schedule.locked() {
-												Some(chrome::Muted(l10n.editor_reward_locked()))
-											} else if !reward.get().trim().is_empty()
-												&& !asked_or_published()
-												&& !can_fund()
-											{
-												Some(chrome::Muted(
-													l10n.editor_save_before_funding(),
-												))
-											} else {
-												None
-											})
+											.with(
+												if schedule.funding.get() == DraftFunding::Ended {
+													Some(chrome::Muted(l10n.editor_reward_ended()))
+												} else if schedule.locked() {
+													Some(chrome::Muted(l10n.editor_reward_locked()))
+												} else if !reward.get().trim().is_empty()
+													&& !asked_or_published()
+													&& !can_fund()
+												{
+													Some(chrome::Muted(
+														l10n.editor_save_before_funding(),
+													))
+												} else {
+													None
+												},
+											)
 											.with(Show(
 												move || {
 													saved_id.get().is_some()
 														&& !reward.get().trim().is_empty()
-														&& schedule.funding.get()
-															!= DraftFunding::Locked
+														&& !schedule.funding.get().was_funded()
 												},
 												move || {
 													chrome::Quiet::builder()
@@ -819,22 +874,23 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 								})),
 						),
 				)
-				.with(
-					View()
-						.child(Show(
-							move || !notice.get().is_empty(),
-							move || chrome::Body(notice.get()).class("mb-3"),
-						))
-						.child(steps),
-				),
+				.with(View().child(problems.line(&notice.get())).child(steps)),
 		)
 		.build()
 }
 
-fn motion_picker(motion: RwSignal<Option<PhoneMotion>>, keep_existing: bool) -> Element {
+fn motion_picker(
+	motion: RwSignal<Option<PhoneMotion>>,
+	keep_existing: bool,
+	problems: Problems,
+) -> Element {
 	use PhoneMotion::{Rotation, Shake, Stillness};
 	let l10n = use_l10n();
 	let current = motion.get();
+	let choose = move |next| {
+		problems.clear(Spot::MOTION);
+		motion.set(Some(next));
+	};
 	let choices = [
 		(l10n.editor_motion_rotation(), Rotation { repetitions: 1 }),
 		(l10n.editor_motion_shake(), Shake { repetitions: 1 }),
@@ -850,22 +906,32 @@ fn motion_picker(motion: RwSignal<Option<PhoneMotion>>, keep_existing: bool) -> 
 			.selected(selected)
 			.on_press(move || {
 				if !selected {
-					motion.set(Some(target));
+					choose(target);
 				}
 			})
 			.seed(270 + index as i64)
 			.build()
 	})
 	.collect::<Vec<_>>();
-	let picker = View()
-		.class(theme::STACK)
-		.child(View().class(theme::ROW).children(choices));
+	let wrong = problems.at(Spot::MOTION).is_some();
+	let picker = View().class(theme::STACK).child(
+		problems.choices(
+			Spot::MOTION,
+			View()
+				.class(theme::ROW)
+				.role(AriaRole::Group)
+				.aria_label(l10n.editor_motion_type_label())
+				.children(choices),
+		),
+	);
 	let Some(target) = current else {
-		return picker.child(chrome::Muted(if keep_existing {
+		let hint = if keep_existing {
 			l10n.editor_motion_keep()
 		} else {
 			l10n.editor_motion_choose()
-		}));
+		};
+		// The problem already says so.
+		return picker.children((!wrong).then(|| chrome::Muted(hint)));
 	};
 	let step = |increase| {
 		let adjust = |value: u32| if increase { value + 1 } else { value - 1 };
@@ -887,7 +953,7 @@ fn motion_picker(motion: RwSignal<Option<PhoneMotion>>, keep_existing: bool) -> 
 				l10n.editor_motion_fewer()
 			})
 			.disabled(!next.is_valid())
-			.on_press(move || motion.set(Some(next)))
+			.on_press(move || choose(next))
 			.seed(if increase { 275 } else { 274 })
 			.build()
 	};

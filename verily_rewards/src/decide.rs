@@ -3,12 +3,12 @@
 //! Chain bytes are decoded here. Nothing in this module opens a socket or
 //! treats a signature as proof that an escrow is funded.
 
-use solana_kit_associated_token_account::{AssociatedTokenSeeds, TOKEN_PROGRAM};
+use solana_kit_associated_token_account::{AssociatedTokenSeeds, SYSTEM_PROGRAM, TOKEN_PROGRAM};
 use solana_kit_core::Address;
 use solana_kit_core::crypto::find_program_address;
 use verily_shared::{ActionAuthoringProblem, RewardPoolStatus};
 
-use crate::gateway::RawAccount;
+use crate::gateway::{EscrowSnapshot, RawAccount};
 
 /// Account discriminator for `RewardEscrow`.
 pub const ESCROW_DISCRIMINATOR: u8 = 1;
@@ -493,6 +493,176 @@ pub fn inspect_funding(
 	}
 }
 
+/// Whether `decoded`, read at `escrow_address`, is the escrow `expected`
+/// describes. The arbiter is the caller's to check: only a release needs it to
+/// be the gateway's.
+fn is_this_pool(
+	expected: &ExpectedEscrow,
+	stored_expiry: StoredExpiry,
+	escrow_address: Address,
+	decoded: &DecodedEscrow,
+) -> bool {
+	decoded.creator == expected.creator
+		&& decoded.mint == expected.mint
+		&& decoded.pool_id == expected.pool_id
+		&& decoded.amount_per_payout == expected.amount_per_payout
+		&& decoded.max_payouts == expected.max_payouts
+		&& stored_expiry.allows(expected.expires_at, decoded.expires_at)
+		&& decoded.refund_delay == expected.refund_delay
+		&& self::escrow_address(&expected.program, &decoded.creator, &decoded.pool_id)
+			== Some((escrow_address, decoded.bump))
+}
+
+/// Inputs for reading the state of an escrow the server once saw funded.
+#[derive(Clone, Debug)]
+pub struct EscrowInput {
+	/// Terms stored for the pool.
+	pub expected: ExpectedEscrow,
+	/// How `expected.expires_at` relates to the escrow's.
+	pub stored_expiry: StoredExpiry,
+	/// Address the server derived and read.
+	pub escrow_address: Address,
+	/// The escrow, its vault and the clock, from one finalized slot.
+	pub snapshot: EscrowSnapshot,
+	/// Unix seconds when the server saw the escrow finalized and funded.
+	pub funded_at: i64,
+	/// Indexes the server has assigned, the most the arbiter can have released.
+	pub reserved: u16,
+	/// Releases the server has already settled for the pool.
+	pub recorded_released: u16,
+}
+
+/// What became of an escrow the server once saw funded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EscrowState {
+	/// It is still there.
+	Open(Box<OpenEscrow>),
+	/// Its creator closed it and took back what was left.
+	Closed,
+}
+
+/// A pool's escrow at one finalized slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenEscrow {
+	/// The account, already matched with the pool.
+	pub escrow: DecodedEscrow,
+	/// Atoms in the vault, which is what a close returns.
+	pub balance: u64,
+	/// The cluster's clock at that slot, unix seconds.
+	pub unix_time: i64,
+}
+
+impl OpenEscrow {
+	/// The program's own rule for `CloseEscrow`, on the program's own clock.
+	///
+	/// From here the finalized bitmap is final too: every index is set, or the
+	/// program refuses each release that is left. That clock never runs
+	/// backwards, so a release still in flight cannot land any more.
+	#[must_use]
+	pub const fn can_close(&self) -> bool {
+		self.escrow.released_count == self.escrow.max_payouts
+			|| self.unix_time >= self.escrow.refund_after
+	}
+
+	/// Whether `EndEarly` would still change anything.
+	#[must_use]
+	pub const fn can_end_early(&self) -> bool {
+		!self.can_close() && self.unix_time < self.escrow.expires_at
+	}
+}
+
+/// Why a read cannot say what became of an escrow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscrowUnknown {
+	/// Something is there, and it is not this pool's escrow, cannot pay, or
+	/// contradicts itself.
+	Mismatch,
+	/// Nothing is there, at a slot when the program could not have closed it.
+	/// The node is behind, or wrong.
+	Implausible,
+}
+
+/// Reads what became of the pool's escrow from one finalized snapshot.
+///
+/// A missing account does not say why it is missing, so "closed" needs all of
+/// this: the server once read this escrow, at this address, at `finalized`
+/// (the caller asks only for a pool it funded that way); only `CloseEscrow`
+/// removes such an account, and only its creator can sign that; nothing is
+/// there at a finalized slot; and by that slot's own clock the program could
+/// have allowed the close. The last one is what catches a node that has not
+/// caught up with the funding, or that lost the account.
+pub fn inspect_escrow(input: &EscrowInput) -> Result<EscrowState, EscrowUnknown> {
+	let snapshot = &input.snapshot;
+	let account = match &snapshot.escrow {
+		// Anyone can send lamports to the address of a closed escrow, which
+		// leaves an empty account that the system program owns.
+		Some(account) if account.owner != SYSTEM_PROGRAM || !account.data.is_empty() => account,
+		_ if close_was_possible(input) => return Ok(EscrowState::Closed),
+		_ => return Err(EscrowUnknown::Implausible),
+	};
+	let escrow = decode_escrow(&account.data).ok_or(EscrowUnknown::Mismatch)?;
+	if account.owner != input.expected.program
+		|| escrow.arbiter != input.expected.arbiter
+		|| !is_this_pool(
+			&input.expected,
+			input.stored_expiry,
+			input.escrow_address,
+			&escrow,
+		)
+		|| !count_matches_bitmap(&escrow)
+	{
+		return Err(EscrowUnknown::Mismatch);
+	}
+	let VaultState::Payable(balance) = vault_state(
+		input.escrow_address,
+		escrow.mint,
+		escrow.vault,
+		snapshot.vault.as_ref(),
+	) else {
+		return Err(EscrowUnknown::Mismatch);
+	};
+	let open = Box::new(OpenEscrow {
+		escrow,
+		balance,
+		unix_time: snapshot.unix_time,
+	});
+	// A release is recorded at `confirmed`, so a finalized count may trail it.
+	// Once the bitmap is final it cannot: this is another escrow, opened at the
+	// same address after the pool's own was closed.
+	if open.can_close() && escrow.released_count < input.recorded_released {
+		return Err(EscrowUnknown::Mismatch);
+	}
+	Ok(EscrowState::Open(open))
+}
+
+/// Whether the escrow counts exactly the payouts its bitmap has set.
+///
+/// The count decides whether a close is allowed, and the bitmap which payouts
+/// were paid. `ReleasePayout` is the only instruction that changes either. It
+/// changes both, once for each index below `max_payouts`, so an escrow where
+/// they differ is not one the program wrote.
+fn count_matches_bitmap(escrow: &DecodedEscrow) -> bool {
+	let paid = || (0..MAX_PAYOUTS).filter(|index| payout_bit_set(&escrow.released, *index));
+	paid().count() == usize::from(escrow.released_count)
+		&& paid().all(|index| index < escrow.max_payouts)
+}
+
+/// Whether the program could have closed the escrow by the snapshot's clock.
+///
+/// The earliest refund date is the refund delay after the escrow could first
+/// have ended: when the server saw it funded, or its own end if that was
+/// sooner. Before that date the program closes only an escrow that paid every
+/// index, and the arbiter releases only the indexes the server assigned.
+fn close_was_possible(input: &EscrowInput) -> bool {
+	let earliest_refund = input
+		.funded_at
+		.min(input.expected.expires_at)
+		.saturating_add(i64::from(input.expected.refund_delay));
+	let now = input.snapshot.unix_time;
+	now >= earliest_refund
+		|| (now > input.funded_at && input.reserved >= input.expected.max_payouts)
+}
+
 /// Decides a release from chain bytes. This does not send a transaction.
 #[must_use]
 pub fn decide_release(input: &ReleaseInput) -> ReleaseOutcome {
@@ -508,24 +678,12 @@ pub fn decide_release(input: &ReleaseInput) -> ReleaseOutcome {
 	if decoded.arbiter != input.expected.arbiter {
 		return failed(ReleaseCode::ArbiterMismatch, false);
 	}
-	if decoded.creator != input.expected.creator
-		|| decoded.mint != input.expected.mint
-		|| decoded.pool_id != input.expected.pool_id
-		|| decoded.amount_per_payout != input.expected.amount_per_payout
-		|| decoded.max_payouts != input.expected.max_payouts
-		|| !input
-			.stored_expiry
-			.allows(input.expected.expires_at, decoded.expires_at)
-		|| decoded.refund_delay != input.expected.refund_delay
-	{
-		return failed(ReleaseCode::EscrowMismatch, false);
-	}
-	let Some((derived, bump)) =
-		escrow_address(&input.expected.program, &decoded.creator, &decoded.pool_id)
-	else {
-		return failed(ReleaseCode::EscrowMismatch, false);
-	};
-	if derived != input.escrow_address || decoded.bump != bump {
+	if !is_this_pool(
+		&input.expected,
+		input.stored_expiry,
+		input.escrow_address,
+		&decoded,
+	) {
 		return failed(ReleaseCode::EscrowMismatch, false);
 	}
 	if decoded.released_count < input.recorded_released {
@@ -1034,5 +1192,214 @@ mod tests {
 			input.finalized = Some(escrow_account(&paid));
 			assert_eq!(decide_release(&input), ReleaseOutcome::AlreadyReleased);
 		}
+	}
+
+	/// The sample escrow, funded a day before its end, read at `unix_time`.
+	fn read_at(unix_time: i64, escrow: Option<RawAccount>) -> EscrowInput {
+		let (expected, decoded, escrow_address) = sample();
+		EscrowInput {
+			expected,
+			stored_expiry: StoredExpiry::MatchedAtFunding,
+			escrow_address,
+			snapshot: EscrowSnapshot {
+				escrow,
+				vault: Some(vault_account(&decoded, 2_000)),
+				unix_time,
+			},
+			funded_at: expected.expires_at - 86_400,
+			reserved: 0,
+			recorded_released: 0,
+		}
+	}
+
+	fn open_at(unix_time: i64, decoded: &DecodedEscrow) -> OpenEscrow {
+		match inspect_escrow(&read_at(unix_time, Some(escrow_account(decoded)))) {
+			Ok(EscrowState::Open(open)) => *open,
+			other => panic!("expected an open escrow, got {other:?}"),
+		}
+	}
+
+	/// The escrow after the program released `indexes`.
+	fn paid(escrow: &DecodedEscrow, indexes: &[u16]) -> DecodedEscrow {
+		DecodedEscrow {
+			released: indexes
+				.iter()
+				.fold(escrow.released, |bits, index| with_payout_bit(bits, *index)),
+			released_count: u16::try_from(indexes.len()).unwrap(),
+			..*escrow
+		}
+	}
+
+	#[test]
+	fn a_close_is_allowed_exactly_when_the_program_allows_it() {
+		let (_, decoded, _) = sample();
+		let refund = decoded.refund_after;
+		assert!(!open_at(refund - 1, &decoded).can_close());
+		assert!(open_at(refund, &decoded).can_close());
+		assert_eq!(open_at(refund, &decoded).balance, 2_000);
+
+		// The creator ended the escrow on chain a day sooner, and the escrow's
+		// own date is the one that counts.
+		let sooner = moved(&decoded, -86_400);
+		assert!(!open_at(refund - 86_401, &sooner).can_close());
+		assert!(open_at(refund - 86_400, &sooner).can_close());
+
+		// Once every index is paid there is nothing to wait for.
+		let first = paid(&decoded, &[0]);
+		assert!(!open_at(decoded.expires_at - 1, &first).can_close());
+		let all = paid(&decoded, &[0, 1]);
+		assert!(open_at(decoded.expires_at - 1, &all).can_close());
+	}
+
+	#[test]
+	fn an_escrow_whose_count_is_not_its_bitmap_is_not_read() {
+		let (_, decoded, _) = sample();
+		let counted = |count, indexes: &[u16]| DecodedEscrow {
+			released_count: count,
+			..paid(&decoded, indexes)
+		};
+		for (what, escrow) in [
+			("every index counted and none set", counted(2, &[])),
+			("one more counted than set", counted(2, &[1])),
+			("one more set than counted", counted(1, &[0, 1])),
+			("every index set and none counted", counted(0, &[0, 1])),
+			("an index the escrow does not have", counted(2, &[0, 5])),
+			("the last bit of the bitmap", counted(1, &[MAX_PAYOUTS - 1])),
+		] {
+			for unix_time in [decoded.expires_at - 1, decoded.refund_after] {
+				assert_eq!(
+					inspect_escrow(&read_at(unix_time, Some(escrow_account(&escrow)))),
+					Err(EscrowUnknown::Mismatch),
+					"{what}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn ending_early_stops_at_the_escrows_own_end() {
+		let (_, decoded, _) = sample();
+		let end = decoded.expires_at;
+		assert!(open_at(end - 1, &decoded).can_end_early());
+		assert!(!open_at(end, &decoded).can_end_early());
+		assert!(!open_at(end - 1, &moved(&decoded, -1)).can_end_early());
+		assert!(!open_at(end - 1, &paid(&decoded, &[0, 1])).can_end_early());
+	}
+
+	#[test]
+	fn a_missing_escrow_is_closed_only_when_the_program_could_have_closed_it() {
+		let (expected, decoded, _) = sample();
+		let delay = i64::from(expected.refund_delay);
+		let funded_at = expected.expires_at - 86_400;
+		let gone = |unix_time, reserved| {
+			inspect_escrow(&EscrowInput {
+				reserved,
+				..read_at(unix_time, None)
+			})
+		};
+		let behind = Err(EscrowUnknown::Implausible);
+
+		// The creator could have ended it the moment it was funded.
+		assert_eq!(gone(funded_at + delay - 1, 0), behind);
+		assert_eq!(gone(funded_at + delay, 0), Ok(EscrowState::Closed));
+
+		// Before that only a pool that gave out every index could be paid out,
+		// and never at a slot from before the funding.
+		assert_eq!(gone(funded_at + 1, 1), behind);
+		assert_eq!(gone(funded_at + 1, 2), Ok(EscrowState::Closed));
+		assert_eq!(gone(funded_at, 2), behind);
+
+		// It was already over when the server saw it funded.
+		let late = |unix_time| {
+			inspect_escrow(&EscrowInput {
+				funded_at: decoded.refund_after,
+				..read_at(unix_time, None)
+			})
+		};
+		assert_eq!(late(decoded.refund_after - 1), behind);
+		assert_eq!(late(decoded.refund_after), Ok(EscrowState::Closed));
+	}
+
+	#[test]
+	fn lamports_sent_to_a_closed_escrow_do_not_hide_the_close() {
+		let (_, decoded, _) = sample();
+		let account = |owner, data| {
+			inspect_escrow(&read_at(
+				decoded.refund_after,
+				Some(RawAccount {
+					owner,
+					data,
+					executable: false,
+				}),
+			))
+		};
+		assert_eq!(account(SYSTEM_PROGRAM, vec![]), Ok(EscrowState::Closed));
+		let mismatch = Err(EscrowUnknown::Mismatch);
+		assert_eq!(account(SYSTEM_PROGRAM, vec![0]), mismatch);
+		assert_eq!(account(address(9), vec![]), mismatch);
+		assert_eq!(
+			account(SYSTEM_PROGRAM, encode_escrow(&decoded).to_vec()),
+			mismatch
+		);
+	}
+
+	#[test]
+	fn another_escrow_or_vault_is_never_this_pools() {
+		let (_, decoded, _) = sample();
+		let refund = decoded.refund_after;
+		let mismatch = Err(EscrowUnknown::Mismatch);
+		for wrong in [
+			DecodedEscrow {
+				creator: address(8),
+				..decoded
+			},
+			DecodedEscrow {
+				arbiter: address(8),
+				..decoded
+			},
+			DecodedEscrow {
+				mint: address(8),
+				..decoded
+			},
+			DecodedEscrow {
+				vault: address(8),
+				..decoded
+			},
+			DecodedEscrow {
+				amount_per_payout: 999,
+				..decoded
+			},
+			DecodedEscrow {
+				max_payouts: 3,
+				..decoded
+			},
+			// No instruction moves an end later: this one was opened again.
+			moved(&decoded, 1),
+		] {
+			let input = read_at(refund + 1, Some(escrow_account(&wrong)));
+			assert_eq!(inspect_escrow(&input), mismatch, "{wrong:?}");
+		}
+
+		let mut input = read_at(refund, Some(escrow_account(&decoded)));
+		input.snapshot.vault = None;
+		assert_eq!(inspect_escrow(&input), mismatch);
+	}
+
+	#[test]
+	fn a_final_bitmap_with_fewer_releases_than_recorded_is_another_escrow() {
+		let (_, decoded, _) = sample();
+		let read = |unix_time| {
+			inspect_escrow(&EscrowInput {
+				recorded_released: 1,
+				..read_at(unix_time, Some(escrow_account(&decoded)))
+			})
+		};
+		// Before the refund date the finalized count may only trail the
+		// release that was recorded at `confirmed`.
+		assert!(matches!(
+			read(decoded.refund_after - 1),
+			Ok(EscrowState::Open(_))
+		));
+		assert_eq!(read(decoded.refund_after), Err(EscrowUnknown::Mismatch));
 	}
 }

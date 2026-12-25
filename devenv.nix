@@ -98,6 +98,16 @@ let
       export DEVENV_ROOT="$project_root"
       exec "${config.env.DEVENV_PROFILE}/bin/${script}" ${arguments} "$@"
     '';
+  # Reads the pushed commits that the remote doesn't have. Old local branches
+  # stay out of it, and so does history that is public already. Of a push with
+  # several branches, prek names only the first.
+  secretsPushHook = pkgs.writeShellScript "verily-secrets-push-hook" ''
+    set -euo pipefail
+    # gitleaks passes when git doesn't know the commit, so ask git first.
+    pushed="$(${pkgs.git}/bin/git rev-parse --verify "''${PRE_COMMIT_TO_REF:-HEAD}^{commit}")"
+    exec ${pkgs.gitleaks}/bin/gitleaks detect --verbose --redact --config .gitleaks.toml \
+      --log-opts="$pushed --not --remotes=''${PRE_COMMIT_REMOTE_NAME:-origin}"
+  '';
   # Reads the port of this checkout's running Postgres from its pid file, so
   # several worktrees can each run a private database.
   resolvePostgresPort = ''
@@ -232,9 +242,12 @@ in
       "secrets:push" = {
         enable = true;
         name = "secrets:push";
-        description = "Check git history for leaked secrets with gitleaks.";
-        entry = "${pkgs.gitleaks}/bin/gitleaks detect --verbose --redact --config .gitleaks.toml";
+        description = "Check the pushed commits for leaked secrets with gitleaks.";
+        entry = "${secretsPushHook}";
         pass_filenames = false;
+        # Without it, prek skips a push whose files aren't in the working tree,
+        # such as a secret that a later commit removed.
+        always_run = true;
         stages = [ "pre-push" ];
       };
       "push:lint" = {

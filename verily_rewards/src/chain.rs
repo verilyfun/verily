@@ -47,6 +47,9 @@ pub const RELEASE_PAYOUT_DISCRIMINATOR: u8 = 1;
 /// Instruction discriminator for `EscrowInstruction::EndEarly` in `programs/verily_escrow`.
 pub const END_EARLY_DISCRIMINATOR: u8 = 2;
 
+/// Instruction discriminator for `EscrowInstruction::CloseEscrow` in `programs/verily_escrow`.
+pub const CLOSE_ESCROW_DISCRIMINATOR: u8 = 3;
+
 /// A recent blockhash and the height after which a transaction using it can no
 /// longer land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +197,79 @@ pub fn build_end_early_instruction(
 		],
 		data: vec![END_EARLY_DISCRIMINATOR],
 	}
+}
+
+/// Builds `CloseEscrow` for `programs/verily_escrow`, and before it the
+/// creation of the token account it pays into.
+///
+/// The creator may have closed the account they paid from, and the program
+/// needs one. It also checks only that account's mint, and pays it the whole
+/// vault, so the address is derived here from the creator's own wallet, and
+/// the creation fails if the account there is no longer theirs.
+///
+/// The account list is the program's declaration order. `None` when an address
+/// does not derive or an instruction does not fit the kit's limits.
+#[must_use]
+pub fn build_close_escrow_instructions(
+	program: Address,
+	creator: Address,
+	escrow: Address,
+	vault: Address,
+	mint: Address,
+) -> Option<[Instruction; 2]> {
+	let creator_token = associated_token_address(creator, mint)?;
+	let create = build_create_token_account_instruction(creator, creator, creator_token, mint)?;
+	let close = Instruction {
+		program_address: program,
+		accounts: vec![
+			AccountMeta {
+				address: creator,
+				role: AccountRole::WritableSigner,
+			},
+			AccountMeta {
+				address: escrow,
+				role: AccountRole::Writable,
+			},
+			AccountMeta {
+				address: vault,
+				role: AccountRole::Writable,
+			},
+			AccountMeta {
+				address: creator_token,
+				role: AccountRole::Writable,
+			},
+			AccountMeta {
+				address: mint,
+				role: AccountRole::Readonly,
+			},
+			AccountMeta {
+				address: TOKEN_PROGRAM,
+				role: AccountRole::Readonly,
+			},
+		],
+		data: vec![CLOSE_ESCROW_DISCRIMINATOR],
+	};
+	Some([create, close])
+}
+
+/// Creates `associated_token` for `owner` at `payer`'s cost, or does nothing
+/// when it is already there. `None` when it does not fit the kit's limits.
+fn build_create_token_account_instruction(
+	payer: Address,
+	owner: Address,
+	associated_token: Address,
+	mint: Address,
+) -> Option<Instruction> {
+	AssociatedTokenInstruction::CreateIdempotent(CreateAccounts {
+		payer,
+		associated_token,
+		owner,
+		mint,
+		system_program: SYSTEM_PROGRAM,
+		token_program: TOKEN_PROGRAM,
+	})
+	.instruction(Limits::new(128, 16))
+	.ok()
 }
 
 /// Fetches a recent blockhash at `confirmed`.
@@ -456,19 +532,12 @@ pub async fn build_and_sign_release_transaction(
 	let fee_payer = signers.fee_payer.address();
 	let arbiter = signers.arbiter.address();
 
-	let create_ata = AssociatedTokenInstruction::CreateIdempotent(CreateAccounts {
-		payer: fee_payer,
-		associated_token: recipient_token,
-		owner: recipient_wallet,
-		mint,
-		system_program: SYSTEM_PROGRAM,
-		token_program: TOKEN_PROGRAM,
-	})
-	.instruction(Limits::new(128, 16))
-	.map_err(|_| ReleaseOutcome::Failed {
-		code: ReleaseCode::ReleaseRejected,
-		retryable: false,
-	})?;
+	let create_ata =
+		build_create_token_account_instruction(fee_payer, recipient_wallet, recipient_token, mint)
+			.ok_or(ReleaseOutcome::Failed {
+				code: ReleaseCode::ReleaseRejected,
+				retryable: false,
+			})?;
 
 	let release = build_release_payout_instruction(
 		program,
@@ -1027,6 +1096,7 @@ mod tests {
 					serde_json::to_string(&self.genesis).unwrap_or_else(|_| "null".to_owned())
 				}
 				"getAccountInfo" => account_json(&self.accounts, &parsed),
+				"getMultipleAccounts" => accounts_json(&self.accounts, &parsed),
 				"getLatestBlockhash" => format!(
 					r#"{{"context":{{"slot":1}},"value":{{"blockhash":"{}","lastValidBlockHeight":500}}}}"#,
 					self.blockhash
@@ -1049,12 +1119,40 @@ mod tests {
 			.pointer("/params/0")
 			.and_then(|value| value.as_str())
 			.unwrap_or("");
-		let Some(account) = accounts.get(address) else {
-			return r#"{"context":{"slot":1},"value":null}"#.to_owned();
+		format!(
+			r#"{{"context":{{"slot":1}},"value":{}}}"#,
+			value_json(accounts.get(address))
+		)
+	}
+
+	/// Answers only a `finalized` read: anything else finds nothing.
+	fn accounts_json(
+		accounts: &BTreeMap<String, RawAccount>,
+		request: &serde_json::Value,
+	) -> String {
+		let finalized =
+			request.pointer("/params/1/commitment") == Some(&serde_json::Value::from("finalized"));
+		let values: Vec<String> = request
+			.pointer("/params/0")
+			.and_then(|addresses| addresses.as_array())
+			.into_iter()
+			.flatten()
+			.filter_map(|address| address.as_str())
+			.map(|address| value_json(accounts.get(address).filter(|_| finalized)))
+			.collect();
+		format!(
+			r#"{{"context":{{"slot":1}},"value":[{}]}}"#,
+			values.join(",")
+		)
+	}
+
+	fn value_json(account: Option<&RawAccount>) -> String {
+		let Some(account) = account else {
+			return "null".to_owned();
 		};
 		let data = base64::engine::general_purpose::STANDARD.encode(&account.data);
 		format!(
-			r#"{{"context":{{"slot":1}},"value":{{"executable":{},"lamports":1,"owner":"{}","rentEpoch":0,"space":{},"data":["{data}","base64"]}}}}"#,
+			r#"{{"executable":{},"lamports":1,"owner":"{}","rentEpoch":0,"space":{},"data":["{data}","base64"]}}"#,
 			if account.executable { "true" } else { "false" },
 			account.owner,
 			account.data.len(),
@@ -1434,6 +1532,139 @@ mod tests {
 		assert_eq!(only.program, program);
 		assert_eq!(only.accounts, vec![creator, escrow]);
 		assert_eq!(only.data, vec![END_EARLY_DISCRIMINATOR]);
+	}
+
+	#[test]
+	fn a_close_pays_the_creators_own_token_account_and_only_they_sign() {
+		let program = crate::config::ESCROW_PROGRAM_ID.parse().unwrap();
+		let creator = Address::from_bytes([3; 32]);
+		let mint = devnet_mint();
+		let (escrow, _bump) =
+			crate::decide::escrow_address(&program, &creator, &[7u8; 16]).unwrap();
+		let vault = associated_token_address(escrow, mint).unwrap();
+		let creator_token = associated_token_address(creator, mint).unwrap();
+		let instructions =
+			build_close_escrow_instructions(program, creator, escrow, vault, mint).unwrap();
+		let wire = build_creator_transaction(creator, recent_blockhash(), &instructions).unwrap();
+		assert_eq!(
+			wire,
+			include_str!("../../programs/verily_escrow/tests/mollusk/src/close_transaction.b64")
+				.trim_end(),
+			"the Mollusk suite runs this file against the program"
+		);
+		let (tx, decoded) = decode(&wire);
+
+		assert_eq!(tx.message().static_accounts()[0], creator);
+		assert_eq!(tx.message().signers(), core::slice::from_ref(&creator));
+		assert!(tx.signatures().iter().all(Option::is_none));
+		let [create, close] = decoded.as_slice() else {
+			panic!("two instructions");
+		};
+		assert_eq!(create.program, ASSOCIATED_TOKEN_PROGRAM);
+		assert_eq!(
+			create.accounts,
+			vec![
+				creator,
+				creator_token,
+				creator,
+				mint,
+				SYSTEM_PROGRAM,
+				TOKEN_PROGRAM
+			]
+		);
+		assert_eq!(create.data, vec![1], "the idempotent creation");
+		assert_eq!(close.program, program);
+		assert_eq!(
+			close.accounts,
+			vec![creator, escrow, vault, creator_token, mint, TOKEN_PROGRAM]
+		);
+		assert_eq!(close.data, vec![CLOSE_ESCROW_DISCRIMINATOR]);
+	}
+
+	/// An endpoint that has `accounts` and `clock`.
+	fn chain_at(
+		accounts: impl IntoIterator<Item = (Address, RawAccount)>,
+		clock: Option<RawAccount>,
+	) -> Client<Scripted> {
+		let genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+		client(Scripted {
+			accounts: accounts
+				.into_iter()
+				.chain(clock.map(|clock| (CLOCK_ADDRESS, clock)))
+				.map(|(address, account)| (address.to_string(), account))
+				.collect(),
+			genesis: genesis.to_owned(),
+			blockhash: genesis.to_owned(),
+			unavailable: false,
+		})
+	}
+
+	fn clock_at(unix_time: i64) -> RawAccount {
+		let mut data = vec![0; CLOCK_SIZE];
+		data[32..].copy_from_slice(&unix_time.to_le_bytes());
+		RawAccount {
+			owner: OWNER_ADDRESS,
+			data,
+			executable: false,
+		}
+	}
+
+	#[tokio::test]
+	async fn an_escrow_its_vault_and_the_clock_are_read_together_at_finalized() {
+		let escrow = Address::from_bytes([1; 32]);
+		let vault = Address::from_bytes([2; 32]);
+		let account = |byte: u8| RawAccount {
+			owner: Address::from_bytes([9; 32]),
+			data: vec![byte],
+			executable: false,
+		};
+		let rpc = chain_at(
+			[(escrow, account(1)), (vault, account(2))],
+			Some(clock_at(1_700_000_000)),
+		);
+		assert_eq!(
+			fetch_escrow_snapshot(&rpc, escrow, vault).await,
+			Ok(EscrowSnapshot {
+				escrow: Some(account(1)),
+				vault: Some(account(2)),
+				unix_time: 1_700_000_000,
+			})
+		);
+		let gone = chain_at([], Some(clock_at(-5)));
+		assert_eq!(
+			fetch_escrow_snapshot(&gone, escrow, vault).await,
+			Ok(EscrowSnapshot {
+				escrow: None,
+				vault: None,
+				unix_time: -5,
+			})
+		);
+	}
+
+	#[tokio::test]
+	async fn an_answer_without_a_clock_does_not_say_the_escrow_is_gone() {
+		let escrow = Address::from_bytes([1; 32]);
+		let vault = Address::from_bytes([2; 32]);
+		let mut foreign = clock_at(1_700_000_000);
+		foreign.owner = Address::from_bytes([9; 32]);
+		let mut short = clock_at(1_700_000_000);
+		short.data.pop();
+		for clock in [None, Some(foreign), Some(short)] {
+			assert_eq!(
+				fetch_escrow_snapshot(&chain_at([], clock), escrow, vault).await,
+				Err(ChainFailure::RpcInvalid)
+			);
+		}
+		let down = client(Scripted {
+			accounts: BTreeMap::new(),
+			genesis: String::new(),
+			blockhash: String::new(),
+			unavailable: true,
+		});
+		assert_eq!(
+			fetch_escrow_snapshot(&down, escrow, vault).await,
+			Err(ChainFailure::RpcUnavailable)
+		);
 	}
 
 	#[test]
