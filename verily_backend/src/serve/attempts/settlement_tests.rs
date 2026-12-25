@@ -75,6 +75,7 @@ pub(super) async fn accepted(db: &Db, auth: &Auth, action: &ActionRow, email: &s
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
+		measurement: None,
 		captured_at: Utc::now(),
 	}
 	.insert(db)

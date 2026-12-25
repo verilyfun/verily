@@ -30,6 +30,7 @@ use leptoskit::query::use_mutation;
 use leptoskit::query::use_query;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
+#[cfg(not(test))]
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
@@ -37,6 +38,8 @@ use leptoskit_skribble::WiredCheckbox;
 use verily_ink::sketches;
 
 use self::problems::{Issue, Length, Problem, Problems, Spot, passed};
+#[cfg(test)]
+use self::status::tests::mutation_scope;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
@@ -120,7 +123,11 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
 	let notice = remember(&format!("{key}.notice"), String::new);
 	let problems = Problems::new(&key);
-	let hydrated = remember(&format!("{key}.hydrated"), || false);
+	// The stored version this form is based on. Every request about the draft
+	// names it, and the server refuses one that isn't the current version.
+	let revision = remember(&format!("{key}.revision"), || None::<i64>);
+	// Another version is stored by now, and this form holds unsaved edits.
+	let outdated = remember(&format!("{key}.outdated"), || false);
 	let is_new = draft.is_none();
 	let saved_id = remember(&format!("{key}.saved"), move || draft.clone());
 
@@ -160,6 +167,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		let (latitude, longitude) = point.unzip();
 		Ok(DraftInput {
 			id: saved_id.get(),
+			revision: revision.get(),
 			status: DraftStatus::Draft,
 			title: title.get(),
 			summary: summary.get(),
@@ -176,17 +184,41 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	};
 
 	// Every answer says where the action stands. It fills the form the first
-	// time, and again whenever nothing here could have been edited.
+	// time, and again with anything new, but never replaces unsaved edits.
 	let answered = existing.data_updated_at();
 	if let Some(loaded) = saved
 		&& synced.get() != answered
 	{
 		synced.set(answered);
-		if status.get() != loaded.status {
-			status.set(loaded.status);
+		let shown = revision.get();
+		let unsaved = shown.is_some()
+			&& status.get().is_draft()
+			&& !schedule.locked()
+			&& !compose(false).is_ok_and(|form| saved_form.matches(&form));
+		if unsaved {
+			// It's published, or its funding has started: no save can succeed.
+			if !status::can_edit(&loaded) {
+				problems.show(Vec::new());
+				outdated.set(true);
+			}
+		} else if shown != loaded.revision
+			|| status.get() != loaded.status
+			|| loaded
+				.schedule
+				.as_ref()
+				.is_some_and(|terms| terms.funding != schedule.funding.get())
+		{
+			if shown.is_some() && shown != loaded.revision {
+				notice.set(if status::can_edit(&loaded) {
+					l10n.editor_newer_shown().to_owned()
+				} else {
+					String::new()
+				});
+			}
+			revision.set(loaded.revision);
+			outdated.set(false);
 			confirming.set(false);
-		}
-		if (!is_new && !hydrated.get()) || schedule.locked() || !status::can_edit(&loaded) {
+			status.set(loaded.status);
 			title.set(loaded.title);
 			summary.set(loaded.summary);
 			place.set(loaded.place_name);
@@ -211,11 +243,10 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			}
 			saved_form.set(compose(false).ok());
 			problems.show(Vec::new());
-			hydrated.set(true);
 		}
 	}
 	// Until the action arrives there is nothing true to show about it.
-	if !is_new && !hydrated.get() {
+	if saved_id.get().is_some() && revision.get().is_none() {
 		return chrome::Page(Fragment::new().with(if existing.is_error() {
 			chrome::Failed(l10n.editor_load_failed(), l10n.dialog_retry(), move || {
 				existing.refetch();
@@ -302,11 +333,15 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		&format!("{key}.save"),
 		mutation_scope::<SaveAction>()
 			.with_on_error(move |args| {
-				show_error(args.error.message(), args.variables.draft.schedule.as_ref());
+				match args.error.message() {
+					"revisionConflict" | "rewardTermsLocked" => outdated.set(true),
+					code => show_error(code, args.variables.draft.schedule.as_ref()),
+				}
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
 				let draft = args.variables.draft;
+				revision.set(Some(args.data.revision));
 				saved_form.set(Some(draft.clone()));
 				saved_venue.set(
 					draft
@@ -330,7 +365,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	};
 	let client = leptoskit::query::use_query_client();
 	let fund = move || {
-		let Some(action_id) = saved_id.get() else {
+		let Some((action_id, revision)) = saved_id.get().zip(revision.get()) else {
 			return;
 		};
 		if save.is_pending() || pin.locating() || !can_fund() {
@@ -338,7 +373,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		}
 		schedule.pending.set(true);
 		let client = client.clone();
-		wallet::begin_fund_escrow(action_id, move |result| {
+		wallet::begin_fund_escrow(action_id, revision, move |result| {
 			schedule.pending.set(false);
 			let (funding, message) = match result {
 				Ok(()) => (Some(DraftFunding::Locked), l10n.hub_reward_funded()),
@@ -381,8 +416,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			pause.mutate(PauseAction { action_id, paused });
 		}
 	};
-	let unfunded =
-		move || !reward.get().trim().is_empty() && schedule.funding.get() != DraftFunding::Locked;
+	let unfunded = move || !reward.get().trim().is_empty() && !schedule.funding.get().was_funded();
 	let ask = move || {
 		notice.set(String::new());
 		confirming.set(true);
@@ -441,16 +475,26 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		.collect::<Vec<_>>();
 
 	let publishing = publish.is_pending() || pause.is_pending();
-	let steps = if confirming.get() {
+	let steps = if outdated.get() {
+		status::outdated(move || {
+			existing.refetch();
+			revision.set(None);
+		})
+	} else if confirming.get() {
 		status::confirmation(
 			&title.get(),
+			status.get().is_draft().then(|| schedule.funding.get()),
 			publishing,
 			move || confirming.set(false),
 			move || {
 				if status.get() == DraftStatus::Paused {
 					set_paused(false);
-				} else if let Some(action_id) = saved_id.get() {
-					publish.mutate(PublishAction { action_id });
+				} else if let Some((action_id, revision)) = saved_id.get().zip(revision.get()) {
+					publish.mutate(PublishAction {
+						action_id,
+						revision,
+						with_reward: schedule.funding.get() == DraftFunding::Locked,
+					});
 				}
 			},
 		)
@@ -788,24 +832,27 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 												}),
 											)
 											.with(chrome::Body(l10n.editor_reward_help()))
-											.with(if schedule.locked() {
-												Some(chrome::Muted(l10n.editor_reward_locked()))
-											} else if !reward.get().trim().is_empty()
-												&& !asked_or_published()
-												&& !can_fund()
-											{
-												Some(chrome::Muted(
-													l10n.editor_save_before_funding(),
-												))
-											} else {
-												None
-											})
+											.with(
+												if schedule.funding.get() == DraftFunding::Ended {
+													Some(chrome::Muted(l10n.editor_reward_ended()))
+												} else if schedule.locked() {
+													Some(chrome::Muted(l10n.editor_reward_locked()))
+												} else if !reward.get().trim().is_empty()
+													&& !asked_or_published()
+													&& !can_fund()
+												{
+													Some(chrome::Muted(
+														l10n.editor_save_before_funding(),
+													))
+												} else {
+													None
+												},
+											)
 											.with(Show(
 												move || {
 													saved_id.get().is_some()
 														&& !reward.get().trim().is_empty()
-														&& schedule.funding.get()
-															!= DraftFunding::Locked
+														&& !schedule.funding.get().was_funded()
 												},
 												move || {
 													chrome::Quiet::builder()

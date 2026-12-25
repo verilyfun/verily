@@ -152,6 +152,7 @@ struct CameraOperationTests {
         let cancelled = CameraOperation(driver: driver) {}
         _ = try await cancelled.invoke(video)
         cancelled.fail(.cancelled)
+        precondition(cancelled.lostRecording)
         cancelled.finish(movie)
         do {
             _ = try await cancelled.invoke(.stop)
@@ -165,6 +166,7 @@ struct CameraOperationTests {
             _ = try await interrupted.invoke(.stop)
             preconditionFailure("Unexpected recording end accepted")
         } catch PluginError.cancelled {}
+        precondition(!interrupted.lostRecording && !missing.lostRecording)
         precondition(driver.closes == 5)
     }
 

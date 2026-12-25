@@ -44,7 +44,8 @@ fn center(cell: MapCell) -> LatLng {
 	LatLng::new(latitude, longitude)
 }
 
-/// The camera that shows every cell beside the zoom buttons.
+/// The camera that shows every cell beside the zoom buttons and above the
+/// credit.
 ///
 /// It cuts the longitude circle in its largest empty gap, so neighbouring
 /// cells across the date line stay together.
@@ -63,6 +64,9 @@ fn fit(cells: &[MapCell], (width, height): Size) -> Camera {
 		.map(|pair| (pair[0], pair[1]))
 		.max_by_key(|(from, to)| to - from)
 		.unwrap_or((first, first));
+	// The same cell a full turn further east would round to another longitude,
+	// and a single place could then span the whole world.
+	let west = if west == first + WORLD { first } else { west };
 	let bounds = LatLngBounds::new(
 		center(MapCell {
 			north: south,
@@ -71,10 +75,9 @@ fn fit(cells: &[MapCell], (width, height): Size) -> Camera {
 		.wrapped(),
 		center(MapCell { north, east: last }).wrapped(),
 	);
-	let free = width - street_map::CONTROLS;
-	let camera = Camera::fit(bounds, free, height, INSET);
-	Camera::new(camera.center, camera.zoom.min(OPENING_ZOOM))
-		.dragged(-street_map::CONTROLS / 2.0, 0.0)
+	let (right, bottom) = (street_map::CONTROLS, street_map::CREDIT);
+	let camera = Camera::fit(bounds, width - right, height - bottom, INSET);
+	Camera::new(camera.center, camera.zoom.min(OPENING_ZOOM)).dragged(-right / 2.0, -bottom / 2.0)
 }
 
 /// Pins whose targets would overlap share one. Moving the map keeps the
@@ -168,9 +171,13 @@ pub(super) fn actions(
 	let markers = group(&cells, camera, size);
 	let selection = remember("do.map.selection", String::new);
 	let selected = selection.get();
+	let chosen = placed
+		.iter()
+		.position(|(card, _)| card.id == selected)
+		.unwrap_or(0);
 	let active = markers
 		.iter()
-		.position(|marker| marker.indices.iter().any(|&i| placed[i].0.id == selected))
+		.position(|marker| marker.indices.contains(&chosen))
 		.unwrap_or(0);
 
 	let mut frame = View()
@@ -227,7 +234,8 @@ pub(super) fn actions(
 				.camera(camera)
 				.on_camera(Arc::clone(&move_to))
 				.closest(CLOSEST)
-				.held((markers[active].x, markers[active].y))
+				// Its own place, because a shared pin stands at another one.
+				.held(camera.project(center(cells[chosen]), size.0, size.1))
 				.marks(marks)
 				.build(),
 		);
@@ -352,12 +360,31 @@ mod tests {
 		assert_eq!(markers[0].indices, [0, 1]);
 		assert!(markers[0].x < markers[1].x && markers[0].y > markers[1].y);
 		for marker in markers {
-			assert!((INSET - 1.0..=SMALLEST.1 - INSET + 1.0).contains(&marker.y));
+			let bottom = SMALLEST.1 - street_map::CREDIT - INSET;
+			assert!(
+				(INSET - 1.0..=bottom + 1.0).contains(&marker.y),
+				"{marker:?}"
+			);
 			assert!(marker.x >= INSET - 1.0);
 			assert!(marker.x <= SMALLEST.0 - street_map::CONTROLS - INSET + 1.0);
 		}
 		let across = f64::from(SMALLEST.0) * street_map::metres(camera);
 		assert!((15_000.0..25_000.0).contains(&across), "{across}");
+	}
+
+	#[test]
+	fn places_on_one_longitude_open_on_their_streets_everywhere() {
+		let half = 180 * MapCell::PER_DEGREE;
+		for east in -half..half {
+			let [south, north] = [10_300, 10_301].map(|north| MapCell { north, east });
+			for cells in [&[south][..], &[south, north]] {
+				let camera = fit(cells, SMALLEST);
+				assert!(camera.zoom > 12.0, "{cells:?}: {camera:?}");
+				let (x, _) = camera.project(center(south), SMALLEST.0, SMALLEST.1);
+				let middle = (SMALLEST.0 - street_map::CONTROLS) / 2.0;
+				assert!((x - middle).abs() < 0.5, "{cells:?}: {x}");
+			}
+		}
 	}
 
 	#[test]
@@ -379,7 +406,11 @@ mod tests {
 		let cells = world.map(|(lat, lng)| MapCell::rounded(lat, lng).unwrap());
 		let camera = fit(&cells, SMALLEST);
 		for marker in group(&cells, camera, SMALLEST) {
-			assert!((INSET - 1.0..=SMALLEST.1 - INSET + 1.0).contains(&marker.y));
+			let bottom = SMALLEST.1 - street_map::CREDIT - INSET;
+			assert!(
+				(INSET - 1.0..=bottom + 1.0).contains(&marker.y),
+				"{marker:?}"
+			);
 			assert!(marker.x >= INSET - 1.0, "{marker:?}");
 			let right = SMALLEST.0 - street_map::CONTROLS - INSET;
 			assert!(marker.x <= right + 1.0, "{marker:?}");
@@ -727,6 +758,27 @@ mod tests {
 	}
 
 	#[test]
+	fn zooming_holds_the_chosen_place_while_it_shares_a_pin() {
+		let (mut ui, _, room) = nearby(320.0);
+		open_map(&mut ui, room);
+		let sing = button("Show 2 actions including Sing");
+		ui.tap(&sing).unwrap();
+		let start = ui.find(&sing).unwrap().frame;
+		for _ in 0..3 {
+			ui.tap(&button("Zoom out")).unwrap();
+		}
+		assert!(ui.find(&button("Show 3 actions including Walk")).is_ok());
+		for _ in 0..3 {
+			ui.tap(&button("Zoom in")).unwrap();
+		}
+		let back = ui.find(&sing).unwrap().frame;
+		assert!(
+			(back.x - start.x).abs() < 0.1 && (back.y - start.y).abs() < 0.1,
+			"{start:?} {back:?}"
+		);
+	}
+
+	#[test]
 	fn the_map_credits_its_data() {
 		let (mut ui, _, room) = nearby(320.0);
 		open_map(&mut ui, room);
@@ -745,6 +797,7 @@ mod tests {
 			assert_eq!(credit.props.href(), Some(address));
 			assert!(credit.frame.x + credit.frame.width <= map.x + map.width);
 			assert!(credit.frame.y + credit.frame.height <= map.y + map.height);
+			assert!(credit.frame.y >= map.y + map.height - street_map::CREDIT);
 		}
 	}
 

@@ -1033,6 +1033,14 @@
   "@editorRewardLocked": {
     "description": "Shown when reward terms can no longer change."
   },
+  "editorRewardEnded": "This reward has ended, so nobody can earn it any more.",
+  "@editorRewardEnded": {
+    "description": "Under the reward terms of an action whose funded reward has ended."
+  },
+  "editorRewardEndedUnpublished": "The reward ended before this went live, so it wasn't published. You can still publish it without a reward.",
+  "@editorRewardEndedUnpublished": {
+    "description": "Shown when publishing is refused because the reward ended after the creator confirmed it."
+  },
   "editorRewardStatusAwaiting": "Waiting for escrow",
   "@editorRewardStatusAwaiting": {
     "description": "Reward pool status: funding prepared, not confirmed."
@@ -1056,6 +1064,26 @@
   "editorSaveBeforePublishing": "Save your changes before you publish.",
   "@editorSaveBeforePublishing": {
     "description": "Shown when someone presses Publish with unsaved edits. Only the saved draft can go live."
+  },
+  "editorChangedTitle": "This draft was changed somewhere else",
+  "@editorChangedTitle": {
+    "description": "Title of the card in place of Save and Publish when the draft was edited, funded or published on another device, by an App, or by an agent, while this form has unsaved edits."
+  },
+  "editorChangedBody": "Your edits are still on this page, but they aren't saved. Loading the newer version replaces them, so copy anything you want to keep first.",
+  "@editorChangedBody": {
+    "description": "Body of the card that says the draft was changed somewhere else."
+  },
+  "editorChangedLoad": "Load the newer version",
+  "@editorChangedLoad": {
+    "description": "Button that replaces this form's unsaved edits with the stored draft."
+  },
+  "editorChangedUnpublished": "This draft was changed somewhere else, so it wasn't published.",
+  "@editorChangedUnpublished": {
+    "description": "Shown when publishing is refused because a newer version of the draft is stored."
+  },
+  "editorNewerShown": "This draft was changed somewhere else. You're looking at the newer version now.",
+  "@editorNewerShown": {
+    "description": "Shown when a form without unsaved edits has just been updated to a newer version of the draft."
   },
   "editorNotPublished": "This action isn't live, so there's nothing to pause or restart.",
   "@editorNotPublished": {
@@ -1093,6 +1121,14 @@
   "editorPublishConfirmBody": "Everyone will be able to see it, and its details can't change after that. You can pause it at any time.",
   "@editorPublishConfirmBody": {
     "description": "Body of the publish confirmation. Says nothing about when it opens, because the action can have a later opening date."
+  },
+  "editorPublishWithReward": "It goes live with its reward.",
+  "@editorPublishWithReward": {
+    "description": "In the publish confirmation of a draft whose reward is in escrow and still on offer."
+  },
+  "editorPublishWithoutReward": "Its reward has ended, so it goes live without one.",
+  "@editorPublishWithoutReward": {
+    "description": "In the publish confirmation of a draft whose funded reward has ended."
   },
   "editorPublishConfirm": "Publish now",
   "@editorPublishConfirm": {
@@ -3719,6 +3755,10 @@
       }
     }
   },
+  "captureInterrupted": "The recording was interrupted. Start again when you’re ready.",
+  "@captureInterrupted": {
+    "description": "Shown after Stop when leaving the app, or a phone call, ended the recording early. Nothing of it is kept."
+  },
   "captureLimitReached": "Stopped at the {limit} limit",
   "@captureLimitReached": {
     "description": "Shown when a recording stopped itself at the maximum length.",
@@ -4523,6 +4563,122 @@
         "type": "String"
       },
       "threshold": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredTitle": "What Verily measured",
+  "@reviewMeasuredTitle": {
+    "description": "Heading over the sentences that say what the server measured in a proof."
+  },
+  "reviewMeasuredPlace": "The check-in was {distance} from the middle of the place. The action allows {radius}.",
+  "@reviewMeasuredPlace": {
+    "description": "How far a check-in was from its place. distance and radius are unitMeters or unitKilometers.",
+    "placeholders": {
+      "distance": {
+        "type": "String"
+      },
+      "radius": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredAccuracy": "The phone gave its position to within {accuracy}.",
+  "@reviewMeasuredAccuracy": {
+    "description": "How exact the phone said its position was. accuracy is unitMeters or unitKilometers.",
+    "placeholders": {
+      "accuracy": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredCode": "The venue code was right. It can't be used again.",
+  "@reviewMeasuredCode": {
+    "description": "Shown to a reviewer for a venue code proof."
+  },
+  "reviewMeasuredApp": "The App confirmed this.",
+  "@reviewMeasuredApp": {
+    "description": "Shown to a reviewer for proof that a connected App confirmed."
+  },
+  "reviewMeasuredRepetitions": "Verily counted {counted} of {wanted} movements in {seconds, plural, =1{1 second} other{{seconds} seconds}}.",
+  "@reviewMeasuredRepetitions": {
+    "description": "Turns, shakes or tosses counted in the sensor trace, for a reviewer.",
+    "placeholders": {
+      "counted": {
+        "type": "int"
+      },
+      "seconds": {
+        "type": "int"
+      },
+      "wanted": {
+        "type": "int"
+      }
+    }
+  },
+  "reviewMeasuredSteady": "{seconds, plural, =1{The phone was held steady for 1 second.} other{The phone was held steady for {seconds} seconds.}}",
+  "@reviewMeasuredSteady": {
+    "description": "Shown to a reviewer for a hold-still proof that stayed steady.",
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
+  "reviewMeasuredUnsteady": "The phone moved too much to count as held still.",
+  "@reviewMeasuredUnsteady": {
+    "description": "Shown to a reviewer for a hold-still proof that moved."
+  },
+  "reviewMeasuredFound": "Verily's check found “{label}”.",
+  "@reviewMeasuredFound": {
+    "description": "The automatic check matched. label is one of the localCheck names.",
+    "placeholders": {
+      "label": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredNotFound": "Verily's check didn't find “{label}”.",
+  "@reviewMeasuredNotFound": {
+    "description": "The automatic check did not match. label is one of the localCheck names.",
+    "placeholders": {
+      "label": {
+        "type": "String"
+      }
+    }
+  },
+  "reviewMeasuredLength": "{seconds, plural, =1{The recording runs 1 second.} other{The recording runs {seconds} seconds.}} The action asks for {shortest} to {longest}.",
+  "@reviewMeasuredLength": {
+    "description": "How long a recording is, next to the seconds that the action allows.",
+    "placeholders": {
+      "longest": {
+        "type": "int"
+      },
+      "seconds": {
+        "type": "int"
+      },
+      "shortest": {
+        "type": "int"
+      }
+    }
+  },
+  "reviewMeasuredNothing": "Verily has no measurement for this proof.",
+  "@reviewMeasuredNothing": {
+    "description": "Shown to a reviewer when a proof can't be opened and nothing was measured."
+  },
+  "unitMeters": "{meters}\u00a0m",
+  "@unitMeters": {
+    "description": "A distance in meters.",
+    "placeholders": {
+      "meters": {
+        "type": "int"
+      }
+    }
+  },
+  "unitKilometers": "{km}\u00a0km",
+  "@unitKilometers": {
+    "description": "A distance in kilometers, with one decimal.",
+    "placeholders": {
+      "km": {
         "type": "String"
       }
     }
@@ -7502,6 +7658,14 @@
   "reviewReasonLocalCheck": "Quick check didn't run",
   "@reviewReasonLocalCheck": {
     "description": "Review queue category local_check_unavailable."
+  },
+  "reviewReasonLocalCheckMissed": "Automatic check found no match",
+  "@reviewReasonLocalCheckMissed": {
+    "description": "Review queue category local_check_missed."
+  },
+  "reviewReasonRecordingLength": "Recording too short or too long",
+  "@reviewReasonRecordingLength": {
+    "description": "Review queue category recording_length."
   },
   "reviewReasonVerifier": "Automatic check unavailable",
   "@reviewReasonVerifier": {
