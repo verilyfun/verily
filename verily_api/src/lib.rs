@@ -1458,7 +1458,21 @@ pub struct ModerationCaseRow {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ModerationCaseDetail {
 	pub case: ModerationCaseRow,
+	/// What was reported, or nothing when it no longer exists.
+	#[serde(default)]
+	pub reported: Option<ReportedContent>,
+	/// Whether the caller made the decision that is being appealed, so that
+	/// someone else has to answer the appeal.
+	#[serde(default)]
+	pub decided_by_viewer: bool,
 	pub audit: Vec<ModerationAuditItem>,
+}
+
+/// What a report is about, in the words other people see. Untrusted text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReportedContent {
+	pub title: String,
+	pub text: Vec<String>,
 }
 
 /// One recorded step in a moderation case.

@@ -4671,6 +4671,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Linking a wallet needs Verily on Android with a Solana wallet app installed.`
 	fn me_wallet_unsupported(&self) -> &'static str;
+	/// Shown instead of the buttons to the reviewer whose decision is appealed.
+	///
+	/// `You made this decision, so another reviewer has to answer the appeal.`
+	fn moderation_another_reviewer(&self) -> &'static str;
 	/// Status shown on a reported case in the moderation queue.
 	///
 	/// `{status, select, open{Open} under_review{Under review} appealed{Appealed} other{Status unavailable}}`
@@ -4679,18 +4683,62 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Clear case`
 	fn moderation_clear_case(&self) -> &'static str;
+	/// Shown when the reported item was deleted.
+	///
+	/// `What was reported no longer exists.`
+	fn moderation_gone(&self) -> &'static str;
 	/// Shown to a reviewer when the reported item is out of use while the case is open.
 	///
 	/// `On hold until this is decided.`
 	fn moderation_held(&self) -> &'static str;
+	/// Takes the reported item out of use.
+	///
+	/// `Put on hold`
+	fn moderation_hold(&self) -> &'static str;
+	/// Confirms the hold that the report itself caused.
+	///
+	/// `Keep on hold`
+	fn moderation_keep_hold(&self) -> &'static str;
+	/// Grants the owner's appeal and puts the item back in use.
+	///
+	/// `Lift the decision`
+	fn moderation_lift(&self) -> &'static str;
+	/// Shown when one report fails to load.
+	///
+	/// `We couldn't load this report`
+	fn moderation_load_failed(&self) -> &'static str;
+	/// Shown while one report loads.
+	///
+	/// `Loading the report…`
+	fn moderation_loading(&self) -> &'static str;
 	/// Records a removal decision for the reported item.
 	///
 	/// `Mark as removed`
 	fn moderation_mark_removed(&self) -> &'static str;
+	/// Opens the reported item, the steps so far and the decision buttons.
+	///
+	/// `See the report`
+	fn moderation_open(&self) -> &'static str;
 	/// Why a reported item was reported, shown to a reviewer.
 	///
 	/// `{reason, select, spam{Spam} harassment{Harassment} hate{Hate} sexual_exploitation{Sexual exploitation} child_safety{Child safety} violence{Violence} self_harm{Self-harm} dangerous_activity{Dangerous activity} privacy{Privacy} fraud{Fraud} other{Something else}}`
 	fn moderation_reason(&self, reason: &str) -> String;
+	/// Heading above the reported item in its owner's words.
+	///
+	/// `What was reported`
+	fn moderation_reported_title(&self) -> &'static str;
+	/// Heading of one step in a report, above the note written with it.
+	///
+	/// `{action, select, held{Put on hold} removed{Marked as removed} cleared{Cleared} under_review{Taken on by a reviewer} appealed{The owner's appeal} other{Changed}}`
+	fn moderation_step(&self, action: &str) -> String;
+	/// What kind of thing a report is about, above its reason.
+	///
+	/// `{kind, select, action{Reported action} attempt{Reported attempt} account{Reported account} app{Reported App} other{Reported item}}`
+	fn moderation_target(&self, kind: &str) -> String;
+	/// Turns the owner's appeal down.
+	///
+	/// `Keep the decision`
+	fn moderation_uphold(&self) -> &'static str;
 	/// Explains that the live count is a guide and the recording is what gets checked.
 	///
 	/// `The live count helps you pace yourself. Your recording is what gets checked after you submit.`
@@ -9895,6 +9943,9 @@ impl Messages for En {
 	fn me_wallet_unsupported(&self) -> &'static str {
 		"Linking a wallet needs Verily on Android with a Solana wallet app installed."
 	}
+	fn moderation_another_reviewer(&self) -> &'static str {
+		"You made this decision, so another reviewer has to answer the appeal."
+	}
 	fn moderation_case_status(&self, status: &str) -> String {
 		match status {
 			"open" => "Open".to_owned(),
@@ -9906,11 +9957,32 @@ impl Messages for En {
 	fn moderation_clear_case(&self) -> &'static str {
 		"Clear case"
 	}
+	fn moderation_gone(&self) -> &'static str {
+		"What was reported no longer exists."
+	}
 	fn moderation_held(&self) -> &'static str {
 		"On hold until this is decided."
 	}
+	fn moderation_hold(&self) -> &'static str {
+		"Put on hold"
+	}
+	fn moderation_keep_hold(&self) -> &'static str {
+		"Keep on hold"
+	}
+	fn moderation_lift(&self) -> &'static str {
+		"Lift the decision"
+	}
+	fn moderation_load_failed(&self) -> &'static str {
+		"We couldn't load this report"
+	}
+	fn moderation_loading(&self) -> &'static str {
+		"Loading the report…"
+	}
 	fn moderation_mark_removed(&self) -> &'static str {
 		"Mark as removed"
+	}
+	fn moderation_open(&self) -> &'static str {
+		"See the report"
 	}
 	fn moderation_reason(&self, reason: &str) -> String {
 		match reason {
@@ -9926,6 +9998,31 @@ impl Messages for En {
 			"fraud" => "Fraud".to_owned(),
 			_ => "Something else".to_owned(),
 		}
+	}
+	fn moderation_reported_title(&self) -> &'static str {
+		"What was reported"
+	}
+	fn moderation_step(&self, action: &str) -> String {
+		match action {
+			"held" => "Put on hold".to_owned(),
+			"removed" => "Marked as removed".to_owned(),
+			"cleared" => "Cleared".to_owned(),
+			"under_review" => "Taken on by a reviewer".to_owned(),
+			"appealed" => "The owner's appeal".to_owned(),
+			_ => "Changed".to_owned(),
+		}
+	}
+	fn moderation_target(&self, kind: &str) -> String {
+		match kind {
+			"action" => "Reported action".to_owned(),
+			"attempt" => "Reported attempt".to_owned(),
+			"account" => "Reported account".to_owned(),
+			"app" => "Reported App".to_owned(),
+			_ => "Reported item".to_owned(),
+		}
+	}
+	fn moderation_uphold(&self) -> &'static str {
+		"Keep the decision"
 	}
 	fn movement_capture_advisory(&self) -> &'static str {
 		"The live count helps you pace yourself. Your recording is what gets checked after you submit."

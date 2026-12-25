@@ -7,6 +7,8 @@
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Connection;
+use leptoskit_db::Db;
+use leptoskit_db::DbError;
 use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
@@ -14,6 +16,7 @@ use leptoskit_db::Statement;
 use leptoskit_db::Table;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
+use uuid::Uuid;
 use verily_api::AppealReceipt;
 use verily_api::AttemptStatus;
 use verily_api::ReviewDecision;
@@ -62,6 +65,9 @@ use crate::schema::Reviewer;
 use crate::schema::SpokenChallengeRow;
 
 const REVIEW_LINK_SECONDS: u32 = 5 * 60;
+
+/// Why accepted proof still waits for a reviewer: its reward is large.
+const PAYOUT_HOLD: &str = "high_value_payout_review";
 
 /// Reviewers and workers must read the current decision *after* acquiring
 /// the same lock. SQLite already begins an immediate write transaction.
@@ -632,6 +638,19 @@ pub(super) async fn decided_by_reviewer(
 	Ok(!rows.is_empty())
 }
 
+/// The newest decision on what a proof shows. A hold for a large reward says
+/// nothing about that, and [`hold_for_payout`] decides it anew each time.
+pub(super) async fn decision_on_proof(
+	connection: &impl Read,
+	evidence: Id<Evidence>,
+) -> rpc::Result<Option<EvidenceDecision>> {
+	decision_history(evidence)
+		.filter(|row| row.reason_code.ne(PAYOUT_HOLD))
+		.first(connection)
+		.await
+		.map_err(db)
+}
+
 /// Sends an accepted attempt to a person when it would win a payout above the
 /// review threshold and a reviewer has not seen all of its proof. Without
 /// this the payout would be reserved, held, and shown to nobody.
@@ -672,18 +691,97 @@ pub(super) async fn hold_for_payout(
 		return Ok(false);
 	}
 	for evidence in unseen {
+		let newest = decision_history(evidence)
+			.first(connection)
+			.await
+			.map_err(db)?;
+		if newest.is_some_and(|row| row.reason_code == PAYOUT_HOLD) {
+			continue;
+		}
 		record_decision(
 			connection,
 			evidence,
 			EvidenceDecisionStatus::ManualReview,
 			"payout-value-review",
-			"high_value_payout_review",
+			PAYOUT_HOLD,
 			None,
 			"A person checks this proof because its reward is large.",
 		)
 		.await?;
 	}
 	Ok(true)
+}
+
+/// Settles the attempts that wait for a reviewer only because their reward is
+/// large, once they can't win it any more: someone else took the last payout, or
+/// the reward ended before their proof came in. Returns how many it settled.
+pub(crate) async fn settle_lost_rewards(db: &Db, backend: &Backend) -> rpc::Result<usize> {
+	const PAGE: u32 = 100;
+	let system = db.system("settle attempts that can't win their reward");
+	let mut settled = 0;
+	let mut after = Uuid::nil();
+	loop {
+		let page = Statement::new(
+			format!(
+				"SELECT a.{} FROM attempts a WHERE a.id > $1 AND a.status = 'pending_review'
+					AND EXISTS (SELECT 1 FROM evidence e
+						JOIN evidence_decisions d ON d.evidence_id = e.id
+						WHERE e.attempt_id = a.id AND d.reason_code = '{PAYOUT_HOLD}')
+				 ORDER BY a.id LIMIT {PAGE}",
+				Attempt::COLUMNS.join(", a.")
+			),
+			vec![Value::Uuid(after)],
+		)
+		.reads::<Attempt>()
+		.reads::<Evidence>()
+		.reads::<EvidenceDecision>()
+		.fetch(&system)
+		.await?
+		.into_iter()
+		.map(Attempt::from_values)
+		.collect::<Result<Vec<_>, _>>()
+		.map_err(DbError::from)?;
+		let Some(last) = page.last() else {
+			return Ok(settled);
+		};
+		after = last.id.uuid();
+		for mut attempt in page {
+			match settle_lost_reward(&system, backend, &mut attempt).await {
+				Ok(changed) => settled += usize::from(changed),
+				Err(error) => {
+					tracing::warn!(%error, attempt_id = %attempt.id, "attempt not settled");
+				}
+			}
+		}
+	}
+}
+
+async fn settle_lost_reward(
+	db: &Db,
+	backend: &Backend,
+	attempt: &mut Attempt,
+) -> rpc::Result<bool> {
+	let proofs: Vec<_> = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt.id))
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|proof| proof.id)
+		.collect();
+	let received_at = proof_received_at(db, &proofs)
+		.await?
+		.unwrap_or_else(Utc::now);
+	let wins = verily_rewards::store::wins_reviewed_payout(
+		db,
+		&backend.rewards,
+		attempt.action_id,
+		attempt.id.uuid(),
+		attempt.participant_id.uuid(),
+		received_at,
+	)
+	.await
+	.map_err(into_rpc)?;
+	Ok(!wins && settle(db, backend, attempt).await? != AttemptStatus::PendingReview)
 }
 
 /// Only a scoped reviewer deciding someone else's proof may accept a hold.
