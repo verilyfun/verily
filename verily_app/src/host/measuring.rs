@@ -16,7 +16,10 @@ use verily_shared::motion;
 use crate::model::{CaptureWindow, MotionRule};
 
 /// Time to put the thumb away and get a grip.
-const COUNTDOWN_SECONDS: u32 = 3;
+pub(crate) const COUNTDOWN_SECONDS: u32 = 3;
+
+/// Time to put the phone down and step back into frame.
+pub(crate) const STEP_BACK_SECONDS: u32 = 5;
 
 /// How often the progress moves on.
 const TICK: Duration = Duration::from_millis(250);
