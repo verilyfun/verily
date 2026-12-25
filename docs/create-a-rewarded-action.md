@@ -290,10 +290,9 @@ This is the example once it's funded:
 
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/editor-funded.png" alt="The Reward section of the saved draft: 2 USDC for each of 25 payouts, the note Funding has started, so these terms are fixed, and the Publish button." width="390">
 
-And this is the question after you select **Publish**. For a funded draft, it also
-says that the action goes live with its reward:
+And this is the question after you select **Publish**:
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/publish-question.png" alt="The question Publish Climb Arthur's Seat, which says that everyone will be able to see it and its details can't change after that, with the buttons Cancel and Publish now." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/publish-question.png" alt="The question Publish Climb Arthur's Seat, which says that it goes live with its reward, that everyone will be able to see it, and that its details can't change after that, with the buttons Cancel and Publish now." width="390">
 
 ### If funding doesn't finish
 
@@ -344,7 +343,7 @@ capture proof. To be paid, they link a wallet under **Me** in the Android app.
 
 Look at the page as they will: in **Create**, select **View action**.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/action-page-creator.png" alt="The action page as its creator sees it: This is your action with its numbers, the Your reward card, open until 31 January 2027, be within 150 m of the pin, the two proofs, and 2 USDC in escrow with 22 rewards left." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/action-page-creator.png" alt="The action page as its creator sees it: This is your action with its numbers, the Your reward card, open until 31 January 2027, be within 150 m of the pin, the two proofs, and 2 USDC in escrow with 22 rewards left." width="390">
 
 Then try it yourself. You can do your own action, unless your own App confirms
 it. It's a real completion, so it uses one of your payouts.
@@ -437,7 +436,7 @@ reads the escrow on Solana and shows:
 - what's **left for you if nobody else earns it**
 - the date from which you can take back what's left
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/reward-card.png" alt="The Your reward card in a browser: 50 USDC in escrow, 6 USDC owed to people who earned it, 44 USDC left, the date from which it can be taken back, and a note that only the wallet that funded it can do that, on an Android phone." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/reward-card.png" alt="The Your reward card in a browser: the reward is still running, 50 USDC in escrow, 6 USDC owed to people who earned it, 44 USDC left, the date from which it can be taken back, and a note that only the wallet that funded it can do that, on an Android phone." width="390">
 
 The picture shows the card in a browser, which can't open your wallet. In the
 Android app, the button **End this reward early** takes the place of the last
@@ -528,12 +527,12 @@ This part is done once, by a person, in Verily.
 The app also offers **Post an action** here. Skip it if your server creates the
 actions.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/app-key-copied.png" alt="The card for a new App named Walking Club: its key with the button Copy key and the word Copied beside it, its signing secret with the button Copy secret, and the button I've saved both." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/app-key-copied.png" alt="The card for a new App named Walking Club: its key with the button Copy key and the word Copied beside it, its signing secret with the button Copy secret, and the button I've saved both." width="390">
 
 If you lose the key, open the App and select **New key**, then revoke the old
 one. If you lose the secret, select **Rotate secret**.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/app-page.png" alt="The page for the App named Walking Club, with its webhook address, its key, its return addresses, and two recent webhook calls: one that Verily will try again and one that was delivered." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/app-page.png" alt="The page for the App named Walking Club, with its webhook address, a button to revoke its key, a field to add a return address, and two recent webhook calls: one that Verily will try again and one that was delivered." width="390">
 
 ### Run an action
 
