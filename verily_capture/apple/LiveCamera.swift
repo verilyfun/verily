@@ -69,11 +69,11 @@ final class LiveCamera: NSObject, CameraDriver {
         }
     }
 
-    private func observe(_ name: Notification.Name, object: AnyObject) {
+    private func observe(_ name: Notification.Name, object: AnyObject, failsWith error: PluginError = .cancelled) {
         let token = NotificationCenter.default.addObserver(
             forName: name, object: object, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.operation?.fail(.cancelled) }
+            MainActor.assumeIsolated { self?.operation?.fail(error) }
         }
         observers.append(token)
     }
@@ -87,7 +87,8 @@ final class LiveCamera: NSObject, CameraDriver {
         observe(UIWindow.didResignKeyNotification, object: window)
         let session = runner.session
         observe(AVCaptureSession.wasInterruptedNotification, object: session)
-        observe(AVCaptureSession.runtimeErrorNotification, object: session)
+        // The camera itself failed, so nobody left.
+        observe(AVCaptureSession.runtimeErrorNotification, object: session, failsWith: .native)
         let (device, video) = try configureSession(request)
         let view = CameraPreview(in: host, video: video) { [weak self] in self?.operation?.fail(.cancelled) }
         preview = view

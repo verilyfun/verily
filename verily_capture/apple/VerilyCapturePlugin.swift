@@ -100,6 +100,8 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         guard await AVCaptureDevice.requestAccess(for: .audio) else { throw PluginError.permissionDenied }
         guard !closed, !Task.isCancelled else { throw PluginError.cancelled }
         guard camera == nil, audioRecorder == nil, viewer == nil else { throw PluginError.busy }
+        // The person may have left while the phone asked for the microphone.
+        guard UIApplication.shared.applicationState != .background else { throw PluginError.cancelled }
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .default)
         try session.setActive(true)
