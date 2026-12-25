@@ -25,6 +25,10 @@
   "@errorGeneric": {
     "description": "Fallback message for an unexpected failure. Never shows technical detail."
   },
+  "saving": "Saving…",
+  "@saving": {
+    "description": "In place of a button's own words, such as Accept or Reject, while its decision is being saved."
+  },
   "copied": "Copied",
   "@copied": {
     "description": "Shown for a moment beside a copy button once it copied."
@@ -171,10 +175,6 @@
     "description": "Shown when the escrow's payout period closed before this completion."
   },
   "@@x-section-create-editor": "Action editor: authoring, requirements, place picker, venue codes, reward terms, funding.",
-  "editorMapUnavailable": "Map unavailable. Enter both coordinates for a location check. For other proof, you can leave both blank.",
-  "@editorMapUnavailable": {
-    "description": "Shown instead of the place picker map when it cannot load or the platform has no map."
-  },
   "editorVerifierPromptInvalid": "Describe what to check in 10 to 2,000 characters.",
   "@editorVerifierPromptInvalid": {
     "description": "Validation for the verification prompt."
@@ -545,9 +545,29 @@
   "@editorKindAppDefaultInstructions": {
     "description": "Starting instructions of a new 'Confirmed by your App' proof."
   },
-  "editorPlaceTapHint": "Tap the map to move the pin. The hatched circle is where proof counts.",
-  "@editorPlaceTapHint": {
-    "description": "Hint under the place picker map."
+  "editorPinMapLabel": "Map for placing the pin",
+  "@editorPinMapLabel": {
+    "description": "Accessible name of the map a creator places the pin on."
+  },
+  "editorPinMapFind": "Zoom in to your place, or use your location. For proof that doesn't check location, you can leave the pin out.",
+  "@editorPinMapFind": {
+    "description": "Under the pin map while it shows too much of the world to place a pin."
+  },
+  "editorPinMapReady": "Move the map until the pin is on your place.",
+  "@editorPinMapReady": {
+    "description": "Under the pin map once streets show and the pin isn't placed yet."
+  },
+  "editorPinMapPlace": "Place the pin here",
+  "@editorPinMapPlace": {
+    "description": "Button that places the pin in the middle of the map."
+  },
+  "editorPinMapHint": "Move the map to move the pin.",
+  "@editorPinMapHint": {
+    "description": "Under the pin map once the pin is placed, for proof that doesn't check location."
+  },
+  "editorPinMapAreaHint": "Move the map to move the pin. The hatched circle is where proof counts.",
+  "@editorPinMapAreaHint": {
+    "description": "Under the pin map once the pin is placed, for proof that has to come from the place."
   },
   "editorUseMyLocation": "Use my location",
   "@editorUseMyLocation": {
@@ -1180,119 +1200,45 @@
       }
     }
   },
-  "fundingTitle": "Lock the reward in escrow",
-  "@fundingTitle": {
-    "description": "Title of the reward funding sheet."
-  },
-  "fundingIntro": "Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned.",
-  "@fundingIntro": {
-    "description": "Explains escrow funding."
-  },
-  "fundingWalletHeading": "Your payout wallet",
-  "@fundingWalletHeading": {
-    "description": "Heading for the creator's linked wallet."
-  },
-  "fundingWalletNeeded": "Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns.",
-  "@fundingWalletNeeded": {
-    "description": "Shown when no payout wallet is linked."
-  },
-  "fundingLinkWallet": "Link a wallet",
-  "@fundingLinkWallet": {
-    "description": "Button that links a wallet through Mobile Wallet Adapter."
-  },
-  "fundingWalletLinked": "Linked wallet {address}",
-  "@fundingWalletLinked": {
-    "description": "Shows the linked wallet's shortened address.",
-    "placeholders": {
-      "address": {
-        "type": "String"
-      }
-    }
-  },
-  "fundingNeedsAndroid": "Funding needs the Verily Android app and a Solana wallet, such as Phantom or Solflare, on the same phone.",
+  "fundingNeedsAndroid": "To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.",
   "@fundingNeedsAndroid": {
     "description": "Shown on platforms that cannot sign the funding transaction."
-  },
-  "fundingLoading": "Checking your wallet…",
-  "@fundingLoading": {
-    "description": "Shown while the linked wallet loads."
-  },
-  "fundingPreparing": "Preparing the escrow…",
-  "@fundingPreparing": {
-    "description": "Shown while the server prepares funding."
-  },
-  "fundingPerCompletion": "Per completion",
-  "@fundingPerCompletion": {
-    "description": "Escrow summary row: payout amount."
-  },
-  "fundingPayouts": "Payouts",
-  "@fundingPayouts": {
-    "description": "Escrow summary row: number of payouts."
-  },
-  "fundingTotal": "Total locked",
-  "@fundingTotal": {
-    "description": "Escrow summary row: total budget."
-  },
-  "fundingEnds": "Payouts end",
-  "@fundingEnds": {
-    "description": "Escrow summary row: end of payouts."
-  },
-  "fundingRefundFrom": "Refund available from",
-  "@fundingRefundFrom": {
-    "description": "Escrow summary row: when unused funds can be reclaimed."
   },
   "fundingApprove": "Approve in your wallet",
   "@fundingApprove": {
     "description": "Button that opens the wallet to sign and send the escrow transaction."
   },
-  "fundingConfirming": "Checking the escrow…",
-  "@fundingConfirming": {
-    "description": "Shown while the server verifies the escrow from chain state."
-  },
-  "fundingFunded": "Locked in escrow",
-  "@fundingFunded": {
-    "description": "Shown when the server reports the reward funded."
-  },
-  "fundingFundedBody": "{total} is in escrow. You can publish the action now.",
-  "@fundingFundedBody": {
-    "description": "Shown after funding succeeds.",
-    "placeholders": {
-      "total": {
-        "type": "String"
-      }
-    }
-  },
-  "fundingNotYet": "The escrow isn't confirmed yet. Try again in a moment.",
-  "@fundingNotYet": {
-    "description": "Shown when the server has not verified the escrow."
-  },
-  "fundingSentNotVisible": "Your wallet sent the escrow, but it isn't visible yet. Check again in a moment; there's no need to approve it twice.",
+  "fundingSentNotVisible": "We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice.",
   "@fundingSentNotVisible": {
-    "description": "Shown when the wallet sent the funding transaction but the server can't see the escrow on chain yet."
+    "description": "Shown when the wallet may have sent the funding transaction, and the server still can't see the escrow after a few minutes."
+  },
+  "fundingAlmostThere": "Solana has your escrow, and it's almost final. You don't need to approve anything again.",
+  "@fundingAlmostThere": {
+    "description": "Shown while the escrow is on chain but not finalized, so the reward doesn't count as funded yet."
+  },
+  "fundingMismatch": "There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again.",
+  "@fundingMismatch": {
+    "description": "Shown when the escrow on chain has other terms than the draft. The money in it is locked."
+  },
+  "fundingLapsed": "No money reached the escrow. You can fund this reward again.",
+  "@fundingLapsed": {
+    "description": "Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more."
+  },
+  "fundingDraftChanged": "This draft was changed somewhere else, so no money was sent.",
+  "@fundingDraftChanged": {
+    "description": "Shown when funding is refused because a newer version of the draft is stored. The wallet signed nothing."
+  },
+  "fundingOtherWallet": "You started funding this reward with another wallet, so nothing was sent from this one. Use the first wallet, or try again in a few minutes.",
+  "@fundingOtherWallet": {
+    "description": "Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one."
   },
   "fundingCheckAgain": "Check the escrow again",
   "@fundingCheckAgain": {
     "description": "Button that asks the server to look for an escrow the wallet already sent, without signing again."
   },
-  "fundingDevHeading": "Development escrow (developer only)",
-  "@fundingDevHeading": {
-    "description": "Heading of the debug-only local development funding step."
-  },
-  "fundingDevBody": "This server uses a local development escrow with no blockchain. Confirming records a development signature, and no money moves.",
-  "@fundingDevBody": {
-    "description": "Explains the debug-only development escrow."
-  },
-  "fundingDevConfirm": "Confirm development escrow",
-  "@fundingDevConfirm": {
-    "description": "Debug-only button that confirms a development escrow."
-  },
   "fundingUnavailable": "Rewards aren't available on this server yet.",
   "@fundingUnavailable": {
-    "description": "Shown in release builds when the server has no real escrow."
-  },
-  "fundingWalletUnavailable": "No Solana wallet answered. Install one that supports Mobile Wallet Adapter and try again.",
-  "@fundingWalletUnavailable": {
-    "description": "Wallet failure: no wallet available."
+    "description": "Shown when the server has no real escrow."
   },
   "fundingWalletCancelled": "You declined in your wallet. Nothing was sent.",
   "@fundingWalletCancelled": {
@@ -1301,10 +1247,6 @@
   "fundingWalletTimedOut": "Your wallet didn't answer in time. Try again.",
   "@fundingWalletTimedOut": {
     "description": "Wallet failure: timeout."
-  },
-  "fundingWalletWrongAccount": "That's a different wallet account. Approve with the wallet you linked.",
-  "@fundingWalletWrongAccount": {
-    "description": "Wallet failure: wrong account."
   },
   "fundingWalletInvalid": "Your wallet sent back something we couldn't use. Try again.",
   "@fundingWalletInvalid": {
@@ -1415,6 +1357,14 @@
   "hubPause": "Pause",
   "@hubPause": {
     "description": "Button that stops new attempts on a live action."
+  },
+  "hubPublishing": "Publishing…",
+  "@hubPublishing": {
+    "description": "In place of Publish on a paused action, until the server answers."
+  },
+  "hubPausing": "Pausing…",
+  "@hubPausing": {
+    "description": "In place of Pause on a live action, until the server answers."
   },
   "hubVenueCode": "Show venue code",
   "@hubVenueCode": {
@@ -2145,14 +2095,6 @@
   "@doMapHint": {
     "description": "Visible instructions for the Do map."
   },
-  "doMapWest": "W",
-  "@doMapWest": {
-    "description": "Abbreviation for west, the left edge of the north-up map."
-  },
-  "doMapEast": "E",
-  "@doMapEast": {
-    "description": "Abbreviation for east, the right edge of the north-up map."
-  },
   "doMapScale": "↑ North · About {km} km across",
   "@doMapScale": {
     "description": "Direction and approximate width of the map at its centre.",
@@ -2161,6 +2103,42 @@
         "type": "int"
       }
     }
+  },
+  "mapZoomIn": "Zoom in",
+  "@mapZoomIn": {
+    "description": "Accessible label of the button that shows a smaller area of a map in more detail."
+  },
+  "mapZoomOut": "Zoom out",
+  "@mapZoomOut": {
+    "description": "Accessible label of the button that shows a larger area of a map."
+  },
+  "mapMoveWest": "Move the map west",
+  "@mapMoveWest": {
+    "description": "Accessible label of the left arrow under a map."
+  },
+  "mapMoveNorth": "Move the map north",
+  "@mapMoveNorth": {
+    "description": "Accessible label of the up arrow under a map."
+  },
+  "mapMoveSouth": "Move the map south",
+  "@mapMoveSouth": {
+    "description": "Accessible label of the down arrow under a map."
+  },
+  "mapMoveEast": "Move the map east",
+  "@mapMoveEast": {
+    "description": "Accessible label of the right arrow under a map."
+  },
+  "mapCreditTiles": "© OpenMapTiles",
+  "@mapCreditTiles": {
+    "description": "Credit in the corner of a map, which links to openmaptiles.org. Its licence asks for these words."
+  },
+  "mapCreditData": "© OpenStreetMap contributors",
+  "@mapCreditData": {
+    "description": "Credit in the corner of a map, which links to OpenStreetMap's copyright page. Its licence asks for these words."
+  },
+  "doMapShowAll": "Show every place",
+  "@doMapShowAll": {
+    "description": "Button under the Do map that brings every pin back into view after moving the map."
   },
   "doMapPin": "Show {title}",
   "@doMapPin": {
@@ -4127,6 +4105,14 @@
   "@signInChecking": {
     "description": "Shown while the app reads whether someone is signed in."
   },
+  "signInUnreachableTitle": "We couldn't reach Verily",
+  "@signInUnreachableTitle": {
+    "description": "Shown while the app opens, when the server doesn't say who is signed in."
+  },
+  "signInUnreachableBody": "Check your connection and try again. This doesn't sign you out.",
+  "@signInUnreachableBody": {
+    "description": "Below signInUnreachableTitle, above a button that tries again."
+  },
   "signInIntentKept": "Your place is saved. Sign in when you're ready and we'll bring you back.",
   "@signInIntentKept": {
     "description": "Shown above the button that leaves sign-in without an account."
@@ -5355,6 +5341,28 @@
   "approveOutdated": "The action changed since your agent prepared this",
   "@approveOutdated": {
     "description": "The action was edited after the agent read it."
+  },
+  "approveLookAgain": "This request did nothing. Ask your agent to look at the action again.",
+  "@approveLookAgain": {
+    "description": "Below approveOutdated. The agent may not be able to repeat the request, so it doesn't say that it can."
+  },
+  "approveRewardEnded": "The reward has ended",
+  "@approveRewardEnded": {
+    "description": "The request was to publish a draft with its reward."
+  },
+  "approveWithoutReward": "Nothing was published. You can still publish the draft yourself, without the reward.",
+  "@approveWithoutReward": {
+    "description": "Below approveRewardEnded. An agent can't do it."
+  },
+  "approveLockedAlready": "{total} is already locked in escrow",
+  "@approveLockedAlready": {
+    "description": "In the reward part of a change that publishes a draft whose reward was funded before. Confirming takes no more money.",
+    "placeholders": {
+      "total": {
+        "type": "String",
+        "example": "50 USDC"
+      }
+    }
   },
   "approveExpired": "This request has expired",
   "@approveExpired": {

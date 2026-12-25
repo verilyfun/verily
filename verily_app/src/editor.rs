@@ -4,6 +4,8 @@
 //! pause/resume, and rotating venue code generation.
 
 mod budget;
+mod funding;
+mod pin_map;
 mod place;
 mod problems;
 mod rules;
@@ -61,7 +63,6 @@ use crate::routes::Navigation;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
-use crate::wallet;
 
 /// The radius every new action starts with, in metres.
 const RADIUS_METERS: i64 = 100;
@@ -121,6 +122,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
 	let notice = remember(&format!("{key}.notice"), String::new);
+	let funding = funding::Funding::new(&key, schedule, notice);
 	let problems = Problems::new(&key);
 	// The stored version this form is based on. Every request about the draft
 	// names it, and the server refuses one that isn't the current version.
@@ -254,6 +256,9 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			chrome::Loading(l10n.editor_loading())
 		}));
 	}
+	if let Some(action_id) = saved_id.get().filter(|_| status.get().is_draft()) {
+		funding.resume(&action_id);
+	}
 	problems.settle(|| compose(true).err().unwrap_or_default());
 	// A confirmation asks about the form as it is, so it holds still too.
 	let asked_or_published = move || confirming.get() || !status.get().is_draft();
@@ -359,37 +364,9 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	// Funding fixes the whole draft, so every edit has to be saved by then.
 	let can_fund = move || {
 		!confirming.get()
+			&& !outdated.get()
 			&& schedule.can_fund(&reward.get())
 			&& compose(false).is_ok_and(|draft| saved_form.matches(&draft))
-	};
-	let client = leptoskit::query::use_query_client();
-	let fund = move || {
-		let Some((action_id, revision)) = saved_id.get().zip(revision.get()) else {
-			return;
-		};
-		if save.is_pending() || pin.locating() || !can_fund() {
-			return;
-		}
-		schedule.pending.set(true);
-		let client = client.clone();
-		wallet::begin_fund_escrow(action_id, revision, move |result| {
-			schedule.pending.set(false);
-			let (funding, message) = match result {
-				Ok(()) => (Some(DraftFunding::Locked), l10n.hub_reward_funded()),
-				Err(wallet::LinkFault::Unsupported) => (None, l10n.me_wallet_unsupported()),
-				// The server may have fixed the terms before this went wrong,
-				// so nothing can be edited until it answers.
-				Err(_) => (
-					Some(DraftFunding::AwaitingFunding),
-					l10n.me_wallet_failure_failed(),
-				),
-			};
-			if let Some((funding, (amount, terms))) = funding.zip(schedule.saved.get()) {
-				schedule.load(amount, DraftSchedule { funding, ..terms });
-			}
-			notice.set(message.to_owned());
-			status::refresh(&client);
-		});
 	};
 	let pause = crate::state::mutation(
 		&format!("{key}.pause"),
@@ -498,6 +475,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			},
 		)
 	} else if status.get().is_draft() {
+		let checking = funding.is_checking();
 		View()
 			.class(theme::ROW)
 			.child(
@@ -537,6 +515,9 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 							Err(found) if !schedule.locked() => problems.show(found),
 							Ok(draft) if !schedule.locked() && !saved_form.matches(&draft) => {
 								notice.set(l10n.editor_save_before_publishing().to_owned());
+							}
+							_ if checking => {
+								notice.set(l10n.escrow_checking().to_owned());
 							}
 							_ if unfunded() => {
 								notice.set(l10n.editor_fund_first().to_owned());
@@ -750,7 +731,12 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 												place.set(next.to_owned());
 											},
 										))
-										.with(pin.fields(radius, saved_radius, problems)),
+										.with(pin.fields(
+											proofs.get().contains(&ProofKind::Presence),
+											radius,
+											saved_radius,
+											problems,
+										)),
 								)),
 						)
 						.child(
@@ -838,6 +824,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 													Some(chrome::Muted(l10n.editor_reward_locked()))
 												} else if !reward.get().trim().is_empty()
 													&& !asked_or_published()
+													&& !outdated.get()
 													&& !can_fund()
 												{
 													Some(chrome::Muted(
@@ -847,23 +834,13 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 													None
 												},
 											)
-											.with(Show(
+											.with(funding.show(
+												saved_id.get().zip(revision.get()),
+												!reward.get().trim().is_empty(),
 												move || {
-													saved_id.get().is_some()
-														&& !reward.get().trim().is_empty()
-														&& !schedule.funding.get().was_funded()
-												},
-												move || {
-													chrome::Quiet::builder()
-														.label(l10n.hub_fund())
-														.disabled(
-															save.is_pending()
-																|| pin.locating()
-																|| !can_fund(),
-														)
-														.on_press(fund.clone())
-														.seed(222)
-														.build()
+													!save.is_pending()
+														&& !pin.locating()
+														&& can_fund()
 												},
 											)),
 									)),

@@ -99,14 +99,22 @@ let
       exec "${config.env.DEVENV_PROFILE}/bin/${script}" ${arguments} "$@"
     '';
   # Reads the pushed commits that the remote doesn't have. Old local branches
-  # stay out of it, and so does history that is public already. Of a push with
-  # several branches, prek names only the first.
+  # stay out of it, and so does history that is public already. Of a merge it
+  # reads what the merge itself changed, such as how a conflict was resolved. Of
+  # a push with several branches, prek names only the first.
   secretsPushHook = pkgs.writeShellScript "verily-secrets-push-hook" ''
     set -euo pipefail
-    # gitleaks passes when git doesn't know the commit, so ask git first.
-    pushed="$(${pkgs.git}/bin/git rev-parse --verify "''${PRE_COMMIT_TO_REF:-HEAD}^{commit}")"
-    exec ${pkgs.gitleaks}/bin/gitleaks detect --verbose --redact --config .gitleaks.toml \
-      --log-opts="$pushed --not --remotes=''${PRE_COMMIT_REMOTE_NAME:-origin}"
+    # gitleaks passes when git refuses its options. So use a git that knows
+    # `remerge`, and ask it for the commit first.
+    export PATH="${pkgs.git}/bin:$PATH"
+    pushed="$(git rev-parse --verify "''${PRE_COMMIT_TO_REF:-HEAD}^{commit}")"
+    scan() {
+      ${pkgs.gitleaks}/bin/gitleaks detect --verbose --redact --config .gitleaks.toml \
+        --log-opts="$1 $pushed --not --remotes=''${PRE_COMMIT_REMOTE_NAME:-origin}"
+    }
+    scan --diff-merges=remerge
+    # `remerge` shows nothing for a merge of more than two branches.
+    scan "--diff-merges=first-parent --min-parents=3"
   '';
   # Reads the port of this checkout's running Postgres from its pid file, so
   # several worktrees can each run a private database.

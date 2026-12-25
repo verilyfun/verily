@@ -301,6 +301,7 @@ pub fn start(
 		};
 		rewards::handle(mounted)
 	};
+	rewards::open(&rewards);
 
 	let backend = BackendHandle::new(Backend::from_env_checked(
 		rewards.0.clone(),

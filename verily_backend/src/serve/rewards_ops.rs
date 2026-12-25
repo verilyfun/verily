@@ -41,7 +41,8 @@ pub async fn get_reward_pool(
 }
 
 /// Derives the escrow and vault addresses a creator wallet signs `OpenEscrow` for,
-/// if the draft is still at the `revision` whose terms they read.
+/// if the draft is still at the `revision` whose terms they read, and no escrow
+/// for this reward exists or could still appear.
 pub async fn prepare_reward_funding(
 	cx: &rpc::MutationCx,
 	action_id: String,
@@ -98,6 +99,10 @@ pub async fn prepare_reward_funding(
 }
 
 /// Verifies on-chain finalized escrow + vault state before marking the pool funded.
+/// Until then it says how far the escrow got, and the app asks again.
+///
+/// It needs no revision: it changes no terms, and once a wallet has sent, the
+/// money may be in the escrow whatever happened to the draft since.
 pub async fn confirm_reward_funding(
 	cx: &rpc::MutationCx,
 	action_id: String,
