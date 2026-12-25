@@ -683,7 +683,7 @@ mod tests {
 		}
 	}
 
-	const REWARD_RULE: &str = "Accepted proof earns a reward while rewards are left. To get paid, link a wallet under Me.";
+	const REWARD_RULE: &str = "Accepted proof can earn a reward while rewards are left. To get paid, link a wallet under Me.";
 
 	// Use the actual route so Back and the notebook insets consume their normal space.
 	fn screen(item: ActionDetail) -> (WidgetTester, Navigation) {

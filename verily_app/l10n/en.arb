@@ -2490,7 +2490,7 @@
   "@actionRewardCountUnknown": {
     "description": "The escrow is funded but the number of rewards left is unknown."
   },
-  "actionFundedProofCheck": "Accepted proof earns a reward while rewards are left. To get paid, link a wallet under Me.",
+  "actionFundedProofCheck": "Accepted proof can earn a reward while rewards are left. To get paid, link a wallet under Me.",
   "@actionFundedProofCheck": {
     "description": "Explains when a funded reward can be paid without implying a wallet is required to start."
   },
