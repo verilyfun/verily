@@ -23,7 +23,7 @@ example that takes an App from registration to confirming people, see
 | Field          | Notes                                                                              |
 | -------------- | ---------------------------------------------------------------------------------- |
 | Name           | Up to 80 bytes of UTF-8, shown to participants when the App vouches for a step     |
-| API keys       | Opaque strings, shown once, stored only as SHA-256 hashes, at most two active      |
+| API keys       | `vly_…`, shown once, stored only as SHA-256 hashes, at most two active             |
 | Webhook URL    | HTTPS only; receives signed events and verification calls                          |
 | Webhook secret | `whsec_…`, used to sign outbound requests; rotatable, shown once                   |
 | Redirect URIs  | Exact-match list for deep-link returns (`https://…` or a registered custom scheme) |
@@ -59,35 +59,36 @@ such as `com.example.app://callback`; wildcards, fragments,
 whitespace, `http`, script and file schemes, and `verily:` are refused.
 Matching is exact string equality.
 
-**Calling the API.** Every App request carries
-`Authorization: Bearer <App key>`. Send the key exactly as Verily showed it, and
-don't read anything into its format. Action writes and confirmations also need
-one `Verily-Timestamp` header: the current Unix time in seconds, within 300
-seconds of Verily's clock.
+**Calling the API.** Every App request carries `Authorization: Bearer <App key>`
+and one `Verily-Timestamp` header: the current Unix time in seconds, within 300
+seconds of Verily's clock. A key looks like
+`vly_<16 hex digits>.<43 base64url characters>`. The part before the dot names
+the key on the App's page and is safe to show. The rest is the secret.
 
 Where the table shows a code, the body is JSON:
 `{"error": "<code>", "message": "…"}`. The routes don't all refuse a request in
 the same way yet, so check the status first and don't assume there's a body.
-[Verification requests](#2-verify-with-verily-deep-links) have their own rules.
+[Verification requests](#request) differ from the table, and list their codes in
+their own section.
 
-| Problem                                                    | `/api/v1/actions` and below           | `/api/v1/confirmations`               | `/api/v1/links/exchange` |
-| ---------------------------------------------------------- | ------------------------------------- | ------------------------------------- | ------------------------ |
-| The key is missing, wrong, or revoked                      | 401 `invalid_credentials`             | 401, no body                          | 401, no body             |
-| The App is revoked                                         | 401 `invalid_credentials`             | 403, no body                          | 403, no body             |
-| `Verily-Timestamp` is missing, repeated, or over 300 s out | 401 `invalid_timestamp`               | 401 `invalid_timestamp`               | Not checked              |
-| The body isn't sent as `application/json`                  | 415 `unsupported_media_type`          | 415, no body                          | 400 `invalid_grant`      |
-| The body is over 16 KiB                                    | 413 `payload_too_large`               | 413 `payload_too_large`               | 400 `invalid_grant`      |
-| The body isn't JSON                                        | 422 `invalid_json`                    | 422 `invalid_json`                    | 400 `invalid_grant`      |
-| A field is unknown, missing, or wrong                      | 422 `invalid_request`                 | 422 `invalid_field`                   | 400 `invalid_grant`      |
-| Over 120 requests in a minute                              | 429 `rate_limited` with `Retry-After` | 429 `rate_limited` with `Retry-After` | Not limited              |
-| Verily is busy; send the same request again                | 503 `unavailable`                     | 503, no body                          | 503, no body             |
+| Problem                                                    | `/api/v1/actions` and below           | `/api/v1/confirmations`               | `/api/v1/links/exchange`  |
+| ---------------------------------------------------------- | ------------------------------------- | ------------------------------------- | ------------------------- |
+| The key is missing, wrong, or revoked                      | 401 `invalid_credentials`             | 401, no body                          | 401 `invalid_credentials` |
+| The App is revoked                                         | 401 `invalid_credentials`             | 403, no body                          | 401 `invalid_credentials` |
+| `Verily-Timestamp` is missing, repeated, or over 300 s out | 401 `invalid_timestamp`               | 401 `invalid_timestamp`               | 401 `invalid_timestamp`   |
+| The body isn't sent as `application/json`                  | 415 `unsupported_media_type`          | 415, no body                          | 400 `invalid_grant`       |
+| The body is over 16 KiB                                    | 413 `payload_too_large`               | 413 `payload_too_large`               | 400 `invalid_grant`       |
+| The body isn't JSON                                        | 422 `invalid_json`                    | 422 `invalid_json`                    | 400 `invalid_grant`       |
+| A field is unknown, missing, or wrong                      | 422 `invalid_request`                 | 422 `invalid_field`                   | 400 `invalid_grant`       |
+| Over 120 requests in a minute                              | 429 `rate_limited` with `Retry-After` | 429 `rate_limited` with `Retry-After` | Not limited               |
+| Verily is busy; send the same request again                | 503 `unavailable`                     | 503, no body                          | 503, no body              |
 
-An `invalid_request` message names the field and the rule it breaks, or lists the
-fields the route accepts. It never repeats the value. An `invalid_field` message
-doesn't say which field is wrong, and `invalid_grant` comes without a message.
-The 120 requests are counted for the whole App, over action writes and
-confirmations together, so another key doesn't add more. Each route's own codes
-are listed with that route below.
+An `invalid_request` message names the field and the rule it breaks, or lists
+the fields the route accepts. It never repeats the value. An `invalid_field`
+message doesn't say which field is wrong, and `invalid_grant` always has the
+same message, whatever was wrong. The 120 requests are counted for the whole
+App, over action writes and confirmations together, so another key doesn't add
+more. Each route's own codes are listed with that route below.
 
 ## Trust tiers
 
@@ -179,6 +180,7 @@ backend exchanges the code for the subject:
 ```http
 POST /api/v1/links/exchange
 Authorization: Bearer <App key>
+Verily-Timestamp: 1791820800
 Content-Type: application/json
 
 {"code":"<code>","redirectUri":"<the same registered URI>"}
@@ -349,17 +351,23 @@ else from the server, so a forged link can only point at a real request.
 
 - Combinations are checked: `place` is required for `location`; `content`,
   `shareEvidence`, and `spokenWord` are refused for `location`, and
-  `spokenWord` for `photo`. Unknown fields, nulls, and wrong types return 422
-  with the field named; an unregistered redirect returns 422
-  `redirect_uri_not_registered`.
+  `spokenWord` for `photo`. Leave out an optional field instead of sending null.
+- Codes: 422 `invalid_json`, `unknown_field`, `missing_field`, `invalid_field`,
+  `unsafe_instructions`, or `redirect_uri_not_registered`. The body also has a
+  `field` that names the field, except with the first two. The key, the
+  timestamp, and a body over 16 KiB are refused as for `/api/v1/actions` in
+  [Calling the API](#verily-apps). A body that isn't sent as `application/json`
+  is a 415 without a body.
 - The redirect must be one that iPhone and Android will open: an `https` page on
   a public host, or an App's own reverse-domain scheme with at least three
-  parts, such as `com.example.app://done`. Any other address gets the same 422,
-  even when it is registered, because the person could not get back to the App.
+  parts, such as `com.example.app://done`. Any other address is refused with
+  `redirect_uri_not_registered` too, even when it is registered, because the
+  person could not get back to the App.
 - The answer is 201
   `{"requestId","url":"https://verily.fun/r/<id>","appUrl":"verily://r/<id>","status":"open","expiresAt"}`.
-- At most 60 requests per minute per App, and 20 acceptances per hour per App
-  and person. One account accepts a request, once; anyone else is refused.
+- At most 60 requests per minute per App, then 429 `rate_limited` with
+  `Retry-After`. At most 20 acceptances per hour per App and person. One account
+  accepts a request, once; anyone else is refused.
 - `captureOnly` still runs through the media verifier, with a server-written
   prompt that only checks for a genuine live capture, so under manual review it
   waits for a person. `content` uses the instructions as the verification
@@ -444,14 +452,14 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
   contains coordinates, storage paths, account ids, or the download URL.
 - The receipt call is `POST /api/v1/verification-requests/<id>/receipt` with
   `{"code":"…"}` to redeem the code or `{}` to refetch with the key alone. It
-  answers `{"requestId","status","receipt","evidence"?:{"url","expiresAt"}}`;
-  a bad, used, or expired code is 400 `invalid_grant`, a request without a
-  result yet is 409 `not_ready`, and a server without a receipt key is 503
-  `receipts_unavailable`. While Verily staff hold the proof, the action or the
-  person for a safety review, the answer is 409 `not_ready` too, after the
-  deadline and even for a result that was ready before. A 409 does not use up
-  the code. Finishing again issues a new code and invalidates
-  the old one.
+  answers `{"requestId","status","receipt","evidence"?:{"url","expiresAt"}}`; a
+  bad, used, or expired code is 400 `invalid_grant`, a request that isn't this
+  App's is 404 `not_found`, a request without a result yet is 409 `not_ready`,
+  and a server without a receipt key is 503 `receipts_unavailable`. While Verily
+  staff hold the proof, the action or the person for a safety review, the answer
+  is 409 `not_ready` too, after the deadline and even for a result that was
+  ready before. A 409 does not use up the code. Finishing again issues a new
+  code and invalidates the old one.
 
 Under the hood a verification request is a private, single-use action with one
 attempt, so it uses exactly the same capture, upload, provenance, and

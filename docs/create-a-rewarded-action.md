@@ -104,11 +104,14 @@ Each kind you choose opens its own fields further down, under a heading such as
   the proof has to pass, in 10 to 2,000 characters. Participants don't see it,
   so put everything they need in **What people do for it**. A hidden rule only
   gets honest people rejected.
-- **Quick check** makes the phone look for a hand gesture, a thing, or a sound
-  while people capture. Verily repeats the check on its server. With a quick
-  check, **What Verily should check** is optional.
+- **Quick check** looks for a hand gesture, a thing, or a sound. Verily checks
+  this on its server after the proof is sent. The form says that the phone helps
+  people while they capture, but it doesn't do that yet, so tell them exactly
+  what to show in **What people do for it**. With a quick check, **What Verily
+  should check** is optional.
 - **Shortest (seconds)** and **Longest (seconds)** set the length of a
-  recording, from 3 to 300.
+  recording, from 3 to 300. The app stops a recording just before the longest
+  length. It doesn't send one that's too short, so people have to make it again.
 - **Ask for a spoken word** gives each person a new word to say while they
   record, so an old clip can't pass.
 
@@ -253,15 +256,31 @@ Do these in order. Each step needs the one before it.
    only the reward. People are owed what the action said when you locked the
    money, so to change anything after that you need a new action.
 3. **Select Fund reward** in the Android app and approve the transaction in
-   your wallet. Verily then reads the escrow on Solana itself. When you see
-   **Your reward is in escrow**, it's funded. You see that message only once.
-   When you open the draft later, you can tell because **Fund reward** is gone.
-4. **Select Publish.** Verily asks first, because everyone will be able to see
-   the action and its details can't change after that. Check the title, then
-   select **Publish now**, or **Cancel** to keep the draft.
+   your wallet. Verily then reads the escrow on Solana itself, which can take a
+   minute or two. When you see **Your reward is in escrow**, it's funded.
+4. **Select Publish.** Funding doesn't do this for you. Verily asks first,
+   because everyone will be able to see the action and its details can't change
+   after that. Check the title, and check that it says "It goes live with its
+   reward." Then select **Publish now**, or **Cancel** to keep the draft.
 
 If you change a field after you save, save again before you fund or publish. An
 action without a reward skips step 3.
+
+If you come back to the draft later, look for **Locked in escrow** on it in
+**Create**. That means it's funded. In the form, **Fund reward** is gone.
+
+**Publish before the payouts end.** After that, the question says "Its reward
+has ended, so it goes live without one." A published action can't get a new
+reward, so to pay people, select **Cancel**, post a new action, and
+[take back the money](#take-back-whats-left) from the old one. If the reward
+ends while the question is open, Verily doesn't publish and tells you why.
+
+**If the draft changed somewhere else**, the app tells you. That happens when
+you edit it on another device, or when your App or an agent changes it. If you
+had nothing unsaved, you see the newer version. If you did, the form keeps what
+you typed and shows **Load the newer version** in place of **Save draft** and
+**Publish**. Loading replaces what you typed, so copy anything you want to keep
+first.
 
 An action with a reward can't go live until its escrow is funded. The money
 goes into an escrow program, not to Verily. [Reward escrow](reward-escrow.md)
@@ -271,26 +290,44 @@ This is the example once it's funded:
 
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/editor-funded.png" alt="The Reward section of the saved draft: 2 USDC for each of 25 payouts, the note Funding has started, so these terms are fixed, and the Publish button." width="390">
 
-And this is the question after you select **Publish**:
+And this is the question after you select **Publish**. For a funded draft, it also
+says that the action goes live with its reward:
 
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/publish-question.png" alt="The question Publish Climb Arthur's Seat, which says that everyone will be able to see it and its details can't change after that, with the buttons Cancel and Publish now." width="390">
 
 ### If funding doesn't finish
 
-If funding stops partway, the app says **We couldn't link your wallet. Try
-again.**, whatever went wrong. Look in your wallet first:
+You don't have to wait on the page. After you approve the transaction, Verily
+looks for the money for about three minutes, and it looks again each time you
+open the draft. Looking doesn't need your wallet.
 
-- **Nothing was sent, for example because you declined.** No money moved. If you
-  can still edit the draft, select **Fund reward** when you're ready. If it says
-  "Funding has started, so these terms are fixed.", you can fund it as it is, or
-  leave it and post a new action.
-- **The money was sent.** Don't approve it again, because a second wallet would
-  lock the whole amount a second time. Verily looks for the money only once,
-  right after your wallet sends it, and the app can't look again yet. The money
-  isn't lost. Only that wallet can take it back, after the refund date, and for
-  now that takes a transaction made outside the app.
-  [The escrow program's instructions](reward-escrow.md#instructions) describe it
-  as `CloseEscrow`.
+**Don't approve it a second time to hurry it along.** Look in your wallet to see
+what was sent, then do what the form's message needs:
+
+| The form says                                                                             | What to do                                                                                                        |
+| ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| "You declined in your wallet. Nothing was sent."                                          | Select **Fund reward** when you're ready.                                                                         |
+| "Your wallet didn't answer in time. Try again."                                           | Nothing was sent. Select **Fund reward** again. Do the same for other messages that ask you to try again.         |
+| "We can't see the escrow yet."                                                            | If you approved it, wait a moment, then select **Check the escrow again**. If you didn't, select **Fund reward**. |
+| "Solana has your escrow, and it's almost final."                                          | Wait a moment, then select **Check the escrow again**.                                                            |
+| "We can't tell yet whether it went through."                                              | Select **Check the escrow again** before you approve anything else.                                               |
+| "No money reached the escrow. You can fund this reward again."                            | Select **Fund reward** again. What you approved before can't go through any more.                                 |
+| "You started funding this reward with another wallet, so nothing was sent from this one." | Use the first wallet. To use this one instead, wait a few minutes and try again.                                  |
+| "This draft was changed somewhere else, so no money was sent."                            | Read the newer version. If it's right, fund it.                                                                   |
+| "There's an escrow, but it doesn't match this reward, so we can't use it."                | Don't fund it again. Post a new action, and see below for the money.                                              |
+
+If your wallet still shows an old request to fund this reward, decline it.
+Approving it late, after another wallet has funded the reward, could lock the
+money twice.
+
+**If the escrow doesn't match,** the money isn't lost, but it's locked until the
+refund date. Then only the wallet that sent it can take it back, and for now
+that needs a transaction made outside the app.
+[The escrow program's instructions](reward-escrow.md#instructions) describe it
+as `CloseEscrow`.
+
+Declining doesn't unlock the draft, because its fields are fixed by then. You
+can fund it as it is, or leave it and post a new action.
 
 ## 8. Share it and see who takes it up
 
@@ -369,9 +406,14 @@ and the refund date hasn't passed.
 
 You can only overturn a judgment about what a photo, video, or recording shows.
 You can't overturn a check-in from outside the radius, a failed check of the
-phone itself, or an App's decision. For larger rewards, only Verily's reviewers
-can accept. In these cases the app says "We couldn't save that. Try again.", and
-trying again won't help. You can still reject and explain why.
+phone itself, proof that was used before, or an App's decision. You can't accept
+an attempt in which two proofs were rejected either, and for larger rewards only
+Verily's reviewers can accept. In these cases the app says "We couldn't save
+that. Try again.", and trying again won't help. You can still reject and explain
+why.
+
+After you accept, one of Verily's reviewers may still look at the proof before
+it counts.
 
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/appeal.png" alt="An appeal on Climb Arthur's Seat that is waiting for you, with the participant's words, the Your answer field, and the Accept and Reject buttons." width="390">
 
@@ -442,7 +484,8 @@ button is **Close the escrow** and only the deposit comes back.
 
 The card then checks Solana, which can take a minute or two. If it says that it
 can't tell whether it went through, select **Check again** before you approve
-anything else.
+anything else. If it says "We can't see it on the network yet. You can try
+again.", it's safe to approve it again.
 
 In the example, if 18 people were paid, 36 USDC went to them. From 7 February
 2027 you can take back the other 14 USDC.
@@ -450,6 +493,9 @@ In the example, if 18 people were paid, 36 USDC went to them. From 7 February
 **Only the wallet that funded the reward can end it or take money back.** Verily
 can't do it for you, and there's no deadline. If you lose that wallet, you lose
 what's left.
+
+**Don't close your Verily account while money is in escrow.** Verily can't help
+you take it back after that.
 
 ## Do it through the API
 
@@ -461,6 +507,10 @@ This is a different kind of action from the one above. An API action has
 exactly one proof, your App's word, and it can't check a place or a photo.
 [Verily for other apps](platform.md) is the full reference, with every field,
 limit, and error code.
+
+If you want one person to prove one thing with a photo, a recording, or a
+location check, and there's no reward, use a
+[verification request](platform.md#2-verify-with-verily-deep-links) instead.
 
 ### Set up your App
 
@@ -545,6 +595,7 @@ echo "$VERILY_URL/link?app=$APP_ID&redirect_uri=https%3A%2F%2Fclub.example.com%2
 # They come back to your return address with a code. Swap it for their subject.
 curl "$VERILY_URL/api/v1/links/exchange" \
   --header "Authorization: Bearer $VERILY_APP_KEY" \
+  --header "Verily-Timestamp: $(date +%s)" \
   --json '{
     "code": "the-code-from-the-return-address",
     "redirectUri": "https://club.example.com/verily"
@@ -586,6 +637,10 @@ These catch people out:
   `actionKey` again answers 409 `invalid_state`. Use a new `actionKey` for the
   new version. A draft whose funding has started is fixed too, and answers 422
   `reward_terms_locked`.
+- **Publish before the reward ends.** After that, publishing the draft answers
+  422 `reward_ended`, because a published action can't get a new reward. Its
+  creator can still publish it without one in Verily. A paused action isn't
+  refused.
 - **The API doesn't report uptake.** Count the confirmations that were accepted,
   or read [the numbers in Verily](#see-who-takes-it-up).
 
@@ -595,47 +650,70 @@ call. See [outbound events](platform.md#outbound-events).
 
 ## Do it with an agent
 
-An agent can help in two ways. They do different things, so pick the one that
-fits:
+An agent can do most of the work. There are two ways, and they make different
+kinds of action, so pick the one that fits:
 
-|                           | [MCP](mcp.md)                                              | [The API](#do-it-through-the-api)                                 |
-| ------------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------- |
-| It acts as                | You, after you agree on a consent page                     | Your App, with its key                                            |
-| It can                    | See which actions are open and how your attempts are going | Create, publish, and pause your App's actions, and confirm people |
-| It can't                  | Create, change, or publish anything                        | Use a photo, a place, or any other phone proof, or touch a reward |
-| Use it for an action that | Verily checks, like the climb                              | Your own software confirms, like the guided walk                  |
+|                           | [MCP](mcp.md)                                                                                      | [The API](#do-it-through-the-api)                                                     |
+| ------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| It acts as                | You, after you allow it on a consent page                                                          | Your App, with its key                                                                |
+| It can                    | Prepare a new action, an edit, a publish, a pause, or a resume. You confirm each one on your phone | Create, publish, and pause your App's actions, and confirm people, without asking you |
+| It can't                  | Change anything until you confirm it, or see proof, money, or your wallet                          | Use a photo, a place, or any other phone proof, or set a reward                       |
+| Use it for an action that | Verily checks, like the climb                                                                      | Your own software confirms, like the guided walk                                      |
 
 Some steps always need a person:
 
-- Funding a reward, ending it early, and taking money back need your wallet, on
-  your Android phone.
+- Funding a reward, ending it early, and taking back what's left need your
+  wallet, on your Android phone.
+- Publishing a draft whose reward has ended is done in Verily, because it goes
+  live without the reward.
 - Registering an App and adding its return address are done in Verily.
 - Deciding an appeal and showing a venue code are done in Verily.
 - Doing an action takes a person with a phone.
 
 ### Over MCP
 
-[Connect a client to Verily](mcp.md) explains how to connect. The agent gets two
-tools. Both only read, and both take an empty `arguments` object.
+[Connect your agent to Verily](mcp.md#connect-an-agent) and select **Allow
+preparing actions**. Everything the agent prepares waits until you confirm it in
+the Verily app, on an iPhone or an Android phone.
 
-| Tool                       | What it returns                                                                                             | Permission         |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------- | ------------------ |
-| `list_open_actions`        | Up to 20 of the newest open actions: `action_path`, `proof_kinds`, and `closes_at`. No titles and no places | `verily:catalogue` |
-| `list_my_attempt_statuses` | Up to 20 of your own latest attempts: `action_path` and `status`                                            | `verily:progress`  |
+1. **Tell the agent what you want.** Give it the exact place, what people do,
+   what would prove it, what one completion pays, how many people can be paid,
+   and when it ends. It should ask for anything that's missing.
+2. **The agent writes the action and checks it.** `check_action` applies the
+   same rules as the form and saves nothing.
+3. **The agent proposes it.** `propose_new_action` gives it a QR code and a link
+   to show you. Nothing in your account has changed yet.
+4. **You read it on your phone.** Scan the code with **Scan your agent's code**
+   in **Settings**, or with the phone's camera. Check the pin, every proof, the
+   dates, and the total you would lock in escrow. Then select **Confirm** or
+   **Decline**.
+5. **You fund it.** An action with a reward is always saved as a draft first.
+   Select **Fund the reward** on your Android phone, then follow
+   [step 7](#7-save-fund-and-publish) from **Fund reward**.
+6. **Publish it.** Funding doesn't put it live. Select **Publish** in Verily, or
+   ask the agent to call `propose_publish` and confirm that on your phone too.
+   Verily refuses that call until the reward is funded.
+7. **The agent gives you the link to share.** Later, it can read how many
+   completions were verified with `get_my_action`. It can't see
+   [the other numbers](#see-who-takes-it-up), so read them to it if you want it
+   to suggest what to change.
 
-So the agent writes and checks, and you do the rest:
+Without a reward, steps 5 and 6 go away: the action is live as soon as you
+confirm it, unless you asked for a draft.
 
-1. **The agent writes the action.** It gives you a value for every field in
-   steps [2](#2-write-the-action) to [6](#6-set-the-reward), in tables like the
-   ones above.
-2. **You type them in and select Save draft.** If the form says that something
-   needs fixing, tell the agent which field and what it says.
-3. **You fund and publish it.** See [step 7](#7-save-fund-and-publish).
-4. **The agent checks that it's open.** Give it the action's link. It calls
-   `list_open_actions` and looks for the same `/actions/` path. If the path isn't
-   there, that proves nothing on its own, because the list is short.
-5. **You read the numbers to the agent.** It can't see them. It can use
-   [what they mean](#see-who-takes-it-up) to suggest what to change.
+A request waits for 24 hours. One agent can have 5 waiting, and all your agents
+together can make 20 an hour. They're listed under **Waiting for you** in
+**Settings**. You can decline one in a browser, but only the phone app can
+confirm it.
+
+**If you see "The action changed since your agent prepared this", nothing was
+changed.** You, your App, or another agent changed the action after this agent
+read it, or its reward ended. The agent sees the request as `outdated`. It has
+to read the action again and make a new request.
+
+An agent can edit a draft until you start to fund it. After an action is
+published, an agent can only prepare a pause, a resume, or a new action.
+[Tools](mcp.md#tools) lists every call.
 
 ### Through the API
 
@@ -643,30 +721,42 @@ The agent works in your server's code, or runs the calls itself. It follows
 [the table of steps](#run-an-action) and does the ones marked "Your server". It
 stops and asks you at step 2, if there's a reward, and at step 8.
 
-Read the `error` code when a call is refused. Three of them need a person:
+Read the `error` code when a call is refused. Four of them need a person:
 
 - `reward_not_funded`: the reward isn't in escrow yet. Fund it, then publish
   again.
+- `reward_ended`: the payouts ended before the action was published. Publish it
+  in Verily without a reward, or post a new action.
 - `revision_conflict`: the action changed since the agent last read it. Look at
   it in Verily before you publish.
-- `invalid_credentials`: Verily doesn't accept the App's key. Check that it's the
-  current one. Keys also stop working when the account that owns the App is
-  closed or disabled.
+- `invalid_credentials`: Verily doesn't accept the App's key. Check that it's
+  the current one. Keys also stop working when the App is revoked, or when the
+  account that owns it is closed or disabled.
 
 ### Rules for the agent
 
-If you're the agent, follow the steps above and these rules:
+If you're the agent, follow the steps above and these rules. Over MCP, the
+server also sends you its own guide, with a complete example to copy.
 
 - Ask for the exact place. Don't guess coordinates, and say where you got them.
 - Say what each proof can't show, so the person can choose.
 - Put everything a participant needs in the text they can see.
 - Set **Most completions** to the number of payouts, and **Closes** to the day
-  the payouts end.
-- Before the person funds anything, state the total that will be locked, the end
-  date in UTC, and the date from which they can take back what's left. Say that
-  it takes the same wallet, and that nothing comes back by itself.
-- Before you publish, show the person the final text and get a clear yes. It
-  can't be edited afterwards.
+  the payouts end. Over MCP, `max_verified_completions` goes with `max_payouts`,
+  and `closes_at` with `expires_at`.
+- Before the person confirms or funds a reward, state the total that will be
+  locked, the end date in UTC, and the date from which they can take back what's
+  left. Say that it takes the same wallet, on an Android phone, and that nothing
+  comes back by itself.
+- Before you publish through the API, show the person the final text and get a
+  clear yes. It can't be edited afterwards. Over MCP, they give that yes on
+  their phone, and you can't give it for them.
+- Over MCP, wait until the person says that they're done, then call
+  `get_my_request`. Don't call it more than once every 30 seconds.
+- An outcome of `needs_funding` means that the action is saved but not live.
+  Tell the person to fund it, and don't propose publishing before they have.
+- After `outdated`, call `get_my_action` before you propose again. Take back a
+  request that nobody wants any more with `withdraw_my_request`.
 - Don't say that an action is live, funded, or paid until Verily says so.
 - Don't ask for a password, a sign-in code, or a wallet's recovery phrase.
 
