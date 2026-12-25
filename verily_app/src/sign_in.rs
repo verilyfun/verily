@@ -35,6 +35,7 @@ use crate::Route;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
+use crate::routes::r::request::valid_id;
 use crate::state::mutation;
 use crate::state::remember;
 use crate::theme;
@@ -234,18 +235,41 @@ fn code_action(label: &str, working: bool, on_press: impl Fn() + Send + Sync + '
 		.on_press(on_press)
 }
 
-// Only a local partner request can replace the ordinary provider destination.
+/// Where a provider sends the person back to: the page that asked them to
+/// sign in, when the page says so and its address holds nothing but ids of
+/// Verily's own. Every other page ends at Do.
 fn provider_return(route: Option<Route>) -> String {
 	use leptoskit_router::Routable as _;
-	match route {
-		Some(Route::Link(link)) if link == crate::Link::default() || link.request().is_some() => {
-			Route::Link(link).href().as_str().to_owned()
+	route
+		.filter(|route| match route {
+			Route::Link(link) => *link == crate::Link::default() || link.request().is_some(),
+			Route::VerifyRequest(request) => request.valid(),
+			Route::Action(page) => valid_id(&page.action),
+			Route::EditAction(page) => valid_id(&page.action),
+			Route::AppDetail(page) => valid_id(&page.app),
+			Route::Create | Route::NewAction | Route::Me | Route::Appeals | Route::Apps => true,
+			_ => false,
+		})
+		.map_or_else(
+			|| "/do".to_owned(),
+			|route| route.href().as_str().to_owned(),
+		)
+}
+
+/// What the person wanted when the page asked who they are. They stay on that
+/// page, so it's also what they see next.
+fn purpose(route: &Route, l10n: &L10n) -> Option<&'static str> {
+	Some(match route {
+		Route::Action(_) | Route::Capture(_) => l10n.sign_in_title_do_action(),
+		Route::Create | Route::NewAction | Route::EditAction(_) => {
+			l10n.sign_in_title_create_action()
 		}
-		Some(Route::VerifyRequest(request)) if request.valid() => {
-			Route::VerifyRequest(request).href().as_str().to_owned()
-		}
-		_ => "/do".to_owned(),
-	}
+		Route::Me | Route::Appeals => l10n.sign_in_title_private_history(),
+		Route::Apps | Route::AppDetail(_) => l10n.sign_in_title_manage_apps(),
+		Route::VerifyRequest(_) => l10n.sign_in_title_answer_request(),
+		Route::Link(_) => l10n.sign_in_title_link_app(),
+		_ => return None,
+	})
 }
 
 fn form(navigation: Option<&Navigation>) -> Element {
@@ -269,7 +293,9 @@ fn form(navigation: Option<&Navigation>) -> Element {
 	let current = step.get();
 	let (title, label, value, action) = match current {
 		Step::Email => (
-			l10n.sign_in_email_title(),
+			navigation
+				.and_then(|nav| purpose(&nav.current(), &l10n))
+				.unwrap_or(l10n.sign_in_email_title()),
 			l10n.sign_in_email_label(),
 			email,
 			l10n.sign_in_send_code(),
@@ -570,6 +596,35 @@ mod tests {
 	}
 
 	#[test]
+	fn the_page_says_what_signing_in_is_for() {
+		for (path, title) in [
+			("/do", "Sign in with email"),
+			("/settings", "Sign in with email"),
+			("/actions/river", "Sign in to do this action"),
+			("/capture/walk/photo", "Sign in to do this action"),
+			("/create", "Sign in to post an action"),
+			("/actions/new", "Sign in to post an action"),
+			("/actions/river/edit", "Sign in to post an action"),
+			("/me", "Sign in to see your proof and payouts"),
+			("/appeals", "Sign in to see your proof and payouts"),
+			("/apps", "Sign in to manage your Verily Apps"),
+			("/apps/hiker", "Sign in to manage your Verily Apps"),
+			("/r/request", "Sign in to answer this request"),
+			("/link", "Sign in to link this app"),
+		] {
+			let nav = Navigation::new(crate::initial_route(path));
+			let route = nav.current();
+			let ui = signed_out(nav.clone(), Step::Email, send_code());
+			ui.find(&Finder::text(title)).unwrap();
+			ui.find(&button("Email me a code")).unwrap();
+			assert_eq!(nav.current(), route, "{path}");
+			// The next step is about the code.
+			let ui = signed_out(nav, Step::Code, send_code());
+			ui.find(&Finder::text("Sign in to Verily")).unwrap();
+		}
+	}
+
+	#[test]
 	fn disabled_submit_and_field_outline_keep_their_contrast_in_both_themes() {
 		let submit = submit_button("Sign in", true, || {});
 		assert!(submit.classes().css().contains("opacity:1!important"));
@@ -837,6 +892,33 @@ mod tests {
 				request: request.into(),
 			});
 			assert_eq!(provider_return(Some(nav.current())), "/do");
+		}
+	}
+
+	#[test]
+	fn provider_returns_to_the_page_that_asked_them_to_sign_in() {
+		for path in [
+			"/actions/0198a1b2-6c3d-7e4f-8a90-b1c2d3e4f506",
+			"/actions/new",
+			"/actions/river/edit",
+			"/create",
+			"/me",
+			"/appeals",
+			"/apps",
+			"/apps/hiker",
+		] {
+			let there = format!("{path}?return_to=//elsewhere.test");
+			assert_eq!(provider_return(Some(crate::initial_route(&there))), path);
+		}
+		// A capture belongs to the phone that opened it.
+		for path in ["/capture/walk/photo", "/reviews", "/nowhere"] {
+			assert_eq!(provider_return(Some(crate::initial_route(path))), "/do");
+		}
+		for action in ["../outside", "id?next=x", "//elsewhere.test", ""] {
+			let page = crate::Action {
+				action: action.into(),
+			};
+			assert_eq!(provider_return(Some(page.into())), "/do");
 		}
 	}
 
