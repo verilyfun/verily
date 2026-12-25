@@ -809,6 +809,18 @@ fn closed(
 			(l10n.approve_expired(), l10n.approve_ask_again())
 		}
 	};
+	let opens = item
+		.change
+		.as_ref()
+		.filter(|_| status == AgentRequestStatus::Confirmed && item.outcome == Some(Published))
+		.and_then(agent_change::opens_later);
+	let (title, body) = match opens {
+		Some(date) => (
+			l10n.approve_published_early(),
+			l10n.approve_opens_done(&date),
+		),
+		None => (title, body.to_owned()),
+	};
 	let elsewhere =
 		status == AgentRequestStatus::Confirmed && item.outcome == Some(NeedsFunding) && !can_fund;
 	let next = item
@@ -874,13 +886,15 @@ mod tests {
 	}
 
 	fn item(status: AgentRequestStatus, outcome: Option<AgentRequestOutcome>) -> AgentRequestView {
+		let mut draft = agent_change::fixture::draft();
+		draft.schedule.as_mut().unwrap().opens_at = None;
 		AgentRequestView {
 			id: ID.into(),
 			agent_name: "Claude".into(),
 			status,
-			title: agent_change::fixture::draft().title,
+			title: draft.title.clone(),
 			change: Some(AgentChange::Create {
-				draft: agent_change::fixture::draft(),
+				draft,
 				publish: true,
 				app_name: None,
 			}),
@@ -1021,6 +1035,34 @@ mod tests {
 			assert!(ui.tree().contains("needs a newer version of Verily"));
 			assert!(ui.find(&button("Confirm")).is_err(), "{text}");
 			ui.find(&button("Decline")).unwrap();
+		}
+	}
+
+	#[test]
+	fn a_published_action_says_when_it_opens() {
+		for (opens, says) in [
+			(
+				Some("2999-06-01T09:00:00Z"),
+				"People can start it from 2999-06-01 09:00 UTC.",
+			),
+			(Some("2020-06-01T09:00:00Z"), "Everyone can see it now."),
+			(None, "Everyone can see it now."),
+		] {
+			let mut published = item(
+				AgentRequestStatus::Confirmed,
+				Some(AgentRequestOutcome::Published),
+			);
+			let Some(AgentChange::Create { draft, .. }) = &mut published.change else {
+				unreachable!("the fixture creates an action");
+			};
+			draft.schedule.as_mut().unwrap().opens_at = opens.map(str::to_owned);
+			let nav = Navigation::new(route());
+			let ui = tester(move || answer(&route(), &nav, &published));
+			assert!(ui.tree().contains(says), "{says}: {}", ui.tree());
+			assert_eq!(
+				ui.tree().contains("It’s live"),
+				says.starts_with("Everyone")
+			);
 		}
 	}
 

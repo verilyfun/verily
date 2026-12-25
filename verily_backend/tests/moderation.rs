@@ -169,6 +169,8 @@ async fn publish(
 			&creator.identity,
 			PublishAction {
 				action_id: action.to_owned(),
+				revision: 1,
+				with_reward: false,
 			},
 		)
 		.await
