@@ -44,6 +44,24 @@ pub enum Miss {
 	NotMatched(&'static str),
 }
 
+/// Whether the person is still `here` after the last second.
+pub(crate) async fn count_down(
+	seconds: u32,
+	here: &impl Fn() -> bool,
+	show: &impl Fn(Stage),
+) -> bool {
+	for left in (1..=seconds).rev() {
+		if !here() {
+			return false;
+		}
+		show(Stage::Countdown(left));
+		if try_sleep(Duration::from_secs(1)).await.is_err() {
+			break;
+		}
+	}
+	here()
+}
+
 /// Counts down, measures, and checks the movement. `None` when `here` says
 /// that the person left, because then nothing may be measured or sent.
 pub(crate) async fn run<F>(
