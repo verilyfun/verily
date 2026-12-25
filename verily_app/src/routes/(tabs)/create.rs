@@ -175,6 +175,8 @@ fn draft_card(
 	let id = row.id.clone();
 	let view_id = row.id.clone();
 	let view = navigation.clone();
+	let reward_id = row.id.clone();
+	let manage = navigation.clone();
 	let pause_id = row.id.clone();
 	let is_paused = row.paused;
 	let pause = use_mutation(pause.with_on_success_async(move |args| async move {
@@ -237,6 +239,17 @@ fn draft_card(
 							.seed(seed + 2)
 							.build(),
 					)
+					.children(row.has_escrow.then(|| {
+						chrome::Quiet::builder()
+							.label(l10n.hub_reward())
+							.on_press(move || {
+								manage.navigate(Action {
+									action: reward_id.clone(),
+								})
+							})
+							.seed(seed + 6)
+							.build()
+					}))
 					.children((row.live || row.paused).then(|| {
 						let label = if is_paused {
 							l10n.hub_publish()
@@ -280,6 +293,7 @@ mod tests {
 
 	use crate::model::ActionDetail;
 	use crate::model::ActionUptake;
+	use crate::model::PayoutsTaken;
 
 	fn row(id: &str, uptake: Option<ActionUptake>) -> DraftRow {
 		DraftRow {
@@ -287,6 +301,7 @@ mod tests {
 			title: format!("Visit the {id}"),
 			rewarded: false,
 			funded: false,
+			has_escrow: false,
 			live: uptake.is_some(),
 			paused: false,
 			uptake,
@@ -417,6 +432,53 @@ mod tests {
 			crate::test_runtime::settle();
 			assert!(old("bridge"), "{button}");
 			assert!(!old("gate"), "{button}");
+		}
+	}
+
+	#[test]
+	fn a_reward_with_money_in_it_opens_from_the_hub_even_after_it_ends() {
+		let taken = Some(ActionUptake {
+			payouts: Some(PayoutsTaken {
+				taken: 3,
+				total: 10,
+			}),
+			..uptake(4, 3)
+		});
+		let reward = Finder::aria_role(AriaRole::Button, "Your reward");
+		for (rewarded, funded, has_escrow, uptake) in [
+			// On offer, before and after it went live.
+			(true, true, true, None),
+			(true, true, true, taken),
+			// Ended, also when the action never went live.
+			(false, false, true, taken),
+			(false, false, true, None),
+			// The money is back, and the page still counts what was taken.
+			(false, false, false, taken),
+			(true, false, false, None),
+			(false, false, false, Some(uptake(4, 3))),
+		] {
+			let (mut ui, navigation) = screen(vec![DraftRow {
+				rewarded,
+				funded,
+				has_escrow,
+				..row("bridge", uptake)
+			}]);
+			assert_eq!(
+				ui.find(&reward).is_ok(),
+				has_escrow,
+				"{rewarded} {uptake:?}"
+			);
+			if has_escrow {
+				let frame = ui.find(&reward).unwrap().frame;
+				assert!(frame.height >= 44.0 && frame.x + frame.width <= 304.0);
+				ui.tap(&reward).unwrap();
+				assert_eq!(
+					navigation.current(),
+					Route::Action(Action {
+						action: "bridge".into()
+					})
+				);
+			}
 		}
 	}
 

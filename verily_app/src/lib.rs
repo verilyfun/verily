@@ -12,6 +12,7 @@ mod agents;
 mod availability;
 mod chrome;
 mod editor;
+mod escrow;
 mod external;
 mod host;
 #[allow(dead_code)]
