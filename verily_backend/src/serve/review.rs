@@ -609,7 +609,7 @@ pub async fn review_attempt(
 	.await?;
 	if let Some(payout) = held {
 		let proof = accepted_proof(cx.tx(), &attempt, &requirements).await?;
-		if proof.unseen.is_empty() {
+		if !proof.is_missing && proof.unseen.is_empty() {
 			accept_payout(cx.tx(), reviewer, &payout).await?;
 		}
 	} else if settle(cx.tx(), backend, &mut attempt).await? == AttemptStatus::Verified {

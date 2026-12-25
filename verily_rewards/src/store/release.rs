@@ -103,7 +103,8 @@ enum Claimed {
 
 /// Says whether a payout has to wait for something that rewards don't know
 /// about, such as staff who look into its winner. Both are asked in the
-/// transaction that claims the payout, right before it is sent.
+/// transaction that claims the payout, and again in the one that stores its
+/// signature, right before it is sent.
 pub trait PayoutGate: Sync {
 	/// Whether anything keeps the payout back.
 	fn keeps(
@@ -159,7 +160,8 @@ pub async fn release_payout(
 ///
 /// # Errors
 ///
-/// Also `payoutNotDue` and `payoutKept`, which don't count as a try either.
+/// Also `payoutNotDue` and `payoutKept`. They don't count as a try either,
+/// unless the payout was held between its claim and its sending.
 pub async fn release_due_payout(
 	db: &Db,
 	rewards: &Rewards,
@@ -201,7 +203,7 @@ async fn try_payout(
 		Claimed::Send(claim) => claim,
 		Claimed::Kept | Claimed::Look(_) => return Err(RewardsError::Conflict("payoutKept")),
 	};
-	let outcome = tokio::time::timeout(SEND_LIMIT, send(db, rewards, &claim))
+	let outcome = tokio::time::timeout(SEND_LIMIT, send(db, rewards, gate, &claim))
 		.await
 		// It may have been sent. The next try looks for it first.
 		.unwrap_or_else(|_| Ok(failed(ReleaseCode::ReleaseUnconfirmed, true)))?;
@@ -378,21 +380,16 @@ async fn prepare(
 	Counted(counted): Counted,
 ) -> Result<Claimed, RewardsError> {
 	let now = Utc::now();
+	let obstacle = obstacle(tx, rewards, gate, &owed).await?;
 	let payout = &mut owed.payout;
-	if gate.keeps(tx, payout).await? {
-		payout.release_due_at = Some(now + LEASE);
-		payout.save(tx).await?;
-		return Ok(Claimed::Kept);
-	}
-	let amount = owed.pool.amount_per_payout;
-	let blocks =
-		|accepted| review_blocks_release(amount, Some(rewards.review_threshold_atoms), accepted);
-	if parse_payout(&payout.status) == Some(RewardPayoutStatus::HeldForReview) || blocks(false) {
-		let accepted = has_review(tx, payout).await? && gate.proof_accepted(tx, payout).await?;
-		// A broken threshold blocks even what a reviewer accepted.
-		if !accepted || blocks(true) {
-			return hold(tx, owed, Hold::Review).await;
+	match obstacle {
+		Some(Obstacle::Kept) => {
+			payout.release_due_at = Some(now + LEASE);
+			payout.save(tx).await?;
+			return Ok(Claimed::Kept);
 		}
+		Some(Obstacle::Review) => return hold(tx, owed, Hold::Review).await,
+		None => {}
 	}
 	// Also repair reservations made before linking updated waiting payouts.
 	if payout.recipient_wallet.is_none() {
@@ -483,9 +480,41 @@ async fn releases(
 
 /// Reads the escrow and, when it can pay this index, sends the payout.
 ///
+enum Obstacle {
+	/// The gate keeps it back.
+	Kept,
+	/// It needs a reviewer.
+	Review,
+}
+
+/// What people have decided, or still have to, that stops this payout now.
+async fn obstacle(
+	tx: &Tx,
+	rewards: &Rewards,
+	gate: &impl PayoutGate,
+	Owed { payout, pool }: &Owed,
+) -> Result<Option<Obstacle>, RewardsError> {
+	if gate.keeps(tx, payout).await? {
+		return Ok(Some(Obstacle::Kept));
+	}
+	let threshold = Some(rewards.review_threshold_atoms);
+	let blocks = |accepted| review_blocks_release(pool.amount_per_payout, threshold, accepted);
+	if parse_payout(&payout.status) != Some(RewardPayoutStatus::HeldForReview) && !blocks(false) {
+		return Ok(None);
+	}
+	let accepted = has_review(tx, payout).await? && gate.proof_accepted(tx, payout).await?;
+	// A broken threshold blocks even what a reviewer accepted.
+	Ok((!accepted || blocks(true)).then_some(Obstacle::Review))
+}
+
 /// An error means that nothing was sent. The payout then waits for the end of
 /// its claim.
-async fn send(db: &Db, rewards: &Rewards, claim: &Claim) -> Result<ReleaseOutcome, RewardsError> {
+async fn send(
+	db: &Db,
+	rewards: &Rewards,
+	gate: &impl PayoutGate,
+	claim: &Claim,
+) -> Result<ReleaseOutcome, RewardsError> {
 	let Owed { payout, pool } = &claim.owed;
 	if !same_network(rewards, pool) {
 		return Ok(failed(ReleaseCode::EscrowMismatch, false));
@@ -551,7 +580,15 @@ async fn send(db: &Db, rewards: &Rewards, claim: &Claim) -> Result<ReleaseOutcom
 		Ok(release) => release,
 		Err(outcome) => return Ok(outcome),
 	};
-	store_trace(db, payout, Some(release.trace())).await?;
+	// Solana may have taken minutes to answer. Somebody may have held the
+	// payout since it was claimed, and once it is sent nobody can.
+	db.transaction(async |tx| {
+		if obstacle(tx, rewards, gate, &claim.owed).await?.is_some() {
+			return Err(RewardsError::Conflict("payoutKept"));
+		}
+		store_trace(tx, payout, Some(release.trace())).await
+	})
+	.await?;
 	Ok(match solana.submit_release(&release).await {
 		Submission::Sent(outcome) => outcome,
 		Submission::Refused(outcome) => {

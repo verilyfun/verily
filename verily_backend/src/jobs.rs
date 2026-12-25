@@ -1099,7 +1099,7 @@ async fn send_payout(db: &Db, backend: &BackendHandle, id: Uuid) -> Result<(), D
 			return Ok(());
 		}
 		Err(RewardsError::Conflict("payoutKept")) => {
-			tracing::info!(%id, "a payout waits because staff hold the account or the attempt");
+			tracing::info!(%id, "a payout waits because staff hold it, or its review no longer counts");
 			return Ok(());
 		}
 		// Another server was faster, or rewards were switched off meanwhile.
