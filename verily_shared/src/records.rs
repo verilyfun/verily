@@ -185,7 +185,7 @@ pub enum RewardProblem {
 	EscrowExists,
 	/// What another wallet was given to sign could still open its escrow.
 	FundingPending,
-	/// No escrow was opened, and what the wallet was given can no longer land.
+	/// No escrow was opened, and nothing the wallet was given can open it now.
 	FundingLapsed,
 	EscrowMismatch,
 	PoolEnded,

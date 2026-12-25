@@ -1767,13 +1767,13 @@ async fn a_payout_is_owed_only_while_the_server_would_still_send_it() {
 /// Another wallet of the same creator.
 const OTHER_WALLET: [u8; 32] = [6; 32];
 
-/// The height of the newest finalized block when a draft's funding is first
-/// prepared.
-const ASKED_AT: u64 = 1_000;
+/// The chain's clock when a draft's funding is first prepared.
+const ASKED_AT: i64 = 1_800_000_000;
 
-/// The first height at which nothing the wallet could have sent can land: its
-/// blockhash's lifetime, and one more for a wallet that put in its own.
-const LAPSED_AT: u64 = ASKED_AT + 2 * 150 + 1;
+/// The first second at which the program opens nothing with what the wallet was
+/// given then. The Mollusk suite shows it with the server's own transaction, at
+/// these same times.
+const LAPSED_AT: i64 = ASKED_AT + 300;
 
 /// A draft whose creator was given an `OpenEscrow` to sign.
 struct Asked {
@@ -1787,7 +1787,7 @@ async fn asked(db: &Db, rewards: &Rewards) -> Asked {
 		.await
 		.unwrap()
 		.id;
-	chain(rewards).set_block_height(ASKED_AT);
+	chain(rewards).set_time(ASKED_AT);
 	let asked = Asked { creator, action };
 	asked.prepare(db, rewards, CREATOR_WALLET).await.unwrap();
 	asked
@@ -1828,6 +1828,36 @@ async fn a_wallet_has_five_minutes_by_the_chains_clock_to_open_the_escrow() {
 		chain(&rewards).set_time(now);
 		let plan = asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
 		assert_eq!(deadline(&plan), now + 300);
+	}
+}
+
+/// The wallet can still send either transaction, so another one waits for the
+/// later deadline, whichever answer had it.
+#[tokio::test]
+async fn a_wallet_that_asks_twice_keeps_the_later_deadline() {
+	for (first, second) in [(ASKED_AT, ASKED_AT + 60), (ASKED_AT + 60, ASKED_AT)] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let rewards = rewards();
+		let asked = asked(&db, &rewards).await;
+		let mut row = RewardPoolRow::query().one(&db).await.unwrap();
+		row.funding_open_before = None;
+		row.save(&db).await.unwrap();
+		for now in [first, second] {
+			chain(&rewards).set_time(now);
+			let plan = asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
+			assert_eq!(deadline(&plan), now + 300, "each one has its own");
+		}
+
+		let later = ASKED_AT + 60 + 300;
+		let row = RewardPoolRow::query().one(&db).await.unwrap();
+		assert_eq!(row.funding_open_before, Some(later));
+		chain(&rewards).set_time(later - 1);
+		assert_eq!(
+			refusal(asked.prepare(&db, &rewards, OTHER_WALLET).await),
+			RewardProblem::FundingPending
+		);
+		chain(&rewards).set_time(later);
+		asked.prepare(&db, &rewards, OTHER_WALLET).await.unwrap();
 	}
 }
 
@@ -1882,20 +1912,26 @@ async fn an_escrow_that_never_appears_lapses_and_can_be_funded_again() {
 	let asked = asked(&db, &rewards).await;
 	let before = pool_row(&db).await;
 
-	for height in [ASKED_AT, ASKED_AT + 150, ASKED_AT + 151, LAPSED_AT - 1] {
-		chain(&rewards).set_block_height(height);
+	for now in [ASKED_AT, LAPSED_AT - 1] {
+		chain(&rewards).set_time(now);
 		assert_eq!(
 			refusal(asked.confirm(&db, &rewards).await),
 			RewardProblem::EscrowNotFound,
-			"at {height}"
+			"at {now}"
 		);
 	}
-	chain(&rewards).set_block_height(LAPSED_AT);
+	chain(&rewards).set_time(LAPSED_AT);
 	assert_eq!(
 		refusal(asked.confirm(&db, &rewards).await),
 		RewardProblem::FundingLapsed
 	);
 	assert_eq!(pool_row(&db).await, before);
+	// The next node to answer is behind, and can't tell yet.
+	chain(&rewards).set_time(LAPSED_AT - 1);
+	assert_eq!(
+		refusal(asked.confirm(&db, &rewards).await),
+		RewardProblem::EscrowNotFound
+	);
 
 	// What the wallet is given now can land, so it is waited for again.
 	let again = asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
@@ -1919,8 +1955,8 @@ async fn an_escrow_with_other_terms_never_funds_the_pool() {
 	plant(&rewards, &other, Address::from_bytes(CREATOR_WALLET));
 	let before = pool_row(&db).await;
 
-	for height in [ASKED_AT, LAPSED_AT] {
-		chain(&rewards).set_block_height(height);
+	for now in [ASKED_AT, LAPSED_AT] {
+		chain(&rewards).set_time(now);
 		assert_eq!(
 			refusal(asked.confirm(&db, &rewards).await),
 			RewardProblem::EscrowMismatch
@@ -1951,13 +1987,13 @@ async fn nothing_is_signed_again_while_the_recorded_escrow_is_on_chain() {
 		let before = pool_row(&db).await;
 
 		// However long ago it was sent.
-		for height in [ASKED_AT, LAPSED_AT] {
-			chain(&rewards).set_block_height(height);
+		for now in [ASKED_AT, LAPSED_AT] {
+			chain(&rewards).set_time(now);
 			for wallet in [CREATOR_WALLET, OTHER_WALLET] {
 				assert_eq!(
 					refusal(asked.prepare(&db, &rewards, wallet).await),
 					RewardProblem::EscrowExists,
-					"finalized: {finalized}, at {height}"
+					"finalized: {finalized}, at {now}"
 				);
 			}
 		}
@@ -1973,27 +2009,29 @@ async fn another_wallet_waits_until_the_first_escrow_can_no_longer_open() {
 	let first = asked.pool(&db).await;
 	let before = pool_row(&db).await;
 
-	for height in [ASKED_AT, ASKED_AT + 150, ASKED_AT + 151, LAPSED_AT - 1] {
-		chain(&rewards).set_block_height(height);
+	for now in [ASKED_AT, LAPSED_AT - 1] {
+		chain(&rewards).set_time(now);
 		assert_eq!(
 			refusal(asked.prepare(&db, &rewards, OTHER_WALLET).await),
 			RewardProblem::FundingPending,
-			"at {height}"
+			"at {now}"
 		);
 	}
 	assert_eq!(pool_row(&db).await, before);
 
 	// The first wallet asks again, so its new transaction counts from here.
-	asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
-	chain(&rewards).set_block_height(LAPSED_AT);
+	let again = asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
+	chain(&rewards).set_time(deadline(&again) - 1);
 	assert_eq!(
 		refusal(asked.prepare(&db, &rewards, OTHER_WALLET).await),
 		RewardProblem::FundingPending
 	);
 
-	chain(&rewards).set_block_height(LAPSED_AT - 1 + 2 * 150 + 1);
+	// From the second the program opens nothing with either of them.
+	chain(&rewards).set_time(deadline(&again));
 	let plan = asked.prepare(&db, &rewards, OTHER_WALLET).await.unwrap();
 	assert_ne!(Some(&plan.escrow_address), first.escrow_address.as_ref());
+	assert_eq!(deadline(&plan), deadline(&again) + 300);
 	let second = asked.pool(&db).await;
 	assert_eq!(second.escrow_address, Some(plan.escrow_address));
 	assert_eq!(
@@ -2009,15 +2047,15 @@ async fn another_wallet_waits_until_the_first_escrow_can_no_longer_open() {
 }
 
 #[tokio::test]
-async fn a_pool_without_a_stored_height_stays_with_its_wallet() {
+async fn a_pool_without_a_stored_deadline_stays_with_its_wallet() {
 	let db = leptoskit_db::testing::sqlite().await;
 	let rewards = rewards();
 	let asked = asked(&db, &rewards).await;
 	let mut row = RewardPoolRow::query().one(&db).await.unwrap();
-	row.funding_last_valid_height = None;
+	row.funding_open_before = None;
 	row.save(&db).await.unwrap();
 
-	chain(&rewards).set_block_height(1_000_000);
+	chain(&rewards).set_time(LAPSED_AT + 86_400);
 	assert_eq!(
 		refusal(asked.prepare(&db, &rewards, OTHER_WALLET).await),
 		RewardProblem::FundingPending
@@ -2027,10 +2065,10 @@ async fn a_pool_without_a_stored_height_stays_with_its_wallet() {
 		RewardProblem::EscrowNotFound
 	);
 
-	// Its own wallet can ask again, and that stores one. Heights only grow, so
-	// nothing sent before can land later than this.
-	asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
-	chain(&rewards).set_block_height(1_000_301);
+	// Its own wallet can ask again, and that stores one. What it was given
+	// before has no deadline, so the program doesn't take it at all.
+	let again = asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
+	chain(&rewards).set_time(deadline(&again));
 	asked.prepare(&db, &rewards, OTHER_WALLET).await.unwrap();
 }
 
@@ -2039,7 +2077,7 @@ async fn a_chain_that_cannot_be_read_allows_no_second_escrow() {
 	let db = leptoskit_db::testing::sqlite().await;
 	let rewards = rewards();
 	let asked = asked(&db, &rewards).await;
-	chain(&rewards).set_block_height(LAPSED_AT);
+	chain(&rewards).set_time(LAPSED_AT);
 	let before = pool_row(&db).await;
 
 	// The endpoint stops at each read a switch needs.
@@ -2054,7 +2092,7 @@ async fn a_chain_that_cannot_be_read_allows_no_second_escrow() {
 		assert_eq!(pool_row(&db).await, before);
 		answered += 1;
 	}
-	assert!(answered >= 4, "only {answered} reads");
+	assert_eq!(answered, 3, "the snapshot, the newer escrow, the blockhash");
 }
 
 /// An escrow's address is the same on every network, so its absence means
@@ -2072,8 +2110,8 @@ async fn another_network_says_nothing_about_a_pool() {
 	let mut other_mint = self::rewards();
 	other_mint.mint = Address::from_bytes([7; 32]).to_string();
 	for elsewhere in [other_cluster, other_mint] {
-		// The escrow is absent there, long after the transaction's last height.
-		chain(&elsewhere).set_block_height(LAPSED_AT);
+		// The escrow is absent there, and its deadline has passed.
+		chain(&elsewhere).set_time(LAPSED_AT);
 		assert!(is_unavailable(&asked.confirm(&db, &elsewhere).await));
 		for wallet in [CREATOR_WALLET, OTHER_WALLET] {
 			assert!(is_unavailable(
@@ -2135,7 +2173,7 @@ async fn a_check_that_cannot_read_the_chain_says_so() {
 	let db = leptoskit_db::testing::sqlite().await;
 	let rewards = rewards();
 	let asked = asked(&db, &rewards).await;
-	chain(&rewards).set_block_height(LAPSED_AT);
+	chain(&rewards).set_time(LAPSED_AT);
 	let before = pool_row(&db).await;
 
 	let mut answered = 0;
@@ -2148,7 +2186,7 @@ async fn a_check_that_cannot_read_the_chain_says_so() {
 		}
 		answered += 1;
 	}
-	assert!(answered >= 4, "only {answered} reads");
+	assert_eq!(answered, 2, "the snapshot, and the newer escrow");
 	assert_eq!(pool_row(&db).await, before);
 
 	// With the escrow there, one unread chain is still not a refusal.
@@ -2182,7 +2220,7 @@ async fn lamports_sent_to_the_escrows_address_are_not_an_escrow() {
 		RewardProblem::EscrowNotFound
 	);
 	asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
-	chain(&rewards).set_block_height(LAPSED_AT);
+	chain(&rewards).set_time(LAPSED_AT);
 	assert_eq!(
 		refusal(asked.confirm(&db, &rewards).await),
 		RewardProblem::FundingLapsed

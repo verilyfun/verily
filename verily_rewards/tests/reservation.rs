@@ -101,7 +101,7 @@ async fn funded(db: &Db, max_payouts: i64, max_wins_per_account: i64) -> Funded 
 		refund_delay_days: 3,
 		creator_wallet: Some(wallet.to_string()),
 		escrow_address: Some(escrow.to_string()),
-		funding_last_valid_height: Some(150),
+		funding_open_before: None,
 		funding_signature: None,
 		funded_at: Some(now),
 		arbiter_address: Address::from_bytes([4; 32]).to_string(),
@@ -1141,6 +1141,45 @@ async fn a_second_check_keeps_the_reservation(db: Db) {
 	assert_eq!(row.funding_signature.as_deref(), Some("first"));
 }
 
+/// One wallet asks twice at once, and the slower request was answered by a node
+/// that is behind. It can't take the later deadline back.
+async fn a_slower_answer_keeps_the_later_deadline(db: Db) {
+	let rewards = rewards();
+	let Gateway::Planted(chain) = &rewards.gateway else {
+		panic!("the test gateway is planted");
+	};
+	let pool = unfunded(&db, "draft").await;
+	let wallet = Address::from_bytes([21; 32]).to_string();
+	let transaction = db.begin().await.expect("the first request's transaction");
+	chain.set_time(2_000);
+	prepare_funding(&transaction, &rewards, pool.creator, pool.action, &wallet)
+		.await
+		.expect("the first request");
+	chain.set_time(1_000);
+	let slower = prepare_funding(&db, &rewards, pool.creator, pool.action, &wallet);
+	tokio::pin!(slower);
+	assert!(
+		tokio::time::timeout(StdDuration::from_millis(200), &mut slower)
+			.await
+			.is_err(),
+		"the slower request waits while the first holds the pool"
+	);
+	transaction
+		.commit()
+		.await
+		.expect("the first request commits");
+	match slower.await {
+		// The caller runs the whole request again.
+		Err(RewardsError::Contended) => {
+			prepare_funding(&db, &rewards, pool.creator, pool.action, &wallet).await
+		}
+		done => done,
+	}
+	.expect("the slower request");
+	let row = pool_row(&db, pool.pool_id).await;
+	assert_eq!(row.funding_open_before, Some(2_300));
+}
+
 /// Two wallets ask for one draft at once. One is given a transaction.
 async fn two_wallets_are_not_both_asked(db: Db) {
 	let rewards = rewards();
@@ -1172,6 +1211,7 @@ async fn separate_sqlite_connections_take_one_index_each() {
 	closing_waits_for_the_reservation(db.clone()).await;
 	closing_waits_for_the_release(db.clone()).await;
 	a_second_check_keeps_the_reservation(db.clone()).await;
+	a_slower_answer_keeps_the_later_deadline(db.clone()).await;
 	two_wallets_are_not_both_asked(db.clone()).await;
 	the_account_cap_holds_under_contention(db).await;
 }
@@ -1191,6 +1231,7 @@ async fn separate_postgres_connections_lock_the_pool_row() {
 	closing_waits_for_the_reservation(db.clone()).await;
 	closing_waits_for_the_release(db.clone()).await;
 	a_second_check_keeps_the_reservation(db.clone()).await;
+	a_slower_answer_keeps_the_later_deadline(db.clone()).await;
 	two_wallets_are_not_both_asked(db.clone()).await;
 	the_account_cap_holds_under_contention(db).await;
 }

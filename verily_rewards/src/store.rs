@@ -406,10 +406,10 @@ pub async fn prepare_funding(
 	}
 	let creator = parse_address(creator_wallet)?;
 	let (escrow, _bump) = derived_escrow(rewards, &creator, pool.chain_pool_id)?;
-	if pool.escrow_address.is_some() {
-		ensure_one_escrow(rewards, &pool, escrow).await?;
-	}
-	let clock = escrow_snapshot(rewards, escrow).await?.unix_time;
+	let clock = match pool.escrow_address {
+		Some(_) => ensure_one_escrow(rewards, &pool, escrow).await?,
+		None => escrow_snapshot(rewards, escrow).await?.unix_time,
+	};
 	let open_before = clock.saturating_add(OPEN_WINDOW_SECONDS);
 	let terms = fundable_terms(rewards, &pool, creator, open_before)?;
 	let mint = rewards.mint_address();
@@ -431,14 +431,12 @@ pub async fn prepare_funding(
 	let recent = recent_blockhash(rewards).await?;
 	let unsigned_transaction = chain::build_creator_transaction(creator, recent, &[instruction])
 		.map_err(|_| RewardsError::Unavailable)?;
-	let last_valid_height =
-		i64::try_from(recent.last_valid_block_height).map_err(|_| RewardsError::Unavailable)?;
 	let mut asked = pool.clone();
 	asked.status = name(&RewardPoolStatus::AwaitingFunding);
 	asked.creator_wallet = Some(creator.to_string());
 	asked.escrow_address = Some(escrow.to_string());
-	// An earlier transaction for the same escrow can still land too.
-	asked.funding_last_valid_height = pool.funding_last_valid_height.max(Some(last_valid_height));
+	// An earlier transaction for the same escrow may have a later deadline.
+	asked.funding_open_before = pool.funding_open_before.max(Some(open_before));
 	asked.funding_signature = None;
 	asked.funded_at = None;
 	asked.updated_at = Utc::now();
@@ -463,19 +461,22 @@ pub async fn prepare_funding(
 /// `pool` is on chain, or could still appear there and is another one.
 ///
 /// The same escrow can be asked for again: the program opens an address once.
+///
+/// Returns the chain's clock from the same read.
 async fn ensure_one_escrow(
 	rewards: &Rewards,
 	pool: &RewardPoolRow,
 	wanted: Address,
-) -> Result<(), RewardsError> {
+) -> Result<i64, RewardsError> {
 	let recorded = recorded_escrow(rewards, pool)?;
+	let snapshot = escrow_snapshot(rewards, recorded).await?;
 	if seen_at_confirmed(rewards, recorded).await? {
 		return Err(RewardsError::Reward(RewardProblem::EscrowExists));
 	}
-	if recorded != wanted && !funding_lapsed(rewards, pool).await? {
+	if recorded != wanted && !funding_lapsed(pool, &snapshot) {
 		return Err(RewardsError::Reward(RewardProblem::FundingPending));
 	}
-	Ok(())
+	Ok(snapshot.unix_time)
 }
 
 /// The address of the escrow recorded on `pool`, to look for on chain.
@@ -522,31 +523,22 @@ async fn seen_at_confirmed(rewards: &Rewards, escrow: Address) -> Result<bool, R
 	Ok(decide::opened(account.as_ref()).is_some())
 }
 
-/// Whether the escrow recorded on `pool` was not opened, and what its wallet
-/// was given to sign can no longer open it.
+/// Whether nothing the recorded escrow's wallet was given to sign can open it
+/// any more, as `snapshot` shows, which looked for that escrow.
 ///
-/// Finalized chain state is the proof: the chain is past the last height at
-/// which any transaction built for that escrow could land, and the escrow was
-/// absent in a slot after that. A wallet may put in its own blockhash before it
-/// sends. One it fetched while ours was valid lives at most a lifetime longer,
-/// so this waits one lifetime more. A pool without a stored height never lapses.
+/// The program refuses every one of those transactions from the pool's stored
+/// deadline on, and the chain's clock never goes back. So a finalized slot at or
+/// past the deadline, with no escrow in it, is followed by none that has one,
+/// whatever blockhash the wallet puts in and however late it is approved. A pool
+/// without a stored deadline never lapses.
 ///
-/// This says nothing about a wallet that is approved later than that and also
-/// puts in a new blockhash. Such a transaction has no last height the server
-/// could know.
-async fn funding_lapsed(rewards: &Rewards, pool: &RewardPoolRow) -> Result<bool, RewardsError> {
-	let escrow = recorded_escrow(rewards, pool)?;
-	let Some(height) = pool
-		.funding_last_valid_height
-		.and_then(|height| u64::try_from(height).ok())
-	else {
-		return Ok(false);
-	};
-	rewards
-		.gateway
-		.unopened_after(escrow, height.saturating_add(chain::BLOCKHASH_LIFETIME))
-		.await
-		.map_err(|_| RewardsError::Unavailable)
+/// Only a transaction that the creator built, with another deadline, could
+/// still open it.
+fn funding_lapsed(pool: &RewardPoolRow, snapshot: &EscrowSnapshot) -> bool {
+	decide::opened(snapshot.escrow.as_ref()).is_none()
+		&& pool
+			.funding_open_before
+			.is_some_and(|deadline| snapshot.unix_time >= deadline)
 }
 
 /// Funds the pool only when the finalized escrow matches the row.
@@ -585,7 +577,7 @@ pub async fn confirm_funding(
 		return Err(RewardsError::Reward(
 			if seen_at_confirmed(rewards, escrow).await? {
 				RewardProblem::EscrowNotFinal
-			} else if funding_lapsed(rewards, &pool).await? {
+			} else if funding_lapsed(&pool, &snapshot) {
 				RewardProblem::FundingLapsed
 			} else {
 				RewardProblem::EscrowNotFound
@@ -2065,7 +2057,7 @@ fn blank_pool(
 		refund_delay_days: terms.refund_delay_days,
 		creator_wallet: None,
 		escrow_address: None,
-		funding_last_valid_height: None,
+		funding_open_before: None,
 		funding_signature: None,
 		funded_at: None,
 		arbiter_address: rewards.arbiter.clone(),
@@ -2366,7 +2358,7 @@ mod tests {
 			refund_delay_days: 3,
 			creator_wallet: None,
 			escrow_address: None,
-			funding_last_valid_height: None,
+			funding_open_before: None,
 			funding_signature: None,
 			funded_at: None,
 			arbiter_address: String::new(),

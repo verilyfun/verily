@@ -22,3 +22,4 @@
 20261224T150000_proof_measurement
 20261224T160000_shared_draft_limit
 20261224T180000_funding_last_valid_height
+20261225T020000_funding_open_before

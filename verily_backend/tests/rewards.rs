@@ -174,7 +174,7 @@ async fn funding_answers_the_app_from_the_chain_alone() {
 		world.call(&ada.identity, request).await
 	};
 	let chain = planted(&world);
-	chain.set_block_height(1_000);
+	chain.set_time(1_800_000_000);
 	let plan = prepare(WALLET).await.unwrap();
 	let escrow: Address = plan.escrow_address.parse().unwrap();
 	let vault: Address = plan.vault_address.parse().unwrap();
@@ -182,8 +182,8 @@ async fn funding_answers_the_app_from_the_chain_alone() {
 	assert_invalid(confirm("").await, "escrowNotFound");
 	assert_invalid(prepare([0x55; 32]).await, "fundingPending");
 
-	// The blockhash lives 150 blocks, and one the wallet put in 150 more.
-	chain.set_block_height(1_301);
+	// The wallet had five minutes to open it.
+	chain.set_time(1_800_000_300);
 	assert_invalid(confirm("").await, "fundingLapsed");
 
 	let action = Uuid::parse_str(&action_id).unwrap();

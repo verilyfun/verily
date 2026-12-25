@@ -239,27 +239,31 @@ the money twice. Before it builds another transaction,
 - It isn't, and the same wallet asks: a new transaction for the same address.
   The program opens an address only once, so at most one of them can land.
 - It isn't, and another wallet asks: `fundingPending`, unless the first
-  transaction can no longer land. That is so when the finalized block height is
-  more than 150 blocks past the pool's `funding_last_valid_height`, and the
-  escrow is absent at a finalized slot no older than that height.
+  transaction can no longer open its escrow. That is so when one finalized read
+  shows no escrow and a clock at or past the pool's `funding_open_before`.
 
-`funding_last_valid_height` is the highest `last_valid_block_height` of the
-transactions built for the recorded escrow. A pool without one (it was prepared
-before the server kept it) stays with its wallet until that wallet asks again. A
-read that fails refuses too.
+Each transaction carries a deadline as its `open_before`: five minutes after the
+chain's clock at the last finalized slot when it was built. The server's own
+clock plays no part. `funding_open_before` is the latest deadline of the
+transactions built for the recorded escrow. It only grows while that escrow is
+recorded, because the wallet can still send any of them. A pool without one (it
+was prepared before the server kept it) stays with its wallet until that wallet
+asks again. A read that fails refuses too.
+
+The read is a proof because the program reads the same clock, and that clock
+never goes back. Once a finalized slot is at or past the deadline without the
+escrow, every later slot is too. It doesn't matter how late the wallet is
+approved, or whether it puts a new blockhash into the transaction first.
 
 An escrow has the same address on every Solana network, so its absence counts
 only on the network the pool was prepared for. A server set to another cluster
 or mint than the pool's, or one that hasn't verified its own network yet, reads
 nothing and answers `rewardsUnavailable`.
 
-The 150 blocks are one more blockhash lifetime. Some wallets put in a newer
-blockhash before they send, and one fetched while the server's was still valid
-lives at most that much longer. The rule can't cover a wallet that is approved
-after the server's blockhash expired and also puts in a new one, because then
-nobody knows a last height. If that happens after another wallet has taken over,
-the first escrow opens as well, and its money stays there until its own refund
-date, when only that wallet can take it back.
+The rule covers every transaction the server builds. A creator can still build
+one of their own, with another deadline or other terms, and lock their money in
+an escrow the server doesn't look for. It stays there until its own refund date,
+when only that wallet can take it back.
 
 ### Ending and closing
 

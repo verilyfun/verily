@@ -36,9 +36,10 @@ use crate::wallet;
 use crate::wallet::LinkFault;
 use crate::wallet::StepFault;
 
-/// The waits between two checks, in seconds: three minutes in all. By then the
-/// server can usually say for certain, because what a wallet was given to sign
-/// can land for about two minutes, and takes some seconds to become final.
+/// The waits between two checks, in seconds: three minutes in all, which is
+/// long enough for what a wallet sent to become final. If nothing came by then,
+/// the wallet can still open the escrow until five minutes after it was asked.
+/// So the page doesn't say that it failed, and offers another check.
 const WAITS: [u64; 14] = [2, 3, 5, 8, 10, 10, 12, 15, 15, 15, 20, 20, 20, 25];
 
 /// What this visit to the page knows about the escrow.
@@ -594,8 +595,7 @@ mod tests {
 			assert!((10..=20).contains(&first.len()), "{first:?}");
 			let waits: Vec<u64> = first.windows(2).map(|pair| pair[1] - pair[0]).collect();
 			assert!(waits.is_sorted() && waits[0] >= 1_000, "{waits:?}");
-			// Two blockhash lifetimes and the time to finalize fit in it, so by
-			// now the server can usually say for certain.
+			// What was sent has had the time to become final.
 			let whole = first.last().unwrap();
 			assert!((150_000..=300_000).contains(whole), "{whole}");
 			assert_eq!(screen.shows(says), 1, "{code}");
