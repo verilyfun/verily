@@ -47,6 +47,7 @@ use crate::ops::GetAction;
 use crate::routes::Capture;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
+use crate::safety;
 use crate::theme;
 use crate::theme::Role;
 
@@ -270,6 +271,10 @@ fn details(
 			seed + 19,
 		)
 	});
+	let decisions = (item.viewer_is_creator
+		&& availability::state(&item) == ActionAvailability::Held)
+		.then(|| safety::SafetyDecisions(Some(item.id.clone())));
+	let report = (!item.viewer_is_creator).then(|| safety::ReportAction(item.id.clone()));
 	// An ended reward is no longer on offer, but its creator may still have money in it.
 	let creator_reward = item
 		.viewer_is_creator
@@ -332,6 +337,7 @@ fn details(
 						))
 						.child(chrome::Heading(item.title, creator).class("max-sm:gap-1"))
 						.children(creator_panel)
+						.children(decisions)
 						.children(creator_reward)
 						.children(description)
 						.children(schedule)
@@ -344,7 +350,8 @@ fn details(
 										.class("grow shrink basis-80 min-w-0")
 										.child(requirements),
 								),
-						),
+						)
+						.children(report),
 				),
 		)
 		.child(
@@ -634,11 +641,13 @@ mod tests {
 	use std::time::Duration;
 
 	use crate::model::DraftRecurrence;
+	use crate::model::ModerationCaseRow;
 	use crate::model::PayoutsTaken;
 	use crate::model::RewardAmount;
 	use crate::model::RewardEscrowStage;
 	use crate::model::RewardEscrowView;
 	use crate::ops::GetRewardEscrow;
+	use crate::ops::ListMyModerationCases;
 	use crate::partner_test::ButtonState;
 
 	fn action() -> ActionDetail {
@@ -1016,6 +1025,66 @@ mod tests {
 		]
 		.map(y);
 		assert!(order.is_sorted(), "{order:?}");
+	}
+
+	#[test]
+	fn anyone_but_the_creator_can_report_an_action() {
+		let report = Finder::aria_role(AriaRole::Button, "Report this action");
+		let (mut ui, _) = screen(action());
+		ui.resize(390.0, 1600.0).unwrap();
+		ui.pump();
+		ui.tap(&report).unwrap();
+		ui.pump();
+		assert_eq!(
+			ui.find_all(&Finder::text("What's wrong with this action?"))
+				.len(),
+			1
+		);
+		let (ui, _) = screen(ActionDetail {
+			viewer_is_creator: true,
+			..action()
+		});
+		assert_eq!(ui.find_all(&report).len(), 0);
+	}
+
+	#[test]
+	fn a_held_action_shows_its_creator_the_decision() {
+		for held in [true, false] {
+			let mut item = action();
+			item.viewer_is_creator = true;
+			item.availability = Some(if held {
+				ActionAvailability::Held
+			} else {
+				ActionAvailability::Open
+			});
+			let (mut ui, _) = screen_with(item, || {
+				use_query_client().set_query_data(
+					&query_scope::<ListMyModerationCases>(),
+					ListMyModerationCases {}.into(),
+					vec![ModerationCaseRow {
+						id: "case".into(),
+						target_kind: "action".into(),
+						target_id: "river".into(),
+						reason: "privacy".into(),
+						status: "held".into(),
+						notes: None,
+						held: true,
+						can_appeal: true,
+						owned: true,
+						title: Some("River".into()),
+					}],
+				);
+			});
+			ui.resize(390.0, 1600.0).unwrap();
+			ui.pump();
+			for text in ["We put this on hold for safety.", "Reported for: Privacy"] {
+				assert_eq!(
+					ui.find_all(&Finder::text(text)).len(),
+					usize::from(held),
+					"{text}"
+				);
+			}
+		}
 	}
 
 	#[test]

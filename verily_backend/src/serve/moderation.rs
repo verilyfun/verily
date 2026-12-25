@@ -20,11 +20,14 @@ use uuid::Uuid;
 use verily_api::AppealItem;
 use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
+use verily_api::MAX_REPORT_CHARS;
+use verily_api::MAX_SAFETY_APPEAL_CHARS;
 use verily_api::ModerationAuditItem;
 use verily_api::ModerationCaseDetail;
 use verily_api::ModerationCaseRow as ModerationCaseDto;
 use verily_api::ReportCategory;
 use verily_api::ReportedContent;
+use verily_api::safety_text;
 use verily_rewards::PayoutGate;
 use verily_rewards::RewardsError;
 use verily_rewards::schema::ActionRow;
@@ -605,7 +608,7 @@ pub async fn report_content(
 	let reporter = me(cx.context())?;
 	let tx = cx.tx();
 	require_active(tx, reporter).await?;
-	let details = bounded_text(&details, 1000)?;
+	let details = bounded_text(&details, MAX_REPORT_CHARS)?;
 	let id = parse_id(&target_id)?;
 	let system = tx.system(REPORT_TARGET).map_err(db)?;
 	let owner = target_owner(&system, reporter, &target_kind, id).await?;
@@ -699,22 +702,25 @@ async fn report_holds(
 /// Cases the signed-in account reported, and cases about what it owns. The
 /// owner sees the decision, never who reported it or what they wrote.
 ///
-/// The owner's decided cases come first, the latest decision on top. An appeal
-/// has only a week, so newer reports must not push one off the list.
+/// The owner's cases that keep something out of use come first, the latest
+/// change on top. An appeal has only a week, and an owner has to be able to
+/// find out what is on hold, so newer reports must not push one off the list.
 pub async fn list_my_moderation_cases(cx: &rpc::QueryCx) -> rpc::Result<Vec<ModerationCaseDto>> {
 	const LISTED: u64 = 50;
 	let account = me(cx.context())?;
 	require_active(cx.db(), account).await?;
 	let mut rows = ModerationCaseRow::query()
 		.filter(|row| {
-			row.owner_id.eq(Some(account)) & row.status.in_list(["held", "removed", "appealed"])
+			row.owner_id.eq(Some(account))
+				& (row.status.in_list(["held", "removed", "appealed"])
+					| (row.status.in_list(["open", "under_review"]) & row.holds_on_report.eq(true)))
 		})
 		.order_by(|row| row.updated_at.desc())
 		.limit(LISTED)
 		.all(cx.db())
 		.await
 		.map_err(db)?;
-	let decided = rows.iter().map(|row| row.id).collect::<HashSet<_>>();
+	let listed = rows.iter().map(|row| row.id).collect::<HashSet<_>>();
 	rows.extend(
 		ModerationCaseRow::query()
 			.filter(|row| row.reporter_id.eq(account) | row.owner_id.eq(Some(account)))
@@ -724,7 +730,7 @@ pub async fn list_my_moderation_cases(cx: &rpc::QueryCx) -> rpc::Result<Vec<Mode
 			.await
 			.map_err(db)?
 			.into_iter()
-			.filter(|row| !decided.contains(&row.id)),
+			.filter(|row| !listed.contains(&row.id)),
 	);
 	let mut cases = Vec::with_capacity(rows.len());
 	for row in rows {
@@ -794,48 +800,21 @@ async fn reported_content(
 	connection: &impl Read,
 	case: &ModerationCaseRow,
 ) -> rpc::Result<Option<ReportedContent>> {
-	let Ok(id) = parse_id(&case.target_id) else {
-		return Ok(None);
-	};
-	let action = match case.target_kind.as_str() {
-		"action" => id,
-		"attempt" => {
-			let Some(attempt) = Attempt::query()
-				.filter(|row| row.id.eq(Id::<Attempt>::from_uuid(id)))
-				.first(connection)
-				.await
-				.map_err(db)?
-			else {
-				return Ok(None);
-			};
-			attempt.action_id.uuid()
-		}
-		"account" => {
+	let action = match target(connection, case).await? {
+		Some(Target::Action(action)) => action,
+		Some(Target::Account(name)) => {
 			return Ok(Some(ReportedContent {
-				title: display_name(connection, Id::from_uuid(id)).await?,
+				title: name,
 				text: Vec::new(),
 			}));
 		}
-		"app" => {
-			let app = VerilyAppRow::query()
-				.filter(|row| row.id.eq(Id::<VerilyAppRow>::from_uuid(id)))
-				.first(connection)
-				.await
-				.map_err(db)?;
-			return Ok(app.map(|app| ReportedContent {
+		Some(Target::App(app)) => {
+			return Ok(Some(ReportedContent {
 				title: app.name,
 				text: vec![app.slug],
 			}));
 		}
-		_ => return Ok(None),
-	};
-	let Some(action) = ActionRow::query()
-		.filter(|row| row.id.eq(Id::<ActionRow>::from_uuid(action)))
-		.first(connection)
-		.await
-		.map_err(db)?
-	else {
-		return Ok(None);
+		None => return Ok(None),
 	};
 	let mut text = vec![
 		action.creator_display_name.clone(),
@@ -857,6 +836,65 @@ async fn reported_content(
 		title: action.title,
 		text,
 	}))
+}
+
+/// What a case is about.
+enum Target {
+	/// The reported action, or the one that a reported attempt is on.
+	Action(ActionRow),
+	/// An account, by the name other people see.
+	Account(String),
+	App(VerilyAppRow),
+}
+
+impl Target {
+	fn title(self) -> String {
+		match self {
+			Self::Action(action) => action.title,
+			Self::Account(name) => name,
+			Self::App(app) => app.name,
+		}
+	}
+}
+
+/// What `case` is about, or nothing when it no longer exists.
+async fn target(connection: &impl Read, case: &ModerationCaseRow) -> rpc::Result<Option<Target>> {
+	let Ok(id) = parse_id(&case.target_id) else {
+		return Ok(None);
+	};
+	let action = match case.target_kind.as_str() {
+		"action" => id,
+		"attempt" => {
+			let Some(attempt) = Attempt::query()
+				.filter(|row| row.id.eq(Id::<Attempt>::from_uuid(id)))
+				.first(connection)
+				.await
+				.map_err(db)?
+			else {
+				return Ok(None);
+			};
+			attempt.action_id.uuid()
+		}
+		"account" => {
+			let name = display_name(connection, Id::from_uuid(id)).await?;
+			return Ok(Some(Target::Account(name)));
+		}
+		"app" => {
+			let app = VerilyAppRow::query()
+				.filter(|row| row.id.eq(Id::<VerilyAppRow>::from_uuid(id)))
+				.first(connection)
+				.await
+				.map_err(db)?;
+			return Ok(app.map(Target::App));
+		}
+		_ => return Ok(None),
+	};
+	let action = ActionRow::query()
+		.filter(|row| row.id.eq(Id::<ActionRow>::from_uuid(action)))
+		.first(connection)
+		.await
+		.map_err(db)?;
+	Ok(action.map(Target::Action))
 }
 
 fn require_independent(case: &ModerationCaseRow, staff: Id<AuthAccount>) -> rpc::Result<()> {
@@ -927,7 +965,7 @@ pub async fn appeal_moderation(
 	let account = me(cx.context())?;
 	let tx = cx.tx();
 	require_active(tx, account).await?;
-	let reason = bounded_text(&reason, 500)?;
+	let reason = bounded_text(&reason, MAX_SAFETY_APPEAL_CHARS)?;
 	let mut case = moderation_case(tx, &case_id).await?;
 	if case.owner_id != Some(account) {
 		// Say nothing about a case that belongs to someone else, unless they
@@ -1014,12 +1052,7 @@ fn can_appeal(
 
 /// Trimmed text a person wrote, long enough to act on.
 fn bounded_text(text: &str, most: usize) -> rpc::Result<&str> {
-	let text = text.trim();
-	if (10..=most).contains(&text.chars().count()) {
-		Ok(text)
-	} else {
-		Err(rpc::Error::invalid("invalidRequest"))
-	}
+	safety_text(text, most).ok_or_else(|| rpc::Error::invalid("invalidRequest"))
 }
 
 async fn build_appeal_items(
@@ -1082,12 +1115,20 @@ async fn case_dto(
 	row: ModerationCaseRow,
 	viewer: Id<AuthAccount>,
 ) -> rpc::Result<ModerationCaseDto> {
-	let can_appeal = row.owner_id == Some(viewer)
+	let owned = row.owner_id == Some(viewer);
+	let can_appeal = owned
 		&& matches!(row.status.as_str(), "held" | "removed")
 		&& can_appeal(&row, &trail(connection, row.id).await?, viewer, Utc::now());
+	let title = if owned {
+		target(connection, &row).await?.map(Target::title)
+	} else {
+		None
+	};
 	let reported = row.reporter_id == viewer;
 	let mut case = staff_dto(row);
 	case.can_appeal = can_appeal;
+	case.owned = owned;
+	case.title = title;
 	if !reported {
 		case.notes = None;
 	}
@@ -1104,6 +1145,8 @@ fn staff_dto(row: ModerationCaseRow) -> ModerationCaseDto {
 		status: row.status,
 		notes: row.notes,
 		can_appeal: false,
+		owned: false,
+		title: None,
 	}
 }
 

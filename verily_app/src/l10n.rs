@@ -5239,6 +5239,46 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The recording was too short or too long for this action.`
 	fn proof_reason_recording_length(&self) -> &'static str;
+	/// Explains what happens to a report.
+	///
+	/// `A person reads it. We never tell the creator who sent it.`
+	fn report_body(&self) -> &'static str;
+	/// How long the words of a report may be.
+	///
+	/// `10 to 1,000 characters.`
+	fn report_details_helper(&self) -> &'static str;
+	/// Label of the field for the report's own words.
+	///
+	/// `What did you see?`
+	fn report_details_label(&self) -> &'static str;
+	/// Shown in the report form, because nobody at Verily can answer an emergency.
+	///
+	/// `If someone is in danger right now, contact your local emergency services first.`
+	fn report_emergency(&self) -> &'static str;
+	/// A report could not be sent.
+	///
+	/// `We couldn't send your report. Please try again.`
+	fn report_failed(&self) -> &'static str;
+	/// Shown when someone reached the daily limit of reports about one other person.
+	///
+	/// `You've reported this creator many times today. Please try again tomorrow.`
+	fn report_limited(&self) -> &'static str;
+	/// Opens the form to report an action, at the end of its page.
+	///
+	/// `Report this action`
+	fn report_open(&self) -> &'static str;
+	/// Sends the report.
+	///
+	/// `Send report`
+	fn report_send(&self) -> &'static str;
+	/// Confirms that a report arrived.
+	///
+	/// `Thanks for telling us. A person will look at it.`
+	fn report_sent(&self) -> &'static str;
+	/// Heading of the report form, above the reasons to choose from.
+	///
+	/// `What's wrong with this action?`
+	fn report_title(&self) -> &'static str;
 	/// Accepts the proof.
 	///
 	/// `Accept`
@@ -5507,6 +5547,42 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{count, plural, =0{No rewards left} =1{1 reward left} other{{count} rewards left}}`
 	fn reward_remaining(&self, count: i64) -> String;
+	/// Shown to an owner who already appealed, or whose week to appeal has passed.
+	///
+	/// `This decision can't be appealed any more.`
+	fn safety_appeal_closed(&self) -> &'static str;
+	/// How long an appeal of a safety decision may be.
+	///
+	/// `10 to 500 characters.`
+	fn safety_appeal_helper(&self) -> &'static str;
+	/// Tells an owner that they can appeal a safety decision.
+	///
+	/// `Think this was a mistake? You can appeal once, within seven days of the decision. Someone else decides.`
+	fn safety_appeal_invite(&self) -> &'static str;
+	/// Label of the field for an owner's appeal of a safety decision.
+	///
+	/// `Why should we look again?`
+	fn safety_appeal_label(&self) -> &'static str;
+	/// Heading above what was reported and is out of use, for its owner.
+	///
+	/// `Safety decisions`
+	fn safety_heading(&self) -> &'static str;
+	/// Shown to an owner when the safety decisions about their things fail to load.
+	///
+	/// `We couldn't load safety decisions`
+	fn safety_load_failed(&self) -> &'static str;
+	/// Why something was reported, for its owner. The reason is a translated label.
+	///
+	/// `Reported for: {reason}`
+	fn safety_reason(&self, reason: &str) -> String;
+	/// What happened to something that was reported, for its owner.
+	///
+	/// `{status, select, held{We put this on hold for safety.} removed{We removed this for safety.} appealed{Your appeal is in. It stays on hold until someone else has looked at it.} other{Someone reported this. It's on hold until a person has looked at it.}}`
+	fn safety_state(&self, status: &str) -> String;
+	/// What kind of thing a safety decision is about, for its owner.
+	///
+	/// `{kind, select, action{Your action} attempt{Your attempt} account{Your account} app{Your App} other{Something of yours}}`
+	fn safety_target(&self, kind: &str) -> String;
 	/// In place of a button's own words, such as Accept or Reject, while its decision is being saved.
 	///
 	/// `Saving…`
@@ -10465,6 +10541,36 @@ impl Messages for En {
 	fn proof_reason_recording_length(&self) -> &'static str {
 		"The recording was too short or too long for this action."
 	}
+	fn report_body(&self) -> &'static str {
+		"A person reads it. We never tell the creator who sent it."
+	}
+	fn report_details_helper(&self) -> &'static str {
+		"10 to 1,000 characters."
+	}
+	fn report_details_label(&self) -> &'static str {
+		"What did you see?"
+	}
+	fn report_emergency(&self) -> &'static str {
+		"If someone is in danger right now, contact your local emergency services first."
+	}
+	fn report_failed(&self) -> &'static str {
+		"We couldn't send your report. Please try again."
+	}
+	fn report_limited(&self) -> &'static str {
+		"You've reported this creator many times today. Please try again tomorrow."
+	}
+	fn report_open(&self) -> &'static str {
+		"Report this action"
+	}
+	fn report_send(&self) -> &'static str {
+		"Send report"
+	}
+	fn report_sent(&self) -> &'static str {
+		"Thanks for telling us. A person will look at it."
+	}
+	fn report_title(&self) -> &'static str {
+		"What's wrong with this action?"
+	}
 	fn review_accept(&self) -> &'static str {
 		"Accept"
 	}
@@ -10691,6 +10797,47 @@ impl Messages for En {
 			"1 reward left".to_owned()
 		} else {
 			format!("{count} rewards left")
+		}
+	}
+	fn safety_appeal_closed(&self) -> &'static str {
+		"This decision can't be appealed any more."
+	}
+	fn safety_appeal_helper(&self) -> &'static str {
+		"10 to 500 characters."
+	}
+	fn safety_appeal_invite(&self) -> &'static str {
+		"Think this was a mistake? You can appeal once, within seven days of the decision. Someone else decides."
+	}
+	fn safety_appeal_label(&self) -> &'static str {
+		"Why should we look again?"
+	}
+	fn safety_heading(&self) -> &'static str {
+		"Safety decisions"
+	}
+	fn safety_load_failed(&self) -> &'static str {
+		"We couldn't load safety decisions"
+	}
+	fn safety_reason(&self, reason: &str) -> String {
+		format!("Reported for: {reason}")
+	}
+	fn safety_state(&self, status: &str) -> String {
+		match status {
+			"held" => "We put this on hold for safety.".to_owned(),
+			"removed" => "We removed this for safety.".to_owned(),
+			"appealed" => {
+				"Your appeal is in. It stays on hold until someone else has looked at it."
+					.to_owned()
+			}
+			_ => "Someone reported this. It's on hold until a person has looked at it.".to_owned(),
+		}
+	}
+	fn safety_target(&self, kind: &str) -> String {
+		match kind {
+			"action" => "Your action".to_owned(),
+			"attempt" => "Your attempt".to_owned(),
+			"account" => "Your account".to_owned(),
+			"app" => "Your App".to_owned(),
+			_ => "Something of yours".to_owned(),
 		}
 	}
 	fn saving(&self) -> &'static str {

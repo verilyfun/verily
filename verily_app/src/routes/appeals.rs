@@ -24,6 +24,7 @@ use crate::ops::ListMyActions;
 use crate::ops::ListMyAppeals;
 use crate::ops::ListReviewAppeals;
 use crate::ops::ResolveAppeal;
+use crate::safety::SafetyDecisions;
 use crate::state::mutation;
 use crate::state::remember;
 use crate::theme;
@@ -84,6 +85,7 @@ pub fn Page() -> Element {
 							.class(theme::STACK),
 						),
 				)
+				.with(SafetyDecisions(None))
 				.with(Show(
 					move || my_appeals.data().is_some_and(|rows| !rows.is_empty()),
 					move || {

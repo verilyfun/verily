@@ -521,10 +521,14 @@ async fn only_the_reporter_and_the_owner_see_a_case() {
 	let reported = scene.mine(&scene.reporter).await;
 	assert_eq!(reported.len(), 1);
 	assert_eq!(reported[0].notes.as_deref(), Some(DETAILS));
+	assert!(!reported[0].owned);
+	assert_eq!(reported[0].title, None);
 	let owned = scene.mine(&scene.creator).await;
 	assert_eq!(owned.len(), 1);
 	assert!(owned[0].held);
 	assert_eq!(owned[0].notes, None);
+	assert!(owned[0].owned);
+	assert_eq!(owned[0].title.as_deref(), Some("Mural crossing"));
 	assert_eq!(scene.mine(&scene.other_staff).await, []);
 
 	for person in [&scene.creator, &scene.reporter] {
@@ -835,6 +839,7 @@ async fn newer_reports_never_hide_a_decision_from_its_owner() {
 	let scene = Scene::new().await;
 	let case = scene.report(ReportCategory::DangerousActivity).await;
 	scene.review(&scene.staff, &case.id, "held").await.unwrap();
+	let waiting = scene.report(ReportCategory::Violence).await;
 	for index in 0..3 {
 		let who = scene.world.person(&format!("fan{index}@example.com")).await;
 		for count in 0..20 {
@@ -854,7 +859,48 @@ async fn newer_reports_never_hide_a_decision_from_its_owner() {
 		}
 	}
 	let mine = scene.mine(&scene.creator).await;
-	assert_eq!(mine[0].id, case.id);
-	assert!(mine[0].can_appeal);
-	assert_eq!(mine.iter().filter(|row| row.id == case.id).count(), 1);
+	assert_eq!(mine.len(), 52);
+	let first = mine[..2].iter().map(|row| &row.id).collect::<Vec<_>>();
+	assert!(first.contains(&&case.id) && first.contains(&&waiting.id));
+	assert_eq!(mine.iter().filter(|row| row.can_appeal).count(), 1);
+	assert_eq!(mine.iter().filter(|row| row.held).count(), 2);
+}
+
+#[tokio::test]
+async fn an_owner_reads_the_name_of_what_was_reported() {
+	let scene = Scene::new().await;
+	let attempt = scene
+		.world
+		.call(
+			&scene.reporter.identity,
+			BeginAttempt {
+				action_id: scene.action.clone(),
+			},
+		)
+		.await
+		.unwrap()
+		.attempt_id;
+	let participant = scene.reporter.account().to_string();
+	for (kind, id) in [("attempt", attempt), ("account", participant)] {
+		report(
+			&scene.world,
+			&scene.creator,
+			kind,
+			&id,
+			ReportCategory::Fraud,
+		)
+		.await
+		.unwrap();
+	}
+	let mine = scene.mine(&scene.reporter).await;
+	assert_eq!(mine.len(), 2);
+	for case in mine {
+		assert!(case.owned && case.held);
+		assert_eq!(case.notes, None);
+		let title = case.title.unwrap();
+		match case.target_kind.as_str() {
+			"attempt" => assert_eq!(title, "Mural crossing"),
+			_ => assert!(!title.trim().is_empty() && !title.contains('@'), "{title}"),
+		}
+	}
 }
