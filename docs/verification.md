@@ -10,28 +10,28 @@ and the RPC surface in [`verily_app::ops`](../verily_app/src/ops.rs).
 
 ## Actions are creator-owned
 
-Any signed-in account can create an action. There are no projects: an action
-row (`verily_action_definition`) belongs to `creatorAuthUserId` (Restrict on
-delete) and is identified by `(creatorAuthUserId, actionKey, revision)`, which
-is unique. Two creators can use the same key; one creator cannot reuse theirs.
+Any signed-in account can create an action. There are no projects: a row in
+`actions` belongs to its `creator_id`, and `(creator_id, action_key)` is
+unique. Two creators can use the same key; one creator cannot reuse theirs.
 
-- **Revisions.** A draft can be edited in place. Editing a published action
-  creates the next revision; published revisions never change, and every
-  attempt stays tied to the revision whose rules it accepted. Writes carry
-  `expectedRevision`, so a stale editor fails instead of overwriting.
-- **Status.** `draft` → `active` (published) → `paused` or `completed`.
+- **Revisions.** Only a draft can be edited, so every attempt is judged by the
+  rules it accepted. Each change raises `revision`. Saving,
+  funding and publishing name the revision that the creator is looking at, and
+  the server refuses them with `revisionConflict` once the draft has changed, so
+  an editor left open never overwrites a newer version.
+- **Status.** `draft`, then `active` once it is published, then `paused` or
+  `completed`. `private` marks the hidden action behind an App's
+  [verification request](platform.md).
 - **Schedule.** `recurrence` is `once` or `daily`; daily periods are computed in
-  the action's IANA `timeZone`. `opensAt`, `closesAt`, and
-  `maxVerifiedCompletions` bound when and how often it can be completed.
-- **Public creator name.** Participants see `creatorDisplayName`, taken from the
-  profile's user name or full name, never an email or account id. Review
-  queues, appeals, and moderation cases carry the creator id directly
-  (denormalized), so they never join through a project.
-- **Templates.** `listTemplates` returns twelve value-free starting points
-  (`daily-movement-proof`, `exercise-reps`, `ball-skills`, `place-check-in`,
-  `venue-visit`, `event-code`, `gentle-phone-toss`, `yaw-five`, `pitch-three`,
-  `roll-three`, `shake-five`, `steady-hand`). They never carry a venue code, an
-  App, or a reward.
+  the action's IANA `time_zone`. `opens_at`, `closes_at`, and
+  `max_verified_completions` bound when and how often it can be completed.
+- **Public creator name.** Participants see `creator_display_name`, the name on
+  the creator's profile, never an email or account id.
+- **Templates.** `list_templates` returns twelve starting points
+  (`visit-a-place`, `ten-squats`, `ten-push-ups`, `event-check-in`,
+  `clean-up-a-park`, `spoken-pledge`, `football-kick-ups`, `phone-spin`,
+  `still-minute`, `coffee-shop-stamp`, `app-milestone`, `morning-run-check`).
+  They never carry a venue code, an App, or a reward.
 - **AI drafting.** `draft_action_from_prompt` turns a plain idea into a draft
   proposal through OpenRouter. Without `VERILY_OPENROUTER_API_KEY` the editor
   says that drafting isn't available; templates always work. See
@@ -39,22 +39,21 @@ is unique. Two creators can use the same key; one creator cannot reuse theirs.
 
 ## Requirements
 
-An action has one to five requirements (`maxActionRequirements`). Each has a
-kind and kind-specific rule rows:
+An action has one to five proofs, at most one of each kind. Their rules are
+stored as JSON in `actions.requirements_json`:
 
-| Kind (`ActionRequirementKind`) | Rule table                    | Checked by                                                          |
-| ------------------------------ | ----------------------------- | ------------------------------------------------------------------- |
-| `video`, `photo`, `audio`      | `verily_action_media_rule`    | Upload pipeline, then a media verifier or a person                  |
-| `location`                     | `verily_action_location_rule` | PostGIS radius, accuracy, freshness, travel plausibility            |
-| `qrCode`                       | `verily_action_qr_rule`       | Server-issued, single-use, short-lived codes (`verily:v1:` prefix)  |
-| `motion`                       | `verily_action_motion_rule`   | The phone's sensor trace, recomputed on the server                  |
-| `externalApp`                  | `verily_action_external_rule` | The creator's Verily App: it pushes a confirmation, or Verily pulls |
+| Kind (`ActionRequirementKind`) | Checked by                                                          |
+| ------------------------------ | ------------------------------------------------------------------- |
+| `video`, `photo`, `audio`      | Upload pipeline, then a media verifier or a person                  |
+| `location`                     | Radius, accuracy, freshness, and travel plausibility                |
+| `qrCode`                       | Server-issued, single-use, short-lived codes (`vqr_` prefix)        |
+| `motion`                       | The phone's sensor trace, recomputed on the server                  |
+| `externalApp`                  | The creator's Verily App: it pushes a confirmation, or Verily pulls |
 
-`externalApp` is the `external` kind in [platform](platform.md). Serverpod
-reserves `external` as an enum value, so the wire name differs; the meaning is
-the same. Its rule records `verificationMode`: `push` (the App calls
-`POST /api/v1/confirmations`) or `pull` (the participant taps "I did it" with
-`requestAppVerification` and Verily calls the App's webhook; see
+`externalApp` is the `external` kind in [platform](platform.md). Its rule has an
+`appVerificationMode`: `push` (the App calls `POST /api/v1/confirmations`) or
+`pull` (the participant taps "I did it" with `request_app_verification` and
+Verily calls the App's webhook; see
 [platform](platform.md#verification-push-or-pull)).
 
 Checks for signed proofs from other sources (Reclaim claims and DKIM email
@@ -64,46 +63,42 @@ receipts) exist but no requirement uses them. See
 A media requirement may also carry a `localCheck` (gesture, object, or sound),
 replayed on the server; see [below](#local-checks-replayed-on-the-server).
 
-Media rules are one generalized table for all three media kinds:
-verification prompt, duration bounds (none for photos; 3 to 300 seconds for
-recordings), minimum confidence, `verificationPolicy` (`singleModel` or
-`modelCouncil`), the optional movement or rep target, and
-`spokenChallengeRequired`. The upload flow tells the app which content types and
-size it accepts (`acceptedContentTypes`, `maxByteLength` on the requirement
-view).
+The three media kinds share one set of rules: a verification prompt, duration
+bounds (none for photos; 3 to 300 seconds for recordings), a minimum
+confidence, `verificationPolicy` (`singleModel` or `modelCouncil`), an optional
+movement with its repetitions, and `spokenChallengeRequired`.
 
-Validation happens in `action_requirement_rules.dart` and again in the
-database (see [Schema contracts](#schema-contracts)). Creator text that reaches
-a model (titles, instructions, verification prompts) passes the central
-`ModelInputSecurity` policy at authoring time and again before use.
+[`catalogue/proof_rules.rs`](../verily_backend/src/serve/catalogue/proof_rules.rs)
+checks every rule before it is stored. Creator text that reaches a model
+(titles, instructions, verification prompts) passes the central
+`ModelInputSecurity` policy then, and again before use.
 
 ### No mixing
 
 An action is either third-party or phone-verified, never both. An `externalApp`
 requirement must be the only kind on its action, and its App must be one of the
-creator's own active Apps. The service enforces this and so do two triggers
-(`verily_external_requirement_exclusive_guard`,
-`verily_external_rule_creator_guard`).
+creator's own Apps that is in use. The server checks this when the action is
+saved, and again when it is published or resumed.
 
 ### Adding a kind or verifier
 
 Kinds and verifiers are deliberately open-ended:
 
-1. Add the enum value to `action_requirement_kind.spy.yaml` and a rule table if
-   it needs one. Unknown kinds fall through every exhaustive `switch`, so the
-   analyzer lists each place that must decide what the kind means.
-2. Decide whether it is media (`mediaKindOf` returns a `MediaEvidenceKind`) or
-   deterministic (submitted through `submitEvidence`).
-3. Record decisions with a new `verifierType` string. Decisions store the
-   verifier type, model name, and model version as bounded text, so a new
-   verifier (for example `mediapipe-local-check`, below) needs no schema change to be
-   audited.
+1. Add the value to `ActionRequirementKind` in
+   [`records.rs`](../verily_shared/src/records.rs). The compiler then lists each
+   exhaustive `match` that must decide what the kind means.
+2. Decide whether it is media (`is_media` in `serve/attempts.rs`) or
+   deterministic, with a submission of its own.
+3. Record decisions with a new `verifier_type` string. It is bounded text, so a
+   new verifier (for example `mediapipe-local-check`, below) needs no schema
+   change. Store what a model answered in `evidence_verification_votes`, which
+   keeps its name and exact version.
 
 ## Attempts
 
-`beginAttempt(actionId, idempotencyKey)` opens one attempt per account and
-period (`periodKey` is `once` or the local date for daily actions); repeating
-the key returns the same attempt.
+`begin_attempt` opens one attempt per account and period (`period_key` is `once`
+or the local date for daily actions). Beginning again in the same period returns
+the same attempt.
 
 ```mermaid
 stateDiagram-v2
@@ -120,8 +115,8 @@ stateDiagram-v2
   collectingEvidence --> capacityReached: action full
 ```
 
-- **Deterministic proof** (location, QR, motion) goes through `submitEvidence`
-  and is decided in the request.
+- **Deterministic proof** is decided in the request that sends it:
+  `submit_location_proof`, `submit_qr_proof`, or `submit_motion_proof`.
   The phone measures a movement with the same rules first
   (`verily_shared::motion`), after a countdown. It never sends one that can't
   count, so a wrong movement costs a try and not the attempt. The server
@@ -320,9 +315,8 @@ sequenceDiagram
   [`app_attest/mod.rs`](../verily_verification/src/app_attest/mod.rs)
   follows Apple's
   [validation steps](https://developer.apple.com/documentation/devicecheck/validating-apps-that-connect-to-your-server):
-  the attestation is strict CBOR (indefinite lengths, tags, floats, and
-  repeated keys are refused); the credential certificate chains by name and
-  signature to the pinned Apple App Attestation Root CA, every certificate
+  the attestation is CBOR with nothing after it; the credential certificate
+  chains by name and signature to the pinned Apple App Attestation Root CA, every certificate
   within its validity (Apple writes three-day credential certificates); only
   the credential certificate may carry the nonce extension (OID
   `1.2.840.113635.100.8.2`), and it must equal
@@ -549,23 +543,21 @@ account and install, so it never links two accounts on one phone.
 
 Video and audio proof asks the participant to say a server-chosen word while
 recording, so a pre-recorded or generated clip cannot contain it. It is on by
-default for video and audio (`spokenChallengeRequired: null` means on), can be
-turned off per requirement, and is never allowed on photos.
+default for video and audio, can be turned off per proof, and is never used for
+photos.
 
-1. Before recording, the app calls `issueSpokenChallenge(attemptId,
-   requirementId)`. The server picks a word from its own list of 200+ short,
-   lowercase, unambiguous words (`spoken_challenge_words.dart`), valid for 15
-   minutes, at most five issued per proof. Once a word is bound, the call keeps
-   returning that word.
-2. `requestMediaUpload` refuses to reserve an upload for a requirement that
-   needs a word until one is issued, and binds it to the reservation exactly
-   once.
-3. Confirmation copies the challenge id and word onto the evidence row and
-   rejects a capture time earlier than issuance (two minutes of clock
-   tolerance).
+1. Before recording, the app calls `issue_spoken_challenge`. The server picks a
+   word from its own list of 246 short, lowercase, unambiguous words
+   ([`spoken_words.rs`](../verily_verification/src/spoken_words.rs)), valid for
+   15 minutes, at most five issued per proof. Once a word is bound, the call
+   keeps returning that word.
+2. `request_media_upload` refuses to reserve an upload for proof that needs a
+   word until one is issued.
+3. `submit_media_proof` binds the word that was live when the upload was
+   reserved, exactly once.
 4. The verifier receives the word as quoted evidence, never as an
    instruction, and reports whether it was heard. Only models that can hear
-   the media's audio may vote on the word; image-only models abstain. A single
+   the recording may vote on the word; the others abstain. A single
    model needs to hear it; a council needs two hearing members to agree. A
    council with fewer than two hearing members sends the proof to a person,
    never guesses.
@@ -576,24 +568,26 @@ confirmed.
 
 ## Verifiers
 
-Each decision row records `status` (`accepted`, `rejected`, `manualReview`),
-`verifierType`, a stable `reasonCode`, short product copy, confidence, and
-model provenance. Participants only ever see the product copy.
+Each row in `evidence_decisions` records `status` (`accepted`, `rejected`,
+`manual_review`), `verifier_type`, a stable `reason_code`, a short summary, and
+the person who decided, if one did. A model's verdict, confidence, name and
+exact version are in `evidence_verification_votes`. Participants see neither:
+the app turns the reason into its own words.
 
-| `verifierType`                                         | Source                                                       |
-| ------------------------------------------------------ | ------------------------------------------------------------ |
-| `geofence`, `location-risk`                            | Location policy                                              |
-| `qr-digest`                                            | Venue codes                                                  |
-| `device-motion-v1`                                     | Motion trace recomputed on the server                        |
-| `media-preflight`, `spoken-challenge`                  | Upload and challenge-word checks before any model runs       |
-| `google-play-integrity`, `android-key-attestation`     | [Capture integrity](#capture-integrity) refusals and reviews |
-| `openrouter-single-model`, `openrouter-model-council`  | [OpenRouter verification](openrouter-verification.md)        |
-| `cloud-ai-media`                                       | [Cloud verifier contract](video-verifier-contract.md)        |
-| `manual-review-fallback`                               | `VERILY_MEDIA_VERIFIER_MODE=manual-review` (the default)     |
-| `human-review`, `appeal-review`, `payout-value-review` | People with the `evidence.review` scope                      |
-| `abuse-risk`                                           | The abuse gate                                               |
-| `verily-app`, `verily-app-pull`                        | A Verily App's push confirmation or pull verdict             |
-| `mediapipe-local-check`                                | A local check replayed on the server with the pinned model   |
+| `verifier_type`                                                        | Source                                                       |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `geofence`, `location-risk`                                            | Location policy                                              |
+| `venue-qr-verifier`                                                    | Venue codes                                                  |
+| `motion-deterministic`                                                 | Motion trace recomputed on the server                        |
+| `google-play-integrity`, `apple-app-attest`, `android-key-attestation` | [Capture integrity](#capture-integrity) refusals and reviews |
+| `openrouter-single-model`, `openrouter-model-council`                  | [OpenRouter verification](openrouter-verification.md)        |
+| `cloud-ai-media`                                                       | [Cloud verifier contract](video-verifier-contract.md)        |
+| `manual-review-fallback`                                               | `VERILY_MEDIA_VERIFIER_MODE=manual-review` (the default)     |
+| `human-review`, `appeal-review`                                        | A Verily reviewer; for an appeal, also the action's creator  |
+| `payout-value-review`                                                  | A large reward that waits for a reviewer                     |
+| `abuse-risk`                                                           | The abuse gate                                               |
+| `verily-app`, `verily-app-pull`                                        | A Verily App's push confirmation or pull verdict             |
+| `mediapipe-local-check`                                                | A local check replayed on the server with the pinned model   |
 
 `VERILY_MEDIA_VERIFIER_MODE` selects `manual-review` (default, needs no
 secret), `openrouter`, or `cloud`. Partial configuration stops startup.
@@ -633,7 +627,7 @@ evidence, in its own process, and that replay is what decides.
   lists, no network, 20 seconds for each run and 90 seconds in total, bounded
   output, and a private temp directory that is always deleted.
 - **Decision.** When the rule asks for nothing else, the replay decides with
-  `verifierType = mediapipe-local-check`: accepted (`local_check_matched`) when
+  `verifier_type = mediapipe-local-check`: accepted (`local_check_matched`) when
   at least `minFrames` frames score at least `minScore` for the label,
   otherwise rejected (`local_check_not_matched`).
 - **Length.** The replay also measures the recording. A match in a recording
@@ -698,10 +692,10 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
 
 ## Review, appeals, and moderation
 
-- **Evidence review** (`evidenceReview`, scope `evidence.review`) lists proofs
-  that need a person, with a five-minute private link to the exact pinned
-  version, and records `accepted` or `rejected`. Accepting completes the
-  attempt.
+- **Evidence review** (`list_review_queue`, `review_attempt`) is for the
+  accounts in `reviewers`. It lists proofs that need a person, with a
+  five-minute private link to the exact pinned version, and records `accepted`
+  or `rejected`. Accepting the last proof completes the attempt.
 - **What was measured.** A check-in, a venue code and a movement leave nothing
   to look at, so the queue says how they came out: how far the check-in was
   from the place, next to the radius and the accuracy the phone gave; how many
@@ -719,9 +713,10 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   a reviewer accepts it. A creator who overturns a rejection doesn't count as
   a reviewer. An attempt that can't win the reward, because the pool is empty
   or the person has already won, isn't held.
-- **Appeals** (`evidenceAppeal`) let a participant contest a rejection;
-  the action's creator lists and resolves appeals on their own actions
-  (`listOwned`, `resolve`). An open appeal extends evidence retention up to 30 days.
+- **Appeals** (`submit_appeal`) let a participant contest a rejection. The
+  action's creator or a Verily reviewer lists and resolves them
+  (`list_review_appeals`, `resolve_appeal`), and nobody decides their own. An
+  open appeal extends evidence retention up to 30 days.
 - **Moderation** (`report_content`, `review_moderation_case`,
   `appeal_moderation` in `verily_backend/src/serve/moderation.rs`) takes
   reports on actions, attempts, accounts, and apps, in a fixed list of
@@ -915,36 +910,36 @@ See [Cost bounds](openrouter-verification.md#cost-bounds).
 
 ## Locking
 
-Completion and confirmation take locks in one order, which every path follows:
+Every mutation runs in a serializable transaction, and one that loses a race is
+tried again. On Postgres the paths that settle proof also lock rows, always in
+this order:
 
-1. the acting account's `AuthUser` row (`AccountAccess.isActive` inside a
-   transaction locks it `FOR UPDATE`);
-2. the attempt row;
-3. the action-key advisory lock `verily:action-key:<creator>:<key>`
-   (`ActionKeyLock`), which replaces the old per-project row lock and
-   serializes capacity and ranking across revisions;
-4. action revision rows;
-5. the reward pool row, then payout rows.
+1. the attempt, its proof when a reviewer decides it, and the action, in one
+   statement;
+2. the advisory lock `payout-wallet:<account>`, so that linking a wallet and
+   winning a payout never miss each other;
+3. the reward pool row, then the payout row.
 
-Every App request (confirmations, API actions, link exchanges, verification
-requests) locks the App row first, then follows the same order; a
-verification request row is locked after the account and before completion
-reaches it. The payout release job locks only the pool and payout rows and
-reads accounts without a lock, so it cannot deadlock with completion.
-Outbound webhook calls (event deliveries and pull checks) run outside every
-transaction: a short lease is claimed, the call is made, and the result is
-recorded in a second transaction.
+Capacity and the winner's rank are counted under the action's lock. SQLite takes
+its one write lock when the transaction begins.
 
-When an attempt settles, `AttemptSettlementHooks` runs inside the completing
-transaction: it queues `attempt.verified` or `attempt.rejected` for the App
-behind the action and settles a verification request whose private action it
-is. Payout releases queue `payout.released` the same way. Events are delivered
-after commit, or by the one-minute recovery sweep.
+Calls to an App (event deliveries and pull checks) run outside every
+transaction. The job queue leases the call, the server makes it, and a second
+transaction records the result.
+
+When an attempt settles, the same transaction queues `attempt.verified` or
+`attempt.rejected` for the App behind the action, and settles the verification
+request whose private action it is. The job that delivers events runs every
+minute, and it also queues `payout.released` for each payout that reached its
+winner since the last run.
 
 ## Schema contracts
 
-The database schema lives in `verily_backend/src/schema/` with
-matching SQLite (`migrations/`) and PostgreSQL/PostGIS (`migrations-postgres/`)
-migrations plus row-level security (`#[db(policy(...))]`) policies enforcing
-owner-only drafts/attempts, reviewer-only queues without self-review,
-append-only audits, frozen reward terms, and payout invariants.
+The schema lives in `verily_backend/src/schema/` and
+`verily_rewards/src/schema.rs`, with matching migrations for SQLite
+(`migrations/`) and PostgreSQL with PostGIS (`migrations-postgres/`) that apply in
+the order of their `registry.txt`. `#[policy(…)]` on a table limits what an
+account can read and write through the database layer, mostly to its own rows.
+A path that needs more, such as the review queue or a sweep, asks for it in
+its own query or as the system. Triggers refuse any change to
+`moderation_audit_entries` and `abuse_risk_assessments`.

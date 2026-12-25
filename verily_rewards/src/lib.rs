@@ -7,7 +7,7 @@
 //! [`verily_shared`]. Solana reads and the escrow PDA go through
 //! `pina-rs/solana_kit`. Reward, escrow, and chain secrets are read from a
 //! Monosecret client that the process already populated. This crate does not
-//! call `op`, does not wrap Serverpod, and does not ship the escrow program.
+//! call `op` and does not ship the escrow program.
 //!
 //! A rewarded action publishes only after the escrow account has been read
 //! from finalized chain state. A payout index is stored once for an attempt.

@@ -122,7 +122,7 @@ server derived, never the pool id alone.
 sequenceDiagram
   actor C as Creator
   participant App as Verily app
-  participant API as Serverpod
+  participant API as Verily server
   participant Chain as Solana
   actor P as Participant
 

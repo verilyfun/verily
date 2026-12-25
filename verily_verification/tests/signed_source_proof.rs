@@ -1,5 +1,5 @@
-//! Signed source proofs: the cases from the original Dart verifier, and two
-//! vectors signed by other implementations.
+//! Signed source proofs: our own cases, and two vectors signed by other
+//! implementations.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;

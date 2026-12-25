@@ -1,5 +1,4 @@
-//! Durable background workers and recurring maintenance sweeps replacing all
-//! 16 Serverpod `FutureCalls`.
+//! Durable background workers and recurring maintenance sweeps.
 //!
 //! Runs via `leptoskit_rpc::server::Jobs` (`#[rpc::cron]` + background sweeps)
 //! and exposes deterministic sweep entrypoints that integration tests can invoke

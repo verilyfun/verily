@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn repo_root() -> PathBuf {
 	PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -453,16 +454,13 @@ fn markdown_relative_links_and_anchors_exist() {
 }
 
 #[test]
-fn no_stale_verily_kit_or_retired_dart_paths_in_docs() {
+fn no_stale_verily_kit_paths_in_docs() {
 	let root = repo_root();
-	let files = collect_markdown_files(&root);
 	let mut errors = Vec::new();
 
-	for rel in &files {
-		let content = fs::read_to_string(root.join(rel))
+	for rel in collect_markdown_files(&root) {
+		let content = fs::read_to_string(root.join(&rel))
 			.unwrap_or_else(|err| panic!("failed to read {}: {err}", rel.display()));
-		let is_port_history = rel == Path::new("docs/leptoskit-port.md");
-
 		for (idx, line) in content.lines().enumerate() {
 			if line.contains("verily_kit/") {
 				errors.push(format!(
@@ -471,23 +469,99 @@ fn no_stale_verily_kit_or_retired_dart_paths_in_docs() {
 					idx + 1
 				));
 			}
-			if !is_port_history {
-				for retired in ["verily_server/", "verily_flutter/", "verily_client/"] {
-					if line.contains(retired) {
-						errors.push(format!(
-							"{}:{}: stale retired path `{retired}`: {line}",
-							rel.display(),
-							idx + 1
-						));
-					}
-				}
-			}
 		}
 	}
 
 	assert!(
 		errors.is_empty(),
 		"Stale repository paths found in docs:\n{}",
+		errors.join("\n")
+	);
+}
+
+/// Names that only the retired Flutter app and Serverpod backend used.
+const RETIRED_NAMES: [&str; 8] = [
+	"dart",
+	"flutter",
+	"melos",
+	"pubspec",
+	"serverpod",
+	"verily_client",
+	"verily_flutter",
+	"verily_server",
+];
+
+/// The retired names in `text`, as whole words. `flutter_rust_bridge` counts,
+/// because `_` ends a word here, and `dartboard` doesn't.
+fn retired_names(text: &str) -> Vec<&'static str> {
+	let text = text.to_ascii_lowercase();
+	RETIRED_NAMES
+		.into_iter()
+		.filter(|name| {
+			text.match_indices(name).any(|(start, _)| {
+				let before = text[..start].chars().next_back();
+				let after = text[start + name.len()..].chars().next();
+				[before, after]
+					.into_iter()
+					.flatten()
+					.all(|c| !c.is_ascii_alphanumeric())
+			})
+		})
+		.collect()
+}
+
+#[test]
+fn retired_names_are_found_as_whole_words() {
+	assert_eq!(retired_names("lib/src/motion.dart"), ["dart"]);
+	assert_eq!(retired_names("uses flutter_rust_bridge"), ["flutter"]);
+	assert_eq!(retired_names("verily_server/lib/pubspec.yaml").len(), 2);
+	assert_eq!(retired_names("a dartboard, darting, flutters").len(), 0);
+}
+
+/// Verily is Rust on `LeptosKit`. Only the history of the port, the list of old
+/// commits that hold a test key, and this test may still name what it replaced.
+#[test]
+fn nothing_from_the_retired_stack_is_tracked() {
+	let root = repo_root();
+	let listed = Command::new("git")
+		.args(["ls-files", "-z"])
+		.current_dir(&root)
+		.output()
+		.expect("failed to run git ls-files");
+	assert!(listed.status.success(), "git ls-files failed");
+	let listed = String::from_utf8(listed.stdout).expect("tracked paths must be UTF-8");
+	let files: Vec<&str> = listed.split('\0').filter(|path| !path.is_empty()).collect();
+	assert!(files.contains(&"Cargo.toml"), "expected the tracked files");
+
+	let mut errors = Vec::new();
+	for file in files {
+		for name in retired_names(file) {
+			errors.push(format!("{file}: the path names `{name}`"));
+		}
+		if matches!(
+			file,
+			".gitleaks.toml" | "docs/leptoskit-port.md" | "tests/docs.rs"
+		) {
+			continue;
+		}
+		// A file deleted but not yet committed is still listed, and images and
+		// fonts are not text.
+		let Some(content) = fs::read(root.join(file))
+			.ok()
+			.and_then(|bytes| String::from_utf8(bytes).ok())
+		else {
+			continue;
+		};
+		for (idx, line) in content.lines().enumerate() {
+			for name in retired_names(line) {
+				errors.push(format!("{file}:{}: names `{name}`", idx + 1));
+			}
+		}
+	}
+
+	assert!(
+		errors.is_empty(),
+		"The retired stack is still named here:\n{}",
 		errors.join("\n")
 	);
 }
