@@ -143,7 +143,7 @@ fn passed(instant: Option<&str>, now: Timestamp) -> bool {
 		.is_some_and(|at| at <= now)
 }
 
-fn words(instant: &str, now: Timestamp, l10n: &L10n) -> Option<String> {
+pub(crate) fn words(instant: &str, now: Timestamp, l10n: &L10n) -> Option<String> {
 	instant.parse().ok().map(|instant| date(instant, now, l10n))
 }
 

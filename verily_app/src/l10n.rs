@@ -5335,10 +5335,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Video proof`
 	fn review_kind_video(&self) -> &'static str;
-	/// A kind of proof with its length.
-	///
-	/// `{kind} · {seconds, plural, =1{1 second} other{{seconds} seconds}}`
-	fn review_kind_with_duration(&self, kind: &str, seconds: i64) -> String;
 	/// The word the participant was asked to say while recording.
 	///
 	/// `Listen for “{word}”`
@@ -5439,10 +5435,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Pause`
 	fn review_pause(&self) -> &'static str;
-	/// Why a valuable payout waits for a person.
+	/// What someone gets when a reviewer accepts their proof.
 	///
-	/// `Pays {amount}, above the {threshold} review threshold`
-	fn review_payout(&self, amount: &str, threshold: &str) -> String;
+	/// `Pays {amount}`
+	fn review_payout(&self, amount: &str) -> String;
 	/// Accessible label of a photo being reviewed.
 	///
 	/// `Photo proof for {action}`
@@ -5519,10 +5515,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Decision saved.`
 	fn review_saved(&self) -> &'static str;
-	/// When the proof was captured and sent.
+	/// When a proof reached Verily, for its reviewer.
 	///
-	/// `Captured {captured} · sent {submitted}`
-	fn review_times(&self, captured: &str, submitted: &str) -> String;
+	/// `Sent {date}`
+	fn review_sent(&self, date: &str) -> String;
 	/// Title of the review queue.
 	///
 	/// `Proof to review`
@@ -10613,14 +10609,6 @@ impl Messages for En {
 	fn review_kind_video(&self) -> &'static str {
 		"Video proof"
 	}
-	fn review_kind_with_duration(&self, kind: &str, seconds: i64) -> String {
-		let seconds_form = if seconds == 1 {
-			"1 second".to_owned()
-		} else {
-			format!("{seconds} seconds")
-		};
-		format!("{kind} · {seconds_form}")
-	}
 	fn review_listen_for(&self, word: &str) -> String {
 		format!("Listen for “{word}”")
 	}
@@ -10712,8 +10700,8 @@ impl Messages for En {
 	fn review_pause(&self) -> &'static str {
 		"Pause"
 	}
-	fn review_payout(&self, amount: &str, threshold: &str) -> String {
-		format!("Pays {amount}, above the {threshold} review threshold")
+	fn review_payout(&self, amount: &str) -> String {
+		format!("Pays {amount}")
 	}
 	fn review_photo_label(&self, action: &str) -> String {
 		format!("Photo proof for {action}")
@@ -10772,8 +10760,8 @@ impl Messages for En {
 	fn review_saved(&self) -> &'static str {
 		"Decision saved."
 	}
-	fn review_times(&self, captured: &str, submitted: &str) -> String {
-		format!("Captured {captured} · sent {submitted}")
+	fn review_sent(&self, date: &str) -> String {
+		format!("Sent {date}")
 	}
 	fn review_title(&self) -> &'static str {
 		"Proof to review"
