@@ -51,6 +51,7 @@ use verily_backend::ActionRow;
 use verily_backend::Backend;
 use verily_backend::BackendHandle;
 use verily_backend::jobs::run_cleanup_sweeps;
+use verily_backend::schema::ActionPlace;
 use verily_backend::schema::AgentRequestRow;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewAgentRequestRow;
@@ -685,6 +686,27 @@ async fn an_android_phone_confirms_with_a_fresh_attested_key() {
 	assert_eq!(detail["written_by_creator"]["title"], "Find the oak");
 	assert_eq!(detail["text_withheld"], false);
 	assert_eq!(detail["reward"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_action_without_a_place_name_is_still_readable() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let id = world.propose(&ada, draft("Find the oak"), true).await;
+	let done = world.approve(&ada, &mut iphone, &id).await;
+	// The partner API stores no place at all.
+	let db = world.app.db.system("take the place away in a test");
+	for mut place in ActionPlace::query().all(&db).await.unwrap() {
+		place.delete(&db).await.unwrap();
+	}
+	let action = json!({"action_id":done.action_id});
+	let detail = world.tool(&ada, "get_open_action", action.clone()).await;
+	assert_eq!(detail["text_withheld"], false);
+	assert_eq!(detail["written_by_creator"]["title"], "Find the oak");
+	assert_eq!(detail["written_by_creator"]["place_name"], Value::Null);
+	let mine = world.tool(&ada, "get_my_action", action).await;
+	assert_eq!(mine["draft"]["title"], "Find the oak");
 }
 
 #[tokio::test]

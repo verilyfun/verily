@@ -486,6 +486,28 @@ pub enum CameraMovement {
 	TableTennisBounces,
 }
 
+impl CameraMovement {
+	/// The most reps anyone could finish in a recording this long. The server
+	/// refuses a higher target, and has a test that both agree.
+	#[must_use]
+	pub const fn most_in(self, seconds: u32) -> u32 {
+		let milliseconds = match self {
+			Self::Squats | Self::PressUps => 1000,
+			Self::SitUps
+			| Self::Lunges
+			| Self::LateralRaises
+			| Self::BicepsCurls
+			| Self::SideBends => 1200,
+			Self::StarJumps => 700,
+			Self::Burpees => 2500,
+			Self::HighKnees => 400,
+			Self::FootballKickUps => 350,
+			Self::TableTennisBounces => 250,
+		};
+		seconds.saturating_mul(1000) / milliseconds
+	}
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfirmationMode {
@@ -666,12 +688,6 @@ impl DraftInput {
 			ProofCheck::Partner { app_id, .. } => Some(app_id.as_str()),
 			_ => None,
 		})
-	}
-
-	/// A title and a place name are the minimum the editor will send.
-	#[must_use]
-	pub fn ready_to_save(&self) -> bool {
-		!self.title.trim().is_empty() && !self.place_name.trim().is_empty()
 	}
 }
 
@@ -1183,6 +1199,50 @@ pub struct RewardPoolStatusView {
 	pub funded: bool,
 }
 
+/// Where a creator's escrow stands. Each stage offers at most one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RewardEscrowStage {
+	/// Nothing is locked yet: the reward still waits for its funding.
+	NotFunded,
+	/// People can still earn it. `end_reward_early` is possible.
+	Running,
+	/// The reward ended here, and the escrow has not: the creator's wallet has
+	/// not signed that. `end_reward_early` returns the transaction again.
+	EndUnsigned,
+	/// It ended, and the money comes back from `returnable_from_unix`.
+	Ended,
+	/// `prepare_reward_close` is possible now.
+	Returnable,
+	/// The creator took the money back, and `confirm_reward_close` records it.
+	ClosedOnChain,
+	/// The creator took the money back.
+	Closed,
+}
+
+/// An amount of the reward's token: whole atoms, and as people read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RewardAmount {
+	pub atoms: i64,
+	pub label: String,
+}
+
+/// What the creator's escrow holds, read from the chain. Only for its creator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RewardEscrowView {
+	pub stage: RewardEscrowStage,
+	/// Everything still in the escrow: `owed` and `returning` together.
+	pub in_escrow: RewardAmount,
+	/// Reserved for people who earned it, or on its way to them.
+	pub owed: RewardAmount,
+	/// What comes back if nobody else earns any of it.
+	pub returning: RewardAmount,
+	/// When the creator can take back what is left, while that is still ahead.
+	pub returnable_from_unix: Option<i64>,
+	/// The wallet that funded the escrow. Only it can end or close it.
+	pub creator_wallet: Option<String>,
+}
+
 /// Chain funding parameters returned for wallet signing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FundingPlanView {
@@ -1381,30 +1441,101 @@ pub struct VerilyAppDeliveryRow {
 	pub last_status_code: Option<i64>,
 }
 
-/// Partner-initiated verification request shown at `/r/:request`.
+/// What a partner's request asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum VerificationRequestKind {
+	Video,
+	Photo,
+	Audio,
+	Location,
+}
+
+impl VerificationRequestKind {
+	/// The name used in the partner API, in receipts, and in translations.
+	#[must_use]
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::Video => "video",
+			Self::Photo => "photo",
+			Self::Audio => "audio",
+			Self::Location => "location",
+		}
+	}
+}
+
+/// Where a partner's request stands for the person looking at it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum VerificationRequestState {
+	/// Nobody has answered it.
+	Open,
+	/// This person accepted it, and the proof is still to come.
+	Accepted,
+	/// The proof is in, and Verily or a person is checking it.
+	Checking,
+	Verified,
+	Rejected,
+	/// This person turned it down.
+	Declined,
+	Expired,
+	/// Someone else answered it.
+	Taken,
+}
+
+/// What to capture next for an accepted request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerificationRequestCapture {
+	pub attempt_id: String,
+	/// The optional check-in, until it is sent. It comes first, because the
+	/// attempt can settle as soon as the proof is in.
+	pub place: Option<String>,
+	pub proof: String,
+}
+
+/// A partner's request shown at `/r/:request`, before and after consent.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VerificationRequestView {
 	pub id: String,
 	pub app_name: String,
-	pub action_id: String,
-	pub action_title: String,
-	/// Required steps, in action order, for consent before claiming.
-	pub proofs: Vec<ProofNeed>,
-	pub place_name: String,
-	/// App ownership alone never grants participant controls.
-	pub is_participant: bool,
-	/// A return is available without disclosing the URL in a preview.
-	pub can_return: bool,
-	pub status: String,
+	pub kind: VerificationRequestKind,
+	/// The App's own words. Left out once someone else has answered.
+	pub instructions: Option<String>,
+	/// Whether Verily checks the instructions were met, or only the capture.
+	pub checks_content: bool,
+	/// The App learns inside or outside its place, never where.
+	pub checks_place: bool,
+	/// Whether the person says a word Verily picks while recording.
+	pub spoken_word: bool,
+	/// Whether the App may download the capture.
+	pub shares_media: bool,
+	pub state: VerificationRequestState,
+	/// Set only while this person still has proof to send.
+	pub capture: Option<VerificationRequestCapture>,
 	pub expires_at_unix: i64,
-	pub callback_url: Option<String>,
-	pub receipt_jws: Option<String>,
 }
 
 impl std::fmt::Debug for VerificationRequestView {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("VerificationRequestView")
-			.field("status", &self.status)
+			.field("state", &self.state)
+			.finish_non_exhaustive()
+	}
+}
+
+/// A request after it was declined or finished, and the way back to the App.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerificationRequestAnswer {
+	pub view: VerificationRequestView,
+	/// A single navigation. It may carry a one-time code. `None` when the App
+	/// no longer has that address registered.
+	pub redirect_to: Option<String>,
+}
+
+impl std::fmt::Debug for VerificationRequestAnswer {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("VerificationRequestAnswer")
+			.field("view", &self.view)
 			.finish_non_exhaustive()
 	}
 }

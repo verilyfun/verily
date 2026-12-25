@@ -39,8 +39,9 @@ sequenceDiagram
 ```
 
 - **Paths are server-derived:**
-  `action-evidence/<accountId>/<attemptId>/<requirementId>/<recordingId>.<ext>`.
-  Clients never choose a path, bucket, or storage id. A retake is a new
+  `action-evidence/recordings/<attemptId>/<requirementId>/<recordingId>.<ext>`.
+  A signed link shows its path to whoever opens it, so the path never holds an
+  account id. Clients never choose a path, bucket, or storage id. A retake is a new
   recording with its own object, so it never shares versions with the last one.
 - **One type and one size.** The B2 upload URL signs `Content-Type` and
   `Content-Length`, so storage itself refuses any other file.

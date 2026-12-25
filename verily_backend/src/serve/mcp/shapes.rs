@@ -86,15 +86,22 @@ pub(super) struct Pause {
 pub(super) struct CreatorText {
 	pub title: String,
 	pub instructions: String,
-	pub place_name: String,
+	/// Null when the creator named no place.
+	pub place_name: Option<String>,
 }
 
 impl CreatorText {
+	/// Everything the creator wrote, or nothing when any of it is unsafe. An
+	/// action made through the partner API has no place name.
 	pub fn checked(title: &str, instructions: &str, place_name: &str) -> Option<Self> {
+		let place_name = Some(place_name.trim()).filter(|name| !name.is_empty());
 		Some(Self {
 			title: model_input::validate_short_copy(title).ok()?,
 			instructions: model_input::validate_description(instructions).ok()?,
-			place_name: model_input::validate_short_copy(place_name).ok()?,
+			place_name: place_name
+				.map(model_input::validate_short_copy)
+				.transpose()
+				.ok()?,
 		})
 	}
 }
