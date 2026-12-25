@@ -2383,10 +2383,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Show {count} actions including {title}`
 	fn do_map_cluster(&self, count: i64, title: &str) -> String;
-	/// Abbreviation for east, the right edge of the north-up map.
-	///
-	/// `E`
-	fn do_map_east(&self) -> &'static str;
 	/// Body when none of the shown actions has a place.
 	///
 	/// `None of these actions has a place on the map. Switch to the list to see them.`
@@ -2415,10 +2411,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `↑ North · About {km} km across`
 	fn do_map_scale(&self, km: i64) -> String;
-	/// Abbreviation for west, the left edge of the north-up map.
+	/// Button under the Do map that brings every pin back into view after moving the map.
 	///
-	/// `W`
-	fn do_map_west(&self) -> &'static str;
+	/// `Show every place`
+	fn do_map_show_all(&self) -> &'static str;
 	/// Body when location permission was permanently denied.
 	///
 	/// `Turn location on for Verily in your phone's settings to see nearby actions.`
@@ -4491,6 +4487,38 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This device can't share its location. Open Verily on your phone instead.`
 	fn location_unavailable(&self) -> &'static str;
+	/// Credit in the corner of a map, which links to OpenStreetMap's copyright page. Its licence asks for these words.
+	///
+	/// `© OpenStreetMap contributors`
+	fn map_credit_data(&self) -> &'static str;
+	/// Credit in the corner of a map, which links to openmaptiles.org. Its licence asks for these words.
+	///
+	/// `© OpenMapTiles`
+	fn map_credit_tiles(&self) -> &'static str;
+	/// Accessible label of the right arrow under a map.
+	///
+	/// `Move the map east`
+	fn map_move_east(&self) -> &'static str;
+	/// Accessible label of the up arrow under a map.
+	///
+	/// `Move the map north`
+	fn map_move_north(&self) -> &'static str;
+	/// Accessible label of the down arrow under a map.
+	///
+	/// `Move the map south`
+	fn map_move_south(&self) -> &'static str;
+	/// Accessible label of the left arrow under a map.
+	///
+	/// `Move the map west`
+	fn map_move_west(&self) -> &'static str;
+	/// Accessible label of the button that shows a smaller area of a map in more detail.
+	///
+	/// `Zoom in`
+	fn map_zoom_in(&self) -> &'static str;
+	/// Accessible label of the button that shows a larger area of a map.
+	///
+	/// `Zoom out`
+	fn map_zoom_out(&self) -> &'static str;
 	/// Opens the appeal form for a rejected attempt.
 	///
 	/// `Appeal`
@@ -8101,9 +8129,6 @@ impl Messages for En {
 	fn do_map_cluster(&self, count: i64, title: &str) -> String {
 		format!("Show {count} actions including {title}")
 	}
-	fn do_map_east(&self) -> &'static str {
-		"E"
-	}
 	fn do_map_empty_body(&self) -> &'static str {
 		"None of these actions has a place on the map. Switch to the list to see them."
 	}
@@ -8125,8 +8150,8 @@ impl Messages for En {
 	fn do_map_scale(&self, km: i64) -> String {
 		format!("↑ North · About {km} km across")
 	}
-	fn do_map_west(&self) -> &'static str {
-		"W"
+	fn do_map_show_all(&self) -> &'static str {
+		"Show every place"
 	}
 	fn do_nearby_blocked_body(&self) -> &'static str {
 		"Turn location on for Verily in your phone's settings to see nearby actions."
@@ -9747,6 +9772,30 @@ impl Messages for En {
 	}
 	fn location_unavailable(&self) -> &'static str {
 		"This device can't share its location. Open Verily on your phone instead."
+	}
+	fn map_credit_data(&self) -> &'static str {
+		"© OpenStreetMap contributors"
+	}
+	fn map_credit_tiles(&self) -> &'static str {
+		"© OpenMapTiles"
+	}
+	fn map_move_east(&self) -> &'static str {
+		"Move the map east"
+	}
+	fn map_move_north(&self) -> &'static str {
+		"Move the map north"
+	}
+	fn map_move_south(&self) -> &'static str {
+		"Move the map south"
+	}
+	fn map_move_west(&self) -> &'static str {
+		"Move the map west"
+	}
+	fn map_zoom_in(&self) -> &'static str {
+		"Zoom in"
+	}
+	fn map_zoom_out(&self) -> &'static str {
+		"Zoom out"
 	}
 	fn me_appeal(&self) -> &'static str {
 		"Appeal"

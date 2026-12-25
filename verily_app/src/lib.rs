@@ -33,6 +33,7 @@ mod routes;
 mod sending;
 mod sign_in;
 mod state;
+mod street_map;
 #[cfg(test)]
 mod test_runtime;
 mod wallet;
