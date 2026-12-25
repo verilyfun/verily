@@ -206,7 +206,7 @@ pub(super) mod tests {
 	use crate::ops::{PublishAction, SaveAction};
 	use crate::partner_test::button;
 	use crate::test_runtime::{install, settle};
-	use crate::wallet::{FUNDING, LinkFault};
+	use crate::wallet::{FUNDING, LinkFault, StepFault};
 	use crate::{Action, EditAction, Navigation, Route, Shared};
 
 	pub(in crate::editor) const PUBLISH: &str = "Publish";
@@ -247,7 +247,7 @@ pub(super) mod tests {
 		})
 	}
 
-	fn server_answers<M: Operation>(answer: Result<M::Output, FnError>) {
+	pub(in crate::editor) fn server_answers<M: Operation>(answer: Result<M::Output, FnError>) {
 		ANSWERS.with_borrow_mut(|answers| answers.push(Box::new(answer)));
 	}
 
@@ -256,7 +256,7 @@ pub(super) mod tests {
 	}
 
 	/// The last `M` that the editor sent.
-	fn sent<M: Operation + Clone>() -> M {
+	pub(in crate::editor) fn sent<M: Operation + Clone>() -> M {
 		SENT.with_borrow(|sent| {
 			sent.iter()
 				.rev()
@@ -287,7 +287,7 @@ pub(super) mod tests {
 
 	pub(in crate::editor) struct Screen {
 		pub ui: WidgetTester,
-		navigation: Navigation,
+		pub navigation: Navigation,
 		pub owner: Owner,
 	}
 
@@ -358,12 +358,12 @@ pub(super) mod tests {
 			self.ui.pump();
 		}
 
-		fn settle(&mut self) {
+		pub fn settle(&mut self) {
 			settle();
 			self.ui.pump();
 		}
 
-		fn buttons(&self, names: &[&str]) -> Vec<usize> {
+		pub fn buttons(&self, names: &[&str]) -> Vec<usize> {
 			names
 				.iter()
 				.map(|name| self.ui.find_all(&button(name)).len())
@@ -492,7 +492,7 @@ pub(super) mod tests {
 		assert_eq!(screen.shows(l10n.editor_save_before_publishing()), 0);
 	}
 
-	fn rewarded(funding: DraftFunding) -> DraftInput {
+	pub(in crate::editor) fn rewarded(funding: DraftFunding) -> DraftInput {
 		DraftInput {
 			reward_amount: "1.25".into(),
 			schedule: Some(DraftSchedule {
@@ -518,14 +518,6 @@ pub(super) mod tests {
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows(l10n.editor_save_before_publishing()), 1);
 		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
-	}
-
-	#[test]
-	fn a_reward_awaiting_funding_is_funded_before_publishing_asks() {
-		let mut screen = Screen::editing(rewarded(DraftFunding::AwaitingFunding));
-		screen.press(PUBLISH);
-		assert_eq!(screen.shows(L10n::new(&[]).editor_fund_first()), 1);
-		assert_eq!(screen.shows(CONFIRM), 0);
 	}
 
 	#[test]
@@ -589,7 +581,9 @@ pub(super) mod tests {
 	}
 
 	/// Presses Fund on the saved draft, and hands back how its wallet answers.
-	fn fund(screen: &mut Screen) -> impl FnOnce(Result<(), LinkFault>) + use<> {
+	pub(in crate::editor) fn fund(
+		screen: &mut Screen,
+	) -> impl FnOnce(Result<Option<String>, StepFault>) + use<> {
 		let l10n = L10n::new(&[]);
 		screen.settle();
 		screen.press(l10n.hub_fund());
@@ -601,7 +595,7 @@ pub(super) mod tests {
 	}
 
 	/// Whether what was read is out of date and being asked for again.
-	fn asked_again(screen: &Screen) -> bool {
+	pub(in crate::editor) fn asked_again(screen: &Screen) -> bool {
 		screen.owner.with(|| {
 			let river = GetDraft {
 				action_id: "river".into(),
@@ -612,7 +606,7 @@ pub(super) mod tests {
 		})
 	}
 
-	fn assert_held(screen: &mut Screen) {
+	pub(in crate::editor) fn assert_held(screen: &mut Screen) {
 		let l10n = L10n::new(&[]);
 		assert_eq!(screen.shows(l10n.editor_reward_locked()), 1);
 		assert!(screen.ui.tap(&button(SAVE)).is_err());
@@ -630,7 +624,7 @@ pub(super) mod tests {
 		}
 	}
 
-	fn server_says(screen: &mut Screen, funding: DraftFunding) {
+	pub(in crate::editor) fn server_says(screen: &mut Screen, funding: DraftFunding) {
 		std::thread::sleep(std::time::Duration::from_millis(2));
 		screen.answer(rewarded(funding));
 	}
@@ -640,7 +634,7 @@ pub(super) mod tests {
 		let l10n = L10n::new(&[]);
 		let title = Finder::aria_role(Role::TextBox, l10n.editor_title_label());
 		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-		fund(&mut screen)(Err(LinkFault::Failed));
+		fund(&mut screen)(Err(StepFault::Unsent(LinkFault::Failed)));
 		screen.ui.pump();
 		// Only the server knows whether it prepared anything.
 		assert!(asked_again(&screen));
@@ -656,8 +650,7 @@ pub(super) mod tests {
 
 	#[test]
 	fn an_unfinished_funding_fixes_the_terms_and_can_be_tried_again() {
-		// The app can't tell a wallet that sent nothing from an escrow that
-		// was sent but isn't visible yet. The server waits for funding in both.
+		// The wallet sent nothing, but the server waits for funding all the same.
 		for fault in [
 			LinkFault::Cancelled,
 			LinkFault::TimedOut,
@@ -667,24 +660,23 @@ pub(super) mod tests {
 			LinkFault::Failed,
 		] {
 			let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-			fund(&mut screen)(Err(fault));
+			fund(&mut screen)(Err(StepFault::Unsent(fault)));
 			screen.ui.pump();
 			assert!(asked_again(&screen), "{fault:?}");
 			assert_held(&mut screen);
 
 			server_says(&mut screen, DraftFunding::AwaitingFunding);
 			assert_held(&mut screen);
-			fund(&mut screen)(Ok(()));
+			fund(&mut screen)(Ok(None));
 			screen.ui.pump();
-			screen.press(PUBLISH);
-			assert_eq!(screen.shows(CONFIRM), 1, "{fault:?}");
+			assert_eq!(screen.shows(L10n::new(&[]).escrow_checking()), 1);
 		}
 	}
 
 	#[test]
 	fn funding_can_be_tried_again_while_the_server_is_out_of_reach() {
 		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-		fund(&mut screen)(Err(LinkFault::Cancelled));
+		fund(&mut screen)(Err(StepFault::Unsent(LinkFault::Cancelled)));
 		// Calls can't leave a unit test, so asking again fails here.
 		screen.settle();
 		assert_held(&mut screen);
@@ -692,30 +684,13 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn a_funded_reward_is_read_again_and_can_be_published() {
-		let l10n = L10n::new(&[]);
-		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-		fund(&mut screen)(Ok(()));
-		screen.ui.pump();
-		assert!(asked_again(&screen));
-		assert_held(&mut screen);
-		assert_eq!(screen.shows(l10n.hub_reward_funded()), 1);
-		assert_eq!(screen.buttons(&[l10n.hub_fund()]), [0]);
-
-		server_says(&mut screen, DraftFunding::Locked);
-		assert_held(&mut screen);
-		screen.press(PUBLISH);
-		assert_eq!(screen.shows(CONFIRM), 1);
-	}
-
-	#[test]
 	fn a_phone_without_a_wallet_adapter_changes_nothing() {
 		let l10n = L10n::new(&[]);
 		let title = Finder::aria_role(Role::TextBox, l10n.editor_title_label());
 		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-		fund(&mut screen)(Err(LinkFault::Unsupported));
+		fund(&mut screen)(Err(StepFault::Unsent(LinkFault::Unsupported)));
 		screen.ui.pump();
-		assert_eq!(screen.shows(l10n.me_wallet_unsupported()), 1);
+		assert_eq!(screen.shows(l10n.funding_needs_android()), 1);
 		screen.ui.enter_text(&title, "Film the river").unwrap();
 		server_says(&mut screen, DraftFunding::Editable);
 		let typed = screen.ui.find(&title).unwrap().props.value.clone();
@@ -749,10 +724,10 @@ pub(super) mod tests {
 		open(&mut screen, "lake");
 		screen.ui.enter_text(&title, "Film the lake").unwrap();
 
-		wallet(Err(LinkFault::Cancelled));
+		wallet(Err(StepFault::Unsent(LinkFault::Cancelled)));
 		screen.settle();
 		assert_eq!(screen.shows(l10n.editor_reward_locked()), 0);
-		assert_eq!(screen.shows(l10n.me_wallet_failure_failed()), 0);
+		assert_eq!(screen.shows(l10n.funding_wallet_cancelled()), 0);
 		let typed = screen.ui.find(&title).unwrap().props.value.clone();
 		assert_eq!(typed.as_deref(), Some("Film the lake"));
 
@@ -762,12 +737,12 @@ pub(super) mod tests {
 		assert_held(&mut screen);
 		server_says(&mut screen, DraftFunding::AwaitingFunding);
 		assert_held(&mut screen);
-		drop(fund(&mut screen));
+		assert_eq!(screen.shows(l10n.escrow_checking()), 1);
 	}
 
-	const CHANGED: &str = "This draft was changed somewhere else";
+	pub(in crate::editor) const CHANGED: &str = "This draft was changed somewhere else";
 	pub(in crate::editor) const LOAD: &str = "Load the newer version";
-	const NEWER: &str =
+	pub(in crate::editor) const NEWER: &str =
 		"This draft was changed somewhere else. You're looking at the newer version now.";
 
 	/// What somebody saved or published on another device.
@@ -786,7 +761,7 @@ pub(super) mod tests {
 			value.unwrap_or_default()
 		}
 
-		fn type_title(&mut self, text: &str) {
+		pub fn type_title(&mut self, text: &str) {
 			let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
 			self.ui.enter_text(&title, text).unwrap();
 			self.ui.pump();
@@ -904,26 +879,6 @@ pub(super) mod tests {
 		screen.later(elsewhere(DraftStatus::Draft));
 		assert_eq!(screen.title(), "Photograph the river at noon");
 		assert_eq!(screen.shows(NEWER), 1);
-	}
-
-	#[test]
-	fn a_wallet_refused_for_an_older_version_leaves_the_newer_one_on_the_page() {
-		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-		fund(&mut screen)(Err(LinkFault::Failed));
-		screen.ui.pump();
-		screen.later(DraftInput {
-			revision: Some(2),
-			reward_amount: "9".into(),
-			..rewarded(DraftFunding::Editable)
-		});
-		let l10n = L10n::new(&[]);
-		let amount = Finder::aria_role(Role::TextBox, l10n.editor_reward_amount_label());
-		let amount = screen.ui.find(&amount).unwrap().props.value.clone();
-		assert_eq!(amount.as_deref(), Some("9"));
-		assert_eq!(screen.shows(NEWER), 1);
-		screen.press(l10n.hub_fund());
-		let (_, revision, _) = FUNDING.take().expect("a wallet to open");
-		assert_eq!(revision, 2);
 	}
 
 	#[test]

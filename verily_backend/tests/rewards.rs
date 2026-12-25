@@ -146,6 +146,138 @@ async fn funded_draft(
 	(saved.id, wallet, escrow)
 }
 
+/// The app decides what to say, and whether to ask again, from these codes.
+#[tokio::test]
+async fn funding_answers_the_app_from_the_chain_alone() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let draft = rewarded_draft("Sent and waiting");
+	let action_id = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap()
+		.id;
+	let prepare = async |wallet: [u8; 32]| {
+		let request = PrepareRewardFunding {
+			action_id: action_id.clone(),
+			creator_wallet: Address::from_bytes(wallet).to_string(),
+			revision: 1,
+		};
+		world.call(&ada.identity, request).await
+	};
+	// Whatever the app says about a signature changes nothing.
+	let confirm = async |signature: &str| {
+		let request = ConfirmRewardFunding {
+			action_id: action_id.clone(),
+			funding_signature: signature.to_owned(),
+		};
+		world.call(&ada.identity, request).await
+	};
+	let chain = planted(&world);
+	chain.set_block_height(1_000);
+	let plan = prepare(WALLET).await.unwrap();
+	let escrow: Address = plan.escrow_address.parse().unwrap();
+	let vault: Address = plan.vault_address.parse().unwrap();
+	assert_invalid(confirm("sent").await, "escrowNotFound");
+	assert_invalid(confirm("").await, "escrowNotFound");
+	assert_invalid(prepare([0x55; 32]).await, "fundingPending");
+
+	// The blockhash lives 150 blocks, and one the wallet put in 150 more.
+	chain.set_block_height(1_301);
+	assert_invalid(confirm("").await, "fundingLapsed");
+
+	let action = Uuid::parse_str(&action_id).unwrap();
+	let pool = verily_rewards::store::reward_pool(&world.db, ada.account().uuid(), action)
+		.await
+		.unwrap();
+	verily_backend::plant_funded_escrow(&world.rewards, &pool, Address::from_bytes(WALLET));
+	let opened = world
+		.rewards
+		.gateway
+		.escrow_snapshot(escrow, vault)
+		.await
+		.unwrap()
+		.escrow
+		.unwrap();
+	chain.remove(&escrow);
+	chain.insert_unfinalized(escrow, opened.clone());
+	assert_invalid(confirm("sent").await, "escrowNotFinal");
+	assert_invalid(prepare(WALLET).await, "escrowExists");
+	assert_invalid(prepare([0x55; 32]).await, "escrowExists");
+	assert!(
+		!world
+			.call(
+				&ada.identity,
+				GetRewardPool {
+					action_id: action_id.clone(),
+				},
+			)
+			.await
+			.unwrap()
+			.funded
+	);
+
+	chain.insert(escrow, opened);
+	for _ in 0..2 {
+		assert!(confirm("").await.unwrap().funded);
+	}
+	assert_invalid(prepare([0x55; 32]).await, "rewardTermsLocked");
+}
+
+/// Once a wallet has sent, the money may be in escrow. No later change to the
+/// draft may keep the server from finding it, or open another escrow.
+#[tokio::test]
+async fn a_draft_that_moved_on_still_confirms_its_escrow() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let draft = rewarded_draft("Sent, then changed");
+	let id = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap()
+		.id;
+	let prepare = async |revision| {
+		let request = PrepareRewardFunding {
+			action_id: id.clone(),
+			creator_wallet: Address::from_bytes(WALLET).to_string(),
+			revision,
+		};
+		world.call(&ada.identity, request).await
+	};
+	let confirm = async || {
+		let request = ConfirmRewardFunding {
+			action_id: id.clone(),
+			funding_signature: String::new(),
+		};
+		world.call(&ada.identity, request).await
+	};
+	prepare(1).await.unwrap();
+	let mut action = ActionRow::query().first(&world.db).await.unwrap().unwrap();
+	action.revision += 1;
+	action.save(&world.db).await.unwrap();
+
+	let asked = pool_row(&world, &id).await;
+	assert_conflict(prepare(1).await, "revisionConflict");
+	assert_eq!(pool_row(&world, &id).await, asked);
+	assert_invalid(confirm().await, "escrowNotFound");
+
+	let action = Uuid::parse_str(&id).unwrap();
+	let pool = verily_rewards::store::reward_pool(&world.db, ada.account().uuid(), action)
+		.await
+		.unwrap();
+	verily_backend::plant_funded_escrow(&world.rewards, &pool, Address::from_bytes(WALLET));
+	assert!(confirm().await.unwrap().funded);
+
+	// Publishing moves it on too, and an app that was closed asks after that.
+	let request = PublishAction {
+		action_id: id.clone(),
+		revision: 2,
+		with_reward: true,
+	};
+	assert!(world.call(&ada.identity, request).await.unwrap().is_live());
+	assert!(confirm().await.unwrap().funded);
+}
+
 #[tokio::test]
 async fn nobody_signed_out_ends_a_reward() {
 	let world = world().await;
