@@ -15,9 +15,10 @@ Any signed-in account can create an action. There are no projects: a row in
 unique. Two creators can use the same key; one creator cannot reuse theirs.
 
 - **Revisions.** Only a draft can be edited, so every attempt is judged by the
-  rules it accepted. Each change raises `revision`. The app's `save_action`
-  reads the current revision itself, so when two editors have the same draft
-  open, the last save wins.
+  rules it accepted. Each change raises `revision`. Saving,
+  funding and publishing name the revision that the creator is looking at, and
+  the server refuses them with `revisionConflict` once the draft has changed, so
+  an editor left open never overwrites a newer version.
 - **Status.** `draft`, then `active` once it is published, then `paused` or
   `completed`. `private` marks the hidden action behind an App's
   [verification request](platform.md).
