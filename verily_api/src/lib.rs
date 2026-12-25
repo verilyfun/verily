@@ -605,6 +605,7 @@ pub struct DraftSchedule {
 	/// Required when the creator specifies a reward.
 	pub expires_at: Option<String>,
 	pub refund_delay_days: i64,
+	/// Verily reports this. Leave it out: funding the reward is what sets it.
 	#[serde(default)]
 	pub funding: DraftFunding,
 }
@@ -743,6 +744,15 @@ impl DraftInput {
 		// A status or a revision would be signed without being shown. The first
 		// does nothing, and an edit names the second beside its draft.
 		self.status.is_draft() && self.revision.is_none() && scheduled && proved && judged && aimed
+	}
+
+	/// Whether it says that its reward is funded or being funded. Only the
+	/// server knows that, so nobody can propose it.
+	#[must_use]
+	pub fn claims_funding(&self) -> bool {
+		self.schedule
+			.as_ref()
+			.is_some_and(|schedule| schedule.funding != DraftFunding::Editable)
 	}
 
 	/// The App that confirms the proof, when one does.
@@ -896,9 +906,24 @@ impl AgentChange {
 			_ => true,
 		};
 		says_what_it_replaces
-			&& self.draft().is_none_or(|draft| {
-				draft.is_complete() && (draft.app_id().is_none() || named(self.app_name()))
-			})
+			&& self.has_every_term()
+			&& self
+				.draft()
+				.is_none_or(|draft| draft.app_id().is_none() || named(self.app_name()))
+	}
+
+	/// The part of [`is_complete`](Self::is_complete) that is up to the agent.
+	/// The names are the server's to fill in.
+	#[must_use]
+	pub fn has_every_term(&self) -> bool {
+		match self {
+			Self::Create { draft, .. } | Self::Edit { draft, .. } => {
+				draft.is_complete() && !draft.claims_funding()
+			}
+			// The server read this one, and says how far its funding is.
+			Self::Publish { draft, .. } => draft.is_complete(),
+			Self::Pause { .. } | Self::Resume { .. } => true,
+		}
 	}
 
 	/// Whether confirming it can put the action in front of other people.
@@ -962,6 +987,10 @@ pub struct AgentRequestView {
 	/// What confirming it did, with the same exception.
 	#[serde(default, deserialize_with = "if_known")]
 	pub outcome: Option<AgentRequestOutcome>,
+	/// Whether it is outdated because the draft's reward has ended, and the
+	/// person can still publish the draft without one. A list leaves it out.
+	#[serde(default)]
+	pub reward_ended: bool,
 	pub created_at_unix: i64,
 	pub expires_at_unix: i64,
 }

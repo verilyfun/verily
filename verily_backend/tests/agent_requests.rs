@@ -504,12 +504,35 @@ async fn a_change_that_hides_a_term_reaches_no_phone() {
 			"{tool}: {refusal}"
 		);
 	}
+	// Nor that its reward is funded, which only the server knows.
+	for funding in ["awaiting_funding", "locked", "ended"] {
+		let mut claims = rewarded.clone();
+		claims["schedule"]["funding"] = json!(funding);
+		for (tool, arguments) in [
+			("check_action", json!({"draft":claims, "publish":true})),
+			(
+				"propose_new_action",
+				json!({"draft":claims, "publish":true}),
+			),
+			(
+				"propose_draft_edit",
+				json!({"action_id":action, "revision":1, "draft":claims, "publish":true}),
+			),
+		] {
+			let refusal = world.refusal(&ada, tool, arguments).await;
+			assert!(
+				refusal.contains("Leave schedule.funding out"),
+				"{tool}, {funding}: {refusal}"
+			);
+		}
+	}
 	assert_eq!(world.stored_requests().await.len(), before);
 
 	// One that got into the database some other way still makes no change.
 	for spoil in [
 		(|draft| drop(draft.remove("schedule"))) as fn(&mut serde_json::Map<String, Value>),
 		|draft| drop(draft.insert("revision".into(), json!(1))),
+		|draft| draft["schedule"]["funding"] = json!("locked"),
 	] {
 		let id = world.propose(&ada, rewarded.clone(), true).await;
 		let mut row = world
@@ -674,9 +697,22 @@ async fn an_edit_is_out_of_date_once_the_reward_is_being_funded() {
 		.approve(&ada, &mut iphone, &request_id(&waiting))
 		.await;
 	assert_eq!(outdated.status, AgentRequestStatus::Outdated);
+	assert!(!outdated.reward_ended);
 	assert_eq!(world.actions().await[0].title, before[0].title);
-	let refusal = world.refusal(&ada, "propose_draft_edit", edit).await;
-	assert!(refusal.contains("being funded"), "{refusal}");
+	let refusal = world
+		.refusal(&ada, "propose_draft_edit", edit.clone())
+		.await;
+	assert!(refusal.contains("is being funded"), "{refusal}");
+
+	// Its end doesn't unlock it, and isn't described as funding.
+	for over in OVER {
+		change_pool(&world, &action, funded).await;
+		change_pool(&world, &action, over).await;
+		let refusal = world
+			.refusal(&ada, "propose_draft_edit", edit.clone())
+			.await;
+		assert!(refusal.contains("has been funded"), "{refusal}");
+	}
 }
 
 /// Moves the reward of `action` on, as its escrow, its creator or time would.
@@ -799,11 +835,28 @@ async fn a_reward_that_ends_while_a_request_waits_closes_it() {
 		let closed = world.confirm(&ada, &confirmation, approval).await.unwrap();
 		assert_eq!(closed.status, AgentRequestStatus::Outdated);
 		assert_eq!(closed.outcome, None);
+		assert!(closed.reward_ended);
 		assert_eq!(world.status(&ada, &id).await, AgentRequestStatus::Outdated);
 		let rows = world.actions().await;
-		assert!(rows.iter().all(|row| row.status == "draft"));
+		let row = rows.iter().find(|row| row.id.to_string() == action);
+		assert_eq!(row.unwrap().status, "draft");
 		let refusal = world.refusal(&ada, "propose_publish", publish).await;
 		assert!(refusal.contains("reward has ended"), "{refusal}");
+
+		// The page keeps saying why, until there is nothing left to publish.
+		let again = || GetAgentRequest {
+			request_id: id.clone(),
+		};
+		assert!(world.app(&ada, again()).await.unwrap().reward_ended);
+		let publish = PublishAction {
+			action_id: action,
+			revision: 1,
+			with_reward: false,
+		};
+		assert!(world.app(&ada, publish).await.unwrap().published);
+		let old = world.app(&ada, again()).await.unwrap();
+		assert_eq!(old.status, AgentRequestStatus::Outdated);
+		assert!(!old.reward_ended);
 	}
 }
 

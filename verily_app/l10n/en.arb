@@ -5326,6 +5326,28 @@
   "@approveOutdated": {
     "description": "The action was edited after the agent read it."
   },
+  "approveLookAgain": "This request did nothing. Ask your agent to look at the action again.",
+  "@approveLookAgain": {
+    "description": "Below approveOutdated. The agent may not be able to repeat the request, so it doesn't say that it can."
+  },
+  "approveRewardEnded": "The reward ended before you confirmed",
+  "@approveRewardEnded": {
+    "description": "The request was to publish a draft with its reward."
+  },
+  "approveWithoutReward": "Nothing was published. You can still publish the draft yourself, without the reward.",
+  "@approveWithoutReward": {
+    "description": "Below approveRewardEnded. An agent can't do it."
+  },
+  "approveLockedAlready": "{total} is already locked in escrow",
+  "@approveLockedAlready": {
+    "description": "In the reward part of a change that publishes a draft whose reward was funded before. Confirming takes no more money.",
+    "placeholders": {
+      "total": {
+        "type": "String",
+        "example": "50 USDC"
+      }
+    }
+  },
   "approveExpired": "This request has expired",
   "@approveExpired": {
     "description": "Nobody answered the request in time."
