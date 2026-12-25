@@ -4127,6 +4127,14 @@
   "@signInChecking": {
     "description": "Shown while the app reads whether someone is signed in."
   },
+  "signInUnreachableTitle": "We couldn't reach Verily",
+  "@signInUnreachableTitle": {
+    "description": "Shown while the app opens, when the server doesn't say who is signed in."
+  },
+  "signInUnreachableBody": "Check your connection and try again. This doesn't sign you out.",
+  "@signInUnreachableBody": {
+    "description": "Below signInUnreachableTitle, above a button that tries again."
+  },
   "signInIntentKept": "Your place is saved. Sign in when you're ready and we'll bring you back.",
   "@signInIntentKept": {
     "description": "Shown above the button that leaves sign-in without an account."
