@@ -2727,6 +2727,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn’t draft that action. Try rewording it or start from a template.`
 	fn editor_draft_failed(&self) -> &'static str;
+	/// Heading above what an AI draft assumed, such as which place was meant.
+	///
+	/// `We guessed`
+	fn editor_draft_guesses(&self) -> &'static str;
+	/// Below an AI draft's notes, because a drafted text could promise money that nobody has set aside.
+	///
+	/// `A draft never adds a reward. If the text mentions money, add a reward below or take it out.`
+	fn editor_draft_no_reward(&self) -> &'static str;
 	/// Shown when a template or AI draft fills the editor.
 	///
 	/// `Draft ready. Check every field before you save.`
@@ -2735,6 +2743,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We can’t draft from that text. Describe the action in your own words.`
 	fn editor_draft_refused(&self) -> &'static str;
+	/// Heading above an AI draft's safety notes.
+	///
+	/// `Keep people safe`
+	fn editor_draft_safety(&self) -> &'static str;
 	/// AI drafting is switched off or can't be reached.
 	///
 	/// `Drafting isn’t available right now. Start from a template instead.`
@@ -8471,11 +8483,20 @@ impl Messages for En {
 	fn editor_draft_failed(&self) -> &'static str {
 		"We couldn’t draft that action. Try rewording it or start from a template."
 	}
+	fn editor_draft_guesses(&self) -> &'static str {
+		"We guessed"
+	}
+	fn editor_draft_no_reward(&self) -> &'static str {
+		"A draft never adds a reward. If the text mentions money, add a reward below or take it out."
+	}
 	fn editor_draft_ready(&self) -> &'static str {
 		"Draft ready. Check every field before you save."
 	}
 	fn editor_draft_refused(&self) -> &'static str {
 		"We can’t draft from that text. Describe the action in your own words."
+	}
+	fn editor_draft_safety(&self) -> &'static str {
+		"Keep people safe"
 	}
 	fn editor_draft_unavailable(&self) -> &'static str {
 		"Drafting isn’t available right now. Start from a template instead."
