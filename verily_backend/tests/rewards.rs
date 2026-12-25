@@ -76,7 +76,6 @@ use verily_backend::schema::Attempt;
 use verily_backend::schema::Evidence;
 use verily_backend::schema::RewardPayoutRow;
 use verily_backend::schema::RewardPoolRow;
-use verily_rewards::ops::AcceptPayoutReview;
 
 /// The wallet a creator funds and ends an escrow with.
 const WALLET: [u8; 32] = [0x44; 32];
@@ -634,17 +633,8 @@ async fn people_still_get_what_they_earned_after_the_creator_has_left() {
 
 		close_account(&world, &ada, "DELETE ANYWAY").await.unwrap();
 
-		let payout = payouts(&world, &attempt).await.remove(0);
 		if held {
-			world
-				.call(
-					&rex.identity,
-					AcceptPayoutReview {
-						payout_id: payout.id.to_string(),
-					},
-				)
-				.await
-				.unwrap();
+			decide_all(&world, &rex, true).await;
 		}
 		link_wallet(&world, &bea).await;
 		assert_ne!(payouts(&world, &attempt).await[0].status, "releasing");
