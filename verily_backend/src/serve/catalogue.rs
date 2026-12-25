@@ -390,6 +390,7 @@ fn proof_need(requirement: &ActionRequirementView, sent: bool) -> ProofNeed {
 		sent,
 		movement_kind,
 		target_repetitions,
+		motion: phone_motion(requirement),
 	}
 }
 
