@@ -529,16 +529,17 @@ async fn seen_at_confirmed(rewards: &Rewards, escrow: Address) -> Result<bool, R
 /// The program refuses every one of those transactions from the pool's stored
 /// deadline on, and the chain's clock never goes back. So a finalized slot at or
 /// past the deadline, with no escrow in it, is followed by none that has one,
-/// whatever blockhash the wallet puts in and however late it is approved. A pool
-/// without a stored deadline never lapses.
+/// whatever blockhash the wallet puts in and however late it is approved. Without
+/// a stored deadline the reward's own end takes its place, from which the program
+/// opens nothing either.
 ///
 /// Only a transaction that the creator built, with another deadline, could
 /// still open it.
 fn funding_lapsed(pool: &RewardPoolRow, snapshot: &EscrowSnapshot) -> bool {
-	decide::opened(snapshot.escrow.as_ref()).is_none()
-		&& pool
-			.funding_open_before
-			.is_some_and(|deadline| snapshot.unix_time >= deadline)
+	let deadline = pool
+		.funding_open_before
+		.unwrap_or_else(|| pool.expires_at.timestamp());
+	decide::opened(snapshot.escrow.as_ref()).is_none() && snapshot.unix_time >= deadline
 }
 
 /// Funds the pool only when the finalized escrow matches the row.

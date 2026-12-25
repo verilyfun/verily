@@ -2167,15 +2167,16 @@ async fn another_wallet_waits_until_the_first_escrow_can_no_longer_open() {
 }
 
 #[tokio::test]
-async fn a_pool_without_a_stored_deadline_stays_with_its_wallet() {
+async fn a_pool_without_a_stored_deadline_stays_with_its_wallet_until_it_ends() {
 	let db = leptoskit_db::testing::sqlite().await;
 	let rewards = rewards();
 	let asked = asked(&db, &rewards).await;
 	let mut row = RewardPoolRow::query().one(&db).await.unwrap();
 	row.funding_open_before = None;
 	row.save(&db).await.unwrap();
+	let end = row.expires_at.timestamp();
 
-	chain(&rewards).set_time(LAPSED_AT + 86_400);
+	chain(&rewards).set_time(end - 1);
 	assert_eq!(
 		refusal(asked.prepare(&db, &rewards, OTHER_WALLET).await),
 		RewardProblem::FundingPending
@@ -2185,13 +2186,22 @@ async fn a_pool_without_a_stored_deadline_stays_with_its_wallet() {
 		refusal(asked.confirm(&db, &rewards).await),
 		RewardProblem::EscrowNotFound
 	);
-	assert_eq!(pool_row(&db).await, before, "it never unlocks by itself");
+	assert_eq!(pool_row(&db).await, before);
 
 	// Its own wallet can ask again, and that stores one. What it was given
 	// before has no deadline, so the program doesn't take it at all.
+	chain(&rewards).set_time(ASKED_AT);
 	let again = asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
 	chain(&rewards).set_time(deadline(&again));
 	asked.prepare(&db, &rewards, OTHER_WALLET).await.unwrap();
+
+	// The program opens nothing from the reward's end on, so that one is proof too.
+	let mut row = RewardPoolRow::query().one(&db).await.unwrap();
+	row.funding_open_before = None;
+	row.save(&db).await.unwrap();
+	chain(&rewards).set_time(end);
+	let free = asked.confirm(&db, &rewards).await.unwrap();
+	assert_eq!(free.status, RewardPoolStatus::Draft);
 }
 
 #[tokio::test]

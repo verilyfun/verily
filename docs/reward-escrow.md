@@ -248,9 +248,9 @@ Each transaction carries a deadline as its `open_before`: five minutes after the
 chain's clock at the last finalized slot when it was built. The server's own
 clock plays no part. `funding_open_before` is the latest deadline of the
 transactions built for the recorded escrow. It only grows while that escrow is
-recorded, because the wallet can still send any of them. A pool without one (it
-was prepared before the server kept it) stays with its wallet until that wallet
-asks again. A read that fails refuses too.
+recorded, because the wallet can still send any of them. A pool without one was
+prepared before the server kept it. Its `expires_at` counts instead, because the
+program opens nothing from then on either. A read that fails refuses too.
 
 The read is a proof because the program reads the same clock, and that clock
 never goes back. Once a finalized slot is at or past the deadline without the
@@ -268,9 +268,8 @@ that was funded gives them out, and such a pool never waits for an escrow again.
 
 Only a read of the chain unlocks a draft. Saving one never takes one, so it works
 while the chain is out of reach, and until someone has looked, an App still gets
-`reward_terms_locked`. A pool without a deadline never unlocks by itself. A
-reward whose `expires_at` has passed can't be funded: `prepare_reward_funding`
-answers `poolEnded`, and the app asks for a later date.
+`reward_terms_locked`. A reward whose `expires_at` has passed can't be funded:
+`prepare_reward_funding` answers `poolEnded`, and the app asks for a later date.
 
 An escrow has the same address on every Solana network, so its absence counts
 only on the network the pool was prepared for. A server set to another cluster
