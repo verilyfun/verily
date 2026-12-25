@@ -43,6 +43,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Add a wallet`
 	fn action_add_wallet(&self) -> &'static str;
+	/// Instead of Start, once someone finished today's attempt at a daily action. date is actionDateTime.
+	///
+	/// `You can do it again from {date}`
+	fn action_again_at(&self, date: &str) -> String;
 	/// Explains an App-confirmed step and what Verily does and does not check.
 	///
 	/// `{appName} confirms this step itself. Give it your link code so it knows it's you. Verily doesn't check the act, only that {appName} said so.`
@@ -323,6 +327,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Not done yet`
 	fn action_proof_state_open(&self) -> &'static str;
+	/// Accessible state of a step whose proof the server has.
+	///
+	/// `Sent`
+	fn action_proof_state_sent(&self) -> &'static str;
 	/// Accessible state of a step being captured or sent.
 	///
 	/// `Sending`
@@ -5173,7 +5181,7 @@ pub trait Messages: Send + Sync {
 	fn proof_reason_app_unreachable(&self) -> &'static str;
 	/// Public reason capture_not_verified.
 	///
-	/// `Your phone couldn't vouch for this capture. Record it again in Verily.`
+	/// `Your phone couldn't vouch for this capture.`
 	fn proof_reason_capture_not_verified(&self) -> &'static str;
 	/// Public reason challenge_word_missing.
 	///
@@ -5181,7 +5189,7 @@ pub trait Messages: Send + Sync {
 	fn proof_reason_challenge_word_missing(&self) -> &'static str;
 	/// Public reason challenge_word_not_heard.
 	///
-	/// `We couldn't hear your word. Say it clearly and record again.`
+	/// `We couldn't hear the word you were asked to say.`
 	fn proof_reason_challenge_word_not_heard(&self) -> &'static str;
 	/// Public reason challenge_word_too_early.
 	///
@@ -5191,9 +5199,13 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Verily is checking your proof.`
 	fn proof_reason_checking(&self) -> &'static str;
+	/// Why a finished attempt wasn't accepted. There is no other try.
+	///
+	/// `Your phone's clock didn't match the time.`
+	fn proof_reason_clock_wrong(&self) -> &'static str;
 	/// Public reason code_not_matched.
 	///
-	/// `That code isn't this place's code. Scan the one shown here.`
+	/// `That code wasn't this place's code.`
 	fn proof_reason_code_not_matched(&self) -> &'static str;
 	/// Public reason location_not_precise.
 	///
@@ -5203,13 +5215,17 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic.`
 	fn proof_reason_location_too_old(&self) -> &'static str;
+	/// Why a finished attempt wasn't accepted. There is no other try.
+	///
+	/// `Your location wasn't clear enough to check.`
+	fn proof_reason_location_unclear(&self) -> &'static str;
 	/// Public reason proof_missing.
 	///
 	/// `Some proof is still missing. Finish every step first.`
 	fn proof_reason_missing(&self) -> &'static str;
 	/// Public reason motion_not_matched.
 	///
-	/// `The movement didn't match what this action asks for. Try again.`
+	/// `The movement didn't match what this action asks for.`
 	fn proof_reason_motion_not_matched(&self) -> &'static str;
 	/// Public reason needs_review.
 	///
@@ -5243,6 +5259,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The recording was too short or too long for this action.`
 	fn proof_reason_recording_length(&self) -> &'static str;
+	/// Why a finished attempt wasn't accepted. There is no other try.
+	///
+	/// `Your phone put you outside this action's area.`
+	fn proof_reason_wrong_place(&self) -> &'static str;
 	/// Explains what happens to a report.
 	///
 	/// `A person reads it. We never tell the creator who sent it.`
@@ -6360,6 +6380,9 @@ impl Messages for En {
 	fn action_add_wallet(&self) -> &'static str {
 		"Add a wallet"
 	}
+	fn action_again_at(&self, date: &str) -> String {
+		format!("You can do it again from {date}")
+	}
 	fn action_app_body(&self, app_name: &str) -> String {
 		format!(
 			"{app_name} confirms this step itself. Give it your link code so it knows it's you. Verily doesn't check the act, only that {app_name} said so."
@@ -6600,6 +6623,9 @@ impl Messages for En {
 	}
 	fn action_proof_state_open(&self) -> &'static str {
 		"Not done yet"
+	}
+	fn action_proof_state_sent(&self) -> &'static str {
+		"Sent"
 	}
 	fn action_proof_state_working(&self) -> &'static str {
 		"Sending"
@@ -10491,13 +10517,13 @@ impl Messages for En {
 		"The App couldn't be reached. Try again in a little while."
 	}
 	fn proof_reason_capture_not_verified(&self) -> &'static str {
-		"Your phone couldn't vouch for this capture. Record it again in Verily."
+		"Your phone couldn't vouch for this capture."
 	}
 	fn proof_reason_challenge_word_missing(&self) -> &'static str {
 		"The word to say wasn't ready before you recorded. Record again."
 	}
 	fn proof_reason_challenge_word_not_heard(&self) -> &'static str {
-		"We couldn't hear your word. Say it clearly and record again."
+		"We couldn't hear the word you were asked to say."
 	}
 	fn proof_reason_challenge_word_too_early(&self) -> &'static str {
 		"The recording started before your word arrived. Record again."
@@ -10505,8 +10531,11 @@ impl Messages for En {
 	fn proof_reason_checking(&self) -> &'static str {
 		"Verily is checking your proof."
 	}
+	fn proof_reason_clock_wrong(&self) -> &'static str {
+		"Your phone's clock didn't match the time."
+	}
 	fn proof_reason_code_not_matched(&self) -> &'static str {
-		"That code isn't this place's code. Scan the one shown here."
+		"That code wasn't this place's code."
 	}
 	fn proof_reason_location_not_precise(&self) -> &'static str {
 		"Your location wasn't precise enough. Step outside or near a window and try again."
@@ -10514,11 +10543,14 @@ impl Messages for En {
 	fn proof_reason_location_too_old(&self) -> &'static str {
 		"Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic."
 	}
+	fn proof_reason_location_unclear(&self) -> &'static str {
+		"Your location wasn't clear enough to check."
+	}
 	fn proof_reason_missing(&self) -> &'static str {
 		"Some proof is still missing. Finish every step first."
 	}
 	fn proof_reason_motion_not_matched(&self) -> &'static str {
-		"The movement didn't match what this action asks for. Try again."
+		"The movement didn't match what this action asks for."
 	}
 	fn proof_reason_needs_review(&self) -> &'static str {
 		"A person will check this before it counts."
@@ -10543,6 +10575,9 @@ impl Messages for En {
 	}
 	fn proof_reason_recording_length(&self) -> &'static str {
 		"The recording was too short or too long for this action."
+	}
+	fn proof_reason_wrong_place(&self) -> &'static str {
+		"Your phone put you outside this action's area."
 	}
 	fn report_body(&self) -> &'static str {
 		"A person reads it. We never tell the creator who sent it."

@@ -9,9 +9,11 @@ use support::*;
 use verily_api::AttemptStatus;
 use verily_api::ProofKind;
 use verily_api::ProofMeasurement;
+use verily_api::ProofReason;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CompleteAttempt;
+use verily_app::ops::ListMyAttempts;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::SubmitLiveProof;
 use verily_app::ops::SubmitLocationProof;
@@ -134,6 +136,12 @@ async fn a_check_in_says_how_far_it_was_and_never_where() {
 		(kind, reason.as_str()),
 		(ProofKind::Presence, "payout_review")
 	);
+	// Ada hears that it's the reward, not her proof, that a person looks at.
+	let mine = scene
+		.world
+		.call(&scene.ada.identity, ListMyAttempts {})
+		.await;
+	assert_eq!(mine.unwrap()[0].reason, Some(ProofReason::PayoutReview));
 	let measured = measured.unwrap();
 	assert_eq!(
 		measured,

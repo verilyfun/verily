@@ -30,6 +30,7 @@ use verily_api::AttemptOpened;
 use verily_api::AttemptStatus;
 use verily_api::ProofKind;
 use verily_api::ProofMeasurement;
+use verily_api::ProofReason;
 use verily_api::VerilyAppCreated;
 use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::AppProofStatus;
@@ -41,6 +42,7 @@ use verily_app::ops::DecideAppLink;
 use verily_app::ops::DescribeAppLink;
 use verily_app::ops::GetAction;
 use verily_app::ops::ListMyApps;
+use verily_app::ops::ListMyAttempts;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::RemoveAppRedirectUri;
 use verily_app::ops::RequestAppVerification;
@@ -1129,6 +1131,11 @@ async fn confirmations_are_idempotent_and_never_transfer_to_another_participant(
 			AppProofPhase::Outcome(AttemptStatus::Rejected)
 		))
 	);
+	let refused = world
+		.call(&other.identity, ListMyAttempts {})
+		.await
+		.unwrap();
+	assert_eq!(refused[0].reason, Some(ProofReason::AppNotConfirmed));
 	assert_eq!(
 		ActionRow::query()
 			.one(&sys)

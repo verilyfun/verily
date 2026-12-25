@@ -2241,6 +2241,10 @@
   "@actionProofStateWorking": {
     "description": "Accessible state of a step being captured or sent."
   },
+  "actionProofStateSent": "Sent",
+  "@actionProofStateSent": {
+    "description": "Accessible state of a step whose proof the server has."
+  },
   "actionProofStateAccepted": "Done",
   "@actionProofStateAccepted": {
     "description": "Accessible state of a step whose proof was accepted."
@@ -2510,6 +2514,16 @@
   "actionOpensAt": "Opens {date}",
   "@actionOpensAt": {
     "description": "When an action that isn't open yet opens. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 09:00 UTC"
+      }
+    }
+  },
+  "actionAgainAt": "You can do it again from {date}",
+  "@actionAgainAt": {
+    "description": "Instead of Start, once someone finished today's attempt at a daily action. date is actionDateTime.",
     "placeholders": {
       "date": {
         "type": "String",
@@ -7702,6 +7716,18 @@
   "@proofReasonPhoneClock": {
     "description": "Public reason phone_clock."
   },
+  "proofReasonWrongPlace": "Your phone put you outside this action's area.",
+  "@proofReasonWrongPlace": {
+    "description": "Why a finished attempt wasn't accepted. There is no other try."
+  },
+  "proofReasonLocationUnclear": "Your location wasn't clear enough to check.",
+  "@proofReasonLocationUnclear": {
+    "description": "Why a finished attempt wasn't accepted. There is no other try."
+  },
+  "proofReasonClockWrong": "Your phone's clock didn't match the time.",
+  "@proofReasonClockWrong": {
+    "description": "Why a finished attempt wasn't accepted. There is no other try."
+  },
   "proofReasonRecordingLength": "The recording was too short or too long for this action.",
   "@proofReasonRecordingLength": {
     "description": "Public reason recording_length."
@@ -7714,19 +7740,19 @@
   "@proofReasonChallengeWordTooEarly": {
     "description": "Public reason challenge_word_too_early."
   },
-  "proofReasonChallengeWordNotHeard": "We couldn't hear your word. Say it clearly and record again.",
+  "proofReasonChallengeWordNotHeard": "We couldn't hear the word you were asked to say.",
   "@proofReasonChallengeWordNotHeard": {
     "description": "Public reason challenge_word_not_heard."
   },
-  "proofReasonCodeNotMatched": "That code isn't this place's code. Scan the one shown here.",
+  "proofReasonCodeNotMatched": "That code wasn't this place's code.",
   "@proofReasonCodeNotMatched": {
     "description": "Public reason code_not_matched."
   },
-  "proofReasonMotionNotMatched": "The movement didn't match what this action asks for. Try again.",
+  "proofReasonMotionNotMatched": "The movement didn't match what this action asks for.",
   "@proofReasonMotionNotMatched": {
     "description": "Public reason motion_not_matched."
   },
-  "proofReasonCaptureNotVerified": "Your phone couldn't vouch for this capture. Record it again in Verily.",
+  "proofReasonCaptureNotVerified": "Your phone couldn't vouch for this capture.",
   "@proofReasonCaptureNotVerified": {
     "description": "Public reason capture_not_verified."
   },

@@ -43,6 +43,7 @@ use verily_api::ProofNeed;
 use verily_api::RewardAmount;
 use verily_api::RewardEscrowStage;
 use verily_api::RewardEscrowView;
+use verily_api::WinLimit;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CloseAccount;
@@ -2153,14 +2154,19 @@ async fn a_creator_sees_how_many_rewards_were_taken_even_after_taking_the_rest_b
 		payouts: Some(PayoutsTaken { taken, total }),
 	};
 	assert_eq!(uptake().await, expected(0, 0, 0, 0, 0));
+	let limit = |won| Some(WinLimit { won, most: 1 });
 
 	let (accepted, proofs) = start(&world, &bea, &action).await;
 	assert_eq!(uptake().await, expected(1, 0, 0, 0, 0));
 	send(&world, &bea, &accepted, &proofs[0]).await;
 	complete(&world, &bea, &accepted).await;
 	assert_eq!(uptake().await, expected(1, 1, 0, 0, 0));
+	assert_eq!(detail(&world, &bea, &action).await.win_limit, limit(0));
 	decide_all(&world, &rex, true).await;
 	assert_eq!(uptake().await, expected(1, 0, 1, 0, 1));
+	// She has had hers, and that is nothing to do with anyone else.
+	assert_eq!(detail(&world, &bea, &action).await.win_limit, limit(1));
+	assert_eq!(detail(&world, &cal, &action).await.win_limit, limit(0));
 
 	let (refused, _) = start(&world, &cal, &action).await;
 	send(&world, &cal, &refused, &proofs[0]).await;

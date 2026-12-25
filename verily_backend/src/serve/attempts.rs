@@ -22,14 +22,12 @@ use leptoskit_db::Statement;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
-use verily_api::AppealStatus;
 use verily_api::AttemptOpened;
 use verily_api::AttemptOutcome;
 use verily_api::AttemptRow;
 use verily_api::AttemptStatus;
 use verily_api::AttestationReceipt;
 use verily_api::CaptureWindow;
-use verily_api::NoReward;
 use verily_api::PhoneMotion;
 use verily_api::PlaceCheck;
 use verily_api::PlaceRetry;
@@ -43,7 +41,6 @@ use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPoolRow;
 use verily_shared::ActionDefinitionStatus;
-use verily_shared::ActionRecurrence;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
@@ -79,10 +76,11 @@ use super::measurement;
 use super::moderation::is_action_safety_held;
 use super::name;
 use super::parse_id;
+use super::progress;
+use super::progress::period_key;
 use super::require_active;
 use super::requirements;
 use crate::schema::AppAttestKeyRow;
-use crate::schema::Appeal;
 use crate::schema::Attempt;
 use crate::schema::CaptureWindowRow;
 use crate::schema::Evidence;
@@ -127,52 +125,14 @@ pub async fn list_my_attempts(cx: &rpc::QueryCx) -> rpc::Result<Vec<AttemptRow>>
 		.map_err(db)?;
 	let mut rows = Vec::with_capacity(attempts.len());
 	for attempt in attempts {
-		let appeal = Appeal::query()
-			.filter(|row| row.attempt_id.eq(attempt.id))
-			.first(cx.db())
-			.await
-			.map_err(db)?;
-		let appeal = match appeal.as_ref().map(|row| row.status.as_str()) {
-			Some("open") => AppealStatus::Pending,
-			Some("overturned") => AppealStatus::Accepted,
-			Some("upheld") => AppealStatus::Rejected,
-			None if status_of(&attempt.status) == AttemptStatus::Rejected => {
-				AppealStatus::Available
-			}
-			_ => AppealStatus::Unavailable,
-		};
 		let action = ActionRow::query()
 			.filter(|row| row.id.eq(attempt.action_id))
 			.first(cx.db())
 			.await
 			.map_err(db)?;
-		let status = status_of(&attempt.status);
-		rows.push(AttemptRow {
-			id: attempt.id.to_string(),
-			action_id: action
-				.as_ref()
-				.filter(|action| action.status != name(&ActionDefinitionStatus::Private))
-				.map(|action| action.id.to_string()),
-			action_title: action.map(|action| action.title).unwrap_or_default(),
-			status,
-			appeal,
-			started_at: Some(attempt.started_at.to_rfc3339()),
-			no_reward: (status == AttemptStatus::Verified)
-				.then(|| no_reward(attempt.reward_outcome.as_deref()))
-				.flatten(),
-		});
+		rows.push(progress::attempt_row(cx.db(), &attempt, action.as_ref()).await?);
 	}
 	Ok(rows)
-}
-
-/// Why a verified attempt won nothing, from what [`reserve_reward`] stored.
-fn no_reward(outcome: Option<&str>) -> Option<NoReward> {
-	match outcome {
-		Some(POOL_EMPTY) => Some(NoReward::AllTaken),
-		Some(ACCOUNT_LIMIT) => Some(NoReward::AccountLimit),
-		Some(POOL_CLOSED) => Some(NoReward::Ended),
-		_ => None,
-	}
 }
 
 /// Opens, or returns, the signed-in person's attempt at a live action for
@@ -201,16 +161,7 @@ pub async fn begin_attempt(cx: &rpc::MutationCx, action_id: String) -> rpc::Resu
 		super::external::confirming_app(cx.tx(), &action, &requirements).await?;
 	}
 	let period_key = period_key(&action, now);
-	let attempt = match Attempt::query()
-		.filter(|row| {
-			row.action_id.eq(action.id)
-				& row.participant_id.eq(participant)
-				& row.period_key.eq(period_key.clone())
-		})
-		.first(cx.tx())
-		.await
-		.map_err(db)?
-	{
+	let attempt = match progress::current_attempt(cx.tx(), participant, &action, now).await? {
 		Some(attempt) => attempt,
 		None => NewAttempt {
 			action_id: action.id,
@@ -1665,14 +1616,14 @@ pub async fn complete_attempt(
 			cx.enqueue(crate::jobs::LineUpRecordings {}).await?;
 		}
 	}
+	let action = ActionRow::query()
+		.filter(|row| row.id.eq(attempt.action_id))
+		.first(cx.tx())
+		.await
+		.map_err(db)?
+		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
+	let requirements = requirements(&action)?;
 	let next_requirement_id = if status == AttemptStatus::CollectingEvidence {
-		let action = ActionRow::query()
-			.filter(|row| row.id.eq(attempt.action_id))
-			.first(cx.tx())
-			.await
-			.map_err(db)?
-			.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-		let requirements = requirements(&action)?;
 		first_unfinished_required(cx.tx(), backend, &attempt, &requirements)
 			.await?
 			.map(|requirement| requirement.id.to_string())
@@ -1682,6 +1633,8 @@ pub async fn complete_attempt(
 	Ok(AttemptOutcome {
 		status,
 		next_requirement_id,
+		reason: progress::reason(cx.tx(), &attempt, &requirements).await?,
+		no_reward: progress::no_reward(&attempt),
 	})
 }
 
@@ -1999,9 +1952,9 @@ pub(super) async fn proof_received_at(
 }
 
 /// Stored outcomes of an attempt that won no payout.
-const POOL_EMPTY: &str = "pool_empty";
-const ACCOUNT_LIMIT: &str = "account_limit";
-const POOL_CLOSED: &str = "pool_closed";
+pub(super) const POOL_EMPTY: &str = "pool_empty";
+pub(super) const ACCOUNT_LIMIT: &str = "account_limit";
+pub(super) const POOL_CLOSED: &str = "pool_closed";
 
 /// Reserves the payout index a verified attempt earned, in this transaction,
 /// under the pool row `verily_rewards` updates. A retry gets the same index.
@@ -2206,17 +2159,27 @@ async fn first_unfinished_required<'a>(
 		.iter()
 		.filter(|requirement| requirement.is_required)
 	{
-		let Some(evidence) = evidence_for(connection, attempt, requirement).await? else {
-			return Ok(Some(requirement));
-		};
-		if stored_window(connection, backend, attempt, &evidence, now)
-			.await?
-			.is_some_and(|(_, stored)| stored.needs_signature)
-		{
+		if !is_finished(connection, backend, attempt, requirement, now).await? {
 			return Ok(Some(requirement));
 		}
 	}
 	Ok(None)
+}
+
+/// Whether the server has this proof and no longer waits for its signature.
+pub(super) async fn is_finished(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	requirement: &ActionRequirementView,
+	now: DateTime<Utc>,
+) -> rpc::Result<bool> {
+	let Some(evidence) = evidence_for(connection, attempt, requirement).await? else {
+		return Ok(false);
+	};
+	Ok(!stored_window(connection, backend, attempt, &evidence, now)
+		.await?
+		.is_some_and(|(_, stored)| stored.needs_signature))
 }
 
 /// A word that is live, or the one proof is bound to; otherwise a new word
@@ -2466,20 +2429,6 @@ pub(super) const fn is_media(kind: ActionRequirementKind) -> bool {
 		kind,
 		ActionRequirementKind::Photo | ActionRequirementKind::Video | ActionRequirementKind::Audio
 	)
-}
-
-/// `once`, or the action's IANA time-zone day for a daily action (falling back to UTC).
-pub(super) fn period_key(action: &ActionRow, now: DateTime<Utc>) -> String {
-	match serde_json::from_value(serde_json::Value::String(action.recurrence.clone())) {
-		Ok(ActionRecurrence::Daily) => {
-			if let Ok(tz) = action.time_zone.parse::<chrono_tz::Tz>() {
-				now.with_timezone(&tz).format("%Y-%m-%d").to_string()
-			} else {
-				now.format("%Y-%m-%d").to_string()
-			}
-		}
-		_ => "once".to_owned(),
-	}
 }
 
 fn op_error(error: &OpError) -> rpc::Error {
