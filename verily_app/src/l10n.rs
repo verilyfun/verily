@@ -2727,6 +2727,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Edit action`
 	fn editor_edit_title(&self) -> &'static str;
+	/// Shown when publishing stops because an escrow with other terms than the draft's was opened for its reward. The draft can't be changed or funded any more.
+	///
+	/// `This action can't be published, because the escrow for its reward doesn't match. Start a new action instead.`
+	fn editor_escrow_mismatch(&self) -> &'static str;
 	/// Validation message for an empty required field.
 	///
 	/// `Fill this in.`
@@ -8372,6 +8376,9 @@ impl Messages for En {
 	}
 	fn editor_edit_title(&self) -> &'static str {
 		"Edit action"
+	}
+	fn editor_escrow_mismatch(&self) -> &'static str {
+		"This action can't be published, because the escrow for its reward doesn't match. Start a new action instead."
 	}
 	fn editor_field_required(&self) -> &'static str {
 		"Fill this in."

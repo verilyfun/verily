@@ -113,6 +113,10 @@ impl Funding {
 		matches!(self.progress.get(), Progress::Checking { .. })
 	}
 
+	pub fn is_mismatched(&self) -> bool {
+		self.progress.get() == Progress::Mismatch
+	}
+
 	/// Checks a draft that was already waiting for its escrow when it opened.
 	pub fn resume(&self, action_id: &str) {
 		if self.schedule.funding.get() == DraftFunding::AwaitingFunding
@@ -583,6 +587,19 @@ mod tests {
 			wait(&mut screen, 600);
 			assert!(asked().is_empty());
 		}
+	}
+
+	#[test]
+	fn publishing_beside_an_escrow_that_does_not_match_never_asks_to_fund_it() {
+		let l10n = L10n::new(&[]);
+		server(&["escrowMismatch"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::AwaitingFunding));
+		screen.settle();
+		assert_eq!(screen.shows(l10n.funding_mismatch()), 1);
+		screen.press(PUBLISH);
+		assert_eq!(screen.shows(l10n.editor_escrow_mismatch()), 1);
+		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
+		assert_eq!(screen.shows("Publish now"), 0);
 	}
 
 	#[test]

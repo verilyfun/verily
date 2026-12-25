@@ -1150,6 +1150,10 @@
   "@editorFundFirst": {
     "description": "Shown when publishing stops because the reward is not funded."
   },
+  "editorEscrowMismatch": "This action can't be published, because the escrow for its reward doesn't match. Start a new action instead.",
+  "@editorEscrowMismatch": {
+    "description": "Shown when publishing stops because an escrow with other terms than the draft's was opened for its reward. The draft can't be changed or funded any more."
+  },
   "editorStatusDraft": "Draft",
   "@editorStatusDraft": {
     "description": "Action status: draft."

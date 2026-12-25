@@ -476,6 +476,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		)
 	} else if status.get().is_draft() {
 		let checking = funding.is_checking();
+		let mismatched = funding.is_mismatched();
 		View()
 			.class(theme::ROW)
 			.child(
@@ -518,6 +519,9 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 							}
 							_ if checking => {
 								notice.set(l10n.escrow_checking().to_owned());
+							}
+							_ if mismatched => {
+								notice.set(l10n.editor_escrow_mismatch().to_owned());
 							}
 							_ if unfunded() => {
 								notice.set(l10n.editor_fund_first().to_owned());
