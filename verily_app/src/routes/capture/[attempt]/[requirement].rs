@@ -23,7 +23,10 @@ use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
 use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::QueryScope;
+use leptoskit::query::Retry;
 use leptoskit::query::now_ms;
+use leptoskit::query::use_query;
 use leptoskit::query::use_query_client;
 use leptoskit::query::use_query_with;
 use leptoskit::reactive::Executor;
@@ -32,7 +35,6 @@ use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 use verily_shared::ActionMovementKind;
 
@@ -46,6 +48,7 @@ use crate::host::PlaceFault;
 use crate::host::SigningFault;
 use crate::host::StopFault;
 use crate::host::coaching::{self, Counter, Target};
+use crate::host::loudness;
 use crate::host::measuring::{self, COUNTDOWN_SECONDS, Miss, STEP_BACK_SECONDS, Stage};
 use crate::host::recording::{self, Clock, Length};
 use crate::l10n::use_l10n;
@@ -58,6 +61,8 @@ use crate::model::PlaceCheck;
 use crate::model::PlaceRetry;
 use crate::model::ProofKind;
 use crate::model::ProofReceipt;
+use crate::model::RecordingLimits;
+use crate::model::SpokenWord;
 use crate::model::StoredProof;
 use crate::movement::{MovementCue, is_ball_skill};
 use crate::ops::BeginCapture;
@@ -110,8 +115,8 @@ enum Phase {
 	NoLocation(LocationFault),
 	/// The place check didn't count, and there may be another.
 	CheckAgain(PlaceRetry),
-	/// The recording ended when the person left the app, and nothing is left
-	/// of it.
+	/// The recording ended when the person left the app or its screen, and
+	/// nothing is left of it.
 	Interrupted,
 	Failed,
 	/// The server can't take this photo or recording.
@@ -326,6 +331,26 @@ fn MovingPanel(stage: RwSignal<Stage>, prepare: String) -> Element {
 		)
 }
 
+/// How loud the sound is: marks that light up from the left. The recording's
+/// clock says the rest to somebody who can't see them.
+#[component]
+fn SoundMeter(level: RwSignal<u8>) -> Element {
+	let marks = (1..=loudness::MARKS).map(|mark| {
+		View()
+			.test_id("sound-mark")
+			.class(format!(
+				"w-2 h-5 rounded-full {}",
+				verily_ink::tone_class("bg", verily_ink::CHALK)
+			))
+			.bind_opacity(move || if level.get() >= mark { 1.0 } else { 0.25 })
+	});
+	View()
+		.test_id("sound-level")
+		.aria_hidden(true)
+		.class("flex-row items-center justify-center gap-1 pt-3")
+		.children(marks)
+}
+
 /// Why a movement wasn't sent, and what to do differently.
 #[component]
 fn MissNote(miss: Miss) -> Element {
@@ -426,20 +451,32 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let stage = remember(&format!("{key}.stage"), || {
 		Stage::Countdown(COUNTDOWN_SECONDS)
 	});
+	// Changes even more often.
+	let sound_level = remember(&format!("{key}.sound_level"), || 0_u8);
 	let opened_ms = remember(&format!("{key}.opened"), || 0_u64);
+	let camera = remember(&format!("{key}.camera"), || None::<host::Camera>);
 	let clock = Clock {
 		seconds: remember(&format!("{key}.seconds"), || 0),
 		length: remember(&format!("{key}.length"), || Length::TooShort),
 	};
 	let qr_code = remember(&format!("{key}.qr_code"), String::new);
-	let spoken = use_rpc_query({
+	let spoken = use_query(spoken_word(), {
 		let attempt_id = attempt_id.clone();
 		let requirement_id = requirement_id.clone();
-		move || IssueSpokenChallenge {
-			attempt_id: attempt_id.clone(),
-			requirement_id: requirement_id.clone(),
+		move || {
+			Args::new(IssueSpokenChallenge {
+				attempt_id: attempt_id.clone(),
+				requirement_id: requirement_id.clone(),
+			})
 		}
 	});
+	if phase.get() == Phase::Ready && spoken.error().is_some_and(|error| is_closed(&error)) {
+		return outcome_page(
+			route,
+			navigation,
+			latest_outcome(&attempt_id, sent_before()),
+		);
+	}
 
 	// A phase or window write can tear down this render synchronously. The
 	// buttons and every subsequent callback need the same session-owned handles.
@@ -646,23 +683,28 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
-	let measure_movement = move |window: CaptureWindow, navigation: Navigation| async move {
+	// The screen changes before the countdown is on its way, so that a second
+	// tap finds nothing to press.
+	let measure_movement = move |window: CaptureWindow, navigation: Navigation| {
 		let expected = capture_route(&window);
 		stage.set(Stage::Countdown(COUNTDOWN_SECONDS));
 		phase.set(Phase::Moving);
-		let here = || phase.try_get() == Some(Phase::Moving) && navigation.current() == expected;
-		let show = move |next| stage.set(next);
-		match measuring::run(&window, here, show, host::capture_motion_trace).await {
-			Some(Ok(trace_json)) => {
-				phase.set(Phase::Working);
-				submit_motion.mutate(SubmitMotionProof {
-					attempt_id: window.attempt_id,
-					requirement_id: window.requirement_id,
-					trace_json,
-				});
+		async move {
+			let here =
+				|| phase.try_get() == Some(Phase::Moving) && navigation.current() == expected;
+			let show = move |next| stage.set(next);
+			match measuring::run(&window, here, show, host::capture_motion_trace).await {
+				Some(Ok(trace_json)) => {
+					phase.set(Phase::Working);
+					submit_motion.mutate(SubmitMotionProof {
+						attempt_id: window.attempt_id,
+						requirement_id: window.requirement_id,
+						trace_json,
+					});
+				}
+				Some(Err(miss)) => phase.set(Phase::Missed(miss)),
+				None => phase.set(Phase::Ready),
 			}
-			Some(Err(miss)) => phase.set(Phase::Missed(miss)),
-			None => phase.set(Phase::Ready),
 		}
 	};
 
@@ -679,6 +721,10 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
+	let camera_for = move |target| {
+		let chosen = camera.try_get().flatten();
+		chosen.unwrap_or(crate::camera::usual(target))
+	};
 	let retry_navigation = navigation.clone();
 	let capture_navigation = navigation.clone();
 	let begin = mutation(
@@ -703,8 +749,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						phase.set(Phase::Failed);
 						return;
 					}
-					let expected = capture_route(&window);
-					if navigation.current() != expected {
+					let open = {
+						let (navigation, screen) = (navigation.clone(), capture_route(&window));
+						move || navigation.current() == screen
+					};
+					if !open() {
 						phase.set(Phase::Ready);
 						return;
 					}
@@ -720,6 +769,25 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						}
 						return;
 					}
+					if matches!(
+						window.kind,
+						ProofKind::Photo
+							| ProofKind::Video
+							| ProofKind::Audio
+							| ProofKind::VenueCode
+							| ProofKind::Movement
+					) {
+						if let Err(fault) = host::prepare_capture(&window).await {
+							phase.set(fault.into());
+							return;
+						}
+						// Nothing opens the camera or the microphone after the
+						// person left.
+						if !open() {
+							phase.set(Phase::Ready);
+							return;
+						}
+					}
 					match window.kind {
 						ProofKind::VenueCode => match host::scan_venue_qr(&window).await {
 							Ok(code) => {
@@ -731,13 +799,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							}
 							Err(fault) => phase.set(fault.into()),
 						},
-						ProofKind::Movement => {
-							if let Err(fault) = host::prepare_capture(&window).await {
-								phase.set(fault.into());
-								return;
-							}
-							measure_movement(window, navigation).await;
-						}
+						ProofKind::Movement => measure_movement(window, navigation).await,
 						ProofKind::Presence => match host::capture_location_fix(&window).await {
 							Ok(fix) => {
 								submit_location.mutate(SubmitLocationProof {
@@ -754,18 +816,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							Err(PlaceFault::Location(fault)) => phase.set(Phase::NoLocation(fault)),
 						},
 						ProofKind::Video | ProofKind::Audio => {
-							if let Err(fault) = host::prepare_capture(&window).await {
-								phase.set(fault.into());
-								return;
-							}
 							let target = Target::from_window(&window);
 							if target.is_some() {
 								stage.set(Stage::Countdown(STEP_BACK_SECONDS));
 								phase.set(Phase::SteppingBack);
-								let here = || {
-									phase.try_get() == Some(Phase::SteppingBack)
-										&& navigation.current() == expected
-								};
+								let here =
+									|| phase.try_get() == Some(Phase::SteppingBack) && open();
 								let show = |next| stage.set(next);
 								if !measuring::count_down(STEP_BACK_SECONDS, &here, &show).await {
 									phase.set(Phase::Ready);
@@ -773,50 +829,94 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 								}
 								phase.set(Phase::Working);
 							}
-							match host::start_recording(&window).await {
+							match host::start_recording(&window, camera_for(target)).await {
 								Ok(()) => {
 									counter.set(Counter::Loading);
 									phase.set(Phase::Recording);
 									let limits = recording::limits(&window);
-									let recording = move || {
-										phase.try_get() == Some(Phase::Recording)
-											&& active_window
-												.try_get()
-												.flatten()
-												.is_some_and(|w| w.challenge == window.challenge)
+									let recording = {
+										let challenge = window.challenge.clone();
+										move || {
+											phase.try_get() == Some(Phase::Recording)
+												&& active_window
+													.try_get()
+													.flatten()
+													.is_some_and(|w| w.challenge == challenge)
+										}
 									};
 									clock.start(limits, recording.clone(), stop_recording);
+									host::stop_when_back(
+										window.kind,
+										recording.clone(),
+										stop_recording,
+									);
+									if window.kind == ProofKind::Audio {
+										Executor::spawn_local(loudness::watch(
+											recording.clone(),
+											move |level| sound_level.set(level),
+											host::sound_level,
+										));
+									}
 									if let Some(target) = target {
 										let reached = Cell::new(false);
 										let current = recording.clone();
 										coaching::start(
 											target,
-											move || current() && navigation.current() == expected,
-											move |next| {
-												counter.set(next);
-												if next.reached(target) && !reached.replace(true) {
-													clock.finish(recording.clone(), stop_recording);
+											{
+												let open = open.clone();
+												move || current() && open()
+											},
+											{
+												let recording = recording.clone();
+												move |next| {
+													counter.set(next);
+													if next.reached(target)
+														&& !reached.replace(true)
+													{
+														clock.finish(
+															recording.clone(),
+															stop_recording,
+														);
+													}
 												}
 											},
 										);
 									}
+									recording::watch_screen(recording, open, move || {
+										// Someone who comes back meanwhile waits for the
+										// phone to be done with it.
+										active_window.set(None);
+										phase.set(Phase::Working);
+										Executor::spawn_local(async move {
+											host::drop_recording(&window).await;
+											if phase.try_get() == Some(Phase::Working) {
+												phase.set(Phase::Interrupted);
+											}
+										});
+									});
 								}
 								Err(fault) => phase.set(fault.into()),
 							}
 						}
-						ProofKind::Photo => match host::capture_photo(&window).await {
-							Ok(media) => {
-								captured.set(Some(media));
-								phase.set(Phase::Review);
+						ProofKind::Photo => {
+							match host::capture_photo(&window, camera_for(None)).await {
+								Ok(media) => {
+									captured.set(Some(media));
+									phase.set(Phase::Review);
+								}
+								Err(fault) => phase.set(fault.into()),
 							}
-							Err(fault) => phase.set(fault.into()),
-						},
+						}
 						ProofKind::Note | ProofKind::App => phase.set(Phase::Failed),
 					}
 				}
 			})
-			.with_on_error(move |_| {
-				phase.set(Phase::Failed);
+			.with_on_error(move |args| {
+				phase.set(if is_closed(&args.error) {
+					Phase::Finished(sent_before())
+				} else {
+					Phase::Failed
+				});
 			}),
 	);
 
@@ -862,78 +962,63 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		_ if word.is_some() => l10n.capture_record_start(),
 		_ => l10n.action_start(),
 	};
-	chrome::Page::builder()
+	let filming = phase.get() == Phase::Recording
+		&& window
+			.as_ref()
+			.is_some_and(|window| window.kind == ProofKind::Video);
+	let top = match phase.get() {
+		Phase::Working => chrome::Loading(if stop_rec.is_pending() {
+			l10n.review_media_loading()
+		} else if window.as_ref().is_some_and(|w| w.stored.is_some()) {
+			l10n.capture_sending()
+		} else if window.is_none() {
+			l10n.capture_window_loading()
+		} else if submit_motion.is_pending() {
+			l10n.capture_motion_sending()
+		} else if begin.is_pending() {
+			l10n.attempt_status_collecting_evidence()
+		} else {
+			l10n.capture_sending()
+		}),
+		Phase::Recording => LivePanel(filming, clock, limits, sound_level),
+		Phase::Moving => MovingPanel(stage, l10n.capture_motion_countdown_body().to_owned()),
+		Phase::SteppingBack => MovingPanel(stage, l10n.movement_capture_step_back().to_owned()),
+		Phase::Review | Phase::PreviewFailed | Phase::Previewing => {
+			chrome::Heading(l10n.capture_review_title(), None)
+		}
+		Phase::Finished(outcome) => return outcome_page(route, navigation, outcome),
+		Phase::Ready
+		| Phase::PluginMissing
+		| Phase::AccessOff(_)
+		| Phase::NoLocation(_)
+		| Phase::CheckAgain(_)
+		| Phase::Interrupted
+		| Phase::Missed(_)
+		| Phase::Failed
+		| Phase::Refused(_)
+		| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
+	};
+	let stop = (phase.get() == Phase::Recording).then(|| {
+		chrome::Primary::builder()
+			.label(l10n.capture_record_stop())
+			.disabled(stop_rec.is_pending())
+			.on_press(stop_recording)
+			.seed(817)
+			.build()
+	});
+	let (around, top, stop_in_page) = if filming {
+		(Some((top, stop)), None, None)
+	} else {
+		(None, Some(top), stop)
+	};
+	let page = chrome::Page::builder()
 		.children(
 			Fragment::new()
-				.with(match phase.get() {
-					Phase::Working => chrome::Loading(if stop_rec.is_pending() {
-						l10n.review_media_loading()
-					} else if window.as_ref().is_some_and(|w| w.stored.is_some()) {
-						l10n.capture_sending()
-					} else if window.is_none() {
-						l10n.capture_window_loading()
-					} else if submit_motion.is_pending() {
-						l10n.capture_motion_sending()
-					} else if begin.is_pending() {
-						l10n.attempt_status_collecting_evidence()
-					} else {
-						l10n.capture_sending()
-					}),
-					Phase::Recording => View()
-						.class(format!(
-							"items-center rounded-xl {}",
-							verily_ink::tone_class("bg", verily_ink::NIGHT)
-						))
-						.child(
-							View()
-								.class("relative w-64 min-h-32 justify-center px-8 py-6")
-								.child(sketches::viewfinder(256.0, 128.0, 71))
-								.child(Text(l10n.capture_live()).class(format!(
-									"text-center {} {}",
-									theme::HEADLINE,
-									verily_ink::tone_class("text", verily_ink::CHALK)
-								)))
-								.children(limits.map(|limits| {
-									let limit = recording::clock_label(limits.max_seconds);
-									Element::text_from(move || {
-										l10n.capture_elapsed(
-											&recording::clock_label(clock.seconds.get()),
-											&limit,
-										)
-									})
-									.class(format!(
-										"text-center font-[var(--mono)] {} {}",
-										theme::LABEL,
-										verily_ink::tone_class("text", verily_ink::CHALK)
-									))
-								})),
-						),
-					Phase::Moving => {
-						MovingPanel(stage, l10n.capture_motion_countdown_body().to_owned())
-					}
-					Phase::SteppingBack => {
-						MovingPanel(stage, l10n.movement_capture_step_back().to_owned())
-					}
-					Phase::Review | Phase::PreviewFailed | Phase::Previewing => {
-						chrome::Heading(l10n.capture_review_title(), None)
-					}
-					Phase::Finished(outcome) => return outcome_page(route, navigation, outcome),
-					Phase::Ready
-					| Phase::PluginMissing
-					| Phase::AccessOff(_)
-					| Phase::NoLocation(_)
-					| Phase::CheckAgain(_)
-					| Phase::Interrupted
-					| Phase::Missed(_)
-					| Phase::Failed
-					| Phase::Refused(_)
-					| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
-				})
+				.with(top)
 				.with(
-					phase
-						.get()
-						.can_start()
-						.then(|| step::Step(route.attempt.clone(), route.requirement.clone())),
+					phase.get().can_start().then(|| {
+						step::Step(route.attempt.clone(), route.requirement.clone(), camera)
+					}),
 				)
 				.with(coaching)
 				// The step above says it before a try, and after one that failed.
@@ -1019,14 +1104,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							chrome::Muted(l10n.capture_minimum_hint(limits.min_seconds.into()))
 						}),
 				)
-				.with((phase.get() == Phase::Recording).then(|| {
-					chrome::Primary::builder()
-						.label(l10n.capture_record_stop())
-						.disabled(stop_rec.is_pending())
-						.on_press(stop_recording)
-						.seed(817)
-						.build()
-				}))
+				.with(stop_in_page)
 				.with((phase.get() == Phase::PluginMissing).then(|| {
 					chrome::Card(
 						801,
@@ -1293,7 +1371,76 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						.build()
 				})),
 		)
-		.build()
+		.build();
+	match around {
+		Some((beside, stop)) => around_picture(beside, page, stop),
+		None => page,
+	}
+}
+
+/// While a video records, the phone lays the camera's picture over the app: at
+/// the top right, 42% of the width and 38% of the height inside the safe area
+/// (`CameraViewfinder.kt` and `CameraPreview.swift`). So `beside` stays to its
+/// left, and the `page` scrolls below it. The margin at the bottom is as wide
+/// as the picture's gap at the top. `stop` stays below the page, in reach also
+/// on a small phone or one held sideways.
+fn around_picture(beside: Element, page: Element, stop: Option<Element>) -> Element {
+	View()
+		.class(theme::PANE)
+		.child(
+			View()
+				.class(format!("{} shrink-0 min-h-[38%] pt-3 mb-3", theme::COLUMN))
+				.child(View().class("w-1/2").child(beside)),
+		)
+		.child(page.test_id("capture-below-picture"))
+		.children(stop.map(|stop| {
+			View()
+				.class(format!("{} shrink-0 py-3", theme::COLUMN))
+				.child(stop)
+		}))
+}
+
+/// Says that the phone is recording, and for how long. The camera's picture
+/// takes the place of the drawn viewfinder while `filming`.
+#[component]
+fn LivePanel(
+	filming: bool,
+	clock: Clock,
+	limits: Option<RecordingLimits>,
+	sound_level: RwSignal<u8>,
+) -> Element {
+	let l10n = use_l10n();
+	let chalk = verily_ink::tone_class("text", verily_ink::CHALK);
+	View()
+		.test_id("capture-live")
+		.class(format!(
+			"items-center rounded-xl {}",
+			verily_ink::tone_class("bg", verily_ink::NIGHT)
+		))
+		.child(
+			View()
+				.class(if filming {
+					"w-full px-3 py-6"
+				} else {
+					"relative w-64 min-h-32 justify-center px-8 py-6"
+				})
+				.children((!filming).then(|| sketches::viewfinder(256.0, 128.0, 71)))
+				.child(
+					Text(l10n.capture_live())
+						.class(format!("text-center {} {chalk}", theme::HEADLINE,)),
+				)
+				.children(limits.map(|limits| {
+					let limit = recording::clock_label(limits.max_seconds);
+					Element::text_from(move || {
+						l10n.capture_elapsed(&recording::clock_label(clock.seconds.get()), &limit)
+					})
+					.class(format!(
+						"text-center font-[var(--mono)] {} {chalk}",
+						theme::LABEL,
+					))
+				}))
+				.children((!filming).then(|| SoundMeter(sound_level))),
+		)
 }
 
 /// What to do for one more repetition.
@@ -1432,6 +1579,30 @@ fn ResultCard(route: Capture, outcome: AttemptOutcome) -> Element {
 			.with(chrome::Body(body))
 			.with(payout),
 	)
+}
+
+/// The word to say, if the proof asks for one. A refusal is an answer, so
+/// asking again would only delay what it means for the page.
+fn spoken_word() -> QueryScope<Args<IssueSpokenChallenge>, Option<SpokenWord>, FnError> {
+	query_scope::<IssueSpokenChallenge>().with_retry(Retry::decide(|failures, error: &FnError| {
+		failures < 3 && !matches!(error, FnError::Invalid(_))
+	}))
+}
+
+/// Whether the attempt takes no more proof, because all of it was sent.
+fn is_closed(error: &FnError) -> bool {
+	error.message() == "attemptClosed"
+}
+
+/// The outcome of an attempt that was already closed when its capture screen
+/// opened, for example from an old link. The list of attempts knows more.
+fn sent_before() -> AttemptOutcome {
+	AttemptOutcome {
+		status: AttemptStatus::Verifying,
+		next_requirement_id: None,
+		reason: None,
+		no_reward: None,
+	}
 }
 
 /// Follows an automatic check to its answer, so that a person who waits on
@@ -1745,7 +1916,7 @@ mod tests {
 					requirement_id: "milestone2".into(),
 				}
 				.into(),
-				Some(crate::model::SpokenWord {
+				Some(SpokenWord {
 					word: "pebble".into(),
 				}),
 			);
@@ -2043,7 +2214,7 @@ mod tests {
 					requirement_id: requirement.into(),
 				}
 				.into(),
-				Some(crate::model::SpokenWord { word: word.into() }),
+				Some(SpokenWord { word: word.into() }),
 			);
 		}
 		let route = Capture {
@@ -2117,6 +2288,65 @@ mod tests {
 				.unwrap();
 			assert_eq!(navigation.current(), destination);
 		}
+	}
+
+	/// The capture screen of an attempt that a server answers with `code` for.
+	/// The person's own list says that a reviewer has it.
+	fn refused(code: &'static str) -> WidgetTester {
+		crate::test_runtime::set_clock(1_000);
+		crate::test_runtime::install();
+		// As in the app, so that opening the page doesn't ask the real server.
+		let client = QueryClient::new()
+			.with_defaults(leptoskit::query::QueryDefaults::new().with_retry_on_mount(false));
+		client.set_query_data(
+			&query_scope::<ListMyAttempts>(),
+			ListMyAttempts {}.into(),
+			vec![AttemptRow {
+				id: "attempt".into(),
+				action_title: "Clap".into(),
+				status: AttemptStatus::PendingReview,
+				appeal: crate::model::AppealStatus::Unavailable,
+				action_id: None,
+				started_at: None,
+				reason: None,
+				no_reward: None,
+			}],
+		);
+		let answer = move |_: Args<IssueSpokenChallenge>| {
+			std::future::ready(Err::<Option<SpokenWord>, _>(FnError::Invalid(code.into())))
+		};
+		let server = QueryScope::new(answer)
+			.with_name(spoken_word().name())
+			.with_options(spoken_word().options().clone());
+		let asked = client.clone();
+		Executor::spawn_local(async move {
+			let read = IssueSpokenChallenge {
+				attempt_id: "attempt".into(),
+				requirement_id: "photo".into(),
+			};
+			asked.prefetch_query(&server, read.into()).await;
+		});
+		crate::test_runtime::settle();
+		let store = crate::state::Store::default();
+		let (mut ui, _) = render_capture(&store, &client, Phase::Ready, "photo", None, None);
+		crate::test_runtime::settle();
+		ui.pump();
+		ui
+	}
+
+	#[test]
+	fn proof_that_was_already_sent_shows_where_it_stands() {
+		let start = Finder::aria_role(AriaRole::Button, "Start");
+		let ui = refused("attemptClosed");
+		assert!(
+			ui.find(&Finder::text("With a reviewer")).is_ok(),
+			"{}",
+			ui.tree()
+		);
+		assert!(ui.find_all(&start).is_empty());
+		// Any other refusal says nothing about the attempt.
+		let ui = refused("actionUnavailable");
+		assert!(ui.find(&start).is_ok(), "{}", ui.tree());
 	}
 
 	#[test]
@@ -2386,6 +2616,11 @@ mod tests {
 			tester
 				.tap(&Finder::aria_role(AriaRole::Button, "Try again"))
 				.unwrap();
+			assert_eq!(
+				phase.get_untracked() == Phase::Moving,
+				reused,
+				"a second tap must not start another countdown"
+			);
 			crate::test_runtime::advance(Duration::ZERO);
 			let opened = client.mutation_states(&mutation_scope::<BeginCapture>());
 			assert_eq!(opened.is_empty(), reused, "after {minutes} minutes");
@@ -2506,6 +2741,7 @@ mod tests {
 	/// App, or put the phone down in between.
 	#[test]
 	fn the_step_is_said_before_capturing_and_goes_once_it_starts() {
+		crate::test_runtime::install();
 		let step = |phase: Phase, movement: Option<&str>| {
 			let client = QueryClient::new();
 			client.set_query_data(
@@ -2559,6 +2795,64 @@ mod tests {
 	}
 
 	#[test]
+	fn the_person_picks_the_camera_before_a_photo_or_video() {
+		use host::Camera;
+		crate::test_runtime::install();
+		for (kind, movement, usual) in [
+			(ProofKind::Photo, None, Some("Back camera")),
+			(ProofKind::Video, None, Some("Back camera")),
+			(ProofKind::Video, Some("squats"), Some("Front camera")),
+			(ProofKind::Audio, None, None),
+			(ProofKind::Movement, None, None),
+		] {
+			let client = QueryClient::new();
+			client.set_query_data(
+				&query_scope::<GetProofStep>(),
+				GetProofStep {
+					attempt_id: "attempt".into(),
+					requirement_id: "step".into(),
+				}
+				.into(),
+				ProofNeed {
+					id: "step".into(),
+					kind,
+					title: "Down by the river".into(),
+					live: true,
+					instructions: None,
+					sent: false,
+					movement_kind: movement.map(ToOwned::to_owned),
+					target_repetitions: movement.map(|_| 10),
+					motion: None,
+				},
+			);
+			let store = crate::state::Store::default();
+			let (mut ui, _) = render_capture(&store, &client, Phase::Ready, "step", None, None);
+			let chosen = |ui: &WidgetTester| {
+				let lines = ui.semantics();
+				["Back camera", "Front camera"]
+					.into_iter()
+					.filter(|label| {
+						lines
+							.lines()
+							.any(|line| line.contains(label) && line.contains("[pressed=true]"))
+					})
+					.collect::<Vec<_>>()
+			};
+			assert_eq!(chosen(&ui), Vec::from_iter(usual), "{kind:?} {movement:?}");
+			let Some(usual) = usual else { continue };
+			let (other, camera) = if usual == "Back camera" {
+				("Front camera", Camera::Front)
+			} else {
+				("Back camera", Camera::Back)
+			};
+			ui.tap(&Finder::aria_role(AriaRole::Button, other)).unwrap();
+			assert_eq!(chosen(&ui), [other]);
+			let picked = store.signal("capture.attempt.step.camera", || None::<Camera>);
+			assert_eq!(picked.get_untracked(), Some(camera));
+		}
+	}
+
+	#[test]
 	fn the_coach_says_where_the_phone_goes_until_a_repetition_can_count() {
 		let counting = |cue| Counter::Counting {
 			count: 0,
@@ -2587,6 +2881,66 @@ mod tests {
 				helps,
 				"{counter:?}"
 			);
+		}
+	}
+
+	#[test]
+	fn the_camera_picture_covers_nothing_while_a_video_records() {
+		let mut window = stored_window(false);
+		window.stored = None;
+		window.kind = ProofKind::Video;
+		window.spoken_word = Some("anchor".into());
+		window.movement_kind = Some("squats".into());
+		window.target_repetitions = Some(10);
+		window.recording = Some(RecordingLimits {
+			min_seconds: 60,
+			max_seconds: 300,
+		});
+		let (mut tester, _) = capture_screen(Phase::Recording, "video", Some(window), None);
+		let clock = Finder::text("0:00 of 5:00");
+		for (width, height) in [(320.0, 568.0), (390.0, 844.0), (1024.0, 1366.0)] {
+			tester.resize(width, height).unwrap();
+			tester.pump();
+			// Where both phones put the picture.
+			let left = width * 0.58 - 16.0;
+			let bottom = 12.0 + height * 0.38;
+			for shown in [
+				Finder::test_id("capture-live"),
+				clock.clone(),
+				Finder::test_id("movement-coach"),
+				Finder::text("Say “anchor”"),
+				Finder::aria_role(AriaRole::Button, "Stop recording"),
+			] {
+				let frame = tester.find(&shown).unwrap().frame;
+				assert!(frame.width > 0.0 && frame.height > 0.0, "{frame:?}");
+				assert!(
+					frame.x + frame.width <= left || frame.y >= bottom,
+					"{shown:?} at {frame:?} on {width} × {height}"
+				);
+			}
+			// Nothing scrolls up behind it either.
+			let page = tester
+				.find(&Finder::test_id("capture-below-picture"))
+				.unwrap();
+			assert!(page.frame.y >= bottom - 0.1, "{:?}", page.frame);
+			let (live, line) = (
+				tester.find(&Finder::test_id("capture-live")).unwrap().frame,
+				tester.find(&clock).unwrap().frame,
+			);
+			assert!(line.x >= live.x && line.x + line.width <= live.x + live.width);
+		}
+		// Held sideways there is little room, but Stop never has to be looked for.
+		let stop = Finder::aria_role(AriaRole::Button, "Stop recording");
+		for (width, height) in [(568.0, 320.0), (844.0, 390.0)] {
+			tester.resize(width, height).unwrap();
+			tester.pump();
+			let frame = tester.find(&stop).unwrap().frame;
+			assert!(frame.y >= 12.0 + height * 0.38, "{frame:?}");
+			assert!(frame.y + frame.height <= height, "{frame:?}");
+			let page = tester
+				.find(&Finder::test_id("capture-below-picture"))
+				.unwrap();
+			assert!(page.frame.height >= 80.0, "{:?}", page.frame);
 		}
 	}
 
@@ -2696,6 +3050,41 @@ mod tests {
 		tester.pump();
 		assert!(tester.find(&Finder::text("1:05 of 1:30")).is_ok());
 		assert!(tester.find_all(&hint).is_empty());
+	}
+
+	#[test]
+	fn a_sound_recording_shows_that_the_phone_hears_it() {
+		let store = crate::state::Store::default();
+		let client = QueryClient::new();
+		let window = sound_window();
+		let level = store.signal("capture.attempt.sound.sound_level", || 0_u8);
+		let (mut tester, _) = render_capture(
+			&store,
+			&client,
+			Phase::Recording,
+			"sound",
+			Some(window),
+			None,
+		);
+		let lit = |tester: &WidgetTester| {
+			let marks = tester.find_all(&Finder::test_id("sound-mark"));
+			assert_eq!(marks.len(), usize::from(loudness::MARKS));
+			let lit = |mark: &leptoskit_testing::Widget| mark.props.opacity == Some(1.0);
+			assert!(marks.is_sorted_by_key(|mark| !lit(mark)));
+			marks.into_iter().filter(lit).count()
+		};
+		assert_eq!(lit(&tester), 0);
+		for loud in [7, loudness::MARKS, 0] {
+			level.set(loud);
+			tester.pump();
+			assert_eq!(lit(&tester), usize::from(loud));
+		}
+		// A video shows the scene itself.
+		let mut window = sound_window();
+		window.kind = ProofKind::Video;
+		window.requirement_id = "video".into();
+		let (tester, _) = capture_screen(Phase::Recording, "video", Some(window), None);
+		assert!(tester.find_all(&Finder::test_id("sound-level")).is_empty());
 	}
 
 	#[test]
@@ -3004,6 +3393,7 @@ mod tests {
 
 	#[test]
 	fn a_win_is_shown_with_the_result() {
+		crate::test_runtime::install();
 		let client = QueryClient::new();
 		client.set_query_data(
 			&query_scope::<ListMyPayouts>(),

@@ -3645,10 +3645,6 @@
   "@captureClose": {
     "description": "Tooltip of the button that leaves a capture without sending anything."
   },
-  "captureFlipCamera": "Switch camera",
-  "@captureFlipCamera": {
-    "description": "Tooltip of the button that switches between front and back cameras."
-  },
   "captureLive": "Live",
   "@captureLive": {
     "description": "Label on the camera viewfinder: proof is captured live, never uploaded."
@@ -3744,6 +3740,14 @@
         "type": "String"
       }
     }
+  },
+  "captureCameraBack": "Back camera",
+  "@captureCameraBack": {
+    "description": "A choice before taking a photo or filming: the camera on the back of the phone."
+  },
+  "captureCameraFront": "Front camera",
+  "@captureCameraFront": {
+    "description": "A choice before taking a photo or filming: the camera beside the screen."
   },
   "captureCameraPermissionTitle": "Camera access is off",
   "@captureCameraPermissionTitle": {
