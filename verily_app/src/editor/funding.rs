@@ -308,7 +308,13 @@ impl Funding {
 				Progress::Checking { landed: false } => Some(l10n.escrow_checking()),
 				_ => None,
 			};
-			self.notice.get().into_iter().chain(checking).collect()
+			let notice =
+				if checking.is_none() && self.schedule.funding.get() == DraftFunding::Locked {
+					Some(l10n.hub_reward_funded())
+				} else {
+					self.notice.get()
+				};
+			notice.into_iter().chain(checking).collect()
 		};
 		let unfunded = rewarded && !self.schedule.funding.get().was_funded();
 		let buttons = draft.filter(|_| unfunded).map(|(action_id, revision)| {
@@ -976,6 +982,28 @@ mod tests {
 		wait(&mut screen, 3_600);
 		assert_eq!(asked().len(), 1);
 		assert_eq!(screen.shows(L10n::new(&[]).hub_reward_funded()), 0);
+	}
+
+	#[test]
+	fn a_funded_draft_says_so_whenever_it_is_opened() {
+		let funded = "Your reward is in escrow.";
+		for (funding, says) in [
+			(DraftFunding::Editable, 0),
+			(DraftFunding::Locked, 1),
+			(DraftFunding::Ended, 0),
+		] {
+			let mut screen = Screen::editing(rewarded(funding));
+			screen.settle();
+			assert_eq!(screen.shows(funded), says, "{funding:?}");
+		}
+
+		// It was funded on her phone after this page asked for that.
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		screen.press(PUBLISH);
+		let first = L10n::new(&[]).editor_fund_first();
+		assert_eq!([screen.shows(funded), screen.shows(first)], [0, 1]);
+		server_says(&mut screen, DraftFunding::Locked);
+		assert_eq!([screen.shows(funded), screen.shows(first)], [1, 0]);
 	}
 
 	const NOTHING_SENT: &str = "This draft was changed somewhere else, so no money was sent.";

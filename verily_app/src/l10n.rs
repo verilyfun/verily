@@ -3271,9 +3271,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Nothing matches that`
 	fn editor_quick_check_no_matches(&self) -> &'static str;
-	/// Note in the quick-check settings: the phone's result never decides.
+	/// Note in the quick-check settings: the check runs on the server, after capture.
 	///
-	/// `People see live guidance while they capture. Verily checks the proof again itself before it counts.`
+	/// `Verily checks the proof once it's sent, so nothing guides people while they capture.`
 	fn editor_quick_check_note(&self) -> &'static str;
 	/// Label of the button that picks which thing to look for.
 	///
@@ -8840,7 +8840,7 @@ impl Messages for En {
 		"Nothing matches that"
 	}
 	fn editor_quick_check_note(&self) -> &'static str {
-		"People see live guidance while they capture. Verily checks the proof again itself before it counts."
+		"Verily checks the proof once it's sent, so nothing guides people while they capture."
 	}
 	fn editor_quick_check_object_label(&self) -> &'static str {
 		"Thing"

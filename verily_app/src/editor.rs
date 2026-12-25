@@ -209,7 +209,12 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 				.as_ref()
 				.is_some_and(|terms| terms.funding != schedule.funding.get())
 		{
-			if shown.is_some() && shown != loaded.revision {
+			// Nothing asks for the funding once it's there.
+			let funded = loaded
+				.schedule
+				.as_ref()
+				.is_some_and(|terms| terms.funding == DraftFunding::Locked);
+			if shown.is_some() && (shown != loaded.revision || funded) {
 				notice.set(if status::can_edit(&loaded) {
 					l10n.editor_newer_shown().to_owned()
 				} else {
@@ -477,71 +482,71 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	} else if status.get().is_draft() {
 		let checking = funding.is_checking();
 		let mismatched = funding.is_mismatched();
+		let save_off = schedule.locked() || pin.locating() || save.is_pending();
+		let on_save = move || {
+			notice.set(String::new());
+			match compose(true) {
+				Ok(draft) => {
+					problems.show(Vec::new());
+					save.mutate(SaveAction { draft });
+				}
+				Err(found) => problems.show(found),
+			}
+		};
+		let publish_off = publishing
+			|| save.is_pending()
+			|| pin.locating()
+			|| schedule.pending.get()
+			|| saved_id.get().is_none();
+		// Once funding starts, what's here is what was saved.
+		let on_publish = move || {
+			notice.set(String::new());
+			problems.show(Vec::new());
+			match compose(false) {
+				Err(found) if !schedule.locked() => problems.show(found),
+				Ok(draft) if !schedule.locked() && !saved_form.matches(&draft) => {
+					notice.set(l10n.editor_save_before_publishing().to_owned());
+				}
+				_ if checking => {
+					notice.set(l10n.escrow_checking().to_owned());
+				}
+				_ if mismatched => {
+					notice.set(l10n.editor_escrow_mismatch().to_owned());
+				}
+				_ if unfunded() && schedule.has_ended() => {
+					let why = if schedule.locked() {
+						l10n.editor_reward_waiting()
+					} else {
+						l10n.editor_reward_end_passed()
+					};
+					notice.set(why.to_owned());
+				}
+				_ if unfunded() => {
+					notice.set(l10n.editor_fund_first().to_owned());
+					// It may have been funded elsewhere since this was read.
+					existing.refetch();
+				}
+				_ => ask(),
+			}
+		};
+		// A funded draft has nothing left to save, so publishing comes next. The
+		// buttons keep their places, and with them the keyboard's focus.
+		let (saving, going_live) = (l10n.editor_save(), l10n.editor_publish());
+		let main = |button| View().class("grow shrink basis-36 min-w-0").child(button);
+		let other = |button| View().class("min-w-0 max-w-full").child(button);
 		View()
 			.class(theme::ROW)
-			.child(
-				View().class("grow shrink basis-36 min-w-0").child(
-					chrome::Primary::builder()
-						.label(l10n.editor_save())
-						.disabled(schedule.locked() || pin.locating() || save.is_pending())
-						.on_press(move || {
-							notice.set(String::new());
-							match compose(true) {
-								Ok(draft) => {
-									problems.show(Vec::new());
-									save.mutate(SaveAction { draft });
-								}
-								Err(found) => problems.show(found),
-							}
-						})
-						.seed(223)
-						.build(),
-				),
-			)
-			.child(
-				chrome::Quiet::builder()
-					.label(l10n.editor_publish())
-					.disabled(
-						publishing
-							|| save.is_pending()
-							|| pin.locating()
-							|| schedule.pending.get()
-							|| saved_id.get().is_none(),
-					)
-					// Once funding starts, what's here is what was saved.
-					.on_press(move || {
-						notice.set(String::new());
-						problems.show(Vec::new());
-						match compose(false) {
-							Err(found) if !schedule.locked() => problems.show(found),
-							Ok(draft) if !schedule.locked() && !saved_form.matches(&draft) => {
-								notice.set(l10n.editor_save_before_publishing().to_owned());
-							}
-							_ if checking => {
-								notice.set(l10n.escrow_checking().to_owned());
-							}
-							_ if mismatched => {
-								notice.set(l10n.editor_escrow_mismatch().to_owned());
-							}
-							_ if unfunded() && schedule.has_ended() => {
-								let why = if schedule.locked() {
-									l10n.editor_reward_waiting()
-								} else {
-									l10n.editor_reward_end_passed()
-								};
-								notice.set(why.to_owned());
-							}
-							_ if unfunded() => {
-								notice.set(l10n.editor_fund_first().to_owned());
-								// It may have been funded elsewhere since this was read.
-								existing.refetch();
-							}
-							_ => ask(),
-						}
-					})
-					.seed(225)
-					.build(),
-			)
+			.children(if schedule.funding.get().was_funded() {
+				[
+					other(chrome::Quiet(saving, on_save, save_off, 223)),
+					main(chrome::Primary(going_live, on_publish, publish_off, 225)),
+				]
+			} else {
+				[
+					main(chrome::Primary(saving, on_save, save_off, 223)),
+					other(chrome::Quiet(going_live, on_publish, publish_off, 225)),
+				]
+			})
 	} else {
 		status::published(
 			status.get(),

@@ -311,14 +311,20 @@ impl Edit {
 	}
 
 	fn field(self, part: Part, text: &str, value: fn(&mut Form) -> Option<&mut String>) -> Element {
-		self.problems
-			.field(Spot::Proof(self.kind, part), text, false, move |next| {
-				self.update(|form| {
-					if let Some(field) = value(form) {
-						next.clone_into(field);
-					}
-				});
-			})
+		let spot = Spot::Proof(self.kind, part);
+		let on_change = move |next: &str| {
+			self.update(|form| {
+				if let Some(field) = value(form) {
+					next.clone_into(field);
+				}
+			});
+		};
+		// These hold whole sentences.
+		if matches!(part, Part::Instructions | Part::Check) {
+			self.problems.text_area(spot, text.to_owned(), on_change)
+		} else {
+			self.problems.field(spot, text, false, on_change)
+		}
 	}
 
 	fn choice(

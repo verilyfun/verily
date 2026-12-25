@@ -528,6 +528,20 @@ pub(super) mod tests {
 		assert_eq!(screen.shows(L10n::new(&[]).editor_fund_first()), 0);
 	}
 
+	#[test]
+	fn publishing_stands_out_once_there_is_nothing_left_to_save() {
+		let fills = |funding| {
+			let screen = Screen::editing(rewarded(funding));
+			[SAVE, PUBLISH].map(|name| screen.ui.find(&button(name)).unwrap().props.background)
+		};
+		let [main, quiet] = fills(DraftFunding::Editable);
+		assert_ne!(main, quiet);
+		assert_eq!(fills(DraftFunding::AwaitingFunding), [main, quiet]);
+		for funding in [DraftFunding::Locked, DraftFunding::Ended] {
+			assert_eq!(fills(funding), [quiet, main], "{funding:?}");
+		}
+	}
+
 	const WITH: &str = "It goes live with its reward.";
 	const WITHOUT: &str = "Its reward has ended, so it goes live without one.";
 
