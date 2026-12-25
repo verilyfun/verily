@@ -1472,7 +1472,7 @@ mod tests {
 			(
 				Confirmed,
 				Some(NeedsFunding),
-				"Funding needs the Verily Android app",
+				"open the draft in Verily on an Android phone",
 				Some("Open the draft"),
 				"/actions/act/edit",
 			),
@@ -1524,7 +1524,10 @@ mod tests {
 			let funding = item(status, Some(AgentRequestOutcome::NeedsFunding));
 			closed(&router, &funding, status, true)
 		});
-		assert!(!ui.tree().contains("Funding needs the Verily Android app"));
+		assert!(
+			!ui.tree()
+				.contains("open the draft in Verily on an Android phone")
+		);
 		ui.tap(&button("Fund the reward")).unwrap();
 		assert_eq!(nav.current(), crate::initial_route("/actions/act/edit"));
 	}
