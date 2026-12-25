@@ -114,9 +114,9 @@ pub async fn list_templates(
 }
 
 /// Generates an editable draft suggestion from a creator's plain-language idea.
-#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+#[leptoskit::rpc::action(crate = "leptoskit::rpc")]
 pub async fn draft_action_from_prompt(
-	cx: &leptoskit::rpc::MutationCx,
+	cx: &leptoskit::rpc::ActionCx,
 	prompt: String,
 ) -> leptoskit::rpc::Result<ActionDraftSuggestion> {
 	verily_backend::serve::draft_action_from_prompt(cx, prompt).await
@@ -212,13 +212,14 @@ pub async fn request_app_verification(
 	verily_backend::serve::request_app_verification(cx, attempt_id, requirement_id, reference).await
 }
 
-/// The spoken word for this window, from the server's list.
+/// The spoken word for this window, from the server's list, if the proof asks
+/// for one.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn issue_spoken_challenge(
 	cx: &leptoskit::rpc::QueryCx,
 	attempt_id: String,
 	requirement_id: String,
-) -> leptoskit::rpc::Result<SpokenWord> {
+) -> leptoskit::rpc::Result<Option<SpokenWord>> {
 	verily_backend::serve::issue_spoken_challenge(cx, attempt_id, requirement_id).await
 }
 

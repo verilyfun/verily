@@ -649,7 +649,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			&& !qr_code.get().is_empty()
 	};
 	let word = match phase.get() {
-		Phase::Ready => spoken.data().map(|item| item.word),
+		Phase::Ready => spoken.data().flatten().map(|item| item.word),
 		Phase::Recording | Phase::Review | Phase::PreviewFailed => {
 			active_window.get().and_then(|window| window.spoken_word)
 		}
@@ -1447,9 +1447,9 @@ mod tests {
 					requirement_id: "milestone2".into(),
 				}
 				.into(),
-				crate::model::SpokenWord {
+				Some(crate::model::SpokenWord {
 					word: "pebble".into(),
-				},
+				}),
 			);
 			let key = "capture.attempt1.milestone2";
 			if phase.can_review() {
@@ -1741,7 +1741,7 @@ mod tests {
 					requirement_id: requirement.into(),
 				}
 				.into(),
-				crate::model::SpokenWord { word: word.into() },
+				Some(crate::model::SpokenWord { word: word.into() }),
 			);
 		}
 		let route = Capture {
