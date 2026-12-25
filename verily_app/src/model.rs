@@ -5,6 +5,7 @@
 //! use stays here.
 
 pub use verily_api::*;
+pub use verily_shared::RewardClosePlan;
 pub use verily_shared::RewardEndPlan;
 
 /// Where a live proof is allowed to come from.
