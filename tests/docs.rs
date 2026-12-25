@@ -518,8 +518,8 @@ fn retired_names_are_found_as_whole_words() {
 	assert_eq!(retired_names("a dartboard, darting, flutters").len(), 0);
 }
 
-/// Verily is Rust on `LeptosKit`. Only the history of the port, and this test,
-/// may still name what it replaced.
+/// Verily is Rust on `LeptosKit`. Only the history of the port, the list of old
+/// commits that hold a test key, and this test may still name what it replaced.
 #[test]
 fn nothing_from_the_retired_stack_is_tracked() {
 	let root = repo_root();
@@ -538,7 +538,10 @@ fn nothing_from_the_retired_stack_is_tracked() {
 		for name in retired_names(file) {
 			errors.push(format!("{file}: the path names `{name}`"));
 		}
-		if matches!(file, "docs/leptoskit-port.md" | "tests/docs.rs") {
+		if matches!(
+			file,
+			".gitleaks.toml" | "docs/leptoskit-port.md" | "tests/docs.rs"
+		) {
 			continue;
 		}
 		// A file deleted but not yet committed is still listed, and images and
