@@ -75,7 +75,7 @@ In the example:
 | Title          | Climb Arthur's Seat                                                                                           |
 | What people do | Walk to the top of Arthur's Seat and photograph the city from the summit. Go in daylight and wear good shoes. |
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/editor-action-and-place.png" alt="The form's first two sections. Under The action: the title Climb Arthur's Seat and its description. Under A place: a drawn map with a pin, the name Arthur's Seat, Edinburgh, both coordinates, and a radius of 150 m." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/editor-action-and-place.png" alt="The form's first two sections. Under The action: the title Climb Arthur's Seat and its description. Under A place: the name Arthur's Seat, Edinburgh, a map with the pin in the middle of a hatched circle, both coordinates, and a radius of 150 m." width="390">
 
 ## 3. Choose proof that can be checked
 
@@ -150,12 +150,14 @@ name. It's required even if you don't check location.
 
 For a **Be there** check, also set:
 
-- **Latitude** and **Longitude**. Copy them from any map, or select **Use my
-  location** while you're standing there. Then look them up on another map to
-  check that they point at the right spot. The form can't do that yet: its map is
-  only a drawing, the pin on it doesn't follow your coordinates, and the text
-  below says **Map unavailable**.
-- **Radius**, from 10 m to 5,000 m.
+- **The pin.** Zoom in on the map until you see streets, move the map until the
+  pin is on your place, and select **Place the pin here**. The pin stays in the
+  middle, so from then on moving the map moves the pin. The arrow buttons move it
+  in small steps. You can also select **Use my location** while you're standing
+  there, or paste coordinates from another map app, such as `55.9441, -3.1618`,
+  into **Latitude**. That fills in **Longitude** too.
+- **Radius**, from 10 m to 5,000 m. The hatched circle on the map is the area
+  where a check-in counts.
 
 Choose 100 m or more unless you've tried a smaller radius on the spot. Phones
 can be tens of metres out, and more near tall buildings.
@@ -710,7 +712,7 @@ changed.** You, your App, or another agent changed the action after this agent
 read it. The agent sees the request as `outdated`. It has to read the action
 again and make a new request.
 
-**If you see "The reward ended before you confirmed", nothing was published.**
+**If you see "The reward has ended", nothing was published.**
 Open the draft and publish it yourself, without the reward.
 
 An agent can edit a draft until you start to fund it. After an action is
