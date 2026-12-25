@@ -2331,6 +2331,30 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Try again`
 	fn dialog_retry(&self) -> &'static str;
+	/// Shown when a searched part of the map has no live actions within 25 km.
+	///
+	/// `No live actions around here right now. Move the map to look somewhere else.`
+	fn do_area_empty_body(&self) -> &'static str;
+	/// Replaces the explanation of Nearby after searching a part of the map.
+	///
+	/// `Showing actions around the area you searched on the map.`
+	fn do_area_explain(&self) -> &'static str;
+	/// Shown under the Do map when someone moved it to where none of the shown actions are.
+	///
+	/// `No pins on this part of the map. The closest one is about {km} km from its middle.`
+	fn do_area_outside(&self, km: i64) -> String;
+	/// Button under the Do map, after moving it, that looks for actions around the middle of the map.
+	///
+	/// `Search this area`
+	fn do_area_search(&self) -> &'static str;
+	/// Shown under the Do map while the area on it is searched.
+	///
+	/// `Looking for actions here…`
+	fn do_area_searching(&self) -> &'static str;
+	/// Shown instead of the search button while the Do map shows more than one search covers.
+	///
+	/// `Zoom in to search this area.`
+	fn do_area_too_wide(&self) -> &'static str;
 	/// Who posted an action. Name is their public display name.
 	///
 	/// `by {name}`
@@ -8065,6 +8089,26 @@ impl Messages for En {
 	}
 	fn dialog_retry(&self) -> &'static str {
 		"Try again"
+	}
+	fn do_area_empty_body(&self) -> &'static str {
+		"No live actions around here right now. Move the map to look somewhere else."
+	}
+	fn do_area_explain(&self) -> &'static str {
+		"Showing actions around the area you searched on the map."
+	}
+	fn do_area_outside(&self, km: i64) -> String {
+		format!(
+			"No pins on this part of the map. The closest one is about {km} km from its middle."
+		)
+	}
+	fn do_area_search(&self) -> &'static str {
+		"Search this area"
+	}
+	fn do_area_searching(&self) -> &'static str {
+		"Looking for actions here…"
+	}
+	fn do_area_too_wide(&self) -> &'static str {
+		"Zoom in to search this area."
 	}
 	fn do_creator_by(&self, name: &str) -> String {
 		format!("by {name}")

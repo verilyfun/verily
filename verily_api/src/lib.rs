@@ -32,6 +32,11 @@ impl ActionFilter {
 	}
 }
 
+/// The most actions one catalogue read answers with.
+pub const CATALOGUE_PAGE: usize = 50;
+/// How far a Nearby search looks from the middle of its cell.
+pub const NEARBY_METERS: f64 = 25_000.0;
+
 /// A fixed 0.005° grid, about 560 m north to south. The same grid is used
 /// before sending a Nearby search and before publishing a place on the map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

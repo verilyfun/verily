@@ -840,6 +840,14 @@ to sort them nearest first. Nearby distances are rounded to 500 m. The
 server does not save the search point. Discovery leaves the original
 place and radius unchanged for proof checks.
 
+Someone can move the map and choose **Search this area**, which is the same
+Nearby read around the grid cell in the middle of the map. The button appears
+only where it can find something new. Nearby already holds everything within
+25 km, or, when 50 results weren't enough, everything as close as the farthest
+of them. A map that shows more than 25 km around its middle asks to zoom in
+first. Results of such a search show no distances, because the middle of a map
+isn't where the person is.
+
 `action_places.search_point` holds each place's cell centre, never the exact
 point, and changes in the same write. On Postgres it is a PostGIS
 `geography(Point, 4326)` with a GiST index, so PostGIS finds, orders and
