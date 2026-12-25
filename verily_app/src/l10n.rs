@@ -2619,6 +2619,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The action`
 	fn editor_basics_heading(&self) -> &'static str;
+	/// Body of the card that says the draft was changed somewhere else.
+	///
+	/// `Your edits are still on this page, but they aren't saved. Loading the newer version replaces them, so copy anything you want to keep first.`
+	fn editor_changed_body(&self) -> &'static str;
+	/// Button that replaces this form's unsaved edits with the stored draft.
+	///
+	/// `Load the newer version`
+	fn editor_changed_load(&self) -> &'static str;
+	/// Title of the card in place of Save and Publish when the draft was edited, funded or published on another device, by an App, or by an agent, while this form has unsaved edits.
+	///
+	/// `This draft was changed somewhere else`
+	fn editor_changed_title(&self) -> &'static str;
+	/// Shown when publishing is refused because a newer version of the draft is stored.
+	///
+	/// `This draft was changed somewhere else, so it wasn't published.`
+	fn editor_changed_unpublished(&self) -> &'static str;
 	/// Validation for dates.
 	///
 	/// `It has to close after it opens.`
@@ -3043,6 +3059,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `New action`
 	fn editor_new_title(&self) -> &'static str;
+	/// Shown when a form without unsaved edits has just been updated to a newer version of the draft.
+	///
+	/// `This draft was changed somewhere else. You're looking at the newer version now.`
+	fn editor_newer_shown(&self) -> &'static str;
 	/// Shown when pausing or resuming fails because the action is a draft or has finished.
 	///
 	/// `This action isn't live, so there's nothing to pause or restart.`
@@ -3155,6 +3175,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Publish “{title}”?`
 	fn editor_publish_confirm_title(&self, title: &str) -> String;
+	/// In the publish confirmation of a draft whose reward is in escrow and still on offer.
+	///
+	/// `It goes live with its reward.`
+	fn editor_publish_with_reward(&self) -> &'static str;
+	/// In the publish confirmation of a draft whose funded reward has ended.
+	///
+	/// `Its reward has ended, so it goes live without one.`
+	fn editor_publish_without_reward(&self) -> &'static str;
 	/// Button on a photo, video, or audio proof in the action editor.
 	///
 	/// `Add a quick check`
@@ -3323,6 +3351,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Give it at least an hour.`
 	fn editor_reward_end_too_soon(&self) -> &'static str;
+	/// Under the reward terms of an action whose funded reward has ended.
+	///
+	/// `This reward has ended, so nobody can earn it any more.`
+	fn editor_reward_ended(&self) -> &'static str;
+	/// Shown when publishing is refused because the reward ended after the creator confirmed it.
+	///
+	/// `The reward ended before this went live, so it wasn't published. You can still publish it without a reward.`
+	fn editor_reward_ended_unpublished(&self) -> &'static str;
 	/// Label of the reward end date.
 	///
 	/// `Payouts end (UTC)`
@@ -5207,6 +5243,54 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading proof to review…`
 	fn review_loading(&self) -> &'static str;
+	/// How exact the phone said its position was. accuracy is unitMeters or unitKilometers.
+	///
+	/// `The phone gave its position to within {accuracy}.`
+	fn review_measured_accuracy(&self, accuracy: &str) -> String;
+	/// Shown to a reviewer for proof that a connected App confirmed.
+	///
+	/// `The App confirmed this.`
+	fn review_measured_app(&self) -> &'static str;
+	/// Shown to a reviewer for a venue code proof.
+	///
+	/// `The venue code was right. It can't be used again.`
+	fn review_measured_code(&self) -> &'static str;
+	/// The automatic check matched. label is one of the localCheck names.
+	///
+	/// `Verily's check found “{label}”.`
+	fn review_measured_found(&self, label: &str) -> String;
+	/// How long a recording is, next to the seconds that the action allows.
+	///
+	/// `{seconds, plural, =1{The recording runs 1 second.} other{The recording runs {seconds} seconds.}} The action asks for {shortest} to {longest}.`
+	fn review_measured_length(&self, seconds: i64, shortest: i64, longest: i64) -> String;
+	/// The automatic check did not match. label is one of the localCheck names.
+	///
+	/// `Verily's check didn't find “{label}”.`
+	fn review_measured_not_found(&self, label: &str) -> String;
+	/// Shown to a reviewer when a proof can't be opened and nothing was measured.
+	///
+	/// `Verily has no measurement for this proof.`
+	fn review_measured_nothing(&self) -> &'static str;
+	/// How far a check-in was from its place. distance and radius are unitMeters or unitKilometers.
+	///
+	/// `The check-in was {distance} from the middle of the place. The action allows {radius}.`
+	fn review_measured_place(&self, distance: &str, radius: &str) -> String;
+	/// Turns, shakes or tosses counted in the sensor trace, for a reviewer.
+	///
+	/// `Verily counted {counted} of {wanted} movements in {seconds, plural, =1{1 second} other{{seconds} seconds}}.`
+	fn review_measured_repetitions(&self, counted: i64, wanted: i64, seconds: i64) -> String;
+	/// Shown to a reviewer for a hold-still proof that stayed steady.
+	///
+	/// `{seconds, plural, =1{The phone was held steady for 1 second.} other{The phone was held steady for {seconds} seconds.}}`
+	fn review_measured_steady(&self, seconds: i64) -> String;
+	/// Heading over the sentences that say what the server measured in a proof.
+	///
+	/// `What Verily measured`
+	fn review_measured_title(&self) -> &'static str;
+	/// Shown to a reviewer for a hold-still proof that moved.
+	///
+	/// `The phone moved too much to count as held still.`
+	fn review_measured_unsteady(&self) -> &'static str;
 	/// Explains that evidence links are short-lived.
 	///
 	/// `Private link. It expires five minutes after loading.`
@@ -5275,6 +5359,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Quick check didn't run`
 	fn review_reason_local_check(&self) -> &'static str;
+	/// Review queue category local_check_missed.
+	///
+	/// `Automatic check found no match`
+	fn review_reason_local_check_missed(&self) -> &'static str;
 	/// Review queue category location_review.
 	///
 	/// `Location check`
@@ -5291,6 +5379,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Large reward`
 	fn review_reason_payout(&self) -> &'static str;
+	/// Review queue category recording_length.
+	///
+	/// `Recording too short or too long`
+	fn review_reason_recording_length(&self) -> &'static str;
 	/// Review queue category security_review.
 	///
 	/// `Security check`
@@ -5755,6 +5847,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Verified on your phone`
 	fn trust_verified_on_phone(&self) -> &'static str;
+	/// A distance in kilometers, with one decimal.
+	///
+	/// `{km} km`
+	fn unit_kilometers(&self, km: &str) -> String;
+	/// A distance in meters.
+	///
+	/// `{meters} m`
+	fn unit_meters(&self, meters: i64) -> String;
 	/// Explains the venue code to the creator.
 	///
 	/// `Keep this open at the venue. People scan it with Verily, and it changes every few minutes.`
@@ -8176,6 +8276,18 @@ impl Messages for En {
 	fn editor_basics_heading(&self) -> &'static str {
 		"The action"
 	}
+	fn editor_changed_body(&self) -> &'static str {
+		"Your edits are still on this page, but they aren't saved. Loading the newer version replaces them, so copy anything you want to keep first."
+	}
+	fn editor_changed_load(&self) -> &'static str {
+		"Load the newer version"
+	}
+	fn editor_changed_title(&self) -> &'static str {
+		"This draft was changed somewhere else"
+	}
+	fn editor_changed_unpublished(&self) -> &'static str {
+		"This draft was changed somewhere else, so it wasn't published."
+	}
 	fn editor_closes_before_opens(&self) -> &'static str {
 		"It has to close after it opens."
 	}
@@ -8506,6 +8618,9 @@ impl Messages for En {
 	fn editor_new_title(&self) -> &'static str {
 		"New action"
 	}
+	fn editor_newer_shown(&self) -> &'static str {
+		"This draft was changed somewhere else. You're looking at the newer version now."
+	}
 	fn editor_not_published(&self) -> &'static str {
 		"This action isn't live, so there's nothing to pause or restart."
 	}
@@ -8589,6 +8704,12 @@ impl Messages for En {
 	}
 	fn editor_publish_confirm_title(&self, title: &str) -> String {
 		format!("Publish “{title}”?")
+	}
+	fn editor_publish_with_reward(&self) -> &'static str {
+		"It goes live with its reward."
+	}
+	fn editor_publish_without_reward(&self) -> &'static str {
+		"Its reward has ended, so it goes live without one."
 	}
 	fn editor_quick_check_add(&self) -> &'static str {
 		"Add a quick check"
@@ -8719,6 +8840,12 @@ impl Messages for En {
 	}
 	fn editor_reward_end_too_soon(&self) -> &'static str {
 		"Give it at least an hour."
+	}
+	fn editor_reward_ended(&self) -> &'static str {
+		"This reward has ended, so nobody can earn it any more."
+	}
+	fn editor_reward_ended_unpublished(&self) -> &'static str {
+		"The reward ended before this went live, so it wasn't published. You can still publish it without a reward."
 	}
 	fn editor_reward_ends_label(&self) -> &'static str {
 		"Payouts end (UTC)"
@@ -10249,6 +10376,58 @@ impl Messages for En {
 	fn review_loading(&self) -> &'static str {
 		"Loading proof to review…"
 	}
+	fn review_measured_accuracy(&self, accuracy: &str) -> String {
+		format!("The phone gave its position to within {accuracy}.")
+	}
+	fn review_measured_app(&self) -> &'static str {
+		"The App confirmed this."
+	}
+	fn review_measured_code(&self) -> &'static str {
+		"The venue code was right. It can't be used again."
+	}
+	fn review_measured_found(&self, label: &str) -> String {
+		format!("Verily's check found “{label}”.")
+	}
+	fn review_measured_length(&self, seconds: i64, shortest: i64, longest: i64) -> String {
+		let seconds_form = if seconds == 1 {
+			"The recording runs 1 second.".to_owned()
+		} else {
+			format!("The recording runs {seconds} seconds.")
+		};
+		format!("{seconds_form} The action asks for {shortest} to {longest}.")
+	}
+	fn review_measured_not_found(&self, label: &str) -> String {
+		format!("Verily's check didn't find “{label}”.")
+	}
+	fn review_measured_nothing(&self) -> &'static str {
+		"Verily has no measurement for this proof."
+	}
+	fn review_measured_place(&self, distance: &str, radius: &str) -> String {
+		format!(
+			"The check-in was {distance} from the middle of the place. The action allows {radius}."
+		)
+	}
+	fn review_measured_repetitions(&self, counted: i64, wanted: i64, seconds: i64) -> String {
+		let seconds_form = if seconds == 1 {
+			"1 second".to_owned()
+		} else {
+			format!("{seconds} seconds")
+		};
+		format!("Verily counted {counted} of {wanted} movements in {seconds_form}.")
+	}
+	fn review_measured_steady(&self, seconds: i64) -> String {
+		if seconds == 1 {
+			"The phone was held steady for 1 second.".to_owned()
+		} else {
+			format!("The phone was held steady for {seconds} seconds.")
+		}
+	}
+	fn review_measured_title(&self) -> &'static str {
+		"What Verily measured"
+	}
+	fn review_measured_unsteady(&self) -> &'static str {
+		"The phone moved too much to count as held still."
+	}
 	fn review_media_expires(&self) -> &'static str {
 		"Private link. It expires five minutes after loading."
 	}
@@ -10300,6 +10479,9 @@ impl Messages for En {
 	fn review_reason_local_check(&self) -> &'static str {
 		"Quick check didn't run"
 	}
+	fn review_reason_local_check_missed(&self) -> &'static str {
+		"Automatic check found no match"
+	}
 	fn review_reason_location(&self) -> &'static str {
 		"Location check"
 	}
@@ -10311,6 +10493,9 @@ impl Messages for En {
 	}
 	fn review_reason_payout(&self) -> &'static str {
 		"Large reward"
+	}
+	fn review_reason_recording_length(&self) -> &'static str {
+		"Recording too short or too long"
 	}
 	fn review_reason_security(&self) -> &'static str {
 		"Security check"
@@ -10669,6 +10854,12 @@ impl Messages for En {
 	}
 	fn trust_verified_on_phone(&self) -> &'static str {
 		"Verified on your phone"
+	}
+	fn unit_kilometers(&self, km: &str) -> String {
+		format!("{km}\u{a0}km")
+	}
+	fn unit_meters(&self, meters: i64) -> String {
+		format!("{meters}\u{a0}m")
 	}
 	fn venue_code_body(&self) -> &'static str {
 		"Keep this open at the venue. People scan it with Verily, and it changes every few minutes."
