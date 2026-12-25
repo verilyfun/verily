@@ -41,6 +41,7 @@ use verily_rewards::RewardsError;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPoolRow;
+use verily_shared::ActionDefinitionStatus;
 use verily_shared::ActionRecurrence;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
@@ -2136,6 +2137,11 @@ pub(super) async fn open_attempt(
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 	if !accepts_proof(&action, Utc::now())
 		|| is_action_safety_held(connection, &action.id.to_string()).await?
+	{
+		return Err(rpc::Error::invalid("actionUnavailable"));
+	}
+	if action.status == name(&ActionDefinitionStatus::Private)
+		&& !super::verification_requests::app_still_asks(connection, &attempt).await?
 	{
 		return Err(rpc::Error::invalid("actionUnavailable"));
 	}

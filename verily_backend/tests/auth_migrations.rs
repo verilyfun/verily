@@ -49,6 +49,67 @@ async fn postgres_preserves_sessions_and_grants() {
 		"use a fresh test database"
 	);
 	check_upgrade(&db, POSTGRES_MIGRATIONS).await;
+	db.migrate(POSTGRES_MIGRATIONS).await.unwrap();
+	check_text_limits(&db).await;
+}
+
+/// Most tests run on SQLite, so a length limit that only the Postgres
+/// migrations forgot would first be missed in production.
+async fn check_text_limits(db: &Db) {
+	let limits = db
+		.fetch(Statement::new(
+			"SELECT c.conrelid::regclass::text || ' ' || pg_get_constraintdef(c.oid)
+				FROM pg_constraint c WHERE c.contype = 'c'",
+			Vec::<Value>::new(),
+		))
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|row| match row.as_slice() {
+			[Value::Text(limit)] => limit
+				.replace("::text", "")
+				.replace("char_length", "length")
+				.replace(['(', ')', '"'], " "),
+			other => panic!("unexpected row: {other:?}"),
+		})
+		.map(|limit| limit.split_whitespace().collect::<Vec<_>>().join(" "))
+		.collect::<Vec<_>>();
+	let mut checked = 0;
+	let mut missing = Vec::new();
+	for table in leptoskit_db::schema(Dialect::Postgres).unwrap().tables {
+		// The tables of a LeptosKit package come with its own migrations.
+		if table.name.namespace.is_some() {
+			continue;
+		}
+		let name = table.name.name;
+		for check in table.checks {
+			let rule = serde_json::to_value(check.rule).unwrap();
+			if rule["kind"] != "length" {
+				continue;
+			}
+			let column = rule["column"].as_str().unwrap();
+			for (bound, sign) in [("min", ">="), ("max", "<=")] {
+				let Some(length) = rule[bound].as_u64() else {
+					continue;
+				};
+				checked += 1;
+				let wanted = format!("length {column} {sign} {length}");
+				let exact = format!("length {column} = {length}");
+				let holds = limits.iter().any(|limit| {
+					limit.strip_prefix(&name).is_some_and(|rest| {
+						let rest = format!("{rest} ");
+						rest.contains(&format!(" {wanted} "))
+							|| rest.contains(&format!(" {exact} "))
+					})
+				});
+				if !holds {
+					missing.push(format!("{name}: {wanted}"));
+				}
+			}
+		}
+	}
+	assert!(checked > 50, "only {checked} limits were found");
+	assert_eq!(missing, Vec::<String>::new());
 }
 
 async fn check_upgrade(db: &Db, migrations: &[Migration]) {

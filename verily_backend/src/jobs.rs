@@ -1630,6 +1630,17 @@ pub async fn run_request_expiry_sweep(db: &Db, backend: &BackendHandle) -> rpc::
 	crate::serve::verification_requests::run_expiry_sweep(db, &backend.0).await
 }
 
+/// Ends requests within a minute of their deadline, however busy the rest of
+/// the maintenance is, because their Apps wait to hear it.
+#[rpc::cron("* * * * *")]
+#[rpc::job(retries = 0)]
+pub(crate) async fn expire_requests(cx: &rpc::JobCx) -> rpc::Result<()> {
+	if let Some(backend) = cx.state::<BackendHandle>() {
+		run_request_expiry_sweep(cx.db(), backend).await?;
+	}
+	Ok(())
+}
+
 /// Recurring maintenance cron registered with `leptoskit_rpc::server::Jobs`.
 #[rpc::cron("*/5 * * * *")]
 #[rpc::job]
@@ -1637,9 +1648,6 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 	let db = cx.db().clone();
 	let _ = run_cleanup_sweeps(&db).await;
 	if let Some(backend) = cx.state::<BackendHandle>() {
-		if let Err(error) = run_request_expiry_sweep(&db, backend).await {
-			tracing::warn!(%error, "partner requests were not expired");
-		}
 		let _ = run_pull_check_sweep(&db, backend).await;
 		let _ = run_app_attest_receipt_refresh_sweep(&db, backend).await;
 		let _ = run_evidence_retention_sweep(&db, backend).await;
@@ -1654,6 +1662,7 @@ pub fn link_jobs() {
 	let _ = line_up_recordings;
 	let _ = recheck_recordings;
 	let _ = send_payouts;
+	let _ = expire_requests;
 	let _ = crate::events::send_events;
 }
 
