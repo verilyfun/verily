@@ -36,10 +36,15 @@ use crate::wallet;
 use crate::wallet::LinkFault;
 use crate::wallet::StepFault;
 
-/// The waits between two checks, in seconds: three minutes in all. By then the
-/// server can usually say for certain, because what a wallet was given to sign
-/// can land for about two minutes, and takes some seconds to become final.
+/// The waits between two checks, in seconds: three minutes in all, which is
+/// long enough for what a wallet sent to become final. If nothing came by then,
+/// the wallet can still open the escrow until five minutes after it was asked.
+/// So the page doesn't say that it failed, and offers another check.
 const WAITS: [u64; 14] = [2, 3, 5, 8, 10, 10, 12, 15, 15, 15, 20, 20, 20, 25];
+
+/// How long after a wallet answered to look once more. The server gives it five
+/// minutes from before that, by a clock that runs a little behind.
+const LAPSED_AFTER: Duration = Duration::from_secs(320);
 
 /// What this visit to the page knows about the escrow.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,7 +78,7 @@ enum Seen {
 	Landed,
 	/// It isn't there, and could still arrive.
 	Absent,
-	/// It isn't there, and can't arrive any more.
+	/// It isn't there and can't arrive any more, so the draft is free again.
 	Lapsed,
 	Mismatch,
 	/// The reward no longer waits for an escrow.
@@ -112,6 +117,10 @@ impl Funding {
 		matches!(self.progress.get(), Progress::Checking { .. })
 	}
 
+	pub fn is_mismatched(&self) -> bool {
+		self.progress.get() == Progress::Mismatch
+	}
+
 	/// Checks a draft that was already waiting for its escrow when it opened.
 	pub fn resume(&self, action_id: &str) {
 		if self.schedule.funding.get() == DraftFunding::AwaitingFunding
@@ -145,6 +154,7 @@ impl Funding {
 				// Until the server answers, it may have fixed the terms already.
 				// Without a wallet it wasn't asked.
 				funding.schedule.set_funding(DraftFunding::AwaitingFunding);
+				funding.look_later(id.clone());
 			}
 			status::refresh(&funding.client);
 			let fault = match result {
@@ -157,6 +167,10 @@ impl Funding {
 				}
 				Err(fault) => fault,
 			};
+			// The escrow of the wallet that was asked first may be on its way.
+			if matches!(&fault, StepFault::Refused(error) if error.message() == "fundingPending") {
+				funding.follow(id, String::new());
+			}
 			// An earlier try can still be on its way, so `progress` stays.
 			let _ = funding
 				.notice
@@ -217,10 +231,51 @@ impl Funding {
 		});
 	}
 
+	/// Looks once more when nothing the wallet was given can open the escrow any
+	/// more. Until then the server keeps the draft as it is, also for a creator
+	/// who declined. It holds nothing up, and speaks only if it learns something.
+	fn look_later(&self, action_id: String) {
+		let funding = self.clone();
+		Executor::spawn_local(async move {
+			if try_sleep(LAPSED_AFTER).await.is_err() || !funding.is_left_waiting() {
+				return;
+			}
+			let seen = check_once(&action_id, "").await;
+			if !funding.is_left_waiting() {
+				return;
+			}
+			match seen {
+				Seen::Landed => funding.follow(action_id, String::new()),
+				Seen::Absent | Seen::Unread => {
+					let _ = funding.progress.try_set(Progress::Unsettled);
+				}
+				_ => funding.settle(seen),
+			}
+		});
+	}
+
+	/// Whether the page is there and its draft waits for an escrow, while no
+	/// wallet is open and nothing looks for it.
+	fn is_left_waiting(&self) -> bool {
+		self.progress
+			.try_get_untracked()
+			.is_some_and(|progress| !progress.holds())
+			&& !self.schedule.pending.get_untracked()
+			&& self.schedule.funding.get_untracked() == DraftFunding::AwaitingFunding
+	}
+
 	fn settle(&self, seen: Seen) {
 		let l10n = &self.l10n;
+		match seen {
+			Seen::Funded => self.schedule.set_funding(DraftFunding::Locked),
+			Seen::Lapsed => self.schedule.set_funding(DraftFunding::Editable),
+			_ => {}
+		}
 		let (progress, notice) = match seen {
 			Seen::Funded => (Progress::Idle, Some(l10n.hub_reward_funded())),
+			Seen::Lapsed if self.schedule.has_ended() => {
+				(Progress::Idle, Some(l10n.funding_lapsed_ended()))
+			}
 			Seen::Lapsed => (Progress::Idle, Some(l10n.funding_lapsed())),
 			Seen::Over => (Progress::Idle, None),
 			Seen::Mismatch => (Progress::Mismatch, Some(l10n.funding_mismatch())),
@@ -228,9 +283,6 @@ impl Funding {
 			Seen::Absent => (Progress::Unsettled, Some(l10n.funding_sent_not_visible())),
 			Seen::Unread => (Progress::Unsettled, Some(l10n.escrow_unsettled())),
 		};
-		if seen == Seen::Funded {
-			self.schedule.set_funding(DraftFunding::Locked);
-		}
 		status::refresh(&self.client);
 		self.editor.set(String::new());
 		let _ = self.notice.try_set(notice);
@@ -249,13 +301,14 @@ impl Funding {
 		let l10n = &self.l10n;
 		let progress = self.progress.get();
 		let words = if self.schedule.pending.get() {
-			Some(l10n.me_wallet_linking())
+			vec![l10n.me_wallet_linking()]
 		} else {
-			match progress {
+			let checking = match progress {
 				Progress::Checking { landed: true } => Some(l10n.funding_almost_there()),
 				Progress::Checking { landed: false } => Some(l10n.escrow_checking()),
-				_ => self.notice.get(),
-			}
+				_ => None,
+			};
+			self.notice.get().into_iter().chain(checking).collect()
 		};
 		let unfunded = rewarded && !self.schedule.funding.get().was_funded();
 		let buttons = draft.filter(|_| unfunded).map(|(action_id, revision)| {
@@ -287,8 +340,9 @@ impl Funding {
 			.class(theme::STACK)
 			.child(
 				View()
+					.class(theme::STACK)
 					.aria_live(Live::Polite)
-					.children(words.map(chrome::Body)),
+					.children(words.into_iter().map(chrome::Body)),
 			)
 			.children(buttons.unwrap_or_default())
 	}
@@ -309,6 +363,7 @@ fn fault_words(fault: &StepFault, l10n: &L10n) -> &'static str {
 			"revisionConflict" => l10n.funding_draft_changed(),
 			"fundingPending" => l10n.funding_other_wallet(),
 			"escrowMismatch" => l10n.escrow_mismatch(),
+			"poolEnded" => l10n.editor_reward_end_passed(),
 			"rewardsUnavailable" => l10n.escrow_unavailable(),
 			_ => l10n.error_generic(),
 		},
@@ -319,11 +374,11 @@ fn fault_words(fault: &StepFault, l10n: &L10n) -> &'static str {
 async fn check_once(action_id: &str, signature: &str) -> Seen {
 	match confirm(action_id.to_owned(), signature.to_owned()).await {
 		Ok(pool) if pool.funded => Seen::Funded,
+		Ok(pool) if pool.status == "draft" => Seen::Lapsed,
 		Ok(_) => Seen::Unread,
 		Err(error) => match error.message() {
 			"escrowNotFinal" => Seen::Landed,
 			"escrowNotFound" => Seen::Absent,
-			"fundingLapsed" => Seen::Lapsed,
 			"escrowMismatch" => Seen::Mismatch,
 			"poolNotAwaitingFunding" => Seen::Over,
 			_ => Seen::Unread,
@@ -375,8 +430,8 @@ mod tests {
 	use crate::wallet::FUNDING;
 	use crate::{EditAction, Navigation, Route, Shared};
 
-	/// A server that answers each check with the next code, `funded` included,
-	/// and then keeps giving the last one.
+	/// A server that answers each check with the next code, or with the pool as
+	/// `funded` or a `draft`, and then keeps giving the last one.
 	struct Server {
 		answers: VecDeque<&'static str>,
 		/// When it was asked, and which signature came with it.
@@ -400,15 +455,15 @@ mod tests {
 				_ => server.answers.pop_front().expect("an answer"),
 			};
 			Some(match next {
-				"funded" => Ok(RewardPoolStatusView {
+				status @ ("funded" | "draft") => Ok(RewardPoolStatusView {
 					pool_id: String::new(),
-					status: "funded".into(),
+					status: status.into(),
 					amount_label: String::new(),
 					max_payouts: 1,
 					payouts_released: 0,
 					escrow_address: None,
 					funding_signature: None,
-					funded: true,
+					funded: status == "funded",
 				}),
 				code => Err(FnError::Invalid(code.into())),
 			})
@@ -524,7 +579,7 @@ mod tests {
 				(false, false),
 			),
 			("rewardsUnavailable", l10n.escrow_checking(), (false, false)),
-			("fundingLapsed", l10n.funding_lapsed(), (true, false)),
+			("draft", l10n.funding_lapsed(), (true, false)),
 			("escrowMismatch", l10n.funding_mismatch(), (false, true)),
 		] {
 			server(&[code]);
@@ -533,7 +588,11 @@ mod tests {
 			assert_eq!(asked(), [0], "{code}");
 			assert_eq!(screen.shows(says), 1, "{code}");
 			assert_eq!(offers(&mut screen), offered, "{code}");
-			assert_held(&mut screen);
+			if code == "draft" {
+				assert_free(&mut screen);
+			} else {
+				assert_held(&mut screen);
+			}
 			assert!(FUNDING.take().is_none(), "{code}");
 		}
 	}
@@ -579,6 +638,20 @@ mod tests {
 	}
 
 	#[test]
+	fn publishing_beside_an_escrow_that_does_not_match_never_asks_to_fund_it() {
+		let l10n = L10n::new(&[]);
+		server(&["escrowMismatch"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::AwaitingFunding));
+		screen.settle();
+		assert_eq!(screen.shows(l10n.funding_mismatch()), 1);
+		assert_eq!(screen.shows(l10n.editor_reward_waiting()), 0);
+		screen.press(PUBLISH);
+		assert_eq!(screen.shows(l10n.editor_escrow_mismatch()), 1);
+		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
+		assert_eq!(screen.shows("Publish now"), 0);
+	}
+
+	#[test]
 	fn checking_backs_off_and_gives_up_and_can_be_asked_for() {
 		let l10n = L10n::new(&[]);
 		for (code, says) in [
@@ -589,15 +662,22 @@ mod tests {
 			server(&[code]);
 			let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
 			fund(&mut screen)(sent());
-			wait(&mut screen, 24 * 3_600);
+			wait(&mut screen, 300);
 			let first = asked();
 			assert!((10..=20).contains(&first.len()), "{first:?}");
 			let waits: Vec<u64> = first.windows(2).map(|pair| pair[1] - pair[0]).collect();
 			assert!(waits.is_sorted() && waits[0] >= 1_000, "{waits:?}");
-			// Two blockhash lifetimes and the time to finalize fit in it, so by
-			// now the server can usually say for certain.
+			// What was sent has had the time to become final.
 			let whole = first.last().unwrap();
 			assert!((150_000..=300_000).contains(whole), "{whole}");
+			assert_eq!(screen.shows(says), 1, "{code}");
+
+			// It looks once more, and stays only if there's something to wait for.
+			wait(&mut screen, 24 * 3_600);
+			let landed = code == "escrowNotFinal";
+			let before = first.len() + 1 + if landed { first.len() } else { 0 };
+			assert_eq!(asked().len(), before, "{code}");
+			assert_eq!(asked()[first.len()], 320_000);
 			assert_eq!(screen.shows(says), 1, "{code}");
 			assert_eq!(offers(&mut screen), (true, true), "{code}");
 
@@ -605,13 +685,13 @@ mod tests {
 			screen.press(l10n.funding_check_again());
 			assert!(screen.ui.tap(&button(l10n.funding_check_again())).is_err());
 			screen.settle();
-			assert_eq!(asked().len(), first.len() + 1);
+			assert_eq!(asked().len(), before + 1);
 			assert!(FUNDING.take().is_none());
 			SERVER.with_borrow_mut(|server| {
 				server.as_mut().unwrap().answers = ["funded"].into();
 			});
 			wait(&mut screen, 60);
-			assert_eq!(asked().len(), first.len() + 2);
+			assert_eq!(asked().len(), before + 2);
 			assert_eq!(screen.shows(l10n.hub_reward_funded()), 1);
 		}
 	}
@@ -657,26 +737,137 @@ mod tests {
 		assert_eq!(screen.shows(L10n::new(&[]).hub_reward_funded()), 1);
 	}
 
+	/// The draft can be changed and saved like any other.
+	fn assert_free(screen: &mut Screen) {
+		let l10n = L10n::new(&[]);
+		assert_eq!(screen.shows(l10n.editor_reward_locked()), 0);
+		assert_eq!(screen.shows(l10n.editor_reward_waiting()), 0);
+		for (label, text) in [
+			(l10n.editor_title_label(), "Film the river"),
+			(l10n.editor_reward_amount_label(), "2"),
+		] {
+			let field = Finder::aria_role(leptoskit::native::Role::TextBox, label);
+			let before = screen.ui.find(&field).unwrap().props.value.clone();
+			screen.ui.enter_text(&field, text).unwrap();
+			screen.ui.enter_text(&field, before.unwrap()).unwrap();
+		}
+		assert_eq!(screen.buttons(&[SAVE]), [1]);
+	}
+
 	#[test]
 	fn a_declined_wallet_sent_nothing_and_can_be_asked_again() {
 		let l10n = L10n::new(&[]);
-		server(&["funded"]);
+		server(&["draft", "funded"]);
 		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
 		fund(&mut screen)(unsent(LinkFault::Cancelled));
 		screen.ui.pump();
 		assert_eq!(screen.shows(l10n.funding_wallet_cancelled()), 1);
-		// The server had prepared it, so the draft now waits for its escrow.
-		// There's none to look for.
+		// The server had prepared it, so the draft is fixed for as long as what the
+		// wallet was given could still open the escrow.
 		server_says(&mut screen, DraftFunding::AwaitingFunding);
-		wait(&mut screen, 600);
+		wait(&mut screen, 319);
 		assert_eq!(screen.shows(l10n.funding_wallet_cancelled()), 1);
-		assert!(asked().is_empty());
+		assert_eq!(screen.shows(l10n.editor_reward_waiting()), 1);
+		assert_held(&mut screen);
 		assert_eq!(offers(&mut screen), (true, false));
+		assert!(asked().is_empty());
 
+		// Then it takes one look to have the draft back.
+		wait(&mut screen, 1);
+		assert_eq!(asked(), [320_000]);
+		assert_eq!(screen.shows(l10n.funding_wallet_cancelled()), 0);
+		assert_eq!(screen.shows(l10n.funding_lapsed()), 1);
+		assert_free(&mut screen);
+		wait(&mut screen, 3_600);
+		assert_eq!(asked().len(), 1);
+
+		assert_eq!(offers(&mut screen), (true, false));
 		fund(&mut screen)(sent());
 		screen.settle();
-		assert_eq!(screen.shows(l10n.funding_wallet_cancelled()), 0);
+		assert_eq!(screen.shows(l10n.funding_lapsed()), 0);
 		assert_eq!(screen.shows(l10n.hub_reward_funded()), 1);
+	}
+
+	#[test]
+	fn the_later_look_leaves_an_open_wallet_and_a_closed_page_alone() {
+		server(&["draft"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		fund(&mut screen)(unsent(LinkFault::Cancelled));
+		wait(&mut screen, 100);
+		let wallet = fund(&mut screen);
+		wait(&mut screen, 300);
+		assert!(asked().is_empty());
+
+		// The second try has a look of its own, unless nobody is there for it.
+		wallet(unsent(LinkFault::Cancelled));
+		screen.navigation.replace(Route::Create);
+		screen.ui.pump();
+		wait(&mut screen, 3_600);
+		assert!(asked().is_empty());
+	}
+
+	#[test]
+	fn a_later_look_that_learns_nothing_offers_another() {
+		let l10n = L10n::new(&[]);
+		for code in ["escrowNotFound", "rewardsUnavailable"] {
+			server(&[code]);
+			let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+			fund(&mut screen)(unsent(LinkFault::Cancelled));
+			wait(&mut screen, 3_600);
+			assert_eq!(asked(), [320_000], "{code}");
+			assert_eq!(screen.shows(l10n.funding_wallet_cancelled()), 1, "{code}");
+			assert_held(&mut screen);
+			assert_eq!(offers(&mut screen), (true, true), "{code}");
+		}
+	}
+
+	#[test]
+	fn what_was_sent_and_never_landed_gives_the_draft_back() {
+		let l10n = L10n::new(&[]);
+		let mut answers = vec!["escrowNotFound"; WAITS.len() + 1];
+		answers.push("draft");
+		server(&answers);
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		fund(&mut screen)(sent());
+		wait(&mut screen, 200);
+		assert_eq!(screen.shows(l10n.funding_sent_not_visible()), 1);
+		assert_held(&mut screen);
+		wait(&mut screen, 120);
+		assert_eq!(asked().last(), Some(&320_000));
+		assert_eq!(screen.shows(l10n.funding_lapsed()), 1);
+		assert_free(&mut screen);
+	}
+
+	#[test]
+	fn a_reward_whose_end_has_passed_gets_a_new_date_before_it_is_funded() {
+		let l10n = L10n::new(&[]);
+		for funding in [DraftFunding::Editable, DraftFunding::AwaitingFunding] {
+			server(&["draft"]);
+			let mut draft = rewarded(funding);
+			draft.schedule.as_mut().unwrap().expires_at = Some("2027-01-15T07:59:00+00:00".into());
+			let mut screen = Screen::editing(draft);
+			screen.settle();
+			let freed = usize::from(funding == DraftFunding::AwaitingFunding);
+			assert_eq!(screen.shows(l10n.funding_lapsed_ended()), freed);
+			assert_eq!(screen.shows(l10n.funding_lapsed()), 0);
+			assert_eq!(screen.shows(l10n.editor_reward_end_passed()), 1);
+			assert_eq!(screen.shows(l10n.editor_save_before_funding()), 0);
+			assert_eq!(offers(&mut screen), (false, false));
+			screen.press(PUBLISH);
+			assert_eq!(screen.shows(l10n.editor_reward_end_passed()), 2);
+			assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
+
+			let ends = Finder::aria_role(
+				leptoskit::native::Role::TextBox,
+				l10n.editor_reward_ends_label(),
+			);
+			screen.ui.enter_text(&ends, "2027-02-15").unwrap();
+			screen.press(SAVE);
+			screen.settle();
+			let saved = crate::editor::status::tests::sent::<SaveAction>().draft;
+			let ends = saved.schedule.unwrap().expires_at;
+			assert_eq!(ends.as_deref(), Some("2027-02-15T23:59:00+00:00"));
+		}
 	}
 
 	#[test]
@@ -713,9 +904,9 @@ mod tests {
 			(unsent(LinkFault::Invalid), l10n.funding_wallet_invalid()),
 			(unsent(LinkFault::Failed), l10n.funding_wallet_failed()),
 			(refused("revisionConflict"), NOTHING_SENT),
-			(refused("fundingPending"), l10n.funding_other_wallet()),
 			(refused("rewardsUnavailable"), l10n.escrow_unavailable()),
 			(refused("escrowMismatch"), l10n.escrow_mismatch()),
+			(refused("poolEnded"), l10n.editor_reward_end_passed()),
 			(refused("network"), l10n.error_generic()),
 		] {
 			server(&["funded"]);
@@ -743,6 +934,35 @@ mod tests {
 			assert_eq!(screen.shows(l10n.funding_almost_there()), 1, "{code}");
 			wait(&mut screen, 10);
 			assert_eq!(screen.shows(l10n.hub_reward_funded()), 1, "{code}");
+			assert!(FUNDING.take().is_none());
+		}
+	}
+
+	#[test]
+	fn funding_that_another_wallet_started_is_followed_here_too() {
+		let l10n = L10n::new(&[]);
+		for (last, says, offered) in [
+			("funded", l10n.hub_reward_funded(), (false, false)),
+			(
+				"escrowNotFound",
+				l10n.funding_sent_not_visible(),
+				(true, true),
+			),
+		] {
+			server(&["escrowNotFound", "escrowNotFound", last]);
+			let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+			fund(&mut screen)(refused("fundingPending"));
+			screen.settle();
+			assert_eq!(asked(), [0]);
+			// Why this wallet wasn't opened, and what happens instead.
+			assert_eq!(screen.shows(l10n.funding_other_wallet()), 1);
+			assert_eq!(screen.shows(l10n.escrow_checking()), 1);
+			assert_eq!(offers(&mut screen), (false, false));
+
+			wait(&mut screen, 200);
+			assert_eq!(screen.shows(l10n.funding_other_wallet()), 0);
+			assert_eq!(screen.shows(says), 1, "{last}");
+			assert_eq!(offers(&mut screen), offered, "{last}");
 			assert!(FUNDING.take().is_none());
 		}
 	}
@@ -934,7 +1154,7 @@ mod tests {
 	#[test]
 	fn a_browser_checks_and_says_where_funding_works() {
 		let l10n = L10n::new(&[]);
-		server(&["escrowNotFound", "escrowNotFinal", "fundingLapsed"]);
+		server(&["escrowNotFound", "escrowNotFinal", "draft"]);
 		let mut ui = browser(rewarded(DraftFunding::AwaitingFunding));
 		let shows = |ui: &WidgetTester, text| ui.find_all(&Finder::text(text)).len();
 		let wait = |ui: &mut WidgetTester, seconds| {

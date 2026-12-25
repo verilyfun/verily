@@ -58,18 +58,24 @@ then the fields below, packed in order (435 bytes in all).
 
 ### Instructions
 
-| Instruction     | Signer  | Effect                                                                                                                                                                                                  |
-| --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `OpenEscrow`    | creator | Creates the escrow PDA and, idempotently, its vault ATA, then transfers `amount_per_payout × max_payouts` from the creator with `transfer_checked`, failing unless the vault gains exactly that amount. |
-| `ReleasePayout` | arbiter | Requires `index < max_payouts`, the bit unset, and `now < refund_after`. Sets the bit, increments `released_count`, transfers one payout.                                                               |
-| `EndEarly`      | creator | Moves `expires_at` to `min(expires_at, now)` and recomputes `refund_after`. It can never extend an escrow.                                                                                              |
-| `CloseEscrow`   | creator | Allowed when `now >= refund_after` or every payout is released. Returns the vault balance, closes the vault, and closes the escrow (rent back).                                                         |
+| Instruction     | Signer  | Effect                                                                                                                                                                                                                                |
+| --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OpenEscrow`    | creator | Requires `now < open_before`. Creates the escrow PDA and, idempotently, its vault ATA, then transfers `amount_per_payout × max_payouts` from the creator with `transfer_checked`, failing unless the vault gains exactly that amount. |
+| `ReleasePayout` | arbiter | Requires `index < max_payouts`, the bit unset, and `now < refund_after`. Sets the bit, increments `released_count`, transfers one payout.                                                                                             |
+| `EndEarly`      | creator | Moves `expires_at` to `min(expires_at, now)` and recomputes `refund_after`. It can never extend an escrow.                                                                                                                            |
+| `CloseEscrow`   | creator | Allowed when `now >= refund_after` or every payout is released. Returns the vault balance, closes the vault, and closes the escrow (rent back).                                                                                       |
 
 `OpenEscrow` also requires `expires_at` to be in the future, `refund_after` to
 fit in an `i64`, `amount_per_payout × max_payouts` to fit in a `u64`, and the
 arbiter to be a real key other than the creator. An escrow that is already
 expired, or whose creator can release its own payouts, does not lock a reward
 anyone can rely on.
+
+`OpenEscrow` carries a deadline too, `open_before`, in Unix seconds. From that
+second on it fails with `OpenDeadlinePassed` before it creates or moves
+anything. A blockhash doesn't limit how late a transaction can land, because a
+wallet can put in a new one before it sends. The deadline does. It isn't stored
+in the escrow, because it means nothing once the escrow is open.
 
 The vault is created with the associated token account program's idempotent
 instruction. Its address is derivable by anyone, so a plain create could be
@@ -214,28 +220,30 @@ sequenceDiagram
 The creator signs once, for the terms they saw. The app names the version of the
 draft on its page, and `prepare_reward_funding` refuses any other as
 `revisionConflict` before it builds a transaction. Once it has built one, the
-draft can't be edited any more.
+draft can't be edited until nothing the server built can open the escrow any
+more.
 
 A wallet's answer proves nothing, and finalizing takes longer than the wallet
 does, so the app then asks `confirm_reward_funding` until the server is certain.
 The app asks 15 times over three minutes, less and less often, and only while the
-draft is open. Opening the draft asks again, on any device, and so does its
-"Check the escrow again" button. None of these funds anything. They need no
+draft is open. A little over five minutes after the wallet answered, whatever it
+answered, it looks once more. Opening the draft asks again, on any device, and so
+does its "Check the escrow again" button. None of these funds anything. They need no
 signature, and name no version of the draft, because by then the money may be in
 the escrow whatever happened to the draft since.
 
 | `confirm_reward_funding` says | What the chain showed                                    | Pool      |
 | ----------------------------- | -------------------------------------------------------- | --------- |
 | The pool                      | The escrow and its vault match at `finalized`            | `funded`  |
+| The pool                      | No escrow, and what was signed can't open it any more    | `draft`   |
 | `escrowNotFinal`              | The escrow is there at `confirmed`, and could be dropped | Unchanged |
 | `escrowNotFound`              | No escrow, and one could still appear                    | Unchanged |
-| `fundingLapsed`               | No escrow, and what was signed can't open it any more    | Unchanged |
 | `escrowMismatch`              | An escrow at `finalized` that isn't this pool's          | Unchanged |
 | `rewardsUnavailable`          | Nothing: a read failed, or this server can't tell        | Unchanged |
 
-A pool that is `funded` already is returned without reading the chain. One that
-was never prepared, or has ended or closed, waits for no escrow:
-`poolNotAwaitingFunding`.
+A pool that is `funded` or a `draft` already is returned without reading the
+chain, so a second device that still waits hears the same. One that has ended or
+closed waits for no escrow: `poolNotAwaitingFunding`.
 
 **One pool gets one escrow.** The escrow's address comes from the creator's
 wallet and the pool id, so another wallet would open a second escrow and lock
@@ -247,27 +255,45 @@ the money twice. Before it builds another transaction,
 - It isn't, and the same wallet asks: a new transaction for the same address.
   The program opens an address only once, so at most one of them can land.
 - It isn't, and another wallet asks: `fundingPending`, unless the first
-  transaction can no longer land. That is so when the finalized block height is
-  more than 150 blocks past the pool's `funding_last_valid_height`, and the
-  escrow is absent at a finalized slot no older than that height.
+  transaction can no longer open its escrow. That is so when one finalized read
+  shows no escrow and a clock at or past the pool's `funding_open_before`.
 
-`funding_last_valid_height` is the highest `last_valid_block_height` of the
-transactions built for the recorded escrow. A pool without one (it was prepared
-before the server kept it) stays with its wallet until that wallet asks again. A
-read that fails refuses too.
+Each transaction carries a deadline as its `open_before`: five minutes after the
+chain's clock at the last finalized slot when it was built. The server's own
+clock plays no part. `funding_open_before` is the latest deadline of the
+transactions built for the recorded escrow. It only grows while that escrow is
+recorded, because the wallet can still send any of them. A pool without one was
+prepared before the server kept it. Its `expires_at` counts instead, because the
+program opens nothing from then on either. A read that fails refuses too.
+
+The read is a proof because the program reads the same clock, and that clock
+never goes back. Once a finalized slot is at or past the deadline without the
+escrow, every later slot is too. It doesn't matter how late the wallet is
+approved, or whether it puts a new blockhash into the transaction first.
+
+**A funding that lapsed leaves an ordinary draft.** When `confirm_reward_funding`
+finds the same proof, it puts the pool back to `draft`, under the pool's row lock
+and only if the pool is still the one it compared with the chain. The wallet, the
+escrow's address and `funding_open_before` are cleared. The pool's id, its terms
+and the draft's revision stay, because the draft still says what everyone read.
+So its creator can change it, take the reward off, or fund it from any wallet,
+and so can an App or an agent update it. No payout can exist by then: only a pool
+that was funded gives them out, and such a pool never waits for an escrow again.
+
+Only a read of the chain unlocks a draft. Saving one never takes one, so it works
+while the chain is out of reach, and until someone has looked, an App still gets
+`reward_terms_locked`. A reward whose `expires_at` has passed can't be funded:
+`prepare_reward_funding` answers `poolEnded`, and the app asks for a later date.
 
 An escrow has the same address on every Solana network, so its absence counts
 only on the network the pool was prepared for. A server set to another cluster
 or mint than the pool's, or one that hasn't verified its own network yet, reads
 nothing and answers `rewardsUnavailable`.
 
-The 150 blocks are one more blockhash lifetime. Some wallets put in a newer
-blockhash before they send, and one fetched while the server's was still valid
-lives at most that much longer. The rule can't cover a wallet that is approved
-after the server's blockhash expired and also puts in a new one, because then
-nobody knows a last height. If that happens after another wallet has taken over,
-the first escrow opens as well, and its money stays there until its own refund
-date, when only that wallet can take it back.
+The rule covers every transaction the server builds. A creator can still build
+one of their own, with another deadline or other terms, and lock their money in
+an escrow the server doesn't look for. It stays there until its own refund date,
+when only that wallet can take it back.
 
 ### Ending and closing
 

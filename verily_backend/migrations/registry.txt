@@ -22,3 +22,4 @@
 20261224T170000_payout_tries
 20261224T180000_funding_last_valid_height
 20261224T180000_payout_signature
+20261225T020000_funding_open_before

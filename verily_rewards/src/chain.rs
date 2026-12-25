@@ -50,9 +50,6 @@ pub const END_EARLY_DISCRIMINATOR: u8 = 2;
 /// Instruction discriminator for `EscrowInstruction::CloseEscrow` in `programs/verily_escrow`.
 pub const CLOSE_ESCROW_DISCRIMINATOR: u8 = 3;
 
-/// How many blocks a blockhash is accepted for after its own.
-pub const BLOCKHASH_LIFETIME: u64 = 150;
-
 /// A recent blockhash and the height after which a transaction using it can no
 /// longer land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +78,8 @@ pub struct OpenEscrowTerms {
 	pub expires_at: i64,
 	/// Seconds from the expiry until the refund window opens.
 	pub refund_delay: u32,
+	/// Unix seconds from which the program refuses to open the escrow.
+	pub open_before: i64,
 }
 
 impl OpenEscrowTerms {
@@ -88,7 +87,7 @@ impl OpenEscrowTerms {
 	/// little-endian terms.
 	#[must_use]
 	pub fn encode(self) -> Vec<u8> {
-		let mut data = Vec::with_capacity(71);
+		let mut data = Vec::with_capacity(79);
 		data.push(OPEN_ESCROW_DISCRIMINATOR);
 		data.extend_from_slice(&self.pool_id);
 		data.extend_from_slice(self.arbiter.as_bytes());
@@ -96,6 +95,7 @@ impl OpenEscrowTerms {
 		data.extend_from_slice(&self.max_payouts.to_le_bytes());
 		data.extend_from_slice(&self.expires_at.to_le_bytes());
 		data.extend_from_slice(&self.refund_delay.to_le_bytes());
+		data.extend_from_slice(&self.open_before.to_le_bytes());
 		data
 	}
 }
@@ -355,56 +355,14 @@ pub async fn fetch_account<T: Transport>(
 	request: AccountInfo,
 ) -> Result<Option<RawAccount>, ChainFailure> {
 	let response = client.call(request).await.map_err(classify)?;
-	Ok(raw_account(response.value))
-}
-
-fn raw_account(account: MaybeAccount<Vec<u8>>) -> Option<RawAccount> {
-	match account {
-		MaybeAccount::Missing(_) => None,
-		MaybeAccount::Present(account) => Some(RawAccount {
+	match response.value {
+		MaybeAccount::Missing(_) => Ok(None),
+		MaybeAccount::Present(account) => Ok(Some(RawAccount {
 			owner: account.owner,
 			data: account.data,
 			executable: account.executable,
-		}),
+		})),
 	}
-}
-
-/// Whether the finalized chain is past block `height`, and there was still no
-/// escrow at `escrow` in a slot after that.
-///
-/// The height and its slot come from one bank. Another node may answer the
-/// second read, so it is held to that slot: one that is behind has not seen
-/// everything that could land up to `height`.
-pub async fn fetch_unopened_after<T: Transport>(
-	client: &Client<T>,
-	escrow: Address,
-	height: u64,
-) -> Result<bool, ChainFailure> {
-	let finalized = ReadConfig {
-		commitment: Some(Commitment::Finalized),
-		..ReadConfig::default()
-	};
-	let newest = client
-		.call(GetEpochInfo(Some(finalized)))
-		.await
-		.map_err(classify)?;
-	if newest.block_height <= height {
-		return Ok(false);
-	}
-	let response = client
-		.call(AccountInfo(
-			escrow,
-			ReadConfig {
-				min_context_slot: Some(newest.absolute_slot),
-				..finalized
-			},
-		))
-		.await
-		.map_err(classify)?;
-	if response.context.slot < newest.absolute_slot {
-		return Err(ChainFailure::RpcInvalid);
-	}
-	Ok(decide::opened(raw_account(response.value).as_ref()).is_none())
 }
 
 /// Reads an escrow, its vault and the clock in one request at `finalized`.
@@ -1535,6 +1493,7 @@ mod tests {
 			max_payouts: expected.max_payouts,
 			expires_at: expected.expires_at,
 			refund_delay: expected.refund_delay,
+			open_before: 1_800_000_300,
 		};
 		let instruction = build_open_escrow_instruction(
 			program,
@@ -1586,8 +1545,9 @@ mod tests {
 		expected_data.extend_from_slice(&300u16.to_le_bytes());
 		expected_data.extend_from_slice(&1_800_604_800i64.to_le_bytes());
 		expected_data.extend_from_slice(&864_000u32.to_le_bytes());
+		expected_data.extend_from_slice(&1_800_000_300i64.to_le_bytes());
 		assert_eq!(only.data, expected_data);
-		assert_eq!(only.data.len(), 71);
+		assert_eq!(only.data.len(), 79);
 	}
 
 	/// An account's data as the built program left it, from a file that the
@@ -1869,109 +1829,6 @@ mod tests {
 		});
 		assert_eq!(
 			fetch_escrow_snapshot(&down, escrow, vault).await,
-			Err(ChainFailure::RpcUnavailable)
-		);
-	}
-
-	/// An endpoint of two nodes: one says which finalized block is the newest,
-	/// and the other, at `reads_at`, has `escrow`.
-	struct TwoNodes {
-		newest: (u64, u64),
-		reads_at: u64,
-		/// Whether the second node refuses a slot it has not reached, as the
-		/// protocol says, or answers from where it is.
-		refuses: bool,
-		escrow: Option<RawAccount>,
-	}
-
-	impl Transport for TwoNodes {
-		type Exchange<'a>
-			= Ready<Result<Reply, TransportError>>
-		where
-			Self: 'a;
-
-		fn exchange(&self, request: Request) -> Self::Exchange<'_> {
-			let request: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-			let id = &request["id"];
-			let finalized = |config: usize| {
-				assert_eq!(request["params"][config]["commitment"], "finalized");
-			};
-			let answer = if request["method"] == "getEpochInfo" {
-				finalized(0);
-				let (slot, height) = self.newest;
-				format!(
-					r#""result":{{"absoluteSlot":{slot},"blockHeight":{height},"epoch":1,"slotIndex":1,"slotsInEpoch":432000,"transactionCount":null}}"#
-				)
-			} else {
-				assert_eq!(request["method"], "getAccountInfo");
-				finalized(1);
-				let asked = request["params"][1]["minContextSlot"].as_u64().unwrap();
-				if self.refuses && self.reads_at < asked {
-					format!(
-						r#""error":{{"code":-32016,"message":"Minimum context slot has not been reached","data":{{"contextSlot":{}}}}}"#,
-						self.reads_at
-					)
-				} else {
-					format!(
-						r#""result":{{"context":{{"slot":{}}},"value":{}}}"#,
-						self.reads_at,
-						value_json(self.escrow.as_ref())
-					)
-				}
-			};
-			std::future::ready(Ok(Reply {
-				status: 200,
-				body: format!(r#"{{"jsonrpc":"2.0","id":{id},{answer}}}"#).into_bytes(),
-			}))
-		}
-	}
-
-	#[tokio::test]
-	async fn an_escrow_is_unopened_only_in_a_slot_after_the_height() {
-		let escrow = Address::from_bytes([1; 32]);
-		let node = |height, reads_at, refuses, escrow| {
-			Client::new(
-				TwoNodes {
-					newest: (9_000, height),
-					reads_at,
-					refuses,
-					escrow,
-				},
-				solana_kit_client::Limits::default(),
-			)
-		};
-		let open = RawAccount {
-			owner: Address::from_bytes([9; 32]),
-			data: vec![1],
-			executable: false,
-		};
-		let lamports = RawAccount {
-			owner: SYSTEM_PROGRAM,
-			data: Vec::new(),
-			executable: false,
-		};
-		for (rpc, unopened) in [
-			(node(500, 9_000, true, None), Ok(false)),
-			(node(501, 9_000, true, None), Ok(true)),
-			(node(501, 9_001, true, None), Ok(true)),
-			(node(501, 9_000, true, Some(lamports)), Ok(true)),
-			(node(501, 9_000, true, Some(open)), Ok(false)),
-		] {
-			assert_eq!(fetch_unopened_after(&rpc, escrow, 500).await, unopened);
-		}
-		// A node that is behind may not have the block that opened it.
-		for refuses in [true, false] {
-			let behind = node(501, 8_999, refuses, None);
-			assert!(fetch_unopened_after(&behind, escrow, 500).await.is_err());
-		}
-		let down = client(Scripted {
-			accounts: BTreeMap::new(),
-			genesis: String::new(),
-			blockhash: String::new(),
-			unavailable: true,
-		});
-		assert_eq!(
-			fetch_unopened_after(&down, escrow, 500).await,
 			Err(ChainFailure::RpcUnavailable)
 		);
 	}

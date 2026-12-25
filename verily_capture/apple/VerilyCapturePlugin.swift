@@ -13,7 +13,7 @@ import UIKit
 @MainActor
 public final class VerilyCapturePlugin: NSObject, NativePlugin {
     public let name = "verily-capture"
-    public let methods: [UInt32] = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12]
+    public let methods: [UInt32] = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13]
 
     private struct StoredCapture {
         let file: CaptureFile
@@ -52,6 +52,8 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
             return try await handleUploadCapture(data)
         case 9:
             return try handleDeleteCapture(data)
+        case 13:
+            return try soundLevel(data)
         default:
             throw PluginError.unavailable
         }
@@ -110,6 +112,7 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         ]
         let file = CaptureFile(url: url)
         let recorder = try AVAudioRecorder(url: file.url, settings: settings)
+        recorder.isMeteringEnabled = true
         guard recorder.record(forDuration: Double(seconds)) else { throw PluginError.native }
         audioRecorder = recorder
         audioFile = file
@@ -118,6 +121,16 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         // A phone locks itself when nobody touches it, and that ends the recording.
         UIApplication.shared.isIdleTimerDisabled = true
         return Data()
+    }
+
+    /// How many decibels the loudest moment is below the loudest one possible.
+    private func soundLevel(_ data: Data) throws -> Data {
+        guard data.isEmpty, let audioRecorder else { throw PluginError.invalidArgument }
+        audioRecorder.updateMeters()
+        let peak = audioRecorder.peakPower(forChannel: 0)
+        var out = Data()
+        appendU32(&out, peak.isFinite ? UInt32(max(0, min(160, -peak))) : 160)
+        return out
     }
 
     private func handleStopAudio(_ data: Data) async throws -> Data {

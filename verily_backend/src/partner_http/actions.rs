@@ -182,7 +182,7 @@ impl From<rpc::Error> for Failure {
 			),
 			"rewardTermsLocked" => unprocessable(
 				"reward_terms_locked",
-				"Funding this draft's reward has started, so its terms are fixed. Publish it, or use a new actionKey.",
+				"Funding this draft's reward has started, so it can't be updated. If no money was locked, its creator can open the draft in Verily after a few minutes to unlock it. Otherwise publish it, or use a new actionKey.",
 			),
 			"invalidTimeZone" => wrong(
 				"timeZone",

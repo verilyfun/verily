@@ -2751,6 +2751,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Edit action`
 	fn editor_edit_title(&self) -> &'static str;
+	/// Shown when publishing stops because an escrow with other terms than the draft's was opened for its reward. The draft can't be changed or funded any more.
+	///
+	/// `This action can't be published, because the escrow for its reward doesn't match. Start a new action instead.`
+	fn editor_escrow_mismatch(&self) -> &'static str;
 	/// Validation message for an empty required field.
 	///
 	/// `Fill this in.`
@@ -3399,6 +3403,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Enter an amount and the number of payouts to see the total.`
 	fn editor_reward_budget_incomplete(&self) -> &'static str;
+	/// Shown when a draft's reward can't be funded or published, because it would be over already.
+	///
+	/// `This reward's end date has passed. Choose a later one and save before you fund it.`
+	fn editor_reward_end_passed(&self) -> &'static str;
 	/// Validation for a reward ending too late.
 	///
 	/// `A reward can stay open for a year at most.`
@@ -3479,6 +3487,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Pay people who do it`
 	fn editor_reward_toggle(&self) -> &'static str;
+	/// Under the reward terms while a wallet that was asked to fund them could still do it.
+	///
+	/// `Funding has started, so this draft is fixed for now. If no money is locked within a few minutes, you can change it again.`
+	fn editor_reward_waiting(&self) -> &'static str;
 	/// Heading above safety notes that came with a draft.
 	///
 	/// `Before you publish`
@@ -3767,10 +3779,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This draft was changed somewhere else, so no money was sent.`
 	fn funding_draft_changed(&self) -> &'static str;
-	/// Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more.
+	/// Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more. The draft can be edited again.
 	///
-	/// `No money reached the escrow. You can fund this reward again.`
+	/// `No money was locked. You can change this draft, or fund it as it is.`
 	fn funding_lapsed(&self) -> &'static str;
+	/// Replaces fundingLapsed when the reward's end date has passed, so it can't be funded as it is. editorRewardEndPassed is shown next to it.
+	///
+	/// `No money was locked, so you can change this draft again.`
+	fn funding_lapsed_ended(&self) -> &'static str;
 	/// Shown when the escrow on chain has other terms than the draft. The money in it is locked.
 	///
 	/// `There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again.`
@@ -3779,9 +3795,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.`
 	fn funding_needs_android(&self) -> &'static str;
-	/// Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one.
+	/// Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one. What the check for the first one's escrow finds is shown below.
 	///
-	/// `You started funding this reward with another wallet, so nothing was sent from this one. Use the first wallet, or try again in a few minutes.`
+	/// `You started funding this reward with another wallet, so nothing was sent from this one.`
 	fn funding_other_wallet(&self) -> &'static str;
 	/// Shown when the wallet may have sent the funding transaction, and the server still can't see the escrow after a few minutes.
 	///
@@ -8421,6 +8437,9 @@ impl Messages for En {
 	fn editor_edit_title(&self) -> &'static str {
 		"Edit action"
 	}
+	fn editor_escrow_mismatch(&self) -> &'static str {
+		"This action can't be published, because the escrow for its reward doesn't match. Start a new action instead."
+	}
 	fn editor_field_required(&self) -> &'static str {
 		"Fill this in."
 	}
@@ -8923,6 +8942,9 @@ impl Messages for En {
 	fn editor_reward_budget_incomplete(&self) -> &'static str {
 		"Enter an amount and the number of payouts to see the total."
 	}
+	fn editor_reward_end_passed(&self) -> &'static str {
+		"This reward's end date has passed. Choose a later one and save before you fund it."
+	}
 	fn editor_reward_end_too_late(&self) -> &'static str {
 		"A reward can stay open for a year at most."
 	}
@@ -8986,6 +9008,9 @@ impl Messages for En {
 	}
 	fn editor_reward_toggle(&self) -> &'static str {
 		"Pay people who do it"
+	}
+	fn editor_reward_waiting(&self) -> &'static str {
+		"Funding has started, so this draft is fixed for now. If no money is locked within a few minutes, you can change it again."
 	}
 	fn editor_safety_heading(&self) -> &'static str {
 		"Before you publish"
@@ -9216,7 +9241,10 @@ impl Messages for En {
 		"This draft was changed somewhere else, so no money was sent."
 	}
 	fn funding_lapsed(&self) -> &'static str {
-		"No money reached the escrow. You can fund this reward again."
+		"No money was locked. You can change this draft, or fund it as it is."
+	}
+	fn funding_lapsed_ended(&self) -> &'static str {
+		"No money was locked, so you can change this draft again."
 	}
 	fn funding_mismatch(&self) -> &'static str {
 		"There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again."
@@ -9225,7 +9253,7 @@ impl Messages for En {
 		"To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app."
 	}
 	fn funding_other_wallet(&self) -> &'static str {
-		"You started funding this reward with another wallet, so nothing was sent from this one. Use the first wallet, or try again in a few minutes."
+		"You started funding this reward with another wallet, so nothing was sent from this one."
 	}
 	fn funding_sent_not_visible(&self) -> &'static str {
 		"We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice."

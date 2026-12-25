@@ -96,27 +96,6 @@ impl Gateway {
 		}
 	}
 
-	/// Whether the finalized chain is past block `height`, and there was still
-	/// no escrow at `escrow` in a slot after that.
-	///
-	/// `true` proves that a transaction which could land up to `height` did not
-	/// open it, and never will. Nothing else does, a failed read included.
-	pub async fn unopened_after(&self, escrow: Address, height: u64) -> Result<bool, ChainFailure> {
-		match self {
-			Self::Disabled => Err(ChainFailure::Unavailable),
-			Self::Solana(gateway) => {
-				chain::fetch_unopened_after(&gateway.client, escrow, height).await
-			}
-			Self::Planted(planted) => {
-				if planted.chain()?.block_height <= height {
-					return Ok(false);
-				}
-				let account = planted.account(&escrow, Commitment::Finalized)?;
-				Ok(crate::decide::opened(account.as_ref()).is_none())
-			}
-		}
-	}
-
 	/// The blockhash a creator transaction is built against.
 	///
 	/// A disabled gateway and an unavailable endpoint fail closed. A planted
@@ -128,10 +107,10 @@ impl Gateway {
 			Self::Disabled => Err(ChainFailure::Unavailable),
 			Self::Solana(gateway) => chain::fetch_recent_blockhash(&gateway.client).await,
 			Self::Planted(planted) => {
-				let height = planted.chain()?.block_height;
+				drop(planted.chain()?);
 				Ok(RecentBlockhash {
 					blockhash: Hash::from_bytes([0; 32]),
-					last_valid_block_height: height + chain::BLOCKHASH_LIFETIME,
+					last_valid_block_height: u64::MAX,
 				})
 			}
 		}
@@ -259,8 +238,6 @@ struct PlantedChain {
 	opening: BTreeMap<Address, RawAccount>,
 	/// Accounts `finalized` still has and `confirmed` no longer does.
 	closing: BTreeSet<Address>,
-	/// Height of the newest finalized block.
-	block_height: u64,
 	/// The cluster's clock, or the host's until a test moves it.
 	unix_time: Option<i64>,
 	/// How many more reads are answered. `None` answers all of them.
@@ -305,11 +282,6 @@ impl PlantedGateway {
 	/// Sets the cluster's clock to `unix_time`.
 	pub fn set_time(&self, unix_time: i64) {
 		self.lock().unix_time = Some(unix_time);
-	}
-
-	/// Sets the height of the newest finalized block.
-	pub fn set_block_height(&self, height: u64) {
-		self.lock().block_height = height;
 	}
 
 	/// Answers `reads` more reads and then none, as an endpoint going down
@@ -403,6 +375,6 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(recent.blockhash, Hash::from_bytes([0; 32]));
-		assert_eq!(recent.last_valid_block_height, 150);
+		assert_eq!(recent.last_valid_block_height, u64::MAX);
 	}
 }
