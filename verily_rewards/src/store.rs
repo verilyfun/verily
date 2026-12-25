@@ -32,7 +32,6 @@ use crate::decide::{
 	self, EscrowInput, EscrowState, EscrowUnknown, ExpectedEscrow, OpenEscrow, StoredExpiry,
 	confirmed_release_signature, inspect_funding, publish_block, review_blocks_release,
 };
-use crate::gateway::read_escrow_parts;
 use crate::schema::{
 	ActionRow, NewActionRow, NewPayoutWalletRow, NewRewardPayoutRow, NewRewardPoolRow,
 	NewWalletLinkChallengeRow, PayoutWalletRow, RewardPayoutRow, RewardPoolRow,
