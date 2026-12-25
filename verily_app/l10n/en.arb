@@ -4851,6 +4851,97 @@
       }
     }
   },
+  "reportOpen": "Report this action",
+  "@reportOpen": {
+    "description": "Opens the form to report an action, at the end of its page."
+  },
+  "reportTitle": "What's wrong with this action?",
+  "@reportTitle": {
+    "description": "Heading of the report form, above the reasons to choose from."
+  },
+  "reportBody": "A person reads it. We never tell the creator who sent it.",
+  "@reportBody": {
+    "description": "Explains what happens to a report."
+  },
+  "reportEmergency": "If someone is in danger right now, contact your local emergency services first.",
+  "@reportEmergency": {
+    "description": "Shown in the report form, because nobody at Verily can answer an emergency."
+  },
+  "reportDetailsLabel": "What did you see?",
+  "@reportDetailsLabel": {
+    "description": "Label of the field for the report's own words."
+  },
+  "reportDetailsHelper": "10 to 1,000 characters.",
+  "@reportDetailsHelper": {
+    "description": "How long the words of a report may be."
+  },
+  "reportSend": "Send report",
+  "@reportSend": {
+    "description": "Sends the report."
+  },
+  "reportSent": "Thanks for telling us. A person will look at it.",
+  "@reportSent": {
+    "description": "Confirms that a report arrived."
+  },
+  "reportLimited": "You've reported this creator many times today. Please try again tomorrow.",
+  "@reportLimited": {
+    "description": "Shown when someone reached the daily limit of reports about one other person."
+  },
+  "reportFailed": "We couldn't send your report. Please try again.",
+  "@reportFailed": {
+    "description": "A report could not be sent."
+  },
+  "safetyHeading": "Safety decisions",
+  "@safetyHeading": {
+    "description": "Heading above what was reported and is out of use, for its owner."
+  },
+  "safetyLoadFailed": "We couldn't load safety decisions",
+  "@safetyLoadFailed": {
+    "description": "Shown to an owner when the safety decisions about their things fail to load."
+  },
+  "safetyTarget": "{kind, select, action{Your action} attempt{Your attempt} account{Your account} app{Your App} other{Something of yours}}",
+  "@safetyTarget": {
+    "description": "What kind of thing a safety decision is about, for its owner.",
+    "placeholders": {
+      "kind": {
+        "type": "String"
+      }
+    }
+  },
+  "safetyState": "{status, select, held{We put this on hold for safety.} removed{We removed this for safety.} appealed{Your appeal is in. It stays on hold until someone else has looked at it.} other{Someone reported this. It's on hold until a person has looked at it.}}",
+  "@safetyState": {
+    "description": "What happened to something that was reported, for its owner.",
+    "placeholders": {
+      "status": {
+        "type": "String"
+      }
+    }
+  },
+  "safetyReason": "Reported for: {reason}",
+  "@safetyReason": {
+    "description": "Why something was reported, for its owner. The reason is a translated label.",
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "safetyAppealInvite": "Think this was a mistake? You can appeal once, within seven days of the decision. Someone else decides.",
+  "@safetyAppealInvite": {
+    "description": "Tells an owner that they can appeal a safety decision."
+  },
+  "safetyAppealLabel": "Why should we look again?",
+  "@safetyAppealLabel": {
+    "description": "Label of the field for an owner's appeal of a safety decision."
+  },
+  "safetyAppealHelper": "10 to 500 characters.",
+  "@safetyAppealHelper": {
+    "description": "How long an appeal of a safety decision may be."
+  },
+  "safetyAppealClosed": "This decision can't be appealed any more.",
+  "@safetyAppealClosed": {
+    "description": "Shown to an owner who already appealed, or whose week to appeal has passed."
+  },
   "appealsTitle": "Appeals on your actions",
   "@appealsTitle": {
     "description": "Title of the creator's appeals list."

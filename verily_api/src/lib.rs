@@ -1382,6 +1382,24 @@ pub struct AppealItem {
 	pub resolution_note: Option<String>,
 }
 
+/// The fewest characters a report or an appeal of a safety decision needs, so
+/// that there is something to act on.
+pub const MIN_SAFETY_TEXT_CHARS: usize = 10;
+/// The most characters a report may have.
+pub const MAX_REPORT_CHARS: usize = 1_000;
+/// The most characters an appeal of a safety decision may have.
+pub const MAX_SAFETY_APPEAL_CHARS: usize = 500;
+
+/// `text` without the space around it, when it has at most `most` characters
+/// and enough to act on.
+#[must_use]
+pub fn safety_text(text: &str, most: usize) -> Option<&str> {
+	let text = text.trim();
+	(MIN_SAFETY_TEXT_CHARS..=most)
+		.contains(&text.chars().count())
+		.then_some(text)
+}
+
 /// Why someone reported something. These are labels for a person to triage,
 /// never an automated judgment that content is unsafe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1457,6 +1475,14 @@ pub struct ModerationCaseRow {
 	/// Whether the caller may appeal this decision now.
 	#[serde(default)]
 	pub can_appeal: bool,
+	/// Whether the case is about the caller, or something of theirs. False for
+	/// a case they only reported, and always false for staff.
+	#[serde(default)]
+	pub owned: bool,
+	/// The name of what the case is about, for its owner only. Nothing when it
+	/// no longer exists.
+	#[serde(default)]
+	pub title: Option<String>,
 }
 
 /// One case as staff see it, with every step taken so far.
@@ -1852,6 +1878,18 @@ mod tests {
 		}))
 		.unwrap();
 		assert_eq!(row.appeal, AppealStatus::Unavailable);
+	}
+
+	#[test]
+	fn a_report_or_an_appeal_needs_enough_words_and_not_too_many() {
+		assert_eq!(safety_text("  0123456789\n", 500), Some("0123456789"));
+		assert_eq!(safety_text("  012345678  ", 500), None);
+		let most = "é".repeat(MAX_SAFETY_APPEAL_CHARS);
+		assert_eq!(safety_text(&most, MAX_SAFETY_APPEAL_CHARS), Some(&*most));
+		assert_eq!(
+			safety_text(&format!("{most}é"), MAX_SAFETY_APPEAL_CHARS),
+			None
+		);
 	}
 
 	#[test]

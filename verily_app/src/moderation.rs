@@ -280,6 +280,8 @@ mod tests {
 				notes: Some("The crossing has no signal.".into()),
 				held: true,
 				can_appeal: false,
+				owned: false,
+				title: None,
 			},
 			reported: Some(ReportedContent {
 				title: "Mural crossing".into(),
