@@ -63,6 +63,9 @@ fn fit(cells: &[MapCell], (width, height): Size) -> Camera {
 		.map(|pair| (pair[0], pair[1]))
 		.max_by_key(|(from, to)| to - from)
 		.unwrap_or((first, first));
+	// The same cell a full turn further east would round to another longitude,
+	// and a single place could then span the whole world.
+	let west = if west == first + WORLD { first } else { west };
 	let bounds = LatLngBounds::new(
 		center(MapCell {
 			north: south,
@@ -191,9 +194,13 @@ pub(super) fn actions(
 	let markers = group(&cells, camera, size);
 	let selection = remember("do.map.selection", String::new);
 	let selected = selection.get();
+	let chosen = placed
+		.iter()
+		.position(|(card, _)| card.id == selected)
+		.unwrap_or(0);
 	let active = markers
 		.iter()
-		.position(|marker| marker.indices.iter().any(|&i| placed[i].0.id == selected))
+		.position(|marker| marker.indices.contains(&chosen))
 		.unwrap_or(0);
 
 	let mut frame = View()
@@ -250,7 +257,8 @@ pub(super) fn actions(
 				.camera(camera)
 				.on_camera(Arc::clone(&move_to))
 				.closest(CLOSEST)
-				.held((markers[active].x, markers[active].y))
+				// Its own place, because a shared pin stands at another one.
+				.held(camera.project(center(cells[chosen]), size.0, size.1))
 				.marks(marks)
 				.build(),
 		);
@@ -410,6 +418,21 @@ mod tests {
 		}
 		let across = f64::from(SMALLEST.0) * metres(camera);
 		assert!((15_000.0..25_000.0).contains(&across), "{across}");
+	}
+
+	#[test]
+	fn places_on_one_longitude_open_on_their_streets_everywhere() {
+		let half = 180 * MapCell::PER_DEGREE;
+		for east in -half..half {
+			let [south, north] = [10_300, 10_301].map(|north| MapCell { north, east });
+			for cells in [&[south][..], &[south, north]] {
+				let camera = fit(cells, SMALLEST);
+				assert!(camera.zoom > 12.0, "{cells:?}: {camera:?}");
+				let (x, _) = camera.project(center(south), SMALLEST.0, SMALLEST.1);
+				let middle = (SMALLEST.0 - street_map::CONTROLS) / 2.0;
+				assert!((x - middle).abs() < 0.5, "{cells:?}: {x}");
+			}
+		}
 	}
 
 	#[test]
@@ -776,6 +799,27 @@ mod tests {
 		ui.tap(&everything).unwrap();
 		assert_eq!(pin(&ui), start);
 		assert!(ui.find_all(&everything).is_empty());
+	}
+
+	#[test]
+	fn zooming_holds_the_chosen_place_while_it_shares_a_pin() {
+		let (mut ui, _, room) = nearby(320.0);
+		open_map(&mut ui, room);
+		let sing = button("Show 2 actions including Sing");
+		ui.tap(&sing).unwrap();
+		let start = ui.find(&sing).unwrap().frame;
+		for _ in 0..3 {
+			ui.tap(&button("Zoom out")).unwrap();
+		}
+		assert!(ui.find(&button("Show 3 actions including Walk")).is_ok());
+		for _ in 0..3 {
+			ui.tap(&button("Zoom in")).unwrap();
+		}
+		let back = ui.find(&sing).unwrap().frame;
+		assert!(
+			(back.x - start.x).abs() < 0.1 && (back.y - start.y).abs() < 0.1,
+			"{start:?} {back:?}"
+		);
 	}
 
 	#[test]

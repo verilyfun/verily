@@ -251,6 +251,8 @@ async fn get(_: String) -> Option<(u16, String)> {
 #[derive(Default)]
 struct Shown {
 	squares: Vec<Square>,
+	/// What each square held, so that a refreshed one is drawn again.
+	lands: Vec<Arc<Basemap>>,
 	land: Arc<Basemap>,
 }
 
@@ -279,12 +281,18 @@ fn land_under(key: &str, camera: Camera, size: Size) -> Arc<Basemap> {
 		.first()
 		.zip(squares.first())
 		.is_none_or(|(old, new)| old.zoom == new.zoom);
-	if !squares.is_empty() && squares != shown.squares && (settled || same_zoom) {
+	let same = squares == shown.squares
+		&& lands
+			.iter()
+			.zip(&shown.lands)
+			.all(|(new, old)| Arc::ptr_eq(new, old));
+	if !squares.is_empty() && !same && (settled || same_zoom) {
 		let land = lands
 			.iter()
 			.fold(Basemap::default(), |land, square| land.join(square));
 		*shown = Shown {
 			squares,
+			lands,
 			land: Arc::new(land),
 		};
 	}
@@ -501,7 +509,9 @@ mod tests {
 		assert_eq!(under(0.0, 0.0, 0.0, (1200.0, 800.0)), [(0, 0, 0)]);
 		assert_eq!(under(0.0, 0.0, 1.0, (4000.0, 3000.0)).len(), 4);
 		for latitude in [-90.0, 90.0] {
-			for (zoom, x, y) in under(latitude, 0.0, 5.0, PHONE) {
+			let squares = under(latitude, 0.0, 5.0, PHONE);
+			assert!(!squares.is_empty(), "nothing at {latitude}");
+			for (zoom, x, y) in squares {
 				assert!(zoom == 5 && x < 32 && y < 32);
 			}
 		}
@@ -539,6 +549,11 @@ mod tests {
 				Arc::ptr_eq(&all, &look(far)),
 				"a rebuild draws nothing again"
 			);
+
+			arrive((2, 1, 1));
+			let refreshed = look(far);
+			assert!(!Arc::ptr_eq(&all, &refreshed), "old streets stayed");
+			let all = refreshed;
 
 			arrive((3, 3, 3));
 			assert!(Arc::ptr_eq(&all, &look(close)), "the map blinked");
