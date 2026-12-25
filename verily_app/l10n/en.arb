@@ -4255,6 +4255,10 @@
   "@meAttemptUnknownAction": {
     "description": "Stands in for an attempt's action title when the action is no longer listed."
   },
+  "meAttemptContinue": "Carry on",
+  "@meAttemptContinue": {
+    "description": "Opens the action of an attempt that isn't finished."
+  },
   "meAttemptStarted": "Started {date}",
   "@meAttemptStarted": {
     "description": "When an attempt began.",

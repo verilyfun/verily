@@ -204,6 +204,12 @@ pub async fn grant_reviewer(
 	Ok(())
 }
 
+/// Whether the signed-in account decides proof and reports, so that the app
+/// offers the way there to nobody else. Each operation checks it again.
+pub async fn can_review(cx: &rpc::QueryCx) -> rpc::Result<bool> {
+	is_reviewer(cx.db(), me(cx.context())?).await
+}
+
 /// Proof waiting for a person, oldest first, for a reviewer. Anyone else
 /// gets an empty queue: there is nothing here they may decide.
 pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>> {
