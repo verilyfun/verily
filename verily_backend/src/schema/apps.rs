@@ -217,30 +217,79 @@ pub struct VerilyAppWebhookDeliveryRow {
 	pub updated_at: Timestamp,
 }
 
-/// Partner-initiated verification request opened by a user at `/r/:request`.
-#[table(name = "verification_requests", index(app_id), index(status))]
+/// One App's request that one person proves something. See `docs/platform.md`.
+///
+/// `accepted` means someone answered and their proof may be on its way.
+/// `completed` means Verily decided it; the attempt says how.
+#[table(
+	name = "verification_requests",
+	index(app_id, created_at),
+	index(status, expires_at),
+	index(attempt_id),
+	unique(code_hash)
+)]
 pub struct VerificationRequestRow {
 	pub id: Id<VerificationRequestRow>,
 	#[db(on_delete = cascade)]
 	pub app_id: Id<VerilyAppRow>,
-	#[db(on_delete = cascade)]
-	pub action_id: Id<ActionRow>,
-	pub participant_id: Option<Id<AuthAccount>>,
-	pub attempt_id: Option<Id<Attempt>>,
-	#[db(max_len = 128)]
-	pub external_subject: Option<String>,
+	#[db(one_of("video", "photo", "audio", "location"))]
+	pub kind: String,
+	/// Whether Verily checks the instructions were met, or only the capture.
+	pub checks_content: bool,
+	/// The App's words, shown to the person.
+	#[db(max_len = 280)]
+	pub instructions: Option<String>,
+	#[db(private)]
+	pub place_latitude: Option<f64>,
+	#[db(private)]
+	pub place_longitude: Option<f64>,
+	#[db(private)]
+	pub place_radius_meters: Option<f64>,
+	/// Whether the person says a word Verily picks while recording.
+	pub spoken_challenge: bool,
+	/// Whether the App may download the capture.
+	pub share_evidence: bool,
 	#[db(max_len = 512)]
-	pub callback_url: Option<String>,
+	pub redirect_uri: String,
+	/// The App's own value, returned unchanged.
+	#[db(max_len = 256)]
+	pub state: Option<String>,
 	#[db(
-		one_of("open", "in_progress", "verified", "rejected", "expired", "cancelled"),
+		one_of("open", "accepted", "completed", "declined", "expired"),
 		default = "open"
 	)]
 	pub status: String,
-	#[db(private)]
-	pub receipt_jws: Option<String>,
+	/// Who answered. The App only ever learns `subject`.
+	#[db(on_delete = set_null)]
+	pub participant_id: Option<Id<AuthAccount>>,
+	#[db(max_len = 64)]
+	pub subject: Option<String>,
+	/// The private action and attempt that carry the proof.
+	#[db(on_delete = set_null)]
+	pub action_id: Option<Id<ActionRow>>,
+	#[db(on_delete = set_null)]
+	pub attempt_id: Option<Id<Attempt>>,
+	pub accepted_at: Option<Timestamp>,
+	/// SHA-256 of the newest receipt code.
+	#[db(private, max_len = 64)]
+	pub code_hash: Option<String>,
+	pub code_expires_at: Option<Timestamp>,
+	pub code_used_at: Option<Timestamp>,
+	pub completed_at: Option<Timestamp>,
 	pub expires_at: Timestamp,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 	#[db(updated_at)]
 	pub updated_at: Timestamp,
+}
+
+impl VerificationRequestRow {
+	/// Latitude, longitude and radius in metres, when a place was asked for.
+	pub(crate) fn place(&self) -> Option<(f64, f64, f64)> {
+		Some((
+			self.place_latitude?,
+			self.place_longitude?,
+			self.place_radius_meters?,
+		))
+	}
 }

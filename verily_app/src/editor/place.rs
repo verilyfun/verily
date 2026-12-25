@@ -12,8 +12,9 @@ use leptoskit::query::{now_ms, try_sleep};
 use leptoskit::reactive::Executor;
 use leptoskit_skribble::WiredRadio;
 
+use super::problems::{Issue, Problem, Problems, Spot};
 use crate::chrome;
-use crate::l10n::{L10n, use_l10n};
+use crate::l10n::use_l10n;
 use crate::location::{Fix, LocationFault, PLACE_LIMIT_MS};
 use crate::state::remember;
 use crate::theme;
@@ -80,28 +81,41 @@ impl Pin {
 		self,
 		required: bool,
 		radius: i64,
-		l: &L10n,
-	) -> Result<Option<Point>, &'static str> {
+	) -> Result<Option<Point>, Vec<Problem>> {
+		let (lat, lon) = self.text.get();
+		let (lat, lon) = (lat.trim(), lon.trim());
+		let mut found = Vec::new();
+		let mut read = |spot, text: &str, in_range: fn(f64) -> bool| {
+			let value = text.parse().ok().filter(|value| in_range(*value));
+			if value.is_none() {
+				found.push(Problem::new(
+					spot,
+					if text.is_empty() {
+						Issue::HalfAPin
+					} else {
+						Issue::Coordinates
+					},
+				));
+			}
+			value
+		};
+		let point = if !required && lat.is_empty() && lon.is_empty() {
+			None
+		} else {
+			let lat = read(Spot::Latitude, lat, |lat| valid((lat, 0.0)));
+			let lon = read(Spot::Longitude, lon, |lon| valid((0.0, lon)));
+			lat.zip(lon)
+		};
 		// Zero is valid on a template without a location check. Preserve
 		// other server-supported distances even if they aren't presets.
 		if !(0..=50_000).contains(&radius) || (required && radius == 0) {
-			return Err(l.editor_radius_invalid());
+			found.push(Problem::new(Spot::Radius, Issue::Radius));
 		}
-		let (lat, lon) = self.text.get();
-		let (lat, lon) = (lat.trim(), lon.trim());
-		if !required && lat.is_empty() && lon.is_empty() {
-			return Ok(None);
+		if found.is_empty() {
+			Ok(point)
+		} else {
+			Err(found)
 		}
-		if lat.is_empty() || lon.is_empty() {
-			return Err(l.editor_place_missing());
-		}
-		let point = lat
-			.parse()
-			.ok()
-			.zip(lon.parse().ok())
-			.filter(|point| valid(*point))
-			.ok_or_else(|| l.editor_coordinates_invalid())?;
-		Ok(Some(point))
 	}
 
 	pub(super) fn locating(self) -> bool {
@@ -161,7 +175,12 @@ impl Pin {
 		});
 	}
 
-	pub(super) fn fields(self, radius: RwSignal<i64>, saved: Option<i64>) -> Element {
+	pub(super) fn fields(
+		self,
+		radius: RwSignal<i64>,
+		saved: Option<i64>,
+		problems: Problems,
+	) -> Element {
 		let l = use_l10n();
 		let (lat, lon) = self.text.get();
 		let mut fields = View()
@@ -204,55 +223,44 @@ impl Pin {
 			}
 		}
 		fields
-			.child(
-				chrome::Field::builder()
-					.label(l.editor_latitude_label())
-					.value(lat)
-					.on_change(move |next| {
-						self.cancel();
-						self.text
-							.set((next.to_owned(), self.text.get_untracked().1));
-					})
-					.seed(212)
-					.build(),
-			)
-			.child(
-				chrome::Field::builder()
-					.label(l.editor_longitude_label())
-					.value(lon)
-					.on_change(move |next| {
-						self.cancel();
-						self.text
-							.set((self.text.get_untracked().0, next.to_owned()));
-					})
-					.seed(214)
-					.build(),
-			)
+			.child(problems.field(Spot::Latitude, lat, false, move |next| {
+				self.cancel();
+				self.text
+					.set((next.to_owned(), self.text.get_untracked().1));
+			}))
+			.child(problems.field(Spot::Longitude, lon, false, move |next| {
+				self.cancel();
+				self.text
+					.set((self.text.get_untracked().0, next.to_owned()));
+			}))
 			.child(chrome::Label(l.editor_radius(radius.get())))
 			.child(
-				View()
-					.class(theme::ROW)
-					.role(Role::RadioGroup)
-					.aria_label(l.editor_radius_semantic())
-					.children(
-						radius_options(saved, radius.get())
-							.into_iter()
-							.enumerate()
-							.map(|(index, meters)| {
-								let selected = radius.get() == meters;
-								WiredRadio::builder()
-									.theme(theme::PEN)
-									.class(
-										"grow shrink basis-28 min-w-0 font-[var(--mono)] font-semibold",
-									)
-									.label(l.editor_radius_choice(meters))
-									.selected(selected)
-									.seed(260 + index as i64)
-									.on_select(move || radius.set(meters))
-									.build()
-							})
-							.collect::<Vec<_>>(),
-					),
+				problems.choices(
+					Spot::Radius,
+					View()
+						.class(theme::ROW)
+						.role(Role::RadioGroup)
+						.aria_label(l.editor_radius_semantic())
+						.children(
+							radius_options(saved, radius.get())
+								.into_iter()
+								.enumerate()
+								.map(|(index, meters)| {
+									let selected = radius.get() == meters;
+									WiredRadio::builder()
+										.theme(theme::PEN)
+										.class(
+											"grow shrink basis-28 min-w-0 font-[var(--mono)] font-semibold",
+										)
+										.label(l.editor_radius_choice(meters))
+										.selected(selected)
+										.seed(260 + index as i64)
+										.on_select(move || radius.set(meters))
+										.build()
+								})
+								.collect::<Vec<_>>(),
+						),
+				),
 			)
 	}
 }
@@ -294,34 +302,48 @@ mod tests {
 	#[test]
 	fn save_requires_a_complete_finite_pair_and_a_radius_for_presence() {
 		Owner::new().with(|| {
+			use Issue::{Coordinates, HalfAPin};
+			use Spot::{Latitude, Longitude};
 			let pin = Pin::new("test");
-			let l = L10n::new(&[]);
-			assert_eq!(pin.for_save(false, 0, &l), Ok(None));
-			assert_eq!(pin.for_save(true, 100, &l), Err(l.editor_place_missing()));
-			for (lat, lon) in [
-				(" ", "0"),
-				("0", ""),
-				("bad", "bad"),
-				("NaN", "0"),
-				("0", "inf"),
-				("-90.001", "0"),
-				("0", "180.001"),
+			let wrong = |found: &[(Spot, Issue)]| {
+				Err(found
+					.iter()
+					.map(|(spot, issue)| Problem::new(*spot, *issue))
+					.collect::<Vec<_>>())
+			};
+			assert_eq!(pin.for_save(false, 0), Ok(None));
+			assert_eq!(
+				pin.for_save(true, 100),
+				wrong(&[(Latitude, HalfAPin), (Longitude, HalfAPin)])
+			);
+			for (lat, lon, found) in [
+				(" ", "0", &[(Latitude, HalfAPin)][..]),
+				("0", "", &[(Longitude, HalfAPin)]),
+				(
+					"bad",
+					"bad",
+					&[(Latitude, Coordinates), (Longitude, Coordinates)],
+				),
+				("NaN", "0", &[(Latitude, Coordinates)]),
+				("0", "inf", &[(Longitude, Coordinates)]),
+				("-90.001", "0", &[(Latitude, Coordinates)]),
+				("0", "180.001", &[(Longitude, Coordinates)]),
 			] {
 				pin.text.set((lat.into(), lon.into()));
-				assert!(pin.for_save(false, 100, &l).is_err(), "{lat}, {lon}");
+				assert_eq!(pin.for_save(false, 100), wrong(found), "{lat}, {lon}");
 			}
 			pin.text.set((" -90 ".into(), "+180".into()));
 			for radius in RADII.into_iter().chain([80, 120, 50_000]) {
-				assert_eq!(pin.for_save(true, radius, &l), Ok(Some((-90.0, 180.0))));
+				assert_eq!(pin.for_save(true, radius), Ok(Some((-90.0, 180.0))));
 			}
 			for radius in [-1, 0, 50_001] {
 				assert_eq!(
-					pin.for_save(true, radius, &l),
-					Err(l.editor_radius_invalid())
+					pin.for_save(true, radius),
+					wrong(&[(Spot::Radius, Issue::Radius)])
 				);
 			}
 			pin.load(Some(90.0), Some(-180.0));
-			assert_eq!(pin.for_save(false, 100, &l), Ok(Some((90.0, -180.0))));
+			assert_eq!(pin.for_save(false, 100), Ok(Some((90.0, -180.0))));
 		});
 	}
 
@@ -381,13 +403,14 @@ mod tests {
 	fn phone_width_fallback_offers_every_distance_and_keeps_the_typed_pair() {
 		test_runtime::install();
 		Owner::new().with(|| {
-			let l = L10n::new(&[]);
+			let l = crate::l10n::L10n::new(&[]);
 			let pin = Pin::new("test");
+			let problems = Problems::new("test");
 			let radius = RwSignal::new(120);
 			let mut ui = WidgetTester::new(
 				move || {
 					l.provide();
-					pin.fields(radius, Some(120))
+					pin.fields(radius, Some(120), problems)
 				},
 				320.0,
 				2400.0,
@@ -414,7 +437,7 @@ mod tests {
 				ui.find(&Finder::text(l.editor_radius(meters))).unwrap();
 			}
 			assert_eq!(
-				pin.for_save(true, radius.get(), &l),
+				pin.for_save(true, radius.get()),
 				Ok(Some((-12.3456789, 123.4)))
 			);
 		});

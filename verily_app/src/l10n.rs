@@ -975,6 +975,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Set a screen lock on this phone, then try again.`
 	fn approve_needs_lock(&self) -> &'static str;
+	/// In the place part of a change, when the action has no place name.
+	///
+	/// `No place named`
+	fn approve_no_place(&self) -> &'static str;
 	/// The action pays nothing.
 	///
 	/// `No reward`
@@ -1011,6 +1015,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Opens {date}`
 	fn approve_opens(&self, date: &str) -> String;
+	/// Below approvePublishedEarly.
+	///
+	/// `People can start it from {date}.`
+	fn approve_opens_done(&self, date: &str) -> String;
+	/// What confirming does, when the action has an opening time that is still to come.
+	///
+	/// `It’s published now, and people can start it from {date}.`
+	fn approve_opens_effect(&self, date: &str) -> String;
 	/// The action was edited after the agent read it.
 	///
 	/// `The action changed since your agent prepared this`
@@ -1043,6 +1055,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It’s live`
 	fn approve_published(&self) -> &'static str;
+	/// The change was confirmed, and the action opens later.
+	///
+	/// `It’s published`
+	fn approve_published_early(&self) -> &'static str;
 	/// How long a recording has to be.
 	///
 	/// `{shortest} to {longest} seconds long`
@@ -1069,7 +1085,7 @@ pub trait Messages: Send + Sync {
 	fn approve_resume(&self) -> &'static str;
 	/// What confirming does: the action is open again.
 	///
-	/// `People can start it again right away.`
+	/// `People can start it again whenever it’s open.`
 	fn approve_resume_effect(&self) -> &'static str;
 	/// The change was confirmed and the action is open.
 	///
@@ -1837,7 +1853,7 @@ pub trait Messages: Send + Sync {
 	fn capture_integrity_title(&self) -> &'static str;
 	/// Shown after Stop when leaving the app, or a phone call, ended the recording early. Nothing of it is kept.
 	///
-	/// `The recording stopped when you left the app. Start again when you’re ready.`
+	/// `The recording was interrupted. Start again when you’re ready.`
 	fn capture_interrupted(&self) -> &'static str;
 	/// Shown when a recording stopped itself at the maximum length.
 	///
@@ -2639,6 +2655,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Clear {label}`
 	fn editor_date_clear(&self, label: &str) -> String;
+	/// Validation for one date field.
+	///
+	/// `That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.`
+	fn editor_date_invalid(&self) -> &'static str;
 	/// Label of the action description field.
 	///
 	/// `What people do`
@@ -2663,10 +2683,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Fill this in.`
 	fn editor_field_required(&self) -> &'static str;
-	/// Shown when saving finds invalid fields.
+	/// Says beside Save and Publish where to look. Up to three fields are all named; past that, fields holds only the first.
 	///
-	/// `A few fields need a look before saving.`
-	fn editor_fix_errors(&self) -> &'static str;
+	/// `{count, plural, =1{One thing to fix: {fields}.} =2{Two things to fix: {fields}.} =3{Three things to fix: {fields}.} other{{count} things to fix, starting with {fields}.}}`
+	fn editor_fix_errors(&self, count: i64, fields: &str) -> String;
+	/// Names a field that every proof has, in editorFixErrors. The proof is its heading, such as 'Take a photo'.
+	///
+	/// `{field} under “{proof}”`
+	fn editor_fix_in_proof(&self, field: &str, proof: &str) -> String;
+	/// Adds the next field to the list in editorFixErrors.
+	///
+	/// `{fields}, {next}`
+	fn editor_fix_list(&self, fields: &str, next: &str) -> String;
 	/// Button that funds the reward and then publishes.
 	///
 	/// `Fund and publish`
@@ -2987,6 +3015,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `How many`
 	fn editor_movement_target_label(&self) -> &'static str;
+	/// Validation for a repetition target nobody could reach before the recording ends.
+	///
+	/// `{max, plural, =1{Only 1 fits in the longest time you allow.} other{Only {max} fit in the longest time you allow.}}`
+	fn editor_movement_target_too_many(&self, max: i64) -> String;
 	/// Breadcrumb under the new-action title.
 	///
 	/// `A place, a proof, and an optional reward`
@@ -3071,6 +3103,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `What people do for it`
 	fn editor_proof_instructions_label(&self) -> &'static str;
+	/// Shown under the proof choices when the server refuses one without saying which.
+	///
+	/// `Something about the proof can't be saved. Check each choice below.`
+	fn editor_proof_invalid(&self) -> &'static str;
 	/// Shown when five proofs already exist.
 	///
 	/// `An action can ask for five proofs at most.`
@@ -3245,7 +3281,7 @@ pub trait Messages: Send + Sync {
 	fn editor_remove_target(&self) -> &'static str;
 	/// Validation for the payout amount.
 	///
-	/// `Enter an amount above zero with at most 6 decimal places.`
+	/// `Enter an amount above zero, such as 0.5, with at most 6 decimal places.`
 	fn editor_reward_amount_invalid(&self) -> &'static str;
 	/// Label of the payout amount field.
 	///
@@ -3415,10 +3451,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading templates…`
 	fn editor_templates_loading(&self) -> &'static str;
+	/// Validation for text past its limit: how much to take out.
+	///
+	/// `{count, plural, =1{Too long by 1 character.} other{Too long by {count} characters.}}`
+	fn editor_text_too_long(&self, count: i64) -> String;
 	/// Helper for the time zone field.
 	///
 	/// `An IANA name, such as Europe/London or America/New_York.`
 	fn editor_time_zone_help(&self) -> &'static str;
+	/// Validation for the time zone. editorTimeZoneHelp is still shown under it.
+	///
+	/// `That isn't a time zone we know.`
+	fn editor_time_zone_invalid(&self) -> &'static str;
 	/// Label of the time zone field.
 	///
 	/// `Time zone for daily resets`
@@ -4905,7 +4949,7 @@ pub trait Messages: Send + Sync {
 	fn proof_reason_location_not_precise(&self) -> &'static str;
 	/// Public reason location_too_old.
 	///
-	/// `Your location was too old by the time it arrived. Try again.`
+	/// `Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic.`
 	fn proof_reason_location_too_old(&self) -> &'static str;
 	/// Public reason proof_missing.
 	///
@@ -5621,7 +5665,7 @@ pub trait Messages: Send + Sync {
 	fn verify_request_decline_instead(&self) -> &'static str;
 	/// Shown after turning a request down.
 	///
-	/// `You haven’t claimed this request. Returning to {app} tells them you declined. The request stays open.`
+	/// `Nothing was shared. {app} will be told you declined.`
 	fn verify_request_declined_body(&self, app: &str) -> String;
 	/// Shown after turning a request down.
 	///
@@ -5635,10 +5679,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This request has expired`
 	fn verify_request_expired_title(&self) -> &'static str;
-	/// When the request stops working.
-	///
-	/// `Answer by {time}`
-	fn verify_request_expires(&self, time: &str) -> String;
 	/// Under the header: which App sent the request.
 	///
 	/// `From {app}`
@@ -5793,11 +5833,11 @@ pub trait Messages: Send + Sync {
 	fn verify_request_shares_place(&self) -> &'static str;
 	/// What a signed receipt or result notification can contain.
 	///
-	/// `The result can include when it was issued and IDs for the request, action and attempt. This request doesn’t share proof files or your exact location.`
+	/// `Whether it passed, and when it was captured.`
 	fn verify_request_shares_result(&self) -> &'static str;
-	/// When an app-supplied or linked ID can be shared.
+	/// The id an App gets for this person. It differs for every App.
 	///
-	/// `If {app} supplied an ID, Verily returns it. Otherwise, Verily can include an ID just for this app if you’ve linked it. Accepting doesn’t link your account.`
+	/// `A private ID made only for {app}. Never your name, email, or account.`
 	fn verify_request_shares_subject(&self, app: &str) -> String;
 	/// Skips an optional place check.
 	///
@@ -5835,13 +5875,17 @@ pub trait Messages: Send + Sync {
 	///
 	/// `What they asked for`
 	fn verify_request_their_words(&self) -> &'static str;
+	/// How long the request still works.
+	///
+	/// `{minutes, plural, =1{Answer within 1 minute} other{Answer within {minutes} minutes}}`
+	fn verify_request_time_left(&self, minutes: i64) -> String;
 	/// Retries the last step after a failure.
 	///
 	/// `Try again`
 	fn verify_request_try_again(&self) -> &'static str;
 	/// The person reopened a request they turned down earlier.
 	///
-	/// `Nothing was captured or shared with {app}. Ask {app} for a new request if you change your mind.`
+	/// `Nothing was shared with {app}. Ask {app} for a new request if you change your mind.`
 	fn verify_request_you_declined_body(&self, app: &str) -> String;
 	/// The person reopened a request they turned down earlier.
 	///
@@ -6660,6 +6704,9 @@ impl Messages for En {
 	fn approve_needs_lock(&self) -> &'static str {
 		"Set a screen lock on this phone, then try again."
 	}
+	fn approve_no_place(&self) -> &'static str {
+		"No place named"
+	}
 	fn approve_no_reward(&self) -> &'static str {
 		"No reward"
 	}
@@ -6687,6 +6734,12 @@ impl Messages for En {
 	fn approve_opens(&self, date: &str) -> String {
 		format!("Opens {date}")
 	}
+	fn approve_opens_done(&self, date: &str) -> String {
+		format!("People can start it from {date}.")
+	}
+	fn approve_opens_effect(&self, date: &str) -> String {
+		format!("It’s published now, and people can start it from {date}.")
+	}
 	fn approve_outdated(&self) -> &'static str {
 		"The action changed since your agent prepared this"
 	}
@@ -6711,6 +6764,9 @@ impl Messages for En {
 	fn approve_published(&self) -> &'static str {
 		"It’s live"
 	}
+	fn approve_published_early(&self) -> &'static str {
+		"It’s published"
+	}
 	fn approve_recording(&self, shortest: i64, longest: i64) -> String {
 		format!("{shortest} to {longest} seconds long")
 	}
@@ -6730,7 +6786,7 @@ impl Messages for En {
 		"Resume your action"
 	}
 	fn approve_resume_effect(&self) -> &'static str {
-		"People can start it again right away."
+		"People can start it again whenever it’s open."
 	}
 	fn approve_resumed(&self) -> &'static str {
 		"Open again"
@@ -7339,7 +7395,7 @@ impl Messages for En {
 		"This phone couldn't vouch for the capture"
 	}
 	fn capture_interrupted(&self) -> &'static str {
-		"The recording stopped when you left the app. Start again when you’re ready."
+		"The recording was interrupted. Start again when you’re ready."
 	}
 	fn capture_limit_reached(&self, limit: &str) -> String {
 		format!("Stopped at the {limit} limit")
@@ -7991,6 +8047,9 @@ impl Messages for En {
 	fn editor_date_clear(&self, label: &str) -> String {
 		format!("Clear {label}")
 	}
+	fn editor_date_invalid(&self) -> &'static str {
+		"That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM."
+	}
 	fn editor_description_label(&self) -> &'static str {
 		"What people do"
 	}
@@ -8009,8 +8068,22 @@ impl Messages for En {
 	fn editor_field_required(&self) -> &'static str {
 		"Fill this in."
 	}
-	fn editor_fix_errors(&self) -> &'static str {
-		"A few fields need a look before saving."
+	fn editor_fix_errors(&self, count: i64, fields: &str) -> String {
+		if count == 1 {
+			format!("One thing to fix: {fields}.")
+		} else if count == 2 {
+			format!("Two things to fix: {fields}.")
+		} else if count == 3 {
+			format!("Three things to fix: {fields}.")
+		} else {
+			format!("{count} things to fix, starting with {fields}.")
+		}
+	}
+	fn editor_fix_in_proof(&self, field: &str, proof: &str) -> String {
+		format!("{field} under “{proof}”")
+	}
+	fn editor_fix_list(&self, fields: &str, next: &str) -> String {
+		format!("{fields}, {next}")
 	}
 	fn editor_fund_and_publish(&self) -> &'static str {
 		"Fund and publish"
@@ -8252,6 +8325,13 @@ impl Messages for En {
 	fn editor_movement_target_label(&self) -> &'static str {
 		"How many"
 	}
+	fn editor_movement_target_too_many(&self, max: i64) -> String {
+		if max == 1 {
+			"Only 1 fits in the longest time you allow.".to_owned()
+		} else {
+			format!("Only {max} fit in the longest time you allow.")
+		}
+	}
 	fn editor_new_subtitle(&self) -> &'static str {
 		"A place, a proof, and an optional reward"
 	}
@@ -8314,6 +8394,9 @@ impl Messages for En {
 	}
 	fn editor_proof_instructions_label(&self) -> &'static str {
 		"What people do for it"
+	}
+	fn editor_proof_invalid(&self) -> &'static str {
+		"Something about the proof can't be saved. Check each choice below."
 	}
 	fn editor_proof_max_reached(&self) -> &'static str {
 		"An action can ask for five proofs at most."
@@ -8449,7 +8532,7 @@ impl Messages for En {
 		"Remove the rep target"
 	}
 	fn editor_reward_amount_invalid(&self) -> &'static str {
-		"Enter an amount above zero with at most 6 decimal places."
+		"Enter an amount above zero, such as 0.5, with at most 6 decimal places."
 	}
 	fn editor_reward_amount_label(&self) -> &'static str {
 		"Per completion (USDC)"
@@ -8577,8 +8660,18 @@ impl Messages for En {
 	fn editor_templates_loading(&self) -> &'static str {
 		"Loading templates…"
 	}
+	fn editor_text_too_long(&self, count: i64) -> String {
+		if count == 1 {
+			"Too long by 1 character.".to_owned()
+		} else {
+			format!("Too long by {count} characters.")
+		}
+	}
 	fn editor_time_zone_help(&self) -> &'static str {
 		"An IANA name, such as Europe/London or America/New_York."
+	}
+	fn editor_time_zone_invalid(&self) -> &'static str {
+		"That isn't a time zone we know."
 	}
 	fn editor_time_zone_label(&self) -> &'static str {
 		"Time zone for daily resets"
@@ -9789,7 +9882,7 @@ impl Messages for En {
 		"Your location wasn't precise enough. Step outside or near a window and try again."
 	}
 	fn proof_reason_location_too_old(&self) -> &'static str {
-		"Your location was too old by the time it arrived. Try again."
+		"Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic."
 	}
 	fn proof_reason_missing(&self) -> &'static str {
 		"Some proof is still missing. Finish every step first."
@@ -10349,9 +10442,7 @@ impl Messages for En {
 		"Cancel this request"
 	}
 	fn verify_request_declined_body(&self, app: &str) -> String {
-		format!(
-			"You haven’t claimed this request. Returning to {app} tells them you declined. The request stays open."
-		)
+		format!("Nothing was shared. {app} will be told you declined.")
 	}
 	fn verify_request_declined_title(&self) -> &'static str {
 		"Request declined"
@@ -10361,9 +10452,6 @@ impl Messages for En {
 	}
 	fn verify_request_expired_title(&self) -> &'static str {
 		"This request has expired"
-	}
-	fn verify_request_expires(&self, time: &str) -> String {
-		format!("Answer by {time}")
 	}
 	fn verify_request_from(&self, app: &str) -> String {
 		format!("From {app}")
@@ -10503,12 +10591,10 @@ impl Messages for En {
 		"Whether you were inside their place. Never where you were."
 	}
 	fn verify_request_shares_result(&self) -> &'static str {
-		"The result can include when it was issued and IDs for the request, action and attempt. This request doesn’t share proof files or your exact location."
+		"Whether it passed, and when it was captured."
 	}
 	fn verify_request_shares_subject(&self, app: &str) -> String {
-		format!(
-			"If {app} supplied an ID, Verily returns it. Otherwise, Verily can include an ID just for this app if you’ve linked it. Accepting doesn’t link your account."
-		)
+		format!("A private ID made only for {app}. Never your name, email, or account.")
 	}
 	fn verify_request_skip_place(&self) -> &'static str {
 		"Continue without it"
@@ -10541,12 +10627,19 @@ impl Messages for En {
 	fn verify_request_their_words(&self) -> &'static str {
 		"What they asked for"
 	}
+	fn verify_request_time_left(&self, minutes: i64) -> String {
+		if minutes == 1 {
+			"Answer within 1 minute".to_owned()
+		} else {
+			format!("Answer within {minutes} minutes")
+		}
+	}
 	fn verify_request_try_again(&self) -> &'static str {
 		"Try again"
 	}
 	fn verify_request_you_declined_body(&self, app: &str) -> String {
 		format!(
-			"Nothing was captured or shared with {app}. Ask {app} for a new request if you change your mind."
+			"Nothing was shared with {app}. Ask {app} for a new request if you change your mind."
 		)
 	}
 	fn verify_request_you_declined_title(&self) -> &'static str {

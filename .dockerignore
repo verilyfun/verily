@@ -34,4 +34,5 @@ ios/Pods/
 docs/
 programs/
 templates/
-tool/
+tool/*
+!tool/install_mediapipe.sh

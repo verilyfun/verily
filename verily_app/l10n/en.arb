@@ -303,9 +303,50 @@
   "@editorFieldRequired": {
     "description": "Validation message for an empty required field."
   },
-  "editorFixErrors": "A few fields need a look before saving.",
+  "editorFixErrors": "{count, plural, =1{One thing to fix: {fields}.} =2{Two things to fix: {fields}.} =3{Three things to fix: {fields}.} other{{count} things to fix, starting with {fields}.}}",
   "@editorFixErrors": {
-    "description": "Shown when saving finds invalid fields."
+    "description": "Says beside Save and Publish where to look. Up to three fields are all named; past that, fields holds only the first.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "fields": {
+        "type": "String"
+      }
+    }
+  },
+  "editorFixList": "{fields}, {next}",
+  "@editorFixList": {
+    "description": "Adds the next field to the list in editorFixErrors.",
+    "placeholders": {
+      "fields": {
+        "type": "String"
+      },
+      "next": {
+        "type": "String"
+      }
+    }
+  },
+  "editorFixInProof": "{field} under “{proof}”",
+  "@editorFixInProof": {
+    "description": "Names a field that every proof has, in editorFixErrors. The proof is its heading, such as 'Take a photo'.",
+    "placeholders": {
+      "field": {
+        "type": "String"
+      },
+      "proof": {
+        "type": "String"
+      }
+    }
+  },
+  "editorTextTooLong": "{count, plural, =1{Too long by 1 character.} other{Too long by {count} characters.}}",
+  "@editorTextTooLong": {
+    "description": "Validation for text past its limit: how much to take out.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
   },
   "editorProofHeading": "Proof",
   "@editorProofHeading": {
@@ -318,6 +359,10 @@
   "editorProofNone": "Add at least one proof.",
   "@editorProofNone": {
     "description": "Shown when an action has no requirements."
+  },
+  "editorProofInvalid": "Something about the proof can't be saved. Check each choice below.",
+  "@editorProofInvalid": {
+    "description": "Shown under the proof choices when the server refuses one without saying which."
   },
   "editorAddProof": "Add proof",
   "@editorAddProof": {
@@ -641,6 +686,15 @@
   "@editorMovementTargetInvalid": {
     "description": "Validation for repetition targets."
   },
+  "editorMovementTargetTooMany": "{max, plural, =1{Only 1 fits in the longest time you allow.} other{Only {max} fit in the longest time you allow.}}",
+  "@editorMovementTargetTooMany": {
+    "description": "Validation for a repetition target nobody could reach before the recording ends.",
+    "placeholders": {
+      "max": {
+        "type": "int"
+      }
+    }
+  },
   "editorMovementSquats": "Squats",
   "@editorMovementSquats": {
     "description": "Name of the squats movement."
@@ -811,9 +865,17 @@
   "@editorTimeZoneHelp": {
     "description": "Helper for the time zone field."
   },
+  "editorTimeZoneInvalid": "That isn't a time zone we know.",
+  "@editorTimeZoneInvalid": {
+    "description": "Validation for the time zone. editorTimeZoneHelp is still shown under it."
+  },
   "editorScheduleDates": "Use YYYY-MM-DD or YYYY-MM-DD HH:MM in UTC. Dates alone open at midnight and end at 23:59. Leave either date blank for no limit.",
   "@editorScheduleDates": {
     "description": "How to enter the optional action window in UTC."
+  },
+  "editorDateInvalid": "That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.",
+  "@editorDateInvalid": {
+    "description": "Validation for one date field."
   },
   "editorOpensLabel": "Opens",
   "@editorOpensLabel": {
@@ -910,7 +972,7 @@
   "@editorRewardBudgetIncomplete": {
     "description": "Shown before the budget can be computed."
   },
-  "editorRewardAmountInvalid": "Enter an amount above zero with at most 6 decimal places.",
+  "editorRewardAmountInvalid": "Enter an amount above zero, such as 0.5, with at most 6 decimal places.",
   "@editorRewardAmountInvalid": {
     "description": "Validation for the payout amount."
   },
@@ -3420,7 +3482,7 @@
       }
     }
   },
-  "captureInterrupted": "The recording stopped when you left the app. Start again when you’re ready.",
+  "captureInterrupted": "The recording was interrupted. Start again when you’re ready.",
   "@captureInterrupted": {
     "description": "Shown after Stop when leaving the app, or a phone call, ended the recording early. Nothing of it is kept."
   },
@@ -4657,7 +4719,17 @@
   "@approvePauseEffect": {
     "description": "What confirming does: the action is paused."
   },
-  "approveResumeEffect": "People can start it again right away.",
+  "approveOpensEffect": "It’s published now, and people can start it from {date}.",
+  "@approveOpensEffect": {
+    "description": "What confirming does, when the action has an opening time that is still to come.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "2027-01-31 09:00 UTC"
+      }
+    }
+  },
+  "approveResumeEffect": "People can start it again whenever it’s open.",
   "@approveResumeEffect": {
     "description": "What confirming does: the action is open again."
   },
@@ -4888,6 +4960,24 @@
   "approveResumed": "Open again",
   "@approveResumed": {
     "description": "The change was confirmed and the action is open."
+  },
+  "approvePublishedEarly": "It’s published",
+  "@approvePublishedEarly": {
+    "description": "The change was confirmed, and the action opens later."
+  },
+  "approveOpensDone": "People can start it from {date}.",
+  "@approveOpensDone": {
+    "description": "Below approvePublishedEarly.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "2027-01-31 09:00 UTC"
+      }
+    }
+  },
+  "approveNoPlace": "No place named",
+  "@approveNoPlace": {
+    "description": "In the place part of a change, when the action has no place name."
   },
   "approveLiveDone": "Everyone can see it now.",
   "@approveLiveDone": {
@@ -5361,7 +5451,7 @@
       }
     }
   },
-  "verifyRequestSharesResult": "The result can include when it was issued and IDs for the request, action and attempt. This request doesn’t share proof files or your exact location.",
+  "verifyRequestSharesResult": "Whether it passed, and when it was captured.",
   "@verifyRequestSharesResult": {
     "description": "What a signed receipt or result notification can contain."
   },
@@ -5389,9 +5479,9 @@
       }
     }
   },
-  "verifyRequestSharesSubject": "If {app} supplied an ID, Verily returns it. Otherwise, Verily can include an ID just for this app if you’ve linked it. Accepting doesn’t link your account.",
+  "verifyRequestSharesSubject": "A private ID made only for {app}. Never your name, email, or account.",
   "@verifyRequestSharesSubject": {
-    "description": "When an app-supplied or linked ID can be shared.",
+    "description": "The id an App gets for this person. It differs for every App.",
     "placeholders": {
       "app": {
         "type": "String",
@@ -5399,13 +5489,12 @@
       }
     }
   },
-  "verifyRequestExpires": "Answer by {time}",
-  "@verifyRequestExpires": {
-    "description": "When the request stops working.",
+  "verifyRequestTimeLeft": "{minutes, plural, =1{Answer within 1 minute} other{Answer within {minutes} minutes}}",
+  "@verifyRequestTimeLeft": {
+    "description": "How long the request still works.",
     "placeholders": {
-      "time": {
-        "type": "String",
-        "example": "3:42 PM"
+      "minutes": {
+        "type": "int"
       }
     }
   },
@@ -5587,7 +5676,7 @@
   "@verifyRequestDeclinedTitle": {
     "description": "Shown after turning a request down."
   },
-  "verifyRequestDeclinedBody": "You haven’t claimed this request. Returning to {app} tells them you declined. The request stays open.",
+  "verifyRequestDeclinedBody": "Nothing was shared. {app} will be told you declined.",
   "@verifyRequestDeclinedBody": {
     "description": "Shown after turning a request down.",
     "placeholders": {
@@ -5665,7 +5754,7 @@
   "@verifyRequestYouDeclinedTitle": {
     "description": "The person reopened a request they turned down earlier."
   },
-  "verifyRequestYouDeclinedBody": "Nothing was captured or shared with {app}. Ask {app} for a new request if you change your mind.",
+  "verifyRequestYouDeclinedBody": "Nothing was shared with {app}. Ask {app} for a new request if you change your mind.",
   "@verifyRequestYouDeclinedBody": {
     "description": "The person reopened a request they turned down earlier.",
     "placeholders": {
@@ -7081,7 +7170,7 @@
   "@proofReasonLocationNotPrecise": {
     "description": "Public reason location_not_precise."
   },
-  "proofReasonLocationTooOld": "Your location was too old by the time it arrived. Try again.",
+  "proofReasonLocationTooOld": "Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic.",
   "@proofReasonLocationTooOld": {
     "description": "Public reason location_too_old."
   },
