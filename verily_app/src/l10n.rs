@@ -5299,6 +5299,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The App confirmed this.`
 	fn review_measured_app(&self) -> &'static str;
+	/// Shown to a reviewer for proof that a connected App turned down.
+	///
+	/// `The App said that this wasn't done.`
+	fn review_measured_app_refused(&self) -> &'static str;
 	/// Shown to a reviewer for a venue code proof.
 	///
 	/// `The venue code was right. It can't be used again.`
@@ -10479,6 +10483,9 @@ impl Messages for En {
 	}
 	fn review_measured_app(&self) -> &'static str {
 		"The App confirmed this."
+	}
+	fn review_measured_app_refused(&self) -> &'static str {
+		"The App said that this wasn't done."
 	}
 	fn review_measured_code(&self) -> &'static str {
 		"The venue code was right. It can't be used again."

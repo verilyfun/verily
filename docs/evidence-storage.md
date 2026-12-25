@@ -96,7 +96,10 @@ Only one confirmation reads a proof's bytes at a time. Each one counts, whether
 it passes or not, and holds a lease that lapses after ten minutes if the server
 stops halfway. When two recordings of one proof arrive together, one is checked
 and the other is told to try again. An upload can still be confirmed after its
-URL expires, until retention removes it.
+URL expires. An hour before retention may delete it, the server stops signing,
+confirming and accepting it, so nothing that starts in time finds its bytes
+gone. A recording that was reserved before its capture window opened, beyond two
+minutes for the clocks, is not proof for that window.
 
 ## Retention
 
@@ -121,7 +124,8 @@ digest and decisions.
 `verily_backend::jobs` sweeps evidence, and recordings that never became proof,
 in bounded batches via `rpc::cron`. A recording's row goes only after every
 stored version of it is deleted, so a storage failure, or a list of versions
-that can't be read in full, is retried. Decisions, digests, and audit rows
+that can't be read in full, is retried. Storage that stays silent for 30 seconds
+counts as a failure, and a sweep stops asking after two minutes. Decisions, digests, and audit rows
 outlive the bytes.
 
 ## Backblaze setup (staging and production)

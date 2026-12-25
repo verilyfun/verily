@@ -138,13 +138,16 @@ stateDiagram-v2
   after it is stored. Without a model or a local check only a person can
   answer, so the attempt goes straight to `pendingReview`.
 - **The check.** The worker checks two recordings at a time, on a queue of
-  their own that keeps at most 16 in line, and settles the attempt in the same
-  transaction as its decision. The app asks for the answer every three seconds
+  their own that keeps at most 16 in line, oldest first, and settles the attempt
+  in the same transaction as its decision. A check that ends without a decision
+  of its own, because a person decided first or the proof can't be checked,
+  settles the attempt too. The app asks for the answer every three seconds
   while the person waits on the result, and the attempt finishes without them
   too.
 - **Recovery.** Every five minutes a sweep retries checks that failed or whose
   server stopped, up to three tries, and checks recordings whose sender never
-  completed the attempt. A check may take ten minutes, and counts as abandoned
+  completed the attempt. It runs on the same queue, so it never adds a third
+  check. A check may take ten minutes, and counts as abandoned
   after twelve. After the last try, or once a safety hold is lifted,
   it hands a `verifying` attempt to a person. The proof is never lost.
 
@@ -621,15 +624,17 @@ evidence, in its own process, and that replay is what decides.
 - **Replay.** The worker reads the sealed evidence bytes (digest and length
   re-checked; bytes that differ or cannot be read go straight to a person as
   `media_unavailable`) and decodes them with ffmpeg: a photo is one frame, a
-  video 30 evenly spaced frames scaled to at most 640 px, audio 16 kHz mono PCM
-  of which at most 302 s is read. In a file with several video tracks, the
+  video is cut into 30 equal parts with one frame from each, scaled to at most
+  640 px, and audio is 16 kHz mono PCM of which at most 302 s is read. No frame
+  counts twice, so a video with fewer than 30 frames leaves parts empty. In a file with several video tracks, the
   track that is measured is the one that is judged. ffmpeg runs with argument
   lists, no network, 20 seconds for each run and 90 seconds in total, bounded
   output, and a private temp directory that is always deleted.
 - **Decision.** When the rule asks for nothing else, the replay decides with
   `verifier_type = mediapipe-local-check`: accepted (`local_check_matched`) when
   at least `minFrames` frames score at least `minScore` for the label,
-  otherwise rejected (`local_check_not_matched`).
+  otherwise rejected (`local_check_not_matched`). When the empty parts could
+  have made the difference, a person decides (`mp_replay_unavailable`).
 - **Length.** The replay also measures the recording. A match in a recording
   that is more than a second shorter or longer than the rule allows goes to a
   person (`media_duration_out_of_range`, shown to them as `recording_length`).
@@ -650,7 +655,7 @@ evidence, in its own process, and that replay is what decides.
   vote is kept either way, with the exact cause: `mp_runtime_unavailable`,
   `mp_model_download_failed`, `mp_model_digest_mismatch`,
   `mp_evidence_unreadable`, `mp_decoder_unavailable`, `mp_media_decode_failed`,
-  or `mp_replay_failed`.
+  `mp_frames_missing`, or `mp_replay_failed`.
 - **The phone is never asked.** The app does not run the check while the person
   captures, so it cannot yet say "we can't see your thumb". Whatever a phone
   reports would be advice to the person, never an input to the decision.
@@ -700,7 +705,7 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   to look at, so the queue says how they came out: how far the check-in was
   from the place, next to the radius and the accuracy the phone gave; how many
   movements were counted out of how many, or whether the phone was held still;
-  that the code was right; that the App confirmed. For a recording with a local
+  that the code was right; whether the App confirmed. For a recording with a local
   check it says whether the check matched and how long the recording runs. The
   server works these out when the proof comes in and stores them with it
   (`evidence.measurement`). They hold no coordinates and no model's score, only

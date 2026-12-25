@@ -10,6 +10,7 @@ use leptoskit_rpc as rpc;
 use leptoskit_rpc::server::jobs::{JobRow, JobState};
 use verily_api::AppProofPhase;
 use verily_api::AttemptStatus;
+use verily_api::ProofMeasurement;
 use verily_rewards::schema::ActionRow;
 use verily_shared::ActionRecurrence;
 use verily_shared::ActionRequirementKind;
@@ -27,6 +28,7 @@ use super::attempts::period_key;
 use super::attempts::status_of;
 use super::catalogue::is_open;
 use super::me;
+use super::measurement;
 use super::parse_id;
 use super::record_decision;
 use super::require_active;
@@ -833,6 +835,11 @@ pub(crate) async fn decide(
 	} else {
 		"verily-app-pull"
 	};
+	let answered = match outcome {
+		AppDecision::Accepted => Some(ProofMeasurement::App { confirmed: true }),
+		AppDecision::Rejected => Some(ProofMeasurement::App { confirmed: false }),
+		AppDecision::Expired => None,
+	};
 	let evidence = NewEvidence {
 		attempt_id: attempt.id,
 		requirement_key: requirement_key.to_owned(),
@@ -848,7 +855,7 @@ pub(crate) async fn decide(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
-		measurement: None,
+		measurement: answered.as_ref().and_then(measurement::to_stored),
 		captured_at: Utc::now(),
 	}
 	.insert(tx)
