@@ -666,15 +666,17 @@ fn next_step(
 		);
 	}
 	let proof = steps.proof.clone();
+	let place = if steps.outside_place {
+		Some(l10n.verify_request_place_not_confirmed(app))
+	} else if steps.place.is_some() {
+		Some(l10n.verify_request_place_skipped(app))
+	} else {
+		None
+	};
 	chrome::Card(
 		seed,
 		Fragment::new()
-			.with(
-				steps
-					.place
-					.is_some()
-					.then(|| chrome::Muted(l10n.verify_request_place_skipped(app))),
-			)
+			.with(place.map(chrome::Muted))
 			.with(chrome::Title(l10n.verify_request_step_media(kind)))
 			.with(chrome::Body(l10n.verify_request_step_media_body()))
 			.with(chrome::Primary(
@@ -706,6 +708,7 @@ mod tests {
 				VerificationRequestCapture {
 					attempt_id: "attempt-1".into(),
 					place: Some("place-1".into()),
+					outside_place: false,
 					proof: "proof-1".into(),
 				}
 			}),
@@ -819,6 +822,21 @@ mod tests {
 		ui.tap(&button("Open the camera")).unwrap();
 		assert_eq!(*opened.lock().unwrap(), ["place-1", "proof-1"]);
 		assert!(ui.find(&button("Cancel this request")).is_ok());
+	}
+
+	#[test]
+	fn someone_outside_the_place_hears_it_before_they_go_on() {
+		let mut item = view(VerificationRequestState::Accepted);
+		let steps = item.capture.as_mut().unwrap();
+		steps.place = None;
+		steps.outside_place = true;
+		let ui = tester(move || choices(&item, |_| {}, |_| {}));
+		shows(
+			&ui,
+			&["Verily couldn't confirm you're inside their place. Hiker will see that."],
+		);
+		assert!(ui.find(&button("Open the camera")).is_ok());
+		assert!(!ui.tree().contains("Skipped"));
 	}
 
 	#[test]
