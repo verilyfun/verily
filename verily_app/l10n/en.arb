@@ -7210,7 +7210,7 @@
   "@proofReasonLocationNotPrecise": {
     "description": "Public reason location_not_precise."
   },
-  "proofReasonLocationTooOld": "Your location was too old by the time it arrived. Try again.",
+  "proofReasonLocationTooOld": "Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic.",
   "@proofReasonLocationTooOld": {
     "description": "Public reason location_too_old."
   },

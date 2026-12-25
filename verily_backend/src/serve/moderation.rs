@@ -368,7 +368,12 @@ impl AppealProofs {
 		for requirement in requirements(&action)?.iter().filter(|r| r.is_required) {
 			let key = requirement.id.to_string();
 			let Some((id, _, level, kind)) = self.proofs.iter().find(|(_, k, ..)| k == &key) else {
-				return Err(rpc::Error::conflict("missingProof"));
+				// A place check refused for good ends the attempt before the
+				// other proofs. A reviewer can still uphold that.
+				if overturn {
+					return Err(rpc::Error::conflict("missingProof"));
+				}
+				continue;
 			};
 			if overturn && !proof_matches(backend, requirement.kind, kind, level) {
 				return Err(rpc::Error::conflict("reviewClosed"));

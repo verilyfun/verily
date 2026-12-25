@@ -4989,7 +4989,7 @@ pub trait Messages: Send + Sync {
 	fn proof_reason_location_not_precise(&self) -> &'static str;
 	/// Public reason location_too_old.
 	///
-	/// `Your location was too old by the time it arrived. Try again.`
+	/// `Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic.`
 	fn proof_reason_location_too_old(&self) -> &'static str;
 	/// Public reason proof_missing.
 	///
@@ -9952,7 +9952,7 @@ impl Messages for En {
 		"Your location wasn't precise enough. Step outside or near a window and try again."
 	}
 	fn proof_reason_location_too_old(&self) -> &'static str {
-		"Your location was too old by the time it arrived. Try again."
+		"Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic."
 	}
 	fn proof_reason_missing(&self) -> &'static str {
 		"Some proof is still missing. Finish every step first."
