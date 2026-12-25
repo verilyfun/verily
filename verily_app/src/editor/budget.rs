@@ -2,6 +2,7 @@
 //! them, so the total is exact.
 
 use leptoskit::prelude::Element;
+use verily_shared::RewardTermsDraft;
 
 use super::problems::Issue;
 use crate::chrome;
@@ -10,7 +11,7 @@ use crate::l10n::use_l10n;
 /// USDC's decimal places.
 const PLACES: usize = 6;
 /// The most one payout can be: a million USDC.
-const MAX_PAYOUT: i64 = 1_000_000_000_000;
+const MAX_PAYOUT: i64 = RewardTermsDraft::MAX_AMOUNT_PER_PAYOUT_ATOMS;
 
 /// One payout as typed, `2.5`, in atoms. The server reads it the same way: no
 /// sign, no exponent, and nothing left out before the point.

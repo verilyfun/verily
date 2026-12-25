@@ -337,6 +337,20 @@ pub struct RewardTermsDraft {
 	pub refund_delay_days: i64,
 }
 
+/// What the app offers and the server accepts. The escrow program has its own
+/// copy of all but the amount, which it leaves open. `verily_rewards` tests
+/// that they agree.
+impl RewardTermsDraft {
+	/// The most payouts one escrow can hold.
+	pub const MAX_PAYOUTS: u16 = 2_048;
+	/// One payout is at most 1,000,000 USDC.
+	pub const MAX_AMOUNT_PER_PAYOUT_ATOMS: i64 = 1_000_000_000_000;
+	/// Shortest refund delay, in days.
+	pub const MIN_REFUND_DELAY_DAYS: i64 = 3;
+	/// Longest refund delay, in days.
+	pub const MAX_REFUND_DELAY_DAYS: i64 = 30;
+}
+
 /// Create or save a draft. An optional [`RewardTermsDraft`] is stored by
 /// the server and stays editable only until funding starts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -525,9 +525,11 @@ retry always uses the same index.
   transaction serialization, with no network. PDA and vault vectors come from
   Agave's Rust derivation.
 - The server and the program are tested against the same files, in
-  `programs/verily_escrow/tests/mollusk/src/*.b64`: the open and close
-  transactions that the server builds and the Mollusk suite runs, and the escrow
+  `programs/verily_escrow/tests/mollusk/src`. The `.b64` files hold every
+  transaction that the server builds and the Mollusk suite runs, and the escrow
   and vault accounts that the program then writes and the server reads.
+  `server_limits.rs` holds the limits of a reward's terms, and `close_rule.rs`
+  when the program closes an escrow.
 - `devenv shell test:escrow` runs the `verily_escrow` unit tests, builds the
   SBF program (`verily_escrow_sbf`), refreshes the Pina IDL, and runs the
   Mollusk SPL Token integration suite.

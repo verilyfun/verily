@@ -12,6 +12,7 @@ use leptoskit::query::now_ms;
 use verily_api::DraftFunding;
 use verily_api::DraftRecurrence;
 use verily_api::DraftSchedule;
+use verily_shared::RewardTermsDraft;
 use verily_shared::Timestamp;
 
 use super::budget;
@@ -25,7 +26,7 @@ use crate::state::remember;
 use crate::theme;
 
 /// The most times one reward can be paid.
-const MAX_PAYOUTS: i64 = 2048;
+const MAX_PAYOUTS: i64 = RewardTermsDraft::MAX_PAYOUTS as i64;
 /// The most times one person can win it.
 const MAX_WINS: i64 = 365;
 
@@ -209,7 +210,9 @@ impl Schedule {
 			if let Some(issue) = issue {
 				wrong(Spot::Ends, issue);
 			}
-			match positive(&self.delay.get(), 30).filter(|days| *days >= 3) {
+			match positive(&self.delay.get(), RewardTermsDraft::MAX_REFUND_DELAY_DAYS)
+				.filter(|days| *days >= RewardTermsDraft::MIN_REFUND_DELAY_DAYS)
+			{
 				Some(days) => terms.refund_delay_days = days,
 				None => wrong(Spot::Refund, Issue::Refund),
 			}

@@ -819,8 +819,10 @@ mod tests {
 	use base64::Engine;
 	use solana_kit_client::{Reply, Request, Transport, TransportError};
 	use solana_kit_core::Address;
+	use solana_kit_core::crypto::Keypair;
 
 	use super::*;
+	use crate::custody::{CustodySigner, LocalKeypairSigner};
 	use crate::decide::{
 		DecodedEscrow, ExpectedEscrow, MAX_PAYOUTS, MIN_REFUND_DELAY_SECONDS, decode_escrow,
 		encode_escrow, inspect_funding, payout_bit_set,
@@ -1073,9 +1075,6 @@ mod tests {
 	async fn release_payout_compiles_dual_signs_submits_and_confirms() {
 		use std::sync::Mutex;
 
-		use crate::custody::{CustodySigner, LocalKeypairSigner, PayoutSigners};
-		use solana_kit_core::crypto::Keypair;
-
 		struct ReleaseRpc {
 			blockhash: String,
 			submitted: Mutex<Option<String>>,
@@ -1214,13 +1213,17 @@ mod tests {
 		data: Vec<u8>,
 	}
 
+	fn arbiter() -> Keypair {
+		Keypair::from_seed(&[4; 32])
+	}
+
 	/// The escrow the Mollusk suite opens with the server's own transaction, and
 	/// its address. Its files hold what the program then writes.
 	fn opened_by_the_program() -> (ExpectedEscrow, Address) {
 		let expected = ExpectedEscrow {
 			program: crate::config::ESCROW_PROGRAM_ID.parse().unwrap(),
 			creator: Address::from_bytes([3; 32]),
-			arbiter: Address::from_bytes([4; 32]),
+			arbiter: arbiter().address(),
 			mint: devnet_mint(),
 			pool_id: [7; 16],
 			amount_per_payout: 2_500_000,
@@ -1350,7 +1353,7 @@ mod tests {
 		let released: Vec<u16> = (0..MAX_PAYOUTS)
 			.filter(|index| payout_bit_set(&used.released, *index))
 			.collect();
-		assert_eq!(released, [10]);
+		assert_eq!(released, [258]);
 		// It ended two days after the suite's clock starts, and the refund
 		// window moved with it.
 		assert_eq!(used.expires_at, 1_800_172_800);
@@ -1369,17 +1372,84 @@ mod tests {
 		);
 	}
 
+	#[tokio::test]
+	async fn a_release_creates_the_winners_account_and_then_pays_it() {
+		let (expected, escrow) = opened_by_the_program();
+		let (program, mint) = (expected.program, expected.mint);
+		let vault = associated_token_address(escrow, mint).unwrap();
+		let winner = Address::from_bytes([6; 32]);
+		let winner_token = associated_token_address(winner, mint).unwrap();
+		let fee_payer = Keypair::from_seed(&[5; 32]);
+		let (arbiter, fee_payer_address) = (expected.arbiter, fee_payer.address());
+		let signer = |keypair| CustodySigner::Local(LocalKeypairSigner::from_keypair(keypair));
+		let recent = recent_blockhash();
+		let (wire, _signature) = build_and_sign_release_transaction(
+			program,
+			mint,
+			escrow,
+			vault,
+			winner,
+			258,
+			recent.blockhash,
+			recent.last_valid_block_height,
+			&PayoutSigners::new(signer(self::arbiter()), signer(fee_payer)),
+		)
+		.await
+		.unwrap();
+		let wire = STANDARD.encode(wire);
+		assert_eq!(
+			wire,
+			include_str!("../../programs/verily_escrow/tests/mollusk/src/release_transaction.b64")
+				.trim_end(),
+			"the Mollusk suite runs this file against the program"
+		);
+		let (tx, decoded) = decode(&wire);
+
+		assert_eq!(tx.message().signers(), [fee_payer_address, arbiter]);
+		tx.verify().expect("both have signed");
+		let [create, release] = decoded.as_slice() else {
+			panic!("two instructions");
+		};
+		assert_eq!(create.program, ASSOCIATED_TOKEN_PROGRAM);
+		assert_eq!(
+			create.accounts,
+			vec![
+				fee_payer_address,
+				winner_token,
+				winner,
+				mint,
+				SYSTEM_PROGRAM,
+				TOKEN_PROGRAM
+			]
+		);
+		assert_eq!(create.data, vec![1], "the idempotent creation");
+		assert_eq!(release.program, program);
+		assert_eq!(
+			release.accounts,
+			vec![arbiter, escrow, vault, winner_token, mint, TOKEN_PROGRAM]
+		);
+		// The index is 258, least significant byte first.
+		assert_eq!(release.data, vec![RELEASE_PAYOUT_DISCRIMINATOR, 2, 1]);
+	}
+
 	#[test]
 	fn end_early_carries_the_creator_and_the_escrow_only() {
-		let program = Address::from_bytes([9; 32]);
-		let creator = Address::from_bytes([3; 32]);
-		let (escrow, _bump) =
-			crate::decide::escrow_address(&program, &creator, &[7u8; 16]).unwrap();
+		let (expected, escrow) = opened_by_the_program();
+		let (program, creator) = (expected.program, expected.creator);
 		let instruction = build_end_early_instruction(program, creator, escrow);
 		let wire = build_creator_transaction(creator, recent_blockhash(), &[instruction]).unwrap();
+		assert_eq!(
+			wire,
+			include_str!(
+				"../../programs/verily_escrow/tests/mollusk/src/end_early_transaction.b64"
+			)
+			.trim_end(),
+			"the Mollusk suite runs this file against the program"
+		);
 		let (tx, decoded) = decode(&wire);
 
 		assert_eq!(tx.message().signers(), core::slice::from_ref(&creator));
+		assert!(tx.signatures().iter().all(Option::is_none));
 		let only = decoded.first().expect("one instruction");
 		assert_eq!(only.program, program);
 		assert_eq!(only.accounts, vec![creator, escrow]);

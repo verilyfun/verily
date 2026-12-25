@@ -11,6 +11,8 @@ use verily_escrow::MAX_PAYOUTS;
 use verily_escrow::PayoutReleased;
 use verily_escrow::RewardEscrow;
 
+use crate::close::SERVER_MINT;
+use crate::close::decode_transaction;
 use crate::harness::ATA_PROGRAM;
 use crate::harness::DAY;
 use crate::harness::DECIMALS;
@@ -24,6 +26,8 @@ use crate::harness::ata;
 use crate::harness::mint_account;
 use crate::harness::token_account;
 use crate::harness::wallet_account;
+use crate::open::SERVER_ARBITER;
+use crate::open::opened_by_the_server;
 
 /// An opened escrow and one participant ready to be paid.
 fn opened() -> (Harness, Pubkey) {
@@ -319,4 +323,62 @@ fn a_stored_bump_that_does_not_derive_the_escrow_is_rejected() {
 	outcome.assert_err(ProgramError::InvalidSeeds);
 	// The program never signed for an address it does not own.
 	assert_eq!(harness.token_amount(&recipient), 0);
+}
+
+/// The transaction `verily_rewards` signs to pay index 258 to a winner, whole.
+/// The server's own tests pin that it still builds exactly this.
+const SERVER_TRANSACTION: &str = include_str!("release_transaction.b64");
+const SERVER_FEE_PAYER: Pubkey =
+	Pubkey::from_str_const("8SFqwqnq4whPhs8icwHA2hQg3hUoN1qrCLK1SBx3WKwe");
+const SERVER_WINNER: Pubkey = Pubkey::new_from_array([6; 32]);
+
+/// The escrow that the server opened, after the server's release.
+pub fn released_by_the_server() -> Harness {
+	let (signers, instructions) = decode_transaction(SERVER_TRANSACTION);
+	assert_eq!(signers, [SERVER_FEE_PAYER, SERVER_ARBITER]);
+	let [_, release] = instructions.as_slice() else {
+		panic!("two instructions");
+	};
+	let release_signers: Vec<Pubkey> = release
+		.accounts
+		.iter()
+		.filter(|account| account.is_signer)
+		.map(|account| account.pubkey)
+		.collect();
+	assert_eq!(
+		release_signers,
+		[SERVER_ARBITER],
+		"the fee payer signs only for the fee and the winner's token account"
+	);
+
+	let mut harness = opened_by_the_server();
+	harness.set_account(SERVER_FEE_PAYER, wallet_account(SOL));
+	let (result, logs) = harness.process_transaction(&instructions);
+	assert!(
+		result.program_result.is_ok(),
+		"transaction failed; logs:\n{}",
+		logs.join("\n")
+	);
+	harness
+}
+
+#[test]
+fn the_servers_transaction_pays_the_winner_and_marks_index_258() {
+	let harness = released_by_the_server();
+	let amount = 2_500_000;
+	let winner_token = ata(&SERVER_WINNER, &SERVER_MINT);
+	assert_eq!(harness.token_amount(&winner_token), amount);
+	assert_eq!(harness.token_amount(&harness.vault), 299 * amount);
+	assert_eq!(
+		harness.lamports(&SERVER_FEE_PAYER) + harness.lamports(&winner_token),
+		SOL,
+		"the fee payer paid for the winner's token account"
+	);
+
+	let state = harness.escrow_state();
+	assert_eq!(state.released_count, 1);
+	let released: Vec<u16> = (0..MAX_PAYOUTS)
+		.filter(|index| state.is_released(*index))
+		.collect();
+	assert_eq!(released, [258]);
 }
