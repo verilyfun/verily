@@ -665,6 +665,129 @@ async fn a_rejection_can_be_appealed_once_by_its_participant() {
 	}
 }
 
+/// A recording that a reviewer refused `ago`, long after it came in. With its
+/// participant, the reviewer and the attempt.
+async fn refused_recording(ago: chrono::Duration) -> (World, Person, Person, String) {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let attempt = pending_attempt(&world, &ada, "squats").await;
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	world
+		.call(
+			&rex.identity,
+			review(&queue[0].id, false, "Too few squats."),
+		)
+		.await
+		.unwrap();
+	let db = world.db.system("let time pass in a test");
+	let now = chrono::Utc::now();
+	EvidenceDecision::update()
+		.set(|row| row.created_at, now - ago)
+		.run(&db)
+		.await
+		.unwrap();
+	Evidence::update()
+		.set(|row| row.submitted_at, now - chrono::Duration::days(60))
+		.run(&db)
+		.await
+		.unwrap();
+	Attempt::update()
+		.set(
+			|row| row.submitted_at,
+			Some(now - chrono::Duration::days(60)),
+		)
+		.run(&db)
+		.await
+		.unwrap();
+	(world, ada, rex, attempt)
+}
+
+/// How many files the clean-up deletes now.
+async fn cleaned_up(world: &World) -> usize {
+	verily_backend::jobs::run_evidence_retention_sweep(&world.db, &world.backend)
+		.await
+		.unwrap()
+}
+
+#[tokio::test]
+async fn a_refusal_can_be_appealed_for_a_week_and_its_proof_stays_as_long() {
+	let week = chrono::Duration::days(7);
+	let minute = chrono::Duration::minutes(1);
+	for (ago, open) in [(week - minute, true), (week, false)] {
+		let (world, ada, _, attempt) = refused_recording(ago).await;
+		let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+		let until: chrono::DateTime<chrono::Utc> =
+			mine[0].appeal_until.as_deref().unwrap().parse().unwrap();
+		assert_eq!(until > chrono::Utc::now(), open);
+		assert_eq!(mine[0].appeal == AppealStatus::Available, open);
+		assert_eq!(cleaned_up(&world).await, usize::from(!open));
+		let sent = world
+			.call(
+				&ada.identity,
+				SubmitAppeal {
+					attempt_id: attempt,
+					reason: "All ten are in the second half.".to_owned(),
+				},
+			)
+			.await;
+		if open {
+			sent.unwrap();
+			let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+			assert_eq!(mine[0].appeal, AppealStatus::Pending);
+			assert_eq!(mine[0].appeal_until, None);
+		} else {
+			assert_conflict(sent, "appealClosed");
+		}
+	}
+}
+
+#[tokio::test]
+async fn people_hear_when_their_appeal_cannot_be_accepted_any_more() {
+	let (world, ada, rex, attempt) = refused_recording(chrono::Duration::days(1)).await;
+	let appeal = world
+		.call(
+			&ada.identity,
+			SubmitAppeal {
+				attempt_id: attempt,
+				reason: "All ten are in the second half.".to_owned(),
+			},
+		)
+		.await
+		.unwrap()
+		.id;
+	let gone = async || {
+		let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+		(mine[0].appeal, mine[0].appeal_proof_gone)
+	};
+	assert_eq!(cleaned_up(&world).await, 0);
+	assert_eq!(gone().await, (AppealStatus::Pending, false));
+	verily_backend::schema::Appeal::update()
+		.set(
+			|row| row.created_at,
+			chrono::Utc::now() - chrono::Duration::days(31),
+		)
+		.run(&world.db.system("let time pass in a test"))
+		.await
+		.unwrap();
+	assert_eq!(cleaned_up(&world).await, 1);
+	assert_eq!(gone().await, (AppealStatus::Pending, true));
+
+	let resolve = |overturn| ResolveAppeal {
+		appeal_id: appeal.clone(),
+		overturn,
+		note: "I looked at it again.".to_owned(),
+	};
+	assert_conflict(
+		world.call(&rex.identity, resolve(true)).await,
+		"reviewMediaUnavailable",
+	);
+	world.call(&rex.identity, resolve(false)).await.unwrap();
+	assert_eq!(gone().await, (AppealStatus::Rejected, false));
+}
+
 async fn reviewed_world() -> World {
 	let world = world_with(low_threshold()).await;
 	world.seed().await;

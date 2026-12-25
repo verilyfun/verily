@@ -26,12 +26,15 @@ use super::attempts::POOL_EMPTY;
 use super::attempts::decision_history;
 use super::attempts::decision_status;
 use super::attempts::evidence_for;
+use super::attempts::latest_decision;
 use super::attempts::status_of;
 use super::db;
 use super::name;
 use super::requirements;
+use super::review::appeal_ends;
 use crate::schema::Appeal;
 use crate::schema::Attempt;
+use crate::schema::Evidence;
 
 /// One attempt as the person who made it sees it.
 pub(super) async fn attempt_row(
@@ -45,11 +48,16 @@ pub(super) async fn attempt_row(
 		.first(connection)
 		.await
 		.map_err(db)?;
+	let ends = if appeal.is_none() && status == AttemptStatus::Rejected {
+		Some(appeal_ends(connection, attempt).await.map_err(db)?)
+	} else {
+		None
+	};
 	let appeal = match appeal.as_ref().map(|row| row.status.as_str()) {
 		Some("open") => AppealStatus::Pending,
 		Some("overturned") => AppealStatus::Accepted,
 		Some("upheld") => AppealStatus::Rejected,
-		None if status == AttemptStatus::Rejected => AppealStatus::Available,
+		None if ends.is_some_and(|ends| Utc::now() < ends) => AppealStatus::Available,
 		_ => AppealStatus::Unavailable,
 	};
 	Ok(AttemptRow {
@@ -62,6 +70,9 @@ pub(super) async fn attempt_row(
 			.unwrap_or_default(),
 		status,
 		appeal,
+		appeal_until: ends.map(|ends| ends.to_rfc3339()),
+		appeal_proof_gone: appeal == AppealStatus::Pending
+			&& refused_recording_is_gone(connection, attempt).await?,
 		started_at: Some(attempt.started_at.to_rfc3339()),
 		reason: match action {
 			Some(action) => reason(connection, attempt, &requirements(action)?).await?,
@@ -69,6 +80,25 @@ pub(super) async fn attempt_row(
 		},
 		no_reward: no_reward(attempt),
 	})
+}
+
+/// Whether the file of a refused photo, video or sound recording is deleted.
+async fn refused_recording_is_gone(connection: &impl Read, attempt: &Attempt) -> rpc::Result<bool> {
+	let without_file = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt.id) & row.storage_path.is_null())
+		.all(connection)
+		.await
+		.map_err(db)?;
+	for evidence in without_file {
+		if matches!(evidence.kind.as_str(), "photo" | "video" | "audio")
+			&& !evidence.is_set_aside()
+			&& latest_decision(connection, evidence.id).await?
+				== Some(EvidenceDecisionStatus::Rejected)
+		{
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 /// The person's attempt at the action in this period, if they started one.

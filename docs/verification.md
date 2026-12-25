@@ -755,8 +755,10 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     checked again right before it is sent.
 - **Appeals** (`submit_appeal`) let a participant contest a rejection. The
   action's creator or a Verily reviewer lists and resolves them
-  (`list_review_appeals`, `resolve_appeal`), and nobody decides their own. An
-  open appeal keeps the proof for up to 30 days more, as
+  (`list_review_appeals`, `resolve_appeal`), and nobody decides their own. The
+  time to appeal ends a week after the refusal (`TIME_TO_APPEAL` in
+  `verily_backend/src/serve/review.rs`), and the app shows that moment next to
+  the refusal. The proof is never deleted before it. An open appeal keeps the proof for up to 30 days more, as
   [evidence storage](evidence-storage.md#retention) says.
   - Whoever decides sees the proof first (`get_appeal_proof`): what it had to
     show, the word to listen for, and the recording behind the same five-minute
@@ -764,7 +766,8 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     attempt, and it ends with the appeal. Nobody else can ask for it, the
     participant included.
   - The app offers **Accept** once every recording was opened. When the original
-    is gone, the appeal can only be turned down.
+    is gone, the appeal can only be turned down, and the participant is told so
+    beside it.
 - **Moderation** (`report_content`, `review_moderation_case`,
   `appeal_moderation` in `verily_backend/src/serve/moderation.rs`) takes
   reports on actions, attempts, accounts, and apps, in a fixed list of

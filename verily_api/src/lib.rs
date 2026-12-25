@@ -290,6 +290,14 @@ pub struct AttemptRow {
 	/// Server-owned eligibility and the outcome of any existing appeal.
 	#[serde(default)]
 	pub appeal: AppealStatus,
+	/// When a refusal without an appeal stops being open to one, as an RFC 3339
+	/// instant. It may have passed.
+	#[serde(default)]
+	pub appeal_until: Option<String>,
+	/// Whether the recording that an open appeal is about is deleted by now, so
+	/// that nobody can accept the appeal any more.
+	#[serde(default)]
+	pub appeal_proof_gone: bool,
 	/// The action, unless it has no page, as one that a partner App asked for.
 	#[serde(default)]
 	pub action_id: Option<String>,

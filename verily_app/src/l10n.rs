@@ -4607,6 +4607,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Cancel`
 	fn me_appeal_cancel(&self) -> &'static str;
+	/// An appeal was sent after the last moment for it.
+	///
+	/// `The time to appeal this has passed.`
+	fn me_appeal_closed(&self) -> &'static str;
+	/// Under a refused proof that can't be appealed any more.
+	///
+	/// `You could appeal this until {date}.`
+	fn me_appeal_ended(&self, date: &str) -> String;
 	/// An appeal could not be submitted.
 	///
 	/// `We couldn't send your appeal. Please try again.`
@@ -4615,6 +4623,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Appeal sent · waiting for the creator`
 	fn me_appeal_pending(&self) -> &'static str;
+	/// Under an open appeal whose recording is deleted by now.
+	///
+	/// `Nobody answered within 30 days, and we delete proof after that. So this appeal can't be accepted any more.`
+	fn me_appeal_proof_gone(&self) -> &'static str;
 	/// Explains the appeal reason's maximum length.
 	///
 	/// `Up to 1,000 characters.`
@@ -4643,6 +4655,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Appeal this decision`
 	fn me_appeal_title(&self) -> &'static str;
+	/// Under a refused proof: the last moment to appeal.
+	///
+	/// `You can appeal until {date}.`
+	fn me_appeal_until(&self, date: &str) -> String;
 	/// Opens the action of an attempt that isn't finished.
 	///
 	/// `Carry on`
@@ -10087,11 +10103,20 @@ impl Messages for En {
 	fn me_appeal_cancel(&self) -> &'static str {
 		"Cancel"
 	}
+	fn me_appeal_closed(&self) -> &'static str {
+		"The time to appeal this has passed."
+	}
+	fn me_appeal_ended(&self, date: &str) -> String {
+		format!("You could appeal this until {date}.")
+	}
 	fn me_appeal_failed(&self) -> &'static str {
 		"We couldn't send your appeal. Please try again."
 	}
 	fn me_appeal_pending(&self) -> &'static str {
 		"Appeal sent · waiting for the creator"
+	}
+	fn me_appeal_proof_gone(&self) -> &'static str {
+		"Nobody answered within 30 days, and we delete proof after that. So this appeal can't be accepted any more."
 	}
 	fn me_appeal_reason_helper(&self) -> &'static str {
 		"Up to 1,000 characters."
@@ -10113,6 +10138,9 @@ impl Messages for En {
 	}
 	fn me_appeal_title(&self) -> &'static str {
 		"Appeal this decision"
+	}
+	fn me_appeal_until(&self, date: &str) -> String {
+		format!("You can appeal until {date}.")
 	}
 	fn me_attempt_continue(&self) -> &'static str {
 		"Carry on"

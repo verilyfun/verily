@@ -4388,6 +4388,28 @@
   "@meAppealPending": {
     "description": "An appeal waiting for a decision."
   },
+  "meAppealUntil": "You can appeal until {date}.",
+  "@meAppealUntil": {
+    "description": "Under a refused proof: the last moment to appeal.",
+    "placeholders": {
+      "date": {}
+    }
+  },
+  "meAppealEnded": "You could appeal this until {date}.",
+  "@meAppealEnded": {
+    "description": "Under a refused proof that can't be appealed any more.",
+    "placeholders": {
+      "date": {}
+    }
+  },
+  "meAppealClosed": "The time to appeal this has passed.",
+  "@meAppealClosed": {
+    "description": "An appeal was sent after the last moment for it."
+  },
+  "meAppealProofGone": "Nobody answered within 30 days, and we delete proof after that. So this appeal can't be accepted any more.",
+  "@meAppealProofGone": {
+    "description": "Under an open appeal whose recording is deleted by now."
+  },
   "meAppealAccepted": "Appeal accepted",
   "@meAppealAccepted": {
     "description": "An appeal the creator accepted."
