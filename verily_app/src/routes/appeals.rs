@@ -149,6 +149,11 @@ fn review_card(
 					"reviewClosed" | "missingProof" | "ambiguousProof" | "notReviewer"
 						if args.variables.overturn =>
 					{
+						// Read again, the list turns Accept off where it can tell.
+						drop(
+							args.client
+								.invalidate_scope(&query_scope::<ListReviewAppeals>()),
+						);
 						l10n.appeals_cannot_accept()
 					}
 					_ => l10n.appeals_save_failed(),
@@ -274,6 +279,7 @@ mod tests {
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};
 
+	use crate::l10n::L10n;
 	use crate::partner_test::{
 		ButtonState, Visit, any_action, any_escrow, assert_one_request_per_press, button,
 	};
@@ -360,10 +366,21 @@ mod tests {
 			("network", "Reject", TRY_AGAIN, CANNOT_ACCEPT),
 		] {
 			let refusal = FnError::Server(code.into());
-			let (mut ui, _) = card(|| appeal("bridge"), Err(refusal));
+			let (mut ui, client) = card(|| appeal("bridge"), Err(refusal));
+			client.set_query_data(
+				&query_scope::<ListReviewAppeals>(),
+				ListReviewAppeals {}.into(),
+				vec![appeal("bridge")],
+			);
 			ui.tap(&button(choice)).unwrap();
 			settle();
 			ui.pump();
+			let list = client.get_query_state(
+				&query_scope::<ListReviewAppeals>(),
+				&ListReviewAppeals {}.into(),
+			);
+			let asked_again = list.unwrap().meta.is_invalidated;
+			assert_eq!(asked_again, said == CANNOT_ACCEPT, "{choice}: {code}");
 			let alerts = ui.find_all(&Finder::aria_role(AriaRole::Alert, said));
 			assert_eq!(alerts.len(), 1, "{choice}: {code}");
 			assert!(ui.find_all(&Finder::text(unsaid)).is_empty(), "{code}");
@@ -400,6 +417,40 @@ mod tests {
 		assert_eq!(ui.find_all(&Finder::text(TRY_AGAIN)).len(), 1);
 		assert_eq!(ui.find_all(&Finder::text(CANNOT_ACCEPT)).len(), 1);
 		assert_eq!(state(&ui, "Accept"), ButtonState::Disabled);
+	}
+
+	#[test]
+	fn a_list_that_is_read_again_keeps_the_answer_that_was_typed() {
+		const ANSWER: &str = "The rooftops aren't in it.";
+		let list = |client: &QueryClient, accept_blocked| {
+			client.set_query_data(
+				&query_scope::<ListReviewAppeals>(),
+				ListReviewAppeals {}.into(),
+				vec![AppealItem {
+					accept_blocked,
+					..appeal("bridge")
+				}],
+			);
+		};
+		let mut visit = Visit::open(Route::Appeals, |client| {
+			client.set_query_data(
+				&query_scope::<ListMyAppeals>(),
+				ListMyAppeals {}.into(),
+				Vec::new(),
+			);
+		});
+		list(&visit.client, false);
+		visit.ui.pump();
+		let note = Finder::aria_role(AriaRole::TextBox, L10n::new(&[]).appeals_note_label());
+		visit.ui.enter_text(&note, ANSWER).unwrap();
+		assert_eq!(visit.state("Accept"), [ButtonState::Ready]);
+
+		list(&visit.client, true);
+		visit.ui.pump();
+		assert_eq!(visit.state("Accept"), [ButtonState::Disabled]);
+		assert_eq!(visit.state("Reject"), [ButtonState::Ready]);
+		let note = visit.ui.find(&note).unwrap();
+		assert_eq!(note.props.value.as_deref(), Some(ANSWER));
 	}
 
 	#[test]

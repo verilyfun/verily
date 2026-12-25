@@ -215,7 +215,10 @@ async fn is_accept_blocked(
 	match accepted.await {
 		Ok(_) => Ok(false),
 		Err(error) => match error.message() {
-			"reviewClosed" | "missingProof" | "ambiguousProof" | "notReviewer" => Ok(true),
+			// Someone can close their account while the list is read. The next one
+			// leaves them out, and this one still has to show everyone else.
+			"reviewClosed" | "missingProof" | "ambiguousProof" | "notReviewer"
+			| "accountClosed" => Ok(true),
 			// Rejecting it would be refused as well.
 			"notRejected" => Ok(false),
 			_ => Err(error),
@@ -1066,5 +1069,28 @@ mod tests {
 		assert!(!can_appeal(&case, &trail, owner, deadline));
 		assert!(!can_appeal(&case, &trail, Id::new(), decided));
 		assert!(!can_appeal(&case, &trail[..1], owner, decided));
+	}
+
+	#[cfg(debug_assertions)]
+	#[tokio::test]
+	async fn an_account_closed_while_the_list_is_read_does_not_fail_it() {
+		use super::super::attempts::settlement_tests::accepted;
+		use super::super::attempts::settlement_tests::fixture;
+
+		let db = leptoskit_db::testing::sqlite()
+			.await
+			.system("appeal list test");
+		let (backend, action, auth) = fixture(&db, 1).await;
+		// As the list read it, just before the participant left.
+		let mut attempt = accepted(&db, &auth, &action, "walker@example.com").await;
+		attempt.rejection_code = Some("proof_rejected".to_owned());
+		crate::schema::NewAccountClosureRow {
+			account_id: attempt.participant_id,
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		let blocked = is_accept_blocked(&db, &backend, &attempt, false).await;
+		assert!(blocked.unwrap());
 	}
 }
