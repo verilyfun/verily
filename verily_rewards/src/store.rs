@@ -544,11 +544,17 @@ fn funding_lapsed(pool: &RewardPoolRow, snapshot: &EscrowSnapshot) -> bool {
 /// Funds the pool only when the finalized escrow matches the row.
 ///
 /// It can be asked as often as the caller likes, and a pool that an earlier
-/// check funded is returned as it is. Until the escrow is there it says what is
+/// check settled is returned as it is. Until the escrow is there it says what is
 /// known, and changes nothing: `escrowNotFinal` once it is on chain but could
-/// still be dropped, `escrowNotFound` while it could still appear, and
-/// `fundingLapsed` when it no longer can. An unusable answer, and a server on
-/// another network than the pool's, is `rewardsUnavailable`.
+/// still be dropped, and `escrowNotFound` while it could still appear. An
+/// unusable answer, and a server on another network than the pool's, is
+/// `rewardsUnavailable`.
+///
+/// When the escrow no longer can appear, the pool is a draft again. It keeps its
+/// id and its terms, which its creator can now change, and forgets the wallet,
+/// the escrow's address and the deadline: nothing signed for them opens
+/// anything. No payout exists, because only a pool that was funded gives them
+/// out. That is an answer and not a refusal, which would undo it.
 ///
 /// `signature` is stored for audit after the match, and an empty one or a
 /// `local-dev-` prefix is not stored. Nothing is decided from it.
@@ -565,7 +571,7 @@ pub async fn confirm_funding(
 		.ok_or(RewardsError::Reward(RewardProblem::PoolNotFound))?;
 	match parse_status(&pool.status) {
 		Some(RewardPoolStatus::AwaitingFunding) => {}
-		Some(RewardPoolStatus::Funded) => return Ok(pool_view(&pool)),
+		Some(RewardPoolStatus::Draft | RewardPoolStatus::Funded) => return Ok(pool_view(&pool)),
 		_ => return Err(RewardsError::Reward(RewardProblem::PoolNotAwaitingFunding)),
 	}
 	if !rewards.chain_ready() {
@@ -574,15 +580,20 @@ pub async fn confirm_funding(
 	let escrow = recorded_escrow(rewards, &pool)?;
 	let snapshot = escrow_snapshot(rewards, escrow).await?;
 	let Some(account) = decide::opened(snapshot.escrow.as_ref()) else {
-		return Err(RewardsError::Reward(
-			if seen_at_confirmed(rewards, escrow).await? {
-				RewardProblem::EscrowNotFinal
-			} else if funding_lapsed(&pool, &snapshot) {
-				RewardProblem::FundingLapsed
-			} else {
-				RewardProblem::EscrowNotFound
-			},
-		));
+		if seen_at_confirmed(rewards, escrow).await? {
+			return Err(RewardsError::Reward(RewardProblem::EscrowNotFinal));
+		}
+		if !funding_lapsed(&pool, &snapshot) {
+			return Err(RewardsError::Reward(RewardProblem::EscrowNotFound));
+		}
+		let mut draft = pool.clone();
+		draft.status = name(&RewardPoolStatus::Draft);
+		draft.creator_wallet = None;
+		draft.escrow_address = None;
+		draft.funding_open_before = None;
+		draft.updated_at = Utc::now();
+		replace_pool(connection, &pool, &mut draft).await?;
+		return Ok(pool_view(&draft));
 	};
 	let expected = expected_from_pool(rewards, &pool)?;
 	inspect_funding(&expected, escrow, Some(account), snapshot.vault.as_ref())
@@ -2158,11 +2169,13 @@ fn fundable_terms(
 	let max_amount = u64::try_from(decide::MAX_AMOUNT_PER_PAYOUT_ATOMS).unwrap_or(u64::MAX);
 	let expires_at = pool.expires_at.timestamp();
 	let refund_after = pool.refund_after.timestamp();
+	if expires_at <= Utc::now().timestamp() {
+		return Err(RewardsError::Reward(RewardProblem::PoolEnded));
+	}
 	if !(1..=max_amount).contains(&amount_per_payout)
 		|| !(1..=decide::MAX_PAYOUTS).contains(&max_payouts)
 		|| !(decide::MIN_REFUND_DELAY_SECONDS..=decide::MAX_REFUND_DELAY_SECONDS)
 			.contains(&refund_delay)
-		|| expires_at <= Utc::now().timestamp()
 		|| refund_after != expires_at.saturating_add(i64::from(refund_delay))
 	{
 		return Err(RewardsError::Reward(RewardProblem::EscrowMismatch));

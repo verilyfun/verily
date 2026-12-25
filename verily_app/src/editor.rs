@@ -523,6 +523,14 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 							_ if mismatched => {
 								notice.set(l10n.editor_escrow_mismatch().to_owned());
 							}
+							_ if unfunded() && schedule.has_ended() => {
+								let why = if schedule.locked() {
+									l10n.editor_reward_waiting()
+								} else {
+									l10n.editor_reward_end_passed()
+								};
+								notice.set(why.to_owned());
+							}
 							_ if unfunded() => {
 								notice.set(l10n.editor_fund_first().to_owned());
 								// It may have been funded elsewhere since this was read.
@@ -822,21 +830,31 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 											)
 											.with(chrome::Body(l10n.editor_reward_help()))
 											.with(
-												if schedule.funding.get() == DraftFunding::Ended {
-													Some(chrome::Muted(l10n.editor_reward_ended()))
-												} else if schedule.locked() {
-													Some(chrome::Muted(l10n.editor_reward_locked()))
-												} else if !reward.get().trim().is_empty()
-													&& !asked_or_published()
-													&& !outdated.get()
-													&& !can_fund()
-												{
-													Some(chrome::Muted(
-														l10n.editor_save_before_funding(),
-													))
-												} else {
-													None
-												},
+												match schedule.funding.get() {
+													DraftFunding::Ended => {
+														Some(l10n.editor_reward_ended())
+													}
+													DraftFunding::AwaitingFunding
+														if !funding.is_mismatched() =>
+													{
+														Some(l10n.editor_reward_waiting())
+													}
+													_ if schedule.locked() => {
+														Some(l10n.editor_reward_locked())
+													}
+													_ if reward.get().trim().is_empty()
+														|| asked_or_published()
+														|| outdated.get()
+														|| can_fund() =>
+													{
+														None
+													}
+													_ if schedule.has_ended() => {
+														Some(l10n.editor_reward_end_passed())
+													}
+													_ => Some(l10n.editor_save_before_funding()),
+												}
+												.map(chrome::Muted),
 											)
 											.with(funding.show(
 												saved_id.get().zip(revision.get()),

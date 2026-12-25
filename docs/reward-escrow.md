@@ -206,28 +206,30 @@ sequenceDiagram
 The creator signs once, for the terms they saw. The app names the version of the
 draft on its page, and `prepare_reward_funding` refuses any other as
 `revisionConflict` before it builds a transaction. Once it has built one, the
-draft can't be edited any more.
+draft can't be edited until nothing the server built can open the escrow any
+more.
 
 A wallet's answer proves nothing, and finalizing takes longer than the wallet
 does, so the app then asks `confirm_reward_funding` until the server is certain.
 The app asks 15 times over three minutes, less and less often, and only while the
-draft is open. Opening the draft asks again, on any device, and so does its
-"Check the escrow again" button. None of these funds anything. They need no
+draft is open. A little over five minutes after the wallet answered, whatever it
+answered, it looks once more. Opening the draft asks again, on any device, and so
+does its "Check the escrow again" button. None of these funds anything. They need no
 signature, and name no version of the draft, because by then the money may be in
 the escrow whatever happened to the draft since.
 
 | `confirm_reward_funding` says | What the chain showed                                    | Pool      |
 | ----------------------------- | -------------------------------------------------------- | --------- |
 | The pool                      | The escrow and its vault match at `finalized`            | `funded`  |
+| The pool                      | No escrow, and what was signed can't open it any more    | `draft`   |
 | `escrowNotFinal`              | The escrow is there at `confirmed`, and could be dropped | Unchanged |
 | `escrowNotFound`              | No escrow, and one could still appear                    | Unchanged |
-| `fundingLapsed`               | No escrow, and what was signed can't open it any more    | Unchanged |
 | `escrowMismatch`              | An escrow at `finalized` that isn't this pool's          | Unchanged |
 | `rewardsUnavailable`          | Nothing: a read failed, or this server can't tell        | Unchanged |
 
-A pool that is `funded` already is returned without reading the chain. One that
-was never prepared, or has ended or closed, waits for no escrow:
-`poolNotAwaitingFunding`.
+A pool that is `funded` or a `draft` already is returned without reading the
+chain, so a second device that still waits hears the same. One that has ended or
+closed waits for no escrow: `poolNotAwaitingFunding`.
 
 **One pool gets one escrow.** The escrow's address comes from the creator's
 wallet and the pool id, so another wallet would open a second escrow and lock
@@ -254,6 +256,21 @@ The read is a proof because the program reads the same clock, and that clock
 never goes back. Once a finalized slot is at or past the deadline without the
 escrow, every later slot is too. It doesn't matter how late the wallet is
 approved, or whether it puts a new blockhash into the transaction first.
+
+**A funding that lapsed leaves an ordinary draft.** When `confirm_reward_funding`
+finds the same proof, it puts the pool back to `draft`, under the pool's row lock
+and only if the pool is still the one it compared with the chain. The wallet, the
+escrow's address and `funding_open_before` are cleared. The pool's id, its terms
+and the draft's revision stay, because the draft still says what everyone read.
+So its creator can change it, take the reward off, or fund it from any wallet,
+and so can an App or an agent update it. No payout can exist by then: only a pool
+that was funded gives them out, and such a pool never waits for an escrow again.
+
+Only a read of the chain unlocks a draft. Saving one never takes one, so it works
+while the chain is out of reach, and until someone has looked, an App still gets
+`reward_terms_locked`. A pool without a deadline never unlocks by itself. A
+reward whose `expires_at` has passed can't be funded: `prepare_reward_funding`
+answers `poolEnded`, and the app asks for a later date.
 
 An escrow has the same address on every Solana network, so its absence counts
 only on the network the pool was prepared for. A server set to another cluster

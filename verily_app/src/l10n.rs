@@ -3379,6 +3379,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Enter an amount and the number of payouts to see the total.`
 	fn editor_reward_budget_incomplete(&self) -> &'static str;
+	/// Shown when a draft's reward can't be funded or published, because it would be over already.
+	///
+	/// `This reward's end date has passed. Choose a later one and save before you fund it.`
+	fn editor_reward_end_passed(&self) -> &'static str;
 	/// Validation for a reward ending too late.
 	///
 	/// `A reward can stay open for a year at most.`
@@ -3459,6 +3463,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Pay people who do it`
 	fn editor_reward_toggle(&self) -> &'static str;
+	/// Under the reward terms while a wallet that was asked to fund them could still do it.
+	///
+	/// `Funding has started, so this draft is fixed for now. If no money is locked within a few minutes, you can change it again.`
+	fn editor_reward_waiting(&self) -> &'static str;
 	/// Heading above safety notes that came with a draft.
 	///
 	/// `Before you publish`
@@ -3747,10 +3755,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This draft was changed somewhere else, so no money was sent.`
 	fn funding_draft_changed(&self) -> &'static str;
-	/// Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more.
+	/// Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more. The draft can be edited again.
 	///
-	/// `No money reached the escrow. You can fund this reward again.`
+	/// `No money was locked. You can change this draft, or fund it as it is.`
 	fn funding_lapsed(&self) -> &'static str;
+	/// Replaces fundingLapsed when the reward's end date has passed, so it can't be funded as it is. editorRewardEndPassed is shown next to it.
+	///
+	/// `No money was locked, so you can change this draft again.`
+	fn funding_lapsed_ended(&self) -> &'static str;
 	/// Shown when the escrow on chain has other terms than the draft. The money in it is locked.
 	///
 	/// `There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again.`
@@ -8882,6 +8894,9 @@ impl Messages for En {
 	fn editor_reward_budget_incomplete(&self) -> &'static str {
 		"Enter an amount and the number of payouts to see the total."
 	}
+	fn editor_reward_end_passed(&self) -> &'static str {
+		"This reward's end date has passed. Choose a later one and save before you fund it."
+	}
 	fn editor_reward_end_too_late(&self) -> &'static str {
 		"A reward can stay open for a year at most."
 	}
@@ -8945,6 +8960,9 @@ impl Messages for En {
 	}
 	fn editor_reward_toggle(&self) -> &'static str {
 		"Pay people who do it"
+	}
+	fn editor_reward_waiting(&self) -> &'static str {
+		"Funding has started, so this draft is fixed for now. If no money is locked within a few minutes, you can change it again."
 	}
 	fn editor_safety_heading(&self) -> &'static str {
 		"Before you publish"
@@ -9175,7 +9193,10 @@ impl Messages for En {
 		"This draft was changed somewhere else, so no money was sent."
 	}
 	fn funding_lapsed(&self) -> &'static str {
-		"No money reached the escrow. You can fund this reward again."
+		"No money was locked. You can change this draft, or fund it as it is."
+	}
+	fn funding_lapsed_ended(&self) -> &'static str {
+		"No money was locked, so you can change this draft again."
 	}
 	fn funding_mismatch(&self) -> &'static str {
 		"There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again."

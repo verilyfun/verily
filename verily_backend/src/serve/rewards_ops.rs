@@ -99,7 +99,8 @@ pub async fn prepare_reward_funding(
 }
 
 /// Verifies on-chain finalized escrow + vault state before marking the pool funded.
-/// Until then it says how far the escrow got, and the app asks again.
+/// Until then it says how far the escrow got, and the app asks again. Once the
+/// escrow can't open any more, the pool comes back as the draft it was.
 ///
 /// It needs no revision: it changes no terms, and once a wallet has sent, the
 /// money may be in the escrow whatever happened to the draft since.

@@ -591,8 +591,8 @@ async fn is_outdated(
 }
 
 /// Whether the person began funding the draft's reward, which locks the draft
-/// for good without giving it a new revision. An agent that asks after that is
-/// told so by the save itself.
+/// without giving it a new revision, until the reward is funded or can't be any
+/// more. An agent that asks meanwhile is told so by the save itself.
 async fn is_locked(connection: &impl Read, change: &AgentChange) -> rpc::Result<bool> {
 	let AgentChange::Edit { action_id, .. } = change else {
 		return Ok(false);

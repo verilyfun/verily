@@ -1041,6 +1041,14 @@
   "@editorRewardLocked": {
     "description": "Shown when reward terms can no longer change."
   },
+  "editorRewardWaiting": "Funding has started, so this draft is fixed for now. If no money is locked within a few minutes, you can change it again.",
+  "@editorRewardWaiting": {
+    "description": "Under the reward terms while a wallet that was asked to fund them could still do it."
+  },
+  "editorRewardEndPassed": "This reward's end date has passed. Choose a later one and save before you fund it.",
+  "@editorRewardEndPassed": {
+    "description": "Shown when a draft's reward can't be funded or published, because it would be over already."
+  },
   "editorRewardEnded": "This reward has ended, so nobody can earn it any more.",
   "@editorRewardEnded": {
     "description": "Under the reward terms of an action whose funded reward has ended."
@@ -1224,9 +1232,13 @@
   "@fundingMismatch": {
     "description": "Shown when the escrow on chain has other terms than the draft. The money in it is locked."
   },
-  "fundingLapsed": "No money reached the escrow. You can fund this reward again.",
+  "fundingLapsed": "No money was locked. You can change this draft, or fund it as it is.",
   "@fundingLapsed": {
-    "description": "Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more."
+    "description": "Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more. The draft can be edited again."
+  },
+  "fundingLapsedEnded": "No money was locked, so you can change this draft again.",
+  "@fundingLapsedEnded": {
+    "description": "Replaces fundingLapsed when the reward's end date has passed, so it can't be funded as it is. editorRewardEndPassed is shown next to it."
   },
   "fundingDraftChanged": "This draft was changed somewhere else, so no money was sent.",
   "@fundingDraftChanged": {

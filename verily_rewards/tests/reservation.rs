@@ -1180,6 +1180,40 @@ async fn a_slower_answer_keeps_the_later_deadline(db: Db) {
 	assert_eq!(row.funding_open_before, Some(2_300));
 }
 
+/// One device finds that the funding lapsed while another asks the wallet again.
+/// The new transaction can open the escrow, so the pool goes on waiting for it.
+async fn a_check_that_saw_nothing_leaves_a_new_transaction(db: Db) {
+	let rewards = rewards();
+	let Gateway::Planted(chain) = &rewards.gateway else {
+		panic!("the test gateway is planted");
+	};
+	let pool = unfunded(&db, "draft").await;
+	let wallet = Address::from_bytes([23; 32]).to_string();
+	chain.set_time(1_000);
+	prepare_funding(&db, &rewards, pool.creator, pool.action, &wallet)
+		.await
+		.expect("the first transaction");
+	chain.set_time(1_300);
+	let transaction = db.begin().await.expect("the second one's transaction");
+	prepare_funding(&transaction, &rewards, pool.creator, pool.action, &wallet)
+		.await
+		.expect("the second transaction");
+	let check = confirm_funding(&db, &rewards, pool.creator, pool.action, "");
+	tokio::pin!(check);
+	assert!(
+		tokio::time::timeout(StdDuration::from_millis(200), &mut check)
+			.await
+			.is_err(),
+		"the check waits while the other request holds the pool"
+	);
+	transaction.commit().await.expect("the second one commits");
+	assert!(matches!(check.await, Err(RewardsError::Contended)));
+	let row = pool_row(&db, pool.pool_id).await;
+	assert_eq!(row.status, "awaitingFunding");
+	assert_eq!(row.creator_wallet, Some(wallet));
+	assert_eq!(row.funding_open_before, Some(1_600));
+}
+
 /// Two wallets ask for one draft at once. One is given a transaction.
 async fn two_wallets_are_not_both_asked(db: Db) {
 	let rewards = rewards();
@@ -1212,6 +1246,7 @@ async fn separate_sqlite_connections_take_one_index_each() {
 	closing_waits_for_the_release(db.clone()).await;
 	a_second_check_keeps_the_reservation(db.clone()).await;
 	a_slower_answer_keeps_the_later_deadline(db.clone()).await;
+	a_check_that_saw_nothing_leaves_a_new_transaction(db.clone()).await;
 	two_wallets_are_not_both_asked(db.clone()).await;
 	the_account_cap_holds_under_contention(db).await;
 }
@@ -1232,6 +1267,7 @@ async fn separate_postgres_connections_lock_the_pool_row() {
 	closing_waits_for_the_release(db.clone()).await;
 	a_second_check_keeps_the_reservation(db.clone()).await;
 	a_slower_answer_keeps_the_later_deadline(db.clone()).await;
+	a_check_that_saw_nothing_leaves_a_new_transaction(db.clone()).await;
 	two_wallets_are_not_both_asked(db.clone()).await;
 	the_account_cap_holds_under_contention(db).await;
 }

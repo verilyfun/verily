@@ -608,7 +608,8 @@ pub(super) mod tests {
 
 	pub(in crate::editor) fn assert_held(screen: &mut Screen) {
 		let l10n = L10n::new(&[]);
-		assert_eq!(screen.shows(l10n.editor_reward_locked()), 1);
+		let why = [l10n.editor_reward_locked(), l10n.editor_reward_waiting()];
+		assert_eq!(why.map(|why| screen.shows(why)).iter().sum::<usize>(), 1);
 		assert!(screen.ui.tap(&button(SAVE)).is_err());
 		for label in [
 			l10n.editor_title_label(),

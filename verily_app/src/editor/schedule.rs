@@ -135,9 +135,17 @@ impl Schedule {
 		self.pending.get() || self.funding.get() != DraftFunding::Editable
 	}
 
+	/// Whether the reward would be over already, so that nobody can fund it.
+	pub fn has_ended(self) -> bool {
+		date(&self.expiry.get(), true).is_ok_and(|end| {
+			end.is_some_and(|end| u64::try_from(end.timestamp_millis()).unwrap_or(0) <= now_ms())
+		})
+	}
+
 	pub fn can_fund(self, amount: &str) -> bool {
 		!self.pending.get()
 			&& !self.funding.get().was_funded()
+			&& !self.has_ended()
 			&& self.saved.get().is_some_and(|(saved, terms)| {
 				!saved.is_empty()
 					&& amount == saved
