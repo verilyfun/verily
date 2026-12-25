@@ -647,23 +647,28 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
-	let measure_movement = move |window: CaptureWindow, navigation: Navigation| async move {
+	// The screen changes before the countdown is on its way, so that a second
+	// tap finds nothing to press.
+	let measure_movement = move |window: CaptureWindow, navigation: Navigation| {
 		let expected = capture_route(&window);
 		stage.set(Stage::Countdown(COUNTDOWN_SECONDS));
 		phase.set(Phase::Moving);
-		let here = || phase.try_get() == Some(Phase::Moving) && navigation.current() == expected;
-		let show = move |next| stage.set(next);
-		match measuring::run(&window, here, show, host::capture_motion_trace).await {
-			Some(Ok(trace_json)) => {
-				phase.set(Phase::Working);
-				submit_motion.mutate(SubmitMotionProof {
-					attempt_id: window.attempt_id,
-					requirement_id: window.requirement_id,
-					trace_json,
-				});
+		async move {
+			let here =
+				|| phase.try_get() == Some(Phase::Moving) && navigation.current() == expected;
+			let show = move |next| stage.set(next);
+			match measuring::run(&window, here, show, host::capture_motion_trace).await {
+				Some(Ok(trace_json)) => {
+					phase.set(Phase::Working);
+					submit_motion.mutate(SubmitMotionProof {
+						attempt_id: window.attempt_id,
+						requirement_id: window.requirement_id,
+						trace_json,
+					});
+				}
+				Some(Err(miss)) => phase.set(Phase::Missed(miss)),
+				None => phase.set(Phase::Ready),
 			}
-			Some(Err(miss)) => phase.set(Phase::Missed(miss)),
-			None => phase.set(Phase::Ready),
 		}
 	};
 
@@ -2392,6 +2397,11 @@ mod tests {
 			tester
 				.tap(&Finder::aria_role(AriaRole::Button, "Try again"))
 				.unwrap();
+			assert_eq!(
+				phase.get_untracked() == Phase::Moving,
+				reused,
+				"a second tap must not start another countdown"
+			);
 			crate::test_runtime::advance(Duration::ZERO);
 			let opened = client.mutation_states(&mutation_scope::<BeginCapture>());
 			assert_eq!(opened.is_empty(), reused, "after {minutes} minutes");
