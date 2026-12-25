@@ -262,6 +262,33 @@ A sketched map with the pin in place green and the radius as a hatched sage
 circle drawn in place green. The place's name and radius are written under
 it. Precise coordinates are never shown publicly.
 
+### Map
+
+Land is warm paper, or dusk at night. Parks are a soft green and water a soft
+blue, both only tints, so the pins and streets stay the loudest things on it.
+Those two colours belong to the map (`verily_ink::MAP`) and to nothing else.
+Pins and circles are place green. A pin stands in the middle of its rounded
+area, never at the exact place, and a hatched circle shows how far off it can
+be once that is larger than the pin.
+
+A map has zoom buttons at its top right and links to its data credits at its
+bottom left. In a phone's browser a finger drags the map and two fingers zoom
+it, so leave some of the page beside or below it to scroll by. Arrow buttons sit
+under it, for the keyboard and for the iPhone and Android apps, which can't drag
+a map yet: on the Do map once it has been moved or zoomed, and always on the map
+a creator places a pin on. Zooming keeps the chosen pin where it is.
+
+On the Do map, **Search this area** sits above the arrows, and only where a
+search can find more. The map stays where it is while it is searched and when
+nothing is there, and a line under it says what happened. In Nearby, "Use my
+location" stands above the list but below the map, so nothing pushes the map
+away from under a finger.
+
+When a creator places a pin, it stays in the middle and the map moves under it,
+so a thumb never covers the spot. An outlined pin means nothing is placed yet;
+a filled one is placed. For proof that has to come from the place, a hatched
+circle is then the exact area where it counts, and takes up about half the map.
+
 ### Escrow jar and reward chip
 
 Butter chip with a gold coin, the amount, and "in escrow" with a lock. The

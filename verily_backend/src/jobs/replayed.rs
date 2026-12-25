@@ -7,6 +7,7 @@ use verily_api::ProofMeasurement;
 use verily_api::QuickTask;
 use verily_shared::ActionLocalCheck;
 use verily_shared::LocalCheckTask;
+use verily_verification::cost::BudgetError;
 use verily_verification::local_check;
 use verily_verification::local_check::LocalCheckReplay;
 use verily_verification::local_check::model_pin_for;
@@ -150,7 +151,9 @@ impl Replayed {
 	/// Holds the AI policy's decision against the replay. Both have to be
 	/// satisfied, so a person looks when only the models are.
 	pub(super) fn weigh(&self, decision: NewEvidenceDecision) -> NewEvidenceDecision {
-		let undecided = decision.status == "manual_review" && decision.reason_code == NO_VERIFIER;
+		let undecided = decision.status == "manual_review"
+			&& (decision.reason_code == NO_VERIFIER
+				|| BudgetError::from_code(&decision.reason_code).is_some());
 		match self.objection() {
 			// Any other reason for a review comes from the models or the input
 			// policy, and the reviewer has to see it.
@@ -222,8 +225,13 @@ mod tests {
 			let held = replayed.weigh(models("accepted", "media_requirements_met"));
 			assert_eq!(outcome(&held), ("manual_review", reason));
 			// With no model to ask, the reviewer still learns what the replay saw.
-			let held = replayed.weigh(models("manual_review", "media_verifier_unavailable"));
-			assert_eq!(outcome(&held), ("manual_review", reason));
+			for silent in [
+				"media_verifier_unavailable",
+				"verification_budget_exhausted",
+			] {
+				let held = replayed.weigh(models("manual_review", silent));
+				assert_eq!(outcome(&held), ("manual_review", reason));
+			}
 			// Nothing else is replaced, least of all a warning about the input.
 			for (status, reason) in [
 				("rejected", "media_requirements_not_met"),

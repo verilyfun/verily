@@ -23,12 +23,14 @@ use verily_api::ActionCard;
 use verily_api::ActionDetail;
 use verily_api::ActionFilter;
 use verily_api::ActionMapPin;
+use verily_api::CATALOGUE_PAGE;
 use verily_api::DraftInput;
 use verily_api::DraftRow;
 use verily_api::DraftSaved;
 use verily_api::DraftSchedule;
 use verily_api::DraftStatus;
 use verily_api::MapCell;
+use verily_api::NEARBY_METERS;
 use verily_api::PhoneMotion;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
@@ -68,13 +70,9 @@ use crate::schema::ActionPlace;
 use crate::schema::NewActionPlace;
 use crate::schema::search_point;
 
-/// The most actions one catalogue page shows.
-const PAGE: usize = 50;
 /// How many live actions a catalogue read looks at before filtering: the
 /// closest ones for Nearby, and otherwise the newest.
 const SCAN: u64 = 500;
-/// Nearby search looks this far from the coarsened point.
-const NEARBY_METERS: f64 = 25_000.0;
 /// The most proofs one action asks for.
 const MAX_PROOFS: usize = 5;
 /// The widest circle an action's place may draw.
@@ -176,7 +174,7 @@ async fn available(
 			cell,
 			distance,
 		});
-		if found.len() == PAGE {
+		if found.len() == CATALOGUE_PAGE {
 			break;
 		}
 	}
@@ -302,7 +300,7 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		}
 	}
 	let uptake = if is_creator {
-		let counts = uptake::counts(cx.db(), viewer, Some(action.id)).await?;
+		let counts = uptake::counts(cx.db(), viewer, [action.id]).await?;
 		uptake::of(&opportunity, &counts)
 	} else {
 		None
@@ -416,7 +414,7 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 		.all(cx.db())
 		.await
 		.map_err(db)?;
-	let counts = uptake::counts(cx.db(), creator, None).await?;
+	let counts = uptake::counts(cx.db(), creator, actions.iter().map(|action| action.id)).await?;
 	let mut rows = Vec::with_capacity(actions.len());
 	for action in actions {
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, creator.uuid())

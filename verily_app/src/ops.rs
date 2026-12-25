@@ -498,7 +498,9 @@ pub async fn get_reward_pool(
 /// Prepares the unsigned Solana escrow funding transaction for the creator's wallet.
 ///
 /// Refused as `revisionConflict` when the draft isn't the `revision` whose terms
-/// the creator saw.
+/// the creator saw, as `escrowExists` when there is an escrow to check instead,
+/// and as `fundingPending` while another wallet's transaction could still open
+/// one.
 #[leptoskit::rpc::mutation(name = "verily.prepare_reward_funding", crate = "leptoskit::rpc")]
 pub async fn prepare_reward_funding(
 	cx: &leptoskit::rpc::MutationCx,
@@ -509,7 +511,11 @@ pub async fn prepare_reward_funding(
 	verily_backend::serve::prepare_reward_funding(cx, action_id, creator_wallet, revision).await
 }
 
-/// Verifies on-chain escrow funding state after wallet submission.
+/// Checks the chain for the reward's escrow. It needs no signature, and can be
+/// asked again until the pool is funded.
+///
+/// `funding_signature` is kept for the records and decides nothing. It's empty
+/// when the wallet gave none, or when nobody has just signed.
 #[leptoskit::rpc::mutation(name = "verily.confirm_reward_funding", crate = "leptoskit::rpc")]
 pub async fn confirm_reward_funding(
 	cx: &leptoskit::rpc::MutationCx,

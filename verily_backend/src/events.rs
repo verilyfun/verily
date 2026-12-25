@@ -56,7 +56,7 @@ pub(crate) const CONCURRENCY: usize = 8;
 /// Below every other job. A worker looks for its next job among the few that
 /// come first, so a long line of events must stand behind the rest, or free
 /// workers would see only events they may not start yet.
-pub(crate) const PRIORITY: i32 = -1;
+pub(crate) const PRIORITY: i32 = -2;
 
 /// Calls an event gets before Verily gives up. The waits between them double
 /// from 30 seconds to two hours, about eight hours in all.

@@ -245,6 +245,7 @@ mod tests {
 			target_repetitions: None,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "requirement".into(),
 			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),

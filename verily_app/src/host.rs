@@ -19,6 +19,7 @@ use crate::model::ProofKind;
 #[cfg(any(test, all(feature = "native", target_arch = "wasm32")))]
 mod app_attest;
 pub(crate) mod coaching;
+pub(crate) mod measuring;
 pub(crate) mod recording;
 mod sent;
 
@@ -171,17 +172,16 @@ pub async fn capture_photo(window: &CaptureWindow) -> Result<CapturedMediaInfo, 
 	}
 }
 
-/// Prepares the per-window attested hardware key and starts continuous video or
-/// audio recording. Call [`stop_recording`] when the participant finishes.
+/// Starts continuous video or audio recording. [`prepare_capture`] has to come
+/// first. Call [`stop_recording`] when the participant finishes.
 pub async fn start_recording(window: &CaptureWindow) -> Result<(), HostFault> {
-	let challenge = ensure_capture_policy(window, &[ProofKind::Video, ProofKind::Audio])?;
+	ensure_capture_policy(window, &[ProofKind::Video, ProofKind::Audio])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::start_recording(window, &challenge).await
+		native_capture::start_recording(window).await
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
-		let _ = challenge;
 		Err(HostFault::PluginMissing)
 	}
 }
@@ -478,27 +478,44 @@ pub async fn approve_change(
 	}
 }
 
-/// Prepares the per-window attested key (on Android) and captures a bounded
-/// canonical device motion trace JSON via `verily-capture`.
-pub async fn capture_motion_trace(
-	window: &CaptureWindow,
-	duration_ms: u32,
-) -> Result<String, HostFault> {
-	let challenge = ensure_capture_policy(window, &[ProofKind::Movement])?;
+/// Prepares the per-window attested key (on Android) and asks for the access
+/// that a recording or a movement needs, so that nothing holds up a countdown
+/// before [`start_recording`] or [`capture_motion_trace`].
+pub async fn prepare_capture(window: &CaptureWindow) -> Result<(), HostFault> {
+	let challenge = ensure_capture_policy(
+		window,
+		&[ProofKind::Movement, ProofKind::Video, ProofKind::Audio],
+	)?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::prepare_capture(window, &challenge).await?;
-		let plugin =
-			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
-		plugin
-			.capture_motion(duration_ms.clamp(1_000, 30_000))
-			.await
-			.map_err(|_| HostFault::Rejected)
+		native_capture::prepare_capture(window, &challenge).await
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
-		let _ = (challenge, duration_ms);
+		let _ = challenge;
 		Err(HostFault::PluginMissing)
+	}
+}
+
+/// Captures a bounded canonical device motion trace JSON via
+/// `verily-capture`. [`prepare_capture`] has to come first.
+pub async fn capture_motion_trace(duration_ms: u32) -> Result<String, measuring::Miss> {
+	#[cfg(all(feature = "native", target_arch = "wasm32"))]
+	{
+		let plugin =
+			verily_capture::guest::VerilyCapture::new().map_err(|_| measuring::Miss::NoSensors)?;
+		plugin
+			.capture_motion(duration_ms.clamp(1_000, 30_000))
+			.await
+			.map_err(|error| match error {
+				leptoskit_bridge::Error::Unavailable => measuring::Miss::NoSensors,
+				_ => measuring::Miss::Interrupted,
+			})
+	}
+	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+	{
+		let _ = duration_ms;
+		Err(measuring::Miss::NoSensors)
 	}
 }
 
@@ -838,11 +855,7 @@ mod native_capture {
 		Ok(media_info(media))
 	}
 
-	pub(super) async fn start_recording(
-		window: &CaptureWindow,
-		challenge: &[u8; 32],
-	) -> Result<(), HostFault> {
-		prepare_capture(window, challenge).await?;
+	pub(super) async fn start_recording(window: &CaptureWindow) -> Result<(), HostFault> {
 		let capture =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
 		// The screen stops the recording. The phone does it when the screen can't.
@@ -850,7 +863,12 @@ mod native_capture {
 		match window.kind {
 			ProofKind::Video => capture
 				.start_video(verily_capture::StartVideoRequest {
-					facing: verily_capture::CameraFacing::Back,
+					facing: if super::coaching::Target::from_window(window).is_some() {
+						// So that people see their count and themselves.
+						verily_capture::CameraFacing::Front
+					} else {
+						verily_capture::CameraFacing::Back
+					},
 					max_duration_seconds,
 					camera_session_id: super::coaching::camera_session_id(window),
 					record_audio: super::VIDEO_RECORD_AUDIO,
@@ -1235,6 +1253,7 @@ mod tests {
 			kind: ProofKind::Video,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			movement_kind: None,
 			target_repetitions: Some(10),
 		};
@@ -1268,6 +1287,7 @@ mod tests {
 			target_repetitions: None,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "requirement".into(),
 			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
@@ -1289,6 +1309,7 @@ mod tests {
 			target_repetitions: None,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "requirement".into(),
 			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),

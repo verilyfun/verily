@@ -49,6 +49,7 @@ use verily_shared::LocationObservation;
 use verily_shared::RewardProblem;
 use verily_verification::capture::KeyStorage;
 use verily_verification::capture::SignatureMode;
+use verily_verification::config::VerifierMode;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
 use verily_verification::key_attestation::KeySecurityLevel;
 use verily_verification::motion;
@@ -84,6 +85,7 @@ use crate::schema::CaptureWindowRow;
 use crate::schema::Evidence;
 use crate::schema::EvidenceDecision;
 use crate::schema::EvidenceUploadReservationRow;
+use crate::schema::EvidenceVerificationJobRow;
 use crate::schema::NewAttempt;
 use crate::schema::NewCaptureWindowRow;
 use crate::schema::NewEvidence;
@@ -308,6 +310,7 @@ fn window_view(
 			.then(|| recording_limits(requirement)),
 		motion: rule.and_then(phone_motion),
 		motion_duration_ms: rule.map(motion_duration_ms),
+		motion_rule: rule,
 		attempt_id: attempt.to_string(),
 		requirement_id: requirement.id.to_string(),
 		challenge,
@@ -1629,6 +1632,11 @@ pub async fn complete_attempt(
 	let mut status = status_of(&attempt.status);
 	if status == AttemptStatus::CollectingEvidence {
 		status = settle(cx.tx(), backend, &mut attempt).await?;
+		if status == AttemptStatus::Verifying {
+			// Not before here, because the phone signs a recording only after
+			// it is stored.
+			cx.enqueue(crate::jobs::LineUpRecordings {}).await?;
+		}
 	}
 	let next_requirement_id = if status == AttemptStatus::CollectingEvidence {
 		let action = ActionRow::query()
@@ -1647,6 +1655,38 @@ pub async fn complete_attempt(
 	Ok(AttemptOutcome {
 		status,
 		next_requirement_id,
+	})
+}
+
+/// What an attempt with undecided proof waits for: an automatic check that can
+/// still answer, or else a person. Without a model or a local check, only a
+/// person can, and an appeal is always a person's to decide.
+async fn waiting_for(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	requirements: &[ActionRequirementView],
+	appeal: Option<&super::moderation::AppealProofs>,
+) -> rpc::Result<AttemptStatus> {
+	let manual = backend.verification.config().mode == VerifierMode::ManualReview;
+	if appeal.is_some()
+		|| !requirements
+			.iter()
+			.any(|rule| is_media(rule.kind) && (!manual || rule.local_check.is_some()))
+	{
+		return Ok(AttemptStatus::PendingReview);
+	}
+	let checking = EvidenceVerificationJobRow::query()
+		.filter(|row| {
+			row.attempt_id.eq(attempt.id) & (row.status.eq("queued") | row.status.eq("running"))
+		})
+		.exists(connection)
+		.await
+		.map_err(db)?;
+	Ok(if checking {
+		AttemptStatus::Verifying
+	} else {
+		AttemptStatus::PendingReview
 	})
 }
 
@@ -1776,7 +1816,7 @@ async fn settle_in_transaction(
 		.iter()
 		.any(|decision| decision != &Some(EvidenceDecisionStatus::Accepted))
 	{
-		AttemptStatus::PendingReview
+		waiting_for(connection, backend, attempt, &requirements, appeal).await?
 	} else if action
 		.max_verified_completions
 		.is_some_and(|limit| action.verified_completions >= limit)
@@ -2237,7 +2277,8 @@ fn proof_decision(
 	}
 	let proof = media_proof(requirement);
 	let decided = match backend.verification.assess_media(&proof) {
-		verily_verification::openrouter::Outcome::Decided(assessment) => assessment.decision,
+		verily_verification::openrouter::Outcome::Decided(assessment)
+		| verily_verification::openrouter::Outcome::Unanswered { assessment, .. } => assessment.decision,
 		verily_verification::openrouter::Outcome::Unreadable { .. } => {
 			verily_verification::council::manual_review()
 		}

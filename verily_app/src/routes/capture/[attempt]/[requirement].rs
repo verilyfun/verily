@@ -9,6 +9,8 @@
 //! A missing plugin shows the integrity failure. It NEVER opens a gallery or
 //! a file picker.
 
+use std::cell::Cell;
+
 use leptoskit::component;
 use leptoskit::native::Live;
 use leptoskit::prelude::Element;
@@ -20,9 +22,13 @@ use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
+use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::now_ms;
 use leptoskit::query::use_query_client;
+use leptoskit::query::use_query_with;
 use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
+use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
@@ -38,10 +44,12 @@ use crate::host::PlaceFault;
 use crate::host::SigningFault;
 use crate::host::StopFault;
 use crate::host::coaching::{self, Counter, Target};
+use crate::host::measuring::{self, COUNTDOWN_SECONDS, Miss, STEP_BACK_SECONDS, Stage};
 use crate::host::recording::{self, Clock, Length};
 use crate::l10n::use_l10n;
 use crate::location::LocationFault;
 use crate::model::AttemptOutcome;
+use crate::model::AttemptRow;
 use crate::model::AttemptStatus;
 use crate::model::CaptureWindow;
 use crate::model::PlaceCheck;
@@ -81,6 +89,12 @@ enum Phase {
 	Ready,
 	Working,
 	Recording,
+	/// The phone counts down to a movement, or measures it.
+	Moving,
+	/// Time to step back before a counted exercise is filmed.
+	SteppingBack,
+	/// The movement can't count, so the phone didn't send it.
+	Missed(Miss),
 	Review,
 	Previewing,
 	PreviewFailed,
@@ -112,6 +126,7 @@ impl Phase {
 			| Self::NoLocation(_)
 			| Self::CheckAgain(_)
 			| Self::Interrupted
+			| Self::Missed(_)
 			| Self::AccessOff(_)
 			| Self::PluginMissing => true,
 			Self::Refused(reason) => reason.can_retry(),
@@ -271,6 +286,80 @@ fn CheckAgainNote(retry: PlaceRetry) -> Element {
 		.children(left.map(chrome::Muted))
 }
 
+/// The countdown to a movement and what to do until then, and how much of its
+/// time has passed.
+#[component]
+fn MovingPanel(stage: RwSignal<Stage>, prepare: String) -> Element {
+	let l10n = use_l10n();
+	let ink = verily_ink::tone_class("text", verily_ink::CHALK);
+	View()
+		.class(format!(
+			"items-center rounded-xl {}",
+			verily_ink::tone_class("bg", verily_ink::NIGHT)
+		))
+		.child(
+			View()
+				.class("relative w-64 min-h-32 justify-center px-8 py-6")
+				.child(sketches::viewfinder(256.0, 128.0, 71))
+				.child(
+					Element::text_from(move || match stage.get() {
+						Stage::Countdown(left) => l10n.capture_motion_countdown(i64::from(left)),
+						Stage::Measuring(_) => l10n.capture_motion_recording().to_owned(),
+					})
+					.class(format!("text-center {} {ink}", theme::HEADLINE))
+					.aria_live(Live::Assertive),
+				)
+				.child(
+					Element::text_from(move || match stage.get() {
+						Stage::Countdown(_) => prepare.clone(),
+						Stage::Measuring(percent) => {
+							l10n.capture_motion_progress(i64::from(percent))
+						}
+					})
+					.class(format!("text-center {} {ink}", theme::LABEL)),
+				),
+		)
+}
+
+/// Why a movement wasn't sent, and what to do differently.
+#[component]
+fn MissNote(miss: Miss) -> Element {
+	let l10n = use_l10n();
+	let (title, body) = match miss {
+		Miss::NoSensors => (
+			l10n.capture_motion_no_sensor(),
+			l10n.capture_motion_no_sensor_body(),
+		),
+		Miss::Interrupted => (
+			l10n.capture_motion_interrupted(),
+			l10n.capture_motion_interrupted_body(),
+		),
+		Miss::NotMatched(reason) => (
+			l10n.capture_motion_not_matched(),
+			match reason {
+				"motion_rotation_too_fast" => l10n.capture_motion_failure_too_fast(),
+				"motion_rotation_wrong_axis" => l10n.capture_motion_failure_wrong_axis(),
+				"motion_rotation_too_slow" => l10n.capture_motion_failure_too_slow(),
+				"motion_rotation_count_not_met" | "motion_shake_count_not_met" => {
+					l10n.capture_motion_failure_count()
+				}
+				"motion_toss_impact_too_high" | "motion_shake_force_too_high" => {
+					l10n.capture_motion_failure_impact()
+				}
+				"motion_toss_air_time_not_met" => l10n.capture_motion_failure_air_time(),
+				"motion_toss_impulses_not_detected" => l10n.capture_motion_failure_toss(),
+				"motion_not_steady" => l10n.capture_motion_failure_stillness(),
+				"motion_duration_out_of_range" => l10n.capture_motion_failure_duration(),
+				_ => l10n.capture_motion_failure_generic(),
+			},
+		),
+	};
+	View()
+		.class(theme::STACK)
+		.child(chrome::Title(title))
+		.child(chrome::Body(body).aria_live(Live::Polite))
+}
+
 /// Which access is off, and why this proof needs it.
 #[component]
 fn AccessOffNote(access: Access) -> Element {
@@ -297,6 +386,18 @@ async fn can_finish(window: &CaptureWindow, stored: &StoredProof) -> bool {
 	!stored.needs_signature || host::sent_from_here(window, &stored.digest_hex).await
 }
 
+/// The screen that `window` belongs to.
+fn capture_route(window: &CaptureWindow) -> Route {
+	Route::Capture(Capture {
+		attempt: window.attempt_id.clone(),
+		requirement: window.requirement_id.clone(),
+	})
+}
+
+/// How long a movement may be tried again in one capture window. The server
+/// closes it after 30 minutes, and the last try still has to be sent.
+const REUSE_WINDOW_MS: u64 = 25 * 60 * 1_000;
+
 /// The capture screen for one requirement.
 #[component]
 pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
@@ -306,7 +407,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let key = format!("capture.{attempt_id}.{requirement_id}");
 	let phase = remember(&format!("{key}.phase"), || Phase::Ready);
 	if let Phase::Finished(outcome) = phase.get() {
-		return outcome_page(route, navigation, outcome);
+		return outcome_page(route, navigation, latest_outcome(&attempt_id, outcome));
 	}
 	if let Some(page) = crate::external::page(route, navigation) {
 		return page;
@@ -316,6 +417,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let unsent = remember(&format!("{key}.unsent"), || None::<NextStep>);
 	let active_window = remember(&format!("{key}.window"), || None::<CaptureWindow>);
 	let counter = remember(&format!("{key}.counter"), || Counter::Loading);
+	// Changes a few times a second, so only the text that shows it reads it.
+	let stage = remember(&format!("{key}.stage"), || {
+		Stage::Countdown(COUNTDOWN_SECONDS)
+	});
+	let opened_ms = remember(&format!("{key}.opened"), || 0_u64);
 	let clock = Clock {
 		seconds: remember(&format!("{key}.seconds"), || 0),
 		length: remember(&format!("{key}.length"), || Length::TooShort),
@@ -529,6 +635,26 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
+	let measure_movement = move |window: CaptureWindow, navigation: Navigation| async move {
+		let expected = capture_route(&window);
+		stage.set(Stage::Countdown(COUNTDOWN_SECONDS));
+		phase.set(Phase::Moving);
+		let here = || phase.try_get() == Some(Phase::Moving) && navigation.current() == expected;
+		let show = move |next| stage.set(next);
+		match measuring::run(&window, here, show, host::capture_motion_trace).await {
+			Some(Ok(trace_json)) => {
+				phase.set(Phase::Working);
+				submit_motion.mutate(SubmitMotionProof {
+					attempt_id: window.attempt_id,
+					requirement_id: window.requirement_id,
+					trace_json,
+				});
+			}
+			Some(Err(miss)) => phase.set(Phase::Missed(miss)),
+			None => phase.set(Phase::Ready),
+		}
+	};
+
 	let submit_location = mutation(
 		&format!("{key}.submit_location"),
 		mutation_scope::<SubmitLocationProof>()
@@ -542,6 +668,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
+	let retry_navigation = navigation.clone();
 	let capture_navigation = navigation.clone();
 	let begin = mutation(
 		&format!("{key}.begin"),
@@ -551,7 +678,6 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				let captured = captured;
 				let active_window = active_window;
 				let submit_qr = submit_qr;
-				let submit_motion = submit_motion;
 				let submit_location = submit_location;
 				let navigation = capture_navigation.clone();
 				let client = args.client;
@@ -566,14 +692,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						phase.set(Phase::Failed);
 						return;
 					}
-					let expected = Route::Capture(Capture {
-						attempt: window.attempt_id.clone(),
-						requirement: window.requirement_id.clone(),
-					});
+					let expected = capture_route(&window);
 					if navigation.current() != expected {
 						phase.set(Phase::Ready);
 						return;
 					}
+					opened_ms.set(now_ms());
 					active_window.set(Some(window.clone()));
 					// The server already holds this proof, so no sensor opens again.
 					if let Some(stored) = &window.stored {
@@ -597,17 +721,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							Err(fault) => phase.set(fault.into()),
 						},
 						ProofKind::Movement => {
-							let duration_ms = window.motion_duration_ms.unwrap_or(10_000);
-							match host::capture_motion_trace(&window, duration_ms).await {
-								Ok(trace_json) => {
-									submit_motion.mutate(SubmitMotionProof {
-										attempt_id: window.attempt_id,
-										requirement_id: window.requirement_id,
-										trace_json,
-									});
-								}
-								Err(fault) => phase.set(fault.into()),
+							if let Err(fault) = host::prepare_capture(&window).await {
+								phase.set(fault.into());
+								return;
 							}
+							measure_movement(window, navigation).await;
 						}
 						ProofKind::Presence => match host::capture_location_fix(&window).await {
 							Ok(fix) => {
@@ -625,12 +743,30 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							Err(PlaceFault::Location(fault)) => phase.set(Phase::NoLocation(fault)),
 						},
 						ProofKind::Video | ProofKind::Audio => {
+							if let Err(fault) = host::prepare_capture(&window).await {
+								phase.set(fault.into());
+								return;
+							}
+							let target = Target::from_window(&window);
+							if target.is_some() {
+								stage.set(Stage::Countdown(STEP_BACK_SECONDS));
+								phase.set(Phase::SteppingBack);
+								let here = || {
+									phase.try_get() == Some(Phase::SteppingBack)
+										&& navigation.current() == expected
+								};
+								let show = |next| stage.set(next);
+								if !measuring::count_down(STEP_BACK_SECONDS, &here, &show).await {
+									phase.set(Phase::Ready);
+									return;
+								}
+								phase.set(Phase::Working);
+							}
 							match host::start_recording(&window).await {
 								Ok(()) => {
 									counter.set(Counter::Loading);
 									phase.set(Phase::Recording);
 									let limits = recording::limits(&window);
-									let target = Target::from_window(&window);
 									let recording = move || {
 										phase.try_get() == Some(Phase::Recording)
 											&& active_window
@@ -640,10 +776,17 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									};
 									clock.start(limits, recording.clone(), stop_recording);
 									if let Some(target) = target {
+										let reached = Cell::new(false);
+										let current = recording.clone();
 										coaching::start(
 											target,
-											move || recording() && navigation.current() == expected,
-											move |next| counter.set(next),
+											move || current() && navigation.current() == expected,
+											move |next| {
+												counter.set(next);
+												if next.reached(target) && !reached.replace(true) {
+													clock.finish(recording.clone(), stop_recording);
+												}
+											},
 										);
 									}
 								}
@@ -702,6 +845,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		| Phase::NoLocation(_)
 		| Phase::CheckAgain(_)
 		| Phase::Interrupted
+		| Phase::Missed(_)
 		| Phase::Failed
 		| Phase::Refused(_) => l10n.dialog_retry(),
 		_ if word.is_some() => l10n.capture_record_start(),
@@ -719,8 +863,6 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						l10n.capture_window_loading()
 					} else if submit_motion.is_pending() {
 						l10n.capture_motion_sending()
-					} else if motion.is_some() && begin.is_pending() {
-						l10n.capture_motion_recording()
 					} else if begin.is_pending() {
 						l10n.attempt_status_collecting_evidence()
 					} else {
@@ -755,6 +897,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									))
 								})),
 						),
+					Phase::Moving => {
+						MovingPanel(stage, l10n.capture_motion_countdown_body().to_owned())
+					}
+					Phase::SteppingBack => {
+						MovingPanel(stage, l10n.movement_capture_step_back().to_owned())
+					}
 					Phase::Review | Phase::PreviewFailed | Phase::Previewing => {
 						chrome::Heading(l10n.capture_review_title(), None)
 					}
@@ -765,6 +913,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					| Phase::NoLocation(_)
 					| Phase::CheckAgain(_)
 					| Phase::Interrupted
+					| Phase::Missed(_)
 					| Phase::Failed
 					| Phase::Refused(_)
 					| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
@@ -880,6 +1029,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					}
 					Phase::AccessOff(access) => Some(AccessOffNote(access)),
 					Phase::CheckAgain(retry) => Some(CheckAgainNote(retry)),
+					Phase::Moving => Some(chrome::Muted(l10n.capture_motion_privacy())),
+					Phase::Missed(miss) => Some(MissNote(miss)),
 					Phase::Interrupted => {
 						Some(chrome::Body(l10n.capture_interrupted()).aria_live(Live::Polite))
 					}
@@ -1090,6 +1241,20 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							{
 								return;
 							}
+							// A movement that was never sent leaves its window open, so
+							// trying again doesn't use up another one.
+							if let Some(window) = active_window.try_get().flatten()
+								&& matches!(phase.try_get(), Some(Phase::Missed(_)))
+								&& opened_ms
+									.try_get()
+									.is_some_and(|at| now_ms().saturating_sub(at) < REUSE_WINDOW_MS)
+							{
+								Executor::spawn_local(measure_movement(
+									window,
+									retry_navigation.clone(),
+								));
+								return;
+							}
 							phase.set(Phase::Working);
 							// A retry opens a new window, including after a failed scan.
 							discard(captured);
@@ -1161,7 +1326,7 @@ fn coaching_panel(target: Target, counter: Counter) -> Element {
 			if is_ball_skill(target.kind) {
 				best_label = Some(l10n.movement_capture_best(i64::from(best)));
 			}
-			reached = best >= target.repetitions;
+			reached = counter.reached(target);
 			match cue {
 				_ if reached => l10n.movement_capture_target_reached(),
 				MovementCue::StepIntoFrame => l10n.movement_cue_step_into_frame(),
@@ -1235,6 +1400,35 @@ fn ResultCard(status: AttemptStatus) -> Element {
 			.with(chrome::Title(title))
 			.with(chrome::Body(body)),
 	)
+}
+
+/// Follows an automatic check to its answer, so that a person who waits on
+/// this page sees it arrive.
+fn latest_outcome(attempt_id: &str, outcome: AttemptOutcome) -> AttemptOutcome {
+	if outcome.status != AttemptStatus::Verifying {
+		return outcome;
+	}
+	let scope = query_scope::<ListMyAttempts>();
+	let args = Args::new(ListMyAttempts {});
+	// A list from before the last proof was sent still says that it is missing.
+	let status_in = |rows: Vec<AttemptRow>| {
+		rows.into_iter()
+			.find(|row| row.id == attempt_id)
+			.map(|row| row.status)
+			.filter(|status| *status != AttemptStatus::CollectingEvidence)
+	};
+	let known = use_query_client()
+		.get_query_data(&scope, &args)
+		.and_then(status_in);
+	let mut options = QueryObserverOptions::new();
+	if known.is_none_or(|status| status == AttemptStatus::Verifying) {
+		options = options.with_refetch_interval(std::time::Duration::from_secs(3));
+	}
+	let attempts = use_query_with(scope, move || args.clone(), options);
+	match attempts.data().and_then(status_in) {
+		Some(status) => AttemptOutcome { status, ..outcome },
+		None => outcome,
+	}
 }
 
 fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcome) -> Element {
@@ -1314,6 +1508,7 @@ mod tests {
 			kind: ProofKind::Photo,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			movement_kind: None,
 			target_repetitions: None,
 		}
@@ -1533,6 +1728,7 @@ mod tests {
 					kind,
 					motion: None,
 					motion_duration_ms: None,
+					motion_rule: None,
 					movement_kind: None,
 					target_repetitions: None,
 				})
@@ -1613,6 +1809,7 @@ mod tests {
 				kind: ProofKind::Presence,
 				motion: None,
 				motion_duration_ms: None,
+				motion_rule: None,
 				movement_kind: None,
 				target_repetitions: None,
 			}));
@@ -1876,6 +2073,49 @@ mod tests {
 	}
 
 	#[test]
+	fn a_page_left_open_shows_the_answer_of_the_check() {
+		let owner = Owner::new();
+		for (known, expected) in [
+			// This list is older than the proof that was just sent.
+			(AttemptStatus::CollectingEvidence, AttemptStatus::Verifying),
+			(AttemptStatus::Verifying, AttemptStatus::Verifying),
+			(AttemptStatus::Verified, AttemptStatus::Verified),
+			(AttemptStatus::Rejected, AttemptStatus::Rejected),
+			(AttemptStatus::PendingReview, AttemptStatus::PendingReview),
+		] {
+			crate::test_runtime::install();
+			owner.with(|| {
+				let client = QueryClient::new();
+				client.set_query_data(
+					&query_scope::<ListMyAttempts>(),
+					ListMyAttempts {}.into(),
+					vec![AttemptRow {
+						id: "attempt".into(),
+						action_title: "Clap".into(),
+						status: known,
+						appeal: crate::model::AppealStatus::Unavailable,
+					}],
+				);
+				client.provide();
+				let shown = latest_outcome(
+					"attempt",
+					AttemptOutcome {
+						status: AttemptStatus::Verifying,
+						next_requirement_id: None,
+					},
+				);
+				assert_eq!(shown.status, expected, "{known:?}");
+				let decided = AttemptOutcome {
+					status: AttemptStatus::CapacityReached,
+					next_requirement_id: None,
+				};
+				assert_eq!(latest_outcome("attempt", decided.clone()), decided);
+			});
+			owner.cleanup();
+		}
+	}
+
+	#[test]
 	fn continuing_opens_the_next_capture_on_the_same_attempt() {
 		let (mut tester, navigation) = result(AttemptStatus::CollectingEvidence, Some("location"));
 		assert!(tester.find(&Finder::text("In progress")).is_ok());
@@ -2032,6 +2272,115 @@ mod tests {
 	}
 
 	#[test]
+	fn a_movement_counts_down_and_nothing_can_start_meanwhile() {
+		let l10n = crate::l10n::L10n::new(&[]);
+		let (tester, _) = screen(Phase::Moving);
+		for text in [
+			l10n.capture_motion_countdown(3).as_str(),
+			l10n.capture_motion_countdown_body(),
+			l10n.capture_motion_privacy(),
+		] {
+			assert!(tester.find(&Finder::text(text)).is_ok(), "{text}");
+		}
+		for label in ["Start", "Try again"] {
+			assert!(
+				tester
+					.find_all(&Finder::aria_role(AriaRole::Button, label))
+					.is_empty()
+			);
+		}
+	}
+
+	#[test]
+	fn a_counted_exercise_leaves_time_to_step_back() {
+		let l10n = crate::l10n::L10n::new(&[]);
+		let (tester, _) = screen(Phase::SteppingBack);
+		for text in [
+			l10n.capture_motion_countdown(3).as_str(),
+			l10n.movement_capture_step_back(),
+		] {
+			assert!(tester.find(&Finder::text(text)).is_ok(), "{text}");
+		}
+		// Only a phone movement is measured without the camera.
+		assert!(
+			tester
+				.find_all(&Finder::text(l10n.capture_motion_privacy()))
+				.is_empty()
+		);
+	}
+
+	#[test]
+	fn a_missed_movement_is_measured_again_in_its_open_window() {
+		use std::time::Duration;
+		const OPENED_MS: i64 = 1_000_000;
+		let mut window = stored_window(false);
+		window.stored = None;
+		window.kind = ProofKind::Movement;
+		window.requirement_id = "spin".into();
+		for (minutes, reused) in [(24, true), (25, false)] {
+			crate::test_runtime::set_clock(OPENED_MS + minutes * 60_000);
+			let store = crate::state::Store::default();
+			let client = QueryClient::new();
+			let phase = Phase::Missed(Miss::Interrupted);
+			let window = Some(window.clone());
+			let (mut tester, _) = render_capture(&store, &client, phase, "spin", window, None);
+			let phase = store.signal("capture.attempt.spin.phase", || Phase::Ready);
+			store
+				.signal("capture.attempt.spin.opened", || 0_u64)
+				.set(OPENED_MS.unsigned_abs());
+			tester
+				.tap(&Finder::aria_role(AriaRole::Button, "Try again"))
+				.unwrap();
+			crate::test_runtime::advance(Duration::ZERO);
+			let opened = client.mutation_states(&mutation_scope::<BeginCapture>());
+			assert_eq!(opened.is_empty(), reused, "after {minutes} minutes");
+			assert_eq!(phase.get_untracked() == Phase::Moving, reused);
+			if reused {
+				// A test host has no sensors, and says so after the countdown.
+				crate::test_runtime::advance(Duration::from_secs(3));
+				assert_eq!(phase.get_untracked(), Phase::Missed(Miss::NoSensors));
+			}
+		}
+	}
+
+	#[test]
+	fn a_movement_that_cannot_count_says_what_to_do_differently() {
+		let l10n = crate::l10n::L10n::new(&[]);
+		for (miss, title, body) in [
+			(
+				Miss::NotMatched("motion_not_steady"),
+				l10n.capture_motion_not_matched(),
+				l10n.capture_motion_failure_stillness(),
+			),
+			(
+				Miss::NotMatched("motion_shake_count_not_met"),
+				l10n.capture_motion_not_matched(),
+				l10n.capture_motion_failure_count(),
+			),
+			(
+				Miss::NotMatched("a reason this app doesn't know"),
+				l10n.capture_motion_not_matched(),
+				l10n.capture_motion_failure_generic(),
+			),
+			(
+				Miss::Interrupted,
+				l10n.capture_motion_interrupted(),
+				l10n.capture_motion_interrupted_body(),
+			),
+			(
+				Miss::NoSensors,
+				l10n.capture_motion_no_sensor(),
+				l10n.capture_motion_no_sensor_body(),
+			),
+		] {
+			let (tester, _) = screen(Phase::Missed(miss));
+			assert!(tester.find(&Finder::text(title)).is_ok(), "{title}");
+			assert!(tester.find(&Finder::text(body)).is_ok(), "{body}");
+			assert_ready_to_start(&tester, "Try again");
+		}
+	}
+
+	#[test]
 	fn phone_motion_shows_the_hold_target_without_the_sensor_margin() {
 		let window = CaptureWindow {
 			recording: None,
@@ -2045,6 +2394,7 @@ mod tests {
 			kind: ProofKind::Movement,
 			motion: Some(crate::model::PhoneMotion::Stillness { seconds: 20 }),
 			motion_duration_ms: Some(20_500),
+			motion_rule: None,
 		};
 		let (tester, _) = capture_screen(Phase::Working, "movement", Some(window), None);
 		assert!(
@@ -2066,6 +2416,7 @@ mod tests {
 			kind: ProofKind::Video,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			movement_kind: Some("footballKickUps".into()),
 			target_repetitions: Some(7),
 		};
@@ -2152,6 +2503,7 @@ mod tests {
 			target_repetitions: None,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "video".into(),
 			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),

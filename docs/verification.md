@@ -108,11 +108,11 @@ the key returns the same attempt.
 ```mermaid
 stateDiagram-v2
   [*] --> collectingEvidence
-  collectingEvidence --> verifying: media uploaded, waiting for the worker
-  verifying --> collectingEvidence: proof decided, more required proof missing
+  collectingEvidence --> verifying: every proof sent, a recording is being checked
   collectingEvidence --> verified: every required proof accepted
   verifying --> verified: worker accepted the last proof
   verifying --> pendingReview: verifier routed to a person
+  verifying --> rejected: worker rejected a proof
   collectingEvidence --> pendingReview: safety or value review
   pendingReview --> verified: reviewer accepted
   pendingReview --> rejected: reviewer rejected
@@ -122,23 +122,36 @@ stateDiagram-v2
 
 - **Deterministic proof** (location, QR, motion) goes through `submitEvidence`
   and is decided in the request.
-- **Media proof** goes through `requestMediaUpload` → upload →
-  `confirmMediaUpload`. Confirmation queues a durable verification job in the
-  same transaction as the evidence and returns `status: null` while the attempt
-  is `verifying`.
-  When a step gets no answer, the app keeps the recording and offers to send it
-  again, from the step that failed, because each step can be repeated. A broken
-  upload starts again on the same address while that lasts (five minutes), and
-  one proof gets at most ten addresses. The app asks for a new recording only
-  when the server refuses this one.
-- **Completion.** `completeAttempt` checks that every required proof has an
-  accepted latest decision, ranks the completion, enforces capacity, and
-  reserves any payout. For media, the verification worker calls the same
-  completion on the participant's behalf right after it commits its decision,
-  so a verified recording finishes its attempt without the participant coming
-  back. If completion cannot run yet (for example under a safety hold), the
-  attempt stays `verifying` and the recovery sweep retries it every five
-  minutes. The decision is never lost.
+  The phone measures a movement with the same rules first
+  (`verily_shared::motion`), after a countdown. It never sends one that can't
+  count, so a wrong movement costs a try and not the attempt. The server
+  recomputes the trace it gets and decides by itself, because an app can send
+  anything. Each try stays in the capture window it began in while that is
+  open.
+- **Media proof** goes through `request_media_upload`, the upload itself, and
+  `submit_media_proof`, which queues a durable check in the same transaction as
+  the evidence. When a step gets no answer, the app keeps the recording and
+  offers to send it again, from the step that failed, because each step can be
+  repeated. A broken upload starts again on the same address while that lasts
+  (five minutes), and one proof gets at most ten addresses. The app asks for a
+  new recording only when the server refuses this one.
+- **Completion.** `complete_attempt` runs once every required proof is sent.
+  When each has an accepted latest decision, it ranks the completion, enforces
+  capacity, and reserves any payout. When a recording still waits for a model
+  or a local check, the attempt becomes `verifying` and the check starts at
+  once. It doesn't start earlier, because the phone signs a recording only
+  after it is stored. Without a model or a local check only a person can
+  answer, so the attempt goes straight to `pendingReview`.
+- **The check.** The worker checks two recordings at a time, on a queue of
+  their own that keeps at most 16 in line, and settles the attempt in the same
+  transaction as its decision. The app asks for the answer every three seconds
+  while the person waits on the result, and the attempt finishes without them
+  too.
+- **Recovery.** Every five minutes a sweep retries checks that failed or whose
+  server stopped, up to three tries, and checks recordings whose sender never
+  completed the attempt. A check may take ten minutes, and counts as abandoned
+  after twelve. After the last try, or once a safety hold is lifted,
+  it hands a `verifying` attempt to a person. The proof is never lost.
 
 ### Capture integrity
 
@@ -831,6 +844,14 @@ to sort them nearest first. Nearby distances are rounded to 500 m. The
 server does not save the search point. Discovery leaves the original
 place and radius unchanged for proof checks.
 
+Someone can move the map and choose **Search this area**, which is the same
+Nearby read around the grid cell in the middle of the map. The button appears
+only where it can find something new. Nearby already holds everything within
+25 km, or, when 50 results weren't enough, everything as close as the farthest
+of them. A map that shows more than 25 km around its middle asks to zoom in
+first. Results of such a search show no distances, because the middle of a map
+isn't where the person is.
+
 `action_places.search_point` holds each place's cell centre, never the exact
 point, and changes in the same write. On Postgres it is a PostGIS
 `geography(Point, 4326)` with a GiST index, so PostGIS finds, orders and
@@ -889,8 +910,9 @@ Verily has no credit ledger. Model spend is bounded three ways:
 - each call is reserved against its attempt under a lock before it is sent. A
   call over a limit is not sent, and its vote abstains: a single model's proof
   goes to a person, and a council can still decide with its other votes;
-- AI drafting is limited per account per UTC day
-  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), two drafts at a time. Failed work
+- AI drafting is limited per UTC day, for each account
+  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`, two drafts at a time) and for all of
+  them together (`VERILY_AI_ACTION_DRAFT_SHARED_DAILY_UNITS`). Failed work
   still counts.
 
 See [Cost bounds](openrouter-verification.md#cost-bounds).
