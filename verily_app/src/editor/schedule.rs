@@ -4,6 +4,7 @@
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::View;
@@ -119,6 +120,13 @@ impl Schedule {
 					.map_or_else(|| "UTC".to_owned(), |(_, saved)| saved.time_zone),
 			);
 			self.recurrence.set(DraftRecurrence::Once);
+		}
+	}
+
+	/// Goes back to what was saved, with its reward `funding`.
+	pub fn set_funding(self, funding: DraftFunding) {
+		if let Some((amount, terms)) = self.saved.get_untracked() {
+			self.load(amount, DraftSchedule { funding, ..terms });
 		}
 	}
 

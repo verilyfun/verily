@@ -35,6 +35,11 @@ main[data-lk-style] {
 	}
 }
 
+/* A finger on a map moves the map, and two zoom it, instead of the page. */
+[data-testid="street-map"] {
+	touch-action: none;
+}
+
 /* Let the browser's editor and its focus ring fill the entire ink frame. */
 [data-lk-root] div:has(> :is(input[type="text"], textarea)) {
 	padding: 0;
