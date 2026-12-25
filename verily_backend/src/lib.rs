@@ -18,6 +18,7 @@
 #![recursion_limit = "256"]
 
 mod auth;
+pub mod budget;
 pub mod events;
 pub mod jobs;
 pub mod mail;
@@ -300,6 +301,7 @@ pub fn start(
 		};
 		rewards::handle(mounted)
 	};
+	rewards::open(&rewards);
 
 	let backend = BackendHandle::new(Backend::from_env_checked(
 		rewards.0.clone(),

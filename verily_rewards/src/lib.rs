@@ -7,7 +7,7 @@
 //! [`verily_shared`]. Solana reads and the escrow PDA go through
 //! `pina-rs/solana_kit`. Reward, escrow, and chain secrets are read from a
 //! Monosecret client that the process already populated. This crate does not
-//! call `op`, does not wrap Serverpod, and does not ship the escrow program.
+//! call `op` and does not ship the escrow program.
 //!
 //! A rewarded action publishes only after the escrow account has been read
 //! from finalized chain state. A payout index is stored once for an attempt.
@@ -27,7 +27,10 @@ pub mod decide;
 pub mod gateway;
 pub mod ops;
 pub mod schema;
+pub mod startup;
 pub mod store;
+#[cfg(test)]
+mod stub;
 
 leptoskit_db::packs!(leptoskit_rpc);
 
@@ -41,6 +44,7 @@ pub use decide::{
 };
 pub use gateway::{Gateway, PlantedGateway, RawAccount};
 pub use ops::RewardsHandle;
+pub use startup::StartupFailure;
 pub use store::{
 	ReservedPayout, RewardsError, accept_review, confirm_funding, create_action,
 	ensure_can_go_live, link_payout_wallet, prepare_funding, publish_action, release_payout,

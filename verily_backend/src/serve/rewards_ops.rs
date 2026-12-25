@@ -21,6 +21,7 @@ use verily_shared::RewardPoolView;
 
 use super::amount_label;
 use super::backend;
+use super::catalogue::owned_action;
 use super::me;
 use super::name;
 use super::parse_id;
@@ -39,16 +40,23 @@ pub async fn get_reward_pool(
 	Ok(pool_status(pool))
 }
 
-/// Derives the escrow and vault addresses a creator wallet signs `OpenEscrow` for.
+/// Derives the escrow and vault addresses a creator wallet signs `OpenEscrow` for,
+/// if the draft is still at the `revision` whose terms they read, and no escrow
+/// for this reward exists or could still appear.
 pub async fn prepare_reward_funding(
 	cx: &rpc::MutationCx,
 	action_id: String,
 	creator_wallet: String,
+	revision: i64,
 ) -> rpc::Result<FundingPlanView> {
 	let creator = me(cx.context())?;
 	require_active(cx.tx(), creator).await?;
 	let backend = backend(cx.context())?;
 	let action_uuid = parse_id(&action_id)?;
+	let action = owned_action(cx.tx(), creator, action_uuid).await?;
+	if action.revision != revision {
+		return Err(rpc::Error::conflict("revisionConflict"));
+	}
 	let plan = store::prepare_funding(
 		cx.tx(),
 		&backend.rewards,
@@ -91,6 +99,11 @@ pub async fn prepare_reward_funding(
 }
 
 /// Verifies on-chain finalized escrow + vault state before marking the pool funded.
+/// Until then it says how far the escrow got, and the app asks again. Once the
+/// escrow can't open any more, the pool comes back as the draft it was.
+///
+/// It needs no revision: it changes no terms, and once a wallet has sent, the
+/// money may be in the escrow whatever happened to the draft since.
 pub async fn confirm_reward_funding(
 	cx: &rpc::MutationCx,
 	action_id: String,
@@ -135,8 +148,9 @@ pub async fn end_reward_early(
 
 /// Reads what the creator's escrow holds and what they can do about it now.
 ///
-/// The chain decides, not the stored dates, so this reads it. Anyone but the
-/// creator gets `notFound`.
+/// The chain decides, not the stored dates, so this reads it. An action without
+/// a reward is `NotFunded`, because most have none and that is no failure.
+/// Anyone but the creator gets `notFound`.
 pub async fn get_reward_escrow(
 	cx: &rpc::QueryCx,
 	action_id: String,

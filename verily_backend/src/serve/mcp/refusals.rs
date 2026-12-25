@@ -89,7 +89,9 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 				.to_owned()
 		}
 		"rewardTermsLocked" => {
-			"This action is published or its reward is being funded, so it can't be edited."
+			"This action can't be edited. It's published, or its reward has been funded or is being \
+			 funded. If no money was locked, the person can open the draft in Verily after a few \
+			 minutes to unlock it."
 				.to_owned()
 		}
 		"appUnavailable" => {
@@ -100,6 +102,11 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 				.to_owned()
 		}
 		"rewardNotFunded" => UNFUNDED.to_owned(),
+		"poolEnded" => {
+			"This draft's reward has ended, so nobody can earn it any more. Only the person can \
+			 still publish it, without a reward, in Verily."
+				.to_owned()
+		}
 		"safetyHold" => {
 			"This action is on hold until a person at Verily has reviewed it. It can't be \
 			 published or resumed before that."
@@ -126,6 +133,16 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 /// keeps the stored ones. An agent has to say them all, so that the person can
 /// read them before they confirm.
 pub(super) fn require_terms(draft: &DraftInput) -> std::result::Result<(), String> {
+	if draft.claims_funding() {
+		// Not one of `problems`: a draft that is being published may say it.
+		let mut found = problems(draft);
+		found.push(
+			"Leave schedule.funding out. Verily sets it when the person funds the reward, and a \
+			 draft can't be edited after that."
+				.to_owned(),
+		);
+		return Err(fix_first(&found));
+	}
 	if draft.is_complete() {
 		return Ok(());
 	}
@@ -178,6 +195,10 @@ impl Problems {
 		self.say(
 			!draft.status.is_draft(),
 			"Leave draft.status out. It changes nothing: `publish` is what puts an action live.",
+		);
+		self.say(
+			draft.revision.is_some(),
+			"Leave draft.revision out. An edit names the revision you read beside the draft.",
 		);
 		self.say(
 			!(1..=128).contains(&length(&draft.title)),

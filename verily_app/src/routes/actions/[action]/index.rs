@@ -33,6 +33,7 @@ use verily_shared::Timestamp;
 
 use crate::availability;
 use crate::chrome;
+use crate::escrow;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ActionAvailability;
@@ -76,6 +77,7 @@ fn page(
 	// opens the capture page, and the value goes when the person leaves this one.
 	let starting = remember_keyed(&read.action_id, || false);
 	let answered = ask_when_due(read.clone());
+	let reward = escrow::CardState::new(&read.action_id);
 	let detail = use_rpc_query(move || read.clone());
 	// It was withdrawn, or never was here. The query tries again a few times
 	// before it calls that an error, but the first answer is clear enough.
@@ -161,23 +163,27 @@ fn page(
 					if availability::state(&item) == ActionAvailability::NotYetOpen {
 						said.set(Some(l10n.action_open_now().to_owned()));
 					}
-					let start = chrome::Primary::builder()
-						.label(l10n.action_start())
-						.disabled(starting.get() || blocked.is_some())
-						.on_press(move || {
-							if starting.get_untracked() {
-								return;
-							}
-							// First, because a write redraws the page in a browser, and
-							// that ends `begin`.
-							begin.mutate(BeginAttempt {
-								action_id: id.clone(),
-							});
-							starting.set(true);
-							said.set(None);
-						})
-						.seed(chrome::seed_for(&item.id) + 17)
-						.build();
+					let start = if starting.get() {
+						chrome::Waiting(l10n.action_start(), true)
+					} else {
+						chrome::Primary::builder()
+							.label(l10n.action_start())
+							.disabled(blocked.is_some())
+							.on_press(move || {
+								if starting.get_untracked() {
+									return;
+								}
+								// First, because a write redraws the page in a browser,
+								// and that ends `begin`.
+								begin.mutate(BeginAttempt {
+									action_id: id.clone(),
+								});
+								starting.set(true);
+								said.set(None);
+							})
+							.seed(chrome::seed_for(&item.id) + 17)
+							.build()
+					};
 					let status = blocked.or_else(|| {
 						if starting.get() {
 							Some(l10n.action_starting().to_owned())
@@ -185,7 +191,7 @@ fn page(
 							said.get()
 						}
 					});
-					details(item, now, &edit, Start(status, start))
+					details(item, now, &edit, reward, Start(status, start))
 				},
 			)
 			.class(theme::PANE),
@@ -246,7 +252,13 @@ fn refusal(error: &FnError, l10n: &L10n) -> String {
 	.to_owned()
 }
 
-fn details(item: ActionDetail, now: Timestamp, navigation: &Navigation, start: Element) -> Element {
+fn details(
+	item: ActionDetail,
+	now: Timestamp,
+	navigation: &Navigation,
+	reward: escrow::CardState,
+	start: Element,
+) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
 	let creator_panel = item.viewer_is_creator.then(|| {
@@ -258,6 +270,14 @@ fn details(item: ActionDetail, now: Timestamp, navigation: &Navigation, start: E
 			seed + 19,
 		)
 	});
+	// An ended reward is no longer on offer, but its creator may still have money in it.
+	let creator_reward = item
+		.viewer_is_creator
+		.then(|| {
+			let funded_once = item.uptake.is_some_and(|uptake| uptake.payouts.is_some());
+			escrow::card(reward, &item.id, item.funded || funded_once, seed + 23)
+		})
+		.flatten();
 	let schedule = availability::schedule(&item, now, &l10n);
 	let schedule = (!schedule.is_empty()).then(|| {
 		View()
@@ -312,6 +332,7 @@ fn details(item: ActionDetail, now: Timestamp, navigation: &Navigation, start: E
 						))
 						.child(chrome::Heading(item.title, creator).class("max-sm:gap-1"))
 						.children(creator_panel)
+						.children(creator_reward)
 						.children(description)
 						.children(schedule)
 						.child(
@@ -614,6 +635,11 @@ mod tests {
 
 	use crate::model::DraftRecurrence;
 	use crate::model::PayoutsTaken;
+	use crate::model::RewardAmount;
+	use crate::model::RewardEscrowStage;
+	use crate::model::RewardEscrowView;
+	use crate::ops::GetRewardEscrow;
+	use crate::partner_test::ButtonState;
 
 	fn action() -> ActionDetail {
 		ActionDetail {
@@ -656,6 +682,11 @@ mod tests {
 
 	// Use the actual route so Back and the notebook insets consume their normal space.
 	fn screen(item: ActionDetail) -> (WidgetTester, Navigation) {
+		screen_with(item, || {})
+	}
+
+	/// The same page, with more answers from the server.
+	fn screen_with(item: ActionDetail, seed: impl FnOnce()) -> (WidgetTester, Navigation) {
 		crate::test_runtime::install();
 		let navigation = Navigation::new(crate::Route::Do);
 		navigation.navigate(Action {
@@ -667,6 +698,7 @@ mod tests {
 		owner.with(|| {
 			shared.provide();
 			answer(item);
+			seed();
 		});
 		let tester = WidgetTester::new(
 			move || {
@@ -948,7 +980,7 @@ mod tests {
 	}
 
 	fn enabled(ui: &WidgetTester) -> bool {
-		start(ui).props.enabled.unwrap_or(true)
+		ButtonState::of(&start(ui)) == ButtonState::Ready
 	}
 
 	/// Start is on the screen, below the scrolling details.
@@ -1109,7 +1141,11 @@ mod tests {
 			item.opens_at = Some("2999-01-03T09:00:00+00:00".into());
 			item.closes_at = Some("2999-01-05T18:30:00+00:00".into());
 			let (ui, navigation) = screen(item);
-			assert!(!enabled(&ui), "{availability:?}");
+			assert_eq!(
+				ButtonState::of(&start(&ui)),
+				ButtonState::Disabled,
+				"{availability:?}"
+			);
 			// Only true while other people can open it.
 			let live = creator && availability == ActionAvailability::Open;
 			assert_eq!(ui.tree().contains("It's live."), live, "{availability:?}");
@@ -1345,6 +1381,76 @@ mod tests {
 			let (ui, _) = screen(item);
 			assert!(ui.find_all(&Finder::test_id("action-uptake")).is_empty());
 			assert!(!ui.tree().contains("people started"));
+		}
+	}
+
+	/// The server's answer about the creator's own escrow.
+	fn escrow_at(stage: RewardEscrowStage) {
+		let amount = |label: &str| RewardAmount {
+			atoms: 1,
+			label: label.into(),
+		};
+		use_query_client().set_query_data(
+			&query_scope::<GetRewardEscrow>(),
+			GetRewardEscrow {
+				action_id: "river".into(),
+			}
+			.into(),
+			RewardEscrowView {
+				stage,
+				in_escrow: amount("40 USDC"),
+				owed: amount("4 USDC"),
+				returning: amount("36 USDC"),
+				returnable_from_unix: Some(32_472_349_200),
+				creator_wallet: Some("7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU".into()),
+			},
+		);
+	}
+
+	#[test]
+	fn a_creator_still_reaches_their_reward_after_it_ends() {
+		// Neither the action nor its uptake mentions a reward any more.
+		let ended = ActionDetail {
+			rewarded: false,
+			funded: false,
+			reward_label: String::new(),
+			payouts_remaining: None,
+			..creators(ActionAvailability::Open, None)
+		};
+		for (item, stage, words) in [
+			(
+				creators(ActionAvailability::Open, None),
+				RewardEscrowStage::Running,
+				"This reward is still running.",
+			),
+			(
+				ended,
+				RewardEscrowStage::Ended,
+				"This reward has ended, so new proof doesn't earn it.",
+			),
+		] {
+			let (mut ui, _) = screen_with(item, || escrow_at(stage));
+			ui.resize(390.0, 1400.0).unwrap();
+			ui.pump();
+			let panel = ui.find(&Finder::text("This is your action")).unwrap().frame;
+			let words = ui.find(&Finder::text(words)).unwrap().frame;
+			let amount = ui.find(&Finder::text("40 USDC · in escrow")).unwrap().frame;
+			assert!(panel.y < words.y && words.y < amount.y);
+		}
+	}
+
+	#[test]
+	fn a_participant_never_sees_the_creators_reward() {
+		// Even if an answer meant for the creator were still in the cache.
+		let (ui, _) = screen_with(action(), || escrow_at(RewardEscrowStage::Running));
+		assert!(ui.find_all(&Finder::test_id("escrow")).is_empty());
+		for words in [
+			"Your reward",
+			"40 USDC",
+			"owed to people",
+			"End this reward",
+		] {
+			assert!(!ui.tree().contains(words), "{words}");
 		}
 	}
 
@@ -1762,9 +1868,9 @@ mod tests {
 			self.sent.load(Ordering::SeqCst)
 		}
 
-		/// Start is off, and the line above it says why.
+		/// Start waits for its answer, and the line above it says so.
 		fn assert_starting(&self) {
-			assert!(!enabled(&self.ui), "Start is still on");
+			assert_eq!(ButtonState::of(&start(&self.ui)), ButtonState::BUSY);
 			assert_eq!(status(&self.ui), "Starting…");
 		}
 

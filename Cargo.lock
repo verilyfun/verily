@@ -4427,11 +4427,12 @@ dependencies = [
 
 [[package]]
 name = "leptoskit_skribble"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da748a03b279936a2dff360329e83cb0023d2ae704b56f9ef6e3bf4f498d0902"
+checksum = "0f1dabac551bbee6efe90206852fef0c94a59498064bcb7b8e5796b8c27e7be2"
 dependencies = [
  "leptoskit",
+ "serde_json",
  "skribble_core",
 ]
 
@@ -6870,18 +6871,18 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skribble_core"
-version = "0.2.0"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf1a43222898b585e747871f97b7381154fc46b47e35fa52a7c94c3411484286"
+checksum = "025eeaede974687c295c0590f9deff8e59c3186eee66fa714c228c586449f5c1"
 dependencies = [
  "skribble_rough",
 ]
 
 [[package]]
 name = "skribble_rough"
-version = "0.2.0"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bd9f40e61977a43ea7c052f0dc6fbf55816da9bdf57a1e6a5a77806abb206d1"
+checksum = "7577cb9ef8220544e0c705805b3d2f427575aef15b795f5a7a2f9c396b668eab"
 
 [[package]]
 name = "slab"
@@ -7908,6 +7909,7 @@ name = "verily_app"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "leptoskit",
  "leptoskit_bridge",
  "leptoskit_build",
@@ -7916,6 +7918,7 @@ dependencies = [
  "leptoskit_plugin_camera",
  "leptoskit_plugin_clipboard",
  "leptoskit_plugin_deep_link",
+ "leptoskit_plugin_http",
  "leptoskit_plugin_linking",
  "leptoskit_plugin_local_authentication",
  "leptoskit_plugin_location",
@@ -7927,6 +7930,7 @@ dependencies = [
  "leptoskit_testing",
  "mediapipe_core",
  "schemars",
+ "send_wrapper",
  "serde",
  "serde_json",
  "solana_kit_core",

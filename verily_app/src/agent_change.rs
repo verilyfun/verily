@@ -346,10 +346,14 @@ fn reward(draft: &DraftInput, seed: i64) -> Element {
 				.with(chrome::Title(
 					l10n.approve_reward(&each, schedule.max_payouts),
 				))
-				.with(
-					total(amount, schedule.max_payouts)
-						.map(|total| chrome::Body(l10n.editor_reward_budget(&usdc(&total)))),
-				)
+				.with(total(amount, schedule.max_payouts).map(|total| {
+					let total = usdc(&total);
+					chrome::Body(if schedule.funding == DraftFunding::Locked {
+						l10n.approve_locked_already(&total)
+					} else {
+						l10n.editor_reward_budget(&total)
+					})
+				}))
 				.with(chrome::Body(
 					l10n.approve_wins(schedule.max_wins_per_account),
 				))
@@ -673,6 +677,8 @@ mod tests {
 			(|draft| draft.schedule = None) as fn(&mut DraftInput),
 			|draft| draft.reward_amount = "about 2".into(),
 			|draft| draft.reward_amount = "0.0000001".into(),
+			|draft| draft.revision = Some(2),
+			|draft| draft.schedule.as_mut().unwrap().funding = DraftFunding::Locked,
 		] {
 			assert!(!says_everything(&create(spoil)));
 		}
@@ -724,6 +730,9 @@ mod tests {
 			let tree = ui.tree();
 			assert_eq!(tree.contains("It goes live for everyone right away."), live);
 			assert_eq!(tree.contains("and then publish it."), !live);
+			// Confirming takes no money twice.
+			assert_eq!(tree.contains("50 USDC is already locked in escrow"), live);
+			assert_eq!(tree.contains("You lock 50 USDC in escrow"), !live);
 		}
 	}
 

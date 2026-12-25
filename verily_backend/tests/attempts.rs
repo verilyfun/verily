@@ -547,6 +547,8 @@ async fn the_phone_can_check_a_movement_and_the_server_still_decides() {
 			&owner.identity,
 			PublishAction {
 				action_id: action_id.clone(),
+				revision: 1,
+				with_reward: false,
 			},
 		)
 		.await

@@ -18,6 +18,7 @@ use crate::harness::CloseEscrow;
 use crate::harness::DAY;
 use crate::harness::DECIMALS;
 use crate::harness::Harness;
+use crate::harness::OPEN_WINDOW;
 use crate::harness::START;
 use crate::harness::TOKEN_2022_PROGRAM;
 use crate::harness::ata;
@@ -151,6 +152,7 @@ fn a_closed_escrow_pays_nothing_more_and_can_be_opened_again() {
 	// starts empty, so the server never reuses a pool id across escrows.
 	let mut open = harness.open_escrow();
 	open.terms.expires_at = harness.terms.refund_after() + 7 * DAY;
+	open.terms.open_before = harness.terms.refund_after() + OPEN_WINDOW;
 	harness.process(&open.instruction()).assert_ok();
 	assert_eq!(harness.escrow_state().released_count, 0);
 }
@@ -232,10 +234,10 @@ fn only_the_spl_token_program_is_accepted() {
 /// The transaction `verily_rewards` builds for a creator's wallet, whole. Its
 /// own tests pin that it still builds exactly this, for these addresses.
 const SERVER_TRANSACTION: &str = include_str!("close_transaction.b64");
-const SERVER_CREATOR: Pubkey = Pubkey::new_from_array([3; 32]);
-const SERVER_MINT: Pubkey =
+pub const SERVER_CREATOR: Pubkey = Pubkey::new_from_array([3; 32]);
+pub const SERVER_MINT: Pubkey =
 	Pubkey::from_str_const("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
-const SERVER_POOL_ID: [u8; 16] = [7; 16];
+pub const SERVER_POOL_ID: [u8; 16] = [7; 16];
 
 /// Reads the front of a serialized transaction.
 struct Wire<'a>(&'a [u8]);
@@ -260,16 +262,13 @@ impl<'a> Wire<'a> {
 	}
 }
 
-/// The instructions of an unsigned v0 transaction, and the accounts that have
-/// to sign it.
-fn decode_transaction(base64: &str) -> (Vec<Pubkey>, Vec<Instruction>) {
+/// The instructions of a v0 transaction, and the accounts that have to sign
+/// it. Mollusk checks no signature, so the server's tests say which are there.
+pub fn decode_transaction(base64: &str) -> (Vec<Pubkey>, Vec<Instruction>) {
 	let bytes = BASE64.decode(base64.trim_end()).expect("base64");
 	let mut wire = Wire(&bytes);
 	let signatures = wire.length();
-	assert!(
-		wire.take(64 * signatures).iter().all(|byte| *byte == 0),
-		"nobody has signed it"
-	);
+	wire.take(64 * signatures);
 	assert_eq!(wire.byte(), 0x80, "a v0 message");
 	let signers = wire.byte();
 	let readonly_signers = wire.byte();
@@ -357,6 +356,35 @@ fn the_servers_transaction_returns_the_whole_remainder_to_the_creator() {
 		assert_eq!(harness.token_amount(&harness.creator_token), had + left);
 		assert!(harness.is_closed(&harness.escrow));
 		assert!(harness.is_closed(&harness.vault));
+	}
+}
+
+#[test]
+fn the_server_knows_when_the_program_closes() {
+	let (_, instructions) = decode_transaction(SERVER_TRANSACTION);
+	for (released, seconds, closes) in include!("close_rule.rs") {
+		let mut harness = Harness::with_addresses(SERVER_CREATOR, SERVER_MINT, SERVER_POOL_ID);
+		harness.terms.max_payouts = 2;
+		harness.open();
+		harness
+			.process(&harness.end_early().instruction())
+			.assert_ok();
+		let recipient = harness.participant();
+		for index in 0..released {
+			harness.release(index, recipient);
+		}
+		harness.set_time(START + seconds);
+		let (result, logs) = harness.process_transaction(&instructions);
+		assert_eq!(
+			result.program_result,
+			if closes {
+				TransactionProgramResult::Success
+			} else {
+				TransactionProgramResult::Failure(1, EscrowError::EscrowStillOpen.into())
+			},
+			"{released} released, {seconds} seconds after the end; logs:\n{}",
+			logs.join("\n")
+		);
 	}
 }
 

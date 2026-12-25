@@ -179,6 +179,12 @@ pub enum RewardProblem {
 	PayoutWalletRequired,
 	PoolNotAwaitingFunding,
 	EscrowNotFound,
+	/// The chain has the escrow, and could still drop it: it is not finalized.
+	EscrowNotFinal,
+	/// The escrow is on chain already, so there is nothing left to sign.
+	EscrowExists,
+	/// What another wallet was given to sign could still open its escrow.
+	FundingPending,
 	EscrowMismatch,
 	PoolEnded,
 	/// The server never saw this pool's escrow funded.
@@ -327,6 +333,20 @@ pub struct RewardTermsDraft {
 	pub expires_at: Timestamp,
 	#[serde(default = "seven_days")]
 	pub refund_delay_days: i64,
+}
+
+/// What the app offers and the server accepts. The escrow program has its own
+/// copy of all but the amount, which it leaves open. `verily_rewards` tests
+/// that they agree.
+impl RewardTermsDraft {
+	/// The most payouts one escrow can hold.
+	pub const MAX_PAYOUTS: u16 = 2_048;
+	/// One payout is at most 1,000,000 USDC.
+	pub const MAX_AMOUNT_PER_PAYOUT_ATOMS: i64 = 1_000_000_000_000;
+	/// Shortest refund delay, in days.
+	pub const MIN_REFUND_DELAY_DAYS: i64 = 3;
+	/// Longest refund delay, in days.
+	pub const MAX_REFUND_DELAY_DAYS: i64 = 30;
 }
 
 /// Create or save a draft. An optional [`RewardTermsDraft`] is stored by
