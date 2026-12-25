@@ -13,6 +13,7 @@ use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CompleteAttempt;
 use verily_app::ops::ListReviewQueue;
+use verily_app::ops::SubmitLiveProof;
 use verily_app::ops::SubmitLocationProof;
 use verily_app::ops::SubmitMotionProof;
 use verily_backend::schema::ActionRow;
@@ -188,4 +189,24 @@ async fn a_movement_says_what_the_server_counted() {
 			})
 		)
 	);
+}
+
+/// A local server takes a digest instead of the code, and never sees the code.
+#[tokio::test]
+async fn a_code_that_nobody_compared_is_never_called_right() {
+	let scene = Scene::asking_for(json!({ "kind": "qrCode" })).await;
+	scene
+		.world
+		.call(
+			&scene.ada.identity,
+			SubmitLiveProof {
+				attempt_id: scene.attempt.clone(),
+				requirement_id: scene.requirement.clone(),
+				digest_hex: digest(3),
+			},
+		)
+		.await
+		.unwrap();
+	let (kind, _, measured) = scene.reviewed().await;
+	assert_eq!((kind, measured), (ProofKind::VenueCode, None));
 }

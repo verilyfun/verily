@@ -96,7 +96,10 @@ Only one confirmation reads a proof's bytes at a time. Each one counts, whether
 it passes or not, and holds a lease that lapses after ten minutes if the server
 stops halfway. When two recordings of one proof arrive together, one is checked
 and the other is told to try again. An upload can still be confirmed after its
-URL expires, until retention removes it.
+URL expires. An hour before retention may delete it, the server stops signing,
+confirming and accepting it, so nothing that starts in time finds its bytes
+gone. A recording that was reserved before its capture window opened, beyond two
+minutes for the clocks, is not proof for that window.
 
 ## Retention
 

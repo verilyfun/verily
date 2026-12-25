@@ -487,9 +487,11 @@ fn is_being_checked(row: &EvidenceUploadReservationRow, now: DateTime<Utc>) -> b
 		.is_some_and(|started| started > now - Duration::minutes(CHECK_LEASE_MINUTES))
 }
 
-/// Past this, the cleanup sweep may already have deleted the bytes.
-fn is_expired(row: &EvidenceUploadReservationRow, now: DateTime<Utc>) -> bool {
-	row.created_at < now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS)
+/// Whether it is too late to use a recording that never became proof. That is
+/// an hour before the cleanup sweep may delete it, so an upload, a check or a
+/// submission that starts in time still finds its bytes.
+pub(super) fn is_expired(row: &EvidenceUploadReservationRow, now: DateTime<Utc>) -> bool {
+	row.created_at + Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS) - Duration::hours(1) < now
 }
 
 const fn media_kind(kind: ActionRequirementKind) -> Option<MediaEvidenceKind> {
