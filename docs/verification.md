@@ -177,7 +177,9 @@ sequenceDiagram
    before it, and offers only a retake for a recording of another length. The
    phone records a video of more than a minute at a lower bit rate, so that
    even five minutes fit the 150 MiB the server accepts, and keeps its screen on,
-   because locking itself would end the recording.
+   because locking itself would end the recording. The camera and the
+   microphone run only while people see that they do: leaving the capture
+   screen or the app ends a recording, and the phone deletes it.
 2. **Key.** The app generates a fresh P-256 signing key for this window in
    the Android Keystore, in StrongBox when the device has it and the Trusted
    Execution Environment otherwise, with
