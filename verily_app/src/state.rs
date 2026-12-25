@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
 use leptoskit::query::MutationHandle;
 use leptoskit::query::MutationScope;
@@ -69,7 +70,49 @@ impl Store {
 			.unwrap_or_else(|| panic!("`{key}` holds a different type: keys must be unique"));
 		*value
 	}
+
+	/// The keys of every signal that holds exactly `wanted` right now.
+	fn keys_holding<T>(&self, wanted: &T) -> Vec<String>
+	where
+		T: Clone + PartialEq + Send + Sync + 'static,
+	{
+		let values = self.0.values.lock().unwrap_or_else(PoisonError::into_inner);
+		values
+			.iter()
+			.filter(|(_, value)| {
+				value
+					.downcast_ref::<RwSignal<T>>()
+					.and_then(GetUntracked::try_get_untracked)
+					.is_some_and(|held| held == *wanted)
+			})
+			.map(|(key, _)| key.clone())
+			.collect()
+	}
+
+	/// Forgets the forms that hold the draft `action_id`, so the next editor
+	/// starts from the server's copy instead of saving old text over it.
+	///
+	/// Each form keeps the id of its draft under `editor.….saved`. A form that
+	/// began as a new action has one too, once it was saved.
+	pub(crate) fn forget_draft(&self, action_id: &str) {
+		let forms: Vec<String> = self
+			.keys_holding(&Some(action_id.to_owned()))
+			.into_iter()
+			.filter(|key| key.starts_with("editor."))
+			.filter_map(|key| key.strip_suffix("saved").map(str::to_owned))
+			.collect();
+		self.0
+			.values
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.retain(|key, _| !forms.iter().any(|form| key.starts_with(form)));
+	}
 }
+
+/// The whole session's store, for a screen that keeps its own values in one
+/// that ends with the visit.
+#[derive(Clone)]
+pub(crate) struct Session(pub(crate) Store);
 
 /// The signal stored under `key` in the provided [`Store`], created from
 /// `init` the first time. Without a store, as in a one-off render, it is a
@@ -121,6 +164,36 @@ mod tests {
 		assert_eq!(draft.try_get(), Some(7));
 		drop(session);
 		assert_eq!(draft.try_get(), None);
+	}
+
+	#[test]
+	fn forgetting_a_draft_empties_only_the_forms_that_hold_it() {
+		let store = Store::default();
+		let forms = [
+			("editor.act", Some("act")),
+			("editor.new", Some("act")),
+			("editor.act2", Some("act2")),
+		];
+		for (form, saved) in forms {
+			store.signal(&format!("{form}.saved"), || saved.map(str::to_owned));
+			store.signal(&format!("{form}.title"), || "typed".to_owned());
+			store.signal(&format!("{form}.hydrated"), || true);
+		}
+		// The same id elsewhere is not a form.
+		store.signal("do.saved", || Some("act".to_owned()));
+		store.forget_draft("act");
+		for (form, kept) in [
+			("editor.act", false),
+			("editor.new", false),
+			("editor.act2", true),
+		] {
+			let title = store.signal(&format!("{form}.title"), String::new);
+			assert_eq!(title.get() == "typed", kept, "{form}");
+			let hydrated = store.signal(&format!("{form}.hydrated"), || false);
+			assert_eq!(hydrated.get(), kept, "{form}");
+		}
+		let other = store.signal("do.saved", || None::<String>);
+		assert_eq!(other.get().as_deref(), Some("act"));
 	}
 
 	#[test]

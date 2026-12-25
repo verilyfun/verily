@@ -146,7 +146,8 @@ fn countdown(seconds: u64) -> String {
 	format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn drawing(payload: &str, label: String) -> Option<Element> {
+/// Draws `payload` as a QR code on white, with its quiet zone.
+pub(crate) fn drawing(payload: &str, label: String) -> Option<Element> {
 	let code = qr_code(payload)?;
 	// side(), unlike size(), includes four blank modules on every edge.
 	let side = f32::from(u16::try_from(code.side()).ok()?);

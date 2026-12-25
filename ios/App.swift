@@ -182,8 +182,8 @@ private final class PhoneLinks: NativePlugin {
     }
 }
 
-// Keep the guest's exact spelling. Only an account decision (2) can use
-// a private app scheme. A verification result (3) always goes over HTTPS.
+// Keep the guest's exact spelling. An account decision (2) and a request's
+// outcome (3) go only to an HTTPS page or a partner app's own scheme.
 private func partnerCallback(_ method: UInt32, _ value: String) -> URL? {
     guard value.utf8.allSatisfy({ (33...126).contains($0) }),
           value.range(of: #"%(?:0.|1.|7[fF]|5[cC])"#, options: .regularExpression) == nil,
@@ -198,7 +198,7 @@ private func partnerCallback(_ method: UInt32, _ value: String) -> URL? {
               let suffix = host.split(separator: ".").last,
               !["local", "internal", "localhost"].contains(suffix) else { return nil }
     } else {
-        guard method == 2, parts.port == nil, value.hasPrefix(scheme + ":/"),
+        guard parts.port == nil, value.hasPrefix(scheme + ":/"),
               scheme.range(of: #"^[a-z][a-z0-9-]*(?:\.[a-z0-9-]+){2,}$"#, options: .regularExpression) != nil,
               !["com.apple.", "com.android.", "com.google.android.", "fun.verily."].contains(where: scheme.hasPrefix)
         else { return nil }
@@ -208,7 +208,8 @@ private func partnerCallback(_ method: UInt32, _ value: String) -> URL? {
     case 2:
         pattern = #"(?:^|&)(?:code=vlc_[A-Za-z0-9_-]{32}|error=access_denied)(?:&state=[A-Za-z0-9*_.%+-]{1,768})?$"#
     case 3:
-        pattern = #"(?:^|&)status=(?:verified|rejected|pending|cancelled|declined)$"#
+        pattern = #"(?:^|&)request_id=[0-9a-f-]{36}(?:&state=[A-Za-z0-9*_.%+-]{1,768})?&"#
+            + #"(?:code=[A-Za-z0-9_-]{43}|status=declined)$"#
     default: return nil
     }
     return query.range(of: pattern, options: .regularExpression) == nil ? nil : url

@@ -401,6 +401,14 @@ impl Harness {
 	/// A funded creator with a reward-token balance, an arbiter, and the
 	/// default terms; no escrow exists yet.
 	pub fn new() -> Self {
+		let pool_id = Pubkey::new_unique().to_bytes()[..16]
+			.try_into()
+			.expect("16 bytes");
+		Self::with_addresses(Pubkey::new_unique(), Pubkey::new_unique(), pool_id)
+	}
+
+	/// [`Self::new`] with the addresses a transaction built elsewhere names.
+	pub fn with_addresses(creator: Pubkey, mint: Pubkey, pool_id: [u8; 16]) -> Self {
 		let mut mollusk = Mollusk::default();
 		mollusk.add_program_with_loader_and_elf(&PROGRAM, &LOADER_V3, &program_elf());
 		token::add_program(&mut mollusk);
@@ -408,13 +416,8 @@ impl Harness {
 		mollusk.sysvars.clock.unix_timestamp = START;
 		let context = mollusk.with_context(HashMap::new());
 
-		let creator = Pubkey::new_unique();
 		let arbiter = Pubkey::new_unique();
-		let mint = Pubkey::new_unique();
 		let creator_token = ata(&creator, &mint);
-		let pool_id: [u8; 16] = Pubkey::new_unique().to_bytes()[..16]
-			.try_into()
-			.expect("16 bytes");
 		let terms = Terms {
 			pool_id,
 			arbiter,

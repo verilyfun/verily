@@ -32,10 +32,10 @@ is unique. Two creators can use the same key; one creator cannot reuse theirs.
   `venue-visit`, `event-code`, `gentle-phone-toss`, `yaw-five`, `pitch-three`,
   `roll-three`, `shake-five`, `steady-hand`). They never carry a venue code, an
   App, or a reward.
-- **AI drafting.** `draftActionFromPrompt` turns a plain idea into a draft
-  proposal through OpenRouter. It is off without `VERILY_OPENROUTER_API_KEY`
-  and then throws `ActionDraftingUnavailableException` with friendly copy;
-  templates always work. See [OpenRouter verification](openrouter-verification.md).
+- **AI drafting.** `draft_action_from_prompt` turns a plain idea into a draft
+  proposal through OpenRouter. Without `VERILY_OPENROUTER_API_KEY` the editor
+  says that drafting isn't available; templates always work. See
+  [OpenRouter verification](openrouter-verification.md).
 
 ## Requirements
 
@@ -62,7 +62,7 @@ receipts) exist but no requirement uses them. See
 [third-party proofs](third-party-proofs.md).
 
 A media requirement may also carry a `localCheck` (gesture, object, or sound),
-replayed on the server; see [below](#on-device-checks-replayed-on-the-server-mp-replay).
+replayed on the server; see [below](#local-checks-replayed-on-the-server).
 
 Media rules are one generalized table for all three media kinds:
 verification prompt, duration bounds (none for photos; 3 to 300 seconds for
@@ -96,7 +96,7 @@ Kinds and verifiers are deliberately open-ended:
    deterministic (submitted through `submitEvidence`).
 3. Record decisions with a new `verifierType` string. Decisions store the
    verifier type, model name, and model version as bounded text, so a new
-   verifier (for example `mp-replay`, below) needs no schema change to be
+   verifier (for example `mediapipe-local-check`, below) needs no schema change to be
    audited.
 
 ## Attempts
@@ -108,11 +108,11 @@ the key returns the same attempt.
 ```mermaid
 stateDiagram-v2
   [*] --> collectingEvidence
-  collectingEvidence --> verifying: media uploaded, waiting for the worker
-  verifying --> collectingEvidence: proof decided, more required proof missing
+  collectingEvidence --> verifying: every proof sent, a recording is being checked
   collectingEvidence --> verified: every required proof accepted
   verifying --> verified: worker accepted the last proof
   verifying --> pendingReview: verifier routed to a person
+  verifying --> rejected: worker rejected a proof
   collectingEvidence --> pendingReview: safety or value review
   pendingReview --> verified: reviewer accepted
   pendingReview --> rejected: reviewer rejected
@@ -122,18 +122,36 @@ stateDiagram-v2
 
 - **Deterministic proof** (location, QR, motion) goes through `submitEvidence`
   and is decided in the request.
-- **Media proof** goes through `requestMediaUpload` → upload →
-  `confirmMediaUpload`. Confirmation queues a durable verification job in the
-  same transaction as the evidence and returns `status: null` while the attempt
-  is `verifying`.
-- **Completion.** `completeAttempt` checks that every required proof has an
-  accepted latest decision, ranks the completion, enforces capacity, and
-  reserves any payout. For media, the verification worker calls the same
-  completion on the participant's behalf right after it commits its decision,
-  so a verified recording finishes its attempt without the participant coming
-  back. If completion cannot run yet (for example under a safety hold), the
-  attempt stays `verifying` and the recovery sweep retries it every five
-  minutes. The decision is never lost.
+  The phone measures a movement with the same rules first
+  (`verily_shared::motion`), after a countdown. It never sends one that can't
+  count, so a wrong movement costs a try and not the attempt. The server
+  recomputes the trace it gets and decides by itself, because an app can send
+  anything. Each try stays in the capture window it began in while that is
+  open.
+- **Media proof** goes through `request_media_upload`, the upload itself, and
+  `submit_media_proof`, which queues a durable check in the same transaction as
+  the evidence. When a step gets no answer, the app keeps the recording and
+  offers to send it again, from the step that failed, because each step can be
+  repeated. A broken upload starts again on the same address while that lasts
+  (five minutes), and one proof gets at most ten addresses. The app asks for a
+  new recording only when the server refuses this one.
+- **Completion.** `complete_attempt` runs once every required proof is sent.
+  When each has an accepted latest decision, it ranks the completion, enforces
+  capacity, and reserves any payout. When a recording still waits for a model
+  or a local check, the attempt becomes `verifying` and the check starts at
+  once. It doesn't start earlier, because the phone signs a recording only
+  after it is stored. Without a model or a local check only a person can
+  answer, so the attempt goes straight to `pendingReview`.
+- **The check.** The worker checks two recordings at a time, on a queue of
+  their own that keeps at most 16 in line, and settles the attempt in the same
+  transaction as its decision. The app asks for the answer every three seconds
+  while the person waits on the result, and the attempt finishes without them
+  too.
+- **Recovery.** Every five minutes a sweep retries checks that failed or whose
+  server stopped, up to three tries, and checks recordings whose sender never
+  completed the attempt. A check may take ten minutes, and counts as abandoned
+  after twelve. After the last try, or once a safety hold is lifted,
+  it hands a `verifying` attempt to a person. The proof is never lost.
 
 ### Capture integrity
 
@@ -161,6 +179,12 @@ sequenceDiagram
    start (`T0`) and returns `captureChallenge`: 32 random bytes, unpadded
    base64url. A window stays open for 30 minutes (time on the capture screen,
    the longest recording, and its upload); an attempt may open ten an hour.
+   For a video or sound recording it also returns the shortest and longest
+   length the rule takes. The app shows the time against that limit, stops just
+   before it, and offers only a retake for a recording of another length. The
+   phone records a video of more than a minute at a lower bit rate, so that
+   even five minutes fit the 150 MiB the server accepts, and keeps its screen on,
+   because locking itself would end the recording.
 2. **Key.** The app generates a fresh P-256 signing key for this window in
    the Android Keystore, in StrongBox when the device has it and the Trusted
    Execution Environment otherwise, with
@@ -190,10 +214,35 @@ sequenceDiagram
    and rebuilds the request hash and manifest from the evidence it accepted.
    The submitted manifest must equal the rebuilt bytes, and the signature must
    verify with the leaf key the attestation chain vouched for; anything else
-   leaves the proof at `basic`. It then checks Play Integrity, the manifest,
-   the attestation chain, and the signature with the attested key. The window
-   is consumed once and records the request hash, binding, provider, and
-   verdict.
+   leaves the proof at `basic`. It then asks what the platform says about the
+   phone: [Play Integrity](#play-integrity) on Android, DeviceCheck and the
+   fraud receipt on an [iPhone](#apple-app-attest). A phone they rule out has
+   its proof refused, and one they flag waits for a person. The window is
+   consumed once.
+5. **Send again.** Storing the proof consumes its window. Only that window can
+   sign it, and another capture never replaces it. So until the signature is
+   accepted and the attempt completed, the app keeps the window and offers only
+   to send the same proof again. A signature that verifies for proof already
+   signed answers `bound: true` and changes nothing, so a lost answer cannot
+   strand it.
+6. **Pick up later.** The app may close between storing proof and signing it.
+   Opening the action again leads back to that proof, and `beginCapture` then
+   answers with the window it was captured in and the stored digest (`stored`)
+   instead of opening another. Only the person whose attempt it is gets it, and
+   only until the window's own 30 minutes are up. No sensor opens and the
+   window stays consumed, so nothing but that signature can be added. An app
+   that stayed open still has its window, and may sign after the 30 minutes.
+
+   The phone keeps a record of its last eight captures (challenge and digest) in
+   secure storage, saved before each one is submitted, and signs a stored
+   digest only when it is in that record. An iPhone's key belongs to the account
+   and not to one window, so without this a clean iPhone could sign what another
+   phone on the account uploaded. Any other phone says it can't vouch for the
+   capture. Proof that is already signed has nothing left to vouch for, so any of
+   the person's phones may complete it, at any time.
+
+   Proof nobody signs in time stays unsigned: `beginCapture` answers
+   `proofAlreadySubmitted`, and that attempt cannot be completed.
 
 The phone never says where its key lives: the key, its id, and its storage
 level come only from the attestation chain, or on an iPhone from the App
@@ -201,14 +250,14 @@ Attest key the account registered.
 
 #### Android Key Attestation
 
-`key_attestation/` ports the checks in Google's
+[`key_attestation/mod.rs`](../verily_verification/src/key_attestation/mod.rs)
+ports the checks in Google's
 [`android/keyattestation`](https://github.com/android/keyattestation) verifier
-and adds Verily's policy. Its unit tests run that project's recorded device
-chains (`test/unit/action_verification/key_attestation/vectors`) and a
-synthetic test authority for every refusal.
+and adds Verily's policy. Its tests run that project's recorded device chains
+(`verily_verification/tests/key_attestation/vectors`).
 
 - **Chain.** Certificates chain by name and signature to a root pinned in
-  `google_attestation_roots.dart`: the legacy RSA-4096 root and the ECDSA
+  `key_attestation/mod.rs`: the legacy RSA-4096 root and the ECDSA
   P-384 "Key Attestation CA1" root (signing since 1 February 2026, exclusive
   for remotely provisioned devices from 10 April 2026). A root is matched by
   name and key, never by validity, so re-issued and expired versions of the
@@ -218,8 +267,10 @@ synthetic test authority for every refusal.
 - **Revocation.** No serial in the chain may be on Google's status list
   (`https://android.googleapis.com/attestation/status`), revoked or
   suspended. The list is cached for its `Cache-Control: max-age` less `Age`
-  (at most a day). A failed refresh keeps the last list for 24 hours; with no
-  usable list, attestation fails closed.
+  (at most a day) and refreshed, once it is stale, before a signature is
+  checked. A failed refresh keeps the last list for 24 hours; with no usable
+  list, nothing binds, and the server answers `phoneCheckUnavailable` so the
+  app can send the same proof again.
 - **Extension.** Only the leaf may carry the `KeyDescription` extension, the
   strict form of "parse it from the certificate closest to the root": an
   attested key cannot extend the chain with a certificate of its own.
@@ -231,8 +282,8 @@ synthetic test authority for every refusal.
   `VERILY_ANDROID_SIGNING_CERT_SHA256`; the OS security patch is at most 12
   months old.
 
-Refusals carry `capture_attestation_*` reason codes, which participants see
-as `capture_not_verified`.
+A chain that fails any of these binds nothing, and the proof stays at `basic`.
+The internal `capture_attestation_*` codes stay on the server.
 
 #### Apple App Attest
 
@@ -246,60 +297,66 @@ sequenceDiagram
   participant App
   participant Enclave as Secure Enclave (App Attest)
   participant Server
+  participant Apple
   Note over App,Server: once per account and install
-  App->>Server: appAttest.beginRegistration()
-  Server-->>App: challenge (32 bytes, 5 minutes, single use)
-  App->>Enclave: generateKey, attestKey(clientDataHash = SHA-256(challenge))
-  App->>Server: appAttest.registerKey(challengeId, keyId, attestation)
-  Server->>Server: verify, store key, receipt, counter 0
-  Note over App,Server: every capture
-  App->>Server: beginCapture(attemptId, requirementId)
-  App->>App: DCDevice.generateToken, bind token hash to manifest
+  App->>Server: begin_app_attest_registration()
+  Server-->>App: nonce (32 random bytes, 5 minutes, single use)
+  App->>Enclave: generateKey, attestKey(clientDataHash = SHA-256(nonce))
+  App->>Server: register_app_attest_key(challenge, key id, attestation)
+  Server->>Server: verify attestation and receipt, store key, counter 0
+  Note over App,Server: every capture, once its proof is stored
+  App->>App: DCDevice.generateToken, bind the token to the manifest
   App->>Enclave: generateAssertion(clientDataHash = SHA-256(bound client data))
-  App->>Server: proof + manifest + assertion + keyId + DeviceCheck token
-  Server->>Server: window, binding, signature, counter > last
-  Server->>Server: query durable bits, verify/refresh risk receipt, gate decision
+  App->>Server: submit_device_attestation(key id, assertion, DeviceCheck token)
+  Server->>Server: window, stored digest, signature, counter > last
+  Server->>Apple: query the phone's two bits, refresh a due receipt
+  Server->>Server: refuse, hold for a person, or leave it to the content checks
 ```
 
-- **Registration** (`appAttest.beginRegistration`, then
-  `appAttest.registerKey`). The challenge is 32 random bytes for the caller
+- **Registration** (`begin_app_attest_registration`, then
+  `register_app_attest_key`). The nonce is 32 random bytes for the caller
   only, valid for five minutes, used once whatever the outcome, and limited
-  to ten an hour. `app_attest/app_attest_verifier.dart` follows Apple's
+  to ten an hour, used or not; cleanup keeps each row for that hour.
+  [`app_attest/mod.rs`](../verily_verification/src/app_attest/mod.rs)
+  follows Apple's
   [validation steps](https://developer.apple.com/documentation/devicecheck/validating-apps-that-connect-to-your-server):
-  the attestation is strict CBOR (`app_attest/cbor.dart` refuses indefinite
-  lengths, tags, floats, and repeated keys); the credential certificate
-  chains by name and signature to the pinned Apple App Attestation Root CA
-  (`apple_app_attestation_root.dart`), every certificate within its validity
-  (Apple writes three-day credential certificates); only the credential
-  certificate may carry the nonce extension (OID `1.2.840.113635.100.8.2`),
-  and it must equal `SHA-256(authData ‖ SHA-256(challenge))`; the
-  certificate's key hashes to the key id the app named, which is also the
-  authenticator data's credential id and its COSE key; `rpIdHash` is
-  `SHA-256(TeamID.BundleID)`; the counter is zero; `aaguid` is `appattest`
-  and seven zero bytes in production or `appattestdevelop` in Apple's
-  sandbox, whichever the server is configured for. When the authenticator
-  data reports Apple's validation category, production accepts only
-  TestFlight and App Store builds, and the sandbox only development-signed
-  and ad hoc builds; iOS versions that report none (iOS 18 and earlier) are
-  judged on the rest.
-- **Storage.** The `verily_app_attest_key` row keeps the public key, its id
-  (SHA-256 of the key, hex, the same `captureKeyId` evidence rows carry),
-  the environment, the certificate chain, Apple's receipt, the validation
-  category and bundle version, and the last counter. A key belongs to one
-  account: registering a key another account holds is refused, as Apple
-  advises. Receipt creation, refresh and expiration times and the verified
-  risk metric are stored with the latest verified receipt.
-- **Assertion.** The proof carries the manifest, the assertion as
-  `captureSignature`, and the key id as `captureAppAttestKeyId` (never with a
-  certificate chain), plus the ephemeral `captureDeviceCheckToken`. The
-  assertion signs `appAttestDeviceClientData(manifest, token)`: domain
+  the attestation is strict CBOR (indefinite lengths, tags, floats, and
+  repeated keys are refused); the credential certificate chains by name and
+  signature to the pinned Apple App Attestation Root CA, every certificate
+  within its validity (Apple writes three-day credential certificates); only
+  the credential certificate may carry the nonce extension (OID
+  `1.2.840.113635.100.8.2`), and it must equal
+  `SHA-256(authData ‖ SHA-256(nonce))`; the certificate's key hashes to the
+  key id the app named, which is also the authenticator data's credential id
+  and its COSE key; `rpIdHash` is `SHA-256(TeamID.BundleID)`; the counter is
+  zero; `aaguid` is `appattest` and seven zero bytes in production or
+  `appattestdevelop` in Apple's sandbox, whichever the server is configured
+  for. When the authenticator data reports Apple's validation category,
+  production accepts only TestFlight and App Store builds, and the sandbox
+  only development-signed and ad hoc builds; iOS versions that report none
+  (iOS 18 and earlier) are judged on the rest. The receipt Apple sends beside
+  the attestation has to verify too (see "Fraud receipt" below). A refusal
+  answers `registered: false` and stores no key.
+- **Storage.** The `app_attest_keys` row keeps the account, the public key,
+  the SHA-256 of the key id in hex (the same `capture_key_id` its evidence rows
+  carry), the last counter, the latest verified receipt with its not-before,
+  next-refresh and expiration times, the verified risk metric, and when the
+  key was revoked. A key belongs to one account: registering a key another
+  account holds, or a revoked one, is refused, as Apple advises. Registering
+  a key the account already holds changes nothing.
+- **Assertion.** Once the proof is stored and its window consumed, the app
+  sends the assertion, the key id, and the ephemeral DeviceCheck token through
+  `submit_device_attestation`. The server rebuilds the manifest itself; the
+  assertion signs `app_attest_device_client_data(manifest, token)`: domain
   `verily-apple-device-v1`, the manifest length and bytes, and SHA-256 of the
-  token. The server finds the caller's own key, checks the
+  token. A phone that cannot make a token signs the manifest alone, and its
+  proof waits for a person. The server finds the caller's own key, checks the
   ECDSA P-256 signature over
   `SHA-256(authenticatorData ‖ SHA-256(clientData))`, the `rpIdHash`, and the
-  validation category, and then, under a row lock, that the counter is larger
-  than the last accepted one, which it stores. A replayed or reordered
-  assertion is refused with `capture_app_attest_replayed`.
+  validation category, and then advances the stored counter only if it is
+  still the one it checked against and the new one is larger. A token the
+  assertion did not sign, a malformed token, or a replayed or reordered
+  assertion binds nothing, and Apple is not asked about it.
 - **Fraud receipt.** Both the initial `ATTEST` and refreshed `RECEIPT` pass
   PKCS#7 signature verification and a certificate path to the pinned Apple
   Root CA - G3 (separate from the credential root). Bounded BER envelope
@@ -313,73 +370,100 @@ sequenceDiagram
   needs tuning against legitimate reinstall and account use.
 - **Refresh.** Server-to-server requests use ES256 DeviceCheck JWTs and the
   latest verified receipt at `data.appattest.apple.com`, or
-  `data-development.appattest.apple.com` for sandbox keys. A ten-minute
-  recurring task refreshes due rows in bounded batches; capture verification
-  can refresh too. The key row lock serializes both. Neither path refreshes
-  before field 19 or after field 21. Failed calls preserve the prior receipt
-  and back off for one hour. Missing, expired, invalid or due-but-unrefreshed
-  metrics hold automatic acceptance (`apple_device_risk_unavailable`), even
-  when a previous metric was low. If prolonged downtime lets a receipt
-  expire, the install needs a newly attested key; expired receipts cannot
-  restore automatic verification.
+  `data-development.appattest.apple.com` for sandbox keys. The five-minute
+  maintenance job refreshes up to 50 due keys a run, oldest first; capture
+  verification refreshes a due key too. Neither asks before field 19 or after
+  field 21. Each writes the next try an hour ahead before it calls Apple, and
+  stores the answer only if the key, its receipt, and that claim are unchanged,
+  so a slow answer cannot replace a newer receipt. A failed call, or an answer
+  that does not verify, keeps the prior receipt and waits out that hour.
+  Missing, expired, invalid or due-but-unrefreshed metrics hold the proof for
+  a person (`apple_device_risk_unavailable`), even when a previous metric was
+  low. If prolonged downtime lets a receipt expire, the install needs a newly
+  attested key; expired receipts cannot restore automatic verification.
+  Receipts saved before the server verified them have no recorded dates. The
+  first refresh that verifies adopts them, and until then they hold proof too.
 - **Durable device restrictions.** `DCDevice.generateToken` supplies a fresh
   token for each assertion. Apple stores bit 0 as an **active abuse ban**
-  (capture refused) and bit 1 as **review required** (manual review after
-  suspected abuse). Both flags survive app reinstalls; neither is an
-  identity or proof of unique personhood. Only `device-check.manage`
-  operators may query/update them through `deviceCheck`, using a fresh token
-  from the affected phone. Both bits are explicit on update; clearing a ban
-  does not implicitly clear the review flag. Update intent and completion
-  are audited, including operator, note and ephemeral token hash. An
-  interrupted update must be queried before deciding its outcome.
-  Participant APIs cannot choose or clear bit values. Raw tokens are never
-  logged or persisted. A missing token or failed Apple query holds proof for
-  review; an unsigned capture remains subject to capture-signature policy.
-  DeviceCheck provides no cryptographic way to prove its token and an App
-  Attest key came from the same phone: assertion binding prevents substitution
-  in transit, but a compromised device can still relay a clean phone's token.
+  (`capture_device_banned`, the proof is refused) and bit 1 as **review
+  required** (`apple_device_review`, a person decides). Both flags survive app
+  reinstalls; neither is an identity or proof of unique personhood. Reviewers
+  query and update them with `query_device_check` and `update_device_check`,
+  using a fresh token from the affected phone. Both bits are explicit on
+  update; clearing a ban does not implicitly clear the review flag, and an
+  update needs a note. Each answered call writes a `device_check_audits` row
+  with the operator, the operation, both flags and the note. A call Apple did
+  not answer writes none, so query the phone again before deciding whether an
+  interrupted update applied. Participants cannot choose or clear bit values.
+  Raw tokens are never logged or persisted. A missing token or failed Apple
+  query holds the proof for a person. DeviceCheck provides no cryptographic
+  way to prove its token and an App Attest key came from the same phone:
+  assertion binding prevents substitution in transit, but a compromised device
+  can still relay a clean phone's token.
+- **What a finding does.** Findings are written as decisions on the proof,
+  after the signature is saved. A refusal becomes the newest decision, so the
+  attempt settles as rejected whatever a content check said, and an appeal
+  cannot waive it. A hold replaces an acceptance and stops a queued automatic
+  check, but never reopens proof that was already refused. A phone Apple
+  clears gets no decision from this step: the content checks still decide.
 - **Credentials.** Provision a DeviceCheck-enabled Apple P-256 `.p8` key
-  through Monosecret as `VERILY_DEVICE_CHECK_PRIVATE_KEY`, with its
-  `VERILY_DEVICE_CHECK_KEY_ID` and `VERILY_APPLE_TEAM_ID`. Local private keys
-  belong in the ignored mode-0600 `.env` via the dotenv provider; deployment
-  receives environment values through Monosecret bootstrap. Never commit a
-  key or resolve it per request. No credential is configured by this change;
-  absent configuration holds verification honestly. HTTP clients and test
-  receipt authorities are injectable. Destinations are fixed, redirects are
-  disabled, responses and timeouts are bounded, and requests are not retried.
+  through Monosecret as `VERILY_APPLE_DEVICECHECK_PRIVATE_KEY`, with its
+  `VERILY_APPLE_DEVICECHECK_KEY_ID` and `VERILY_APPLE_TEAM_ID`. Local private
+  keys belong in the ignored mode-0600 `.env` via the dotenv provider;
+  deployments receive injected environment values. Never commit a key or
+  resolve it per request. Without the key, every iPhone proof is held for a
+  person. The Apple services and the receipt authority are injectable.
+  Destinations are fixed, redirects are disabled, responses and timeouts are
+  bounded, and requests are not retried.
 - **What it proves.** Apple vouches that a genuine Apple device running
   Verily's app holds the key in its Secure Enclave, and the assertion binds
   this window's manifest. App Attest has **no verified-boot or jailbreak
   signal**, and its key is per install rather than per window, so a valid
-  assertion records `secureEnclaveAttested`, never `hardwareAttested`. A
+  assertion records `secure_enclave_attested`, never `hardware_attested`. A
   jailbroken device can still serve assertions; reward sizing and review
   stay the backstop.
-- **On the phone.** `AppAttestCaptureKeyStore` registers lazily when the first
-  window opens, keeping each account's key id in the Keychain (this device
-  only; App Attest keys do not survive a restore). A phone without App Attest
-  (`isSupported` false, such as the simulator) signs nothing, and the server
-  applies `VERILY_CAPTURE_SIGNATURE_MODE`. Apple's `serverUnavailable` keeps
-  the key for a retry; any other failure, or a key the server rejects,
-  discards it so the next window starts again.
+- **On the phone.** The app registers when it first has proof to sign, keeping
+  each account's key id in the Keychain (this device only). App Attest keys do
+  not survive deleting the app, but the Keychain entry does. So when the phone
+  answers that it can no longer use that key
+  ([`invalidKey`](https://developer.apple.com/documentation/devicecheck/dcerror-swift.struct/invalidkey),
+  or `invalidInput` for a well-formed request), the app drops it, registers a
+  new one once, and signs the same proof with that. Any other failure keeps the
+  key, because every new one raises the risk metric. A key Apple could not
+  attest yet (`serverUnavailable`) is tried again before another is made, as
+  [Apple asks](https://developer.apple.com/documentation/devicecheck/establishing-your-app-s-integrity).
+  A phone without App Attest
+  (`isSupported` false, such as the simulator) signs nothing, and unsigned
+  proof does not settle on a server with a verifier configured.
 
-Refusals carry `capture_app_attest_*` reason codes (and
-`capture_signature_invalid`), which participants see as
-`capture_not_verified`. Physical-iPhone and live Apple API acceptance testing
-remain outstanding; no physical iPhone was used for this implementation.
-Use the [physical iPhone acceptance checklist](iphone-acceptance.md) to record
+App Attest refusals carry internal `capture_app_attest_*` codes (and
+`capture_signature_invalid`), which stay in the server's logs. Participants see
+a banned phone's refusal as `capture_not_verified` and a hold as
+`needs_review`; reviewers see a hold as `security_review`.
+Physical-iPhone and live Apple API acceptance testing remain outstanding; no
+physical iPhone was used for this implementation. The automated tests in
+[`device_risk.rs`](../verily_backend/tests/device_risk.rs) answer for Apple and
+Google with test authorities. Use the
+[physical iPhone acceptance checklist](iphone-acceptance.md) to record
 Monosecret provisioning, live receipt refresh and restrictions across reinstalls.
 
 #### Play Integrity
 
-`device_integrity_verifier.dart` requires a verdict for this exact request,
-package, and recognised build from the last two minutes, and
-`MEETS_DEVICE_INTEGRITY`. On top:
+[`play_integrity.rs`](../verily_verification/src/play_integrity.rs) requires a
+verdict for this exact request, package, and recognised build from the last two
+minutes, and `MEETS_DEVICE_INTEGRITY`. On top:
 
 - **Strong integrity for large rewards.** Proof toward an action whose funded
   reward pays above the review threshold
-  (`VERILY_REWARD_REVIEW_THRESHOLD_ATOMS`) needs `MEETS_STRONG_INTEGRITY` (a
-  security patch from the last year on Android 13+), or it is refused with
-  `device_integrity_not_strong`.
+  (`VERILY_REWARD_REVIEW_THRESHOLD_ATOMS`) needs
+  [`MEETS_STRONG_INTEGRITY`](https://developer.android.com/google/play/integrity/verdicts)
+  (a security patch from the last year on Android 13+), or it is refused with
+  `device_integrity_not_strong`. The threshold defaults to 25 USDC, and zero makes
+  every funded reward need a strong phone. An amount that cannot be compared
+  counts as large. A production server refuses to start when rewards are on and
+  it accepts Android captures without Play Integrity configured. An iPhone has
+  no equivalent of this check: what covers it is that a payout above the
+  threshold is released only on proof a person accepted.
 - **Capture risks go to a person.** An unknown app capturing the screen,
   controlling the device, or drawing overlays (`appAccessRiskVerdict`:
   `UNKNOWN_CAPTURING`, `UNKNOWN_CONTROLLING`, `UNKNOWN_OVERLAYS`) routes the
@@ -390,58 +474,76 @@ package, and recognised build from the last two minutes, and
   flag nothing.
 - **Signing certificate.** With `VERILY_ANDROID_SIGNING_CERT_SHA256` set,
   `appIntegrity.certificateSha256Digest` must include one of its digests.
+- **Refused, or no verdict.** An app Play does not recognise, or a phone that
+  falls short, is a refusal: it is recorded on the proof, the attempt settles
+  as rejected, and participants see `capture_not_verified`. A token that was
+  not made for this evidence gets no verdict and answers `bound: false`. The
+  answer is `phoneCheckUnavailable` when Google is unreachable, and when it
+  vouches for the phone but answers `UNEVALUATED` for the app, which says nothing
+  against either. In all three cases nothing is recorded, the proof stays
+  unsigned, and it can be bound again with a fresh token. The app prepares a new
+  token provider for every token, because Google
+  [gives a fresh verdict only after that](https://developer.android.com/google/play/integrity/remediation).
 
 #### Provenance levels
 
-Each proof records the strongest level the server verified:
+Each proof records the strongest level the server verified, in
+`provenance_level`:
 
-| `EvidenceProvenanceLevel` | Means                                                                                                                       |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `basic`                   | Bound to a capture window only                                                                                              |
-| `appAttested`             | Play Integrity vouched for the app and device                                                                               |
-| `deviceSigned`            | A key signed the capture but its attestation was not trusted (optional mode)                                                |
-| `secureEnclaveAttested`   | The account's App Attest key, in the Secure Enclave of a genuine Apple device running our app, asserted it (no boot signal) |
-| `hardwareAttested`        | A fresh key in the TEE or StrongBox of a locked, verified device running our signed app, created for this window, signed it |
+| Level                     | Means                                                                                                                                                                               |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `basic`                   | Bound to a capture window only                                                                                                                                                      |
+| `secure_enclave_attested` | The account's App Attest key, in the Secure Enclave of a genuine Apple device running our app, asserted it (no boot signal)                                                         |
+| `hardware_attested`       | A fresh key in the TEE or StrongBox of a locked, verified device running our signed app, created for this window, signed it. Play Integrity is not configured, or refused the phone |
+| `play_integrity_verified` | The same signature, and Play Integrity vouched for the app and device                                                                                                               |
 
-The evidence row keeps the manifest, signature, the attested public key and
-its id, `captureKeyStorage` (`strongBox` or `trustedEnvironment` from a
-trusted Android attestation, `secureEnclave` from a registered App Attest
-key), the Android certificate chain (so later revocations can be checked
-against past proof; an App Attest key keeps its chain on its own row), and
-`captureDeviceKeyId`: the SHA-256 of the remotely provisioned attestation key
-that certified the capture key. That key is hardware-bound and rotates every
-few weeks, so it is the abuse gate's device pseudonym; factory-provisioned
-keys are shared by a batch of devices and give none, and neither does App
-Attest, whose keys are per account.
+The evidence row keeps the manifest, the signature, the attested Android public
+key, `capture_key_storage` (`strongBox` or `trustedEnvironment` from a trusted
+Android attestation, `secureEnclave` from a registered App Attest key), and
+`capture_key_id`. An App Attest public key stays on its own `app_attest_keys`
+row.
+
+`capture_key_id` is not the same thing on both platforms. On Android it is the
+SHA-256 of the remotely provisioned attestation key that certified the capture
+key. That key is hardware-bound and rotates every few weeks, so it is a device
+pseudonym; factory-provisioned keys are shared by a batch of devices and give
+none. On an iPhone it is the SHA-256 of the App Attest key id, which is per
+account and install, so it never links two accounts on one phone.
 
 #### Configuration
 
 - `VERILY_CAPTURE_SIGNATURE_MODE`: `optional` (default) or `required`.
   `required` means every proof carries a manifest signed by a key whose
   attestation verifies: an attested Android key or a registered App Attest
-  key. `optional` records an untrusted Android attestation (an emulator, a
-  debug build signed with another certificate) as `deviceSigned`; a manifest
-  or signature that does not verify is refused in both modes. There is no
-  untrusted App Attest signature: an assertion verifies against a registered
-  key or is refused.
-- `VERILY_DEVICE_INTEGRITY_MODE`: `disabled` (default) or `required`.
+  key. `optional` lets a local server with no verifier configured take
+  unsigned proof. A server with any of the verifiers below, or with cloud
+  evidence storage, never does. A signature that does not verify binds
+  nothing in both modes.
 - `VERILY_ANDROID_SIGNING_CERT_SHA256`: hex SHA-256 of the release signing
   certificate (the Play app-signing certificate for Play builds),
-  comma-separated during a rotation. Without it no attestation is trusted.
+  comma-separated during a rotation. Without it no Android attestation is
+  trusted.
+- `VERILY_GOOGLE_PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON`: the Google service
+  account that decodes integrity tokens. Setting it makes a token part of every
+  Android signature. The app sends one only when it was built with
+  `VERILY_PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER`, so set both together. In
+  production it is required once rewards are on and
+  `VERILY_ANDROID_SIGNING_CERT_SHA256` is set.
+- `VERILY_REWARD_REVIEW_THRESHOLD_ATOMS`: payouts above it need a person to
+  accept the proof and an Android phone with strong integrity. The default is
+  `25000000` (25 USDC).
 - `VERILY_APPLE_TEAM_ID`: the ten-character Apple team id (App ID prefix).
-  Unset turns App Attest off: registration answers
-  `AppAttestException(unavailable)` and assertions are refused.
+  Unset turns App Attest off: registration answers `appAttestUnavailable` and
+  assertions bind nothing.
 - `VERILY_IOS_BUNDLE_ID`: the iOS bundle id (default `fun.verily.app`).
-- `VERILY_APP_ATTEST_ENVIRONMENT`: `production` (default) or `development`.
+- `VERILY_APPLE_APP_ATTEST_ENV`: `production` (default) or `development`.
   Builds from the App Store, TestFlight, or the enterprise program always use
   production; Xcode builds without the App Attest entitlement (the app sets
-  none) use Apple's sandbox, which only a server running in development or
-  test may accept.
-
-A malformed value, `required` signatures without a signing certificate, or
-the sandbox outside development stops startup. Production readiness (the
-abuse-resistance gate) requires the first three. With signatures required,
-iPhones also need `VERILY_APPLE_TEAM_ID`, or their proof is refused.
+  none) use Apple's sandbox. A production server does not start with the
+  sandbox selected.
+- `VERILY_APPLE_DEVICECHECK_KEY_ID` and
+  `VERILY_APPLE_DEVICECHECK_PRIVATE_KEY`: the DeviceCheck-enabled signing key.
+  Without both, iPhone proof still signs but always waits for a person.
 
 ### The live spoken challenge
 
@@ -491,7 +593,7 @@ model provenance. Participants only ever see the product copy.
 | `human-review`, `appeal-review`, `payout-value-review` | People with the `evidence.review` scope                      |
 | `abuse-risk`                                           | The abuse gate                                               |
 | `verily-app`, `verily-app-pull`                        | A Verily App's push confirmation or pull verdict             |
-| `mp-replay`                                            | A local check replayed on the server with the pinned model   |
+| `mediapipe-local-check`                                | A local check replayed on the server with the pinned model   |
 
 `VERILY_MEDIA_VERIFIER_MODE` selects `manual-review` (default, needs no
 secret), `openrouter`, or `cloud`. Partial configuration stops startup.
@@ -501,11 +603,11 @@ public codes in [`verily_verification::reasons`](../verily_verification/src/reas
 views map every internal code, including any reason an App sent, onto that
 set.
 
-### On-device checks replayed on the server (mp-replay)
+### Local checks replayed on the server
 
 A video, photo, or audio requirement can carry a **local check**: something a
-MediaPipe model recognizes, checked live on the phone and then replayed on the
-server with exactly the same model.
+pinned MediaPipe model recognizes. The server runs the model over the sealed
+evidence, in its own process, and that replay is what decides.
 
 | Task      | Media          | Model (pinned)                          | Labels                                  |
 | --------- | -------------- | --------------------------------------- | --------------------------------------- |
@@ -514,82 +616,109 @@ server with exactly the same model.
 | `sound`   | audio          | YAMNet, float32 v1 (4.1 MB)             | A reviewed subset of AudioSet sounds    |
 
 - **Rule.** `localCheck: {task, label, minScore, minFrames}` on the media rule:
-  a label from the allow-list (`LocalCheckSpec` in `verily_shared` / `verily_verification`,
-  shared by the server's validation and the app's editor), a minimum
-  score of 0.3 to 0.99, and 1 to 30 matching frames or audio windows (one for a
-  photo). Without a creator prompt the server writes the verification text
-  from the label, so no creator text reaches a model.
+  a label from the allow-list (`allowed_labels_for` in
+  `verily_verification::local_check`), a minimum score of 0.3 to 0.99, and 1 to
+  30 matching frames or audio windows (one for a photo).
 - **Pinning.** Models are pinned by Google's versioned `mediapipe-models` URL,
-  byte length, and SHA-256. The phone receives them in `localCheckModel`; the
-  server downloads each once into its cache
-  (`VERILY_LOCAL_CHECK_MODEL_CACHE`, baked into the image) and re-checks length
-  and digest on every load, discarding anything that does not match.
+  byte length, and SHA-256. The server opens each as `<sha256>.model` in
+  `VERILY_LOCAL_CHECK_MODEL_CACHE` and checks length and digest on every load.
+  The release image already holds them. Elsewhere the server downloads a
+  missing model once, and never keeps one that does not match.
 - **Replay.** The worker reads the sealed evidence bytes (digest and length
-  re-checked) and decodes them with ffmpeg: a photo is one frame, a video 30
-  evenly spaced frames scaled to at most 640 px, audio 16 kHz mono PCM capped
-  at 300 s. ffmpeg runs with argument lists, a 20-second timeout, bounded
-  output, and a private temp directory that is always deleted. The decision is
-  `verifierType = mp-replay`, with the model id as model name and its SHA-256
-  as model version; it is accepted (`local_check_matched`) when at least
-  `minFrames` frames score at least `minScore` for the label, otherwise
-  rejected (`local_check_not_matched`). Confidence is the best score.
-- **The phone's result is advisory.** `MediaUploadConfirmation.deviceLocalCheck`
-  (model id, SHA-256, label, score, matched frames) is stored on the evidence
-  row for calibration, only when the rule has a local check, and never feeds a
-  decision.
-- **Spoken word.** A model cannot hear words, so the spoken challenge is off by
-  default for a local check. When a creator turns it on, the replay is recorded
-  as a vote and the AI policy or a person decides.
-- **No runtime, no shortcut.** When the replay cannot run (runtime missing,
-  model download or digest failure, unreadable evidence, decode failure) the
-  rule's AI policy decides; under manual review the reason is
-  `mp_replay_unavailable`. The failed replay is kept as a vote with its code
-  (`mp_runtime_unavailable`, `mp_model_download_failed`,
-  `mp_model_digest_mismatch`, `mp_evidence_unreadable`,
-  `mp_evidence_digest_mismatch`, `mp_decoder_unavailable`,
-  `mp_media_decode_failed`, or `mp_replay_failed`).
-- **Runtime.** The server uses the published `mp_core`, `mp_vision`, and
-  `mp_audio` 0.1.3 packages, whose build hook downloads the pinned native
-  MediaPipe runtime. It is published for macOS arm64 and Linux x64 only. The
-  image installs `ffmpeg` and `libstdc++6`; its bundled Linux libraries need
-  glibc 2.39 and the libstdc++ of GCC 13 or newer, which Debian trixie
-  provides.
+  re-checked; bytes that differ or cannot be read go straight to a person as
+  `media_unavailable`) and decodes them with ffmpeg: a photo is one frame, a
+  video 30 evenly spaced frames scaled to at most 640 px, audio 16 kHz mono PCM
+  of which at most 302 s is read. In a file with several video tracks, the
+  track that is measured is the one that is judged. ffmpeg runs with argument
+  lists, no network, 20 seconds for each run and 90 seconds in total, bounded
+  output, and a private temp directory that is always deleted.
+- **Decision.** When the rule asks for nothing else, the replay decides with
+  `verifierType = mediapipe-local-check`: accepted (`local_check_matched`) when
+  at least `minFrames` frames score at least `minScore` for the label,
+  otherwise rejected (`local_check_not_matched`).
+- **Length.** The replay also measures the recording. A match in a recording
+  that is more than a second shorter or longer than the rule allows goes to a
+  person (`media_duration_out_of_range`, shown to them as `recording_length`).
+- **Vote.** Every replay is also kept as a vote with the model id, the model's
+  SHA-256, the best score as its confidence, and how long it took.
+- **More than a label.** A model that knows labels cannot hear a spoken word or
+  judge what a creator described. When the rule has either, the replay is a
+  vote and the AI policy or a person decides. An acceptance needs both: when
+  the AI policy accepts proof that the replay did not match, that has the wrong
+  length, or that could not be replayed, a person looks instead. They see the
+  replay's reason, also when no AI model was there to ask. A warning about the
+  proof or the prompt itself (`media_security_review_required`) is never
+  replaced.
+- **No replay, no acceptance.** Without a replay nothing is accepted
+  automatically, so a file that is too large or cannot be decoded is not a way
+  around the check. A rule with nothing but a local check goes to a person with
+  the reason `mp_replay_unavailable`, and no AI model is asked. The replay's
+  vote is kept either way, with the exact cause: `mp_runtime_unavailable`,
+  `mp_model_download_failed`, `mp_model_digest_mismatch`,
+  `mp_evidence_unreadable`, `mp_decoder_unavailable`, `mp_media_decode_failed`,
+  or `mp_replay_failed`.
+- **The phone is never asked.** The app does not run the check while the person
+  captures, so it cannot yet say "we can't see your thumb". Whatever a phone
+  reports would be advice to the person, never an input to the decision.
+- **Runtime.** `mediapipe_core` loads the native MediaPipe library from
+  `MEDIAPIPE_LIBRARY_PATH`. `tool/install_mediapipe.sh <directory>` installs
+  the build that crate pins, checked by SHA-256, for Linux x64 and macOS arm64;
+  the release image is built with the same script. The Linux libraries need
+  glibc 2.38 and the libstdc++ of GCC 13 or newer, which Debian trixie
+  provides. The server loads the library once and keeps it: unloading it while
+  its worker threads still run crashes the process. A server that starts
+  without it says so in its log and sends every local check down the
+  "cannot run" path above.
 
 #### Replay scores by host
 
-The same pinned public fixtures, replayed with the pinned models. Linux x64 is
-the production image (`linux/amd64`, Debian trixie, ffmpeg 7.1.5), run by
-`devenv shell test:server-image` ([local CI](local-ci.md)) on 2026-10-22.
+The same pinned public fixtures, replayed with the pinned models. The Linux
+column is the Rust server's replay on Linux x64 on 2026-12-24, with the library
+the release image installs. The macOS column was measured on 2026-10-22 with
+the same models and the server this one replaced, and has not been repeated.
 
-| Fixture                   | Check      | macOS arm64        | Linux x64 (image)  |
+| Fixture                   | Check      | macOS arm64        | Linux x64          |
 | ------------------------- | ---------- | ------------------ | ------------------ |
 | Thumbs-up photo           | `Thumb_Up` | 0.73               | 0.73               |
 | Thumbs-up photo           | `Victory`  | 0.00               | 0.00               |
-| Thumbs-up video, 2 s      | `Thumb_Up` | 0.73, 29/29 frames | 0.73, 29/29 frames |
+| Thumbs-up video, 2 s      | `Thumb_Up` | 0.73, 29/29 frames | 0.73, 30/30 frames |
 | Cat-and-dog photo         | `dog`      | 0.89               | 0.89               |
 | Cat-and-dog photo         | `cat`      | 0.82               | 0.80               |
 | Cat-and-dog photo         | `bicycle`  | 0.01               | 0.01               |
-| Speech clip (16 kHz mono) | `Speech`   | 1.00, 4/5 windows  | 1.00, 4/5 windows  |
 | Speech clip (16 kHz mono) | `Clapping` | 0.01               | 0.01               |
 
 Every verdict agrees; scores differ by at most 0.02 (the object detector on
-`cat`), well inside the 0.3 to 0.99 range creators may set. A video samples 29
-frames, not 30, because the last seek lands past the final decodable frame.
+`cat`), well inside the 0.3 to 0.99 range creators may set. To repeat them:
 
-The Linux run was emulated: Podman's Apple Silicon VM runs `linux/amd64` under
-QEMU user emulation (it disables Rosetta on kernel 6.13 and newer), so its
-timings say nothing about production. The replay suite took about 2 min 20 s
-there against 9 s natively on macOS, and a cold image build took 22 to 45
-minutes. Emulation changes speed, not scores, because QEMU runs the image's
-own x86 instructions; the `cat` difference is between the x86 and arm64
-builds of the runtime.
+```sh
+# Prints the library's path, which ends in .so on Linux and .dylib on macOS.
+export MEDIAPIPE_LIBRARY_PATH="$(tool/install_mediapipe.sh .devlogs/mediapipe)"
+cargo test -p verily_verification --test local_check_replay -- --ignored --nocapture
+```
 
 ## Review, appeals, and moderation
 
 - **Evidence review** (`evidenceReview`, scope `evidence.review`) lists proofs
   that need a person, with a five-minute private link to the exact pinned
   version, and records `accepted` or `rejected`. Accepting completes the
-  attempt; payouts above the review threshold are reserved only after this.
+  attempt.
+- **What was measured.** A check-in, a venue code and a movement leave nothing
+  to look at, so the queue says how they came out: how far the check-in was
+  from the place, next to the radius and the accuracy the phone gave; how many
+  movements were counted out of how many, or whether the phone was held still;
+  that the code was right; that the App confirmed. For a recording with a local
+  check it says whether the check matched and how long the recording runs. The
+  server works these out when the proof comes in and stores them with it
+  (`evidence.measurement`). They hold no coordinates and no model's score, only
+  reviewers see them, and they decide nothing. Older proof says that there is
+  no measurement.
+- **Large rewards** always reach that queue. When every proof is accepted and
+  the attempt would win a payout above the review threshold, each proof that no
+  reviewer has decided gets a `payout-value-review` decision with the reason
+  `high_value_payout_review`, and the attempt waits. Nothing is reserved until
+  a reviewer accepts it. A creator who overturns a rejection doesn't count as
+  a reviewer. An attempt that can't win the reward, because the pool is empty
+  or the person has already won, isn't held.
 - **Appeals** (`evidenceAppeal`) let a participant contest a rejection;
   the action's creator lists and resolves appeals on their own actions
   (`listOwned`, `resolve`). An open appeal extends evidence retention up to 30 days.
@@ -649,6 +778,9 @@ builds of the runtime.
   settling time, after which the most accurate position heard is used. The
   server still applies the action's own accuracy limit.
 - Nearby takes the first position within 300 m, up to a minute old.
+- A place check asks for precise location even when Nearby was already allowed
+  an approximate one, because Nearby never asks for more. Someone who keeps
+  approximate location is told how to change it in the device's settings.
 - iPhones and Macs answer through LeptosKit's location plugin. Android place
   checks and pins use `verily-capture`, which asks every location source for
   its highest accuracy in one session.
@@ -671,7 +803,8 @@ and leaves the attempt open. The app says why, and the person checks again in a
 new window with a new challenge.
 
 - An attempt may check in from outside the area five times. The fifth is final:
-  it becomes the attempt's proof and the attempt is rejected. Every such answer
+  it becomes the attempt's proof and the attempt is rejected at once, even if
+  other proof is still missing, because nothing can change it. Every such answer
   tells inside from outside, so more of them would help someone find the exact
   place or try made-up positions. A check that is too vague or badly timed is
   refused before the distance counts, so it doesn't use one up.
@@ -743,9 +876,11 @@ from the same host as its TileJSON.
 
 OpenFreeMap promises no uptime. The server keeps up to 48 MB of squares in
 memory for a day, and answers `503` for a square that it has not kept while
-the service is down. It then leaves the service alone for five seconds, whatever
-square is asked for. It fetches eight squares at once, and one that waits ten
-seconds for its turn also gets a `503`.
+the service is down or its TileJSON can't be read. It then leaves the service
+alone for five seconds, whatever square is asked for, and after that it tries
+again for every square. It fetches eight squares at once. A request that waits
+ten seconds for its turn also gets a `503`, and so does one that finds 256
+squares in line before it.
 Pins do not depend on it. Set your own source before Verily relies on the map.
 
 Every map drawn from these squares must show "© OpenMapTiles" and
@@ -757,14 +892,17 @@ Every map drawn from these squares must show "© OpenMapTiles" and
 
 Verily has no credit ledger. Model spend is bounded three ways:
 
-- `InferenceCostPolicy` pins per-model maximum cost, calls per attempt, and
-  micros per attempt (`VERILY_AI_*`).
-- `InferenceReservationService` reserves cost per attempt under an advisory
-  lock before every external model call; a call over budget becomes a failed
-  vote, which routes to a person.
-- `AiUsageGuard` limits AI drafting per account per UTC day
-  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), one active draft at a time; failed
-  work still spends its units.
+- a cost policy pins the maximum cost of a call to each model, the calls and
+  cost of one attempt, and the cost of any 24 hours (`VERILY_AI_*`). Without
+  one, no model checks proof;
+- each call is reserved against its attempt under a lock before it is sent. A
+  call over a limit is not sent, and its vote abstains: a single model's proof
+  goes to a person, and a council can still decide with its other votes;
+- AI drafting is limited per account per UTC day
+  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), two drafts at a time. Failed work
+  still counts.
+
+See [Cost bounds](openrouter-verification.md#cost-bounds).
 
 ## Locking
 

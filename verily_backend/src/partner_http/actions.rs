@@ -31,6 +31,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;
+use verily_api::DraftFunding;
 use verily_api::DraftSchedule;
 use verily_rewards::Rewards;
 use verily_rewards::RewardsError;
@@ -55,6 +56,7 @@ use super::authenticate_app;
 use super::confirmation;
 use super::confirmation::Budget;
 use super::confirmation::problem;
+use super::wait_for_winner;
 use crate::schema::VerilyAppRow;
 use crate::serve::active_owner;
 use crate::serve::catalogue::display_name;
@@ -65,7 +67,7 @@ use crate::serve::is_action_safety_held;
 use crate::serve::name;
 
 /// How often a write that loses to another transaction is run from the start.
-const WRITE_ATTEMPTS: usize = 3;
+const WRITE_ATTEMPTS: u32 = 3;
 
 /// The longest title in the bytes the store counts, which a script of
 /// three-byte letters fills before it reaches 120 characters.
@@ -168,11 +170,8 @@ impl From<rpc::Error> for Failure {
 			return Self::Contended;
 		}
 		match error.message() {
-			"accountClosed" | "accountUnavailable" => refused(
-				StatusCode::FORBIDDEN,
-				"creator_inactive",
-				"The app's creator account is not active.",
-			),
+			// The key stopped working with the account.
+			"accountClosed" | "accountUnavailable" => StatusCode::UNAUTHORIZED.into(),
 			"appUnavailable" => unprocessable(
 				"app_unavailable",
 				"Pull verification needs an https webhook URL on this app. Add one in the Verily app, or use push.",
@@ -278,7 +277,8 @@ async fn answer(
 		Ok(command) => command,
 		Err(failure) => return failure.into_response(),
 	};
-	for _ in 0..WRITE_ATTEMPTS {
+	for attempt in 0..WRITE_ATTEMPTS {
+		wait_for_winner(attempt).await;
 		let written = async {
 			let tx = db.begin_serializable().await?;
 			let answer = write(&tx, &state.backend.0.rewards, headers, &command).await?;
@@ -790,7 +790,7 @@ impl Target {
 		}
 		if !live {
 			proof_rules::authorize_stored(tx, app.owner_id, &action).await?;
-			store::publish_action(
+			let published = store::publish_action(
 				tx,
 				rewards,
 				app.owner_id.uuid(),
@@ -798,6 +798,16 @@ impl Target {
 				action.revision,
 			)
 			.await?;
+			// A published action can't get a new reward, so its creator decides
+			// this in the app. The refusal rolls the publishing back.
+			if action.status == name(&ActionDefinitionStatus::Draft)
+				&& schedule::read(&published).funding == DraftFunding::Ended
+			{
+				return Err(unprocessable(
+					"reward_ended",
+					"This action's reward has ended, so it would go live without one. Its creator can still publish it in the Verily app.",
+				));
+			}
 		}
 		Ok(action.id)
 	}

@@ -73,21 +73,61 @@ pub(crate) fn page(navigation: &Navigation) -> Element {
 /// While the session query answers, announce the wait on the same paper.
 pub(crate) fn checking() -> Element {
 	let l10n = use_l10n();
+	paper(
+		View()
+			.class("flex flex-col items-center gap-4 pt-12 md:pt-24")
+			.role(Role::Status)
+			.child(verily_ink::lockup(48.0, Some(l10n.app_title())))
+			.child(chrome::Muted(l10n.sign_in_checking())),
+	)
+}
+
+/// Whether a failed session query leaves open who is signed in, such as when
+/// the server can't be reached or answers 502. The other codes say that nobody
+/// is, or that this build can't sign anyone in.
+pub(crate) fn is_unanswered(error: &ErrorResponse) -> bool {
+	!matches!(
+		error.error.as_str(),
+		"config" | "unsupported" | "signed_out" | "disabled" | "locked"
+	)
+}
+
+/// The session query failed, so nobody knows who this is. The device keeps
+/// its sign-in, and asking again is all it takes.
+pub(crate) fn unreachable(on_retry: impl Fn() + Send + Sync + 'static) -> Element {
+	let l10n = use_l10n();
+	paper(
+		View()
+			.class("w-full max-w-sm self-center flex flex-col gap-6 pt-12 md:pt-24")
+			.child(
+				View()
+					.class("items-center")
+					.child(verily_ink::lockup(48.0, Some(l10n.app_title()))),
+			)
+			.child(
+				View()
+					.class("flex flex-col gap-2")
+					.role(Role::Alert)
+					.child(chrome::Title(l10n.sign_in_unreachable_title()))
+					.child(chrome::Body(l10n.sign_in_unreachable_body())),
+			)
+			.child(
+				chrome::Primary::builder()
+					.label(l10n.dialog_retry())
+					.on_press(on_retry)
+					.build(),
+			),
+	)
+}
+
+fn paper(content: Element) -> Element {
 	SkribblePage::builder()
 		.theme(theme::PEN)
 		.class("flex flex-col flex-1")
 		.children(
 			Fragment::new().with(
 				chrome::Page::builder()
-					.children(
-						Fragment::new().with(
-							View()
-								.class("flex flex-col items-center gap-4 pt-12 md:pt-24")
-								.role(Role::Status)
-								.child(verily_ink::lockup(48.0, Some(l10n.app_title())))
-								.child(chrome::Muted(l10n.sign_in_checking())),
-						),
-					)
+					.children(Fragment::new().with(content))
 					.build(),
 			),
 		)

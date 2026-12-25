@@ -376,6 +376,7 @@ fn webhook(
 				None,
 				false,
 				755,
+				None,
 			))
 			.with(chrome::Field(
 				l10n.apps_webhook_label(),
@@ -384,6 +385,7 @@ fn webhook(
 				Some(l10n.apps_webhook_hint().into()),
 				false,
 				757,
+				None,
 			))
 			.with(webhook_preview(&webhook.get()))
 			.with(chrome::Primary(
@@ -501,6 +503,7 @@ fn redirects(
 				Some(l10n.apps_redirect_hint().into()),
 				false,
 				771,
+				None,
 			))
 			.with(duplicate.then(|| chrome::Body(l10n.apps_redirect_duplicate())))
 			.with(chrome::Quiet(
@@ -607,16 +610,16 @@ mod tests {
 			slug: "hiker".into(),
 			active,
 			webhook_url: None,
-			key_prefix: "vk_current".into(),
+			key_prefix: "vly_current".into(),
 			keys: vec![
 				VerilyAppKey {
 					id: "old".into(),
-					prefix: "vk_old".into(),
+					prefix: "vly_old".into(),
 					revoked: true,
 				},
 				VerilyAppKey {
 					id: "current".into(),
-					prefix: "vk_current".into(),
+					prefix: "vly_current".into(),
 					revoked: false,
 				},
 			],
@@ -627,7 +630,7 @@ mod tests {
 	#[test]
 	fn destructive_changes_wait_for_confirmation_and_cancel_discards_the_selection() {
 		for (action, confirm) in [
-			("Revoke vk_current", "Revoke"),
+			("Revoke vly_current", "Revoke"),
 			("Revoke this App", "Revoke"),
 			("Remove demo://return", "Remove"),
 			("Rotate secret", "Rotate secret"),
@@ -644,7 +647,7 @@ mod tests {
 				)
 			});
 			ui.resize(390.0, 2400.0).unwrap();
-			assert!(ui.find_all(&button("Revoke vk_old")).is_empty());
+			assert!(ui.find_all(&button("Revoke vly_old")).is_empty());
 			ui.tap(&button(action)).unwrap();
 			ui.tap(&button("Cancel")).unwrap();
 			ui.tap(&button(action)).unwrap();
@@ -652,7 +655,7 @@ mod tests {
 			ui.tap(&button(confirm)).unwrap();
 			let changes = sent.lock().unwrap();
 			assert!(match changes.as_slice() {
-				[Change::Revoke(key)] => action == "Revoke vk_current" && key.id == "current",
+				[Change::Revoke(key)] => action == "Revoke vly_current" && key.id == "current",
 				[Change::Update(edit)] =>
 					action == "Revoke this App" && edit.app_id == "first" && !edit.active,
 				[Change::Remove(uri)] => action == "Remove demo://return" && uri == "demo://return",
@@ -672,9 +675,9 @@ mod tests {
 				|_| panic!(),
 			)
 		});
-		assert!(ui.find(&Finder::text("vk_current")).is_ok());
+		assert!(ui.find(&Finder::text("vly_current")).is_ok());
 		for label in [
-			"Revoke vk_current",
+			"Revoke vly_current",
 			"Revoke this App",
 			"New key",
 			"Save changes",

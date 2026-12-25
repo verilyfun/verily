@@ -251,11 +251,32 @@ ink and set its label in paper. Use soft lavender for secondary actions and
 filters. Role cards and chips use their wash without a border. Give text
 fields a single fine keyline.
 
+When a field needs fixing, say how right under it in ink at label weight, with
+a small doodled arrow hooking up to the field. Draw a text field's keyline in
+ink too. Leave clearly more room below the words than above, so they never
+read as the next field's label.
+
 ### Place sheet
 
 A sketched map with the pin in place green and the radius as a hatched sage
 circle drawn in place green. The place's name and radius are written under
 it. Precise coordinates are never shown publicly.
+
+### Map
+
+Land is warm paper, or dusk at night. Parks are a soft green and water a soft
+blue, both only tints, so the pins and streets stay the loudest things on it.
+Those two colours belong to the map (`verily_ink::MAP`) and to nothing else.
+Pins and circles are place green. A pin stands in the middle of its rounded
+area, never at the exact place, and a hatched circle shows how far off it can
+be once that is larger than the pin.
+
+A map has zoom buttons at its top right and links to its data credits at its
+bottom left. In a phone's browser a finger drags the map and two fingers zoom
+it, so leave some of the page beside or below it to scroll by. Arrow buttons sit
+under it once it has been moved or zoomed, for the keyboard and for the iPhone
+and Android apps, which can't drag a map yet. Zooming keeps the chosen pin where
+it is.
 
 ### Escrow jar and reward chip
 

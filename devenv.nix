@@ -98,6 +98,19 @@ let
       export DEVENV_ROOT="$project_root"
       exec "${config.env.DEVENV_PROFILE}/bin/${script}" ${arguments} "$@"
     '';
+  # Reads the pushed commits that the remote doesn't have. Old local branches
+  # stay out of it, and so does history that is public already. Of a merge it
+  # reads what the merge itself changed, such as how a conflict was resolved. Of
+  # a push with several branches, prek names only the first.
+  secretsPushHook = pkgs.writeShellScript "verily-secrets-push-hook" ''
+    set -euo pipefail
+    # gitleaks passes when git refuses its options. So use a git that knows
+    # `remerge`, and ask it for the commit first.
+    export PATH="${pkgs.git}/bin:$PATH"
+    pushed="$(git rev-parse --verify "''${PRE_COMMIT_TO_REF:-HEAD}^{commit}")"
+    exec ${pkgs.gitleaks}/bin/gitleaks detect --verbose --redact --config .gitleaks.toml \
+      --log-opts="--diff-merges=remerge $pushed --not --remotes=''${PRE_COMMIT_REMOTE_NAME:-origin}"
+  '';
   # Reads the port of this checkout's running Postgres from its pid file, so
   # several worktrees can each run a private database.
   resolvePostgresPort = ''
@@ -232,9 +245,12 @@ in
       "secrets:push" = {
         enable = true;
         name = "secrets:push";
-        description = "Check git history for leaked secrets with gitleaks.";
-        entry = "${pkgs.gitleaks}/bin/gitleaks detect --verbose --redact --config .gitleaks.toml";
+        description = "Check the pushed commits for leaked secrets with gitleaks.";
+        entry = "${secretsPushHook}";
         pass_filenames = false;
+        # Without it, prek skips a push whose files aren't in the working tree,
+        # such as a secret that a later commit removed.
+        always_run = true;
         stages = [ "pre-push" ];
       };
       "push:lint" = {
@@ -334,7 +350,11 @@ in
         fi
         cd "$DEVENV_ROOT"
         export VERILY_API_ORIGIN="http://127.0.0.1:${kitPort}"
-        exec "$leptoskit_cli" run android --device "$device_id"
+        ${resolvePostgresPort}
+        # Without a database URL, `lk dev` downloads and starts its own Postgres.
+        export DATABASE_URL="''${DATABASE_URL:-postgres://postgres@127.0.0.1:$postgres_port/verily}"
+        # The phone app takes no secrets, so nothing here asks 1Password.
+        exec "$leptoskit_cli" dev --no-secrets --platform android --device "$device_id"
       '';
       description = "Start PostGIS, the LeptosKit server, adb reverse, and launch the Android host on Seeker.";
       binary = "bash";

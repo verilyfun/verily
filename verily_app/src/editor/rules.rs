@@ -2,6 +2,10 @@
 //! in the form, but only selected proofs are sent to the server.
 mod labels;
 
+pub(crate) use labels::movement_name;
+pub(crate) use labels::quick_name;
+
+use leptoskit::native::Role;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::RwSignal;
@@ -9,6 +13,7 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::View;
 use leptoskit::rpc::client::use_rpc_query;
 
+use super::problems::{Issue, Length, Part, Problem, Problems, Spot, passed};
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
@@ -61,32 +66,34 @@ impl Form {
 		}
 	}
 
-	fn finish(mut self, l: L10n) -> Result<ProofRule, &'static str> {
+	fn finish(mut self) -> Result<ProofRule, Vec<Problem>> {
+		let kind = self.rule.kind;
+		let spot = |part| Spot::Proof(kind, part);
 		let rule = &mut self.rule;
-		if rule.title.trim().is_empty() || rule.instructions.trim().is_empty() {
-			return Err(l.editor_field_required());
-		}
+		let mut found = Vec::new();
+		found.extend(Length::NAME.check(spot(Part::Name), &rule.title));
+		found.extend(Length::INSTRUCTIONS.check(spot(Part::Instructions), &rule.instructions));
 		if let Some(recording) = &mut rule.recording {
-			recording.min_seconds = self
-				.shortest
-				.trim()
-				.parse()
-				.map_err(|_| l.editor_seconds_invalid())?;
-			recording.max_seconds = self
-				.longest
-				.trim()
-				.parse()
-				.map_err(|_| l.editor_seconds_invalid())?;
-			if recording.min_seconds < 3
-				|| recording.max_seconds > 300
-				|| recording.min_seconds > recording.max_seconds
-			{
-				return Err(l.editor_seconds_invalid());
-			}
+			let mut seconds = |part, text: &str, least| {
+				let seconds = text
+					.trim()
+					.parse()
+					.ok()
+					.filter(|seconds| (least..=300).contains(seconds));
+				if seconds.is_none() {
+					found.push(Problem::new(spot(part), Issue::Seconds));
+				}
+				seconds
+			};
+			let shortest = seconds(Part::Shortest, &self.shortest, 3);
+			recording.min_seconds = shortest.unwrap_or(3);
+			// A longest under the shortest is the longest's to fix.
+			recording.max_seconds =
+				seconds(Part::Longest, &self.longest, recording.min_seconds).unwrap_or(300);
 		}
 		match &mut rule.check {
 			ProofCheck::Partner { app_id, .. } if app_id.is_empty() => {
-				return Err(l.editor_app_missing());
+				found.push(Problem::new(spot(Part::App), Issue::App));
 			}
 			ProofCheck::Media {
 				prompt,
@@ -96,21 +103,31 @@ impl Form {
 				if !(10..=2000).contains(&length)
 					&& !(length == 0 && (self.legacy_manual || local_check.is_some()))
 				{
-					return Err(l.editor_verifier_prompt_invalid());
+					found.push(Problem::new(spot(Part::Check), Issue::Check));
 				}
 			}
-			ProofCheck::Repetitions { repetitions, .. } => {
-				*repetitions = self
-					.count
-					.trim()
-					.parse()
-					.ok()
-					.filter(|v| (1..=1000).contains(v))
-					.ok_or_else(|| l.editor_movement_target_invalid())?;
+			ProofCheck::Repetitions {
+				movement,
+				repetitions,
+			} => {
+				let most = rule.recording.map_or(u32::MAX, |recording| {
+					movement.most_in(recording.max_seconds)
+				});
+				match self.count.trim().parse() {
+					Ok(count) if (1..=most.min(1000)).contains(&count) => *repetitions = count,
+					Ok(count) if (1..=1000).contains(&count) => {
+						found.push(Problem::new(spot(Part::Reps), Issue::RepsWontFit { most }));
+					}
+					_ => found.push(Problem::new(spot(Part::Reps), Issue::Reps)),
+				}
 			}
 			_ => {}
 		}
-		Ok(self.rule)
+		if found.is_empty() {
+			Ok(self.rule)
+		} else {
+			Err(found)
+		}
 	}
 }
 
@@ -139,50 +156,40 @@ impl Forms {
 			.unwrap_or_else(|| Form::new(blank(kind, self.l10n), false))
 	}
 
-	pub(super) fn finish(self, proofs: &[ProofKind]) -> Result<Vec<ProofRule>, &'static str> {
-		proofs
+	/// Every selected proof's rule, or everything wrong with any of them.
+	pub(super) fn finish(self, proofs: &[ProofKind]) -> Result<Vec<ProofRule>, Vec<Problem>> {
+		let mut found = Vec::new();
+		let rules = proofs
 			.iter()
-			.map(|&kind| self.get(kind).finish(self.l10n))
-			.collect()
+			.filter_map(|&kind| passed(self.get(kind).finish(), &mut found))
+			.collect();
+		if found.is_empty() {
+			Ok(rules)
+		} else {
+			Err(found)
+		}
 	}
 
-	pub(super) fn fields(self, kind: ProofKind) -> Element {
+	pub(super) fn fields(self, kind: ProofKind, problems: Problems) -> Element {
 		let l = use_l10n();
-		let edit = Edit { forms: self, kind };
+		let edit = Edit {
+			forms: self,
+			kind,
+			problems,
+		};
 		let form = self.get(kind);
 		let rule = &form.rule;
 		let mut panel = View()
 			.class(theme::STACK)
-			.child(chrome::Title(match kind {
-				ProofKind::Photo => l.editor_kind_photo(),
-				ProofKind::Audio => l.editor_kind_audio(),
-				ProofKind::Video => l.editor_kind_video(),
-				ProofKind::Presence => l.editor_kind_location(),
-				ProofKind::Movement => l.editor_kind_motion(),
-				ProofKind::VenueCode => l.editor_kind_venue_code(),
-				ProofKind::App => l.editor_kind_app(),
-				ProofKind::Note => l.review_kind_note(),
-			}))
-			.child(edit.field(l.editor_proof_title_label(), &rule.title, |f| {
-				Some(&mut f.rule.title)
-			}))
-			.child(edit.field(
-				l.editor_proof_instructions_label(),
-				&rule.instructions,
-				|f| Some(&mut f.rule.instructions),
-			));
+			.child(chrome::Title(heading(kind, &l)))
+			.child(edit.field(Part::Name, &rule.title, |f| Some(&mut f.rule.title)))
+			.child(edit.field(Part::Instructions, &rule.instructions, |f| {
+				Some(&mut f.rule.instructions)
+			}));
 		if let Some(recording) = rule.recording {
 			panel = panel
-				.child(
-					edit.field(l.editor_min_seconds_label(), &form.shortest, |f| {
-						Some(&mut f.shortest)
-					}),
-				)
-				.child(
-					edit.field(l.editor_max_seconds_label(), &form.longest, |f| {
-						Some(&mut f.longest)
-					}),
-				)
+				.child(edit.field(Part::Shortest, &form.shortest, |f| Some(&mut f.shortest)))
+				.child(edit.field(Part::Longest, &form.longest, |f| Some(&mut f.longest)))
 				.child(
 					edit.choice(l.editor_spoken_challenge(), recording.spoken_word, |f| {
 						if let Some(rule) = &mut f.rule.recording {
@@ -193,7 +200,8 @@ impl Forms {
 		}
 		match &rule.check {
 			ProofCheck::Standard {} => panel,
-			ProofCheck::Partner { app_id, mode } => panel.child(edit.partner(app_id, *mode)),
+			ProofCheck::Partner { app_id, mode } => panel
+				.child(problems.choices(Spot::Proof(kind, Part::App), edit.partner(app_id, *mode))),
 			ProofCheck::Repetitions { movement, .. } => {
 				panel.child(edit.reps(*movement, &form.count))
 			}
@@ -212,7 +220,7 @@ impl Forms {
 					}));
 				}
 				panel
-					.child(edit.field(l.editor_verifier_prompt_label(), prompt, |f| {
+					.child(edit.field(Part::Check, prompt, |f| {
 						let ProofCheck::Media { prompt, .. } = &mut f.rule.check else {
 							return None;
 						};
@@ -228,6 +236,20 @@ impl Forms {
 					.child(edit.quick(local_check.as_ref(), &form))
 			}
 		}
+	}
+}
+
+/// The heading of a proof's part of the form.
+pub(super) fn heading(kind: ProofKind, l: &L10n) -> &'static str {
+	match kind {
+		ProofKind::Photo => l.editor_kind_photo(),
+		ProofKind::Audio => l.editor_kind_audio(),
+		ProofKind::Video => l.editor_kind_video(),
+		ProofKind::Presence => l.editor_kind_location(),
+		ProofKind::Movement => l.editor_kind_motion(),
+		ProofKind::VenueCode => l.editor_kind_venue_code(),
+		ProofKind::App => l.editor_kind_app(),
+		ProofKind::Note => l.review_kind_note(),
 	}
 }
 
@@ -270,6 +292,7 @@ fn blank(kind: ProofKind, l: L10n) -> ProofRule {
 struct Edit {
 	forms: Forms,
 	kind: ProofKind,
+	problems: Problems,
 }
 
 impl Edit {
@@ -283,26 +306,19 @@ impl Edit {
 			forms.push(form);
 		}
 		self.forms.state.set(forms);
+		// The server doesn't say which part of a proof it refused.
+		self.problems.clear(Spot::Proofs);
 	}
 
-	fn field(
-		self,
-		label: &'static str,
-		text: &str,
-		value: fn(&mut Form) -> Option<&mut String>,
-	) -> Element {
-		chrome::Field::builder()
-			.label(label)
-			.value(text.to_owned())
-			.seed(chrome::seed_for(label))
-			.on_change(move |next| {
+	fn field(self, part: Part, text: &str, value: fn(&mut Form) -> Option<&mut String>) -> Element {
+		self.problems
+			.field(Spot::Proof(self.kind, part), text, false, move |next| {
 				self.update(|form| {
 					if let Some(field) = value(form) {
 						next.clone_into(field);
 					}
-				})
+				});
 			})
-			.build()
 	}
 
 	fn choice(
@@ -323,21 +339,22 @@ impl Edit {
 		use CameraMovement::*;
 		let l = use_l10n();
 		let choices = [
-			(Squats, l.editor_movement_squats()),
-			(PressUps, l.editor_movement_press_ups()),
-			(SitUps, l.editor_movement_sit_ups()),
-			(Lunges, l.editor_movement_lunges()),
-			(StarJumps, l.editor_movement_star_jumps()),
-			(Burpees, l.editor_movement_burpees()),
-			(HighKnees, l.editor_movement_high_knees()),
-			(LateralRaises, l.editor_movement_lateral_raises()),
-			(BicepsCurls, l.editor_movement_biceps_curls()),
-			(SideBends, l.editor_movement_side_bends()),
-			(FootballKickUps, l.editor_movement_football_kick_ups()),
-			(TableTennisBounces, l.editor_movement_table_tennis_bounces()),
+			Squats,
+			PressUps,
+			SitUps,
+			Lunges,
+			StarJumps,
+			Burpees,
+			HighKnees,
+			LateralRaises,
+			BicepsCurls,
+			SideBends,
+			FootballKickUps,
+			TableTennisBounces,
 		]
 		.into_iter()
-		.map(|(movement, label)| {
+		.map(|movement| {
+			let label = labels::movement_name(movement);
 			self.choice(label, movement == current, move |f| {
 				if let ProofCheck::Repetitions {
 					movement: exercise, ..
@@ -352,9 +369,7 @@ impl Edit {
 			.class(theme::STACK)
 			.child(chrome::Body(l.editor_movement_label()))
 			.child(View().class(theme::ROW).children(choices))
-			.child(self.field(l.editor_movement_target_label(), count, |f| {
-				Some(&mut f.count)
-			}))
+			.child(self.field(Part::Reps, count, |f| Some(&mut f.count)))
 			.child(self.choice(l.editor_remove_target(), false, |f| {
 				f.rule.check = ProofCheck::Media {
 					prompt: String::new(),
@@ -365,6 +380,7 @@ impl Edit {
 
 	fn partner(self, selected: &str, mode: ConfirmationMode) -> Element {
 		let l = use_l10n();
+		let spot = Spot::Proof(self.kind, Part::App);
 		let apps = use_rpc_query(|| ListMyApps {});
 		if apps.is_error() {
 			return chrome::Muted(l.editor_apps_failed());
@@ -385,6 +401,7 @@ impl Edit {
 					.selected(app.id == selected)
 					.seed(chrome::seed_for(&id))
 					.on_press(move || {
+						self.problems.clear(spot);
 						self.update(|f| {
 							if let ProofCheck::Partner { app_id, .. } = &mut f.rule.check {
 								app_id.clone_from(&id);
@@ -396,10 +413,13 @@ impl Edit {
 			.collect::<Vec<_>>();
 		let picker = View()
 			.class(theme::STACK)
+			.role(Role::Group)
+			.aria_label(l.editor_app_picker_label())
 			.child(chrome::Body(l.editor_app_picker_label()))
 			.child(View().class(theme::ROW).children(choices));
 		let Some(app) = active.iter().find(|app| app.id == selected) else {
-			return picker.child(chrome::Muted(l.editor_app_missing()));
+			let hint = self.problems.at(spot).is_none();
+			return picker.children(hint.then(|| chrome::Muted(l.editor_app_missing())));
 		};
 		let modes = [
 			(ConfirmationMode::Push, l.editor_app_mode_push()),
@@ -408,6 +428,7 @@ impl Edit {
 		.into_iter()
 		.map(|(value, label)| {
 			self.choice(label, value == mode, move |f| {
+				self.problems.clear(spot);
 				if let ProofCheck::Partner { mode, .. } = &mut f.rule.check {
 					*mode = value;
 				}
@@ -485,9 +506,11 @@ impl Edit {
 		}
 		if labels.len() > 8 {
 			panel = panel.child(
-				self.field(l.editor_quick_check_search(), &form.search, |f| {
-					Some(&mut f.search)
-				}),
+				chrome::Field::builder()
+					.label(l.editor_quick_check_search())
+					.value(form.search.as_str())
+					.on_change(move |next| self.update(|f| next.clone_into(&mut f.search)))
+					.build(),
 			);
 		}
 		labels.retain(|(_, label)| label.to_lowercase().contains(&search_text));
@@ -608,9 +631,14 @@ mod tests {
 			let edit = Edit {
 				forms,
 				kind: ProofKind::Video,
+				problems: Problems::new("test"),
 			};
+			let wrong = |kind, part, issue| Err(vec![Problem::new(Spot::Proof(kind, part), issue)]);
 			edit.update(|form| form.count.clear());
-			assert!(forms.finish(&[ProofKind::Video]).is_err());
+			assert_eq!(
+				forms.finish(&[ProofKind::Video]),
+				wrong(ProofKind::Video, Part::Reps, Issue::Reps)
+			);
 			assert_eq!(
 				forms.finish(&[ProofKind::Photo]).unwrap(),
 				vec![photo.clone()]
@@ -621,8 +649,64 @@ mod tests {
 				vec![photo, video]
 			);
 			forms.load(vec![blank(ProofKind::App, forms.l10n)], false);
-			assert!(forms.finish(&[ProofKind::App]).is_err());
-			assert!(forms.finish(&[ProofKind::Video]).is_err());
+			assert_eq!(
+				forms.finish(&[ProofKind::App]),
+				wrong(ProofKind::App, Part::App, Issue::App)
+			);
+			assert_eq!(
+				forms.finish(&[ProofKind::Video]),
+				wrong(ProofKind::Video, Part::Check, Issue::Check)
+			);
+		});
+	}
+
+	#[test]
+	fn a_proof_reports_everything_wrong_with_it_at_once() {
+		Owner::new().with(|| {
+			let mut rule = ProofRule::new(ProofKind::Video, "", "a".repeat(1001));
+			rule.check = ProofCheck::Repetitions {
+				movement: CameraMovement::Burpees,
+				repetitions: 10,
+			};
+			let mut form = Form::new(rule, false);
+			let found = |form: &Form| {
+				form.clone()
+					.finish()
+					.err()
+					.unwrap_or_default()
+					.into_iter()
+					.map(|problem| match problem.spot {
+						Spot::Proof(ProofKind::Video, part) => (part, problem.issue),
+						spot => panic!("{spot:?}"),
+					})
+					.collect::<Vec<_>>()
+			};
+			form.shortest = "2".into();
+			form.longest = "301".into();
+			form.count = "0".into();
+			assert_eq!(
+				found(&form),
+				[
+					(Part::Name, Issue::Empty),
+					(Part::Instructions, Issue::TooLong { by: 1 }),
+					(Part::Shortest, Issue::Seconds),
+					(Part::Longest, Issue::Seconds),
+					(Part::Reps, Issue::Reps),
+				]
+			);
+			form.rule.title = "Ten burpees".into();
+			form.rule.instructions = "Stay in frame.".into();
+			form.shortest = "30".into();
+			form.longest = "29".into();
+			form.count = "1".into();
+			assert_eq!(found(&form), [(Part::Longest, Issue::Seconds)]);
+			// Ten burpees take 25 seconds at the very least.
+			form.shortest = "3".into();
+			form.longest = "24".into();
+			form.count = "10".into();
+			assert_eq!(found(&form), [(Part::Reps, Issue::RepsWontFit { most: 9 })]);
+			form.longest = "25".into();
+			assert_eq!(found(&form), []);
 		});
 	}
 }

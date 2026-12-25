@@ -26,7 +26,7 @@ pub struct ActionRow {
 	pub action_key: String,
 	/// Revision the client must send back.
 	pub revision: i64,
-	/// `draft`, `active`, `paused`, or `completed`.
+	/// `draft`, `active`, `paused`, `completed`, or `private`.
 	#[db(max_len = 32)]
 	pub status: String,
 	/// Title.
@@ -65,6 +65,7 @@ pub struct ActionRow {
 
 /// One action's reward pool.
 #[table(name = "reward_pools", audit, unique(action_id), index(creator_id))]
+#[derive(Clone, PartialEq)]
 pub struct RewardPoolRow {
 	/// Row id.
 	pub id: Id<RewardPoolRow>,
@@ -111,6 +112,9 @@ pub struct RewardPoolRow {
 	/// Derived escrow address.
 	#[db(max_len = 64)]
 	pub escrow_address: Option<String>,
+	/// The last block height at which any `OpenEscrow` built for
+	/// `escrow_address` could land, so another wallet can wait it out.
+	pub funding_last_valid_height: Option<i64>,
 	/// Audit signature stored after the chain read matches.
 	#[db(max_len = 128)]
 	pub funding_signature: Option<String>,
@@ -131,7 +135,8 @@ pub struct RewardPoolRow {
 	audit,
 	unique(pool_id, payout_index),
 	unique(attempt_id),
-	index(account_id)
+	index(account_id),
+	index(status, reported_at)
 )]
 pub struct RewardPayoutRow {
 	/// Row id.
@@ -165,6 +170,8 @@ pub struct RewardPayoutRow {
 	pub person_accepted_by: Option<Uuid>,
 	/// Last time a release may be sent.
 	pub payable_until: Timestamp,
+	/// When a released payout was reported to the creator's partner Apps.
+	pub reported_at: Option<Timestamp>,
 	/// When the row was created.
 	pub created_at: Timestamp,
 	/// When the row was last saved.
