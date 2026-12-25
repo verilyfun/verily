@@ -28,6 +28,7 @@ mod phone_links;
 // call, and each path is built with `.into()` the router generator emits.
 #[allow(dead_code, clippy::useless_conversion)]
 mod routes;
+mod sending;
 mod sign_in;
 mod state;
 mod street_map;

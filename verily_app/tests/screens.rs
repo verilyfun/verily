@@ -35,7 +35,9 @@ fn catalogue_and_attempts_use_the_signed_in_app_client() {
 	assert_eq!(verily_app::ops::RequestAppVerification::SERVICE, None);
 	assert_eq!(verily_app::ops::DescribeAppLink::SERVICE, None);
 	assert_eq!(verily_app::ops::DecideAppLink::SERVICE, None);
-	assert_eq!(verily_app::ops::ReturnVerificationRequest::SERVICE, None);
+	assert_eq!(verily_app::ops::AcceptVerificationRequest::SERVICE, None);
+	assert_eq!(verily_app::ops::DeclineVerificationRequest::SERVICE, None);
+	assert_eq!(verily_app::ops::FinishVerificationRequest::SERVICE, None);
 	assert_eq!(verily_app::ops::RotateAppWebhookSecret::SERVICE, None);
 	assert_eq!(verily_app::ops::RemoveAppRedirectUri::SERVICE, None);
 	let _ = ListAvailableActions {
