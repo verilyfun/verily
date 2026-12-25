@@ -20,6 +20,8 @@ use support::*;
 use verily_api::ActionAvailability;
 use verily_api::ActionFilter;
 use verily_api::ActionUptake;
+use verily_api::AttemptStatus;
+use verily_api::CardProof;
 use verily_api::DraftInput;
 use verily_api::DraftRecurrence;
 use verily_api::DraftSchedule;
@@ -33,6 +35,7 @@ use verily_api::QuickTask;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::GetAction;
 use verily_app::ops::GetDraft;
+use verily_app::ops::GetProofStep;
 use verily_app::ops::ListActionMap;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyActions;
@@ -316,6 +319,94 @@ async fn the_seed_fills_the_catalogue_once_and_funds_rewards_from_chain_state() 
 	assert_eq!(detail.payouts_remaining, Some(20));
 	assert_eq!(detail.proofs.len(), 2);
 	assert!(detail.proofs.iter().all(|proof| proof.live));
+}
+
+/// A card names each kind of proof, and tells only the person themselves how
+/// far they got. Counting reps on camera is movement too.
+#[tokio::test]
+async fn a_card_says_what_proof_it_asks_for_and_how_far_the_viewer_got() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let db = world.db.system("count a movement on a seeded requirement");
+	let mut action = ActionRow::query()
+		.filter(|row| row.action_key.eq("seed-hyde-park-squats"))
+		.one(&db)
+		.await
+		.unwrap();
+	let mut stored: serde_json::Value = serde_json::from_str(&action.requirements_json).unwrap();
+	stored[0]["draft"]["movementKind"] = serde_json::json!("squats");
+	stored[0]["draft"]["targetRepetitions"] = serde_json::json!(10);
+	action.requirements_json = stored.to_string();
+	action.save(&db).await.unwrap();
+
+	let moving = world
+		.call(&ada.identity, list(ActionFilter::Movement))
+		.await
+		.unwrap();
+	let squats = moving
+		.iter()
+		.find(|card| card.title.contains("squats"))
+		.unwrap();
+	assert_eq!(
+		squats.proofs,
+		[CardProof {
+			kind: ProofKind::Video,
+			counts_reps: true,
+		}]
+	);
+	assert_eq!(squats.mine, None);
+
+	let opened = world
+		.call(
+			&ada.identity,
+			BeginAttempt {
+				action_id: squats.id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	for (person, mine) in [
+		(&ada, Some(AttemptStatus::CollectingEvidence)),
+		(&bea, None),
+	] {
+		let cards = world
+			.call(&person.identity, list(ActionFilter::All))
+			.await
+			.unwrap();
+		let card = cards.iter().find(|card| card.id == squats.id).unwrap();
+		assert_eq!(card.mine, mine);
+	}
+
+	// The capture screen asks for the step alone, and only for one's own.
+	let step = || GetProofStep {
+		attempt_id: opened.attempt_id.clone(),
+		requirement_id: opened.requirement_id.clone(),
+	};
+	let own = world.call(&ada.identity, step()).await.unwrap();
+	assert_eq!(own.id, opened.requirement_id);
+	assert_eq!(own.movement_kind.as_deref(), Some("squats"));
+	assert_eq!(own.target_repetitions, Some(10));
+	assert!(!own.sent);
+	let detail = world
+		.call(
+			&ada.identity,
+			GetAction {
+				action_id: squats.id.clone(),
+			},
+		)
+		.await
+		.unwrap();
+	assert_eq!(detail.proofs, [own]);
+	assert_eq!(
+		world
+			.call(&bea.identity, step())
+			.await
+			.unwrap_err()
+			.to_string(),
+		"notFound"
+	);
 }
 
 #[tokio::test]

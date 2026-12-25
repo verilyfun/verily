@@ -27,11 +27,13 @@ use leptoskit_skribble::Sketch;
 use verily_ink::sketches;
 use verily_ink::tone_class;
 
+use crate::attempt;
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::location::LocationFault;
 use crate::model::ActionCard;
 use crate::model::ActionFilter;
+use crate::model::CardProof;
 use crate::model::MapCell;
 use crate::ops::ListActionMap;
 use crate::ops::ListAvailableActions;
@@ -39,6 +41,7 @@ use crate::routes::Action;
 use crate::routes::Navigation;
 use crate::routes::NewAction;
 use crate::state::remember;
+use crate::step;
 use crate::theme;
 use crate::theme::Role;
 
@@ -362,7 +365,27 @@ fn FilterChip(
 		.child(Text(label).class(format!("{} {} text-center", theme::LABEL, text)))
 }
 
-/// One action: its name, where, how many proofs, and what it pays.
+/// What proof an action asks for. A server that names no kinds sends a count.
+fn proof_kinds(proofs: &[CardProof], count: i64) -> Element {
+	if proofs.is_empty() {
+		return chrome::Label(use_l10n().do_proof_count(count));
+	}
+	View()
+		.role(AriaRole::List)
+		.class("flex-row flex-wrap gap-2")
+		.children(proofs.iter().map(|proof| {
+			View()
+				.role(AriaRole::ListItem)
+				.class(format!("rounded-full px-3 py-1 {}", theme::SOFT))
+				.child(chrome::Label(step::kind_name(
+					proof.kind,
+					proof.counts_reps,
+				)))
+		}))
+}
+
+/// One action: its name, where, what proof, what it pays, and how far the
+/// person already got.
 #[component]
 fn CatalogueCard(
 	navigation: Navigation,
@@ -450,10 +473,12 @@ fn CatalogueCard(
 							.children(place)
 							.children(distance)
 							.children(
-								(!preview)
-									.then(|| chrome::Label(l10n.do_proof_count(card.proof_count))),
+								(!preview).then(|| proof_kinds(&card.proofs, card.proof_count)),
 							)
-							.children(reward),
+							.children(reward)
+							.children(card.mine.map(|status| {
+								chrome::Label(l10n.do_your_attempt(attempt::status_name(status)))
+							})),
 					),
 			)
 			.class(if preview {
@@ -462,4 +487,65 @@ fn CatalogueCard(
 				"md:grow"
 			}),
 		)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::model::AttemptStatus;
+	use crate::model::ProofKind;
+	use crate::partner_test::tester;
+
+	fn card(proofs: Vec<CardProof>, mine: Option<AttemptStatus>) -> ActionCard {
+		ActionCard {
+			id: "squats".into(),
+			title: "Ten squats at Speakers' Corner".into(),
+			creator: "Ada".into(),
+			place_name: "Hyde Park".into(),
+			radius_meters: 100,
+			proof_count: 3,
+			reward_label: String::new(),
+			proofs,
+			mine,
+		}
+	}
+
+	#[test]
+	fn a_card_names_its_proof_and_how_far_the_person_got() {
+		let proof = |kind, counts_reps| CardProof { kind, counts_reps };
+		let shown = |card: ActionCard, preview| {
+			tester(move || {
+				CatalogueCard(
+					Navigation::new(crate::Route::Do),
+					card.clone(),
+					None,
+					preview,
+				)
+			})
+			.tree()
+		};
+		let kinds = vec![
+			proof(ProofKind::Presence, false),
+			proof(ProofKind::Video, true),
+			proof(ProofKind::Video, false),
+		];
+		let full = shown(
+			card(kinds.clone(), Some(AttemptStatus::PendingReview)),
+			false,
+		);
+		for text in [
+			"Be there",
+			"Reps on camera",
+			"Video",
+			"You: With a reviewer",
+		] {
+			assert!(full.contains(text), "{text} in {full}");
+		}
+		assert!(!full.contains("proof steps"));
+		let fresh = shown(card(kinds, None), false);
+		assert!(!fresh.contains("You:"), "{fresh}");
+		// An older server sends only the number.
+		let older = shown(card(Vec::new(), None), false);
+		assert!(older.contains("3 proof steps"), "{older}");
+	}
 }
