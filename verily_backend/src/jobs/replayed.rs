@@ -3,7 +3,11 @@
 use std::time::Duration;
 
 use leptoskit_db::Id;
+use verily_api::ProofMeasurement;
+use verily_api::QuickTask;
 use verily_shared::ActionLocalCheck;
+use verily_shared::LocalCheckTask;
+use verily_verification::cost::BudgetError;
 use verily_verification::local_check;
 use verily_verification::local_check::LocalCheckReplay;
 use verily_verification::local_check::model_pin_for;
@@ -126,10 +130,30 @@ impl Replayed {
 		}
 	}
 
+	/// What a reviewer is told about the recording. `None` when the replay could
+	/// not run, which the reason for the review says already.
+	pub(super) fn measured(&self) -> Option<ProofMeasurement> {
+		let (shortest_seconds, longest_seconds) = self.allowed;
+		Some(ProofMeasurement::Media {
+			seconds: self.seconds(),
+			shortest_seconds,
+			longest_seconds,
+			task: match self.check.task {
+				LocalCheckTask::Gesture => QuickTask::Gesture,
+				LocalCheckTask::Object => QuickTask::Object,
+				LocalCheckTask::Sound => QuickTask::Sound,
+			},
+			label: self.check.label.clone(),
+			found: self.replay.matched(&self.check)?,
+		})
+	}
+
 	/// Holds the AI policy's decision against the replay. Both have to be
 	/// satisfied, so a person looks when only the models are.
 	pub(super) fn weigh(&self, decision: NewEvidenceDecision) -> NewEvidenceDecision {
-		let undecided = decision.status == "manual_review" && decision.reason_code == NO_VERIFIER;
+		let undecided = decision.status == "manual_review"
+			&& (decision.reason_code == NO_VERIFIER
+				|| BudgetError::from_code(&decision.reason_code).is_some());
 		match self.objection() {
 			// Any other reason for a review comes from the models or the input
 			// policy, and the reviewer has to see it.
@@ -143,7 +167,6 @@ impl Replayed {
 
 #[cfg(test)]
 mod tests {
-	use verily_shared::LocalCheckTask;
 	use verily_verification::local_check::Unavailable;
 
 	use super::*;
@@ -202,8 +225,13 @@ mod tests {
 			let held = replayed.weigh(models("accepted", "media_requirements_met"));
 			assert_eq!(outcome(&held), ("manual_review", reason));
 			// With no model to ask, the reviewer still learns what the replay saw.
-			let held = replayed.weigh(models("manual_review", "media_verifier_unavailable"));
-			assert_eq!(outcome(&held), ("manual_review", reason));
+			for silent in [
+				"media_verifier_unavailable",
+				"verification_budget_exhausted",
+			] {
+				let held = replayed.weigh(models("manual_review", silent));
+				assert_eq!(outcome(&held), ("manual_review", reason));
+			}
 			// Nothing else is replaced, least of all a warning about the input.
 			for (status, reason) in [
 				("rejected", "media_requirements_not_met"),

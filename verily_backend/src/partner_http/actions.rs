@@ -31,6 +31,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;
+use verily_api::DraftFunding;
 use verily_api::DraftSchedule;
 use verily_rewards::Rewards;
 use verily_rewards::RewardsError;
@@ -181,7 +182,7 @@ impl From<rpc::Error> for Failure {
 			),
 			"rewardTermsLocked" => unprocessable(
 				"reward_terms_locked",
-				"Funding this draft's reward has started, so its terms are fixed. Publish it, or use a new actionKey.",
+				"Funding this draft's reward has started, so it can't be updated. If no money was locked, its creator can open the draft in Verily after a few minutes to unlock it. Otherwise publish it, or use a new actionKey.",
 			),
 			"invalidTimeZone" => wrong(
 				"timeZone",
@@ -789,7 +790,7 @@ impl Target {
 		}
 		if !live {
 			proof_rules::authorize_stored(tx, app.owner_id, &action).await?;
-			store::publish_action(
+			let published = store::publish_action(
 				tx,
 				rewards,
 				app.owner_id.uuid(),
@@ -797,6 +798,16 @@ impl Target {
 				action.revision,
 			)
 			.await?;
+			// A published action can't get a new reward, so its creator decides
+			// this in the app. The refusal rolls the publishing back.
+			if action.status == name(&ActionDefinitionStatus::Draft)
+				&& schedule::read(&published).funding == DraftFunding::Ended
+			{
+				return Err(unprocessable(
+					"reward_ended",
+					"This action's reward has ended, so it would go live without one. Its creator can still publish it in the Verily app.",
+				));
+			}
 		}
 		Ok(action.id)
 	}

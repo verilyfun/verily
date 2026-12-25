@@ -40,6 +40,7 @@ use super::attempts::status_of;
 use super::backend;
 use super::db;
 use super::me;
+use super::measurement::from_stored;
 use super::name;
 use super::parse_id;
 use super::proof_kind;
@@ -278,6 +279,7 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 				kind: proof_kind(requirement.kind),
 				reason: verily_verification::reasons::public_review_reason(&decision.reason_code)
 					.to_owned(),
+				measured: from_stored(evidence.measurement.as_deref()),
 				media_expires_at_ms: link.as_ref().map(|read| read.expires_at.timestamp_millis()),
 				media_review_url: link.map(|read| read.url),
 			});

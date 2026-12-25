@@ -35,7 +35,7 @@ const MAX_PIXELS: &str = "210000000";
 const MAX_TIMES_BYTES: usize = 2 * 1024 * 1024;
 /// One run of a decoder.
 const RUN_LIMIT: Duration = Duration::from_secs(20);
-/// Every run for one proof, well inside the job's five-minute lease.
+/// Every run for one proof, well inside the ten minutes a check may take.
 const TOTAL_LIMIT: Duration = Duration::from_secs(90);
 
 /// The photo, upright and at most 640 pixels on the longer side.

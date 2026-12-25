@@ -67,6 +67,11 @@ pub struct OpenEscrowInstruction {
 		error = EscrowError::InvalidRefundDelay
 	))]
 	pub refund_delay: u32,
+	/// Unix seconds from which this instruction no longer opens the escrow.
+	///
+	/// A wallet can put a new blockhash into a transaction before it sends it,
+	/// so the blockhash doesn't limit how late that can be. This does.
+	pub open_before: i64,
 }
 
 /// The cross-field rules decoding enforces: a real arbiter, a budget that
@@ -112,6 +117,7 @@ mod tests {
 		max_payouts: u16,
 		expires_at: i64,
 		refund_delay: u32,
+		open_before: i64,
 	}
 
 	/// The wire layout: discriminator, pool id, arbiter, then the packed
@@ -123,6 +129,7 @@ mod tests {
 			max_payouts: 100,
 			expires_at: 1_700_000_000,
 			refund_delay: MIN_REFUND_DELAY,
+			open_before: 1_690_000_000,
 		};
 		configure(&mut terms);
 		let mut data = std::vec![EscrowInstruction::OpenEscrow as u8];
@@ -132,6 +139,7 @@ mod tests {
 		data.extend_from_slice(&terms.max_payouts.to_le_bytes());
 		data.extend_from_slice(&terms.expires_at.to_le_bytes());
 		data.extend_from_slice(&terms.refund_delay.to_le_bytes());
+		data.extend_from_slice(&terms.open_before.to_le_bytes());
 		assert_eq!(data.len(), OpenEscrowInstruction::SIZE);
 		data
 	}
@@ -220,5 +228,11 @@ mod tests {
 	fn truncated_data_is_rejected() {
 		let data = open_bytes(|_| {});
 		assert!(decode(&data[..data.len() - 1]).is_err());
+	}
+
+	#[test]
+	fn terms_without_a_deadline_are_rejected() {
+		let data = open_bytes(|_| {});
+		assert!(decode(&data[..data.len() - size_of::<i64>()]).is_err());
 	}
 }
