@@ -4,6 +4,9 @@
 //! proof in it. A model verdict is not this: a decision here is a person's,
 //! and it is the only path that accepts proof the verifier sent to review.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Connection;
@@ -14,6 +17,7 @@ use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
 use leptoskit_db::Table;
+use leptoskit_db::Timestamp;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
@@ -24,8 +28,10 @@ use verily_api::ReviewRow;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPayoutRow;
+use verily_rewards::schema::RewardPoolRow;
 use verily_rewards::store::reviewer_statement;
 use verily_rewards::store::waits_for_review;
+use verily_rewards::store::winnable_pool;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::EvidenceDecisionStatus;
@@ -41,6 +47,7 @@ use super::attempts::decision_status;
 use super::attempts::evidence_for;
 use super::attempts::is_media;
 use super::attempts::latest_decision;
+use super::attempts::newest_decisions;
 use super::attempts::owned_attempt;
 use super::attempts::proof_received_at;
 use super::attempts::record_decision;
@@ -234,39 +241,33 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 	if !is_reviewer(cx.db(), reviewer).await? {
 		return Ok(Vec::new());
 	}
-	// Somebody won these already, and the time to pay them runs out.
-	let mut attempts = attempts_with_held_payouts(cx.db(), reviewer).await?;
-	attempts.extend(pending_attempts(cx.db(), reviewer).await?);
-	let mut queue = Vec::new();
-	let now = chrono::Utc::now();
 	// The row itself stays the participant's. A reviewer gets only the word.
 	let words = cx
 		.db()
 		.connection()
 		.system("show a reviewer the spoken word");
-	for attempt in attempts {
-		let Some(action) = ActionRow::query()
-			.filter(|row| row.id.eq(attempt.action_id))
-			.first(cx.db())
-			.await
-			.map_err(db)?
-		else {
-			continue;
-		};
+	// Somebody won these already, and the time to pay them runs out.
+	let held = attempts_with_held_payouts(cx.db(), reviewer).await?;
+	let pending = pending_attempts(cx.db(), reviewer).await?;
+	let rewards = QueueRewards::of(cx.db(), held.iter().chain(&pending)).await?;
+	let mut waiting = Vec::new();
+	for attempt in held {
+		waiting.extend(held_proof(cx.db(), &words, attempt).await?);
+	}
+	waiting.extend(pending_proof(cx.db(), &words, pending).await?);
+	let mut queue = Vec::new();
+	let now = chrono::Utc::now();
+	for Waiting {
+		attempt,
+		action,
+		newest_at,
+		proofs,
+	} in waiting
+	{
 		let requirements = requirements(&action)?;
 		let accept_only = status_of(&attempt.status) == AttemptStatus::Verified;
-		let proofs = if accept_only {
-			accepted_proof(cx.db(), &attempt, &requirements)
-				.await?
-				.into_shown()
-				.into_iter()
-				.map(|evidence| (evidence, verily_verification::reasons::PAYOUT_REVIEW))
-				.collect()
-		} else {
-			undecided_proof(cx.db(), &attempt).await?
-		};
-		let pays = pays(cx.db(), &attempt).await?;
-		for (evidence, reason) in proofs {
+		let pays = newest_at.and_then(|newest_at| rewards.pays(&attempt, newest_at));
+		for (evidence, reason, spoken_word) in proofs {
 			let Some(requirement) = requirements
 				.iter()
 				.find(|requirement| requirement.id.to_string() == evidence.requirement_key)
@@ -286,7 +287,7 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 					.verification_prompt
 					.clone()
 					.unwrap_or_else(|| requirement.instructions.clone()),
-				spoken_word: recorded_word(&words, &evidence).await?,
+				spoken_word,
 				kind: proof_kind(requirement.kind),
 				reason: reason.to_owned(),
 				accept_only,
@@ -301,53 +302,178 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 	Ok(queue)
 }
 
-/// What an attempt is paid, or would win when it verifies now.
-async fn pays(connection: &impl Read, attempt: &Attempt) -> rpc::Result<Option<String>> {
-	let Some(newest) = Evidence::query()
-		.filter(|row| row.attempt_id.eq(attempt.id))
-		.order_by(|row| row.submitted_at.desc())
+/// An attempt in the queue, with what its rows show.
+struct Waiting {
+	attempt: Attempt,
+	action: Arc<ActionRow>,
+	/// When its newest proof came in, which decides what it can still win.
+	newest_at: Option<Timestamp>,
+	/// Each proof to look at, why, and the word said in it.
+	proofs: Vec<(Evidence, &'static str, Option<String>)>,
+}
+
+/// The rewards of the attempts in the queue, read at once.
+struct QueueRewards {
+	pools: HashMap<Id<ActionRow>, RewardPoolRow>,
+	payouts: HashMap<(Id<RewardPoolRow>, Uuid), Vec<RewardPayoutRow>>,
+}
+
+impl QueueRewards {
+	async fn of(
+		connection: &impl Read,
+		attempts: impl Iterator<Item = &Attempt> + Clone + Send,
+	) -> rpc::Result<Self> {
+		let mut rewards = Self {
+			pools: HashMap::new(),
+			payouts: HashMap::new(),
+		};
+		let actions: Vec<_> = attempts.clone().map(|attempt| attempt.action_id).collect();
+		if actions.is_empty() {
+			return Ok(rewards);
+		}
+		let pools = RewardPoolRow::query()
+			.filter(|row| row.action_id.in_list(actions))
+			.all(connection)
+			.await
+			.map_err(db)?;
+		if pools.is_empty() {
+			return Ok(rewards);
+		}
+		let ids: Vec<_> = pools.iter().map(|pool| pool.id).collect();
+		let accounts: Vec<_> = attempts
+			.map(|attempt| attempt.participant_id.uuid())
+			.collect();
+		let payouts = RewardPayoutRow::query()
+			.filter(|row| row.pool_id.in_list(ids) & row.account_id.in_list(accounts))
+			.all(connection)
+			.await
+			.map_err(db)?;
+		for payout in payouts {
+			let own = (payout.pool_id, payout.account_id);
+			rewards.payouts.entry(own).or_default().push(payout);
+		}
+		rewards.pools = pools
+			.into_iter()
+			.map(|pool| (pool.action_id, pool))
+			.collect();
+		Ok(rewards)
+	}
+
+	/// What an attempt is paid, or would win when it verifies now.
+	fn pays(&self, attempt: &Attempt, newest_at: Timestamp) -> Option<String> {
+		let pool = self.pools.get(&attempt.action_id)?;
+		let payouts = self
+			.payouts
+			.get(&(pool.id, attempt.participant_id.uuid()))
+			.map_or(&[][..], Vec::as_slice);
+		winnable_pool(pool, payouts, attempt.id.uuid(), newest_at)
+			.map(|pool| amount_label(pool.amount_per_payout, pool.decimals, &pool.token_symbol))
+	}
+}
+
+/// What a reviewer has to look at before a held payout can go out. Few
+/// attempts wait for that, so each is read on its own.
+async fn held_proof(
+	connection: &impl Read,
+	words: &impl Read,
+	attempt: Attempt,
+) -> rpc::Result<Option<Waiting>> {
+	let Some(action) = ActionRow::query()
+		.filter(|row| row.id.eq(attempt.action_id))
 		.first(connection)
 		.await
 		.map_err(db)?
 	else {
 		return Ok(None);
 	};
-	let pool = verily_rewards::store::winnable_pool(
-		connection,
-		attempt.action_id,
-		attempt.id.uuid(),
-		attempt.participant_id.uuid(),
-		newest.submitted_at,
-	)
-	.await
-	.map_err(into_rpc)?;
-	Ok(pool.map(|pool| amount_label(pool.amount_per_payout, pool.decimals, &pool.token_symbol)))
+	let shown = accepted_proof(connection, &attempt, &requirements(&action)?)
+		.await?
+		.into_shown();
+	let newest = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt.id))
+		.order_by(|row| row.submitted_at.desc())
+		.first(connection)
+		.await
+		.map_err(db)?;
+	let mut proofs = Vec::new();
+	for evidence in shown {
+		let word = recorded_word(words, &evidence).await?;
+		proofs.push((evidence, verily_verification::reasons::PAYOUT_REVIEW, word));
+	}
+	Ok(Some(Waiting {
+		attempt,
+		action: action.into(),
+		newest_at: newest.map(|row| row.submitted_at),
+		proofs,
+	}))
 }
 
-/// Proof of a pending attempt that a person has to decide, and why.
-async fn undecided_proof(
+/// Proof of pending attempts that a person has to decide, and why. All of it is
+/// read at once, because the queue is long and loads again after each decision.
+async fn pending_proof(
 	connection: &impl Read,
-	attempt: &Attempt,
-) -> rpc::Result<Vec<(Evidence, &'static str)>> {
+	words: &impl Read,
+	attempts: Vec<Attempt>,
+) -> rpc::Result<Vec<Waiting>> {
+	if attempts.is_empty() {
+		return Ok(Vec::new());
+	}
+	let actions: HashMap<_, _> = ActionRow::query()
+		.filter(|row| {
+			row.id
+				.in_list(attempts.iter().map(|attempt| attempt.action_id))
+		})
+		.all(connection)
+		.await
+		.map_err(db)?
+		.into_iter()
+		.map(|action| (action.id, Arc::new(action)))
+		.collect();
 	let evidence = Evidence::query()
-		.filter(|row| row.attempt_id.eq(attempt.id))
+		.filter(|row| {
+			row.attempt_id
+				.in_list(attempts.iter().map(|attempt| attempt.id))
+		})
 		.order_by(|row| row.submitted_at.asc())
+		.order_by(|row| row.id.asc())
 		.all(connection)
 		.await
 		.map_err(db)?;
-	let mut undecided = Vec::new();
+	let decisions =
+		newest_decisions(connection, evidence.iter().map(|row| row.id).collect()).await?;
+	let mut newest_at = HashMap::new();
+	let mut undecided = HashMap::<_, Vec<_>>::new();
 	for evidence in evidence {
-		if let Some(decision) = decision_history(evidence.id)
-			.first(connection)
-			.await
-			.map_err(db)?
+		newest_at.insert(evidence.attempt_id, evidence.submitted_at);
+		if let Some(decision) = decisions.get(&evidence.id)
 			&& decision_status(&decision.status) == Some(EvidenceDecisionStatus::ManualReview)
 		{
 			let reason = verily_verification::reasons::public_review_reason(&decision.reason_code);
-			undecided.push((evidence, reason));
+			undecided
+				.entry(evidence.attempt_id)
+				.or_default()
+				.push((evidence, reason));
 		}
 	}
-	Ok(undecided)
+	let mut said = recorded_words(words, undecided.keys().copied().collect()).await?;
+	Ok(attempts
+		.into_iter()
+		.filter_map(|attempt| {
+			let proofs = undecided.remove(&attempt.id).unwrap_or_default();
+			Some(Waiting {
+				action: actions.get(&attempt.action_id)?.clone(),
+				newest_at: newest_at.get(&attempt.id).copied(),
+				proofs: proofs
+					.into_iter()
+					.map(|(evidence, reason)| {
+						let word = said.remove(&(attempt.id, evidence.requirement_key.clone()));
+						(evidence, reason, word)
+					})
+					.collect(),
+				attempt,
+			})
+		})
+		.collect())
 }
 
 /// The payout of a verified attempt, while it waits for a reviewer and can
@@ -549,6 +675,25 @@ pub(super) async fn recorded_word(
 		.await
 		.map_err(db)?
 		.map(|row| row.word))
+}
+
+/// [`recorded_word`] of every proof of these attempts, by attempt and
+/// requirement.
+async fn recorded_words(
+	connection: &impl Read,
+	attempts: Vec<Id<Attempt>>,
+) -> rpc::Result<HashMap<(Id<Attempt>, String), String>> {
+	if attempts.is_empty() {
+		return Ok(HashMap::new());
+	}
+	Ok(SpokenChallengeRow::query()
+		.filter(|row| row.attempt_id.in_list(attempts) & row.bound_at.is_not_null())
+		.all(connection)
+		.await
+		.map_err(db)?
+		.into_iter()
+		.map(|row| ((row.attempt_id, row.requirement_id), row.word))
+		.collect())
 }
 
 /// A reviewer's accept or reject of one piece of proof, with a note.

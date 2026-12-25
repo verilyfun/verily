@@ -8,6 +8,8 @@
 //! here comes from `verily_verification`; with the manual-review verifier
 //! (the default without secrets) proof goes to a person, never to a pass.
 
+use std::collections::HashMap;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::DateTime;
@@ -1956,8 +1958,34 @@ pub(super) async fn latest_decision(
 }
 
 pub(super) fn decision_history(evidence: Id<Evidence>) -> leptoskit_db::Query<EvidenceDecision> {
-	EvidenceDecision::query()
-		.filter(|row| row.evidence_id.eq(evidence))
+	newest_first(EvidenceDecision::query().filter(|row| row.evidence_id.eq(evidence)))
+}
+
+/// The newest decision on each of these proofs, read at once. It is the one
+/// that comes first in [`decision_history`].
+pub(super) async fn newest_decisions(
+	connection: &impl Read,
+	evidence: Vec<Id<Evidence>>,
+) -> Result<HashMap<Id<Evidence>, EvidenceDecision>, rpc::Error> {
+	if evidence.is_empty() {
+		return Ok(HashMap::new());
+	}
+	let decisions =
+		newest_first(EvidenceDecision::query().filter(|row| row.evidence_id.in_list(evidence)))
+			.all(connection)
+			.await
+			.map_err(db)?;
+	let mut newest = HashMap::new();
+	for decision in decisions {
+		newest.entry(decision.evidence_id).or_insert(decision);
+	}
+	Ok(newest)
+}
+
+fn newest_first(
+	decisions: leptoskit_db::Query<EvidenceDecision>,
+) -> leptoskit_db::Query<EvidenceDecision> {
+	decisions
 		.order_by(|row| row.created_at.desc())
 		// Timestamps have millisecond precision. UUIDv7 breaks same-tick ties.
 		.order_by(|row| row.id.desc())
