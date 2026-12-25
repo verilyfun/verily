@@ -978,6 +978,35 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn what_the_buttons_said_goes_when_the_action_moved_on_elsewhere() {
+		let l10n = L10n::new(&[]);
+		let save_first = l10n.editor_save_before_publishing();
+		for later in [
+			elsewhere(DraftStatus::Live),
+			rewarded(DraftFunding::AwaitingFunding),
+			rewarded(DraftFunding::Locked),
+		] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.type_title("Film the river");
+			screen.press(PUBLISH);
+			// It can still be saved, so that's still what to do.
+			screen.later(action(DraftStatus::Draft));
+			assert_eq!([screen.shows(CHANGED), screen.shows(save_first)], [0, 1]);
+
+			screen.later(later.clone());
+			assert_eq!([screen.shows(CHANGED), screen.shows(save_first)], [1, 0]);
+
+			// The form still answers a tap, whenever the action is read again.
+			let app = Finder::aria_role(Role::Checkbox, l10n.do_proof_app());
+			screen.ui.tap(&app).unwrap();
+			screen.later(later);
+			assert_eq!(screen.shows(CHANGED), 1);
+			assert_eq!(screen.shows(l10n.editor_proof_phone_only()), 1);
+			assert_eq!(screen.title(), "Film the river");
+		}
+	}
+
+	#[test]
 	fn a_page_opened_again_still_has_the_text_that_was_refused() {
 		let mut screen = Screen::editing(action(DraftStatus::Draft));
 		screen.settle();

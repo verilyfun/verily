@@ -203,6 +203,11 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			// It's published, or its funding has started: no save can succeed.
 			if !status::can_edit(&loaded) {
 				problems.show(Vec::new());
+				// The buttons go, and what they said goes with them. What the form
+				// says to a tap after that stays.
+				if !outdated.get() {
+					notice.set(String::new());
+				}
 				outdated.set(true);
 			}
 		} else if shown != loaded.revision
