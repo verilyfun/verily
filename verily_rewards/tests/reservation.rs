@@ -13,17 +13,20 @@ use leptoskit_db::Db;
 use leptoskit_db::Id;
 use leptoskit_db::PoolOptions;
 use leptoskit_db::testing;
+use solana_kit_associated_token_account::TOKEN_PROGRAM;
 use solana_kit_core::Address;
 use solana_kit_core::crypto::Keypair;
 use uuid::Uuid;
+use verily_rewards::chain::associated_token_address;
 use verily_rewards::config::DEVNET_USDC_MINT;
-use verily_rewards::decide::escrow_address;
+use verily_rewards::decide::{DecodedEscrow, encode_escrow, escrow_address};
+use verily_rewards::gateway::RawAccount;
 use verily_rewards::schema::{
 	NewActionRow, NewRewardPayoutRow, NewRewardPoolRow, RewardPayoutRow, RewardPoolRow,
 };
 use verily_rewards::store::{
-	ReservedPayout, RewardsError, confirm_close, create_wallet_challenge, end_early,
-	link_payout_wallet, reserve_payout,
+	ReservedPayout, RewardsError, confirm_close, confirm_funding, create_wallet_challenge,
+	end_early, link_payout_wallet, prepare_funding, reserve_payout,
 };
 use verily_rewards::{Gateway, PlantedGateway, Rewards, RunMode};
 use verily_shared::{RewardPayoutStatus, RewardPoolStatus, RewardProblem};
@@ -98,6 +101,7 @@ async fn funded(db: &Db, max_payouts: i64, max_wins_per_account: i64) -> Funded 
 		refund_delay_days: 3,
 		creator_wallet: Some(wallet.to_string()),
 		escrow_address: Some(escrow.to_string()),
+		funding_last_valid_height: Some(150),
 		funding_signature: None,
 		funded_at: Some(now),
 		arbiter_address: Address::from_bytes([4; 32]).to_string(),
@@ -1025,6 +1029,136 @@ async fn closing_waits_for_the_release(db: Db) {
 	assert_eq!(payouts(&db, pool.pool_id).await[0].status, "released");
 }
 
+/// Plants the finalized escrow `OpenEscrow` leaves for `pool`.
+fn open_on_chain(rewards: &Rewards, pool: &RewardPoolRow) {
+	let Gateway::Planted(planted) = &rewards.gateway else {
+		panic!("the test gateway is planted");
+	};
+	let creator: Address = pool.creator_wallet.as_ref().unwrap().parse().unwrap();
+	let pool_id = *pool.chain_pool_id.as_bytes();
+	let mint = rewards.mint_address();
+	let (escrow, bump) = escrow_address(&rewards.program_id(), &creator, &pool_id).unwrap();
+	let vault = associated_token_address(escrow, mint).unwrap();
+	let decoded = DecodedEscrow {
+		creator,
+		arbiter: rewards.arbiter_address().unwrap(),
+		mint,
+		vault,
+		pool_id,
+		amount_per_payout: u64::try_from(pool.amount_per_payout).unwrap(),
+		max_payouts: u16::try_from(pool.max_payouts).unwrap(),
+		released_count: 0,
+		expires_at: pool.expires_at.timestamp(),
+		refund_delay: u32::try_from(pool.refund_delay_days * 86_400).unwrap(),
+		refund_after: pool.refund_after.timestamp(),
+		bump,
+		released: [0; 256],
+	};
+	let mut tokens = vec![0; 165];
+	tokens[0..32].copy_from_slice(mint.as_bytes());
+	tokens[32..64].copy_from_slice(escrow.as_bytes());
+	let budget = decoded.amount_per_payout * u64::from(decoded.max_payouts);
+	tokens[64..72].copy_from_slice(&budget.to_le_bytes());
+	tokens[108] = 1;
+	for (address, owner, data) in [
+		(
+			escrow,
+			rewards.program_id(),
+			encode_escrow(&decoded).to_vec(),
+		),
+		(vault, TOKEN_PROGRAM, tokens),
+	] {
+		planted.insert(
+			address,
+			RawAccount {
+				owner,
+				data,
+				executable: false,
+			},
+		);
+	}
+}
+
+/// Stores a pool of an unpublished draft: `awaitingFunding`, or `draft` with
+/// no wallet asked yet.
+async fn unfunded(db: &Db, status: &str) -> Funded {
+	let pool = funded(db, 4, 4).await;
+	let mut row = pool_row(db, pool.pool_id).await;
+	status.clone_into(&mut row.status);
+	row.funded_at = None;
+	if status == "draft" {
+		row.creator_wallet = None;
+		row.escrow_address = None;
+	}
+	row.expires_at = DateTime::from_timestamp(row.expires_at.timestamp(), 0).unwrap();
+	row.refund_after = row.expires_at + Duration::days(row.refund_delay_days);
+	row.save(db).await.expect("the unfunded pool");
+	pool
+}
+
+/// Two checks see the same finalized escrow. The later one finds the pool
+/// funded and paying, and keeps what was reserved since.
+async fn a_second_check_keeps_the_reservation(db: Db) {
+	let rewards = rewards();
+	let pool = unfunded(&db, "awaitingFunding").await;
+	open_on_chain(&rewards, &pool_row(&db, pool.pool_id).await);
+	let transaction = db.begin().await.expect("the first check's transaction");
+	confirm_funding(&transaction, &rewards, pool.creator, pool.action, "first")
+		.await
+		.expect("the first check");
+	reserve_payout(
+		&transaction,
+		&rewards,
+		pool.chain_pool_id,
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Utc::now(),
+	)
+	.await
+	.expect("the reservation");
+	let second = confirm_funding(&db, &rewards, pool.creator, pool.action, "second");
+	tokio::pin!(second);
+	assert!(
+		tokio::time::timeout(StdDuration::from_millis(200), &mut second)
+			.await
+			.is_err(),
+		"the second check waits while the first holds the pool"
+	);
+	transaction.commit().await.expect("the first check commits");
+	let second = match second.await {
+		// The caller runs the whole check again.
+		Err(RewardsError::Contended) => {
+			confirm_funding(&db, &rewards, pool.creator, pool.action, "second").await
+		}
+		done => done,
+	};
+	assert_eq!(
+		second.expect("the second check").status,
+		RewardPoolStatus::Funded
+	);
+	let row = pool_row(&db, pool.pool_id).await;
+	assert_eq!(row.payouts_reserved, 1, "the reservation is kept");
+	assert_eq!(row.funding_signature.as_deref(), Some("first"));
+}
+
+/// Two wallets ask for one draft at once. One is given a transaction.
+async fn two_wallets_are_not_both_asked(db: Db) {
+	let rewards = rewards();
+	let pool = unfunded(&db, "draft").await;
+	let wallets = [[21; 32], [22; 32]].map(|bytes| Address::from_bytes(bytes).to_string());
+	let (first, second) = tokio::join!(
+		prepare_funding(&db, &rewards, pool.creator, pool.action, &wallets[0]),
+		prepare_funding(&db, &rewards, pool.creator, pool.action, &wallets[1]),
+	);
+	let asked: Vec<_> = [first, second].into_iter().filter_map(Result::ok).collect();
+	let [asked] = asked.as_slice() else {
+		panic!("{} wallets were given a transaction", asked.len());
+	};
+	let row = pool_row(&db, pool.pool_id).await;
+	assert_eq!(row.escrow_address.as_ref(), Some(&asked.escrow_address));
+	assert_eq!(row.creator_wallet.as_ref(), Some(&asked.creator_wallet));
+}
+
 #[tokio::test]
 async fn separate_sqlite_connections_take_one_index_each() {
 	let db = shared_file_database().await;
@@ -1037,6 +1171,8 @@ async fn separate_sqlite_connections_take_one_index_each() {
 	two_ends_store_one_window(db.clone()).await;
 	closing_waits_for_the_reservation(db.clone()).await;
 	closing_waits_for_the_release(db.clone()).await;
+	a_second_check_keeps_the_reservation(db.clone()).await;
+	two_wallets_are_not_both_asked(db.clone()).await;
 	the_account_cap_holds_under_contention(db).await;
 }
 
@@ -1054,5 +1190,7 @@ async fn separate_postgres_connections_lock_the_pool_row() {
 	two_ends_store_one_window(db.clone()).await;
 	closing_waits_for_the_reservation(db.clone()).await;
 	closing_waits_for_the_release(db.clone()).await;
+	a_second_check_keeps_the_reservation(db.clone()).await;
+	two_wallets_are_not_both_asked(db.clone()).await;
 	the_account_cap_holds_under_contention(db).await;
 }

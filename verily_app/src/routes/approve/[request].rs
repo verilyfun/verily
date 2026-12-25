@@ -804,7 +804,10 @@ fn closed(
 		}
 		(AgentRequestStatus::Declined, _) => (l10n.approve_declined(), l10n.approve_nothing()),
 		(AgentRequestStatus::Withdrawn, _) => (l10n.approve_withdrawn(), l10n.approve_nothing()),
-		(AgentRequestStatus::Outdated, _) => (l10n.approve_outdated(), l10n.approve_ask_again()),
+		(AgentRequestStatus::Outdated, _) if item.reward_ended => {
+			(l10n.approve_reward_ended(), l10n.approve_without_reward())
+		}
+		(AgentRequestStatus::Outdated, _) => (l10n.approve_outdated(), l10n.approve_look_again()),
 		(AgentRequestStatus::Expired | AgentRequestStatus::Waiting, _) => {
 			(l10n.approve_expired(), l10n.approve_ask_again())
 		}
@@ -826,7 +829,9 @@ fn closed(
 	let next = item
 		.action_id
 		.clone()
-		.filter(|_| status == AgentRequestStatus::Confirmed && item.outcome.is_some())
+		.filter(|_| {
+			item.reward_ended || status == AgentRequestStatus::Confirmed && item.outcome.is_some()
+		})
 		.map(|action| {
 			let edit = Route::EditAction(EditAction {
 				action: action.clone(),
@@ -834,6 +839,7 @@ fn closed(
 			let (label, to) = match item.outcome {
 				Some(NeedsFunding) if can_fund => (l10n.approve_fund(), edit),
 				Some(Saved | NeedsFunding) => (l10n.approve_open_draft(), edit),
+				None if item.reward_ended => (l10n.approve_open_draft(), edit),
 				_ => (l10n.approve_open_action(), Route::Action(Action { action })),
 			};
 			let navigation = navigation.clone();
@@ -900,6 +906,7 @@ mod tests {
 			}),
 			action_id: outcome.map(|_| "act".into()),
 			outcome,
+			reward_ended: false,
 			created_at_unix: 0,
 			expires_at_unix: i64::MAX,
 		}
@@ -1472,7 +1479,7 @@ mod tests {
 			(
 				Confirmed,
 				Some(NeedsFunding),
-				"Funding needs the Verily Android app",
+				"open the draft in Verily on an Android phone",
 				Some("Open the draft"),
 				"/actions/act/edit",
 			),
@@ -1495,11 +1502,17 @@ mod tests {
 			(
 				Outdated,
 				None,
+				"Ask your agent to look at the action again",
+				None,
+				"",
+			),
+			(
+				Expired,
+				None,
 				"Ask your agent to prepare it again",
 				None,
 				"",
 			),
-			(Expired, None, "This request has expired", None, ""),
 		] {
 			let nav = Navigation::new(route());
 			let router = nav.clone();
@@ -1516,6 +1529,26 @@ mod tests {
 	}
 
 	#[test]
+	fn a_reward_that_ended_first_leads_to_the_draft() {
+		let nav = Navigation::new(route());
+		let router = nav.clone();
+		let mut ui = tester(move || {
+			let ended = AgentRequestView {
+				action_id: Some("act".into()),
+				reward_ended: true,
+				..item(AgentRequestStatus::Outdated, None)
+			};
+			answer(&route(), &router, &ended)
+		});
+		let tree = ui.tree();
+		assert!(tree.contains("The reward has ended"));
+		assert!(tree.contains("publish the draft yourself, without the reward"));
+		assert!(!tree.contains("your agent to"), "it would be refused");
+		ui.tap(&button("Open the draft")).unwrap();
+		assert_eq!(nav.current(), crate::initial_route("/actions/act/edit"));
+	}
+
+	#[test]
 	fn a_phone_that_can_open_a_wallet_goes_on_to_fund() {
 		let nav = Navigation::new(route());
 		let router = nav.clone();
@@ -1524,7 +1557,10 @@ mod tests {
 			let funding = item(status, Some(AgentRequestOutcome::NeedsFunding));
 			closed(&router, &funding, status, true)
 		});
-		assert!(!ui.tree().contains("Funding needs the Verily Android app"));
+		assert!(
+			!ui.tree()
+				.contains("open the draft in Verily on an Android phone")
+		);
 		ui.tap(&button("Fund the reward")).unwrap();
 		assert_eq!(nav.current(), crate::initial_route("/actions/act/edit"));
 	}

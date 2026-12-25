@@ -6,6 +6,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::cloud_verifier::COST_ID;
+use crate::cost::CostPolicy;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
 	#[error("{0}")]
@@ -45,6 +48,8 @@ pub struct VerifierConfig {
 	pub council_model_ids: Vec<String>,
 	pub require_zero_data_retention: bool,
 	pub prompt_injection_guard: bool,
+	/// What the models may cost. Without it, none is called.
+	pub cost_policy: Option<CostPolicy>,
 }
 
 pub const GEMINI_FLASH_LITE: &str = "google/gemini-2.5-flash-lite";
@@ -94,6 +99,7 @@ impl VerifierConfig {
 			council_model_ids: Vec::new(),
 			require_zero_data_retention: true,
 			prompt_injection_guard: false,
+			cost_policy: None,
 		}
 	}
 
@@ -123,6 +129,7 @@ impl VerifierConfig {
 			council_model_ids: Vec::new(),
 			require_zero_data_retention: true,
 			prompt_injection_guard: false,
+			cost_policy: Some(CostPolicy::from_env(environment, COST_ID, &[])?),
 		})
 	}
 
@@ -137,20 +144,13 @@ impl VerifierConfig {
 			));
 		}
 		let endpoint = https_endpoint(
-			environment
-				.get("VERILY_OPENROUTER_URL")
-				.map(String::as_str)
-				.unwrap_or(OPENROUTER_URL),
+			setting(environment, "VERILY_OPENROUTER_URL").unwrap_or(OPENROUTER_URL),
 			"VERILY_OPENROUTER_URL",
 		)?;
-		let primary = environment
-			.get("VERILY_OPENROUTER_PRIMARY_MODEL")
-			.map(|value| value.trim().to_string())
-			.filter(|value| !value.is_empty())
-			.unwrap_or_else(|| GEMINI_FLASH_LITE.to_string());
-		let council = environment
-			.get("VERILY_OPENROUTER_COUNCIL_MODELS")
-			.map(String::as_str)
+		let primary = setting(environment, "VERILY_OPENROUTER_PRIMARY_MODEL")
+			.unwrap_or(GEMINI_FLASH_LITE)
+			.to_string();
+		let council = setting(environment, "VERILY_OPENROUTER_COUNCIL_MODELS")
 			.unwrap_or(&format!("{GEMINI_FLASH_LITE},{GEMMA},{GLM_FLASH}"))
 			.split(',')
 			.map(str::trim)
@@ -185,9 +185,8 @@ impl VerifierConfig {
 				"Council verification models must support video input",
 			));
 		}
-		let zdr = match environment
-			.get("VERILY_OPENROUTER_REQUIRE_ZDR")
-			.map(|value| value.trim().to_ascii_lowercase())
+		let zdr = match setting(environment, "VERILY_OPENROUTER_REQUIRE_ZDR")
+			.map(str::to_ascii_lowercase)
 			.as_deref()
 			.unwrap_or("true")
 		{
@@ -208,6 +207,7 @@ impl VerifierConfig {
 				"VERILY_OPENROUTER_PROMPT_INJECTION_GUARD must be block",
 			));
 		}
+		let cost_policy = CostPolicy::from_env(environment, &primary, &council)?;
 		Ok(Self {
 			mode: VerifierMode::OpenRouter,
 			endpoint: Some(endpoint),
@@ -217,8 +217,18 @@ impl VerifierConfig {
 			council_model_ids: council,
 			require_zero_data_retention: zdr,
 			prompt_injection_guard: true,
+			cost_policy: Some(cost_policy),
 		})
 	}
+}
+
+/// A value from the environment. A blank one counts as unset, as in a copy
+/// of `.env.example`.
+pub(crate) fn setting<'a>(environment: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+	environment
+		.get(name)
+		.map(|value| value.trim())
+		.filter(|value| !value.is_empty())
 }
 
 fn https_endpoint(value: &str, name: &'static str) -> Result<String, ConfigError> {
@@ -233,10 +243,7 @@ fn https_endpoint(value: &str, name: &'static str) -> Result<String, ConfigError
 }
 
 fn timeout(environment: &HashMap<String, String>) -> Result<Duration, ConfigError> {
-	let seconds = environment
-		.get("VERILY_MEDIA_VERIFIER_TIMEOUT_SECONDS")
-		.map(|value| value.trim().to_string())
-		.unwrap_or_else(|| "90".to_string());
+	let seconds = setting(environment, "VERILY_MEDIA_VERIFIER_TIMEOUT_SECONDS").unwrap_or("90");
 	match seconds.parse::<u64>() {
 		Ok(seconds) if (5..=180).contains(&seconds) => Ok(Duration::from_secs(seconds)),
 		_ => Err(ConfigError::Invalid(
@@ -268,6 +275,33 @@ mod tests {
 			"block".to_string(),
 		);
 		assert!(VerifierConfig::from_resolved(&env, None, Some("key")).is_err());
+	}
+
+	#[test]
+	fn openrouter_needs_an_approved_cost_and_reads_a_blank_setting_as_unset() {
+		let mut env = crate::cost::tests::approved();
+		for (name, value) in [
+			("VERILY_MEDIA_VERIFIER_MODE", "openrouter"),
+			("VERILY_OPENROUTER_PROMPT_INJECTION_GUARD", "block"),
+			("VERILY_OPENROUTER_URL", ""),
+			("VERILY_OPENROUTER_PRIMARY_MODEL", " "),
+			("VERILY_OPENROUTER_COUNCIL_MODELS", ""),
+			("VERILY_OPENROUTER_REQUIRE_ZDR", ""),
+			("VERILY_MEDIA_VERIFIER_TIMEOUT_SECONDS", ""),
+		] {
+			env.insert(name.to_string(), value.to_string());
+		}
+		let config = VerifierConfig::from_resolved(&env, None, Some("key")).unwrap();
+		assert_eq!(config.endpoint.as_deref(), Some(OPENROUTER_URL));
+		assert_eq!(config.primary_model_id.as_deref(), Some(GEMINI_FLASH_LITE));
+		assert!(config.require_zero_data_retention);
+		assert!(config.cost_policy.is_some());
+
+		env.remove("VERILY_AI_COST_POLICY_VERSION");
+		assert!(VerifierConfig::from_resolved(&env, None, Some("key")).is_err());
+		// Turning the models off needs nothing else to change.
+		env.insert("VERILY_MEDIA_VERIFIER_MODE".into(), "manual-review".into());
+		assert!(VerifierConfig::from_resolved(&env, None, Some("key")).is_ok());
 	}
 
 	#[test]

@@ -12,8 +12,8 @@ use crate::gateway::{EscrowSnapshot, RawAccount};
 
 /// Account discriminator for `RewardEscrow`.
 pub const ESCROW_DISCRIMINATOR: u8 = 1;
-/// Schema version of the 435-byte layout.
-pub const ESCROW_SCHEMA_VERSION: u8 = 1;
+/// Schema version of the 435-byte layout. The program counts them from 0.
+pub const ESCROW_SCHEMA_VERSION: u8 = 0;
 /// Packed size of a reward escrow account.
 pub const ESCROW_ACCOUNT_LEN: usize = 435;
 /// SPL token account size.
@@ -419,6 +419,15 @@ pub fn vault_state(
 	}
 }
 
+/// The account an escrow left at its address.
+///
+/// Anyone can send lamports there, which leaves an empty account that the
+/// system program owns. That is not an escrow.
+#[must_use]
+pub fn opened(account: Option<&RawAccount>) -> Option<&RawAccount> {
+	account.filter(|account| account.owner != SYSTEM_PROGRAM || !account.data.is_empty())
+}
+
 /// Compares a finalized account with the pool row.
 pub fn inspect_funding(
 	expected: &ExpectedEscrow,
@@ -593,12 +602,10 @@ pub enum EscrowUnknown {
 /// caught up with the funding, or that lost the account.
 pub fn inspect_escrow(input: &EscrowInput) -> Result<EscrowState, EscrowUnknown> {
 	let snapshot = &input.snapshot;
-	let account = match &snapshot.escrow {
-		// Anyone can send lamports to the address of a closed escrow, which
-		// leaves an empty account that the system program owns.
-		Some(account) if account.owner != SYSTEM_PROGRAM || !account.data.is_empty() => account,
-		_ if close_was_possible(input) => return Ok(EscrowState::Closed),
-		_ => return Err(EscrowUnknown::Implausible),
+	let account = match opened(snapshot.escrow.as_ref()) {
+		Some(account) => account,
+		None if close_was_possible(input) => return Ok(EscrowState::Closed),
+		None => return Err(EscrowUnknown::Implausible),
 	};
 	let escrow = decode_escrow(&account.data).ok_or(EscrowUnknown::Mismatch)?;
 	if account.owner != input.expected.program
