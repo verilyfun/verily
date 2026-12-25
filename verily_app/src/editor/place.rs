@@ -666,6 +666,15 @@ mod tests {
 			ui.tap(&button(l.map_zoom_in())).unwrap();
 			assert_eq!(pin.point(), Some((89.5, -0.987_654_321)));
 
+			// One moved as far as the map goes stays on it.
+			pin.load(Some(85.0511), Some(10.0));
+			ui.pump();
+			for _ in 0..3 {
+				ui.tap(&button(l.map_move_north())).unwrap();
+			}
+			assert_eq!(pin.point(), Some((85.051_129, 10.0)));
+			ui.find(&area).unwrap();
+
 			// The phone's own answer still arrives while the map is open.
 			pin.locate(ready(found(1.0, 2.0)), pending::<()>());
 			test_runtime::settle();

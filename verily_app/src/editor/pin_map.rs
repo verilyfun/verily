@@ -66,8 +66,9 @@ pub(super) fn pin_map(
 	let l = use_l10n();
 	let room = Room::new(KEY);
 	let size = room.size().unwrap_or(SMALLEST);
-	// The map ends before the poles. A pin there keeps what was typed.
-	let point = point.filter(|(latitude, _)| latitude.abs() <= MAX_LATITUDE);
+	// The map ends before the poles. A pin there keeps what was typed. One moved
+	// to the very edge was rounded to six decimals, maybe upwards.
+	let point = point.filter(|(latitude, _)| latitude.abs() <= MAX_LATITUDE + 1e-6);
 	let camera = camera(point, view.get(), radius, size);
 	let reach = radius as f64 / street_map::metres(camera);
 	// A circle far larger than the map is only its hatching.
