@@ -718,6 +718,7 @@ mod tests {
 					sent: false,
 					movement_kind: None,
 					target_repetitions: None,
+					motion: None,
 				},
 				ProofNeed {
 					id: "place".into(),
@@ -728,6 +729,7 @@ mod tests {
 					sent: false,
 					movement_kind: None,
 					target_repetitions: None,
+					motion: None,
 				},
 			],
 			rewarded: true,
@@ -899,6 +901,7 @@ mod tests {
 			sent: false,
 			movement_kind: None,
 			target_repetitions: None,
+			motion: None,
 		});
 		let (mut ui, _) = screen(item);
 		ui.resize(390.0, 844.0).unwrap();
@@ -931,6 +934,17 @@ mod tests {
 		for text in ["Warm up", "Reps on camera", "10 squats", guide] {
 			assert_eq!(ui.find_all(&Finder::text(text)).len(), 1, "{text}");
 		}
+	}
+
+	#[test]
+	fn a_step_says_how_to_move_the_phone() {
+		use crate::model::PhoneMotion;
+		let mut item = action();
+		item.proofs[1].kind = ProofKind::Movement;
+		item.proofs[1].motion = Some(PhoneMotion::Stillness { seconds: 5 });
+		let still = "Hold the phone steady for 5 seconds";
+		let (ui, _) = screen(item);
+		assert_eq!(ui.find_all(&Finder::text(still)).len(), 1, "{still}");
 	}
 
 	#[test]
@@ -1236,6 +1250,7 @@ mod tests {
 			sent: false,
 			movement_kind: None,
 			target_repetitions: None,
+			motion: None,
 		};
 		for (availability, creator, proof, reason) in [
 			(

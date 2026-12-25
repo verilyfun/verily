@@ -11,6 +11,7 @@ use verily_shared::ActionMovementKind;
 use crate::chrome;
 use crate::host::coaching::Target;
 use crate::l10n::use_l10n;
+use crate::live::motion_target;
 use crate::model::ProofKind;
 use crate::model::ProofNeed;
 use crate::ops::GetProofStep;
@@ -38,7 +39,10 @@ impl Words {
 		Self {
 			title: if custom { title } else { kind }.to_owned(),
 			kind: custom.then_some(kind),
-			goal: target.map(goal).filter(|goal| !said(goal)),
+			goal: target
+				.map(goal)
+				.or_else(|| proof.motion.map(motion_target))
+				.filter(|goal| !said(goal)),
 			instructions: proof
 				.instructions
 				.as_deref()
