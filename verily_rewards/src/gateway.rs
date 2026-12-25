@@ -96,6 +96,27 @@ impl Gateway {
 		}
 	}
 
+	/// Whether the finalized chain is past block `height`, and there was still
+	/// no escrow at `escrow` in a slot after that.
+	///
+	/// `true` proves that a transaction which could land up to `height` did not
+	/// open it, and never will. Nothing else does, a failed read included.
+	pub async fn unopened_after(&self, escrow: Address, height: u64) -> Result<bool, ChainFailure> {
+		match self {
+			Self::Disabled => Err(ChainFailure::Unavailable),
+			Self::Solana(gateway) => {
+				chain::fetch_unopened_after(&gateway.client, escrow, height).await
+			}
+			Self::Planted(planted) => {
+				if planted.chain()?.block_height <= height {
+					return Ok(false);
+				}
+				let account = planted.account(&escrow, Commitment::Finalized)?;
+				Ok(crate::decide::opened(account.as_ref()).is_none())
+			}
+		}
+	}
+
 	/// The blockhash a creator transaction is built against.
 	///
 	/// A disabled gateway and an unavailable endpoint fail closed. A planted
@@ -107,10 +128,10 @@ impl Gateway {
 			Self::Disabled => Err(ChainFailure::Unavailable),
 			Self::Solana(gateway) => chain::fetch_recent_blockhash(&gateway.client).await,
 			Self::Planted(planted) => {
-				drop(planted.chain()?);
+				let height = planted.chain()?.block_height;
 				Ok(RecentBlockhash {
 					blockhash: Hash::from_bytes([0; 32]),
-					last_valid_block_height: u64::MAX,
+					last_valid_block_height: height + chain::BLOCKHASH_LIFETIME,
 				})
 			}
 		}
@@ -234,8 +255,12 @@ pub struct PlantedGateway(Mutex<PlantedChain>);
 #[derive(Default)]
 struct PlantedChain {
 	finalized: BTreeMap<Address, RawAccount>,
+	/// Accounts `confirmed` already has and `finalized` does not yet.
+	opening: BTreeMap<Address, RawAccount>,
 	/// Accounts `finalized` still has and `confirmed` no longer does.
 	closing: BTreeSet<Address>,
+	/// Height of the newest finalized block.
+	block_height: u64,
 	/// The cluster's clock, or the host's until a test moves it.
 	unix_time: Option<i64>,
 	/// How many more reads are answered. `None` answers all of them.
@@ -252,13 +277,21 @@ impl PlantedGateway {
 	/// Plants `account` at `address`, finalized.
 	pub fn insert(&self, address: Address, account: RawAccount) {
 		let mut chain = self.lock();
+		chain.opening.remove(&address);
 		chain.closing.remove(&address);
 		chain.finalized.insert(address, account);
+	}
+
+	/// Plants `account` at `address` at `confirmed` only: the transaction that
+	/// opened it landed, and its slot is not finalized yet.
+	pub fn insert_unfinalized(&self, address: Address, account: RawAccount) {
+		self.lock().opening.insert(address, account);
 	}
 
 	/// Removes the account at `address`, finalized.
 	pub fn remove(&self, address: &Address) {
 		let mut chain = self.lock();
+		chain.opening.remove(address);
 		chain.closing.remove(address);
 		chain.finalized.remove(address);
 	}
@@ -272,6 +305,11 @@ impl PlantedGateway {
 	/// Sets the cluster's clock to `unix_time`.
 	pub fn set_time(&self, unix_time: i64) {
 		self.lock().unix_time = Some(unix_time);
+	}
+
+	/// Sets the height of the newest finalized block.
+	pub fn set_block_height(&self, height: u64) {
+		self.lock().block_height = height;
 	}
 
 	/// Answers `reads` more reads and then none, as an endpoint going down
@@ -299,8 +337,13 @@ impl PlantedGateway {
 		commitment: Commitment,
 	) -> Result<Option<RawAccount>, ChainFailure> {
 		let chain = self.chain()?;
-		if commitment != Commitment::Finalized && chain.closing.contains(address) {
-			return Ok(None);
+		if commitment != Commitment::Finalized {
+			if chain.closing.contains(address) {
+				return Ok(None);
+			}
+			if let Some(opening) = chain.opening.get(address) {
+				return Ok(Some(opening.clone()));
+			}
 		}
 		Ok(chain.finalized.get(address).cloned())
 	}
@@ -360,6 +403,6 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(recent.blockhash, Hash::from_bytes([0; 32]));
-		assert_eq!(recent.last_valid_block_height, u64::MAX);
+		assert_eq!(recent.last_valid_block_height, 150);
 	}
 }

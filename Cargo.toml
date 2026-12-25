@@ -77,7 +77,7 @@ leptoskit_plugin_speech = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_web_auth = { version = "=0.5.1", default-features = false }
 leptoskit_router = { version = "=0.5.1", default-features = false }
 leptoskit_rpc = { version = "=0.5.1", default-features = false }
-leptoskit_skribble = { version = "=0.5.1", default-features = false }
+leptoskit_skribble = { version = "=0.5.2", default-features = false }
 leptoskit_testing = { version = "=0.5.1", default-features = false }
 # Native hosts enable `leptoskit-host` and require a matching bridge.
 mediapipe = { package = "mediapipe_core", version = "=0.3.0", default-features = false }

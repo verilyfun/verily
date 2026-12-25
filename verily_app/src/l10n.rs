@@ -2383,10 +2383,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Show {count} actions including {title}`
 	fn do_map_cluster(&self, count: i64, title: &str) -> String;
-	/// Abbreviation for east, the right edge of the north-up map.
-	///
-	/// `E`
-	fn do_map_east(&self) -> &'static str;
 	/// Body when none of the shown actions has a place.
 	///
 	/// `None of these actions has a place on the map. Switch to the list to see them.`
@@ -2415,10 +2411,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `↑ North · About {km} km across`
 	fn do_map_scale(&self, km: i64) -> String;
-	/// Abbreviation for west, the left edge of the north-up map.
+	/// Button under the Do map that brings every pin back into view after moving the map.
 	///
-	/// `W`
-	fn do_map_west(&self) -> &'static str;
+	/// `Show every place`
+	fn do_map_show_all(&self) -> &'static str;
 	/// Body when location permission was permanently denied.
 	///
 	/// `Turn location on for Verily in your phone's settings to see nearby actions.`
@@ -3699,6 +3695,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We can't tell yet whether it went through. Check again before you approve anything else.`
 	fn escrow_unsettled(&self) -> &'static str;
+	/// Shown while the escrow is on chain but not finalized, so the reward doesn't count as funded yet.
+	///
+	/// `Solana has your escrow, and it's almost final. You don't need to approve anything again.`
+	fn funding_almost_there(&self) -> &'static str;
 	/// Button that opens the wallet to sign and send the escrow transaction.
 	///
 	/// `Approve in your wallet`
@@ -3707,83 +3707,31 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Check the escrow again`
 	fn funding_check_again(&self) -> &'static str;
-	/// Shown while the server verifies the escrow from chain state.
+	/// Shown when funding is refused because a newer version of the draft is stored. The wallet signed nothing.
 	///
-	/// `Checking the escrow…`
-	fn funding_confirming(&self) -> &'static str;
-	/// Explains the debug-only development escrow.
+	/// `This draft was changed somewhere else, so no money was sent.`
+	fn funding_draft_changed(&self) -> &'static str;
+	/// Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more.
 	///
-	/// `This server uses a local development escrow with no blockchain. Confirming records a development signature, and no money moves.`
-	fn funding_dev_body(&self) -> &'static str;
-	/// Debug-only button that confirms a development escrow.
+	/// `No money reached the escrow. You can fund this reward again.`
+	fn funding_lapsed(&self) -> &'static str;
+	/// Shown when the escrow on chain has other terms than the draft. The money in it is locked.
 	///
-	/// `Confirm development escrow`
-	fn funding_dev_confirm(&self) -> &'static str;
-	/// Heading of the debug-only local development funding step.
-	///
-	/// `Development escrow (developer only)`
-	fn funding_dev_heading(&self) -> &'static str;
-	/// Escrow summary row: end of payouts.
-	///
-	/// `Payouts end`
-	fn funding_ends(&self) -> &'static str;
-	/// Shown when the server reports the reward funded.
-	///
-	/// `Locked in escrow`
-	fn funding_funded(&self) -> &'static str;
-	/// Shown after funding succeeds.
-	///
-	/// `{total} is in escrow. You can publish the action now.`
-	fn funding_funded_body(&self, total: &str) -> String;
-	/// Explains escrow funding.
-	///
-	/// `Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned.`
-	fn funding_intro(&self) -> &'static str;
-	/// Button that links a wallet through Mobile Wallet Adapter.
-	///
-	/// `Link a wallet`
-	fn funding_link_wallet(&self) -> &'static str;
-	/// Shown while the linked wallet loads.
-	///
-	/// `Checking your wallet…`
-	fn funding_loading(&self) -> &'static str;
+	/// `There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again.`
+	fn funding_mismatch(&self) -> &'static str;
 	/// Shown on platforms that cannot sign the funding transaction.
 	///
-	/// `Funding needs the Verily Android app and a Solana wallet, such as Phantom or Solflare, on the same phone.`
+	/// `To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.`
 	fn funding_needs_android(&self) -> &'static str;
-	/// Shown when the server has not verified the escrow.
+	/// Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one.
 	///
-	/// `The escrow isn't confirmed yet. Try again in a moment.`
-	fn funding_not_yet(&self) -> &'static str;
-	/// Escrow summary row: number of payouts.
+	/// `You started funding this reward with another wallet, so nothing was sent from this one. Use the first wallet, or try again in a few minutes.`
+	fn funding_other_wallet(&self) -> &'static str;
+	/// Shown when the wallet may have sent the funding transaction, and the server still can't see the escrow after a few minutes.
 	///
-	/// `Payouts`
-	fn funding_payouts(&self) -> &'static str;
-	/// Escrow summary row: payout amount.
-	///
-	/// `Per completion`
-	fn funding_per_completion(&self) -> &'static str;
-	/// Shown while the server prepares funding.
-	///
-	/// `Preparing the escrow…`
-	fn funding_preparing(&self) -> &'static str;
-	/// Escrow summary row: when unused funds can be reclaimed.
-	///
-	/// `Refund available from`
-	fn funding_refund_from(&self) -> &'static str;
-	/// Shown when the wallet sent the funding transaction but the server can't see the escrow on chain yet.
-	///
-	/// `Your wallet sent the escrow, but it isn't visible yet. Check again in a moment; there's no need to approve it twice.`
+	/// `We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice.`
 	fn funding_sent_not_visible(&self) -> &'static str;
-	/// Title of the reward funding sheet.
-	///
-	/// `Lock the reward in escrow`
-	fn funding_title(&self) -> &'static str;
-	/// Escrow summary row: total budget.
-	///
-	/// `Total locked`
-	fn funding_total(&self) -> &'static str;
-	/// Shown in release builds when the server has no real escrow.
+	/// Shown when the server has no real escrow.
 	///
 	/// `Rewards aren't available on this server yet.`
 	fn funding_unavailable(&self) -> &'static str;
@@ -3795,34 +3743,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The wallet request didn't finish. Try again.`
 	fn funding_wallet_failed(&self) -> &'static str;
-	/// Heading for the creator's linked wallet.
-	///
-	/// `Your payout wallet`
-	fn funding_wallet_heading(&self) -> &'static str;
 	/// Wallet failure: unusable response.
 	///
 	/// `Your wallet sent back something we couldn't use. Try again.`
 	fn funding_wallet_invalid(&self) -> &'static str;
-	/// Shows the linked wallet's shortened address.
-	///
-	/// `Linked wallet {address}`
-	fn funding_wallet_linked(&self, address: &str) -> String;
-	/// Shown when no payout wallet is linked.
-	///
-	/// `Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns.`
-	fn funding_wallet_needed(&self) -> &'static str;
 	/// Wallet failure: timeout.
 	///
 	/// `Your wallet didn't answer in time. Try again.`
 	fn funding_wallet_timed_out(&self) -> &'static str;
-	/// Wallet failure: no wallet available.
-	///
-	/// `No Solana wallet answered. Install one that supports Mobile Wallet Adapter and try again.`
-	fn funding_wallet_unavailable(&self) -> &'static str;
-	/// Wallet failure: wrong account.
-	///
-	/// `That's a different wallet account. Approve with the wallet you linked.`
-	fn funding_wallet_wrong_account(&self) -> &'static str;
 	/// Heading above the creator's actions.
 	///
 	/// `Your actions`
@@ -4491,6 +4419,38 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This device can't share its location. Open Verily on your phone instead.`
 	fn location_unavailable(&self) -> &'static str;
+	/// Credit in the corner of a map, which links to OpenStreetMap's copyright page. Its licence asks for these words.
+	///
+	/// `© OpenStreetMap contributors`
+	fn map_credit_data(&self) -> &'static str;
+	/// Credit in the corner of a map, which links to openmaptiles.org. Its licence asks for these words.
+	///
+	/// `© OpenMapTiles`
+	fn map_credit_tiles(&self) -> &'static str;
+	/// Accessible label of the right arrow under a map.
+	///
+	/// `Move the map east`
+	fn map_move_east(&self) -> &'static str;
+	/// Accessible label of the up arrow under a map.
+	///
+	/// `Move the map north`
+	fn map_move_north(&self) -> &'static str;
+	/// Accessible label of the down arrow under a map.
+	///
+	/// `Move the map south`
+	fn map_move_south(&self) -> &'static str;
+	/// Accessible label of the left arrow under a map.
+	///
+	/// `Move the map west`
+	fn map_move_west(&self) -> &'static str;
+	/// Accessible label of the button that shows a smaller area of a map in more detail.
+	///
+	/// `Zoom in`
+	fn map_zoom_in(&self) -> &'static str;
+	/// Accessible label of the button that shows a larger area of a map.
+	///
+	/// `Zoom out`
+	fn map_zoom_out(&self) -> &'static str;
 	/// Opens the appeal form for a rejected attempt.
 	///
 	/// `Appeal`
@@ -5687,6 +5647,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Sign-in isn't available in this build.`
 	fn sign_in_unavailable(&self) -> &'static str;
+	/// Below signInUnreachableTitle, above a button that tries again.
+	///
+	/// `Check your connection and try again. This doesn't sign you out.`
+	fn sign_in_unreachable_body(&self) -> &'static str;
+	/// Shown while the app opens, when the server doesn't say who is signed in.
+	///
+	/// `We couldn't reach Verily`
+	fn sign_in_unreachable_title(&self) -> &'static str;
 	/// Shown while verifying an email address during sign-up.
 	///
 	/// `Enter the 8-character code we emailed you.`
@@ -8097,9 +8065,6 @@ impl Messages for En {
 	fn do_map_cluster(&self, count: i64, title: &str) -> String {
 		format!("Show {count} actions including {title}")
 	}
-	fn do_map_east(&self) -> &'static str {
-		"E"
-	}
 	fn do_map_empty_body(&self) -> &'static str {
 		"None of these actions has a place on the map. Switch to the list to see them."
 	}
@@ -8121,8 +8086,8 @@ impl Messages for En {
 	fn do_map_scale(&self, km: i64) -> String {
 		format!("↑ North · About {km} km across")
 	}
-	fn do_map_west(&self) -> &'static str {
-		"W"
+	fn do_map_show_all(&self) -> &'static str {
+		"Show every place"
 	}
 	fn do_nearby_blocked_body(&self) -> &'static str {
 		"Turn location on for Verily in your phone's settings to see nearby actions."
@@ -9126,68 +9091,32 @@ impl Messages for En {
 	fn escrow_unsettled(&self) -> &'static str {
 		"We can't tell yet whether it went through. Check again before you approve anything else."
 	}
+	fn funding_almost_there(&self) -> &'static str {
+		"Solana has your escrow, and it's almost final. You don't need to approve anything again."
+	}
 	fn funding_approve(&self) -> &'static str {
 		"Approve in your wallet"
 	}
 	fn funding_check_again(&self) -> &'static str {
 		"Check the escrow again"
 	}
-	fn funding_confirming(&self) -> &'static str {
-		"Checking the escrow…"
+	fn funding_draft_changed(&self) -> &'static str {
+		"This draft was changed somewhere else, so no money was sent."
 	}
-	fn funding_dev_body(&self) -> &'static str {
-		"This server uses a local development escrow with no blockchain. Confirming records a development signature, and no money moves."
+	fn funding_lapsed(&self) -> &'static str {
+		"No money reached the escrow. You can fund this reward again."
 	}
-	fn funding_dev_confirm(&self) -> &'static str {
-		"Confirm development escrow"
-	}
-	fn funding_dev_heading(&self) -> &'static str {
-		"Development escrow (developer only)"
-	}
-	fn funding_ends(&self) -> &'static str {
-		"Payouts end"
-	}
-	fn funding_funded(&self) -> &'static str {
-		"Locked in escrow"
-	}
-	fn funding_funded_body(&self, total: &str) -> String {
-		format!("{total} is in escrow. You can publish the action now.")
-	}
-	fn funding_intro(&self) -> &'static str {
-		"Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned."
-	}
-	fn funding_link_wallet(&self) -> &'static str {
-		"Link a wallet"
-	}
-	fn funding_loading(&self) -> &'static str {
-		"Checking your wallet…"
+	fn funding_mismatch(&self) -> &'static str {
+		"There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again."
 	}
 	fn funding_needs_android(&self) -> &'static str {
-		"Funding needs the Verily Android app and a Solana wallet, such as Phantom or Solflare, on the same phone."
+		"To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app."
 	}
-	fn funding_not_yet(&self) -> &'static str {
-		"The escrow isn't confirmed yet. Try again in a moment."
-	}
-	fn funding_payouts(&self) -> &'static str {
-		"Payouts"
-	}
-	fn funding_per_completion(&self) -> &'static str {
-		"Per completion"
-	}
-	fn funding_preparing(&self) -> &'static str {
-		"Preparing the escrow…"
-	}
-	fn funding_refund_from(&self) -> &'static str {
-		"Refund available from"
+	fn funding_other_wallet(&self) -> &'static str {
+		"You started funding this reward with another wallet, so nothing was sent from this one. Use the first wallet, or try again in a few minutes."
 	}
 	fn funding_sent_not_visible(&self) -> &'static str {
-		"Your wallet sent the escrow, but it isn't visible yet. Check again in a moment; there's no need to approve it twice."
-	}
-	fn funding_title(&self) -> &'static str {
-		"Lock the reward in escrow"
-	}
-	fn funding_total(&self) -> &'static str {
-		"Total locked"
+		"We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice."
 	}
 	fn funding_unavailable(&self) -> &'static str {
 		"Rewards aren't available on this server yet."
@@ -9198,26 +9127,11 @@ impl Messages for En {
 	fn funding_wallet_failed(&self) -> &'static str {
 		"The wallet request didn't finish. Try again."
 	}
-	fn funding_wallet_heading(&self) -> &'static str {
-		"Your payout wallet"
-	}
 	fn funding_wallet_invalid(&self) -> &'static str {
 		"Your wallet sent back something we couldn't use. Try again."
 	}
-	fn funding_wallet_linked(&self, address: &str) -> String {
-		format!("Linked wallet {address}")
-	}
-	fn funding_wallet_needed(&self) -> &'static str {
-		"Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns."
-	}
 	fn funding_wallet_timed_out(&self) -> &'static str {
 		"Your wallet didn't answer in time. Try again."
-	}
-	fn funding_wallet_unavailable(&self) -> &'static str {
-		"No Solana wallet answered. Install one that supports Mobile Wallet Adapter and try again."
-	}
-	fn funding_wallet_wrong_account(&self) -> &'static str {
-		"That's a different wallet account. Approve with the wallet you linked."
 	}
 	fn hub_actions_heading(&self) -> &'static str {
 		"Your actions"
@@ -9743,6 +9657,30 @@ impl Messages for En {
 	}
 	fn location_unavailable(&self) -> &'static str {
 		"This device can't share its location. Open Verily on your phone instead."
+	}
+	fn map_credit_data(&self) -> &'static str {
+		"© OpenStreetMap contributors"
+	}
+	fn map_credit_tiles(&self) -> &'static str {
+		"© OpenMapTiles"
+	}
+	fn map_move_east(&self) -> &'static str {
+		"Move the map east"
+	}
+	fn map_move_north(&self) -> &'static str {
+		"Move the map north"
+	}
+	fn map_move_south(&self) -> &'static str {
+		"Move the map south"
+	}
+	fn map_move_west(&self) -> &'static str {
+		"Move the map west"
+	}
+	fn map_zoom_in(&self) -> &'static str {
+		"Zoom in"
+	}
+	fn map_zoom_out(&self) -> &'static str {
+		"Zoom out"
 	}
 	fn me_appeal(&self) -> &'static str {
 		"Appeal"
@@ -10742,6 +10680,12 @@ impl Messages for En {
 	}
 	fn sign_in_unavailable(&self) -> &'static str {
 		"Sign-in isn't available in this build."
+	}
+	fn sign_in_unreachable_body(&self) -> &'static str {
+		"Check your connection and try again. This doesn't sign you out."
+	}
+	fn sign_in_unreachable_title(&self) -> &'static str {
+		"We couldn't reach Verily"
 	}
 	fn sign_in_verification_prompt(&self) -> &'static str {
 		"Enter the 8-character code we emailed you."
