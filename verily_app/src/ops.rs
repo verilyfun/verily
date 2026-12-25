@@ -212,13 +212,14 @@ pub async fn request_app_verification(
 	verily_backend::serve::request_app_verification(cx, attempt_id, requirement_id, reference).await
 }
 
-/// The spoken word for this window, from the server's list.
+/// The spoken word for this window, from the server's list, if the proof asks
+/// for one.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn issue_spoken_challenge(
 	cx: &leptoskit::rpc::QueryCx,
 	attempt_id: String,
 	requirement_id: String,
-) -> leptoskit::rpc::Result<SpokenWord> {
+) -> leptoskit::rpc::Result<Option<SpokenWord>> {
 	verily_backend::serve::issue_spoken_challenge(cx, attempt_id, requirement_id).await
 }
 
