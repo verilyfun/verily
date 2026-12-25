@@ -592,20 +592,27 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 		})
 	);
 	assert!(!mine.to_string().contains(&bea.account().to_string()));
-	for proof in json["proofs"].as_array().unwrap() {
-		// Nobody sent this viewer's proof, so nothing says that it was sent.
-		assert_eq!(
-			fields(proof),
-			["id", "instructions", "kind", "live", "title"]
-		);
-	}
+	// Nobody sent this viewer's proof, so nothing says that it was sent.
+	assert_eq!(
+		fields(&json["proofs"][1]),
+		["id", "instructions", "kind", "live", "title"]
+	);
+	assert_eq!(
+		fields(&json["proofs"][0]),
+		["id", "instructions", "kind", "live", "quick_check", "title"]
+	);
+	// People can't pass a check that they don't know about.
+	assert_eq!(
+		json["proofs"][0]["quick_check"],
+		serde_json::json!({ "task": "gesture", "label": "Thumb_Up" })
+	);
 	assert_no_point(&detail);
 	let text = json.to_string();
 	for private in [
 		"green iron gate",
-		"Thumb_Up",
-		"gesture",
 		"0.73",
+		"min_score",
+		"min_frames",
 		"Europe/London",
 		&ada.account().to_string(),
 	] {

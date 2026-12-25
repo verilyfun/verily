@@ -237,6 +237,17 @@ pub struct ProofNeed {
 	/// How the phone itself has to move.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub motion: Option<PhoneMotion>,
+	/// What a quick check looks or listens for. People have to know, because
+	/// proof without it is refused.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub quick_check: Option<QuickCheckFor>,
+}
+
+/// What a quick check looks or listens for, without how it decides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QuickCheckFor {
+	pub task: QuickTask,
+	pub label: String,
 }
 
 /// Kinds of proof an action can ask for.

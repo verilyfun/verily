@@ -71,6 +71,7 @@ use super::name;
 use super::parse_id;
 use super::progress;
 use super::proof_kind;
+use super::quick_task;
 use super::require_active;
 use super::requirements;
 use crate::schema::Account;
@@ -371,9 +372,9 @@ async fn proof_needs(
 	Ok(proofs)
 }
 
-/// What one proof asks a person to do. Only the creator's words to people and
-/// a movement's target: anything else the proof is checked against never
-/// leaves the server.
+/// What one proof asks a person to do: the creator's words to people, a
+/// movement's target, and what a quick check looks for. How those are measured,
+/// and the prompt a model gets, never leave the server.
 fn proof_need(requirement: &ActionRequirementView, sent: bool) -> ProofNeed {
 	let kind = proof_kind(requirement.kind);
 	let (movement_kind, target_repetitions) = video_target(requirement);
@@ -389,6 +390,13 @@ fn proof_need(requirement: &ActionRequirementView, sent: bool) -> ProofNeed {
 		movement_kind,
 		target_repetitions,
 		motion: phone_motion(requirement),
+		quick_check: requirement
+			.local_check
+			.as_ref()
+			.map(|check| verily_api::QuickCheckFor {
+				task: quick_task(check.task),
+				label: check.label.clone(),
+			}),
 	}
 }
 
