@@ -137,6 +137,10 @@ struct CameraOperationTests {
             if automatic {
                 driver.onStop = { preconditionFailure("Already finalized") }
                 operation.finish(movie, reachedLimit: true)
+                // A phone call after the movie ended by itself.
+                operation.interrupt(.cancelled)
+                operation.interrupt(.native)
+                precondition(!operation.lostRecording)
             } else {
                 driver.onStop = { [weak operation] in operation?.finish(movie) }
             }
@@ -151,7 +155,7 @@ struct CameraOperationTests {
         }
         let cancelled = CameraOperation(driver: driver) {}
         _ = try await cancelled.invoke(video)
-        cancelled.fail(.cancelled)
+        cancelled.interrupt(.cancelled)
         precondition(cancelled.lostRecording)
         cancelled.finish(movie)
         do {

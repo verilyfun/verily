@@ -73,7 +73,7 @@ final class LiveCamera: NSObject, CameraDriver {
         let token = NotificationCenter.default.addObserver(
             forName: name, object: object, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.operation?.fail(error) }
+            MainActor.assumeIsolated { self?.operation?.interrupt(error) }
         }
         observers.append(token)
     }

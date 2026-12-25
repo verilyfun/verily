@@ -213,6 +213,13 @@ final class CameraOperation {
         }
     }
 
+    /// Something else took the screen or the camera. A movie that had already
+    /// ended by itself needs neither, so it still waits for Stop.
+    func interrupt(_ error: PluginError) {
+        if case .ready = phase { return }
+        fail(error)
+    }
+
     func fail(_ error: PluginError) {
         switch (phase, error) {
         case (.closed, _): return
