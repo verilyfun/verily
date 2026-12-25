@@ -299,6 +299,18 @@
   "@editorDraftReady": {
     "description": "Shown when a template or AI draft fills the editor."
   },
+  "editorDraftGuesses": "We guessed",
+  "@editorDraftGuesses": {
+    "description": "Heading above what an AI draft assumed, such as which place was meant."
+  },
+  "editorDraftSafety": "Keep people safe",
+  "@editorDraftSafety": {
+    "description": "Heading above an AI draft's safety notes."
+  },
+  "editorDraftNoReward": "A draft never adds a reward. If the text mentions money, add a reward below or take it out.",
+  "@editorDraftNoReward": {
+    "description": "Below an AI draft's notes, because a drafted text could promise money that nobody has set aside."
+  },
   "editorSafetyHeading": "Before you publish",
   "@editorSafetyHeading": {
     "description": "Heading above safety notes that came with a draft."
