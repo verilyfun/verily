@@ -65,6 +65,7 @@ pub struct ActionRow {
 
 /// One action's reward pool.
 #[table(name = "reward_pools", audit, unique(action_id), index(creator_id))]
+#[derive(Clone, PartialEq)]
 pub struct RewardPoolRow {
 	/// Row id.
 	pub id: Id<RewardPoolRow>,
@@ -111,6 +112,9 @@ pub struct RewardPoolRow {
 	/// Derived escrow address.
 	#[db(max_len = 64)]
 	pub escrow_address: Option<String>,
+	/// The last block height at which any `OpenEscrow` built for
+	/// `escrow_address` could land, so another wallet can wait it out.
+	pub funding_last_valid_height: Option<i64>,
 	/// Audit signature stored after the chain read matches.
 	#[db(max_len = 128)]
 	pub funding_signature: Option<String>,
