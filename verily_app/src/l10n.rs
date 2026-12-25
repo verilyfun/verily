@@ -1853,7 +1853,7 @@ pub trait Messages: Send + Sync {
 	fn capture_integrity_title(&self) -> &'static str;
 	/// Shown after Stop when leaving the app, or a phone call, ended the recording early. Nothing of it is kept.
 	///
-	/// `The recording stopped when you left the app. Start again when you’re ready.`
+	/// `The recording was interrupted. Start again when you’re ready.`
 	fn capture_interrupted(&self) -> &'static str;
 	/// Shown when a recording stopped itself at the maximum length.
 	///
@@ -7399,7 +7399,7 @@ impl Messages for En {
 		"This phone couldn't vouch for the capture"
 	}
 	fn capture_interrupted(&self) -> &'static str {
-		"The recording stopped when you left the app. Start again when you’re ready."
+		"The recording was interrupted. Start again when you’re ready."
 	}
 	fn capture_limit_reached(&self, limit: &str) -> String {
 		format!("Stopped at the {limit} limit")
