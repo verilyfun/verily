@@ -270,7 +270,9 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 	let is_creator = action.creator_id == viewer.uuid();
 	let held = is_action_safety_held(cx.db(), &action.id.to_string()).await?;
-	if !is_creator && (held || action.status == name(&ActionDefinitionStatus::Draft)) {
+	if action.status == name(&ActionDefinitionStatus::Private)
+		|| (!is_creator && (held || action.status == name(&ActionDefinitionStatus::Draft)))
+	{
 		return Err(rpc::Error::not_found("notFound"));
 	}
 	let requirements = requirements(&action)?;
@@ -367,6 +369,7 @@ pub async fn get_draft(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Draf
 			ActionDefinitionStatus::Active => DraftStatus::Live,
 			ActionDefinitionStatus::Paused => DraftStatus::Paused,
 			ActionDefinitionStatus::Completed => DraftStatus::Completed,
+			ActionDefinitionStatus::Private => return Err(rpc::Error::not_found("notFound")),
 		},
 		title: action.title,
 		summary: action.description,
@@ -395,8 +398,9 @@ pub async fn get_draft(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Draf
 pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 	let creator = me(cx.context())?;
 	let backend = backend(cx.context())?;
+	let private = name(&ActionDefinitionStatus::Private);
 	let actions = ActionRow::query()
-		.filter(|row| row.creator_id.eq(creator.uuid()))
+		.filter(|row| row.creator_id.eq(creator.uuid()) & row.status.ne(private))
 		.order_by(|row| row.updated_at.desc())
 		.limit(200)
 		.all(cx.db())
@@ -959,7 +963,9 @@ pub(super) async fn owned_action(
 ) -> Result<ActionRow, rpc::Error> {
 	ActionRow::query()
 		.filter(|row| {
-			row.id.eq(Id::<ActionRow>::from_uuid(action_id)) & row.creator_id.eq(creator.uuid())
+			row.id.eq(Id::<ActionRow>::from_uuid(action_id))
+				& row.creator_id.eq(creator.uuid())
+				& row.status.ne(name(&ActionDefinitionStatus::Private))
 		})
 		.first(connection)
 		.await
@@ -996,6 +1002,21 @@ pub(super) async fn place_for(
 /// Published, inside its open and close times, and not yet full.
 pub(super) fn is_open(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
 	availability(action, now) == ActionAvailability::Open
+}
+
+/// Whether an attempt that already began may still send proof. The action
+/// behind an App's request takes proof only this way, so nobody else joins it.
+pub(super) fn accepts_proof(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
+	is_open(action, now)
+		|| (action.status == name(&ActionDefinitionStatus::Private) && within_limits(action, now))
+}
+
+fn within_limits(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
+	action.opens_at.is_none_or(|opens| opens <= now)
+		&& action.closes_at.is_none_or(|closes| closes > now)
+		&& action
+			.max_verified_completions
+			.is_none_or(|limit| action.verified_completions < limit)
 }
 
 /// Whether the action can be started, or the most lasting reason it can't. A

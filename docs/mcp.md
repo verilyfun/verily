@@ -68,7 +68,8 @@ Tell the agent what you want done, for example:
 8. The agent calls `get_my_request`, sees what happened and tells you the
    action's link to share.
 
-An action without a reward is live as soon as you confirm it.
+An action without a reward is published as soon as you confirm it. If it has an
+opening time, people can start it from then on.
 
 An agent learns all of this from the server itself. The guide is sent with the
 connection, and is also there as the `create_a_rewarded_action` prompt and the
