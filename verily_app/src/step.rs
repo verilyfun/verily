@@ -4,11 +4,14 @@
 use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
+use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::View;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_shared::ActionMovementKind;
 
+use crate::camera::CameraChoice;
 use crate::chrome;
+use crate::host::Camera;
 use crate::host::coaching::Target;
 use crate::l10n::use_l10n;
 use crate::live::motion_target;
@@ -116,7 +119,11 @@ pub(crate) fn placement(kind: ActionMovementKind) -> &'static str {
 /// The step on the capture screen. Its heading already says that this is
 /// proof, and Start works without these lines, so a failed load says nothing.
 #[component]
-pub(crate) fn Step(attempt_id: String, requirement_id: String) -> Element {
+pub(crate) fn Step(
+	attempt_id: String,
+	requirement_id: String,
+	camera: RwSignal<Option<Camera>>,
+) -> Element {
 	let step = use_rpc_query(move || GetProofStep {
 		attempt_id: attempt_id.clone(),
 		requirement_id: requirement_id.clone(),
@@ -132,4 +139,5 @@ pub(crate) fn Step(attempt_id: String, requirement_id: String) -> Element {
 		.children(words.goal.map(chrome::Body))
 		.children(words.instructions.into_iter().map(chrome::Body))
 		.children(Fragment::new().with(words.placement.map(chrome::Muted)))
+		.child(CameraChoice(proof, camera))
 }

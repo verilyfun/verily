@@ -1843,6 +1843,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Record audio`
 	fn capture_audio_title(&self) -> &'static str;
+	/// A choice before taking a photo or filming: the camera on the back of the phone.
+	///
+	/// `Back camera`
+	fn capture_camera_back(&self) -> &'static str;
+	/// A choice before taking a photo or filming: the camera beside the screen.
+	///
+	/// `Front camera`
+	fn capture_camera_front(&self) -> &'static str;
 	/// Explains how to turn camera access back on.
 	///
 	/// `Allow camera access for Verily in your phone's settings. Proof can only be captured live, here in the app.`
@@ -1895,10 +1903,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{elapsed} of {limit}`
 	fn capture_elapsed(&self, elapsed: &str, limit: &str) -> String;
-	/// Tooltip of the button that switches between front and back cameras.
-	///
-	/// `Switch camera`
-	fn capture_flip_camera(&self) -> &'static str;
 	/// Explains the device check in plain words.
 	///
 	/// `This action needs proof from a phone that can confirm it captured it live. Try again, or use another phone.`
@@ -7894,6 +7898,12 @@ impl Messages for En {
 	fn capture_audio_title(&self) -> &'static str {
 		"Record audio"
 	}
+	fn capture_camera_back(&self) -> &'static str {
+		"Back camera"
+	}
+	fn capture_camera_front(&self) -> &'static str {
+		"Front camera"
+	}
 	fn capture_camera_permission_body(&self) -> &'static str {
 		"Allow camera access for Verily in your phone's settings. Proof can only be captured live, here in the app."
 	}
@@ -7936,9 +7946,6 @@ impl Messages for En {
 	}
 	fn capture_elapsed(&self, elapsed: &str, limit: &str) -> String {
 		format!("{elapsed} of {limit}")
-	}
-	fn capture_flip_camera(&self) -> &'static str {
-		"Switch camera"
 	}
 	fn capture_integrity_body(&self) -> &'static str {
 		"This action needs proof from a phone that can confirm it captured it live. Try again, or use another phone."
