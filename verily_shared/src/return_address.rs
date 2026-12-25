@@ -31,7 +31,10 @@ pub fn phones_open(address: &str) -> bool {
 		return false;
 	};
 	let path = target.split('?').next().unwrap_or_default();
+	// Android compares an address with its normalized form, which has no empty
+	// parts.
 	if path.is_empty()
+		|| path.get(1..).is_some_and(|rest| rest.contains("//"))
 		|| path.split('/').any(|part| {
 			matches!(
 				part.to_ascii_lowercase().replace("%2e", ".").as_str(),
@@ -91,6 +94,7 @@ mod tests {
 			"com.example.app://callback",
 			"com.example.app:/callback?x=1",
 			"com.example.my-app://return.here/now",
+			"https://partner.example/cb?next=https://a.example//x",
 		] {
 			assert!(phones_open(address), "{address}");
 		}
@@ -102,6 +106,7 @@ mod tests {
 			"com.example.app://Callback",
 			"com.example.app://@callback",
 			"com.example.app:///callback",
+			"com.example.app://callback//done",
 			"Com.example.app://callback",
 			"com.apple.settings://open",
 			"com.android.system://open",
@@ -117,6 +122,8 @@ mod tests {
 			"https://a.example/%0d",
 			"https://a.example/%5c",
 			"https://a.example/%2e./cb",
+			"https://a.example//cb",
+			"https://a.example/cb//",
 			"https://a.example/cb#x",
 		] {
 			assert!(!phones_open(address), "{address}");

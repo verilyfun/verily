@@ -249,7 +249,9 @@ Content-Type: application/json
 - Attempt and payout events go to the creator's App only for a participant who
   linked their account to it before it happened. If they unlink, or the App is
   revoked, events still waiting are dropped.
-- A new event is sent within a minute.
+- A new event is sent within a minute. Events can arrive out of order, so
+  compare `createdAt`. When an appeal changes an outcome while the old event
+  still waits for the App, only the new one is sent.
 - A 2xx answer within 10 seconds delivers the event; response bodies are
   ignored. Anything else is retried with the same body and id, 30 s doubling
   to at most 2 hours, up to 12 attempts. Deduplicate on `id`. A revoked App
@@ -300,12 +302,14 @@ else from the server, so a forged link can only point at a real request.
 
 - Combinations are checked: `place` is required for `location`; `content`,
   `shareEvidence`, and `spokenWord` are refused for `location`, and
-  `spokenWord` for `photo`. Unknown fields, nulls, and wrong types return 422
-  with the field named; an unregistered redirect returns 422
+  `spokenWord` for `photo`. Nulls and wrong types return 422 with the field
+  named, and an unknown field returns 422 with the fields that are accepted; an
+  unregistered redirect returns 422
   `redirect_uri_not_registered`.
 - The redirect must be one that iPhone and Android will open: an `https` page on
   a public host, or an App's own reverse-domain scheme with at least three
-  parts, such as `com.example.app://done`. Any other address gets the same 422,
+  parts, such as `com.example.app://done`. Its path can't contain `//`, which
+  Android refuses. Any other address gets the same 422,
   even when it is registered, because the person could not get back to the App.
 - The answer is 201
   `{"requestId","url":"https://verily.fun/r/<id>","appUrl":"verily://r/<id>","status":"open","expiresAt"}`.
@@ -318,7 +322,9 @@ else from the server, so a forged link can only point at a real request.
 - For a media request with a place, the Verily app submits the location
   first; otherwise the attempt can finish before the place is known and the
   receipt says `notChecked`.
-- Expiry applies to open requests and to accepted ones with no proof yet.
+- Expiry applies to open requests and to accepted ones with no proof yet, and
+  the App hears about it within about a minute. If the App is revoked, a
+  person who had accepted can't record anything more for it.
   Proof that arrived in time settles through verification. The Verily app
   shows how many minutes are left.
 - The person comes back to `redirectUri` with `request_id`, `state` when it was

@@ -46,6 +46,7 @@ use leptoskit_db::Db;
 use leptoskit_db::DbError;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Tx;
 use leptoskit_rpc as rpc;
 use rand::Rng as _;
 use serde::Deserialize;
@@ -645,10 +646,20 @@ async fn post_link_exchange(
 			Ok(response) => return Json(response).into_response(),
 			Err(error) if error.is_contended() => {}
 			Err(error) if error.status() < 500 => return invalid_grant(),
+			Err(rpc::Error::Retry(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
 			Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
 		}
 	}
 	StatusCode::SERVICE_UNAVAILABLE.into_response()
+}
+
+/// Begins the transaction that answers an App. An App may try again when the
+/// database can't be reached.
+async fn begin(db: &Db) -> rpc::Result<Tx> {
+	db.begin_serializable().await.map_err(|error| match error {
+		DbError::Connection(_) if !error.is_contended() => rpc::Error::retry("databaseUnavailable"),
+		error => error.into(),
+	})
 }
 
 async fn exchange_grant(
@@ -657,7 +668,7 @@ async fn exchange_grant(
 	headers: &HeaderMap,
 	body: &LinkExchangeBody,
 ) -> rpc::Result<serde_json::Value> {
-	let tx = db.begin_serializable().await?;
+	let tx = begin(db).await?;
 	let code_hash = hex_lower(&Sha256::digest(body.code.as_bytes()));
 	let invalid = || rpc::Error::invalid("invalid_grant");
 	let code = VerilyAppLinkCodeRow::query()
