@@ -514,6 +514,7 @@ mod tests {
 			change: None,
 			action_id: None,
 			outcome: None,
+			reward_ended: false,
 			created_at_unix: 0,
 			expires_at_unix,
 		};

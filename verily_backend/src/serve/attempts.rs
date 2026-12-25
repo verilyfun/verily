@@ -310,6 +310,7 @@ fn window_view(
 			.then(|| recording_limits(requirement)),
 		motion: rule.and_then(phone_motion),
 		motion_duration_ms: rule.map(motion_duration_ms),
+		motion_rule: rule,
 		attempt_id: attempt.to_string(),
 		requirement_id: requirement.id.to_string(),
 		challenge,
@@ -2276,7 +2277,8 @@ fn proof_decision(
 	}
 	let proof = media_proof(requirement);
 	let decided = match backend.verification.assess_media(&proof) {
-		verily_verification::openrouter::Outcome::Decided(assessment) => assessment.decision,
+		verily_verification::openrouter::Outcome::Decided(assessment)
+		| verily_verification::openrouter::Outcome::Unanswered { assessment, .. } => assessment.decision,
 		verily_verification::openrouter::Outcome::Unreadable { .. } => {
 			verily_verification::council::manual_review()
 		}

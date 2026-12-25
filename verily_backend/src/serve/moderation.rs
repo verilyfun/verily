@@ -413,7 +413,7 @@ fn eligible_rejection(rejection: &EvidenceDecision, attempt: &Attempt) -> bool {
 			.reviewed_by
 			.is_some_and(|actor| actor != attempt.participant_id),
 		(
-			"openrouter-single-model" | "openrouter-model-council",
+			"openrouter-single-model" | "openrouter-model-council" | "cloud-ai-media",
 			"media_requirements_not_met"
 			| "media_council_requirements_not_met"
 			| "spoken_challenge_not_heard",
