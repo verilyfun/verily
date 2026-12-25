@@ -3482,7 +3482,7 @@
       }
     }
   },
-  "captureInterrupted": "The recording stopped when you left the app. Start again when you’re ready.",
+  "captureInterrupted": "The recording was interrupted. Start again when you’re ready.",
   "@captureInterrupted": {
     "description": "Shown after Stop when leaving the app, or a phone call, ended the recording early. Nothing of it is kept."
   },
