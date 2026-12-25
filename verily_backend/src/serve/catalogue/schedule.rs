@@ -12,7 +12,7 @@ use verily_shared::RewardPoolStatus;
 use verily_shared::RewardTermsDraft;
 use verily_shared::Timestamp;
 
-pub(super) fn read(action: &ActionOpportunity) -> DraftSchedule {
+pub(crate) fn read(action: &ActionOpportunity) -> DraftSchedule {
 	let mut schedule = DraftSchedule {
 		recurrence: match action.recurrence {
 			ActionRecurrence::Once => DraftRecurrence::Once,

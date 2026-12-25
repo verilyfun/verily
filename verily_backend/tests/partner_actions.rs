@@ -36,6 +36,7 @@ use verily_app::ops::CreateApp;
 use verily_app::ops::GetDraft;
 use verily_app::ops::PauseAction;
 use verily_app::ops::PrepareRewardFunding;
+use verily_app::ops::PublishAction;
 use verily_app::ops::RevokeAppKey;
 use verily_app::ops::SaveAction;
 use verily_app::ops::UpdateApp;
@@ -1022,6 +1023,70 @@ async fn a_reward_locks_its_draft_and_goes_live_only_once_funded() {
 	)
 	.await;
 	assert_eq!(live["status"], "active");
+}
+
+/// A published action can't get a new reward, so going live without the one it
+/// was given is for its creator to decide.
+#[tokio::test]
+async fn a_draft_whose_reward_has_ended_is_left_to_its_creator() {
+	for (status, remaining) in [
+		("ended", Duration::days(8)),
+		("closed", Duration::days(8)),
+		// Nobody ended this one. Only its date has passed.
+		("funded", -Duration::minutes(1)),
+	] {
+		let world = world().await;
+		let owner = world.person("owner@example.test").await;
+		let app = register(&world, &owner, "gym").await;
+		let id = id_of(&create(&world, &app, &sit_ups()).await);
+		add_reward(&world, &owner, &id).await;
+		RewardPoolRow::update()
+			.set(|row| row.status, status.to_owned())
+			.set(|row| row.expires_at, Utc::now() + remaining)
+			.run(&world.db.system("let the draft's reward end"))
+			.await
+			.unwrap();
+		let standing = async || {
+			let row = stored(&world, &id).await;
+			let written = (row.status, row.revision, row.published_at, row.updated_at);
+			(written, pool(&world, &owner, &id).await)
+		};
+		let before = standing().await;
+
+		let message = refused(
+			change(&world, &app, &id, "publish", 2).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+			"reward_ended",
+		)
+		.await;
+		assert!(message.contains("creator"), "{message}");
+		assert_eq!(standing().await, before, "{status}");
+
+		let request = PublishAction {
+			action_id: id.clone(),
+			revision: 2,
+			with_reward: false,
+		};
+		let outcome = world.call(&owner.identity, request).await.unwrap();
+		assert!(outcome.is_live(), "{status}");
+
+		// Once it's live, its reward is no reason to refuse the App anything.
+		let mut answers = Vec::new();
+		for (verb, revision) in [("publish", 2), ("pause", 3), ("publish", 3)] {
+			let response = change(&world, &app, &id, verb, revision).await;
+			let answer = action(response, StatusCode::OK).await;
+			answers.push((answer["status"].clone(), answer["revision"].clone()));
+		}
+		assert_eq!(
+			answers,
+			[
+				(json!("active"), json!(3)),
+				(json!("paused"), json!(3)),
+				(json!("active"), json!(4)),
+			],
+			"{status}"
+		);
+	}
 }
 
 #[tokio::test]
