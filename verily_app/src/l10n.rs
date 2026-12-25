@@ -2655,6 +2655,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Clear {label}`
 	fn editor_date_clear(&self, label: &str) -> String;
+	/// Validation for one date field.
+	///
+	/// `That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.`
+	fn editor_date_invalid(&self) -> &'static str;
 	/// Label of the action description field.
 	///
 	/// `What people do`
@@ -2679,10 +2683,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Fill this in.`
 	fn editor_field_required(&self) -> &'static str;
-	/// Shown when saving finds invalid fields.
+	/// Says beside Save and Publish where to look. Up to three fields are all named; past that, fields holds only the first.
 	///
-	/// `A few fields need a look before saving.`
-	fn editor_fix_errors(&self) -> &'static str;
+	/// `{count, plural, =1{One thing to fix: {fields}.} =2{Two things to fix: {fields}.} =3{Three things to fix: {fields}.} other{{count} things to fix, starting with {fields}.}}`
+	fn editor_fix_errors(&self, count: i64, fields: &str) -> String;
+	/// Names a field that every proof has, in editorFixErrors. The proof is its heading, such as 'Take a photo'.
+	///
+	/// `{field} under “{proof}”`
+	fn editor_fix_in_proof(&self, field: &str, proof: &str) -> String;
+	/// Adds the next field to the list in editorFixErrors.
+	///
+	/// `{fields}, {next}`
+	fn editor_fix_list(&self, fields: &str, next: &str) -> String;
 	/// Button that funds the reward and then publishes.
 	///
 	/// `Fund and publish`
@@ -3003,6 +3015,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `How many`
 	fn editor_movement_target_label(&self) -> &'static str;
+	/// Validation for a repetition target nobody could reach before the recording ends.
+	///
+	/// `{max, plural, =1{Only 1 fits in the longest time you allow.} other{Only {max} fit in the longest time you allow.}}`
+	fn editor_movement_target_too_many(&self, max: i64) -> String;
 	/// Breadcrumb under the new-action title.
 	///
 	/// `A place, a proof, and an optional reward`
@@ -3087,6 +3103,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `What people do for it`
 	fn editor_proof_instructions_label(&self) -> &'static str;
+	/// Shown under the proof choices when the server refuses one without saying which.
+	///
+	/// `Something about the proof can't be saved. Check each choice below.`
+	fn editor_proof_invalid(&self) -> &'static str;
 	/// Shown when five proofs already exist.
 	///
 	/// `An action can ask for five proofs at most.`
@@ -3261,7 +3281,7 @@ pub trait Messages: Send + Sync {
 	fn editor_remove_target(&self) -> &'static str;
 	/// Validation for the payout amount.
 	///
-	/// `Enter an amount above zero with at most 6 decimal places.`
+	/// `Enter an amount above zero, such as 0.5, with at most 6 decimal places.`
 	fn editor_reward_amount_invalid(&self) -> &'static str;
 	/// Label of the payout amount field.
 	///
@@ -3431,10 +3451,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading templates…`
 	fn editor_templates_loading(&self) -> &'static str;
+	/// Validation for text past its limit: how much to take out.
+	///
+	/// `{count, plural, =1{Too long by 1 character.} other{Too long by {count} characters.}}`
+	fn editor_text_too_long(&self, count: i64) -> String;
 	/// Helper for the time zone field.
 	///
 	/// `An IANA name, such as Europe/London or America/New_York.`
 	fn editor_time_zone_help(&self) -> &'static str;
+	/// Validation for the time zone. editorTimeZoneHelp is still shown under it.
+	///
+	/// `That isn't a time zone we know.`
+	fn editor_time_zone_invalid(&self) -> &'static str;
 	/// Label of the time zone field.
 	///
 	/// `Time zone for daily resets`
@@ -4921,7 +4949,7 @@ pub trait Messages: Send + Sync {
 	fn proof_reason_location_not_precise(&self) -> &'static str;
 	/// Public reason location_too_old.
 	///
-	/// `Your location was too old by the time it arrived. Try again.`
+	/// `Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic.`
 	fn proof_reason_location_too_old(&self) -> &'static str;
 	/// Public reason proof_missing.
 	///
@@ -8019,6 +8047,9 @@ impl Messages for En {
 	fn editor_date_clear(&self, label: &str) -> String {
 		format!("Clear {label}")
 	}
+	fn editor_date_invalid(&self) -> &'static str {
+		"That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM."
+	}
 	fn editor_description_label(&self) -> &'static str {
 		"What people do"
 	}
@@ -8037,8 +8068,22 @@ impl Messages for En {
 	fn editor_field_required(&self) -> &'static str {
 		"Fill this in."
 	}
-	fn editor_fix_errors(&self) -> &'static str {
-		"A few fields need a look before saving."
+	fn editor_fix_errors(&self, count: i64, fields: &str) -> String {
+		if count == 1 {
+			format!("One thing to fix: {fields}.")
+		} else if count == 2 {
+			format!("Two things to fix: {fields}.")
+		} else if count == 3 {
+			format!("Three things to fix: {fields}.")
+		} else {
+			format!("{count} things to fix, starting with {fields}.")
+		}
+	}
+	fn editor_fix_in_proof(&self, field: &str, proof: &str) -> String {
+		format!("{field} under “{proof}”")
+	}
+	fn editor_fix_list(&self, fields: &str, next: &str) -> String {
+		format!("{fields}, {next}")
 	}
 	fn editor_fund_and_publish(&self) -> &'static str {
 		"Fund and publish"
@@ -8280,6 +8325,13 @@ impl Messages for En {
 	fn editor_movement_target_label(&self) -> &'static str {
 		"How many"
 	}
+	fn editor_movement_target_too_many(&self, max: i64) -> String {
+		if max == 1 {
+			"Only 1 fits in the longest time you allow.".to_owned()
+		} else {
+			format!("Only {max} fit in the longest time you allow.")
+		}
+	}
 	fn editor_new_subtitle(&self) -> &'static str {
 		"A place, a proof, and an optional reward"
 	}
@@ -8342,6 +8394,9 @@ impl Messages for En {
 	}
 	fn editor_proof_instructions_label(&self) -> &'static str {
 		"What people do for it"
+	}
+	fn editor_proof_invalid(&self) -> &'static str {
+		"Something about the proof can't be saved. Check each choice below."
 	}
 	fn editor_proof_max_reached(&self) -> &'static str {
 		"An action can ask for five proofs at most."
@@ -8477,7 +8532,7 @@ impl Messages for En {
 		"Remove the rep target"
 	}
 	fn editor_reward_amount_invalid(&self) -> &'static str {
-		"Enter an amount above zero with at most 6 decimal places."
+		"Enter an amount above zero, such as 0.5, with at most 6 decimal places."
 	}
 	fn editor_reward_amount_label(&self) -> &'static str {
 		"Per completion (USDC)"
@@ -8605,8 +8660,18 @@ impl Messages for En {
 	fn editor_templates_loading(&self) -> &'static str {
 		"Loading templates…"
 	}
+	fn editor_text_too_long(&self, count: i64) -> String {
+		if count == 1 {
+			"Too long by 1 character.".to_owned()
+		} else {
+			format!("Too long by {count} characters.")
+		}
+	}
 	fn editor_time_zone_help(&self) -> &'static str {
 		"An IANA name, such as Europe/London or America/New_York."
+	}
+	fn editor_time_zone_invalid(&self) -> &'static str {
+		"That isn't a time zone we know."
 	}
 	fn editor_time_zone_label(&self) -> &'static str {
 		"Time zone for daily resets"
@@ -9817,7 +9882,7 @@ impl Messages for En {
 		"Your location wasn't precise enough. Step outside or near a window and try again."
 	}
 	fn proof_reason_location_too_old(&self) -> &'static str {
-		"Your location was too old by the time it arrived. Try again."
+		"Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic."
 	}
 	fn proof_reason_missing(&self) -> &'static str {
 		"Some proof is still missing. Finish every step first."

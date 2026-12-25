@@ -251,6 +251,11 @@ ink and set its label in paper. Use soft lavender for secondary actions and
 filters. Role cards and chips use their wash without a border. Give text
 fields a single fine keyline.
 
+When a field needs fixing, say how right under it in ink at label weight, with
+a small doodled arrow hooking up to the field. Draw a text field's keyline in
+ink too. Leave clearly more room below the words than above, so they never
+read as the next field's label.
+
 ### Place sheet
 
 A sketched map with the pin in place green and the radius as a hatched sage
