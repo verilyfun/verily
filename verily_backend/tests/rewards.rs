@@ -121,6 +121,7 @@ async fn funded_draft(
 			PrepareRewardFunding {
 				action_id: saved.id.clone(),
 				creator_wallet: wallet.to_string(),
+				revision: saved.revision,
 			},
 		)
 		.await
@@ -490,6 +491,7 @@ async fn awaiting_action(world: &World, who: &Person, title: &str) -> String {
 			PrepareRewardFunding {
 				action_id: saved.id.clone(),
 				creator_wallet: Address::from_bytes(WALLET).to_string(),
+				revision: saved.revision,
 			},
 		)
 		.await
@@ -509,6 +511,8 @@ async fn an_account_stays_open_until_its_reward_is_out_of_escrow() {
 			&ada.identity,
 			PublishAction {
 				action_id: action.clone(),
+				revision: 1,
+				with_reward: true,
 			},
 		)
 		.await
@@ -1026,6 +1030,7 @@ async fn schedules_round_trip_on_create_edit_and_legacy_saves() {
 			PrepareRewardFunding {
 				action_id: draft.id.clone().unwrap(),
 				creator_wallet: Address::from_bytes(WALLET).to_string(),
+				revision: draft.revision.unwrap(),
 			},
 		)
 		.await
@@ -1118,6 +1123,89 @@ async fn a_forged_editable_state_cannot_change_a_funded_pool() {
 	assert_eq!(reload(&world, &ada, &id).await, original);
 }
 
+#[tokio::test]
+async fn a_draft_confirmed_with_a_reward_never_goes_live_without_it() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	for early in [true, false] {
+		let (id, ..) = funded_action(&world, &ada, "Find the oak").await;
+		let publish = async |with_reward| {
+			let request = PublishAction {
+				action_id: id.clone(),
+				revision: 1,
+				with_reward,
+			};
+			world.call(&ada.identity, request).await
+		};
+		let shown = reload(&world, &ada, &id).await;
+		assert_eq!(shown.schedule.unwrap().funding, DraftFunding::Locked);
+		// She confirmed an action that pays nothing, and this one would pay.
+		assert_conflict(publish(false).await, "revisionConflict");
+
+		if early {
+			end_reward(&world, &ada, &id).await;
+		} else {
+			change_pool(&world, &id, |pool| {
+				pool.expires_at = Utc::now() - Duration::seconds(1);
+			})
+			.await;
+		}
+		assert_invalid(publish(true).await, "poolEnded");
+		let refused = reload(&world, &ada, &id).await;
+		assert_eq!(refused.status, DraftStatus::Draft);
+		assert_eq!(refused.revision, Some(1));
+		assert_eq!(refused.schedule.unwrap().funding, DraftFunding::Ended);
+
+		// She knows now, and may still want the action. Once it's live, its
+		// reward is no news to a repeated request.
+		for with_reward in [false, true] {
+			let live = publish(with_reward).await.unwrap();
+			assert!(live.is_live());
+			assert!(!live.rewarded && !live.funded);
+		}
+		// Pausing and resuming asks nothing about a reward that has ended.
+		for (paused, status) in [(true, DraftStatus::Paused), (false, DraftStatus::Live)] {
+			let action_id = id.clone();
+			let request = PauseAction { action_id, paused };
+			world.call(&ada.identity, request).await.unwrap();
+			assert_eq!(reload(&world, &ada, &id).await.status, status);
+		}
+	}
+}
+
+#[tokio::test]
+async fn funding_never_starts_for_terms_the_creator_did_not_see() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let draft = rewarded_draft("Find the oak");
+	let saved = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap();
+	let mut elsewhere = reload(&world, &ada, &saved.id).await;
+	"9".clone_into(&mut elsewhere.reward_amount);
+	let newer = world
+		.call(&ada.identity, SaveAction { draft: elsewhere })
+		.await
+		.unwrap();
+	let before = pool_row(&world, &saved.id).await;
+	let prepare = async |revision| {
+		let request = PrepareRewardFunding {
+			action_id: saved.id.clone(),
+			creator_wallet: Address::from_bytes(WALLET).to_string(),
+			revision,
+		};
+		world.call(&ada.identity, request).await
+	};
+	assert_conflict(prepare(saved.revision).await, "revisionConflict");
+	let after = pool_row(&world, &saved.id).await;
+	assert_eq!(after.status, "draft");
+	assert_eq!(after.escrow_address, None);
+	assert_eq!(after.updated_at, before.updated_at);
+	let plan = prepare(newer.revision).await.unwrap();
+	assert_eq!(plan.amount_per_payout, 9_000_000);
+}
+
 /// Publishes a funded action by `creator` that asks for `proofs`.
 async fn live_action(world: &World, creator: &Person, proofs: Vec<ProofKind>) -> String {
 	let mut draft = rewarded_draft("Find the old oak");
@@ -1130,6 +1218,8 @@ async fn live_action(world: &World, creator: &Person, proofs: Vec<ProofKind>) ->
 			&creator.identity,
 			PublishAction {
 				action_id: id.clone(),
+				revision: 1,
+				with_reward: true,
 			},
 		)
 		.await
@@ -1391,7 +1481,7 @@ async fn an_expired_reward_is_not_offered_and_stays_locked_for_its_creator() {
 	assert!(mine[0].live && !mine[0].rewarded && !mine[0].funded);
 	let draft = reload(&world, &ada, &action).await;
 	assert_eq!(draft.reward_amount, "2.5");
-	assert_eq!(draft.schedule.unwrap().funding, DraftFunding::Locked);
+	assert_eq!(draft.schedule.unwrap().funding, DraftFunding::Ended);
 	let pool = world
 		.call(
 			&ada.identity,
@@ -1439,12 +1529,13 @@ async fn reward_state(world: &World, creator: &Person, action: &str) -> (bool, b
 async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
-	let publish = async |action: &str| {
-		let action_id = action.to_owned();
-		world
-			.call(&ada.identity, PublishAction { action_id })
-			.await
-			.unwrap()
+	let publish = async |action: &str, revision| {
+		let request = PublishAction {
+			action_id: action.to_owned(),
+			revision,
+			with_reward: false,
+		};
+		world.call(&ada.identity, request).await.unwrap()
 	};
 	let pause = async |action: &str, paused| {
 		let action_id = action.to_owned();
@@ -1473,12 +1564,13 @@ async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow(
 			PrepareRewardFunding {
 				action_id: draft.clone(),
 				creator_wallet: Address::from_bytes(WALLET).to_string(),
+				revision: 1,
 			},
 		)
 		.await
 		.unwrap();
 	assert_eq!(reward_state(&world, &ada, &draft).await, needs_funding);
-	let refused = publish(&draft).await;
+	let refused = publish(&draft, 1).await;
 	assert!(!refused.published && !refused.is_live());
 	assert_eq!((refused.rewarded, refused.funded), needs_funding);
 
@@ -1488,7 +1580,7 @@ async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow(
 		let offered = (true, true);
 		assert_eq!(reward_state(&world, &ada, &action).await, offered);
 		assert_eq!(pause(&action, true).await, offered);
-		let live = publish(&action).await;
+		let live = publish(&action, 2).await;
 		assert!(live.is_live());
 		assert_eq!((live.rewarded, live.funded), offered);
 
@@ -1504,7 +1596,7 @@ async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow(
 		assert_eq!(reward_state(&world, &ada, &action).await, over, "{early}");
 		assert_eq!(pause(&action, true).await, over);
 		// The action goes live again without a reward, and says that it did.
-		let live = publish(&action).await;
+		let live = publish(&action, 3).await;
 		assert!(live.is_live());
 		assert_eq!((live.rewarded, live.funded), over);
 	}
@@ -1995,6 +2087,8 @@ async fn a_draft_reports_where_the_action_stands_at_every_step() {
 			&ada.identity,
 			PublishAction {
 				action_id: id.clone(),
+				revision: 1,
+				with_reward: false,
 			},
 		)
 		.await
@@ -2051,6 +2145,8 @@ async fn a_forged_status_neither_publishes_a_draft_nor_reopens_a_live_action() {
 			&ada.identity,
 			PublishAction {
 				action_id: id.clone(),
+				revision: 2,
+				with_reward: false,
 			},
 		)
 		.await

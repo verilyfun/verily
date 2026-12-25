@@ -127,7 +127,7 @@ sequenceDiagram
   actor P as Participant
 
   C->>App: Add a reward to the action
-  App->>API: prepareRewardFunding(actionId)
+  App->>API: prepareRewardFunding(actionId, revision)
   API-->>App: unsigned OpenEscrow transaction
   App->>Chain: sign and send with the creator's wallet
   App->>API: confirmRewardFunding(actionId, signature)
@@ -151,6 +151,8 @@ sequenceDiagram
 - **Funding is verified from chain state, never from the client.** The
   server derives the escrow address itself and checks every field against the
   pool row before the action can publish.
+- **The terms are the ones the creator saw.** The app names the version of the
+  draft it shows, and the server prepares no transaction for any other.
 - **Payout indexes are assigned in the database** in the same transaction that
   completes the attempt, under the pool row lock, so two completions can never
   take the same index, no account exceeds `maxWinsPerAccount`, and a retried

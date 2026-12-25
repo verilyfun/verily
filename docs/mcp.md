@@ -82,6 +82,7 @@ connection, and is also there as the `create_a_rewarded_action` prompt and the
 | Create an action or a draft                    | The agent prepares it, your phone confirms |
 | Edit a draft                                   | The agent prepares it, your phone confirms |
 | Publish a draft                                | The agent prepares it, your phone confirms |
+| Publish a draft whose reward has ended         | Only you, in Verily, without the reward    |
 | Pause or resume an action                      | The agent prepares it, your phone confirms |
 | Read, check, list, or withdraw its own request | The agent alone                            |
 | Fund a reward, link a wallet                   | Only you, in Verily on Android for now     |
@@ -91,8 +92,9 @@ connection, and is also there as the `create_a_rewarded_action` prompt and the
 | Take part in an action                         | Only you, live on your phone               |
 
 A request waits for 24 hours. One agent can have 5 waiting, and all your
-agents together can make 20 an hour. If the action changed after the agent
-read it, confirming changes nothing and the request is marked `outdated`.
+agents together can make 20 an hour. If the action changed or its reward ended
+after the agent read it, confirming changes nothing and the request is marked
+`outdated`.
 
 You can also find waiting requests under **Settings → Waiting for you**. A
 signed-in browser can show or decline one but can't confirm it, so an agent
