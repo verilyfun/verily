@@ -1,5 +1,6 @@
 import AVFoundation
 import LeptosKitBridge
+import os
 
 /// AVCaptureMovieFileOutput writes a QuickTime container. Keep the original
 /// bytes and report their actual MIME type, including for a stop at a limit.
@@ -7,24 +8,26 @@ final class MovieRecording: NSObject, AVCaptureFileOutputRecordingDelegate, Send
     let file = CaptureFile(url: FileManager.default.temporaryDirectory
         .appendingPathComponent("\(UUID().uuidString).mov"))
     private static let limits = [AVError.maximumDurationReached, AVError.maximumFileSizeReached].map(\.rawValue)
+    private let limit = OSAllocatedUnfairLock(initialState: false)
     private let seconds: UInt32
     private let audio: Bool
     private let started: @MainActor @Sendable () -> Void
-    private let reachedLimit: @MainActor @Sendable () -> Void
     private let finished: @MainActor @Sendable (Result<CameraResult, PluginError>) -> Void
 
     init(
         seconds: UInt32, audio: Bool,
         started: @escaping @MainActor @Sendable () -> Void,
-        reachedLimit: @escaping @MainActor @Sendable () -> Void,
         finished: @escaping @MainActor @Sendable (Result<CameraResult, PluginError>) -> Void
     ) {
         self.seconds = seconds
         self.audio = audio
         self.started = started
-        self.reachedLimit = reachedLimit
         self.finished = finished
     }
+
+    /// Whether the movie ended by itself and is complete. AVFoundation says so on
+    /// a queue of its own, and a call can come in before the main queue runs.
+    var reachedLimit: Bool { limit.withLock { $0 } }
 
     func fileOutput(
         _ output: AVCaptureFileOutput, didStartRecordingTo url: URL, from connections: [AVCaptureConnection]
@@ -42,9 +45,8 @@ final class MovieRecording: NSObject, AVCaptureFileOutputRecordingDelegate, Send
             DispatchQueue.main.async { self.finished(.failure(.native)) }
             return
         }
+        if error != nil { limit.withLock { $0 = true } }
         Task {
-            // Reading the file takes a moment, and a call can come in meanwhile.
-            if error != nil { await reachedLimit() }
             do {
                 guard url == file.url else { throw PluginError.native }
                 let asset = AVURLAsset(url: url)

@@ -92,6 +92,9 @@ enum CameraResult: Sendable {
 
 @MainActor
 protocol CameraDriver: AnyObject {
+    /// Whether the movie ended by itself, at its longest or its largest. From
+    /// then on it needs neither the screen nor the camera.
+    var reachedLimit: Bool { get }
     func open(_ request: CameraRequest, operation: CameraOperation)
     func stopRecording()
     func close()
@@ -119,9 +122,6 @@ final class CameraOperation {
     private var phase = Phase.idle
     /// Whether something else took the camera before Stop asked for the movie.
     private(set) var lostRecording = false
-    /// Whether the movie ended by itself, at its longest or its largest. From
-    /// then on it needs neither the screen nor the camera.
-    private(set) var reachedLimit = false
     /// By when the app has asked for the movie, counted from its first frame.
     private var deadline = ContinuousClock.now
 
@@ -203,17 +203,9 @@ final class CameraOperation {
         max(.seconds(30), now.duration(to: deadline))
     }
 
-    /// The movie ended by itself. Its file is still to be read.
-    func reachLimit() {
-        switch phase {
-        case .recording, .stopping: reachedLimit = true
-        default: break
-        }
-    }
-
     func finish(_ result: CameraResult) {
         switch (phase, result) {
-        case (.recording, .media) where reachedLimit:
+        case (.recording, .media) where driver.reachedLimit:
             phase = .ready(result)
             expire(after: Self.keepFinished(until: deadline, now: ContinuousClock.now))
         case (.stopping, .media), (.opening(.photo), .media), (.opening(.scan), .code):
@@ -225,9 +217,9 @@ final class CameraOperation {
     }
 
     /// Something else took the screen or the camera. A movie that had already
-    /// ended by itself is kept.
+    /// ended by itself is kept, even while its file is still to be read.
     func interrupt(_ error: PluginError) {
-        if !reachedLimit { fail(error) }
+        if !driver.reachedLimit { fail(error) }
     }
 
     func fail(_ error: PluginError) {
