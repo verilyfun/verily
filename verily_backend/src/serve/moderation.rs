@@ -1,4 +1,4 @@
-//! Content moderation, appeal resolution, and inference budget reservations.
+//! Content moderation and appeal resolution.
 
 use std::collections::HashSet;
 
@@ -48,18 +48,13 @@ use crate::schema::AppealResolutionRow;
 use crate::schema::Attempt;
 use crate::schema::Evidence;
 use crate::schema::EvidenceDecision;
-use crate::schema::InferenceReservationRow;
 use crate::schema::ModerationAuditRow;
 use crate::schema::ModerationCaseRow;
 use crate::schema::NewAppealResolutionRow;
-use crate::schema::NewInferenceReservationRow;
 use crate::schema::NewModerationAuditRow;
 use crate::schema::NewModerationCaseRow;
 use crate::schema::Reviewer;
 use crate::schema::VerilyAppRow;
-
-/// Default daily inference budget cap in micro-USD (\$25 / day).
-const DEFAULT_DAILY_BUDGET_MICRO_USD: i64 = 25_000_000;
 
 /// Checks whether an action is currently hidden by an active moderation hold.
 pub async fn is_action_safety_held(
@@ -114,39 +109,6 @@ pub(super) async fn held_targets(
 		.filter(holds)
 		.map(|case| case.target_id)
 		.collect())
-}
-
-/// Reserves budget for one outbound AI verification call; returns `false` if
-/// the daily inference cap would be exceeded.
-pub async fn reserve_inference_call(
-	connection: &impl Connection,
-	model_id: &str,
-	estimated_micro_usd: i64,
-	daily_budget_micro_usd: Option<i64>,
-) -> Result<bool, rpc::Error> {
-	let cap = daily_budget_micro_usd.unwrap_or(DEFAULT_DAILY_BUDGET_MICRO_USD);
-	let since = Utc::now() - Duration::hours(24);
-	let recent = InferenceReservationRow::query()
-		.filter(|row| row.created_at.gte(since))
-		.all(connection)
-		.await
-		.map_err(db)?;
-	let spent: i64 = recent
-		.iter()
-		.map(|r| r.settled_micro_usd.unwrap_or(r.estimated_micro_usd))
-		.sum();
-	if spent.saturating_add(estimated_micro_usd) > cap {
-		return Ok(false);
-	}
-	NewInferenceReservationRow {
-		model_id: model_id.to_owned(),
-		estimated_micro_usd,
-		settled_micro_usd: None,
-	}
-	.insert(connection)
-	.await
-	.map_err(db)?;
-	Ok(true)
 }
 
 /// Participant's own appeals.

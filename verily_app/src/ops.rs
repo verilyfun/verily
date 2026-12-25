@@ -114,9 +114,9 @@ pub async fn list_templates(
 }
 
 /// Generates an editable draft suggestion from a creator's plain-language idea.
-#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+#[leptoskit::rpc::action(crate = "leptoskit::rpc")]
 pub async fn draft_action_from_prompt(
-	cx: &leptoskit::rpc::MutationCx,
+	cx: &leptoskit::rpc::ActionCx,
 	prompt: String,
 ) -> leptoskit::rpc::Result<ActionDraftSuggestion> {
 	verily_backend::serve::draft_action_from_prompt(cx, prompt).await

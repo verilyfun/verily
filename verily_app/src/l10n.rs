@@ -2663,6 +2663,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `What people do`
 	fn editor_description_label(&self) -> &'static str;
+	/// The account asked for as many AI drafts as one day allows.
+	///
+	/// `You’ve used today’s drafts. Try again tomorrow or start from a template.`
+	fn editor_draft_allowance_used(&self) -> &'static str;
 	/// An automatic draft was unavailable or could not be used.
 	///
 	/// `We couldn’t draft that action. Try rewording it or start from a template.`
@@ -2671,6 +2675,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Draft ready. Check every field before you save.`
 	fn editor_draft_ready(&self) -> &'static str;
+	/// The idea looked like instructions for the AI model instead of an action.
+	///
+	/// `We can’t draft from that text. Describe the action in your own words.`
+	fn editor_draft_refused(&self) -> &'static str;
+	/// AI drafting is switched off or can't be reached.
+	///
+	/// `Drafting isn’t available right now. Start from a template instead.`
+	fn editor_draft_unavailable(&self) -> &'static str;
+	/// The account already has as many AI drafts running as it may.
+	///
+	/// `Your other drafts are still being written. Let one finish first.`
+	fn editor_drafts_running(&self) -> &'static str;
 	/// Breadcrumb under the edit-action title while the action is still a draft.
 	///
 	/// `Only you can see this until you publish. After that, its details can't change.`
@@ -8193,11 +8209,23 @@ impl Messages for En {
 	fn editor_description_label(&self) -> &'static str {
 		"What people do"
 	}
+	fn editor_draft_allowance_used(&self) -> &'static str {
+		"You’ve used today’s drafts. Try again tomorrow or start from a template."
+	}
 	fn editor_draft_failed(&self) -> &'static str {
 		"We couldn’t draft that action. Try rewording it or start from a template."
 	}
 	fn editor_draft_ready(&self) -> &'static str {
 		"Draft ready. Check every field before you save."
+	}
+	fn editor_draft_refused(&self) -> &'static str {
+		"We can’t draft from that text. Describe the action in your own words."
+	}
+	fn editor_draft_unavailable(&self) -> &'static str {
+		"Drafting isn’t available right now. Start from a template instead."
+	}
+	fn editor_drafts_running(&self) -> &'static str {
+		"Your other drafts are still being written. Let one finish first."
 	}
 	fn editor_edit_subtitle(&self) -> &'static str {
 		"Only you can see this until you publish. After that, its details can't change."
