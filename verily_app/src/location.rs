@@ -34,6 +34,12 @@ pub struct Fix {
 pub enum LocationFault {
 	/// This device has no location source.
 	Unavailable,
+	/// Location is off for the whole phone.
+	#[cfg_attr(
+		not(feature = "native"),
+		allow(dead_code, reason = "a browser can't tell")
+	)]
+	Off,
 	/// The person, or the device's settings, said no.
 	Denied,
 	/// Only an approximate position was shared where an exact one is needed.
@@ -53,6 +59,7 @@ impl LocationFault {
 	pub fn message(self, l10n: &L10n) -> &'static str {
 		match self {
 			Self::Unavailable => l10n.location_unavailable(),
+			Self::Off => l10n.do_nearby_services_off_body(),
 			Self::Denied => l10n.location_denied(),
 			Self::Approximate => l10n.location_approximate(),
 			Self::NotFound => l10n.location_not_found(),
@@ -194,6 +201,8 @@ mod access {
 
 	pub(super) fn fault(error: Error) -> LocationFault {
 		match error {
+			// Every phone has a location source, so someone turned it off.
+			Error::Unavailable if crate::host::HAS_SETTINGS => LocationFault::Off,
 			Error::Unavailable => LocationFault::Unavailable,
 			Error::PermissionDenied => LocationFault::Denied,
 			_ => LocationFault::NotFound,
@@ -215,7 +224,7 @@ mod access {
 	{
 		let permission = match current {
 			Ok(known) if answered(known, precise) => known,
-			Err(Error::Unavailable) => return Err(LocationFault::Unavailable),
+			Err(error @ Error::Unavailable) => return Err(fault(error)),
 			_ => request(precise).await.map_err(fault)?,
 		};
 		match (permission.status, permission.accuracy) {

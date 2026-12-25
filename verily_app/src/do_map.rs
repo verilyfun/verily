@@ -638,6 +638,7 @@ mod tests {
 		for (fault, settings) in [
 			(LocationFault::Denied, true),
 			(LocationFault::NotFound, false),
+			(LocationFault::Off, false),
 		] {
 			crate::test_runtime::install();
 			let owner = Owner::new();
