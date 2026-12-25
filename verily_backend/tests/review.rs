@@ -20,6 +20,7 @@ use verily_api::AttemptStatus;
 use verily_api::PayoutStatus;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
+use verily_api::ProofReason;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CanReview;
@@ -598,11 +599,11 @@ async fn a_rejection_can_be_appealed_once_by_its_participant() {
 		)
 		.await
 		.unwrap();
-	assert_eq!(status(&world, &ada).await, AttemptStatus::Rejected);
-	assert_eq!(
-		world.call(&ada.identity, ListMyAttempts {}).await.unwrap()[0].appeal,
-		AppealStatus::Available
-	);
+	let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+	assert_eq!(mine[0].status, AttemptStatus::Rejected);
+	assert_eq!(mine[0].appeal, AppealStatus::Available);
+	// The reviewer's own note stays with the reviewers.
+	assert_eq!(mine[0].reason, Some(ProofReason::NotShown));
 	assert!(
 		world
 			.call(&ada.identity, ListMyPayouts {})
@@ -721,6 +722,8 @@ async fn a_person_accepting_valuable_proof_leaves_only_the_wallet_to_link() {
 	assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
 	let payouts = world.call(&ada.identity, ListMyPayouts {}).await.unwrap();
 	assert_eq!(payouts[0].status, PayoutStatus::AwaitingWallet);
+	let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+	assert_eq!(payouts[0].attempt_id.as_ref(), Some(&mine[0].id));
 	assert_eq!(sweep(&world).await, 0);
 	let wallet = link(&world, &ada, 7).await;
 	let row = RewardPayoutRow::query()

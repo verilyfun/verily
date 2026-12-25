@@ -31,6 +31,7 @@ use leptoskit_router::Route;
 use verily_ink::sketches;
 use verily_shared::Timestamp;
 
+use crate::attempt;
 use crate::availability;
 use crate::chrome;
 use crate::escrow;
@@ -40,8 +41,10 @@ use crate::model::ActionAvailability;
 use crate::model::ActionDetail;
 use crate::model::ActionUptake;
 use crate::model::AttemptOpened;
+use crate::model::AttemptStatus;
 use crate::model::ProofKind;
 use crate::model::ProofNeed;
+use crate::model::WinLimit;
 use crate::ops::BeginAttempt;
 use crate::ops::GetAction;
 use crate::routes::Capture;
@@ -164,11 +167,16 @@ fn page(
 					if availability::state(&item) == ActionAvailability::NotYetOpen {
 						said.set(Some(l10n.action_open_now().to_owned()));
 					}
+					let label = if item.mine.is_some() {
+						l10n.me_attempt_continue()
+					} else {
+						l10n.action_start()
+					};
 					let start = if starting.get() {
-						chrome::Waiting(l10n.action_start(), true)
+						chrome::Waiting(label, true)
 					} else {
 						chrome::Primary::builder()
-							.label(l10n.action_start())
+							.label(label)
 							.disabled(blocked.is_some())
 							.on_press(move || {
 								if starting.get_untracked() {
@@ -192,11 +200,23 @@ fn page(
 							said.get()
 						}
 					});
-					details(item, now, &edit, reward, Start(status, start))
+					let footer = if is_finished(&item) {
+						let again = attempt::dated(item.again_at.as_deref(), &l10n);
+						Start(again.map(|date| l10n.action_again_at(&date)), None)
+					} else {
+						Start(status, Some(start))
+					};
+					details(item, now, &edit, reward, footer)
 				},
 			)
 			.class(theme::PANE),
 		)
+}
+
+/// Whether the person has nothing left to do here in this period.
+fn is_finished(item: &ActionDetail) -> bool {
+	let mine = item.mine.as_ref();
+	mine.is_some_and(|mine| mine.status != AttemptStatus::CollectingEvidence)
 }
 
 /// What to call when an answer arrives. It asks the server again once the
@@ -262,6 +282,11 @@ fn details(
 ) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
+	let finished = item
+		.mine
+		.clone()
+		.filter(|_| is_finished(&item))
+		.map(|mine| attempt::Finished(mine, navigation.clone()));
 	let creator_panel = item.viewer_is_creator.then(|| {
 		CreatorPanel(
 			item.id.clone(),
@@ -310,7 +335,11 @@ fn details(
 	let requirements = chrome::Card(
 		seed + 11,
 		Fragment::new()
-			.with(chrome::Title(l10n.action_proof_heading()))
+			.with(chrome::Title(if item.mine.is_some() {
+				l10n.action_your_proof()
+			} else {
+				l10n.action_proof_heading()
+			}))
 			.with(
 				View()
 					.role(AriaRole::List)
@@ -336,6 +365,7 @@ fn details(
 							theme::COLUMN
 						))
 						.child(chrome::Heading(item.title, creator).class("max-sm:gap-1"))
+						.children(finished)
 						.children(creator_panel)
 						.children(decisions)
 						.children(creator_reward)
@@ -370,6 +400,7 @@ fn details(
 						item.reward_label,
 						item.funded,
 						item.payouts_remaining,
+						item.win_limit,
 						seed + 13,
 					)
 				}))
@@ -381,7 +412,7 @@ fn details(
 /// above it. The line is there while it is empty, because a screen reader only
 /// speaks up when a line it already knows changes.
 #[component]
-fn Start(status: Option<String>, button: Element) -> Element {
+fn Start(status: Option<String>, button: Option<Element>) -> Element {
 	View()
 		.class("w-full")
 		.child(
@@ -390,7 +421,7 @@ fn Start(status: Option<String>, button: Element) -> Element {
 				.role(AriaRole::Status)
 				.children(status.map(|status| chrome::Body(status).class("pb-2"))),
 		)
-		.child(button)
+		.children(button)
 }
 
 /// Tells the creator what they are looking at and how it's going, with the way
@@ -560,7 +591,13 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 		} else {
 			"max-[360px]:grow max-[360px]:basis-28"
 		})
-		.child(
+		.child(if proof.sent {
+			View()
+				.class("shrink-0")
+				.role(AriaRole::Img)
+				.aria_label(l10n.action_proof_state_sent())
+				.child(sketches::tick(chrome::seed_for(&proof.id)))
+		} else {
 			View()
 				.class(format!(
 					"shrink-0 min-w-7 min-h-7 rounded-full items-center justify-center {}",
@@ -570,8 +607,8 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 					"{} {}",
 					theme::NUMERAL,
 					theme::ink()
-				))),
-		)
+				)))
+		})
 		.child(
 			View()
 				.class("flex-1 min-w-0")
@@ -583,7 +620,13 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 
 /// Only show an amount in escrow when the action has a funded reward.
 #[component]
-fn Reward(label: String, funded: bool, remaining: Option<i64>, seed: i64) -> Element {
+fn Reward(
+	label: String,
+	funded: bool,
+	remaining: Option<i64>,
+	limit: Option<WinLimit>,
+	seed: i64,
+) -> Element {
 	let l10n = use_l10n();
 	if !funded || label.trim().is_empty() {
 		return chrome::Card(
@@ -598,6 +641,13 @@ fn Reward(label: String, funded: bool, remaining: Option<i64>, seed: i64) -> Ele
 		_ => l10n.action_reward_count_unknown().to_owned(),
 	};
 	let exhausted = remaining == Some(0);
+	let limit = limit.map(|limit| {
+		if limit.won >= limit.most {
+			l10n.action_reward_cap_reached().to_owned()
+		} else {
+			l10n.action_reward_per_person(limit.most)
+		}
+	});
 	let amount = if exhausted {
 		label
 	} else {
@@ -619,7 +669,8 @@ fn Reward(label: String, funded: bool, remaining: Option<i64>, seed: i64) -> Ele
 								theme::NUMERAL,
 								theme::ink()
 							)))
-							.child(chrome::Label(availability)),
+							.child(chrome::Label(availability))
+							.children(limit.filter(|_| !exhausted).map(chrome::Label)),
 					),
 			)
 			.with((!exhausted).then(|| chrome::Label(l10n.action_funded_proof_check()))),
@@ -636,19 +687,23 @@ mod tests {
 	use leptoskit::remember::ScreenState;
 	use leptoskit::rpc::client::Args;
 	use leptoskit_testing::{Finder, WidgetTester};
-	use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+	use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 	use std::sync::{Arc, Mutex};
 	use std::time::Duration;
 
+	use crate::model::AppealStatus;
+	use crate::model::AttemptRow;
 	use crate::model::DraftRecurrence;
 	use crate::model::ModerationCaseRow;
 	use crate::model::PayoutsTaken;
+	use crate::model::ProofReason;
 	use crate::model::RewardAmount;
 	use crate::model::RewardEscrowStage;
 	use crate::model::RewardEscrowView;
 	use crate::ops::GetRewardEscrow;
 	use crate::ops::ListMyModerationCases;
 	use crate::partner_test::ButtonState;
+	use crate::partner_test::button;
 
 	fn action() -> ActionDetail {
 		ActionDetail {
@@ -666,6 +721,7 @@ mod tests {
 					title: "Photo".into(),
 					live: true,
 					instructions: None,
+					sent: false,
 				},
 				ProofNeed {
 					id: "place".into(),
@@ -673,6 +729,7 @@ mod tests {
 					title: " Be there ".into(),
 					live: true,
 					instructions: None,
+					sent: false,
 				},
 			],
 			rewarded: true,
@@ -686,6 +743,9 @@ mod tests {
 			closes_at: None,
 			recurrence: Some(DraftRecurrence::Once),
 			uptake: None,
+			win_limit: None,
+			mine: None,
+			again_at: None,
 		}
 	}
 
@@ -838,6 +898,7 @@ mod tests {
 			kind: ProofKind::Note,
 			live: false,
 			instructions: None,
+			sent: false,
 		});
 		let (mut ui, _) = screen(item);
 		ui.resize(390.0, 844.0).unwrap();
@@ -1151,6 +1212,7 @@ mod tests {
 			title: "Trail club".into(),
 			live: false,
 			instructions: None,
+			sent: false,
 		};
 		for (availability, creator, proof, reason) in [
 			(
@@ -1714,32 +1776,36 @@ mod tests {
 		asked: Arc<Mutex<Vec<i64>>>,
 		down: Arc<AtomicBool>,
 		/// How many seconds the phone's clock is ahead of the server's.
-		fast: Arc<AtomicI64>,
+		fast: Arc<AtomicU64>,
 	}
 
 	impl Dated {
 		/// Opens the page when the phone, `fast` seconds ahead, shows `at`.
-		fn open(at: &str, fast: i64) -> Self {
+		fn open(at: &str, fast: u64) -> Self {
+			Self::serving(at, fast, |now| ActionDetail {
+				availability: Some(if now >= time(CLOSES) {
+					ActionAvailability::Closed
+				} else if now >= time(OPENS) {
+					ActionAvailability::Open
+				} else {
+					ActionAvailability::NotYetOpen
+				}),
+				opens_at: Some(OPENS.into()),
+				closes_at: Some(CLOSES.into()),
+				..action()
+			})
+		}
+
+		/// The same for a server that says what `answer` does at its own time.
+		fn serving(at: &str, fast: u64, answer: fn(Timestamp) -> ActionDetail) -> Self {
 			crate::test_runtime::set_clock(time(at).timestamp_millis());
 			let asked = Arc::new(Mutex::new(Vec::new()));
 			let down = Arc::new(AtomicBool::new(false));
-			let fast = Arc::new(AtomicI64::new(fast));
+			let fast = Arc::new(AtomicU64::new(fast));
 			let ahead = fast.clone();
 			let current = move || {
-				let now = leptoskit::query::now_ms() / 1000;
-				let now = i64::try_from(now).unwrap() - ahead.load(Ordering::SeqCst);
-				ActionDetail {
-					availability: Some(if now >= time(CLOSES).timestamp() {
-						ActionAvailability::Closed
-					} else if now >= time(OPENS).timestamp() {
-						ActionAvailability::Open
-					} else {
-						ActionAvailability::NotYetOpen
-					}),
-					opens_at: Some(OPENS.into()),
-					closes_at: Some(CLOSES.into()),
-					..action()
-				}
+				let ahead = Duration::from_secs(ahead.load(Ordering::SeqCst));
+				answer(availability::now() - ahead)
 			};
 			let first = current();
 			let (requests, broken) = (asked.clone(), down.clone());
@@ -1876,6 +1942,143 @@ mod tests {
 		page.pass(5);
 		assert_eq!(page.asked().len(), 1);
 		assert!(page.start().0);
+	}
+
+	#[test]
+	fn proof_that_is_being_checked_shows_its_answer_by_itself() {
+		let mut page = Dated::serving(OPENS, 0, |now| {
+			let checked = now >= time("2026-12-24T09:00:12Z");
+			ActionDetail {
+				mine: Some(AttemptRow {
+					reason: checked.then_some(ProofReason::OutsideArea),
+					..mine(if checked {
+						AttemptStatus::Rejected
+					} else {
+						AttemptStatus::Verifying
+					})
+				}),
+				..action()
+			}
+		});
+		page.ui.find(&Finder::text("Checking your proof")).unwrap();
+		page.pass(10);
+		assert_eq!(page.asked(), [5, 10]);
+		let why = "Your phone put you outside this action's area.";
+		assert!(!page.ui.tree().contains(why));
+		page.pass(5);
+		page.ui.find(&Finder::text(why)).unwrap();
+		// That is the last word on it.
+		page.pass(60 * 60);
+		assert_eq!(page.asked(), [5, 10, 15]);
+	}
+
+	#[test]
+	fn a_daily_action_can_be_started_again_once_the_next_day_begins() {
+		const NEXT_DAY: &str = "2026-12-25T00:00:00Z";
+		let mut page = Dated::serving("2026-12-24T23:59:30Z", 0, |now| {
+			let today = now < time(NEXT_DAY);
+			ActionDetail {
+				recurrence: Some(DraftRecurrence::Daily),
+				closes_at: Some("2026-12-31T00:00:00Z".into()),
+				mine: today.then(|| mine(AttemptStatus::PendingReview)),
+				again_at: today.then(|| NEXT_DAY.into()),
+				..action()
+			}
+		});
+		assert_eq!(
+			status(&page.ui),
+			"You can do it again from 25 December, 00:00 UTC"
+		);
+		assert!(page.ui.find_all(&button("Start")).is_empty());
+		page.pass(30);
+		assert!(enabled(&page.ui));
+		assert!(page.ui.find_all(&Finder::test_id("own-attempt")).is_empty());
+	}
+
+	/// The person's own attempt, in `status`.
+	fn mine(status: AttemptStatus) -> AttemptRow {
+		AttemptRow {
+			id: "walk".into(),
+			action_id: Some("river".into()),
+			action_title: action().title,
+			status,
+			appeal: AppealStatus::Unavailable,
+			started_at: Some(OPENS.into()),
+			reason: None,
+			no_reward: None,
+		}
+	}
+
+	#[test]
+	fn an_unfinished_attempt_ticks_what_is_sent_and_carries_on() {
+		let mut item = action();
+		item.proofs[0].sent = true;
+		item.mine = Some(mine(AttemptStatus::CollectingEvidence));
+		let (ui, _) = screen(item);
+		ui.find(&Finder::text("Your proof")).unwrap();
+		let ticks = ui.find_all(&Finder::aria_role(AriaRole::Img, "Sent"));
+		assert_eq!(ticks.len(), 1);
+		let first = ui.find(&Finder::text("Photo")).unwrap().frame;
+		let tick = ticks[0].frame;
+		assert!(tick.x + tick.width <= first.x && tick.y <= first.y + first.height);
+		// The step that is left keeps its number.
+		assert!(ui.find_all(&Finder::text("1")).is_empty());
+		ui.find(&Finder::text("2")).unwrap();
+		let carry_on = ui.find(&button("Carry on")).unwrap();
+		assert!(carry_on.props.enabled.unwrap_or(true));
+		assert!(ui.find_all(&button("Start")).is_empty());
+		assert!(ui.find_all(&Finder::test_id("own-attempt")).is_empty());
+	}
+
+	#[test]
+	fn a_finished_attempt_stands_on_the_page_and_cannot_be_started() {
+		for (status, words) in [
+			(AttemptStatus::Verifying, "Checking your proof"),
+			(AttemptStatus::PendingReview, "With a reviewer"),
+			(AttemptStatus::Verified, "Verified"),
+			(AttemptStatus::Rejected, "Not accepted"),
+			(AttemptStatus::CapacityReached, "This action is full"),
+		] {
+			let mut item = action();
+			for proof in &mut item.proofs {
+				proof.sent = true;
+			}
+			item.mine = Some(mine(status));
+			let (mut ui, _) = screen(item);
+			ui.resize(390.0, 1600.0).unwrap();
+			ui.pump();
+			ui.find(&Finder::test_id("own-attempt")).unwrap();
+			assert!(ui.tree().contains(words), "{status:?}: {}", ui.tree());
+			for label in ["Start", "Carry on"] {
+				assert!(ui.find_all(&button(label)).is_empty(), "{status:?}");
+			}
+			assert!(
+				ui.find_all(&Finder::test_id("action-start-reason"))
+					.is_empty()
+			);
+		}
+	}
+
+	#[test]
+	fn the_reward_says_how_often_one_person_can_win_it() {
+		for (won, most, words) in [
+			(0, 1, "One reward per person"),
+			(1, 3, "Up to 3 per person"),
+			(3, 3, "You've earned the most this action allows"),
+		] {
+			let mut item = action();
+			item.win_limit = Some(WinLimit { won, most });
+			let (mut ui, _) = screen(item.clone());
+			ui.resize(390.0, 1600.0).unwrap();
+			ui.pump();
+			ui.find(&Finder::text(words)).unwrap();
+			// Nobody can win it any more, so the limit doesn't matter.
+			item.payouts_remaining = Some(0);
+			let (mut ui, _) = screen(item);
+			ui.resize(390.0, 1600.0).unwrap();
+			ui.pump();
+			assert!(!ui.tree().contains(words), "{words}");
+		}
 	}
 
 	/// The page of an open action whose server takes three seconds to start it.

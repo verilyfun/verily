@@ -14,6 +14,8 @@ use verily_shared::Timestamp;
 use crate::l10n::L10n;
 use crate::model::ActionAvailability;
 use crate::model::ActionDetail;
+use crate::model::AttemptRow;
+use crate::model::AttemptStatus;
 use crate::model::DraftRecurrence;
 use crate::model::ProofKind;
 
@@ -21,6 +23,8 @@ use crate::model::ProofKind;
 /// same way.
 pub(crate) const SOONEST: Duration = Duration::from_secs(1);
 const LATEST: Duration = Duration::from_mins(1);
+/// How often to ask about proof that is being checked.
+const CHECKING: Duration = Duration::from_secs(5);
 
 /// The phone's clock.
 pub(crate) fn now() -> Timestamp {
@@ -43,23 +47,30 @@ pub(crate) fn state(item: &ActionDetail) -> ActionAvailability {
 	})
 }
 
-/// How long until the server should be asked again because the action was due
-/// to open or close, or nothing when no date will change its state.
+/// How long until the server should be asked again, because the action was due
+/// to open or close, or the person's proof is being checked. Nothing when only
+/// something unforeseen will change the answer.
 ///
 /// The phone's clock can be fast, and a question can fail. The longer the last
 /// one came after the date without an answer that moves on, the longer the
 /// next one waits.
 pub(crate) fn ask_again_in(known: &QueryState<ActionDetail, FnError>) -> Option<Duration> {
 	let item = known.data.as_ref()?;
+	let now = now();
+	let meta = &known.meta;
+	let asked = time(meta.data_updated_at.max(meta.error_updated_at)?);
+	let being_checked = |mine: &AttemptRow| mine.status == AttemptStatus::Verifying;
+	if item.mine.as_ref().is_some_and(being_checked) {
+		return Some((asked + CHECKING - now).to_std().unwrap_or_default());
+	}
 	let due = match state(item) {
 		ActionAvailability::NotYetOpen => &item.opens_at,
+		// It closes later than that, or there would be no next time.
+		ActionAvailability::Open if item.again_at.is_some() => &item.again_at,
 		ActionAvailability::Open => &item.closes_at,
 		_ => return None,
 	};
 	let due = due.as_deref()?.parse::<Timestamp>().ok()?;
-	let now = now();
-	let meta = &known.meta;
-	let asked = time(meta.data_updated_at.max(meta.error_updated_at)?);
 	let next = match (asked - due).to_std() {
 		// Unless the clock was set back, and the last question is in the future.
 		Ok(late) if asked <= now => asked + late.clamp(SOONEST, LATEST),
@@ -186,6 +197,9 @@ mod tests {
 			closes_at: None,
 			recurrence: Some(DraftRecurrence::Once),
 			uptake: None,
+			win_limit: None,
+			mine: None,
+			again_at: None,
 		}
 	}
 
@@ -340,6 +354,7 @@ mod tests {
 			title: "Trail club".into(),
 			live: false,
 			instructions: None,
+			sent: false,
 		}];
 		assert_eq!(said(&action).0, None);
 		action.viewer_is_creator = true;
