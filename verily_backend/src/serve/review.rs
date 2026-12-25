@@ -287,7 +287,7 @@ async fn undecided_proof(
 		.await
 		.map_err(db)?;
 	let mut undecided = Vec::new();
-	for evidence in evidence {
+	for evidence in evidence.into_iter().filter(|row| !row.is_set_aside()) {
 		if let Some(decision) = decision_history(evidence.id)
 			.first(connection)
 			.await

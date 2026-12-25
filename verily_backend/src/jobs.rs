@@ -90,12 +90,13 @@ use replayed::Replayed;
 /// Stored proof is deleted this long after it came in, unless somebody still
 /// needs it.
 pub(crate) const STANDARD_EVIDENCE_RETENTION_DAYS: i64 = 7;
-/// The longest an open appeal or an unfinished attempt can keep it.
+/// The longest an appeal can keep it once it is open, and an unfinished attempt
+/// once it came in.
 const LONGEST_EVIDENCE_RETENTION_DAYS: i64 = 30;
 /// Proof the retention sweep reads at once.
 const RETENTION_PAGE: u64 = 100;
-/// Proof one retention sweep deletes, so that a long backlog can't hold up the
-/// rest of the maintenance.
+/// Proof one retention sweep deletes or fails to delete, so that neither a long
+/// backlog nor a storage outage can hold up the rest of the maintenance.
 const PURGED_AT_ONCE: usize = 500;
 /// A request an agent made is deleted 30 days after its time to confirm ran out.
 const AGENT_REQUEST_RETENTION_DAYS: i64 = 30;
@@ -1351,10 +1352,11 @@ pub async fn run_evidence_retention_sweep_at(
 	let db = &db.system("verily evidence retention sweep");
 	let cutoff = now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS);
 	let mut purged = 0;
+	let mut tried = 0;
 	let mut after = None;
 	// Page by page, because proof that is still needed stays in the list and
 	// would otherwise hide everything newer.
-	while purged < PURGED_AT_ONCE {
+	loop {
 		let page = Evidence::query()
 			.filter(|e| {
 				let stored = e.submitted_at.lt(cutoff)
@@ -1377,14 +1379,18 @@ pub async fn run_evidence_retention_sweep_at(
 		};
 		after = Some((last.submitted_at, last.id));
 		for mut evidence in page {
+			if !may_go(db, &mut evidence, now).await? {
+				continue;
+			}
 			let (Some(path), Some(version)) =
 				(&evidence.storage_path, &evidence.storage_version_id)
 			else {
 				continue;
 			};
-			if still_needed(db, &evidence, now).await? {
-				continue;
+			if tried == PURGED_AT_ONCE {
+				return Ok(purged);
 			}
+			tried += 1;
 			match backend.0.evidence_store.delete_version(path, version).await {
 				Ok(()) | Err(StorageError::NotFound) => {
 					evidence.storage_path = None;
@@ -1401,31 +1407,29 @@ pub async fn run_evidence_retention_sweep_at(
 	Ok(purged)
 }
 
-/// Whether somebody still has to see this proof, a week after it came in.
-async fn still_needed(
+/// Whether nobody has to see this proof any more, a week after it came in. An
+/// unfinished attempt is asked for it again before this says yes.
+async fn may_go(
 	db: &Db,
-	evidence: &Evidence,
+	evidence: &mut Evidence,
 	now: chrono::DateTime<Utc>,
 ) -> Result<bool, DbError> {
-	let recent = evidence.submitted_at >= now - Duration::days(LONGEST_EVIDENCE_RETENTION_DAYS);
-	let attempt = Attempt::query()
-		.filter(|a| a.id.eq(evidence.attempt_id))
-		.first(db)
-		.await?;
-	if let Some(attempt) = attempt {
-		match attempt.status.as_str() {
-			"verifying" | "pending_review" => return Ok(true),
+	if evidence.is_set_aside() {
+		return Ok(true);
+	}
+	let longest = now - Duration::days(LONGEST_EVIDENCE_RETENTION_DAYS);
+	let attempt = Attempt::get(db, evidence.attempt_id).await?;
+	match attempt.status.as_str() {
+		"verifying" | "pending_review" => return Ok(false),
+		"collecting_evidence" => {
 			// The person may still send the rest, unless the action is over.
-			"collecting_evidence" => {
-				return Ok(recent
-					&& ActionRow::query()
-						.filter(|a| a.id.eq(attempt.action_id))
-						.first(db)
-						.await?
-						.is_some_and(|action| !crate::serve::is_over(&action, now)));
+			let action = ActionRow::get(db, attempt.action_id).await?;
+			if evidence.submitted_at >= longest && !crate::serve::is_over(&action, now) {
+				return Ok(false);
 			}
-			_ => {}
+			return set_aside(db, evidence, now).await;
 		}
+		_ => {}
 	}
 	// A large payout waits for a reviewer, who has to see the proof first.
 	let payout = RewardPayoutRow::query()
@@ -1435,13 +1439,84 @@ async fn still_needed(
 	if let Some(payout) = payout
 		&& verily_rewards::store::waits_for_review(db, &payout, now).await?
 	{
-		return Ok(true);
+		return Ok(false);
 	}
-	Ok(recent
-		&& Appeal::query()
-			.filter(|appeal| appeal.attempt_id.eq(evidence.attempt_id) & appeal.status.eq("open"))
-			.exists(db)
-			.await?)
+	// Nobody can accept an appeal without seeing the proof, so it stays for as
+	// long as a refusal is new, however late it came.
+	let appeal = Appeal::query()
+		.filter(|appeal| appeal.attempt_id.eq(evidence.attempt_id))
+		.first(db)
+		.await?;
+	Ok(match appeal {
+		Some(appeal) => appeal.status != "open" || appeal.created_at < longest,
+		None => {
+			attempt.status != "rejected"
+				|| decided_at(db, &attempt).await?
+					< now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS)
+		}
+	})
+}
+
+/// When the last decision on the attempt's proof was made, or the attempt was
+/// first settled if that came later.
+async fn decided_at(db: &Db, attempt: &Attempt) -> Result<chrono::DateTime<Utc>, DbError> {
+	let last = Statement::new(
+		"SELECT d.created_at FROM evidence_decisions d
+		 JOIN evidence e ON e.id = d.evidence_id
+		 WHERE e.attempt_id = $1 ORDER BY d.created_at DESC LIMIT 1",
+		vec![Value::Uuid(attempt.id.uuid())],
+	)
+	.reads::<EvidenceDecision>()
+	.reads::<Evidence>()
+	.fetch(db)
+	.await?;
+	let last = match last.first().map(Vec::as_slice) {
+		Some([at]) => Some(chrono::DateTime::<Utc>::from_value(at.clone())?),
+		_ => None,
+	};
+	Ok(last.max(attempt.submitted_at).unwrap_or(attempt.updated_at))
+}
+
+/// Lets the person send this proof again, before its file goes. Otherwise they
+/// could finish the attempt, and nobody could decide it without the file.
+///
+/// The old proof keeps its digest and decisions under a key that no
+/// requirement has. The word in the recording goes with it, so a new one is
+/// issued. Answers `false`, and changes nothing, when the attempt was finished
+/// in the meantime.
+async fn set_aside(
+	db: &Db,
+	evidence: &mut Evidence,
+	now: chrono::DateTime<Utc>,
+) -> Result<bool, DbError> {
+	let key = evidence.set_aside_key(now);
+	let moved = db
+		.transaction(async |tx| {
+			crate::serve::lock_for_decision(tx, evidence).await?;
+			let attempt = Attempt::get(tx, evidence.attempt_id).await?;
+			if attempt.status != "collecting_evidence" {
+				return Ok(false);
+			}
+			Evidence::update()
+				.filter(|row| row.id.eq(evidence.id))
+				.set(|row| row.requirement_key, key.clone())
+				.run(tx)
+				.await?;
+			SpokenChallengeRow::update()
+				.filter(|row| {
+					row.attempt_id.eq(evidence.attempt_id)
+						& row.requirement_id.eq(evidence.requirement_key.clone())
+				})
+				.set(|row| row.requirement_id, key.clone())
+				.run(tx)
+				.await?;
+			Ok::<_, DbError>(true)
+		})
+		.await?;
+	if moved {
+		evidence.requirement_key = key;
+	}
+	Ok(moved)
 }
 
 /// Deletes recordings that never became proof, stored bytes first, once they
@@ -1547,8 +1622,10 @@ pub fn start_worker(db: Db, backend: BackendHandle) -> rpc::server::JobsHandle {
 mod tests {
 
 	use super::*;
+	use crate::schema::NewAppeal;
 	use crate::schema::NewAttempt;
 	use crate::schema::NewEvidence;
+	use crate::schema::NewEvidenceDecision;
 	use crate::schema::NewEvidenceVerificationJobRow;
 
 	#[tokio::test]
@@ -1791,6 +1868,93 @@ mod tests {
 		assert_eq!(sweep(6).await, 0);
 		assert_eq!(sweep(8).await, 1);
 		assert!(!is_stored(&db, second).await);
+	}
+
+	/// A reviewer may take longer than a week. Whoever is refused then still gets
+	/// a week to appeal, and the appeal a month for its answer.
+	#[tokio::test]
+	async fn a_refusal_keeps_the_proof_while_it_can_be_appealed() {
+		let (db, backend, action, person) = seeded("late refusals").await;
+		let start = Utc::now();
+		let mut attempt = sent(&db, &action, person, "once").await;
+		attempt.status = "rejected".into();
+		attempt.submitted_at = Some(start - Duration::days(60));
+		attempt.save(&db).await.unwrap();
+		let mut proof = Vec::new();
+		for key in ["first", "second"] {
+			let id = stored(&db, &backend, &attempt, key).await;
+			Evidence::update()
+				.filter(|row| row.id.eq(id))
+				.set(|row| row.submitted_at, start - Duration::days(60))
+				.run(&db)
+				.await
+				.unwrap();
+			proof.push(id);
+		}
+		// The refusal is of today, for the second proof only.
+		NewEvidenceDecision {
+			evidence_id: proof[1],
+			status: "rejected".into(),
+			verifier_type: "human-review".into(),
+			reason_code: "manual_review_rejected".into(),
+			summary: "The river isn't in it.".into(),
+			reviewed_by: None,
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		let sweep = async |days| {
+			run_evidence_retention_sweep_at(&db, &backend, start + Duration::days(days))
+				.await
+				.unwrap()
+		};
+		assert_eq!(sweep(0).await, 0);
+		assert_eq!(sweep(6).await, 0);
+		let mut appeal = NewAppeal {
+			attempt_id: attempt.id,
+			participant_id: person,
+			reason: "It is behind the boat.".into(),
+			status: "open".into(),
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		assert_eq!(sweep(29).await, 0);
+		assert!(is_stored(&db, proof[0]).await);
+		appeal.status = "upheld".into();
+		appeal.save(&db).await.unwrap();
+		assert_eq!(sweep(1).await, 2);
+
+		// Without an appeal, it goes a week after the refusal.
+		appeal.delete(&db).await.unwrap();
+		let late = stored(&db, &backend, &attempt, "third").await;
+		assert_eq!(sweep(7).await, 0);
+		assert_eq!(sweep(8).await, 1);
+		assert!(!is_stored(&db, late).await);
+	}
+
+	/// During an outage every try fails, and each one may take its time.
+	#[tokio::test]
+	async fn a_storage_outage_ends_the_sweep_too() {
+		let (db, backend, action, person) = seeded("storage outage").await;
+		let mut attempt = sent(&db, &action, person, "once").await;
+		attempt.status = "verified".into();
+		attempt.save(&db).await.unwrap();
+		for index in 0..PURGED_AT_ONCE {
+			let job = queued(&db, &attempt, &format!("refused-{index}"), 0).await;
+			Evidence::update()
+				.filter(|row| row.id.eq(job.evidence_id))
+				.set(|row| row.storage_path, Some("../refused".into()))
+				.set(|row| row.storage_version_id, Some("1".into()))
+				.run(&db)
+				.await
+				.unwrap();
+		}
+		let next = stored(&db, &backend, &attempt, "next").await;
+		let later = Utc::now() + Duration::days(8);
+		let purged = run_evidence_retention_sweep_at(&db, &backend, later).await;
+		assert_eq!(purged.unwrap(), 0);
+		assert!(is_stored(&db, next).await);
 	}
 
 	/// However many recordings wait, a worker still finds the work behind them.

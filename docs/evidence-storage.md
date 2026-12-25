@@ -105,10 +105,18 @@ needs it:
 
 - until a check or a reviewer has decided;
 - while a large payout waits for a reviewer;
-- for at most 30 days while an appeal is open;
+- for a week after the proof was refused, however late that was, so that the
+  person can appeal;
+- for at most 30 days after an appeal was opened. Nobody can accept the appeal
+  after that, only turn it down;
 - for at most 30 days while the person can still finish the attempt. Once the
   action has ended, or the App's request has, an unfinished attempt keeps
   nothing.
+
+When the file of an unfinished attempt goes, the person is asked for that proof
+again. Otherwise they could finish the attempt with the rest, and no reviewer
+could decide it. The old proof's row stays, under a key of its own, with its
+digest and decisions.
 
 `verily_backend::jobs` sweeps evidence, and recordings that never became proof,
 in bounded batches via `rpc::cron`. A recording's row goes only after every

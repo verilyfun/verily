@@ -733,7 +733,8 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
 - **Appeals** (`submit_appeal`) let a participant contest a rejection. The
   action's creator or a Verily reviewer lists and resolves them
   (`list_review_appeals`, `resolve_appeal`), and nobody decides their own. An
-  open appeal extends evidence retention up to 30 days.
+  open appeal keeps the proof for up to 30 days more, as
+  [evidence storage](evidence-storage.md#retention) says.
 - **Moderation** (`report_content`, `review_moderation_case`,
   `appeal_moderation` in `verily_backend/src/serve/moderation.rs`) takes
   reports on actions, attempts, accounts, and apps, in a fixed list of
