@@ -467,8 +467,9 @@ that could have changed that way, and records only what is certain:
 - **The app goes first.** A pool is left alone for two minutes after its creator
   asked for the transaction.
 - **When the chain doesn't answer, the run stops.** The next one starts with the
-  pools it didn't get to. A server whose rewards are off, or that hasn't verified
-  its network, asks nothing.
+  pools it didn't get to. The one it stopped at has had its turn and goes to the
+  back, so a pool that can never be read doesn't hold up the others. A server
+  whose rewards are off, or that hasn't verified its network, asks nothing.
 
 Until it has looked, a reward that ended on chain is still offered.
 

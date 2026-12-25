@@ -123,8 +123,8 @@ pub struct RewardPoolRow {
 	/// Arbiter address.
 	#[db(max_len = 64)]
 	pub arbiter_address: String,
-	/// When the chain last answered `store::watch_escrows` about the escrow. It
-	/// says whose turn it is, and nothing about the escrow.
+	/// When `store::watch_escrows` last gave this pool its turn, whether or not
+	/// the chain answered. It says who is next, and nothing about the escrow.
 	pub chain_looked_at: Option<Timestamp>,
 	/// When the row was created.
 	pub created_at: Timestamp,

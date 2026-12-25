@@ -1390,15 +1390,13 @@ async fn two_looks_store_one_answer(db: Db) {
 	assert_eq!(pool_row(&db, pool.pool_id).await.status, "funded");
 }
 
-/// The pools of `ids` the chain has answered about since they were stored.
-async fn looked_at(db: &Db, ids: &[Id<RewardPoolRow>]) -> Vec<usize> {
-	let mut seen = Vec::new();
-	for (index, id) in ids.iter().enumerate() {
-		if pool_row(db, *id).await.chain_looked_at.is_some() {
-			seen.push(index);
-		}
+/// How many pools of `ids` have had a turn since they were stored.
+async fn looked_at(db: &Db, ids: &[Id<RewardPoolRow>]) -> usize {
+	let mut looked_at = 0;
+	for id in ids {
+		looked_at += usize::from(pool_row(db, *id).await.chain_looked_at.is_some());
 	}
-	seen
+	looked_at
 }
 
 /// A look costs a read for each pool, so one run has a limit. The pools that
@@ -1422,10 +1420,10 @@ async fn every_pool_is_looked_at_in_turn() {
 	}
 	chain.answer_only(Some(50));
 	assert_eq!(watch_escrows(&db, &rewards).await.unwrap(), 50);
-	assert_eq!(looked_at(&db, &ids).await.len(), 50);
+	assert_eq!(looked_at(&db, &ids).await, 50);
 	chain.answer_only(Some(10));
 	assert_eq!(watch_escrows(&db, &rewards).await.unwrap(), 10);
-	assert_eq!(looked_at(&db, &ids).await.len(), 60);
+	assert_eq!(looked_at(&db, &ids).await, 60);
 	// All of them had their turn a moment ago.
 	assert_eq!(watch_escrows(&db, &rewards).await.unwrap(), 0);
 
@@ -1445,6 +1443,40 @@ async fn every_pool_is_looked_at_in_turn() {
 	for id in &ids {
 		assert_eq!(pool_row(&db, *id).await.status, "funded");
 	}
+}
+
+/// One escrow can never be read. It stops the run each time its turn comes, and
+/// the pools behind it still get theirs.
+#[tokio::test]
+async fn a_pool_that_cannot_be_read_does_not_hold_up_the_others() {
+	let db = testing::sqlite().await;
+	let rewards = rewards();
+	let Gateway::Planted(chain) = &rewards.gateway else {
+		panic!("the test gateway is planted");
+	};
+	let [unreadable, other] = [funded(&db, 4, 4).await, funded(&db, 4, 4).await];
+	for (pool, minutes) in [(&unreadable, 20), (&other, 10)] {
+		ended_on_chain(&db, &rewards, pool).await;
+		let mut row = pool_row(&db, pool.pool_id).await;
+		row.chain_looked_at = Some(Utc::now() - Duration::minutes(minutes));
+		row.save(&db).await.unwrap();
+	}
+	let mut before = pool_row(&db, unreadable.pool_id).await;
+	chain.never_answer(before.escrow_address.as_ref().unwrap().parse().unwrap());
+
+	assert!(matches!(
+		watch_escrows(&db, &rewards).await,
+		Err(RewardsError::Unavailable)
+	));
+	assert_eq!(pool_row(&db, other.pool_id).await.status, "funded");
+	assert_eq!(watch_escrows(&db, &rewards).await.unwrap(), 1);
+	assert_eq!(pool_row(&db, other.pool_id).await.status, "ended");
+
+	// Nothing else about the one that failed has changed.
+	let after = pool_row(&db, unreadable.pool_id).await;
+	assert!(after.chain_looked_at > before.chain_looked_at);
+	before.chain_looked_at = after.chain_looked_at;
+	assert!(after == before);
 }
 
 /// The endpoint goes down during a run. The rest is left for the next one,
@@ -1467,15 +1499,18 @@ async fn a_run_stops_when_the_chain_stops_answering() {
 		watch_escrows(&db, &rewards).await,
 		Err(RewardsError::Unavailable)
 	));
-	let seen = looked_at(&db, &ids).await;
-	assert_eq!(seen.len(), 3);
-	for (index, id) in ids.iter().enumerate() {
-		let ended = pool_row(&db, *id).await.status == "ended";
-		assert_eq!(ended, seen.contains(&index));
-	}
-	chain.answer_only(Some(2));
-	assert_eq!(watch_escrows(&db, &rewards).await.unwrap(), 2);
-	assert_eq!(looked_at(&db, &ids).await.len(), 5);
+	let ended = async || {
+		let mut ended = 0;
+		for id in &ids {
+			ended += usize::from(pool_row(&db, *id).await.status == "ended");
+		}
+		ended
+	};
+	// The fourth had its turn, and nothing came of it.
+	assert_eq!((looked_at(&db, &ids).await, ended().await), (4, 3));
+	chain.answer_only(Some(1));
+	assert_eq!(watch_escrows(&db, &rewards).await.unwrap(), 1);
+	assert_eq!((looked_at(&db, &ids).await, ended().await), (5, 4));
 }
 
 #[tokio::test]

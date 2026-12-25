@@ -2195,22 +2195,15 @@ async fn a_look_without_an_answer_leaves_the_reward_as_it_was() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
 	let action = live_action(&world, &ada, vec![ProofKind::Photo]).await;
-	let before = pool_row(&world, &action).await;
+	let mut before = pool_row(&world, &action).await;
 	planted(&world).answer_only(Some(0));
 	run_escrow_watch_sweep(&world.db, &world.backend)
 		.await
 		.unwrap();
-	assert_eq!(pool_row(&world, &action).await, before);
-	planted(&world).answer_only(None);
-	run_escrow_watch_sweep(&world.db, &world.backend)
-		.await
-		.unwrap();
 	let after = pool_row(&world, &action).await;
-	assert!(after.chain_looked_at.is_some());
-	assert_eq!(
-		(after.status, after.expires_at),
-		("funded".to_owned(), before.expires_at)
-	);
+	assert!(after.chain_looked_at.is_some(), "it had its turn");
+	before.chain_looked_at = after.chain_looked_at;
+	assert_eq!(after, before);
 }
 
 /// The end reads the pool before a reservation commits, and locks and saves it

@@ -43,14 +43,20 @@ const FUNDING_HEAD_START: Duration = Duration::minutes(2);
 /// # Errors
 ///
 /// Returns [`RewardsError::Unavailable`] when the chain doesn't answer. The run
-/// stops there, and the pools it didn't get to are first in the next one. A
-/// server that has no chain has nothing to ask, which is no error.
+/// stops there, and the pools it didn't get to are first in the next one. The
+/// one it stopped at has had its turn, so a pool that can never be read doesn't
+/// hold up the others. A server that has no chain has nothing to ask, which is
+/// no error.
 pub async fn watch_escrows(db: &Db, rewards: &Rewards) -> Result<usize, RewardsError> {
 	if !rewards.chain_ready() {
 		return Ok(0);
 	}
 	let mut looked_at = 0;
 	for id in due(db, rewards).await? {
+		// Before the chain is read, so a read that fails uses up the turn too. And
+		// before the row is, because `settle_funding` stores nothing if any of it
+		// has changed since.
+		mark_looked_at(db, id).await?;
 		// Read now, because the pools before this one took their time.
 		let Some(pool) = RewardPoolRow::find(db, id).await? else {
 			continue;
@@ -62,7 +68,6 @@ pub async fn watch_escrows(db: &Db, rewards: &Rewards) -> Result<usize, RewardsE
 			| Err(RewardsError::Reward(_) | RewardsError::Contended | RewardsError::NotFound) => {}
 			Err(error) => return Err(error),
 		}
-		mark_looked_at(db, &pool).await?;
 		looked_at += 1;
 	}
 	Ok(looked_at)
@@ -133,14 +138,14 @@ async fn look(db: &Db, rewards: &Rewards, pool: &RewardPoolRow) -> Result<(), Re
 	Ok(())
 }
 
-/// Sends `pool` to the back of the line.
+/// Gives `pool` its turn, which sends it to the back of the line.
 ///
-/// It writes this column alone, so it can't undo what someone stored since the
-/// row was read. It also keeps the audit log for changes that mean something.
-async fn mark_looked_at(db: &Db, pool: &RewardPoolRow) -> Result<(), DbError> {
+/// It writes this column alone, so it can't undo what someone else stores. It
+/// also keeps the audit log for changes that mean something.
+async fn mark_looked_at(db: &Db, pool: Id<RewardPoolRow>) -> Result<(), DbError> {
 	db.execute(Statement {
 		sql: "UPDATE reward_pools SET chain_looked_at = $1 WHERE id = $2".into(),
-		args: vec![Value::Timestamp(Utc::now()), Value::Uuid(pool.id.uuid())],
+		args: vec![Value::Timestamp(Utc::now()), Value::Uuid(pool.uuid())],
 	})
 	.await?;
 	Ok(())

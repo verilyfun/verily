@@ -3350,7 +3350,7 @@ async fn a_funding_request_has_two_minutes_before_the_server_looks() {
 
 /// An endpoint that is down says nothing about anybody's escrow.
 #[tokio::test]
-async fn a_look_that_fails_changes_nothing_at_all() {
+async fn a_look_that_fails_only_uses_up_a_turn() {
 	let db = leptoskit_db::testing::sqlite().await;
 	let (rewards, pool) = payable(&db).await;
 	plant(
@@ -3358,21 +3358,24 @@ async fn a_look_that_fails_changes_nothing_at_all() {
 		&pool.ended_on_chain(Utc::now() - Duration::minutes(30)),
 		Address::from_bytes(CREATOR_WALLET),
 	);
-	let before = pool.rows(&db).await;
+	let before = stored_rows(&db).await;
 	chain(&rewards).answer_only(Some(0));
 	assert!(is_unavailable(&watch_escrows(&db, &rewards).await));
-	assert_eq!(pool.rows(&db).await, before);
+	assert_eq!(stored_rows(&db).await, before);
+	assert!(looked_at(&db).await.is_some(), "others are next");
 
 	let db = leptoskit_db::testing::sqlite().await;
 	let rewards = self::rewards();
 	let asked = asked(&db, &rewards).await;
 	asked_earlier(&db, 360).await;
 	chain(&rewards).set_time(LAPSED_AT);
-	let before = pool_row(&db).await;
 	for reads in [0, 1] {
+		let before = stored_rows(&db).await;
 		chain(&rewards).answer_only(Some(reads));
 		assert!(is_unavailable(&watch_escrows(&db, &rewards).await));
-		assert_eq!(pool_row(&db).await, before, "after {reads}");
+		assert_eq!(stored_rows(&db).await, before, "after {reads}");
+		assert!(looked_at(&db).await.is_some(), "others are next");
+		asked_earlier(&db, 360).await;
 	}
 	chain(&rewards).answer_only(None);
 	assert_eq!(watch_escrows(&db, &rewards).await.unwrap(), 1);
