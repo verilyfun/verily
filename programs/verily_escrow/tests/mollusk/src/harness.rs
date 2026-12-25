@@ -60,6 +60,8 @@ pub const CREATOR_FUNDS: u64 = 1_000_000 * TOKEN;
 pub const START: i64 = 1_800_000_000;
 /// One day in seconds.
 pub const DAY: i64 = 86_400;
+/// How long after the start the default terms can still be opened, in seconds.
+pub const OPEN_WINDOW: i64 = 300;
 
 /// Instruction discriminators, encoded by hand.
 const OPEN_ESCROW: u8 = 0;
@@ -120,6 +122,7 @@ pub struct Terms {
 	pub max_payouts: u16,
 	pub expires_at: i64,
 	pub refund_delay: u32,
+	pub open_before: i64,
 }
 
 impl Terms {
@@ -133,7 +136,8 @@ impl Terms {
 		self.expires_at + i64::from(self.refund_delay)
 	}
 
-	/// `[0][pool_id; 16][arbiter; 32][amount u64][max u16][expires i64][delay u32]`.
+	/// `[0][pool_id; 16][arbiter; 32][amount u64][max u16][expires i64][delay u32]
+	/// [open_before i64]`.
 	fn data(&self) -> Vec<u8> {
 		let mut data = vec![OPEN_ESCROW];
 		data.extend_from_slice(&self.pool_id);
@@ -142,6 +146,7 @@ impl Terms {
 		data.extend_from_slice(&self.max_payouts.to_le_bytes());
 		data.extend_from_slice(&self.expires_at.to_le_bytes());
 		data.extend_from_slice(&self.refund_delay.to_le_bytes());
+		data.extend_from_slice(&self.open_before.to_le_bytes());
 		data
 	}
 }
@@ -425,6 +430,7 @@ impl Harness {
 			max_payouts: 10,
 			expires_at: START + 7 * DAY,
 			refund_delay: MIN_REFUND_DELAY,
+			open_before: START + OPEN_WINDOW,
 		};
 		let (escrow, _) = escrow_address(&creator, &terms.pool_id);
 		let vault = ata(&escrow, &mint);

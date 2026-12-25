@@ -1,7 +1,48 @@
-# Gitleaks configuration
-# https://github.com/gitleaks/gitleaks
+# What the `secrets:commit` and `secrets:push` hooks in devenv.nix look for.
+# https://github.com/gitleaks/gitleaks#configuration
 
-[allowlist]
+# A configuration without this has no rules at all, and finds nothing.
+[extend]
+useDefault = true
+
+# The default rules don't know a Solana keypair file: the 64 bytes of a secret
+# and its public key as numbers. The escrow program's is a deploy secret. A
+# 64-byte signature written as numbers matches too, and is no secret.
+[[rules]]
+id = "solana-keypair"
+description = "Found a Solana keypair, which controls a wallet or a program."
+regex = '''\[\s*(?:\d{1,3}\s*,\s*){63}\d{1,3}\s*,?\s*\]'''
+
+# Everything below was read and is public. Keep each entry as narrow as the one
+# finding it is for, and never add a real key: revoke that instead.
+
+[[allowlists]]
+description = "Hashes of public boot keys in Google's attestation test vectors"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+regexes = ['''^verifiedBootKey": "''']
+paths = ['''/key_attestation/vectors/[^/]+\.json$''']
+
+[[allowlists]]
+description = "The name of a recording in a test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "match"
+regexes = ['''^object_key: "recording\.m4a"''']
+paths = ['''^verily_app/src/routes/capture/''']
+
+[[allowlists]]
+description = "Test keys in the history: leptoskit_idp's published fixture, and the number one"
+targetRules = ["private-key"]
+condition = "AND"
+commits = [
+  "25c7af0188dcdc7237cc1faae8832f3ce7030248",
+  "985aa6fd1c175f617f1052d889601231f3220f8d",
+  "b38e48d2d338b349fd0d0cf1c656fc2632994778",
+  "cc3fce87baa87c6656d6145e6d387b769bfffdcb",
+]
 paths = [
-  '''Podfile\.lock$''',
+  '''^verily_kit/verily_backend/vendor/leptoskit_idp/tests/fixtures/test-only-rsa-key\.pem$''',
+  '''^verily_server/test/unit/action_verification/app_attest/apple_device_client_test\.dart$''',
 ]

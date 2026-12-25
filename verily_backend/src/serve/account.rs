@@ -14,6 +14,7 @@ use leptoskit_auth::TotpSecret;
 use leptoskit_auth::Wallet;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
 use verily_api::PayoutRow;
 use verily_api::PayoutStatus;
@@ -22,10 +23,13 @@ use verily_api::WalletLink;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::PayoutWalletRow;
+use verily_rewards::schema::RewardPoolRow;
 use verily_rewards::schema::WalletLinkChallengeRow;
 use verily_shared::ActionDefinitionStatus;
 use verily_shared::RewardPayoutStatus;
+use verily_shared::RewardPoolStatus;
 
+use super::CLOSE_ACCOUNT_ANYWAY;
 use super::CLOSE_ACCOUNT_CONFIRMATION;
 use super::amount_label;
 use super::backend;
@@ -119,10 +123,17 @@ pub async fn sign_out(cx: &rpc::MutationCx) -> rpc::Result<()> {
 /// will answer, and the profile name is cleared. Attempts, proof, and payouts
 /// stay for audit. Then sign-in methods are removed and every session ends.
 /// Asking again finishes any of that a failure left undone.
+///
+/// An account whose reward is in escrow, or may be, stays open until the person
+/// types [`CLOSE_ACCOUNT_ANYWAY`]: see [`check_escrows`]. That gives up the
+/// creator's money and nobody else's, because payouts people earned are still
+/// released without the creator.
 pub async fn close_account(cx: &rpc::MutationCx, confirmation: String) -> rpc::Result<()> {
-	if confirmation.trim() != CLOSE_ACCOUNT_CONFIRMATION {
-		return Err(rpc::Error::invalid("confirmationMismatch"));
-	}
+	let anyway = match confirmation.trim() {
+		CLOSE_ACCOUNT_CONFIRMATION => false,
+		CLOSE_ACCOUNT_ANYWAY => true,
+		_ => return Err(rpc::Error::invalid("confirmationMismatch")),
+	};
 	let account = me(cx.context())?;
 	let auth = auth(cx)?;
 	let system = backend(cx.context())?
@@ -136,6 +147,9 @@ pub async fn close_account(cx: &rpc::MutationCx, confirmation: String) -> rpc::R
 		.await
 		.map_err(db)?;
 	if !closed {
+		if !anyway {
+			check_escrows(cx.tx(), account).await?;
+		}
 		PayoutWalletRow::query()
 			.filter(|row| row.account_id.eq(account.uuid()))
 			.delete(cx.tx())
@@ -183,6 +197,43 @@ pub async fn close_account(cx: &rpc::MutationCx, confirmation: String) -> rpc::R
 			tracing::warn!(%error, "an account was not disabled at closure");
 		}
 	});
+	Ok(())
+}
+
+/// Refuses while a reward `creator` funded is in escrow, or may be.
+///
+/// The server gives the transaction that returns the money only to a creator
+/// who can sign in, so they hear about it first. It is a warning and not a
+/// lock: someone who lost the wallet they paid with never gets the money back,
+/// and can still leave. The stored statuses decide, in the transaction that
+/// closes the account:
+///
+/// - Nothing a `draft` was given can open an escrow any more, and `closed` is
+///   only ever stored once the chain no longer has the escrow.
+/// - `funded` and `ended` have an escrow until then. One that paid everybody
+///   still holds its creator's SOL deposit, and can be closed at once. A status
+///   this server can't read counts as one of these.
+/// - `awaitingFunding` means that the creator got the transaction, and no row
+///   says whether they sent it, so the message differs.
+async fn check_escrows(connection: &impl Read, creator: Id<AuthAccount>) -> rpc::Result<()> {
+	let no_escrow = [RewardPoolStatus::Draft, RewardPoolStatus::Closed].map(|status| name(&status));
+	let unsure = name(&RewardPoolStatus::AwaitingFunding);
+	let pools = RewardPoolRow::query()
+		.filter(|row| row.creator_id.eq(creator.uuid()))
+		.all(connection)
+		.await
+		.map_err(db)?;
+	let mut may_be_paid = false;
+	for pool in pools {
+		if pool.status == unsure {
+			may_be_paid = true;
+		} else if !no_escrow.contains(&pool.status) {
+			return Err(rpc::Error::conflict("rewardInEscrow"));
+		}
+	}
+	if may_be_paid {
+		return Err(rpc::Error::conflict("rewardMayBeInEscrow"));
+	}
 	Ok(())
 }
 

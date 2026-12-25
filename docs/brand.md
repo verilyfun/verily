@@ -96,12 +96,12 @@ M 380.7 95.9 L 420 48             the long arm again, outside the pin
 The cut and the flick get wider as the mark gets smaller, so the check stays
 open and the flick stays visible. The pin itself never changes.
 
-| Size on screen  | Cut and flick (artboard units) | Where                             |
-| --------------- | ------------------------------ | --------------------------------- |
-| 64 px and up    | 42                             | `verily-mark.svg`, hero uses      |
-| 33 to 63 px     | blends 54 → 42                 | `VerilyMark` does this for you    |
-| 32 px and below | 54                             | `verily-mark-small.svg`, favicons |
-| App icon        | 46 on colour                   | `verily-app-icon*.svg/png`        |
+| Size on screen  | Cut and flick (artboard units) | Where                              |
+| --------------- | ------------------------------ | ---------------------------------- |
+| 64 px and up    | 42                             | `verily-mark.svg`, hero uses       |
+| 33 to 63 px     | blends 54 → 42                 | `verily_ink::mark` does it for you |
+| 32 px and below | 54                             | `verily-mark-small.svg`, favicons  |
+| App icon        | 46 on colour                   | `verily-app-icon*.svg/png`         |
 
 ### Rough and clean
 
@@ -161,7 +161,7 @@ check or the dot to ink.
 
 The mark's cut goes through its pin only, never through the wordmark.
 
-The proportions live in the geometry; use `VerilyLockup` or the exported files
+The proportions live in the geometry; use `verily_ink::lockup` or the exported files
 instead of placing the parts by eye.
 
 ## Colour
@@ -191,8 +191,9 @@ Verily sits on Skribble's paper and ink. Vermilion is ours.
 
 Night variants of the role accents (`placeOnNight` `#86C7A0` 7.75:1,
 `rewardOnNight` `#E6BC5C` 8.49:1, `reviewOnNight` `#BBA6EC` 7.09:1) keep the
-same roles on night paper. All values live in `VerilyBrandColors`, the only
-place brand colours are written down.
+same roles on night paper. All values live in
+[`verily_ink/src/brand.rs`](../verily_ink/src/brand.rs), the only place brand
+colours are written down.
 
 Rules:
 
@@ -209,7 +210,7 @@ Rules:
 ## The verified stamp
 
 A hand-pressed double ring in vermilion with the brand's check inside,
-turned 8° anticlockwise, with a rubber-stamp texture (`VerifiedStamp`).
+turned 8° anticlockwise, with a rubber-stamp texture (`verily_ink::sketches::stamp`).
 
 - **Only on verified proof.** The stamp means a capture passed Verily's
   checks (or a person's review). Never stamp something unverified, never use

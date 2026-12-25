@@ -35,6 +35,11 @@ main[data-lk-style] {
 	}
 }
 
+/* A finger on a map moves the map, and two zoom it, instead of the page. */
+[data-testid="street-map"] {
+	touch-action: none;
+}
+
 /* Let the browser's editor and its focus ring fill the entire ink frame. */
 [data-lk-root] div:has(> :is(input[type="text"], textarea)) {
 	padding: 0;
@@ -75,11 +80,12 @@ main[data-lk-style] {
 	cursor: pointer;
 }
 
-[data-lk-root] :is(button, input, textarea):disabled {
+/* A button that waits for its answer isn't disabled: that would lose the focus. */
+[data-lk-root] :is(button, input, textarea):is(:disabled, [aria-disabled="true"]) {
 	cursor: not-allowed;
 }
 
-[data-lk-root] button:disabled {
+[data-lk-root] button:is(:disabled, [aria-disabled="true"]) {
 	opacity: 0.7;
 }
 

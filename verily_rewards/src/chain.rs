@@ -73,6 +73,8 @@ pub struct OpenEscrowTerms {
 	pub expires_at: i64,
 	/// Seconds from the expiry until the refund window opens.
 	pub refund_delay: u32,
+	/// Unix seconds from which the program refuses to open the escrow.
+	pub open_before: i64,
 }
 
 impl OpenEscrowTerms {
@@ -80,7 +82,7 @@ impl OpenEscrowTerms {
 	/// little-endian terms.
 	#[must_use]
 	pub fn encode(self) -> Vec<u8> {
-		let mut data = Vec::with_capacity(71);
+		let mut data = Vec::with_capacity(79);
 		data.push(OPEN_ESCROW_DISCRIMINATOR);
 		data.extend_from_slice(&self.pool_id);
 		data.extend_from_slice(self.arbiter.as_bytes());
@@ -88,6 +90,7 @@ impl OpenEscrowTerms {
 		data.extend_from_slice(&self.max_payouts.to_le_bytes());
 		data.extend_from_slice(&self.expires_at.to_le_bytes());
 		data.extend_from_slice(&self.refund_delay.to_le_bytes());
+		data.extend_from_slice(&self.open_before.to_le_bytes());
 		data
 	}
 }
@@ -774,10 +777,13 @@ mod tests {
 	use base64::Engine;
 	use solana_kit_client::{Reply, Request, Transport, TransportError};
 	use solana_kit_core::Address;
+	use solana_kit_core::crypto::Keypair;
 
 	use super::*;
+	use crate::custody::{CustodySigner, LocalKeypairSigner};
 	use crate::decide::{
-		DecodedEscrow, ExpectedEscrow, MIN_REFUND_DELAY_SECONDS, encode_escrow, inspect_funding,
+		DecodedEscrow, ExpectedEscrow, MAX_PAYOUTS, MIN_REFUND_DELAY_SECONDS, decode_escrow,
+		encode_escrow, inspect_funding, payout_bit_set,
 	};
 	use crate::gateway::RawAccount;
 
@@ -1027,9 +1033,6 @@ mod tests {
 	async fn release_payout_compiles_dual_signs_submits_and_confirms() {
 		use std::sync::Mutex;
 
-		use crate::custody::{CustodySigner, LocalKeypairSigner, PayoutSigners};
-		use solana_kit_core::crypto::Keypair;
-
 		struct ReleaseRpc {
 			blockhash: String,
 			submitted: Mutex<Option<String>>,
@@ -1168,22 +1171,45 @@ mod tests {
 		data: Vec<u8>,
 	}
 
+	fn arbiter() -> Keypair {
+		Keypair::from_seed(&[4; 32])
+	}
+
+	/// The escrow the Mollusk suite opens with the server's own transaction, and
+	/// its address. Its files hold what the program then writes.
+	fn opened_by_the_program() -> (ExpectedEscrow, Address) {
+		let expected = ExpectedEscrow {
+			program: crate::config::ESCROW_PROGRAM_ID.parse().unwrap(),
+			creator: Address::from_bytes([3; 32]),
+			arbiter: arbiter().address(),
+			mint: devnet_mint(),
+			pool_id: [7; 16],
+			amount_per_payout: 2_500_000,
+			max_payouts: 300,
+			expires_at: 1_800_604_800,
+			refund_after: 1_800_604_800 + 864_000,
+			refund_delay: 864_000,
+		};
+		let (escrow, _bump) =
+			crate::decide::escrow_address(&expected.program, &expected.creator, &expected.pool_id)
+				.unwrap();
+		(expected, escrow)
+	}
+
 	#[test]
 	fn open_escrow_carries_every_account_and_the_exact_terms() {
-		let program = Address::from_bytes([9; 32]);
-		let creator = Address::from_bytes([3; 32]);
-		let mint = devnet_mint();
-		let (escrow, _bump) =
-			crate::decide::escrow_address(&program, &creator, &[7u8; 16]).unwrap();
+		let (expected, escrow) = opened_by_the_program();
+		let (program, creator, mint) = (expected.program, expected.creator, expected.mint);
 		let vault = associated_token_address(escrow, mint).unwrap();
 		let creator_token = associated_token_address(creator, mint).unwrap();
 		let terms = OpenEscrowTerms {
-			pool_id: [7u8; 16],
-			arbiter: Address::from_bytes([4; 32]),
-			amount_per_payout: 1_000,
-			max_payouts: 2,
-			expires_at: 1_700_000_000,
-			refund_delay: MIN_REFUND_DELAY_SECONDS,
+			pool_id: expected.pool_id,
+			arbiter: expected.arbiter,
+			amount_per_payout: expected.amount_per_payout,
+			max_payouts: expected.max_payouts,
+			expires_at: expected.expires_at,
+			refund_delay: expected.refund_delay,
+			open_before: 1_800_000_300,
 		};
 		let instruction = build_open_escrow_instruction(
 			program,
@@ -1195,6 +1221,12 @@ mod tests {
 			terms,
 		);
 		let wire = build_creator_transaction(creator, recent_blockhash(), &[instruction]).unwrap();
+		assert_eq!(
+			wire,
+			include_str!("../../programs/verily_escrow/tests/mollusk/src/open_transaction.b64")
+				.trim_end(),
+			"the Mollusk suite runs this file against the program"
+		);
 		let (tx, decoded) = decode(&wire);
 
 		assert_eq!(tx.message().version(), Version::V0);
@@ -1225,25 +1257,159 @@ mod tests {
 		let mut expected_data = vec![OPEN_ESCROW_DISCRIMINATOR];
 		expected_data.extend_from_slice(&[7u8; 16]);
 		expected_data.extend_from_slice(terms.arbiter.as_bytes());
-		expected_data.extend_from_slice(&1_000u64.to_le_bytes());
-		expected_data.extend_from_slice(&2u16.to_le_bytes());
-		expected_data.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-		expected_data.extend_from_slice(&MIN_REFUND_DELAY_SECONDS.to_le_bytes());
+		expected_data.extend_from_slice(&2_500_000u64.to_le_bytes());
+		expected_data.extend_from_slice(&300u16.to_le_bytes());
+		expected_data.extend_from_slice(&1_800_604_800i64.to_le_bytes());
+		expected_data.extend_from_slice(&864_000u32.to_le_bytes());
+		expected_data.extend_from_slice(&1_800_000_300i64.to_le_bytes());
 		assert_eq!(only.data, expected_data);
-		assert_eq!(only.data.len(), 71);
+		assert_eq!(only.data.len(), 79);
+	}
+
+	/// An account's data as the built program left it, from a file that the
+	/// Mollusk suite asserts the program still writes.
+	fn written(file: &str) -> Vec<u8> {
+		STANDARD.decode(file.trim_end()).unwrap()
+	}
+
+	#[test]
+	fn the_escrow_the_program_opens_funds_its_pool() {
+		let (expected, escrow) = opened_by_the_program();
+		let account = RawAccount {
+			owner: expected.program,
+			data: written(include_str!(
+				"../../programs/verily_escrow/tests/mollusk/src/opened_escrow.b64"
+			)),
+			executable: false,
+		};
+		let vault = RawAccount {
+			owner: TOKEN_PROGRAM,
+			data: written(include_str!(
+				"../../programs/verily_escrow/tests/mollusk/src/opened_vault.b64"
+			)),
+			executable: false,
+		};
+		let decoded = inspect_funding(&expected, escrow, Some(&account), Some(&vault)).unwrap();
+		assert_eq!(
+			Some(decoded.vault),
+			associated_token_address(escrow, expected.mint)
+		);
+		assert_eq!(decoded.released, [0; 256]);
+		// What the other tests plant is what the program writes.
+		assert_eq!(encode_escrow(&decoded).as_slice(), account.data);
+	}
+
+	#[test]
+	fn a_release_and_an_early_end_read_back_as_the_program_wrote_them() {
+		let opened = decode_escrow(&written(include_str!(
+			"../../programs/verily_escrow/tests/mollusk/src/opened_escrow.b64"
+		)))
+		.unwrap();
+		let data = written(include_str!(
+			"../../programs/verily_escrow/tests/mollusk/src/used_escrow.b64"
+		));
+		let used = decode_escrow(&data).unwrap();
+		assert_eq!(used.released_count, 1);
+		let released: Vec<u16> = (0..MAX_PAYOUTS)
+			.filter(|index| payout_bit_set(&used.released, *index))
+			.collect();
+		assert_eq!(released, [258]);
+		// It ended two days after the suite's clock starts, and the refund
+		// window moved with it.
+		assert_eq!(used.expires_at, 1_800_172_800);
+		assert_eq!(used.refund_after, 1_800_172_800 + 864_000);
+		assert_eq!(encode_escrow(&used).as_slice(), data);
+		assert_eq!(
+			DecodedEscrow {
+				released_count: 0,
+				released: [0; 256],
+				expires_at: opened.expires_at,
+				refund_after: opened.refund_after,
+				..used
+			},
+			opened,
+			"nothing else changed"
+		);
+	}
+
+	#[tokio::test]
+	async fn a_release_creates_the_winners_account_and_then_pays_it() {
+		let (expected, escrow) = opened_by_the_program();
+		let (program, mint) = (expected.program, expected.mint);
+		let vault = associated_token_address(escrow, mint).unwrap();
+		let winner = Address::from_bytes([6; 32]);
+		let winner_token = associated_token_address(winner, mint).unwrap();
+		let fee_payer = Keypair::from_seed(&[5; 32]);
+		let (arbiter, fee_payer_address) = (expected.arbiter, fee_payer.address());
+		let signer = |keypair| CustodySigner::Local(LocalKeypairSigner::from_keypair(keypair));
+		let recent = recent_blockhash();
+		let (wire, _signature) = build_and_sign_release_transaction(
+			program,
+			mint,
+			escrow,
+			vault,
+			winner,
+			258,
+			recent.blockhash,
+			recent.last_valid_block_height,
+			&PayoutSigners::new(signer(self::arbiter()), signer(fee_payer)),
+		)
+		.await
+		.unwrap();
+		let wire = STANDARD.encode(wire);
+		assert_eq!(
+			wire,
+			include_str!("../../programs/verily_escrow/tests/mollusk/src/release_transaction.b64")
+				.trim_end(),
+			"the Mollusk suite runs this file against the program"
+		);
+		let (tx, decoded) = decode(&wire);
+
+		assert_eq!(tx.message().signers(), [fee_payer_address, arbiter]);
+		tx.verify().expect("both have signed");
+		let [create, release] = decoded.as_slice() else {
+			panic!("two instructions");
+		};
+		assert_eq!(create.program, ASSOCIATED_TOKEN_PROGRAM);
+		assert_eq!(
+			create.accounts,
+			vec![
+				fee_payer_address,
+				winner_token,
+				winner,
+				mint,
+				SYSTEM_PROGRAM,
+				TOKEN_PROGRAM
+			]
+		);
+		assert_eq!(create.data, vec![1], "the idempotent creation");
+		assert_eq!(release.program, program);
+		assert_eq!(
+			release.accounts,
+			vec![arbiter, escrow, vault, winner_token, mint, TOKEN_PROGRAM]
+		);
+		// The index is 258, least significant byte first.
+		assert_eq!(release.data, vec![RELEASE_PAYOUT_DISCRIMINATOR, 2, 1]);
 	}
 
 	#[test]
 	fn end_early_carries_the_creator_and_the_escrow_only() {
-		let program = Address::from_bytes([9; 32]);
-		let creator = Address::from_bytes([3; 32]);
-		let (escrow, _bump) =
-			crate::decide::escrow_address(&program, &creator, &[7u8; 16]).unwrap();
+		let (expected, escrow) = opened_by_the_program();
+		let (program, creator) = (expected.program, expected.creator);
 		let instruction = build_end_early_instruction(program, creator, escrow);
 		let wire = build_creator_transaction(creator, recent_blockhash(), &[instruction]).unwrap();
+		assert_eq!(
+			wire,
+			include_str!(
+				"../../programs/verily_escrow/tests/mollusk/src/end_early_transaction.b64"
+			)
+			.trim_end(),
+			"the Mollusk suite runs this file against the program"
+		);
 		let (tx, decoded) = decode(&wire);
 
 		assert_eq!(tx.message().signers(), core::slice::from_ref(&creator));
+		assert!(tx.signatures().iter().all(Option::is_none));
 		let only = decoded.first().expect("one instruction");
 		assert_eq!(only.program, program);
 		assert_eq!(only.accounts, vec![creator, escrow]);

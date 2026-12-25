@@ -25,32 +25,32 @@ colors:
   fire-edge: "#1E6BE6"
 typography:
   display:
-    fontFamily: "SkribblePlayful (skribble_font_recursive)"
+    fontFamily: "SkribblePlayful"
     fontSize: "40-64dp"
     fontWeight: 800
     lineHeight: 1.08
   headline:
-    fontFamily: "SkribblePlayful (skribble_font_recursive)"
+    fontFamily: "SkribblePlayful"
     fontSize: "24-32dp"
     fontWeight: 800
     lineHeight: 1.1
   title:
-    fontFamily: "SkribblePlayful (skribble_font_recursive)"
+    fontFamily: "SkribblePlayful"
     fontSize: "18-22dp"
     fontWeight: 700
     lineHeight: 1.2
   body:
-    fontFamily: "SkribbleLinearPlayful (skribble_font_recursive)"
+    fontFamily: "SkribbleLinearPlayful"
     fontSize: "16dp"
     fontWeight: 500
     lineHeight: 1.45
   label:
-    fontFamily: "SkribbleLinearPlayful (skribble_font_recursive)"
+    fontFamily: "SkribbleLinearPlayful"
     fontSize: "13-15dp"
     fontWeight: 700
     lineHeight: 1.2
   numeral:
-    fontFamily: "SkribbleMonoPlayful (skribble_font_recursive)"
+    fontFamily: "SkribbleMonoPlayful"
     fontSize: "matches context"
     fontWeight: 600
 rounded:
@@ -111,8 +111,8 @@ to do, where (a pin and a hatched radius), and what it pays (already in the
 jar). A participant fills it in by doing the thing, live, with their phone.
 When the proof passes, the page gets stamped.
 
-Verily is built on **Skribble** with `SkribbleApp`, `WiredTheme`, Skribble
-emoji and the Skribble typefaces. In the app, soft sheets of paper sit on
+Verily is built on **Skribble**, with its theme, wired controls, emoji and
+typefaces. In the app, soft sheets of paper sit on
 a dotted page. A seeded pen gives each sketch its own repeatable wobble.
 
 The product celebrates doing things in the world. It is not a surveillance
@@ -137,8 +137,7 @@ overshoots the pin. It reads as "verified, here". The cut is transparent, so
 whatever the mark sits on shows through it. The **✓erily** wordmark makes the
 v a vermilion check and dots the i in vermilion, last.
 
-Use the widgets (`VerilyMark`, `VerilyWordmark`, `VerilyLockup`) in the app
-and the files in [`brand/`](brand/README.md) everywhere else. In the app the
+Use `mark`, `wordmark` and `lockup` from `verily_ink` in the app, and the files in [`brand/`](brand/README.md) everywhere else. In the app the
 mark is inked in the seeded Skribble hand; exported files are the clean
 vectors. The mark keeps its own optical weight: a wider cut and flick at 32dp
 and below so it reads at 24dp. Full rules, construction, clear space, and
@@ -148,8 +147,8 @@ minimum sizes are in [`docs/brand.md`](docs/brand.md).
 
 Paper and ink come from Skribble so every Wired widget sits on the same page.
 Accents are roles, not decoration, and each has a wash for the surface
-behind it. All values live in `VerilyBrandColors`; no other code constructs a
-colour.
+behind it. All values live in `verily_ink` and `verily_app/src/theme.rs`; no
+other code constructs a colour.
 
 ### Primary
 
@@ -189,7 +188,7 @@ shape: a stamp and "Verified", a pin and the place's name, a violet chip and
 
 ## Typography
 
-**Display:** SkribblePlayful, 800, from `skribble_font_recursive`\
+**Display:** SkribblePlayful, 800, from `assets/fonts`\
 **Body and labels:** SkribbleLinearPlayful, 500–700\
 **Numerals and codes:** SkribbleMonoPlayful
 
@@ -233,7 +232,7 @@ overlap a chip. Sketched corner brackets frame the night-paper viewfinder.
 
 Round the corners of controls, chips, cards and sheets. Use a softer pen for
 control marks and keep the rough circles for pins, coins and radius rings. Hatching
-(`HachureFiller`) marks an area: the place's radius in sage, the seal's sweep
+marks an area: the place's radius in sage, the seal's sweep
 in vermilion. Arrows and underlines are doodled by hand.
 
 ## Components
@@ -261,6 +260,33 @@ read as the next field's label.
 A sketched map with the pin in place green and the radius as a hatched sage
 circle drawn in place green. The place's name and radius are written under
 it. Precise coordinates are never shown publicly.
+
+### Map
+
+Land is warm paper, or dusk at night. Parks are a soft green and water a soft
+blue, both only tints, so the pins and streets stay the loudest things on it.
+Those two colours belong to the map (`verily_ink::MAP`) and to nothing else.
+Pins and circles are place green. A pin stands in the middle of its rounded
+area, never at the exact place, and a hatched circle shows how far off it can
+be once that is larger than the pin.
+
+A map has zoom buttons at its top right and links to its data credits at its
+bottom left. In a phone's browser a finger drags the map and two fingers zoom
+it, so leave some of the page beside or below it to scroll by. Arrow buttons sit
+under it, for the keyboard and for the iPhone and Android apps, which can't drag
+a map yet: on the Do map once it has been moved or zoomed, and always on the map
+a creator places a pin on. Zooming keeps the chosen pin where it is.
+
+On the Do map, **Search this area** sits above the arrows, and only where a
+search can find more. The map stays where it is while it is searched and when
+nothing is there, and a line under it says what happened. In Nearby, "Use my
+location" stands above the list but below the map, so nothing pushes the map
+away from under a finger.
+
+When a creator places a pin, it stays in the middle and the map moves under it,
+so a thumb never covers the spot. An outlined pin means nothing is placed yet;
+a filled one is placed. For proof that has to come from the place, a hatched
+circle is then the exact area where it counts, and takes up about half the map.
 
 ### Escrow jar and reward chip
 
@@ -292,7 +318,7 @@ show a violet review chip instead of a tick.
 
 ### Verified stamp
 
-`VerifiedStamp`: a vermilion double ring, the brand check inside, turned −8°,
+`verily_ink::sketches::stamp`: a vermilion double ring, the brand check inside, turned −8°,
 with a rubber-stamp texture. Pressed only onto proof that passed, once.
 
 ### Motion

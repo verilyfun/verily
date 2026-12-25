@@ -41,6 +41,8 @@ pub enum EscrowError {
 	EscrowStillOpen = 13,
 	/// A payout cannot go to a token account the escrow itself owns.
 	InvalidRecipient = 14,
+	/// The deadline for opening this escrow has passed.
+	OpenDeadlinePassed = 15,
 }
 
 #[cfg(test)]
@@ -65,6 +67,7 @@ mod tests {
 			(EscrowError::ReleaseWindowClosed, 12),
 			(EscrowError::EscrowStillOpen, 13),
 			(EscrowError::InvalidRecipient, 14),
+			(EscrowError::OpenDeadlinePassed, 15),
 		];
 		for (error, code) in codes {
 			assert_eq!(ProgramError::from(error), ProgramError::Custom(code));

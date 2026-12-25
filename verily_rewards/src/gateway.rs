@@ -216,6 +216,8 @@ pub struct PlantedGateway(Mutex<PlantedChain>);
 #[derive(Default)]
 struct PlantedChain {
 	finalized: BTreeMap<Address, RawAccount>,
+	/// Accounts `confirmed` already has and `finalized` does not yet.
+	opening: BTreeMap<Address, RawAccount>,
 	/// Accounts `finalized` still has and `confirmed` no longer does.
 	closing: BTreeSet<Address>,
 	/// The cluster's clock, or the host's until a test moves it.
@@ -234,13 +236,21 @@ impl PlantedGateway {
 	/// Plants `account` at `address`, finalized.
 	pub fn insert(&self, address: Address, account: RawAccount) {
 		let mut chain = self.lock();
+		chain.opening.remove(&address);
 		chain.closing.remove(&address);
 		chain.finalized.insert(address, account);
+	}
+
+	/// Plants `account` at `address` at `confirmed` only: the transaction that
+	/// opened it landed, and its slot is not finalized yet.
+	pub fn insert_unfinalized(&self, address: Address, account: RawAccount) {
+		self.lock().opening.insert(address, account);
 	}
 
 	/// Removes the account at `address`, finalized.
 	pub fn remove(&self, address: &Address) {
 		let mut chain = self.lock();
+		chain.opening.remove(address);
 		chain.closing.remove(address);
 		chain.finalized.remove(address);
 	}
@@ -281,8 +291,13 @@ impl PlantedGateway {
 		commitment: Commitment,
 	) -> Result<Option<RawAccount>, ChainFailure> {
 		let chain = self.chain()?;
-		if commitment != Commitment::Finalized && chain.closing.contains(address) {
-			return Ok(None);
+		if commitment != Commitment::Finalized {
+			if chain.closing.contains(address) {
+				return Ok(None);
+			}
+			if let Some(opening) = chain.opening.get(address) {
+				return Ok(Some(opening.clone()));
+			}
 		}
 		Ok(chain.finalized.get(address).cloned())
 	}

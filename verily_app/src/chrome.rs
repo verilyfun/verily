@@ -153,6 +153,35 @@ pub fn Quiet(
 	button(label.into(), on_press, disabled, false)
 }
 
+/// The way to Verily's page in the phone's settings.
+#[component]
+pub fn OpenSettings(seed: i64) -> Element {
+	Quiet::builder()
+		.label(use_l10n().do_open_settings())
+		.on_press(|| Executor::spawn_local(crate::host::open_settings()))
+		.seed(seed)
+		.build()
+}
+
+/// A [`Quiet`] or [`Primary`] button while the request it sent is running: it
+/// looks disabled, says that it's unavailable, and ignores every press.
+///
+/// A browser takes the keyboard focus from a disabled button, so there this
+/// one only says so. A button that is off for another reason is `disabled`.
+#[component]
+pub fn Waiting(label: impl Into<String>, #[prop(optional)] primary: bool) -> Element {
+	let button = if primary {
+		Primary(label, || {}, true, 0)
+	} else {
+		Quiet(label, || {}, true, 0)
+	};
+	if cfg!(feature = "native") {
+		button
+	} else {
+		button.enabled(true).aria_attr("aria-disabled", "true")
+	}
+}
+
 /// How long a copy button says it copied.
 const COPIED_FOR: Duration = Duration::from_secs(2);
 
@@ -456,6 +485,7 @@ mod tests {
 	use leptoskit_testing::WidgetTester;
 
 	use super::*;
+	use crate::partner_test::ButtonState;
 	use crate::partner_test::button;
 	use crate::partner_test::tester;
 	use crate::test_runtime::advance;
@@ -503,6 +533,28 @@ mod tests {
 
 	fn shown(ui: &WidgetTester, text: &str) -> usize {
 		ui.find_all(&Finder::text(text)).len()
+	}
+
+	#[test]
+	fn a_waiting_button_looks_disabled_and_ignores_presses() {
+		let mut ui = tester(|| {
+			View()
+				.child(Quiet("Off", || panic!("pressed"), true, 1))
+				.child(Waiting("Sending", false))
+				.child(Primary("Shut", || panic!("pressed"), true, 1))
+				.child(Waiting("Starting", true))
+		});
+		for (off, busy) in [("Off", "Sending"), ("Shut", "Starting")] {
+			let off = ui.find(&button(off)).unwrap();
+			let waiting = ui.find(&button(busy)).unwrap();
+			assert_eq!(ButtonState::of(&off), ButtonState::Disabled);
+			assert_eq!(ButtonState::of(&waiting), ButtonState::BUSY);
+			assert_eq!(waiting.props.opacity, off.props.opacity);
+			assert_eq!(waiting.frame.height, off.frame.height);
+			// A phone doesn't deliver a press to it at all.
+			let pressed = ui.tap(&button(busy));
+			assert_eq!(pressed.is_err(), cfg!(feature = "native"));
+		}
 	}
 
 	#[test]

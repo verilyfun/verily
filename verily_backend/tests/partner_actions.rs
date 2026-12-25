@@ -36,6 +36,7 @@ use verily_app::ops::CreateApp;
 use verily_app::ops::GetDraft;
 use verily_app::ops::PauseAction;
 use verily_app::ops::PrepareRewardFunding;
+use verily_app::ops::PublishAction;
 use verily_app::ops::RevokeAppKey;
 use verily_app::ops::SaveAction;
 use verily_app::ops::UpdateApp;
@@ -978,6 +979,7 @@ async fn a_reward_locks_its_draft_and_goes_live_only_once_funded() {
 			PrepareRewardFunding {
 				action_id: id.clone(),
 				creator_wallet: wallet.to_string(),
+				revision: 2,
 			},
 		)
 		.await
@@ -1021,6 +1023,129 @@ async fn a_reward_locks_its_draft_and_goes_live_only_once_funded() {
 	)
 	.await;
 	assert_eq!(live["status"], "active");
+}
+
+/// The App can't read the chain, and doesn't have to: it can update the draft
+/// again as soon as the creator's own app has seen that nothing was locked.
+#[tokio::test]
+async fn an_app_updates_a_draft_again_once_its_funding_lapsed() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	add_reward(&world, &owner, &id).await;
+	let verily_rewards::Gateway::Planted(chain) = &world.rewards.gateway else {
+		panic!("the test gateway is planted");
+	};
+	chain.set_time(1_800_000_000);
+	let wallet = Address::from_bytes([0x44; 32]).to_string();
+	world
+		.call(
+			&owner.identity,
+			PrepareRewardFunding {
+				action_id: id.clone(),
+				creator_wallet: wallet,
+				revision: 2,
+			},
+		)
+		.await
+		.unwrap();
+	chain.set_time(1_800_000_300);
+	let mut body = sit_ups();
+	body["title"] = json!("Morning sit-ups");
+	let message = refused(
+		post(&world, &app, ACTIONS, &body).await,
+		StatusCode::UNPROCESSABLE_ENTITY,
+		"reward_terms_locked",
+	)
+	.await;
+	assert!(message.contains("open the draft in Verily"), "{message}");
+
+	let terms = pool(&world, &owner, &id).await;
+	world
+		.call(
+			&owner.identity,
+			ConfirmRewardFunding {
+				action_id: id.clone(),
+				funding_signature: String::new(),
+			},
+		)
+		.await
+		.unwrap();
+	let updated = action(post(&world, &app, ACTIONS, &body).await, StatusCode::OK).await;
+	assert_eq!(updated["title"], "Morning sit-ups");
+	assert_eq!(updated["status"], "draft");
+	// The reward is still the one its creator chose.
+	let now = pool(&world, &owner, &id).await;
+	for field in ["poolId", "amountPerPayout", "maxPayouts", "expiresAt"] {
+		assert!(!now[field].is_null(), "{field}");
+		assert_eq!(now[field], terms[field], "{field}");
+	}
+	assert_eq!(now["status"], "draft");
+}
+
+/// A published action can't get a new reward, so going live without the one it
+/// was given is for its creator to decide.
+#[tokio::test]
+async fn a_draft_whose_reward_has_ended_is_left_to_its_creator() {
+	for (status, remaining) in [
+		("ended", Duration::days(8)),
+		("closed", Duration::days(8)),
+		// Nobody ended this one. Only its date has passed.
+		("funded", -Duration::minutes(1)),
+	] {
+		let world = world().await;
+		let owner = world.person("owner@example.test").await;
+		let app = register(&world, &owner, "gym").await;
+		let id = id_of(&create(&world, &app, &sit_ups()).await);
+		add_reward(&world, &owner, &id).await;
+		RewardPoolRow::update()
+			.set(|row| row.status, status.to_owned())
+			.set(|row| row.expires_at, Utc::now() + remaining)
+			.run(&world.db.system("let the draft's reward end"))
+			.await
+			.unwrap();
+		let standing = async || {
+			let row = stored(&world, &id).await;
+			let written = (row.status, row.revision, row.published_at, row.updated_at);
+			(written, pool(&world, &owner, &id).await)
+		};
+		let before = standing().await;
+
+		let message = refused(
+			change(&world, &app, &id, "publish", 2).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+			"reward_ended",
+		)
+		.await;
+		assert!(message.contains("creator"), "{message}");
+		assert_eq!(standing().await, before, "{status}");
+
+		let request = PublishAction {
+			action_id: id.clone(),
+			revision: 2,
+			with_reward: false,
+		};
+		let outcome = world.call(&owner.identity, request).await.unwrap();
+		assert!(outcome.is_live(), "{status}");
+
+		// Once it's live, its reward is no reason to refuse the App anything.
+		let mut answers = Vec::new();
+		for (verb, revision) in [("publish", 2), ("pause", 3), ("publish", 3)] {
+			let response = change(&world, &app, &id, verb, revision).await;
+			let answer = action(response, StatusCode::OK).await;
+			answers.push((answer["status"].clone(), answer["revision"].clone()));
+		}
+		assert_eq!(
+			answers,
+			[
+				(json!("active"), json!(3)),
+				(json!("paused"), json!(3)),
+				(json!("active"), json!(4)),
+			],
+			"{status}"
+		);
+	}
 }
 
 #[tokio::test]
@@ -1255,6 +1380,32 @@ async fn an_edit_the_creator_just_made_is_never_overwritten() {
 	// Resuming in the app keeps the revision, so the App may still pause it.
 	world.call(&owner.identity, pause(false)).await.unwrap();
 	action(change(&world, &app, &id, "pause", 2).await, StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn an_open_draft_never_overwrites_what_the_app_changed() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	let load = GetDraft {
+		action_id: id.clone(),
+	};
+	let mut open = world.call(&owner.identity, load).await.unwrap();
+	let mut body = sit_ups();
+	body["title"] = json!("Morning sit-ups");
+	action(post(&world, &app, ACTIONS, &body).await, StatusCode::OK).await;
+
+	"My own title".clone_into(&mut open.title);
+	"The gym".clone_into(&mut open.place_name);
+	support::assert_conflict(
+		world
+			.call(&owner.identity, SaveAction { draft: open })
+			.await,
+		"revisionConflict",
+	);
+	let row = stored(&world, &id).await;
+	assert_eq!((row.revision, row.title.as_str()), (2, "Morning sit-ups"));
 }
 
 /// One key never makes two actions, and neither caller hears about the race.
