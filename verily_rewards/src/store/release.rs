@@ -445,6 +445,13 @@ fn in_flight(payout: &RewardPayoutRow, now: Timestamp) -> bool {
 		&& payout.release_due_at.is_some_and(|until| until > now)
 }
 
+/// Makes the payout due now, unless a try has it.
+pub(super) fn look_soon(payout: &mut RewardPayoutRow, now: Timestamp) {
+	if !in_flight(payout, now) {
+		payout.release_due_at = None;
+	}
+}
+
 /// Whether the last try found that the escrow is closed for good. Whatever is
 /// at its address later is another one, which owes this payout nothing.
 fn gave_up(payout: &RewardPayoutRow) -> bool {

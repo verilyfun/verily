@@ -842,9 +842,10 @@ async fn settle_pool(
 
 /// Gives every payout of the pool its last status, and records a close.
 ///
-/// A payout the server had not settled when a close is recorded was never
-/// settled from the final bitmap, because the creator closed without asking
-/// here first. The chain will not pay it, so it expires.
+/// When a close is recorded, the final bitmap is gone. A payout that is not
+/// settled by then belongs to a creator who closed without asking here first.
+/// It expires, unless a release was signed for it: that one may have paid, so
+/// the payout stays as it is until the payout job has looked for it.
 async fn settle_locked(
 	connection: &impl Connection,
 	pool: &RewardPoolRow,
@@ -873,9 +874,18 @@ async fn settle_locked(
 			Some(RewardPayoutStatus::Released) => continue,
 			_ if paid => RewardPayoutStatus::Released,
 			Some(RewardPayoutStatus::Expired) => continue,
+			_ if matches!(settlement, Settlement::Closed) && payout.sent_signature.is_some() => {
+				release::look_soon(&mut payout, now);
+				payout.save(connection).await?;
+				continue;
+			}
 			_ => RewardPayoutStatus::Expired,
 		};
 		payout.status = name(&status);
+		payout.release_due_at = None;
+		if paid {
+			payout.last_error_code = None;
+		}
 		payout.updated_at = now;
 		payout.save(connection).await?;
 		pool.payouts_released += i64::from(paid);
