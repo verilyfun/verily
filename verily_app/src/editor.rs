@@ -27,6 +27,7 @@ use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
+use leptoskit::prelude::remember_keyed;
 use leptoskit::query::use_mutation;
 use leptoskit::query::use_query;
 use leptoskit::rpc::client::Args;
@@ -122,6 +123,8 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
 	let notice = remember(&format!("{key}.notice"), String::new);
+	// What it said is over with the visit: the action can have changed since.
+	remember_keyed(&key, || notice.set(String::new()));
 	let funding = funding::Funding::new(&key, schedule, notice);
 	let problems = Problems::new(&key);
 	// The stored version this form is based on. Every request about the draft
@@ -209,12 +212,15 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 				.as_ref()
 				.is_some_and(|terms| terms.funding != schedule.funding.get())
 		{
-			// Nothing asks for the funding once it's there.
+			// Nothing asks for the funding once it's there, and why the action
+			// couldn't go live is no news once it did.
 			let funded = loaded
 				.schedule
 				.as_ref()
 				.is_some_and(|terms| terms.funding == DraftFunding::Locked);
-			if shown.is_some() && (shown != loaded.revision || funded) {
+			if shown.is_some()
+				&& (shown != loaded.revision || status.get() != loaded.status || funded)
+			{
 				notice.set(if status::can_edit(&loaded) {
 					l10n.editor_newer_shown().to_owned()
 				} else {

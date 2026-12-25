@@ -10,6 +10,8 @@ use leptoskit::prelude::Get;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
+use leptoskit::query::MutationScope;
+use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
@@ -20,6 +22,7 @@ use crate::l10n::use_l10n;
 use crate::model::AppealItem;
 use crate::model::AppealStatus;
 use crate::ops::GetAction;
+use crate::ops::GetRewardEscrow;
 use crate::ops::ListMyActions;
 use crate::ops::ListMyAppeals;
 use crate::ops::ListReviewAppeals;
@@ -79,7 +82,7 @@ pub fn Page() -> Element {
 							For(
 								move || review_appeals.data().unwrap_or_default(),
 								|item: &AppealItem| item.id.clone(),
-								ReviewAppealCard,
+								|item| review_card(item, mutation_scope::<ResolveAppeal>()),
 							)
 							.class(theme::STACK),
 						),
@@ -110,15 +113,17 @@ pub fn Page() -> Element {
 }
 
 /// One open appeal waiting for a reviewer or creator decision.
-#[component]
-fn ReviewAppealCard(item: AppealItem) -> Element {
+fn review_card(
+	item: AppealItem,
+	resolve: MutationScope<ResolveAppeal, AppealItem, FnError>,
+) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
 	let note = remember(&format!("appeal.{}.note", item.id), String::new);
 	let feedback = remember(&format!("appeal.{}.feedback", item.id), String::new);
 	let resolve = mutation(
 		&format!("appeal.{}.decision", item.id),
-		mutation_scope::<ResolveAppeal>()
+		resolve
 			.with_on_success_async(move |args| async move {
 				feedback.set(l10n.appeals_saved().to_owned());
 				args.client
@@ -133,6 +138,9 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 					.await;
 				args.client
 					.invalidate_scope(&query_scope::<GetAction>())
+					.await;
+				args.client
+					.invalidate_scope(&query_scope::<GetRewardEscrow>())
 					.await;
 			})
 			.with_on_error(move |_| {
@@ -241,21 +249,81 @@ fn MyAppealCard(item: AppealItem) -> Element {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::partner_test::{Visit, assert_one_request_per_press};
+	use leptoskit::query::{QueryClient, use_query_client};
+	use leptoskit::reactive::Owner;
+	use leptoskit_testing::WidgetTester;
+
+	use crate::partner_test::{
+		Visit, any_action, any_escrow, assert_one_request_per_press, button,
+	};
 	use crate::routes::Route;
+	use crate::test_runtime::{install, settle};
+
+	fn appeal(id: &str) -> AppealItem {
+		AppealItem {
+			id: id.into(),
+			attempt_id: format!("{id}-attempt"),
+			action_title: format!("Visit the {id}"),
+			reason: "The rooftops are at the bottom of my photo.".into(),
+			status: AppealStatus::Pending,
+			resolution_note: None,
+		}
+	}
+
+	/// One appeal's card, and what the server says to every decision.
+	fn card(answer: Result<AppealItem, FnError>) -> (WidgetTester, QueryClient) {
+		install();
+		let owner = Owner::new();
+		let shared = crate::Shared::new();
+		let client = owner.with(|| {
+			shared.provide();
+			use_query_client()
+		});
+		let render = move || {
+			owner.cleanup();
+			owner.with(|| {
+				let answer = answer.clone();
+				let server = MutationScope::new(move |_| std::future::ready(answer.clone()));
+				review_card(appeal("bridge"), server)
+			})
+		};
+		(WidgetTester::new(render, 390.0, 844.0).unwrap(), client)
+	}
+
+	/// The creator can be the one who decides, and an accepted appeal reserves
+	/// a payout from their escrow.
+	#[test]
+	fn a_saved_decision_makes_the_actions_counts_and_reward_ask_again() {
+		let (mut ui, client) = card(Ok(appeal("bridge")));
+		let page = GetAction {
+			action_id: "river".into(),
+		};
+		let escrow = GetRewardEscrow {
+			action_id: "river".into(),
+		};
+		client.set_query_data(
+			&query_scope::<GetAction>(),
+			page.clone().into(),
+			any_action(),
+		);
+		client.set_query_data(
+			&query_scope::<GetRewardEscrow>(),
+			escrow.clone().into(),
+			any_escrow(),
+		);
+		ui.tap(&button("Accept")).unwrap();
+		settle();
+		let page = client.get_query_state(&query_scope::<GetAction>(), &page.into());
+		assert!(page.unwrap().meta.is_invalidated, "the action's page");
+		let reward = client.get_query_state(&query_scope::<GetRewardEscrow>(), &escrow.into());
+		assert!(reward.unwrap().meta.is_invalidated, "its reward");
+	}
 
 	#[test]
 	fn one_press_decides_an_appeal_once_and_says_so_until_the_answer() {
 		let open = || {
 			Visit::open(Route::Appeals, |client| {
-				let appeals = ["bridge", "gate"].map(|id| AppealItem {
-					id: id.into(),
-					attempt_id: format!("{id}-attempt"),
-					action_title: format!("Visit the {id}"),
-					reason: "The rooftops are at the bottom of my photo.".into(),
-					status: AppealStatus::Pending,
-					resolution_note: None,
-				});
+				let appeals = ["bridge", "gate"].map(appeal);
 				client.set_query_data(
 					&query_scope::<ListReviewAppeals>(),
 					ListReviewAppeals {}.into(),

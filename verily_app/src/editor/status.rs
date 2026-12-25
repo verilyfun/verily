@@ -203,7 +203,7 @@ pub(super) mod tests {
 
 	use super::*;
 	use crate::model::{DraftSaved, DraftSchedule, ProofKind, ProofRule};
-	use crate::ops::{PublishAction, SaveAction};
+	use crate::ops::{PauseAction, PublishAction, SaveAction};
 	use crate::partner_test::button;
 	use crate::test_runtime::{install, settle};
 	use crate::wallet::{FUNDING, LinkFault, StepFault};
@@ -400,6 +400,37 @@ pub(super) mod tests {
 		assert_eq!(screen.shows("It's paused, so nobody can start it."), 1);
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows(CONFIRM), 1);
+	}
+
+	#[test]
+	fn a_safety_hold_is_not_repeated_once_the_action_has_moved_on() {
+		let held = "We're reviewing this action for safety, so it can't go live right now.";
+		let refused = || {
+			let mut screen = Screen::editing(action(DraftStatus::Paused));
+			screen.settle();
+			screen.press(PUBLISH);
+			server_answers::<PauseAction>(Err(refused("safetyHold")));
+			screen.press("Publish now");
+			screen.settle();
+			assert_eq!(screen.shows(held), 1);
+			screen
+		};
+		// It was published from the hub, and then paused again.
+		let mut screen = refused();
+		for status in [DraftStatus::Live, DraftStatus::Paused] {
+			screen.later(action(status));
+			assert_eq!(screen.shows(held), 0, "{status:?}");
+		}
+		// The same, while this page was out of sight.
+		let mut screen = refused();
+		screen.navigation.navigate(Route::Create);
+		screen.ui.pump();
+		screen.navigation.navigate(EditAction {
+			action: "river".into(),
+		});
+		screen.ui.pump();
+		assert_eq!(screen.buttons(&[PUBLISH]), [1]);
+		assert_eq!(screen.shows(held), 0);
 	}
 
 	#[test]
