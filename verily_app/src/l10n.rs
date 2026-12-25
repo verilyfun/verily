@@ -2919,10 +2919,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Map for choosing where the action happens`
 	fn editor_map_label(&self) -> &'static str;
-	/// Shown instead of the place picker map when it cannot load or the platform has no map.
-	///
-	/// `Map unavailable. Enter both coordinates for a location check. For other proof, you can leave both blank.`
-	fn editor_map_unavailable(&self) -> &'static str;
 	/// Label of the completion limit field.
 	///
 	/// `Most completions (optional)`
@@ -3099,6 +3095,30 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Opens`
 	fn editor_opens_label(&self) -> &'static str;
+	/// Under the pin map once the pin is placed, for proof that has to come from the place.
+	///
+	/// `Move the map to move the pin. The hatched circle is where proof counts.`
+	fn editor_pin_map_area_hint(&self) -> &'static str;
+	/// Under the pin map while it shows too much of the world to place a pin.
+	///
+	/// `Zoom in to your place, or use your location. For proof that doesn't check location, you can leave the pin out.`
+	fn editor_pin_map_find(&self) -> &'static str;
+	/// Under the pin map once the pin is placed, for proof that doesn't check location.
+	///
+	/// `Move the map to move the pin.`
+	fn editor_pin_map_hint(&self) -> &'static str;
+	/// Accessible name of the map a creator places the pin on.
+	///
+	/// `Map for placing the pin`
+	fn editor_pin_map_label(&self) -> &'static str;
+	/// Button that places the pin in the middle of the map.
+	///
+	/// `Place the pin here`
+	fn editor_pin_map_place(&self) -> &'static str;
+	/// Under the pin map once streets show and the pin isn't placed yet.
+	///
+	/// `Move the map until the pin is on your place.`
+	fn editor_pin_map_ready(&self) -> &'static str;
 	/// A coordinate is missing or a location proof has no pin.
 	///
 	/// `Enter both latitude and longitude to set the pin.`
@@ -3107,10 +3127,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Where the action happens`
 	fn editor_place_pin(&self) -> &'static str;
-	/// Hint under the place picker map.
-	///
-	/// `Tap the map to move the pin. The hatched circle is where proof counts.`
-	fn editor_place_tap_hint(&self) -> &'static str;
 	/// Model-council verification policy.
 	///
 	/// `Several independent checks (stricter)`
@@ -8575,9 +8591,6 @@ impl Messages for En {
 	fn editor_map_label(&self) -> &'static str {
 		"Map for choosing where the action happens"
 	}
-	fn editor_map_unavailable(&self) -> &'static str {
-		"Map unavailable. Enter both coordinates for a location check. For other proof, you can leave both blank."
-	}
 	fn editor_max_completions_label(&self) -> &'static str {
 		"Most completions (optional)"
 	}
@@ -8714,14 +8727,29 @@ impl Messages for En {
 	fn editor_opens_label(&self) -> &'static str {
 		"Opens"
 	}
+	fn editor_pin_map_area_hint(&self) -> &'static str {
+		"Move the map to move the pin. The hatched circle is where proof counts."
+	}
+	fn editor_pin_map_find(&self) -> &'static str {
+		"Zoom in to your place, or use your location. For proof that doesn't check location, you can leave the pin out."
+	}
+	fn editor_pin_map_hint(&self) -> &'static str {
+		"Move the map to move the pin."
+	}
+	fn editor_pin_map_label(&self) -> &'static str {
+		"Map for placing the pin"
+	}
+	fn editor_pin_map_place(&self) -> &'static str {
+		"Place the pin here"
+	}
+	fn editor_pin_map_ready(&self) -> &'static str {
+		"Move the map until the pin is on your place."
+	}
 	fn editor_place_missing(&self) -> &'static str {
 		"Enter both latitude and longitude to set the pin."
 	}
 	fn editor_place_pin(&self) -> &'static str {
 		"Where the action happens"
-	}
-	fn editor_place_tap_hint(&self) -> &'static str {
-		"Tap the map to move the pin. The hatched circle is where proof counts."
 	}
 	fn editor_policy_council(&self) -> &'static str {
 		"Several independent checks (stricter)"

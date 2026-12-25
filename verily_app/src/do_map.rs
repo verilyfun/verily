@@ -165,18 +165,13 @@ fn distinct(cells: impl Iterator<Item = MapCell>) -> impl Iterator<Item = MapCel
 		.map(|(north, east)| MapCell { north, east })
 }
 
-/// Metres on the ground for each point of the map, at its centre.
-fn metres(camera: Camera) -> f64 {
-	40_075_016.7 * camera.center.lat.to_radians().cos() / camera.world_size()
-}
-
 /// How far from the middle of `cell` its place can be, in points of the map.
 fn doubt(cell: MapCell, camera: Camera) -> f32 {
 	let (latitude, _) = cell.center();
 	let half = 0.5 / f64::from(MapCell::PER_DEGREE);
 	// Reaches the corners of the cell.
 	let degrees = half.hypot(half * latitude.to_radians().cos());
-	(degrees * 40_075_016.7 / 360.0 / metres(camera)) as f32
+	(degrees * street_map::EQUATOR / 360.0 / street_map::metres(camera)) as f32
 }
 
 /// The hatched circle that the place under a pin is somewhere inside of. It
@@ -186,26 +181,8 @@ fn surroundings(cell: MapCell, camera: Camera, (width, height): Size) -> Option<
 	if radius < REACH * 1.5 {
 		return None;
 	}
-	let (x, y) = camera.project(center(cell), width, height);
-	let side = 2.0 * radius + 4.0;
-	let middle = f64::from(side) / 2.0;
-	Some(
-		Sketch::builder()
-			.width(side)
-			.height(side)
-			.shapes(vec![Shape::circle(middle, middle, f64::from(2.0 * radius))])
-			.theme(Role::Place.pen())
-			.stroke(Role::Place.tone())
-			.fill(Role::Place.tone())
-			.fill_style(FillStyle::Hachure)
-			.seed(133)
-			.class("absolute opacity-60")
-			.build()
-			.with_style(|style| {
-				style.inset.left = Dimension::Points(x - side / 2.0);
-				style.inset.top = Dimension::Points(y - side / 2.0);
-			}),
-	)
+	let middle = camera.project(center(cell), width, height);
+	Some(street_map::area(middle, radius))
 }
 
 /// The map, with what was `found`, or while a search still runs without it.
@@ -337,7 +314,7 @@ pub(super) fn actions(
 		);
 	}
 
-	let km = (f64::from(size.0) * metres(camera) / 1000.0)
+	let km = (f64::from(size.0) * street_map::metres(camera) / 1000.0)
 		.round()
 		.max(1.0) as i64;
 	// How far something is from a map's middle isn't how far away it is.
@@ -404,7 +381,7 @@ pub(super) fn actions(
 		.children(held.map(|_| {
 			View()
 				.class("flex-row flex-wrap items-center justify-center gap-3 py-1")
-				.child(street_map::moves(camera, move_to))
+				.child(street_map::moves(camera, move_to, 96.0))
 				.children((!cells.is_empty()).then(|| {
 					chrome::Quiet::builder()
 						.label(l.do_map_show_all())
@@ -449,19 +426,6 @@ fn symbol(count: usize, active: bool, seed: i64, halo: &str) -> Element {
 			);
 		}
 	}
-	let filled = |shape, tone, seed| {
-		Sketch::builder()
-			.width(44.0)
-			.height(44.0)
-			.shapes(vec![shape])
-			.theme(Role::Place.pen())
-			.stroke(tone)
-			.fill(tone)
-			.fill_style(FillStyle::Solid)
-			.seed(seed)
-			.class("absolute left-0 top-0")
-			.build()
-	};
 	if count > 1 {
 		symbol = symbol.child(
 			Sketch::builder()
@@ -486,23 +450,7 @@ fn symbol(count: usize, active: bool, seed: i64, halo: &str) -> Element {
 		};
 		symbol.child(Text(count.to_string()).class(format!("{} {ink}", theme::LABEL)))
 	} else if active {
-		let pin = Shape::polygon([
-			(22.0, 40.0),
-			(10.0, 24.0),
-			(8.0, 16.0),
-			(12.0, 8.0),
-			(22.0, 4.0),
-			(32.0, 8.0),
-			(36.0, 16.0),
-			(34.0, 24.0),
-		]);
-		symbol
-			.child(filled(pin, Role::Place.tone(), seed + 1))
-			.child(filled(
-				Shape::circle(22.0, 17.0, 9.0),
-				verily_ink::PAPER,
-				seed + 2,
-			))
+		symbol.child(street_map::filled_pin(seed + 1))
 	} else {
 		symbol.child(sketches::pin(32.0, seed + 1))
 	}
@@ -542,7 +490,7 @@ mod tests {
 			assert!(marker.x >= INSET - 1.0);
 			assert!(marker.x <= SMALLEST.0 - street_map::CONTROLS - INSET + 1.0);
 		}
-		let across = f64::from(SMALLEST.0) * metres(camera);
+		let across = f64::from(SMALLEST.0) * street_map::metres(camera);
 		assert!((15_000.0..25_000.0).contains(&across), "{across}");
 	}
 
