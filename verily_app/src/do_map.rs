@@ -44,7 +44,8 @@ fn center(cell: MapCell) -> LatLng {
 	LatLng::new(latitude, longitude)
 }
 
-/// The camera that shows every cell beside the zoom buttons.
+/// The camera that shows every cell beside the zoom buttons and above the
+/// credit.
 ///
 /// It cuts the longitude circle in its largest empty gap, so neighbouring
 /// cells across the date line stay together.
@@ -74,10 +75,9 @@ fn fit(cells: &[MapCell], (width, height): Size) -> Camera {
 		.wrapped(),
 		center(MapCell { north, east: last }).wrapped(),
 	);
-	let free = width - street_map::CONTROLS;
-	let camera = Camera::fit(bounds, free, height, INSET);
-	Camera::new(camera.center, camera.zoom.min(OPENING_ZOOM))
-		.dragged(-street_map::CONTROLS / 2.0, 0.0)
+	let (right, bottom) = (street_map::CONTROLS, street_map::CREDIT);
+	let camera = Camera::fit(bounds, width - right, height - bottom, INSET);
+	Camera::new(camera.center, camera.zoom.min(OPENING_ZOOM)).dragged(-right / 2.0, -bottom / 2.0)
 }
 
 /// Pins whose targets would overlap share one. Moving the map keeps the
@@ -412,7 +412,11 @@ mod tests {
 		assert_eq!(markers[0].indices, [0, 1]);
 		assert!(markers[0].x < markers[1].x && markers[0].y > markers[1].y);
 		for marker in markers {
-			assert!((INSET - 1.0..=SMALLEST.1 - INSET + 1.0).contains(&marker.y));
+			let bottom = SMALLEST.1 - street_map::CREDIT - INSET;
+			assert!(
+				(INSET - 1.0..=bottom + 1.0).contains(&marker.y),
+				"{marker:?}"
+			);
 			assert!(marker.x >= INSET - 1.0);
 			assert!(marker.x <= SMALLEST.0 - street_map::CONTROLS - INSET + 1.0);
 		}
@@ -454,7 +458,11 @@ mod tests {
 		let cells = world.map(|(lat, lng)| MapCell::rounded(lat, lng).unwrap());
 		let camera = fit(&cells, SMALLEST);
 		for marker in group(&cells, camera, SMALLEST) {
-			assert!((INSET - 1.0..=SMALLEST.1 - INSET + 1.0).contains(&marker.y));
+			let bottom = SMALLEST.1 - street_map::CREDIT - INSET;
+			assert!(
+				(INSET - 1.0..=bottom + 1.0).contains(&marker.y),
+				"{marker:?}"
+			);
 			assert!(marker.x >= INSET - 1.0, "{marker:?}");
 			let right = SMALLEST.0 - street_map::CONTROLS - INSET;
 			assert!(marker.x <= right + 1.0, "{marker:?}");
@@ -841,6 +849,7 @@ mod tests {
 			assert_eq!(credit.props.href(), Some(address));
 			assert!(credit.frame.x + credit.frame.width <= map.x + map.width);
 			assert!(credit.frame.y + credit.frame.height <= map.y + map.height);
+			assert!(credit.frame.y >= map.y + map.height - street_map::CREDIT);
 		}
 	}
 

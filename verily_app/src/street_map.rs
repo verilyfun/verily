@@ -46,6 +46,8 @@ const DEEPEST: f64 = 14.0;
 const FRESH: Duration = Duration::from_hours(24);
 /// Room for the zoom buttons at a map's right edge.
 pub(crate) const CONTROLS: f32 = 56.0;
+/// Room for the credit at a map's lower edge.
+pub(crate) const CREDIT: f32 = 18.0;
 
 /// Width and height, in points.
 pub(crate) type Size = (f32, f32);
