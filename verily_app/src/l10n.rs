@@ -963,6 +963,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Opening the request…`
 	fn approve_loading(&self) -> &'static str;
+	/// In the reward part of a change that publishes a draft whose reward was funded before. Confirming takes no more money.
+	///
+	/// `{total} is already locked in escrow`
+	fn approve_locked_already(&self, total: &str) -> String;
+	/// Below approveOutdated. The agent may not be able to repeat the request, so it doesn't say that it can.
+	///
+	/// `This request did nothing. Ask your agent to look at the action again.`
+	fn approve_look_again(&self) -> &'static str;
 	/// The quick check on a photo or recording.
 	///
 	/// `The phone looks for: {target}`
@@ -1095,6 +1103,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{amount} each, for up to {count, plural, =1{1 payout} other{{count} payouts}}`
 	fn approve_reward(&self, amount: &str, count: i64) -> String;
+	/// The request was to publish a draft with its reward.
+	///
+	/// `The reward ended before you confirmed`
+	fn approve_reward_ended(&self) -> &'static str;
 	/// The change was confirmed and saved privately.
 	///
 	/// `Saved as a draft`
@@ -1147,6 +1159,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your agent took this back`
 	fn approve_withdrawn(&self) -> &'static str;
+	/// Below approveRewardEnded. An agent can't do it.
+	///
+	/// `Nothing was published. You can still publish the draft yourself, without the reward.`
+	fn approve_without_reward(&self) -> &'static str;
 	/// The phone is confirming the change.
 	///
 	/// `Confirming…`
@@ -3815,6 +3831,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{title} is paused. No one can start it until you publish it again.`
 	fn hub_paused(&self, title: &str) -> String;
+	/// In place of Pause on a live action, until the server answers.
+	///
+	/// `Pausing…`
+	fn hub_pausing(&self) -> &'static str;
 	/// Primary button that starts a new action.
 	///
 	/// `Post an action`
@@ -3827,6 +3847,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{title} is live.`
 	fn hub_published(&self, title: &str) -> String;
+	/// In place of Publish on a paused action, until the server answers.
+	///
+	/// `Publishing…`
+	fn hub_publishing(&self) -> &'static str;
 	/// Button on a creator's action that opens it where they manage its reward.
 	///
 	/// `Your reward`
@@ -5399,6 +5423,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{count, plural, =0{No rewards left} =1{1 reward left} other{{count} rewards left}}`
 	fn reward_remaining(&self, count: i64) -> String;
+	/// In place of a button's own words, such as Accept or Reject, while its decision is being saved.
+	///
+	/// `Saving…`
+	fn saving(&self) -> &'static str;
 	/// Heading of the account section.
 	///
 	/// `Your account`
@@ -6923,6 +6951,12 @@ impl Messages for En {
 	fn approve_loading(&self) -> &'static str {
 		"Opening the request…"
 	}
+	fn approve_locked_already(&self, total: &str) -> String {
+		format!("{total} is already locked in escrow")
+	}
+	fn approve_look_again(&self) -> &'static str {
+		"This request did nothing. Ask your agent to look at the action again."
+	}
 	fn approve_looks_for(&self, target: &str) -> String {
 		format!("The phone looks for: {target}")
 	}
@@ -7027,6 +7061,9 @@ impl Messages for En {
 		};
 		format!("{amount} each, for up to {count_form}")
 	}
+	fn approve_reward_ended(&self) -> &'static str {
+		"The reward ended before you confirmed"
+	}
 	fn approve_saved(&self) -> &'static str {
 		"Saved as a draft"
 	}
@@ -7069,6 +7106,9 @@ impl Messages for En {
 	}
 	fn approve_withdrawn(&self) -> &'static str {
 		"Your agent took this back"
+	}
+	fn approve_without_reward(&self) -> &'static str {
+		"Nothing was published. You can still publish the draft yourself, without the reward."
 	}
 	fn approve_working(&self) -> &'static str {
 		"Confirming…"
@@ -9183,6 +9223,9 @@ impl Messages for En {
 	fn hub_paused(&self, title: &str) -> String {
 		format!("{title} is paused. No one can start it until you publish it again.")
 	}
+	fn hub_pausing(&self) -> &'static str {
+		"Pausing…"
+	}
 	fn hub_post_action(&self) -> &'static str {
 		"Post an action"
 	}
@@ -9191,6 +9234,9 @@ impl Messages for En {
 	}
 	fn hub_published(&self, title: &str) -> String {
 		format!("{title} is live.")
+	}
+	fn hub_publishing(&self) -> &'static str {
+		"Publishing…"
 	}
 	fn hub_reward(&self) -> &'static str {
 		"Your reward"
@@ -10486,6 +10532,9 @@ impl Messages for En {
 		} else {
 			format!("{count} rewards left")
 		}
+	}
+	fn saving(&self) -> &'static str {
+		"Saving…"
 	}
 	fn settings_account_title(&self) -> &'static str {
 		"Your account"
