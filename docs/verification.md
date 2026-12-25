@@ -627,6 +627,10 @@ evidence, in its own process, and that replay is what decides.
   a label from the allow-list (`allowed_labels_for` in
   `verily_verification::local_check`), a minimum score of 0.3 to 0.99, and 1 to
   30 matching frames or audio windows (one for a photo).
+- **What people see.** The step names what is looked or listened for, such as
+  a thumbs up, because nobody can pass a check they don't know about. The
+  prompt a model gets, `minScore` and `minFrames` are never shown to
+  participants.
 - **Pinning.** Models are pinned by Google's versioned `mediapipe-models` URL,
   byte length, and SHA-256. The server opens each as `<sha256>.model` in
   `VERILY_LOCAL_CHECK_MODEL_CACHE` and checks length and digest on every load.

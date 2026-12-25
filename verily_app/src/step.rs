@@ -11,12 +11,15 @@ use verily_shared::ActionMovementKind;
 
 use crate::camera::CameraChoice;
 use crate::chrome;
+use crate::editor::quick_name;
 use crate::host::Camera;
 use crate::host::coaching::Target;
 use crate::l10n::use_l10n;
 use crate::live::motion_target;
 use crate::model::ProofKind;
 use crate::model::ProofNeed;
+use crate::model::QuickCheckFor;
+use crate::model::QuickTask;
 use crate::ops::GetProofStep;
 
 /// A step's lines, each said once.
@@ -28,6 +31,8 @@ pub(crate) struct Words {
 	/// How many repetitions of which movement, such as "10 squats".
 	pub goal: Option<String>,
 	pub instructions: Vec<String>,
+	/// What Verily looks or listens for in it, such as a thumbs up.
+	pub checked_for: Option<String>,
 	/// Where to put the phone so that every repetition can be counted.
 	pub placement: Option<&'static str>,
 }
@@ -55,6 +60,7 @@ impl Words {
 				.filter(|line| !line.is_empty() && !said(line))
 				.map(ToOwned::to_owned)
 				.collect(),
+			checked_for: proof.quick_check.as_ref().map(checked_for),
 			placement: target.map(|target| placement(target.kind)),
 		}
 	}
@@ -94,6 +100,15 @@ pub(crate) fn goal(target: Target) -> String {
 		SideBends => l10n.movement_target_side_bends(n),
 		FootballKickUps => l10n.movement_target_football_kick_ups(n),
 		TableTennisBounces => l10n.movement_target_table_tennis_bounces(n),
+	}
+}
+
+fn checked_for(check: &QuickCheckFor) -> String {
+	let l10n = use_l10n();
+	let name = quick_name(check.task, &check.label);
+	match check.task {
+		QuickTask::Gesture | QuickTask::Object => l10n.local_check_after_finish_look(&name),
+		QuickTask::Sound => l10n.local_check_after_finish_listen(&name),
 	}
 }
 
@@ -138,6 +153,7 @@ pub(crate) fn Step(
 		.child(chrome::Title(words.title))
 		.children(words.goal.map(chrome::Body))
 		.children(words.instructions.into_iter().map(chrome::Body))
+		.children(words.checked_for.map(chrome::Body))
 		.children(Fragment::new().with(words.placement.map(chrome::Muted)))
 		.child(CameraChoice(proof, camera))
 }

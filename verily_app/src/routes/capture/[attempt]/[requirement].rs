@@ -2761,6 +2761,7 @@ mod tests {
 					movement_kind: movement.map(ToOwned::to_owned),
 					target_repetitions: movement.map(|_| 10),
 					motion: None,
+					quick_check: None,
 				},
 			);
 			let store = crate::state::Store::default();
@@ -2823,6 +2824,7 @@ mod tests {
 					movement_kind: movement.map(ToOwned::to_owned),
 					target_repetitions: movement.map(|_| 10),
 					motion: None,
+					quick_check: None,
 				},
 			);
 			let store = crate::state::Store::default();
