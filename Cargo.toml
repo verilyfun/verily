@@ -76,7 +76,7 @@ leptoskit_plugin_speech = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_web_auth = { version = "=0.5.1", default-features = false }
 leptoskit_router = { version = "=0.5.1", default-features = false }
 leptoskit_rpc = { version = "=0.5.1", default-features = false }
-leptoskit_skribble = { version = "=0.5.1", default-features = false }
+leptoskit_skribble = { version = "=0.5.2", default-features = false }
 leptoskit_testing = { version = "=0.5.1", default-features = false }
 # Native hosts enable `leptoskit-host` and require a matching bridge.
 mediapipe = { package = "mediapipe_core", version = "=0.3.0", default-features = false }
@@ -108,7 +108,3 @@ codegen-units = 1
 # Keep host proc-macros loadable on macOS 27 (rust-lang/rust#157750).
 [profile.release.build-override]
 strip = "none"
-
-# TEMPORARY, until leptoskit_skribble with skribble#365 is on crates.io.
-[patch.crates-io]
-leptoskit_skribble = { git = "https://github.com/openbudgetfun/skribble", rev = "63f6039" }
