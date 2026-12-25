@@ -235,10 +235,16 @@ pub async fn finish_verification_request(
 	}
 	let mut attempt = attempt_of(tx, &request).await?.ok_or_else(unavailable)?;
 	// A check-in needs nobody else, so its receipt can be final already.
-	if status_of(&attempt.status) == AttemptStatus::CollectingEvidence
-		&& settle(tx, backend, &mut attempt).await? == AttemptStatus::CollectingEvidence
-	{
-		return Err(rpc::Error::invalid("proofMissing"));
+	if status_of(&attempt.status) == AttemptStatus::CollectingEvidence {
+		match settle(tx, backend, &mut attempt).await? {
+			AttemptStatus::CollectingEvidence => {
+				return Err(rpc::Error::invalid("proofMissing"));
+			}
+			AttemptStatus::Verifying => {
+				cx.enqueue(crate::jobs::LineUpRecordings {}).await?;
+			}
+			_ => {}
+		}
 	}
 	let code = random_token(32);
 	let mut request = VerificationRequestRow::get(tx, request.id)
