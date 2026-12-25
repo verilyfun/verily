@@ -508,6 +508,42 @@ pub mod guest {
 mod tests {
 	use super::*;
 
+	/// LeptosKit refuses a method that the native plugin doesn't list, even
+	/// when the plugin has code for it.
+	#[test]
+	fn both_phones_list_every_method() {
+		let listed = |source: &str, before: &str, after: char| -> Vec<MethodId> {
+			let (_, list) = source.split_once(before).expect("the list of methods");
+			let (list, _) = list.split_once(after).expect("the end of the list");
+			list.split(',')
+				.map(|id| MethodId(id.trim().parse().expect("a method's number")))
+				.collect()
+		};
+		let android = listed(
+			include_str!("../android/VerilyCapturePlugin.kt"),
+			"override val methods: IntArray = intArrayOf(",
+			')',
+		);
+		assert_eq!(android, METHODS);
+		let apple = listed(
+			include_str!("../apple/VerilyCapturePlugin.swift"),
+			"public let methods: [UInt32] = [",
+			']',
+		);
+		// Apple devices use LeptosKit's own location plugin.
+		let expected: Vec<_> = METHODS
+			.iter()
+			.copied()
+			.filter(|method| *method != CAPTURE_LOCATION)
+			.collect();
+		assert_eq!(apple, expected);
+		// And this list is every method there is.
+		let declared = include_str!("lib.rs")
+			.lines()
+			.filter(|line| line.starts_with("pub const ") && line.contains(": MethodId = "));
+		assert_eq!(METHODS.len(), declared.count());
+	}
+
 	#[test]
 	fn what_is_read_during_a_recording_has_its_own_registered_methods() {
 		assert_eq!([POLL_MOVEMENT, SOUND_LEVEL], [MethodId(12), MethodId(13)]);

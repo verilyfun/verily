@@ -75,7 +75,7 @@ class VerilyCapturePlugin(
     context: Context,
 ) : NativePlugin {
     override val name: String = "verily-capture"
-    override val methods: IntArray = intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+    override val methods: IntArray = intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
 
     private val hostContext = context
     private val appContext = context.applicationContext
