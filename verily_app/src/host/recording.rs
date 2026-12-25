@@ -12,6 +12,10 @@ use crate::model::{CaptureWindow, RecordingLimits};
 /// past it.
 const MARGIN_MS: u64 = 700;
 
+/// How long people see that they reached their target before the recording
+/// stops by itself.
+const TARGET_HOLD: Duration = Duration::from_millis(1_500);
+
 /// The lengths this window takes. A server that doesn't say still gets a
 /// recording of up to a minute.
 pub(crate) fn limits(window: &CaptureWindow) -> RecordingLimits {
@@ -84,6 +88,26 @@ impl Clock {
 					// The phone still ends the recording at the limit.
 					return;
 				}
+			}
+		});
+	}
+
+	/// Calls `stop` soon after the target was reached, so that nobody has to
+	/// walk back to the phone. A recording that is still too short goes on
+	/// until it's long enough.
+	pub(crate) fn finish(
+		self,
+		current: impl Fn() -> bool + 'static,
+		stop: impl FnOnce() + 'static,
+	) {
+		Executor::spawn_local(async move {
+			let mut wait = TARGET_HOLD;
+			while try_sleep(wait).await.is_ok() && current() {
+				if self.length.get_untracked() != Length::TooShort {
+					stop();
+					return;
+				}
+				wait = Duration::from_millis(200);
 			}
 		});
 	}
@@ -173,6 +197,37 @@ mod tests {
 			after(60_000);
 			assert_eq!(clock.seconds.get_untracked(), 4);
 			assert_eq!(clock.length.get_untracked(), Length::LongEnough);
+			assert_eq!(stops.get(), 0);
+		});
+	}
+
+	#[test]
+	fn a_reached_target_ends_a_recording_that_is_long_enough() {
+		Owner::new().with(|| {
+			for (reached, end) in [(1_000, 5_100), (6_000, 7_500)] {
+				let (clock, running, stops) = started(5, 60);
+				let stopped = Rc::clone(&stops);
+				let current = Rc::clone(&running);
+				after(reached);
+				clock.finish(
+					move || current.get(),
+					move || stopped.set(stopped.get() + 1),
+				);
+				after(end - reached - 1);
+				assert_eq!(stops.get(), 0, "reached after {reached} ms");
+				after(1);
+				assert_eq!(stops.get(), 1, "reached after {reached} ms");
+			}
+			// Somebody who stopped it already isn't followed into the next one.
+			let (clock, running, stops) = started(5, 60);
+			let stopped = Rc::clone(&stops);
+			let current = Rc::clone(&running);
+			clock.finish(
+				move || current.get(),
+				move || stopped.set(stopped.get() + 1),
+			);
+			running.set(false);
+			after(30_000);
 			assert_eq!(stops.get(), 0);
 		});
 	}
