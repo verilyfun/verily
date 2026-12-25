@@ -66,6 +66,7 @@ leptoskit_plugin_device_keys = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_device_motion = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_filesystem = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_http = { version = "=0.5.1", default-features = false }
+leptoskit_plugin_linking = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_local_authentication = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_location = { version = "=0.5.1", default-features = false }
 leptoskit_plugin_permissions = { version = "=0.5.1", default-features = false }

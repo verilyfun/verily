@@ -340,6 +340,10 @@ pub struct ReviewRow {
 	pub kind: ProofKind,
 	/// Server-owned reason key, shown with a translated sentence.
 	pub reason: String,
+	/// What Verily measured. Without a recording to open, this is all a
+	/// reviewer has to decide by.
+	#[serde(default)]
+	pub measured: Option<ProofMeasurement>,
 	/// Short-lived version-pinned URL minted by the server for reviewers only.
 	#[serde(default)]
 	pub media_review_url: Option<String>,
@@ -355,6 +359,44 @@ impl std::fmt::Debug for ReviewRow {
 			.field("kind", &self.kind)
 			.finish_non_exhaustive()
 	}
+}
+
+/// What Verily measured in one proof. It holds no coordinates, no model and no
+/// confidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProofMeasurement {
+	/// A check-in, measured from the middle of the place.
+	Place {
+		distance_meters: u32,
+		radius_meters: u32,
+		/// How exact the phone said its position was.
+		accuracy_meters: u32,
+	},
+	/// Turns, shakes or tosses that Verily counted in the sensor trace.
+	Repetitions {
+		counted: u32,
+		wanted: u32,
+		seconds: u32,
+	},
+	Stillness {
+		steady: bool,
+		seconds: u32,
+	},
+	/// A photo or recording that a check on the server looked at.
+	Media {
+		/// `None` for a photo.
+		#[serde(default)]
+		seconds: Option<u32>,
+		#[serde(default)]
+		shortest_seconds: Option<u32>,
+		#[serde(default)]
+		longest_seconds: Option<u32>,
+		/// What the check looked or listened for, from Verily's own list.
+		task: QuickTask,
+		label: String,
+		found: bool,
+	},
 }
 
 /// A creator's draft or live action.
@@ -534,7 +576,18 @@ pub enum DraftFunding {
 	#[default]
 	Editable,
 	AwaitingFunding,
+	/// Funded, and on offer once the action is live.
 	Locked,
+	/// It was funded and has ended, so nobody can earn it any more.
+	Ended,
+}
+
+impl DraftFunding {
+	/// Whether the escrow was ever opened, so there's nothing left to fund.
+	#[must_use]
+	pub const fn was_funded(self) -> bool {
+		matches!(self, Self::Locked | Self::Ended)
+	}
 }
 
 /// Dates are RFC 3339 instants. The time zone sets the daily reset boundary.
@@ -598,6 +651,11 @@ impl DraftStatus {
 pub struct DraftInput {
 	/// The draft to replace. Leave it out for a new action.
 	pub id: Option<String>,
+	/// The stored version Verily's own editor read. Leave it out: an agent's
+	/// edit names its revision beside the draft.
+	// The server saves over that version only, so a new draft has none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub revision: Option<i64>,
 	/// Verily reports this for an action that is no draft any more. Leave it
 	/// out: it changes nothing.
 	// Skipped for a draft, so older editors can still open one.
@@ -641,6 +699,7 @@ impl DraftInput {
 	pub fn blank() -> Self {
 		Self {
 			id: None,
+			revision: None,
 			status: DraftStatus::Draft,
 			title: String::new(),
 			summary: String::new(),
@@ -680,8 +739,9 @@ impl DraftInput {
 			_ => true,
 		});
 		let aimed = !self.proofs.contains(&ProofKind::Movement) || self.motion.is_some();
-		// A status would be signed without being shown, and do nothing.
-		self.status.is_draft() && scheduled && proved && judged && aimed
+		// A status or a revision would be signed without being shown. The first
+		// does nothing, and an edit names the second beside its draft.
+		self.status.is_draft() && self.revision.is_none() && scheduled && proved && judged && aimed
 	}
 
 	/// The App that confirms the proof, when one does.
@@ -861,7 +921,7 @@ pub enum AgentRequestStatus {
 	Declined,
 	/// The agent took it back.
 	Withdrawn,
-	/// The action changed after the agent asked.
+	/// The action changed, or its reward ended, after the agent asked.
 	Outdated,
 	/// Nobody confirmed it in time.
 	Expired,
@@ -948,6 +1008,8 @@ pub enum PhoneApproval {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DraftSaved {
 	pub id: String,
+	/// The version that is stored now, for the next save, publish or funding.
+	pub revision: i64,
 }
 
 /// Publish is live only when the server says the escrow was funded on chain.

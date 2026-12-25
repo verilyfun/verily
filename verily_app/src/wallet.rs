@@ -179,23 +179,28 @@ pub fn funding_signature_from_wallet(signed: &Map<String, Value>) -> Result<Stri
 
 /// Asks the creator's mobile wallet to sign and send the server-prepared
 /// `OpenEscrow` funding transaction, then asks the server to verify chain state.
-pub fn begin_fund_escrow(action_id: String, done: impl FnOnce(Result<(), LinkFault>) + 'static) {
+/// The server prepares none if the draft has changed since `revision`.
+pub fn begin_fund_escrow(
+	action_id: String,
+	revision: i64,
+	done: impl FnOnce(Result<(), LinkFault>) + 'static,
+) {
 	#[cfg(all(feature = "android", target_arch = "wasm32"))]
 	{
-		session::start_fund(action_id, done);
+		session::start_fund(action_id, revision, done);
 	}
 	#[cfg(test)]
-	FUNDING.with_borrow_mut(|open| *open = Some((action_id, Box::new(done))));
+	FUNDING.with_borrow_mut(|open| *open = Some((action_id, revision, Box::new(done))));
 	#[cfg(not(any(test, all(feature = "android", target_arch = "wasm32"))))]
 	{
-		let _ = action_id;
+		let _ = (action_id, revision);
 		done(Err(LinkFault::Unsupported));
 	}
 }
 
-/// The action a test is funding, and how to answer for its wallet.
+/// The action and version a test is funding, and how to answer for its wallet.
 #[cfg(test)]
-pub(crate) type OpenFunding = (String, Box<dyn FnOnce(Result<(), LinkFault>)>);
+pub(crate) type OpenFunding = (String, i64, Box<dyn FnOnce(Result<(), LinkFault>)>);
 
 #[cfg(test)]
 thread_local! {
@@ -353,6 +358,7 @@ mod session {
 
 	pub(super) fn start_fund(
 		action_id: String,
+		revision: i64,
 		done: impl FnOnce(Result<(), LinkFault>) + 'static,
 	) {
 		if BUSY.replace(true) {
@@ -360,7 +366,7 @@ mod session {
 			return;
 		}
 		leptoskit::guest::spawn(async move {
-			let result = fund(action_id).await;
+			let result = fund(action_id, revision).await;
 			BUSY.set(false);
 			done(result);
 		});
@@ -373,9 +379,9 @@ mod session {
 		result
 	}
 
-	async fn fund(action_id: String) -> Result<(), LinkFault> {
+	async fn fund(action_id: String, revision: i64) -> Result<(), LinkFault> {
 		let mut events = take_events()?;
-		let result = connect_and_fund(&mut events, action_id).await;
+		let result = connect_and_fund(&mut events, action_id, revision).await;
 		EVENTS.with(|slot| *slot.borrow_mut() = Some(events));
 		result
 	}
@@ -405,7 +411,11 @@ mod session {
 		outcome
 	}
 
-	async fn connect_and_fund(events: &mut Events, action_id: String) -> Result<(), LinkFault> {
+	async fn connect_and_fund(
+		events: &mut Events,
+		action_id: String,
+		revision: i64,
+	) -> Result<(), LinkFault> {
 		let mut unrelated = VecDeque::new();
 		let mut wallet = GuestMobileWallet::connect_android(events, |event: Event| {
 			if unrelated.len() == UNRELATED_LIMIT {
@@ -416,7 +426,7 @@ mod session {
 		})
 		.await
 		.map_err(map_session)?;
-		let outcome = sign_and_send_escrow(&mut wallet, action_id).await;
+		let outcome = sign_and_send_escrow(&mut wallet, action_id, revision).await;
 		let _closed = wallet.close().await;
 		outcome
 	}
@@ -452,6 +462,7 @@ mod session {
 	async fn sign_and_send_escrow(
 		wallet: &mut GuestMobileWallet,
 		action_id: String,
+		revision: i64,
 	) -> Result<(), LinkFault> {
 		let authorize = wallet
 			.call(Method::Authorize, authorize_params()?)
@@ -461,6 +472,7 @@ mod session {
 		let plan = leptoskit::rpc::client::call(PrepareRewardFunding {
 			action_id: action_id.clone(),
 			creator_wallet: address.to_string(),
+			revision,
 		})
 		.await
 		.map_err(|_| LinkFault::Failed)?;

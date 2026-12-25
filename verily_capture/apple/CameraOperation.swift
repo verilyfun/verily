@@ -117,6 +117,8 @@ final class CameraOperation {
     private var pending: CheckedContinuation<CameraResult, Error>?
     private var timeout: Task<Void, Never>?
     private var phase = Phase.idle
+    /// Whether something else took the camera before Stop asked for the movie.
+    private(set) var lostRecording = false
     /// By when the app has asked for the movie, counted from its first frame.
     private var deadline = ContinuousClock.now
 
@@ -212,7 +214,11 @@ final class CameraOperation {
     }
 
     func fail(_ error: PluginError) {
-        if case .closed = phase { return }
+        switch (phase, error) {
+        case (.closed, _): return
+        case (.recording, .cancelled), (.ready, .cancelled): lostRecording = true
+        default: break
+        }
         pending?.resume(throwing: error)
         close()
     }

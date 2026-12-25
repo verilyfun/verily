@@ -28,6 +28,7 @@ use leptoskit_db::Statement;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
+use verily_api::ProofMeasurement;
 use verily_rewards::RewardsError;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::WalletLinkChallengeRow;
@@ -382,8 +383,11 @@ async fn verify_claim(
 		job.attempt_id,
 		format!("{}:{}", job.id, job.attempt_count),
 	);
-	let (decision, votes) =
-		assess_evidence(budget, backend, &evidence, requirement, bound_spoken).await;
+	let Assessment {
+		decision,
+		votes,
+		measured,
+	} = assess_evidence(budget, backend, &evidence, requirement, bound_spoken).await;
 
 	db.transaction(async |tx| {
 		// This conditional write locks the claim. Completion is visible only if
@@ -399,6 +403,17 @@ async fn verify_claim(
 		}
 		for vote in votes {
 			vote.insert(tx).await?;
+		}
+		if let Some(measured) = &measured {
+			// Only this column. The phone may be adding its signature right now.
+			Evidence::update()
+				.filter(|row| row.id.eq(evidence.id))
+				.set(
+					|row| row.measurement,
+					crate::serve::stored_measurement(measured),
+				)
+				.run(tx)
+				.await?;
 		}
 		decision.insert(tx).await?;
 		crate::serve::settle(tx, &backend.0, &mut attempt).await?;
@@ -432,25 +447,31 @@ async fn verification_superseded(
 		.await
 }
 
+/// What the server made of one proof, before anything is written.
+struct Assessment {
+	decision: NewEvidenceDecision,
+	votes: Vec<NewEvidenceVerificationVoteRow>,
+	measured: Option<ProofMeasurement>,
+}
+
 async fn assess_evidence(
 	budget: AttemptBudget,
 	backend: &BackendHandle,
 	evidence: &Evidence,
 	requirement: ActionRequirementView,
 	bound_spoken: Option<SpokenChallengeRow>,
-) -> (NewEvidenceDecision, Vec<NewEvidenceVerificationVoteRow>) {
-	let unavailable = || {
-		(
-			NewEvidenceDecision {
-				evidence_id: evidence.id,
-				status: "manual_review".to_owned(),
-				verifier_type: "manual-review-fallback".to_owned(),
-				reason_code: "media_unavailable".to_owned(),
-				summary: "A person will check this proof.".to_owned(),
-				reviewed_by: None,
-			},
-			Vec::new(),
-		)
+) -> Assessment {
+	let unavailable = || Assessment {
+		decision: NewEvidenceDecision {
+			evidence_id: evidence.id,
+			status: "manual_review".to_owned(),
+			verifier_type: "manual-review-fallback".to_owned(),
+			reason_code: "media_unavailable".to_owned(),
+			summary: "A person will check this proof.".to_owned(),
+			reviewed_by: None,
+		},
+		votes: Vec::new(),
+		measured: None,
 	};
 	let Some((storage_path, version_id)) = crate::serve::media_pin(evidence, requirement.kind)
 	else {
@@ -488,10 +509,11 @@ async fn assess_evidence(
 	if let Some(replayed) = &replayed
 		&& !asks_for_more(&requirement)
 	{
-		return (
-			replayed.decision(evidence.id),
-			vec![replayed.vote(evidence.id)],
-		);
+		return Assessment {
+			decision: replayed.decision(evidence.id),
+			votes: vec![replayed.vote(evidence.id)],
+			measured: replayed.measured(),
+		};
 	}
 
 	let (decision, mut votes) = assess_with_models(
@@ -505,11 +527,18 @@ async fn assess_evidence(
 	)
 	.await;
 	let Some(replayed) = replayed else {
-		return (decision, votes);
+		return Assessment {
+			decision,
+			votes,
+			measured: None,
+		};
 	};
-	let decision = replayed.weigh(decision);
 	votes.insert(0, replayed.vote(evidence.id));
-	(decision, votes)
+	Assessment {
+		decision: replayed.weigh(decision),
+		votes,
+		measured: replayed.measured(),
+	}
 }
 
 /// Whether the rule needs more than its local check: a spoken word, which the

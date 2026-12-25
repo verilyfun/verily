@@ -34,6 +34,7 @@ import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import com.google.mlkit.vision.barcode.BarcodeScanner
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
@@ -87,6 +88,13 @@ class VerilyCapturePlugin(
     private var activeAudioRecorder: MediaRecorder? = null
     private var activeAudioFile: File? = null
 
+    /** Whether leaving the app ended the last recording. The next Stop says so. */
+    private var interrupted = false
+
+    /** A sound recording that went on elsewhere is not one continuous capture. */
+    private val leavingEndsSound =
+        LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) interruptAudio() }
+
     @Volatile
     private var closed = false
 
@@ -137,11 +145,7 @@ class VerilyCapturePlugin(
                 video?.file?.delete()
             }
         } finally {
-            keepScreenOn(false)
-            activeAudioRecorder?.release()
-            activeAudioRecorder = null
-            activeAudioFile?.delete()
-            activeAudioFile = null
+            discardAudio()
             analysisExecutor.shutdown()
             for (entry in capturedFiles.values) {
                 entry.file.delete()
@@ -209,6 +213,7 @@ class VerilyCapturePlugin(
             throw PluginException(PluginException.INVALID_ARGUMENT)
         }
         val recordAudio = audioFlag == 1
+        interrupted = false
         requirePermission(Manifest.permission.CAMERA)
         if (recordAudio) requirePermission(Manifest.permission.RECORD_AUDIO)
         val provider = cameraProvider()
@@ -280,7 +285,7 @@ class VerilyCapturePlugin(
 
     private suspend fun handleStopVideo(payload: ByteArray): ByteArray {
         if (payload.isNotEmpty()) throw PluginException(PluginException.INVALID_ARGUMENT)
-        val video = activeVideo ?: throw PluginException(PluginException.INVALID_ARGUMENT)
+        val video = activeVideo ?: throw nothingToStop()
         activeVideo = null
         return captureMedia(video.file, "video/mp4") {
             video.session.use {
@@ -313,6 +318,11 @@ class VerilyCapturePlugin(
         if (maxDurationSeconds !in 1..300) throw PluginException(PluginException.INVALID_ARGUMENT)
         if (activeAudioRecorder != null || camera.isActive || viewer != null) throw PluginException(PluginException.BUSY)
         requirePermission(Manifest.permission.RECORD_AUDIO)
+        val lifecycle = (hostContext as? LifecycleOwner)?.lifecycle
+        if (lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == false) {
+            throw PluginException(PluginException.CANCELLED)
+        }
+        interrupted = false
         val file = File(captureDir, "audio_${UUID.randomUUID()}.m4a")
         val recorder =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -335,6 +345,7 @@ class VerilyCapturePlugin(
             }
             activeAudioRecorder = recorder
             activeAudioFile = file
+            lifecycle?.addObserver(leavingEndsSound)
             keepScreenOn(true)
         } finally {
             if (activeAudioRecorder !== recorder) {
@@ -347,11 +358,9 @@ class VerilyCapturePlugin(
 
     private suspend fun handleStopAudio(payload: ByteArray): ByteArray {
         if (payload.isNotEmpty()) throw PluginException(PluginException.INVALID_ARGUMENT)
-        val recorder = activeAudioRecorder ?: throw PluginException(PluginException.INVALID_ARGUMENT)
-        val file = activeAudioFile ?: throw PluginException(PluginException.INVALID_ARGUMENT)
-        keepScreenOn(false)
-        activeAudioRecorder = null
-        activeAudioFile = null
+        val recorder = activeAudioRecorder ?: throw nothingToStop()
+        val file = activeAudioFile ?: throw nothingToStop()
+        releaseAudio()
         return captureMedia(file, "audio/mp4") {
             try {
                 withContext(Dispatchers.IO) { recorder.stop() }
@@ -360,6 +369,34 @@ class VerilyCapturePlugin(
             }
             withContext(Dispatchers.IO) { probeDurationMs(file) }
         }
+    }
+
+    private fun nothingToStop(): PluginException {
+        val code = if (interrupted) PluginException.CANCELLED else PluginException.INVALID_ARGUMENT
+        interrupted = false
+        return PluginException(code)
+    }
+
+    private fun interruptAudio() {
+        if (activeAudioRecorder == null) return
+        discardAudio()
+        interrupted = true
+    }
+
+    private fun discardAudio() {
+        val recorder = activeAudioRecorder
+        val file = activeAudioFile
+        releaseAudio()
+        recorder?.release()
+        file?.delete()
+    }
+
+    /** Lets go of the recording without ending it. */
+    private fun releaseAudio() {
+        keepScreenOn(false)
+        (hostContext as? LifecycleOwner)?.lifecycle?.removeObserver(leavingEndsSound)
+        activeAudioRecorder = null
+        activeAudioFile = null
     }
 
     /** A phone locks itself when nobody touches it, and that ends a sound recording. */
@@ -643,7 +680,11 @@ class VerilyCapturePlugin(
         try {
             view.show(bound.cameraInfo.cameraState) { code ->
                 val video = activeVideo?.takeIf { it.session === session }
-                if (video != null) activeVideo = null
+                if (video != null) {
+                    // Finalize comes later and finds no video, so note the reason here.
+                    activeVideo = null
+                    interrupted = code == PluginException.CANCELLED
+                }
                 try {
                     video?.recording?.stop()
                 } finally {

@@ -26,6 +26,9 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
     private var viewer: EvidenceViewer?
     private var audioRecorder: AVAudioRecorder?
     private var audioFile: CaptureFile?
+    private var audioObservers: [NSObjectProtocol] = []
+    /// Whether leaving the app ended the last recording. The next Stop says so.
+    private var interrupted = false
     private var closed = false
 
     public override init() {
@@ -59,11 +62,16 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         let request = try CameraRequest(method: method, data: data)
         let operation: CameraOperation
         if request == .stop {
-            guard let camera else { throw PluginError.invalidArgument }
+            guard let camera else { throw nothingToStop() }
             operation = camera
         } else {
             guard camera == nil, audioRecorder == nil, viewer == nil else { throw PluginError.busy }
-            operation = CameraOperation(driver: LiveCamera()) { [weak self] in self?.camera = nil }
+            interrupted = false
+            operation = CameraOperation(driver: LiveCamera()) { [weak self] in
+                guard let self else { return }
+                self.interrupted = self.camera?.lostRecording ?? false
+                self.camera = nil
+            }
             camera = operation
         }
         let result = try await operation.invoke(request)
@@ -105,6 +113,8 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         guard recorder.record(forDuration: Double(seconds)) else { throw PluginError.native }
         audioRecorder = recorder
         audioFile = file
+        interrupted = false
+        watchAudio()
         // A phone locks itself when nobody touches it, and that ends the recording.
         UIApplication.shared.isIdleTimerDisabled = true
         return Data()
@@ -112,17 +122,56 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
 
     private func handleStopAudio(_ data: Data) async throws -> Data {
         guard data.isEmpty, let recorder = audioRecorder, let file = audioFile else {
-            throw PluginError.invalidArgument
+            throw nothingToStop()
         }
-        UIApplication.shared.isIdleTimerDisabled = false
         recorder.stop()
-        audioRecorder = nil
-        audioFile = nil
+        releaseAudio()
         let asset = AVURLAsset(url: file.url)
         let duration = try await asset.load(.duration).seconds
         guard duration.isFinite, (0.001...300).contains(duration) else { throw PluginError.native }
         let durationMs = UInt32(duration * 1000)
         return try await registerCapture(file: file, mimeType: "audio/mp4", durationMs: durationMs)
+    }
+
+    private func nothingToStop() -> PluginError {
+        defer { interrupted = false }
+        return interrupted ? .cancelled : .invalidArgument
+    }
+
+    /// A sound recording that went on elsewhere, or that a call took the
+    /// microphone from, is not one continuous capture.
+    private func watchAudio() {
+        let center = NotificationCenter.default
+        audioObservers = [
+            center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.interruptAudio() }
+            },
+            center.addObserver(
+                forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: .main
+            ) { [weak self] notification in
+                let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                guard type == AVAudioSession.InterruptionType.began.rawValue else { return }
+                MainActor.assumeIsolated { self?.interruptAudio() }
+            }
+        ]
+    }
+
+    private func interruptAudio() {
+        guard let audioRecorder else { return }
+        audioRecorder.stop()
+        releaseAudio()
+        interrupted = true
+    }
+
+    /// The file deletes itself unless Stop still holds it.
+    private func releaseAudio() {
+        UIApplication.shared.isIdleTimerDisabled = false
+        for token in audioObservers { NotificationCenter.default.removeObserver(token) }
+        audioObservers.removeAll()
+        audioRecorder = nil
+        audioFile = nil
     }
 
     private func handleMotionTrace(_ data: Data) async throws -> Data {
@@ -214,11 +263,9 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
         viewer?.cancel()
         camera?.fail(.cancelled)
         if let audioRecorder {
-            UIApplication.shared.isIdleTimerDisabled = false
             audioRecorder.stop()
+            releaseAudio()
         }
-        audioRecorder = nil
-        audioFile = nil
         captures.removeAll()
     }
 
