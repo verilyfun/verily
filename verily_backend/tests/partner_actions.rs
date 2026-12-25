@@ -1025,6 +1025,65 @@ async fn a_reward_locks_its_draft_and_goes_live_only_once_funded() {
 	assert_eq!(live["status"], "active");
 }
 
+/// The App can't read the chain, and doesn't have to: it can update the draft
+/// again as soon as the creator's own app has seen that nothing was locked.
+#[tokio::test]
+async fn an_app_updates_a_draft_again_once_its_funding_lapsed() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	add_reward(&world, &owner, &id).await;
+	let verily_rewards::Gateway::Planted(chain) = &world.rewards.gateway else {
+		panic!("the test gateway is planted");
+	};
+	chain.set_time(1_800_000_000);
+	let wallet = Address::from_bytes([0x44; 32]).to_string();
+	world
+		.call(
+			&owner.identity,
+			PrepareRewardFunding {
+				action_id: id.clone(),
+				creator_wallet: wallet,
+				revision: 2,
+			},
+		)
+		.await
+		.unwrap();
+	chain.set_time(1_800_000_300);
+	let mut body = sit_ups();
+	body["title"] = json!("Morning sit-ups");
+	let message = refused(
+		post(&world, &app, ACTIONS, &body).await,
+		StatusCode::UNPROCESSABLE_ENTITY,
+		"reward_terms_locked",
+	)
+	.await;
+	assert!(message.contains("open the draft in Verily"), "{message}");
+
+	let terms = pool(&world, &owner, &id).await;
+	world
+		.call(
+			&owner.identity,
+			ConfirmRewardFunding {
+				action_id: id.clone(),
+				funding_signature: String::new(),
+			},
+		)
+		.await
+		.unwrap();
+	let updated = action(post(&world, &app, ACTIONS, &body).await, StatusCode::OK).await;
+	assert_eq!(updated["title"], "Morning sit-ups");
+	assert_eq!(updated["status"], "draft");
+	// The reward is still the one its creator chose.
+	let now = pool(&world, &owner, &id).await;
+	for field in ["poolId", "amountPerPayout", "maxPayouts", "expiresAt"] {
+		assert!(!now[field].is_null(), "{field}");
+		assert_eq!(now[field], terms[field], "{field}");
+	}
+	assert_eq!(now["status"], "draft");
+}
+
 /// A published action can't get a new reward, so going live without the one it
 /// was given is for its creator to decide.
 #[tokio::test]

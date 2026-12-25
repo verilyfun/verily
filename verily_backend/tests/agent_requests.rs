@@ -38,6 +38,7 @@ use verily_api::PhoneApproval;
 use verily_api::ReportCategory;
 use verily_app::ops::BeginAgentConfirmation;
 use verily_app::ops::ConfirmAgentRequest;
+use verily_app::ops::ConfirmRewardFunding;
 use verily_app::ops::CreateApp;
 use verily_app::ops::DeclineAgentRequest;
 use verily_app::ops::GetAgentRequest;
@@ -45,6 +46,7 @@ use verily_app::ops::GetDraft;
 use verily_app::ops::ListAgentRequests;
 use verily_app::ops::ListMyActions;
 use verily_app::ops::PauseAction;
+use verily_app::ops::PrepareRewardFunding;
 use verily_app::ops::PublishAction;
 use verily_app::ops::ReportContent;
 use verily_app::ops::SaveAction;
@@ -745,6 +747,53 @@ async fn rewarded_draft(world: &World, person: &Person, phone: &mut IPhone) -> S
 	let saved = world.approve(person, phone, &request_id(&proposed)).await;
 	assert_eq!(saved.outcome, Some(AgentRequestOutcome::NeedsFunding));
 	saved.action_id.unwrap()
+}
+
+/// Once nothing signed can fund the reward, an agent can edit its draft again.
+/// The revision that a waiting request names is still the one that is stored.
+#[tokio::test]
+async fn an_edit_is_saved_after_the_funding_lapsed() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let action = rewarded_draft(&world, &ada, &mut iphone).await;
+	let mine = world
+		.tool(&ada, "get_my_action", json!({"action_id":action}))
+		.await;
+	let mut edited = mine["draft"].clone();
+	edited["title"] = json!("Better words");
+	let edit = json!({
+		"action_id":action, "revision":mine["revision"], "draft":edited, "publish":false
+	});
+	let waiting = world.tool(&ada, "propose_draft_edit", edit.clone()).await;
+
+	let verily_rewards::Gateway::Planted(chain) = &world.app.host.rewards.0.gateway else {
+		panic!("the test gateway is planted");
+	};
+	chain.set_time(1_800_000_000);
+	let prepare = PrepareRewardFunding {
+		action_id: action.clone(),
+		creator_wallet: "So11111111111111111111111111111111111111112".to_owned(),
+		revision: mine["revision"].as_i64().unwrap(),
+	};
+	world.app(&ada, prepare).await.unwrap();
+	chain.set_time(1_800_000_300);
+	let refusal = world
+		.refusal(&ada, "propose_draft_edit", edit.clone())
+		.await;
+	assert!(refusal.contains("open the draft in Verily"), "{refusal}");
+
+	let check = ConfirmRewardFunding {
+		action_id: action.clone(),
+		funding_signature: String::new(),
+	};
+	assert_eq!(world.app(&ada, check).await.unwrap().status, "draft");
+	world.tool(&ada, "propose_draft_edit", edit).await;
+	let saved = world
+		.approve(&ada, &mut iphone, &request_id(&waiting))
+		.await;
+	assert_eq!(saved.outcome, Some(AgentRequestOutcome::Saved));
+	assert_eq!(world.actions().await[0].title, "Better words");
 }
 
 #[tokio::test]

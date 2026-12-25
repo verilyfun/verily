@@ -174,7 +174,7 @@ async fn funding_answers_the_app_from_the_chain_alone() {
 		world.call(&ada.identity, request).await
 	};
 	let chain = planted(&world);
-	chain.set_block_height(1_000);
+	chain.set_time(1_800_000_000);
 	let plan = prepare(WALLET).await.unwrap();
 	let escrow: Address = plan.escrow_address.parse().unwrap();
 	let vault: Address = plan.vault_address.parse().unwrap();
@@ -182,9 +182,12 @@ async fn funding_answers_the_app_from_the_chain_alone() {
 	assert_invalid(confirm("").await, "escrowNotFound");
 	assert_invalid(prepare([0x55; 32]).await, "fundingPending");
 
-	// The blockhash lives 150 blocks, and one the wallet put in 150 more.
-	chain.set_block_height(1_301);
-	assert_invalid(confirm("").await, "fundingLapsed");
+	// The wallet had five minutes to open it.
+	chain.set_time(1_800_000_300);
+	let free = confirm("").await.unwrap();
+	assert_eq!((free.status.as_str(), free.funded), ("draft", false));
+	assert_eq!(free.escrow_address, None);
+	prepare(WALLET).await.unwrap();
 
 	let action = Uuid::parse_str(&action_id).unwrap();
 	let pool = verily_rewards::store::reward_pool(&world.db, ada.account().uuid(), action)
@@ -222,6 +225,72 @@ async fn funding_answers_the_app_from_the_chain_alone() {
 		assert!(confirm("").await.unwrap().funded);
 	}
 	assert_invalid(prepare([0x55; 32]).await, "rewardTermsLocked");
+}
+
+/// Nothing signed for it can lock money any more, so the draft is its creator's
+/// again. The version anyone read before is still the one that is stored.
+#[tokio::test]
+async fn a_draft_whose_funding_lapsed_is_edited_and_funded_like_any_other() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let draft = rewarded_draft("Declined, then changed");
+	let id = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap()
+		.id;
+	let original = reload(&world, &ada, &id).await;
+	let prepare = async |revision, wallet: [u8; 32]| {
+		let request = PrepareRewardFunding {
+			action_id: id.clone(),
+			creator_wallet: Address::from_bytes(wallet).to_string(),
+			revision,
+		};
+		world.call(&ada.identity, request).await
+	};
+	let check = async || {
+		let request = ConfirmRewardFunding {
+			action_id: id.clone(),
+			funding_signature: String::new(),
+		};
+		world.call(&ada.identity, request).await
+	};
+	planted(&world).set_time(1_800_000_000);
+	prepare(1, WALLET).await.unwrap();
+	planted(&world).set_time(1_800_000_300);
+	let free = check().await.unwrap();
+	assert_eq!(free.status, "draft");
+	assert_eq!(reload(&world, &ada, &id).await, original);
+
+	let mut draft = original.clone();
+	draft.reward_amount = "3".to_owned();
+	let saved = world
+		.call(&ada.identity, SaveAction { draft })
+		.await
+		.unwrap();
+	assert_eq!(saved.revision, 2);
+
+	// A second device still waits for the escrow, on the first version. It hears
+	// the same, and can neither fund nor save over what it hasn't seen.
+	let told = check().await.unwrap();
+	assert_eq!((told.status.as_str(), told.funded), ("draft", false));
+	assert_conflict(prepare(1, WALLET).await, "revisionConflict");
+	let mut stale = original;
+	stale.reward_amount = "9".to_owned();
+	assert_conflict(
+		world.call(&ada.identity, SaveAction { draft: stale }).await,
+		"revisionConflict",
+	);
+
+	let plan = prepare(2, [0x55; 32]).await.unwrap();
+	let pool = pool_row(&world, &id).await;
+	assert_eq!(pool.escrow_address, Some(plan.escrow_address));
+	let waiting = reload(&world, &ada, &id).await;
+	assert_eq!(waiting.reward_amount, "3");
+	assert_eq!(
+		waiting.schedule.unwrap().funding,
+		DraftFunding::AwaitingFunding
+	);
 }
 
 /// Once a wallet has sent, the money may be in escrow. No later change to the

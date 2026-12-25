@@ -208,8 +208,8 @@ pub async fn close_account(cx: &rpc::MutationCx, confirmation: String) -> rpc::R
 /// and can still leave. The stored statuses decide, in the transaction that
 /// closes the account:
 ///
-/// - A `draft` was never given a funding transaction, and `closed` is only
-///   ever stored once the chain no longer has the escrow.
+/// - Nothing a `draft` was given can open an escrow any more, and `closed` is
+///   only ever stored once the chain no longer has the escrow.
 /// - `funded` and `ended` have an escrow until then. One that paid everybody
 ///   still holds its creator's SOL deposit, and can be closed at once. A status
 ///   this server can't read counts as one of these.

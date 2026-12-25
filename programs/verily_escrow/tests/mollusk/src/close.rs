@@ -18,6 +18,7 @@ use crate::harness::CloseEscrow;
 use crate::harness::DAY;
 use crate::harness::DECIMALS;
 use crate::harness::Harness;
+use crate::harness::OPEN_WINDOW;
 use crate::harness::START;
 use crate::harness::TOKEN_2022_PROGRAM;
 use crate::harness::ata;
@@ -151,6 +152,7 @@ fn a_closed_escrow_pays_nothing_more_and_can_be_opened_again() {
 	// starts empty, so the server never reuses a pool id across escrows.
 	let mut open = harness.open_escrow();
 	open.terms.expires_at = harness.terms.refund_after() + 7 * DAY;
+	open.terms.open_before = harness.terms.refund_after() + OPEN_WINDOW;
 	harness.process(&open.instruction()).assert_ok();
 	assert_eq!(harness.escrow_state().released_count, 0);
 }
