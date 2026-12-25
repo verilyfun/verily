@@ -17,8 +17,11 @@ if ! docker info >/dev/null 2>&1; then
 	exit 69
 fi
 
-export BUILDAH_FORMAT=docker
-docker build --platform linux/amd64 --file Dockerfile --tag verily-kit:local .
+# CI loads the same tag with Buildx before running the boot check.
+if [[ ${1:-} != --no-build ]]; then
+	export BUILDAH_FORMAT=docker
+	docker build --platform linux/amd64 --file Dockerfile --tag verily-kit:local .
+fi
 
 free_port() {
 	local port="$1"
