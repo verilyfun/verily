@@ -31,9 +31,14 @@ const OPENING_ZOOM: f64 = 13.5;
 /// Places are rounded to about half a kilometre, so closer streets would
 /// promise an exact spot.
 const CLOSEST: f64 = 15.0;
+/// How much shorter `meters` can be than the way the server measures, which
+/// knows that the Earth isn't quite round.
+const ROUND_EARTH: f64 = 150.0;
+/// How far around a cell a search has surely looked.
+const SEARCHED: f64 = NEARBY_METERS - ROUND_EARTH;
 /// The widest the visible map can be from its middle and still be searched all
 /// at once: a search looks around a cell, which is up to 400 m from there.
-const WIDEST: f64 = NEARBY_METERS - 400.0;
+const WIDEST: f64 = SEARCHED - 400.0;
 
 /// How someone looks for actions on another part of the map.
 pub(super) struct Search {
@@ -326,11 +331,25 @@ pub(super) fn actions(
 			CatalogueCard(navigation.clone(), card.clone(), distance(pin), true)
 		})
 		.collect::<Vec<_>>();
+	// Nearby has everything in its circle, unless there was more than one
+	// answer holds. Then it has the closest ones.
+	let known = search.origin.map(|origin| {
+		let farthest = placed.last().and_then(|(_, pin)| pin.distance_meters);
+		let reach = farthest.filter(|_| page_is_full);
+		// Distances are rounded to 500 m.
+		let reach = reach.map_or(SEARCHED, |meters| meters as f64 - 250.0 - ROUND_EARTH);
+		(origin, reach)
+	});
+	let reach = held
+		.filter(|_| !searching)
+		.map(|camera| reach(known, camera, size));
 	let on_map = markers.iter().any(on_screen);
 	let result = if searching {
 		Some(l.do_area_searching().to_owned())
 	} else if cells.is_empty() {
-		Some(l.do_area_empty_body().to_owned())
+		// That was about the part of the map that was searched.
+		(!matches!(reach, Some(Reach::New(_) | Reach::TooWide)))
+			.then(|| l.do_area_empty_body().to_owned())
 	} else if on_map || held.is_none() {
 		None
 	} else {
@@ -340,20 +359,6 @@ pub(super) fn actions(
 		let km = away.fold(f64::INFINITY, f64::min) / 1000.0;
 		Some(l.do_area_outside(km.round().max(1.0) as i64))
 	};
-	// Nearby has everything in its circle, unless there was more than one
-	// answer holds. Then it has the closest ones.
-	let known = search.origin.map(|origin| {
-		let farthest = placed.last().and_then(|(_, pin)| pin.distance_meters);
-		let reach = farthest.filter(|_| page_is_full);
-		// Distances are rounded to 500 m.
-		(
-			origin,
-			reach.map_or(NEARBY_METERS, |meters| meters as f64 - 250.0),
-		)
-	});
-	let reach = held
-		.filter(|_| !searching)
-		.map(|camera| reach(known, camera, size));
 	let around = match reach {
 		Some(Reach::New(cell)) => {
 			let on_search = search.on_search;
@@ -933,7 +938,7 @@ mod tests {
 	#[test]
 	fn a_search_is_offered_where_it_can_find_something_new() {
 		let here = MapCell::rounded(51.5, -0.12).unwrap();
-		let all = Some((here, NEARBY_METERS));
+		let all = Some((here, SEARCHED));
 		let at = |lat, lng, zoom| Camera::new(LatLng::new(lat, lng), zoom);
 		// Nearby has all there is around here.
 		for camera in [at(51.5, -0.12, 13.5), at(51.65, -0.12, 13.5)] {
@@ -945,7 +950,7 @@ mod tests {
 		let cell = MapCell::rounded(51.725, -0.12).unwrap();
 		assert_eq!(reach(all, edge, SMALLEST), Reach::New(cell));
 		// That search covers the whole map.
-		let next = Some((cell, NEARBY_METERS));
+		let next = Some((cell, SEARCHED));
 		assert_eq!(reach(next, edge, SMALLEST), Reach::Known);
 
 		// It had more answers than it could give, the farthest at 1.5 km.
@@ -973,12 +978,25 @@ mod tests {
 				let zoom = 7.0 + f64::from(step) / 10.0;
 				let camera = Camera::new(LatLng::new(lat, 18.9571), zoom);
 				if let Reach::New(cell) = reach(None, camera, SMALLEST) {
-					let found = Some((cell, NEARBY_METERS));
+					let found = Some((cell, SEARCHED));
 					assert_eq!(reach(found, camera, SMALLEST), Reach::Known, "{lat} {zoom}");
 					let corner = camera.unproject(0.0, 0.0, SMALLEST.0, SMALLEST.1);
-					assert!(meters(center(cell), corner) <= NEARBY_METERS);
+					assert!(meters(center(cell), corner) <= SEARCHED);
 				}
 			}
+		}
+	}
+
+	#[test]
+	fn a_search_is_no_wider_than_the_server_measures_it() {
+		// PostGIS measures on the WGS 84 ellipsoid. These are its radii along
+		// a parallel and a meridian.
+		for latitude in 0..=90_u8 {
+			let squared = 0.006_694_38 * f64::from(latitude).to_radians().sin().powi(2);
+			let east = 6_378_137.0 / (1.0 - squared).sqrt();
+			let north = 6_335_439.3 / (1.0 - squared).powf(1.5);
+			let measured = SEARCHED * east.max(north) / 6_371_008.8;
+			assert!(measured <= NEARBY_METERS, "{latitude} {measured}");
 		}
 	}
 
@@ -1053,6 +1071,10 @@ mod tests {
 
 		// A place outside of the map is one tap away.
 		go(&mut ui, "Move the map west", 12);
+		assert!(
+			ui.find_all(&Finder::text(nothing)).is_empty(),
+			"nobody looked here yet"
+		);
 		answer(&[("Row", 0, 40)]);
 		ui.tap(&search).unwrap();
 		assert!(ui.find_all(&button("Show Row")).is_empty());
@@ -1108,16 +1130,22 @@ mod tests {
 
 	#[test]
 	fn the_map_stays_while_it_is_searched() {
-		let (mut ui, _, room) = nearby(390.0);
-		ui.tap(&button("Places")).unwrap();
-		open_map(&mut ui, room);
-		ui.tap(&button("Zoom out")).unwrap();
-		let map = ui.find(&Finder::test_id("do-map")).unwrap().frame;
-		// Nothing answers in a test.
-		ui.tap(&button("Search this area")).unwrap();
-		assert_eq!(ui.find(&Finder::test_id("do-map")).unwrap().frame, map);
-		assert!(ui.find(&Finder::text("Looking for actions here…")).is_ok());
-		assert!(ui.find_all(&button("Search this area")).is_empty());
+		for start in ["Places", "Nearby"] {
+			let (mut ui, _, room) = nearby(390.0);
+			ui.tap(&button(start)).unwrap();
+			open_map(&mut ui, room);
+			ui.tap(&button("Zoom out")).unwrap();
+			while ui.find_all(&button("Search this area")).is_empty() {
+				ui.tap(&button("Move the map east")).unwrap();
+			}
+			let map = ui.find(&Finder::test_id("do-map")).unwrap().frame;
+			// Nothing answers in a test.
+			ui.tap(&button("Search this area")).unwrap();
+			let searched = ui.find(&Finder::test_id("do-map")).unwrap().frame;
+			assert_eq!(searched, map, "{start}");
+			assert!(ui.find(&Finder::text("Looking for actions here…")).is_ok());
+			assert!(ui.find_all(&button("Search this area")).is_empty());
+		}
 	}
 
 	#[test]

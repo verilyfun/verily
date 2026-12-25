@@ -280,7 +280,9 @@ it is.
 
 On the Do map, **Search this area** sits above the arrows, and only where a
 search can find more. The map stays where it is while it is searched and when
-nothing is there, and a line under it says what happened.
+nothing is there, and a line under it says what happened. In Nearby, "Use my
+location" stands above the list but below the map, so nothing pushes the map
+away from under a finger.
 
 When a creator places a pin, it stays in the middle and the map moves under it,
 so a thumb never covers the spot. An outlined pin means nothing is placed yet;

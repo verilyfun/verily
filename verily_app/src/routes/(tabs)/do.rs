@@ -54,6 +54,13 @@ pub fn Page(navigation: &Navigation) -> Element {
 	let location = area.get().or(point.get()).filter(|_| nearby);
 	let results = (!nearby || location.is_some())
 		.then(|| Catalogue(navigation.clone(), filter, area, location, map.get()));
+	let around = nearby.then(|| Nearby(point, area));
+	// Below a map, so that searching one never moves it under a finger.
+	let content = if map.get() && results.is_some() {
+		[results, around]
+	} else {
+		[around, results]
+	};
 	chrome::Page::builder()
 		.children(
 			Fragment::new().with(
@@ -70,13 +77,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 							.child(ViewSwitch(map)),
 					)
 					.child(Filters(filter, area))
-					// Whoever just searched the map knows where, and it shouldn't
-					// jump away under their finger.
-					.children(
-						(nearby && !(map.get() && area.get().is_some()))
-							.then(|| Nearby(point, area)),
-					)
-					.children(results),
+					.children(content.into_iter().flatten()),
 			),
 		)
 		.build()
