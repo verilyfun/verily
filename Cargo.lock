@@ -7901,6 +7901,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "verily_shared",
 ]
 
 [[package]]

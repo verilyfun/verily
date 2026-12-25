@@ -10,6 +10,7 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
+pub use verily_shared::motion::MotionRule;
 
 /// Which catalogue a person is browsing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1064,7 +1065,7 @@ impl PhoneMotion {
 
 /// The capture window `beginCapture` returns. `challenge` binds the signature.
 /// The screen shows `spoken_word` and does not show `challenge`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CaptureWindow {
 	pub attempt_id: String,
 	pub requirement_id: String,
@@ -1077,6 +1078,12 @@ pub struct CaptureWindow {
 	/// Recording time including sampling margin, bounded by the stored rule.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub motion_duration_ms: Option<u32>,
+	/// What the movement is measured against, so that the phone can tell
+	/// someone to try again before it sends one that can't count. The server
+	/// measures it again.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(with = "Option<serde_json::Value>")]
+	pub motion_rule: Option<MotionRule>,
 	/// Stored movement's camelCase name for live video coaching. Older
 	/// clients can still record when they don't recognize the movement.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
