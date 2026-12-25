@@ -332,7 +332,8 @@ pub async fn publish_action(
 		// A retried request still carries the revision it read before the
 		// publish that succeeded. An older one saw other contents.
 		Some(ActionDefinitionStatus::Active)
-			if [expected_revision, expected_revision + 1].contains(&action.revision) =>
+			if [expected_revision, expected_revision.saturating_add(1)]
+				.contains(&action.revision) =>
 		{
 			return opportunity(connection, rewards, &action, creator_id).await;
 		}

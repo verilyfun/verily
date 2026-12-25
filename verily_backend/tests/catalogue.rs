@@ -1435,6 +1435,26 @@ async fn only_the_current_version_of_a_draft_is_saved_or_published() {
 }
 
 #[tokio::test]
+async fn the_largest_revision_is_refused_for_a_live_action() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let draft = draft("Find the oak");
+	let saved = world.call(&ada.identity, SaveAction { draft }).await;
+	let id = saved.unwrap().id;
+	let publish = async |revision| {
+		let request = PublishAction {
+			action_id: id.clone(),
+			revision,
+			with_reward: false,
+		};
+		world.call(&ada.identity, request).await
+	};
+	assert!(publish(1).await.unwrap().is_live());
+	assert_conflict(publish(i64::MAX).await, "revisionConflict");
+	assert_eq!(load(&world, &ada, &id).await.revision, Some(2));
+}
+
+#[tokio::test]
 async fn a_save_whose_answer_got_lost_is_not_a_conflict() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
