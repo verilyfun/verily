@@ -19,6 +19,7 @@ use crate::model::ProofKind;
 #[cfg(any(test, all(feature = "native", target_arch = "wasm32")))]
 mod app_attest;
 pub(crate) mod coaching;
+pub(crate) mod measuring;
 pub(crate) mod recording;
 mod sent;
 
@@ -478,27 +479,40 @@ pub async fn approve_change(
 	}
 }
 
-/// Prepares the per-window attested key (on Android) and captures a bounded
-/// canonical device motion trace JSON via `verily-capture`.
-pub async fn capture_motion_trace(
-	window: &CaptureWindow,
-	duration_ms: u32,
-) -> Result<String, HostFault> {
+/// Prepares the per-window attested key (on Android), so that nothing holds
+/// up the countdown before [`capture_motion_trace`].
+pub async fn prepare_motion(window: &CaptureWindow) -> Result<(), HostFault> {
 	let challenge = ensure_capture_policy(window, &[ProofKind::Movement])?;
 	#[cfg(all(feature = "native", target_arch = "wasm32"))]
 	{
-		native_capture::prepare_capture(window, &challenge).await?;
-		let plugin =
-			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
-		plugin
-			.capture_motion(duration_ms.clamp(1_000, 30_000))
-			.await
-			.map_err(|_| HostFault::Rejected)
+		native_capture::prepare_capture(window, &challenge).await
 	}
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
-		let _ = (challenge, duration_ms);
+		let _ = challenge;
 		Err(HostFault::PluginMissing)
+	}
+}
+
+/// Captures a bounded canonical device motion trace JSON via
+/// `verily-capture`. [`prepare_motion`] has to come first.
+pub async fn capture_motion_trace(duration_ms: u32) -> Result<String, measuring::Miss> {
+	#[cfg(all(feature = "native", target_arch = "wasm32"))]
+	{
+		let plugin =
+			verily_capture::guest::VerilyCapture::new().map_err(|_| measuring::Miss::NoSensors)?;
+		plugin
+			.capture_motion(duration_ms.clamp(1_000, 30_000))
+			.await
+			.map_err(|error| match error {
+				leptoskit_bridge::Error::Unavailable => measuring::Miss::NoSensors,
+				_ => measuring::Miss::Interrupted,
+			})
+	}
+	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+	{
+		let _ = duration_ms;
+		Err(measuring::Miss::NoSensors)
 	}
 }
 
@@ -1231,6 +1245,7 @@ mod tests {
 			kind: ProofKind::Video,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			movement_kind: None,
 			target_repetitions: Some(10),
 		};
@@ -1264,6 +1279,7 @@ mod tests {
 			target_repetitions: None,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "requirement".into(),
 			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
@@ -1285,6 +1301,7 @@ mod tests {
 			target_repetitions: None,
 			motion: None,
 			motion_duration_ms: None,
+			motion_rule: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "requirement".into(),
 			challenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".into(),
