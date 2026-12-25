@@ -72,6 +72,7 @@ use verily_app::ops::SaveAction;
 use verily_app::ops::SubmitAppeal;
 use verily_app::ops::SubmitLiveProof;
 use verily_app::ops::SubmitLocationProof;
+use verily_backend::jobs::run_escrow_watch_sweep;
 use verily_backend::jobs::run_payout_recovery_sweep;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::Attempt;
@@ -2075,6 +2076,141 @@ async fn proof_received_before_an_early_end_is_paid_when_it_is_accepted() {
 		.await
 		.unwrap();
 	assert_eq!(payouts(&world, &attempt).await[0].status, "releasing");
+}
+
+/// How a reward came to its end before its date.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EndedBy {
+	/// The creator ended it in the app, and signed.
+	App,
+	/// The creator signed `EndEarly` without Verily.
+	Chain,
+	/// The creator has ended and closed the escrow without Verily.
+	Close,
+}
+
+/// What people are shown and refused doesn't depend on who told the server that
+/// the reward is over.
+#[tokio::test]
+async fn a_reward_that_ended_on_chain_is_over_for_everyone_like_one_ended_in_the_app() {
+	let mut shown = Vec::new();
+	for ended in [EndedBy::App, EndedBy::Chain, EndedBy::Close] {
+		let world = world().await;
+		let ada = world.person("ada@example.com").await;
+		let bea = world.person("bea@example.com").await;
+		let cal = world.person("cal@example.com").await;
+		let rex = world.person("rex@example.com").await;
+		world.grant_reviewer(&rex).await;
+		let action = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+		let action_id = Uuid::parse_str(&action).unwrap();
+		let (early, proofs) = start(&world, &bea, &action).await;
+		send(&world, &bea, &early, &proofs[0]).await;
+		Evidence::update()
+			.set(|row| row.submitted_at, Utc::now() - Duration::hours(1))
+			.run(&world.db.system("let an hour pass"))
+			.await
+			.unwrap();
+		assert_eq!(reward_state(&world, &ada, &action).await, (true, true));
+
+		if ended == EndedBy::App {
+			end_reward(&world, &ada, &action).await;
+		}
+		let mut pool =
+			verily_rewards::store::reward_pool(&world.db, ada.account().uuid(), action_id)
+				.await
+				.unwrap();
+		if ended == EndedBy::Close {
+			let escrow: Address = pool.escrow_address.unwrap().parse().unwrap();
+			planted(&world).remove(&escrow);
+			planted(&world).set_time(pool.refund_after.timestamp());
+		} else {
+			let delay = pool.refund_after - pool.expires_at;
+			pool.expires_at = Utc::now() - Duration::minutes(30);
+			pool.refund_after = pool.expires_at + delay;
+			verily_backend::plant_funded_escrow(&world.rewards, &pool, Address::from_bytes(WALLET));
+		}
+		run_escrow_watch_sweep(&world.db, &world.backend)
+			.await
+			.unwrap();
+
+		let mut seen = Vec::new();
+		for viewer in [&ada, &bea, &cal] {
+			let detail = detail(&world, viewer, &action).await;
+			seen.push(format!(
+				"{} {} {:?} {:?}",
+				detail.rewarded, detail.funded, detail.reward_label, detail.payouts_remaining
+			));
+		}
+		let request = ListAvailableActions {
+			filter: ActionFilter::All,
+			latitude: None,
+			longitude: None,
+		};
+		let listed = world.call(&cal.identity, request).await.unwrap();
+		seen.push(format!("{} {:?}", listed.len(), listed[0].reward_label));
+		seen.push(format!("{:?}", reward_state(&world, &ada, &action).await));
+		let draft = reload(&world, &ada, &action).await;
+		seen.push(format!("{:?}", draft.schedule.unwrap().funding));
+		let request = GetRewardPool {
+			action_id: action.clone(),
+		};
+		let status = world.call(&ada.identity, request).await.unwrap();
+		seen.push(format!("{} {}", status.status, status.funded));
+		shown.push(seen);
+
+		// The creator did end it, so nothing says that the wallet has to sign.
+		let escrow = escrow_view(&world, &ada.identity, &action).await.unwrap();
+		let stage = match ended {
+			EndedBy::App | EndedBy::Chain => RewardEscrowStage::Ended,
+			EndedBy::Close => RewardEscrowStage::ClosedOnChain,
+		};
+		assert_eq!(escrow.stage, stage, "{ended:?}");
+		let request = EndRewardEarly {
+			action_id: action.clone(),
+		};
+		assert_invalid(world.call(&ada.identity, request).await, "poolEnded");
+
+		// Bea's proof is from before the end, and Cal's comes after it.
+		let (late, proofs) = start(&world, &cal, &action).await;
+		send(&world, &cal, &late, &proofs[0]).await;
+		complete(&world, &bea, &early).await;
+		complete(&world, &cal, &late).await;
+		decide_all(&world, &rex, true).await;
+		let in_time = match ended {
+			EndedBy::App | EndedBy::Chain => "won",
+			EndedBy::Close => "pool_closed",
+		};
+		assert_outcome(&world, &early, in_time).await;
+		assert_outcome(&world, &late, "pool_closed").await;
+	}
+	assert_eq!(shown[0][0], "false false \"\" None");
+	assert_eq!(shown[1], shown[0], "ended on chain");
+	assert_eq!(shown[2], shown[0], "closed on chain");
+}
+
+/// The endpoint is down. That is no news about anybody's reward, and no failure
+/// of the job.
+#[tokio::test]
+async fn a_look_without_an_answer_leaves_the_reward_as_it_was() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let action = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+	let before = pool_row(&world, &action).await;
+	planted(&world).answer_only(Some(0));
+	run_escrow_watch_sweep(&world.db, &world.backend)
+		.await
+		.unwrap();
+	assert_eq!(pool_row(&world, &action).await, before);
+	planted(&world).answer_only(None);
+	run_escrow_watch_sweep(&world.db, &world.backend)
+		.await
+		.unwrap();
+	let after = pool_row(&world, &action).await;
+	assert!(after.chain_looked_at.is_some());
+	assert_eq!(
+		(after.status, after.expires_at),
+		("funded".to_owned(), before.expires_at)
+	);
 }
 
 /// The end reads the pool before a reservation commits, and locks and saves it
