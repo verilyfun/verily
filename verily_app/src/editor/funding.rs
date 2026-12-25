@@ -158,6 +158,10 @@ impl Funding {
 				}
 				Err(fault) => fault,
 			};
+			// The escrow of the wallet that was asked first may be on its way.
+			if matches!(&fault, StepFault::Refused(error) if error.message() == "fundingPending") {
+				funding.follow(id, String::new());
+			}
 			// An earlier try can still be on its way, so `progress` stays.
 			let _ = funding
 				.notice
@@ -250,13 +254,14 @@ impl Funding {
 		let l10n = &self.l10n;
 		let progress = self.progress.get();
 		let words = if self.schedule.pending.get() {
-			Some(l10n.me_wallet_linking())
+			vec![l10n.me_wallet_linking()]
 		} else {
-			match progress {
+			let checking = match progress {
 				Progress::Checking { landed: true } => Some(l10n.funding_almost_there()),
 				Progress::Checking { landed: false } => Some(l10n.escrow_checking()),
-				_ => self.notice.get(),
-			}
+				_ => None,
+			};
+			self.notice.get().into_iter().chain(checking).collect()
 		};
 		let unfunded = rewarded && !self.schedule.funding.get().was_funded();
 		let buttons = draft.filter(|_| unfunded).map(|(action_id, revision)| {
@@ -288,8 +293,9 @@ impl Funding {
 			.class(theme::STACK)
 			.child(
 				View()
+					.class(theme::STACK)
 					.aria_live(Live::Polite)
-					.children(words.map(chrome::Body)),
+					.children(words.into_iter().map(chrome::Body)),
 			)
 			.children(buttons.unwrap_or_default())
 	}
@@ -713,7 +719,6 @@ mod tests {
 			(unsent(LinkFault::Invalid), l10n.funding_wallet_invalid()),
 			(unsent(LinkFault::Failed), l10n.funding_wallet_failed()),
 			(refused("revisionConflict"), NOTHING_SENT),
-			(refused("fundingPending"), l10n.funding_other_wallet()),
 			(refused("rewardsUnavailable"), l10n.escrow_unavailable()),
 			(refused("escrowMismatch"), l10n.escrow_mismatch()),
 			(refused("network"), l10n.error_generic()),
@@ -743,6 +748,35 @@ mod tests {
 			assert_eq!(screen.shows(l10n.funding_almost_there()), 1, "{code}");
 			wait(&mut screen, 10);
 			assert_eq!(screen.shows(l10n.hub_reward_funded()), 1, "{code}");
+			assert!(FUNDING.take().is_none());
+		}
+	}
+
+	#[test]
+	fn funding_that_another_wallet_started_is_followed_here_too() {
+		let l10n = L10n::new(&[]);
+		for (last, says, offered) in [
+			("funded", l10n.hub_reward_funded(), (false, false)),
+			(
+				"escrowNotFound",
+				l10n.funding_sent_not_visible(),
+				(true, true),
+			),
+		] {
+			server(&["escrowNotFound", "escrowNotFound", last]);
+			let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+			fund(&mut screen)(refused("fundingPending"));
+			screen.settle();
+			assert_eq!(asked(), [0]);
+			// Why this wallet wasn't opened, and what happens instead.
+			assert_eq!(screen.shows(l10n.funding_other_wallet()), 1);
+			assert_eq!(screen.shows(l10n.escrow_checking()), 1);
+			assert_eq!(offers(&mut screen), (false, false));
+
+			wait(&mut screen, 200);
+			assert_eq!(screen.shows(l10n.funding_other_wallet()), 0);
+			assert_eq!(screen.shows(says), 1, "{last}");
+			assert_eq!(offers(&mut screen), offered, "{last}");
 			assert!(FUNDING.take().is_none());
 		}
 	}

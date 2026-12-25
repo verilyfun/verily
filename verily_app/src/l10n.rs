@@ -3755,9 +3755,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.`
 	fn funding_needs_android(&self) -> &'static str;
-	/// Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one.
+	/// Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one. What the check for the first one's escrow finds is shown below.
 	///
-	/// `You started funding this reward with another wallet, so nothing was sent from this one. Use the first wallet, or try again in a few minutes.`
+	/// `You started funding this reward with another wallet, so nothing was sent from this one.`
 	fn funding_other_wallet(&self) -> &'static str;
 	/// Shown when the wallet may have sent the funding transaction, and the server still can't see the escrow after a few minutes.
 	///
@@ -9177,7 +9177,7 @@ impl Messages for En {
 		"To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app."
 	}
 	fn funding_other_wallet(&self) -> &'static str {
-		"You started funding this reward with another wallet, so nothing was sent from this one. Use the first wallet, or try again in a few minutes."
+		"You started funding this reward with another wallet, so nothing was sent from this one."
 	}
 	fn funding_sent_not_visible(&self) -> &'static str {
 		"We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice."
