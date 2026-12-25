@@ -94,7 +94,8 @@ connection, and is also there as the `create_a_rewarded_action` prompt and the
 A request waits for 24 hours. One agent can have 5 waiting, and all your
 agents together can make 20 an hour. If the action changed or its reward ended
 after the agent read it, confirming changes nothing and the request is marked
-`outdated`.
+`outdated`. When the reward is why, your phone says so and leads you to the
+draft.
 
 You can also find waiting requests under **Settings → Waiting for you**. A
 signed-in browser can show or decline one but can't confirm it, so an agent

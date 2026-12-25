@@ -15,7 +15,7 @@ use solana_kit_client::methods::accounts::{
 	AccountConfig, AccountData, AccountEncoding, MultipleAccounts,
 };
 use solana_kit_client::methods::history::ConfirmationStatus;
-use solana_kit_client::methods::node::{BlockHeight, GenesisHash};
+use solana_kit_client::methods::node::{BlockHeight, GenesisHash, GetEpochInfo};
 use solana_kit_client::methods::submission::{
 	SendConfig, SendTransaction, SignatureStatuses, SignedWire, StatusesConfig, WireEncoding,
 };
@@ -44,6 +44,9 @@ pub const END_EARLY_DISCRIMINATOR: u8 = 2;
 
 /// Instruction discriminator for `EscrowInstruction::CloseEscrow` in `programs/verily_escrow`.
 pub const CLOSE_ESCROW_DISCRIMINATOR: u8 = 3;
+
+/// How many blocks a blockhash is accepted for after its own.
+pub const BLOCKHASH_LIFETIME: u64 = 150;
 
 /// A recent blockhash and the height after which a transaction using it can no
 /// longer land.
@@ -347,14 +350,56 @@ pub async fn fetch_account<T: Transport>(
 	request: AccountInfo,
 ) -> Result<Option<RawAccount>, ChainFailure> {
 	let response = client.call(request).await.map_err(classify)?;
-	match response.value {
-		MaybeAccount::Missing(_) => Ok(None),
-		MaybeAccount::Present(account) => Ok(Some(RawAccount {
+	Ok(raw_account(response.value))
+}
+
+fn raw_account(account: MaybeAccount<Vec<u8>>) -> Option<RawAccount> {
+	match account {
+		MaybeAccount::Missing(_) => None,
+		MaybeAccount::Present(account) => Some(RawAccount {
 			owner: account.owner,
 			data: account.data,
 			executable: account.executable,
-		})),
+		}),
 	}
+}
+
+/// Whether the finalized chain is past block `height`, and there was still no
+/// escrow at `escrow` in a slot after that.
+///
+/// The height and its slot come from one bank. Another node may answer the
+/// second read, so it is held to that slot: one that is behind has not seen
+/// everything that could land up to `height`.
+pub async fn fetch_unopened_after<T: Transport>(
+	client: &Client<T>,
+	escrow: Address,
+	height: u64,
+) -> Result<bool, ChainFailure> {
+	let finalized = ReadConfig {
+		commitment: Some(Commitment::Finalized),
+		..ReadConfig::default()
+	};
+	let newest = client
+		.call(GetEpochInfo(Some(finalized)))
+		.await
+		.map_err(classify)?;
+	if newest.block_height <= height {
+		return Ok(false);
+	}
+	let response = client
+		.call(AccountInfo(
+			escrow,
+			ReadConfig {
+				min_context_slot: Some(newest.absolute_slot),
+				..finalized
+			},
+		))
+		.await
+		.map_err(classify)?;
+	if response.context.slot < newest.absolute_slot {
+		return Err(ChainFailure::RpcInvalid);
+	}
+	Ok(decide::opened(raw_account(response.value).as_ref()).is_none())
 }
 
 /// Reads an escrow, its vault and the clock in one request at `finalized`.
@@ -777,7 +822,8 @@ mod tests {
 
 	use super::*;
 	use crate::decide::{
-		DecodedEscrow, ExpectedEscrow, MIN_REFUND_DELAY_SECONDS, encode_escrow, inspect_funding,
+		DecodedEscrow, ExpectedEscrow, MAX_PAYOUTS, MIN_REFUND_DELAY_SECONDS, decode_escrow,
+		encode_escrow, inspect_funding, payout_bit_set,
 	};
 	use crate::gateway::RawAccount;
 
@@ -1168,22 +1214,40 @@ mod tests {
 		data: Vec<u8>,
 	}
 
+	/// The escrow the Mollusk suite opens with the server's own transaction, and
+	/// its address. Its files hold what the program then writes.
+	fn opened_by_the_program() -> (ExpectedEscrow, Address) {
+		let expected = ExpectedEscrow {
+			program: crate::config::ESCROW_PROGRAM_ID.parse().unwrap(),
+			creator: Address::from_bytes([3; 32]),
+			arbiter: Address::from_bytes([4; 32]),
+			mint: devnet_mint(),
+			pool_id: [7; 16],
+			amount_per_payout: 2_500_000,
+			max_payouts: 300,
+			expires_at: 1_800_604_800,
+			refund_after: 1_800_604_800 + 864_000,
+			refund_delay: 864_000,
+		};
+		let (escrow, _bump) =
+			crate::decide::escrow_address(&expected.program, &expected.creator, &expected.pool_id)
+				.unwrap();
+		(expected, escrow)
+	}
+
 	#[test]
 	fn open_escrow_carries_every_account_and_the_exact_terms() {
-		let program = Address::from_bytes([9; 32]);
-		let creator = Address::from_bytes([3; 32]);
-		let mint = devnet_mint();
-		let (escrow, _bump) =
-			crate::decide::escrow_address(&program, &creator, &[7u8; 16]).unwrap();
+		let (expected, escrow) = opened_by_the_program();
+		let (program, creator, mint) = (expected.program, expected.creator, expected.mint);
 		let vault = associated_token_address(escrow, mint).unwrap();
 		let creator_token = associated_token_address(creator, mint).unwrap();
 		let terms = OpenEscrowTerms {
-			pool_id: [7u8; 16],
-			arbiter: Address::from_bytes([4; 32]),
-			amount_per_payout: 1_000,
-			max_payouts: 2,
-			expires_at: 1_700_000_000,
-			refund_delay: MIN_REFUND_DELAY_SECONDS,
+			pool_id: expected.pool_id,
+			arbiter: expected.arbiter,
+			amount_per_payout: expected.amount_per_payout,
+			max_payouts: expected.max_payouts,
+			expires_at: expected.expires_at,
+			refund_delay: expected.refund_delay,
 		};
 		let instruction = build_open_escrow_instruction(
 			program,
@@ -1195,6 +1259,12 @@ mod tests {
 			terms,
 		);
 		let wire = build_creator_transaction(creator, recent_blockhash(), &[instruction]).unwrap();
+		assert_eq!(
+			wire,
+			include_str!("../../programs/verily_escrow/tests/mollusk/src/open_transaction.b64")
+				.trim_end(),
+			"the Mollusk suite runs this file against the program"
+		);
 		let (tx, decoded) = decode(&wire);
 
 		assert_eq!(tx.message().version(), Version::V0);
@@ -1225,12 +1295,78 @@ mod tests {
 		let mut expected_data = vec![OPEN_ESCROW_DISCRIMINATOR];
 		expected_data.extend_from_slice(&[7u8; 16]);
 		expected_data.extend_from_slice(terms.arbiter.as_bytes());
-		expected_data.extend_from_slice(&1_000u64.to_le_bytes());
-		expected_data.extend_from_slice(&2u16.to_le_bytes());
-		expected_data.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-		expected_data.extend_from_slice(&MIN_REFUND_DELAY_SECONDS.to_le_bytes());
+		expected_data.extend_from_slice(&2_500_000u64.to_le_bytes());
+		expected_data.extend_from_slice(&300u16.to_le_bytes());
+		expected_data.extend_from_slice(&1_800_604_800i64.to_le_bytes());
+		expected_data.extend_from_slice(&864_000u32.to_le_bytes());
 		assert_eq!(only.data, expected_data);
 		assert_eq!(only.data.len(), 71);
+	}
+
+	/// An account's data as the built program left it, from a file that the
+	/// Mollusk suite asserts the program still writes.
+	fn written(file: &str) -> Vec<u8> {
+		STANDARD.decode(file.trim_end()).unwrap()
+	}
+
+	#[test]
+	fn the_escrow_the_program_opens_funds_its_pool() {
+		let (expected, escrow) = opened_by_the_program();
+		let account = RawAccount {
+			owner: expected.program,
+			data: written(include_str!(
+				"../../programs/verily_escrow/tests/mollusk/src/opened_escrow.b64"
+			)),
+			executable: false,
+		};
+		let vault = RawAccount {
+			owner: TOKEN_PROGRAM,
+			data: written(include_str!(
+				"../../programs/verily_escrow/tests/mollusk/src/opened_vault.b64"
+			)),
+			executable: false,
+		};
+		let decoded = inspect_funding(&expected, escrow, Some(&account), Some(&vault)).unwrap();
+		assert_eq!(
+			Some(decoded.vault),
+			associated_token_address(escrow, expected.mint)
+		);
+		assert_eq!(decoded.released, [0; 256]);
+		// What the other tests plant is what the program writes.
+		assert_eq!(encode_escrow(&decoded).as_slice(), account.data);
+	}
+
+	#[test]
+	fn a_release_and_an_early_end_read_back_as_the_program_wrote_them() {
+		let opened = decode_escrow(&written(include_str!(
+			"../../programs/verily_escrow/tests/mollusk/src/opened_escrow.b64"
+		)))
+		.unwrap();
+		let data = written(include_str!(
+			"../../programs/verily_escrow/tests/mollusk/src/used_escrow.b64"
+		));
+		let used = decode_escrow(&data).unwrap();
+		assert_eq!(used.released_count, 1);
+		let released: Vec<u16> = (0..MAX_PAYOUTS)
+			.filter(|index| payout_bit_set(&used.released, *index))
+			.collect();
+		assert_eq!(released, [10]);
+		// It ended two days after the suite's clock starts, and the refund
+		// window moved with it.
+		assert_eq!(used.expires_at, 1_800_172_800);
+		assert_eq!(used.refund_after, 1_800_172_800 + 864_000);
+		assert_eq!(encode_escrow(&used).as_slice(), data);
+		assert_eq!(
+			DecodedEscrow {
+				released_count: 0,
+				released: [0; 256],
+				expires_at: opened.expires_at,
+				refund_after: opened.refund_after,
+				..used
+			},
+			opened,
+			"nothing else changed"
+		);
 	}
 
 	#[test]
@@ -1379,6 +1515,109 @@ mod tests {
 		});
 		assert_eq!(
 			fetch_escrow_snapshot(&down, escrow, vault).await,
+			Err(ChainFailure::RpcUnavailable)
+		);
+	}
+
+	/// An endpoint of two nodes: one says which finalized block is the newest,
+	/// and the other, at `reads_at`, has `escrow`.
+	struct TwoNodes {
+		newest: (u64, u64),
+		reads_at: u64,
+		/// Whether the second node refuses a slot it has not reached, as the
+		/// protocol says, or answers from where it is.
+		refuses: bool,
+		escrow: Option<RawAccount>,
+	}
+
+	impl Transport for TwoNodes {
+		type Exchange<'a>
+			= Ready<Result<Reply, TransportError>>
+		where
+			Self: 'a;
+
+		fn exchange(&self, request: Request) -> Self::Exchange<'_> {
+			let request: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+			let id = &request["id"];
+			let finalized = |config: usize| {
+				assert_eq!(request["params"][config]["commitment"], "finalized");
+			};
+			let answer = if request["method"] == "getEpochInfo" {
+				finalized(0);
+				let (slot, height) = self.newest;
+				format!(
+					r#""result":{{"absoluteSlot":{slot},"blockHeight":{height},"epoch":1,"slotIndex":1,"slotsInEpoch":432000,"transactionCount":null}}"#
+				)
+			} else {
+				assert_eq!(request["method"], "getAccountInfo");
+				finalized(1);
+				let asked = request["params"][1]["minContextSlot"].as_u64().unwrap();
+				if self.refuses && self.reads_at < asked {
+					format!(
+						r#""error":{{"code":-32016,"message":"Minimum context slot has not been reached","data":{{"contextSlot":{}}}}}"#,
+						self.reads_at
+					)
+				} else {
+					format!(
+						r#""result":{{"context":{{"slot":{}}},"value":{}}}"#,
+						self.reads_at,
+						value_json(self.escrow.as_ref())
+					)
+				}
+			};
+			std::future::ready(Ok(Reply {
+				status: 200,
+				body: format!(r#"{{"jsonrpc":"2.0","id":{id},{answer}}}"#).into_bytes(),
+			}))
+		}
+	}
+
+	#[tokio::test]
+	async fn an_escrow_is_unopened_only_in_a_slot_after_the_height() {
+		let escrow = Address::from_bytes([1; 32]);
+		let node = |height, reads_at, refuses, escrow| {
+			Client::new(
+				TwoNodes {
+					newest: (9_000, height),
+					reads_at,
+					refuses,
+					escrow,
+				},
+				solana_kit_client::Limits::default(),
+			)
+		};
+		let open = RawAccount {
+			owner: Address::from_bytes([9; 32]),
+			data: vec![1],
+			executable: false,
+		};
+		let lamports = RawAccount {
+			owner: SYSTEM_PROGRAM,
+			data: Vec::new(),
+			executable: false,
+		};
+		for (rpc, unopened) in [
+			(node(500, 9_000, true, None), Ok(false)),
+			(node(501, 9_000, true, None), Ok(true)),
+			(node(501, 9_001, true, None), Ok(true)),
+			(node(501, 9_000, true, Some(lamports)), Ok(true)),
+			(node(501, 9_000, true, Some(open)), Ok(false)),
+		] {
+			assert_eq!(fetch_unopened_after(&rpc, escrow, 500).await, unopened);
+		}
+		// A node that is behind may not have the block that opened it.
+		for refuses in [true, false] {
+			let behind = node(501, 8_999, refuses, None);
+			assert!(fetch_unopened_after(&behind, escrow, 500).await.is_err());
+		}
+		let down = client(Scripted {
+			accounts: BTreeMap::new(),
+			genesis: String::new(),
+			blockhash: String::new(),
+			unavailable: true,
+		});
+		assert_eq!(
+			fetch_unopened_after(&down, escrow, 500).await,
 			Err(ChainFailure::RpcUnavailable)
 		);
 	}

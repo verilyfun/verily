@@ -163,23 +163,27 @@ fn page(
 					if availability::state(&item) == ActionAvailability::NotYetOpen {
 						said.set(Some(l10n.action_open_now().to_owned()));
 					}
-					let start = chrome::Primary::builder()
-						.label(l10n.action_start())
-						.disabled(starting.get() || blocked.is_some())
-						.on_press(move || {
-							if starting.get_untracked() {
-								return;
-							}
-							// First, because a write redraws the page in a browser, and
-							// that ends `begin`.
-							begin.mutate(BeginAttempt {
-								action_id: id.clone(),
-							});
-							starting.set(true);
-							said.set(None);
-						})
-						.seed(chrome::seed_for(&item.id) + 17)
-						.build();
+					let start = if starting.get() {
+						chrome::Waiting(l10n.action_start(), true)
+					} else {
+						chrome::Primary::builder()
+							.label(l10n.action_start())
+							.disabled(blocked.is_some())
+							.on_press(move || {
+								if starting.get_untracked() {
+									return;
+								}
+								// First, because a write redraws the page in a browser,
+								// and that ends `begin`.
+								begin.mutate(BeginAttempt {
+									action_id: id.clone(),
+								});
+								starting.set(true);
+								said.set(None);
+							})
+							.seed(chrome::seed_for(&item.id) + 17)
+							.build()
+					};
 					let status = blocked.or_else(|| {
 						if starting.get() {
 							Some(l10n.action_starting().to_owned())
@@ -635,6 +639,7 @@ mod tests {
 	use crate::model::RewardEscrowStage;
 	use crate::model::RewardEscrowView;
 	use crate::ops::GetRewardEscrow;
+	use crate::partner_test::ButtonState;
 
 	fn action() -> ActionDetail {
 		ActionDetail {
@@ -975,7 +980,7 @@ mod tests {
 	}
 
 	fn enabled(ui: &WidgetTester) -> bool {
-		start(ui).props.enabled.unwrap_or(true)
+		ButtonState::of(&start(ui)) == ButtonState::Ready
 	}
 
 	/// Start is on the screen, below the scrolling details.
@@ -1136,7 +1141,11 @@ mod tests {
 			item.opens_at = Some("2999-01-03T09:00:00+00:00".into());
 			item.closes_at = Some("2999-01-05T18:30:00+00:00".into());
 			let (ui, navigation) = screen(item);
-			assert!(!enabled(&ui), "{availability:?}");
+			assert_eq!(
+				ButtonState::of(&start(&ui)),
+				ButtonState::Disabled,
+				"{availability:?}"
+			);
 			// Only true while other people can open it.
 			let live = creator && availability == ActionAvailability::Open;
 			assert_eq!(ui.tree().contains("It's live."), live, "{availability:?}");
@@ -1859,9 +1868,9 @@ mod tests {
 			self.sent.load(Ordering::SeqCst)
 		}
 
-		/// Start is off, and the line above it says why.
+		/// Start waits for its answer, and the line above it says so.
 		fn assert_starting(&self) {
-			assert!(!enabled(&self.ui), "Start is still on");
+			assert_eq!(ButtonState::of(&start(&self.ui)), ButtonState::BUSY);
 			assert_eq!(status(&self.ui), "Starting…");
 		}
 
