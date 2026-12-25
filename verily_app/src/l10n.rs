@@ -1105,7 +1105,7 @@ pub trait Messages: Send + Sync {
 	fn approve_reward(&self, amount: &str, count: i64) -> String;
 	/// The request was to publish a draft with its reward.
 	///
-	/// `The reward ended before you confirmed`
+	/// `The reward has ended`
 	fn approve_reward_ended(&self) -> &'static str;
 	/// The change was confirmed and saved privately.
 	///
@@ -7062,7 +7062,7 @@ impl Messages for En {
 		format!("{amount} each, for up to {count_form}")
 	}
 	fn approve_reward_ended(&self) -> &'static str {
-		"The reward ended before you confirmed"
+		"The reward has ended"
 	}
 	fn approve_saved(&self) -> &'static str {
 		"Saved as a draft"
