@@ -303,9 +303,50 @@
   "@editorFieldRequired": {
     "description": "Validation message for an empty required field."
   },
-  "editorFixErrors": "A few fields need a look before saving.",
+  "editorFixErrors": "{count, plural, =1{One thing to fix: {fields}.} =2{Two things to fix: {fields}.} =3{Three things to fix: {fields}.} other{{count} things to fix, starting with {fields}.}}",
   "@editorFixErrors": {
-    "description": "Shown when saving finds invalid fields."
+    "description": "Says beside Save and Publish where to look. Up to three fields are all named; past that, fields holds only the first.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "fields": {
+        "type": "String"
+      }
+    }
+  },
+  "editorFixList": "{fields}, {next}",
+  "@editorFixList": {
+    "description": "Adds the next field to the list in editorFixErrors.",
+    "placeholders": {
+      "fields": {
+        "type": "String"
+      },
+      "next": {
+        "type": "String"
+      }
+    }
+  },
+  "editorFixInProof": "{field} under “{proof}”",
+  "@editorFixInProof": {
+    "description": "Names a field that every proof has, in editorFixErrors. The proof is its heading, such as 'Take a photo'.",
+    "placeholders": {
+      "field": {
+        "type": "String"
+      },
+      "proof": {
+        "type": "String"
+      }
+    }
+  },
+  "editorTextTooLong": "{count, plural, =1{Too long by 1 character.} other{Too long by {count} characters.}}",
+  "@editorTextTooLong": {
+    "description": "Validation for text past its limit: how much to take out.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
   },
   "editorProofHeading": "Proof",
   "@editorProofHeading": {
@@ -318,6 +359,10 @@
   "editorProofNone": "Add at least one proof.",
   "@editorProofNone": {
     "description": "Shown when an action has no requirements."
+  },
+  "editorProofInvalid": "Something about the proof can't be saved. Check each choice below.",
+  "@editorProofInvalid": {
+    "description": "Shown under the proof choices when the server refuses one without saying which."
   },
   "editorAddProof": "Add proof",
   "@editorAddProof": {
@@ -641,6 +686,15 @@
   "@editorMovementTargetInvalid": {
     "description": "Validation for repetition targets."
   },
+  "editorMovementTargetTooMany": "{max, plural, =1{Only 1 fits in the longest time you allow.} other{Only {max} fit in the longest time you allow.}}",
+  "@editorMovementTargetTooMany": {
+    "description": "Validation for a repetition target nobody could reach before the recording ends.",
+    "placeholders": {
+      "max": {
+        "type": "int"
+      }
+    }
+  },
   "editorMovementSquats": "Squats",
   "@editorMovementSquats": {
     "description": "Name of the squats movement."
@@ -811,9 +865,17 @@
   "@editorTimeZoneHelp": {
     "description": "Helper for the time zone field."
   },
+  "editorTimeZoneInvalid": "That isn't a time zone we know.",
+  "@editorTimeZoneInvalid": {
+    "description": "Validation for the time zone. editorTimeZoneHelp is still shown under it."
+  },
   "editorScheduleDates": "Use YYYY-MM-DD or YYYY-MM-DD HH:MM in UTC. Dates alone open at midnight and end at 23:59. Leave either date blank for no limit.",
   "@editorScheduleDates": {
     "description": "How to enter the optional action window in UTC."
+  },
+  "editorDateInvalid": "That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.",
+  "@editorDateInvalid": {
+    "description": "Validation for one date field."
   },
   "editorOpensLabel": "Opens",
   "@editorOpensLabel": {
@@ -910,7 +972,7 @@
   "@editorRewardBudgetIncomplete": {
     "description": "Shown before the budget can be computed."
   },
-  "editorRewardAmountInvalid": "Enter an amount above zero with at most 6 decimal places.",
+  "editorRewardAmountInvalid": "Enter an amount above zero, such as 0.5, with at most 6 decimal places.",
   "@editorRewardAmountInvalid": {
     "description": "Validation for the payout amount."
   },
