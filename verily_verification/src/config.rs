@@ -26,6 +26,10 @@ pub enum VerifierMode {
 pub struct Secret(String);
 
 impl Secret {
+	pub(crate) fn new(value: String) -> Self {
+		Self(value)
+	}
+
 	pub fn expose(&self) -> &str {
 		&self.0
 	}
