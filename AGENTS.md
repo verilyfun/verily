@@ -40,6 +40,9 @@ to one crates.io release. Update the exact versions in `Cargo.toml`,
 `.github/workflows/release.yml` together. Check the resolved workspace for
 duplicate bridges, including MediaPipe's native host dependency.
 
+`leptoskit_skribble` is the exception. Skribble releases it from its own
+repository, so its exact version moves apart from the others.
+
 The CLI is project-local and keyed by that version. Run
 `devenv shell -- cli:install` after each upgrade. The shell puts
 `.devlogs/lk-<version>/bin` first on `PATH` and shows the install command if

@@ -2145,14 +2145,6 @@
   "@doMapHint": {
     "description": "Visible instructions for the Do map."
   },
-  "doMapWest": "W",
-  "@doMapWest": {
-    "description": "Abbreviation for west, the left edge of the north-up map."
-  },
-  "doMapEast": "E",
-  "@doMapEast": {
-    "description": "Abbreviation for east, the right edge of the north-up map."
-  },
   "doMapScale": "↑ North · About {km} km across",
   "@doMapScale": {
     "description": "Direction and approximate width of the map at its centre.",
@@ -2161,6 +2153,42 @@
         "type": "int"
       }
     }
+  },
+  "mapZoomIn": "Zoom in",
+  "@mapZoomIn": {
+    "description": "Accessible label of the button that shows a smaller area of a map in more detail."
+  },
+  "mapZoomOut": "Zoom out",
+  "@mapZoomOut": {
+    "description": "Accessible label of the button that shows a larger area of a map."
+  },
+  "mapMoveWest": "Move the map west",
+  "@mapMoveWest": {
+    "description": "Accessible label of the left arrow under a map."
+  },
+  "mapMoveNorth": "Move the map north",
+  "@mapMoveNorth": {
+    "description": "Accessible label of the up arrow under a map."
+  },
+  "mapMoveSouth": "Move the map south",
+  "@mapMoveSouth": {
+    "description": "Accessible label of the down arrow under a map."
+  },
+  "mapMoveEast": "Move the map east",
+  "@mapMoveEast": {
+    "description": "Accessible label of the right arrow under a map."
+  },
+  "mapCreditTiles": "© OpenMapTiles",
+  "@mapCreditTiles": {
+    "description": "Credit in the corner of a map, which links to openmaptiles.org. Its licence asks for these words."
+  },
+  "mapCreditData": "© OpenStreetMap contributors",
+  "@mapCreditData": {
+    "description": "Credit in the corner of a map, which links to OpenStreetMap's copyright page. Its licence asks for these words."
+  },
+  "doMapShowAll": "Show every place",
+  "@doMapShowAll": {
+    "description": "Button under the Do map that brings every pin back into view after moving the map."
   },
   "doMapPin": "Show {title}",
   "@doMapPin": {
@@ -4126,6 +4154,14 @@
   "signInChecking": "Checking who you are…",
   "@signInChecking": {
     "description": "Shown while the app reads whether someone is signed in."
+  },
+  "signInUnreachableTitle": "We couldn't reach Verily",
+  "@signInUnreachableTitle": {
+    "description": "Shown while the app opens, when the server doesn't say who is signed in."
+  },
+  "signInUnreachableBody": "Check your connection and try again. This doesn't sign you out.",
+  "@signInUnreachableBody": {
+    "description": "Below signInUnreachableTitle, above a button that tries again."
   },
   "signInIntentKept": "Your place is saved. Sign in when you're ready and we'll bring you back.",
   "@signInIntentKept": {
