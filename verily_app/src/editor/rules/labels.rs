@@ -3,13 +3,13 @@ use crate::l10n::use_l10n;
 use crate::model::CameraMovement;
 use crate::model::QuickTask;
 
-/// What a quick check looks for, or its raw label if this build has no name.
+/// What a quick check looks for. A label this build has no name for, such as
+/// one a newer server added, is shown as the server wrote it.
 pub(crate) fn quick_name(task: QuickTask, label: &str) -> String {
 	options(task)
 		.into_iter()
 		.find(|(id, _)| *id == label)
-		.map_or(label, |(_, name)| name)
-		.to_owned()
+		.map_or_else(|| label.replace('_', " "), |(_, name)| name.to_owned())
 }
 
 pub(crate) fn movement_name(movement: CameraMovement) -> &'static str {
