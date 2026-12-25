@@ -11,6 +11,7 @@ mod support;
 
 use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::Timestamp;
 use solana_kit_core::crypto::Keypair;
 use support::*;
 use uuid::Uuid;
@@ -747,6 +748,171 @@ async fn a_reviewer_sees_when_proof_arrived_and_what_it_would_pay() {
 	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
 	assert_eq!(queue.len(), 2);
 	assert!(queue.iter().all(|proof| proof.pays.is_none()));
+}
+
+async fn decide(db: &Db, proof: &Evidence, status: &str, reason: &str, at: Timestamp) {
+	let decision = NewEvidenceDecision {
+		evidence_id: proof.id,
+		status: status.to_owned(),
+		verifier_type: "test".to_owned(),
+		reason_code: reason.to_owned(),
+		summary: "Decided in a test.".to_owned(),
+		reviewed_by: None,
+	}
+	.insert(db)
+	.await
+	.unwrap();
+	EvidenceDecision::update()
+		.filter(|row| row.id.eq(decision.id))
+		.set(|row| row.created_at, at)
+		.run(db)
+		.await
+		.unwrap();
+}
+
+#[tokio::test]
+async fn the_oldest_attempt_comes_first_and_the_newest_decision_counts() {
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let db = world.db.system("order the queue in a test");
+	let start = chrono::Utc::now() - chrono::Duration::days(1);
+	let at = |minutes| start + chrono::Duration::minutes(minutes);
+
+	// Sent in another order than they were begun, two of them at once.
+	let mut proofs = Vec::new();
+	for (name, sent) in [("ada", 9), ("bea", 5), ("cal", 5), ("dan", 1)] {
+		let who = world.person(&format!("{name}@example.com")).await;
+		let id = pending_attempt(&world, &who, "Westminster").await;
+		let id = Id::<Attempt>::from_uuid(id.parse().unwrap());
+		Attempt::update()
+			.filter(|row| row.id.eq(id))
+			.set(|row| row.submitted_at, Some(at(sent)))
+			.run(&db)
+			.await
+			.unwrap();
+		let sent = Evidence::query()
+			.filter(|row| row.attempt_id.eq(id))
+			.order_by(|row| row.kind.desc())
+			.all(&db)
+			.await
+			.unwrap();
+		let [photo, location] = sent.try_into().ok().unwrap();
+		for (proof, minutes) in [(&location, 0), (&photo, 1)] {
+			Evidence::update()
+				.filter(|row| row.id.eq(proof.id))
+				.set(|row| row.submitted_at, at(minutes))
+				.run(&db)
+				.await
+				.unwrap();
+			EvidenceDecision::update()
+				.filter(|row| row.evidence_id.eq(proof.id))
+				.set(|row| row.created_at, at(10))
+				.run(&db)
+				.await
+				.unwrap();
+		}
+		proofs.push((photo, location));
+	}
+	let [ada, bea, cal, dan] = proofs.try_into().ok().unwrap();
+	let hold = "high_value_payout_review";
+	// A later acceptance closes a proof, and an earlier one doesn't.
+	decide(&db, &dan.0, "accepted", "ok", at(11)).await;
+	decide(&db, &dan.1, "accepted", "ok", at(9)).await;
+	// Of two decisions in one instant, the one made last counts.
+	decide(&db, &bea.0, "manual_review", hold, at(10)).await;
+	decide(&db, &bea.1, "rejected", "no", at(10)).await;
+	// Nor does it matter which was written last.
+	decide(&db, &ada.0, "manual_review", hold, at(12)).await;
+	decide(&db, &ada.0, "accepted", "ok", at(11)).await;
+
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	let shown: Vec<_> = queue
+		.iter()
+		.map(|row| (row.id.clone(), row.reason.as_str()))
+		.collect();
+	let expected = [
+		(&dan.1, "needs_review"),
+		(&bea.0, "payout_review"),
+		(&cal.1, "needs_review"),
+		(&cal.0, "verifier_unavailable"),
+		(&ada.1, "needs_review"),
+		(&ada.0, "payout_review"),
+	]
+	.map(|(proof, reason)| (proof.id.to_string(), reason));
+	assert_eq!(shown, expected);
+}
+
+/// How many proofs the queue shows, and how many reads it takes. The words are
+/// read through the system connection, which doesn't record its reads.
+async fn reads_of_queue(world: &World, reviewer: &Person) -> (usize, usize) {
+	let db = world.db.with_context(reviewer.identity.context.clone());
+	let cx = leptoskit_rpc::QueryCx::new(db, reviewer.identity.clone());
+	let queue = verily_backend::serve::list_review_queue(&cx).await.unwrap();
+	(queue.len(), cx.db().reads().len())
+}
+
+#[tokio::test]
+async fn a_longer_queue_takes_no_more_reads() {
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let ada = world.person("ada@example.com").await;
+	pending_attempt(&world, &ada, "Westminster").await;
+	let (shown, reads) = reads_of_queue(&world, &rex).await;
+	assert_eq!(shown, 2);
+	for name in ["bea", "cal", "dan"] {
+		let who = world.person(&format!("{name}@example.com")).await;
+		pending_attempt(&world, &who, "Westminster").await;
+	}
+	assert_eq!(reads_of_queue(&world, &rex).await, (8, reads));
+}
+
+#[tokio::test]
+async fn an_earlier_win_counts_only_for_whoever_won_it() {
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let db = world.db.system("win once in a test");
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let hers = pending_attempt(&world, &ada, "Westminster").await;
+	pending_attempt(&world, &bea, "Westminster").await;
+	let hers = Attempt::find(&db, Id::from_uuid(hers.parse().unwrap()))
+		.await
+		.unwrap()
+		.unwrap();
+	let mut pool = RewardPoolRow::query()
+		.filter(|row| row.action_id.eq(hers.action_id))
+		.one(&db)
+		.await
+		.unwrap();
+	pool.max_wins_per_account = 1;
+	pool.save(&db).await.unwrap();
+	let earlier = NewAttempt {
+		action_id: hers.action_id,
+		participant_id: ada.account(),
+		period_key: "earlier".to_owned(),
+		idempotency_key: "earlier".to_owned(),
+		status: "verified".to_owned(),
+		verification_score: None,
+		rejection_code: None,
+		reward_outcome: None,
+		submitted_at: None,
+		verified_at: None,
+	}
+	.insert(&db)
+	.await
+	.unwrap();
+	hold_payout(&db, &pool, &earlier, 0, chrono::Utc::now()).await;
+	RewardPayoutRow::update()
+		.set(|row| row.status, "released".to_owned())
+		.run(&db)
+		.await
+		.unwrap();
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	let pays: Vec<_> = queue.iter().map(|row| row.pays.as_deref()).collect();
+	assert_eq!(pays, [None, None, Some("2 USDC"), Some("2 USDC")]);
 }
 
 #[tokio::test]
