@@ -796,6 +796,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 												.is_some_and(|w| w.challenge == window.challenge)
 									};
 									clock.start(limits, recording.clone(), stop_recording);
+									host::stop_when_back(
+										window.kind,
+										recording.clone(),
+										stop_recording,
+									);
 									if is_sound {
 										Executor::spawn_local(loudness::watch(
 											recording.clone(),

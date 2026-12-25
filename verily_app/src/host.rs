@@ -19,6 +19,8 @@ use crate::model::ProofKind;
 #[cfg(any(test, all(feature = "native", target_arch = "wasm32")))]
 mod app_attest;
 pub(crate) mod coaching;
+#[cfg(all(feature = "native", any(test, target_arch = "wasm32")))]
+mod leaving;
 pub(crate) mod loudness;
 pub(crate) mod measuring;
 pub(crate) mod recording;
@@ -184,6 +186,28 @@ pub async fn start_recording(window: &CaptureWindow) -> Result<(), HostFault> {
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
 		Err(HostFault::PluginMissing)
+	}
+}
+
+/// Presses `stop` once the person is back in the app, when leaving it ended
+/// the recording.
+pub fn stop_when_back(
+	kind: ProofKind,
+	recording: impl Fn() -> bool + 'static,
+	stop: impl FnOnce() + 'static,
+) {
+	#[cfg(all(feature = "native", target_arch = "wasm32"))]
+	{
+		leptoskit::guest::spawn(leaving::stop_when_back(
+			kind,
+			recording,
+			stop,
+			leptoskit_bridge::guest::app_state_change,
+		));
+	}
+	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
+	{
+		let _ = (kind, recording, stop);
 	}
 }
 
