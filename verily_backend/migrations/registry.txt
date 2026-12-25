@@ -15,3 +15,5 @@
 20261224T110000_partner_events
 20261224T120000_refused_place_checks
 20261224T120000_verification_requests
+20261224T130000_vote_audit
+20261224T140000_ai_limits

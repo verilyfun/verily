@@ -9,6 +9,10 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.CamcorderProfile
 import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.os.Build
@@ -208,11 +212,12 @@ class VerilyCapturePlugin(
         requirePermission(Manifest.permission.CAMERA)
         if (recordAudio) requirePermission(Manifest.permission.RECORD_AUDIO)
         val provider = cameraProvider()
+        val bitRate = longVideoBitRate(maxDurationSeconds, usualVideoBitRate(appContext, facing))
         val recorder =
             Recorder
                 .Builder()
                 .setQualitySelector(QualitySelector.from(Quality.HD))
-                .apply { longVideoBitRate(maxDurationSeconds)?.let { setTargetVideoEncodingBitRate(it) } }
+                .apply { bitRate?.let { setTargetVideoEncodingBitRate(it) } }
                 .build()
         val videoCapture = VideoCapture.withOutput(recorder)
         val tracking = if (cameraSessionId == 0) null else MovementTracking(appContext, includeBall = cameraSessionId == 2)
@@ -767,10 +772,41 @@ class VerilyCapturePlugin(
 /**
  * The bit rate that keeps a video of more than a minute near 100 MiB, or null
  * for the phone's own. That one can pass [MAX_BYTES] before a long recording
- * ends, and a smaller file is sent sooner.
+ * ends, and a smaller file is sent sooner. A phone that records at [usual],
+ * which is lower, stays there.
  */
-internal fun longVideoBitRate(seconds: Int): Int? {
+internal fun longVideoBitRate(
+    seconds: Int,
+    usual: Int?,
+): Int? {
     if (seconds <= 60) return null
     val audio = 128_000
-    return (100L * 1024 * 1024 * 8 / seconds).toInt() - audio
+    val rate = (100L * 1024 * 1024 * 8 / seconds).toInt() - audio
+    return rate.takeIf { usual == null || it < usual }
+}
+
+/** What the phone gives a 720p video from this camera, if it says so. */
+@Suppress("DEPRECATION") // The replacement needs Android 12.
+private fun usualVideoBitRate(
+    context: Context,
+    facing: Int,
+): Int? {
+    val wanted = if (facing == 1) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
+    return try {
+        val cameras = context.getSystemService(CameraManager::class.java)
+        val id =
+            cameras.cameraIdList
+                .firstOrNull { cameras.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == wanted }
+                ?.toIntOrNull()
+        if (id != null && CamcorderProfile.hasProfile(id, CamcorderProfile.QUALITY_720P)) {
+            CamcorderProfile.get(id, CamcorderProfile.QUALITY_720P).videoBitRate
+        } else {
+            null
+        }
+    } catch (_: CameraAccessException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        // A camera that was just unplugged is in the list and nowhere else.
+        null
+    }
 }

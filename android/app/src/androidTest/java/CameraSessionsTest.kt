@@ -119,11 +119,14 @@ class CameraSessionsTest {
 
     @Test
     fun longVideosFitTheServersLimitAndShortOnesKeepThePhonesBitRate() {
-        assertNull(longVideoBitRate(3))
-        assertNull(longVideoBitRate(60))
+        assertNull(longVideoBitRate(3, null))
+        assertNull(longVideoBitRate(60, 20_000_000))
         for (seconds in listOf(61, 120, 300)) {
-            val bytes = longVideoBitRate(seconds)!!.toLong() * seconds / 8
-            assertTrue(bytes in 90L * 1024 * 1024..100L * 1024 * 1024)
+            for (usual in listOf(null, 20_000_000)) {
+                val bytes = longVideoBitRate(seconds, usual)!!.toLong() * seconds / 8
+                assertTrue(bytes in 90L * 1024 * 1024..100L * 1024 * 1024)
+            }
+            assertNull("the phone's own is lower already", longVideoBitRate(seconds, 1_200_000))
         }
         assertTrue(100L * 1024 * 1024 < MAX_BYTES)
     }

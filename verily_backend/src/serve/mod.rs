@@ -26,6 +26,7 @@ mod attempts;
 mod attest;
 pub(crate) mod catalogue;
 mod device_risk;
+mod drafting;
 pub(crate) mod external;
 pub(crate) mod mcp;
 mod moderation;
@@ -63,11 +64,12 @@ use verily_verification::app_attest::AppAttestVerifier;
 use verily_verification::app_attest::AppleDeviceService;
 use verily_verification::app_attest::HttpAppleDeviceClient;
 use verily_verification::app_attest::VERILY_IOS_BUNDLE_ID;
+use verily_verification::drafting::ActionDraftGenerator;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
 use verily_verification::key_attestation::GoogleAttestationStatusSource;
 use verily_verification::key_attestation::KeyAttestationPolicy;
-use verily_verification::local_check::MediaPipeLocalCheckReplayer;
-use verily_verification::openrouter_http::ActionDraftGenerator;
+use verily_verification::local_check::LocalCheckReplayer;
+use verily_verification::local_check::MediaPipeReplayer;
 use verily_verification::play_integrity::GooglePlayIntegrityVerifier;
 use verily_verification::storage::EvidenceStore;
 use verily_verification::storage::StorageConfig;
@@ -131,6 +133,8 @@ pub use catalogue::pause_action;
 pub use catalogue::publish_action;
 pub use catalogue::save_action;
 pub(crate) use device_risk::refresh_due_receipt;
+pub use drafting::DraftAllowance;
+pub use drafting::draft_action_from_prompt;
 pub use external::app_proof_status;
 pub use external::request_app_verification;
 pub use moderation::appeal_moderation;
@@ -142,7 +146,6 @@ pub use moderation::list_my_appeals;
 pub use moderation::list_my_moderation_cases;
 pub use moderation::list_review_appeals;
 pub use moderation::report_content;
-pub use moderation::reserve_inference_call;
 pub use moderation::resolve_appeal;
 pub use moderation::review_moderation_case;
 pub use review::grant_reviewer;
@@ -158,7 +161,6 @@ pub use rewards_ops::get_reward_escrow;
 pub use rewards_ops::get_reward_pool;
 pub use rewards_ops::prepare_reward_close;
 pub use rewards_ops::prepare_reward_funding;
-pub use templates::draft_action_from_prompt;
 pub use templates::list_templates;
 pub use uploads::confirm_media_upload;
 pub use uploads::request_media_upload;
@@ -178,6 +180,11 @@ pub const SERVICE: &str = "verily-backend";
 /// What `close_account` asks the person to type. The screen's copy names it.
 pub const CLOSE_ACCOUNT_CONFIRMATION: &str = "DELETE";
 
+/// What it takes from someone who was told that a reward of theirs is in escrow,
+/// or may be, and gives that money up to close the account. The screen's copy
+/// names it too.
+pub const CLOSE_ACCOUNT_ANYWAY: &str = "DELETE ANYWAY";
+
 /// What the operations reach besides the database. The host puts one on
 /// every caller's context.
 pub struct Backend {
@@ -192,8 +199,8 @@ pub struct Backend {
 	pub db: Option<Db>,
 	/// Immutable private evidence storage (local dev store or Backblaze B2).
 	pub evidence_store: Arc<EvidenceStore>,
-	/// Server-side `MediaPipe` replayer for gesture/object/sound local checks.
-	pub local_check_replayer: Arc<MediaPipeLocalCheckReplayer>,
+	/// Runs a rule's local check again over the sealed proof.
+	pub local_check_replayer: Arc<dyn LocalCheckReplayer>,
 	/// Apple App Attest verifier (pinned to Apple App Attestation Root CA).
 	pub app_attest: Option<Arc<AppAttestVerifier>>,
 	/// Verifies Apple's fraud receipts (pinned to Apple Root CA - G3).
@@ -206,7 +213,8 @@ pub struct Backend {
 	/// Android Hardware Key Attestation verifier (pinned to Google roots).
 	pub android_attestation: Option<Arc<AndroidKeyAttestationVerifier>>,
 	/// `OpenRouter` plain-language action draft generator (optional, zero tools).
-	pub draft_generator: Arc<ActionDraftGenerator>,
+	pub draft_generator: ActionDraftGenerator,
+	pub draft_allowance: DraftAllowance,
 	/// Ed25519 JWS signer for partner verification receipts (`/.well-known/jwks.json`).
 	/// `None` in production when `VERILY_RECEIPT_SIGNING_PRIVATE_KEY` is unset (never signs with dev keys).
 	pub receipt_signer: Option<Arc<ReceiptSigner>>,
@@ -282,8 +290,16 @@ impl Backend {
 			.get("VERILY_LOCAL_CHECK_MODEL_CACHE")
 			.map(|s| s.trim())
 			.filter(|s| !s.is_empty())
-			.map_or_else(|| PathBuf::from("/app/local-check-models"), PathBuf::from);
-		let local_check_replayer = Arc::new(MediaPipeLocalCheckReplayer::new(model_cache_dir));
+			.map_or_else(
+				|| std::env::temp_dir().join("verily-local-check-models"),
+				PathBuf::from,
+			);
+		let local_check_replayer = MediaPipeReplayer::new(model_cache_dir);
+		if !local_check_replayer.is_runtime_available() {
+			tracing::warn!(
+				"libmediapipe is not installed; the AI policy or a person decides every local check"
+			);
+		}
 
 		let app_attest_policy = env_map
 			.get("VERILY_APPLE_TEAM_ID")
@@ -370,7 +386,9 @@ impl Backend {
 			.get("VERILY_OPENROUTER_API_KEY")
 			.map(|s| s.trim().to_owned())
 			.filter(|s| !s.is_empty());
-		let draft_generator = Arc::new(ActionDraftGenerator::new(openrouter_key));
+		let draft_generator = ActionDraftGenerator::new(openrouter_key);
+		let draft_allowance =
+			DraftAllowance::configured(env_map, is_production).map_err(StorageError::Config)?;
 
 		let receipt_signer = ReceiptSigner::configured(env_map, is_production)
 			.map_err(StorageError::Config)?
@@ -396,13 +414,14 @@ impl Backend {
 			auth,
 			db,
 			evidence_store,
-			local_check_replayer,
+			local_check_replayer: Arc::new(local_check_replayer),
 			app_attest,
 			app_attest_receipts: AppAttestReceiptVerifier::default(),
 			apple_device_client,
 			play_integrity,
 			android_attestation,
 			draft_generator,
+			draft_allowance,
 			receipt_signer,
 			webhook_master,
 			abuse_gate,
@@ -431,13 +450,14 @@ impl Backend {
 			auth,
 			db,
 			evidence_store,
-			local_check_replayer: Arc::new(MediaPipeLocalCheckReplayer::new(model_dir)),
+			local_check_replayer: Arc::new(MediaPipeReplayer::new(model_dir)),
 			app_attest: None,
 			app_attest_receipts: AppAttestReceiptVerifier::default(),
 			apple_device_client: None,
 			play_integrity: None,
 			android_attestation: None,
-			draft_generator: Arc::new(ActionDraftGenerator::new(None)),
+			draft_generator: ActionDraftGenerator::new(None),
+			draft_allowance: DraftAllowance::default(),
 			receipt_signer: Some(Arc::new(ReceiptSigner::development())),
 			webhook_master: WebhookMaster::development(),
 			abuse_gate: None,
