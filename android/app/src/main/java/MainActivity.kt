@@ -267,15 +267,24 @@ private fun partnerCallback(
         if (!suffix.matches(Regex("[a-z]+")) || suffix in listOf("local", "internal", "localhost")) return false
     } else {
         val scheme = uri.scheme ?: return false
-        if (method != 2 || !scheme.matches(Regex("""[a-z][a-z0-9-]*(?:\.[a-z0-9-]+){2,}"""))) return false
+        if (!scheme.matches(Regex("""[a-z][a-z0-9-]*(?:\.[a-z0-9-]+){2,}"""))) return false
         if (listOf("com.apple.", "com.android.", "com.google.android.", "fun.verily.").any(scheme::startsWith)) return false
         if (uri.rawAuthority != null && (uri.host == null || uri.port != -1)) return false
     }
     val pattern =
         when (method) {
-            2 -> """(?:^|&)(?:code=vlc_[A-Za-z0-9_-]{32}|error=access_denied)(?:&state=[A-Za-z0-9*_.%+-]{1,768})?$"""
-            3 -> """(?:^|&)status=(?:verified|rejected|pending|cancelled|declined)$"""
-            else -> return false
+            2 -> {
+                """(?:^|&)(?:code=vlc_[A-Za-z0-9_-]{32}|error=access_denied)(?:&state=[A-Za-z0-9*_.%+-]{1,768})?$"""
+            }
+
+            3 -> {
+                """(?:^|&)request_id=[0-9a-f-]{36}(?:&state=[A-Za-z0-9*_.%+-]{1,768})?&""" +
+                    """(?:code=[A-Za-z0-9_-]{43}|status=declined)$"""
+            }
+
+            else -> {
+                return false
+            }
         }
     return Regex(pattern).containsMatchIn(query)
 }

@@ -224,7 +224,12 @@ public final class VerilyCapturePlugin: NSObject, NativePlugin {
                 ])
             }
         }
-        defer { motion.stopDeviceMotionUpdates() }
+        // Holding still can outlast the time a phone waits before it locks itself.
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            motion.stopDeviceMotionUpdates()
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         try await Task.sleep(nanoseconds: UInt64(durationMs) * 1_000_000)
         let jsonObj: [String: Any] = ["version": 1, "samples": rows]
         let jsonData = try JSONSerialization.data(withJSONObject: jsonObj)

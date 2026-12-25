@@ -85,7 +85,6 @@ fn page(
 	};
 	let edit = navigation.clone();
 	let navigation = navigation.clone();
-	let journey = crate::routes::r::request::Journey::current();
 	let begin = use_mutation(
 		scope
 			.with_on_success(move |args| {
@@ -96,7 +95,6 @@ fn page(
 						attempt: args.data.attempt_id,
 						requirement: args.data.requirement_id,
 					});
-					journey.advance(&current, &next);
 					navigation.navigate(next);
 				}
 			})

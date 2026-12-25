@@ -416,7 +416,7 @@ class VerilyCapturePlugin(
         activeAudioFile = null
     }
 
-    /** A phone locks itself when nobody touches it, and that ends a sound recording. */
+    /** A phone locks itself when nobody touches it, and that ends what it's recording or measuring. */
     private fun keepScreenOn(on: Boolean) {
         val window = (hostContext as? Activity)?.window ?: return
         if (on) {
@@ -536,9 +536,12 @@ class VerilyCapturePlugin(
         manager.registerListener(listener, gyro, SensorManager.SENSOR_DELAY_GAME)
         manager.registerListener(listener, accel, SensorManager.SENSOR_DELAY_GAME)
         try {
+            // Holding still can outlast the time a phone waits before it locks itself.
+            keepScreenOn(true)
             delay(durationMs.toLong())
         } finally {
             manager.unregisterListener(listener)
+            keepScreenOn(false)
         }
         val json =
             buildString {

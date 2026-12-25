@@ -29,10 +29,12 @@ mod device_risk;
 pub(crate) mod external;
 pub(crate) mod mcp;
 mod moderation;
+pub(crate) mod receipts;
 mod review;
 mod rewards_ops;
 mod templates;
 mod uploads;
+pub(crate) mod verification_requests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -44,6 +46,7 @@ use leptoskit_auth::SignedIn;
 use leptoskit_db::Context;
 use leptoskit_db::Db;
 use leptoskit_db::DbError;
+use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
@@ -63,7 +66,8 @@ use verily_verification::app_attest::VERILY_IOS_BUNDLE_ID;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
 use verily_verification::key_attestation::GoogleAttestationStatusSource;
 use verily_verification::key_attestation::KeyAttestationPolicy;
-use verily_verification::local_check::MediaPipeLocalCheckReplayer;
+use verily_verification::local_check::LocalCheckReplayer;
+use verily_verification::local_check::MediaPipeReplayer;
 use verily_verification::openrouter_http::ActionDraftGenerator;
 use verily_verification::play_integrity::GooglePlayIntegrityVerifier;
 use verily_verification::storage::EvidenceStore;
@@ -84,21 +88,19 @@ pub use agent_requests::get_agent_request;
 pub use agent_requests::list_agent_requests;
 pub(crate) use apps::active_owner;
 pub use apps::add_app_redirect_uri;
-pub use apps::cancel_verification_request;
 pub use apps::create_app;
 pub use apps::decide_app_link;
 pub use apps::describe_app_link;
-pub use apps::get_verification_request;
+pub(crate) use apps::in_use;
+pub(crate) use apps::keys_work;
 pub use apps::list_app_deliveries;
 pub use apps::list_my_apps;
 pub use apps::remove_app_redirect_uri;
-pub(crate) use apps::request_callback_registered;
-pub use apps::return_verification_request;
+pub(crate) use apps::return_registered;
 pub use apps::revoke_app_key;
 pub use apps::revoke_app_link;
 pub use apps::rotate_app_key;
 pub use apps::rotate_app_webhook_secret;
-pub use apps::start_verification_request;
 pub use apps::update_app;
 pub(crate) use apps::validate_link_grant;
 pub use attempts::begin_attempt;
@@ -135,6 +137,7 @@ pub use external::request_app_verification;
 pub use moderation::appeal_moderation;
 pub use moderation::get_moderation_case;
 pub use moderation::is_action_safety_held;
+pub(crate) use moderation::is_attempt_held;
 pub use moderation::list_moderation_queue;
 pub use moderation::list_my_appeals;
 pub use moderation::list_my_moderation_cases;
@@ -149,14 +152,21 @@ pub(crate) use review::lock_for_decision;
 pub(crate) use review::media_pin;
 pub use review::review_attempt;
 pub use review::submit_appeal;
+pub use rewards_ops::confirm_reward_close;
 pub use rewards_ops::confirm_reward_funding;
 pub use rewards_ops::end_reward_early;
+pub use rewards_ops::get_reward_escrow;
 pub use rewards_ops::get_reward_pool;
+pub use rewards_ops::prepare_reward_close;
 pub use rewards_ops::prepare_reward_funding;
 pub use templates::draft_action_from_prompt;
 pub use templates::list_templates;
 pub use uploads::confirm_media_upload;
 pub use uploads::request_media_upload;
+pub use verification_requests::accept_verification_request;
+pub use verification_requests::decline_verification_request;
+pub use verification_requests::finish_verification_request;
+pub use verification_requests::get_verification_request;
 
 use crate::MountedVerification;
 use crate::partner_http::ReceiptSigner;
@@ -183,8 +193,8 @@ pub struct Backend {
 	pub db: Option<Db>,
 	/// Immutable private evidence storage (local dev store or Backblaze B2).
 	pub evidence_store: Arc<EvidenceStore>,
-	/// Server-side `MediaPipe` replayer for gesture/object/sound local checks.
-	pub local_check_replayer: Arc<MediaPipeLocalCheckReplayer>,
+	/// Runs a rule's local check again over the sealed proof.
+	pub local_check_replayer: Arc<dyn LocalCheckReplayer>,
 	/// Apple App Attest verifier (pinned to Apple App Attestation Root CA).
 	pub app_attest: Option<Arc<AppAttestVerifier>>,
 	/// Verifies Apple's fraud receipts (pinned to Apple Root CA - G3).
@@ -273,8 +283,16 @@ impl Backend {
 			.get("VERILY_LOCAL_CHECK_MODEL_CACHE")
 			.map(|s| s.trim())
 			.filter(|s| !s.is_empty())
-			.map_or_else(|| PathBuf::from("/app/local-check-models"), PathBuf::from);
-		let local_check_replayer = Arc::new(MediaPipeLocalCheckReplayer::new(model_cache_dir));
+			.map_or_else(
+				|| std::env::temp_dir().join("verily-local-check-models"),
+				PathBuf::from,
+			);
+		let local_check_replayer = MediaPipeReplayer::new(model_cache_dir);
+		if !local_check_replayer.is_runtime_available() {
+			tracing::warn!(
+				"libmediapipe is not installed; the AI policy or a person decides every local check"
+			);
+		}
 
 		let app_attest_policy = env_map
 			.get("VERILY_APPLE_TEAM_ID")
@@ -387,7 +405,7 @@ impl Backend {
 			auth,
 			db,
 			evidence_store,
-			local_check_replayer,
+			local_check_replayer: Arc::new(local_check_replayer),
 			app_attest,
 			app_attest_receipts: AppAttestReceiptVerifier::default(),
 			apple_device_client,
@@ -422,7 +440,7 @@ impl Backend {
 			auth,
 			db,
 			evidence_store,
-			local_check_replayer: Arc::new(MediaPipeLocalCheckReplayer::new(model_dir)),
+			local_check_replayer: Arc::new(MediaPipeReplayer::new(model_dir)),
 			app_attest: None,
 			app_attest_receipts: AppAttestReceiptVerifier::default(),
 			apple_device_client: None,
@@ -520,6 +538,14 @@ pub(crate) fn proof_kind(kind: ActionRequirementKind) -> ProofKind {
 		ActionRequirementKind::QrCode => ProofKind::VenueCode,
 		ActionRequirementKind::Motion => ProofKind::Movement,
 		ActionRequirementKind::ExternalApp => ProofKind::App,
+	}
+}
+
+/// Where sign-in keeps its accounts, for a statement written by hand.
+pub(crate) const fn accounts_table(dialect: Dialect) -> &'static str {
+	match dialect {
+		Dialect::Postgres => "auth.accounts",
+		Dialect::Sqlite => "auth_accounts",
 	}
 }
 
