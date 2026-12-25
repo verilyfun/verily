@@ -3071,13 +3071,17 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Opens`
 	fn editor_opens_label(&self) -> &'static str;
+	/// Under the pin map once the pin is placed, for proof that has to come from the place.
+	///
+	/// `Move the map to move the pin. The hatched circle is where proof counts.`
+	fn editor_pin_map_area_hint(&self) -> &'static str;
 	/// Under the pin map while it shows too much of the world to place a pin.
 	///
 	/// `Zoom in to your place, or use your location. For proof that doesn't check location, you can leave the pin out.`
 	fn editor_pin_map_find(&self) -> &'static str;
-	/// Under the pin map once the pin is placed.
+	/// Under the pin map once the pin is placed, for proof that doesn't check location.
 	///
-	/// `Move the map to move the pin. The hatched circle is where proof counts.`
+	/// `Move the map to move the pin.`
 	fn editor_pin_map_hint(&self) -> &'static str;
 	/// Accessible name of the map a creator places the pin on.
 	///
@@ -8671,11 +8675,14 @@ impl Messages for En {
 	fn editor_opens_label(&self) -> &'static str {
 		"Opens"
 	}
+	fn editor_pin_map_area_hint(&self) -> &'static str {
+		"Move the map to move the pin. The hatched circle is where proof counts."
+	}
 	fn editor_pin_map_find(&self) -> &'static str {
 		"Zoom in to your place, or use your location. For proof that doesn't check location, you can leave the pin out."
 	}
 	fn editor_pin_map_hint(&self) -> &'static str {
-		"Move the map to move the pin. The hatched circle is where proof counts."
+		"Move the map to move the pin."
 	}
 	fn editor_pin_map_label(&self) -> &'static str {
 		"Map for placing the pin"

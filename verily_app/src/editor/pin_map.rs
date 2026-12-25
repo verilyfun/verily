@@ -53,11 +53,13 @@ fn camera(point: Option<Point>, view: Option<Camera>, radius: i64, size: Size) -
 	}
 }
 
+/// `checked` is whether proof has to come from the place, within `radius`.
 /// `view` is what the creator chose to look at, until then the map decides.
 /// `place` receives the pin's new point.
 pub(super) fn pin_map(
 	point: Option<Point>,
 	radius: i64,
+	checked: bool,
 	view: RwSignal<Option<Camera>>,
 	place: impl Fn(Point) + Send + Sync + 'static,
 ) -> Element {
@@ -73,7 +75,7 @@ pub(super) fn pin_map(
 			// Zooming leaves the pin exactly where it is, also with a wheel
 			// that zooms somewhere else.
 			let zoomed = (next.zoom - camera.zoom).abs() > f64::EPSILON;
-			if point.is_some() && !zoomed {
+			if point.is_some() && !zoomed && next.center != camera.center {
 				place((next.center.lat, next.center.lng));
 			}
 		})
@@ -88,19 +90,18 @@ pub(super) fn pin_map(
 	if room.size().is_some() {
 		let middle = (size.0 / 2.0, size.1 / 2.0);
 		let mut marks = Vec::new();
-		if point.is_some() && radius > 0 {
+		if checked && point.is_some() && radius > 0 {
 			let reach = radius as f64 / street_map::metres(camera);
 			// A circle far larger than the map is only its hatching.
 			if (4.0..4.0 * f64::from(size.0)).contains(&reach) {
 				marks.push(street_map::area(middle, reach as f32));
 			}
 		}
-		let pin = if point.is_some() {
-			street_map::filled_pin(217)
+		let (pin, tip) = if point.is_some() {
+			(street_map::filled_pin(217), street_map::PIN_TIP)
 		} else {
-			sketches::pin(44.0, 217)
+			(sketches::pin(44.0, 217), (22.0, 44.0 * sketches::PIN_TIP))
 		};
-		let tip = street_map::PIN_TIP;
 		marks.push(
 			View()
 				.test_id("editor-pin")
@@ -131,7 +132,9 @@ pub(super) fn pin_map(
 		);
 	}
 
-	let hint = if point.is_some() {
+	let hint = if point.is_some() && checked {
+		l.editor_pin_map_area_hint()
+	} else if point.is_some() {
 		l.editor_pin_map_hint()
 	} else if camera.zoom < STREETS {
 		l.editor_pin_map_find()
@@ -151,7 +154,11 @@ pub(super) fn pin_map(
 					.children((point.is_none() && camera.zoom >= STREETS).then(|| {
 						chrome::Quiet::builder()
 							.label(l.editor_pin_map_place())
-							.on_press(move || place((camera.center.lat, camera.center.lng)))
+							.on_press(move || {
+								// The search is over. Show the whole area.
+								view.set(None);
+								place((camera.center.lat, camera.center.lng));
+							})
 							.seed(219)
 							.build()
 					})),

@@ -557,9 +557,13 @@
   "@editorPinMapPlace": {
     "description": "Button that places the pin in the middle of the map."
   },
-  "editorPinMapHint": "Move the map to move the pin. The hatched circle is where proof counts.",
+  "editorPinMapHint": "Move the map to move the pin.",
   "@editorPinMapHint": {
-    "description": "Under the pin map once the pin is placed."
+    "description": "Under the pin map once the pin is placed, for proof that doesn't check location."
+  },
+  "editorPinMapAreaHint": "Move the map to move the pin. The hatched circle is where proof counts.",
+  "@editorPinMapAreaHint": {
+    "description": "Under the pin map once the pin is placed, for proof that has to come from the place."
   },
   "editorUseMyLocation": "Use my location",
   "@editorUseMyLocation": {

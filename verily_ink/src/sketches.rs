@@ -500,12 +500,16 @@ pub fn open_box(seed: i64) -> Element {
 		.child(layer("left-0 top-0", sketch(34.0, 32.0, seed, boxed)))
 }
 
+/// How far down its square the tip of [`pin`] is, as a share of its size.
+pub const PIN_TIP: f32 = 0.96;
+
 /// A small place pin in place green, for cards and chips.
 pub fn pin(size: f32, seed: i64) -> Element {
 	let s = f64::from(size);
+	let tip = (s * 0.5, s * f64::from(PIN_TIP));
 	let outline = vec![
 		Shape::curve([
-			(s * 0.5, s * 0.96),
+			tip,
 			(s * 0.24, s * 0.62),
 			(s * 0.14, s * 0.46),
 			(s * 0.18, s * 0.3),
@@ -520,7 +524,7 @@ pub fn pin(size: f32, seed: i64) -> Element {
 			(s * 0.82, s * 0.3),
 			(s * 0.86, s * 0.46),
 			(s * 0.76, s * 0.62),
-			(s * 0.5, s * 0.96),
+			tip,
 		]),
 	];
 	let dot = vec![Shape::Circle {

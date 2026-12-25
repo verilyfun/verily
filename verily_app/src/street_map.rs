@@ -160,6 +160,7 @@ pub(crate) fn area((x, y): (f32, f32), radius: f32) -> Element {
 		.seed(133)
 		.class("absolute opacity-60")
 		.build()
+		.test_id("map-area")
 		.with_style(|style| {
 			style.inset.left = Dimension::Points(x - side / 2.0);
 			style.inset.top = Dimension::Points(y - side / 2.0);
@@ -369,6 +370,30 @@ fn land_under(key: &str, camera: Camera, size: Size) -> Arc<Basemap> {
 	Arc::clone(&shown.land)
 }
 
+/// `next`, or as much of the way there as `closest` allows.
+///
+/// A zoom around a finger or a wheel also moves the middle of the map. Cutting
+/// only the zoom would leave that move, and slide the map.
+fn no_closer(camera: Camera, next: Camera, closest: f64, (width, height): Size) -> Camera {
+	if next.zoom <= closest {
+		return next;
+	}
+	if camera.zoom >= closest {
+		return camera;
+	}
+	let moved = |zoom: f64| 1.0 - 2f64.powf(camera.zoom - zoom);
+	let part = (moved(closest) / moved(next.zoom)) as f32;
+	let (x, y) = camera.project(next.center, width, height);
+	let (middle_x, middle_y) = (width / 2.0, height / 2.0);
+	let center = camera.unproject(
+		middle_x + (x - middle_x) * part,
+		middle_y + (y - middle_y) * part,
+		width,
+		height,
+	);
+	Camera::new(center, closest)
+}
+
 /// Names every street map for `app.css`, which keeps the browser from
 /// scrolling or zooming the page with a finger on one. `LeptosKit` has no class
 /// for that.
@@ -402,7 +427,7 @@ pub(crate) fn StreetMap(
 ) -> Element {
 	let l = use_l10n();
 	let move_to: OnCamera = Arc::new(move |next: Camera| {
-		on_camera(Camera::new(next.center, next.zoom.min(closest)));
+		on_camera(no_closer(camera, next, closest, size));
 	});
 	let zoom_to = Arc::clone(&move_to);
 	let held = held
@@ -443,7 +468,7 @@ pub(crate) fn StreetMap(
 				.zoom(camera.zoom)
 				.step(zoom_step)
 				.on_zoom(move |zoom: f64| {
-					zoom_to(camera.zoomed_at(zoom.min(closest), held, size.0, size.1));
+					zoom_to(camera.zoomed_at(zoom, held, size.0, size.1));
 				})
 				.labels([l.map_zoom_in().to_owned(), l.map_zoom_out().to_owned()])
 				.theme(theme::PEN)
@@ -512,6 +537,27 @@ mod tests {
 		let ours = include_str!("../../assets/app.css");
 		let rule = format!("[data-testid=\"{STREET_MAP}\"] {{\n\ttouch-action: none;\n}}");
 		assert!(ours.contains(&rule), "{rule}");
+	}
+
+	#[test]
+	fn a_zoom_past_the_closest_stops_there_around_the_same_point() {
+		let finger = (40.0, 250.0);
+		let zoomed = |camera: Camera, zoom| camera.zoomed_at(zoom, finger, PHONE.0, PHONE.1);
+		let london = LatLng::new(51.507_4, -0.127_8);
+
+		let closest = Camera::new(london, 18.0);
+		let on = |next| no_closer(closest, next, 18.0, PHONE);
+		assert_eq!(on(zoomed(closest, 19.0)), closest, "the map slid");
+		let dragged = closest.dragged(12.0, 5.0);
+		assert_eq!(on(dragged), dragged, "a drag still moves it");
+
+		let before = Camera::new(london, 17.4);
+		let stopped = no_closer(before, zoomed(before, 19.0), 18.0, PHONE);
+		let exact = zoomed(before, 18.0);
+		assert_eq!(stopped.zoom, 18.0);
+		let (x, y) = stopped.project(exact.center, PHONE.0, PHONE.1);
+		let away = (x - PHONE.0 / 2.0).hypot(y - PHONE.1 / 2.0);
+		assert!(away < 0.1, "{away}");
 	}
 
 	#[test]

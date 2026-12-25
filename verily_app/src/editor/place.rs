@@ -206,8 +206,10 @@ impl Pin {
 		});
 	}
 
+	/// `located` is whether proof has to come from the place.
 	pub(super) fn fields(
 		self,
+		located: bool,
 		radius: RwSignal<i64>,
 		saved: Option<i64>,
 		problems: Problems,
@@ -217,6 +219,7 @@ impl Pin {
 		let mut fields = View().class(theme::STACK).child(pin_map(
 			self.point(),
 			radius.get(),
+			located,
 			self.view,
 			move |(latitude, longitude)| {
 				self.cancel();
@@ -449,7 +452,7 @@ mod tests {
 			let mut ui = WidgetTester::new(
 				move || {
 					l.provide();
-					pin.fields(radius, Some(120), problems)
+					pin.fields(true, radius, Some(120), problems)
 				},
 				320.0,
 				2400.0,
@@ -515,12 +518,13 @@ mod tests {
 			let pin = Pin::new("test");
 			let problems = Problems::new("test");
 			let room = crate::street_map::Room::new("editor.pin");
+			let located = RwSignal::new(true);
 			let radius = RwSignal::new(100);
 			let mut ui = WidgetTester::new(
 				move || {
 					owner.with(|| {
 						l.provide();
-						pin.fields(radius, None, problems)
+						pin.fields(located.get(), radius, None, problems)
 					})
 				},
 				360.0,
@@ -533,6 +537,8 @@ mod tests {
 
 			let button = |name: &str| Finder::aria_role(Role::Button, name);
 			let place = button(l.editor_pin_map_place());
+			let map = ui.find(&Finder::test_id("editor-pin-map")).unwrap().frame;
+			let area = Finder::test_id("map-area");
 			// The whole world is no place for a pin.
 			ui.find(&Finder::text(l.editor_pin_map_find())).unwrap();
 			assert!(ui.find_all(&place).is_empty());
@@ -542,9 +548,20 @@ mod tests {
 			ui.find(&Finder::text(l.editor_pin_map_ready())).unwrap();
 			assert_eq!(pin.point(), None, "looking around places nothing");
 			ui.tap(&place).unwrap();
-			ui.find(&Finder::text(l.editor_pin_map_hint())).unwrap();
 			assert!(ui.find_all(&place).is_empty());
 			let first = pin.point().unwrap();
+
+			// Its whole area shows at once, unless proof can come from anywhere.
+			ui.find(&Finder::text(l.editor_pin_map_area_hint()))
+				.unwrap();
+			let around = ui.find(&area).unwrap().frame;
+			assert!((around.width - map.height / 2.0).abs() < 6.0, "{around:?}");
+			located.set(false);
+			ui.pump();
+			ui.find(&Finder::text(l.editor_pin_map_hint())).unwrap();
+			assert!(ui.find_all(&area).is_empty());
+			located.set(true);
+			ui.pump();
 
 			ui.tap(&button(l.map_move_east())).unwrap();
 			let east = pin.point().unwrap();
@@ -555,7 +572,9 @@ mod tests {
 			// Zooming never moves it, not even to round it.
 			pin.load(Some(51.123_456_789), Some(-0.987_654_321));
 			ui.pump();
-			ui.tap(&button(l.map_zoom_in())).unwrap();
+			for _ in 0..4 {
+				ui.tap(&button(l.map_zoom_in())).unwrap();
+			}
 			ui.tap(&button(l.map_zoom_out())).unwrap();
 			assert_eq!(pin.point(), Some((51.123_456_789, -0.987_654_321)));
 
