@@ -77,7 +77,7 @@ In the example:
 | Title          | Climb Arthur's Seat                                                                                           |
 | What people do | Walk to the top of Arthur's Seat and photograph the city from the summit. Go in daylight and wear good shoes. |
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/editor-action-and-place.png" alt="The form's first two sections. Under The action: the title Climb Arthur's Seat and its description. Under A place: the name Arthur's Seat, Edinburgh, a map with the pin in the middle of a hatched circle, both coordinates, and a radius of 150 m." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/editor-action-and-place.png" alt="The form's first two sections. Under The action: the title Climb Arthur's Seat and its description. Under A place: the name Arthur's Seat, Edinburgh, a map with the pin in the middle of a hatched circle, both coordinates, and a radius of 150 m." width="390">
 
 ## 3. Choose proof that can be checked
 
@@ -135,7 +135,7 @@ And under **Be at a place**:
 | What to call it       | Check in at the top                         |
 | What people do for it | Share your location when you reach the top. |
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/editor-proof.png" alt="The Proof section with Photo and Be there ticked. Below, Take a photo has a name, instructions, and what Verily should check, and Be at a place has a name and instructions." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/editor-proof.png" alt="The Proof section with Photo and Be there ticked. Below, Take a photo has a name, instructions, and what Verily should check, and Be at a place has a name and instructions." width="390">
 
 ### Showing a venue code
 
@@ -292,7 +292,7 @@ explains who can move it and when.
 
 This is the example once it's funded:
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/editor-funded.png" alt="The Reward section of the saved draft: 2 USDC for each of 25 payouts, the note Funding has started, so these terms are fixed, and the Publish button." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/editor-funded.png" alt="The Reward section of the saved draft: 2 USDC for each of 25 payouts, the notes Funding has started, so these terms are fixed, and Your reward is in escrow, and Publish as the main button." width="390">
 
 And this is the question after you select **Publish**:
 
@@ -352,7 +352,7 @@ capture proof. To be paid, they link a wallet under **Me** in the Android app.
 
 Look at the page as they will: in **Create**, select **View action**.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/action-page-creator.png" alt="The action page as its creator sees it: This is your action with its numbers, the Your reward card, open until 31 January 2027, be within 150 m of the pin, the two proofs, and 2 USDC in escrow with 22 rewards left." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/action-page-creator.png" alt="The action page as its creator sees it: This is your action with its numbers, the Your reward card, open until 31 January 2027, be within 150 m of the pin, the two proofs, and 2 USDC in escrow with 22 rewards left." width="390">
 
 Then try it yourself. You can do your own action, unless your own App confirms
 it. It's a real completion, so it uses one of your payouts.
@@ -422,7 +422,7 @@ app says "You can't accept this one. You can still reject it and explain why."
 After you accept, one of Verily's reviewers may still look at the proof before
 it counts.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/appeal.png" alt="An appeal on Climb Arthur's Seat that is waiting for you, with the participant's words, the Your answer field, and the Accept and Reject buttons." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/appeal.png" alt="An appeal on Climb Arthur's Seat that is waiting for you, with the participant's words, the Your answer field, and the Accept and Reject buttons." width="390">
 
 ## 10. Pause it, end it, and what happens to the money
 
@@ -540,7 +540,7 @@ actions.
 If you lose the key, open the App and select **New key**, then revoke the old
 one. If you lose the secret, select **Rotate secret**.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/app-page.png" alt="The page for the App named Walking Club, with its webhook address, a button to revoke its key, a field to add a return address, and two recent webhook calls: one that Verily will try again and one that was delivered." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/app-page.png" alt="The page for the App named Walking Club, with its webhook address, a button to revoke its key, a field to add a return address, and two recent webhook calls: one that Verily will try again and one that was delivered, each with its time." width="390">
 
 ### Run an action
 
