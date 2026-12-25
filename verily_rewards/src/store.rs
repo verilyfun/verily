@@ -470,7 +470,9 @@ async fn ensure_one_escrow(
 ) -> Result<i64, RewardsError> {
 	let recorded = recorded_escrow(rewards, pool)?;
 	let snapshot = escrow_snapshot(rewards, recorded).await?;
-	if seen_at_confirmed(rewards, recorded).await? {
+	if decide::opened(snapshot.escrow.as_ref()).is_some()
+		|| seen_at_confirmed(rewards, recorded).await?
+	{
 		return Err(RewardsError::Reward(RewardProblem::EscrowExists));
 	}
 	if recorded != wanted && !funding_lapsed(pool, &snapshot) {

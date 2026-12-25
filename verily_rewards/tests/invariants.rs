@@ -2094,7 +2094,8 @@ async fn an_escrow_with_other_terms_never_funds_the_pool() {
 
 #[tokio::test]
 async fn nothing_is_signed_again_while_the_recorded_escrow_is_on_chain() {
-	for finalized in [false, true] {
+	// The node that answers the newer read may be behind, so either one counts.
+	for (finalized, confirmed) in [(false, true), (true, true), (true, false)] {
 		let db = leptoskit_db::testing::sqlite().await;
 		let rewards = rewards();
 		let asked = asked(&db, &rewards).await;
@@ -2103,6 +2104,10 @@ async fn nothing_is_signed_again_while_the_recorded_escrow_is_on_chain() {
 			plant(&rewards, &waiting, Address::from_bytes(CREATOR_WALLET));
 		} else {
 			plant_unfinalized(&rewards, &waiting, CREATOR_WALLET);
+		}
+		if !confirmed {
+			let (escrow, _) = accounts(&rewards, &waiting);
+			chain(&rewards).remove_unfinalized(escrow);
 		}
 		let before = pool_row(&db).await;
 
@@ -2113,7 +2118,7 @@ async fn nothing_is_signed_again_while_the_recorded_escrow_is_on_chain() {
 				assert_eq!(
 					refusal(asked.prepare(&db, &rewards, wallet).await),
 					RewardProblem::EscrowExists,
-					"finalized: {finalized}, at {now}"
+					"finalized: {finalized}, confirmed: {confirmed}, at {now}"
 				);
 			}
 		}
