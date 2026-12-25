@@ -280,8 +280,8 @@ it is.
 
 When a creator places a pin, it stays in the middle and the map moves under it,
 so a thumb never covers the spot. An outlined pin means nothing is placed yet;
-a filled one is placed. The hatched circle is then the exact area where proof
-counts, and takes up about half the map.
+a filled one is placed. For proof that has to come from the place, a hatched
+circle is then the exact area where it counts, and takes up about half the map.
 
 ### Escrow jar and reward chip
 
