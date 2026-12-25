@@ -105,9 +105,9 @@ with Resend, or set another sender:
 attestation and rewards.
 
 **Leave rewards off for now.** Without `VERILY_REWARD_ESCROW_MODE` they are off.
-The server checks a funding payment only once, right after it is signed, and
-accepts only a finalized escrow. Real funding would often show as failed while
-the money is locked, and a second try could lose track of the first escrow.
+Two things come first. The escrow program doesn't yet refuse a funding that is
+approved late, which can lock the money a second time. And funding, paying out,
+ending early and taking a refund haven't been run on devnet yet.
 
 These commands make the generated values. They never print one:
 
