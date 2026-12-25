@@ -329,16 +329,20 @@ pub fn start(
 		if let Some(idp) = &idp {
 			app = app.merge(idp.router());
 		}
-		if let Some(root) = &site_root {
-			app = app.fallback_service(leptoskit_axum::static_files(root));
-		}
 	}
 	if roles.live() {
 		app = app.merge(live.router());
 	}
 
 	// Session layer wraps application routes; IdP layer wraps outside it.
-	let app = app.layer(auth.layer());
+	let mut app = app.layer(auth.layer());
+	if roles.web()
+		&& let Some(root) = &site_root
+	{
+		// Between the two: anyone may have these files, so serving one reads no
+		// session, and the IdP still answers discovery and tokens itself.
+		app = app.fallback_service(leptoskit_axum::static_files(root));
+	}
 	let mut app = layer_idp(app, db, idp.as_ref(), mcp, &backend, roles)?;
 	if roles.web() {
 		// Outside the sessions, so a shared cache never holds someone's cookie.
