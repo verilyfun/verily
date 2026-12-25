@@ -32,10 +32,10 @@ is unique. Two creators can use the same key; one creator cannot reuse theirs.
   `venue-visit`, `event-code`, `gentle-phone-toss`, `yaw-five`, `pitch-three`,
   `roll-three`, `shake-five`, `steady-hand`). They never carry a venue code, an
   App, or a reward.
-- **AI drafting.** `draftActionFromPrompt` turns a plain idea into a draft
-  proposal through OpenRouter. It is off without `VERILY_OPENROUTER_API_KEY`
-  and then throws `ActionDraftingUnavailableException` with friendly copy;
-  templates always work. See [OpenRouter verification](openrouter-verification.md).
+- **AI drafting.** `draft_action_from_prompt` turns a plain idea into a draft
+  proposal through OpenRouter. Without `VERILY_OPENROUTER_API_KEY` the editor
+  says that drafting isn't available; templates always work. See
+  [OpenRouter verification](openrouter-verification.md).
 
 ## Requirements
 
@@ -873,14 +873,17 @@ Every map drawn from these squares must show "© OpenMapTiles" and
 
 Verily has no credit ledger. Model spend is bounded three ways:
 
-- `InferenceCostPolicy` pins per-model maximum cost, calls per attempt, and
-  micros per attempt (`VERILY_AI_*`).
-- `InferenceReservationService` reserves cost per attempt under an advisory
-  lock before every external model call; a call over budget becomes a failed
-  vote, which routes to a person.
-- `AiUsageGuard` limits AI drafting per account per UTC day
-  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), one active draft at a time; failed
-  work still spends its units.
+- a cost policy pins the maximum cost of a call to each model, the calls and
+  cost of one attempt, and the cost of any 24 hours (`VERILY_AI_*`). Without
+  one, no model checks proof;
+- each call is reserved against its attempt under a lock before it is sent. A
+  call over a limit is not sent, and its vote abstains: a single model's proof
+  goes to a person, and a council can still decide with its other votes;
+- AI drafting is limited per account per UTC day
+  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), two drafts at a time. Failed work
+  still counts.
+
+See [Cost bounds](openrouter-verification.md#cost-bounds).
 
 ## Locking
 
