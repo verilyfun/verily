@@ -108,8 +108,8 @@ before you propose it. `refund_delay_days` is 3 to 30: the escrow holds unspent 
 long after the reward ends.
 
 Tell the person two things before you propose a reward. Funding it needs Verily on an Android \
-phone with a Solana wallet app. And Verily can't yet end a reward early or give back what is \
-left, so they shouldn't count on getting unspent money back through the app.";
+phone with a Solana wallet app, and so does ending it early or taking back what is left. And \
+unspent money doesn't come back by itself: they take it back in Verily once the refund delay is over.";
 
 const CHANGES: &str = "\
 - Read a draft with `get_my_action` first, change what they asked for, and send the whole draft \
@@ -122,10 +122,10 @@ them.
 `withdraw_my_request`.";
 
 const LIMITS: &str = "\
-Tell the person to do these in Verily: fund a reward or link a wallet, which work on Android only \
-for now, make venue codes, decide appeals, and take part in an action. Proof only counts when it \
-is captured live on a phone, and Verily's reviewers decide proof that needs a second look. Ending \
-a reward early and taking back what is left aren't in Verily yet.";
+Tell the person to do these in Verily: fund a reward, end it early, take back what is left or \
+link a wallet, which work on Android only for now, make venue codes, decide appeals, and take part \
+in an action. Proof only counts when it is captured live on a phone, and Verily's reviewers decide \
+proof that needs a second look.";
 
 pub(super) fn guide() -> Guide {
 	Guide::new("verily")

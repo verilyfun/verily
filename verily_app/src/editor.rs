@@ -28,6 +28,7 @@ use leptoskit::prelude::View;
 use leptoskit::query::use_mutation;
 use leptoskit::query::use_query;
 use leptoskit::rpc::client::Args;
+use leptoskit::rpc::client::action_scope;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
@@ -36,6 +37,7 @@ use verily_ink::sketches;
 
 use self::problems::{Issue, Length, Problem, Problems, Spot, passed};
 use crate::chrome;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ActionTemplateItem;
 use crate::model::DraftFunding;
@@ -60,6 +62,17 @@ use crate::wallet;
 
 /// The radius every new action starts with, in metres.
 const RADIUS_METERS: i64 = 100;
+
+/// Why there is no draft, in words that say what to do next.
+fn draft_error(code: &str, l10n: &L10n) -> &'static str {
+	match code {
+		"draftingPaused" | "draftingUnavailable" => l10n.editor_draft_unavailable(),
+		"draftAllowanceUsed" => l10n.editor_draft_allowance_used(),
+		"draftsRunning" => l10n.editor_drafts_running(),
+		"promptRefused" => l10n.editor_draft_refused(),
+		_ => l10n.editor_draft_failed(),
+	}
+}
 
 /// Optional drafting aids. Closing one leaves every input intact.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -222,7 +235,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	let templates = use_rpc_query(|| ListTemplates {});
 
 	let ai_draft = use_mutation(
-		mutation_scope::<DraftActionFromPrompt>()
+		action_scope::<DraftActionFromPrompt>()
 			.with_on_success(move |args| {
 				if !can_change() {
 					return;
@@ -235,14 +248,16 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 				pin.load(suggested.latitude, suggested.longitude);
 				rules.load(suggested.proof_rules, false);
 				motion.set(suggested.motion);
+				schedule.suggest(suggested.schedule);
+				problems.clear(Spot::TimeZone);
 				if !suggested.proofs.is_empty() {
 					proofs.set(suggested.proofs);
 				}
 				problems.clear_refused_proofs();
 				notice.set(l10n.editor_draft_ready().to_owned());
 			})
-			.with_on_error(move |_| {
-				notice.set(l10n.editor_draft_failed().to_owned());
+			.with_on_error(move |args| {
+				notice.set(draft_error(args.error.message(), &l10n).to_owned());
 			}),
 	);
 

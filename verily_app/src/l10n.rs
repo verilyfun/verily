@@ -2667,6 +2667,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `What people do`
 	fn editor_description_label(&self) -> &'static str;
+	/// The account asked for as many AI drafts as one day allows.
+	///
+	/// `You’ve used today’s drafts. Try again tomorrow or start from a template.`
+	fn editor_draft_allowance_used(&self) -> &'static str;
 	/// An automatic draft was unavailable or could not be used.
 	///
 	/// `We couldn’t draft that action. Try rewording it or start from a template.`
@@ -2675,6 +2679,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Draft ready. Check every field before you save.`
 	fn editor_draft_ready(&self) -> &'static str;
+	/// The idea looked like instructions for the AI model instead of an action.
+	///
+	/// `We can’t draft from that text. Describe the action in your own words.`
+	fn editor_draft_refused(&self) -> &'static str;
+	/// AI drafting is switched off or can't be reached.
+	///
+	/// `Drafting isn’t available right now. Start from a template instead.`
+	fn editor_draft_unavailable(&self) -> &'static str;
+	/// The account already has as many AI drafts running as it may.
+	///
+	/// `Your other drafts are still being written. Let one finish first.`
+	fn editor_drafts_running(&self) -> &'static str;
 	/// Breadcrumb under the edit-action title while the action is still a draft.
 	///
 	/// `Only you can see this until you publish. After that, its details can't change.`
@@ -3345,15 +3361,15 @@ pub trait Messages: Send + Sync {
 	fn editor_reward_max_wins_label(&self) -> &'static str;
 	/// The refund delay in days.
 	///
-	/// `Unused funds come back {days} days after it ends`
+	/// `{days, plural, =1{You can take back unused funds 1 day after it ends} other{You can take back unused funds {days} days after it ends}}`
 	fn editor_reward_refund_delay(&self, days: i64) -> String;
 	/// Explains the refund delay.
 	///
-	/// `Time for checks and appeals to finish before the escrow can close.`
+	/// `Time for checks and appeals to finish. After that, you can take back what nobody earned. It doesn't come back by itself.`
 	fn editor_reward_refund_delay_help(&self) -> &'static str;
 	/// Accessible label of the refund delay slider.
 	///
-	/// `Days until unused funds come back`
+	/// `Days until you can take back unused funds`
 	fn editor_reward_refund_semantic(&self) -> &'static str;
 	/// Reward pool status: funding prepared, not confirmed.
 	///
@@ -3519,6 +3535,134 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It may have been removed.`
 	fn error_not_found(&self) -> &'static str;
+	/// Creator's reward card: the wallet sent the transaction, or may have, and the network is being read.
+	///
+	/// `Checking whether it went through. This can take a minute or two. You don't need to approve anything again.`
+	fn escrow_checking(&self) -> &'static str;
+	/// Creator's reward card: button that opens the wallet to close an empty escrow.
+	///
+	/// `Close the escrow`
+	fn escrow_close(&self) -> &'static str;
+	/// Question before a reward ends early: button that ends it and opens the wallet.
+	///
+	/// `End the reward`
+	fn escrow_end_confirm(&self) -> &'static str;
+	/// Creator's reward card: button that asks before it ends the reward.
+	///
+	/// `End this reward early`
+	fn escrow_end_early(&self) -> &'static str;
+	/// Question before a reward ends early: the last of four consequences. Verily ends the reward before the wallet signs.
+	///
+	/// `You can't undo this, even if you then decline in your wallet.`
+	fn escrow_end_final(&self) -> &'static str;
+	/// Question before a reward ends early: button that changes nothing.
+	///
+	/// `Keep it running`
+	fn escrow_end_keep(&self) -> &'static str;
+	/// Question before a reward ends early: the first of four consequences.
+	///
+	/// `New proof won't earn it.`
+	fn escrow_end_new_proof(&self) -> &'static str;
+	/// Question before a reward ends early: the second of four consequences.
+	///
+	/// `Proof we've already received can still be paid.`
+	fn escrow_end_old_proof(&self) -> &'static str;
+	/// Heading of the question before a reward ends early.
+	///
+	/// `End this reward early?`
+	fn escrow_end_question(&self) -> &'static str;
+	/// Question before a reward ends early: the third of four consequences. The days come from the reward's terms.
+	///
+	/// `{days, plural, =1{You can take back the rest 1 day after it ends.} other{You can take back the rest {days} days after it ends.}}`
+	fn escrow_end_rest(&self, days: i64) -> String;
+	/// Replaces escrowEndRest when the reward's terms aren't loaded.
+	///
+	/// `You can take back the rest later. Once it has ended, we'll show the date here.`
+	fn escrow_end_rest_later(&self) -> &'static str;
+	/// Creator's reward card: Verily ended the reward, and the creator's wallet has not signed it yet.
+	///
+	/// `You ended this reward, so new proof doesn't earn it. Your wallet still has to approve that.`
+	fn escrow_end_unsigned(&self) -> &'static str;
+	/// Creator's reward card: the later date that counts while the wallet has not signed the early end. The date is formatted by actionDateTime.
+	///
+	/// `Without that approval, you can take back what's left from {date}.`
+	fn escrow_end_unsigned_from(&self, date: &str) -> String;
+	/// Creator's reward card: a wallet's approval takes some seconds to show.
+	///
+	/// `If you've just approved it, give it a minute to show here.`
+	fn escrow_end_unsigned_wait(&self) -> &'static str;
+	/// Creator's reward card: the server or the network didn't answer. A retry button follows.
+	///
+	/// `We can't read your reward right now.`
+	fn escrow_load_failed(&self) -> &'static str;
+	/// Creator's reward card: shown while its state is read.
+	///
+	/// `Checking your reward…`
+	fn escrow_loading(&self) -> &'static str;
+	/// Creator's reward card: the server refused because the escrow differs from the stored reward.
+	///
+	/// `This escrow doesn't match what we have on record, so we stopped. Nothing was sent.`
+	fn escrow_mismatch(&self) -> &'static str;
+	/// Creator's reward card: the network was read for about two minutes and doesn't show the transaction. It could still arrive, so don't say that it failed. Trying again is safe.
+	///
+	/// `We can't see it on the network yet. You can try again.`
+	fn escrow_missed(&self) -> &'static str;
+	/// Creator's reward card in a browser or on an iPhone, where Verily can't open a wallet. The address is shortened.
+	///
+	/// `Only the wallet that funded this reward, {address}, can end it or take money back. To do that, open this action in Verily on an Android phone with that wallet.`
+	fn escrow_needs_wallet(&self, address: &str) -> String;
+	/// Creator's reward card: every payout was sent. The escrow account can still be closed for its deposit.
+	///
+	/// `The whole reward has been paid out, so there's nothing to take back. Closing the escrow returns the small SOL deposit your wallet paid to open it.`
+	fn escrow_nothing_left(&self) -> &'static str;
+	/// Creator's reward card: the wallet offered another account. The address is shortened.
+	///
+	/// `That's a different wallet, so nothing was sent. Choose {address}, the one that funded this reward, and try again.`
+	fn escrow_other_wallet(&self, address: &str) -> String;
+	/// Creator's reward card: the part of the reward that people have earned and not received yet. Amount includes the token, such as '5 USDC'.
+	///
+	/// `{amount} · owed to people who earned it`
+	fn escrow_owed(&self, amount: &str) -> String;
+	/// Creator's reward card, after the reward ended. Follows escrowTakeBackFrom.
+	///
+	/// `Until then, people who've already earned it can still be paid.`
+	fn escrow_paid_until(&self) -> &'static str;
+	/// Creator's reward card: the creator can take the rest back now. Amount includes the token, such as '5 USDC'.
+	///
+	/// `This reward is over. {amount} is left, and it's yours to take back.`
+	fn escrow_returnable(&self, amount: &str) -> String;
+	/// Creator's reward card: the part of the reward the creator can take back later. Amount includes the token, such as '5 USDC'.
+	///
+	/// `{amount} · left for you if nobody else earns it`
+	fn escrow_returning(&self, amount: &str) -> String;
+	/// Creator's reward card: the reward is funded and has not ended. Every payout may already be taken, so don't say that people can still earn it.
+	///
+	/// `This reward is still running.`
+	fn escrow_running(&self) -> &'static str;
+	/// Creator's reward card: button that opens the wallet to take back what nobody earned. Amount includes the token, such as '5 USDC'.
+	///
+	/// `Take back {amount}`
+	fn escrow_take_back(&self, amount: &str) -> String;
+	/// Creator's reward card: when the creator can take back what nobody earned. The date is formatted by actionDateTime.
+	///
+	/// `You can take back what's left from {date}. It doesn't come back by itself.`
+	fn escrow_take_back_from(&self, date: &str) -> String;
+	/// Heading of the card where a creator sees and manages their own reward.
+	///
+	/// `Your reward`
+	fn escrow_title(&self) -> &'static str;
+	/// Creator's reward card: the server refused because the date has not come. The card shows the date.
+	///
+	/// `It's too early to take this back. Nothing was sent.`
+	fn escrow_too_early(&self) -> &'static str;
+	/// Creator's reward card: the server couldn't read the network or prepare the transaction.
+	///
+	/// `We can't reach the escrow right now. Nothing was sent. Try again in a moment.`
+	fn escrow_unavailable(&self) -> &'static str;
+	/// Creator's reward card: the network couldn't be read after the wallet was asked to send. A button to check again follows.
+	///
+	/// `We can't tell yet whether it went through. Check again before you approve anything else.`
+	fn escrow_unsettled(&self) -> &'static str;
 	/// Button that opens the wallet to sign and send the escrow transaction.
 	///
 	/// `Approve in your wallet`
@@ -3557,7 +3701,7 @@ pub trait Messages: Send + Sync {
 	fn funding_funded_body(&self, total: &str) -> String;
 	/// Explains escrow funding.
 	///
-	/// `Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Unused funds come back to you after the action ends.`
+	/// `Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned.`
 	fn funding_intro(&self) -> &'static str;
 	/// Button that links a wallet through Mobile Wallet Adapter.
 	///
@@ -3629,7 +3773,7 @@ pub trait Messages: Send + Sync {
 	fn funding_wallet_linked(&self, address: &str) -> String;
 	/// Shown when no payout wallet is linked.
 	///
-	/// `Link the Solana wallet you'll fund the reward from. Refunds come back to it too.`
+	/// `Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns.`
 	fn funding_wallet_needed(&self) -> &'static str;
 	/// Wallet failure: timeout.
 	///
@@ -3719,13 +3863,17 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{title} is live.`
 	fn hub_published(&self, title: &str) -> String;
-	/// Shown on an action whose escrow has been closed.
+	/// Button on a creator's action that opens it where they manage its reward.
 	///
-	/// `The reward is closed.`
+	/// `Your reward`
+	fn hub_reward(&self) -> &'static str;
+	/// Creator's reward card: the server has confirmed that the escrow is closed.
+	///
+	/// `This reward is closed. Anything that was left went back to the wallet that funded it.`
 	fn hub_reward_closed(&self) -> &'static str;
-	/// Shown on an action whose reward period ended.
+	/// Creator's reward card: the reward ended, by its date or early. When the rest can be taken back follows.
 	///
-	/// `The reward has ended. Anything unclaimed returns to you after the refund delay.`
+	/// `This reward has ended, so new proof doesn't earn it.`
 	fn hub_reward_ended(&self) -> &'static str;
 	/// Confirmation after the server verified the reward's escrow.
 	///
@@ -5227,6 +5375,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn't close your account. Try again.`
 	fn settings_close_account_failed(&self) -> &'static str;
+	/// Shown when an account can't close because its owner still has a reward in escrow. Create and Your reward are the names of a tab and a button: use the same words as tabCreate and hubReward. Keep the words DELETE ANYWAY in English: the server expects them.
+	///
+	/// `Your account is still open, because a reward of yours still has an open escrow. Once your account is closed, we can't help you take back what's in it. Do that first: go to Create, then Your reward. If it's too early, you'll see the date there. If you'd rather leave now, type DELETE ANYWAY to close your account. You then give up all the money your rewards still have in escrow, and we can't get it back for you later. People who already earned a payout can still get theirs.`
+	fn settings_close_account_reward_in_escrow(&self) -> &'static str;
+	/// Shown when an account doesn't close because its owner may have paid a reward into escrow. Keep the words DELETE ANYWAY in English: the server expects them.
+	///
+	/// `Your account is still open, because you started to fund a reward and we can't tell whether the money left your wallet. Check your wallet first. If it did, keep your account: once it's closed, we can't help you take that money back. If it didn't, type DELETE ANYWAY to close your account.`
+	fn settings_close_account_reward_unsure(&self) -> &'static str;
 	/// Explains closing the account.
 	///
 	/// `Remove your sign-in details and end every session.`
@@ -8060,11 +8216,23 @@ impl Messages for En {
 	fn editor_description_label(&self) -> &'static str {
 		"What people do"
 	}
+	fn editor_draft_allowance_used(&self) -> &'static str {
+		"You’ve used today’s drafts. Try again tomorrow or start from a template."
+	}
 	fn editor_draft_failed(&self) -> &'static str {
 		"We couldn’t draft that action. Try rewording it or start from a template."
 	}
 	fn editor_draft_ready(&self) -> &'static str {
 		"Draft ready. Check every field before you save."
+	}
+	fn editor_draft_refused(&self) -> &'static str {
+		"We can’t draft from that text. Describe the action in your own words."
+	}
+	fn editor_draft_unavailable(&self) -> &'static str {
+		"Drafting isn’t available right now. Start from a template instead."
+	}
+	fn editor_drafts_running(&self) -> &'static str {
+		"Your other drafts are still being written. Let one finish first."
 	}
 	fn editor_edit_subtitle(&self) -> &'static str {
 		"Only you can see this until you publish. After that, its details can't change."
@@ -8584,13 +8752,17 @@ impl Messages for En {
 		"Most payouts one person can earn"
 	}
 	fn editor_reward_refund_delay(&self, days: i64) -> String {
-		format!("Unused funds come back {days} days after it ends")
+		if days == 1 {
+			"You can take back unused funds 1 day after it ends".to_owned()
+		} else {
+			format!("You can take back unused funds {days} days after it ends")
+		}
 	}
 	fn editor_reward_refund_delay_help(&self) -> &'static str {
-		"Time for checks and appeals to finish before the escrow can close."
+		"Time for checks and appeals to finish. After that, you can take back what nobody earned. It doesn't come back by itself."
 	}
 	fn editor_reward_refund_semantic(&self) -> &'static str {
-		"Days until unused funds come back"
+		"Days until you can take back unused funds"
 	}
 	fn editor_reward_status_awaiting(&self) -> &'static str {
 		"Waiting for escrow"
@@ -8719,6 +8891,110 @@ impl Messages for En {
 	fn error_not_found(&self) -> &'static str {
 		"It may have been removed."
 	}
+	fn escrow_checking(&self) -> &'static str {
+		"Checking whether it went through. This can take a minute or two. You don't need to approve anything again."
+	}
+	fn escrow_close(&self) -> &'static str {
+		"Close the escrow"
+	}
+	fn escrow_end_confirm(&self) -> &'static str {
+		"End the reward"
+	}
+	fn escrow_end_early(&self) -> &'static str {
+		"End this reward early"
+	}
+	fn escrow_end_final(&self) -> &'static str {
+		"You can't undo this, even if you then decline in your wallet."
+	}
+	fn escrow_end_keep(&self) -> &'static str {
+		"Keep it running"
+	}
+	fn escrow_end_new_proof(&self) -> &'static str {
+		"New proof won't earn it."
+	}
+	fn escrow_end_old_proof(&self) -> &'static str {
+		"Proof we've already received can still be paid."
+	}
+	fn escrow_end_question(&self) -> &'static str {
+		"End this reward early?"
+	}
+	fn escrow_end_rest(&self, days: i64) -> String {
+		if days == 1 {
+			"You can take back the rest 1 day after it ends.".to_owned()
+		} else {
+			format!("You can take back the rest {days} days after it ends.")
+		}
+	}
+	fn escrow_end_rest_later(&self) -> &'static str {
+		"You can take back the rest later. Once it has ended, we'll show the date here."
+	}
+	fn escrow_end_unsigned(&self) -> &'static str {
+		"You ended this reward, so new proof doesn't earn it. Your wallet still has to approve that."
+	}
+	fn escrow_end_unsigned_from(&self, date: &str) -> String {
+		format!("Without that approval, you can take back what's left from {date}.")
+	}
+	fn escrow_end_unsigned_wait(&self) -> &'static str {
+		"If you've just approved it, give it a minute to show here."
+	}
+	fn escrow_load_failed(&self) -> &'static str {
+		"We can't read your reward right now."
+	}
+	fn escrow_loading(&self) -> &'static str {
+		"Checking your reward…"
+	}
+	fn escrow_mismatch(&self) -> &'static str {
+		"This escrow doesn't match what we have on record, so we stopped. Nothing was sent."
+	}
+	fn escrow_missed(&self) -> &'static str {
+		"We can't see it on the network yet. You can try again."
+	}
+	fn escrow_needs_wallet(&self, address: &str) -> String {
+		format!(
+			"Only the wallet that funded this reward, {address}, can end it or take money back. To do that, open this action in Verily on an Android phone with that wallet."
+		)
+	}
+	fn escrow_nothing_left(&self) -> &'static str {
+		"The whole reward has been paid out, so there's nothing to take back. Closing the escrow returns the small SOL deposit your wallet paid to open it."
+	}
+	fn escrow_other_wallet(&self, address: &str) -> String {
+		format!(
+			"That's a different wallet, so nothing was sent. Choose {address}, the one that funded this reward, and try again."
+		)
+	}
+	fn escrow_owed(&self, amount: &str) -> String {
+		format!("{amount} · owed to people who earned it")
+	}
+	fn escrow_paid_until(&self) -> &'static str {
+		"Until then, people who've already earned it can still be paid."
+	}
+	fn escrow_returnable(&self, amount: &str) -> String {
+		format!("This reward is over. {amount} is left, and it's yours to take back.")
+	}
+	fn escrow_returning(&self, amount: &str) -> String {
+		format!("{amount} · left for you if nobody else earns it")
+	}
+	fn escrow_running(&self) -> &'static str {
+		"This reward is still running."
+	}
+	fn escrow_take_back(&self, amount: &str) -> String {
+		format!("Take back {amount}")
+	}
+	fn escrow_take_back_from(&self, date: &str) -> String {
+		format!("You can take back what's left from {date}. It doesn't come back by itself.")
+	}
+	fn escrow_title(&self) -> &'static str {
+		"Your reward"
+	}
+	fn escrow_too_early(&self) -> &'static str {
+		"It's too early to take this back. Nothing was sent."
+	}
+	fn escrow_unavailable(&self) -> &'static str {
+		"We can't reach the escrow right now. Nothing was sent. Try again in a moment."
+	}
+	fn escrow_unsettled(&self) -> &'static str {
+		"We can't tell yet whether it went through. Check again before you approve anything else."
+	}
 	fn funding_approve(&self) -> &'static str {
 		"Approve in your wallet"
 	}
@@ -8747,7 +9023,7 @@ impl Messages for En {
 		format!("{total} is in escrow. You can publish the action now.")
 	}
 	fn funding_intro(&self) -> &'static str {
-		"Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Unused funds come back to you after the action ends."
+		"Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned."
 	}
 	fn funding_link_wallet(&self) -> &'static str {
 		"Link a wallet"
@@ -8801,7 +9077,7 @@ impl Messages for En {
 		format!("Linked wallet {address}")
 	}
 	fn funding_wallet_needed(&self) -> &'static str {
-		"Link the Solana wallet you'll fund the reward from. Refunds come back to it too."
+		"Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns."
 	}
 	fn funding_wallet_timed_out(&self) -> &'static str {
 		"Your wallet didn't answer in time. Try again."
@@ -8875,11 +9151,14 @@ impl Messages for En {
 	fn hub_published(&self, title: &str) -> String {
 		format!("{title} is live.")
 	}
+	fn hub_reward(&self) -> &'static str {
+		"Your reward"
+	}
 	fn hub_reward_closed(&self) -> &'static str {
-		"The reward is closed."
+		"This reward is closed. Anything that was left went back to the wallet that funded it."
 	}
 	fn hub_reward_ended(&self) -> &'static str {
-		"The reward has ended. Anything unclaimed returns to you after the refund delay."
+		"This reward has ended, so new proof doesn't earn it."
 	}
 	fn hub_reward_funded(&self) -> &'static str {
 		"Your reward is in escrow."
@@ -10105,6 +10384,12 @@ impl Messages for En {
 	}
 	fn settings_close_account_failed(&self) -> &'static str {
 		"We couldn't close your account. Try again."
+	}
+	fn settings_close_account_reward_in_escrow(&self) -> &'static str {
+		"Your account is still open, because a reward of yours still has an open escrow. Once your account is closed, we can't help you take back what's in it. Do that first: go to Create, then Your reward. If it's too early, you'll see the date there. If you'd rather leave now, type DELETE ANYWAY to close your account. You then give up all the money your rewards still have in escrow, and we can't get it back for you later. People who already earned a payout can still get theirs."
+	}
+	fn settings_close_account_reward_unsure(&self) -> &'static str {
+		"Your account is still open, because you started to fund a reward and we can't tell whether the money left your wallet. Check your wallet first. If it did, keep your account: once it's closed, we can't help you take that money back. If it didn't, type DELETE ANYWAY to close your account."
 	}
 	fn settings_close_account_subtitle(&self) -> &'static str {
 		"Remove your sign-in details and end every session."
