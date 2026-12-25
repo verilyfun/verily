@@ -254,7 +254,7 @@ Do these in order. Each step needs the one before it.
 
 1. **Select Save draft.** Only you can see a draft. If something is wrong, the
    form says how many things to fix and explains each one beside its field.
-2. **Read the whole draft again.** Starting to fund it fixes every field, not
+2. **Read the whole draft again.** Once it's funded, every field is fixed, not
    only the reward. People are owed what the action said when you locked the
    money, so to change anything after that you need a new action.
 3. **Select Fund reward** in the Android app and approve the transaction in
@@ -307,28 +307,30 @@ what was sent, then do what the form's message needs:
 
 | The form says                                                                             | What to do                                                                                                        |
 | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| "You declined in your wallet. Nothing was sent."                                          | Select **Fund reward** when you're ready.                                                                         |
+| "You declined in your wallet. Nothing was sent."                                          | Select **Fund reward** when you're ready. To change the draft first, see below.                                   |
 | "Your wallet didn't answer in time. Try again."                                           | Nothing was sent. Select **Fund reward** again. Do the same for other messages that ask you to try again.         |
 | "We can't see the escrow yet."                                                            | If you approved it, wait a moment, then select **Check the escrow again**. If you didn't, select **Fund reward**. |
 | "Solana has your escrow, and it's almost final."                                          | Wait a moment, then select **Check the escrow again**.                                                            |
 | "We can't tell yet whether it went through."                                              | Select **Check the escrow again** before you approve anything else.                                               |
-| "No money reached the escrow. You can fund this reward again."                            | Select **Fund reward** again. What you approved before can't go through any more.                                 |
-| "You started funding this reward with another wallet, so nothing was sent from this one." | Use the first wallet. To use this one instead, wait a few minutes and try again.                                  |
+| "No money was locked. You can change this draft, or fund it as it is."                    | Do either. What you were asked to approve before can't lock any money now.                                        |
+| "This reward's end date has passed."                                                      | Choose a later end date, select **Save draft**, then fund it.                                                     |
+| "You started funding this reward with another wallet, so nothing was sent from this one." | Use the first wallet. To use this one instead, wait five minutes and try again.                                   |
 | "This draft was changed somewhere else, so no money was sent."                            | Read the newer version. If it's right, fund it.                                                                   |
 | "There's an escrow, but it doesn't match this reward, so we can't use it."                | Don't fund it again. Post a new action, and see below for the money.                                              |
 
-If your wallet still shows an old request to fund this reward, decline it.
-Approving it late, after another wallet has funded the reward, could lock the
-money twice.
+**If you decline, the draft stays fixed for about five minutes.** Until then, a
+request that your wallet already has could still lock the money. Keep the page
+open, or open the draft again later. Once Verily sees that no money was locked,
+the form says so, and you can change everything again.
+
+After those five minutes, an old request in your wallet can't lock anything. The
+escrow program refuses it, however late you approve it.
 
 **If the escrow doesn't match,** the money isn't lost, but it's locked until the
 refund date. Then only the wallet that sent it can take it back, and for now
 that needs a transaction made outside the app.
 [The escrow program's instructions](reward-escrow.md#instructions) describe it
 as `CloseEscrow`.
-
-Declining doesn't unlock the draft, because its fields are fixed by then. You
-can fund it as it is, or leave it and post a new action.
 
 ## 8. Share it and see who takes it up
 
@@ -637,7 +639,8 @@ These catch people out:
 - **A published action can't be edited, in the API or in the app.** Posting its
   `actionKey` again answers 409 `invalid_state`. Use a new `actionKey` for the
   new version. A draft whose funding has started is fixed too, and answers 422
-  `reward_terms_locked`.
+  `reward_terms_locked`. If no money was locked, its creator unlocks it by
+  opening it in Verily a few minutes later.
 - **Publish before the reward ends.** After that, publishing the draft answers
   422 `reward_ended`, because a published action can't get a new reward. Its
   creator can still publish it without one in Verily. A paused action isn't
@@ -715,9 +718,10 @@ again and make a new request.
 **If you see "The reward has ended", nothing was published.**
 Open the draft and publish it yourself, without the reward.
 
-An agent can edit a draft until you start to fund it. After an action is
-published, an agent can only prepare a pause, a resume, or a new action.
-[Tools](mcp.md#tools) lists every call.
+An agent can edit a draft until you start to fund it, and again once Verily has
+seen that no money was locked. After an action is published, an agent can only
+prepare a pause, a resume, or a new action. [Tools](mcp.md#tools) lists every
+call.
 
 ### Through the API
 
