@@ -278,6 +278,11 @@ under it once it has been moved or zoomed, for the keyboard and for the iPhone
 and Android apps, which can't drag a map yet. Zooming keeps the chosen pin where
 it is.
 
+When a creator places a pin, it stays in the middle and the map moves under it,
+so a thumb never covers the spot. An outlined pin means nothing is placed yet;
+a filled one is placed. For proof that has to come from the place, a hatched
+circle is then the exact area where it counts, and takes up about half the map.
+
 ### Escrow jar and reward chip
 
 Butter chip with a gold coin, the amount, and "in escrow" with a lock. The

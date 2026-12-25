@@ -11,7 +11,9 @@ use leptoskit::prelude::{Element, Get, GetUntracked, RwSignal, Set, View, rememb
 use leptoskit::query::{now_ms, try_sleep};
 use leptoskit::reactive::Executor;
 use leptoskit_skribble::WiredRadio;
+use leptoskit_skribble::maps::Camera;
 
+use super::pin_map::pin_map;
 use super::problems::{Issue, Problem, Problems, Spot};
 use crate::chrome;
 use crate::l10n::use_l10n;
@@ -34,10 +36,23 @@ fn radius_options(saved: Option<i64>, selected: i64) -> Vec<i64> {
 	meters
 }
 
-type Point = (f64, f64);
+pub(super) type Point = (f64, f64);
 
 fn valid((lat, lon): Point) -> bool {
 	(-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
+}
+
+/// Both coordinates, when someone pastes what another map app copied, such as
+/// "51.507400, -0.127800". Three decimal places tell that from a decimal comma.
+fn pasted(text: &str) -> Option<(String, String)> {
+	let (latitude, longitude) = text.split_once(',')?;
+	let exact = |part: &str| {
+		let part = part.trim();
+		let (_, decimals) = part.split_once('.')?;
+		(decimals.len() >= 3).then(|| part.parse().ok()).flatten()
+	};
+	let point = exact(latitude).zip(exact(longitude))?;
+	valid(point).then(|| (latitude.trim().to_owned(), longitude.trim().to_owned()))
 }
 
 /// Six decimal places is about ten centimetres, finer than any phone knows.
@@ -59,6 +74,8 @@ pub(super) struct Pin {
 	text: RwSignal<(String, String)>,
 	// Screen-scoped so leaving the editor also invalidates a pending request.
 	request: RwSignal<(u64, Status)>,
+	/// What the creator chose to look at on the map.
+	view: RwSignal<Option<Camera>>,
 }
 
 impl Pin {
@@ -66,11 +83,13 @@ impl Pin {
 		Self {
 			text: remember(&format!("{key}.coordinates"), Default::default),
 			request: remember_keyed(key, || (0, Status::Idle)),
+			view: remember(&format!("{key}.view"), || None),
 		}
 	}
 
 	pub(super) fn load(self, latitude: Option<f64>, longitude: Option<f64>) {
 		self.cancel();
+		self.view.set(None);
 		self.text.set((
 			latitude.map(|v| v.to_string()).unwrap_or_default(),
 			longitude.map(|v| v.to_string()).unwrap_or_default(),
@@ -118,6 +137,17 @@ impl Pin {
 		}
 	}
 
+	/// Where the pin is, once both coordinates make sense.
+	fn point(self) -> Option<Point> {
+		let (latitude, longitude) = self.text.get();
+		let point = latitude
+			.trim()
+			.parse()
+			.ok()
+			.zip(longitude.trim().parse().ok())?;
+		valid(point).then_some(point)
+	}
+
 	pub(super) fn locating(self) -> bool {
 		self.request.get().1 == Status::Locating
 	}
@@ -158,6 +188,7 @@ impl Pin {
 				};
 				let status = match result {
 					Ok(fix) if valid((fix.latitude, fix.longitude)) && now_ms() < deadline => {
+						self.view.set(None);
 						self.text.set((typed(fix.latitude), typed(fix.longitude)));
 						#[expect(
 							clippy::cast_possible_truncation,
@@ -175,17 +206,26 @@ impl Pin {
 		});
 	}
 
+	/// `located` is whether proof has to come from the place.
 	pub(super) fn fields(
 		self,
+		located: bool,
 		radius: RwSignal<i64>,
 		saved: Option<i64>,
 		problems: Problems,
 	) -> Element {
 		let l = use_l10n();
 		let (lat, lon) = self.text.get();
-		let mut fields = View()
-			.class(theme::STACK)
-			.child(chrome::Muted(l.editor_map_unavailable()));
+		let mut fields = View().class(theme::STACK).child(pin_map(
+			self.point(),
+			radius.get(),
+			located,
+			self.view,
+			move |(latitude, longitude)| {
+				self.cancel();
+				self.text.set((typed(latitude), typed(longitude)));
+			},
+		));
 		if cfg!(target_arch = "wasm32") {
 			let status = self.request.get().1;
 			let button = chrome::Quiet::builder().seed(209);
@@ -219,13 +259,15 @@ impl Pin {
 		fields
 			.child(problems.field(Spot::Latitude, lat, false, move |next| {
 				self.cancel();
-				self.text
-					.set((next.to_owned(), self.text.get_untracked().1));
+				self.text.set(
+					pasted(next).unwrap_or_else(|| (next.to_owned(), self.text.get_untracked().1)),
+				);
 			}))
 			.child(problems.field(Spot::Longitude, lon, false, move |next| {
 				self.cancel();
-				self.text
-					.set((self.text.get_untracked().0, next.to_owned()));
+				self.text.set(
+					pasted(next).unwrap_or_else(|| (self.text.get_untracked().0, next.to_owned())),
+				);
 			}))
 			.child(chrome::Label(l.editor_radius(radius.get())))
 			.child(
@@ -249,7 +291,13 @@ impl Pin {
 										.label(l.editor_radius_choice(meters))
 										.selected(selected)
 										.seed(260 + index as i64)
-										.on_select(move || radius.set(meters))
+										.on_select(move || {
+											radius.set(meters);
+											// Show the whole area again.
+											if self.point().is_some() {
+												self.view.set(None);
+											}
+										})
 										.build()
 								})
 								.collect::<Vec<_>>(),
@@ -404,13 +452,13 @@ mod tests {
 			let mut ui = WidgetTester::new(
 				move || {
 					l.provide();
-					pin.fields(radius, Some(120), problems)
+					pin.fields(true, radius, Some(120), problems)
 				},
 				320.0,
 				2400.0,
 			)
 			.unwrap();
-			ui.find(&Finder::text(l.editor_map_unavailable())).unwrap();
+			ui.find(&Finder::test_id("editor-pin-map")).unwrap();
 			ui.find(&Finder::text(l.editor_radius(120))).unwrap();
 			let field = |label| Finder::aria_role(Role::TextBox, label);
 			pin.locate(ready(found(1.0, 2.0)), pending::<()>());
@@ -434,6 +482,115 @@ mod tests {
 				pin.for_save(true, radius.get()),
 				Ok(Some((-12.3456789, 123.4)))
 			);
+		});
+	}
+
+	#[test]
+	fn a_pasted_pair_fills_both_fields_and_a_decimal_comma_does_not() {
+		let both = |lat: &str, lon: &str| Some((lat.to_owned(), lon.to_owned()));
+		assert_eq!(
+			pasted("51.507400, -0.127800"),
+			both("51.507400", "-0.127800")
+		);
+		assert_eq!(pasted(" -33.8568,151.2153 "), both("-33.8568", "151.2153"));
+		for text in [
+			"51.5074",
+			"51,5074",
+			"51,5",
+			"51.5, -0.1",
+			"91.5074, 0.1278",
+			"51.5074, 0.1278, 3.0001",
+			"51.5074N, 0.1278W",
+			"",
+		] {
+			assert_eq!(pasted(text), None, "{text}");
+		}
+	}
+
+	#[test]
+	fn the_map_places_the_pin_and_moves_it_without_a_drag() {
+		test_runtime::install();
+		let owner = Owner::new();
+		let shared = crate::Shared::new();
+		owner.clone().with(|| {
+			shared.provide();
+			let l = crate::l10n::L10n::new(&[]);
+			let pin = Pin::new("test");
+			let problems = Problems::new("test");
+			let room = crate::street_map::Room::new("editor.pin");
+			let located = RwSignal::new(true);
+			let radius = RwSignal::new(100);
+			let mut ui = WidgetTester::new(
+				move || {
+					owner.with(|| {
+						l.provide();
+						pin.fields(located.get(), radius, None, problems)
+					})
+				},
+				360.0,
+				2400.0,
+			)
+			.unwrap();
+			let frame = ui.find(&Finder::test_id("editor-pin-map")).unwrap().frame;
+			room.set((frame.width, frame.height));
+			ui.pump();
+
+			let button = |name: &str| Finder::aria_role(Role::Button, name);
+			let place = button(l.editor_pin_map_place());
+			let map = ui.find(&Finder::test_id("editor-pin-map")).unwrap().frame;
+			let area = Finder::test_id("map-area");
+			// The whole world is no place for a pin.
+			ui.find(&Finder::text(l.editor_pin_map_find())).unwrap();
+			assert!(ui.find_all(&place).is_empty());
+			for _ in 0..6 {
+				ui.tap(&button(l.map_zoom_in())).unwrap();
+			}
+			ui.find(&Finder::text(l.editor_pin_map_ready())).unwrap();
+			assert_eq!(pin.point(), None, "looking around places nothing");
+			ui.tap(&place).unwrap();
+			assert!(ui.find_all(&place).is_empty());
+			let first = pin.point().unwrap();
+
+			// Its whole area shows at once, unless proof can come from anywhere.
+			ui.find(&Finder::text(l.editor_pin_map_area_hint()))
+				.unwrap();
+			let around = ui.find(&area).unwrap().frame;
+			assert!((around.width - map.height / 2.0).abs() < 6.0, "{around:?}");
+			located.set(false);
+			ui.pump();
+			ui.find(&Finder::text(l.editor_pin_map_hint())).unwrap();
+			assert!(ui.find_all(&area).is_empty());
+			located.set(true);
+			ui.pump();
+
+			ui.tap(&button(l.map_move_east())).unwrap();
+			let east = pin.point().unwrap();
+			assert!(east.1 > first.1 && (east.0 - first.0).abs() < 1e-5);
+			ui.tap(&button(l.map_move_north())).unwrap();
+			assert!(pin.point().unwrap().0 > east.0);
+
+			// Zooming never moves it, not even to round it.
+			pin.load(Some(51.123_456_789), Some(-0.987_654_321));
+			ui.pump();
+			for _ in 0..4 {
+				ui.tap(&button(l.map_zoom_in())).unwrap();
+			}
+			ui.tap(&button(l.map_zoom_out())).unwrap();
+			assert_eq!(pin.point(), Some((51.123_456_789, -0.987_654_321)));
+
+			// Another radius shows its whole area again.
+			assert!(pin.view.get().is_some());
+			ui.tap(&Finder::aria_role(
+				Role::Radio,
+				l.editor_radius_choice(5000),
+			))
+			.unwrap();
+			assert_eq!(pin.view.get(), None);
+
+			// The phone's own answer still arrives while the map is open.
+			pin.locate(ready(found(1.0, 2.0)), pending::<()>());
+			test_runtime::settle();
+			assert_eq!(pin.point(), Some((1.0, 2.0)));
 		});
 	}
 }

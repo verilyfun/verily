@@ -26,6 +26,10 @@ use leptoskit::query::QueryScope;
 use leptoskit::query::try_sleep;
 use leptoskit::query::use_queries;
 use leptoskit::reactive::Executor;
+use leptoskit::yoga::Dimension;
+use leptoskit_skribble::FillStyle;
+use leptoskit_skribble::Shape;
+use leptoskit_skribble::Sketch;
 use leptoskit_skribble::maps::Basemap;
 use leptoskit_skribble::maps::Camera;
 use leptoskit_skribble::maps::MapStyle;
@@ -44,6 +48,8 @@ use crate::theme;
 const DEEPEST: f64 = 14.0;
 /// The server's own cache keeps a square this long.
 const FRESH: Duration = Duration::from_hours(24);
+/// Metres around the Earth.
+pub(crate) const EQUATOR: f64 = 40_075_016.7;
 /// Room for the zoom buttons at a map's right edge.
 pub(crate) const CONTROLS: f32 = 56.0;
 /// Room for the credit at a map's lower edge.
@@ -132,6 +138,69 @@ impl Room {
 			self.size.set(Some(size));
 		}
 	}
+}
+
+/// Metres on the ground for each point of the map, at its centre.
+pub(crate) fn metres(camera: Camera) -> f64 {
+	EQUATOR * camera.center.lat.to_radians().cos() / camera.world_size()
+}
+
+/// A hatched circle on a map, both measured in the map's points.
+pub(crate) fn area((x, y): (f32, f32), radius: f32) -> Element {
+	let side = 2.0 * radius + 4.0;
+	let middle = f64::from(side) / 2.0;
+	Sketch::builder()
+		.width(side)
+		.height(side)
+		.shapes(vec![Shape::circle(middle, middle, f64::from(2.0 * radius))])
+		.theme(theme::Role::Place.pen())
+		.stroke(theme::Role::Place.tone())
+		.fill(theme::Role::Place.tone())
+		.fill_style(FillStyle::Hachure)
+		.seed(133)
+		.class("absolute opacity-60")
+		.build()
+		.test_id("map-area")
+		.with_style(|style| {
+			style.inset.left = Dimension::Points(x - side / 2.0);
+			style.inset.top = Dimension::Points(y - side / 2.0);
+		})
+}
+
+/// Where the tip of [`filled_pin`] is, from its top left corner.
+pub(crate) const PIN_TIP: (f32, f32) = (22.0, 40.0);
+
+/// A pin filled with place green, 44 points square.
+pub(crate) fn filled_pin(seed: i64) -> Element {
+	let part = |shape, tone, seed| {
+		Sketch::builder()
+			.width(44.0)
+			.height(44.0)
+			.shapes(vec![shape])
+			.theme(theme::Role::Place.pen())
+			.stroke(tone)
+			.fill(tone)
+			.fill_style(FillStyle::Solid)
+			.seed(seed)
+			.class("absolute left-0 top-0")
+			.build()
+	};
+	let body = Shape::polygon([
+		(22.0, 40.0),
+		(10.0, 24.0),
+		(8.0, 16.0),
+		(12.0, 8.0),
+		(22.0, 4.0),
+		(32.0, 8.0),
+		(36.0, 16.0),
+		(34.0, 24.0),
+	]);
+	let hole = Shape::circle(22.0, 17.0, 9.0);
+	View()
+		.class("absolute left-0 top-0 w-11 h-11")
+		.aria_hidden(true)
+		.child(part(body, theme::Role::Place.tone(), seed))
+		.child(part(hole, verily_ink::PAPER, seed + 1))
 }
 
 /// One square of the web's usual map grid.
@@ -301,6 +370,30 @@ fn land_under(key: &str, camera: Camera, size: Size) -> Arc<Basemap> {
 	Arc::clone(&shown.land)
 }
 
+/// `next`, or as much of the way there as `closest` allows.
+///
+/// A zoom around a finger or a wheel also moves the middle of the map. Cutting
+/// only the zoom would leave that move, and slide the map.
+fn no_closer(camera: Camera, next: Camera, closest: f64, (width, height): Size) -> Camera {
+	if next.zoom <= closest {
+		return next;
+	}
+	if camera.zoom >= closest {
+		return camera;
+	}
+	let moved = |zoom: f64| 1.0 - 2f64.powf(camera.zoom - zoom);
+	let part = (moved(closest) / moved(next.zoom)) as f32;
+	let (x, y) = camera.project(next.center, width, height);
+	let (middle_x, middle_y) = (width / 2.0, height / 2.0);
+	let center = camera.unproject(
+		middle_x + (x - middle_x) * part,
+		middle_y + (y - middle_y) * part,
+		width,
+		height,
+	);
+	Camera::new(center, closest)
+}
+
 /// Names every street map for `app.css`, which keeps the browser from
 /// scrolling or zooming the page with a finger on one. `LeptosKit` has no class
 /// for that.
@@ -324,6 +417,9 @@ pub(crate) fn StreetMap(
 	/// What the zoom buttons keep in its place, when it is on the map.
 	#[prop(optional)]
 	held: Option<(f32, f32)>,
+	/// How much closer one press of a zoom button goes.
+	#[prop(default = 1.0)]
+	zoom_step: f64,
 	/// What stands on the map, placed with [`Camera::project`]. A drag that
 	/// starts on one moves the map too.
 	#[prop(default = Vec::new())]
@@ -331,7 +427,7 @@ pub(crate) fn StreetMap(
 ) -> Element {
 	let l = use_l10n();
 	let move_to: OnCamera = Arc::new(move |next: Camera| {
-		on_camera(Camera::new(next.center, next.zoom.min(closest)));
+		on_camera(no_closer(camera, next, closest, size));
 	});
 	let zoom_to = Arc::clone(&move_to);
 	let held = held
@@ -370,8 +466,9 @@ pub(crate) fn StreetMap(
 		.child(
 			WiredMapZoomControls::builder()
 				.zoom(camera.zoom)
+				.step(zoom_step)
 				.on_zoom(move |zoom: f64| {
-					zoom_to(camera.zoomed_at(zoom.min(closest), held, size.0, size.1));
+					zoom_to(camera.zoomed_at(zoom, held, size.0, size.1));
 				})
 				.labels([l.map_zoom_in().to_owned(), l.map_zoom_out().to_owned()])
 				.theme(theme::PEN)
@@ -391,11 +488,12 @@ pub(crate) fn StreetMap(
 		)
 }
 
-/// Four arrows that move a map without a drag.
-pub(crate) fn moves(camera: Camera, on_camera: OnCamera) -> Element {
+/// Four arrows that move a map without a drag, `step` points at a time.
+pub(crate) fn moves(camera: Camera, on_camera: OnCamera, step: f32) -> Element {
 	let l = use_l10n();
 	WiredMapPanControls::builder()
 		.camera(camera)
+		.step(step)
 		.on_camera(move |next| on_camera(next))
 		.labels(
 			[
@@ -439,6 +537,27 @@ mod tests {
 		let ours = include_str!("../../assets/app.css");
 		let rule = format!("[data-testid=\"{STREET_MAP}\"] {{\n\ttouch-action: none;\n}}");
 		assert!(ours.contains(&rule), "{rule}");
+	}
+
+	#[test]
+	fn a_zoom_past_the_closest_stops_there_around_the_same_point() {
+		let finger = (40.0, 250.0);
+		let zoomed = |camera: Camera, zoom| camera.zoomed_at(zoom, finger, PHONE.0, PHONE.1);
+		let london = LatLng::new(51.507_4, -0.127_8);
+
+		let closest = Camera::new(london, 18.0);
+		let on = |next| no_closer(closest, next, 18.0, PHONE);
+		assert_eq!(on(zoomed(closest, 19.0)), closest, "the map slid");
+		let dragged = closest.dragged(12.0, 5.0);
+		assert_eq!(on(dragged), dragged, "a drag still moves it");
+
+		let before = Camera::new(london, 17.4);
+		let stopped = no_closer(before, zoomed(before, 19.0), 18.0, PHONE);
+		let exact = zoomed(before, 18.0);
+		assert_eq!(stopped.zoom, 18.0);
+		let (x, y) = stopped.project(exact.center, PHONE.0, PHONE.1);
+		let away = (x - PHONE.0 / 2.0).hypot(y - PHONE.1 / 2.0);
+		assert!(away < 0.1, "{away}");
 	}
 
 	#[test]
