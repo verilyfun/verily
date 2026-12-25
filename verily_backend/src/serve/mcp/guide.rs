@@ -67,7 +67,7 @@ people can be paid, and when it ends. Don't invent a place, an amount or a date:
 the person gave you or a map lookup they agreed with, never a guess from a city name.
 4. Call `check_action`. It tells you what to fix without bothering the person.
 5. Call `propose_new_action` with `publish` true to put it live once confirmed, or false to \
-save a draft. An action with a reward is always saved as a draft first. Send every field of \
+save a draft. People can start it from `schedule.opens_at`, or right away without one. An action with a reward is always saved as a draft first. Send every field of \
 `schedule`, also when nothing is paid: the person can only confirm terms they can read.
 6. Show the person the QR code, or the link if you can't show an image. They scan it with their \
 phone, read exactly what you prepared, and confirm or decline.

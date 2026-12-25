@@ -31,6 +31,7 @@ use super::proof_kind;
 use super::unsafe_text;
 use crate::partner_http::validate_outbound_url;
 use crate::schema::VerilyAppRow;
+use crate::serve::in_use;
 
 fn invalid() -> rpc::Error {
 	rpc::Error::invalid("invalidProofRule")
@@ -332,8 +333,10 @@ pub(crate) async fn authorize_app(
 		.first(connection)
 		.await
 		.map_err(db)?
-		.filter(|app| app.active)
 		.ok_or_else(unavailable)?;
+	if !in_use(connection, &app).await? {
+		return Err(unavailable());
+	}
 	if mode == Some(AppVerificationMode::Pull)
 		&& app
 			.webhook_url
@@ -492,6 +495,33 @@ mod tests {
 			req.verification_prompt,
 			Some(movement::verification_prompt(MovementKind::Burpees, 10).unwrap())
 		);
+	}
+
+	#[test]
+	fn the_editor_and_the_server_agree_on_how_many_reps_fit() {
+		use CameraMovement::*;
+		for movement in [
+			Squats,
+			PressUps,
+			SitUps,
+			Lunges,
+			StarJumps,
+			Burpees,
+			HighKnees,
+			LateralRaises,
+			BicepsCurls,
+			SideBends,
+			FootballKickUps,
+			TableTennisBounces,
+		] {
+			let (_, verifier) = movement_kinds(movement);
+			for seconds in [3, 7, 10, 60] {
+				let most = movement.most_in(seconds);
+				let fits = |reps| movement::validate_target(verifier, Some(reps), seconds).is_ok();
+				assert!(fits(most), "{movement:?} {seconds}");
+				assert!(!fits(most + 1), "{movement:?} {seconds}");
+			}
+		}
 	}
 
 	#[test]

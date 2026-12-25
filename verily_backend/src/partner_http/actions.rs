@@ -169,11 +169,8 @@ impl From<rpc::Error> for Failure {
 			return Self::Contended;
 		}
 		match error.message() {
-			"accountClosed" | "accountUnavailable" => refused(
-				StatusCode::FORBIDDEN,
-				"creator_inactive",
-				"The app's creator account is not active.",
-			),
+			// The key stopped working with the account.
+			"accountClosed" | "accountUnavailable" => StatusCode::UNAUTHORIZED.into(),
 			"appUnavailable" => unprocessable(
 				"app_unavailable",
 				"Pull verification needs an https webhook URL on this app. Add one in the Verily app, or use push.",
