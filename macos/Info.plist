@@ -12,6 +12,6 @@
 <key>NSHighResolutionCapable</key><true/>
 <key>NSCameraUsageDescription</key><string>Verily uses the camera to capture proof of an action.</string>
 <key>NSMicrophoneUsageDescription</key><string>Verily uses the microphone to capture proof of an action.</string>
-<key>NSLocationUsageDescription</key><string>Verily uses your location to confirm where an action happened.</string>
-<key>NSLocationWhenInUseUsageDescription</key><string>Verily uses your location to confirm where an action happened.</string>
+<key>NSLocationUsageDescription</key><string>Verily uses your location to find actions near you, to pin an action you create, and to confirm that you were there.</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>Verily uses your location to find actions near you, to pin an action you create, and to confirm that you were there.</string>
 </dict></plist>

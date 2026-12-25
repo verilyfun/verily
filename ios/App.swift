@@ -208,7 +208,8 @@ private func partnerCallback(_ method: UInt32, _ value: String) -> URL? {
     case 2:
         pattern = #"(?:^|&)(?:code=vlc_[A-Za-z0-9_-]{32}|error=access_denied)(?:&state=[A-Za-z0-9*_.%+-]{1,768})?$"#
     case 3:
-        pattern = #"(?:^|&)request_id=[0-9a-f-]{36}(?:&state=[A-Za-z0-9*_.%+-]{1,768})?&(?:code=[A-Za-z0-9_-]{43}|status=declined)$"#
+        pattern = #"(?:^|&)request_id=[0-9a-f-]{36}(?:&state=[A-Za-z0-9*_.%+-]{1,768})?&"#
+            + #"(?:code=[A-Za-z0-9_-]{43}|status=declined)$"#
     default: return nil
     }
     return query.range(of: pattern, options: .regularExpression) == nil ? nil : url

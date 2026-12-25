@@ -407,6 +407,10 @@ pub struct DraftRow {
 	/// The draft pays a reward, so it must be funded before it goes live.
 	pub rewarded: bool,
 	pub funded: bool,
+	/// Its escrow can still hold the creator's money, whether or not the reward
+	/// is still on offer.
+	#[serde(default)]
+	pub has_escrow: bool,
 	pub live: bool,
 	#[serde(default)]
 	pub paused: bool,
@@ -525,6 +529,28 @@ pub enum CameraMovement {
 	SideBends,
 	FootballKickUps,
 	TableTennisBounces,
+}
+
+impl CameraMovement {
+	/// The most reps anyone could finish in a recording this long. The server
+	/// refuses a higher target, and has a test that both agree.
+	#[must_use]
+	pub const fn most_in(self, seconds: u32) -> u32 {
+		let milliseconds = match self {
+			Self::Squats | Self::PressUps => 1000,
+			Self::SitUps
+			| Self::Lunges
+			| Self::LateralRaises
+			| Self::BicepsCurls
+			| Self::SideBends => 1200,
+			Self::StarJumps => 700,
+			Self::Burpees => 2500,
+			Self::HighKnees => 400,
+			Self::FootballKickUps => 350,
+			Self::TableTennisBounces => 250,
+		};
+		seconds.saturating_mul(1000) / milliseconds
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -707,12 +733,6 @@ impl DraftInput {
 			ProofCheck::Partner { app_id, .. } => Some(app_id.as_str()),
 			_ => None,
 		})
-	}
-
-	/// A title and a place name are the minimum the editor will send.
-	#[must_use]
-	pub fn ready_to_save(&self) -> bool {
-		!self.title.trim().is_empty() && !self.place_name.trim().is_empty()
 	}
 }
 
@@ -1043,10 +1063,20 @@ pub struct CaptureWindow {
 	pub movement_kind: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub target_repetitions: Option<u32>,
+	/// How long a video or sound recording may run.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub recording: Option<RecordingLimits>,
 	/// Set when this window's proof is already stored, such as after the app
 	/// closed before finishing. No sensor opens for it again.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stored: Option<StoredProof>,
+}
+
+/// The shortest and longest recording a requirement takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordingLimits {
+	pub min_seconds: u32,
+	pub max_seconds: u32,
 }
 
 /// Proof the server holds for an attempt that is not finished.
@@ -1152,6 +1182,9 @@ pub struct QrChallengeView {
 	pub expires_at_unix: i64,
 }
 
+/// How long an upload may start on the address it was given.
+pub const UPLOAD_ADDRESS_SECONDS: u32 = 5 * 60;
+
 /// Presigned private upload target returned by `request_media_upload`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MediaUploadPlan {
@@ -1203,6 +1236,51 @@ pub struct RewardPoolStatusView {
 	pub escrow_address: Option<String>,
 	pub funding_signature: Option<String>,
 	pub funded: bool,
+}
+
+/// Where a creator's escrow stands. Each stage offers at most one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RewardEscrowStage {
+	/// Nothing is locked: the action has no reward, or one that still waits for
+	/// its funding.
+	NotFunded,
+	/// People can still earn it. `end_reward_early` is possible.
+	Running,
+	/// The reward ended here, and the escrow has not: the creator's wallet has
+	/// not signed that. `end_reward_early` returns the transaction again.
+	EndUnsigned,
+	/// It ended, and the money comes back from `returnable_from_unix`.
+	Ended,
+	/// `prepare_reward_close` is possible now.
+	Returnable,
+	/// The creator took the money back, and `confirm_reward_close` records it.
+	ClosedOnChain,
+	/// The creator took the money back.
+	Closed,
+}
+
+/// An amount of the reward's token: whole atoms, and as people read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RewardAmount {
+	pub atoms: i64,
+	pub label: String,
+}
+
+/// What the creator's escrow holds, read from the chain. Only for its creator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RewardEscrowView {
+	pub stage: RewardEscrowStage,
+	/// Everything still in the escrow: `owed` and `returning` together.
+	pub in_escrow: RewardAmount,
+	/// Reserved for people who earned it, or on its way to them.
+	pub owed: RewardAmount,
+	/// What comes back if nobody else earns any of it.
+	pub returning: RewardAmount,
+	/// When the creator can take back what is left, while that is still ahead.
+	pub returnable_from_unix: Option<i64>,
+	/// The wallet that funded the escrow. Only it can end or close it.
+	pub creator_wallet: Option<String>,
 }
 
 /// Chain funding parameters returned for wallet signing.
@@ -1591,12 +1669,13 @@ mod tests {
 	}
 
 	#[test]
-	fn uptake_is_optional_and_a_missing_count_is_zero() {
+	fn an_older_row_has_no_uptake_or_escrow_and_a_missing_count_is_zero() {
 		let mut row = serde_json::json!({
 			"id": "river", "title": "River", "rewarded": false, "funded": false, "live": true
 		});
 		let old: DraftRow = serde_json::from_value(row.clone()).unwrap();
 		assert_eq!(old.uptake, None);
+		assert!(!old.has_escrow);
 		assert!(serde_json::to_value(&old).unwrap().get("uptake").is_none());
 
 		row["uptake"] = serde_json::json!({"people_started": 2, "later": true});

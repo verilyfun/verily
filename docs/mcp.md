@@ -68,7 +68,8 @@ Tell the agent what you want done, for example:
 8. The agent calls `get_my_request`, sees what happened and tells you the
    action's link to share.
 
-An action without a reward is live as soon as you confirm it.
+An action without a reward is published as soon as you confirm it. If it has an
+opening time, people can start it from then on.
 
 An agent learns all of this from the server itself. The guide is sent with the
 connection, and is also there as the `create_a_rewarded_action` prompt and the
@@ -84,7 +85,7 @@ connection, and is also there as the `create_a_rewarded_action` prompt and the
 | Pause or resume an action                      | The agent prepares it, your phone confirms |
 | Read, check, list, or withdraw its own request | The agent alone                            |
 | Fund a reward, link a wallet                   | Only you, in Verily on Android for now     |
-| End a reward early, take back what is left     | Not in Verily yet                          |
+| End a reward early, take back what is left     | Only you, in Verily on Android for now     |
 | Make venue codes, decide appeals               | Only you, in Verily                        |
 | Decide proof that needs a second look          | Verily's reviewers                         |
 | Take part in an action                         | Only you, live on your phone               |

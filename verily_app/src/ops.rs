@@ -46,7 +46,9 @@ use crate::model::QrChallengeView;
 use crate::model::ReportCategory;
 use crate::model::ReviewDecision;
 use crate::model::ReviewRow;
+use crate::model::RewardClosePlan;
 use crate::model::RewardEndPlan;
+use crate::model::RewardEscrowView;
 use crate::model::RewardPoolStatusView;
 use crate::model::SpokenWord;
 use crate::model::VerificationRequestAnswer;
@@ -210,13 +212,14 @@ pub async fn request_app_verification(
 	verily_backend::serve::request_app_verification(cx, attempt_id, requirement_id, reference).await
 }
 
-/// The spoken word for this window, from the server's list.
+/// The spoken word for this window, from the server's list, if the proof asks
+/// for one.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn issue_spoken_challenge(
 	cx: &leptoskit::rpc::QueryCx,
 	attempt_id: String,
 	requirement_id: String,
-) -> leptoskit::rpc::Result<SpokenWord> {
+) -> leptoskit::rpc::Result<Option<SpokenWord>> {
 	verily_backend::serve::issue_spoken_challenge(cx, attempt_id, requirement_id).await
 }
 
@@ -513,6 +516,33 @@ pub async fn end_reward_early(
 	action_id: String,
 ) -> leptoskit::rpc::Result<RewardEndPlan> {
 	verily_backend::serve::end_reward_early(cx, action_id).await
+}
+
+/// Reads what the creator's escrow holds and what they can do about it now.
+#[leptoskit::rpc::query(name = "verily.get_reward_escrow", crate = "leptoskit::rpc")]
+pub async fn get_reward_escrow(
+	cx: &leptoskit::rpc::QueryCx,
+	action_id: String,
+) -> leptoskit::rpc::Result<RewardEscrowView> {
+	verily_backend::serve::get_reward_escrow(cx, action_id).await
+}
+
+/// Returns the transaction that gives a creator back what is left in their escrow.
+#[leptoskit::rpc::mutation(name = "verily.prepare_reward_close", crate = "leptoskit::rpc")]
+pub async fn prepare_reward_close(
+	cx: &leptoskit::rpc::MutationCx,
+	action_id: String,
+) -> leptoskit::rpc::Result<RewardClosePlan> {
+	verily_backend::serve::prepare_reward_close(cx, action_id).await
+}
+
+/// Records a closed escrow, once the finalized chain shows it is gone.
+#[leptoskit::rpc::mutation(name = "verily.confirm_reward_close", crate = "leptoskit::rpc")]
+pub async fn confirm_reward_close(
+	cx: &leptoskit::rpc::MutationCx,
+	action_id: String,
+) -> leptoskit::rpc::Result<RewardPoolStatusView> {
+	verily_backend::serve::confirm_reward_close(cx, action_id).await
 }
 
 /// A person's accept or reject. A model verdict is not this call.

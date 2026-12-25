@@ -100,7 +100,12 @@ std::thread_local! {
 }
 
 pub fn captured_before_window(captured_at: DateTime<Utc>, opened_at: DateTime<Utc>) -> bool {
-	captured_at + CLOCK_TOLERANCE < opened_at
+	// The phone chose `captured_at`, and adding to a time near the end of the
+	// calendar panics. The time between two of them always fits.
+	opened_at
+		.signed_duration_since(captured_at)
+		.to_std()
+		.is_ok_and(|early| early > CLOCK_TOLERANCE)
 }
 
 /// A parsed Android leaf. `trusted` is true only after a chain verifier says so.
@@ -436,6 +441,8 @@ mod tests {
 		let early = opened - Duration::from_secs(121);
 		assert!(captured_before_window(early, opened));
 		assert!(!captured_before_window(opened - CLOCK_TOLERANCE, opened));
+		assert!(captured_before_window(DateTime::<Utc>::MIN_UTC, opened));
+		assert!(!captured_before_window(DateTime::<Utc>::MAX_UTC, opened));
 	}
 
 	#[test]

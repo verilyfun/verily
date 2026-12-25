@@ -20,6 +20,6 @@
 <key>NSFaceIDUsageDescription</key><string>Verily uses Face ID to check it’s you before it confirms a change your agent prepared.</string>
 <key>NSCameraUsageDescription</key><string>Verily uses the camera to capture proof of an action and to scan codes.</string>
 <key>NSMicrophoneUsageDescription</key><string>Verily uses the microphone to capture proof of an action.</string>
-<key>NSLocationWhenInUseUsageDescription</key><string>Verily uses your location to confirm where an action happened.</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>Verily uses your location to find actions near you, to pin an action you create, and to confirm that you were there.</string>
 <key>NSMotionUsageDescription</key><string>Verily uses motion sensors to verify physical movements.</string>
 </dict></plist>
