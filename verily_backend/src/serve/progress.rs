@@ -1,6 +1,9 @@
 //! What a person is told about their own attempts: where each one stands, why
 //! proof wasn't accepted, and when they can do the action again.
 
+use std::collections::HashMap;
+use std::slice;
+
 use chrono::DateTime;
 use chrono::TimeZone as _;
 use chrono::Utc;
@@ -23,15 +26,16 @@ use verily_verification::reasons;
 use super::attempts::ACCOUNT_LIMIT;
 use super::attempts::POOL_CLOSED;
 use super::attempts::POOL_EMPTY;
-use super::attempts::decision_history;
 use super::attempts::decision_status;
-use super::attempts::evidence_for;
+use super::attempts::newest_first;
 use super::attempts::status_of;
 use super::db;
 use super::name;
 use super::requirements;
 use crate::schema::Appeal;
 use crate::schema::Attempt;
+use crate::schema::Evidence;
+use crate::schema::EvidenceDecision;
 
 /// One attempt as the person who made it sees it.
 pub(super) async fn attempt_row(
@@ -39,36 +43,71 @@ pub(super) async fn attempt_row(
 	attempt: &Attempt,
 	action: Option<&ActionRow>,
 ) -> rpc::Result<AttemptRow> {
-	let status = status_of(&attempt.status);
-	let appeal = Appeal::query()
-		.filter(|row| row.attempt_id.eq(attempt.id))
-		.first(connection)
-		.await
-		.map_err(db)?;
-	let appeal = match appeal.as_ref().map(|row| row.status.as_str()) {
-		Some("open") => AppealStatus::Pending,
-		Some("overturned") => AppealStatus::Accepted,
-		Some("upheld") => AppealStatus::Rejected,
-		None if status == AttemptStatus::Rejected => AppealStatus::Available,
-		_ => AppealStatus::Unavailable,
-	};
-	Ok(AttemptRow {
-		id: attempt.id.to_string(),
-		action_id: action
-			.filter(|action| action.status != name(&ActionDefinitionStatus::Private))
-			.map(|action| action.id.to_string()),
-		action_title: action
-			.map(|action| action.title.clone())
-			.unwrap_or_default(),
-		status,
-		appeal,
-		started_at: Some(attempt.started_at.to_rfc3339()),
-		reason: match action {
-			Some(action) => reason(connection, attempt, &requirements(action)?).await?,
-			None => None,
-		},
-		no_reward: no_reward(attempt),
-	})
+	Records::of(connection, slice::from_ref(attempt))
+		.await?
+		.row(attempt, action)
+}
+
+/// What is stored about some attempts, read for all of them at once so that a
+/// long list takes as many queries as a short one.
+pub(super) struct Records {
+	/// The status of each attempt's appeal.
+	appeals: HashMap<Id<Attempt>, String>,
+	decisions: Decisions,
+}
+
+/// The newest decision on each proof, by its attempt and requirement.
+type Decisions = HashMap<(Id<Attempt>, String), EvidenceDecision>;
+
+impl Records {
+	pub(super) async fn of(connection: &impl Read, attempts: &[Attempt]) -> rpc::Result<Self> {
+		let ids = attempts.iter().map(|attempt| attempt.id);
+		let appeals = Appeal::query()
+			.filter(|row| row.attempt_id.in_list(ids))
+			.all(connection)
+			.await
+			.map_err(db)?;
+		Ok(Self {
+			appeals: appeals
+				.into_iter()
+				.map(|appeal| (appeal.attempt_id, appeal.status))
+				.collect(),
+			decisions: newest_decisions(connection, attempts).await?,
+		})
+	}
+
+	/// The row of one of these attempts.
+	pub(super) fn row(
+		&self,
+		attempt: &Attempt,
+		action: Option<&ActionRow>,
+	) -> rpc::Result<AttemptRow> {
+		let status = status_of(&attempt.status);
+		let appeal = match self.appeals.get(&attempt.id).map(String::as_str) {
+			Some("open") => AppealStatus::Pending,
+			Some("overturned") => AppealStatus::Accepted,
+			Some("upheld") => AppealStatus::Rejected,
+			None if status == AttemptStatus::Rejected => AppealStatus::Available,
+			_ => AppealStatus::Unavailable,
+		};
+		Ok(AttemptRow {
+			id: attempt.id.to_string(),
+			action_id: action
+				.filter(|action| action.status != name(&ActionDefinitionStatus::Private))
+				.map(|action| action.id.to_string()),
+			action_title: action
+				.map(|action| action.title.clone())
+				.unwrap_or_default(),
+			status,
+			appeal,
+			started_at: Some(attempt.started_at.to_rfc3339()),
+			reason: match action {
+				Some(action) => reason_in(&self.decisions, attempt, &requirements(action)?),
+				None => None,
+			},
+			no_reward: no_reward(attempt),
+		})
+	}
 }
 
 /// The person's attempt at the action in this period, if they started one.
@@ -90,40 +129,77 @@ pub(super) async fn current_attempt(
 		.map_err(db)
 }
 
-/// Why the first required proof that wasn't accepted wasn't. Proof that waits
-/// for a person has a reason only when it is the size of the reward, because
-/// the others would say what the server looks out for.
+/// Which decision an attempt's reason comes from. Only an attempt that was
+/// refused, or waits for a person, has one.
+fn explained_by(attempt: &Attempt) -> Option<EvidenceDecisionStatus> {
+	match status_of(&attempt.status) {
+		AttemptStatus::Rejected => Some(EvidenceDecisionStatus::Rejected),
+		AttemptStatus::PendingReview => Some(EvidenceDecisionStatus::ManualReview),
+		_ => None,
+	}
+}
+
+async fn newest_decisions(connection: &impl Read, attempts: &[Attempt]) -> rpc::Result<Decisions> {
+	let explained: Vec<_> = attempts
+		.iter()
+		.filter(|attempt| explained_by(attempt).is_some())
+		.map(|attempt| attempt.id)
+		.collect();
+	if explained.is_empty() {
+		return Ok(Decisions::new());
+	}
+	let mut proofs: HashMap<_, _> = Evidence::query()
+		.filter(|row| row.attempt_id.in_list(explained))
+		.all(connection)
+		.await
+		.map_err(db)?
+		.into_iter()
+		.map(|proof| (proof.id, (proof.attempt_id, proof.requirement_key)))
+		.collect();
+	if proofs.is_empty() {
+		return Ok(Decisions::new());
+	}
+	let ids: Vec<_> = proofs.keys().copied().collect();
+	let decisions = EvidenceDecision::query().filter(|row| row.evidence_id.in_list(ids));
+	Ok(newest_first(decisions)
+		.all(connection)
+		.await
+		.map_err(db)?
+		.into_iter()
+		// Each proof is taken once, by its newest decision.
+		.filter_map(|decision| Some((proofs.remove(&decision.evidence_id)?, decision)))
+		.collect())
+}
+
+/// Why the first required proof that wasn't accepted wasn't.
 pub(super) async fn reason(
 	connection: &impl Read,
 	attempt: &Attempt,
 	requirements: &[ActionRequirementView],
 ) -> rpc::Result<Option<ProofReason>> {
-	let decided = match status_of(&attempt.status) {
-		AttemptStatus::Rejected => EvidenceDecisionStatus::Rejected,
-		AttemptStatus::PendingReview => EvidenceDecisionStatus::ManualReview,
-		_ => return Ok(None),
-	};
-	for requirement in requirements.iter().filter(|rule| rule.is_required) {
-		let Some(evidence) = evidence_for(connection, attempt, requirement).await? else {
-			continue;
-		};
-		let decision = decision_history(evidence.id)
-			.first(connection)
-			.await
-			.map_err(db)?;
-		if let Some(decision) = decision
-			&& decision_status(&decision.status) == Some(decided)
-		{
-			let public =
-				reasons::public_decision_reason(Some(&decision.reason_code), Some(decided));
-			let reason = proof_reason(public);
-			return Ok(match decided {
-				EvidenceDecisionStatus::Rejected => Some(reason),
-				_ => Some(reason).filter(|reason| *reason == ProofReason::PayoutReview),
-			});
-		}
+	let decisions = newest_decisions(connection, slice::from_ref(attempt)).await?;
+	Ok(reason_in(&decisions, attempt, requirements))
+}
+
+/// Proof that waits for a person has a reason only when it is the size of the
+/// reward, because the others would say what the server looks out for.
+fn reason_in(
+	decisions: &Decisions,
+	attempt: &Attempt,
+	requirements: &[ActionRequirementView],
+) -> Option<ProofReason> {
+	let decided = explained_by(attempt)?;
+	let decision = requirements
+		.iter()
+		.filter(|rule| rule.is_required)
+		.filter_map(|rule| decisions.get(&(attempt.id, rule.id.to_string())))
+		.find(|decision| decision_status(&decision.status) == Some(decided))?;
+	let public = reasons::public_decision_reason(Some(&decision.reason_code), Some(decided));
+	let reason = proof_reason(public);
+	match decided {
+		EvidenceDecisionStatus::Rejected => Some(reason),
+		_ => Some(reason).filter(|reason| *reason == ProofReason::PayoutReview),
 	}
-	Ok(None)
 }
 
 fn proof_reason(public: &str) -> ProofReason {
@@ -230,6 +306,32 @@ mod tests {
 			let begins: DateTime<Utc> = begins.parse().unwrap();
 			assert_eq!(next_day(zone.parse().unwrap(), now), Some(begins), "{zone}");
 		}
+	}
+
+	#[test]
+	fn an_attempt_without_its_action_has_an_empty_title() {
+		let attempt = Attempt {
+			id: Id::from_uuid(uuid::Uuid::from_u128(1)),
+			action_id: Id::from_uuid(uuid::Uuid::from_u128(2)),
+			participant_id: Id::from_uuid(uuid::Uuid::from_u128(3)),
+			period_key: "once".into(),
+			idempotency_key: "gone".into(),
+			status: "rejected".into(),
+			verification_score: None,
+			rejection_code: None,
+			reward_outcome: None,
+			started_at: Utc::now(),
+			submitted_at: None,
+			verified_at: None,
+			updated_at: Utc::now(),
+		};
+		let records = Records {
+			appeals: HashMap::new(),
+			decisions: Decisions::new(),
+		};
+		let row = records.row(&attempt, None).unwrap();
+		assert_eq!((row.action_id, row.action_title), (None, String::new()));
+		assert_eq!((row.appeal, row.reason), (AppealStatus::Available, None));
 	}
 
 	#[test]

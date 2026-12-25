@@ -8,6 +8,9 @@
 //! here comes from `verily_verification`; with the manual-review verifier
 //! (the default without secrets) proof goes to a person, never to a pass.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::DateTime;
@@ -123,16 +126,23 @@ pub async fn list_my_attempts(cx: &rpc::QueryCx) -> rpc::Result<Vec<AttemptRow>>
 		.all(cx.db())
 		.await
 		.map_err(db)?;
-	let mut rows = Vec::with_capacity(attempts.len());
-	for attempt in attempts {
-		let action = ActionRow::query()
-			.filter(|row| row.id.eq(attempt.action_id))
-			.first(cx.db())
-			.await
-			.map_err(db)?;
-		rows.push(progress::attempt_row(cx.db(), &attempt, action.as_ref()).await?);
+	if attempts.is_empty() {
+		return Ok(Vec::new());
 	}
-	Ok(rows)
+	let ids: HashSet<_> = attempts.iter().map(|attempt| attempt.action_id).collect();
+	let actions: HashMap<_, _> = ActionRow::query()
+		.filter(|row| row.id.in_list(ids))
+		.all(cx.db())
+		.await
+		.map_err(db)?
+		.into_iter()
+		.map(|action| (action.id, action))
+		.collect();
+	let records = progress::Records::of(cx.db(), &attempts).await?;
+	attempts
+		.iter()
+		.map(|attempt| records.row(attempt, actions.get(&attempt.action_id)))
+		.collect()
 }
 
 /// Opens, or returns, the signed-in person's attempt at a live action for
@@ -1956,8 +1966,13 @@ pub(super) async fn latest_decision(
 }
 
 pub(super) fn decision_history(evidence: Id<Evidence>) -> leptoskit_db::Query<EvidenceDecision> {
-	EvidenceDecision::query()
-		.filter(|row| row.evidence_id.eq(evidence))
+	newest_first(EvidenceDecision::query().filter(|row| row.evidence_id.eq(evidence)))
+}
+
+pub(super) fn newest_first(
+	decisions: leptoskit_db::Query<EvidenceDecision>,
+) -> leptoskit_db::Query<EvidenceDecision> {
+	decisions
 		.order_by(|row| row.created_at.desc())
 		// Timestamps have millisecond precision. UUIDv7 breaks same-tick ties.
 		.order_by(|row| row.id.desc())

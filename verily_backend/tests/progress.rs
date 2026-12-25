@@ -5,9 +5,12 @@ mod support;
 use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
+use leptoskit_rpc as rpc;
 use support::*;
 use verily_api::ActionDetail;
+use verily_api::AppealStatus;
 use verily_api::AttemptOutcome;
+use verily_api::AttemptRow;
 use verily_api::AttemptStatus;
 use verily_api::DraftInput;
 use verily_api::DraftRecurrence;
@@ -24,6 +27,11 @@ use verily_app::ops::PublishAction;
 use verily_app::ops::SaveAction;
 use verily_app::ops::SubmitLiveProof;
 use verily_app::ops::SubmitLocationProof;
+use verily_backend::schema::EvidenceDecision;
+use verily_backend::schema::NewAppeal;
+use verily_backend::schema::NewAttempt;
+use verily_backend::schema::NewEvidence;
+use verily_backend::schema::NewEvidenceDecision;
 use verily_rewards::schema::ActionRow;
 
 const LONDON: (f64, f64) = (51.5074, -0.1278);
@@ -187,6 +195,261 @@ async fn a_refused_attempt_says_why_on_every_screen() {
 	assert_eq!(mine.reason, Some(ProofReason::OutsideArea));
 	let listed = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
 	assert_eq!(listed, [mine]);
+}
+
+/// The proofs of [`attempted`]'s actions, in order. The first is optional.
+const PHOTO: usize = 0;
+const PLACE: usize = 1;
+const VIDEO: usize = 2;
+
+/// A decision's status, its reason and the second it was made in.
+type Decided = (&'static str, &'static str, i64);
+
+const INSIDE: Decided = ("accepted", "inside_geofence", 1);
+const OUTSIDE_AREA: Decided = ("rejected", "outside_geofence", 1);
+const LENGTH: Decided = ("rejected", "media_duration_out_of_range", 1);
+const NO_WORD: Decided = ("rejected", "spoken_challenge_not_heard", 1);
+const TRAVEL: Decided = ("manual_review", "location_travel_needs_review", 1);
+const PAYOUT: Decided = ("manual_review", "high_value_payout_review", 1);
+
+const fn at(second: i64, (status, reason, _): Decided) -> Decided {
+	(status, reason, second)
+}
+
+/// An attempt at an action of its own, and what its row says.
+struct Case {
+	title: &'static str,
+	status: &'static str,
+	/// Of two decisions on a proof, the second has the higher id.
+	proofs: &'static [(usize, &'static [Decided])],
+	appeal: Option<&'static str>,
+	says: (AppealStatus, Option<ProofReason>),
+}
+
+const CASES: [Case; 11] = [
+	Case {
+		title: "only the second proof was refused",
+		status: "rejected",
+		proofs: &[(PLACE, &[INSIDE]), (VIDEO, &[LENGTH])],
+		appeal: None,
+		says: (AppealStatus::Available, Some(ProofReason::RecordingLength)),
+	},
+	Case {
+		title: "both were refused, the second one last",
+		status: "rejected",
+		proofs: &[(VIDEO, &[at(9, LENGTH)]), (PLACE, &[OUTSIDE_AREA])],
+		appeal: Some("open"),
+		says: (AppealStatus::Pending, Some(ProofReason::OutsideArea)),
+	},
+	Case {
+		title: "two decisions at the same moment, and no check-in",
+		status: "rejected",
+		proofs: &[(VIDEO, &[NO_WORD, LENGTH])],
+		appeal: Some("upheld"),
+		says: (AppealStatus::Rejected, Some(ProofReason::RecordingLength)),
+	},
+	Case {
+		title: "the newest decision has the lower id",
+		status: "rejected",
+		proofs: &[(VIDEO, &[at(9, NO_WORD), INSIDE])],
+		appeal: Some("overturned"),
+		says: (AppealStatus::Accepted, Some(ProofReason::WordNotHeard)),
+	},
+	Case {
+		title: "an optional proof was refused too",
+		status: "rejected",
+		proofs: &[(PHOTO, &[at(9, LENGTH)]), (VIDEO, &[NO_WORD])],
+		appeal: None,
+		says: (AppealStatus::Available, Some(ProofReason::WordNotHeard)),
+	},
+	Case {
+		title: "only an optional proof was refused",
+		status: "rejected",
+		proofs: &[(PHOTO, &[LENGTH]), (PLACE, &[INSIDE])],
+		appeal: None,
+		says: (AppealStatus::Available, None),
+	},
+	Case {
+		title: "refused without proof",
+		status: "rejected",
+		proofs: &[],
+		appeal: None,
+		says: (AppealStatus::Available, None),
+	},
+	Case {
+		title: "a person checks a large reward",
+		status: "pending_review",
+		proofs: &[(PLACE, &[INSIDE]), (VIDEO, &[PAYOUT])],
+		appeal: None,
+		says: (AppealStatus::Unavailable, Some(ProofReason::PayoutReview)),
+	},
+	Case {
+		title: "a person checks the journey first",
+		status: "pending_review",
+		proofs: &[(PLACE, &[TRAVEL]), (VIDEO, &[PAYOUT])],
+		appeal: None,
+		says: (AppealStatus::Unavailable, None),
+	},
+	Case {
+		title: "accepted in the end",
+		status: "verified",
+		proofs: &[(PLACE, &[OUTSIDE_AREA, at(9, INSIDE)]), (VIDEO, &[LENGTH])],
+		appeal: Some("overturned"),
+		says: (AppealStatus::Accepted, None),
+	},
+	Case {
+		title: "still going",
+		status: "collecting_evidence",
+		proofs: &[(PLACE, &[INSIDE])],
+		appeal: None,
+		says: (AppealStatus::Unavailable, None),
+	},
+];
+
+/// Writes the attempt of `case`. The page of its own action shows what it says
+/// by itself. Returns the action.
+async fn attempted(world: &World, who: &Person, case: &Case) -> ActionRow {
+	let sys = world.db.system("write an attempt in a test");
+	let kinds = vec![ProofKind::Photo, ProofKind::Presence, ProofKind::Video];
+	let action = live(world, kinds, DraftRecurrence::Once).await;
+	let mut action = ActionRow::get(&sys, action.parse().unwrap()).await.unwrap();
+	let mut rules: serde_json::Value = serde_json::from_str(&action.requirements_json).unwrap();
+	rules[PHOTO]["draft"]["isRequired"] = false.into();
+	action.requirements_json = rules.to_string();
+	action.title = case.title.to_owned();
+	action.save(&sys).await.unwrap();
+
+	let attempt = NewAttempt {
+		action_id: action.id,
+		participant_id: who.account(),
+		period_key: "once".into(),
+		idempotency_key: case.title.to_owned(),
+		status: case.status.to_owned(),
+		verification_score: None,
+		rejection_code: None,
+		reward_outcome: None,
+		submitted_at: None,
+		verified_at: None,
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+	for (rule, decided) in case.proofs {
+		let proof = NewEvidence {
+			attempt_id: attempt.id,
+			requirement_key: rules[rule]["id"].as_str().unwrap().to_owned(),
+			kind: rules[rule]["draft"]["kind"].as_str().unwrap().to_owned(),
+			storage_path: None,
+			storage_version_id: None,
+			mime_type: None,
+			sha256_digest: None,
+			byte_length: None,
+			provenance_level: "basic".into(),
+			capture_manifest: None,
+			capture_signature: None,
+			capture_public_key: None,
+			capture_key_id: None,
+			capture_key_storage: None,
+			measurement: None,
+			captured_at: attempt.started_at,
+		}
+		.insert(&sys)
+		.await
+		.unwrap();
+		let mut decisions = Vec::new();
+		for (status, reason, _) in *decided {
+			let decision = NewEvidenceDecision {
+				evidence_id: proof.id,
+				status: (*status).to_owned(),
+				verifier_type: "test".into(),
+				reason_code: (*reason).to_owned(),
+				summary: String::new(),
+				reviewed_by: None,
+			};
+			decisions.push(decision.insert(&sys).await.unwrap());
+		}
+		decisions.sort_by_key(|decision| decision.id.uuid());
+		for (decision, (status, reason, second)) in decisions.iter().zip(*decided) {
+			let made = attempt.started_at + Duration::seconds(*second);
+			EvidenceDecision::update()
+				.filter(|row| row.id.eq(decision.id))
+				.set(|row| row.status, (*status).to_owned())
+				.set(|row| row.reason_code, (*reason).to_owned())
+				.set(|row| row.created_at, made)
+				.run(&sys)
+				.await
+				.unwrap();
+		}
+	}
+	if let Some(status) = case.appeal {
+		NewAppeal {
+			attempt_id: attempt.id,
+			participant_id: who.account(),
+			reason: "Please look again".into(),
+			status: status.to_owned(),
+		}
+		.insert(&sys)
+		.await
+		.unwrap();
+	}
+	action
+}
+
+/// The attempts `who` is shown, by title.
+async fn listed(world: &World, who: &Person) -> Vec<AttemptRow> {
+	let mut rows = world.call(&who.identity, ListMyAttempts {}).await.unwrap();
+	rows.sort_by(|a, b| a.action_title.cmp(&b.action_title));
+	rows
+}
+
+#[tokio::test]
+async fn a_list_of_attempts_says_what_each_attempt_says_by_itself() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	attempted(&world, &bea, &CASES[0]).await;
+	let mut cases = CASES;
+	cases.sort_by_key(|case| case.title);
+	let mut actions = Vec::new();
+	for case in &cases {
+		actions.push(attempted(&world, &ada, case).await);
+	}
+
+	let mut rows = listed(&world, &ada).await;
+	assert_eq!(rows.len(), cases.len());
+	for ((row, case), action) in rows.iter().zip(&cases).zip(&actions) {
+		assert_eq!(row.action_title, case.title);
+		assert_eq!((row.appeal, row.reason), case.says, "{}", case.title);
+		let page = page(&world, &ada, &action.id.to_string()).await;
+		assert_eq!(Some(row), page.mine.as_ref());
+	}
+
+	// A private action has a title and no page to open.
+	let mut private = actions.remove(0);
+	private.status = "private".into();
+	let sys = world.db.system("make an action private in a test");
+	private.save(&sys).await.unwrap();
+	rows[0].action_id = None;
+	assert_eq!(listed(&world, &ada).await, rows);
+}
+
+#[tokio::test]
+async fn a_longer_list_of_attempts_takes_no_more_reads() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let reads = async || {
+		let db = world.db.with_context(ada.identity.context.clone());
+		let cx = rpc::QueryCx::new(db, ada.identity.clone());
+		let listed = verily_backend::serve::list_my_attempts(&cx).await.unwrap();
+		(listed.len(), cx.reads().len())
+	};
+	attempted(&world, &ada, &CASES[0]).await;
+	let (listed, short) = reads().await;
+	assert_eq!(listed, 1);
+	for case in &CASES[1..] {
+		attempted(&world, &ada, case).await;
+	}
+	assert_eq!(reads().await, (CASES.len(), short));
 }
 
 #[tokio::test]
