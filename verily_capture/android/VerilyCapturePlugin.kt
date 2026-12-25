@@ -805,5 +805,8 @@ private fun usualVideoBitRate(
         }
     } catch (_: CameraAccessException) {
         null
+    } catch (_: IllegalArgumentException) {
+        // A camera that was just unplugged is in the list and nowhere else.
+        null
     }
 }

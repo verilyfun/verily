@@ -767,24 +767,35 @@ async fn settle_locked(
 ///
 /// It reads the chain, because the escrow's dates and balance decide, and
 /// changes nothing. A read that fails is `rewardsUnavailable` and never a
-/// guess from the stored row.
+/// guess from the stored row. An action without a reward has nothing to read,
+/// and is [`EscrowStage::NotFunded`] like one that still waits for its money.
 pub async fn creator_escrow_status(
 	connection: &impl Read,
 	rewards: &Rewards,
 	creator_id: Uuid,
 	action_id: Uuid,
 ) -> Result<CreatorEscrow, RewardsError> {
-	let pool = owned_pool(connection, creator_id, action_id).await?;
+	let action = owned_action(connection, creator_id, action_id).await?;
+	let nothing = CreatorEscrow {
+		stage: EscrowStage::NotFunded,
+		creator_wallet: None,
+		in_escrow: 0,
+		owed: 0,
+		returning: 0,
+		token_symbol: rewards.token_symbol.to_owned(),
+		decimals: rewards.decimals,
+		returnable_from: None,
+	};
+	let Some(pool) = pool_for_action(connection, action.id).await? else {
+		return Ok(nothing);
+	};
 	let status = parse_status(&pool.status);
 	let empty = |stage| CreatorEscrow {
 		stage,
 		creator_wallet: pool.creator_wallet.clone(),
-		in_escrow: 0,
-		owed: 0,
-		returning: 0,
 		token_symbol: pool.token_symbol.clone(),
 		decimals: pool.decimals,
-		returnable_from: None,
+		..nothing.clone()
 	};
 	let open = match status {
 		Some(RewardPoolStatus::Closed) => return Ok(empty(EscrowStage::Closed)),

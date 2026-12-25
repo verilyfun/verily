@@ -135,8 +135,9 @@ pub async fn end_reward_early(
 
 /// Reads what the creator's escrow holds and what they can do about it now.
 ///
-/// The chain decides, not the stored dates, so this reads it. Anyone but the
-/// creator gets `notFound`.
+/// The chain decides, not the stored dates, so this reads it. An action without
+/// a reward is `NotFunded`, because most have none and that is no failure.
+/// Anyone but the creator gets `notFound`.
 pub async fn get_reward_escrow(
 	cx: &rpc::QueryCx,
 	action_id: String,

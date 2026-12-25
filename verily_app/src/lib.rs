@@ -12,6 +12,7 @@ mod agents;
 mod availability;
 mod chrome;
 mod editor;
+mod escrow;
 mod external;
 mod host;
 #[allow(dead_code)]
@@ -205,7 +206,8 @@ pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 			let signed_in = current.is_some();
 			shared.synchronize_session(current);
 			if signed_in {
-				if matches!(current_route, Route::SignIn(_)) {
+				// The front door is for people who aren't in yet.
+				if matches!(current_route, Route::SignIn(_) | Route::Index) {
 					navigation.replace(Route::Do);
 				}
 				route(shared, navigation)
@@ -364,7 +366,23 @@ pub extern "C" fn leptoskit_main() {
 	phone_links::listen(navigation);
 	// Mount queues the session query. Start it so the first plugin request
 	// can reach the host, which only polls us after a reply.
-	leptoskit::guest::poll();
+	run_tasks();
+}
+
+/// Runs the tasks that wait, and the ones that a screen queues as it opens.
+///
+/// `guest::poll` in LeptosKit 0.5.1 runs the tasks first and builds the view
+/// last. A query that the new view starts then waited for the next reply or
+/// touch, so a screen that a reply opened kept loading for up to 23 seconds.
+/// Later versions run those tasks themselves, and one call is enough there.
+#[cfg(all(target_arch = "wasm32", feature = "native"))]
+fn run_tasks() {
+	/// Each round starts what the one before it queued. A round without
+	/// tasks costs next to nothing.
+	const ROUNDS: usize = 4;
+	for _ in 0..ROUNDS {
+		leptoskit::guest::poll();
+	}
 }
 
 /// Android system Back and similar host signals: 1 when the router popped a
@@ -373,7 +391,10 @@ pub extern "C" fn leptoskit_main() {
 #[unsafe(no_mangle)]
 pub extern "C" fn leptoskit_system_back() -> i32 {
 	match leptoskit_router::dispatch_system_back() {
-		leptoskit_router::SystemBack::Consumed => 1,
+		leptoskit_router::SystemBack::Consumed => {
+			run_tasks();
+			1
+		}
 		leptoskit_router::SystemBack::Propagate => 0,
 	}
 }
@@ -383,7 +404,7 @@ pub extern "C" fn leptoskit_system_back() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn leptoskit_event(node: i64, kind: i32, ptr: i32, len: i32) -> i32 {
 	let handled = leptoskit::guest::dispatch(node, kind, ptr, len);
-	leptoskit::guest::poll();
+	run_tasks();
 	handled
 }
 
@@ -399,7 +420,7 @@ pub extern "C" fn leptoskit_flush() {
 #[cfg(all(target_arch = "wasm32", feature = "native"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn leptoskit_poll() {
-	leptoskit::guest::poll();
+	run_tasks();
 }
 
 /// Allocates the native runtime's event payload buffer.
@@ -446,10 +467,11 @@ mod session_tests {
 
 	#[cfg(feature = "web")]
 	#[test]
-	fn only_an_authorization_keeps_an_existing_session_on_the_sign_in_page() {
+	fn someone_signed_in_only_sees_the_sign_in_page_for_an_authorization() {
 		crate::test_runtime::install();
 		Owner::new().with(|| {
 			for (path, stay) in [
+				("/", false),
 				("/sign-in", false),
 				("/sign-in?return_to=//example.org", false),
 				(
