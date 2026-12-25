@@ -651,6 +651,7 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 					header::AUTHORIZATION,
 					format!("Bearer {}", created_app.api_key_once),
 				)
+				.header("verily-timestamp", chrono::Utc::now().timestamp())
 				.header(header::CONTENT_TYPE, "application/json")
 				.body(Body::from(
 					serde_json::json!({
@@ -1041,9 +1042,6 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 		.delete_version(&plan.object_key, &confirmed.version_id)
 		.await
 		.unwrap();
-
-	let summary = verily_backend::jobs::run_cleanup_sweeps(&db).await.unwrap();
-	assert_eq!(summary.expired_verification_requests, 0);
 }
 
 #[tokio::test]
@@ -1197,12 +1195,7 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 	// written. These bytes encode differently in each.
 	let receipt_key = "VERILY_RECEIPT_SIGNING_PRIVATE_KEY";
 	let seed = [0xfb_u8; 32];
-	let expected = verily_backend::partner_http::ReceiptSigner::from_seed(
-		"verily-ed25519-1".into(),
-		seed,
-		Vec::new(),
-	)
-	.jwks();
+	let expected = verily_backend::partner_http::ReceiptSigner::from_seed(seed, Vec::new()).jwks();
 	let mut with_key = |value: &str| {
 		b2_env.insert(receipt_key.into(), value.into());
 		verily_backend::Backend::from_env_map(
@@ -1236,13 +1229,11 @@ async fn production_backend_fails_closed_on_local_storage_and_unset_receipt_key(
 }
 
 #[tokio::test]
-async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_retention_respects_appeals()
- {
+async fn an_unlinked_app_hears_nothing_and_retention_respects_appeals() {
 	let _ = verily_app::ops::BACKEND;
 	let db = leptoskit_db::testing::sqlite().await;
 	let auth = Auth::builder(&db, Keys::single("test", [9; 32]));
 	let host = verily_backend::start(&db, auth, None, verily_backend::Options::new(&db)).unwrap();
-	let router = host.router.clone();
 
 	let creator_in = host
 		.auth
@@ -1325,43 +1316,6 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 	.await
 	.unwrap();
 
-	// Partner creates a verification request via HTTP API.
-	let req_resp = router
-		.clone()
-		.oneshot(
-			Request::post("/api/v1/verification-requests")
-				.header(
-					header::AUTHORIZATION,
-					format!("Bearer {}", created_app.api_key_once),
-				)
-				.header(header::CONTENT_TYPE, "application/json")
-				.body(Body::from(
-					serde_json::json!({
-						"actionId": saved.id,
-						"externalSubject": "member_99"
-					})
-					.to_string(),
-				))
-				.unwrap(),
-		)
-		.await
-		.unwrap();
-	assert_eq!(req_resp.status(), StatusCode::OK);
-	let req_json = read_json(req_resp).await;
-	let request_id = req_json["id"].as_str().unwrap().to_owned();
-
-	// Player starts the verification request and completes the QR proof.
-	leptoskit_rpc::server::call_as(
-		&db,
-		player_id.clone(),
-		None,
-		verily_app::ops::StartVerificationRequest {
-			request_id: request_id.clone(),
-		},
-	)
-	.await
-	.unwrap();
-
 	let qr = leptoskit_rpc::server::call_as(
 		&db,
 		creator_id.clone(),
@@ -1420,31 +1374,7 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 	.unwrap();
 	assert_eq!(outcome.status, AttemptStatus::Verified);
 
-	// Verification request was automatically stamped with a signed Ed25519 JWS receipt!
-	let receipt_resp = router
-		.clone()
-		.oneshot(
-			Request::get(format!(
-				"/api/v1/verification-requests/{request_id}/receipt"
-			))
-			.header(
-				header::AUTHORIZATION,
-				format!("Bearer {}", created_app.api_key_once),
-			)
-			.body(Body::empty())
-			.unwrap(),
-		)
-		.await
-		.unwrap();
-	assert_eq!(receipt_resp.status(), StatusCode::OK);
-	let receipt_json = read_json(receipt_resp).await;
-	assert_eq!(receipt_json["status"], "verified");
-	assert_eq!(
-		receipt_json["receipt"].as_str().unwrap().split('.').count(),
-		3
-	);
-
-	// The App hears that its request is complete, and nothing else about the attempt.
+	// The player never linked an account to this App, so it hears nothing.
 	let deliveries = leptoskit_rpc::server::call_as(
 		&db,
 		creator_id.clone(),
@@ -1455,9 +1385,7 @@ async fn attempt_verification_stamps_partner_receipt_and_queues_webhook_and_rete
 	)
 	.await
 	.unwrap();
-	assert_eq!(deliveries.len(), 1);
-	assert_eq!(deliveries[0].event_type, "verification_request.completed");
-	assert_eq!(deliveries[0].status, "pending");
+	assert_eq!(deliveries.len(), 0);
 
 	// Test pull-check sweep fails cleanly when an app has no webhook URL.
 	let no_hook_app = leptoskit_rpc::server::call_as(

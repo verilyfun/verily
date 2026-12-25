@@ -55,7 +55,9 @@ pub fn public_review_reason(code: &str) -> &'static str {
 		| "media_council_quorum_unavailable"
 		| "verification_budget_unavailable"
 		| "media_verifier_retry_exhausted" => "verifier_unavailable",
-		"media_confidence_below_threshold"
+		// A model accepted what the server's own replay did not find.
+		"local_check_not_matched"
+		| "media_confidence_below_threshold"
 		| "media_verifier_uncertain"
 		| "media_council_no_consensus" => "low_confidence",
 		_ => "needs_review",
