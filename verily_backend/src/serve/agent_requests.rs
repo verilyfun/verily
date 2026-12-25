@@ -35,6 +35,7 @@ use verily_api::DraftFunding;
 use verily_api::DraftInput;
 use verily_api::PhoneApproval;
 use verily_api::PublishOutcome;
+use verily_rewards::Rewards;
 use verily_rewards::schema::RewardPoolRow;
 use verily_shared::ActionDefinitionStatus;
 use verily_shared::RewardPoolStatus;
@@ -90,8 +91,9 @@ pub async fn get_agent_request(
 	request_id: String,
 ) -> rpc::Result<AgentRequestView> {
 	let account = me(cx.context())?;
+	let rewards = &backend(cx.context())?.rewards;
 	let row = owned_request(cx.db(), account, &request_id).await?;
-	view(&row, Utc::now())
+	full_view(cx.db(), rewards, account, &row, Utc::now()).await
 }
 
 /// Issues the challenge the phone signs. Opening a request again replaces
@@ -160,7 +162,7 @@ pub async fn confirm_agent_request(
 	if is_outdated(cx, account, &change).await? || is_locked(cx.tx(), &change).await? {
 		close(cx, &row, OUTDATED, now).await?;
 		OUTDATED.clone_into(&mut row.status);
-		return view(&row, now);
+		return full_view(cx.tx(), &backend.rewards, account, &row, now).await;
 	}
 	// Claim the request before changing anything, so two confirmations that
 	// race can't both make the change.
@@ -319,11 +321,7 @@ impl rpc::Operation for Rehearse {
 
 	async fn run(self, cx: &rpc::MutationCx) -> rpc::Result<Never> {
 		let account = me(cx.context())?;
-		if self
-			.change
-			.draft()
-			.is_some_and(|draft| !draft.is_complete())
-		{
+		if !self.change.has_every_term() {
 			return Err(rpc::Error::invalid("incompleteChange"));
 		}
 		if is_outdated(cx, account, &self.change).await? {
@@ -717,6 +715,52 @@ fn change(row: &AgentRequestRow) -> rpc::Result<AgentChange> {
 		.map_err(|_| rpc::Error::server("a stored agent request can't be read"))
 }
 
+/// One request with the reason it is outdated, when that is its reward.
+async fn full_view(
+	connection: &impl Read,
+	rewards: &Rewards,
+	account: Id<AuthAccount>,
+	row: &AgentRequestRow,
+	now: DateTime<Utc>,
+) -> rpc::Result<AgentRequestView> {
+	let mut view = view(row, now)?;
+	if view.status == AgentRequestStatus::Outdated
+		&& let Some(change) = &view.change
+	{
+		view.reward_ended = lost_its_reward(connection, rewards, account, change).await?;
+	}
+	Ok(view)
+}
+
+/// Whether `change` would publish a draft with a reward that has ended since,
+/// and the draft still waits for its creator to publish it without one.
+async fn lost_its_reward(
+	connection: &impl Read,
+	rewards: &Rewards,
+	account: Id<AuthAccount>,
+	change: &AgentChange,
+) -> rpc::Result<bool> {
+	let AgentChange::Publish {
+		action_id, draft, ..
+	} = change
+	else {
+		return Ok(false);
+	};
+	if funding(draft) != DraftFunding::Locked {
+		return Ok(false);
+	}
+	let action = match owned_action(connection, account, parse_id(action_id)?).await {
+		Ok(action) => action,
+		Err(rpc::Error::NotFound(_)) => return Ok(false),
+		Err(error) => return Err(error),
+	};
+	if action.status != name(&ActionDefinitionStatus::Draft) {
+		return Ok(false);
+	}
+	let now = catalogue::stored_draft(connection, rewards, &action).await?;
+	Ok(funding(&now) == DraftFunding::Ended)
+}
+
 fn view(row: &AgentRequestRow, now: DateTime<Utc>) -> rpc::Result<AgentRequestView> {
 	let status = match row.status.as_str() {
 		WAITING if row.expires_at <= now => AgentRequestStatus::Expired,
@@ -738,6 +782,7 @@ fn view(row: &AgentRequestRow, now: DateTime<Utc>) -> rpc::Result<AgentRequestVi
 			.outcome
 			.as_deref()
 			.and_then(|outcome| serde_json::from_value(outcome.into()).ok()),
+		reward_ended: false,
 		created_at_unix: row.created_at.timestamp(),
 		expires_at_unix: row.expires_at.timestamp(),
 	})
