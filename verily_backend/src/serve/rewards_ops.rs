@@ -8,6 +8,7 @@ use solana_kit_associated_token_account::AssociatedTokenSeeds;
 use solana_kit_associated_token_account::TOKEN_PROGRAM;
 use verily_api::FundingPlanView;
 use verily_api::RewardAmount;
+use verily_api::RewardEscrowMismatch;
 use verily_api::RewardEscrowStage;
 use verily_api::RewardEscrowView;
 use verily_api::RewardPoolStatusView;
@@ -133,6 +134,9 @@ pub async fn confirm_reward_funding(
 /// again returns the transaction again while the escrow still runs, for a
 /// creator who did not sign the first one, and never moves the stored window.
 /// Once the escrow has ended there is nothing left to sign: `poolEnded`.
+///
+/// A draft whose wallet opened an escrow that doesn't match it can end that one
+/// here too. That stores nothing: the plan has the escrow's own dates.
 pub async fn end_reward_early(
 	cx: &rpc::MutationCx,
 	action_id: String,
@@ -149,7 +153,9 @@ pub async fn end_reward_early(
 /// Reads what the creator's escrow holds and what they can do about it now.
 ///
 /// The chain decides, not the stored dates, so this reads it. An action without
-/// a reward is `NotFunded`, because most have none and that is no failure.
+/// a reward is `NotFunded`, because most have none and that is no failure. So is
+/// one that waits for its escrow, unless the one that came doesn't match it:
+/// `mismatch` is set then, and the same operations give the money back.
 /// Anyone but the creator gets `notFound`.
 pub async fn get_reward_escrow(
 	cx: &rpc::QueryCx,
@@ -163,9 +169,15 @@ pub async fn get_reward_escrow(
 		store::creator_escrow_status(cx.db(), &backend.rewards, creator.uuid(), action_uuid)
 			.await
 			.map_err(into_rpc)?;
+	// Atoms of another token would read as an amount of the reward's.
+	let other_token = escrow.mismatch.is_some_and(|mismatch| mismatch.other_token);
 	let amount = |atoms| RewardAmount {
 		atoms,
-		label: amount_label(atoms, escrow.decimals, &escrow.token_symbol),
+		label: if other_token {
+			String::new()
+		} else {
+			amount_label(atoms, escrow.decimals, &escrow.token_symbol)
+		},
 	};
 	Ok(RewardEscrowView {
 		stage: match escrow.stage {
@@ -182,6 +194,10 @@ pub async fn get_reward_escrow(
 		returning: amount(escrow.returning),
 		returnable_from_unix: escrow.returnable_from.map(|from| from.timestamp()),
 		creator_wallet: escrow.creator_wallet,
+		mismatch: escrow.mismatch.map(|mismatch| RewardEscrowMismatch {
+			other_token: mismatch.other_token,
+			refund_delay_days: mismatch.refund_delay_days,
+		}),
 	})
 }
 
@@ -189,7 +205,8 @@ pub async fn get_reward_escrow(
 /// what is left, once the program would allow it.
 ///
 /// The pool stays as it is until [`confirm_reward_close`] reads the closed
-/// escrow from the chain, so a creator who never signs can ask again.
+/// escrow from the chain, so a creator who never signs can ask again. For an
+/// escrow that didn't match its draft, [`confirm_reward_funding`] does that.
 pub async fn prepare_reward_close(
 	cx: &rpc::MutationCx,
 	action_id: String,

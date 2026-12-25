@@ -5,6 +5,9 @@
 //! needs the wallet that funded it, and a signature proves nothing, so the
 //! card only believes what the server reads afterwards. Until it has read the
 //! chain again, it never offers to sign a second time.
+//!
+//! A draft shows the same card for an escrow that can't fund its reward, until
+//! the money is out of it.
 
 use std::time::Duration;
 
@@ -38,6 +41,7 @@ use crate::l10n::use_l10n;
 use crate::model::RewardEscrowStage as Stage;
 use crate::model::RewardEscrowView;
 use crate::ops::ConfirmRewardClose;
+use crate::ops::ConfirmRewardFunding;
 use crate::ops::GetAction;
 use crate::ops::GetDraft;
 use crate::ops::GetRewardEscrow;
@@ -66,6 +70,9 @@ trait Outside: Clone + Send + Sync + 'static {
 	fn has_wallet(&self) -> bool;
 	fn escrow(&self) -> EscrowScope;
 	async fn confirm_close(&self, action_id: &str) -> Result<(), FnError>;
+	/// Asks the server to look at the draft's funding again. Once an escrow that
+	/// didn't match is gone, that gives the draft back.
+	async fn confirm_funding(&self, action_id: &str) -> Result<(), FnError>;
 	/// `Ok` when the wallet sent the step, or may have.
 	async fn sign(
 		&self,
@@ -93,6 +100,15 @@ impl Outside for Live {
 	async fn confirm_close(&self, action_id: &str) -> Result<(), FnError> {
 		call(ConfirmRewardClose {
 			action_id: action_id.to_owned(),
+		})
+		.await
+		.map(drop)
+	}
+
+	async fn confirm_funding(&self, action_id: &str) -> Result<(), FnError> {
+		call(ConfirmRewardFunding {
+			action_id: action_id.to_owned(),
+			funding_signature: String::new(),
 		})
 		.await
 		.map(drop)
@@ -153,11 +169,21 @@ enum Progress {
 	Unsettled(EscrowStep),
 }
 
+/// Which escrow a page shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+	/// The one that funds the reward, on the action's page.
+	Reward,
+	/// One that can't, on the draft that waits until the money is out of it.
+	Mismatch,
+}
+
 /// Takes a step and follows it. It outlives the screen: leaving the page
 /// neither stops a check nor brings back a button.
 #[derive(Clone)]
 struct Steps<O> {
 	outside: O,
+	shown: Shown,
 	action_id: String,
 	client: QueryClient,
 	l10n: L10n,
@@ -178,6 +204,18 @@ impl<O: Outside> Steps<O> {
 		let steps = self.clone();
 		let funded_by = funded_by.to_owned();
 		Executor::spawn_local(async move {
+			// By now the escrow may match, and then this would end a good reward.
+			if steps.shown == Shown::Mismatch {
+				match steps.view().await {
+					Ok(view) if view.mismatch.is_some() => {}
+					Ok(view) if view.stage == Stage::NotFunded => return steps.settle(step).await,
+					Ok(_) => return steps.stop(Progress::Idle, None),
+					Err(_) => {
+						let why = steps.l10n.escrow_unavailable().to_owned();
+						return steps.stop(Progress::Idle, Some(why));
+					}
+				}
+			}
 			let signed = steps.outside.sign(step, &steps.action_id, &funded_by).await;
 			let fault = match signed {
 				Ok(()) => return steps.settle(step).await,
@@ -242,6 +280,14 @@ impl<O: Outside> Steps<O> {
 				}
 				let _ = self.view().await;
 				Seen::Done
+			}
+			// The escrow that didn't match is gone, or matches after all. The
+			// server decides which when it looks at the draft's funding again.
+			Stage::NotFunded if self.shown == Shown::Mismatch => {
+				match self.outside.confirm_funding(&self.action_id).await {
+					Ok(()) => Seen::Done,
+					Err(_) => Seen::Unread,
+				}
 			}
 			Stage::Ended | Stage::Returnable if step == EscrowStep::End => Seen::Done,
 			_ => Seen::NotYet,
@@ -322,6 +368,7 @@ fn short(address: &str) -> String {
 #[derive(Clone, Copy)]
 pub(crate) struct CardState {
 	asking: RwSignal<bool>,
+	followed: RwSignal<bool>,
 	status: FocusRequest,
 	question: FocusRequest,
 	end: FocusRequest,
@@ -331,10 +378,23 @@ impl CardState {
 	pub(crate) fn new(action_id: &str) -> Self {
 		Self {
 			asking: remember_keyed(action_id, || false),
+			followed: remember_keyed(action_id, || false),
 			status: FocusRequest::new(),
 			question: FocusRequest::new(),
 			end: FocusRequest::new(),
 		}
+	}
+
+	/// Moves focus from the button of a step to what becomes of that step.
+	fn follow(self) {
+		self.followed.set(true);
+		self.status.request();
+	}
+
+	/// Whether focus went to the card's status, so that it has to go somewhere
+	/// else when the card leaves.
+	pub(crate) fn was_followed(self) -> bool {
+		self.followed.get_untracked()
 	}
 }
 
@@ -349,11 +409,18 @@ pub(crate) fn card(
 	expected: bool,
 	seed: i64,
 ) -> Option<Element> {
-	show(Live, state, action_id, expected, seed)
+	show(Live, Shown::Reward, state, action_id, expected, seed)
+}
+
+/// The same card for a draft whose wallet opened an escrow that can't fund it:
+/// what's in there, and the steps that give it back. Nothing for any other.
+pub(crate) fn mismatch_card(state: CardState, action_id: &str, seed: i64) -> Option<Element> {
+	show(Live, Shown::Mismatch, state, action_id, true, seed)
 }
 
 fn show<O: Outside>(
 	outside: O,
+	shown: Shown,
 	state: CardState,
 	action_id: &str,
 	expected: bool,
@@ -362,6 +429,7 @@ fn show<O: Outside>(
 	let l10n = use_l10n();
 	let steps = Steps {
 		outside,
+		shown,
 		action_id: action_id.to_owned(),
 		client: use_query_client(),
 		l10n,
@@ -376,8 +444,12 @@ fn show<O: Outside>(
 	});
 	// A failed read must not hide a step that is still being followed.
 	let following = steps.progress.get() != Progress::Idle;
+	let belongs = |view: &RewardEscrowView| match shown {
+		Shown::Reward => view.stage != Stage::NotFunded && view.mismatch.is_none(),
+		Shown::Mismatch => view.mismatch.is_some() || following,
+	};
 	let view = match escrow.result() {
-		Some(Ok(view)) if view.stage == Stage::NotFunded => return None,
+		Some(Ok(view)) if !belongs(&view) => return None,
 		Some(Ok(view)) => Some(view),
 		None | Some(Err(_)) if following => None,
 		None => {
@@ -424,26 +496,27 @@ fn show<O: Outside>(
 	};
 	let amounts = view.as_ref().and_then(|view| amounts(view, &l10n));
 	let controls = controls(&steps, view, state, seed);
-	Some(
-		chrome::RoleCard(
-			Role::Reward,
-			seed,
-			Fragment::new()
-				.with(chrome::Title(l10n.escrow_title()))
-				.with(
-					View()
-						.test_id("escrow-status")
-						.role(AriaRole::Status)
-						.focus_on(state.status)
-						.class("gap-1")
-						.children(lines.into_iter().map(chrome::Body)),
-				)
-				.with(amounts)
-				.with(controls),
+	let content = Fragment::new()
+		.with(chrome::Title(match shown {
+			Shown::Reward => l10n.escrow_title(),
+			Shown::Mismatch => l10n.escrow_mismatch_title(),
+		}))
+		.with(
+			View()
+				.test_id("escrow-status")
+				.role(AriaRole::Status)
+				.focus_on(state.status)
+				.class("gap-1")
+				.children(lines.into_iter().map(chrome::Body)),
 		)
-		.test_id("escrow")
-		.class("max-sm:p-3"),
-	)
+		.with(amounts)
+		.with(controls);
+	let sheet = match shown {
+		Shown::Reward => chrome::RoleCard(Role::Reward, seed, content).class("max-sm:p-3"),
+		// The draft's own reward card is around it, and has the same colour.
+		Shown::Mismatch => View().class(theme::STACK).children(content),
+	};
+	Some(sheet.test_id("escrow"))
 }
 
 /// Where the reward stands, in whole sentences.
@@ -452,6 +525,18 @@ fn stands(view: &RewardEscrowView, stopped: bool, now: Timestamp, l10n: &L10n) -
 		.returnable_from_unix
 		.and_then(|from| Timestamp::from_timestamp(from, 0))
 		.map(|from| availability::date(from, now, l10n));
+	if view.mismatch.is_some() {
+		let line = match (view.stage, from) {
+			(Stage::Running, Some(from)) => l10n.escrow_mismatch_running(&from),
+			(Stage::Ended, Some(from)) => l10n.escrow_mismatch_ended(&from),
+			(Stage::Returnable, _) if view.in_escrow.atoms > 0 => {
+				l10n.escrow_mismatch_returnable().to_owned()
+			}
+			(Stage::Returnable, _) => l10n.escrow_mismatch_empty().to_owned(),
+			_ => return Vec::new(),
+		};
+		return vec![line];
+	}
 	let take_back_from = from.as_deref().map(|from| l10n.escrow_take_back_from(from));
 	let mut lines = Vec::new();
 	match view.stage {
@@ -482,18 +567,27 @@ fn stands(view: &RewardEscrowView, stopped: bool, now: Timestamp, l10n: &L10n) -
 	lines
 }
 
-/// What the escrow holds while people can still be paid from it.
+/// What the escrow holds while people can still be paid from it, or what is in
+/// one that pays nobody.
 fn amounts(view: &RewardEscrowView, l10n: &L10n) -> Option<Element> {
 	let waiting = matches!(
 		view.stage,
 		Stage::Running | Stage::EndUnsigned | Stage::Ended
 	);
-	waiting.then(|| {
-		let lines = [
+	let lines = match &view.mismatch {
+		Some(_) if view.in_escrow.atoms == 0 => Vec::new(),
+		Some(mismatch) if mismatch.other_token => {
+			vec![l10n.escrow_mismatch_other_token().to_owned()]
+		}
+		Some(_) => vec![l10n.reward_in_escrow(&view.in_escrow.label)],
+		None if waiting => vec![
 			l10n.reward_in_escrow(&view.in_escrow.label),
 			l10n.escrow_owed(&view.owed.label),
 			l10n.escrow_returning(&view.returning.label),
-		];
+		],
+		None => Vec::new(),
+	};
+	(!lines.is_empty()).then(|| {
 		View()
 			.test_id("escrow-amounts")
 			.role(AriaRole::List)
@@ -529,7 +623,7 @@ fn controls<O: Outside>(
 			return Some(button(
 				l10n.action_app_check_again().to_owned(),
 				Box::new(move || {
-					state.status.request();
+					state.follow();
 					steps.check(step);
 				}),
 			));
@@ -541,7 +635,7 @@ fn controls<O: Outside>(
 		let steps = steps.clone();
 		let funded_by = funded_by.clone();
 		Box::new(move || {
-			state.status.request();
+			state.follow();
 			steps.take(step, &funded_by);
 		})
 	};
@@ -556,19 +650,30 @@ fn controls<O: Outside>(
 			let terms = use_rpc_query(move || GetDraft {
 				action_id: id.clone(),
 			});
+			let (early, confirmed) = match view.mismatch {
+				Some(_) => (
+					l10n.escrow_mismatch_end(),
+					l10n.escrow_mismatch_end_confirm(),
+				),
+				None => (l10n.escrow_end_early(), l10n.escrow_end_confirm()),
+			};
 			if !state.asking.get() {
 				let open = move || {
 					state.asking.set(true);
 					state.question.request();
 				};
-				return Some(
-					button(l10n.escrow_end_early().to_owned(), Box::new(open)).focus_on(state.end),
-				);
+				return Some(button(early.to_owned(), Box::new(open)).focus_on(state.end));
 			}
-			let days = terms
-				.data()
-				.and_then(|draft| draft.schedule)
-				.map(|terms| terms.refund_delay_days);
+			let question = match view.mismatch {
+				Some(mismatch) => mismatch_question(mismatch.refund_delay_days, &l10n),
+				None => question(
+					terms
+						.data()
+						.and_then(|draft| draft.schedule)
+						.map(|terms| terms.refund_delay_days),
+					&l10n,
+				),
+			};
 			let end = sign(EscrowStep::End);
 			let confirm = move || {
 				state.asking.set(false);
@@ -579,13 +684,10 @@ fn controls<O: Outside>(
 				state.end.request();
 			};
 			Some(
-				question(days, &l10n).focus_on(state.question).child(
+				question.focus_on(state.question).child(
 					View()
 						.class(theme::ROW)
-						.child(button(
-							l10n.escrow_end_confirm().to_owned(),
-							Box::new(confirm),
-						))
+						.child(button(confirmed.to_owned(), Box::new(confirm)))
 						.child(button(l10n.escrow_end_keep().to_owned(), Box::new(keep))),
 				),
 			)
@@ -595,10 +697,12 @@ fn controls<O: Outside>(
 			sign(EscrowStep::End),
 		)),
 		Stage::Returnable => {
-			let label = if view.in_escrow.atoms > 0 {
-				l10n.escrow_take_back(&view.returning.label)
-			} else {
+			let label = if view.in_escrow.atoms == 0 {
 				l10n.escrow_close().to_owned()
+			} else if view.mismatch.is_some_and(|mismatch| mismatch.other_token) {
+				l10n.escrow_mismatch_take_back().to_owned()
+			} else {
+				l10n.escrow_take_back(&view.returning.label)
 			};
 			Some(button(label, sign(EscrowStep::TakeBack)))
 		}
@@ -612,18 +716,37 @@ fn question(days: Option<i64>, l10n: &L10n) -> Element {
 		Some(days) if days > 0 => l10n.escrow_end_rest(days),
 		_ => l10n.escrow_end_rest_later().to_owned(),
 	};
-	let effects = [
-		l10n.escrow_end_new_proof().to_owned(),
-		l10n.escrow_end_old_proof().to_owned(),
-		rest,
-		l10n.escrow_end_final().to_owned(),
-	];
+	asked(
+		l10n.escrow_end_question(),
+		vec![
+			l10n.escrow_end_new_proof().to_owned(),
+			l10n.escrow_end_old_proof().to_owned(),
+			rest,
+			l10n.escrow_end_final().to_owned(),
+		],
+	)
+}
+
+/// The same for an escrow that never matched. Only its creator has anything in
+/// it, and nothing ends unless their wallet says so.
+fn mismatch_question(days: i64, l10n: &L10n) -> Element {
+	asked(
+		l10n.escrow_mismatch_end_question(),
+		vec![
+			l10n.escrow_mismatch_end_nobody().to_owned(),
+			l10n.escrow_mismatch_end_rest(days),
+			l10n.escrow_mismatch_end_final().to_owned(),
+		],
+	)
+}
+
+fn asked(question: &'static str, effects: Vec<String>) -> Element {
 	View()
 		.test_id("escrow-question")
 		.role(AriaRole::Group)
-		.aria_label(l10n.escrow_end_question())
+		.aria_label(question)
 		.class(theme::STACK)
-		.child(chrome::Title(l10n.escrow_end_question()))
+		.child(chrome::Title(question))
 		.child(
 			View().role(AriaRole::List).class("gap-1").children(
 				effects
@@ -655,6 +778,7 @@ mod tests {
 	use crate::model::DraftInput;
 	use crate::model::DraftSchedule;
 	use crate::model::RewardAmount;
+	use crate::model::RewardEscrowMismatch;
 	use crate::test_runtime;
 
 	const WALLET: &str = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
@@ -673,6 +797,8 @@ mod tests {
 		stage: Stage,
 		/// Nothing was left when the reward ended.
 		all_paid: bool,
+		/// It holds an escrow that doesn't match its draft.
+		mismatch: Option<RewardEscrowMismatch>,
 		/// What the wallet or the server says to each signature asked for.
 		signs: VecDeque<Result<(), StepFault>>,
 		/// The step on its way, and the reads until it is final.
@@ -689,6 +815,8 @@ mod tests {
 		waiting: Option<Waker>,
 		signed: Vec<(EscrowStep, String)>,
 		confirmed: usize,
+		/// How often the draft's funding was looked at again.
+		released: usize,
 		reads: usize,
 	}
 
@@ -698,6 +826,7 @@ mod tests {
 				wallet: true,
 				stage,
 				all_paid: false,
+				mismatch: None,
 				signs: VecDeque::new(),
 				sent: None,
 				lag: 0,
@@ -709,8 +838,26 @@ mod tests {
 				waiting: None,
 				signed: Vec::new(),
 				confirmed: 0,
+				released: 0,
 				reads: 0,
 			}
+		}
+
+		/// A draft whose escrow can't fund it, and pays out 5 days after its end.
+		fn mismatched(stage: Stage, other_token: bool) -> Self {
+			Self {
+				mismatch: Some(RewardEscrowMismatch {
+					other_token,
+					refund_delay_days: 5,
+				}),
+				..Self::at(stage)
+			}
+		}
+
+		/// What another device or the chain did to it since.
+		fn gone(&mut self, stage: Stage) {
+			self.mismatch = None;
+			self.stage = stage;
 		}
 
 		fn read(&mut self) -> Result<RewardEscrowView, FnError> {
@@ -723,16 +870,37 @@ mod tests {
 				&& !self.dropped
 			{
 				if self.lag == 0 {
-					self.stage = match step {
-						EscrowStep::End => Stage::Ended,
-						EscrowStep::TakeBack => Stage::ClosedOnChain,
-					};
+					match step {
+						EscrowStep::End => self.stage = Stage::Ended,
+						EscrowStep::TakeBack if self.mismatch.is_some() => {
+							self.gone(Stage::NotFunded);
+						}
+						EscrowStep::TakeBack => self.stage = Stage::ClosedOnChain,
+					}
 					self.sent = None;
 				} else {
 					self.lag -= 1;
 				}
 			}
-			Ok(view(self.stage, self.all_paid))
+			let mut view = view(self.stage, self.all_paid);
+			if let Some(mismatch) = &self.mismatch {
+				view.returning = view.in_escrow.clone();
+				view.owed = amount(0);
+				if mismatch.other_token {
+					for amount in [&mut view.in_escrow, &mut view.owed, &mut view.returning] {
+						amount.label.clear();
+					}
+				}
+			}
+			view.mismatch = self.mismatch.clone();
+			Ok(view)
+		}
+	}
+
+	fn amount(atoms: i64) -> RewardAmount {
+		RewardAmount {
+			atoms: atoms * 1_000_000,
+			label: format!("{atoms} USDC"),
 		}
 	}
 
@@ -741,10 +909,6 @@ mod tests {
 	}
 
 	fn view(stage: Stage, all_paid: bool) -> RewardEscrowView {
-		let amount = |atoms: i64| RewardAmount {
-			atoms: atoms * 1_000_000,
-			label: format!("{atoms} USDC"),
-		};
 		let (in_escrow, owed) = match stage {
 			Stage::Running | Stage::EndUnsigned | Stage::Ended => (40, 4),
 			Stage::Returnable if !all_paid => (36, 0),
@@ -758,6 +922,7 @@ mod tests {
 			// 3 January 2999, 09:00 UTC.
 			returnable_from_unix: (owed > 0).then_some(32_472_349_200),
 			creator_wallet: Some(WALLET.into()),
+			mismatch: None,
 		}
 	}
 
@@ -804,6 +969,13 @@ mod tests {
 			answer
 		}
 
+		async fn confirm_funding(&self, action_id: &str) -> Result<(), FnError> {
+			assert_eq!(action_id, "river");
+			let mut world = self.world();
+			world.released += 1;
+			world.confirms.pop_front().unwrap_or(Ok(()))
+		}
+
 		async fn sign(
 			&self,
 			step: EscrowStep,
@@ -822,7 +994,7 @@ mod tests {
 						| StepFault::Refused(_)
 				)
 			);
-			if reached_server && step == EscrowStep::End {
+			if reached_server && step == EscrowStep::End && world.mismatch.is_none() {
 				world.stage = Stage::EndUnsigned;
 			}
 			if answer.is_ok() {
@@ -849,6 +1021,7 @@ mod tests {
 	struct Session {
 		shared: crate::Shared,
 		fake: Fake,
+		shown: Shown,
 	}
 
 	impl Session {
@@ -856,6 +1029,11 @@ mod tests {
 			test_runtime::install();
 			let session = Self {
 				shared: crate::Shared::new(),
+				shown: if world.mismatch.is_some() {
+					Shown::Mismatch
+				} else {
+					Shown::Reward
+				},
 				fake: Fake(Arc::new(Mutex::new(world))),
 			};
 			Owner::new().with(|| {
@@ -883,6 +1061,7 @@ mod tests {
 			let owner = Owner::new();
 			let shared = self.shared.clone();
 			let fake = self.fake.clone();
+			let shown = self.shown;
 			let state = ScreenState::new();
 			let draw = Arc::new(move || {
 				owner.cleanup();
@@ -890,7 +1069,8 @@ mod tests {
 					shared.provide();
 					state.provide();
 					// The page's build ends before its regions are built.
-					let mut page = defer_regions_scope(|| state.build(|| page(fake.clone())));
+					let mut page =
+						defer_regions_scope(|| state.build(|| page(fake.clone(), shown)));
 					page.expand_regions();
 					page
 				})
@@ -914,13 +1094,13 @@ mod tests {
 	}
 
 	/// The card in a region, where the action page has it.
-	fn page(fake: Fake) -> Element {
+	fn page(fake: Fake, shown: Shown) -> Element {
 		let state = CardState::new("river");
 		View().class(theme::COLUMN).child(
 			For(
 				|| vec!["river"],
 				|id| *id,
-				move |id| View().children(show(fake.clone(), state, id, true, 7)),
+				move |id| View().children(show(fake.clone(), shown, state, id, true, 7)),
 			)
 			.class(theme::COLUMN),
 		)
@@ -1172,6 +1352,7 @@ mod tests {
 			// The handler of a button the first tap has already used.
 			let steps = Steps {
 				outside: fake.clone(),
+				shown: Shown::Reward,
 				action_id: "river".into(),
 				client: QueryClient::new(),
 				l10n: L10n::new(&[]),
@@ -1479,6 +1660,257 @@ mod tests {
 			let (ui, fake) = open(World::at(stage));
 			status(&ui, words);
 			assert_eq!(fake.signatures(), 0);
+		}
+	}
+
+	const MISMATCH: &str = "Get your money back";
+	const MISMATCH_RUNNING: &str = "Nobody can earn what's in this escrow. You can take the \
+	                                money back from 3 January 2999, 09:00 UTC, or sooner if you \
+	                                end the escrow early. It doesn't come back by itself.";
+	const MISMATCH_ENDED: &str = "This escrow has ended. You can take the money back from 3 \
+	                              January 2999, 09:00 UTC. It doesn't come back by itself.";
+	const MISMATCH_RETURNABLE: &str =
+		"You can take the money back now. It doesn't come back by itself.";
+	const MISMATCH_EMPTY: &str = "This escrow is empty. Closing it returns the small SOL deposit \
+	                              your wallet paid to open it.";
+	const OTHER_TOKEN: &str = "There's money in this escrow, in another token than this reward \
+	                           pays, so we can't show how much.";
+	const END_ESCROW: &str = "End this escrow early";
+	const TAKE_BACK_ALL: &str = "Take back the money";
+
+	/// Nobody earned anything from it, whatever its stage.
+	fn assert_only_the_creators(ui: &WidgetTester) {
+		let tree = ui.tree().to_lowercase();
+		for wrong in [
+			"proof",
+			"owed",
+			"paid out",
+			"earned",
+			"this reward is",
+			"usdc · left",
+		] {
+			assert!(!tree.contains(wrong), "{wrong:?} in:\n{tree}");
+		}
+	}
+
+	#[test]
+	fn an_escrow_that_does_not_match_says_what_is_in_it_and_offers_its_one_step() {
+		for other_token in [false, true] {
+			let amount = if other_token {
+				OTHER_TOKEN
+			} else {
+				"40 USDC · in escrow"
+			};
+			let rest = if other_token {
+				OTHER_TOKEN
+			} else {
+				"36 USDC · in escrow"
+			};
+			let take_back = if other_token {
+				TAKE_BACK_ALL
+			} else {
+				TAKE_BACK
+			};
+			for (stage, all_paid, words, amount, step) in [
+				(
+					Stage::Running,
+					false,
+					MISMATCH_RUNNING,
+					Some(amount),
+					Some(END_ESCROW),
+				),
+				(Stage::Ended, false, MISMATCH_ENDED, Some(amount), None),
+				(
+					Stage::Returnable,
+					false,
+					MISMATCH_RETURNABLE,
+					Some(rest),
+					Some(take_back),
+				),
+				(
+					Stage::Returnable,
+					true,
+					MISMATCH_EMPTY,
+					None,
+					Some("Close the escrow"),
+				),
+			] {
+				for wallet in [true, false] {
+					let (mut ui, fake) = open(World {
+						all_paid,
+						wallet,
+						..World::mismatched(stage, other_token)
+					});
+					for width in [320.0, 390.0, 1200.0] {
+						ui.resize(width, 1400.0).unwrap();
+						ui.pump();
+						ui.find(&Finder::text(MISMATCH)).unwrap();
+						status(&ui, &[words]);
+						let shown = step.filter(|_| wallet);
+						assert_eq!(
+							buttons(&ui).len(),
+							usize::from(shown.is_some()),
+							"{stage:?}"
+						);
+						if let Some(step) = shown {
+							let frame = ui.find(&button(step)).unwrap().frame;
+							assert!(frame.height >= 44.0 && frame.x >= 16.0, "{frame:?}");
+							assert!(frame.x + frame.width <= width - 16.0, "{frame:?}");
+						}
+					}
+					let amounts = ui.find_all(&Finder::test_id("escrow-amounts"));
+					assert_eq!(amounts.len(), usize::from(amount.is_some()), "{stage:?}");
+					if let Some(amount) = amount {
+						ui.find(&Finder::text(amount)).unwrap();
+					}
+					assert_eq!(ui.tree().contains("7xKX…gAsU"), !wallet);
+					assert!(!other_token || !ui.tree().contains("USDC"), "{}", ui.tree());
+					assert_only_the_creators(&ui);
+					assert_eq!(fake.signatures(), 0);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn the_question_before_ending_it_says_only_what_is_true_of_it() {
+		let (mut ui, fake) = open(World::mismatched(Stage::Running, false));
+		press(&mut ui, END_ESCROW);
+		let mut above = 0.0;
+		for line in [
+			"End this escrow early?",
+			"Nobody can earn from it, so nobody loses anything.",
+			// The escrow's own days. The draft here says 7.
+			"You can take the money back 5 days after it ends.",
+			"You can't undo this once you've approved it in your wallet.",
+		] {
+			let frame = ui.find(&Finder::text(line)).unwrap().frame;
+			assert!(frame.y >= above, "{line}");
+			above = frame.y + frame.height;
+		}
+		assert_only_the_creators(&ui);
+		let question = ui.find(&Finder::test_id("escrow-question")).unwrap();
+		assert!(question.props.focus_request.is_some());
+		assert_eq!(fake.signatures(), 0, "the question ends nothing");
+		press(&mut ui, "Keep it running");
+		assert_eq!(fake.signatures(), 0);
+		let end = ui.find(&button(END_ESCROW)).unwrap();
+		assert!(end.props.focus_request > question.props.focus_request);
+
+		press(&mut ui, END_ESCROW);
+		press(&mut ui, "End the escrow");
+		assert_eq!(fake.world().signed, [(EscrowStep::End, WALLET.to_owned())]);
+		status(&ui, &[MISMATCH_ENDED]);
+		let region = ui.find(&Finder::test_id("escrow-status")).unwrap();
+		assert!(region.props.focus_request > end.props.focus_request);
+		assert_eq!(fake.world().released, 0, "the money is still in it");
+	}
+
+	#[test]
+	fn declining_leaves_an_escrow_that_does_not_match_as_it_was() {
+		let declined = "You declined in your wallet. Nothing was sent.";
+		for (stage, words) in [
+			(Stage::Running, MISMATCH_RUNNING),
+			(Stage::Returnable, MISMATCH_RETURNABLE),
+		] {
+			let mut world = World::mismatched(stage, false);
+			world
+				.signs
+				.push_back(Err(StepFault::Unsent(LinkFault::Cancelled)));
+			let (mut ui, fake) = open(world);
+			let take = |ui: &mut WidgetTester| {
+				if stage == Stage::Running {
+					press(ui, END_ESCROW);
+					press(ui, "End the escrow");
+				} else {
+					press(ui, TAKE_BACK);
+				}
+			};
+			take(&mut ui);
+			status(&ui, &[declined, words]);
+			assert_eq!(fake.world().released, 0);
+			take(&mut ui);
+			assert_eq!(fake.signatures(), 2);
+			assert!(!ui.tree().contains(declined));
+		}
+	}
+
+	#[test]
+	fn the_draft_is_given_back_once_the_chain_shows_that_the_money_is_out() {
+		let mut world = World::mismatched(Stage::Returnable, false);
+		world.lag = 5;
+		world.held = true;
+		// The first answer gets lost, so the draft is asked about again.
+		world.confirms.push_back(Err(refused("network")));
+		let (mut ui, fake) = open(world);
+		press(&mut ui, TAKE_BACK);
+		status(&ui, &[CHECKING]);
+		assert!(buttons(&ui).is_empty(), "never a second signature");
+		assert_eq!(fake.world().released, 0);
+
+		fake.release();
+		turn(&mut ui);
+		assert_eq!((fake.signatures(), fake.world().released), (1, 2));
+		// The draft says the rest.
+		assert!(ui.find_all(&Finder::test_id("escrow")).is_empty());
+	}
+
+	#[test]
+	fn a_page_that_is_out_of_date_never_ends_or_closes_a_good_reward() {
+		for (stage, released) in [
+			// It matches after all, and somebody has checked since.
+			(Stage::Running, 0),
+			// Nobody has, or another device took the money back.
+			(Stage::NotFunded, 1),
+		] {
+			for shown in [Stage::Running, Stage::Returnable] {
+				let (mut ui, fake) = open(World::mismatched(shown, false));
+				if shown == Stage::Running {
+					press(&mut ui, END_ESCROW);
+				}
+				fake.world().gone(stage);
+				press(
+					&mut ui,
+					if shown == Stage::Running {
+						"End the escrow"
+					} else {
+						TAKE_BACK
+					},
+				);
+				assert_eq!(fake.signatures(), 0, "{shown:?} and then {stage:?}");
+				assert_eq!(fake.world().released, released);
+				assert!(ui.find_all(&Finder::test_id("escrow")).is_empty());
+			}
+		}
+
+		// If it can't tell, it doesn't ask the wallet either.
+		let (mut ui, fake) = open(World::mismatched(Stage::Returnable, false));
+		fake.world().unreadable = 1;
+		press(&mut ui, TAKE_BACK);
+		assert_eq!(fake.signatures(), 0);
+		ui.find(&button(TAKE_BACK)).unwrap();
+		status(
+			&ui,
+			&[
+				"We can't reach the escrow right now. Nothing was sent. Try again in a moment.",
+				MISMATCH_RETURNABLE,
+			],
+		);
+	}
+
+	#[test]
+	fn each_page_shows_only_its_own_kind_of_escrow() {
+		for (world, shown) in [
+			(World::mismatched(Stage::Running, false), Shown::Reward),
+			(World::at(Stage::Running), Shown::Mismatch),
+			(World::at(Stage::NotFunded), Shown::Mismatch),
+		] {
+			let session = Session {
+				shown,
+				..Session::new(world)
+			};
+			let ui = session.open();
+			assert!(ui.find_all(&Finder::test_id("escrow")).is_empty());
 		}
 	}
 

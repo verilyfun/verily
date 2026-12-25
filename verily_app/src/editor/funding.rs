@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use leptoskit::native::Live;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::FocusRequest;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
@@ -26,6 +27,7 @@ use leptoskit::rpc::client::call;
 use super::schedule::Schedule;
 use super::status;
 use crate::chrome;
+use crate::escrow;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::DraftFunding;
@@ -100,6 +102,10 @@ pub(super) struct Funding {
 	notice: RwSignal<Option<&'static str>>,
 	/// The editor's own notice, by its buttons. It can ask for the funding.
 	editor: RwSignal<String>,
+	/// The card for an escrow that isn't this reward's, and where focus goes when
+	/// that card leaves.
+	card: escrow::CardState,
+	status: FocusRequest,
 	l10n: L10n,
 }
 
@@ -113,6 +119,8 @@ impl Funding {
 			tries: remember_keyed(key, || 0),
 			notice: remember_keyed(key, || None),
 			editor,
+			card: escrow::CardState::new(key),
+			status: FocusRequest::new(),
 			l10n: use_l10n(),
 		}
 	}
@@ -125,12 +133,26 @@ impl Funding {
 		self.progress.get() == Progress::Mismatch
 	}
 
-	/// Checks a draft that was already waiting for its escrow when it opened.
+	/// Checks a draft that was already waiting for its escrow when it opened, and
+	/// lets go of an escrow that didn't match once the draft no longer waits.
 	pub fn resume(&self, action_id: &str) {
-		if self.schedule.funding.get() == DraftFunding::AwaitingFunding
-			&& self.progress.get() == Progress::Unknown
-		{
-			self.check(action_id);
+		match (self.schedule.funding.get(), self.progress.get()) {
+			(DraftFunding::AwaitingFunding, Progress::Unknown) => self.check(action_id),
+			(DraftFunding::AwaitingFunding, _) => {}
+			(funding, Progress::Mismatch) => {
+				// Funded instead, it matched after all, and the page says so.
+				let gone = funding == DraftFunding::Editable;
+				self.notice
+					.set(gone.then(|| self.l10n.funding_mismatch_gone()));
+				self.progress.set(Progress::Idle);
+				if self.editor.get_untracked() == self.l10n.editor_escrow_mismatch() {
+					self.editor.set(String::new());
+				}
+				if self.card.was_followed() {
+					self.status.request();
+				}
+			}
+			_ => {}
 		}
 	}
 
@@ -323,6 +345,10 @@ impl Funding {
 				};
 			notice.into_iter().chain(checking).collect()
 		};
+		let card = draft
+			.as_ref()
+			.filter(|_| progress == Progress::Mismatch)
+			.and_then(|(action_id, _)| escrow::mismatch_card(self.card, action_id, 226));
 		let unfunded = rewarded && !self.schedule.funding.get().was_funded();
 		let buttons = draft.filter(|_| unfunded).map(|(action_id, revision)| {
 			let look_again =
@@ -355,8 +381,10 @@ impl Funding {
 				View()
 					.class(theme::STACK)
 					.aria_live(Live::Polite)
+					.focus_on(self.status)
 					.children(words.into_iter().map(chrome::Body)),
 			)
+			.children(card)
 			.children(buttons.unwrap_or_default())
 	}
 }
@@ -438,7 +466,8 @@ mod tests {
 	};
 	use crate::model::DraftInput;
 	use crate::model::DraftStatus;
-	use crate::ops::{GetDraft, PublishAction, SaveAction};
+	use crate::model::{RewardAmount, RewardEscrowMismatch, RewardEscrowStage, RewardEscrowView};
+	use crate::ops::{GetDraft, GetRewardEscrow, PublishAction, SaveAction};
 	use crate::partner_test::button;
 	use crate::test_runtime::{advance, set_clock};
 	use crate::wallet::FUNDING;
@@ -669,6 +698,108 @@ mod tests {
 		assert_eq!(screen.shows(l10n.editor_escrow_mismatch()), 1);
 		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
 		assert_eq!(screen.shows("Publish now"), 0);
+	}
+
+	/// What the server reads of an escrow that isn't the one the reward needs.
+	fn mismatched(owner: &Owner) {
+		let amount = |atoms: i64| RewardAmount {
+			atoms: atoms * 1_000_000,
+			label: format!("{atoms} USDC"),
+		};
+		owner.with(|| {
+			use_query_client().set_query_data(
+				&query_scope::<GetRewardEscrow>(),
+				GetRewardEscrow {
+					action_id: "river".into(),
+				}
+				.into(),
+				RewardEscrowView {
+					stage: RewardEscrowStage::Running,
+					in_escrow: amount(20),
+					owed: amount(0),
+					returning: amount(20),
+					returnable_from_unix: Some(32_472_349_200),
+					creator_wallet: Some("7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU".into()),
+					mismatch: Some(RewardEscrowMismatch {
+						other_token: false,
+						refund_delay_days: 5,
+					}),
+				},
+			);
+		});
+	}
+
+	const CARD: &str = "Get your money back";
+	const GONE: &str = "That escrow is closed, and anything left in it went back to the wallet \
+	                    that funded it. You can change this draft again.";
+
+	#[test]
+	fn a_draft_says_what_is_in_an_escrow_that_does_not_match_and_is_free_once_it_is_gone() {
+		let l10n = L10n::new(&[]);
+		server(&["escrowMismatch"]);
+		let mut screen = Screen::open(Route::Create);
+		mismatched(&screen.owner);
+		screen.navigation.navigate(EditAction {
+			action: "river".into(),
+		});
+		screen.answer(rewarded(DraftFunding::AwaitingFunding));
+		screen.settle();
+		for text in [
+			"There's an escrow, but it doesn't match this reward, so we can't use it. Once it's \
+			 closed, you can change this draft and fund it again.",
+			CARD,
+			"20 USDC · in escrow",
+		] {
+			assert_eq!(screen.shows(text), 1, "{text}\n{}", screen.ui.tree());
+		}
+		// This platform has no wallet to open, so it says which one can do it.
+		assert!(screen.ui.tree().contains("7xKX…gAsU"));
+		assert_eq!(offers(&mut screen), (false, true));
+		assert_held(&mut screen);
+		screen.press(PUBLISH);
+		assert_eq!(
+			screen.shows(
+				"This action can't be published yet, because the escrow for its reward doesn't \
+				 match. Take back what's in it, then fund the reward again."
+			),
+			1
+		);
+
+		// The money is back, taken from here or from another device.
+		later(&mut screen, rewarded(DraftFunding::Editable));
+		screen.ui.pump();
+		assert_eq!(screen.shows(GONE), 1);
+		assert_eq!(screen.shows(CARD), 0);
+		assert_eq!(screen.shows(l10n.funding_mismatch()), 0);
+		assert_eq!(offers(&mut screen), (true, false));
+		assert_free(&mut screen);
+		assert_eq!(asked(), [0], "nothing is on its way any more");
+
+		// It's funded like any other.
+		server(&["escrowNotFound", "funded"]);
+		fund(&mut screen)(sent());
+		screen.settle();
+		assert_eq!(screen.shows(GONE), 0);
+		wait(&mut screen, 10);
+		assert_eq!(screen.shows(l10n.hub_reward_funded()), 1);
+	}
+
+	/// The server can also find that it matches, after a fault on our side.
+	#[test]
+	fn an_escrow_that_turns_out_to_match_leaves_nothing_to_take_back() {
+		let l10n = L10n::new(&[]);
+		server(&["escrowMismatch"]);
+		let mut screen = Screen::editing(rewarded(DraftFunding::AwaitingFunding));
+		mismatched(&screen.owner);
+		screen.settle();
+		assert_eq!(screen.shows(CARD), 1);
+		later(&mut screen, rewarded(DraftFunding::Locked));
+		screen.ui.pump();
+		for gone in [CARD, GONE, l10n.funding_mismatch()] {
+			assert_eq!(screen.shows(gone), 0, "{gone}");
+		}
+		screen.press(PUBLISH);
+		assert_eq!(screen.shows("Publish now"), 1);
 	}
 
 	#[test]
