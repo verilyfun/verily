@@ -2,6 +2,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use mollusk_svm::result::types::TransactionProgramResult;
 use pina::PinaProgramError;
 use solana_program_error::ProgramError;
 use solana_pubkey::Pubkey;
@@ -22,6 +23,7 @@ use crate::harness::CREATOR_FUNDS;
 use crate::harness::DAY;
 use crate::harness::DECIMALS;
 use crate::harness::Harness;
+use crate::harness::OPEN_WINDOW;
 use crate::harness::OpenEscrow;
 use crate::harness::PROGRAM;
 use crate::harness::SOL;
@@ -307,6 +309,24 @@ fn the_expiry_must_be_in_the_future() {
 }
 
 #[test]
+fn an_escrow_opens_only_before_its_deadline() {
+	let mut harness = Harness::new();
+	let open = harness.open_escrow();
+	let creator_lamports = harness.lamports(&harness.creator);
+	let deadline = open.terms.open_before;
+	for late in [deadline, deadline + 1, deadline + DAY] {
+		harness.set_time(late);
+		assert_rejected(&mut harness, &open, EscrowError::OpenDeadlinePassed);
+		assert!(harness.is_closed(&open.vault), "no vault was created");
+		assert_eq!(harness.lamports(&harness.creator), creator_lamports);
+	}
+
+	harness.set_time(deadline - 1);
+	harness.process(&open.instruction()).assert_ok();
+	assert_eq!(harness.token_amount(&harness.vault), open.terms.budget());
+}
+
+#[test]
 fn a_refund_time_that_overflows_i64_is_rejected() {
 	let mut harness = Harness::new();
 	let mut open = harness.open_escrow();
@@ -383,4 +403,27 @@ fn the_servers_transaction_opens_the_escrow_the_server_reads() {
 	assert_eq!(escrow.owner, PROGRAM);
 	assert_written(&harness, &harness.escrow, OPENED_ESCROW);
 	assert_written(&harness, &harness.vault, OPENED_VAULT);
+}
+
+/// Whatever blockhash the wallet puts in, and however late it is approved. From
+/// this second on, the server lets another wallet open an escrow of its own.
+#[test]
+fn the_servers_transaction_opens_nothing_from_its_deadline_on() {
+	let (_, instructions) = decode_transaction(SERVER_TRANSACTION);
+	let mut harness = Harness::with_addresses(SERVER_CREATOR, SERVER_MINT, SERVER_POOL_ID);
+	harness.set_time(START + OPEN_WINDOW);
+	let (result, logs) = harness.process_transaction(&instructions);
+	assert_eq!(
+		result.program_result,
+		TransactionProgramResult::Failure(0, EscrowError::OpenDeadlinePassed.into()),
+		"{}",
+		logs.join("\n")
+	);
+	assert!(harness.is_closed(&harness.escrow), "no escrow was created");
+	assert!(harness.is_closed(&harness.vault), "no vault was created");
+	assert_eq!(harness.token_amount(&harness.creator_token), CREATOR_FUNDS);
+
+	harness.set_time(START + OPEN_WINDOW - 1);
+	let (result, logs) = harness.process_transaction(&instructions);
+	assert!(result.program_result.is_ok(), "{}", logs.join("\n"));
 }

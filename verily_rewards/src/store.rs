@@ -35,12 +35,19 @@ use crate::decide::{
 	StoredExpiry, confirmed_release_signature, inspect_funding, publish_block,
 	review_blocks_release,
 };
-use crate::gateway::read_escrow_parts;
+use crate::gateway::{EscrowSnapshot, read_escrow_parts};
 use crate::schema::{
 	ActionRow, NewActionRow, NewPayoutWalletRow, NewRewardPayoutRow, NewRewardPoolRow,
 	NewWalletLinkChallengeRow, PayoutWalletRow, RewardPayoutRow, RewardPoolRow,
 	WalletLinkChallengeRow,
 };
+
+/// How long a wallet has to open the escrow after the transaction is built, by
+/// the chain's clock.
+///
+/// The same wallet can ask again at once, so this keeps only another wallet
+/// waiting.
+const OPEN_WINDOW_SECONDS: i64 = 300;
 
 /// A payout index that will not be replaced on retry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -402,7 +409,9 @@ pub async fn prepare_funding(
 	if pool.escrow_address.is_some() {
 		ensure_one_escrow(rewards, &pool, escrow).await?;
 	}
-	let terms = fundable_terms(rewards, &pool, creator)?;
+	let clock = escrow_snapshot(rewards, escrow).await?.unix_time;
+	let open_before = clock.saturating_add(OPEN_WINDOW_SECONDS);
+	let terms = fundable_terms(rewards, &pool, creator, open_before)?;
 	let mint = rewards.mint_address();
 	let (Some(vault), Some(creator_token)) = (
 		chain::associated_token_address(escrow, mint),
@@ -490,6 +499,20 @@ fn same_network(rewards: &Rewards, pool: &RewardPoolRow) -> bool {
 	pool.mint == rewards.mint && parse_cluster(&pool.cluster) == Some(rewards.cluster)
 }
 
+/// The escrow at `escrow`, its vault and the clock, in one finalized slot.
+async fn escrow_snapshot(
+	rewards: &Rewards,
+	escrow: Address,
+) -> Result<EscrowSnapshot, RewardsError> {
+	let vault = chain::associated_token_address(escrow, rewards.mint_address())
+		.ok_or(RewardsError::Reward(RewardProblem::EscrowMismatch))?;
+	rewards
+		.gateway
+		.escrow_snapshot(escrow, vault)
+		.await
+		.map_err(|_| RewardsError::Unavailable)
+}
+
 async fn seen_at_confirmed(rewards: &Rewards, escrow: Address) -> Result<bool, RewardsError> {
 	let account = rewards
 		.gateway
@@ -556,15 +579,8 @@ pub async fn confirm_funding(
 	if !rewards.chain_ready() {
 		return Err(RewardsError::Unavailable);
 	}
-	let mismatch = || RewardsError::Reward(RewardProblem::EscrowMismatch);
 	let escrow = recorded_escrow(rewards, &pool)?;
-	let vault =
-		chain::associated_token_address(escrow, rewards.mint_address()).ok_or_else(mismatch)?;
-	let snapshot = rewards
-		.gateway
-		.escrow_snapshot(escrow, vault)
-		.await
-		.map_err(|_| RewardsError::Unavailable)?;
+	let snapshot = escrow_snapshot(rewards, escrow).await?;
 	let Some(account) = decide::opened(snapshot.escrow.as_ref()) else {
 		return Err(RewardsError::Reward(
 			if seen_at_confirmed(rewards, escrow).await? {
@@ -578,7 +594,7 @@ pub async fn confirm_funding(
 	};
 	let expected = expected_from_pool(rewards, &pool)?;
 	inspect_funding(&expected, escrow, Some(account), snapshot.vault.as_ref())
-		.map_err(|_| mismatch())?;
+		.map_err(|_| RewardsError::Reward(RewardProblem::EscrowMismatch))?;
 	let now = Utc::now();
 	let mut funded = pool.clone();
 	funded.status = name(&RewardPoolStatus::Funded);
@@ -2135,6 +2151,7 @@ fn fundable_terms(
 	rewards: &Rewards,
 	pool: &RewardPoolRow,
 	creator: Address,
+	open_before: i64,
 ) -> Result<OpenEscrowTerms, RewardsError> {
 	if !same_network(rewards, pool) {
 		return Err(RewardsError::Reward(RewardProblem::EscrowMismatch));
@@ -2165,6 +2182,7 @@ fn fundable_terms(
 		max_payouts,
 		expires_at,
 		refund_delay,
+		open_before,
 	})
 }
 

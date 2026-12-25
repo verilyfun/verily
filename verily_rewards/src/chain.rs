@@ -76,6 +76,8 @@ pub struct OpenEscrowTerms {
 	pub expires_at: i64,
 	/// Seconds from the expiry until the refund window opens.
 	pub refund_delay: u32,
+	/// Unix seconds from which the program refuses to open the escrow.
+	pub open_before: i64,
 }
 
 impl OpenEscrowTerms {
@@ -83,7 +85,7 @@ impl OpenEscrowTerms {
 	/// little-endian terms.
 	#[must_use]
 	pub fn encode(self) -> Vec<u8> {
-		let mut data = Vec::with_capacity(71);
+		let mut data = Vec::with_capacity(79);
 		data.push(OPEN_ESCROW_DISCRIMINATOR);
 		data.extend_from_slice(&self.pool_id);
 		data.extend_from_slice(self.arbiter.as_bytes());
@@ -91,6 +93,7 @@ impl OpenEscrowTerms {
 		data.extend_from_slice(&self.max_payouts.to_le_bytes());
 		data.extend_from_slice(&self.expires_at.to_le_bytes());
 		data.extend_from_slice(&self.refund_delay.to_le_bytes());
+		data.extend_from_slice(&self.open_before.to_le_bytes());
 		data
 	}
 }
@@ -1251,6 +1254,7 @@ mod tests {
 			max_payouts: expected.max_payouts,
 			expires_at: expected.expires_at,
 			refund_delay: expected.refund_delay,
+			open_before: 1_800_000_300,
 		};
 		let instruction = build_open_escrow_instruction(
 			program,
@@ -1302,8 +1306,9 @@ mod tests {
 		expected_data.extend_from_slice(&300u16.to_le_bytes());
 		expected_data.extend_from_slice(&1_800_604_800i64.to_le_bytes());
 		expected_data.extend_from_slice(&864_000u32.to_le_bytes());
+		expected_data.extend_from_slice(&1_800_000_300i64.to_le_bytes());
 		assert_eq!(only.data, expected_data);
-		assert_eq!(only.data.len(), 71);
+		assert_eq!(only.data.len(), 79);
 	}
 
 	/// An account's data as the built program left it, from a file that the

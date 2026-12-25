@@ -58,18 +58,24 @@ then the fields below, packed in order (435 bytes in all).
 
 ### Instructions
 
-| Instruction     | Signer  | Effect                                                                                                                                                                                                  |
-| --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `OpenEscrow`    | creator | Creates the escrow PDA and, idempotently, its vault ATA, then transfers `amount_per_payout × max_payouts` from the creator with `transfer_checked`, failing unless the vault gains exactly that amount. |
-| `ReleasePayout` | arbiter | Requires `index < max_payouts`, the bit unset, and `now < refund_after`. Sets the bit, increments `released_count`, transfers one payout.                                                               |
-| `EndEarly`      | creator | Moves `expires_at` to `min(expires_at, now)` and recomputes `refund_after`. It can never extend an escrow.                                                                                              |
-| `CloseEscrow`   | creator | Allowed when `now >= refund_after` or every payout is released. Returns the vault balance, closes the vault, and closes the escrow (rent back).                                                         |
+| Instruction     | Signer  | Effect                                                                                                                                                                                                                                |
+| --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OpenEscrow`    | creator | Requires `now < open_before`. Creates the escrow PDA and, idempotently, its vault ATA, then transfers `amount_per_payout × max_payouts` from the creator with `transfer_checked`, failing unless the vault gains exactly that amount. |
+| `ReleasePayout` | arbiter | Requires `index < max_payouts`, the bit unset, and `now < refund_after`. Sets the bit, increments `released_count`, transfers one payout.                                                                                             |
+| `EndEarly`      | creator | Moves `expires_at` to `min(expires_at, now)` and recomputes `refund_after`. It can never extend an escrow.                                                                                                                            |
+| `CloseEscrow`   | creator | Allowed when `now >= refund_after` or every payout is released. Returns the vault balance, closes the vault, and closes the escrow (rent back).                                                                                       |
 
 `OpenEscrow` also requires `expires_at` to be in the future, `refund_after` to
 fit in an `i64`, `amount_per_payout × max_payouts` to fit in a `u64`, and the
 arbiter to be a real key other than the creator. An escrow that is already
 expired, or whose creator can release its own payouts, does not lock a reward
 anyone can rely on.
+
+`OpenEscrow` carries a deadline too, `open_before`, in Unix seconds. From that
+second on it fails with `OpenDeadlinePassed` before it creates or moves
+anything. A blockhash doesn't limit how late a transaction can land, because a
+wallet can put in a new one before it sends. The deadline does. It isn't stored
+in the escrow, because it means nothing once the escrow is open.
 
 The vault is created with the associated token account program's idempotent
 instruction. Its address is derivable by anyone, so a plain create could be

@@ -304,6 +304,15 @@ fn chain(rewards: &Rewards) -> &PlantedGateway {
 	planted
 }
 
+/// When the program stops opening an escrow with what `plan` gives a wallet.
+fn deadline(plan: &verily_shared::RewardFundingPlan) -> i64 {
+	let (_, instructions) = decode_creator_transaction(&plan.unsigned_transaction);
+	let [open] = instructions.as_slice() else {
+		panic!("one instruction");
+	};
+	i64::from_le_bytes(*open.data.last_chunk().unwrap())
+}
+
 /// The pool's escrow and its vault.
 fn accounts(rewards: &Rewards, pool: &verily_shared::RewardPoolView) -> (Address, Address) {
 	let escrow: Address = pool.escrow_address.clone().unwrap().parse().unwrap();
@@ -564,6 +573,7 @@ async fn funding_and_ending_carry_the_creator_signer_and_the_program_accounts() 
 		.await
 		.unwrap();
 
+	chain(&rewards).set_time(1_800_000_000);
 	let plan = prepare_funding(&db, &rewards, creator, created.id, &wallet.to_string())
 		.await
 		.unwrap();
@@ -595,7 +605,7 @@ async fn funding_and_ending_carry_the_creator_signer_and_the_program_accounts() 
 		]
 	);
 	let data = &instruction.data;
-	assert_eq!(data.len(), 71);
+	assert_eq!(data.len(), 79);
 	assert_eq!(data[0], verily_rewards::chain::OPEN_ESCROW_DISCRIMINATOR);
 	assert_eq!(&data[1..17], &plan.pool_id.as_bytes()[..]);
 	assert_eq!(
@@ -612,6 +622,7 @@ async fn funding_and_ending_carry_the_creator_signer_and_the_program_accounts() 
 		u32::from_le_bytes(data[67..71].try_into().unwrap()),
 		259_200
 	);
+	assert_eq!(deadline(&plan), 1_800_000_300);
 
 	// Re-preparing with the same wallet is the same plan, and the pool is
 	// still waiting for chain state.
@@ -1803,6 +1814,20 @@ impl Asked {
 
 	async fn pool(&self, db: &Db) -> verily_shared::RewardPoolView {
 		reward_pool(db, self.creator, self.action).await.unwrap()
+	}
+}
+
+/// The chain's clock decides, because the program reads no other. The server's
+/// can be wrong by any amount.
+#[tokio::test]
+async fn a_wallet_has_five_minutes_by_the_chains_clock_to_open_the_escrow() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	for now in [1_000, 4_000_000_000] {
+		chain(&rewards).set_time(now);
+		let plan = asked.prepare(&db, &rewards, CREATOR_WALLET).await.unwrap();
+		assert_eq!(deadline(&plan), now + 300);
 	}
 }
 
