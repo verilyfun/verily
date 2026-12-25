@@ -247,12 +247,14 @@ final class LiveCamera: NSObject, CameraDriver {
             guard self.visible else { return operation.fail(.cancelled) }
             self.startPose(for: operation, ball: ball)
             operation.started(poseEnabled: self.poseStartup != nil)
-        }, finished: { [weak self] result, reachedLimit in
+        }, reachedLimit: { [weak self] in
+            self?.operation?.reachLimit()
+        }, finished: { [weak self] result in
             guard let self, let operation = self.operation else { return }
-            guard self.visible else { return operation.fail(.cancelled) }
+            guard operation.reachedLimit || self.visible else { return operation.fail(.cancelled) }
             self.releaseCamera()
             switch result {
-            case .success(let media): operation.finish(media, reachedLimit: reachedLimit)
+            case .success(let media): operation.finish(media)
             case .failure(let error): operation.fail(error)
             }
         })

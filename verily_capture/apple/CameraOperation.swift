@@ -119,6 +119,9 @@ final class CameraOperation {
     private var phase = Phase.idle
     /// Whether something else took the camera before Stop asked for the movie.
     private(set) var lostRecording = false
+    /// Whether the movie ended by itself, at its longest or its largest. From
+    /// then on it needs neither the screen nor the camera.
+    private(set) var reachedLimit = false
     /// By when the app has asked for the movie, counted from its first frame.
     private var deadline = ContinuousClock.now
 
@@ -200,7 +203,15 @@ final class CameraOperation {
         max(.seconds(30), now.duration(to: deadline))
     }
 
-    func finish(_ result: CameraResult, reachedLimit: Bool = false) {
+    /// The movie ended by itself. Its file is still to be read.
+    func reachLimit() {
+        switch phase {
+        case .recording, .stopping: reachedLimit = true
+        default: break
+        }
+    }
+
+    func finish(_ result: CameraResult) {
         switch (phase, result) {
         case (.recording, .media) where reachedLimit:
             phase = .ready(result)
@@ -214,10 +225,9 @@ final class CameraOperation {
     }
 
     /// Something else took the screen or the camera. A movie that had already
-    /// ended by itself needs neither, so it still waits for Stop.
+    /// ended by itself is kept.
     func interrupt(_ error: PluginError) {
-        if case .ready = phase { return }
-        fail(error)
+        if !reachedLimit { fail(error) }
     }
 
     func fail(_ error: PluginError) {
