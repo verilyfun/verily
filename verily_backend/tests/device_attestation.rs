@@ -296,6 +296,52 @@ async fn identical_digests_cannot_cross_requirements_or_capture_windows() {
 }
 
 #[tokio::test]
+async fn the_newest_of_two_windows_opened_in_one_millisecond_is_used() {
+	use verily_app::ops::SubmitAttestation;
+	use verily_backend::schema::CaptureWindowRow;
+
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let river = seeded(&world, &ada, "Westminster").await;
+	let photo = proof_of(&river, ProofKind::Photo);
+	let begin = BeginAttempt {
+		action_id: river.id,
+	};
+	let attempt_id = world.call(&ada.identity, begin).await.unwrap().attempt_id;
+	let mut newest = String::new();
+	for _ in 0..2 {
+		let open = BeginCapture {
+			attempt_id: attempt_id.clone(),
+			requirement_id: photo.clone(),
+		};
+		newest = world.call(&ada.identity, open).await.unwrap().challenge;
+	}
+	let sys = world.db.system("open both windows at once in a test");
+	let mut windows = CaptureWindowRow::query().all(&sys).await.unwrap();
+	assert_eq!(windows.len(), 2);
+	let opened_at = windows[0].opened_at;
+	for window in &mut windows {
+		window.opened_at = opened_at;
+		window.save(&sys).await.unwrap();
+	}
+
+	let submit = SubmitLiveProof {
+		attempt_id: attempt_id.clone(),
+		requirement_id: photo.clone(),
+		digest_hex: digest(3),
+	};
+	world.call(&ada.identity, submit).await.unwrap();
+	let check = SubmitAttestation {
+		attempt_id,
+		requirement_id: photo,
+		challenge: newest,
+		digest_hex: digest(3),
+	};
+	assert!(world.call(&ada.identity, check).await.unwrap().bound);
+}
+
+#[tokio::test]
 async fn a_configured_verifier_cannot_be_bypassed_in_optional_mode() {
 	use std::sync::Arc;
 	use verily_app::ops::{CompleteAttempt, SubmitAttestation};

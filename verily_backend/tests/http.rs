@@ -291,6 +291,9 @@ async fn a_rewards_operation_the_app_wraps_has_no_route_of_its_own() {
 			json!({ "action_id": saved.id, "signature": "1" }),
 		),
 		("end_reward_early", action.clone()),
+		("get_reward_escrow", action.clone()),
+		("prepare_reward_close", action.clone()),
+		("confirm_reward_close", action.clone()),
 		("get_reward_pool", action),
 		("list_my_payouts", json!({})),
 	];

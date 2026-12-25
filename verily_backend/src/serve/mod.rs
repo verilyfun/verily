@@ -156,9 +156,12 @@ pub(crate) use review::lock_for_decision;
 pub(crate) use review::media_pin;
 pub use review::review_attempt;
 pub use review::submit_appeal;
+pub use rewards_ops::confirm_reward_close;
 pub use rewards_ops::confirm_reward_funding;
 pub use rewards_ops::end_reward_early;
+pub use rewards_ops::get_reward_escrow;
 pub use rewards_ops::get_reward_pool;
+pub use rewards_ops::prepare_reward_close;
 pub use rewards_ops::prepare_reward_funding;
 pub use templates::list_templates;
 pub use uploads::confirm_media_upload;
@@ -178,6 +181,11 @@ pub const SERVICE: &str = "verily-backend";
 
 /// What `close_account` asks the person to type. The screen's copy names it.
 pub const CLOSE_ACCOUNT_CONFIRMATION: &str = "DELETE";
+
+/// What it takes from someone who was told that a reward of theirs is in escrow,
+/// or may be, and gives that money up to close the account. The screen's copy
+/// names it too.
+pub const CLOSE_ACCOUNT_ANYWAY: &str = "DELETE ANYWAY";
 
 /// What the operations reach besides the database. The host puts one on
 /// every caller's context.

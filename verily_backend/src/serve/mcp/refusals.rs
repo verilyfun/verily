@@ -100,6 +100,11 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 				.to_owned()
 		}
 		"rewardNotFunded" => UNFUNDED.to_owned(),
+		"poolEnded" => {
+			"This draft's reward has ended, so nobody can earn it any more. Only the person can \
+			 still publish it, without a reward, in Verily."
+				.to_owned()
+		}
 		"safetyHold" => {
 			"This action is on hold until a person at Verily has reviewed it. It can't be \
 			 published or resumed before that."
@@ -178,6 +183,10 @@ impl Problems {
 		self.say(
 			!draft.status.is_draft(),
 			"Leave draft.status out. It changes nothing: `publish` is what puts an action live.",
+		);
+		self.say(
+			draft.revision.is_some(),
+			"Leave draft.revision out. An edit names the revision you read beside the draft.",
 		);
 		self.say(
 			!(1..=128).contains(&length(&draft.title)),
