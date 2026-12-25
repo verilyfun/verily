@@ -42,7 +42,7 @@ pub use records::{
 	EvidenceDecisionStatus, EvidenceProvenanceLevel, EvidenceReviewQueueItem,
 	EvidenceSubmissionResult, LocalCheckModelView, LocalCheckTask, MediaUploadConfirmation,
 	MissingResource, PayoutReviewView, PayoutWalletLinkChallengeView, PayoutWalletView,
-	RewardCluster, RewardEndPlan, RewardFundingPlan, RewardOutcome, RewardPayoutStatus,
-	RewardPayoutView, RewardPoolStatus, RewardPoolView, RewardProblem, RewardSummary,
-	RewardTermsDraft, Timestamp, payout_needs_person,
+	RewardClosePlan, RewardCluster, RewardEndPlan, RewardFundingPlan, RewardOutcome,
+	RewardPayoutStatus, RewardPayoutView, RewardPoolStatus, RewardPoolView, RewardProblem,
+	RewardSummary, RewardTermsDraft, Timestamp, payout_needs_person,
 };

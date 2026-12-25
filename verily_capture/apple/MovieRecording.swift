@@ -2,10 +2,11 @@ import AVFoundation
 import LeptosKitBridge
 
 /// AVCaptureMovieFileOutput writes a QuickTime container. Keep the original
-/// bytes and report their actual MIME type, including for a duration stop.
+/// bytes and report their actual MIME type, including for a stop at a limit.
 final class MovieRecording: NSObject, AVCaptureFileOutputRecordingDelegate, Sendable {
     let file = CaptureFile(url: FileManager.default.temporaryDirectory
         .appendingPathComponent("\(UUID().uuidString).mov"))
+    private static let limits = [AVError.maximumDurationReached, AVError.maximumFileSizeReached].map(\.rawValue)
     private let seconds: UInt32
     private let audio: Bool
     private let started: @MainActor @Sendable () -> Void
@@ -33,7 +34,7 @@ final class MovieRecording: NSObject, AVCaptureFileOutputRecordingDelegate, Send
         error: Error?
     ) {
         if let error = error as NSError?,
-           error.domain != AVFoundationErrorDomain || error.code != AVError.maximumDurationReached.rawValue
+           error.domain != AVFoundationErrorDomain || !Self.limits.contains(error.code)
             || error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool != true {
             DispatchQueue.main.async { self.finished(.failure(.native), false) }
             return
@@ -53,5 +54,26 @@ final class MovieRecording: NSObject, AVCaptureFileOutputRecordingDelegate, Send
                 await finished(.failure(.native), false)
             }
         }
+    }
+}
+
+extension AVCaptureMovieFileOutput {
+    /// Keeps a video of more than a minute near 100 MiB. At the phone's own bit
+    /// rate it can pass the server's limit before it ends, and a smaller file is
+    /// sent sooner.
+    func limitBitRate(forSeconds seconds: UInt32) {
+        guard seconds > 60, let video = connection(with: .video),
+              supportedOutputSettingsKeys(for: video).contains(AVVideoCompressionPropertiesKey) else { return }
+        let settings = outputSettings(for: video)
+        guard let codec = settings[AVVideoCodecKey] else { return }
+        let audio = 128_000
+        let rate = 100 * 1024 * 1024 * 8 / Int(seconds) - audio
+        let compression = settings[AVVideoCompressionPropertiesKey] as? [String: Any]
+        if let usual = compression?[AVVideoAverageBitRateKey] as? Int, usual <= rate { return }
+        // AVFoundation fills in the properties that aren't named here.
+        setOutputSettings([
+            AVVideoCodecKey: codec,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: rate]
+        ], for: video)
     }
 }

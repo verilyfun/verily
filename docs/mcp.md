@@ -68,7 +68,8 @@ Tell the agent what you want done, for example:
 8. The agent calls `get_my_request`, sees what happened and tells you the
    action's link to share.
 
-An action without a reward is live as soon as you confirm it.
+An action without a reward is published as soon as you confirm it. If it has an
+opening time, people can start it from then on.
 
 An agent learns all of this from the server itself. The guide is sent with the
 connection, and is also there as the `create_a_rewarded_action` prompt and the
@@ -81,17 +82,19 @@ connection, and is also there as the `create_a_rewarded_action` prompt and the
 | Create an action or a draft                    | The agent prepares it, your phone confirms |
 | Edit a draft                                   | The agent prepares it, your phone confirms |
 | Publish a draft                                | The agent prepares it, your phone confirms |
+| Publish a draft whose reward has ended         | Only you, in Verily, without the reward    |
 | Pause or resume an action                      | The agent prepares it, your phone confirms |
 | Read, check, list, or withdraw its own request | The agent alone                            |
 | Fund a reward, link a wallet                   | Only you, in Verily on Android for now     |
-| End a reward early, take back what is left     | Not in Verily yet                          |
+| End a reward early, take back what is left     | Only you, in Verily on Android for now     |
 | Make venue codes, decide appeals               | Only you, in Verily                        |
 | Decide proof that needs a second look          | Verily's reviewers                         |
 | Take part in an action                         | Only you, live on your phone               |
 
 A request waits for 24 hours. One agent can have 5 waiting, and all your
-agents together can make 20 an hour. If the action changed after the agent
-read it, confirming changes nothing and the request is marked `outdated`.
+agents together can make 20 an hour. If the action changed or its reward ended
+after the agent read it, confirming changes nothing and the request is marked
+`outdated`.
 
 You can also find waiting requests under **Settings → Waiting for you**. A
 signed-in browser can show or decline one but can't confirm it, so an agent
