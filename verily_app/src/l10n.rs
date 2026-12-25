@@ -5647,6 +5647,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Sign-in isn't available in this build.`
 	fn sign_in_unavailable(&self) -> &'static str;
+	/// Below signInUnreachableTitle, above a button that tries again.
+	///
+	/// `Check your connection and try again. This doesn't sign you out.`
+	fn sign_in_unreachable_body(&self) -> &'static str;
+	/// Shown while the app opens, when the server doesn't say who is signed in.
+	///
+	/// `We couldn't reach Verily`
+	fn sign_in_unreachable_title(&self) -> &'static str;
 	/// Shown while verifying an email address during sign-up.
 	///
 	/// `Enter the 8-character code we emailed you.`
@@ -10672,6 +10680,12 @@ impl Messages for En {
 	}
 	fn sign_in_unavailable(&self) -> &'static str {
 		"Sign-in isn't available in this build."
+	}
+	fn sign_in_unreachable_body(&self) -> &'static str {
+		"Check your connection and try again. This doesn't sign you out."
+	}
+	fn sign_in_unreachable_title(&self) -> &'static str {
+		"We couldn't reach Verily"
 	}
 	fn sign_in_verification_prompt(&self) -> &'static str {
 		"Enter the 8-character code we emailed you."
