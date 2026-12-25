@@ -1652,6 +1652,9 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 		let _ = run_app_attest_receipt_refresh_sweep(&db, backend).await;
 		let _ = run_evidence_retention_sweep(&db, backend).await;
 		let _ = run_upload_cleanup_sweep(&db, backend, Utc::now()).await;
+		if let Err(error) = crate::serve::settle_lost_rewards(&db, &backend.0).await {
+			tracing::warn!(%error, "attempts without a reward left were not settled");
+		}
 	}
 	Ok(())
 }

@@ -717,7 +717,9 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   `high_value_payout_review`, and the attempt waits. Nothing is reserved until
   a reviewer accepts it. A creator who overturns a rejection doesn't count as
   a reviewer. An attempt that can't win the reward, because the pool is empty
-  or the person has already won, isn't held.
+  or the person has already won, isn't held. When someone else takes the last
+  payout while it waits, it verifies within about five minutes, without a
+  reward.
   - A payout can still come back after its attempt verified: the reviewer who
     accepted the proof lost that role before it was sent, or the threshold was
     lowered. It then shows first in the queue, with each proof that no current
@@ -762,8 +764,8 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   - The owner may appeal a decision once, within seven days. The hold stays
     while they wait, and someone other than the original reviewer decides.
   - The audit trail is append-only: a trigger rejects UPDATE and DELETE.
-- **Abuse gate** (`verily-abuse-v1`) compares a proof with the last 24 hours
-  of proof, and with every recording ever handed in.
+- **Abuse gate** (`verily-abuse-v2`) compares a proof with what came in within
+  a day of it, and with every recording ever handed in.
   - Media and motion are checked as they arrive, before a model is paid or a
     person is asked to look at them. All proof is checked again just before its
     attempt verifies, unless a Verily reviewer already accepted it. A creator
@@ -776,7 +778,8 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     accounts on one phone or four phones on one account in a day, eight accounts
     at one place (about a kilometre) for one action within two minutes, a
     capture whose signature never verified, media without a pinned version, and
-    a capture time more than five minutes ahead or a day behind.
+    a capture time more than five minutes ahead or a day behind. Times count
+    from when proof came in, so a slow check never makes a burst look old.
   - A phone is recognised only by the key id from its Android attestation,
     never by a key the phone chose. An iPhone's key belongs to one account, so
     iPhones are left to Apple's own signals.

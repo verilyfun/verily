@@ -13,8 +13,8 @@ use chrono::Utc;
 use uuid::Uuid;
 
 /// Stored with every assessment. Change it whenever a rule or weight changes.
-pub const POLICY_VERSION: &str = "verily-abuse-v1";
-/// How far back other proof is compared.
+pub const POLICY_VERSION: &str = "verily-abuse-v2";
+/// Other proof is compared when it came in this long before or after.
 pub const HISTORY_WINDOW: TimeDelta = TimeDelta::hours(24);
 /// Readers ask for one row more than this, so a cut-off history is noticed.
 pub const HISTORY_LIMIT: usize = 2000;
@@ -145,10 +145,11 @@ impl PlaceCell {
 	}
 }
 
-/// Compares `candidate` with other proof handed in during [`HISTORY_WINDOW`]
-/// before `now`.
+/// Compares `candidate` with other proof handed in within [`HISTORY_WINDOW`] of
+/// it. Every window is measured from when proof came in, so waiting for a slow
+/// check or an appeal never makes a burst look old.
 #[must_use]
-pub fn assess(candidate: &Candidate, history: &[Observation], now: DateTime<Utc>) -> Assessment {
+pub fn assess(candidate: &Candidate, history: &[Observation]) -> Assessment {
 	if candidate.replayed {
 		return Assessment {
 			disposition: Disposition::Reject,
@@ -162,9 +163,11 @@ pub fn assess(candidate: &Candidate, history: &[Observation], now: DateTime<Utc>
 	let mut signals = capture_signals(candidate);
 	let recent: Vec<_> = history
 		.iter()
-		.filter(|other| now - other.submitted_at <= HISTORY_WINDOW)
+		.filter(|other| {
+			(other.submitted_at - candidate.observation.submitted_at).abs() <= HISTORY_WINDOW
+		})
 		.collect();
-	signals.extend(correlated_signals(&candidate.observation, &recent, now));
+	signals.extend(correlated_signals(&candidate.observation, &recent));
 	scored(signals)
 }
 
@@ -181,21 +184,37 @@ fn capture_signals(candidate: &Candidate) -> Vec<Signal> {
 	.collect()
 }
 
-fn correlated_signals(
-	proof: &Observation,
-	recent: &[&Observation],
-	now: DateTime<Utc>,
-) -> Vec<Signal> {
-	let mut attempts = HashSet::from([proof.attempt]);
+/// The most attempts this account handed in proof for during any
+/// [`VELOCITY_WINDOW`] that includes `proof`.
+fn busiest_window(proof: &Observation, recent: &[&Observation]) -> usize {
+	let own: Vec<_> = recent
+		.iter()
+		.filter(|other| other.account == proof.account)
+		.map(|other| (other.submitted_at, other.attempt))
+		.chain([(proof.submitted_at, proof.attempt)])
+		.collect();
+	let within =
+		|from: DateTime<Utc>, to: DateTime<Utc>| from <= to && to - from <= VELOCITY_WINDOW;
+	own.iter()
+		.filter(|(start, _)| within(*start, proof.submitted_at))
+		.map(|(start, _)| {
+			own.iter()
+				.filter(|(at, _)| within(*start, *at))
+				.map(|(_, attempt)| attempt)
+				.collect::<HashSet<_>>()
+				.len()
+		})
+		.max()
+		.unwrap_or_default()
+}
+
+fn correlated_signals(proof: &Observation, recent: &[&Observation]) -> Vec<Signal> {
 	let mut devices: HashSet<&str> = proof.device.as_deref().into_iter().collect();
 	let mut on_device = HashSet::from([proof.account]);
 	let mut at_place = HashSet::from([proof.account]);
 	for other in recent {
 		if other.account == proof.account {
 			devices.extend(other.device.as_deref());
-			if now - other.submitted_at <= VELOCITY_WINDOW {
-				attempts.insert(other.attempt);
-			}
 		}
 		if proof.device.is_some() && other.device == proof.device {
 			on_device.insert(other.account);
@@ -211,7 +230,10 @@ fn correlated_signals(
 	let shared_device = on_device.len() >= ACCOUNTS_ON_ONE_DEVICE;
 	let crowded = at_place.len() >= ACCOUNTS_AT_ONE_PLACE;
 	[
-		(attempts.len() >= VELOCITY_ATTEMPTS, Signal::AccountVelocity),
+		(
+			busiest_window(proof, recent) >= VELOCITY_ATTEMPTS,
+			Signal::AccountVelocity,
+		),
 		(shared_device, Signal::DeviceAccountConcentration),
 		(
 			devices.len() >= DEVICES_ON_ONE_ACCOUNT,
@@ -274,7 +296,7 @@ mod tests {
 	}
 
 	fn signals(candidate: &Candidate, history: &[Observation]) -> Vec<Signal> {
-		assess(candidate, history, now()).signals
+		assess(candidate, history).signals
 	}
 
 	/// `count` proofs, each one changed by `with` from someone else's.
@@ -290,7 +312,7 @@ mod tests {
 
 	#[test]
 	fn clean_proof_is_left_to_the_usual_checks() {
-		let clean = assess(&candidate(), &others(20, |_| {}), now());
+		let clean = assess(&candidate(), &others(20, |_| {}));
 		assert_eq!(clean.disposition, Disposition::Allow);
 		assert_eq!((clean.score, clean.signals), (0, vec![]));
 	}
@@ -300,16 +322,16 @@ mod tests {
 		let mut replay = candidate();
 		replay.replayed = true;
 		replay.capture_trusted = false;
-		let refused = assess(&replay, &others(HISTORY_LIMIT + 1, |_| {}), now());
+		let refused = assess(&replay, &others(HISTORY_LIMIT + 1, |_| {}));
 		assert_eq!(refused.disposition, Disposition::Reject);
 		assert_eq!(refused.signals, [Signal::EvidenceReplay]);
 	}
 
 	#[test]
 	fn a_history_that_was_cut_off_needs_a_person() {
-		let whole = assess(&candidate(), &others(HISTORY_LIMIT, |_| {}), now());
+		let whole = assess(&candidate(), &others(HISTORY_LIMIT, |_| {}));
 		assert_eq!(whole.disposition, Disposition::Allow);
-		let cut = assess(&candidate(), &others(HISTORY_LIMIT + 1, |_| {}), now());
+		let cut = assess(&candidate(), &others(HISTORY_LIMIT + 1, |_| {}));
 		assert_eq!(cut.disposition, Disposition::ManualReview);
 		assert_eq!(
 			(cut.score, cut.signals),
@@ -332,9 +354,28 @@ mod tests {
 		assert_eq!(signals(&mine, &one_attempt), []);
 		let spread_out = others(9, |one| {
 			one.account = account;
-			one.submitted_at = now() - TimeDelta::minutes(11);
+			one.submitted_at = now() - TimeDelta::minutes(12);
 		});
 		assert_eq!(signals(&mine, &spread_out), []);
+	}
+
+	#[test]
+	fn a_burst_is_noticed_wherever_in_it_the_proof_came_in() {
+		let mine = candidate();
+		let sent = |minutes: [i64; 4]| {
+			minutes
+				.map(|minutes| Observation {
+					account: mine.observation.account,
+					submitted_at: mine.observation.submitted_at + TimeDelta::minutes(minutes),
+					..other()
+				})
+				.to_vec()
+		};
+		for burst in [[-9, -6, -4, -1], [-5, -1, 1, 5], [1, 2, 3, 10]] {
+			assert_eq!(signals(&mine, &sent(burst)), [Signal::AccountVelocity]);
+		}
+		// Five in twenty minutes, and never five in ten.
+		assert_eq!(signals(&mine, &sent([-9, -8, 8, 9])), []);
 	}
 
 	#[test]
@@ -405,7 +446,7 @@ mod tests {
 			one.device.clone_from(&mine.observation.device);
 		});
 		ring.extend(others(5, |_| {}));
-		let forwards = assess(&mine, &ring, now());
+		let forwards = assess(&mine, &ring);
 		assert_eq!(
 			forwards.signals,
 			[
@@ -416,7 +457,7 @@ mod tests {
 		);
 		assert_eq!(forwards.score, 100);
 		ring.reverse();
-		assert_eq!(assess(&mine, &ring, now()), forwards);
+		assert_eq!(assess(&mine, &ring), forwards);
 	}
 
 	#[test]
@@ -440,7 +481,7 @@ mod tests {
 		for (change, signal) in cases {
 			let mut proof = candidate();
 			change(&mut proof);
-			let held = assess(&proof, &[], now());
+			let held = assess(&proof, &[]);
 			assert_eq!(held.signals, [signal]);
 			assert_eq!(held.disposition, Disposition::ManualReview, "{signal:?}");
 		}
