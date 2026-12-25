@@ -1,11 +1,12 @@
-//! Live HTTP transport for `OpenRouter` proof verification, and what a
-//! production server must confirm before it may use it.
+//! Live HTTP transport for outside checks of proof, and what a production
+//! server must confirm before it may use one.
 //!
 //! No redirects are followed, and a vote is read up to 64 KiB.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::config::ConfigError;
 use crate::config::OPENROUTER_URL;
 use crate::config::VerifierConfig;
 use crate::config::VerifierMode;
@@ -17,8 +18,9 @@ use crate::openrouter::ProviderResponse;
 const MAX_VERIFICATION_HTTP_BYTES: usize = 64 * 1024;
 const MAX_AUDIO_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
 
-/// Live blocking HTTP [`Provider`] for [`crate::openrouter::verify`], safe to
-/// invoke inside `tokio::task::spawn_blocking`.
+/// Live blocking HTTP [`Provider`] for [`crate::openrouter::verify`] and
+/// [`crate::cloud_verifier::verify`], safe to invoke inside
+/// `tokio::task::spawn_blocking`.
 pub struct ReqwestOpenRouterProvider {
 	timeout: Duration,
 }
@@ -62,7 +64,7 @@ impl Provider for ReqwestOpenRouterProvider {
 			if !body.is_empty() {
 				builder = builder.body(body);
 			}
-			let response = match builder.send().await {
+			let mut response = match builder.send().await {
 				Ok(r) => r,
 				Err(err) if err.is_timeout() => return ProviderResponse::TimedOut,
 				Err(_) => return ProviderResponse::Unavailable,
@@ -74,16 +76,19 @@ impl Provider for ReqwestOpenRouterProvider {
 				.and_then(|v| v.to_str().ok())
 				.unwrap_or("")
 				.to_string();
-			let bytes = match response.bytes().await {
-				Ok(b) => b,
-				Err(err) if err.is_timeout() => return ProviderResponse::TimedOut,
-				Err(_) => return ProviderResponse::Unavailable,
-			};
-			let body = if bytes.len() > cap + 1 {
-				bytes[..cap + 1].to_vec()
-			} else {
-				bytes.to_vec()
-			};
+			// One byte past the cap shows the reader that the answer was longer.
+			let mut body = Vec::new();
+			while body.len() <= cap {
+				match response.chunk().await {
+					Ok(Some(chunk)) => {
+						let room = cap + 1 - body.len();
+						body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+					}
+					Ok(None) => break,
+					Err(err) if err.is_timeout() => return ProviderResponse::TimedOut,
+					Err(_) => return ProviderResponse::Unavailable,
+				}
+			}
 			ProviderResponse::Http {
 				status,
 				content_type,
@@ -128,16 +133,21 @@ pub fn guardrail_confirmed(environment: &HashMap<String, String>) -> bool {
 		&& is("VERILY_OPENROUTER_PROMPT_INJECTION_GUARD_CONFIRMED", "true")
 }
 
-/// Production AI deployment preflight check.
+/// What a production server must confirm before an outside check may run.
 ///
-/// Production mode fails closed unless OpenRouter has ZDR enabled and
-/// `VERILY_OPENROUTER_PROMPT_INJECTION_GUARD_CONFIRMED=true` is explicitly set
-/// (or verifier mode is `manual-review`).
+/// `OpenRouter` needs zero data retention, its pinned address, and a confirmed
+/// blocking guardrail. A verification service of the deployment's own needs
+/// `VERILY_MEDIA_VERIFIER_APPROVED=true`, which says that it passed the
+/// evaluation gate in `docs/video-verifier-contract.md`.
+///
+/// # Errors
+///
+/// When a confirmation is missing. The server must not start then.
 pub fn check_production_ai_deployment(
 	config: &VerifierConfig,
 	environment: &HashMap<String, String>,
 	is_production: bool,
-) -> Result<(), String> {
+) -> Result<(), ConfigError> {
 	if !is_production {
 		return Ok(());
 	}
@@ -145,25 +155,29 @@ pub fn check_production_ai_deployment(
 		VerifierMode::ManualReview => Ok(()),
 		VerifierMode::OpenRouter => {
 			if !guardrail_confirmed(environment) {
-				return Err(
-					"Production OpenRouter mode requires VERILY_OPENROUTER_PROMPT_INJECTION_GUARD=block and VERILY_OPENROUTER_PROMPT_INJECTION_GUARD_CONFIRMED=true."
-						.to_string(),
-				);
+				return Err(ConfigError::Invalid(
+					"VERILY_OPENROUTER_PROMPT_INJECTION_GUARD=block and VERILY_OPENROUTER_PROMPT_INJECTION_GUARD_CONFIRMED=true are required in production",
+				));
 			}
 			if !config.require_zero_data_retention {
-				return Err("Production OpenRouter mode requires zero data retention.".to_string());
+				return Err(ConfigError::Invalid(
+					"VERILY_OPENROUTER_REQUIRE_ZDR=true is required in production",
+				));
 			}
 			if config.endpoint.as_deref() != Some(OPENROUTER_URL) {
-				return Err(
-					"Production OpenRouter mode requires the pinned OpenRouter address."
-						.to_string(),
-				);
+				return Err(ConfigError::Invalid(
+					"VERILY_OPENROUTER_URL must stay the pinned OpenRouter address in production",
+				));
 			}
 			Ok(())
 		}
 		VerifierMode::Cloud => {
-			if config.endpoint.is_none() || config.token.is_none() {
-				return Err("Cloud verifier mode requires endpoint and token.".to_string());
+			if !setting(environment, "VERILY_MEDIA_VERIFIER_APPROVED")
+				.is_some_and(|approved| approved.eq_ignore_ascii_case("true"))
+			{
+				return Err(ConfigError::Invalid(
+					"VERILY_MEDIA_VERIFIER_APPROVED=true is required in production, once the service passed its evaluation",
+				));
 			}
 			Ok(())
 		}
@@ -173,6 +187,26 @@ pub fn check_production_ai_deployment(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_service_of_your_own_needs_approval_in_production() {
+		let mut env = crate::cost::tests::own_service();
+		let config = VerifierConfig::from_resolved(&env, Some("tok"), None).unwrap();
+		assert!(check_production_ai_deployment(&config, &env, false).is_ok());
+		for (approved, allowed) in [
+			("", false),
+			("false", false),
+			("yes", false),
+			("true", true),
+		] {
+			env.insert("VERILY_MEDIA_VERIFIER_APPROVED".into(), approved.into());
+			assert_eq!(
+				check_production_ai_deployment(&config, &env, true).is_ok(),
+				allowed,
+				"{approved}"
+			);
+		}
+	}
 
 	#[test]
 	fn production_ai_preflight_fails_closed_without_guardrail() {
