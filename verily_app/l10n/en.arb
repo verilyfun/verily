@@ -4990,6 +4990,22 @@
   "@appealsSaveFailed": {
     "description": "Shown when an appeal decision fails."
   },
+  "appealsLargeReward": "This reward is large, so only a Verily reviewer can accept it. They have this appeal too.",
+  "@appealsLargeReward": {
+    "description": "Shown when a creator tries to accept an appeal whose reward only a Verily reviewer may release."
+  },
+  "appealsAlreadyDecided": "Someone already decided this appeal.",
+  "@appealsAlreadyDecided": {
+    "description": "Shown when an appeal was decided or withdrawn before this decision arrived."
+  },
+  "appealsCannotAccept": "This proof can't be accepted any more. You can still turn the appeal down.",
+  "@appealsCannotAccept": {
+    "description": "Shown when a rule that no person may waive keeps an appeal from being accepted."
+  },
+  "appealsProofFailedTitle": "We couldn't load the proof",
+  "@appealsProofFailedTitle": {
+    "description": "Title of the error on an appeal card whose proof did not load."
+  },
   "appTitle": "Verily",
   "@appTitle": {
     "description": "The app's name, shown in the task switcher and page headers."

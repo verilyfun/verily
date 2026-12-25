@@ -1491,6 +1491,37 @@ pub struct AppealItem {
 	pub resolution_note: Option<String>,
 }
 
+/// A rejected proof that an appeal is about, for whoever decides it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AppealProof {
+	pub id: String,
+	pub kind: ProofKind,
+	pub requirement: String,
+	/// What the proof had to show.
+	pub instructions: String,
+	/// The word the person was asked to say in this recording.
+	#[serde(default)]
+	pub spoken_word: Option<String>,
+	/// What Verily measured. A creator gets it for a recording only.
+	#[serde(default)]
+	pub measured: Option<ProofMeasurement>,
+	/// Short-lived version-pinned URL, minted for this one request.
+	#[serde(default)]
+	pub media_review_url: Option<String>,
+	/// Absolute expiry of the link in Unix milliseconds.
+	#[serde(default)]
+	pub media_expires_at_ms: Option<i64>,
+}
+
+impl std::fmt::Debug for AppealProof {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("AppealProof")
+			.field("id", &self.id)
+			.field("kind", &self.kind)
+			.finish_non_exhaustive()
+	}
+}
+
 /// The fewest characters a report or an appeal of a safety decision needs, so
 /// that there is something to act on.
 pub const MIN_SAFETY_TEXT_CHARS: usize = 10;

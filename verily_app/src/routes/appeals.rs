@@ -10,12 +10,15 @@ use leptoskit::prelude::Get;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
+use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
+use crate::appeal_proof::use_appealed;
 use crate::chrome;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AppealItem;
 use crate::model::AppealStatus;
@@ -117,6 +120,7 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
 	let note = remember(&format!("appeal.{}.note", item.id), String::new);
+	let proof = use_appealed(&item.id);
 	let feedback = remember(&format!("appeal.{}.feedback", item.id), String::new);
 	let resolve = mutation(
 		&format!("appeal.{}.decision", item.id),
@@ -137,10 +141,12 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 					.invalidate_scope(&query_scope::<GetAction>())
 					.await;
 			})
-			.with_on_error(move |_| {
-				feedback.set(l10n.appeals_save_failed().to_owned());
+			.with_on_error(move |args| {
+				feedback.set(refusal(&args.error, &l10n).to_owned());
 			}),
 	);
+	// They read the answer, so there has to be one.
+	let answered = !note.get().trim().is_empty();
 	let sent = resolve.variables().filter(|_| resolve.is_pending());
 	let button = |overturn: bool, label: &'static str, offset: i64| {
 		if sent.as_ref().is_some_and(|sent| sent.overturn == overturn) {
@@ -148,10 +154,15 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 			let saving = feedback.get().is_empty();
 			return chrome::Waiting(if saving { l10n.saving() } else { label }, false);
 		}
+		let seen = if overturn {
+			proof.can_accept()
+		} else {
+			proof.can_reject()
+		};
 		let appeal_id = item.id.clone();
 		chrome::Quiet::builder()
 			.label(label)
-			.disabled(sent.is_some())
+			.disabled(sent.is_some() || !answered || !seen)
 			.on_press(move || {
 				if !resolve.is_pending() {
 					resolve.mutate(ResolveAppeal {
@@ -180,6 +191,7 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 					.child(chrome::Label(l10n.appeals_reason_heading()))
 					.child(chrome::Body(item.reason)),
 			)
+			.with(proof.view())
 			.with(
 				View()
 					.class("flex flex-col gap-2")
@@ -193,6 +205,8 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 					)
 					.child(chrome::Muted(l10n.appeals_note_hint())),
 			)
+			.with(chrome::Muted(l10n.appeals_accept_body()))
+			.with(chrome::Muted(l10n.appeals_reject_body()))
 			.with(
 				View()
 					.class("flex flex-row flex-wrap items-center justify-between gap-3 pt-2")
@@ -204,6 +218,19 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 				move || chrome::Body(feedback.get()).role(AriaRole::Alert),
 			)),
 	)
+}
+
+/// Why a decision wasn't saved, and whether trying again helps.
+fn refusal(error: &FnError, l10n: &L10n) -> &'static str {
+	match error.message() {
+		"notReviewer" => l10n.appeals_large_reward(),
+		"alreadyResolved" | "notFound" => l10n.appeals_already_decided(),
+		"reviewMediaUnavailable" => l10n.review_media_unavailable(),
+		"reviewClosed" | "missingProof" | "ambiguousProof" | "notRejected" => {
+			l10n.appeals_cannot_accept()
+		}
+		_ => l10n.appeals_save_failed(),
+	}
 }
 
 /// One appeal the signed-in participant filed.
@@ -249,7 +276,10 @@ mod tests {
 	#[test]
 	fn one_press_decides_an_appeal_once_and_says_so_until_the_answer() {
 		let open = || {
-			Visit::open(Route::Appeals, |client| {
+			let mut page = Visit::open(Route::Appeals, |client| {
+				for id in ["bridge", "gate"] {
+					crate::appeal_proof::answer_without_recordings(client, id);
+				}
 				let appeals = ["bridge", "gate"].map(|id| AppealItem {
 					id: id.into(),
 					attempt_id: format!("{id}-attempt"),
@@ -268,7 +298,11 @@ mod tests {
 					ListMyAppeals {}.into(),
 					Vec::new(),
 				);
-			})
+			});
+			for row in 0..2 {
+				page.write("Your answer", row, "Seen.");
+			}
+			page
 		};
 		assert_one_request_per_press::<ResolveAppeal>(
 			open,
