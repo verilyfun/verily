@@ -332,7 +332,6 @@ pub enum Outcome {
 pub fn ProofRow(
 	text: impl Into<String>,
 	outcome: Outcome,
-	#[prop(optional, into)] detail: Option<String>,
 	#[prop(default = 1)] seed: i64,
 ) -> Element {
 	let text = text.into();
@@ -343,12 +342,7 @@ pub fn ProofRow(
 	View()
 		.class("flex flex-row items-center gap-3 min-h-11")
 		.children(Fragment::new().with(mark))
-		.child(
-			View()
-				.class("flex-1 min-w-0 gap-1")
-				.child(Body(text))
-				.children(detail.map(Muted)),
-		)
+		.child(View().class("flex-1 min-w-0").child(Body(text)))
 }
 
 /// A page that is still loading.

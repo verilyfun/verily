@@ -52,6 +52,15 @@ RUN leptoskit build --release --platform web \
     && cp target/release/verily-kit /usr/local/bin/verily-kit \
     && cargo run --release --package verily_site --locked -- /workspace/dist/site
 
+# The library that replays on-device checks, checked against its SHA-256.
+FROM --platform=linux/amd64 debian:trixie-slim AS mediapipe
+
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends ca-certificates curl unzip \
+    && rm -rf /var/lib/apt/lists/*
+COPY tool/install_mediapipe.sh /usr/local/bin/install_mediapipe.sh
+RUN install_mediapipe.sh /opt/mediapipe
+
 FROM --platform=linux/amd64 debian:trixie-slim AS runtime
 
 RUN apt-get update \
@@ -67,20 +76,29 @@ COPY --from=build /workspace/leptoskit.toml /app/leptoskit.toml
 COPY --from=build /workspace/monosecret.toml /app/monosecret.toml
 COPY --from=build /workspace/dist /app/dist
 
+# The build fails here when the image lacks something the library links to.
+COPY --from=mediapipe /opt/mediapipe /opt/mediapipe
+RUN linked="$(ldd /opt/mediapipe/libmediapipe.so)" \
+    && ! echo "$linked" | grep "not found"
+ENV MEDIAPIPE_LIBRARY_PATH=/opt/mediapipe/libmediapipe.so
+
 # Pre-bake and SHA-256 verify the pinned MediaPipe local-check models so the
-# server never downloads model weights at runtime.
+# server never downloads model weights at runtime. It looks each one up as
+# `<sha256>.model`.
 RUN mkdir -p /app/local-check-models \
     && cd /app/local-check-models \
     && curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
-       --output 97952348cf6a6a4915c2ea1496b4b37ebabc50cbbf80571435643c455f2b0482 \
+       --output 97952348cf6a6a4915c2ea1496b4b37ebabc50cbbf80571435643c455f2b0482.model \
        https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task \
     && curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
-       --output 0720bf247bd76e6594ea28fa9c6f7c5242be774818997dbbeffc4da460c723bb \
+       --output 0720bf247bd76e6594ea28fa9c6f7c5242be774818997dbbeffc4da460c723bb.model \
        https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite \
     && curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
-       --output 4d8b4a53282dc83ef04e3e7dbc4fbc98082e34e44ed798e16c3a0cdd4c584faf \
+       --output 4d8b4a53282dc83ef04e3e7dbc4fbc98082e34e44ed798e16c3a0cdd4c584faf.model \
        https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/1/yamnet.tflite \
-    && for file in *; do echo "$file  $file" | sha256sum --check --strict -; done
+    && for file in *.model; do \
+         echo "${file%.model}  $file" | sha256sum --check --strict || exit 1; \
+       done
 
 ENV VERILY_BIND_ADDRESS=0.0.0.0 \
     VERILY_PORT=8184 \
