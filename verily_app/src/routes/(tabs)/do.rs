@@ -12,6 +12,7 @@ use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::Heading;
 use leptoskit::prelude::Pressable;
 use leptoskit::prelude::RwSignal;
@@ -165,6 +166,7 @@ fn Nearby(
 				.disabled(locating.get())
 				.seed(121)
 				.on_press(move || {
+					let searched = area.get_untracked();
 					locating.set(true);
 					location_notice.set(String::new());
 					Executor::spawn_local(async move {
@@ -175,8 +177,11 @@ fn Nearby(
 						if let Err(fault) = found {
 							location_notice.set(fault.message(&l10n).to_owned());
 						}
-						// What is near an earlier place says nothing about this one.
-						area.set(None);
+						// This place takes over from an earlier search, but not from
+						// one that someone made while the phone looked for them.
+						if area.get_untracked() == searched {
+							area.set(None);
+						}
 						point.set(found.ok());
 						locating.set(false);
 					});

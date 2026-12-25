@@ -128,7 +128,7 @@ impl Schedule {
 
 	pub fn can_fund(self, amount: &str) -> bool {
 		!self.pending.get()
-			&& self.funding.get() != DraftFunding::Locked
+			&& !self.funding.get().was_funded()
 			&& self.saved.get().is_some_and(|(saved, terms)| {
 				!saved.is_empty()
 					&& amount == saved

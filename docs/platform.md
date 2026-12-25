@@ -106,13 +106,17 @@ Content-Type: application/json
   revision. Repeating a publish whose answer was lost, with the same
   `expectedRevision`, returns the live action.
 - Rewards are not attached through the API in v1: the creator adds and funds
-  them in the Verily app, then publishes with `expectedRevision`.
+  them in the Verily app, then publishes with `expectedRevision`. A draft whose
+  reward was funded and has ended since is refused as `reward_ended`, because a
+  published action can't get a new reward. Its creator can still publish it
+  without one in the app. A paused action resumes whatever its reward does.
 - Codes: 401 `invalid_credentials`; 404 for an action that is not this App's;
   409 `action_key_taken`, `revision_conflict`, `not_live`,
   `revision_completed`, or `invalid_state` (publishing an action held for
   safety review, or posting the key of a published action); 422
-  `invalid_request`, `unsafe_text`, `app_unavailable`, `reward_not_funded`, or
-  `reward_terms_locked` (updating a draft whose reward funding has started);
+  `invalid_request`, `unsafe_text`, `app_unavailable`, `reward_not_funded`,
+  `reward_ended`, or `reward_terms_locked` (updating a draft whose reward
+  funding has started);
   503 `unavailable` when Verily is too busy, which is safe to retry. Any other
   failure is a 500 `internal_error` and is logged as an error. Action writes
   and confirmations share one limit of 120 requests per minute per App.

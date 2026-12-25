@@ -625,7 +625,7 @@ evidence, in its own process, and that replay is what decides.
   otherwise rejected (`local_check_not_matched`).
 - **Length.** The replay also measures the recording. A match in a recording
   that is more than a second shorter or longer than the rule allows goes to a
-  person (`media_duration_out_of_range`).
+  person (`media_duration_out_of_range`, shown to them as `recording_length`).
 - **Vote.** Every replay is also kept as a vote with the model id, the model's
   SHA-256, the best score as its confidence, and how long it took.
 - **More than a label.** A model that knows labels cannot hear a spoken word or
@@ -689,6 +689,16 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   that need a person, with a five-minute private link to the exact pinned
   version, and records `accepted` or `rejected`. Accepting completes the
   attempt.
+- **What was measured.** A check-in, a venue code and a movement leave nothing
+  to look at, so the queue says how they came out: how far the check-in was
+  from the place, next to the radius and the accuracy the phone gave; how many
+  movements were counted out of how many, or whether the phone was held still;
+  that the code was right; that the App confirmed. For a recording with a local
+  check it says whether the check matched and how long the recording runs. The
+  server works these out when the proof comes in and stores them with it
+  (`evidence.measurement`). They hold no coordinates and no model's score, only
+  reviewers see them, and they decide nothing. Older proof says that there is
+  no measurement.
 - **Large rewards** always reach that queue. When every proof is accepted and
   the attempt would win a payout above the review threshold, each proof that no
   reviewer has decided gets a `payout-value-review` decision with the reason

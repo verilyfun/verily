@@ -97,7 +97,8 @@ fn center(cell: MapCell) -> LatLng {
 	LatLng::new(latitude, longitude)
 }
 
-/// The camera that shows every cell beside the zoom buttons.
+/// The camera that shows every cell beside the zoom buttons and above the
+/// credit.
 ///
 /// It cuts the longitude circle in its largest empty gap, so neighbouring
 /// cells across the date line stay together.
@@ -116,6 +117,9 @@ fn fit(cells: &[MapCell], (width, height): Size) -> Camera {
 		.map(|pair| (pair[0], pair[1]))
 		.max_by_key(|(from, to)| to - from)
 		.unwrap_or((first, first));
+	// The same cell a full turn further east would round to another longitude,
+	// and a single place could then span the whole world.
+	let west = if west == first + WORLD { first } else { west };
 	let bounds = LatLngBounds::new(
 		center(MapCell {
 			north: south,
@@ -124,10 +128,9 @@ fn fit(cells: &[MapCell], (width, height): Size) -> Camera {
 		.wrapped(),
 		center(MapCell { north, east: last }).wrapped(),
 	);
-	let free = width - street_map::CONTROLS;
-	let camera = Camera::fit(bounds, free, height, INSET);
-	Camera::new(camera.center, camera.zoom.min(OPENING_ZOOM))
-		.dragged(-street_map::CONTROLS / 2.0, 0.0)
+	let (right, bottom) = (street_map::CONTROLS, street_map::CREDIT);
+	let camera = Camera::fit(bounds, width - right, height - bottom, INSET);
+	Camera::new(camera.center, camera.zoom.min(OPENING_ZOOM)).dragged(-right / 2.0, -bottom / 2.0)
 }
 
 /// Pins whose targets would overlap share one. Moving the map keeps the
@@ -214,6 +217,7 @@ pub(super) fn actions(
 	let l = use_l10n();
 	let searching = found.is_none();
 	let (cards, pins) = found.unwrap_or_default();
+	let page_is_full = cards.len() >= CATALOGUE_PAGE;
 	// Responses can refresh independently. A pin can only open a card that
 	// is still in the filtered list, and unplaced cards remain in List.
 	let placed: Vec<_> = cards
@@ -245,15 +249,25 @@ pub(super) fn actions(
 		_ => fit(&cells, size),
 	});
 	let move_to: OnCamera = {
-		let cells = cells.clone();
-		Arc::new(move |camera| moved.set(Some((cells.clone(), camera))))
+		// Someone who leaves a search finds the map around its own places
+		// again, so a view from one belongs to none.
+		let places = if search.area {
+			Vec::new()
+		} else {
+			cells.clone()
+		};
+		Arc::new(move |camera| moved.set(Some((places.clone(), camera))))
 	};
 	let markers = group(&cells, camera, size);
 	let selection = remember("do.map.selection", String::new);
 	let selected = selection.get();
+	let chosen = placed
+		.iter()
+		.position(|(card, _)| card.id == selected)
+		.unwrap_or(0);
 	let active = markers
 		.iter()
-		.position(|marker| marker.indices.iter().any(|&i| placed[i].0.id == selected))
+		.position(|marker| marker.indices.contains(&chosen))
 		.unwrap_or(0);
 	let open: &[usize] = markers.get(active).map_or(&[], |marker| &marker.indices);
 	let on_screen = |marker: &Marker| {
@@ -310,10 +324,13 @@ pub(super) fn actions(
 				.camera(camera)
 				.on_camera(Arc::clone(&move_to))
 				.closest(CLOSEST)
+				// Its own place, because a shared pin stands at another one.
 				.held(
-					markers
-						.get(active)
-						.map_or((size.0 / 2.0, size.1 / 2.0), |marker| (marker.x, marker.y)),
+					cells
+						.get(chosen)
+						.map_or((size.0 / 2.0, size.1 / 2.0), |&cell| {
+							camera.project(center(cell), size.0, size.1)
+						}),
 				)
 				.marks(marks)
 				.build(),
@@ -350,7 +367,7 @@ pub(super) fn actions(
 	// answer holds. Then it has the closest ones.
 	let known = search.origin.map(|origin| {
 		let farthest = placed.last().and_then(|(_, pin)| pin.distance_meters);
-		let reach = farthest.filter(|_| placed.len() >= CATALOGUE_PAGE);
+		let reach = farthest.filter(|_| page_is_full);
 		// Distances are rounded to 500 m.
 		(
 			origin,
@@ -366,7 +383,10 @@ pub(super) fn actions(
 			Some(
 				chrome::Quiet::builder()
 					.label(l.do_area_search())
-					.on_press(move || on_search(cell))
+					.on_press(move || {
+						moved.set(Some((Vec::new(), camera)));
+						on_search(cell);
+					})
 					.seed(135)
 					.build(),
 			)
@@ -514,12 +534,31 @@ mod tests {
 		assert_eq!(markers[0].indices, [0, 1]);
 		assert!(markers[0].x < markers[1].x && markers[0].y > markers[1].y);
 		for marker in markers {
-			assert!((INSET - 1.0..=SMALLEST.1 - INSET + 1.0).contains(&marker.y));
+			let bottom = SMALLEST.1 - street_map::CREDIT - INSET;
+			assert!(
+				(INSET - 1.0..=bottom + 1.0).contains(&marker.y),
+				"{marker:?}"
+			);
 			assert!(marker.x >= INSET - 1.0);
 			assert!(marker.x <= SMALLEST.0 - street_map::CONTROLS - INSET + 1.0);
 		}
 		let across = f64::from(SMALLEST.0) * metres(camera);
 		assert!((15_000.0..25_000.0).contains(&across), "{across}");
+	}
+
+	#[test]
+	fn places_on_one_longitude_open_on_their_streets_everywhere() {
+		let half = 180 * MapCell::PER_DEGREE;
+		for east in -half..half {
+			let [south, north] = [10_300, 10_301].map(|north| MapCell { north, east });
+			for cells in [&[south][..], &[south, north]] {
+				let camera = fit(cells, SMALLEST);
+				assert!(camera.zoom > 12.0, "{cells:?}: {camera:?}");
+				let (x, _) = camera.project(center(south), SMALLEST.0, SMALLEST.1);
+				let middle = (SMALLEST.0 - street_map::CONTROLS) / 2.0;
+				assert!((x - middle).abs() < 0.5, "{cells:?}: {x}");
+			}
+		}
 	}
 
 	#[test]
@@ -541,7 +580,11 @@ mod tests {
 		let cells = world.map(|(lat, lng)| MapCell::rounded(lat, lng).unwrap());
 		let camera = fit(&cells, SMALLEST);
 		for marker in group(&cells, camera, SMALLEST) {
-			assert!((INSET - 1.0..=SMALLEST.1 - INSET + 1.0).contains(&marker.y));
+			let bottom = SMALLEST.1 - street_map::CREDIT - INSET;
+			assert!(
+				(INSET - 1.0..=bottom + 1.0).contains(&marker.y),
+				"{marker:?}"
+			);
 			assert!(marker.x >= INSET - 1.0, "{marker:?}");
 			let right = SMALLEST.0 - street_map::CONTROLS - INSET;
 			assert!(marker.x <= right + 1.0, "{marker:?}");
@@ -1078,6 +1121,44 @@ mod tests {
 	}
 
 	#[test]
+	fn nearby_is_near_the_person_again_after_one_search() {
+		let (mut ui, _, room, answer) = nearby_and_beyond(390.0);
+		open_map(&mut ui, room);
+		let walk = button("Show Walk");
+		let before = ui.find(&walk).unwrap().frame;
+		for _ in 0..3 {
+			ui.tap(&button("Zoom out")).unwrap();
+		}
+		for _ in 0..6 {
+			ui.tap(&button("Move the map west")).unwrap();
+		}
+		answer(&[]);
+		ui.tap(&button("Search this area")).unwrap();
+		assert!(ui.find_all(&walk).is_empty());
+		ui.tap(&button("Nearby")).unwrap();
+		assert_eq!(ui.find(&walk).unwrap().frame, before);
+	}
+
+	#[test]
+	fn a_late_location_leaves_a_newer_search_alone() {
+		let (mut ui, _, room, answer) = nearby_and_beyond(390.0);
+		open_map(&mut ui, room);
+		for _ in 0..3 {
+			ui.tap(&button("Zoom out")).unwrap();
+		}
+		for _ in 0..6 {
+			ui.tap(&button("Move the map west")).unwrap();
+		}
+		ui.tap(&button("Use my location")).unwrap();
+		answer(&[("Read", 4, 0)]);
+		ui.tap(&button("Search this area")).unwrap();
+		let read = ui.find(&button("Show Read")).unwrap().frame;
+		crate::test_runtime::settle();
+		ui.pump();
+		assert_eq!(ui.find(&button("Show Read")).unwrap().frame, read);
+	}
+
+	#[test]
 	fn the_map_stays_while_it_is_searched() {
 		let (mut ui, _, room) = nearby(390.0);
 		ui.tap(&button("Places")).unwrap();
@@ -1089,6 +1170,27 @@ mod tests {
 		assert_eq!(ui.find(&Finder::test_id("do-map")).unwrap().frame, map);
 		assert!(ui.find(&Finder::text("Looking for actions here…")).is_ok());
 		assert!(ui.find_all(&button("Search this area")).is_empty());
+	}
+
+	#[test]
+	fn zooming_holds_the_chosen_place_while_it_shares_a_pin() {
+		let (mut ui, _, room) = nearby(320.0);
+		open_map(&mut ui, room);
+		let sing = button("Show 2 actions including Sing");
+		ui.tap(&sing).unwrap();
+		let start = ui.find(&sing).unwrap().frame;
+		for _ in 0..3 {
+			ui.tap(&button("Zoom out")).unwrap();
+		}
+		assert!(ui.find(&button("Show 3 actions including Walk")).is_ok());
+		for _ in 0..3 {
+			ui.tap(&button("Zoom in")).unwrap();
+		}
+		let back = ui.find(&sing).unwrap().frame;
+		assert!(
+			(back.x - start.x).abs() < 0.1 && (back.y - start.y).abs() < 0.1,
+			"{start:?} {back:?}"
+		);
 	}
 
 	#[test]
@@ -1110,6 +1212,7 @@ mod tests {
 			assert_eq!(credit.props.href(), Some(address));
 			assert!(credit.frame.x + credit.frame.width <= map.x + map.width);
 			assert!(credit.frame.y + credit.frame.height <= map.y + map.height);
+			assert!(credit.frame.y >= map.y + map.height - street_map::CREDIT);
 		}
 	}
 

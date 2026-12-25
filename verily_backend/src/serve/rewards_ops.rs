@@ -21,6 +21,7 @@ use verily_shared::RewardPoolView;
 
 use super::amount_label;
 use super::backend;
+use super::catalogue::owned_action;
 use super::me;
 use super::name;
 use super::parse_id;
@@ -39,16 +40,22 @@ pub async fn get_reward_pool(
 	Ok(pool_status(pool))
 }
 
-/// Derives the escrow and vault addresses a creator wallet signs `OpenEscrow` for.
+/// Derives the escrow and vault addresses a creator wallet signs `OpenEscrow` for,
+/// if the draft is still at the `revision` whose terms they read.
 pub async fn prepare_reward_funding(
 	cx: &rpc::MutationCx,
 	action_id: String,
 	creator_wallet: String,
+	revision: i64,
 ) -> rpc::Result<FundingPlanView> {
 	let creator = me(cx.context())?;
 	require_active(cx.tx(), creator).await?;
 	let backend = backend(cx.context())?;
 	let action_uuid = parse_id(&action_id)?;
+	let action = owned_action(cx.tx(), creator, action_uuid).await?;
+	if action.revision != revision {
+		return Err(rpc::Error::conflict("revisionConflict"));
+	}
 	let plan = store::prepare_funding(
 		cx.tx(),
 		&backend.rewards,
