@@ -2053,7 +2053,7 @@
   },
   "doOpenSettings": "Open settings",
   "@doOpenSettings": {
-    "description": "Opens the system settings for Verily."
+    "description": "Opens this app's page in the system settings."
   },
   "doNearbyServicesOffTitle": "Location services are off",
   "@doNearbyServicesOffTitle": {
@@ -3766,10 +3766,6 @@
   "captureMicrophonePermissionBody": "Allow microphone access for Verily in your phone's settings. Your recording needs sound for this action.",
   "@captureMicrophonePermissionBody": {
     "description": "Explains how to turn microphone access back on."
-  },
-  "captureOpenSettings": "Open settings",
-  "@captureOpenSettings": {
-    "description": "Button that opens this app's system settings."
   },
   "captureAudioTitle": "Record audio",
   "@captureAudioTitle": {
