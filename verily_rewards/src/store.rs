@@ -626,26 +626,76 @@ pub async fn wins_reviewed_payout(
 	account_id: Uuid,
 	proof_received_at: Timestamp,
 ) -> Result<bool, RewardsError> {
-	let Some(pool) = pool_for_action(connection, action_id).await? else {
+	let Some((pool, own)) = reward_within_reach(
+		connection,
+		action_id,
+		attempt_id,
+		account_id,
+		proof_received_at,
+	)
+	.await?
+	else {
 		return Ok(false);
 	};
-	if !is_payable(&pool, proof_received_at, Utc::now())
-		|| !review_blocks_release(
+	Ok(own.is_none_or(|payout| payout.person_accepted_by.is_none())
+		&& review_blocks_release(
 			pool.amount_per_payout,
 			Some(rewards.review_threshold_atoms),
 			false,
-		) {
-		return Ok(false);
+		))
+}
+
+/// The pool that this attempt has a payout from, or would win one from when it
+/// verifies now. Nothing is locked or reserved, as in [`wins_reviewed_payout`].
+///
+/// # Errors
+///
+/// Returns [`RewardsError::Store`] or [`RewardsError::Contended`] when the
+/// database cannot be read.
+pub async fn winnable_pool(
+	connection: &impl Read,
+	action_id: leptoskit_db::Id<ActionRow>,
+	attempt_id: Uuid,
+	account_id: Uuid,
+	proof_received_at: Timestamp,
+) -> Result<Option<RewardPoolRow>, RewardsError> {
+	let reward = reward_within_reach(
+		connection,
+		action_id,
+		attempt_id,
+		account_id,
+		proof_received_at,
+	)
+	.await?;
+	Ok(reward.map(|(pool, _)| pool))
+}
+
+/// A pool that still pays for proof received then, with the payout this attempt
+/// already has. Nothing when it has none and couldn't win one.
+async fn reward_within_reach(
+	connection: &impl Read,
+	action_id: leptoskit_db::Id<ActionRow>,
+	attempt_id: Uuid,
+	account_id: Uuid,
+	proof_received_at: Timestamp,
+) -> Result<Option<(RewardPoolRow, Option<RewardPayoutRow>)>, RewardsError> {
+	let Some(pool) = pool_for_action(connection, action_id).await? else {
+		return Ok(None);
+	};
+	if !is_payable(&pool, proof_received_at, Utc::now()) {
+		return Ok(None);
 	}
-	let payouts = RewardPayoutRow::query()
+	let mut payouts = RewardPayoutRow::query()
 		.filter(|row| row.pool_id.eq(pool.id) & row.account_id.eq(account_id))
 		.all(connection)
 		.await?;
-	if let Some(own) = payouts.iter().find(|row| row.attempt_id == attempt_id) {
-		return Ok(own.person_accepted_by.is_none());
+	if let Some(own) = payouts.iter().position(|row| row.attempt_id == attempt_id) {
+		let own = payouts.swap_remove(own);
+		return Ok(Some((pool, Some(own))));
 	}
 	let wins = i64::try_from(payouts.len()).unwrap_or(i64::MAX);
-	Ok(wins < pool.max_wins_per_account && pool.payouts_reserved < pool.max_payouts)
+	let wins = wins < pool.max_wins_per_account && pool.payouts_reserved < pool.max_payouts;
+	Ok(wins.then_some((pool, None)))
 }
 
 // RPC mutations already own a transaction. Jobs and direct callers can also
