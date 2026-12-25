@@ -53,6 +53,7 @@ use crate::model::PlaceCheck;
 use crate::model::PlaceRetry;
 use crate::model::ProofKind;
 use crate::model::ProofReceipt;
+use crate::model::RecordingLimits;
 use crate::model::StoredProof;
 use crate::movement::{MovementCue, is_ball_skill};
 use crate::ops::BeginCapture;
@@ -878,79 +879,51 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		_ if word.is_some() => l10n.capture_record_start(),
 		_ => l10n.action_start(),
 	};
-	chrome::Page::builder()
+	let filming = phase.get() == Phase::Recording
+		&& window
+			.as_ref()
+			.is_some_and(|window| window.kind == ProofKind::Video);
+	let top = match phase.get() {
+		Phase::Working => chrome::Loading(if stop_rec.is_pending() {
+			l10n.review_media_loading()
+		} else if window.as_ref().is_some_and(|w| w.stored.is_some()) {
+			l10n.capture_sending()
+		} else if window.is_none() {
+			l10n.capture_window_loading()
+		} else if submit_motion.is_pending() {
+			l10n.capture_motion_sending()
+		} else if begin.is_pending() {
+			l10n.attempt_status_collecting_evidence()
+		} else {
+			l10n.capture_sending()
+		}),
+		Phase::Recording => LivePanel(filming, clock, limits, sound_level),
+		Phase::Moving => MovingPanel(stage, l10n.capture_motion_countdown_body().to_owned()),
+		Phase::SteppingBack => MovingPanel(stage, l10n.movement_capture_step_back().to_owned()),
+		Phase::Review | Phase::PreviewFailed | Phase::Previewing => {
+			chrome::Heading(l10n.capture_review_title(), None)
+		}
+		Phase::Finished(outcome) => return outcome_page(route, navigation, outcome),
+		Phase::Ready
+		| Phase::PluginMissing
+		| Phase::AccessOff(_)
+		| Phase::NoLocation(_)
+		| Phase::CheckAgain(_)
+		| Phase::Interrupted
+		| Phase::Missed(_)
+		| Phase::Failed
+		| Phase::Refused(_)
+		| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
+	};
+	let (beside_picture, top) = if filming {
+		(Some(top), None)
+	} else {
+		(None, Some(top))
+	};
+	let page = chrome::Page::builder()
 		.children(
 			Fragment::new()
-				.with(match phase.get() {
-					Phase::Working => chrome::Loading(if stop_rec.is_pending() {
-						l10n.review_media_loading()
-					} else if window.as_ref().is_some_and(|w| w.stored.is_some()) {
-						l10n.capture_sending()
-					} else if window.is_none() {
-						l10n.capture_window_loading()
-					} else if submit_motion.is_pending() {
-						l10n.capture_motion_sending()
-					} else if begin.is_pending() {
-						l10n.attempt_status_collecting_evidence()
-					} else {
-						l10n.capture_sending()
-					}),
-					Phase::Recording => View()
-						.class(format!(
-							"items-center rounded-xl {}",
-							verily_ink::tone_class("bg", verily_ink::NIGHT)
-						))
-						.child(
-							View()
-								.class("relative w-64 min-h-32 justify-center px-8 py-6")
-								.child(sketches::viewfinder(256.0, 128.0, 71))
-								.child(Text(l10n.capture_live()).class(format!(
-									"text-center {} {}",
-									theme::HEADLINE,
-									verily_ink::tone_class("text", verily_ink::CHALK)
-								)))
-								.children(limits.map(|limits| {
-									let limit = recording::clock_label(limits.max_seconds);
-									Element::text_from(move || {
-										l10n.capture_elapsed(
-											&recording::clock_label(clock.seconds.get()),
-											&limit,
-										)
-									})
-									.class(format!(
-										"text-center font-[var(--mono)] {} {}",
-										theme::LABEL,
-										verily_ink::tone_class("text", verily_ink::CHALK)
-									))
-								}))
-								.children(
-									window
-										.as_ref()
-										.filter(|window| window.kind == ProofKind::Audio)
-										.map(|_| SoundMeter(sound_level)),
-								),
-						),
-					Phase::Moving => {
-						MovingPanel(stage, l10n.capture_motion_countdown_body().to_owned())
-					}
-					Phase::SteppingBack => {
-						MovingPanel(stage, l10n.movement_capture_step_back().to_owned())
-					}
-					Phase::Review | Phase::PreviewFailed | Phase::Previewing => {
-						chrome::Heading(l10n.capture_review_title(), None)
-					}
-					Phase::Finished(outcome) => return outcome_page(route, navigation, outcome),
-					Phase::Ready
-					| Phase::PluginMissing
-					| Phase::AccessOff(_)
-					| Phase::NoLocation(_)
-					| Phase::CheckAgain(_)
-					| Phase::Interrupted
-					| Phase::Missed(_)
-					| Phase::Failed
-					| Phase::Refused(_)
-					| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
-				})
+				.with(top)
 				.with(coaching)
 				.with(motion.map(|target| chrome::Title(crate::live::motion_target(target))))
 				.with(word.map(|word| {
@@ -1304,7 +1277,69 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						.build()
 				})),
 		)
-		.build()
+		.build();
+	match beside_picture {
+		Some(beside) => around_picture(beside, page),
+		None => page,
+	}
+}
+
+/// While a video records, the phone lays the camera's picture over the app: at
+/// the top right, 42% of the width and 38% of the height inside the safe area
+/// (`CameraViewfinder.kt` and `CameraPreview.swift`). So `beside` stays to its
+/// left, and the `page` scrolls below it.
+fn around_picture(beside: Element, page: Element) -> Element {
+	View()
+		.class(theme::PANE)
+		.child(
+			View()
+				.class(format!("{} shrink-0 min-h-[38%] pt-3", theme::COLUMN))
+				.child(View().class("w-1/2").child(beside)),
+		)
+		.child(page)
+}
+
+/// Says that the phone is recording, and for how long. The camera's picture
+/// takes the place of the drawn viewfinder while `filming`.
+#[component]
+fn LivePanel(
+	filming: bool,
+	clock: Clock,
+	limits: Option<RecordingLimits>,
+	sound_level: RwSignal<u8>,
+) -> Element {
+	let l10n = use_l10n();
+	let chalk = verily_ink::tone_class("text", verily_ink::CHALK);
+	View()
+		.test_id("capture-live")
+		.class(format!(
+			"items-center rounded-xl {}",
+			verily_ink::tone_class("bg", verily_ink::NIGHT)
+		))
+		.child(
+			View()
+				.class(if filming {
+					"w-full px-3 py-6"
+				} else {
+					"relative w-64 min-h-32 justify-center px-8 py-6"
+				})
+				.children((!filming).then(|| sketches::viewfinder(256.0, 128.0, 71)))
+				.child(
+					Text(l10n.capture_live())
+						.class(format!("text-center {} {chalk}", theme::HEADLINE,)),
+				)
+				.children(limits.map(|limits| {
+					let limit = recording::clock_label(limits.max_seconds);
+					Element::text_from(move || {
+						l10n.capture_elapsed(&recording::clock_label(clock.seconds.get()), &limit)
+					})
+					.class(format!(
+						"text-center font-[var(--mono)] {} {chalk}",
+						theme::LABEL,
+					))
+				}))
+				.children((!filming).then(|| SoundMeter(sound_level))),
+		)
 }
 
 fn coaching_panel(target: Target, counter: Counter) -> Element {
@@ -2407,6 +2442,48 @@ mod tests {
 				.find(&Finder::aria_role(AriaRole::Button, "Stop recording"))
 				.is_ok()
 		);
+	}
+
+	#[test]
+	fn the_camera_picture_covers_nothing_while_a_video_records() {
+		let mut window = stored_window(false);
+		window.stored = None;
+		window.kind = ProofKind::Video;
+		window.spoken_word = Some("anchor".into());
+		window.movement_kind = Some("squats".into());
+		window.target_repetitions = Some(10);
+		window.recording = Some(RecordingLimits {
+			min_seconds: 60,
+			max_seconds: 300,
+		});
+		let (mut tester, _) = capture_screen(Phase::Recording, "video", Some(window), None);
+		let clock = Finder::text("0:00 of 5:00");
+		for (width, height) in [(320.0, 568.0), (390.0, 844.0), (1024.0, 1366.0)] {
+			tester.resize(width, height).unwrap();
+			tester.pump();
+			// Where both phones put the picture.
+			let left = width * 0.58 - 16.0;
+			let bottom = 12.0 + height * 0.38;
+			for shown in [
+				Finder::test_id("capture-live"),
+				clock.clone(),
+				Finder::test_id("movement-coach"),
+				Finder::text("Say “anchor”"),
+				Finder::aria_role(AriaRole::Button, "Stop recording"),
+			] {
+				let frame = tester.find(&shown).unwrap().frame;
+				assert!(frame.width > 0.0 && frame.height > 0.0, "{frame:?}");
+				assert!(
+					frame.x + frame.width <= left || frame.y >= bottom,
+					"{shown:?} at {frame:?} on {width} × {height}"
+				);
+			}
+			let (live, line) = (
+				tester.find(&Finder::test_id("capture-live")).unwrap().frame,
+				tester.find(&clock).unwrap().frame,
+			);
+			assert!(line.x >= live.x && line.x + line.width <= live.x + live.width);
+		}
 	}
 
 	#[test]
