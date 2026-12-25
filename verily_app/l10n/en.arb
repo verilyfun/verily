@@ -1184,119 +1184,45 @@
       }
     }
   },
-  "fundingTitle": "Lock the reward in escrow",
-  "@fundingTitle": {
-    "description": "Title of the reward funding sheet."
-  },
-  "fundingIntro": "Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned.",
-  "@fundingIntro": {
-    "description": "Explains escrow funding."
-  },
-  "fundingWalletHeading": "Your payout wallet",
-  "@fundingWalletHeading": {
-    "description": "Heading for the creator's linked wallet."
-  },
-  "fundingWalletNeeded": "Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns.",
-  "@fundingWalletNeeded": {
-    "description": "Shown when no payout wallet is linked."
-  },
-  "fundingLinkWallet": "Link a wallet",
-  "@fundingLinkWallet": {
-    "description": "Button that links a wallet through Mobile Wallet Adapter."
-  },
-  "fundingWalletLinked": "Linked wallet {address}",
-  "@fundingWalletLinked": {
-    "description": "Shows the linked wallet's shortened address.",
-    "placeholders": {
-      "address": {
-        "type": "String"
-      }
-    }
-  },
-  "fundingNeedsAndroid": "Funding needs the Verily Android app and a Solana wallet, such as Phantom or Solflare, on the same phone.",
+  "fundingNeedsAndroid": "To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.",
   "@fundingNeedsAndroid": {
     "description": "Shown on platforms that cannot sign the funding transaction."
-  },
-  "fundingLoading": "Checking your wallet…",
-  "@fundingLoading": {
-    "description": "Shown while the linked wallet loads."
-  },
-  "fundingPreparing": "Preparing the escrow…",
-  "@fundingPreparing": {
-    "description": "Shown while the server prepares funding."
-  },
-  "fundingPerCompletion": "Per completion",
-  "@fundingPerCompletion": {
-    "description": "Escrow summary row: payout amount."
-  },
-  "fundingPayouts": "Payouts",
-  "@fundingPayouts": {
-    "description": "Escrow summary row: number of payouts."
-  },
-  "fundingTotal": "Total locked",
-  "@fundingTotal": {
-    "description": "Escrow summary row: total budget."
-  },
-  "fundingEnds": "Payouts end",
-  "@fundingEnds": {
-    "description": "Escrow summary row: end of payouts."
-  },
-  "fundingRefundFrom": "Refund available from",
-  "@fundingRefundFrom": {
-    "description": "Escrow summary row: when unused funds can be reclaimed."
   },
   "fundingApprove": "Approve in your wallet",
   "@fundingApprove": {
     "description": "Button that opens the wallet to sign and send the escrow transaction."
   },
-  "fundingConfirming": "Checking the escrow…",
-  "@fundingConfirming": {
-    "description": "Shown while the server verifies the escrow from chain state."
-  },
-  "fundingFunded": "Locked in escrow",
-  "@fundingFunded": {
-    "description": "Shown when the server reports the reward funded."
-  },
-  "fundingFundedBody": "{total} is in escrow. You can publish the action now.",
-  "@fundingFundedBody": {
-    "description": "Shown after funding succeeds.",
-    "placeholders": {
-      "total": {
-        "type": "String"
-      }
-    }
-  },
-  "fundingNotYet": "The escrow isn't confirmed yet. Try again in a moment.",
-  "@fundingNotYet": {
-    "description": "Shown when the server has not verified the escrow."
-  },
-  "fundingSentNotVisible": "Your wallet sent the escrow, but it isn't visible yet. Check again in a moment; there's no need to approve it twice.",
+  "fundingSentNotVisible": "We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice.",
   "@fundingSentNotVisible": {
-    "description": "Shown when the wallet sent the funding transaction but the server can't see the escrow on chain yet."
+    "description": "Shown when the wallet may have sent the funding transaction, and the server still can't see the escrow after a few minutes."
+  },
+  "fundingAlmostThere": "Solana has your escrow, and it's almost final. You don't need to approve anything again.",
+  "@fundingAlmostThere": {
+    "description": "Shown while the escrow is on chain but not finalized, so the reward doesn't count as funded yet."
+  },
+  "fundingMismatch": "There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again.",
+  "@fundingMismatch": {
+    "description": "Shown when the escrow on chain has other terms than the draft. The money in it is locked."
+  },
+  "fundingLapsed": "No money reached the escrow. You can fund this reward again.",
+  "@fundingLapsed": {
+    "description": "Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more."
+  },
+  "fundingDraftChanged": "This draft was changed somewhere else, so no money was sent.",
+  "@fundingDraftChanged": {
+    "description": "Shown when funding is refused because a newer version of the draft is stored. The wallet signed nothing."
+  },
+  "fundingOtherWallet": "You started funding this reward with another wallet, so nothing was sent from this one. Use the first wallet, or try again in a few minutes.",
+  "@fundingOtherWallet": {
+    "description": "Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one."
   },
   "fundingCheckAgain": "Check the escrow again",
   "@fundingCheckAgain": {
     "description": "Button that asks the server to look for an escrow the wallet already sent, without signing again."
   },
-  "fundingDevHeading": "Development escrow (developer only)",
-  "@fundingDevHeading": {
-    "description": "Heading of the debug-only local development funding step."
-  },
-  "fundingDevBody": "This server uses a local development escrow with no blockchain. Confirming records a development signature, and no money moves.",
-  "@fundingDevBody": {
-    "description": "Explains the debug-only development escrow."
-  },
-  "fundingDevConfirm": "Confirm development escrow",
-  "@fundingDevConfirm": {
-    "description": "Debug-only button that confirms a development escrow."
-  },
   "fundingUnavailable": "Rewards aren't available on this server yet.",
   "@fundingUnavailable": {
-    "description": "Shown in release builds when the server has no real escrow."
-  },
-  "fundingWalletUnavailable": "No Solana wallet answered. Install one that supports Mobile Wallet Adapter and try again.",
-  "@fundingWalletUnavailable": {
-    "description": "Wallet failure: no wallet available."
+    "description": "Shown when the server has no real escrow."
   },
   "fundingWalletCancelled": "You declined in your wallet. Nothing was sent.",
   "@fundingWalletCancelled": {
@@ -1305,10 +1231,6 @@
   "fundingWalletTimedOut": "Your wallet didn't answer in time. Try again.",
   "@fundingWalletTimedOut": {
     "description": "Wallet failure: timeout."
-  },
-  "fundingWalletWrongAccount": "That's a different wallet account. Approve with the wallet you linked.",
-  "@fundingWalletWrongAccount": {
-    "description": "Wallet failure: wrong account."
   },
   "fundingWalletInvalid": "Your wallet sent back something we couldn't use. Try again.",
   "@fundingWalletInvalid": {
