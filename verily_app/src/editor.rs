@@ -718,11 +718,6 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 									207,
 									Fragment::new()
 										.with(section(2, l10n.welcome_promise_place_title(), 208))
-										.with(
-											View()
-												.class("items-center")
-												.child(sketches::place_map(209)),
-										)
 										.with(problems.field(
 											Spot::Place,
 											place.get(),
