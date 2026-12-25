@@ -9,7 +9,7 @@ use std::sync::Arc;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::{Element, Fragment, Get, RwSignal, Set, Text, View};
 use leptoskit::yoga::Dimension;
-use leptoskit_skribble::maps::{Camera, LatLng, OnCamera};
+use leptoskit_skribble::maps::{Camera, LatLng, MAX_LATITUDE, OnCamera};
 use verily_ink::sketches;
 
 use super::place::Point;
@@ -66,7 +66,13 @@ pub(super) fn pin_map(
 	let l = use_l10n();
 	let room = Room::new(KEY);
 	let size = room.size().unwrap_or(SMALLEST);
+	// The map ends before the poles. A pin there keeps what was typed.
+	let point = point.filter(|(latitude, _)| latitude.abs() <= MAX_LATITUDE);
 	let camera = camera(point, view.get(), radius, size);
+	let reach = radius as f64 / street_map::metres(camera);
+	// A circle far larger than the map is only its hatching.
+	let area = (checked && point.is_some() && (4.0..4.0 * f64::from(size.0)).contains(&reach))
+		.then_some(reach as f32);
 	let place = Arc::new(place);
 	let move_to: OnCamera = {
 		let place = Arc::clone(&place);
@@ -89,14 +95,7 @@ pub(super) fn pin_map(
 		.aria_label(l.editor_pin_map_label());
 	if room.size().is_some() {
 		let middle = (size.0 / 2.0, size.1 / 2.0);
-		let mut marks = Vec::new();
-		if checked && point.is_some() && radius > 0 {
-			let reach = radius as f64 / street_map::metres(camera);
-			// A circle far larger than the map is only its hatching.
-			if (4.0..4.0 * f64::from(size.0)).contains(&reach) {
-				marks.push(street_map::area(middle, reach as f32));
-			}
-		}
+		let mut marks = Vec::from_iter(area.map(|reach| street_map::area(middle, reach)));
 		let (pin, tip) = if point.is_some() {
 			(street_map::filled_pin(217), street_map::PIN_TIP)
 		} else {
@@ -132,7 +131,7 @@ pub(super) fn pin_map(
 		);
 	}
 
-	let hint = if point.is_some() && checked {
+	let hint = if area.is_some() {
 		l.editor_pin_map_area_hint()
 	} else if point.is_some() {
 		l.editor_pin_map_hint()
