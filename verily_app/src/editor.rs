@@ -5,6 +5,7 @@
 
 mod budget;
 mod funding;
+mod pin_map;
 mod place;
 mod problems;
 mod rules;
@@ -730,7 +731,12 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 												place.set(next.to_owned());
 											},
 										))
-										.with(pin.fields(radius, saved_radius, problems)),
+										.with(pin.fields(
+											proofs.get().contains(&ProofKind::Presence),
+											radius,
+											saved_radius,
+											problems,
+										)),
 								)),
 						)
 						.child(

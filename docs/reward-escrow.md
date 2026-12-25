@@ -368,8 +368,22 @@ code instead. It moves nothing, and staging and production refuse it.
 `SolanaGateway` (`verily_rewards/src/chain.rs`) is built directly
 on `pina-rs/solana_kit` and `verily_rewards::custody` (Google Cloud KMS
 Ed25519 in staging/production, devnet-only local keypairs in development).
-Startup (`verily_rewards/src/config.rs`) validates the config
-before the server accepts traffic; any failure stops startup.
+Startup (`verily_rewards/src/config.rs`) validates the settings
+before the server accepts traffic, and an invalid one stops startup. The server
+then asks the network and the keys themselves, in the background
+(`verily_rewards/src/startup.rs`).
+
+Rewards stay off until those answers are right: nobody can fund one, and nothing
+is paid out. The rest of the server works meanwhile. The log tells the two
+reasons apart:
+
+- **No answer** is a warning (`rewards are off for now`), and from the sixth
+  time on an error. The server asks again after 5 seconds, then after ever longer
+  waits of up to 5 minutes.
+- **A wrong answer** is an error (`rewards are off until their configuration is
+  corrected`). Someone has to correct a setting, a permission in Google Cloud, or
+  the deployed program. The server asks again every hour. A changed setting needs
+  a restart.
 
 ### Keys
 
@@ -394,7 +408,14 @@ else.
 | Keys set        | Custody                                                              | Allowed                                                          |
 | --------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | Both KMS keys   | Cloud KMS Ed25519 key versions; the key bytes never reach the server | Every run mode; the only option for staging, production, mainnet |
-| Arbiter keypair | Solana CLI keypair JSON from Monosecret secrets                      | Development and test, devnet                                     |
+| Arbiter keypair | Solana CLI keypair JSON from Monosecret secrets                      | Code in the development or test run mode, on devnet; no server   |
+
+No server starts with a local keypair today: a debug build always uses the
+pretend chain, and a release build runs in the production mode, which refuses
+one. A run against devnet therefore needs a release build with both KMS keys.
+
+Without any key, rewards stay off and the log says so: nobody can fund one that
+this server couldn't pay out.
 
 Both modes pin each key's public address. A local keypair must be internally
 consistent and match its pinned address. A KMS key must report the pinned
@@ -410,7 +431,7 @@ and every signature KMS returns is verified locally before it is attached.
 | `VERILY_REWARD_SOLANA_RPC_URL` (secret)                                               | HTTPS without credentials in the authority; plain HTTP only for a loopback validator in development and test. Never logged: providers embed keys in it. |
 | `VERILY_REWARD_ARBITER_ADDRESS`, `VERILY_REWARD_FEE_PAYER_ADDRESS`                    | Pinned public keys.                                                                                                                                     |
 | `VERILY_REWARD_ARBITER_KEYPAIR`, `VERILY_REWARD_FEE_PAYER_KEYPAIR` (secrets)          | Local keypairs, development and test only. Without a fee payer's, the arbiter pays the fees too.                                                        |
-| `VERILY_REWARD_ARBITER_KMS_KEY`, `VERILY_REWARD_FEE_PAYER_KMS_KEY`                    | `projects/…/cryptoKeyVersions/N` resource names. Use different keys.                                                                                    |
+| `VERILY_REWARD_ARBITER_KMS_KEY`, `VERILY_REWARD_FEE_PAYER_KMS_KEY`                    | `projects/…/cryptoKeyVersions/N` resource names. Set both, with different keys: a server with only one of them doesn't start.                           |
 | `VERILY_REWARD_KMS_CREDENTIALS_FILE` or `VERILY_REWARD_KMS_CREDENTIALS_JSON` (secret) | Exactly one service-account source; a file must be `0600`.                                                                                              |
 | `VERILY_REWARD_REVIEW_THRESHOLD_ATOMS`                                                | A payout above this needs proof that a person accepted.                                                                                                 |
 | `VERILY_REWARD_SOLANA_GENESIS_HASH`                                                   | Development and test only, for a local validator on devnet settings. Otherwise the cluster's pinned genesis hash is required.                           |
@@ -430,7 +451,7 @@ enabling it is a reviewed, deliberate deployment change, not a default.
 - **At startup**, at `finalized`: the RPC endpoint's genesis hash is the
   cluster's pinned hash, the escrow program account is executable, and the
   reward mint is a classic SPL Token mint (owner, exact size, initialized)
-  with the expected decimals. Mints come only from the per-cluster allow-list
+  with the expected decimals. Each signing key must sign a fresh challenge. Mints come only from the per-cluster allow-list
   (devnet and mainnet USDC); a pool for another mint or cluster is refused.
 - **Funding**, at `finalized`, because a published reward cannot be taken back
   from participants if its funding block were dropped. `confirmed` is read too,

@@ -175,10 +175,6 @@
     "description": "Shown when the escrow's payout period closed before this completion."
   },
   "@@x-section-create-editor": "Action editor: authoring, requirements, place picker, venue codes, reward terms, funding.",
-  "editorMapUnavailable": "Map unavailable. Enter both coordinates for a location check. For other proof, you can leave both blank.",
-  "@editorMapUnavailable": {
-    "description": "Shown instead of the place picker map when it cannot load or the platform has no map."
-  },
   "editorVerifierPromptInvalid": "Describe what to check in 10 to 2,000 characters.",
   "@editorVerifierPromptInvalid": {
     "description": "Validation for the verification prompt."
@@ -549,9 +545,29 @@
   "@editorKindAppDefaultInstructions": {
     "description": "Starting instructions of a new 'Confirmed by your App' proof."
   },
-  "editorPlaceTapHint": "Tap the map to move the pin. The hatched circle is where proof counts.",
-  "@editorPlaceTapHint": {
-    "description": "Hint under the place picker map."
+  "editorPinMapLabel": "Map for placing the pin",
+  "@editorPinMapLabel": {
+    "description": "Accessible name of the map a creator places the pin on."
+  },
+  "editorPinMapFind": "Zoom in to your place, or use your location. For proof that doesn't check location, you can leave the pin out.",
+  "@editorPinMapFind": {
+    "description": "Under the pin map while it shows too much of the world to place a pin."
+  },
+  "editorPinMapReady": "Move the map until the pin is on your place.",
+  "@editorPinMapReady": {
+    "description": "Under the pin map once streets show and the pin isn't placed yet."
+  },
+  "editorPinMapPlace": "Place the pin here",
+  "@editorPinMapPlace": {
+    "description": "Button that places the pin in the middle of the map."
+  },
+  "editorPinMapHint": "Move the map to move the pin.",
+  "@editorPinMapHint": {
+    "description": "Under the pin map once the pin is placed, for proof that doesn't check location."
+  },
+  "editorPinMapAreaHint": "Move the map to move the pin. The hatched circle is where proof counts.",
+  "@editorPinMapAreaHint": {
+    "description": "Under the pin map once the pin is placed, for proof that has to come from the place."
   },
   "editorUseMyLocation": "Use my location",
   "@editorUseMyLocation": {
@@ -5334,7 +5350,7 @@
   "@approveLookAgain": {
     "description": "Below approveOutdated. The agent may not be able to repeat the request, so it doesn't say that it can."
   },
-  "approveRewardEnded": "The reward ended before you confirmed",
+  "approveRewardEnded": "The reward has ended",
   "@approveRewardEnded": {
     "description": "The request was to publish a draft with its reward."
   },
