@@ -5,12 +5,12 @@
 //! the server's own rules first, and a movement that can't count is never
 //! sent.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::{pending, poll_fn};
+use std::pin::pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use leptoskit::query::{now_ms, try_sleep};
-use leptoskit::reactive::Executor;
 use verily_shared::motion;
 
 use crate::model::{CaptureWindow, MotionRule};
@@ -49,29 +49,17 @@ pub enum Miss {
 pub(crate) async fn run<F>(
 	window: &CaptureWindow,
 	here: impl Fn() -> bool,
-	show: impl Fn(Stage) + Clone + 'static,
+	show: impl Fn(Stage),
 	measure: impl FnOnce(u32) -> F,
 ) -> Option<Result<String, Miss>>
 where
 	F: Future<Output = Result<String, Miss>>,
 {
-	for left in (1..=COUNTDOWN_SECONDS).rev() {
-		if !here() {
-			return None;
-		}
-		show(Stage::Countdown(left));
-		if try_sleep(Duration::from_secs(1)).await.is_err() {
-			break;
-		}
-	}
-	if !here() {
+	if !count_down(COUNTDOWN_SECONDS, &here, &show).await {
 		return None;
 	}
 	let duration_ms = window.motion_duration_ms.unwrap_or(USUAL_DURATION_MS);
-	let measuring = Arc::new(AtomicBool::new(true));
-	show_progress(duration_ms, Arc::clone(&measuring), show);
-	let trace = measure(duration_ms).await;
-	measuring.store(false, Ordering::Relaxed);
+	let trace = unless_left(measure(duration_ms), watch(duration_ms, &here, &show)).await?;
 	if !here() {
 		return None;
 	}
@@ -83,21 +71,39 @@ where
 	)
 }
 
-fn show_progress(duration_ms: u32, measuring: Arc<AtomicBool>, show: impl Fn(Stage) + 'static) {
-	Executor::spawn_local(async move {
-		let started = now_ms();
-		while measuring.load(Ordering::Relaxed) {
-			let ran = now_ms().saturating_sub(started);
-			let percent = ran * 100 / u64::from(duration_ms.max(1));
-			// The trace is still on its way at the end.
-			show(Stage::Measuring(
-				u32::try_from(percent).unwrap_or(100).min(100),
-			));
-			if percent >= 100 || try_sleep(TICK).await.is_err() {
-				return;
-			}
+/// What `measure` came to, or `None` as soon as the person has `left`. That
+/// stops the phone from measuring, and coming back in time doesn't count.
+async fn unless_left<T>(
+	measure: impl Future<Output = T>,
+	left: impl Future<Output = ()>,
+) -> Option<T> {
+	let mut measure = pin!(measure);
+	let mut left = pin!(left);
+	poll_fn(|context| {
+		if let Poll::Ready(measured) = measure.as_mut().poll(context) {
+			return Poll::Ready(Some(measured));
 		}
-	});
+		left.as_mut().poll(context).map(|()| None)
+	})
+	.await
+}
+
+/// Shows how much of the time has passed, and ends once the person isn't
+/// `here` any more.
+async fn watch(duration_ms: u32, here: &impl Fn() -> bool, show: &impl Fn(Stage)) {
+	let started = now_ms();
+	while here() {
+		let ran = now_ms().saturating_sub(started);
+		let percent = ran * 100 / u64::from(duration_ms.max(1));
+		// The trace is still on its way at the end.
+		show(Stage::Measuring(
+			u32::try_from(percent).unwrap_or(100).min(100),
+		));
+		if try_sleep(TICK).await.is_err() {
+			// Without a clock, only the end of the measurement counts.
+			return pending().await;
+		}
+	}
 }
 
 /// What the server would turn down. Without a rule to go by it decides alone.
@@ -121,7 +127,7 @@ mod tests {
 	use std::cell::{Cell, RefCell};
 	use std::rc::Rc;
 
-	use leptoskit::reactive::Owner;
+	use leptoskit::reactive::{Executor, Owner};
 
 	use super::*;
 	use crate::model::ProofKind;
@@ -301,13 +307,18 @@ mod tests {
 			advance(Duration::from_secs(1));
 			assert_eq!((run.measured.get(), &*run.ended.borrow()), (0, &Some(None)));
 
-			// Leaving while the phone measures throws the trace away.
+			// Leaving while the phone measures stops it at once, so coming back
+			// in time doesn't count.
 			let run = started(window(None), Ok(trace));
 			for _ in 0..3 {
 				advance(Duration::from_secs(1));
 			}
 			assert_eq!(run.measured.get(), 4_000);
+			assert_eq!(*run.ended.borrow(), None);
 			run.here.set(false);
+			advance(TICK);
+			assert_eq!(*run.ended.borrow(), Some(None));
+			run.here.set(true);
 			advance(Duration::from_secs(4));
 			assert_eq!(*run.ended.borrow(), Some(None));
 		});
