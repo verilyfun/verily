@@ -418,6 +418,7 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 			title: action.title.clone(),
 			rewarded,
 			funded,
+			has_escrow: has_escrow(&opportunity),
 			live: action.status == name(&ActionDefinitionStatus::Active),
 			paused: action.status == name(&ActionDefinitionStatus::Paused),
 			uptake: uptake::of(&opportunity, &counts),
@@ -460,6 +461,7 @@ pub async fn pause_action(
 		title: action.title,
 		rewarded,
 		funded,
+		has_escrow: has_escrow(&opportunity),
 		live: action.status == name(&ActionDefinitionStatus::Active),
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
 		// The list asks again after a pause, which doesn't change any count.
@@ -1117,6 +1119,18 @@ fn reward_state(opportunity: &ActionOpportunity, now: chrono::DateTime<Utc>) -> 
 		)
 	});
 	(funded || needs_funding, funded)
+}
+
+/// Whether the escrow can still hold money, by what the server stored: from
+/// when it saw the money there until it recorded that the creator took back
+/// what was left. The reward's dates and the action's own status don't matter.
+fn has_escrow(opportunity: &ActionOpportunity) -> bool {
+	opportunity.reward.as_ref().is_some_and(|reward| {
+		matches!(
+			reward.status,
+			RewardPoolStatus::Funded | RewardPoolStatus::Ended
+		)
+	})
 }
 
 /// Snap even a custom client's search to the public grid.

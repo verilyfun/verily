@@ -143,17 +143,20 @@ fn passed(instant: Option<&str>, now: Timestamp) -> bool {
 		.is_some_and(|at| at <= now)
 }
 
-/// `3 January, 09:00 UTC`, with the year when it isn't this one.
 fn words(instant: &str, now: Timestamp, l10n: &L10n) -> Option<String> {
-	let date = instant.parse::<Timestamp>().ok()?;
-	let part = |format| date.format(format).to_string();
+	instant.parse().ok().map(|instant| date(instant, now, l10n))
+}
+
+/// `3 January, 09:00 UTC`, with the year when it isn't this one.
+pub(crate) fn date(instant: Timestamp, now: Timestamp, l10n: &L10n) -> String {
+	let part = |format| instant.format(format).to_string();
 	let year = part("%Y");
 	let year = if year == now.format("%Y").to_string() {
 		"current"
 	} else {
 		&year
 	};
-	Some(l10n.action_date_time(&part("%-d"), &part("%-m"), year, &part("%H:%M")))
+	l10n.action_date_time(&part("%-d"), &part("%-m"), year, &part("%H:%M"))
 }
 
 #[cfg(test)]
