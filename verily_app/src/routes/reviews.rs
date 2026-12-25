@@ -218,11 +218,20 @@ fn review_card(
 		ProofKind::VenueCode => l10n.review_kind_qr_code(),
 		ProofKind::App => l10n.review_kind_external_app(),
 	};
-	let reason = if row.needs_person {
-		l10n.review_reason_needs_person()
-	} else {
-		l10n.review_reason_verifier()
+	let reason = match row.reason.as_str() {
+		"payout_review" => l10n.review_reason_payout(),
+		"security_review" => l10n.review_reason_security(),
+		"challenge_word_unclear" => l10n.review_reason_challenge_word(),
+		"location_review" => l10n.review_reason_location(),
+		"abuse_review" => l10n.review_reason_abuse(),
+		"local_check_unavailable" => l10n.review_reason_local_check(),
+		"local_check_missed" => l10n.review_reason_local_check_missed(),
+		"recording_length" => l10n.review_reason_recording_length(),
+		"verifier_unavailable" => l10n.review_reason_verifier(),
+		"low_confidence" => l10n.review_reason_low_confidence(),
+		_ => l10n.review_reason_needs_person(),
 	};
+	let measured = crate::measured::sentences(row.kind, row.measured.as_ref());
 	let media = media_tag(row.kind);
 	let link = row
 		.media_review_url
@@ -275,11 +284,24 @@ fn review_card(
 			.with(
 				View()
 					.class("flex flex-col gap-1")
-					.child(chrome::Title(
+					.child(chrome::Title(row.action.clone()))
+					.child(chrome::Muted(
 						l10n.review_context(&row.creator, &row.requirement),
 					))
-					.child(chrome::Body(l10n.review_reason_label(reason))),
+					.child(chrome::Body(row.instructions.clone()))
+					.children(
+						row.spoken_word
+							.as_deref()
+							.map(|word| chrome::Label(l10n.review_listen_for(word))),
+					)
+					.child(chrome::Muted(l10n.review_reason_label(reason))),
 			)
+			.with((!measured.is_empty()).then(|| {
+				View()
+					.class("flex flex-col gap-1")
+					.child(chrome::Label(l10n.review_measured_title()))
+					.children(measured.into_iter().map(chrome::Body))
+			}))
 			.with(media.map(|_| media_view(&row, link, kind, inspection, mounted, reload)))
 			.with(Show(can_decide, move || {
 				View()
@@ -774,10 +796,14 @@ mod tests {
 	fn proof(kind: ProofKind, linked: bool) -> ReviewRow {
 		ReviewRow {
 			id: "proof".into(),
+			action: "Walk to the river".into(),
 			creator: "Field Notes".into(),
 			requirement: "The river".into(),
+			instructions: "Show the water and one bank.".into(),
+			spoken_word: (kind == ProofKind::Audio).then(|| "lantern".into()),
 			kind,
-			needs_person: true,
+			reason: "challenge_word_unclear".into(),
+			measured: None,
 			media_review_url: linked
 				.then(|| "https://example.invalid/?versionId=private-version".into()),
 			media_expires_at_ms: linked.then_some(i64::MAX),
@@ -839,6 +865,31 @@ mod tests {
 			844.0,
 		)
 		.unwrap()
+	}
+
+	#[test]
+	fn a_reviewer_sees_what_the_proof_must_show_and_which_word_to_listen_for() {
+		let audio = card(ProofKind::Audio, true).tree();
+		for text in [
+			"Walk to the river",
+			"Field Notes · The river",
+			"Show the water and one bank.",
+			"Listen for “lantern”",
+			"Why it's here: Word unclear",
+		] {
+			assert!(audio.contains(text), "{text}");
+		}
+		assert!(!card(ProofKind::Photo, true).tree().contains("Listen for"));
+	}
+
+	#[test]
+	fn proof_that_cannot_be_opened_says_what_was_measured() {
+		let code = card(ProofKind::VenueCode, false).tree();
+		assert!(code.contains("What Verily measured"));
+		assert!(code.contains("The venue code was right."));
+		// A recording speaks for itself until the server measured something.
+		let video = card(ProofKind::Video, true).tree();
+		assert!(!video.contains("What Verily measured"));
 	}
 
 	#[test]

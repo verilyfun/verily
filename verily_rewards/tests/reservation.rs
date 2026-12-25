@@ -3,7 +3,8 @@
 //! The production path hands [`reserve_payout`] the transaction that accepts
 //! the attempt. These tests call it the way that path and the payout jobs do,
 //! and hold a reservation open while a second one starts, to prove the index,
-//! the caps, and a retry's stored index all survive contention.
+//! the caps, and a retry's stored index all survive contention. Ending and
+//! closing a pool change the same rows, so their races are here too.
 
 use std::time::Duration as StdDuration;
 
@@ -16,14 +17,16 @@ use solana_kit_core::Address;
 use solana_kit_core::crypto::Keypair;
 use uuid::Uuid;
 use verily_rewards::config::DEVNET_USDC_MINT;
+use verily_rewards::decide::escrow_address;
 use verily_rewards::schema::{
 	NewActionRow, NewRewardPayoutRow, NewRewardPoolRow, RewardPayoutRow, RewardPoolRow,
 };
 use verily_rewards::store::{
-	ReservedPayout, RewardsError, create_wallet_challenge, link_payout_wallet, reserve_payout,
+	ReservedPayout, RewardsError, confirm_close, create_wallet_challenge, end_early,
+	link_payout_wallet, reserve_payout,
 };
-use verily_rewards::{PlantedGateway, Rewards, RunMode};
-use verily_shared::{RewardPayoutStatus, RewardProblem};
+use verily_rewards::{Gateway, PlantedGateway, Rewards, RunMode};
+use verily_shared::{RewardPayoutStatus, RewardPoolStatus, RewardProblem};
 
 /// Rewards on the planted test gateway, which never reaches a chain.
 fn rewards() -> Rewards {
@@ -41,6 +44,8 @@ struct Funded {
 	chain_pool_id: Uuid,
 	/// The pool row's own key.
 	pool_id: Id<RewardPoolRow>,
+	creator: Uuid,
+	action: Uuid,
 }
 
 /// Stores an action and a funded pool that pays `max_payouts` completions.
@@ -70,6 +75,10 @@ async fn funded(db: &Db, max_payouts: i64, max_wins_per_account: i64) -> Funded 
 	.await
 	.expect("the action row");
 	let chain_pool_id = Uuid::new_v4();
+	let wallet = Address::from_bytes([3; 32]);
+	let (escrow, _bump) =
+		escrow_address(&rewards().program_id(), &wallet, chain_pool_id.as_bytes())
+			.expect("the escrow address");
 	let pool = NewRewardPoolRow {
 		action_id: action.id,
 		creator_id: creator,
@@ -87,8 +96,8 @@ async fn funded(db: &Db, max_payouts: i64, max_wins_per_account: i64) -> Funded 
 		expires_at: now + Duration::days(2),
 		refund_after: now + Duration::days(5),
 		refund_delay_days: 3,
-		creator_wallet: Some(Address::from_bytes([3; 32]).to_string()),
-		escrow_address: Some(Address::from_bytes([5; 32]).to_string()),
+		creator_wallet: Some(wallet.to_string()),
+		escrow_address: Some(escrow.to_string()),
 		funding_signature: None,
 		funded_at: Some(now),
 		arbiter_address: Address::from_bytes([4; 32]).to_string(),
@@ -101,6 +110,8 @@ async fn funded(db: &Db, max_payouts: i64, max_wins_per_account: i64) -> Funded 
 	Funded {
 		chain_pool_id,
 		pool_id: pool.id,
+		creator,
+		action: action.id.uuid(),
 	}
 }
 
@@ -632,6 +643,7 @@ async fn a_failed_insert_rolls_the_index_back() {
 		person_accepted_at: None,
 		person_accepted_by: None,
 		payable_until: stored.refund_after,
+		reported_at: None,
 		created_at: now,
 		updated_at: now,
 	}
@@ -873,6 +885,146 @@ async fn linking_waits_for_the_uncommitted_reservation(db: &Db) {
 	assert_eq!(rows[0].recipient_wallet.as_ref(), Some(&address));
 }
 
+/// Ending a pool waits for a reservation, and keeps the index it assigned.
+async fn ending_waits_for_the_reservation(db: Db) {
+	let rewards = rewards();
+	let pool = funded(&db, 4, 4).await;
+	let transaction = db.begin().await.expect("the reservation's transaction");
+	reserve_payout(
+		&transaction,
+		&rewards,
+		pool.chain_pool_id,
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Utc::now(),
+	)
+	.await
+	.expect("the reservation");
+	let ending = end_early(&db, &rewards, pool.creator, pool.action);
+	tokio::pin!(ending);
+	assert!(
+		tokio::time::timeout(StdDuration::from_millis(200), &mut ending)
+			.await
+			.is_err(),
+		"the end waits while the reservation holds the pool"
+	);
+	transaction.commit().await.expect("the reservation commits");
+	ending.await.expect("the end");
+	let row = pool_row(&db, pool.pool_id).await;
+	assert_eq!((row.status.as_str(), row.payouts_reserved), ("ended", 1));
+}
+
+/// Two ends at once store one window.
+async fn two_ends_store_one_window(db: Db) {
+	let rewards = rewards();
+	let pool = funded(&db, 4, 4).await;
+	let (first, second) = tokio::join!(
+		end_early(&db, &rewards, pool.creator, pool.action),
+		end_early(&db, &rewards, pool.creator, pool.action),
+	);
+	// The one that saw the pool already ended asks the chain whether anything
+	// is left to end, and this chain is empty.
+	let ends: Vec<_> = [first, second].into_iter().filter_map(Result::ok).collect();
+	let row = pool_row(&db, pool.pool_id).await;
+	assert!(!ends.is_empty());
+	for end in ends {
+		assert_eq!(
+			end.expires_at.timestamp_micros(),
+			row.expires_at.timestamp_micros()
+		);
+	}
+	assert_eq!(row.refund_after - row.expires_at, Duration::days(3));
+}
+
+/// The chain has no escrow, late enough for its creator to have closed it.
+fn closed_on_chain(rewards: &Rewards) {
+	let Gateway::Planted(planted) = &rewards.gateway else {
+		panic!("the test gateway is planted");
+	};
+	planted.set_time((Utc::now() + Duration::days(30)).timestamp());
+}
+
+/// A close waits for a reservation, and then expires what it reserved.
+async fn closing_waits_for_the_reservation(db: Db) {
+	let rewards = rewards();
+	closed_on_chain(&rewards);
+	let pool = funded(&db, 4, 4).await;
+	let transaction = db.begin().await.expect("the reservation's transaction");
+	reserve_payout(
+		&transaction,
+		&rewards,
+		pool.chain_pool_id,
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Utc::now(),
+	)
+	.await
+	.expect("the reservation");
+	let closing = confirm_close(&db, &rewards, pool.creator, pool.action);
+	tokio::pin!(closing);
+	assert!(
+		tokio::time::timeout(StdDuration::from_millis(200), &mut closing)
+			.await
+			.is_err(),
+		"the close waits while the reservation holds the pool"
+	);
+	transaction.commit().await.expect("the reservation commits");
+	let closed = closing.await.expect("the close");
+	assert_eq!(closed.status, RewardPoolStatus::Closed);
+	assert_eq!(closed.payouts_reserved, 1);
+	let rows = payouts(&db, pool.pool_id).await;
+	assert_eq!(rows.len(), 1);
+	assert_eq!(rows[0].status, "expired");
+	assert!(matches!(
+		reserve(&db, &rewards, &pool, Uuid::new_v4(), Uuid::new_v4()).await,
+		Err(RewardsError::Reward(RewardProblem::PoolEnded))
+	));
+}
+
+/// A release settles the pool and then its payout. A close that starts in
+/// between waits for the pool before it takes a payout, so neither blocks the
+/// other for good, and the paid payout stays paid.
+async fn closing_waits_for_the_release(db: Db) {
+	let rewards = rewards();
+	closed_on_chain(&rewards);
+	let pool = funded(&db, 4, 4).await;
+	reserve(&db, &rewards, &pool, Uuid::new_v4(), Uuid::new_v4())
+		.await
+		.expect("the reservation");
+	let mut payout = payouts(&db, pool.pool_id).await.remove(0);
+	let transaction = db.begin().await.expect("the release's transaction");
+	let mut row = RewardPoolRow::get(&transaction, pool.pool_id)
+		.await
+		.expect("the pool row");
+	row.payouts_released += 1;
+	row.save(&transaction).await.expect("the released count");
+	let closing = async {
+		tokio::join!(
+			confirm_close(&db, &rewards, pool.creator, pool.action),
+			confirm_close(&db, &rewards, pool.creator, pool.action),
+		)
+	};
+	tokio::pin!(closing);
+	assert!(
+		tokio::time::timeout(StdDuration::from_millis(200), &mut closing)
+			.await
+			.is_err(),
+		"the close waits while the release holds the pool"
+	);
+	payout.status = "released".to_owned();
+	tokio::time::timeout(StdDuration::from_secs(5), payout.save(&transaction))
+		.await
+		.expect("the close holds no payout while it waits")
+		.expect("the released payout");
+	transaction.commit().await.expect("the release commits");
+	let (first, second) = closing.await;
+	let first = first.expect("the first close");
+	assert_eq!(first.status, RewardPoolStatus::Closed);
+	assert_eq!(first.payouts_released, 1);
+	assert_eq!(second.expect("the second close"), first);
+	assert_eq!(payouts(&db, pool.pool_id).await[0].status, "released");
+}
+
 #[tokio::test]
 async fn separate_sqlite_connections_take_one_index_each() {
 	let db = shared_file_database().await;
@@ -881,6 +1033,10 @@ async fn separate_sqlite_connections_take_one_index_each() {
 	direct_retries_share_one_index(db.clone()).await;
 	two_attempts_wait_for_each_other(db.clone()).await;
 	a_retry_waits_for_the_stored_index(db.clone()).await;
+	ending_waits_for_the_reservation(db.clone()).await;
+	two_ends_store_one_window(db.clone()).await;
+	closing_waits_for_the_reservation(db.clone()).await;
+	closing_waits_for_the_release(db.clone()).await;
 	the_account_cap_holds_under_contention(db).await;
 }
 
@@ -894,5 +1050,9 @@ async fn separate_postgres_connections_lock_the_pool_row() {
 	direct_retries_share_one_index(db.clone()).await;
 	two_attempts_wait_for_each_other(db.clone()).await;
 	a_retry_waits_for_the_stored_index(db.clone()).await;
+	ending_waits_for_the_reservation(db.clone()).await;
+	two_ends_store_one_window(db.clone()).await;
+	closing_waits_for_the_reservation(db.clone()).await;
+	closing_waits_for_the_release(db.clone()).await;
 	the_account_cap_holds_under_contention(db).await;
 }

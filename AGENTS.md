@@ -168,6 +168,17 @@ can eliminate by itself. Every AI integration must preserve these controls:
   malformed output, and provider guardrail rejection. Keep the manual-review
   fallback available because no filter or model provides a zero-bypass proof.
 
+## Agents and phone confirmation
+
+Read [`docs/mcp.md`](docs/mcp.md) before changing the MCP server.
+
+- An agent prepares a change; only the person's own phone makes it. Every MCP
+  tool that would change an account goes through `serve::agent_requests` and
+  waits there. Never add a tool, scope or setting that skips it.
+- Nothing an agent receives may contain the challenge a phone signs, and MCP
+  access tokens must stay refused on every other route.
+- A confirmation without a configured phone check fails, in debug builds too.
+
 ## User-facing vs developer-facing information
 
 Keep implementation details out of normal user flows. Provider names, model

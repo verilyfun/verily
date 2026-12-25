@@ -1,4 +1,4 @@
-//! Content moderation, appeal resolution, and inference budget reservations.
+//! Content moderation and appeal resolution.
 
 use std::collections::HashSet;
 
@@ -48,18 +48,13 @@ use crate::schema::AppealResolutionRow;
 use crate::schema::Attempt;
 use crate::schema::Evidence;
 use crate::schema::EvidenceDecision;
-use crate::schema::InferenceReservationRow;
 use crate::schema::ModerationAuditRow;
 use crate::schema::ModerationCaseRow;
 use crate::schema::NewAppealResolutionRow;
-use crate::schema::NewInferenceReservationRow;
 use crate::schema::NewModerationAuditRow;
 use crate::schema::NewModerationCaseRow;
 use crate::schema::Reviewer;
 use crate::schema::VerilyAppRow;
-
-/// Default daily inference budget cap in micro-USD (\$25 / day).
-const DEFAULT_DAILY_BUDGET_MICRO_USD: i64 = 25_000_000;
 
 /// Checks whether an action is currently hidden by an active moderation hold.
 pub async fn is_action_safety_held(
@@ -116,39 +111,6 @@ pub(super) async fn held_targets(
 		.collect())
 }
 
-/// Reserves budget for one outbound AI verification call; returns `false` if
-/// the daily inference cap would be exceeded.
-pub async fn reserve_inference_call(
-	connection: &impl Connection,
-	model_id: &str,
-	estimated_micro_usd: i64,
-	daily_budget_micro_usd: Option<i64>,
-) -> Result<bool, rpc::Error> {
-	let cap = daily_budget_micro_usd.unwrap_or(DEFAULT_DAILY_BUDGET_MICRO_USD);
-	let since = Utc::now() - Duration::hours(24);
-	let recent = InferenceReservationRow::query()
-		.filter(|row| row.created_at.gte(since))
-		.all(connection)
-		.await
-		.map_err(db)?;
-	let spent: i64 = recent
-		.iter()
-		.map(|r| r.settled_micro_usd.unwrap_or(r.estimated_micro_usd))
-		.sum();
-	if spent.saturating_add(estimated_micro_usd) > cap {
-		return Ok(false);
-	}
-	NewInferenceReservationRow {
-		model_id: model_id.to_owned(),
-		estimated_micro_usd,
-		settled_micro_usd: None,
-	}
-	.insert(connection)
-	.await
-	.map_err(db)?;
-	Ok(true)
-}
-
 /// Participant's own appeals.
 pub async fn list_my_appeals(cx: &rpc::QueryCx) -> rpc::Result<Vec<AppealItem>> {
 	let participant = me(cx.context())?;
@@ -163,6 +125,9 @@ pub async fn list_my_appeals(cx: &rpc::QueryCx) -> rpc::Result<Vec<AppealItem>> 
 	build_appeal_items(cx.db(), appeals).await
 }
 
+/// An App never sees who answered its verification request, so a private
+/// action's appeals go to Verily's reviewers alone.
+///
 /// Creator access is confined to this join. The normal attempt, evidence and
 /// appeal policies intentionally give creators no general access to those rows.
 /// Both the queue and the mutation scope the result *before* applying a limit.
@@ -186,7 +151,8 @@ async fn reviewable_appeals(
 			 JOIN attempts t ON t.id = p.attempt_id AND t.participant_id = p.participant_id
 			 JOIN actions a ON a.id = t.action_id
 			 WHERE p.participant_id <> $1
-			 AND (a.creator_id = $1 OR EXISTS (SELECT 1 FROM reviewers WHERE account_id = $1))
+			 AND ((a.creator_id = $1 AND a.status <> 'private')
+				OR EXISTS (SELECT 1 FROM reviewers WHERE account_id = $1))
 			 AND NOT EXISTS (SELECT 1 FROM account_closures WHERE account_id = p.participant_id)
 			 AND {filter} ORDER BY p.created_at, p.id LIMIT 100",
 			Appeal::COLUMNS.join(", p."),
@@ -364,7 +330,12 @@ impl AppealProofs {
 		for requirement in requirements(&action)?.iter().filter(|r| r.is_required) {
 			let key = requirement.id.to_string();
 			let Some((id, _, level, kind)) = self.proofs.iter().find(|(_, k, ..)| k == &key) else {
-				return Err(rpc::Error::conflict("missingProof"));
+				// A place check refused for good ends the attempt before the
+				// other proofs. A reviewer can still uphold that.
+				if overturn {
+					return Err(rpc::Error::conflict("missingProof"));
+				}
+				continue;
 			};
 			if overturn && !proof_matches(backend, requirement.kind, kind, level) {
 				return Err(rpc::Error::conflict("reviewClosed"));
@@ -454,13 +425,22 @@ fn eligible_rejection(rejection: &EvidenceDecision, attempt: &Attempt) -> bool {
 
 pub(super) async fn check_safety(connection: &impl Read, attempt: &Attempt) -> rpc::Result<()> {
 	require_active(connection, attempt.participant_id).await?;
-	if is_action_safety_held(connection, &attempt.action_id.to_string()).await?
-		|| is_safety_held(connection, "attempt", &attempt.id.to_string()).await?
-		|| is_safety_held(connection, "account", &attempt.participant_id.to_string()).await?
-	{
+	if is_attempt_held(connection, attempt).await? {
 		return Err(rpc::Error::conflict("reviewClosed"));
 	}
 	Ok(())
+}
+
+/// Whether staff hold the attempt, its action, or the person who made it.
+pub(crate) async fn is_attempt_held(
+	connection: &impl Read,
+	attempt: &Attempt,
+) -> rpc::Result<bool> {
+	Ok(
+		is_action_safety_held(connection, &attempt.action_id.to_string()).await?
+			|| is_safety_held(connection, "attempt", &attempt.id.to_string()).await?
+			|| is_safety_held(connection, "account", &attempt.participant_id.to_string()).await?,
+	)
 }
 
 async fn check_overturn(
@@ -514,7 +494,10 @@ async fn target_owner(
 			.first(connection)
 			.await
 			.map_err(db)?
-			.filter(|action| action.status != "draft" || action.creator_id == reporter.uuid())
+			.filter(|action| {
+				action.status != "private"
+					&& (action.status != "draft" || action.creator_id == reporter.uuid())
+			})
 			.map(|action| Id::from_uuid(action.creator_id)),
 		"attempt" => {
 			let attempt = Attempt::query()
@@ -528,7 +511,9 @@ async fn target_owner(
 						|| is_reviewer(connection, reporter).await?
 						|| ActionRow::query()
 							.filter(|row| {
-								row.id.eq(attempt.action_id) & row.creator_id.eq(reporter.uuid())
+								row.id.eq(attempt.action_id)
+									& row.creator_id.eq(reporter.uuid())
+									& row.status.ne("private")
 							})
 							.exists(connection)
 							.await

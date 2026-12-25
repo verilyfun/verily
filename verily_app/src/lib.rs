@@ -7,9 +7,12 @@
 //! Copy comes from `l10n/en.arb`. Colours and the Skribble pen come from
 //! [`theme`], which draws with the ink in `verily_ink`.
 
+mod agent_change;
 mod agents;
+mod availability;
 mod chrome;
 mod editor;
+mod escrow;
 mod external;
 mod host;
 #[allow(dead_code)]
@@ -17,18 +20,17 @@ mod l10n;
 #[allow(dead_code)]
 mod live;
 mod location;
+mod measured;
 mod partner_return;
 #[cfg(test)]
 mod partner_test;
-#[cfg(any(
-	test,
-	all(target_arch = "wasm32", any(feature = "android", feature = "ios"))
-))]
+#[cfg(any(test, feature = "android", feature = "ios"))]
 mod phone_links;
 // The generated module publishes `axum_route_list`, which this app does not
 // call, and each path is built with `.into()` the router generator emits.
 #[allow(dead_code, clippy::useless_conversion)]
 mod routes;
+mod sending;
 mod sign_in;
 mod state;
 #[cfg(test)]
@@ -46,6 +48,7 @@ pub mod theme;
 
 pub use routes::Action;
 pub use routes::AppDetail;
+pub use routes::Approve;
 pub use routes::Capture;
 pub use routes::Consent;
 pub use routes::EditAction;
@@ -145,6 +148,7 @@ impl Shared {
 		let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
 		cache.query.provide();
 		self.l10n.provide();
+		leptoskit::reactive::provide_context(state::Session(cache.state.clone()));
 		leptoskit::reactive::provide_context(cache.state.clone());
 	}
 
@@ -190,7 +194,10 @@ pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 	{
 		return route(shared, navigation);
 	}
-	let public = matches!(current_route, Route::Index | Route::Consent(_));
+	// A phone's camera opens an agent's code in the browser. That page offers
+	// the app before it asks anyone to sign in.
+	let public = matches!(current_route, Route::Index | Route::Consent(_))
+		|| (cfg!(feature = "web") && matches!(current_route, Route::Approve(_)));
 	// Every screen is someone's: their attempts, drafts, and payouts. Until
 	// the session query says who, nothing below asks the server anything.
 	let session = leptoskit::auth::client::use_auth();
@@ -199,7 +206,8 @@ pub fn screen(shared: &Shared, navigation: &Navigation) -> Element {
 			let signed_in = current.is_some();
 			shared.synchronize_session(current);
 			if signed_in {
-				if matches!(current_route, Route::SignIn(_)) {
+				// The front door is for people who aren't in yet.
+				if matches!(current_route, Route::SignIn(_) | Route::Index) {
 					navigation.replace(Route::Do);
 				}
 				route(shared, navigation)
@@ -235,7 +243,11 @@ pub fn route(shared: &Shared, navigation: &Navigation) -> Element {
 		let mut cache = shared.cache.lock().unwrap_or_else(PoisonError::into_inner);
 		if matches!(
 			route,
-			Route::Link(_) | Route::VerifyRequest(_) | Route::Apps | Route::AppDetail(_)
+			Route::Link(_)
+				| Route::VerifyRequest(_)
+				| Route::Approve(_)
+				| Route::Apps
+				| Route::AppDetail(_)
 		) {
 			if cache
 				.visit
@@ -256,9 +268,8 @@ pub fn route(shared: &Shared, navigation: &Navigation) -> Element {
 
 /// Points sign-in, and the operations that run as the signed-in person, at
 /// the server: the page's own origin in the browser, and in a native app the
-/// origin `VERILY_API_ORIGIN` named at build time. A debug build falls back
-/// to the kit server as the iOS Simulator and the Android emulator reach it.
-/// A release build without one says sign-in isn't available.
+/// origin `VERILY_API_ORIGIN` named at build time. A native build without one
+/// says sign-in isn't available.
 pub fn connect() {
 	let config = leptoskit::auth::client::ClientConfig::new();
 	let config = match native_origin() {
@@ -269,18 +280,17 @@ pub fn connect() {
 }
 
 /// The server a native build talks to, if any.
+///
+/// There is no local fallback: the CLI compiles the app's Wasm guest with
+/// optimizations and without debug assertions even inside a debug host, so
+/// nothing here could tell a development build from a release.
 #[must_use]
 pub fn native_origin() -> Option<&'static str> {
-	if !cfg!(feature = "native") {
-		return None;
-	}
-	option_env!("VERILY_API_ORIGIN").or(if !cfg!(debug_assertions) {
-		None
-	} else if cfg!(feature = "android") {
-		Some("http://10.0.2.2:8184")
+	if cfg!(feature = "native") {
+		option_env!("VERILY_API_ORIGIN")
 	} else {
-		Some("http://127.0.0.1:8184")
-	})
+		None
+	}
 }
 
 /// The root a test or a single render mounts, inside a reactive owner:
@@ -356,7 +366,23 @@ pub extern "C" fn leptoskit_main() {
 	phone_links::listen(navigation);
 	// Mount queues the session query. Start it so the first plugin request
 	// can reach the host, which only polls us after a reply.
-	leptoskit::guest::poll();
+	run_tasks();
+}
+
+/// Runs the tasks that wait, and the ones that a screen queues as it opens.
+///
+/// `guest::poll` in LeptosKit 0.5.1 runs the tasks first and builds the view
+/// last. A query that the new view starts then waited for the next reply or
+/// touch, so a screen that a reply opened kept loading for up to 23 seconds.
+/// Later versions run those tasks themselves, and one call is enough there.
+#[cfg(all(target_arch = "wasm32", feature = "native"))]
+fn run_tasks() {
+	/// Each round starts what the one before it queued. A round without
+	/// tasks costs next to nothing.
+	const ROUNDS: usize = 4;
+	for _ in 0..ROUNDS {
+		leptoskit::guest::poll();
+	}
 }
 
 /// Android system Back and similar host signals: 1 when the router popped a
@@ -365,7 +391,10 @@ pub extern "C" fn leptoskit_main() {
 #[unsafe(no_mangle)]
 pub extern "C" fn leptoskit_system_back() -> i32 {
 	match leptoskit_router::dispatch_system_back() {
-		leptoskit_router::SystemBack::Consumed => 1,
+		leptoskit_router::SystemBack::Consumed => {
+			run_tasks();
+			1
+		}
 		leptoskit_router::SystemBack::Propagate => 0,
 	}
 }
@@ -375,7 +404,7 @@ pub extern "C" fn leptoskit_system_back() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn leptoskit_event(node: i64, kind: i32, ptr: i32, len: i32) -> i32 {
 	let handled = leptoskit::guest::dispatch(node, kind, ptr, len);
-	leptoskit::guest::poll();
+	run_tasks();
 	handled
 }
 
@@ -391,7 +420,7 @@ pub extern "C" fn leptoskit_flush() {
 #[cfg(all(target_arch = "wasm32", feature = "native"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn leptoskit_poll() {
-	leptoskit::guest::poll();
+	run_tasks();
 }
 
 /// Allocates the native runtime's event payload buffer.
@@ -438,10 +467,11 @@ mod session_tests {
 
 	#[cfg(feature = "web")]
 	#[test]
-	fn only_an_authorization_keeps_an_existing_session_on_the_sign_in_page() {
+	fn someone_signed_in_only_sees_the_sign_in_page_for_an_authorization() {
 		crate::test_runtime::install();
 		Owner::new().with(|| {
 			for (path, stay) in [
+				("/", false),
 				("/sign-in", false),
 				("/sign-in?return_to=//example.org", false),
 				(
@@ -550,6 +580,7 @@ mod session_tests {
 		for target in [
 			"actions/act_123",
 			"r/req_99",
+			"approve/6f9619ff-8b86-4d01-b42d-00cf4fc964ff",
 			"link?app=demo&redirect_uri=demo://cb&state=opaque",
 		] {
 			Owner::new().with(|| {

@@ -32,10 +32,10 @@ is unique. Two creators can use the same key; one creator cannot reuse theirs.
   `venue-visit`, `event-code`, `gentle-phone-toss`, `yaw-five`, `pitch-three`,
   `roll-three`, `shake-five`, `steady-hand`). They never carry a venue code, an
   App, or a reward.
-- **AI drafting.** `draftActionFromPrompt` turns a plain idea into a draft
-  proposal through OpenRouter. It is off without `VERILY_OPENROUTER_API_KEY`
-  and then throws `ActionDraftingUnavailableException` with friendly copy;
-  templates always work. See [OpenRouter verification](openrouter-verification.md).
+- **AI drafting.** `draft_action_from_prompt` turns a plain idea into a draft
+  proposal through OpenRouter. Without `VERILY_OPENROUTER_API_KEY` the editor
+  says that drafting isn't available; templates always work. See
+  [OpenRouter verification](openrouter-verification.md).
 
 ## Requirements
 
@@ -62,7 +62,7 @@ receipts) exist but no requirement uses them. See
 [third-party proofs](third-party-proofs.md).
 
 A media requirement may also carry a `localCheck` (gesture, object, or sound),
-replayed on the server; see [below](#on-device-checks-replayed-on-the-server-mp-replay).
+replayed on the server; see [below](#local-checks-replayed-on-the-server).
 
 Media rules are one generalized table for all three media kinds:
 verification prompt, duration bounds (none for photos; 3 to 300 seconds for
@@ -96,7 +96,7 @@ Kinds and verifiers are deliberately open-ended:
    deterministic (submitted through `submitEvidence`).
 3. Record decisions with a new `verifierType` string. Decisions store the
    verifier type, model name, and model version as bounded text, so a new
-   verifier (for example `mp-replay`, below) needs no schema change to be
+   verifier (for example `mediapipe-local-check`, below) needs no schema change to be
    audited.
 
 ## Attempts
@@ -108,11 +108,11 @@ the key returns the same attempt.
 ```mermaid
 stateDiagram-v2
   [*] --> collectingEvidence
-  collectingEvidence --> verifying: media uploaded, waiting for the worker
-  verifying --> collectingEvidence: proof decided, more required proof missing
+  collectingEvidence --> verifying: every proof sent, a recording is being checked
   collectingEvidence --> verified: every required proof accepted
   verifying --> verified: worker accepted the last proof
   verifying --> pendingReview: verifier routed to a person
+  verifying --> rejected: worker rejected a proof
   collectingEvidence --> pendingReview: safety or value review
   pendingReview --> verified: reviewer accepted
   pendingReview --> rejected: reviewer rejected
@@ -122,18 +122,30 @@ stateDiagram-v2
 
 - **Deterministic proof** (location, QR, motion) goes through `submitEvidence`
   and is decided in the request.
-- **Media proof** goes through `requestMediaUpload` → upload →
-  `confirmMediaUpload`. Confirmation queues a durable verification job in the
-  same transaction as the evidence and returns `status: null` while the attempt
-  is `verifying`.
-- **Completion.** `completeAttempt` checks that every required proof has an
-  accepted latest decision, ranks the completion, enforces capacity, and
-  reserves any payout. For media, the verification worker calls the same
-  completion on the participant's behalf right after it commits its decision,
-  so a verified recording finishes its attempt without the participant coming
-  back. If completion cannot run yet (for example under a safety hold), the
-  attempt stays `verifying` and the recovery sweep retries it every five
-  minutes. The decision is never lost.
+- **Media proof** goes through `request_media_upload`, the upload itself, and
+  `submit_media_proof`, which queues a durable check in the same transaction as
+  the evidence. When a step gets no answer, the app keeps the recording and
+  offers to send it again, from the step that failed, because each step can be
+  repeated. A broken upload starts again on the same address while that lasts
+  (five minutes), and one proof gets at most ten addresses. The app asks for a
+  new recording only when the server refuses this one.
+- **Completion.** `complete_attempt` runs once every required proof is sent.
+  When each has an accepted latest decision, it ranks the completion, enforces
+  capacity, and reserves any payout. When a recording still waits for a model
+  or a local check, the attempt becomes `verifying` and the check starts at
+  once. It doesn't start earlier, because the phone signs a recording only
+  after it is stored. Without a model or a local check only a person can
+  answer, so the attempt goes straight to `pendingReview`.
+- **The check.** The worker checks two recordings at a time, on a queue of
+  their own that keeps at most 16 in line, and settles the attempt in the same
+  transaction as its decision. The app asks for the answer every three seconds
+  while the person waits on the result, and the attempt finishes without them
+  too.
+- **Recovery.** Every five minutes a sweep retries checks that failed or whose
+  server stopped, up to three tries, and checks recordings whose sender never
+  completed the attempt. A check may take ten minutes, and counts as abandoned
+  after twelve. After the last try, or once a safety hold is lifted,
+  it hands a `verifying` attempt to a person. The proof is never lost.
 
 ### Capture integrity
 
@@ -161,6 +173,12 @@ sequenceDiagram
    start (`T0`) and returns `captureChallenge`: 32 random bytes, unpadded
    base64url. A window stays open for 30 minutes (time on the capture screen,
    the longest recording, and its upload); an attempt may open ten an hour.
+   For a video or sound recording it also returns the shortest and longest
+   length the rule takes. The app shows the time against that limit, stops just
+   before it, and offers only a retake for a recording of another length. The
+   phone records a video of more than a minute at a lower bit rate, so that
+   even five minutes fit the 150 MiB the server accepts, and keeps its screen on,
+   because locking itself would end the recording.
 2. **Key.** The app generates a fresh P-256 signing key for this window in
    the Android Keystore, in StrongBox when the device has it and the Trusted
    Execution Environment otherwise, with
@@ -201,6 +219,24 @@ sequenceDiagram
    to send the same proof again. A signature that verifies for proof already
    signed answers `bound: true` and changes nothing, so a lost answer cannot
    strand it.
+6. **Pick up later.** The app may close between storing proof and signing it.
+   Opening the action again leads back to that proof, and `beginCapture` then
+   answers with the window it was captured in and the stored digest (`stored`)
+   instead of opening another. Only the person whose attempt it is gets it, and
+   only until the window's own 30 minutes are up. No sensor opens and the
+   window stays consumed, so nothing but that signature can be added. An app
+   that stayed open still has its window, and may sign after the 30 minutes.
+
+   The phone keeps a record of its last eight captures (challenge and digest) in
+   secure storage, saved before each one is submitted, and signs a stored
+   digest only when it is in that record. An iPhone's key belongs to the account
+   and not to one window, so without this a clean iPhone could sign what another
+   phone on the account uploaded. Any other phone says it can't vouch for the
+   capture. Proof that is already signed has nothing left to vouch for, so any of
+   the person's phones may complete it, at any time.
+
+   Proof nobody signs in time stays unsigned: `beginCapture` answers
+   `proofAlreadySubmitted`, and that attempt cannot be completed.
 
 The phone never says where its key lives: the key, its id, and its storage
 level come only from the attestation chain, or on an iPhone from the App
@@ -435,10 +471,13 @@ minutes, and `MEETS_DEVICE_INTEGRITY`. On top:
 - **Refused, or no verdict.** An app Play does not recognise, or a phone that
   falls short, is a refusal: it is recorded on the proof, the attempt settles
   as rejected, and participants see `capture_not_verified`. A token that was
-  not made for this evidence gets no verdict and answers `bound: false`. When
-  Google is unreachable the answer is `phoneCheckUnavailable`. Either way
-  nothing is recorded, the proof stays unsigned, and it can be bound again with
-  a fresh token.
+  not made for this evidence gets no verdict and answers `bound: false`. The
+  answer is `phoneCheckUnavailable` when Google is unreachable, and when it
+  vouches for the phone but answers `UNEVALUATED` for the app, which says nothing
+  against either. In all three cases nothing is recorded, the proof stays
+  unsigned, and it can be bound again with a fresh token. The app prepares a new
+  token provider for every token, because Google
+  [gives a fresh verdict only after that](https://developer.android.com/google/play/integrity/remediation).
 
 #### Provenance levels
 
@@ -548,7 +587,7 @@ model provenance. Participants only ever see the product copy.
 | `human-review`, `appeal-review`, `payout-value-review` | People with the `evidence.review` scope                      |
 | `abuse-risk`                                           | The abuse gate                                               |
 | `verily-app`, `verily-app-pull`                        | A Verily App's push confirmation or pull verdict             |
-| `mp-replay`                                            | A local check replayed on the server with the pinned model   |
+| `mediapipe-local-check`                                | A local check replayed on the server with the pinned model   |
 
 `VERILY_MEDIA_VERIFIER_MODE` selects `manual-review` (default, needs no
 secret), `openrouter`, or `cloud`. Partial configuration stops startup.
@@ -558,11 +597,11 @@ public codes in [`verily_verification::reasons`](../verily_verification/src/reas
 views map every internal code, including any reason an App sent, onto that
 set.
 
-### On-device checks replayed on the server (mp-replay)
+### Local checks replayed on the server
 
 A video, photo, or audio requirement can carry a **local check**: something a
-MediaPipe model recognizes, checked live on the phone and then replayed on the
-server with exactly the same model.
+pinned MediaPipe model recognizes. The server runs the model over the sealed
+evidence, in its own process, and that replay is what decides.
 
 | Task      | Media          | Model (pinned)                          | Labels                                  |
 | --------- | -------------- | --------------------------------------- | --------------------------------------- |
@@ -571,82 +610,109 @@ server with exactly the same model.
 | `sound`   | audio          | YAMNet, float32 v1 (4.1 MB)             | A reviewed subset of AudioSet sounds    |
 
 - **Rule.** `localCheck: {task, label, minScore, minFrames}` on the media rule:
-  a label from the allow-list (`LocalCheckSpec` in `verily_shared` / `verily_verification`,
-  shared by the server's validation and the app's editor), a minimum
-  score of 0.3 to 0.99, and 1 to 30 matching frames or audio windows (one for a
-  photo). Without a creator prompt the server writes the verification text
-  from the label, so no creator text reaches a model.
+  a label from the allow-list (`allowed_labels_for` in
+  `verily_verification::local_check`), a minimum score of 0.3 to 0.99, and 1 to
+  30 matching frames or audio windows (one for a photo).
 - **Pinning.** Models are pinned by Google's versioned `mediapipe-models` URL,
-  byte length, and SHA-256. The phone receives them in `localCheckModel`; the
-  server downloads each once into its cache
-  (`VERILY_LOCAL_CHECK_MODEL_CACHE`, baked into the image) and re-checks length
-  and digest on every load, discarding anything that does not match.
+  byte length, and SHA-256. The server opens each as `<sha256>.model` in
+  `VERILY_LOCAL_CHECK_MODEL_CACHE` and checks length and digest on every load.
+  The release image already holds them. Elsewhere the server downloads a
+  missing model once, and never keeps one that does not match.
 - **Replay.** The worker reads the sealed evidence bytes (digest and length
-  re-checked) and decodes them with ffmpeg: a photo is one frame, a video 30
-  evenly spaced frames scaled to at most 640 px, audio 16 kHz mono PCM capped
-  at 300 s. ffmpeg runs with argument lists, a 20-second timeout, bounded
-  output, and a private temp directory that is always deleted. The decision is
-  `verifierType = mp-replay`, with the model id as model name and its SHA-256
-  as model version; it is accepted (`local_check_matched`) when at least
-  `minFrames` frames score at least `minScore` for the label, otherwise
-  rejected (`local_check_not_matched`). Confidence is the best score.
-- **The phone's result is advisory.** `MediaUploadConfirmation.deviceLocalCheck`
-  (model id, SHA-256, label, score, matched frames) is stored on the evidence
-  row for calibration, only when the rule has a local check, and never feeds a
-  decision.
-- **Spoken word.** A model cannot hear words, so the spoken challenge is off by
-  default for a local check. When a creator turns it on, the replay is recorded
-  as a vote and the AI policy or a person decides.
-- **No runtime, no shortcut.** When the replay cannot run (runtime missing,
-  model download or digest failure, unreadable evidence, a proof over 112 MiB,
-  decode failure) the rule's AI policy decides; under manual review the reason is
-  `mp_replay_unavailable`. The failed replay is kept as a vote with its code
-  (`mp_runtime_unavailable`, `mp_model_download_failed`,
-  `mp_model_digest_mismatch`, `mp_evidence_unreadable`,
-  `mp_evidence_digest_mismatch`, `mp_decoder_unavailable`,
-  `mp_media_decode_failed`, or `mp_replay_failed`).
-- **Runtime.** The server uses the published `mp_core`, `mp_vision`, and
-  `mp_audio` 0.1.3 packages, whose build hook downloads the pinned native
-  MediaPipe runtime. It is published for macOS arm64 and Linux x64 only. The
-  image installs `ffmpeg` and `libstdc++6`; its bundled Linux libraries need
-  glibc 2.39 and the libstdc++ of GCC 13 or newer, which Debian trixie
-  provides.
+  re-checked; bytes that differ or cannot be read go straight to a person as
+  `media_unavailable`) and decodes them with ffmpeg: a photo is one frame, a
+  video 30 evenly spaced frames scaled to at most 640 px, audio 16 kHz mono PCM
+  of which at most 302 s is read. In a file with several video tracks, the
+  track that is measured is the one that is judged. ffmpeg runs with argument
+  lists, no network, 20 seconds for each run and 90 seconds in total, bounded
+  output, and a private temp directory that is always deleted.
+- **Decision.** When the rule asks for nothing else, the replay decides with
+  `verifierType = mediapipe-local-check`: accepted (`local_check_matched`) when
+  at least `minFrames` frames score at least `minScore` for the label,
+  otherwise rejected (`local_check_not_matched`).
+- **Length.** The replay also measures the recording. A match in a recording
+  that is more than a second shorter or longer than the rule allows goes to a
+  person (`media_duration_out_of_range`, shown to them as `recording_length`).
+- **Vote.** Every replay is also kept as a vote with the model id, the model's
+  SHA-256, the best score as its confidence, and how long it took.
+- **More than a label.** A model that knows labels cannot hear a spoken word or
+  judge what a creator described. When the rule has either, the replay is a
+  vote and the AI policy or a person decides. An acceptance needs both: when
+  the AI policy accepts proof that the replay did not match, that has the wrong
+  length, or that could not be replayed, a person looks instead. They see the
+  replay's reason, also when no AI model was there to ask. A warning about the
+  proof or the prompt itself (`media_security_review_required`) is never
+  replaced.
+- **No replay, no acceptance.** Without a replay nothing is accepted
+  automatically, so a file that is over 112 MiB or cannot be decoded is not a
+  way around the check. A rule with nothing but a local check goes to a person with
+  the reason `mp_replay_unavailable`, and no AI model is asked. The replay's
+  vote is kept either way, with the exact cause: `mp_runtime_unavailable`,
+  `mp_model_download_failed`, `mp_model_digest_mismatch`,
+  `mp_evidence_unreadable`, `mp_decoder_unavailable`, `mp_media_decode_failed`,
+  or `mp_replay_failed`.
+- **The phone is never asked.** The app does not run the check while the person
+  captures, so it cannot yet say "we can't see your thumb". Whatever a phone
+  reports would be advice to the person, never an input to the decision.
+- **Runtime.** `mediapipe_core` loads the native MediaPipe library from
+  `MEDIAPIPE_LIBRARY_PATH`. `tool/install_mediapipe.sh <directory>` installs
+  the build that crate pins, checked by SHA-256, for Linux x64 and macOS arm64;
+  the release image is built with the same script. The Linux libraries need
+  glibc 2.38 and the libstdc++ of GCC 13 or newer, which Debian trixie
+  provides. The server loads the library once and keeps it: unloading it while
+  its worker threads still run crashes the process. A server that starts
+  without it says so in its log and sends every local check down the
+  "cannot run" path above.
 
 #### Replay scores by host
 
-The same pinned public fixtures, replayed with the pinned models. Linux x64 is
-the production image (`linux/amd64`, Debian trixie, ffmpeg 7.1.5), run by
-`devenv shell test:server-image` ([local CI](local-ci.md)) on 2026-10-22.
+The same pinned public fixtures, replayed with the pinned models. The Linux
+column is the Rust server's replay on Linux x64 on 2026-12-24, with the library
+the release image installs. The macOS column was measured on 2026-10-22 with
+the same models and the server this one replaced, and has not been repeated.
 
-| Fixture                   | Check      | macOS arm64        | Linux x64 (image)  |
+| Fixture                   | Check      | macOS arm64        | Linux x64          |
 | ------------------------- | ---------- | ------------------ | ------------------ |
 | Thumbs-up photo           | `Thumb_Up` | 0.73               | 0.73               |
 | Thumbs-up photo           | `Victory`  | 0.00               | 0.00               |
-| Thumbs-up video, 2 s      | `Thumb_Up` | 0.73, 29/29 frames | 0.73, 29/29 frames |
+| Thumbs-up video, 2 s      | `Thumb_Up` | 0.73, 29/29 frames | 0.73, 30/30 frames |
 | Cat-and-dog photo         | `dog`      | 0.89               | 0.89               |
 | Cat-and-dog photo         | `cat`      | 0.82               | 0.80               |
 | Cat-and-dog photo         | `bicycle`  | 0.01               | 0.01               |
-| Speech clip (16 kHz mono) | `Speech`   | 1.00, 4/5 windows  | 1.00, 4/5 windows  |
 | Speech clip (16 kHz mono) | `Clapping` | 0.01               | 0.01               |
 
 Every verdict agrees; scores differ by at most 0.02 (the object detector on
-`cat`), well inside the 0.3 to 0.99 range creators may set. A video samples 29
-frames, not 30, because the last seek lands past the final decodable frame.
+`cat`), well inside the 0.3 to 0.99 range creators may set. To repeat them:
 
-The Linux run was emulated: Podman's Apple Silicon VM runs `linux/amd64` under
-QEMU user emulation (it disables Rosetta on kernel 6.13 and newer), so its
-timings say nothing about production. The replay suite took about 2 min 20 s
-there against 9 s natively on macOS, and a cold image build took 22 to 45
-minutes. Emulation changes speed, not scores, because QEMU runs the image's
-own x86 instructions; the `cat` difference is between the x86 and arm64
-builds of the runtime.
+```sh
+# Prints the library's path, which ends in .so on Linux and .dylib on macOS.
+export MEDIAPIPE_LIBRARY_PATH="$(tool/install_mediapipe.sh .devlogs/mediapipe)"
+cargo test -p verily_verification --test local_check_replay -- --ignored --nocapture
+```
 
 ## Review, appeals, and moderation
 
 - **Evidence review** (`evidenceReview`, scope `evidence.review`) lists proofs
   that need a person, with a five-minute private link to the exact pinned
   version, and records `accepted` or `rejected`. Accepting completes the
-  attempt; payouts above the review threshold are reserved only after this.
+  attempt.
+- **What was measured.** A check-in, a venue code and a movement leave nothing
+  to look at, so the queue says how they came out: how far the check-in was
+  from the place, next to the radius and the accuracy the phone gave; how many
+  movements were counted out of how many, or whether the phone was held still;
+  that the code was right; that the App confirmed. For a recording with a local
+  check it says whether the check matched and how long the recording runs. The
+  server works these out when the proof comes in and stores them with it
+  (`evidence.measurement`). They hold no coordinates and no model's score, only
+  reviewers see them, and they decide nothing. Older proof says that there is
+  no measurement.
+- **Large rewards** always reach that queue. When every proof is accepted and
+  the attempt would win a payout above the review threshold, each proof that no
+  reviewer has decided gets a `payout-value-review` decision with the reason
+  `high_value_payout_review`, and the attempt waits. Nothing is reserved until
+  a reviewer accepts it. A creator who overturns a rejection doesn't count as
+  a reviewer. An attempt that can't win the reward, because the pool is empty
+  or the person has already won, isn't held.
 - **Appeals** (`evidenceAppeal`) let a participant contest a rejection;
   the action's creator lists and resolves appeals on their own actions
   (`listOwned`, `resolve`). An open appeal extends evidence retention up to 30 days.
@@ -706,6 +772,9 @@ builds of the runtime.
   settling time, after which the most accurate position heard is used. The
   server still applies the action's own accuracy limit.
 - Nearby takes the first position within 300 m, up to a minute old.
+- A place check asks for precise location even when Nearby was already allowed
+  an approximate one, because Nearby never asks for more. Someone who keeps
+  approximate location is told how to change it in the device's settings.
 - iPhones and Macs answer through LeptosKit's location plugin. Android place
   checks and pins use `verily-capture`, which asks every location source for
   its highest accuracy in one session.
@@ -728,7 +797,8 @@ and leaves the attempt open. The app says why, and the person checks again in a
 new window with a new challenge.
 
 - An attempt may check in from outside the area five times. The fifth is final:
-  it becomes the attempt's proof and the attempt is rejected. Every such answer
+  it becomes the attempt's proof and the attempt is rejected at once, even if
+  other proof is still missing, because nothing can change it. Every such answer
   tells inside from outside, so more of them would help someone find the exact
   place or try made-up positions. A check that is too vague or badly timed is
   refused before the distance counts, so it doesn't use one up.
@@ -800,9 +870,11 @@ from the same host as its TileJSON.
 
 OpenFreeMap promises no uptime. The server keeps up to 48 MB of squares in
 memory for a day, and answers `503` for a square that it has not kept while
-the service is down. It then leaves the service alone for five seconds, whatever
-square is asked for. It fetches eight squares at once, and one that waits ten
-seconds for its turn also gets a `503`.
+the service is down or its TileJSON can't be read. It then leaves the service
+alone for five seconds, whatever square is asked for, and after that it tries
+again for every square. It fetches eight squares at once. A request that waits
+ten seconds for its turn also gets a `503`, and so does one that finds 256
+squares in line before it.
 Pins do not depend on it. Set your own source before Verily relies on the map.
 
 Every map drawn from these squares must show "© OpenMapTiles" and
@@ -814,14 +886,17 @@ Every map drawn from these squares must show "© OpenMapTiles" and
 
 Verily has no credit ledger. Model spend is bounded three ways:
 
-- `InferenceCostPolicy` pins per-model maximum cost, calls per attempt, and
-  micros per attempt (`VERILY_AI_*`).
-- `InferenceReservationService` reserves cost per attempt under an advisory
-  lock before every external model call; a call over budget becomes a failed
-  vote, which routes to a person.
-- `AiUsageGuard` limits AI drafting per account per UTC day
-  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), one active draft at a time; failed
-  work still spends its units.
+- a cost policy pins the maximum cost of a call to each model, the calls and
+  cost of one attempt, and the cost of any 24 hours (`VERILY_AI_*`). Without
+  one, no model checks proof;
+- each call is reserved against its attempt under a lock before it is sent. A
+  call over a limit is not sent, and its vote abstains: a single model's proof
+  goes to a person, and a council can still decide with its other votes;
+- AI drafting is limited per account per UTC day
+  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), two drafts at a time. Failed work
+  still counts.
+
+See [Cost bounds](openrouter-verification.md#cost-bounds).
 
 ## Locking
 

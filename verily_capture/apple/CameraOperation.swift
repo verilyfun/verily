@@ -117,6 +117,10 @@ final class CameraOperation {
     private var pending: CheckedContinuation<CameraResult, Error>?
     private var timeout: Task<Void, Never>?
     private var phase = Phase.idle
+    /// Whether something else took the camera before Stop asked for the movie.
+    private(set) var lostRecording = false
+    /// By when the app has asked for the movie, counted from its first frame.
+    private var deadline = ContinuousClock.now
 
     init(driver: CameraDriver, openingTimeout: Duration = .seconds(60), onClose: @escaping () -> Void) {
         self.driver = driver
@@ -161,7 +165,9 @@ final class CameraOperation {
               let reply = pending else { return }
         phase = .recording(pose: poseEnabled && request.usesVisionPose ? .success(Data()) : .failure(.unavailable))
         pending = nil
-        expire(after: .seconds(seconds + 10))
+        let longest = Duration.seconds(seconds + 10)
+        deadline = ContinuousClock.now.advanced(by: longest)
+        expire(after: longest)
         reply.resume(returning: .started)
     }
 
@@ -188,11 +194,17 @@ final class CameraOperation {
         return data
     }
 
+    /// How long a movie that ended by itself waits for Stop. The app isn't told
+    /// that it ended, for example at the size limit, so its clock runs on.
+    static func keepFinished(until deadline: ContinuousClock.Instant, now: ContinuousClock.Instant) -> Duration {
+        max(.seconds(30), now.duration(to: deadline))
+    }
+
     func finish(_ result: CameraResult, reachedLimit: Bool = false) {
         switch (phase, result) {
         case (.recording, .media) where reachedLimit:
             phase = .ready(result)
-            expire(after: .seconds(30))
+            expire(after: Self.keepFinished(until: deadline, now: ContinuousClock.now))
         case (.stopping, .media), (.opening(.photo), .media), (.opening(.scan), .code):
             pending?.resume(returning: result)
             close()
@@ -202,7 +214,11 @@ final class CameraOperation {
     }
 
     func fail(_ error: PluginError) {
-        if case .closed = phase { return }
+        switch (phase, error) {
+        case (.closed, _): return
+        case (.recording, .cancelled), (.ready, .cancelled): lostRecording = true
+        default: break
+        }
         pending?.resume(throwing: error)
         close()
     }

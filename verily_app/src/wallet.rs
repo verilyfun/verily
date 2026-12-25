@@ -6,10 +6,13 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use leptoskit::rpc::FnError;
 use serde_json::Map;
 use serde_json::Value;
 use solana_kit_core::Address;
 use solana_kit_core::Signature;
+#[cfg(any(test, all(feature = "android", target_arch = "wasm32")))]
+use solana_kit_wallet::mwa::ProtocolError;
 
 /// Why linking did not finish. The screen maps this to product copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,15 +179,125 @@ pub fn funding_signature_from_wallet(signed: &Map<String, Value>) -> Result<Stri
 
 /// Asks the creator's mobile wallet to sign and send the server-prepared
 /// `OpenEscrow` funding transaction, then asks the server to verify chain state.
-pub fn begin_fund_escrow(action_id: String, done: impl FnOnce(Result<(), LinkFault>) + 'static) {
+/// The server prepares none if the draft has changed since `revision`.
+pub fn begin_fund_escrow(
+	action_id: String,
+	revision: i64,
+	done: impl FnOnce(Result<(), LinkFault>) + 'static,
+) {
 	#[cfg(all(feature = "android", target_arch = "wasm32"))]
 	{
-		session::start_fund(action_id, done);
+		session::start_fund(action_id, revision, done);
+	}
+	#[cfg(test)]
+	FUNDING.with_borrow_mut(|open| *open = Some((action_id, revision, Box::new(done))));
+	#[cfg(not(any(test, all(feature = "android", target_arch = "wasm32"))))]
+	{
+		let _ = (action_id, revision);
+		done(Err(LinkFault::Unsupported));
+	}
+}
+
+/// The action and version a test is funding, and how to answer for its wallet.
+#[cfg(test)]
+pub(crate) type OpenFunding = (String, i64, Box<dyn FnOnce(Result<(), LinkFault>)>);
+
+#[cfg(test)]
+thread_local! {
+	pub(crate) static FUNDING: std::cell::RefCell<Option<OpenFunding>> =
+		const { std::cell::RefCell::new(None) };
+}
+
+/// A step on a funded escrow that only the wallet that funded it can sign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscrowStep {
+	/// End the reward before its date.
+	End,
+	/// Close the escrow and take back what is left.
+	TakeBack,
+}
+
+/// Why an escrow step stopped. Either way, the wallet sent nothing.
+#[derive(Clone, Debug)]
+pub enum StepFault {
+	/// The wallet, or the way to it.
+	Unsent(LinkFault),
+	/// The server gave no transaction to sign, or its answer was lost.
+	#[cfg_attr(
+		not(any(test, all(feature = "android", target_arch = "wasm32"))),
+		allow(dead_code)
+	)]
+	Refused(FnError),
+}
+
+/// Asks the wallet that funded an escrow to sign and send `step`.
+///
+/// `Ok` means that the wallet sent it, or may have: only the chain can say.
+/// Read it again before asking for another signature.
+///
+/// # Errors
+///
+/// [`StepFault`] when nothing was sent.
+pub async fn sign_escrow_step(
+	step: EscrowStep,
+	action_id: &str,
+	funded_by: &str,
+) -> Result<(), StepFault> {
+	#[cfg(all(feature = "android", target_arch = "wasm32"))]
+	{
+		session::sign_step(step, action_id, funded_by).await
 	}
 	#[cfg(not(all(feature = "android", target_arch = "wasm32")))]
 	{
-		let _ = action_id;
-		done(Err(LinkFault::Unsupported));
+		let _ = (step, action_id, funded_by);
+		Err(StepFault::Unsent(LinkFault::Unsupported))
+	}
+}
+
+/// What an escrow step needs from a connected wallet.
+#[cfg(any(test, all(feature = "android", target_arch = "wasm32")))]
+trait StepWallet {
+	/// The account the person lets Verily use, as base58.
+	async fn account(&mut self) -> Result<String, LinkFault>;
+	/// Asks for a signature and sends the transaction. `Ok` as in
+	/// [`sign_escrow_step`].
+	async fn sign_and_send(&mut self, transaction: String) -> Result<(), LinkFault>;
+}
+
+/// Checks the account before it calls `prepare`, because asking the server to
+/// end a reward ends it, whoever signs.
+#[cfg(any(test, all(feature = "android", target_arch = "wasm32")))]
+async fn take_step(
+	wallet: &mut impl StepWallet,
+	funded_by: &str,
+	prepare: impl AsyncFnOnce() -> Result<String, FnError>,
+) -> Result<(), StepFault> {
+	let account = wallet.account().await.map_err(StepFault::Unsent)?;
+	if account != funded_by {
+		return Err(StepFault::Unsent(LinkFault::WrongAccount));
+	}
+	let transaction = prepare().await.map_err(StepFault::Refused)?;
+	if transaction.is_empty() {
+		return Err(StepFault::Unsent(LinkFault::Invalid));
+	}
+	wallet
+		.sign_and_send(transaction)
+		.await
+		.map_err(StepFault::Unsent)
+}
+
+/// What a wallet's refusal to sign and send means, when it says for certain
+/// that nothing was sent. Every other code leaves that open.
+#[cfg(any(test, all(feature = "android", target_arch = "wasm32")))]
+fn unsent(error: &ProtocolError) -> Option<LinkFault> {
+	match error.code {
+		ProtocolError::AUTHORIZATION_FAILED | ProtocolError::NOT_SIGNED => {
+			Some(LinkFault::Cancelled)
+		}
+		ProtocolError::INVALID_PAYLOADS | ProtocolError::TOO_MANY_PAYLOADS => {
+			Some(LinkFault::Failed)
+		}
+		_ => None,
 	}
 }
 
@@ -204,13 +317,20 @@ mod session {
 	use solana_kit_wallet::mwa::Method;
 	use solana_kit_wallet::mwa::ProtocolError;
 
+	use super::EscrowStep;
 	use super::LinkFault;
+	use super::StepFault;
+	use super::StepWallet;
 	use super::authorized_account;
 	use super::funding_signature_from_wallet;
 	use super::proof_from_wallet;
+	use super::take_step;
+	use super::unsent;
 	use crate::ops::ConfirmRewardFunding;
 	use crate::ops::CreateWalletLinkChallenge;
+	use crate::ops::EndRewardEarly;
 	use crate::ops::LinkPayoutWallet;
+	use crate::ops::PrepareRewardClose;
 	use crate::ops::PrepareRewardFunding;
 
 	/// Devnet is the cluster a reward is funded on until mainnet is reviewed.
@@ -238,6 +358,7 @@ mod session {
 
 	pub(super) fn start_fund(
 		action_id: String,
+		revision: i64,
 		done: impl FnOnce(Result<(), LinkFault>) + 'static,
 	) {
 		if BUSY.replace(true) {
@@ -245,7 +366,7 @@ mod session {
 			return;
 		}
 		leptoskit::guest::spawn(async move {
-			let result = fund(action_id).await;
+			let result = fund(action_id, revision).await;
 			BUSY.set(false);
 			done(result);
 		});
@@ -258,9 +379,9 @@ mod session {
 		result
 	}
 
-	async fn fund(action_id: String) -> Result<(), LinkFault> {
+	async fn fund(action_id: String, revision: i64) -> Result<(), LinkFault> {
 		let mut events = take_events()?;
-		let result = connect_and_fund(&mut events, action_id).await;
+		let result = connect_and_fund(&mut events, action_id, revision).await;
 		EVENTS.with(|slot| *slot.borrow_mut() = Some(events));
 		result
 	}
@@ -290,7 +411,11 @@ mod session {
 		outcome
 	}
 
-	async fn connect_and_fund(events: &mut Events, action_id: String) -> Result<(), LinkFault> {
+	async fn connect_and_fund(
+		events: &mut Events,
+		action_id: String,
+		revision: i64,
+	) -> Result<(), LinkFault> {
 		let mut unrelated = VecDeque::new();
 		let mut wallet = GuestMobileWallet::connect_android(events, |event: Event| {
 			if unrelated.len() == UNRELATED_LIMIT {
@@ -301,7 +426,7 @@ mod session {
 		})
 		.await
 		.map_err(map_session)?;
-		let outcome = sign_and_send_escrow(&mut wallet, action_id).await;
+		let outcome = sign_and_send_escrow(&mut wallet, action_id, revision).await;
 		let _closed = wallet.close().await;
 		outcome
 	}
@@ -337,6 +462,7 @@ mod session {
 	async fn sign_and_send_escrow(
 		wallet: &mut GuestMobileWallet,
 		action_id: String,
+		revision: i64,
 	) -> Result<(), LinkFault> {
 		let authorize = wallet
 			.call(Method::Authorize, authorize_params()?)
@@ -346,6 +472,7 @@ mod session {
 		let plan = leptoskit::rpc::client::call(PrepareRewardFunding {
 			action_id: action_id.clone(),
 			creator_wallet: address.to_string(),
+			revision,
 		})
 		.await
 		.map_err(|_| LinkFault::Failed)?;
@@ -372,6 +499,78 @@ mod session {
 			return Err(LinkFault::Failed);
 		}
 		Ok(())
+	}
+
+	pub(super) async fn sign_step(
+		step: EscrowStep,
+		action_id: &str,
+		funded_by: &str,
+	) -> Result<(), StepFault> {
+		if BUSY.replace(true) {
+			return Err(StepFault::Unsent(LinkFault::Failed));
+		}
+		let result = connect_and_step(step, action_id, funded_by).await;
+		BUSY.set(false);
+		result
+	}
+
+	async fn connect_and_step(
+		step: EscrowStep,
+		action_id: &str,
+		funded_by: &str,
+	) -> Result<(), StepFault> {
+		let mut events = take_events().map_err(StepFault::Unsent)?;
+		let mut unrelated = 0;
+		let connected = GuestMobileWallet::connect_android(&mut events, |_: Event| {
+			if unrelated == UNRELATED_LIMIT {
+				return Err(leptoskit_bridge::Error::Busy);
+			}
+			unrelated += 1;
+			Ok(())
+		})
+		.await;
+		let outcome = match connected {
+			Ok(mut wallet) => {
+				let action_id = action_id.to_owned();
+				let outcome = take_step(&mut wallet, funded_by, async || match step {
+					EscrowStep::End => leptoskit::rpc::client::call(EndRewardEarly { action_id })
+						.await
+						.map(|plan| plan.unsigned_transaction),
+					EscrowStep::TakeBack => {
+						leptoskit::rpc::client::call(PrepareRewardClose { action_id })
+							.await
+							.map(|plan| plan.unsigned_transaction)
+					}
+				})
+				.await;
+				let _closed = wallet.close().await;
+				outcome
+			}
+			Err(error) => Err(StepFault::Unsent(map_session(error))),
+		};
+		EVENTS.with(|slot| *slot.borrow_mut() = Some(events));
+		outcome
+	}
+
+	impl StepWallet for GuestMobileWallet {
+		async fn account(&mut self) -> Result<String, LinkFault> {
+			let authorize = self
+				.call(Method::Authorize, authorize_params()?)
+				.await
+				.map_err(map_session)?;
+			let (_encoded, address) = authorized_account(&authorize)?;
+			Ok(address.to_string())
+		}
+
+		async fn sign_and_send(&mut self, transaction: String) -> Result<(), LinkFault> {
+			let params = object(serde_json::json!({ "payloads": [transaction] }))?;
+			match self.call(Method::SignAndSendTransactions, params).await {
+				Err(WalletSessionError::Rejected(error)) => unsent(&error).map_or(Ok(()), Err),
+				// A lost connection or a timeout can hide a transaction that
+				// was sent, so these are for the chain to answer too.
+				Ok(_) | Err(_) => Ok(()),
+			}
+		}
 	}
 
 	fn authorize_params() -> Result<serde_json::Map<String, serde_json::Value>, LinkFault> {
@@ -433,12 +632,20 @@ mod session {
 mod tests {
 	use base64::Engine;
 	use base64::engine::general_purpose::STANDARD;
+	use leptoskit::rpc::FnError;
 	use solana_kit_core::crypto::Keypair;
+	use solana_kit_wallet::mwa::ProtocolError;
 
+	use super::EscrowStep;
 	use super::LinkFault;
+	use super::StepFault;
+	use super::StepWallet;
 	use super::funding_signature_from_wallet;
 	use super::mobile_link_supported;
 	use super::proof_from_wallet;
+	use super::sign_escrow_step;
+	use super::take_step;
+	use super::unsent;
 
 	fn authorize(key: &Keypair) -> serde_json::Map<String, serde_json::Value> {
 		let encoded = STANDARD.encode(key.address().as_bytes());
@@ -519,5 +726,137 @@ mod tests {
 			funding_signature_from_wallet(&reply).unwrap(),
 			sig.to_string()
 		);
+	}
+
+	/// A wallet that offers `account` and answers a request to send.
+	struct Wallet {
+		account: Result<&'static str, LinkFault>,
+		answer: Result<(), LinkFault>,
+		sent: Vec<String>,
+	}
+
+	impl StepWallet for Wallet {
+		async fn account(&mut self) -> Result<String, LinkFault> {
+			self.account.map(ToOwned::to_owned)
+		}
+
+		async fn sign_and_send(&mut self, transaction: String) -> Result<(), LinkFault> {
+			self.sent.push(transaction);
+			self.answer
+		}
+	}
+
+	/// Runs a step for the wallet `funder`. Nothing here waits for anything.
+	fn step(wallet: &mut Wallet, plan: Result<&str, &str>) -> (Result<(), StepFault>, usize) {
+		let mut prepared = 0;
+		let outcome = {
+			let prepare = async || {
+				prepared += 1;
+				plan.map(ToOwned::to_owned)
+					.map_err(|code| FnError::Invalid(code.into()))
+			};
+			let step = std::pin::pin!(take_step(wallet, "funder", prepare));
+			match step.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+				std::task::Poll::Ready(outcome) => outcome,
+				std::task::Poll::Pending => panic!("nothing to wait for"),
+			}
+		};
+		(outcome, prepared)
+	}
+
+	#[test]
+	fn the_server_ends_nothing_until_the_right_wallet_is_there() {
+		// Asking the server to end a reward ends it, so a wallet that couldn't
+		// sign for it must never get that far.
+		for (account, fault) in [
+			(Ok("somebody else"), LinkFault::WrongAccount),
+			(Err(LinkFault::Cancelled), LinkFault::Cancelled),
+			(Err(LinkFault::Failed), LinkFault::Failed),
+		] {
+			let mut wallet = Wallet {
+				account,
+				answer: Ok(()),
+				sent: Vec::new(),
+			};
+			let (outcome, prepared) = step(&mut wallet, Ok("transaction"));
+			assert!(
+				matches!(outcome, Err(StepFault::Unsent(got)) if got == fault),
+				"{outcome:?}"
+			);
+			assert_eq!((prepared, wallet.sent.len()), (0, 0));
+		}
+	}
+
+	#[test]
+	fn the_wallet_sends_exactly_what_the_server_prepared() {
+		let wallet = || Wallet {
+			account: Ok("funder"),
+			answer: Ok(()),
+			sent: Vec::new(),
+		};
+		let mut sends = wallet();
+		let (outcome, prepared) = step(&mut sends, Ok("transaction"));
+		assert!(outcome.is_ok() && prepared == 1);
+		assert_eq!(sends.sent, ["transaction"]);
+
+		let mut refused = wallet();
+		let (outcome, _) = step(&mut refused, Err("escrowStillOpen"));
+		assert!(
+			matches!(&outcome, Err(StepFault::Refused(error)) if error.message() == "escrowStillOpen")
+		);
+		let mut empty = wallet();
+		let (outcome, _) = step(&mut empty, Ok(""));
+		assert!(matches!(
+			outcome,
+			Err(StepFault::Unsent(LinkFault::Invalid))
+		));
+		assert!(refused.sent.is_empty() && empty.sent.is_empty());
+
+		let mut declines = wallet();
+		declines.answer = Err(LinkFault::Cancelled);
+		let (outcome, _) = step(&mut declines, Ok("transaction"));
+		assert!(matches!(
+			outcome,
+			Err(StepFault::Unsent(LinkFault::Cancelled))
+		));
+	}
+
+	#[test]
+	fn only_a_refusal_before_sending_proves_that_nothing_was_sent() {
+		let said = |code| {
+			unsent(&ProtocolError {
+				code,
+				message: String::new(),
+				data: None,
+			})
+		};
+		assert_eq!(said(ProtocolError::NOT_SIGNED), Some(LinkFault::Cancelled));
+		assert_eq!(
+			said(ProtocolError::AUTHORIZATION_FAILED),
+			Some(LinkFault::Cancelled)
+		);
+		assert_eq!(
+			said(ProtocolError::INVALID_PAYLOADS),
+			Some(LinkFault::Failed)
+		);
+		assert_eq!(
+			said(ProtocolError::TOO_MANY_PAYLOADS),
+			Some(LinkFault::Failed)
+		);
+		// It was signed, and a node may have it all the same.
+		assert_eq!(said(ProtocolError::NOT_SUBMITTED), None);
+		assert_eq!(said(-32_603), None);
+	}
+
+	#[test]
+	fn without_a_mobile_wallet_a_step_stops_before_the_server() {
+		let mut step = std::pin::pin!(sign_escrow_step(EscrowStep::End, "river", "funder"));
+		let outcome = step
+			.as_mut()
+			.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+		assert!(matches!(
+			outcome,
+			std::task::Poll::Ready(Err(StepFault::Unsent(LinkFault::Unsupported)))
+		));
 	}
 }

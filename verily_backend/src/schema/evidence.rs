@@ -75,6 +75,9 @@ pub struct Evidence {
 	/// `strongBox`, `trustedEnvironment`, or `secureEnclave` when attested.
 	#[db(private, max_len = 64)]
 	pub capture_key_storage: Option<String>,
+	/// JSON of the [`verily_api::ProofMeasurement`] a reviewer is shown.
+	#[db(private)]
+	pub measurement: Option<String>,
 	pub captured_at: Timestamp,
 	#[db(created_at)]
 	pub submitted_at: Timestamp,

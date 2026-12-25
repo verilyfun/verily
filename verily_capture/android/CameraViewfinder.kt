@@ -67,6 +67,8 @@ internal class CameraViewfinder(
     private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
 
     init {
+        // A phone locks itself when nobody touches it, and that ends the recording.
+        keepScreenOn = true
         addView(surface)
         if (mode == Mode.QR) addView(QrGuide(activity))
         if (dialog != null) {

@@ -26,9 +26,12 @@ leptoskit_plugin_app_integrity = { workspace = true, optional = true }
 leptoskit_plugin_camera = { workspace = true, optional = true }
 leptoskit_plugin_clipboard = { workspace = true, optional = true }
 leptoskit_plugin_deep_link = { workspace = true, optional = true }
+leptoskit_plugin_linking = { workspace = true, optional = true }
+leptoskit_plugin_local_authentication = { workspace = true, optional = true }
 leptoskit_plugin_location = { workspace = true, optional = true }
 leptoskit_plugin_permissions = { workspace = true, optional = true }
 leptoskit_plugin_recorder = { workspace = true, optional = true }
+leptoskit_plugin_secure_store = { workspace = true, optional = true }
 leptoskit_router = { workspace = true }
 leptoskit_skribble = { workspace = true }
 # The guest uses tracker math and overlay geometry only. Android and iOS
@@ -78,18 +81,24 @@ native = [
   "dep:leptoskit_plugin_camera",
   "dep:leptoskit_plugin_clipboard",
   "dep:leptoskit_plugin_deep_link",
+  "dep:leptoskit_plugin_linking",
+  "dep:leptoskit_plugin_local_authentication",
   "dep:leptoskit_plugin_location",
   "dep:leptoskit_plugin_permissions",
   "dep:leptoskit_plugin_recorder",
+  "dep:leptoskit_plugin_secure_store",
   "dep:verily_attest",
   "dep:verily_capture",
   "leptoskit_plugin_app_integrity/guest",
   "leptoskit_plugin_camera/guest",
   "leptoskit_plugin_clipboard/guest",
   "leptoskit_plugin_deep_link/guest",
+  "leptoskit_plugin_linking/guest",
+  "leptoskit_plugin_local_authentication/guest",
   "leptoskit_plugin_location/guest",
   "leptoskit_plugin_permissions/guest",
   "leptoskit_plugin_recorder/guest",
+  "leptoskit_plugin_secure_store/guest",
   "verily_attest/guest",
   "verily_capture/guest",
 ]
@@ -108,3 +117,5 @@ leptoskit_build = { workspace = true }
 
 [dev-dependencies]
 leptoskit_testing = { workspace = true }
+# The codes a wallet refuses with. Only the Android guest talks to one.
+solana_kit_wallet = { workspace = true, features = ["mwa"] }

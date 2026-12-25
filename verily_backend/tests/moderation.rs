@@ -3,6 +3,7 @@
 mod support;
 
 use support::*;
+use verily_api::ActionAvailability;
 use verily_api::ActionFilter;
 use verily_api::DraftInput;
 use verily_api::ModerationCaseRow;
@@ -12,6 +13,7 @@ use verily_app::ops::AppealModeration;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CreateApp;
+use verily_app::ops::GetAction;
 use verily_app::ops::GetModerationCase;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListModerationQueue;
@@ -113,6 +115,15 @@ impl Scene {
 			.any(|card| card.id == self.action)
 	}
 
+	/// What the action's page tells `who` about starting it.
+	async fn availability(&self, who: &Person) -> leptoskit_rpc::Result<ActionAvailability> {
+		let read = GetAction {
+			action_id: self.action.clone(),
+		};
+		let detail = self.world.call(&who.identity, read).await?;
+		Ok(detail.availability.unwrap())
+	}
+
 	async fn mine(&self, who: &Person) -> Vec<ModerationCaseRow> {
 		self.world
 			.call(&who.identity, ListMyModerationCases {})
@@ -139,6 +150,7 @@ async fn draft(world: &World, creator: &Person, title: &str) -> String {
 					motion: None,
 					latitude: None,
 					longitude: None,
+					..DraftInput::blank()
 				},
 			},
 		)
@@ -157,6 +169,8 @@ async fn publish(
 			&creator.identity,
 			PublishAction {
 				action_id: action.to_owned(),
+				revision: 1,
+				with_reward: false,
 			},
 		)
 		.await
@@ -288,6 +302,45 @@ async fn a_high_risk_report_holds_the_action_until_a_person_decides() {
 		)
 		.await
 		.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_creator_is_told_that_their_action_is_held() {
+	use ActionAvailability::{Held, Open, Paused};
+
+	let scene = Scene::new().await;
+	assert_eq!(scene.availability(&scene.creator).await.unwrap(), Open);
+	let case = scene.report(ReportCategory::DangerousActivity).await;
+	assert_eq!(scene.availability(&scene.creator).await.unwrap(), Held);
+	for other in [&scene.reporter, &scene.staff] {
+		assert_not_found(scene.availability(other).await);
+	}
+	let start = BeginAttempt {
+		action_id: scene.action.clone(),
+	};
+	assert_invalid(
+		scene.world.call(&scene.creator.identity, start).await,
+		"actionUnavailable",
+	);
+
+	// Pausing it doesn't hide the hold, and only lifting it ends it.
+	let pause = PauseAction {
+		action_id: scene.action.clone(),
+		paused: true,
+	};
+	scene
+		.world
+		.call(&scene.creator.identity, pause)
+		.await
+		.unwrap();
+	assert_eq!(scene.availability(&scene.creator).await.unwrap(), Held);
+	scene
+		.review(&scene.staff, &case.id, "cleared")
+		.await
+		.unwrap();
+	for person in [&scene.creator, &scene.reporter] {
+		assert_eq!(scene.availability(person).await.unwrap(), Paused);
+	}
 }
 
 #[tokio::test]

@@ -22,6 +22,7 @@ use leptoskit_rpc as rpc;
 use uuid::Uuid;
 use verily_api::MediaUploadConfirmed;
 use verily_api::MediaUploadPlan;
+use verily_api::UPLOAD_ADDRESS_SECONDS;
 use verily_shared::ActionRequirementKind;
 use verily_shared::MediaEvidenceKind;
 use verily_verification::binding::normalize_sha256;
@@ -29,6 +30,7 @@ use verily_verification::evidence::Expectation;
 use verily_verification::evidence::Seal;
 use verily_verification::evidence::max_bytes;
 use verily_verification::evidence::media_type;
+use verily_verification::evidence::stored_for;
 use verily_verification::storage::StorageError;
 
 use super::Backend;
@@ -45,10 +47,11 @@ use crate::schema::Attempt;
 use crate::schema::EvidenceUploadReservationRow;
 use crate::schema::NewEvidenceUploadReservationRow;
 
-const URL_LIFETIME_SECONDS: u32 = 5 * 60;
 const RECORDINGS_PER_DAY: usize = 12;
 const BYTES_PER_DAY: i64 = 500 * 1024 * 1024;
-const URLS_PER_PROOF: i64 = 3;
+/// Enough for a long recording on a poor connection, where a try may take
+/// longer than its URL lasts.
+const URLS_PER_PROOF: i64 = 10;
 const CHECKS_PER_PROOF: i64 = 5;
 /// How long a check that stopped halfway blocks the next one.
 const CHECK_LEASE_MINUTES: i64 = 10;
@@ -88,28 +91,28 @@ pub async fn request_media_upload(
 
 	let now = Utc::now();
 	let requirement_key = requirement.id.to_string();
-	// Proof without the live word is refused later, so refuse it before the
-	// phone sends the whole recording.
-	if requirement.spoken_challenge_required
-		&& live_word(cx.tx(), &attempt, &requirement_key, now)
-			.await?
-			.is_none()
-	{
-		return Err(rpc::Error::invalid("spokenChallengeMissing"));
-	}
-
 	let same = same_recording(
 		recordings(cx.tx(), attempt.id, &requirement_key).await?,
 		media.content_type,
 		byte_length,
 		now,
 	)?;
+	// Proof without the live word is refused later, so refuse it before the
+	// phone sends the whole recording. One that was reserved in time still
+	// counts when it's sent again after the word ran out.
+	if same.is_none()
+		&& requirement.spoken_challenge_required
+		&& live_word(cx.tx(), &attempt, &requirement_key, now)
+			.await?
+			.is_none()
+	{
+		return Err(rpc::Error::invalid("spokenChallengeMissing"));
+	}
 	let object_key = if let Some(row) = &same {
 		row.object_key.clone()
 	} else {
 		require_daily_room(cx.tx(), participant, byte_length, now).await?;
 		Expectation::new(
-			&participant.to_string(),
 			&attempt.id.to_string(),
 			&requirement_key,
 			&Uuid::new_v4().to_string(),
@@ -126,7 +129,7 @@ pub async fn request_media_upload(
 			media.content_type,
 			size,
 			now,
-			URL_LIFETIME_SECONDS,
+			UPLOAD_ADDRESS_SECONDS,
 		)
 		.map_err(|_| rpc::Error::retry("storageUnavailable"))?;
 	let row = if let Some(mut row) = same {
@@ -409,20 +412,27 @@ async fn inspect(
 	Err(rpc::Error::invalid(refused))
 }
 
-/// What the stored object must be, from the reservation alone.
+/// What the stored object must be, from the reservation alone. One reserved
+/// before the path lost its account folder keeps the path it was given.
 fn expectation(row: &EvidenceUploadReservationRow) -> Option<Expectation> {
 	let (_, file) = row.object_key.rsplit_once('/')?;
 	let (recording, _) = file.split_once('.')?;
-	Expectation::new(
-		&row.participant_id.to_string(),
-		&row.attempt_id.to_string(),
-		&row.requirement_id,
+	let (attempt, requirement) = (row.attempt_id.to_string(), &row.requirement_id);
+	let mut expected = Expectation::new(
+		&attempt,
+		requirement,
 		recording,
 		&row.mime_type,
 		u64::try_from(row.max_byte_length).ok()?,
 	)
-	.ok()
-	.filter(|expected| expected.storage_path == row.object_key)
+	.ok()?;
+	if !stored_for(&row.object_key, &attempt, requirement)
+		|| !expected.storage_path.ends_with(&format!("/{file}"))
+	{
+		return None;
+	}
+	expected.storage_path.clone_from(&row.object_key);
+	Some(expected)
 }
 
 fn confirmed(

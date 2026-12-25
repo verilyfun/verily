@@ -26,6 +26,7 @@ struct CameraOperationTests {
         try await permissions()
         try await cancellation()
         try await recording()
+        finishedMovies()
         try await fileLifetime()
         print("PASS camera payloads, permissions, cancellation, deadline, stop, duration finish, SHA-256 and cleanup")
         try poseFrames()
@@ -151,6 +152,7 @@ struct CameraOperationTests {
         let cancelled = CameraOperation(driver: driver) {}
         _ = try await cancelled.invoke(video)
         cancelled.fail(.cancelled)
+        precondition(cancelled.lostRecording)
         cancelled.finish(movie)
         do {
             _ = try await cancelled.invoke(.stop)
@@ -164,7 +166,16 @@ struct CameraOperationTests {
             _ = try await interrupted.invoke(.stop)
             preconditionFailure("Unexpected recording end accepted")
         } catch PluginError.cancelled {}
+        precondition(!interrupted.lostRecording && !missing.lostRecording)
         precondition(driver.closes == 5)
+    }
+
+    static func finishedMovies() {
+        let now = ContinuousClock.now
+        let early = CameraOperation.keepFinished(until: now.advanced(by: .seconds(200)), now: now)
+        precondition(early == .seconds(200), "A movie that ended early is kept until the app stops it")
+        let last = CameraOperation.keepFinished(until: now.advanced(by: .seconds(10)), now: now)
+        precondition(last == .seconds(30))
     }
 
     static func temporaryFile() -> CaptureFile {

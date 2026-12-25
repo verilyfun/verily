@@ -98,29 +98,44 @@ lk build --platform ios
 lk build --platform android
 ```
 
-Or on a connected Seeker Android device:
+Or on a connected Seeker, another Android phone, or an emulator, by its serial
+from `adb devices`:
 
 ```bash
 devenv shell dev:seeker
+SEEKER_DEVICE_ID=emulator-5554 devenv shell dev:seeker
 ```
 
-Add `VERILY_OPENROUTER_API_KEY` to the ignored `.env` (mode `0600`) to try AI
-verification. In a debug build, sign-in emails stay in LeptosKit's development
+Add `VERILY_OPENROUTER_API_KEY` to the ignored `.env` (mode `0600`) to let the
+action editor draft an action for you. For AI checks of proof, also add the
+[settings that approve their cost](docs/openrouter-verification.md#configuration).
+In a debug build, sign-in emails stay in LeptosKit's development
 mailbox at `http://localhost:8184/_leptoskit/mail` (absent from release builds),
 and the server seeds four live actions in central London
 (`verily_backend::DEFAULT_LOCATION`) on first start.
 
 The browser uses its own origin and session cookie. Native builds read
-`VERILY_API_ORIGIN` at compile time (`127.0.0.1:8184` on iOS and `10.0.2.2:8184`
-on Android in debug builds; release builds require an HTTPS `VERILY_API_ORIGIN`
-plus a matching entry in `[native.plugin-options.http].origins`).
+`VERILY_API_ORIGIN` at compile time, and a build without it says that sign-in
+isn't available. `dev:seeker` sets it. For any other native build, name the
+local server yourself, and start the server with the same value, because it
+also decides where the app uploads proof:
+
+- iOS Simulator, and Android over `adb reverse`: `http://127.0.0.1:8184`, which
+  is the server's default.
+- Android emulator without `adb reverse`: `http://10.0.2.2:8184`.
+
+Debug Android builds may use plain HTTP for those addresses only
+(`android/app/src/debug`). Release builds need an HTTPS `VERILY_API_ORIGIN` with
+a matching entry in `[native.plugin-options.http].origins`.
 
 ## Connect an agent
 
-Add `http://localhost:8184/mcp` to a Streamable HTTP client in development.
-Sign in and choose what the agent can read. To revoke access, open
+Add `http://localhost:8184/mcp` to an MCP client in development. Sign in and
+choose what the agent may do. It can browse, and prepare actions for you, but
+every change waits until you confirm it on your phone. To revoke access, open
 **Settings → Connected agents** and select **Disconnect** for that agent.
-See [MCP setup](docs/mcp.md) for OAuth and scopes.
+See [Run Verily from an agent](docs/mcp.md) for the tools, how to create a
+rewarded action, and how confirmations are checked.
 
 ## Checks & documentation sync
 

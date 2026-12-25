@@ -32,7 +32,7 @@ impl Consent<'_> {
 		if !self.accepts(&reply.redirect_to) {
 			return false;
 		}
-		open_checked(reply, 2).await
+		open_checked(reply.redirect_to, 2).await
 	}
 
 	fn accepts(&self, url: &str) -> bool {
@@ -81,55 +81,77 @@ impl Consent<'_> {
 	}
 }
 
-pub(crate) async fn open_verification(reply: AppLinkRedirect, declined: bool) -> bool {
-	if !verification_destination(&reply.redirect_to, declined) {
+pub(crate) async fn open_verification(address: String, request_id: &str, declined: bool) -> bool {
+	if !verification_destination(&address, request_id, declined) {
 		return false;
 	}
-	open_checked(reply, 3).await
+	open_checked(address, 3).await
 }
 
-fn verification_destination(url: &str, declined: bool) -> bool {
-	// The server rechecks the exact registration. Only a single, final
-	// status parameter may be added, never credentials or a receipt.
-	let Some((base, status)) = url.rsplit_once(['?', '&']) else {
+/// The server rechecks the exact registration. It may add only this request's
+/// id, the App's own `state`, and the outcome: a one-time code for a finished
+/// request, or `status=declined`.
+fn verification_destination(url: &str, request_id: &str, declined: bool) -> bool {
+	let Some((base, fields)) = url.split_once(&format!("request_id={request_id}&")) else {
 		return false;
 	};
-	let separator = if base.contains('?') { '&' } else { '?' };
-	base.starts_with("https://")
-		&& url[base.len()..].starts_with(separator)
-		&& safe_destination(base)
-		&& !RouteUrl::parse(base).query().iter().any(|(key, _)| {
+	let Some(registered) = base.strip_suffix(['?', '&']) else {
+		return false;
+	};
+	if request_id.is_empty()
+		|| base.ends_with('&') != registered.contains('?')
+		|| !safe_destination(registered)
+		|| RouteUrl::parse(registered).query().iter().any(|(key, _)| {
 			matches!(
 				key.trim().to_ascii_lowercase().as_str(),
 				"status" | "request_id"
 			)
-		})
-		&& if declined {
-			status == "status=declined"
-		} else {
-			matches!(
-				status,
-				"status=verified" | "status=rejected" | "status=pending" | "status=cancelled"
-			)
+		}) {
+		return false;
+	}
+	let outcome = match fields.split_once('&') {
+		None => fields,
+		Some((state, outcome)) => {
+			let Some(state) = state.strip_prefix("state=") else {
+				return false;
+			};
+			if !(1..=768).contains(&state.len())
+				|| !state.bytes().all(|b| {
+					b.is_ascii_alphanumeric()
+						|| matches!(b, b'*' | b'_' | b'.' | b'%' | b'+' | b'-')
+				}) {
+				return false;
+			}
+			outcome
 		}
+	};
+	if declined {
+		return outcome == "status=declined";
+	}
+	outcome.strip_prefix("code=").is_some_and(|code| {
+		code.len() == 43
+			&& code
+				.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+	})
 }
 
 // PhoneLinks reserves 0 and 1 for EVENTS and SCHEMES, 2 for links and 3 for requests.
-async fn open_checked(reply: AppLinkRedirect, method: u32) -> bool {
+async fn open_checked(address: String, method: u32) -> bool {
 	if cfg!(feature = "web") {
-		return leptoskit::auth::client::go_to(&reply.redirect_to).is_ok();
+		return leptoskit::auth::client::go_to(&address).is_ok();
 	}
 	#[cfg(all(target_arch = "wasm32", any(feature = "android", feature = "ios")))]
 	{
 		use leptoskit_bridge::{MethodId, guest::Client};
 
 		let method = MethodId(method);
-		let Ok(call) = Client::new("deep-link")
-			.and_then(|client| client.call(method, reply.redirect_to.as_bytes()))
+		let Ok(call) =
+			Client::new("deep-link").and_then(|client| client.call(method, address.as_bytes()))
 		else {
 			return false;
 		};
-		drop(reply);
+		drop(address);
 		call.await.is_ok_and(|bytes| bytes.is_empty())
 	}
 	#[cfg(not(all(target_arch = "wasm32", any(feature = "android", feature = "ios"))))]
@@ -140,82 +162,19 @@ async fn open_checked(reply: AppLinkRedirect, method: u32) -> bool {
 }
 
 /// A conservative subset of server registrations that both OS parsers can
-/// hand off verbatim. Only account linking accepts private-use app schemes.
+/// hand off verbatim: an HTTPS page, or an App's own reverse-domain scheme.
 pub(crate) fn safe_destination(base: &str) -> bool {
-	if base.len() > 512
-		|| !base.bytes().all(|b| b.is_ascii_graphic())
-		|| base.contains(['#', '\\', '*'])
-		|| base.split('%').skip(1).any(|escape| {
-			escape
-				.get(..2)
-				.and_then(|digits| u8::from_str_radix(digits, 16).ok())
-				.is_none_or(|b| b.is_ascii_control() || b == b'\\')
-		}) {
-		return false;
-	}
-	let Some((scheme, target)) = base.split_once(":/") else {
-		return false;
-	};
-	let (path, query) = target.split_once('?').unwrap_or((target, ""));
-	if path.is_empty()
-		|| query.contains(';')
-		|| path.split('/').any(|part| {
-			matches!(
-				part.to_ascii_lowercase().replace("%2e", ".").as_str(),
-				"." | ".."
-			)
-		})
-		|| RouteUrl::parse(base).query().iter().any(|(key, _)| {
+	let query = base.split_once('?').map_or("", |(_, query)| query);
+	verily_shared::return_address::phones_open(base)
+		&& !query.contains(';')
+		&& !RouteUrl::parse(base).query().iter().any(|(key, _)| {
 			let key = key.trim().to_ascii_lowercase();
 			key.contains(['%', '[', ']', '\u{fffd}'])
 				|| matches!(
 					key.as_str(),
 					"code" | "state" | "error" | "error_uri" | "error_description"
 				)
-		}) {
-		return false;
-	}
-	let authority = path
-		.strip_prefix('/')
-		.and_then(|rest| rest.split('/').next());
-	if scheme == "https" {
-		let Some(host) = authority else { return false };
-		let host = host
-			.strip_suffix(":443")
-			.unwrap_or(host)
-			.to_ascii_lowercase();
-		return host != "verily.fun"
-			&& host.contains('.')
-			&& host.split('.').all(label)
-			&& host.rsplit('.').next().is_some_and(|tld| {
-				tld.bytes().all(|b| b.is_ascii_alphabetic())
-					&& !matches!(tld, "local" | "internal" | "localhost")
-			});
-	}
-	// Require a reverse-domain namespace. A denylist of system URL
-	// handlers cannot cover every OS version and installed service.
-	scheme.len() <= 63
-		&& scheme.starts_with(|c: char| c.is_ascii_lowercase())
-		&& scheme.split('.').count() >= 3
-		&& scheme.split('.').all(label)
-		&& ![
-			"com.apple.",
-			"com.android.",
-			"com.google.android.",
-			"fun.verily.",
-		]
-		.iter()
-		.any(|&prefix| scheme.starts_with(prefix))
-		&& authority.is_none_or(|host| host.split('.').all(label))
-}
-
-fn label(value: &str) -> bool {
-	(1..=63).contains(&value.len())
-		&& !value.starts_with('-')
-		&& !value.ends_with('-')
-		&& value
-			.bytes()
-			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+		})
 }
 
 #[cfg(test)]
@@ -273,26 +232,65 @@ mod tests {
 		}
 	}
 
+	const REQUEST: &str = "7f3c1b2a-0000-4000-8000-000000000001";
+	const CODE: &str = "code=0123456789abcdefghijABCDEFGHIJ0123456789-_x";
+
 	#[test]
-	fn verification_only_accepts_a_matching_https_status() {
-		let declined = |url: &str| verification_destination(url, true);
-		let returned = |url: &str| verification_destination(url, false);
-		for status in ["verified", "pending", "rejected", "cancelled", "declined"] {
-			let url = format!("https://partner.example/cb?x=%2F&status={status}");
-			assert_eq!(declined(&url), status == "declined");
-			assert_eq!(returned(&url), status != "declined");
-		}
-		for url in [
-			"com.example.app://callback?status=verified",
-			"https://partner.example/cb?status=approved",
-			"https://partner.example/cb?%73tatus=declined&status=verified",
-			"https://partner.example/cb?code=other&status=verified",
-			"https://partner.example/cb?request_id=other&status=verified",
-			"https://partner.example/cb?status=verified&extra=1",
-			"https://partner.example/cb&status=verified",
+	fn a_request_returns_only_its_own_outcome_to_the_registered_address() {
+		for base in [
+			"https://partner.example/cb?",
+			"https://partner.example/cb?x=%2F&",
+			"com.example.app://callback?",
+			"com.example.app:/callback?x=1&",
 		] {
-			assert!(!returned(url));
+			for state in ["", "state=a+b%26&"] {
+				let finished = format!("{base}request_id={REQUEST}&{state}{CODE}");
+				let declined = format!("{base}request_id={REQUEST}&{state}status=declined");
+				assert!(
+					verification_destination(&finished, REQUEST, false),
+					"{finished}"
+				);
+				assert!(
+					verification_destination(&declined, REQUEST, true),
+					"{declined}"
+				);
+				assert!(!verification_destination(&finished, REQUEST, true));
+				assert!(!verification_destination(&declined, REQUEST, false));
+				assert!(!verification_destination(&finished, "another", false));
+			}
 		}
+	}
+
+	#[test]
+	fn a_request_return_refuses_anything_the_server_would_not_add() {
+		let id = format!("request_id={REQUEST}");
+		for url in [
+			format!("https://partner.example/cb?{id}&status=verified"),
+			format!("https://partner.example/cb?{id}&code=short"),
+			format!("https://partner.example/cb?{id}&{CODE}&extra=1"),
+			format!("https://partner.example/cb?{id}&{CODE}#fragment"),
+			format!("https://partner.example/cb?{id}&other=1&{CODE}"),
+			format!("https://partner.example/cb?{id}&state=&{CODE}"),
+			format!("https://partner.example/cb?{id}&state=a&state=b&{CODE}"),
+			format!(
+				"https://partner.example/cb?{id}&state={}&{CODE}",
+				"a".repeat(769)
+			),
+			format!("https://partner.example/cb&{id}&{CODE}"),
+			format!("https://partner.example/cb?x=1?{id}&{CODE}"),
+			format!("https://partner.example/cb?%73tatus=declined&{id}&{CODE}"),
+			format!("https://partner.example/cb?code=other&{id}&{CODE}"),
+			format!("https://verily.fun/cb?{id}&{CODE}"),
+			format!("fun.verily.app://cb?{id}&{CODE}"),
+			format!("https://partner.example/cb?{CODE}"),
+		] {
+			assert!(!verification_destination(&url, REQUEST, false), "{url}");
+		}
+		assert!(!verification_destination(
+			&format!("https://partner.example/cb?request_id=&{CODE}"),
+			"",
+			false,
+		));
 	}
 
 	#[test]

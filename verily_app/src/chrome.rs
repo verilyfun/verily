@@ -281,7 +281,8 @@ fn button(
 		)))
 }
 
-/// A labelled text field with a fine keyline.
+/// A labelled text field with a fine keyline, and what's wrong with it under
+/// that.
 #[component]
 pub fn Field(
 	label: impl Into<String>,
@@ -290,30 +291,77 @@ pub fn Field(
 	#[prop(optional, into)] placeholder: Option<String>,
 	#[prop(optional)] disabled: bool,
 	#[prop(default = 1)] seed: i64,
+	#[prop(optional_no_strip)] error: Option<FieldError>,
 ) -> Element {
-	let label = label.into();
 	let _ = seed;
+	framed(
+		label.into(),
+		View().class(if disabled { "opacity-70" } else { "" }),
+		TextInput()
+			.class(format!("{} {}", theme::INPUT, theme::ink()))
+			.value(value)
+			.placeholder(placeholder.unwrap_or_default())
+			.enabled(!disabled)
+			.on_change(on_change),
+		error,
+	)
+}
+
+/// What's wrong with a field. The id lets its input point at the words, so a
+/// screen reader reads them with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldError {
+	pub id: String,
+	pub text: String,
+}
+
+impl FieldError {
+	/// `field` with what's wrong close under it. The words look like a label,
+	/// so an arrow points up from them, and the room below sets them apart from
+	/// the next field.
+	pub(crate) fn under(error: Option<Self>, field: Element) -> Element {
+		View()
+			.class("w-full min-w-0 gap-1")
+			.child(field)
+			.children(error.map(|error| {
+				View()
+					.class("flex flex-row items-start gap-1.5 pb-3")
+					.child(sketches::arrow_hook(25))
+					.child(
+						View()
+							.class("flex-1 min-w-0")
+							.child(Label(error.text).id(error.id)),
+					)
+			}))
+	}
+}
+
+/// An `input` inside the keyline `frame`, its label above and its error below.
+pub(crate) fn framed(
+	label: String,
+	frame: Element,
+	input: Element,
+	error: Option<FieldError>,
+) -> Element {
+	let input = input.aria_label(label.clone());
+	let frame = frame.class(theme::FRAME);
+	let (frame, input) = match &error {
+		Some(error) => (
+			frame.class(theme::flagged()),
+			input
+				.aria_invalid(true)
+				.aria_described_by([error.id.clone()]),
+		),
+		None => (frame, input),
+	};
 	View()
 		.class("w-full min-w-0 gap-2")
 		.child(
-			Text(label.clone())
+			Text(label)
 				.class(format!("{} {}", theme::LABEL, theme::ink()))
 				.aria_hidden(true),
 		)
-		.child(
-			View()
-				.class(theme::FRAME)
-				.class(if disabled { "opacity-70" } else { "" })
-				.child(
-					TextInput()
-						.class(format!("{} {}", theme::INPUT, theme::ink()))
-						.aria_label(label)
-						.value(value)
-						.placeholder(placeholder.unwrap_or_default())
-						.enabled(!disabled)
-						.on_change(on_change),
-				),
-		)
+		.child(FieldError::under(error, frame.child(input)))
 }
 
 /// What a checklist row says happened to one plain outcome.
@@ -332,7 +380,6 @@ pub enum Outcome {
 pub fn ProofRow(
 	text: impl Into<String>,
 	outcome: Outcome,
-	#[prop(optional, into)] detail: Option<String>,
 	#[prop(default = 1)] seed: i64,
 ) -> Element {
 	let text = text.into();
@@ -343,12 +390,7 @@ pub fn ProofRow(
 	View()
 		.class("flex flex-row items-center gap-3 min-h-11")
 		.children(Fragment::new().with(mark))
-		.child(
-			View()
-				.class("flex-1 min-w-0 gap-1")
-				.child(Body(text))
-				.children(detail.map(Muted)),
-		)
+		.child(View().class("flex-1 min-w-0").child(Body(text)))
 }
 
 /// A page that is still loading.
@@ -409,7 +451,6 @@ pub fn seed_for(id: &str) -> i64 {
 mod tests {
 	use std::sync::Arc;
 	use std::sync::Mutex;
-	use std::time::Instant;
 
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
@@ -417,6 +458,8 @@ mod tests {
 	use super::*;
 	use crate::partner_test::button;
 	use crate::partner_test::tester;
+	use crate::test_runtime::advance;
+	use crate::test_runtime::set_clock;
 	use crate::test_runtime::settle;
 
 	const COPIED: &str = "Copied";
@@ -464,6 +507,7 @@ mod tests {
 
 	#[test]
 	fn a_copy_is_announced_and_the_button_returns_to_normal() {
+		set_clock(0);
 		let (mut ui, clipboard) = screen();
 		let quiet = ui.semantics();
 		assert_eq!(quiet.matches("polite").count(), 2, "{quiet}");
@@ -472,13 +516,8 @@ mod tests {
 		assert_eq!((shown(&ui, COPIED), shown(&ui, FAILED)), (1, 0));
 		assert!(ui.find(&button("Copy key")).is_ok());
 
-		let deadline = Instant::now() + Duration::from_secs(30);
-		while shown(&ui, COPIED) > 0 {
-			assert!(Instant::now() < deadline, "it still says it copied");
-			std::thread::sleep(Duration::from_millis(50));
-			settle();
-			ui.pump();
-		}
+		advance(COPIED_FOR);
+		ui.pump();
 		assert_eq!(ui.semantics(), quiet);
 	}
 

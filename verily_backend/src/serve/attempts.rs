@@ -33,7 +33,9 @@ use verily_api::PhoneMotion;
 use verily_api::PlaceCheck;
 use verily_api::PlaceRetry;
 use verily_api::ProofReceipt;
+use verily_api::RecordingLimits;
 use verily_api::SpokenWord;
+use verily_api::StoredProof;
 use verily_rewards::RewardsError;
 use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
@@ -43,13 +45,16 @@ use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
 use verily_shared::EvidenceDecisionStatus;
+use verily_shared::LocationObservation;
 use verily_shared::RewardProblem;
 use verily_verification::capture::KeyStorage;
 use verily_verification::capture::SignatureMode;
+use verily_verification::config::VerifierMode;
 use verily_verification::key_attestation::AndroidKeyAttestationVerifier;
 use verily_verification::key_attestation::KeySecurityLevel;
 use verily_verification::motion;
-use verily_verification::motion::MotionSample;
+use verily_verification::motion::MotionAnalysis;
+use verily_verification::motion::MotionError;
 use verily_verification::ops::OpError;
 use verily_verification::spoken::SpokenChallenge;
 
@@ -58,6 +63,7 @@ use super::attest::IphoneCaptureInput;
 use super::attest::redeem_qr_challenge;
 use super::attest::verify_registered_app_attest_assertion;
 use super::backend;
+use super::catalogue::accepts_proof;
 use super::catalogue::is_open;
 use super::db;
 use super::device_risk::assess_iphone;
@@ -66,6 +72,7 @@ use super::device_risk::play_finding;
 use super::device_risk::play_verdict;
 use super::device_risk::record_finding;
 use super::me;
+use super::measurement;
 use super::moderation::is_action_safety_held;
 use super::name;
 use super::parse_id;
@@ -78,6 +85,7 @@ use crate::schema::CaptureWindowRow;
 use crate::schema::Evidence;
 use crate::schema::EvidenceDecision;
 use crate::schema::EvidenceUploadReservationRow;
+use crate::schema::EvidenceVerificationJobRow;
 use crate::schema::NewAttempt;
 use crate::schema::NewCaptureWindowRow;
 use crate::schema::NewEvidence;
@@ -87,6 +95,8 @@ use crate::schema::NewSpokenChallengeRow;
 use crate::schema::SpokenChallengeRow;
 
 #[cfg(all(test, debug_assertions))]
+mod partner_event_tests;
+#[cfg(all(test, debug_assertions))]
 mod settlement_tests;
 
 /// An attempt may open this many capture windows an hour.
@@ -95,8 +105,8 @@ const WINDOWS_PER_HOUR: u64 = 10;
 /// one is final. Each answer tells inside from outside, so more of them would
 /// help someone guess where the exact place is.
 const CHECKS_OUTSIDE: u32 = 5;
-/// The most place checks to compare a new one with. Nobody takes as many in the
-/// time that a journey needs, so a person looks at proof from someone who did.
+/// The most place checks someone can take in the time that a journey needs before
+/// a person looks at their proof. It is also the most to compare a new one with.
 const MOST_CHECKS: usize = 100;
 /// Confidence a model must reach when one is configured. The default
 /// verifier is a person, so this only matters in a model mode.
@@ -146,7 +156,7 @@ pub async fn list_my_attempts(cx: &rpc::QueryCx) -> rpc::Result<Vec<AttemptRow>>
 }
 
 /// Opens, or returns, the signed-in person's attempt at a live action for
-/// this period, and the first proof it still needs.
+/// this period, and the first proof they still have to capture or sign.
 pub async fn begin_attempt(cx: &rpc::MutationCx, action_id: String) -> rpc::Result<AttemptOpened> {
 	let participant = me(cx.context())?;
 	require_active(cx.tx(), participant).await?;
@@ -198,7 +208,8 @@ pub async fn begin_attempt(cx: &rpc::MutationCx, action_id: String) -> rpc::Resu
 		.await
 		.map_err(db)?,
 	};
-	let next = first_missing_required(cx.tx(), &attempt, &requirements)
+	let backend = backend(cx.context())?;
+	let next = first_unfinished_required(cx.tx(), backend, &attempt, &requirements)
 		.await?
 		.or_else(|| requirements.first());
 	Ok(AttemptOpened {
@@ -223,6 +234,19 @@ pub async fn begin_capture(
 	let (attempt, _action, requirement) =
 		open_attempt(cx.tx(), participant, &attempt_id, &requirement_id).await?;
 	let now = Utc::now();
+	if let Some(evidence) = evidence_for(cx.tx(), &attempt, &requirement).await? {
+		// Another capture never replaces stored proof, so opening the sensors
+		// again would only waste the person's time.
+		let (window, stored) = stored_window(cx.tx(), backend, &attempt, &evidence, now)
+			.await?
+			.ok_or_else(|| rpc::Error::conflict("proofAlreadySubmitted"))?;
+		return Ok(window_view(
+			&requirement,
+			window.challenge,
+			attempt.id,
+			Some(stored),
+		));
+	}
 	let recent = CaptureWindowRow::query()
 		.filter(|row| {
 			row.attempt_id.eq(attempt.id) & row.opened_at.gt(now - chrono::Duration::hours(1))
@@ -252,18 +276,27 @@ pub async fn begin_capture(
 	.insert(cx.tx())
 	.await
 	.map_err(db)?;
-	let spoken_word = if requirement.spoken_challenge_required {
-		Some(issue_word(cx.tx(), backend, &attempt, &requirement, now).await?)
-	} else {
-		None
-	};
+	let mut view = window_view(&requirement, window.capture_challenge, attempt.id, None);
+	if requirement.spoken_challenge_required {
+		view.spoken_word = Some(issue_word(cx.tx(), backend, &attempt, &requirement, now).await?);
+	}
+	Ok(view)
+}
+
+/// What the capture screen needs to know about a window for `requirement`.
+fn window_view(
+	requirement: &ActionRequirementView,
+	challenge: String,
+	attempt: Id<Attempt>,
+	stored: Option<StoredProof>,
+) -> CaptureWindow {
 	let rule = if requirement.kind == ActionRequirementKind::Motion {
-		motion_rule_from_requirement(&requirement)
+		motion_rule_from_requirement(requirement)
 	} else {
 		None
 	};
 	let video = requirement.kind == ActionRequirementKind::Video;
-	Ok(CaptureWindow {
+	CaptureWindow {
 		movement_kind: requirement
 			.movement_kind
 			.filter(|_| video)
@@ -273,17 +306,77 @@ pub async fn begin_capture(
 			.target_repetitions
 			.filter(|_| video)
 			.and_then(|count| u32::try_from(count).ok()),
+		recording: (video || requirement.kind == ActionRequirementKind::Audio)
+			.then(|| recording_limits(requirement)),
 		motion: rule.and_then(phone_motion),
 		motion_duration_ms: rule.map(motion_duration_ms),
-		attempt_id: window.attempt_id,
-		requirement_id: window.requirement_id,
-		challenge: window.capture_challenge,
-		spoken_word,
+		attempt_id: attempt.to_string(),
+		requirement_id: requirement.id.to_string(),
+		challenge,
+		spoken_word: None,
 		kind: super::proof_kind(requirement.kind),
-	})
+		stored,
+	}
 }
 
-/// The word to say while recording this proof, from the server's list.
+/// The lengths a recording for `requirement` may have. A rule without its own
+/// takes up to five minutes, the longest that any phone records.
+fn recording_limits(requirement: &ActionRequirementView) -> RecordingLimits {
+	const LONGEST: u32 = 300;
+	let seconds = |value: Option<i64>, otherwise: u32| {
+		value
+			.and_then(|seconds| u32::try_from(seconds).ok())
+			.filter(|seconds| (1..=LONGEST).contains(seconds))
+			.unwrap_or(otherwise)
+	};
+	let min_seconds = seconds(requirement.min_duration_seconds, 1);
+	RecordingLimits {
+		min_seconds,
+		max_seconds: seconds(requirement.max_duration_seconds, LONGEST).max(min_seconds),
+	}
+}
+
+/// The window `evidence` was captured in, when its participant can still finish
+/// it, and what is left to do.
+///
+/// Proof that still needs its signature is handed back only until its window
+/// would have closed. The window stays used up and keeps its pinned digest, so
+/// nothing else can be submitted or signed in it.
+async fn stored_window(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	evidence: &Evidence,
+	now: DateTime<Utc>,
+) -> rpc::Result<Option<(CaptureWindowRow, StoredProof)>> {
+	let Some(digest_hex) = evidence.sha256_digest.clone() else {
+		return Ok(None);
+	};
+	let window = CaptureWindowRow::query()
+		.filter(|row| {
+			row.attempt_id.eq(attempt.id)
+				& row.participant_id.eq(attempt.participant_id)
+				& row.requirement_id.eq(evidence.requirement_key.clone())
+				& row.consumed_at.is_not_null()
+				& row.sha256_digest.eq(Some(digest_hex.clone()))
+		})
+		.order_by(|row| row.opened_at.desc())
+		.order_by(|row| row.id.desc())
+		.first(connection)
+		.await
+		.map_err(db)?;
+	let needs_signature = evidence.capture_signature.is_none() && !allows_unsigned_capture(backend);
+	let stored = StoredProof {
+		digest_hex,
+		needs_signature,
+	};
+	Ok(window
+		.filter(|window| !needs_signature || now < window.expires_at)
+		.map(|window| (window, stored)))
+}
+
+/// The word to say while recording this proof, from the server's list, or
+/// nothing when the proof asks for none.
 ///
 /// It is a query the capture screen reads as it opens, so it issues in its
 /// own transaction as the caller. Issuing is idempotent: a word that is
@@ -293,7 +386,7 @@ pub async fn issue_spoken_challenge(
 	cx: &rpc::QueryCx,
 	attempt_id: String,
 	requirement_id: String,
-) -> rpc::Result<SpokenWord> {
+) -> rpc::Result<Option<SpokenWord>> {
 	let participant = me(cx.context())?;
 	let backend = backend(cx.context())?;
 	let tx = cx
@@ -307,15 +400,17 @@ pub async fn issue_spoken_challenge(
 		let (attempt, _action, requirement) =
 			open_attempt(&tx, participant, &attempt_id, &requirement_id).await?;
 		if !requirement.spoken_challenge_required {
-			return Err(rpc::Error::invalid("noSpokenChallenge"));
+			return Ok(None);
 		}
-		issue_word(&tx, backend, &attempt, &requirement, Utc::now()).await
+		issue_word(&tx, backend, &attempt, &requirement, Utc::now())
+			.await
+			.map(Some)
 	}
 	.await;
 	match word {
 		Ok(word) => {
 			tx.commit().await.map_err(db)?;
-			Ok(SpokenWord { word })
+			Ok(word.map(|word| SpokenWord { word }))
 		}
 		Err(error) => {
 			let _ = tx.rollback().await;
@@ -324,6 +419,7 @@ pub async fn issue_spoken_challenge(
 	}
 }
 
+/// The proof's open window, for a capture that wasn't taken before it.
 async fn open_window(
 	connection: &impl Read,
 	attempt: &Attempt,
@@ -331,7 +427,21 @@ async fn open_window(
 	now: DateTime<Utc>,
 	captured_at: DateTime<Utc>,
 ) -> rpc::Result<CaptureWindowRow> {
-	let window = CaptureWindowRow::query()
+	let window = unused_window(connection, attempt, requirement_key, now).await?;
+	if verily_verification::capture::captured_before_window(captured_at, window.opened_at) {
+		return Err(rpc::Error::invalid("captureWindowClosed"));
+	}
+	Ok(window)
+}
+
+/// The newest window of this proof that nothing has used and is still open.
+async fn unused_window(
+	connection: &impl Read,
+	attempt: &Attempt,
+	requirement_key: &str,
+	now: DateTime<Utc>,
+) -> rpc::Result<CaptureWindowRow> {
+	CaptureWindowRow::query()
 		.filter(|row| {
 			row.attempt_id.eq(attempt.id)
 				& row.participant_id.eq(attempt.participant_id)
@@ -340,17 +450,12 @@ async fn open_window(
 				& row.expires_at.gt(now)
 		})
 		.order_by(|row| row.opened_at.desc())
+		// As in `decision_history`: two windows can open in one millisecond.
+		.order_by(|row| row.id.desc())
 		.first(connection)
 		.await
 		.map_err(db)?
-		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
-	if captured_at < window.opened_at
-		&& verily_verification::capture::captured_before_window(captured_at, window.opened_at)
-	{
-		return Err(rpc::Error::invalid("captureWindowClosed"));
-	}
-
-	Ok(window)
+		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))
 }
 
 /// Pins the digest of a live capture to this attempt's proof.
@@ -423,6 +528,7 @@ pub async fn submit_live_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
+		measurement: None,
 		captured_at: now,
 	}
 	.insert(cx.tx())
@@ -610,6 +716,7 @@ pub async fn submit_media_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
+		measurement: None,
 		captured_at: now,
 	}
 	.insert(cx.tx())
@@ -649,14 +756,13 @@ pub async fn submit_media_proof(
 /// What the action's own rule makes of a trace. Without a rule, a person
 /// decides.
 fn motion_decision(
-	samples: &[MotionSample],
-	requirement: &ActionRequirementView,
+	analysis: Option<&Result<MotionAnalysis, MotionError>>,
 ) -> (EvidenceDecisionStatus, &'static str, &'static str) {
-	let Some(rule) = motion_rule_from_requirement(requirement) else {
+	let Some(analysis) = analysis else {
 		let hold = motion::hold_for_review(0);
 		return (hold.status, hold.reason_code, hold.summary);
 	};
-	match motion::analyze(samples, &rule) {
+	match analysis {
 		Ok(analysis) if analysis.accepted => (
 			EvidenceDecisionStatus::Accepted,
 			analysis.reason_code,
@@ -718,6 +824,15 @@ pub async fn submit_motion_proof(
 	window.sha256_digest = Some(digest.clone());
 	window.save(cx.tx()).await.map_err(db)?;
 
+	let rule = motion_rule_from_requirement(&requirement);
+	let analysis = rule.map(|rule| motion::analyze(&samples, &rule));
+	let measurement = rule
+		.zip(
+			analysis
+				.as_ref()
+				.and_then(|analysis| analysis.as_ref().ok()),
+		)
+		.and_then(|(rule, analysis)| measurement::to_stored(&measurement::motion(&rule, analysis)));
 	let evidence = NewEvidence {
 		attempt_id: attempt.id,
 		requirement_key,
@@ -733,13 +848,14 @@ pub async fn submit_motion_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
+		measurement,
 		captured_at: now,
 	}
 	.insert(cx.tx())
 	.await
 	.map_err(db)?;
 
-	let (status, reason_code, summary) = motion_decision(&samples, &requirement);
+	let (status, reason_code, summary) = motion_decision(analysis.as_ref());
 	record_decision(
 		cx.tx(),
 		evidence.id,
@@ -800,6 +916,7 @@ pub async fn submit_qr_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
+		measurement: None,
 		captured_at: now,
 	}
 	.insert(cx.tx())
@@ -831,17 +948,9 @@ struct SignedLocation {
 	manifest_b64: String,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StoredLocationObservation {
-	latitude: f64,
-	longitude: f64,
-	accuracy_meters: f64,
-	captured_at_ms: i64,
-}
-
 /// The observation in a location's manifest, before or after its signature
 /// was attached.
-fn stored_observation(manifest: &str) -> Option<StoredLocationObservation> {
+fn stored_observation(manifest: &str) -> Option<LocationObservation> {
 	let signed = serde_json::from_str::<SignedLocation>(manifest).ok();
 	let observation = signed.as_ref().map_or(manifest, |s| s.observation.as_str());
 	serde_json::from_str(observation).ok()
@@ -900,12 +1009,13 @@ pub async fn submit_location_proof(
 	let captured_at = DateTime::from_timestamp_millis(captured_at_ms)
 		.ok_or_else(|| rpc::Error::invalid("invalidLocation"))?;
 
-	let manifest_json = serde_json::to_string(&StoredLocationObservation {
+	let manifest_json = LocationObservation {
 		latitude,
 		longitude,
 		accuracy_meters,
 		captured_at_ms,
-	})
+	}
+	.canonical_json()
 	.map_err(|_| rpc::Error::invalid("invalidLocation"))?;
 	let digest = verily_shared::sha256_hex(manifest_json.as_bytes());
 
@@ -936,7 +1046,9 @@ pub async fn submit_location_proof(
 	{
 		return Ok(PlaceCheck::Again(retry));
 	}
-	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, captured_at).await?;
+	let mut window = unused_window(cx.tx(), &attempt, &requirement_key, now).await?;
+	let too_old =
+		verily_verification::capture::captured_before_window(captured_at, window.opened_at);
 
 	let place = super::catalogue::place_for(cx.tx(), action.id).await?;
 	let target_coords = requirement
@@ -952,8 +1064,15 @@ pub async fn submit_location_proof(
 	});
 	let max_accuracy_meters = requirement.max_accuracy_meters.unwrap_or(100.0);
 
-	let decision = match (target_coords, radius_meters) {
-		(Some(target), Some(radius)) if radius > 0.0 => {
+	let measured = target_coords
+		.zip(radius_meters.filter(|radius| *radius > 0.0))
+		.map(|(target, radius)| {
+			let distance = super::catalogue::meters_between((latitude, longitude), target);
+			(distance, radius)
+		});
+	let decision = match measured {
+		_ if too_old => verily_verification::location::LocationDecision::too_old(),
+		Some((distance_meters, radius)) => {
 			let policy = verily_verification::location::LocationPolicy::default();
 			let since = now - policy.lookback();
 			let others =
@@ -966,12 +1085,12 @@ pub async fn submit_location_proof(
 					captured_at,
 				},
 				max_accuracy_meters,
-				super::catalogue::meters_between((latitude, longitude), target),
+				distance_meters,
 				radius,
 				&others,
 			)
 			.map_err(|_| rpc::Error::invalid("invalidLocation"))?;
-			if decision.status == EvidenceDecisionStatus::Accepted && others.len() > MOST_CHECKS {
+			if decision.status == EvidenceDecisionStatus::Accepted && others.len() >= MOST_CHECKS {
 				verily_verification::location::LocationDecision {
 					status: EvidenceDecisionStatus::ManualReview,
 					verifier_type: "location-risk",
@@ -982,7 +1101,7 @@ pub async fn submit_location_proof(
 				decision
 			}
 		}
-		_ => verily_verification::location::LocationDecision {
+		None => verily_verification::location::LocationDecision {
 			status: EvidenceDecisionStatus::ManualReview,
 			verifier_type: "geofence",
 			reason_code: "location_target_missing",
@@ -1021,6 +1140,9 @@ pub async fn submit_location_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
+		measurement: measured.and_then(|(distance, radius)| {
+			measurement::to_stored(&measurement::place(distance, radius, accuracy_meters))
+		}),
 		captured_at,
 	}
 	.insert(cx.tx())
@@ -1078,8 +1200,8 @@ async fn refused_checks(
 }
 
 /// The person's other positions since `since`, whether their checks counted or
-/// not, with how far each is from `current_coords`. One more than
-/// [`MOST_CHECKS`] means that there are too many to know them all.
+/// not, with how far each is from `current_coords`. It stops at the newest
+/// [`MOST_CHECKS`].
 async fn other_positions(
 	connection: &impl Read,
 	participant: Id<AuthAccount>,
@@ -1093,15 +1215,14 @@ async fn other_positions(
 				& row.place_observation.is_not_null()
 		})
 		.order_by(|row| row.consumed_at.desc())
-		.limit(MOST_CHECKS as u64 + 1)
+		.limit(MOST_CHECKS as u64)
 		.all(connection)
 		.await
 		.map_err(db)?;
 	Ok(windows
 		.iter()
 		.filter_map(|window| {
-			serde_json::from_str::<StoredLocationObservation>(window.place_observation.as_deref()?)
-				.ok()
+			serde_json::from_str::<LocationObservation>(window.place_observation.as_deref()?).ok()
 		})
 		.filter_map(|other| {
 			Some(verily_verification::location::PreviousObservation {
@@ -1348,7 +1469,7 @@ impl VerifiedCapture {
 
 /// Brings Google's revocation list up to date, because verifying a chain reads
 /// it from memory only.
-async fn refresh_revoked_keys(
+pub(super) async fn refresh_revoked_keys(
 	verifier: &AndroidKeyAttestationVerifier,
 	now: DateTime<Utc>,
 ) -> rpc::Result<()> {
@@ -1510,6 +1631,11 @@ pub async fn complete_attempt(
 	let mut status = status_of(&attempt.status);
 	if status == AttemptStatus::CollectingEvidence {
 		status = settle(cx.tx(), backend, &mut attempt).await?;
+		if status == AttemptStatus::Verifying {
+			// Not before here, because the phone signs a recording only after
+			// it is stored.
+			cx.enqueue(crate::jobs::LineUpRecordings {}).await?;
+		}
 	}
 	let next_requirement_id = if status == AttemptStatus::CollectingEvidence {
 		let action = ActionRow::query()
@@ -1519,7 +1645,7 @@ pub async fn complete_attempt(
 			.map_err(db)?
 			.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 		let requirements = requirements(&action)?;
-		first_missing_required(cx.tx(), &attempt, &requirements)
+		first_unfinished_required(cx.tx(), backend, &attempt, &requirements)
 			.await?
 			.map(|requirement| requirement.id.to_string())
 	} else {
@@ -1528,6 +1654,38 @@ pub async fn complete_attempt(
 	Ok(AttemptOutcome {
 		status,
 		next_requirement_id,
+	})
+}
+
+/// What an attempt with undecided proof waits for: an automatic check that can
+/// still answer, or else a person. Without a model or a local check, only a
+/// person can, and an appeal is always a person's to decide.
+async fn waiting_for(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	requirements: &[ActionRequirementView],
+	appeal: Option<&super::moderation::AppealProofs>,
+) -> rpc::Result<AttemptStatus> {
+	let manual = backend.verification.config().mode == VerifierMode::ManualReview;
+	if appeal.is_some()
+		|| !requirements
+			.iter()
+			.any(|rule| is_media(rule.kind) && (!manual || rule.local_check.is_some()))
+	{
+		return Ok(AttemptStatus::PendingReview);
+	}
+	let checking = EvidenceVerificationJobRow::query()
+		.filter(|row| {
+			row.attempt_id.eq(attempt.id) & (row.status.eq("queued") | row.status.eq("running"))
+		})
+		.exists(connection)
+		.await
+		.map_err(db)?;
+	Ok(if checking {
+		AttemptStatus::Verifying
+	} else {
+		AttemptStatus::PendingReview
 	})
 }
 
@@ -1636,40 +1794,15 @@ async fn settle_in_transaction(
 	{
 		super::external::requirement(&requirements)?;
 	}
-	let mut latest = Vec::new();
-	let mut proofs = Vec::new();
-	for requirement in requirements
-		.iter()
-		.filter(|requirement| requirement.is_required)
-	{
-		let id = if let Some(appeal) = appeal {
-			appeal
-				.evidence_id(attempt.id, &requirement.id.to_string())
-				.ok_or_else(|| rpc::Error::conflict("missingProof"))?
-		} else {
-			let Some(row) = evidence_for(connection, attempt, requirement).await? else {
-				return Ok(prev_status);
-			};
-			// Play refuses some phones whose own signature is genuine. That proof
-			// never reaches Play's level, and still has to settle as refused.
-			if latest_decision(connection, row.id).await? != Some(EvidenceDecisionStatus::Rejected)
-				&& !proof_matches(backend, requirement.kind, &row.kind, &row.provenance_level)
-			{
-				return Err(rpc::Error::conflict("reviewClosed"));
-			}
-			row.id
-		};
-		// A reviewer or appeal may change a content decision, never the binding.
-		if requirement.kind != ActionRequirementKind::ExternalApp
-			&& !allows_unsigned_capture(backend)
-			&& !has_bound_capture(connection, attempt, requirement, id).await?
-		{
-			return Err(rpc::Error::conflict("reviewClosed"));
-		}
-		proofs.push(id);
-		latest.push(decision_history(id).first(connection).await.map_err(db)?);
-	}
-	let decisions = super::abuse::authorize(connection, backend, &latest).await?;
+	let found = required_proofs(connection, backend, attempt, appeal, &requirements).await?;
+	let decisions = if let Some((_, latest)) = &found {
+		super::abuse::authorize(connection, backend, latest).await?
+	} else if place_refused(connection, backend, attempt, &requirements).await? {
+		vec![Some(EvidenceDecisionStatus::Rejected)]
+	} else {
+		return Ok(prev_status);
+	};
+	let (proofs, latest) = found.unwrap_or_default();
 
 	let now = Utc::now();
 	let status = if decisions
@@ -1682,12 +1815,14 @@ async fn settle_in_transaction(
 		.iter()
 		.any(|decision| decision != &Some(EvidenceDecisionStatus::Accepted))
 	{
-		AttemptStatus::PendingReview
+		waiting_for(connection, backend, attempt, &requirements, appeal).await?
 	} else if action
 		.max_verified_completions
 		.is_some_and(|limit| action.verified_completions >= limit)
 	{
 		AttemptStatus::CapacityReached
+	} else if super::review::hold_for_payout(connection, backend, attempt, &latest).await? {
+		AttemptStatus::PendingReview
 	} else {
 		if appeal.is_none() {
 			super::moderation::check_safety(connection, attempt).await?;
@@ -1712,176 +1847,98 @@ async fn settle_in_transaction(
 
 	if prev_status != status && matches!(status, AttemptStatus::Verified | AttemptStatus::Rejected)
 	{
-		notify_attempt_outcome(connection, backend, &action, attempt, status).await?;
+		notify_attempt_outcome(connection, backend, &action, attempt).await?;
 	}
 	Ok(status)
 }
 
-/// Stamps matching partner [`crate::schema::VerificationRequestRow`] entries with
-/// a signed Ed25519 JWS receipt and enqueues signed webhook deliveries
-/// (`attempt.verified` / `attempt.rejected`).
-#[allow(
-	clippy::too_many_lines,
-	reason = "stamps partner verification requests with JWS receipts and enqueues deduplicated webhooks"
-)]
+/// Every proof the attempt needs with its newest decision, or `None` while one
+/// is still missing.
+async fn required_proofs(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	appeal: Option<&super::moderation::AppealProofs>,
+	requirements: &[ActionRequirementView],
+) -> rpc::Result<Option<(Vec<Id<Evidence>>, Vec<Option<EvidenceDecision>>)>> {
+	let mut proofs = Vec::new();
+	let mut latest = Vec::new();
+	for requirement in requirements
+		.iter()
+		.filter(|requirement| requirement.is_required)
+	{
+		let id = if let Some(appeal) = appeal {
+			appeal
+				.evidence_id(attempt.id, &requirement.id.to_string())
+				.ok_or_else(|| rpc::Error::conflict("missingProof"))?
+		} else {
+			let Some(row) = evidence_for(connection, attempt, requirement).await? else {
+				return Ok(None);
+			};
+			// Play refuses some phones whose own signature is genuine. That proof
+			// never reaches Play's level, and still has to settle as refused.
+			if latest_decision(connection, row.id).await? != Some(EvidenceDecisionStatus::Rejected)
+				&& !proof_matches(backend, requirement.kind, &row.kind, &row.provenance_level)
+			{
+				return Err(rpc::Error::conflict("reviewClosed"));
+			}
+			row.id
+		};
+		// A reviewer or appeal may change a content decision, never the binding.
+		if requirement.kind != ActionRequirementKind::ExternalApp
+			&& !allows_unsigned_capture(backend)
+			&& !has_bound_capture(connection, attempt, requirement, id).await?
+		{
+			return Err(rpc::Error::conflict("reviewClosed"));
+		}
+		proofs.push(id);
+		latest.push(decision_history(id).first(connection).await.map_err(db)?);
+	}
+	Ok(Some((proofs, latest)))
+}
+
+/// Whether a place check that the attempt needs was refused for good. Nothing
+/// can change that, so the person isn't asked for the proof still missing.
+async fn place_refused(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	requirements: &[ActionRequirementView],
+) -> rpc::Result<bool> {
+	for requirement in requirements.iter().filter(|requirement| {
+		requirement.is_required && requirement.kind == ActionRequirementKind::Location
+	}) {
+		let Some(proof) = evidence_for(connection, attempt, requirement).await? else {
+			continue;
+		};
+		if latest_decision(connection, proof.id).await? == Some(EvidenceDecisionStatus::Rejected)
+			&& proof_matches(
+				backend,
+				requirement.kind,
+				&proof.kind,
+				&proof.provenance_level,
+			)
+			&& (allows_unsigned_capture(backend)
+				|| has_bound_capture(connection, attempt, requirement, proof.id).await?)
+		{
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+/// Queues what partner Apps hear about a settled attempt. An attempt that
+/// answers one App's request is only that App's to hear about.
 pub(crate) async fn notify_attempt_outcome(
 	connection: &impl Connection,
 	backend: &Backend,
 	action: &ActionRow,
 	attempt: &Attempt,
-	status: AttemptStatus,
 ) -> Result<(), rpc::Error> {
-	let (status_str, event_type) = match status {
-		AttemptStatus::Verified => ("verified", "attempt.verified"),
-		AttemptStatus::Rejected => ("rejected", "attempt.rejected"),
-		_ => return Ok(()),
-	};
-	let now = Utc::now();
-	let mut notified_apps = std::collections::HashSet::new();
-
-	// 1. Stamp any matching partner-initiated verification requests.
-	let requests = crate::schema::VerificationRequestRow::query()
-		.filter(|r| {
-			r.action_id.eq(attempt.action_id)
-				& r.participant_id.eq(Some(attempt.participant_id))
-				& (r.attempt_id.is_null() | r.attempt_id.eq(Some(attempt.id)))
-		})
-		.all(connection)
-		.await
-		.map_err(db)?;
-	for req in requests {
-		// An appeal can overturn the same attempt's rejection, but cannot
-		// reopen a cancelled request or bind another participant's proof.
-		let overturned = req.status == "rejected"
-			&& req.attempt_id == Some(attempt.id)
-			&& status == AttemptStatus::Verified;
-		let pending = req.status == "in_progress"
-			&& attempt
-				.submitted_at
-				.is_some_and(|at| at >= req.updated_at && at < req.expires_at);
-		if !pending && !overturned {
-			continue;
-		}
-		let app = crate::schema::VerilyAppRow::query()
-			.filter(|a| a.id.eq(req.app_id))
-			.first(connection)
-			.await
-			.map_err(db)?;
-		let mut signed_receipt = req.receipt_jws.clone().filter(|jws| {
-			crate::partner_http::shareable_receipt(jws, req.external_subject.as_deref())
-		});
-		if status == AttemptStatus::Verified
-			&& req.receipt_jws.is_none()
-			&& let (Some(signer), Some(app_row)) = (&backend.receipt_signer, &app)
-		{
-			let mut claims = serde_json::json!({
-				"iss": "https://verily.fun",
-				"aud": app_row.slug,
-				"jti": req.id.to_string(),
-				"actionId": req.action_id.to_string(),
-				"attemptId": attempt.id.to_string(),
-				"status": "verified",
-				"iat": now.timestamp(),
-			});
-			crate::partner_http::set_receipt_subject(connection, &req, &mut claims)
-				.await
-				.map_err(db)?;
-			signed_receipt = Some(signer.sign_jws(&claims));
-		}
-		let settled = crate::schema::VerificationRequestRow::update()
-			.filter(|r| {
-				r.id.eq(req.id) & r.status.eq(req.status.clone()) & r.updated_at.eq(req.updated_at)
-			})
-			.set(|r| r.attempt_id, Some(attempt.id))
-			.set(|r| r.status, status_str)
-			.set(
-				|r| r.receipt_jws,
-				req.receipt_jws.or_else(|| signed_receipt.clone()),
-			)
-			.run(connection)
-			.await
-			.map_err(db)?;
-		if settled != 1 {
-			continue;
-		}
-
-		if let Some(app_row) = app
-			&& app_row.active
-			&& app_row.webhook_url.is_some()
-			&& notified_apps.insert(app_row.id)
-		{
-			let payload = serde_json::json!({
-				"event": event_type,
-				"requestId": req.id.to_string(),
-				"attemptId": attempt.id.to_string(),
-				"actionId": attempt.action_id.to_string(),
-				"externalSubject": req.external_subject,
-				"status": status_str,
-				"receipt": signed_receipt,
-				"occurredAt": now.to_rfc3339(),
-			});
-			crate::schema::NewVerilyAppWebhookDeliveryRow {
-				app_id: app_row.id,
-				event_type: event_type.to_owned(),
-				payload_json: payload.to_string(),
-				status: "pending".to_owned(),
-				attempts: 0,
-				last_status_code: None,
-				next_attempt_at: now,
-			}
-			.insert(connection)
-			.await
-			.map_err(db)?;
-		}
+	if super::verification_requests::attempt_settled(connection, backend, attempt).await? {
+		return Ok(());
 	}
-
-	// 2. Creator ownership alone does not authorize sharing an attempt.
-	let rules = requirements(action)?;
-	let confirming_app = rules
-		.iter()
-		.find(|r| r.kind == ActionRequirementKind::ExternalApp);
-	let creator_id = Id::<AuthAccount>::from_uuid(action.creator_id);
-	let creator_apps = crate::schema::VerilyAppRow::query()
-		.filter(|a| a.owner_id.eq(creator_id))
-		.all(connection)
-		.await
-		.map_err(db)?;
-	for app_row in creator_apps {
-		if confirming_app.is_some_and(|rule| rule.app_id != Some(app_row.id.uuid())) {
-			continue;
-		}
-		if !app_row.active || app_row.webhook_url.is_none() || !notified_apps.insert(app_row.id) {
-			continue;
-		}
-		let Some(link) = crate::jobs::creator_link(connection, &app_row, attempt)
-			.await
-			.map_err(db)?
-		else {
-			continue;
-		};
-		let payload = serde_json::json!({
-			"event": event_type,
-			"attemptId": attempt.id.to_string(),
-			"actionId": attempt.action_id.to_string(),
-			"externalUserId": link.external_user_id,
-			"status": status_str,
-			"occurredAt": now.to_rfc3339(),
-		});
-		crate::schema::NewVerilyAppWebhookDeliveryRow {
-			app_id: app_row.id,
-			event_type: event_type.to_owned(),
-			payload_json: payload.to_string(),
-			status: "pending".to_owned(),
-			attempts: 0,
-			last_status_code: None,
-			next_attempt_at: now,
-		}
-		.insert(connection)
-		.await
-		.map_err(db)?;
-	}
-
-	Ok(())
+	crate::events::attempt_settled(connection, action, attempt).await
 }
 
 /// When the server stored the last of `proofs`, or `None` without any.
@@ -1890,7 +1947,7 @@ pub(crate) async fn notify_attempt_outcome(
 /// the server had what the decision rests on. `captured_at` can come from the
 /// phone, and the attempt's own `submitted_at` is when it was first settled.
 /// Read by id: a creator answering an appeal has no general access to proof.
-async fn proof_received_at(
+pub(super) async fn proof_received_at(
 	connection: &impl Read,
 	proofs: &[Id<Evidence>],
 ) -> rpc::Result<Option<DateTime<Utc>>> {
@@ -2068,7 +2125,7 @@ pub(super) async fn open_attempt(
 		.await
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-	if !is_open(&action, Utc::now())
+	if !accepts_proof(&action, Utc::now())
 		|| is_action_safety_held(connection, &action.id.to_string()).await?
 	{
 		return Err(rpc::Error::invalid("actionUnavailable"));
@@ -2098,19 +2155,25 @@ pub(super) async fn evidence_for(
 		.map_err(db)
 }
 
-/// The first required proof without evidence, in the action's order.
-async fn first_missing_required<'a>(
+/// The first required proof, in the action's order, that has no evidence or
+/// can still be signed.
+async fn first_unfinished_required<'a>(
 	connection: &impl Read,
+	backend: &Backend,
 	attempt: &Attempt,
 	requirements: &'a [ActionRequirementView],
 ) -> Result<Option<&'a ActionRequirementView>, rpc::Error> {
+	let now = Utc::now();
 	for requirement in requirements
 		.iter()
 		.filter(|requirement| requirement.is_required)
 	{
-		if evidence_for(connection, attempt, requirement)
+		let Some(evidence) = evidence_for(connection, attempt, requirement).await? else {
+			return Ok(Some(requirement));
+		};
+		if stored_window(connection, backend, attempt, &evidence, now)
 			.await?
-			.is_none()
+			.is_some_and(|(_, stored)| stored.needs_signature)
 		{
 			return Ok(Some(requirement));
 		}
@@ -2275,6 +2338,24 @@ pub(super) fn proof_matches(
 pub(super) fn answers(required: ActionRequirementKind, stored: &str) -> bool {
 	stored == name(&required)
 		|| (required == ActionRequirementKind::ExternalApp && stored == "external_app")
+}
+
+/// Whether this proof came through the phone and the capture window it claims.
+/// Settlement insists on the same of every required proof.
+pub(super) async fn attested(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	requirement: &ActionRequirementView,
+	proof: &Evidence,
+) -> rpc::Result<bool> {
+	Ok(proof_matches(
+		backend,
+		requirement.kind,
+		&proof.kind,
+		&proof.provenance_level,
+	) && (allows_unsigned_capture(backend)
+		|| has_bound_capture(connection, attempt, requirement, proof.id).await?))
 }
 
 /// Rebuild the verified manifest before settlement. Older provenance labels
