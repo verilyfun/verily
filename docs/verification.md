@@ -32,10 +32,10 @@ is unique. Two creators can use the same key; one creator cannot reuse theirs.
   `venue-visit`, `event-code`, `gentle-phone-toss`, `yaw-five`, `pitch-three`,
   `roll-three`, `shake-five`, `steady-hand`). They never carry a venue code, an
   App, or a reward.
-- **AI drafting.** `draftActionFromPrompt` turns a plain idea into a draft
-  proposal through OpenRouter. It is off without `VERILY_OPENROUTER_API_KEY`
-  and then throws `ActionDraftingUnavailableException` with friendly copy;
-  templates always work. See [OpenRouter verification](openrouter-verification.md).
+- **AI drafting.** `draft_action_from_prompt` turns a plain idea into a draft
+  proposal through OpenRouter. Without `VERILY_OPENROUTER_API_KEY` the editor
+  says that drafting isn't available; templates always work. See
+  [OpenRouter verification](openrouter-verification.md).
 
 ## Requirements
 
@@ -631,7 +631,7 @@ evidence, in its own process, and that replay is what decides.
   otherwise rejected (`local_check_not_matched`).
 - **Length.** The replay also measures the recording. A match in a recording
   that is more than a second shorter or longer than the rule allows goes to a
-  person (`media_duration_out_of_range`).
+  person (`media_duration_out_of_range`, shown to them as `recording_length`).
 - **Vote.** Every replay is also kept as a vote with the model id, the model's
   SHA-256, the best score as its confidence, and how long it took.
 - **More than a label.** A model that knows labels cannot hear a spoken word or
@@ -695,6 +695,16 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   that need a person, with a five-minute private link to the exact pinned
   version, and records `accepted` or `rejected`. Accepting completes the
   attempt.
+- **What was measured.** A check-in, a venue code and a movement leave nothing
+  to look at, so the queue says how they came out: how far the check-in was
+  from the place, next to the radius and the accuracy the phone gave; how many
+  movements were counted out of how many, or whether the phone was held still;
+  that the code was right; that the App confirmed. For a recording with a local
+  check it says whether the check matched and how long the recording runs. The
+  server works these out when the proof comes in and stores them with it
+  (`evidence.measurement`). They hold no coordinates and no model's score, only
+  reviewers see them, and they decide nothing. Older proof says that there is
+  no measurement.
 - **Large rewards** always reach that queue. When every proof is accepted and
   the attempt would win a payout above the review threshold, each proof that no
   reviewer has decided gets a `payout-value-review` decision with the reason
@@ -875,14 +885,17 @@ Every map drawn from these squares must show "© OpenMapTiles" and
 
 Verily has no credit ledger. Model spend is bounded three ways:
 
-- `InferenceCostPolicy` pins per-model maximum cost, calls per attempt, and
-  micros per attempt (`VERILY_AI_*`).
-- `InferenceReservationService` reserves cost per attempt under an advisory
-  lock before every external model call; a call over budget becomes a failed
-  vote, which routes to a person.
-- `AiUsageGuard` limits AI drafting per account per UTC day
-  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), one active draft at a time; failed
-  work still spends its units.
+- a cost policy pins the maximum cost of a call to each model, the calls and
+  cost of one attempt, and the cost of any 24 hours (`VERILY_AI_*`). Without
+  one, no model checks proof;
+- each call is reserved against its attempt under a lock before it is sent. A
+  call over a limit is not sent, and its vote abstains: a single model's proof
+  goes to a person, and a council can still decide with its other votes;
+- AI drafting is limited per account per UTC day
+  (`VERILY_AI_ACTION_DRAFT_DAILY_UNITS`), two drafts at a time. Failed work
+  still counts.
+
+See [Cost bounds](openrouter-verification.md#cost-bounds).
 
 ## Locking
 

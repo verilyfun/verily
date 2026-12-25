@@ -117,3 +117,5 @@ leptoskit_build = { workspace = true }
 
 [dev-dependencies]
 leptoskit_testing = { workspace = true }
+# The codes a wallet refuses with. Only the Android guest talks to one.
+solana_kit_wallet = { workspace = true, features = ["mwa"] }

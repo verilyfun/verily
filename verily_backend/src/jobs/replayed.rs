@@ -3,7 +3,10 @@
 use std::time::Duration;
 
 use leptoskit_db::Id;
+use verily_api::ProofMeasurement;
+use verily_api::QuickTask;
 use verily_shared::ActionLocalCheck;
+use verily_shared::LocalCheckTask;
 use verily_verification::local_check;
 use verily_verification::local_check::LocalCheckReplay;
 use verily_verification::local_check::model_pin_for;
@@ -126,6 +129,24 @@ impl Replayed {
 		}
 	}
 
+	/// What a reviewer is told about the recording. `None` when the replay could
+	/// not run, which the reason for the review says already.
+	pub(super) fn measured(&self) -> Option<ProofMeasurement> {
+		let (shortest_seconds, longest_seconds) = self.allowed;
+		Some(ProofMeasurement::Media {
+			seconds: self.seconds(),
+			shortest_seconds,
+			longest_seconds,
+			task: match self.check.task {
+				LocalCheckTask::Gesture => QuickTask::Gesture,
+				LocalCheckTask::Object => QuickTask::Object,
+				LocalCheckTask::Sound => QuickTask::Sound,
+			},
+			label: self.check.label.clone(),
+			found: self.replay.matched(&self.check)?,
+		})
+	}
+
 	/// Holds the AI policy's decision against the replay. Both have to be
 	/// satisfied, so a person looks when only the models are.
 	pub(super) fn weigh(&self, decision: NewEvidenceDecision) -> NewEvidenceDecision {
@@ -143,7 +164,6 @@ impl Replayed {
 
 #[cfg(test)]
 mod tests {
-	use verily_shared::LocalCheckTask;
 	use verily_verification::local_check::Unavailable;
 
 	use super::*;

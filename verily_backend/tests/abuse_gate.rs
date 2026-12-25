@@ -103,6 +103,7 @@ impl Scene {
 			capture_public_key: None,
 			capture_key_id: None,
 			capture_key_storage: None,
+			measurement: None,
 			captured_at: Utc::now(),
 		};
 		change(&mut proof);

@@ -206,6 +206,11 @@ async fn a_publish_happens_once_and_only_from_a_draft_or_a_pause() {
 	let resumed = stored(&db).await;
 	assert_eq!((resumed.status.as_str(), resumed.revision), ("active", 3));
 	assert_eq!(resumed.published_at, live.published_at);
+	// This one read a version that others have replaced since.
+	assert!(matches!(
+		publish_action(&db, &rewards, creator, created.id, created.revision).await,
+		Err(RewardsError::Conflict("revisionConflict"))
+	));
 
 	let completed = force_status(&db, "completed").await;
 	assert!(matches!(

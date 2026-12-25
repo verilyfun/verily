@@ -28,7 +28,6 @@ use crate::agents::Access;
 use crate::chrome;
 #[cfg(any(feature = "android", feature = "ios"))]
 use crate::host;
-#[cfg(any(feature = "android", feature = "ios"))]
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AgentRequestStatus;
@@ -45,7 +44,16 @@ use crate::state::remember;
 use crate::theme;
 
 fn can_close_account(confirmation: &str, pending: bool) -> bool {
-	!pending && confirmation.trim() == "DELETE"
+	!pending && matches!(confirmation.trim(), "DELETE" | "DELETE ANYWAY")
+}
+
+/// Why the account is still open, and what to do first.
+fn close_refusal(code: &str, l10n: &L10n) -> &'static str {
+	match code {
+		"rewardInEscrow" => l10n.settings_close_account_reward_in_escrow(),
+		"rewardMayBeInEscrow" => l10n.settings_close_account_reward_unsure(),
+		_ => l10n.settings_close_account_failed(),
+	}
 }
 
 /// Appearance and account actions.
@@ -76,8 +84,8 @@ pub fn Page(navigation: &Navigation) -> Element {
 				confirm_open.set(false);
 				sign_out_now();
 			})
-			.with_on_error(move |_| {
-				notice.set(l10n.settings_close_account_failed().to_owned());
+			.with_on_error(move |args| {
+				notice.set(close_refusal(args.error.message(), &l10n).to_owned());
 			}),
 	);
 
@@ -582,5 +590,32 @@ mod tests {
 		}
 		assert!(can_close_account(" DELETE ", false));
 		assert!(!can_close_account("DELETE", true));
+		// What the refusal below asks for.
+		assert!(can_close_account(" DELETE ANYWAY ", false));
+		assert!(!can_close_account("DELETE ANYWAY", true));
+	}
+
+	#[test]
+	fn an_account_that_stays_open_for_a_reward_says_what_to_do_first() {
+		let l10n = L10n::new(&[]);
+		let in_escrow = close_refusal("rewardInEscrow", &l10n);
+		for words in [
+			"still has an open escrow",
+			l10n.tab_create(),
+			l10n.hub_reward(),
+			"type DELETE ANYWAY",
+			"give up all the money",
+			"can't get it back",
+		] {
+			assert!(in_escrow.contains(words), "{in_escrow}");
+		}
+		let unsure = close_refusal("rewardMayBeInEscrow", &l10n);
+		for words in ["Check your wallet", "can't tell", "type DELETE ANYWAY"] {
+			assert!(unsure.contains(words), "{unsure}");
+		}
+		assert_eq!(
+			close_refusal("backendUnavailable", &l10n),
+			l10n.settings_close_account_failed()
+		);
 	}
 }

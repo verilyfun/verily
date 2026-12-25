@@ -127,7 +127,7 @@ sequenceDiagram
   actor P as Participant
 
   C->>App: Add a reward to the action
-  App->>API: prepareRewardFunding(actionId)
+  App->>API: prepareRewardFunding(actionId, revision)
   API-->>App: unsigned OpenEscrow transaction
   App->>Chain: sign and send with the creator's wallet
   App->>API: confirmRewardFunding(actionId, signature)
@@ -151,6 +151,8 @@ sequenceDiagram
 - **Funding is verified from chain state, never from the client.** The
   server derives the escrow address itself and checks every field against the
   pool row before the action can publish.
+- **The terms are the ones the creator saw.** The app names the version of the
+  draft it shows, and the server prepares no transaction for any other.
 - **Payout indexes are assigned in the database** in the same transaction that
   completes the attempt, under the pool row lock, so two completions can never
   take the same index, no account exceeds `maxWinsPerAccount`, and a retried
@@ -201,15 +203,24 @@ optional: a `funded` pool whose dates pass is closed the same way.
 | ---------------------- | --------------------------------------------------- | -------------------------------------------------------- |
 | `end_reward_early`     | `funded` → `ended`, and the window moves to now     | Only a blockhash; the whole escrow when `ended` already  |
 | `get_reward_escrow`    | None                                                | Escrow, vault and clock                                  |
-| `prepare_reward_close` | Every payout gets its last status; the pool doesn't | Escrow, vault and clock: the program would allow a close |
+| `prepare_reward_close` | Last payout statuses; earlier dates from the escrow | Escrow, vault and clock: the program would allow a close |
 | `confirm_reward_close` | `funded` or `ended` → `closed`                      | Escrow, vault and clock: the escrow is gone              |
 
-Only the action's creator can call them. A read that fails, or that cannot be
-right, is `rewardsUnavailable` and changes nothing. So is a pool on another
-network, or in another token, than the server uses now, and then nothing is
-read at all: an escrow has the same address on every network, so after a move
-an empty address says nothing about the pool, and a close recorded from it
-could not be undone.
+Only the action's creator can call them. An action without a reward has no
+escrow to read, so `get_reward_escrow` answers `NotFunded`, as it does before
+the money is there.
+
+A refused read changes nothing, and its code says why:
+
+- `rewardsUnavailable`: the read failed, or the escrow is missing at a time when
+  the program could not have closed it, so the node is behind. A pool on another
+  network, or in another token, than the server uses now gets this too, and then
+  nothing is read at all: an escrow has the same address on every network, so
+  after a move an empty address says nothing about the pool, and a close
+  recorded from it could not be undone.
+- `escrowMismatch`: something is there, and it is not this pool's escrow or
+  contradicts itself, such as a count of paid payouts that differs from the
+  bitmap.
 
 - **The escrow's dates decide, not the stored ones.** They differ when the
   creator ended the escrow on chain without the server (the escrow is earlier)
@@ -234,13 +245,29 @@ could not be undone.
 - **Payouts are settled before the creator signs.** From the finalized slot
   that allows a close, the bitmap cannot change any more, and the close deletes
   it. `prepare_reward_close` marks each payout `released` if its bit is set,
-  whatever the server last heard, and `expired` if not.
+  whatever the server last heard, and `expired` if not. If the escrow ended
+  before the stored dates, the pool takes its dates over, so nothing more is
+  reserved from an escrow that won't pay. Its status stays.
 - **A close is recorded only when the escrow is gone at `finalized`.** The
   client sends no signature, because nothing it says would count. See
   [What is verified from chain](#what-is-verified-from-chain) for what does.
 - **After a close** the pool keeps its payouts and its history, and offers,
   reserves and releases nothing. The action itself can stay live or go live
   again without a reward.
+- **An account stays open while its reward is in escrow.** Only a creator who can
+  sign in gets the transaction that returns the money, so `close_account`
+  refuses a plain `DELETE` first, by the stored status and without reading the
+  chain. `funded`, `ended` and a status the server can't read are refused with
+  `rewardInEscrow`, even when everyone was paid, because the SOL deposit still
+  comes back. `awaitingFunding` doesn't say whether the creator sent the
+  transaction, so `rewardMayBeInEscrow` tells them to check their wallet. `draft`
+  and `closed` hold nothing.
+- **Nobody is locked in.** `DELETE ANYWAY` closes the account all the same, for
+  someone who lost the wallet they paid with or doesn't want to wait. They give
+  up what is left in the escrow: Verily no longer builds the transaction that
+  returns it. Payouts people earned don't depend on the creator's account. They
+  are released until the refund date as before. One that is held needs a reviewer
+  whose own account is open.
 
 If the creator closes on chain without asking the server first, a payout the
 server had not settled yet expires, even if its last release did land. Only the

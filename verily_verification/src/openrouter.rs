@@ -9,6 +9,8 @@
 //! flag forces a person to review, and a vote never releases a reward.
 
 use std::fmt;
+use std::time::Duration;
+use std::time::Instant;
 
 use base64::Engine;
 use serde_json::Map;
@@ -18,6 +20,7 @@ use verily_shared::EvidenceDecisionStatus;
 
 use crate::config::VerifierConfig;
 use crate::config::VerifierMode;
+use crate::cost::BudgetError;
 use crate::council;
 use crate::council::MediaDecision;
 use crate::council::ModelVote;
@@ -175,8 +178,8 @@ impl Provider for RefusingProvider {
 }
 
 pub trait Budget {
-	/// Reserve one call before it is sent. `false` means the call is not made.
-	fn reserve(&mut self, model_id: &str) -> bool;
+	/// Reserve one call before it is sent. On an error the call is not made.
+	fn reserve(&mut self, model_id: &str) -> Result<(), BudgetError>;
 }
 
 /// No approved cost policy. Every model call is refused.
@@ -184,8 +187,8 @@ pub trait Budget {
 pub struct Unbudgeted;
 
 impl Budget for Unbudgeted {
-	fn reserve(&mut self, _model_id: &str) -> bool {
-		false
+	fn reserve(&mut self, _model_id: &str) -> Result<(), BudgetError> {
+		Err(BudgetError::Unapproved)
 	}
 }
 
@@ -199,6 +202,7 @@ pub struct CheckedVote {
 	pub input_tokens: Option<u32>,
 	pub output_tokens: Option<u32>,
 	pub cost_credits: Option<f64>,
+	pub latency: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -336,7 +340,8 @@ pub fn verify(
 	let spoken = proof.spoken_word.is_some();
 	let mut votes = Vec::with_capacity(model_ids.len());
 	for model_id in &model_ids {
-		votes.push(one_vote(
+		let started = Instant::now();
+		let mut vote = one_vote(
 			provider,
 			budget,
 			&VoteInput {
@@ -347,7 +352,9 @@ pub fn verify(
 				modality,
 				media_content: media_content.as_ref(),
 			},
-		));
+		);
+		vote.latency = started.elapsed();
+		votes.push(vote);
 	}
 	let decision = council::decide(
 		proof.policy,
@@ -473,8 +480,8 @@ fn one_vote(
 	if !model.supports(modality) || media_content.is_none() {
 		return failed(model_id, "unsupported_media_model");
 	}
-	if !budget.reserve(model_id) {
-		return failed(model_id, "verification_budget_unavailable");
+	if let Err(refused) = budget.reserve(model_id) {
+		return failed(model_id, refused.code());
 	}
 	let Some(media_content) = media_content else {
 		return failed(model_id, "unsupported_media_model");
@@ -780,6 +787,7 @@ fn decode_vote(
 		cost_credits: usage
 			.and_then(|usage| usage.get("cost"))
 			.and_then(non_negative_number),
+		latency: Duration::ZERO,
 	}
 }
 
@@ -895,6 +903,7 @@ fn failed(model_id: &str, code: &str) -> CheckedVote {
 		input_tokens: None,
 		output_tokens: None,
 		cost_credits: None,
+		latency: Duration::ZERO,
 	}
 }
 
@@ -912,7 +921,6 @@ fn input_policy_decision(verifier_type: &'static str) -> MediaDecision {
 
 #[cfg(test)]
 mod tests {
-	use std::collections::HashMap;
 
 	use super::*;
 	use crate::config::VerifierConfig;
@@ -943,17 +951,14 @@ mod tests {
 	struct Allowance(u32);
 
 	impl Budget for Allowance {
-		fn reserve(&mut self, _model_id: &str) -> bool {
-			if self.0 == 0 {
-				return false;
-			}
-			self.0 -= 1;
-			true
+		fn reserve(&mut self, _model_id: &str) -> Result<(), BudgetError> {
+			self.0 = self.0.checked_sub(1).ok_or(BudgetError::Exhausted)?;
+			Ok(())
 		}
 	}
 
 	fn openrouter_config() -> VerifierConfig {
-		let mut env = HashMap::new();
+		let mut env = crate::cost::tests::approved();
 		env.insert("VERILY_MEDIA_VERIFIER_MODE".into(), "openrouter".into());
 		env.insert(
 			"VERILY_OPENROUTER_PROMPT_INJECTION_GUARD".into(),
@@ -1068,7 +1073,7 @@ mod tests {
 			EvidenceDecisionStatus::ManualReview
 		);
 		assert!(unbudgeted.votes.iter().all(|vote| {
-			vote.vote.error_code.as_deref() == Some("verification_budget_unavailable")
+			vote.vote.error_code.as_deref() == Some("verification_budget_unapproved")
 		}));
 	}
 

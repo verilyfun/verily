@@ -94,13 +94,41 @@ impl Schedule {
 		self.saved.set(Some((amount, schedule)));
 	}
 
+	/// Takes over how often an AI draft says the action happens. A draft without
+	/// a schedule happens once. It never says when the action opens or what it
+	/// pays, so those stay as the creator left them.
+	pub fn suggest(self, drafted: Option<DraftSchedule>) {
+		if self.locked() {
+			return;
+		}
+		match drafted {
+			Some(daily) if daily.recurrence == DraftRecurrence::Daily => {
+				self.zone.set(daily.time_zone);
+				self.recurrence.set(DraftRecurrence::Daily);
+			}
+			_ => self.once(),
+		}
+	}
+
+	/// Discards an unfinished zone, because choosing once hides the field.
+	fn once(self) {
+		if self.recurrence.get() != DraftRecurrence::Once {
+			self.zone.set(
+				self.saved
+					.get()
+					.map_or_else(|| "UTC".to_owned(), |(_, saved)| saved.time_zone),
+			);
+			self.recurrence.set(DraftRecurrence::Once);
+		}
+	}
+
 	pub fn locked(self) -> bool {
 		self.pending.get() || self.funding.get() != DraftFunding::Editable
 	}
 
 	pub fn can_fund(self, amount: &str) -> bool {
 		!self.pending.get()
-			&& self.funding.get() != DraftFunding::Locked
+			&& !self.funding.get().was_funded()
 			&& self.saved.get().is_some_and(|(saved, terms)| {
 				!saved.is_empty()
 					&& amount == saved
@@ -197,19 +225,15 @@ impl Schedule {
 				.selected(self.recurrence.get() == value)
 				.seed(seed)
 				.on_press(move || {
-					if !self.locked() {
-						if value == DraftRecurrence::Once && self.recurrence.get() != value {
-							// Discard an unfinished zone when hiding the daily field.
-							self.zone.set(
-								self.saved
-									.get()
-									.map_or_else(|| "UTC".to_owned(), |(_, saved)| saved.time_zone),
-							);
-						}
-						if value == DraftRecurrence::Once {
+					if self.locked() {
+						return;
+					}
+					match value {
+						DraftRecurrence::Once => {
+							self.once();
 							problems.clear(Spot::TimeZone);
 						}
-						self.recurrence.set(value);
+						DraftRecurrence::Daily => self.recurrence.set(value),
 					}
 				})
 				.build()
@@ -408,6 +432,39 @@ mod tests {
 			assert_eq!(found("1000000"), [(Spot::Ends, Issue::EndsTooLate)]);
 			ends_in(364 * 86_400);
 			assert_eq!(found("1000000"), []);
+		});
+	}
+
+	#[test]
+	fn an_ai_draft_sets_how_often_and_nothing_else() {
+		leptoskit::reactive::Owner::new().with(|| {
+			let editor = Schedule::new("drafted");
+			editor.capacity.set("20".to_owned());
+			editor.payouts.set("6".to_owned());
+			let before = editor.terms("2.5", true).unwrap();
+			let daily = DraftSchedule {
+				recurrence: DraftRecurrence::Daily,
+				time_zone: "Africa/Lagos".to_owned(),
+				..DraftSchedule::default()
+			};
+			editor.suggest(Some(daily.clone()));
+			assert_eq!(
+				editor.terms("2.5", true),
+				Ok(DraftSchedule {
+					recurrence: DraftRecurrence::Daily,
+					time_zone: "Africa/Lagos".to_owned(),
+					..before.clone()
+				})
+			);
+
+			// The next idea happens once, so nothing of the daily one is left.
+			editor.suggest(None);
+			assert_eq!(editor.terms("2.5", true), Ok(before));
+
+			// A funded reward fixes the terms, so a draft can't change them.
+			editor.funding.set(DraftFunding::Locked);
+			editor.suggest(Some(daily));
+			assert_eq!(editor.recurrence.get(), DraftRecurrence::Once);
 		});
 	}
 

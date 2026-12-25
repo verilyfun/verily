@@ -673,6 +673,7 @@ mod tests {
 			(|draft| draft.schedule = None) as fn(&mut DraftInput),
 			|draft| draft.reward_amount = "about 2".into(),
 			|draft| draft.reward_amount = "0.0000001".into(),
+			|draft| draft.revision = Some(2),
 		] {
 			assert!(!says_everything(&create(spoil)));
 		}

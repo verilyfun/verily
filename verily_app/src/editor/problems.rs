@@ -486,7 +486,7 @@ mod tests {
 
 	use super::*;
 	use crate::Route;
-	use crate::editor::status::tests::{PUBLISH, SAVE, Screen, action};
+	use crate::editor::status::tests::{LOAD, PUBLISH, SAVE, Screen, action};
 	use crate::model::{DraftInput, DraftStatus, VerilyAppRow};
 	use crate::ops::{GetDraft, ListMyApps};
 
@@ -971,6 +971,11 @@ mod tests {
 		screen.answer(action(DraftStatus::Live));
 		assert_eq!(summary(&screen), None);
 		assert_eq!(wrong(&screen, TITLE), None);
+		assert_eq!(field(&screen, TITLE).props.value.as_deref(), Some(""));
+
+		screen.press(LOAD);
+		std::thread::sleep(std::time::Duration::from_millis(2));
+		screen.answer(action(DraftStatus::Live));
 		assert_eq!(
 			field(&screen, TITLE).props.value.as_deref(),
 			Some("Photograph the river")
