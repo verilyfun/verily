@@ -32,8 +32,10 @@ To pay a reward you also need:
 - The whole reward in USDC in that wallet, plus a little SOL for network fees
   and a small deposit. You get the deposit back when you close the reward.
 
-Rewards run on Solana devnet today. Devnet is a test network, so its USDC and
-SOL have no value.
+**Rewards are still being tested** on Solana devnet, a test network whose USDC
+and SOL have no value. Nobody has yet funded a reward, been paid, or taken money
+back with a real wallet. Rewards are also off on a Verily server until the
+people who run it turn them on.
 
 ## 1. Choose what to ask for
 
@@ -105,10 +107,9 @@ Each kind you choose opens its own fields further down, under a heading such as
   so put everything they need in **What people do for it**. A hidden rule only
   gets honest people rejected.
 - **Quick check** looks for a hand gesture, a thing, or a sound. Verily checks
-  this on its server after the proof is sent. The form says that the phone helps
-  people while they capture, but it doesn't do that yet, so tell them exactly
-  what to show in **What people do for it**. With a quick check, **What Verily
-  should check** is optional.
+  this on its server after the proof is sent, and nothing guides people while
+  they capture. So tell them exactly what to show in **What people do for it**.
+  With a quick check, **What Verily should check** is optional.
 - **Shortest (seconds)** and **Longest (seconds)** set the length of a
   recording, from 3 to 300. The app stops a recording just before the longest
   length. It doesn't send one that's too short, so people have to make it again.
@@ -269,7 +270,8 @@ If you change a field after you save, save again before you fund or publish. An
 action without a reward skips step 3.
 
 If you come back to the draft later, look for **Locked in escrow** on it in
-**Create**. That means it's funded. In the form, **Fund reward** is gone.
+**Create**. That means it's funded. The form says "Your reward is in escrow."
+too, and **Publish** has taken the place of **Fund reward**.
 
 **Publish before the payouts end.** After that, the question says "Its reward
 has ended, so it goes live without one." A published action can't get a new
@@ -305,18 +307,21 @@ open the draft. Looking doesn't need your wallet.
 **Don't approve it a second time to hurry it along.** Look in your wallet to see
 what was sent, then do what the form's message needs:
 
-| The form says                                                                             | What to do                                                                                                        |
-| ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| "You declined in your wallet. Nothing was sent."                                          | Select **Fund reward** when you're ready. To change the draft first, see below.                                   |
-| "Your wallet didn't answer in time. Try again."                                           | Nothing was sent. Select **Fund reward** again. Do the same for other messages that ask you to try again.         |
-| "We can't see the escrow yet."                                                            | If you approved it, wait a moment, then select **Check the escrow again**. If you didn't, select **Fund reward**. |
-| "Solana has your escrow, and it's almost final."                                          | Wait a moment, then select **Check the escrow again**.                                                            |
-| "We can't tell yet whether it went through."                                              | Select **Check the escrow again** before you approve anything else.                                               |
-| "No money was locked. You can change this draft, or fund it as it is."                    | Do either. What you were asked to approve before can't lock any money now.                                        |
-| "This reward's end date has passed."                                                      | Choose a later end date, select **Save draft**, then fund it.                                                     |
-| "You started funding this reward with another wallet, so nothing was sent from this one." | Use the first wallet. To use this one instead, wait five minutes and try again.                                   |
-| "This draft was changed somewhere else, so no money was sent."                            | Read the newer version. If it's right, fund it.                                                                   |
-| "There's an escrow, but it doesn't match this reward, so we can't use it."                | Don't fund it again. Post a new action, and see below for the money.                                              |
+| The form says                                                                             | What to do                                                                                                                  |
+| ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| "You declined in your wallet. Nothing was sent."                                          | Select **Fund reward** when you're ready. To change the draft first, see below.                                             |
+| "Your wallet didn't answer in time. Try again."                                           | Your wallet may still have the request. Select **Fund reward** again with the same wallet. That can't lock the money twice. |
+| "We can't see the escrow yet."                                                            | If you approved it, wait a moment, then select **Check the escrow again**. If you didn't, select **Fund reward**.           |
+| "Solana has your escrow, and it's almost final."                                          | Wait a moment, then select **Check the escrow again**.                                                                      |
+| "We can't tell yet whether it went through."                                              | Select **Check the escrow again** before you approve anything else.                                                         |
+| "No money was locked. You can change this draft, or fund it as it is."                    | Do either. What you were asked to approve before can't lock any money now.                                                  |
+| "No money was locked, so you can change this draft again."                                | The reward's end date has passed too. Choose a later one, select **Save draft**, then fund it.                              |
+| "This reward's end date has passed."                                                      | Do the same: a later end date, **Save draft**, then **Fund reward**.                                                        |
+| "You started funding this reward with another wallet, so nothing was sent from this one." | Use the first wallet. To use this one instead, wait five minutes and try again.                                             |
+| "This draft was changed somewhere else, so no money was sent."                            | Read the newer version. If it's right, fund it.                                                                             |
+| "There's an escrow, but it doesn't match this reward, so we can't use it."                | Don't fund it again. Post a new action, and see below for the money.                                                        |
+| "The wallet request didn't finish. Try again."                                            | Select **Fund reward** again with the same wallet.                                                                          |
+| "Rewards aren't available on this server yet."                                            | Nobody has turned rewards on for this server. You can't fund one here, but you can post the action without a reward.        |
 
 **If you decline, the draft stays fixed for about five minutes.** Until then, a
 request that your wallet already has could still lock the money. Keep the page
@@ -411,9 +416,8 @@ You can only overturn a judgment about what a photo, video, or recording shows.
 You can't overturn a check-in from outside the radius, a failed check of the
 phone itself, proof that was used before, or an App's decision. You can't accept
 an attempt in which two proofs were rejected either, and for larger rewards only
-Verily's reviewers can accept. In these cases the app says "We couldn't save
-that. Try again.", and trying again won't help. You can still reject and explain
-why.
+Verily's reviewers can accept. In these cases **Accept** is turned off, and the
+app says "You can't accept this one. You can still reject it and explain why."
 
 After you accept, one of Verily's reviewers may still look at the proof before
 it counts.

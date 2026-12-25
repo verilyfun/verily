@@ -77,7 +77,7 @@ their own section.
 | The App is revoked                                         | 401 `invalid_credentials`             | 403, no body                          | 401 `invalid_credentials` |
 | `Verily-Timestamp` is missing, repeated, or over 300 s out | 401 `invalid_timestamp`               | 401 `invalid_timestamp`               | 401 `invalid_timestamp`   |
 | The body isn't sent as `application/json`                  | 415 `unsupported_media_type`          | 415, no body                          | 400 `invalid_grant`       |
-| The body is over 16 KiB                                    | 413 `payload_too_large`               | 413 `payload_too_large`               | 400 `invalid_grant`       |
+| The body is over 16 KiB                                    | 413 `payload_too_large`               | 413 `payload_too_large`               | Not checked               |
 | The body isn't JSON                                        | 422 `invalid_json`                    | 422 `invalid_json`                    | 400 `invalid_grant`       |
 | A field is unknown, missing, or wrong                      | 422 `invalid_request`                 | 422 `invalid_field`                   | 400 `invalid_grant`       |
 | Over 120 requests in a minute                              | 429 `rate_limited` with `Retry-After` | 429 `rate_limited` with `Retry-After` | Not limited               |
