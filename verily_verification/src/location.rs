@@ -108,6 +108,19 @@ pub struct LocationDecision {
 	pub summary: &'static str,
 }
 
+impl LocationDecision {
+	/// The position is from too long before the check to say where someone is.
+	#[must_use]
+	pub fn too_old() -> Self {
+		decision(
+			EvidenceDecisionStatus::Rejected,
+			"location-risk",
+			"location_capture_stale",
+			"Take a new location check and try again.",
+		)
+	}
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum LocationError {
 	#[error("the location input was refused")]
@@ -134,12 +147,7 @@ pub fn decide(
 	}
 	let freshness = policy.evaluate(now, current, &[]);
 	if freshness == LocationRisk::Stale {
-		return Ok(decision(
-			EvidenceDecisionStatus::Rejected,
-			"location-risk",
-			"location_capture_stale",
-			"Take a new location check and try again.",
-		));
+		return Ok(LocationDecision::too_old());
 	}
 	if freshness == LocationRisk::FromFuture {
 		return Ok(decision(

@@ -134,6 +134,12 @@ pub fn role_text(role: Role) -> String {
 	tone_class("text", role.tone())
 }
 
+/// The keyline of a field that needs fixing, over [`FRAME`]'s.
+#[must_use]
+pub fn flagged() -> String {
+	tone_class("!border", verily_ink::INK_TONE)
+}
+
 /// The page colour behind everything.
 #[must_use]
 pub fn paper() -> String {
@@ -150,7 +156,7 @@ pub fn class_sheet() -> Vec<String> {
 	]
 	.map(str::to_owned)
 	.to_vec();
-	sheet.extend([ink(), muted(), paper()]);
+	sheet.extend([ink(), muted(), paper(), flagged()]);
 	sheet.extend([Role::Place, Role::Reward, Role::Review].map(role_text));
 	sheet.extend([Role::Place, Role::Reward, Role::Review].map(Role::surface));
 	sheet
