@@ -3564,6 +3564,22 @@
   "@captureSendAgain": {
     "description": "Retries sending the kept capture."
   },
+  "captureSendLimitTitle": "That's too many tries",
+  "@captureSendLimitTitle": {
+    "description": "Title when one proof was uploaded as often as Verily allows."
+  },
+  "captureSendLimitBody": "Verily can't take any more uploads for this proof.",
+  "@captureSendLimitBody": {
+    "description": "Explains that neither this capture nor another one can be sent."
+  },
+  "captureDailyLimitTitle": "You've reached today's limit",
+  "@captureDailyLimitTitle": {
+    "description": "Title when a person sent as many recordings as one day allows."
+  },
+  "captureDailyLimitBody": "You've sent as much as you can in one day. This one is still on this phone, so send it again later.",
+  "@captureDailyLimitBody": {
+    "description": "Reassures that the capture was kept and can be sent once there is room."
+  },
   "captureIntegrityTitle": "This phone couldn't vouch for the capture",
   "@captureIntegrityTitle": {
     "description": "Title when the device could not sign or attest the capture."
@@ -4657,7 +4673,17 @@
   "@approvePauseEffect": {
     "description": "What confirming does: the action is paused."
   },
-  "approveResumeEffect": "People can start it again right away.",
+  "approveOpensEffect": "It’s published now, and people can start it from {date}.",
+  "@approveOpensEffect": {
+    "description": "What confirming does, when the action has an opening time that is still to come.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "2027-01-31 09:00 UTC"
+      }
+    }
+  },
+  "approveResumeEffect": "People can start it again whenever it’s open.",
   "@approveResumeEffect": {
     "description": "What confirming does: the action is open again."
   },
@@ -4888,6 +4914,24 @@
   "approveResumed": "Open again",
   "@approveResumed": {
     "description": "The change was confirmed and the action is open."
+  },
+  "approvePublishedEarly": "It’s published",
+  "@approvePublishedEarly": {
+    "description": "The change was confirmed, and the action opens later."
+  },
+  "approveOpensDone": "People can start it from {date}.",
+  "@approveOpensDone": {
+    "description": "Below approvePublishedEarly.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "2027-01-31 09:00 UTC"
+      }
+    }
+  },
+  "approveNoPlace": "No place named",
+  "@approveNoPlace": {
+    "description": "In the place part of a change, when the action has no place name."
   },
   "approveLiveDone": "Everyone can see it now.",
   "@approveLiveDone": {

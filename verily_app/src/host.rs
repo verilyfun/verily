@@ -19,6 +19,7 @@ use crate::model::ProofKind;
 #[cfg(any(test, all(feature = "native", target_arch = "wasm32")))]
 mod app_attest;
 pub(crate) mod coaching;
+pub(crate) mod recording;
 mod sent;
 
 pub use sent::{remember_sent, sent_from_here};
@@ -277,7 +278,36 @@ pub async fn upload_captured_file(
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	{
 		let _ = (capture_file_id, upload_url, mime_type, expected_sha256_hex);
+		#[cfg(test)]
+		if broken_uploads::next() {
+			return Err(HostFault::Rejected);
+		}
 		Err(HostFault::PluginMissing)
+	}
+}
+
+/// Uploads that break off in a test, as on a phone that loses its connection.
+#[cfg(test)]
+pub(crate) mod broken_uploads {
+	use std::cell::Cell;
+
+	thread_local! {
+		static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+	}
+
+	/// Breaks off every upload from this thread from now on.
+	pub(crate) fn start() {
+		COUNT.set(Some(0));
+	}
+
+	pub(crate) fn count() -> usize {
+		COUNT.get().unwrap_or_default()
+	}
+
+	/// Whether the upload that starts now breaks off.
+	pub(super) fn next() -> bool {
+		COUNT.set(COUNT.get().map(|count| count + 1));
+		COUNT.get().is_some()
 	}
 }
 
@@ -743,18 +773,20 @@ mod native_capture {
 		prepare_capture(window, challenge).await?;
 		let capture =
 			verily_capture::guest::VerilyCapture::new().map_err(|_| HostFault::PluginMissing)?;
+		// The screen stops the recording. The phone does it when the screen can't.
+		let max_duration_seconds = super::recording::limits(window).max_seconds;
 		match window.kind {
 			ProofKind::Video => capture
 				.start_video(verily_capture::StartVideoRequest {
 					facing: verily_capture::CameraFacing::Back,
-					max_duration_seconds: 60,
+					max_duration_seconds,
 					camera_session_id: super::coaching::camera_session_id(window),
 					record_audio: super::VIDEO_RECORD_AUDIO,
 				})
 				.await
 				.map_err(|_| HostFault::Rejected),
 			ProofKind::Audio => capture
-				.start_audio(60)
+				.start_audio(max_duration_seconds)
 				.await
 				.map_err(|_| HostFault::Rejected),
 			_ => Err(HostFault::Rejected),
@@ -1126,6 +1158,7 @@ mod tests {
 	#[test]
 	fn video_analysis_requires_a_recognized_movement_and_target() {
 		let mut window = CaptureWindow {
+			recording: None,
 			stored: None,
 			attempt_id: "attempt".into(),
 			requirement_id: "video".into(),
@@ -1161,6 +1194,7 @@ mod tests {
 	#[test]
 	fn a_different_sensor_cannot_borrow_the_window_for_a_prompt() {
 		let window = CaptureWindow {
+			recording: None,
 			stored: None,
 			movement_kind: None,
 			target_repetitions: None,
@@ -1181,6 +1215,7 @@ mod tests {
 	#[test]
 	fn android_key_alias_is_stable_only_within_one_window() {
 		let mut window = CaptureWindow {
+			recording: None,
 			stored: None,
 			movement_kind: None,
 			target_repetitions: None,
