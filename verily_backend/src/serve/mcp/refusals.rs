@@ -89,7 +89,8 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 				.to_owned()
 		}
 		"rewardTermsLocked" => {
-			"This action is published or its reward is being funded, so it can't be edited."
+			"This action can't be edited any more. It's published, or its reward has been funded \
+			 or is being funded."
 				.to_owned()
 		}
 		"appUnavailable" => {
@@ -131,6 +132,16 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 /// keeps the stored ones. An agent has to say them all, so that the person can
 /// read them before they confirm.
 pub(super) fn require_terms(draft: &DraftInput) -> std::result::Result<(), String> {
+	if draft.claims_funding() {
+		// Not one of `problems`: a draft that is being published may say it.
+		let mut found = problems(draft);
+		found.push(
+			"Leave schedule.funding out. Verily sets it when the person funds the reward, and a \
+			 draft can't be edited after that."
+				.to_owned(),
+		);
+		return Err(fix_first(&found));
+	}
 	if draft.is_complete() {
 		return Ok(());
 	}

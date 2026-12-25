@@ -300,7 +300,7 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		}
 	}
 	let uptake = if is_creator {
-		let counts = uptake::counts(cx.db(), viewer, Some(action.id)).await?;
+		let counts = uptake::counts(cx.db(), viewer, [action.id]).await?;
 		uptake::of(&opportunity, &counts)
 	} else {
 		None
@@ -414,7 +414,7 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 		.all(cx.db())
 		.await
 		.map_err(db)?;
-	let counts = uptake::counts(cx.db(), creator, None).await?;
+	let counts = uptake::counts(cx.db(), creator, actions.iter().map(|action| action.id)).await?;
 	let mut rows = Vec::with_capacity(actions.len());
 	for action in actions {
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, creator.uuid())

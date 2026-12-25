@@ -6,6 +6,8 @@
 use verily_shared::ActionVerificationPolicy;
 use verily_shared::EvidenceDecisionStatus;
 
+use crate::cost::BudgetError;
+
 pub const PROMPT_INJECTION: &str = "media_prompt_injection_detected";
 pub const VERIFIED_SUMMARY: &str = "Proof verified.";
 pub const REVIEW_SUMMARY: &str = "A person will check this proof.";
@@ -123,14 +125,12 @@ pub fn decide(
 			} else {
 				"media_council_no_consensus"
 			}
-		} else if single.is_some_and(|vote| vote.verdict == Verdict::Failed) {
-			if single.is_some_and(|vote| {
-				vote.error_code.as_deref() == Some("verification_budget_unavailable")
-			}) {
-				"verification_budget_unavailable"
-			} else {
-				"media_verifier_unavailable"
-			}
+		} else if let Some(failed) = single.filter(|vote| vote.verdict == Verdict::Failed) {
+			failed
+				.error_code
+				.as_deref()
+				.and_then(BudgetError::from_code)
+				.map_or("media_verifier_unavailable", BudgetError::code)
 		} else if single.is_some_and(|vote| {
 			vote.confidence
 				.is_some_and(|confidence| confidence < minimum_confidence)

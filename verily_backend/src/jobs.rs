@@ -39,6 +39,7 @@ use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
 use verily_shared::EvidenceDecisionStatus;
 use verily_verification::binding::sha256_hex;
+use verily_verification::cloud_verifier::StoredMedia;
 use verily_verification::council::PROMPT_INJECTION;
 use verily_verification::council::SpokenVerdict;
 use verily_verification::council::Verdict;
@@ -545,7 +546,13 @@ async fn verify_claim(
 		decision,
 		votes,
 		measured,
+		unanswered,
 	} = assess_evidence(budget, backend, &evidence, requirement, bound_spoken).await;
+	if let Some(code) = unanswered
+		&& job.attempt_count < MAX_VERIFICATION_ATTEMPTS
+	{
+		return Err(VerificationError::Unanswered(code));
+	}
 
 	db.transaction(async |tx| {
 		// This conditional write locks the claim. Completion is visible only if
@@ -610,6 +617,9 @@ struct Assessment {
 	decision: NewEvidenceDecision,
 	votes: Vec<NewEvidenceVerificationVoteRow>,
 	measured: Option<ProofMeasurement>,
+	/// Why the verification service has to be asked again. The decision holds
+	/// only when no try is left.
+	unanswered: Option<&'static str>,
 }
 
 async fn assess_evidence(
@@ -630,6 +640,7 @@ async fn assess_evidence(
 		},
 		votes: Vec::new(),
 		measured: None,
+		unanswered: None,
 	};
 	let Some((storage_path, version_id)) = crate::serve::media_pin(evidence, requirement.kind)
 	else {
@@ -671,10 +682,11 @@ async fn assess_evidence(
 			decision: replayed.decision(evidence.id),
 			votes: vec![replayed.vote(evidence.id)],
 			measured: replayed.measured(),
+			unanswered: None,
 		};
 	}
 
-	let (decision, mut votes) = assess_with_models(
+	let mut assessment = assess_with_models(
 		budget,
 		backend,
 		evidence,
@@ -684,19 +696,12 @@ async fn assess_evidence(
 		replayed.as_ref().and_then(Replayed::seconds),
 	)
 	.await;
-	let Some(replayed) = replayed else {
-		return Assessment {
-			decision,
-			votes,
-			measured: None,
-		};
-	};
-	votes.insert(0, replayed.vote(evidence.id));
-	Assessment {
-		decision: replayed.weigh(decision),
-		votes,
-		measured: replayed.measured(),
+	if let Some(replayed) = replayed {
+		assessment.votes.insert(0, replayed.vote(evidence.id));
+		assessment.decision = replayed.weigh(assessment.decision);
+		assessment.measured = replayed.measured();
 	}
+	assessment
 }
 
 /// Whether the rule needs more than its local check: a spoken word, which the
@@ -753,7 +758,7 @@ async fn assess_with_models(
 	bound_spoken: Option<SpokenChallengeRow>,
 	(storage_path, version_id): (&str, &str),
 	duration_seconds: Option<u32>,
-) -> (NewEvidenceDecision, Vec<NewEvidenceVerificationVoteRow>) {
+) -> Assessment {
 	let issued_url = backend
 		.0
 		.evidence_store
@@ -791,6 +796,12 @@ async fn assess_with_models(
 	let max_duration_seconds = positive_seconds(requirement.max_duration_seconds);
 	let minimum_confidence = requirement.min_confidence.unwrap_or(0.7);
 	let spoken_word = bound_spoken.map(|s| s.word);
+	let sha256 = evidence.sha256_digest.clone().unwrap_or_default();
+	let byte_length = evidence
+		.byte_length
+		.and_then(|length| u64::try_from(length).ok())
+		.unwrap_or_default();
+	let submitted_at = evidence.submitted_at;
 
 	let outcome = tokio::task::spawn_blocking(move || {
 		let proof = MediaProof {
@@ -805,46 +816,68 @@ async fn assess_with_models(
 			spoken_word: spoken_word.as_deref(),
 			media: issued_url.as_ref(),
 		};
+		let stored = StoredMedia {
+			sha256: &sha256,
+			byte_length,
+			submitted_at,
+		};
 		let mut provider = ReqwestOpenRouterProvider::new(timeout);
-		verification.assess_media_with(&proof, &mut provider, &mut budget)
+		verification.assess_stored_media_with(&proof, &stored, &mut provider, &mut budget)
 	})
 	.await
 	.unwrap_or_else(|_| Outcome::Unreadable {
 		code: "worker_join_failed".to_owned(),
 	});
 
-	let mut votes = Vec::new();
-	let decision = match outcome {
-		Outcome::Decided(assessment) => {
-			votes = assessment
-				.votes
-				.into_iter()
-				.map(|checked| model_vote(evidence.id, checked))
-				.collect();
-			let status_str = match assessment.decision.status {
-				EvidenceDecisionStatus::Accepted => "accepted",
-				EvidenceDecisionStatus::Rejected => "rejected",
-				EvidenceDecisionStatus::ManualReview => "manual_review",
-			};
-			NewEvidenceDecision {
-				evidence_id: evidence.id,
-				status: status_str.to_owned(),
-				verifier_type: assessment.decision.verifier_type.to_owned(),
-				reason_code: assessment.decision.reason_code.to_owned(),
-				summary: assessment.decision.summary.to_owned(),
-				reviewed_by: None,
-			}
+	match outcome {
+		Outcome::Decided(modelled) => stored_assessment(evidence.id, modelled, None),
+		Outcome::Unanswered { code, assessment } => {
+			stored_assessment(evidence.id, assessment, Some(code))
 		}
-		Outcome::Unreadable { code } => NewEvidenceDecision {
-			evidence_id: evidence.id,
-			status: "manual_review".to_owned(),
-			verifier_type: "manual-review-fallback".to_owned(),
-			reason_code: code,
-			summary: "A person will check this proof.".to_owned(),
+		Outcome::Unreadable { code } => Assessment {
+			decision: NewEvidenceDecision {
+				evidence_id: evidence.id,
+				status: "manual_review".to_owned(),
+				verifier_type: "manual-review-fallback".to_owned(),
+				reason_code: code,
+				summary: "A person will check this proof.".to_owned(),
+				reviewed_by: None,
+			},
+			votes: Vec::new(),
+			measured: None,
+			unanswered: None,
+		},
+	}
+}
+
+/// What the models said, as it is stored.
+fn stored_assessment(
+	evidence: Id<Evidence>,
+	modelled: verily_verification::openrouter::Assessment,
+	unanswered: Option<&'static str>,
+) -> Assessment {
+	let status = match modelled.decision.status {
+		EvidenceDecisionStatus::Accepted => "accepted",
+		EvidenceDecisionStatus::Rejected => "rejected",
+		EvidenceDecisionStatus::ManualReview => "manual_review",
+	};
+	Assessment {
+		decision: NewEvidenceDecision {
+			evidence_id: evidence,
+			status: status.to_owned(),
+			verifier_type: modelled.decision.verifier_type.to_owned(),
+			reason_code: modelled.decision.reason_code.to_owned(),
+			summary: modelled.decision.summary.to_owned(),
 			reviewed_by: None,
 		},
-	};
-	(decision, votes)
+		votes: modelled
+			.votes
+			.into_iter()
+			.map(|checked| model_vote(evidence, checked))
+			.collect(),
+		measured: None,
+		unanswered,
+	}
 }
 
 /// One model's vote as it is kept for audit. Its own words are never stored.

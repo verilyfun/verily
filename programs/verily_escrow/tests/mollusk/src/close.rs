@@ -232,10 +232,10 @@ fn only_the_spl_token_program_is_accepted() {
 /// The transaction `verily_rewards` builds for a creator's wallet, whole. Its
 /// own tests pin that it still builds exactly this, for these addresses.
 const SERVER_TRANSACTION: &str = include_str!("close_transaction.b64");
-const SERVER_CREATOR: Pubkey = Pubkey::new_from_array([3; 32]);
-const SERVER_MINT: Pubkey =
+pub const SERVER_CREATOR: Pubkey = Pubkey::new_from_array([3; 32]);
+pub const SERVER_MINT: Pubkey =
 	Pubkey::from_str_const("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
-const SERVER_POOL_ID: [u8; 16] = [7; 16];
+pub const SERVER_POOL_ID: [u8; 16] = [7; 16];
 
 /// Reads the front of a serialized transaction.
 struct Wire<'a>(&'a [u8]);
@@ -262,7 +262,7 @@ impl<'a> Wire<'a> {
 
 /// The instructions of an unsigned v0 transaction, and the accounts that have
 /// to sign it.
-fn decode_transaction(base64: &str) -> (Vec<Pubkey>, Vec<Instruction>) {
+pub fn decode_transaction(base64: &str) -> (Vec<Pubkey>, Vec<Instruction>) {
 	let bytes = BASE64.decode(base64.trim_end()).expect("base64");
 	let mut wire = Wire(&bytes);
 	let signatures = wire.length();

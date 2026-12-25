@@ -10,6 +10,7 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
+pub use verily_shared::motion::MotionRule;
 
 /// Which catalogue a person is browsing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -609,6 +610,7 @@ pub struct DraftSchedule {
 	/// Required when the creator specifies a reward.
 	pub expires_at: Option<String>,
 	pub refund_delay_days: i64,
+	/// Verily reports this. Leave it out: funding the reward is what sets it.
 	#[serde(default)]
 	pub funding: DraftFunding,
 }
@@ -747,6 +749,15 @@ impl DraftInput {
 		// A status or a revision would be signed without being shown. The first
 		// does nothing, and an edit names the second beside its draft.
 		self.status.is_draft() && self.revision.is_none() && scheduled && proved && judged && aimed
+	}
+
+	/// Whether it says that its reward is funded or being funded. Only the
+	/// server knows that, so nobody can propose it.
+	#[must_use]
+	pub fn claims_funding(&self) -> bool {
+		self.schedule
+			.as_ref()
+			.is_some_and(|schedule| schedule.funding != DraftFunding::Editable)
 	}
 
 	/// The App that confirms the proof, when one does.
@@ -900,9 +911,24 @@ impl AgentChange {
 			_ => true,
 		};
 		says_what_it_replaces
-			&& self.draft().is_none_or(|draft| {
-				draft.is_complete() && (draft.app_id().is_none() || named(self.app_name()))
-			})
+			&& self.has_every_term()
+			&& self
+				.draft()
+				.is_none_or(|draft| draft.app_id().is_none() || named(self.app_name()))
+	}
+
+	/// The part of [`is_complete`](Self::is_complete) that is up to the agent.
+	/// The names are the server's to fill in.
+	#[must_use]
+	pub fn has_every_term(&self) -> bool {
+		match self {
+			Self::Create { draft, .. } | Self::Edit { draft, .. } => {
+				draft.is_complete() && !draft.claims_funding()
+			}
+			// The server read this one, and says how far its funding is.
+			Self::Publish { draft, .. } => draft.is_complete(),
+			Self::Pause { .. } | Self::Resume { .. } => true,
+		}
 	}
 
 	/// Whether confirming it can put the action in front of other people.
@@ -966,6 +992,10 @@ pub struct AgentRequestView {
 	/// What confirming it did, with the same exception.
 	#[serde(default, deserialize_with = "if_known")]
 	pub outcome: Option<AgentRequestOutcome>,
+	/// Whether it is outdated because the draft's reward has ended, and the
+	/// person can still publish the draft without one. A list leaves it out.
+	#[serde(default)]
+	pub reward_ended: bool,
 	pub created_at_unix: i64,
 	pub expires_at_unix: i64,
 }
@@ -1069,7 +1099,7 @@ impl PhoneMotion {
 
 /// The capture window `beginCapture` returns. `challenge` binds the signature.
 /// The screen shows `spoken_word` and does not show `challenge`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CaptureWindow {
 	pub attempt_id: String,
 	pub requirement_id: String,
@@ -1082,6 +1112,12 @@ pub struct CaptureWindow {
 	/// Recording time including sampling margin, bounded by the stored rule.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub motion_duration_ms: Option<u32>,
+	/// What the movement is measured against, so that the phone can tell
+	/// someone to try again before it sends one that can't count. The server
+	/// measures it again.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(with = "Option<serde_json::Value>")]
+	pub motion_rule: Option<MotionRule>,
 	/// Stored movement's camelCase name for live video coaching. Older
 	/// clients can still record when they don't recognize the movement.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
