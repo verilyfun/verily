@@ -34,6 +34,7 @@ use super::record_decision;
 use super::require_active;
 use super::requirements;
 use super::settle;
+use super::verification_requests::pairwise_subject;
 use crate::partner_http::ConfirmationBody;
 use crate::partner_http::confirmation::receipt;
 use crate::partner_http::confirmation::receipt::Rejection;
@@ -41,6 +42,7 @@ use crate::schema::Attempt;
 use crate::schema::Evidence;
 use crate::schema::NewEvidence;
 use crate::schema::NewVerilyAppConfirmationRow;
+use crate::schema::NewVerilyAppLinkRow;
 use crate::schema::NewVerilyAppPullCheckRow;
 use crate::schema::VerilyAppConfirmationRow;
 use crate::schema::VerilyAppLinkRow;
@@ -96,18 +98,23 @@ async fn external_link(
 	Ok(if links.len() == 1 { links.pop() } else { None })
 }
 
+/// Nobody confirms their own attempt, and both accounts have to be in use.
+async fn check_parties(db: &impl Read, app: &VerilyAppRow, attempt: &Attempt) -> rpc::Result<()> {
+	if app.owner_id == attempt.participant_id {
+		return Err(unavailable());
+	}
+	require_active(db, app.owner_id).await?;
+	require_active(db, attempt.participant_id).await?;
+	check_accounts(db, attempt.participant_id, app.owner_id).await
+}
+
 /// Both directions must be unambiguous, including for legacy mappings.
 async fn eligible_link(
 	db: &impl Read,
 	app: &VerilyAppRow,
 	attempt: &Attempt,
 ) -> rpc::Result<Option<VerilyAppLinkRow>> {
-	if app.owner_id == attempt.participant_id {
-		return Err(unavailable());
-	}
-	require_active(db, app.owner_id).await?;
-	require_active(db, attempt.participant_id).await?;
-	check_accounts(db, attempt.participant_id, app.owner_id).await?;
+	check_parties(db, app, attempt).await?;
 	let Some(link) = crate::jobs::creator_link(db, app, attempt).await? else {
 		return Ok(None);
 	};
@@ -257,6 +264,62 @@ pub async fn app_proof_status(
 		AppProofPhase::AwaitPush
 	};
 	Ok(Some((app.name, phase)))
+}
+
+/// The code a person gives the App, so that it knows whom to confirm. It is
+/// their subject for this App, the same one the App gets when it links accounts
+/// by itself. The link is made the first time they ask for it.
+pub async fn app_link_code(
+	cx: &rpc::MutationCx,
+	attempt_id: String,
+	requirement_id: String,
+) -> rpc::Result<String> {
+	let participant = me(cx.context())?;
+	let attempt = owned_attempt(cx.tx(), participant, &attempt_id).await?;
+	let action = ActionRow::get(cx.tx(), attempt.action_id).await?;
+	let rules = requirements(&action)?;
+	let rule = requirement(&rules)?;
+	let now = Utc::now();
+	if rule.id != parse_id(&requirement_id)?
+		|| status_of(&attempt.status) != AttemptStatus::CollectingEvidence
+		|| !is_open(&action, now)
+		|| period_key(&action, now) != attempt.period_key
+	{
+		return Err(unavailable());
+	}
+	let app = confirming_app(cx.tx(), &action, &rules).await?;
+	let system = cx
+		.tx()
+		.system("check the accounts behind a person's link code")?;
+	check_parties(&system, &app, &attempt).await?;
+	let mut links = VerilyAppLinkRow::query()
+		.filter(|l| l.app_id.eq(app.id) & l.account_id.eq(participant))
+		.limit(2)
+		.all(cx.tx())
+		.await?;
+	if links.len() > 1 {
+		// Nobody can tell which of the App's users this person is.
+		return Err(unavailable());
+	}
+	let subject = pairwise_subject(cx.tx(), app.id, participant).await?;
+	match links.pop() {
+		Some(link) if link.subject.is_some() => {}
+		Some(mut link) => {
+			link.subject = Some(subject.clone());
+			link.save(cx.tx()).await?;
+		}
+		None => {
+			NewVerilyAppLinkRow {
+				app_id: app.id,
+				account_id: participant,
+				external_user_id: subject.clone(),
+				subject: Some(subject.clone()),
+			}
+			.insert(cx.tx())
+			.await?;
+		}
+	}
+	Ok(subject)
 }
 
 /// The serializable mutation deduplicates the check and enqueues its first

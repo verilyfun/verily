@@ -138,6 +138,7 @@ pub use catalogue::save_action;
 pub(crate) use device_risk::refresh_due_receipt;
 pub use drafting::DraftAllowance;
 pub use drafting::draft_action_from_prompt;
+pub use external::app_link_code;
 pub use external::app_proof_status;
 pub use external::request_app_verification;
 pub(crate) use measurement::to_stored as stored_measurement;
