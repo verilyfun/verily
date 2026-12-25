@@ -3695,6 +3695,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We can't tell yet whether it went through. Check again before you approve anything else.`
 	fn escrow_unsettled(&self) -> &'static str;
+	/// Shown while the escrow is on chain but not finalized, so the reward doesn't count as funded yet.
+	///
+	/// `Solana has your escrow, and it's almost final. You don't need to approve anything again.`
+	fn funding_almost_there(&self) -> &'static str;
 	/// Button that opens the wallet to sign and send the escrow transaction.
 	///
 	/// `Approve in your wallet`
@@ -3703,83 +3707,31 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Check the escrow again`
 	fn funding_check_again(&self) -> &'static str;
-	/// Shown while the server verifies the escrow from chain state.
+	/// Shown when funding is refused because a newer version of the draft is stored. The wallet signed nothing.
 	///
-	/// `Checking the escrow…`
-	fn funding_confirming(&self) -> &'static str;
-	/// Explains the debug-only development escrow.
+	/// `This draft was changed somewhere else, so no money was sent.`
+	fn funding_draft_changed(&self) -> &'static str;
+	/// Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more.
 	///
-	/// `This server uses a local development escrow with no blockchain. Confirming records a development signature, and no money moves.`
-	fn funding_dev_body(&self) -> &'static str;
-	/// Debug-only button that confirms a development escrow.
+	/// `No money reached the escrow. You can fund this reward again.`
+	fn funding_lapsed(&self) -> &'static str;
+	/// Shown when the escrow on chain has other terms than the draft. The money in it is locked.
 	///
-	/// `Confirm development escrow`
-	fn funding_dev_confirm(&self) -> &'static str;
-	/// Heading of the debug-only local development funding step.
-	///
-	/// `Development escrow (developer only)`
-	fn funding_dev_heading(&self) -> &'static str;
-	/// Escrow summary row: end of payouts.
-	///
-	/// `Payouts end`
-	fn funding_ends(&self) -> &'static str;
-	/// Shown when the server reports the reward funded.
-	///
-	/// `Locked in escrow`
-	fn funding_funded(&self) -> &'static str;
-	/// Shown after funding succeeds.
-	///
-	/// `{total} is in escrow. You can publish the action now.`
-	fn funding_funded_body(&self, total: &str) -> String;
-	/// Explains escrow funding.
-	///
-	/// `Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned.`
-	fn funding_intro(&self) -> &'static str;
-	/// Button that links a wallet through Mobile Wallet Adapter.
-	///
-	/// `Link a wallet`
-	fn funding_link_wallet(&self) -> &'static str;
-	/// Shown while the linked wallet loads.
-	///
-	/// `Checking your wallet…`
-	fn funding_loading(&self) -> &'static str;
+	/// `There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again.`
+	fn funding_mismatch(&self) -> &'static str;
 	/// Shown on platforms that cannot sign the funding transaction.
 	///
-	/// `Funding needs the Verily Android app and a Solana wallet, such as Phantom or Solflare, on the same phone.`
+	/// `To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.`
 	fn funding_needs_android(&self) -> &'static str;
-	/// Shown when the server has not verified the escrow.
+	/// Shown when the first wallet's transaction could still lock the reward, so a second wallet isn't given one.
 	///
-	/// `The escrow isn't confirmed yet. Try again in a moment.`
-	fn funding_not_yet(&self) -> &'static str;
-	/// Escrow summary row: number of payouts.
+	/// `You started funding this reward with another wallet, so nothing was sent from this one. Use the first wallet, or try again in a few minutes.`
+	fn funding_other_wallet(&self) -> &'static str;
+	/// Shown when the wallet may have sent the funding transaction, and the server still can't see the escrow after a few minutes.
 	///
-	/// `Payouts`
-	fn funding_payouts(&self) -> &'static str;
-	/// Escrow summary row: payout amount.
-	///
-	/// `Per completion`
-	fn funding_per_completion(&self) -> &'static str;
-	/// Shown while the server prepares funding.
-	///
-	/// `Preparing the escrow…`
-	fn funding_preparing(&self) -> &'static str;
-	/// Escrow summary row: when unused funds can be reclaimed.
-	///
-	/// `Refund available from`
-	fn funding_refund_from(&self) -> &'static str;
-	/// Shown when the wallet sent the funding transaction but the server can't see the escrow on chain yet.
-	///
-	/// `Your wallet sent the escrow, but it isn't visible yet. Check again in a moment; there's no need to approve it twice.`
+	/// `We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice.`
 	fn funding_sent_not_visible(&self) -> &'static str;
-	/// Title of the reward funding sheet.
-	///
-	/// `Lock the reward in escrow`
-	fn funding_title(&self) -> &'static str;
-	/// Escrow summary row: total budget.
-	///
-	/// `Total locked`
-	fn funding_total(&self) -> &'static str;
-	/// Shown in release builds when the server has no real escrow.
+	/// Shown when the server has no real escrow.
 	///
 	/// `Rewards aren't available on this server yet.`
 	fn funding_unavailable(&self) -> &'static str;
@@ -3791,34 +3743,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The wallet request didn't finish. Try again.`
 	fn funding_wallet_failed(&self) -> &'static str;
-	/// Heading for the creator's linked wallet.
-	///
-	/// `Your payout wallet`
-	fn funding_wallet_heading(&self) -> &'static str;
 	/// Wallet failure: unusable response.
 	///
 	/// `Your wallet sent back something we couldn't use. Try again.`
 	fn funding_wallet_invalid(&self) -> &'static str;
-	/// Shows the linked wallet's shortened address.
-	///
-	/// `Linked wallet {address}`
-	fn funding_wallet_linked(&self, address: &str) -> String;
-	/// Shown when no payout wallet is linked.
-	///
-	/// `Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns.`
-	fn funding_wallet_needed(&self) -> &'static str;
 	/// Wallet failure: timeout.
 	///
 	/// `Your wallet didn't answer in time. Try again.`
 	fn funding_wallet_timed_out(&self) -> &'static str;
-	/// Wallet failure: no wallet available.
-	///
-	/// `No Solana wallet answered. Install one that supports Mobile Wallet Adapter and try again.`
-	fn funding_wallet_unavailable(&self) -> &'static str;
-	/// Wallet failure: wrong account.
-	///
-	/// `That's a different wallet account. Approve with the wallet you linked.`
-	fn funding_wallet_wrong_account(&self) -> &'static str;
 	/// Heading above the creator's actions.
 	///
 	/// `Your actions`
@@ -9155,68 +9087,32 @@ impl Messages for En {
 	fn escrow_unsettled(&self) -> &'static str {
 		"We can't tell yet whether it went through. Check again before you approve anything else."
 	}
+	fn funding_almost_there(&self) -> &'static str {
+		"Solana has your escrow, and it's almost final. You don't need to approve anything again."
+	}
 	fn funding_approve(&self) -> &'static str {
 		"Approve in your wallet"
 	}
 	fn funding_check_again(&self) -> &'static str {
 		"Check the escrow again"
 	}
-	fn funding_confirming(&self) -> &'static str {
-		"Checking the escrow…"
+	fn funding_draft_changed(&self) -> &'static str {
+		"This draft was changed somewhere else, so no money was sent."
 	}
-	fn funding_dev_body(&self) -> &'static str {
-		"This server uses a local development escrow with no blockchain. Confirming records a development signature, and no money moves."
+	fn funding_lapsed(&self) -> &'static str {
+		"No money reached the escrow. You can fund this reward again."
 	}
-	fn funding_dev_confirm(&self) -> &'static str {
-		"Confirm development escrow"
-	}
-	fn funding_dev_heading(&self) -> &'static str {
-		"Development escrow (developer only)"
-	}
-	fn funding_ends(&self) -> &'static str {
-		"Payouts end"
-	}
-	fn funding_funded(&self) -> &'static str {
-		"Locked in escrow"
-	}
-	fn funding_funded_body(&self, total: &str) -> String {
-		format!("{total} is in escrow. You can publish the action now.")
-	}
-	fn funding_intro(&self) -> &'static str {
-		"Before anyone starts, the whole reward goes into an escrow that only verified proof can release. Once the reward has ended and checks are done, you can take back what nobody earned."
-	}
-	fn funding_link_wallet(&self) -> &'static str {
-		"Link a wallet"
-	}
-	fn funding_loading(&self) -> &'static str {
-		"Checking your wallet…"
+	fn funding_mismatch(&self) -> &'static str {
+		"There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again."
 	}
 	fn funding_needs_android(&self) -> &'static str {
-		"Funding needs the Verily Android app and a Solana wallet, such as Phantom or Solflare, on the same phone."
+		"To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app."
 	}
-	fn funding_not_yet(&self) -> &'static str {
-		"The escrow isn't confirmed yet. Try again in a moment."
-	}
-	fn funding_payouts(&self) -> &'static str {
-		"Payouts"
-	}
-	fn funding_per_completion(&self) -> &'static str {
-		"Per completion"
-	}
-	fn funding_preparing(&self) -> &'static str {
-		"Preparing the escrow…"
-	}
-	fn funding_refund_from(&self) -> &'static str {
-		"Refund available from"
+	fn funding_other_wallet(&self) -> &'static str {
+		"You started funding this reward with another wallet, so nothing was sent from this one. Use the first wallet, or try again in a few minutes."
 	}
 	fn funding_sent_not_visible(&self) -> &'static str {
-		"Your wallet sent the escrow, but it isn't visible yet. Check again in a moment; there's no need to approve it twice."
-	}
-	fn funding_title(&self) -> &'static str {
-		"Lock the reward in escrow"
-	}
-	fn funding_total(&self) -> &'static str {
-		"Total locked"
+		"We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice."
 	}
 	fn funding_unavailable(&self) -> &'static str {
 		"Rewards aren't available on this server yet."
@@ -9227,26 +9123,11 @@ impl Messages for En {
 	fn funding_wallet_failed(&self) -> &'static str {
 		"The wallet request didn't finish. Try again."
 	}
-	fn funding_wallet_heading(&self) -> &'static str {
-		"Your payout wallet"
-	}
 	fn funding_wallet_invalid(&self) -> &'static str {
 		"Your wallet sent back something we couldn't use. Try again."
 	}
-	fn funding_wallet_linked(&self, address: &str) -> String {
-		format!("Linked wallet {address}")
-	}
-	fn funding_wallet_needed(&self) -> &'static str {
-		"Link the Solana wallet you'll fund the reward from. Only that wallet can take back what nobody earns."
-	}
 	fn funding_wallet_timed_out(&self) -> &'static str {
 		"Your wallet didn't answer in time. Try again."
-	}
-	fn funding_wallet_unavailable(&self) -> &'static str {
-		"No Solana wallet answered. Install one that supports Mobile Wallet Adapter and try again."
-	}
-	fn funding_wallet_wrong_account(&self) -> &'static str {
-		"That's a different wallet account. Approve with the wallet you linked."
 	}
 	fn hub_actions_heading(&self) -> &'static str {
 		"Your actions"
