@@ -61,6 +61,7 @@ plugins = [
   "app-integrity",
   "web-auth",
   "clipboard",
+  "linking",
   "mediapipe",
   "solana-wallet",
   "verily-attest",

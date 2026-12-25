@@ -5,8 +5,8 @@
 //! [`crate::Rewards::with_planted`] refuses it outside development and test.
 //! Neither gateway reports a payout released because a signer was present.
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use solana_kit_client::Client;
 use solana_kit_client::methods::{AccountInfo, Commitment, ReadConfig};
@@ -73,11 +73,11 @@ impl Gateway {
 		match self {
 			Self::Disabled => Err(ChainFailure::Unavailable),
 			Self::Solana(gateway) => gateway.account(address, commitment).await,
-			Self::Planted(planted) => Ok(planted.account(address)),
+			Self::Planted(planted) => planted.account(address, commitment),
 		}
 	}
 
-	/// Reads an escrow, its vault and the cluster's clock at `finalized`.
+	/// Reads the escrow, its vault and the clock together at `finalized`.
 	///
 	/// One request, so they describe the same slot of the same node: the clock
 	/// says when "there is no escrow" was true, and separate reads could come
@@ -92,11 +92,7 @@ impl Gateway {
 			Self::Solana(gateway) => {
 				chain::fetch_escrow_snapshot(&gateway.client, escrow, vault).await
 			}
-			Self::Planted(planted) => Ok(EscrowSnapshot {
-				escrow: planted.account(&escrow),
-				vault: planted.account(&vault),
-				unix_time: chrono::Utc::now().timestamp(),
-			}),
+			Self::Planted(planted) => planted.escrow_snapshot(&escrow, &vault),
 		}
 	}
 
@@ -110,10 +106,13 @@ impl Gateway {
 		match self {
 			Self::Disabled => Err(ChainFailure::Unavailable),
 			Self::Solana(gateway) => chain::fetch_recent_blockhash(&gateway.client).await,
-			Self::Planted(_) => Ok(RecentBlockhash {
-				blockhash: Hash::from_bytes([0; 32]),
-				last_valid_block_height: u64::MAX,
-			}),
+			Self::Planted(planted) => {
+				drop(planted.chain()?);
+				Ok(RecentBlockhash {
+					blockhash: Hash::from_bytes([0; 32]),
+					last_valid_block_height: u64::MAX,
+				})
+			}
 		}
 	}
 }
@@ -230,8 +229,17 @@ impl SolanaGateway {
 /// In-memory accounts for tests. `release` still cannot succeed from here:
 /// the release decision has no signer and does not invent a signature.
 #[derive(Default)]
-pub struct PlantedGateway {
-	accounts: Mutex<BTreeMap<Address, RawAccount>>,
+pub struct PlantedGateway(Mutex<PlantedChain>);
+
+#[derive(Default)]
+struct PlantedChain {
+	finalized: BTreeMap<Address, RawAccount>,
+	/// Accounts `finalized` still has and `confirmed` no longer does.
+	closing: BTreeSet<Address>,
+	/// The cluster's clock, or the host's until a test moves it.
+	unix_time: Option<i64>,
+	/// How many more reads are answered. `None` answers all of them.
+	reads_left: Option<usize>,
 }
 
 impl PlantedGateway {
@@ -241,20 +249,75 @@ impl PlantedGateway {
 		Self::default()
 	}
 
-	/// Plants `account` at `address`.
+	/// Plants `account` at `address`, finalized.
 	pub fn insert(&self, address: Address, account: RawAccount) {
-		self.accounts
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-			.insert(address, account);
+		let mut chain = self.lock();
+		chain.closing.remove(&address);
+		chain.finalized.insert(address, account);
 	}
 
-	fn account(&self, address: &Address) -> Option<RawAccount> {
-		self.accounts
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-			.get(address)
-			.cloned()
+	/// Removes the account at `address`, finalized.
+	pub fn remove(&self, address: &Address) {
+		let mut chain = self.lock();
+		chain.closing.remove(address);
+		chain.finalized.remove(address);
+	}
+
+	/// Removes the account at `address` at `confirmed` only: the transaction
+	/// that closed it landed, and its slot is not finalized yet.
+	pub fn remove_unfinalized(&self, address: Address) {
+		self.lock().closing.insert(address);
+	}
+
+	/// Sets the cluster's clock to `unix_time`.
+	pub fn set_time(&self, unix_time: i64) {
+		self.lock().unix_time = Some(unix_time);
+	}
+
+	/// Answers `reads` more reads and then none, as an endpoint going down
+	/// would. `None` brings it back.
+	pub fn answer_only(&self, reads: Option<usize>) {
+		self.lock().reads_left = reads;
+	}
+
+	fn lock(&self) -> MutexGuard<'_, PlantedChain> {
+		self.0.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// The chain, for one read.
+	fn chain(&self) -> Result<MutexGuard<'_, PlantedChain>, ChainFailure> {
+		let mut chain = self.lock();
+		if let Some(left) = &mut chain.reads_left {
+			*left = left.checked_sub(1).ok_or(ChainFailure::RpcUnavailable)?;
+		}
+		Ok(chain)
+	}
+
+	fn account(
+		&self,
+		address: &Address,
+		commitment: Commitment,
+	) -> Result<Option<RawAccount>, ChainFailure> {
+		let chain = self.chain()?;
+		if commitment != Commitment::Finalized && chain.closing.contains(address) {
+			return Ok(None);
+		}
+		Ok(chain.finalized.get(address).cloned())
+	}
+
+	fn escrow_snapshot(
+		&self,
+		escrow: &Address,
+		vault: &Address,
+	) -> Result<EscrowSnapshot, ChainFailure> {
+		let chain = self.chain()?;
+		Ok(EscrowSnapshot {
+			escrow: chain.finalized.get(escrow).cloned(),
+			vault: chain.finalized.get(vault).cloned(),
+			unix_time: chain
+				.unix_time
+				.unwrap_or_else(|| chrono::Utc::now().timestamp()),
+		})
 	}
 }
 

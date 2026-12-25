@@ -263,6 +263,8 @@ async fn nobody_signed_out_reads_or_writes_the_catalogue() {
 				&nobody,
 				PublishAction {
 					action_id: uuid::Uuid::new_v4().to_string(),
+					revision: 1,
+					with_reward: false,
 				},
 			)
 			.await,
@@ -379,6 +381,8 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 		.id;
 	let publish = PublishAction {
 		action_id: action_id.clone(),
+		revision: 1,
+		with_reward: false,
 	};
 	assert!(world.call(&ada.identity, publish).await.unwrap().published);
 	attempted(&world, &bea, &action_id, "2026-12-24", "rejected").await;
@@ -930,6 +934,8 @@ async fn a_draft_is_its_creators_alone() {
 				&bea.identity,
 				PublishAction {
 					action_id: saved.id.clone(),
+					revision: saved.revision,
+					with_reward: false,
 				},
 			)
 			.await,
@@ -945,6 +951,7 @@ async fn a_draft_is_its_creators_alone() {
 	// The creator edits it and reads it back.
 	let mut edit = draft("Find the old oak");
 	edit.id = Some(saved.id.clone());
+	edit.revision = Some(saved.revision);
 	let again = world
 		.call(&ada.identity, SaveAction { draft: edit })
 		.await
@@ -984,6 +991,8 @@ async fn an_unrewarded_draft_publishes_and_a_published_action_does_not_change() 
 			&ada.identity,
 			PublishAction {
 				action_id: saved.id.clone(),
+				revision: saved.revision,
+				with_reward: false,
 			},
 		)
 		.await
@@ -1011,6 +1020,7 @@ async fn an_unrewarded_draft_publishes_and_a_published_action_does_not_change() 
 
 	let mut edit = draft("Changed after publishing");
 	edit.id = Some(saved.id.clone());
+	edit.revision = Some(saved.revision + 1);
 	assert!(
 		world
 			.call(&ada.identity, SaveAction { draft: edit })
@@ -1038,6 +1048,8 @@ async fn a_rewarded_draft_waits_for_its_escrow_on_chain() {
 			&ada.identity,
 			PublishAction {
 				action_id: saved.id.clone(),
+				revision: saved.revision,
+				with_reward: false,
 			},
 		)
 		.await
@@ -1082,6 +1094,8 @@ async fn a_rewarded_draft_waits_for_its_escrow_on_chain() {
 			&ada.identity,
 			PublishAction {
 				action_id: saved.id.clone(),
+				revision: saved.revision,
+				with_reward: false,
 			},
 		)
 		.await
@@ -1099,6 +1113,8 @@ async fn a_rewarded_draft_waits_for_its_escrow_on_chain() {
 			&ada.identity,
 			PublishAction {
 				action_id: saved.id.clone(),
+				revision: saved.revision,
+				with_reward: true,
 			},
 		)
 		.await
@@ -1337,18 +1353,199 @@ async fn a_draft_names_proof_the_server_can_ask_for() {
 	);
 }
 
-/// Saves and publishes `draft` for `who`.
-async fn live(world: &World, who: &Person, draft: DraftInput) -> String {
-	let id = world
-		.call(&who.identity, SaveAction { draft })
+async fn load(world: &World, who: &Person, id: &str) -> DraftInput {
+	let action_id = id.to_owned();
+	world
+		.call(&who.identity, GetDraft { action_id })
 		.await
 		.unwrap()
-		.id;
+}
+
+#[tokio::test]
+async fn a_form_left_open_in_a_browser_never_overwrites_an_edit_confirmed_on_the_phone() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let save = async |draft: DraftInput| world.call(&ada.identity, SaveAction { draft }).await;
+	let id = save(draft("Find the oak")).await.unwrap().id;
+	let mut browser = load(&world, &ada, &id).await;
+
+	let mut phone = load(&world, &ada, &id).await;
+	"Find the oak at noon".clone_into(&mut phone.title);
+	save(phone).await.unwrap();
+	let confirmed = load(&world, &ada, &id).await;
+
+	"Find it by the gate.".clone_into(&mut browser.summary);
+	assert_conflict(save(browser).await, "revisionConflict");
+	let kept = load(&world, &ada, &id).await;
+	assert_eq!(kept.title, "Find the oak at noon");
+	assert_eq!(kept, confirmed);
+}
+
+#[tokio::test]
+async fn only_the_current_version_of_a_draft_is_saved_or_published() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let save = async |draft: DraftInput| world.call(&ada.identity, SaveAction { draft }).await;
+	let id = save(draft("Find the oak")).await.unwrap().id;
+	let publish = async |revision| {
+		let request = PublishAction {
+			action_id: id.clone(),
+			revision,
+			with_reward: false,
+		};
+		world.call(&ada.identity, request).await
+	};
+	let open = load(&world, &ada, &id).await;
+	assert_eq!(open.revision, Some(1));
+
+	let mut elsewhere = open.clone();
+	"Find the elm".clone_into(&mut elsewhere.title);
+	assert_eq!(save(elsewhere).await.unwrap().revision, 2);
+	let newer = load(&world, &ada, &id).await;
+
+	let mut stale = open;
+	"Find the ash".clone_into(&mut stale.title);
+	// One that names no version was never read, so it can't replace any.
+	for revision in [Some(1), Some(3), None] {
+		let draft = DraftInput {
+			revision,
+			..stale.clone()
+		};
+		assert_conflict(save(draft).await, "revisionConflict");
+		assert_eq!(load(&world, &ada, &id).await, newer);
+	}
+	assert_conflict(publish(1).await, "revisionConflict");
+	assert_eq!(load(&world, &ada, &id).await, newer);
+
+	// One form goes on from the answer to its last save.
+	stale.revision = newer.revision;
+	for revision in [3, 4] {
+		stale.title.push('!');
+		stale.revision = Some(save(stale.clone()).await.unwrap().revision);
+		assert_eq!(stale.revision, Some(revision));
+	}
+
+	// Sent again, or pressed again: the answer to the first got lost.
+	for revision in [4, 4, 5] {
+		assert!(publish(revision).await.unwrap().is_live());
+	}
+	// Somebody else published this one, with contents that this form never saw.
+	assert_conflict(publish(3).await, "revisionConflict");
+	assert_eq!(load(&world, &ada, &id).await.revision, Some(5));
+}
+
+#[tokio::test]
+async fn the_largest_revision_is_refused_for_a_live_action() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let draft = draft("Find the oak");
+	let saved = world.call(&ada.identity, SaveAction { draft }).await;
+	let id = saved.unwrap().id;
+	let publish = async |revision| {
+		let request = PublishAction {
+			action_id: id.clone(),
+			revision,
+			with_reward: false,
+		};
+		world.call(&ada.identity, request).await
+	};
+	assert!(publish(1).await.unwrap().is_live());
+	assert_conflict(publish(i64::MAX).await, "revisionConflict");
+	assert_eq!(load(&world, &ada, &id).await.revision, Some(2));
+}
+
+#[tokio::test]
+async fn a_save_whose_answer_got_lost_is_not_a_conflict() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let save = async |draft: DraftInput| world.call(&ada.identity, SaveAction { draft }).await;
+	let mut first = draft("Find the oak");
+	first.reward_amount = "2.50".into();
+	let id = save(first).await.unwrap().id;
+	let mut sent = load(&world, &ada, &id).await;
+	sent.title = "  Find the elm ".into();
+	sent.proofs.push(ProofKind::Audio);
+	sent.proof_rules.clear();
+	sent.reward_amount = "3.50".into();
+	assert_eq!(save(sent.clone()).await.unwrap().revision, 2);
+	let kept = load(&world, &ada, &id).await;
+	let again = save(sent.clone()).await.unwrap();
+	assert_eq!((again.id.as_str(), again.revision), (id.as_str(), 2));
+	assert_eq!(load(&world, &ada, &id).await, kept);
+
+	// The place is stored apart from the rest, and counts just the same.
+	let edits: [fn(&mut DraftInput); 4] = [
+		|draft| draft.place_name = "The old elm".into(),
+		|draft| (draft.latitude, draft.longitude) = (Some(51.5), Some(-0.12)),
+		|draft| draft.reward_amount = "3.51".into(),
+		|draft| draft.schedule.as_mut().unwrap().max_payouts += 1,
+	];
+	for edit in edits {
+		let mut other = sent.clone();
+		edit(&mut other);
+		assert_conflict(save(other).await, "revisionConflict");
+		assert_eq!(load(&world, &ada, &id).await, kept);
+	}
+}
+
+/// Two devices save the same draft at once: one is kept, and the other hears
+/// that it isn't the current one.
+async fn one_of_two_saves_is_kept(world: World) {
+	let ada = world.person("ada@example.com").await;
+	let save = async |draft: DraftInput| world.call(&ada.identity, SaveAction { draft }).await;
+	let id = save(draft("Find the oak")).await.unwrap().id;
+	let open = load(&world, &ada, &id).await;
+	let titled = |title: &str| DraftInput {
+		title: title.into(),
+		..open.clone()
+	};
+	let (left, right) = tokio::join!(save(titled("Left")), save(titled("Right")));
+	let (kept, title, refused) = match (left, right) {
+		(Ok(kept), refused) => (kept, "Left", refused),
+		(refused, Ok(kept)) => (kept, "Right", refused),
+		(left, right) => panic!("both were refused: {left:?}, {right:?}"),
+	};
+	assert_eq!(kept.revision, 2);
+	assert_conflict(refused, "revisionConflict");
+	let stored = load(&world, &ada, &id).await;
+	assert_eq!((stored.revision, stored.title.as_str()), (Some(2), title));
+}
+
+#[tokio::test]
+async fn one_of_two_simultaneous_saves_is_kept() {
+	one_of_two_saves_is_kept(world().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_drafts_test with PostGIS"]
+async fn postgres_keeps_one_of_two_simultaneous_saves() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let parsed = url::Url::parse(&url).unwrap();
+	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
+	assert_eq!(parsed.path(), "/verily_drafts_test");
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(
+		db.applied_migrations().await.unwrap(),
+		Vec::<String>::new(),
+		"use a fresh test database"
+	);
+	db.migrate(POSTGRES_MIGRATIONS).await.unwrap();
+	one_of_two_saves_is_kept(world_on(db)).await;
+}
+
+/// Saves and publishes `draft` for `who`.
+async fn live(world: &World, who: &Person, draft: DraftInput) -> String {
+	let saved = world
+		.call(&who.identity, SaveAction { draft })
+		.await
+		.unwrap();
 	let publish = PublishAction {
-		action_id: id.clone(),
+		action_id: saved.id.clone(),
+		revision: saved.revision,
+		with_reward: false,
 	};
 	assert!(world.call(&who.identity, publish).await.unwrap().published);
-	id
+	saved.id
 }
 
 /// Stores an attempt the way the server leaves one in `status`.
