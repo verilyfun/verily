@@ -35,6 +35,7 @@ use crate::attempt;
 use crate::availability;
 use crate::chrome;
 use crate::escrow;
+use crate::handoff;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ActionAvailability;
@@ -211,6 +212,11 @@ fn page(
 						let daily = item.recurrence == Some(DraftRecurrence::Daily);
 						(again.or(blocked.filter(|_| daily)), None)
 					} else {
+						// Start would begin an attempt that can't go on here.
+						let start = match &blocked {
+							None => handoff::instead_of_start(&item).unwrap_or(start),
+							Some(_) => start,
+						};
 						let status = blocked.or_else(|| {
 							if starting.get() {
 								Some(l10n.action_starting().to_owned())
@@ -721,6 +727,7 @@ mod tests {
 	use std::sync::{Arc, Mutex};
 	use std::time::Duration;
 
+	use crate::handoff::Device;
 	use crate::model::AppealStatus;
 	use crate::model::AttemptRow;
 	use crate::model::ModerationCaseRow;
@@ -2533,6 +2540,208 @@ mod tests {
 			page.navigation.back();
 			page.ui.pump();
 			page.assert_start_works();
+		}
+	}
+
+	const LIVE_IN_THE_APP: &str = "You take the proof live, in the Verily app on your phone.";
+
+	fn open_app() -> Finder {
+		Finder::aria_role(AriaRole::Button, "Open the Verily app")
+	}
+
+	/// Whether the page leads to the app, which takes the place of Start.
+	fn leads_to_the_app(ui: &WidgetTester) -> bool {
+		let leads = ui.find(&open_app()).is_ok();
+		assert_eq!(ui.find(&Finder::text(LIVE_IN_THE_APP)).is_ok(), leads);
+		let starts = ["Start", "Carry on"].map(|label| ui.find(&button(label)).is_ok());
+		assert_eq!(starts.contains(&true), !leads, "{}", ui.tree());
+		leads
+	}
+
+	/// The page of `item`, and how many attempts it has asked the server for.
+	fn counted(item: ActionDetail) -> (WidgetTester, Navigation, Arc<AtomicUsize>) {
+		let sent = Arc::new(AtomicUsize::new(0));
+		let counted = sent.clone();
+		let begin = MutationScope::new(move |_: BeginAttempt| {
+			counted.fetch_add(1, Ordering::SeqCst);
+			std::future::ready(Ok(AttemptOpened {
+				attempt_id: "walk".into(),
+				requirement_id: "photo".into(),
+			}))
+		});
+		let navigation = Navigation::new(Action {
+			action: item.id.clone(),
+		});
+		let (ui, _) = visit(&navigation, begin, || answer(item));
+		(ui, navigation, sent)
+	}
+
+	fn proven_by(kinds: &[ProofKind]) -> ActionDetail {
+		let mut item = action();
+		let need = item.proofs[0].clone();
+		item.proofs = kinds
+			.iter()
+			.map(|kind| ProofNeed {
+				id: format!("{kind:?}"),
+				kind: *kind,
+				..need.clone()
+			})
+			.collect();
+		item
+	}
+
+	#[test]
+	fn a_browser_leads_to_the_app_and_makes_no_attempt() {
+		let _browser = handoff::on(Device::Browser);
+		for kind in [
+			ProofKind::Photo,
+			ProofKind::Video,
+			ProofKind::Audio,
+			ProofKind::Presence,
+			ProofKind::Movement,
+			ProofKind::VenueCode,
+		] {
+			let (mut ui, navigation, sent) = counted(proven_by(&[kind]));
+			assert!(leads_to_the_app(&ui), "{kind:?}");
+			let way = ui.find(&open_app()).unwrap().frame;
+			assert!(way.y + way.height <= 700.0, "{way:?} is off the screen");
+			let here = navigation.current();
+			ui.tap(&open_app()).unwrap();
+			crate::test_runtime::settle();
+			ui.pump();
+			assert_eq!(sent.load(Ordering::SeqCst), 0, "{kind:?}");
+			assert_eq!(navigation.current(), here);
+		}
+	}
+
+	#[test]
+	fn a_browser_still_starts_what_the_creators_app_confirms() {
+		let _browser = handoff::on(Device::Browser);
+		let (mut ui, navigation, sent) = counted(proven_by(&[ProofKind::App]));
+		assert!(!leads_to_the_app(&ui));
+		assert!(enabled(&ui));
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+			.unwrap();
+		crate::test_runtime::settle();
+		assert_eq!(sent.load(Ordering::SeqCst), 1);
+		assert_eq!(navigation.current(), Slow::capture());
+	}
+
+	#[test]
+	fn a_browser_leads_an_unfinished_attempt_to_where_it_can_go_on() {
+		let _browser = handoff::on(Device::Browser);
+		let unfinished = |mut item: ActionDetail| {
+			item.mine = Some(mine(AttemptStatus::CollectingEvidence));
+			item
+		};
+		let mut item = unfinished(action());
+		item.proofs[0].sent = true;
+		let (mut ui, navigation, sent) = counted(item.clone());
+		assert!(leads_to_the_app(&ui));
+		let here = navigation.current();
+		ui.tap(&open_app()).unwrap();
+		crate::test_runtime::settle();
+		assert_eq!(sent.load(Ordering::SeqCst), 0);
+		assert_eq!(navigation.current(), here);
+
+		item.availability = Some(ActionAvailability::Paused);
+		let (ui, ..) = counted(item);
+		assert!(!leads_to_the_app(&ui));
+		assert_eq!(status(&ui), "It's paused, so nobody can start it.");
+
+		let (mut ui, navigation, sent) = counted(unfinished(proven_by(&[ProofKind::App])));
+		assert!(!leads_to_the_app(&ui));
+		ui.tap(&button("Carry on")).unwrap();
+		crate::test_runtime::settle();
+		assert_eq!(sent.load(Ordering::SeqCst), 1);
+		assert_eq!(navigation.current(), Slow::capture());
+	}
+
+	#[test]
+	fn a_browser_shows_how_a_finished_attempt_went_and_no_way_to_the_app() {
+		let _browser = handoff::on(Device::Browser);
+		for (status, words) in [
+			(AttemptStatus::Verifying, "Checking your proof"),
+			(AttemptStatus::PendingReview, "With a reviewer"),
+			(AttemptStatus::Verified, "Verified"),
+			(AttemptStatus::Rejected, "Not accepted"),
+			(AttemptStatus::CapacityReached, "This action is full"),
+		] {
+			for again in [None, Some("2026-12-25T00:00:00Z")] {
+				let mut item = action();
+				item.mine = Some(mine(status));
+				item.again_at = again.map(str::to_owned);
+				let (ui, _) = screen(item);
+				ui.find(&Finder::test_id("own-attempt")).unwrap();
+				assert!(ui.tree().contains(words), "{status:?}: {}", ui.tree());
+				for label in ["Start", "Carry on", "Open the Verily app"] {
+					assert!(ui.find_all(&button(label)).is_empty(), "{label}");
+				}
+				assert!(!ui.tree().contains(LIVE_IN_THE_APP));
+				let next = ui.tree().contains("You can do it again from 25 December");
+				assert_eq!(next, again.is_some(), "{status:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn a_browser_gives_the_reason_and_no_way_to_what_nobody_can_do() {
+		let _browser = handoff::on(Device::Browser);
+		for (availability, reason) in [
+			(
+				ActionAvailability::NotYetOpen,
+				"This action can't be started right now.",
+			),
+			(
+				ActionAvailability::Closed,
+				"This action can't be started right now.",
+			),
+			(
+				ActionAvailability::Full,
+				"Everyone this action could take has already finished it.",
+			),
+			(
+				ActionAvailability::Paused,
+				"It's paused, so nobody can start it.",
+			),
+		] {
+			let mut item = action();
+			item.availability = Some(availability);
+			let (ui, ..) = counted(item);
+			assert!(!leads_to_the_app(&ui), "{availability:?}");
+			assert!(!enabled(&ui));
+			assert_eq!(status(&ui), reason);
+		}
+		let mut own = proven_by(&[ProofKind::App]);
+		own.viewer_is_creator = true;
+		let (ui, ..) = counted(own);
+		assert!(!leads_to_the_app(&ui) && !enabled(&ui));
+		assert!(status(&ui).starts_with("Your App can't confirm you"));
+	}
+
+	#[test]
+	fn a_browser_leads_to_the_app_once_the_action_opens() {
+		let _browser = handoff::on(Device::Browser);
+		let mut page = Dated::open("2026-12-24T08:59:40Z", 0);
+		assert!(!leads_to_the_app(&page.ui));
+		page.pass(20);
+		assert!(leads_to_the_app(&page.ui));
+		assert_eq!(status(&page.ui), "It's open now, so you can start.");
+		page.pass(30 * 60);
+		assert!(!leads_to_the_app(&page.ui));
+		assert_eq!(page.start(), said(false, "Closed 24 December, 09:30 UTC"));
+	}
+
+	#[test]
+	fn the_phone_app_starts_every_kind_of_proof_itself() {
+		for kind in [ProofKind::Photo, ProofKind::Presence, ProofKind::App] {
+			let (mut ui, navigation, sent) = counted(proven_by(&[kind]));
+			assert!(!leads_to_the_app(&ui), "{kind:?}");
+			ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+				.unwrap();
+			crate::test_runtime::settle();
+			assert_eq!(sent.load(Ordering::SeqCst), 1);
+			assert_eq!(navigation.current(), Slow::capture());
 		}
 	}
 }

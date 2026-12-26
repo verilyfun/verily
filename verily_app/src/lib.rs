@@ -17,6 +17,7 @@ mod chrome;
 mod editor;
 mod escrow;
 mod external;
+mod handoff;
 mod host;
 #[allow(dead_code)]
 mod l10n;
