@@ -67,10 +67,6 @@ or fill in **The action** yourself:
   and anything that would make the proof fail. It's optional, and can be up to
   4,000 characters.
 
-Text with emoji, accents or another script can be too long sooner, because
-Verily also counts bytes: at most 160 for the title and 4,000 for the text. A
-Chinese character takes three.
-
 If **Describe the action** drafts one for you, check every field before you
 save.
 
