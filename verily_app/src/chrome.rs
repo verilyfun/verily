@@ -201,9 +201,34 @@ pub fn CopyButton(value: impl Into<String>, label: impl Into<String>, seed: i64)
 	copy_button(value.into(), label.into(), seed, write_clipboard)
 }
 
+/// A [`CopyButton`] for a link that isn't secret. When the clipboard refuses
+/// it, the link is written out beside the button, because the screen doesn't
+/// show it anywhere else.
+#[component]
+pub fn CopyLink(link: impl Into<String>, label: impl Into<String>, seed: i64) -> Element {
+	let link = link.into();
+	let refused = use_l10n().copy_link_failed(&link);
+	copy_or_say(link, label.into(), refused, seed, write_clipboard)
+}
+
 fn copy_button<F>(
 	value: String,
 	label: String,
+	seed: i64,
+	write: impl Fn(String) -> F + Send + Sync + 'static,
+) -> Element
+where
+	F: Future<Output = bool> + 'static,
+{
+	let refused = use_l10n().copy_failed().to_owned();
+	copy_or_say(value, label, refused, seed, write)
+}
+
+/// The button, and `refused` beside it once the clipboard didn't take `value`.
+fn copy_or_say<F>(
+	value: String,
+	label: String,
+	refused: String,
 	seed: i64,
 	write: impl Fn(String) -> F + Send + Sync + 'static,
 ) -> Element
@@ -238,7 +263,7 @@ where
 	let outcome = Element::text_from(move || {
 		match latest.get().1 {
 			Some(true) => l10n.copied(),
-			Some(false) => l10n.copy_failed(),
+			Some(false) => &refused,
 			None => "",
 		}
 		.to_owned()
@@ -269,8 +294,14 @@ async fn write_clipboard(text: String) -> bool {
 		.is_ok()
 }
 
+#[cfg(test)]
+use crate::partner_test::write_clipboard;
+
 /// Only a browser or a device has a clipboard.
-#[cfg(not(all(target_arch = "wasm32", any(feature = "native", feature = "web"))))]
+#[cfg(not(any(
+	test,
+	all(target_arch = "wasm32", any(feature = "native", feature = "web"))
+)))]
 async fn write_clipboard(_text: String) -> bool {
 	false
 }
