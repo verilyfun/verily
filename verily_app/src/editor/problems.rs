@@ -200,30 +200,23 @@ pub(super) fn passed<T>(checked: Result<T, Vec<Problem>>, found: &mut Vec<Proble
 	checked.map_err(|problems| found.extend(problems)).ok()
 }
 
-/// How much text the server takes once it has trimmed it. It counts
-/// characters when it reads a draft and bytes when it stores one.
+/// How many characters the server takes once it has trimmed the text.
 #[derive(Clone, Copy)]
 pub(super) struct Length {
 	optional: bool,
 	characters: usize,
-	bytes: usize,
 }
 
 impl Length {
-	pub const TITLE: Self = Self {
-		bytes: 160,
-		..Self::NAME
-	};
+	pub const TITLE: Self = Self::NAME;
 	pub const DESCRIPTION: Self = Self {
 		optional: true,
 		characters: 4000,
-		bytes: 4000,
 	};
 	/// A place's name, or a proof's.
 	pub const NAME: Self = Self {
 		optional: false,
 		characters: 128,
-		bytes: usize::MAX,
 	};
 	pub const INSTRUCTIONS: Self = Self {
 		characters: 1000,
@@ -235,12 +228,7 @@ impl Length {
 		let issue = if text.is_empty() {
 			(!self.optional).then_some(Issue::Empty)
 		} else {
-			let fits = text
-				.char_indices()
-				.take(self.characters)
-				.take_while(|(start, next)| start + next.len_utf8() <= self.bytes)
-				.count();
-			let by = text.chars().count() - fits;
+			let by = text.chars().count().saturating_sub(self.characters);
 			(by > 0).then_some(Issue::TooLong { by })
 		};
 		issue.map(|issue| Problem::new(spot, issue))
@@ -720,19 +708,15 @@ mod tests {
 			(Length::INSTRUCTIONS, 1000),
 			(Length::DESCRIPTION, 4000),
 		] {
-			assert_eq!(check(length, &format!(" {} ", "a".repeat(most))), None);
-			assert_eq!(
-				check(length, &"a".repeat(most + 2)),
-				Some(TooLong { by: 2 })
-			);
+			// Every script gets as many: one, three, and four bytes each.
+			for letter in ["a", "水", "𠮷"] {
+				assert_eq!(check(length, &format!(" {} ", letter.repeat(most))), None);
+				assert_eq!(
+					check(length, &letter.repeat(most + 2)),
+					Some(TooLong { by: 2 })
+				);
+			}
 		}
-		// Three bytes each: 53 of them fill the 160 bytes of a title.
-		assert_eq!(check(Length::TITLE, &"水".repeat(53)), None);
-		assert_eq!(
-			check(Length::TITLE, &"水".repeat(55)),
-			Some(TooLong { by: 2 })
-		);
-		assert_eq!(check(Length::NAME, &"水".repeat(128)), None);
 	}
 
 	/// What the server says when it refuses `code`, as the screen takes it.
