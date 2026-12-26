@@ -32,6 +32,7 @@ mod phone_links;
 #[allow(dead_code, clippy::useless_conversion)]
 mod routes;
 mod safety;
+mod scroll;
 mod sending;
 mod sign_in;
 mod state;
@@ -82,6 +83,7 @@ struct SessionCache {
 	identity: Option<String>,
 	query: leptoskit::query::QueryClient,
 	state: state::Store,
+	places: scroll::Places,
 	visit: Option<PartnerVisit>,
 }
 
@@ -131,6 +133,7 @@ impl SessionCache {
 			identity: None,
 			query,
 			state: state::Store::default(),
+			places: scroll::Places::default(),
 			visit: None,
 		}
 	}
@@ -153,6 +156,7 @@ impl Shared {
 		self.l10n.provide();
 		leptoskit::reactive::provide_context(state::Session(cache.state.clone()));
 		leptoskit::reactive::provide_context(cache.state.clone());
+		leptoskit::reactive::provide_context(cache.places.clone());
 	}
 
 	fn synchronize_session(&self, session: Option<leptoskit::auth::PublicSession>) {
@@ -268,6 +272,7 @@ pub fn route(shared: &Shared, navigation: &Navigation) -> Element {
 	// invalidates pending callbacks even if the same URL is opened again.
 	{
 		let mut cache = shared.cache.lock().unwrap_or_else(PoisonError::into_inner);
+		cache.places.show(&route);
 		if matches!(
 			route,
 			Route::Link(_)

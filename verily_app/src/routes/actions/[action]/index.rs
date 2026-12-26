@@ -48,6 +48,7 @@ use crate::routes::Capture;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::safety;
+use crate::scroll;
 use crate::theme;
 use crate::theme::Role;
 
@@ -326,7 +327,7 @@ fn details(
 
 	// On phones only the details scroll. On larger screens the footer flows
 	// with the rest of the notebook, all in one scrolling column.
-	View()
+	let page = View()
 		.class("flex-1 min-h-0 sm:overflow-scroll")
 		.child(
 			View()
@@ -377,7 +378,8 @@ fn details(
 					)
 				}))
 				.child(start),
-		)
+		);
+	scroll::own(page)
 }
 
 /// Start, with why it is off or was refused, or that it has come on, right
