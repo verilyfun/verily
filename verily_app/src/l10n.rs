@@ -5227,6 +5227,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Accept`
 	fn review_accept(&self) -> &'static str;
+	/// Shown in place of the reject button when only a large reward waits for a reviewer.
+	///
+	/// `This attempt is already verified. Accept the proof to send its large reward. If something looks wrong, leave it here, and nothing is sent.`
+	fn review_accept_only(&self) -> &'static str;
 	/// Title of the accept confirmation.
 	///
 	/// `Accept this proof?`
@@ -10420,6 +10424,9 @@ impl Messages for En {
 	}
 	fn review_accept(&self) -> &'static str {
 		"Accept"
+	}
+	fn review_accept_only(&self) -> &'static str {
+		"This attempt is already verified. Accept the proof to send its large reward. If something looks wrong, leave it here, and nothing is sent."
 	}
 	fn review_accept_title(&self) -> &'static str {
 		"Accept this proof?"

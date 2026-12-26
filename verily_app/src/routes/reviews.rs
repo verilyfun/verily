@@ -252,6 +252,7 @@ fn review_card(
 		_ => l10n.review_reason_needs_person(),
 	};
 	let measured = crate::measured::sentences(row.kind, row.measured.as_ref());
+	let accept_only = row.accept_only;
 	let media = media_tag(row.kind);
 	let link = row
 		.media_review_url
@@ -316,7 +317,8 @@ fn review_card(
 							.as_deref()
 							.map(|word| chrome::Label(l10n.review_listen_for(word))),
 					)
-					.child(chrome::Muted(l10n.review_reason_label(reason))),
+					.child(chrome::Muted(l10n.review_reason_label(reason)))
+					.children(accept_only.then(|| chrome::Body(l10n.review_accept_only()))),
 			)
 			.with((!measured.is_empty()).then(|| {
 				View()
@@ -341,7 +343,9 @@ fn review_card(
 						View()
 							.class("flex flex-row flex-wrap items-center justify-end gap-3")
 							.child(button(true, l10n.review_accept(), 3))
-							.child(button(false, l10n.review_reject(), 4)),
+							.children(
+								(!accept_only).then(|| button(false, l10n.review_reject(), 4)),
+							),
 					)
 			}))
 			.with(Show(
@@ -825,6 +829,7 @@ mod tests {
 			spoken_word: (kind == ProofKind::Audio).then(|| "lantern".into()),
 			kind,
 			reason: "challenge_word_unclear".into(),
+			accept_only: false,
 			measured: None,
 			media_review_url: linked
 				.then(|| "https://example.invalid/?versionId=private-version".into()),
@@ -867,6 +872,10 @@ mod tests {
 	}
 
 	fn card_in_state(kind: ProofKind, linked: bool, state: Inspection) -> WidgetTester {
+		card_of(proof(kind, linked), state)
+	}
+
+	fn card_of(row: ReviewRow, state: Inspection) -> WidgetTester {
 		crate::test_runtime::install();
 		let owner = Owner::new();
 		let shared = crate::Shared::new();
@@ -876,7 +885,7 @@ mod tests {
 				owner.with(|| {
 					shared.provide();
 					review_card(
-						proof(kind, linked),
+						row.clone(),
 						RwSignal::new(state),
 						mounted_review(),
 						reload_queue(),
@@ -913,6 +922,24 @@ mod tests {
 		// A recording speaks for itself until the server measured something.
 		let video = card(ProofKind::Video, true).tree();
 		assert!(!video.contains("What Verily measured"));
+	}
+
+	#[test]
+	fn a_verified_attempt_that_only_waits_for_its_reward_cannot_be_rejected() {
+		let row = ReviewRow {
+			accept_only: true,
+			reason: "payout_review".into(),
+			..proof(ProofKind::Presence, false)
+		};
+		let tester = card_of(row, Inspection::Idle);
+		assert!(tester.tree().contains("Why it's here: Large reward"));
+		assert!(tester.tree().contains("This attempt is already verified."));
+		for (label, count) in [("Accept", 1), ("Reject", 0)] {
+			let found = tester.find_all(&Finder::aria_role(AriaRole::Button, label));
+			assert_eq!(found.len(), count, "{label}");
+		}
+		let usual = card(ProofKind::Presence, false).tree();
+		assert!(!usual.contains("already verified"));
 	}
 
 	#[test]

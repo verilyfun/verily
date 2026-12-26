@@ -346,6 +346,10 @@ pub struct ReviewRow {
 	pub kind: ProofKind,
 	/// Server-owned reason key, shown with a translated sentence.
 	pub reason: String,
+	/// The attempt is verified already, and its large payout waits for a
+	/// reviewer. The proof can be accepted, which sends it, but not rejected.
+	#[serde(default)]
+	pub accept_only: bool,
 	/// What Verily measured. Without a recording to open, this is all a
 	/// reviewer has to decide by.
 	#[serde(default)]

@@ -4,8 +4,6 @@
 //! transaction that accepts the attempt. The same attempt returns the row it
 //! already has.
 
-use std::str::FromStr;
-
 use chrono::{DateTime, Duration, Utc};
 use leptoskit_db::Connection;
 use leptoskit_db::DbError;
@@ -31,15 +29,21 @@ use verily_shared::{
 use crate::chain::{self, OpenEscrowTerms, RecentBlockhash};
 use crate::config::Rewards;
 use crate::decide::{
-	self, EscrowInput, EscrowState, EscrowUnknown, ExpectedEscrow, OpenEscrow, ReleaseOutcome,
-	StoredExpiry, confirmed_release_signature, inspect_funding, publish_block,
-	review_blocks_release,
+	self, EscrowInput, EscrowState, EscrowUnknown, ExpectedEscrow, OpenEscrow, StoredExpiry,
+	confirmed_release_signature, inspect_funding, publish_block, review_blocks_release,
 };
-use crate::gateway::{EscrowSnapshot, read_escrow_parts};
+use crate::gateway::EscrowSnapshot;
 use crate::schema::{
 	ActionRow, NewActionRow, NewPayoutWalletRow, NewRewardPayoutRow, NewRewardPoolRow,
 	NewWalletLinkChallengeRow, PayoutWalletRow, RewardPayoutRow, RewardPoolRow,
 	WalletLinkChallengeRow,
+};
+
+mod release;
+
+pub use release::{
+	PayoutGate, ReleaseReport, postpone_payout, release_due_payout, release_payout,
+	waits_for_review,
 };
 
 /// How long a wallet has to open the escrow after the transaction is built, by
@@ -95,15 +99,6 @@ impl From<DbError> for RewardsError {
 			_ => Self::Store,
 		}
 	}
-}
-
-/// Result of a release attempt. The index on the payout does not change.
-#[derive(Clone, Debug)]
-pub struct ReleaseReport {
-	/// Payout after the attempt.
-	pub payout: RewardPayoutView,
-	/// Why it paid or did not.
-	pub outcome: ReleaseOutcome,
 }
 
 /// Where a creator's escrow stands. Each stage allows at most one step.
@@ -870,9 +865,10 @@ async fn settle_pool(
 
 /// Gives every payout of the pool its last status, and records a close.
 ///
-/// A payout the server had not settled when a close is recorded was never
-/// settled from the final bitmap, because the creator closed without asking
-/// here first. The chain will not pay it, so it expires.
+/// When a close is recorded, the final bitmap is gone. A payout that is not
+/// settled by then belongs to a creator who closed without asking here first.
+/// It expires, unless a release was signed for it: that one may have paid, so
+/// the payout stays as it is until the payout job has looked for it.
 async fn settle_locked(
 	connection: &impl Connection,
 	pool: &RewardPoolRow,
@@ -901,9 +897,18 @@ async fn settle_locked(
 			Some(RewardPayoutStatus::Released) => continue,
 			_ if paid => RewardPayoutStatus::Released,
 			Some(RewardPayoutStatus::Expired) => continue,
+			_ if matches!(settlement, Settlement::Closed) && payout.sent_signature.is_some() => {
+				release::look_soon(&mut payout, now);
+				payout.save(connection).await?;
+				continue;
+			}
 			_ => RewardPayoutStatus::Expired,
 		};
 		payout.status = name(&status);
+		payout.release_due_at = None;
+		if paid {
+			payout.last_error_code = None;
+		}
 		payout.updated_at = now;
 		payout.save(connection).await?;
 		pool.payouts_released += i64::from(paid);
@@ -1252,6 +1257,11 @@ async fn reserve_locked(
 		person_accepted_at: None,
 		person_accepted_by: None,
 		payable_until: pool.refund_after,
+		release_tries: 0,
+		release_due_at: None,
+		last_error_code: None,
+		sent_signature: None,
+		sent_last_valid_height: None,
 		reported_at: None,
 		created_at: now,
 		updated_at: now,
@@ -1360,22 +1370,35 @@ async fn authorized_review(
 	if at > Utc::now() {
 		return Ok(false);
 	}
-	let (accounts, bind, lock) = match connection.dialect() {
-		Dialect::Postgres => ("auth.accounts", "$", " FOR SHARE OF r, a"),
-		Dialect::Sqlite => ("auth_accounts", "?", ""),
+	let mut statement = reviewer_statement(connection.dialect(), reviewer, at);
+	if connection.dialect() == Dialect::Postgres {
+		statement.sql.push_str(" FOR SHARE OF r, a");
+	}
+	Ok(!connection.fetch(statement).await?.is_empty())
+}
+
+/// Finds a row if what `reviewer` decided at `at` still counts: they were a
+/// Verily reviewer by then and are one now, and their account is neither
+/// disabled nor closed.
+///
+/// It reads `reviewers`, the accounts of sign-in and `account_closures`. It is
+/// raw SQL because the policy on accounts shows everyone only their own, and
+/// the one who asks is hardly ever the reviewer.
+#[must_use]
+pub fn reviewer_statement(dialect: Dialect, reviewer: Uuid, at: Timestamp) -> Statement {
+	let (accounts, bind) = match dialect {
+		Dialect::Postgres => ("auth.accounts", "$"),
+		Dialect::Sqlite => ("auth_accounts", "?"),
 	};
-	Ok(!connection
-		.fetch(Statement {
-			sql: format!(
-				"SELECT r.id FROM reviewers r JOIN {accounts} a ON a.id = r.account_id
-				 WHERE r.account_id = {bind}1 AND r.granted_at <= {bind}2
-				 AND a.disabled_at IS NULL
-				 AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id){lock}"
-			),
-			args: vec![Value::Uuid(reviewer), Value::Timestamp(at)],
-		})
-		.await?
-		.is_empty())
+	Statement::new(
+		format!(
+			"SELECT r.id FROM reviewers r JOIN {accounts} a ON a.id = r.account_id
+			 WHERE r.account_id = {bind}1 AND r.granted_at <= {bind}2
+			 AND a.disabled_at IS NULL
+			 AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id)"
+		),
+		vec![Value::Uuid(reviewer), Value::Timestamp(at)],
+	)
 }
 
 /// Records a granted reviewer's acceptance without sending a release.
@@ -1405,6 +1428,7 @@ async fn accept_locked(
 		payout.person_accepted_at = Some(now);
 		payout.person_accepted_by = Some(reviewer_id);
 	}
+	payout.release_due_at = None;
 	payout.status = if payout.recipient_wallet.is_some() {
 		name(&RewardPayoutStatus::Reserved)
 	} else {
@@ -1425,176 +1449,6 @@ async fn has_review(
 		}
 		_ => Ok(false),
 	}
-}
-
-enum ReleaseCaller {
-	Owner(Uuid),
-	Recovery,
-}
-
-/// Retries a participant's payout in the authenticated mutation's transaction.
-pub(crate) async fn release_owned_payout(
-	tx: &Tx,
-	rewards: &Rewards,
-	owner: Uuid,
-	payout_id: Uuid,
-) -> Result<ReleaseReport, RewardsError> {
-	release_locked(tx, rewards, payout_id, ReleaseCaller::Owner(owner)).await
-}
-
-/// Tries to settle `payout_id` from finalized chain state for system recovery.
-///
-/// The stored index is reused. A missing signer, a review hold, or a chain
-/// mismatch does not mark the payout released.
-pub async fn release_payout(
-	connection: &impl Connection,
-	rewards: &Rewards,
-	payout_id: Uuid,
-) -> Result<ReleaseReport, RewardsError> {
-	atomic!(
-		connection,
-		release_locked(rewards, payout_id, ReleaseCaller::Recovery)
-	)
-}
-
-async fn release_locked(
-	connection: &impl Connection,
-	rewards: &Rewards,
-	payout_id: Uuid,
-	caller: ReleaseCaller,
-) -> Result<ReleaseReport, RewardsError> {
-	let mut payout = locked_payout(connection, payout_id).await?;
-	if let ReleaseCaller::Owner(owner) = caller
-		&& payout.account_id != owner
-	{
-		return Err(RewardsError::NotFound);
-	}
-	let pool = RewardPoolRow::get(connection, payout.pool_id).await?;
-	let status = parse_payout(&payout.status);
-	if status == Some(RewardPayoutStatus::Released) {
-		return Ok(ReleaseReport {
-			payout: payout_view(&payout, &pool),
-			outcome: ReleaseOutcome::AlreadyReleased,
-		});
-	}
-	let stored_expiry = match parse_status(&pool.status) {
-		Some(RewardPoolStatus::Funded) => StoredExpiry::MatchedAtFunding,
-		Some(RewardPoolStatus::Ended) => StoredExpiry::SetByServer,
-		_ => return Err(RewardsError::Conflict("payoutClosed")),
-	};
-	if matches!(
-		status,
-		None | Some(RewardPayoutStatus::Failed | RewardPayoutStatus::Expired)
-	) || payout.payable_until <= Utc::now()
-		|| pool.refund_after <= Utc::now()
-	{
-		return Err(RewardsError::Conflict("payoutClosed"));
-	}
-	let accepted = has_review(connection, &payout).await?;
-	if (status == Some(RewardPayoutStatus::HeldForReview) && !accepted)
-		|| review_blocks_release(
-			pool.amount_per_payout,
-			Some(rewards.review_threshold_atoms),
-			accepted,
-		) {
-		return hold(connection, &mut payout, &pool, ReleaseCodeHold::Review).await;
-	}
-	// Also repair reservations made before linking updated waiting payouts.
-	if payout.recipient_wallet.is_none() {
-		payout.recipient_wallet = PayoutWalletRow::query()
-			.filter(|row| row.account_id.eq(payout.account_id))
-			.first(connection)
-			.await?
-			.map(|wallet| wallet.wallet_address);
-	}
-	let Some(recipient) = payout.recipient_wallet.clone() else {
-		return hold(connection, &mut payout, &pool, ReleaseCodeHold::Wallet).await;
-	};
-	let recipient_address = match Address::from_str(&recipient) {
-		Ok(addr) => addr,
-		Err(_) => {
-			return finish(
-				connection,
-				&mut payout,
-				&pool,
-				ReleaseOutcome::Failed {
-					code: decide::ReleaseCode::InvalidRecipient,
-					retryable: false,
-				},
-			)
-			.await;
-		}
-	};
-	if !rewards.chain_ready() {
-		return Err(RewardsError::Unavailable);
-	}
-	let expected = expected_from_pool(rewards, &pool)?;
-	let escrow_address = expected_address(&pool)?;
-	let (finalized, vault) = read_escrow_parts(
-		&rewards.gateway,
-		&expected,
-		escrow_address,
-		Commitment::Finalized,
-	)
-	.await
-	.map_err(RewardsError::from)?;
-	let (confirmed, _) = read_escrow_parts(
-		&rewards.gateway,
-		&expected,
-		escrow_address,
-		Commitment::Confirmed,
-	)
-	.await
-	.map_err(RewardsError::from)?;
-	let vault_address = finalized
-		.as_ref()
-		.and_then(|acc| decide::decode_escrow(&acc.data))
-		.map(|decoded| decoded.vault);
-	let payout_index = u16::try_from(payout.payout_index).unwrap_or(u16::MAX);
-	let mut outcome = decide::decide_release(&decide::ReleaseInput {
-		expected,
-		stored_expiry,
-		finalized,
-		confirmed,
-		vault,
-		escrow_address,
-		index: payout_index,
-		recorded_released: u16::try_from(pool.payouts_released).unwrap_or(0),
-		now_unix: Utc::now().timestamp(),
-		signer_available: rewards.has_signers(),
-	});
-	// All chain/vault/bitmap preconditions passed; submit via Solana when custody signers are configured.
-	if matches!(
-		outcome,
-		ReleaseOutcome::Failed {
-			code: decide::ReleaseCode::SignerUnavailable,
-			retryable: true,
-		}
-	) && let (crate::gateway::Gateway::Solana(solana), Some(signers), Some(vault_addr)) =
-		(&rewards.gateway, rewards.signers(), vault_address)
-	{
-		outcome = solana
-			.submit_release(
-				escrow_address,
-				vault_addr,
-				recipient_address,
-				payout_index,
-				signers,
-			)
-			.await;
-	}
-	if matches!(
-		outcome,
-		ReleaseOutcome::AlreadyReleased | ReleaseOutcome::Released { .. }
-	) {
-		// Other indexes may have settled while the chain read was in flight.
-		lock_pool(connection, pool.chain_pool_id).await?;
-		let mut pool = RewardPoolRow::get(connection, payout.pool_id).await?;
-		pool.payouts_released += 1;
-		pool.updated_at = Utc::now();
-		pool.save(connection).await?;
-	}
-	finish(connection, &mut payout, &pool, outcome).await
 }
 
 /// Issues the text a wallet signs to link a payout address.
@@ -1746,10 +1600,17 @@ pub async fn list_payouts(
 		.order_by(|row| row.created_at.desc())
 		.all(connection)
 		.await?;
+	let now = Utc::now();
 	let mut views = Vec::with_capacity(payouts.len());
 	for payout in payouts {
 		let pool = RewardPoolRow::get(connection, payout.pool_id).await?;
-		views.push(payout_view(&payout, &pool));
+		let mut view = payout_view(&payout, &pool);
+		// The row says why it wasn't paid. Its winner needs to know that nobody
+		// is trying any more.
+		if release::is_over(&payout, &pool, now) {
+			view.status = RewardPayoutStatus::Expired;
+		}
+		views.push(view);
 	}
 	Ok(views)
 }
@@ -1764,75 +1625,6 @@ fn wallet_view(row: &PayoutWalletRow) -> PayoutWalletView {
 		label: row.label.clone(),
 		linked_at: row.linked_at,
 	}
-}
-
-enum ReleaseCodeHold {
-	Review,
-	Wallet,
-}
-
-async fn hold(
-	connection: &impl Connection,
-	payout: &mut RewardPayoutRow,
-	pool: &RewardPoolRow,
-	hold: ReleaseCodeHold,
-) -> Result<ReleaseReport, RewardsError> {
-	let (status, code) = match hold {
-		ReleaseCodeHold::Review => (
-			RewardPayoutStatus::HeldForReview,
-			decide::ReleaseCode::ReleaseRejected,
-		),
-		ReleaseCodeHold::Wallet => (
-			RewardPayoutStatus::AwaitingWallet,
-			decide::ReleaseCode::InvalidRecipient,
-		),
-	};
-	payout.status = name(&status);
-	payout.updated_at = Utc::now();
-	payout.save(connection).await?;
-	Ok(ReleaseReport {
-		payout: payout_view(payout, pool),
-		outcome: ReleaseOutcome::Failed {
-			code,
-			retryable: false,
-		},
-	})
-}
-
-async fn finish(
-	connection: &impl Connection,
-	payout: &mut RewardPayoutRow,
-	pool: &RewardPoolRow,
-	outcome: ReleaseOutcome,
-) -> Result<ReleaseReport, RewardsError> {
-	match &outcome {
-		ReleaseOutcome::Released { signature } => {
-			payout.status = name(&RewardPayoutStatus::Released);
-			payout.release_signature = Some(signature.clone());
-		}
-		ReleaseOutcome::AlreadyReleased => {
-			payout.status = name(&RewardPayoutStatus::Released);
-			payout.release_signature = None;
-		}
-		ReleaseOutcome::Failed {
-			retryable: true, ..
-		} => {
-			payout.status = name(&RewardPayoutStatus::Releasing);
-			payout.release_signature = None;
-		}
-		ReleaseOutcome::Failed {
-			retryable: false, ..
-		} => {
-			payout.status = name(&RewardPayoutStatus::Failed);
-			payout.release_signature = None;
-		}
-	}
-	payout.updated_at = Utc::now();
-	payout.save(connection).await?;
-	Ok(ReleaseReport {
-		payout: payout_view(payout, pool),
-		outcome,
-	})
 }
 
 impl From<crate::chain::ChainFailure> for RewardsError {

@@ -30,7 +30,7 @@ mod drafting;
 pub(crate) mod external;
 pub(crate) mod mcp;
 mod measurement;
-mod moderation;
+pub(crate) mod moderation;
 pub(crate) mod receipts;
 mod review;
 mod rewards_ops;

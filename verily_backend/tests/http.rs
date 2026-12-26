@@ -330,10 +330,8 @@ fn only_reviewed_operations_are_served_from_outside_the_app() {
 		outside,
 		[
 			// verily_rewards
-			"accept_payout_review",
 			"create_wallet_link_challenge",
 			"link_payout_wallet",
-			"release_payout",
 			// leptoskit_rpc's own
 			"rpc.cancel_job",
 			"rpc.inbox",
