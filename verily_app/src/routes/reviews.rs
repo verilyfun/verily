@@ -73,7 +73,7 @@ impl ReviewQueue {
 		self.rows
 			.into_iter()
 			.map(|row| {
-				let state = self.inspections.signal(&row.id, || Inspection::Idle);
+				let state = self.inspections.signal(&row.id, Inspection::default);
 				(row, state)
 			})
 			.collect()
@@ -289,7 +289,7 @@ fn review_card(
 						MutateCallbacks::<ReviewAttempt, ReviewDecision, FnError>::new().on_error(
 							move |args| {
 								if args.error.message() == "reviewMediaUnavailable" {
-									inspection.set(Inspection::Failed);
+									inspection.set(Inspection::GONE);
 								}
 							},
 						),
@@ -370,6 +370,7 @@ mod tests {
 	use super::*;
 	use crate::model::ProofKind;
 	use crate::model::ProofMeasurement;
+	use crate::proof_media::Player;
 	use crate::proof_media::finish_inspection;
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::QueryClient;
@@ -389,7 +390,7 @@ mod tests {
 			let inspection = first.clone().cards()[0].1;
 			assert!(!inspection.get().permits(None, 99));
 			assert!(!inspection.get().permits(Some(100), 99));
-			inspection.set(Inspection::Viewed(100));
+			inspection.set(Inspection::seen(100));
 			assert!(first.clone().cards()[0].1.get().permits(Some(100), 99));
 			assert!(!inspection.get().permits(None, 99));
 			assert!(!inspection.get().permits(Some(101), 99));
@@ -402,14 +403,14 @@ mod tests {
 	#[test]
 	fn only_a_view_of_the_current_unexpired_link_allows_a_decision() {
 		for state in [
-			Inspection::Idle,
-			Inspection::Loading,
-			Inspection::AwaitingPlay,
-			Inspection::Failed,
+			Inspection::default(),
+			Player::Loading.into(),
+			Player::AwaitingPlay.into(),
+			Player::Failed.into(),
 		] {
 			assert!(!state.permits(Some(100), 99));
 		}
-		let viewed = Inspection::Viewed(100);
+		let viewed = Inspection::seen(100);
 		assert!(viewed.permits(Some(100), 99));
 		assert!(!viewed.permits(Some(100), 0));
 		assert!(!viewed.permits(None, 99));
@@ -434,21 +435,25 @@ mod tests {
 		render.cleanup();
 		mount();
 		for (reply, now, expected) in [
-			(Ok(false), 99, Inspection::Idle),
-			(Err(HostFault::Rejected), 99, Inspection::Failed),
-			(Err(HostFault::PluginMissing), 99, Inspection::Failed),
-			(Ok(true), 0, Inspection::Failed),
-			(Ok(true), 100, Inspection::Failed),
-			(Ok(true), 99, Inspection::Viewed(100)),
+			(Ok(false), 99, Inspection::default()),
+			(Err(HostFault::Rejected), 99, Player::Failed.into()),
+			(Err(HostFault::PluginMissing), 99, Player::Failed.into()),
+			(Ok(true), 0, Player::Failed.into()),
+			(Ok(true), 100, Player::Failed.into()),
+			(Ok(true), 99, Inspection::seen(100)),
 		] {
-			inspection.set(Inspection::Loading);
+			inspection.set(Player::Loading.into());
 			finish_inspection(inspection, mounted, reply, 100, now);
 			assert_eq!(inspection.get(), expected);
 		}
-		inspection.set(Inspection::Loading);
+		// Opening it again and leaving at once keeps the look they had.
+		inspection.set(Inspection::seen(100).with(Player::Loading));
+		finish_inspection(inspection, mounted, Ok(false), 100, 99);
+		assert_eq!(inspection.get(), Inspection::seen(100));
+		inspection.set(Player::Loading.into());
 		render.cleanup();
 		finish_inspection(inspection, mounted, Ok(true), 100, 99);
-		assert_eq!(inspection.get(), Inspection::Idle);
+		assert_eq!(inspection.get(), Inspection::default());
 	}
 
 	#[test]
@@ -458,15 +463,15 @@ mod tests {
 			let row = proof(ProofKind::Audio, true);
 			let first = ReviewQueue::new(vec![row.clone()]);
 			let old = first.clone().cards()[0].1;
-			old.set(Inspection::Loading);
-			assert_eq!(first.clone().cards()[0].1.get(), Inspection::Loading);
+			old.set(Player::Loading.into());
+			assert_eq!(first.clone().cards()[0].1.get(), Player::Loading.into());
 			drop(first);
 			let next = ReviewQueue::new(vec![row]);
 			let current = next.clone().cards()[0].1;
-			current.set(Inspection::Loading);
+			current.set(Player::Loading.into());
 			finish_inspection(old, mounted, Ok(true), 100, 99);
 			assert_eq!(old.try_get(), None);
-			assert_eq!(current.get(), Inspection::Loading);
+			assert_eq!(current.get(), Player::Loading.into());
 		});
 	}
 
@@ -521,7 +526,7 @@ mod tests {
 	}
 
 	fn card(kind: ProofKind, linked: bool) -> WidgetTester {
-		card_in_state(kind, linked, Inspection::Idle)
+		card_in_state(kind, linked, Inspection::default())
 	}
 
 	fn card_in_state(kind: ProofKind, linked: bool, state: Inspection) -> WidgetTester {
@@ -573,7 +578,7 @@ mod tests {
 			measured: Some(ProofMeasurement::VenueCode),
 			..proof(ProofKind::VenueCode, false)
 		};
-		let code = card_of(row, Inspection::Idle).tree();
+		let code = card_of(row, Inspection::default()).tree();
 		assert!(code.contains("What Verily measured"));
 		assert!(code.contains("The venue code was right."));
 		// A recording speaks for itself until the server measured something.
@@ -588,7 +593,7 @@ mod tests {
 			pays: Some("2.5 USDC".into()),
 			..proof(ProofKind::Presence, false)
 		};
-		let tester = card_of(row, Inspection::Idle);
+		let tester = card_of(row, Inspection::default());
 		for text in ["Sent 9 March 2025, 07:05 UTC", "Pays 2.5 USDC"] {
 			assert_eq!(tester.find_all(&Finder::text(text)).len(), 1, "{text}");
 		}
@@ -603,7 +608,7 @@ mod tests {
 			reason: "payout_review".into(),
 			..proof(ProofKind::Presence, false)
 		};
-		let tester = card_of(row, Inspection::Idle);
+		let tester = card_of(row, Inspection::default());
 		assert!(tester.tree().contains("Why it's here: Large reward"));
 		assert!(tester.tree().contains("This attempt is already verified."));
 		for (label, count) in [("Accept", 1), ("Reject", 0)] {
@@ -616,11 +621,11 @@ mod tests {
 
 	#[test]
 	fn media_decisions_appear_only_for_a_matching_viewed_link() {
-		let viewed = Inspection::Viewed(i64::MAX as u64);
+		let viewed = Inspection::seen(i64::MAX as u64);
 		for (linked, state, visible) in [
-			(true, Inspection::Loading, false),
-			(true, Inspection::Failed, false),
-			(true, Inspection::Viewed(1), false),
+			(true, Player::Loading.into(), false),
+			(true, Player::Failed.into(), false),
+			(true, Inspection::seen(1), false),
 			(false, viewed, false),
 			(true, viewed, true),
 		] {
@@ -739,7 +744,7 @@ mod tests {
 					owner.with(|| {
 						review_card(
 							proof(ProofKind::Presence, false),
-							RwSignal::new(Inspection::Idle),
+							RwSignal::new(Inspection::default()),
 							mounted_page("review.mounted"),
 							reload_queue(),
 							MutationScope::new(move |_| {
