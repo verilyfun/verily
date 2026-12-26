@@ -181,9 +181,11 @@ sequenceDiagram
   until `refund_after`, by both the server's date and the escrow's, whether or
   not the creator signed `EndEarly`. While the pool is funded, the escrow may
   end earlier than the server recorded, because the creator can end it on chain
-  alone, but never later: that would be another escrow. Once the server has
-  ended the pool, its `expires_at` is the server's own clock and is not compared
-  with the escrow's. Every other term must still match.
+  alone, but never later: that would be another escrow. The server
+  [notices that by itself](#looking-without-being-asked). Once the pool has
+  ended, its `expires_at` is when the server ended it, or the escrow's own end if
+  the creator was first, and is not compared with the escrow's any more. Every
+  other term must still match.
 - **Release is a durable, idempotent job.** Every try of a payout sends the
   same index, and an escrow pays an index once. That alone doesn't make a retry
   safe, because the creator may have opened the same escrow again. So a try
@@ -282,9 +284,11 @@ and so can an App or an agent update it. No payout can exist by then: only a poo
 that was funded gives them out, and such a pool never waits for an escrow again.
 
 Only a read of the chain unlocks a draft. Saving one never takes one, so it works
-while the chain is out of reach, and until someone has looked, an App still gets
-`reward_terms_locked`. A reward whose `expires_at` has passed can't be funded:
-`prepare_reward_funding` answers `poolEnded`, and the app asks for a later date.
+while the chain is out of reach, and until then an App still gets
+`reward_terms_locked`. If the creator never opens the draft again, the server
+[looks by itself](#looking-without-being-asked). A reward whose `expires_at` has
+passed can't be funded: `prepare_reward_funding` answers `poolEnded`, and the app
+asks for a later date.
 
 **An escrow that doesn't match gives its money back.** `confirm_reward_funding`
 refuses it, so nobody ever earns anything from it, and the pool keeps waiting.
@@ -334,8 +338,9 @@ that nothing was signed, and shows what is true now.
 
 Between that answer and the approval in the wallet, the reward can still be
 funded. The creator then ends an escrow that has just started to count. Nothing
-stored says so, and the escrow's own dates decide, as for any end that Verily
-didn't record.
+stored says so until the server [looks by itself](#looking-without-being-asked),
+as for any end that was signed without Verily. Until then the escrow's own dates
+decide what the program still pays.
 
 An escrow has the same address on every Solana network, so its absence counts
 only on the network the pool was prepared for. A server set to another cluster
@@ -383,10 +388,10 @@ A refused read changes nothing, and its code says why:
   bitmap.
 
 - **The escrow's dates decide, not the stored ones.** They differ when the
-  creator ended the escrow on chain without the server (the escrow is earlier)
-  and when the server ended the pool and the creator never signed (the escrow
-  is later). The close is offered from the escrow's own `refund_after`, by the
-  cluster's own clock, read in the same request.
+  creator ended the escrow on chain and the server hasn't noticed yet (the
+  escrow is earlier) and when the server ended the pool and the creator never
+  signed (the escrow is later). The close is offered from the escrow's own
+  `refund_after`, by the cluster's own clock, read in the same request.
 - **An end that was never signed can be asked for again.** The pool is `ended`
   from the first call, so later proof earns nothing either way, but the money
   comes back only after the escrow's own dates. `end_reward_early` returns the
@@ -433,6 +438,42 @@ If the creator closes on chain without asking the server first, the final bitmap
 is gone. A payout for which a release was signed then keeps its status until the
 payout job has found out from the signature whether it paid. Any other payout
 that isn't settled expires, because nothing was sent for it.
+
+### Looking without being asked
+
+A creator can end or close an escrow without Verily, or sign for one and never
+open the app again. So once a minute the server looks at the chain for the pools
+that could have changed that way, and records only what is certain:
+
+| Pool              | What the chain showed at `finalized`             | Stored change                             |
+| ----------------- | ------------------------------------------------ | ----------------------------------------- |
+| `funded`          | The escrow ends earlier than the pool            | `ended`, with the escrow's dates          |
+| `funded`          | No escrow, when the program could have closed it | `ended` now, and nothing more is reserved |
+| `awaitingFunding` | What `confirm_reward_funding` acts on            | The same: `funded`, or a `draft` again    |
+| Any               | Anything else                                    | None                                      |
+
+- **The rules are those of the creator's own requests**: the same reads, the
+  same proof that an escrow is gone, and the same row locks. So it doesn't matter
+  who is first, the app, this job or the same job on another server. No lock is
+  held while the chain is read.
+- **It settles no payout.** One that is reserved stays reserved, and after an
+  early end the program pays it until the refund date. When the escrow is gone,
+  only `confirm_reward_close` closes the pool and settles what is left. The
+  payout job still finds out what became of a release that was signed before.
+- **A look is one request for one pool**, and a second one when no escrow is
+  there. One run looks at no more than 50 pools, starting with those
+  that have waited longest, and at none twice within five minutes. So up to 300
+  pools are each seen about every six minutes, 1,000 about every 20, and the chain
+  gets at most 100 requests a minute. An escrow that never matches waits its turn
+  like the others.
+- **The app goes first.** A pool is left alone for two minutes after its creator
+  asked for the transaction.
+- **When the chain doesn't answer, the run stops.** The next one starts with the
+  pools it didn't get to. The one it stopped at has had its turn and goes to the
+  back, so a pool that can never be read doesn't hold up the others. A server
+  whose rewards are off, or that hasn't verified its network, asks nothing.
+
+Until it has looked, a reward that ended on chain is still offered.
 
 ## Server gateway
 
@@ -589,7 +630,9 @@ enabling it is a reviewed, deliberate deployment change, not a default.
   - by that slot's own clock the program could have allowed the close: the
     refund delay has passed since the server saw the escrow funded (or since
     its own end, if that was sooner), or every index was reserved. This is what
-    catches a node that is behind, or that lost the account.
+    catches a node that is behind, or that lost the account;
+  - a second read, at `confirmed`, finds nothing there either. What follows from
+    a close can't be undone, so one answer that misses the account isn't enough.
 - Custom error codes are attributed through the logs: the escrow's codes
   overlap SPL Token's, so a code counts as the escrow's only when the
   innermost failing program in the logs is the escrow program. A refused
