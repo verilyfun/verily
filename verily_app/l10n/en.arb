@@ -37,6 +37,15 @@
   "@copyFailed": {
     "description": "Shown beside a copy button when the clipboard refused the text."
   },
+  "copyLinkFailed": "That didn't copy. The link is {link}",
+  "@copyLinkFailed": {
+    "description": "Shown beside a button that copies a link when the clipboard refused it. No full stop, because it would look like part of the link.",
+    "placeholders": {
+      "link": {
+        "type": "String"
+      }
+    }
+  },
   "errorNotFound": "It may have been removed.",
   "@errorNotFound": {
     "description": "Shown when an action, App, or link no longer exists."
@@ -3056,6 +3065,10 @@
   "actionCreatorEdit": "Edit",
   "@actionCreatorEdit": {
     "description": "Opens the action editor."
+  },
+  "actionCreatorCopyLink": "Copy link",
+  "@actionCreatorCopyLink": {
+    "description": "Creator panel: copies the address of the action's page, to send to people."
   },
   "actionCreatorShowVenueCode": "Show venue code",
   "@actionCreatorShowVenueCode": {
