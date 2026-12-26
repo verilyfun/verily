@@ -12,10 +12,12 @@ use chrono::{DateTime, Duration, Utc};
 use leptoskit_db::Db;
 use leptoskit_db::Id;
 use leptoskit_db::PoolOptions;
+use leptoskit_db::Tx;
 use leptoskit_db::testing;
 use solana_kit_associated_token_account::TOKEN_PROGRAM;
 use solana_kit_core::Address;
 use solana_kit_core::crypto::Keypair;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 use verily_rewards::chain::associated_token_address;
 use verily_rewards::config::DEVNET_USDC_MINT;
@@ -1263,110 +1265,176 @@ async fn ended_on_chain(db: &Db, rewards: &Rewards, pool: &Funded) -> DateTime<U
 	end
 }
 
-/// Looks at the chain while `transaction` holds the pool, and commits it.
-async fn look_after(db: &Db, rewards: &Rewards, transaction: leptoskit_db::Tx) {
+/// When another operation commits, seen from a look at the same pool.
+#[derive(Clone, Copy, Debug)]
+enum Commits {
+	/// The look waits for the pool, and reads the chain and the row afterwards.
+	BeforeTheRead,
+	/// The look has the chain's answer, and has stored nothing yet.
+	AfterTheRead,
+}
+
+const COMMITS: [Commits; 2] = [Commits::BeforeTheRead, Commits::AfterTheRead];
+
+/// Looks at the chain, and runs `operation` in a transaction of its own that
+/// commits when `commits` says.
+async fn look_around<T>(
+	db: &Db,
+	rewards: &Rewards,
+	commits: Commits,
+	operation: impl AsyncFnOnce(&Tx) -> T,
+) -> T {
 	let look = watch_escrows(db, rewards);
 	tokio::pin!(look);
-	assert!(
-		tokio::time::timeout(StdDuration::from_millis(200), &mut look)
-			.await
-			.is_err(),
-		"the look waits while another operation holds the pool"
-	);
+	let (answer, answered) = oneshot::channel();
+	if matches!(commits, Commits::AfterTheRead) {
+		let Gateway::Planted(chain) = &rewards.gateway else {
+			panic!("the test gateway is planted");
+		};
+		let (read, has_read) = oneshot::channel();
+		chain.before_next_answer(async move {
+			read.send(()).expect("the test waits for the read");
+			answered.await.expect("the operation commits");
+		});
+		tokio::select! {
+			_ = &mut look => panic!("the look is over before anything else happened"),
+			read = has_read => read.expect("the look reads the chain"),
+		}
+	}
+	let transaction = db.begin().await.expect("the operation's transaction");
+	let done = operation(&transaction).await;
+	if matches!(commits, Commits::BeforeTheRead) {
+		assert!(
+			tokio::time::timeout(StdDuration::from_millis(200), &mut look)
+				.await
+				.is_err(),
+			"the look waits while another operation holds the pool"
+		);
+	}
 	transaction.commit().await.expect("the operation commits");
+	// Nobody waits for this if the look hasn't read the chain.
+	let _ = answer.send(());
 	assert_eq!(look.await.expect("the look"), 1);
+	done
 }
 
 /// An end found on chain keeps the index a reservation takes meanwhile.
 async fn an_end_on_chain_waits_for_the_reservation(db: Db) {
-	let rewards = rewards();
-	let pool = funded(&db, 4, 4).await;
-	let end = ended_on_chain(&db, &rewards, &pool).await;
-	only_due(&db, &pool).await;
-	let transaction = db.begin().await.expect("the reservation's transaction");
-	reserve_payout(
-		&transaction,
-		&rewards,
-		pool.chain_pool_id,
-		Uuid::new_v4(),
-		Uuid::new_v4(),
-		Utc::now(),
-	)
-	.await
-	.expect("the reservation");
-	look_after(&db, &rewards, transaction).await;
-	let row = pool_row(&db, pool.pool_id).await;
-	assert_eq!((row.status.as_str(), row.payouts_reserved), ("ended", 1));
-	assert_eq!(row.expires_at, end);
-	assert_eq!(payouts(&db, pool.pool_id).await[0].status, "awaitingWallet");
+	for commits in COMMITS {
+		let rewards = rewards();
+		let pool = funded(&db, 4, 4).await;
+		let end = ended_on_chain(&db, &rewards, &pool).await;
+		only_due(&db, &pool).await;
+		look_around(&db, &rewards, commits, async |tx| {
+			reserve_payout(
+				tx,
+				&rewards,
+				pool.chain_pool_id,
+				Uuid::new_v4(),
+				Uuid::new_v4(),
+				Utc::now(),
+			)
+			.await
+			.expect("the reservation");
+		})
+		.await;
+		let row = pool_row(&db, pool.pool_id).await;
+		assert_eq!(
+			(row.status.as_str(), row.payouts_reserved),
+			("ended", 1),
+			"{commits:?}"
+		);
+		assert_eq!(row.expires_at, end);
+		assert_eq!(payouts(&db, pool.pool_id).await[0].status, "awaitingWallet");
+	}
 }
 
 /// The creator ends or closes the reward in the app while the server looks.
 /// What the app stored stays.
 async fn a_look_leaves_what_the_creator_did_meanwhile(db: Db) {
-	let rewards = rewards();
-	let pool = funded(&db, 4, 4).await;
-	ended_on_chain(&db, &rewards, &pool).await;
-	only_due(&db, &pool).await;
-	let transaction = db.begin().await.expect("the end's transaction");
-	let plan = end_early(&transaction, &rewards, pool.creator, pool.action)
-		.await
-		.expect("the end");
-	look_after(&db, &rewards, transaction).await;
-	let row = pool_row(&db, pool.pool_id).await;
-	assert_eq!(row.status, "ended");
-	assert_eq!(
-		row.expires_at.timestamp_micros(),
-		plan.expires_at.timestamp_micros()
-	);
+	for commits in COMMITS {
+		let rewards = rewards();
+		let pool = funded(&db, 4, 4).await;
+		let running = pool_row(&db, pool.pool_id).await;
+		let end = ended_on_chain(&db, &rewards, &pool).await;
+		only_due(&db, &pool).await;
+		let plan = look_around(&db, &rewards, commits, async |tx| {
+			// A node that is behind answers the app, so it stores another end than
+			// the one the look has found.
+			open_on_chain(&rewards, &running);
+			let plan = end_early(tx, &rewards, pool.creator, pool.action)
+				.await
+				.expect("the end");
+			ended_on_chain(&db, &rewards, &pool).await;
+			plan
+		})
+		.await;
+		assert!(plan.expires_at > end);
+		let row = pool_row(&db, pool.pool_id).await;
+		assert_eq!(row.status, "ended");
+		assert_eq!(
+			row.expires_at.timestamp_micros(),
+			plan.expires_at.timestamp_micros(),
+			"{commits:?}"
+		);
 
-	let rewards = self::rewards();
-	closed_on_chain(&rewards);
-	let pool = funded(&db, 4, 4).await;
-	reserve(&db, &rewards, &pool, Uuid::new_v4(), Uuid::new_v4())
-		.await
-		.expect("the reservation");
-	only_due(&db, &pool).await;
-	let transaction = db.begin().await.expect("the close's transaction");
-	confirm_close(&transaction, &rewards, pool.creator, pool.action)
-		.await
-		.expect("the close");
-	let closed = RewardPoolRow::get(&transaction, pool.pool_id)
-		.await
-		.expect("the closed pool");
-	look_after(&db, &rewards, transaction).await;
-	let mut row = pool_row(&db, pool.pool_id).await;
-	assert_eq!(row.status, "closed");
-	row.chain_looked_at = None;
-	assert!(row == closed, "the close is kept whole");
-	assert_eq!(payouts(&db, pool.pool_id).await[0].status, "expired");
+		let rewards = self::rewards();
+		closed_on_chain(&rewards);
+		let pool = funded(&db, 4, 4).await;
+		reserve(&db, &rewards, &pool, Uuid::new_v4(), Uuid::new_v4())
+			.await
+			.expect("the reservation");
+		only_due(&db, &pool).await;
+		let mut closed = look_around(&db, &rewards, commits, async |tx| {
+			confirm_close(tx, &rewards, pool.creator, pool.action)
+				.await
+				.expect("the close");
+			RewardPoolRow::get(tx, pool.pool_id)
+				.await
+				.expect("the closed pool")
+		})
+		.await;
+		let mut row = pool_row(&db, pool.pool_id).await;
+		assert_eq!(row.status, "closed", "{commits:?}");
+		row.chain_looked_at = None;
+		closed.chain_looked_at = None;
+		assert!(row == closed, "the close is kept whole");
+		assert_eq!(payouts(&db, pool.pool_id).await[0].status, "expired");
+	}
 }
 
 /// The creator's app and the server find the same funding. The app's answer and
 /// what was reserved since stay.
 async fn a_look_keeps_the_funding_the_app_confirmed(db: Db) {
-	let rewards = rewards();
-	let pool = unfunded(&db, "awaitingFunding").await;
-	open_on_chain(&rewards, &pool_row(&db, pool.pool_id).await);
-	only_due(&db, &pool).await;
-	let transaction = db.begin().await.expect("the app's transaction");
-	confirm_funding(&transaction, &rewards, pool.creator, pool.action, "app")
-		.await
-		.expect("the app's check");
-	reserve_payout(
-		&transaction,
-		&rewards,
-		pool.chain_pool_id,
-		Uuid::new_v4(),
-		Uuid::new_v4(),
-		Utc::now(),
-	)
-	.await
-	.expect("the reservation");
-	look_after(&db, &rewards, transaction).await;
-	let row = pool_row(&db, pool.pool_id).await;
-	assert_eq!((row.status.as_str(), row.payouts_reserved), ("funded", 1));
-	assert_eq!(row.funding_signature.as_deref(), Some("app"));
+	for commits in COMMITS {
+		let rewards = rewards();
+		let pool = unfunded(&db, "awaitingFunding").await;
+		open_on_chain(&rewards, &pool_row(&db, pool.pool_id).await);
+		only_due(&db, &pool).await;
+		look_around(&db, &rewards, commits, async |tx| {
+			confirm_funding(tx, &rewards, pool.creator, pool.action, "app")
+				.await
+				.expect("the app's check");
+			reserve_payout(
+				tx,
+				&rewards,
+				pool.chain_pool_id,
+				Uuid::new_v4(),
+				Uuid::new_v4(),
+				Utc::now(),
+			)
+			.await
+			.expect("the reservation");
+		})
+		.await;
+		let row = pool_row(&db, pool.pool_id).await;
+		assert_eq!(
+			(row.status.as_str(), row.payouts_reserved),
+			("funded", 1),
+			"{commits:?}"
+		);
+		assert_eq!(row.funding_signature.as_deref(), Some("app"));
+	}
 }
 
 /// Two servers look at once.
