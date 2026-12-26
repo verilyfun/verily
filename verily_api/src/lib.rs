@@ -1380,6 +1380,11 @@ pub struct AppealItem {
 	pub reason: String,
 	pub status: AppealStatus,
 	pub resolution_note: Option<String>,
+	/// Whether accepting it is known to be refused, so that all the caller can do
+	/// is reject it. Only said of an appeal that waits for their answer, where
+	/// accepting can still be refused for a reason found later.
+	#[serde(default)]
+	pub accept_blocked: bool,
 }
 
 /// Why someone reported something. These are labels for a person to triage,
@@ -1564,6 +1569,9 @@ pub struct VerilyAppDeliveryRow {
 	pub status: String,
 	pub attempts: i64,
 	pub last_status_code: Option<i64>,
+	/// When it was first due. An older server doesn't say.
+	#[serde(default)]
+	pub created_at_unix: Option<i64>,
 }
 
 /// What a partner's request asks for.
