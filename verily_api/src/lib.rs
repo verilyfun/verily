@@ -1310,7 +1310,8 @@ pub enum RewardEscrowStage {
 	/// Nothing is locked: the action has no reward, or one that still waits for
 	/// its funding.
 	NotFunded,
-	/// People can still earn it. `end_reward_early` is possible.
+	/// It hasn't ended, so people can still earn it, and `end_reward_early` is
+	/// possible. For a mismatch, `end_mismatched_escrow` is.
 	Running,
 	/// The reward ended here, and the escrow has not: the creator's wallet has
 	/// not signed that. `end_reward_early` returns the transaction again.
@@ -1346,6 +1347,20 @@ pub struct RewardEscrowView {
 	pub returnable_from_unix: Option<i64>,
 	/// The wallet that funded the escrow. Only it can end or close it.
 	pub creator_wallet: Option<String>,
+	/// Set when the escrow can't fund the reward, so nobody earns anything from
+	/// it. The draft waits until the money is out of it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mismatch: Option<RewardEscrowMismatch>,
+}
+
+/// What the draft can't say about an escrow that doesn't match it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RewardEscrowMismatch {
+	/// It holds another token than the reward pays, which Verily can't name. The
+	/// amounts then have no label.
+	pub other_token: bool,
+	/// Days from the escrow's end until the money can be taken back.
+	pub refund_delay_days: i64,
 }
 
 /// Chain funding parameters returned for wallet signing.
