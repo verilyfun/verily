@@ -108,10 +108,12 @@ Each kind you choose opens its own fields further down, under a heading such as
   the proof has to pass, in 10 to 2,000 characters. Participants don't see it,
   so put everything they need in **What people do for it**. A hidden rule only
   gets honest people rejected.
-- **Quick check** looks for a hand gesture, a thing, or a sound. Verily checks
-  this on its server after the proof is sent, and nothing guides people while
-  they capture. So tell them exactly what to show in **What people do for it**.
-  With a quick check, **What Verily should check** is optional.
+- **Quick check** looks for a hand gesture, a thing, or a sound. People read
+  what it looks for before they start, such as a thumbs-up, so don't pick the
+  answer to a riddle. Verily checks this on its server after the proof is sent,
+  and nothing guides people while they capture. So say in **What people do for
+  it** how to show it, for example close to the camera. With a quick check,
+  **What Verily should check** is optional.
 - **Shortest (seconds)** and **Longest (seconds)** set the length of a
   recording, from 3 to 300. The app stops a recording just before the longest
   length. It doesn't send one that's too short, so people have to make it again.
@@ -430,13 +432,17 @@ settle goes to Verily's reviewers, and larger rewards wait for one of them too.
 **You decide appeals.** Someone whose proof was rejected can appeal once. Open
 **Create**, then **Open appeals**:
 
-1. Read what they wrote. You see the action and their words, not their proof.
-2. Write **Your answer**. It's required, and they'll see it.
-3. Select **Accept** to count the proof as verified, or **Reject** to keep the
+1. Read what they wrote, and what the proof had to show.
+2. Look at every rejected photo, video, or recording. **Accept** and **Reject**
+   stay off until you have. The links work for five minutes, and **Reload
+   proof** gets new ones.
+3. Write **Your answer**. It's required, and they'll see it.
+4. Select **Accept** to count the proof as verified, or **Reject** to keep the
    decision.
 
 Answer quickly. If you accept, their reward is paid only while a payout is left
-and the refund date hasn't passed.
+and the refund date hasn't passed. After 30 days the proof is deleted, and then
+you can only reject.
 
 You can only overturn a judgment about what a photo, video, or recording shows.
 You can't overturn a check-in from outside the radius, a failed check of the
