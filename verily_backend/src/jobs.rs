@@ -376,24 +376,32 @@ pub(crate) async fn line_up_recordings(cx: &rpc::JobCx) -> rpc::Result<()> {
 	Ok(())
 }
 
-/// Starts the recovery sweep, unless the last one still waits or runs. When
-/// the verification service hangs, a sweep can take hours. Ticks would pile up
-/// behind it, and a worker that finds nothing else among the 32 jobs it looks
-/// at would do no other work.
+/// Enqueues `job`, unless one of its kind is already in one of these `states`.
+///
+/// Work on a clock that can wait for somebody else's server starts through
+/// this. While that server hangs, its ticks would pile up, and a worker that
+/// finds nothing else among the 32 jobs it looks at would do no other work.
+async fn enqueue_unless<J: Job>(cx: &rpc::JobCx, job: J, states: &[JobState]) -> rpc::Result<()> {
+	let found = JobRow::query()
+		.filter(|row| row.name.eq(J::NAME) & row.state.in_list(states.iter().copied()))
+		.exists(&cx.db().system("look for a job of the same kind"))
+		.await?;
+	if !found {
+		cx.enqueue(job).await?;
+	}
+	Ok(())
+}
+
+/// Starts the recovery sweep, unless the last one still waits or runs.
 #[rpc::cron("*/5 * * * *")]
 #[rpc::job]
 pub(crate) async fn start_recheck(cx: &rpc::JobCx) -> rpc::Result<()> {
-	let unfinished = JobRow::query()
-		.filter(|row| {
-			row.name.eq(RecheckRecordings::NAME)
-				& (row.state.eq(JobState::Pending) | row.state.eq(JobState::Running))
-		})
-		.exists(&cx.db().system("start the recovery sweep"))
-		.await?;
-	if !unfinished {
-		cx.enqueue(RecheckRecordings {}).await?;
-	}
-	Ok(())
+	enqueue_unless(
+		cx,
+		RecheckRecordings {},
+		&[JobState::Pending, JobState::Running],
+	)
+	.await
 }
 
 /// The recovery sweep. It runs in line with the other recordings, so that no
@@ -1156,8 +1164,15 @@ fn log_release(report: &ReleaseReport) {
 	}
 }
 
-/// Starts a pass over the due payouts every minute.
+/// Starts a pass over the due payouts every minute, unless one still waits
+/// behind the [`PAYOUT_PASSES`] that run.
 #[rpc::cron("* * * * *")]
+#[rpc::job]
+pub(crate) async fn start_payouts(cx: &rpc::JobCx) -> rpc::Result<()> {
+	enqueue_unless(cx, SendPayouts {}, &[JobState::Pending]).await
+}
+
+/// One pass over the due payouts.
 #[rpc::job(queue = "payouts", retries = 0)]
 pub(crate) async fn send_payouts(cx: &rpc::JobCx) -> rpc::Result<()> {
 	if let Some(backend) = cx.state::<BackendHandle>() {
@@ -1686,6 +1701,7 @@ pub fn link_jobs() {
 	let _ = line_up_recordings;
 	let _ = start_recheck;
 	let _ = recheck_recordings;
+	let _ = start_payouts;
 	let _ = send_payouts;
 	let _ = expire_requests;
 	let _ = crate::events::send_events;
@@ -2065,44 +2081,56 @@ mod tests {
 			.unwrap()
 	}
 
-	/// A service that hangs holds both places for hours. The sweeps that start
-	/// meanwhile must not become a line of their own.
-	#[tokio::test]
-	async fn recovery_sweeps_never_pile_up_behind_slow_checks() {
-		let (db, ..) = seeded("recovery sweeps").await;
-		let db = db.system("recovery sweeps in a test");
-		let cx = rpc::JobCx::new(db.clone(), rpc::Identity::anonymous(), "tick".into(), 1);
-		let sweeps = async || {
-			JobRow::query()
-				.filter(|row| row.name.eq(RecheckRecordings::NAME))
+	/// Forty ticks, and then as many again while what they started runs.
+	/// Returns how many jobs named `name` there are after each.
+	async fn ticks(
+		cx: &rpc::JobCx,
+		name: &str,
+		tick: impl AsyncFn(&rpc::JobCx) -> rpc::Result<()>,
+	) -> [u64; 2] {
+		let db = cx.db().system("start work on a clock in a test");
+		let mut counts = [0; 2];
+		for count in &mut counts {
+			for _ in 0..40 {
+				tick(cx).await.unwrap();
+			}
+			*count = JobRow::query()
+				.filter(|row| row.name.eq(name))
 				.count(&db)
 				.await
-				.unwrap()
-		};
-		let become_all = async |name: &str, state: &str| {
-			let update = format!("UPDATE rpc_jobs SET state = '{state}' WHERE name = '{name}'");
-			let update = Statement::new(update, Vec::<Value>::new());
-			assert_ne!(db.execute(update).await.unwrap(), 0);
-		};
+				.unwrap();
+			become_all(&db, name, "running").await;
+		}
+		counts
+	}
+
+	async fn become_all(db: &Db, name: &str, state: &str) {
+		let update = format!("UPDATE rpc_jobs SET state = '{state}' WHERE name = '{name}'");
+		let update = Statement::new(update, Vec::<Value>::new());
+		assert_ne!(db.execute(update).await.unwrap(), 0);
+	}
+
+	/// A server that hangs holds every place for hours. What the clock starts
+	/// meanwhile must not become a line of its own.
+	#[tokio::test]
+	async fn work_on_a_clock_never_piles_up_behind_a_server_that_hangs() {
+		let (db, ..) = seeded("work on a clock").await;
+		let cx = rpc::JobCx::new(db.clone(), rpc::Identity::anonymous(), "tick".into(), 1);
 		for _ in 0..RECORDINGS_AT_ONCE {
 			let job_id = Id::new();
 			cx.enqueue(CheckRecording { job_id }).await.unwrap();
 		}
-		become_all(CheckRecording::NAME, "running").await;
-		for state in ["pending", "running"] {
-			for _ in 0..40 {
-				start_recheck(&cx).await.unwrap();
-				become_all(RecheckRecordings::NAME, state).await;
-			}
-			assert_eq!(sweeps().await, 1, "{state}");
-		}
+		become_all(&db, CheckRecording::NAME, "running").await;
+		let recheck = RecheckRecordings::NAME;
+		assert_eq!(ticks(&cx, recheck, start_recheck).await, [1, 1]);
 		// The next one starts once it has ended, however it did.
 		for (count, state) in (2..).zip(["done", "failed"]) {
-			become_all(RecheckRecordings::NAME, state).await;
-			start_recheck(&cx).await.unwrap();
-			start_recheck(&cx).await.unwrap();
-			assert_eq!(sweeps().await, count);
+			become_all(&db, recheck, state).await;
+			assert_eq!(ticks(&cx, recheck, start_recheck).await, [count; 2]);
 		}
+		// The second pass over the payouts takes over from the first.
+		let payouts = SendPayouts::NAME;
+		assert_eq!(ticks(&cx, payouts, start_payouts).await, [1, 2]);
 	}
 
 	/// However many recordings wait, a worker still finds the work behind them.
