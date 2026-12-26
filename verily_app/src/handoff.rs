@@ -1,6 +1,8 @@
 //! The way to the Verily app on a phone, for what no other build can do:
 //! capture proof live, and confirm what an agent prepared.
 
+#[cfg(not(test))]
+use leptoskit::auth::client::go_to;
 use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
@@ -16,6 +18,8 @@ use crate::model::AttemptOutcome;
 use crate::model::AttemptRow;
 use crate::model::AttemptStatus;
 use crate::ops::ListMyAttempts;
+#[cfg(test)]
+use crate::partner_test::go_to;
 use crate::routes::Action;
 use crate::routes::Navigation;
 use crate::routes::Route;
@@ -163,15 +167,32 @@ fn app_link(route: &Route) -> String {
 
 /// Opens `link` in the app, from the browser of the same phone.
 pub(crate) fn open_app(link: String) -> Element {
-	chrome::Primary(
-		use_l10n().approve_open_app(),
-		move || {
-			// Without the app the browser says so itself, or does nothing.
-			let _ = leptoskit::auth::client::go_to(&link);
-		},
-		false,
-		931,
-	)
+	chrome::Primary(use_l10n().approve_open_app(), follow(link), false, 931)
+}
+
+/// Offers `route` in the installed app above a form that works in the browser
+/// too. Most people who follow a link don't have the app, so the offer stays
+/// quieter than the form.
+pub(crate) fn offer_app(route: &Route) -> Option<Element> {
+	let l10n = use_l10n();
+	(device() == Device::Browser).then(|| {
+		View()
+			.class("w-full gap-2 sm:hidden")
+			.child(chrome::Muted(l10n.sign_in_have_app()))
+			.child(chrome::Quiet(
+				l10n.approve_open_app(),
+				follow(app_link(route)),
+				false,
+				933,
+			))
+	})
+}
+
+fn follow(link: String) -> impl Fn() + Send + Sync + 'static {
+	move || {
+		// Without the app the browser says so itself, or does nothing.
+		let _ = go_to(&link);
+	}
 }
 
 /// A code that opens `address` on the phone that scans it, and what to do with

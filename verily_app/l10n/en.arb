@@ -4236,6 +4236,10 @@
   "@signInEmailPrompt": {
     "description": "Explains that the same email code works for a first visit and a return visit."
   },
+  "signInHaveApp": "Have the Verily app on this phone? Open this page there.",
+  "@signInHaveApp": {
+    "description": "Above the sign-in form in a phone's browser, when the page is an action or a request. The button approveOpenApp is under it."
+  },
   "signInEmailSignUpTitle": "Sign up with email",
   "@signInEmailSignUpTitle": {
     "description": "Heading of the email form that starts a new account."

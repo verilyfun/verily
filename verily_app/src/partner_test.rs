@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 
+use leptoskit::auth::ErrorResponse;
 use leptoskit::native::reactive::defer_regions_scope;
 use leptoskit::native::{NativeEvent, Role};
 use leptoskit::prelude::Element;
@@ -19,6 +20,7 @@ use crate::{Navigation, Route};
 thread_local! {
 	static ORIGIN: Cell<Option<&'static str>> = const { Cell::new(None) };
 	static COPIED: RefCell<Option<String>> = const { RefCell::new(None) };
+	static WENT_TO: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Serves this thread's pages from `origin`. Until then they have no address,
@@ -40,6 +42,17 @@ pub(crate) async fn write_clipboard(text: String) -> bool {
 /// What this thread's page tried to copy last.
 pub(crate) fn copied() -> Option<String> {
 	COPIED.take()
+}
+
+/// A test has no browser to send, so this fails. It only remembers the address.
+pub(crate) fn go_to(address: &str) -> Result<(), ErrorResponse> {
+	WENT_TO.set(Some(address.to_owned()));
+	leptoskit::auth::client::go_to(address)
+}
+
+/// Where this thread's page tried to send the person last.
+pub(crate) fn went_to() -> Option<String> {
+	WENT_TO.take()
 }
 
 pub(crate) fn button(name: &str) -> Finder {
