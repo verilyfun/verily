@@ -45,6 +45,9 @@ use crate::schema::VerilyAppRedirectUriRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 
+/// The longest slug, as the table limits it.
+const SLUG_LENGTH: usize = 64;
+
 pub(crate) async fn active_owner(
 	connection: &impl Read,
 	owner: Id<AuthAccount>,
@@ -90,6 +93,9 @@ pub async fn list_my_apps(cx: &rpc::QueryCx) -> rpc::Result<Vec<VerilyAppDto>> {
 
 /// Registers a new Verily App, generating a one-time API key (`vly_...`) and
 /// webhook HMAC secret. Only hashes are persisted for the API key.
+///
+/// `slug` is a wish that the caller derives from the name. One that is empty
+/// or taken never stops a registration.
 pub async fn create_app(
 	cx: &rpc::MutationCx,
 	name: String,
@@ -103,8 +109,7 @@ pub async fn create_app(
 	if name.is_empty()
 		|| name.chars().count() > 80
 		|| name.chars().any(unsafe_display_char)
-		|| slug.is_empty()
-		|| slug.len() > 64
+		|| slug.len() > SLUG_LENGTH
 	{
 		return Err(rpc::Error::invalid("invalidRequest"));
 	}
@@ -120,6 +125,19 @@ pub async fn create_app(
 	if let Some(url) = &webhook_url {
 		validate_outbound_url(url).map_err(|_| rpc::Error::invalid("invalidWebhookUrl"))?;
 	}
+
+	// Without this, a second press or a request sent again after a lost answer
+	// would make another App. The transaction is serializable, so two at once
+	// can't both pass.
+	if VerilyAppRow::query()
+		.filter(|r| r.owner_id.eq(owner) & r.name.eq(name.clone()) & r.active.eq(true))
+		.exists(cx.tx())
+		.await
+		.map_err(db)?
+	{
+		return Err(rpc::Error::conflict("duplicateAppName"));
+	}
+	let slug = free_slug(cx.tx(), slug).await?;
 
 	let master = &backend(cx.context())?.webhook_master;
 	let app_row = NewVerilyAppRow {
@@ -137,7 +155,12 @@ pub async fn create_app(
 	}
 	.insert(cx.tx())
 	.await
-	.map_err(db)?;
+	.map_err(|error| match error {
+		// Another registration took the slug since the look. Running again
+		// finds it taken and picks another.
+		DbError::Conflict { .. } => rpc::Error::Contended,
+		error => db(error),
+	})?;
 
 	let webhook_secret = master.derive(app_row.id, app_row.webhook_secret_version);
 	let (api_key_once, key_prefix, key_hash) = generate_api_key();
@@ -157,6 +180,24 @@ pub async fn create_app(
 		api_key_once,
 		webhook_secret_once: webhook_secret,
 	})
+}
+
+/// The wished slug, or one with a random ending if it is empty or taken.
+async fn free_slug(connection: &impl Read, wish: String) -> rpc::Result<String> {
+	if !wish.is_empty()
+		&& !VerilyAppRow::query()
+			.filter(|r| r.slug.eq(wish.clone()))
+			.exists(connection)
+			.await
+			.map_err(db)?
+	{
+		return Ok(wish);
+	}
+	let ending = hex_lower(&rand::random::<[u8; 4]>());
+	let room = SLUG_LENGTH - ending.len() - 1;
+	let stem = wish.get(..room).unwrap_or(&wish).trim_matches('-');
+	let stem = if stem.is_empty() { "app" } else { stem };
+	Ok(format!("{stem}-{ending}"))
 }
 
 /// Revocation is terminal. An edit can never write the active flag or signing secret.
