@@ -30,7 +30,6 @@ use verily_api::AttemptOpened;
 use verily_api::AttemptStatus;
 use verily_api::ProofKind;
 use verily_api::ProofMeasurement;
-use verily_api::ProofReason;
 use verily_api::VerilyAppCreated;
 use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::AppLinkCode;
@@ -43,7 +42,6 @@ use verily_app::ops::DecideAppLink;
 use verily_app::ops::DescribeAppLink;
 use verily_app::ops::GetAction;
 use verily_app::ops::ListMyApps;
-use verily_app::ops::ListMyAttempts;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::RemoveAppRedirectUri;
 use verily_app::ops::RequestAppVerification;
@@ -70,6 +68,7 @@ use verily_backend::schema::VerilyAppPullCheckRow;
 use verily_backend::schema::VerilyAppRedirectUriRow;
 use verily_backend::schema::VerilyAppRow;
 use verily_backend::serve::AbuseGate;
+use verily_verification::binding::sha256_hex;
 
 const URI: &str = "https://Partner.example:443/link?keep=%2f";
 
@@ -1048,10 +1047,6 @@ fn status(opened: &AttemptOpened) -> AppProofStatus {
 	}
 }
 
-fn confirmation(action: &str, user: &str, key: &str, verified: bool) -> Value {
-	json!({"actionId":action, "externalUserId":user, "idempotencyKey":key, "verified":verified})
-}
-
 async fn link(world: &World, person: &Person, app: &VerilyAppCreated, user: &str) -> String {
 	let mut body = grant(world, person, app).await;
 	body["externalUserId"] = json!(user);
@@ -1072,17 +1067,22 @@ async fn app_proof_requires_the_bound_partner_and_cannot_be_captured_or_self_rep
 		world.call(&walker.identity, status(&opened)).await.unwrap(),
 		Some(("hiker".into(), AppProofPhase::LinkFirst))
 	);
-	let body = confirmation(&action, "member", "walk-1", true);
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
-	);
+	// The App knows nobody by this subject.
+	let stranger = event("vls_ABCDEFGHIJKLMNOPQRSTUV");
+	let refused = read(
+		deliver(&world, &app, &stranger).await,
+		StatusCode::NOT_FOUND,
+	)
+	.await;
+	assert_eq!(refused["error"], "unknown_subject");
 	link(&world, &walker, &app, "member").await;
-	link(&world, &walker, &sibling, "member").await;
-	assert_eq!(
-		post(&world, &sibling, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
-	);
+	// The sibling knows the walker too, but the action isn't its own.
+	let subject = link(&world, &walker, &sibling, "member").await;
+	undecided(
+		deliver(&world, &sibling, &event(&subject)).await,
+		StatusCode::NOT_FOUND,
+	)
+	.await;
 	support::assert_invalid(
 		world
 			.call(
@@ -1209,17 +1209,18 @@ async fn confirmations_are_idempotent_and_never_transfer_to_another_participant(
 	let opened = begin(&world, &walker, &action).await;
 	let second = begin(&world, &other, &action).await;
 	assert_not_found(world.call(&other.identity, status(&opened)).await);
-	link(&world, &walker, &app, "member").await;
-	link(&world, &other, &app, "someone-else").await;
-	let body = confirmation(&action, "member", "walk-1", true);
+	let body = event(&link(&world, &walker, &app, "member").await);
+	let others = event(&link(&world, &other, &app, "someone-else").await);
 	let sys = world.db.system("check partner proof");
 	let complete = || CompleteAttempt {
 		attempt_id: opened.attempt_id.clone(),
 	};
-	let first = read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
-	let retry = read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
-	assert_eq!(first, retry);
-	assert_eq!(first["recorded"], true);
+	for status in ["accepted", "duplicate"] {
+		assert_eq!(
+			read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await,
+			json!({"eventId":"evt:walk-1","status":status,"attemptStatus":"verified"})
+		);
+	}
 	assert_eq!(
 		world
 			.call(&walker.identity, complete())
@@ -1235,15 +1236,11 @@ async fn confirmations_are_idempotent_and_never_transfer_to_another_participant(
 			AppProofPhase::Outcome(AttemptStatus::Verified)
 		))
 	);
-	for changed in [
-		confirmation(&action, "member", "walk-1", false),
-		confirmation(&action, "someone-else", "walk-1", true),
-		confirmation(&action, "member", "walk-2", true),
-	] {
-		assert_eq!(
-			post(&world, &app, CONFIRM, &changed).await.status(),
-			StatusCode::CONFLICT
-		);
+	let mut again = body.clone();
+	again["eventId"] = json!("evt:walk-2");
+	for (changed, error) in [(&others, "event_conflict"), (&again, "action_unavailable")] {
+		let refused = read(deliver(&world, &app, changed).await, StatusCode::CONFLICT).await;
+		assert_eq!(refused["error"], error);
 	}
 	assert_eq!(
 		world.call(&other.identity, status(&second)).await.unwrap(),
@@ -1270,24 +1267,6 @@ async fn confirmations_are_idempotent_and_never_transfer_to_another_participant(
 			.verifier_type,
 		"verily-app"
 	);
-	let rejection = confirmation(&action, "someone-else", "other-1", false);
-	read(
-		post(&world, &app, CONFIRM, &rejection).await,
-		StatusCode::OK,
-	)
-	.await;
-	assert_eq!(
-		world.call(&other.identity, status(&second)).await.unwrap(),
-		Some((
-			"hiker".into(),
-			AppProofPhase::Outcome(AttemptStatus::Rejected)
-		))
-	);
-	let refused = world
-		.call(&other.identity, ListMyAttempts {})
-		.await
-		.unwrap();
-	assert_eq!(refused[0].reason, Some(ProofReason::AppNotConfirmed));
 	assert_eq!(
 		ActionRow::query()
 			.one(&sys)
@@ -1355,10 +1334,10 @@ async fn a_confirmation_the_abuse_gate_holds_reaches_a_reviewer() {
 		let app = register(&world, &owner, "hiker").await;
 		let action = publish(&world, &app).await;
 		let opened = begin(&world, &walker, &action).await;
-		link(&world, &walker, &app, "member").await;
+		let body = event(&link(&world, &walker, &app, "member").await);
 		busy(&world, &walker, &action).await;
-		let body = confirmation(&action, "member", "walk-1", true);
-		read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
+		let held = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+		assert_eq!(held["attemptStatus"], "pendingReview");
 		let attempt = async || {
 			Attempt::get(
 				&world.db.system("read the held attempt"),
@@ -1400,60 +1379,6 @@ async fn a_confirmation_the_abuse_gate_holds_reaches_a_reviewer() {
 }
 
 #[tokio::test]
-async fn blocked_settlement_rolls_back_the_receipt_and_proof_so_the_partner_can_retry() {
-	let world = world().await;
-	let owner = world.person("owner@example.test").await;
-	let person = world.person("person@example.test").await;
-	let app = register(&world, &owner, "hiker").await;
-	let action = publish(&world, &app).await;
-	link(&world, &person, &app, "member").await;
-	let body = confirmation(&action, "member", "event", true);
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
-	);
-	let opened = begin(&world, &person, &action).await;
-	let sys = world.db.system("simulate held partner proof");
-	let mut hold = verily_backend::schema::NewModerationCaseRow {
-		reporter_id: owner.account(),
-		owner_id: None,
-		target_kind: "attempt".into(),
-		target_id: opened.attempt_id,
-		reason: "unsafe_location".into(),
-		holds_on_report: false,
-		status: "held".into(),
-		notes: None,
-		assigned_moderator_id: None,
-	}
-	.insert(&sys)
-	.await
-	.unwrap();
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::CONFLICT
-	);
-	assert!(!Evidence::query().exists(&sys).await.unwrap());
-	assert!(!EvidenceDecision::query().exists(&sys).await.unwrap());
-	assert!(
-		!VerilyAppConfirmationRow::query()
-			.exists(&sys)
-			.await
-			.unwrap()
-	);
-	hold.status = "cleared".into();
-	hold.save(&sys).await.unwrap();
-	read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
-	assert_eq!(
-		ActionRow::query()
-			.one(&sys)
-			.await
-			.unwrap()
-			.verified_completions,
-		1
-	);
-}
-
-#[tokio::test]
 async fn ambiguous_or_disabled_accounts_cannot_supply_partner_proof() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
@@ -1461,9 +1386,9 @@ async fn ambiguous_or_disabled_accounts_cannot_supply_partner_proof() {
 	let other = world.person("other@example.test").await;
 	let app = register(&world, &owner, "hiker").await;
 	let action = publish(&world, &app).await;
-	link(&world, &person, &app, "member").await;
+	let subject = link(&world, &person, &app, "member").await;
 	let opened = begin(&world, &person, &action).await;
-	let body = confirmation(&action, "member", "event", true);
+	let body = event(&subject);
 	for (account_id, external) in [(other.account(), "member"), (person.account(), "duplicate")] {
 		let mut extra = NewVerilyAppLinkRow {
 			app_id: Id::from_uuid(app.app.id.parse().unwrap()),
@@ -1478,10 +1403,7 @@ async fn ambiguous_or_disabled_accounts_cannot_supply_partner_proof() {
 			world.call(&person.identity, status(&opened)).await.unwrap(),
 			Some(("hiker".into(), AppProofPhase::LinkFirst))
 		);
-		assert_eq!(
-			post(&world, &app, CONFIRM, &body).await.status(),
-			StatusCode::NOT_FOUND
-		);
+		undecided(deliver(&world, &app, &body).await, StatusCode::NOT_FOUND).await;
 		extra.delete(&world.db).await.unwrap();
 	}
 	world
@@ -1489,10 +1411,7 @@ async fn ambiguous_or_disabled_accounts_cannot_supply_partner_proof() {
 		.disable(person.account(), &leptoskit_auth::RequestInfo::default())
 		.await
 		.unwrap();
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::FORBIDDEN
-	);
+	undecided(deliver(&world, &app, &body).await, StatusCode::FORBIDDEN).await;
 	assert!(
 		!VerilyAppConfirmationRow::query()
 			.exists(&world.db)
@@ -1509,10 +1428,10 @@ async fn a_replacement_link_cannot_replay_an_old_confirmation() {
 	let successor = world.person("successor@example.test").await;
 	let app = register(&world, &owner, "hiker").await;
 	let action = publish(&world, &app).await;
-	link(&world, &person, &app, "member").await;
+	let subject = link(&world, &person, &app, "member").await;
 	begin(&world, &person, &action).await;
-	let body = confirmation(&action, "member", "event", true);
-	read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
+	let body = event(&subject);
+	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
 	world
 		.call(
 			&person.identity,
@@ -1522,16 +1441,19 @@ async fn a_replacement_link_cannot_replay_an_old_confirmation() {
 		)
 		.await
 		.unwrap();
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
-	);
-	link(&world, &successor, &app, "member").await;
+	let unknown = read(deliver(&world, &app, &body).await, StatusCode::NOT_FOUND).await;
+	assert_eq!(unknown["error"], "unknown_subject");
+	let inherited = link(&world, &successor, &app, "member").await;
+	assert_ne!(inherited, subject);
 	let opened = begin(&world, &successor, &action).await;
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::CONFLICT
-	);
+	let unknown = read(deliver(&world, &app, &body).await, StatusCode::NOT_FOUND).await;
+	assert_eq!(unknown["error"], "unknown_subject");
+	let conflict = read(
+		deliver(&world, &app, &event(&inherited)).await,
+		StatusCode::CONFLICT,
+	)
+	.await;
+	assert_eq!(conflict["error"], "event_conflict");
 	assert_eq!(
 		world
 			.call(&successor.identity, status(&opened))
@@ -1551,11 +1473,9 @@ async fn a_replacement_link_cannot_replay_an_old_confirmation() {
 		)
 		.await
 		.unwrap();
-	let fresh = confirmation(&action, "member", "new-event", true);
-	assert_eq!(
-		post(&world, &app, CONFIRM, &fresh).await.status(),
-		StatusCode::FORBIDDEN
-	);
+	let mut fresh = event(&inherited);
+	fresh["eventId"] = json!("evt:walk-2");
+	undecided(deliver(&world, &app, &fresh).await, StatusCode::FORBIDDEN).await;
 	assert_not_found(world.call(&successor.identity, status(&opened)).await);
 }
 
@@ -1865,13 +1785,10 @@ async fn a_replacement_mapping_cannot_inherit_a_waiting_pull_check() {
 		)
 		.await
 		.unwrap();
-	link(&world, &walker, &app, "member").await;
-	let mut body = confirmation(&action, "member", "old", true);
+	let mut body = event(&link(&world, &walker, &app, "member").await);
+	body["action"] = json!("pull-walk");
 	body["attempt"] = json!(opened.attempt_id);
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
-	);
+	undecided(deliver(&world, &app, &body).await, StatusCode::NOT_FOUND).await;
 	assert_eq!(
 		world.call(&walker.identity, status(&opened)).await.unwrap(),
 		Some(("hiker".into(), AppProofPhase::Retry))
@@ -1899,41 +1816,52 @@ async fn only_the_bound_partner_can_answer_a_waiting_pull_for_the_exact_attempt(
 	let grant = grant(&world, &walker, &app).await;
 	let linked = read(exchange(&world, &app, &grant).await, StatusCode::OK).await;
 	let subject = linked["subject"].as_str().unwrap();
-	let mut body = confirmation(&action, subject, "answer", true);
+	let answer = |id: &str, subject: &str, attempt: Option<&str>| {
+		let mut body = event(subject);
+		body["eventId"] = json!(id);
+		body["action"] = json!("pull-walk");
+		if let Some(attempt) = attempt {
+			body["attempt"] = json!(attempt);
+		}
+		body
+	};
+	let refused = async |body: &Value, status| {
+		read(deliver(&world, &app, body).await, status).await["error"].clone()
+	};
 	world.call(&walker.identity, ask(&opened)).await.unwrap();
 	let sys = world.db.system("simulate partner pending without network");
-	body["attempt"] = json!(opened.attempt_id);
+	let own = Some(opened.attempt_id.as_str());
+	let early = answer("evt:early", subject, own);
 	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
+		refused(&early, StatusCode::CONFLICT).await,
+		"no_open_pull_check"
 	);
 	let mut check = VerilyAppPullCheckRow::query().one(&sys).await.unwrap();
 	check.attempts = 1;
 	check.save(&sys).await.unwrap();
+	// The sibling knows the walker too, but the check asked the other App.
+	let known = link(&world, &walker, &sibling, "member").await;
+	undecided(
+		deliver(&world, &sibling, &answer("evt:sibling", &known, own)).await,
+		StatusCode::NOT_FOUND,
+	)
+	.await;
+	let unnamed = answer("evt:unnamed", subject, None);
 	assert_eq!(
-		post(&world, &sibling, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
+		refused(&unnamed, StatusCode::UNPROCESSABLE_ENTITY).await,
+		"pull_requires_attempt"
 	);
+	let nobodys = uuid::Uuid::new_v4().to_string();
+	let elsewhere = answer("evt:elsewhere", subject, Some(&nobodys));
 	assert_eq!(
-		post(
-			&world,
-			&app,
-			CONFIRM,
-			&confirmation(&action, subject, "answer", true)
-		)
-		.await
-		.status(),
-		StatusCode::NOT_FOUND
-	);
-	body["attempt"] = json!(uuid::Uuid::new_v4());
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
+		refused(&elsewhere, StatusCode::NOT_FOUND).await,
+		"unknown_attempt"
 	);
 	assert!(!Evidence::query().exists(&sys).await.unwrap());
-	body["attempt"] = json!(opened.attempt_id);
-	for _ in 0..2 {
-		read(post(&world, &app, CONFIRM, &body).await, StatusCode::OK).await;
+	let body = answer("evt:answer", subject, own);
+	for status in ["accepted", "duplicate"] {
+		let reply = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+		assert_eq!(reply["status"], status);
 	}
 	assert_eq!(
 		world.call(&walker.identity, status(&opened)).await.unwrap(),
@@ -1962,7 +1890,7 @@ async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call(
 	let app = register(&world, &owner, "hiker").await;
 	let action = pull_action(&world, &owner, &app).await;
 	let opened = begin(&world, &walker, &action).await;
-	link(&world, &walker, &app, "member").await;
+	let subject = link(&world, &walker, &app, "member").await;
 	world.call(&walker.identity, ask(&opened)).await.unwrap();
 	let sys = world.db.system("age waiting pull");
 	let old = Utc::now() - chrono::Duration::hours(25);
@@ -1979,12 +1907,11 @@ async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call(
 		.run(&sys)
 		.await
 		.unwrap();
-	let mut body = confirmation(&action, "member", "late", true);
+	let mut body = event(&subject);
+	body["action"] = json!("pull-walk");
 	body["attempt"] = json!(opened.attempt_id);
-	assert_eq!(
-		post(&world, &app, CONFIRM, &body).await.status(),
-		StatusCode::NOT_FOUND
-	);
+	let late = read(deliver(&world, &app, &body).await, StatusCode::CONFLICT).await;
+	assert_eq!(late["error"], "no_open_pull_check");
 	for expected in [1, 0] {
 		assert_eq!(
 			verily_backend::jobs::run_pull_check_sweep(&world.db, &world.backend)
@@ -2029,6 +1956,13 @@ async fn deliver(world: &World, app: &VerilyAppCreated, body: &Value) -> Respons
 	.await
 }
 
+/// An answer that decides nothing has no body, and leaves the event id free.
+async fn undecided(response: Response, expected: StatusCode) {
+	assert_eq!(response.status(), expected);
+	let body = to_bytes(response.into_body(), 8192).await.unwrap();
+	assert!(body.is_empty(), "{body:?}");
+}
+
 async fn deliver_raw(
 	world: &World,
 	app: &VerilyAppCreated,
@@ -2049,7 +1983,7 @@ async fn deliver_raw(
 }
 
 #[tokio::test]
-async fn event_replay_binds_normalized_time_and_cannot_cross_contracts_or_settle_twice() {
+async fn event_replay_binds_normalized_time_and_cannot_settle_twice() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
 	let person = world.person("walker@example.test").await;
@@ -2105,11 +2039,6 @@ async fn event_replay_binds_normalized_time_and_cannot_cross_contracts_or_settle
 	body["occurredAt"] = json!((time + chrono::Duration::microseconds(1)).to_rfc3339());
 	let conflict = read(deliver(&world, &app, &body).await, StatusCode::CONFLICT).await;
 	assert_eq!(conflict["error"], "event_conflict");
-	let verdict = confirmation(&action, "member", "evt:walk-1", true);
-	assert_eq!(
-		post(&world, &app, CONFIRM, &verdict).await.status(),
-		StatusCode::CONFLICT
-	);
 	body["eventId"] = json!("another");
 	assert_eq!(
 		deliver(&world, &app, &body).await.status(),
@@ -2233,6 +2162,46 @@ async fn events_require_a_strict_object_and_fresh_timestamp_and_event() {
 }
 
 #[tokio::test]
+async fn an_event_is_read_from_one_whole_json_object_only() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let body = event(&subject);
+	let text = body.to_string();
+	let ts = Utc::now().timestamp().to_string();
+	// The right values in the right order, but no fields.
+	let list = json!([
+		body["eventId"],
+		body["action"],
+		body["subject"],
+		body["occurredAt"]
+	]);
+	let unknown = text.replacen('{', r#"{"verified":true,"#, 1);
+	for (raw, error) in [
+		(list.to_string(), "invalid_field"),
+		("null".to_owned(), "invalid_field"),
+		(unknown.clone(), "invalid_field"),
+		// Cut off, and wrong before that.
+		(unknown.trim_end_matches('}').to_owned(), "invalid_json"),
+		(format!("{text}x"), "invalid_json"),
+		(String::new(), "invalid_json"),
+	] {
+		let refused = read(
+			deliver_raw(&world, &app, raw.clone(), &ts).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+		)
+		.await;
+		assert_eq!(refused["error"], error, "{raw}");
+	}
+	assert_nothing_recorded(&world).await;
+	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+}
+
+#[tokio::test]
 async fn event_subject_and_action_are_scoped_to_the_app_and_an_existing_unambiguous_attempt() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
@@ -2353,6 +2322,7 @@ async fn event_can_only_answer_the_linked_participants_pending_pull() {
 			.status,
 		"verified"
 	);
+	assert_fingerprints(&world, &body).await;
 	assert_eq!(EvidenceDecision::query().count(&sys).await.unwrap(), 1);
 }
 
@@ -2830,14 +2800,7 @@ async fn a_successful_event_id_binds_its_fields_before_any_lookup() {
 	let body = event(&subject);
 	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
 	let sys = world.db.system("inspect the confirmation payload binding");
-	assert!(
-		VerilyAppConfirmationRow::query()
-			.one(&sys)
-			.await
-			.unwrap()
-			.payload_digest
-			.is_some()
-	);
+	assert_fingerprints(&world, &body).await;
 	// A field that would otherwise read as an unknown action is still the
 	// same event id with other fields.
 	let mut changed = body.clone();
@@ -2875,6 +2838,360 @@ async fn a_successful_event_id_binds_its_fields_before_any_lookup() {
 			.status,
 		"verified"
 	);
+}
+
+/// Checks what the one accepted event left behind to know its retry by. Rows
+/// that are already stored have to match, so neither format can change.
+async fn assert_fingerprints(world: &World, body: &Value) {
+	let sys = world.db.system("read an event's fingerprints");
+	let row = VerilyAppConfirmationRow::query().one(&sys).await.unwrap();
+	let proof = Evidence::query().one(&sys).await.unwrap();
+	let field = |name: &str| body[name].as_str().unwrap_or_default();
+	let (id, action, subject) = (field("eventId"), field("action"), field("subject"));
+	let link = VerilyAppLinkRow::query()
+		.filter(|l| l.app_id.eq(row.app_id) & l.subject.eq(Some(subject.to_owned())))
+		.one(&sys)
+		.await
+		.unwrap();
+	let at = chrono::DateTime::parse_from_rfc3339(field("occurredAt"))
+		.unwrap()
+		.timestamp_micros();
+	let attempt = field("attempt");
+	assert_eq!(
+		row.payload_digest.unwrap(),
+		sha256_hex(
+			format!("verily:confirmation-event:v1:{action}:{subject}:{at}:{attempt}:{id}")
+				.as_bytes()
+		)
+	);
+	let named = !attempt.is_empty();
+	assert_eq!(
+		proof.sha256_digest.unwrap(),
+		sha256_hex(
+			format!(
+				"verily:confirmation:{}:{}:{}:{}:event:{action}:{subject}:{at}:{named}:{id}",
+				row.id, link.id, proof.attempt_id, proof.requirement_key
+			)
+			.as_bytes()
+		)
+	);
+}
+
+/// Apps once had a second, undocumented way to confirm, with other fields and
+/// fewer checks, that could also say no after the fact.
+#[tokio::test]
+async fn the_old_request_form_is_refused_and_changes_nothing() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	let opened = begin(&world, &person, &action).await;
+	let sys = world.db.system("inspect a refused confirmation");
+	let attempt = async || {
+		let id = Id::from_uuid(opened.attempt_id.parse().unwrap());
+		let row = Attempt::get(&sys, id).await.unwrap();
+		(row.status, row.updated_at)
+	};
+	let before = attempt().await;
+	assert_eq!(before.0, "collecting_evidence");
+	// Creating and publishing the action spent slots of the same budget.
+	arrange_budget(&world, &app, None, 0).await;
+	let mut spent = 0;
+	for verified in [true, false] {
+		for named in [None, Some(&opened.attempt_id)] {
+			let mut body = json!({
+				"actionId": action,
+				"externalUserId": "member",
+				"idempotencyKey": "walk-1",
+				"verified": verified,
+			});
+			if let Some(id) = named {
+				body["attempt"] = json!(id);
+			}
+			for sent in [None, Some(Utc::now().timestamp())] {
+				let refused = read(
+					post_at(&world, &app, sent, CONFIRM, &body).await,
+					StatusCode::UNPROCESSABLE_ENTITY,
+				)
+				.await;
+				assert_eq!(
+					refused,
+					json!({"error":"invalid_field","message":"Invalid confirmation fields."})
+				);
+				spent += 1;
+				assert_eq!(budget(&world, &app).await.1, spent);
+			}
+		}
+	}
+	assert_nothing_recorded(&world).await;
+	assert_eq!(attempt().await, before);
+	// Its key was never taken, so an event may use it.
+	let mut body = event(&subject);
+	body["eventId"] = json!("walk-1");
+	let accepted = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+	assert_eq!(accepted["status"], "accepted");
+}
+
+/// No answer kept, no proof, no decision, and nobody counted.
+async fn assert_nothing_recorded(world: &World) {
+	let sys = world.db.system("look for traces of a refused confirmation");
+	let confirmations = VerilyAppConfirmationRow::query().count(&sys).await.unwrap();
+	let receipts = VerilyAppConfirmationReceiptRow::query()
+		.count(&sys)
+		.await
+		.unwrap();
+	let evidence = Evidence::query().count(&sys).await.unwrap();
+	let decisions = EvidenceDecision::query().count(&sys).await.unwrap();
+	let action = ActionRow::query().one(&sys).await.unwrap();
+	assert_eq!(
+		(
+			confirmations,
+			receipts,
+			evidence,
+			decisions,
+			action.verified_completions
+		),
+		(0, 0, 0, 0, 0)
+	);
+}
+
+/// A confirmation stored before its fields were fingerprinted has no
+/// `payload_digest`, and neither has one that came in the old request form.
+#[tokio::test]
+async fn an_event_id_from_before_the_fingerprints_never_settles_twice() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let body = event(&subject);
+	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+	let sys = world.db.system("age a confirmation");
+	VerilyAppConfirmationRow::update()
+		.filter(|r| r.payload_digest.is_not_null())
+		.set(|r| r.payload_digest, None::<String>)
+		.run(&sys)
+		.await
+		.unwrap();
+	let conflict = async |body: &Value| {
+		let answer = read(deliver(&world, &app, body).await, StatusCode::CONFLICT).await;
+		assert_eq!(answer["error"], "event_conflict");
+	};
+
+	// The proof of an event still tells its retry from another event.
+	let replay = read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+	assert_eq!(replay["status"], "duplicate");
+	let mut later = body.clone();
+	later["occurredAt"] = json!(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+	conflict(&later).await;
+
+	// The old form bound its proof to less, so no event is ever its retry,
+	// whether the App had said yes or no.
+	let row = VerilyAppConfirmationRow::query().one(&sys).await.unwrap();
+	let link = VerilyAppLinkRow::query().one(&sys).await.unwrap();
+	let proof = Evidence::query().one(&sys).await.unwrap();
+	let digest = sha256_hex(
+		format!(
+			"verily:confirmation:{}:{}:{}:{}",
+			row.id, link.id, proof.attempt_id, proof.requirement_key
+		)
+		.as_bytes(),
+	);
+	Evidence::update()
+		.filter(|e| e.id.eq(proof.id))
+		.set(|e| e.sha256_digest, Some(digest))
+		.run(&sys)
+		.await
+		.unwrap();
+	let mut stranger = body.clone();
+	stranger["subject"] = json!("vls_ZYXWVUTSRQPONMLKJIHGFE");
+	for verified in [true, false] {
+		VerilyAppConfirmationRow::update()
+			.filter(|r| r.id.eq(row.id))
+			.set(|r| r.verified, verified)
+			.run(&sys)
+			.await
+			.unwrap();
+		conflict(&body).await;
+		// The id is taken, so this answer isn't kept for it.
+		for _ in 0..2 {
+			let unknown = read(
+				deliver(&world, &app, &stranger).await,
+				StatusCode::NOT_FOUND,
+			)
+			.await;
+			assert_eq!(unknown["error"], "unknown_subject");
+			assert_eq!(unknown["duplicate"], false);
+		}
+	}
+	assert!(
+		!VerilyAppConfirmationReceiptRow::query()
+			.exists(&sys)
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		VerilyAppConfirmationRow::query().count(&sys).await.unwrap(),
+		1
+	);
+	assert_eq!(Evidence::query().count(&sys).await.unwrap(), 1);
+	assert_eq!(EvidenceDecision::query().count(&sys).await.unwrap(), 1);
+	assert_eq!(
+		ActionRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.verified_completions,
+		1
+	);
+}
+
+#[tokio::test]
+async fn an_app_cannot_confirm_its_own_creator() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &owner, &app, "member").await;
+	let opened = begin(&world, &owner, &action).await;
+	undecided(
+		deliver(&world, &app, &event(&subject)).await,
+		StatusCode::NOT_FOUND,
+	)
+	.await;
+	assert_nothing_recorded(&world).await;
+	let sys = world.db.system("read the creator's own attempt");
+	let id = Id::from_uuid(opened.attempt_id.parse().unwrap());
+	assert_eq!(
+		Attempt::get(&sys, id).await.unwrap().status,
+		"collecting_evidence"
+	);
+}
+
+#[tokio::test]
+async fn a_revoked_key_cannot_confirm_and_the_next_one_can() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let mut app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let body = event(&subject);
+	let next = RotateAppKey {
+		app_id: app.app.id.clone(),
+	};
+	let next = world.call(&owner.identity, next).await.unwrap();
+	let revoke = RevokeAppKey {
+		app_id: app.app.id.clone(),
+		key_id: app.app.keys[0].id.clone(),
+	};
+	world.call(&owner.identity, revoke).await.unwrap();
+	undecided(deliver(&world, &app, &body).await, StatusCode::UNAUTHORIZED).await;
+	assert_nothing_recorded(&world).await;
+	app.api_key_once = next.api_key_once;
+	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;
+}
+
+#[tokio::test]
+async fn events_that_arrive_together_complete_an_attempt_once() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let body = event(&subject);
+	let mut other = body.clone();
+	other["eventId"] = json!("evt:walk-2");
+	let (first, retry, other) = tokio::join!(
+		deliver(&world, &app, &body),
+		deliver(&world, &app, &body),
+		deliver(&world, &app, &other)
+	);
+	let mut accepted = 0;
+	for answer in [first, retry, other] {
+		let status = answer.status();
+		let answer = read(answer, status).await;
+		match status {
+			StatusCode::ACCEPTED if answer["status"] == "accepted" => accepted += 1,
+			StatusCode::ACCEPTED => assert_eq!(answer["status"], "duplicate"),
+			_ => assert_eq!(answer["error"], "action_unavailable"),
+		}
+	}
+	assert_eq!(accepted, 1);
+	let sys = world.db.system("count what the events settled");
+	assert_eq!(
+		VerilyAppConfirmationRow::query().count(&sys).await.unwrap(),
+		1
+	);
+	assert_eq!(Evidence::query().count(&sys).await.unwrap(), 1);
+	assert_eq!(EvidenceDecision::query().count(&sys).await.unwrap(), 1);
+	assert_eq!(
+		ActionRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.verified_completions,
+		1
+	);
+}
+
+#[tokio::test]
+async fn events_never_complete_an_action_more_often_than_it_allows() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let sys = world.db.system("leave room for one person");
+	let mut full = ActionRow::query().one(&sys).await.unwrap();
+	full.max_verified_completions = Some(1);
+	full.save(&sys).await.unwrap();
+	let mut events = Vec::new();
+	for name in ["first", "second"] {
+		let person = world.person(&format!("{name}@example.test")).await;
+		let subject = link(&world, &person, &app, name).await;
+		begin(&world, &person, &action).await;
+		let mut body = event(&subject);
+		body["eventId"] = json!(format!("evt:{name}"));
+		events.push(body);
+	}
+	let (first, second) = tokio::join!(
+		deliver(&world, &app, &events[0]),
+		deliver(&world, &app, &events[1])
+	);
+	let (won, lost) = if first.status() == StatusCode::ACCEPTED {
+		(first, second)
+	} else {
+		(second, first)
+	};
+	let won = read(won, StatusCode::ACCEPTED).await;
+	assert_eq!(won["attemptStatus"], "verified");
+	// The first one completed the action, so it's no longer open.
+	let lost = read(lost, StatusCode::UNPROCESSABLE_ENTITY).await;
+	assert_eq!(lost["error"], "occurred_outside_window");
+	assert_eq!(
+		ActionRow::query()
+			.one(&sys)
+			.await
+			.unwrap()
+			.verified_completions,
+		1
+	);
+	assert_eq!(
+		Attempt::query()
+			.filter(|a| a.status.eq("verified"))
+			.count(&sys)
+			.await
+			.unwrap(),
+		1
+	);
+	assert_eq!(Evidence::query().count(&sys).await.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -3023,6 +3340,7 @@ async fn a_safety_hold_rolls_back_the_delivery_and_the_event_id_stays_unused() {
 			.unwrap()
 	);
 	assert!(!Evidence::query().exists(&sys).await.unwrap());
+	assert!(!EvidenceDecision::query().exists(&sys).await.unwrap());
 	hold.status = "cleared".into();
 	hold.save(&sys).await.unwrap();
 	read(deliver(&world, &app, &body).await, StatusCode::ACCEPTED).await;

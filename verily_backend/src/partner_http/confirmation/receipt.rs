@@ -96,16 +96,6 @@ impl Rejection {
 		}
 	}
 
-	/// The same decision as an RPC failure, for the legacy verdict wire format
-	/// that has no receipt namespace of its own.
-	pub(crate) fn into_error(self) -> rpc::Error {
-		rpc::Error::Refused {
-			code: self.code().to_owned(),
-			message: self.message().to_owned(),
-			status: self.status(),
-		}
-	}
-
 	/// The stored answer for one event id, ready to be rendered or replayed.
 	fn stored(self, duplicate: bool) -> StoredRejection {
 		StoredRejection {
@@ -138,26 +128,18 @@ impl StoredRejection {
 /// Field validation has already restricted every value but the final event id,
 /// which may contain colons, so the separators cannot be confused. Occurrence
 /// time is compared at the precision the wire accepts, in UTC.
-pub(crate) fn event_payload(body: &ConfirmationBody) -> Option<(&str, String)> {
-	let ConfirmationBody::Event {
-		event_id,
-		action,
-		subject,
-		occurred_at,
-		attempt,
-	} = body
-	else {
-		return None;
-	};
-	let digest = sha256_hex(
+pub(crate) fn payload_digest(body: &ConfirmationBody) -> String {
+	sha256_hex(
 		format!(
-			"verily:confirmation-event:v1:{action}:{subject}:{}:{}:{event_id}",
-			occurred_at.timestamp_micros(),
-			attempt.map_or_else(String::new, |id| id.to_string()),
+			"verily:confirmation-event:v1:{}:{}:{}:{}:{}",
+			body.action,
+			body.subject,
+			body.occurred_at.timestamp_micros(),
+			body.attempt.map_or_else(String::new, |id| id.to_string()),
+			body.event_id
 		)
 		.as_bytes(),
-	);
-	Some((event_id.as_str(), digest))
+	)
 }
 
 /// The receipt already recorded for this App's event id, if any.
@@ -258,9 +240,7 @@ mod tests {
 
 	#[test]
 	fn the_payload_digest_binds_the_normalized_fields_and_nothing_else() {
-		let body = event("2026-12-13T08:30:00.000Z");
-		let (event_id, digest) = event_payload(&body).unwrap();
-		assert_eq!(event_id, "evt:walk-1");
+		let digest = payload_digest(&event("2026-12-13T08:30:00.000Z"));
 		assert_eq!(digest.len(), 64);
 		assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
 		// The same instant, written without a fraction or in another zone.
@@ -268,7 +248,7 @@ mod tests {
 			event("2026-12-13T08:30:00Z"),
 			event("2026-12-13T09:30:00.000+01:00"),
 		] {
-			assert_eq!(event_payload(&same).unwrap().1, digest);
+			assert_eq!(payload_digest(&same), digest);
 		}
 		// A different microsecond, action, subject, or named attempt is not.
 		for changed in [
@@ -292,7 +272,7 @@ mod tests {
 				Some("0198bc26-4be5-7ca0-94d2-000000000a01"),
 			),
 		] {
-			assert_ne!(event_payload(&changed).unwrap().1, digest);
+			assert_ne!(payload_digest(&changed), digest);
 		}
 	}
 }

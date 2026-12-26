@@ -123,11 +123,15 @@ pub struct VerilyAppConfirmationRow {
 	pub action_id: Id<ActionRow>,
 	#[db(min_len = 1, max_len = 128)]
 	pub external_user_id: String,
+	/// The App's event id. In rows of the request form that is gone, the key
+	/// that form had for a retry.
 	#[db(min_len = 1, max_len = 128)]
 	pub idempotency_key: String,
+	/// Always true now. Only the request form that is gone could store a no.
 	pub verified: bool,
-	/// Fingerprint of the event fields this event id first carried. Verdict
-	/// receipts from before the event wire format keep it empty.
+	/// Fingerprint of the event fields this event id first carried. Empty in
+	/// rows of the request form that is gone, and in events from before it was
+	/// kept.
 	#[db(private, max_len = 64)]
 	pub payload_digest: Option<String>,
 	#[db(created_at)]
