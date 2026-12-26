@@ -11,6 +11,7 @@
 
 mod replayed;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 use std::time::Instant;
@@ -27,16 +28,21 @@ use leptoskit_db::Read;
 use leptoskit_db::Statement;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 use verily_api::ProofMeasurement;
+use verily_rewards::ReleaseOutcome;
+use verily_rewards::ReleaseReport;
 use verily_rewards::RewardsError;
 use verily_rewards::schema::ActionRow;
+use verily_rewards::schema::RewardPayoutRow;
 use verily_rewards::schema::WalletLinkChallengeRow;
 use verily_shared::ActionLocalCheck;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
 use verily_shared::EvidenceDecisionStatus;
+use verily_shared::RewardPayoutStatus;
 use verily_verification::binding::sha256_hex;
 use verily_verification::cloud_verifier::StoredMedia;
 use verily_verification::council::PROMPT_INJECTION;
@@ -918,86 +924,168 @@ fn positive_seconds(value: Option<i64>) -> Option<u32> {
 		.filter(|seconds| *seconds > 0)
 }
 
-/// Retries payable reservations, including older rows whose wallet or review
-/// was recorded without advancing the payout. Release rechecks under lock.
-pub async fn run_payout_recovery_sweep(
-	db: &Db,
-	backend: &BackendHandle,
-) -> Result<usize, leptoskit_db::DbError> {
+/// The queue payouts are sent on, apart from Verily's other work.
+const PAYOUTS: &str = "payouts";
+/// Passes over the due payouts at once. The second one takes over while the
+/// first still waits for Solana.
+const PAYOUT_PASSES: usize = 2;
+/// Payouts one pass sends at once.
+const PAYOUTS_AT_ONCE: usize = 4;
+/// How long a pass starts new payouts. The next pass begins every minute.
+const PAYOUT_PASS: StdDuration = StdDuration::from_secs(45);
+/// After this many failed tries, a payout needs someone to look at it.
+const PAYOUT_TRIES_EXPECTED: i64 = 5;
+
+/// Sends every payout that is due: new ones, and those whose last try failed
+/// or was lost. Returns how many it tried.
+///
+/// Claiming a payout sets when it is due next, so passes on several servers
+/// share the work.
+pub async fn run_payout_recovery_sweep(db: &Db, backend: &BackendHandle) -> Result<usize, DbError> {
+	if !backend.0.rewards.chain_ready() {
+		return Ok(0);
+	}
 	let db = &db.system("verily payout recovery sweep");
+	let started = Instant::now();
+	let mut seen = HashSet::new();
+	let mut first_error = None;
+	while started.elapsed() < PAYOUT_PASS {
+		let mut due = due_payouts(db).await?;
+		due.retain(|id| seen.insert(*id));
+		if due.is_empty() {
+			break;
+		}
+		let mut sending = JoinSet::new();
+		let mut due = due.into_iter();
+		loop {
+			while sending.len() < PAYOUTS_AT_ONCE
+				&& started.elapsed() < PAYOUT_PASS
+				&& let Some(id) = due.next()
+			{
+				let (db, backend) = (db.clone(), backend.clone());
+				sending.spawn(async move { send_payout(&db, &backend, id).await });
+			}
+			match sending.join_next().await {
+				None => break,
+				Some(Ok(Ok(()))) => {}
+				Some(Ok(Err(error))) => {
+					first_error.get_or_insert(error);
+				}
+				Some(Err(panicked)) => {
+					first_error.get_or_insert(DbError::Query(Box::new(panicked)));
+				}
+			}
+		}
+	}
+	first_error.map_or(Ok(seen.len()), Err)
+}
+
+/// The next payouts that are due and that nothing holds, the longest due
+/// first. While it isn't known whether an earlier release paid one, it is due
+/// whatever holds it, and also after its time to be paid. Releasing one checks
+/// all of this again under its lock, and also who accepted its proof.
+async fn due_payouts(db: &Db) -> Result<Vec<Uuid>, DbError> {
 	let accounts = crate::serve::accounts_table(db.dialect());
 	let bind = match db.dialect() {
 		Dialect::Postgres => "$",
 		Dialect::Sqlite => "?",
 	};
-	let payouts = db
+	let rows = db
 		.fetch(Statement {
 			sql: format!(
-				"SELECT p.id, p.status, p.updated_at FROM reward_payouts p
+				"SELECT p.id FROM reward_payouts p
 			 JOIN reward_pools pool ON pool.id = p.pool_id
-			 WHERE p.status IN ('reserved', 'releasing', 'awaitingWallet', 'heldForReview')
+			 WHERE (p.release_due_at IS NULL OR p.release_due_at <= {bind}1)
+			   AND ((p.sent_signature IS NOT NULL AND p.status <> 'released')
+			   OR (p.status IN ('reserved', 'releasing', 'failed', 'awaitingWallet', 'heldForReview')
 			   AND pool.status IN ('funded', 'ended')
 			   AND p.payable_until > {bind}1 AND pool.refund_after > {bind}1
+			   AND NOT (p.status = 'failed' AND COALESCE(p.last_error_code, '') = 'escrow_closed')
 			   AND (p.recipient_wallet IS NOT NULL OR EXISTS (
 			       SELECT 1 FROM payout_wallets w WHERE w.account_id = p.account_id))
-			   AND ((p.status <> 'heldForReview' AND pool.amount_per_payout <= {bind}2)
-			        OR EXISTS (SELECT 1 FROM reviewers r
+			   AND (p.status <> 'heldForReview' OR EXISTS (SELECT 1 FROM reviewers r
 			                   JOIN {accounts} a ON a.id = r.account_id
 			                   WHERE r.account_id = p.person_accepted_by
 			                     AND r.account_id <> p.account_id
 			                     AND a.disabled_at IS NULL
 			                     AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id)
 			                     AND p.person_accepted_at <= {bind}1
-			                     AND r.granted_at <= p.person_accepted_at))
-			 ORDER BY p.updated_at, p.id LIMIT 25"
+			                     AND r.granted_at <= p.person_accepted_at))))
+			 ORDER BY COALESCE(p.release_due_at, p.created_at), p.id LIMIT 25"
 			),
-			args: vec![
-				Value::Timestamp(Utc::now()),
-				Value::Int(backend.0.rewards.review_threshold_atoms),
-			],
+			args: vec![Value::Timestamp(Utc::now())],
 		})
 		.await?;
-	let touched = payouts.len();
-	let mut first_error = None;
-	for row in payouts {
-		let [id, status, updated_at]: [Value; 3] = row.try_into().map_err(|_| {
-			leptoskit_db::DecodeError::custom("expected payout id, status and updated_at")
-		})?;
-		let id = Uuid::from_value(id)?;
-		if let Err(error) = verily_rewards::store::release_payout(db, &backend.0.rewards, id).await
-		{
-			tracing::warn!(?error, %id, "payout recovery did not settle");
-			// A rollback leaves the oldest rows at the front of every batch.
-			// Rotate only the version we selected, after the release lock is gone.
-			db.execute(Statement {
-				sql: format!(
-					"UPDATE reward_payouts SET updated_at = {bind}1
-					 WHERE id = {bind}2 AND status = {bind}3 AND updated_at = {bind}4
-					   AND updated_at < {bind}1"
-				),
-				args: vec![
-					Value::Timestamp(Utc::now()),
-					Value::Uuid(id),
-					status,
-					updated_at,
-				],
-			})
-			.await?;
-			// The rewards store maps database errors to these public variants.
-			if matches!(
-				error,
-				RewardsError::Store
-					| RewardsError::Contended
-					| RewardsError::NotFound
-					| RewardsError::Conflict("conflict")
-			) {
-				first_error.get_or_insert_with(|| {
-					DbError::Query(format!("payout recovery failed: {error:?}").into())
-				});
+	rows.into_iter()
+		.map(|row| match row.into_iter().next() {
+			Some(id) => Ok(Uuid::from_value(id)?),
+			None => Err(leptoskit_db::DecodeError::custom("expected a payout id").into()),
+		})
+		.collect()
+}
+
+/// Tries one payout and logs how that went. A try that broke off waits behind
+/// the others, so it can't hold them up.
+async fn send_payout(db: &Db, backend: &BackendHandle, id: Uuid) -> Result<(), DbError> {
+	let error = match verily_rewards::release_due_payout(
+		db,
+		&backend.0.rewards,
+		&crate::serve::moderation::StaffDecisions,
+		id,
+	)
+	.await
+	{
+		Ok(report) => {
+			log_release(&report);
+			return Ok(());
+		}
+		Err(RewardsError::Conflict("payoutKept")) => {
+			tracing::info!(%id, "a payout waits because staff hold the account or the attempt");
+			return Ok(());
+		}
+		// Another server was faster, or rewards were switched off meanwhile.
+		Err(
+			RewardsError::Conflict("payoutInFlight" | "payoutNotDue" | "payoutClosed")
+			| RewardsError::Contended
+			| RewardsError::Unavailable,
+		) => return Ok(()),
+		Err(error) => error,
+	};
+	tracing::error!(?error, %id, "a payout could not be tried");
+	verily_rewards::postpone_payout(db, id)
+		.await
+		.map_err(|error| DbError::Query(format!("a payout was not postponed: {error:?}").into()))
+}
+
+fn log_release(report: &ReleaseReport) {
+	let (id, tries) = (report.payout.id, report.tries);
+	match &report.outcome {
+		ReleaseOutcome::Released { .. } | ReleaseOutcome::AlreadyReleased => {
+			tracing::info!(%id, tries, "a payout was released");
+		}
+		// It waits for a wallet or a reviewer.
+		_ if matches!(
+			report.payout.status,
+			RewardPayoutStatus::AwaitingWallet | RewardPayoutStatus::HeldForReview
+		) => {}
+		ReleaseOutcome::Failed { code, retryable } => {
+			if *retryable && tries <= PAYOUT_TRIES_EXPECTED {
+				tracing::warn!(%id, tries, ?code, "a payout was not released yet");
+			} else {
+				tracing::error!(%id, tries, ?code, "a payout needs attention");
 			}
 		}
 	}
-	first_error.map_or(Ok(touched), Err)
+}
+
+/// Starts a pass over the due payouts every minute.
+#[rpc::cron("* * * * *")]
+#[rpc::job(queue = "payouts", retries = 0)]
+pub(crate) async fn send_payouts(cx: &rpc::JobCx) -> rpc::Result<()> {
+	if let Some(backend) = cx.state::<BackendHandle>() {
+		run_payout_recovery_sweep(cx.db(), backend).await?;
+	}
+	Ok(())
 }
 
 /// Refreshes due Apple App Attest receipts, so a phone nobody has used for a
@@ -1283,6 +1371,17 @@ pub async fn run_evidence_retention_sweep_at(
 			continue;
 		}
 
+		// Nor while a large payout waits for a reviewer, who has to see it first.
+		let payout = RewardPayoutRow::query()
+			.filter(|row| row.attempt_id.eq(evidence.attempt_id.uuid()))
+			.first(sys_db)
+			.await?;
+		if let Some(payout) = payout
+			&& verily_rewards::store::waits_for_review(sys_db, &payout, now).await?
+		{
+			continue;
+		}
+
 		// Hold evidence for 30 days when an open appeal exists on this attempt.
 		let has_open_appeal = Appeal::query()
 			.filter(|ap| ap.attempt_id.eq(evidence.attempt_id) & ap.status.eq("open"))
@@ -1377,7 +1476,6 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 			tracing::warn!(%error, "partner requests were not expired");
 		}
 		let _ = run_pull_check_sweep(&db, backend).await;
-		let _ = run_payout_recovery_sweep(&db, backend).await;
 		let _ = run_app_attest_receipt_refresh_sweep(&db, backend).await;
 		let _ = run_evidence_retention_sweep(&db, backend).await;
 		let _ = run_upload_cleanup_sweep(&db, backend, Utc::now()).await;
@@ -1389,6 +1487,7 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 pub fn link_jobs() {
 	let _ = verily_maintenance_cron;
 	let _ = line_up_recordings;
+	let _ = send_payouts;
 	let _ = crate::events::send_events;
 }
 
@@ -1407,6 +1506,7 @@ pub fn start_worker(db: Db, backend: BackendHandle) -> rpc::server::JobsHandle {
 		.workers(WORKERS)
 		.queue(crate::events::QUEUE, crate::events::CONCURRENCY)
 		.queue(RECORDINGS, RECORDINGS_AT_ONCE)
+		.queue(PAYOUTS, PAYOUT_PASSES)
 		.state(backend)
 		.start()
 }

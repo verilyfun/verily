@@ -8,10 +8,12 @@ use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
 use leptoskit_db::Column;
 use leptoskit_db::Connection;
+use leptoskit_db::DbError;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
 use leptoskit_db::Table;
+use leptoskit_db::Tx;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
@@ -22,7 +24,10 @@ use verily_api::ModerationAuditItem;
 use verily_api::ModerationCaseDetail;
 use verily_api::ModerationCaseRow as ModerationCaseDto;
 use verily_api::ReportCategory;
+use verily_rewards::PayoutGate;
+use verily_rewards::RewardsError;
 use verily_rewards::schema::ActionRow;
+use verily_rewards::schema::RewardPayoutRow;
 use verily_rewards::schema::RewardPoolRow;
 use verily_shared::EvidenceDecisionStatus;
 
@@ -480,6 +485,46 @@ pub(crate) async fn is_attempt_held(
 			|| is_safety_held(connection, "attempt", &attempt.id.to_string()).await?
 			|| is_safety_held(connection, "account", &attempt.participant_id.to_string()).await?,
 	)
+}
+
+/// What staff decided about a payout's winner, their attempt and its proof.
+pub(crate) struct StaffDecisions;
+
+impl PayoutGate for StaffDecisions {
+	/// Whether staff hold the winner's account or their attempt.
+	///
+	/// Only what a person decided counts. A report alone doesn't, because the
+	/// creator gets back what isn't paid in time and could file one. Neither
+	/// does a hold on the action, which isn't the winner's fault.
+	async fn keeps(&self, tx: &Tx, payout: &RewardPayoutRow) -> Result<bool, DbError> {
+		let decided = ["held", "removed", "appealed"];
+		ModerationCaseRow::query()
+			.filter(|row| {
+				row.status.in_list(decided)
+					& ((row.target_kind.eq("account")
+						& row.target_id.eq(payout.account_id.to_string()))
+						| (row.target_kind.eq("attempt")
+							& row.target_id.eq(payout.attempt_id.to_string())))
+			})
+			.exists(tx)
+			.await
+	}
+
+	async fn proof_accepted(
+		&self,
+		tx: &Tx,
+		payout: &RewardPayoutRow,
+	) -> Result<bool, RewardsError> {
+		super::review::all_proof_accepted(tx, payout)
+			.await
+			.map_err(|error| {
+				if error.is_contended() {
+					return RewardsError::Contended;
+				}
+				tracing::error!(%error, id = %payout.id, "a payout's proof could not be read");
+				RewardsError::Store
+			})
+	}
 }
 
 async fn check_overturn(

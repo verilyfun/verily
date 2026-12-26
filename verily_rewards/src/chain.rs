@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use serde::Deserialize;
 use solana_kit_associated_token_account::{
 	AssociatedTokenInstruction, AssociatedTokenSeeds, CreateAccounts,
 	PROGRAM as ASSOCIATED_TOKEN_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM,
@@ -14,18 +15,22 @@ use solana_kit_associated_token_account::{
 use solana_kit_client::methods::accounts::{
 	AccountConfig, AccountData, AccountEncoding, MultipleAccounts,
 };
-use solana_kit_client::methods::history::ConfirmationStatus;
-use solana_kit_client::methods::node::{BlockHeight, GenesisHash};
+use solana_kit_client::methods::history::{ConfirmationStatus, HistoricalCommitment};
+use solana_kit_client::methods::node::{GenesisHash, GetEpochInfo};
 use solana_kit_client::methods::submission::{
-	SendConfig, SendTransaction, SignatureStatuses, SignedWire, StatusesConfig, WireEncoding,
+	InstructionFailure, KnownTransactionFailure, SendConfig, SendTransaction, SignatureStatuses,
+	SignedWire, StatusesConfig, TransactionFailure, WireEncoding,
+};
+use solana_kit_client::methods::transaction_results::{
+	Transaction as FindTransaction, TransactionEncoding, TransactionReadConfig,
 };
 use solana_kit_client::methods::{AccountInfo, Commitment, LatestBlockhash, ReadConfig};
-use solana_kit_client::{Client, Transport};
+use solana_kit_client::{Client, Presence, Transport};
 use solana_kit_core::accounts::MaybeAccount;
 use solana_kit_core::codecs::{Decoder, Limits};
 use solana_kit_core::sysvars::{CLOCK_ADDRESS, CLOCK_SIZE, Clock, OWNER_ADDRESS, SysvarCodec};
 use solana_kit_core::transaction::{Lifetime, Message, Transaction, Version};
-use solana_kit_core::{AccountMeta, AccountRole, Address, Hash, Instruction};
+use solana_kit_core::{AccountMeta, AccountRole, Address, Hash, Instruction, Signature};
 
 use crate::custody::PayoutSigners;
 use crate::decide::{
@@ -621,10 +626,55 @@ pub async fn build_and_sign_release_transaction(
 	Ok((wire, fee_sig))
 }
 
-/// Fetches a fresh blockhash, signs, submits, and polls `ReleasePayout` until
-/// confirmed or finalized on chain. Never fakes a signature.
-#[allow(clippy::too_many_arguments)]
-pub async fn submit_and_confirm_release<T: Transport>(
+/// What finds a release on Solana again after it was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseTrace {
+	/// The transaction's signature.
+	pub signature: Signature,
+	/// The block height after which it can no longer land.
+	pub last_valid_block_height: u64,
+}
+
+/// A signed `ReleasePayout` transaction that has not been sent.
+pub struct SignedRelease {
+	wire: Vec<u8>,
+	trace: ReleaseTrace,
+}
+
+impl SignedRelease {
+	/// What to store before it is sent.
+	#[must_use]
+	pub const fn trace(&self) -> ReleaseTrace {
+		self.trace
+	}
+}
+
+/// How sending a release went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Submission {
+	/// The node proved that it was not sent, so it can't land any more.
+	Refused(ReleaseOutcome),
+	/// It was sent, or may have been.
+	Sent(ReleaseOutcome),
+}
+
+/// What became of a release that an earlier try sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EarlierRelease {
+	/// It paid.
+	Paid,
+	/// It may still land.
+	Pending,
+	/// It paid nothing, and it never will.
+	Dead,
+}
+
+/// Signs `ReleasePayout` for a fresh blockhash. Nothing is sent.
+#[allow(
+	clippy::too_many_arguments,
+	reason = "explicit Solana release accounts, payout index, and dual signers"
+)]
+pub async fn sign_release<T: Transport>(
 	client: &Client<T>,
 	program: Address,
 	mint: Address,
@@ -633,20 +683,11 @@ pub async fn submit_and_confirm_release<T: Transport>(
 	recipient_wallet: Address,
 	payout_index: u16,
 	signers: &PayoutSigners,
-	confirmation_timeout: Duration,
-	poll_interval: Duration,
-) -> ReleaseOutcome {
-	let recent = match fetch_recent_blockhash(client).await {
-		Ok(recent) => recent,
-		Err(failure) => {
-			return ReleaseOutcome::Failed {
-				code: failure.release_code(),
-				retryable: true,
-			};
-		}
-	};
-
-	let (wire_bytes, signature) = match build_and_sign_release_transaction(
+) -> Result<SignedRelease, ReleaseOutcome> {
+	let recent = fetch_recent_blockhash(client)
+		.await
+		.map_err(|failure| failed(failure.release_code(), true))?;
+	let (wire, signature) = build_and_sign_release_transaction(
 		program,
 		mint,
 		escrow,
@@ -657,22 +698,65 @@ pub async fn submit_and_confirm_release<T: Transport>(
 		recent.last_valid_block_height,
 		signers,
 	)
-	.await
-	{
-		Ok(pair) => pair,
-		Err(outcome) => return outcome,
-	};
+	.await?;
+	Ok(SignedRelease {
+		wire,
+		trace: ReleaseTrace {
+			signature,
+			last_valid_block_height: recent.last_valid_block_height,
+		},
+	})
+}
 
-	let Ok(signed_wire) = SignedWire::new(&wire_bytes) else {
-		return ReleaseOutcome::Failed {
-			code: ReleaseCode::ReleaseRejected,
-			retryable: false,
-		};
+/// Sends a signed release and polls until it is confirmed or finalized on
+/// chain. Never fakes a signature.
+pub async fn submit_and_confirm_release<T: Transport>(
+	client: &Client<T>,
+	program: Address,
+	release: &SignedRelease,
+	confirmation_timeout: Duration,
+	poll_interval: Duration,
+) -> Submission {
+	let Ok(wire) = SignedWire::new(&release.wire) else {
+		return Submission::Refused(failed(ReleaseCode::ReleaseRejected, false));
 	};
+	if let Some(refused) = send_release(client, wire, program).await {
+		return Submission::Refused(refused);
+	}
+	Submission::Sent(
+		await_release(
+			client,
+			release.trace,
+			program,
+			confirmation_timeout,
+			poll_interval,
+		)
+		.await,
+	)
+}
 
-	let _send_result = client
+/// Finds out what became of a release that an earlier try sent.
+pub async fn find_release<T: Transport>(
+	client: &Client<T>,
+	trace: ReleaseTrace,
+) -> Result<EarlierRelease, ChainFailure> {
+	Ok(match look_up(client, trace).await.map_err(classify)? {
+		Some(Landing::Confirmed) => EarlierRelease::Paid,
+		Some(Landing::Waiting) => EarlierRelease::Pending,
+		Some(Landing::Failed(_)) | None => EarlierRelease::Dead,
+	})
+}
+
+/// Sends the signed release. `Some` means the node proved that it was not
+/// sent. After any other answer it may have been, so its signature decides.
+async fn send_release<T: Transport>(
+	client: &Client<T>,
+	wire: SignedWire<'_>,
+	program: Address,
+) -> Option<ReleaseOutcome> {
+	let sent = client
 		.call(SendTransaction {
-			wire: signed_wire,
+			wire,
 			encoding: WireEncoding::Base64,
 			config: SendConfig {
 				preflight_commitment: Some(Commitment::Confirmed),
@@ -680,84 +764,273 @@ pub async fn submit_and_confirm_release<T: Transport>(
 			},
 		})
 		.await;
+	match sent {
+		Err(solana_kit_client::Error::Remote(error)) if error.code == PREFLIGHT_FAILED => {
+			let simulated = match &error.data {
+				Presence::Present(data) => serde_json::from_str(data.get()).unwrap_or_default(),
+				Presence::Missing => Simulated::default(),
+			};
+			let logs = simulated.logs.unwrap_or_default();
+			match simulated.err {
+				Some(failure) => release_failure(&failure, &logs, program),
+				None => Some(failed(ReleaseCode::ReleaseRejected, true)),
+			}
+		}
+		_ => None,
+	}
+}
 
+/// Asks for a sent release until it confirms, fails, can no longer land, or the
+/// wait ends. An unknown outcome can be tried again: the escrow pays an index
+/// once.
+async fn await_release<T: Transport>(
+	client: &Client<T>,
+	trace: ReleaseTrace,
+	program: Address,
+	confirmation_timeout: Duration,
+	poll_interval: Duration,
+) -> ReleaseOutcome {
+	let signature = trace.signature;
 	let start = Instant::now();
 	loop {
-		if let Ok(statuses) = client
-			.call(SignatureStatuses(
-				&[signature],
-				Some(StatusesConfig {
-					search_transaction_history: Some(false),
-				}),
-			))
-			.await
-		{
-			if let Some(Some(status)) = statuses.value.first() {
-				if status.err.is_some() {
-					return ReleaseOutcome::Failed {
-						code: ReleaseCode::ReleaseRejected,
-						retryable: true,
-					};
-				}
-				if matches!(
-					status.confirmation_status,
-					Some(ConfirmationStatus::Confirmed | ConfirmationStatus::Finalized)
-				) {
-					let sig_str = signature.to_string();
-					if let Some(confirmed) = confirmed_release_signature(&sig_str, true) {
-						return ReleaseOutcome::Released {
-							signature: confirmed.to_owned(),
-						};
-					}
-					return ReleaseOutcome::Failed {
-						code: ReleaseCode::ReleaseUnconfirmed,
-						retryable: true,
-					};
-				}
-			} else if let Ok(height) = client
-				.call(BlockHeight(Some(ReadConfig {
-					commitment: Some(Commitment::Confirmed),
-					..ReadConfig::default()
-				})))
-				.await
-				&& height > recent.last_valid_block_height
+		// An endpoint that fails to answer says nothing about the transaction.
+		if let Ok(found) = look_up(client, trace).await {
+			let Some(status) = found else {
+				return failed(ReleaseCode::BlockhashExpired, true);
+			};
+			if let Landing::Failed(failure) = &status {
+				let logs = landed_logs(client, signature).await;
+				return release_failure(failure, &logs, program)
+					.unwrap_or(failed(ReleaseCode::ReleaseUnconfirmed, true));
+			}
+			if matches!(status, Landing::Confirmed)
+				&& let Some(confirmed) = confirmed_release_signature(&signature.to_string(), true)
 			{
-				if let Ok(hist) = client
-					.call(SignatureStatuses(
-						&[signature],
-						Some(StatusesConfig {
-							search_transaction_history: Some(true),
-						}),
-					))
-					.await
-					&& let Some(Some(status)) = hist.value.first()
-					&& status.err.is_none()
-					&& matches!(
-						status.confirmation_status,
-						Some(ConfirmationStatus::Confirmed | ConfirmationStatus::Finalized)
-					) {
-					let sig_str = signature.to_string();
-					if let Some(confirmed) = confirmed_release_signature(&sig_str, true) {
-						return ReleaseOutcome::Released {
-							signature: confirmed.to_owned(),
-						};
-					}
-				}
-				return ReleaseOutcome::Failed {
-					code: ReleaseCode::BlockhashExpired,
-					retryable: true,
+				return ReleaseOutcome::Released {
+					signature: confirmed.to_owned(),
 				};
 			}
 		}
-
 		if start.elapsed() >= confirmation_timeout {
-			return ReleaseOutcome::Failed {
-				code: ReleaseCode::ReleaseUnconfirmed,
-				retryable: true,
-			};
+			return failed(ReleaseCode::ReleaseUnconfirmed, true);
 		}
 		tokio::time::sleep(poll_interval).await;
 	}
+}
+
+/// What a node knows about a sent transaction.
+enum Landing {
+	/// Not in a confirmed block yet. What it did in a block that may still be
+	/// dropped says nothing.
+	Waiting,
+	Confirmed,
+	Failed(TransactionFailure),
+}
+
+/// Looks for a sent release. `None` means that it never landed and no longer
+/// can.
+///
+/// Two nodes may answer, and one of them may lag behind. So "not found" counts
+/// only from a node that has reached the slot at which the blockhash had
+/// expired in finalized state. Every block that could hold the release is
+/// final by then.
+async fn look_up<T: Transport>(
+	client: &Client<T>,
+	trace: ReleaseTrace,
+) -> Result<Option<Landing>, solana_kit_client::Error> {
+	let ReleaseTrace {
+		signature,
+		last_valid_block_height,
+	} = trace;
+	if let (_, Some(found)) = signature_status(client, signature, false).await? {
+		return Ok(Some(found));
+	}
+	let epoch = client
+		.call(GetEpochInfo(Some(ReadConfig {
+			commitment: Some(Commitment::Finalized),
+			..ReadConfig::default()
+		})))
+		.await?;
+	if epoch.block_height <= last_valid_block_height {
+		return Ok(Some(Landing::Waiting));
+	}
+	// A last look, with history, finds one that landed just before.
+	let (slot, found) = signature_status(client, signature, true).await?;
+	Ok(match found {
+		None if slot < epoch.absolute_slot => Some(Landing::Waiting),
+		found => found,
+	})
+}
+
+/// What a node knows about `signature`, and the slot it has reached.
+async fn signature_status<T: Transport>(
+	client: &Client<T>,
+	signature: Signature,
+	history: bool,
+) -> Result<(u64, Option<Landing>), solana_kit_client::Error> {
+	let statuses = client
+		.call(SignatureStatuses(
+			&[signature],
+			Some(StatusesConfig {
+				search_transaction_history: Some(history),
+			}),
+		))
+		.await?;
+	let slot = statuses.context.slot;
+	let landing = statuses.value.into_iter().next().flatten().map(|status| {
+		let confirmed = matches!(
+			status.confirmation_status,
+			Some(ConfirmationStatus::Confirmed | ConfirmationStatus::Finalized)
+		);
+		match status.err {
+			_ if !confirmed => Landing::Waiting,
+			Some(failure) => Landing::Failed(failure),
+			None => Landing::Confirmed,
+		}
+	});
+	Ok((slot, landing))
+}
+
+/// The logs of a transaction that landed, or none when they can't be read.
+async fn landed_logs<T: Transport>(client: &Client<T>, signature: Signature) -> Vec<String> {
+	let found = client
+		.call(FindTransaction(
+			signature,
+			Some(TransactionReadConfig {
+				encoding: Some(TransactionEncoding::Base64),
+				commitment: Some(HistoricalCommitment::Confirmed),
+				max_supported_transaction_version: Some(0),
+			}),
+		))
+		.await;
+	match found {
+		Ok(Some(transaction)) => match transaction.details.meta {
+			Some(meta) => match meta.log_messages {
+				Presence::Present(Some(logs)) => logs,
+				_ => Vec::new(),
+			},
+			None => Vec::new(),
+		},
+		_ => Vec::new(),
+	}
+}
+
+/// The code of a send that failed its simulation, so nothing was sent.
+const PREFLIGHT_FAILED: i64 = -32002;
+
+/// What a node reports about a simulation that failed.
+#[derive(Default, Deserialize)]
+struct Simulated {
+	#[serde(default)]
+	err: Option<TransactionFailure>,
+	#[serde(default)]
+	logs: Option<Vec<String>>,
+}
+
+/// Where the release stands in the transaction. The recipient's token account
+/// is made before it.
+const RELEASE_INSTRUCTION: u8 = 1;
+
+/// Names a failed release, or `None` when the transaction was processed
+/// before, so that its own status decides.
+fn release_failure(
+	failure: &TransactionFailure,
+	logs: &[String],
+	program: Address,
+) -> Option<ReleaseOutcome> {
+	use KnownTransactionFailure as Failure;
+	let (TransactionFailure::Known(reason) | TransactionFailure::WithContext(reason, _)) = failure
+	else {
+		return Some(failed(ReleaseCode::ReleaseRejected, true));
+	};
+	Some(match reason {
+		Failure::AlreadyProcessed => return None,
+		Failure::BlockhashNotFound => failed(ReleaseCode::BlockhashExpired, true),
+		Failure::AccountNotFound
+		| Failure::InsufficientFundsForFee
+		| Failure::InsufficientFundsForRent { .. } => failed(ReleaseCode::FeePayerUnderfunded, true),
+		Failure::InstructionError(index, cause) => {
+			instruction_failure(*index, cause, logs, program)
+		}
+		_ => failed(ReleaseCode::ReleaseRejected, true),
+	})
+}
+
+/// Names what one instruction failed with. A custom code means something only
+/// beside the program that raised it: the escrow's codes overlap the token
+/// program's. When the logs don't name it, the cause is unknown, so it is tried
+/// again soon: the index may be paid already.
+fn instruction_failure(
+	index: u8,
+	cause: &InstructionFailure,
+	logs: &[String],
+	program: Address,
+) -> ReleaseOutcome {
+	let raised = match cause {
+		InstructionFailure::Custom(code) => failing_program(logs).map(|by| (by, *code)),
+		_ => None,
+	};
+	if index != RELEASE_INSTRUCTION {
+		return match raised {
+			Some((SYSTEM_PROGRAM, NOT_ENOUGH_LAMPORTS)) => {
+				failed(ReleaseCode::FeePayerUnderfunded, true)
+			}
+			_ => failed(ReleaseCode::RecipientAccountFailed, true),
+		};
+	}
+	match raised {
+		Some((by, code)) if by == program => escrow_failure(code),
+		Some((TOKEN_PROGRAM, TOKEN_ACCOUNT_FROZEN)) => {
+			failed(ReleaseCode::TokenAccountFrozen, false)
+		}
+		Some((TOKEN_PROGRAM, TOKEN_INSUFFICIENT_FUNDS)) => {
+			failed(ReleaseCode::VaultUnderfunded, false)
+		}
+		Some((TOKEN_PROGRAM, _)) => failed(ReleaseCode::TokenTransferFailed, false),
+		_ => failed(
+			ReleaseCode::ReleaseRejected,
+			raised.is_none() && matches!(cause, InstructionFailure::Custom(_)),
+		),
+	}
+}
+
+/// The system program's code for an account that can't pay.
+const NOT_ENOUGH_LAMPORTS: u32 = 1;
+/// SPL Token's `InsufficientFunds`.
+const TOKEN_INSUFFICIENT_FUNDS: u32 = 1;
+/// SPL Token's `AccountFrozen`.
+const TOKEN_ACCOUNT_FROZEN: u32 = 17;
+
+/// Names an `EscrowError` of `programs/verily_escrow` that `ReleasePayout` can
+/// raise.
+fn escrow_failure(code: u32) -> ReleaseOutcome {
+	match code {
+		// NotArbiter
+		1 => failed(ReleaseCode::ArbiterMismatch, false),
+		// MintMismatch, VaultMismatch
+		2 | 3 => failed(ReleaseCode::EscrowMismatch, false),
+		10 => failed(ReleaseCode::PayoutIndexOutOfRange, false),
+		// PayoutAlreadyReleased. Only finalized state may settle it, and the
+		// next try reads that.
+		11 => failed(ReleaseCode::ReleasePendingFinality, true),
+		// ReleaseWindowClosed
+		12 => failed(ReleaseCode::RefundWindowReached, false),
+		14 => failed(ReleaseCode::InvalidRecipient, false),
+		_ => failed(ReleaseCode::ReleaseRejected, false),
+	}
+}
+
+/// The program that failed first in `logs`. The runtime names the innermost
+/// one before each program that called it.
+fn failing_program(logs: &[String]) -> Option<Address> {
+	logs.iter().find_map(|line| {
+		let (id, _) = line.strip_prefix("Program ")?.split_once(" failed")?;
+		id.parse().ok()
+	})
+}
+
+fn failed(code: ReleaseCode, retryable: bool) -> ReleaseOutcome {
+	ReleaseOutcome::Failed { code, retryable }
 }
 
 fn classify(error: solana_kit_client::Error) -> ChainFailure {
@@ -768,6 +1041,9 @@ fn classify(error: solana_kit_client::Error) -> ChainFailure {
 		_ => ChainFailure::RpcUnavailable,
 	}
 }
+
+#[cfg(test)]
+mod release_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1106,7 +1382,7 @@ mod tests {
 			},
 			solana_kit_client::Limits::default(),
 		);
-		let outcome = submit_and_confirm_release(
+		let signed = sign_release(
 			&rpc,
 			program,
 			mint,
@@ -1115,13 +1391,21 @@ mod tests {
 			recipient_kp.address(),
 			0,
 			&signers,
+		)
+		.await
+		.unwrap_or_else(|outcome| panic!("not signed: {outcome:?}"));
+		assert_eq!(signed.trace().last_valid_block_height, 500);
+		let sent = submit_and_confirm_release(
+			&rpc,
+			program,
+			&signed,
 			Duration::from_secs(5),
 			Duration::from_millis(10),
 		)
 		.await;
-		match outcome {
-			ReleaseOutcome::Released { signature } => {
-				assert!(!signature.is_empty());
+		match sent {
+			Submission::Sent(ReleaseOutcome::Released { signature }) => {
+				assert_eq!(signature, signed.trace().signature.to_string());
 				assert!(!signature.starts_with("local-dev-"));
 			}
 			other => panic!("expected Released, got {other:?}"),

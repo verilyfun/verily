@@ -4,46 +4,21 @@
 //! it must check its caller itself. Authoring and funding are not here: the
 //! app's operations check the account and the text, then call [`crate::store`].
 //!
-//! The caller is the actor on the database context. Reward settings are the
-//! [`RewardsHandle`] the backend installs on that context.
+//! The caller is the actor on the database context. Nobody sends a payout from
+//! here: the server's own job does, with [`crate::store::release_due_payout`],
+//! because a mutation would hold its transaction open while Solana answers.
 
 use leptoskit_db::Context;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
-use verily_shared::{PayoutWalletLinkChallengeView, PayoutWalletView, RewardPayoutView};
+use verily_shared::{PayoutWalletLinkChallengeView, PayoutWalletView};
 
 use crate::config::Rewards;
-use crate::store::{self, ReleaseReport, RewardsError};
+use crate::store::{self, RewardsError};
 
 /// Reward settings for the signed-in request.
 #[derive(Clone)]
 pub struct RewardsHandle(pub std::sync::Arc<Rewards>);
-
-/// Retries the caller's own payout from chain state, reusing its stored index.
-#[rpc::mutation]
-pub async fn release_payout(
-	cx: &rpc::MutationCx,
-	payout_id: String,
-) -> rpc::Result<ReleaseReportWire> {
-	let owner = active_caller(cx).await?;
-	let rewards = rewards(cx)?;
-	let report = store::release_owned_payout(cx.tx(), &rewards, owner, parse_uuid(&payout_id)?)
-		.await
-		.map_err(into_rpc)?;
-	Ok(ReleaseReportWire::from(report))
-}
-
-/// Records a reviewer's acceptance. The reviewer cannot be the participant.
-#[rpc::mutation]
-pub async fn accept_payout_review(
-	cx: &rpc::MutationCx,
-	payout_id: String,
-) -> rpc::Result<RewardPayoutView> {
-	let reviewer = active_caller(cx).await?;
-	store::accept_review(cx.tx(), reviewer, parse_uuid(&payout_id)?)
-		.await
-		.map_err(into_rpc)
-}
 
 /// The text a wallet signs. Signing does not move funds.
 #[rpc::mutation]
@@ -70,46 +45,6 @@ pub async fn link_payout_wallet(
 		.map_err(into_rpc)
 }
 
-/// A release result without RPC text.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReleaseReportWire {
-	/// Payout row after the attempt.
-	pub payout: RewardPayoutView,
-	/// `alreadyReleased`, or a stable failure code.
-	pub code: String,
-	/// Whether the same index may be tried again.
-	pub retryable: bool,
-}
-
-impl From<ReleaseReport> for ReleaseReportWire {
-	fn from(report: ReleaseReport) -> Self {
-		let (code, retryable) = match report.outcome {
-			crate::ReleaseOutcome::Released { .. } => ("released".to_owned(), false),
-			crate::ReleaseOutcome::AlreadyReleased => ("alreadyReleased".to_owned(), false),
-			crate::ReleaseOutcome::Failed { code, retryable } => (store_code(&code), retryable),
-		};
-		Self {
-			payout: report.payout,
-			code,
-			retryable,
-		}
-	}
-}
-
-fn store_code(code: &crate::ReleaseCode) -> String {
-	serde_json::to_value(code)
-		.ok()
-		.and_then(|value| value.as_str().map(str::to_owned))
-		.unwrap_or_else(|| "release_rejected".to_owned())
-}
-
-fn rewards(cx: &rpc::MutationCx) -> Result<std::sync::Arc<Rewards>, rpc::Error> {
-	cx.get::<RewardsHandle>()
-		.map(|handle| handle.0.clone())
-		.ok_or_else(|| rpc::Error::retry("rewardsUnavailable"))
-}
-
 async fn active_caller(cx: &rpc::MutationCx) -> rpc::Result<Uuid> {
 	let account = caller(cx.context())?;
 	if !store::active_account(cx.tx(), account)
@@ -126,12 +61,6 @@ fn caller(context: &Context) -> Result<Uuid, rpc::Error> {
 		.actor()
 		.map(|actor| actor.uuid())
 		.ok_or_else(|| rpc::Error::unauthorized("sign in"))
-}
-
-fn parse_uuid(value: &str) -> Result<Uuid, rpc::Error> {
-	value
-		.parse()
-		.map_err(|_| rpc::Error::invalid("invalidRequest"))
 }
 
 /// A rewards failure as the caller hears it: a stable code, no store details.

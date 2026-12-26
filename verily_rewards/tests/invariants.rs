@@ -471,12 +471,19 @@ async fn retries_reconcile_only_the_reserved_bit_and_count_it_once() {
 		release_payout(&db, &rewards, id),
 		release_payout(&db, &rewards, id)
 	);
+	let mut settled = 0;
 	for result in [left, right] {
-		let report = result.unwrap();
-		assert_eq!(report.outcome, ReleaseOutcome::AlreadyReleased);
-		assert_eq!(report.payout.status, RewardPayoutStatus::Released);
-		assert_eq!(report.payout.recipient_wallet.as_ref(), Some(&address));
+		match result {
+			Ok(report) => {
+				assert_eq!(report.outcome, ReleaseOutcome::AlreadyReleased);
+				assert_eq!(report.payout.status, RewardPayoutStatus::Released);
+				assert_eq!(report.payout.recipient_wallet.as_ref(), Some(&address));
+				settled += 1;
+			}
+			Err(error) => assert!(matches!(error, RewardsError::Conflict("payoutInFlight"))),
+		}
 	}
+	assert_ne!(settled, 0);
 	let stored = reward_pool(&db, creator, action.id).await.unwrap();
 	assert_eq!((stored.payouts_reserved, stored.payouts_released), (2, 1));
 	let again = reserve_payout(&db, &rewards, pool.pool_id, attempt, account, Utc::now())
@@ -1762,6 +1769,41 @@ async fn a_payout_is_owed_only_while_the_server_would_still_send_it() {
 		let escrow = pool.escrow(&db, &rewards).await;
 		assert_eq!(escrow.stage, EscrowStage::Returnable);
 		assert_eq!((escrow.owed, escrow.returning), (0, 2_000));
+	}
+}
+
+#[tokio::test]
+async fn a_pool_of_another_network_is_never_paid_from_what_this_one_shows() {
+	let wallet = Address::from_bytes(CREATOR_WALLET);
+	for (mint, cluster) in [(None, Some("mainnet")), (Some(MAINNET_USDC_MINT), None)] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let (rewards, pool) = payable(&db).await;
+		let paid = pool.reserve(&db, &rewards).await;
+		let owed = pool.reserve(&db, &rewards).await;
+		// This network has an escrow at the same address, with the same terms.
+		plant_with_releases(&rewards, &pool.funded, wallet, 0b01);
+		let mut row = RewardPoolRow::query().one(&db).await.unwrap();
+		if let Some(mint) = mint {
+			row.mint = mint.to_owned();
+		}
+		if let Some(cluster) = cluster {
+			row.cluster = cluster.to_owned();
+		}
+		row.save(&db).await.unwrap();
+
+		for payout in [paid, owed] {
+			let report = release_payout(&db, &rewards, payout).await.unwrap();
+			assert_eq!(
+				report.outcome,
+				ReleaseOutcome::Failed {
+					code: ReleaseCode::EscrowMismatch,
+					retryable: false
+				}
+			);
+			assert_eq!(report.payout.status, RewardPayoutStatus::Failed);
+		}
+		let row = RewardPoolRow::query().one(&db).await.unwrap();
+		assert_eq!(row.payouts_released, 0);
 	}
 }
 

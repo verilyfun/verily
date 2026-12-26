@@ -9,6 +9,7 @@
 
 mod support;
 
+use leptoskit_db::Db;
 use leptoskit_db::Id;
 use solana_kit_core::crypto::Keypair;
 use support::*;
@@ -42,11 +43,16 @@ use verily_backend::schema::Evidence;
 use verily_backend::schema::EvidenceDecision;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewAppealResolutionRow;
+use verily_backend::schema::NewAttempt;
 use verily_backend::schema::NewEvidenceDecision;
 use verily_backend::schema::NewModerationCaseRow;
+use verily_backend::schema::Reviewer;
 use verily_backend::schema::RewardPayoutRow;
 use verily_backend::schema::RewardPoolRow;
-use verily_rewards::ops::AcceptPayoutReview;
+use verily_rewards::Rewards;
+use verily_rewards::RewardsError;
+use verily_rewards::schema::NewRewardPayoutRow;
+use verily_rewards::store::accept_review;
 use verily_rewards::store::release_payout;
 use verily_rewards::store::reserve_payout;
 use verily_shared::RewardPayoutStatus;
@@ -619,11 +625,16 @@ async fn a_rejection_can_be_appealed_once_by_its_participant() {
 }
 
 async fn reviewed_world() -> World {
-	let mut rewards = planted_rewards();
-	rewards.review_threshold_atoms = 1;
-	let world = world_with(rewards).await;
+	let world = world_with(low_threshold()).await;
 	world.seed().await;
 	world
+}
+
+/// Every reward is large enough to need a reviewer.
+fn low_threshold() -> Rewards {
+	let mut rewards = planted_rewards();
+	rewards.review_threshold_atoms = 1;
+	rewards
 }
 
 async fn link(world: &World, who: &Person, seed: u8) -> String {
@@ -692,6 +703,550 @@ async fn a_person_accepting_valuable_proof_leaves_only_the_wallet_to_link() {
 }
 
 #[tokio::test]
+async fn a_large_payout_goes_to_another_reviewer_when_the_first_one_leaves() {
+	let world = reviewed_world().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	world.grant_reviewer(&rex).await;
+	pending_attempt(&world, &ada, "Westminster").await;
+	for proof in world.call(&rex.identity, ListReviewQueue {}).await.unwrap() {
+		assert!(!proof.accept_only);
+		world
+			.call(&rex.identity, review(&proof.id, true, "It is there."))
+			.await
+			.unwrap();
+	}
+	link(&world, &ada, 7).await;
+	let db = world.db.system("read a payout in a test");
+	let before = RewardPayoutRow::query().one(&db).await.unwrap();
+	assert_eq!(before.status, "reserved");
+	let removed = Reviewer::query()
+		.filter(|row| row.account_id.eq(rex.account()))
+		.delete(&db)
+		.await
+		.unwrap();
+	assert_eq!(removed, 1);
+	assert_eq!(sweep(&world).await, 1);
+	let held = RewardPayoutRow::get(&db, before.id).await.unwrap();
+	assert_eq!(held.status, "heldForReview");
+
+	// Its winner can't accept it, nor can someone without the role.
+	world.grant_reviewer(&ada).await;
+	for person in [&ada, &moe] {
+		assert!(
+			world
+				.call(&person.identity, ListReviewQueue {})
+				.await
+				.unwrap()
+				.is_empty()
+		);
+	}
+	world.grant_reviewer(&moe).await;
+	let queue = world.call(&moe.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	for proof in &queue {
+		assert!(proof.accept_only);
+		assert_eq!(proof.reason, "payout_review");
+	}
+	assert!(queue.iter().any(|proof| proof.media_review_url.is_some()));
+	assert_forbidden(
+		world
+			.call(&ada.identity, review(&queue[0].id, true, "Mine."))
+			.await,
+		"ownProof",
+	);
+	assert_conflict(
+		world
+			.call(&moe.identity, review(&queue[0].id, false, "No."))
+			.await,
+		"reviewAcceptOnly",
+	);
+
+	for (index, proof) in queue.iter().enumerate() {
+		let row = RewardPayoutRow::get(&db, before.id).await.unwrap();
+		assert_eq!(row.status, "heldForReview", "{index} accepted");
+		world
+			.call(&moe.identity, review(&proof.id, true, "It is there."))
+			.await
+			.unwrap();
+		assert_conflict(
+			world
+				.call(&moe.identity, review(&proof.id, true, "Again."))
+				.await,
+			"reviewClosed",
+		);
+	}
+	assert!(
+		world
+			.call(&moe.identity, ListReviewQueue {})
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	let accepted = RewardPayoutRow::get(&db, before.id).await.unwrap();
+	assert_eq!(accepted.status, "reserved");
+	assert_eq!(accepted.person_accepted_by, Some(moe.account().uuid()));
+	assert_eq!(accepted.payout_index, before.payout_index);
+	assert_eq!(accepted.recipient_wallet, before.recipient_wallet);
+	assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
+	assert_eq!(sweep(&world).await, 1);
+	let tried = RewardPayoutRow::get(&db, before.id).await.unwrap();
+	assert_eq!(tried.status, "releasing");
+}
+
+/// Two reviewers who each accept one of the two proofs, before the attempt
+/// was settled.
+async fn plant_shared_review(world: &World, attempt: &str, reviewers: [&Person; 2]) {
+	let db = world.db.system("share a review in a test");
+	let attempt = Id::<Attempt>::from_uuid(attempt.parse().unwrap());
+	let proofs = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt))
+		.all(&db)
+		.await
+		.unwrap();
+	assert_eq!(proofs.len(), 2);
+	for (proof, reviewer) in proofs.iter().zip(reviewers) {
+		NewEvidenceDecision {
+			evidence_id: proof.id,
+			status: "accepted".to_owned(),
+			verifier_type: "human-review".to_owned(),
+			reason_code: "manual_review_accepted".to_owned(),
+			summary: "It is there.".to_owned(),
+			reviewed_by: Some(reviewer.account()),
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+	}
+	Attempt::update()
+		.filter(|row| row.id.eq(attempt))
+		.set(|row| row.status, "collecting_evidence".to_owned())
+		.run(&db)
+		.await
+		.unwrap();
+}
+
+#[tokio::test]
+async fn two_reviewers_may_share_the_proof_of_a_large_reward() {
+	// The one who accepts the last proof settles the attempt, or its
+	// participant does. Neither can read the reviewers' accounts.
+	for by_participant in [false, true] {
+		let world = reviewed_world().await;
+		let ada = world.person("ada@example.com").await;
+		let rex = world.person("rex@example.com").await;
+		let moe = world.person("moe@example.com").await;
+		world.grant_reviewer(&rex).await;
+		world.grant_reviewer(&moe).await;
+		let attempt = pending_attempt(&world, &ada, "Westminster").await;
+		if by_participant {
+			plant_shared_review(&world, &attempt, [&rex, &moe]).await;
+			let outcome = world
+				.call(
+					&ada.identity,
+					CompleteAttempt {
+						attempt_id: attempt.clone(),
+					},
+				)
+				.await
+				.unwrap();
+			assert_eq!(outcome.status, AttemptStatus::Verified);
+		} else {
+			for (index, reviewer) in [&rex, &moe].into_iter().enumerate() {
+				let queue = world
+					.call(&reviewer.identity, ListReviewQueue {})
+					.await
+					.unwrap();
+				assert_eq!(queue.len(), 2 - index);
+				world
+					.call(
+						&reviewer.identity,
+						review(&queue[0].id, true, "It is there."),
+					)
+					.await
+					.unwrap();
+			}
+			let payout = RewardPayoutRow::query().one(&world.db).await.unwrap();
+			assert_eq!(payout.status, "awaitingWallet");
+			assert_eq!(payout.person_accepted_by, Some(moe.account().uuid()));
+			for reviewer in [&rex, &moe] {
+				let queue = world.call(&reviewer.identity, ListReviewQueue {}).await;
+				assert!(queue.unwrap().is_empty());
+			}
+		}
+		assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
+	}
+}
+
+/// Rex and Moe each accepted one of the two proofs, Moe the last one.
+async fn shared_payout(world: &World, reviewers: [&Person; 2]) -> RewardPayoutRow {
+	let ada = world.person("ada@example.com").await;
+	pending_attempt(world, &ada, "Westminster").await;
+	for reviewer in reviewers {
+		world.grant_reviewer(reviewer).await;
+		let queue = world
+			.call(&reviewer.identity, ListReviewQueue {})
+			.await
+			.unwrap();
+		world
+			.call(
+				&reviewer.identity,
+				review(&queue[0].id, true, "It is there."),
+			)
+			.await
+			.unwrap();
+	}
+	link(world, &ada, 7).await;
+	let payout = RewardPayoutRow::query().one(&world.db).await.unwrap();
+	assert_eq!(payout.status, "reserved");
+	assert_eq!(
+		payout.person_accepted_by,
+		Some(reviewers[1].account().uuid())
+	);
+	payout
+}
+
+#[tokio::test]
+async fn a_large_payout_needs_every_reviewer_who_accepted_its_proof() {
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let payout = shared_payout(&world, [&rex, &moe]).await;
+	let db = world.db.system("read a payout in a test");
+	Reviewer::query()
+		.filter(|row| row.account_id.eq(rex.account()))
+		.delete(&db)
+		.await
+		.unwrap();
+
+	// Moe accepted the payout, but only one of its proofs.
+	assert_eq!(sweep(&world).await, 1);
+	let held = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(
+		(held.status.as_str(), held.release_tries),
+		("heldForReview", 0)
+	);
+	assert_eq!(held.person_accepted_by, payout.person_accepted_by);
+	assert_eq!(sweep(&world).await, 0, "it doesn't crowd out the others");
+
+	let queue = world.call(&moe.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 1);
+	assert!(queue[0].accept_only);
+	world
+		.call(&moe.identity, review(&queue[0].id, true, "It is there."))
+		.await
+		.unwrap();
+	let accepted = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(accepted.status, "reserved");
+	assert_eq!(sweep(&world).await, 1, "it is due at once");
+	let tried = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(
+		(tried.status.as_str(), tried.release_tries),
+		("releasing", 1)
+	);
+}
+
+#[tokio::test]
+async fn a_large_payout_is_held_when_required_proof_is_missing() {
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let payout = shared_payout(&world, [&rex, &moe]).await;
+	let db = world.db.system("lose proof in a test");
+	let lost = Evidence::query()
+		.filter(|row| {
+			row.attempt_id
+				.eq(Id::<Attempt>::from_uuid(payout.attempt_id))
+		})
+		.first(&db)
+		.await
+		.unwrap()
+		.unwrap();
+	Evidence::query()
+		.filter(|row| row.id.eq(lost.id))
+		.delete(&db)
+		.await
+		.unwrap();
+
+	// A reviewer accepted all that is left.
+	assert_eq!(sweep(&world).await, 1);
+	let held = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(
+		(held.status.as_str(), held.release_tries),
+		("heldForReview", 0)
+	);
+}
+
+#[tokio::test]
+async fn a_large_payout_goes_on_when_its_reviewer_is_enabled_again() {
+	let world = reviewed_world().await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let payout = shared_payout(&world, [&rex, &moe]).await;
+	let db = world.db.system("disable a reviewer in a test");
+	world
+		.auth
+		.disable(rex.account(), &leptoskit_auth::RequestInfo::default())
+		.await
+		.unwrap();
+	assert_eq!(sweep(&world).await, 1);
+	let held = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(held.status, "heldForReview");
+
+	world.auth.enable(rex.account()).await.unwrap();
+	// As if ten minutes had passed.
+	RewardPayoutRow::update()
+		.set(|row| row.release_due_at, None)
+		.run(&db)
+		.await
+		.unwrap();
+	assert_eq!(sweep(&world).await, 1);
+	let tried = RewardPayoutRow::get(&db, payout.id).await.unwrap();
+	assert_eq!(tried.status, "releasing");
+}
+
+#[tokio::test]
+async fn closed_accounts_do_not_fill_the_queue() {
+	queue_leaves_out_closed_accounts(&reviewed_world().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_review_queue_test with PostGIS"]
+async fn postgres_leaves_closed_accounts_out_of_the_queue() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	assert!(url.ends_with("/verily_review_queue_test"));
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let world = build_world(db, low_threshold());
+	world.seed().await;
+	queue_leaves_out_closed_accounts(&world).await;
+}
+
+async fn queue_leaves_out_closed_accounts(world: &World) {
+	const MANY: i64 = 101;
+	let rex = world.person("rex@example.com").await;
+	let gone = world.person("gone@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let ada = world.person("ada@example.com").await;
+	pending_attempt(world, &ada, "Westminster").await;
+	let db = world.db.system("fill the queue in a test");
+	let pool = RewardPoolRow::query().first(&db).await.unwrap().unwrap();
+	let before = chrono::Utc::now() - chrono::Duration::days(1);
+	for index in 0..MANY {
+		for (status, held) in [("pending_review", false), ("verified", true)] {
+			let attempt = NewAttempt {
+				action_id: pool.action_id,
+				participant_id: gone.account(),
+				period_key: format!("{status}-{index}"),
+				idempotency_key: format!("{status}-{index}"),
+				status: status.to_owned(),
+				verification_score: None,
+				rejection_code: None,
+				reward_outcome: None,
+				submitted_at: Some(before),
+				verified_at: None,
+			}
+			.insert(&db)
+			.await
+			.unwrap();
+			if held {
+				hold_payout(&db, &pool, &attempt, index, before).await;
+			}
+		}
+	}
+	let queue = async || {
+		world
+			.call(&rex.identity, ListReviewQueue {})
+			.await
+			.unwrap()
+			.len()
+	};
+	assert_eq!(queue().await, 0, "the oldest hundred have no proof");
+	NewAccountClosureRow {
+		account_id: gone.account(),
+	}
+	.insert(&db)
+	.await
+	.unwrap();
+	assert_eq!(queue().await, 2);
+	hold_payout_of_ada(world, &rex, &db).await;
+	assert_eq!(queue().await, 2);
+}
+
+/// Ada's reward is held because its threshold was lowered after a reviewer
+/// accepted the proof.
+async fn hold_payout_of_ada(world: &World, rex: &Person, db: &Db) {
+	for proof in world.call(&rex.identity, ListReviewQueue {}).await.unwrap() {
+		world
+			.call(&rex.identity, review(&proof.id, true, "It is there."))
+			.await
+			.unwrap();
+	}
+	RewardPayoutRow::update()
+		.filter(|row| row.status.eq("awaitingWallet"))
+		.set(|row| row.status, "heldForReview".to_owned())
+		.run(db)
+		.await
+		.unwrap();
+}
+
+async fn hold_payout(
+	db: &Db,
+	pool: &RewardPoolRow,
+	attempt: &Attempt,
+	index: i64,
+	created_at: chrono::DateTime<chrono::Utc>,
+) {
+	NewRewardPayoutRow {
+		pool_id: pool.id,
+		attempt_id: attempt.id.uuid(),
+		account_id: attempt.participant_id.uuid(),
+		payout_index: 1_000 + index,
+		amount: pool.amount_per_payout,
+		status: "heldForReview".to_owned(),
+		action_title: "Photograph the river".to_owned(),
+		recipient_wallet: None,
+		release_signature: None,
+		person_accepted_at: None,
+		person_accepted_by: None,
+		payable_until: pool.refund_after,
+		release_tries: 0,
+		release_due_at: None,
+		last_error_code: None,
+		sent_signature: None,
+		sent_last_valid_height: None,
+		reported_at: None,
+		created_at,
+		updated_at: created_at,
+	}
+	.insert(db)
+	.await
+	.unwrap();
+}
+
+#[tokio::test]
+async fn proof_accepted_by_a_reviewer_who_left_is_looked_at_again_before_a_large_reward() {
+	let world = reviewed_world().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	world.grant_reviewer(&rex).await;
+	world.grant_reviewer(&moe).await;
+	pending_attempt(&world, &ada, "Westminster").await;
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	world
+		.call(&rex.identity, review(&queue[0].id, true, "It is there."))
+		.await
+		.unwrap();
+	// The role is still theirs, but the account is not.
+	NewAccountClosureRow {
+		account_id: rex.account(),
+	}
+	.insert(&world.db.system("close a reviewer in a test"))
+	.await
+	.unwrap();
+	world
+		.call(&moe.identity, review(&queue[1].id, true, "It is there."))
+		.await
+		.unwrap();
+	assert_eq!(status(&world, &ada).await, AttemptStatus::PendingReview);
+	let again = world.call(&moe.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(again.len(), 1);
+	assert_eq!(again[0].id, queue[0].id);
+	assert_eq!(again[0].reason, "payout_review");
+	assert!(!again[0].accept_only);
+	world
+		.call(&moe.identity, review(&again[0].id, true, "I agree."))
+		.await
+		.unwrap();
+	assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
+	let payout = RewardPayoutRow::query().one(&world.db).await.unwrap();
+	assert_eq!(payout.status, "awaitingWallet");
+	assert_eq!(payout.person_accepted_by, Some(moe.account().uuid()));
+}
+
+#[tokio::test]
+async fn a_payout_held_by_a_lower_threshold_only_needs_a_reviewer_to_accept_it() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	pending_attempt(&world, &ada, "Westminster").await;
+	for proof in world.call(&rex.identity, ListReviewQueue {}).await.unwrap() {
+		world
+			.call(&rex.identity, review(&proof.id, true, "It is there."))
+			.await
+			.unwrap();
+	}
+	let db = world.db.system("hold a payout in a test");
+	let mut row = RewardPayoutRow::query().one(&db).await.unwrap();
+	assert_eq!(row.person_accepted_by, None);
+	row.status = "heldForReview".to_owned();
+	row.save(&db).await.unwrap();
+
+	// A reviewer accepted all of it before, so one more look is enough.
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	world
+		.call(&rex.identity, review(&queue[1].id, true, "Still there."))
+		.await
+		.unwrap();
+	let accepted = RewardPayoutRow::get(&db, row.id).await.unwrap();
+	assert_eq!(accepted.person_accepted_by, Some(rex.account().uuid()));
+	assert!(
+		world
+			.call(&rex.identity, ListReviewQueue {})
+			.await
+			.unwrap()
+			.is_empty()
+	);
+
+	// The photo stays for as long as somebody still has to see it, and no
+	// longer. Creators can end a reward early, which moves the pool's date only.
+	let retain = async || {
+		verily_backend::jobs::run_evidence_retention_sweep_at(
+			&world.db,
+			&world.backend,
+			chrono::Utc::now() + chrono::Duration::days(8),
+		)
+		.await
+		.unwrap()
+	};
+	row.status = "heldForReview".to_owned();
+	row.save(&db).await.unwrap();
+	assert_eq!(retain().await, 0);
+	let mut pool = RewardPoolRow::get(&db, row.pool_id).await.unwrap();
+	pool.status = "ended".to_owned();
+	pool.refund_after = chrono::Utc::now();
+	pool.save(&db).await.unwrap();
+	assert_conflict(
+		world
+			.call(&rex.identity, review(&queue[1].id, true, "Too late."))
+			.await,
+		"reviewClosed",
+	);
+	assert_eq!(retain().await, 1);
+	assert!(
+		world
+			.call(&rex.identity, ListReviewQueue {})
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	assert_conflict(
+		world
+			.call(&rex.identity, review(&queue[0].id, true, "Too late."))
+			.await,
+		"reviewClosed",
+	);
+}
+
+#[tokio::test]
 async fn a_wallet_first_hold_needs_another_granted_reviewer_and_keeps_its_recipient() {
 	let world = reviewed_world().await;
 	let ada = world.person("ada@example.com").await;
@@ -714,11 +1269,15 @@ async fn a_wallet_first_hold_needs_another_granted_reviewer_and_keeps_its_recipi
 	.unwrap();
 	let wallet = link(&world, &ada, 8).await;
 	link(&world, &ada, 9).await;
-	let accept = || AcceptPayoutReview {
-		payout_id: payout.view.id.to_string(),
+	let accept = async |person: &Person| {
+		accept_review(&world.db, person.account().uuid(), payout.view.id).await
 	};
-	assert_unauthorized(world.call(&ada.identity, accept()).await);
-	assert_unauthorized(world.call(&rex.identity, accept()).await);
+	for person in [&ada, &rex] {
+		assert!(matches!(
+			accept(person).await,
+			Err(RewardsError::Unauthorized)
+		));
+	}
 	assert_eq!(sweep(&world).await, 0);
 	let mut held = RewardPayoutRow::query().one(&world.db).await.unwrap();
 	assert_eq!(held.status, "heldForReview");
@@ -733,11 +1292,17 @@ async fn a_wallet_first_hold_needs_another_granted_reviewer_and_keeps_its_recipi
 		.await
 		.unwrap();
 	assert_eq!(blocked.payout.status, RewardPayoutStatus::HeldForReview);
-	let ready = world.call(&rex.identity, accept()).await.unwrap();
+	let ready = accept(&rex).await.unwrap();
 	assert_eq!(ready.status, RewardPayoutStatus::Reserved);
 	assert_eq!(ready.recipient_wallet, Some(wallet));
-	assert_conflict(world.call(&rex.identity, accept()).await, "reviewClosed");
-	assert_eq!(sweep(&world).await, 1);
+	assert!(matches!(
+		accept(&rex).await,
+		Err(RewardsError::Conflict("reviewClosed"))
+	));
+	// This payout has no attempt whose proof the server's own job could check.
+	release_payout(&world.db, &world.rewards, payout.view.id)
+		.await
+		.unwrap();
 	let retry = RewardPayoutRow::get(&world.db, held.id).await.unwrap();
 	assert_eq!(retry.status, "releasing");
 	assert_eq!(retry.payout_index, held.payout_index);
@@ -778,8 +1343,11 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 		if index % 5 < 3 {
 			row.recipient_wallet = Some(Keypair::from_seed(&[3; 32]).address().to_string());
 		}
+		if row.status == "failed" {
+			row.release_due_at = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+		}
 		row.save(&world.db).await.unwrap();
-		if index % 5 < 3 {
+		if matches!(row.status.as_str(), "released" | "expired") {
 			let result = release_payout(&world.db, &world.rewards, row.id.uuid()).await;
 			if row.status == "released" {
 				assert_eq!(
@@ -836,7 +1404,7 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 		row.save(&world.db).await.unwrap();
 	}
 	assert_eq!(sweep(&world).await, 2);
-	assert_eq!(sweep(&world).await, 2);
+	assert_eq!(sweep(&world).await, 0, "the next try waits a minute");
 	let rows = RewardPayoutRow::query()
 		.filter(|p| p.account_id.eq(ada.account().uuid()))
 		.all(&world.db)
@@ -844,23 +1412,36 @@ async fn recovery_skips_old_closed_and_blocked_rows_before_limiting_and_repairs_
 		.unwrap();
 	for row in rows {
 		assert_eq!(row.payout_index, 15);
+		assert!(row.release_signature.is_none());
+		if row.person_accepted_by.is_some() {
+			// Rex accepted the payout, but nobody the proof behind it.
+			assert_eq!(row.status, "heldForReview");
+			assert_eq!(row.release_tries, 0);
+			continue;
+		}
 		assert_eq!(row.recipient_wallet.as_ref(), Some(&wallet));
 		assert_eq!(row.status, "releasing");
-		assert!(row.release_signature.is_none());
 	}
 }
 
 #[tokio::test]
-async fn recovery_rotates_a_full_batch_of_rolled_back_releases() {
+async fn payouts_that_cannot_be_tried_do_not_hold_up_the_others() {
 	let world = world().await;
 	world.seed().await;
 	let mut pools = RewardPoolRow::query().all(&world.db).await.unwrap();
 	let mut broken = pools.pop().unwrap();
 	let healthy = pools.pop().unwrap();
-	// Still selectable, but release rolls back before reading the planted escrow.
 	broken.max_payouts = 25;
-	broken.escrow_address = None;
 	broken.save(&world.db).await.unwrap();
+	world
+		.db
+		.run_script(&format!(
+			"CREATE TRIGGER fail_claim BEFORE UPDATE OF status ON reward_payouts
+			 WHEN OLD.pool_id = x'{}' BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+			broken.id.uuid().simple()
+		))
+		.await
+		.unwrap();
 	let wallet = Keypair::from_seed(&[7; 32]).address().to_string();
 	let mut rows = Vec::new();
 	for index in 0..=25 {
@@ -875,40 +1456,75 @@ async fn recovery_rotates_a_full_batch_of_rolled_back_releases() {
 		)
 		.await
 		.unwrap();
-		let mut row = RewardPayoutRow::get(&world.db, Id::from_uuid(payout.view.id))
+		let id = Id::from_uuid(payout.view.id);
+		RewardPayoutRow::update()
+			.filter(|row| row.id.eq(id))
+			.set(|row| row.recipient_wallet, Some(wallet.clone()))
+			.run(&world.db)
 			.await
 			.unwrap();
-		row.status = "reserved".into();
-		row.recipient_wallet = Some(wallet.clone());
-		row.updated_at = chrono::DateTime::UNIX_EPOCH + chrono::Duration::seconds(index);
-		row.save(&world.db).await.unwrap();
-		rows.push(row);
+		rows.push(RewardPayoutRow::get(&world.db, id).await.unwrap());
 	}
 	let ready = rows.pop().unwrap();
 
-	assert_eq!(sweep(&world).await, 25);
-	let waiting = RewardPayoutRow::get(&world.db, ready.id).await.unwrap();
-	assert_eq!(waiting.status, "reserved");
-	assert_eq!(waiting.updated_at, ready.updated_at);
-	assert_eq!(sweep(&world).await, 25);
-	let retried = RewardPayoutRow::get(&world.db, ready.id).await.unwrap();
-	assert_eq!(retried.status, "releasing");
-	assert_eq!(retried.payout_index, ready.payout_index);
-	assert_eq!(retried.recipient_wallet, ready.recipient_wallet);
-	assert!(retried.release_signature.is_none());
+	assert_eq!(sweep(&world).await, 26);
+	assert_eq!(sweep(&world).await, 0);
+	let tried = RewardPayoutRow::get(&world.db, ready.id).await.unwrap();
+	assert_eq!(tried.release_tries, 1);
+	assert_eq!(tried.payout_index, ready.payout_index);
+	assert_eq!(tried.recipient_wallet, ready.recipient_wallet);
+	assert!(tried.release_signature.is_none());
 	for before in rows {
 		let after = RewardPayoutRow::get(&world.db, before.id).await.unwrap();
-		assert!(after.updated_at > waiting.updated_at);
+		assert!(after.release_due_at.unwrap() > chrono::Utc::now());
+		assert_eq!(after.release_tries, 0);
 		assert_eq!(after.status, before.status);
-		assert_eq!(after.attempt_id, before.attempt_id);
 		assert_eq!(after.payout_index, before.payout_index);
-		assert_eq!(after.recipient_wallet, before.recipient_wallet);
-		assert!(after.release_signature.is_none());
 	}
 	for (pool, reserved) in [(broken, 25), (healthy, 1)] {
 		let pool = RewardPoolRow::get(&world.db, pool.id).await.unwrap();
 		assert_eq!(pool.payouts_reserved, reserved);
 		assert_eq!(pool.payouts_released, 0);
+	}
+}
+
+#[tokio::test]
+async fn a_payout_that_failed_is_tried_again_once_it_is_due() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	link(&world, &ada, 7).await;
+	let pool = RewardPoolRow::query()
+		.first(&world.db)
+		.await
+		.unwrap()
+		.unwrap();
+	let payout = reserve_payout(
+		&world.db,
+		&world.rewards,
+		pool.chain_pool_id,
+		Uuid::new_v4(),
+		ada.account().uuid(),
+		chrono::Utc::now(),
+	)
+	.await
+	.unwrap();
+	let id = Id::from_uuid(payout.view.id);
+	// Someone thawed the token account, or topped up the escrow.
+	for (status, tries) in [("reserved", 0), ("releasing", 1), ("failed", 2)] {
+		let mut row = RewardPayoutRow::get(&world.db, id).await.unwrap();
+		assert_eq!(row.release_tries, tries);
+		row.status = status.to_owned();
+		row.release_due_at = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+		row.save(&world.db).await.unwrap();
+		assert_eq!(sweep(&world).await, 0, "{status} isn't due");
+		row.release_due_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+		row.save(&world.db).await.unwrap();
+		assert_eq!(sweep(&world).await, 1, "{status} is due");
+		let tried = RewardPayoutRow::get(&world.db, id).await.unwrap();
+		assert_eq!(tried.status, "releasing");
+		assert_eq!(tried.last_error_code.as_deref(), Some("signer_unavailable"));
+		assert_eq!(tried.payout_index, 0);
 	}
 }
 

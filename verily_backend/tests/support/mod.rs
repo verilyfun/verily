@@ -73,7 +73,7 @@ pub fn world_on(db: Db) -> World {
 	build_world(db, planted_rewards())
 }
 
-fn build_world(db: Db, rewards: Rewards) -> World {
+pub fn build_world(db: Db, rewards: Rewards) -> World {
 	let auth = Auth::builder(&db, Keys::single("test", [7; 32]))
 		.mailer(leptoskit_auth::Mailbox::new())
 		.dev_sign_in()
