@@ -13,8 +13,10 @@ use leptoskit_axum::axum::http::StatusCode;
 use leptoskit_axum::axum::http::header;
 use leptoskit_config::LeptoskitConfig;
 use leptoskit_config::McpAuthMode;
+use leptoskit_db::Connection;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::Statement;
 use serde_json::json;
 use tower::ServiceExt as _;
 use url::form_urlencoded::Serializer;
@@ -77,6 +79,44 @@ async fn discovery_uses_the_configured_origin_through_the_spa_fallback() {
 			StatusCode::UNAUTHORIZED,
 		)
 		.await;
+	}
+}
+
+/// Anyone may have the built page, so serving it never asks who wants it.
+/// Every real route stays behind the session layer.
+#[tokio::test]
+async fn static_files_read_no_session_and_real_routes_still_refuse_other_sites() {
+	let app = App::start(&config()).await;
+	let cookie = app.sign_in("ada@example.com").await;
+
+	let mut forged = browser(post("/auth/sign-out", &json!({})), &cookie);
+	forged
+		.headers_mut()
+		.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+	app.send(forged, StatusCode::FORBIDDEN).await;
+	let kept = app
+		.json(browser(get("/auth/session"), &cookie), StatusCode::OK)
+		.await;
+	assert!(kept["session"].is_object(), "{kept}");
+
+	// Without its table, any request that looks the session up fails.
+	app.db
+		.system("hide the sessions in a test")
+		.execute(Statement::new(
+			"ALTER TABLE auth_sessions RENAME TO hidden_sessions",
+			vec![],
+		))
+		.await
+		.unwrap();
+	app.send(
+		browser(get("/auth/session"), &cookie),
+		StatusCode::INTERNAL_SERVER_ERROR,
+	)
+	.await;
+	for path in ["/", "/index.html", "/actions/mine"] {
+		let page = app.send(browser(get(path), &cookie), StatusCode::OK).await;
+		let kind = page.headers()[header::CONTENT_TYPE].to_str().unwrap();
+		assert!(kind.starts_with("text/html"), "{path}: {kind}");
 	}
 }
 
