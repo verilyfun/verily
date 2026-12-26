@@ -42,6 +42,7 @@ use crate::model::ActionDetail;
 use crate::model::ActionUptake;
 use crate::model::AttemptOpened;
 use crate::model::AttemptStatus;
+use crate::model::DraftRecurrence;
 use crate::model::ProofNeed;
 use crate::model::WinLimit;
 use crate::ops::BeginAttempt;
@@ -203,17 +204,20 @@ fn page(
 							.seed(chrome::seed_for(&item.id) + 17)
 							.build()
 					};
-					let status = blocked.or_else(|| {
-						if starting.get() {
-							Some(l10n.action_starting().to_owned())
-						} else {
-							said.get()
-						}
-					});
 					let footer = if is_finished(&item) {
 						let again = attempt::dated(item.again_at.as_deref(), &l10n);
-						Start(again.map(|date| l10n.action_again_at(&date)), None)
+						let again = again.map(|date| l10n.action_again_at(&date));
+						// Without a next time, a daily action says why.
+						let daily = item.recurrence == Some(DraftRecurrence::Daily);
+						Start(again.or(blocked.filter(|_| daily)), None)
 					} else {
+						let status = blocked.or_else(|| {
+							if starting.get() {
+								Some(l10n.action_starting().to_owned())
+							} else {
+								said.get()
+							}
+						});
 						Start(status, Some(start))
 					};
 					details(item, now, &edit, reward, footer)
@@ -692,7 +696,6 @@ mod tests {
 
 	use crate::model::AppealStatus;
 	use crate::model::AttemptRow;
-	use crate::model::DraftRecurrence;
 	use crate::model::ModerationCaseRow;
 	use crate::model::PayoutsTaken;
 	use crate::model::ProofKind;
@@ -2065,6 +2068,58 @@ mod tests {
 		// That is the last word on it.
 		page.pass(60 * 60);
 		assert_eq!(page.asked(), [5, 10, 15]);
+	}
+
+	#[test]
+	fn proof_is_asked_about_again_right_after_the_clock_is_set_back() {
+		for failed in [false, true] {
+			let mut page = Dated::serving("2026-12-24T10:00:00Z", 60 * 60, |now| ActionDetail {
+				mine: Some(mine(if now >= time("2026-12-24T09:01:30Z") {
+					AttemptStatus::PendingReview
+				} else {
+					AttemptStatus::Verifying
+				})),
+				..action()
+			});
+			// The last answer or failure is about an hour ahead of what follows.
+			page.down.store(failed, Ordering::SeqCst);
+			page.pass(60);
+			page.down.store(false, Ordering::SeqCst);
+			page.fast.store(0, Ordering::SeqCst);
+			crate::test_runtime::set_clock(time("2026-12-24T09:01:00Z").timestamp_millis());
+			let early = page.asked().len();
+			page.pass(40);
+			let asked = page.asked().len() - early;
+			assert!((6..=8).contains(&asked), "{failed}: {asked}");
+			assert!(!page.ui.tree().contains("Checking your proof"));
+		}
+	}
+
+	#[test]
+	fn a_finished_daily_action_says_why_there_is_no_next_time() {
+		let paused = "It's paused, so nobody can start it.";
+		let full = "Everyone this action could take has already finished it.";
+		for (state, recurrence, says) in [
+			(
+				ActionAvailability::Paused,
+				DraftRecurrence::Daily,
+				Some(paused),
+			),
+			(ActionAvailability::Full, DraftRecurrence::Daily, Some(full)),
+			// There was never going to be a next time.
+			(ActionAvailability::Paused, DraftRecurrence::Once, None),
+		] {
+			let mut item = action();
+			item.availability = Some(state);
+			item.recurrence = Some(recurrence);
+			item.mine = Some(mine(AttemptStatus::Verified));
+			let (ui, _) = screen(item);
+			assert!(ui.find_all(&button("Start")).is_empty());
+			for words in [paused, full] {
+				let shown = !ui.find_all(&Finder::text(words)).is_empty();
+				assert_eq!(shown, says == Some(words), "{state:?} {recurrence:?}");
+			}
+		}
 	}
 
 	#[test]

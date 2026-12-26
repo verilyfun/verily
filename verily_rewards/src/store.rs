@@ -796,6 +796,12 @@ async fn replace_locked(
 /// matching what the program does on chain. A missing gateway or endpoint fails
 /// closed and leaves the row untouched, so a retry rebuilds the plan.
 ///
+/// If the creator has ended the escrow on chain already, the reward ends when
+/// the escrow did. [`watch_escrows`] looks only at funded pools, so it would never
+/// correct a later end. An answer that isn't certain doesn't keep the reward
+/// running: it ends now. An escrow that is gone is `escrowClosed`, and nothing is
+/// stored, because [`confirm_close`] records that and settles the payouts too.
+///
 /// The pool ends here, before the creator signs, so a creator who never signs
 /// leaves the escrow running to its original end, and the money comes back only
 /// after that. Asking again returns the transaction again for as long as it
@@ -812,26 +818,34 @@ pub async fn end_early(
 	action_id: Uuid,
 ) -> Result<RewardEndPlan, RewardsError> {
 	let pool = owned_pool(connection, creator_id, action_id).await?;
-	let again = match parse_status(&pool.status) {
-		Some(RewardPoolStatus::Funded) => false,
+	let (again, own_end) = match parse_status(&pool.status) {
+		Some(RewardPoolStatus::Funded) => match try_escrow(rewards, &pool).await? {
+			Ok(EscrowState::Open(open)) => {
+				(false, DateTime::from_timestamp(open.escrow.expires_at, 0))
+			}
+			Ok(EscrowState::Closed) => {
+				return Err(RewardsError::Reward(RewardProblem::EscrowClosed));
+			}
+			Err(_) => (false, None),
+		},
+		// An escrow that can still end was never ended before, so its end isn't
+		// earlier than the stored one.
 		Some(RewardPoolStatus::Ended)
 			if matches!(
 				read_escrow(rewards, &pool).await?,
 				EscrowState::Open(open) if open.can_end_early()
 			) =>
 		{
-			true
+			(true, None)
 		}
 		_ => return Err(RewardsError::Reward(RewardProblem::PoolEnded)),
 	};
-	if !same_network(rewards, &pool) || !rewards.chain_ready() {
-		return Err(RewardsError::Unavailable);
-	}
 	let (creator, escrow) = creator_escrow(rewards, &pool)?;
 	let instruction = chain::build_end_early_instruction(rewards.program_id(), creator, escrow);
 	let unsigned_transaction = creator_transaction(rewards, creator, &[instruction]).await?;
 	let now = Utc::now();
-	let pool = end_pool(connection, &pool, now, refund_delay(&pool)).await?;
+	let end = own_end.unwrap_or(now).min(now);
+	let pool = end_pool(connection, &pool, end, refund_delay(&pool)).await?;
 	Ok(RewardEndPlan {
 		pool_id: pool.chain_pool_id,
 		expires_at: pool.expires_at,

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Runs the backend tests that `cargo test` skips because they need PostgreSQL
-# with PostGIS. `devenv shell test:postgres` and the `postgres` job in
-# .github/workflows/ci.yml both run this.
+# Runs the backend and rewards tests that `cargo test` skips because they need
+# PostgreSQL, most of them with PostGIS. `devenv shell test:postgres` and the
+# `postgres` job in .github/workflows/ci.yml both run this.
 #
 # Usage:
 #   VERILY_TEST_POSTGRES_SERVER=postgres://postgres@127.0.0.1:8191 tool/test_postgres.sh
 #
-# Each test migrates an empty database of its own, named in its `#[ignore]`
+# Each test fills an empty database of its own, named in its `#[ignore]`
 # reason, and runs against that database only. This drops and recreates those
 # databases (`verily_*_test`) and touches no other database on the server.
 
@@ -17,7 +17,7 @@ server="${server%/}"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # Found from the source, so a new or renamed test cannot stay skipped.
-ignored="$(grep -rn --include='*.rs' '#\[ignore' verily_backend/src verily_backend/tests | sort)"
+ignored="$(grep -rn --include='*.rs' '#\[ignore' verily_{backend,rewards}/{src,tests} | sort)"
 reason='VERILY_TEST_POSTGRES_URL pointing to an empty (verily_[a-z_]+_test) '
 declaration='^[[:space:]]*(async )?fn ([A-Za-z0-9_]+)\('
 
@@ -40,7 +40,7 @@ while IFS= read -r line; do
 	name="${BASH_REMATCH[2]}"
 
 	case "$file" in
-		verily_backend/src/*) target=(--lib) ;;
+		*/src/*) target=(--lib) ;;
 		*) target=(--test "$(basename "$file" .rs)") ;;
 	esac
 
@@ -49,7 +49,7 @@ while IFS= read -r line; do
 		--command="CREATE DATABASE $database"
 	status=0
 	output="$(VERILY_TEST_POSTGRES_URL="$server/$database" \
-		cargo test -p verily_backend "${target[@]}" --locked -- --ignored "$name" </dev/null)" || status=$?
+		cargo test -p "${file%%/*}" "${target[@]}" --locked -- --ignored "$name" </dev/null)" || status=$?
 	printf '%s\n' "$output"
 	if ((status != 0)); then
 		exit "$status"

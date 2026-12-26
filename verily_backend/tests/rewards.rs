@@ -1333,6 +1333,12 @@ async fn a_creator_takes_back_what_nobody_earned() {
 			.stage,
 		RewardEscrowStage::ClosedOnChain
 	);
+	// A page from before the close still has the button that ends the reward.
+	let end = EndRewardEarly {
+		action_id: action.clone(),
+	};
+	assert_invalid(world.call(&ada.identity, end).await, "escrowClosed");
+	assert_eq!(pool_row(&world, &action).await.status, "funded");
 	let closed = confirm_close(&world, &ada.identity, &action).await.unwrap();
 	assert_eq!(closed.status, "closed");
 	assert!(!closed.funded);

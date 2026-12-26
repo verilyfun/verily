@@ -466,7 +466,7 @@ pub(super) mod tests {
 			l10n.editor_description_label(),
 			l10n.editor_place_pin(),
 			l10n.editor_proof_title_label(),
-			l10n.editor_opens_label(),
+			l10n.editor_max_completions_label(),
 			l10n.editor_reward_amount_label(),
 		];
 		let mut draft = Screen::editing(action(DraftStatus::Draft));
@@ -678,7 +678,7 @@ pub(super) mod tests {
 			l10n.editor_description_label(),
 			l10n.editor_place_pin(),
 			l10n.editor_proof_title_label(),
-			l10n.editor_opens_label(),
+			l10n.editor_max_completions_label(),
 			l10n.editor_reward_amount_label(),
 			l10n.editor_reward_max_payouts_label(),
 		] {

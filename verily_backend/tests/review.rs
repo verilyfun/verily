@@ -903,6 +903,47 @@ async fn a_reviewer_sees_when_proof_arrived_and_what_it_would_pay() {
 }
 
 #[tokio::test]
+async fn proof_shows_no_amount_once_others_took_every_completion() {
+	let world = reviewed_world().await;
+	let ada = world.person("ada@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let first = pending_attempt(&world, &moe, "book market").await;
+	let second = pending_attempt(&world, &ada, "book market").await;
+	let db = world.db.system("limit an action in a test");
+	let attempt = Id::<Attempt>::from_uuid(first.parse().unwrap());
+	let attempt = Attempt::get(&db, attempt).await.unwrap();
+	let mut action = ActionRow::get(&db, attempt.action_id).await.unwrap();
+	action.max_verified_completions = Some(action.verified_completions + 1);
+	action.save(&db).await.unwrap();
+
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	let amounts = queue.iter().map(|proof| proof.pays.as_deref());
+	assert!(amounts.eq([Some("1 USDC"); 2]));
+	let proof = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt.id))
+		.one(&db)
+		.await
+		.unwrap();
+	let accept = review(&proof.id.to_string(), true, "Heard the word.");
+	world.call(&rex.identity, accept).await.unwrap();
+	assert_eq!(status(&world, &moe).await, AttemptStatus::Verified);
+
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 1);
+	assert_eq!(queue[0].pays, None);
+	// Accepting it pays nothing, as the queue says.
+	let accept = review(&queue[0].id, true, "Heard the word.");
+	world.call(&rex.identity, accept).await.unwrap();
+	assert_eq!(status(&world, &ada).await, AttemptStatus::CapacityReached);
+	let paid = RewardPayoutRow::query().all(&db).await.unwrap();
+	assert_eq!(paid.len(), 1);
+	assert_ne!(paid[0].attempt_id.to_string(), second);
+}
+
+#[tokio::test]
 async fn a_large_payout_goes_to_another_reviewer_when_the_first_one_leaves() {
 	let world = reviewed_world().await;
 	let ada = world.person("ada@example.com").await;
@@ -930,6 +971,14 @@ async fn a_large_payout_goes_to_another_reviewer_when_the_first_one_leaves() {
 	assert_eq!(sweep(&world).await, 1);
 	let held = RewardPayoutRow::get(&db, before.id).await.unwrap();
 	assert_eq!(held.status, "heldForReview");
+	// It took the last completion itself, so it's still paid.
+	let mut action = ActionRow::query()
+		.filter(|row| row.verified_completions.eq(1))
+		.one(&db)
+		.await
+		.unwrap();
+	action.max_verified_completions = Some(1);
+	action.save(&db).await.unwrap();
 
 	// Its winner can't accept it, nor can someone without the role.
 	world.grant_reviewer(&ada).await;
