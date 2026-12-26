@@ -305,8 +305,9 @@ And this is the question after you select **Publish**:
 ### If funding doesn't finish
 
 You don't have to wait on the page. After you approve the transaction, Verily
-looks for the money for about three minutes, and it looks again each time you
-open the draft. Looking doesn't need your wallet.
+looks for the money for about three minutes. After that it looks again every few
+minutes by itself, and each time you open the draft. Looking doesn't need your
+wallet.
 
 **Don't approve it a second time to hurry it along.** Look in your wallet to see
 what was sent, then do what the form's message needs:
@@ -318,28 +319,35 @@ what was sent, then do what the form's message needs:
 | "We can't see the escrow yet."                                                            | If you approved it, wait a moment, then select **Check the escrow again**. If you didn't, select **Fund reward**.           |
 | "Solana has your escrow, and it's almost final."                                          | Wait a moment, then select **Check the escrow again**.                                                                      |
 | "We can't tell yet whether it went through."                                              | Select **Check the escrow again** before you approve anything else.                                                         |
-| "No money was locked. You can change this draft, or fund it as it is."                    | Do either. What you were asked to approve before can't lock any money now.                                                  |
-| "No money was locked, so you can change this draft again."                                | The reward's end date has passed too. Choose a later one, select **Save draft**, then fund it.                              |
+| "No money is locked. You can change this draft, or fund it as it is."                     | Do either. What you were asked to approve before can't lock any money now.                                                  |
+| "No money is locked, so you can change this draft again."                                 | The reward's end date has passed too. Choose a later one, select **Save draft**, then fund it.                              |
 | "This reward's end date has passed."                                                      | Do the same: a later end date, **Save draft**, then **Fund reward**.                                                        |
 | "You started funding this reward with another wallet, so nothing was sent from this one." | Use the first wallet. To use this one instead, wait five minutes and try again.                                             |
 | "This draft was changed somewhere else, so no money was sent."                            | Read the newer version. If it's right, fund it.                                                                             |
-| "There's an escrow, but it doesn't match this reward, so we can't use it."                | Don't fund it again. Post a new action, and see below for the money.                                                        |
+| "There's an escrow, but it doesn't match this reward, so we can't use it."                | Get the money back first, as described below. Then you can change the draft and fund it again.                              |
 | "The wallet request didn't finish. Try again."                                            | Select **Fund reward** again with the same wallet.                                                                          |
 | "Rewards aren't available on this server yet."                                            | Nobody has turned rewards on for this server. You can't fund one here, but you can post the action without a reward.        |
 
 **If you decline, the draft stays fixed for about five minutes.** Until then, a
 request that your wallet already has could still lock the money. Keep the page
-open, or open the draft again later. Once Verily sees that no money was locked,
-the form says so, and you can change everything again.
+open, or come back later. Once Verily sees that no money was locked, the form
+says so, and you can change everything again.
 
 After those five minutes, an old request in your wallet can't lock anything. The
 escrow program refuses it, however late you approve it.
 
-**If the escrow doesn't match,** the money isn't lost, but it's locked until the
-refund date. Then only the wallet that sent it can take it back, and for now
-that needs a transaction made outside the app.
-[The escrow program's instructions](reward-escrow.md#instructions) describe it
-as `CloseEscrow`.
+**If the escrow doesn't match,** the money isn't lost, and nobody can earn it. The
+draft shows **Get your money back** with what's in the escrow and the date from
+which you can take it back. You need the wallet that funded it, on an Android
+phone:
+
+1. That date can be months away. To have the money sooner, select **End this
+   escrow early**. Verily says how many days after that you can take it back.
+   Then select **End the escrow** and approve it in your wallet.
+2. From that date, select **Take back** with the amount and approve it. The money
+   doesn't come back by itself.
+
+Once the escrow is closed, you can change the draft and fund it again.
 
 ## 8. Share it and see who takes it up
 
@@ -657,8 +665,9 @@ These catch people out:
 - **A published action can't be edited, in the API or in the app.** Posting its
   `actionKey` again answers 409 `invalid_state`. Use a new `actionKey` for the
   new version. A draft whose funding has started is fixed too, and answers 422
-  `reward_terms_locked`. If no money was locked, its creator unlocks it by
-  opening it in Verily a few minutes later.
+  `reward_terms_locked`. If no money was locked, Verily unlocks it by itself. That
+  usually takes less than a quarter of an hour. Its creator can also open it in
+  Verily after five minutes.
 - **Publish before the reward ends.** After that, publishing the draft answers
   422 `reward_ended`, because a published action can't get a new reward. Its
   creator can still publish it without one in Verily. A paused action isn't
