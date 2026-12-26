@@ -27,8 +27,8 @@ use super::attempts::decision_history;
 use super::attempts::decision_status;
 use super::attempts::evidence_for;
 use super::attempts::status_of;
+use super::catalogue::accepts_proof;
 use super::catalogue::can_confirm;
-use super::catalogue::is_open;
 use super::db;
 use super::moderation::is_action_safety_held;
 use super::name;
@@ -82,7 +82,8 @@ pub(super) async fn attempt_row(
 	})
 }
 
-/// Whether `begin_attempt` would return this attempt again.
+/// Whether the attempt can still go on: `begin_attempt` would return it again,
+/// or it's for an App's request that hasn't ended.
 async fn can_continue(
 	connection: &impl Read,
 	attempt: &Attempt,
@@ -92,7 +93,7 @@ async fn can_continue(
 ) -> rpc::Result<bool> {
 	if status_of(&attempt.status) != AttemptStatus::CollectingEvidence
 		|| attempt.period_key != period_key(action, now)
-		|| !is_open(action, now)
+		|| !accepts_proof(action, now)
 		|| is_action_safety_held(connection, &action.id.to_string()).await?
 	{
 		return Ok(false);

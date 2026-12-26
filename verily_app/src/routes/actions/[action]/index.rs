@@ -204,12 +204,12 @@ fn page(
 							.seed(chrome::seed_for(&item.id) + 17)
 							.build()
 					};
-					let footer = if is_finished(&item) {
+					let (status, start) = if is_finished(&item) {
 						let again = attempt::dated(item.again_at.as_deref(), &l10n);
 						let again = again.map(|date| l10n.action_again_at(&date));
 						// Without a next time, a daily action says why.
 						let daily = item.recurrence == Some(DraftRecurrence::Daily);
-						Start(again.or(blocked.filter(|_| daily)), None)
+						(again.or(blocked.filter(|_| daily)), None)
 					} else {
 						let status = blocked.or_else(|| {
 							if starting.get() {
@@ -218,9 +218,9 @@ fn page(
 								said.get()
 							}
 						});
-						Start(status, Some(start))
+						(status, Some(start))
 					};
-					details(item, now, &edit, reward, footer)
+					details(item, now, &edit, reward, status, start)
 				},
 			)
 			.class(theme::PANE),
@@ -292,7 +292,8 @@ fn details(
 	now: Timestamp,
 	navigation: &Navigation,
 	reward: escrow::CardState,
-	start: Element,
+	status: Option<String>,
+	start: Option<Element>,
 ) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
@@ -364,6 +365,9 @@ fn details(
 	)
 	.class("max-sm:p-3 max-[360px]:py-2 max-sm:gap-1");
 
+	// Nothing may be left to say or do below the details.
+	let divider = item.rewarded || status.is_some() || start.is_some();
+
 	// On phones only the details scroll. On larger screens the footer flows
 	// with the rest of the notebook, all in one scrolling column.
 	let page = View()
@@ -405,10 +409,15 @@ fn details(
 					"{} shrink-0 gap-2 pb-4 sm:gap-3 sm:pt-3 sm:pb-16",
 					theme::COLUMN
 				))
-				.child(View().aria_hidden(true).class(format!(
-					"sm:hidden h-px shrink-0 opacity-40 {}",
-					verily_ink::tone_class("bg", verily_ink::MUTED_INK)
-				)))
+				.children(divider.then(|| {
+					View()
+						.test_id("action-divider")
+						.aria_hidden(true)
+						.class(format!(
+							"sm:hidden h-px shrink-0 opacity-40 {}",
+							verily_ink::tone_class("bg", verily_ink::MUTED_INK)
+						))
+				}))
 				.children(item.rewarded.then(|| {
 					Reward(
 						item.reward_label,
@@ -418,7 +427,7 @@ fn details(
 						seed + 13,
 					)
 				}))
-				.child(start),
+				.child(Start(status, start)),
 		);
 	scroll::own(page)
 }
@@ -2043,6 +2052,22 @@ mod tests {
 			let asked = page.asked().len() - early;
 			assert!((6..=8).contains(&asked), "{failed}: {asked}");
 			assert!(!page.ui.tree().contains("Checking your proof"));
+		}
+	}
+
+	#[test]
+	fn no_divider_stands_over_nothing_once_an_action_is_finished() {
+		for (rewarded, status, dividers) in [
+			(false, AttemptStatus::Verified, 0),
+			(true, AttemptStatus::Verified, 1),
+			(false, AttemptStatus::CollectingEvidence, 1),
+		] {
+			let mut item = action();
+			item.rewarded = rewarded;
+			item.mine = Some(mine(status));
+			let (ui, _) = screen(item);
+			let shown = ui.find_all(&Finder::test_id("action-divider")).len();
+			assert_eq!(shown, dividers, "{rewarded} {status:?}");
 		}
 	}
 
