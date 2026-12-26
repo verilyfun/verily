@@ -140,6 +140,19 @@ pub struct CreatorEscrow {
 	pub decimals: i64,
 	/// The escrow's refund date, while there is one to wait for.
 	pub returnable_from: Option<Timestamp>,
+	/// Set when this escrow can't fund the reward, and only then: nobody earns
+	/// anything from it, and its creator can still take the money back.
+	pub mismatch: Option<MismatchedEscrow>,
+}
+
+/// What the stored reward can't say about an escrow that doesn't match it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MismatchedEscrow {
+	/// It holds another token than the reward's. Nothing here knows that token,
+	/// so its amounts have no symbol and no decimal places.
+	pub other_token: bool,
+	/// Days from its end to its refund date, rounded up.
+	pub refund_delay_days: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -539,6 +552,26 @@ fn funding_lapsed(pool: &RewardPoolRow, snapshot: &EscrowSnapshot) -> bool {
 	decide::opened(snapshot.escrow.as_ref()).is_none() && snapshot.unix_time >= deadline
 }
 
+/// Whether the escrow in `snapshot`, read at `escrow`, is the one `pool` asked
+/// for, with its whole budget. Only such an escrow funds the pool, and only
+/// another one is given back by [`mismatched_escrow`].
+fn can_fund(
+	rewards: &Rewards,
+	pool: &RewardPoolRow,
+	escrow: Address,
+	snapshot: &EscrowSnapshot,
+) -> bool {
+	expected_from_pool(rewards, pool).is_ok_and(|expected| {
+		inspect_funding(
+			&expected,
+			escrow,
+			snapshot.escrow.as_ref(),
+			snapshot.vault.as_ref(),
+		)
+		.is_ok()
+	})
+}
+
 /// Funds the pool only when the finalized escrow matches the row.
 ///
 /// It can be asked as often as the caller likes, and a pool that an earlier
@@ -577,7 +610,7 @@ pub async fn confirm_funding(
 	}
 	let escrow = recorded_escrow(rewards, &pool)?;
 	let snapshot = escrow_snapshot(rewards, escrow).await?;
-	let Some(account) = decide::opened(snapshot.escrow.as_ref()) else {
+	if decide::opened(snapshot.escrow.as_ref()).is_none() {
 		if seen_at_confirmed(rewards, escrow).await? {
 			return Err(RewardsError::Reward(RewardProblem::EscrowNotFinal));
 		}
@@ -592,10 +625,10 @@ pub async fn confirm_funding(
 		draft.updated_at = Utc::now();
 		replace_pool(connection, &pool, &mut draft).await?;
 		return Ok(pool_view(&draft));
-	};
-	let expected = expected_from_pool(rewards, &pool)?;
-	inspect_funding(&expected, escrow, Some(account), snapshot.vault.as_ref())
-		.map_err(|_| RewardsError::Reward(RewardProblem::EscrowMismatch))?;
+	}
+	if !can_fund(rewards, &pool, escrow, &snapshot) {
+		return Err(RewardsError::Reward(RewardProblem::EscrowMismatch));
+	}
 	let now = Utc::now();
 	let mut funded = pool.clone();
 	funded.status = name(&RewardPoolStatus::Funded);
@@ -754,6 +787,9 @@ async fn replace_locked(
 /// would still end the escrow, and leaves the stored window where the first
 /// call put it. The program keeps the earlier end whatever it is sent, so
 /// signing twice extends nothing.
+///
+/// A pool that was never funded is `poolEnded`, also while its escrow doesn't
+/// match: [`end_mismatched`] ends that one.
 pub async fn end_early(
 	connection: &impl Connection,
 	rewards: &Rewards,
@@ -792,6 +828,88 @@ pub async fn end_early(
 		},
 		unsigned_transaction,
 	})
+}
+
+/// Returns the unsigned `EndEarly` transaction for an escrow that can't fund
+/// the reward its creator opened it for.
+///
+/// It is not a part of [`end_early`], because that ends a funded reward at once,
+/// whatever the wallet says afterwards. A creator who was shown an escrow that
+/// doesn't match agreed to something else, and by the time their wallet opens,
+/// somebody can have funded the reward with it. That pool is `poolEnded` here,
+/// like every other one without such an escrow.
+///
+/// The plan has the escrow's own dates. Nothing is stored, because the row never
+/// described it.
+pub async fn end_mismatched(
+	connection: &impl Connection,
+	rewards: &Rewards,
+	creator_id: Uuid,
+	action_id: Uuid,
+) -> Result<RewardEndPlan, RewardsError> {
+	let pool = &owned_pool(connection, creator_id, action_id).await?;
+	let open = mismatched_escrow(rewards, pool)
+		.await?
+		.filter(OpenEscrow::can_end_early)
+		.ok_or(RewardsError::Reward(RewardProblem::PoolEnded))?;
+	let (creator, escrow) = creator_escrow(rewards, pool)?;
+	let instruction = chain::build_end_early_instruction(rewards.program_id(), creator, escrow);
+	let unsigned_transaction = creator_transaction(rewards, creator, &[instruction]).await?;
+	let ends = DateTime::from_timestamp(open.unix_time, 0).ok_or(RewardsError::Unavailable)?;
+	Ok(RewardEndPlan {
+		pool_id: pool.chain_pool_id,
+		expires_at: ends,
+		refund_after: ends + Duration::seconds(i64::from(open.escrow.refund_delay)),
+		unsigned_transaction,
+	})
+}
+
+/// The escrow at `pool`'s recorded address, when it can't fund the pool and is
+/// still its creator's to end and close.
+///
+/// [`confirm_funding`] refuses it, so nobody ever earns anything from it, and
+/// without this its money would stay there. It has nothing to do with the row's
+/// terms: only what the chain says about it counts. Once it is gone,
+/// [`confirm_funding`] makes the pool a draft again, as after a funding that
+/// lapsed.
+///
+/// `None` is every other pool and account, an escrow that matches and only
+/// isn't recorded yet among them. So is a pool of another network, which this
+/// server says nothing about. A failed read is `rewardsUnavailable`, and a vault
+/// that can't pay `escrowMismatch`.
+async fn mismatched_escrow(
+	rewards: &Rewards,
+	pool: &RewardPoolRow,
+) -> Result<Option<OpenEscrow>, RewardsError> {
+	if parse_status(&pool.status) != Some(RewardPoolStatus::AwaitingFunding)
+		|| !same_network(rewards, pool)
+		|| !rewards.chain_ready()
+	{
+		return Ok(None);
+	}
+	let Ok((creator, escrow)) = creator_escrow(rewards, pool) else {
+		return Ok(None);
+	};
+	let mut snapshot = escrow_snapshot(rewards, escrow).await?;
+	// It may hold another token, in a vault the pool doesn't lead to. Then only
+	// the escrow itself says which one to read with it.
+	let named = snapshot
+		.escrow
+		.as_ref()
+		.and_then(|account| decide::decode_escrow(&account.data))
+		.filter(|found| found.mint != rewards.mint_address());
+	if let Some(named) = named {
+		snapshot = rewards
+			.gateway
+			.escrow_snapshot(escrow, named.vault)
+			.await
+			.map_err(|_| RewardsError::Unavailable)?;
+	}
+	if can_fund(rewards, pool, escrow, &snapshot) {
+		return Ok(None);
+	}
+	decide::inspect_creators_escrow(&rewards.program_id(), &creator, escrow, &snapshot)
+		.map_err(|_| RewardsError::Reward(RewardProblem::EscrowMismatch))
 }
 
 async fn end_pool(
@@ -839,6 +957,9 @@ async fn end_locked(
 /// index was paid, whatever the server last heard, and the others never will
 /// be. The pool itself stays as it is until [`confirm_close`]: a creator who
 /// never signs can ask again.
+///
+/// A [`mismatched_escrow`] is given back by the same rule. It has no payouts to
+/// settle, and the row keeps its terms and dates, which are not that escrow's.
 pub async fn prepare_close(
 	connection: &impl Connection,
 	rewards: &Rewards,
@@ -846,9 +967,13 @@ pub async fn prepare_close(
 	action_id: Uuid,
 ) -> Result<RewardClosePlan, RewardsError> {
 	let pool = owned_pool(connection, creator_id, action_id).await?;
-	let open = match read_escrow(rewards, &pool).await? {
-		EscrowState::Open(open) => open,
-		EscrowState::Closed => return Err(RewardsError::Reward(RewardProblem::EscrowClosed)),
+	let mismatched = mismatched_escrow(rewards, &pool).await?;
+	let open = match mismatched {
+		Some(open) => open,
+		None => match read_escrow(rewards, &pool).await? {
+			EscrowState::Open(open) => *open,
+			EscrowState::Closed => return Err(RewardsError::Reward(RewardProblem::EscrowClosed)),
+		},
 	};
 	if !open.can_close() {
 		return Err(RewardsError::Reward(RewardProblem::EscrowStillOpen));
@@ -863,7 +988,9 @@ pub async fn prepare_close(
 	)
 	.ok_or(RewardsError::Unavailable)?;
 	let unsigned_transaction = creator_transaction(rewards, creator, &instructions).await?;
-	settle_pool(connection, &pool, Settlement::Final(&open.escrow)).await?;
+	if mismatched.is_none() {
+		settle_pool(connection, &pool, Settlement::Final(&open.escrow)).await?;
+	}
 	Ok(RewardClosePlan {
 		pool_id: pool.chain_pool_id,
 		amount: atoms(open.balance),
@@ -987,6 +1114,8 @@ async fn settle_locked(
 /// changes nothing. A read that fails is `rewardsUnavailable` and never a
 /// guess from the stored row. An action without a reward has nothing to read,
 /// and is [`EscrowStage::NotFunded`] like one that still waits for its money.
+/// Money that came in an escrow that can't fund the reward is the exception:
+/// that escrow has its own stage, and says so in [`CreatorEscrow::mismatch`].
 pub async fn creator_escrow_status(
 	connection: &impl Read,
 	rewards: &Rewards,
@@ -1003,6 +1132,7 @@ pub async fn creator_escrow_status(
 		token_symbol: rewards.token_symbol.to_owned(),
 		decimals: rewards.decimals,
 		returnable_from: None,
+		mismatch: None,
 	};
 	let Some(pool) = pool_for_action(connection, action.id).await? else {
 		return Ok(nothing);
@@ -1019,12 +1149,19 @@ pub async fn creator_escrow_status(
 		Some(RewardPoolStatus::Closed) => return Ok(empty(EscrowStage::Closed)),
 		Some(RewardPoolStatus::Funded | RewardPoolStatus::Ended) => {
 			match read_escrow(rewards, &pool).await? {
-				EscrowState::Open(open) => open,
+				EscrowState::Open(open) => *open,
 				EscrowState::Closed => return Ok(empty(EscrowStage::ClosedOnChain)),
 			}
 		}
-		_ => return Ok(empty(EscrowStage::NotFunded)),
+		_ => match mismatched_escrow(rewards, &pool).await? {
+			Some(open) => open,
+			None => return Ok(empty(EscrowStage::NotFunded)),
+		},
 	};
+	let mismatch = (status == Some(RewardPoolStatus::AwaitingFunding)).then(|| MismatchedEscrow {
+		other_token: open.escrow.mint != rewards.mint_address(),
+		refund_delay_days: i64::from(open.escrow.refund_delay.div_ceil(86_400)),
+	});
 	let stage = if open.can_close() {
 		EscrowStage::Returnable
 	} else if !open.can_end_early() {
@@ -1045,6 +1182,7 @@ pub async fn creator_escrow_status(
 		owed: atoms(owed),
 		returning: atoms(open.balance - owed),
 		returnable_from: DateTime::from_timestamp(open.escrow.refund_after, 0).filter(|_| waiting),
+		mismatch,
 		..empty(stage)
 	})
 }

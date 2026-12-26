@@ -411,3 +411,52 @@ fn the_servers_transaction_pays_nobody_else() {
 	harness.process(&instructions[1]).assert_ok();
 	assert_eq!(harness.token_amount(&harness.creator_token), left);
 }
+
+/// The same for an escrow that holds another token, which the server ends and
+/// closes when it doesn't match its reward.
+const SERVER_OTHER_MINT_TRANSACTION: &str = include_str!("close_other_mint_transaction.b64");
+const OTHER_MINT: Pubkey = Pubkey::new_from_array([9; 32]);
+
+#[test]
+fn the_servers_transactions_return_another_token_too() {
+	let (_, end) = decode_transaction(include_str!("end_early_transaction.b64"));
+	let (signers, close) = decode_transaction(SERVER_OTHER_MINT_TRANSACTION);
+	assert_eq!(signers, [SERVER_CREATOR], "only the creator signs");
+	let mut harness = Harness::with_addresses(SERVER_CREATOR, OTHER_MINT, SERVER_POOL_ID);
+	harness.set_account(OTHER_MINT, mint_account(9, CREATOR_FUNDS));
+	harness.open();
+	// The wallet gave up its token account since.
+	harness.set_account(harness.creator_token, Account::default());
+
+	harness.set_time(START + DAY);
+	let (result, logs) = harness.process_transaction(&end);
+	assert_eq!(
+		result.program_result,
+		TransactionProgramResult::Success,
+		"{}",
+		logs.join("\n")
+	);
+	let refund_after = harness.escrow_state().refund_after;
+	assert!(refund_after < harness.terms.refund_after());
+
+	harness.set_time(refund_after - 1);
+	let (result, _) = harness.process_transaction(&close);
+	assert_eq!(
+		result.program_result,
+		TransactionProgramResult::Failure(1, EscrowError::EscrowStillOpen.into())
+	);
+	harness.set_time(refund_after);
+	let (result, logs) = harness.process_transaction(&close);
+	assert_eq!(
+		result.program_result,
+		TransactionProgramResult::Success,
+		"{}",
+		logs.join("\n")
+	);
+	assert_eq!(
+		harness.token_amount(&harness.creator_token),
+		harness.terms.budget()
+	);
+	assert!(harness.is_closed(&harness.escrow));
+	assert!(harness.is_closed(&harness.vault));
+}
