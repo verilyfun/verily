@@ -1513,6 +1513,106 @@ async fn a_run_stops_when_the_chain_stops_answering() {
 	assert_eq!((looked_at(&db, &ids).await, ended().await), (5, 4));
 }
 
+/// The creator ended the escrow with their own wallet, and then ends the reward
+/// in the app before the server has looked. The escrow's end counts, also when
+/// the stored one is later by less than the second the chain leaves out.
+#[tokio::test]
+async fn an_end_in_the_app_is_never_later_than_the_escrows_own() {
+	let db = testing::sqlite().await;
+	let rewards = rewards();
+	for later in [Duration::days(2), Duration::milliseconds(999)] {
+		let pool = funded(&db, 4, 4).await;
+		let end = ended_on_chain(&db, &rewards, &pool).await;
+		let refund = end + Duration::days(3);
+		set_dates(&db, &pool, "funded", end + later, refund + later).await;
+
+		let plan = end_early(&db, &rewards, pool.creator, pool.action)
+			.await
+			.expect("the end");
+		let row = pool_row(&db, pool.pool_id).await;
+		assert_eq!(row.status, "ended");
+		assert_eq!((row.expires_at, row.refund_after), (end, refund));
+		assert_eq!((plan.expires_at, plan.refund_after), (end, refund));
+
+		// It has ended there, so there is nothing to ask for again.
+		assert!(matches!(
+			end_early(&db, &rewards, pool.creator, pool.action).await,
+			Err(RewardsError::Reward(RewardProblem::PoolEnded))
+		));
+		assert!(pool_row(&db, pool.pool_id).await == row);
+
+		// Proof from between the two ends earns nothing.
+		let proof = async |received_at| {
+			let (attempt, account) = (Uuid::new_v4(), Uuid::new_v4());
+			reserve_at(&db, &rewards, &pool, attempt, account, received_at).await
+		};
+		proof(end).await.expect("proof that arrived in time");
+		assert!(matches!(
+			proof(end + Duration::milliseconds(1)).await,
+			Err(RewardsError::Reward(RewardProblem::PoolEnded))
+		));
+	}
+}
+
+/// What a test plants for a stored pool.
+type OnChain = fn(&Rewards, RewardPoolRow);
+
+/// Only the creator decides that their reward ends. An answer that doesn't say
+/// when the escrow ended, or that it hasn't, ends it now.
+#[tokio::test]
+async fn an_answer_that_is_not_certain_does_not_stop_an_end() {
+	let cases: [(&str, OnChain); 4] = [
+		("it still runs", |rewards, row| open_on_chain(rewards, &row)),
+		("it is missing, too early for a close", |_, _| {}),
+		("it ended, with other terms", |rewards, mut row| {
+			row.expires_at -= Duration::days(3);
+			row.amount_per_payout += 1;
+			open_on_chain(rewards, &row);
+		}),
+		("it ends later than it can", |rewards, mut row| {
+			row.expires_at += Duration::seconds(1);
+			open_on_chain(rewards, &row);
+		}),
+	];
+	let db = testing::sqlite().await;
+	for (what, on_chain) in cases {
+		let rewards = rewards();
+		let pool = funded(&db, 4, 4).await;
+		on_chain(&rewards, pool_row(&db, pool.pool_id).await);
+		let asked = Utc::now().timestamp_millis();
+		let plan = end_early(&db, &rewards, pool.creator, pool.action)
+			.await
+			.expect(what);
+		let answered = Utc::now().timestamp_millis();
+		let row = pool_row(&db, pool.pool_id).await;
+		assert_eq!(row.status, "ended", "{what}");
+		let end = row.expires_at.timestamp_millis();
+		assert!((asked..=answered).contains(&end), "{what}");
+		assert_eq!(row.refund_after - row.expires_at, Duration::days(3));
+		assert_eq!(plan.expires_at.timestamp_millis(), end, "{what}");
+	}
+}
+
+/// The creator closed the escrow, so there is nothing to sign. The refusal
+/// stores nothing, and the close can still be confirmed.
+#[tokio::test]
+async fn an_escrow_that_is_gone_is_closed_and_not_ended() {
+	let db = testing::sqlite().await;
+	let rewards = rewards();
+	closed_on_chain(&rewards);
+	let pool = funded(&db, 4, 4).await;
+	let before = pool_row(&db, pool.pool_id).await;
+	assert!(matches!(
+		end_early(&db, &rewards, pool.creator, pool.action).await,
+		Err(RewardsError::Reward(RewardProblem::EscrowClosed))
+	));
+	assert!(pool_row(&db, pool.pool_id).await == before);
+	let closed = confirm_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.expect("the close");
+	assert_eq!(closed.status, RewardPoolStatus::Closed);
+}
+
 #[tokio::test]
 async fn separate_sqlite_connections_take_one_index_each() {
 	let db = shared_file_database().await;
