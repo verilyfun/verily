@@ -98,7 +98,7 @@ use crate::schema::SpokenChallengeRow;
 #[cfg(all(test, debug_assertions))]
 mod partner_event_tests;
 #[cfg(all(test, debug_assertions))]
-mod settlement_tests;
+pub(super) mod settlement_tests;
 
 /// An attempt may open this many capture windows an hour.
 const WINDOWS_PER_HOUR: u64 = 10;

@@ -20,10 +20,10 @@ use leptoskit::rpc::client::use_rpc_query;
 
 use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
+use verily_shared::Timestamp;
 
-use super::index::{
-	app_status, copyable_code, plain_code, refusal, selectable_code, webhook_preview,
-};
+use super::index::{app_status, copyable_code, plain_code, refusal, selectable_code};
+use crate::availability;
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::VerilyAppDeliveryRow;
@@ -387,7 +387,6 @@ fn webhook(
 				757,
 				None,
 			))
-			.with(webhook_preview(&webhook.get()))
 			.with(chrome::Primary(
 				l10n.apps_webhook_save(),
 				move || {
@@ -584,9 +583,14 @@ fn DeliveryCard(row: VerilyAppDeliveryRow) -> Element {
 		"failed" => l10n.apps_event_status_failed(),
 		_ => &row.status,
 	};
+	let due = row
+		.created_at_unix
+		.and_then(|at| Timestamp::from_timestamp(at, 0))
+		.map(|at| availability::date(at, availability::now(), &l10n));
 	View()
 		.class("flex flex-col gap-2")
 		.child(chrome::Label(status.to_owned()))
+		.children(due.map(chrome::Muted))
 		.child(chrome::Body(l10n.apps_delivery_event(&row.event_type)))
 		.child(chrome::Muted(answer))
 		.child(WiredDivider::builder().seed(seed).theme(theme::PEN).build())
@@ -662,6 +666,52 @@ mod tests {
 				[Change::RotateSecret] => action == "Rotate secret",
 				_ => false,
 			});
+		}
+	}
+
+	#[test]
+	fn the_webhook_address_is_only_in_its_field() {
+		const URL: &str = "https://hiker.example/verily";
+		let ui = tester(|| {
+			let mut app = app(true);
+			app.webhook_url = Some(URL.into());
+			controls(
+				&app,
+				remember("panel", || Panel::Ready),
+				remember("uri", String::new),
+				|_| panic!(),
+			)
+		});
+		let field = Finder::aria_role(AriaRole::TextBox, "Webhook address");
+		let field = ui.find(&field).unwrap();
+		assert_eq!(field.props.value.as_deref(), Some(URL));
+		assert!(ui.find_all(&Finder::text(URL)).is_empty());
+	}
+
+	#[test]
+	fn each_call_says_when_it_was_due() {
+		let call = |created_at_unix| VerilyAppDeliveryRow {
+			id: "first".into(),
+			event_type: "visit.done".into(),
+			status: "delivered".into(),
+			attempts: 1,
+			last_status_code: Some(200),
+			created_at_unix,
+		};
+		crate::test_runtime::install();
+		crate::test_runtime::set_clock(1_798_231_585_000);
+		// This year, another one, and from a server that doesn't say.
+		for (created_at_unix, date) in [
+			(Some(1_767_430_800), Some("3 January, 09:00 UTC")),
+			(Some(1_735_894_800), Some("3 January 2025, 09:00 UTC")),
+			(None, None),
+		] {
+			let ui = tester(move || DeliveryCard(call(created_at_unix)));
+			ui.find(&Finder::text("Event: visit.done")).unwrap();
+			assert_eq!(ui.tree().matches("UTC").count(), date.iter().count());
+			if let Some(date) = date {
+				ui.find(&Finder::text(date)).unwrap();
+			}
 		}
 	}
 

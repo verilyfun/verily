@@ -336,13 +336,15 @@ pub struct RewardTermsDraft {
 }
 
 /// What the app offers and the server accepts. The escrow program has its own
-/// copy of all but the amount, which it leaves open. `verily_rewards` tests
-/// that they agree.
+/// copy of all but the amount and the wins, which it leaves open.
+/// `verily_rewards` tests that they agree.
 impl RewardTermsDraft {
 	/// The most payouts one escrow can hold.
 	pub const MAX_PAYOUTS: u16 = 2_048;
 	/// One payout is at most 1,000,000 USDC.
 	pub const MAX_AMOUNT_PER_PAYOUT_ATOMS: i64 = 1_000_000_000_000;
+	/// The most payouts one account can win from one reward.
+	pub const MAX_WINS_PER_ACCOUNT: i64 = 365;
 	/// Shortest refund delay, in days.
 	pub const MIN_REFUND_DELAY_DAYS: i64 = 3;
 	/// Longest refund delay, in days.

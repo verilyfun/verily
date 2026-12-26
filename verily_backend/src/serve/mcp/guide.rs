@@ -169,3 +169,20 @@ pub(super) fn guide() -> Guide {
 		)
 		.expose_as_resource("verily://guide", "Run Verily for someone")
 }
+
+#[cfg(test)]
+mod tests {
+	use verily_shared::RewardTermsDraft;
+
+	use super::REWARD;
+
+	#[test]
+	fn the_guide_names_the_refund_delays_that_verily_accepts() {
+		let limits = format!(
+			"`refund_delay_days` is {} to {}:",
+			RewardTermsDraft::MIN_REFUND_DELAY_DAYS,
+			RewardTermsDraft::MAX_REFUND_DELAY_DAYS
+		);
+		assert!(REWARD.contains(&limits), "{limits}");
+	}
+}
