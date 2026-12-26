@@ -67,7 +67,8 @@ impl VerifyRequest {
 }
 
 /// Capturing for an accepted request creates a continuation. It stays in this
-/// session and follows each capture on the same attempt back to the request.
+/// session and leads from that capture back to the request, which says what
+/// comes next.
 #[derive(Clone, Copy)]
 pub(crate) struct Journey(RwSignal<Option<(Route, VerifyRequest)>>);
 
@@ -93,16 +94,6 @@ impl Journey {
 			.try_get_untracked()?
 			.filter(|(expected, _)| expected == from)
 			.map(|(_, request)| request)
-	}
-
-	pub(crate) fn advance(self, from: &Route, to: &Route) {
-		if let Some(request) = self.request(from) {
-			let follows = matches!(
-				(from, to),
-				(Route::Capture(a), Route::Capture(b)) if a.attempt == b.attempt
-			);
-			self.0.set(follows.then(|| (to.clone(), request)));
-		}
 	}
 }
 
@@ -927,9 +918,10 @@ mod tests {
 	}
 
 	#[test]
-	fn only_captures_on_the_same_attempt_keep_the_continuation() {
+	fn only_the_capture_it_opened_leads_back_to_the_request() {
 		crate::test_runtime::install();
 		leptoskit::reactive::Owner::new().with(|| {
+			provide_context(crate::state::Store::default());
 			let capture = |attempt: &str, step: &str| {
 				Route::Capture(Capture {
 					attempt: attempt.into(),
@@ -944,12 +936,11 @@ mod tests {
 			track(&first);
 			let journey = Journey::current();
 			journey.0.set(Some((first.clone(), request.clone())));
-			journey.advance(&first, &second);
+			track(&first);
+			assert_eq!(journey.request(&first), Some(request));
+			assert_eq!(journey.request(&second), None);
+			track(&second);
 			assert_eq!(journey.request(&first), None);
-			assert_eq!(journey.request(&second), Some(request));
-			let unrelated = capture("two", "photo");
-			journey.advance(&second, &unrelated);
-			assert_eq!(journey.request(&unrelated), None);
 		});
 	}
 }

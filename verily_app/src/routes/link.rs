@@ -158,6 +158,8 @@ fn never_works(error: &FnError) -> bool {
 			| "appInactive"
 			| "accountClosed"
 			| "accountUnavailable"
+			// Asking again would send the same old session.
+			| "sessionChanged"
 	)
 }
 
@@ -444,7 +446,7 @@ mod tests {
 			assert!(!never_works(&error));
 			assert!(Decision::refused(&error) == Decision::Failed);
 		}
-		for code in ["notFound", "accountUnavailable"] {
+		for code in ["notFound", "accountUnavailable", "sessionChanged"] {
 			assert!(Decision::refused(&FnError::Server(code.into())) == Decision::Invalid);
 		}
 		for code in ["invalidRequest", "redirectUriNotAllowed"] {

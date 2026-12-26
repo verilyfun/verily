@@ -310,8 +310,8 @@ pub struct AttemptRow {
 	/// Why a verified attempt at a rewarded action won nothing.
 	#[serde(default)]
 	pub no_reward: Option<NoReward>,
-	/// Whether more proof can still be sent, so that Start on the action's page
-	/// leads back to this attempt.
+	/// Whether more proof can still be sent. Start on the action's page then
+	/// leads back to this attempt, unless an App asked for it.
 	#[serde(default)]
 	pub can_continue: bool,
 }
