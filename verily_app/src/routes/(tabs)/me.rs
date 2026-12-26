@@ -369,6 +369,8 @@ mod tests {
 			action_title: "Visit the market".into(),
 			status: AttemptStatus::Rejected,
 			appeal,
+			appeal_until: None,
+			appeal_proof_gone: false,
 			action_id: None,
 			started_at: None,
 			reason: None,

@@ -365,6 +365,8 @@ mod tests {
 			sent: false,
 			movement_kind: None,
 			target_repetitions: None,
+			motion: None,
+			quick_check: None,
 		}];
 		assert_eq!(said(&action).0, None);
 		action.viewer_is_creator = true;

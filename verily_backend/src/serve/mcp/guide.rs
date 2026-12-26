@@ -87,10 +87,11 @@ kind. Give every proof one entry in `proof_rules` with the same `kind`.
 `{\"type\": \"media\", \"prompt\": …, \"local_check\": null}`. The prompt says in 10 to 2000 \
 characters what must be seen or heard to accept it. Video and audio also need `recording`: \
 `{\"min_seconds\": 3, \"max_seconds\": 60, \"spoken_word\": true}`.
-- `local_check` adds a quick check on the phone while it records, such as `{\"task\": \
+- `local_check` adds a quick check of the photo or recording, such as `{\"task\": \
 \"gesture\", \"label\": \"Thumb_Up\", \"min_score\": 0.6, \"min_frames\": 1}`. `task` is `gesture` or \
 `object` for a photo or video, and `sound` for audio. A label Verily doesn't know is refused with \
-the ones it does.
+the ones it does. People see the label on the action, but never the prompt or the scores, so don't \
+pick the answer to a riddle.
 - A counted exercise is a `video` with \
 `{\"type\": \"repetitions\", \"movement\": \"squats\", \"repetitions\": 10}`.
 - `movement`: the phone itself is turned, shaken or held still. Set `motion`, for example \

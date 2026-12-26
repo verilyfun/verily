@@ -17,7 +17,9 @@ use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
+use crate::appeal_proof::use_appealed;
 use crate::chrome;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AppealItem;
 use crate::model::AppealStatus;
@@ -122,6 +124,7 @@ fn review_card(
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
 	let note = remember(&format!("appeal.{}.note", item.id), String::new);
+	let proof = use_appealed(&item.id);
 	let feedback = remember(&format!("appeal.{}.feedback", item.id), String::new);
 	let resolve = mutation(
 		&format!("appeal.{}.decision", item.id),
@@ -146,23 +149,19 @@ fn review_card(
 					.await;
 			})
 			.with_on_error(move |args| {
-				let refusal = match args.error.message() {
-					// Trying again can't help with these.
-					"reviewClosed" | "missingProof" | "ambiguousProof" | "notReviewer"
-						if args.variables.overturn =>
-					{
-						// Read again, the list turns Accept off where it can tell.
-						drop(
-							args.client
-								.invalidate_scope(&query_scope::<ListReviewAppeals>()),
-						);
-						l10n.appeals_cannot_accept()
-					}
-					_ => l10n.appeals_save_failed(),
-				};
-				feedback.set(refusal.to_owned());
+				let error = args.error.message();
+				if is_final(error, args.variables.overturn) {
+					// Read again, the list turns Accept off where it can tell.
+					drop(
+						args.client
+							.invalidate_scope(&query_scope::<ListReviewAppeals>()),
+					);
+				}
+				feedback.set(refusal(error, args.variables.overturn, &l10n).to_owned());
 			}),
 	);
+	// They read the answer, so there has to be one.
+	let answered = !note.get().trim().is_empty();
 	let sent = resolve.variables().filter(|_| resolve.is_pending());
 	let button = |overturn: bool, label: &'static str, offset: i64| {
 		if sent.as_ref().is_some_and(|sent| sent.overturn == overturn) {
@@ -170,10 +169,15 @@ fn review_card(
 			let saving = feedback.get().is_empty();
 			return chrome::Waiting(if saving { l10n.saving() } else { label }, false);
 		}
+		let seen = if overturn {
+			proof.can_accept()
+		} else {
+			proof.can_reject()
+		};
 		let appeal_id = item.id.clone();
 		chrome::Quiet::builder()
 			.label(label)
-			.disabled(sent.is_some() || (overturn && item.accept_blocked))
+			.disabled(sent.is_some() || !answered || !seen || (overturn && item.accept_blocked))
 			.on_press(move || {
 				if !resolve.is_pending() {
 					resolve.mutate(ResolveAppeal {
@@ -202,6 +206,7 @@ fn review_card(
 					.child(chrome::Label(l10n.appeals_reason_heading()))
 					.child(chrome::Body(item.reason)),
 			)
+			.with(proof.view())
 			.with(
 				item.accept_blocked
 					.then(|| chrome::Body(l10n.appeals_cannot_accept())),
@@ -219,6 +224,8 @@ fn review_card(
 					)
 					.child(chrome::Muted(l10n.appeals_note_hint())),
 			)
+			.with((!item.accept_blocked).then(|| chrome::Muted(l10n.appeals_accept_body())))
+			.with(chrome::Muted(l10n.appeals_reject_body()))
 			.with(
 				View()
 					.class("flex flex-row flex-wrap items-center justify-between gap-3 pt-2")
@@ -235,6 +242,26 @@ fn review_card(
 				move || chrome::Body(feedback.get()).role(AriaRole::Alert),
 			)),
 	)
+}
+
+/// Whether the same decision would be refused again, so that the list has to be
+/// read again instead.
+fn is_final(error: &str, overturn: bool) -> bool {
+	match error {
+		"alreadyResolved" | "notFound" | "notRejected" => true,
+		"reviewClosed" | "missingProof" | "ambiguousProof" | "notReviewer" => overturn,
+		_ => false,
+	}
+}
+
+/// Why a decision wasn't saved, and whether trying again helps.
+fn refusal(error: &str, overturn: bool, l10n: &L10n) -> &'static str {
+	match error {
+		"alreadyResolved" | "notFound" | "notRejected" => l10n.appeals_already_decided(),
+		"reviewMediaUnavailable" => l10n.review_media_unavailable(),
+		_ if is_final(error, overturn) => l10n.appeals_cannot_accept(),
+		_ => l10n.appeals_save_failed(),
+	}
 }
 
 /// One appeal the signed-in participant filed.
@@ -315,12 +342,20 @@ mod tests {
 		let render = move || {
 			owner.cleanup();
 			owner.with(|| {
+				let item = item();
+				crate::appeal_proof::answer_without_recordings(&use_query_client(), &item.id);
 				let answer = answer.clone();
 				let server = MutationScope::new(move |_| std::future::ready(answer.clone()));
-				review_card(item(), server)
+				review_card(item, server)
 			})
 		};
-		(WidgetTester::new(render, 390.0, 844.0).unwrap(), client)
+		let mut ui = WidgetTester::new(render, 390.0, 844.0).unwrap();
+		ui.enter_text(&answer_field(), "I looked again.").unwrap();
+		(ui, client)
+	}
+
+	fn answer_field() -> Finder {
+		Finder::aria_role(AriaRole::TextBox, L10n::new(&[]).appeals_note_label())
 	}
 
 	/// The creator can be the one who decides, and an accepted appeal reserves
@@ -354,6 +389,8 @@ mod tests {
 
 	const CANNOT_ACCEPT: &str =
 		"You can't accept this one. You can still reject it and explain why.";
+	const DECIDED: &str = "Someone already decided this appeal.";
+	const NO_LINK: &str = "This proof can't play here. Reload to get a fresh link.";
 	const TRY_AGAIN: &str = "We couldn't save that. Try again.";
 
 	#[test]
@@ -363,7 +400,10 @@ mod tests {
 			("missingProof", "Accept", CANNOT_ACCEPT, TRY_AGAIN),
 			("ambiguousProof", "Accept", CANNOT_ACCEPT, TRY_AGAIN),
 			("notReviewer", "Accept", CANNOT_ACCEPT, TRY_AGAIN),
-			("reviewMediaUnavailable", "Accept", TRY_AGAIN, CANNOT_ACCEPT),
+			("alreadyResolved", "Accept", DECIDED, TRY_AGAIN),
+			("alreadyResolved", "Reject", DECIDED, TRY_AGAIN),
+			("notRejected", "Reject", DECIDED, CANNOT_ACCEPT),
+			("reviewMediaUnavailable", "Accept", NO_LINK, CANNOT_ACCEPT),
 			("network", "Accept", TRY_AGAIN, CANNOT_ACCEPT),
 			("network", "Reject", TRY_AGAIN, CANNOT_ACCEPT),
 		] {
@@ -382,7 +422,8 @@ mod tests {
 				&ListReviewAppeals {}.into(),
 			);
 			let asked_again = list.unwrap().meta.is_invalidated;
-			assert_eq!(asked_again, said == CANNOT_ACCEPT, "{choice}: {code}");
+			let is_final = [CANNOT_ACCEPT, DECIDED].contains(&said);
+			assert_eq!(asked_again, is_final, "{choice}: {code}");
 			let alerts = ui.find_all(&Finder::aria_role(AriaRole::Alert, said));
 			assert_eq!(alerts.len(), 1, "{choice}: {code}");
 			assert!(ui.find_all(&Finder::text(unsaid)).is_empty(), "{code}");
@@ -435,6 +476,7 @@ mod tests {
 			);
 		};
 		let mut visit = Visit::open(Route::Appeals, |client| {
+			crate::appeal_proof::answer_without_recordings(client, "bridge");
 			client.set_query_data(
 				&query_scope::<ListMyAppeals>(),
 				ListMyAppeals {}.into(),
@@ -443,7 +485,7 @@ mod tests {
 		});
 		list(&visit.client, false);
 		visit.ui.pump();
-		let note = Finder::aria_role(AriaRole::TextBox, L10n::new(&[]).appeals_note_label());
+		let note = answer_field();
 		visit.ui.enter_text(&note, ANSWER).unwrap();
 		assert_eq!(visit.state("Accept"), [ButtonState::Ready]);
 
@@ -458,7 +500,10 @@ mod tests {
 	#[test]
 	fn one_press_decides_an_appeal_once_and_says_so_until_the_answer() {
 		let open = || {
-			Visit::open(Route::Appeals, |client| {
+			let mut page = Visit::open(Route::Appeals, |client| {
+				for id in ["bridge", "gate"] {
+					crate::appeal_proof::answer_without_recordings(client, id);
+				}
 				let appeals = ["bridge", "gate"].map(appeal);
 				client.set_query_data(
 					&query_scope::<ListReviewAppeals>(),
@@ -470,7 +515,11 @@ mod tests {
 					ListMyAppeals {}.into(),
 					Vec::new(),
 				);
-			})
+			});
+			for row in 0..2 {
+				page.write("Your answer", row, "Seen.");
+			}
+			page
 		};
 		assert_one_request_per_press::<ResolveAppeal>(
 			open,

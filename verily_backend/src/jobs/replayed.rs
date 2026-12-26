@@ -4,9 +4,7 @@ use std::time::Duration;
 
 use leptoskit_db::Id;
 use verily_api::ProofMeasurement;
-use verily_api::QuickTask;
 use verily_shared::ActionLocalCheck;
-use verily_shared::LocalCheckTask;
 use verily_verification::cost::BudgetError;
 use verily_verification::local_check;
 use verily_verification::local_check::LocalCheckReplay;
@@ -151,11 +149,7 @@ impl Replayed {
 			seconds: self.seconds(),
 			shortest_seconds,
 			longest_seconds,
-			task: match self.check.task {
-				LocalCheckTask::Gesture => QuickTask::Gesture,
-				LocalCheckTask::Object => QuickTask::Object,
-				LocalCheckTask::Sound => QuickTask::Sound,
-			},
+			task: crate::serve::quick_task(self.check.task),
 			label: self.check.label.clone(),
 			found: self.replay.matched(&self.check)?,
 		})
@@ -180,6 +174,7 @@ impl Replayed {
 
 #[cfg(test)]
 mod tests {
+	use verily_shared::LocalCheckTask;
 	use verily_verification::local_check::Unavailable;
 
 	use super::*;

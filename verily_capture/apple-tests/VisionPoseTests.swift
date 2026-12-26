@@ -89,7 +89,7 @@ extension CameraOperationTests {
         failed.publishPose(.failure(.native))
         try await expectPoseError(.native, from: failed)
         let media = CameraResult.media(temporaryFile(), mime: "video/quicktime", milliseconds: 3000)
-        failed.reachLimit()
+        driver.reachedLimit = true
         failed.finish(media)
         try await expectPoseError(.unavailable, from: failed)
         guard case .media = try await failed.invoke(.stop) else { preconditionFailure("Analysis lost recording") }

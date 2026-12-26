@@ -610,6 +610,7 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 		.map(chrome::Body)
 		.into_iter()
 		.chain(words.instructions.into_iter().map(chrome::Muted))
+		.chain(words.checked_for.map(chrome::Muted))
 		.chain(words.placement.map(chrome::Muted))
 		.collect();
 	View()
@@ -760,6 +761,8 @@ mod tests {
 					sent: false,
 					movement_kind: None,
 					target_repetitions: None,
+					motion: None,
+					quick_check: None,
 				},
 				ProofNeed {
 					id: "place".into(),
@@ -770,6 +773,8 @@ mod tests {
 					sent: false,
 					movement_kind: None,
 					target_repetitions: None,
+					motion: None,
+					quick_check: None,
 				},
 			],
 			rewarded: true,
@@ -938,6 +943,8 @@ mod tests {
 			sent: false,
 			movement_kind: None,
 			target_repetitions: None,
+			motion: None,
+			quick_check: None,
 		});
 		let (mut ui, _) = screen(item);
 		ui.resize(390.0, 844.0).unwrap();
@@ -969,6 +976,46 @@ mod tests {
 		let (ui, _) = screen(item);
 		for text in ["Warm up", "Reps on camera", "10 squats", guide] {
 			assert_eq!(ui.find_all(&Finder::text(text)).len(), 1, "{text}");
+		}
+	}
+
+	#[test]
+	fn a_step_says_how_to_move_the_phone() {
+		use crate::model::PhoneMotion;
+		let mut item = action();
+		item.proofs[1].kind = ProofKind::Movement;
+		item.proofs[1].motion = Some(PhoneMotion::Stillness { seconds: 5 });
+		let still = "Hold the phone steady for 5 seconds";
+		let (mut ui, _) = screen(item);
+		ui.resize(390.0, 844.0).unwrap();
+		ui.pump();
+		assert_eq!(ui.find_all(&Finder::text(still)).len(), 1, "{still}");
+	}
+
+	#[test]
+	fn a_step_says_what_its_quick_check_looks_for() {
+		use crate::model::QuickCheckFor;
+		use crate::model::QuickTask;
+		for (task, label, line) in [
+			(
+				QuickTask::Gesture,
+				"Thumb_Up",
+				"Verily checks for “Thumbs up” after you finish",
+			),
+			// A newer server can name something that this app has no words for.
+			(
+				QuickTask::Sound,
+				"Tuba_solo",
+				"Verily listens for “Tuba solo” after you finish",
+			),
+		] {
+			let mut item = action();
+			item.proofs[0].quick_check = Some(QuickCheckFor {
+				task,
+				label: label.into(),
+			});
+			let (ui, _) = screen(item);
+			assert_eq!(ui.find_all(&Finder::text(line)).len(), 1, "{}", ui.tree());
 		}
 	}
 
@@ -1269,6 +1316,8 @@ mod tests {
 			sent: false,
 			movement_kind: None,
 			target_repetitions: None,
+			motion: None,
+			quick_check: None,
 		};
 		for (availability, creator, proof, reason) in [
 			(
@@ -2245,6 +2294,8 @@ mod tests {
 			action_title: action().title,
 			status,
 			appeal: AppealStatus::Unavailable,
+			appeal_until: None,
+			appeal_proof_gone: false,
 			started_at: Some(OPENS.into()),
 			reason: None,
 			no_reward: None,

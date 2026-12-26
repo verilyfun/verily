@@ -77,6 +77,16 @@ pub(crate) fn standing(row: &AttemptRow, seed: i64) -> Fragment {
 			chrome::Label(status_name(row.status))
 		}
 	};
+	let until = dated(row.appeal_until.as_deref(), &l10n);
+	let deadline = until.filter(|_| row.status == AttemptStatus::Rejected);
+	let deadline = match row.appeal {
+		AppealStatus::Available => deadline.map(|date| l10n.me_appeal_until(&date)),
+		AppealStatus::Unavailable => deadline.map(|date| l10n.me_appeal_ended(&date)),
+		AppealStatus::Pending if row.appeal_proof_gone => {
+			Some(l10n.me_appeal_proof_gone().to_owned())
+		}
+		_ => None,
+	};
 	let appeal = match row.appeal {
 		AppealStatus::Available => Some(AppealForm(row.id.clone())),
 		AppealStatus::Pending => Some(chrome::Chip(
@@ -91,6 +101,7 @@ pub(crate) fn standing(row: &AttemptRow, seed: i64) -> Fragment {
 	Fragment::new()
 		.with(status)
 		.with(why(row.status, row.reason, row.no_reward, &l10n).map(chrome::Body))
+		.with(deadline.map(chrome::Muted))
 		.with(appeal)
 }
 
@@ -262,7 +273,11 @@ fn appeal_form(
 			);
 	}
 	let pending = submit.is_pending();
-	let disabled = pending || !crate::model::valid_appeal_reason(&reason.get());
+	// Asking again can't change that the time to appeal has passed.
+	let closed = submit
+		.error()
+		.is_some_and(|error| error.message() == "appealClosed");
+	let disabled = pending || closed || !crate::model::valid_appeal_reason(&reason.get());
 	View()
 		.class(theme::STACK)
 		.child(chrome::Title(l10n.me_appeal_title()))
@@ -282,6 +297,7 @@ fn appeal_form(
 				.build(),
 		)
 		.child(chrome::Muted(l10n.me_appeal_reason_helper()))
+		.child(chrome::Muted(l10n.me_appeal_proof_shared()))
 		.child(
 			View()
 				.class(theme::STACK)
@@ -314,7 +330,13 @@ fn appeal_form(
 		)
 		.child(Show(
 			move || submit.is_error(),
-			move || chrome::Body(l10n.me_appeal_failed()),
+			move || {
+				chrome::Body(if closed {
+					l10n.me_appeal_closed()
+				} else {
+					l10n.me_appeal_failed()
+				})
+			},
 		))
 }
 
@@ -332,12 +354,64 @@ mod tests {
 			action_title: "Visit the market".into(),
 			status: AttemptStatus::Rejected,
 			appeal: AppealStatus::Unavailable,
+			appeal_until: None,
+			appeal_proof_gone: false,
 			action_id: None,
 			started_at: None,
 			reason: None,
 			no_reward: None,
 			can_continue: false,
 		}
+	}
+
+	#[test]
+	fn a_refusal_says_until_when_it_can_be_appealed() {
+		let refused = |appeal, gone| AttemptRow {
+			appeal,
+			appeal_until: Some("2026-01-03T09:00:30Z".into()),
+			appeal_proof_gone: gone,
+			..row()
+		};
+		let shown = |row: AttemptRow| {
+			tester(move || View().children(standing(&row, 3)))
+				.tree()
+				.to_string()
+		};
+		let open = shown(refused(AppealStatus::Available, false));
+		assert!(open.contains("You can appeal until 3 January"));
+		let over = shown(refused(AppealStatus::Unavailable, false));
+		assert!(over.contains("You could appeal this until 3 January"));
+		let gone = "we delete proof after that";
+		assert!(shown(refused(AppealStatus::Pending, true)).contains(gone));
+		for other in [
+			refused(AppealStatus::Pending, false),
+			refused(AppealStatus::Rejected, false),
+			row(),
+		] {
+			let tree = shown(other);
+			assert!(!tree.contains("appeal until") && !tree.contains(gone));
+		}
+	}
+
+	#[test]
+	fn an_appeal_that_came_too_late_is_not_offered_again() {
+		let scope = MutationScope::new(|_: SubmitAppeal| {
+			std::future::ready(Err::<AppealReceipt, _>(FnError::Invalid(
+				"appealClosed".into(),
+			)))
+		});
+		let mut tester = tester(move || appeal_form("attempt".into(), scope.clone()));
+		tester.tap(&button("Appeal")).unwrap();
+		tester.pump();
+		tester
+			.enter_text(&Finder::label("What should they know?"), "Please check it.")
+			.unwrap();
+		tester.pump();
+		tester.tap(&button("Send appeal")).unwrap();
+		settle(&mut tester, "The time to appeal this has passed.");
+		assert!(!tester.tree().contains("Please try again."));
+		let send = tester.find(&button("Send appeal")).unwrap();
+		assert_eq!(send.props.enabled, Some(false));
 	}
 
 	fn settle(tester: &mut WidgetTester, text: &str) {
@@ -521,6 +595,8 @@ mod tests {
 			.enter_text(&Finder::label("What should they know?"), "First draft")
 			.unwrap();
 		tester.pump();
+		let shared = "Whoever decides your appeal can open your proof until it's decided.";
+		assert!(tester.tree().contains(shared));
 		tester.tap(&button("Cancel")).unwrap();
 		tester.pump();
 		assert!(

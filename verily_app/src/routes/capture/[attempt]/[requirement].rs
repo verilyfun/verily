@@ -23,7 +23,10 @@ use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
 use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::QueryScope;
+use leptoskit::query::Retry;
 use leptoskit::query::now_ms;
+use leptoskit::query::use_query;
 use leptoskit::query::use_query_client;
 use leptoskit::query::use_query_with;
 use leptoskit::reactive::Executor;
@@ -32,7 +35,6 @@ use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 use verily_shared::ActionMovementKind;
 
@@ -61,6 +63,7 @@ use crate::model::PlaceRetry;
 use crate::model::ProofKind;
 use crate::model::ProofReceipt;
 use crate::model::RecordingLimits;
+use crate::model::SpokenWord;
 use crate::model::StoredProof;
 use crate::movement::{MovementCue, is_ball_skill};
 use crate::ops::BeginCapture;
@@ -457,19 +460,29 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	// Changes even more often.
 	let sound_level = remember(&format!("{key}.sound_level"), || 0_u8);
 	let opened_ms = remember(&format!("{key}.opened"), || 0_u64);
+	let camera = remember(&format!("{key}.camera"), || None::<host::Camera>);
 	let clock = Clock {
 		seconds: remember(&format!("{key}.seconds"), || 0),
 		length: remember(&format!("{key}.length"), || Length::TooShort),
 	};
 	let qr_code = remember(&format!("{key}.qr_code"), String::new);
-	let spoken = use_rpc_query({
+	let spoken = use_query(spoken_word(), {
 		let attempt_id = attempt_id.clone();
 		let requirement_id = requirement_id.clone();
-		move || IssueSpokenChallenge {
-			attempt_id: attempt_id.clone(),
-			requirement_id: requirement_id.clone(),
+		move || {
+			Args::new(IssueSpokenChallenge {
+				attempt_id: attempt_id.clone(),
+				requirement_id: requirement_id.clone(),
+			})
 		}
 	});
+	if phase.get() == Phase::Ready && spoken.error().is_some_and(|error| is_closed(&error)) {
+		return outcome_page(
+			route,
+			navigation,
+			latest_outcome(&attempt_id, sent_before()),
+		);
+	}
 
 	// A phase or window write can tear down this render synchronously. The
 	// buttons and every subsequent callback need the same session-owned handles.
@@ -676,23 +689,28 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
-	let measure_movement = move |window: CaptureWindow, navigation: Navigation| async move {
+	// The screen changes before the countdown is on its way, so that a second
+	// tap finds nothing to press.
+	let measure_movement = move |window: CaptureWindow, navigation: Navigation| {
 		let expected = capture_route(&window);
 		stage.set(Stage::Countdown(COUNTDOWN_SECONDS));
 		phase.set(Phase::Moving);
-		let here = || phase.try_get() == Some(Phase::Moving) && navigation.current() == expected;
-		let show = move |next| stage.set(next);
-		match measuring::run(&window, here, show, host::capture_motion_trace).await {
-			Some(Ok(trace_json)) => {
-				phase.set(Phase::Working);
-				submit_motion.mutate(SubmitMotionProof {
-					attempt_id: window.attempt_id,
-					requirement_id: window.requirement_id,
-					trace_json,
-				});
+		async move {
+			let here =
+				|| phase.try_get() == Some(Phase::Moving) && navigation.current() == expected;
+			let show = move |next| stage.set(next);
+			match measuring::run(&window, here, show, host::capture_motion_trace).await {
+				Some(Ok(trace_json)) => {
+					phase.set(Phase::Working);
+					submit_motion.mutate(SubmitMotionProof {
+						attempt_id: window.attempt_id,
+						requirement_id: window.requirement_id,
+						trace_json,
+					});
+				}
+				Some(Err(miss)) => phase.set(Phase::Missed(miss)),
+				None => phase.set(Phase::Ready),
 			}
-			Some(Err(miss)) => phase.set(Phase::Missed(miss)),
-			None => phase.set(Phase::Ready),
 		}
 	};
 
@@ -709,6 +727,10 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			.with_on_error(move |_| phase.set(Phase::Failed)),
 	);
 
+	let camera_for = move |target| {
+		let chosen = camera.try_get().flatten();
+		chosen.unwrap_or(crate::camera::usual(target))
+	};
 	let retry_navigation = navigation.clone();
 	let capture_navigation = navigation.clone();
 	let begin = mutation(
@@ -813,7 +835,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 								}
 								phase.set(Phase::Working);
 							}
-							match host::start_recording(&window).await {
+							match host::start_recording(&window, camera_for(target)).await {
 								Ok(()) => {
 									counter.set(Counter::Loading);
 									phase.set(Phase::Recording);
@@ -882,19 +904,25 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 								Err(fault) => phase.set(fault.into()),
 							}
 						}
-						ProofKind::Photo => match host::capture_photo(&window).await {
-							Ok(media) => {
-								captured.set(Some(media));
-								phase.set(Phase::Review);
+						ProofKind::Photo => {
+							match host::capture_photo(&window, camera_for(None)).await {
+								Ok(media) => {
+									captured.set(Some(media));
+									phase.set(Phase::Review);
+								}
+								Err(fault) => phase.set(fault.into()),
 							}
-							Err(fault) => phase.set(fault.into()),
-						},
+						}
 						ProofKind::Note | ProofKind::App => phase.set(Phase::Failed),
 					}
 				}
 			})
-			.with_on_error(move |_| {
-				phase.set(Phase::Failed);
+			.with_on_error(move |args| {
+				phase.set(if is_closed(&args.error) {
+					Phase::Finished(sent_before())
+				} else {
+					Phase::Failed
+				});
 			}),
 	);
 
@@ -994,13 +1022,17 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			Fragment::new()
 				.with(top)
 				.with(
-					phase
-						.get()
-						.can_start()
-						.then(|| step::Step(route.attempt.clone(), route.requirement.clone())),
+					phase.get().can_start().then(|| {
+						step::Step(route.attempt.clone(), route.requirement.clone(), camera)
+					}),
 				)
 				.with(coaching)
-				.with(motion.map(|target| chrome::Title(crate::live::motion_target(target))))
+				// The step above says it before a try, and after one that failed.
+				.with(
+					motion
+						.filter(|_| !phase.get().can_start())
+						.map(|target| chrome::Title(crate::live::motion_target(target))),
+				)
 				.with(word.map(|word| {
 					if phase.get().can_review() {
 						chrome::Body(l10n.capture_review_word_check(&word))
@@ -1554,6 +1586,30 @@ fn ResultCard(route: Capture, outcome: AttemptOutcome) -> Element {
 	)
 }
 
+/// The word to say, if the proof asks for one. A refusal is an answer, so
+/// asking again would only delay what it means for the page.
+fn spoken_word() -> QueryScope<Args<IssueSpokenChallenge>, Option<SpokenWord>, FnError> {
+	query_scope::<IssueSpokenChallenge>().with_retry(Retry::decide(|failures, error: &FnError| {
+		failures < 3 && !matches!(error, FnError::Invalid(_))
+	}))
+}
+
+/// Whether the attempt takes no more proof, because all of it was sent.
+fn is_closed(error: &FnError) -> bool {
+	error.message() == "attemptClosed"
+}
+
+/// The outcome of an attempt that was already closed when its capture screen
+/// opened, for example from an old link. The list of attempts knows more.
+fn sent_before() -> AttemptOutcome {
+	AttemptOutcome {
+		status: AttemptStatus::Verifying,
+		next_requirement_id: None,
+		reason: None,
+		no_reward: None,
+	}
+}
+
 /// Follows an automatic check to its answer, so that a person who waits on
 /// this page sees it arrive.
 fn latest_outcome(attempt_id: &str, outcome: AttemptOutcome) -> AttemptOutcome {
@@ -1866,7 +1922,7 @@ mod tests {
 					requirement_id: "milestone2".into(),
 				}
 				.into(),
-				Some(crate::model::SpokenWord {
+				Some(SpokenWord {
 					word: "pebble".into(),
 				}),
 			);
@@ -2164,7 +2220,7 @@ mod tests {
 					requirement_id: requirement.into(),
 				}
 				.into(),
-				Some(crate::model::SpokenWord { word: word.into() }),
+				Some(SpokenWord { word: word.into() }),
 			);
 		}
 		let route = Capture {
@@ -2240,6 +2296,68 @@ mod tests {
 		}
 	}
 
+	/// The capture screen of an attempt that a server answers with `code` for.
+	/// The person's own list says that a reviewer has it.
+	fn refused(code: &'static str) -> WidgetTester {
+		crate::test_runtime::set_clock(1_000);
+		crate::test_runtime::install();
+		// As in the app, so that opening the page doesn't ask the real server.
+		let client = QueryClient::new()
+			.with_defaults(leptoskit::query::QueryDefaults::new().with_retry_on_mount(false));
+		client.set_query_data(
+			&query_scope::<ListMyAttempts>(),
+			ListMyAttempts {}.into(),
+			vec![AttemptRow {
+				id: "attempt".into(),
+				action_title: "Clap".into(),
+				status: AttemptStatus::PendingReview,
+				appeal: crate::model::AppealStatus::Unavailable,
+				appeal_until: None,
+				appeal_proof_gone: false,
+				action_id: None,
+				started_at: None,
+				reason: None,
+				no_reward: None,
+				can_continue: false,
+			}],
+		);
+		let answer = move |_: Args<IssueSpokenChallenge>| {
+			std::future::ready(Err::<Option<SpokenWord>, _>(FnError::Invalid(code.into())))
+		};
+		let server = QueryScope::new(answer)
+			.with_name(spoken_word().name())
+			.with_options(spoken_word().options().clone());
+		let asked = client.clone();
+		Executor::spawn_local(async move {
+			let read = IssueSpokenChallenge {
+				attempt_id: "attempt".into(),
+				requirement_id: "photo".into(),
+			};
+			asked.prefetch_query(&server, read.into()).await;
+		});
+		crate::test_runtime::settle();
+		let store = crate::state::Store::default();
+		let (mut ui, _) = render_capture(&store, &client, Phase::Ready, "photo", None, None);
+		crate::test_runtime::settle();
+		ui.pump();
+		ui
+	}
+
+	#[test]
+	fn proof_that_was_already_sent_shows_where_it_stands() {
+		let start = Finder::aria_role(AriaRole::Button, "Start");
+		let ui = refused("attemptClosed");
+		assert!(
+			ui.find(&Finder::text("With a reviewer")).is_ok(),
+			"{}",
+			ui.tree()
+		);
+		assert!(ui.find_all(&start).is_empty());
+		// Any other refusal says nothing about the attempt.
+		let ui = refused("actionUnavailable");
+		assert!(ui.find(&start).is_ok(), "{}", ui.tree());
+	}
+
 	#[test]
 	fn a_page_left_open_shows_the_answer_of_the_check() {
 		let owner = Owner::new();
@@ -2262,6 +2380,8 @@ mod tests {
 						action_title: "Clap".into(),
 						status: known,
 						appeal: crate::model::AppealStatus::Unavailable,
+						appeal_until: None,
+						appeal_proof_gone: false,
 						action_id: None,
 						started_at: None,
 						reason: None,
@@ -2579,6 +2699,11 @@ mod tests {
 			tester
 				.tap(&Finder::aria_role(AriaRole::Button, "Try again"))
 				.unwrap();
+			assert_eq!(
+				phase.get_untracked() == Phase::Moving,
+				reused,
+				"a second tap must not start another countdown"
+			);
 			crate::test_runtime::advance(Duration::ZERO);
 			let opened = client.mutation_states(&mutation_scope::<BeginCapture>());
 			assert_eq!(opened.is_empty(), reused, "after {minutes} minutes");
@@ -2699,6 +2824,7 @@ mod tests {
 	/// App, or put the phone down in between.
 	#[test]
 	fn the_step_is_said_before_capturing_and_goes_once_it_starts() {
+		crate::test_runtime::install();
 		let step = |phase: Phase, movement: Option<&str>| {
 			let client = QueryClient::new();
 			client.set_query_data(
@@ -2717,6 +2843,8 @@ mod tests {
 					sent: false,
 					movement_kind: movement.map(ToOwned::to_owned),
 					target_repetitions: movement.map(|_| 10),
+					motion: None,
+					quick_check: None,
 				},
 			);
 			let store = crate::state::Store::default();
@@ -2748,6 +2876,65 @@ mod tests {
 			ui.find(&Finder::aria_role(AriaRole::Button, "Start"))
 				.is_ok()
 		);
+	}
+
+	#[test]
+	fn the_person_picks_the_camera_before_a_photo_or_video() {
+		use host::Camera;
+		crate::test_runtime::install();
+		for (kind, movement, usual) in [
+			(ProofKind::Photo, None, Some("Back camera")),
+			(ProofKind::Video, None, Some("Back camera")),
+			(ProofKind::Video, Some("squats"), Some("Front camera")),
+			(ProofKind::Audio, None, None),
+			(ProofKind::Movement, None, None),
+		] {
+			let client = QueryClient::new();
+			client.set_query_data(
+				&query_scope::<GetProofStep>(),
+				GetProofStep {
+					attempt_id: "attempt".into(),
+					requirement_id: "step".into(),
+				}
+				.into(),
+				ProofNeed {
+					id: "step".into(),
+					kind,
+					title: "Down by the river".into(),
+					live: true,
+					instructions: None,
+					sent: false,
+					movement_kind: movement.map(ToOwned::to_owned),
+					target_repetitions: movement.map(|_| 10),
+					motion: None,
+					quick_check: None,
+				},
+			);
+			let store = crate::state::Store::default();
+			let (mut ui, _) = render_capture(&store, &client, Phase::Ready, "step", None, None);
+			let chosen = |ui: &WidgetTester| {
+				let lines = ui.semantics();
+				["Back camera", "Front camera"]
+					.into_iter()
+					.filter(|label| {
+						lines
+							.lines()
+							.any(|line| line.contains(label) && line.contains("[pressed=true]"))
+					})
+					.collect::<Vec<_>>()
+			};
+			assert_eq!(chosen(&ui), Vec::from_iter(usual), "{kind:?} {movement:?}");
+			let Some(usual) = usual else { continue };
+			let (other, camera) = if usual == "Back camera" {
+				("Front camera", Camera::Front)
+			} else {
+				("Back camera", Camera::Back)
+			};
+			ui.tap(&Finder::aria_role(AriaRole::Button, other)).unwrap();
+			assert_eq!(chosen(&ui), [other]);
+			let picked = store.signal("capture.attempt.step.camera", || None::<Camera>);
+			assert_eq!(picked.get_untracked(), Some(camera));
+		}
 	}
 
 	#[test]
@@ -3291,6 +3478,7 @@ mod tests {
 
 	#[test]
 	fn a_win_is_shown_with_the_result() {
+		crate::test_runtime::install();
 		let client = QueryClient::new();
 		client.set_query_data(
 			&query_scope::<ListMyPayouts>(),
@@ -3345,6 +3533,8 @@ mod tests {
 			reason: None,
 			no_reward: None,
 			can_continue: status == AttemptStatus::CollectingEvidence,
+			appeal_until: None,
+			appeal_proof_gone: false,
 		}
 	}
 
@@ -3412,16 +3602,20 @@ mod tests {
 		});
 		assert_eq!(navigation.current(), page);
 
-		// What an App asked for has no page, and only the App knows if it's over.
-		let asked = AttemptRow {
-			action_id: None,
-			..stuck
-		};
-		let (ui, _) = in_a_browser(Phase::Ready, asked);
-		for words in ["Clap", "Not finished", LIVE_IN_THE_APP] {
-			assert!(says(&ui, words), "{}", ui.tree());
+		// What an App asked for has no page, whether it's over or not.
+		for (can_continue, standing) in [(true, "In progress"), (false, "Not finished")] {
+			let asked = AttemptRow {
+				action_id: None,
+				can_continue,
+				..stuck.clone()
+			};
+			let (ui, _) = in_a_browser(Phase::Ready, asked);
+			for words in ["Clap", standing] {
+				assert!(says(&ui, words), "{}", ui.tree());
+			}
+			assert_eq!(says(&ui, LIVE_IN_THE_APP), can_continue);
+			assert!(ui.find_all(&app).is_empty());
 		}
-		assert!(ui.find_all(&app).is_empty());
 	}
 
 	#[test]

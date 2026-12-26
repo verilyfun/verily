@@ -23,6 +23,7 @@ use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
 use verily_api::PayoutStatus;
 use verily_api::ProofKind;
+use verily_api::ProofMeasurement;
 use verily_api::ProofNeed;
 use verily_api::ProofReason;
 use verily_app::ops::BeginAttempt;
@@ -31,6 +32,7 @@ use verily_app::ops::CanReview;
 use verily_app::ops::CompleteAttempt;
 use verily_app::ops::CreateWalletLinkChallenge;
 use verily_app::ops::GetAction;
+use verily_app::ops::GetAppealProof;
 use verily_app::ops::LinkPayoutWallet;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyAppeals;
@@ -665,6 +667,129 @@ async fn a_rejection_can_be_appealed_once_by_its_participant() {
 			"alreadyAppealed",
 		);
 	}
+}
+
+/// A recording that a reviewer refused `ago`, long after it came in. With its
+/// participant, the reviewer and the attempt.
+async fn refused_recording(ago: chrono::Duration) -> (World, Person, Person, String) {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let attempt = pending_attempt(&world, &ada, "squats").await;
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	world
+		.call(
+			&rex.identity,
+			review(&queue[0].id, false, "Too few squats."),
+		)
+		.await
+		.unwrap();
+	let db = world.db.system("let time pass in a test");
+	let now = chrono::Utc::now();
+	EvidenceDecision::update()
+		.set(|row| row.created_at, now - ago)
+		.run(&db)
+		.await
+		.unwrap();
+	Evidence::update()
+		.set(|row| row.submitted_at, now - chrono::Duration::days(60))
+		.run(&db)
+		.await
+		.unwrap();
+	Attempt::update()
+		.set(
+			|row| row.submitted_at,
+			Some(now - chrono::Duration::days(60)),
+		)
+		.run(&db)
+		.await
+		.unwrap();
+	(world, ada, rex, attempt)
+}
+
+/// How many files the clean-up deletes now.
+async fn cleaned_up(world: &World) -> usize {
+	verily_backend::jobs::run_evidence_retention_sweep(&world.db, &world.backend)
+		.await
+		.unwrap()
+}
+
+#[tokio::test]
+async fn a_refusal_can_be_appealed_for_a_week_and_its_proof_stays_as_long() {
+	let week = chrono::Duration::days(7);
+	let minute = chrono::Duration::minutes(1);
+	for (ago, open) in [(week - minute, true), (week, false)] {
+		let (world, ada, _, attempt) = refused_recording(ago).await;
+		let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+		let until: chrono::DateTime<chrono::Utc> =
+			mine[0].appeal_until.as_deref().unwrap().parse().unwrap();
+		assert_eq!(until > chrono::Utc::now(), open);
+		assert_eq!(mine[0].appeal == AppealStatus::Available, open);
+		assert_eq!(cleaned_up(&world).await, usize::from(!open));
+		let sent = world
+			.call(
+				&ada.identity,
+				SubmitAppeal {
+					attempt_id: attempt,
+					reason: "All ten are in the second half.".to_owned(),
+				},
+			)
+			.await;
+		if open {
+			sent.unwrap();
+			let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+			assert_eq!(mine[0].appeal, AppealStatus::Pending);
+			assert_eq!(mine[0].appeal_until, None);
+		} else {
+			assert_conflict(sent, "appealClosed");
+		}
+	}
+}
+
+#[tokio::test]
+async fn people_hear_when_their_appeal_cannot_be_accepted_any_more() {
+	let (world, ada, rex, attempt) = refused_recording(chrono::Duration::days(1)).await;
+	let appeal = world
+		.call(
+			&ada.identity,
+			SubmitAppeal {
+				attempt_id: attempt,
+				reason: "All ten are in the second half.".to_owned(),
+			},
+		)
+		.await
+		.unwrap()
+		.id;
+	let gone = async || {
+		let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+		(mine[0].appeal, mine[0].appeal_proof_gone)
+	};
+	assert_eq!(cleaned_up(&world).await, 0);
+	assert_eq!(gone().await, (AppealStatus::Pending, false));
+	verily_backend::schema::Appeal::update()
+		.set(
+			|row| row.created_at,
+			chrono::Utc::now() - chrono::Duration::days(31),
+		)
+		.run(&world.db.system("let time pass in a test"))
+		.await
+		.unwrap();
+	assert_eq!(cleaned_up(&world).await, 1);
+	assert_eq!(gone().await, (AppealStatus::Pending, true));
+
+	let resolve = |overturn| ResolveAppeal {
+		appeal_id: appeal.clone(),
+		overturn,
+		note: "I looked at it again.".to_owned(),
+	};
+	assert_conflict(
+		world.call(&rex.identity, resolve(true)).await,
+		"reviewMediaUnavailable",
+	);
+	world.call(&rex.identity, resolve(false)).await.unwrap();
+	assert_eq!(gone().await, (AppealStatus::Rejected, false));
 }
 
 async fn reviewed_world() -> World {
@@ -2055,6 +2180,67 @@ async fn only_the_creator_and_other_scoped_reviewers_can_answer_an_appeal() {
 			.resolved_by,
 		case.creator.account()
 	);
+}
+
+/// Whoever decides sees what they decide about, and nobody else does. Verily's
+/// site tells people that a creator may look at their proof for an appeal.
+#[tokio::test]
+async fn an_appealed_proof_is_shown_to_whoever_decides_it() {
+	let world = world().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	let other = world.person("other@example.com").await;
+	let ask = || GetAppealProof {
+		appeal_id: case.id.clone(),
+	};
+	let sys = world.db.system("find the proof and what was measured");
+	let mut evidence = Evidence::query().one(&sys).await.unwrap();
+	let measured = ProofMeasurement::VenueCode;
+	evidence.measurement = Some(serde_json::to_string(&measured).unwrap());
+	evidence.save(&sys).await.unwrap();
+	for actor in [&case.creator, &case.reviewer] {
+		let shown = world.call(&actor.identity, ask()).await.unwrap();
+		let [proof] = shown.as_slice() else {
+			panic!("one rejected proof: {shown:?}")
+		};
+		assert_eq!(proof.id, evidence.id.to_string());
+		assert_eq!(proof.kind, ProofKind::Audio);
+		assert_eq!(proof.measured, Some(measured.clone()));
+		assert!(proof.media_review_url.is_some() && proof.media_expires_at_ms.is_some());
+		let printed = format!("{shown:?}");
+		assert!(!printed.contains("http"), "{printed}");
+	}
+	// A place leaves nothing to look at, and a creator isn't told how far away
+	// someone was.
+	let mut action = ActionRow::get(&sys, case.action.id).await.unwrap();
+	let audio = action.requirements_json.clone();
+	let mut stored: serde_json::Value = serde_json::from_str(&audio).unwrap();
+	stored[0]["draft"]["kind"] = serde_json::json!("location");
+	action.requirements_json = stored.to_string();
+	action.save(&sys).await.unwrap();
+	for (actor, measured) in [
+		(&case.creator, None),
+		(&case.reviewer, Some(measured.clone())),
+	] {
+		let shown = world.call(&actor.identity, ask()).await.unwrap();
+		assert_eq!(shown[0].kind, ProofKind::Presence);
+		assert_eq!(shown[0].measured, measured);
+		assert_eq!(shown[0].media_review_url, None);
+	}
+	let mut action = ActionRow::get(&sys, case.action.id).await.unwrap();
+	action.requirements_json = audio;
+	action.save(&sys).await.unwrap();
+
+	assert_unauthorized(world.call(&world.anonymous(), ask()).await);
+	for actor in [&other, &case.participant] {
+		assert_not_found(world.call(&actor.identity, ask()).await);
+	}
+	world
+		.call(&case.creator.identity, case.resolve(false))
+		.await
+		.unwrap();
+	for actor in [&case.creator, &case.reviewer] {
+		assert_conflict(world.call(&actor.identity, ask()).await, "alreadyResolved");
+	}
 }
 
 #[tokio::test]

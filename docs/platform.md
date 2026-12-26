@@ -442,7 +442,7 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
 - `status` is `verified`, `rejected`, `pendingReview`, `declined`, or
   `expired`. A pending receipt can be fetched again; the final one is also
   delivered as a `verification_request.completed` event. A person can appeal a
-  rejection to Verily. If that changes the outcome, a second event with its own
+  rejection to Verily for a week. If that changes the outcome, a second event with its own
   id carries the new receipt, so keep the newest `iat` for a `jti`.
 - `sub` is the same `vls_…` id the App gets from a linked account. Accepting a
   request does not link an account, and the App gets the same id for that

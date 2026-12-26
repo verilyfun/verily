@@ -192,6 +192,19 @@ async fn reviewable_appeals(
 		.collect()
 }
 
+/// One appeal that `actor` may decide, whatever its state.
+pub(super) async fn reviewable_appeal(
+	connection: &impl Read,
+	actor: Id<AuthAccount>,
+	appeal_id: &str,
+) -> rpc::Result<(Appeal, Attempt, String)> {
+	let id = Id::<Appeal>::from_uuid(parse_id(appeal_id)?);
+	reviewable_appeals(connection, actor, Some(id))
+		.await?
+		.pop()
+		.ok_or_else(|| rpc::Error::not_found("notFound"))
+}
+
 /// Open appeals on the caller's actions, or all others' for a Verily reviewer.
 pub async fn list_review_appeals(cx: &rpc::QueryCx) -> rpc::Result<Vec<AppealItem>> {
 	let actor = me(cx.context())?;
@@ -247,11 +260,7 @@ pub async fn resolve_appeal(
 ) -> rpc::Result<AppealItem> {
 	let actor = me(cx.context())?;
 	let tx = cx.tx();
-	let id = Id::<Appeal>::from_uuid(parse_id(&appeal_id)?);
-	let (mut appeal, mut attempt, title) = reviewable_appeals(tx, actor, Some(id))
-		.await?
-		.pop()
-		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
+	let (mut appeal, mut attempt, title) = reviewable_appeal(tx, actor, &appeal_id).await?;
 	if appeal.status != "open" {
 		return Err(rpc::Error::conflict("alreadyResolved"));
 	}
@@ -272,7 +281,7 @@ pub async fn resolve_appeal(
 		 AND participant_id = $4 AND status = 'open'",
 			vec![
 				Value::Text(decision.to_owned()),
-				Value::Uuid(id.uuid()),
+				Value::Uuid(appeal.id.uuid()),
 				Value::Uuid(attempt.id.uuid()),
 				Value::Uuid(attempt.participant_id.uuid()),
 			],
@@ -324,8 +333,8 @@ pub async fn resolve_appeal(
 	Ok(appeal_item(appeal, title, Some(note.to_owned())))
 }
 
-/// Only constructed for the attempt claimed by `resolve_appeal`. The creator
-/// needs proof identities and provenance, never media paths or signatures.
+/// Only constructed for the attempt claimed by `resolve_appeal`, which needs
+/// proof identities and provenance, never media paths or signatures.
 pub(super) struct AppealProofs {
 	attempt_id: Id<Attempt>,
 	proofs: Vec<(Id<Evidence>, String, String, String)>,

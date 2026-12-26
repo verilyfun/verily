@@ -1554,36 +1554,14 @@ async fn may_go(
 	{
 		return Ok(false);
 	}
-	// Nobody can accept an appeal without seeing the proof, so it stays for as
-	// long as a refusal is new, however late it came.
+	// Nobody can accept an appeal without seeing the proof, so it stays until
+	// nobody can appeal any more, however late the refusal came.
 	Ok(match appeal {
 		Some(appeal) => appeal.status != "open" || appeal.created_at < longest,
 		None => {
-			attempt.status != "rejected"
-				|| decided_at(db, &attempt).await?
-					< now - Duration::days(STANDARD_EVIDENCE_RETENTION_DAYS)
+			attempt.status != "rejected" || crate::serve::appeal_ends(db, &attempt).await? <= now
 		}
 	})
-}
-
-/// When the last decision on the attempt's proof was made, or the attempt was
-/// first settled if that came later.
-async fn decided_at(db: &Db, attempt: &Attempt) -> Result<chrono::DateTime<Utc>, DbError> {
-	let last = Statement::new(
-		"SELECT d.created_at FROM evidence_decisions d
-		 JOIN evidence e ON e.id = d.evidence_id
-		 WHERE e.attempt_id = $1 ORDER BY d.created_at DESC LIMIT 1",
-		vec![Value::Uuid(attempt.id.uuid())],
-	)
-	.reads::<EvidenceDecision>()
-	.reads::<Evidence>()
-	.fetch(db)
-	.await?;
-	let last = match last.first().map(Vec::as_slice) {
-		Some([at]) => Some(chrono::DateTime::<Utc>::from_value(at.clone())?),
-		_ => None,
-	};
-	Ok(last.max(attempt.submitted_at).unwrap_or(attempt.updated_at))
 }
 
 /// Lets the person send this proof again, before its file goes. Otherwise they

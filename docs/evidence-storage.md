@@ -108,8 +108,8 @@ needs it:
 
 - until a check or a reviewer has decided;
 - while a large payout waits for a reviewer;
-- for a week after the proof was refused, however late that was, so that the
-  person can appeal;
+- until the time to appeal a refusal ends, a week after it, however late it
+  came. The sweep and the limit ask the same function (`appeal_ends`);
 - for at most 30 days after an appeal was opened. Nobody can accept the appeal
   after that, only turn it down;
 - for at most 30 days while the attempt is unfinished. That holds after the

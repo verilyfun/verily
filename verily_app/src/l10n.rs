@@ -751,6 +751,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Accept this appeal?`
 	fn appeals_accept_title(&self) -> &'static str;
+	/// Shown when an appeal was decided or withdrawn before this decision arrived.
+	///
+	/// `Someone already decided this appeal.`
+	fn appeals_already_decided(&self) -> &'static str;
 	/// Shown on an appeal the reader isn't allowed to accept, before or after they try.
 	///
 	/// `You can't accept this one. You can still reject it and explain why.`
@@ -779,6 +783,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your answer`
 	fn appeals_note_label(&self) -> &'static str;
+	/// Title of the error on an appeal card whose proof did not load.
+	///
+	/// `We couldn't load the proof`
+	fn appeals_proof_failed_title(&self) -> &'static str;
 	/// Heading above the participant's appeal reason.
 	///
 	/// `Their words`
@@ -1843,6 +1851,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Record audio`
 	fn capture_audio_title(&self) -> &'static str;
+	/// A choice before taking a photo or filming: the camera on the back of the phone.
+	///
+	/// `Back camera`
+	fn capture_camera_back(&self) -> &'static str;
+	/// A choice before taking a photo or filming: the camera beside the screen.
+	///
+	/// `Front camera`
+	fn capture_camera_front(&self) -> &'static str;
 	/// Explains how to turn camera access back on.
 	///
 	/// `Allow camera access for Verily in your phone's settings. Proof can only be captured live, here in the app.`
@@ -1895,10 +1911,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{elapsed} of {limit}`
 	fn capture_elapsed(&self, elapsed: &str, limit: &str) -> String;
-	/// Tooltip of the button that switches between front and back cameras.
-	///
-	/// `Switch camera`
-	fn capture_flip_camera(&self) -> &'static str;
 	/// Explains the device check in plain words.
 	///
 	/// `This action needs proof from a phone that can confirm it captured it live. Try again, or use another phone.`
@@ -3411,6 +3423,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Search`
 	fn editor_quick_check_search(&self) -> &'static str;
+	/// Help under the quick check's choices in the action editor. The step names the gesture, thing or sound to everyone who opens the action.
+	///
+	/// `People see what this checks for, so don't pick the answer to a riddle.`
+	fn editor_quick_check_seen(&self) -> &'static str;
 	/// Label of the button that picks which sound to listen for.
 	///
 	/// `Sound`
@@ -4719,6 +4735,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Cancel`
 	fn me_appeal_cancel(&self) -> &'static str;
+	/// An appeal was sent after the last moment for it.
+	///
+	/// `The time to appeal this has passed.`
+	fn me_appeal_closed(&self) -> &'static str;
+	/// Under a refused proof that can't be appealed any more.
+	///
+	/// `You could appeal this until {date}.`
+	fn me_appeal_ended(&self, date: &str) -> String;
 	/// An appeal could not be submitted.
 	///
 	/// `We couldn't send your appeal. Please try again.`
@@ -4727,6 +4751,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Appeal sent · waiting for the creator`
 	fn me_appeal_pending(&self) -> &'static str;
+	/// Under an open appeal whose recording is deleted by now.
+	///
+	/// `Nobody answered within 30 days, and we delete proof after that. So this appeal can't be accepted any more.`
+	fn me_appeal_proof_gone(&self) -> &'static str;
+	/// Above the button that sends an appeal: the action's creator or a Verily reviewer then sees the rejected photo or recording.
+	///
+	/// `Whoever decides your appeal can open your proof until it's decided.`
+	fn me_appeal_proof_shared(&self) -> &'static str;
 	/// Explains the appeal reason's maximum length.
 	///
 	/// `Up to 1,000 characters.`
@@ -4755,6 +4787,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Appeal this decision`
 	fn me_appeal_title(&self) -> &'static str;
+	/// Under a refused proof: the last moment to appeal.
+	///
+	/// `You can appeal until {date}.`
+	fn me_appeal_until(&self, date: &str) -> String;
 	/// Opens the action of an attempt that isn't finished.
 	///
 	/// `Carry on`
@@ -7170,6 +7206,9 @@ impl Messages for En {
 	fn appeals_accept_title(&self) -> &'static str {
 		"Accept this appeal?"
 	}
+	fn appeals_already_decided(&self) -> &'static str {
+		"Someone already decided this appeal."
+	}
 	fn appeals_cannot_accept(&self) -> &'static str {
 		"You can't accept this one. You can still reject it and explain why."
 	}
@@ -7190,6 +7229,9 @@ impl Messages for En {
 	}
 	fn appeals_note_label(&self) -> &'static str {
 		"Your answer"
+	}
+	fn appeals_proof_failed_title(&self) -> &'static str {
+		"We couldn't load the proof"
 	}
 	fn appeals_reason_heading(&self) -> &'static str {
 		"Their words"
@@ -8022,6 +8064,12 @@ impl Messages for En {
 	fn capture_audio_title(&self) -> &'static str {
 		"Record audio"
 	}
+	fn capture_camera_back(&self) -> &'static str {
+		"Back camera"
+	}
+	fn capture_camera_front(&self) -> &'static str {
+		"Front camera"
+	}
 	fn capture_camera_permission_body(&self) -> &'static str {
 		"Allow camera access for Verily in your phone's settings. Proof can only be captured live, here in the app."
 	}
@@ -8064,9 +8112,6 @@ impl Messages for En {
 	}
 	fn capture_elapsed(&self, elapsed: &str, limit: &str) -> String {
 		format!("{elapsed} of {limit}")
-	}
-	fn capture_flip_camera(&self) -> &'static str {
-		"Switch camera"
 	}
 	fn capture_integrity_body(&self) -> &'static str {
 		"This action needs proof from a phone that can confirm it captured it live. Try again, or use another phone."
@@ -9288,6 +9333,9 @@ impl Messages for En {
 	fn editor_quick_check_search(&self) -> &'static str {
 		"Search"
 	}
+	fn editor_quick_check_seen(&self) -> &'static str {
+		"People see what this checks for, so don't pick the answer to a riddle."
+	}
 	fn editor_quick_check_sound_label(&self) -> &'static str {
 		"Sound"
 	}
@@ -10321,11 +10369,23 @@ impl Messages for En {
 	fn me_appeal_cancel(&self) -> &'static str {
 		"Cancel"
 	}
+	fn me_appeal_closed(&self) -> &'static str {
+		"The time to appeal this has passed."
+	}
+	fn me_appeal_ended(&self, date: &str) -> String {
+		format!("You could appeal this until {date}.")
+	}
 	fn me_appeal_failed(&self) -> &'static str {
 		"We couldn't send your appeal. Please try again."
 	}
 	fn me_appeal_pending(&self) -> &'static str {
 		"Appeal sent · waiting for the creator"
+	}
+	fn me_appeal_proof_gone(&self) -> &'static str {
+		"Nobody answered within 30 days, and we delete proof after that. So this appeal can't be accepted any more."
+	}
+	fn me_appeal_proof_shared(&self) -> &'static str {
+		"Whoever decides your appeal can open your proof until it's decided."
 	}
 	fn me_appeal_reason_helper(&self) -> &'static str {
 		"Up to 1,000 characters."
@@ -10347,6 +10407,9 @@ impl Messages for En {
 	}
 	fn me_appeal_title(&self) -> &'static str {
 		"Appeal this decision"
+	}
+	fn me_appeal_until(&self, date: &str) -> String {
+		format!("You can appeal until {date}.")
 	}
 	fn me_attempt_continue(&self) -> &'static str {
 		"Carry on"

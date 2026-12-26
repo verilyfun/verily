@@ -627,6 +627,10 @@ evidence, in its own process, and that replay is what decides.
   a label from the allow-list (`allowed_labels_for` in
   `verily_verification::local_check`), a minimum score of 0.3 to 0.99, and 1 to
   30 matching frames or audio windows (one for a photo).
+- **What people see.** The step names what is looked or listened for, such as
+  a thumbs up, because nobody can pass a check they don't know about. The
+  prompt a model gets, `minScore` and `minFrames` are never shown to
+  participants.
 - **Pinning.** Models are pinned by Google's versioned `mediapipe-models` URL,
   byte length, and SHA-256. The server opens each as `<sha256>.model` in
   `VERILY_LOCAL_CHECK_MODEL_CACHE` and checks length and digest on every load.
@@ -719,9 +723,10 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   that the code was right; whether the App confirmed. For a recording with a local
   check it says whether the check matched and how long the recording runs. The
   server works these out when the proof comes in and stores them with it
-  (`evidence.measurement`). They hold no coordinates and no model's score, only
-  reviewers see them, and they decide nothing. Older proof says that there is
-  no measurement.
+  (`evidence.measurement`). They hold no coordinates and no model's score, and
+  they decide nothing. Reviewers see them all. A creator who decides an appeal
+  sees them for a recording only, because how far someone was from a place is
+  not theirs to know. Older proof says that there is no measurement.
 - **Large rewards** always reach that queue. When every proof is accepted and
   the attempt would win a payout above the review threshold, each proof that no
   reviewer has decided gets a `payout-value-review` decision with the reason
@@ -750,9 +755,21 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     checked again right before it is sent.
 - **Appeals** (`submit_appeal`) let a participant contest a rejection. The
   action's creator or a Verily reviewer lists and resolves them
-  (`list_review_appeals`, `resolve_appeal`), and nobody decides their own. An
-  open appeal keeps the proof for up to 30 days more, as
+  (`list_review_appeals`, `resolve_appeal`), and nobody decides their own. The
+  time to appeal ends a week after the refusal (`TIME_TO_APPEAL` in
+  `verily_backend/src/serve/review.rs`), and the app shows that moment next to
+  the refusal. The proof is never deleted before it. An open appeal keeps the
+  proof for up to 30 days more, as
   [evidence storage](evidence-storage.md#retention) says.
+  - Whoever decides sees the proof first (`get_appeal_proof`): what it had to
+    show, the word to listen for, and the recording behind the same five-minute
+    link that reviewers get. The answer holds only rejected proof of that one
+    attempt, and it ends with the appeal. Nobody else can ask for it, the
+    participant included. The form that sends the appeal says that whoever
+    decides can open the proof.
+  - The app offers **Accept** once every recording was opened. When the original
+    is gone, the appeal can only be turned down, and the participant is told so
+    beside it.
 - **Moderation** (`report_content`, `review_moderation_case`,
   `appeal_moderation` in `verily_backend/src/serve/moderation.rs`) takes
   reports on actions, attempts, accounts, and apps, in a fixed list of

@@ -109,6 +109,8 @@ final class LiveCamera: NSObject, CameraDriver {
         }
     }
 
+    var reachedLimit: Bool { recording?.reachedLimit ?? false }
+
     private var visible: Bool {
         guard let window else { return false }
         return window.isKeyWindow && window.windowScene?.activationState == .foregroundActive
@@ -247,11 +249,9 @@ final class LiveCamera: NSObject, CameraDriver {
             guard self.visible else { return operation.fail(.cancelled) }
             self.startPose(for: operation, ball: ball)
             operation.started(poseEnabled: self.poseStartup != nil)
-        }, reachedLimit: { [weak self] in
-            self?.operation?.reachLimit()
         }, finished: { [weak self] result in
             guard let self, let operation = self.operation else { return }
-            guard operation.reachedLimit || self.visible else { return operation.fail(.cancelled) }
+            guard self.reachedLimit || self.visible else { return operation.fail(.cancelled) }
             self.releaseCamera()
             switch result {
             case .success(let media): operation.finish(media)

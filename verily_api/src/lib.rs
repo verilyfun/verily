@@ -224,7 +224,6 @@ pub struct ProofNeed {
 	/// Fresh capture. The screen opens the shell plugin and never a library.
 	pub live: bool,
 	/// What the creator asks people to do for it, in the creator's words.
-	/// Never what the proof is checked against.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub instructions: Option<String>,
 	/// The server has this proof for the person's current attempt.
@@ -236,6 +235,20 @@ pub struct ProofNeed {
 	pub movement_kind: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub target_repetitions: Option<u32>,
+	/// How the phone itself has to move.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub motion: Option<PhoneMotion>,
+	/// What a quick check looks or listens for. People have to know, because
+	/// proof without it is refused.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub quick_check: Option<QuickCheckFor>,
+}
+
+/// What a quick check looks or listens for, without how it decides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QuickCheckFor {
+	pub task: QuickTask,
+	pub label: String,
 }
 
 /// Kinds of proof an action can ask for.
@@ -278,6 +291,14 @@ pub struct AttemptRow {
 	/// Server-owned eligibility and the outcome of any existing appeal.
 	#[serde(default)]
 	pub appeal: AppealStatus,
+	/// When a refusal without an appeal stops being open to one, as an RFC 3339
+	/// instant. It may have passed.
+	#[serde(default)]
+	pub appeal_until: Option<String>,
+	/// Whether the recording that an open appeal is about is deleted by now, so
+	/// that nobody can accept the appeal any more.
+	#[serde(default)]
+	pub appeal_proof_gone: bool,
 	/// The action, unless it has no page, as one that a partner App asked for.
 	#[serde(default)]
 	pub action_id: Option<String>,
@@ -1522,6 +1543,37 @@ pub struct AppealItem {
 	/// accepting can still be refused for a reason found later.
 	#[serde(default)]
 	pub accept_blocked: bool,
+}
+
+/// A rejected proof that an appeal is about, for whoever decides it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AppealProof {
+	pub id: String,
+	pub kind: ProofKind,
+	pub requirement: String,
+	/// What the proof had to show.
+	pub instructions: String,
+	/// The word the person was asked to say in this recording.
+	#[serde(default)]
+	pub spoken_word: Option<String>,
+	/// What Verily measured. A creator gets it for a recording only.
+	#[serde(default)]
+	pub measured: Option<ProofMeasurement>,
+	/// Short-lived version-pinned URL, minted for this one request.
+	#[serde(default)]
+	pub media_review_url: Option<String>,
+	/// Absolute expiry of the link in Unix milliseconds.
+	#[serde(default)]
+	pub media_expires_at_ms: Option<i64>,
+}
+
+impl std::fmt::Debug for AppealProof {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("AppealProof")
+			.field("id", &self.id)
+			.field("kind", &self.kind)
+			.finish_non_exhaustive()
+	}
 }
 
 /// The fewest characters a report or an appeal of a safety decision needs, so
