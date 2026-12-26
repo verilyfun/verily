@@ -539,6 +539,48 @@ async fn requirement_ids_survive_a_save_and_an_unfunded_reward_is_the_creators_a
 	);
 }
 
+#[tokio::test]
+async fn a_draft_holds_as_many_characters_in_every_script() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let creator = Uuid::new_v4();
+	let rewards = rewards();
+	let written = |letter: &str, title: usize, description: usize| CreateActionDefinitionRequest {
+		title: letter.repeat(title),
+		description: letter.repeat(description),
+		..request("long")
+	};
+	let created = create_action(&db, &rewards, creator, "Ada", &request("long"))
+		.await
+		.unwrap();
+	let mut revision = created.revision;
+	// One, three, and four bytes each.
+	for letter in ["a", "水", "𠮷"] {
+		for title in [128, 160] {
+			let sent = written(letter, title, 4000);
+			let saved = save_action(&db, &rewards, creator, created.id, revision, &sent)
+				.await
+				.unwrap();
+			revision = saved.revision;
+			let stored = ActionRow::query().one(&db).await.unwrap();
+			assert_eq!(stored.title, sent.title);
+			assert_eq!(stored.description, sent.description);
+		}
+		for (title, description) in [(161, 1), (1, 4001)] {
+			let sent = written(letter, title, description);
+			let refused = save_action(&db, &rewards, creator, created.id, revision, &sent).await;
+			assert!(
+				matches!(
+					refused,
+					Err(RewardsError::Authoring(
+						ActionAuthoringProblem::InvalidRequest
+					))
+				),
+				"{letter}: {title} and {description}"
+			);
+		}
+	}
+}
+
 /// One instruction of a base64 creator transaction, with its account positions
 /// resolved to addresses.
 struct CreatorInstruction {

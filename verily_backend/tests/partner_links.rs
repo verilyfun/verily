@@ -683,6 +683,35 @@ async fn exchange_rechecks_expiry_registration_app_and_both_accounts() {
 	}
 }
 
+#[tokio::test]
+async fn an_app_name_may_be_as_long_in_every_script() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	// One, three, and four bytes each.
+	for (slug, letter) in [("one", "a"), ("three", "腹"), ("four", "𠮷")] {
+		let create = |length| CreateApp {
+			name: letter.repeat(length),
+			slug: slug.into(),
+			webhook_url: None,
+		};
+		let refused = world.call(&owner.identity, create(81)).await;
+		assert_invalid(refused, "invalidRequest");
+		let app = world.call(&owner.identity, create(80)).await.unwrap().app;
+		assert_eq!(app.name, letter.repeat(80));
+
+		let rename = |length| UpdateApp {
+			app_id: app.id.clone(),
+			name: letter.repeat(length),
+			webhook_url: None,
+			active: true,
+		};
+		let refused = world.call(&owner.identity, rename(81)).await;
+		assert_invalid(refused, "invalidRequest");
+		let renamed = world.call(&owner.identity, rename(79)).await.unwrap();
+		assert_eq!(renamed.name, letter.repeat(79));
+	}
+}
+
 async fn partner_link(world: &World, owner: &Person, uri: &str) -> DescribeAppLink {
 	let create = CreateApp {
 		name: "Hiker".into(),

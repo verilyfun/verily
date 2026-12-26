@@ -344,6 +344,25 @@ async fn every_optional_field_is_stored_and_answered() {
 }
 
 #[tokio::test]
+async fn text_may_be_as_long_in_every_script() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	// One, three, and four bytes each.
+	for (key, letter) in [("one", "a"), ("three", "腹"), ("four", "𠮷")] {
+		let mut body = sit_ups();
+		body["actionKey"] = json!(key);
+		body["title"] = json!(letter.repeat(120));
+		body["description"] = json!(letter.repeat(1000));
+		let answered = create(&world, &app, &body).await;
+		assert_eq!(answered["title"], body["title"]);
+		let row = stored(&world, &id_of(&answered)).await;
+		assert_eq!(body["title"], row.title);
+		assert_eq!(body["description"], row.description);
+	}
+}
+
+#[tokio::test]
 async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 	const SECRET: &str = "leaked-value";
 	let world = world().await;
@@ -362,15 +381,16 @@ async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 		("title", Value::Null, "title is required"),
 		("title", json!("   "), "title must be 1 to 120"),
 		("title", json!(long(120)), "title must be 1 to 120"),
-		(
-			"title",
-			json!("腹".repeat(54)),
-			"title must be at most 160 bytes",
-		),
+		("title", json!("腹".repeat(121)), "title must be 1 to 120"),
 		("description", json!(""), "description must be 1 to 1000"),
 		(
 			"description",
 			json!(long(1000)),
+			"description must be 1 to 1000",
+		),
+		(
+			"description",
+			json!("腹".repeat(1001)),
 			"description must be 1 to 1000",
 		),
 		(
