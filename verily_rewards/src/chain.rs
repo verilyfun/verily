@@ -1704,47 +1704,63 @@ mod tests {
 	fn a_close_pays_the_creators_own_token_account_and_only_they_sign() {
 		let program = crate::config::ESCROW_PROGRAM_ID.parse().unwrap();
 		let creator = Address::from_bytes([3; 32]);
-		let mint = devnet_mint();
 		let (escrow, _bump) =
 			crate::decide::escrow_address(&program, &creator, &[7u8; 16]).unwrap();
-		let vault = associated_token_address(escrow, mint).unwrap();
-		let creator_token = associated_token_address(creator, mint).unwrap();
-		let instructions =
-			build_close_escrow_instructions(program, creator, escrow, vault, mint).unwrap();
-		let wire = build_creator_transaction(creator, recent_blockhash(), &instructions).unwrap();
-		assert_eq!(
-			wire,
-			include_str!("../../programs/verily_escrow/tests/mollusk/src/close_transaction.b64")
-				.trim_end(),
-			"the Mollusk suite runs this file against the program"
-		);
-		let (tx, decoded) = decode(&wire);
+		// An escrow that doesn't match its reward can hold another token.
+		let other_mint = Address::from_bytes([9; 32]);
+		for (mint, pinned) in [
+			(
+				devnet_mint(),
+				include_str!(
+					"../../programs/verily_escrow/tests/mollusk/src/close_transaction.b64"
+				),
+			),
+			(
+				other_mint,
+				include_str!(
+					"../../programs/verily_escrow/tests/mollusk/src/close_other_mint_transaction.b64"
+				),
+			),
+		] {
+			let vault = associated_token_address(escrow, mint).unwrap();
+			let creator_token = associated_token_address(creator, mint).unwrap();
+			let instructions =
+				build_close_escrow_instructions(program, creator, escrow, vault, mint).unwrap();
+			let wire =
+				build_creator_transaction(creator, recent_blockhash(), &instructions).unwrap();
+			assert_eq!(
+				wire,
+				pinned.trim_end(),
+				"the Mollusk suite runs this file against the program"
+			);
+			let (tx, decoded) = decode(&wire);
 
-		assert_eq!(tx.message().static_accounts()[0], creator);
-		assert_eq!(tx.message().signers(), core::slice::from_ref(&creator));
-		assert!(tx.signatures().iter().all(Option::is_none));
-		let [create, close] = decoded.as_slice() else {
-			panic!("two instructions");
-		};
-		assert_eq!(create.program, ASSOCIATED_TOKEN_PROGRAM);
-		assert_eq!(
-			create.accounts,
-			vec![
-				creator,
-				creator_token,
-				creator,
-				mint,
-				SYSTEM_PROGRAM,
-				TOKEN_PROGRAM
-			]
-		);
-		assert_eq!(create.data, vec![1], "the idempotent creation");
-		assert_eq!(close.program, program);
-		assert_eq!(
-			close.accounts,
-			vec![creator, escrow, vault, creator_token, mint, TOKEN_PROGRAM]
-		);
-		assert_eq!(close.data, vec![CLOSE_ESCROW_DISCRIMINATOR]);
+			assert_eq!(tx.message().static_accounts()[0], creator);
+			assert_eq!(tx.message().signers(), core::slice::from_ref(&creator));
+			assert!(tx.signatures().iter().all(Option::is_none));
+			let [create, close] = decoded.as_slice() else {
+				panic!("two instructions");
+			};
+			assert_eq!(create.program, ASSOCIATED_TOKEN_PROGRAM);
+			assert_eq!(
+				create.accounts,
+				vec![
+					creator,
+					creator_token,
+					creator,
+					mint,
+					SYSTEM_PROGRAM,
+					TOKEN_PROGRAM
+				]
+			);
+			assert_eq!(create.data, vec![1], "the idempotent creation");
+			assert_eq!(close.program, program);
+			assert_eq!(
+				close.accounts,
+				vec![creator, escrow, vault, creator_token, mint, TOKEN_PROGRAM]
+			);
+			assert_eq!(close.data, vec![CLOSE_ESCROW_DISCRIMINATOR]);
+		}
 	}
 
 	/// An endpoint that has `accounts` and `clock`.

@@ -112,9 +112,9 @@ needs it:
   came. The sweep and the limit ask the same function (`appeal_ends`);
 - for at most 30 days after an appeal was opened. Nobody can accept the appeal
   after that, only turn it down;
-- for at most 30 days while the person can still finish the attempt. Once the
-  action has ended, or the App's request has, an unfinished attempt keeps
-  nothing.
+- for at most 30 days while the attempt is unfinished. That holds after the
+  action has ended too, because somebody who sent all of their proof in time can
+  still finish then.
 
 When the file of an unfinished attempt goes, the person is asked for that proof
 again. Otherwise they could finish the attempt with the rest, and no reviewer
