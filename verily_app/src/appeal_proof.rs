@@ -40,7 +40,7 @@ struct Answer {
 
 impl Answer {
 	fn inspection(&self, proof: &AppealProof) -> RwSignal<Inspection> {
-		self.inspections.signal(&proof.id, || Inspection::Idle)
+		self.inspections.signal(&proof.id, Inspection::default)
 	}
 }
 
@@ -208,6 +208,7 @@ fn one(
 #[cfg(test)]
 mod tests {
 	use leptoskit::native::Role as AriaRole;
+	use leptoskit::prelude::GetUntracked;
 	use leptoskit::prelude::Set;
 	use leptoskit::reactive::Owner;
 	use leptoskit::remember::ScreenState;
@@ -221,6 +222,8 @@ mod tests {
 	use crate::model::ProofKind;
 	use crate::ops::ListMyAppeals;
 	use crate::ops::ListReviewAppeals;
+	use crate::proof_media::Player;
+	use crate::proof_media::heard;
 
 	fn proof(kind: ProofKind, linked: bool) -> AppealProof {
 		AppealProof {
@@ -236,14 +239,22 @@ mod tests {
 		}
 	}
 
-	/// The appeals page as a creator opens it, with one appeal to decide.
 	fn page(proof: AppealProof, seen: Inspection, note: &str) -> WidgetTester {
+		page_with(vec![(proof, seen)], note).0
+	}
+
+	/// The appeals page as a creator opens it, with one appeal to decide, and
+	/// how far they got with each recording.
+	fn page_with(
+		proofs: Vec<(AppealProof, Inspection)>,
+		note: &str,
+	) -> (WidgetTester, Vec<RwSignal<Inspection>>) {
 		crate::test_runtime::install();
 		let owner = Owner::new();
 		let shared = crate::Shared::new();
 		let state = ScreenState::new();
 		let note = note.to_owned();
-		owner.with(|| {
+		let inspections = owner.with(|| {
 			shared.provide();
 			let client = use_query_client();
 			let waiting = AppealItem {
@@ -265,17 +276,28 @@ mod tests {
 				ListMyAppeals {}.into(),
 				Vec::new(),
 			);
+			let (proofs, seen): (Vec<_>, Vec<_>) = proofs.into_iter().unzip();
 			let answer = Answer {
-				proofs: vec![proof],
+				proofs,
 				inspections: Store::default(),
 			};
-			answer.inspection(&answer.proofs[0]).set(seen);
+			let inspections: Vec<_> = answer
+				.proofs
+				.iter()
+				.zip(seen)
+				.map(|(proof, seen)| {
+					let inspection = answer.inspection(proof);
+					inspection.set(seen);
+					inspection
+				})
+				.collect();
 			client.set_query_data(&private_proof(), "appeal".to_owned(), answer);
 			// A bearer link never reaches a page the server renders.
 			let kept = serde_json::to_string(&client.dehydrate()).unwrap();
 			assert!(!kept.contains("private-version"));
+			inspections
 		});
-		WidgetTester::new(
+		let tester = WidgetTester::new(
 			move || {
 				owner.cleanup();
 				owner.with(|| {
@@ -288,7 +310,8 @@ mod tests {
 			390.0,
 			1600.0,
 		)
-		.unwrap()
+		.unwrap();
+		(tester, inspections)
 	}
 
 	fn enabled(ui: &WidgetTester, label: &str) -> bool {
@@ -300,7 +323,7 @@ mod tests {
 
 	#[test]
 	fn whoever_decides_sees_what_was_asked_and_what_to_listen_for() {
-		let ui = page(proof(ProofKind::Audio, true), Inspection::Idle, "");
+		let ui = page(proof(ProofKind::Audio, true), Inspection::default(), "");
 		for text in [
 			"Say hello at the book market",
 			"The word is right at the end.",
@@ -322,14 +345,14 @@ mod tests {
 
 	#[test]
 	fn a_decision_waits_for_the_recording_and_an_answer() {
-		let viewed = Inspection::Viewed(i64::MAX as u64);
+		let viewed = Inspection::seen(i64::MAX as u64);
 		for (kind, linked, seen, note, accept, reject) in [
 			(ProofKind::Audio, true, viewed, "It's there.", true, true),
 			(ProofKind::Audio, true, viewed, "  ", false, false),
 			(
 				ProofKind::Audio,
 				true,
-				Inspection::Idle,
+				Inspection::default(),
 				"No.",
 				false,
 				false,
@@ -337,7 +360,7 @@ mod tests {
 			(
 				ProofKind::Audio,
 				true,
-				Inspection::Failed,
+				Player::Failed.into(),
 				"No.",
 				false,
 				false,
@@ -346,7 +369,7 @@ mod tests {
 			(
 				ProofKind::Audio,
 				false,
-				Inspection::Idle,
+				Inspection::default(),
 				"No.",
 				false,
 				true,
@@ -354,7 +377,7 @@ mod tests {
 			(
 				ProofKind::Presence,
 				false,
-				Inspection::Idle,
+				Inspection::default(),
 				"Yes.",
 				true,
 				true,
@@ -363,6 +386,58 @@ mod tests {
 			let ui = page(proof(kind, linked), seen, note);
 			assert_eq!(enabled(&ui, "Accept"), accept, "{kind:?} {seen:?} {note}");
 			assert_eq!(enabled(&ui, "Reject"), reject, "{kind:?} {seen:?} {note}");
+		}
+	}
+
+	#[test]
+	fn two_recordings_count_one_after_the_other_until_their_links_run_out() {
+		const NOW: i64 = 1_767_225_600_000;
+		const LIFETIME: Duration = Duration::from_mins(5);
+		crate::test_runtime::set_clock(NOW);
+		let until = NOW as u64 + LIFETIME.as_millis() as u64;
+		let recording = |id: &str| AppealProof {
+			id: id.into(),
+			media_expires_at_ms: Some(until as i64),
+			..proof(ProofKind::Video, true)
+		};
+		let (mut ui, seen) = page_with(
+			vec![
+				(recording("first"), Player::Loading.into()),
+				(recording("second"), Inspection::default()),
+			],
+			"I watched both.",
+		);
+		let mut both = |expected: bool, when: &str| {
+			crate::test_runtime::settle();
+			ui.pump();
+			for label in ["Accept", "Reject"] {
+				assert_eq!(enabled(&ui, label), expected, "{label} {when}");
+			}
+		};
+		for event in ["play", "viewed"] {
+			heard(seen[0], event, until);
+		}
+		both(false, "after the first");
+		// The browser keeps one player, so the second closes the first.
+		heard(seen[0], "closed", until);
+		for event in ["play", "viewed"] {
+			heard(seen[1], event, until);
+		}
+		both(true, "after the second");
+		heard(seen[1], "closed", until);
+		both(true, "with both players closed");
+		// Another look at the first takes nothing back.
+		seen[0].set(seen[0].get_untracked().with(Player::Loading));
+		heard(seen[0], "play", until);
+		both(true, "while the first opens again");
+		heard(seen[0], "closed", until);
+
+		crate::test_runtime::advance(LIFETIME.checked_sub(Duration::from_millis(1)).unwrap());
+		both(true, "just before the links run out");
+		crate::test_runtime::advance(Duration::from_millis(1));
+		both(false, "once the links ran out");
+		for inspection in seen {
+			assert_eq!(inspection.get_untracked(), Inspection::GONE);
 		}
 	}
 }

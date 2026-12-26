@@ -273,7 +273,11 @@ fn appeal_form(
 			);
 	}
 	let pending = submit.is_pending();
-	let disabled = pending || !crate::model::valid_appeal_reason(&reason.get());
+	// Asking again can't change that the time to appeal has passed.
+	let closed = submit
+		.error()
+		.is_some_and(|error| error.message() == "appealClosed");
+	let disabled = pending || closed || !crate::model::valid_appeal_reason(&reason.get());
 	View()
 		.class(theme::STACK)
 		.child(chrome::Title(l10n.me_appeal_title()))
@@ -327,9 +331,6 @@ fn appeal_form(
 		.child(Show(
 			move || submit.is_error(),
 			move || {
-				let closed = submit
-					.error()
-					.is_some_and(|error| error.message() == "appealClosed");
 				chrome::Body(if closed {
 					l10n.me_appeal_closed()
 				} else {
@@ -409,6 +410,8 @@ mod tests {
 		tester.tap(&button("Send appeal")).unwrap();
 		settle(&mut tester, "The time to appeal this has passed.");
 		assert!(!tester.tree().contains("Please try again."));
+		let send = tester.find(&button("Send appeal")).unwrap();
+		assert_eq!(send.props.enabled, Some(false));
 	}
 
 	fn settle(tester: &mut WidgetTester, text: &str) {
