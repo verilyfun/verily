@@ -253,6 +253,7 @@ mod tests {
 				reason: "The word is right at the end.".into(),
 				status: AppealStatus::Pending,
 				resolution_note: None,
+				accept_blocked: false,
 			};
 			client.set_query_data(
 				&query_scope::<ListReviewAppeals>(),
