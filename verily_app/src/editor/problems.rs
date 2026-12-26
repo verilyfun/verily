@@ -427,8 +427,8 @@ impl Problems {
 		)
 	}
 
-	/// The field at `spot` with room for several lines. Its whole frame takes
-	/// the focus.
+	/// The field at `spot` with room for several lines, and for more as they are
+	/// written. Its whole frame takes the focus.
 	pub fn text_area(
 		self,
 		spot: Spot,
@@ -444,7 +444,7 @@ impl Problems {
 				TextArea()
 					.focus_on(focus)
 					.class(theme::INPUT)
-					.class("h-28 leading-[1.45]")
+					.class("min-h-28 leading-[1.45]")
 					.class(theme::ink())
 					.value(value)
 					.on_change(move |next: &str| {
@@ -479,7 +479,7 @@ impl Problems {
 
 #[cfg(test)]
 mod tests {
-	use leptoskit::native::{Invalid, Role};
+	use leptoskit::native::{Invalid, NativeKind, Role};
 	use leptoskit::query::use_query_client;
 	use leptoskit::rpc::client::query_scope;
 	use leptoskit_testing::{Finder, Widget};
@@ -552,6 +552,26 @@ mod tests {
 			);
 		}
 		said
+	}
+
+	#[test]
+	fn whole_sentences_can_be_read_where_they_are_written() {
+		let mut screen = Screen::editing(ready());
+		let long = "Take one photo from the summit that shows the city below. ".repeat(6);
+		for label in ["What people do for it", CHECK, "What people do"] {
+			enter(&mut screen, label, "One photo.");
+			let short = field(&screen, label);
+			enter(&mut screen, label, &long);
+			let grown = field(&screen, label);
+			assert_eq!(grown.kind, NativeKind::TextArea, "{label}");
+			assert_eq!(grown.props.value.as_deref(), Some(long.as_str()));
+			assert!(
+				grown.frame.height > short.frame.height,
+				"{label}: {:?} {:?}",
+				short.frame,
+				grown.frame
+			);
+		}
 	}
 
 	/// The line by the buttons, as a screen reader announces it.
