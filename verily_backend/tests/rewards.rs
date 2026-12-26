@@ -1954,6 +1954,57 @@ async fn an_expired_reward_is_not_offered_and_stays_locked_for_its_creator() {
 	}
 }
 
+#[tokio::test]
+async fn a_used_up_reward_leaves_the_card_and_stays_on_the_actions_page() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let action = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+	change_pool(&world, &action, |pool| {
+		pool.payouts_reserved = pool.max_payouts - 1;
+	})
+	.await;
+	// What the card says it pays, and how many the page says are left.
+	let seen = async || {
+		let cards = world
+			.call(
+				&bea.identity,
+				ListAvailableActions {
+					filter: ActionFilter::All,
+					latitude: None,
+					longitude: None,
+				},
+			)
+			.await
+			.unwrap();
+		assert_eq!(cards.len(), 1);
+		let page = detail(&world, &bea, &action).await;
+		assert!(page.rewarded && page.funded);
+		assert_eq!(page.reward_label, "2.5 USDC");
+		(cards[0].reward_label.clone(), page.payouts_remaining)
+	};
+	assert_eq!(seen().await, ("2.5 USDC".to_owned(), Some(1)));
+
+	let (attempt, proofs) = start(&world, &bea, &action).await;
+	send(&world, &bea, &attempt, &proofs[0]).await;
+	complete(&world, &bea, &attempt).await;
+	decide_all(&world, &rex, true).await;
+	assert_outcome(&world, &attempt, "won").await;
+	assert_eq!(seen().await, (String::new(), Some(0)));
+
+	// Used up isn't ended: its creator still has a reward that runs.
+	let mine = world.call(&ada.identity, ListMyActions {}).await.unwrap();
+	assert!(mine[0].live && mine[0].rewarded && mine[0].funded);
+	let draft = reload(&world, &ada, &action).await;
+	assert_eq!(draft.schedule.unwrap().funding, DraftFunding::Locked);
+
+	// A payout that goes back to the pool can be earned again.
+	change_pool(&world, &action, |pool| pool.payouts_reserved -= 1).await;
+	assert_eq!(seen().await, ("2.5 USDC".to_owned(), Some(1)));
+}
+
 /// `(rewarded, funded)` as the creator's list and the action's own screen say
 /// it, which is always the same.
 async fn reward_state(world: &World, creator: &Person, action: &str) -> (bool, bool) {
