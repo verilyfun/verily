@@ -17,8 +17,7 @@ use verily_rewards::store::{
 	CreatorEscrow, EscrowStage, MismatchedEscrow, RewardsError, confirm_close, confirm_funding,
 	create_action, create_wallet_challenge, creator_escrow_status, end_early, end_mismatched,
 	link_payout_wallet, opportunity, prepare_close, prepare_funding, publish_action,
-	release_payout, reserve_payout, reward_pool, save_action,
-	watch_escrows,
+	release_payout, reserve_payout, reward_pool, save_action, watch_escrows,
 };
 use verily_rewards::{Gateway, ReleaseCode, ReleaseOutcome, Rewards, RunMode};
 use verily_shared::{
@@ -3102,6 +3101,44 @@ async fn a_reward_its_creator_ended_on_chain_ends_here_too() {
 	pool.change(&db, |row| row.chain_looked_at = None).await;
 	chain(&rewards).answer_only(Some(0));
 	assert_eq!(watch_escrows(&db, &rewards).await.unwrap(), 0);
+}
+
+/// The server gave the transaction for an escrow that didn't match, another
+/// device then funded the reward with it, and only after that did the creator
+/// sign. Nothing here refused the end, so the chain has to tell.
+#[tokio::test]
+async fn an_end_that_was_signed_for_a_mismatch_ends_the_reward_funded_meanwhile() {
+	let wallet = Address::from_bytes(CREATOR_WALLET);
+	let db = leptoskit_db::testing::sqlite().await;
+	let arbiter = rewards().arbiter_address().unwrap();
+	let rewards = rewards();
+	let asked = asked(&db, &rewards).await;
+	let waiting = asked.pool(&db).await;
+	plant(&rewards, &waiting, wallet);
+	let now = Utc::now();
+	chain(&rewards).set_time(now.timestamp());
+
+	let rewards = rewards.with_arbiter(Address::from_bytes([5; 32]));
+	asked.end(&db, &rewards).await.unwrap();
+	let rewards = rewards.with_arbiter(arbiter);
+	let funded = asked.confirm(&db, &rewards).await.unwrap();
+	assert_eq!(funded.status, RewardPoolStatus::Funded);
+
+	let mut ended = waiting.clone();
+	ended.refund_after = now + (waiting.refund_after - waiting.expires_at);
+	ended.expires_at = now;
+	plant(&rewards, &ended, wallet);
+	asked_earlier(&db, 0).await;
+	assert_eq!(watch_escrows(&db, &rewards).await.unwrap(), 1);
+	let stored = asked.pool(&db).await;
+	assert_eq!(stored.status, RewardPoolStatus::Ended);
+	assert_eq!(
+		(
+			stored.expires_at.timestamp(),
+			stored.refund_after.timestamp()
+		),
+		(ended.expires_at.timestamp(), ended.refund_after.timestamp())
+	);
 }
 
 /// Only what became of each payout is unknown once the escrow is gone, and that

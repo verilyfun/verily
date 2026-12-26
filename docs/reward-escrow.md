@@ -338,8 +338,9 @@ that nothing was signed, and shows what is true now.
 
 Between that answer and the approval in the wallet, the reward can still be
 funded. The creator then ends an escrow that has just started to count. Nothing
-stored says so, and the escrow's own dates decide, as for any end that Verily
-didn't record.
+stored says so until the server [looks by itself](#looking-without-being-asked),
+as for any end that was signed without Verily. Until then the escrow's own dates
+decide what the program still pays.
 
 An escrow has the same address on every Solana network, so its absence counts
 only on the network the pool was prepared for. A server set to another cluster
