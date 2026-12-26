@@ -25,6 +25,7 @@ use super::problems::Issue;
 use super::problems::Problem;
 use super::problems::Problems;
 use super::problems::Spot;
+use crate::availability;
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::state::remember;
@@ -258,6 +259,21 @@ impl Schedule {
 		goes_on.then_some(payouts)
 	}
 
+	/// When payouts end, while people could go on without one after that. A date
+	/// that can't be read has its own message, and an action can't close before
+	/// it opens.
+	fn unpaid_from(self) -> Option<Timestamp> {
+		if self.locked() || self.has_ended() {
+			return None;
+		}
+		let ends = self.ends().ok().flatten()?;
+		let opens = self.opens.read(None).ok()?;
+		let closes = self.closes.read(None).ok()?;
+		let can_close = opens.is_none_or(|opens| opens < ends);
+		let goes_on = closes.is_none_or(|closes| closes > ends);
+		(can_close && goes_on).then_some(ends)
+	}
+
 	pub fn timing(self, problems: Problems) -> Element {
 		let l10n = use_l10n();
 		let choice = |value, label: &'static str, seed| {
@@ -296,8 +312,8 @@ impl Schedule {
 						.child(self.field(Spot::TimeZone, self.zone, problems))
 						.child(chrome::Muted(l10n.editor_time_zone_help()))
 				}))
-				.with(self.opens.field(None, self.locked(), problems))
-				.with(self.closes.field(None, self.locked(), problems))
+				.with(self.opens.field(None, self.locked(), problems, None))
+				.with(self.closes.field(None, self.locked(), problems, None))
 				.with(self.field(Spot::Capacity, self.capacity, problems)),
 		)
 	}
@@ -305,41 +321,70 @@ impl Schedule {
 	/// The terms of a reward of `amount`, and what it costs in total. The
 	/// `notice` by the form's buttons says what a tap here changed elsewhere.
 	pub fn reward(self, amount: &str, notice: Notice, problems: Problems) -> Element {
-		let l10n = use_l10n();
-		// Focus goes to the total when the button under it leaves.
-		let total = FocusRequest::new();
-		let unpaid = self.unpaid_after().map(|payouts| {
-			let stop = move || {
-				// A press can come before the frame that takes this away.
-				if self.locked() {
-					return;
-				}
-				self.capacity.set(payouts.to_string());
-				problems.clear(Spot::Capacity);
-				notice.set_while(l10n.editor_completions_set(payouts), move || {
-					positive(&self.capacity.get(), i64::MAX) == Some(payouts)
-				});
-				total.request();
-			};
-			View()
-				.class(theme::STACK)
-				.child(chrome::Body(l10n.editor_reward_unpaid()))
-				.child(
-					chrome::Quiet::builder()
-						.label(l10n.editor_reward_stop_after(payouts))
-						.on_press(stop)
-						.build(),
-				)
-		});
+		let ends = FocusRequest::new();
 		View()
 			.class(theme::STACK)
 			.child(self.field(Spot::Payouts, self.payouts, problems))
-			.child(budget::line(amount, self.payouts()).focus_on(total))
-			.children(unpaid)
+			.child(budget::line(amount, self.payouts()))
 			.child(self.field(Spot::Wins, self.wins, problems))
-			.child(self.expiry.field(self.closing(), self.locked(), problems))
+			.child(
+				self.expiry
+					.field(self.closing(), self.locked(), problems, Some(ends)),
+			)
+			.children(self.unpaid(notice, problems, ends))
 			.child(self.field(Spot::Refund, self.delay, problems))
-			.child(chrome::Muted(l10n.editor_refund_range()))
+			.child(chrome::Muted(use_l10n().editor_refund_range()))
+	}
+
+	/// That people can go on once the reward is over, and a button that stops the
+	/// action there. `above` moves the focus to the field over this.
+	fn unpaid(self, notice: Notice, problems: Problems, above: FocusRequest) -> Option<Element> {
+		const SAYS: &str = "editor-reward-unpaid";
+		let l10n = use_l10n();
+		let says = match (self.unpaid_after(), self.unpaid_from()) {
+			(Some(_), Some(_)) => l10n.editor_reward_unpaid(),
+			(Some(_), None) => l10n.editor_reward_unpaid_count(),
+			(None, Some(_)) => l10n.editor_reward_unpaid_date(),
+			(None, None) => return None,
+		};
+		let stop = move || {
+			// A second press can come before the frame that takes the button away,
+			// and finds nothing left to do.
+			let (last, end) = (self.unpaid_after(), self.unpaid_from());
+			let date = |end| availability::date(end, availability::now(), &l10n);
+			let set = match (last, end) {
+				(Some(last), Some(end)) => l10n.editor_completions_and_closes_set(last, &date(end)),
+				(Some(last), None) => l10n.editor_completions_set(last),
+				(None, Some(end)) => l10n.editor_closes_set(&date(end)),
+				(None, None) => return,
+			};
+			if let Some(last) = last {
+				self.capacity.set(last.to_string());
+				problems.clear(Spot::Capacity);
+			}
+			if let Some(end) = end {
+				self.closes.load(Some(&end.to_rfc3339()));
+				self.expiry.follow_close();
+				problems.clear(Spot::Closes);
+			}
+			notice.set_while(set, move || {
+				last.is_none_or(|last| positive(&self.capacity.get(), i64::MAX) == Some(last))
+					&& end.is_none_or(|end| self.closing() == Some(end))
+			});
+			above.request();
+		};
+		Some(
+			View()
+				.class(theme::STACK)
+				.child(chrome::Body(says).id(SAYS))
+				.child(
+					chrome::Quiet::builder()
+						.label(l10n.editor_reward_stop())
+						.on_press(stop)
+						.build()
+						.aria_described_by([SAYS]),
+				),
+		)
 	}
 
 	fn field(self, spot: Spot, value: RwSignal<String>, problems: Problems) -> Element {
@@ -370,22 +415,37 @@ fn positive(text: &str, max: i64) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-	use std::time::Duration;
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
 
-	use leptoskit::native::Role;
-	use leptoskit_testing::Finder;
-	use verily_api::{DraftInput, DraftSaved, DraftStatus};
+	use leptoskit::native::{NativeEvent, Role};
+	use leptoskit::reactive::ImmediateEffect;
+	use leptoskit_testing::{Finder, Widget};
+	use verily_api::{DraftInput, DraftStatus};
 
+	use super::dates::tests::{
+		AT_CLOSE, CLOSES, ENDS, MONTH, NO_END, NOW, OPENS, OWN, WEEK, at, chosen, group, said,
+		saved, tap,
+	};
 	use super::*;
 	use crate::Route;
 	use crate::editor::problems::tests::ready;
-	use crate::editor::status::tests::{SAVE, Screen, rewarded, sent, server_answers};
+	use crate::editor::status::tests::{Screen, rewarded, sent};
 	use crate::ops::SaveAction;
+	use crate::partner_test::button;
+	use crate::test_runtime::set_clock;
 
 	const COMPLETIONS: &str = "Most completions (optional)";
 	const PAYOUTS: &str = "Number of payouts";
 	const AMOUNT: &str = "Per completion (USDC)";
-	const UNPAID: &str = "After the last payout, people can still do this, but they won't be paid.";
+	const STOP: &str = "Stop the action then";
+	const LAST_PAYOUT: &str =
+		"After the last payout, people can still do this, but they won't be paid.";
+	const PAYOUTS_END: &str =
+		"After payouts end, people can still do this, but they won't be paid.";
+	const EITHER: &str =
+		"Once payouts run out or end, people can still do this, but they won't be paid.";
+	const SOON: &str = "2027-02-10T18:30:00+00:00";
 
 	fn input(label: &str) -> Finder {
 		Finder::aria_role(Role::TextBox, label)
@@ -401,121 +461,391 @@ mod tests {
 		field.props.value.clone().unwrap_or_default()
 	}
 
-	/// The form says what happens after the last payout and has `button` to
-	/// stop there, or says nothing about it.
-	fn assert_offers(screen: &Screen, button: Option<&str>, when: &str) {
-		assert_eq!(
-			screen.shows(UNPAID),
-			usize::from(button.is_some()),
-			"{when}"
-		);
-		assert_eq!(
-			screen.ui.tree().contains("Stop after"),
-			button.is_some(),
-			"{when}"
-		);
-		if let Some(button) = button {
-			assert_eq!(screen.buttons(&[button]), [1], "{when}");
+	/// A draft that pays 20 people until `ends`, and closes at `closes`.
+	fn paying(closes: Option<&str>, ends: &str) -> DraftInput {
+		DraftInput {
+			reward_amount: "2".into(),
+			schedule: Some(DraftSchedule {
+				closes_at: closes.map(str::to_owned),
+				max_payouts: 20,
+				expires_at: Some(ends.to_owned()),
+				..DraftSchedule::default()
+			}),
+			..ready()
+		}
+	}
+
+	/// Under "Payouts end", the form `says` once what happens after the reward,
+	/// with one button to stop there, or it has neither.
+	fn assert_offers(screen: &Screen, says: Option<&str>, when: &str) {
+		for text in [LAST_PAYOUT, PAYOUTS_END, EITHER] {
+			let shown = usize::from(says == Some(text));
+			assert_eq!(screen.shows(text), shown, "{when}: {text}");
+		}
+		let offered = usize::from(says.is_some());
+		assert_eq!(screen.buttons(&[STOP]), [offered], "{when}");
+		if let Some(says) = says {
+			let top = |text| screen.ui.find(&Finder::text(text)).unwrap().frame.y;
+			let ends = group(screen, ENDS).frame;
+			let next = top("Days until you can take back unused funds");
+			assert!((ends.y + ends.height..next).contains(&top(says)), "{when}");
+			// The label leaves it to these words to say when.
+			let stop = screen.ui.find(&button(STOP)).unwrap();
+			assert_eq!(stop.props.aria().description.as_deref(), Some(says));
 		}
 	}
 
 	#[test]
 	fn a_reward_offers_to_stop_the_action_only_while_people_could_go_on_unpaid() {
-		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
-		for (completions, payouts, button) in [
-			("", "20", Some("Stop after 20 completions")),
-			(" ", " 20 ", Some("Stop after 20 completions")),
-			("21", "20", Some("Stop after 20 completions")),
-			("20", "20", None),
-			("5", "20", None),
-			("", "1", Some("Stop after 1 completion")),
-			("", "2048", Some("Stop after 2048 completions")),
-			// Each of these has its own message once she saves.
-			("", "", None),
-			("", "0", None),
-			("", "1.5", None),
-			("", "2049", None),
-			("0", "20", None),
-			("many", "20", None),
+		set_clock(at(NOW).timestamp_millis());
+		for (closes, with, without) in [
+			(None, EITHER, Some(PAYOUTS_END)),
+			(Some(SOON), LAST_PAYOUT, None),
 		] {
-			enter(&mut screen, COMPLETIONS, completions);
-			enter(&mut screen, PAYOUTS, payouts);
-			assert_offers(&screen, button, &format!("{completions:?} {payouts:?}"));
+			let mut screen = Screen::editing(paying(closes, SOON));
+			for (completions, payouts, goes_on) in [
+				("", "20", true),
+				(" ", " 20 ", true),
+				("21", "20", true),
+				("20", "20", false),
+				("5", "20", false),
+				("", "1", true),
+				("", "2048", true),
+				// Each of these has its own message once she saves.
+				("", "", false),
+				("", "0", false),
+				("", "1.5", false),
+				("", "2049", false),
+				("0", "20", false),
+				("many", "20", false),
+			] {
+				enter(&mut screen, COMPLETIONS, completions);
+				enter(&mut screen, PAYOUTS, payouts);
+				let says = if goes_on { Some(with) } else { without };
+				let when = format!("{completions:?} {payouts:?} {closes:?}");
+				assert_offers(&screen, says, &when);
+			}
 		}
 	}
 
 	#[test]
-	fn one_tap_stops_the_action_and_only_the_creator_changes_that_again() {
-		let ends = crate::availability::now() + Duration::from_secs(30 * 86_400);
-		let mut screen = Screen::editing(DraftInput {
-			reward_amount: "2".into(),
-			schedule: Some(DraftSchedule {
-				max_payouts: 20,
-				expires_at: Some(ends.to_rfc3339()),
-				..DraftSchedule::default()
-			}),
-			..ready()
+	fn the_end_of_payouts_counts_only_while_the_action_could_close_with_them() {
+		set_clock(at(NOW).timestamp_millis());
+		for (opens, closes, ends, goes_on) in [
+			(None, None, SOON, true),
+			(None, Some("2027-02-10T18:30:00.001Z"), SOON, true),
+			(None, Some("2027-02-10T19:30:00+01:00"), SOON, false),
+			(None, Some("2027-02-10T18:29:59Z"), SOON, false),
+			// It would close as it opens, or before.
+			(Some("2027-02-10T18:29:59Z"), None, SOON, true),
+			(Some(SOON), None, SOON, false),
+			(Some("2027-02-11T00:00:00Z"), None, SOON, false),
+			(
+				Some("2027-02-11T00:00:00Z"),
+				Some("2027-03-01T00:00:00Z"),
+				SOON,
+				false,
+			),
+			// Over already, and a second before that.
+			(None, None, NOW, false),
+			(None, None, "2026-12-26T09:30:01Z", true),
+		] {
+			let mut draft = paying(closes, ends);
+			let terms = draft.schedule.as_mut().unwrap();
+			terms.opens_at = opens.map(str::to_owned);
+			terms.max_verified_completions = Some(20);
+			let when = format!("{opens:?} {closes:?} {ends}");
+			let says = goes_on.then_some(PAYOUTS_END);
+			assert_offers(&Screen::editing(draft), says, &when);
+		}
+	}
+
+	#[test]
+	fn a_date_that_cannot_be_read_has_only_its_own_message() {
+		set_clock(at(NOW).timestamp_millis());
+		let mut screen = Screen::editing(paying(None, SOON));
+		enter(&mut screen, COMPLETIONS, "20");
+		for (date, later) in [
+			(CLOSES, "2027-03-01"),
+			(OPENS, "2027-02-01"),
+			(ENDS, "2027-02-10"),
+		] {
+			assert_offers(&screen, Some(PAYOUTS_END), date);
+			for unread in ["", "0002-03-01", "2027-03-", "2027-02-30"] {
+				dates::tests::enter(&mut screen, date, unread);
+				assert_offers(&screen, None, &format!("{date} {unread:?}"));
+			}
+			dates::tests::enter(&mut screen, date, later);
+		}
+		assert_offers(&screen, Some(PAYOUTS_END), "all of them can be read");
+	}
+
+	#[test]
+	fn one_press_on_a_new_action_settles_both_and_names_both() {
+		const IN_A_MONTH: &str = "Tuesday 26 January 2027, 23:59 UTC, in 31 days";
+		const SET: &str =
+			"Most completions set to 10. Closing date set to 26 January 2027, 23:59 UTC.";
+		set_clock(at(NOW).timestamp_millis());
+		let mut screen = Screen::open(Route::NewAction);
+		enter(&mut screen, AMOUNT, "2");
+		assert_offers(&screen, Some(EITHER), "new");
+		assert_eq!(screen.shows(SET), 0);
+
+		screen.press(STOP);
+		assert_offers(&screen, None, "after the press");
+		assert_eq!(completions(&screen), "10");
+		assert_eq!(chosen(&screen, CLOSES), [MONTH]);
+		assert_eq!(chosen(&screen, ENDS), [AT_CLOSE]);
+		assert_eq!(said(&screen, CLOSES), IN_A_MONTH);
+		assert_eq!(said(&screen, ENDS), IN_A_MONTH);
+		assert_eq!(screen.shows(SET), 1);
+	}
+
+	#[test]
+	fn a_press_changes_and_names_only_what_applies() {
+		set_clock(at(NOW).timestamp_millis());
+		for (typed, closes, says, left, choices, set) in [
+			(
+				"",
+				None,
+				EITHER,
+				"20",
+				[OWN, AT_CLOSE],
+				"Most completions set to 20. Closing date set to 10 February 2027, 18:30 UTC.",
+			),
+			(
+				"30",
+				Some("2027-02-01T00:00:00Z"),
+				LAST_PAYOUT,
+				"20",
+				[OWN, OWN],
+				"Most completions set to 20.",
+			),
+			(
+				"5",
+				None,
+				PAYOUTS_END,
+				"5",
+				[OWN, AT_CLOSE],
+				"Closing date set to 10 February 2027, 18:30 UTC.",
+			),
+			(
+				"many",
+				None,
+				PAYOUTS_END,
+				"many",
+				[OWN, AT_CLOSE],
+				"Closing date set to 10 February 2027, 18:30 UTC.",
+			),
+		] {
+			let mut screen = Screen::editing(paying(closes, SOON));
+			enter(&mut screen, COMPLETIONS, typed);
+			assert_offers(&screen, Some(says), typed);
+			let before = said(&screen, CLOSES);
+			let ends = said(&screen, ENDS);
+
+			screen.press(STOP);
+			assert_offers(&screen, None, set);
+			assert_eq!(completions(&screen), left, "{set}");
+			let closing = if closes.is_some() { &before } else { &ends };
+			assert_eq!(&said(&screen, CLOSES), closing, "{set}");
+			assert_eq!(said(&screen, ENDS), ends, "{set}");
+			let now = [CLOSES, ENDS].map(|date| chosen(&screen, date));
+			assert_eq!(now, choices.map(|choice| vec![choice]), "{set}");
+			assert_eq!(screen.shows(set), 1, "{set}");
+			let lines = screen.ui.tree().matches(" set to ").count();
+			assert_eq!(lines, set.matches(" set to ").count(), "{set}");
+		}
+	}
+
+	#[test]
+	fn a_second_press_before_the_page_is_drawn_changes_nothing_more() {
+		set_clock(at(NOW).timestamp_millis());
+		let mut screen = Screen::editing(paying(None, SOON));
+		// The form's own values, and how often any of them was written.
+		let writes = Arc::new(AtomicUsize::new(0));
+		let _watching = screen.owner.with(|| {
+			let (form, notice) = (Schedule::new("editor.river"), Notice::new("editor.river"));
+			let writes = Arc::clone(&writes);
+			ImmediateEffect::new(move || {
+				let _ = (
+					form.capacity.get(),
+					form.closing(),
+					form.ends(),
+					notice.text(),
+				);
+				writes.fetch_add(1, Ordering::Relaxed);
+			})
 		});
-		let total = Finder::text("You lock 40 USDC in escrow");
-		let focus = |screen: &Screen| screen.ui.find(&total).unwrap().props.focus_request;
-		assert_eq!(focus(&screen), None);
+		let written = || writes.load(Ordering::Relaxed);
+		let press = |stop: &Widget| {
+			let (surface, at) = (screen.ui.surface(), stop.frame);
+			let target = surface
+				.hit_test(at.x + at.width / 2.0, at.y + at.height / 2.0)
+				.unwrap();
+			surface.dispatch_event(target, &NativeEvent::Press);
+			written()
+		};
+		let stop = screen.ui.find(&button(STOP)).unwrap();
+		let before = written();
+		let after = press(&stop);
+		assert!(after > before);
+		assert_eq!(press(&stop), after);
 
-		screen.press("Stop after 20 completions");
+		screen.ui.pump();
+		assert_offers(&screen, None, "after both presses");
 		assert_eq!(completions(&screen), "20");
-		assert_offers(&screen, None, "after the tap");
-		// The button had the focus, and the field can be out of sight.
-		assert!(focus(&screen).is_some());
-		assert_eq!(screen.shows("Most completions set to 20."), 1);
+		let end = Some(at(SOON));
+		assert_eq!(saved(&mut screen), [None, end, end]);
+	}
 
-		server_answers::<SaveAction>(Ok(DraftSaved {
-			id: "river".into(),
-			revision: 1,
-		}));
-		screen.press(SAVE);
-		screen.settle();
+	#[test]
+	fn after_the_press_only_the_creator_changes_the_completions_again() {
+		set_clock(at(NOW).timestamp_millis());
+		let mut screen = Screen::editing(paying(Some(SOON), SOON));
+		screen.press(STOP);
+		saved(&mut screen);
 		let terms = sent::<SaveAction>().draft.schedule.unwrap();
 		assert_eq!(terms.max_verified_completions, Some(20));
 		assert_eq!(terms.max_payouts, 20);
 
-		for (payouts, button) in [
-			("30", None),
-			("8", Some("Stop after 8 completions")),
-			("20", None),
-		] {
+		for (payouts, says) in [("30", None), ("8", Some(LAST_PAYOUT)), ("20", None)] {
 			enter(&mut screen, PAYOUTS, payouts);
 			assert_eq!(completions(&screen), "20", "{payouts}");
-			assert_offers(&screen, button, payouts);
+			assert_offers(&screen, says, payouts);
 		}
 		enter(&mut screen, COMPLETIONS, "");
-		assert_offers(&screen, Some("Stop after 20 completions"), "emptied");
+		assert_offers(&screen, Some(LAST_PAYOUT), "emptied");
 	}
 
 	#[test]
-	fn what_the_tap_set_is_said_until_that_field_holds_something_else() {
-		const SET: &str = "Most completions set to 20.";
-		for other in ["25", "", "many"] {
-			let mut screen = Screen::editing(DraftInput {
-				schedule: Some(DraftSchedule {
-					max_payouts: 20,
-					..rewarded(DraftFunding::Editable).schedule.unwrap()
-				}),
-				..rewarded(DraftFunding::Editable)
-			});
-			assert_eq!(screen.shows(SET), 0);
-			screen.press("Stop after 20 completions");
-			assert_eq!(screen.shows(SET), 1);
+	fn the_action_closes_at_the_very_moment_payouts_end() {
+		set_clock(at(NOW).timestamp_millis());
+		for (closes, ends, choice) in [
+			(None, "2027-01-26T23:59:00Z", MONTH),
+			(None, SOON, OWN),
+			(Some("2027-03-01T00:00:00Z"), SOON, OWN),
+			// A saved date can be finer than the fields show.
+			(None, "2027-02-10T18:30:59.999001Z", OWN),
+			(None, "2027-02-10T18:30:00+03:00", OWN),
+		] {
+			let mut screen = Screen::editing(paying(closes, ends));
+			let before = said(&screen, ENDS);
+			screen.press(STOP);
+			assert_eq!(said(&screen, CLOSES), before);
+			assert_eq!(said(&screen, ENDS), before);
+			assert_eq!(chosen(&screen, CLOSES), [choice], "{ends}");
+			assert_eq!(chosen(&screen, ENDS), [AT_CLOSE], "{ends}");
+			let end = Some(at(ends));
+			assert_eq!(saved(&mut screen), [None, end, end]);
 
-			screen.type_title("Film the river");
-			enter(&mut screen, PAYOUTS, "30");
-			enter(&mut screen, AMOUNT, "3");
-			enter(&mut screen, COMPLETIONS, " 20");
-			assert_eq!(screen.shows(SET), 1, "it still holds 20");
+			// From now on there's one date to change.
+			tap(&mut screen, CLOSES, WEEK);
+			let week = Some(at("2027-01-02T23:59:00Z"));
+			assert_eq!(saved(&mut screen), [None, week, week]);
+		}
 
-			enter(&mut screen, COMPLETIONS, other);
-			assert_eq!(screen.shows(SET), 0, "{other:?}");
-			// It was read out once, and typing the number isn't the tap.
-			enter(&mut screen, COMPLETIONS, "20");
-			assert_eq!(screen.shows(SET), 0, "{other:?} and back");
+		// A date that was just typed, with a time of its own.
+		let mut screen = Screen::editing(paying(None, SOON));
+		dates::tests::enter(&mut screen, ENDS, "2027-02-11");
+		dates::tests::enter_time(&mut screen, ENDS, "07:05");
+		screen.press(STOP);
+		let end = Some(at("2027-02-11T07:05:00Z"));
+		assert_eq!(saved(&mut screen), [None, end, end]);
+	}
+
+	#[test]
+	fn the_offer_comes_back_once_a_date_moves() {
+		set_clock(at(NOW).timestamp_millis());
+		for (date, choice, says) in [
+			// Payouts follow the closing date, until there is none to follow.
+			(CLOSES, MONTH, None),
+			(CLOSES, NO_END, Some(PAYOUTS_END)),
+			(ENDS, WEEK, Some(PAYOUTS_END)),
+		] {
+			let mut screen = Screen::editing(paying(None, SOON));
+			screen.press(STOP);
+			tap(&mut screen, date, choice);
+			assert_offers(&screen, says, &format!("{date} {choice}"));
+		}
+	}
+
+	#[test]
+	fn what_the_press_set_is_said_until_any_of_it_changes() {
+		const COUNT: &str = "Most completions set to 20.";
+		const DATE: &str = "Closing date set to 10 February 2027, 18:30 UTC.";
+		const BOTH: &str =
+			"Most completions set to 20. Closing date set to 10 February 2027, 18:30 UTC.";
+		set_clock(at(NOW).timestamp_millis());
+		for (typed, closes, set) in [
+			("", None, BOTH),
+			("", Some(SOON), COUNT),
+			("20", None, DATE),
+		] {
+			for (date, to) in [
+				(None, "25"),
+				(None, ""),
+				(None, "many"),
+				(Some(NO_END), ""),
+				(Some(WEEK), ""),
+				(Some(OWN), "2027-02-11"),
+				(Some(OWN), ""),
+			] {
+				let when = format!("{set} {date:?} {to:?}");
+				let mut screen = Screen::editing(paying(closes, SOON));
+				enter(&mut screen, COMPLETIONS, typed);
+				screen.press(STOP);
+				assert_eq!(screen.shows(set), 1, "{when}");
+
+				// None of these changes what it speaks of.
+				screen.type_title("Film the river");
+				enter(&mut screen, AMOUNT, "3");
+				enter(&mut screen, PAYOUTS, "30");
+				enter(&mut screen, COMPLETIONS, " 20");
+				tap(&mut screen, ENDS, WEEK);
+				tap(&mut screen, CLOSES, OWN);
+				assert_eq!(screen.shows(set), 1, "{when}");
+
+				match date {
+					None => enter(&mut screen, COMPLETIONS, to),
+					Some(OWN) => dates::tests::enter(&mut screen, CLOSES, to),
+					Some(choice) => tap(&mut screen, CLOSES, choice),
+				}
+				let spoken_of = set == BOTH || (set == COUNT) == date.is_none();
+				assert_eq!(screen.shows(set), usize::from(!spoken_of), "{when}");
+				assert_eq!(screen.ui.tree().contains(" set to "), !spoken_of, "{when}");
+				if spoken_of {
+					// It was read out once, and filling it in by hand isn't the press.
+					enter(&mut screen, COMPLETIONS, "20");
+					dates::tests::enter(&mut screen, CLOSES, "2027-02-10");
+					dates::tests::enter_time(&mut screen, CLOSES, "18:30");
+					assert!(!screen.ui.tree().contains(" set to "), "{when} and back");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn focus_goes_to_the_dates_above_when_the_button_leaves() {
+		set_clock(at(NOW).timestamp_millis());
+		for (typed, closes, says) in [
+			("", None, EITHER),
+			("", Some(SOON), LAST_PAYOUT),
+			("20", None, PAYOUTS_END),
+		] {
+			let mut screen = Screen::editing(paying(closes, SOON));
+			enter(&mut screen, COMPLETIONS, typed);
+			let focus = |screen: &Screen| group(screen, ENDS).props.focus_request;
+			assert_offers(&screen, Some(says), typed);
+			assert_eq!(focus(&screen), None, "{says}");
+			screen.press(STOP);
+			let asked = focus(&screen);
+			assert!(asked.is_some(), "{says}");
+
+			// It moves once, not again when the offer comes back.
+			enter(&mut screen, COMPLETIONS, "");
+			assert_offers(&screen, Some(LAST_PAYOUT), "emptied");
+			assert_eq!(focus(&screen), asked, "{says}");
 		}
 	}
 
@@ -524,7 +854,7 @@ mod tests {
 		let mut screen = Screen::open(Route::NewAction);
 		assert_offers(&screen, None, "no reward");
 		enter(&mut screen, AMOUNT, "2");
-		assert_offers(&screen, Some("Stop after 10 completions"), "a reward");
+		assert_offers(&screen, Some(EITHER), "a reward");
 		enter(&mut screen, AMOUNT, " ");
 		assert_offers(&screen, None, "no reward any more");
 
@@ -542,6 +872,8 @@ mod tests {
 			assert_eq!(completions(&screen), "");
 			assert_offers(&screen, None, &format!("{status:?} {funding:?}"));
 		}
+		let open = Screen::editing(rewarded(DraftFunding::Editable));
+		assert_offers(&open, Some(EITHER), "the same terms, not fixed");
 	}
 
 	#[test]
