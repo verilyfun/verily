@@ -1379,6 +1379,9 @@ pub async fn run_evidence_retention_sweep_at(
 		};
 		after = Some((last.submitted_at, last.id));
 		for mut evidence in page {
+			if tried == PURGED_AT_ONCE {
+				return Ok(purged);
+			}
 			if !may_go(db, &mut evidence, now).await? {
 				continue;
 			}
@@ -1387,9 +1390,6 @@ pub async fn run_evidence_retention_sweep_at(
 			else {
 				continue;
 			};
-			if tried == PURGED_AT_ONCE {
-				return Ok(purged);
-			}
 			tried += 1;
 			match backend.0.evidence_store.delete_version(path, version).await {
 				Ok(()) | Err(StorageError::NotFound) => {
@@ -1418,6 +1418,12 @@ async fn may_go(
 		return Ok(true);
 	}
 	let longest = now - Duration::days(LONGEST_EVIDENCE_RETENTION_DAYS);
+	// The appeal comes first. Deciding it changes both in one transaction, so
+	// after a closed appeal this also sees what became of the attempt.
+	let appeal = Appeal::query()
+		.filter(|appeal| appeal.attempt_id.eq(evidence.attempt_id))
+		.first(db)
+		.await?;
 	let attempt = Attempt::get(db, evidence.attempt_id).await?;
 	match attempt.status.as_str() {
 		"verifying" | "pending_review" => return Ok(false),
@@ -1443,10 +1449,6 @@ async fn may_go(
 	}
 	// Nobody can accept an appeal without seeing the proof, so it stays for as
 	// long as a refusal is new, however late it came.
-	let appeal = Appeal::query()
-		.filter(|appeal| appeal.attempt_id.eq(evidence.attempt_id))
-		.first(db)
-		.await?;
 	Ok(match appeal {
 		Some(appeal) => appeal.status != "open" || appeal.created_at < longest,
 		None => {
@@ -1950,11 +1952,17 @@ mod tests {
 				.await
 				.unwrap();
 		}
-		let next = stored(&db, &backend, &attempt, "next").await;
-		let later = Utc::now() + Duration::days(8);
+		let mut unfinished = sent(&db, &action, person, "unfinished").await;
+		unfinished.status = "collecting_evidence".into();
+		unfinished.save(&db).await.unwrap();
+		let next = stored(&db, &backend, &unfinished, "next").await;
+		let later = Utc::now() + Duration::days(31);
 		let purged = run_evidence_retention_sweep_at(&db, &backend, later).await;
 		assert_eq!(purged.unwrap(), 0);
 		assert!(is_stored(&db, next).await);
+		// Nobody is asked for proof again whose file is still there.
+		let next = Evidence::get(&db, next).await.unwrap();
+		assert!(!next.is_set_aside());
 	}
 
 	/// However many recordings wait, a worker still finds the work behind them.
