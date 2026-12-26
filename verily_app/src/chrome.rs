@@ -28,6 +28,7 @@ use leptoskit::reactive::Executor;
 use verily_ink::sketches;
 
 use crate::l10n::use_l10n;
+use crate::scroll;
 use crate::theme;
 use crate::theme::Role;
 
@@ -35,14 +36,17 @@ use crate::theme::Role;
 /// groups. The paper itself is the root layout's.
 #[component]
 pub fn Page(children: Children) -> Element {
-	ScrollView()
-		.role(AccessibilityRole::Main)
-		.class(format!("{} {}", theme::PANE, theme::TYPE))
-		.child(
-			View()
-				.class(format!("{} {}", theme::COLUMN, theme::SHEET))
-				.children(children),
-		)
+	scroll::keep(
+		ScrollView()
+			.role(AccessibilityRole::Main)
+			.test_id("page")
+			.class(format!("{} {}", theme::PANE, theme::TYPE))
+			.child(
+				View()
+					.class(format!("{} {}", theme::COLUMN, theme::SHEET))
+					.children(children),
+			),
+	)
 }
 
 /// The display line at the top of a page, with its explanation under it.

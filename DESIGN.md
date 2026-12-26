@@ -222,6 +222,9 @@ bottom.
 Text scales; layouts wrap instead of clipping. Long action names wrap on
 cards rather than ellipsizing.
 
+A page opens at its top. Do, Create, and Me go back to where the person left
+them, also after a page they opened from there, until they sign out.
+
 ## Elevation & Depth
 
 There are no shadows. In the app, warm tints separate borderless cards and
