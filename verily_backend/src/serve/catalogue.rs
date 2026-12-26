@@ -22,6 +22,7 @@ use verily_api::ActionCard;
 use verily_api::ActionDetail;
 use verily_api::ActionFilter;
 use verily_api::ActionMapPin;
+use verily_api::ActionUptake;
 use verily_api::AttemptStatus;
 use verily_api::CATALOGUE_PAGE;
 use verily_api::CardProof;
@@ -65,6 +66,7 @@ use super::backend;
 use super::db;
 use super::external::confirming_app;
 use super::me;
+use super::moderation::held_targets;
 use super::moderation::is_action_safety_held;
 use super::moderation::require_not_held;
 use super::name;
@@ -504,24 +506,45 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 		.await
 		.map_err(db)?;
 	let counts = uptake::counts(cx.db(), creator, actions.iter().map(|action| action.id)).await?;
+	let ids = actions.iter().map(|action| action.id.to_string());
+	let held = held_targets(cx.db(), "action", ids).await.map_err(db)?;
 	let mut rows = Vec::with_capacity(actions.len());
 	for action in actions {
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, creator.uuid())
 			.await
 			.map_err(into_rpc)?;
-		let (rewarded, funded) = reward_state(&opportunity, Utc::now());
-		rows.push(DraftRow {
-			id: action.id.to_string(),
-			title: action.title.clone(),
-			rewarded,
-			funded,
-			has_escrow: has_escrow(&opportunity),
-			live: action.status == name(&ActionDefinitionStatus::Active),
-			paused: action.status == name(&ActionDefinitionStatus::Paused),
-			uptake: uptake::of(&opportunity, &counts),
-		});
+		let held = held.contains(&action.id.to_string());
+		let uptake = uptake::of(&opportunity, &counts);
+		rows.push(draft_row(action, &opportunity, held, uptake));
 	}
 	Ok(rows)
+}
+
+/// One of the creator's own actions, as their list and a pause answer it.
+fn draft_row(
+	action: ActionRow,
+	opportunity: &ActionOpportunity,
+	held: bool,
+	uptake: Option<ActionUptake>,
+) -> DraftRow {
+	let now = Utc::now();
+	let (rewarded, funded) = reward_state(opportunity, now);
+	DraftRow {
+		id: action.id.to_string(),
+		rewarded,
+		funded,
+		has_escrow: has_escrow(opportunity),
+		live: action.status == name(&ActionDefinitionStatus::Active),
+		paused: action.status == name(&ActionDefinitionStatus::Paused),
+		availability: Some(if held {
+			ActionAvailability::Held
+		} else {
+			availability(&action, now)
+		}),
+		opens_at_unix: action.opens_at.map(|opens| opens.timestamp()),
+		uptake,
+		title: action.title,
+	}
 }
 
 /// Pauses or resumes one of the creator's own published actions.
@@ -552,18 +575,9 @@ pub async fn pause_action(
 	let opportunity = store::opportunity(cx.tx(), &backend.rewards, &action, creator.uuid())
 		.await
 		.map_err(into_rpc)?;
-	let (rewarded, funded) = reward_state(&opportunity, Utc::now());
-	Ok(DraftRow {
-		id: action.id.to_string(),
-		title: action.title,
-		rewarded,
-		funded,
-		has_escrow: has_escrow(&opportunity),
-		live: action.status == name(&ActionDefinitionStatus::Active),
-		paused: action.status == name(&ActionDefinitionStatus::Paused),
-		// The list asks again after a pause, which doesn't change any count.
-		uptake: None,
-	})
+	let held = is_action_safety_held(cx.tx(), &action.id.to_string()).await?;
+	// The list asks again after a pause, which doesn't change any count.
+	Ok(draft_row(action, &opportunity, held, None))
 }
 
 /// Saves a new draft, or replaces the version of the creator's own that they

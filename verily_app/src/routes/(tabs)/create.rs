@@ -21,8 +21,10 @@ use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
+use crate::availability;
 use crate::chrome;
 use crate::l10n::use_l10n;
+use crate::model::ActionAvailability;
 use crate::model::DraftRow;
 use crate::ops::GetAction;
 use crate::ops::GetDraft;
@@ -37,8 +39,8 @@ use crate::state::mutation;
 use crate::theme;
 use crate::theme::Role;
 
-/// Whether each action was paused when this visit last drew it.
-type Seen = HashMap<String, bool>;
+/// What each card offered when this visit last drew it.
+type Seen = HashMap<String, Option<bool>>;
 
 /// Drafts, live/paused actions, and links to creator tools.
 #[component]
@@ -170,6 +172,39 @@ pub fn Page(navigation: &Navigation) -> Element {
 		.build()
 }
 
+/// Where the server says that an action stands. Older answers only know what
+/// its creator did with it.
+fn state(row: &DraftRow) -> ActionAvailability {
+	row.availability.unwrap_or(if row.paused {
+		ActionAvailability::Paused
+	} else if row.live {
+		ActionAvailability::Open
+	} else {
+		ActionAvailability::Draft
+	})
+}
+
+/// Whether a card offers to pause its action, or else to publish it again.
+/// Nothing when neither would work or change anything.
+fn offered(row: &DraftRow) -> Option<bool> {
+	match state(row) {
+		// A draft is published where its creator can read all of it. The others
+		// never open again: a verified completion stays one, and a published
+		// action keeps its dates and its limit.
+		ActionAvailability::Draft
+		| ActionAvailability::Closed
+		| ActionAvailability::Full
+		| ActionAvailability::Completed => None,
+		// The server refuses to publish it until the review is over. It's live
+		// again then, unless its creator pauses it first.
+		ActionAvailability::Held => row.live.then_some(true),
+		ActionAvailability::Paused => Some(false),
+		ActionAvailability::Open
+		| ActionAvailability::NotYetOpen
+		| ActionAvailability::AppUnavailable => Some(true),
+	}
+}
+
 /// One of the creator's actions, with how it's going and what it needs next.
 #[component]
 fn DraftCard(navigation: Navigation, row: DraftRow, seen: RwSignal<Seen>) -> Element {
@@ -190,7 +225,7 @@ fn draft_card(
 	let reward_id = row.id.clone();
 	let manage = navigation.clone();
 	let pause_id = row.id.clone();
-	let is_paused = row.paused;
+	let offer = offered(&row);
 	let pause = mutation(
 		&format!("hub.{}.pause", row.id),
 		pause.with_on_success_async(move |args| async move {
@@ -211,14 +246,14 @@ fn draft_card(
 	);
 	// The call is remembered for the whole session. A refusal is about the action
 	// as it was, so it's over with the visit, or once the action has changed.
-	let before = seen.try_update_untracked(|seen| seen.insert(row.id.clone(), is_paused));
-	if before != Some(Some(is_paused)) && pause.is_error() {
+	let before = seen.try_update_untracked(|seen| seen.insert(row.id.clone(), offer));
+	if before != Some(Some(offer)) && pause.is_error() {
 		pause.reset();
 	}
 	let label = match pause.variables().filter(|_| pause.is_pending()) {
 		Some(sent) if sent.paused => l10n.hub_pausing(),
 		Some(_) => l10n.hub_publishing(),
-		None if is_paused => l10n.hub_publish(),
+		None if offer == Some(false) => l10n.hub_publish(),
 		None => l10n.hub_pause(),
 	};
 	// Only while the button still offers what was refused: the action can
@@ -228,7 +263,7 @@ fn draft_card(
 		.filter(|_| {
 			pause
 				.variables()
-				.is_some_and(|sent| sent.paused != is_paused)
+				.is_some_and(|sent| offer == Some(sent.paused))
 		})
 		.map(|error| {
 			chrome::Body(match error.message() {
@@ -239,13 +274,7 @@ fn draft_card(
 			})
 			.role(AriaRole::Alert)
 		});
-	let status = if row.paused {
-		l10n.hub_status_paused()
-	} else if row.live {
-		l10n.hub_status_live()
-	} else {
-		l10n.hub_status_draft()
-	};
+	let status = availability::standing(state(&row), row.opens_at_unix, &l10n);
 	let reward = row.rewarded.then(|| {
 		if row.funded {
 			chrome::Chip(Role::Reward, l10n.editor_reward_status_funded(), seed + 4)
@@ -295,7 +324,7 @@ fn draft_card(
 							.seed(seed + 6)
 							.build()
 					}))
-					.children((row.live || row.paused).then(|| {
+					.children(offer.map(|paused| {
 						if pause.is_pending() {
 							return chrome::Waiting(label, false);
 						}
@@ -305,7 +334,7 @@ fn draft_card(
 								if !pause.is_pending() {
 									pause.mutate(PauseAction {
 										action_id: pause_id.clone(),
-										paused: !is_paused,
+										paused,
 									});
 								}
 							})
@@ -336,6 +365,7 @@ mod tests {
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};
 
+	use crate::model::ActionAvailability;
 	use crate::model::ActionDetail;
 	use crate::model::ActionUptake;
 	use crate::model::PayoutsTaken;
@@ -350,6 +380,8 @@ mod tests {
 			has_escrow: false,
 			live: uptake.is_some(),
 			paused: false,
+			availability: None,
+			opens_at_unix: None,
 			uptake,
 		}
 	}
@@ -422,6 +454,91 @@ mod tests {
 		assert_eq!(ui.find_all(&Finder::test_id("uptake")).len(), 1);
 		ui.find(&Finder::text("3 people started, 1 verified completion"))
 			.unwrap();
+	}
+
+	/// Which changes the only card on the screen has a button for.
+	fn changes(ui: &WidgetTester) -> Vec<&'static str> {
+		let has = |name: &&str| ui.find(&button(name)).is_ok();
+		["Pause", "Publish"].into_iter().filter(has).collect()
+	}
+
+	#[test]
+	fn a_card_says_where_its_action_stands_and_offers_only_what_works() {
+		use ActionAvailability::{
+			AppUnavailable, Closed, Completed, Draft, Full, Held, NotYetOpen, Open, Paused,
+		};
+		const HELD: &str =
+			"We're reviewing this action for safety, so people can't see it right now.";
+		const PAUSE: &[&str] = &["Pause"];
+		const PUBLISH: &[&str] = &["Publish"];
+
+		// What its creator did with it, and where the server says it stands.
+		for (live, paused, stands, says, offers) in [
+			(false, false, Draft, "Draft", &[][..]),
+			(true, false, Open, "Live", PAUSE),
+			(
+				true,
+				false,
+				NotYetOpen,
+				"Opens 26 December, 21:00 UTC",
+				PAUSE,
+			),
+			(false, true, Paused, "Paused", PUBLISH),
+			// Neither change would open it again, or close it any further.
+			(true, false, Closed, "Ended", &[]),
+			(false, true, Closed, "Ended", &[]),
+			(true, false, Full, "This action is full", &[]),
+			(false, true, Full, "This action is full", &[]),
+			(false, false, Completed, "Ended", &[]),
+			// It would be live again after the review. Publishing is refused.
+			(true, false, Held, HELD, PAUSE),
+			(false, true, Held, HELD, &[]),
+			(false, false, Held, HELD, &[]),
+			(
+				true,
+				false,
+				AppUnavailable,
+				"This action can't be started right now.",
+				PAUSE,
+			),
+		] {
+			crate::test_runtime::set_clock(1_798_231_585_000);
+			let (mut ui, _) = screen(vec![DraftRow {
+				live,
+				paused,
+				availability: Some(stands),
+				opens_at_unix: Some(1_798_318_800),
+				..row("bridge", None)
+			}]);
+			assert_eq!(changes(&ui), offers, "{stands:?}, paused: {paused}");
+			for width in [320.0, 390.0, 1200.0] {
+				ui.resize(width, 2400.0).unwrap();
+				ui.pump();
+				let title = ui.find(&Finder::text("Visit the bridge")).unwrap().frame;
+				let line = ui.find(&Finder::text(says)).unwrap().frame;
+				assert!(title.y + title.height <= line.y, "{stands:?}: {line:?}");
+				assert!(line.x >= 16.0 && line.x + line.width <= width - 16.0);
+			}
+		}
+	}
+
+	/// It only knows what the creator did with the action, so the card says and
+	/// offers what it always did.
+	#[test]
+	fn an_answer_from_an_older_server_is_read_as_before() {
+		for (live, paused, says, offers) in [
+			(false, false, "Draft", &[][..]),
+			(true, false, "Live", &["Pause"]),
+			(false, true, "Paused", &["Publish"]),
+		] {
+			let older = serde_json::json!({
+				"id": "bridge", "title": "Visit the bridge", "rewarded": false,
+				"funded": false, "live": live, "paused": paused,
+			});
+			let (ui, _) = screen(vec![serde_json::from_value(older).unwrap()]);
+			assert!(ui.find(&Finder::text(says)).is_ok(), "{says}");
+			assert_eq!(changes(&ui), offers, "{says}");
+		}
 	}
 
 	/// The action's page keeps what it read for a while, and says there whether
@@ -611,6 +728,36 @@ mod tests {
 		answers(&page.client, true);
 		page.ui.pump();
 		assert_eq!((page.state("Publish").len(), page.shows(FAILED)), (2, 0));
+	}
+
+	/// The answer that comes next says why, and there's nothing left to press.
+	#[test]
+	fn a_refusal_goes_once_the_change_is_not_offered_any_more() {
+		let stands = |client: &QueryClient, availability| {
+			let paused = DraftRow {
+				paused: true,
+				availability: Some(availability),
+				..row("bridge", Some(uptake(0, 0)))
+			};
+			client.set_query_data(
+				&query_scope::<ListMyActions>(),
+				ListMyActions {}.into(),
+				vec![paused],
+			);
+		};
+		let mut page = Visit::open(Route::Create, |_| {});
+		stands(&page.client, ActionAvailability::Paused);
+		page.ui.pump();
+		page.press("Publish", 0);
+		page.answer();
+		assert_eq!(page.shows(FAILED), 1);
+		stands(&page.client, ActionAvailability::Held);
+		page.ui.pump();
+		assert_eq!((page.state("Publish").len(), page.shows(FAILED)), (0, 0));
+		// The review is over, and nobody has pressed anything since.
+		stands(&page.client, ActionAvailability::Paused);
+		page.ui.pump();
+		assert_eq!((page.state("Publish").len(), page.shows(FAILED)), (1, 0));
 	}
 
 	#[test]

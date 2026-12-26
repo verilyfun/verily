@@ -4159,10 +4159,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Pause`
 	fn hub_pause(&self) -> &'static str;
-	/// Confirmation after pausing an action.
-	///
-	/// `{title} is paused. No one can start it until you publish it again.`
-	fn hub_paused(&self, title: &str) -> String;
 	/// In place of Pause on a live action, until the server answers.
 	///
 	/// `Pausing…`
@@ -4203,10 +4199,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The reward needs funding before this action can go live.`
 	fn hub_reward_needs_funding(&self) -> &'static str;
-	/// Action status: finished.
-	///
-	/// `Completed`
-	fn hub_status_completed(&self) -> &'static str;
 	/// Action status: not published yet.
 	///
 	/// `Draft`
@@ -10017,9 +10009,6 @@ impl Messages for En {
 	fn hub_pause(&self) -> &'static str {
 		"Pause"
 	}
-	fn hub_paused(&self, title: &str) -> String {
-		format!("{title} is paused. No one can start it until you publish it again.")
-	}
 	fn hub_pausing(&self) -> &'static str {
 		"Pausing…"
 	}
@@ -10049,9 +10038,6 @@ impl Messages for En {
 	}
 	fn hub_reward_needs_funding(&self) -> &'static str {
 		"The reward needs funding before this action can go live."
-	}
-	fn hub_status_completed(&self) -> &'static str {
-		"Completed"
 	}
 	fn hub_status_draft(&self) -> &'static str {
 		"Draft"
