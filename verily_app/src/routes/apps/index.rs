@@ -222,7 +222,6 @@ where
 					.seed(711)
 					.build(),
 			)
-			.with(webhook_preview(&webhook.get()))
 			.with(chrome::Muted(l10n.apps_webhook_optional()))
 			.with(chrome::Primary(
 				l10n.apps_register(),
@@ -410,11 +409,6 @@ pub(super) fn copyable_code(value: String, label: &str, copy: &str, seed: i64) -
 		.child(chrome::CopyButton(value, copy, seed))
 }
 
-pub(super) fn webhook_preview(raw: &str) -> Option<Element> {
-	let url = raw.trim();
-	(!url.is_empty()).then(|| selectable_code(url.to_owned(), use_l10n().apps_webhook_label()))
-}
-
 #[cfg(test)]
 mod tests {
 	use std::sync::Arc;
@@ -568,6 +562,20 @@ mod tests {
 		] {
 			assert_eq!(credential_count(&ui, label, &value), 1);
 		}
+	}
+
+	#[test]
+	fn the_webhook_address_is_only_in_its_field() {
+		const URL: &str = "https://hiker.example/verily";
+		test_runtime::install();
+		let navigation = Navigation::new(Route::Apps);
+		let mut ui = tester(move || registration(navigation.clone(), |_| std::future::pending()));
+		let field = Finder::aria_role(AriaRole::TextBox, "Webhook address");
+		ui.enter_text(&field, URL).unwrap();
+		ui.pump();
+		let field = ui.find(&field).unwrap();
+		assert_eq!(field.props.value.as_deref(), Some(URL));
+		assert!(ui.find_all(&Finder::text(URL)).is_empty());
 	}
 
 	#[test]

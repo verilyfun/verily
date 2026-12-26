@@ -1,5 +1,6 @@
 //! Offline widget harness for whole pages.
 
+use leptoskit::native::reactive::defer_regions_scope;
 use leptoskit::native::{NativeEvent, Role};
 use leptoskit::prelude::Element;
 use leptoskit::query::{QueryClient, use_query_client};
@@ -9,7 +10,7 @@ use leptoskit::rpc::Operation;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit_testing::{Finder, Widget, WidgetTester};
 
-use crate::model::ActionDetail;
+use crate::model::{ActionDetail, RewardEscrowView};
 use crate::test_runtime::{install, settle};
 use crate::{Navigation, Route};
 
@@ -68,6 +69,15 @@ pub(crate) fn any_action() -> ActionDetail {
 	.unwrap()
 }
 
+/// What `GetRewardEscrow` answers for an escrow that a test says nothing about.
+pub(crate) fn any_escrow() -> RewardEscrowView {
+	let none = serde_json::json!({ "atoms": 0, "label": "" });
+	serde_json::from_value(serde_json::json!({
+		"stage": "running", "in_escrow": none, "owed": none, "returning": none,
+	}))
+	.unwrap()
+}
+
 /// What a button lets a person do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ButtonState {
@@ -120,11 +130,19 @@ impl Visit {
 			shared.provide();
 			use_query_client()
 		});
-		// Every redraw drops what the last one made, as a browser's does.
+		// Every redraw drops what the last one made, as a browser's does, except
+		// for what the screen remembers. The rows of a list are drawn after that.
+		let state = owner.with(ScreenState::new);
 		let ui = WidgetTester::new(
 			move || {
 				owner.cleanup();
-				owner.with(|| crate::route(&shared, &router))
+				owner.with(|| {
+					state.provide();
+					let mut page =
+						defer_regions_scope(|| state.build(|| crate::route(&shared, &router)));
+					page.expand_regions();
+					page
+				})
 			},
 			390.0,
 			3000.0,

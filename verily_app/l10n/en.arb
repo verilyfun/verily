@@ -856,6 +856,10 @@
   "@editorAppPickerLabel": {
     "description": "Label of the App picker for App-confirmed proof."
   },
+  "editorAppUnavailable": "The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App.",
+  "@editorAppUnavailable": {
+    "description": "Shown when an action can't go live because of its App, and the action can't be changed any more."
+  },
   "editorAppNone": "You have no active Apps yet. Create one under Apps first.",
   "@editorAppNone": {
     "description": "Shown when the creator has no active Apps."
@@ -2053,7 +2057,7 @@
   },
   "doOpenSettings": "Open settings",
   "@doOpenSettings": {
-    "description": "Opens the system settings for Verily."
+    "description": "Opens this app's page in the system settings."
   },
   "doNearbyServicesOffTitle": "Location services are off",
   "@doNearbyServicesOffTitle": {
@@ -2486,7 +2490,7 @@
   "@actionRewardCountUnknown": {
     "description": "The escrow is funded but the number of rewards left is unknown."
   },
-  "actionFundedProofCheck": "Spots go to approved proofs. See Me for wallet setup.",
+  "actionFundedProofCheck": "Accepted proof can earn a reward while rewards are left. To get paid, link a wallet under Me.",
   "@actionFundedProofCheck": {
     "description": "Explains when a funded reward can be paid without implying a wallet is required to start."
   },
@@ -3767,10 +3771,6 @@
   "@captureMicrophonePermissionBody": {
     "description": "Explains how to turn microphone access back on."
   },
-  "captureOpenSettings": "Open settings",
-  "@captureOpenSettings": {
-    "description": "Button that opens this app's system settings."
-  },
   "captureAudioTitle": "Record audio",
   "@captureAudioTitle": {
     "description": "Title of the audio capture screen."
@@ -4856,6 +4856,10 @@
   "appealsSaveFailed": "We couldn't save that. Try again.",
   "@appealsSaveFailed": {
     "description": "Shown when an appeal decision fails."
+  },
+  "appealsCannotAccept": "You can't accept this one. You can still reject it and explain why.",
+  "@appealsCannotAccept": {
+    "description": "Shown on an appeal the reader isn't allowed to accept, before or after they try."
   },
   "appTitle": "Verily",
   "@appTitle": {
@@ -6561,9 +6565,9 @@
   "@editorQuickCheckPhotoFrames": {
     "description": "Shown instead of the matching-moments slider for a photo."
   },
-  "editorQuickCheckNote": "People see live guidance while they capture. Verily checks the proof again itself before it counts.",
+  "editorQuickCheckNote": "Verily checks the proof once it's sent, so nothing guides people while they capture.",
   "@editorQuickCheckNote": {
-    "description": "Note in the quick-check settings: the phone's result never decides."
+    "description": "Note in the quick-check settings: the check runs on the server, after capture."
   },
   "editorQuickCheckPromptHelp": "Optional with a quick check. Add details if the proof needs to show more than the selected match.",
   "@editorQuickCheckPromptHelp": {
