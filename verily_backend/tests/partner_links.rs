@@ -11,7 +11,9 @@ use leptoskit_axum::axum::http::Request;
 use leptoskit_axum::axum::http::StatusCode;
 use leptoskit_axum::axum::response::Response;
 use leptoskit_db::Connection as _;
+use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::Read as _;
 use leptoskit_db::Statement;
 use serde_json::Value;
 use serde_json::json;
@@ -43,6 +45,7 @@ use verily_app::ops::DecideAppLink;
 use verily_app::ops::DescribeAppLink;
 use verily_app::ops::GetAction;
 use verily_app::ops::ListAppConfirmations;
+use verily_app::ops::ListAppDeliveries;
 use verily_app::ops::ListMyApps;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::RemoveAppRedirectUri;
@@ -2811,6 +2814,117 @@ async fn the_newest_fifty_confirmations_are_listed_whichever_way_they_ended() {
 	accept(&app, "old-1".into(), false, -1).await;
 	let list = confirmations(&world, &owner, &app).await;
 	assert_eq!(told(&list)[0], ("old-1", None, None));
+}
+
+/// The next event is answered without reading the ones before it. A lookup finds
+/// one row at most and the owner's list fifty, so what `PostgreSQL` counts as
+/// read must stay far below what is stored. That needs no clock and no plan.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_partner_lookups_test with PostGIS"]
+async fn postgres_answers_an_app_without_reading_its_history() {
+	const HISTORY: i64 = 5_000;
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let parsed = url::Url::parse(&url).unwrap();
+	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
+	assert_eq!(parsed.path(), "/verily_partner_lookups_test");
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(
+		db.applied_migrations().await.unwrap(),
+		Vec::<String>::new(),
+		"use a fresh test database"
+	);
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let world = support::world_on(db);
+	let owner = world.person("owner@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let newcomer = world.person("newcomer@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &walker, &app, "member").await;
+	begin(&world, &walker, &action).await;
+
+	let sys = world.db.system("fill an App's history");
+	let (id, member) = (&app.app.id, owner.account());
+	for (table, columns, values) in [
+		(
+			"verily_app_confirmations",
+			"action_id, external_user_id, idempotency_key, verified, created_at",
+			format!("'{action}', 'old-' || n, 'evt:old-' || n, true, at"),
+		),
+		(
+			"verily_app_links",
+			"account_id, external_user_id, subject, created_at",
+			format!("'{member}', 'old-' || n, 'vls_' || lpad(n::text, 22, '0'), at"),
+		),
+		(
+			"verily_app_webhook_deliveries",
+			"event_type, payload_json, status, attempts, created_at, updated_at",
+			"'webhook.test', '{}', 'delivered', 1, at, at".to_owned(),
+		),
+		(
+			"verification_requests",
+			"participant_id, subject, accepted_at, kind, checks_content, spoken_challenge, \
+			 share_evidence, redirect_uri, status, expires_at, created_at, updated_at",
+			format!(
+				"'{member}', 'vls_old-' || n, at, 'photo', false, false, false, \
+				 'https://partner.example/done', 'completed', at, at, at"
+			),
+		),
+	] {
+		let fill = format!(
+			"INSERT INTO {table} (id, app_id, {columns}) SELECT gen_random_uuid(), '{id}', {values} \
+			 FROM (SELECT n, now() - n * interval '1 minute' AS at FROM generate_series(1, \
+			 {HISTORY}) n) old"
+		);
+		for sql in [fill, format!("ANALYZE {table}")] {
+			sys.execute(Statement::new(sql, Vec::new())).await.unwrap();
+		}
+	}
+
+	let answer = deliver(&world, &app, &event(&subject)).await;
+	let answer = read(answer, StatusCode::ACCEPTED).await;
+	assert_eq!(answer["status"], "accepted");
+	link(&world, &newcomer, &app, "newcomer").await;
+	let list = ListAppDeliveries { app_id: id.clone() };
+	let calls = world.call(&owner.identity, list).await.unwrap();
+	assert_eq!(calls.len(), 50);
+
+	// A connection has reported all that it read once it has ended.
+	let after = Db::connect(&url).await.unwrap();
+	let after = after.system("count what the requests read");
+	let ended = after
+		.fetch(Statement::new(
+			"SELECT bool_and(pg_terminate_backend(pid, 30000)) FROM pg_stat_activity WHERE datname = \
+			 current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()",
+			Vec::new(),
+		))
+		.await
+		.unwrap();
+	assert_eq!(ended, [[leptoskit_db::Value::Bool(true)]]);
+	let counts = after
+		.fetch(Statement::new(
+			"SELECT relname::text, n_tup_ins, seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables \
+			 WHERE relname IN ('verily_app_confirmations', 'verily_app_links', \
+			 'verily_app_webhook_deliveries', 'verification_requests')",
+			Vec::new(),
+		))
+		.await
+		.unwrap();
+	assert_eq!(counts.len(), 4);
+	for row in counts {
+		let [
+			leptoskit_db::Value::Text(table),
+			leptoskit_db::Value::Int(stored),
+			leptoskit_db::Value::Int(seen),
+		] = &row[..]
+		else {
+			panic!("{row:?}");
+		};
+		assert!(*stored >= HISTORY, "{table} counts {stored} stored rows");
+		assert!(*seen < HISTORY / 10, "{seen} rows of {table} were read");
+	}
 }
 
 /// The App's stored confirmation budget, read outside the request it bounds.
