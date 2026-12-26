@@ -69,10 +69,6 @@ use crate::serve::name;
 /// How often a write that loses to another transaction is run from the start.
 const WRITE_ATTEMPTS: u32 = 3;
 
-/// The longest title in the bytes the store counts, which a script of
-/// three-byte letters fills before it reaches 120 characters.
-const TITLE_BYTES: usize = 160;
-
 /// `POST /api/v1/actions`: a draft under a new key, or an edit of the App's
 /// own draft under a key it already used.
 pub(super) async fn create(
@@ -505,12 +501,6 @@ impl Draft {
 		)?;
 		let action_key = key("actionKey", fields.action_key)?;
 		let title = text("title", fields.title, 120, model_input::validate_short_copy)?;
-		if title.len() > TITLE_BYTES {
-			return Err(wrong(
-				"title",
-				&format!("must be at most {TITLE_BYTES} bytes of UTF-8"),
-			));
-		}
 		let description = text(
 			"description",
 			fields.description,
