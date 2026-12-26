@@ -1402,7 +1402,8 @@ fn while_recording(beside: Option<Element>, page: Element, bar: Element) -> Elem
 }
 
 /// The word to say and Stop, side by side where there is room. The word only
-/// counts while the phone records, so it never scrolls out of sight then.
+/// counts while the phone records, so it never scrolls out of sight then. It
+/// gets most of the row, because Stop can take two lines and a word can't.
 #[component]
 fn RecordingBar(word: Option<String>, stop: Element) -> Element {
 	let l10n = use_l10n();
@@ -1414,8 +1415,9 @@ fn RecordingBar(word: Option<String>, stop: Element) -> Element {
 		))
 		.children(word.map(|word| {
 			View()
+				.test_id("capture-word")
 				.class(format!(
-					"grow shrink basis-48 min-w-0 items-center rounded-3xl px-3 py-2 {}",
+					"grow shrink basis-80 min-w-0 items-center rounded-3xl px-3 py-2 {}",
 					verily_ink::tone_class("bg", Role::Review.wash())
 				))
 				.child(Text(l10n.capture_challenge_say(&word)).class(format!(
@@ -1424,7 +1426,7 @@ fn RecordingBar(word: Option<String>, stop: Element) -> Element {
 					theme::ink()
 				)))
 		}))
-		.child(View().class("grow shrink basis-56 min-w-0").child(stop))
+		.child(View().class("grow shrink basis-44 min-w-0").child(stop))
 }
 
 /// Says that the phone is recording, and for how long. The camera's picture
@@ -3077,6 +3079,19 @@ mod tests {
 					.unwrap();
 				assert!(page.frame.height >= 72.0, "{:?}", page.frame);
 			}
+			// A small phone held sideways, without its bars. With the largest
+			// text of Android, "hummingbird" is the widest word: 278 dp in the
+			// app's font, and 24 dp for the box around it.
+			tester.resize(555.0, 332.0).unwrap();
+			tester.pump();
+			let word = tester.find(&Finder::test_id("capture-word")).unwrap().frame;
+			assert!(word.width >= 278.0 + 24.0, "{word:?}");
+			let stop = tester
+				.find(&Finder::aria_role(AriaRole::Button, "Stop recording"))
+				.unwrap()
+				.frame;
+			assert!(stop.x >= word.x + word.width, "{word:?} {stop:?}");
+			assert!(stop.width >= 176.0, "{stop:?}");
 		}
 	}
 
