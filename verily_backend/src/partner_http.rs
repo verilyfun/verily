@@ -419,7 +419,8 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 		.route("/api/v1/health", get(healthz))
 		.route("/.well-known/jwks.json", get(jwks))
 		.route("/api/v1/confirmations", post(post_confirmation))
-		.route("/api/v1/actions", post(actions::create))
+		.route("/api/v1/actions", get(actions::find).post(actions::create))
+		.route("/api/v1/actions/{action_id}", get(actions::read))
 		.route(
 			"/api/v1/actions/{action_id}/publish",
 			post(actions::publish),

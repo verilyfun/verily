@@ -634,8 +634,19 @@ curl "$VERILY_URL/api/v1/actions" \
     ]
   }'
 
-# 3. Publish it at the revision you last read. A new draft is revision 1.
+# 2. If you added a reward in Verily, read the action again. Saving the reward
+# raised its "revision", and step 3 needs the new one.
 ACTION_ID=the-id-from-the-answer
+curl "$VERILY_URL/api/v1/actions/$ACTION_ID" \
+  --header "Authorization: Bearer $VERILY_APP_KEY" \
+  --header "Verily-Timestamp: $(date +%s)"
+
+# If you lost the "id", find the action by its key. It comes back in a list.
+curl "$VERILY_URL/api/v1/actions?actionKey=guided-walk-january" \
+  --header "Authorization: Bearer $VERILY_APP_KEY" \
+  --header "Verily-Timestamp: $(date +%s)"
+
+# 3. Publish it at the revision you last read. A new draft is revision 1.
 curl "$VERILY_URL/api/v1/actions/$ACTION_ID/publish" \
   --header "Authorization: Bearer $VERILY_APP_KEY" \
   --header "Verily-Timestamp: $(date +%s)" \
@@ -687,10 +698,9 @@ These catch people out:
 - **An `eventId` is answered once.** Use a new one after you fix a refused
   confirmation. Send the same one again only to repeat a request whose answer
   you lost.
-- **Every save raises the revision, and so does publishing.** If you added a
-  reward in Verily and saved once, publish with `"expectedRevision": 2`. Funding
-  and pausing don't change it. No route reads the revision, so if you've lost
-  count, publish or pause in Verily.
+- **Every save raises the revision, and so does publishing.** Funding and
+  pausing don't change it. If you get a 409 `revision_conflict`, read the action
+  again and use the `revision` in the answer.
 - **A published action can't be edited, in the API or in the app.** Posting its
   `actionKey` again answers 409 `invalid_state`. Use a new `actionKey` for the
   new version. A draft whose funding has started is fixed too, and answers 422
@@ -713,12 +723,12 @@ call. See [outbound events](platform.md#outbound-events).
 An agent can do most of the work. There are two ways, and they make different
 kinds of action, so pick the one that fits:
 
-|                           | [MCP](mcp.md)                                                                                      | [The API](#do-it-through-the-api)                                                     |
-| ------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| It acts as                | You, after you allow it on a consent page                                                          | Your App, with its key                                                                |
-| It can                    | Prepare a new action, an edit, a publish, a pause, or a resume. You confirm each one on your phone | Create, publish, and pause your App's actions, and confirm people, without asking you |
-| It can't                  | Change anything until you confirm it, or see proof, money, or your wallet                          | Use a photo, a place, or any other phone proof, or set a reward                       |
-| Use it for an action that | Verily checks, like the climb                                                                      | Your own software confirms, like the guided walk                                      |
+|                           | [MCP](mcp.md)                                                                                      | [The API](#do-it-through-the-api)                                                           |
+| ------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| It acts as                | You, after you allow it on a consent page                                                          | Your App, with its key                                                                      |
+| It can                    | Prepare a new action, an edit, a publish, a pause, or a resume. You confirm each one on your phone | Create, read, publish, and pause your App's actions, and confirm people, without asking you |
+| It can't                  | Change anything until you confirm it, or see proof, money, or your wallet                          | Use a photo, a place, or any other phone proof, or set a reward                             |
+| Use it for an action that | Verily checks, like the climb                                                                      | Your own software confirms, like the guided walk                                            |
 
 Some steps always need a person:
 
@@ -791,8 +801,9 @@ Read the `error` code when a call is refused. Four of them need a person:
   again.
 - `reward_ended`: the payouts ended before the action was published. Publish it
   in Verily without a reward, or post a new action.
-- `revision_conflict`: the action changed since the agent last read it. Look at
-  it in Verily before you publish.
+- `revision_conflict`: the action changed since the agent last read it. The
+  agent can read the new revision, but not the description or the reward. Look
+  at them in Verily before you publish.
 - `invalid_credentials`: Verily doesn't accept the App's key. Check that it's
   the current one. Keys also stop working when the App is revoked, or when the
   account that owns it is closed or disabled.

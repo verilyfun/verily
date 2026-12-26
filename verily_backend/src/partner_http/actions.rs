@@ -1,9 +1,10 @@
 //! Apps write their creator's actions: create or edit a draft, publish it, and
-//! pause it, under the same rules as the app's own editor.
+//! pause it, under the same rules as the app's own editor. They read them back
+//! in the same shape, which changes nothing.
 //!
 //! An App only ever touches an action bound to itself. A key its creator uses
-//! for anything else is taken, and publishing or pausing anything else is not
-//! found, exactly like an action that does not exist. Every refusal is a
+//! for anything else is taken, and reading, publishing or pausing anything else
+//! is not found, exactly like an action that does not exist. Every refusal is a
 //! stable code and a message for the App's developer that never repeats what
 //! they sent. `docs/platform.md` is the contract.
 
@@ -16,12 +17,17 @@ use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::to_bytes;
 use leptoskit_axum::axum::extract::Path;
+use leptoskit_axum::axum::extract::Query;
 use leptoskit_axum::axum::extract::State;
 use leptoskit_axum::axum::extract::rejection::PathRejection;
+use leptoskit_axum::axum::extract::rejection::QueryRejection;
 use leptoskit_axum::axum::http::HeaderMap;
+use leptoskit_axum::axum::http::HeaderValue;
 use leptoskit_axum::axum::http::StatusCode;
+use leptoskit_axum::axum::http::header;
 use leptoskit_axum::axum::response::IntoResponse;
 use leptoskit_axum::axum::response::Response;
+use leptoskit_db::Db;
 use leptoskit_db::DbError;
 use leptoskit_db::Id;
 use leptoskit_db::Tx;
@@ -66,8 +72,8 @@ use crate::serve::external::bound_rule;
 use crate::serve::is_action_safety_held;
 use crate::serve::name;
 
-/// How often a write that loses to another transaction is run from the start.
-const WRITE_ATTEMPTS: u32 = 3;
+/// How often a request that loses to another transaction is run from the start.
+const ATTEMPTS: u32 = 3;
 
 /// `POST /api/v1/actions`: a draft under a new key, or an edit of the App's
 /// own draft under a key it already used.
@@ -108,18 +114,49 @@ pub(super) async fn pause(
 	.await
 }
 
-/// One write, read from its request and ready to run.
+/// `GET /api/v1/actions/{id}`: one of the App's own actions as it stands.
+pub(super) async fn read(
+	State(state): State<Arc<HttpState>>,
+	id: Result<Path<Uuid>, PathRejection>,
+	headers: HeaderMap,
+) -> Response {
+	answer_read(&state, &headers, || {
+		let Path(id) = id.map_err(|_| not_found())?;
+		Ok(Command::Read(id))
+	})
+	.await
+}
+
+/// `GET /api/v1/actions?actionKey=…`: the App's own action under that key, in
+/// a list that is empty when it has none.
+pub(super) async fn find(
+	State(state): State<Arc<HttpState>>,
+	query: Result<Query<FindFields>, QueryRejection>,
+	headers: HeaderMap,
+) -> Response {
+	answer_read(&state, &headers, || {
+		let Query(fields) = query.map_err(|_| {
+			invalid("The query takes each of these parameters once, and only: actionKey.")
+		})?;
+		Ok(Command::Find(slug("actionKey", fields.action_key)?))
+	})
+	.await
+}
+
+/// One request, checked and ready to run.
 enum Command {
 	Save(Box<Draft>),
 	Publish(Target),
 	Pause(Target),
+	Read(Uuid),
+	Find(String),
 }
 
-/// Why a write did not happen.
+/// Why a request was not carried out.
 enum Failure {
 	/// An answer the App can act on.
 	Refused(Box<Response>),
-	/// Another request was in the way, and the same write can succeed.
+	/// Another request was in the way, and the same request can succeed.
 	Contended,
 	/// A fault of the server's own, which belongs in its log.
 	Unexpected(rpc::Error),
@@ -228,7 +265,7 @@ impl IntoResponse for Failure {
 				"Verily is busy. Retry the same request.",
 			),
 			Self::Unexpected(error) => {
-				tracing::error!(?error, "a partner action write failed");
+				tracing::error!(?error, "a partner action request failed");
 				problem(
 					StatusCode::INTERNAL_SERVER_ERROR,
 					"internal_error",
@@ -239,11 +276,22 @@ impl IntoResponse for Failure {
 	}
 }
 
-/// Charges the App, reads its request, and runs the write until it commits.
+/// Charges the App and checks its clock, before anything else it sent.
 ///
-/// The slot is spent before the body is read, so a request the App gets wrong
-/// still counts, and before the write loop, so a retried write never charges
-/// a second one.
+/// The slot is spent first, so a request the App gets wrong still counts, and
+/// outside the loop in [`run`], so a retried one never charges a second.
+async fn admit(db: &Db, headers: &HeaderMap) -> Result<(), Failure> {
+	let refusal = match confirmation::consume(db, headers).await? {
+		Budget::Limited(retry_after) => confirmation::rate_limited(retry_after),
+		Budget::Charged if !confirmation::fresh_timestamp(headers) => {
+			confirmation::invalid_timestamp()
+		}
+		Budget::Charged => return Ok(()),
+	};
+	Err(Failure::Refused(Box::new(refusal)))
+}
+
+/// Answers a write, whose body is read only once the App is admitted.
 async fn answer(
 	state: &HttpState,
 	headers: &HeaderMap,
@@ -251,13 +299,8 @@ async fn answer(
 	parse: impl FnOnce(&[u8]) -> Result<Command, Failure>,
 ) -> Response {
 	let db = state.db.system("write an action for its creator's app");
-	match confirmation::consume(&db, headers).await {
-		Ok(Budget::Charged) => {}
-		Ok(Budget::Limited(retry_after)) => return confirmation::rate_limited(retry_after),
-		Err(status) => return Failure::from(status).into_response(),
-	}
-	if !confirmation::fresh_timestamp(headers) {
-		return confirmation::invalid_timestamp();
+	if let Err(failure) = admit(&db, headers).await {
+		return failure.into_response();
 	}
 	if !confirmation::json_content_type(headers) {
 		return problem(
@@ -269,20 +312,44 @@ async fn answer(
 	let Ok(bytes) = to_bytes(body, confirmation::MAX_BODY_BYTES).await else {
 		return confirmation::payload_too_large();
 	};
-	let command = match parse(&bytes) {
-		Ok(command) => command,
-		Err(failure) => return failure.into_response(),
+	match parse(&bytes) {
+		Ok(command) => run(state, &db, headers, &command).await,
+		Err(failure) => failure.into_response(),
+	}
+}
+
+/// Answers a read. It has no body, so one that is sent anyway stays unread.
+///
+/// No cache may keep the answer. It is for one App and can change at any time,
+/// and a cache may store even a 404 unless it is told not to.
+async fn answer_read(
+	state: &HttpState,
+	headers: &HeaderMap,
+	parse: impl FnOnce() -> Result<Command, Failure>,
+) -> Response {
+	let db = state.db.system("read an action for its creator's app");
+	let mut response = match admit(&db, headers).await.and_then(|()| parse()) {
+		Ok(command) => run(state, &db, headers, &command).await,
+		Err(failure) => failure.into_response(),
 	};
-	for attempt in 0..WRITE_ATTEMPTS {
+	response
+		.headers_mut()
+		.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+	response
+}
+
+/// Runs one admitted request from the start until it commits.
+async fn run(state: &HttpState, db: &Db, headers: &HeaderMap, command: &Command) -> Response {
+	for attempt in 0..ATTEMPTS {
 		wait_for_winner(attempt).await;
-		let written = async {
+		let done = async {
 			let tx = db.begin_serializable().await?;
-			let answer = write(&tx, &state.backend.0.rewards, headers, &command).await?;
+			let answer = perform(&tx, &state.backend.0.rewards, headers, command).await?;
 			tx.commit().await?;
 			Ok::<_, Failure>(answer)
 		}
 		.await;
-		match written {
+		match done {
 			Ok(answer) => return answer.into_response(),
 			Err(Failure::Contended) => {}
 			Err(failure) => return failure.into_response(),
@@ -291,9 +358,9 @@ async fn answer(
 	Failure::Contended.into_response()
 }
 
-/// Runs one write and reads back the action the commit will keep. A failure
-/// drops the caller's transaction, so nothing of the write survives.
-async fn write(
+/// Performs one request and reads back the action the commit will keep. A
+/// failure drops the caller's transaction, so nothing of a write survives.
+async fn perform(
 	tx: &Tx,
 	rewards: &Rewards,
 	headers: &HeaderMap,
@@ -306,9 +373,44 @@ async fn write(
 		Command::Save(draft) => draft.save(tx, rewards, &app).await?,
 		Command::Publish(target) => (StatusCode::OK, target.publish(tx, rewards, &app).await?),
 		Command::Pause(target) => (StatusCode::OK, target.pause(tx, &app).await?),
+		Command::Read(id) => (StatusCode::OK, own_action(tx, &app, *id).await?.id),
+		Command::Find(key) => {
+			let actions = match keyed_action(tx, &app, key).await? {
+				Some(action) if bound(&action, &app)? => vec![view(&action)?],
+				_ => Vec::new(),
+			};
+			return Ok((StatusCode::OK, Json(json!({"actions": actions}))));
+		}
 	};
 	let action = ActionRow::get(tx, id).await?;
-	Ok((status, Json(view(&action)?)))
+	Ok((status, Json(json!({"action": view(&action)?}))))
+}
+
+/// The action the App's creator keeps under `key`, whoever verifies it.
+async fn keyed_action(
+	tx: &Tx,
+	app: &VerilyAppRow,
+	key: &str,
+) -> Result<Option<ActionRow>, DbError> {
+	ActionRow::query()
+		.filter(|row| row.creator_id.eq(app.owner_id.uuid()) & row.action_key.eq(key.to_owned()))
+		.first(tx)
+		.await
+}
+
+/// The App's own action, or not found: anyone else's looks like no action.
+async fn own_action(tx: &Tx, app: &VerilyAppRow, id: Uuid) -> Result<ActionRow, Failure> {
+	let action = ActionRow::query()
+		.filter(|row| {
+			row.id.eq(Id::<ActionRow>::from_uuid(id)) & row.creator_id.eq(app.owner_id.uuid())
+		})
+		.first(tx)
+		.await?
+		.ok_or_else(not_found)?;
+	if !bound(&action, app)? {
+		return Err(not_found());
+	}
+	Ok(action)
 }
 
 /// An action as an App sees it: what the App declared, and where it stands.
@@ -327,7 +429,7 @@ fn view(action: &ActionRow) -> Result<Value, RewardsError> {
 			})
 		})
 		.collect();
-	Ok(json!({"action": {
+	Ok(json!({
 		"id": action.id.to_string(),
 		"actionKey": action.action_key,
 		"revision": action.revision,
@@ -340,7 +442,7 @@ fn view(action: &ActionRow) -> Result<Value, RewardsError> {
 		"closesAt": instant(action.closes_at),
 		"publishedAt": instant(action.published_at),
 		"requirements": requirements,
-	}}))
+	}))
 }
 
 /// Whether `app` is the one that verifies `action`.
@@ -379,6 +481,13 @@ struct RequirementFields {
 	instructions: Option<Value>,
 	is_required: Option<Value>,
 	verification: Option<Value>,
+}
+
+/// The query of `GET /api/v1/actions`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct FindFields {
+	action_key: Option<Value>,
 }
 
 /// The fields of publish and pause.
@@ -441,19 +550,28 @@ fn safe(
 	})
 }
 
-/// A key is a slug, but a slug can still spell an instruction.
+/// A key to store. A slug can still spell an instruction.
 fn key(field: &str, value: Option<Value>) -> Result<String, Failure> {
+	safe(
+		field,
+		&slug(field, value)?,
+		model_input::validate_short_copy,
+	)
+}
+
+/// A key as it has to be written, whether or not one like it can be stored.
+fn slug(field: &str, value: Option<Value>) -> Result<String, Failure> {
 	let value = required(field, value)?;
-	let key = value
+	value
 		.as_str()
 		.filter(|key| confirmation::valid_action_key(key))
+		.map(str::to_owned)
 		.ok_or_else(|| {
 			wrong(
 				field,
 				"must be 3 to 64 lowercase letters, digits, or hyphens, and start and end with a letter or digit",
 			)
-		})?;
-	safe(field, key, model_input::validate_short_copy)
+		})
 }
 
 fn whole(field: &str, value: &Value, maximum: i64) -> Result<i64, Failure> {
@@ -567,11 +685,7 @@ impl Draft {
 		app: &VerilyAppRow,
 	) -> Result<(StatusCode, Id<ActionRow>), Failure> {
 		let owner = app.owner_id.uuid();
-		let key = self.request.action_key.clone();
-		let existing = ActionRow::query()
-			.filter(|row| row.creator_id.eq(owner) & row.action_key.eq(key))
-			.first(tx)
-			.await?;
+		let existing = keyed_action(tx, app, &self.request.action_key).await?;
 		if let Some(action) = &existing {
 			if !bound(action, app)? {
 				return Err(refused(
@@ -735,28 +849,13 @@ impl Target {
 		})
 	}
 
-	async fn action(&self, tx: &Tx, app: &VerilyAppRow) -> Result<ActionRow, Failure> {
-		let action = ActionRow::query()
-			.filter(|row| {
-				row.id.eq(Id::<ActionRow>::from_uuid(self.id))
-					& row.creator_id.eq(app.owner_id.uuid())
-			})
-			.first(tx)
-			.await?
-			.ok_or_else(not_found)?;
-		if !bound(&action, app)? {
-			return Err(not_found());
-		}
-		Ok(action)
-	}
-
 	async fn publish(
 		&self,
 		tx: &Tx,
 		rewards: &Rewards,
 		app: &VerilyAppRow,
 	) -> Result<Id<ActionRow>, Failure> {
-		let action = self.action(tx, app).await?;
+		let action = own_action(tx, app, self.id).await?;
 		let live = action.status == name(&ActionDefinitionStatus::Active);
 		// Publishing raises the revision, so an App that never heard the first
 		// answer repeats the revision before the live one.
@@ -803,7 +902,7 @@ impl Target {
 	}
 
 	async fn pause(&self, tx: &Tx, app: &VerilyAppRow) -> Result<Id<ActionRow>, Failure> {
-		let mut action = self.action(tx, app).await?;
+		let mut action = own_action(tx, app, self.id).await?;
 		if action.revision != self.expected_revision {
 			return Err(revision_conflict());
 		}
