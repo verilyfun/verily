@@ -6,6 +6,7 @@
 //! Neither gateway reports a payout released because a signer was present.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use solana_kit_client::Client;
@@ -92,7 +93,7 @@ impl Gateway {
 			Self::Solana(gateway) => {
 				chain::fetch_escrow_snapshot(&gateway.client, escrow, vault).await
 			}
-			Self::Planted(planted) => planted.escrow_snapshot(&escrow, &vault),
+			Self::Planted(planted) => planted.escrow_snapshot(&escrow, &vault).await,
 		}
 	}
 
@@ -244,6 +245,8 @@ struct PlantedChain {
 	reads_left: Option<usize>,
 	/// The one address whose reads all fail.
 	unreadable: Option<Address>,
+	/// What still has to happen before the next escrow's reader gets its answer.
+	meanwhile: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl PlantedGateway {
@@ -297,6 +300,12 @@ impl PlantedGateway {
 		self.lock().unreadable = Some(address);
 	}
 
+	/// Holds back the answer to the next read of an escrow until `work` is done.
+	/// The chain has been read by then, so nothing `work` does changes the answer.
+	pub fn before_next_answer(&self, work: impl Future<Output = ()> + Send + 'static) {
+		self.lock().meanwhile = Some(Box::pin(work));
+	}
+
 	fn lock(&self) -> MutexGuard<'_, PlantedChain> {
 		self.0.lock().unwrap_or_else(PoisonError::into_inner)
 	}
@@ -336,19 +345,26 @@ impl PlantedGateway {
 		Ok(chain.finalized.get(address).cloned())
 	}
 
-	fn escrow_snapshot(
+	async fn escrow_snapshot(
 		&self,
 		escrow: &Address,
 		vault: &Address,
 	) -> Result<EscrowSnapshot, ChainFailure> {
-		let chain = self.chain_at(escrow)?;
-		Ok(EscrowSnapshot {
-			escrow: chain.finalized.get(escrow).cloned(),
-			vault: chain.finalized.get(vault).cloned(),
-			unix_time: chain
-				.unix_time
-				.unwrap_or_else(|| chrono::Utc::now().timestamp()),
-		})
+		let (snapshot, meanwhile) = {
+			let mut chain = self.chain_at(escrow)?;
+			let snapshot = EscrowSnapshot {
+				escrow: chain.finalized.get(escrow).cloned(),
+				vault: chain.finalized.get(vault).cloned(),
+				unix_time: chain
+					.unix_time
+					.unwrap_or_else(|| chrono::Utc::now().timestamp()),
+			};
+			(snapshot, chain.meanwhile.take())
+		};
+		if let Some(work) = meanwhile {
+			work.await;
+		}
+		Ok(snapshot)
 	}
 }
 

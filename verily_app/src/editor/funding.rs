@@ -1112,11 +1112,11 @@ mod tests {
 			assert_eq!(screen.shows(l10n.editor_reward_end_passed()), 2);
 			assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
 
-			let ends = Finder::aria_role(
-				leptoskit::native::Role::TextBox,
+			crate::editor::schedule::dates::tests::tap(
+				&mut screen,
 				l10n.editor_reward_ends_label(),
+				l10n.editor_date_month(),
 			);
-			screen.ui.enter_text(&ends, "2027-02-15").unwrap();
 			screen.press(SAVE);
 			screen.settle();
 			let saved = crate::editor::status::tests::sent::<SaveAction>().draft;
