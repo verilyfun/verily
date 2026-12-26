@@ -86,6 +86,7 @@ pub struct ActionCard {
 	/// Radius in metres. Zero means the action is not tied to a circle on a map.
 	pub radius_meters: i64,
 	pub proof_count: i64,
+	/// What one completion pays, or empty while nobody can earn it.
 	pub reward_label: String,
 }
 
