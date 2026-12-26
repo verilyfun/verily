@@ -2707,6 +2707,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It never closes.`
 	fn editor_closes_never_means(&self) -> &'static str;
+	/// Shown by the save button after editorRewardStopAfter. It names the field editorMaxCompletionsLabel.
+	///
+	/// `Most completions set to {count}.`
+	fn editor_completions_set(&self, count: i64) -> String;
 	/// Minimum confidence for automatic acceptance.
 	///
 	/// `How sure the check must be: {percent}%`
@@ -3551,10 +3555,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Locked in escrow`
 	fn editor_reward_status_funded(&self) -> &'static str;
+	/// Button under editorRewardUnpaid. It fills in editorMaxCompletionsLabel with the number of payouts.
+	///
+	/// `{count, plural, =1{Stop after 1 completion} other{Stop after {count} completions}}`
+	fn editor_reward_stop_after(&self, count: i64) -> String;
 	/// Toggle that adds an escrowed reward.
 	///
 	/// `Pay people who do it`
 	fn editor_reward_toggle(&self) -> &'static str;
+	/// Under a reward's total, while the most completions are unlimited or more than the payouts. Don't promise that every payout is made: completions that earn nothing count towards the most completions too.
+	///
+	/// `After the last payout, people can still do this, but they won't be paid.`
+	fn editor_reward_unpaid(&self) -> &'static str;
 	/// Under the reward terms while a wallet that was asked to fund them could still do it.
 	///
 	/// `Funding has started, so this draft is fixed for now. If no money is locked within a few minutes, you can change it again.`
@@ -8656,6 +8668,9 @@ impl Messages for En {
 	fn editor_closes_never_means(&self) -> &'static str {
 		"It never closes."
 	}
+	fn editor_completions_set(&self, count: i64) -> String {
+		format!("Most completions set to {count}.")
+	}
 	fn editor_confidence(&self, percent: i64) -> String {
 		format!("How sure the check must be: {percent}%")
 	}
@@ -9327,8 +9342,18 @@ impl Messages for En {
 	fn editor_reward_status_funded(&self) -> &'static str {
 		"Locked in escrow"
 	}
+	fn editor_reward_stop_after(&self, count: i64) -> String {
+		if count == 1 {
+			"Stop after 1 completion".to_owned()
+		} else {
+			format!("Stop after {count} completions")
+		}
+	}
 	fn editor_reward_toggle(&self) -> &'static str {
 		"Pay people who do it"
+	}
+	fn editor_reward_unpaid(&self) -> &'static str {
+		"After the last payout, people can still do this, but they won't be paid."
 	}
 	fn editor_reward_waiting(&self) -> &'static str {
 		"Funding has started, so this draft is fixed for now. If no money is locked within a few minutes, you can change it again."

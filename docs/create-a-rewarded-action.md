@@ -207,9 +207,17 @@ time zone in which the day starts.
 
 If you're paying a reward, make these match it. An action doesn't stop when its
 reward runs out: it stays live and people can still do it for nothing. To avoid
-that, set **Most completions** to your number of payouts, and choose a closing
-date. The payouts then end when the action closes, unless you choose another
-date for them.
+that, set **Most completions** to your number of payouts. If it's empty or higher
+than that, the form says so under **Reward** and has a button that fills it in,
+such as **Stop after 25 completions**. If you change the number of payouts after
+that, check **Most completions** again. It never changes by itself.
+
+A completion that earns nothing counts too, for example when someone has already
+earned the most that one person can. So the action can stop before every payout
+is used, and you can [take back what's left](#take-back-whats-left).
+
+Choose a closing date as well. The payouts then end when the action closes,
+unless you choose another date for them.
 
 In the example:
 
