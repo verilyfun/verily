@@ -1090,6 +1090,28 @@
   "@editorRewardBudgetIncomplete": {
     "description": "Shown before the budget can be computed."
   },
+  "editorRewardUnpaid": "After the last payout, people can still do this, but they won't be paid.",
+  "@editorRewardUnpaid": {
+    "description": "Under a reward's total, while the most completions are unlimited or more than the payouts. Don't promise that every payout is made: completions that earn nothing count towards the most completions too."
+  },
+  "editorRewardStopAfter": "{count, plural, =1{Stop after 1 completion} other{Stop after {count} completions}}",
+  "@editorRewardStopAfter": {
+    "description": "Button under editorRewardUnpaid. It fills in editorMaxCompletionsLabel with the number of payouts.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "editorCompletionsSet": "Most completions set to {count}.",
+  "@editorCompletionsSet": {
+    "description": "Shown by the save button after editorRewardStopAfter. It names the field editorMaxCompletionsLabel.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "editorRewardAmountInvalid": "Enter an amount above zero, such as 0.5, with at most 6 decimal places.",
   "@editorRewardAmountInvalid": {
     "description": "Validation for the payout amount."
@@ -4080,6 +4102,14 @@
   "@captureDailyLimitBody": {
     "description": "Reassures that the capture was kept and can be sent once there is room."
   },
+  "liveProofInApp": "You take the proof live, in the Verily app on your phone.",
+  "@liveProofInApp": {
+    "description": "Takes the place of the button that starts a capture, in a browser or on a computer. Only the phone app can capture proof."
+  },
+  "liveProofCode": "Code that opens this on your phone",
+  "@liveProofCode": {
+    "description": "Read out for the QR code under liveProofInApp."
+  },
   "captureIntegrityTitle": "This phone couldn't vouch for the capture",
   "@captureIntegrityTitle": {
     "description": "Title when the device could not sign or attest the capture."
@@ -5682,7 +5712,7 @@
   },
   "approveOpenApp": "Open the Verily app",
   "@approveOpenApp": {
-    "description": "Button that opens this request in the app on the same phone."
+    "description": "Button that opens this request or action in the app on the same phone."
   },
   "approveSignIn": "Sign in here instead",
   "@approveSignIn": {

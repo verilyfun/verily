@@ -4,6 +4,7 @@
 pub(super) mod dates;
 
 use leptoskit::prelude::Element;
+use leptoskit::prelude::FocusRequest;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::GetUntracked;
@@ -246,6 +247,16 @@ impl Schedule {
 		positive(&self.payouts.get(), MAX_PAYOUTS)
 	}
 
+	/// The number of payouts, while people could go on without one after the
+	/// last. Fixed terms and a wrong number leave nothing to offer.
+	fn unpaid_after(self) -> Option<i64> {
+		let payouts = self.payouts().filter(|_| !self.locked())?;
+		let capacity = self.capacity.get();
+		let goes_on = capacity.trim().is_empty()
+			|| positive(&capacity, i64::MAX).is_some_and(|most| most > payouts);
+		goes_on.then_some(payouts)
+	}
+
 	pub fn timing(self, problems: Problems) -> Element {
 		let l10n = use_l10n();
 		let choice = |value, label: &'static str, seed| {
@@ -290,13 +301,38 @@ impl Schedule {
 		)
 	}
 
-	/// The terms of a reward of `amount`, and what it costs in total.
-	pub fn reward(self, amount: &str, problems: Problems) -> Element {
+	/// The terms of a reward of `amount`, and what it costs in total. The
+	/// `notice` by the form's buttons says what a tap here changed elsewhere.
+	pub fn reward(self, amount: &str, notice: RwSignal<String>, problems: Problems) -> Element {
 		let l10n = use_l10n();
+		// Focus goes to the total when the button under it leaves.
+		let total = FocusRequest::new();
+		let unpaid = self.unpaid_after().map(|payouts| {
+			let stop = move || {
+				// A press can come before the frame that takes this away.
+				if self.locked() {
+					return;
+				}
+				self.capacity.set(payouts.to_string());
+				problems.clear(Spot::Capacity);
+				notice.set(l10n.editor_completions_set(payouts));
+				total.request();
+			};
+			View()
+				.class(theme::STACK)
+				.child(chrome::Body(l10n.editor_reward_unpaid()))
+				.child(
+					chrome::Quiet::builder()
+						.label(l10n.editor_reward_stop_after(payouts))
+						.on_press(stop)
+						.build(),
+				)
+		});
 		View()
 			.class(theme::STACK)
 			.child(self.field(Spot::Payouts, self.payouts, problems))
-			.child(budget::line(amount, self.payouts()))
+			.child(budget::line(amount, self.payouts()).focus_on(total))
+			.children(unpaid)
 			.child(self.field(Spot::Wins, self.wins, problems))
 			.child(self.expiry.field(self.closing(), self.locked(), problems))
 			.child(self.field(Spot::Refund, self.delay, problems))
@@ -331,7 +367,150 @@ fn positive(text: &str, max: i64) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+	use std::time::Duration;
+
+	use leptoskit::native::Role;
+	use leptoskit_testing::Finder;
+	use verily_api::{DraftInput, DraftSaved, DraftStatus};
+
 	use super::*;
+	use crate::Route;
+	use crate::editor::problems::tests::ready;
+	use crate::editor::status::tests::{SAVE, Screen, rewarded, sent, server_answers};
+	use crate::ops::SaveAction;
+
+	const COMPLETIONS: &str = "Most completions (optional)";
+	const PAYOUTS: &str = "Number of payouts";
+	const AMOUNT: &str = "Per completion (USDC)";
+	const UNPAID: &str = "After the last payout, people can still do this, but they won't be paid.";
+
+	fn input(label: &str) -> Finder {
+		Finder::aria_role(Role::TextBox, label)
+	}
+
+	fn enter(screen: &mut Screen, label: &str, text: &str) {
+		screen.ui.enter_text(&input(label), text).unwrap();
+		screen.ui.pump();
+	}
+
+	fn completions(screen: &Screen) -> String {
+		let field = screen.ui.find(&input(COMPLETIONS)).unwrap();
+		field.props.value.clone().unwrap_or_default()
+	}
+
+	/// The form says what happens after the last payout and has `button` to
+	/// stop there, or says nothing about it.
+	fn assert_offers(screen: &Screen, button: Option<&str>, when: &str) {
+		assert_eq!(
+			screen.shows(UNPAID),
+			usize::from(button.is_some()),
+			"{when}"
+		);
+		assert_eq!(
+			screen.ui.tree().contains("Stop after"),
+			button.is_some(),
+			"{when}"
+		);
+		if let Some(button) = button {
+			assert_eq!(screen.buttons(&[button]), [1], "{when}");
+		}
+	}
+
+	#[test]
+	fn a_reward_offers_to_stop_the_action_only_while_people_could_go_on_unpaid() {
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		for (completions, payouts, button) in [
+			("", "20", Some("Stop after 20 completions")),
+			(" ", " 20 ", Some("Stop after 20 completions")),
+			("21", "20", Some("Stop after 20 completions")),
+			("20", "20", None),
+			("5", "20", None),
+			("", "1", Some("Stop after 1 completion")),
+			("", "2048", Some("Stop after 2048 completions")),
+			// Each of these has its own message once she saves.
+			("", "", None),
+			("", "0", None),
+			("", "1.5", None),
+			("", "2049", None),
+			("0", "20", None),
+			("many", "20", None),
+		] {
+			enter(&mut screen, COMPLETIONS, completions);
+			enter(&mut screen, PAYOUTS, payouts);
+			assert_offers(&screen, button, &format!("{completions:?} {payouts:?}"));
+		}
+	}
+
+	#[test]
+	fn one_tap_stops_the_action_and_only_the_creator_changes_that_again() {
+		let ends = crate::availability::now() + Duration::from_secs(30 * 86_400);
+		let mut screen = Screen::editing(DraftInput {
+			reward_amount: "2".into(),
+			schedule: Some(DraftSchedule {
+				max_payouts: 20,
+				expires_at: Some(ends.to_rfc3339()),
+				..DraftSchedule::default()
+			}),
+			..ready()
+		});
+		let total = Finder::text("You lock 40 USDC in escrow");
+		let focus = |screen: &Screen| screen.ui.find(&total).unwrap().props.focus_request;
+		assert_eq!(focus(&screen), None);
+
+		screen.press("Stop after 20 completions");
+		assert_eq!(completions(&screen), "20");
+		assert_offers(&screen, None, "after the tap");
+		// The button had the focus, and the field can be out of sight.
+		assert!(focus(&screen).is_some());
+		assert_eq!(screen.shows("Most completions set to 20."), 1);
+
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision: 1,
+		}));
+		screen.press(SAVE);
+		screen.settle();
+		let terms = sent::<SaveAction>().draft.schedule.unwrap();
+		assert_eq!(terms.max_verified_completions, Some(20));
+		assert_eq!(terms.max_payouts, 20);
+
+		for (payouts, button) in [
+			("30", None),
+			("8", Some("Stop after 8 completions")),
+			("20", None),
+		] {
+			enter(&mut screen, PAYOUTS, payouts);
+			assert_eq!(completions(&screen), "20", "{payouts}");
+			assert_offers(&screen, button, payouts);
+		}
+		enter(&mut screen, COMPLETIONS, "");
+		assert_offers(&screen, Some("Stop after 20 completions"), "emptied");
+	}
+
+	#[test]
+	fn without_a_reward_or_with_fixed_terms_there_is_nothing_to_offer() {
+		let mut screen = Screen::open(Route::NewAction);
+		assert_offers(&screen, None, "no reward");
+		enter(&mut screen, AMOUNT, "2");
+		assert_offers(&screen, Some("Stop after 10 completions"), "a reward");
+		enter(&mut screen, AMOUNT, " ");
+		assert_offers(&screen, None, "no reward any more");
+
+		for (status, funding) in [
+			(DraftStatus::Draft, DraftFunding::AwaitingFunding),
+			(DraftStatus::Draft, DraftFunding::Locked),
+			(DraftStatus::Live, DraftFunding::Locked),
+			(DraftStatus::Paused, DraftFunding::Locked),
+			(DraftStatus::Completed, DraftFunding::Ended),
+		] {
+			let screen = Screen::editing(DraftInput {
+				status,
+				..rewarded(funding)
+			});
+			assert_eq!(completions(&screen), "");
+			assert_offers(&screen, None, &format!("{status:?} {funding:?}"));
+		}
+	}
 
 	#[test]
 	fn loaded_terms_are_fundable_only_until_the_form_changes() {

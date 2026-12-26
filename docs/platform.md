@@ -360,6 +360,10 @@ sequenceDiagram
 The deep link carries only the request id. The Verily app loads everything
 else from the server, so a forged link can only point at a real request.
 
+If `url` opens in a browser instead, the person can read the request and decline
+it there. To accept it they go on in the Verily app: the page has a button that
+opens it on the same phone, or a code to scan on a computer.
+
 - Combinations are checked: `place` is required for `location`; `content`,
   `shareEvidence`, and `spokenWord` are refused for `location`, and
   `spokenWord` for `photo`. Leave out an optional field instead of sending null.

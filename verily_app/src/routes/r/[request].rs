@@ -29,6 +29,7 @@ use leptoskit::rpc::client::call_with;
 use verily_ink::sketches;
 
 use crate::chrome;
+use crate::handoff;
 use crate::l10n::use_l10n;
 use crate::model::VerificationRequestAnswer;
 use crate::model::VerificationRequestCapture;
@@ -446,7 +447,11 @@ fn choices(
 		(VerificationRequestState::Accepted, Some(steps)) => View()
 			.class("gap-6")
 			.child(chrome::Title(l10n.verify_request_proof_title(app)))
-			.child(next_step(item, steps, capture))
+			.child(if handoff::captures() {
+				next_step(item, steps, capture)
+			} else {
+				in_the_app(item)
+			})
 			.child(chrome::Quiet(
 				l10n.verify_request_decline_instead(),
 				move || choose(Choice::Decline),
@@ -602,18 +607,30 @@ fn consent(
 		.child(chrome::Muted(l10n.verify_request_time_left(
 			i64::try_from(left.max(1)).unwrap_or(i64::MAX),
 		)))
-		.child(chrome::Primary(
-			l10n.verify_request_accept(),
-			move || accept(Choice::Accept),
-			false,
-			seed + 3,
-		))
+		// Nobody else can answer once someone accepts, so that waits for the app.
+		.child(if handoff::captures() {
+			chrome::Primary(
+				l10n.verify_request_accept(),
+				move || accept(Choice::Accept),
+				false,
+				seed + 3,
+			)
+		} else {
+			in_the_app(item)
+		})
 		.child(chrome::Quiet(
 			l10n.verify_request_decline(),
 			move || choose(Choice::Decline),
 			false,
 			seed + 4,
 		))
+}
+
+/// The same request, where its proof can be captured.
+fn in_the_app(item: &VerificationRequestView) -> Element {
+	handoff::LiveProof(Route::VerifyRequest(VerifyRequest {
+		request: item.id.clone(),
+	}))
 }
 
 /// What to capture now. The optional check-in comes first, because the
@@ -682,6 +699,7 @@ fn next_step(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::handoff::Device;
 	use crate::partner_test::{button, tester};
 
 	fn view(state: VerificationRequestState) -> VerificationRequestView {
@@ -942,5 +960,45 @@ mod tests {
 			track(&second);
 			assert_eq!(journey.request(&first), None);
 		});
+	}
+
+	#[test]
+	fn a_browser_leads_to_the_app_and_still_takes_a_no() {
+		let _browser = handoff::on(Device::Browser);
+		for (state, refuse) in [
+			(VerificationRequestState::Open, "Decline"),
+			(VerificationRequestState::Accepted, "Cancel this request"),
+		] {
+			let item = view(state);
+			let answers = std::sync::Arc::new(std::sync::Mutex::new(0));
+			let sent = answers.clone();
+			let mut ui = tester(move || {
+				let sent = sent.clone();
+				choices(
+					&item,
+					move |choice| {
+						assert!(choice == Choice::Decline);
+						*sent.lock().unwrap() += 1;
+					},
+					|step| panic!("{step} can't be captured here"),
+				)
+			});
+			shows(
+				&ui,
+				&["You take the proof live, in the Verily app on your phone."],
+			);
+			for label in [
+				"Accept and start",
+				"Share my location",
+				"Continue without it",
+				"Open the camera",
+			] {
+				assert!(ui.find(&button(label)).is_err(), "{label}");
+			}
+			ui.tap(&button("Open the Verily app")).unwrap();
+			assert_eq!(*answers.lock().unwrap(), 0);
+			ui.tap(&button(refuse)).unwrap();
+			assert_eq!(*answers.lock().unwrap(), 1);
+		}
 	}
 }

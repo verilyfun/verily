@@ -82,7 +82,9 @@ In the example:
 ## 3. Choose proof that can be checked
 
 Under **Proof**, choose between one and five kinds. People capture phone proof
-live in the Verily phone app. They can't upload a file or use a browser.
+live in the Verily phone app. They can't upload a file or use a browser. The
+action's page opens in a browser too, but in place of **Start** it leads to the
+app: with a button on a phone, and with a code to scan on a computer.
 
 | Choice           | What it proves                                                           | Use it when                                                           |
 | ---------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------- |
@@ -207,9 +209,17 @@ time zone in which the day starts.
 
 If you're paying a reward, make these match it. An action doesn't stop when its
 reward runs out: it stays live and people can still do it for nothing. To avoid
-that, set **Most completions** to your number of payouts, and choose a closing
-date. The payouts then end when the action closes, unless you choose another
-date for them.
+that, set **Most completions** to your number of payouts. If it's empty or higher
+than that, the form says so under **Reward** and has a button that fills it in,
+such as **Stop after 25 completions**. If you change the number of payouts after
+that, check **Most completions** again. It never changes by itself.
+
+A completion that earns nothing counts too, for example when someone has already
+earned the most that one person can. So the action can stop before every payout
+is used, and you can [take back what's left](#take-back-whats-left).
+
+Choose a closing date as well. The payouts then end when the action closes,
+unless you choose another date for them.
 
 In the example:
 
@@ -368,8 +378,8 @@ Look at the page as they will: in **Create**, select **View action**.
 
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/action-page-creator.png" alt="The action page as its creator sees it: This is your action with its numbers, the Your reward card, open until 31 January 2027, be within 150 m of the pin, the two proofs, and 2 USDC in escrow with 22 rewards left." width="390">
 
-Then try it yourself. You can do your own action, unless your own App confirms
-it. It's a real completion, so it uses one of your payouts.
+Then try it yourself, in the phone app. You can do your own action, unless your
+own App confirms it. It's a real completion, so it uses one of your payouts.
 
 ### See who takes it up
 

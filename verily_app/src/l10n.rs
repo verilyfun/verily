@@ -1051,7 +1051,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `See the action`
 	fn approve_open_action(&self) -> &'static str;
-	/// Button that opens this request in the app on the same phone.
+	/// Button that opens this request or action in the app on the same phone.
 	///
 	/// `Open the Verily app`
 	fn approve_open_app(&self) -> &'static str;
@@ -2747,6 +2747,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It never closes.`
 	fn editor_closes_never_means(&self) -> &'static str;
+	/// Shown by the save button after editorRewardStopAfter. It names the field editorMaxCompletionsLabel.
+	///
+	/// `Most completions set to {count}.`
+	fn editor_completions_set(&self, count: i64) -> String;
 	/// Minimum confidence for automatic acceptance.
 	///
 	/// `How sure the check must be: {percent}%`
@@ -3595,10 +3599,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Locked in escrow`
 	fn editor_reward_status_funded(&self) -> &'static str;
+	/// Button under editorRewardUnpaid. It fills in editorMaxCompletionsLabel with the number of payouts.
+	///
+	/// `{count, plural, =1{Stop after 1 completion} other{Stop after {count} completions}}`
+	fn editor_reward_stop_after(&self, count: i64) -> String;
 	/// Toggle that adds an escrowed reward.
 	///
 	/// `Pay people who do it`
 	fn editor_reward_toggle(&self) -> &'static str;
+	/// Under a reward's total, while the most completions are unlimited or more than the payouts. Don't promise that every payout is made: completions that earn nothing count towards the most completions too.
+	///
+	/// `After the last payout, people can still do this, but they won't be paid.`
+	fn editor_reward_unpaid(&self) -> &'static str;
 	/// Under the reward terms while a wallet that was asked to fund them could still do it.
 	///
 	/// `Funding has started, so this draft is fixed for now. If no money is locked within a few minutes, you can change it again.`
@@ -4139,6 +4151,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `View action`
 	fn hub_view(&self) -> &'static str;
+	/// Read out for the QR code under liveProofInApp.
+	///
+	/// `Code that opens this on your phone`
+	fn live_proof_code(&self) -> &'static str;
+	/// Takes the place of the button that starts a capture, in a browser or on a computer. Only the phone app can capture proof.
+	///
+	/// `You take the proof live, in the Verily app on your phone.`
+	fn live_proof_in_app(&self) -> &'static str;
 	/// On the audio recorder: the sound is checked on the server after recording.
 	///
 	/// `Verily listens for “{label}” after you finish`
@@ -8772,6 +8792,9 @@ impl Messages for En {
 	fn editor_closes_never_means(&self) -> &'static str {
 		"It never closes."
 	}
+	fn editor_completions_set(&self, count: i64) -> String {
+		format!("Most completions set to {count}.")
+	}
 	fn editor_confidence(&self, percent: i64) -> String {
 		format!("How sure the check must be: {percent}%")
 	}
@@ -9446,8 +9469,18 @@ impl Messages for En {
 	fn editor_reward_status_funded(&self) -> &'static str {
 		"Locked in escrow"
 	}
+	fn editor_reward_stop_after(&self, count: i64) -> String {
+		if count == 1 {
+			"Stop after 1 completion".to_owned()
+		} else {
+			format!("Stop after {count} completions")
+		}
+	}
 	fn editor_reward_toggle(&self) -> &'static str {
 		"Pay people who do it"
+	}
+	fn editor_reward_unpaid(&self) -> &'static str {
+		"After the last payout, people can still do this, but they won't be paid."
 	}
 	fn editor_reward_waiting(&self) -> &'static str {
 		"Funding has started, so this draft is fixed for now. If no money is locked within a few minutes, you can change it again."
@@ -9897,6 +9930,12 @@ impl Messages for En {
 	}
 	fn hub_view(&self) -> &'static str {
 		"View action"
+	}
+	fn live_proof_code(&self) -> &'static str {
+		"Code that opens this on your phone"
+	}
+	fn live_proof_in_app(&self) -> &'static str {
+		"You take the proof live, in the Verily app on your phone."
 	}
 	fn local_check_after_finish_listen(&self, label: &str) -> String {
 		format!("Verily listens for “{label}” after you finish")

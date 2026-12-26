@@ -840,11 +840,9 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 												schedule.locked(),
 												move |next| reward.set(next.to_owned()),
 											))
-											.with(
-												(!reward.get().trim().is_empty()).then(|| {
-													schedule.reward(&reward.get(), problems)
-												}),
-											)
+											.with((!reward.get().trim().is_empty()).then(|| {
+												schedule.reward(&reward.get(), notice, problems)
+											}))
 											.with(chrome::Body(l10n.editor_reward_help()))
 											.with(
 												match schedule.funding.get() {
