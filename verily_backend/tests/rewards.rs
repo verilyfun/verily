@@ -36,6 +36,7 @@ use verily_api::DraftInput;
 use verily_api::DraftRecurrence;
 use verily_api::DraftSchedule;
 use verily_api::DraftStatus;
+use verily_api::NoReward;
 use verily_api::PayoutsTaken;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
@@ -43,6 +44,7 @@ use verily_api::RewardAmount;
 use verily_api::RewardEscrowMismatch;
 use verily_api::RewardEscrowStage;
 use verily_api::RewardEscrowView;
+use verily_api::WinLimit;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CloseAccount;
@@ -60,6 +62,7 @@ use verily_app::ops::LinkPayoutWallet;
 use verily_app::ops::ListActionMap;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyActions;
+use verily_app::ops::ListMyAttempts;
 use verily_app::ops::ListMyPayouts;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::PauseAction;
@@ -1836,6 +1839,13 @@ async fn assert_outcome(world: &World, attempt: &str, outcome: &str) {
 	);
 }
 
+/// What the person's only attempt tells them about a reward they didn't win.
+async fn no_reward(world: &World, who: &Person) -> Option<NoReward> {
+	let mine = world.call(&who.identity, ListMyAttempts {}).await.unwrap();
+	assert_eq!(mine.len(), 1);
+	mine[0].no_reward
+}
+
 async fn pool_row(world: &World, action: &str) -> RewardPoolRow {
 	let sys = world.db.system("read the pool row");
 	let action = leptoskit_db::Id::from_uuid(Uuid::parse_str(action).unwrap());
@@ -2074,6 +2084,9 @@ async fn proof_received_before_an_early_end_is_paid_when_it_is_accepted() {
 	let payout = &payouts(&world, &attempt).await[0];
 	assert_eq!(payout.payout_index, 0);
 	assert_eq!(payout.payable_until, plan.refund_after);
+	let told = world.call(&bea.identity, ListMyPayouts {}).await.unwrap();
+	assert_eq!(told[0].link_wallet_by, Some(plan.refund_after.to_rfc3339()));
+	assert_eq!(no_reward(&world, &bea).await, None);
 
 	// The creator never signs `EndEarly`, so the escrow keeps its first dates.
 	// The sweep still takes the payout as far as a chain without a signer can.
@@ -2082,6 +2095,8 @@ async fn proof_received_before_an_early_end_is_paid_when_it_is_accepted() {
 		.await
 		.unwrap();
 	assert_eq!(payouts(&world, &attempt).await[0].status, "releasing");
+	let told = world.call(&bea.identity, ListMyPayouts {}).await.unwrap();
+	assert_eq!(told[0].link_wallet_by, None);
 }
 
 /// How a reward came to its end before its date.
@@ -2319,8 +2334,9 @@ async fn proof_received_after_an_early_end_is_verified_but_not_paid() {
 		);
 	}
 	decide_all(&world, &rex, true).await;
-	for attempt in [&late, &partly] {
+	for (who, attempt) in [(&bea, &late), (&cal, &partly)] {
 		assert_outcome(&world, attempt, "pool_closed").await;
+		assert_eq!(no_reward(&world, who).await, Some(NoReward::Ended));
 	}
 	assert_eq!(pool_row(&world, &action).await.payouts_reserved, 0);
 }
@@ -2559,8 +2575,11 @@ async fn an_ended_reward_keeps_its_limits_and_the_indexes_it_gave_out() {
 	change_pool(&world, &action, |pool| pool.expires_at = Utc::now()).await;
 	decide(&attempts[1]).await;
 	assert_outcome(&world, &attempts[1], "account_limit").await;
+	assert_eq!(no_reward(&world, &cal).await, Some(NoReward::AccountLimit));
+	assert_eq!(no_reward(&world, &dot).await, None, "not decided yet");
 	decide(&attempts[2]).await;
 	assert_outcome(&world, &attempts[2], "pool_empty").await;
+	assert_eq!(no_reward(&world, &dot).await, Some(NoReward::AllTaken));
 	assert_eq!(pool_row(&world, &action).await.payouts_reserved, 2);
 }
 
@@ -2588,14 +2607,19 @@ async fn a_creator_sees_how_many_rewards_were_taken_even_after_taking_the_rest_b
 		payouts: Some(PayoutsTaken { taken, total }),
 	};
 	assert_eq!(uptake().await, expected(0, 0, 0, 0, 0));
+	let limit = |won| Some(WinLimit { won, most: 1 });
 
 	let (accepted, proofs) = start(&world, &bea, &action).await;
 	assert_eq!(uptake().await, expected(1, 0, 0, 0, 0));
 	send(&world, &bea, &accepted, &proofs[0]).await;
 	complete(&world, &bea, &accepted).await;
 	assert_eq!(uptake().await, expected(1, 1, 0, 0, 0));
+	assert_eq!(detail(&world, &bea, &action).await.win_limit, limit(0));
 	decide_all(&world, &rex, true).await;
 	assert_eq!(uptake().await, expected(1, 0, 1, 0, 1));
+	// She has had hers, and that is nothing to do with anyone else.
+	assert_eq!(detail(&world, &bea, &action).await.win_limit, limit(1));
+	assert_eq!(detail(&world, &cal, &action).await.win_limit, limit(0));
 
 	let (refused, _) = start(&world, &cal, &action).await;
 	send(&world, &cal, &refused, &proofs[0]).await;

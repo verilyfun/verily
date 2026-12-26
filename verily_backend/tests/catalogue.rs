@@ -385,7 +385,9 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 		with_reward: false,
 	};
 	assert!(world.call(&ada.identity, publish).await.unwrap().published);
-	attempted(&world, &bea, &action_id, "2026-12-24", "rejected").await;
+	let today = chrono::Utc::now().with_timezone(&chrono_tz::Europe::London);
+	let today = today.format("%Y-%m-%d").to_string();
+	attempted(&world, &bea, &action_id, &today, "rejected").await;
 
 	let read = || GetAction {
 		action_id: action_id.clone(),
@@ -423,11 +425,13 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 	assert_eq!(
 		fields(&json),
 		[
+			"again_at",
 			"availability",
 			"closes_at",
 			"creator",
 			"funded",
 			"id",
+			"mine",
 			"opens_at",
 			"paused",
 			"place_name",
@@ -441,10 +445,25 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 			"viewer_is_creator",
 		]
 	);
-	// Its creator also gets counts, and only counts.
+	assert_eq!(
+		fields(&json["mine"]),
+		[
+			"action_id",
+			"action_title",
+			"appeal",
+			"can_continue",
+			"id",
+			"no_reward",
+			"reason",
+			"started_at",
+			"status",
+		]
+	);
+	// Its creator gets counts instead of the attempt, and only counts.
 	let mine = world.call(&ada.identity, read()).await.unwrap();
 	let mine = serde_json::to_value(&mine).unwrap();
 	let mut creators = fields(&json);
+	creators.retain(|name| !matches!(name.as_str(), "again_at" | "mine"));
 	creators.insert(creators.len() - 1, "uptake".to_owned());
 	assert_eq!(fields(&mine), creators);
 	assert_eq!(
@@ -455,6 +474,7 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 	);
 	assert!(!mine.to_string().contains(&bea.account().to_string()));
 	for proof in json["proofs"].as_array().unwrap() {
+		// Nobody sent this viewer's proof, so nothing says that it was sent.
 		assert_eq!(
 			fields(proof),
 			["id", "instructions", "kind", "live", "title"]

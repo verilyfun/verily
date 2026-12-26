@@ -35,6 +35,7 @@ use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
+use crate::attempt;
 use crate::chrome;
 use crate::host;
 use crate::host::Access;
@@ -63,6 +64,7 @@ use crate::movement::{MovementCue, is_ball_skill};
 use crate::ops::BeginCapture;
 use crate::ops::CompleteAttempt;
 use crate::ops::ConfirmMediaUpload;
+use crate::ops::GetAction;
 use crate::ops::IssueSpokenChallenge;
 use crate::ops::ListMyAttempts;
 use crate::ops::RequestMediaUpload;
@@ -472,6 +474,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				qr_code.set(String::new());
 				phase.set(Phase::Finished(args.data));
 				args.client.invalidate_scope(&request::requests()).await;
+				args.client
+					.invalidate_scope(&query_scope::<GetAction>())
+					.await;
 				args.client
 					.invalidate_scope(&query_scope::<ListMyAttempts>())
 					.await;
@@ -1477,8 +1482,10 @@ fn coaching_panel(target: Target, counter: Counter) -> Element {
 
 /// A successful request can still leave proof outstanding or with a reviewer.
 #[component]
-fn ResultCard(status: AttemptStatus) -> Element {
+fn ResultCard(route: Capture, outcome: AttemptOutcome) -> Element {
 	let l10n = use_l10n();
+	let status = outcome.status;
+	let why = attempt::why(status, outcome.reason, outcome.no_reward, &l10n);
 	let (title, body) = match status {
 		AttemptStatus::Verified => (l10n.action_verified_title(), l10n.action_verified_body()),
 		AttemptStatus::PendingReview => {
@@ -1487,7 +1494,9 @@ fn ResultCard(status: AttemptStatus) -> Element {
 				807,
 				Fragment::new()
 					.with(chrome::Title(l10n.attempt_status_pending_review()))
-					.with(chrome::Body(l10n.action_proof_with_reviewer())),
+					.with(chrome::Body(
+						why.unwrap_or(l10n.action_proof_with_reviewer()),
+					)),
 			);
 		}
 		AttemptStatus::CollectingEvidence => (
@@ -1495,12 +1504,23 @@ fn ResultCard(status: AttemptStatus) -> Element {
 			l10n.proof_reason_missing(),
 		),
 		AttemptStatus::Verifying => (l10n.attempt_status_verifying(), l10n.action_checking_body()),
-		AttemptStatus::Rejected => (l10n.attempt_status_rejected(), l10n.action_rejected_body()),
+		AttemptStatus::Rejected => (
+			l10n.attempt_status_rejected(),
+			why.unwrap_or(l10n.action_rejected_body()),
+		),
 		AttemptStatus::CapacityReached => (
 			l10n.attempt_status_capacity_reached(),
 			l10n.action_capacity_body(),
 		),
 	};
+	// What it won, or why it won nothing.
+	let payout = (status == AttemptStatus::Verified).then(|| {
+		let won = attempt::won(&route.attempt);
+		match (won, why) {
+			(Some(won), _) => attempt::payout(&won, 811),
+			(None, why) => Fragment::new().with(why.map(chrome::Body)),
+		}
+	});
 	chrome::Card(
 		807,
 		Fragment::new()
@@ -1511,7 +1531,8 @@ fn ResultCard(status: AttemptStatus) -> Element {
 					.child(sketches::slammed_stamp(132.0, 41, 0, false))
 			}))
 			.with(chrome::Title(title))
-			.with(chrome::Body(body)),
+			.with(chrome::Body(body))
+			.with(payout),
 	)
 }
 
@@ -1524,22 +1545,26 @@ fn latest_outcome(attempt_id: &str, outcome: AttemptOutcome) -> AttemptOutcome {
 	let scope = query_scope::<ListMyAttempts>();
 	let args = Args::new(ListMyAttempts {});
 	// A list from before the last proof was sent still says that it is missing.
-	let status_in = |rows: Vec<AttemptRow>| {
+	let row_in = |rows: Vec<AttemptRow>| {
 		rows.into_iter()
 			.find(|row| row.id == attempt_id)
-			.map(|row| row.status)
-			.filter(|status| *status != AttemptStatus::CollectingEvidence)
+			.filter(|row| row.status != AttemptStatus::CollectingEvidence)
 	};
 	let known = use_query_client()
 		.get_query_data(&scope, &args)
-		.and_then(status_in);
+		.and_then(row_in);
 	let mut options = QueryObserverOptions::new();
-	if known.is_none_or(|status| status == AttemptStatus::Verifying) {
+	if known.is_none_or(|row| row.status == AttemptStatus::Verifying) {
 		options = options.with_refetch_interval(std::time::Duration::from_secs(3));
 	}
 	let attempts = use_query_with(scope, move || args.clone(), options);
-	match attempts.data().and_then(status_in) {
-		Some(status) => AttemptOutcome { status, ..outcome },
+	match attempts.data().and_then(row_in) {
+		Some(row) => AttemptOutcome {
+			status: row.status,
+			reason: row.reason,
+			no_reward: row.no_reward,
+			..outcome
+		},
 		None => outcome,
 	}
 }
@@ -1548,6 +1573,7 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 	let l10n = use_l10n();
 	let current = Route::Capture(route.clone());
 	let journey = Journey::current();
+	let result = ResultCard(route.clone(), outcome.clone());
 	let (label, next) = match (
 		outcome.status,
 		outcome.next_requirement_id,
@@ -1573,7 +1599,7 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 	let navigation = navigation.clone();
 	chrome::Page::builder()
 		.children(
-			Fragment::new().with(ResultCard(outcome.status)).with(
+			Fragment::new().with(result).with(
 				chrome::Primary::builder()
 					.label(label)
 					.on_press(move || {
@@ -1597,6 +1623,12 @@ mod tests {
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit_testing::{Finder, WidgetTester};
 	use std::sync::{Arc, Mutex};
+
+	use crate::model::NoReward;
+	use crate::model::PayoutRow;
+	use crate::model::PayoutStatus;
+	use crate::model::ProofReason;
+	use crate::ops::ListMyPayouts;
 
 	fn seed_phone_proof(client: &QueryClient, route: &Capture) {
 		client.set_query_data(
@@ -2067,6 +2099,8 @@ mod tests {
 		screen(Phase::Finished(AttemptOutcome {
 			status,
 			next_requirement_id: next.map(str::to_owned),
+			reason: None,
+			no_reward: None,
 		}))
 	}
 
@@ -2207,6 +2241,11 @@ mod tests {
 						action_title: "Clap".into(),
 						status: known,
 						appeal: crate::model::AppealStatus::Unavailable,
+						action_id: None,
+						started_at: None,
+						reason: None,
+						no_reward: None,
+						can_continue: known == AttemptStatus::CollectingEvidence,
 					}],
 				);
 				client.provide();
@@ -2215,12 +2254,16 @@ mod tests {
 					AttemptOutcome {
 						status: AttemptStatus::Verifying,
 						next_requirement_id: None,
+						reason: None,
+						no_reward: None,
 					},
 				);
 				assert_eq!(shown.status, expected, "{known:?}");
 				let decided = AttemptOutcome {
 					status: AttemptStatus::CapacityReached,
 					next_requirement_id: None,
+					reason: None,
+					no_reward: None,
 				};
 				assert_eq!(latest_outcome("attempt", decided.clone()), decided);
 			});
@@ -3011,6 +3054,79 @@ mod tests {
 				.find_all(&Finder::text("When you record, say this word clearly"))
 				.is_empty()
 		);
+	}
+
+	#[test]
+	fn the_result_says_why_and_what_was_won() {
+		let outcome = |status, reason, no_reward| AttemptOutcome {
+			status,
+			next_requirement_id: None,
+			reason,
+			no_reward,
+		};
+		for (outcome, words, never) in [
+			(
+				outcome(
+					AttemptStatus::Rejected,
+					Some(ProofReason::RecordingLength),
+					None,
+				),
+				crate::l10n::L10n::new(&[]).proof_reason_recording_length(),
+				"reward",
+			),
+			(
+				outcome(
+					AttemptStatus::PendingReview,
+					Some(ProofReason::PayoutReview),
+					None,
+				),
+				"Bigger rewards get a quick look from a person before they're sent.",
+				"Not accepted",
+			),
+			(
+				outcome(AttemptStatus::Verified, None, Some(NoReward::AllTaken)),
+				"Every reward for this action has been claimed",
+				"wallet",
+			),
+		] {
+			let (mut ui, _) = screen(Phase::Finished(outcome));
+			ui.resize(390.0, 1600.0).unwrap();
+			ui.pump();
+			assert!(ui.tree().contains(words), "{words}: {}", ui.tree());
+			assert!(!ui.tree().contains(never), "{never}");
+		}
+	}
+
+	#[test]
+	fn a_win_is_shown_with_the_result() {
+		let client = QueryClient::new();
+		client.set_query_data(
+			&query_scope::<ListMyPayouts>(),
+			ListMyPayouts {}.into(),
+			vec![PayoutRow {
+				id: "payout".into(),
+				action_title: "Visit the market".into(),
+				amount_label: "5 USDC".into(),
+				status: PayoutStatus::OnItsWay,
+				attempt_id: Some("attempt".into()),
+				link_wallet_by: None,
+			}],
+		);
+		let shown = |status| {
+			let phase = Phase::Finished(AttemptOutcome {
+				status,
+				next_requirement_id: None,
+				reason: None,
+				no_reward: None,
+			});
+			let store = crate::state::Store::default();
+			let (mut ui, _) = render_capture(&store, &client, phase, "photo", None, None);
+			ui.resize(390.0, 1600.0).unwrap();
+			ui.pump();
+			ui.tree().contains("5 USDC")
+		};
+		assert!(shown(AttemptStatus::Verified));
+		assert!(!shown(AttemptStatus::PendingReview));
 	}
 
 	#[test]

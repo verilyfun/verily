@@ -22,6 +22,7 @@ use verily_api::ActionCard;
 use verily_api::ActionDetail;
 use verily_api::ActionFilter;
 use verily_api::ActionMapPin;
+use verily_api::AttemptStatus;
 use verily_api::CATALOGUE_PAGE;
 use verily_api::DraftInput;
 use verily_api::DraftRow;
@@ -34,6 +35,7 @@ use verily_api::PhoneMotion;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
 use verily_api::PublishOutcome;
+use verily_api::WinLimit;
 use verily_rewards::Rewards;
 use verily_rewards::RewardsError;
 use verily_rewards::ops::into_rpc;
@@ -52,7 +54,9 @@ use verily_shared::RewardPoolStatus;
 use verily_shared::RewardSummary;
 use verily_verification::model_input;
 
+use super::Backend;
 use super::amount_label;
+use super::attempts::is_finished;
 use super::backend;
 use super::db;
 use super::external::confirming_app;
@@ -61,11 +65,13 @@ use super::moderation::is_action_safety_held;
 use super::moderation::require_not_held;
 use super::name;
 use super::parse_id;
+use super::progress;
 use super::proof_kind;
 use super::require_active;
 use super::requirements;
 use crate::schema::Account;
 use crate::schema::ActionPlace;
+use crate::schema::Attempt;
 use crate::schema::NewActionPlace;
 use crate::schema::search_point;
 
@@ -286,17 +292,9 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	if held {
 		availability = ActionAvailability::Held;
 	} else if availability == ActionAvailability::Open
-		&& requirements
-			.iter()
-			.any(|rule| rule.kind == ActionRequirementKind::ExternalApp)
+		&& !can_confirm(cx.db(), &action, &requirements).await?
 	{
-		match confirming_app(cx.db(), &action, &requirements).await {
-			Ok(_) => {}
-			Err(error) if error.message() == "appProofUnavailable" => {
-				availability = ActionAvailability::AppUnavailable;
-			}
-			Err(error) => return Err(error),
-		}
+		availability = ActionAvailability::AppUnavailable;
 	}
 	let uptake = if is_creator {
 		let counts = uptake::counts(cx.db(), viewer, [action.id]).await?;
@@ -304,6 +302,19 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	} else {
 		None
 	};
+	let mine = progress::current_attempt(cx.db(), viewer, &action, now).await?;
+	let proofs = proof_needs(cx.db(), backend, mine.as_ref(), &requirements, now).await?;
+	let mine = match &mine {
+		Some(attempt) => Some(progress::attempt_row(cx.db(), attempt, Some(&action)).await?),
+		None => None,
+	};
+	let again_at = mine
+		.as_ref()
+		.filter(|mine| mine.status != AttemptStatus::CollectingEvidence)
+		// Nobody knows when it can be done again while it can't be done now.
+		.filter(|_| availability == ActionAvailability::Open)
+		.and_then(|_| progress::next_period(&action, now))
+		.map(|again| again.to_rfc3339());
 	Ok(ActionDetail {
 		id: action.id.to_string(),
 		title: action.title.clone(),
@@ -314,35 +325,76 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 			.map(|place| place.place_name.clone())
 			.unwrap_or_default(),
 		radius_meters: place.as_ref().map_or(0, |place| place.radius_meters),
-		proofs: requirements
-			.iter()
-			.map(|requirement| {
-				let kind = proof_kind(requirement.kind);
-				ProofNeed {
-					id: requirement.id.to_string(),
-					kind,
-					title: requirement.title.clone(),
-					live: kind.needs_live_capture(),
-					// Only the creator's words to people. What the proof is
-					// checked against never leaves the server.
-					instructions: Some(requirement.instructions.trim())
-						.filter(|text| !text.is_empty())
-						.map(ToOwned::to_owned),
-				}
-			})
-			.collect(),
+		proofs,
 		reward_label: reward_label(offered),
 		rewarded,
 		funded,
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
 		payouts_remaining: offered.map(|reward| reward.payouts_remaining),
+		win_limit: offered.map(|reward| WinLimit {
+			won: reward.my_wins,
+			most: reward.max_wins_per_account,
+		}),
 		viewer_is_creator: is_creator,
 		availability: Some(availability),
 		opens_at: schedule.opens_at,
 		closes_at: schedule.closes_at,
 		recurrence: Some(schedule.recurrence),
 		uptake,
+		mine,
+		again_at,
 	})
+}
+
+/// Whether the partner App that has to confirm this action can, if it needs one.
+pub(super) async fn can_confirm(
+	connection: &impl Read,
+	action: &ActionRow,
+	requirements: &[ActionRequirementView],
+) -> rpc::Result<bool> {
+	if !requirements
+		.iter()
+		.any(|rule| rule.kind == ActionRequirementKind::ExternalApp)
+	{
+		return Ok(true);
+	}
+	match confirming_app(connection, action, requirements).await {
+		Ok(_) => Ok(true),
+		Err(error) if error.message() == "appProofUnavailable" => Ok(false),
+		Err(error) => Err(error),
+	}
+}
+
+/// What the action asks for, with what the server already has for `mine`.
+async fn proof_needs(
+	connection: &impl Read,
+	backend: &Backend,
+	mine: Option<&Attempt>,
+	requirements: &[ActionRequirementView],
+	now: chrono::DateTime<Utc>,
+) -> rpc::Result<Vec<ProofNeed>> {
+	let mut proofs = Vec::with_capacity(requirements.len());
+	for requirement in requirements {
+		let kind = proof_kind(requirement.kind);
+		proofs.push(ProofNeed {
+			id: requirement.id.to_string(),
+			kind,
+			title: requirement.title.clone(),
+			live: kind.needs_live_capture(),
+			// Only the creator's words to people. What the proof is
+			// checked against never leaves the server.
+			instructions: Some(requirement.instructions.trim())
+				.filter(|text| !text.is_empty())
+				.map(ToOwned::to_owned),
+			sent: match mine {
+				Some(attempt) => {
+					is_finished(connection, backend, attempt, requirement, now).await?
+				}
+				None => false,
+			},
+		});
+	}
+	Ok(proofs)
 }
 
 /// Loads one of the creator's own actions into an editable [`DraftInput`].
@@ -1075,9 +1127,14 @@ pub(super) fn accepts_proof(action: &ActionRow, now: chrono::DateTime<Utc>) -> b
 fn within_limits(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
 	action.opens_at.is_none_or(|opens| opens <= now)
 		&& action.closes_at.is_none_or(|closes| closes > now)
-		&& action
-			.max_verified_completions
-			.is_none_or(|limit| action.verified_completions < limit)
+		&& !is_full(action)
+}
+
+/// Whether it has every verified completion its creator asked for.
+pub(super) fn is_full(action: &ActionRow) -> bool {
+	action
+		.max_verified_completions
+		.is_some_and(|limit| action.verified_completions >= limit)
 }
 
 /// Whether the action can be started, or the most lasting reason it can't. A
@@ -1090,10 +1147,7 @@ fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailab
 		ActionAvailability::Draft
 	} else if action.closes_at.is_some_and(|closes| closes <= now) {
 		ActionAvailability::Closed
-	} else if action
-		.max_verified_completions
-		.is_some_and(|limit| action.verified_completions >= limit)
-	{
+	} else if is_full(action) {
 		ActionAvailability::Full
 	} else if is(ActionDefinitionStatus::Paused) {
 		ActionAvailability::Paused

@@ -97,6 +97,10 @@
   "@attemptStatusCollectingEvidence": {
     "description": "Attempt status: proof still being gathered."
   },
+  "attemptStatusUnfinished": "Not finished",
+  "@attemptStatusUnfinished": {
+    "description": "An attempt whose proof is still missing and can't be sent any more, or not right now."
+  },
   "attemptStatusVerifying": "Checking your proof",
   "@attemptStatusVerifying": {
     "description": "Attempt status: the proof is being checked."
@@ -182,6 +186,10 @@
   "rewardOutcomePoolEnded": "The reward period had ended",
   "@rewardOutcomePoolEnded": {
     "description": "Shown when the escrow's payout period closed before this completion."
+  },
+  "rewardOutcomeOther": "This attempt didn't win a reward",
+  "@rewardOutcomeOther": {
+    "description": "Shown on a verified attempt that won nothing for a reason this version of the app doesn't know."
   },
   "@@x-section-create-editor": "Action editor: authoring, requirements, place picker, venue codes, reward terms, funding.",
   "editorVerifierPromptInvalid": "Describe what to check in 10 to 2,000 characters.",
@@ -2356,6 +2364,10 @@
   "@actionProofStateWorking": {
     "description": "Accessible state of a step being captured or sent."
   },
+  "actionProofStateSent": "Sent",
+  "@actionProofStateSent": {
+    "description": "Accessible state of a step whose proof the server has."
+  },
   "actionProofStateAccepted": "Done",
   "@actionProofStateAccepted": {
     "description": "Accessible state of a step whose proof was accepted."
@@ -2625,6 +2637,16 @@
   "actionOpensAt": "Opens {date}",
   "@actionOpensAt": {
     "description": "When an action that isn't open yet opens. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 09:00 UTC"
+      }
+    }
+  },
+  "actionAgainAt": "You can do it again from {date}",
+  "@actionAgainAt": {
+    "description": "Instead of Start, once someone finished today's attempt at a daily action. date is actionDateTime.",
     "placeholders": {
       "date": {
         "type": "String",
@@ -4443,6 +4465,10 @@
   "@meAttemptUnknownAction": {
     "description": "Stands in for an attempt's action title when the action is no longer listed."
   },
+  "meAttemptContinue": "Carry on",
+  "@meAttemptContinue": {
+    "description": "Opens the action of an attempt that isn't finished."
+  },
   "meAttemptStarted": "Started {date}",
   "@meAttemptStarted": {
     "description": "When an attempt began.",
@@ -4668,26 +4694,11 @@
   "@reviewKindExternalApp": {
     "description": "Kind of proof."
   },
-  "reviewKindWithDuration": "{kind} · {seconds, plural, =1{1 second} other{{seconds} seconds}}",
-  "@reviewKindWithDuration": {
-    "description": "A kind of proof with its length.",
+  "reviewSent": "Sent {date}",
+  "@reviewSent": {
+    "description": "When a proof reached Verily, for its reviewer.",
     "placeholders": {
-      "kind": {
-        "type": "String"
-      },
-      "seconds": {
-        "type": "int"
-      }
-    }
-  },
-  "reviewTimes": "Captured {captured} · sent {submitted}",
-  "@reviewTimes": {
-    "description": "When the proof was captured and sent.",
-    "placeholders": {
-      "captured": {
-        "type": "String"
-      },
-      "submitted": {
+      "date": {
         "type": "String"
       }
     }
@@ -4701,14 +4712,11 @@
       }
     }
   },
-  "reviewPayout": "Pays {amount}, above the {threshold} review threshold",
+  "reviewPayout": "Pays {amount}",
   "@reviewPayout": {
-    "description": "Why a valuable payout waits for a person.",
+    "description": "What someone gets when a reviewer accepts their proof.",
     "placeholders": {
       "amount": {
-        "type": "String"
-      },
-      "threshold": {
         "type": "String"
       }
     }
@@ -7908,6 +7916,18 @@
   "@proofReasonPhoneClock": {
     "description": "Public reason phone_clock."
   },
+  "proofReasonWrongPlace": "Your phone put you outside this action's area.",
+  "@proofReasonWrongPlace": {
+    "description": "Why a finished attempt wasn't accepted. There is no other try."
+  },
+  "proofReasonLocationUnclear": "Your location wasn't clear enough to check.",
+  "@proofReasonLocationUnclear": {
+    "description": "Why a finished attempt wasn't accepted. There is no other try."
+  },
+  "proofReasonClockWrong": "Your phone's clock didn't match the time.",
+  "@proofReasonClockWrong": {
+    "description": "Why a finished attempt wasn't accepted. There is no other try."
+  },
   "proofReasonRecordingLength": "The recording was too short or too long for this action.",
   "@proofReasonRecordingLength": {
     "description": "Public reason recording_length."
@@ -7920,19 +7940,19 @@
   "@proofReasonChallengeWordTooEarly": {
     "description": "Public reason challenge_word_too_early."
   },
-  "proofReasonChallengeWordNotHeard": "We couldn't hear your word. Say it clearly and record again.",
+  "proofReasonChallengeWordNotHeard": "We couldn't hear the word you were asked to say.",
   "@proofReasonChallengeWordNotHeard": {
     "description": "Public reason challenge_word_not_heard."
   },
-  "proofReasonCodeNotMatched": "That code isn't this place's code. Scan the one shown here.",
+  "proofReasonCodeNotMatched": "That code wasn't this place's code.",
   "@proofReasonCodeNotMatched": {
     "description": "Public reason code_not_matched."
   },
-  "proofReasonMotionNotMatched": "The movement didn't match what this action asks for. Try again.",
+  "proofReasonMotionNotMatched": "The movement didn't match what this action asks for.",
   "@proofReasonMotionNotMatched": {
     "description": "Public reason motion_not_matched."
   },
-  "proofReasonCaptureNotVerified": "Your phone couldn't vouch for this capture. Record it again in Verily.",
+  "proofReasonCaptureNotVerified": "Your phone couldn't vouch for this capture.",
   "@proofReasonCaptureNotVerified": {
     "description": "Public reason capture_not_verified."
   },

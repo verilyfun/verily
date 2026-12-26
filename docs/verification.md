@@ -602,6 +602,15 @@ public codes in [`verily_verification::reasons`](../verily_verification/src/reas
 views map every internal code, including any reason an App sent, onto that
 set.
 
+**What the person is told.** The action's page, the page after the last proof,
+and Me all show a person's own attempt the same way
+(`verily_backend/src/serve/progress.rs`): which proof is sent, and one reason
+from a short list (`ProofReason`) once it's refused. That is the first required
+proof that wasn't accepted. Proof that waits for a person gives a reason only
+when it's the size of the reward, because any other would say what the server
+looks out for. A reviewer's note is never shown. A daily action also says when
+it can be done again, which is midnight in the action's own time zone.
+
 ### Local checks replayed on the server
 
 A video, photo, or audio requirement can carry a **local check**: something a

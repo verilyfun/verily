@@ -24,8 +24,10 @@ use verily_api::AttemptStatus;
 use verily_api::PayoutStatus;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
+use verily_api::ProofReason;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
+use verily_app::ops::CanReview;
 use verily_app::ops::CompleteAttempt;
 use verily_app::ops::CreateWalletLinkChallenge;
 use verily_app::ops::GetAction;
@@ -180,6 +182,17 @@ fn review(id: &str, accept: bool, note: &str) -> ReviewAttempt {
 
 async fn status(world: &World, who: &Person) -> AttemptStatus {
 	world.call(&who.identity, ListMyAttempts {}).await.unwrap()[0].status
+}
+
+#[tokio::test]
+async fn only_a_reviewer_is_told_about_the_queue() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	assert!(!world.call(&ada.identity, CanReview {}).await.unwrap());
+	assert!(world.call(&rex.identity, CanReview {}).await.unwrap());
+	assert_unauthorized(world.call(&world.anonymous(), CanReview {}).await);
 }
 
 #[tokio::test]
@@ -590,11 +603,11 @@ async fn a_rejection_can_be_appealed_once_by_its_participant() {
 		)
 		.await
 		.unwrap();
-	assert_eq!(status(&world, &ada).await, AttemptStatus::Rejected);
-	assert_eq!(
-		world.call(&ada.identity, ListMyAttempts {}).await.unwrap()[0].appeal,
-		AppealStatus::Available
-	);
+	let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+	assert_eq!(mine[0].status, AttemptStatus::Rejected);
+	assert_eq!(mine[0].appeal, AppealStatus::Available);
+	// The reviewer's own note stays with the reviewers.
+	assert_eq!(mine[0].reason, Some(ProofReason::NotShown));
 	assert!(
 		world
 			.call(&ada.identity, ListMyPayouts {})
@@ -713,6 +726,8 @@ async fn a_person_accepting_valuable_proof_leaves_only_the_wallet_to_link() {
 	assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
 	let payouts = world.call(&ada.identity, ListMyPayouts {}).await.unwrap();
 	assert_eq!(payouts[0].status, PayoutStatus::AwaitingWallet);
+	let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+	assert_eq!(payouts[0].attempt_id.as_ref(), Some(&mine[0].id));
 	assert_eq!(sweep(&world).await, 0);
 	let wallet = link(&world, &ada, 7).await;
 	let row = RewardPayoutRow::query()
@@ -730,6 +745,77 @@ async fn a_person_accepting_valuable_proof_leaves_only_the_wallet_to_link() {
 	assert_eq!(retry.status, "releasing");
 	assert_eq!(retry.payout_index, row.payout_index);
 	assert_eq!(retry.person_accepted_by, row.person_accepted_by);
+}
+
+#[tokio::test]
+async fn a_reviewer_sees_when_proof_arrived_and_what_it_would_pay() {
+	let world = reviewed_world().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let before = chrono::Utc::now();
+	pending_attempt(&world, &ada, "Westminster").await;
+	let after = chrono::Utc::now();
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	for proof in queue {
+		let sent = proof.submitted_at.unwrap();
+		let sent = sent.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+		let slack = chrono::Duration::milliseconds(1);
+		assert!(before - slack <= sent && sent <= after + slack, "{sent}");
+		assert_eq!(proof.pays.as_deref(), Some("2 USDC"));
+	}
+
+	// Others took every payout meanwhile, so accepting it pays nothing.
+	let db = world.db.system("empty a pool in a test");
+	for mut pool in RewardPoolRow::query().all(&db).await.unwrap() {
+		pool.payouts_reserved = pool.max_payouts;
+		pool.save(&db).await.unwrap();
+	}
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	assert!(queue.iter().all(|proof| proof.pays.is_none()));
+}
+
+#[tokio::test]
+async fn proof_shows_no_amount_once_others_took_every_completion() {
+	let world = reviewed_world().await;
+	let ada = world.person("ada@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let first = pending_attempt(&world, &moe, "book market").await;
+	let second = pending_attempt(&world, &ada, "book market").await;
+	let db = world.db.system("limit an action in a test");
+	let attempt = Id::<Attempt>::from_uuid(first.parse().unwrap());
+	let attempt = Attempt::get(&db, attempt).await.unwrap();
+	let mut action = ActionRow::get(&db, attempt.action_id).await.unwrap();
+	action.max_verified_completions = Some(action.verified_completions + 1);
+	action.save(&db).await.unwrap();
+
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	let amounts = queue.iter().map(|proof| proof.pays.as_deref());
+	assert!(amounts.eq([Some("1 USDC"); 2]));
+	let proof = Evidence::query()
+		.filter(|row| row.attempt_id.eq(attempt.id))
+		.one(&db)
+		.await
+		.unwrap();
+	let accept = review(&proof.id.to_string(), true, "Heard the word.");
+	world.call(&rex.identity, accept).await.unwrap();
+	assert_eq!(status(&world, &moe).await, AttemptStatus::Verified);
+
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 1);
+	assert_eq!(queue[0].pays, None);
+	// Accepting it pays nothing, as the queue says.
+	let accept = review(&queue[0].id, true, "Heard the word.");
+	world.call(&rex.identity, accept).await.unwrap();
+	assert_eq!(status(&world, &ada).await, AttemptStatus::CapacityReached);
+	let paid = RewardPayoutRow::query().all(&db).await.unwrap();
+	assert_eq!(paid.len(), 1);
+	assert_ne!(paid[0].attempt_id.to_string(), second);
 }
 
 #[tokio::test]
@@ -760,6 +846,14 @@ async fn a_large_payout_goes_to_another_reviewer_when_the_first_one_leaves() {
 	assert_eq!(sweep(&world).await, 1);
 	let held = RewardPayoutRow::get(&db, before.id).await.unwrap();
 	assert_eq!(held.status, "heldForReview");
+	// It took the last completion itself, so it's still paid.
+	let mut action = ActionRow::query()
+		.filter(|row| row.verified_completions.eq(1))
+		.one(&db)
+		.await
+		.unwrap();
+	action.max_verified_completions = Some(1);
+	action.save(&db).await.unwrap();
 
 	// Its winner can't accept it, nor can someone without the role.
 	world.grant_reviewer(&ada).await;
@@ -778,6 +872,7 @@ async fn a_large_payout_goes_to_another_reviewer_when_the_first_one_leaves() {
 	for proof in &queue {
 		assert!(proof.accept_only);
 		assert_eq!(proof.reason, "payout_review");
+		assert_eq!(proof.pays.as_deref(), Some("2 USDC"));
 	}
 	assert!(queue.iter().any(|proof| proof.media_review_url.is_some()));
 	assert_forbidden(

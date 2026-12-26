@@ -1,0 +1,662 @@
+//! How a person's own attempt stands, in the same words wherever it is shown:
+//! on the action's page, right after the last proof, and in Me.
+
+use leptoskit::component;
+use leptoskit::prelude::Element;
+use leptoskit::prelude::Fragment;
+use leptoskit::prelude::Get;
+use leptoskit::prelude::Set;
+use leptoskit::prelude::Show;
+use leptoskit::prelude::View;
+use leptoskit::query::MutationScope;
+use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::use_query_with;
+use leptoskit::rpc::FnError;
+use leptoskit::rpc::client::Args;
+use leptoskit::rpc::client::mutation_scope;
+use leptoskit::rpc::client::query_scope;
+use verily_ink::sketches;
+
+use crate::availability;
+use crate::chrome;
+use crate::l10n::L10n;
+use crate::l10n::use_l10n;
+use crate::model::AppealReceipt;
+use crate::model::AppealStatus;
+use crate::model::AttemptRow;
+use crate::model::AttemptStatus;
+use crate::model::NoReward;
+use crate::model::PayoutRow;
+use crate::model::PayoutStatus;
+use crate::model::ProofReason;
+use crate::ops::GetAction;
+use crate::ops::ListMyAttempts;
+use crate::ops::ListMyPayouts;
+use crate::ops::SubmitAppeal;
+use crate::routes::Navigation;
+use crate::routes::Route;
+use crate::state::mutation;
+use crate::state::remember;
+use crate::theme;
+use crate::theme::Role;
+
+/// `3 January, 09:00 UTC`, or nothing without a date.
+pub(crate) fn dated(instant: Option<&str>, l10n: &L10n) -> Option<String> {
+	instant.and_then(|at| availability::words(at, availability::now(), l10n))
+}
+
+/// Where an attempt stands and why. A verified one gets the stamp; one with a
+/// person says so in violet; an appeal, when the server allows it, is made
+/// right here.
+pub(crate) fn standing(row: &AttemptRow, seed: i64) -> Fragment {
+	let l10n = use_l10n();
+	let status = match row.status {
+		AttemptStatus::Verified => View()
+			.class(theme::ROW)
+			.child(
+				View()
+					.class("-rotate-[8deg]")
+					.child(sketches::stamp(72.0, seed + 1)),
+			)
+			.child(chrome::Label(l10n.attempt_status_verified())),
+		AttemptStatus::PendingReview => {
+			chrome::Chip(Role::Review, l10n.attempt_status_pending_review(), seed + 1)
+		}
+		AttemptStatus::CollectingEvidence | AttemptStatus::Verifying => chrome::ProofRow::builder()
+			.text(if row.status == AttemptStatus::Verifying {
+				l10n.attempt_status_verifying()
+			} else if row.can_continue {
+				l10n.attempt_status_collecting_evidence()
+			} else {
+				l10n.attempt_status_unfinished()
+			})
+			.outcome(chrome::Outcome::Open)
+			.seed(seed + 1)
+			.build(),
+		AttemptStatus::Rejected => chrome::Label(l10n.attempt_status_rejected()),
+		AttemptStatus::CapacityReached => chrome::Label(l10n.attempt_status_capacity_reached()),
+	};
+	let appeal = match row.appeal {
+		AppealStatus::Available => Some(AppealForm(row.id.clone())),
+		AppealStatus::Pending => Some(chrome::Chip(
+			Role::Review,
+			l10n.me_appeal_pending(),
+			seed + 5,
+		)),
+		AppealStatus::Accepted => Some(chrome::Muted(l10n.me_appeal_accepted())),
+		AppealStatus::Rejected => Some(chrome::Muted(l10n.action_appeal_rejected())),
+		AppealStatus::Unavailable => None,
+	};
+	Fragment::new()
+		.with(status)
+		.with(why(row.status, row.reason, row.no_reward, &l10n).map(chrome::Body))
+		.with(appeal)
+}
+
+/// Why proof wasn't accepted, waits for a person, or won nothing.
+pub(crate) fn why(
+	status: AttemptStatus,
+	reason: Option<ProofReason>,
+	no_reward: Option<NoReward>,
+	l10n: &L10n,
+) -> Option<&'static str> {
+	match status {
+		AttemptStatus::Rejected => Some(match reason {
+			Some(ProofReason::NotShown) => l10n.proof_reason_not_accepted(),
+			Some(ProofReason::RecordingLength) => l10n.proof_reason_recording_length(),
+			Some(ProofReason::WordNotHeard) => l10n.proof_reason_challenge_word_not_heard(),
+			Some(ProofReason::OutsideArea) => l10n.proof_reason_wrong_place(),
+			Some(ProofReason::LocationUnclear) => l10n.proof_reason_location_unclear(),
+			Some(ProofReason::PhoneClock) => l10n.proof_reason_clock_wrong(),
+			Some(ProofReason::WrongCode) => l10n.proof_reason_code_not_matched(),
+			Some(ProofReason::MovementNotMatched) => l10n.proof_reason_motion_not_matched(),
+			Some(ProofReason::CaptureNotVerified) => l10n.proof_reason_capture_not_verified(),
+			Some(ProofReason::AppNotConfirmed) => l10n.proof_reason_app_not_confirmed(),
+			Some(ProofReason::AppNoAnswer) => l10n.proof_reason_app_no_answer(),
+			Some(ProofReason::PayoutReview | ProofReason::Other) | None => {
+				l10n.action_rejected_body()
+			}
+		}),
+		AttemptStatus::PendingReview if reason == Some(ProofReason::PayoutReview) => {
+			Some(l10n.proof_reason_payout_review())
+		}
+		AttemptStatus::Verified => no_reward.map(|reason| match reason {
+			NoReward::AllTaken => l10n.reward_outcome_pool_empty(),
+			NoReward::AccountLimit => l10n.reward_outcome_account_limit(),
+			NoReward::Ended => l10n.reward_outcome_pool_ended(),
+			NoReward::Other => l10n.reward_outcome_other(),
+		}),
+		_ => None,
+	}
+}
+
+/// How a payout stands. The words already include the amount.
+pub(crate) fn payout(row: &PayoutRow, seed: i64) -> Fragment {
+	let l10n = use_l10n();
+	let amount = &row.amount_label;
+	let status = match row.status {
+		PayoutStatus::AwaitingWallet => l10n.payout_awaiting_wallet(amount),
+		PayoutStatus::OnItsWay => l10n.payout_on_its_way(amount),
+		PayoutStatus::Released => l10n.payout_released(amount),
+		PayoutStatus::HeldForReview => l10n.payout_held_for_review(amount),
+		PayoutStatus::Failed => l10n.payout_failed(amount),
+		PayoutStatus::Expired => l10n.payout_expired(amount),
+	};
+	let status = match row.status {
+		PayoutStatus::HeldForReview => chrome::Chip(Role::Review, status, seed + 2),
+		PayoutStatus::Released => chrome::Chip(Role::Reward, status, seed + 2),
+		_ => chrome::Body(status),
+	};
+	// Nobody pays it after that.
+	let link_by = dated(row.link_wallet_by.as_deref(), &l10n)
+		.map(|date| chrome::Body(l10n.me_payout_payable_until(&date)));
+	Fragment::new().with(status).with(link_by)
+}
+
+/// The payout that a verified attempt won, if it won one. The list may date
+/// from before the attempt was verified, so this always asks for a new one.
+pub(crate) fn won(attempt_id: &str) -> Option<PayoutRow> {
+	let args = Args::new(ListMyPayouts {});
+	let options = QueryObserverOptions::new().with_stale_time(std::time::Duration::ZERO);
+	let payouts = use_query_with(
+		query_scope::<ListMyPayouts>(),
+		move || args.clone(),
+		options,
+	);
+	payouts
+		.data()?
+		.into_iter()
+		.find(|row| row.attempt_id.as_deref() == Some(attempt_id))
+}
+
+/// The person's finished attempt on the action's own page.
+#[component]
+pub(crate) fn Finished(row: AttemptRow, navigation: Navigation) -> Element {
+	let l10n = use_l10n();
+	let seed = chrome::seed_for(&row.id);
+	let next = match row.status {
+		AttemptStatus::Verifying => Some(l10n.action_checking_body()),
+		AttemptStatus::PendingReview => Some(l10n.action_review_body()),
+		_ => None,
+	};
+	let payout = (row.status == AttemptStatus::Verified)
+		.then(|| won(&row.id))
+		.flatten();
+	let wallet = payout
+		.as_ref()
+		.is_some_and(|payout| payout.status == PayoutStatus::AwaitingWallet)
+		.then(|| {
+			chrome::Quiet::builder()
+				.label(l10n.action_add_wallet())
+				.on_press(move || navigation.navigate(Route::Me))
+				.seed(seed + 9)
+				.build()
+		});
+	chrome::Card(
+		seed,
+		Fragment::new()
+			.with(chrome::Title(l10n.action_your_proof()))
+			.with(standing(&row, seed))
+			.with(next.map(chrome::Muted))
+			.with(payout.map(|payout| self::payout(&payout, seed)))
+			.with(wallet),
+	)
+	.test_id("own-attempt")
+}
+
+/// Contest one decision: the reason stays on this attempt.
+#[component]
+fn AppealForm(attempt_id: String) -> Element {
+	appeal_form(attempt_id, mutation_scope::<SubmitAppeal>())
+}
+
+fn appeal_form(
+	attempt_id: String,
+	scope: MutationScope<SubmitAppeal, AppealReceipt, FnError>,
+) -> Element {
+	let l10n = use_l10n();
+	let key = format!("me.appeal.{attempt_id}");
+	let reason = remember(&format!("{key}.reason"), String::new);
+	let open = remember(&format!("{key}.open"), || false);
+	let sent = remember(&format!("{key}.sent"), || false);
+	let submit = mutation(
+		&format!("{key}.submit"),
+		scope.with_on_success_async(move |args| async move {
+			sent.set(true);
+			open.set(false);
+			reason.set(String::new());
+			let client = args.client;
+			client.invalidate_scope(&query_scope::<GetAction>()).await;
+			client
+				.invalidate_scope(&query_scope::<ListMyAttempts>())
+				.await;
+		}),
+	);
+	if sent.get() {
+		return chrome::Chip(Role::Review, l10n.me_appeal_pending(), 209);
+	}
+	if !open.get() {
+		return View()
+			.class(theme::STACK)
+			.child(chrome::Body(l10n.action_appeal_invite()))
+			.child(
+				chrome::Quiet::builder()
+					.label(l10n.me_appeal())
+					.seed(201)
+					.on_press(move || open.set(true))
+					.build(),
+			);
+	}
+	let pending = submit.is_pending();
+	let disabled = pending || !crate::model::valid_appeal_reason(&reason.get());
+	View()
+		.class(theme::STACK)
+		.child(chrome::Title(l10n.me_appeal_title()))
+		.child(chrome::Muted(l10n.me_appeal_body()))
+		.child(
+			chrome::Field::builder()
+				.label(l10n.me_appeal_reason_label())
+				.placeholder(l10n.me_appeal_reason_hint())
+				.value(reason.get())
+				.seed(205)
+				.disabled(pending)
+				.on_change(move |next: &str| {
+					if !submit.is_pending() {
+						reason.set(next.to_owned());
+					}
+				})
+				.build(),
+		)
+		.child(chrome::Muted(l10n.me_appeal_reason_helper()))
+		.child(
+			View()
+				.class(theme::STACK)
+				.child(
+					chrome::Primary::builder()
+						.label(l10n.me_appeal_send())
+						.seed(207)
+						.disabled(disabled)
+						.on_press(move || {
+							if submit.is_pending()
+								|| !crate::model::valid_appeal_reason(&reason.get())
+							{
+								return;
+							}
+							submit.mutate(SubmitAppeal {
+								attempt_id: attempt_id.clone(),
+								reason: reason.get().trim().to_owned(),
+							});
+						})
+						.build(),
+				)
+				.child(
+					chrome::Quiet::builder()
+						.label(l10n.me_appeal_cancel())
+						.seed(211)
+						.disabled(pending)
+						.on_press(move || open.set(false))
+						.build(),
+				),
+		)
+		.child(Show(
+			move || submit.is_error(),
+			move || chrome::Body(l10n.me_appeal_failed()),
+		))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::partner_test::{button, tester};
+	use leptoskit::query::use_query_client;
+	use leptoskit_testing::{Finder, WidgetTester};
+	use std::sync::{Arc, Mutex};
+
+	fn row() -> AttemptRow {
+		AttemptRow {
+			id: "private-attempt-id".into(),
+			action_title: "Visit the market".into(),
+			status: AttemptStatus::Rejected,
+			appeal: AppealStatus::Unavailable,
+			action_id: None,
+			started_at: None,
+			reason: None,
+			no_reward: None,
+			can_continue: false,
+		}
+	}
+
+	fn settle(tester: &mut WidgetTester, text: &str) {
+		let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+		loop {
+			crate::test_runtime::settle();
+			tester.pump();
+			if !tester.find_all(&Finder::text(text)).is_empty() {
+				tester.pump();
+				return;
+			}
+			assert!(
+				std::time::Instant::now() < until,
+				"waiting for {text}: {}",
+				tester.tree()
+			);
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+	}
+
+	#[test]
+	fn a_finished_attempt_says_why() {
+		let l10n = L10n::new(&[]);
+		let rejected = |reason| (AttemptStatus::Rejected, Some(reason), None);
+		let verified = |reason| (AttemptStatus::Verified, None, Some(reason));
+		for ((status, reason, no_reward), words) in [
+			(
+				rejected(ProofReason::WordNotHeard),
+				"We couldn't hear the word you were asked to say.",
+			),
+			(
+				rejected(ProofReason::OutsideArea),
+				"Your phone put you outside this action's area.",
+			),
+			(rejected(ProofReason::Other), l10n.action_rejected_body()),
+			(
+				verified(NoReward::AllTaken),
+				l10n.reward_outcome_pool_empty(),
+			),
+			(
+				verified(NoReward::AccountLimit),
+				l10n.reward_outcome_account_limit(),
+			),
+			(verified(NoReward::Ended), l10n.reward_outcome_pool_ended()),
+			(
+				verified(NoReward::Other),
+				"This attempt didn't win a reward",
+			),
+			(
+				(
+					AttemptStatus::PendingReview,
+					Some(ProofReason::PayoutReview),
+					None,
+				),
+				l10n.proof_reason_payout_review(),
+			),
+		] {
+			let row = AttemptRow {
+				status,
+				reason,
+				no_reward,
+				..row()
+			};
+			let shown = tester(move || View().children(standing(&row, 3)));
+			assert!(shown.find(&Finder::text(words)).is_ok(), "{words}");
+		}
+	}
+
+	/// An older app must still read what a newer server says.
+	#[test]
+	fn a_reason_this_app_does_not_know_still_leaves_the_attempt_readable() {
+		let mut sent = serde_json::to_value(row()).unwrap();
+		sent["reason"] = "from_a_later_server".into();
+		sent["no_reward"] = "from_a_later_server".into();
+		let read: AttemptRow = serde_json::from_value(sent).unwrap();
+		assert_eq!(read.reason, Some(ProofReason::Other));
+		assert_eq!(read.no_reward, Some(NoReward::Other));
+	}
+
+	/// The words behind a rejection never ask for another try, because the
+	/// attempt is over.
+	#[test]
+	fn no_reason_asks_for_another_try() {
+		let l10n = L10n::new(&[]);
+		for reason in [
+			ProofReason::NotShown,
+			ProofReason::RecordingLength,
+			ProofReason::WordNotHeard,
+			ProofReason::OutsideArea,
+			ProofReason::LocationUnclear,
+			ProofReason::PhoneClock,
+			ProofReason::WrongCode,
+			ProofReason::MovementNotMatched,
+			ProofReason::CaptureNotVerified,
+			ProofReason::AppNotConfirmed,
+			ProofReason::AppNoAnswer,
+			ProofReason::Other,
+		] {
+			let words = why(AttemptStatus::Rejected, Some(reason), None, &l10n).unwrap();
+			assert!(!words.contains("again"), "{words}");
+		}
+	}
+
+	#[test]
+	fn a_finished_attempt_says_what_it_won_and_how_to_get_it() {
+		let navigation = Navigation::new(Route::Do);
+		let moved = navigation.clone();
+		let row = AttemptRow {
+			status: AttemptStatus::Verified,
+			..row()
+		};
+		let mut ui = tester(move || {
+			let mine = PayoutRow {
+				id: "payout".into(),
+				action_title: "Visit the market".into(),
+				amount_label: "5 USDC".into(),
+				status: PayoutStatus::AwaitingWallet,
+				attempt_id: Some("private-attempt-id".into()),
+				link_wallet_by: None,
+			};
+			let other = PayoutRow {
+				amount_label: "7 USDC".into(),
+				attempt_id: Some("another".into()),
+				..mine.clone()
+			};
+			use_query_client().set_query_data(
+				&query_scope::<ListMyPayouts>(),
+				ListMyPayouts {}.into(),
+				vec![other, mine],
+			);
+			Finished(row.clone(), navigation.clone())
+		});
+		assert!(
+			ui.find(&Finder::text("Add a wallet to receive 5 USDC"))
+				.is_ok()
+		);
+		assert!(!ui.tree().contains("7 USDC"));
+		assert!(!ui.tree().contains("private-attempt-id"));
+		ui.tap(&button("Add a wallet")).unwrap();
+		assert_eq!(moved.current(), Route::Me);
+	}
+
+	#[test]
+	fn a_payout_says_until_when_a_wallet_can_be_linked() {
+		let won = |link_wallet_by: Option<&str>| PayoutRow {
+			id: "payout".into(),
+			action_title: "Visit the market".into(),
+			amount_label: "5 USDC".into(),
+			status: PayoutStatus::AwaitingWallet,
+			attempt_id: None,
+			link_wallet_by: link_wallet_by.map(ToOwned::to_owned),
+		};
+		let waiting = won(Some("2026-01-03T09:00:00Z"));
+		let shown = tester(move || View().children(payout(&waiting, 3)));
+		assert!(shown.tree().contains("Link a wallet by 3 January"));
+		let without = won(None);
+		let shown = tester(move || View().children(payout(&without, 3)));
+		assert!(!shown.tree().contains("Link a wallet by"));
+	}
+
+	#[test]
+	fn drafts_belong_to_their_attempt_and_submit_uses_the_selected_id() {
+		let active = Arc::new(Mutex::new("first".to_owned()));
+		let selected = active.clone();
+		let submitted = Arc::new(Mutex::new(Vec::new()));
+		let requests = submitted.clone();
+		let scope = MutationScope::new(move |input: SubmitAppeal| {
+			requests
+				.lock()
+				.unwrap()
+				.push((input.attempt_id, input.reason));
+			std::future::ready(Ok(AppealReceipt {
+				id: "stored".into(),
+			}))
+		});
+		let mut tester =
+			tester(move || appeal_form(selected.lock().unwrap().clone(), scope.clone()));
+		tester.tap(&button("Appeal")).unwrap();
+		tester.pump();
+		tester
+			.enter_text(&Finder::label("What should they know?"), "First draft")
+			.unwrap();
+		tester.pump();
+		tester.tap(&button("Cancel")).unwrap();
+		tester.pump();
+		assert!(
+			tester
+				.find_all(&Finder::label("What should they know?"))
+				.is_empty()
+		);
+		tester.tap(&button("Appeal")).unwrap();
+		tester.pump();
+		assert_eq!(
+			tester
+				.find(&Finder::label("What should they know?"))
+				.unwrap()
+				.props
+				.value
+				.as_deref(),
+			Some("First draft")
+		);
+		*active.lock().unwrap() = "second".into();
+		tester.pump();
+		tester.tap(&button("Appeal")).unwrap();
+		tester.pump();
+		assert!(tester.tree().contains("What should they know?"));
+		assert_eq!(
+			tester
+				.find(&Finder::label("What should they know?"))
+				.unwrap()
+				.props
+				.value
+				.as_deref(),
+			Some("")
+		);
+		tester
+			.enter_text(
+				&Finder::label("What should they know?"),
+				" Second explanation ",
+			)
+			.unwrap();
+		tester.pump();
+		tester.tap(&button("Send appeal")).unwrap();
+		settle(&mut tester, "Appeal sent · waiting for the creator");
+		assert_eq!(
+			*submitted.lock().unwrap(),
+			[("second".to_owned(), "Second explanation".to_owned())]
+		);
+		*active.lock().unwrap() = "first".into();
+		tester.pump();
+		assert_eq!(
+			tester
+				.find(&Finder::label("What should they know?"))
+				.unwrap()
+				.props
+				.value
+				.as_deref(),
+			Some("First draft")
+		);
+	}
+
+	#[test]
+	fn a_failed_send_keeps_the_draft_and_can_be_retried() {
+		let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+		let offline = fail.clone();
+		let scope = MutationScope::new(move |_input: SubmitAppeal| {
+			std::future::ready(if offline.load(std::sync::atomic::Ordering::SeqCst) {
+				Err(leptoskit::rpc::FnError::Server("unavailable".into()))
+			} else {
+				Ok(AppealReceipt {
+					id: "stored".into(),
+				})
+			})
+		});
+		let mut tester = tester(move || appeal_form("attempt".into(), scope.clone()));
+		tester.tap(&button("Appeal")).unwrap();
+		tester.pump();
+		tester
+			.enter_text(
+				&Finder::label("What should they know?"),
+				"Please check the ending.",
+			)
+			.unwrap();
+		tester.pump();
+		tester.tap(&button("Send appeal")).unwrap();
+		settle(
+			&mut tester,
+			"We couldn't send your appeal. Please try again.",
+		);
+		assert_eq!(
+			tester
+				.find(&Finder::label("What should they know?"))
+				.unwrap()
+				.props
+				.value
+				.as_deref(),
+			Some("Please check the ending.")
+		);
+		fail.store(false, std::sync::atomic::Ordering::SeqCst);
+		tester.tap(&button("Send appeal")).unwrap();
+		settle(&mut tester, "Appeal sent · waiting for the creator");
+		assert!(tester.find_all(&button("Send appeal")).is_empty());
+	}
+
+	#[test]
+	fn a_send_runs_where_the_screen_renders() {
+		let rendered_on = Arc::new(Mutex::new(None));
+		let callback_thread = rendered_on.clone();
+		let scope = MutationScope::new(move |_: SubmitAppeal| {
+			*callback_thread.lock().unwrap() = Some(std::thread::current().id());
+			std::future::ready(Ok::<_, leptoskit::rpc::FnError>(AppealReceipt {
+				id: "stored".into(),
+			}))
+		});
+		let mut tester = tester(move || appeal_form("attempt".into(), scope.clone()));
+		tester.tap(&button("Appeal")).unwrap();
+		tester.pump();
+		tester
+			.enter_text(&Finder::label("What should they know?"), "Please check it.")
+			.unwrap();
+		tester.pump();
+		tester.tap(&button("Send appeal")).unwrap();
+		settle(&mut tester, "Appeal sent · waiting for the creator");
+		assert_eq!(
+			*rendered_on.lock().unwrap(),
+			Some(std::thread::current().id()),
+			"the send ran on another thread while the screen rendered here"
+		);
+	}
+
+	#[test]
+	fn pending_send_disables_repeated_submission_and_cancel() {
+		let scope = MutationScope::new(|_: SubmitAppeal| {
+			std::future::pending::<Result<AppealReceipt, leptoskit::rpc::FnError>>()
+		});
+		let mut tester = tester(move || appeal_form("attempt".into(), scope.clone()));
+		tester.tap(&button("Appeal")).unwrap();
+		tester.pump();
+		tester
+			.enter_text(&Finder::label("What should they know?"), "Please check it.")
+			.unwrap();
+		tester.pump();
+		tester.tap(&button("Send appeal")).unwrap();
+		tester.pump();
+		assert!(tester.tap(&button("Send appeal")).is_err());
+		assert!(tester.tap(&button("Cancel")).is_err());
+		assert!(
+			tester
+				.enter_text(
+					&Finder::label("What should they know?"),
+					"Changed while sending"
+				)
+				.is_err()
+		);
+	}
+}

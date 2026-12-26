@@ -22,7 +22,6 @@ use leptoskit_db::Statement;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use uuid::Uuid;
-use verily_api::AppealStatus;
 use verily_api::AttemptOpened;
 use verily_api::AttemptOutcome;
 use verily_api::AttemptRow;
@@ -42,7 +41,6 @@ use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPoolRow;
 use verily_shared::ActionDefinitionStatus;
-use verily_shared::ActionRecurrence;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::ActionVerificationPolicy;
@@ -78,10 +76,11 @@ use super::measurement;
 use super::moderation::is_action_safety_held;
 use super::name;
 use super::parse_id;
+use super::progress;
+use super::progress::period_key;
 use super::require_active;
 use super::requirements;
 use crate::schema::AppAttestKeyRow;
-use crate::schema::Appeal;
 use crate::schema::Attempt;
 use crate::schema::CaptureWindowRow;
 use crate::schema::Evidence;
@@ -126,33 +125,12 @@ pub async fn list_my_attempts(cx: &rpc::QueryCx) -> rpc::Result<Vec<AttemptRow>>
 		.map_err(db)?;
 	let mut rows = Vec::with_capacity(attempts.len());
 	for attempt in attempts {
-		let appeal = Appeal::query()
-			.filter(|row| row.attempt_id.eq(attempt.id))
-			.first(cx.db())
-			.await
-			.map_err(db)?;
-		let appeal = match appeal.as_ref().map(|row| row.status.as_str()) {
-			Some("open") => AppealStatus::Pending,
-			Some("overturned") => AppealStatus::Accepted,
-			Some("upheld") => AppealStatus::Rejected,
-			None if status_of(&attempt.status) == AttemptStatus::Rejected => {
-				AppealStatus::Available
-			}
-			_ => AppealStatus::Unavailable,
-		};
-		let title = ActionRow::query()
+		let action = ActionRow::query()
 			.filter(|row| row.id.eq(attempt.action_id))
 			.first(cx.db())
 			.await
-			.map_err(db)?
-			.map(|action| action.title)
-			.unwrap_or_default();
-		rows.push(AttemptRow {
-			id: attempt.id.to_string(),
-			action_title: title,
-			status: status_of(&attempt.status),
-			appeal,
-		});
+			.map_err(db)?;
+		rows.push(progress::attempt_row(cx.db(), &attempt, action.as_ref()).await?);
 	}
 	Ok(rows)
 }
@@ -183,16 +161,7 @@ pub async fn begin_attempt(cx: &rpc::MutationCx, action_id: String) -> rpc::Resu
 		super::external::confirming_app(cx.tx(), &action, &requirements).await?;
 	}
 	let period_key = period_key(&action, now);
-	let attempt = match Attempt::query()
-		.filter(|row| {
-			row.action_id.eq(action.id)
-				& row.participant_id.eq(participant)
-				& row.period_key.eq(period_key.clone())
-		})
-		.first(cx.tx())
-		.await
-		.map_err(db)?
-	{
+	let attempt = match progress::current_attempt(cx.tx(), participant, &action, now).await? {
 		Some(attempt) => attempt,
 		None => NewAttempt {
 			action_id: action.id,
@@ -1650,14 +1619,14 @@ pub async fn complete_attempt(
 			cx.enqueue(crate::jobs::LineUpRecordings {}).await?;
 		}
 	}
+	let action = ActionRow::query()
+		.filter(|row| row.id.eq(attempt.action_id))
+		.first(cx.tx())
+		.await
+		.map_err(db)?
+		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
+	let requirements = requirements(&action)?;
 	let next_requirement_id = if status == AttemptStatus::CollectingEvidence {
-		let action = ActionRow::query()
-			.filter(|row| row.id.eq(attempt.action_id))
-			.first(cx.tx())
-			.await
-			.map_err(db)?
-			.ok_or_else(|| rpc::Error::not_found("notFound"))?;
-		let requirements = requirements(&action)?;
 		first_unfinished_required(cx.tx(), backend, &attempt, &requirements)
 			.await?
 			.map(|requirement| requirement.id.to_string())
@@ -1667,6 +1636,8 @@ pub async fn complete_attempt(
 	Ok(AttemptOutcome {
 		status,
 		next_requirement_id,
+		reason: progress::reason(cx.tx(), &attempt, &requirements).await?,
+		no_reward: progress::no_reward(&attempt),
 	})
 }
 
@@ -1829,10 +1800,7 @@ async fn settle_in_transaction(
 		.any(|decision| decision != &Some(EvidenceDecisionStatus::Accepted))
 	{
 		waiting_for(connection, backend, attempt, &requirements, appeal).await?
-	} else if action
-		.max_verified_completions
-		.is_some_and(|limit| action.verified_completions >= limit)
-	{
+	} else if super::catalogue::is_full(&action) {
 		AttemptStatus::CapacityReached
 	} else if super::review::hold_for_payout(connection, backend, attempt, &latest).await? {
 		AttemptStatus::PendingReview
@@ -1983,6 +1951,11 @@ pub(super) async fn proof_received_at(
 	Ok(latest)
 }
 
+/// Stored outcomes of an attempt that won no payout.
+pub(super) const POOL_EMPTY: &str = "pool_empty";
+pub(super) const ACCOUNT_LIMIT: &str = "account_limit";
+pub(super) const POOL_CLOSED: &str = "pool_closed";
+
 /// Reserves the payout index a verified attempt earned, in this transaction,
 /// under the pool row `verily_rewards` updates. A retry gets the same index.
 /// The store decides, under that lock, whether `proofs` arrived in time.
@@ -2016,9 +1989,9 @@ async fn reserve_reward(
 	.await
 	{
 		Ok(_) => Ok(Some("won".to_owned())),
-		Err(RewardsError::Reward(RewardProblem::PoolEnded)) => Ok(Some("pool_closed".to_owned())),
-		Err(RewardsError::Conflict("accountLimitReached")) => Ok(Some("account_limit".to_owned())),
-		Err(RewardsError::Conflict("poolEmpty")) => Ok(Some("pool_empty".to_owned())),
+		Err(RewardsError::Reward(RewardProblem::PoolEnded)) => Ok(Some(POOL_CLOSED.to_owned())),
+		Err(RewardsError::Conflict("accountLimitReached")) => Ok(Some(ACCOUNT_LIMIT.to_owned())),
+		Err(RewardsError::Conflict("poolEmpty")) => Ok(Some(POOL_EMPTY.to_owned())),
 		Err(error) => Err(into_rpc(error)),
 	}
 }
@@ -2186,17 +2159,27 @@ async fn first_unfinished_required<'a>(
 		.iter()
 		.filter(|requirement| requirement.is_required)
 	{
-		let Some(evidence) = evidence_for(connection, attempt, requirement).await? else {
-			return Ok(Some(requirement));
-		};
-		if stored_window(connection, backend, attempt, &evidence, now)
-			.await?
-			.is_some_and(|(_, stored)| stored.needs_signature)
-		{
+		if !is_finished(connection, backend, attempt, requirement, now).await? {
 			return Ok(Some(requirement));
 		}
 	}
 	Ok(None)
+}
+
+/// Whether the server has this proof and no longer waits for its signature.
+pub(super) async fn is_finished(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+	requirement: &ActionRequirementView,
+	now: DateTime<Utc>,
+) -> rpc::Result<bool> {
+	let Some(evidence) = evidence_for(connection, attempt, requirement).await? else {
+		return Ok(false);
+	};
+	Ok(!stored_window(connection, backend, attempt, &evidence, now)
+		.await?
+		.is_some_and(|(_, stored)| stored.needs_signature))
 }
 
 /// A word that is live, or the one proof is bound to; otherwise a new word
@@ -2446,20 +2429,6 @@ pub(super) const fn is_media(kind: ActionRequirementKind) -> bool {
 		kind,
 		ActionRequirementKind::Photo | ActionRequirementKind::Video | ActionRequirementKind::Audio
 	)
-}
-
-/// `once`, or the action's IANA time-zone day for a daily action (falling back to UTC).
-pub(super) fn period_key(action: &ActionRow, now: DateTime<Utc>) -> String {
-	match serde_json::from_value(serde_json::Value::String(action.recurrence.clone())) {
-		Ok(ActionRecurrence::Daily) => {
-			if let Ok(tz) = action.time_zone.parse::<chrono_tz::Tz>() {
-				now.with_timezone(&tz).format("%Y-%m-%d").to_string()
-			} else {
-				now.format("%Y-%m-%d").to_string()
-			}
-		}
-		_ => "once".to_owned(),
-	}
 }
 
 fn op_error(error: &OpError) -> rpc::Error {

@@ -46,6 +46,7 @@ use verily_app::ops::GetVerificationRequest;
 use verily_app::ops::ListAppDeliveries;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyActions;
+use verily_app::ops::ListMyAttempts;
 use verily_app::ops::ListReviewAppeals;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::RemoveAppRedirectUri;
@@ -739,6 +740,8 @@ async fn accepting_opens_one_private_action_for_one_person() {
 	}
 	let mine = scene.world.call(&scene.owner.identity, ListMyActions {});
 	assert_eq!(mine.await.unwrap().len(), 0);
+	let mine = scene.world.call(&scene.ada.identity, ListMyAttempts {});
+	assert_eq!(mine.await.unwrap()[0].action_id, None);
 }
 
 #[tokio::test]

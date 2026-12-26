@@ -43,6 +43,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Add a wallet`
 	fn action_add_wallet(&self) -> &'static str;
+	/// Instead of Start, once someone finished today's attempt at a daily action. date is actionDateTime.
+	///
+	/// `You can do it again from {date}`
+	fn action_again_at(&self, date: &str) -> String;
 	/// Explains an App-confirmed step and what Verily does and does not check.
 	///
 	/// `{appName} confirms this step itself. Give it your link code so it knows it's you. Verily doesn't check the act, only that {appName} said so.`
@@ -327,6 +331,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Not done yet`
 	fn action_proof_state_open(&self) -> &'static str;
+	/// Accessible state of a step whose proof the server has.
+	///
+	/// `Sent`
+	fn action_proof_state_sent(&self) -> &'static str;
 	/// Accessible state of a step being captured or sent.
 	///
 	/// `Sending`
@@ -1787,6 +1795,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Not accepted`
 	fn attempt_status_rejected(&self) -> &'static str;
+	/// An attempt whose proof is still missing and can't be sent any more, or not right now.
+	///
+	/// `Not finished`
+	fn attempt_status_unfinished(&self) -> &'static str;
 	/// Attempt status: the proof passed.
 	///
 	/// `Verified`
@@ -4707,6 +4719,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Appeal this decision`
 	fn me_appeal_title(&self) -> &'static str;
+	/// Opens the action of an attempt that isn't finished.
+	///
+	/// `Carry on`
+	fn me_attempt_continue(&self) -> &'static str;
 	/// When an attempt began.
 	///
 	/// `Started {date}`
@@ -5321,7 +5337,7 @@ pub trait Messages: Send + Sync {
 	fn proof_reason_app_unreachable(&self) -> &'static str;
 	/// Public reason capture_not_verified.
 	///
-	/// `Your phone couldn't vouch for this capture. Record it again in Verily.`
+	/// `Your phone couldn't vouch for this capture.`
 	fn proof_reason_capture_not_verified(&self) -> &'static str;
 	/// Public reason challenge_word_missing.
 	///
@@ -5329,7 +5345,7 @@ pub trait Messages: Send + Sync {
 	fn proof_reason_challenge_word_missing(&self) -> &'static str;
 	/// Public reason challenge_word_not_heard.
 	///
-	/// `We couldn't hear your word. Say it clearly and record again.`
+	/// `We couldn't hear the word you were asked to say.`
 	fn proof_reason_challenge_word_not_heard(&self) -> &'static str;
 	/// Public reason challenge_word_too_early.
 	///
@@ -5339,9 +5355,13 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Verily is checking your proof.`
 	fn proof_reason_checking(&self) -> &'static str;
+	/// Why a finished attempt wasn't accepted. There is no other try.
+	///
+	/// `Your phone's clock didn't match the time.`
+	fn proof_reason_clock_wrong(&self) -> &'static str;
 	/// Public reason code_not_matched.
 	///
-	/// `That code isn't this place's code. Scan the one shown here.`
+	/// `That code wasn't this place's code.`
 	fn proof_reason_code_not_matched(&self) -> &'static str;
 	/// Public reason location_not_precise.
 	///
@@ -5351,13 +5371,17 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic.`
 	fn proof_reason_location_too_old(&self) -> &'static str;
+	/// Why a finished attempt wasn't accepted. There is no other try.
+	///
+	/// `Your location wasn't clear enough to check.`
+	fn proof_reason_location_unclear(&self) -> &'static str;
 	/// Public reason proof_missing.
 	///
 	/// `Some proof is still missing. Finish every step first.`
 	fn proof_reason_missing(&self) -> &'static str;
 	/// Public reason motion_not_matched.
 	///
-	/// `The movement didn't match what this action asks for. Try again.`
+	/// `The movement didn't match what this action asks for.`
 	fn proof_reason_motion_not_matched(&self) -> &'static str;
 	/// Public reason needs_review.
 	///
@@ -5391,6 +5415,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The recording was too short or too long for this action.`
 	fn proof_reason_recording_length(&self) -> &'static str;
+	/// Why a finished attempt wasn't accepted. There is no other try.
+	///
+	/// `Your phone put you outside this action's area.`
+	fn proof_reason_wrong_place(&self) -> &'static str;
 	/// Explains what happens to a report.
 	///
 	/// `A person reads it. We never tell the creator who sent it.`
@@ -5487,10 +5515,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Video proof`
 	fn review_kind_video(&self) -> &'static str;
-	/// A kind of proof with its length.
-	///
-	/// `{kind} · {seconds, plural, =1{1 second} other{{seconds} seconds}}`
-	fn review_kind_with_duration(&self, kind: &str, seconds: i64) -> String;
 	/// The word the participant was asked to say while recording.
 	///
 	/// `Listen for “{word}”`
@@ -5591,10 +5615,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Pause`
 	fn review_pause(&self) -> &'static str;
-	/// Why a valuable payout waits for a person.
+	/// What someone gets when a reviewer accepts their proof.
 	///
-	/// `Pays {amount}, above the {threshold} review threshold`
-	fn review_payout(&self, amount: &str, threshold: &str) -> String;
+	/// `Pays {amount}`
+	fn review_payout(&self, amount: &str) -> String;
 	/// Accessible label of a photo being reviewed.
 	///
 	/// `Photo proof for {action}`
@@ -5671,10 +5695,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Decision saved.`
 	fn review_saved(&self) -> &'static str;
-	/// When the proof was captured and sent.
+	/// When a proof reached Verily, for its reviewer.
 	///
-	/// `Captured {captured} · sent {submitted}`
-	fn review_times(&self, captured: &str, submitted: &str) -> String;
+	/// `Sent {date}`
+	fn review_sent(&self, date: &str) -> String;
 	/// Title of the review queue.
 	///
 	/// `Proof to review`
@@ -5687,6 +5711,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `You've earned the most this action allows`
 	fn reward_outcome_account_limit(&self) -> &'static str;
+	/// Shown on a verified attempt that won nothing for a reason this version of the app doesn't know.
+	///
+	/// `This attempt didn't win a reward`
+	fn reward_outcome_other(&self) -> &'static str;
 	/// Shown on a verified attempt when no payout was left.
 	///
 	/// `Every reward for this action has been claimed`
@@ -6512,6 +6540,9 @@ impl Messages for En {
 	fn action_add_wallet(&self) -> &'static str {
 		"Add a wallet"
 	}
+	fn action_again_at(&self, date: &str) -> String {
+		format!("You can do it again from {date}")
+	}
 	fn action_app_body(&self, app_name: &str) -> String {
 		format!(
 			"{app_name} confirms this step itself. Give it your link code so it knows it's you. Verily doesn't check the act, only that {app_name} said so."
@@ -6755,6 +6786,9 @@ impl Messages for En {
 	}
 	fn action_proof_state_open(&self) -> &'static str {
 		"Not done yet"
+	}
+	fn action_proof_state_sent(&self) -> &'static str {
+		"Sent"
 	}
 	fn action_proof_state_working(&self) -> &'static str {
 		"Sending"
@@ -7909,6 +7943,9 @@ impl Messages for En {
 	}
 	fn attempt_status_rejected(&self) -> &'static str {
 		"Not accepted"
+	}
+	fn attempt_status_unfinished(&self) -> &'static str {
+		"Not finished"
 	}
 	fn attempt_status_verified(&self) -> &'static str {
 		"Verified"
@@ -10238,6 +10275,9 @@ impl Messages for En {
 	fn me_appeal_title(&self) -> &'static str {
 		"Appeal this decision"
 	}
+	fn me_attempt_continue(&self) -> &'static str {
+		"Carry on"
+	}
 	fn me_attempt_started(&self, date: &str) -> String {
 		format!("Started {date}")
 	}
@@ -10782,13 +10822,13 @@ impl Messages for En {
 		"The App couldn't be reached. Try again in a little while."
 	}
 	fn proof_reason_capture_not_verified(&self) -> &'static str {
-		"Your phone couldn't vouch for this capture. Record it again in Verily."
+		"Your phone couldn't vouch for this capture."
 	}
 	fn proof_reason_challenge_word_missing(&self) -> &'static str {
 		"The word to say wasn't ready before you recorded. Record again."
 	}
 	fn proof_reason_challenge_word_not_heard(&self) -> &'static str {
-		"We couldn't hear your word. Say it clearly and record again."
+		"We couldn't hear the word you were asked to say."
 	}
 	fn proof_reason_challenge_word_too_early(&self) -> &'static str {
 		"The recording started before your word arrived. Record again."
@@ -10796,8 +10836,11 @@ impl Messages for En {
 	fn proof_reason_checking(&self) -> &'static str {
 		"Verily is checking your proof."
 	}
+	fn proof_reason_clock_wrong(&self) -> &'static str {
+		"Your phone's clock didn't match the time."
+	}
 	fn proof_reason_code_not_matched(&self) -> &'static str {
-		"That code isn't this place's code. Scan the one shown here."
+		"That code wasn't this place's code."
 	}
 	fn proof_reason_location_not_precise(&self) -> &'static str {
 		"Your location wasn't precise enough. Step outside or near a window and try again."
@@ -10805,11 +10848,14 @@ impl Messages for En {
 	fn proof_reason_location_too_old(&self) -> &'static str {
 		"Your location was too old by the time it arrived. Try again. If this keeps happening, set your phone's clock to automatic."
 	}
+	fn proof_reason_location_unclear(&self) -> &'static str {
+		"Your location wasn't clear enough to check."
+	}
 	fn proof_reason_missing(&self) -> &'static str {
 		"Some proof is still missing. Finish every step first."
 	}
 	fn proof_reason_motion_not_matched(&self) -> &'static str {
-		"The movement didn't match what this action asks for. Try again."
+		"The movement didn't match what this action asks for."
 	}
 	fn proof_reason_needs_review(&self) -> &'static str {
 		"A person will check this before it counts."
@@ -10834,6 +10880,9 @@ impl Messages for En {
 	}
 	fn proof_reason_recording_length(&self) -> &'static str {
 		"The recording was too short or too long for this action."
+	}
+	fn proof_reason_wrong_place(&self) -> &'static str {
+		"Your phone put you outside this action's area."
 	}
 	fn report_body(&self) -> &'static str {
 		"A person reads it. We never tell the creator who sent it."
@@ -10906,14 +10955,6 @@ impl Messages for En {
 	}
 	fn review_kind_video(&self) -> &'static str {
 		"Video proof"
-	}
-	fn review_kind_with_duration(&self, kind: &str, seconds: i64) -> String {
-		let seconds_form = if seconds == 1 {
-			"1 second".to_owned()
-		} else {
-			format!("{seconds} seconds")
-		};
-		format!("{kind} · {seconds_form}")
 	}
 	fn review_listen_for(&self, word: &str) -> String {
 		format!("Listen for “{word}”")
@@ -11006,8 +11047,8 @@ impl Messages for En {
 	fn review_pause(&self) -> &'static str {
 		"Pause"
 	}
-	fn review_payout(&self, amount: &str, threshold: &str) -> String {
-		format!("Pays {amount}, above the {threshold} review threshold")
+	fn review_payout(&self, amount: &str) -> String {
+		format!("Pays {amount}")
 	}
 	fn review_photo_label(&self, action: &str) -> String {
 		format!("Photo proof for {action}")
@@ -11066,8 +11107,8 @@ impl Messages for En {
 	fn review_saved(&self) -> &'static str {
 		"Decision saved."
 	}
-	fn review_times(&self, captured: &str, submitted: &str) -> String {
-		format!("Captured {captured} · sent {submitted}")
+	fn review_sent(&self, date: &str) -> String {
+		format!("Sent {date}")
 	}
 	fn review_title(&self) -> &'static str {
 		"Proof to review"
@@ -11077,6 +11118,9 @@ impl Messages for En {
 	}
 	fn reward_outcome_account_limit(&self) -> &'static str {
 		"You've earned the most this action allows"
+	}
+	fn reward_outcome_other(&self) -> &'static str {
+		"This attempt didn't win a reward"
 	}
 	fn reward_outcome_pool_empty(&self) -> &'static str {
 		"Every reward for this action has been claimed"

@@ -9,6 +9,7 @@
 
 mod agent_change;
 mod agents;
+mod attempt;
 mod availability;
 mod chrome;
 mod editor;

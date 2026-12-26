@@ -29,6 +29,7 @@ use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
+use crate::availability;
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::ModerationCaseRow;
@@ -253,6 +254,10 @@ fn review_card(
 	};
 	let measured = crate::measured::sentences(row.kind, row.measured.as_ref());
 	let accept_only = row.accept_only;
+	let sent = row
+		.submitted_at
+		.as_deref()
+		.and_then(|at| availability::words(at, availability::now(), &l10n));
 	let media = media_tag(row.kind);
 	let link = row
 		.media_review_url
@@ -311,6 +316,7 @@ fn review_card(
 					.child(chrome::Muted(
 						l10n.review_context(&row.creator, &row.requirement),
 					))
+					.children(sent.map(|date| chrome::Muted(l10n.review_sent(&date))))
 					.child(chrome::Body(row.instructions.clone()))
 					.children(
 						row.spoken_word
@@ -318,6 +324,11 @@ fn review_card(
 							.map(|word| chrome::Label(l10n.review_listen_for(word))),
 					)
 					.child(chrome::Muted(l10n.review_reason_label(reason)))
+					.children(
+						row.pays
+							.as_deref()
+							.map(|amount| chrome::Label(l10n.review_payout(amount))),
+					)
 					.children(accept_only.then(|| chrome::Body(l10n.review_accept_only()))),
 			)
 			.with((!measured.is_empty()).then(|| {
@@ -749,6 +760,8 @@ mod tests {
 			kind,
 			reason: "challenge_word_unclear".into(),
 			accept_only: false,
+			submitted_at: None,
+			pays: None,
 			measured: None,
 			media_review_url: linked
 				.then(|| "https://example.invalid/?versionId=private-version".into()),
@@ -845,6 +858,21 @@ mod tests {
 		// A recording speaks for itself until the server measured something.
 		let video = card(ProofKind::Video, true).tree();
 		assert!(!video.contains("What Verily measured"));
+	}
+
+	#[test]
+	fn a_card_says_when_the_proof_was_sent_and_what_it_pays() {
+		let row = ReviewRow {
+			submitted_at: Some("2025-03-09T07:05:42.5+00:00".into()),
+			pays: Some("2.5 USDC".into()),
+			..proof(ProofKind::Presence, false)
+		};
+		let tester = card_of(row, Inspection::Idle);
+		for text in ["Sent 9 March 2025, 07:05 UTC", "Pays 2.5 USDC"] {
+			assert_eq!(tester.find_all(&Finder::text(text)).len(), 1, "{text}");
+		}
+		let unpaid = card(ProofKind::Presence, false).tree();
+		assert!(!unpaid.contains("Pays ") && !unpaid.contains("Sent "));
 	}
 
 	#[test]
