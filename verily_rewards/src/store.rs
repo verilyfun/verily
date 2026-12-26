@@ -1241,7 +1241,7 @@ async fn try_escrow(
 		.escrow_snapshot(escrow_address, vault)
 		.await
 		.map_err(|_| RewardsError::Unavailable)?;
-	Ok(decide::inspect_escrow(&EscrowInput {
+	let state = decide::inspect_escrow(&EscrowInput {
 		expected,
 		stored_expiry,
 		escrow_address,
@@ -1249,7 +1249,13 @@ async fn try_escrow(
 		funded_at: funded_at.timestamp(),
 		reserved: u16::try_from(pool.payouts_reserved).unwrap_or(0),
 		recorded_released: u16::try_from(pool.payouts_released).unwrap_or(u16::MAX),
-	}))
+	});
+	// What follows from a close can't be undone, and a node can miss an account
+	// that is there. So a second read has to miss it too.
+	if state == Ok(EscrowState::Closed) && seen_at_confirmed(rewards, escrow_address).await? {
+		return Ok(Err(EscrowUnknown::Implausible));
+	}
+	Ok(state)
 }
 
 /// The wallet that funded the pool, and the escrow address the server derives

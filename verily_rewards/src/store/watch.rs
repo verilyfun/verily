@@ -15,8 +15,8 @@ use crate::config::Rewards;
 use crate::decide::EscrowState;
 use crate::schema::RewardPoolRow;
 
-/// Pools one run looks at. Each costs one request, and a second one while its
-/// funding can't be seen.
+/// Pools one run looks at. Each costs one request, and a second one when its
+/// escrow isn't there.
 const POOLS_A_RUN: i64 = 50;
 /// How long a pool is left alone after a look.
 const LOOK_AGAIN_AFTER: Duration = Duration::minutes(5);

@@ -990,6 +990,14 @@ impl Payable {
 		chain(rewards).remove(&vault);
 	}
 
+	/// The finalized read finds no escrow, and the next one does.
+	fn missed_by_one_read(&self, rewards: &Rewards) {
+		let wallet = Address::from_bytes(CREATOR_WALLET);
+		let [(address, account), _] = open_escrow(rewards, &self.funded, wallet, 0);
+		self.close_on_chain(rewards);
+		chain(rewards).insert_unfinalized(address, account);
+	}
+
 	async fn escrow(&self, db: &Db, rewards: &Rewards) -> CreatorEscrow {
 		creator_escrow_status(db, rewards, self.creator, self.action)
 			.await
@@ -1159,11 +1167,18 @@ async fn a_close_is_recorded_only_once_the_finalized_chain_shows_it() {
 	assert_eq!(refusal(confirm().await), RewardProblem::EscrowNotClosed);
 	assert_eq!(pool.rows(&db).await, before);
 
-	// Finalized, and the endpoint is down.
-	pool.close_on_chain(&rewards);
-	chain(&rewards).answer_only(Some(0));
+	// A close can't be undone, so one read that misses the escrow isn't enough.
+	pool.missed_by_one_read(&rewards);
 	assert!(is_unavailable(&confirm().await));
 	assert_eq!(pool.rows(&db).await, before);
+
+	// Finalized, and the endpoint is down for the first read or the second.
+	pool.close_on_chain(&rewards);
+	for reads in [0, 1] {
+		chain(&rewards).answer_only(Some(reads));
+		assert!(is_unavailable(&confirm().await));
+		assert_eq!(pool.rows(&db).await, before);
+	}
 	chain(&rewards).answer_only(None);
 
 	let closed = confirm().await.unwrap();
@@ -1216,8 +1231,8 @@ async fn an_escrow_on_another_network_is_never_taken_for_a_closed_one() {
 	// what a server sees after a move away from the escrow's own network.
 	pool.close_on_chain(&rewards);
 	chain(&rewards).set_time(pool.funded.refund_after.timestamp());
-	// One read is all a wrong answer would need.
-	chain(&rewards).answer_only(Some(1));
+	// Two reads are all a wrong answer would need.
+	chain(&rewards).answer_only(Some(2));
 	let home = ("devnet", DEVNET_USDC_MINT);
 	for status in ["funded", "ended"] {
 		for (cluster, mint) in [
@@ -1262,7 +1277,7 @@ async fn an_escrow_on_another_network_is_never_taken_for_a_closed_one() {
 		}
 	}
 
-	// The one read is still there, and on the pool's own network it counts.
+	// Both reads are still there, and on the pool's own network they count.
 	let closed = confirm_close(&db, &rewards, pool.creator, pool.action)
 		.await
 		.unwrap();
@@ -3201,7 +3216,7 @@ async fn a_look_that_is_not_certain_leaves_a_funded_reward_as_it_was() {
 	let wallet = Address::from_bytes(CREATOR_WALLET);
 	let days = |days| (Utc::now() + Duration::days(days)).timestamp();
 	let half_an_hour_ago = || Utc::now() - Duration::minutes(30);
-	let cases: [OnChain<Payable>; 9] = [
+	let cases: [OnChain<Payable>; 10] = [
 		("it still runs", &|_, _| {}),
 		("other terms", &|rewards, pool| {
 			let mut other = pool.ended_on_chain(half_an_hour_ago());
@@ -3224,6 +3239,10 @@ async fn a_look_that_is_not_certain_leaves_a_funded_reward_as_it_was() {
 		}),
 		("a close that is not finalized", &|rewards, pool| {
 			chain(rewards).remove_unfinalized(accounts(rewards, &pool.funded).0);
+			chain(rewards).set_time(days(4));
+		}),
+		("only one of two reads misses it", &|rewards, pool| {
+			pool.missed_by_one_read(rewards);
 			chain(rewards).set_time(days(4));
 		}),
 		("a node from before the funding", &|rewards, pool| {

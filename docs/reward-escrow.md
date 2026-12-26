@@ -458,9 +458,10 @@ that could have changed that way, and records only what is certain:
   held while the chain is read.
 - **It settles no payout.** One that is reserved stays reserved, and after an
   early end the program pays it until the refund date. When the escrow is gone,
-  only `confirm_reward_close` closes the pool and settles what is left.
-- **A look is one request for one pool**, and a second one while no escrow is
-  there to fund it. One run looks at no more than 50 pools, starting with those
+  only `confirm_reward_close` closes the pool and settles what is left. The
+  payout job still finds out what became of a release that was signed before.
+- **A look is one request for one pool**, and a second one when no escrow is
+  there. One run looks at no more than 50 pools, starting with those
   that have waited longest, and at none twice within five minutes. So up to 300
   pools are each seen about every six minutes, 1,000 about every 20, and the chain
   gets at most 100 requests a minute. An escrow that never matches waits its turn
@@ -629,7 +630,9 @@ enabling it is a reviewed, deliberate deployment change, not a default.
   - by that slot's own clock the program could have allowed the close: the
     refund delay has passed since the server saw the escrow funded (or since
     its own end, if that was sooner), or every index was reserved. This is what
-    catches a node that is behind, or that lost the account.
+    catches a node that is behind, or that lost the account;
+  - a second read, at `confirmed`, finds nothing there either. What follows from
+    a close can't be undone, so one answer that misses the account isn't enough.
 - Custom error codes are attributed through the logs: the escrow's codes
   overlap SPL Token's, so a code counts as the escrow's only when the
   innermost failing program in the logs is the escrow program. A refused

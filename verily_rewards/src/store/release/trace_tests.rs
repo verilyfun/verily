@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use solana_kit_core::crypto::Keypair;
 use solana_kit_core::transaction::Transaction;
 
-use super::super::{Settlement, settle_pool};
+use super::super::{Settlement, settle_pool, watch_escrows};
 use super::tests::{claimed, owed_by, stored};
 use super::*;
 use crate::config::{
@@ -594,6 +594,48 @@ async fn a_close_leaves_a_signed_release_to_be_looked_for() {
 			}
 		);
 		assert_eq!(chain.lock().unwrap().sent.len(), 1);
+	}
+}
+
+/// The creator closes the escrow after a release was signed, and never comes
+/// back. The server ends the reward by itself, and still finds the payment.
+#[tokio::test]
+async fn a_reward_that_ended_without_its_escrow_leaves_a_signed_release_to_be_looked_for() {
+	for landed in [true, false] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let chain = Arc::new(Mutex::new(Chain::default()));
+		let (rewards, payout) = lost_and_held(&db, &chain, "failed").await;
+		let mut pool = RewardPoolRow::query().one(&db).await.unwrap();
+		pool.funded_at = Some(Utc::now());
+		pool.save(&db).await.unwrap();
+		{
+			let mut chain = chain.lock().unwrap();
+			chain.accounts.clear();
+			chain.unix_time = Some((Utc::now() + Duration::days(400)).timestamp());
+			chain.landed = landed;
+		}
+		assert_eq!(watch_escrows(&db, &rewards).await.unwrap(), 1);
+		let pool = RewardPoolRow::query().one(&db).await.unwrap();
+		assert_eq!((&*pool.status, pool.payouts_released), ("ended", 0));
+		let row = stored(&db, &payout).await;
+		assert_eq!(format!("{row:?}"), format!("{payout:?}"));
+
+		let report = release_due_payout(&db, &rewards, &OpenGate, payout.id.uuid())
+			.await
+			.unwrap();
+		let paid = if landed {
+			RewardPayoutStatus::Released
+		} else {
+			RewardPayoutStatus::Expired
+		};
+		assert_eq!(report.payout.status, paid);
+		let pool = RewardPoolRow::query().one(&db).await.unwrap();
+		assert_eq!(pool.payouts_released, i64::from(landed));
+		assert_eq!(
+			chain.lock().unwrap().sent.len(),
+			1,
+			"nothing was sent again"
+		);
 	}
 }
 
