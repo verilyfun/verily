@@ -115,10 +115,7 @@ async fn funded_draft(
 	who: &Person,
 	draft: DraftInput,
 ) -> (String, Address, Address) {
-	let saved = world
-		.call(&who.identity, SaveAction { draft })
-		.await
-		.unwrap();
+	let saved = world.call(&who.identity, save_draft(draft)).await.unwrap();
 	let wallet = Address::from_bytes(WALLET);
 	let plan = world
 		.call(
@@ -158,7 +155,7 @@ async fn funding_answers_the_app_from_the_chain_alone() {
 	let ada = world.person("ada@example.com").await;
 	let draft = rewarded_draft("Sent and waiting");
 	let action_id = world
-		.call(&ada.identity, SaveAction { draft })
+		.call(&ada.identity, save_draft(draft))
 		.await
 		.unwrap()
 		.id;
@@ -240,7 +237,7 @@ async fn a_draft_whose_funding_lapsed_is_edited_and_funded_like_any_other() {
 	let ada = world.person("ada@example.com").await;
 	let draft = rewarded_draft("Declined, then changed");
 	let id = world
-		.call(&ada.identity, SaveAction { draft })
+		.call(&ada.identity, save_draft(draft))
 		.await
 		.unwrap()
 		.id;
@@ -269,10 +266,7 @@ async fn a_draft_whose_funding_lapsed_is_edited_and_funded_like_any_other() {
 
 	let mut draft = original.clone();
 	draft.reward_amount = "3".to_owned();
-	let saved = world
-		.call(&ada.identity, SaveAction { draft })
-		.await
-		.unwrap();
+	let saved = world.call(&ada.identity, save_draft(draft)).await.unwrap();
 	assert_eq!(saved.revision, 2);
 
 	// A second device still waits for the escrow, on the first version. It hears
@@ -283,7 +277,7 @@ async fn a_draft_whose_funding_lapsed_is_edited_and_funded_like_any_other() {
 	let mut stale = original;
 	stale.reward_amount = "9".to_owned();
 	assert_conflict(
-		world.call(&ada.identity, SaveAction { draft: stale }).await,
+		world.call(&ada.identity, save_draft(stale)).await,
 		"revisionConflict",
 	);
 
@@ -306,7 +300,7 @@ async fn a_draft_that_moved_on_still_confirms_its_escrow() {
 	let ada = world.person("ada@example.com").await;
 	let draft = rewarded_draft("Sent, then changed");
 	let id = world
-		.call(&ada.identity, SaveAction { draft })
+		.call(&ada.identity, save_draft(draft))
 		.await
 		.unwrap()
 		.id;
@@ -447,12 +441,7 @@ async fn an_unfunded_reward_cannot_end_early() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
 	let saved = world
-		.call(
-			&ada.identity,
-			SaveAction {
-				draft: rewarded_draft("Still a draft"),
-			},
-		)
+		.call(&ada.identity, save_draft(rewarded_draft("Still a draft")))
 		.await
 		.unwrap();
 
@@ -683,12 +672,7 @@ async fn close_account(
 /// Saves a rewarded draft and asks for the transaction that pays for it.
 async fn awaiting_action(world: &World, who: &Person, title: &str) -> String {
 	let saved = world
-		.call(
-			&who.identity,
-			SaveAction {
-				draft: rewarded_draft(title),
-			},
-		)
+		.call(&who.identity, save_draft(rewarded_draft(title)))
 		.await
 		.unwrap();
 	world
@@ -760,12 +744,7 @@ async fn a_reward_never_holds_an_account_for_good() {
 	// Nobody was ever asked to pay for a draft.
 	let bea = world.person("bea@example.com").await;
 	world
-		.call(
-			&bea.identity,
-			SaveAction {
-				draft: rewarded_draft("Only a draft"),
-			},
-		)
+		.call(&bea.identity, save_draft(rewarded_draft("Only a draft")))
 		.await
 		.unwrap();
 	close_account(&world, &bea, "DELETE").await.unwrap();
@@ -872,6 +851,7 @@ async fn an_unfunded_reward_has_no_escrow_to_take_back() {
 						reward_amount: reward_amount.to_owned(),
 						..rewarded_draft("Still a draft")
 					},
+					new_id: None,
 				},
 			)
 			.await
@@ -912,9 +892,7 @@ async fn an_escrow_that_does_not_match_is_ended_and_taken_back_from_the_draft() 
 		let saved = world
 			.call(
 				&ada.identity,
-				SaveAction {
-					draft: rewarded_draft("Funded by mistake"),
-				},
+				save_draft(rewarded_draft("Funded by mistake")),
 			)
 			.await
 			.unwrap();
@@ -1046,10 +1024,7 @@ async fn an_escrow_that_does_not_match_is_ended_and_taken_back_from_the_draft() 
 		assert_eq!(view().await.stage, RewardEscrowStage::NotFunded);
 		let mut draft = reload(&world, &ada, &id).await;
 		draft.reward_amount = "3".to_owned();
-		let saved = world
-			.call(&ada.identity, SaveAction { draft })
-			.await
-			.unwrap();
+		let saved = world.call(&ada.identity, save_draft(draft)).await.unwrap();
 		prepare(saved.revision).await.unwrap();
 		let pool = verily_rewards::store::reward_pool(&world.db, ada.account().uuid(), action)
 			.await
@@ -1069,9 +1044,7 @@ async fn a_reward_that_was_funded_meanwhile_is_not_ended_from_the_draft() {
 	let saved = world
 		.call(
 			&ada.identity,
-			SaveAction {
-				draft: rewarded_draft("Funded in the end"),
-			},
+			save_draft(rewarded_draft("Funded in the end")),
 		)
 		.await
 		.unwrap();
@@ -1167,10 +1140,7 @@ async fn the_creators_list_marks_a_reward_until_its_money_is_back() {
 			reward_amount: reward_amount.to_owned(),
 			..rewarded_draft("Never funded")
 		};
-		let saved = world
-			.call(&ada.identity, SaveAction { draft })
-			.await
-			.unwrap();
+		let saved = world.call(&ada.identity, save_draft(draft)).await.unwrap();
 		assert!(!marked(&saved.id).await);
 	}
 	// Its page has nothing to show before the server has seen the money.
@@ -1438,18 +1408,12 @@ async fn schedules_round_trip_on_create_edit_and_legacy_saves() {
 	let mut draft = rewarded_draft("Daily oak walk");
 	let initial = scheduled_reward();
 	draft.schedule = Some(initial.clone());
-	let saved = world
-		.call(&ada.identity, SaveAction { draft })
-		.await
-		.unwrap();
+	let saved = world.call(&ada.identity, save_draft(draft)).await.unwrap();
 	let mut older = reload(&world, &ada, &saved.id).await;
 	assert_eq!(older.schedule.as_ref(), Some(&initial));
 	older.title = "A shorter walk".to_owned();
 	older.schedule = None;
-	world
-		.call(&ada.identity, SaveAction { draft: older })
-		.await
-		.unwrap();
+	world.call(&ada.identity, save_draft(older)).await.unwrap();
 	let mut edited = reload(&world, &ada, &saved.id).await;
 	assert_eq!(edited.schedule.as_ref(), Some(&initial));
 	assert_eq!(edited.reward_amount, "2.5");
@@ -1468,10 +1432,7 @@ async fn schedules_round_trip_on_create_edit_and_legacy_saves() {
 		..DraftSchedule::default()
 	};
 	edited.schedule = Some(terms.clone());
-	world
-		.call(&ada.identity, SaveAction { draft: edited })
-		.await
-		.unwrap();
+	world.call(&ada.identity, save_draft(edited)).await.unwrap();
 	let mut draft = reload(&world, &ada, &saved.id).await;
 	assert_eq!(draft.schedule.as_ref(), Some(&terms));
 	let plan = world
@@ -1499,7 +1460,7 @@ async fn schedules_round_trip_on_create_edit_and_legacy_saves() {
 	let id = draft.id.clone().unwrap();
 	draft.reward_amount.clear();
 	assert_invalid(
-		world.call(&ada.identity, SaveAction { draft }).await,
+		world.call(&ada.identity, save_draft(draft)).await,
 		"rewardTermsLocked",
 	);
 	let pending = reload(&world, &ada, &id).await;
@@ -1517,10 +1478,7 @@ async fn invalid_schedule_edits_leave_the_draft_intact() {
 	let ada = world.person("ada@example.com").await;
 	let mut draft = rewarded_draft("An oak a day");
 	draft.schedule = Some(scheduled_reward());
-	let saved = world
-		.call(&ada.identity, SaveAction { draft })
-		.await
-		.unwrap();
+	let saved = world.call(&ada.identity, save_draft(draft)).await.unwrap();
 	let original = reload(&world, &ada, &saved.id).await;
 	let invalid: &[(&str, Edit)] = &[
 		("invalidTimeZone", |s| {
@@ -1549,7 +1507,7 @@ async fn invalid_schedule_edits_leave_the_draft_intact() {
 	for &(code, edit) in invalid {
 		let mut draft = original.clone();
 		edit(draft.schedule.as_mut().unwrap());
-		assert_invalid(world.call(&ada.identity, SaveAction { draft }).await, code);
+		assert_invalid(world.call(&ada.identity, save_draft(draft)).await, code);
 	}
 	assert_eq!(reload(&world, &ada, &saved.id).await, original);
 }
@@ -1567,7 +1525,7 @@ async fn a_forged_editable_state_cannot_change_a_funded_pool() {
 	let mut draft = original.clone();
 	draft.schedule = Some(scheduled_reward());
 	assert_invalid(
-		world.call(&ada.identity, SaveAction { draft }).await,
+		world.call(&ada.identity, save_draft(draft)).await,
 		"rewardTermsLocked",
 	);
 	assert_eq!(reload(&world, &ada, &id).await, original);
@@ -1628,14 +1586,11 @@ async fn funding_never_starts_for_terms_the_creator_did_not_see() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
 	let draft = rewarded_draft("Find the oak");
-	let saved = world
-		.call(&ada.identity, SaveAction { draft })
-		.await
-		.unwrap();
+	let saved = world.call(&ada.identity, save_draft(draft)).await.unwrap();
 	let mut elsewhere = reload(&world, &ada, &saved.id).await;
 	"9".clone_into(&mut elsewhere.reward_amount);
 	let newer = world
-		.call(&ada.identity, SaveAction { draft: elsewhere })
+		.call(&ada.identity, save_draft(elsewhere))
 		.await
 		.unwrap();
 	let before = pool_row(&world, &saved.id).await;
@@ -2056,12 +2011,7 @@ async fn a_creator_is_asked_to_fund_a_reward_only_while_it_waits_for_its_escrow(
 
 	let needs_funding = (true, false);
 	let draft = world
-		.call(
-			&ada.identity,
-			SaveAction {
-				draft: rewarded_draft("Fund me first"),
-			},
-		)
+		.call(&ada.identity, save_draft(rewarded_draft("Fund me first")))
 		.await
 		.unwrap()
 		.id;
@@ -2727,7 +2677,7 @@ async fn a_draft_reports_where_the_action_stands_at_every_step() {
 	let mut draft = rewarded_draft("Find the oak");
 	draft.reward_amount.clear();
 	let id = world
-		.call(&ada.identity, SaveAction { draft })
+		.call(&ada.identity, save_draft(draft))
 		.await
 		.unwrap()
 		.id;
@@ -2776,7 +2726,7 @@ async fn a_forged_status_neither_publishes_a_draft_nor_reopens_a_live_action() {
 	draft.reward_amount.clear();
 	draft.status = DraftStatus::Live;
 	let id = world
-		.call(&ada.identity, SaveAction { draft })
+		.call(&ada.identity, save_draft(draft))
 		.await
 		.unwrap()
 		.id;
@@ -2784,10 +2734,7 @@ async fn a_forged_status_neither_publishes_a_draft_nor_reopens_a_live_action() {
 	assert_eq!(saved.status, DraftStatus::Draft);
 
 	saved.status = DraftStatus::Completed;
-	world
-		.call(&ada.identity, SaveAction { draft: saved })
-		.await
-		.unwrap();
+	world.call(&ada.identity, save_draft(saved)).await.unwrap();
 	assert_eq!(reload(&world, &ada, &id).await.status, DraftStatus::Draft);
 
 	world
@@ -2806,9 +2753,7 @@ async fn a_forged_status_neither_publishes_a_draft_nor_reopens_a_live_action() {
 	forged.status = DraftStatus::Draft;
 	"Changed after publishing".clone_into(&mut forged.title);
 	assert_invalid(
-		world
-			.call(&ada.identity, SaveAction { draft: forged })
-			.await,
+		world.call(&ada.identity, save_draft(forged)).await,
 		"rewardTermsLocked",
 	);
 	assert_eq!(reload(&world, &ada, &id).await, live);

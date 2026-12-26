@@ -571,19 +571,20 @@ pub async fn pause_action(
 ///
 /// Saving never funds anything: a reward becomes a draft pool that still has to
 /// be escrowed and read back from chain state.
-pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result<DraftSaved> {
+///
+/// A form without a draft yet sends the id it chose for one as `new_id`. When
+/// the answer to its first save gets lost, it sends that save again, and the id
+/// leads to the draft that is already there.
+pub async fn save_action(
+	cx: &rpc::MutationCx,
+	draft: DraftInput,
+	new_id: Option<String>,
+) -> rpc::Result<DraftSaved> {
 	let creator = me(cx.context())?;
 	let backend = backend(cx.context())?;
 	require_active(cx.tx(), creator).await?;
-	let existing = match draft
-		.id
-		.as_deref()
-		.map(str::trim)
-		.filter(|id| !id.is_empty())
-	{
-		Some(id) => Some(owned_action(cx.tx(), creator, parse_id(id)?).await?),
-		None => None,
-	};
+	let (existing, new_id) =
+		saved_before(cx.tx(), creator, draft.id.as_deref(), new_id.as_deref()).await?;
 	let previous = existing
 		.as_ref()
 		.map(requirements)
@@ -596,13 +597,17 @@ pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result
 	{
 		let stored = stored_draft(cx.tx(), &backend.rewards, action).await?;
 		// Pressed again after the first answer got lost: it's what is stored.
-		if !stored.status.is_draft() || !same_contents(&draft, &stored, &previous, decimals) {
+		if stored.status.is_draft() && same_contents(&draft, &stored, &previous, decimals) {
+			return Ok(DraftSaved {
+				id: action.id.to_string(),
+				revision: action.revision,
+			});
+		}
+		// The form made this version itself, so what changed was typed since.
+		let own_first = new_id.is_some() && stored.status.is_draft() && action.revision == 1;
+		if !own_first {
 			return Err(rpc::Error::conflict("revisionConflict"));
 		}
-		return Ok(DraftSaved {
-			id: action.id.to_string(),
-			revision: action.revision,
-		});
 	}
 	let content = DraftContent::parse(&draft, decimals, &previous)?;
 	if let Some(app) = content
@@ -619,15 +624,21 @@ pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result
 				.schedule
 				.unwrap_or_else(|| schedule::legacy(DraftSchedule::default()));
 			let request = content.request(action_key(&content.title), schedule)?;
-			store::create_action(
+			store::create_action_with_id(
 				cx.tx(),
 				&backend.rewards,
+				new_id.unwrap_or_else(Id::new),
 				creator.uuid(),
 				&display_name,
 				&request,
 			)
 			.await
-			.map_err(into_rpc)?
+			.map_err(|error| match error {
+				// The same form's other save made the draft since it was looked
+				// for. Running again finds it.
+				RewardsError::Conflict(_) => rpc::Error::Contended,
+				error => into_rpc(error),
+			})?
 		}
 		Some(action) => {
 			// An older editor only knows the amount. Keep the stored window and
@@ -667,6 +678,30 @@ pub async fn save_action(cx: &rpc::MutationCx, draft: DraftInput) -> rpc::Result
 		id: saved.id.to_string(),
 		revision: saved.revision,
 	})
+}
+
+/// The creator's own action that a save is about, if it's stored already. When
+/// the draft names none, the id its form chose comes back too.
+async fn saved_before(
+	tx: &Tx,
+	creator: Id<AuthAccount>,
+	id: Option<&str>,
+	new_id: Option<&str>,
+) -> rpc::Result<(Option<ActionRow>, Option<Id<ActionRow>>)> {
+	if let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) {
+		let action = owned_action(tx, creator, parse_id(id)?).await?;
+		return Ok((Some(action), None));
+	}
+	let Some(new_id) = new_id else {
+		return Ok((None, None));
+	};
+	let new_id = Id::from_uuid(parse_id(new_id)?);
+	if ActionRow::find(tx, new_id).await.map_err(db)?.is_none() {
+		return Ok((None, Some(new_id)));
+	}
+	// The id is taken, so what's there has to be theirs.
+	let action = owned_action(tx, creator, new_id.uuid()).await?;
+	Ok((Some(action), Some(new_id)))
 }
 
 /// Whether saving `sent` would store what `stored` already says.

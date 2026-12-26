@@ -17,6 +17,8 @@ use leptoskit_db::Context;
 use leptoskit_db::Db;
 use leptoskit_rpc as rpc;
 use leptoskit_rpc::Identity;
+use verily_api::DraftInput;
+use verily_app::ops::SaveAction;
 use verily_backend::Backend;
 use verily_backend::BackendHandle;
 use verily_backend::schema::Account;
@@ -288,6 +290,14 @@ pub fn assert_forbidden<T: std::fmt::Debug>(result: rpc::Result<T>, code: &str) 
 	match result {
 		Err(rpc::Error::Forbidden(message)) => assert_eq!(message, code),
 		other => panic!("expected Forbidden({code}), got {other:?}"),
+	}
+}
+
+/// A save of `draft` that chooses no id for a new one.
+pub fn save_draft(draft: DraftInput) -> SaveAction {
+	SaveAction {
+		draft,
+		new_id: None,
 	}
 }
 

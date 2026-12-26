@@ -171,6 +171,29 @@ pub async fn create_action(
 	display_name: &str,
 	request: &CreateActionDefinitionRequest,
 ) -> Result<ActionOpportunity, RewardsError> {
+	create_action_with_id(
+		connection,
+		rewards,
+		leptoskit_db::Id::new(),
+		creator_id,
+		display_name,
+		request,
+	)
+	.await
+}
+
+/// Creates a draft like [`create_action`], under an id the caller chose.
+///
+/// An id that is taken is a [`RewardsError::Conflict`], and on Postgres that
+/// also ends the caller's transaction.
+pub async fn create_action_with_id(
+	connection: &impl Connection,
+	rewards: &Rewards,
+	id: leptoskit_db::Id<ActionRow>,
+	creator_id: Uuid,
+	display_name: &str,
+	request: &CreateActionDefinitionRequest,
+) -> Result<ActionOpportunity, RewardsError> {
 	validate_request(request)?;
 	if request.reward.is_some() && rewards.gateway.is_disabled() {
 		return Err(RewardsError::Reward(RewardProblem::RewardsUnavailable));
@@ -187,6 +210,7 @@ pub async fn create_action(
 	}
 	let action = insert_action(
 		connection,
+		id,
 		creator_id,
 		display_name,
 		request,
@@ -216,6 +240,7 @@ pub async fn create_private_action(
 	}
 	insert_action(
 		connection,
+		leptoskit_db::Id::new(),
 		creator_id,
 		display_name,
 		request,
@@ -226,13 +251,14 @@ pub async fn create_private_action(
 
 async fn insert_action(
 	connection: &impl Connection,
+	id: leptoskit_db::Id<ActionRow>,
 	creator_id: Uuid,
 	display_name: &str,
 	request: &CreateActionDefinitionRequest,
 	status: ActionDefinitionStatus,
 ) -> Result<ActionRow, RewardsError> {
 	let now = Utc::now();
-	Ok(NewActionRow {
+	let mut action = NewActionRow {
 		creator_id,
 		action_key: request.action_key.clone(),
 		revision: 1,
@@ -251,8 +277,13 @@ async fn insert_action(
 		created_at: now,
 		updated_at: now,
 	}
-	.insert(connection)
-	.await?)
+	.into_row();
+	action.id = id;
+	// `NewActionRow::insert` does the same, but always picks the id itself.
+	leptoskit_db::insert_many(connection, vec![action])
+		.await?
+		.pop()
+		.ok_or(RewardsError::Store)
 }
 
 /// Replaces a draft. Reward terms lock once funding has been prepared.

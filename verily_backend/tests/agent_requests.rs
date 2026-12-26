@@ -598,7 +598,16 @@ async fn a_draft_its_creator_changed_is_neither_replaced_nor_published() {
 		.await
 		.unwrap();
 	"Her own words".clone_into(&mut open.title);
-	world.app(&ada, SaveAction { draft: open }).await.unwrap();
+	world
+		.app(
+			&ada,
+			SaveAction {
+				draft: open,
+				new_id: None,
+			},
+		)
+		.await
+		.unwrap();
 
 	for id in waiting {
 		let outdated = world.approve(&ada, &mut iphone, &id).await;
@@ -1749,7 +1758,16 @@ async fn a_draft_made_in_the_app_reads_back_and_edits_through_an_agent() {
 	let world = World::new().await;
 	let ada = world.person("ada@example.com").await;
 	let draft: verily_api::DraftInput = serde_json::from_value(draft("Made in the app")).unwrap();
-	let saved = world.app(&ada, SaveAction { draft }).await.unwrap();
+	let saved = world
+		.app(
+			&ada,
+			SaveAction {
+				draft,
+				new_id: None,
+			},
+		)
+		.await
+		.unwrap();
 	let mine = world
 		.tool(&ada, "get_my_action", json!({"action_id":saved.id}))
 		.await;

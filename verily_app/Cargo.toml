@@ -26,6 +26,7 @@ leptoskit_l10n = { workspace = true }
 leptoskit_plugin_app_integrity = { workspace = true, optional = true }
 leptoskit_plugin_camera = { workspace = true, optional = true }
 leptoskit_plugin_clipboard = { workspace = true, optional = true }
+leptoskit_plugin_crypto = { workspace = true }
 leptoskit_plugin_deep_link = { workspace = true, optional = true }
 leptoskit_plugin_http = { workspace = true, optional = true }
 leptoskit_plugin_linking = { workspace = true, optional = true }
@@ -68,6 +69,7 @@ web = [
   "leptoskit_l10n/web",
   "leptoskit_router/web",
   "dep:leptoskit_plugin_clipboard",
+  "leptoskit_plugin_crypto/web",
   "dep:send_wrapper",
   "dep:wasm-bindgen",
   "dep:wasm-bindgen-futures",
@@ -98,6 +100,7 @@ native = [
   "leptoskit_plugin_app_integrity/guest",
   "leptoskit_plugin_camera/guest",
   "leptoskit_plugin_clipboard/guest",
+  "leptoskit_plugin_crypto/guest",
   "leptoskit_plugin_deep_link/guest",
   "leptoskit_plugin_http/guest",
   "leptoskit_plugin_linking/guest",

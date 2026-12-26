@@ -514,7 +514,7 @@ async fn save(
 	draft: verily_api::DraftInput,
 	publish: bool,
 ) -> rpc::Result<Applied> {
-	let saved = catalogue::save_action(cx, draft).await?;
+	let saved = catalogue::save_action(cx, draft, None).await?;
 	if publish {
 		// Nobody can have funded the terms that were just saved.
 		return publish_draft(cx, saved.id, saved.revision, false).await;
