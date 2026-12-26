@@ -376,10 +376,29 @@ pub(crate) async fn line_up_recordings(cx: &rpc::JobCx) -> rpc::Result<()> {
 	Ok(())
 }
 
-/// Starts the recovery sweep. It runs in line with the other recordings, so
-/// that no more than [`RECORDINGS_AT_ONCE`] are ever checked together, and a
-/// slow check holds up nothing else.
+/// Starts the recovery sweep, unless the last one still waits or runs. When
+/// the verification service hangs, a sweep can take hours. Ticks would pile up
+/// behind it, and a worker that finds nothing else among the 32 jobs it looks
+/// at would do no other work.
 #[rpc::cron("*/5 * * * *")]
+#[rpc::job]
+pub(crate) async fn start_recheck(cx: &rpc::JobCx) -> rpc::Result<()> {
+	let unfinished = JobRow::query()
+		.filter(|row| {
+			row.name.eq(RecheckRecordings::NAME)
+				& (row.state.eq(JobState::Pending) | row.state.eq(JobState::Running))
+		})
+		.exists(&cx.db().system("start the recovery sweep"))
+		.await?;
+	if !unfinished {
+		cx.enqueue(RecheckRecordings {}).await?;
+	}
+	Ok(())
+}
+
+/// The recovery sweep. It runs in line with the other recordings, so that no
+/// more than [`RECORDINGS_AT_ONCE`] are ever checked together, and a slow check
+/// holds up nothing else.
 #[rpc::job(queue = "recordings", retries = 0)]
 pub(crate) async fn recheck_recordings(cx: &rpc::JobCx) -> rpc::Result<()> {
 	if let Some(backend) = cx.state::<BackendHandle>() {
@@ -1654,6 +1673,7 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 pub fn link_jobs() {
 	let _ = verily_maintenance_cron;
 	let _ = line_up_recordings;
+	let _ = start_recheck;
 	let _ = recheck_recordings;
 	let _ = send_payouts;
 	let _ = crate::events::send_events;
@@ -2031,6 +2051,46 @@ mod tests {
 			.all(db)
 			.await
 			.unwrap()
+	}
+
+	/// A service that hangs holds both places for hours. The sweeps that start
+	/// meanwhile must not become a line of their own.
+	#[tokio::test]
+	async fn recovery_sweeps_never_pile_up_behind_slow_checks() {
+		let (db, ..) = seeded("recovery sweeps").await;
+		let db = db.system("recovery sweeps in a test");
+		let cx = rpc::JobCx::new(db.clone(), rpc::Identity::anonymous(), "tick".into(), 1);
+		let sweeps = async || {
+			JobRow::query()
+				.filter(|row| row.name.eq(RecheckRecordings::NAME))
+				.count(&db)
+				.await
+				.unwrap()
+		};
+		let become_all = async |name: &str, state: &str| {
+			let update = format!("UPDATE rpc_jobs SET state = '{state}' WHERE name = '{name}'");
+			let update = Statement::new(update, Vec::<Value>::new());
+			assert_ne!(db.execute(update).await.unwrap(), 0);
+		};
+		for _ in 0..RECORDINGS_AT_ONCE {
+			let job_id = Id::new();
+			cx.enqueue(CheckRecording { job_id }).await.unwrap();
+		}
+		become_all(CheckRecording::NAME, "running").await;
+		for state in ["pending", "running"] {
+			for _ in 0..40 {
+				start_recheck(&cx).await.unwrap();
+				become_all(RecheckRecordings::NAME, state).await;
+			}
+			assert_eq!(sweeps().await, 1, "{state}");
+		}
+		// The next one starts once it has ended, however it did.
+		for (count, state) in (2..).zip(["done", "failed"]) {
+			become_all(RecheckRecordings::NAME, state).await;
+			start_recheck(&cx).await.unwrap();
+			start_recheck(&cx).await.unwrap();
+			assert_eq!(sweeps().await, count);
+		}
 	}
 
 	/// However many recordings wait, a worker still finds the work behind them.
