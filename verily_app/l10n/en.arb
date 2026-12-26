@@ -5072,6 +5072,10 @@
   "@moderationChanged": {
     "description": "Shown when a reviewer's decision wasn't saved, because someone else decided the report or its owner appealed in the meantime."
   },
+  "moderationDecidedFirst": "That report was already decided, so your decision wasn't saved.",
+  "@moderationDecidedFirst": {
+    "description": "Shown above the reports when a reviewer's decision came after someone else's. The report itself has left the list."
+  },
   "moderationHold": "Put on hold",
   "@moderationHold": {
     "description": "Takes the reported item out of use."
