@@ -200,6 +200,43 @@ async fn a_reviewer_is_told_what_the_app_answered_and_nothing_it_did_not() {
 	}
 }
 
+/// Only the answer to a pull check can be a no.
+#[tokio::test]
+async fn an_app_that_says_no_rejects_the_attempt_and_the_person_hears_why() {
+	use crate::serve::external::AppDecision;
+
+	let partner = Partner::new().await;
+	let mut attempt = partner.attempt("walker@example.com").await;
+	// The App answers in place of the proof that the fixture accepted.
+	let mut proof = Evidence::query().one(&partner.db).await.unwrap();
+	proof.delete(&partner.db).await.unwrap();
+	let rules = requirements(&partner.action).unwrap();
+	let tx = partner.db.begin().await.unwrap();
+	crate::serve::external::decide(
+		&tx,
+		&partner.backend.0,
+		&mut attempt,
+		&rules[0].id.to_string(),
+		AppDecision::Rejected,
+		None,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let attempt = Attempt::get(&partner.db, attempt.id).await.unwrap();
+	assert_eq!(attempt.status, "rejected");
+	assert_eq!(
+		progress::reason(&partner.db, &attempt, &rules)
+			.await
+			.unwrap(),
+		Some(verily_api::ProofReason::AppNotConfirmed)
+	);
+	let action = ActionRow::get(&partner.db, partner.action.id)
+		.await
+		.unwrap();
+	assert_eq!(action.verified_completions, 0);
+}
+
 #[tokio::test]
 async fn an_app_hears_nothing_without_a_link_an_address_or_its_own_action() {
 	let partner = Partner::new().await;

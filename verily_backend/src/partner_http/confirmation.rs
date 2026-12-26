@@ -1,5 +1,5 @@
-//! The two wire formats share one app-wide receipt namespace, one App-wide
-//! delivery budget, and one settlement path.
+//! What an App sends to confirm that someone did its action, the App-wide
+//! budget that is charged for it, and the answers.
 
 pub(crate) mod receipt;
 
@@ -11,6 +11,7 @@ use leptoskit_db::Db;
 use leptoskit_db::Tx;
 use leptoskit_rpc as rpc;
 use serde::{Deserialize, Deserializer, de};
+use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;
 use verily_verification::binding::sha256_hex;
@@ -42,26 +43,17 @@ pub(super) enum Budget {
 	Limited(u32),
 }
 
+/// Something that happened in the App: this person did this action then.
 #[derive(Deserialize)]
-#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
-pub(crate) enum ConfirmationBody {
-	Verdict {
-		action_id: Uuid,
-		external_user_id: String,
-		idempotency_key: String,
-		verified: bool,
-		#[serde(alias = "attemptId")]
-		attempt: Option<Uuid>,
-	},
-	Event {
-		event_id: String,
-		action: String,
-		subject: String,
-		#[serde(deserialize_with = "event_time")]
-		occurred_at: DateTime<Utc>,
-		#[serde(default, deserialize_with = "attempt_id")]
-		attempt: Option<Uuid>,
-	},
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ConfirmationBody {
+	pub event_id: String,
+	pub action: String,
+	pub subject: String,
+	#[serde(deserialize_with = "event_time")]
+	pub occurred_at: DateTime<Utc>,
+	#[serde(default, deserialize_with = "attempt_id")]
+	pub attempt: Option<Uuid>,
 }
 
 fn attempt_id<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Uuid>, D::Error> {
@@ -264,10 +256,18 @@ pub(super) fn parse(headers: &HeaderMap, body: &[u8]) -> Result<ConfirmationBody
 	if !json_content_type(headers) {
 		return Err(Refusal::UnsupportedMediaType);
 	}
-	serde_json::from_slice(body).map_err(|error| match error.classify() {
+	let refusal = |error: serde_json::Error| match error.classify() {
 		serde_json::error::Category::Data => Refusal::InvalidField,
 		_ => Refusal::InvalidJson,
-	})
+	};
+	// Read to its end before any field is checked, so a body that is cut off
+	// is not JSON even when a field before the cut is wrong too.
+	let whole = Value::deserialize(&mut serde_json::Deserializer::from_slice(body));
+	// A list is refused before serde can take its items for the fields in order.
+	if !whole.map_err(refusal)?.is_object() {
+		return Err(Refusal::InvalidField);
+	}
+	serde_json::from_slice(body).map_err(refusal)
 }
 
 pub(super) fn json_content_type(headers: &HeaderMap) -> bool {
@@ -309,105 +309,70 @@ fn status_of(error: &rpc::Error) -> StatusCode {
 }
 
 impl ConfirmationBody {
-	/// Preserve existing verdict digests. For a push, bind every normalized
-	/// field as well. The binding already includes the resolved attempt id,
-	/// so distinguish naming that attempt from omitting it. Only the final
-	/// event id may itself contain colons.
+	/// Binds every normalized field of the event to its proof. The binding
+	/// already includes the resolved attempt id, so distinguish naming that
+	/// attempt from omitting it. Only the final event id may itself contain
+	/// colons.
 	pub(crate) fn evidence_digest(&self, binding: &str) -> String {
-		match self {
-			Self::Verdict { .. } => sha256_hex(binding.as_bytes()),
-			Self::Event {
-				action,
-				subject,
-				occurred_at,
-				attempt,
-				event_id,
-			} => sha256_hex(
-				format!(
-					"{binding}:event:{action}:{subject}:{}:{}:{event_id}",
-					occurred_at.timestamp_micros(),
-					attempt.is_some()
-				)
-				.as_bytes(),
-			),
-		}
+		sha256_hex(
+			format!(
+				"{binding}:event:{}:{}:{}:{}:{}",
+				self.action,
+				self.subject,
+				self.occurred_at.timestamp_micros(),
+				self.attempt.is_some(),
+				self.event_id
+			)
+			.as_bytes(),
+		)
 	}
 
 	pub(super) fn validation_error(&self, headers: &HeaderMap) -> Option<Response> {
-		match self {
-			Self::Verdict {
-				idempotency_key: key,
-				..
-			} => {
-				if !(1..=128).contains(&key.chars().count())
-					|| key.trim() != key
-					|| key.chars().any(char::is_control)
-				{
-					return Some(StatusCode::BAD_REQUEST.into_response());
-				}
-			}
-			Self::Event {
-				event_id,
-				action,
-				subject,
-				..
-			} => {
-				if !fresh_timestamp(headers) {
-					return Some(invalid_timestamp());
-				}
-				if !(1..=128).contains(&event_id.len())
-					|| !event_id
-						.bytes()
-						.all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-					|| !valid_action_key(action)
-					|| !subject.strip_prefix("vls_").is_some_and(|s| {
-						s.len() == 22
-							&& s.bytes()
-								.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-					}) {
-					return Some(invalid_field());
-				}
-			}
+		if !fresh_timestamp(headers) {
+			return Some(invalid_timestamp());
+		}
+		if !(1..=128).contains(&self.event_id.len())
+			|| !self
+				.event_id
+				.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+			|| !valid_action_key(&self.action)
+			|| !self.subject.strip_prefix("vls_").is_some_and(|s| {
+				s.len() == 22
+					&& s.bytes()
+						.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+			}) {
+			return Some(invalid_field());
 		}
 		None
 	}
 
 	pub(super) fn accepted(&self, receipt: &ConfirmationReceipt) -> Response {
-		match self {
-			Self::Verdict { .. } => {
-				Json(json!({"id": receipt.id.to_string(), "recorded": true})).into_response()
-			}
-			Self::Event { event_id, .. } => (
-				StatusCode::ACCEPTED,
-				Json(json!({
-					"status": if receipt.duplicate { "duplicate" } else { "accepted" },
-					"eventId": event_id,
-					"attemptStatus": match receipt.status.as_str() {
-						"collecting_evidence" => "collectingEvidence",
-						"pending_review" => "pendingReview",
-						"capacity_reached" => "capacityReached",
-						status => status,
-					},
-				})),
-			)
-				.into_response(),
-		}
+		(
+			StatusCode::ACCEPTED,
+			Json(json!({
+				"status": if receipt.duplicate { "duplicate" } else { "accepted" },
+				"eventId": self.event_id,
+				"attemptStatus": match receipt.status.as_str() {
+					"collecting_evidence" => "collectingEvidence",
+					"pending_review" => "pendingReview",
+					"capacity_reached" => "capacityReached",
+					status => status,
+				},
+			})),
+		)
+			.into_response()
 	}
 
 	/// A decided business rejection, freshly recorded or replayed from its
 	/// receipt. The answer is identical either way but for `duplicate`.
 	pub(super) fn rejected(&self, rejected: &StoredRejection) -> Response {
 		let rejection = rejected.rejection;
-		let status =
-			StatusCode::from_u16(rejection.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-		let Self::Event { event_id, .. } = self else {
-			return status.into_response();
-		};
 		(
-			status,
+			StatusCode::from_u16(rejection.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
 			Json(json!({
 				"status": "rejected",
-				"eventId": event_id,
+				"eventId": self.event_id,
 				"error": rejection.code(),
 				"message": rejection.message(),
 				"duplicate": rejected.duplicate,
@@ -419,20 +384,15 @@ impl ConfirmationBody {
 	/// A delivery that reached no decision. An event id already bound to
 	/// different fields is the one conflict the push contract names; every
 	/// other failure keeps its bare status and rolls back for a retry.
-	pub(super) fn failed(&self, error: &leptoskit_rpc::Error) -> Response {
-		let status =
-			StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-		let Self::Event { event_id, .. } = self else {
-			return status.into_response();
-		};
+	pub(super) fn failed(&self, error: &rpc::Error) -> Response {
 		if error.message() != "confirmationConflict" {
-			return status.into_response();
+			return status_of(error).into_response();
 		}
 		(
 			StatusCode::CONFLICT,
 			Json(json!({
 				"status": "rejected",
-				"eventId": event_id,
+				"eventId": self.event_id,
 				"error": "event_conflict",
 				"message": "This eventId was already used with different fields.",
 			})),

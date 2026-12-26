@@ -396,7 +396,6 @@ pub async fn request_app_verification(
 }
 
 pub(crate) struct ConfirmationReceipt {
-	pub id: Id<VerilyAppConfirmationRow>,
 	pub status: String,
 	pub duplicate: bool,
 }
@@ -475,91 +474,6 @@ fn period_creditable(action: &ActionRow, occurred: DateTime<Utc>, now: DateTime<
 /// an outer `Err` and rolls the delivery back.
 type TargetDecision = Result<ConfirmationTarget, Rejection>;
 
-/// The action, link, named attempt, and occurrence time an event resolves to.
-struct TargetFields {
-	action: ActionRow,
-	link: VerilyAppLinkRow,
-	named: Option<uuid::Uuid>,
-	occurred: chrono::DateTime<Utc>,
-}
-
-/// Resolve the fields an event names. These reads decide the rejections that
-/// depend on committed state; a lookup that merely fails to find something the
-/// App may be able to fix keeps its previous error and leaves the event id
-/// unused.
-async fn target_fields(
-	tx: &Tx,
-	app: &VerilyAppRow,
-	body: &ConfirmationBody,
-	now: chrono::DateTime<Utc>,
-	replay: bool,
-) -> rpc::Result<Result<TargetFields, Rejection>> {
-	Ok(match body {
-		ConfirmationBody::Verdict {
-			action_id,
-			external_user_id,
-			attempt,
-			..
-		} => {
-			let action = ActionRow::get(tx, Id::from_uuid(*action_id)).await?;
-			let Some(link) = external_link(tx, app, external_user_id).await? else {
-				return Ok(Err(Rejection::UnknownAction));
-			};
-			Ok(TargetFields {
-				action,
-				link,
-				named: *attempt,
-				occurred: now,
-			})
-		}
-		ConfirmationBody::Event {
-			action: action_key,
-			subject,
-			occurred_at,
-			attempt,
-			..
-		} => {
-			if !replay
-				&& (*occurred_at < now - Duration::hours(24)
-					|| *occurred_at > now + Duration::minutes(5))
-			{
-				return Ok(Err(Rejection::EventAge));
-			}
-			// The database enforces unique (creator, key) and unique subject.
-			// An external user id, even one spelled like a subject, is never a match.
-			let Some(action) = ActionRow::query()
-				.filter(|a| {
-					a.creator_id.eq(app.owner_id.uuid()) & a.action_key.eq(action_key.clone())
-				})
-				.first(tx)
-				.await?
-			else {
-				return Ok(Err(Rejection::UnknownAction));
-			};
-			// period_key has a display fallback to UTC. A malformed schedule
-			// cannot authorize a completion in a guessed period.
-			match action.recurrence.as_str() {
-				"once" => {}
-				"daily" if action.time_zone.parse::<chrono_tz::Tz>().is_ok() => {}
-				_ => return Ok(Err(Rejection::UnknownAction)),
-			}
-			let Some(link) = VerilyAppLinkRow::query()
-				.filter(|l| l.app_id.eq(app.id) & l.subject.eq(Some(subject.clone())))
-				.first(tx)
-				.await?
-			else {
-				return Ok(Err(Rejection::UnknownSubject));
-			};
-			Ok(TargetFields {
-				action,
-				link,
-				named: *attempt,
-				occurred: *occurred_at,
-			})
-		}
-	})
-}
-
 /// The business rules that turn an event into a target, or into the rejection
 /// the App hears. Resolving a target only reads. The checks that depend on
 /// state a later request changes — and are therefore worth recording — answer
@@ -571,27 +485,40 @@ async fn confirmation_target(
 	now: chrono::DateTime<Utc>,
 	replay: bool,
 ) -> rpc::Result<TargetDecision> {
-	let TargetFields {
-		action,
-		link,
-		named,
-		occurred,
-	} = match target_fields(tx, app, body, now, replay).await? {
-		Ok(fields) => fields,
-		Err(rejection) => return Ok(Err(rejection)),
+	let occurred = body.occurred_at;
+	if !replay && (occurred < now - Duration::hours(24) || occurred > now + Duration::minutes(5)) {
+		return Ok(Err(Rejection::EventAge));
+	}
+	// The database enforces unique (creator, key) and unique subject.
+	// An external user id, even one spelled like a subject, is never a match.
+	let Some(action) = ActionRow::query()
+		.filter(|a| a.creator_id.eq(app.owner_id.uuid()) & a.action_key.eq(body.action.clone()))
+		.first(tx)
+		.await?
+	else {
+		return Ok(Err(Rejection::UnknownAction));
+	};
+	// period_key has a display fallback to UTC. A malformed schedule
+	// cannot authorize a completion in a guessed period.
+	match action.recurrence.as_str() {
+		"once" => {}
+		"daily" if action.time_zone.parse::<chrono_tz::Tz>().is_ok() => {}
+		_ => return Ok(Err(Rejection::UnknownAction)),
+	}
+	let Some(link) = VerilyAppLinkRow::query()
+		.filter(|l| l.app_id.eq(app.id) & l.subject.eq(Some(body.subject.clone())))
+		.first(tx)
+		.await?
+	else {
+		return Ok(Err(Rejection::UnknownSubject));
 	};
 	let rule = bound_rule(&action, app)?;
 	let pull = rule.app_verification_mode == Some(AppVerificationMode::Pull);
-	let event = matches!(body, ConfirmationBody::Event { .. });
-	if pull && named.is_none() {
-		return Ok(Err(if event {
-			Rejection::PullRequiresAttempt
-		} else {
-			Rejection::UnknownAction
-		}));
+	if pull && body.attempt.is_none() {
+		return Ok(Err(Rejection::PullRequiresAttempt));
 	}
 	let period = period_key(&action, occurred);
-	if event && !replay && !period_creditable(&action, occurred, now) {
+	if !replay && !period_creditable(&action, occurred, now) {
 		return Ok(Err(Rejection::EventPeriod));
 	}
 	let attempt = Attempt::query()
@@ -602,7 +529,7 @@ async fn confirmation_target(
 		})
 		.first(tx)
 		.await?
-		.filter(|a| named.is_none_or(|id| id == a.id.uuid()));
+		.filter(|a| body.attempt.is_none_or(|id| id == a.id.uuid()));
 	let Some(attempt) = attempt else {
 		return Ok(Err(Rejection::UnknownAttempt));
 	};
@@ -610,9 +537,10 @@ async fn confirmation_target(
 		.await?
 		.filter(|eligible| eligible.id == link.id)
 		.ok_or_else(unavailable)?;
-	if event && !replay {
+	if !replay {
 		if !pull
-			&& (named.is_some() || rule.app_verification_mode != Some(AppVerificationMode::Push))
+			&& (body.attempt.is_some()
+				|| rule.app_verification_mode != Some(AppVerificationMode::Push))
 		{
 			return Ok(Err(Rejection::NoOpenPullCheck));
 		}
@@ -649,13 +577,8 @@ pub(crate) async fn confirm(
 	body: &ConfirmationBody,
 ) -> rpc::Result<ConfirmationOutcome> {
 	let now = Utc::now();
-	let Some((event_id, payload)) = receipt::event_payload(body) else {
-		return match confirm_delivery(tx, backend, app, body, now, None).await? {
-			Delivery::Confirmed(receipt) => Ok(ConfirmationOutcome::Accepted(receipt)),
-			Delivery::Rejected { rejection, .. } => Err(rejection.into_error()),
-		};
-	};
-	if let Some(stored) = receipt::find(tx, app, event_id).await? {
+	let payload = receipt::payload_digest(body);
+	if let Some(stored) = receipt::find(tx, app, &body.event_id).await? {
 		let rejection = stored.rejection()?;
 		return if stored.payload_digest == payload {
 			Ok(ConfirmationOutcome::Rejected(
@@ -665,11 +588,11 @@ pub(crate) async fn confirm(
 			Err(rpc::Error::conflict("confirmationConflict"))
 		};
 	}
-	match confirm_delivery(tx, backend, app, body, now, Some(&payload)).await? {
+	match confirm_delivery(tx, backend, app, body, now, &payload).await? {
 		Delivery::Confirmed(receipt) => Ok(ConfirmationOutcome::Accepted(receipt)),
 		Delivery::Rejected { rejection, durable } => {
 			if durable {
-				receipt::record(tx, app, event_id, &payload, rejection).await?;
+				receipt::record(tx, app, &body.event_id, &payload, rejection).await?;
 			}
 			Ok(ConfirmationOutcome::Rejected(
 				receipt::StoredRejection::recorded(rejection),
@@ -686,35 +609,24 @@ async fn confirm_delivery(
 	app: &VerilyAppRow,
 	body: &ConfirmationBody,
 	now: chrono::DateTime<Utc>,
-	payload: Option<&str>,
+	payload: &str,
 ) -> rpc::Result<Delivery> {
-	let (key, verified) = match body {
-		ConfirmationBody::Verdict {
-			idempotency_key,
-			verified,
-			..
-		} => (idempotency_key, *verified),
-		ConfirmationBody::Event { event_id, .. } => (event_id, true),
-	};
 	let previous = VerilyAppConfirmationRow::query()
-		.filter(|r| r.app_id.eq(app.id) & r.idempotency_key.eq(key.to_owned()))
+		.filter(|r| r.app_id.eq(app.id) & r.idempotency_key.eq(body.event_id.clone()))
 		.limit(2)
 		.all(tx)
 		.await?;
 	// An event id is bound to the fields that first carried it, whichever
 	// outcome it got. A different payload can never reach the confirmation
-	// path under the same id.
-	if let Some(payload) = payload {
-		for row in previous
-			.iter()
-			.filter_map(|row| row.payload_digest.as_deref())
-		{
-			if row != payload {
-				return Err(rpc::Error::conflict("confirmationConflict"));
-			}
-		}
+	// path under the same id. A row without a digest is told apart below, by
+	// the proof it left.
+	if previous
+		.iter()
+		.filter_map(|row| row.payload_digest.as_deref())
+		.any(|stored| stored != payload)
+	{
+		return Err(rpc::Error::conflict("confirmationConflict"));
 	}
-	let durable = payload.is_some() && previous.is_empty();
 	let ConfirmationTarget {
 		action,
 		link,
@@ -722,7 +634,12 @@ async fn confirm_delivery(
 		attempt,
 	} = match confirmation_target(tx, app, body, now, !previous.is_empty()).await? {
 		Ok(target) => target,
-		Err(rejection) => return Ok(Delivery::Rejected { rejection, durable }),
+		Err(rejection) => {
+			return Ok(Delivery::Rejected {
+				rejection,
+				durable: previous.is_empty(),
+			});
+		}
 	};
 	let evidence = |id: Id<VerilyAppConfirmationRow>| {
 		body.evidence_digest(&format!(
@@ -734,7 +651,7 @@ async fn confirm_delivery(
 		if let [row] = previous.as_slice()
 			&& row.action_id == action.id
 			&& row.external_user_id == link.external_user_id
-			&& row.verified == verified
+			&& row.verified
 			&& Evidence::query()
 				.filter(|e| {
 					e.attempt_id.eq(attempt.id)
@@ -745,7 +662,6 @@ async fn confirm_delivery(
 				.await?
 		{
 			return Ok(Delivery::Confirmed(ConfirmationReceipt {
-				id: row.id,
 				status: attempt.status,
 				duplicate: true,
 			}));
@@ -755,10 +671,10 @@ async fn confirm_delivery(
 	if !is_open(&action, now) || attempt.status != "collecting_evidence" {
 		return Ok(Delivery::Rejected {
 			rejection: Rejection::AttemptClosed,
-			durable,
+			durable: true,
 		});
 	}
-	if verified && rule.app_verification_mode != Some(AppVerificationMode::Pull) {
+	if rule.app_verification_mode != Some(AppVerificationMode::Pull) {
 		super::moderation::check_safety(tx, &attempt).await?;
 	}
 	record_confirmation(
@@ -771,10 +687,7 @@ async fn confirm_delivery(
 			link,
 			rule,
 			attempt,
-			key: key.as_str(),
-			verified,
 			payload,
-			durable,
 		},
 	)
 	.await
@@ -789,10 +702,7 @@ struct FreshConfirmation<'a> {
 	link: VerilyAppLinkRow,
 	rule: ActionRequirementView,
 	attempt: Attempt,
-	key: &'a str,
-	verified: bool,
-	payload: Option<&'a str>,
-	durable: bool,
+	payload: &'a str,
 }
 
 /// Answers the pull check the event names, appends the receipt, records the
@@ -809,10 +719,7 @@ async fn record_confirmation(
 		link,
 		rule,
 		mut attempt,
-		key,
-		verified,
 		payload,
-		durable,
 	} = fresh;
 	if rule.app_verification_mode == Some(AppVerificationMode::Pull) {
 		// Only a partner that returned pending can follow up for this attempt.
@@ -825,24 +732,21 @@ async fn record_confirmation(
 			});
 		let Some(mut check) = check else {
 			return Ok(Delivery::Rejected {
-				rejection: match body {
-					ConfirmationBody::Event { .. } => Rejection::NoOpenPullCheck,
-					ConfirmationBody::Verdict { .. } => Rejection::UnknownAction,
-				},
-				durable,
+				rejection: Rejection::NoOpenPullCheck,
+				durable: true,
 			});
 		};
 		pull_target(tx, &check).await?;
-		if verified { "verified" } else { "rejected" }.clone_into(&mut check.status);
+		"verified".clone_into(&mut check.status);
 		check.save(tx).await?;
 	}
 	let row = NewVerilyAppConfirmationRow {
 		app_id: app.id,
 		action_id: action.id,
 		external_user_id: link.external_user_id,
-		idempotency_key: key.to_owned(),
-		verified,
-		payload_digest: payload.map(str::to_owned),
+		idempotency_key: body.event_id.clone(),
+		verified: true,
+		payload_digest: Some(payload.to_owned()),
 	}
 	.insert(tx)
 	.await?;
@@ -855,12 +759,11 @@ async fn record_confirmation(
 		backend,
 		&mut attempt,
 		&rule.id.to_string(),
-		AppDecision::from_verdict(verified),
+		AppDecision::Accepted,
 		Some(hash),
 	)
 	.await?;
 	Ok(Delivery::Confirmed(ConfirmationReceipt {
-		id: row.id,
 		status: attempt.status,
 		duplicate: false,
 	}))
@@ -871,16 +774,6 @@ pub(crate) enum AppDecision {
 	Accepted,
 	Rejected,
 	Expired,
-}
-
-impl AppDecision {
-	fn from_verdict(verified: bool) -> Self {
-		if verified {
-			Self::Accepted
-		} else {
-			Self::Rejected
-		}
-	}
 }
 
 /// Evidence, decision, settlement and the partner receipt or job update
