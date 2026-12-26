@@ -1,0 +1,646 @@
+//! Reporting an action, and what an owner can do about a safety decision.
+//!
+//! A report goes to Verily's reviewers and never to the creator. An owner sees
+//! what was decided about something of theirs, never who reported it or what
+//! they wrote.
+
+use leptoskit::component;
+use leptoskit::native::Live;
+use leptoskit::native::Role as AriaRole;
+use leptoskit::prelude::Element;
+use leptoskit::prelude::FocusRequest;
+use leptoskit::prelude::Fragment;
+use leptoskit::prelude::Gesture;
+use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
+use leptoskit::prelude::RwSignal;
+use leptoskit::prelude::Set;
+use leptoskit::prelude::Text;
+use leptoskit::prelude::TextArea;
+use leptoskit::prelude::View;
+use leptoskit::query::MutationScope;
+use leptoskit::rpc::FnError;
+use leptoskit::rpc::client::mutation_scope;
+use leptoskit::rpc::client::query_scope;
+use leptoskit::rpc::client::use_rpc_query;
+use leptoskit_skribble::WiredRadio;
+
+use crate::chrome;
+use crate::l10n::L10n;
+use crate::l10n::use_l10n;
+use crate::model::MAX_REPORT_CHARS;
+use crate::model::MAX_SAFETY_APPEAL_CHARS;
+use crate::model::ModerationCaseRow;
+use crate::model::ReportCategory;
+use crate::model::safety_text;
+use crate::ops::AppealModeration;
+use crate::ops::ListMyModerationCases;
+use crate::ops::ReportContent;
+use crate::state::mutation;
+use crate::state::remember;
+use crate::theme;
+use crate::theme::Role;
+
+/// Reports one action, at the end of its page. The form opens on request, and
+/// closing it keeps what was written.
+#[component]
+pub(crate) fn ReportAction(action_id: String) -> Element {
+	report_form(action_id, mutation_scope::<ReportContent>())
+}
+
+fn report_form(
+	action_id: String,
+	scope: MutationScope<ReportContent, ModerationCaseRow, FnError>,
+) -> Element {
+	let l10n = use_l10n();
+	let seed = chrome::seed_for(&action_id);
+	let key = format!("report.{action_id}");
+	let open = remember(&format!("{key}.open"), || false);
+	let category = remember(&format!("{key}.category"), || None::<ReportCategory>);
+	let words = remember(&format!("{key}.words"), String::new);
+	let feedback = remember(&format!("{key}.feedback"), String::new);
+	let send = mutation(
+		&format!("{key}.send"),
+		scope
+			// The action's page isn't asked for again. A report can put the
+			// action on hold, and then the thanks would go with the page.
+			.with_on_success(move |_| {
+				open.set(false);
+				category.set(None);
+				words.set(String::new());
+				feedback.set(l10n.report_sent().to_owned());
+			})
+			.with_on_error(move |args| {
+				feedback.set(report_refusal(&l10n, args.error.message()).to_owned());
+			}),
+	);
+	let form = if open.get() {
+		let pending = send.is_pending();
+		let report = move || {
+			Some(ReportContent {
+				target_kind: "action".to_owned(),
+				target_id: action_id.clone(),
+				category: category.get_untracked()?,
+				details: safety_text(&words.get_untracked(), MAX_REPORT_CHARS)?.to_owned(),
+			})
+		};
+		let ready =
+			category.get().is_some() && safety_text(&words.get(), MAX_REPORT_CHARS).is_some();
+		chrome::Card(
+			seed + 31,
+			Fragment::new()
+				.with(chrome::Title(l10n.report_title()))
+				.with(chrome::Muted(l10n.report_body()))
+				.with(chrome::Muted(l10n.report_emergency()))
+				.with(reasons(&l10n, category, pending))
+				.with(long_field(
+					l10n.report_details_label(),
+					l10n.report_details_helper(),
+					words,
+					pending,
+				))
+				.with(
+					chrome::Primary::builder()
+						.label(l10n.report_send())
+						.disabled(pending || !ready)
+						.on_press(move || {
+							if send.is_pending() {
+								return;
+							}
+							if let Some(report) = report() {
+								feedback.set(String::new());
+								send.mutate(report);
+							}
+						})
+						.seed(seed + 32)
+						.build(),
+				)
+				.with(
+					chrome::Quiet::builder()
+						.label(l10n.dialog_cancel())
+						.disabled(pending)
+						.on_press(move || {
+							feedback.set(String::new());
+							open.set(false);
+						})
+						.seed(seed + 33)
+						.build(),
+				),
+		)
+	} else {
+		chrome::Quiet::builder()
+			.label(l10n.report_open())
+			.on_press(move || {
+				feedback.set(String::new());
+				open.set(true);
+			})
+			.seed(seed + 30)
+			.build()
+	};
+	View()
+		.test_id("report-action")
+		.class(theme::STACK)
+		.child(form)
+		.child(said(feedback))
+}
+
+/// Why a report was turned down, in plain words.
+fn report_refusal(l10n: &L10n, code: &str) -> &'static str {
+	match code {
+		"rateLimited" => l10n.report_limited(),
+		"notFound" => l10n.action_not_found_title(),
+		_ => l10n.report_failed(),
+	}
+}
+
+/// One reason to choose from the list that the server knows.
+fn reasons(l10n: &L10n, category: RwSignal<Option<ReportCategory>>, disabled: bool) -> Element {
+	View()
+		.role(AriaRole::RadioGroup)
+		.aria_label(l10n.report_title())
+		.class("w-full min-w-0 flex-row flex-wrap gap-x-4 gap-y-1")
+		.children(
+			ReportCategory::ALL
+				.into_iter()
+				.zip(340..)
+				.map(|(reason, seed)| {
+					WiredRadio::builder()
+						.theme(theme::PEN)
+						.label(l10n.moderation_reason(reason.as_str()))
+						.selected(category.get() == Some(reason))
+						.seed(seed)
+						.on_select(move || {
+							if !disabled {
+								category.set(Some(reason));
+							}
+						})
+						.build()
+				}),
+		)
+}
+
+/// What is out of use for safety, or was appealed, among the viewer's own
+/// things. `about` narrows it to one of them, on that one's own page, which
+/// already names it. It is nothing while there is nothing to tell.
+#[component]
+pub(crate) fn SafetyDecisions(#[prop(optional, into)] about: Option<String>) -> Element {
+	let l10n = use_l10n();
+	let cases = use_rpc_query(|| ListMyModerationCases {});
+	if cases.is_error() {
+		return chrome::Failed(l10n.safety_load_failed(), l10n.dialog_retry(), move || {
+			cases.refetch();
+		});
+	}
+	let held = cases
+		.data()
+		.unwrap_or_default()
+		.into_iter()
+		.filter(|case| case.owned && case.held)
+		.filter(|case| about.as_ref().is_none_or(|id| *id == case.target_id))
+		.map(|case| ModerationCaseRow {
+			title: case.title.filter(|_| about.is_none()),
+			..case
+		})
+		.collect::<Vec<_>>();
+	if held.is_empty() {
+		return View().aria_hidden(true);
+	}
+	View()
+		.class(theme::STACK)
+		.children(
+			about
+				.is_none()
+				.then(|| chrome::Title(l10n.safety_heading())),
+		)
+		.children(
+			held.into_iter()
+				.map(|case| decision(case, mutation_scope::<AppealModeration>())),
+		)
+}
+
+/// One decision, with the way to appeal it while that is possible.
+fn decision(
+	case: ModerationCaseRow,
+	scope: MutationScope<AppealModeration, ModerationCaseRow, FnError>,
+) -> Element {
+	let l10n = use_l10n();
+	let seed = chrome::seed_for(&case.id);
+	let key = format!("safety.{}", case.id);
+	let open = remember(&format!("{key}.open"), || false);
+	let words = remember(&format!("{key}.words"), String::new);
+	let feedback = remember(&format!("{key}.feedback"), String::new);
+	let send = mutation(
+		&format!("{key}.send"),
+		scope
+			.with_on_success_async(move |args| async move {
+				open.set(false);
+				words.set(String::new());
+				args.client
+					.invalidate_scope(&query_scope::<ListMyModerationCases>())
+					.await;
+			})
+			.with_on_error_async(move |args| async move {
+				if args.error.message() != "cannotAppeal" {
+					feedback.set(l10n.me_appeal_failed().to_owned());
+					return;
+				}
+				// The week ran out, or it was appealed on another phone.
+				open.set(false);
+				args.client
+					.invalidate_scope(&query_scope::<ListMyModerationCases>())
+					.await;
+			}),
+	);
+	let decided = matches!(case.status.as_str(), "held" | "removed");
+	let appeal = if !decided {
+		None
+	} else if !case.can_appeal {
+		Some(chrome::Muted(l10n.safety_appeal_closed()))
+	} else if open.get() {
+		let id = case.id.clone();
+		let pending = send.is_pending();
+		let ready = safety_text(&words.get(), MAX_SAFETY_APPEAL_CHARS).is_some();
+		Some(
+			View()
+				.class(theme::STACK)
+				.child(chrome::Title(l10n.me_appeal_title()))
+				.child(long_field(
+					l10n.safety_appeal_label(),
+					l10n.safety_appeal_helper(),
+					words,
+					pending,
+				))
+				.child(
+					chrome::Primary::builder()
+						.label(l10n.me_appeal_send())
+						.disabled(pending || !ready)
+						.on_press(move || {
+							if send.is_pending() {
+								return;
+							}
+							let words = words.get_untracked();
+							if let Some(reason) = safety_text(&words, MAX_SAFETY_APPEAL_CHARS) {
+								feedback.set(String::new());
+								send.mutate(AppealModeration {
+									case_id: id.clone(),
+									reason: reason.to_owned(),
+								});
+							}
+						})
+						.seed(seed + 3)
+						.build(),
+				)
+				.child(
+					chrome::Quiet::builder()
+						.label(l10n.me_appeal_cancel())
+						.disabled(pending)
+						.on_press(move || {
+							feedback.set(String::new());
+							open.set(false);
+						})
+						.seed(seed + 4)
+						.build(),
+				),
+		)
+	} else {
+		Some(
+			View()
+				.class(theme::STACK)
+				.child(chrome::Muted(l10n.safety_appeal_invite()))
+				.child(
+					chrome::Quiet::builder()
+						.label(l10n.me_appeal())
+						.on_press(move || open.set(true))
+						.seed(seed + 2)
+						.build(),
+				),
+		)
+	};
+	chrome::Card(
+		seed,
+		Fragment::new()
+			.with(chrome::Chip(
+				Role::Review,
+				l10n.safety_target(&case.target_kind),
+				seed + 1,
+			))
+			.with(case.title.map(chrome::Title))
+			.with(chrome::Body(l10n.safety_state(&case.status)))
+			.with(chrome::Muted(
+				l10n.safety_reason(&l10n.moderation_reason(&case.reason)),
+			))
+			.with(appeal)
+			.with(said(feedback)),
+	)
+}
+
+/// What came of sending. The line is there while it is empty, because a screen
+/// reader only speaks up when a line it already knows changes.
+fn said(feedback: RwSignal<String>) -> Element {
+	let text = feedback.get();
+	View()
+		.aria_live(Live::Polite)
+		.children((!text.is_empty()).then(|| chrome::Body(text)))
+}
+
+/// A field with room for several lines, and how much it takes under it. Its
+/// whole frame takes the focus.
+fn long_field(
+	label: &'static str,
+	helper: &'static str,
+	words: RwSignal<String>,
+	disabled: bool,
+) -> Element {
+	let focus = FocusRequest::new();
+	View()
+		.class("w-full min-w-0 gap-2")
+		.child(
+			Text(label)
+				.class(format!("{} {}", theme::LABEL, theme::ink()))
+				.aria_hidden(true),
+		)
+		.child(
+			View()
+				.class(theme::FRAME)
+				.class(if disabled { "opacity-70" } else { "" })
+				.gesture(Gesture::tap().on_end(move |_| focus.request()))
+				.child(
+					TextArea()
+						.focus_on(focus)
+						.class(theme::INPUT)
+						.class("h-28 leading-[1.45]")
+						.class(theme::ink())
+						.aria_label(label)
+						.enabled(!disabled)
+						.value(words.get())
+						.on_change(move |next: &str| words.set(next.to_owned())),
+				),
+		)
+		.child(chrome::Muted(helper))
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+	use std::sync::Mutex;
+	use std::time::Duration;
+	use std::time::Instant;
+
+	use leptoskit::query::use_query_client;
+	use leptoskit_testing::Finder;
+	use leptoskit_testing::WidgetTester;
+
+	use super::*;
+	use crate::partner_test::button;
+	use crate::partner_test::tester_with_height;
+
+	const WORDS: &str = "The crossing has no signal at night.";
+
+	fn case(status: &str, can_appeal: bool) -> ModerationCaseRow {
+		ModerationCaseRow {
+			id: format!("case-{status}"),
+			target_kind: "action".into(),
+			target_id: "mural".into(),
+			reason: "dangerous_activity".into(),
+			status: status.into(),
+			notes: None,
+			held: true,
+			can_appeal,
+			owned: true,
+			title: Some("Mural crossing".into()),
+		}
+	}
+
+	fn settle(ui: &mut WidgetTester, text: &str) {
+		let until = Instant::now() + Duration::from_secs(5);
+		while ui.find_all(&Finder::text(text)).is_empty() {
+			assert!(Instant::now() < until, "never said {text:?}");
+			crate::test_runtime::settle();
+			std::thread::sleep(Duration::from_millis(1));
+			ui.pump();
+		}
+	}
+
+	/// The report form, answered by `answer`, with every report that was sent.
+	fn reporting(
+		answer: impl Fn() -> Result<ModerationCaseRow, FnError> + Send + Sync + 'static,
+	) -> (WidgetTester, Arc<Mutex<Vec<ReportContent>>>) {
+		let sent = Arc::new(Mutex::new(Vec::new()));
+		let seen = sent.clone();
+		let scope = MutationScope::new(move |report: ReportContent| {
+			seen.lock().unwrap().push(report);
+			std::future::ready(answer())
+		});
+		let ui = tester_with_height(move || report_form("mural".into(), scope.clone()), 1600.0);
+		(ui, sent)
+	}
+
+	fn write_report(ui: &mut WidgetTester) {
+		ui.tap(&button("Report this action")).unwrap();
+		ui.pump();
+		ui.tap(&Finder::aria_role(AriaRole::Radio, "Dangerous activity"))
+			.unwrap();
+		ui.pump();
+		ui.enter_text(&Finder::label("What did you see?"), format!("  {WORDS} "))
+			.unwrap();
+		ui.pump();
+	}
+
+	#[test]
+	fn a_report_needs_a_reason_and_words_before_it_can_be_sent() {
+		let (mut ui, sent) = reporting(|| Ok(case("open", false)));
+		ui.tap(&button("Report this action")).unwrap();
+		ui.pump();
+		assert_eq!(
+			ReportCategory::ALL.len(),
+			ReportCategory::ALL
+				.iter()
+				.filter(|reason| {
+					let label = L10n::new(&[]).moderation_reason(reason.as_str());
+					ui.find(&Finder::aria_role(AriaRole::Radio, &label)).is_ok()
+				})
+				.count()
+		);
+		assert!(ui.tap(&button("Send report")).is_err());
+		ui.tap(&Finder::aria_role(AriaRole::Radio, "Spam")).unwrap();
+		ui.pump();
+		assert!(ui.tap(&button("Send report")).is_err());
+		let field = Finder::label("What did you see?");
+		ui.enter_text(&field, "Too short").unwrap();
+		ui.pump();
+		assert!(ui.tap(&button("Send report")).is_err());
+		ui.enter_text(&field, WORDS).unwrap();
+		ui.pump();
+		ui.tap(&button("Send report")).unwrap();
+		crate::test_runtime::settle();
+		assert_eq!(sent.lock().unwrap().len(), 1);
+	}
+
+	#[test]
+	fn a_report_says_what_was_chosen_and_thanks_for_it() {
+		let (mut ui, sent) = reporting(|| Ok(case("open", false)));
+		write_report(&mut ui);
+		ui.tap(&button("Send report")).unwrap();
+		settle(&mut ui, "Thanks for telling us. A person will look at it.");
+		let sent = sent.lock().unwrap();
+		assert_eq!(sent.len(), 1);
+		assert_eq!(sent[0].target_kind, "action");
+		assert_eq!(sent[0].target_id, "mural");
+		assert_eq!(sent[0].category, ReportCategory::DangerousActivity);
+		assert_eq!(sent[0].details, WORDS);
+		assert_eq!(ui.find_all(&button("Send report")).len(), 0);
+	}
+
+	#[test]
+	fn a_report_that_fails_keeps_its_words_and_says_why() {
+		for (code, said) in [
+			(
+				"rateLimited",
+				"You've reported this creator many times today. Please try again tomorrow.",
+			),
+			("notFound", "This action isn't here"),
+			(
+				"connection",
+				"We couldn't send your report. Please try again.",
+			),
+		] {
+			let (mut ui, _) = reporting(move || Err(FnError::Server(code.into())));
+			write_report(&mut ui);
+			ui.tap(&button("Send report")).unwrap();
+			settle(&mut ui, said);
+			let field = ui.find(&Finder::label("What did you see?")).unwrap();
+			assert!(field.props.value.as_deref().unwrap().contains(WORDS));
+			ui.tap(&button("Send report")).unwrap();
+		}
+	}
+
+	/// The owner's part of a page, with the cases that the server knows.
+	fn deciding(cases: Vec<ModerationCaseRow>, about: Option<&'static str>) -> WidgetTester {
+		let mut known = Some(cases);
+		tester_with_height(
+			move || {
+				if let Some(cases) = known.take() {
+					use_query_client().set_query_data(
+						&query_scope::<ListMyModerationCases>(),
+						ListMyModerationCases {}.into(),
+						cases,
+					);
+				}
+				SafetyDecisions(about.map(str::to_owned))
+			},
+			1600.0,
+		)
+	}
+
+	#[test]
+	fn an_owner_sees_what_is_on_hold_and_why() {
+		let l10n = L10n::new(&[]);
+		for status in ["open", "under_review", "held", "removed", "appealed"] {
+			let ui = deciding(vec![case(status, false)], None);
+			for text in [
+				"Safety decisions",
+				"Mural crossing",
+				"Reported for: Dangerous activity",
+				&l10n.safety_state(status),
+			] {
+				assert_eq!(
+					ui.find_all(&Finder::text(text)).len(),
+					1,
+					"{status}: {text}"
+				);
+			}
+			let decided = matches!(status, "held" | "removed");
+			assert_eq!(
+				ui.find_all(&Finder::text(l10n.safety_appeal_closed()))
+					.len(),
+				usize::from(decided),
+				"{status}"
+			);
+			assert_eq!(ui.find_all(&button("Appeal")).len(), 0);
+		}
+	}
+
+	#[test]
+	fn nothing_is_said_about_other_peoples_things_or_what_is_back_in_use() {
+		let reported = ModerationCaseRow {
+			owned: false,
+			title: None,
+			..case("held", false)
+		};
+		let cleared = ModerationCaseRow {
+			held: false,
+			..case("cleared", false)
+		};
+		let ui = deciding(vec![reported, cleared], None);
+		assert_eq!(ui.find_all(&Finder::text("Safety decisions")).len(), 0);
+		assert_eq!(ui.find_all(&Finder::text("Mural crossing")).len(), 0);
+
+		// Another action's page doesn't show this one's decision either.
+		for (about, shown) in [("river", 0), ("mural", 1)] {
+			let ui = deciding(vec![case("held", true)], Some(about));
+			let reason = Finder::text("Reported for: Dangerous activity");
+			assert_eq!(ui.find_all(&reason).len(), shown, "{about}");
+			assert_eq!(ui.find_all(&button("Appeal")).len(), shown, "{about}");
+		}
+	}
+
+	#[test]
+	fn the_actions_own_page_shows_its_decision_without_naming_it_again() {
+		let ui = deciding(vec![case("held", true)], Some("mural"));
+		for text in ["Safety decisions", "Mural crossing"] {
+			assert_eq!(ui.find_all(&Finder::text(text)).len(), 0, "{text}");
+		}
+		assert_eq!(ui.find_all(&button("Appeal")).len(), 1);
+	}
+
+	#[test]
+	fn an_appeal_sends_the_owners_words_once() {
+		let sent = Arc::new(Mutex::new(Vec::new()));
+		let seen = sent.clone();
+		let scope = MutationScope::new(move |appeal: AppealModeration| {
+			seen.lock().unwrap().push(appeal);
+			std::future::pending::<Result<ModerationCaseRow, FnError>>()
+		});
+		let mut ui = tester_with_height(
+			move || decision(case("removed", true), scope.clone()),
+			1600.0,
+		);
+		ui.tap(&button("Appeal")).unwrap();
+		ui.pump();
+		let field = Finder::label("Why should we look again?");
+		assert!(ui.tap(&button("Send appeal")).is_err());
+		ui.enter_text(&field, "x".repeat(MAX_SAFETY_APPEAL_CHARS + 1))
+			.unwrap();
+		ui.pump();
+		assert!(ui.tap(&button("Send appeal")).is_err());
+		ui.enter_text(&field, WORDS).unwrap();
+		ui.pump();
+		ui.tap(&button("Send appeal")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert!(ui.tap(&button("Send appeal")).is_err());
+		let sent = sent.lock().unwrap();
+		assert_eq!(sent.len(), 1);
+		assert_eq!(sent[0].case_id, "case-removed");
+		assert_eq!(sent[0].reason, WORDS);
+	}
+
+	#[test]
+	fn an_appeal_that_fails_can_be_sent_again() {
+		let scope = MutationScope::new(|_: AppealModeration| {
+			std::future::ready(Err::<ModerationCaseRow, _>(FnError::Server(
+				"connection".into(),
+			)))
+		});
+		let mut ui =
+			tester_with_height(move || decision(case("held", true), scope.clone()), 1600.0);
+		ui.tap(&button("Appeal")).unwrap();
+		ui.pump();
+		ui.enter_text(&Finder::label("Why should we look again?"), WORDS)
+			.unwrap();
+		ui.pump();
+		ui.tap(&button("Send appeal")).unwrap();
+		settle(&mut ui, "We couldn't send your appeal. Please try again.");
+		ui.tap(&button("Send appeal")).unwrap();
+	}
+}

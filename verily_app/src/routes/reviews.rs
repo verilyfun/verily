@@ -939,6 +939,8 @@ mod tests {
 			notes: None,
 			held: false,
 			can_appeal: false,
+			owned: false,
+			title: None,
 		});
 		client.set_query_data(&private_queue(), (), ReviewQueue::new(proofs.collect()));
 		client.set_query_data(
