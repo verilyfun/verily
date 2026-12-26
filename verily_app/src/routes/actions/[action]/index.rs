@@ -2049,6 +2049,7 @@ mod tests {
 			started_at: Some(OPENS.into()),
 			reason: None,
 			no_reward: None,
+			can_continue: status == AttemptStatus::CollectingEvidence,
 		}
 	}
 
