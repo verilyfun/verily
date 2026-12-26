@@ -371,8 +371,9 @@ rely on that alone: send the link to people who might want to do it.
 To get the link, select **View action** in **Create**, and then **Copy link**
 under **This is your action**. A draft has no such button, because nobody else
 can open it. People need to sign in before they can see the action, and they
-need the phone app to capture proof. To be paid, they link a wallet under **Me**
-in the Android app.
+need the phone app to capture proof. In a phone's browser, the sign-in page has a
+button that opens the action in the app. To be paid, they link a wallet under
+**Me** in the Android app.
 
 Look at the page as they will: in **Create**, select **View action**.
 
