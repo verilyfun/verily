@@ -970,10 +970,18 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		| Phase::Refused(_)
 		| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
 	};
-	let (beside_picture, top) = if filming {
-		(Some(top), None)
+	let stop = (phase.get() == Phase::Recording).then(|| {
+		chrome::Primary::builder()
+			.label(l10n.capture_record_stop())
+			.disabled(stop_rec.is_pending())
+			.on_press(stop_recording)
+			.seed(817)
+			.build()
+	});
+	let (around, top, stop_in_page) = if filming {
+		(Some((top, stop)), None, None)
 	} else {
-		(None, Some(top))
+		(None, Some(top), stop)
 	};
 	let page = chrome::Page::builder()
 		.children(
@@ -1064,14 +1072,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							chrome::Muted(l10n.capture_minimum_hint(limits.min_seconds.into()))
 						}),
 				)
-				.with((phase.get() == Phase::Recording).then(|| {
-					chrome::Primary::builder()
-						.label(l10n.capture_record_stop())
-						.disabled(stop_rec.is_pending())
-						.on_press(stop_recording)
-						.seed(817)
-						.build()
-				}))
+				.with(stop_in_page)
 				.with((phase.get() == Phase::PluginMissing).then(|| {
 					chrome::Card(
 						801,
@@ -1338,8 +1339,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				})),
 		)
 		.build();
-	match beside_picture {
-		Some(beside) => around_picture(beside, page),
+	match around {
+		Some((beside, stop)) => around_picture(beside, page, stop),
 		None => page,
 	}
 }
@@ -1348,8 +1349,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 /// the top right, 42% of the width and 38% of the height inside the safe area
 /// (`CameraViewfinder.kt` and `CameraPreview.swift`). So `beside` stays to its
 /// left, and the `page` scrolls below it. The margin at the bottom is as wide
-/// as the picture's gap at the top.
-fn around_picture(beside: Element, page: Element) -> Element {
+/// as the picture's gap at the top. `stop` stays below the page, in reach also
+/// on a small phone or one held sideways.
+fn around_picture(beside: Element, page: Element, stop: Option<Element>) -> Element {
 	View()
 		.class(theme::PANE)
 		.child(
@@ -1358,6 +1360,11 @@ fn around_picture(beside: Element, page: Element) -> Element {
 				.child(View().class("w-1/2").child(beside)),
 		)
 		.child(page.test_id("capture-below-picture"))
+		.children(stop.map(|stop| {
+			View()
+				.class(format!("{} shrink-0 py-3", theme::COLUMN))
+				.child(stop)
+		}))
 }
 
 /// Says that the phone is recording, and for how long. The camera's picture
@@ -2741,6 +2748,19 @@ mod tests {
 				tester.find(&clock).unwrap().frame,
 			);
 			assert!(line.x >= live.x && line.x + line.width <= live.x + live.width);
+		}
+		// Held sideways there is little room, but Stop never has to be looked for.
+		let stop = Finder::aria_role(AriaRole::Button, "Stop recording");
+		for (width, height) in [(568.0, 320.0), (844.0, 390.0)] {
+			tester.resize(width, height).unwrap();
+			tester.pump();
+			let frame = tester.find(&stop).unwrap().frame;
+			assert!(frame.y >= 12.0 + height * 0.38, "{frame:?}");
+			assert!(frame.y + frame.height <= height, "{frame:?}");
+			let page = tester
+				.find(&Finder::test_id("capture-below-picture"))
+				.unwrap();
+			assert!(page.frame.height >= 80.0, "{:?}", page.frame);
 		}
 	}
 
