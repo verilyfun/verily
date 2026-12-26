@@ -669,7 +669,7 @@ fn example_key(rows: &[VerilyAppAction]) -> Option<&str> {
 
 /// The documented confirmation, for `bash` and `zsh`. A key has only letters,
 /// digits and hyphens, so it needs no escaping. Verily answers an event's id
-/// only once, so each run makes a new one.
+/// only once, so each run makes a new one, also within the same second.
 fn request(origin: &str, action_key: &str) -> String {
 	format!(
 		r#"VERILY_APP_KEY='your-app-key'
@@ -681,7 +681,7 @@ curl --include '{origin}/api/v1/confirmations' \
   --header 'Content-Type: application/json' \
   --data @- <<EOF
 {{
-  "eventId": "test-$(date +%s)",
+  "eventId": "test-$(date +%s)-$RANDOM",
   "action": "$VERILY_ACTION",
   "subject": "$VERILY_SUBJECT",
   "occurredAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -2027,7 +2027,7 @@ curl --include 'https://verily.example/api/v1/confirmations' \
   --header 'Content-Type: application/json' \
   --data @- <<EOF
 {
-  "eventId": "test-$(date +%s)",
+  "eventId": "test-$(date +%s)-$RANDOM",
   "action": "$VERILY_ACTION",
   "subject": "$VERILY_SUBJECT",
   "occurredAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"

@@ -3,6 +3,7 @@
 mod support;
 
 use chrono::Duration;
+use chrono::SecondsFormat;
 use chrono::Utc;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::to_bytes;
@@ -172,7 +173,7 @@ async fn an_action_made_in_the_app_is_confirmed_by_the_key_its_owner_finds() {
 		"eventId": "walk-1",
 		"action": action.action_key,
 		"subject": subject,
-		"occurredAt": Utc::now().to_rfc3339(),
+		"occurredAt": Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
 	});
 	let confirm = Request::post("/api/v1/confirmations");
 	let (status, answer) = send(&world, &app, confirm, Body::from(event.to_string())).await;

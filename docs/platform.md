@@ -233,6 +233,9 @@ Content-Type: application/json
 the key on the App's page under **Actions this App confirms**. That list has up
 to 50 of the creator's newest 200 actions.
 
+`occurredAt` is an RFC 3339 time with an offset or `Z`, and at most six digits
+after the second. With more, it answers 422 `invalid_field`.
+
 The participant must have linked the App and started the action in Verily before
 `occurredAt`. The App's own creator can't be confirmed. A new event answers 202
 `{"status":"accepted","eventId","attemptStatus"}`, and sending it again answers
