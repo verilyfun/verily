@@ -23,6 +23,10 @@ the design system (built with `leptoskit_skribble` and `verily_ink`), and
 [`docs/`](docs) for how verification, evidence storage, escrow, provenance, and
 the LeptosKit architecture work.
 
+To post an action that pays people, follow
+[Create a rewarded action](docs/create-a-rewarded-action.md). It covers the app,
+the API, and agents.
+
 ## Stack
 
 <!-- {=verilyStack} -->

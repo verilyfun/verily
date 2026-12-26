@@ -1,0 +1,796 @@
+# Create a rewarded action
+
+An action asks someone to do a thing in the real world and prove it. This guide
+takes you from an idea to a live action that pays people, and then shows you
+how to see whether anyone takes it up.
+
+- [Before you start](#before-you-start)
+- [1. Choose what to ask for](#1-choose-what-to-ask-for)
+- [2. Write the action](#2-write-the-action)
+- [3. Choose proof that can be checked](#3-choose-proof-that-can-be-checked)
+- [4. Set the place and the radius](#4-set-the-place-and-the-radius)
+- [5. Set the dates and the limit](#5-set-the-dates-and-the-limit)
+- [6. Set the reward](#6-set-the-reward)
+- [7. Save, fund, and publish](#7-save-fund-and-publish)
+- [8. Share it and see who takes it up](#8-share-it-and-see-who-takes-it-up)
+- [9. Handle reviews and appeals](#9-handle-reviews-and-appeals)
+- [10. Pause it, end it, and what happens to the money](#10-pause-it-end-it-and-what-happens-to-the-money)
+- [Do it through the API](#do-it-through-the-api)
+- [Do it with an agent](#do-it-with-an-agent)
+
+## Before you start
+
+Sign in to Verily with your email. You can write, save, and publish an action
+in the phone app or in a browser.
+
+To pay a reward you also need:
+
+- Verily on an Android phone. Funding a reward, ending it early, and taking
+  money back don't work in a browser or on an iPhone yet.
+- A Solana wallet app on that phone. Use a wallet you'll keep, because only the
+  wallet that funds a reward can take back what's left.
+- The whole reward in USDC in that wallet, plus a little SOL for network fees
+  and a small deposit. You get the deposit back when you close the reward.
+
+**Rewards are still being tested** on Solana devnet, a test network whose USDC
+and SOL have no value. Nobody has yet funded a reward, been paid, or taken money
+back with a real wallet. Rewards are also off on a Verily server until the
+people who run it turn them on.
+
+## 1. Choose what to ask for
+
+Pick one thing that a stranger can do without asking you a question, and that a
+phone can record while they do it.
+
+A good action passes three tests:
+
+- **It happens at a moment.** "Climb the hill" works. "Get fitter" doesn't.
+- **Someone who wasn't there can check it.** If you can't say what the proof
+  must show in one sentence, make the action smaller.
+- **It's safe and legal for anyone who tries it.** You won't be there to stop
+  them.
+
+Verily checks the proof for you and doesn't show it to you. Use an action to
+get something done, not to collect photos or recordings.
+
+The rest of this guide uses one example. A made-up walking club wants people to
+climb Arthur's Seat, a hill in Edinburgh, before the end of January.
+
+## 2. Write the action
+
+Open **Create** and select **Post an action**. You can start from a template,
+or fill in **The action** yourself:
+
+- **Title** is what people see in the list. Say what they do. It can be up to
+  128 characters.
+- **What people do** is the full request. Include what to bring, what to avoid,
+  and anything that would make the proof fail. It's optional, and can be up to
+  4,000 characters.
+
+If **Describe the action** drafts one for you, check every field before you
+save.
+
+In the example:
+
+| Field          | Value                                                                                                         |
+| -------------- | ------------------------------------------------------------------------------------------------------------- |
+| Title          | Climb Arthur's Seat                                                                                           |
+| What people do | Walk to the top of Arthur's Seat and photograph the city from the summit. Go in daylight and wear good shoes. |
+
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/editor-action-and-place.png" alt="The form's first two sections. Under The action: the title Climb Arthur's Seat and its description. Under A place: the name Arthur's Seat, Edinburgh, a map with the pin in the middle of a hatched circle, both coordinates, and a radius of 150 m." width="390">
+
+## 3. Choose proof that can be checked
+
+Under **Proof**, choose between one and five kinds. People capture phone proof
+live in the Verily phone app. They can't upload a file or use a browser.
+
+| Choice           | What it proves                                                           | Use it when                                                           |
+| ---------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| **Photo**        | A picture taken at that moment shows what you asked for                  | One picture settles it                                                |
+| **Video**        | A recording made at that moment shows it happening                       | It takes time to do, or you want the camera to count reps             |
+| **Audio**        | A recording made at that moment has the sound you asked for              | You can hear it but not see it                                        |
+| **Be there**     | The phone reported a fresh location inside your radius                   | Being at the place matters and people will be outdoors                |
+| **Phone motion** | The phone turned, shook, or stayed still the way you asked               | The movement is the point. It says nothing about where they were      |
+| **Venue code**   | They scanned a code that you showed them in the last few minutes         | It's indoors or at an event, and someone can hold up a screen         |
+| **App confirms** | Your own software said it happened. Verily doesn't check the act itself. | Only your system knows, such as an order or a class that was attended |
+
+**App confirms** can't be combined with the others, because then your App
+vouches for the action instead of Verily. See
+[Do it through the API](#do-it-through-the-api).
+
+Each kind you choose opens its own fields further down, under a heading such as
+**Take a photo** or **Be at a place**:
+
+- **What to call it** and **What people do for it** are shown to participants.
+- **What Verily should check** is for photo, video, and audio. It's the test
+  the proof has to pass, in 10 to 2,000 characters. Participants don't see it,
+  so put everything they need in **What people do for it**. A hidden rule only
+  gets honest people rejected.
+- **Quick check** looks for a hand gesture, a thing, or a sound. Verily checks
+  this on its server after the proof is sent, and nothing guides people while
+  they capture. So tell them exactly what to show in **What people do for it**.
+  With a quick check, **What Verily should check** is optional.
+- **Shortest (seconds)** and **Longest (seconds)** set the length of a
+  recording, from 3 to 300. The app stops a recording just before the longest
+  length. It doesn't send one that's too short, so people have to make it again.
+- **Ask for a spoken word** gives each person a new word to say while they
+  record, so an old clip can't pass.
+
+Two kinds together are often stronger than one. A location shows that someone
+was there, and a photo shows what they did. But every kind you add is one more
+thing that can fail, so ask for the fewest that settle it.
+
+In the example, tick **Photo** and **Be there**. Under **Take a photo**:
+
+| Field                    | Value                                                                |
+| ------------------------ | -------------------------------------------------------------------- |
+| What to call it          | Photograph the view                                                  |
+| What people do for it    | Take one photo from the summit that shows the city below.            |
+| What Verily should check | The photo is taken outdoors from high ground and shows a city below. |
+
+And under **Be at a place**:
+
+| Field                 | Value                                       |
+| --------------------- | ------------------------------------------- |
+| What to call it       | Check in at the top                         |
+| What people do for it | Share your location when you reach the top. |
+
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/editor-proof.png" alt="The Proof section with Photo and Be there ticked. Below, Take a photo has a name, instructions, and what Verily should check, and Be at a place has a name and instructions." width="390">
+
+### Showing a venue code
+
+Save the draft and select **Show venue code**. Show that screen at the venue.
+Each code works for one person and lasts five minutes, and the screen gets a
+new one by itself. A photo of the code is no use later. Once the action is live,
+open it from **Create** with **Edit** to show the code again.
+
+## 4. Set the place and the radius
+
+Under **A place**, fill in **Where the action happens**. Everyone sees this
+name. It's required even if you don't check location.
+
+For a **Be there** check, also set:
+
+- **The pin.** Zoom in on the map until you see streets, move the map until the
+  pin is on your place, and select **Place the pin here**. The pin stays in the
+  middle, so from then on moving the map moves the pin. The arrow buttons move it
+  in small steps. You can also select **Use my location** while you're standing
+  there, or paste coordinates from another map app, such as `55.9441, -3.1618`,
+  into **Latitude**. That fills in **Longitude** too.
+- **Radius**, from 10 m to 5,000 m. The hatched circle on the map is the area
+  where a check-in counts.
+
+Choose 100 m or more unless you've tried a smaller radius on the spot. Phones
+can be tens of metres out, and more near tall buildings.
+
+One bad position doesn't cost anyone their attempt. The app says what went
+wrong, and they can check in again:
+
+- **They're outside the radius.** They can move closer and try again, but each
+  attempt allows five checks from outside. The fifth is final: the attempt is
+  rejected, and an appeal can't change that.
+- **The position is vague or old, or the phone's clock is wrong.** Verily
+  ignores the position, and it doesn't use up one of the five. Vague means that
+  the phone itself says it could be more than 100 m out. That's common indoors,
+  so use a venue code there.
+
+**People aren't shown exactly where your pin is.** The action's page gives the
+name of the place and how close they have to be, such as "Be within 150 m of the
+pin". But the map beside it is only a drawing, and the map in **Do** shows a
+rough area. So use a name that people can find on their own map. If the place is
+large, say in **What people do** which part of it to go to.
+
+In the example:
+
+| Field                    | Value                    |
+| ------------------------ | ------------------------ |
+| Where the action happens | Arthur's Seat, Edinburgh |
+| Latitude                 | 55.9441                  |
+| Longitude                | -3.1618                  |
+| Radius                   | 150 m                    |
+
+## 5. Set the dates and the limit
+
+Under **When**, choose **Once** or **Every day**. **Once** gives each person
+one attempt, ever. **Every day** gives them one attempt a day, and asks for the
+time zone in which the day starts.
+
+- **Opens** and **Closes** are in UTC, not your local time. Type `2027-01-31`
+  or `2027-01-31 18:00`. A date alone opens at midnight and closes at 23:59.
+  Leave one blank for no limit.
+- **Most completions (optional)** stops the action after that many approved
+  completions.
+
+If you're paying a reward, make these match it. An action doesn't stop when its
+reward runs out: it stays live and people can still do it for nothing. To avoid
+that, set **Most completions** to your number of payouts and **Closes** to the
+day the payouts end.
+
+In the example:
+
+| Field                     | Value                                  |
+| ------------------------- | -------------------------------------- |
+| **Once** or **Every day** | Once                                   |
+| Opens                     | Blank, so it opens when it's published |
+| Closes                    | 2027-01-31, which means 23:59 UTC      |
+| Most completions          | 25                                     |
+
+## 6. Set the reward
+
+Under **Reward**, enter an amount in **Per completion (USDC)**. The other
+fields appear, and the form shows the total as **You lock … in escrow**.
+
+| Field                                         | What it means                                                        | Limits                                           |
+| --------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------ |
+| **Per completion (USDC)**                     | What one approved completion pays                                    | Up to 1,000,000, 6 decimals                      |
+| **Number of payouts**                         | How many completions are paid                                        | 1 to 2,048                                       |
+| **Most payouts one person can earn**          | Above 1 only matters for an action people can do every day           | 1 to 365, and no more than the number of payouts |
+| **Payouts end (UTC)**                         | Proof that reaches Verily after this isn't paid                      | From an hour to a year away                      |
+| **Days until you can take back unused funds** | Time after the end for checks, appeals, and people who need a wallet | 3 to 30 days                                     |
+
+**The total is the amount for one completion times the number of payouts.** You
+lock all of it before the action goes live. Participants can then see that the
+money exists, and nobody can be paid more than you planned. Your wallet also
+pays the network fee and the deposit that opens the escrow, in SOL. Verily pays
+the fee for each payout, so participants don't need SOL.
+
+In the example:
+
+| Field                                     | Value       |
+| ----------------------------------------- | ----------- |
+| Per completion (USDC)                     | 2           |
+| Number of payouts                         | 25          |
+| **Total to lock**                         | **50 USDC** |
+| Most payouts one person can earn          | 1           |
+| Payouts end (UTC)                         | 2027-01-31  |
+| Days until you can take back unused funds | 7           |
+
+The amounts only show the arithmetic. They aren't a suggestion of what to pay.
+
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/editor-when-and-reward.png" alt="The When and Reward sections: Once is selected, it closes on 2027-01-31 after at most 25 completions, and 2 USDC for each of 25 payouts gives the line You lock 50 USDC in escrow." width="390">
+
+## 7. Save, fund, and publish
+
+Do these in order. Each step needs the one before it.
+
+1. **Select Save draft.** Only you can see a draft. If something is wrong, the
+   form says how many things to fix and explains each one beside its field.
+2. **Read the whole draft again.** Once it's funded, every field is fixed, not
+   only the reward. People are owed what the action said when you locked the
+   money, so to change anything after that you need a new action.
+3. **Select Fund reward** in the Android app and approve the transaction in
+   your wallet. Verily then reads the escrow on Solana itself, which can take a
+   minute or two. When you see **Your reward is in escrow**, it's funded.
+4. **Select Publish.** Funding doesn't do this for you. Verily asks first,
+   because everyone will be able to see the action and its details can't change
+   after that. Check the title, and check that it says "It goes live with its
+   reward." Then select **Publish now**, or **Cancel** to keep the draft.
+
+If you change a field after you save, save again before you fund or publish. An
+action without a reward skips step 3.
+
+If you come back to the draft later, look for **Locked in escrow** on it in
+**Create**. That means it's funded. The form says "Your reward is in escrow."
+too, and **Publish** has taken the place of **Fund reward**.
+
+**Publish before the payouts end.** After that, the question says "Its reward
+has ended, so it goes live without one." A published action can't get a new
+reward, so to pay people, select **Cancel**, post a new action, and
+[take back the money](#take-back-whats-left) from the old one. If the reward
+ends while the question is open, Verily doesn't publish and tells you why.
+
+**If the draft changed somewhere else**, the app tells you. That happens when
+you edit it on another device, or when your App or an agent changes it. If you
+had nothing unsaved, you see the newer version. If you did, the form keeps what
+you typed and shows **Load the newer version** in place of **Save draft** and
+**Publish**. Loading replaces what you typed, so copy anything you want to keep
+first.
+
+An action with a reward can't go live until its escrow is funded. The money
+goes into an escrow program, not to Verily. [Reward escrow](reward-escrow.md)
+explains who can move it and when.
+
+This is the example once it's funded:
+
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/editor-funded.png" alt="The Reward section of the saved draft: 2 USDC for each of 25 payouts, the notes Funding has started, so these terms are fixed, and Your reward is in escrow, and Publish as the main button." width="390">
+
+And this is the question after you select **Publish**:
+
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/publish-question.png" alt="The question Publish Climb Arthur's Seat, which says that it goes live with its reward, that everyone will be able to see it, and that its details can't change after that, with the buttons Cancel and Publish now." width="390">
+
+### If funding doesn't finish
+
+You don't have to wait on the page. After you approve the transaction, Verily
+looks for the money for about three minutes. After that it looks again every few
+minutes by itself, and each time you open the draft. Looking doesn't need your
+wallet.
+
+**Don't approve it a second time to hurry it along.** Look in your wallet to see
+what was sent, then do what the form's message needs:
+
+| The form says                                                                             | What to do                                                                                                                  |
+| ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| "You declined in your wallet. Nothing was sent."                                          | Select **Fund reward** when you're ready. To change the draft first, see below.                                             |
+| "Your wallet didn't answer in time. Try again."                                           | Your wallet may still have the request. Select **Fund reward** again with the same wallet. That can't lock the money twice. |
+| "We can't see the escrow yet."                                                            | If you approved it, wait a moment, then select **Check the escrow again**. If you didn't, select **Fund reward**.           |
+| "Solana has your escrow, and it's almost final."                                          | Wait a moment, then select **Check the escrow again**.                                                                      |
+| "We can't tell yet whether it went through."                                              | Select **Check the escrow again** before you approve anything else.                                                         |
+| "No money is locked. You can change this draft, or fund it as it is."                     | Do either. What you were asked to approve before can't lock any money now.                                                  |
+| "No money is locked, so you can change this draft again."                                 | The reward's end date has passed too. Choose a later one, select **Save draft**, then fund it.                              |
+| "This reward's end date has passed."                                                      | Do the same: a later end date, **Save draft**, then **Fund reward**.                                                        |
+| "You started funding this reward with another wallet, so nothing was sent from this one." | Use the first wallet. To use this one instead, wait five minutes and try again.                                             |
+| "This draft was changed somewhere else, so no money was sent."                            | Read the newer version. If it's right, fund it.                                                                             |
+| "There's an escrow, but it doesn't match this reward, so we can't use it."                | Get the money back first, as described below. Then you can change the draft and fund it again.                              |
+| "The wallet request didn't finish. Try again."                                            | Select **Fund reward** again with the same wallet.                                                                          |
+| "Rewards aren't available on this server yet."                                            | Nobody has turned rewards on for this server. You can't fund one here, but you can post the action without a reward.        |
+
+**If you decline, the draft stays fixed for about five minutes.** Until then, a
+request that your wallet already has could still lock the money. Keep the page
+open, or come back later. Once Verily sees that no money was locked, the form
+says so, and you can change everything again.
+
+After those five minutes, an old request in your wallet can't lock anything. The
+escrow program refuses it, however late you approve it.
+
+**If the escrow doesn't match,** the money isn't lost, and nobody can earn it. The
+draft shows **Get your money back** with what's in the escrow and the date from
+which you can take it back. You need the wallet that funded it, on an Android
+phone:
+
+1. That date can be months away. To have the money sooner, select **End this
+   escrow early**. Verily says how many days after that you can take it back.
+   Then select **End the escrow** and approve it in your wallet.
+2. From that date, select **Take back** with the amount and approve it. The money
+   doesn't come back by itself.
+
+Once the escrow is closed, you can change the draft and fund it again.
+
+## 8. Share it and see who takes it up
+
+### Share it
+
+A live action appears on the **Do** tab, which shows up to 50 of the newest ones.
+Actions with a pin also appear under **Nearby** for people within 25 km. Don't
+rely on that alone: send the link to people who might want to do it.
+
+To get the link, open the action in a browser and copy the address. It ends in
+`/actions/` and the action's id. The app has no button to copy it yet. People
+need to sign in before they can see the action, and they need the phone app to
+capture proof. To be paid, they link a wallet under **Me** in the Android app.
+
+Look at the page as they will: in **Create**, select **View action**.
+
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/action-page-creator.png" alt="The action page as its creator sees it: This is your action with its numbers, the Your reward card, open until 31 January 2027, be within 150 m of the pin, the two proofs, and 2 USDC in escrow with 22 rewards left." width="390">
+
+Then try it yourself. You can do your own action, unless your own App confirms
+it. It's a real completion, so it uses one of your payouts.
+
+### See who takes it up
+
+Open **Create**. Under **Your actions**, each published action has one line that
+says how it's going, such as "5 people started, 3 verified completions".
+
+For more, select **View action**. Only you see the numbers under
+**This is your action**:
+
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/action-page-uptake.png" alt="The creator's numbers for Climb Arthur's Seat: 5 people started, 1 attempt being checked, 3 verified completions, 1 attempt not accepted, and 3 of 25 rewards taken." width="390">
+
+| Line                    | What it means                                                                                                       |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| 5 people started        | Five different people selected **Start**. Someone who comes back every day still counts once.                       |
+| 1 attempt being checked | They sent their proof, and Verily hasn't decided yet.                                                               |
+| 3 verified completions  | The proof passed. One person can have several if the action is for every day.                                       |
+| 1 attempt not accepted  | The proof was rejected. If an appeal succeeds, it counts as verified instead.                                       |
+| 3 of 25 rewards taken   | People earned this many payouts. Some may not have been sent yet, for example because someone still needs a wallet. |
+
+Until someone starts, the page says "Nobody else has started this yet." After
+that you always see how many started, the verified completions and, with a
+reward, the rewards taken, even at zero. The other two lines appear once there's
+something to count. Your own attempts aren't counted, but a reward that you
+earned yourself is one of the rewards taken. The numbers stay after the reward or
+the action ends.
+
+These are counts, never names or proof. You can't see who took part, how many
+people looked at the page, or why proof was rejected.
+
+**Use the numbers to decide what to change:**
+
+- **Nobody starts.** Look at the action as a stranger would. Is it clear? Is it
+  far from anyone? Is the reward worth the trip? Did you send the link to
+  anyone?
+- **People start, but few finish.** It may take longer than it sounds, or the
+  proof may be hard to capture.
+- **Many aren't accepted.** What people read probably doesn't say what the proof
+  has to show.
+
+You can't edit a published action. Pause it, post a better one, and
+[end the reward early](#end-the-reward-early) if the first one has money left.
+
+## 9. Handle reviews and appeals
+
+You don't review proof. Verily's checks look at it first. Anything they can't
+settle goes to Verily's reviewers, and larger rewards wait for one of them too.
+
+**You decide appeals.** Someone whose proof was rejected can appeal once. Open
+**Create**, then **Open appeals**:
+
+1. Read what they wrote. You see the action and their words, not their proof.
+2. Write **Your answer**. It's required, and they'll see it.
+3. Select **Accept** to count the proof as verified, or **Reject** to keep the
+   decision.
+
+Answer quickly. If you accept, their reward is paid only while a payout is left
+and the refund date hasn't passed.
+
+You can only overturn a judgment about what a photo, video, or recording shows.
+You can't overturn a check-in from outside the radius, a failed check of the
+phone itself, proof that was used before, or an App's decision. You can't accept
+an attempt in which two proofs were rejected either, and for larger rewards only
+Verily's reviewers can accept. In these cases **Accept** is turned off, and the
+app says "You can't accept this one. You can still reject it and explain why."
+
+After you accept, one of Verily's reviewers may still look at the proof before
+it counts.
+
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/appeal.png" alt="An appeal on Climb Arthur's Seat that is waiting for you, with the participant's words, the Your answer field, and the Accept and Reject buttons." width="390">
+
+## 10. Pause it, end it, and what happens to the money
+
+### Pause the action
+
+Select **Pause** on the action in **Create**. Nobody can start it, and people
+who are partway through can't send more proof. Proof they've already sent is
+still checked and can still be paid. Select **Publish** to open it again.
+
+Pausing doesn't move the reward or change its dates.
+
+### Check the money
+
+In **Create**, select **Your reward** on the action. The **Your reward** card
+reads the escrow on Solana and shows:
+
+- what's **in escrow** now
+- what's **owed to people who earned it** and hasn't been sent yet
+- what's **left for you if nobody else earns it**
+- the date from which you can take back what's left
+
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/reward-card.png" alt="The Your reward card in a browser: the reward is still running, 50 USDC in escrow, 6 USDC owed to people who earned it, 44 USDC left, the date from which it can be taken back, and a note that only the wallet that funded it can do that, on an Android phone." width="390">
+
+The picture shows the card in a browser, which can't open your wallet. In the
+Android app, the button **End this reward early** takes the place of the last
+note.
+
+The reward ends by itself on the date you set. Proof that reached Verily by then
+is still checked and paid until the refund date, which is the end date plus the
+days you chose. **A payout that hasn't been sent by the refund date expires.**
+That happens to someone who passed but never linked a wallet, so remind people
+to link one.
+
+In the example, payouts end on 31 January 2027 at 23:59 UTC and the refund date
+is 7 February 2027 at the same time.
+
+### End the reward early
+
+Do this if you no longer want to pay for new proof. You need the wallet that
+funded the reward, on an Android phone.
+
+1. On the **Your reward** card, select **End this reward early**.
+2. Read what will happen. New proof won't earn the reward, proof that Verily
+   already has can still be paid, and you can take back the rest after the
+   number of days you chose.
+3. Select **End the reward** and approve it in your wallet.
+
+**You can't undo this, even if you then decline in your wallet.** Verily stops
+offering the reward first and asks your wallet second. If you decline, the card
+shows **Approve in your wallet**. Select it to finish. If you never do, your
+refund date stays where it was when you funded the reward.
+
+**Payouts stop sooner than that, whatever you do in your wallet.** Verily sends
+none after the number of days you chose, counted from when you selected **End the
+reward**. Tell the people who passed to link a wallet before then.
+
+Ending the reward doesn't stop the action. It stays live, and people can still
+do it for nothing. Pause it too if you don't want that.
+
+### Take back what's left
+
+Money that nobody earned stays in the escrow. **It doesn't come back by itself.**
+You can take it back from the refund date, or sooner if every payout has been
+sent.
+
+Open the **Your reward** card on an Android phone, select **Take back** with the
+amount, and approve it in the wallet that funded the reward. You get everything
+that's still in the escrow, and the SOL deposit. If every payout was sent, the
+button is **Close the escrow** and only the deposit comes back.
+
+The card then checks Solana, which can take a minute or two. If it says that it
+can't tell whether it went through, select **Check again** before you approve
+anything else. If it says "We can't see it on the network yet. You can try
+again.", it's safe to approve it again.
+
+In the example, if 18 people were paid, 36 USDC went to them. From 7 February
+2027 you can take back the other 14 USDC.
+
+**Only the wallet that funded the reward can end it or take money back.** Verily
+can't do it for you, and there's no deadline. If you lose that wallet, you lose
+what's left.
+
+**Don't close your Verily account while money is in escrow.** Verily can't help
+you take it back after that.
+
+## Do it through the API
+
+Use the API when your own software knows that someone did the thing. Your
+software is a **Verily App**. It creates the action and confirms each person.
+Your App vouches for them, not Verily.
+
+This is a different kind of action from the one above. An API action has
+exactly one proof, your App's word, and it can't check a place or a photo.
+[Verily for other apps](platform.md) is the full reference, with every field,
+limit, and error code.
+
+If you want one person to prove one thing with a photo, a recording, or a
+location check, and there's no reward, use a
+[verification request](platform.md#2-verify-with-verily-deep-links) instead.
+
+### Set up your App
+
+This part is done once, by a person, in Verily.
+
+1. Open **Create**, then **Manage Apps**. Enter an **App name** and select
+   **Register App**. The **Webhook address** is optional, and you can add it
+   later.
+2. **Save the key and the signing secret before you leave the page.** You see
+   them only once. Use **Copy key** and **Copy secret**, store both on your
+   server, then select **I've saved both**.
+3. Select **Add a return address**, enter the address on your server that people
+   come back to after they link, and select **Add address**.
+
+The app also offers **Post an action** here. Skip it if your server creates the
+actions.
+
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/app-key-copied.png" alt="The card for a new App named Walking Club: its key with the button Copy key and the word Copied beside it, its signing secret with the button Copy secret, and the button I've saved both." width="390">
+
+If you lose the key, open the App and select **New key**, then revoke the old
+one. If you lose the secret, select **Rotate secret**.
+
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/app-page.png" alt="The page for the App named Walking Club, with its webhook address, a button to revoke its key, a field to add a return address, and two recent webhook calls: one that Verily will try again and one that was delivered, each with its time." width="390">
+
+### Run an action
+
+| Step                             | Who                           | It worked when                                               |
+| -------------------------------- | ----------------------------- | ------------------------------------------------------------ |
+| 1. Create a draft                | Your server                   | 201, with the action's `id` and `"revision": 1`              |
+| 2. Add and fund a reward         | You, in Verily. It's optional | You see **Your reward is in escrow**                         |
+| 3. Publish it                    | Your server, or you           | 200, with `"status": "active"`                               |
+| 4. Link to your App              | Each participant              | Your server gets a `subject` for them                        |
+| 5. Start the action              | Each participant, in Verily   | Nothing tells your server. Step 6 is refused if they haven't |
+| 6. Confirm that they did it      | Your server                   | 202, with `"status": "accepted"`                             |
+| 7. Pause it when you're finished | Your server, or you           | 200, with `"status": "paused"`                               |
+| 8. Take back what's left         | You, in Verily                | The **Your reward** card says that the reward is closed      |
+
+For step 2, open the draft in Verily, fill in **Where the action happens**, set
+the reward, save, and fund it as in [step 6](#6-set-the-reward) and
+[step 7](#7-save-fund-and-publish). The API can't set or fund a reward.
+
+In this example the walking club's software confirms who came on a guided walk:
+
+```sh
+VERILY_URL=https://app.example.com
+VERILY_APP_KEY=your-app-key
+
+# 1. Create a draft. Keep the action's "id" and "revision" from the answer.
+curl "$VERILY_URL/api/v1/actions" \
+  --header "Authorization: Bearer $VERILY_APP_KEY" \
+  --header "Verily-Timestamp: $(date +%s)" \
+  --json '{
+    "actionKey": "guided-walk-january",
+    "title": "Join a guided walk",
+    "description": "Come on one of our Saturday walks. The walk leader marks who came.",
+    "recurrence": "once",
+    "timeZone": "Europe/London",
+    "maxVerifiedCompletions": 25,
+    "closesAt": "2027-01-31T23:59:00Z",
+    "requirements": [
+      {
+        "requirementKey": "attendance",
+        "title": "Come on the walk",
+        "instructions": "Link Verily in the club app, then start this action before the walk.",
+        "verification": "push"
+      }
+    ]
+  }'
+
+# 3. Publish it at the revision you last read. A new draft is revision 1.
+ACTION_ID=the-id-from-the-answer
+curl "$VERILY_URL/api/v1/actions/$ACTION_ID/publish" \
+  --header "Authorization: Bearer $VERILY_APP_KEY" \
+  --header "Verily-Timestamp: $(date +%s)" \
+  --json '{"expectedRevision": 1}'
+
+# 4. The participant opens this address and agrees to link. APP_ID is the last
+# part of your App page's address. "state" is a random value that you check.
+APP_ID=the-id-of-your-app
+echo "$VERILY_URL/link?app=$APP_ID&redirect_uri=https%3A%2F%2Fclub.example.com%2Fverily&state=a-random-value"
+
+# They come back to your return address with a code. Swap it for their subject.
+curl "$VERILY_URL/api/v1/links/exchange" \
+  --header "Authorization: Bearer $VERILY_APP_KEY" \
+  --header "Verily-Timestamp: $(date +%s)" \
+  --json '{
+    "code": "the-code-from-the-return-address",
+    "redirectUri": "https://club.example.com/verily"
+  }'
+
+# 6. Confirm one person. "subject" is the answer to the call above.
+curl "$VERILY_URL/api/v1/confirmations" \
+  --header "Authorization: Bearer $VERILY_APP_KEY" \
+  --header "Verily-Timestamp: $(date +%s)" \
+  --json '{
+    "eventId": "walk-2027-01-16-member-42",
+    "action": "guided-walk-january",
+    "subject": "vls_ABCDEFGHIJKLMNOPQRSTUV",
+    "occurredAt": "2027-01-16T11:30:00Z"
+  }'
+
+# 7. Pause it. Publishing raised the revision, so it's 2 now.
+curl "$VERILY_URL/api/v1/actions/$ACTION_ID/pause" \
+  --header "Authorization: Bearer $VERILY_APP_KEY" \
+  --header "Verily-Timestamp: $(date +%s)" \
+  --json '{"expectedRevision": 2}'
+```
+
+These catch people out:
+
+- **The participant goes first.** They must link your App and start the action
+  in Verily before the time in `occurredAt`. Otherwise the confirmation is
+  refused, for example with `unknown_subject`, `unknown_attempt`, or
+  `occurred_outside_window`.
+- **Send the confirmation soon.** It's refused more than 24 hours after
+  `occurredAt`, and once the action is paused, full or past its end. For a
+  daily action it also has to arrive within two hours after the day of
+  `occurredAt` ends, in the action's time zone.
+- **You can't confirm yourself.** Test with a second account.
+- **An `eventId` is answered once.** Use a new one after you fix a refused
+  confirmation. Send the same one again only to repeat a request whose answer
+  you lost.
+- **Every save raises the revision, and so does publishing.** If you added a
+  reward in Verily and saved once, publish with `"expectedRevision": 2`. Funding
+  and pausing don't change it. No route reads the revision, so if you've lost
+  count, publish or pause in Verily.
+- **A published action can't be edited, in the API or in the app.** Posting its
+  `actionKey` again answers 409 `invalid_state`. Use a new `actionKey` for the
+  new version. A draft whose funding has started is fixed too, and answers 422
+  `reward_terms_locked`. If no money was locked, Verily unlocks it by itself. That
+  usually takes less than a quarter of an hour. Its creator can also open it in
+  Verily after five minutes.
+- **Publish before the reward ends.** After that, publishing the draft answers
+  422 `reward_ended`, because a published action can't get a new reward. Its
+  creator can still publish it without one in Verily. A paused action isn't
+  refused.
+- **The API doesn't report uptake.** Count the confirmations that were accepted,
+  or read [the numbers in Verily](#see-who-takes-it-up).
+
+You don't need a webhook for any of this, because the answer to each confirmation
+says where the attempt stands. If you add one, check the signature on every
+call. See [outbound events](platform.md#outbound-events).
+
+## Do it with an agent
+
+An agent can do most of the work. There are two ways, and they make different
+kinds of action, so pick the one that fits:
+
+|                           | [MCP](mcp.md)                                                                                      | [The API](#do-it-through-the-api)                                                     |
+| ------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| It acts as                | You, after you allow it on a consent page                                                          | Your App, with its key                                                                |
+| It can                    | Prepare a new action, an edit, a publish, a pause, or a resume. You confirm each one on your phone | Create, publish, and pause your App's actions, and confirm people, without asking you |
+| It can't                  | Change anything until you confirm it, or see proof, money, or your wallet                          | Use a photo, a place, or any other phone proof, or set a reward                       |
+| Use it for an action that | Verily checks, like the climb                                                                      | Your own software confirms, like the guided walk                                      |
+
+Some steps always need a person:
+
+- Funding a reward, ending it early, and taking back what's left need your
+  wallet, on your Android phone.
+- Publishing a draft whose reward has ended is done in Verily, because it goes
+  live without the reward.
+- Registering an App and adding its return address are done in Verily.
+- Deciding an appeal and showing a venue code are done in Verily.
+- Doing an action takes a person with a phone.
+
+### Over MCP
+
+[Connect your agent to Verily](mcp.md#connect-an-agent) and select **Allow
+preparing actions**. Everything the agent prepares waits until you confirm it in
+the Verily app, on an iPhone or an Android phone.
+
+1. **Tell the agent what you want.** Give it the exact place, what people do,
+   what would prove it, what one completion pays, how many people can be paid,
+   and when it ends. It should ask for anything that's missing.
+2. **The agent writes the action and checks it.** `check_action` applies the
+   same rules as the form and saves nothing.
+3. **The agent proposes it.** `propose_new_action` gives it a QR code and a link
+   to show you. Nothing in your account has changed yet.
+4. **You read it on your phone.** Scan the code with **Scan your agent's code**
+   in **Settings**, or with the phone's camera. Check the pin, every proof, the
+   dates, and the total you would lock in escrow. Then select **Confirm** or
+   **Decline**.
+5. **You fund it.** An action with a reward is always saved as a draft first.
+   Select **Fund the reward** on your Android phone, then follow
+   [step 7](#7-save-fund-and-publish) from **Fund reward**.
+6. **Publish it.** Funding doesn't put it live. Select **Publish** in Verily, or
+   ask the agent to call `propose_publish` and confirm that on your phone too.
+   Verily refuses that call until the reward is funded.
+7. **The agent gives you the link to share.** Later, it can read how many
+   completions were verified with `get_my_action`. It can't see
+   [the other numbers](#see-who-takes-it-up), so read them to it if you want it
+   to suggest what to change.
+
+Without a reward, steps 5 and 6 go away: the action is live as soon as you
+confirm it, unless you asked for a draft.
+
+A request waits for 24 hours. One agent can have 5 waiting, and all your agents
+together can make 20 an hour. They're listed under **Waiting for you** in
+**Settings**. You can decline one in a browser, but only the phone app can
+confirm it.
+
+**If you see "The action changed since your agent prepared this", nothing was
+changed.** You, your App, or another agent changed the action after this agent
+read it. The agent sees the request as `outdated`. It has to read the action
+again and make a new request.
+
+**If you see "The reward has ended", nothing was published.**
+Open the draft and publish it yourself, without the reward.
+
+An agent can edit a draft until you start to fund it, and again once Verily has
+seen that no money was locked. After an action is published, an agent can only
+prepare a pause, a resume, or a new action. [Tools](mcp.md#tools) lists every
+call.
+
+### Through the API
+
+The agent works in your server's code, or runs the calls itself. It follows
+[the table of steps](#run-an-action) and does the ones marked "Your server". It
+stops and asks you at step 2, if there's a reward, and at step 8.
+
+Read the `error` code when a call is refused. Four of them need a person:
+
+- `reward_not_funded`: the reward isn't in escrow yet. Fund it, then publish
+  again.
+- `reward_ended`: the payouts ended before the action was published. Publish it
+  in Verily without a reward, or post a new action.
+- `revision_conflict`: the action changed since the agent last read it. Look at
+  it in Verily before you publish.
+- `invalid_credentials`: Verily doesn't accept the App's key. Check that it's
+  the current one. Keys also stop working when the App is revoked, or when the
+  account that owns it is closed or disabled.
+
+### Rules for the agent
+
+If you're the agent, follow the steps above and these rules. Over MCP, the
+server also sends you its own guide, with a complete example to copy.
+
+- Ask for the exact place. Don't guess coordinates, and say where you got them.
+- Say what each proof can't show, so the person can choose.
+- Put everything a participant needs in the text they can see.
+- Set **Most completions** to the number of payouts, and **Closes** to the day
+  the payouts end. Over MCP, `max_verified_completions` goes with `max_payouts`,
+  and `closes_at` with `expires_at`.
+- Before the person confirms or funds a reward, state the total that will be
+  locked, the end date in UTC, and the date from which they can take back what's
+  left. Say that it takes the same wallet, on an Android phone, and that nothing
+  comes back by itself.
+- Before you publish through the API, show the person the final text and get a
+  clear yes. It can't be edited afterwards. Over MCP, they give that yes on
+  their phone, and you can't give it for them.
+- Over MCP, wait until the person says that they're done, then call
+  `get_my_request`. Don't call it more than once every 30 seconds.
+- An outcome of `needs_funding` means that the action is saved but not live.
+  Tell the person to fund it, and don't propose publishing before they have.
+- After `outdated`, call `get_my_action` before you propose again. Take back a
+  request that nobody wants any more with `withdraw_my_request`.
+- Don't say that an action is live, funded, or paid until Verily says so.
+- Don't ask for a password, a sign-in code, or a wallet's recovery phrase.
+
+An App key is different from an MCP connection. Anyone who has the key can
+create and publish that App's actions without asking you. Keep it on your server
+and don't paste it into a chat.
