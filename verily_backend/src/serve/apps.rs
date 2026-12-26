@@ -127,16 +127,8 @@ pub async fn create_app(
 	}
 
 	// Without this, a second press or a request sent again after a lost answer
-	// would make another App. The transaction is serializable, so two at once
-	// can't both pass.
-	if VerilyAppRow::query()
-		.filter(|r| r.owner_id.eq(owner) & r.name.eq(name.clone()) & r.active.eq(true))
-		.exists(cx.tx())
-		.await
-		.map_err(db)?
-	{
-		return Err(rpc::Error::conflict("duplicateAppName"));
-	}
+	// would make another App.
+	name_is_free(cx.tx(), owner, &name).await?;
 	let slug = free_slug(cx.tx(), slug).await?;
 
 	let master = &backend(cx.context())?.webhook_master;
@@ -182,6 +174,24 @@ pub async fn create_app(
 	})
 }
 
+/// Refuses a name that an active App of `owner` has. The transaction is
+/// serializable, so two requests at once can't both pass.
+async fn name_is_free(
+	connection: &impl Read,
+	owner: Id<AuthAccount>,
+	name: &str,
+) -> rpc::Result<()> {
+	let taken = VerilyAppRow::query()
+		.filter(|r| r.owner_id.eq(owner) & r.name.eq(name.to_owned()) & r.active.eq(true))
+		.exists(connection)
+		.await
+		.map_err(db)?;
+	if taken {
+		return Err(rpc::Error::conflict("duplicateAppName"));
+	}
+	Ok(())
+}
+
 /// The wished slug, or one with a random ending if it is empty or taken.
 async fn free_slug(connection: &impl Read, wish: String) -> rpc::Result<String> {
 	if !wish.is_empty()
@@ -212,13 +222,16 @@ pub async fn update_app(
 	let update = VerilyAppRow::update()
 		.filter(|r| r.id.eq(row.id) & r.owner_id.eq(row.owner_id) & r.active.eq(true));
 	let changed = if active {
-		row.name = name.trim().to_owned();
-		if row.name.is_empty()
-			|| row.name.chars().count() > 80
-			|| row.name.chars().any(unsafe_display_char)
-		{
+		let name = name.trim().to_owned();
+		if name.is_empty() || name.chars().count() > 80 || name.chars().any(unsafe_display_char) {
 			return Err(rpc::Error::invalid("invalidRequest"));
 		}
+		// Apps from before this rule can share a name, and keep it when their
+		// other settings change.
+		if name != row.name {
+			name_is_free(cx.tx(), row.owner_id, &name).await?;
+		}
+		row.name = name;
 		row.webhook_url = webhook_url
 			.map(|u| u.trim().to_owned())
 			.filter(|u| !u.is_empty());

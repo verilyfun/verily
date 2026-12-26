@@ -22,6 +22,7 @@ use verily_app::ops::DescribeAppLink;
 use verily_app::ops::ListMyApps;
 use verily_app::ops::UpdateApp;
 use verily_backend::schema::NewVerilyAppRow;
+use verily_backend::schema::VerilyAppRow;
 
 async fn create(world: &World, owner: &Person, name: &str, slug: &str) -> rpc::Result<App> {
 	let create = CreateApp {
@@ -31,6 +32,16 @@ async fn create(world: &World, owner: &Person, name: &str, slug: &str) -> rpc::R
 	};
 	let created = world.call(&owner.identity, create).await?;
 	Ok(created.app)
+}
+
+async fn update(world: &World, owner: &Person, app: &App, active: bool) -> rpc::Result<App> {
+	let update = UpdateApp {
+		app_id: app.id.clone(),
+		name: app.name.clone(),
+		webhook_url: app.webhook_url.clone(),
+		active,
+	};
+	world.call(&owner.identity, update).await
 }
 
 async fn apps(world: &World, owner: &Person) -> Vec<App> {
@@ -119,13 +130,7 @@ async fn a_creator_registers_a_name_once_until_that_app_is_turned_off() {
 		.await
 		.unwrap();
 
-	let turn_off = UpdateApp {
-		app_id: first.id.clone(),
-		name: first.name,
-		webhook_url: None,
-		active: false,
-	};
-	world.call(&owner.identity, turn_off).await.unwrap();
+	update(&world, &owner, &first, false).await.unwrap();
 	let next = create(&world, &owner, "Walking Club", "walking-club")
 		.await
 		.unwrap();
@@ -133,6 +138,66 @@ async fn a_creator_registers_a_name_once_until_that_app_is_turned_off() {
 	assert!(next.active);
 	// The first App keeps its slug, so a link to it never opens this one.
 	assert_suffixed(&next.slug, "walking-club");
+}
+
+#[tokio::test]
+async fn an_app_is_renamed_to_a_name_that_no_other_active_app_of_its_creator_has() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let other = world.person("other@example.test").await;
+	let walking = create(&world, &owner, "Walking Club", "walking")
+		.await
+		.unwrap();
+	let mut running = create(&world, &owner, "Running Club", "running")
+		.await
+		.unwrap();
+	create(&world, &other, "Climbing Club", "climbing")
+		.await
+		.unwrap();
+
+	for name in ["Walking Club", " Walking Club "] {
+		running.name = name.into();
+		let refused = update(&world, &owner, &running, true).await;
+		assert_conflict(refused, "duplicateAppName");
+	}
+	let kept = apps(&world, &owner).await;
+	assert!(kept.iter().any(|app| app.name == "Running Club"));
+
+	// Another creator's App doesn't count, and neither does one that's off.
+	running.name = "Climbing Club".into();
+	update(&world, &owner, &running, true).await.unwrap();
+	update(&world, &owner, &walking, false).await.unwrap();
+	running.name = "Walking Club".into();
+	let renamed = update(&world, &owner, &running, true).await.unwrap();
+	assert_eq!(
+		(renamed.name.as_str(), renamed.active),
+		("Walking Club", true)
+	);
+}
+
+/// Apps from before the rule can share a name. They can still be changed and
+/// turned off.
+#[tokio::test]
+async fn apps_that_already_share_a_name_can_still_be_changed() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	for name in ["Walking Club", "Running Club"] {
+		create(&world, &owner, name, "").await.unwrap();
+	}
+	VerilyAppRow::update()
+		.set(|app| app.name, "Walking Club")
+		.run(&world.db)
+		.await
+		.unwrap();
+	let mut shared = apps(&world, &owner).await;
+	assert_eq!(shared.len(), 2);
+
+	let app = &mut shared[0];
+	app.webhook_url = Some("https://example.com/hook".into());
+	let changed = update(&world, &owner, app, true).await.unwrap();
+	assert_eq!(changed.webhook_url, app.webhook_url);
+	let off = update(&world, &owner, app, false).await.unwrap();
+	assert!(!off.active);
 }
 
 #[tokio::test]
