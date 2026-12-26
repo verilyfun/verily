@@ -2037,8 +2037,8 @@ fn validate_request(request: &CreateActionDefinitionRequest) -> Result<(), Rewar
 	if request.action_key.is_empty()
 		|| request.action_key.len() > 80
 		|| request.title.is_empty()
-		|| request.title.len() > 160
-		|| request.description.len() > 4000
+		|| request.title.chars().count() > 160
+		|| request.description.chars().count() > 4000
 		|| request.requirements.is_empty()
 	{
 		return Err(RewardsError::Authoring(
