@@ -82,7 +82,9 @@ In the example:
 ## 3. Choose proof that can be checked
 
 Under **Proof**, choose between one and five kinds. People capture phone proof
-live in the Verily phone app. They can't upload a file or use a browser.
+live in the Verily phone app. They can't upload a file or use a browser. The
+action's page opens in a browser too, but in place of **Start** it leads to the
+app: with a button on a phone, and with a code to scan on a computer.
 
 | Choice           | What it proves                                                           | Use it when                                                           |
 | ---------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------- |
@@ -368,8 +370,8 @@ Look at the page as they will: in **Create**, select **View action**.
 
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/action-page-creator.png" alt="The action page as its creator sees it: This is your action with its numbers, the Your reward card, open until 31 January 2027, be within 150 m of the pin, the two proofs, and 2 USDC in escrow with 22 rewards left." width="390">
 
-Then try it yourself. You can do your own action, unless your own App confirms
-it. It's a real completion, so it uses one of your payouts.
+Then try it yourself, in the phone app. You can do your own action, unless your
+own App confirms it. It's a real completion, so it uses one of your payouts.
 
 ### See who takes it up
 
