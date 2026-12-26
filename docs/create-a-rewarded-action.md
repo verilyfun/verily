@@ -224,13 +224,13 @@ In the example:
 Under **Reward**, enter an amount in **Per completion (USDC)**. The other
 fields appear, and the form shows the total as **You lock … in escrow**.
 
-| Field                                         | What it means                                                        | Limits                      |
-| --------------------------------------------- | -------------------------------------------------------------------- | --------------------------- |
-| **Per completion (USDC)**                     | What one approved completion pays                                    | Up to 1,000,000, 6 decimals |
-| **Number of payouts**                         | How many completions are paid                                        | 1 to 2,048                  |
-| **Most payouts one person can earn**          | Above 1 only matters for an action people can do every day           | 1 to 365                    |
-| **Payouts end (UTC)**                         | Proof that reaches Verily after this isn't paid                      | From an hour to a year away |
-| **Days until you can take back unused funds** | Time after the end for checks, appeals, and people who need a wallet | 3 to 30 days                |
+| Field                                         | What it means                                                        | Limits                                           |
+| --------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------ |
+| **Per completion (USDC)**                     | What one approved completion pays                                    | Up to 1,000,000, 6 decimals                      |
+| **Number of payouts**                         | How many completions are paid                                        | 1 to 2,048                                       |
+| **Most payouts one person can earn**          | Above 1 only matters for an action people can do every day           | 1 to 365, and no more than the number of payouts |
+| **Payouts end (UTC)**                         | Proof that reaches Verily after this isn't paid                      | From an hour to a year away                      |
+| **Days until you can take back unused funds** | Time after the end for checks, appeals, and people who need a wallet | 3 to 30 days                                     |
 
 **The total is the amount for one completion times the number of payouts.** You
 lock all of it before the action goes live. Participants can then see that the
@@ -379,10 +379,12 @@ For more, select **View action**. Only you see the numbers under
 | 1 attempt not accepted  | The proof was rejected. If an appeal succeeds, it counts as verified instead.                                       |
 | 3 of 25 rewards taken   | People earned this many payouts. Some may not have been sent yet, for example because someone still needs a wallet. |
 
-You only see a line once there's something to count. Until someone starts, the
-page says "Nobody else has started this yet." Your own attempts aren't counted,
-but a reward that you earned yourself is one of the rewards taken. The numbers
-stay after the reward or the action ends.
+Until someone starts, the page says "Nobody else has started this yet." After
+that you always see how many started, the verified completions and, with a
+reward, the rewards taken, even at zero. The other two lines appear once there's
+something to count. Your own attempts aren't counted, but a reward that you
+earned yourself is one of the rewards taken. The numbers stay after the reward or
+the action ends.
 
 These are counts, never names or proof. You can't see who took part, how many
 people looked at the page, or why proof was rejected.
