@@ -4955,6 +4955,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Clear case`
 	fn moderation_clear_case(&self) -> &'static str;
+	/// Shown above the reports when a reviewer's decision came after someone else's. The report itself has left the list.
+	///
+	/// `That report was already decided, so your decision wasn't saved.`
+	fn moderation_decided_first(&self) -> &'static str;
 	/// Shown when the reported item was deleted.
 	///
 	/// `What was reported no longer exists.`
@@ -10554,6 +10558,9 @@ impl Messages for En {
 	}
 	fn moderation_clear_case(&self) -> &'static str {
 		"Clear case"
+	}
+	fn moderation_decided_first(&self) -> &'static str {
+		"That report was already decided, so your decision wasn't saved."
 	}
 	fn moderation_gone(&self) -> &'static str {
 		"What was reported no longer exists."

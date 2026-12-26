@@ -998,6 +998,10 @@ pub async fn review_moderation_case(
 	}
 	let mut case = moderation_case(tx, &case_id).await?;
 	require_independent(&case, moderator)?;
+	// First, so that whoever has an old page gets the report as it is now.
+	if case.status != seen_status {
+		return Err(rpc::Error::conflict("caseChanged"));
+	}
 	match case.status.as_str() {
 		"open" | "under_review" => {}
 		"appealed" => {
@@ -1011,9 +1015,6 @@ pub async fn review_moderation_case(
 			}
 		}
 		_ => return Err(rpc::Error::conflict("alreadyResolved")),
-	}
-	if case.status != seen_status {
-		return Err(rpc::Error::conflict("caseChanged"));
 	}
 	new_status.clone_into(&mut case.status);
 	case.assigned_moderator_id = Some(moderator);

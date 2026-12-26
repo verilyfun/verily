@@ -782,16 +782,17 @@ async fn a_decision_on_a_report_never_answers_an_appeal_that_came_in_since() {
 		scene
 			.review_seen(&scene.other_staff, &case.id, "open", "cleared")
 			.await,
-		"alreadyResolved",
+		"caseChanged",
 	);
 	scene.appeal(&scene.creator, &case.id).await.unwrap();
-	for late in ["cleared", "removed"] {
-		assert_conflict(
-			scene
-				.review_seen(&scene.other_staff, &case.id, "open", late)
-				.await,
-			"caseChanged",
-		);
+	// Whoever decided it can have it open in a second tab, too.
+	for late in [&scene.other_staff, &scene.staff] {
+		for status in ["cleared", "removed"] {
+			assert_conflict(
+				scene.review_seen(late, &case.id, "open", status).await,
+				"caseChanged",
+			);
+		}
 	}
 	let detail = scene.detail(&scene.other_staff, &case.id).await;
 	assert_eq!(detail.case.status, "appealed");

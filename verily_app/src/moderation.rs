@@ -12,6 +12,7 @@ use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
+use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
 use leptoskit::rpc::FnError;
@@ -39,6 +40,24 @@ pub(crate) fn CaseCard(case: ModerationCaseRow) -> Element {
 	case_card(case, mutation_scope::<ReviewModerationCase>())
 }
 
+/// Whether the last report they decided had left the queue before that. Its
+/// card is gone then, so the page says it.
+fn decided_first() -> RwSignal<bool> {
+	remember("moderation.decided_first", || false)
+}
+
+/// Says above the reports that a decision came too late, during one visit.
+#[component]
+pub(crate) fn DecidedFirst() -> Element {
+	let l10n = use_l10n();
+	let decided_first = decided_first();
+	remember_keyed("moderation.decided_first", || decided_first.set(false));
+	Show(
+		move || decided_first.get(),
+		move || chrome::Body(l10n.moderation_decided_first()).role(AriaRole::Alert),
+	)
+}
+
 fn case_card(
 	case: ModerationCaseRow,
 	scope: MutationScope<ReviewModerationCase, ModerationCaseRow, FnError>,
@@ -49,6 +68,7 @@ fn case_card(
 	let open = remember(&format!("{key}.open"), || false);
 	let note = remember(&format!("{key}.note"), String::new);
 	let feedback = remember(&format!("{key}.feedback"), String::new);
+	let decided_first = decided_first();
 	let decide = mutation(
 		&format!("{key}.decision"),
 		scope
@@ -63,6 +83,10 @@ fn case_card(
 				}
 				feedback.set(l10n.moderation_changed().to_owned());
 				read_again(&args.client).await;
+				if !waits(&args.client, &args.variables.case_id) {
+					feedback.set(String::new());
+					decided_first.set(true);
+				}
 			}),
 	);
 	let summary = summary(&l10n, &case, seed);
@@ -113,6 +137,7 @@ fn case_card(
 										note: note.get(),
 									});
 									feedback.set(String::new());
+									decided_first.set(false);
 								}
 							})
 						}))
@@ -142,6 +167,16 @@ async fn read_again(client: &QueryClient) {
 	client
 		.invalidate_scope(&query_scope::<GetModerationCase>())
 		.await;
+}
+
+/// Whether the queue, as it was last read, still has this report.
+fn waits(client: &QueryClient, case_id: &str) -> bool {
+	client
+		.get_query_data(
+			&query_scope::<ListModerationQueue>(),
+			&ListModerationQueue {}.into(),
+		)
+		.is_none_or(|rows| rows.iter().any(|row| row.id == case_id))
 }
 
 /// What the queue already knows: the state, the reason, and the report's words.
@@ -280,6 +315,7 @@ mod tests {
 	use std::sync::Mutex;
 
 	use leptoskit::query::use_query_client;
+	use leptoskit::remember::ScreenState;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
@@ -376,32 +412,56 @@ mod tests {
 		assert_eq!(ui.find_all(&button(l10n.moderation_lift())).len(), 1);
 	}
 
-	/// The queue's row can be older than the report that was opened from it.
-	#[test]
-	fn a_decision_names_the_state_on_screen_and_says_when_that_is_over() {
+	/// Opens a report whose owner has appealed, and lifts the decision, which
+	/// the server refuses. The report leaves the queue then, unless it `waits`.
+	/// The queue's row is older than the report that was opened from it.
+	fn too_late(waits: bool) -> (WidgetTester, Vec<ReviewModerationCase>) {
 		let l10n = L10n::new(&[]);
-		let mut known = Some(appealed());
 		let row = detail("open", &[]).case;
 		let sent = Arc::new(Mutex::new(Vec::new()));
-		let seen = sent.clone();
+		let queries = Arc::new(Mutex::new(None::<QueryClient>));
+		let queue = |client: &QueryClient, rows| {
+			client.set_query_data(
+				&query_scope::<ListModerationQueue>(),
+				ListModerationQueue {}.into(),
+				rows,
+			);
+		};
+		let (seen, client) = (sent.clone(), queries.clone());
 		let scope = MutationScope::new(move |decision: ReviewModerationCase| {
 			seen.lock().unwrap().push(decision);
+			if !waits {
+				queue(client.lock().unwrap().as_ref().unwrap(), Vec::new());
+			}
 			std::future::ready(Err::<ModerationCaseRow, _>(FnError::Server(
 				"caseChanged".into(),
 			)))
 		});
+		crate::test_runtime::set_clock(0);
+		let visit = ScreenState::new();
 		let mut ui = tester(move || {
-			if let Some(detail) = known.take() {
-				use_query_client().set_query_data(
+			visit.provide();
+			queries.lock().unwrap().get_or_insert_with(|| {
+				let client = use_query_client();
+				client.set_query_data(
 					&query_scope::<GetModerationCase>(),
 					GetModerationCase {
 						case_id: "case".into(),
 					}
 					.into(),
-					detail,
+					appealed(),
 				);
-			}
-			case_card(row.clone(), scope.clone())
+				queue(&client, vec![row.clone()]);
+				client
+			});
+			let waiting = use_rpc_query(|| ListModerationQueue {});
+			View().child(DecidedFirst()).children(
+				waiting
+					.data()
+					.into_iter()
+					.flatten()
+					.map(|row| case_card(row, scope.clone())),
+			)
 		});
 		ui.tap(&button(l10n.moderation_open())).unwrap();
 		ui.enter_text(
@@ -410,16 +470,39 @@ mod tests {
 		)
 		.unwrap();
 		ui.tap(&button(l10n.moderation_lift())).unwrap();
-		crate::test_runtime::settle();
+		// No answer comes to reading it all again, which gives up after a while.
+		crate::test_runtime::advance(std::time::Duration::from_mins(5));
 		ui.pump();
-		let sent = sent.lock().unwrap();
+		let sent = std::mem::take(&mut *sent.lock().unwrap());
+		(ui, sent)
+	}
+
+	#[test]
+	fn a_decision_names_the_state_on_screen_and_says_when_that_is_over() {
+		let l10n = L10n::new(&[]);
+		let (ui, sent) = too_late(true);
 		assert_eq!(sent.len(), 1);
 		assert_eq!(sent[0].seen_status, "appealed");
 		assert_eq!(sent[0].new_status, "cleared");
 		let said = Finder::text(l10n.moderation_changed());
 		assert_eq!(ui.find_all(&said).len(), 1, "{}", ui.tree());
 		// What was written is still there for the next try.
-		assert_eq!(ui.find_all(&button(l10n.moderation_lift())).len(), 1);
+		let note = Finder::aria_role(AriaRole::TextBox, l10n.review_note_label());
+		let note = ui.find(&note).unwrap();
+		assert_eq!(note.props.value.as_deref(), Some("The signal is back."));
+		let first = Finder::text(l10n.moderation_decided_first());
+		assert!(ui.find_all(&first).is_empty());
+	}
+
+	/// Its card is gone, and with it everything that the card could say.
+	#[test]
+	fn a_report_that_someone_else_decided_first_is_named_above_the_others() {
+		let l10n = L10n::new(&[]);
+		let (ui, sent) = too_late(false);
+		assert_eq!(sent.len(), 1);
+		assert!(ui.find_all(&Finder::text("Reported action")).is_empty());
+		let said = Finder::aria_role(AriaRole::Alert, l10n.moderation_decided_first());
+		assert_eq!(ui.find_all(&said).len(), 1, "{}", ui.tree());
 	}
 
 	#[test]

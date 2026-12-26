@@ -36,6 +36,7 @@ use crate::model::ModerationCaseRow;
 use crate::model::ReviewDecision;
 use crate::model::ReviewRow;
 use crate::moderation::CaseCard;
+use crate::moderation::DecidedFirst;
 use crate::ops::GetAction;
 use crate::ops::GetRewardEscrow;
 use crate::ops::ListModerationQueue;
@@ -153,6 +154,7 @@ pub fn Page() -> Element {
 							.class(theme::STACK),
 						),
 				)
+				.with(DecidedFirst())
 				.with(Show(
 					move || moderation.data().is_some_and(|rows| !rows.is_empty()),
 					move || {
