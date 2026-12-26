@@ -282,37 +282,6 @@ async fn shared_file_database() -> Db {
 	db
 }
 
-/// A throwaway Postgres database named by `VERILY_TEST_POSTGRES_URL`.
-///
-/// Postgres is the production dialect and the only one with real row locks.
-/// The SQLite tests serialize on the database's single write lock, so they
-/// cannot show that a reservation waits for the pool row itself. The URL must
-/// name a database whose name contains `test`: the test replaces its `public`,
-/// `live`, and `rpc` schemas. Without the variable the Postgres tests are
-/// skipped.
-async fn postgres() -> Option<Db> {
-	let Ok(url) = std::env::var("VERILY_TEST_POSTGRES_URL") else {
-		eprintln!("VERILY_TEST_POSTGRES_URL is unset: skipping the Postgres reservation tests");
-		return None;
-	};
-	let database = url
-		.rsplit('/')
-		.next()
-		.and_then(|name| name.split(['?', '#']).next());
-	assert!(
-		database.is_some_and(|name| name.contains("test")),
-		"VERILY_TEST_POSTGRES_URL must name a throwaway test database"
-	);
-	let db = Db::connect(&url).await.expect("the test database connects");
-	db.run_script("DROP SCHEMA IF EXISTS public, live, rpc CASCADE; CREATE SCHEMA public")
-		.await
-		.expect("the test database resets");
-	testing::create_tables(&db)
-		.await
-		.expect("the tables create cleanly");
-	Some(db)
-}
-
 #[tokio::test]
 async fn a_retried_attempt_keeps_the_index_it_stored() {
 	let db = testing::sqlite().await;
@@ -1704,11 +1673,18 @@ async fn separate_sqlite_connections_take_one_index_each() {
 	the_account_cap_holds_under_contention(db).await;
 }
 
+/// Postgres is the production dialect and the only one with real row locks. The
+/// SQLite test serializes on the database's single write lock, so it can't show
+/// that a reservation waits for the pool row itself.
 #[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_payout_races_test database"]
 async fn separate_postgres_connections_lock_the_pool_row() {
-	let Some(db) = postgres().await else {
-		return;
-	};
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	assert!(url.ends_with("/verily_payout_races_test"));
+	let db = Db::connect(&url).await.expect("the test database connects");
+	testing::create_tables(&db)
+		.await
+		.expect("the tables create cleanly");
 	linking_waits_for_the_uncommitted_reservation(&db).await;
 	direct_calls_take_one_index_each(db.clone()).await;
 	direct_retries_share_one_index(db.clone()).await;
