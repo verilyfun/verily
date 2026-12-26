@@ -145,8 +145,9 @@ Content-Type: application/json
   Pausing doesn't, and neither does putting a paused action live again in the
   app. Repeating a publish whose answer was lost, with the same
   `expectedRevision`, returns the live action.
-- `GET /api/v1/actions/<id>` returns the same shape and changes nothing.
-  `status` is `draft`, `active`, `paused`, or `completed`.
+- `GET /api/v1/actions/<id>` returns the same shape and changes nothing, also
+  for an action made in the app that names this App. `status` is `draft`,
+  `active`, `paused`, or `completed`.
 - `GET /api/v1/actions?actionKey=<key>` finds an action by the App's own key for
   it, so an App that lost the answer to its first request can get the `id` back.
   The response is `{"actions":[…]}`. The list holds that one action, with the
@@ -227,6 +228,10 @@ Content-Type: application/json
 
 {"eventId":"evt_123","action":"daily-situps","subject":"vls_ABCDEFGHIJKLMNOPQRSTUV","occurredAt":"2026-10-12T08:30:00Z"}
 ```
+
+`action` is the action's key: its `actionKey`, or for an action made in the app,
+the key on the App's page under **Actions this App confirms**. That list has up
+to 50 of the creator's newest 200 actions.
 
 The participant must have linked the App and started the action in Verily before
 `occurredAt`. The App's own creator can't be confirmed. A new event answers 202

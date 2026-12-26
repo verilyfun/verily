@@ -580,7 +580,9 @@ This part is done once, by a person, in Verily.
    [link code](platform.md#linking-participants) into your App instead.
 
 The app also offers **Post an action** here. Skip it if your server creates the
-actions.
+actions. If you post one with **App confirms** as its proof, open the App
+afterwards: **Actions this App confirms** has the key that your server sends as
+`action`, and **Send a confirmation** has an example to copy.
 
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/app-key-copied.png" alt="The card for a new App named Walking Club: its key with the button Copy key and the word Copied beside it, its signing secret with the button Copy secret, and the button I've saved both." width="390">
 

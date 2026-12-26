@@ -192,13 +192,19 @@ const COPIED_FOR: Duration = Duration::from_secs(2);
 /// A secondary action that copies `value` and says beside itself how that
 /// went.
 ///
-/// `label` names what is copied, such as "Copy key". `seed` tells this
+/// `label` names what is copied, such as "Copy key". In a list, `name` says to
+/// a screen reader which one, and starts with `label`. `seed` tells this
 /// button's outcome from another's, so copy buttons on one screen each need
 /// their own. The value goes to the clipboard and nowhere else: the screen
 /// remembers only the outcome.
 #[component]
-pub fn CopyButton(value: impl Into<String>, label: impl Into<String>, seed: i64) -> Element {
-	copy_button(value.into(), label.into(), seed, write_clipboard)
+pub fn CopyButton(
+	value: impl Into<String>,
+	label: impl Into<String>,
+	name: Option<String>,
+	seed: i64,
+) -> Element {
+	copy_button(value.into(), label.into(), name, seed, write_clipboard)
 }
 
 /// A [`CopyButton`] for a link that isn't secret. When the clipboard refuses
@@ -208,12 +214,13 @@ pub fn CopyButton(value: impl Into<String>, label: impl Into<String>, seed: i64)
 pub fn CopyLink(link: impl Into<String>, label: impl Into<String>, seed: i64) -> Element {
 	let link = link.into();
 	let refused = use_l10n().copy_link_failed(&link);
-	copy_or_say(link, label.into(), refused, seed, write_clipboard)
+	copy_or_say(link, label.into(), None, refused, seed, write_clipboard)
 }
 
 fn copy_button<F>(
 	value: String,
 	label: String,
+	name: Option<String>,
 	seed: i64,
 	write: impl Fn(String) -> F + Send + Sync + 'static,
 ) -> Element
@@ -221,13 +228,14 @@ where
 	F: Future<Output = bool> + 'static,
 {
 	let refused = use_l10n().copy_failed().to_owned();
-	copy_or_say(value, label, refused, seed, write)
+	copy_or_say(value, label, name, refused, seed, write)
 }
 
 /// The button, and `refused` beside it once the clipboard didn't take `value`.
 fn copy_or_say<F>(
 	value: String,
 	label: String,
+	name: Option<String>,
 	refused: String,
 	seed: i64,
 	write: impl Fn(String) -> F + Send + Sync + 'static,
@@ -270,9 +278,13 @@ where
 	})
 	.class(format!("{} {}", theme::LABEL, theme::ink()))
 	.aria_live(Live::Polite);
+	let button = Quiet(label, copy, false, seed);
 	View()
 		.class(theme::ROW)
-		.child(Quiet(label, copy, false, seed))
+		.child(match name {
+			Some(name) => button.aria_label(name),
+			None => button,
+		})
 		.child(outcome)
 }
 
@@ -547,12 +559,14 @@ mod tests {
 				.child(copy_button(
 					"made-up-key".into(),
 					"Copy key".into(),
+					None,
 					1,
 					write.clone(),
 				))
 				.child(copy_button(
 					"made-up-secret".into(),
 					"Copy secret".into(),
+					None,
 					2,
 					write,
 				))

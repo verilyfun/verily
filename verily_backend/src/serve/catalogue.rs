@@ -1118,7 +1118,8 @@ fn format_atoms_plain(atoms: i64, decimals: i64) -> String {
 	format!("{whole}.{}", digits.trim_end_matches('0'))
 }
 
-/// A key the creator never sees: the title's letters and a random suffix.
+/// The title's letters and a random suffix. An App's server names the action by
+/// it, so the creator finds it on the page of the App that confirms the action.
 fn action_key(title: &str) -> String {
 	let mut slug = String::new();
 	for character in title.chars().flat_map(char::to_lowercase) {
@@ -1212,7 +1213,7 @@ pub(super) fn is_full(action: &ActionRow) -> bool {
 
 /// Whether the action can be started, or the most lasting reason it can't. A
 /// closed action isn't called paused, because resuming it wouldn't open it.
-fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailability {
+pub(super) fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailability {
 	let is = |status| action.status == name(&status);
 	if is(ActionDefinitionStatus::Completed) {
 		ActionAvailability::Completed

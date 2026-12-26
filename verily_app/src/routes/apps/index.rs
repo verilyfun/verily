@@ -429,7 +429,7 @@ pub(crate) fn copyable_code(value: String, label: &str, copy: &str, seed: i64) -
 	View()
 		.class(theme::STACK)
 		.child(selectable_code(value.clone(), label))
-		.child(chrome::CopyButton(value, copy, seed))
+		.child(chrome::CopyButton(value, copy, None, seed))
 }
 
 #[cfg(test)]

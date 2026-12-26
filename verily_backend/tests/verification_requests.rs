@@ -43,6 +43,7 @@ use verily_app::ops::DeclineVerificationRequest;
 use verily_app::ops::FinishVerificationRequest;
 use verily_app::ops::GetAction;
 use verily_app::ops::GetVerificationRequest;
+use verily_app::ops::ListAppActions;
 use verily_app::ops::ListAppDeliveries;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyActions;
@@ -746,6 +747,11 @@ async fn accepting_opens_one_private_action_for_one_person() {
 	}
 	let mine = scene.world.call(&scene.owner.identity, ListMyActions {});
 	assert_eq!(mine.await.unwrap().len(), 0);
+	let app_id = scene.app.app.id.clone();
+	let bound = scene
+		.world
+		.call(&scene.owner.identity, ListAppActions { app_id });
+	assert_eq!(bound.await.unwrap(), []);
 	let mine = scene.world.call(&scene.ada.identity, ListMyAttempts {});
 	assert_eq!(mine.await.unwrap()[0].action_id, None);
 }

@@ -100,6 +100,7 @@ pub use apps::decide_app_link;
 pub use apps::describe_app_link;
 pub(crate) use apps::in_use;
 pub(crate) use apps::keys_work;
+pub use apps::list_app_actions;
 pub use apps::list_app_confirmations;
 pub use apps::list_app_deliveries;
 pub use apps::list_my_apps;
