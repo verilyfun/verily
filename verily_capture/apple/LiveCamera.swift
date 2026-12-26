@@ -69,11 +69,11 @@ final class LiveCamera: NSObject, CameraDriver {
         }
     }
 
-    private func observe(_ name: Notification.Name, object: AnyObject) {
+    private func observe(_ name: Notification.Name, object: AnyObject, failsWith error: PluginError = .cancelled) {
         let token = NotificationCenter.default.addObserver(
             forName: name, object: object, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.operation?.fail(.cancelled) }
+            MainActor.assumeIsolated { self?.operation?.interrupt(error) }
         }
         observers.append(token)
     }
@@ -87,7 +87,8 @@ final class LiveCamera: NSObject, CameraDriver {
         observe(UIWindow.didResignKeyNotification, object: window)
         let session = runner.session
         observe(AVCaptureSession.wasInterruptedNotification, object: session)
-        observe(AVCaptureSession.runtimeErrorNotification, object: session)
+        // The camera itself failed, so nobody left.
+        observe(AVCaptureSession.runtimeErrorNotification, object: session, failsWith: .native)
         let (device, video) = try configureSession(request)
         let view = CameraPreview(in: host, video: video) { [weak self] in self?.operation?.fail(.cancelled) }
         preview = view
@@ -246,12 +247,14 @@ final class LiveCamera: NSObject, CameraDriver {
             guard self.visible else { return operation.fail(.cancelled) }
             self.startPose(for: operation, ball: ball)
             operation.started(poseEnabled: self.poseStartup != nil)
-        }, finished: { [weak self] result, reachedLimit in
+        }, reachedLimit: { [weak self] in
+            self?.operation?.reachLimit()
+        }, finished: { [weak self] result in
             guard let self, let operation = self.operation else { return }
-            guard self.visible else { return operation.fail(.cancelled) }
+            guard operation.reachedLimit || self.visible else { return operation.fail(.cancelled) }
             self.releaseCamera()
             switch result {
-            case .success(let media): operation.finish(media, reachedLimit: reachedLimit)
+            case .success(let media): operation.finish(media)
             case .failure(let error): operation.fail(error)
             }
         })

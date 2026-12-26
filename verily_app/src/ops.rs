@@ -556,6 +556,18 @@ pub async fn end_reward_early(
 	verily_backend::serve::end_reward_early(cx, action_id).await
 }
 
+/// Returns the transaction that ends a draft's escrow that doesn't match its reward.
+///
+/// It has a name of its own, so that a server that doesn't know it ends nothing.
+/// `end_reward_early` with one more argument would end a funded reward there.
+#[leptoskit::rpc::mutation(name = "verily.end_mismatched_escrow", crate = "leptoskit::rpc")]
+pub async fn end_mismatched_escrow(
+	cx: &leptoskit::rpc::MutationCx,
+	action_id: String,
+) -> leptoskit::rpc::Result<RewardEndPlan> {
+	verily_backend::serve::end_mismatched_escrow(cx, action_id).await
+}
+
 /// Reads what the creator's escrow holds and what they can do about it now.
 #[leptoskit::rpc::query(name = "verily.get_reward_escrow", crate = "leptoskit::rpc")]
 pub async fn get_reward_escrow(
