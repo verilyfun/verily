@@ -38,6 +38,7 @@ mod scroll;
 mod sending;
 mod sign_in;
 mod state;
+mod step;
 mod street_map;
 #[cfg(test)]
 mod test_runtime;

@@ -88,6 +88,22 @@ pub struct ActionCard {
 	pub proof_count: i64,
 	/// What one completion pays, or empty while nobody can earn it.
 	pub reward_label: String,
+	/// Each kind of proof it asks for, once, in capture order. Older answers
+	/// have only the count.
+	#[serde(default)]
+	pub proofs: Vec<CardProof>,
+	/// How far the signed-in person's own attempt in this period got.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mine: Option<AttemptStatus>,
+}
+
+/// One kind of proof on a catalogue card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardProof {
+	pub kind: ProofKind,
+	/// A video whose repetitions are counted.
+	#[serde(default)]
+	pub counts_reps: bool,
 }
 
 /// A live action opened from the catalogue.
@@ -214,6 +230,12 @@ pub struct ProofNeed {
 	/// The server has this proof for the person's current attempt.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub sent: bool,
+	/// The movement a video counts, by its camelCase name. Older clients skip
+	/// a movement they don't know.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub movement_kind: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub target_repetitions: Option<u32>,
 }
 
 /// Kinds of proof an action can ask for.
@@ -268,8 +290,8 @@ pub struct AttemptRow {
 	/// Why a verified attempt at a rewarded action won nothing.
 	#[serde(default)]
 	pub no_reward: Option<NoReward>,
-	/// Whether more proof can still be sent, so that Start on the action's page
-	/// leads back to this attempt.
+	/// Whether more proof can still be sent. Start on the action's page then
+	/// leads back to this attempt, unless an App asked for it.
 	#[serde(default)]
 	pub can_continue: bool,
 }
@@ -1764,6 +1786,10 @@ pub struct VerificationRequestCapture {
 	/// The optional check-in, until it is sent. It comes first, because the
 	/// attempt can settle as soon as the proof is in.
 	pub place: Option<String>,
+	/// The check-in was sent from outside the place. The App will see that,
+	/// and the proof itself still counts.
+	#[serde(default)]
+	pub outside_place: bool,
 	pub proof: String,
 }
 
@@ -1822,6 +1848,9 @@ pub struct AppLinkView {
 	pub redirect_uri: String,
 	pub state: Option<String>,
 	pub session_id: String,
+	/// The App already knows this person, from an earlier link.
+	#[serde(default)]
+	pub already_linked: bool,
 }
 
 /// A single navigation. The address may contain a one-time code.

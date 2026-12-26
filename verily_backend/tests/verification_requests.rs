@@ -341,6 +341,12 @@ impl Scene {
 		let mut row = self.row(id).await;
 		row.expires_at = Utc::now() - Duration::seconds(1);
 		row.save(&self.db()).await.unwrap();
+		// Its private action closes at the same moment.
+		if let Some(action) = row.action_id {
+			let mut action = ActionRow::get(&self.db(), action).await.unwrap();
+			action.closes_at = Some(row.expires_at);
+			action.save(&self.db()).await.unwrap();
+		}
 	}
 
 	async fn sweep(&self) -> usize {
@@ -1066,6 +1072,7 @@ async fn an_optional_check_in_is_reported_and_never_decides_the_proof() {
 			})
 			.await;
 		let capture = scene.accept(&scene.ada, &id).await;
+		assert!(!capture.outside_place);
 		if let Some(latitude) = latitude {
 			let step = capture.place.as_deref().unwrap();
 			scene
@@ -1073,6 +1080,7 @@ async fn an_optional_check_in_is_reported_and_never_decides_the_proof() {
 				.await;
 			let left = scene.get(&scene.ada, &id).await.capture.unwrap();
 			assert_eq!(left.place, None, "the check-in is done");
+			assert_eq!(left.outside_place, inside == "outside");
 			assert_eq!(left.proof, capture.proof);
 		}
 		scene.film(&scene.ada, &capture, "image/jpeg").await;
@@ -1218,6 +1226,32 @@ async fn an_accepted_request_can_be_declined_until_its_proof_is_sent() {
 	scene.film(&scene.ada, &capture, "image/jpeg").await;
 	assert_conflict(scene.decline(&scene.ada, &id).await, "requestUnavailable");
 	assert_eq!(scene.get(&scene.ada, &id).await.state, State::Checking);
+}
+
+/// Whether Me calls the attempt behind a request unfinished for good.
+async fn is_over(scene: &Scene, attempt_id: &str) -> bool {
+	let mine = scene.world.call(&scene.ada.identity, ListMyAttempts {});
+	let mine = mine.await.unwrap();
+	let row = mine.iter().find(|row| row.id == attempt_id).unwrap();
+	assert_eq!(row.status, AttemptStatus::CollectingEvidence);
+	assert_eq!(row.action_id, None);
+	!row.can_continue
+}
+
+#[tokio::test]
+async fn a_request_is_unfinished_only_once_nobody_waits_for_its_proof() {
+	let scene = Scene::new().await;
+	let declined = scene.open(|_| {}).await;
+	let late = scene.open(|_| {}).await;
+	let first = scene.accept(&scene.ada, &declined).await.attempt_id;
+	let second = scene.accept(&scene.ada, &late).await.attempt_id;
+	assert!(!is_over(&scene, &first).await);
+	scene.decline(&scene.ada, &declined).await.unwrap();
+	assert!(is_over(&scene, &first).await);
+
+	assert!(!is_over(&scene, &second).await);
+	scene.run_out(&late).await;
+	assert!(is_over(&scene, &second).await);
 }
 
 #[tokio::test]

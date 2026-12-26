@@ -44,16 +44,17 @@ use crate::model::ActionUptake;
 use crate::model::AttemptOpened;
 use crate::model::AttemptStatus;
 use crate::model::DraftRecurrence;
-use crate::model::ProofKind;
 use crate::model::ProofNeed;
 use crate::model::WinLimit;
 use crate::ops::BeginAttempt;
 use crate::ops::GetAction;
+use crate::ops::ListAvailableActions;
 use crate::routes::Capture;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::safety;
 use crate::scroll;
+use crate::step::Words;
 use crate::theme;
 use crate::theme::Role;
 
@@ -97,6 +98,11 @@ fn page(
 	let begin = use_mutation(
 		scope
 			.with_on_success(move |args| {
+				// Do's cards say how far the person got.
+				drop(
+					args.client
+						.invalidate_scope(&query_scope::<ListAvailableActions>()),
+				);
 				let current = navigation.current();
 				if matches!(&current, crate::Route::Action(route) if route.action == args.variables.action_id)
 				{
@@ -199,12 +205,12 @@ fn page(
 							.seed(chrome::seed_for(&item.id) + 17)
 							.build()
 					};
-					let footer = if is_finished(&item) {
+					let (status, start) = if is_finished(&item) {
 						let again = attempt::dated(item.again_at.as_deref(), &l10n);
 						let again = again.map(|date| l10n.action_again_at(&date));
 						// Without a next time, a daily action says why.
 						let daily = item.recurrence == Some(DraftRecurrence::Daily);
-						Start(again.or(blocked.filter(|_| daily)), None)
+						(again.or(blocked.filter(|_| daily)), None)
 					} else {
 						// Start would begin an attempt that can't go on here.
 						let start = match &blocked {
@@ -218,9 +224,9 @@ fn page(
 								said.get()
 							}
 						});
-						Start(status, Some(start))
+						(status, Some(start))
 					};
-					details(item, now, &edit, reward, footer)
+					details(item, now, &edit, reward, status, start)
 				},
 			)
 			.class(theme::PANE),
@@ -292,7 +298,8 @@ fn details(
 	now: Timestamp,
 	navigation: &Navigation,
 	reward: escrow::CardState,
-	start: Element,
+	status: Option<String>,
+	start: Option<Element>,
 ) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
@@ -364,6 +371,9 @@ fn details(
 	)
 	.class("max-sm:p-3 max-[360px]:py-2 max-sm:gap-1");
 
+	// Nothing may be left to say or do below the details.
+	let divider = item.rewarded || status.is_some() || start.is_some();
+
 	// On phones only the details scroll. On larger screens the footer flows
 	// with the rest of the notebook, all in one scrolling column.
 	let page = View()
@@ -405,10 +415,15 @@ fn details(
 					"{} shrink-0 gap-2 pb-4 sm:gap-3 sm:pt-3 sm:pb-16",
 					theme::COLUMN
 				))
-				.child(View().aria_hidden(true).class(format!(
-					"sm:hidden h-px shrink-0 opacity-40 {}",
-					verily_ink::tone_class("bg", verily_ink::MUTED_INK)
-				)))
+				.children(divider.then(|| {
+					View()
+						.test_id("action-divider")
+						.aria_hidden(true)
+						.class(format!(
+							"sm:hidden h-px shrink-0 opacity-40 {}",
+							verily_ink::tone_class("bg", verily_ink::MUTED_INK)
+						))
+				}))
 				.children(item.rewarded.then(|| {
 					Reward(
 						item.reward_label,
@@ -418,7 +433,7 @@ fn details(
 						seed + 13,
 					)
 				}))
-				.child(start),
+				.child(Start(status, start)),
 		);
 	scroll::own(page)
 }
@@ -589,37 +604,24 @@ fn Place(name: String, radius_meters: i64, seed: i64) -> Element {
 #[component]
 fn Proof(proof: ProofNeed, number: usize) -> Element {
 	let l10n = use_l10n();
-	let kind = match proof.kind {
-		ProofKind::Photo => l10n.do_proof_photo(),
-		ProofKind::Video => l10n.do_proof_video(),
-		ProofKind::Audio => l10n.do_proof_audio(),
-		ProofKind::Note => l10n.review_kind_note(),
-		ProofKind::Presence => l10n.do_proof_place(),
-		ProofKind::Movement => l10n.do_proof_motion(),
-		ProofKind::VenueCode => l10n.do_proof_venue_code(),
-		ProofKind::App => l10n.do_proof_app(),
-	};
-	let title = proof.title.trim();
-	let custom = !title.is_empty() && !title.eq_ignore_ascii_case(kind);
-	let instructions: Vec<_> = proof
-		.instructions
-		.as_deref()
-		.unwrap_or_default()
-		.lines()
-		.map(str::trim)
-		.filter(|line| !line.is_empty() && !line.eq_ignore_ascii_case(title))
-		.map(chrome::Muted)
+	let words = Words::new(&proof);
+	let details: Vec<_> = words
+		.goal
+		.map(chrome::Body)
+		.into_iter()
+		.chain(words.instructions.into_iter().map(chrome::Muted))
+		.chain(words.placement.map(chrome::Muted))
 		.collect();
 	View()
 		.role(AriaRole::ListItem)
 		.class("flex-row gap-2 min-h-8 sm:min-h-11")
-		.class(if instructions.is_empty() {
+		.class(if details.is_empty() {
 			"items-center"
 		} else {
 			"items-start pb-2"
 		})
 		// Short steps can share a line. Creator instructions keep the full measure.
-		.class(if custom || !instructions.is_empty() {
+		.class(if words.kind.is_some() || !details.is_empty() {
 			"max-[360px]:w-full"
 		} else {
 			"max-[360px]:grow max-[360px]:basis-28"
@@ -645,9 +647,9 @@ fn Proof(proof: ProofNeed, number: usize) -> Element {
 		.child(
 			View()
 				.class("flex-1 min-w-0")
-				.child(chrome::Body(if custom { title } else { kind }))
-				.children(custom.then(|| chrome::Label(kind)))
-				.children(instructions),
+				.child(chrome::Body(words.title))
+				.children(words.kind.map(chrome::Label))
+				.children(details),
 		)
 }
 
@@ -729,6 +731,7 @@ mod tests {
 	use crate::model::AttemptRow;
 	use crate::model::ModerationCaseRow;
 	use crate::model::PayoutsTaken;
+	use crate::model::ProofKind;
 	use crate::model::ProofReason;
 	use crate::model::RewardAmount;
 	use crate::model::RewardEscrowStage;
@@ -755,6 +758,8 @@ mod tests {
 					live: true,
 					instructions: None,
 					sent: false,
+					movement_kind: None,
+					target_repetitions: None,
 				},
 				ProofNeed {
 					id: "place".into(),
@@ -763,6 +768,8 @@ mod tests {
 					live: true,
 					instructions: None,
 					sent: false,
+					movement_kind: None,
+					target_repetitions: None,
 				},
 			],
 			rewarded: true,
@@ -929,6 +936,8 @@ mod tests {
 			live: false,
 			instructions: None,
 			sent: false,
+			movement_kind: None,
+			target_repetitions: None,
 		});
 		let (mut ui, _) = screen(item);
 		ui.resize(390.0, 844.0).unwrap();
@@ -940,6 +949,27 @@ mod tests {
 		assert!(text("Be there").y < text("Describe the weather").y);
 		assert!(text("Describe the weather").y < text("Written note").y);
 		assert!(!ui.tree().contains("Capture live in Verily."));
+	}
+
+	#[test]
+	fn a_counted_movement_says_how_many_and_where_the_phone_goes() {
+		let mut item = action();
+		item.proofs.truncate(1);
+		item.proofs[0].kind = ProofKind::Video;
+		item.proofs[0].title = "10 squats".into();
+		item.proofs[0].movement_kind = Some("squats".into());
+		item.proofs[0].target_repetitions = Some(10);
+		let guide = "Side view · keep your hips, knees and ankles in frame";
+		let (ui, _) = screen(item.clone());
+		// The creator already named the target, so it isn't said twice.
+		for text in ["10 squats", "Reps on camera", guide] {
+			assert_eq!(ui.find_all(&Finder::text(text)).len(), 1, "{text}");
+		}
+		item.proofs[0].title = "Warm up".into();
+		let (ui, _) = screen(item);
+		for text in ["Warm up", "Reps on camera", "10 squats", guide] {
+			assert_eq!(ui.find_all(&Finder::text(text)).len(), 1, "{text}");
+		}
 	}
 
 	#[test]
@@ -1237,6 +1267,8 @@ mod tests {
 			live: false,
 			instructions: None,
 			sent: false,
+			movement_kind: None,
+			target_repetitions: None,
 		};
 		for (availability, creator, proof, reason) in [
 			(
@@ -2136,6 +2168,22 @@ mod tests {
 			let asked = page.asked().len() - early;
 			assert!((6..=8).contains(&asked), "{failed}: {asked}");
 			assert!(!page.ui.tree().contains("Checking your proof"));
+		}
+	}
+
+	#[test]
+	fn no_divider_stands_over_nothing_once_an_action_is_finished() {
+		for (rewarded, status, dividers) in [
+			(false, AttemptStatus::Verified, 0),
+			(true, AttemptStatus::Verified, 1),
+			(false, AttemptStatus::CollectingEvidence, 1),
+		] {
+			let mut item = action();
+			item.rewarded = rewarded;
+			item.mine = Some(mine(status));
+			let (ui, _) = screen(item);
+			let shown = ui.find_all(&Finder::test_id("action-divider")).len();
+			assert_eq!(shown, dividers, "{rewarded} {status:?}");
 		}
 	}
 

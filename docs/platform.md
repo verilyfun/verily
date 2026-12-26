@@ -168,30 +168,37 @@ Verily never shares account ids. Each participant gets a pairwise **subject**
 per App: `vls_` plus 22 base64url characters (128 random bits), stable, and
 different for every App so two Apps cannot correlate people.
 
-The App opens
-`https://verily.fun/link?app=<appId>&redirect_uri=<registered URI>&state=…`.
-`<appId>` is the last part of the address of the App's page in Verily.
-Verily checks that the redirect URI exactly matches one the App registered, asks
-the participant to confirm, then returns to
-`<redirect_uri>?code=<one-time code>&state=…`, or
-`<redirect_uri>?error=access_denied&state=…` when they decline. The App's
-backend exchanges the code for the subject:
+- **Link code.** The participant starts the action, taps **Show my link code**
+  on the step that waits for the App, and pastes the code into the App. The code
+  is their subject, so there is nothing to exchange, and it stays the same.
+  Asking for it links the account, and the App needs no redirect URI. Nothing
+  proves that the person who pasted a code is the one it belongs to: it only
+  says whom a confirmation is for.
+- **Deep link.** The App opens
+  `https://verily.fun/link?app=<appId>&redirect_uri=<registered URI>&state=…`.
+  `<appId>` is the last part of the address of the App's page in Verily.
+  Verily checks that the redirect URI exactly matches one the App registered,
+  asks the participant to confirm, then returns to
+  `<redirect_uri>?code=<one-time code>&state=…`, or
+  `<redirect_uri>?error=access_denied&state=…` when they decline. The App's
+  backend exchanges the code for the subject:
 
-```http
-POST /api/v1/links/exchange
-Authorization: Bearer <App key>
-Verily-Timestamp: 1791820800
-Content-Type: application/json
+  ```http
+  POST /api/v1/links/exchange
+  Authorization: Bearer <App key>
+  Verily-Timestamp: 1791820800
+  Content-Type: application/json
 
-{"code":"<code>","redirectUri":"<the same registered URI>"}
-```
+  {"code":"<code>","redirectUri":"<the same registered URI>"}
+  ```
 
-The answer is `{"subject":"vls_…"}`. Codes expire after 5 minutes, work once,
-and are bound to the App, the account, and the redirect URI. Any failed check
-returns the same 400 `invalid_grant` and does not use the code up. `state` is
-optional, 1 to 256 printable ASCII characters without a backslash, which phones
-refuse in an address. It comes back unchanged, so check that it's the one you
-sent.
+  The answer is `{"subject":"vls_…"}`. Codes expire after 5 minutes, work
+  once, and are bound to the App, the account, and the redirect URI. One
+  participant can get at most 20 codes per hour from the same App.
+  Any failed check returns the same 400 `invalid_grant` and does not use the
+  code up. `state` is optional, 1 to 256 printable ASCII characters without a
+  backslash, which phones refuse in an address. It comes back unchanged, so
+  check that it's the one you sent.
 
 ### Verification: push or pull
 

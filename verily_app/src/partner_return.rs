@@ -183,6 +183,7 @@ mod tests {
 
 	fn shown(base: &str) -> AppLinkView {
 		AppLinkView {
+			already_linked: false,
 			app_id: "demo".into(),
 			app_name: "Hiker".into(),
 			session_id: "session".into(),

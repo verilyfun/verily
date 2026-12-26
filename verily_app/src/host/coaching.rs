@@ -17,11 +17,13 @@ impl Target {
 		if window.kind != ProofKind::Video {
 			return None;
 		}
-		let kind = serde_json::from_value(serde_json::Value::String(window.movement_kind.clone()?))
-			.ok()?;
-		let repetitions = window
-			.target_repetitions
-			.filter(|n| (1..=1000).contains(n))?;
+		Self::new(window.movement_kind.as_deref(), window.target_repetitions)
+	}
+
+	/// The stored movement's camelCase name and count, if this build knows them.
+	pub fn new(movement: Option<&str>, repetitions: Option<u32>) -> Option<Self> {
+		let kind = serde_json::from_value(movement?.into()).ok()?;
+		let repetitions = repetitions.filter(|n| (1..=1000).contains(n))?;
 		Some(Self { kind, repetitions })
 	}
 }

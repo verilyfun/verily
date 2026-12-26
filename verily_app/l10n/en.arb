@@ -2471,9 +2471,22 @@
   "@actionLinkCodeShow": {
     "description": "Opens the participant's link code for an App."
   },
+  "actionLinkCodeAsk": "If {appName} asks for a code, get it here.",
+  "@actionLinkCodeAsk": {
+    "description": "Says when a link code is needed, above the button that shows it.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "actionLinkCodeFailed": "We couldn't get your code. Try again.",
+  "@actionLinkCodeFailed": {
+    "description": "The link code didn't load."
+  },
   "actionLinkCodeTitle": "Your code for {appName}",
   "@actionLinkCodeTitle": {
-    "description": "Title of the link code dialog.",
+    "description": "Title above the link code.",
     "placeholders": {
       "appName": {
         "type": "String"
@@ -2497,9 +2510,9 @@
   "@actionLinkCodeCopied": {
     "description": "Confirms the link code was copied."
   },
-  "actionLinkCodePrivacy": "When {appName} uses this code, it gets your Verily account ID.",
+  "actionLinkCodePrivacy": "This code is only for {appName}. It doesn't show your Verily account, email, proof or payouts.",
   "@actionLinkCodePrivacy": {
-    "description": "Explains that exchanging the link code gives the app the participant's Verily account ID.",
+    "description": "Explains that each App gets a code of its own that says nothing else about the participant.",
     "placeholders": {
       "appName": {
         "type": "String"
@@ -6695,6 +6708,14 @@
   "appLinkLoadFailedTitle": "We couldn't load this link",
   "@appLinkLoadFailedTitle": {
     "description": "A generic failure while loading a link request; can be retried."
+  },
+  "appLinkUnavailableBody": "It can't link accounts at the moment. Nothing was shared.",
+  "@appLinkUnavailableBody": {
+    "description": "Under 'Slopper isn't available': the App was switched off after the page opened."
+  },
+  "appLinkRateLimitedTitle": "Too many tries for now",
+  "@appLinkRateLimitedTitle": {
+    "description": "The person asked the same App for a link many times in an hour."
   },
   "appLinkRateLimitedBody": "You've tried to link with {app} many times. Try again later.",
   "@appLinkRateLimitedBody": {

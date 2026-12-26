@@ -34,6 +34,7 @@ use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
+use verily_shared::ActionMovementKind;
 
 use crate::attempt;
 use crate::chrome;
@@ -67,6 +68,7 @@ use crate::ops::CompleteAttempt;
 use crate::ops::ConfirmMediaUpload;
 use crate::ops::GetAction;
 use crate::ops::IssueSpokenChallenge;
+use crate::ops::ListAvailableActions;
 use crate::ops::ListMyAttempts;
 use crate::ops::RequestMediaUpload;
 use crate::ops::SubmitDeviceAttestation;
@@ -79,6 +81,7 @@ use crate::routes::Route;
 use crate::routes::r::request::{self, Journey};
 use crate::sending::{self, Address, NextStep, Unsuitable};
 use crate::state::{mutation, remember};
+use crate::step;
 use crate::theme;
 use crate::theme::Role;
 
@@ -482,6 +485,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				args.client.invalidate_scope(&request::requests()).await;
 				args.client
 					.invalidate_scope(&query_scope::<GetAction>())
+					.await;
+				args.client
+					.invalidate_scope(&query_scope::<ListAvailableActions>())
 					.await;
 				args.client
 					.invalidate_scope(&query_scope::<ListMyAttempts>())
@@ -970,15 +976,29 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		| Phase::Refused(_)
 		| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
 	};
-	let (beside_picture, top) = if filming {
-		(Some(top), None)
+	let stop = (phase.get() == Phase::Recording).then(|| {
+		chrome::Primary::builder()
+			.label(l10n.capture_record_stop())
+			.disabled(stop_rec.is_pending())
+			.on_press(stop_recording)
+			.seed(817)
+			.build()
+	});
+	let (around, top, stop_in_page) = if filming {
+		(Some((top, stop)), None, None)
 	} else {
-		(None, Some(top))
+		(None, Some(top), stop)
 	};
 	let page = chrome::Page::builder()
 		.children(
 			Fragment::new()
 				.with(top)
+				.with(
+					phase
+						.get()
+						.can_start()
+						.then(|| step::Step(route.attempt.clone(), route.requirement.clone())),
+				)
 				.with(coaching)
 				.with(motion.map(|target| chrome::Title(crate::live::motion_target(target))))
 				.with(word.map(|word| {
@@ -1058,14 +1078,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							chrome::Muted(l10n.capture_minimum_hint(limits.min_seconds.into()))
 						}),
 				)
-				.with((phase.get() == Phase::Recording).then(|| {
-					chrome::Primary::builder()
-						.label(l10n.capture_record_stop())
-						.disabled(stop_rec.is_pending())
-						.on_press(stop_recording)
-						.seed(817)
-						.build()
-				}))
+				.with(stop_in_page)
 				.with((phase.get() == Phase::PluginMissing).then(|| {
 					chrome::Card(
 						801,
@@ -1332,8 +1345,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				})),
 		)
 		.build();
-	match beside_picture {
-		Some(beside) => around_picture(beside, page),
+	match around {
+		Some((beside, stop)) => around_picture(beside, page, stop),
 		None => page,
 	}
 }
@@ -1342,8 +1355,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 /// the top right, 42% of the width and 38% of the height inside the safe area
 /// (`CameraViewfinder.kt` and `CameraPreview.swift`). So `beside` stays to its
 /// left, and the `page` scrolls below it. The margin at the bottom is as wide
-/// as the picture's gap at the top.
-fn around_picture(beside: Element, page: Element) -> Element {
+/// as the picture's gap at the top. `stop` stays below the page, in reach also
+/// on a small phone or one held sideways.
+fn around_picture(beside: Element, page: Element, stop: Option<Element>) -> Element {
 	View()
 		.class(theme::PANE)
 		.child(
@@ -1352,6 +1366,11 @@ fn around_picture(beside: Element, page: Element) -> Element {
 				.child(View().class("w-1/2").child(beside)),
 		)
 		.child(page.test_id("capture-below-picture"))
+		.children(stop.map(|stop| {
+			View()
+				.class(format!("{} shrink-0 py-3", theme::COLUMN))
+				.child(stop)
+		}))
 }
 
 /// Says that the phone is recording, and for how long. The camera's picture
@@ -1397,48 +1416,29 @@ fn LivePanel(
 		)
 }
 
+/// What to do for one more repetition.
+fn perform_cue(kind: ActionMovementKind) -> &'static str {
+	use ActionMovementKind::*;
+	let l10n = use_l10n();
+	match kind {
+		Squats => l10n.movement_cue_squats(),
+		PressUps => l10n.movement_cue_press_ups(),
+		SitUps => l10n.movement_cue_sit_ups(),
+		Lunges => l10n.movement_cue_lunges(),
+		StarJumps => l10n.movement_cue_star_jumps(),
+		Burpees => l10n.movement_cue_burpees(),
+		HighKnees => l10n.movement_cue_high_knees(),
+		LateralRaises => l10n.movement_cue_lateral_raises(),
+		BicepsCurls => l10n.movement_cue_biceps_curls(),
+		SideBends => l10n.movement_cue_side_bends(),
+		FootballKickUps => l10n.movement_cue_football_kick_ups(),
+		TableTennisBounces => l10n.movement_cue_table_tennis_bounces(),
+	}
+}
+
 fn coaching_panel(target: Target, counter: Counter) -> Element {
-	use verily_shared::ActionMovementKind::*;
 	let l10n = use_l10n();
 	let n = i64::from(target.repetitions);
-	let (goal, perform) = match target.kind {
-		Squats => (l10n.movement_target_squats(n), l10n.movement_cue_squats()),
-		PressUps => (
-			l10n.movement_target_press_ups(n),
-			l10n.movement_cue_press_ups(),
-		),
-		SitUps => (l10n.movement_target_sit_ups(n), l10n.movement_cue_sit_ups()),
-		Lunges => (l10n.movement_target_lunges(n), l10n.movement_cue_lunges()),
-		StarJumps => (
-			l10n.movement_target_star_jumps(n),
-			l10n.movement_cue_star_jumps(),
-		),
-		Burpees => (l10n.movement_target_burpees(n), l10n.movement_cue_burpees()),
-		HighKnees => (
-			l10n.movement_target_high_knees(n),
-			l10n.movement_cue_high_knees(),
-		),
-		LateralRaises => (
-			l10n.movement_target_lateral_raises(n),
-			l10n.movement_cue_lateral_raises(),
-		),
-		BicepsCurls => (
-			l10n.movement_target_biceps_curls(n),
-			l10n.movement_cue_biceps_curls(),
-		),
-		SideBends => (
-			l10n.movement_target_side_bends(n),
-			l10n.movement_cue_side_bends(),
-		),
-		FootballKickUps => (
-			l10n.movement_target_football_kick_ups(n),
-			l10n.movement_cue_football_kick_ups(),
-		),
-		TableTennisBounces => (
-			l10n.movement_target_table_tennis_bounces(n),
-			l10n.movement_cue_table_tennis_bounces(),
-		),
-	};
 	let mut count_label = None;
 	let mut best_label = None;
 	let mut reached = false;
@@ -1455,7 +1455,7 @@ fn coaching_panel(target: Target, counter: Counter) -> Element {
 				_ if reached => l10n.movement_capture_target_reached(),
 				MovementCue::StepIntoFrame => l10n.movement_cue_step_into_frame(),
 				MovementCue::GetIntoPosition => l10n.movement_cue_get_into_position(),
-				MovementCue::Perform => perform,
+				MovementCue::Perform => perform_cue(target.kind),
 				MovementCue::ReturnToStart => l10n.movement_cue_return_to_start(),
 				MovementCue::Crouch => l10n.movement_cue_crouch(),
 				MovementCue::Plank => l10n.movement_cue_plank(),
@@ -1467,6 +1467,17 @@ fn coaching_panel(target: Target, counter: Counter) -> Element {
 			}
 		}
 	};
+	// Until a repetition can count, where the phone stands is what helps.
+	let placement = matches!(
+		counter,
+		Counter::Loading
+			| Counter::Counting {
+				cue: MovementCue::StepIntoFrame | MovementCue::GetIntoPosition,
+				..
+			}
+	)
+	.then(|| step::placement(target.kind))
+	.filter(|_| !reached);
 	let (paper, ink) = if reached {
 		(verily_ink::CHALK, verily_ink::CHALK_INK)
 	} else {
@@ -1480,10 +1491,11 @@ fn coaching_panel(target: Target, counter: Counter) -> Element {
 			"w-full min-w-0 flex flex-col gap-1 p-3 rounded-xl {}",
 			verily_ink::tone_class("bg", paper)
 		))
-		.child(Text(goal).class(label.clone()))
+		.child(Text(step::goal(target)).class(label.clone()))
 		.children(count_label.map(|count| Text(count).class(format!("{} {text}", theme::TITLE))))
 		.children(best_label.map(|best| Text(best).class(label.clone())))
-		.child(Text(cue).class(label))
+		.child(Text(cue).class(label.clone()))
+		.children(placement.map(|line| Text(line).class(label)))
 }
 
 /// A successful request can still leave proof outstanding or with a reviewer.
@@ -1585,7 +1597,9 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 		outcome.next_requirement_id,
 		journey.request(&current),
 	) {
-		(AttemptStatus::CollectingEvidence, Some(requirement), _)
+		// An App's request says what the App will hear, and what comes next.
+		(_, _, Some(request)) => (l10n.do_nearby_continue(), Route::VerifyRequest(request)),
+		(AttemptStatus::CollectingEvidence, Some(requirement), None)
 			if !requirement.trim().is_empty() && requirement != route.requirement =>
 		{
 			(
@@ -1596,8 +1610,7 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 				}),
 			)
 		}
-		(_, _, Some(request)) => (l10n.do_nearby_continue(), Route::VerifyRequest(request)),
-		(AttemptStatus::CollectingEvidence | AttemptStatus::CapacityReached, _, _) => {
+		(AttemptStatus::CollectingEvidence | AttemptStatus::CapacityReached, _, None) => {
 			(l10n.navigation_find_actions(), Route::Do)
 		}
 		_ => (l10n.me_attempts_title(), Route::Me),
@@ -1610,7 +1623,6 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 					.label(label)
 					.on_press(move || {
 						if navigation.current() == current {
-							journey.advance(&current, &next);
 							navigation.replace(next.clone());
 						}
 					})
@@ -1634,7 +1646,9 @@ mod tests {
 	use crate::model::NoReward;
 	use crate::model::PayoutRow;
 	use crate::model::PayoutStatus;
+	use crate::model::ProofNeed;
 	use crate::model::ProofReason;
+	use crate::ops::GetProofStep;
 	use crate::ops::ListMyPayouts;
 
 	fn seed_phone_proof(client: &QueryClient, route: &Capture) {
@@ -2308,6 +2322,77 @@ mod tests {
 		assert_ready_to_start(&tester, "Start");
 	}
 
+	#[test]
+	fn after_a_check_in_from_outside_the_request_says_so_before_the_proof() {
+		crate::test_runtime::install();
+		let step = |requirement: &str| {
+			Route::Capture(Capture {
+				attempt: "attempt-1".into(),
+				requirement: requirement.into(),
+			})
+		};
+		let request = crate::VerifyRequest {
+			request: "request-7".into(),
+		};
+		let shared = crate::Shared::new();
+		let client = {
+			let cache = shared.cache.lock().unwrap();
+			cache.state.signal("capture.attempt-1.place-1.phase", || {
+				Phase::Finished(AttemptOutcome {
+					status: AttemptStatus::CollectingEvidence,
+					next_requirement_id: Some("proof-1".into()),
+					reason: None,
+					no_reward: None,
+				})
+			});
+			cache.state.signal("request.journey", || {
+				Some((step("place-1"), request.clone()))
+			});
+			cache.query.clone()
+		};
+		let navigation = Navigation::new(step("place-1"));
+		let router = navigation.clone();
+		let owner = Owner::new();
+		let state = owner.with(leptoskit::remember::ScreenState::new);
+		let mut ui = WidgetTester::new(
+			move || {
+				owner.cleanup();
+				owner.with(|| {
+					state.provide();
+					state.build(|| crate::route(&shared, &router))
+				})
+			},
+			390.0,
+			1000.0,
+		)
+		.unwrap();
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Continue"))
+			.unwrap();
+		assert_eq!(navigation.current(), Route::VerifyRequest(request.clone()));
+		ui.pump();
+		let answer = serde_json::json!({
+			"id": request.request, "app_name": "Hiker", "kind": "photo",
+			"instructions": null, "checks_content": true, "checks_place": true,
+			"spoken_word": false, "shares_media": false, "state": "accepted",
+			"capture": {
+				"attempt_id": "attempt-1", "place": null, "outside_place": true,
+				"proof": "proof-1",
+			},
+			"expires_at_unix": 4_070_908_800_i64,
+		});
+		client.set_query_data(
+			&request::requests(),
+			request.request,
+			serde_json::from_value(answer).unwrap(),
+		);
+		ui.pump();
+		let told = "Verily couldn't confirm you're inside their place. Hiker will see that.";
+		assert!(ui.find(&Finder::text(told)).is_ok(), "{}", ui.tree());
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Open the camera"))
+			.unwrap();
+		assert_eq!(navigation.current(), step("proof-1"));
+	}
+
 	fn assert_ready_to_start(tester: &WidgetTester, label: &str) {
 		assert!(
 			tester
@@ -2610,6 +2695,93 @@ mod tests {
 		);
 	}
 
+	/// Verily's page said what to do, but the person may have come from an
+	/// App, or put the phone down in between.
+	#[test]
+	fn the_step_is_said_before_capturing_and_goes_once_it_starts() {
+		let step = |phase: Phase, movement: Option<&str>| {
+			let client = QueryClient::new();
+			client.set_query_data(
+				&query_scope::<GetProofStep>(),
+				GetProofStep {
+					attempt_id: "attempt".into(),
+					requirement_id: "video".into(),
+				}
+				.into(),
+				ProofNeed {
+					id: "video".into(),
+					kind: ProofKind::Video,
+					title: "Down by the river".into(),
+					live: true,
+					instructions: Some("Wear a hat.\n\nFace the bridge.".into()),
+					sent: false,
+					movement_kind: movement.map(ToOwned::to_owned),
+					target_repetitions: movement.map(|_| 10),
+				},
+			);
+			let store = crate::state::Store::default();
+			render_capture(&store, &client, phase, "video", None, None).0
+		};
+		let creator = ["Down by the river", "Wear a hat.", "Face the bridge."];
+		let counted = [
+			"10 squats",
+			"Side view · keep your hips, knees and ankles in frame",
+		];
+		for phase in [Phase::Ready, Phase::Failed] {
+			let ui = step(phase.clone(), Some("squats"));
+			for text in creator.iter().chain(&counted) {
+				assert!(ui.find(&Finder::text(*text)).is_ok(), "{}", ui.tree());
+			}
+			// One that this build doesn't know is still a video to record.
+			let ui = step(phase, Some("cartwheels"));
+			for text in creator {
+				assert!(ui.find(&Finder::text(text)).is_ok(), "{}", ui.tree());
+			}
+			assert!(!ui.tree().contains("Side view"));
+		}
+		let ui = step(Phase::Working, Some("squats"));
+		assert!(ui.find_all(&Finder::test_id("proof-step")).is_empty());
+		// Without an answer, Start is still there.
+		let (ui, _) = capture_screen(Phase::Ready, "video", None, None);
+		assert!(ui.find_all(&Finder::test_id("proof-step")).is_empty());
+		assert!(
+			ui.find(&Finder::aria_role(AriaRole::Button, "Start"))
+				.is_ok()
+		);
+	}
+
+	#[test]
+	fn the_coach_says_where_the_phone_goes_until_a_repetition_can_count() {
+		let counting = |cue| Counter::Counting {
+			count: 0,
+			best: 0,
+			cue,
+		};
+		for (counter, helps) in [
+			(Counter::Loading, true),
+			(counting(MovementCue::StepIntoFrame), true),
+			(counting(MovementCue::GetIntoPosition), true),
+			(counting(MovementCue::Perform), false),
+			(Counter::Unavailable, false),
+		] {
+			let ui = crate::partner_test::tester(move || {
+				coaching_panel(
+					Target {
+						kind: ActionMovementKind::PressUps,
+						repetitions: 5,
+					},
+					counter,
+				)
+			});
+			assert_eq!(
+				ui.tree()
+					.contains("Side view · set the phone low, near the floor"),
+				helps,
+				"{counter:?}"
+			);
+		}
+	}
+
 	#[test]
 	fn the_camera_picture_covers_nothing_while_a_video_records() {
 		let mut window = stored_window(false);
@@ -2654,6 +2826,19 @@ mod tests {
 				tester.find(&clock).unwrap().frame,
 			);
 			assert!(line.x >= live.x && line.x + line.width <= live.x + live.width);
+		}
+		// Held sideways there is little room, but Stop never has to be looked for.
+		let stop = Finder::aria_role(AriaRole::Button, "Stop recording");
+		for (width, height) in [(568.0, 320.0), (844.0, 390.0)] {
+			tester.resize(width, height).unwrap();
+			tester.pump();
+			let frame = tester.find(&stop).unwrap().frame;
+			assert!(frame.y >= 12.0 + height * 0.38, "{frame:?}");
+			assert!(frame.y + frame.height <= height, "{frame:?}");
+			let page = tester
+				.find(&Finder::test_id("capture-below-picture"))
+				.unwrap();
+			assert!(page.frame.height >= 80.0, "{:?}", page.frame);
 		}
 	}
 

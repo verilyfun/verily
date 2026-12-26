@@ -24,6 +24,7 @@ use verily_api::ActionFilter;
 use verily_api::ActionMapPin;
 use verily_api::AttemptStatus;
 use verily_api::CATALOGUE_PAGE;
+use verily_api::CardProof;
 use verily_api::DraftInput;
 use verily_api::DraftRow;
 use verily_api::DraftSaved;
@@ -57,6 +58,9 @@ use verily_verification::model_input;
 use super::Backend;
 use super::amount_label;
 use super::attempts::is_finished;
+use super::attempts::owned_attempt;
+use super::attempts::status_of;
+use super::attempts::video_target;
 use super::backend;
 use super::db;
 use super::external::confirming_app;
@@ -99,12 +103,8 @@ pub async fn list_available_actions(
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &row.action, viewer.uuid())
 			.await
 			.map_err(into_rpc)?;
-		cards.push(card(
-			&row.action,
-			row.place.as_ref(),
-			&row.requirements,
-			&opportunity,
-		));
+		let mine = progress::current_attempt(cx.db(), viewer, &row.action, Utc::now()).await?;
+		cards.push(card(&row, &opportunity, mine.as_ref()));
 	}
 	Ok(cards)
 }
@@ -375,26 +375,55 @@ async fn proof_needs(
 ) -> rpc::Result<Vec<ProofNeed>> {
 	let mut proofs = Vec::with_capacity(requirements.len());
 	for requirement in requirements {
-		let kind = proof_kind(requirement.kind);
-		proofs.push(ProofNeed {
-			id: requirement.id.to_string(),
-			kind,
-			title: requirement.title.clone(),
-			live: kind.needs_live_capture(),
-			// Only the creator's words to people. What the proof is
-			// checked against never leaves the server.
-			instructions: Some(requirement.instructions.trim())
-				.filter(|text| !text.is_empty())
-				.map(ToOwned::to_owned),
-			sent: match mine {
-				Some(attempt) => {
-					is_finished(connection, backend, attempt, requirement, now).await?
-				}
-				None => false,
-			},
-		});
+		let sent = match mine {
+			Some(attempt) => is_finished(connection, backend, attempt, requirement, now).await?,
+			None => false,
+		};
+		proofs.push(proof_need(requirement, sent));
 	}
 	Ok(proofs)
+}
+
+/// What one proof asks a person to do. Only the creator's words to people and
+/// a movement's target: anything else the proof is checked against never
+/// leaves the server.
+fn proof_need(requirement: &ActionRequirementView, sent: bool) -> ProofNeed {
+	let kind = proof_kind(requirement.kind);
+	let (movement_kind, target_repetitions) = video_target(requirement);
+	ProofNeed {
+		id: requirement.id.to_string(),
+		kind,
+		title: requirement.title.clone(),
+		live: kind.needs_live_capture(),
+		instructions: Some(requirement.instructions.trim())
+			.filter(|text| !text.is_empty())
+			.map(ToOwned::to_owned),
+		sent,
+		movement_kind,
+		target_repetitions,
+	}
+}
+
+/// What the person's own attempt asks for in one step, so that the capture
+/// screen can say it. An App's private action has no page that would.
+pub async fn get_proof_step(
+	cx: &rpc::QueryCx,
+	attempt_id: String,
+	requirement_id: String,
+) -> rpc::Result<ProofNeed> {
+	let participant = me(cx.context())?;
+	let backend = backend(cx.context())?;
+	let attempt = owned_attempt(cx.db(), participant, &attempt_id).await?;
+	let requirement_id = parse_id(&requirement_id)?;
+	let action = ActionRow::get(cx.db(), attempt.action_id)
+		.await
+		.map_err(db)?;
+	let requirement = requirements(&action)?
+		.into_iter()
+		.find(|requirement| requirement.id == requirement_id)
+		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
+	let sent = is_finished(cx.db(), backend, &attempt, &requirement, Utc::now()).await?;
+	Ok(proof_need(&requirement, sent))
 }
 
 /// Loads one of the creator's own actions into an editable [`DraftInput`].
@@ -1167,18 +1196,31 @@ fn matches_filter(filter: &ActionFilter, requirements: &[ActionRequirementView])
 	match filter {
 		ActionFilter::All | ActionFilter::Nearby => true,
 		ActionFilter::Place => has(ActionRequirementKind::Location),
-		ActionFilter::Movement => has(ActionRequirementKind::Motion),
+		ActionFilter::Movement => {
+			has(ActionRequirementKind::Motion) || requirements.iter().any(counts_reps)
+		}
 		ActionFilter::VenueCode => has(ActionRequirementKind::QrCode),
 		ActionFilter::Apps => has(ActionRequirementKind::ExternalApp),
 	}
 }
 
-fn card(
-	action: &ActionRow,
-	place: Option<&ActionPlace>,
-	requirements: &[ActionRequirementView],
-	opportunity: &ActionOpportunity,
-) -> ActionCard {
+fn card(row: &Available, opportunity: &ActionOpportunity, mine: Option<&Attempt>) -> ActionCard {
+	let Available {
+		action,
+		requirements,
+		..
+	} = row;
+	let place = row.place.as_ref();
+	let mut proofs = Vec::new();
+	for requirement in requirements {
+		let proof = CardProof {
+			kind: proof_kind(requirement.kind),
+			counts_reps: counts_reps(requirement),
+		};
+		if !proofs.contains(&proof) {
+			proofs.push(proof);
+		}
+	}
 	ActionCard {
 		id: action.id.to_string(),
 		title: action.title.clone(),
@@ -1192,7 +1234,13 @@ fn card(
 		reward_label: reward_label(
 			offered_reward(opportunity, Utc::now()).filter(|reward| reward.payouts_remaining > 0),
 		),
+		proofs,
+		mine: mine.map(|attempt| status_of(&attempt.status)),
 	}
+}
+
+fn counts_reps(requirement: &ActionRequirementView) -> bool {
+	video_target(requirement).0.is_some()
 }
 
 /// The reward that runs at `now`, or nothing. It can have no payouts left.

@@ -47,6 +47,7 @@ use super::apps::random_token;
 use super::apps::registered_return;
 use super::apps::return_registered;
 use super::apps::unsafe_display_char;
+use super::attempts::decision_history;
 use super::attempts::evidence_for;
 use super::attempts::settle;
 use super::attempts::status_name;
@@ -61,6 +62,7 @@ use super::require_active;
 use super::requirements;
 use crate::events;
 use crate::schema::Attempt;
+use crate::schema::Evidence;
 use crate::schema::NewAttempt;
 use crate::schema::VerificationRequestRow;
 use crate::schema::VerilyAppLinkRow;
@@ -388,6 +390,17 @@ async fn progress(
 	})
 }
 
+/// Whether a check-in came from outside the place.
+async fn outside(connection: &impl Read, evidence: &Evidence) -> rpc::Result<bool> {
+	let decisions = decision_history(evidence.id)
+		.all(connection)
+		.await
+		.map_err(db)?;
+	Ok(decisions
+		.iter()
+		.any(|decision| decision.reason_code == "outside_geofence"))
+}
+
 async fn view(
 	connection: &impl Read,
 	request: &VerificationRequestRow,
@@ -409,15 +422,17 @@ async fn view(
 				&& let Some(attempt) = attempt
 			{
 				let (proof, place) = steps(connection, &attempt).await?;
-				let place = match place {
-					Some(rule) if evidence_for(connection, &attempt, &rule).await?.is_none() => {
-						Some(rule.id.to_string())
-					}
-					_ => None,
+				let (place, outside_place) = match place {
+					Some(rule) => match evidence_for(connection, &attempt, &rule).await? {
+						Some(sent) => (None, outside(connection, &sent).await?),
+						None => (Some(rule.id.to_string()), false),
+					},
+					None => (None, false),
 				};
 				capture = Some(VerificationRequestCapture {
 					attempt_id: attempt.id.to_string(),
 					place,
+					outside_place,
 					proof: proof.id.to_string(),
 				});
 			}

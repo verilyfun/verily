@@ -33,6 +33,7 @@ use verily_api::ProofMeasurement;
 use verily_api::ProofReason;
 use verily_api::VerilyAppCreated;
 use verily_app::ops::AddAppRedirectUri;
+use verily_app::ops::AppLinkCode;
 use verily_app::ops::AppProofStatus;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
@@ -48,6 +49,7 @@ use verily_app::ops::RemoveAppRedirectUri;
 use verily_app::ops::RequestAppVerification;
 use verily_app::ops::ReviewAttempt;
 use verily_app::ops::RevokeAppKey;
+use verily_app::ops::RevokeAppLink;
 use verily_app::ops::RotateAppKey;
 use verily_app::ops::RotateAppWebhookSecret;
 use verily_app::ops::UpdateApp;
@@ -605,6 +607,60 @@ async fn legacy_partner_id_is_never_the_subject_and_a_failed_rebind_rolls_back()
 }
 
 #[tokio::test]
+async fn someone_may_ask_one_app_for_twenty_link_codes_an_hour() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("reader@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let ask = DescribeAppLink {
+		app: app.app.id.clone(),
+		redirect_uri: URI.into(),
+		state: None,
+	};
+	let view = world.call(&person.identity, ask.clone()).await.unwrap();
+	assert!(!view.already_linked);
+	let answer = |approve| DecideAppLink {
+		request: view.clone(),
+		approve,
+	};
+	let codes = async || {
+		VerilyAppLinkCodeRow::query()
+			.filter(|row| row.account_id.eq(person.account()))
+			.count(&world.db)
+			.await
+			.unwrap()
+	};
+	let used = grant(&world, &person, &app).await;
+	read(exchange(&world, &app, &used).await, StatusCode::OK).await;
+	for _ in 1..20 {
+		world.call(&person.identity, answer(true)).await.unwrap();
+	}
+	assert_conflict(
+		world.call(&person.identity, answer(true)).await,
+		"tooManyLinks",
+	);
+	assert_eq!(codes().await, 20);
+	// Turning the App down needs no code, and nobody else is held up.
+	world.call(&person.identity, answer(false)).await.unwrap();
+	grant(&world, &owner, &app).await;
+
+	// An hour on, the old codes are gone and the link is still known.
+	VerilyAppLinkCodeRow::update()
+		.filter(|row| row.account_id.eq(person.account()))
+		.set(
+			|row| row.expires_at,
+			Utc::now() - chrono::Duration::minutes(56),
+		)
+		.run(&world.db)
+		.await
+		.unwrap();
+	let view = world.call(&person.identity, ask).await.unwrap();
+	assert!(view.already_linked);
+	grant(&world, &person, &app).await;
+	assert_eq!(codes().await, 1);
+}
+
+#[tokio::test]
 async fn exchange_rechecks_expiry_registration_app_and_both_accounts() {
 	for reason in ["expired", "removed", "inactive", "closed", "disabled"] {
 		let world = world().await;
@@ -1073,6 +1129,73 @@ async fn app_proof_requires_the_bound_partner_and_cannot_be_captured_or_self_rep
 	}
 	let sys = world.db.system("check partner proof");
 	assert!(!Evidence::query().exists(&sys).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_link_code_lets_an_app_confirm_someone_it_never_linked() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let other = world.person("other@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let opened = begin(&world, &walker, &action).await;
+	let code = |opened: &AttemptOpened| AppLinkCode {
+		attempt_id: opened.attempt_id.clone(),
+		requirement_id: opened.requirement_id.clone(),
+	};
+	assert_not_found(world.call(&other.identity, code(&opened)).await);
+	assert_unauthorized(world.call(&world.anonymous(), code(&opened)).await);
+	let sys = world.db.system("read the links in a test");
+	assert_eq!(VerilyAppLinkRow::query().count(&sys).await.unwrap(), 0);
+
+	let first = world.call(&walker.identity, code(&opened)).await.unwrap();
+	assert!(first.starts_with("vls_") && first.len() == 26, "{first}");
+	assert!(!first.contains(&walker.account().to_string()));
+	assert_eq!(
+		world.call(&walker.identity, status(&opened)).await.unwrap(),
+		Some(("hiker".into(), AppProofPhase::AwaitPush))
+	);
+	// It stays the same, also when the App links the account by itself.
+	let again = world.call(&walker.identity, code(&opened)).await.unwrap();
+	assert_eq!(again, first);
+	assert_eq!(link(&world, &walker, &app, "member").await, first);
+	assert_eq!(VerilyAppLinkRow::query().count(&sys).await.unwrap(), 1);
+
+	// Someone else's is another one.
+	let second = begin(&world, &other, &action).await;
+	let others = world.call(&other.identity, code(&second)).await.unwrap();
+	assert_ne!(others, first);
+
+	// Whoever revokes the link is unknown to the App until they give it a new
+	// code, and the old one stays dead.
+	let revoke = RevokeAppLink {
+		app_id: app.app.id.clone(),
+	};
+	world.call(&other.identity, revoke).await.unwrap();
+	let fresh = world.call(&other.identity, code(&second)).await.unwrap();
+	assert_ne!(fresh, others);
+	let refused = read(
+		deliver(&world, &app, &event(&others)).await,
+		StatusCode::NOT_FOUND,
+	)
+	.await;
+	assert_eq!(refused["error"], "unknown_subject");
+
+	let mut done = event(&first);
+	done["eventId"] = json!("evt:first");
+	read(deliver(&world, &app, &done).await, StatusCode::ACCEPTED).await;
+	let complete = CompleteAttempt {
+		attempt_id: opened.attempt_id.clone(),
+	};
+	let outcome = world.call(&walker.identity, complete).await.unwrap();
+	assert_eq!(outcome.status, AttemptStatus::Verified);
+	// There is nothing left for the App to confirm.
+	assert_not_found(world.call(&walker.identity, code(&opened)).await);
+	assert_eq!(
+		world.call(&other.identity, status(&second)).await.unwrap(),
+		Some(("hiker".into(), AppProofPhase::AwaitPush))
+	);
 }
 
 #[tokio::test]

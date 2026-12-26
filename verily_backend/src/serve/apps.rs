@@ -45,6 +45,12 @@ use crate::schema::VerilyAppRedirectUriRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 
+/// How long an App has to exchange a link code.
+const LINK_CODE_LIFETIME: Duration = Duration::minutes(5);
+
+/// How many link codes one person may ask for from one App in an hour.
+const LINK_CODES_PER_HOUR: u64 = 20;
+
 /// The longest slug, as the table limits it.
 const SLUG_LENGTH: usize = 64;
 
@@ -459,7 +465,13 @@ pub async fn describe_app_link(
 		app.owner_id,
 	)
 	.await?;
+	let already_linked = VerilyAppLinkRow::query()
+		.filter(|row| row.app_id.eq(app.id) & row.account_id.eq(person.account))
+		.exists(cx.db())
+		.await
+		.map_err(db)?;
 	Ok(AppLinkView {
+		already_linked,
 		app_id: app.id.to_string(),
 		app_name: app.name,
 		redirect_uri,
@@ -498,13 +510,14 @@ pub async fn decide_app_link(
 	.await?;
 
 	let code = if approve {
+		limit_link_codes(cx.tx(), app.id, person.account).await?;
 		let code = format!("vlc_{}", random_token(24));
 		NewVerilyAppLinkCodeRow {
 			app_id: app.id,
 			account_id: person.account,
 			code_hash: hex_lower(&Sha256::digest(code.as_bytes())),
 			redirect_uri: request.redirect_uri.clone(),
-			expires_at: Utc::now() + Duration::minutes(5),
+			expires_at: Utc::now() + LINK_CODE_LIFETIME,
 			exchanged_at: None,
 		}
 		.insert(cx.tx())
@@ -524,6 +537,30 @@ pub async fn decide_app_link(
 		params.append_pair("state", &state);
 	}
 	Ok(registered_return(request.redirect_uri, &params.finish()))
+}
+
+/// Refuses another code to someone who asked for many, and forgets the codes
+/// that no longer count.
+async fn limit_link_codes(
+	tx: &leptoskit_db::Tx,
+	app: Id<VerilyAppRow>,
+	person: Id<AuthAccount>,
+) -> rpc::Result<()> {
+	// A code from the last hour expires no earlier than this.
+	let counted = Utc::now() + LINK_CODE_LIFETIME - Duration::hours(1);
+	let theirs = || {
+		VerilyAppLinkCodeRow::query()
+			.filter(move |row| row.app_id.eq(app) & row.account_id.eq(person))
+	};
+	theirs()
+		.filter(|row| row.expires_at.lt(counted))
+		.delete(tx)
+		.await
+		.map_err(db)?;
+	if theirs().count(tx).await.map_err(db)? >= LINK_CODES_PER_HOUR {
+		return Err(rpc::Error::conflict("tooManyLinks"));
+	}
+	Ok(())
 }
 
 // Serializing a parsed URL would normalize the registered spelling.

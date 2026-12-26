@@ -560,7 +560,9 @@ This part is done once, by a person, in Verily.
    them only once. Use **Copy key** and **Copy secret**, store both on your
    server, then select **I've saved both**.
 3. Select **Add a return address**, enter the address on your server that people
-   come back to after they link, and select **Add address**.
+   come back to after they link, and select **Add address**. Skip this if
+   people will paste their
+   [link code](platform.md#linking-participants) into your App instead.
 
 The app also offers **Post an action** here. Skip it if your server creates the
 actions.
