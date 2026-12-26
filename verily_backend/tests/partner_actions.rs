@@ -24,6 +24,7 @@ use serde_json::json;
 use solana_kit_core::Address;
 use support::Person;
 use support::World;
+use support::save_draft;
 use support::world;
 use support::world_on;
 use tower::ServiceExt as _;
@@ -241,6 +242,7 @@ async fn add_reward(world: &World, owner: &Person, id: &str) {
 					schedule: Some(schedule),
 					..draft
 				},
+				new_id: None,
 			},
 		)
 		.await
@@ -901,7 +903,7 @@ async fn a_key_the_creator_uses_elsewhere_is_taken() {
 		..DraftInput::blank()
 	};
 	let own = world
-		.call(&owner.identity, SaveAction { draft })
+		.call(&owner.identity, save_draft(draft))
 		.await
 		.unwrap();
 	let mut body = sit_ups();
@@ -1374,7 +1376,7 @@ async fn an_action_that_is_not_the_apps_looks_like_no_action() {
 		..DraftInput::blank()
 	};
 	let own = world
-		.call(&owner.identity, SaveAction { draft })
+		.call(&owner.identity, save_draft(draft))
 		.await
 		.unwrap()
 		.id;
@@ -1441,9 +1443,7 @@ async fn an_open_draft_never_overwrites_what_the_app_changed() {
 	"My own title".clone_into(&mut open.title);
 	"The gym".clone_into(&mut open.place_name);
 	support::assert_conflict(
-		world
-			.call(&owner.identity, SaveAction { draft: open })
-			.await,
+		world.call(&owner.identity, save_draft(open)).await,
 		"revisionConflict",
 	);
 	let row = stored(&world, &id).await;

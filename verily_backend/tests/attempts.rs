@@ -25,7 +25,6 @@ use verily_app::ops::IssueSpokenChallenge;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyAttempts;
 use verily_app::ops::PublishAction;
-use verily_app::ops::SaveAction;
 use verily_app::ops::SubmitAttestation;
 use verily_app::ops::SubmitLiveProof;
 use verily_app::ops::SubmitMotionProof;
@@ -541,7 +540,7 @@ async fn the_phone_can_check_a_movement_and_the_server_still_decides() {
 		..DraftInput::blank()
 	};
 	let action_id = world
-		.call(&owner.identity, SaveAction { draft })
+		.call(&owner.identity, save_draft(draft))
 		.await
 		.unwrap()
 		.id;

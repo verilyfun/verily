@@ -32,6 +32,7 @@ use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::use_mutation;
 use leptoskit::query::use_query;
+use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
 #[cfg(not(test))]
@@ -135,6 +136,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	// Another version is stored by now, and this form holds unsaved edits.
 	let outdated = remember(&format!("{key}.outdated"), || false);
 	let is_new = draft.is_none();
+	let new_id = is_new.then(|| status::new_draft_id(&key));
 	let saved_id = remember(&format!("{key}.saved"), move || draft.clone());
 
 	// A new action has nothing to read until it's saved.
@@ -319,7 +321,8 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			}),
 	);
 
-	let show_error = move |code: &str, sent: Option<&DraftSchedule>| {
+	let show_error = move |error: &FnError, sent: Option<&DraftSchedule>| {
+		let code = error.message();
 		let found = problems::refused(code, sent);
 		// A form that can't change has no field to fix.
 		if can_change() && !found.is_empty() {
@@ -332,7 +335,11 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			(Some(problem), _) => problem.issue.text(&l10n),
 			(None, "unsafeText") => l10n.error_action_unsafe_text().to_owned(),
 			(None, code) => status::refusal(code, !reward.get().trim().is_empty(), &l10n)
-				.unwrap_or_else(|| l10n.error_action_invalid())
+				.unwrap_or_else(|| match error {
+					FnError::Invalid(_) => l10n.error_action_invalid(),
+					// It may well have been stored, and only the answer got lost.
+					_ => l10n.error_generic(),
+				})
 				.to_owned(),
 		});
 	};
@@ -342,7 +349,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			.with_on_error(move |args| {
 				confirming.set(false);
 				let sent = schedule.saved.get().map(|(_, terms)| terms);
-				show_error(args.error.message(), sent.as_ref());
+				show_error(&args.error, sent.as_ref());
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
@@ -362,7 +369,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			.with_on_error(move |args| {
 				match args.error.message() {
 					"revisionConflict" | "rewardTermsLocked" => outdated.set(true),
-					code => show_error(code, args.variables.draft.schedule.as_ref()),
+					_ => show_error(&args.error, args.variables.draft.schedule.as_ref()),
 				}
 				status::refresh(&args.client);
 			})
@@ -393,7 +400,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		mutation_scope::<PauseAction>()
 			.with_on_error(move |args| {
 				confirming.set(false);
-				show_error(args.error.message(), None);
+				show_error(&args.error, None);
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
@@ -407,8 +414,12 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 				status::refresh(&args.client);
 			}),
 	);
+	// Asked again at every press: two can come before the page redraws.
+	let publishing = move || publish.is_pending() || pause.is_pending();
 	let set_paused = move |paused| {
-		if let Some(action_id) = saved_id.get() {
+		if !publishing()
+			&& let Some(action_id) = saved_id.get()
+		{
 			pause.mutate(PauseAction { action_id, paused });
 		}
 	};
@@ -471,9 +482,12 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		})
 		.collect::<Vec<_>>();
 
-	let publishing = publish.is_pending() || pause.is_pending();
 	let steps = if outdated.get() {
 		status::outdated(move || {
+			// The answer to the first save got lost, but the draft is there.
+			if saved_id.get().is_none() {
+				saved_id.set(new_id.and_then(|id| id.get()));
+			}
 			existing.refetch();
 			revision.set(None);
 		})
@@ -481,12 +495,14 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		status::confirmation(
 			&title.get(),
 			status.get().is_draft().then(|| schedule.funding.get()),
-			publishing,
+			publishing(),
 			move || confirming.set(false),
 			move || {
 				if status.get() == DraftStatus::Paused {
 					set_paused(false);
-				} else if let Some((action_id, revision)) = saved_id.get().zip(revision.get()) {
+				} else if !publishing()
+					&& let Some((action_id, revision)) = saved_id.get().zip(revision.get())
+				{
 					publish.mutate(PublishAction {
 						action_id,
 						revision,
@@ -500,22 +516,31 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		let mismatched = funding.is_mismatched();
 		let save_off = schedule.locked() || pin.locating() || save.is_pending();
 		let on_save = move || {
+			if save.is_pending() {
+				return;
+			}
 			notice.set(String::new());
 			match compose(true) {
 				Ok(draft) => {
 					problems.show(Vec::new());
-					save.mutate(SaveAction { draft });
+					save.mutate(SaveAction {
+						draft,
+						new_id: new_id.and_then(|id| id.get()),
+					});
 				}
 				Err(found) => problems.show(found),
 			}
 		};
-		let publish_off = publishing
+		let publish_off = publishing()
 			|| save.is_pending()
 			|| pin.locating()
 			|| schedule.pending.get()
 			|| saved_id.get().is_none();
 		// Once funding starts, what's here is what was saved.
 		let on_publish = move || {
+			if save.is_pending() {
+				return;
+			}
 			notice.set(String::new());
 			problems.show(Vec::new());
 			match compose(false) {
@@ -567,7 +592,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		status::published(
 			status.get(),
 			&title.get(),
-			publishing,
+			publishing(),
 			move || {
 				if let Some(action) = saved_id.get() {
 					if is_new {

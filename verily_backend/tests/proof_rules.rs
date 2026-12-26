@@ -16,7 +16,6 @@ use verily_app::ops::CreateApp;
 use verily_app::ops::GetDraft;
 use verily_app::ops::ListTemplates;
 use verily_app::ops::PublishAction;
-use verily_app::ops::SaveAction;
 use verily_app::ops::UpdateApp;
 
 async fn register(world: &World, owner: &Person) -> String {
@@ -37,7 +36,7 @@ async fn register(world: &World, owner: &Person) -> String {
 
 async fn round_trip(world: &World, owner: &Person, draft: DraftInput) -> DraftInput {
 	let saved = world
-		.call(&owner.identity, SaveAction { draft })
+		.call(&owner.identity, save_draft(draft))
 		.await
 		.unwrap();
 	world
@@ -77,12 +76,7 @@ async fn presence_needs_a_circle_and_an_optional_pin_can_be_cleared() {
 		draft.radius_meters = radius;
 		assert_invalid(
 			world
-				.call(
-					&creator.identity,
-					SaveAction {
-						draft: draft.clone(),
-					},
-				)
+				.call(&creator.identity, save_draft(draft.clone()))
 				.await,
 			"invalidRequest",
 		);
@@ -241,7 +235,7 @@ async fn milestones_require_one_active_owned_app_and_pull_requires_a_webhook() {
 			..DraftInput::blank()
 		}
 	};
-	let save = |mode| SaveAction { draft: input(mode) };
+	let save = |mode| save_draft(input(mode));
 	assert_invalid(
 		world
 			.call(&other.identity, save(ConfirmationMode::Push))
@@ -262,9 +256,7 @@ async fn milestones_require_one_active_owned_app_and_pull_requires_a_webhook() {
 		"Scan the code.",
 	));
 	assert_invalid(
-		world
-			.call(&owner.identity, SaveAction { draft: mixed })
-			.await,
+		world.call(&owner.identity, save_draft(mixed)).await,
 		"invalidProofRule",
 	);
 	let update = |active| UpdateApp {

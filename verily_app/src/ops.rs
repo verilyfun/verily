@@ -486,12 +486,16 @@ pub async fn complete_attempt(
 }
 
 /// Saves a draft. Funding is not implied.
+///
+/// `new_id` is the id that the form chose for the draft its first save makes,
+/// so that sending that save again can't make another.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn save_action(
 	cx: &leptoskit::rpc::MutationCx,
 	draft: DraftInput,
+	new_id: Option<String>,
 ) -> leptoskit::rpc::Result<DraftSaved> {
-	verily_backend::serve::save_action(cx, draft).await
+	verily_backend::serve::save_action(cx, draft, new_id).await
 }
 
 /// Publishes only when `verily_backend` has verified the escrow from chain state.

@@ -161,6 +161,7 @@ async fn draft(world: &World, creator: &Person, title: &str) -> String {
 					longitude: None,
 					..DraftInput::blank()
 				},
+				new_id: None,
 			},
 		)
 		.await

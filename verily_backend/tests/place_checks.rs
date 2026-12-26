@@ -16,7 +16,6 @@ use verily_app::ops::BeginCapture;
 use verily_app::ops::CompleteAttempt;
 use verily_app::ops::PublishAction;
 use verily_app::ops::ResolveAppeal;
-use verily_app::ops::SaveAction;
 use verily_app::ops::SubmitAppeal;
 use verily_app::ops::SubmitLocationProof;
 use verily_backend::schema::NewCaptureWindowRow;
@@ -54,7 +53,7 @@ async fn action_with(
 		..DraftInput::blank()
 	};
 	let saved = world
-		.call(&creator.identity, SaveAction { draft })
+		.call(&creator.identity, save_draft(draft))
 		.await
 		.unwrap();
 	let action_id = saved.id;

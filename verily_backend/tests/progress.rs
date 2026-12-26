@@ -23,7 +23,6 @@ use verily_app::ops::GetAction;
 use verily_app::ops::ListMyAttempts;
 use verily_app::ops::PublishAction;
 use verily_app::ops::ReportContent;
-use verily_app::ops::SaveAction;
 use verily_app::ops::SubmitLiveProof;
 use verily_app::ops::SubmitLocationProof;
 use verily_rewards::schema::ActionRow;
@@ -49,7 +48,7 @@ async fn live(world: &World, proofs: Vec<ProofKind>, recurrence: DraftRecurrence
 		longitude: Some(LONDON.1),
 		..DraftInput::blank()
 	};
-	let saved = world.call(&creator.identity, SaveAction { draft }).await;
+	let saved = world.call(&creator.identity, save_draft(draft)).await;
 	let saved = saved.unwrap();
 	let action_id = saved.id;
 	let publish = PublishAction {

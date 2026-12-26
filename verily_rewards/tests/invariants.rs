@@ -1,7 +1,7 @@
 //! Funding, index, and review invariants against an in-memory database.
 
 use chrono::{Duration, Utc};
-use leptoskit_db::Db;
+use leptoskit_db::{Db, Id};
 use solana_kit_associated_token_account::{
 	AssociatedTokenSeeds, PROGRAM as ASSOCIATED_TOKEN_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM,
 };
@@ -15,9 +15,9 @@ use verily_rewards::gateway::{PlantedGateway, RawAccount};
 use verily_rewards::schema::{ActionRow, RewardPayoutRow, RewardPoolRow};
 use verily_rewards::store::{
 	CreatorEscrow, EscrowStage, MismatchedEscrow, RewardsError, confirm_close, confirm_funding,
-	create_action, create_wallet_challenge, creator_escrow_status, end_early, end_mismatched,
-	link_payout_wallet, opportunity, prepare_close, prepare_funding, publish_action,
-	release_payout, reserve_payout, reward_pool, save_action, watch_escrows,
+	create_action, create_action_with_id, create_wallet_challenge, creator_escrow_status,
+	end_early, end_mismatched, link_payout_wallet, opportunity, prepare_close, prepare_funding,
+	publish_action, release_payout, reserve_payout, reward_pool, save_action, watch_escrows,
 };
 use verily_rewards::{Gateway, ReleaseCode, ReleaseOutcome, Rewards, RunMode};
 use verily_shared::{
@@ -226,6 +226,27 @@ async fn a_publish_happens_once_and_only_from_a_draft_or_a_pause() {
 		Err(RewardsError::Store)
 	));
 	assert_eq!(stored(&db).await, unknown);
+}
+
+/// A caller that chose the id reads this as "it's there by now", so it must
+/// not look like any other failure.
+#[tokio::test]
+async fn an_action_is_created_under_a_chosen_id_once() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let creator = Uuid::new_v4();
+	let rewards = rewards();
+	let id = Id::from_uuid(Uuid::new_v4());
+	let create = async |key: &str| {
+		create_action_with_id(&db, &rewards, id, creator, "Ada", &request(key)).await
+	};
+	assert_eq!(create("plant").await.unwrap().id, id.uuid());
+	let before = stored(&db).await;
+	assert!(matches!(
+		create("plant-again").await,
+		Err(RewardsError::Conflict(_))
+	));
+	assert_eq!(stored(&db).await, before);
+	assert_eq!(RewardPoolRow::query().one(&db).await.unwrap().action_id, id);
 }
 
 #[tokio::test]
