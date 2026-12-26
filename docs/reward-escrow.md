@@ -196,8 +196,9 @@ sequenceDiagram
   [When a payout is tried again](#when-a-payout-is-tried-again).
 - **One escrow per pool row.** Closing removes the escrow account, so the same
   creator and pool id can open a fresh escrow with an empty bitmap. The server
-  never funds a pool id twice, and nothing is reserved or released once the
-  pool is `closed`, so a stale retry can never pay from a later escrow.
+  never funds a pool id twice (an escrow that didn't match never funded it), and
+  nothing is reserved or released once the pool is `closed`, so a stale retry can
+  never pay from a later escrow.
 - **A payout waits for staff.** While staff hold the winner's account or their
   attempt, nothing is sent. That is checked in the transaction that claims the
   payout, and the job looks again every ten minutes. A report that
@@ -285,10 +286,64 @@ while the chain is out of reach, and until someone has looked, an App still gets
 `reward_terms_locked`. A reward whose `expires_at` has passed can't be funded:
 `prepare_reward_funding` answers `poolEnded`, and the app asks for a later date.
 
+**An escrow that doesn't match gives its money back.** `confirm_reward_funding`
+refuses it, so nobody ever earns anything from it, and the pool keeps waiting.
+The money is still the creator's, so the draft says what is in that escrow and
+offers what the program allows: end it early while it runs, and take the money
+back from its refund date. Without the first step that could take months. These
+are operations of [Ending and closing](#ending-and-closing), with other rules:
+
+- It is only for a pool that is `awaitingFunding`, on its own network. The
+  account at the recorded address must be the program's, decode, derive to that
+  address from its own creator and pool id, count what its bitmap has set, and
+  name the recorded wallet as its creator. Any other account, and an escrow that
+  matches and only isn't recorded yet, is answered as if this didn't exist:
+  `NotFunded`, `poolEnded` and `poolNotFunded`. `confirm_reward_funding` and this
+  path ask the same function whether an escrow matches, so one of them always
+  says no.
+- Ending it is a request of its own, `end_mismatched_escrow`, and
+  `end_reward_early` stays only for a reward that was funded. That one ends the
+  reward before the wallet is asked, and a request that names only the action
+  can't say which of the two its creator agreed to.
+- Both transactions are built from the escrow on chain, and its own dates and
+  the cluster's clock decide when each is offered. Nothing is stored: the row
+  never described that escrow, so its terms and dates stay.
+- It can hold another token than the reward pays. Its vault is then not the one
+  the server derives, so the server reads the account again together with the
+  vault it names, in one finalized request. Verily doesn't know that token, so
+  `mismatch.other_token` is set, the amounts have no label, and the app says that
+  there is money without saying how much.
+- Once the escrow is gone at `finalized`, `confirm_reward_funding` makes the pool
+  an ordinary draft, by the proof and the code of a funding that lapsed. A pool
+  without a `funding_open_before` waits until its `expires_at` for that.
+
+"Doesn't match" means what this server compares today, its arbiter included. A
+fault or a wrong setting on our side can make a good escrow a mismatch, and
+fixing it makes the escrow match again. That can happen at any time, also while
+the creator's wallet is open, and then another device, or this one, funds the
+reward with it. `end_mismatched_escrow` answers `poolEnded` from then on, and the
+reward stays as it is. `prepare_reward_close` needs no request of its own: the
+program allows a close only when everyone has been paid or from the refund date,
+and from then on it pays nobody, so no close takes money that could still go to
+somebody else.
+
+The app asks the server once more before it opens the wallet, but only to spare
+the creator that. What protects the reward is the server's answer afterwards.
+When either one says that the escrow has changed, the app reads it again, says
+that nothing was signed, and shows what is true now.
+
+Between that answer and the approval in the wallet, the reward can still be
+funded. The creator then ends an escrow that has just started to count. Nothing
+stored says so, and the escrow's own dates decide, as for any end that Verily
+didn't record.
+
 An escrow has the same address on every Solana network, so its absence counts
 only on the network the pool was prepared for. A server set to another cluster
 or mint than the pool's, or one that hasn't verified its own network yet, reads
-nothing and answers `rewardsUnavailable`.
+nothing. For a `funded` or `ended` pool it answers `rewardsUnavailable`. For one
+that still waits for its escrow, only `confirm_reward_funding` does.
+`get_reward_escrow`, `end_mismatched_escrow` and `prepare_reward_close` answer as
+if no escrow were there: `NotFunded`, `poolEnded` and `poolNotFunded`.
 
 The rule covers every transaction the server builds. A creator can still build
 one of their own, with another deadline or other terms, and lock their money in
@@ -300,25 +355,29 @@ when only that wallet can take it back.
 A pool is `draft`, `awaitingFunding`, `funded`, `ended` or `closed`. Ending is
 optional: a `funded` pool whose dates pass is closed the same way.
 
-| Operation              | Stored change                                       | Chain read first                                         |
-| ---------------------- | --------------------------------------------------- | -------------------------------------------------------- |
-| `end_reward_early`     | `funded` → `ended`, and the window moves to now     | Only a blockhash; the whole escrow when `ended` already  |
-| `get_reward_escrow`    | None                                                | Escrow, vault and clock                                  |
-| `prepare_reward_close` | Last payout statuses; earlier dates from the escrow | Escrow, vault and clock: the program would allow a close |
-| `confirm_reward_close` | `funded` or `ended` → `closed`                      | Escrow, vault and clock: the escrow is gone              |
+| Operation               | Stored change                                       | Chain read first                                         |
+| ----------------------- | --------------------------------------------------- | -------------------------------------------------------- |
+| `end_reward_early`      | `funded` → `ended`, and the window moves to now     | Only a blockhash; the whole escrow when `ended` already  |
+| `end_mismatched_escrow` | None                                                | Escrow, vault and clock: the program would allow an end  |
+| `get_reward_escrow`     | None                                                | Escrow, vault and clock                                  |
+| `prepare_reward_close`  | Last payout statuses; earlier dates from the escrow | Escrow, vault and clock: the program would allow a close |
+| `confirm_reward_close`  | `funded` or `ended` → `closed`                      | Escrow, vault and clock: the escrow is gone              |
 
 Only the action's creator can call them. An action without a reward has no
 escrow to read, so `get_reward_escrow` answers `NotFunded`, as it does before
-the money is there.
+the money is there. `end_mismatched_escrow` is only for a pool that is
+`awaitingFunding` and has [an escrow that doesn't match](#funding). For such a
+pool, `get_reward_escrow` and `prepare_reward_close` read that escrow too, and
+store nothing.
 
 A refused read changes nothing, and its code says why:
 
 - `rewardsUnavailable`: the read failed, or the escrow is missing at a time when
-  the program could not have closed it, so the node is behind. A pool on another
-  network, or in another token, than the server uses now gets this too, and then
-  nothing is read at all: an escrow has the same address on every network, so
-  after a move an empty address says nothing about the pool, and a close
-  recorded from it could not be undone.
+  the program could not have closed it, so the node is behind. A `funded` or
+  `ended` pool on another network, or in another token, than the server uses now
+  gets this too, and then nothing is read at all: an escrow has the same address
+  on every network, so after a move an empty address says nothing about the
+  pool, and a close recorded from it could not be undone.
 - `escrowMismatch`: something is there, and it is not this pool's escrow or
   contradicts itself, such as a count of paid payouts that differs from the
   bitmap.
@@ -523,7 +582,8 @@ enabling it is a reviewed, deliberate deployment change, not a default.
   holds, because a missing account does not say why:
   - the server read this escrow at `finalized` before, at the address it still
     derives from the stored creator and pool id. A pool that was never funded
-    is `poolNotFunded`;
+    is `poolNotFunded`, unless it has
+    [an escrow that doesn't match](#funding);
   - only `CloseEscrow` removes such an account, only its creator can sign that,
     and it always pays the creator;
   - by that slot's own clock the program could have allowed the close: the
