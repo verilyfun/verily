@@ -529,13 +529,13 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 				_ if mismatched => {
 					notice.set(l10n.editor_escrow_mismatch().to_owned());
 				}
+				_ if ended_unfunded() && schedule.locked() => {
+					notice.set_while(l10n.editor_reward_waiting(), move || {
+						ended_unfunded() && schedule.locked()
+					});
+				}
 				_ if ended_unfunded() => {
-					let why = if schedule.locked() {
-						l10n.editor_reward_waiting()
-					} else {
-						l10n.editor_reward_end_passed()
-					};
-					notice.set_while(why, ended_unfunded);
+					notice.set_while(l10n.editor_reward_end_passed(), ended_unfunded);
 				}
 				_ if unfunded() => {
 					notice.set_while(l10n.editor_fund_first(), unfunded);

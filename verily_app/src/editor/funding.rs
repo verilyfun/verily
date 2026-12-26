@@ -1128,6 +1128,31 @@ mod tests {
 	}
 
 	#[test]
+	fn what_publishing_said_of_the_wait_goes_once_the_draft_is_free_again() {
+		let l10n = L10n::new(&[]);
+		server(&["escrowNotFound"]);
+		let ended = |funding| {
+			let mut draft = rewarded(funding);
+			draft.schedule.as_mut().unwrap().expires_at = Some("2027-01-15T07:59:00+00:00".into());
+			draft
+		};
+		let mut screen = Screen::editing(ended(DraftFunding::AwaitingFunding));
+		wait(&mut screen, 3_600);
+		screen.press(PUBLISH);
+		// By the reward, and by the button that was pressed.
+		assert_eq!(screen.shows(l10n.editor_reward_waiting()), 2);
+
+		// The reward's end is over either way, but nothing waits any more.
+		std::thread::sleep(Duration::from_millis(2));
+		screen.answer(ended(DraftFunding::Editable));
+		assert_eq!(screen.shows(l10n.editor_reward_waiting()), 0);
+		assert_eq!(screen.shows(l10n.editor_reward_end_passed()), 1);
+		assert_free(&mut screen);
+		screen.press(PUBLISH);
+		assert_eq!(screen.shows(l10n.editor_reward_end_passed()), 2);
+	}
+
+	#[test]
 	fn declining_a_second_try_leaves_the_first_to_be_checked() {
 		let l10n = L10n::new(&[]);
 		server(&["escrowNotFound"]);
