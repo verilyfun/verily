@@ -375,6 +375,7 @@ pub async fn list_app_deliveries(
 			status: r.status,
 			attempts: r.attempts,
 			last_status_code: r.last_status_code,
+			created_at_unix: Some(r.created_at.timestamp()),
 		})
 		.collect())
 }

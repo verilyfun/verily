@@ -43,6 +43,7 @@ use verily_app::ops::DeclineVerificationRequest;
 use verily_app::ops::FinishVerificationRequest;
 use verily_app::ops::GetAction;
 use verily_app::ops::GetVerificationRequest;
+use verily_app::ops::ListAppDeliveries;
 use verily_app::ops::ListAvailableActions;
 use verily_app::ops::ListMyActions;
 use verily_app::ops::ListMyAttempts;
@@ -815,6 +816,21 @@ async fn a_reviewed_recording_reaches_the_app_through_its_one_time_code() {
 	assert_eq!(
 		(&events[0]["request"], &events[0]["status"]),
 		(&json!(id), &json!("verified"))
+	);
+	let app_id = scene.app.app.id.clone();
+	let calls = scene
+		.world
+		.call(&scene.owner.identity, ListAppDeliveries { app_id })
+		.await
+		.unwrap();
+	let queued = VerilyAppWebhookDeliveryRow::query()
+		.one(&scene.db())
+		.await
+		.unwrap();
+	assert_eq!(calls.len(), 1);
+	assert_eq!(
+		calls[0].created_at_unix,
+		Some(queued.created_at.timestamp())
 	);
 	let (answer, claims) = scene.claims(&id).await;
 	assert_eq!(

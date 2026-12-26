@@ -61,6 +61,7 @@ main[data-lk-style] {
 
 [data-lk-root] textarea {
 	box-sizing: border-box;
+	field-sizing: content;
 	min-height: 8rem;
 	padding-block: 0.75rem;
 	resize: vertical;

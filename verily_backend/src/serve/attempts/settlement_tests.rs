@@ -15,7 +15,7 @@ use crate::schema::NewVerilyAppRow;
 use crate::schema::RewardPayoutRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
 
-pub(super) async fn fixture(db: &Db, limit: i64) -> (Backend, ActionRow, Auth) {
+pub(crate) async fn fixture(db: &Db, limit: i64) -> (Backend, ActionRow, Auth) {
 	let mut rewards = crate::rewards::mount_development().unwrap();
 	rewards.review_threshold_atoms = i64::MAX;
 	crate::seed_development(db, &rewards).await.unwrap();
@@ -40,7 +40,7 @@ pub(super) async fn fixture(db: &Db, limit: i64) -> (Backend, ActionRow, Auth) {
 	(backend, action, auth)
 }
 
-pub(super) async fn accepted(db: &Db, auth: &Auth, action: &ActionRow, email: &str) -> Attempt {
+pub(crate) async fn accepted(db: &Db, auth: &Auth, action: &ActionRow, email: &str) -> Attempt {
 	let participant = auth
 		.dev_sign_in(email, &RequestInfo::default())
 		.await
