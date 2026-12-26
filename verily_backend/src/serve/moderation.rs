@@ -741,24 +741,35 @@ async fn report_holds(
 /// Cases the signed-in account reported, and cases about what it owns. The
 /// owner sees the decision, never who reported it or what they wrote.
 ///
-/// The owner's cases that keep something out of use come first, the latest
-/// change on top. An appeal has only a week, and an owner has to be able to
-/// find out what is on hold, so newer reports must not push one off the list.
+/// The owner's decided cases come first, then what waits for a first review
+/// and is out of use until then, each with the latest change on top. An appeal
+/// has only a week, and an owner has to be able to find out what is on hold.
+/// So each part has a limit of its own, and newer reports push nothing decided
+/// off the list, whether they hold something or not.
 pub async fn list_my_moderation_cases(cx: &rpc::QueryCx) -> rpc::Result<Vec<ModerationCaseDto>> {
 	const LISTED: u64 = 50;
 	let account = me(cx.context())?;
 	require_active(cx.db(), account).await?;
-	let mut rows = ModerationCaseRow::query()
-		.filter(|row| {
-			row.owner_id.eq(Some(account))
-				& (row.status.in_list(["held", "removed", "appealed"])
-					| (row.status.in_list(["open", "under_review"]) & row.holds_on_report.eq(true)))
-		})
-		.order_by(|row| row.updated_at.desc())
-		.limit(LISTED)
+	let owned = || {
+		ModerationCaseRow::query()
+			.filter(|row| row.owner_id.eq(Some(account)))
+			.order_by(|row| row.updated_at.desc())
+			.limit(LISTED)
+	};
+	let mut rows = owned()
+		.filter(|row| row.status.in_list(["held", "removed", "appealed"]))
 		.all(cx.db())
 		.await
 		.map_err(db)?;
+	rows.extend(
+		owned()
+			.filter(|row| {
+				row.status.in_list(["open", "under_review"]) & row.holds_on_report.eq(true)
+			})
+			.all(cx.db())
+			.await
+			.map_err(db)?,
+	);
 	let listed = rows.iter().map(|row| row.id).collect::<HashSet<_>>();
 	rows.extend(
 		ModerationCaseRow::query()
