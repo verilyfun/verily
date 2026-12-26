@@ -262,7 +262,8 @@ retries the same event. A rejection receipt keeps the decision and a
 fingerprint of those fields, never the event body.
 
 The App's page lists the newest 50 decisions under **Confirmations**, each with
-its code and the reason in plain words.
+the reason in plain words and its code. Refusals stored before there were codes
+have none.
 
 An optional `"attempt": "<attempt id>"` answers a pull check that is waiting on
 `pending` (below). A pull requirement accepts a push only in that form: a push

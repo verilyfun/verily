@@ -1083,6 +1083,7 @@ mod tests {
 	use std::sync::Mutex;
 
 	use leptoskit::query::QueryClient;
+	use leptoskit::query::QueryFilter;
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::Finder;
 
@@ -1845,8 +1846,14 @@ mod tests {
 		assert_eq!((page.shows(LOADING), page.shows(FAILED)), (0, 1));
 		assert_eq!(page.shows(NO_CONFIRMATIONS), 0);
 
+		let asked_for = |page: &Visit| {
+			let lists = QueryFilter::scope(&query_scope::<ListAppConfirmations>());
+			page.client.fetching_count_matching(lists)
+		};
+		assert_eq!(asked_for(&page), 0);
 		// The list of actions comes first.
 		page.press(RETRY, 1);
+		assert_eq!(asked_for(&page), 1);
 		list_confirmations(&page.client, vec![accepted("evt:1")]);
 		page.ui.pump();
 		assert_eq!(page.shows(FAILED), 0);
