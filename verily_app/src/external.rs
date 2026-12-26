@@ -1,8 +1,9 @@
 //! Resolve partner proof before opening any live capture controls.
 
-use leptoskit::prelude::{Element, Fragment, Get, Set, View};
+use leptoskit::prelude::{Element, Fragment, Get, GetUntracked, Set, View, remember_keyed};
 use leptoskit::query::{
-	MutationScope, QueryFilter, QueryObserverOptions, use_query_client, use_query_with,
+	MutationScope, QueryFilter, QueryObserverOptions, use_mutation, use_query_client,
+	use_query_with,
 };
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::{Args, mutation_scope, query_scope};
@@ -11,7 +12,10 @@ use verily_ink::sketches;
 use crate::chrome;
 use crate::l10n::use_l10n;
 use crate::model::{AppProofPhase, AttemptStatus, valid_pull_reference};
-use crate::ops::{AppLinkCode, AppProofStatus, ListMyAttempts, RequestAppVerification};
+use crate::ops::{
+	AppLinkCode, AppProofStatus, GetAction, ListAvailableActions, ListMyAttempts,
+	RequestAppVerification,
+};
 use crate::routes::apps::index::copyable_code;
 use crate::routes::r::request::{self, Journey};
 use crate::routes::{Capture, Navigation, Route};
@@ -107,6 +111,15 @@ pub(crate) fn page(route: &Capture, navigation: &Navigation) -> Option<Element> 
 	))
 }
 
+/// The link code on this visit.
+#[derive(Clone, PartialEq)]
+enum LinkCode {
+	Hidden,
+	Asked,
+	Failed,
+	Shown(String),
+}
+
 /// The code that tells the App whom to confirm, once the person asks for it.
 /// Apps that link accounts by themselves don't need it.
 fn link_code(
@@ -115,9 +128,21 @@ fn link_code(
 	scope: MutationScope<AppLinkCode, String, FnError>,
 ) -> Element {
 	let l10n = use_l10n();
-	let key = format!("capture.{}.{}.code", route.attempt, route.requirement);
-	let code = mutation(&key, scope);
-	if let Some(code) = code.data() {
+	// It goes when the person leaves. Removing the link ends the code, so a
+	// kept one could tell the App about nobody.
+	let key = (&route.attempt, &route.requirement);
+	let code = remember_keyed(&key, || LinkCode::Hidden);
+	let ask = use_mutation(
+		scope
+			.with_on_success(move |args| {
+				let _ = code.try_set(LinkCode::Shown(args.data));
+			})
+			.with_on_error(move |_| {
+				let _ = code.try_set(LinkCode::Failed);
+			}),
+	);
+	let state = code.get();
+	if let LinkCode::Shown(code) = state {
 		return chrome::Card(
 			827,
 			Fragment::new()
@@ -136,20 +161,20 @@ fn link_code(
 	View()
 		.class(theme::STACK)
 		.child(chrome::Muted(l10n.action_link_code_ask(partner)))
-		.children(
-			code.is_error()
-				.then(|| chrome::Body(l10n.action_link_code_failed())),
-		)
+		.children((state == LinkCode::Failed).then(|| chrome::Body(l10n.action_link_code_failed())))
 		.child(
 			chrome::Quiet::builder()
 				.label(l10n.action_link_code_show())
-				.disabled(code.is_pending())
+				.disabled(state == LinkCode::Asked)
 				.on_press(move || {
-					if !code.is_pending() {
-						code.mutate(AppLinkCode {
+					if code.get_untracked() != LinkCode::Asked {
+						// First, because a write redraws the page in a browser,
+						// and that ends `ask`.
+						ask.mutate(AppLinkCode {
 							attempt_id: route.attempt.clone(),
 							requirement_id: route.requirement.clone(),
 						});
+						code.set(LinkCode::Asked);
 					}
 				})
 				.seed(831)
@@ -330,7 +355,8 @@ fn outcome_button(route: &Capture, navigation: &Navigation, status: AttemptStatu
 					client.remove_queries(QueryFilter::key(&request::requests(), &request.request));
 				}
 				client.remove_queries(QueryFilter::scope(&query_scope::<ListMyAttempts>()));
-				journey.advance(&current, &destination);
+				client.remove_queries(QueryFilter::scope(&query_scope::<ListAvailableActions>()));
+				client.remove_queries(QueryFilter::scope(&query_scope::<GetAction>()));
 				navigation.replace(destination.clone());
 			}
 		})
@@ -505,6 +531,84 @@ mod tests {
 		}
 		ui.find(&button("Copy code")).unwrap();
 		assert!(ui.find_all(&button("Show my link code")).is_empty());
+	}
+
+	#[test]
+	fn the_link_code_goes_when_the_person_leaves() {
+		use leptoskit::prelude::RwSignal;
+
+		crate::test_runtime::install();
+		let owner = Owner::new();
+		let here = owner.with(|| RwSignal::new(true));
+		let scope = MutationScope::new(|_: AppLinkCode| {
+			std::future::ready(Ok::<_, FnError>("vls_ABCDEFGHIJKLMNOPQRSTUV".to_owned()))
+		});
+		let route = Capture {
+			attempt: "attempt".into(),
+			requirement: "partner".into(),
+		};
+		let mut ui = tester(move || {
+			if here.get() {
+				link_code(&route, "Hiker", scope.clone())
+			} else {
+				chrome::Body("Settings")
+			}
+		});
+		ui.tap(&button("Show my link code")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert!(ui.tree().contains("vls_"));
+		// Meanwhile the person removes the link.
+		for shown in [false, true] {
+			here.set(shown);
+			ui.pump();
+		}
+		assert!(!ui.tree().contains("vls_"));
+		ui.tap(&button("Show my link code")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert!(ui.tree().contains("vls_"));
+	}
+
+	#[test]
+	fn leaving_the_answer_forgets_every_list_that_says_how_far_someone_got() {
+		crate::test_runtime::install();
+		let route = Capture {
+			attempt: "attempt".into(),
+			requirement: "partner".into(),
+		};
+		let client = QueryClient::new();
+		let everything = ListAvailableActions {
+			filter: crate::model::ActionFilter::All,
+			latitude: None,
+			longitude: None,
+		};
+		let action = GetAction {
+			action_id: "river".into(),
+		};
+		client.set_query_data(
+			&query_scope::<ListAvailableActions>(),
+			everything.clone().into(),
+			Vec::new(),
+		);
+		client.set_query_data(
+			&query_scope::<GetAction>(),
+			action.clone().into(),
+			crate::partner_test::any_action(),
+		);
+		let nav = Navigation::new(route.clone());
+		let (shared, moved) = (client.clone(), nav.clone());
+		let mut ui = tester(move || {
+			shared.provide();
+			outcome_button(&route, &moved, AttemptStatus::Verified)
+		});
+		ui.tap(&button("Your attempts")).unwrap();
+		assert_eq!(nav.current(), Route::Me);
+		let list =
+			client.get_query_data(&query_scope::<ListAvailableActions>(), &everything.into());
+		assert!(list.is_none());
+		let page = client.get_query_data(&query_scope::<GetAction>(), &action.into());
+		assert!(page.is_none());
 	}
 
 	#[test]

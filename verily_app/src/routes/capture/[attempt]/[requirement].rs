@@ -1591,7 +1591,9 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 		outcome.next_requirement_id,
 		journey.request(&current),
 	) {
-		(AttemptStatus::CollectingEvidence, Some(requirement), _)
+		// An App's request says what the App will hear, and what comes next.
+		(_, _, Some(request)) => (l10n.do_nearby_continue(), Route::VerifyRequest(request)),
+		(AttemptStatus::CollectingEvidence, Some(requirement), None)
 			if !requirement.trim().is_empty() && requirement != route.requirement =>
 		{
 			(
@@ -1602,8 +1604,7 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 				}),
 			)
 		}
-		(_, _, Some(request)) => (l10n.do_nearby_continue(), Route::VerifyRequest(request)),
-		(AttemptStatus::CollectingEvidence | AttemptStatus::CapacityReached, _, _) => {
+		(AttemptStatus::CollectingEvidence | AttemptStatus::CapacityReached, _, None) => {
 			(l10n.navigation_find_actions(), Route::Do)
 		}
 		_ => (l10n.me_attempts_title(), Route::Me),
@@ -1616,7 +1617,6 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 					.label(label)
 					.on_press(move || {
 						if navigation.current() == current {
-							journey.advance(&current, &next);
 							navigation.replace(next.clone());
 						}
 					})
@@ -2313,6 +2313,77 @@ mod tests {
 				.is_empty()
 		);
 		assert_ready_to_start(&tester, "Start");
+	}
+
+	#[test]
+	fn after_a_check_in_from_outside_the_request_says_so_before_the_proof() {
+		crate::test_runtime::install();
+		let step = |requirement: &str| {
+			Route::Capture(Capture {
+				attempt: "attempt-1".into(),
+				requirement: requirement.into(),
+			})
+		};
+		let request = crate::VerifyRequest {
+			request: "request-7".into(),
+		};
+		let shared = crate::Shared::new();
+		let client = {
+			let cache = shared.cache.lock().unwrap();
+			cache.state.signal("capture.attempt-1.place-1.phase", || {
+				Phase::Finished(AttemptOutcome {
+					status: AttemptStatus::CollectingEvidence,
+					next_requirement_id: Some("proof-1".into()),
+					reason: None,
+					no_reward: None,
+				})
+			});
+			cache.state.signal("request.journey", || {
+				Some((step("place-1"), request.clone()))
+			});
+			cache.query.clone()
+		};
+		let navigation = Navigation::new(step("place-1"));
+		let router = navigation.clone();
+		let owner = Owner::new();
+		let state = owner.with(leptoskit::remember::ScreenState::new);
+		let mut ui = WidgetTester::new(
+			move || {
+				owner.cleanup();
+				owner.with(|| {
+					state.provide();
+					state.build(|| crate::route(&shared, &router))
+				})
+			},
+			390.0,
+			1000.0,
+		)
+		.unwrap();
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Continue"))
+			.unwrap();
+		assert_eq!(navigation.current(), Route::VerifyRequest(request.clone()));
+		ui.pump();
+		let answer = serde_json::json!({
+			"id": request.request, "app_name": "Hiker", "kind": "photo",
+			"instructions": null, "checks_content": true, "checks_place": true,
+			"spoken_word": false, "shares_media": false, "state": "accepted",
+			"capture": {
+				"attempt_id": "attempt-1", "place": null, "outside_place": true,
+				"proof": "proof-1",
+			},
+			"expires_at_unix": 4_070_908_800_i64,
+		});
+		client.set_query_data(
+			&request::requests(),
+			request.request,
+			serde_json::from_value(answer).unwrap(),
+		);
+		ui.pump();
+		let told = "Verily couldn't confirm you're inside their place. Hiker will see that.";
+		assert!(ui.find(&Finder::text(told)).is_ok(), "{}", ui.tree());
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Open the camera"))
+			.unwrap();
+		assert_eq!(navigation.current(), step("proof-1"));
 	}
 
 	fn assert_ready_to_start(tester: &WidgetTester, label: &str) {
