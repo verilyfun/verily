@@ -109,8 +109,8 @@ enum Phase {
 	NoLocation(LocationFault),
 	/// The place check didn't count, and there may be another.
 	CheckAgain(PlaceRetry),
-	/// The recording ended when the person left the app, and nothing is left
-	/// of it.
+	/// The recording ended when the person left the app or its screen, and
+	/// nothing is left of it.
 	Interrupted,
 	Failed,
 	/// The server can't take this photo or recording.
@@ -721,8 +721,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						phase.set(Phase::Failed);
 						return;
 					}
-					let expected = capture_route(&window);
-					if navigation.current() != expected {
+					let open = {
+						let (navigation, screen) = (navigation.clone(), capture_route(&window));
+						move || navigation.current() == screen
+					};
+					if !open() {
 						phase.set(Phase::Ready);
 						return;
 					}
@@ -738,6 +741,25 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						}
 						return;
 					}
+					if matches!(
+						window.kind,
+						ProofKind::Photo
+							| ProofKind::Video
+							| ProofKind::Audio
+							| ProofKind::VenueCode
+							| ProofKind::Movement
+					) {
+						if let Err(fault) = host::prepare_capture(&window).await {
+							phase.set(fault.into());
+							return;
+						}
+						// Nothing opens the camera or the microphone after the
+						// person left.
+						if !open() {
+							phase.set(Phase::Ready);
+							return;
+						}
+					}
 					match window.kind {
 						ProofKind::VenueCode => match host::scan_venue_qr(&window).await {
 							Ok(code) => {
@@ -749,13 +771,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							}
 							Err(fault) => phase.set(fault.into()),
 						},
-						ProofKind::Movement => {
-							if let Err(fault) = host::prepare_capture(&window).await {
-								phase.set(fault.into());
-								return;
-							}
-							measure_movement(window, navigation).await;
-						}
+						ProofKind::Movement => measure_movement(window, navigation).await,
 						ProofKind::Presence => match host::capture_location_fix(&window).await {
 							Ok(fix) => {
 								submit_location.mutate(SubmitLocationProof {
@@ -772,18 +788,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							Err(PlaceFault::Location(fault)) => phase.set(Phase::NoLocation(fault)),
 						},
 						ProofKind::Video | ProofKind::Audio => {
-							if let Err(fault) = host::prepare_capture(&window).await {
-								phase.set(fault.into());
-								return;
-							}
 							let target = Target::from_window(&window);
 							if target.is_some() {
 								stage.set(Stage::Countdown(STEP_BACK_SECONDS));
 								phase.set(Phase::SteppingBack);
-								let here = || {
-									phase.try_get() == Some(Phase::SteppingBack)
-										&& navigation.current() == expected
-								};
+								let here =
+									|| phase.try_get() == Some(Phase::SteppingBack) && open();
 								let show = |next| stage.set(next);
 								if !measuring::count_down(STEP_BACK_SECONDS, &here, &show).await {
 									phase.set(Phase::Ready);
@@ -796,16 +806,23 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 									counter.set(Counter::Loading);
 									phase.set(Phase::Recording);
 									let limits = recording::limits(&window);
-									let is_sound = window.kind == ProofKind::Audio;
-									let recording = move || {
-										phase.try_get() == Some(Phase::Recording)
-											&& active_window
-												.try_get()
-												.flatten()
-												.is_some_and(|w| w.challenge == window.challenge)
+									let recording = {
+										let challenge = window.challenge.clone();
+										move || {
+											phase.try_get() == Some(Phase::Recording)
+												&& active_window
+													.try_get()
+													.flatten()
+													.is_some_and(|w| w.challenge == challenge)
+										}
 									};
 									clock.start(limits, recording.clone(), stop_recording);
-									if is_sound {
+									host::stop_when_back(
+										window.kind,
+										recording.clone(),
+										stop_recording,
+									);
+									if window.kind == ProofKind::Audio {
 										Executor::spawn_local(loudness::watch(
 											recording.clone(),
 											move |level| sound_level.set(level),
@@ -817,15 +834,38 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 										let current = recording.clone();
 										coaching::start(
 											target,
-											move || current() && navigation.current() == expected,
-											move |next| {
-												counter.set(next);
-												if next.reached(target) && !reached.replace(true) {
-													clock.finish(recording.clone(), stop_recording);
+											{
+												let open = open.clone();
+												move || current() && open()
+											},
+											{
+												let recording = recording.clone();
+												move |next| {
+													counter.set(next);
+													if next.reached(target)
+														&& !reached.replace(true)
+													{
+														clock.finish(
+															recording.clone(),
+															stop_recording,
+														);
+													}
 												}
 											},
 										);
 									}
+									recording::watch_screen(recording, open, move || {
+										// Someone who comes back meanwhile waits for the
+										// phone to be done with it.
+										active_window.set(None);
+										phase.set(Phase::Working);
+										Executor::spawn_local(async move {
+											host::drop_recording(&window).await;
+											if phase.try_get() == Some(Phase::Working) {
+												phase.set(Phase::Interrupted);
+											}
+										});
+									});
 								}
 								Err(fault) => phase.set(fault.into()),
 							}

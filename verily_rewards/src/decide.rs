@@ -553,7 +553,7 @@ pub enum EscrowState {
 /// A pool's escrow at one finalized slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenEscrow {
-	/// The account, already matched with the pool.
+	/// The account, already found to be the pool's or its creator's.
 	pub escrow: DecodedEscrow,
 	/// Atoms in the vault, which is what a close returns.
 	pub balance: u64,
@@ -620,19 +620,7 @@ pub fn inspect_escrow(input: &EscrowInput) -> Result<EscrowState, EscrowUnknown>
 	{
 		return Err(EscrowUnknown::Mismatch);
 	}
-	let VaultState::Payable(balance) = vault_state(
-		input.escrow_address,
-		escrow.mint,
-		escrow.vault,
-		snapshot.vault.as_ref(),
-	) else {
-		return Err(EscrowUnknown::Mismatch);
-	};
-	let open = Box::new(OpenEscrow {
-		escrow,
-		balance,
-		unix_time: snapshot.unix_time,
-	});
+	let open = Box::new(open_escrow(input.escrow_address, escrow, snapshot)?);
 	// A release is recorded at `confirmed`, so a finalized count may trail it.
 	// Once the bitmap is final it cannot: this is another escrow, opened at the
 	// same address after the pool's own was closed.
@@ -640,6 +628,55 @@ pub fn inspect_escrow(input: &EscrowInput) -> Result<EscrowState, EscrowUnknown>
 		return Err(EscrowUnknown::Mismatch);
 	}
 	Ok(EscrowState::Open(open))
+}
+
+/// Reads the escrow that `creator` has at `escrow_address`, whatever its terms.
+///
+/// `None` is an account the program didn't write for them there, or none at
+/// all. The program lets `creator` end and close any other, by its own dates
+/// and from the vault it names.
+///
+/// # Errors
+///
+/// Returns [`EscrowUnknown::Mismatch`] when its vault can't pay.
+pub fn inspect_creators_escrow(
+	program: &Address,
+	creator: &Address,
+	escrow_address: Address,
+	snapshot: &EscrowSnapshot,
+) -> Result<Option<OpenEscrow>, EscrowUnknown> {
+	let own = opened(snapshot.escrow.as_ref())
+		.filter(|account| account.owner == *program)
+		.and_then(|account| decode_escrow(&account.data))
+		.filter(|escrow| {
+			escrow.creator == *creator
+				&& self::escrow_address(program, creator, &escrow.pool_id)
+					== Some((escrow_address, escrow.bump))
+				&& count_matches_bitmap(escrow)
+		});
+	own.map(|escrow| open_escrow(escrow_address, escrow, snapshot))
+		.transpose()
+}
+
+/// `escrow` with what its vault holds, at the slot `snapshot` was read.
+fn open_escrow(
+	escrow_address: Address,
+	escrow: DecodedEscrow,
+	snapshot: &EscrowSnapshot,
+) -> Result<OpenEscrow, EscrowUnknown> {
+	match vault_state(
+		escrow_address,
+		escrow.mint,
+		escrow.vault,
+		snapshot.vault.as_ref(),
+	) {
+		VaultState::Payable(balance) => Ok(OpenEscrow {
+			escrow,
+			balance,
+			unix_time: snapshot.unix_time,
+		}),
+		VaultState::Frozen | VaultState::Unusable => Err(EscrowUnknown::Mismatch),
+	}
 }
 
 /// Whether the escrow counts exactly the payouts its bitmap has set.
