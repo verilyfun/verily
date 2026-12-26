@@ -1355,6 +1355,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Your server's answer was too large.`
 	fn apps_delivery_too_large(&self) -> &'static str;
+	/// A webhook call wasn't sent because of a problem at Verily.
+	///
+	/// `Webhooks aren't available right now. This isn't a problem with your server.`
+	fn apps_delivery_unavailable(&self) -> &'static str;
+	/// Verily chose not to send a webhook event, for example because the App may no longer receive it. It never says why.
+	///
+	/// `Verily held this event back. This isn't a problem with your server.`
+	fn apps_delivery_withheld(&self) -> &'static str;
 	/// Empty state body before any App is registered.
 	///
 	/// `Register one above to get its key.`
@@ -1403,6 +1411,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Verily will try again.`
 	fn apps_event_status_pending(&self) -> &'static str;
+	/// Name of a webhook event that the App's owner sent as a test.
+	///
+	/// `Test call`
+	fn apps_event_test(&self) -> &'static str;
 	/// Explains the example confirmation request.
 	///
 	/// `When someone does the action in your App, send this from your server. The subject is the link code the participant copies from the action in Verily.`
@@ -1743,6 +1755,38 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Software that confirms actions for you`
 	fn apps_subtitle(&self) -> &'static str;
+	/// The App's server accepted a test event.
+	///
+	/// `It works. Your server answered HTTP {code}.`
+	fn apps_test_delivered(&self, code: i64) -> String;
+	/// An App on a safety hold can't get a test event.
+	///
+	/// `We're reviewing this App for safety, so it gets no calls right now.`
+	fn apps_test_held(&self) -> &'static str;
+	/// No result of a test event after about 30 seconds.
+	///
+	/// `This is taking longer than usual. The answer will show up under “Webhook calls”.`
+	fn apps_test_late(&self) -> &'static str;
+	/// An App gets no more test events for now.
+	///
+	/// `You've sent 10 tests in 10 minutes. Try again in a few minutes.`
+	fn apps_test_limit(&self) -> &'static str;
+	/// The App's server answered a test event with a status that doesn't count as received.
+	///
+	/// `Your server answered HTTP {code}. Verily needs an answer from 200 to 299.`
+	fn apps_test_refused(&self, code: i64) -> String;
+	/// Button that sends one test event to an App's saved webhook address.
+	///
+	/// `Send a test`
+	fn apps_test_send(&self) -> &'static str;
+	/// Why the test button is off while the webhook address has an unsaved change.
+	///
+	/// `Save your changes first. A test goes to the saved address.`
+	fn apps_test_unsaved(&self) -> &'static str;
+	/// A test event was sent, and its result isn't known yet.
+	///
+	/// `Waiting for your server's answer…`
+	fn apps_test_waiting(&self) -> &'static str;
 	/// Title of the Verily Apps page.
 	///
 	/// `Your Apps`
@@ -7708,6 +7752,12 @@ impl Messages for En {
 	fn apps_delivery_too_large(&self) -> &'static str {
 		"Your server's answer was too large."
 	}
+	fn apps_delivery_unavailable(&self) -> &'static str {
+		"Webhooks aren't available right now. This isn't a problem with your server."
+	}
+	fn apps_delivery_withheld(&self) -> &'static str {
+		"Verily held this event back. This isn't a problem with your server."
+	}
 	fn apps_empty_body(&self) -> &'static str {
 		"Register one above to get its key."
 	}
@@ -7743,6 +7793,9 @@ impl Messages for En {
 	}
 	fn apps_event_status_pending(&self) -> &'static str {
 		"Verily will try again."
+	}
+	fn apps_event_test(&self) -> &'static str {
+		"Test call"
 	}
 	fn apps_guide_body(&self) -> &'static str {
 		"When someone does the action in your App, send this from your server. The subject is the link code the participant copies from the action in Verily."
@@ -8006,6 +8059,30 @@ impl Messages for En {
 	}
 	fn apps_subtitle(&self) -> &'static str {
 		"Software that confirms actions for you"
+	}
+	fn apps_test_delivered(&self, code: i64) -> String {
+		format!("It works. Your server answered HTTP {code}.")
+	}
+	fn apps_test_held(&self) -> &'static str {
+		"We're reviewing this App for safety, so it gets no calls right now."
+	}
+	fn apps_test_late(&self) -> &'static str {
+		"This is taking longer than usual. The answer will show up under “Webhook calls”."
+	}
+	fn apps_test_limit(&self) -> &'static str {
+		"You've sent 10 tests in 10 minutes. Try again in a few minutes."
+	}
+	fn apps_test_refused(&self, code: i64) -> String {
+		format!("Your server answered HTTP {code}. Verily needs an answer from 200 to 299.")
+	}
+	fn apps_test_send(&self) -> &'static str {
+		"Send a test"
+	}
+	fn apps_test_unsaved(&self) -> &'static str {
+		"Save your changes first. A test goes to the saved address."
+	}
+	fn apps_test_waiting(&self) -> &'static str {
+		"Waiting for your server's answer…"
 	}
 	fn apps_title(&self) -> &'static str {
 		"Your Apps"

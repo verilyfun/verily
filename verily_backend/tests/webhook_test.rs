@@ -1,0 +1,243 @@
+//! An App's owner sends a test event to see whether their server gets calls.
+
+mod support;
+
+use chrono::Duration;
+use chrono::Utc;
+use leptoskit_db::Db;
+use leptoskit_db::Id;
+use leptoskit_rpc as rpc;
+use leptoskit_rpc::server::jobs::JobRow;
+use leptoskit_rpc::testing::TestJobs;
+use support::Person;
+use support::World;
+use support::assert_conflict;
+use support::assert_forbidden;
+use support::assert_not_found;
+use support::assert_unauthorized;
+use support::eventually;
+use support::world;
+use verily_api::VerilyAppDeliveryRow;
+use verily_app::ops::CreateApp;
+use verily_app::ops::ListAppDeliveries;
+use verily_app::ops::ListMyApps;
+use verily_app::ops::SendWebhookTest;
+use verily_app::ops::UpdateApp;
+use verily_backend::schema::NewAccountClosureRow;
+use verily_backend::schema::NewModerationCaseRow;
+use verily_backend::schema::VerilyAppRow;
+use verily_backend::schema::VerilyAppWebhookDeliveryRow;
+
+/// An owner whose App has an address that Verily refuses to call, so no test
+/// reaches the network.
+struct Scene {
+	world: World,
+	owner: Person,
+	app: String,
+}
+
+impl Scene {
+	async fn new() -> Self {
+		let world = world().await;
+		let owner = world.person("owner@example.test").await;
+		let app = register(&world, &owner, "first").await;
+		Self { world, owner, app }
+	}
+
+	fn db(&self) -> Db {
+		self.world.db.system("webhook test")
+	}
+
+	async fn send(&self) -> rpc::Result<String> {
+		send(&self.world, &self.owner, &self.app).await
+	}
+
+	async fn calls(&self) -> Vec<VerilyAppDeliveryRow> {
+		let list = ListAppDeliveries {
+			app_id: self.app.clone(),
+		};
+		self.world.call(&self.owner.identity, list).await.unwrap()
+	}
+
+	async fn change(&self, edit: impl FnOnce(&mut VerilyAppRow)) {
+		let id = Id::from_uuid(self.app.parse().unwrap());
+		let mut app = VerilyAppRow::get(&self.db(), id).await.unwrap();
+		edit(&mut app);
+		app.save(&self.db()).await.unwrap();
+	}
+
+	async fn queued(&self) -> u64 {
+		let jobs = JobRow::query().filter(|job| job.name.eq("deliver_event"));
+		jobs.count(&self.db()).await.unwrap()
+	}
+}
+
+async fn register(world: &World, owner: &Person, name: &str) -> String {
+	let create = CreateApp {
+		name: name.into(),
+		slug: name.into(),
+		webhook_url: Some("https://partner.example/hook".into()),
+	};
+	let app = world.call(&owner.identity, create).await.unwrap().app.id;
+	VerilyAppRow::update()
+		.filter(|row| row.id.eq(Id::from_uuid(app.parse().unwrap())))
+		.set(
+			|row| row.webhook_url,
+			Some("https://127.0.0.1/hook".to_owned()),
+		)
+		.run(&world.db.system("webhook test"))
+		.await
+		.unwrap();
+	app
+}
+
+async fn send(world: &World, who: &Person, app: &str) -> rpc::Result<String> {
+	let send = SendWebhookTest { app_id: app.into() };
+	world.call(&who.identity, send).await
+}
+
+#[tokio::test]
+async fn a_test_is_called_at_once_and_only_once() {
+	let scene = Scene::new().await;
+	let id = scene.send().await.unwrap();
+	let calls = scene.calls().await;
+	let [call] = calls.as_slice() else {
+		panic!("one call, not {}", calls.len());
+	};
+	assert_eq!((&call.id, call.event_type.as_str()), (&id, "webhook.test"));
+	assert_eq!((call.status.as_str(), call.attempts), ("pending", 0));
+
+	// The press queued the call itself, and no sweep queues another.
+	let jobs = JobRow::query().all(&scene.db()).await.unwrap();
+	assert_eq!(jobs.len(), 1);
+	assert_eq!(
+		(jobs[0].name.as_str(), jobs[0].queue.as_str()),
+		("deliver_event", "webhooks")
+	);
+	verily_backend::jobs::link_jobs();
+	let sweeps = TestJobs::new(&scene.world.db);
+	sweeps.advance(std::time::Duration::from_mins(3)).await;
+
+	let worker =
+		verily_backend::jobs::start_worker(scene.world.db.clone(), scene.world.backend.clone());
+	assert!(eventually(async || scene.calls().await[0].status == "failed").await);
+	drop(worker);
+	sweeps.advance(std::time::Duration::from_mins(3)).await;
+	let call = scene.calls().await.remove(0);
+	assert_eq!((call.attempts, call.last_status_code), (1, None));
+	assert_eq!(call.failure.as_deref(), Some("host_not_public"));
+	assert_eq!((scene.queued().await, scene.calls().await.len()), (1, 1));
+}
+
+#[tokio::test]
+async fn only_the_owner_of_an_app_in_use_can_send_one() {
+	let scene = Scene::new().await;
+	let stranger = scene.world.person("reader@example.test").await;
+	register(&scene.world, &stranger, "second").await;
+	let op = SendWebhookTest {
+		app_id: scene.app.clone(),
+	};
+	assert_unauthorized(scene.world.call(&scene.world.anonymous(), op).await);
+	assert_not_found(send(&scene.world, &stranger, &scene.app).await);
+
+	let mut hold = NewModerationCaseRow {
+		reporter_id: stranger.account(),
+		owner_id: Some(scene.owner.account()),
+		target_kind: "app".into(),
+		target_id: scene.app.clone(),
+		reason: "fraud".into(),
+		holds_on_report: false,
+		status: "held".into(),
+		assigned_moderator_id: None,
+		notes: None,
+	}
+	.insert(&scene.db())
+	.await
+	.unwrap();
+	assert_conflict(scene.send().await, "safetyHold");
+	hold.status = "cleared".into();
+	hold.save(&scene.db()).await.unwrap();
+
+	let revoke = UpdateApp {
+		app_id: scene.app.clone(),
+		name: "first".into(),
+		webhook_url: None,
+		active: false,
+	};
+	let who = &scene.owner.identity;
+	scene.world.call(who, revoke).await.unwrap();
+	assert_forbidden(scene.send().await, "appInactive");
+	NewAccountClosureRow {
+		account_id: scene.owner.account(),
+	}
+	.insert(&scene.db())
+	.await
+	.unwrap();
+	assert_forbidden(scene.send().await, "accountClosed");
+	assert_eq!(scene.queued().await, 0);
+}
+
+#[tokio::test]
+async fn a_test_needs_an_address_and_a_secret() {
+	let scene = Scene::new().await;
+	let signed = async || {
+		let list = ListMyApps {};
+		let apps = scene.world.call(&scene.owner.identity, list).await.unwrap();
+		apps[0].webhook_signed
+	};
+	assert!(signed().await);
+	scene.change(|app| app.webhook_url = None).await;
+	assert_conflict(scene.send().await, "webhookMissing");
+
+	// Its secret comes from a key that this server doesn't have.
+	scene
+		.change(|app| {
+			app.webhook_url = Some("https://127.0.0.1/hook".into());
+			app.webhook_key_id = Some("b".repeat(64));
+		})
+		.await;
+	assert!(signed().await);
+	match scene.send().await {
+		Err(rpc::Error::Retry(code)) => assert_eq!(code, "webhooksUnavailable"),
+		other => panic!("{other:?}"),
+	}
+
+	scene
+		.change(|app| {
+			app.webhook_secret_version = 0;
+			app.webhook_key_id = None;
+		})
+		.await;
+	assert!(!signed().await);
+	assert_conflict(scene.send().await, "webhookSecretMissing");
+	assert_eq!(scene.queued().await, 0);
+}
+
+#[tokio::test]
+async fn an_app_gets_at_most_ten_tests_in_ten_minutes() {
+	let scene = Scene::new().await;
+	let other = register(&scene.world, &scene.owner, "second").await;
+	for _ in 0..10 {
+		scene.send().await.unwrap();
+	}
+	assert_conflict(scene.send().await, "tooManyTests");
+	assert_eq!((scene.queued().await, scene.calls().await.len()), (10, 10));
+	send(&scene.world, &scene.owner, &other).await.unwrap();
+
+	// One of them is ten minutes old now, so there's room for one more.
+	let app = Id::<VerilyAppRow>::from_uuid(scene.app.parse().unwrap());
+	let first = VerilyAppWebhookDeliveryRow::query()
+		.filter(|row| row.app_id.eq(app))
+		.first(&scene.db())
+		.await
+		.unwrap()
+		.unwrap();
+	VerilyAppWebhookDeliveryRow::update()
+		.filter(|row| row.id.eq(first.id))
+		.set(|row| row.created_at, Utc::now() - Duration::minutes(10))
+		.run(&scene.db())
+		.await
+		.unwrap();
+	scene.send().await.unwrap();
+	assert_conflict(scene.send().await, "tooManyTests");
+}

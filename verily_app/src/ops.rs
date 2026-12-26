@@ -782,6 +782,16 @@ pub async fn rotate_app_webhook_secret(
 	verily_backend::serve::rotate_app_webhook_secret(cx, app_id).await
 }
 
+/// Sends one signed test event to an app's saved webhook address, and returns
+/// the id of its delivery.
+#[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
+pub async fn send_webhook_test(
+	cx: &leptoskit::rpc::MutationCx,
+	app_id: String,
+) -> leptoskit::rpc::Result<String> {
+	verily_backend::serve::send_webhook_test(cx, app_id).await
+}
+
 /// Removes an exact return address and its outstanding grants.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn remove_app_redirect_uri(

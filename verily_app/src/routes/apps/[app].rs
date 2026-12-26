@@ -1,18 +1,27 @@
 //! Owner settings for one partner App, including one-time credential reveals.
 
+use std::future::poll_fn;
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Duration;
+
 use leptoskit::component;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
+use leptoskit::prelude::Update;
 use leptoskit::prelude::View;
+use leptoskit::query::try_sleep;
 use leptoskit::query::use_query_client;
 use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
+use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::CallOptions;
 use leptoskit::rpc::client::call_with;
 use leptoskit::rpc::client::query_scope;
@@ -25,6 +34,7 @@ use verily_shared::Timestamp;
 use super::index::{app_status, copyable_code, plain_code, refusal, selectable_code};
 use crate::availability;
 use crate::chrome;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::VerilyAppDeliveryRow;
 use crate::model::VerilyAppKey;
@@ -36,6 +46,7 @@ use crate::ops::RemoveAppRedirectUri;
 use crate::ops::RevokeAppKey;
 use crate::ops::RotateAppKey;
 use crate::ops::RotateAppWebhookSecret;
+use crate::ops::SendWebhookTest;
 use crate::ops::UpdateApp;
 use crate::routes::Navigation;
 use crate::routes::Route;
@@ -172,6 +183,7 @@ fn detail(app: &VerilyAppRow) -> Element {
 	let panel = remember("app_detail.panel", || Panel::Ready);
 	let visit = crate::partner_visit_active();
 	let redirect = remember("app_detail.redirect", String::new);
+	let test = last_test();
 	let app_id = app.id.clone();
 	let submit = move |change| {
 		if visit.try_get() != Some(true)
@@ -180,6 +192,10 @@ fn detail(app: &VerilyAppRow) -> Element {
 				Some(Panel::Ready | Panel::Confirm(_) | Panel::Saved | Panel::Failed(_))
 			) {
 			return;
+		}
+		if matches!(change, Change::Update(_) | Change::RotateSecret) {
+			// The last test was about what this changes.
+			test.update(|(_, test)| *test = Test::Ready);
 		}
 		panel.set(Panel::Pending);
 		let app_id = app_id.clone();
@@ -364,6 +380,34 @@ fn webhook(
 	});
 	let app_id = app.id.clone();
 	let configured = app.webhook_url.is_some();
+	let testable = app
+		.webhook_url
+		.as_ref()
+		.filter(|_| app.webhook_signed)
+		.map(|saved| {
+			let client = use_query_client();
+			let (test, calls) = (
+				SendWebhookTest {
+					app_id: app.id.clone(),
+				},
+				Args::new(ListAppDeliveries {
+					app_id: app.id.clone(),
+				}),
+			);
+			webhook_test(
+				webhook.get().trim() != saved,
+				last_test(),
+				move || call_with(test.clone(), CallOptions::new()),
+				move || {
+					let (client, calls) = (client.clone(), calls.clone());
+					async move {
+						let scope = query_scope::<ListAppDeliveries>();
+						drop(client.invalidate_query(&scope, &calls));
+						client.fetch_query(&scope, calls).await.unwrap_or_default()
+					}
+				},
+			)
+		});
 	chrome::Card(
 		753,
 		Fragment::new()
@@ -407,6 +451,7 @@ fn webhook(
 				false,
 				759,
 			))
+			.with(testable)
 			.with(chrome::Quiet(
 				l10n.apps_secret_rotate(),
 				move || panel.set(Panel::Confirm(Change::RotateSecret)),
@@ -568,20 +613,175 @@ fn deliveries(app_id: String) -> Element {
 		)
 }
 
+/// The event that a press of "Send a test" makes.
+const TEST_EVENT: &str = "webhook.test";
+
+/// How long the page waits for a test's result. The call itself ends after ten
+/// seconds, so then Verily is busy or the network is slow.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The last press of "Send a test" by its number, and what came of it. A late
+/// answer to an earlier press no longer matches, so it changes nothing.
+type LastTest = RwSignal<(u32, Test)>;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Test {
+	/// None was sent, or the App's address or secret has changed since.
+	Ready,
+	Waiting,
+	/// The call ended, well or not.
+	Settled(VerilyAppDeliveryRow),
+	/// There was no result in [`PATIENCE`].
+	Late,
+	/// Verily didn't send it.
+	Refused(&'static str),
+}
+
+fn last_test() -> LastTest {
+	remember("app_detail.test", || (0, Test::Ready))
+}
+
+/// The button that sends a test to the saved address, and what came of it.
+///
+/// `send` asks for one and answers with its id. `look` reads the App's calls.
+fn webhook_test<S, L>(
+	unsaved: bool,
+	last: LastTest,
+	send: impl Fn() -> S + Send + Sync + 'static,
+	look: impl Fn() -> L + Clone + Send + Sync + 'static,
+) -> Element
+where
+	S: Future<Output = Result<String, FnError>> + 'static,
+	L: Future<Output = Vec<VerilyAppDeliveryRow>> + 'static,
+{
+	let l10n = use_l10n();
+	let visit = crate::partner_visit_active();
+	let press = move || {
+		let (number, test) = last.get_untracked();
+		if test == Test::Waiting {
+			return;
+		}
+		let number = number.wrapping_add(1);
+		last.set((number, Test::Waiting));
+		// The page is still open, and nothing has replaced this press.
+		let waiting = move || {
+			visit.try_get_untracked() == Some(true)
+				&& last.try_get_untracked() == Some((number, Test::Waiting))
+		};
+		let (sent, look) = (send(), look.clone());
+		Executor::spawn_local(async move {
+			let result = async {
+				match sent.await {
+					Ok(id) => follow(&id, look, waiting).await,
+					Err(error) => Test::Refused(refusal(l10n, &error, l10n.error_generic())),
+				}
+			};
+			let result = patiently(result).await;
+			if waiting() {
+				last.set((number, result));
+			}
+		});
+	};
+	let test = last.get().1;
+	let button = if test == Test::Waiting {
+		chrome::Waiting(l10n.apps_test_send(), false)
+	} else {
+		chrome::Quiet(l10n.apps_test_send(), press, unsaved, 758)
+	};
+	let said = match test {
+		Test::Waiting => Some(chrome::Body(l10n.apps_test_waiting()).role(AriaRole::Status)),
+		_ if unsaved => Some(chrome::Muted(l10n.apps_test_unsaved())),
+		Test::Ready => None,
+		Test::Settled(row) => Some(match row.last_status_code {
+			Some(code) if row.status == "delivered" => {
+				chrome::Body(l10n.apps_test_delivered(code)).role(AriaRole::Status)
+			}
+			Some(code) if row.failure.is_none() => {
+				chrome::Body(l10n.apps_test_refused(code)).role(AriaRole::Alert)
+			}
+			_ => chrome::Body(outcome(&row, l10n)).role(AriaRole::Alert),
+		}),
+		Test::Late => Some(chrome::Body(l10n.apps_test_late()).role(AriaRole::Status)),
+		Test::Refused(why) => Some(chrome::Body(why).role(AriaRole::Alert)),
+	};
+	View()
+		.class("flex flex-col gap-2")
+		.child(button)
+		.children(said)
+}
+
+/// Looks at the App's calls until this one has ended, or nobody waits for it.
+async fn follow<L>(id: &str, look: impl Fn() -> L, waiting: impl Fn() -> bool) -> Test
+where
+	L: Future<Output = Vec<VerilyAppDeliveryRow>>,
+{
+	// Most servers answer at once, so the first looks come sooner.
+	for wait in [1, 1, 2, 2].into_iter().chain(std::iter::repeat(3)) {
+		if try_sleep(Duration::from_secs(wait)).await.is_err() || !waiting() {
+			break;
+		}
+		let ended = |row: &VerilyAppDeliveryRow| row.id == id && row.status != "pending";
+		if let Some(row) = look().await.into_iter().find(ended) {
+			return Test::Settled(row);
+		}
+	}
+	Test::Late
+}
+
+/// The result, or [`Test::Late`] when there's none in [`PATIENCE`].
+async fn patiently(result: impl Future<Output = Test>) -> Test {
+	let mut result = pin!(result);
+	let mut late = pin!(try_sleep(PATIENCE));
+	poll_fn(|context| match result.as_mut().poll(context) {
+		Poll::Pending => late.as_mut().poll(context).map(|_| Test::Late),
+		ended => ended,
+	})
+	.await
+}
+
+/// What came of a call that has ended, in plain words.
+fn outcome(row: &VerilyAppDeliveryRow, l10n: L10n) -> String {
+	let why = match (row.failure.as_deref(), row.last_status_code) {
+		(None, _) if row.status == "delivered" => l10n.apps_delivery_succeeded(),
+		(None, Some(code)) => return l10n.apps_delivery_refused(code),
+		// From before Verily kept the reason.
+		(None, None) => l10n.apps_delivery_no_answer(),
+		(Some("timeout"), _) => l10n.apps_delivery_timeout(),
+		(Some("connection_failed"), _) => l10n.apps_delivery_connection_failed(),
+		(Some("tls_failure"), _) => l10n.apps_delivery_tls_failure(),
+		(Some("host_not_public"), _) => l10n.apps_delivery_host_not_public(),
+		(Some("invalid_url"), _) => l10n.apps_delivery_invalid_url(),
+		(Some("no_secret"), _) => l10n.apps_delivery_no_secret(),
+		(Some("unavailable"), _) => l10n.apps_delivery_unavailable(),
+		(Some("withheld"), _) => l10n.apps_delivery_withheld(),
+		(Some(_), _) => l10n.apps_delivery_failed_other(),
+	};
+	why.to_owned()
+}
+
 #[component]
 fn DeliveryCard(row: VerilyAppDeliveryRow) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
-	let answer = match row.last_status_code {
-		Some(code) => l10n.apps_delivery_http(code),
-		None => l10n.apps_delivery_no_answer().to_owned(),
+	let name = match row.event_type.as_str() {
+		"attempt.verified" => l10n.apps_event_attempt_verified(),
+		"attempt.rejected" => l10n.apps_event_attempt_rejected(),
+		"payout.released" => l10n.apps_event_payout_released(),
+		"verification_request.completed" => l10n.apps_event_request_completed(),
+		TEST_EVENT => l10n.apps_event_test(),
+		_ => l10n.apps_event_other(),
 	};
-	let status = match row.status.as_str() {
-		"pending" => l10n.apps_event_status_pending(),
-		"delivering" => l10n.apps_event_status_delivering(),
-		"delivered" => l10n.apps_event_status_delivered(),
-		"failed" => l10n.apps_event_status_failed(),
-		_ => &row.status,
+	let under_way = row.status == "delivering" || (row.status == "pending" && row.attempts == 0);
+	// Nobody expects another call after a test or an event that was held back.
+	let final_call = row.event_type == TEST_EVENT || row.failure.as_deref() == Some("withheld");
+	let next = match row.status.as_str() {
+		_ if under_way => Some(l10n.apps_event_status_delivering().to_owned()),
+		"pending" => Some(l10n.apps_event_status_pending().to_owned()),
+		"delivered" => row
+			.last_status_code
+			.map(|code| l10n.apps_delivery_http(code)),
+		"failed" => (!final_call).then(|| l10n.apps_event_status_failed().to_owned()),
+		other => Some(other.to_owned()),
 	};
 	let due = row
 		.created_at_unix
@@ -589,23 +789,26 @@ fn DeliveryCard(row: VerilyAppDeliveryRow) -> Element {
 		.map(|at| availability::date(at, availability::now(), &l10n));
 	View()
 		.class("flex flex-col gap-2")
-		.child(chrome::Label(status.to_owned()))
+		.child(chrome::Label(name))
 		.children(due.map(chrome::Muted))
-		.child(chrome::Body(l10n.apps_delivery_event(&row.event_type)))
-		.child(chrome::Muted(answer))
+		.children((!under_way).then(|| chrome::Body(outcome(&row, l10n))))
+		.children(next.map(chrome::Muted))
+		.child(chrome::Muted(l10n.apps_delivery_event(&row.event_type)))
 		.child(WiredDivider::builder().seed(seed).theme(theme::PEN).build())
 }
 
 #[cfg(test)]
 mod tests {
+	use std::cell::RefCell;
 	use std::sync::Arc;
 	use std::sync::Mutex;
 
+	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::Finder;
 
 	use super::*;
-	use crate::partner_test::{Visit, button, credential_count, tester};
+	use crate::partner_test::{ButtonState, Visit, button, credential_count, tester};
 
 	fn app(active: bool) -> VerilyAppRow {
 		VerilyAppRow {
@@ -614,6 +817,7 @@ mod tests {
 			slug: "hiker".into(),
 			active,
 			webhook_url: None,
+			webhook_signed: true,
 			key_prefix: "vly_current".into(),
 			keys: vec![
 				VerilyAppKey {
@@ -688,15 +892,492 @@ mod tests {
 		assert!(ui.find_all(&Finder::text(URL)).is_empty());
 	}
 
+	fn call(event_type: &str, status: &str) -> VerilyAppDeliveryRow {
+		VerilyAppDeliveryRow {
+			id: "first".into(),
+			event_type: event_type.into(),
+			status: status.into(),
+			attempts: 1,
+			last_status_code: None,
+			failure: None,
+			created_at_unix: None,
+		}
+	}
+
+	fn answered(event_type: &str, status: &str, code: i64) -> VerilyAppDeliveryRow {
+		VerilyAppDeliveryRow {
+			last_status_code: Some(code),
+			..call(event_type, status)
+		}
+	}
+
+	fn unanswered(event_type: &str, status: &str, why: &str) -> VerilyAppDeliveryRow {
+		VerilyAppDeliveryRow {
+			failure: Some(why.into()),
+			..call(event_type, status)
+		}
+	}
+
+	/// Every line of a call's card, from the top down.
+	fn card(row: VerilyAppDeliveryRow) -> Vec<String> {
+		lines(&tester(move || DeliveryCard(row.clone())))
+	}
+
+	fn lines(ui: &leptoskit_testing::WidgetTester) -> Vec<String> {
+		let surface = ui.surface();
+		let mut found = Vec::new();
+		let mut left = Vec::from_iter(surface.root());
+		while let Some(id) = left.pop() {
+			found.extend(surface.props(id).text.as_deref().map(str::to_owned));
+			left.extend(surface.children(id).iter().rev());
+		}
+		found.retain(|text| !text.is_empty());
+		found
+	}
+
+	const WHY: [(&str, &str); 9] = [
+		("timeout", "Your server didn't answer within 10 seconds."),
+		(
+			"connection_failed",
+			"Verily couldn't connect to your server.",
+		),
+		(
+			"tls_failure",
+			"The secure connection to your server failed.",
+		),
+		(
+			"host_not_public",
+			"The address didn't lead to a public server.",
+		),
+		("invalid_url", "The webhook address isn't valid."),
+		(
+			"no_secret",
+			"There was no signing secret to sign the call with.",
+		),
+		(
+			"unavailable",
+			"Webhooks aren't available right now. This isn't a problem with your server.",
+		),
+		("other", "The call didn't go through."),
+		("a_code_of_tomorrow", "The call didn't go through."),
+	];
+
+	#[test]
+	fn a_failed_call_says_why_in_plain_words() {
+		let event = "Event: attempt.verified";
+		for (code, why) in WHY {
+			assert_eq!(
+				card(unanswered("attempt.verified", "pending", code)),
+				["Attempt verified", why, "Verily will try again.", event],
+				"{code}"
+			);
+		}
+		assert_eq!(
+			card(answered("attempt.verified", "failed", 503)),
+			[
+				"Attempt verified",
+				"Your server answered HTTP 503.",
+				"Verily stopped trying.",
+				event
+			]
+		);
+		assert_eq!(
+			card(answered("attempt.verified", "delivered", 204)),
+			[
+				"Attempt verified",
+				"Your server accepted it.",
+				"HTTP 204",
+				event
+			]
+		);
+		// A row from before the reasons were kept.
+		assert_eq!(
+			card(call("attempt.verified", "failed")),
+			[
+				"Attempt verified",
+				"no answer",
+				"Verily stopped trying.",
+				event
+			]
+		);
+	}
+
+	#[test]
+	fn an_event_that_verily_held_back_blames_nobody() {
+		let mut row = unanswered("attempt.verified", "failed", "withheld");
+		// Even after the App's server answered an earlier call with an error.
+		for code in [None, Some(503)] {
+			row.last_status_code = code;
+			assert_eq!(
+				card(row.clone()),
+				[
+					"Attempt verified",
+					"Verily held this event back. This isn't a problem with your server.",
+					"Event: attempt.verified",
+				]
+			);
+		}
+	}
+
+	#[test]
+	fn a_call_has_a_plain_name_and_its_exact_type() {
+		for (kind, name) in [
+			("attempt.verified", "Attempt verified"),
+			("attempt.rejected", "Attempt rejected"),
+			("payout.released", "Payout released"),
+			(
+				"verification_request.completed",
+				"Verification request finished",
+			),
+			("webhook.test", "Test call"),
+			("visit.done", "Webhook event"),
+		] {
+			let lines = card(answered(kind, "delivered", 200));
+			assert_eq!(lines[0], name);
+			assert_eq!(lines[3], format!("Event: {kind}"));
+		}
+		// Not called yet, so there's no answer to miss.
+		let mut row = call("webhook.test", "pending");
+		row.attempts = 0;
+		assert_eq!(
+			card(row),
+			["Test call", "Being delivered now.", "Event: webhook.test"]
+		);
+		// A test is never called again, and nobody expected it to be.
+		assert_eq!(
+			card(unanswered("webhook.test", "failed", "timeout")),
+			[
+				"Test call",
+				"Your server didn't answer within 10 seconds.",
+				"Event: webhook.test"
+			]
+		);
+	}
+
+	const SEND: &str = "Send a test";
+	const WAITING: &str = "Waiting for your server's answer…";
+
+	/// A server that a test tells what to say, and what the page asked of it.
+	#[derive(Clone, Default)]
+	struct Fake {
+		sent: Arc<Mutex<usize>>,
+		looks: Arc<Mutex<usize>>,
+		/// The answer to every press. Until there is one, it waits for ever.
+		accepts: Arc<Mutex<Option<Result<String, FnError>>>>,
+		calls: Arc<Mutex<Vec<VerilyAppDeliveryRow>>>,
+		/// Whether the page is still open, once it is.
+		visit: Arc<Mutex<Option<RwSignal<bool>>>>,
+	}
+
+	impl Fake {
+		fn accepting() -> Self {
+			let fake = Self::default();
+			fake.accept(Ok("first".into()));
+			fake
+		}
+
+		fn accept(&self, answer: Result<String, FnError>) {
+			*self.accepts.lock().unwrap() = Some(answer);
+		}
+
+		fn list(&self, calls: impl Into<Vec<VerilyAppDeliveryRow>>) {
+			*self.calls.lock().unwrap() = calls.into();
+		}
+
+		fn sent(&self) -> usize {
+			*self.sent.lock().unwrap()
+		}
+
+		fn looks(&self) -> usize {
+			*self.looks.lock().unwrap()
+		}
+
+		/// The part of the webhook card that sends tests, with an unsaved
+		/// address or not.
+		fn open(&self, unsaved: bool) -> leptoskit_testing::WidgetTester {
+			crate::test_runtime::set_clock(1_798_231_585_000);
+			let fake = self.clone();
+			tester(move || {
+				let (sending, looking) = (fake.clone(), fake.clone());
+				*fake.visit.lock().unwrap() = Some(crate::partner_visit_active());
+				webhook_test(
+					unsaved,
+					remember("test", || (0, Test::Ready)),
+					move || {
+						*sending.sent.lock().unwrap() += 1;
+						let answer = sending.accepts.lock().unwrap().clone();
+						async move {
+							match answer {
+								Some(answer) => answer,
+								None => std::future::pending().await,
+							}
+						}
+					},
+					move || {
+						*looking.looks.lock().unwrap() += 1;
+						std::future::ready(looking.calls.lock().unwrap().clone())
+					},
+				)
+			})
+		}
+	}
+
+	fn wait(ui: &mut leptoskit_testing::WidgetTester, seconds: u64) {
+		crate::test_runtime::advance(std::time::Duration::from_secs(seconds));
+		ui.pump();
+	}
+
+	fn says(ui: &leptoskit_testing::WidgetTester, role: AriaRole, text: &str) -> bool {
+		ui.find_all(&Finder::aria_role(role, text)).len() == 1
+	}
+
+	fn send_state(ui: &leptoskit_testing::WidgetTester) -> ButtonState {
+		ButtonState::of(&ui.find(&button(SEND)).unwrap())
+	}
+
+	#[test]
+	fn a_test_waits_and_then_says_what_came_of_it() {
+		let refused = "Your server answered HTTP 503. Verily needs an answer from 200 to 299.";
+		let mut results = vec![
+			(
+				answered("webhook.test", "delivered", 204),
+				AriaRole::Status,
+				"It works. Your server answered HTTP 204.",
+			),
+			(
+				answered("webhook.test", "failed", 503),
+				AriaRole::Alert,
+				refused,
+			),
+			(
+				unanswered("webhook.test", "failed", "withheld"),
+				AriaRole::Alert,
+				"Verily held this event back. This isn't a problem with your server.",
+			),
+		];
+		results.extend(WHY.map(|(code, why)| {
+			let row = unanswered("webhook.test", "failed", code);
+			(row, AriaRole::Alert, why)
+		}));
+		for (row, role, text) in results {
+			let server = Fake::accepting();
+			let mut ui = server.open(false);
+			assert_eq!(lines(&ui), [SEND]);
+			assert_eq!(send_state(&ui), ButtonState::Ready);
+
+			ui.tap(&button(SEND)).unwrap();
+			wait(&mut ui, 0);
+			assert_eq!(send_state(&ui), ButtonState::BUSY);
+			assert!(says(&ui, AriaRole::Status, WAITING));
+
+			// It isn't there yet, then it is on its way. Another test is over.
+			let mut other = row.clone();
+			other.id = "second".into();
+			let mut under_way = call("webhook.test", "pending");
+			under_way.attempts = 0;
+			server.list([other.clone(), under_way]);
+			wait(&mut ui, 1);
+			assert!(says(&ui, AriaRole::Status, WAITING));
+
+			server.list([other, row]);
+			wait(&mut ui, 1);
+			assert!(says(&ui, role, text), "{:?}", lines(&ui));
+			assert_eq!(lines(&ui), [SEND, text]);
+			assert_eq!(send_state(&ui), ButtonState::Ready);
+
+			// Nothing goes on looking once there's a result.
+			let looks = server.looks();
+			wait(&mut ui, 60);
+			assert_eq!((server.looks(), server.sent()), (looks, 1));
+			assert_eq!(lines(&ui), [SEND, text]);
+
+			// The next press starts over.
+			server.list([]);
+			ui.tap(&button(SEND)).unwrap();
+			assert_eq!(server.sent(), 2);
+			assert_eq!(lines(&ui), [SEND, WAITING]);
+		}
+	}
+
+	#[test]
+	fn two_presses_in_one_frame_send_one_test() {
+		let server = Fake::accepting();
+		let mut ui = server.open(false);
+		let press = |ui: &leptoskit_testing::WidgetTester, times| {
+			let frame = ui.find(&button(SEND)).unwrap().frame;
+			let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+			let target = ui.surface().hit_test(x, y).unwrap();
+			for _ in 0..times {
+				let press = leptoskit::native::NativeEvent::Press;
+				ui.surface().dispatch_event(target, &press);
+			}
+		};
+		press(&ui, 2);
+		assert_eq!(server.sent(), 1);
+		wait(&mut ui, 0);
+		press(&ui, 1);
+		assert_eq!(server.sent(), 1);
+	}
+
+	#[test]
+	fn a_test_without_a_result_stops_waiting_after_thirty_seconds() {
+		let late =
+			"This is taking longer than usual. The answer will show up under “Webhook calls”.";
+		// The call has no result, or not even the request has an answer.
+		for server in [Fake::accepting(), Fake::default()] {
+			let mut ui = server.open(false);
+			ui.tap(&button(SEND)).unwrap();
+			wait(&mut ui, 29);
+			assert_eq!(lines(&ui), [SEND, WAITING]);
+			wait(&mut ui, 2);
+			assert!(says(&ui, AriaRole::Status, late));
+			assert_eq!(send_state(&ui), ButtonState::Ready);
+			let looks = server.looks();
+			wait(&mut ui, 60);
+			assert_eq!(server.looks(), looks);
+		}
+	}
+
+	#[test]
+	fn leaving_the_page_ends_the_wait() {
+		let server = Fake::accepting();
+		let mut ui = server.open(false);
+		ui.tap(&button(SEND)).unwrap();
+		wait(&mut ui, 1);
+		assert_eq!(server.looks(), 1);
+		// What a page remembers outlives it, until the next page of an App.
+		server.visit.lock().unwrap().unwrap().set(false);
+		wait(&mut ui, 60);
+		assert_eq!(server.looks(), 1);
+	}
+
+	#[test]
+	fn a_refused_test_says_why() {
+		for (code, text) in [
+			(
+				"tooManyTests",
+				"You've sent 10 tests in 10 minutes. Try again in a few minutes.",
+			),
+			(
+				"safetyHold",
+				"We're reviewing this App for safety, so it gets no calls right now.",
+			),
+			(
+				"webhooksUnavailable",
+				"Webhooks aren't available right now. This isn't a problem with your server.",
+			),
+			("webhookMissing", "There was no webhook address to call."),
+			(
+				"webhookSecretMissing",
+				"There was no signing secret to sign the call with.",
+			),
+			(
+				"private diagnostic",
+				"Something went wrong. Try again in a moment.",
+			),
+		] {
+			let server = Fake::default();
+			server.accept(Err(FnError::Server(code.into())));
+			let mut ui = server.open(false);
+			ui.tap(&button(SEND)).unwrap();
+			wait(&mut ui, 0);
+			assert!(says(&ui, AriaRole::Alert, text), "{:?}", lines(&ui));
+			assert_eq!(send_state(&ui), ButtonState::Ready);
+			assert_eq!(server.looks(), 0);
+		}
+	}
+
+	#[test]
+	fn an_unsaved_address_is_not_tested() {
+		let server = Fake::accepting();
+		let mut ui = server.open(true);
+		let unsaved = "Save your changes first. A test goes to the saved address.";
+		assert_eq!(lines(&ui), [SEND, unsaved]);
+		assert_eq!(send_state(&ui), ButtonState::Disabled);
+		let _ = ui.tap(&button(SEND));
+		assert_eq!(server.sent(), 0);
+	}
+
+	thread_local! {
+		static LISTED: RefCell<Vec<VerilyAppRow>> = const { RefCell::new(Vec::new()) };
+	}
+
+	fn list_apps(client: &QueryClient) {
+		let apps = LISTED.with_borrow(Clone::clone);
+		client.set_query_data(&query_scope::<ListMyApps>(), ListMyApps {}.into(), apps);
+	}
+
+	/// The page of an App with this address.
+	fn page(webhook_url: Option<&'static str>, webhook_signed: bool, active: bool) -> Visit {
+		LISTED.set(vec![VerilyAppRow {
+			webhook_url: webhook_url.map(Into::into),
+			webhook_signed,
+			..app(active)
+		}]);
+		crate::test_runtime::set_clock(1_798_231_585_000);
+		let route = Route::AppDetail(AppDetail {
+			app: "first".into(),
+		});
+		Visit::open(route, list_apps)
+	}
+
+	#[test]
+	fn only_an_active_app_with_an_address_and_a_secret_offers_a_test() {
+		const URL: Option<&str> = Some("https://hiker.example/verily");
+		for (url, signed, active, offered) in [
+			(URL, true, true, 1),
+			(None, true, true, 0),
+			(URL, false, true, 0),
+			(URL, true, false, 0),
+		] {
+			let page = page(url, signed, active);
+			assert_eq!(page.state(SEND).len(), offered, "{url:?} {signed} {active}");
+		}
+	}
+
+	#[test]
+	fn the_page_tests_the_saved_address_only() {
+		const URL: &str = "https://hiker.example/verily";
+		let unsaved = "Save your changes first. A test goes to the saved address.";
+		let mut page = page(Some(URL), true, true);
+		page.write("Webhook address", 0, "https://hiker.example/other");
+		assert_eq!(page.state(SEND), [ButtonState::Disabled]);
+		assert_eq!(page.shows(unsaved), 1);
+		// The server trims it, so spaces are no change.
+		page.write("Webhook address", 0, " https://hiker.example/verily ");
+		assert_eq!(page.state(SEND), [ButtonState::Ready]);
+		assert_eq!(page.shows(unsaved), 0);
+
+		page.press(SEND, 0);
+		assert_eq!(page.state(SEND), [ButtonState::BUSY]);
+		assert_eq!(page.shows(WAITING), 1);
+		// A unit test has no server.
+		page.answer();
+		assert_eq!(page.shows(WAITING), 0);
+		assert_eq!(page.state(SEND), [ButtonState::Ready]);
+	}
+
+	#[test]
+	fn a_saved_change_forgets_the_test_before_it() {
+		const FAILED: &str = "Something went wrong. Try again in a moment.";
+		let mut page = page(Some("https://hiker.example/verily"), true, true);
+		page.press(SEND, 0);
+		page.press("Save changes", 0);
+		// A unit test has no server, so both fail, and so does reading the App.
+		wait(&mut page.ui, 60);
+		list_apps(&page.client);
+		page.answer();
+		assert_eq!(page.state(SEND), [ButtonState::Ready]);
+		assert_eq!(page.shows(WAITING), 0);
+		// Only the save says so. What came of the test was about what it changed.
+		assert_eq!(page.shows(FAILED), 1);
+	}
+
 	#[test]
 	fn each_call_says_when_it_was_due() {
 		let call = |created_at_unix| VerilyAppDeliveryRow {
-			id: "first".into(),
-			event_type: "visit.done".into(),
-			status: "delivered".into(),
-			attempts: 1,
-			last_status_code: Some(200),
 			created_at_unix,
+			..answered("visit.done", "delivered", 200)
 		};
 		crate::test_runtime::install();
 		crate::test_runtime::set_clock(1_798_231_585_000);

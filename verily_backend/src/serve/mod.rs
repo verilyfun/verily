@@ -108,6 +108,7 @@ pub use apps::revoke_app_key;
 pub use apps::revoke_app_link;
 pub use apps::rotate_app_key;
 pub use apps::rotate_app_webhook_secret;
+pub use apps::send_webhook_test;
 pub use apps::update_app;
 pub(crate) use apps::validate_link_grant;
 pub use attempts::begin_attempt;

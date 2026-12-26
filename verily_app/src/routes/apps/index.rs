@@ -349,6 +349,11 @@ pub(super) fn refusal(l10n: L10n, error: &FnError, otherwise: &'static str) -> &
 		"invalidWebhookUrl" => l10n.apps_webhook_invalid(),
 		"invalidRedirectUri" => l10n.apps_redirect_invalid(),
 		DUPLICATE_NAME => l10n.apps_name_taken(),
+		"safetyHold" => l10n.apps_test_held(),
+		"tooManyTests" => l10n.apps_test_limit(),
+		"webhookMissing" => l10n.apps_delivery_no_webhook(),
+		"webhookSecretMissing" => l10n.apps_delivery_no_secret(),
+		"webhooksUnavailable" => l10n.apps_delivery_unavailable(),
 		_ => otherwise,
 	}
 }
@@ -707,6 +712,7 @@ mod tests {
 						name: name.into(),
 						slug: slug_from_name(name),
 						webhook_url: None,
+						webhook_signed: true,
 						active: name == "Hiker",
 						key_prefix: String::new(),
 						keys: Vec::new(),
