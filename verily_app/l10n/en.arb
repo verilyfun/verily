@@ -1090,25 +1090,51 @@
   "@editorRewardBudgetIncomplete": {
     "description": "Shown before the budget can be computed."
   },
-  "editorRewardUnpaid": "After the last payout, people can still do this, but they won't be paid.",
+  "editorRewardUnpaid": "Once payouts run out or end, people can still do this, but they won't be paid.",
   "@editorRewardUnpaid": {
-    "description": "Under a reward's total, while the most completions are unlimited or more than the payouts. Don't promise that every payout is made: completions that earn nothing count towards the most completions too."
+    "description": "Under editorRewardEndsLabel, while both editorRewardUnpaidCount and editorRewardUnpaidDate apply. Don't promise that every payout is made: completions that earn nothing count towards the most completions too."
   },
-  "editorRewardStopAfter": "{count, plural, =1{Stop after 1 completion} other{Stop after {count} completions}}",
-  "@editorRewardStopAfter": {
-    "description": "Button under editorRewardUnpaid. It fills in editorMaxCompletionsLabel with the number of payouts.",
+  "editorRewardUnpaidCount": "After the last payout, people can still do this, but they won't be paid.",
+  "@editorRewardUnpaidCount": {
+    "description": "Under editorRewardEndsLabel, while the most completions are unlimited or more than the payouts."
+  },
+  "editorRewardUnpaidDate": "After payouts end, people can still do this, but they won't be paid.",
+  "@editorRewardUnpaidDate": {
+    "description": "Under editorRewardEndsLabel, while the action closes later than that date, or never."
+  },
+  "editorRewardStop": "Stop the action then",
+  "@editorRewardStop": {
+    "description": "Button after editorRewardUnpaid, editorRewardUnpaidCount or editorRewardUnpaidDate, which say when. It fills in editorMaxCompletionsLabel with the number of payouts, sets editorClosesLabel to the date in editorRewardEndsLabel, or both."
+  },
+  "editorCompletionsSet": "Most completions set to {count}.",
+  "@editorCompletionsSet": {
+    "description": "Shown by the save button after editorRewardStop. It names the field editorMaxCompletionsLabel.",
     "placeholders": {
       "count": {
         "type": "int"
       }
     }
   },
-  "editorCompletionsSet": "Most completions set to {count}.",
-  "@editorCompletionsSet": {
-    "description": "Shown by the save button after editorRewardStopAfter. It names the field editorMaxCompletionsLabel.",
+  "editorClosesSet": "Closing date set to {date}.",
+  "@editorClosesSet": {
+    "description": "Shown by the save button after editorRewardStop. It speaks of the field editorClosesLabel. date is actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "31 January 2027, 23:59 UTC"
+      }
+    }
+  },
+  "editorCompletionsAndClosesSet": "Most completions set to {count}. Closing date set to {date}.",
+  "@editorCompletionsAndClosesSet": {
+    "description": "Shown by the save button after editorRewardStop changed both: editorCompletionsSet and editorClosesSet after each other.",
     "placeholders": {
       "count": {
         "type": "int"
+      },
+      "date": {
+        "type": "String",
+        "example": "31 January 2027, 23:59 UTC"
       }
     }
   },

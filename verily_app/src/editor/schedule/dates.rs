@@ -5,7 +5,9 @@
 use std::time::Duration;
 
 use leptoskit::native::{Live, Role};
-use leptoskit::prelude::{DatePicker, Element, Get, RwSignal, Set, Text, TimePicker, Update, View};
+use leptoskit::prelude::{
+	DatePicker, Element, FocusRequest, Get, RwSignal, Set, Text, TimePicker, Update, View,
+};
 use verily_shared::Timestamp;
 
 use crate::availability;
@@ -225,8 +227,15 @@ impl Date {
 	}
 
 	/// The choices, the fields of a date of their own, and what the form
-	/// understood, or what's wrong instead. `closes` is the date it can follow.
-	pub fn field(self, closes: Option<Timestamp>, locked: bool, problems: Problems) -> Element {
+	/// understood, or what's wrong instead. `closes` is the date it can follow,
+	/// and `focus` moves the focus to the choices.
+	pub fn field(
+		self,
+		closes: Option<Timestamp>,
+		locked: bool,
+		problems: Problems,
+		focus: Option<FocusRequest>,
+	) -> Element {
 		let l10n = use_l10n();
 		let now = availability::now();
 		let chosen = self.chosen(closes, now);
@@ -251,6 +260,21 @@ impl Date {
 			.as_ref()
 			.map_or_else(|| format!("{}-means", self.id()), |error| error.id.clone());
 		let label = self.spot.label(&l10n);
+		let choices = View()
+			.class("w-full min-w-0 gap-3")
+			.role(Role::Group)
+			.aria_label(label)
+			.aria_described_by([words.clone()])
+			.enabled(!locked)
+			.child(View().class(theme::ROW).children(chips))
+			.children(
+				(chosen == Pick::Own)
+					.then(|| self.fields(&words, error.is_some(), locked, problems)),
+			);
+		let choices = match focus {
+			Some(focus) => choices.focus_on(focus),
+			None => choices,
+		};
 		View()
 			.class("w-full min-w-0 gap-2")
 			.child(
@@ -259,22 +283,7 @@ impl Date {
 					.class(format!("{} {}", theme::LABEL, theme::ink()))
 					.aria_hidden(true),
 			)
-			.child(
-				problems.choices(
-					self.spot,
-					View()
-						.class("w-full min-w-0 gap-3")
-						.role(Role::Group)
-						.aria_label(label)
-						.aria_described_by([words.clone()])
-						.enabled(!locked)
-						.child(View().class(theme::ROW).children(chips))
-						.children(
-							(chosen == Pick::Own)
-								.then(|| self.fields(&words, error.is_some(), locked, problems)),
-						),
-				),
-			)
+			.child(problems.choices(self.spot, choices))
 			.child(
 				View().aria_live(Live::Polite).children(
 					error
@@ -396,16 +405,16 @@ pub(in crate::editor) mod tests {
 	use crate::routes::EditAction;
 	use crate::test_runtime::set_clock;
 
-	const OPENS: &str = "Opens";
-	const CLOSES: &str = "Closes";
-	const ENDS: &str = "Payouts end";
-	const NOW: &str = "2026-12-26T09:30:00Z";
+	pub const OPENS: &str = "Opens";
+	pub const CLOSES: &str = "Closes";
+	pub const ENDS: &str = "Payouts end";
+	pub const NOW: &str = "2026-12-26T09:30:00Z";
 	const STRAIGHT_AWAY: &str = "Straight away";
-	const NO_END: &str = "No end date";
-	const AT_CLOSE: &str = "When it closes";
-	const WEEK: &str = "In a week";
-	const MONTH: &str = "In a month";
-	const OWN: &str = "Pick a date";
+	pub const NO_END: &str = "No end date";
+	pub const AT_CLOSE: &str = "When it closes";
+	pub const WEEK: &str = "In a week";
+	pub const MONTH: &str = "In a month";
+	pub const OWN: &str = "Pick a date";
 	const NEVER: &str = "It never closes.";
 	const UNFINISHED: &str = "Fill in the whole date, or choose something else above.";
 	const UNREADABLE: &str =
@@ -438,7 +447,7 @@ pub(in crate::editor) mod tests {
 	}
 
 	/// The choice that assistive technology reads as pressed.
-	fn chosen(screen: &Screen, date: &str) -> Vec<&'static str> {
+	pub fn chosen(screen: &Screen, date: &str) -> Vec<&'static str> {
 		offered(screen, date)
 			.into_iter()
 			.filter(|choice| {
@@ -479,14 +488,14 @@ pub(in crate::editor) mod tests {
 		screen.ui.pump();
 	}
 
-	fn enter_time(screen: &mut Screen, date: &str, text: &str) {
+	pub fn enter_time(screen: &mut Screen, date: &str, text: &str) {
 		screen.ui.enter_text(&time(date), text).unwrap();
 		screen.ui.pump();
 	}
 
 	/// What the form says it understood. It's on the page, right under the
 	/// choices, and it's what assistive technology reads for them.
-	fn said(screen: &Screen, date: &str) -> String {
+	pub fn said(screen: &Screen, date: &str) -> String {
 		let group = group(screen, date);
 		let said = group.props.aria().description.clone().unwrap();
 		let bottom = group.frame.y + group.frame.height;
@@ -506,7 +515,7 @@ pub(in crate::editor) mod tests {
 		said
 	}
 
-	fn at(text: &str) -> Timestamp {
+	pub fn at(text: &str) -> Timestamp {
 		text.parse().unwrap()
 	}
 
@@ -528,7 +537,7 @@ pub(in crate::editor) mod tests {
 	}
 
 	/// When it opens, closes and stops paying, as a save sends it.
-	fn saved(screen: &mut Screen) -> [Option<Timestamp>; 3] {
+	pub fn saved(screen: &mut Screen) -> [Option<Timestamp>; 3] {
 		server_answers::<SaveAction>(Ok(DraftSaved {
 			id: "river".into(),
 			revision: 1,
