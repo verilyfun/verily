@@ -51,6 +51,7 @@ use super::attempts::settle;
 use super::attempts::status_name;
 use super::attempts::status_of;
 use super::backend;
+use super::catalogue::is_full;
 use super::db;
 use super::me;
 use super::measurement::from_stored;
@@ -268,7 +269,7 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 		} else {
 			undecided_proof(cx.db(), &attempt).await?
 		};
-		let pays = pays(cx.db(), &attempt).await?;
+		let pays = pays(cx.db(), &action, &attempt).await?;
 		for (evidence, reason) in proofs {
 			let Some(requirement) = requirements
 				.iter()
@@ -305,7 +306,16 @@ pub async fn list_review_queue(cx: &rpc::QueryCx) -> rpc::Result<Vec<ReviewRow>>
 }
 
 /// What an attempt is paid, or would win when it verifies now.
-async fn pays(connection: &impl Read, attempt: &Attempt) -> rpc::Result<Option<String>> {
+async fn pays(
+	connection: &impl Read,
+	action: &ActionRow,
+	attempt: &Attempt,
+) -> rpc::Result<Option<String>> {
+	// Others took the last completion. A closing date takes nothing away:
+	// proof that came in time still wins.
+	if status_of(&attempt.status) != AttemptStatus::Verified && is_full(action) {
+		return Ok(None);
+	}
 	let Some(newest) = Evidence::query()
 		.filter(|row| row.attempt_id.eq(attempt.id))
 		.order_by(|row| row.submitted_at.desc())

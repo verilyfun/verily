@@ -1,6 +1,8 @@
 //! Creator timing and payout fields. Keep partial text while typing, then
 //! send complete instants and integers when the creator saves.
 
+pub(super) mod dates;
+
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
@@ -15,6 +17,7 @@ use verily_api::DraftSchedule;
 use verily_shared::RewardTermsDraft;
 use verily_shared::Timestamp;
 
+use self::dates::Date;
 use super::budget;
 use super::problems::Issue;
 use super::problems::Problem;
@@ -34,12 +37,12 @@ const MAX_WINS: i64 = RewardTermsDraft::MAX_WINS_PER_ACCOUNT;
 pub(super) struct Schedule {
 	recurrence: RwSignal<DraftRecurrence>,
 	zone: RwSignal<String>,
-	opens: RwSignal<String>,
-	closes: RwSignal<String>,
+	opens: Date,
+	closes: Date,
 	capacity: RwSignal<String>,
 	payouts: RwSignal<String>,
 	wins: RwSignal<String>,
-	expiry: RwSignal<String>,
+	expiry: Date,
 	delay: RwSignal<String>,
 	pub funding: RwSignal<DraftFunding>,
 	pub pending: RwSignal<bool>,
@@ -52,8 +55,8 @@ impl Schedule {
 		Self {
 			recurrence: remember(&format!("{key}.recurrence"), || defaults.recurrence),
 			zone: remember(&format!("{key}.zone"), || defaults.time_zone),
-			opens: remember(&format!("{key}.opens"), String::new),
-			closes: remember(&format!("{key}.closes"), String::new),
+			opens: Date::new(Spot::Opens, &format!("{key}.opens")),
+			closes: Date::new(Spot::Closes, &format!("{key}.closes")),
 			capacity: remember(&format!("{key}.capacity"), String::new),
 			payouts: remember(&format!("{key}.payouts"), || {
 				defaults.max_payouts.to_string()
@@ -61,13 +64,7 @@ impl Schedule {
 			wins: remember(&format!("{key}.wins"), || {
 				defaults.max_wins_per_account.to_string()
 			}),
-			expiry: remember(&format!("{key}.expiry"), || {
-				i64::try_from(now_ms() / 1000 + 30 * 86_400)
-					.ok()
-					.and_then(|seconds| Timestamp::from_timestamp(seconds, 0))
-					.map(|date| date.format("%Y-%m-%d").to_string())
-					.unwrap_or_default()
-			}),
+			expiry: Date::at_close(Spot::Ends, &format!("{key}.expiry")),
 			delay: remember(&format!("{key}.delay"), || "7".to_owned()),
 			funding: remember(&format!("{key}.funding"), DraftFunding::default),
 			pending: remember(&format!("{key}.funding_pending"), || false),
@@ -78,8 +75,8 @@ impl Schedule {
 	pub fn load(self, amount: String, schedule: DraftSchedule) {
 		self.recurrence.set(schedule.recurrence);
 		self.zone.set(schedule.time_zone.clone());
-		self.opens.set(display(schedule.opens_at.as_deref()));
-		self.closes.set(display(schedule.closes_at.as_deref()));
+		self.opens.load(schedule.opens_at.as_deref());
+		self.closes.load(schedule.closes_at.as_deref());
 		self.capacity.set(
 			schedule
 				.max_verified_completions
@@ -89,7 +86,10 @@ impl Schedule {
 		if !amount.is_empty() {
 			self.payouts.set(schedule.max_payouts.to_string());
 			self.wins.set(schedule.max_wins_per_account.to_string());
-			self.expiry.set(display(schedule.expires_at.as_deref()));
+			self.expiry.load(schedule.expires_at.as_deref());
+			if self.ends().is_ok_and(|end| end == self.closing()) {
+				self.expiry.follow_close();
+			}
 			self.delay.set(schedule.refund_delay_days.to_string());
 		}
 		self.funding.set(schedule.funding);
@@ -135,9 +135,19 @@ impl Schedule {
 		self.pending.get() || self.funding.get() != DraftFunding::Editable
 	}
 
+	fn closing(self) -> Option<Timestamp> {
+		self.closes.read(None).ok().flatten()
+	}
+
+	/// When payouts end: with the action, unless it never closes or the creator
+	/// chose another date.
+	fn ends(self) -> Result<Option<Timestamp>, Issue> {
+		self.expiry.read(self.closing())
+	}
+
 	/// Whether the reward would be over already, so that nobody can fund it.
 	pub fn has_ended(self) -> bool {
-		date(&self.expiry.get(), true).is_ok_and(|end| {
+		self.ends().is_ok_and(|end| {
 			end.is_some_and(|end| u64::try_from(end.timestamp_millis()).unwrap_or(0) <= now_ms())
 		})
 	}
@@ -172,13 +182,13 @@ impl Schedule {
 		} else if terms.time_zone.len() > 64 {
 			wrong(Spot::TimeZone, Issue::TimeZone);
 		}
-		let opens = date(&self.opens.get(), false);
-		let closes = date(&self.closes.get(), true);
-		if opens.is_err() {
-			wrong(Spot::Opens, Issue::Date);
+		let opens = self.opens.read(None);
+		let closes = self.closes.read(None);
+		if let Err(issue) = opens {
+			wrong(Spot::Opens, issue);
 		}
-		if closes.is_err() {
-			wrong(Spot::Closes, Issue::Date);
+		if let Err(issue) = closes {
+			wrong(Spot::Closes, issue);
 		}
 		let (opens, closes) = (opens.ok().flatten(), closes.ok().flatten());
 		if opens.zip(closes).is_some_and(|(start, end)| end <= start) {
@@ -207,10 +217,10 @@ impl Schedule {
 				Some(wins) => terms.max_wins_per_account = wins,
 				None => wrong(Spot::Wins, Issue::Wins { most }),
 			}
-			let expiry = date(&self.expiry.get(), true);
+			let expiry = self.ends();
 			terms.expires_at = expiry.ok().flatten().map(|at| at.to_rfc3339());
 			let issue = match expiry {
-				Err(()) => Some(Issue::Date),
+				Err(issue) => Some(issue),
 				Ok(None) => Some(Issue::Empty),
 				Ok(Some(expiry)) if saving => too_near_or_far(expiry),
 				Ok(Some(_)) => None,
@@ -274,9 +284,8 @@ impl Schedule {
 						.child(self.field(Spot::TimeZone, self.zone, problems))
 						.child(chrome::Muted(l10n.editor_time_zone_help()))
 				}))
-				.with(chrome::Muted(l10n.editor_schedule_dates()))
-				.with(self.field(Spot::Opens, self.opens, problems))
-				.with(self.field(Spot::Closes, self.closes, problems))
+				.with(self.opens.field(None, self.locked(), problems))
+				.with(self.closes.field(None, self.locked(), problems))
 				.with(self.field(Spot::Capacity, self.capacity, problems)),
 		)
 	}
@@ -289,7 +298,7 @@ impl Schedule {
 			.child(self.field(Spot::Payouts, self.payouts, problems))
 			.child(budget::line(amount, self.payouts()))
 			.child(self.field(Spot::Wins, self.wins, problems))
-			.child(self.field(Spot::Ends, self.expiry, problems))
+			.child(self.expiry.field(self.closing(), self.locked(), problems))
 			.child(self.field(Spot::Refund, self.delay, problems))
 			.child(chrome::Muted(l10n.editor_refund_range()))
 	}
@@ -318,31 +327,6 @@ fn positive(text: &str, max: i64) -> Option<i64> {
 		.parse::<i64>()
 		.ok()
 		.filter(|value| (1..=max).contains(value))
-}
-
-// Do not round an imported instant just because the creator edited another field.
-fn display(text: Option<&str>) -> String {
-	let Some(text) = text else {
-		return String::new();
-	};
-	text.parse::<Timestamp>().map_or_else(
-		|_| text.to_owned(),
-		|date| date.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
-	)
-}
-
-fn date(text: &str, end: bool) -> Result<Option<Timestamp>, ()> {
-	let text = text.trim();
-	if text.is_empty() {
-		return Ok(None);
-	}
-	let time = match text.len() {
-		10 if end => format!("{text}T23:59:00Z"),
-		10 => format!("{text}T00:00:00Z"),
-		16 => format!("{text}:00Z"),
-		_ => format!("{text}Z"),
-	};
-	time.parse().map(Some).map_err(|_| ())
 }
 
 #[cfg(test)]
@@ -422,18 +406,18 @@ mod tests {
 				let at = Timestamp::from_timestamp(at, 0).unwrap();
 				editor
 					.expiry
-					.set(at.format("%Y-%m-%d %H:%M:%S").to_string());
+					.set(&at.format("%Y-%m-%d %H:%M:%S").to_string());
 			};
 			assert_eq!(found(""), []);
 			assert_eq!(found("2.5"), []);
 
 			editor.zone.set("x".repeat(65));
-			editor.opens.set("soon".into());
-			editor.closes.set("2030-02-30".into());
+			editor.opens.set("soon");
+			editor.closes.set("2030-02-30");
 			editor.capacity.set("0".into());
 			editor.payouts.set("2049".into());
 			editor.wins.set("366".into());
-			editor.expiry.set(" ".into());
+			editor.expiry.set(" ");
 			editor.delay.set("2".into());
 			let timing = [
 				(Spot::TimeZone, Issue::TimeZone),
@@ -453,8 +437,8 @@ mod tests {
 			assert_eq!(found("two"), [&timing[..], &reward[..]].concat());
 
 			editor.zone.set("UTC".into());
-			editor.opens.set("2030-06-12".into());
-			editor.closes.set("2030-06-11".into());
+			editor.opens.set("2030-06-12");
+			editor.closes.set("2030-06-11");
 			editor.capacity.set(String::new());
 			editor.payouts.set("2048".into());
 			editor.wins.set("365".into());
@@ -473,7 +457,7 @@ mod tests {
 					(Spot::Refund, Issue::Refund),
 				]
 			);
-			editor.closes.set(String::new());
+			editor.closes.set("");
 			editor.delay.set("30".into());
 			ends_in(366 * 86_400);
 			assert_eq!(found("1000000"), [(Spot::Ends, Issue::EndsTooLate)]);
@@ -513,20 +497,6 @@ mod tests {
 			editor.suggest(Some(daily));
 			assert_eq!(editor.recurrence.get(), DraftRecurrence::Once);
 		});
-	}
-
-	#[test]
-	fn date_fields_allow_clearing_and_keep_exact_instants() {
-		assert_eq!(date("", false), Ok(None));
-		assert_eq!(date("2030-06-12", false), date("2030-06-12 00:00", false));
-		assert_eq!(date("2030-06-12", true), date("2030-06-12 23:59", false));
-		let instant = "2030-06-12T18:12:34.567891+03:00";
-		assert_eq!(
-			date(&display(Some(instant)), false),
-			Ok(Some(instant.parse().unwrap()))
-		);
-		assert!(date("2030-02-30", false).is_err());
-		assert!(date("2030-12-01 25:00", true).is_err());
 	}
 
 	#[test]

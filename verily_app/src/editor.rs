@@ -1034,13 +1034,10 @@ mod tests {
 			l.editor_proof_instructions_label(),
 			l.editor_verifier_prompt_label(),
 			l.editor_time_zone_label(),
-			l.editor_opens_label(),
-			l.editor_closes_label(),
 			l.editor_max_completions_label(),
 			l.editor_reward_amount_label(),
 			l.editor_reward_max_payouts_label(),
 			l.editor_reward_max_wins_label(),
-			l.editor_reward_ends_label(),
 			l.editor_reward_refund_semantic(),
 		] {
 			// The optional prompt also has a starter button with the same name.

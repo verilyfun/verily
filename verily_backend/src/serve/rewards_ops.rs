@@ -134,7 +134,8 @@ pub async fn confirm_reward_funding(
 /// again returns the transaction again while the escrow still runs, for a
 /// creator who did not sign the first one, and never moves the stored window.
 /// Once the escrow has ended there is nothing left to sign: `poolEnded`. A draft
-/// gets that too, whatever its escrow is.
+/// gets that too, whatever its escrow is. A funded reward whose escrow is gone is
+/// `escrowClosed`, and `confirm_reward_close` records it.
 pub async fn end_reward_early(
 	cx: &rpc::MutationCx,
 	action_id: String,

@@ -12,10 +12,12 @@ use chrono::{DateTime, Duration, Utc};
 use leptoskit_db::Db;
 use leptoskit_db::Id;
 use leptoskit_db::PoolOptions;
+use leptoskit_db::Tx;
 use leptoskit_db::testing;
 use solana_kit_associated_token_account::TOKEN_PROGRAM;
 use solana_kit_core::Address;
 use solana_kit_core::crypto::Keypair;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 use verily_rewards::chain::associated_token_address;
 use verily_rewards::config::DEVNET_USDC_MINT;
@@ -278,37 +280,6 @@ async fn shared_file_database() -> Db {
 		.await
 		.expect("the tables create cleanly");
 	db
-}
-
-/// A throwaway Postgres database named by `VERILY_TEST_POSTGRES_URL`.
-///
-/// Postgres is the production dialect and the only one with real row locks.
-/// The SQLite tests serialize on the database's single write lock, so they
-/// cannot show that a reservation waits for the pool row itself. The URL must
-/// name a database whose name contains `test`: the test replaces its `public`,
-/// `live`, and `rpc` schemas. Without the variable the Postgres tests are
-/// skipped.
-async fn postgres() -> Option<Db> {
-	let Ok(url) = std::env::var("VERILY_TEST_POSTGRES_URL") else {
-		eprintln!("VERILY_TEST_POSTGRES_URL is unset: skipping the Postgres reservation tests");
-		return None;
-	};
-	let database = url
-		.rsplit('/')
-		.next()
-		.and_then(|name| name.split(['?', '#']).next());
-	assert!(
-		database.is_some_and(|name| name.contains("test")),
-		"VERILY_TEST_POSTGRES_URL must name a throwaway test database"
-	);
-	let db = Db::connect(&url).await.expect("the test database connects");
-	db.run_script("DROP SCHEMA IF EXISTS public, live, rpc CASCADE; CREATE SCHEMA public")
-		.await
-		.expect("the test database resets");
-	testing::create_tables(&db)
-		.await
-		.expect("the tables create cleanly");
-	Some(db)
 }
 
 #[tokio::test]
@@ -1263,110 +1234,176 @@ async fn ended_on_chain(db: &Db, rewards: &Rewards, pool: &Funded) -> DateTime<U
 	end
 }
 
-/// Looks at the chain while `transaction` holds the pool, and commits it.
-async fn look_after(db: &Db, rewards: &Rewards, transaction: leptoskit_db::Tx) {
+/// When another operation commits, seen from a look at the same pool.
+#[derive(Clone, Copy, Debug)]
+enum Commits {
+	/// The look waits for the pool, and reads the chain and the row afterwards.
+	BeforeTheRead,
+	/// The look has the chain's answer, and has stored nothing yet.
+	AfterTheRead,
+}
+
+const COMMITS: [Commits; 2] = [Commits::BeforeTheRead, Commits::AfterTheRead];
+
+/// Looks at the chain, and runs `operation` in a transaction of its own that
+/// commits when `commits` says.
+async fn look_around<T>(
+	db: &Db,
+	rewards: &Rewards,
+	commits: Commits,
+	operation: impl AsyncFnOnce(&Tx) -> T,
+) -> T {
 	let look = watch_escrows(db, rewards);
 	tokio::pin!(look);
-	assert!(
-		tokio::time::timeout(StdDuration::from_millis(200), &mut look)
-			.await
-			.is_err(),
-		"the look waits while another operation holds the pool"
-	);
+	let (answer, answered) = oneshot::channel();
+	if matches!(commits, Commits::AfterTheRead) {
+		let Gateway::Planted(chain) = &rewards.gateway else {
+			panic!("the test gateway is planted");
+		};
+		let (read, has_read) = oneshot::channel();
+		chain.before_next_answer(async move {
+			read.send(()).expect("the test waits for the read");
+			answered.await.expect("the operation commits");
+		});
+		tokio::select! {
+			_ = &mut look => panic!("the look is over before anything else happened"),
+			read = has_read => read.expect("the look reads the chain"),
+		}
+	}
+	let transaction = db.begin().await.expect("the operation's transaction");
+	let done = operation(&transaction).await;
+	if matches!(commits, Commits::BeforeTheRead) {
+		assert!(
+			tokio::time::timeout(StdDuration::from_millis(200), &mut look)
+				.await
+				.is_err(),
+			"the look waits while another operation holds the pool"
+		);
+	}
 	transaction.commit().await.expect("the operation commits");
+	// Nobody waits for this if the look hasn't read the chain.
+	let _ = answer.send(());
 	assert_eq!(look.await.expect("the look"), 1);
+	done
 }
 
 /// An end found on chain keeps the index a reservation takes meanwhile.
 async fn an_end_on_chain_waits_for_the_reservation(db: Db) {
-	let rewards = rewards();
-	let pool = funded(&db, 4, 4).await;
-	let end = ended_on_chain(&db, &rewards, &pool).await;
-	only_due(&db, &pool).await;
-	let transaction = db.begin().await.expect("the reservation's transaction");
-	reserve_payout(
-		&transaction,
-		&rewards,
-		pool.chain_pool_id,
-		Uuid::new_v4(),
-		Uuid::new_v4(),
-		Utc::now(),
-	)
-	.await
-	.expect("the reservation");
-	look_after(&db, &rewards, transaction).await;
-	let row = pool_row(&db, pool.pool_id).await;
-	assert_eq!((row.status.as_str(), row.payouts_reserved), ("ended", 1));
-	assert_eq!(row.expires_at, end);
-	assert_eq!(payouts(&db, pool.pool_id).await[0].status, "awaitingWallet");
+	for commits in COMMITS {
+		let rewards = rewards();
+		let pool = funded(&db, 4, 4).await;
+		let end = ended_on_chain(&db, &rewards, &pool).await;
+		only_due(&db, &pool).await;
+		look_around(&db, &rewards, commits, async |tx| {
+			reserve_payout(
+				tx,
+				&rewards,
+				pool.chain_pool_id,
+				Uuid::new_v4(),
+				Uuid::new_v4(),
+				Utc::now(),
+			)
+			.await
+			.expect("the reservation");
+		})
+		.await;
+		let row = pool_row(&db, pool.pool_id).await;
+		assert_eq!(
+			(row.status.as_str(), row.payouts_reserved),
+			("ended", 1),
+			"{commits:?}"
+		);
+		assert_eq!(row.expires_at, end);
+		assert_eq!(payouts(&db, pool.pool_id).await[0].status, "awaitingWallet");
+	}
 }
 
 /// The creator ends or closes the reward in the app while the server looks.
 /// What the app stored stays.
 async fn a_look_leaves_what_the_creator_did_meanwhile(db: Db) {
-	let rewards = rewards();
-	let pool = funded(&db, 4, 4).await;
-	ended_on_chain(&db, &rewards, &pool).await;
-	only_due(&db, &pool).await;
-	let transaction = db.begin().await.expect("the end's transaction");
-	let plan = end_early(&transaction, &rewards, pool.creator, pool.action)
-		.await
-		.expect("the end");
-	look_after(&db, &rewards, transaction).await;
-	let row = pool_row(&db, pool.pool_id).await;
-	assert_eq!(row.status, "ended");
-	assert_eq!(
-		row.expires_at.timestamp_micros(),
-		plan.expires_at.timestamp_micros()
-	);
+	for commits in COMMITS {
+		let rewards = rewards();
+		let pool = funded(&db, 4, 4).await;
+		let running = pool_row(&db, pool.pool_id).await;
+		let end = ended_on_chain(&db, &rewards, &pool).await;
+		only_due(&db, &pool).await;
+		let plan = look_around(&db, &rewards, commits, async |tx| {
+			// A node that is behind answers the app, so it stores another end than
+			// the one the look has found.
+			open_on_chain(&rewards, &running);
+			let plan = end_early(tx, &rewards, pool.creator, pool.action)
+				.await
+				.expect("the end");
+			ended_on_chain(&db, &rewards, &pool).await;
+			plan
+		})
+		.await;
+		assert!(plan.expires_at > end);
+		let row = pool_row(&db, pool.pool_id).await;
+		assert_eq!(row.status, "ended");
+		assert_eq!(
+			row.expires_at.timestamp_micros(),
+			plan.expires_at.timestamp_micros(),
+			"{commits:?}"
+		);
 
-	let rewards = self::rewards();
-	closed_on_chain(&rewards);
-	let pool = funded(&db, 4, 4).await;
-	reserve(&db, &rewards, &pool, Uuid::new_v4(), Uuid::new_v4())
-		.await
-		.expect("the reservation");
-	only_due(&db, &pool).await;
-	let transaction = db.begin().await.expect("the close's transaction");
-	confirm_close(&transaction, &rewards, pool.creator, pool.action)
-		.await
-		.expect("the close");
-	let closed = RewardPoolRow::get(&transaction, pool.pool_id)
-		.await
-		.expect("the closed pool");
-	look_after(&db, &rewards, transaction).await;
-	let mut row = pool_row(&db, pool.pool_id).await;
-	assert_eq!(row.status, "closed");
-	row.chain_looked_at = None;
-	assert!(row == closed, "the close is kept whole");
-	assert_eq!(payouts(&db, pool.pool_id).await[0].status, "expired");
+		let rewards = self::rewards();
+		closed_on_chain(&rewards);
+		let pool = funded(&db, 4, 4).await;
+		reserve(&db, &rewards, &pool, Uuid::new_v4(), Uuid::new_v4())
+			.await
+			.expect("the reservation");
+		only_due(&db, &pool).await;
+		let mut closed = look_around(&db, &rewards, commits, async |tx| {
+			confirm_close(tx, &rewards, pool.creator, pool.action)
+				.await
+				.expect("the close");
+			RewardPoolRow::get(tx, pool.pool_id)
+				.await
+				.expect("the closed pool")
+		})
+		.await;
+		let mut row = pool_row(&db, pool.pool_id).await;
+		assert_eq!(row.status, "closed", "{commits:?}");
+		row.chain_looked_at = None;
+		closed.chain_looked_at = None;
+		assert!(row == closed, "the close is kept whole");
+		assert_eq!(payouts(&db, pool.pool_id).await[0].status, "expired");
+	}
 }
 
 /// The creator's app and the server find the same funding. The app's answer and
 /// what was reserved since stay.
 async fn a_look_keeps_the_funding_the_app_confirmed(db: Db) {
-	let rewards = rewards();
-	let pool = unfunded(&db, "awaitingFunding").await;
-	open_on_chain(&rewards, &pool_row(&db, pool.pool_id).await);
-	only_due(&db, &pool).await;
-	let transaction = db.begin().await.expect("the app's transaction");
-	confirm_funding(&transaction, &rewards, pool.creator, pool.action, "app")
-		.await
-		.expect("the app's check");
-	reserve_payout(
-		&transaction,
-		&rewards,
-		pool.chain_pool_id,
-		Uuid::new_v4(),
-		Uuid::new_v4(),
-		Utc::now(),
-	)
-	.await
-	.expect("the reservation");
-	look_after(&db, &rewards, transaction).await;
-	let row = pool_row(&db, pool.pool_id).await;
-	assert_eq!((row.status.as_str(), row.payouts_reserved), ("funded", 1));
-	assert_eq!(row.funding_signature.as_deref(), Some("app"));
+	for commits in COMMITS {
+		let rewards = rewards();
+		let pool = unfunded(&db, "awaitingFunding").await;
+		open_on_chain(&rewards, &pool_row(&db, pool.pool_id).await);
+		only_due(&db, &pool).await;
+		look_around(&db, &rewards, commits, async |tx| {
+			confirm_funding(tx, &rewards, pool.creator, pool.action, "app")
+				.await
+				.expect("the app's check");
+			reserve_payout(
+				tx,
+				&rewards,
+				pool.chain_pool_id,
+				Uuid::new_v4(),
+				Uuid::new_v4(),
+				Utc::now(),
+			)
+			.await
+			.expect("the reservation");
+		})
+		.await;
+		let row = pool_row(&db, pool.pool_id).await;
+		assert_eq!(
+			(row.status.as_str(), row.payouts_reserved),
+			("funded", 1),
+			"{commits:?}"
+		);
+		assert_eq!(row.funding_signature.as_deref(), Some("app"));
+	}
 }
 
 /// Two servers look at once.
@@ -1513,6 +1550,106 @@ async fn a_run_stops_when_the_chain_stops_answering() {
 	assert_eq!((looked_at(&db, &ids).await, ended().await), (5, 4));
 }
 
+/// The creator ended the escrow with their own wallet, and then ends the reward
+/// in the app before the server has looked. The escrow's end counts, also when
+/// the stored one is later by less than the second the chain leaves out.
+#[tokio::test]
+async fn an_end_in_the_app_is_never_later_than_the_escrows_own() {
+	let db = testing::sqlite().await;
+	let rewards = rewards();
+	for later in [Duration::days(2), Duration::milliseconds(999)] {
+		let pool = funded(&db, 4, 4).await;
+		let end = ended_on_chain(&db, &rewards, &pool).await;
+		let refund = end + Duration::days(3);
+		set_dates(&db, &pool, "funded", end + later, refund + later).await;
+
+		let plan = end_early(&db, &rewards, pool.creator, pool.action)
+			.await
+			.expect("the end");
+		let row = pool_row(&db, pool.pool_id).await;
+		assert_eq!(row.status, "ended");
+		assert_eq!((row.expires_at, row.refund_after), (end, refund));
+		assert_eq!((plan.expires_at, plan.refund_after), (end, refund));
+
+		// It has ended there, so there is nothing to ask for again.
+		assert!(matches!(
+			end_early(&db, &rewards, pool.creator, pool.action).await,
+			Err(RewardsError::Reward(RewardProblem::PoolEnded))
+		));
+		assert!(pool_row(&db, pool.pool_id).await == row);
+
+		// Proof from between the two ends earns nothing.
+		let proof = async |received_at| {
+			let (attempt, account) = (Uuid::new_v4(), Uuid::new_v4());
+			reserve_at(&db, &rewards, &pool, attempt, account, received_at).await
+		};
+		proof(end).await.expect("proof that arrived in time");
+		assert!(matches!(
+			proof(end + Duration::milliseconds(1)).await,
+			Err(RewardsError::Reward(RewardProblem::PoolEnded))
+		));
+	}
+}
+
+/// What a test plants for a stored pool.
+type OnChain = fn(&Rewards, RewardPoolRow);
+
+/// Only the creator decides that their reward ends. An answer that doesn't say
+/// when the escrow ended, or that it hasn't, ends it now.
+#[tokio::test]
+async fn an_answer_that_is_not_certain_does_not_stop_an_end() {
+	let cases: [(&str, OnChain); 4] = [
+		("it still runs", |rewards, row| open_on_chain(rewards, &row)),
+		("it is missing, too early for a close", |_, _| {}),
+		("it ended, with other terms", |rewards, mut row| {
+			row.expires_at -= Duration::days(3);
+			row.amount_per_payout += 1;
+			open_on_chain(rewards, &row);
+		}),
+		("it ends later than it can", |rewards, mut row| {
+			row.expires_at += Duration::seconds(1);
+			open_on_chain(rewards, &row);
+		}),
+	];
+	let db = testing::sqlite().await;
+	for (what, on_chain) in cases {
+		let rewards = rewards();
+		let pool = funded(&db, 4, 4).await;
+		on_chain(&rewards, pool_row(&db, pool.pool_id).await);
+		let asked = Utc::now().timestamp_millis();
+		let plan = end_early(&db, &rewards, pool.creator, pool.action)
+			.await
+			.expect(what);
+		let answered = Utc::now().timestamp_millis();
+		let row = pool_row(&db, pool.pool_id).await;
+		assert_eq!(row.status, "ended", "{what}");
+		let end = row.expires_at.timestamp_millis();
+		assert!((asked..=answered).contains(&end), "{what}");
+		assert_eq!(row.refund_after - row.expires_at, Duration::days(3));
+		assert_eq!(plan.expires_at.timestamp_millis(), end, "{what}");
+	}
+}
+
+/// The creator closed the escrow, so there is nothing to sign. The refusal
+/// stores nothing, and the close can still be confirmed.
+#[tokio::test]
+async fn an_escrow_that_is_gone_is_closed_and_not_ended() {
+	let db = testing::sqlite().await;
+	let rewards = rewards();
+	closed_on_chain(&rewards);
+	let pool = funded(&db, 4, 4).await;
+	let before = pool_row(&db, pool.pool_id).await;
+	assert!(matches!(
+		end_early(&db, &rewards, pool.creator, pool.action).await,
+		Err(RewardsError::Reward(RewardProblem::EscrowClosed))
+	));
+	assert!(pool_row(&db, pool.pool_id).await == before);
+	let closed = confirm_close(&db, &rewards, pool.creator, pool.action)
+		.await
+		.expect("the close");
+	assert_eq!(closed.status, RewardPoolStatus::Closed);
+}
+
 #[tokio::test]
 async fn separate_sqlite_connections_take_one_index_each() {
 	let db = shared_file_database().await;
@@ -1536,11 +1673,18 @@ async fn separate_sqlite_connections_take_one_index_each() {
 	the_account_cap_holds_under_contention(db).await;
 }
 
+/// Postgres is the production dialect and the only one with real row locks. The
+/// SQLite test serializes on the database's single write lock, so it can't show
+/// that a reservation waits for the pool row itself.
 #[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_payout_races_test database"]
 async fn separate_postgres_connections_lock_the_pool_row() {
-	let Some(db) = postgres().await else {
-		return;
-	};
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	assert!(url.ends_with("/verily_payout_races_test"));
+	let db = Db::connect(&url).await.expect("the test database connects");
+	testing::create_tables(&db)
+		.await
+		.expect("the tables create cleanly");
 	linking_waits_for_the_uncommitted_reservation(&db).await;
 	direct_calls_take_one_index_each(db.clone()).await;
 	direct_retries_share_one_index(db.clone()).await;

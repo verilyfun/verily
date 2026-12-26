@@ -195,6 +195,16 @@ async fn a_refused_attempt_says_why_on_every_screen() {
 	assert_eq!(listed, [mine]);
 }
 
+/// A time zone whose day began about twelve hours ago, so it ends during no
+/// test.
+fn midday_zone() -> String {
+	match i64::from(chrono::Timelike::hour(&Utc::now())) - 12 {
+		0 => "UTC".into(),
+		ahead if ahead > 0 => format!("Etc/GMT+{ahead}"),
+		behind => format!("Etc/GMT-{}", -behind),
+	}
+}
+
 #[tokio::test]
 async fn a_daily_action_says_when_it_can_be_done_again() {
 	let world = world().await;
@@ -202,13 +212,7 @@ async fn a_daily_action_says_when_it_can_be_done_again() {
 	let action = live(&world, vec![ProofKind::Presence], DraftRecurrence::Daily).await;
 	let sys = world.db.system("set an action's time zone in a test");
 	let mut row = ActionRow::query().one(&sys).await.unwrap();
-	// The day there began about twelve hours ago, so it ends during no test.
-	let hours = i64::from(chrono::Timelike::hour(&Utc::now())) - 12;
-	row.time_zone = match hours {
-		0 => "UTC".into(),
-		ahead if ahead > 0 => format!("Etc/GMT+{ahead}"),
-		behind => format!("Etc/GMT-{}", -behind),
-	};
+	row.time_zone = midday_zone();
 	row.save(&sys).await.unwrap();
 
 	let place = page(&world, &ada, &action).await.proofs[0].id.clone();
@@ -249,6 +253,39 @@ async fn a_daily_action_says_when_it_can_be_done_again() {
 	let last = page(&world, &ada, &action).await;
 	assert_eq!(last.again_at, None);
 	assert!(last.mine.is_some());
+}
+
+#[tokio::test]
+async fn a_daily_action_has_no_next_time_while_it_is_full_or_paused() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let moe = world.person("moe@example.com").await;
+	let action = live(&world, vec![ProofKind::Presence], DraftRecurrence::Daily).await;
+	let sys = world.db.system("limit an action in a test");
+	let mut row = ActionRow::query().one(&sys).await.unwrap();
+	row.max_verified_completions = Some(2);
+	row.time_zone = midday_zone();
+	row.save(&sys).await.unwrap();
+
+	let place = page(&world, &ada, &action).await.proofs[0].id.clone();
+	for (who, again) in [(&ada, true), (&moe, false)] {
+		let attempt = begin(&world, who, &action).await;
+		check_in(&world, who, &attempt, &place, LONDON).await;
+		let outcome = complete(&world, who, &attempt).await;
+		assert_eq!(outcome.status, AttemptStatus::Verified);
+		let done = page(&world, &ada, &action).await;
+		assert!(done.mine.is_some());
+		assert_eq!(done.again_at.is_some(), again);
+	}
+
+	let mut row = ActionRow::query().one(&sys).await.unwrap();
+	row.max_verified_completions = None;
+	for (status, again) in [("active", true), ("paused", false)] {
+		row.status = status.into();
+		row.save(&sys).await.unwrap();
+		let done = page(&world, &ada, &action).await;
+		assert_eq!(done.again_at.is_some(), again, "{status}");
+	}
 }
 
 /// Whether Me offers to carry on, which has to match what Start does.
