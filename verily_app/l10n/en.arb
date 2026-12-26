@@ -921,13 +921,13 @@
   "@editorTimeZoneInvalid": {
     "description": "Validation for the time zone. editorTimeZoneHelp is still shown under it."
   },
-  "editorScheduleDates": "Use YYYY-MM-DD or YYYY-MM-DD HH:MM in UTC. Dates alone open at midnight and end at 23:59. Leave either date blank for no limit.",
-  "@editorScheduleDates": {
-    "description": "How to enter the optional action window in UTC."
-  },
-  "editorDateInvalid": "That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.",
+  "editorDateInvalid": "That isn't a date we can read. Use YYYY-MM-DD, and HH:MM for the time.",
   "@editorDateInvalid": {
-    "description": "Validation for one date field."
+    "description": "Validation for a date with its own day and time fields. It covers both of them."
+  },
+  "editorDateUnfinished": "Fill in the whole date, or choose something else above.",
+  "@editorDateUnfinished": {
+    "description": "Under the day and time fields of a date while the day is blank or only partly filled in. The choices above are editorDateWeek and so on."
   },
   "editorOpensLabel": "Opens",
   "@editorOpensLabel": {
@@ -937,16 +937,65 @@
   "@editorClosesLabel": {
     "description": "Label of the closing date."
   },
-  "editorDateAnyTime": "Any time",
-  "@editorDateAnyTime": {
-    "description": "Shown when no date is set."
+  "editorOpensNow": "Straight away",
+  "@editorOpensNow": {
+    "description": "Choice under editorOpensLabel: no opening date."
   },
-  "editorDateClear": "Clear {label}",
-  "@editorDateClear": {
-    "description": "Accessible label of the button that clears a date.",
+  "editorOpensNowMeans": "It opens as soon as you publish it.",
+  "@editorOpensNowMeans": {
+    "description": "What editorOpensNow means, under the choices."
+  },
+  "editorClosesNever": "No end date",
+  "@editorClosesNever": {
+    "description": "Choice under editorClosesLabel: no closing date."
+  },
+  "editorClosesNeverMeans": "It never closes.",
+  "@editorClosesNeverMeans": {
+    "description": "What editorClosesNever means, under the choices."
+  },
+  "editorEndsAtClose": "When it closes",
+  "@editorEndsAtClose": {
+    "description": "Choice under editorRewardEndsLabel: payouts end when the action closes."
+  },
+  "editorDateWeek": "In a week",
+  "@editorDateWeek": {
+    "description": "Choice for a date: the end of the day a week from today."
+  },
+  "editorDateMonth": "In a month",
+  "@editorDateMonth": {
+    "description": "Choice for a date: the end of this day next month."
+  },
+  "editorDateOwn": "Pick a date",
+  "@editorDateOwn": {
+    "description": "Choice for a date: opens fields for any day and time."
+  },
+  "editorDateDay": "Date",
+  "@editorDateDay": {
+    "description": "Label of the day field of a date. Assistive technology reads the date's name, such as Closes, before it."
+  },
+  "editorDateTime": "Time (optional)",
+  "@editorDateTime": {
+    "description": "Label of the time field of a date, beside editorDateDay."
+  },
+  "editorDateMeans": "{weekday, select, 1{Monday} 2{Tuesday} 3{Wednesday} 4{Thursday} 5{Friday} 6{Saturday} other{Sunday}} {date}, {when, select, past{in the past} other{{days, plural, =0{today} =1{tomorrow} other{in {days} days}}}}",
+  "@editorDateMeans": {
+    "description": "Under a date, what the form understood. weekday is 1 for Monday to 7. date is actionDateTime. when is past or ahead, and days counts calendar days in UTC.",
     "placeholders": {
-      "label": {
-        "type": "String"
+      "weekday": {
+        "type": "String",
+        "example": "7"
+      },
+      "date": {
+        "type": "String",
+        "example": "31 January 2027, 23:59 UTC"
+      },
+      "when": {
+        "type": "String",
+        "example": "ahead"
+      },
+      "days": {
+        "type": "int",
+        "example": "36"
       }
     }
   },
@@ -986,7 +1035,7 @@
   "@editorRewardMaxWinsLabel": {
     "description": "Label of the per-person limit field."
   },
-  "editorRewardEndsLabel": "Payouts end (UTC)",
+  "editorRewardEndsLabel": "Payouts end",
   "@editorRewardEndsLabel": {
     "description": "Label of the reward end date."
   },

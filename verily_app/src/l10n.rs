@@ -2687,6 +2687,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Closes`
 	fn editor_closes_label(&self) -> &'static str;
+	/// Choice under editorClosesLabel: no closing date.
+	///
+	/// `No end date`
+	fn editor_closes_never(&self) -> &'static str;
+	/// What editorClosesNever means, under the choices.
+	///
+	/// `It never closes.`
+	fn editor_closes_never_means(&self) -> &'static str;
 	/// Minimum confidence for automatic acceptance.
 	///
 	/// `How sure the check must be: {percent}%`
@@ -2707,18 +2715,38 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Every day`
 	fn editor_daily(&self) -> &'static str;
-	/// Shown when no date is set.
+	/// Label of the day field of a date. Assistive technology reads the date's name, such as Closes, before it.
 	///
-	/// `Any time`
-	fn editor_date_any_time(&self) -> &'static str;
-	/// Accessible label of the button that clears a date.
+	/// `Date`
+	fn editor_date_day(&self) -> &'static str;
+	/// Validation for a date with its own day and time fields. It covers both of them.
 	///
-	/// `Clear {label}`
-	fn editor_date_clear(&self, label: &str) -> String;
-	/// Validation for one date field.
-	///
-	/// `That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.`
+	/// `That isn't a date we can read. Use YYYY-MM-DD, and HH:MM for the time.`
 	fn editor_date_invalid(&self) -> &'static str;
+	/// Under a date, what the form understood. weekday is 1 for Monday to 7. date is actionDateTime. when is past or ahead, and days counts calendar days in UTC.
+	///
+	/// `{weekday, select, 1{Monday} 2{Tuesday} 3{Wednesday} 4{Thursday} 5{Friday} 6{Saturday} other{Sunday}} {date}, {when, select, past{in the past} other{{days, plural, =0{today} =1{tomorrow} other{in {days} days}}}}`
+	fn editor_date_means(&self, weekday: &str, date: &str, when: &str, days: i64) -> String;
+	/// Choice for a date: the end of this day next month.
+	///
+	/// `In a month`
+	fn editor_date_month(&self) -> &'static str;
+	/// Choice for a date: opens fields for any day and time.
+	///
+	/// `Pick a date`
+	fn editor_date_own(&self) -> &'static str;
+	/// Label of the time field of a date, beside editorDateDay.
+	///
+	/// `Time (optional)`
+	fn editor_date_time(&self) -> &'static str;
+	/// Under the day and time fields of a date while the day is blank or only partly filled in. The choices above are editorDateWeek and so on.
+	///
+	/// `Fill in the whole date, or choose something else above.`
+	fn editor_date_unfinished(&self) -> &'static str;
+	/// Choice for a date: the end of the day a week from today.
+	///
+	/// `In a week`
+	fn editor_date_week(&self) -> &'static str;
 	/// Label of the action description field.
 	///
 	/// `What people do`
@@ -2767,6 +2795,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Edit action`
 	fn editor_edit_title(&self) -> &'static str;
+	/// Choice under editorRewardEndsLabel: payouts end when the action closes.
+	///
+	/// `When it closes`
+	fn editor_ends_at_close(&self) -> &'static str;
 	/// Shown when publishing stops because an escrow with other terms than the draft's was opened for its reward. The draft can't be changed or funded until that escrow is closed, and the reward's section says how.
 	///
 	/// `This action can't be published yet, because the escrow for its reward doesn't match. Take back what's in it, then fund the reward again.`
@@ -3131,6 +3163,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Opens`
 	fn editor_opens_label(&self) -> &'static str;
+	/// Choice under editorOpensLabel: no opening date.
+	///
+	/// `Straight away`
+	fn editor_opens_now(&self) -> &'static str;
+	/// What editorOpensNow means, under the choices.
+	///
+	/// `It opens as soon as you publish it.`
+	fn editor_opens_now_means(&self) -> &'static str;
 	/// Under the pin map once the pin is placed, for proof that has to come from the place.
 	///
 	/// `Move the map to move the pin. The hatched circle is where proof counts.`
@@ -3441,7 +3481,7 @@ pub trait Messages: Send + Sync {
 	fn editor_reward_ended_unpublished(&self) -> &'static str;
 	/// Label of the reward end date.
 	///
-	/// `Payouts end (UTC)`
+	/// `Payouts end`
 	fn editor_reward_ends_label(&self) -> &'static str;
 	/// Section heading for the escrowed reward.
 	///
@@ -3531,10 +3571,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Draft saved.`
 	fn editor_saved(&self) -> &'static str;
-	/// How to enter the optional action window in UTC.
-	///
-	/// `Use YYYY-MM-DD or YYYY-MM-DD HH:MM in UTC. Dates alone open at midnight and end at 23:59. Leave either date blank for no limit.`
-	fn editor_schedule_dates(&self) -> &'static str;
 	/// Validation for recording lengths.
 	///
 	/// `Between 3 and 300 seconds, and the longest can't be shorter than the shortest.`
@@ -8517,6 +8553,12 @@ impl Messages for En {
 	fn editor_closes_label(&self) -> &'static str {
 		"Closes"
 	}
+	fn editor_closes_never(&self) -> &'static str {
+		"No end date"
+	}
+	fn editor_closes_never_means(&self) -> &'static str {
+		"It never closes."
+	}
 	fn editor_confidence(&self, percent: i64) -> String {
 		format!("How sure the check must be: {percent}%")
 	}
@@ -8532,14 +8574,47 @@ impl Messages for En {
 	fn editor_daily(&self) -> &'static str {
 		"Every day"
 	}
-	fn editor_date_any_time(&self) -> &'static str {
-		"Any time"
-	}
-	fn editor_date_clear(&self, label: &str) -> String {
-		format!("Clear {label}")
+	fn editor_date_day(&self) -> &'static str {
+		"Date"
 	}
 	fn editor_date_invalid(&self) -> &'static str {
-		"That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM."
+		"That isn't a date we can read. Use YYYY-MM-DD, and HH:MM for the time."
+	}
+	fn editor_date_means(&self, weekday: &str, date: &str, when: &str, days: i64) -> String {
+		let weekday_form = match weekday {
+			"1" => "Monday".to_owned(),
+			"2" => "Tuesday".to_owned(),
+			"3" => "Wednesday".to_owned(),
+			"4" => "Thursday".to_owned(),
+			"5" => "Friday".to_owned(),
+			"6" => "Saturday".to_owned(),
+			_ => "Sunday".to_owned(),
+		};
+		let when_form = if when == "past" {
+			"in the past".to_owned()
+		} else if days == 0 {
+			"today".to_owned()
+		} else if days == 1 {
+			"tomorrow".to_owned()
+		} else {
+			format!("in {days} days")
+		};
+		format!("{weekday_form} {date}, {when_form}")
+	}
+	fn editor_date_month(&self) -> &'static str {
+		"In a month"
+	}
+	fn editor_date_own(&self) -> &'static str {
+		"Pick a date"
+	}
+	fn editor_date_time(&self) -> &'static str {
+		"Time (optional)"
+	}
+	fn editor_date_unfinished(&self) -> &'static str {
+		"Fill in the whole date, or choose something else above."
+	}
+	fn editor_date_week(&self) -> &'static str {
+		"In a week"
 	}
 	fn editor_description_label(&self) -> &'static str {
 		"What people do"
@@ -8576,6 +8651,9 @@ impl Messages for En {
 	}
 	fn editor_edit_title(&self) -> &'static str {
 		"Edit action"
+	}
+	fn editor_ends_at_close(&self) -> &'static str {
+		"When it closes"
 	}
 	fn editor_escrow_mismatch(&self) -> &'static str {
 		"This action can't be published yet, because the escrow for its reward doesn't match. Take back what's in it, then fund the reward again."
@@ -8862,6 +8940,12 @@ impl Messages for En {
 	fn editor_opens_label(&self) -> &'static str {
 		"Opens"
 	}
+	fn editor_opens_now(&self) -> &'static str {
+		"Straight away"
+	}
+	fn editor_opens_now_means(&self) -> &'static str {
+		"It opens as soon as you publish it."
+	}
 	fn editor_pin_map_area_hint(&self) -> &'static str {
 		"Move the map to move the pin. The hatched circle is where proof counts."
 	}
@@ -9098,7 +9182,7 @@ impl Messages for En {
 		"The reward ended before this went live, so it wasn't published. You can still publish it without a reward."
 	}
 	fn editor_reward_ends_label(&self) -> &'static str {
-		"Payouts end (UTC)"
+		"Payouts end"
 	}
 	fn editor_reward_heading(&self) -> &'static str {
 		"Reward"
@@ -9169,9 +9253,6 @@ impl Messages for En {
 	}
 	fn editor_saved(&self) -> &'static str {
 		"Draft saved."
-	}
-	fn editor_schedule_dates(&self) -> &'static str {
-		"Use YYYY-MM-DD or YYYY-MM-DD HH:MM in UTC. Dates alone open at midnight and end at 23:59. Leave either date blank for no limit."
 	}
 	fn editor_seconds_invalid(&self) -> &'static str {
 		"Between 3 and 300 seconds, and the longest can't be shorter than the shortest."
