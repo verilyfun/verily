@@ -696,15 +696,17 @@ pub async fn get_moderation_case(
 	verily_backend::serve::get_moderation_case(cx, case_id).await
 }
 
-/// Applies a moderation decision (`under_review`, `held`, `cleared`, `removed`).
+/// Applies a moderation decision (`under_review`, `held`, `cleared`, `removed`)
+/// to a case that still has the status the reviewer saw.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn review_moderation_case(
 	cx: &leptoskit::rpc::MutationCx,
 	case_id: String,
+	seen_status: String,
 	new_status: String,
 	note: String,
 ) -> leptoskit::rpc::Result<ModerationCaseRow> {
-	verily_backend::serve::review_moderation_case(cx, case_id, new_status, note).await
+	verily_backend::serve::review_moderation_case(cx, case_id, seen_status, new_status, note).await
 }
 
 /// Appeals a moderation hold or removal.

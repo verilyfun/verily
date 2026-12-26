@@ -515,6 +515,7 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 			&reviewer.identity,
 			ReviewModerationCase {
 				case_id: report.id,
+				seen_status: report.status,
 				new_status: "held".into(),
 				note: "Holding pending review.".into(),
 			},

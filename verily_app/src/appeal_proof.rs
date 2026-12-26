@@ -264,7 +264,8 @@ mod tests {
 				reason: "The word is right at the end.".into(),
 				status: AppealStatus::Pending,
 				resolution_note: None,
-				accept_blocked: false,
+				// The server refuses to accept when two proofs were rejected.
+				accept_blocked: proofs.len() > 1,
 			};
 			client.set_query_data(
 				&query_scope::<ListReviewAppeals>(),
@@ -407,35 +408,34 @@ mod tests {
 			],
 			"I watched both.",
 		);
-		let mut both = |expected: bool, when: &str| {
+		let mut can_reject = |expected: bool, when: &str| {
 			crate::test_runtime::settle();
 			ui.pump();
-			for label in ["Accept", "Reject"] {
-				assert_eq!(enabled(&ui, label), expected, "{label} {when}");
-			}
+			assert_eq!(enabled(&ui, "Reject"), expected, "{when}");
+			assert!(!enabled(&ui, "Accept"), "{when}");
 		};
 		for event in ["play", "viewed"] {
 			heard(seen[0], event, until);
 		}
-		both(false, "after the first");
+		can_reject(false, "after the first");
 		// The browser keeps one player, so the second closes the first.
 		heard(seen[0], "closed", until);
 		for event in ["play", "viewed"] {
 			heard(seen[1], event, until);
 		}
-		both(true, "after the second");
+		can_reject(true, "after the second");
 		heard(seen[1], "closed", until);
-		both(true, "with both players closed");
+		can_reject(true, "with both players closed");
 		// Another look at the first takes nothing back.
 		seen[0].set(seen[0].get_untracked().with(Player::Loading));
 		heard(seen[0], "play", until);
-		both(true, "while the first opens again");
+		can_reject(true, "while the first opens again");
 		heard(seen[0], "closed", until);
 
 		crate::test_runtime::advance(LIFETIME.checked_sub(Duration::from_millis(1)).unwrap());
-		both(true, "just before the links run out");
+		can_reject(true, "just before the links run out");
 		crate::test_runtime::advance(Duration::from_millis(1));
-		both(false, "once the links ran out");
+		can_reject(false, "once the links ran out");
 		for inspection in seen {
 			assert_eq!(inspection.get_untracked(), Inspection::GONE);
 		}

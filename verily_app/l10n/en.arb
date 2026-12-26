@@ -5068,6 +5068,10 @@
   "@moderationAnotherReviewer": {
     "description": "Shown instead of the buttons to the reviewer whose decision is appealed."
   },
+  "moderationChanged": "This report changed while you had it open. Read it again before you decide.",
+  "@moderationChanged": {
+    "description": "Shown when a reviewer's decision wasn't saved, because someone else decided the report or its owner appealed in the meantime."
+  },
   "moderationHold": "Put on hold",
   "@moderationHold": {
     "description": "Takes the reported item out of use."
