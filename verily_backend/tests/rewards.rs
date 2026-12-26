@@ -40,6 +40,7 @@ use verily_api::PayoutsTaken;
 use verily_api::ProofKind;
 use verily_api::ProofNeed;
 use verily_api::RewardAmount;
+use verily_api::RewardEscrowMismatch;
 use verily_api::RewardEscrowStage;
 use verily_api::RewardEscrowView;
 use verily_app::ops::BeginAttempt;
@@ -49,6 +50,7 @@ use verily_app::ops::CompleteAttempt;
 use verily_app::ops::ConfirmRewardClose;
 use verily_app::ops::ConfirmRewardFunding;
 use verily_app::ops::CreateWalletLinkChallenge;
+use verily_app::ops::EndMismatchedEscrow;
 use verily_app::ops::EndRewardEarly;
 use verily_app::ops::GetAction;
 use verily_app::ops::GetDraft;
@@ -879,6 +881,7 @@ async fn an_unfunded_reward_has_no_escrow_to_take_back() {
 				returning: nothing.clone(),
 				returnable_from_unix: None,
 				creator_wallet: None,
+				mismatch: None,
 			}
 		);
 		assert_not_found(escrow_view(&world, &bea.identity, &saved.id).await);
@@ -891,6 +894,252 @@ async fn an_unfunded_reward_has_no_escrow_to_take_back() {
 			refusal,
 		);
 	}
+}
+
+/// The wallet opened an escrow that isn't the one the reward needs. Its creator
+/// sees what's in it and gets it back, and the draft is theirs again.
+#[tokio::test]
+async fn an_escrow_that_does_not_match_is_ended_and_taken_back_from_the_draft() {
+	const DAY: i64 = 86_400;
+	for other_token in [false, true] {
+		let world = world().await;
+		let ada = world.person("ada@example.com").await;
+		let bea = world.person("bea@example.com").await;
+		let saved = world
+			.call(
+				&ada.identity,
+				SaveAction {
+					draft: rewarded_draft("Funded by mistake"),
+				},
+			)
+			.await
+			.unwrap();
+		let id = saved.id;
+		let prepare = async |revision| {
+			let request = PrepareRewardFunding {
+				action_id: id.clone(),
+				creator_wallet: Address::from_bytes(WALLET).to_string(),
+				revision,
+			};
+			world.call(&ada.identity, request).await
+		};
+		let check = async || {
+			let request = ConfirmRewardFunding {
+				action_id: id.clone(),
+				funding_signature: String::new(),
+			};
+			world.call(&ada.identity, request).await
+		};
+		let end = async |who: &Person| {
+			let action_id = id.clone();
+			world
+				.call(&who.identity, EndMismatchedEscrow { action_id })
+				.await
+		};
+		let now = Utc::now().timestamp();
+		planted(&world).set_time(now);
+		prepare(1).await.unwrap();
+
+		// 2 USDC for each instead of 2.5, and refunds after another delay.
+		let action = Uuid::parse_str(&id).unwrap();
+		let mut wrong = verily_rewards::store::reward_pool(&world.db, ada.account().uuid(), action)
+			.await
+			.unwrap();
+		wrong.amount_per_payout = 2_000_000;
+		wrong.expires_at += Duration::days(100);
+		wrong.refund_after = wrong.expires_at + Duration::days(4);
+		let escrow: Address = wrong.escrow_address.clone().unwrap().parse().unwrap();
+		let wallet = Address::from_bytes(WALLET);
+		verily_backend::plant_funded_escrow(&world.rewards, &wrong, wallet);
+		if other_token {
+			hold_another_token(&world, escrow).await;
+		}
+		let stored = format!("{:?}", pool_row(&world, &id).await);
+		assert_invalid(check().await, "escrowMismatch");
+
+		let atoms = 2_000_000 * wrong.max_payouts;
+		let label = |atoms: i64| {
+			if other_token {
+				String::new()
+			} else {
+				format!("{} USDC", atoms / 1_000_000)
+			}
+		};
+		let amount = |atoms| RewardAmount {
+			atoms,
+			label: label(atoms),
+		};
+		let running = RewardEscrowView {
+			stage: RewardEscrowStage::Running,
+			in_escrow: amount(atoms),
+			owed: amount(0),
+			returning: amount(atoms),
+			returnable_from_unix: Some(wrong.refund_after.timestamp()),
+			creator_wallet: Some(wallet.to_string()),
+			mismatch: Some(RewardEscrowMismatch {
+				other_token,
+				refund_delay_days: 4,
+			}),
+		};
+		let view = async || escrow_view(&world, &ada.identity, &id).await.unwrap();
+		assert_eq!(view().await, running);
+		assert_not_found(escrow_view(&world, &bea.identity, &id).await);
+		assert_not_found(end(&bea).await);
+		assert_not_found(prepare_close(&world, &bea.identity, &id).await);
+
+		// Apps from before the draft had these steps ask for this. It means a
+		// reward that was funded, so it still ends nothing here.
+		let as_a_reward = EndRewardEarly {
+			action_id: id.clone(),
+		};
+		assert_invalid(world.call(&ada.identity, as_a_reward).await, "poolEnded");
+		assert_eq!(view().await, running);
+
+		let plan = end(&ada).await.unwrap();
+		assert_eq!(plan.expires_at.timestamp(), now);
+		assert_eq!(plan.refund_after.timestamp(), now + 4 * DAY);
+		assert_invalid(
+			prepare_close(&world, &ada.identity, &id).await,
+			"escrowStillOpen",
+		);
+		// The program ended it. The planted chain is told so by hand.
+		wrong.expires_at = plan.expires_at;
+		wrong.refund_after = plan.refund_after;
+		verily_backend::plant_funded_escrow(&world.rewards, &wrong, wallet);
+		if other_token {
+			hold_another_token(&world, escrow).await;
+		}
+		assert_eq!(
+			view().await,
+			RewardEscrowView {
+				stage: RewardEscrowStage::Ended,
+				returnable_from_unix: Some(now + 4 * DAY),
+				..running.clone()
+			}
+		);
+		assert_invalid(end(&ada).await, "poolEnded");
+
+		planted(&world).set_time(now + 4 * DAY);
+		assert_eq!(
+			view().await,
+			RewardEscrowView {
+				stage: RewardEscrowStage::Returnable,
+				returnable_from_unix: None,
+				..running
+			}
+		);
+		let plan = prepare_close(&world, &ada.identity, &id).await.unwrap();
+		assert_eq!(plan.amount, atoms);
+		assert_eq!(format!("{:?}", pool_row(&world, &id).await), stored);
+		assert_invalid(check().await, "escrowMismatch");
+		let waiting = reload(&world, &ada, &id).await.schedule.unwrap();
+		assert_eq!(waiting.funding, DraftFunding::AwaitingFunding);
+
+		// The chain shows the close, whoever asks first.
+		planted(&world).remove(&escrow);
+		assert_eq!(check().await.unwrap().status, "draft");
+		assert_eq!(check().await.unwrap().status, "draft");
+		assert_eq!(view().await.stage, RewardEscrowStage::NotFunded);
+		let mut draft = reload(&world, &ada, &id).await;
+		draft.reward_amount = "3".to_owned();
+		let saved = world
+			.call(&ada.identity, SaveAction { draft })
+			.await
+			.unwrap();
+		prepare(saved.revision).await.unwrap();
+		let pool = verily_rewards::store::reward_pool(&world.db, ada.account().uuid(), action)
+			.await
+			.unwrap();
+		verily_backend::plant_funded_escrow(&world.rewards, &pool, wallet);
+		assert!(check().await.unwrap().funded);
+		assert_eq!(view().await.mismatch, None);
+	}
+}
+
+/// The creator's page showed an escrow that didn't match. Before their wallet
+/// signs, the server finds that it matches after all.
+#[tokio::test]
+async fn a_reward_that_was_funded_meanwhile_is_not_ended_from_the_draft() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let saved = world
+		.call(
+			&ada.identity,
+			SaveAction {
+				draft: rewarded_draft("Funded in the end"),
+			},
+		)
+		.await
+		.unwrap();
+	let action_id = saved.id;
+	let request = PrepareRewardFunding {
+		action_id: action_id.clone(),
+		creator_wallet: Address::from_bytes(WALLET).to_string(),
+		revision: 1,
+	};
+	world.call(&ada.identity, request).await.unwrap();
+	let action = Uuid::parse_str(&action_id).unwrap();
+	let pool = verily_rewards::store::reward_pool(&world.db, ada.account().uuid(), action)
+		.await
+		.unwrap();
+	let mut wrong = pool.clone();
+	wrong.amount_per_payout = 2_000_000;
+	let wallet = Address::from_bytes(WALLET);
+	verily_backend::plant_funded_escrow(&world.rewards, &wrong, wallet);
+	let view = async || {
+		escrow_view(&world, &ada.identity, &action_id)
+			.await
+			.unwrap()
+	};
+	assert!(view().await.mismatch.is_some());
+
+	verily_backend::plant_funded_escrow(&world.rewards, &pool, wallet);
+	let request = ConfirmRewardFunding {
+		action_id: action_id.clone(),
+		funding_signature: String::new(),
+	};
+	assert!(world.call(&ada.identity, request).await.unwrap().funded);
+	let funded = format!("{:?}", pool_row(&world, &action_id).await);
+	let from_the_draft = EndMismatchedEscrow {
+		action_id: action_id.clone(),
+	};
+	assert_invalid(world.call(&ada.identity, from_the_draft).await, "poolEnded");
+	assert_eq!(format!("{:?}", pool_row(&world, &action_id).await), funded);
+	let now = view().await;
+	assert_eq!(
+		(now.stage, now.mismatch),
+		(RewardEscrowStage::Running, None)
+	);
+}
+
+/// Makes the escrow planted at `escrow` hold the same atoms of another token.
+async fn hold_another_token(world: &World, escrow: Address) {
+	let mint = Address::from_bytes([9; 32]);
+	let vault = |mint| {
+		solana_kit_associated_token_account::AssociatedTokenSeeds {
+			owner: escrow,
+			token_program: solana_kit_associated_token_account::TOKEN_PROGRAM,
+			mint,
+		}
+		.find()
+		.unwrap()
+		.address()
+	};
+	let snapshot = world
+		.rewards
+		.gateway
+		.escrow_snapshot(escrow, vault(world.rewards.mint_address()))
+		.await
+		.unwrap();
+	let mut account = snapshot.escrow.unwrap();
+	let mut decoded = verily_rewards::decide::decode_escrow(&account.data).unwrap();
+	decoded.mint = mint;
+	decoded.vault = vault(mint);
+	account.data = verily_rewards::decide::encode_escrow(&decoded).to_vec();
+	planted(world).insert(escrow, account);
+	let mut tokens = snapshot.vault.unwrap();
+	tokens.data[..32].copy_from_slice(mint.as_bytes());
+	planted(world).insert(decoded.vault, tokens);
 }
 
 /// The creator's list offers the way to a reward by this, and closing an

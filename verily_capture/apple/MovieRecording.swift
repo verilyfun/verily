@@ -10,16 +10,19 @@ final class MovieRecording: NSObject, AVCaptureFileOutputRecordingDelegate, Send
     private let seconds: UInt32
     private let audio: Bool
     private let started: @MainActor @Sendable () -> Void
-    private let finished: @MainActor @Sendable (Result<CameraResult, PluginError>, Bool) -> Void
+    private let reachedLimit: @MainActor @Sendable () -> Void
+    private let finished: @MainActor @Sendable (Result<CameraResult, PluginError>) -> Void
 
     init(
         seconds: UInt32, audio: Bool,
         started: @escaping @MainActor @Sendable () -> Void,
-        finished: @escaping @MainActor @Sendable (Result<CameraResult, PluginError>, Bool) -> Void
+        reachedLimit: @escaping @MainActor @Sendable () -> Void,
+        finished: @escaping @MainActor @Sendable (Result<CameraResult, PluginError>) -> Void
     ) {
         self.seconds = seconds
         self.audio = audio
         self.started = started
+        self.reachedLimit = reachedLimit
         self.finished = finished
     }
 
@@ -36,10 +39,12 @@ final class MovieRecording: NSObject, AVCaptureFileOutputRecordingDelegate, Send
         if let error = error as NSError?,
            error.domain != AVFoundationErrorDomain || !Self.limits.contains(error.code)
             || error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool != true {
-            DispatchQueue.main.async { self.finished(.failure(.native), false) }
+            DispatchQueue.main.async { self.finished(.failure(.native)) }
             return
         }
         Task {
+            // Reading the file takes a moment, and a call can come in meanwhile.
+            if error != nil { await reachedLimit() }
             do {
                 guard url == file.url else { throw PluginError.native }
                 let asset = AVURLAsset(url: url)
@@ -49,9 +54,9 @@ final class MovieRecording: NSObject, AVCaptureFileOutputRecordingDelegate, Send
                 guard duration.isFinite, duration >= 0.001, duration <= Double(seconds),
                       !videoTracks.isEmpty, audio == !audioTracks.isEmpty else { throw PluginError.native }
                 let result = CameraResult.media(file, mime: "video/quicktime", milliseconds: UInt32(duration * 1000))
-                await finished(.success(result), error != nil)
+                await finished(.success(result))
             } catch {
-                await finished(.failure(.native), false)
+                await finished(.failure(.native))
             }
         }
     }

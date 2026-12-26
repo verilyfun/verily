@@ -2767,9 +2767,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Edit action`
 	fn editor_edit_title(&self) -> &'static str;
-	/// Shown when publishing stops because an escrow with other terms than the draft's was opened for its reward. The draft can't be changed or funded any more.
+	/// Shown when publishing stops because an escrow with other terms than the draft's was opened for its reward. The draft can't be changed or funded until that escrow is closed, and the reward's section says how.
 	///
-	/// `This action can't be published, because the escrow for its reward doesn't match. Start a new action instead.`
+	/// `This action can't be published yet, because the escrow for its reward doesn't match. Take back what's in it, then fund the reward again.`
 	fn editor_escrow_mismatch(&self) -> &'static str;
 	/// Validation message for an empty required field.
 	///
@@ -3651,6 +3651,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It may have been removed.`
 	fn error_not_found(&self) -> &'static str;
+	/// Said when a step on an escrow that doesn't match stops before the wallet signs, because the reward was funded, or the escrow ended or closed, since the page showed it. What is true now follows. An earlier try can have been signed.
+	///
+	/// `Something has changed, so we stopped. Nothing was signed this time.`
+	fn escrow_changed(&self) -> &'static str;
 	/// Creator's reward card: the wallet sent the transaction, or may have, and the network is being read.
 	///
 	/// `Checking whether it went through. This can take a minute or two. You don't need to approve anything again.`
@@ -3719,6 +3723,58 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This escrow doesn't match what we have on record, so we stopped. Nothing was sent.`
 	fn escrow_mismatch(&self) -> &'static str;
+	/// Card for an escrow that doesn't match: it holds nothing, and can still be closed for its deposit.
+	///
+	/// `This escrow is empty. Closing it returns the small SOL deposit your wallet paid to open it.`
+	fn escrow_mismatch_empty(&self) -> &'static str;
+	/// Card for an escrow that doesn't match: button that asks before it ends the escrow.
+	///
+	/// `End this escrow early`
+	fn escrow_mismatch_end(&self) -> &'static str;
+	/// Question before an escrow that doesn't match ends early: button that opens the wallet. escrowEndKeep is next to it.
+	///
+	/// `End the escrow`
+	fn escrow_mismatch_end_confirm(&self) -> &'static str;
+	/// Question before an escrow that doesn't match ends early: the last of three consequences. Unlike escrowEndFinal, nothing happens if the wallet declines.
+	///
+	/// `You can't undo this once you've approved it in your wallet.`
+	fn escrow_mismatch_end_final(&self) -> &'static str;
+	/// Question before an escrow that doesn't match ends early: the first of three consequences.
+	///
+	/// `Nobody can earn from it, so nobody loses anything.`
+	fn escrow_mismatch_end_nobody(&self) -> &'static str;
+	/// Heading of the question before an escrow that doesn't match ends early.
+	///
+	/// `End this escrow early?`
+	fn escrow_mismatch_end_question(&self) -> &'static str;
+	/// Question before an escrow that doesn't match ends early: the second of three consequences. The days come from the escrow, not from the draft.
+	///
+	/// `{days, plural, =1{You can take the money back 1 day after it ends.} other{You can take the money back {days} days after it ends.}}`
+	fn escrow_mismatch_end_rest(&self, days: i64) -> String;
+	/// Card for an escrow that doesn't match: it has ended, and the money can't be taken back yet. The date is formatted by actionDateTime.
+	///
+	/// `This escrow has ended. You can take the money back from {date}. It doesn't come back by itself.`
+	fn escrow_mismatch_ended(&self, date: &str) -> String;
+	/// Card for an escrow that doesn't match: replaces the amount when it holds a token Verily doesn't know.
+	///
+	/// `There's money in this escrow, in another token than this reward pays, so we can't show how much.`
+	fn escrow_mismatch_other_token(&self) -> &'static str;
+	/// Card for an escrow that doesn't match: the creator can take the money back.
+	///
+	/// `You can take the money back now. It doesn't come back by itself.`
+	fn escrow_mismatch_returnable(&self) -> &'static str;
+	/// Card for an escrow that doesn't match: it hasn't ended. The date is formatted by actionDateTime.
+	///
+	/// `Nobody can earn what's in this escrow. You can take the money back from {date}, or sooner if you end the escrow early. It doesn't come back by itself.`
+	fn escrow_mismatch_running(&self, date: &str) -> String;
+	/// Card for an escrow that doesn't match: replaces escrowTakeBack when the amount can't be shown.
+	///
+	/// `Take back the money`
+	fn escrow_mismatch_take_back(&self) -> &'static str;
+	/// Heading of the card on a draft whose wallet opened an escrow with other terms than the reward's. It comes after fundingMismatch, which says what is wrong.
+	///
+	/// `Get your money back`
+	fn escrow_mismatch_title(&self) -> &'static str;
 	/// Creator's reward card: the network was read for about two minutes and doesn't show the transaction. It could still arrive, so don't say that it failed. Trying again is safe.
 	///
 	/// `We can't see it on the network yet. You can try again.`
@@ -3795,18 +3851,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This draft was changed somewhere else, so no money was sent.`
 	fn funding_draft_changed(&self) -> &'static str;
-	/// Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more. The draft can be edited again.
+	/// Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more. There may have been one that is closed by now, so don't say that no money was ever locked. The draft can be edited again.
 	///
-	/// `No money was locked. You can change this draft, or fund it as it is.`
+	/// `No money is locked. You can change this draft, or fund it as it is.`
 	fn funding_lapsed(&self) -> &'static str;
 	/// Replaces fundingLapsed when the reward's end date has passed, so it can't be funded as it is. editorRewardEndPassed is shown next to it.
 	///
-	/// `No money was locked, so you can change this draft again.`
+	/// `No money is locked, so you can change this draft again.`
 	fn funding_lapsed_ended(&self) -> &'static str;
-	/// Shown when the escrow on chain has other terms than the draft. The money in it is locked.
+	/// Shown when the escrow on chain has other terms than the draft. The card with escrowMismatchTitle follows, if its creator can end or close that escrow.
 	///
-	/// `There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again.`
+	/// `There's an escrow, but it doesn't match this reward, so we can't use it. Once it's closed, you can change this draft and fund it again.`
 	fn funding_mismatch(&self) -> &'static str;
+	/// Replaces fundingMismatch and that card once the escrow is gone, whoever closed it. The draft can be edited and funded like any other.
+	///
+	/// `That escrow is closed, and anything left in it went back to the wallet that funded it. You can change this draft again.`
+	fn funding_mismatch_gone(&self) -> &'static str;
 	/// Shown on platforms that cannot sign the funding transaction.
 	///
 	/// `To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.`
@@ -8594,7 +8654,7 @@ impl Messages for En {
 		"Edit action"
 	}
 	fn editor_escrow_mismatch(&self) -> &'static str {
-		"This action can't be published, because the escrow for its reward doesn't match. Start a new action instead."
+		"This action can't be published yet, because the escrow for its reward doesn't match. Take back what's in it, then fund the reward again."
 	}
 	fn editor_field_required(&self) -> &'static str {
 		"Fill this in."
@@ -9280,6 +9340,9 @@ impl Messages for En {
 	fn error_not_found(&self) -> &'static str {
 		"It may have been removed."
 	}
+	fn escrow_changed(&self) -> &'static str {
+		"Something has changed, so we stopped. Nothing was signed this time."
+	}
 	fn escrow_checking(&self) -> &'static str {
 		"Checking whether it went through. This can take a minute or two. You don't need to approve anything again."
 	}
@@ -9334,6 +9397,53 @@ impl Messages for En {
 	}
 	fn escrow_mismatch(&self) -> &'static str {
 		"This escrow doesn't match what we have on record, so we stopped. Nothing was sent."
+	}
+	fn escrow_mismatch_empty(&self) -> &'static str {
+		"This escrow is empty. Closing it returns the small SOL deposit your wallet paid to open it."
+	}
+	fn escrow_mismatch_end(&self) -> &'static str {
+		"End this escrow early"
+	}
+	fn escrow_mismatch_end_confirm(&self) -> &'static str {
+		"End the escrow"
+	}
+	fn escrow_mismatch_end_final(&self) -> &'static str {
+		"You can't undo this once you've approved it in your wallet."
+	}
+	fn escrow_mismatch_end_nobody(&self) -> &'static str {
+		"Nobody can earn from it, so nobody loses anything."
+	}
+	fn escrow_mismatch_end_question(&self) -> &'static str {
+		"End this escrow early?"
+	}
+	fn escrow_mismatch_end_rest(&self, days: i64) -> String {
+		if days == 1 {
+			"You can take the money back 1 day after it ends.".to_owned()
+		} else {
+			format!("You can take the money back {days} days after it ends.")
+		}
+	}
+	fn escrow_mismatch_ended(&self, date: &str) -> String {
+		format!(
+			"This escrow has ended. You can take the money back from {date}. It doesn't come back by itself."
+		)
+	}
+	fn escrow_mismatch_other_token(&self) -> &'static str {
+		"There's money in this escrow, in another token than this reward pays, so we can't show how much."
+	}
+	fn escrow_mismatch_returnable(&self) -> &'static str {
+		"You can take the money back now. It doesn't come back by itself."
+	}
+	fn escrow_mismatch_running(&self, date: &str) -> String {
+		format!(
+			"Nobody can earn what's in this escrow. You can take the money back from {date}, or sooner if you end the escrow early. It doesn't come back by itself."
+		)
+	}
+	fn escrow_mismatch_take_back(&self) -> &'static str {
+		"Take back the money"
+	}
+	fn escrow_mismatch_title(&self) -> &'static str {
+		"Get your money back"
 	}
 	fn escrow_missed(&self) -> &'static str {
 		"We can't see it on the network yet. You can try again."
@@ -9397,13 +9507,16 @@ impl Messages for En {
 		"This draft was changed somewhere else, so no money was sent."
 	}
 	fn funding_lapsed(&self) -> &'static str {
-		"No money was locked. You can change this draft, or fund it as it is."
+		"No money is locked. You can change this draft, or fund it as it is."
 	}
 	fn funding_lapsed_ended(&self) -> &'static str {
-		"No money was locked, so you can change this draft again."
+		"No money is locked, so you can change this draft again."
 	}
 	fn funding_mismatch(&self) -> &'static str {
-		"There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again."
+		"There's an escrow, but it doesn't match this reward, so we can't use it. Once it's closed, you can change this draft and fund it again."
+	}
+	fn funding_mismatch_gone(&self) -> &'static str {
+		"That escrow is closed, and anything left in it went back to the wallet that funded it. You can change this draft again."
 	}
 	fn funding_needs_android(&self) -> &'static str {
 		"To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app."

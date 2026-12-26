@@ -9,8 +9,12 @@
 
 mod support;
 
+use leptoskit_db::Connection;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Value;
 use solana_kit_core::crypto::Keypair;
 use support::*;
 use uuid::Uuid;
@@ -1336,6 +1340,133 @@ async fn an_attempt_whose_old_proof_was_deleted_can_still_be_finished() {
 		}
 		assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
 	}
+}
+
+/// The clean-up reads an appeal and its attempt one after the other. Here
+/// somebody accepts the appeal in between, while the other proof still waits
+/// for a reviewer.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_old_proof_test with PostGIS"]
+async fn postgres_keeps_old_proof_whose_appeal_is_accepted_meanwhile() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	assert!(url.ends_with("/verily_old_proof_test"));
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let world = build_world(db, low_threshold());
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let attempt_id = pending_attempt(&world, &ada, "Westminster").await;
+	let queue = world.call(&rex.identity, ListReviewQueue {}).await.unwrap();
+	assert_eq!(queue.len(), 2);
+	world
+		.call(&rex.identity, review(&queue[0].id, false, "It is not."))
+		.await
+		.unwrap();
+	let reason = "It is there, on the left.".to_owned();
+	let appeal = SubmitAppeal { attempt_id, reason };
+	let appeal_id = world.call(&ada.identity, appeal).await.unwrap().id;
+	let accept = ResolveAppeal {
+		appeal_id,
+		overturn: true,
+		note: "It is, on the left.".to_owned(),
+	};
+	world.call(&rex.identity, accept).await.unwrap();
+
+	// Both change in one transaction. Take that back, and do it again while
+	// the clean-up runs.
+	let db = world.db.system("decide an appeal in a test");
+	let decided = async |attempt: &str, appeal: &str, on: &leptoskit_db::Tx| {
+		for (table, status) in [("attempts", attempt), ("appeals", appeal)] {
+			let update = format!("UPDATE {table} SET status = '{status}'");
+			assert_eq!(on.execute(plain(&update)).await.unwrap(), 1);
+		}
+	};
+	assert_eq!(status(&world, &ada).await, AttemptStatus::PendingReview);
+	db.transaction(async |tx| {
+		decided("rejected", "open", tx).await;
+		Ok::<_, leptoskit_db::DbError>(())
+	})
+	.await
+	.unwrap();
+	let removed = db
+		.transaction(async |tx| {
+			tx.execute(plain("LOCK TABLE appeals IN ACCESS EXCLUSIVE MODE"))
+				.await?;
+			let (db, backend) = (world.db.clone(), world.backend.clone());
+			let sweep = tokio::spawn(async move {
+				let later = chrono::Utc::now() + chrono::Duration::days(8);
+				verily_backend::jobs::run_evidence_retention_sweep_at(&db, &backend, later).await
+			});
+			while world
+				.db
+				.system("wait for the clean-up in a test")
+				.fetch(plain("SELECT 1 FROM pg_locks WHERE NOT granted"))
+				.await?
+				.is_empty()
+			{
+				assert!(!sweep.is_finished());
+				tokio::task::yield_now().await;
+			}
+			decided("pending_review", "overturned", tx).await;
+			Ok::<_, leptoskit_db::DbError>(sweep)
+		})
+		.await
+		.unwrap();
+	assert_eq!(removed.await.unwrap().unwrap(), 0);
+	let kept = Evidence::query().all(&db).await.unwrap();
+	assert!(kept.iter().any(|proof| proof.storage_path.is_some()));
+}
+
+fn plain(sql: &str) -> Statement {
+	Statement::new(sql, Vec::<Value>::new())
+}
+
+/// Somebody sent all of their proof in time, and only the last request got
+/// lost. They can still finish after the action has ended, so a reviewer still
+/// needs the photo.
+#[tokio::test]
+async fn an_attempt_sent_in_time_can_be_finished_after_its_action_has_ended() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let (attempt_id, proofs) = begin(&world, &ada, "Westminster").await;
+	for (index, proof) in (1..).zip(&proofs) {
+		let sent = media_type(proof.kind).ok_or(index);
+		send_proof(&world, &ada, &attempt_id, proof, sent).await;
+	}
+	let db = world.db.system("end an action in a test");
+	let now = chrono::Utc::now();
+	let attempt = Attempt::query().one(&db).await.unwrap();
+	let mut action = ActionRow::get(&db, attempt.action_id).await.unwrap();
+	action.status = "completed".to_owned();
+	action.closes_at = Some(now - chrono::Duration::days(1));
+	action.save(&db).await.unwrap();
+	Evidence::update()
+		.filter(|row| row.storage_path.is_not_null())
+		.set(|row| row.submitted_at, now - chrono::Duration::days(8))
+		.run(&db)
+		.await
+		.unwrap();
+
+	let sweep = verily_backend::jobs::run_evidence_retention_sweep_at(&db, &world.backend, now);
+	assert_eq!(sweep.await.unwrap(), 0);
+	let finish = CompleteAttempt { attempt_id };
+	let outcome = world.call(&ada.identity, finish).await.unwrap();
+	assert_eq!(outcome.status, AttemptStatus::PendingReview);
+	for proof in world.call(&rex.identity, ListReviewQueue {}).await.unwrap() {
+		world
+			.call(&rex.identity, review(&proof.id, true, "It is there."))
+			.await
+			.unwrap();
+	}
+	assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
 }
 
 #[tokio::test]
