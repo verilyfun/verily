@@ -688,6 +688,10 @@ curl "$VERILY_URL/api/v1/actions/$ACTION_ID/pause" \
   --json '{"expectedRevision": 2}'
 ```
 
+If a confirmation isn't accepted, open the App in Verily and look under
+**Confirmations** for the reason in plain words. If it isn't there, check the
+answer your server got.
+
 These catch people out:
 
 - **The participant goes first.** They must link your App and start the action

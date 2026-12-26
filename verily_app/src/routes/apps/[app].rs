@@ -17,8 +17,11 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::Update;
 use leptoskit::prelude::View;
+use leptoskit::query::QueryHandle;
+use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::try_sleep;
 use leptoskit::query::use_query_client;
+use leptoskit::query::use_query_with;
 use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
@@ -36,10 +39,12 @@ use crate::availability;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
+use crate::model::VerilyAppConfirmation;
 use crate::model::VerilyAppDeliveryRow;
 use crate::model::VerilyAppKey;
 use crate::model::VerilyAppRow;
 use crate::ops::AddAppRedirectUri;
+use crate::ops::ListAppConfirmations;
 use crate::ops::ListAppDeliveries;
 use crate::ops::ListMyApps;
 use crate::ops::RemoveAppRedirectUri;
@@ -221,6 +226,9 @@ fn detail(app: &VerilyAppRow) -> Element {
 	View()
 		.class(theme::STACK)
 		.child(controls(app, panel, redirect, submit))
+		// Every App that confirms people sends these, and only some have a webhook.
+		// A test already says its result beside its button.
+		.child(confirmations(app.id.clone()))
 		.child(deliveries(app.id.clone()))
 }
 
@@ -564,53 +572,106 @@ fn redirects(
 	)
 }
 
+fn confirmations(app_id: String) -> Element {
+	let l10n = use_l10n();
+	let args = Args::new(ListAppConfirmations { app_id });
+	// The owner sends one and comes back here to see what became of it.
+	let options = QueryObserverOptions::new().with_stale_time(Duration::ZERO);
+	let rows = use_query_with(
+		query_scope::<ListAppConfirmations>(),
+		move || args.clone(),
+		options,
+	);
+	Log {
+		heading: l10n.apps_confirmations_heading(),
+		about: &[
+			l10n.apps_confirmations_body(),
+			l10n.apps_confirmations_unlisted(),
+		],
+		loading: l10n.apps_confirmations_loading(),
+		failed: l10n.apps_confirmations_failed(),
+		empty: l10n.apps_confirmations_empty(),
+		seed: 787,
+	}
+	.show(rows, |row| row.id.clone(), ConfirmationCard)
+}
+
 fn deliveries(app_id: String) -> Element {
 	let l10n = use_l10n();
-	let deliveries = use_rpc_query(move || ListAppDeliveries {
+	let rows = use_rpc_query(move || ListAppDeliveries {
 		app_id: app_id.clone(),
 	});
-	View()
-		.class(theme::STACK)
-		.child(WiredDivider::builder().seed(775).theme(theme::PEN).build())
-		.child(
-			View()
-				.class("flex flex-col gap-1")
-				.child(chrome::Title(l10n.apps_deliveries_heading()))
-				.child(sketches::underline(112.0, 777, verily_ink::INK_TONE)),
-		)
-		.child(chrome::Muted(l10n.apps_deliveries_body()))
-		.child(
-			View()
-				.class("w-full min-w-0")
-				.child(Show(
-					move || deliveries.is_loading(),
-					move || chrome::Loading(l10n.apps_deliveries_loading()),
-				))
-				.child(Show(
-					move || deliveries.is_error(),
-					move || {
-						chrome::Failed(
-							l10n.apps_deliveries_failed(),
-							l10n.dialog_retry(),
-							move || {
-								deliveries.refetch();
-							},
-						)
-					},
-				))
-				.child(Show(
-					move || deliveries.data().is_some_and(|rows| rows.is_empty()),
-					move || chrome::Muted(l10n.apps_deliveries_empty()),
-				))
-				.child(
-					For(
-						move || deliveries.data().unwrap_or_default(),
-						|row: &VerilyAppDeliveryRow| row.id.clone(),
-						DeliveryCard,
-					)
-					.class(theme::STACK),
-				),
-		)
+	Log {
+		heading: l10n.apps_deliveries_heading(),
+		about: &[l10n.apps_deliveries_body()],
+		loading: l10n.apps_deliveries_loading(),
+		failed: l10n.apps_deliveries_failed(),
+		empty: l10n.apps_deliveries_empty(),
+		seed: 775,
+	}
+	.show(rows, |row| row.id.clone(), DeliveryCard)
+}
+
+/// The words of a list of what went between the App and Verily.
+struct Log<'a> {
+	heading: &'static str,
+	about: &'a [&'static str],
+	loading: &'static str,
+	failed: &'static str,
+	empty: &'static str,
+	seed: i64,
+}
+
+impl Log<'_> {
+	fn show<T: Clone + Send + Sync + 'static>(
+		self,
+		rows: QueryHandle<Vec<T>, FnError>,
+		id: fn(&T) -> String,
+		card: fn(T) -> Element,
+	) -> Element {
+		let l10n = use_l10n();
+		let Self {
+			heading,
+			about,
+			loading,
+			failed,
+			empty,
+			seed,
+		} = self;
+		View()
+			.class(theme::STACK)
+			.child(WiredDivider::builder().seed(seed).theme(theme::PEN).build())
+			.child(
+				View()
+					.class("flex flex-col gap-1")
+					.child(chrome::Title(heading))
+					.child(sketches::underline(112.0, seed + 2, verily_ink::INK_TONE)),
+			)
+			.children(about.iter().copied().map(chrome::Muted))
+			.child(
+				View()
+					.class("w-full min-w-0")
+					.child(Show(
+						move || rows.is_loading(),
+						move || chrome::Loading(loading),
+					))
+					.child(Show(
+						move || rows.is_error(),
+						move || {
+							chrome::Failed(failed, l10n.dialog_retry(), move || {
+								rows.refetch();
+							})
+						},
+					))
+					.child(Show(
+						move || rows.data().is_some_and(|rows| rows.is_empty()),
+						move || chrome::Muted(empty),
+					))
+					.child(
+						For(move || rows.data().unwrap_or_default(), id, card).class(theme::STACK),
+					),
+			)
+	}
 }
 
 /// The event that a press of "Send a test" makes.
@@ -783,10 +844,7 @@ fn DeliveryCard(row: VerilyAppDeliveryRow) -> Element {
 		"failed" => (!final_call).then(|| l10n.apps_event_status_failed().to_owned()),
 		other => Some(other.to_owned()),
 	};
-	let due = row
-		.created_at_unix
-		.and_then(|at| Timestamp::from_timestamp(at, 0))
-		.map(|at| availability::date(at, availability::now(), &l10n));
+	let due = row.created_at_unix.and_then(|at| moment(at, l10n));
 	View()
 		.class("flex flex-col gap-2")
 		.child(chrome::Label(name))
@@ -795,6 +853,53 @@ fn DeliveryCard(row: VerilyAppDeliveryRow) -> Element {
 		.children(next.map(chrome::Muted))
 		.child(chrome::Muted(l10n.apps_delivery_event(&row.event_type)))
 		.child(WiredDivider::builder().seed(seed).theme(theme::PEN).build())
+}
+
+/// Why Verily answered a confirmation as it did, in plain words.
+fn reason(row: &VerilyAppConfirmation, l10n: L10n) -> &'static str {
+	if row.accepted {
+		return l10n.apps_reason_confirmed();
+	}
+	match row.code.as_deref() {
+		Some("unknown_action") => l10n.apps_reason_unknown_action(),
+		Some("unknown_subject") => l10n.apps_reason_unknown_subject(),
+		Some("unknown_attempt") => l10n.apps_reason_unknown_attempt(),
+		Some("pull_requires_attempt") => l10n.apps_reason_attempt_missing(),
+		Some("no_open_pull_check") => l10n.apps_reason_not_asked(),
+		Some("occurred_at_out_of_range") => l10n.apps_reason_out_of_range(),
+		Some("occurred_outside_period") => l10n.apps_reason_outside_period(),
+		Some("occurred_outside_window") => l10n.apps_reason_outside_window(),
+		Some("action_unavailable") => l10n.apps_reason_unavailable(),
+		_ => l10n.apps_reason_other(),
+	}
+}
+
+#[component]
+fn ConfirmationCard(row: VerilyAppConfirmation) -> Element {
+	let l10n = use_l10n();
+	let seed = chrome::seed_for(&row.id);
+	let outcome = if row.accepted {
+		l10n.apps_confirmation_accepted()
+	} else {
+		l10n.apps_confirmation_rejected()
+	};
+	let action = row.action_title.as_deref();
+	let code = row.code.as_deref();
+	View()
+		.class("flex flex-col gap-2")
+		// The next section starts with a line, so the last entry doesn't end in one.
+		.child(WiredDivider::builder().seed(seed).theme(theme::PEN).build())
+		.child(chrome::Label(outcome))
+		.children(moment(row.received_at_unix, l10n).map(chrome::Muted))
+		.child(chrome::Body(reason(&row, l10n)))
+		.children(action.map(|title| chrome::Muted(l10n.apps_confirmation_action(title))))
+		.child(chrome::Muted(l10n.apps_confirmation_event(&row.event_id)))
+		.children(code.map(|code| chrome::Muted(l10n.apps_confirmation_code(code))))
+}
+
+fn moment(unix: i64, l10n: L10n) -> Option<String> {
+	let at = Timestamp::from_timestamp(unix, 0)?;
+	Some(availability::date(at, availability::now(), &l10n))
 }
 
 #[cfg(test)]
@@ -1394,6 +1499,174 @@ mod tests {
 				ui.find(&Finder::text(date)).unwrap();
 			}
 		}
+	}
+
+	fn accepted(event_id: &str) -> VerilyAppConfirmation {
+		VerilyAppConfirmation {
+			id: event_id.into(),
+			event_id: event_id.into(),
+			accepted: true,
+			code: Some("accepted".into()),
+			action_title: Some("Daily sit-ups".into()),
+			received_at_unix: 1_767_430_800,
+		}
+	}
+
+	fn refused(event_id: &str, code: Option<&str>) -> VerilyAppConfirmation {
+		VerilyAppConfirmation {
+			accepted: false,
+			code: code.map(Into::into),
+			action_title: None,
+			..accepted(event_id)
+		}
+	}
+
+	/// Every line of a confirmation's card, from the top down.
+	fn entry(row: VerilyAppConfirmation) -> Vec<String> {
+		crate::test_runtime::set_clock(1_798_231_585_000);
+		lines(&tester(move || ConfirmationCard(row.clone())))
+	}
+
+	#[test]
+	fn an_accepted_confirmation_names_the_action_it_counted_for() {
+		assert_eq!(
+			entry(accepted("evt_123")),
+			[
+				"Accepted",
+				"3 January, 09:00 UTC",
+				"Verily counted it as proof.",
+				"Action: Daily sit-ups",
+				"Event ID: evt_123",
+				"Code: accepted",
+			]
+		);
+	}
+
+	#[test]
+	fn a_refused_confirmation_says_why_beside_its_exact_code() {
+		let reasons = [
+			(
+				"unknown_action",
+				"None of your actions has that key. Check “action” in the request.",
+			),
+			(
+				"unknown_subject",
+				"Nobody linked to your App has that subject. Someone who unlinks and links again gets a new one.",
+			),
+			(
+				"unknown_attempt",
+				"This person has no matching attempt. They have to start the action in Verily first, every day if it's daily.",
+			),
+			(
+				"pull_requires_attempt",
+				"This action is set to “Verily asks it”, so the event has to name the attempt. Use the one from Verily's call.",
+			),
+			(
+				"no_open_pull_check",
+				"Verily wasn't waiting for an answer about that attempt. Name an attempt only to answer Verily's call, within 24 hours.",
+			),
+			(
+				"occurred_at_out_of_range",
+				"Its time was more than 24 hours before Verily got it, or more than 5 minutes after. Send events right away and check your server's clock.",
+			),
+			(
+				"occurred_outside_period",
+				"It happened on another day in the action's time zone. A daily action takes an event until two hours after its day ends.",
+			),
+			(
+				"occurred_outside_window",
+				"It happened before this person had linked your App and started the action, or the action wasn't open. A paused or full action takes no events.",
+			),
+			(
+				"action_unavailable",
+				"This person's attempt already has a result or is being checked, or the action wasn't open when Verily got this.",
+			),
+			("a_code_of_tomorrow", "Not counted."),
+		];
+		for (code, why) in reasons {
+			assert_eq!(
+				entry(refused("evt_123", Some(code))),
+				[
+					"Rejected",
+					"3 January, 09:00 UTC",
+					why,
+					"Event ID: evt_123",
+					&format!("Code: {code}"),
+				]
+			);
+		}
+		// From before there were codes.
+		assert_eq!(
+			entry(refused("old-1", None)),
+			[
+				"Rejected",
+				"3 January, 09:00 UTC",
+				"Not counted.",
+				"Event ID: old-1"
+			]
+		);
+	}
+
+	const UNLISTED: &str = "A request that Verily didn't decide on, for example with a wrong key or a malformed body, isn't listed. Check the answer your server got.";
+	const NO_CONFIRMATIONS: &str =
+		"No confirmations yet. They show up here once your App sends them.";
+
+	fn list_confirmations(client: &QueryClient, rows: Vec<VerilyAppConfirmation>) {
+		let app_id = "first".into();
+		client.set_query_data(
+			&query_scope::<ListAppConfirmations>(),
+			ListAppConfirmations { app_id }.into(),
+			rows,
+		);
+	}
+
+	#[test]
+	fn the_page_lists_confirmations_before_calls_even_of_a_revoked_app() {
+		for active in [true, false] {
+			let mut page = page(None, true, active);
+			assert_eq!(page.shows("Confirmations"), 1);
+			assert_eq!(page.shows(UNLISTED), 1);
+			list_confirmations(&page.client, Vec::new());
+			page.ui.pump();
+			assert_eq!(page.shows(NO_CONFIRMATIONS), 1);
+
+			let rows = vec![refused("evt:2", Some("unknown_subject")), accepted("evt:1")];
+			list_confirmations(&page.client, rows);
+			page.ui.pump();
+			assert_eq!(page.shows(NO_CONFIRMATIONS), 0);
+			let lines = lines(&page.ui);
+			let at = |text: &str| lines.iter().position(|line| line == text).unwrap();
+			let order = [
+				"Keys",
+				"Confirmations",
+				"Event ID: evt:2",
+				"Event ID: evt:1",
+				"Webhook calls",
+			]
+			.map(at);
+			assert!(order.is_sorted(), "{lines:?}");
+		}
+	}
+
+	#[test]
+	fn confirmations_that_do_not_load_can_be_asked_for_again() {
+		const LOADING: &str = "Loading confirmations…";
+		const FAILED: &str = "We couldn't load confirmations";
+		const RETRY: &str = "Try again";
+		let mut page = page(None, true, true);
+		assert_eq!((page.shows(LOADING), page.shows(FAILED)), (1, 0));
+		// A unit test has no server, so every list on the page fails.
+		wait(&mut page.ui, 60);
+		list_apps(&page.client);
+		page.ui.pump();
+		assert_eq!((page.shows(LOADING), page.shows(FAILED)), (0, 1));
+		assert_eq!(page.shows(NO_CONFIRMATIONS), 0);
+
+		page.press(RETRY, 0);
+		list_confirmations(&page.client, vec![accepted("evt:1")]);
+		page.ui.pump();
+		assert_eq!(page.shows(FAILED), 0);
+		assert_eq!(page.shows("Event ID: evt:1"), 1);
 	}
 
 	#[test]

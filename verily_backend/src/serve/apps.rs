@@ -1,5 +1,8 @@
 //! Verily Apps partner management and account linking on the app's RPC server.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Duration;
@@ -16,12 +19,14 @@ use sha2::Digest;
 use sha2::Sha256;
 use verily_api::AppLinkRedirect;
 use verily_api::AppLinkView;
+use verily_api::VerilyAppConfirmation;
 use verily_api::VerilyAppCreated;
 use verily_api::VerilyAppDeliveryRow as VerilyAppDeliveryDto;
 use verily_api::VerilyAppKey;
 use verily_api::VerilyAppKeyRotated;
 use verily_api::VerilyAppRow as VerilyAppDto;
 use verily_api::VerilyAppSecretRotated;
+use verily_rewards::schema::ActionRow;
 use verily_verification::asn1::hex_lower;
 
 use super::backend;
@@ -39,6 +44,8 @@ use crate::schema::NewVerilyAppLinkCodeRow;
 use crate::schema::NewVerilyAppRedirectUriRow;
 use crate::schema::NewVerilyAppRow;
 use crate::schema::VerificationRequestRow;
+use crate::schema::VerilyAppConfirmationReceiptRow;
+use crate::schema::VerilyAppConfirmationRow;
 use crate::schema::VerilyAppKeyRow;
 use crate::schema::VerilyAppLinkCodeRow;
 use crate::schema::VerilyAppLinkRow;
@@ -56,6 +63,9 @@ const LINK_CODES_PER_HOUR: u64 = 20;
 /// button can't flood one.
 const WEBHOOK_TESTS: u64 = 10;
 const WEBHOOK_TEST_WINDOW: Duration = Duration::minutes(10);
+
+/// How many calls, and how many confirmations, an App's owner can see.
+const LISTED: u8 = 50;
 
 /// The longest slug, as the table limits it.
 const SLUG_LENGTH: usize = 64;
@@ -449,26 +459,30 @@ pub async fn remove_app_redirect_uri(
 	Ok(true)
 }
 
+/// The signed-in person's own App, also once it's revoked, so that they can
+/// still read what it did.
+async fn readable_app(cx: &rpc::QueryCx, app_id: &str) -> rpc::Result<VerilyAppRow> {
+	let owner = me(cx.context())?;
+	active_owner(cx.db(), owner).await?;
+	let id = Id::<VerilyAppRow>::from_uuid(parse_id(app_id)?);
+	VerilyAppRow::query()
+		.filter(|r| r.id.eq(id) & r.owner_id.eq(owner))
+		.first(cx.db())
+		.await
+		.map_err(db)?
+		.ok_or_else(|| rpc::Error::not_found("notFound"))
+}
+
 /// Lists recent webhook deliveries for a partner app.
 pub async fn list_app_deliveries(
 	cx: &rpc::QueryCx,
 	app_id: String,
 ) -> rpc::Result<Vec<VerilyAppDeliveryDto>> {
-	let owner = me(cx.context())?;
-	active_owner(cx.db(), owner).await?;
-	let aid = Id::<VerilyAppRow>::from_uuid(parse_id(&app_id)?);
-	let Some(app) = VerilyAppRow::query()
-		.filter(|r| r.id.eq(aid) & r.owner_id.eq(owner))
-		.first(cx.db())
-		.await
-		.map_err(db)?
-	else {
-		return Err(rpc::Error::not_found("notFound"));
-	};
+	let app = readable_app(cx, &app_id).await?;
 	let rows = VerilyAppWebhookDeliveryRow::query()
 		.filter(|r| r.app_id.eq(app.id))
 		.order_by(|r| r.created_at.desc())
-		.limit(50)
+		.limit(LISTED.into())
 		.all(cx.db())
 		.await
 		.map_err(db)?;
@@ -483,6 +497,74 @@ pub async fn list_app_deliveries(
 			failure: r.failure,
 			created_at_unix: Some(r.created_at.timestamp()),
 		})
+		.collect())
+}
+
+/// Lists what became of the newest events an App sent to confirm someone.
+/// Verily keeps the refused ones in a table of their own.
+///
+/// It never says whom an event was about. The event's id is the App's own, so
+/// the App can look that up.
+pub async fn list_app_confirmations(
+	cx: &rpc::QueryCx,
+	app_id: String,
+) -> rpc::Result<Vec<VerilyAppConfirmation>> {
+	let app = readable_app(cx, &app_id).await?;
+	let confirmations = VerilyAppConfirmationRow::query()
+		.filter(|r| r.app_id.eq(app.id))
+		.order_by(|r| r.created_at.desc())
+		.order_by(|r| r.id.desc())
+		.limit(LISTED.into())
+		.all(cx.db())
+		.await
+		.map_err(db)?;
+	let refusals = VerilyAppConfirmationReceiptRow::query()
+		.filter(|r| r.app_id.eq(app.id))
+		.order_by(|r| r.created_at.desc())
+		.order_by(|r| r.id.desc())
+		.limit(LISTED.into())
+		.all(cx.db())
+		.await
+		.map_err(db)?;
+	let titles: HashMap<_, _> = ActionRow::query()
+		.filter(|r| r.id.in_list(confirmations.iter().map(|row| row.action_id)))
+		.all(cx.db())
+		.await
+		.map_err(db)?
+		.into_iter()
+		.map(|action| (action.id, action.title))
+		.collect();
+	let confirmations = confirmations.into_iter().map(|row| {
+		// Only the request form from before the events could say that someone
+		// didn't do it, and its answer had no code.
+		let title = titles.get(&row.action_id).filter(|_| row.verified);
+		let entry = VerilyAppConfirmation {
+			id: row.id.to_string(),
+			event_id: row.idempotency_key,
+			accepted: row.verified,
+			code: row.verified.then(|| "accepted".to_owned()),
+			action_title: title.cloned(),
+			received_at_unix: row.created_at.timestamp(),
+		};
+		((row.created_at, row.id.uuid()), entry)
+	});
+	let refusals = refusals.into_iter().map(|row| {
+		let entry = VerilyAppConfirmation {
+			id: row.id.to_string(),
+			event_id: row.event_id,
+			accepted: false,
+			code: Some(row.rejection_code),
+			action_title: None,
+			received_at_unix: row.created_at.timestamp(),
+		};
+		((row.created_at, row.id.uuid()), entry)
+	});
+	let mut newest: Vec<_> = confirmations.chain(refusals).collect();
+	newest.sort_unstable_by_key(|(received, _)| Reverse(*received));
+	Ok(newest
+		.into_iter()
+		.take(LISTED.into())
+		.map(|(_, entry)| entry)
 		.collect())
 }
 

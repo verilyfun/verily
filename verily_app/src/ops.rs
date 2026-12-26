@@ -55,6 +55,7 @@ use crate::model::RewardPoolStatusView;
 use crate::model::SpokenWord;
 use crate::model::VerificationRequestAnswer;
 use crate::model::VerificationRequestView;
+use crate::model::VerilyAppConfirmation;
 use crate::model::VerilyAppCreated;
 use crate::model::VerilyAppDeliveryRow;
 use crate::model::VerilyAppKeyRotated;
@@ -819,6 +820,15 @@ pub async fn list_app_deliveries(
 	app_id: String,
 ) -> leptoskit::rpc::Result<Vec<VerilyAppDeliveryRow>> {
 	verily_backend::serve::list_app_deliveries(cx, app_id).await
+}
+
+/// Lists what became of the newest confirmations that a partner app sent.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn list_app_confirmations(
+	cx: &leptoskit::rpc::QueryCx,
+	app_id: String,
+) -> leptoskit::rpc::Result<Vec<VerilyAppConfirmation>> {
+	verily_backend::serve::list_app_confirmations(cx, app_id).await
 }
 
 /// Previews an account link without creating a code or a connection.

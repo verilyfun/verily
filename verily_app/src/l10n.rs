@@ -1223,29 +1223,29 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Accepted`
 	fn apps_confirmation_accepted(&self) -> &'static str;
-	/// The participant's attempt status after a confirmation.
+	/// The title of the action that a confirmation counted for.
 	///
-	/// `Attempt: {status}`
-	fn apps_confirmation_attempt(&self, status: &str) -> String;
-	/// The machine-readable reason the App's server received, for developers matching logs.
+	/// `Action: {title}`
+	fn apps_confirmation_action(&self, title: &str) -> String;
+	/// The machine-readable answer the App's server received, for developers matching logs.
 	///
-	/// `Response code {code}`
+	/// `Code: {code}`
 	fn apps_confirmation_code(&self, code: &str) -> String;
-	/// The confirmation's event id and action key.
+	/// The confirmation's event id, as the App sent it, for matching the App's own logs.
 	///
-	/// `Event {eventId} for {actionKey}`
-	fn apps_confirmation_event(&self, event_id: &str, action_key: &str) -> String;
-	/// When Verily received a confirmation.
-	///
-	/// `Received {date}`
-	fn apps_confirmation_received(&self, date: &str) -> String;
+	/// `Event ID: {eventId}`
+	fn apps_confirmation_event(&self, event_id: &str) -> String;
 	/// Confirmation outcome: Verily did not count it.
 	///
 	/// `Rejected`
 	fn apps_confirmation_rejected(&self) -> &'static str;
+	/// Explains the confirmation log.
+	///
+	/// `Events your App sent and what Verily made of them, newest first.`
+	fn apps_confirmations_body(&self) -> &'static str;
 	/// Shown when an App has sent no confirmations.
 	///
-	/// `No confirmations yet. They show up here as your App sends them.`
+	/// `No confirmations yet. They show up here once your App sends them.`
 	fn apps_confirmations_empty(&self) -> &'static str;
 	/// Shown when confirmations fail to load.
 	///
@@ -1259,10 +1259,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading confirmations…`
 	fn apps_confirmations_loading(&self) -> &'static str;
-	/// Button that loads older confirmations.
+	/// Under the explanation of the confirmation log. Also true for a request over the limit, one held for safety, and an event id sent again with other fields.
 	///
-	/// `Load older`
-	fn apps_confirmations_more(&self) -> &'static str;
+	/// `A request that Verily didn't decide on, for example with a wrong key or a malformed body, isn't listed. Check the answer your server got.`
+	fn apps_confirmations_unlisted(&self) -> &'static str;
 	/// Explains the webhook call log.
 	///
 	/// `Calls and your server's responses, newest first.`
@@ -1555,41 +1555,49 @@ pub trait Messages: Send + Sync {
 	///
 	/// `That's a lot of requests in a short time. Wait a little, then try again.`
 	fn apps_rate_limited(&self) -> &'static str;
-	/// Reason: the attempt for this period was already finished.
+	/// Reason: the App only answers Verily's calls about this action, and the event didn't say which. “Verily asks it” is the choice in the editor.
 	///
-	/// `Already counted for this period`
-	fn apps_reason_already_complete(&self) -> &'static str;
+	/// `This action is set to “Verily asks it”, so the event has to name the attempt. Use the one from Verily's call.`
+	fn apps_reason_attempt_missing(&self) -> &'static str;
 	/// Reason: the confirmation counted.
 	///
-	/// `Counted toward the attempt`
+	/// `Verily counted it as proof.`
 	fn apps_reason_confirmed(&self) -> &'static str;
+	/// Reason: the event named an attempt that Verily hadn't asked about, or whose question was answered or is over.
+	///
+	/// `Verily wasn't waiting for an answer about that attempt. Name an attempt only to answer Verily's call, within 24 hours.`
+	fn apps_reason_not_asked(&self) -> &'static str;
 	/// Reason fallback for a code the app does not know.
 	///
-	/// `Not counted`
+	/// `Not counted.`
 	fn apps_reason_other(&self) -> &'static str;
 	/// Reason: occurredAt was outside the accepted range.
 	///
-	/// `The time was too far from now`
+	/// `Its time was more than 24 hours before Verily got it, or more than 5 minutes after. Send events right away and check your server's clock.`
 	fn apps_reason_out_of_range(&self) -> &'static str;
-	/// Reason: occurredAt was outside the current daily period.
+	/// Reason: occurredAt was outside the current daily period and its grace.
 	///
-	/// `It happened outside the current period`
+	/// `It happened on another day in the action's time zone. A daily action takes an event until two hours after its day ends.`
 	fn apps_reason_outside_period(&self) -> &'static str;
-	/// Reason: occurredAt was outside the action's open dates.
+	/// Reason: occurredAt was before the link, the start or the action's dates, or after them, or the action is paused, full or ended.
 	///
-	/// `It happened outside the action's dates`
+	/// `It happened before this person had linked your App and started the action, or the action wasn't open. A paused or full action takes no events.`
 	fn apps_reason_outside_window(&self) -> &'static str;
-	/// Reason: the action is paused, full, or held.
+	/// Reason: the attempt is no longer waiting for proof, or the action closed after the event happened.
 	///
-	/// `The action isn't taking proof right now`
+	/// `This person's attempt already has a result or is being checked, or the action wasn't open when Verily got this.`
 	fn apps_reason_unavailable(&self) -> &'static str;
-	/// Reason: the action key matched no live action.
+	/// Reason: the action key matched none of the owner's actions. “action” is the name of a field.
 	///
-	/// `No live action has that key`
+	/// `None of your actions has that key. Check “action” in the request.`
 	fn apps_reason_unknown_action(&self) -> &'static str;
+	/// Reason: the participant hasn't started the action for the event's day, or the event named another attempt.
+	///
+	/// `This person has no matching attempt. They have to start the action in Verily first, every day if it's daily.`
+	fn apps_reason_unknown_attempt(&self) -> &'static str;
 	/// Reason: the subject matched no linked participant.
 	///
-	/// `No participant has that link code`
+	/// `Nobody linked to your App has that subject. Someone who unlinks and links again gets a new one.`
 	fn apps_reason_unknown_subject(&self) -> &'static str;
 	/// Adds the typed redirect URI.
 	///
@@ -7653,23 +7661,23 @@ impl Messages for En {
 	fn apps_confirmation_accepted(&self) -> &'static str {
 		"Accepted"
 	}
-	fn apps_confirmation_attempt(&self, status: &str) -> String {
-		format!("Attempt: {status}")
+	fn apps_confirmation_action(&self, title: &str) -> String {
+		format!("Action: {title}")
 	}
 	fn apps_confirmation_code(&self, code: &str) -> String {
-		format!("Response code {code}")
+		format!("Code: {code}")
 	}
-	fn apps_confirmation_event(&self, event_id: &str, action_key: &str) -> String {
-		format!("Event {event_id} for {action_key}")
-	}
-	fn apps_confirmation_received(&self, date: &str) -> String {
-		format!("Received {date}")
+	fn apps_confirmation_event(&self, event_id: &str) -> String {
+		format!("Event ID: {event_id}")
 	}
 	fn apps_confirmation_rejected(&self) -> &'static str {
 		"Rejected"
 	}
+	fn apps_confirmations_body(&self) -> &'static str {
+		"Events your App sent and what Verily made of them, newest first."
+	}
 	fn apps_confirmations_empty(&self) -> &'static str {
-		"No confirmations yet. They show up here as your App sends them."
+		"No confirmations yet. They show up here once your App sends them."
 	}
 	fn apps_confirmations_failed(&self) -> &'static str {
 		"We couldn't load confirmations"
@@ -7680,8 +7688,8 @@ impl Messages for En {
 	fn apps_confirmations_loading(&self) -> &'static str {
 		"Loading confirmations…"
 	}
-	fn apps_confirmations_more(&self) -> &'static str {
-		"Load older"
+	fn apps_confirmations_unlisted(&self) -> &'static str {
+		"A request that Verily didn't decide on, for example with a wrong key or a malformed body, isn't listed. Check the answer your server got."
 	}
 	fn apps_deliveries_body(&self) -> &'static str {
 		"Calls and your server's responses, newest first."
@@ -7906,32 +7914,38 @@ impl Messages for En {
 	fn apps_rate_limited(&self) -> &'static str {
 		"That's a lot of requests in a short time. Wait a little, then try again."
 	}
-	fn apps_reason_already_complete(&self) -> &'static str {
-		"Already counted for this period"
+	fn apps_reason_attempt_missing(&self) -> &'static str {
+		"This action is set to “Verily asks it”, so the event has to name the attempt. Use the one from Verily's call."
 	}
 	fn apps_reason_confirmed(&self) -> &'static str {
-		"Counted toward the attempt"
+		"Verily counted it as proof."
+	}
+	fn apps_reason_not_asked(&self) -> &'static str {
+		"Verily wasn't waiting for an answer about that attempt. Name an attempt only to answer Verily's call, within 24 hours."
 	}
 	fn apps_reason_other(&self) -> &'static str {
-		"Not counted"
+		"Not counted."
 	}
 	fn apps_reason_out_of_range(&self) -> &'static str {
-		"The time was too far from now"
+		"Its time was more than 24 hours before Verily got it, or more than 5 minutes after. Send events right away and check your server's clock."
 	}
 	fn apps_reason_outside_period(&self) -> &'static str {
-		"It happened outside the current period"
+		"It happened on another day in the action's time zone. A daily action takes an event until two hours after its day ends."
 	}
 	fn apps_reason_outside_window(&self) -> &'static str {
-		"It happened outside the action's dates"
+		"It happened before this person had linked your App and started the action, or the action wasn't open. A paused or full action takes no events."
 	}
 	fn apps_reason_unavailable(&self) -> &'static str {
-		"The action isn't taking proof right now"
+		"This person's attempt already has a result or is being checked, or the action wasn't open when Verily got this."
 	}
 	fn apps_reason_unknown_action(&self) -> &'static str {
-		"No live action has that key"
+		"None of your actions has that key. Check “action” in the request."
+	}
+	fn apps_reason_unknown_attempt(&self) -> &'static str {
+		"This person has no matching attempt. They have to start the action in Verily first, every day if it's daily."
 	}
 	fn apps_reason_unknown_subject(&self) -> &'static str {
-		"No participant has that link code"
+		"Nobody linked to your App has that subject. Someone who unlinks and links again gets a new one."
 	}
 	fn apps_redirect_add(&self) -> &'static str {
 		"Add address"

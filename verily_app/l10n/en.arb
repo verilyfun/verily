@@ -1880,6 +1880,14 @@
   "@appsConfirmationsHeading": {
     "description": "Heading of an App's confirmation log."
   },
+  "appsConfirmationsBody": "Events your App sent and what Verily made of them, newest first.",
+  "@appsConfirmationsBody": {
+    "description": "Explains the confirmation log."
+  },
+  "appsConfirmationsUnlisted": "A request that Verily didn't decide on, for example with a wrong key or a malformed body, isn't listed. Check the answer your server got.",
+  "@appsConfirmationsUnlisted": {
+    "description": "Under the explanation of the confirmation log. Also true for a request over the limit, one held for safety, and an event id sent again with other fields."
+  },
   "appsConfirmationsLoading": "Loading confirmations…",
   "@appsConfirmationsLoading": {
     "description": "Shown while confirmations load."
@@ -1888,13 +1896,9 @@
   "@appsConfirmationsFailed": {
     "description": "Shown when confirmations fail to load."
   },
-  "appsConfirmationsEmpty": "No confirmations yet. They show up here as your App sends them.",
+  "appsConfirmationsEmpty": "No confirmations yet. They show up here once your App sends them.",
   "@appsConfirmationsEmpty": {
     "description": "Shown when an App has sent no confirmations."
-  },
-  "appsConfirmationsMore": "Load older",
-  "@appsConfirmationsMore": {
-    "description": "Button that loads older confirmations."
   },
   "appsConfirmationAccepted": "Accepted",
   "@appsConfirmationAccepted": {
@@ -1904,78 +1908,74 @@
   "@appsConfirmationRejected": {
     "description": "Confirmation outcome: Verily did not count it."
   },
-  "appsConfirmationEvent": "Event {eventId} for {actionKey}",
+  "appsConfirmationAction": "Action: {title}",
+  "@appsConfirmationAction": {
+    "description": "The title of the action that a confirmation counted for.",
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "appsConfirmationEvent": "Event ID: {eventId}",
   "@appsConfirmationEvent": {
-    "description": "The confirmation's event id and action key.",
+    "description": "The confirmation's event id, as the App sent it, for matching the App's own logs.",
     "placeholders": {
       "eventId": {
         "type": "String"
-      },
-      "actionKey": {
-        "type": "String"
       }
     }
   },
-  "appsConfirmationReceived": "Received {date}",
-  "@appsConfirmationReceived": {
-    "description": "When Verily received a confirmation.",
-    "placeholders": {
-      "date": {
-        "type": "String"
-      }
-    }
-  },
-  "appsConfirmationAttempt": "Attempt: {status}",
-  "@appsConfirmationAttempt": {
-    "description": "The participant's attempt status after a confirmation.",
-    "placeholders": {
-      "status": {
-        "type": "String"
-      }
-    }
-  },
-  "appsConfirmationCode": "Response code {code}",
+  "appsConfirmationCode": "Code: {code}",
   "@appsConfirmationCode": {
-    "description": "The machine-readable reason the App's server received, for developers matching logs.",
+    "description": "The machine-readable answer the App's server received, for developers matching logs.",
     "placeholders": {
       "code": {
         "type": "String"
       }
     }
   },
-  "appsReasonConfirmed": "Counted toward the attempt",
+  "appsReasonConfirmed": "Verily counted it as proof.",
   "@appsReasonConfirmed": {
     "description": "Reason: the confirmation counted."
   },
-  "appsReasonAlreadyComplete": "Already counted for this period",
-  "@appsReasonAlreadyComplete": {
-    "description": "Reason: the attempt for this period was already finished."
-  },
-  "appsReasonUnknownAction": "No live action has that key",
+  "appsReasonUnknownAction": "None of your actions has that key. Check “action” in the request.",
   "@appsReasonUnknownAction": {
-    "description": "Reason: the action key matched no live action."
+    "description": "Reason: the action key matched none of the owner's actions. “action” is the name of a field."
   },
-  "appsReasonUnknownSubject": "No participant has that link code",
+  "appsReasonUnknownSubject": "Nobody linked to your App has that subject. Someone who unlinks and links again gets a new one.",
   "@appsReasonUnknownSubject": {
     "description": "Reason: the subject matched no linked participant."
   },
-  "appsReasonOutOfRange": "The time was too far from now",
+  "appsReasonUnknownAttempt": "This person has no matching attempt. They have to start the action in Verily first, every day if it's daily.",
+  "@appsReasonUnknownAttempt": {
+    "description": "Reason: the participant hasn't started the action for the event's day, or the event named another attempt."
+  },
+  "appsReasonAttemptMissing": "This action is set to “Verily asks it”, so the event has to name the attempt. Use the one from Verily's call.",
+  "@appsReasonAttemptMissing": {
+    "description": "Reason: the App only answers Verily's calls about this action, and the event didn't say which. “Verily asks it” is the choice in the editor."
+  },
+  "appsReasonNotAsked": "Verily wasn't waiting for an answer about that attempt. Name an attempt only to answer Verily's call, within 24 hours.",
+  "@appsReasonNotAsked": {
+    "description": "Reason: the event named an attempt that Verily hadn't asked about, or whose question was answered or is over."
+  },
+  "appsReasonOutOfRange": "Its time was more than 24 hours before Verily got it, or more than 5 minutes after. Send events right away and check your server's clock.",
   "@appsReasonOutOfRange": {
     "description": "Reason: occurredAt was outside the accepted range."
   },
-  "appsReasonOutsideWindow": "It happened outside the action's dates",
-  "@appsReasonOutsideWindow": {
-    "description": "Reason: occurredAt was outside the action's open dates."
-  },
-  "appsReasonOutsidePeriod": "It happened outside the current period",
+  "appsReasonOutsidePeriod": "It happened on another day in the action's time zone. A daily action takes an event until two hours after its day ends.",
   "@appsReasonOutsidePeriod": {
-    "description": "Reason: occurredAt was outside the current daily period."
+    "description": "Reason: occurredAt was outside the current daily period and its grace."
   },
-  "appsReasonUnavailable": "The action isn't taking proof right now",
+  "appsReasonOutsideWindow": "It happened before this person had linked your App and started the action, or the action wasn't open. A paused or full action takes no events.",
+  "@appsReasonOutsideWindow": {
+    "description": "Reason: occurredAt was before the link, the start or the action's dates, or after them, or the action is paused, full or ended."
+  },
+  "appsReasonUnavailable": "This person's attempt already has a result or is being checked, or the action wasn't open when Verily got this.",
   "@appsReasonUnavailable": {
-    "description": "Reason: the action is paused, full, or held."
+    "description": "Reason: the attempt is no longer waiting for proof, or the action closed after the event happened."
   },
-  "appsReasonOther": "Not counted",
+  "appsReasonOther": "Not counted.",
   "@appsReasonOther": {
     "description": "Reason fallback for a code the app does not know."
   },

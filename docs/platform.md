@@ -256,6 +256,9 @@ failure, or any other fault rolls back and leaves the id unused, so the App
 retries the same event. A rejection receipt keeps the decision and a
 fingerprint of those fields, never the event body.
 
+The App's page lists the newest 50 decisions under **Confirmations**, each with
+its code and the reason in plain words.
+
 An optional `"attempt": "<attempt id>"` answers a pull check that is waiting on
 `pending` (below). A pull requirement accepts a push only in that form: a push
 without `attempt` returns 422 `pull_requires_attempt`, an unknown attempt 404
