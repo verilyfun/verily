@@ -451,6 +451,7 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 			"action_id",
 			"action_title",
 			"appeal",
+			"can_continue",
 			"id",
 			"no_reward",
 			"reason",
