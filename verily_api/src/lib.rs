@@ -1801,6 +1801,23 @@ pub struct VerilyAppDeliveryRow {
 	pub created_at_unix: Option<i64>,
 }
 
+/// What became of one event that an App sent to confirm someone. It never says
+/// whom the event was about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerilyAppConfirmation {
+	pub id: String,
+	/// The event's id, as the App sent it.
+	pub event_id: String,
+	pub accepted: bool,
+	/// The code that the App's server got. A newer server may send one that this
+	/// build doesn't know. `None` for a refusal from before there were codes.
+	pub code: Option<String>,
+	/// The action that an accepted event counted for. A refused event doesn't
+	/// keep its action.
+	pub action_title: Option<String>,
+	pub received_at_unix: i64,
+}
+
 /// What a partner's request asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

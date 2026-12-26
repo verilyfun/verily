@@ -114,7 +114,12 @@ pub struct VerilyAppLinkCodeRow {
 }
 
 /// Partner-posted confirmation that an external requirement was met.
-#[table(name = "verily_app_confirmations", index(app_id), index(action_id))]
+#[table(
+	name = "verily_app_confirmations",
+	index(app_id),
+	index(app_id, created_at),
+	index(action_id)
+)]
 pub struct VerilyAppConfirmationRow {
 	pub id: Id<VerilyAppConfirmationRow>,
 	#[db(on_delete = cascade)]
@@ -144,7 +149,11 @@ pub struct VerilyAppConfirmationRow {
 /// before the delivery wrote anything, so a retry reproduces it exactly. The
 /// row keeps the decision and a digest of the normalized event fields; the
 /// subject, action, occurrence time, attempt, and body never reach it.
-#[table(name = "verily_app_confirmation_receipts", unique(app_id, event_id))]
+#[table(
+	name = "verily_app_confirmation_receipts",
+	index(app_id, created_at),
+	unique(app_id, event_id)
+)]
 pub struct VerilyAppConfirmationReceiptRow {
 	pub id: Id<VerilyAppConfirmationReceiptRow>,
 	#[db(on_delete = cascade)]

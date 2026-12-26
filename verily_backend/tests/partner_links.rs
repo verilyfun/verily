@@ -30,6 +30,7 @@ use verily_api::AttemptOpened;
 use verily_api::AttemptStatus;
 use verily_api::ProofKind;
 use verily_api::ProofMeasurement;
+use verily_api::VerilyAppConfirmation;
 use verily_api::VerilyAppCreated;
 use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::AppLinkCode;
@@ -41,6 +42,7 @@ use verily_app::ops::CreateApp;
 use verily_app::ops::DecideAppLink;
 use verily_app::ops::DescribeAppLink;
 use verily_app::ops::GetAction;
+use verily_app::ops::ListAppConfirmations;
 use verily_app::ops::ListMyApps;
 use verily_app::ops::ListReviewQueue;
 use verily_app::ops::RemoveAppRedirectUri;
@@ -59,6 +61,8 @@ use verily_backend::schema::EvidenceDecision;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewAttempt;
 use verily_backend::schema::NewEvidence;
+use verily_backend::schema::NewVerilyAppConfirmationReceiptRow;
+use verily_backend::schema::NewVerilyAppConfirmationRow;
 use verily_backend::schema::NewVerilyAppLinkRow;
 use verily_backend::schema::VerilyAppConfirmationReceiptRow;
 use verily_backend::schema::VerilyAppConfirmationRow;
@@ -2582,6 +2586,225 @@ async fn a_late_event_without_its_period_attempt_is_refused_and_creates_none() {
 		world.call(&person.identity, status(&today)).await.unwrap(),
 		Some(("hiker".into(), AppProofPhase::AwaitPush))
 	);
+}
+
+async fn confirmations(
+	world: &World,
+	owner: &Person,
+	app: &VerilyAppCreated,
+) -> Vec<VerilyAppConfirmation> {
+	let list = ListAppConfirmations {
+		app_id: app.app.id.clone(),
+	};
+	world.call(&owner.identity, list).await.unwrap()
+}
+
+/// Each event of the list with its code and the action it counted for.
+fn told(list: &[VerilyAppConfirmation]) -> Vec<(&str, Option<&str>, Option<&str>)> {
+	list.iter()
+		.map(|row| {
+			assert_eq!(row.accepted, row.action_title.is_some(), "{row:?}");
+			(
+				row.event_id.as_str(),
+				row.code.as_deref(),
+				row.action_title.as_deref(),
+			)
+		})
+		.collect()
+}
+
+#[tokio::test]
+async fn an_owner_sees_what_became_of_each_confirmation_but_not_of_whom() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let stranger = world.person("stranger@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let sibling = register(&world, &owner, "sibling").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member-42").await;
+	assert_eq!(confirmations(&world, &owner, &app).await, []);
+
+	let named = |id: &str, change: &dyn Fn(&mut Value)| {
+		let mut body = event(&subject);
+		body["eventId"] = json!(id);
+		change(&mut body);
+		body
+	};
+	let send = async |body: &Value| {
+		let answer = deliver(&world, &app, body).await;
+		let status = answer.status();
+		(status, read(answer, status).await)
+	};
+	let started = Utc::now().timestamp();
+	let early = named("evt:early", &|_| {});
+	assert_eq!(send(&early).await.1["error"], "unknown_attempt");
+	let opened = begin(&world, &person, &action).await;
+	let other_action = named("evt:action", &|body| body["action"] = json!("swim"));
+	assert_eq!(send(&other_action).await.1["error"], "unknown_action");
+	let nobody = "vls_ZYXWVUTSRQPONMLKJIHGFE";
+	let other_subject = named("evt:subject", &|body| body["subject"] = json!(nobody));
+	assert_eq!(send(&other_subject).await.1["error"], "unknown_subject");
+	let done = named("evt:done", &|_| {});
+	assert_eq!(send(&done).await.1["status"], "accepted");
+	let again = named("evt:again", &|_| {});
+	assert_eq!(send(&again).await.1["error"], "action_unavailable");
+
+	// An event that comes again keeps its one entry. What was never decided has
+	// none: an id with other fields, a wrong key, and a malformed body.
+	assert_eq!(send(&done).await.1["status"], "duplicate");
+	assert_eq!(send(&early).await.1["duplicate"], true);
+	let conflict = named("evt:done", &|body| body["action"] = json!("swim"));
+	assert_eq!(send(&conflict).await.1["error"], "event_conflict");
+	let malformed = named("evt malformed", &|_| {});
+	assert_eq!(send(&malformed).await.1["error"], "invalid_field");
+	let mut wrong_key = app.clone();
+	wrong_key.api_key_once.push('x');
+	let refused = deliver(&world, &wrong_key, &named("evt:key", &|_| {})).await;
+	assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+	let list = confirmations(&world, &owner, &app).await;
+	assert_eq!(
+		told(&list),
+		[
+			("evt:again", Some("action_unavailable"), None),
+			("evt:done", Some("accepted"), Some("Take a walk")),
+			("evt:subject", Some("unknown_subject"), None),
+			("evt:action", Some("unknown_action"), None),
+			("evt:early", Some("unknown_attempt"), None),
+		]
+	);
+	let now = Utc::now().timestamp();
+	assert!(
+		list.iter()
+			.all(|row| (started..=now).contains(&row.received_at_unix))
+	);
+
+	let answer = serde_json::to_string(&list).unwrap();
+	for secret in [
+		subject.as_str(),
+		nobody,
+		"member-42",
+		"walker",
+		opened.attempt_id.as_str(),
+		&person.account().to_string(),
+		"digest",
+	] {
+		assert!(!answer.contains(secret), "{secret} in {answer}");
+	}
+
+	let mine = ListAppConfirmations {
+		app_id: app.app.id.clone(),
+	};
+	assert_unauthorized(world.call(&world.anonymous(), mine.clone()).await);
+	assert_not_found(world.call(&stranger.identity, mine).await);
+	assert_eq!(confirmations(&world, &owner, &sibling).await, []);
+
+	let revoke = UpdateApp {
+		app_id: app.app.id.clone(),
+		name: "hiker".into(),
+		webhook_url: None,
+		active: false,
+	};
+	world.call(&owner.identity, revoke).await.unwrap();
+	assert_eq!(confirmations(&world, &owner, &app).await, list);
+}
+
+#[tokio::test]
+async fn the_newest_fifty_confirmations_are_listed_whichever_way_they_ended() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let sibling = register(&world, &owner, "sibling").await;
+	let action = Id::from_uuid(publish(&world, &app).await.parse().unwrap());
+	let sys = world.db.system("fill the confirmations of an app");
+	let now = Utc::now();
+	let accept = async |app: &VerilyAppCreated, event_id: String, verified, minutes| {
+		let row = NewVerilyAppConfirmationRow {
+			app_id: partner_app(app),
+			action_id: action,
+			external_user_id: "member".into(),
+			idempotency_key: event_id,
+			verified,
+			payload_digest: None,
+		}
+		.insert(&sys)
+		.await
+		.unwrap();
+		VerilyAppConfirmationRow::update()
+			.filter(|other| other.id.eq(row.id))
+			.set(
+				|row| row.created_at,
+				now - chrono::Duration::minutes(minutes),
+			)
+			.run(&sys)
+			.await
+			.unwrap();
+		row.id.to_string()
+	};
+	let refuse = async |event_id: String, minutes| {
+		let row = NewVerilyAppConfirmationReceiptRow {
+			app_id: partner_app(&app),
+			event_id,
+			payload_digest: support::digest(1),
+			rejection_code: "unknown_subject".into(),
+		}
+		.insert(&sys)
+		.await
+		.unwrap();
+		VerilyAppConfirmationReceiptRow::update()
+			.filter(|other| other.id.eq(row.id))
+			.set(
+				|row| row.created_at,
+				now - chrono::Duration::minutes(minutes),
+			)
+			.run(&sys)
+			.await
+			.unwrap();
+		row.id.to_string()
+	};
+	// Every fourth event was accepted, and the newest was stored last.
+	let mut expected = Vec::new();
+	for minutes in (1..=60).rev() {
+		let event_id = format!("evt:{minutes}");
+		if minutes % 4 == 0 {
+			accept(&app, event_id.clone(), true, minutes).await;
+		} else {
+			refuse(event_id.clone(), minutes).await;
+		}
+		expected.insert(0, event_id);
+	}
+	let ids = async || {
+		let list = confirmations(&world, &owner, &app).await;
+		list.into_iter().map(|row| row.event_id).collect::<Vec<_>>()
+	};
+	assert_eq!(ids().await, expected[..50]);
+
+	// More accepted ones than fit, and all at the same moment as the refused
+	// ones, so only their ids can order them. Another App's stay out.
+	let mut same = Vec::new();
+	for number in 0..60 {
+		let event_id = format!("evt:same-{number}");
+		let id = if number % 10 == 0 {
+			refuse(event_id.clone(), 0).await
+		} else {
+			accept(&app, event_id.clone(), true, 0).await
+		};
+		same.push((id, event_id));
+	}
+	accept(&sibling, "evt:sibling".into(), true, 0).await;
+	same.sort_unstable();
+	let newest = same.into_iter().rev().take(50);
+	let newest = newest.map(|(_, event_id)| event_id).collect::<Vec<_>>();
+	for _ in 0..2 {
+		assert_eq!(ids().await, newest);
+	}
+
+	// Only the request form from before the events could say that somebody
+	// didn't do it. The App's server got no code for that.
+	accept(&app, "old-1".into(), false, -1).await;
+	let list = confirmations(&world, &owner, &app).await;
+	assert_eq!(told(&list)[0], ("old-1", None, None));
 }
 
 /// The App's stored confirmation budget, read outside the request it bounds.
