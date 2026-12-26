@@ -4360,6 +4360,10 @@
   "@meAppealBody": {
     "description": "Explains the appeal form."
   },
+  "meAppealProofShared": "Whoever decides your appeal can open your proof until it's decided.",
+  "@meAppealProofShared": {
+    "description": "Above the button that sends an appeal: the action's creator or a Verily reviewer then sees the rejected photo or recording."
+  },
   "meAppealReasonLabel": "What should they know?",
   "@meAppealReasonLabel": {
     "description": "Label of the appeal reason field."

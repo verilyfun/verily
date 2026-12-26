@@ -4627,6 +4627,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Nobody answered within 30 days, and we delete proof after that. So this appeal can't be accepted any more.`
 	fn me_appeal_proof_gone(&self) -> &'static str;
+	/// Above the button that sends an appeal: the action's creator or a Verily reviewer then sees the rejected photo or recording.
+	///
+	/// `Whoever decides your appeal can open your proof until it's decided.`
+	fn me_appeal_proof_shared(&self) -> &'static str;
 	/// Explains the appeal reason's maximum length.
 	///
 	/// `Up to 1,000 characters.`
@@ -10117,6 +10121,9 @@ impl Messages for En {
 	}
 	fn me_appeal_proof_gone(&self) -> &'static str {
 		"Nobody answered within 30 days, and we delete proof after that. So this appeal can't be accepted any more."
+	}
+	fn me_appeal_proof_shared(&self) -> &'static str {
+		"Whoever decides your appeal can open your proof until it's decided."
 	}
 	fn me_appeal_reason_helper(&self) -> &'static str {
 		"Up to 1,000 characters."

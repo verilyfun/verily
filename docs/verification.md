@@ -758,13 +758,15 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   (`list_review_appeals`, `resolve_appeal`), and nobody decides their own. The
   time to appeal ends a week after the refusal (`TIME_TO_APPEAL` in
   `verily_backend/src/serve/review.rs`), and the app shows that moment next to
-  the refusal. The proof is never deleted before it. An open appeal keeps the proof for up to 30 days more, as
+  the refusal. The proof is never deleted before it. An open appeal keeps the
+  proof for up to 30 days more, as
   [evidence storage](evidence-storage.md#retention) says.
   - Whoever decides sees the proof first (`get_appeal_proof`): what it had to
     show, the word to listen for, and the recording behind the same five-minute
     link that reviewers get. The answer holds only rejected proof of that one
     attempt, and it ends with the appeal. Nobody else can ask for it, the
-    participant included.
+    participant included. The form that sends the appeal says that whoever
+    decides can open the proof.
   - The app offers **Accept** once every recording was opened. When the original
     is gone, the appeal can only be turned down, and the participant is told so
     beside it.

@@ -292,6 +292,7 @@ fn appeal_form(
 				.build(),
 		)
 		.child(chrome::Muted(l10n.me_appeal_reason_helper()))
+		.child(chrome::Muted(l10n.me_appeal_proof_shared()))
 		.child(
 			View()
 				.class(theme::STACK)
@@ -582,6 +583,8 @@ mod tests {
 			.enter_text(&Finder::label("What should they know?"), "First draft")
 			.unwrap();
 		tester.pump();
+		let shared = "Whoever decides your appeal can open your proof until it's decided.";
+		assert!(tester.tree().contains(shared));
 		tester.tap(&button("Cancel")).unwrap();
 		tester.pump();
 		assert!(
