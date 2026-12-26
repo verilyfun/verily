@@ -605,7 +605,7 @@ mod tests {
 	use leptoskit_testing::Finder;
 
 	use super::*;
-	use crate::partner_test::{button, credential_count, tester};
+	use crate::partner_test::{Visit, button, credential_count, tester};
 
 	fn app(active: bool) -> VerilyAppRow {
 		VerilyAppRow {
@@ -797,6 +797,28 @@ mod tests {
 			assert_eq!(words("invalidRedirectUri"), l10n.apps_redirect_invalid());
 			assert_eq!(words("private diagnostic"), l10n.error_generic());
 		});
+	}
+
+	#[test]
+	fn an_app_named_without_a_latin_letter_has_its_page() {
+		let route = Route::AppDetail(AppDetail {
+			app: "first".into(),
+		});
+		let page = Visit::open(route, |client| {
+			let app = VerilyAppRow {
+				name: "日本語".into(),
+				slug: "app-0a1b2c3d".into(),
+				..app(true)
+			};
+			client.set_query_data(
+				&query_scope::<ListMyApps>(),
+				ListMyApps {}.into(),
+				vec![app],
+			);
+		});
+		for text in ["日本語", "app-0a1b2c3d", "Active"] {
+			assert_eq!(page.shows(text), 1, "{text}");
+		}
 	}
 
 	#[test]
