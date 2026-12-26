@@ -67,6 +67,10 @@ or fill in **The action** yourself:
   and anything that would make the proof fail. It's optional, and can be up to
   4,000 characters.
 
+Text with emoji, accents or another script can be too long sooner, because
+Verily also counts bytes: at most 160 for the title and 4,000 for the text. A
+Chinese character takes three.
+
 If **Describe the action** drafts one for you, check every field before you
 save.
 
@@ -475,6 +479,10 @@ offering the reward first and asks your wallet second. If you decline, the card
 shows **Approve in your wallet**. Select it to finish. If you never do, your
 refund date stays where it was when you funded the reward.
 
+**Payouts stop sooner than that, whatever you do in your wallet.** Verily sends
+none after the number of days you chose, counted from when you selected **End the
+reward**. Tell the people who passed to link a wallet before then.
+
 Ending the reward doesn't stop the action. It stays live, and people can still
 do it for nothing. Pause it too if you don't want that.
 
@@ -631,7 +639,11 @@ These catch people out:
 - **The participant goes first.** They must link your App and start the action
   in Verily before the time in `occurredAt`. Otherwise the confirmation is
   refused, for example with `unknown_subject`, `unknown_attempt`, or
-  `occurred_outside_window`. Send it within 24 hours.
+  `occurred_outside_window`.
+- **Send the confirmation soon.** It's refused more than 24 hours after
+  `occurredAt`, and once the action is paused, full or past its end. For a
+  daily action it also has to arrive within two hours after the day of
+  `occurredAt` ends, in the action's time zone.
 - **You can't confirm yourself.** Test with a second account.
 - **An `eventId` is answered once.** Use a new one after you fix a refused
   confirmation. Send the same one again only to repeat a request whose answer

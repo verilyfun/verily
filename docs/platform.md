@@ -217,9 +217,11 @@ the same with `"duplicate"`. A business rejection answers
 codes:
 
 - 404 `unknown_action`, `unknown_subject`, or `unknown_attempt`.
-- 409 `action_unavailable` or `no_open_pull_check`.
+- 409 `action_unavailable` (for example, the action is no longer open when the
+  event arrives) or `no_open_pull_check`.
 - 422 `occurred_at_out_of_range` (more than 24 hours ago or 5 minutes ahead),
-  `occurred_outside_period`, `occurred_outside_window`, or
+  `occurred_outside_period` (for a daily action, its day ended more than two hours
+  ago in the action's time zone), `occurred_outside_window`, or
   `pull_requires_attempt`.
 
 An event id is answered once. The first answer for it — accepted, or a
