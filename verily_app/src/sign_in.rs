@@ -247,6 +247,7 @@ fn provider_return(route: Option<Route>) -> String {
 			Route::VerifyRequest(request) => request.valid(),
 			Route::Action(page) => valid_id(&page.action),
 			Route::EditAction(page) => valid_id(&page.action),
+			Route::CopyAction(page) => valid_id(&page.action),
 			Route::AppDetail(page) => valid_id(&page.app),
 			Route::Create | Route::NewAction | Route::Me | Route::Appeals | Route::Apps => true,
 			_ => false,
@@ -262,7 +263,7 @@ fn provider_return(route: Option<Route>) -> String {
 fn purpose(route: &Route, l10n: &L10n) -> Option<&'static str> {
 	Some(match route {
 		Route::Action(_) | Route::Capture(_) => l10n.sign_in_title_do_action(),
-		Route::Create | Route::NewAction | Route::EditAction(_) => {
+		Route::Create | Route::NewAction | Route::EditAction(_) | Route::CopyAction(_) => {
 			l10n.sign_in_title_create_action()
 		}
 		Route::Me | Route::Appeals => l10n.sign_in_title_private_history(),
@@ -628,6 +629,7 @@ mod tests {
 			("/create", "Sign in to post an action"),
 			("/actions/new", "Sign in to post an action"),
 			("/actions/river/edit", "Sign in to post an action"),
+			("/actions/river/copy", "Sign in to post an action"),
 			("/me", "Sign in to see your proof and payouts"),
 			("/appeals", "Sign in to see your proof and payouts"),
 			("/apps", "Sign in to manage your Verily Apps"),
@@ -715,6 +717,7 @@ mod tests {
 			"/create",
 			"/actions/new",
 			"/actions/river/edit",
+			"/actions/river/copy",
 			"/me",
 			"/apps/hiker",
 			"/link",
@@ -1014,6 +1017,7 @@ mod tests {
 			"/actions/0198a1b2-6c3d-7e4f-8a90-b1c2d3e4f506",
 			"/actions/new",
 			"/actions/river/edit",
+			"/actions/river/copy",
 			"/create",
 			"/me",
 			"/appeals",

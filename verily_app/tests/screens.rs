@@ -105,7 +105,7 @@ fn the_wallet_challenge_is_the_text_to_sign() {
 	assert!(!object.contains_key("secret"));
 }
 
-fn routes() -> [Route; 18] {
+fn routes() -> [Route; 19] {
 	[
 		Route::Index,
 		Route::SignIn(verily_app::SignIn::default()),
@@ -123,6 +123,9 @@ fn routes() -> [Route; 18] {
 		Route::Create,
 		Route::NewAction,
 		Route::EditAction(verily_app::EditAction {
+			action: "plant-a-tree".into(),
+		}),
+		Route::CopyAction(verily_app::CopyAction {
 			action: "plant-a-tree".into(),
 		}),
 		Route::Me,

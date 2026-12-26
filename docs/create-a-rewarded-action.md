@@ -147,7 +147,7 @@ And under **Be at a place**:
 Save the draft and select **Show venue code**. Show that screen at the venue.
 Each code works for one person and lasts five minutes, and the screen gets a
 new one by itself. A photo of the code is no use later. Once the action is live,
-open it from **Create** with **Edit** to show the code again.
+open it from **Create** with **Details** to show the code again.
 
 ## 4. Set the place and the radius
 
@@ -431,8 +431,14 @@ people looked at the page, or why proof was rejected.
 - **Many aren't accepted.** What people read probably doesn't say what the proof
   has to show.
 
-You can't edit a published action. Pause it, post a better one, and
-[end the reward early](#end-the-reward-early) if the first one has money left.
+You can't edit a published action. Pause it and post a better one: open it from
+**Create** with **Details** and select **Make a copy**. That fills in a new
+action with everything but the dates. Nothing is saved until you save it, and it
+needs a reward of its own. [End the reward early](#end-the-reward-early) if the
+first one has money left.
+
+To run an action again once it has ended or is full, select **Make a copy** on
+it in **Create**.
 
 ## 9. Handle reviews and appeals
 

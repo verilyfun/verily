@@ -76,27 +76,35 @@ impl Schedule {
 	}
 
 	pub fn load(self, amount: String, schedule: DraftSchedule) {
-		self.recurrence.set(schedule.recurrence);
-		self.zone.set(schedule.time_zone.clone());
+		self.copy(&amount, &schedule);
 		self.opens.load(schedule.opens_at.as_deref());
 		self.closes.load(schedule.closes_at.as_deref());
+		if !amount.is_empty() {
+			self.expiry.load(schedule.expires_at.as_deref());
+			if self.ends().is_ok_and(|end| end == self.closing()) {
+				self.expiry.follow_close();
+			}
+		}
+		self.funding.set(schedule.funding);
+		self.saved.set(Some((amount, schedule)));
+	}
+
+	/// Takes over how another action runs and what it gives out for `amount`.
+	/// When it runs and whether that was funded stay behind.
+	pub fn copy(self, amount: &str, other: &DraftSchedule) {
+		self.recurrence.set(other.recurrence);
+		self.zone.set(other.time_zone.clone());
 		self.capacity.set(
-			schedule
+			other
 				.max_verified_completions
 				.map(|n| n.to_string())
 				.unwrap_or_default(),
 		);
 		if !amount.is_empty() {
-			self.payouts.set(schedule.max_payouts.to_string());
-			self.wins.set(schedule.max_wins_per_account.to_string());
-			self.expiry.load(schedule.expires_at.as_deref());
-			if self.ends().is_ok_and(|end| end == self.closing()) {
-				self.expiry.follow_close();
-			}
-			self.delay.set(schedule.refund_delay_days.to_string());
+			self.payouts.set(other.max_payouts.to_string());
+			self.wins.set(other.max_wins_per_account.to_string());
+			self.delay.set(other.refund_delay_days.to_string());
 		}
-		self.funding.set(schedule.funding);
-		self.saved.set(Some((amount, schedule)));
 	}
 
 	/// Takes over how often an AI draft says the action happens. A draft without

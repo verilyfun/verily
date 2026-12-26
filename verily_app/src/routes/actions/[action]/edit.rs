@@ -5,6 +5,7 @@ use leptoskit::prelude::Element;
 use leptoskit_router::Route;
 
 use crate::editor::Editor;
+use crate::editor::Start;
 use crate::routes::Navigation;
 
 /// `/actions/:action/edit`.
@@ -16,5 +17,5 @@ pub struct EditAction {
 /// The saved draft, or the published action as it stands.
 #[component]
 pub fn Page(route: &EditAction, navigation: &Navigation) -> Element {
-	Editor(Some(route.action.clone()), navigation.clone())
+	Editor(Start::Own(route.action.clone()), navigation.clone())
 }

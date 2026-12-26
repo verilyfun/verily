@@ -23,6 +23,7 @@ use verily_ink::sketches;
 
 use crate::availability;
 use crate::chrome;
+use crate::editor::make_copy;
 use crate::l10n::use_l10n;
 use crate::model::ActionAvailability;
 use crate::model::DraftRow;
@@ -205,6 +206,20 @@ fn offered(row: &DraftRow) -> Option<bool> {
 	}
 }
 
+/// Whether its creator can still change what it says. A draft that's held back
+/// is one too.
+fn is_draft(row: &DraftRow) -> bool {
+	!row.live && !row.paused && state(row) != ActionAvailability::Completed
+}
+
+/// Whether it's done for good, so running it once more takes a new one.
+fn is_over(row: &DraftRow) -> bool {
+	matches!(
+		state(row),
+		ActionAvailability::Closed | ActionAvailability::Full | ActionAvailability::Completed
+	)
+}
+
 /// One of the creator's actions, with how it's going and what it needs next.
 #[component]
 fn DraftCard(navigation: Navigation, row: DraftRow, seen: RwSignal<Seen>) -> Element {
@@ -226,6 +241,12 @@ fn draft_card(
 	let manage = navigation.clone();
 	let pause_id = row.id.clone();
 	let offer = offered(&row);
+	let copy = is_over(&row).then(|| make_copy(navigation.clone(), row.id.clone()));
+	let details = if is_draft(&row) {
+		l10n.hub_edit()
+	} else {
+		l10n.hub_details()
+	};
 	let pause = mutation(
 		&format!("hub.{}.pause", row.id),
 		pause.with_on_success_async(move |args| async move {
@@ -306,7 +327,7 @@ fn draft_card(
 					.class(theme::ROW)
 					.child(
 						chrome::Quiet::builder()
-							.label(l10n.hub_edit())
+							.label(details)
 							.on_press(move || {
 								navigation.navigate(EditAction { action: id.clone() })
 							})
@@ -341,6 +362,13 @@ fn draft_card(
 							.seed(seed + 3)
 							.build()
 					}))
+					.children(copy.map(|copy| {
+						chrome::Quiet::builder()
+							.label(l10n.hub_copy())
+							.on_press(copy)
+							.seed(seed + 3)
+							.build()
+					}))
 					.child(
 						chrome::Quiet::builder()
 							.label(l10n.hub_view())
@@ -365,6 +393,7 @@ mod tests {
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};
 
+	use crate::CopyAction;
 	use crate::model::ActionAvailability;
 	use crate::model::ActionDetail;
 	use crate::model::ActionUptake;
@@ -518,6 +547,62 @@ mod tests {
 				let line = ui.find(&Finder::text(says)).unwrap().frame;
 				assert!(title.y + title.height <= line.y, "{stands:?}: {line:?}");
 				assert!(line.x >= 16.0 && line.x + line.width <= width - 16.0);
+			}
+		}
+	}
+
+	#[test]
+	fn only_a_draft_is_edited_and_only_what_is_over_is_copied_from_here() {
+		use ActionAvailability::{
+			AppUnavailable, Closed, Completed, Draft, Full, Held, NotYetOpen, Open, Paused,
+		};
+		const NAMES: [&str; 3] = ["Edit", "Details", "Make a copy"];
+
+		for (live, paused, stands, offers) in [
+			(false, false, Draft, [1, 0, 0]),
+			(true, false, Open, [0, 1, 0]),
+			(true, false, NotYetOpen, [0, 1, 0]),
+			(false, true, Paused, [0, 1, 0]),
+			(true, false, AppUnavailable, [0, 1, 0]),
+			(true, false, Closed, [0, 1, 1]),
+			(false, true, Closed, [0, 1, 1]),
+			(true, false, Full, [0, 1, 1]),
+			(false, true, Full, [0, 1, 1]),
+			(false, false, Completed, [0, 1, 1]),
+			(true, false, Held, [0, 1, 0]),
+			(false, true, Held, [0, 1, 0]),
+			// Its creator can still change it while it's under review.
+			(false, false, Held, [1, 0, 0]),
+		] {
+			let (mut ui, navigation) = screen(vec![DraftRow {
+				live,
+				paused,
+				availability: Some(stands),
+				..row("bridge", None)
+			}]);
+			let found = NAMES.map(|name| ui.find_all(&button(name)).len());
+			assert_eq!(found, offers, "{stands:?}, live: {live}, paused: {paused}");
+			let action = || "bridge".to_owned();
+			for (name, opens) in [
+				("Edit", Route::EditAction(EditAction { action: action() })),
+				(
+					"Details",
+					Route::EditAction(EditAction { action: action() }),
+				),
+				(
+					"Make a copy",
+					Route::CopyAction(CopyAction { action: action() }),
+				),
+			] {
+				let Ok(found) = ui.find(&button(name)) else {
+					continue;
+				};
+				let frame = found.frame;
+				assert!(frame.height >= 44.0 && frame.x + frame.width <= 304.0);
+				ui.tap(&button(name)).unwrap();
+				assert_eq!(navigation.current(), opens, "{stands:?}");
+				assert!(navigation.back());
+				ui.pump();
 			}
 		}
 	}

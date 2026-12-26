@@ -236,6 +236,16 @@
   "@editorEditSubtitle": {
     "description": "Breadcrumb under the edit-action title while the action is still a draft."
   },
+  "editorCopyOf": "This is a copy of “{title}”, without its dates.",
+  "@editorCopyOf": {
+    "description": "Under New action, when the form started as a copy of one of the creator's actions. The dates are when it opens, when it closes, and when its reward ends.",
+    "placeholders": {
+      "title": {
+        "type": "String",
+        "example": "Photograph the river"
+      }
+    }
+  },
   "editorReadOnly": "This action has been published, so its details can't change.",
   "@editorReadOnly": {
     "description": "Shown once above a live, paused, or finished action's read-only form, and when the server refuses to save one."
@@ -1519,6 +1529,14 @@
   "hubEdit": "Edit",
   "@hubEdit": {
     "description": "Button that opens the action editor."
+  },
+  "hubDetails": "Details",
+  "@hubDetails": {
+    "description": "Button that opens what a published action says, in place of Edit. Nothing in it can change any more."
+  },
+  "hubCopy": "Make a copy",
+  "@hubCopy": {
+    "description": "Button on a published action that opens the form for a new one, filled in from this one. Nothing is saved yet."
   },
   "hubView": "View action",
   "@hubView": {

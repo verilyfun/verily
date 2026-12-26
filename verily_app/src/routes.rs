@@ -5,6 +5,8 @@
 pub mod actions {
 	#[path = "[action]"]
 	pub mod action {
+		#[path = "copy.rs"]
+		pub mod copy;
 		#[path = "edit.rs"]
 		pub mod edit;
 		#[path = "index.rs"]
@@ -67,6 +69,7 @@ pub mod tabs {
 	#[path = "me.rs"]
 	pub mod me;
 }
+pub use actions::action::copy::CopyAction;
 pub use actions::action::edit::EditAction;
 pub use actions::action::index::Action;
 pub use actions::new::NewAction;
@@ -114,6 +117,8 @@ pub enum Route {
 	AppDetail(AppDetail),
 	/// `/r/:request`
 	VerifyRequest(VerifyRequest),
+	/// `/actions/:action/copy`
+	CopyAction(CopyAction),
 	/// `/actions/:action/edit`
 	EditAction(EditAction),
 	/// `/capture/:attempt/:requirement`
@@ -161,6 +166,11 @@ impl ::core::convert::From<VerifyRequest> for Route {
 		Self::VerifyRequest(route)
 	}
 }
+impl ::core::convert::From<CopyAction> for Route {
+	fn from(route: CopyAction) -> Self {
+		Self::CopyAction(route)
+	}
+}
 impl ::core::convert::From<EditAction> for Route {
 	fn from(route: EditAction) -> Self {
 		Self::EditAction(route)
@@ -192,6 +202,11 @@ const _: () = ::leptoskit_router::__private::require_field(
 	"`VerifyRequest` needs a field named `request`",
 );
 const _: () = ::leptoskit_router::__private::require_field(
+	<CopyAction as ::leptoskit_router::RouteParams>::FIELDS,
+	"action",
+	"`CopyAction` needs a field named `action`",
+);
+const _: () = ::leptoskit_router::__private::require_field(
 	<EditAction as ::leptoskit_router::RouteParams>::FIELDS,
 	"action",
 	"`EditAction` needs a field named `action`",
@@ -208,7 +223,7 @@ const _: () = ::leptoskit_router::__private::require_field(
 );
 /// Each route's pattern, in the order of the variants: what its href
 /// writes.
-const PATTERNS: [::leptoskit_router::Pattern; 19] = [
+const PATTERNS: [::leptoskit_router::Pattern; 20] = [
 	::leptoskit_router::Pattern::new(&[]),
 	::leptoskit_router::Pattern::new(&[::leptoskit_router::Segment::Static("appeals")]),
 	::leptoskit_router::Pattern::new(&[::leptoskit_router::Segment::Static("apps")]),
@@ -243,6 +258,11 @@ const PATTERNS: [::leptoskit_router::Pattern; 19] = [
 	::leptoskit_router::Pattern::new(&[
 		::leptoskit_router::Segment::Static("actions"),
 		::leptoskit_router::Segment::Param("action"),
+		::leptoskit_router::Segment::Static("copy"),
+	]),
+	::leptoskit_router::Pattern::new(&[
+		::leptoskit_router::Segment::Static("actions"),
+		::leptoskit_router::Segment::Param("action"),
 		::leptoskit_router::Segment::Static("edit"),
 	]),
 	::leptoskit_router::Pattern::new(&[
@@ -258,7 +278,7 @@ const PATTERNS: [::leptoskit_router::Pattern; 19] = [
 const ROUTES: [(
 	::leptoskit_router::__private::Shape,
 	::leptoskit_router::__private::ReadRoute<Route>,
-); 19] = [
+); 20] = [
 	(
 		::leptoskit_router::__private::Shape::new(&[], &[]),
 		|_, _| ::core::option::Option::Some(Route::Index),
@@ -416,6 +436,21 @@ const ROUTES: [(
 			&[
 				::leptoskit_router::Segment::Static("actions"),
 				::leptoskit_router::Segment::Param("action"),
+				::leptoskit_router::Segment::Static("copy"),
+			],
+			&[],
+		),
+		|captures, url| {
+			::leptoskit_router::__private::decode(captures, url)
+				.ok()
+				.map(Route::CopyAction)
+		},
+	),
+	(
+		::leptoskit_router::__private::Shape::new(
+			&[
+				::leptoskit_router::Segment::Static("actions"),
+				::leptoskit_router::Segment::Param("action"),
 				::leptoskit_router::Segment::Static("edit"),
 			],
 			&[],
@@ -480,9 +515,10 @@ impl ::leptoskit_router::Routable for Route {
 			Self::Approve(route) => PATTERNS[13].href(route),
 			Self::AppDetail(route) => PATTERNS[14].href(route),
 			Self::VerifyRequest(route) => PATTERNS[15].href(route),
-			Self::EditAction(route) => PATTERNS[16].href(route),
-			Self::Capture(route) => PATTERNS[17].href(route),
-			Self::NotFound(route) => PATTERNS[18].href(route),
+			Self::CopyAction(route) => PATTERNS[16].href(route),
+			Self::EditAction(route) => PATTERNS[17].href(route),
+			Self::Capture(route) => PATTERNS[18].href(route),
+			Self::NotFound(route) => PATTERNS[19].href(route),
 		}
 	}
 }
@@ -535,6 +571,12 @@ pub fn axum_route_list() -> ::std::vec::Vec<::std::string::String> {
 		::leptoskit_router::Pattern::new(&[
 			::leptoskit_router::Segment::Static("r"),
 			::leptoskit_router::Segment::Param("request")
+		])
+		.axum_path(),
+		::leptoskit_router::Pattern::new(&[
+			::leptoskit_router::Segment::Static("actions"),
+			::leptoskit_router::Segment::Param("action"),
+			::leptoskit_router::Segment::Static("copy")
 		])
 		.axum_path(),
 		::leptoskit_router::Pattern::new(&[
@@ -812,6 +854,22 @@ impl ::leptoskit_router::Render for Route {
 				let view = ::leptoskit_router::__private::IntoView::into_view(r::request::Page(
 					route, navigation,
 				));
+				::leptoskit_router::__private::IntoView::into_view({
+					let view = ::leptoskit_router::__private::IntoView::into_view(layout::Layout(
+						::leptoskit_router::__private::Fragment::new().with(view),
+						navigation,
+						self,
+					));
+					::leptoskit_router::navigators::IntoNavigator::into_navigator(
+						layout::navigator(),
+					)
+					.shell(view, navigation, self)
+				})
+			}
+			Self::CopyAction(route) => {
+				let view = ::leptoskit_router::__private::IntoView::into_view(
+					actions::action::copy::Page(route, navigation),
+				);
 				::leptoskit_router::__private::IntoView::into_view({
 					let view = ::leptoskit_router::__private::IntoView::into_view(layout::Layout(
 						::leptoskit_router::__private::Fragment::new().with(view),

@@ -241,7 +241,7 @@ pub(super) mod tests {
 	pub(in crate::editor) const PUBLISH: &str = "Publish";
 	const PAUSE: &str = "Pause";
 	pub(in crate::editor) const SAVE: &str = "Save draft";
-	const VIEW: &str = "View action";
+	pub(in crate::editor) const VIEW: &str = "View action";
 	const READ_ONLY: &str = "This action has been published, so its details can't change.";
 	const CONFIRM: &str = "Publish “Photograph the river”?";
 	// Calls can't leave a unit test, so a request that was made ends here.
@@ -297,7 +297,7 @@ pub(super) mod tests {
 	}
 
 	/// How often the editor sent an `M`.
-	fn times_sent<M: Operation>() -> usize {
+	pub(in crate::editor) fn times_sent<M: Operation>() -> usize {
 		SENT.with_borrow(|sent| sent.iter().filter(|op| op.is::<M>()).count())
 	}
 
@@ -1087,7 +1087,7 @@ pub(super) mod tests {
 	}
 
 	impl Screen {
-		fn title(&self) -> String {
+		pub fn title(&self) -> String {
 			let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
 			let value = self.ui.find(&title).unwrap().props.value.clone();
 			value.unwrap_or_default()
@@ -1100,7 +1100,7 @@ pub(super) mod tests {
 		}
 
 		/// The server's next answer about the action, some time after the last.
-		fn later(&mut self, draft: DraftInput) {
+		pub fn later(&mut self, draft: DraftInput) {
 			std::thread::sleep(std::time::Duration::from_millis(2));
 			self.answer(draft);
 		}

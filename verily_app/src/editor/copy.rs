@@ -1,0 +1,594 @@
+//! A new action that starts from one the creator has.
+
+use leptoskit::prelude::{Get, GetUntracked, Set};
+use leptoskit::reactive::use_context;
+
+use crate::routes::{CopyAction, Navigation};
+use crate::state::{Store, remember};
+
+/// Where the number of the form that `action` is copied into is remembered.
+fn number_key(action: &str) -> String {
+	format!("editor.copy.{action}")
+}
+
+fn form_key(action: &str, number: u32) -> String {
+	format!("editor.copy.{action}.{number}")
+}
+
+/// The key of the form that `/actions/:action/copy` shows.
+pub(super) fn key(action: &str) -> String {
+	form_key(action, remember(&number_key(action), || 0_u32).get())
+}
+
+/// What a press on "Make a copy" of `action` does. It goes on with a copy that
+/// isn't saved yet. A saved one is an action of its own, in the creator's list,
+/// so the next press starts another.
+pub(crate) fn make_copy(
+	navigation: Navigation,
+	action: String,
+) -> impl Fn() + Send + Sync + 'static {
+	let store = use_context::<Store>();
+	move || {
+		// Asked at the press: a list can stay on the screen for several copies.
+		if let Some(store) = &store {
+			let number = store.signal(&number_key(&action), || 0_u32);
+			let form = form_key(&action, number.get_untracked());
+			let saved = store.signal(&format!("{form}.saved"), || None::<String>);
+			if saved.get_untracked().is_some() {
+				number.set(number.get_untracked() + 1);
+			}
+		}
+		navigation.navigate(CopyAction {
+			action: action.clone(),
+		});
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use leptoskit::native::Role;
+	use leptoskit::query::use_query_client;
+	use leptoskit::rpc::FnError;
+	use leptoskit::rpc::client::query_scope;
+	use leptoskit_testing::Finder;
+
+	use crate::editor::problems::tests::{ready, river_club};
+	use crate::editor::schedule::dates::tests::{NOW, at};
+	use crate::editor::status::tests::{
+		PUBLISH, SAVE, Screen, VIEW, action, sent, server_answers, times_sent,
+	};
+	use crate::l10n::L10n;
+	use crate::model::{
+		CameraMovement, ConfirmationMode, DraftFunding, DraftInput, DraftRecurrence, DraftSaved,
+		DraftSchedule, DraftStatus, PhoneMotion, ProofCheck, ProofKind, ProofRule, PublishOutcome,
+		QuickCheck, QuickTask, RecordingRule,
+	};
+	use crate::ops::{GetDraft, ListMyApps, PauseAction, PublishAction, SaveAction};
+	use crate::partner_test::button;
+	use crate::test_runtime::set_clock;
+	use crate::{CopyAction, EditAction, Route};
+
+	const COPY: &str = "Make a copy";
+	const LOADING: &str = "Opening your action…";
+	const OF_THE_RIVER: &str = "This is a copy of “Photograph the river”, without its dates.";
+
+	fn copy_of(action: &str) -> Route {
+		CopyAction {
+			action: action.into(),
+		}
+		.into()
+	}
+
+	/// A published action whose proof has something to check.
+	fn published(status: DraftStatus) -> DraftInput {
+		DraftInput { status, ..ready() }
+	}
+
+	/// The form for a copy of `original`, which the server has answered for.
+	fn copying(original: DraftInput) -> Screen {
+		let mut screen = Screen::open(copy_of("river"));
+		// Five proofs make a long form.
+		screen.ui.resize(390.0, 9000.0).unwrap();
+		screen.answer(original);
+		screen.settle();
+		screen
+	}
+
+	fn save_as(screen: &mut Screen, id: &str) -> SaveAction {
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: id.into(),
+			revision: 1,
+		}));
+		screen.press(SAVE);
+		screen.settle();
+		sent()
+	}
+
+	fn go(screen: &mut Screen, to: impl Into<Route>) {
+		screen.navigation.navigate(to);
+		screen.ui.pump();
+	}
+
+	fn back(screen: &mut Screen) {
+		assert!(screen.navigation.back());
+		screen.ui.pump();
+	}
+
+	fn enter(screen: &mut Screen, label: &str, text: &str) {
+		let field = Finder::aria_role(Role::TextBox, label);
+		screen.ui.enter_text(&field, text).unwrap();
+		screen.ui.pump();
+	}
+
+	fn assert_nothing_sent() {
+		assert_eq!(
+			[
+				times_sent::<SaveAction>(),
+				times_sent::<PublishAction>(),
+				times_sent::<PauseAction>()
+			],
+			[0; 3]
+		);
+	}
+
+	/// A live action with something in every field, and people who earned from it.
+	fn full() -> DraftInput {
+		let rule = |kind, check, recording| ProofRule {
+			check,
+			recording,
+			..ProofRule::new(kind, format!("The {kind:?}"), format!("Do the {kind:?}."))
+		};
+		DraftInput {
+			id: Some("river".into()),
+			revision: Some(7),
+			status: DraftStatus::Live,
+			title: "Photograph the river".into(),
+			summary: "Stand on the bridge and take one photo.".into(),
+			place_name: "Westminster Bridge".into(),
+			radius_meters: 120,
+			reward_amount: "2.5".into(),
+			schedule: Some(DraftSchedule {
+				recurrence: DraftRecurrence::Daily,
+				time_zone: "Europe/London".into(),
+				opens_at: Some("2026-11-01T08:00:00+00:00".into()),
+				closes_at: Some("2026-12-24T18:30:00+00:00".into()),
+				max_verified_completions: Some(40),
+				max_payouts: 25,
+				max_wins_per_account: 3,
+				expires_at: Some("2026-12-20T12:00:00+00:00".into()),
+				refund_delay_days: 9,
+				funding: DraftFunding::Ended,
+			}),
+			proofs: vec![
+				ProofKind::Presence,
+				ProofKind::VenueCode,
+				ProofKind::Movement,
+				ProofKind::Video,
+				ProofKind::Photo,
+			],
+			proof_rules: vec![
+				rule(ProofKind::Presence, ProofCheck::Standard {}, None),
+				rule(ProofKind::VenueCode, ProofCheck::Standard {}, None),
+				rule(ProofKind::Movement, ProofCheck::Standard {}, None),
+				rule(
+					ProofKind::Video,
+					ProofCheck::Repetitions {
+						movement: CameraMovement::StarJumps,
+						repetitions: 12,
+					},
+					Some(RecordingRule {
+						min_seconds: 5,
+						max_seconds: 90,
+						spoken_word: false,
+					}),
+				),
+				rule(
+					ProofKind::Photo,
+					ProofCheck::Media {
+						prompt: "The river and one bank are visible.".into(),
+						local_check: Some(QuickCheck {
+							task: QuickTask::Object,
+							label: "boat".into(),
+							min_score: 0.74,
+							min_frames: 1,
+						}),
+					},
+					None,
+				),
+			],
+			motion: Some(PhoneMotion::Shake { repetitions: 3 }),
+			latitude: Some(51.500_812),
+			longitude: Some(-0.121_944),
+		}
+	}
+
+	#[test]
+	fn the_first_save_of_a_copy_sends_everything_but_the_dates_as_a_new_action() {
+		set_clock(at(NOW).timestamp_millis());
+		let mut screen = copying(full());
+		assert_eq!(screen.shows(OF_THE_RIVER), 1);
+		assert_eq!(screen.shows("New action"), 1);
+		assert_nothing_sent();
+
+		let save = save_as(&mut screen, "lake");
+		let original = full();
+		let expected = DraftInput {
+			id: None,
+			revision: None,
+			status: DraftStatus::Draft,
+			schedule: Some(DraftSchedule {
+				opens_at: None,
+				closes_at: None,
+				// Where every new reward starts: in a month.
+				expires_at: Some("2027-01-26T23:59:00+00:00".into()),
+				funding: DraftFunding::Editable,
+				..original.schedule.clone().unwrap()
+			}),
+			..original
+		};
+		assert_eq!(save.draft, expected);
+		assert_eq!(save.new_id.expect("an id of its own").len(), 36);
+		assert_eq!(times_sent::<SaveAction>(), 1);
+	}
+
+	#[test]
+	fn a_copy_without_a_reward_offers_one_like_any_new_action() {
+		set_clock(at(NOW).timestamp_millis());
+		let mut screen = copying(published(DraftStatus::Paused));
+		enter(&mut screen, "Per completion (USDC)", "1.25");
+		let terms = save_as(&mut screen, "lake").draft.schedule.unwrap();
+		assert_eq!(
+			(terms.max_payouts, terms.max_wins_per_account),
+			(10, 1),
+			"{terms:?}"
+		);
+		assert_eq!(terms.refund_delay_days, 7);
+	}
+
+	#[test]
+	fn an_app_confirms_the_copy_too_unless_it_is_gone() {
+		let rule = ProofRule {
+			check: ProofCheck::Partner {
+				app_id: "club".into(),
+				mode: ConfirmationMode::Pull,
+			},
+			..ProofRule::new(ProofKind::App, "Join the walk", "Check in with the guide.")
+		};
+		let original = DraftInput {
+			proofs: vec![ProofKind::App],
+			proof_rules: vec![rule.clone()],
+			..action(DraftStatus::Live)
+		};
+		let club = river_club();
+		let other = crate::model::VerilyAppRow {
+			id: "other".into(),
+			name: "Lake Club".into(),
+			..river_club()
+		};
+		let revoked = crate::model::VerilyAppRow {
+			active: false,
+			..river_club()
+		};
+		let choose = "Choose the App that confirms this.";
+		let none = "You have no active Apps yet. Create one under Apps first.";
+		for (apps, says) in [
+			(vec![club, other.clone()], [0, 0]),
+			(vec![revoked.clone(), other], [1, 0]),
+			(vec![revoked], [0, 1]),
+		] {
+			let mut screen = copying(original.clone());
+			screen.owner.with(|| {
+				use_query_client().set_query_data(
+					&query_scope::<ListMyApps>(),
+					ListMyApps {}.into(),
+					apps,
+				);
+			});
+			screen.ui.pump();
+			assert_eq!([screen.shows(choose), screen.shows(none)], says);
+			// The server decides, and says so at the App.
+			server_answers::<SaveAction>(Err(FnError::Invalid("appUnavailable".into())));
+			screen.press(SAVE);
+			screen.settle();
+			let save = sent::<SaveAction>();
+			assert_eq!(save.draft.proof_rules, std::slice::from_ref(&rule));
+			assert_eq!(screen.shows(choose), 1);
+		}
+	}
+
+	/// Leaving it blank keeps the target of a stored action, and a copy has none.
+	#[test]
+	fn a_movement_that_only_the_stored_action_knows_has_to_be_chosen_again() {
+		let mut screen = copying(DraftInput {
+			proofs: vec![ProofKind::Movement],
+			proof_rules: vec![ProofRule::new(
+				ProofKind::Movement,
+				"Turn around",
+				"Turn on the spot.",
+			)],
+			..published(DraftStatus::Live)
+		});
+		assert_eq!(
+			screen.shows("Leave these choices blank to keep the existing movement check."),
+			0
+		);
+		assert_eq!(screen.shows("Choose what the phone should measure."), 1);
+		screen.press(SAVE);
+		assert_nothing_sent();
+
+		screen.press(L10n::new(&[]).editor_motion_shake());
+		let save = save_as(&mut screen, "lake");
+		assert_eq!(
+			save.draft.motion,
+			Some(PhoneMotion::Shake { repetitions: 1 })
+		);
+	}
+
+	/// Older actions can have proof that nothing checks. The server only keeps
+	/// that for them.
+	#[test]
+	fn proof_that_nothing_checks_needs_something_to_check_in_the_copy() {
+		let mut screen = copying(action(DraftStatus::Live));
+		screen.press(SAVE);
+		assert_nothing_sent();
+		enter(
+			&mut screen,
+			L10n::new(&[]).editor_verifier_prompt_label(),
+			"The river and one bank are visible.",
+		);
+		let save = save_as(&mut screen, "lake");
+		assert_eq!(
+			save.draft.proof_rules,
+			published(DraftStatus::Live).proof_rules
+		);
+	}
+
+	#[test]
+	fn a_copy_has_a_venue_code_of_its_own_once_it_is_saved() {
+		const SHOW: &str = "Show venue code";
+		let mut screen = copying(full());
+		assert_eq!(screen.buttons(&[SHOW]), [0]);
+		save_as(&mut screen, "lake");
+		assert_eq!(screen.buttons(&[SHOW]), [1]);
+	}
+
+	#[test]
+	fn a_copy_and_a_new_action_keep_what_was_typed_in_each() {
+		let mut screen = Screen::open(Route::NewAction);
+		screen.type_title("Something of my own");
+		go(&mut screen, copy_of("river"));
+		screen.answer(published(DraftStatus::Live));
+		assert_eq!(screen.title(), "Photograph the river");
+		screen.type_title("Film the river");
+
+		go(&mut screen, Route::NewAction);
+		assert_eq!(screen.title(), "Something of my own");
+		assert_eq!(screen.shows(OF_THE_RIVER), 0);
+		go(&mut screen, copy_of("river"));
+		assert_eq!(screen.title(), "Film the river");
+		assert_eq!(screen.shows(OF_THE_RIVER), 1);
+		assert_nothing_sent();
+	}
+
+	#[test]
+	fn an_action_that_does_not_load_can_be_asked_for_again() {
+		let mut screen = Screen::open(copy_of("river"));
+		assert_eq!(screen.shows(LOADING), 1);
+		assert_eq!(screen.buttons(&[SAVE, PUBLISH]), [0, 0]);
+		screen.settle();
+		assert_eq!(screen.shows("We couldn't open this action"), 1);
+		assert_eq!(screen.buttons(&[SAVE, "Try again"]), [0, 1]);
+
+		screen.press("Try again");
+		assert_eq!(screen.shows(LOADING), 1);
+		screen.answer(published(DraftStatus::Live));
+		assert_eq!(screen.title(), "Photograph the river");
+		assert_eq!(screen.buttons(&[SAVE, "Try again"]), [1, 0]);
+	}
+
+	#[test]
+	fn an_answer_that_is_out_of_date_is_not_copied() {
+		let mut screen = Screen::editing(published(DraftStatus::Live));
+		screen.settle();
+		screen.owner.with(|| {
+			drop(use_query_client().invalidate_scope(&query_scope::<GetDraft>()));
+		});
+		screen.press(COPY);
+		assert_eq!([screen.shows(OF_THE_RIVER), screen.shows(LOADING)], [0, 1]);
+		screen.later(DraftInput {
+			title: "Photograph the river at noon".into(),
+			..published(DraftStatus::Live)
+		});
+		assert_eq!(screen.title(), "Photograph the river at noon");
+	}
+
+	#[test]
+	fn what_becomes_of_the_original_leaves_the_copy_alone() {
+		for typed in [None, Some("Film the river")] {
+			let mut screen = copying(published(DraftStatus::Live));
+			if let Some(typed) = typed {
+				screen.type_title(typed);
+			}
+			screen.later(DraftInput {
+				revision: Some(9),
+				title: "Photograph the lake".into(),
+				..published(DraftStatus::Completed)
+			});
+			assert_eq!(screen.title(), typed.unwrap_or("Photograph the river"));
+			assert_eq!(screen.shows(OF_THE_RIVER), 1);
+			assert_eq!(screen.buttons(&[SAVE, PUBLISH, VIEW]), [1, 1, 0]);
+		}
+	}
+
+	#[test]
+	fn a_saved_copy_is_a_draft_of_its_own_and_the_next_press_starts_another() {
+		let mut screen = Screen::editing(published(DraftStatus::Live));
+		screen.settle();
+		screen.press(COPY);
+		screen.settle();
+		screen.type_title("Film the river");
+		// Nothing is saved yet, so the button leads back to what was typed.
+		back(&mut screen);
+		assert_eq!(screen.title(), "Photograph the river");
+		screen.press(COPY);
+		assert_eq!(screen.title(), "Film the river");
+		let first = save_as(&mut screen, "lake");
+		assert_eq!(first.draft.title, "Film the river");
+		assert_eq!(screen.shows("Draft saved."), 1);
+		assert_eq!(
+			[screen.shows(OF_THE_RIVER), screen.shows("Edit action")],
+			[0, 1]
+		);
+
+		// Coming back is no press, so what was typed since is still there.
+		screen.type_title("Film the river twice");
+		go(&mut screen, Route::Create);
+		back(&mut screen);
+		assert_eq!(screen.title(), "Film the river twice");
+		let again = save_as(&mut screen, "lake");
+		assert_eq!(
+			(again.draft.id.as_deref(), again.draft.revision),
+			(Some("lake"), Some(1))
+		);
+
+		back(&mut screen);
+		screen.later(published(DraftStatus::Live));
+		screen.press(COPY);
+		screen.settle();
+		assert_eq!(screen.title(), "Photograph the river");
+		assert_eq!(screen.shows(OF_THE_RIVER), 1);
+		let second = save_as(&mut screen, "pond");
+		assert_eq!((second.draft.id, second.draft.revision), (None, None));
+		assert!(first.new_id.is_some() && second.new_id.is_some());
+		assert_ne!(first.new_id, second.new_id);
+	}
+
+	#[test]
+	fn a_first_save_whose_answer_got_lost_is_not_a_second_copy() {
+		let mut screen = Screen::editing(published(DraftStatus::Live));
+		screen.settle();
+		screen.press(COPY);
+		screen.settle();
+		server_answers::<SaveAction>(Err(FnError::Network("offline".into())));
+		screen.press(SAVE);
+		screen.settle();
+		let lost = sent::<SaveAction>();
+		back(&mut screen);
+		screen.press(COPY);
+		assert_eq!(save_as(&mut screen, "lake").new_id, lost.new_id);
+	}
+
+	#[test]
+	fn a_published_copy_can_be_copied_and_coming_back_finds_it() {
+		let mut screen = copying(published(DraftStatus::Live));
+		screen.type_title("Film the river");
+		save_as(&mut screen, "lake");
+		server_answers::<PublishAction>(Ok(PublishOutcome {
+			published: true,
+			rewarded: false,
+			funded: false,
+		}));
+		screen.press(PUBLISH);
+		screen.press("Publish now");
+		screen.settle();
+		assert_eq!(sent::<PublishAction>().action_id, "lake");
+		assert_eq!(screen.shows("Film the river is live."), 1);
+
+		screen.press(COPY);
+		assert_eq!(screen.navigation.current(), copy_of("lake"));
+		screen.owner.with(|| {
+			use_query_client().set_query_data(
+				&query_scope::<GetDraft>(),
+				GetDraft {
+					action_id: "lake".into(),
+				}
+				.into(),
+				DraftInput {
+					id: Some("lake".into()),
+					title: "Film the river".into(),
+					..published(DraftStatus::Live)
+				},
+			);
+		});
+		screen.ui.pump();
+		screen.settle();
+		assert_eq!(screen.title(), "Film the river");
+		let says = "This is a copy of “Film the river”, without its dates.";
+		assert_eq!(screen.shows(says), 1);
+		let copy = save_as(&mut screen, "pond");
+		assert_eq!((copy.draft.id, copy.draft.revision), (None, None));
+
+		back(&mut screen);
+		let own = EditAction {
+			action: "lake".into(),
+		};
+		assert_eq!(screen.navigation.current(), own.into());
+	}
+
+	#[test]
+	fn every_published_action_can_be_copied_and_a_draft_cannot() {
+		assert_eq!(
+			Screen::editing(published(DraftStatus::Draft)).buttons(&[COPY]),
+			[0]
+		);
+		for status in [
+			DraftStatus::Live,
+			DraftStatus::Paused,
+			DraftStatus::Completed,
+		] {
+			let mut screen = Screen::editing(published(status));
+			assert_eq!(screen.buttons(&[COPY, VIEW]), [1, 1], "{status:?}");
+			screen.press(COPY);
+			assert_eq!(screen.navigation.current(), copy_of("river"));
+			assert_eq!(screen.buttons(&[SAVE, PUBLISH, COPY]), [1, 1, 0]);
+			assert_nothing_sent();
+		}
+	}
+
+	/// The page says that nothing can change, so another way comes right after
+	/// it, and before the whole form.
+	#[test]
+	fn the_copy_comes_between_the_sentence_and_the_form() {
+		let l10n = L10n::new(&[]);
+		for status in [
+			DraftStatus::Live,
+			DraftStatus::Paused,
+			DraftStatus::Completed,
+		] {
+			let mut screen = Screen::editing(published(status));
+			let sentence = Finder::text(l10n.editor_read_only());
+			let above = screen.ui.find(&sentence).unwrap().frame;
+			let copy = screen.ui.find(&button(COPY)).unwrap().frame;
+			let gap = copy.y - (above.y + above.height);
+			assert!((0.0..=24.0).contains(&gap), "{status:?}: {gap}");
+
+			let read = screen.ui.semantics();
+			let places = [
+				l10n.action_creator_title(),
+				l10n.editor_read_only(),
+				COPY,
+				l10n.editor_title_label(),
+				VIEW,
+			]
+			.map(|text| read.find(&format!("{text:?}")).expect(text));
+			assert!(places.is_sorted(), "{status:?}: {places:?}\n{read}");
+
+			// Asking whether to bring it back leaves everything where it is.
+			if status == DraftStatus::Paused {
+				screen.press(PUBLISH);
+				assert_eq!(screen.buttons(&["Publish now", COPY]), [1, 1]);
+				assert_eq!(screen.ui.find(&button(COPY)).unwrap().frame, copy);
+			}
+		}
+	}
+
+	/// They fill a blank form, and this one is filled in.
+	#[test]
+	fn a_copy_offers_no_other_start() {
+		let l10n = L10n::new(&[]);
+		let starters = [l10n.editor_prompt_label(), l10n.editor_templates_heading()];
+		assert_eq!(Screen::open(Route::NewAction).buttons(&starters), [1, 1]);
+		let screen = copying(published(DraftStatus::Live));
+		assert_eq!(screen.buttons(&starters), [0, 0]);
+	}
+}
