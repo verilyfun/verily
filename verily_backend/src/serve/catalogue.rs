@@ -312,6 +312,8 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	let again_at = mine
 		.as_ref()
 		.filter(|mine| mine.status != AttemptStatus::CollectingEvidence)
+		// Nobody knows when it can be done again while it can't be done now.
+		.filter(|_| availability == ActionAvailability::Open)
 		.and_then(|_| progress::next_period(&action, now))
 		.map(|again| again.to_rfc3339());
 	Ok(ActionDetail {
@@ -1163,9 +1165,14 @@ pub(super) fn accepts_proof(action: &ActionRow, now: chrono::DateTime<Utc>) -> b
 fn within_limits(action: &ActionRow, now: chrono::DateTime<Utc>) -> bool {
 	action.opens_at.is_none_or(|opens| opens <= now)
 		&& action.closes_at.is_none_or(|closes| closes > now)
-		&& action
-			.max_verified_completions
-			.is_none_or(|limit| action.verified_completions < limit)
+		&& !is_full(action)
+}
+
+/// Whether it has every verified completion its creator asked for.
+pub(super) fn is_full(action: &ActionRow) -> bool {
+	action
+		.max_verified_completions
+		.is_some_and(|limit| action.verified_completions >= limit)
 }
 
 /// Whether the action can be started, or the most lasting reason it can't. A
@@ -1178,10 +1185,7 @@ fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> ActionAvailab
 		ActionAvailability::Draft
 	} else if action.closes_at.is_some_and(|closes| closes <= now) {
 		ActionAvailability::Closed
-	} else if action
-		.max_verified_completions
-		.is_some_and(|limit| action.verified_completions >= limit)
-	{
+	} else if is_full(action) {
 		ActionAvailability::Full
 	} else if is(ActionDefinitionStatus::Paused) {
 		ActionAvailability::Paused

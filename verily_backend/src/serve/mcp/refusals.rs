@@ -91,8 +91,8 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 		}
 		"rewardTermsLocked" => {
 			"This action can't be edited. It's published, or its reward has been funded or is being \
-			 funded. If no money was locked, the person can open the draft in Verily after a few \
-			 minutes to unlock it."
+			 funded. If no money was locked, a draft unlocks by itself after a while, or sooner if \
+			 the person opens it in Verily a few minutes later."
 				.to_owned()
 		}
 		"appUnavailable" => {

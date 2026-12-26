@@ -41,20 +41,25 @@ main[data-lk-style] {
 }
 
 /* Let the browser's editor and its focus ring fill the entire ink frame. */
-[data-lk-root] div:has(> :is(input[type="text"], textarea)) {
+[data-lk-root] div:has(> :is(input:is([type="text"], [type="date"], [type="time"]), textarea)) {
 	padding: 0;
 }
 
-[data-lk-root] :is(input[type="text"], textarea) {
+[data-lk-root] :is(input:is([type="text"], [type="date"], [type="time"]), textarea) {
 	padding-inline: 16px;
 }
 
-[data-lk-root] input[type="text"] {
+[data-lk-root] input:is([type="text"], [type="date"], [type="time"]) {
 	min-height: max(44px, 3rem);
 }
 
+/* A browser puts the parts of a date at the top of a field this high. */
+[data-lk-root] input:is([type="date"], [type="time"]) {
+	justify-content: center;
+}
+
 @media (width <= 340px) {
-	[data-lk-root] input[type="text"] {
+	[data-lk-root] input:is([type="text"], [type="date"], [type="time"]) {
 		padding-inline: 12px;
 	}
 }
