@@ -242,6 +242,8 @@ struct PlantedChain {
 	unix_time: Option<i64>,
 	/// How many more reads are answered. `None` answers all of them.
 	reads_left: Option<usize>,
+	/// The one address whose reads all fail.
+	unreadable: Option<Address>,
 }
 
 impl PlantedGateway {
@@ -290,6 +292,11 @@ impl PlantedGateway {
 		self.lock().reads_left = reads;
 	}
 
+	/// Fails every read of `address`, and answers the others.
+	pub fn never_answer(&self, address: Address) {
+		self.lock().unreadable = Some(address);
+	}
+
 	fn lock(&self) -> MutexGuard<'_, PlantedChain> {
 		self.0.lock().unwrap_or_else(PoisonError::into_inner)
 	}
@@ -303,12 +310,21 @@ impl PlantedGateway {
 		Ok(chain)
 	}
 
+	/// The chain, for one read of the account at `address`.
+	fn chain_at(&self, address: &Address) -> Result<MutexGuard<'_, PlantedChain>, ChainFailure> {
+		let chain = self.chain()?;
+		if chain.unreadable.as_ref() == Some(address) {
+			return Err(ChainFailure::RpcUnavailable);
+		}
+		Ok(chain)
+	}
+
 	fn account(
 		&self,
 		address: &Address,
 		commitment: Commitment,
 	) -> Result<Option<RawAccount>, ChainFailure> {
-		let chain = self.chain()?;
+		let chain = self.chain_at(address)?;
 		if commitment != Commitment::Finalized {
 			if chain.closing.contains(address) {
 				return Ok(None);
@@ -325,7 +341,7 @@ impl PlantedGateway {
 		escrow: &Address,
 		vault: &Address,
 	) -> Result<EscrowSnapshot, ChainFailure> {
-		let chain = self.chain()?;
+		let chain = self.chain_at(escrow)?;
 		Ok(EscrowSnapshot {
 			escrow: chain.finalized.get(escrow).cloned(),
 			vault: chain.finalized.get(vault).cloned(),
