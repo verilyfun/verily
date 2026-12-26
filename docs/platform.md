@@ -116,8 +116,8 @@ Content-Type: application/json
   safety review, or posting the key of a published action); 422
   `invalid_request`, `unsafe_text`, `app_unavailable`, `reward_not_funded`,
   `reward_ended`, or `reward_terms_locked` (updating a draft whose reward
-  funding has started: if no money was locked, the creator unlocks it by opening
-  the draft in Verily a few minutes later);
+  funding has started: if no money was locked, it unlocks by itself after a
+  while, or sooner if the creator opens the draft in Verily a few minutes later);
   503 `unavailable` when Verily is too busy, which is safe to retry. Any other
   failure is a 500 `internal_error` and is logged as an error. Action writes
   and confirmations share one limit of 120 requests per minute per App.
