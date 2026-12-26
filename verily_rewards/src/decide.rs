@@ -25,7 +25,7 @@ pub const MAX_PAYOUTS: u16 = RewardTermsDraft::MAX_PAYOUTS;
 /// One payout is at most 1,000,000 USDC.
 pub const MAX_AMOUNT_PER_PAYOUT_ATOMS: i64 = RewardTermsDraft::MAX_AMOUNT_PER_PAYOUT_ATOMS;
 /// Wins one account can take from one pool.
-pub const MAX_WINS_PER_ACCOUNT: i64 = 365;
+pub const MAX_WINS_PER_ACCOUNT: i64 = RewardTermsDraft::MAX_WINS_PER_ACCOUNT;
 /// Shortest refund delay, in days.
 pub const MIN_REFUND_DELAY_DAYS: i64 = RewardTermsDraft::MIN_REFUND_DELAY_DAYS;
 /// Longest refund delay, in days.
