@@ -224,12 +224,14 @@ the same with `"duplicate"`. A business rejection answers
 codes:
 
 - 404 `unknown_action`, `unknown_subject`, or `unknown_attempt`.
-- 409 `action_unavailable` (for example, the action is no longer open when the
-  event arrives) or `no_open_pull_check`.
+- 409 `action_unavailable` (the attempt is being reviewed or has a result, or the
+  action closed after `occurredAt` and before the event arrived) or
+  `no_open_pull_check`.
 - 422 `occurred_at_out_of_range` (more than 24 hours ago or 5 minutes ahead),
   `occurred_outside_period` (for a daily action, its day ended more than two hours
-  ago in the action's time zone), `occurred_outside_window`, or
-  `pull_requires_attempt`.
+  ago in the action's time zone), `occurred_outside_window` (before the
+  participant linked the App or started, before the action opened or after it
+  closed, or the action is paused or full now), or `pull_requires_attempt`.
 
 An event id is answered once. The first answer for it — accepted, or a
 business rejection such as `unknown_subject` or `occurred_outside_window` —
@@ -274,7 +276,8 @@ Content-Type: application/json
   decision; the participant can tap again to start a new one.
 - Responses are strictly parsed. Anything else (another status, extra or
   missing fields, a timeout, a blocked host) counts as a failed call, never as
-  acceptance. Decisions are recorded as `verily-app-pull` with the App's reason.
+  acceptance. Decisions are recorded as `verily-app-pull`. The App's reason is
+  checked, and then dropped.
 - A participant can ask at most 20 times per hour per App.
 
 ### Outbound events

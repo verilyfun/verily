@@ -24,8 +24,8 @@ use receipt::StoredRejection;
 /// body the App gets wrong still spends its slot.
 pub(super) const MAX_BODY_BYTES: usize = 16 * 1024;
 
-/// Confirmations and action writes one App may make in [`RATE_WINDOW`],
-/// together, shared by every key it holds.
+/// Requests about confirmations and actions that one App may make in
+/// [`RATE_WINDOW`], together, shared by every key it holds.
 const RATE_LIMIT: i64 = 120;
 
 /// The fixed window an App's budget is measured over.
@@ -120,7 +120,7 @@ pub(super) fn problem(status: StatusCode, code: &str, message: &str) -> Response
 	(status, Json(json!({"error": code, "message": message}))).into_response()
 }
 
-/// Spends one slot of the App's budget for confirmations and action writes.
+/// Spends one slot of the App's budget for confirmations and actions.
 ///
 /// The budget belongs to the App, never the key: every key it holds shares
 /// one window, so rotating keys cannot buy more requests. The slot commits
