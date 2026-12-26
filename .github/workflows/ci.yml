@@ -9,6 +9,13 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Keep dev and test assertions, but leave symbols and incremental state out of
+# the four dependency caches. rust-cache keys each one by job ID by default.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
 jobs:
   docs:
     runs-on: ubuntu-latest
@@ -88,6 +95,11 @@ jobs:
             exit 1
           fi
           rustup toolchain install "$toolchain" --profile minimal --component rustfmt,clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install system runtime tools
         run: |
@@ -182,6 +194,11 @@ jobs:
           fi
           rustup toolchain install "$toolchain" --profile minimal
 
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Install system runtime tools
         run: |
           sudo apt-get update
@@ -198,8 +215,19 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Build the release server image and boot it
-        run: tool/check_server_image.sh
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
+
+      - name: Build and load the release server image
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        with:
+          source: .
+          files: .github/server-image.hcl
+          targets: ${{ github.ref == 'refs/heads/main' && 'server,cache' || 'server' }}
+
+      - name: Boot the release server image
+        run: tool/check_server_image.sh --no-build
 
   # The phone hosts load a Wasm guest built from `verily_app`, and nothing else
   # here compiles it. A dependency that only breaks on wasm32 reaches `main`
@@ -223,6 +251,11 @@ jobs:
           fi
           rustup toolchain install "$toolchain" --profile minimal
           rustup target add --toolchain "$toolchain" wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the browser client
         run: cargo build -p verily_app --no-default-features --features csr --target wasm32-unknown-unknown --locked
@@ -249,6 +282,14 @@ jobs:
             exit 1
           fi
           rustup toolchain install "$toolchain" --profile minimal --component rustfmt,clippy
+          # rust-cache probes rustc from the repository root.
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: programs -> target
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check escrow formatting
         working-directory: programs
