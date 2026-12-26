@@ -5979,6 +5979,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Have an account?`
 	fn sign_in_have_account_prompt(&self) -> &'static str;
+	/// Above the sign-in form in a phone's browser, when the page is an action or a request. The button approveOpenApp is under it.
+	///
+	/// `Have the Verily app on this phone? Open this page there.`
+	fn sign_in_have_app(&self) -> &'static str;
 	/// Shown above the button that leaves sign-in without an account.
 	///
 	/// `Your place is saved. Sign in when you're ready and we'll bring you back.`
@@ -11417,6 +11421,9 @@ impl Messages for En {
 	}
 	fn sign_in_have_account_prompt(&self) -> &'static str {
 		"Have an account?"
+	}
+	fn sign_in_have_app(&self) -> &'static str {
+		"Have the Verily app on this phone? Open this page there."
 	}
 	fn sign_in_intent_kept(&self) -> &'static str {
 		"Your place is saved. Sign in when you're ready and we'll bring you back."

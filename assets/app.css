@@ -95,12 +95,57 @@ main[data-lk-style] {
 	opacity: 0.7;
 }
 
-/* The system focus colour stays visible on both filled and outline controls. */
+/* The keyboard focus is a ring in the page's own day or night ink. */
+[data-lk-root] {
+	--focus-ring: 2px solid currentColor;
+}
+
+@media (forced-colors: active) {
+	[data-lk-root] {
+		--focus-ring: 2px solid Highlight;
+	}
+}
+
+/*
+ * LeptosKit clips everything with round corners to its box, which would cut
+ * the ring off. The ring ends 4 pixels out, where the next filter starts, and
+ * lies over the other half of a switch.
+ */
 [data-lk-root] :focus-visible {
-	outline: 3px solid Highlight;
-	outline-offset: 3px;
+	z-index: 1;
+	clip-path: none;
+	outline: var(--focus-ring);
+	outline-offset: 2px;
+}
+
+/* A round frame would cut off the ring of what fills it, too. */
+[data-lk-root] :has(> :focus-visible) {
+	isolation: isolate;
+	clip-path: none;
+}
+
+/* A field has the ring around its frame, unless it draws its own. */
+[data-lk-root] :has(> :is(input, textarea):not([data-lk-focus-ring="drawn"]):focus-visible) {
+	outline: var(--focus-ring);
+	outline-offset: 2px;
+}
+
+[data-lk-root] :is(input, textarea):focus-visible {
+	border-radius: inherit;
+	outline: none;
+}
+
+/* Cards, tabs and links have square corners. Their ring gets a button's. */
+:where([data-lk-root] :focus-visible) {
+	border-radius: 1rem;
 }
 
 [data-lk-root] main:focus-visible {
+	border-radius: 0;
 	outline-offset: -3px;
+}
+
+/* A map cuts off what leaves it, and its credit is 2 pixels from the edge. */
+[data-testid="street-map"] a:focus-visible {
+	outline-offset: 0;
 }
