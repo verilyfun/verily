@@ -856,9 +856,9 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 			.lines()
 			.any(|line| line == format!("ARG LEPTOSKIT_VERSION={version}"))
 			&& dockerfile.contains(
-				r#"cargo install leptoskit_cli --version "${LEPTOSKIT_VERSION}" --locked"#
+				r#"echo "${LEPTOSKIT_SHA256}  /tmp/leptoskit.tar.gz" | sha256sum --check --strict"#
 			),
-		"Dockerfile must install leptoskit_cli {version}"
+		"Dockerfile must install the checked LeptosKit CLI {version}"
 	);
 	assert!(
 		release_yml.contains(&format!(

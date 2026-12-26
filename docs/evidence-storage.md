@@ -112,7 +112,9 @@ outlive the bytes.
 - One private (`allPrivate`) bucket per environment, with versioning on.
 - A bucket-scoped application key restricted to the `action-evidence/`
   prefix, with exactly `deleteFiles`, `listBuckets`, `listFiles`,
-  `readFiles`, and `writeFiles`. Never reuse an account-wide key.
+  `readBuckets`, `readFiles`, and `writeFiles`. The server reads the bucket's
+  versioning when it starts, which Backblaze refuses without `readBuckets`.
+  Never reuse an account-wide key.
 - Secrets: `VERILY_B2_ENDPOINT`, `VERILY_B2_REGION`, `VERILY_B2_BUCKET`,
   `VERILY_B2_KEY_ID`, `VERILY_B2_APPLICATION_KEY`, resolved through Monosecret
   (optional in development, required in staging and production).

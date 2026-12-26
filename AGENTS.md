@@ -36,9 +36,9 @@ not port those back. Crypto appears only as the unit a reward is paid in.
 
 The root workspace pins all `leptoskit*` crates and `solana_kit_leptoskit`
 to one crates.io release. Update the exact versions in `Cargo.toml`,
-`leptoskitVersion` in `devenv.nix`, and the CLI versions in `Dockerfile` and
-`.github/workflows/release.yml` together. Check the resolved workspace for
-duplicate bridges, including MediaPipe's native host dependency.
+`leptoskitVersion` in `devenv.nix`, and the CLI versions in `Dockerfile` (with
+its SHA-256) and `.github/workflows/release.yml` together. Check the resolved
+workspace for duplicate bridges, including MediaPipe's native host dependency.
 
 `leptoskit_skribble` is the exception. Skribble releases it from its own
 repository, so its exact version moves apart from the others.

@@ -37,7 +37,7 @@ sha2 = "0.10"
 solana_kit_associated_token_account = { workspace = true, features = ["crypto"] }
 solana_kit_core = { workspace = true, features = ["crypto"] }
 thiserror = { workspace = true }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }

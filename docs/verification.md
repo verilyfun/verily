@@ -646,8 +646,8 @@ evidence, in its own process, and that replay is what decides.
   proof or the prompt itself (`media_security_review_required`) is never
   replaced.
 - **No replay, no acceptance.** Without a replay nothing is accepted
-  automatically, so a file that is too large or cannot be decoded is not a way
-  around the check. A rule with nothing but a local check goes to a person with
+  automatically, so a file that is over 112 MiB or cannot be decoded is not a
+  way around the check. A rule with nothing but a local check goes to a person with
   the reason `mp_replay_unavailable`, and no AI model is asked. The replay's
   vote is kept either way, with the exact cause: `mp_runtime_unavailable`,
   `mp_model_download_failed`, `mp_model_digest_mismatch`,

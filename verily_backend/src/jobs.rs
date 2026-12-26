@@ -91,6 +91,14 @@ use replayed::Replayed;
 pub(crate) const STANDARD_EVIDENCE_RETENTION_DAYS: i64 = 7;
 /// Open appeals extend raw evidence retention to 30 days so human reviewers can inspect proof.
 const APPEAL_EVIDENCE_RETENTION_DAYS: i64 = 30;
+/// The largest proof copied to `/tmp` for a replay, below the 128 MiB that
+/// `LeptosKit` Cloud gives it. Filling `/tmp` there restarts the server, so a
+/// larger proof is checked without a replay.
+const MAX_REPLAY_BYTES: usize = 112 * 1024 * 1024;
+
+/// Proofs are read and replayed one at a time. Each holds the whole file in
+/// memory and in `/tmp`, beside a decoder and a model.
+static REPLAY_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// A request an agent made is deleted 30 days after its time to confirm ran out.
 const AGENT_REQUEST_RETENTION_DAYS: i64 = 30;
 
@@ -112,6 +120,9 @@ struct TempMediaFile {
 
 impl TempMediaFile {
 	fn write(bytes: &[u8], mime_type: &str) -> std::io::Result<Self> {
+		if bytes.len() > MAX_REPLAY_BYTES {
+			return Err(std::io::ErrorKind::FileTooLarge.into());
+		}
 		let ext = match mime_type.split(';').next().map(str::trim) {
 			Some("video/mp4") => "mp4",
 			Some("video/quicktime") => "mov",
@@ -654,6 +665,7 @@ async fn assess_evidence(
 	if requirement.spoken_challenge_required && bound_spoken.is_none() {
 		return unavailable();
 	}
+	let replay_slot = REPLAY_SLOT.acquire().await;
 	let Ok((bytes, mime_type)) = backend
 		.0
 		.evidence_store
@@ -690,6 +702,7 @@ async fn assess_evidence(
 			unanswered: None,
 		};
 	}
+	drop(replay_slot);
 
 	let mut assessment = assess_with_models(
 		budget,
@@ -1518,6 +1531,21 @@ mod tests {
 	use crate::schema::NewAttempt;
 	use crate::schema::NewEvidence;
 	use crate::schema::NewEvidenceVerificationJobRow;
+
+	#[test]
+	fn a_proof_too_large_for_the_hosts_tmp_is_not_copied_there() {
+		let refused = TempMediaFile::write(&vec![0; MAX_REPLAY_BYTES + 1], "video/mp4").err();
+		assert_eq!(
+			refused.map(|error| error.kind()),
+			Some(std::io::ErrorKind::FileTooLarge)
+		);
+
+		let copy = TempMediaFile::write(b"clip", "video/mp4").unwrap();
+		let path = copy.path().to_owned();
+		assert_eq!(std::fs::read(&path).unwrap(), b"clip");
+		drop(copy);
+		assert!(!path.exists());
+	}
 
 	#[tokio::test]
 	async fn a_pull_question_has_the_seven_documented_fields_and_no_account() {

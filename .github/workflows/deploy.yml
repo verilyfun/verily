@@ -1,0 +1,96 @@
+# Deploys `main` to LeptosKit Cloud once its checks have passed.
+#
+# A merge runs `ci` on `main`; when that succeeds, this workflow ships the tip
+# of `main` to the `production` environment of the cloud project named in
+# leptoskit.toml. A failed deployment leaves the version before it serving.
+#
+# Whatever started it, a run deploys the newest commit and only if that one's
+# checks passed. So neither a run by hand nor a rerun of an older commit's
+# checks ships something unchecked or out of date, and a rerun that takes the
+# place of a waiting deployment does that deployment's work.
+#
+# `LEPTOSKIT_CLOUD_TOKEN` is a secret of the GitHub environment `production`,
+# which only `main` may use: a cloud API token bound to this one project, with
+# the `deploy` scope alone. Everything the app itself needs is set in the
+# cloud. See docs/deploying.md.
+name: deploy
+
+on:
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # Reads whether the commit's checks passed.
+  actions: read
+
+jobs:
+  production:
+    # `workflow_run` also reports a pull request's checks, from forks too, and
+    # none of those may deploy.
+    if: >-
+      github.ref == 'refs/heads/main' && (
+        github.event_name == 'workflow_dispatch' || (
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.full_name == github.repository
+        )
+      )
+    # A second merge waits for the deployment under way, and only the newest
+    # waits. On the job rather than the workflow, so a run that the condition
+    # above skips takes nobody's place.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    # The cloud gives one build an hour.
+    timeout-minutes: 90
+    environment: production
+    steps:
+      - name: Find the newest commit whose checks passed
+        id: head
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          passed="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f status=success -f head_sha="$tip" --jq .total_count)"
+          if [ "$passed" -gt 0 ]; then
+            echo "commit=$tip" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "::error::the checks of $tip, the tip of main, haven't passed, so it isn't deployed."
+            exit 1
+          else
+            echo "::notice::the checks of $tip, the tip of main, haven't passed yet. It deploys once they do."
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.head.outputs.commit
+        with:
+          ref: ${{ steps.head.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install the pinned LeptosKit CLI
+        if: steps.head.outputs.commit
+        run: |
+          tool/install_leptoskit_cli.sh "$RUNNER_TEMP/leptoskit"
+          echo "$RUNNER_TEMP/leptoskit" >> "$GITHUB_PATH"
+
+      - name: Deploy to LeptosKit Cloud
+        if: steps.head.outputs.commit
+        shell: bash
+        env:
+          LEPTOSKIT_CLOUD_TOKEN: ${{ secrets.LEPTOSKIT_CLOUD_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$LEPTOSKIT_CLOUD_TOKEN" ]; then
+            echo "::error::the GitHub environment \"production\" has no LEPTOSKIT_CLOUD_TOKEN secret. See docs/deploying.md."
+            exit 1
+          fi
+          leptoskit cloud deploy --environment production

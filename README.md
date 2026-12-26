@@ -159,7 +159,15 @@ devenv shell docs:check
 
 <!-- {/verilyCheckLanes} -->
 
+## Deploying
+
+A merge to `main` deploys Verily to LeptosKit Cloud once its checks pass. See
+[Deploying to LeptosKit Cloud](docs/deploying.md) for the secrets, the deploy
+token, domains and rollbacks.
+
 ## Production container
+
+LeptosKit Cloud builds this image. To build it yourself:
 
 ```bash
 docker build --platform linux/amd64 -t verily-kit .
