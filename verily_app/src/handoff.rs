@@ -110,11 +110,11 @@ pub(crate) fn capture_page(
 			.with(LiveProof(Route::Action(Action { action }))),
 		// As in Me, where the title opens the page that says why it can't go on.
 		Some(row) => {
-			// What an App asked for has no page, and may still go on.
-			let asked = row.action_id.is_none();
+			// What an App asked for has no page, even while it can go on.
+			let goes_on = row.can_continue;
 			Fragment::new()
 				.with(AttemptTile(navigation.clone(), row))
-				.with(asked.then(words))
+				.with(goes_on.then(words))
 		}
 		None => Fragment::new().with(words()),
 	};

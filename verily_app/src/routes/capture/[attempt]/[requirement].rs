@@ -3648,16 +3648,20 @@ mod tests {
 		});
 		assert_eq!(navigation.current(), page);
 
-		// What an App asked for has no page, and only the App knows if it's over.
-		let asked = AttemptRow {
-			action_id: None,
-			..stuck
-		};
-		let (ui, _) = in_a_browser(Phase::Ready, asked);
-		for words in ["Clap", "Not finished", LIVE_IN_THE_APP] {
-			assert!(says(&ui, words), "{}", ui.tree());
+		// What an App asked for has no page, whether it's over or not.
+		for (can_continue, standing) in [(true, "In progress"), (false, "Not finished")] {
+			let asked = AttemptRow {
+				action_id: None,
+				can_continue,
+				..stuck.clone()
+			};
+			let (ui, _) = in_a_browser(Phase::Ready, asked);
+			for words in ["Clap", standing] {
+				assert!(says(&ui, words), "{}", ui.tree());
+			}
+			assert_eq!(says(&ui, LIVE_IN_THE_APP), can_continue);
+			assert!(ui.find_all(&app).is_empty());
 		}
-		assert!(ui.find_all(&app).is_empty());
 	}
 
 	#[test]
