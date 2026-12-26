@@ -1765,7 +1765,7 @@ pub trait Messages: Send + Sync {
 	fn apps_test_held(&self) -> &'static str;
 	/// No result of a test event after about 30 seconds.
 	///
-	/// `This is taking longer than usual. The answer will show up under “Webhook calls”.`
+	/// `This is taking longer than usual. Open this page again in a minute to see the answer under “Webhook calls”.`
 	fn apps_test_late(&self) -> &'static str;
 	/// An App gets no more test events for now.
 	///
@@ -8067,7 +8067,7 @@ impl Messages for En {
 		"We're reviewing this App for safety, so it gets no calls right now."
 	}
 	fn apps_test_late(&self) -> &'static str {
-		"This is taking longer than usual. The answer will show up under “Webhook calls”."
+		"This is taking longer than usual. Open this page again in a minute to see the answer under “Webhook calls”."
 	}
 	fn apps_test_limit(&self) -> &'static str {
 		"You've sent 10 tests in 10 minutes. Try again in a few minutes."

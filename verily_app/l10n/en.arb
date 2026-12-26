@@ -7622,7 +7622,7 @@
       }
     }
   },
-  "appsTestLate": "This is taking longer than usual. The answer will show up under “Webhook calls”.",
+  "appsTestLate": "This is taking longer than usual. Open this page again in a minute to see the answer under “Webhook calls”.",
   "@appsTestLate": {
     "description": "No result of a test event after about 30 seconds."
   },

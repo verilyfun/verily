@@ -1221,8 +1221,7 @@ mod tests {
 
 	#[test]
 	fn a_test_without_a_result_stops_waiting_after_thirty_seconds() {
-		let late =
-			"This is taking longer than usual. The answer will show up under “Webhook calls”.";
+		let late = "This is taking longer than usual. Open this page again in a minute to see the answer under “Webhook calls”.";
 		// The call has no result, or not even the request has an answer.
 		for server in [Fake::accepting(), Fake::default()] {
 			let mut ui = server.open(false);

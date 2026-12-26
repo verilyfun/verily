@@ -87,10 +87,11 @@ An `invalid_request` message names the field or query parameter and the rule it
 breaks, or lists the ones the route accepts. It never repeats the value. An
 `invalid_field` message doesn't say which field is wrong, and `invalid_grant`
 always has the same message, whatever was wrong. Reading an action takes no
-body, so the three problems with a body don't apply to it. The 120 requests are
-counted for the whole App, over action reads, action writes, and confirmations
-together, so another key doesn't add more. Each route's own codes are listed
-with that route below.
+body, so the three problems with a body don't apply to it. Only the search by
+`actionKey` checks query parameters. A read by id ignores them. The 120 requests
+are counted for the whole App, over action reads, action writes, and
+confirmations together, so another key doesn't add more. Each route's own codes
+are listed with that route below.
 
 ## Trust tiers
 
@@ -245,16 +246,18 @@ codes:
   participant linked the App or started, before the action opened or after it
   closed, or the action is paused or full now), or `pull_requires_attempt`.
 
-An event id is answered once. The first answer for it — accepted, or a
-business rejection such as `unknown_subject` or `occurred_outside_window` —
-is recorded and replayed for every retry carrying the same normalized fields
-(`action`, `subject`, `occurredAt` at microsecond precision, and `attempt`).
-A rejection carries `"duplicate": true` when it replays the receipt and
-`false` when it records one. Reusing the id with different fields is 409
-`event_conflict`. Only a decision commits: a safety hold, a settlement
+An event id is answered once. The first answer for it — accepted, or a business
+rejection such as `unknown_subject` or `occurred_outside_window` — is recorded
+and replayed for every retry carrying the same normalized fields (`action`,
+`subject`, `occurredAt` at microsecond precision, and `attempt`). A rejection
+carries `"duplicate": true` when it replays the receipt and `false` when it
+records one. If the participant has unlinked the App since an accepted event, a
+retry answers 404 `unknown_subject`, because Verily no longer knows that
+subject. The attempt keeps its result. Reusing the id with different fields is
+409 `event_conflict`. Only a decision commits: a safety hold, a settlement
 failure, or any other fault rolls back and leaves the id unused, so the App
-retries the same event. A rejection receipt keeps the decision and a
-fingerprint of those fields, never the event body.
+retries the same event. A rejection receipt keeps the decision and a fingerprint
+of those fields, never the event body.
 
 An optional `"attempt": "<attempt id>"` answers a pull check that is waiting on
 `pending` (below). A pull requirement accepts a push only in that form: a push

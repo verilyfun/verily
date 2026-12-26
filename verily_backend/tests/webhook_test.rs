@@ -8,6 +8,7 @@ use leptoskit_db::Db;
 use leptoskit_db::Id;
 use leptoskit_rpc as rpc;
 use leptoskit_rpc::server::jobs::JobRow;
+use leptoskit_rpc::server::jobs::JobState;
 use leptoskit_rpc::testing::TestJobs;
 use support::Person;
 use support::World;
@@ -66,6 +67,12 @@ impl Scene {
 		app.save(&self.db()).await.unwrap();
 	}
 
+	/// Gives the queued call another name. No worker takes one it doesn't know.
+	async fn rename_call(&self, from: &str, to: &str) {
+		let rename = format!("UPDATE rpc_jobs SET name = '{to}' WHERE name = '{from}'");
+		self.db().run_script(&rename).await.unwrap();
+	}
+
 	async fn queued(&self) -> u64 {
 		let jobs = JobRow::query().filter(|job| job.name.eq("deliver_event"));
 		jobs.count(&self.db()).await.unwrap()
@@ -107,7 +114,7 @@ async fn a_test_is_called_at_once_and_only_once() {
 	assert_eq!((&call.id, call.event_type.as_str()), (&id, "webhook.test"));
 	assert_eq!((call.status.as_str(), call.attempts), ("pending", 0));
 
-	// The press queued the call itself, and no sweep queues another.
+	// The press queued the call itself.
 	let jobs = JobRow::query().all(&scene.db()).await.unwrap();
 	assert_eq!(jobs.len(), 1);
 	assert_eq!(
@@ -115,14 +122,29 @@ async fn a_test_is_called_at_once_and_only_once() {
 		("deliver_event", "webhooks")
 	);
 	verily_backend::jobs::link_jobs();
+
+	// A sweep that finds the event while its call still waits queues no other.
+	scene.rename_call("deliver_event", "held").await;
 	let sweeps = TestJobs::new(&scene.world.db);
-	sweeps.advance(std::time::Duration::from_mins(3)).await;
+	sweeps.advance(std::time::Duration::from_mins(1)).await;
+	sweeps.run_jobs_until_idle().await;
+	let sweep = JobRow::query()
+		.filter(|job| job.name.eq("send_events"))
+		.one(&scene.db())
+		.await
+		.unwrap();
+	assert_eq!(sweep.state, JobState::Done);
+	assert_eq!(scene.calls().await[0].status, "pending");
+	assert_eq!(scene.queued().await, 0);
+	scene.rename_call("held", "deliver_event").await;
 
 	let worker =
 		verily_backend::jobs::start_worker(scene.world.db.clone(), scene.world.backend.clone());
 	assert!(eventually(async || scene.calls().await[0].status == "failed").await);
 	drop(worker);
-	sweeps.advance(std::time::Duration::from_mins(3)).await;
+	// Nor does one that comes after it.
+	sweeps.advance(std::time::Duration::from_mins(1)).await;
+	sweeps.run_jobs_until_idle().await;
 	let call = scene.calls().await.remove(0);
 	assert_eq!((call.attempts, call.last_status_code), (1, None));
 	assert_eq!(call.failure.as_deref(), Some("host_not_public"));
