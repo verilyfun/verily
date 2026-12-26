@@ -14,22 +14,29 @@ ways, all through one concept, a **Verily App**:
 
 ## Verily Apps
 
-Any creator can register an App from the Create tab or the API.
+Any creator can register an App in Verily: open **Create**, then **Manage
+Apps**. There's no API for it. Verily shows the new App's first key and its
+webhook secret together, once, each with a button that copies it. For a worked
+example that takes an App from registration to confirming people, see
+[Create a rewarded action](create-a-rewarded-action.md#do-it-through-the-api).
 
-| Field          | Notes                                                                                      |
-| -------------- | ------------------------------------------------------------------------------------------ |
-| Name, website  | Shown to participants wherever the App appears                                             |
-| API keys       | `vly_<16 hex keyId>.<43 base64url secret>`, shown once, SHA-256 stored, at most two active |
-| Webhook URL    | HTTPS only; receives signed events and verification calls                                  |
-| Webhook secret | `whsec_…`, used to sign outbound requests; rotatable, shown once                           |
-| Redirect URIs  | Exact-match list for deep-link returns (`https://…` or a registered custom scheme)         |
-| Status         | `active` or `revoked`; revoking an App revokes its keys and pauses its actions             |
+| Field          | Notes                                                                              |
+| -------------- | ---------------------------------------------------------------------------------- |
+| Name           | Up to 80 bytes of UTF-8, shown to participants when the App vouches for a step     |
+| API keys       | `vly_…`, shown once, stored only as SHA-256 hashes, at most two active             |
+| Webhook URL    | HTTPS only; receives signed events and verification calls                          |
+| Webhook secret | `whsec_…`, used to sign outbound requests; rotatable, shown once                   |
+| Redirect URIs  | Exact-match list for deep-link returns (`https://…` or a registered custom scheme) |
+| Status         | Active or revoked; revoking is for good                                            |
 
 An App's keys, links, requests, and events also stop when its owner's account
 is closed or disabled, and while Verily staff hold the App for a safety review.
 
 An App belongs to one creator account. Everything it does is attributed to
 that creator, including rewards it attaches to actions.
+
+**Revoking an App.** Its keys stop working at once. Its actions aren't paused:
+they stay listed, but nobody can start them or be confirmed, so pause them too.
 
 **Webhook URL.** `https` on the standard port, a public host name or public IP
 literal, no credentials and no fragment. Names such as `localhost`, `.local`,
@@ -42,31 +49,55 @@ change cannot redirect a call into a private network. Redirects are never
 followed.
 
 **Webhook secret.** Each secret is derived from a server master key and a
-per-App version, so Verily stores no secret: `rotateWebhookSecret` bumps the
-version and returns the new `whsec_` value once. For 24 hours after a rotation
-every request carries signatures from both the new and the previous secret.
+per-App version, so Verily stores no secret. **Rotate secret** on the App's page
+bumps the version and shows the new `whsec_` value once. For 24 hours after a
+rotation, or until the next one, every request carries signatures from both the
+new and the previous secret.
 
-**Redirect URIs.** At most ten. Each is an `https://host/path?query` URL or a
-custom scheme such as `com.example.app://callback`; wildcards, fragments,
+**Redirect URIs.** Each is an `https://host/path?query` URL or a custom scheme
+such as `com.example.app://callback`; wildcards, fragments,
 whitespace, `http`, script and file schemes, and `verily:` are refused.
 Matching is exact string equality.
 
-**Calling the API.** Every App request carries `Authorization: Bearer vly_…`
-and `Verily-Timestamp` (current unix seconds, ±300 s). Errors are JSON
-`{"error": "<code>", "message": "…"}` with stable codes: 401
-`invalid_credentials` or `invalid_timestamp`, 404 `not_found`, 409 conflicts,
-413 `payload_too_large`, 422 `invalid_json`, `unknown_field`, `missing_field`,
-or `invalid_field` (the message names the field, never the value), and 429
-`rate_limited` with `Retry-After`.
+**Calling the API.** Every App request carries `Authorization: Bearer <App key>`
+and one `Verily-Timestamp` header: the current Unix time in seconds, within 300
+seconds of Verily's clock. A key looks like
+`vly_<16 hex digits>.<43 base64url characters>`. The part before the dot names
+the key on the App's page and is safe to show. The rest is the secret.
+
+Where the table shows a code, the body is JSON:
+`{"error": "<code>", "message": "…"}`. The routes don't all refuse a request in
+the same way yet, so check the status first and don't assume there's a body.
+[Verification requests](#request) differ from the table, and list their codes in
+their own section.
+
+| Problem                                                    | `/api/v1/actions` and below           | `/api/v1/confirmations`               | `/api/v1/links/exchange`  |
+| ---------------------------------------------------------- | ------------------------------------- | ------------------------------------- | ------------------------- |
+| The key is missing, wrong, or revoked                      | 401 `invalid_credentials`             | 401, no body                          | 401 `invalid_credentials` |
+| The App is revoked                                         | 401 `invalid_credentials`             | 403, no body                          | 401 `invalid_credentials` |
+| `Verily-Timestamp` is missing, repeated, or over 300 s out | 401 `invalid_timestamp`               | 401 `invalid_timestamp`               | 401 `invalid_timestamp`   |
+| The body isn't sent as `application/json`                  | 415 `unsupported_media_type`          | 415, no body                          | 400 `invalid_grant`       |
+| The body is over 16 KiB                                    | 413 `payload_too_large`               | 413 `payload_too_large`               | Not checked               |
+| The body isn't JSON                                        | 422 `invalid_json`                    | 422 `invalid_json`                    | 400 `invalid_grant`       |
+| A field is unknown, missing, or wrong                      | 422 `invalid_request`                 | 422 `invalid_field`                   | 400 `invalid_grant`       |
+| Over 120 requests in a minute                              | 429 `rate_limited` with `Retry-After` | 429 `rate_limited` with `Retry-After` | Not limited               |
+| Verily is busy; send the same request again                | 503 `unavailable`                     | 503, no body                          | 503, no body              |
+
+An `invalid_request` message names the field and the rule it breaks, or lists
+the fields the route accepts. It never repeats the value. An `invalid_field`
+message doesn't say which field is wrong, and `invalid_grant` always has the
+same message, whatever was wrong. The 120 requests are counted for the whole
+App, over action writes and confirmations together, so another key doesn't add
+more. Each route's own codes are listed with that route below.
 
 ## Trust tiers
 
-Participants always see who vouches for an action.
+Participants see which kind of proof an action asks for before they start.
 
-| Tier                      | Label on the card          | What Verily vouches for                                                                   |
-| ------------------------- | -------------------------- | ----------------------------------------------------------------------------------------- |
-| Phone-verified (built-in) | **Verified on your phone** | The proof was captured live in Verily, signed by the device, and checked by Verily        |
-| Third-party               | **Confirmed by \<App\>**   | The App, authenticated by its key, said it happened. Verily does not check the act itself |
+| Tier                      | What the action shows                                   | What Verily vouches for                                                                   |
+| ------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Phone-verified (built-in) | The proof to capture, such as **Photo** or **Be there** | The proof was captured live in Verily, signed by the device, and checked by Verily        |
+| Third-party               | **App confirms**, and the App's name on the step itself | The App, authenticated by its key, said it happened. Verily does not check the act itself |
 
 A v1 action is one or the other, never both. A third-party action can still
 carry an escrowed reward: the creator is trusting their own App.
@@ -76,42 +107,51 @@ carry an escrowed reward: the creator is trusting their own App.
 ### Creating actions through the API
 
 `POST /api/v1/actions` with an App key creates a draft action owned by the
-App's creator, using the same validation as the app's designer. Publishing,
-pausing, and reward funding work as they do for any action. A third-party
-action's requirements are `external` requirements bound to the App.
+App's creator. It has the app editor's rules for dates and unsafe text, and
+tighter limits, listed below. Publishing, pausing, and reward funding work as
+they do for any action. A third-party action's requirements are `external`
+requirements bound to the App.
 
 ```http
 POST /api/v1/actions
-Authorization: Bearer vk_<secret>
+Authorization: Bearer <App key>
 Verily-Timestamp: 1791820800
 Content-Type: application/json
 
 {"actionKey":"daily-situps","title":"Daily sit-ups","description":"Twenty sit-ups, every day.","recurrence":"daily","timeZone":"Europe/London","requirements":[{"requirementKey":"situps","title":"Do the sit-ups","instructions":"Log them in the app.","verification":"push"}]}
 ```
 
-- The body is strict: `actionKey`, `title` (≤ 120), `description` (≤ 1000),
-  `recurrence` (`once` or `daily`), `timeZone`, optional
-  `maxVerifiedCompletions` (1 to 1,000,000), `opensAt`, and `closesAt`, and
-  exactly one requirement with `requirementKey`, `title`, `instructions`,
-  optional `isRequired` (only `true`, the default), and `verification` (`push`, the
-  default, or `pull`). The App never names an app id; the requirement is bound
-  to the calling App.
-- 201 creates a draft; posting its key again is a 200 that updates that draft
-  and raises its revision, keeping a reward the creator added in the app. A
-  published action's terms are fixed: posting its key is a 409 `invalid_state`,
-  so use a new `actionKey`. The response is
+- The body is strict: `actionKey`, `title` (1 to 120 characters, and at most 160
+  bytes of UTF-8), `description` (1 to 1,000 characters), `recurrence` (`once` or
+  `daily`), `timeZone` (an IANA name), optional `maxVerifiedCompletions` (1 to
+  1,000,000), `opensAt`, and `closesAt` (RFC 3339 with an offset), and exactly one
+  requirement with `requirementKey`, `title` (1 to 120 characters),
+  `instructions` (1 to 1,000 characters), optional `isRequired` (only `true`, the
+  default), and optional `verification` (`push`, the default, or `pull`). The App
+  never names an app id; the requirement is bound to the calling App.
+- `actionKey` and `requirementKey` are 3 to 64 lowercase letters, digits, or
+  hyphens, and start and end with a letter or digit.
+- 201 creates a draft at revision 1. Posting its key again is a 200 that updates
+  that draft and raises its revision, keeping a reward the creator added in the
+  app. Only a draft can be edited, here or in the app. Posting the key of a
+  published action is a 409 `invalid_state` that changes nothing, so use a new
+  `actionKey`. The response is
   `{"action":{"id","actionKey","revision","status","title","recurrence","timeZone","maxVerifiedCompletions","opensAt","closesAt","publishedAt","requirements":[{"id","requirementKey","verification"}]}}`.
 - `POST /api/v1/actions/<id>/publish` and `/pause` take
   `{"expectedRevision": n}` and return the same shape. Publishing raises the
-  revision. Repeating a publish whose answer was lost, with the same
+  revision, and so does publishing a paused action again with this route.
+  Pausing doesn't, and neither does putting a paused action live again in the
+  app. Repeating a publish whose answer was lost, with the same
   `expectedRevision`, returns the live action.
 - Rewards are not attached through the API in v1: the creator adds and funds
-  them in the Verily app, then publishes with `expectedRevision`. A draft whose
-  reward was funded and has ended since is refused as `reward_ended`, because a
+  them in the Verily app. Saving there raises the revision and funding doesn't,
+  so a draft that was saved once in the app publishes with one more than the
+  App last read. No route reads an action or its revision. A draft whose reward
+  was funded and has ended since is refused as `reward_ended`, because a
   published action can't get a new reward. Its creator can still publish it
   without one in the app. A paused action resumes whatever its reward does.
-- Codes: 401 `invalid_credentials`; 404 for an action that is not this App's;
-  409 `action_key_taken`, `revision_conflict`, `not_live`,
+- Codes: 401 `invalid_credentials`; 404 `not_found` for an action that is not
+  this App's; 409 `action_key_taken`, `revision_conflict`, `not_live`,
   `revision_completed`, or `invalid_state` (publishing an action held for
   safety review, or posting the key of a published action); 422
   `invalid_request`, `unsafe_text`, `app_unavailable`, `reward_not_funded`,
@@ -128,29 +168,30 @@ Verily never shares account ids. Each participant gets a pairwise **subject**
 per App: `vls_` plus 22 base64url characters (128 random bits), stable, and
 different for every App so two Apps cannot correlate people.
 
-- **Link code.** The participant copies their subject from the action sheet
-  into the App, as KickJump's providers did.
-- **Deep link.** The App opens
-  `https://verily.fun/link?app=<appId>&redirect_uri=<registered URI>&state=…`.
-  Verily checks that the redirect URI exactly matches one the App registered,
-  asks the participant to confirm, then returns to
-  `<redirect_uri>?code=<one-time code>&state=…`, or
-  `<redirect_uri>?error=access_denied&state=…` when they decline. The App's
-  backend exchanges the code for the subject:
+The App opens
+`https://verily.fun/link?app=<appId>&redirect_uri=<registered URI>&state=…`.
+`<appId>` is the last part of the address of the App's page in Verily.
+Verily checks that the redirect URI exactly matches one the App registered, asks
+the participant to confirm, then returns to
+`<redirect_uri>?code=<one-time code>&state=…`, or
+`<redirect_uri>?error=access_denied&state=…` when they decline. The App's
+backend exchanges the code for the subject:
 
-  ```http
-  POST /api/v1/links/exchange
-  Authorization: Bearer vly_0123456789abcdef.<secret>
-  Verily-Timestamp: 1791820800
+```http
+POST /api/v1/links/exchange
+Authorization: Bearer <App key>
+Verily-Timestamp: 1791820800
+Content-Type: application/json
 
-  {"code":"<code>","redirectUri":"<the same registered URI>"}
-  ```
+{"code":"<code>","redirectUri":"<the same registered URI>"}
+```
 
-  The answer is `{"subject":"vls_…"}`. Codes expire after 5 minutes, work
-  once, and are bound to the App, the account, the redirect URI, and the state.
-  Any failed check returns the same 400 `invalid_grant` and does not use the
-  code up. `state` is optional, 1 to 256 printable characters without a
-  backslash, which phones refuse in an address.
+The answer is `{"subject":"vls_…"}`. Codes expire after 5 minutes, work once,
+and are bound to the App, the account, and the redirect URI. Any failed check
+returns the same 400 `invalid_grant` and does not use the code up. `state` is
+optional, 1 to 256 printable ASCII characters without a backslash, which phones
+refuse in an address. It comes back unchanged, so check that it's the one you
+sent.
 
 ### Verification: push or pull
 
@@ -161,16 +202,27 @@ the KickJump provider contract, renamed:
 
 ```http
 POST /api/v1/confirmations
-Authorization: Bearer vly_0123456789abcdef.<secret>
+Authorization: Bearer <App key>
 Verily-Timestamp: 1791820800
 Content-Type: application/json
 
 {"eventId":"evt_123","action":"daily-situps","subject":"vls_ABCDEFGHIJKLMNOPQRSTUV","occurredAt":"2026-10-12T08:30:00Z"}
 ```
 
-Strict body, `eventId` idempotency with an append-only receipt, a ±300 s
-timestamp window, per-App rate limits, and the same typed responses as the
-KickJump contract.
+The participant must have linked the App and started the action in Verily before
+`occurredAt`. The App's own creator can't be confirmed. A new event answers 202
+`{"status":"accepted","eventId","attemptStatus"}`, and sending it again answers
+the same with `"duplicate"`. A business rejection answers
+`{"status":"rejected","eventId","error","message","duplicate"}` with one of these
+codes:
+
+- 404 `unknown_action`, `unknown_subject`, or `unknown_attempt`.
+- 409 `action_unavailable` (for example, the action is no longer open when the
+  event arrives) or `no_open_pull_check`.
+- 422 `occurred_at_out_of_range` (more than 24 hours ago or 5 minutes ahead),
+  `occurred_outside_period` (for a daily action, its day ended more than two hours
+  ago in the action's time zone), `occurred_outside_window`, or
+  `pull_requires_attempt`.
 
 An event id is answered once. The first answer for it — accepted, or a
 business rejection such as `unknown_subject` or `occurred_outside_window` —
@@ -303,19 +355,25 @@ else from the server, so a forged link can only point at a real request.
 
 - Combinations are checked: `place` is required for `location`; `content`,
   `shareEvidence`, and `spokenWord` are refused for `location`, and
-  `spokenWord` for `photo`. Nulls and wrong types return 422 with the field
-  named, and an unknown field returns 422 with the fields that are accepted; an
-  unregistered redirect returns 422
-  `redirect_uri_not_registered`.
+  `spokenWord` for `photo`. Leave out an optional field instead of sending null.
+- Codes: 422 `invalid_json`, `unknown_field`, `missing_field`, `invalid_field`,
+  `unsafe_instructions`, or `redirect_uri_not_registered`. The body also has a
+  `field` that names the field, except with the first two. The message of
+  `unknown_field` lists the fields that are accepted. The key, the
+  timestamp, and a body over 16 KiB are refused as for `/api/v1/actions` in
+  [Calling the API](#verily-apps). A body that isn't sent as `application/json`
+  is a 415 without a body.
 - The redirect must be one that iPhone and Android will open: an `https` page on
   a public host, or an App's own reverse-domain scheme with at least three
   parts, such as `com.example.app://done`. Its path can't contain `//`, which
-  Android refuses. Any other address gets the same 422,
-  even when it is registered, because the person could not get back to the App.
+  Android refuses. Any other address is refused with
+  `redirect_uri_not_registered` too, even when it is registered, because the
+  person could not get back to the App.
 - The answer is 201
   `{"requestId","url":"https://verily.fun/r/<id>","appUrl":"verily://r/<id>","status":"open","expiresAt"}`.
-- At most 60 requests per minute per App, and 20 acceptances per hour per App
-  and person. One account accepts a request, once; anyone else is refused.
+- At most 60 requests per minute per App, then 429 `rate_limited` with
+  `Retry-After`. At most 20 acceptances per hour per App and person. One account
+  accepts a request, once; anyone else is refused.
 - `captureOnly` still runs through the media verifier, with a server-written
   prompt that only checks for a genuine live capture, so under manual review it
   waits for a person. `content` uses the instructions as the verification
@@ -402,14 +460,14 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
   contains coordinates, storage paths, account ids, or the download URL.
 - The receipt call is `POST /api/v1/verification-requests/<id>/receipt` with
   `{"code":"…"}` to redeem the code or `{}` to refetch with the key alone. It
-  answers `{"requestId","status","receipt","evidence"?:{"url","expiresAt"}}`;
-  a bad, used, or expired code is 400 `invalid_grant`, a request without a
-  result yet is 409 `not_ready`, and a server without a receipt key is 503
-  `receipts_unavailable`. While Verily staff hold the proof, the action or the
-  person for a safety review, the answer is 409 `not_ready` too, after the
-  deadline and even for a result that was ready before. A 409 does not use up
-  the code. Finishing again issues a new code and invalidates
-  the old one.
+  answers `{"requestId","status","receipt","evidence"?:{"url","expiresAt"}}`; a
+  bad, used, or expired code is 400 `invalid_grant`, a request that isn't this
+  App's is 404 `not_found`, a request without a result yet is 409 `not_ready`,
+  and a server without a receipt key is 503 `receipts_unavailable`. While Verily
+  staff hold the proof, the action or the person for a safety review, the answer
+  is 409 `not_ready` too, after the deadline and even for a result that was
+  ready before. A 409 does not use up the code. Finishing again issues a new
+  code and invalidates the old one.
 
 Under the hood a verification request is a private, single-use action with one
 attempt, so it uses exactly the same capture, upload, provenance, and
@@ -469,11 +527,13 @@ person decides. See
 ## Security notes
 
 - App keys, webhook secrets, link codes, and receipt codes are high-entropy,
-  shown once where applicable, compared in constant time, and never logged.
+  shown once where applicable, and never logged. App keys and link codes are
+  stored and looked up only as SHA-256 hashes.
 - Webhook calls carry no evidence bytes and no precise location. Apps learn
   what the participant consented to share, and nothing about other Apps.
 - A verification request can be completed once, by one account, before it
-  expires. Apps are rate-limited per key and per subject.
+  expires. Confirmations and action writes are rate-limited per App, and pull
+  checks per participant and App.
 - An App's word is trusted only for its own `external` requirements. It can
   never satisfy a phone-only requirement, release a reward on a phone-verified
   action, or read another creator's actions.
