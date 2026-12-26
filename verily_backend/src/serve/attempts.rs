@@ -408,7 +408,9 @@ async fn open_window(
 	now: DateTime<Utc>,
 	captured_at: DateTime<Utc>,
 ) -> rpc::Result<CaptureWindowRow> {
-	let window = unused_window(connection, attempt, requirement_key, now).await?;
+	let window = unused_window(connection, attempt, requirement_key, now)
+		.await?
+		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
 	if verily_verification::capture::captured_before_window(captured_at, window.opened_at) {
 		return Err(rpc::Error::invalid("captureWindowClosed"));
 	}
@@ -416,12 +418,12 @@ async fn open_window(
 }
 
 /// The newest window of this proof that nothing has used and is still open.
-async fn unused_window(
+pub(super) async fn unused_window(
 	connection: &impl Read,
 	attempt: &Attempt,
 	requirement_key: &str,
 	now: DateTime<Utc>,
-) -> rpc::Result<CaptureWindowRow> {
+) -> rpc::Result<Option<CaptureWindowRow>> {
 	CaptureWindowRow::query()
 		.filter(|row| {
 			row.attempt_id.eq(attempt.id)
@@ -435,8 +437,7 @@ async fn unused_window(
 		.order_by(|row| row.id.desc())
 		.first(connection)
 		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))
+		.map_err(db)
 }
 
 /// Pins the digest of a live capture to this attempt's proof.
@@ -1034,7 +1035,9 @@ pub async fn submit_location_proof(
 	{
 		return Ok(PlaceCheck::Again(retry));
 	}
-	let mut window = unused_window(cx.tx(), &attempt, &requirement_key, now).await?;
+	let mut window = unused_window(cx.tx(), &attempt, &requirement_key, now)
+		.await?
+		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
 	let too_old =
 		verily_verification::capture::captured_before_window(captured_at, window.opened_at);
 
