@@ -46,23 +46,44 @@ pub(super) async fn photo(media: &Path) -> Result<MpImage, Unavailable> {
 		.ok_or(Unavailable::MediaDecode)
 }
 
-/// Frames spread evenly over the whole video, upright and at most 640 pixels
-/// on the longer side, and its length.
-pub(super) async fn video(media: &Path) -> Result<(Vec<MpImage>, Duration), Unavailable> {
+/// A sampled video.
+#[derive(Debug, PartialEq)]
+pub(super) struct Video {
+	/// Different frames spread evenly over the whole video, upright and at most
+	/// 640 pixels on the longer side.
+	pub(super) frames: Vec<MpImage>,
+	/// How many of the [`MAX_FRAMES`] parts have no frame that can be read.
+	pub(super) missing: usize,
+	pub(super) length: Duration,
+}
+
+pub(super) async fn video(media: &Path) -> Result<Video, Unavailable> {
 	let deadline = Instant::now() + TOTAL_LIMIT;
-	let length = video_length(media, deadline).await?;
-	let times = sample_times(length.as_secs_f64());
-	let mut frames = Vec::with_capacity(times.len());
-	for time in times {
-		// A video can still end before its last packet says it does.
-		if let Some(frame) = frame_at(media, Some(time), deadline).await? {
-			frames.push(frame);
+	let times = frame_times(media, deadline).await?;
+	let (Some(first), Some(last)) = (times.first(), times.last()) else {
+		return Err(Unavailable::MediaDecode);
+	};
+	let length = Duration::try_from_secs_f64(last - first).map_err(|_| Unavailable::MediaDecode)?;
+	let mut frames = Vec::new();
+	let mut missing = 0;
+	for time in sample(&times) {
+		let frame = match time {
+			Some(time) => frame_at(media, Some(time), deadline).await?,
+			None => None,
+		};
+		match frame {
+			Some(frame) => frames.push(frame),
+			None => missing += 1,
 		}
 	}
 	if frames.is_empty() {
 		return Err(Unavailable::MediaDecode);
 	}
-	Ok((frames, length))
+	Ok(Video {
+		frames,
+		missing,
+		length,
+	})
 }
 
 /// Mono sound at [`SAMPLE_RATE`], and its length. Sound after
@@ -99,41 +120,68 @@ fn input(media: &Path) -> Vec<&OsStr> {
 	arguments
 }
 
-/// The middle of each of [`MAX_FRAMES`] equal parts of the video, so that the
-/// beginning and the end both count and a dark first frame does not.
-fn sample_times(seconds: f64) -> Vec<f64> {
-	if seconds <= 0.0 {
-		return vec![0.0];
+/// One frame from each of [`MAX_FRAMES`] equal parts of the video, the one
+/// nearest the part's middle, so that the beginning and the end both count.
+/// `None` for a part without a frame. Its neighbour's would count twice.
+///
+/// `times` are the frames' times in order.
+fn sample(times: &[f64]) -> Vec<Option<f64>> {
+	let parts = MAX_FRAMES as f64;
+	let (Some(first), Some(last)) = (times.first(), times.last()) else {
+		return Vec::new();
+	};
+	// Each frame is shown until the next one, so the last has a length too.
+	let shown = (last - first) / (times.len().max(2) - 1) as f64;
+	let whole = last - first + shown;
+	let mut nearest = vec![None::<(f64, f64)>; MAX_FRAMES as usize];
+	for time in times {
+		let place = if whole > 0.0 {
+			(time - first + shown / 2.0) / whole * parts
+		} else {
+			0.0
+		};
+		let part = place.floor().clamp(0.0, parts - 1.0);
+		let off = (place - part - 0.5).abs();
+		let kept = &mut nearest[part as usize];
+		if kept.is_none_or(|(closest, _)| off < closest) {
+			*kept = Some((off, *time));
+		}
 	}
-	(0..MAX_FRAMES)
-		.map(|part| seconds * (part as f64 + 0.5) / MAX_FRAMES as f64)
+	nearest
+		.into_iter()
+		.map(|kept| kept.map(|(_, time)| time))
 		.collect()
 }
 
-/// The time from the first frame to the last. A recording from a browser has
-/// no length in its header, so this reads the packets instead.
-async fn video_length(media: &Path, deadline: Instant) -> Result<Duration, Unavailable> {
+/// When each frame is shown, in order. A recording from a browser has no
+/// length in its header, so this reads the packets instead.
+async fn frame_times(media: &Path, deadline: Instant) -> Result<Vec<f64>, Unavailable> {
 	let mut arguments = ["-v", "error", "-protocol_whitelist", "file"]
 		.map(OsStr::new)
 		.to_vec();
 	arguments.extend(["-select_streams", VIDEO_TRACK].map(OsStr::new));
-	arguments.extend(["-show_entries", "packet=pts_time"].map(OsStr::new));
+	arguments.extend(["-show_entries", "packet=pts_time,flags"].map(OsStr::new));
 	arguments.extend(["-of", "csv=print_section=0"].map(OsStr::new));
 	arguments.push(media.as_os_str());
 	let listed = run("ffprobe", &arguments, MAX_TIMES_BYTES, deadline).await?;
 	let listed = String::from_utf8(listed).map_err(|_| Unavailable::MediaDecode)?;
-	let (first, last) = listed
-		.split(['\n', ','])
-		.filter_map(|time| time.trim().parse::<f64>().ok())
-		.filter(|time| time.is_finite())
-		.fold((f64::INFINITY, f64::NEG_INFINITY), |(first, last), time| {
-			(first.min(time), last.max(time))
-		});
-	// Without a single packet the last is before the first, which is no length.
-	Duration::try_from_secs_f64(last - first).map_err(|_| Unavailable::MediaDecode)
+	let mut times = listed.lines().filter_map(shown_at).collect::<Vec<_>>();
+	times.sort_by(f64::total_cmp);
+	times.dedup();
+	Ok(times)
 }
 
-/// The frame at `time` in a video, or the photo. `ffmpeg` turns the picture
+/// The time in a line such as `0.066667,K__`. `None` for a packet that an edit
+/// list cuts off, which carries a `D`, because it is decoded but never shown.
+fn shown_at(packet: &str) -> Option<f64> {
+	let mut fields = packet.split(',');
+	let time = fields.next()?.trim().parse::<f64>().ok()?;
+	let is_cut = fields.next().is_some_and(|flags| flags.contains('D'));
+	(time.is_finite() && !is_cut).then_some(time)
+}
+
+/// The frame shown at `time` in a video, as [`frame_times`] gives it, or the
+/// photo. `ffmpeg` turns the picture
 /// upright and says how large it came out, which the size stored in the file
 /// does not when a phone was held sideways.
 async fn frame_at(
@@ -141,7 +189,8 @@ async fn frame_at(
 	time: Option<f64>,
 	deadline: Instant,
 ) -> Result<Option<MpImage>, Unavailable> {
-	let time = time.map(|time| format!("{time:.3}"));
+	// The first frame from here on. The time was rounded, so look a little early.
+	let time = time.map(|time| format!("{:.6}", time - 0.000_5));
 	let track = format!("0:{VIDEO_TRACK}");
 	let scale = format!(
 		"scale=w='min({MAX_SIDE},iw)':h='min({MAX_SIDE},ih)':\
@@ -149,7 +198,7 @@ async fn frame_at(
 	);
 	let mut arguments = Vec::new();
 	if let Some(time) = &time {
-		arguments.extend(["-ss", time].map(OsStr::new));
+		arguments.extend(["-seek_timestamp", "1", "-ss", time].map(OsStr::new));
 	}
 	arguments.extend(input(media));
 	if time.is_some() {
@@ -288,8 +337,12 @@ mod tests {
 				"yuv420p",
 			],
 		);
-		let (seen, length) = super::video(&video).await.unwrap();
-		assert_eq!(seen.len(), 30);
+		let Video {
+			frames: seen,
+			missing,
+			length,
+		} = super::video(&video).await.unwrap();
+		assert_eq!((seen.len(), missing), (30, 0));
 		assert!(
 			length.abs_diff(Duration::from_secs(30)) < FRAMES,
 			"{length:?}"
@@ -316,12 +369,89 @@ mod tests {
 				"webm",
 			],
 		);
-		let (seen, length) = super::video(&video).await.unwrap();
-		assert_eq!(seen.len(), 30);
+		let Video {
+			frames: seen,
+			missing,
+			length,
+		} = super::video(&video).await.unwrap();
+		assert_eq!((seen.len(), missing), (30, 0));
 		assert!(
 			length.abs_diff(Duration::from_secs(3)) < FRAMES,
 			"{length:?}"
 		);
+	}
+
+	#[test]
+	fn each_part_of_a_video_gives_one_frame_of_its_own() {
+		let evenly = |frames: u32, rate: f64| {
+			(0..frames)
+				.map(|frame| 7.5 + f64::from(frame) / rate)
+				.collect::<Vec<_>>()
+		};
+		for frames in [30, 31, 44, 45, 59, 61, 900] {
+			let times = evenly(frames, 15.0);
+			let seen = sample(&times).into_iter().flatten().collect::<Vec<_>>();
+			assert_eq!(seen.len(), 30, "{frames} frames");
+			assert!(seen.is_sorted_by(|a, b| a < b), "{frames} frames");
+		}
+		for frames in [1, 2, 10, 29] {
+			let seen = sample(&evenly(frames, 2.0));
+			assert_eq!(seen.len(), 30);
+			let seen = seen.into_iter().flatten().collect::<Vec<_>>();
+			assert_eq!(seen.len(), frames as usize);
+			assert!(seen.is_sorted_by(|a, b| a < b), "{frames} frames");
+		}
+		assert_eq!(sample(&[]), []);
+
+		// Half a minute of one picture, then a burst. The burst is one moment.
+		let mut burst = vec![0.0];
+		burst.extend(evenly(29, 60.0).iter().map(|time| time + 22.5));
+		assert_eq!(sample(&burst).iter().flatten().count(), 2);
+	}
+
+	#[test]
+	fn a_packet_that_is_never_shown_has_no_time() {
+		assert_eq!(shown_at("1.500000,K__"), Some(1.5));
+		assert_eq!(shown_at("1.500000,__,3x3displaymatrix"), Some(1.5));
+		assert_eq!(shown_at("-0.040000,_D_"), None);
+		assert_eq!(shown_at("N/A,K__"), None);
+		assert_eq!(shown_at("inf,K__"), None);
+		assert_eq!(shown_at(""), None);
+	}
+
+	/// Each picture of the test pattern differs from the one before, so equal
+	/// ones would be the same frame read twice.
+	#[tokio::test]
+	async fn no_frame_of_a_slow_video_counts_twice() {
+		let folder = Folder::new("slow");
+		for (name, format, options) in [
+			("slow.mp4", "libx264", ["-bf", "2"]),
+			("slow.webm", "libvpx", ["-g", "250"]),
+		] {
+			let video = folder.render(
+				name,
+				&[
+					"-f",
+					"lavfi",
+					"-i",
+					"testsrc2=size=320x240:rate=2:duration=6",
+					"-c:v",
+					format,
+					options[0],
+					options[1],
+					"-pix_fmt",
+					"yuv420p",
+					// Not every file starts at zero.
+					"-output_ts_offset",
+					"1.7",
+				],
+			);
+			let seen = super::video(&video).await.unwrap();
+			assert_eq!((seen.frames.len(), seen.missing), (12, 18), "{name}");
+			for pair in seen.frames.windows(2) {
+				assert_ne!(pair[0].data(), pair[1].data(), "{name}");
+			}
+		}
 	}
 
 	/// A file can hold a short plain track beside a long, larger one. Judging
@@ -348,7 +478,11 @@ mod tests {
 				"yuv420p",
 			],
 		);
-		let (seen, length) = super::video(&two).await.unwrap();
+		let Video {
+			frames: seen,
+			length,
+			..
+		} = super::video(&two).await.unwrap();
 		assert!(
 			length.abs_diff(Duration::from_secs(2)) < FRAMES,
 			"{length:?}"
@@ -364,7 +498,10 @@ mod tests {
 			"wide.mp4",
 			&["-f", "lavfi", "-i", PATTERN, "-pix_fmt", "yuv420p"],
 		);
-		assert_eq!(size(&super::video(&wide).await.unwrap().0[0]), (640, 360));
+		assert_eq!(
+			size(&super::video(&wide).await.unwrap().frames[0]),
+			(640, 360)
+		);
 
 		// A phone held upright stores a sideways picture and a note to turn it.
 		let turned = folder.render(
@@ -378,7 +515,10 @@ mod tests {
 				"copy",
 			],
 		);
-		assert_eq!(size(&super::video(&turned).await.unwrap().0[0]), (360, 640));
+		assert_eq!(
+			size(&super::video(&turned).await.unwrap().frames[0]),
+			(360, 640)
+		);
 
 		let small = folder.render(
 			"small.png",
@@ -471,13 +611,5 @@ mod tests {
 			run("verily-no-such-decoder", &[], 100, soon).await,
 			Err(Unavailable::Decoder)
 		);
-	}
-
-	#[test]
-	fn samples_sit_inside_the_video() {
-		let times = sample_times(30.0);
-		assert_eq!(times.len(), 30);
-		assert!((times[0] - 0.5).abs() < 1e-9 && (times[29] - 29.5).abs() < 1e-9);
-		assert_eq!(sample_times(0.0), [0.0]);
 	}
 }

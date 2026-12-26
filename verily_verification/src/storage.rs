@@ -165,15 +165,7 @@ impl EvidenceStore {
 				endpoint,
 				access_key_id,
 				secret_access_key,
-				// Digests and sizes are those of the stored bytes, so an object
-				// labelled as compressed must not be unpacked on the way.
-				http: reqwest::Client::builder()
-					.no_gzip()
-					.no_brotli()
-					.no_deflate()
-					.no_zstd()
-					.build()
-					.expect("an HTTP client without options builds"),
+				http: b2_client(B2_SILENCE),
 			}),
 		}
 	}
@@ -540,6 +532,24 @@ impl LocalEvidenceStorage {
 	fn meta_path(&self, path: &Path) -> PathBuf {
 		path.with_extension("mime")
 	}
+}
+
+/// How long Backblaze may take to accept a connection, to answer, or to send
+/// the next piece of a file. A large file may take as long as it needs.
+const B2_SILENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn b2_client(silence: std::time::Duration) -> reqwest::Client {
+	reqwest::Client::builder()
+		.connect_timeout(silence)
+		.read_timeout(silence)
+		// Digests and sizes are those of the stored bytes, so an object
+		// labelled as compressed must not be unpacked on the way.
+		.no_gzip()
+		.no_brotli()
+		.no_deflate()
+		.no_zstd()
+		.build()
+		.expect("an HTTP client with these options builds")
 }
 
 /// Production Backblaze B2 S3-compatible storage using AWS Signature V4.
@@ -1038,6 +1048,26 @@ mod tests {
 			.presign_get_version("action-evidence/clip.mp4", "4_z1", now, 300)
 			.unwrap();
 		assert!(read.url.contains("X-Amz-SignedHeaders=host&"));
+	}
+
+	/// Otherwise the maintenance would wait for it for good.
+	#[tokio::test]
+	async fn storage_that_never_answers_is_given_up_on() {
+		// It takes connections, and nobody ever reads from them.
+		let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let storage = BackblazeB2Storage {
+			endpoint: format!("http://{}", silent.local_addr().unwrap()),
+			http: b2_client(std::time::Duration::from_millis(50)),
+			..b2()
+		};
+		let tried = tokio::time::timeout(
+			std::time::Duration::from_secs(20),
+			storage.delete_version("action-evidence/clip.mp4", "4_z1"),
+		);
+		assert!(matches!(
+			tried.await.expect("it gives up by itself"),
+			Err(StorageError::Transport(_))
+		));
 	}
 
 	#[test]

@@ -4668,6 +4668,10 @@
   "@reviewMeasuredApp": {
     "description": "Shown to a reviewer for proof that a connected App confirmed."
   },
+  "reviewMeasuredAppRefused": "The App said that this wasn't done.",
+  "@reviewMeasuredAppRefused": {
+    "description": "Shown to a reviewer for proof that a connected App turned down."
+  },
   "reviewMeasuredRepetitions": "Verily counted {counted} of {wanted} movements in {seconds, plural, =1{1 second} other{{seconds} seconds}}.",
   "@reviewMeasuredRepetitions": {
     "description": "Turns, shakes or tosses counted in the sensor trace, for a reviewer.",

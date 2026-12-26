@@ -167,6 +167,39 @@ async fn a_rejection_says_why() {
 }
 
 #[tokio::test]
+async fn a_reviewer_is_told_what_the_app_answered_and_nothing_it_did_not() {
+	use crate::serve::external::AppDecision;
+
+	let partner = Partner::new().await;
+	for (key, outcome, measured) in [
+		(
+			"yes",
+			AppDecision::Accepted,
+			Some(r#"{"kind":"app","confirmed":true}"#),
+		),
+		(
+			"no",
+			AppDecision::Rejected,
+			Some(r#"{"kind":"app","confirmed":false}"#),
+		),
+		("silence", AppDecision::Expired, None),
+	] {
+		let mut attempt = partner.attempt(&format!("{key}@example.com")).await;
+		let tx = partner.db.begin().await.unwrap();
+		crate::serve::external::decide(&tx, &partner.backend.0, &mut attempt, key, outcome, None)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		let proof = Evidence::query()
+			.filter(|row| row.requirement_key.eq(key))
+			.one(&partner.db)
+			.await
+			.unwrap();
+		assert_eq!(proof.measurement.as_deref(), measured, "{key}");
+	}
+}
+
+#[tokio::test]
 async fn an_app_hears_nothing_without_a_link_an_address_or_its_own_action() {
 	let partner = Partner::new().await;
 	let mut stranger = partner.attempt("stranger@example.com").await;

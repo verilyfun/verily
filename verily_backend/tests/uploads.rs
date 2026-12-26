@@ -179,7 +179,7 @@ impl Scene {
 	}
 
 	/// `created_at` is the table's own, so `save` leaves it alone.
-	async fn age(&self, plan: &MediaUploadPlan, days: i64) {
+	async fn age(&self, plan: &MediaUploadPlan, by: Duration) {
 		let row = self.reservation(plan).await.unwrap();
 		self.world
 			.db
@@ -187,7 +187,7 @@ impl Scene {
 			.execute(Statement::new(
 				"UPDATE evidence_upload_reservations SET created_at = $1 WHERE id = $2",
 				vec![
-					Value::Timestamp(row.created_at - Duration::days(days)),
+					Value::Timestamp(row.created_at - by),
 					Value::Uuid(row.id.uuid()),
 				],
 			))
@@ -596,13 +596,97 @@ async fn an_upload_outlives_its_url_but_not_its_retention_or_its_owner() {
 			row.expires_at = Utc::now() - Duration::minutes(1);
 		})
 		.await;
-	scene.age(&plan, 8).await;
+	scene.age(&plan, Duration::days(8)).await;
 	assert_invalid(
 		scene.confirm(&plan, &version, &digest).await,
 		"uploadExpired",
 	);
-	scene.age(&plan, -8).await;
+	scene.age(&plan, Duration::days(-8)).await;
 	scene.confirm(&plan, &version, &digest).await.unwrap();
+}
+
+/// The sweep may delete the bytes at seven days, whatever was started before.
+#[tokio::test]
+async fn nothing_starts_on_a_recording_that_is_about_to_be_deleted() {
+	let scene = Scene::photo().await;
+	let bytes = media_fixture("image/jpeg");
+	let plan = scene.request("image/jpeg", length(&bytes)).await.unwrap();
+	let (version, digest) = scene.put(&plan, "image/jpeg", &bytes);
+	let nearly = Duration::days(7) - Duration::minutes(30);
+	scene.age(&plan, nearly).await;
+	assert_invalid(
+		scene.confirm(&plan, &version, &digest).await,
+		"uploadExpired",
+	);
+	let again = scene.request("image/jpeg", length(&bytes)).await.unwrap();
+	assert_ne!(again.object_key, plan.object_key, "it gets a new place");
+
+	scene.age(&plan, -nearly).await;
+	scene.confirm(&plan, &version, &digest).await.unwrap();
+	scene.age(&plan, nearly).await;
+	assert_invalid(scene.submit(&plan).await, "uploadExpired");
+	scene.age(&plan, -nearly).await;
+	scene.submit(&plan).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_recording_from_before_its_window_opened_is_not_proof() {
+	let scene = Scene::photo().await;
+	let bytes = media_fixture("image/jpeg");
+	let plan = scene.request("image/jpeg", length(&bytes)).await.unwrap();
+	let (version, digest) = scene.put(&plan, "image/jpeg", &bytes);
+	scene.confirm(&plan, &version, &digest).await.unwrap();
+	scene.age(&plan, Duration::minutes(10)).await;
+	assert_invalid(scene.submit(&plan).await, "captureWindowClosed");
+	scene.age(&plan, -Duration::minutes(9)).await;
+	scene.submit(&plan).await.unwrap();
+}
+
+/// Two photos can have exactly the same size.
+#[tokio::test]
+async fn a_new_photo_of_the_same_size_is_not_the_one_given_up_before() {
+	for since in [Duration::seconds(1), Duration::minutes(10)] {
+		let scene = Scene::photo().await;
+		let bytes = media_fixture("image/jpeg");
+		let given_up = scene.request("image/jpeg", length(&bytes)).await.unwrap();
+		let again = scene.request("image/jpeg", length(&bytes)).await.unwrap();
+		assert_eq!(again.reservation_id, given_up.reservation_id);
+		scene.age(&given_up, since).await;
+
+		scene.open_capture().await;
+		let retake = scene.request("image/jpeg", length(&bytes)).await.unwrap();
+		assert_ne!(retake.reservation_id, given_up.reservation_id, "{since}");
+		let again = scene.request("image/jpeg", length(&bytes)).await.unwrap();
+		assert_eq!(again.reservation_id, retake.reservation_id);
+		let (version, digest) = scene.put(&again, "image/jpeg", &bytes);
+		scene.confirm(&again, &version, &digest).await.unwrap();
+		scene.submit(&again).await.unwrap();
+	}
+}
+
+#[tokio::test]
+async fn a_new_recording_of_the_same_size_is_checked_for_its_own_word() {
+	let scene = Scene::new("squats", ProofKind::Video).await;
+	let bytes = media_fixture("video/mp4");
+	let given_up = scene.request("video/mp4", length(&bytes)).await.unwrap();
+	let system = scene.world.db.system("expire a word in a test");
+	let mut old = SpokenChallengeRow::query().one(&system).await.unwrap();
+	old.expires_at =
+		scene.reservation(&given_up).await.unwrap().created_at + Duration::milliseconds(1);
+	old.save(&system).await.unwrap();
+	tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+	scene.open_capture().await;
+	let retake = scene.request("video/mp4", length(&bytes)).await.unwrap();
+	let (version, digest) = scene.put(&retake, "video/mp4", &bytes);
+	scene.confirm(&retake, &version, &digest).await.unwrap();
+	scene.submit(&retake).await.unwrap();
+	let bound = SpokenChallengeRow::query()
+		.filter(|word| word.bound_at.is_not_null())
+		.one(&system)
+		.await
+		.unwrap();
+	assert_ne!(bound.id, old.id, "the person said the second word");
 }
 
 #[tokio::test]

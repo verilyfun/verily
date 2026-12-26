@@ -32,6 +32,7 @@ use verily_api::CaptureWindow;
 use verily_api::PhoneMotion;
 use verily_api::PlaceCheck;
 use verily_api::PlaceRetry;
+use verily_api::ProofMeasurement;
 use verily_api::ProofReceipt;
 use verily_api::RecordingLimits;
 use verily_api::SpokenWord;
@@ -428,7 +429,9 @@ async fn open_window(
 	now: DateTime<Utc>,
 	captured_at: DateTime<Utc>,
 ) -> rpc::Result<CaptureWindowRow> {
-	let window = unused_window(connection, attempt, requirement_key, now).await?;
+	let window = unused_window(connection, attempt, requirement_key, now)
+		.await?
+		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
 	if verily_verification::capture::captured_before_window(captured_at, window.opened_at) {
 		return Err(rpc::Error::invalid("captureWindowClosed"));
 	}
@@ -436,12 +439,12 @@ async fn open_window(
 }
 
 /// The newest window of this proof that nothing has used and is still open.
-async fn unused_window(
+pub(super) async fn unused_window(
 	connection: &impl Read,
 	attempt: &Attempt,
 	requirement_key: &str,
 	now: DateTime<Utc>,
-) -> rpc::Result<CaptureWindowRow> {
+) -> rpc::Result<Option<CaptureWindowRow>> {
 	CaptureWindowRow::query()
 		.filter(|row| {
 			row.attempt_id.eq(attempt.id)
@@ -455,8 +458,7 @@ async fn unused_window(
 		.order_by(|row| row.id.desc())
 		.first(connection)
 		.await
-		.map_err(db)?
-		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))
+		.map_err(db)
 }
 
 /// Pins the digest of a live capture to this attempt's proof.
@@ -663,6 +665,8 @@ pub async fn submit_media_proof(
 	if reservation.requirement_id != requirement.id.to_string() {
 		return Err(rpc::Error::invalid("invalidRequest"));
 	}
+	let now = Utc::now();
+	let is_expired = super::uploads::is_expired(&reservation, now);
 	let (Some(version_id), Some(digest)) = (reservation.version_id, reservation.sha256_digest)
 	else {
 		return Err(rpc::Error::invalid("uploadNotConfirmed"));
@@ -678,15 +682,20 @@ pub async fn submit_media_proof(
 			Err(rpc::Error::conflict("proofAlreadySubmitted"))
 		};
 	}
+	if is_expired {
+		return Err(rpc::Error::invalid("uploadExpired"));
+	}
 
-	let now = Utc::now();
 	let requirement_key = requirement.id.to_string();
-	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, now).await?;
+	// The recording existed when its upload was reserved. One from before this
+	// window opened was not captured in it.
+	let recorded = reservation.created_at;
+	let mut window = open_window(cx.tx(), &attempt, &requirement_key, now, recorded).await?;
 
 	if requirement.spoken_challenge_required {
 		// The word had to be live when the recording was handed over, not
 		// after a slow upload of it.
-		let mut word = live_word(cx.tx(), &attempt, &requirement_key, reservation.created_at)
+		let mut word = live_word(cx.tx(), &attempt, &requirement_key, recorded)
 			.await?
 			.ok_or_else(|| rpc::Error::invalid("spokenChallengeMissing"))?;
 		// A later preview may have replaced the word after this window opened.
@@ -917,7 +926,7 @@ pub async fn submit_qr_proof(
 		capture_public_key: None,
 		capture_key_id: None,
 		capture_key_storage: None,
-		measurement: None,
+		measurement: measurement::to_stored(&ProofMeasurement::VenueCode),
 		captured_at: now,
 	}
 	.insert(cx.tx())
@@ -1047,7 +1056,9 @@ pub async fn submit_location_proof(
 	{
 		return Ok(PlaceCheck::Again(retry));
 	}
-	let mut window = unused_window(cx.tx(), &attempt, &requirement_key, now).await?;
+	let mut window = unused_window(cx.tx(), &attempt, &requirement_key, now)
+		.await?
+		.ok_or_else(|| rpc::Error::invalid("captureWindowClosed"))?;
 	let too_old =
 		verily_verification::capture::captured_before_window(captured_at, window.opened_at);
 
@@ -2239,14 +2250,15 @@ pub(super) async fn live_word(
 	connection: &impl Read,
 	attempt: &Attempt,
 	requirement_key: &str,
-	now: DateTime<Utc>,
+	at: DateTime<Utc>,
 ) -> Result<Option<SpokenChallengeRow>, rpc::Error> {
 	SpokenChallengeRow::query()
 		.filter(|row| {
 			row.attempt_id.eq(attempt.id)
 				& row.requirement_id.eq(requirement_key.to_owned())
 				& row.bound_at.is_null()
-				& row.expires_at.gt(now)
+				& row.issued_at.lte(at)
+				& row.expires_at.gt(at)
 		})
 		.order_by(|row| row.issued_at.desc())
 		.first(connection)

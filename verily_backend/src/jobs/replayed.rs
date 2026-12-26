@@ -69,10 +69,20 @@ impl Replayed {
 		}
 	}
 
-	/// The recording's length to the nearest second.
+	/// The recording's length to the nearest second. One that passes for the
+	/// leeway reads as inside the rule, because it was not refused.
 	pub(super) fn seconds(&self) -> Option<u32> {
 		let length = self.replay.length()? + Duration::from_millis(500);
-		u32::try_from(length.as_secs()).ok()
+		let seconds = u32::try_from(length.as_secs()).ok()?;
+		if self.has_wrong_length() {
+			return Some(seconds);
+		}
+		let (shortest, longest) = self.allowed;
+		Some(
+			seconds
+				.max(shortest.unwrap_or(0))
+				.min(longest.unwrap_or(u32::MAX)),
+		)
 	}
 
 	fn has_wrong_length(&self) -> bool {
@@ -109,7 +119,10 @@ impl Replayed {
 			None => "failed",
 		};
 		let error_code = match self.replay {
-			LocalCheckReplay::Unavailable(reason) => Some(reason.code().to_owned()),
+			LocalCheckReplay::Unavailable(reason) => Some(reason.code()),
+			LocalCheckReplay::Scored { .. } if verdict == "failed" => {
+				Some(local_check::FRAMES_MISSING)
+			}
 			LocalCheckReplay::Scored { .. } => None,
 		};
 		NewEvidenceVerificationVoteRow {
@@ -119,7 +132,7 @@ impl Replayed {
 			confidence: self.replay.confidence(),
 			prompt_injection_detected: false,
 			latency_ms: i64::try_from(self.took.as_millis()).unwrap_or(i64::MAX),
-			error_code,
+			error_code: error_code.map(str::to_owned),
 			resolved_model_id: Some(pin.sha256),
 			provider_name: Some(local_check::VERIFIER.to_owned()),
 			response_id: None,
@@ -130,8 +143,8 @@ impl Replayed {
 		}
 	}
 
-	/// What a reviewer is told about the recording. `None` when the replay could
-	/// not run, which the reason for the review says already.
+	/// What a reviewer is told about the recording. `None` when the replay has
+	/// no answer, which the reason for the review says already.
 	pub(super) fn measured(&self) -> Option<ProofMeasurement> {
 		let (shortest_seconds, longest_seconds) = self.allowed;
 		Some(ProofMeasurement::Media {
@@ -188,6 +201,7 @@ mod tests {
 	fn scored(score: f32, millis: Option<u64>) -> Replayed {
 		thumbs_up(LocalCheckReplay::Scored {
 			scores: vec![score],
+			missing: 0,
 			length: millis.map(Duration::from_millis),
 		})
 	}
@@ -283,7 +297,17 @@ mod tests {
 			let decision = scored(0.9, millis).decision(evidence());
 			assert_eq!(outcome(&decision), expected, "{millis:?}");
 		}
-		assert_eq!(scored(0.9, Some(4_900)).seconds(), Some(5));
+		for (millis, seconds) in [
+			(3_900, 4),
+			(4_100, 5),
+			(4_900, 5),
+			(12_400, 12),
+			(20_600, 20),
+			(21_100, 21),
+			(21_600, 22),
+		] {
+			assert_eq!(scored(0.9, Some(millis)).seconds(), Some(seconds));
+		}
 		assert_eq!(scored(0.9, None).seconds(), None);
 		let mut anything = scored(0.9, Some(900_000));
 		anything.allowed = (None, None);

@@ -26,8 +26,12 @@ use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Statement;
+use leptoskit_db::Table;
 use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
+use leptoskit_rpc::Job;
+use leptoskit_rpc::server::jobs::JobRow;
+use leptoskit_rpc::server::jobs::JobState;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 use verily_api::ProofMeasurement;
@@ -98,6 +102,9 @@ const RETENTION_PAGE: u64 = 100;
 /// Proof one retention sweep deletes or fails to delete, so that neither a long
 /// backlog nor a storage outage can hold up the rest of the maintenance.
 const PURGED_AT_ONCE: usize = 500;
+/// How long one sweep goes on asking storage to delete files. The maintenance
+/// starts every five minutes, so a slow storage must not let runs pile up.
+const PURGE_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 /// A request an agent made is deleted 30 days after its time to confirm ran out.
 const AGENT_REQUEST_RETENTION_DAYS: i64 = 30;
 
@@ -262,7 +269,7 @@ const RECORDINGS: &str = "recordings";
 const RECORDINGS_AT_ONCE: usize = 2;
 /// Recordings lined up at once. A worker looks for its next job among 32, so a
 /// longer line would hide the events for Apps behind it.
-const RECORDINGS_IN_LINE: u64 = 16;
+const RECORDINGS_IN_LINE: usize = 16;
 /// Below Verily's other work and above events for Apps.
 const RECORDING_PRIORITY: i32 = -1;
 const _: () = assert!(crate::events::PRIORITY < RECORDING_PRIORITY);
@@ -324,31 +331,78 @@ pub async fn run_evidence_verification_sweep(
 #[rpc::job]
 pub(crate) async fn line_up_recordings(cx: &rpc::JobCx) -> rpc::Result<()> {
 	let db = &cx.db().system("line up recordings");
-	let sent = Attempt::query()
-		.filter(|row| row.status.eq("verifying"))
-		.order_by(|row| row.updated_at.asc())
-		.limit(200)
-		.all(db)
-		.await?;
-	let waiting = EvidenceVerificationJobRow::query()
+	let in_line = JobRow::query()
 		.filter(|row| {
-			row.status.eq("queued")
-				& row.attempt_count.eq(0)
-				& row
-					.attempt_id
-					.in_list(sent.iter().map(|attempt| attempt.id))
+			row.name.eq(CheckRecording::NAME)
+				& (row.state.eq(JobState::Pending) | row.state.eq(JobState::Running))
 		})
-		.order_by(|row| row.created_at.asc())
-		.order_by(|row| row.id.asc())
-		.limit(RECORDINGS_IN_LINE)
 		.all(db)
 		.await?;
-	for row in waiting {
-		// The key makes this a no-op for a recording that is in line already.
+	let free = RECORDINGS_IN_LINE.saturating_sub(in_line.len());
+	if free == 0 {
+		return Ok(());
+	}
+	let in_line: HashSet<_> = in_line.into_iter().filter_map(|row| row.key).collect();
+	// Oldest first, so every one in line can be ahead of the next.
+	let waiting = Statement::new(
+		format!(
+			"SELECT j.{} FROM evidence_verification_jobs j JOIN attempts a ON a.id = j.attempt_id
+			 WHERE j.status = 'queued' AND j.attempt_count = 0 AND a.status = 'verifying'
+			 ORDER BY j.created_at, j.id LIMIT {}",
+			EvidenceVerificationJobRow::COLUMNS.join(", j."),
+			RECORDINGS_IN_LINE + in_line.len()
+		),
+		Vec::new(),
+	)
+	.reads::<EvidenceVerificationJobRow>()
+	.reads::<Attempt>()
+	.fetch(db)
+	.await?
+	.into_iter()
+	.map(EvidenceVerificationJobRow::from_values)
+	.collect::<Result<Vec<_>, _>>()
+	.map_err(DbError::from)?;
+	let waiting = waiting
+		.into_iter()
+		.map(|row| (format!("check-recording:{}", row.id), row))
+		.filter(|(key, _)| !in_line.contains(key))
+		.take(free);
+	for (key, row) in waiting {
 		cx.enqueue(CheckRecording { job_id: row.id })
 			.priority(RECORDING_PRIORITY)
-			.key(format!("check-recording:{}", row.id))
+			.key(key)
 			.await?;
+	}
+	Ok(())
+}
+
+/// Starts the recovery sweep, unless the last one still waits or runs. When
+/// the verification service hangs, a sweep can take hours. Ticks would pile up
+/// behind it, and a worker that finds nothing else among the 32 jobs it looks
+/// at would do no other work.
+#[rpc::cron("*/5 * * * *")]
+#[rpc::job]
+pub(crate) async fn start_recheck(cx: &rpc::JobCx) -> rpc::Result<()> {
+	let unfinished = JobRow::query()
+		.filter(|row| {
+			row.name.eq(RecheckRecordings::NAME)
+				& (row.state.eq(JobState::Pending) | row.state.eq(JobState::Running))
+		})
+		.exists(&cx.db().system("start the recovery sweep"))
+		.await?;
+	if !unfinished {
+		cx.enqueue(RecheckRecordings {}).await?;
+	}
+	Ok(())
+}
+
+/// The recovery sweep. It runs in line with the other recordings, so that no
+/// more than [`RECORDINGS_AT_ONCE`] are ever checked together, and a slow check
+/// holds up nothing else.
+#[rpc::job(queue = "recordings", retries = 0)]
+pub(crate) async fn recheck_recordings(cx: &rpc::JobCx) -> rpc::Result<()> {
+	if let Some(backend) = cx.state::<BackendHandle>() {
+		run_evidence_verification_sweep(cx.db(), backend).await?;
 	}
 	Ok(())
 }
@@ -414,7 +468,10 @@ async fn check_recording_once(
 	job.attempt_count += 1;
 	let checked = tokio::time::timeout(CHECK_LIMIT, verify_claim(db, backend, &job));
 	let error = match checked.await {
-		Ok(Ok(completed)) => return Ok(completed),
+		Ok(Ok(completed)) => {
+			settle_if_unchecked(db, backend, job.attempt_id).await?;
+			return Ok(completed);
+		}
 		Ok(Err(error)) => error,
 		Err(_) => VerificationError::Unanswered("verification_timed_out"),
 	};
@@ -435,11 +492,14 @@ async fn check_recording_once(
 	};
 	tracing::warn!(job_id = %job.id, attempt = job.attempt_count, code, "Evidence verification failed");
 	finish_claim(db, &job, status, Some(code)).await?;
+	if status == "failed" {
+		settle_if_unchecked(db, backend, job.attempt_id).await?;
+	}
 	cause.map_or(Ok(false), Err)
 }
 
-/// Hands attempts to a person once no check of theirs is left to answer,
-/// such as after the last try failed or its server stopped.
+/// Settles attempts that wait for a check although none is left to answer,
+/// such as after a server stopped during its last try.
 async fn settle_unchecked(db: &Db, backend: &BackendHandle) -> Result<(), DbError> {
 	let stranded = Attempt::query()
 		.filter(|row| row.status.eq("verifying"))
@@ -447,34 +507,47 @@ async fn settle_unchecked(db: &Db, backend: &BackendHandle) -> Result<(), DbErro
 		.limit(100)
 		.all(db)
 		.await?;
-	for mut attempt in stranded {
-		let checking = EvidenceVerificationJobRow::query()
-			.filter(|r| {
-				r.attempt_id.eq(attempt.id) & (r.status.eq("queued") | r.status.eq("running"))
-			})
-			.exists(db)
-			.await?;
-		if checking {
-			continue;
-		}
-		let settled = db
-			.transaction(async |tx| {
-				crate::serve::settle(tx, &backend.0, &mut attempt)
-					.await
-					.map_err(|error| DbError::Query(Box::new(error)))
-			})
-			.await;
-		if let Err(error) = settled {
-			tracing::warn!(%error, attempt = %attempt.id, "An attempt with no check left was not settled");
-			// Behind the others, because a safety hold can last.
-			let moved = Attempt::update()
-				.filter(|row| row.id.eq(attempt.id))
-				.set(|row| row.updated_at, Utc::now())
-				.run(db)
-				.await;
-			if let Err(error) = moved {
-				tracing::warn!(%error, attempt = %attempt.id, "An attempt keeps its place in the sweep");
+	for attempt in stranded {
+		settle_if_unchecked(db, backend, attempt.id).await?;
+	}
+	Ok(())
+}
+
+/// Settles an attempt that waits for a check, once none of its checks is left
+/// to answer. Without a decision, a person looks at the proof.
+async fn settle_if_unchecked(
+	db: &Db,
+	backend: &BackendHandle,
+	id: Id<Attempt>,
+) -> Result<(), DbError> {
+	let settled = db
+		.transaction(async |tx| {
+			let Some(mut attempt) = Attempt::find(tx, id).await? else {
+				return Ok(());
+			};
+			let checking = EvidenceVerificationJobRow::query()
+				.filter(|r| r.attempt_id.eq(id) & (r.status.eq("queued") | r.status.eq("running")))
+				.exists(tx)
+				.await?;
+			if attempt.status != "verifying" || checking {
+				return Ok(());
 			}
+			crate::serve::settle(tx, &backend.0, &mut attempt)
+				.await
+				.map(drop)
+				.map_err(|error| DbError::Query(Box::new(error)))
+		})
+		.await;
+	if let Err(error) = settled {
+		tracing::warn!(%error, attempt = %id, "An attempt with no check left was not settled");
+		// Behind the others, because a safety hold can last.
+		let moved = Attempt::update()
+			.filter(|row| row.id.eq(id))
+			.set(|row| row.updated_at, Utc::now())
+			.run(db)
+			.await;
+		if let Err(error) = moved {
+			tracing::warn!(%error, attempt = %id, "An attempt keeps its place in the sweep");
 		}
 	}
 	Ok(())
@@ -1372,6 +1445,7 @@ pub async fn run_evidence_retention_sweep_at(
 	let mut purged = 0;
 	let mut tried = 0;
 	let mut after = None;
+	let started = std::time::Instant::now();
 	// Page by page, because proof that is still needed stays in the list and
 	// would otherwise hide everything newer.
 	loop {
@@ -1397,7 +1471,7 @@ pub async fn run_evidence_retention_sweep_at(
 		};
 		after = Some((last.submitted_at, last.id));
 		for mut evidence in page {
-			if tried == PURGED_AT_ONCE {
+			if tried == PURGED_AT_ONCE || started.elapsed() > PURGE_TIME {
 				return Ok(purged);
 			}
 			if !may_go(db, &mut evidence, now).await? {
@@ -1564,7 +1638,11 @@ pub async fn run_upload_cleanup_sweep(
 	.await?;
 
 	let mut removed = 0;
+	let started = std::time::Instant::now();
 	for row in &expired {
+		if started.elapsed() > PURGE_TIME {
+			break;
+		}
 		let [id, Value::Text(object_key)] = row.as_slice() else {
 			continue;
 		};
@@ -1598,7 +1676,6 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 	let db = cx.db().clone();
 	let _ = run_cleanup_sweeps(&db).await;
 	if let Some(backend) = cx.state::<BackendHandle>() {
-		let _ = run_evidence_verification_sweep(&db, backend).await;
 		if let Err(error) = run_request_expiry_sweep(&db, backend).await {
 			tracing::warn!(%error, "partner requests were not expired");
 		}
@@ -1626,6 +1703,8 @@ pub fn link_jobs() {
 	let _ = verily_maintenance_cron;
 	let _ = watch_reward_escrows;
 	let _ = line_up_recordings;
+	let _ = start_recheck;
+	let _ = recheck_recordings;
 	let _ = send_payouts;
 	let _ = crate::events::send_events;
 }
@@ -1993,6 +2072,57 @@ mod tests {
 		assert!(!next.is_set_aside());
 	}
 
+	/// Lines up what waits and returns the whole line, finished ones too.
+	async fn line(db: &Db) -> Vec<JobRow> {
+		let cx = rpc::JobCx::new(db.clone(), rpc::Identity::anonymous(), "line".into(), 1);
+		line_up_recordings(&cx).await.unwrap();
+		JobRow::query()
+			.filter(|row| row.name.eq(CheckRecording::NAME))
+			.all(db)
+			.await
+			.unwrap()
+	}
+
+	/// A service that hangs holds both places for hours. The sweeps that start
+	/// meanwhile must not become a line of their own.
+	#[tokio::test]
+	async fn recovery_sweeps_never_pile_up_behind_slow_checks() {
+		let (db, ..) = seeded("recovery sweeps").await;
+		let db = db.system("recovery sweeps in a test");
+		let cx = rpc::JobCx::new(db.clone(), rpc::Identity::anonymous(), "tick".into(), 1);
+		let sweeps = async || {
+			JobRow::query()
+				.filter(|row| row.name.eq(RecheckRecordings::NAME))
+				.count(&db)
+				.await
+				.unwrap()
+		};
+		let become_all = async |name: &str, state: &str| {
+			let update = format!("UPDATE rpc_jobs SET state = '{state}' WHERE name = '{name}'");
+			let update = Statement::new(update, Vec::<Value>::new());
+			assert_ne!(db.execute(update).await.unwrap(), 0);
+		};
+		for _ in 0..RECORDINGS_AT_ONCE {
+			let job_id = Id::new();
+			cx.enqueue(CheckRecording { job_id }).await.unwrap();
+		}
+		become_all(CheckRecording::NAME, "running").await;
+		for state in ["pending", "running"] {
+			for _ in 0..40 {
+				start_recheck(&cx).await.unwrap();
+				become_all(RecheckRecordings::NAME, state).await;
+			}
+			assert_eq!(sweeps().await, 1, "{state}");
+		}
+		// The next one starts once it has ended, however it did.
+		for (count, state) in (2..).zip(["done", "failed"]) {
+			become_all(RecheckRecordings::NAME, state).await;
+			start_recheck(&cx).await.unwrap();
+			start_recheck(&cx).await.unwrap();
+			assert_eq!(sweeps().await, count);
+		}
+	}
+
 	/// However many recordings wait, a worker still finds the work behind them.
 	#[tokio::test]
 	async fn a_long_wait_never_makes_a_long_line() {
@@ -2008,17 +2138,8 @@ mod tests {
 			)
 			.await;
 		}
-		let cx = rpc::JobCx::new(db.clone(), rpc::Identity::anonymous(), "line".into(), 1);
-		let line = async || {
-			line_up_recordings(&cx).await.unwrap();
-			rpc::server::jobs::JobRow::query()
-				.filter(|row| row.name.eq("check_recording"))
-				.all(&db)
-				.await
-				.unwrap()
-		};
 		for _ in 0..2 {
-			let line = line().await;
+			let line = line(&db).await;
 			assert_eq!(line.len(), 16);
 			assert!(line.iter().all(|row| row.priority == RECORDING_PRIORITY));
 		}
@@ -2032,10 +2153,83 @@ mod tests {
 			.unwrap();
 		EvidenceVerificationJobRow::update()
 			.filter(|row| row.id.eq(first.id))
-			.set(|row| row.status, "completed")
+			.set(|row| row.status, "running")
 			.run(&db)
 			.await
 			.unwrap();
-		assert_eq!(line().await.len(), 17, "the next one takes its place");
+		assert_eq!(
+			line(&db).await.len(),
+			16,
+			"one being checked keeps its place"
+		);
+		let done = JobRow::query()
+			.filter(|row| row.key.eq(format!("check-recording:{}", first.id)))
+			.one(&db)
+			.await
+			.unwrap();
+		rpc::server::jobs::cancel(&db, done.id).await.unwrap();
+		assert_eq!(line(&db).await.len(), 17, "the next one takes its place");
+		assert_eq!(line(&db).await.len(), 17);
+	}
+
+	/// Attempts that only wait for the sweep don't hide one that was just sent.
+	#[tokio::test]
+	async fn a_new_recording_is_lined_up_behind_any_number_of_old_attempts() {
+		let (db, _, action, person) = seeded("line up behind old attempts").await;
+		for index in 0..201 {
+			sent(&db, &action, person, &format!("old-{index}")).await;
+		}
+		let attempt = sent(&db, &action, person, "new").await;
+		queued(&db, &attempt, "proof", 0).await;
+		assert_eq!(line(&db).await.len(), 1);
+	}
+
+	/// The person who sent it doesn't wait for the next sweep.
+	#[tokio::test]
+	async fn a_check_that_a_reviewer_overtook_settles_the_attempt() {
+		let (db, backend, action, person) = seeded("settle an overtaken check").await;
+		let attempt = sent(&db, &action, person, "once").await;
+		let requirement = verily_rewards::store::requirements(&action).unwrap()[0].id;
+		let job = queued(&db, &attempt, &requirement.to_string(), 0).await;
+		let email = leptoskit_db::Email::parse("grace@example.com").unwrap();
+		let reviewer = leptoskit_auth::ensure_verified_email_account(&db, &email)
+			.await
+			.unwrap();
+		NewEvidenceDecision {
+			evidence_id: job.evidence_id,
+			status: "rejected".into(),
+			verifier_type: "human-review".into(),
+			reason_code: "manual_review_rejected".into(),
+			summary: "Rejected".into(),
+			reviewed_by: Some(reviewer),
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		assert!(check_recording_once(&db, &backend, job).await.unwrap());
+		let attempt = Attempt::get(&db, attempt.id).await.unwrap();
+		assert_eq!(attempt.status, "rejected");
+	}
+
+	/// A recording that nothing can check goes to a person at once.
+	#[tokio::test]
+	async fn a_check_that_can_never_run_hands_the_attempt_to_a_person() {
+		let (db, backend, action, person) = seeded("settle an impossible check").await;
+		let attempt = sent(&db, &action, person, "once").await;
+		let requirement = verily_rewards::store::requirements(&action).unwrap()[0].id;
+		let sent = queued(&db, &attempt, &requirement.to_string(), 0).await;
+		EvidenceVerificationJobRow::update()
+			.filter(|row| row.id.eq(sent.id))
+			.set(|row| row.status, "failed")
+			.run(&db)
+			.await
+			.unwrap();
+		let job = queued(&db, &attempt, "not-in-this-action", 0).await;
+		let id = job.id;
+		assert!(!check_recording_once(&db, &backend, job).await.unwrap());
+		let job = EvidenceVerificationJobRow::get(&db, id).await.unwrap();
+		assert_eq!(job.status, "failed");
+		let attempt = Attempt::get(&db, attempt.id).await.unwrap();
+		assert_eq!(attempt.status, "pending_review");
 	}
 }
