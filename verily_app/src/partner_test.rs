@@ -186,8 +186,22 @@ impl Visit {
 	}
 
 	fn spot(&self, name: &str, row: usize) -> (f32, f32) {
-		let frame = self.ui.find_all(&button(name))[row].frame;
+		self.middle(&button(name), row)
+	}
+
+	fn middle(&self, finder: &Finder, row: usize) -> (f32, f32) {
+		let frame = self.ui.find_all(finder)[row].frame;
 		(frame.x + frame.width / 2.0, frame.y + frame.height / 2.0)
+	}
+
+	/// Fills in the field with this name, in the given row from the top down.
+	pub fn write(&mut self, name: &str, row: usize, text: &str) {
+		let (x, y) = self.middle(&Finder::aria_role(Role::TextBox, name), row);
+		let surface = self.ui.surface();
+		let target = surface.hit_test(x, y).unwrap();
+		let value = text.to_owned();
+		surface.dispatch_event(target, &NativeEvent::Change { value });
+		self.ui.pump();
 	}
 
 	pub fn press(&mut self, name: &str, row: usize) {

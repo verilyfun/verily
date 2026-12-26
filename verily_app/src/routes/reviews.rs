@@ -35,13 +35,13 @@ use crate::model::ModerationCaseRow;
 use crate::model::ProofKind;
 use crate::model::ReviewDecision;
 use crate::model::ReviewRow;
+use crate::moderation::CaseCard;
 use crate::ops::GetAction;
 use crate::ops::GetRewardEscrow;
 use crate::ops::ListModerationQueue;
 use crate::ops::ListMyActions;
 use crate::ops::ListReviewQueue;
 use crate::ops::ReviewAttempt;
-use crate::ops::ReviewModerationCase;
 use crate::state::Store;
 use crate::state::mutation;
 use crate::state::remember;
@@ -163,7 +163,7 @@ pub fn Page() -> Element {
 								For(
 									move || moderation.data().unwrap_or_default(),
 									|case: &ModerationCaseRow| case.id.clone(),
-									ModerationCard,
+									CaseCard,
 								)
 								.class(theme::STACK),
 							)
@@ -635,91 +635,6 @@ export function inspectProof(id, source, tag, label, lifetime, notify) {
 	}
 }
 
-/// One open moderation report awaiting reviewer action.
-#[component]
-fn ModerationCard(case: ModerationCaseRow) -> Element {
-	let l10n = use_l10n();
-	let seed = chrome::seed_for(&case.id);
-	let note = remember(&format!("moderation.{}.note", case.id), String::new);
-	let feedback = remember(&format!("moderation.{}.feedback", case.id), String::new);
-	let decide = mutation(
-		&format!("moderation.{}.decision", case.id),
-		mutation_scope::<ReviewModerationCase>()
-			.with_on_success_async(move |args| async move {
-				feedback.set(l10n.review_saved().to_owned());
-				args.client
-					.invalidate_scope(&query_scope::<ListModerationQueue>())
-					.await;
-			})
-			.with_on_error(move |_| {
-				feedback.set(l10n.review_save_failed().to_owned());
-			}),
-	);
-	let sent = decide.variables().filter(|_| decide.is_pending());
-	let button = |status: &'static str, label: &'static str, offset: i64| {
-		if sent.as_ref().is_some_and(|sent| sent.new_status == status) {
-			// Once it's saved, the row waits for the list, and the message says so.
-			let saving = feedback.get().is_empty();
-			return chrome::Waiting(if saving { l10n.saving() } else { label }, false);
-		}
-		let case_id = case.id.clone();
-		chrome::Quiet::builder()
-			.label(label)
-			.disabled(sent.is_some())
-			.on_press(move || {
-				if !decide.is_pending() {
-					decide.mutate(ReviewModerationCase {
-						case_id: case_id.clone(),
-						new_status: status.to_owned(),
-						note: note.get(),
-					});
-					feedback.set(String::new());
-				}
-			})
-			.seed(seed + offset)
-			.build()
-	};
-	let notes = case.notes.clone();
-	chrome::Card(
-		seed,
-		Fragment::new()
-			.with(chrome::Chip(
-				Role::Review,
-				l10n.moderation_case_status(&case.status),
-				seed + 1,
-			))
-			.with(
-				View()
-					.class("flex flex-col gap-1")
-					.child(chrome::Title(l10n.moderation_reason(&case.reason)))
-					.children(notes.map(chrome::Body))
-					.children(
-						case.held
-							.then(|| chrome::Body(l10n.moderation_held().to_owned())),
-					),
-			)
-			.with(
-				chrome::Field::builder()
-					.label(l10n.review_note_label())
-					.value(note.get())
-					.placeholder(l10n.review_note_hint())
-					.on_change(move |next| note.set(next.to_owned()))
-					.seed(seed + 2)
-					.build(),
-			)
-			.with(
-				View()
-					.class("flex flex-row flex-wrap items-center justify-end gap-3")
-					.child(button("cleared", l10n.moderation_clear_case(), 3))
-					.child(button("removed", l10n.moderation_mark_removed(), 4)),
-			)
-			.with(Show(
-				move || !feedback.get().is_empty(),
-				move || chrome::Body(feedback.get()).role(AriaRole::Alert),
-			)),
-	)
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -729,6 +644,8 @@ mod tests {
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};
 
+	use crate::model::ModerationCaseDetail;
+	use crate::ops::{GetModerationCase, ReviewModerationCase};
 	use crate::partner_test::{Visit, any_action, any_escrow, assert_one_request_per_press};
 	use crate::routes::Route;
 
@@ -1117,15 +1034,45 @@ mod tests {
 		);
 	}
 
+	/// Both reports, opened and with a reason, so that they can be decided.
+	fn opened_reports() -> Visit {
+		let mut page = Visit::open(Route::Reviews, |client| {
+			queues(client, &[], &["one", "two"]);
+			let cases = client
+				.get_query_data(
+					&query_scope::<ListModerationQueue>(),
+					&ListModerationQueue {}.into(),
+				)
+				.unwrap();
+			for case in cases {
+				client.set_query_data(
+					&query_scope::<GetModerationCase>(),
+					GetModerationCase {
+						case_id: case.id.clone(),
+					}
+					.into(),
+					ModerationCaseDetail {
+						case,
+						reported: None,
+						decided_by_viewer: false,
+						audit: Vec::new(),
+					},
+				);
+			}
+		});
+		for row in 0..2 {
+			// An opened report no longer offers to be opened.
+			page.press("See the report", 0);
+			page.write("Note for the record", row, "Seen.");
+		}
+		page
+	}
+
 	#[test]
 	fn one_press_decides_a_report_once_and_says_so_until_the_answer() {
 		assert_one_request_per_press::<ReviewModerationCase>(
-			|| {
-				Visit::open(Route::Reviews, |client| {
-					queues(client, &[], &["one", "two"])
-				})
-			},
-			&["Clear case", "Mark as removed"],
+			opened_reports,
+			&["Clear case", "Put on hold", "Mark as removed"],
 			"Saving…",
 			FAILED,
 		);

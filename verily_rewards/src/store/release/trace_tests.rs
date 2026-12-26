@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use leptoskit_db::{Statement, Value as DbValue};
 use serde_json::{Value, json};
 use solana_kit_core::crypto::Keypair;
 use solana_kit_core::transaction::Transaction;
@@ -364,7 +365,7 @@ async fn nothing_is_sent_before_its_signature_is_stored() {
 	row.status = "expired".to_owned();
 	row.save(&db).await.unwrap();
 	assert!(matches!(
-		send(&db, &rewards, &claim).await,
+		send(&db, &rewards, &OpenGate, &claim).await,
 		Err(RewardsError::Conflict("payoutClosed"))
 	));
 	let chain = chain.lock().unwrap();
@@ -382,6 +383,84 @@ impl PayoutGate for Shut {
 
 	async fn proof_accepted(&self, _: &Tx, _: &RewardPayoutRow) -> Result<bool, RewardsError> {
 		unreachable!("it is kept back before")
+	}
+}
+
+/// Lets a payout be claimed, and answers what `later` says right before it is
+/// sent: whether staff keep it back, and whether its review still counts.
+struct Changes {
+	asked: std::sync::atomic::AtomicUsize,
+	later: (bool, bool),
+}
+
+impl PayoutGate for Changes {
+	async fn keeps(&self, _: &Tx, _: &RewardPayoutRow) -> Result<bool, DbError> {
+		let first = self
+			.asked
+			.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+			== 0;
+		Ok(!first && self.later.0)
+	}
+
+	async fn proof_accepted(&self, _: &Tx, _: &RewardPayoutRow) -> Result<bool, RewardsError> {
+		let claiming = self.asked.load(std::sync::atomic::Ordering::Relaxed) == 1;
+		Ok(claiming || self.later.1)
+	}
+}
+
+/// Stores that a reviewer accepted the payout, with what the backend knows
+/// about reviewers.
+async fn accepted_by_a_reviewer(db: &Db, payout: &RewardPayoutRow) {
+	let reviewer = Uuid::new_v4();
+	let at = Utc::now();
+	for sql in [
+		"CREATE TABLE auth_accounts (id BLOB, disabled_at INTEGER)",
+		"CREATE TABLE account_closures (account_id BLOB)",
+		"CREATE TABLE reviewers (id BLOB, account_id BLOB, granted_at INTEGER)",
+	] {
+		db.execute(Statement::new(sql, Vec::new())).await.unwrap();
+	}
+	for (sql, args) in [
+		(
+			"INSERT INTO auth_accounts (id) VALUES (?1)",
+			vec![DbValue::Uuid(reviewer)],
+		),
+		(
+			"INSERT INTO reviewers (id, account_id, granted_at) VALUES (?1, ?1, ?2)",
+			vec![DbValue::Uuid(reviewer), DbValue::Timestamp(at)],
+		),
+	] {
+		db.execute(Statement::new(sql, args)).await.unwrap();
+	}
+	let mut row = stored(db, payout).await;
+	row.person_accepted_by = Some(reviewer);
+	row.person_accepted_at = Some(at);
+	row.save(db).await.unwrap();
+}
+
+/// Solana may take minutes to answer, which is long enough for a decision.
+#[tokio::test]
+async fn a_payout_that_is_held_after_its_claim_is_not_sent() {
+	for (later, sent) in [((true, true), 0), ((false, false), 0), ((false, true), 1)] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let chain = Arc::new(Mutex::new(Chain::default()));
+		let (mut rewards, payout) = on(&db, &chain).await;
+		// So that every payout counts as a large one.
+		rewards.review_threshold_atoms = 1;
+		accepted_by_a_reviewer(&db, &payout).await;
+		let gate = Changes {
+			asked: 0.into(),
+			later,
+		};
+		let tried = release_due_payout(&db, &rewards, &gate, payout.id.uuid()).await;
+		assert_eq!(chain.lock().unwrap().sent.len(), sent, "{later:?}");
+		let row = stored(&db, &payout).await;
+		assert_eq!(row.sent_signature.is_some(), sent == 1);
+		if sent == 0 {
+			assert!(matches!(tried, Err(RewardsError::Conflict("payoutKept"))));
+			assert_eq!(row.status, "releasing");
+			assert!(row.release_due_at.unwrap() > Utc::now());
+		}
 	}
 }
 

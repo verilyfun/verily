@@ -203,7 +203,9 @@ sequenceDiagram
   never pay from a later escrow.
 - **A payout waits for staff.** While staff hold the winner's account or their
   attempt, nothing is sent. That is checked in the transaction that claims the
-  payout, and the job looks again every ten minutes. A report that
+  payout, and again in the one that stores its signature, right before it is
+  sent. So is the review of a large payout. The job looks again every ten
+  minutes. A report that
   nobody has decided yet doesn't stop a payout, because the creator gets back
   what isn't paid in time and could file one. A hold on the action doesn't
   either.
@@ -705,7 +707,8 @@ never holds a database transaction open while Solana answers:
    still pay, the try ends here. Otherwise, and unless something holds the
    payout, its status becomes `releasing`.
 3. It reads the escrow, stores the signature of the new release and sends it,
-   for five minutes at most.
+   for five minutes at most. If somebody held the payout in the meantime, it
+   stores and sends nothing.
 4. It stores how that went, but only while the payout is still in that same
    try. A late answer never changes a payout that was released or expired in the
    meantime.

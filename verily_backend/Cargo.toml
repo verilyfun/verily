@@ -52,6 +52,7 @@ server = []
 
 [dev-dependencies]
 ciborium = "0.2"
+futures-util = { version = "0.3", default-features = false }
 leptoskit_auth = { workspace = true, features = ["axum", "rpc", "sqlite"] }
 leptoskit_db = { workspace = true, features = ["geo", "sqlite"] }
 p256 = { version = "0.13", features = ["ecdsa"] }

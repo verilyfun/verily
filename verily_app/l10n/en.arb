@@ -299,6 +299,18 @@
   "@editorDraftReady": {
     "description": "Shown when a template or AI draft fills the editor."
   },
+  "editorDraftGuesses": "We guessed",
+  "@editorDraftGuesses": {
+    "description": "Heading above what an AI draft assumed, such as which place was meant."
+  },
+  "editorDraftSafety": "Keep people safe",
+  "@editorDraftSafety": {
+    "description": "Heading above an AI draft's safety notes."
+  },
+  "editorDraftNoReward": "A draft never adds a reward. If the text mentions money, add a reward below or take it out.",
+  "@editorDraftNoReward": {
+    "description": "Below an AI draft's notes, because a drafted text could promise money that nobody has set aside."
+  },
   "editorSafetyHeading": "Before you publish",
   "@editorSafetyHeading": {
     "description": "Heading above safety notes that came with a draft."
@@ -4836,6 +4848,64 @@
         "type": "String"
       }
     }
+  },
+  "moderationTarget": "{kind, select, action{Reported action} attempt{Reported attempt} account{Reported account} app{Reported App} other{Reported item}}",
+  "@moderationTarget": {
+    "description": "What kind of thing a report is about, above its reason.",
+    "placeholders": {
+      "kind": {
+        "type": "String"
+      }
+    }
+  },
+  "moderationOpen": "See the report",
+  "@moderationOpen": {
+    "description": "Opens the reported item, the steps so far and the decision buttons."
+  },
+  "moderationLoading": "Loading the report…",
+  "@moderationLoading": {
+    "description": "Shown while one report loads."
+  },
+  "moderationLoadFailed": "We couldn't load this report",
+  "@moderationLoadFailed": {
+    "description": "Shown when one report fails to load."
+  },
+  "moderationReportedTitle": "What was reported",
+  "@moderationReportedTitle": {
+    "description": "Heading above the reported item in its owner's words."
+  },
+  "moderationGone": "What was reported no longer exists.",
+  "@moderationGone": {
+    "description": "Shown when the reported item was deleted."
+  },
+  "moderationStep": "{action, select, held{Put on hold} removed{Marked as removed} cleared{Cleared} under_review{Taken on by a reviewer} appealed{The owner's appeal} other{Changed}}",
+  "@moderationStep": {
+    "description": "Heading of one step in a report, above the note written with it.",
+    "placeholders": {
+      "action": {
+        "type": "String"
+      }
+    }
+  },
+  "moderationAnotherReviewer": "You made this decision, so another reviewer has to answer the appeal.",
+  "@moderationAnotherReviewer": {
+    "description": "Shown instead of the buttons to the reviewer whose decision is appealed."
+  },
+  "moderationHold": "Put on hold",
+  "@moderationHold": {
+    "description": "Takes the reported item out of use."
+  },
+  "moderationKeepHold": "Keep on hold",
+  "@moderationKeepHold": {
+    "description": "Confirms the hold that the report itself caused."
+  },
+  "moderationLift": "Lift the decision",
+  "@moderationLift": {
+    "description": "Grants the owner's appeal and puts the item back in use."
+  },
+  "moderationUphold": "Keep the decision",
+  "@moderationUphold": {
+    "description": "Turns the owner's appeal down."
   },
   "moderationClearCase": "Clear case",
   "@moderationClearCase": {

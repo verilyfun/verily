@@ -8,7 +8,6 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
-use leptoskit_db::Connection;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_db::Tx;
@@ -1036,7 +1035,7 @@ pub(super) async fn owned_action(
 }
 
 pub(crate) async fn display_name(
-	connection: &impl Connection,
+	connection: &impl Read,
 	account: Id<AuthAccount>,
 ) -> Result<String, rpc::Error> {
 	Ok(Account::query()

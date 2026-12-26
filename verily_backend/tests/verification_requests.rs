@@ -18,6 +18,7 @@ use leptoskit_axum::axum::http::header;
 use leptoskit_axum::axum::response::Response;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::Table as _;
 use serde_json::Value;
 use serde_json::json;
 use support::*;
@@ -1293,6 +1294,45 @@ async fn proof_sent_in_time_waits_out_a_safety_hold() {
 }
 
 #[tokio::test]
+async fn requests_on_a_safety_hold_never_hide_the_ones_behind_them() {
+	let scene = Scene::new().await;
+	let id = scene
+		.open(|body| {
+			body["kind"] = "location".into();
+			place(body);
+		})
+		.await;
+	let capture = scene.accept(&scene.ada, &id).await;
+	scene
+		.check_in(&scene.ada, &capture.attempt_id, &capture.proof, 51.5008)
+		.await;
+	scene.hold("account", scene.ada.account().to_string()).await;
+	let late = scene.open(|_| {}).await;
+	scene.run_out(&id).await;
+	// More than one page of held requests, all due at the same moment.
+	let copied = VerificationRequestRow::COLUMNS
+		.iter()
+		.filter(|column| **column != "id")
+		.copied()
+		.collect::<Vec<_>>()
+		.join(", ");
+	scene
+		.db()
+		.run_script(&format!(
+			"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 205)
+			 INSERT INTO verification_requests (id, {copied})
+				SELECT randomblob(16), {copied} FROM verification_requests, n
+				WHERE status = 'accepted'"
+		))
+		.await
+		.unwrap();
+	scene.run_out(&late).await;
+	assert_eq!(scene.sweep().await, 1);
+	assert_eq!(scene.row(&late).await.status, "expired");
+	assert_eq!(scene.row(&id).await.status, "accepted");
+}
+
+#[tokio::test]
 async fn a_result_on_a_safety_hold_stays_with_verily() {
 	let scene = Scene::new().await;
 	let id = scene
@@ -1427,6 +1467,63 @@ async fn a_revoked_app_or_a_disabled_account_ends_every_answer() {
 	assert_not_found(scene.try_accept(&scene.ada, &id).await);
 	assert_not_found(scene.decline(&scene.ada, &id).await);
 	assert_eq!(scene.row(&id).await.status, "open");
+}
+
+#[tokio::test]
+async fn nobody_records_proof_for_an_app_that_can_no_longer_ask() {
+	let scene = Scene::new().await;
+	let id = scene.open(|_| {}).await;
+	let capture = scene.accept(&scene.ada, &id).await;
+	let begin = || {
+		scene.world.call(
+			&scene.ada.identity,
+			BeginCapture {
+				attempt_id: capture.attempt_id.clone(),
+				requirement_id: capture.proof.clone(),
+			},
+		)
+	};
+	begin().await.unwrap();
+	let mut app = VerilyAppRow::query().one(&scene.db()).await.unwrap();
+	app.active = false;
+	app.save(&scene.db()).await.unwrap();
+	assert_invalid(begin().await, "actionUnavailable");
+}
+
+#[tokio::test]
+async fn a_key_revoked_while_the_body_arrives_opens_nothing() {
+	let scene = Scene::new().await;
+	let db = scene.db();
+	let text = Scene::body(|_| {}).to_string();
+	// The key still works when the headers arrive, and not once the body has.
+	let arriving = Body::from_stream(futures_util::stream::once(async move {
+		let mut app = VerilyAppRow::query().one(&db).await.unwrap();
+		app.active = false;
+		app.save(&db).await.unwrap();
+		Ok::<_, std::io::Error>(text)
+	}));
+	let response = router(scene.world.db.clone(), scene.world.backend.clone())
+		.oneshot(
+			Request::post(CREATE)
+				.header(
+					header::AUTHORIZATION,
+					format!("Bearer {}", scene.app.api_key_once),
+				)
+				.header(header::CONTENT_TYPE, "application/json")
+				.header("verily-timestamp", Utc::now().timestamp())
+				.body(arriving)
+				.unwrap(),
+		)
+		.await
+		.unwrap();
+	assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+	assert_eq!(
+		VerificationRequestRow::query()
+			.count(&scene.db())
+			.await
+			.unwrap(),
+		0
+	);
 }
 
 #[tokio::test]

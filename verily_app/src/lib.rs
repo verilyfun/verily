@@ -21,6 +21,7 @@ mod l10n;
 mod live;
 mod location;
 mod measured;
+mod moderation;
 mod partner_return;
 #[cfg(test)]
 mod partner_test;

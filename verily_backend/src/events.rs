@@ -245,9 +245,19 @@ async fn report_released(db: &Db, payout: &RewardPayoutRow) -> rpc::Result<()> {
 	Ok(tx.commit().await?)
 }
 
-/// Whether the App may still hear about this. Permission can end while an
-/// event waits: a person unlinks their account, an App is revoked, or its
-/// owner's account is closed or disabled.
+/// Whether an appeal has changed the outcome that this event still reports. The
+/// new outcome has an event of its own, and an App that was slow to answer must
+/// not hear the old one last.
+fn overturned(data: &Value, attempt: &Attempt) -> bool {
+	matches!(
+		(data["status"].as_str(), attempt.status.as_str()),
+		(Some("rejected"), "verified") | (Some("verified"), "rejected")
+	)
+}
+
+/// Whether the App may still hear about this, and it still holds. Permission
+/// can end while an event waits: a person unlinks their account, an App is
+/// revoked, or its owner's account is closed or disabled.
 async fn authorized(
 	db: &impl Read,
 	app: &VerilyAppRow,
@@ -263,14 +273,25 @@ async fn authorized(
 			return Ok(false);
 		};
 		// Answering the request was the consent, and it needs no account link.
-		return VerificationRequestRow::query()
+		let Some(request) = VerificationRequestRow::query()
 			.filter(|r| {
 				r.id.eq(Id::from_uuid(request))
 					& r.app_id.eq(app.id)
 					& (r.status.eq("completed") | r.status.eq("declined") | r.status.eq("expired"))
 			})
-			.exists(db)
-			.await;
+			.first(db)
+			.await?
+		else {
+			return Ok(false);
+		};
+		let Some(attempt) = request.attempt_id else {
+			return Ok(true);
+		};
+		let attempt = Attempt::query()
+			.filter(|a| a.id.eq(attempt))
+			.first(db)
+			.await?;
+		return Ok(!attempt.is_some_and(|attempt| overturned(data, &attempt)));
 	}
 	let Some(attempt) = id("attempt") else {
 		return Ok(false);
@@ -282,6 +303,9 @@ async fn authorized(
 	else {
 		return Ok(false);
 	};
+	if overturned(data, &attempt) {
+		return Ok(false);
+	}
 	if !ActionRow::query()
 		.filter(|a| a.id.eq(attempt.action_id) & a.creator_id.eq(app.owner_id.uuid()))
 		.exists(db)
