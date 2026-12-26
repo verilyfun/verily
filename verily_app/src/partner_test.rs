@@ -1,5 +1,7 @@
 //! Offline widget harness for whole pages.
 
+use std::cell::{Cell, RefCell};
+
 use leptoskit::native::reactive::defer_regions_scope;
 use leptoskit::native::{NativeEvent, Role};
 use leptoskit::prelude::Element;
@@ -13,6 +15,32 @@ use leptoskit_testing::{Finder, Widget, WidgetTester};
 use crate::model::{ActionDetail, RewardEscrowView};
 use crate::test_runtime::{install, settle};
 use crate::{Navigation, Route};
+
+thread_local! {
+	static ORIGIN: Cell<Option<&'static str>> = const { Cell::new(None) };
+	static COPIED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Serves this thread's pages from `origin`. Until then they have no address,
+/// as in a phone build without a server.
+pub(crate) fn serve_from(origin: &'static str) {
+	ORIGIN.set(Some(origin));
+}
+
+pub(crate) fn served_from() -> Option<String> {
+	ORIGIN.get().map(str::to_owned)
+}
+
+/// A test has no clipboard, so every copy fails. It only remembers the text.
+pub(crate) async fn write_clipboard(text: String) -> bool {
+	COPIED.set(Some(text));
+	false
+}
+
+/// What this thread's page tried to copy last.
+pub(crate) fn copied() -> Option<String> {
+	COPIED.take()
+}
 
 pub(crate) fn button(name: &str) -> Finder {
 	Finder::aria_role(Role::Button, name)

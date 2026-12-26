@@ -465,6 +465,11 @@ fn CreatorPanel(
 		ActionAvailability::Open => Some(l10n.action_creator_live()),
 		_ => None,
 	};
+	// Nobody else can open a draft, or an action that is under review.
+	let link = match state {
+		ActionAvailability::Draft | ActionAvailability::Held => None,
+		_ => address(&id),
+	};
 	chrome::Card(
 		seed,
 		Fragment::new()
@@ -487,9 +492,22 @@ fn CreatorPanel(
 							.build(),
 					),
 			)
-			.with(uptake.map(|uptake| Uptake(uptake, state))),
+			.with(uptake.map(|uptake| Uptake(uptake, state)))
+			.with(
+				link.map(|link| chrome::CopyLink(link, l10n.action_creator_copy_link(), seed + 2)),
+			),
 	)
 	.class("max-sm:p-3")
+}
+
+/// Where anyone can open this action. A phone build without a server has no
+/// such address.
+fn address(id: &str) -> Option<String> {
+	use leptoskit_router::Routable as _;
+
+	let origin = crate::routes::approve::request::page_origin()?;
+	let page = crate::Route::Action(Action { action: id.into() });
+	Some(format!("{origin}{}", page.href().as_str()))
 }
 
 /// Whether people take the action up: a line for each thing that has happened,
@@ -1386,6 +1404,97 @@ mod tests {
 			ui.find_all(&Finder::aria_role(AriaRole::Button, "Edit"))
 				.is_empty()
 		);
+	}
+
+	/// Every way to copy the page's address.
+	fn copy_links(ui: &WidgetTester) -> usize {
+		ui.find_all(&Finder::aria_role(AriaRole::Button, "Copy link"))
+			.len()
+	}
+
+	#[test]
+	fn a_creator_copies_the_address_of_their_live_action() {
+		crate::partner_test::serve_from("https://app.example.com");
+		let (mut ui, navigation) = screen(creators(ActionAvailability::Open, None));
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Copy link"))
+			.unwrap();
+		crate::test_runtime::settle();
+		let link = crate::partner_test::copied().unwrap();
+		assert_eq!(link, "https://app.example.com/actions/river");
+		// Whoever opens it comes to this page.
+		let path = link.strip_prefix("https://app.example.com").unwrap();
+		assert_eq!(crate::initial_route(path), navigation.current());
+	}
+
+	#[test]
+	fn a_link_that_did_not_copy_is_written_out_in_full() {
+		crate::partner_test::serve_from("https://app.example.com");
+		let id = "0198a1b2-6c3d-7e4f-8a90-b1c2d3e4f506";
+		let navigation = Navigation::new(Action { action: id.into() });
+		let (mut ui, _) = visit(&navigation, mutation_scope::<BeginAttempt>(), || {
+			answer(ActionDetail {
+				id: id.into(),
+				..creators(ActionAvailability::Open, None)
+			});
+		});
+		assert!(!ui.tree().contains("https://"));
+		// A test has no clipboard, so this fails.
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Copy link"))
+			.unwrap();
+		crate::test_runtime::settle();
+		let words = format!("That didn't copy. The link is https://app.example.com/actions/{id}");
+		for width in [320.0, 390.0] {
+			ui.resize(width, 1400.0).unwrap();
+			ui.pump();
+			let place = ui.find(&Finder::text(&words)).unwrap().frame;
+			assert!(
+				place.x >= 28.0 && place.x + place.width <= width - 28.0,
+				"{width}: {place:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn only_the_creator_gets_the_link() {
+		crate::partner_test::serve_from("https://app.example.com");
+		for (viewer_is_creator, links) in [(true, 1), (false, 0)] {
+			let (ui, _) = screen(ActionDetail {
+				viewer_is_creator,
+				..action()
+			});
+			assert_eq!(copy_links(&ui), links, "{viewer_is_creator}");
+		}
+	}
+
+	#[test]
+	fn a_link_is_there_while_other_people_can_open_the_page() {
+		crate::partner_test::serve_from("https://app.example.com");
+		for (state, links) in [
+			(ActionAvailability::Draft, 0),
+			(ActionAvailability::Held, 0),
+			(ActionAvailability::NotYetOpen, 1),
+			(ActionAvailability::Open, 1),
+			(ActionAvailability::Paused, 1),
+			(ActionAvailability::AppUnavailable, 1),
+			(ActionAvailability::Closed, 1),
+			(ActionAvailability::Full, 1),
+			(ActionAvailability::Completed, 1),
+		] {
+			let (ui, _) = screen(creators(state, None));
+			assert_eq!(copy_links(&ui), links, "{state:?}");
+		}
+	}
+
+	#[test]
+	fn a_build_that_knows_no_address_offers_no_link() {
+		for (origin, links) in [(None, 0), (Some("https://app.example.com"), 1)] {
+			if let Some(origin) = origin {
+				crate::partner_test::serve_from(origin);
+			}
+			let (ui, _) = screen(creators(ActionAvailability::Open, None));
+			ui.find(&Finder::text("This is your action")).unwrap();
+			assert_eq!(copy_links(&ui), links, "{origin:?}");
+		}
 	}
 
 	const NOBODY: &str = "Nobody else has started this yet. When someone does, you'll see it here.";

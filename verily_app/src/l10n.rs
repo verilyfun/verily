@@ -147,6 +147,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It's finished.`
 	fn action_creator_completed(&self) -> &'static str;
+	/// Creator panel: copies the address of the action's page, to send to people.
+	///
+	/// `Copy link`
+	fn action_creator_copy_link(&self) -> &'static str;
 	/// Creator panel: draft status.
 	///
 	/// `It's a draft, so nobody can see it yet.`
@@ -1499,6 +1503,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Name your app.`
 	fn apps_name_required(&self) -> &'static str;
+	/// Shown when the creator already has an active App with the name they typed.
+	///
+	/// `You already have an App with this name.`
+	fn apps_name_taken(&self) -> &'static str;
 	/// Validation message when the App name is too long.
 	///
 	/// `Keep the name to 80 characters or fewer.`
@@ -1629,7 +1637,7 @@ pub trait Messages: Send + Sync {
 	fn apps_register(&self) -> &'static str;
 	/// Shown when registering an App fails.
 	///
-	/// `We couldn't register your app. Check if another active app uses that name and try again.`
+	/// `We couldn't register your app. Check its name and your connection, then try again.`
 	fn apps_register_failed(&self) -> &'static str;
 	/// Heading of the form that registers an App.
 	///
@@ -2247,6 +2255,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `That didn't copy. Select the text instead.`
 	fn copy_failed(&self) -> &'static str;
+	/// Shown beside a button that copies a link when the clipboard refused it. No full stop, because it would look like part of the link.
+	///
+	/// `That didn't copy. The link is {link}`
+	fn copy_link_failed(&self, link: &str) -> String;
 	/// Closes a debug-only developer surface.
 	///
 	/// `Close`
@@ -6630,6 +6642,9 @@ impl Messages for En {
 	fn action_creator_completed(&self) -> &'static str {
 		"It's finished."
 	}
+	fn action_creator_copy_link(&self) -> &'static str {
+		"Copy link"
+	}
 	fn action_creator_draft(&self) -> &'static str {
 		"It's a draft, so nobody can see it yet."
 	}
@@ -7722,6 +7737,9 @@ impl Messages for En {
 	fn apps_name_required(&self) -> &'static str {
 		"Name your app."
 	}
+	fn apps_name_taken(&self) -> &'static str {
+		"You already have an App with this name."
+	}
 	fn apps_name_too_long(&self) -> &'static str {
 		"Keep the name to 80 characters or fewer."
 	}
@@ -7821,7 +7839,7 @@ impl Messages for En {
 		"Register App"
 	}
 	fn apps_register_failed(&self) -> &'static str {
-		"We couldn't register your app. Check if another active app uses that name and try again."
+		"We couldn't register your app. Check its name and your connection, then try again."
 	}
 	fn apps_register_heading(&self) -> &'static str {
 		"Register an app"
@@ -8328,6 +8346,9 @@ impl Messages for En {
 	}
 	fn copy_failed(&self) -> &'static str {
 		"That didn't copy. Select the text instead."
+	}
+	fn copy_link_failed(&self, link: &str) -> String {
+		format!("That didn't copy. The link is {link}")
 	}
 	fn developer_close(&self) -> &'static str {
 		"Close"
