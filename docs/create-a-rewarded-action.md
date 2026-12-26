@@ -195,25 +195,30 @@ Under **When**, choose **Once** or **Every day**. **Once** gives each person
 one attempt, ever. **Every day** gives them one attempt a day, and asks for the
 time zone in which the day starts.
 
-- **Opens** and **Closes** are in UTC, not your local time. Type `2027-01-31`
-  or `2027-01-31 18:00`. A date alone opens at midnight and closes at 23:59.
-  Leave one blank for no limit.
+- **Opens** and **Closes** start with choices to tap, such as **Straight away**
+  or **In a week**. **Pick a date** asks for a day and, if it matters, a time. In
+  a browser both have a picker. On a phone, type them as `2027-01-31` and
+  `18:00`.
+- **Dates are in UTC**, not your local time. Without a time, an action opens at
+  midnight and closes at 23:59. Under each date, the form says what it
+  understood, such as "Sunday 31 January 2027, 23:59 UTC, in 36 days".
 - **Most completions (optional)** stops the action after that many approved
   completions.
 
 If you're paying a reward, make these match it. An action doesn't stop when its
 reward runs out: it stays live and people can still do it for nothing. To avoid
-that, set **Most completions** to your number of payouts and **Closes** to the
-day the payouts end.
+that, set **Most completions** to your number of payouts, and choose a closing
+date. The payouts then end when the action closes, unless you choose another
+date for them.
 
 In the example:
 
-| Field                     | Value                                  |
-| ------------------------- | -------------------------------------- |
-| **Once** or **Every day** | Once                                   |
-| Opens                     | Blank, so it opens when it's published |
-| Closes                    | 2027-01-31, which means 23:59 UTC      |
-| Most completions          | 25                                     |
+| Field                     | Value                                 |
+| ------------------------- | ------------------------------------- |
+| **Once** or **Every day** | Once                                  |
+| Opens                     | Straight away                         |
+| Closes                    | Pick a date: 31 January 2027, no time |
+| Most completions          | 25                                    |
 
 ## 6. Set the reward
 
@@ -225,7 +230,7 @@ fields appear, and the form shows the total as **You lock … in escrow**.
 | **Per completion (USDC)**                     | What one approved completion pays                                    | Up to 1,000,000, 6 decimals                      |
 | **Number of payouts**                         | How many completions are paid                                        | 1 to 2,048                                       |
 | **Most payouts one person can earn**          | Above 1 only matters for an action people can do every day           | 1 to 365, and no more than the number of payouts |
-| **Payouts end (UTC)**                         | Proof that reaches Verily after this isn't paid                      | From an hour to a year away                      |
+| **Payouts end**                               | Proof that reaches Verily after this isn't paid                      | From an hour to a year away                      |
 | **Days until you can take back unused funds** | Time after the end for checks, appeals, and people who need a wallet | 3 to 30 days                                     |
 
 **The total is the amount for one completion times the number of payouts.** You
@@ -236,18 +241,18 @@ the fee for each payout, so participants don't need SOL.
 
 In the example:
 
-| Field                                     | Value       |
-| ----------------------------------------- | ----------- |
-| Per completion (USDC)                     | 2           |
-| Number of payouts                         | 25          |
-| **Total to lock**                         | **50 USDC** |
-| Most payouts one person can earn          | 1           |
-| Payouts end (UTC)                         | 2027-01-31  |
-| Days until you can take back unused funds | 7           |
+| Field                                     | Value          |
+| ----------------------------------------- | -------------- |
+| Per completion (USDC)                     | 2              |
+| Number of payouts                         | 25             |
+| **Total to lock**                         | **50 USDC**    |
+| Most payouts one person can earn          | 1              |
+| Payouts end                               | When it closes |
+| Days until you can take back unused funds | 7              |
 
 The amounts only show the arithmetic. They aren't a suggestion of what to pay.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-24/editor-when-and-reward.png" alt="The When and Reward sections: Once is selected, it closes on 2027-01-31 after at most 25 completions, and 2 USDC for each of 25 payouts gives the line You lock 50 USDC in escrow." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-26/editor-when-and-reward.png" alt="The When and Reward sections: Once and Straight away are selected, it closes on Sunday 31 January 2027 at 23:59 UTC or after 25 completions, 2 USDC for each of 25 payouts gives the line You lock 50 USDC in escrow, and the payouts end when it closes." width="390">
 
 ## 7. Save, fund, and publish
 
@@ -292,7 +297,7 @@ explains who can move it and when.
 
 This is the example once it's funded:
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/editor-funded.png" alt="The Reward section of the saved draft: 2 USDC for each of 25 payouts, the notes Funding has started, so these terms are fixed, and Your reward is in escrow, and Publish as the main button." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-26/editor-funded.png" alt="The Reward section of the saved draft: 2 USDC for each of 25 payouts, the notes Funding has started, so these terms are fixed, and Your reward is in escrow, and Publish as the main button." width="390">
 
 And this is the question after you select **Publish**:
 

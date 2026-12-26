@@ -59,7 +59,7 @@ impl Spot {
 	pub const MOTION: Self = Self::Proof(ProofKind::Movement, Part::Motion);
 
 	/// The label over the field.
-	fn label(self, l10n: &L10n) -> &'static str {
+	pub fn label(self, l10n: &L10n) -> &'static str {
 		match self {
 			Self::Title => l10n.editor_title_label(),
 			Self::Description => l10n.editor_description_label(),
@@ -130,6 +130,8 @@ pub(super) enum Issue {
 	Motion,
 	TimeZone,
 	Date,
+	/// No whole day, in the fields for one.
+	DateUnfinished,
 	ClosesFirst,
 	WholeNumber,
 	Amount,
@@ -166,6 +168,7 @@ impl Issue {
 			Self::Motion => l10n.editor_motion_choose(),
 			Self::TimeZone => l10n.editor_time_zone_invalid(),
 			Self::Date => l10n.editor_date_invalid(),
+			Self::DateUnfinished => l10n.editor_date_unfinished(),
 			Self::ClosesFirst => l10n.editor_closes_before_opens(),
 			Self::WholeNumber => l10n.editor_whole_number_invalid(),
 			Self::Amount => l10n.editor_reward_amount_invalid(),
@@ -466,7 +469,7 @@ impl Problems {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use leptoskit::native::{Invalid, NativeKind, Role};
 	use leptoskit::query::use_query_client;
 	use leptoskit::rpc::client::query_scope;
@@ -474,6 +477,7 @@ mod tests {
 
 	use super::*;
 	use crate::Route;
+	use crate::editor::schedule::dates::tests as dates;
 	use crate::editor::status::tests::{LOAD, PUBLISH, SAVE, Screen, action};
 	use crate::model::{DraftInput, DraftStatus, VerilyAppRow};
 	use crate::ops::{GetDraft, ListMyApps};
@@ -487,12 +491,13 @@ mod tests {
 	const PAYOUTS: &str = "Number of payouts";
 	const EMPTY: &str = "Fill this in.";
 	const CHECK_LENGTH: &str = "Describe what to check in 10 to 2,000 characters.";
-	const DATE: &str = "That isn't a date we can read. Use YYYY-MM-DD or YYYY-MM-DD HH:MM.";
+	const ENDS: &str = "Payouts end";
+	const DATE: &str = "That isn't a date we can read. Use YYYY-MM-DD, and HH:MM for the time.";
 	const ORDER: &str = "It has to close after it opens.";
 	const INCOMPLETE: &str = "Enter an amount and the number of payouts to see the total.";
 
 	/// A draft with nothing left to fix.
-	fn ready() -> DraftInput {
+	pub(in crate::editor) fn ready() -> DraftInput {
 		let mut draft = action(DraftStatus::Draft);
 		draft.proof_rules[0].check = crate::model::ProofCheck::Media {
 			prompt: "The river and one bank are visible.".into(),
@@ -501,7 +506,15 @@ mod tests {
 		draft
 	}
 
+	/// A date is a group of choices, with its own fields when those are open.
+	fn is_date(label: &str) -> bool {
+		[OPENS, CLOSES, ENDS].contains(&label)
+	}
+
 	fn field(screen: &Screen, label: &str) -> Widget {
+		if is_date(label) {
+			return dates::group(screen, label);
+		}
 		screen
 			.ui
 			.find(&Finder::aria_role(Role::TextBox, label))
@@ -509,6 +522,9 @@ mod tests {
 	}
 
 	fn enter(screen: &mut Screen, label: &str, text: &str) {
+		if is_date(label) {
+			return dates::enter(screen, label, text);
+		}
 		screen
 			.ui
 			.enter_text(&Finder::aria_role(Role::TextBox, label), text)
@@ -521,11 +537,13 @@ mod tests {
 	fn wrong(screen: &Screen, label: &str) -> Option<String> {
 		let input = field(screen, label);
 		let aria = input.props.aria();
-		let said = aria.description.clone();
+		// What describes a date is what the form understood, unless it's wrong.
+		let flagged = aria.described_by.iter().any(|id| id.starts_with("fix-"));
+		let said = aria.description.clone().filter(|_| flagged);
 		assert_eq!(
 			aria.invalid
 				.is_some_and(|invalid| invalid != Invalid::False),
-			said.is_some(),
+			said.is_some() && !is_date(label),
 			"{label}"
 		);
 		if let Some(text) = &said {
@@ -745,7 +763,7 @@ mod tests {
 				&["Time zone for daily resets"][..],
 				"That isn't a time zone we know.",
 			),
-			("invalidScheduleDate", &[OPENS, "Payouts end (UTC)"], DATE),
+			("invalidScheduleDate", &[OPENS, ENDS], DATE),
 			("invalidActionWindow", &[CLOSES], ORDER),
 			(
 				"invalidCapacity",
@@ -765,7 +783,7 @@ mod tests {
 				CLOSES,
 				"Most completions (optional)",
 				AMOUNT,
-				"Payouts end (UTC)",
+				ENDS,
 				TITLE,
 			] {
 				assert_eq!(

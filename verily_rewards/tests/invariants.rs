@@ -1334,19 +1334,20 @@ async fn a_failed_read_changes_nothing_at_any_step() {
 	let chain = chain(&rewards);
 	let closed = Rewards::closed().unwrap();
 
-	// Ending for the first time reads only a blockhash.
+	// Ending reads the escrow and then a blockhash, the first time and again.
 	let before = pool.rows(&db).await;
-	chain.answer_only(Some(0));
-	assert!(is_unavailable(
-		&end_early(&db, &rewards, pool.creator, pool.action).await
-	));
+	for reads in [0, 1] {
+		chain.answer_only(Some(reads));
+		assert!(is_unavailable(
+			&end_early(&db, &rewards, pool.creator, pool.action).await
+		));
+	}
 	assert_eq!(pool.rows(&db).await, before);
 	chain.answer_only(None);
 	end_early(&db, &rewards, pool.creator, pool.action)
 		.await
 		.unwrap();
 
-	// Ending again reads the escrow and then a blockhash.
 	let before = pool.rows(&db).await;
 	for reads in [0, 1] {
 		chain.answer_only(Some(reads));

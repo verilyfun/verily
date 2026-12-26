@@ -310,6 +310,9 @@ pub enum NoReward {
 	AccountLimit,
 	/// The reward ended before the proof arrived.
 	Ended,
+	/// A reason that this build of the app doesn't know.
+	#[serde(other)]
+	Other,
 }
 
 /// An attempt's appeal, as the server permits it. Missing data fails closed.

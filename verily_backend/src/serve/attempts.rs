@@ -1800,10 +1800,7 @@ async fn settle_in_transaction(
 		.any(|decision| decision != &Some(EvidenceDecisionStatus::Accepted))
 	{
 		waiting_for(connection, backend, attempt, &requirements, appeal).await?
-	} else if action
-		.max_verified_completions
-		.is_some_and(|limit| action.verified_completions >= limit)
-	{
+	} else if super::catalogue::is_full(&action) {
 		AttemptStatus::CapacityReached
 	} else if super::review::hold_for_payout(connection, backend, attempt, &latest).await? {
 		AttemptStatus::PendingReview

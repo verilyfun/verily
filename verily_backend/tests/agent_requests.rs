@@ -781,7 +781,7 @@ async fn an_edit_is_saved_after_the_funding_lapsed() {
 	let refusal = world
 		.refusal(&ada, "propose_draft_edit", edit.clone())
 		.await;
-	assert!(refusal.contains("open the draft in Verily"), "{refusal}");
+	assert!(refusal.contains("unlocks by itself"), "{refusal}");
 
 	let check = ConfirmRewardFunding {
 		action_id: action.clone(),

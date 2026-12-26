@@ -487,7 +487,7 @@ in
         export VERILY_TEST_POSTGRES_SERVER="''${VERILY_TEST_POSTGRES_SERVER:-postgres://postgres@127.0.0.1:$postgres_port}"
         exec "$DEVENV_ROOT/tool/test_postgres.sh"
       '';
-      description = "Run the backend tests that need PostGIS, each on an empty database of its own.";
+      description = "Run the backend and rewards tests that need Postgres, each on an empty database of its own.";
       binary = "bash";
       packages = [
         pkgs.postgresql_19

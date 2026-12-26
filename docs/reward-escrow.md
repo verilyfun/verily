@@ -362,13 +362,13 @@ when only that wallet can take it back.
 A pool is `draft`, `awaitingFunding`, `funded`, `ended` or `closed`. Ending is
 optional: a `funded` pool whose dates pass is closed the same way.
 
-| Operation               | Stored change                                       | Chain read first                                         |
-| ----------------------- | --------------------------------------------------- | -------------------------------------------------------- |
-| `end_reward_early`      | `funded` → `ended`, and the window moves to now     | Only a blockhash; the whole escrow when `ended` already  |
-| `end_mismatched_escrow` | None                                                | Escrow, vault and clock: the program would allow an end  |
-| `get_reward_escrow`     | None                                                | Escrow, vault and clock                                  |
-| `prepare_reward_close`  | Last payout statuses; earlier dates from the escrow | Escrow, vault and clock: the program would allow a close |
-| `confirm_reward_close`  | `funded` or `ended` → `closed`                      | Escrow, vault and clock: the escrow is gone              |
+| Operation               | Stored change                                              | Chain read first                                         |
+| ----------------------- | ---------------------------------------------------------- | -------------------------------------------------------- |
+| `end_reward_early`      | `funded` → `ended`, now or at the escrow's own earlier end | Escrow, vault and clock                                  |
+| `end_mismatched_escrow` | None                                                       | Escrow, vault and clock: the program would allow an end  |
+| `get_reward_escrow`     | None                                                       | Escrow, vault and clock                                  |
+| `prepare_reward_close`  | Last payout statuses; earlier dates from the escrow        | Escrow, vault and clock: the program would allow a close |
+| `confirm_reward_close`  | `funded` or `ended` → `closed`                             | Escrow, vault and clock: the escrow is gone              |
 
 Only the action's creator can call them. An action without a reward has no
 escrow to read, so `get_reward_escrow` answers `NotFunded`, as it does before
@@ -394,6 +394,12 @@ A refused read changes nothing, and its code says why:
   escrow is earlier) and when the server ended the pool and the creator never
   signed (the escrow is later). The close is offered from the escrow's own
   `refund_after`, by the cluster's own clock, read in the same request.
+- **An end that the creator signed first counts.** If the escrow has already
+  ended on chain, `end_reward_early` stores that end and not a later one, because
+  nothing corrects an `ended` pool before the close. An answer that isn't certain
+  doesn't keep a reward running: it ends now. Once the escrow is gone the answer
+  is `escrowClosed` and nothing is stored, and the app goes on to
+  `confirm_reward_close`.
 - **An end that was never signed can be asked for again.** The pool is `ended`
   from the first call, so later proof earns nothing either way, but the money
   comes back only after the escrow's own dates. `end_reward_early` returns the
