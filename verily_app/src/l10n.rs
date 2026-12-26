@@ -193,7 +193,7 @@ pub trait Messages: Send + Sync {
 	fn action_finishing(&self) -> &'static str;
 	/// Explains when a funded reward can be paid without implying a wallet is required to start.
 	///
-	/// `Spots go to approved proofs. See Me for wallet setup.`
+	/// `Accepted proof can earn a reward while rewards are left. To get paid, link a wallet under Me.`
 	fn action_funded_proof_check(&self) -> &'static str;
 	/// Shown when the device could not produce the integrity proof the server requires.
 	///
@@ -751,9 +751,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Someone already decided this appeal.`
 	fn appeals_already_decided(&self) -> &'static str;
-	/// Shown when a rule that no person may waive keeps an appeal from being accepted.
+	/// Shown on an appeal the reader isn't allowed to accept, before or after they try.
 	///
-	/// `This proof can't be accepted any more. You can still turn the appeal down.`
+	/// `You can't accept this one. You can still reject it and explain why.`
 	fn appeals_cannot_accept(&self) -> &'static str;
 	/// Explains an empty appeals list.
 	///
@@ -763,10 +763,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `No appeals`
 	fn appeals_empty_title(&self) -> &'static str;
-	/// Shown when a creator tries to accept an appeal whose reward only a Verily reviewer may release.
-	///
-	/// `This reward is large, so only a Verily reviewer can accept it. They have this appeal too.`
-	fn appeals_large_reward(&self) -> &'static str;
 	/// Shown when appeals fail to load.
 	///
 	/// `We couldn't load appeals`
@@ -2127,10 +2123,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Use this motion proof`
 	fn capture_motion_use_proof(&self) -> &'static str;
-	/// Button that opens this app's system settings.
-	///
-	/// `Open settings`
-	fn capture_open_settings(&self) -> &'static str;
 	/// Title for an unexpected capture problem.
 	///
 	/// `That didn't work`
@@ -2567,7 +2559,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Use my location`
 	fn do_nearby_use_location(&self) -> &'static str;
-	/// Opens the system settings for Verily.
+	/// Opens this app's page in the system settings.
 	///
 	/// `Open settings`
 	fn do_open_settings(&self) -> &'static str;
@@ -2691,6 +2683,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `People will see “Confirmed by {appName}”.`
 	fn editor_app_trust(&self, app_name: &str) -> String;
+	/// Shown when an action can't go live because of its App, and the action can't be changed any more.
+	///
+	/// `The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App.`
+	fn editor_app_unavailable(&self) -> &'static str;
 	/// Shown when the creator's Apps fail to load.
 	///
 	/// `Your Apps didn't load.`
@@ -3327,9 +3323,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Nothing matches that`
 	fn editor_quick_check_no_matches(&self) -> &'static str;
-	/// Note in the quick-check settings: the phone's result never decides.
+	/// Note in the quick-check settings: the check runs on the server, after capture.
 	///
-	/// `People see live guidance while they capture. Verily checks the proof again itself before it counts.`
+	/// `Verily checks the proof once it's sent, so nothing guides people while they capture.`
 	fn editor_quick_check_note(&self) -> &'static str;
 	/// Label of the button that picks which thing to look for.
 	///
@@ -6615,7 +6611,7 @@ impl Messages for En {
 		"Wrapping up…"
 	}
 	fn action_funded_proof_check(&self) -> &'static str {
-		"Spots go to approved proofs. See Me for wallet setup."
+		"Accepted proof can earn a reward while rewards are left. To get paid, link a wallet under Me."
 	}
 	fn action_integrity_unavailable(&self) -> &'static str {
 		"This phone couldn't vouch for the capture. Check your phone is up to date, then try again."
@@ -7067,16 +7063,13 @@ impl Messages for En {
 		"Someone already decided this appeal."
 	}
 	fn appeals_cannot_accept(&self) -> &'static str {
-		"This proof can't be accepted any more. You can still turn the appeal down."
+		"You can't accept this one. You can still reject it and explain why."
 	}
 	fn appeals_empty_body(&self) -> &'static str {
 		"When someone contests a rejection on one of your actions, it shows up here."
 	}
 	fn appeals_empty_title(&self) -> &'static str {
 		"No appeals"
-	}
-	fn appeals_large_reward(&self) -> &'static str {
-		"This reward is large, so only a Verily reviewer can accept it. They have this appeal too."
 	}
 	fn appeals_load_failed_title(&self) -> &'static str {
 		"We couldn't load appeals"
@@ -8158,9 +8151,6 @@ impl Messages for En {
 	fn capture_motion_use_proof(&self) -> &'static str {
 		"Use this motion proof"
 	}
-	fn capture_open_settings(&self) -> &'static str {
-		"Open settings"
-	}
 	fn capture_problem_title(&self) -> &'static str {
 		"That didn't work"
 	}
@@ -8609,6 +8599,9 @@ impl Messages for En {
 	}
 	fn editor_app_trust(&self, app_name: &str) -> String {
 		format!("People will see “Confirmed by {app_name}”.")
+	}
+	fn editor_app_unavailable(&self) -> &'static str {
+		"The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App."
 	}
 	fn editor_apps_failed(&self) -> &'static str {
 		"Your Apps didn't load."
@@ -9104,7 +9097,7 @@ impl Messages for En {
 		"Nothing matches that"
 	}
 	fn editor_quick_check_note(&self) -> &'static str {
-		"People see live guidance while they capture. Verily checks the proof again itself before it counts."
+		"Verily checks the proof once it's sent, so nothing guides people while they capture."
 	}
 	fn editor_quick_check_object_label(&self) -> &'static str {
 		"Thing"

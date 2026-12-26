@@ -1,15 +1,20 @@
 //! The creator's notebook, `/create`: drafts, live/paused actions, appeals,
 //! and partner Verily Apps.
 
+use std::collections::HashMap;
+
 use leptoskit::component;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
+use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
+use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
+use leptoskit::reactive::UpdateUntracked;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
@@ -32,11 +37,16 @@ use crate::state::mutation;
 use crate::theme;
 use crate::theme::Role;
 
+/// Whether each action was paused when this visit last drew it.
+type Seen = HashMap<String, bool>;
+
 /// Drafts, live/paused actions, and links to creator tools.
 #[component]
 pub fn Page(navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
 	let rows = use_rpc_query(|| ListMyActions {});
+	// Here, because a list's rows can't remember anything in a browser.
+	let seen = remember_keyed("hub.seen", Seen::new);
 	let post = navigation.clone();
 	let appeals = navigation.clone();
 	let apps = navigation.clone();
@@ -120,7 +130,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 								move |row| {
 									View()
 										.class("grow shrink basis-80 min-w-0")
-										.child(DraftCard(navigation.clone(), row))
+										.child(DraftCard(navigation.clone(), row, seen))
 								},
 							)
 							.class("flex flex-row flex-wrap items-start gap-3"),
@@ -162,13 +172,14 @@ pub fn Page(navigation: &Navigation) -> Element {
 
 /// One of the creator's actions, with how it's going and what it needs next.
 #[component]
-fn DraftCard(navigation: Navigation, row: DraftRow) -> Element {
-	draft_card(navigation, row, mutation_scope::<PauseAction>())
+fn DraftCard(navigation: Navigation, row: DraftRow, seen: RwSignal<Seen>) -> Element {
+	draft_card(navigation, row, seen, mutation_scope::<PauseAction>())
 }
 
 fn draft_card(
 	navigation: Navigation,
 	row: DraftRow,
+	seen: RwSignal<Seen>,
 	pause: MutationScope<PauseAction, DraftRow, FnError>,
 ) -> Element {
 	let l10n = use_l10n();
@@ -198,6 +209,12 @@ fn draft_card(
 			drop(args.client.invalidate_scope(&query_scope::<GetDraft>()));
 		}),
 	);
+	// The call is remembered for the whole session. A refusal is about the action
+	// as it was, so it's over with the visit, or once the action has changed.
+	let before = seen.try_update_untracked(|seen| seen.insert(row.id.clone(), is_paused));
+	if before != Some(Some(is_paused)) && pause.is_error() {
+		pause.reset();
+	}
 	let label = match pause.variables().filter(|_| pause.is_pending()) {
 		Some(sent) if sent.paused => l10n.hub_pausing(),
 		Some(_) => l10n.hub_publishing(),
@@ -217,6 +234,7 @@ fn draft_card(
 			chrome::Body(match error.message() {
 				"safetyHold" => l10n.editor_safety_hold(),
 				"actionNotPublished" => l10n.editor_not_published(),
+				"appUnavailable" => l10n.editor_app_unavailable(),
 				_ => l10n.error_generic(),
 			})
 			.role(AriaRole::Alert)
@@ -321,7 +339,7 @@ mod tests {
 	use crate::model::ActionDetail;
 	use crate::model::ActionUptake;
 	use crate::model::PayoutsTaken;
-	use crate::partner_test::{Visit, any_action, assert_one_request_per_press};
+	use crate::partner_test::{Visit, any_action, assert_one_request_per_press, button, tester};
 
 	fn row(id: &str, uptake: Option<ActionUptake>) -> DraftRow {
 		DraftRow {
@@ -445,7 +463,7 @@ mod tests {
 							(saved.live, saved.paused) = (!change.paused, change.paused);
 							std::future::ready(Ok::<_, FnError>(saved))
 						});
-						draft_card(navigation.clone(), shown, server)
+						draft_card(navigation.clone(), shown, RwSignal::default(), server)
 					})
 				},
 				390.0,
@@ -557,6 +575,30 @@ mod tests {
 	}
 
 	#[test]
+	fn an_action_whose_app_is_off_says_what_to_do_about_it() {
+		let mut ui = tester(|| {
+			let paused = DraftRow {
+				paused: true,
+				..row("bridge", None)
+			};
+			let server = MutationScope::new(|_: PauseAction| {
+				let refusal = FnError::Invalid("appUnavailable".into());
+				std::future::ready(Err::<DraftRow, _>(refusal))
+			});
+			let navigation = Navigation::new(Route::Create);
+			let seen = remember_keyed("hub.seen", Seen::new);
+			draft_card(navigation, paused, seen, server)
+		});
+		ui.tap(&button("Publish")).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		let said = "The App that confirms this action is turned off or has no webhook \
+			address. Check it under Your Apps, or post a new action with another App.";
+		ui.find(&Finder::aria_role(AriaRole::Alert, said)).unwrap();
+		assert!(ui.find_all(&Finder::text(FAILED)).is_empty());
+	}
+
+	#[test]
 	fn a_refusal_goes_once_the_action_changed_some_other_way() {
 		let mut page = Visit::open(Route::Create, |client| answers(client, true));
 		page.press("Publish", 0);
@@ -565,5 +607,22 @@ mod tests {
 		answers(&page.client, false);
 		page.ui.pump();
 		assert_eq!((page.state("Pause").len(), page.shows(FAILED)), (2, 0));
+		// It was paused again since, and nobody has pressed anything here.
+		answers(&page.client, true);
+		page.ui.pump();
+		assert_eq!((page.state("Publish").len(), page.shows(FAILED)), (2, 0));
+	}
+
+	#[test]
+	fn a_refusal_is_not_repeated_on_the_next_visit() {
+		let mut page = Visit::open(Route::Create, |client| answers(client, true));
+		page.press("Publish", 0);
+		page.answer();
+		assert_eq!(page.shows(FAILED), 1);
+		// She publishes it in the editor and pauses it there, all while the hub
+		// is out of sight.
+		page.leave();
+		page.enter();
+		assert_eq!((page.state("Publish").len(), page.shows(FAILED)), (2, 0));
 	}
 }

@@ -1854,6 +1854,13 @@ impl OpenAppeal {
 		}
 	}
 
+	/// Whether the list says up front that `who` can't accept it.
+	async fn accept_blocked(&self, world: &World, who: &leptoskit_rpc::Identity) -> bool {
+		let queue = world.call(who, ListReviewAppeals {}).await.unwrap();
+		assert_eq!((queue.len(), &queue[0].id), (1, &self.id));
+		queue[0].accept_blocked
+	}
+
 	async fn assert_open(&self, world: &World) {
 		let mine = world
 			.call(&self.participant.identity, ListMyAppeals {})
@@ -1883,11 +1890,14 @@ async fn an_appeal_cannot_replace_a_required_device_signature() {
 	let world = world().await;
 	let case = OpenAppeal::new(&world, "book market").await;
 	let strict = world.requiring_signatures(&case.reviewer);
+	assert!(case.accept_blocked(&world, &strict).await);
 	// Legacy App Attest rows carried a label but no signed window manifest.
 	let sys = world.db.system("model an unbound legacy assertion");
 	let mut proof = Evidence::query().one(&sys).await.unwrap();
 	"secure_enclave_attested".clone_into(&mut proof.provenance_level);
 	proof.save(&sys).await.unwrap();
+	// Only settling the attempt finds this out, so the list can't say it.
+	assert!(!case.accept_blocked(&world, &strict).await);
 	assert_conflict(
 		world.call(&strict, case.resolve(true)).await,
 		"reviewClosed",
@@ -1930,6 +1940,7 @@ async fn only_the_creator_and_other_scoped_reviewers_can_answer_an_appeal() {
 		assert_eq!(queue.len(), 1);
 		assert_eq!(queue[0].id, case.id);
 		assert_eq!(queue[0].action_title, case.action.title);
+		assert!(!queue[0].accept_blocked);
 	}
 	assert!(
 		world
@@ -2123,6 +2134,8 @@ async fn a_missing_original_blocks_an_overturn_even_after_a_worker_retry() {
 			world.call(&actor.identity, case.resolve(true)).await,
 			"reviewMediaUnavailable",
 		);
+		// Storage can be out of reach for a moment, so the list doesn't look.
+		assert!(!case.accept_blocked(&world, &actor.identity).await);
 		case.assert_open(&world).await;
 	}
 }
@@ -2249,6 +2262,8 @@ async fn above_threshold_appeal_needs_a_scoped_reviewer() {
 	rewards.review_threshold_atoms = 1;
 	let world = world_with(rewards).await;
 	let case = OpenAppeal::new(&world, "book market").await;
+	assert!(case.accept_blocked(&world, &case.creator.identity).await);
+	assert!(!case.accept_blocked(&world, &case.reviewer.identity).await);
 	assert_forbidden(
 		world.call(&case.creator.identity, case.resolve(true)).await,
 		"notReviewer",
@@ -2322,6 +2337,7 @@ async fn missing_ambiguous_and_stale_proof_do_not_consume_the_appeal() {
 	.insert(&sys)
 	.await
 	.unwrap();
+	assert!(case.accept_blocked(&world, &case.creator.identity).await);
 	assert_conflict(
 		world.call(&case.creator.identity, case.resolve(true)).await,
 		"ambiguousProof",
@@ -2340,6 +2356,8 @@ async fn missing_ambiguous_and_stale_proof_do_not_consume_the_appeal() {
 		.await
 		.unwrap();
 	}
+	// Nobody can reject this one either.
+	assert!(!case.accept_blocked(&world, &case.creator.identity).await);
 	assert_conflict(
 		world.call(&case.creator.identity, case.resolve(true)).await,
 		"notRejected",
@@ -2350,6 +2368,7 @@ async fn missing_ambiguous_and_stale_proof_do_not_consume_the_appeal() {
 		.delete(&sys)
 		.await
 		.unwrap();
+	assert!(case.accept_blocked(&world, &case.creator.identity).await);
 	assert_conflict(
 		world.call(&case.creator.identity, case.resolve(true)).await,
 		"missingProof",
@@ -2384,6 +2403,7 @@ async fn safety_holds_and_integrity_rejections_cannot_be_overturned() {
 		.insert(&sys)
 		.await
 		.unwrap();
+		assert!(case.accept_blocked(&world, &case.reviewer.identity).await);
 		assert_conflict(
 			world
 				.call(&case.reviewer.identity, case.resolve(true))
@@ -2393,6 +2413,7 @@ async fn safety_holds_and_integrity_rejections_cannot_be_overturned() {
 		case.assert_open(&world).await;
 		hold.status = "cleared".into();
 		hold.save(&sys).await.unwrap();
+		assert!(!case.accept_blocked(&world, &case.reviewer.identity).await);
 	}
 	NewEvidenceDecision {
 		evidence_id: Evidence::query().one(&sys).await.unwrap().id,
@@ -2423,6 +2444,7 @@ async fn safety_holds_and_integrity_rejections_cannot_be_overturned() {
 	.insert(&sys)
 	.await
 	.unwrap();
+	assert!(case.accept_blocked(&world, &case.creator.identity).await);
 	assert_conflict(
 		world.call(&case.creator.identity, case.resolve(true)).await,
 		"reviewClosed",

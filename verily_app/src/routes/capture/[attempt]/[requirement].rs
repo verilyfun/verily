@@ -150,11 +150,11 @@ impl Phase {
 
 	/// Whether the phone's settings hold the way on.
 	fn needs_settings(&self) -> bool {
-		matches!(
-			self,
-			Self::AccessOff(_)
-				| Self::NoLocation(LocationFault::Denied | LocationFault::Approximate)
-		)
+		match self {
+			Self::AccessOff(_) => true,
+			Self::NoLocation(fault) => fault.needs_settings(),
+			_ => false,
+		}
 	}
 }
 
@@ -1190,13 +1190,12 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					}
 					_ => None,
 				})
-				.with(phase.get().needs_settings().then(|| {
-					chrome::Quiet::builder()
-						.label(l10n.capture_open_settings())
-						.on_press(|| Executor::spawn_local(host::open_settings()))
-						.seed(825)
-						.build()
-				}))
+				.with(
+					phase
+						.get()
+						.needs_settings()
+						.then(|| chrome::OpenSettings(825)),
+				)
 				.with(
 					(phase.get() == Phase::Previewing)
 						.then(|| chrome::Loading(l10n.review_media_loading())),

@@ -93,6 +93,9 @@ pub(super) struct Funding {
 	client: QueryClient,
 	schedule: Schedule,
 	progress: RwSignal<Progress>,
+	/// How often this visit has asked a wallet. [`Funding::look_later`] tells by
+	/// it whether another try began while its answer was on the way.
+	tries: RwSignal<u32>,
 	/// What the last try or check came to, in words.
 	notice: RwSignal<Option<&'static str>>,
 	/// The editor's own notice, by its buttons. It can ask for the funding.
@@ -105,8 +108,9 @@ impl Funding {
 		Self {
 			client: use_query_client(),
 			schedule,
-			// Both go when the page does, and that ends the checks.
+			// These go when the page does, and that ends the checks.
 			progress: remember_keyed(key, Progress::default),
+			tries: remember_keyed(key, || 0),
 			notice: remember_keyed(key, || None),
 			editor,
 			l10n: use_l10n(),
@@ -137,6 +141,7 @@ impl Funding {
 			return;
 		}
 		self.schedule.pending.set(true);
+		self.tries.set(self.tries.get_untracked() + 1);
 		self.notice.set(None);
 		if self.progress.get_untracked() == Progress::Unknown {
 			self.progress.set(Progress::Idle);
@@ -240,8 +245,10 @@ impl Funding {
 			if try_sleep(LAPSED_AFTER).await.is_err() || !funding.is_left_waiting() {
 				return;
 			}
+			let tries = funding.tries.try_get_untracked();
 			let seen = check_once(&action_id, "").await;
-			if !funding.is_left_waiting() {
+			// A try that began meanwhile can still land, whatever this says.
+			if !funding.is_left_waiting() || funding.tries.try_get_untracked() != tries {
 				return;
 			}
 			match seen {
@@ -308,7 +315,13 @@ impl Funding {
 				Progress::Checking { landed: false } => Some(l10n.escrow_checking()),
 				_ => None,
 			};
-			self.notice.get().into_iter().chain(checking).collect()
+			let notice =
+				if checking.is_none() && self.schedule.funding.get() == DraftFunding::Locked {
+					Some(l10n.hub_reward_funded())
+				} else {
+					self.notice.get()
+				};
+			notice.into_iter().chain(checking).collect()
 		};
 		let unfunded = rewarded && !self.schedule.funding.get().was_funded();
 		let buttons = draft.filter(|_| unfunded).map(|(action_id, revision)| {
@@ -392,7 +405,7 @@ async fn confirm(
 ) -> Result<RewardPoolStatusView, FnError> {
 	// Calls can't leave a unit test.
 	#[cfg(test)]
-	if let Some(answer) = tests::answer(&action_id, &funding_signature) {
+	if let Some(answer) = tests::answer(&action_id, &funding_signature).await {
 		return answer;
 	}
 	call(ConfirmRewardFunding {
@@ -410,6 +423,7 @@ mod tests {
 
 	use leptoskit::native::reactive::defer_regions_scope;
 	use leptoskit::query::now_ms;
+	use leptoskit::query::sleep;
 	use leptoskit::reactive::Owner;
 	use leptoskit::reactive::RenderEffect;
 	use leptoskit::remember::ScreenState;
@@ -436,17 +450,19 @@ mod tests {
 		answers: VecDeque<&'static str>,
 		/// When it was asked, and which signature came with it.
 		asked: Vec<(u64, String)>,
+		/// How long each answer is on its way.
+		takes: Duration,
 	}
 
 	thread_local! {
 		static SERVER: RefCell<Option<Server>> = const { RefCell::new(None) };
 	}
 
-	pub(super) fn answer(
+	pub(super) async fn answer(
 		action_id: &str,
 		signature: &str,
 	) -> Option<Result<RewardPoolStatusView, FnError>> {
-		SERVER.with_borrow_mut(|server| {
+		let (answer, takes) = SERVER.with_borrow_mut(|server| {
 			let server = server.as_mut()?;
 			assert_eq!(action_id, "river");
 			server.asked.push((now_ms(), signature.to_owned()));
@@ -454,7 +470,7 @@ mod tests {
 				1 => server.answers[0],
 				_ => server.answers.pop_front().expect("an answer"),
 			};
-			Some(match next {
+			let answer = match next {
 				status @ ("funded" | "draft") => Ok(RewardPoolStatusView {
 					pool_id: String::new(),
 					status: status.into(),
@@ -466,8 +482,11 @@ mod tests {
 					funded: status == "funded",
 				}),
 				code => Err(FnError::Invalid(code.into())),
-			})
-		})
+			};
+			Some((answer, server.takes))
+		})?;
+		sleep(takes).await;
+		Some(answer)
 	}
 
 	const NOW: i64 = 1_800_000_000_000;
@@ -477,6 +496,7 @@ mod tests {
 		SERVER.set(Some(Server {
 			answers: answers.iter().copied().collect(),
 			asked: Vec::new(),
+			takes: Duration::ZERO,
 		}));
 	}
 
@@ -807,6 +827,32 @@ mod tests {
 	}
 
 	#[test]
+	fn an_answer_from_before_another_try_does_not_give_the_draft_back() {
+		let l10n = L10n::new(&[]);
+		server(&["draft"]);
+		SERVER.with_borrow_mut(|server| {
+			server.as_mut().unwrap().takes = Duration::from_secs(5);
+		});
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		fund(&mut screen)(unsent(LinkFault::Cancelled));
+		wait(&mut screen, 320);
+		assert_eq!(asked(), [320_000]);
+
+		// What this wallet was given can still open the escrow.
+		fund(&mut screen)(unsent(LinkFault::Cancelled));
+		wait(&mut screen, 5);
+		assert_eq!(screen.shows(l10n.funding_lapsed()), 0);
+		assert_eq!(screen.shows(l10n.funding_wallet_cancelled()), 1);
+		assert_held(&mut screen);
+
+		// The second try has a look of its own.
+		wait(&mut screen, 320);
+		assert_eq!(asked(), [320_000, 640_000]);
+		assert_eq!(screen.shows(l10n.funding_lapsed()), 1);
+		assert_free(&mut screen);
+	}
+
+	#[test]
 	fn a_later_look_that_learns_nothing_offers_another() {
 		let l10n = L10n::new(&[]);
 		for code in ["escrowNotFound", "rewardsUnavailable"] {
@@ -976,6 +1022,28 @@ mod tests {
 		wait(&mut screen, 3_600);
 		assert_eq!(asked().len(), 1);
 		assert_eq!(screen.shows(L10n::new(&[]).hub_reward_funded()), 0);
+	}
+
+	#[test]
+	fn a_funded_draft_says_so_whenever_it_is_opened() {
+		let funded = "Your reward is in escrow.";
+		for (funding, says) in [
+			(DraftFunding::Editable, 0),
+			(DraftFunding::Locked, 1),
+			(DraftFunding::Ended, 0),
+		] {
+			let mut screen = Screen::editing(rewarded(funding));
+			screen.settle();
+			assert_eq!(screen.shows(funded), says, "{funding:?}");
+		}
+
+		// It was funded on her phone after this page asked for that.
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		screen.press(PUBLISH);
+		let first = L10n::new(&[]).editor_fund_first();
+		assert_eq!([screen.shows(funded), screen.shows(first)], [0, 1]);
+		server_says(&mut screen, DraftFunding::Locked);
+		assert_eq!([screen.shows(funded), screen.shows(first)], [1, 0]);
 	}
 
 	const NOTHING_SENT: &str = "This draft was changed somewhere else, so no money was sent.";
