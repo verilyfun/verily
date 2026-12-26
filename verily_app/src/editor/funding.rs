@@ -24,6 +24,7 @@ use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::call;
 
+use super::notice::Notice;
 use super::schedule::Schedule;
 use super::status;
 use crate::chrome;
@@ -101,7 +102,7 @@ pub(super) struct Funding {
 	/// What the last try or check came to, in words.
 	notice: RwSignal<Option<&'static str>>,
 	/// The editor's own notice, by its buttons. It can ask for the funding.
-	editor: RwSignal<String>,
+	editor: Notice,
 	/// The card for an escrow that isn't this reward's, and where focus goes when
 	/// that card leaves.
 	card: escrow::CardState,
@@ -110,7 +111,7 @@ pub(super) struct Funding {
 }
 
 impl Funding {
-	pub fn new(key: &str, schedule: Schedule, editor: RwSignal<String>) -> Self {
+	pub fn new(key: &str, schedule: Schedule, editor: Notice) -> Self {
 		Self {
 			client: use_query_client(),
 			schedule,
@@ -145,7 +146,7 @@ impl Funding {
 				self.notice
 					.set(gone.then(|| self.l10n.funding_mismatch_gone()));
 				self.progress.set(Progress::Idle);
-				if self.editor.get_untracked() == self.l10n.editor_escrow_mismatch() {
+				if self.editor.text() == self.l10n.editor_escrow_mismatch() {
 					self.editor.set(String::new());
 				}
 				if self.card.was_followed() {
@@ -834,7 +835,7 @@ mod tests {
 							visit.provide();
 							visit.build(|| {
 								let schedule = Schedule::new("river");
-								let editor = remember_keyed("river", String::new);
+								let editor = Notice::new("river");
 								let funding = Funding::new("river", schedule, editor);
 								funding.resume("river");
 								*last.lock().unwrap() = Some(funding.clone());
@@ -1117,6 +1118,7 @@ mod tests {
 				l10n.editor_reward_ends_label(),
 				l10n.editor_date_month(),
 			);
+			assert_eq!(screen.shows(l10n.editor_reward_end_passed()), 0);
 			screen.press(SAVE);
 			screen.settle();
 			let saved = crate::editor::status::tests::sent::<SaveAction>().draft;
