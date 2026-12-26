@@ -274,7 +274,7 @@ fn wallet_fault(l10n: &L10n, fault: LinkFault) -> &'static str {
 /// says why it won nothing; one with a person says so in violet; an appeal, when
 /// the server allows it, stays on this card.
 #[component]
-fn AttemptTile(navigation: Navigation, row: AttemptRow) -> Element {
+pub(crate) fn AttemptTile(navigation: Navigation, row: AttemptRow) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&row.id);
 	let standing = attempt::standing(&row, seed);

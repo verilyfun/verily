@@ -36,7 +36,9 @@ use verily_ink::sketches;
 
 use crate::agent_change;
 use crate::chrome;
-use crate::editor::qr_drawing;
+use crate::handoff::PHONE;
+use crate::handoff::open_app;
+use crate::handoff::scan;
 use crate::host::ApprovalFault;
 use crate::host::approve_change;
 use crate::l10n::L10n;
@@ -63,9 +65,6 @@ use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
 use crate::wallet::mobile_link_supported;
-
-/// A phone build confirms. Every other build hands over to one.
-const PHONE: bool = cfg!(any(feature = "android", feature = "ios"));
 
 /// How soon a browser notices what the phone decided.
 const WATCH: Duration = Duration::from_secs(5);
@@ -146,26 +145,13 @@ fn signed_out(route: &Approve) -> Element {
 		927,
 		Fragment::new()
 			.with(chrome::Body(l10n.approve_handoff()))
-			.with(open_app(route))
+			.with(open_app(route.app_link()))
 			.with(chrome::Quiet(
 				l10n.approve_sign_in(),
 				move || here.set(true),
 				false,
 				929,
 			)),
-	)
-}
-
-fn open_app(route: &Approve) -> Element {
-	let link = route.app_link();
-	chrome::Primary(
-		use_l10n().approve_open_app(),
-		move || {
-			// Without the app the browser says so itself, or does nothing.
-			let _ = leptoskit::auth::client::go_to(&link);
-		},
-		false,
-		931,
 	)
 }
 
@@ -715,12 +701,7 @@ fn elsewhere(visit: Visit, item: &AgentRequestView, origin: Option<&str>) -> Ele
 	let route = Approve {
 		request: item.id.clone(),
 	};
-	let code = origin.and_then(|origin| {
-		qr_drawing(
-			&format!("{origin}/approve/{}", item.id),
-			l10n.approve_code().to_owned(),
-		)
-	});
+	let address = origin.map(|origin| format!("{origin}/approve/{}", item.id));
 	let step = visit.step.get();
 	View()
 		.class(theme::STACK)
@@ -736,13 +717,8 @@ fn elsewhere(visit: Visit, item: &AgentRequestView, origin: Option<&str>) -> Ele
 				.with(chrome::Title(l10n.approve_scan_title()))
 				.with(chrome::Body(l10n.approve_scan_body()))
 				// A phone can't scan its own screen, so it gets a way across first.
-				.with(View().class("sm:hidden").child(open_app(&route)))
-				.with(code.map(|code| {
-					View()
-						.class("gap-3")
-						.child(chrome::Body(l10n.approve_scan()))
-						.child(View().class("items-center").child(code))
-				})),
+				.with(View().class("sm:hidden").child(open_app(route.app_link())))
+				.with(scan(address, l10n.approve_code())),
 		))
 		.children(problem(step))
 		.child(decline_button(step, move || visit.decline()))

@@ -1,0 +1,299 @@
+//! The way to the Verily app on a phone, for what no other build can do:
+//! capture proof live, and confirm what an agent prepared.
+
+use leptoskit::component;
+use leptoskit::prelude::Element;
+use leptoskit::prelude::Fragment;
+use leptoskit::prelude::View;
+use leptoskit::rpc::client::use_rpc_query;
+use leptoskit_router::Routable as _;
+
+use crate::chrome;
+use crate::editor::qr_drawing;
+use crate::l10n::use_l10n;
+use crate::model::ActionDetail;
+use crate::model::AttemptOutcome;
+use crate::model::AttemptRow;
+use crate::model::AttemptStatus;
+use crate::ops::ListMyAttempts;
+use crate::routes::Action;
+use crate::routes::Navigation;
+use crate::routes::Route;
+use crate::routes::approve::request::page_origin;
+use crate::routes::tabs::me::AttemptTile;
+
+/// A phone build captures and confirms. Every other build hands over to one.
+pub(crate) const PHONE: bool = cfg!(any(feature = "android", feature = "ios"));
+
+/// What the person has this build open on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Device {
+	/// The Android or iPhone app, the only one that captures.
+	Phone,
+	/// Any browser, a phone's own included.
+	Browser,
+	/// An app on a computer.
+	Desktop,
+}
+
+const BUILT_FOR: Device = if PHONE {
+	Device::Phone
+} else if cfg!(feature = "native") {
+	Device::Desktop
+} else {
+	Device::Browser
+};
+
+fn device() -> Device {
+	#[cfg(test)]
+	{
+		tests::DEVICE.get()
+	}
+	#[cfg(not(test))]
+	{
+		BUILT_FOR
+	}
+}
+
+/// Whether proof can be captured here.
+pub(crate) fn captures() -> bool {
+	device() == Device::Phone
+}
+
+/// What takes the place of Start where the proof can't be captured. An App
+/// confirms from anywhere, so its actions keep Start.
+pub(crate) fn instead_of_start(item: &ActionDetail) -> Option<Element> {
+	let live = item
+		.proofs
+		.iter()
+		.any(|proof| proof.kind.needs_live_capture());
+	(live && !captures()).then(|| {
+		LiveProof(Route::Action(Action {
+			action: item.id.clone(),
+		}))
+	})
+}
+
+/// The capture screen where nothing can be captured, or how the attempt went
+/// once the phone has sent all of its proof.
+pub(crate) fn capture_page(
+	attempt_id: &str,
+	navigation: &Navigation,
+) -> Result<Element, AttemptOutcome> {
+	let l10n = use_l10n();
+	let attempts = use_rpc_query(|| ListMyAttempts {});
+	if attempts.is_pending() {
+		return Ok(chrome::Page(
+			Fragment::new().with(chrome::Loading(l10n.action_loading())),
+		));
+	}
+	let attempt = attempts
+		.data()
+		.and_then(|rows| rows.into_iter().find(|row| row.id == attempt_id));
+	let words = || chrome::Body(l10n.live_proof_in_app());
+	let parts = match attempt {
+		Some(row) if row.status != AttemptStatus::CollectingEvidence => {
+			return Err(AttemptOutcome {
+				status: row.status,
+				next_requirement_id: None,
+				reason: row.reason,
+				no_reward: row.no_reward,
+			});
+		}
+		Some(AttemptRow {
+			action_id: Some(action),
+			action_title,
+			can_continue: true,
+			..
+		}) => Fragment::new()
+			.with(chrome::Title(action_title))
+			.with(LiveProof(Route::Action(Action { action }))),
+		// As in Me, where the title opens the page that says why it can't go on.
+		Some(row) => {
+			// What an App asked for has no page, and may still go on.
+			let asked = row.action_id.is_none();
+			Fragment::new()
+				.with(AttemptTile(navigation.clone(), row))
+				.with(asked.then(words))
+		}
+		None => Fragment::new().with(words()),
+	};
+	Ok(chrome::Page(
+		Fragment::new()
+			.with(chrome::Heading(l10n.action_your_proof(), None))
+			.with(parts),
+	))
+}
+
+/// Says where proof is taken, and leads to `route` there.
+#[component]
+pub(crate) fn LiveProof(route: Route) -> Element {
+	live_proof(&route, page_origin().as_deref())
+}
+
+/// A phone can't scan its own screen, so a narrow page has a button instead of
+/// the code. No app on a computer can open the one on the phone.
+fn live_proof(route: &Route, origin: Option<&str>) -> Element {
+	let l10n = use_l10n();
+	let words = || chrome::Body(l10n.live_proof_in_app());
+	let button = (device() == Device::Browser).then(|| {
+		View()
+			.class("w-full gap-2")
+			.child(words())
+			.child(open_app(app_link(route)))
+	});
+	let page = route.href();
+	let address = origin.map(|origin| format!("{origin}{page}"));
+	let code = scan(address, l10n.live_proof_code())
+		.map(|code| chrome::Card(941, Fragment::new().with(words()).with(code)));
+	match (button, code) {
+		(Some(button), Some(code)) => View()
+			.class("w-full")
+			.child(button.class("sm:hidden"))
+			.child(code.class("max-sm:hidden")),
+		(button, code) => button.or(code).unwrap_or_else(words),
+	}
+}
+
+/// Opens `route` in the installed app. Both phone apps take these links.
+fn app_link(route: &Route) -> String {
+	// The href starts with the second slash.
+	format!("verily:/{}", route.href())
+}
+
+/// Opens `link` in the app, from the browser of the same phone.
+pub(crate) fn open_app(link: String) -> Element {
+	chrome::Primary(
+		use_l10n().approve_open_app(),
+		move || {
+			// Without the app the browser says so itself, or does nothing.
+			let _ = leptoskit::auth::client::go_to(&link);
+		},
+		false,
+		931,
+	)
+}
+
+/// A code that opens `address` on the phone that scans it, and what to do with
+/// it. A build that isn't served from anywhere has no address.
+pub(crate) fn scan(address: Option<String>, label: &str) -> Option<Element> {
+	let code = qr_drawing(&address?, label.to_owned())?;
+	Some(
+		View()
+			.class("gap-3")
+			.child(chrome::Body(use_l10n().approve_scan()))
+			.child(View().class("items-center").child(code)),
+	)
+}
+
+#[cfg(test)]
+pub(crate) use tests::on;
+
+#[cfg(test)]
+mod tests {
+	use std::cell::Cell;
+	use std::time::Duration;
+
+	use leptoskit_router::OpenMode;
+
+	use super::*;
+	use crate::VerifyRequest;
+	use crate::partner_test::{button, tester};
+
+	thread_local! {
+		pub(super) static DEVICE: Cell<Device> = const { Cell::new(Device::Phone) };
+	}
+
+	/// Puts this thread's screens on `device` until the guard goes. The rest of
+	/// the app's tests are on a phone, where every screen does all it can.
+	#[must_use]
+	pub(crate) fn on(device: Device) -> On {
+		DEVICE.set(device);
+		On
+	}
+
+	pub(crate) struct On;
+
+	impl Drop for On {
+		fn drop(&mut self) {
+			DEVICE.set(Device::Phone);
+		}
+	}
+
+	const CODE: &str = "Code that opens this on your phone";
+
+	fn action() -> Route {
+		Route::Action(Action {
+			action: "river-0123".into(),
+		})
+	}
+
+	#[test]
+	fn only_the_phone_apps_are_phones() {
+		assert_eq!(BUILT_FOR == Device::Phone, PHONE);
+		assert_eq!(BUILT_FOR == Device::Browser, !cfg!(feature = "native"));
+	}
+
+	#[test]
+	fn a_phones_browser_gets_a_button_and_a_computers_a_code() {
+		let _browser = on(Device::Browser);
+		let mut ui = tester(|| live_proof(&action(), Some("https://app.example.com")));
+		for (width, on_a_phone) in [(320.0, true), (390.0, true), (1200.0, false)] {
+			ui.resize(width, 900.0).unwrap();
+			ui.pump();
+			let way = ui.find(&button("Open the Verily app"));
+			assert_eq!(way.is_ok(), on_a_phone, "{width}");
+			let code = ui.find(&leptoskit_testing::Finder::label(CODE));
+			assert_eq!(code.is_ok(), !on_a_phone, "{width}");
+		}
+	}
+
+	#[test]
+	fn an_app_on_a_computer_offers_the_code_at_every_width() {
+		let _desktop = on(Device::Desktop);
+		assert!(!captures());
+		let mut ui = tester(|| live_proof(&action(), Some("https://app.example.com")));
+		for width in [390.0, 1200.0] {
+			ui.resize(width, 900.0).unwrap();
+			ui.pump();
+			assert!(ui.find(&button("Open the Verily app")).is_err());
+			assert!(ui.find(&leptoskit_testing::Finder::label(CODE)).is_ok());
+		}
+		// A build without a server has no address to open.
+		let ui = tester(|| live_proof(&action(), None));
+		assert!(ui.tree().contains("in the Verily app on your phone"));
+		assert!(!ui.tree().contains("Scan this code"));
+	}
+
+	#[test]
+	fn the_phone_app_opens_every_link_on_the_same_page() {
+		let request = Route::VerifyRequest(VerifyRequest {
+			request: "req_99".into(),
+		});
+		for (route, link) in [
+			(action(), "verily://actions/river-0123"),
+			(request, "verily://r/req_99"),
+		] {
+			assert_eq!(app_link(&route), link);
+			let phone = Navigation::new(Route::Do);
+			crate::phone_links::deliver(&phone, link, OpenMode::Navigate);
+			assert_eq!(phone.current(), route);
+		}
+	}
+
+	#[test]
+	fn an_attempt_nobody_can_ask_about_still_says_where_proof_is_taken() {
+		let _browser = on(Device::Browser);
+		crate::test_runtime::set_clock(1_798_243_200_000);
+		let mut ui = tester(|| {
+			let navigation = Navigation::new(Route::Me);
+			capture_page("attempt", &navigation).expect("it has no outcome")
+		});
+		assert!(ui.tree().contains("Opening the action"));
+		// Every try fails, because calls can't leave a unit test.
+		crate::test_runtime::advance(Duration::from_secs(60));
+		ui.pump();
+		assert!(ui.tree().contains("in the Verily app on your phone"));
+		assert!(ui.find(&button("Open the Verily app")).is_err());
+	}
+}

@@ -117,6 +117,7 @@ pub(super) struct OpenAction {
 	pub radius_meters: i64,
 	pub proof_kinds: Vec<ProofKind>,
 	pub reward: Option<String>,
+	/// Zero when the reward is used up: completing the action pays nothing.
 	pub payouts_remaining: Option<i64>,
 	pub closes_at: Option<String>,
 }
