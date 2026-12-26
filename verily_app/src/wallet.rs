@@ -221,6 +221,9 @@ thread_local! {
 pub enum EscrowStep {
 	/// End the reward before its date.
 	End,
+	/// End an escrow that can't fund its reward. The server refuses it for every
+	/// other one, so it never ends a reward.
+	EndMismatched,
 	/// Close the escrow and take back what is left.
 	TakeBack,
 }
@@ -340,6 +343,7 @@ mod session {
 	use super::take_step;
 	use super::unsent;
 	use crate::ops::CreateWalletLinkChallenge;
+	use crate::ops::EndMismatchedEscrow;
 	use crate::ops::EndRewardEarly;
 	use crate::ops::LinkPayoutWallet;
 	use crate::ops::PrepareRewardClose;
@@ -458,6 +462,11 @@ mod session {
 			EscrowStep::End => leptoskit::rpc::client::call(EndRewardEarly { action_id })
 				.await
 				.map(|plan| plan.unsigned_transaction),
+			EscrowStep::EndMismatched => {
+				leptoskit::rpc::client::call(EndMismatchedEscrow { action_id })
+					.await
+					.map(|plan| plan.unsigned_transaction)
+			}
 			EscrowStep::TakeBack => leptoskit::rpc::client::call(PrepareRewardClose { action_id })
 				.await
 				.map(|plan| plan.unsigned_transaction),

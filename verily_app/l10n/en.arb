@@ -1174,9 +1174,9 @@
   "@editorFundFirst": {
     "description": "Shown when publishing stops because the reward is not funded."
   },
-  "editorEscrowMismatch": "This action can't be published, because the escrow for its reward doesn't match. Start a new action instead.",
+  "editorEscrowMismatch": "This action can't be published yet, because the escrow for its reward doesn't match. Take back what's in it, then fund the reward again.",
   "@editorEscrowMismatch": {
-    "description": "Shown when publishing stops because an escrow with other terms than the draft's was opened for its reward. The draft can't be changed or funded any more."
+    "description": "Shown when publishing stops because an escrow with other terms than the draft's was opened for its reward. The draft can't be changed or funded until that escrow is closed, and the reward's section says how."
   },
   "editorStatusDraft": "Draft",
   "@editorStatusDraft": {
@@ -1244,15 +1244,19 @@
   "@fundingAlmostThere": {
     "description": "Shown while the escrow is on chain but not finalized, so the reward doesn't count as funded yet."
   },
-  "fundingMismatch": "There's an escrow, but it doesn't match this reward, so we can't use it. Please don't fund it again.",
+  "fundingMismatch": "There's an escrow, but it doesn't match this reward, so we can't use it. Once it's closed, you can change this draft and fund it again.",
   "@fundingMismatch": {
-    "description": "Shown when the escrow on chain has other terms than the draft. The money in it is locked."
+    "description": "Shown when the escrow on chain has other terms than the draft. The card with escrowMismatchTitle follows, if its creator can end or close that escrow."
   },
-  "fundingLapsed": "No money was locked. You can change this draft, or fund it as it is.",
+  "fundingMismatchGone": "That escrow is closed, and anything left in it went back to the wallet that funded it. You can change this draft again.",
+  "@fundingMismatchGone": {
+    "description": "Replaces fundingMismatch and that card once the escrow is gone, whoever closed it. The draft can be edited and funded like any other."
+  },
+  "fundingLapsed": "No money is locked. You can change this draft, or fund it as it is.",
   "@fundingLapsed": {
-    "description": "Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more. The draft can be edited again."
+    "description": "Shown when the server has read the final state of the chain: there is no escrow, and what the wallet was given can't open one any more. There may have been one that is closed by now, so don't say that no money was ever locked. The draft can be edited again."
   },
-  "fundingLapsedEnded": "No money was locked, so you can change this draft again.",
+  "fundingLapsedEnded": "No money is locked, so you can change this draft again.",
   "@fundingLapsedEnded": {
     "description": "Replaces fundingLapsed when the reward's end date has passed, so it can't be funded as it is. editorRewardEndPassed is shown next to it."
   },
@@ -2922,6 +2926,79 @@
   "escrowUnavailable": "We can't reach the escrow right now. Nothing was sent. Try again in a moment.",
   "@escrowUnavailable": {
     "description": "Creator's reward card: the server couldn't read the network or prepare the transaction."
+  },
+  "escrowChanged": "Something has changed, so we stopped. Nothing was signed this time.",
+  "@escrowChanged": {
+    "description": "Said when a step on an escrow that doesn't match stops before the wallet signs, because the reward was funded, or the escrow ended or closed, since the page showed it. What is true now follows. An earlier try can have been signed."
+  },
+  "escrowMismatchTitle": "Get your money back",
+  "@escrowMismatchTitle": {
+    "description": "Heading of the card on a draft whose wallet opened an escrow with other terms than the reward's. It comes after fundingMismatch, which says what is wrong."
+  },
+  "escrowMismatchRunning": "Nobody can earn what's in this escrow. You can take the money back from {date}, or sooner if you end the escrow early. It doesn't come back by itself.",
+  "@escrowMismatchRunning": {
+    "description": "Card for an escrow that doesn't match: it hasn't ended. The date is formatted by actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 09:00 UTC"
+      }
+    }
+  },
+  "escrowMismatchEnded": "This escrow has ended. You can take the money back from {date}. It doesn't come back by itself.",
+  "@escrowMismatchEnded": {
+    "description": "Card for an escrow that doesn't match: it has ended, and the money can't be taken back yet. The date is formatted by actionDateTime.",
+    "placeholders": {
+      "date": {
+        "type": "String",
+        "example": "3 January, 09:00 UTC"
+      }
+    }
+  },
+  "escrowMismatchReturnable": "You can take the money back now. It doesn't come back by itself.",
+  "@escrowMismatchReturnable": {
+    "description": "Card for an escrow that doesn't match: the creator can take the money back."
+  },
+  "escrowMismatchEmpty": "This escrow is empty. Closing it returns the small SOL deposit your wallet paid to open it.",
+  "@escrowMismatchEmpty": {
+    "description": "Card for an escrow that doesn't match: it holds nothing, and can still be closed for its deposit."
+  },
+  "escrowMismatchOtherToken": "There's money in this escrow, in another token than this reward pays, so we can't show how much.",
+  "@escrowMismatchOtherToken": {
+    "description": "Card for an escrow that doesn't match: replaces the amount when it holds a token Verily doesn't know."
+  },
+  "escrowMismatchTakeBack": "Take back the money",
+  "@escrowMismatchTakeBack": {
+    "description": "Card for an escrow that doesn't match: replaces escrowTakeBack when the amount can't be shown."
+  },
+  "escrowMismatchEnd": "End this escrow early",
+  "@escrowMismatchEnd": {
+    "description": "Card for an escrow that doesn't match: button that asks before it ends the escrow."
+  },
+  "escrowMismatchEndQuestion": "End this escrow early?",
+  "@escrowMismatchEndQuestion": {
+    "description": "Heading of the question before an escrow that doesn't match ends early."
+  },
+  "escrowMismatchEndNobody": "Nobody can earn from it, so nobody loses anything.",
+  "@escrowMismatchEndNobody": {
+    "description": "Question before an escrow that doesn't match ends early: the first of three consequences."
+  },
+  "escrowMismatchEndRest": "{days, plural, =1{You can take the money back 1 day after it ends.} other{You can take the money back {days} days after it ends.}}",
+  "@escrowMismatchEndRest": {
+    "description": "Question before an escrow that doesn't match ends early: the second of three consequences. The days come from the escrow, not from the draft.",
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
+  "escrowMismatchEndFinal": "You can't undo this once you've approved it in your wallet.",
+  "@escrowMismatchEndFinal": {
+    "description": "Question before an escrow that doesn't match ends early: the last of three consequences. Unlike escrowEndFinal, nothing happens if the wallet declines."
+  },
+  "escrowMismatchEndConfirm": "End the escrow",
+  "@escrowMismatchEndConfirm": {
+    "description": "Question before an escrow that doesn't match ends early: button that opens the wallet. escrowEndKeep is next to it."
   },
   "actionCreatorEdit": "Edit",
   "@actionCreatorEdit": {
