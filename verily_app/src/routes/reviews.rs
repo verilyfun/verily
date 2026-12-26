@@ -37,6 +37,7 @@ use crate::model::ReviewDecision;
 use crate::model::ReviewRow;
 use crate::moderation::CaseCard;
 use crate::ops::GetAction;
+use crate::ops::GetRewardEscrow;
 use crate::ops::ListModerationQueue;
 use crate::ops::ListMyActions;
 use crate::ops::ListReviewQueue;
@@ -199,6 +200,11 @@ fn review_card(
 					drop(
 						args.client
 							.invalidate_scope(&query_scope::<ListMyActions>()),
+					);
+					// Accepted proof reserves a payout from the escrow.
+					drop(
+						args.client
+							.invalidate_scope(&query_scope::<GetRewardEscrow>()),
 					);
 					args.client
 						.reset_queries(QueryFilter::scope(&private_queue()))
@@ -640,7 +646,7 @@ mod tests {
 
 	use crate::model::ModerationCaseDetail;
 	use crate::ops::{GetModerationCase, ReviewModerationCase};
-	use crate::partner_test::{Visit, any_action, assert_one_request_per_press};
+	use crate::partner_test::{Visit, any_action, any_escrow, assert_one_request_per_press};
 	use crate::routes::Route;
 
 	#[test]
@@ -945,9 +951,10 @@ mod tests {
 	}
 
 	/// A reviewer can decide proof on their own action, whose page and row in
-	/// "Your actions" say how many are being checked.
+	/// "Your actions" say how many are being checked. Its reward card says how
+	/// much of the escrow is owed to people.
 	#[test]
-	fn a_saved_decision_makes_the_creators_counts_ask_again() {
+	fn a_saved_decision_makes_the_creators_counts_and_reward_ask_again() {
 		for saved in [true, false] {
 			crate::test_runtime::install();
 			let owner = Owner::new();
@@ -968,6 +975,14 @@ mod tests {
 				&query_scope::<ListMyActions>(),
 				ListMyActions {}.into(),
 				Vec::new(),
+			);
+			let escrow = GetRewardEscrow {
+				action_id: "river".into(),
+			};
+			client.set_query_data(
+				&query_scope::<GetRewardEscrow>(),
+				escrow.clone().into(),
+				any_escrow(),
 			);
 			let mut ui = WidgetTester::new(
 				move || {
@@ -1000,6 +1015,8 @@ mod tests {
 				"the action's page"
 			);
 			assert_eq!(hub.unwrap().meta.is_invalidated, saved, "your actions");
+			let reward = client.get_query_state(&query_scope::<GetRewardEscrow>(), &escrow.into());
+			assert_eq!(reward.unwrap().meta.is_invalidated, saved, "its reward");
 		}
 	}
 

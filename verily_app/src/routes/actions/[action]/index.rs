@@ -161,8 +161,11 @@ fn page(
 					let now = availability::now();
 					let id = item.id.clone();
 					let blocked = availability::blocked(&item, now, &l10n);
-					if availability::state(&item) == ActionAvailability::NotYetOpen {
-						said.set(Some(l10n.action_open_now().to_owned()));
+					// Why it's off takes the place of what was said before, so a
+					// refusal can't come back once it's on again.
+					if blocked.is_some() {
+						let opens = availability::state(&item) == ActionAvailability::NotYetOpen;
+						said.set(opens.then(|| l10n.action_open_now().to_owned()));
 					}
 					let start = if starting.get() {
 						chrome::Waiting(l10n.action_start(), true)
@@ -689,6 +692,8 @@ mod tests {
 		}
 	}
 
+	const REWARD_RULE: &str = "Accepted proof can earn a reward while rewards are left. To get paid, link a wallet under Me.";
+
 	// Use the actual route so Back and the notebook insets consume their normal space.
 	fn screen(item: ActionDetail) -> (WidgetTester, Navigation) {
 		screen_with(item, || {})
@@ -769,12 +774,7 @@ mod tests {
 			let footer = ui.find(&Finder::test_id("action-footer")).unwrap().frame;
 			let amount = ui.find(&Finder::text("2 USDC · in escrow")).unwrap().frame;
 			let remaining = ui.find(&Finder::text("20 rewards left")).unwrap().frame;
-			let note = ui
-				.find(&Finder::text(
-					"Spots go to approved proofs. See Me for wallet setup.",
-				))
-				.unwrap()
-				.frame;
+			let note = ui.find(&Finder::text(REWARD_RULE)).unwrap().frame;
 			let start = ui
 				.find(&Finder::aria_role(AriaRole::Button, "Start"))
 				.unwrap()
@@ -879,10 +879,7 @@ mod tests {
 			assert!(start.height >= 44.0 && start.width >= 44.0);
 			let exhausted = payouts_remaining == Some(0);
 			let tree = ui.tree();
-			assert_eq!(
-				tree.contains("Spots go to approved proofs. See Me for wallet setup."),
-				!exhausted
-			);
+			assert_eq!(tree.contains(REWARD_RULE), !exhausted);
 			assert_eq!(tree.contains("in escrow"), !exhausted);
 			assert!(tree.contains("2 USDC"));
 		}
@@ -902,10 +899,7 @@ mod tests {
 				..action()
 			});
 			let tree = ui.tree();
-			assert!(
-				!tree.contains("in escrow")
-					&& !tree.contains("Spots go to approved proofs. See Me for wallet setup.")
-			);
+			assert!(!tree.contains("in escrow") && !tree.contains(REWARD_RULE));
 			assert!(!tree.contains("rewards left"));
 			assert_eq!(tree.contains("needs funding"), rewarded);
 			assert!(tree.contains("Capture live in Verily."));
@@ -1651,6 +1645,32 @@ mod tests {
 				assert!(status(&ui).contains(words), "{}", status(&ui));
 			}
 		}
+	}
+
+	#[test]
+	fn a_refusal_is_over_once_the_action_can_be_started_again() {
+		let paused = ActionDetail {
+			availability: Some(ActionAvailability::Paused),
+			..action()
+		};
+		let server = server(Ok(paused));
+		let begin = MutationScope::new(|_: BeginAttempt| {
+			std::future::ready(Err(FnError::Server("actionUnavailable".into())))
+		});
+		let navigation = Navigation::new(Action {
+			action: "river".into(),
+		});
+		let (mut ui, client) = visit(&navigation, begin, || answer_from(&server, action()));
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+			.unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		assert_eq!(status(&ui), "It's paused, so nobody can start it.");
+		let action_id = "river".into();
+		client.set_query_data(&server, GetAction { action_id }.into(), action());
+		ui.pump();
+		assert!(enabled(&ui));
+		assert!(!ui.tree().contains("can't be started"), "{}", ui.tree());
 	}
 
 	#[test]

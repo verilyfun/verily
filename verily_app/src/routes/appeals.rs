@@ -10,6 +10,8 @@ use leptoskit::prelude::Get;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
+use leptoskit::query::MutationScope;
+use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
@@ -20,6 +22,7 @@ use crate::l10n::use_l10n;
 use crate::model::AppealItem;
 use crate::model::AppealStatus;
 use crate::ops::GetAction;
+use crate::ops::GetRewardEscrow;
 use crate::ops::ListMyActions;
 use crate::ops::ListMyAppeals;
 use crate::ops::ListReviewAppeals;
@@ -80,7 +83,7 @@ pub fn Page() -> Element {
 							For(
 								move || review_appeals.data().unwrap_or_default(),
 								|item: &AppealItem| item.id.clone(),
-								ReviewAppealCard,
+								|item| review_card(item, mutation_scope::<ResolveAppeal>()),
 							)
 							.class(theme::STACK),
 						),
@@ -112,15 +115,17 @@ pub fn Page() -> Element {
 }
 
 /// One open appeal waiting for a reviewer or creator decision.
-#[component]
-fn ReviewAppealCard(item: AppealItem) -> Element {
+fn review_card(
+	item: AppealItem,
+	resolve: MutationScope<ResolveAppeal, AppealItem, FnError>,
+) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&item.id);
 	let note = remember(&format!("appeal.{}.note", item.id), String::new);
 	let feedback = remember(&format!("appeal.{}.feedback", item.id), String::new);
 	let resolve = mutation(
 		&format!("appeal.{}.decision", item.id),
-		mutation_scope::<ResolveAppeal>()
+		resolve
 			.with_on_success_async(move |args| async move {
 				feedback.set(l10n.appeals_saved().to_owned());
 				args.client
@@ -136,9 +141,26 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 				args.client
 					.invalidate_scope(&query_scope::<GetAction>())
 					.await;
+				args.client
+					.invalidate_scope(&query_scope::<GetRewardEscrow>())
+					.await;
 			})
-			.with_on_error(move |_| {
-				feedback.set(l10n.appeals_save_failed().to_owned());
+			.with_on_error(move |args| {
+				let refusal = match args.error.message() {
+					// Trying again can't help with these.
+					"reviewClosed" | "missingProof" | "ambiguousProof" | "notReviewer"
+						if args.variables.overturn =>
+					{
+						// Read again, the list turns Accept off where it can tell.
+						drop(
+							args.client
+								.invalidate_scope(&query_scope::<ListReviewAppeals>()),
+						);
+						l10n.appeals_cannot_accept()
+					}
+					_ => l10n.appeals_save_failed(),
+				};
+				feedback.set(refusal.to_owned());
 			}),
 	);
 	let sent = resolve.variables().filter(|_| resolve.is_pending());
@@ -151,7 +173,7 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 		let appeal_id = item.id.clone();
 		chrome::Quiet::builder()
 			.label(label)
-			.disabled(sent.is_some())
+			.disabled(sent.is_some() || (overturn && item.accept_blocked))
 			.on_press(move || {
 				if !resolve.is_pending() {
 					resolve.mutate(ResolveAppeal {
@@ -181,6 +203,10 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 					.child(chrome::Body(item.reason)),
 			)
 			.with(
+				item.accept_blocked
+					.then(|| chrome::Body(l10n.appeals_cannot_accept())),
+			)
+			.with(
 				View()
 					.class("flex flex-col gap-2")
 					.child(
@@ -200,7 +226,12 @@ fn ReviewAppealCard(item: AppealItem) -> Element {
 					.child(button(false, l10n.appeals_reject(), 4)),
 			)
 			.with(Show(
-				move || !feedback.get().is_empty(),
+				move || {
+					let feedback = feedback.get();
+					// The card says that itself once the list knows it.
+					let said = item.accept_blocked && feedback == l10n.appeals_cannot_accept();
+					!feedback.is_empty() && !said
+				},
 				move || chrome::Body(feedback.get()).role(AriaRole::Alert),
 			)),
 	)
@@ -242,22 +273,193 @@ fn MyAppealCard(item: AppealItem) -> Element {
 
 #[cfg(test)]
 mod tests {
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicBool, Ordering};
+
 	use super::*;
-	use crate::partner_test::{Visit, assert_one_request_per_press};
+	use leptoskit::query::{QueryClient, use_query_client};
+	use leptoskit::reactive::Owner;
+	use leptoskit_testing::{Finder, WidgetTester};
+
+	use crate::l10n::L10n;
+	use crate::partner_test::{
+		ButtonState, Visit, any_action, any_escrow, assert_one_request_per_press, button,
+	};
 	use crate::routes::Route;
+	use crate::test_runtime::{install, settle};
+
+	fn appeal(id: &str) -> AppealItem {
+		AppealItem {
+			id: id.into(),
+			attempt_id: format!("{id}-attempt"),
+			action_title: format!("Visit the {id}"),
+			reason: "The rooftops are at the bottom of my photo.".into(),
+			status: AppealStatus::Pending,
+			resolution_note: None,
+			accept_blocked: false,
+		}
+	}
+
+	/// One appeal's card, and what the server says to every decision.
+	fn card(
+		item: impl Fn() -> AppealItem + 'static,
+		answer: Result<AppealItem, FnError>,
+	) -> (WidgetTester, QueryClient) {
+		install();
+		let owner = Owner::new();
+		let shared = crate::Shared::new();
+		let client = owner.with(|| {
+			shared.provide();
+			use_query_client()
+		});
+		let render = move || {
+			owner.cleanup();
+			owner.with(|| {
+				let answer = answer.clone();
+				let server = MutationScope::new(move |_| std::future::ready(answer.clone()));
+				review_card(item(), server)
+			})
+		};
+		(WidgetTester::new(render, 390.0, 844.0).unwrap(), client)
+	}
+
+	/// The creator can be the one who decides, and an accepted appeal reserves
+	/// a payout from their escrow.
+	#[test]
+	fn a_saved_decision_makes_the_actions_counts_and_reward_ask_again() {
+		let (mut ui, client) = card(|| appeal("bridge"), Ok(appeal("bridge")));
+		let page = GetAction {
+			action_id: "river".into(),
+		};
+		let escrow = GetRewardEscrow {
+			action_id: "river".into(),
+		};
+		client.set_query_data(
+			&query_scope::<GetAction>(),
+			page.clone().into(),
+			any_action(),
+		);
+		client.set_query_data(
+			&query_scope::<GetRewardEscrow>(),
+			escrow.clone().into(),
+			any_escrow(),
+		);
+		ui.tap(&button("Accept")).unwrap();
+		settle();
+		let page = client.get_query_state(&query_scope::<GetAction>(), &page.into());
+		assert!(page.unwrap().meta.is_invalidated, "the action's page");
+		let reward = client.get_query_state(&query_scope::<GetRewardEscrow>(), &escrow.into());
+		assert!(reward.unwrap().meta.is_invalidated, "its reward");
+	}
+
+	const CANNOT_ACCEPT: &str =
+		"You can't accept this one. You can still reject it and explain why.";
+	const TRY_AGAIN: &str = "We couldn't save that. Try again.";
+
+	#[test]
+	fn a_refused_accept_says_what_is_left_to_do_when_trying_again_cannot_help() {
+		for (code, choice, said, unsaid) in [
+			("reviewClosed", "Accept", CANNOT_ACCEPT, TRY_AGAIN),
+			("missingProof", "Accept", CANNOT_ACCEPT, TRY_AGAIN),
+			("ambiguousProof", "Accept", CANNOT_ACCEPT, TRY_AGAIN),
+			("notReviewer", "Accept", CANNOT_ACCEPT, TRY_AGAIN),
+			("reviewMediaUnavailable", "Accept", TRY_AGAIN, CANNOT_ACCEPT),
+			("network", "Accept", TRY_AGAIN, CANNOT_ACCEPT),
+			("network", "Reject", TRY_AGAIN, CANNOT_ACCEPT),
+		] {
+			let refusal = FnError::Server(code.into());
+			let (mut ui, client) = card(|| appeal("bridge"), Err(refusal));
+			client.set_query_data(
+				&query_scope::<ListReviewAppeals>(),
+				ListReviewAppeals {}.into(),
+				vec![appeal("bridge")],
+			);
+			ui.tap(&button(choice)).unwrap();
+			settle();
+			ui.pump();
+			let list = client.get_query_state(
+				&query_scope::<ListReviewAppeals>(),
+				&ListReviewAppeals {}.into(),
+			);
+			let asked_again = list.unwrap().meta.is_invalidated;
+			assert_eq!(asked_again, said == CANNOT_ACCEPT, "{choice}: {code}");
+			let alerts = ui.find_all(&Finder::aria_role(AriaRole::Alert, said));
+			assert_eq!(alerts.len(), 1, "{choice}: {code}");
+			assert!(ui.find_all(&Finder::text(unsaid)).is_empty(), "{code}");
+			let reject = ui.find(&button("Reject")).unwrap();
+			assert_eq!(ButtonState::of(&reject), ButtonState::Ready, "{code}");
+		}
+	}
+
+	#[test]
+	fn an_appeal_that_cannot_be_accepted_says_so_before_anyone_presses() {
+		let blocked = Arc::new(AtomicBool::new(false));
+		let known = blocked.clone();
+		let item = move || AppealItem {
+			accept_blocked: known.load(Ordering::Relaxed),
+			..appeal("bridge")
+		};
+		let state = |ui: &WidgetTester, name| ButtonState::of(&ui.find(&button(name)).unwrap());
+		let (mut ui, _) = card(item, Err(FnError::Server("reviewClosed".into())));
+		assert!(ui.find_all(&Finder::text(CANNOT_ACCEPT)).is_empty());
+		assert_eq!(state(&ui, "Accept"), ButtonState::Ready);
+
+		ui.tap(&button("Accept")).unwrap();
+		settle();
+		blocked.store(true, Ordering::Relaxed);
+		ui.pump();
+		// Once, although the refusal said it too.
+		assert_eq!(ui.find_all(&Finder::text(CANNOT_ACCEPT)).len(), 1);
+		assert_eq!(state(&ui, "Accept"), ButtonState::Disabled);
+		assert_eq!(state(&ui, "Reject"), ButtonState::Ready);
+
+		ui.tap(&button("Reject")).unwrap();
+		settle();
+		ui.pump();
+		assert_eq!(ui.find_all(&Finder::text(TRY_AGAIN)).len(), 1);
+		assert_eq!(ui.find_all(&Finder::text(CANNOT_ACCEPT)).len(), 1);
+		assert_eq!(state(&ui, "Accept"), ButtonState::Disabled);
+	}
+
+	#[test]
+	fn a_list_that_is_read_again_keeps_the_answer_that_was_typed() {
+		const ANSWER: &str = "The rooftops aren't in it.";
+		let list = |client: &QueryClient, accept_blocked| {
+			client.set_query_data(
+				&query_scope::<ListReviewAppeals>(),
+				ListReviewAppeals {}.into(),
+				vec![AppealItem {
+					accept_blocked,
+					..appeal("bridge")
+				}],
+			);
+		};
+		let mut visit = Visit::open(Route::Appeals, |client| {
+			client.set_query_data(
+				&query_scope::<ListMyAppeals>(),
+				ListMyAppeals {}.into(),
+				Vec::new(),
+			);
+		});
+		list(&visit.client, false);
+		visit.ui.pump();
+		let note = Finder::aria_role(AriaRole::TextBox, L10n::new(&[]).appeals_note_label());
+		visit.ui.enter_text(&note, ANSWER).unwrap();
+		assert_eq!(visit.state("Accept"), [ButtonState::Ready]);
+
+		list(&visit.client, true);
+		visit.ui.pump();
+		assert_eq!(visit.state("Accept"), [ButtonState::Disabled]);
+		assert_eq!(visit.state("Reject"), [ButtonState::Ready]);
+		let note = visit.ui.find(&note).unwrap();
+		assert_eq!(note.props.value.as_deref(), Some(ANSWER));
+	}
 
 	#[test]
 	fn one_press_decides_an_appeal_once_and_says_so_until_the_answer() {
 		let open = || {
 			Visit::open(Route::Appeals, |client| {
-				let appeals = ["bridge", "gate"].map(|id| AppealItem {
-					id: id.into(),
-					attempt_id: format!("{id}-attempt"),
-					action_title: format!("Visit the {id}"),
-					reason: "The rooftops are at the bottom of my photo.".into(),
-					status: AppealStatus::Pending,
-					resolution_note: None,
-				});
+				let appeals = ["bridge", "gate"].map(appeal);
 				client.set_query_data(
 					&query_scope::<ListReviewAppeals>(),
 					ListReviewAppeals {}.into(),

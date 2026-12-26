@@ -816,9 +816,13 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
 - A position that software supplied ends the read, and a place check refuses
   one the platform can't vouch for. Browsers can't tell, so a browser never
   submits a place check.
-- The person hears why there is no position: access is off, only an
-  approximate position was shared, nothing arrived in time, or another app
-  supplied it.
+- The person hears why there is no position: access is off, location is off for
+  the whole phone, only an approximate position was shared, nothing arrived in
+  time, or another app supplied it. A phone stops asking after a no, so when
+  access is off the app offers **Open settings** next to those words, in Nearby,
+  a place check and the creator's pin alike. The last two also offer it when
+  access is only approximate, which is enough for Nearby. A browser keeps its
+  own settings, so it shows only the words.
 
 ### A place check that doesn't count
 

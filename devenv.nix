@@ -176,10 +176,6 @@ in
 
   dotenv.disableHint = true;
 
-  env = {
-    SBF_TOOLS_VERSION = "v1.54";
-  };
-
   # Resolve `lk` to the project-local CLI for the pinned version (or fail with
   # the install command), including inside `dev:kit`, `dev:seeker`, `lint:kit`,
   # and hooks. A shared CLI from another version is never used.
