@@ -14,7 +14,7 @@ ARG BINARYEN_VERSION=132
 ARG ESBUILD_VERSION=0.27.2
 ARG ESBUILD_SHA256=4ac0a36a8573ef6b612263661e7c77343a38789485344e1875cf33a498292310
 
-FROM --platform=linux/amd64 rust:1-trixie AS build
+FROM --platform=linux/amd64 rust:1-trixie AS tools
 ARG LEPTOSKIT_VERSION
 ARG BINARYEN_VERSION
 ARG ESBUILD_VERSION
@@ -46,6 +46,7 @@ COPY rust-toolchain.toml ./rust-toolchain.toml
 RUN rustup target add wasm32-unknown-unknown \
     && cargo install leptoskit_cli --version "${LEPTOSKIT_VERSION}" --locked
 
+FROM tools AS build
 COPY . .
 
 RUN leptoskit build --release --platform web \
@@ -61,7 +62,7 @@ RUN apt-get update \
 COPY tool/install_mediapipe.sh /usr/local/bin/install_mediapipe.sh
 RUN install_mediapipe.sh /opt/mediapipe
 
-FROM --platform=linux/amd64 debian:trixie-slim AS runtime
+FROM --platform=linux/amd64 debian:trixie-slim AS runtime-deps
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates curl ffmpeg libstdc++6 \
@@ -69,6 +70,7 @@ RUN apt-get update \
     && groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid app --no-create-home app
 
+FROM runtime-deps AS runtime
 WORKDIR /app
 
 COPY --from=build /usr/local/bin/verily-kit /app/bin/verily-kit

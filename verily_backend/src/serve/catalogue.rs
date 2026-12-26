@@ -1230,7 +1230,10 @@ fn card(row: &Available, opportunity: &ActionOpportunity, mine: Option<&Attempt>
 			.unwrap_or_default(),
 		radius_meters: place.map_or(0, |place| place.radius_meters),
 		proof_count: i64::try_from(requirements.len()).unwrap_or(i64::MAX),
-		reward_label: reward_label(offered_reward(opportunity, Utc::now())),
+		// A card can't say that none is left, as the action's page does.
+		reward_label: reward_label(
+			offered_reward(opportunity, Utc::now()).filter(|reward| reward.payouts_remaining > 0),
+		),
 		proofs,
 		mine: mine.map(|attempt| status_of(&attempt.status)),
 	}
@@ -1240,7 +1243,7 @@ fn counts_reps(requirement: &ActionRequirementView) -> bool {
 	video_target(requirement).0.is_some()
 }
 
-/// The reward someone doing the action can still earn at `now`, or nothing.
+/// The reward that runs at `now`, or nothing. It can have no payouts left.
 /// Its escrow was read from chain state, and it has not ended: proof that
 /// arrives after `expires_at` is never paid, so it must not be advertised.
 fn offered_reward(

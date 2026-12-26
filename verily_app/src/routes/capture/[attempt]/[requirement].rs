@@ -38,6 +38,7 @@ use verily_shared::ActionMovementKind;
 
 use crate::attempt;
 use crate::chrome;
+use crate::handoff;
 use crate::host;
 use crate::host::Access;
 use crate::host::CapturedMediaInfo;
@@ -438,6 +439,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	}
 	if let Some(page) = crate::external::page(route, navigation) {
 		return page;
+	}
+	if !handoff::captures() {
+		return handoff::capture_page(&attempt_id, navigation).unwrap_or_else(|sent| {
+			outcome_page(route, navigation, latest_outcome(&attempt_id, sent))
+		});
 	}
 	let captured = remember(&format!("{key}.media"), || None::<CapturedMediaInfo>);
 	// Set while a capture that should have been sent is still on this phone.
@@ -1636,6 +1642,7 @@ mod tests {
 	use leptoskit_testing::{Finder, WidgetTester};
 	use std::sync::{Arc, Mutex};
 
+	use crate::handoff::Device;
 	use crate::model::NoReward;
 	use crate::model::PayoutRow;
 	use crate::model::PayoutStatus;
@@ -3324,5 +3331,133 @@ mod tests {
 				.unwrap();
 			assert_eq!(navigation.current(), Route::Do);
 		}
+	}
+
+	/// The person's attempt at an action that is still open.
+	fn attempt_row(status: AttemptStatus) -> AttemptRow {
+		AttemptRow {
+			id: "attempt".into(),
+			action_title: "Clap".into(),
+			status,
+			appeal: crate::model::AppealStatus::Unavailable,
+			action_id: Some("the-action".into()),
+			started_at: None,
+			reason: None,
+			no_reward: None,
+			can_continue: status == AttemptStatus::CollectingEvidence,
+		}
+	}
+
+	/// The screen in a browser, for an attempt that the server says is `known`.
+	fn in_a_browser(phase: Phase, known: AttemptRow) -> (WidgetTester, Navigation) {
+		let client = QueryClient::new();
+		client.set_query_data(
+			&query_scope::<ListMyAttempts>(),
+			ListMyAttempts {}.into(),
+			vec![known],
+		);
+		let store = crate::state::Store::default();
+		render_capture(&store, &client, phase, "photo", None, None)
+	}
+
+	const LIVE_IN_THE_APP: &str = "You take the proof live, in the Verily app on your phone.";
+
+	/// Whether the screen shows these words, and nothing that captures here.
+	fn says(ui: &WidgetTester, words: &str) -> bool {
+		for label in ["Start", "Try again", "Carry on"] {
+			let button = Finder::aria_role(AriaRole::Button, label);
+			assert!(ui.find_all(&button).is_empty(), "{label}: {}", ui.tree());
+		}
+		assert!(!ui.tree().contains("vouch"));
+		ui.find(&Finder::text(words)).is_ok()
+	}
+
+	#[test]
+	fn a_browser_leads_to_the_app_and_offers_no_capture() {
+		let _browser = handoff::on(Device::Browser);
+		for phase in [Phase::Ready, Phase::PluginMissing] {
+			let row = attempt_row(AttemptStatus::CollectingEvidence);
+			let (mut ui, navigation) = in_a_browser(phase, row);
+			let here = navigation.current();
+			for width in [320.0, 390.0, 1200.0] {
+				ui.resize(width, 844.0).unwrap();
+				ui.pump();
+				for words in ["Your proof", "Clap", LIVE_IN_THE_APP] {
+					assert!(says(&ui, words), "{}", ui.tree());
+				}
+				let app = Finder::aria_role(AriaRole::Button, "Open the Verily app");
+				ui.tap(&app).unwrap();
+				assert_eq!(navigation.current(), here);
+			}
+		}
+	}
+
+	#[test]
+	fn a_browser_says_that_an_attempt_which_cannot_go_on_is_not_finished() {
+		let _browser = handoff::on(Device::Browser);
+		let app = Finder::aria_role(AriaRole::Button, "Open the Verily app");
+		let stuck = AttemptRow {
+			can_continue: false,
+			..attempt_row(AttemptStatus::CollectingEvidence)
+		};
+		let (mut ui, navigation) = in_a_browser(Phase::Ready, stuck.clone());
+		assert!(says(&ui, "Not finished"), "{}", ui.tree());
+		assert!(!says(&ui, LIVE_IN_THE_APP));
+		assert!(ui.find_all(&app).is_empty());
+		// The action's page says why.
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Clap"))
+			.unwrap();
+		let page = Route::from(crate::routes::Action {
+			action: "the-action".into(),
+		});
+		assert_eq!(navigation.current(), page);
+
+		// What an App asked for has no page, and only the App knows if it's over.
+		let asked = AttemptRow {
+			action_id: None,
+			..stuck
+		};
+		let (ui, _) = in_a_browser(Phase::Ready, asked);
+		for words in ["Clap", "Not finished", LIVE_IN_THE_APP] {
+			assert!(says(&ui, words), "{}", ui.tree());
+		}
+		assert!(ui.find_all(&app).is_empty());
+	}
+
+	#[test]
+	fn a_browser_still_shows_how_a_finished_attempt_went() {
+		let _browser = handoff::on(Device::Browser);
+		for (status, title) in [
+			(AttemptStatus::Verifying, "Checking your proof"),
+			(AttemptStatus::PendingReview, "With a reviewer"),
+			(AttemptStatus::Verified, "Verified"),
+			(AttemptStatus::Rejected, "Not accepted"),
+			(AttemptStatus::CapacityReached, "This action is full"),
+		] {
+			let finished = Phase::Finished(AttemptOutcome {
+				status,
+				next_requirement_id: None,
+				reason: None,
+				no_reward: None,
+			});
+			// It ended here, or on the phone while this page was closed.
+			for phase in [finished, Phase::Ready] {
+				let (ui, _) = in_a_browser(phase, attempt_row(status));
+				assert!(says(&ui, title), "{}", ui.tree());
+				assert!(!ui.tree().contains("in the Verily app"));
+			}
+		}
+		let refused = AttemptRow {
+			reason: Some(ProofReason::OutsideArea),
+			..attempt_row(AttemptStatus::Rejected)
+		};
+		let (ui, _) = in_a_browser(Phase::Ready, refused);
+		assert!(says(&ui, "Your phone put you outside this action's area."));
+		let unpaid = AttemptRow {
+			no_reward: Some(NoReward::AllTaken),
+			..attempt_row(AttemptStatus::Verified)
+		};
+		let (ui, _) = in_a_browser(Phase::Ready, unpaid);
+		assert!(says(&ui, "Every reward for this action has been claimed"));
 	}
 }
