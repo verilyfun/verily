@@ -1717,8 +1717,10 @@ fn outcome_page(route: &Capture, navigation: &Navigation, outcome: AttemptOutcom
 mod tests {
 	use super::*;
 	use leptoskit::native::Role as AriaRole;
+	use leptoskit::native::{ApproxTextMeasurer, HeadlessBackend, TextMeasurer, TextStyle};
 	use leptoskit::prelude::GetUntracked;
 	use leptoskit::reactive::{Owner, provide_context};
+	use leptoskit::yoga::{AvailableSpace, Size};
 	use leptoskit_testing::{Finder, WidgetTester};
 	use std::sync::{Arc, Mutex};
 
@@ -3079,19 +3081,67 @@ mod tests {
 					.unwrap();
 				assert!(page.frame.height >= 72.0, "{:?}", page.frame);
 			}
-			// A small phone held sideways, without its bars. With the largest
-			// text of Android, "hummingbird" is the widest word: 278 dp in the
-			// app's font, and 24 dp for the box around it.
-			tester.resize(555.0, 332.0).unwrap();
-			tester.pump();
-			let word = tester.find(&Finder::test_id("capture-word")).unwrap().frame;
-			assert!(word.width >= 278.0 + 24.0, "{word:?}");
-			let stop = tester
-				.find(&Finder::aria_role(AriaRole::Button, "Stop recording"))
-				.unwrap()
-				.frame;
-			assert!(stop.x >= word.x + word.width, "{word:?} {stop:?}");
-			assert!(stop.width >= 176.0, "{stop:?}");
+		}
+	}
+
+	/// Text as Android's largest setting draws a headline: 38.2 dp for 28.
+	struct LargestText;
+
+	impl LargestText {
+		const SCALE: f32 = 38.2 / 28.0;
+	}
+
+	impl TextMeasurer for LargestText {
+		fn measure(
+			&self,
+			text: &str,
+			style: TextStyle,
+			available: Size<AvailableSpace>,
+		) -> Size<f32> {
+			let style = TextStyle {
+				font_size: style.font_size * Self::SCALE,
+				line_height: style.line_height.map(|height| height * Self::SCALE),
+				..style
+			};
+			ApproxTextMeasurer::new().measure(text, style, available)
+		}
+	}
+
+	/// "hummingbird" is the widest word on the server's list, 278 dp with its
+	/// quotes in the app's font at this size. The measurer gives it 284.
+	#[test]
+	fn the_widest_word_stays_whole_beside_stop_with_the_largest_text() {
+		crate::test_runtime::install();
+		let owner = Owner::new();
+		// A small phone held sideways, without the system's bars.
+		let tester = WidgetTester::with_backend(
+			HeadlessBackend::new().with_text_measurer(Arc::new(LargestText)),
+			move || {
+				owner.with(|| {
+					crate::l10n::L10n::new(&[]).provide();
+					let stop = chrome::Primary::builder()
+						.label("Stop recording")
+						.on_press(|| ())
+						.seed(817)
+						.build();
+					RecordingBar(Some("hummingbird".into()), stop)
+				})
+			},
+			555.0,
+			332.0,
+		)
+		.unwrap();
+		let frame = |finder| tester.find(&finder).unwrap().frame;
+		let word = frame(Finder::text("Say “hummingbird”"));
+		let stop = frame(Finder::aria_role(AriaRole::Button, "Stop recording"));
+		// A word that doesn't fit is cut to the width there is.
+		assert!(word.width >= 278.0, "{word:?}");
+		assert!(stop.x >= word.x + word.width, "{word:?} {stop:?}");
+		// "Say" and the word take two lines, and that is all the bar needs.
+		let bar = frame(Finder::test_id("capture-bar"));
+		assert!(bar.height <= 332.0 / 2.0, "{bar:?}");
+		for part in [word, stop] {
+			assert!(part.y >= bar.y && part.y + part.height <= bar.y + bar.height);
 		}
 	}
 
