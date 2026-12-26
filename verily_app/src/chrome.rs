@@ -571,6 +571,17 @@ mod tests {
 	}
 
 	#[test]
+	fn round_corners_leave_a_browser_its_focus_ring() {
+		let ours = include_str!("../../assets/app.css");
+		for focused in [":focus-visible", ":has(> :focus-visible)"] {
+			let start = format!("\n[data-lk-root] {focused} {{\n");
+			let (_, rule) = ours.split_once(&start).expect(&start);
+			let (rule, _) = rule.split_once('}').unwrap();
+			assert!(rule.contains("\tclip-path: none;\n"), "{start}{rule}");
+		}
+	}
+
+	#[test]
 	fn a_waiting_button_looks_disabled_and_ignores_presses() {
 		let mut ui = tester(|| {
 			View()
