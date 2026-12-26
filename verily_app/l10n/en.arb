@@ -7596,6 +7596,48 @@
   "@appsWebhooksUnavailable": {
     "description": "The server has no webhook signing configured."
   },
+  "appsTestSend": "Send a test",
+  "@appsTestSend": {
+    "description": "Button that sends one test event to an App's saved webhook address."
+  },
+  "appsTestWaiting": "Waiting for your server's answer…",
+  "@appsTestWaiting": {
+    "description": "A test event was sent, and its result isn't known yet."
+  },
+  "appsTestDelivered": "It works. Your server answered HTTP {code}.",
+  "@appsTestDelivered": {
+    "description": "The App's server accepted a test event.",
+    "placeholders": {
+      "code": {
+        "type": "int"
+      }
+    }
+  },
+  "appsTestRefused": "Your server answered HTTP {code}. Verily needs an answer from 200 to 299.",
+  "@appsTestRefused": {
+    "description": "The App's server answered a test event with a status that doesn't count as received.",
+    "placeholders": {
+      "code": {
+        "type": "int"
+      }
+    }
+  },
+  "appsTestLate": "This is taking longer than usual. The answer will show up under “Webhook calls”.",
+  "@appsTestLate": {
+    "description": "No result of a test event after about 30 seconds."
+  },
+  "appsTestUnsaved": "Save your changes first. A test goes to the saved address.",
+  "@appsTestUnsaved": {
+    "description": "Why the test button is off while the webhook address has an unsaved change."
+  },
+  "appsTestLimit": "You've sent 10 tests in 10 minutes. Try again in a few minutes.",
+  "@appsTestLimit": {
+    "description": "An App gets no more test events for now."
+  },
+  "appsTestHeld": "We're reviewing this App for safety, so it gets no calls right now.",
+  "@appsTestHeld": {
+    "description": "An App on a safety hold can't get a test event."
+  },
   "appsWebhookOptional": "Optional. You can add it later.",
   "@appsWebhookOptional": {
     "description": "Under the webhook address when registering an App."
@@ -7827,6 +7869,10 @@
   "@appsEventRequestCompleted": {
     "description": "Webhook event: a Verify with Verily request finished."
   },
+  "appsEventTest": "Test call",
+  "@appsEventTest": {
+    "description": "Name of a webhook event that the App's owner sent as a test."
+  },
   "appsEventOther": "Webhook event",
   "@appsEventOther": {
     "description": "A webhook event of a type this version does not name."
@@ -7866,6 +7912,14 @@
   "appsDeliveryNoSecret": "There was no signing secret to sign the call with.",
   "@appsDeliveryNoSecret": {
     "description": "A call was due but the App had no signing secret."
+  },
+  "appsDeliveryUnavailable": "Webhooks aren't available right now. This isn't a problem with your server.",
+  "@appsDeliveryUnavailable": {
+    "description": "A webhook call wasn't sent because of a problem at Verily."
+  },
+  "appsDeliveryWithheld": "Verily held this event back. This isn't a problem with your server.",
+  "@appsDeliveryWithheld": {
+    "description": "Verily chose not to send a webhook event, for example because the App may no longer receive it. It never says why."
   },
   "appsDeliveryRefused": "Your server answered HTTP {code}.",
   "@appsDeliveryRefused": {

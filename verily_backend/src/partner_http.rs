@@ -11,6 +11,7 @@ pub use address::validate_outbound_url;
 pub(crate) use confirmation::ConfirmationBody;
 use confirmation::fresh_timestamp;
 use confirmation::problem;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -52,6 +53,7 @@ use rand::Rng as _;
 use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha256;
+use url::Url;
 use verily_rewards::schema::ActionRow;
 use verily_verification::asn1::hex_lower;
 use verily_verification::storage::EvidenceStore;
@@ -285,27 +287,56 @@ pub(crate) async fn post_signed(
 	let address = tokio::time::timeout(CALL_TIMEOUT, address::resolve(&parsed))
 		.await
 		.map_err(|_| "timeout")??;
+	let left = CALL_TIMEOUT.saturating_sub(started.elapsed());
+	post_to(address, parsed, left, keys, event, payload).await
+}
+
+/// Makes the call to an address that has already passed the checks.
+async fn post_to(
+	address: SocketAddr,
+	url: Url,
+	timeout: Duration,
+	keys: &WebhookKeys,
+	event: WebhookEvent<'_>,
+	payload: &[u8],
+) -> Result<reqwest::Response, &'static str> {
 	let mut client = reqwest::Client::builder()
-		.timeout(CALL_TIMEOUT.saturating_sub(started.elapsed()))
+		.timeout(timeout)
 		.user_agent("Verily-Webhooks/1")
 		.no_proxy()
 		.redirect(reqwest::redirect::Policy::none());
-	if let Some(name) = parsed.domain() {
+	if let Some(name) = url.domain() {
 		client = client.resolve(name, address);
 	}
 	let client = client.build().map_err(|_| "http_client_failed")?;
 
 	event
-		.signed_request(client.post(parsed), keys, Utc::now(), payload)
+		.signed_request(client.post(url), keys, Utc::now(), payload)
 		.send()
 		.await
 		.map_err(|error| {
 			if error.is_timeout() {
 				"timeout"
+			} else if is_tls_failure(&error) {
+				"tls_failed"
+			} else if error.is_connect() {
+				"connection_failed"
 			} else {
 				"delivery_failed"
 			}
 		})
+}
+
+/// Whether TLS failed, as with an expired certificate. reqwest itself calls
+/// that a failure to connect.
+fn is_tls_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+	// An I/O error names the source of the error it wraps, and never that error.
+	let wrapped = error
+		.downcast_ref::<std::io::Error>()
+		.and_then(std::io::Error::get_ref);
+	error.is::<rustls::Error>()
+		|| wrapped.is_some_and(|error| is_tls_failure(error))
+		|| error.source().is_some_and(is_tls_failure)
 }
 
 /// Strict verdict returned by a partner pull-check endpoint.
@@ -965,7 +996,11 @@ mod tests {
 			Some(keys.current.as_str())
 		);
 		assert_eq!(rotated.previous_at(deadline), None);
-		for (kind, attempt) in [("attempt.verified", Some(3)), ("attempt.verify", None)] {
+		for (kind, attempt) in [
+			("attempt.verified", Some(3)),
+			("webhook.test", Some(3)),
+			("attempt.verify", None),
+		] {
 			let event = WebhookEvent {
 				kind,
 				id: Some(app.id.uuid()),
@@ -1029,6 +1064,71 @@ mod tests {
 				.count(),
 			1
 		);
+	}
+
+	/// What comes of a call to a server that sends `answer`, or that never
+	/// says a word. It has passed the address checks, which refuse this one.
+	async fn call(scheme: &str, answer: Option<&'static [u8]>) -> Result<u16, &'static str> {
+		use tokio::io::AsyncReadExt as _;
+		use tokio::io::AsyncWriteExt as _;
+
+		let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = server.local_addr().unwrap();
+		let url = format!("{scheme}://partner.example:{}/hook", address.port());
+		let url = Url::parse(&url).unwrap();
+		let keys = WebhookKeys::single("whsec_test");
+		let event = WebhookEvent {
+			kind: "webhook.test",
+			id: None,
+			attempt: Some(1),
+		};
+		let patience = Duration::from_millis(if answer.is_some() { 5_000 } else { 50 });
+		let answers = async {
+			let (mut call, _) = server.accept().await.unwrap();
+			let _ = call.read(&mut [0; 4096]).await.unwrap();
+			let Some(answer) = answer else {
+				return std::future::pending().await;
+			};
+			call.write_all(answer).await.unwrap();
+		};
+		let response = post_to(address, url, patience, &keys, event, b"{}");
+		tokio::pin!(answers, response);
+		let response = tokio::select! {
+			response = &mut response => response,
+			() = &mut answers => response.await,
+		};
+		response.map(|response| response.status().as_u16())
+	}
+
+	#[tokio::test]
+	async fn a_call_without_an_answer_says_why() {
+		let ok = b"HTTP/1.1 204 No Content\r\n\r\n";
+		assert_eq!(call("http", Some(ok)).await, Ok(204));
+		assert_eq!(call("http", None).await, Err("timeout"));
+		assert_eq!(call("https", None).await, Err("timeout"));
+		// It hangs up, or says something that isn't HTTP.
+		assert_eq!(call("http", Some(b"")).await, Err("delivery_failed"));
+		assert_eq!(
+			call("http", Some(b"hi\r\n\r\n")).await,
+			Err("delivery_failed")
+		);
+		// It has no certificate, or refuses the handshake.
+		assert_eq!(call("https", Some(ok)).await, Err("tls_failed"));
+		let refusal = b"\x15\x03\x03\x00\x02\x02\x28";
+		assert_eq!(call("https", Some(refusal)).await, Err("tls_failed"));
+
+		let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = closed.local_addr().unwrap();
+		drop(closed);
+		let keys = WebhookKeys::single("whsec_test");
+		let event = WebhookEvent {
+			kind: "webhook.test",
+			id: None,
+			attempt: None,
+		};
+		let url = Url::parse(&format!("https://partner.example:{}/", address.port())).unwrap();
+		let refused = post_to(address, url, CALL_TIMEOUT, &keys, event, b"{}").await;
+		assert_eq!(refused.err(), Some("connection_failed"));
 	}
 
 	#[test]

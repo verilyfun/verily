@@ -31,6 +31,7 @@ use super::moderation::held_targets;
 use super::parse_id;
 use super::require_active;
 use super::signed_in;
+use crate::events;
 use crate::partner_http::validate_outbound_url;
 use crate::schema::AccountClosureRow;
 use crate::schema::NewVerilyAppKeyRow;
@@ -50,6 +51,11 @@ const LINK_CODE_LIFETIME: Duration = Duration::minutes(5);
 
 /// How many link codes one person may ask for from one App in an hour.
 const LINK_CODES_PER_HOUR: u64 = 20;
+
+/// How many tests an App's server can get in [`WEBHOOK_TEST_WINDOW`], so the
+/// button can't flood one.
+const WEBHOOK_TESTS: u64 = 10;
+const WEBHOOK_TEST_WINDOW: Duration = Duration::minutes(10);
 
 /// The longest slug, as the table limits it.
 const SLUG_LENGTH: usize = 64;
@@ -299,6 +305,42 @@ pub async fn rotate_app_webhook_secret(
 	})
 }
 
+/// Sends one `webhook.test` event to the App's saved address right away, and
+/// returns the id it has in [`list_app_deliveries`].
+pub async fn send_webhook_test(cx: &rpc::MutationCx, app_id: String) -> rpc::Result<String> {
+	let app = editable_app(cx, &app_id).await?;
+	// The owner is active and so is the App, so only a hold is left.
+	if !in_use(cx.tx(), &app).await.map_err(db)? {
+		return Err(rpc::Error::conflict("safetyHold"));
+	}
+	if app.webhook_url.is_none() {
+		return Err(rpc::Error::conflict("webhookMissing"));
+	}
+	if app.webhook_identity().is_none() {
+		return Err(rpc::Error::conflict("webhookSecretMissing"));
+	}
+	backend(cx.context())?
+		.webhook_master
+		.keys(&app)
+		.map_err(|_| rpc::Error::retry("webhooksUnavailable"))?;
+	// The transaction is serializable, so two presses at once can't both take
+	// the last place.
+	let counted = Utc::now() - WEBHOOK_TEST_WINDOW;
+	let sent = VerilyAppWebhookDeliveryRow::query()
+		.filter(|row| {
+			row.app_id.eq(app.id)
+				& row.event_type.eq(events::WEBHOOK_TEST)
+				& row.created_at.gt(counted)
+		})
+		.count(cx.tx())
+		.await
+		.map_err(db)?;
+	if sent >= WEBHOOK_TESTS {
+		return Err(rpc::Error::conflict("tooManyTests"));
+	}
+	Ok(events::send_test(cx, &app).await?.to_string())
+}
+
 /// Rotates a partner app's API key (issuing a fresh key without revoking old keys immediately).
 pub async fn rotate_app_key(
 	cx: &rpc::MutationCx,
@@ -438,6 +480,7 @@ pub async fn list_app_deliveries(
 			status: r.status,
 			attempts: r.attempts,
 			last_status_code: r.last_status_code,
+			failure: r.failure,
 			created_at_unix: Some(r.created_at.timestamp()),
 		})
 		.collect())
@@ -873,6 +916,7 @@ async fn app_dto(connection: &impl Read, row: VerilyAppRow) -> Result<VerilyAppD
 		.collect();
 	Ok(VerilyAppDto {
 		id: row.id.to_string(),
+		webhook_signed: row.webhook_identity().is_some(),
 		name: row.name,
 		slug: row.slug,
 		webhook_url: row.webhook_url,

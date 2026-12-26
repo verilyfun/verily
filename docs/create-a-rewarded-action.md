@@ -587,6 +587,10 @@ actions.
 If you lose the key, open the App and select **New key**, then revoke the old
 one. If you lose the secret, select **Rotate secret**.
 
+If you add a **Webhook address**, open the App and select **Send a test**. Verily
+calls the saved address at once, and the page says what your server answered or
+why the call failed.
+
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/app-page.png" alt="The page for the App named Walking Club, with its webhook address, a button to revoke its key, a field to add a return address, and two recent webhook calls: one that Verily will try again and one that was delivered, each with its time." width="390">
 
 ### Run an action

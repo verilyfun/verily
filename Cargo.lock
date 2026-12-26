@@ -7984,6 +7984,7 @@ dependencies = [
  "qrcode",
  "rand 0.8.8",
  "reqwest",
+ "rustls",
  "schemars",
  "serde",
  "serde_json",

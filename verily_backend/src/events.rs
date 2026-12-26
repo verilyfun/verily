@@ -2,7 +2,8 @@
 //!
 //! An event is written in the transaction that settles what it reports, so it
 //! exists exactly when that commits. [`send_events`] then hands each new one to
-//! [`deliver_event`], which calls the App until it answers. See
+//! [`deliver_event`], which calls the App until it answers. A test that the App's
+//! owner asks for goes the same way, at once and only once. See
 //! `docs/platform.md` for what an App receives.
 
 use chrono::Duration;
@@ -38,12 +39,16 @@ use crate::serve::BackendHandle;
 use crate::serve::keys_work;
 use crate::serve::name;
 use crate::serve::requirements;
+use crate::webhook::WebhookKeys;
 use crate::webhook::WebhookMaster;
 
 pub(crate) const ATTEMPT_VERIFIED: &str = "attempt.verified";
 pub(crate) const ATTEMPT_REJECTED: &str = "attempt.rejected";
 pub(crate) const PAYOUT_RELEASED: &str = "payout.released";
 pub(crate) const REQUEST_COMPLETED: &str = "verification_request.completed";
+/// Reports nothing. An App's owner asks for one to see whether their server
+/// gets its calls.
+pub(crate) const WEBHOOK_TEST: &str = "webhook.test";
 
 /// The queue events are delivered on, apart from Verily's own work, so an App
 /// that hangs holds up only other Apps.
@@ -89,19 +94,39 @@ pub(crate) async fn record(
 		.exists(connection)
 		.await?;
 	if !queued {
-		NewVerilyAppWebhookDeliveryRow {
-			app_id: app.id,
-			event_type: kind.to_owned(),
-			dedupe_key,
-			payload_json: data.to_string(),
-			status: "pending".to_owned(),
-			attempts: 0,
-			last_status_code: None,
-		}
-		.insert(connection)
-		.await?;
+		insert(connection, app, kind, dedupe_key, data).await?;
 	}
 	Ok(())
+}
+
+/// Queues a `webhook.test` event, which reports nothing about anyone.
+pub(crate) async fn record_test(
+	connection: &impl Connection,
+	app: &VerilyAppRow,
+) -> Result<Id<VerilyAppWebhookDeliveryRow>, DbError> {
+	insert(connection, app, WEBHOOK_TEST, None, &json!({})).await
+}
+
+async fn insert(
+	connection: &impl Connection,
+	app: &VerilyAppRow,
+	kind: &str,
+	dedupe_key: Option<String>,
+	data: &Value,
+) -> Result<Id<VerilyAppWebhookDeliveryRow>, DbError> {
+	let row = NewVerilyAppWebhookDeliveryRow {
+		app_id: app.id,
+		event_type: kind.to_owned(),
+		dedupe_key,
+		payload_json: data.to_string(),
+		status: "pending".to_owned(),
+		attempts: 0,
+		last_status_code: None,
+		failure: None,
+	}
+	.insert(connection)
+	.await?;
+	Ok(row.id)
 }
 
 /// What an App calls this person. Links made before pairwise subjects carry
@@ -267,6 +292,9 @@ async fn authorized(
 	if !keys_work(db, app).await? {
 		return Ok(false);
 	}
+	if row.event_type == WEBHOOK_TEST {
+		return Ok(true);
+	}
 	let id = |field: &str| data[field].as_str()?.parse::<Uuid>().ok();
 	if row.event_type == REQUEST_COMPLETED {
 		let Some(request) = id("request") else {
@@ -324,22 +352,46 @@ async fn authorized(
 enum Call {
 	/// The App answered with this status.
 	Answered(u16),
-	/// No answer: the name did not resolve, the address is not public, or the
-	/// call failed or timed out.
-	Unanswered,
+	/// No answer, for a reason that the event's row keeps: the name did not
+	/// resolve, the address is not public, or the call failed or timed out.
+	Unanswered(&'static str),
 	/// The App may no longer receive this event, so it was not called.
 	Withheld,
 }
 
 impl Call {
-	/// The event's status after `calls` calls.
-	const fn status(self, calls: i64) -> &'static str {
+	/// The event's status after `calls` of at most `most` calls.
+	const fn status(self, calls: i64, most: i64) -> &'static str {
 		match self {
 			Self::Answered(200..=299) => "delivered",
 			Self::Withheld => "failed",
-			_ if calls >= MAX_CALLS => "failed",
+			_ if calls >= most => "failed",
 			_ => "pending",
 		}
+	}
+}
+
+/// The most calls an event gets. Someone waits for the outcome of a test and
+/// can send another, so it's never called again.
+fn most_calls(kind: &str) -> i64 {
+	if kind == WEBHOOK_TEST { 1 } else { MAX_CALLS }
+}
+
+/// The reason an event keeps for a call's error code. The App's owner reads
+/// it, so it says no more about Verily's own servers than that webhooks are
+/// down. A name that leads nowhere and one that leads to a private address
+/// share a reason, or an owner could look for names inside Verily's network.
+fn failure(code: &str) -> &'static str {
+	match code {
+		"timeout" => "timeout",
+		"connection_failed" => "connection_failed",
+		"tls_failed" => "tls_failure",
+		"dns_failed" | "private_host_forbidden" | "private_ip_forbidden" => "host_not_public",
+		"fragment_forbidden" | "https_required" | "invalid_url" | "missing_host"
+		| "port_forbidden" | "userinfo_forbidden" => "invalid_url",
+		"webhook_secret_missing" => "no_secret",
+		"http_client_failed" | "webhook_key_mismatch" => "unavailable",
+		_ => "other",
 	}
 }
 
@@ -355,11 +407,23 @@ fn body(row: &VerilyAppWebhookDeliveryRow, data: &Value) -> String {
 	.to_string()
 }
 
+/// Sends one signed event to an App's address, and says how it was answered.
+pub(crate) trait Post:
+	AsyncFn(&str, &WebhookKeys, WebhookEvent<'_>, &[u8]) -> Result<u16, &'static str>
+{
+}
+
+impl<F> Post for F where
+	F: AsyncFn(&str, &WebhookKeys, WebhookEvent<'_>, &[u8]) -> Result<u16, &'static str>
+{
+}
+
 async fn call(
 	db: &Db,
 	master: &WebhookMaster,
 	row: &VerilyAppWebhookDeliveryRow,
 	calls: i64,
+	post: &impl Post,
 ) -> rpc::Result<Call> {
 	let Some(app) = VerilyAppRow::query()
 		.filter(|app| app.id.eq(row.app_id))
@@ -382,7 +446,7 @@ async fn call(
 		Err(code) => {
 			// The code never includes key material.
 			tracing::error!(app_id = %app.id, code, "Webhook signing unavailable");
-			return Ok(Call::Unanswered);
+			return Ok(Call::Unanswered(failure(code)));
 		}
 	};
 	let event = WebhookEvent {
@@ -391,11 +455,11 @@ async fn call(
 		attempt: Some(calls),
 	};
 	Ok(
-		match post_signed(url, &keys, event, body(row, &data).as_bytes()).await {
-			Ok(response) => Call::Answered(response.status().as_u16()),
+		match post(url, &keys, event, body(row, &data).as_bytes()).await {
+			Ok(status) => Call::Answered(status),
 			Err(code) => {
 				tracing::info!(app_id = %app.id, event_id = %row.id, code, "an App did not answer");
-				Call::Unanswered
+				Call::Unanswered(failure(code))
 			}
 		},
 	)
@@ -413,6 +477,20 @@ pub async fn call_app(
 	event_id: Id<VerilyAppWebhookDeliveryRow>,
 	calls: i64,
 ) -> rpc::Result<()> {
+	let post = async |url: &str, keys: &WebhookKeys, event: WebhookEvent<'_>, body: &[u8]| {
+		let response = post_signed(url, keys, event, body).await?;
+		Ok(response.status().as_u16())
+	};
+	deliver(db, backend, event_id, calls, &post).await
+}
+
+pub(crate) async fn deliver(
+	db: &Db,
+	backend: &BackendHandle,
+	event_id: Id<VerilyAppWebhookDeliveryRow>,
+	calls: i64,
+	post: &impl Post,
+) -> rpc::Result<()> {
 	let db = &db.system("deliver a partner event");
 	let Some(row) = VerilyAppWebhookDeliveryRow::query()
 		.filter(|row| row.id.eq(event_id) & row.status.eq("pending"))
@@ -421,17 +499,28 @@ pub async fn call_app(
 	else {
 		return Ok(());
 	};
-	let outcome = call(db, &backend.0.webhook_master, &row, calls).await?;
-	let status = outcome.status(calls);
-	let (attempts, code) = match outcome {
-		Call::Answered(code) => (calls, Some(i64::from(code))),
-		Call::Unanswered => (calls, None),
-		Call::Withheld => (row.attempts, row.last_status_code),
+	let most = most_calls(&row.event_type);
+	let outcome = if calls > most {
+		// The worker of the last call died before it could say how that went.
+		Call::Unanswered("other")
+	} else {
+		call(db, &backend.0.webhook_master, &row, calls, post).await?
+	};
+	let status = outcome.status(calls, most);
+	let (attempts, code, failure) = match outcome {
+		Call::Answered(code) => (calls, Some(i64::from(code)), None),
+		Call::Unanswered(why) => (calls.min(most), None, Some(why.to_owned())),
+		Call::Withheld => (
+			row.attempts,
+			row.last_status_code,
+			Some("withheld".to_owned()),
+		),
 	};
 	VerilyAppWebhookDeliveryRow::update()
 		.filter(|row| row.id.eq(event_id) & row.status.eq("pending"))
 		.set(|row| row.attempts, attempts)
 		.set(|row| row.last_status_code, code)
+		.set(|row| row.failure, failure)
 		.set(|row| row.status, status)
 		.run(db)
 		.await?;
@@ -453,6 +542,25 @@ pub(crate) async fn deliver_event(
 	call_app(cx.db(), backend, event_id, i64::from(cx.attempt())).await
 }
 
+/// The key that keeps an event to one job, whoever queues it.
+fn job_key(event_id: Id<VerilyAppWebhookDeliveryRow>) -> String {
+	format!("partner-event:{event_id}")
+}
+
+/// Queues a test event together with its call, so it goes out as soon as this
+/// commits.
+pub(crate) async fn send_test(
+	cx: &rpc::MutationCx,
+	app: &VerilyAppRow,
+) -> rpc::Result<Id<VerilyAppWebhookDeliveryRow>> {
+	let event_id = record_test(cx.tx(), app).await?;
+	cx.enqueue(DeliverEvent { event_id })
+		.priority(PRIORITY)
+		.key(job_key(event_id))
+		.await?;
+	Ok(event_id)
+}
+
 /// Starts delivery of every event queued since the last minute.
 #[rpc::cron("* * * * *")]
 #[rpc::job]
@@ -469,7 +577,7 @@ pub(crate) async fn send_events(cx: &rpc::JobCx) -> rpc::Result<()> {
 		// The key makes this a no-op for an event whose job is still waiting.
 		cx.enqueue(DeliverEvent { event_id: row.id })
 			.priority(PRIORITY)
-			.key(format!("partner-event:{}", row.id))
+			.key(job_key(row.id))
 			.await?;
 	}
 	VerilyAppWebhookDeliveryRow::update()
@@ -486,19 +594,60 @@ mod tests {
 
 	#[test]
 	fn only_a_2xx_answer_delivers_and_the_twelfth_call_is_the_last() {
-		assert_eq!(Call::Answered(200).status(1), "delivered");
-		assert_eq!(Call::Answered(299).status(MAX_CALLS), "delivered");
+		assert_eq!(Call::Answered(200).status(1, MAX_CALLS), "delivered");
+		assert_eq!(
+			Call::Answered(299).status(MAX_CALLS, MAX_CALLS),
+			"delivered"
+		);
 		for call in [
 			Call::Answered(199),
 			Call::Answered(302),
 			Call::Answered(500),
-			Call::Unanswered,
+			Call::Unanswered("timeout"),
 		] {
-			assert_eq!(call.status(1), "pending");
-			assert_eq!(call.status(MAX_CALLS - 1), "pending");
-			assert_eq!(call.status(MAX_CALLS), "failed");
+			assert_eq!(call.status(1, MAX_CALLS), "pending");
+			assert_eq!(call.status(MAX_CALLS - 1, MAX_CALLS), "pending");
+			assert_eq!(call.status(MAX_CALLS, MAX_CALLS), "failed");
 		}
-		assert_eq!(Call::Withheld.status(1), "failed");
+		assert_eq!(Call::Withheld.status(1, MAX_CALLS), "failed");
+	}
+
+	#[test]
+	fn every_code_has_a_reason_that_says_nothing_about_verilys_own_servers() {
+		for (reason, codes) in [
+			("timeout", &["timeout"][..]),
+			("connection_failed", &["connection_failed"]),
+			("tls_failure", &["tls_failed"]),
+			(
+				"host_not_public",
+				&[
+					"dns_failed",
+					"private_host_forbidden",
+					"private_ip_forbidden",
+				],
+			),
+			(
+				"invalid_url",
+				&[
+					"fragment_forbidden",
+					"https_required",
+					"invalid_url",
+					"missing_host",
+					"port_forbidden",
+					"userinfo_forbidden",
+				],
+			),
+			("no_secret", &["webhook_secret_missing"]),
+			(
+				"unavailable",
+				&["http_client_failed", "webhook_key_mismatch"],
+			),
+			("other", &["delivery_failed", "a code of tomorrow"]),
+		] {
+			for code in codes {
+				assert_eq!(failure(code), reason, "{code}");
+			}
+		}
 	}
 
 	#[test]
@@ -513,6 +662,7 @@ mod tests {
 			status: "pending".into(),
 			attempts: 0,
 			last_status_code: None,
+			failure: None,
 			created_at: at,
 			updated_at: at,
 		};

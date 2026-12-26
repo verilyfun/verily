@@ -1720,6 +1720,10 @@ pub struct VerilyAppRow {
 	pub name: String,
 	pub slug: String,
 	pub webhook_url: Option<String>,
+	/// Whether it has a secret to sign calls with, so its webhook can be
+	/// tested. An older server doesn't say, and can't test one.
+	#[serde(default)]
+	pub webhook_signed: bool,
 	pub active: bool,
 	pub key_prefix: String,
 	#[serde(default)]
@@ -1788,6 +1792,10 @@ pub struct VerilyAppDeliveryRow {
 	pub status: String,
 	pub attempts: i64,
 	pub last_status_code: Option<i64>,
+	/// A code for why the last call got no answer, or why Verily made none. The
+	/// status code speaks for an answer. An older server doesn't say.
+	#[serde(default)]
+	pub failure: Option<String>,
 	/// When it was first due. An older server doesn't say.
 	#[serde(default)]
 	pub created_at_unix: Option<i64>,
@@ -1924,6 +1932,23 @@ impl std::fmt::Debug for AppLinkRedirect {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_app_and_its_calls_are_read_from_an_older_server() {
+		let app: VerilyAppRow = serde_json::from_value(serde_json::json!({
+			"id":"one", "name":"Hiker", "slug":"hiker", "active":true, "key_prefix":"vly_",
+			"webhook_url":"https://hiker.example/verily", "keys":[], "redirect_uris":[]
+		}))
+		.unwrap();
+		// That server can't send a test, so nothing offers one.
+		assert!(!app.webhook_signed);
+		let call: VerilyAppDeliveryRow = serde_json::from_value(serde_json::json!({
+			"id":"one", "event_type":"attempt.verified", "status":"failed", "attempts":12,
+			"last_status_code":null
+		}))
+		.unwrap();
+		assert_eq!(call.failure, None);
+	}
 
 	#[test]
 	fn an_older_build_still_reads_a_request_of_a_newer_kind() {

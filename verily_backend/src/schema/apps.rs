@@ -204,8 +204,8 @@ pub struct VerilyAppWebhookDeliveryRow {
 	pub app_id: Id<VerilyAppRow>,
 	#[db(min_len = 1, max_len = 64)]
 	pub event_type: String,
-	/// What the event reports, so the same fact is queued once. Null on rows
-	/// from before events had one.
+	/// What the event reports, so the same fact is queued once. Null on tests,
+	/// which report nothing, and on rows from before events had one.
 	#[db(max_len = 160)]
 	pub dedupe_key: Option<String>,
 	/// The event's `data`. The rest of the body comes from the other columns.
@@ -215,6 +215,20 @@ pub struct VerilyAppWebhookDeliveryRow {
 	pub status: String,
 	pub attempts: i64,
 	pub last_status_code: Option<i64>,
+	/// Why the last call got no answer, or why Verily made none. Null when the
+	/// App answered, and on rows from before this was kept.
+	#[db(one_of(
+		"timeout",
+		"connection_failed",
+		"tls_failure",
+		"host_not_public",
+		"invalid_url",
+		"no_secret",
+		"unavailable",
+		"withheld",
+		"other"
+	))]
+	pub failure: Option<String>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 	#[db(updated_at)]
