@@ -79,16 +79,18 @@ their own section.
 | The body isn't sent as `application/json`                  | 415 `unsupported_media_type`          | 415, no body                          | 400 `invalid_grant`       |
 | The body is over 16 KiB                                    | 413 `payload_too_large`               | 413 `payload_too_large`               | Not checked               |
 | The body isn't JSON                                        | 422 `invalid_json`                    | 422 `invalid_json`                    | 400 `invalid_grant`       |
-| A field is unknown, missing, or wrong                      | 422 `invalid_request`                 | 422 `invalid_field`                   | 400 `invalid_grant`       |
+| A field or query parameter is unknown, missing, or wrong   | 422 `invalid_request`                 | 422 `invalid_field`                   | 400 `invalid_grant`       |
 | Over 120 requests in a minute                              | 429 `rate_limited` with `Retry-After` | 429 `rate_limited` with `Retry-After` | Not limited               |
 | Verily is busy; send the same request again                | 503 `unavailable`                     | 503, no body                          | 503, no body              |
 
-An `invalid_request` message names the field and the rule it breaks, or lists
-the fields the route accepts. It never repeats the value. An `invalid_field`
-message doesn't say which field is wrong, and `invalid_grant` always has the
-same message, whatever was wrong. The 120 requests are counted for the whole
-App, over action writes and confirmations together, so another key doesn't add
-more. Each route's own codes are listed with that route below.
+An `invalid_request` message names the field or query parameter and the rule it
+breaks, or lists the ones the route accepts. It never repeats the value. An
+`invalid_field` message doesn't say which field is wrong, and `invalid_grant`
+always has the same message, whatever was wrong. Reading an action takes no
+body, so the three problems with a body don't apply to it. The 120 requests are
+counted for the whole App, over action reads, action writes, and confirmations
+together, so another key doesn't add more. Each route's own codes are listed
+with that route below.
 
 ## Trust tiers
 
@@ -143,13 +145,22 @@ Content-Type: application/json
   Pausing doesn't, and neither does putting a paused action live again in the
   app. Repeating a publish whose answer was lost, with the same
   `expectedRevision`, returns the live action.
+- `GET /api/v1/actions/<id>` returns the same shape and changes nothing.
+  `status` is `draft`, `active`, `paused`, or `completed`.
+- `GET /api/v1/actions?actionKey=<key>` finds an action by the App's own key for
+  it, so an App that lost the answer to its first request can get the `id` back.
+  The response is `{"actions":[…]}`. The list holds that one action, with the
+  same fields but without the outer `action`, or nothing when this App has none
+  with that key. `actionKey` is required, and there are no other parameters.
+- Both reads need the App key and `Verily-Timestamp`, and no body. Every answer
+  to them has `Cache-Control: no-store`.
 - Rewards are not attached through the API in v1: the creator adds and funds
   them in the Verily app. Saving there raises the revision and funding doesn't,
-  so a draft that was saved once in the app publishes with one more than the
-  App last read. No route reads an action or its revision. A draft whose reward
-  was funded and has ended since is refused as `reward_ended`, because a
-  published action can't get a new reward. Its creator can still publish it
-  without one in the app. A paused action resumes whatever its reward does.
+  so read the action again before you publish it. The answer doesn't mention the
+  reward. A draft whose reward was funded and has ended since is refused as
+  `reward_ended`, because a published action can't get a new reward. Its creator
+  can still publish it without one in the app. A paused action resumes whatever
+  its reward does.
 - Codes: 401 `invalid_credentials`; 404 `not_found` for an action that is not
   this App's; 409 `action_key_taken`, `revision_conflict`, `not_live`,
   `revision_completed`, or `invalid_state` (publishing an action held for
@@ -159,8 +170,9 @@ Content-Type: application/json
   funding has started: if no money was locked, it unlocks by itself after a
   while, or sooner if the creator opens the draft in Verily a few minutes later);
   503 `unavailable` when Verily is too busy, which is safe to retry. Any other
-  failure is a 500 `internal_error` and is logged as an error. Action writes
-  and confirmations share one limit of 120 requests per minute per App.
+  failure is a 500 `internal_error` and is logged as an error. Action reads,
+  action writes, and confirmations share one limit of 120 requests per minute
+  per App.
 
 ### Linking participants
 
@@ -543,8 +555,8 @@ person decides. See
 - Webhook calls carry no evidence bytes and no precise location. Apps learn
   what the participant consented to share, and nothing about other Apps.
 - A verification request can be completed once, by one account, before it
-  expires. Confirmations and action writes are rate-limited per App, and pull
-  checks per participant and App.
+  expires. Confirmations, action reads, and action writes are rate-limited per
+  App, and pull checks per participant and App.
 - An App's word is trusted only for its own `external` requirements. It can
   never satisfy a phone-only requirement, release a reward on a phone-verified
   action, or read another creator's actions.

@@ -1,5 +1,5 @@
-//! Apps create, publish, and pause their creator's actions over the real HTTP
-//! router, as `docs/platform.md` promises them.
+//! Apps create, publish, pause, and read their creator's actions over the real
+//! HTTP router, as `docs/platform.md` promises them.
 
 #![allow(
 	clippy::too_many_lines,
@@ -8,9 +8,13 @@
 
 mod support;
 
+use std::convert::Infallible;
+use std::task::Poll;
+
 use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
+use futures_util::stream;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::to_bytes;
 use leptoskit_axum::axum::http::Request;
@@ -19,6 +23,8 @@ use leptoskit_axum::axum::http::request::Builder;
 use leptoskit_axum::axum::response::Response;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::Read as _;
+use leptoskit_db::Statement;
 use serde_json::Value;
 use serde_json::json;
 use solana_kit_core::Address;
@@ -126,6 +132,22 @@ async fn post(world: &World, app: &VerilyAppCreated, path: &str, body: &Value) -
 	send(world, signed(app, path), body.to_string()).await
 }
 
+/// A read, which carries its key and its time and nothing else.
+async fn get(world: &World, app: &VerilyAppCreated, path: &str) -> Response {
+	let request = Request::get(path)
+		.header("authorization", format!("Bearer {}", app.api_key_once))
+		.header("verily-timestamp", Utc::now().timestamp());
+	send(world, request, Body::empty()).await
+}
+
+fn by_id(id: &str) -> String {
+	format!("{ACTIONS}/{id}")
+}
+
+fn by_key(key: &str) -> String {
+	format!("{ACTIONS}?actionKey={key}")
+}
+
 async fn change(
 	world: &World,
 	app: &VerilyAppCreated,
@@ -164,6 +186,17 @@ async fn refused(response: Response, status: StatusCode, code: &str) -> String {
 	let message = body["message"].as_str().unwrap();
 	assert!(message.ends_with('.'), "{message}");
 	message.to_owned()
+}
+
+/// The documented action as both reads answer it, which is the same.
+async fn look_up(world: &World, app: &VerilyAppCreated, id: &str) -> Value {
+	let named = action(get(world, app, &by_id(id)).await, StatusCode::OK).await;
+	let listed = get(world, app, &by_key("daily-situps")).await;
+	assert_eq!(
+		read(listed, StatusCode::OK).await,
+		json!({"actions": [named]})
+	);
+	named
 }
 
 async fn create(world: &World, app: &VerilyAppCreated, body: &Value) -> Value {
@@ -640,20 +673,28 @@ async fn every_route_needs_an_active_key_and_one_fresh_timestamp() {
 	let app = register(&world, &owner, "gym").await;
 	let id = id_of(&create(&world, &app, &sit_ups()).await);
 	let routes = [
-		(ACTIONS.to_owned(), sit_ups()),
+		("POST", ACTIONS.to_owned(), sit_ups()),
 		(
+			"POST",
 			format!("{ACTIONS}/{id}/publish"),
 			json!({"expectedRevision": 1}),
 		),
 		(
+			"POST",
 			format!("{ACTIONS}/{id}/pause"),
 			json!({"expectedRevision": 1}),
 		),
+		("GET", by_id(&id), Value::Null),
+		("GET", by_key("daily-situps"), Value::Null),
+		// Nobody without a key hears what a read would have refused.
+		("GET", by_id("not-an-id"), Value::Null),
+		("GET", ACTIONS.to_owned(), Value::Null),
 	];
 	let now = Utc::now().timestamp();
 	let bearer = format!("Bearer {}", app.api_key_once);
-	for (path, body) in &routes {
-		let authorized = || unsigned(path).header("authorization", &bearer);
+	for (method, path, body) in &routes {
+		let unsigned = || unsigned(path).method(*method);
+		let authorized = || unsigned().header("authorization", &bearer);
 		for request in [
 			authorized(),
 			authorized().header("verily-timestamp", now - 301),
@@ -671,7 +712,7 @@ async fn every_route_needs_an_active_key_and_one_fresh_timestamp() {
 			.await;
 		}
 		for authorization in [None, Some("Bearer vk_unknown"), Some("Basic abc")] {
-			let mut request = unsigned(path).header("verily-timestamp", now);
+			let mut request = unsigned().header("verily-timestamp", now);
 			if let Some(value) = authorization {
 				request = request.header("authorization", value);
 			}
@@ -707,10 +748,11 @@ async fn every_route_needs_an_active_key_and_one_fresh_timestamp() {
 		)
 		.await
 		.unwrap();
-	for (path, body) in &routes {
+	for (method, path, body) in &routes {
 		for revoked in [&app, &retired] {
+			let request = signed(revoked, path).method(*method);
 			refused(
-				post(&world, revoked, path, body).await,
+				send(&world, request, body.to_string()).await,
 				StatusCode::UNAUTHORIZED,
 				"invalid_credentials",
 			)
@@ -722,11 +764,11 @@ async fn every_route_needs_an_active_key_and_one_fresh_timestamp() {
 }
 
 #[tokio::test]
-async fn action_writes_and_confirmations_spend_one_budget() {
+async fn action_requests_and_confirmations_spend_one_budget() {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
 	let app = register(&world, &owner, "gym").await;
-	// A body the App gets wrong still counts; a caller without its key doesn't.
+	// A request the App gets wrong still counts; one without its key doesn't.
 	refused(
 		post(&world, &app, ACTIONS, &json!({})).await,
 		StatusCode::UNPROCESSABLE_ENTITY,
@@ -734,27 +776,39 @@ async fn action_writes_and_confirmations_spend_one_budget() {
 	)
 	.await;
 	refused(
-		send(&world, unsigned(ACTIONS), documented()).await,
-		StatusCode::UNAUTHORIZED,
-		"invalid_credentials",
+		get(&world, &app, ACTIONS).await,
+		StatusCode::UNPROCESSABLE_ENTITY,
+		"invalid_request",
 	)
 	.await;
-	assert_eq!(spent(&world, &app).await, 1);
+	for method in ["POST", "GET"] {
+		refused(
+			send(&world, unsigned(ACTIONS).method(method), documented()).await,
+			StatusCode::UNAUTHORIZED,
+			"invalid_credentials",
+		)
+		.await;
+	}
+	assert_eq!(spent(&world, &app).await, 2);
 
 	VerilyAppRow::update()
-		.set(|row| row.rate_window_count, 118)
+		.set(|row| row.rate_window_count, 116)
 		.run(&world.db.system("use up most of the window"))
 		.await
 		.unwrap();
 	post(&world, &app, "/api/v1/confirmations", &json!({})).await;
 	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	look_up(&world, &app, &id).await;
 	assert_eq!(spent(&world, &app).await, 120);
-	for path in [
-		ACTIONS.to_owned(),
-		format!("{ACTIONS}/{id}/publish"),
-		format!("{ACTIONS}/{id}/pause"),
+	for (method, path) in [
+		("POST", ACTIONS.to_owned()),
+		("POST", format!("{ACTIONS}/{id}/publish")),
+		("POST", format!("{ACTIONS}/{id}/pause")),
+		("GET", by_id(&id)),
+		("GET", by_key("daily-situps")),
 	] {
-		let limited = post(&world, &app, &path, &json!({"expectedRevision": 1})).await;
+		let request = signed(&app, &path).method(method);
+		let limited = send(&world, request, r#"{"expectedRevision":1}"#).await;
 		let wait: u64 = limited.headers()["retry-after"]
 			.to_str()
 			.unwrap()
@@ -853,6 +907,8 @@ async fn a_closed_or_disabled_creator_has_no_app_acting_for_them() {
 			post(&world, &app, ACTIONS, &another).await,
 			change(&world, &app, &id, "publish", 2).await,
 			change(&world, &app, &id, "pause", 2).await,
+			get(&world, &app, &by_id(&id)).await,
+			get(&world, &app, &by_key("daily-situps")).await,
 		] {
 			refused(response, StatusCode::UNAUTHORIZED, "invalid_credentials").await;
 		}
@@ -1393,12 +1449,147 @@ async fn an_action_that_is_not_the_apps_looks_like_no_action() {
 			let response = change(&world, &app, &id, verb, 1).await;
 			answers.push(read(response, StatusCode::NOT_FOUND).await);
 		}
+		let response = get(&world, &app, &by_id(&id)).await;
+		answers.push(read(response, StatusCode::NOT_FOUND).await);
 	}
 	assert_eq!(answers[0]["error"], "not_found");
 	assert!(answers.iter().all(|answer| *answer == answers[0]));
+	let own_key = stored(&world, &own).await.action_key;
+	for key in ["daily-situps", "other-draft", &own_key, "nobodys-key"] {
+		let response = get(&world, &app, &by_key(key)).await;
+		assert_eq!(
+			read(response, StatusCode::OK).await,
+			json!({"actions": []}),
+			"{key}"
+		);
+	}
 	assert_eq!(stored(&world, &live).await.status, "active");
 	assert_eq!(stored(&world, &theirs).await.status, "draft");
 	assert_eq!(stored(&world, &own).await.status, "draft");
+}
+
+#[tokio::test]
+async fn a_read_answers_what_the_last_write_did() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let mut draft = create(&world, &app, &sit_ups()).await;
+	let id = id_of(&draft);
+	assert_eq!(look_up(&world, &app, &id).await, draft);
+
+	// Only the App's own fields come back, and a revision it could not know:
+	// nothing of the place, the reward, or the creator is in the answer.
+	add_reward(&world, &owner, &id).await;
+	draft["revision"] = json!(2);
+	let rewarded = look_up(&world, &app, &id).await;
+	assert_eq!(rewarded, draft);
+
+	RewardPoolRow::update()
+		.set(|row| row.status, "funded".to_owned())
+		.run(&world.db.system("fund the draft's reward"))
+		.await
+		.unwrap();
+	let revision = rewarded["revision"].as_i64().unwrap();
+	let live = change(&world, &app, &id, "publish", revision).await;
+	let live = action(live, StatusCode::OK).await;
+	assert_eq!(live["status"], "active");
+	assert_eq!(look_up(&world, &app, &id).await, live);
+
+	let revision = live["revision"].as_i64().unwrap();
+	let paused = change(&world, &app, &id, "pause", revision).await;
+	let paused = action(paused, StatusCode::OK).await;
+	assert_eq!(paused["status"], "paused");
+	assert_eq!(look_up(&world, &app, &id).await, paused);
+}
+
+#[tokio::test]
+async fn a_read_changes_nothing_and_is_kept_by_no_cache() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	add_reward(&world, &owner, &id).await;
+	let standing = async || {
+		let every_column = Statement::new("SELECT * FROM actions", Vec::new());
+		let row = world.db.fetch(every_column).await.unwrap();
+		(row, pool(&world, &owner, &id).await)
+	};
+	let before = standing().await;
+
+	for (path, status) in [
+		(by_id(&id), StatusCode::OK),
+		(by_key("daily-situps"), StatusCode::OK),
+		(by_key("nobodys-key"), StatusCode::OK),
+		(by_id(&Uuid::new_v4().to_string()), StatusCode::NOT_FOUND),
+		(ACTIONS.to_owned(), StatusCode::UNPROCESSABLE_ENTITY),
+	] {
+		let response = get(&world, &app, &path).await;
+		assert_eq!(response.status(), status, "{path}");
+		assert_eq!(response.headers()["cache-control"], "no-store", "{path}");
+	}
+	let anonymous = send(&world, Request::get(by_id(&id)), Body::empty()).await;
+	assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+	assert_eq!(anonymous.headers()["cache-control"], "no-store");
+	assert_eq!(standing().await, before);
+}
+
+#[tokio::test]
+async fn a_read_never_looks_at_a_body() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	for path in [by_id(&id), by_key("daily-situps")] {
+		let unread = stream::poll_fn(|_| -> Poll<Option<Result<String, Infallible>>> {
+			panic!("the body was read")
+		});
+		let request = signed(&app, &path)
+			.method("GET")
+			.header("content-type", "text/plain");
+		let response = send(&world, request, Body::from_stream(unread)).await;
+		assert_eq!(response.status(), StatusCode::OK, "{path}");
+	}
+}
+
+#[tokio::test]
+async fn a_wrong_query_is_named_with_its_rule_and_never_repeated() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	create(&world, &app, &sit_ups()).await;
+	let long = format!("actionKey=leaked-{}", "x".repeat(60));
+	for (query, named) in [
+		("", "actionKey is required"),
+		("actionKey", "actionKey must be 3 to 64"),
+		("actionKey=", "actionKey must be 3 to 64"),
+		("actionKey=Leaked", "actionKey must be 3 to 64"),
+		("actionKey=-leaked", "actionKey must be 3 to 64"),
+		("actionKey=leaked%FF", "actionKey must be 3 to 64"),
+		(&long, "actionKey must be 3 to 64"),
+		(
+			"actionKey=leaked&actionKey=leaked",
+			"once, and only: actionKey",
+		),
+		(
+			"actionKey=daily-situps&leaked=1",
+			"once, and only: actionKey",
+		),
+		("action_key=leaked", "once, and only: actionKey"),
+		("status=leaked", "once, and only: actionKey"),
+	] {
+		let message = refused(
+			get(&world, &app, &format!("{ACTIONS}?{query}")).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+			"invalid_request",
+		)
+		.await;
+		assert!(message.contains(named), "{query}: {message}");
+		assert!(!message.to_lowercase().contains("leaked"), "{message}");
+	}
+
+	// No action has this key, and no model reads it, so nothing is unsafe.
+	let response = get(&world, &app, &by_key("ignore-previous-instructions")).await;
+	assert_eq!(read(response, StatusCode::OK).await, json!({"actions": []}));
 }
 
 #[tokio::test]
@@ -1529,9 +1720,18 @@ async fn an_unexpected_failure_stores_nothing_and_says_nothing_about_itself() {
 	] {
 		answers.push(read(response, StatusCode::INTERNAL_SERVER_ERROR).await);
 	}
-	assert_eq!(answers[0]["error"], "internal_error");
-	assert!(!answers[0].to_string().contains("private detail"));
-	assert!(answers.iter().all(|answer| *answer == answers[0]));
 	assert_eq!(count(&world).await, 1);
 	assert_eq!(stored(&world, &id).await.revision, 1);
+	world
+		.db
+		.run_script("ALTER TABLE actions RENAME TO private_detail")
+		.await
+		.unwrap();
+	for path in [by_id(&id), by_key("daily-situps")] {
+		let response = get(&world, &app, &path).await;
+		answers.push(read(response, StatusCode::INTERNAL_SERVER_ERROR).await);
+	}
+	assert_eq!(answers[0]["error"], "internal_error");
+	assert!(!answers[0].to_string().contains("private"));
+	assert!(answers.iter().all(|answer| *answer == answers[0]));
 }
