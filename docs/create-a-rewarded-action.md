@@ -387,7 +387,7 @@ button that opens the action in the app. To be paid, they link a wallet under
 
 Look at the page as they will: in **Create**, select **View action**.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/action-page-creator.png" alt="The action page as its creator sees it: This is your action with its numbers, the Your reward card, open until 31 January 2027, be within 150 m of the pin, the two proofs, and 2 USDC in escrow with 22 rewards left." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-26-b/action-page-creator.png" alt="The action page as its creator sees it: This is your action with its numbers and the Copy link button, the Your reward card, open until 31 January 2027, be within 150 m of the pin, the two proofs, and 2 USDC in escrow with 22 rewards left." width="390">
 
 Then try it yourself, in the phone app. You can do your own action, unless your
 own App confirms it. It's a real completion, so it uses one of your payouts.
@@ -463,7 +463,7 @@ app says "You can't accept this one. You can still reject it and explain why."
 After you accept, one of Verily's reviewers may still look at the proof before
 it counts.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/appeal.png" alt="An appeal on Climb Arthur's Seat that is waiting for you, with the participant's words, the Your answer field, and the Accept and Reject buttons." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-26-b/appeal.png" alt="An appeal on Climb Arthur's Seat that is waiting for you: the participant's words, what the photo had to show, the photo itself with low cloud above the rooftops of a city, a Reload proof button, a filled-in Your answer field, and the Accept and Reject buttons." width="390">
 
 ## 10. Pause it, end it, and what happens to the money
 
