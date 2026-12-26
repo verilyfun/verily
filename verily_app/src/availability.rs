@@ -57,11 +57,18 @@ pub(crate) fn state(item: &ActionDetail) -> ActionAvailability {
 pub(crate) fn ask_again_in(known: &QueryState<ActionDetail, FnError>) -> Option<Duration> {
 	let item = known.data.as_ref()?;
 	let now = now();
-	let meta = &known.meta;
-	let asked = time(meta.data_updated_at.max(meta.error_updated_at)?);
+	// A question from the future was asked before the clock was set back, so
+	// nobody knows how long ago that was.
+	let asked = [known.meta.data_updated_at, known.meta.error_updated_at]
+		.into_iter()
+		.flatten()
+		.map(time)
+		.filter(|asked| *asked <= now)
+		.max();
 	let being_checked = |mine: &AttemptRow| mine.status == AttemptStatus::Verifying;
 	if item.mine.as_ref().is_some_and(being_checked) {
-		return Some((asked + CHECKING - now).to_std().unwrap_or_default());
+		let next = asked.map_or(now, |asked| asked + CHECKING);
+		return Some((next - now).to_std().unwrap_or_default());
 	}
 	let due = match state(item) {
 		ActionAvailability::NotYetOpen => &item.opens_at,
@@ -71,11 +78,12 @@ pub(crate) fn ask_again_in(known: &QueryState<ActionDetail, FnError>) -> Option<
 		_ => return None,
 	};
 	let due = due.as_deref()?.parse::<Timestamp>().ok()?;
-	let next = match (asked - due).to_std() {
-		// Unless the clock was set back, and the last question is in the future.
-		Ok(late) if asked <= now => asked + late.clamp(SOONEST, LATEST),
-		_ => due,
-	};
+	let next = asked
+		.and_then(|asked| {
+			let late = (asked - due).to_std().ok()?;
+			Some(asked + late.clamp(SOONEST, LATEST))
+		})
+		.unwrap_or(due);
 	Some((next - now).to_std().unwrap_or_default())
 }
 

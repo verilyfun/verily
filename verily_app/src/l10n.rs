@@ -5699,6 +5699,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `You've earned the most this action allows`
 	fn reward_outcome_account_limit(&self) -> &'static str;
+	/// Shown on a verified attempt that won nothing for a reason this version of the app doesn't know.
+	///
+	/// `This attempt didn't win a reward`
+	fn reward_outcome_other(&self) -> &'static str;
 	/// Shown on a verified attempt when no payout was left.
 	///
 	/// `Every reward for this action has been claimed`
@@ -11093,6 +11097,9 @@ impl Messages for En {
 	}
 	fn reward_outcome_account_limit(&self) -> &'static str {
 		"You've earned the most this action allows"
+	}
+	fn reward_outcome_other(&self) -> &'static str {
+		"This attempt didn't win a reward"
 	}
 	fn reward_outcome_pool_empty(&self) -> &'static str {
 		"Every reward for this action has been claimed"

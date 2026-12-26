@@ -124,6 +124,7 @@ pub(crate) fn why(
 			NoReward::AllTaken => l10n.reward_outcome_pool_empty(),
 			NoReward::AccountLimit => l10n.reward_outcome_account_limit(),
 			NoReward::Ended => l10n.reward_outcome_pool_ended(),
+			NoReward::Other => l10n.reward_outcome_other(),
 		}),
 		_ => None,
 	}
@@ -368,6 +369,10 @@ mod tests {
 			),
 			(verified(NoReward::Ended), l10n.reward_outcome_pool_ended()),
 			(
+				verified(NoReward::Other),
+				"This attempt didn't win a reward",
+			),
+			(
 				(
 					AttemptStatus::PendingReview,
 					Some(ProofReason::PayoutReview),
@@ -389,9 +394,13 @@ mod tests {
 
 	/// An older app must still read what a newer server says.
 	#[test]
-	fn a_reason_this_app_does_not_know_is_a_plain_refusal() {
-		let reason: ProofReason = serde_json::from_str("\"from_a_later_server\"").unwrap();
-		assert_eq!(reason, ProofReason::Other);
+	fn a_reason_this_app_does_not_know_still_leaves_the_attempt_readable() {
+		let mut sent = serde_json::to_value(row()).unwrap();
+		sent["reason"] = "from_a_later_server".into();
+		sent["no_reward"] = "from_a_later_server".into();
+		let read: AttemptRow = serde_json::from_value(sent).unwrap();
+		assert_eq!(read.reason, Some(ProofReason::Other));
+		assert_eq!(read.no_reward, Some(NoReward::Other));
 	}
 
 	/// The words behind a rejection never ask for another try, because the

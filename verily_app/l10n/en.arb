@@ -178,6 +178,10 @@
   "@rewardOutcomePoolEnded": {
     "description": "Shown when the escrow's payout period closed before this completion."
   },
+  "rewardOutcomeOther": "This attempt didn't win a reward",
+  "@rewardOutcomeOther": {
+    "description": "Shown on a verified attempt that won nothing for a reason this version of the app doesn't know."
+  },
   "@@x-section-create-editor": "Action editor: authoring, requirements, place picker, venue codes, reward terms, funding.",
   "editorVerifierPromptInvalid": "Describe what to check in 10 to 2,000 characters.",
   "@editorVerifierPromptInvalid": {
