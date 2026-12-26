@@ -7,6 +7,7 @@ use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
+use leptoskit::prelude::Update;
 use leptoskit::prelude::View;
 use leptoskit::query::now_ms;
 
@@ -45,25 +46,74 @@ pub(crate) const fn media_tag(kind: ProofKind) -> Option<&'static str> {
 	}
 }
 
-/// How far the person got with looking at one recording.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Inspection {
-	Idle,
+/// What the player of one recording is doing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Player {
+	#[default]
+	Closed,
 	Loading,
 	/// Only a browser waits for the person to press play.
 	#[cfg_attr(
-		not(all(feature = "web", target_arch = "wasm32")),
+		not(any(test, all(feature = "web", target_arch = "wasm32"))),
 		allow(dead_code, reason = "phones open their own player")
 	)]
 	AwaitingPlay,
-	Viewed(u64),
+	#[cfg_attr(
+		not(any(test, all(feature = "web", target_arch = "wasm32"))),
+		allow(dead_code, reason = "a phone's player is closed when it answers")
+	)]
+	Playing,
 	Failed,
 }
 
+/// How far the person got with looking at one recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Inspection {
+	player: Player,
+	/// Until when their look at it counts, which is as long as its link works.
+	/// It outlasts the player, because a browser keeps only one open.
+	seen_until: Option<u64>,
+}
+
 impl Inspection {
+	/// The link ran out, or the server no longer gives the recording.
+	pub const GONE: Self = Self {
+		player: Player::Failed,
+		seen_until: None,
+	};
+
 	/// Whether they have looked at it through a link that still works.
 	pub fn permits(self, expiry: Option<u64>, now: u64) -> bool {
-		matches!(self, Self::Viewed(until) if Some(until) == expiry && now > 0 && now < until)
+		self.seen_until
+			.is_some_and(|until| Some(until) == expiry && now > 0 && now < until)
+	}
+
+	pub const fn with(self, player: Player) -> Self {
+		Self { player, ..self }
+	}
+
+	/// They looked at it, and closed the player again.
+	pub const fn seen(until: u64) -> Self {
+		Self {
+			player: Player::Closed,
+			seen_until: Some(until),
+		}
+	}
+
+	/// The player couldn't show it. An earlier look still counts, but not one
+	/// at a recording that broke while it played.
+	fn failed(self) -> Self {
+		match self.player {
+			Player::Playing => Self::GONE,
+			_ => self.with(Player::Failed),
+		}
+	}
+}
+
+#[cfg(test)]
+impl From<Player> for Inspection {
+	fn from(player: Player) -> Self {
+		Self::default().with(player)
 	}
 }
 
@@ -84,16 +134,56 @@ pub(crate) fn finish_inspection(
 	until: u64,
 	now: u64,
 ) {
-	if inspection.try_get_untracked() != Some(Inspection::Loading) {
+	let Some(before) = inspection
+		.try_get_untracked()
+		.filter(|state| state.player == Player::Loading)
+	else {
 		return;
-	}
+	};
 	inspection.set(match result {
-		_ if mounted.try_get_untracked() != Some(true) => Inspection::Idle,
-		_ if now == 0 || now >= until => Inspection::Failed,
-		Ok(true) => Inspection::Viewed(until),
-		Ok(false) => Inspection::Idle,
-		Err(_) => Inspection::Failed,
+		_ if mounted.try_get_untracked() != Some(true) => before.with(Player::Closed),
+		_ if now == 0 || now >= until => Inspection::GONE,
+		Ok(true) => Inspection::seen(until),
+		Ok(false) => before.with(Player::Closed),
+		Err(_) => before.failed(),
 	});
+}
+
+/// Takes in what the player inside a browser's page reports.
+#[cfg(any(test, all(feature = "web", target_arch = "wasm32")))]
+pub(crate) fn heard(inspection: RwSignal<Inspection>, event: &str, until: u64) {
+	let Some(before) = inspection
+		.try_get_untracked()
+		.filter(|state| state.player != Player::Failed)
+	else {
+		return;
+	};
+	let now = now_ms();
+	let after = match event {
+		_ if now == 0 || now >= until => Inspection::GONE,
+		"viewed" => Inspection::seen(until).with(Player::Playing),
+		"play" => before.with(Player::AwaitingPlay),
+		"closed" => before.with(Player::Closed),
+		_ => before.failed(),
+	};
+	inspection.set(after);
+	if after.permits(Some(until), now) && !before.permits(Some(until), now) {
+		leptoskit::reactive::Executor::spawn_local(expire(inspection, until));
+	}
+}
+
+/// Ends what a look allows when the link runs out, even if nobody touches the
+/// screen and the player is closed.
+async fn expire(inspection: RwSignal<Inspection>, until: u64) {
+	let left = std::time::Duration::from_millis(until.saturating_sub(now_ms()));
+	// A rejected timer must also close access.
+	let _ = leptoskit::query::try_sleep(left).await;
+	if inspection
+		.try_get_untracked()
+		.is_some_and(|state| state.seen_until == Some(until))
+	{
+		inspection.set(Inspection::GONE);
+	}
 }
 
 /// One private recording and the button that opens it. Nothing is loaded
@@ -116,40 +206,40 @@ pub(crate) fn media_view(
 	{
 		let host = format!("proof-{id}-{until}");
 		let url = url.to_owned();
-		let can_open = move || {
-			inspection.try_get().is_some_and(|state| {
-				state == Inspection::Idle || (mobile && state.permits(Some(until), now_ms()))
-			})
+		let is = move |player| {
+			inspection
+				.try_get()
+				.is_some_and(|state| state.player == player)
 		};
 		view = view
 			.child(chrome::Muted(l10n.review_media_expires()))
-			.child(Show(
-				move || !mobile && inspection.try_get() != Some(Inspection::Failed),
-				{
-					let host = host.clone();
-					move || View().id(host.clone())
-				},
-			))
-			.child(Show(can_open, move || {
+			.child(Show(move || !mobile && !is(Player::Failed), {
 				let host = host.clone();
-				let url = url.clone();
-				chrome::Quiet::builder()
-					.label(l10n.me_link_review())
-					.on_press(move || {
-						if mounted.try_get_untracked() == Some(true) && can_open() {
-							inspection.set(Inspection::Loading);
-							open_media(&host, &url, kind, label, until, inspection, mounted);
-						}
-					})
-					.seed(seed + 5)
-					.build()
+				move || View().id(host.clone())
 			}))
 			.child(Show(
-				move || inspection.try_get() == Some(Inspection::Loading),
+				move || is(Player::Closed),
+				move || {
+					let host = host.clone();
+					let url = url.clone();
+					chrome::Quiet::builder()
+						.label(l10n.me_link_review())
+						.on_press(move || {
+							if mounted.try_get_untracked() == Some(true) && is(Player::Closed) {
+								inspection.update(|state| *state = state.with(Player::Loading));
+								open_media(&host, &url, kind, label, until, inspection, mounted);
+							}
+						})
+						.seed(seed + 5)
+						.build()
+				},
+			))
+			.child(Show(
+				move || is(Player::Loading),
 				move || chrome::Loading(l10n.review_media_loading()),
 			))
 			.child(Show(
-				move || inspection.try_get() == Some(Inspection::Failed),
+				move || is(Player::Failed),
 				move || chrome::Muted(l10n.review_media_unavailable()),
 			));
 	} else {
@@ -177,21 +267,20 @@ fn open_media(
 	let url = url.to_owned();
 	leptoskit::reactive::Executor::spawn_local(async move {
 		if mounted.try_get_untracked() != Some(true)
-			|| inspection.try_get_untracked() != Some(Inspection::Loading)
+			|| inspection
+				.try_get_untracked()
+				.is_none_or(|state| state.player != Player::Loading)
 		{
 			return;
 		}
 		let result = crate::host::inspect_review_media(&url, kind, until).await;
 		drop(url);
 		finish_inspection(inspection, mounted, result, until, now_ms());
-		if inspection.try_get_untracked() == Some(Inspection::Viewed(until)) {
-			// Hide the buttons at expiry even if there are no more user events.
-			let remaining = std::time::Duration::from_millis(until.saturating_sub(now_ms()));
-			// A rejected timer must also close access.
-			let _ = leptoskit::query::try_sleep(remaining).await;
-			if inspection.try_get_untracked() == Some(Inspection::Viewed(until)) {
-				inspection.set(Inspection::Failed);
-			}
+		if inspection
+			.try_get_untracked()
+			.is_some_and(|state| state.permits(Some(until), now_ms()))
+		{
+			expire(inspection, until).await;
 		}
 	});
 }
@@ -210,7 +299,7 @@ fn open_media(
 ) {
 	use wasm_bindgen::prelude::*;
 	let Some(tag) = media_tag(kind) else {
-		inspection.set(Inspection::Failed);
+		inspection.set(Inspection::GONE);
 		return;
 	};
 
@@ -302,19 +391,57 @@ export function inspectProof(id, source, tag, label, lifetime, notify) {
 		) -> Result<(), JsValue>;
 	}
 
-	let notify = Closure::<dyn Fn(String)>::new(move |event: String| {
-		if matches!(inspection.try_get(), None | Some(Inspection::Failed)) {
-			return;
-		}
-		inspection.set(match event.as_str() {
-			"viewed" if now_ms() < until => Inspection::Viewed(until),
-			"play" => Inspection::AwaitingPlay,
-			"closed" => Inspection::Idle,
-			_ => Inspection::Failed,
-		});
-	});
+	let notify =
+		Closure::<dyn Fn(String)>::new(move |event: String| heard(inspection, &event, until));
 	let lifetime = u32::try_from(until.saturating_sub(now_ms()).min(300_000)).unwrap_or_default();
 	if inspect_proof(host, url, tag, label, lifetime, notify.into_js_value()).is_err() {
-		inspection.set(Inspection::Failed);
+		inspection.set(Inspection::GONE);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use leptoskit::reactive::Owner;
+
+	use super::*;
+
+	#[test]
+	fn a_recording_that_was_looked_at_can_be_opened_again() {
+		crate::test_runtime::set_clock(50);
+		let seen = Inspection::seen(100);
+		Owner::new().with(|| {
+			for (before, event, after) in [
+				// A look counts, whatever its player does after that.
+				(seen.with(Player::Playing), "closed", seen),
+				(
+					seen.with(Player::Loading),
+					"play",
+					seen.with(Player::AwaitingPlay),
+				),
+				(seen.with(Player::AwaitingPlay), "closed", seen),
+				(
+					seen.with(Player::Loading),
+					"failed",
+					seen.with(Player::Failed),
+				),
+				// Nobody saw all of one that broke while it played.
+				(seen.with(Player::Playing), "failed", Inspection::GONE),
+				// Without a look, closing or failing gives none.
+				(Player::AwaitingPlay.into(), "closed", Inspection::default()),
+				(Player::Loading.into(), "failed", Inspection::GONE),
+				// What an earlier player says after it failed is too late.
+				(Inspection::GONE, "viewed", Inspection::GONE),
+			] {
+				let inspection = RwSignal::new(before);
+				heard(inspection, event, 100);
+				assert_eq!(inspection.get_untracked(), after, "{before:?} {event}");
+			}
+			// Nothing a player says counts once the link has run out.
+			for event in ["viewed", "play", "closed", "failed"] {
+				let inspection = RwSignal::new(seen.with(Player::Playing));
+				heard(inspection, event, 50);
+				assert_eq!(inspection.get_untracked(), Inspection::GONE, "{event}");
+			}
+		});
 	}
 }
