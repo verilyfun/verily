@@ -836,34 +836,42 @@ async fn a_reviewer_reads_what_was_reported() {
 
 #[tokio::test]
 async fn newer_reports_never_hide_a_decision_from_its_owner() {
-	let scene = Scene::new().await;
-	let case = scene.report(ReportCategory::DangerousActivity).await;
-	scene.review(&scene.staff, &case.id, "held").await.unwrap();
-	let waiting = scene.report(ReportCategory::Violence).await;
-	for index in 0..3 {
-		let who = scene.world.person(&format!("fan{index}@example.com")).await;
-		for count in 0..20 {
-			scene
-				.world
-				.call(
-					&who.identity,
-					ReportContent {
-						target_kind: "action".into(),
-						target_id: scene.action.clone(),
-						category: ReportCategory::Spam,
-						details: format!("{DETAILS} Report {count}."),
-					},
-				)
-				.await
-				.unwrap();
+	for (category, listed, held) in [
+		(ReportCategory::Spam, 52, 2),
+		// Each of these holds the action, and 50 of them are listed.
+		(ReportCategory::Violence, 51, 51),
+	] {
+		let scene = Scene::new().await;
+		let case = scene.report(ReportCategory::DangerousActivity).await;
+		scene.review(&scene.staff, &case.id, "held").await.unwrap();
+		let waiting = scene.report(ReportCategory::Violence).await;
+		for index in 0..3 {
+			let who = scene.world.person(&format!("fan{index}@example.com")).await;
+			for count in 0..20 {
+				scene
+					.world
+					.call(
+						&who.identity,
+						ReportContent {
+							target_kind: "action".into(),
+							target_id: scene.action.clone(),
+							category,
+							details: format!("{DETAILS} Report {count}."),
+						},
+					)
+					.await
+					.unwrap();
+			}
+		}
+		let mine = scene.mine(&scene.creator).await;
+		assert_eq!(mine.len(), listed);
+		assert_eq!(mine[0].id, case.id);
+		assert!(mine[0].can_appeal);
+		assert_eq!(mine.iter().filter(|row| row.held).count(), held);
+		if category == ReportCategory::Spam {
+			assert_eq!(mine[1].id, waiting.id);
 		}
 	}
-	let mine = scene.mine(&scene.creator).await;
-	assert_eq!(mine.len(), 52);
-	let first = mine[..2].iter().map(|row| &row.id).collect::<Vec<_>>();
-	assert!(first.contains(&&case.id) && first.contains(&&waiting.id));
-	assert_eq!(mine.iter().filter(|row| row.can_appeal).count(), 1);
-	assert_eq!(mine.iter().filter(|row| row.held).count(), 2);
 }
 
 #[tokio::test]

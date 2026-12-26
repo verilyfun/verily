@@ -571,9 +571,17 @@ mod tests {
 			held: false,
 			..case("cleared", false)
 		};
-		let ui = deciding(vec![reported, cleared, case("held", true)], Some("river"));
+		let ui = deciding(vec![reported, cleared], None);
 		assert_eq!(ui.find_all(&Finder::text("Safety decisions")).len(), 0);
 		assert_eq!(ui.find_all(&Finder::text("Mural crossing")).len(), 0);
+
+		// Another action's page doesn't show this one's decision either.
+		for (about, shown) in [("river", 0), ("mural", 1)] {
+			let ui = deciding(vec![case("held", true)], Some(about));
+			let reason = Finder::text("Reported for: Dangerous activity");
+			assert_eq!(ui.find_all(&reason).len(), shown, "{about}");
+			assert_eq!(ui.find_all(&button("Appeal")).len(), shown, "{about}");
+		}
 	}
 
 	#[test]
