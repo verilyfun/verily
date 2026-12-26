@@ -10,6 +10,7 @@ use verily_api::ProofCheck;
 use verily_api::ProofKind;
 use verily_api::ProofRule;
 use verily_api::QuickTask;
+use verily_shared::RewardTermsDraft;
 use verily_verification::local_check;
 use verily_verification::model_input;
 
@@ -367,26 +368,36 @@ impl Problems {
 	}
 
 	fn reward(&mut self, draft: &DraftInput) {
+		const MAX_PAYOUTS: i64 = RewardTermsDraft::MAX_PAYOUTS as i64;
+		const MAX_WINS: i64 = RewardTermsDraft::MAX_WINS_PER_ACCOUNT;
+		const MIN_DELAY: i64 = RewardTermsDraft::MIN_REFUND_DELAY_DAYS;
+		const MAX_DELAY: i64 = RewardTermsDraft::MAX_REFUND_DELAY_DAYS;
+		#[allow(clippy::cast_precision_loss, reason = "it's a million USDC")]
+		const MAX_AMOUNT: f64 = (RewardTermsDraft::MAX_AMOUNT_PER_PAYOUT_ATOMS / 1_000_000) as f64;
+
 		let schedule = draft.schedule.clone().unwrap_or_default();
 		self.say(
 			draft
 				.reward_amount
 				.trim()
 				.parse::<f64>()
-				.map_or(true, |amount| !(amount > 0.0 && amount <= 1_000_000.0)),
+				.map_or(true, |amount| !(amount > 0.0 && amount <= MAX_AMOUNT)),
 			"reward_amount must be a positive number such as \"2.5\", with no symbol.",
 		);
 		self.say(
-			!(1..=2048).contains(&schedule.max_payouts),
-			"schedule.max_payouts must be between 1 and 2048.",
+			!(1..=MAX_PAYOUTS).contains(&schedule.max_payouts),
+			format!("schedule.max_payouts must be between 1 and {MAX_PAYOUTS}."),
 		);
 		self.say(
-			!(1..=schedule.max_payouts.min(365)).contains(&schedule.max_wins_per_account),
-			"schedule.max_wins_per_account must be between 1 and max_payouts, and at most 365.",
+			!(1..=schedule.max_payouts.min(MAX_WINS)).contains(&schedule.max_wins_per_account),
+			format!(
+				"schedule.max_wins_per_account must be between 1 and max_payouts, and at most \
+				 {MAX_WINS}."
+			),
 		);
 		self.say(
-			!(3..=30).contains(&schedule.refund_delay_days),
-			"schedule.refund_delay_days must be between 3 and 30.",
+			!(MIN_DELAY..=MAX_DELAY).contains(&schedule.refund_delay_days),
+			format!("schedule.refund_delay_days must be between {MIN_DELAY} and {MAX_DELAY}."),
 		);
 		let now = chrono::Utc::now();
 		self.say(
@@ -399,5 +410,41 @@ impl Problems {
 				}),
 			"schedule.expires_at must be between one hour and one year from now.",
 		);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_reward_outside_its_limits_hears_which_they_are() {
+		let found = |amount: &str, payouts, wins, refund| {
+			let mut draft = DraftInput::blank();
+			draft.reward_amount = amount.into();
+			let schedule = draft.schedule.get_or_insert_default();
+			schedule.max_payouts = payouts;
+			schedule.max_wins_per_account = wins;
+			schedule.refund_delay_days = refund;
+			let ends = chrono::Utc::now() + chrono::Duration::days(30);
+			schedule.expires_at = Some(ends.to_rfc3339());
+			let mut found = Problems::default();
+			found.reward(&draft);
+			found.0
+		};
+		assert_eq!(found("0.000001", 1, 1, 3), [""; 0]);
+		assert_eq!(found("1000000", 2048, 365, 30), [""; 0]);
+
+		let amount = "reward_amount must be a positive number such as \"2.5\", with no symbol.";
+		let payouts = "schedule.max_payouts must be between 1 and 2048.";
+		let wins =
+			"schedule.max_wins_per_account must be between 1 and max_payouts, and at most 365.";
+		let refund = "schedule.refund_delay_days must be between 3 and 30.";
+		assert_eq!(found("0", 0, 0, 2), [amount, payouts, wins, refund]);
+		assert_eq!(
+			found("1000000.1", 2049, 366, 31),
+			[amount, payouts, wins, refund]
+		);
+		assert_eq!(found("2.5", 5, 6, 7), [wins]);
 	}
 }

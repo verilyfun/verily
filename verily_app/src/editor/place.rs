@@ -289,6 +289,12 @@ impl Pin {
 			if let Some(message) = message {
 				fields = fields.child(chrome::Body(message).aria_live(Live::Polite));
 			}
+			if let Status::Failed(fault) = status
+				&& crate::host::HAS_SETTINGS
+				&& fault.needs_settings()
+			{
+				fields = fields.child(chrome::OpenSettings(210));
+			}
 		}
 		fields
 			.child(problems.field(Spot::Latitude, lat, false, move |next| {
