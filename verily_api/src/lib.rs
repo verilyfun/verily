@@ -1724,6 +1724,13 @@ pub struct VerilyAppRow {
 	/// tested. An older server doesn't say, and can't test one.
 	#[serde(default)]
 	pub webhook_signed: bool,
+	/// The version of that secret. Each rotation adds one, and a secret from
+	/// before there were versions is zero. An older server doesn't say.
+	#[serde(default)]
+	pub signing_secret_version: Option<i64>,
+	/// Until when the secret before it signs too, while it does.
+	#[serde(default)]
+	pub previous_secret_until_unix: Option<i64>,
 	pub active: bool,
 	pub key_prefix: String,
 	#[serde(default)]
@@ -1737,6 +1744,17 @@ pub struct VerilyAppKey {
 	pub id: String,
 	pub prefix: String,
 	pub revoked: bool,
+	/// When it was made. An older server doesn't say, and then it doesn't know
+	/// of a last use either.
+	#[serde(default)]
+	pub created_at_unix: Option<i64>,
+	/// When it last authenticated a request, to about a minute. `None` if no
+	/// use is recorded, which says nothing about the time before Verily kept it.
+	#[serde(default)]
+	pub last_used_at_unix: Option<i64>,
+	/// When it was revoked by itself. Revoking its App leaves this empty.
+	#[serde(default)]
+	pub revoked_at_unix: Option<i64>,
 }
 
 /// Created partner app with one-time API key and webhook HMAC secret.

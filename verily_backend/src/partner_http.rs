@@ -20,6 +20,7 @@ use crate::schema::VerilyAppLinkRow;
 use crate::webhook::WebhookKeys;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use chrono::TimeDelta;
 use chrono::Utc;
 use ed25519_dalek::Signer;
 use ed25519_dalek::SigningKey;
@@ -71,6 +72,10 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// How long an App has to answer one call, resolving its host included.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a key's recorded use stands for the ones after it, so that a busy
+/// App's requests don't all write.
+const USE_STANDS_FOR: TimeDelta = TimeDelta::minutes(1);
 
 /// Signs receipts with one Ed25519 key, and publishes it with every retired
 /// key at `/.well-known/jwks.json`, so older receipts keep verifying.
@@ -516,7 +521,50 @@ async fn wait_for_winner(attempt: u32) {
 	}
 }
 
+/// Authenticates a request the first time that Verily looks at it, and records
+/// that its key was used. What becomes of the request doesn't matter for that.
+///
+/// The request doesn't wait for the record, and a failed one is only logged. It
+/// is one statement on a connection of its own, at Postgres's default level, so
+/// it can't make a serializable transaction that read the key lose.
+async fn use_key(
+	db: &Db,
+	reader: &impl Read,
+	headers: &HeaderMap,
+) -> Result<VerilyAppRow, StatusCode> {
+	let (app, key) = authenticate(reader, headers).await?;
+	let now = Utc::now();
+	let before = now - USE_STANDS_FOR;
+	if key.last_used_at.is_none_or(|used| used <= before) {
+		let db = db.clone();
+		tokio::spawn(async move {
+			// Requests that came together all get here. The first one writes.
+			let recorded = VerilyAppKeyRow::update()
+				.filter(|row| {
+					row.id.eq(key.id) & (row.last_used_at.is_null() | row.last_used_at.lte(before))
+				})
+				.set(|row| row.last_used_at, Some(now))
+				.run(&db)
+				.await;
+			if let Err(error) = recorded {
+				tracing::warn!(%error, "the use of an app key was not recorded");
+			}
+		});
+	}
+	Ok(app)
+}
+
+/// Authenticates a request again, in the transaction that answers it, because
+/// its key could have been revoked since [`use_key`].
 async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyAppRow, StatusCode> {
+	let (app, _) = authenticate(db, headers).await?;
+	Ok(app)
+}
+
+async fn authenticate(
+	db: &impl Read,
+	headers: &HeaderMap,
+) -> Result<(VerilyAppRow, VerilyAppKeyRow), StatusCode> {
 	let auth = headers
 		.get("authorization")
 		.and_then(|v| v.to_str().ok())
@@ -546,7 +594,7 @@ async fn authenticate_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyA
 	{
 		return Err(StatusCode::FORBIDDEN);
 	}
-	Ok(app)
+	Ok((app, key))
 }
 
 async fn post_confirmation(
@@ -638,17 +686,18 @@ fn invalid_grant() -> Response {
 
 /// The App whose live key and current clock a request carries, or the answer
 /// that refuses it. A revoked App gets the same answer as a wrong key.
-async fn calling_app(db: &impl Read, headers: &HeaderMap) -> Result<VerilyAppRow, Box<Response>> {
-	let app = authenticate_app(db, headers)
-		.await
-		.map_err(|status| match status {
-			StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => problem(
-				StatusCode::UNAUTHORIZED,
-				"invalid_credentials",
-				"The API key is missing, wrong or revoked.",
-			),
-			status => status.into_response(),
-		})?;
+fn calling_app(
+	authenticated: Result<VerilyAppRow, StatusCode>,
+	headers: &HeaderMap,
+) -> Result<VerilyAppRow, Box<Response>> {
+	let app = authenticated.map_err(|status| match status {
+		StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => problem(
+			StatusCode::UNAUTHORIZED,
+			"invalid_credentials",
+			"The API key is missing, wrong or revoked.",
+		),
+		status => status.into_response(),
+	})?;
 	if !fresh_timestamp(headers) {
 		return Err(Box::new(problem(
 			StatusCode::UNAUTHORIZED,
@@ -664,7 +713,8 @@ async fn post_link_exchange(
 	headers: HeaderMap,
 	body: Result<Json<LinkExchangeBody>, JsonRejection>,
 ) -> Response {
-	let app = match calling_app(&state.db, &headers).await {
+	let authenticated = use_key(&state.db, &state.db, &headers).await;
+	let app = match calling_app(authenticated, &headers) {
 		Ok(app) => app,
 		Err(refused) => return *refused,
 	};

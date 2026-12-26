@@ -29,12 +29,14 @@ use verily_verification::model_input::validate_description;
 use verily_verification::model_input::validate_verification_policy;
 
 use super::HttpState;
+use super::authenticate_app;
 use super::begin;
 use super::calling_app;
 use super::confirmation::MAX_BODY_BYTES;
 use super::confirmation::json_content_type;
 use super::confirmation::payload_too_large;
 use super::confirmation::problem;
+use super::use_key;
 use super::wait_for_winner;
 use crate::events::timestamp;
 use crate::schema::Attempt;
@@ -357,7 +359,7 @@ fn lifetime(fields: &Map<String, Value>) -> Result<Duration, Refusal> {
 
 /// The body an authenticated App sent, or the answer that refuses it.
 async fn receive(db: &Db, headers: &HeaderMap, body: Body) -> Result<Vec<u8>, Box<Response>> {
-	calling_app(db, headers).await?;
+	calling_app(use_key(db, db, headers).await, headers)?;
 	if !json_content_type(headers) {
 		return Err(Box::new(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response()));
 	}
@@ -373,7 +375,7 @@ async fn still_calling(
 	tx: &Tx,
 	headers: &HeaderMap,
 ) -> rpc::Result<Result<VerilyAppRow, Box<Response>>> {
-	match calling_app(tx, headers).await {
+	match calling_app(authenticate_app(tx, headers).await, headers) {
 		Err(refused) if refused.status() == StatusCode::SERVICE_UNAVAILABLE => {
 			Err(rpc::Error::Contended)
 		}

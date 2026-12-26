@@ -1791,9 +1791,9 @@
       }
     }
   },
-  "appsKeyNeverUsed": "Not used yet",
-  "@appsKeyNeverUsed": {
-    "description": "Shown for an App key that has never been used."
+  "appsKeyNoUse": "No use recorded",
+  "@appsKeyNoUse": {
+    "description": "Shown for an App key without a date of its last use. It may be new, or from before Verily kept that date, so this doesn't say that it was never used."
   },
   "appsKeyRevokedOn": "Revoked {date}",
   "@appsKeyRevokedOn": {
@@ -7582,9 +7582,9 @@
   "@appsSecretWarning": {
     "description": "Warning that a signing secret is shown once."
   },
-  "appsSecretOverlap": "Calls are signed with both this secret and the previous one until {date}, so you can switch over without missing any.",
+  "appsSecretOverlap": "The previous one also signs until {date}.",
   "@appsSecretOverlap": {
-    "description": "After a rotation, until when the previous secret keeps signing.",
+    "description": "Under appsSecretVersion after a rotation, until when the previous secret keeps signing.",
     "placeholders": {
       "date": {
         "type": "String"
