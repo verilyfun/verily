@@ -26,3 +26,4 @@
 20261224T180000_payout_signature
 20261224T190000_text_limits
 20261225T020000_funding_open_before
+20261225T220000_reward_chain_look

@@ -107,7 +107,7 @@ pub async fn create_app(
 	let name = name.trim().to_owned();
 	let slug = slug.trim().to_ascii_lowercase();
 	if name.is_empty()
-		|| name.len() > 80
+		|| name.chars().count() > 80
 		|| name.chars().any(unsafe_display_char)
 		|| slug.is_empty()
 		|| slug.len() > 64
@@ -178,7 +178,10 @@ pub async fn update_app(
 		.filter(|r| r.id.eq(row.id) & r.owner_id.eq(row.owner_id) & r.active.eq(true));
 	let changed = if active {
 		row.name = name.trim().to_owned();
-		if row.name.is_empty() || row.name.len() > 80 || row.name.chars().any(unsafe_display_char) {
+		if row.name.is_empty()
+			|| row.name.chars().count() > 80
+			|| row.name.chars().any(unsafe_display_char)
+		{
 			return Err(rpc::Error::invalid("invalidRequest"));
 		}
 		row.webhook_url = webhook_url
