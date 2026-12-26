@@ -41,11 +41,11 @@ pub(super) const EXAMPLE: &str = r#"{
       "recurrence": "once",
       "time_zone": "Europe/London",
       "opens_at": null,
-      "closes_at": null,
+      "closes_at": "ENDS_AT",
       "max_verified_completions": 20,
       "max_payouts": 20,
       "max_wins_per_account": 1,
-      "expires_at": "EXPIRES_AT",
+      "expires_at": "ENDS_AT",
       "refund_delay_days": 3
     }
   }
@@ -108,6 +108,14 @@ year away. `max_payouts` times the amount is what the person will lock up, so sa
 before you propose it. `refund_delay_days` is 3 to 30: the escrow holds unspent money until that \
 long after the reward ends.
 
+An action doesn't stop when its reward does. After the last payout, or after \
+`schedule.expires_at`, people can still do it, but they aren't paid. So set `schedule.closes_at` \
+to the same date as `schedule.expires_at`, and `schedule.max_verified_completions` to \
+`max_payouts`. If you change one of a pair, change the other too. Leave them apart only when the \
+person wants the action to go on without pay. A completion that earns nothing counts as well, for \
+example when someone has already won the most they can, so the action can stop before every \
+payout is used.
+
 Tell the person two things before you propose a reward. Funding it needs Verily on an Android \
 phone with a Solana wallet app, and so does ending it early or taking back what is left. And \
 unspent money doesn't come back by itself: they take it back in Verily once the refund delay is over.";
@@ -146,8 +154,8 @@ pub(super) fn guide() -> Guide {
 		.section(
 			"Example",
 			format!(
-				"Arguments for `propose_new_action`. Replace `EXPIRES_AT` with a date such as \
-				 2027-01-31T18:00:00Z.\n\n```json\n{EXAMPLE}\n```"
+				"Arguments for `propose_new_action`. Replace both `ENDS_AT` with the same date, \
+				 such as 2027-01-31T18:00:00Z.\n\n```json\n{EXAMPLE}\n```"
 			),
 		)
 		.level_instructions(|level: Access| match level {
@@ -175,7 +183,7 @@ pub(super) fn guide() -> Guide {
 mod tests {
 	use verily_shared::RewardTermsDraft;
 
-	use super::REWARD;
+	use super::{EXAMPLE, REWARD};
 
 	#[test]
 	fn the_guide_names_the_refund_delays_that_verily_accepts() {
@@ -185,5 +193,16 @@ mod tests {
 			RewardTermsDraft::MAX_REFUND_DELAY_DAYS
 		);
 		assert!(REWARD.contains(&limits), "{limits}");
+	}
+
+	#[test]
+	fn the_example_stops_when_its_reward_does() {
+		let example: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+		let schedule = &example["draft"]["schedule"];
+		assert_eq!(schedule["closes_at"], schedule["expires_at"]);
+		assert_eq!(
+			schedule["max_verified_completions"],
+			schedule["max_payouts"]
+		);
 	}
 }

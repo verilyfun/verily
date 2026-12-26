@@ -750,7 +750,11 @@ pub struct DraftSchedule {
 	pub recurrence: DraftRecurrence,
 	pub time_zone: String,
 	pub opens_at: Option<String>,
+	/// With a reward, use the date in `expires_at`. The action goes on unpaid
+	/// after the reward ends if this is later or missing.
 	pub closes_at: Option<String>,
+	/// With a reward, use `max_payouts`. The action goes on unpaid after the
+	/// last payout if this is higher or missing.
 	pub max_verified_completions: Option<i64>,
 	pub max_payouts: i64,
 	pub max_wins_per_account: i64,

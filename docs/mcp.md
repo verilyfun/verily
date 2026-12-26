@@ -47,7 +47,10 @@ Tell the agent what you want done, for example:
 > 20 people, until the end of next month.
 
 1. The agent asks for what is missing: the exact place, how someone proves it,
-   how many people can be paid and when it ends.
+   how many people can be paid and when it ends. An action doesn't stop by
+   itself when its reward does. So the agent closes it at the time the payouts
+   end, and after as many completions as there are payouts, unless you want
+   people to go on without pay.
 2. It writes a draft and calls `check_action`. This runs the same rules as the
    app's own editor and saves nothing, so the agent fixes problems before it
    bothers you.

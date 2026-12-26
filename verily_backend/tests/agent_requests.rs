@@ -339,9 +339,9 @@ async fn guide_example(world: &World, person: &Person) -> Value {
 		.nth(1)
 		.and_then(|rest| rest.split("```").next())
 		.unwrap();
-	assert!(example.contains("EXPIRES_AT"));
-	let expires_at = (Utc::now() + Duration::days(30)).to_rfc3339();
-	serde_json::from_str(&example.replace("EXPIRES_AT", &expires_at)).unwrap()
+	assert!(example.contains("ENDS_AT"));
+	let ends_at = (Utc::now() + Duration::days(30)).to_rfc3339();
+	serde_json::from_str(&example.replace("ENDS_AT", &ends_at)).unwrap()
 }
 
 #[tokio::test]
