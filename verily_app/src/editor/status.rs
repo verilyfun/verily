@@ -566,6 +566,16 @@ pub(super) mod tests {
 		screen.press(PUBLISH);
 		assert_eq!(screen.shows(l10n.editor_save_before_publishing()), 1);
 		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
+
+		// Without a reward there is nothing to fund.
+		let mut screen = Screen::editing(rewarded(DraftFunding::Editable));
+		screen.press(PUBLISH);
+		screen.type_title("Film the river");
+		assert_eq!(screen.shows(l10n.editor_fund_first()), 1);
+		let amount = Finder::aria_role(Role::TextBox, l10n.editor_reward_amount_label());
+		screen.ui.enter_text(&amount, "").unwrap();
+		screen.ui.pump();
+		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
 	}
 
 	#[test]
@@ -901,6 +911,75 @@ pub(super) mod tests {
 		screen.press("Publish now");
 		screen.settle();
 		assert_eq!(sent::<PublishAction>().revision, 3);
+	}
+
+	const SAVED: &str = "Draft saved.";
+
+	/// Saves the form as `revision`, once the screen settles.
+	fn save(screen: &mut Screen, revision: i64) {
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision,
+		}));
+		screen.press(SAVE);
+	}
+
+	#[test]
+	fn a_draft_is_called_saved_only_until_the_form_is_edited() {
+		let l10n = L10n::new(&[]);
+		let (text, title) = (Role::TextBox, l10n.editor_title_label());
+		for (role, label, typed) in [
+			(text, title, "Film the river"),
+			// Without a title it couldn't even be saved.
+			(text, title, ""),
+			(text, l10n.editor_proof_title_label(), "The bank"),
+			(text, l10n.editor_max_completions_label(), "20"),
+			(Role::Checkbox, l10n.do_proof_video(), ""),
+			(Role::Button, l10n.editor_daily(), ""),
+		] {
+			let mut screen = Screen::editing(action(DraftStatus::Draft));
+			screen.settle();
+			save(&mut screen, 2);
+			screen.settle();
+			assert_eq!(screen.shows(SAVED), 1, "{label}");
+
+			let field = Finder::aria_role(role, label);
+			if role == text {
+				screen.ui.enter_text(&field, typed).unwrap();
+			} else {
+				screen.ui.tap(&field).unwrap();
+			}
+			screen.ui.pump();
+			assert_eq!(screen.shows(SAVED), 0, "{label} {typed:?}");
+			// The line is read out, so undoing the edit doesn't repeat it.
+			screen.type_title("Photograph the river");
+			assert_eq!(screen.shows(SAVED), 0, "{label} {typed:?}");
+		}
+	}
+
+	#[test]
+	fn what_is_typed_while_a_save_is_on_its_way_is_not_called_saved() {
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		save(&mut screen, 2);
+		screen.type_title("Film the river");
+		screen.settle();
+		let sent = sent::<SaveAction>().draft;
+		assert_eq!(sent.title, "Photograph the river");
+		assert_eq!(screen.shows(SAVED), 0);
+
+		// The next visit goes on with the same form and the same save.
+		screen.navigation.navigate(Route::Create);
+		screen.ui.pump();
+		screen.navigation.navigate(EditAction {
+			action: "river".into(),
+		});
+		screen.ui.pump();
+		save(&mut screen, 3);
+		screen.settle();
+		assert_eq!(screen.shows(SAVED), 1);
+		screen.type_title("Film the river twice");
+		assert_eq!(screen.shows(SAVED), 0);
 	}
 
 	#[test]
