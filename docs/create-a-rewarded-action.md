@@ -50,8 +50,9 @@ A good action passes three tests:
 - **It's safe and legal for anyone who tries it.** You won't be there to stop
   them.
 
-Verily checks the proof for you and doesn't show it to you. Use an action to
-get something done, not to collect photos or recordings.
+Verily checks the proof for you. You only see it when someone appeals a
+rejection. Use an action to get something done, not to collect photos or
+recordings.
 
 The rest of this guide uses one example. A made-up walking club wants people to
 climb Arthur's Seat, a hill in Edinburgh, before the end of January.

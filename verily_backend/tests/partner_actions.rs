@@ -38,6 +38,8 @@ use uuid::Uuid;
 use verily_api::DraftInput;
 use verily_api::DraftSchedule;
 use verily_api::VerilyAppCreated;
+use verily_app::ops::AcceptVerificationRequest;
+use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::ConfirmRewardFunding;
 use verily_app::ops::CreateApp;
 use verily_app::ops::GetDraft;
@@ -53,6 +55,7 @@ use verily_backend::schema::Account;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewModerationCaseRow;
+use verily_backend::schema::VerificationRequestRow;
 use verily_backend::schema::VerilyAppRow;
 use verily_rewards::schema::RewardPoolRow;
 
@@ -1413,6 +1416,41 @@ async fn an_action_held_for_safety_review_cannot_go_live() {
 	action(change(&world, &app, &id, "pause", 1).await, StatusCode::OK).await;
 }
 
+/// The private action that Verily makes when somebody accepts a verification
+/// request of `app`. It belongs to the App's owner.
+async fn behind_a_request(world: &World, owner: &Person, app: &VerilyAppCreated) -> String {
+	let uri = "https://partner.example/done".to_owned();
+	let allow = AddAppRedirectUri {
+		app_id: app.app.id.clone(),
+		uri: uri.clone(),
+	};
+	world.call(&owner.identity, allow).await.unwrap();
+	let ask = json!({
+		"kind": "video",
+		"check": "captureOnly",
+		"shareEvidence": false,
+		"redirectUri": uri,
+		"expiresInSeconds": 600,
+	});
+	let made = post(world, app, "/api/v1/verification-requests", &ask).await;
+	let made = read(made, StatusCode::CREATED).await;
+	let request_id = made["requestId"].as_str().unwrap().to_owned();
+	let row = Id::from_uuid(request_id.parse().unwrap());
+	let person = world.person("asked@example.test").await;
+	world
+		.call(&person.identity, AcceptVerificationRequest { request_id })
+		.await
+		.unwrap();
+	let db = world.db.system("find the action behind a request");
+	let row = VerificationRequestRow::get(&db, row).await.unwrap();
+	let action = row.action_id.unwrap().to_string();
+	assert_eq!(
+		stored(world, &action).await.creator_id,
+		owner.account().uuid()
+	);
+	action
+}
+
 #[tokio::test]
 async fn an_action_that_is_not_the_apps_looks_like_no_action() {
 	let world = world().await;
@@ -1436,11 +1474,13 @@ async fn an_action_that_is_not_the_apps_looks_like_no_action() {
 		.await
 		.unwrap()
 		.id;
+	let asked = behind_a_request(&world, &owner, &app).await;
 	let mut answers = Vec::new();
 	for id in [
 		live.clone(),
 		theirs.clone(),
 		own.clone(),
+		asked.clone(),
 		Uuid::new_v4().to_string(),
 		"not-an-id".into(),
 		"%FF".into(),
@@ -1455,7 +1495,14 @@ async fn an_action_that_is_not_the_apps_looks_like_no_action() {
 	assert_eq!(answers[0]["error"], "not_found");
 	assert!(answers.iter().all(|answer| *answer == answers[0]));
 	let own_key = stored(&world, &own).await.action_key;
-	for key in ["daily-situps", "other-draft", &own_key, "nobodys-key"] {
+	let behind = stored(&world, &asked).await;
+	for key in [
+		"daily-situps",
+		"other-draft",
+		&own_key,
+		&behind.action_key,
+		"nobodys-key",
+	] {
 		let response = get(&world, &app, &by_key(key)).await;
 		assert_eq!(
 			read(response, StatusCode::OK).await,
@@ -1466,6 +1513,7 @@ async fn an_action_that_is_not_the_apps_looks_like_no_action() {
 	assert_eq!(stored(&world, &live).await.status, "active");
 	assert_eq!(stored(&world, &theirs).await.status, "draft");
 	assert_eq!(stored(&world, &own).await.status, "draft");
+	assert_eq!(stored(&world, &asked).await.status, behind.status);
 }
 
 #[tokio::test]
