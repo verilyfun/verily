@@ -4863,6 +4863,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{status, select, open{Open} under_review{Under review} appealed{Appealed} other{Status unavailable}}`
 	fn moderation_case_status(&self, status: &str) -> String;
+	/// Shown when a reviewer's decision wasn't saved, because someone else decided the report or its owner appealed in the meantime.
+	///
+	/// `This report changed while you had it open. Read it again before you decide.`
+	fn moderation_changed(&self) -> &'static str;
 	/// Clears the case without removing the reported item.
 	///
 	/// `Clear case`
@@ -10371,6 +10375,9 @@ impl Messages for En {
 			"appealed" => "Appealed".to_owned(),
 			_ => "Status unavailable".to_owned(),
 		}
+	}
+	fn moderation_changed(&self) -> &'static str {
+		"This report changed while you had it open. Read it again before you decide."
 	}
 	fn moderation_clear_case(&self) -> &'static str {
 		"Clear case"

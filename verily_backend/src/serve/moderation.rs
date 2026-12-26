@@ -968,9 +968,14 @@ fn require_independent(case: &ModerationCaseRow, staff: Id<AuthAccount>) -> rpc:
 /// Nobody decides a case about themselves or one they reported, and an appeal
 /// goes to someone other than whoever made the decision. A decided case
 /// changes only through its owner's appeal.
+///
+/// `seen_status` is the status the reviewer had on screen. An owner can appeal
+/// once, so a decision about the report must not answer an appeal that came in
+/// since.
 pub async fn review_moderation_case(
 	cx: &rpc::MutationCx,
 	case_id: String,
+	seen_status: String,
 	new_status: String,
 	note: String,
 ) -> rpc::Result<ModerationCaseDto> {
@@ -1006,6 +1011,9 @@ pub async fn review_moderation_case(
 			}
 		}
 		_ => return Err(rpc::Error::conflict("alreadyResolved")),
+	}
+	if case.status != seen_status {
+		return Err(rpc::Error::conflict("caseChanged"));
 	}
 	new_status.clone_into(&mut case.status);
 	case.assigned_moderator_id = Some(moderator);

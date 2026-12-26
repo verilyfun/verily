@@ -12,6 +12,9 @@ use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
+use leptoskit::query::MutationScope;
+use leptoskit::query::QueryClient;
+use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
@@ -33,6 +36,13 @@ use crate::theme::Role;
 /// item and the owner's appeal, so nobody decides without seeing them.
 #[component]
 pub(crate) fn CaseCard(case: ModerationCaseRow) -> Element {
+	case_card(case, mutation_scope::<ReviewModerationCase>())
+}
+
+fn case_card(
+	case: ModerationCaseRow,
+	scope: MutationScope<ReviewModerationCase, ModerationCaseRow, FnError>,
+) -> Element {
 	let l10n = use_l10n();
 	let seed = chrome::seed_for(&case.id);
 	let key = format!("moderation.{}", case.id);
@@ -41,18 +51,18 @@ pub(crate) fn CaseCard(case: ModerationCaseRow) -> Element {
 	let feedback = remember(&format!("{key}.feedback"), String::new);
 	let decide = mutation(
 		&format!("{key}.decision"),
-		mutation_scope::<ReviewModerationCase>()
+		scope
 			.with_on_success_async(move |args| async move {
 				feedback.set(l10n.review_saved().to_owned());
-				args.client
-					.invalidate_scope(&query_scope::<ListModerationQueue>())
-					.await;
-				args.client
-					.invalidate_scope(&query_scope::<GetModerationCase>())
-					.await;
+				read_again(&args.client).await;
 			})
-			.with_on_error(move |_| {
-				feedback.set(l10n.review_save_failed().to_owned());
+			.with_on_error_async(move |args| async move {
+				if !matches!(args.error.message(), "caseChanged" | "alreadyResolved") {
+					feedback.set(l10n.review_save_failed().to_owned());
+					return;
+				}
+				feedback.set(l10n.moderation_changed().to_owned());
+				read_again(&args.client).await;
 			}),
 	);
 	let summary = summary(&l10n, &case, seed);
@@ -93,10 +103,12 @@ pub(crate) fn CaseCard(case: ModerationCaseRow) -> Element {
 					View()
 						.class(theme::STACK)
 						.children(detail.data().map(|detail| {
+							let seen = detail.case.status.clone();
 							decision(&detail, note, sent, seed, move |new_status: &str| {
 								if !decide.is_pending() {
 									decide.mutate(ReviewModerationCase {
 										case_id: id.clone(),
+										seen_status: seen.clone(),
 										new_status: new_status.to_owned(),
 										note: note.get(),
 									});
@@ -120,6 +132,16 @@ pub(crate) fn CaseCard(case: ModerationCaseRow) -> Element {
 			move || chrome::Body(feedback.get()).role(AriaRole::Alert),
 		)),
 	)
+}
+
+/// Asks for the queue and for the opened reports again.
+async fn read_again(client: &QueryClient) {
+	client
+		.invalidate_scope(&query_scope::<ListModerationQueue>())
+		.await;
+	client
+		.invalidate_scope(&query_scope::<GetModerationCase>())
+		.await;
 }
 
 /// What the queue already knows: the state, the reason, and the report's words.
@@ -351,6 +373,52 @@ mod tests {
 		for shown in ["Mural crossing", "Cross at the mural.", APPEAL] {
 			assert_eq!(ui.find_all(&Finder::text(shown)).len(), 1, "{shown}");
 		}
+		assert_eq!(ui.find_all(&button(l10n.moderation_lift())).len(), 1);
+	}
+
+	/// The queue's row can be older than the report that was opened from it.
+	#[test]
+	fn a_decision_names_the_state_on_screen_and_says_when_that_is_over() {
+		let l10n = L10n::new(&[]);
+		let mut known = Some(appealed());
+		let row = detail("open", &[]).case;
+		let sent = Arc::new(Mutex::new(Vec::new()));
+		let seen = sent.clone();
+		let scope = MutationScope::new(move |decision: ReviewModerationCase| {
+			seen.lock().unwrap().push(decision);
+			std::future::ready(Err::<ModerationCaseRow, _>(FnError::Server(
+				"caseChanged".into(),
+			)))
+		});
+		let mut ui = tester(move || {
+			if let Some(detail) = known.take() {
+				use_query_client().set_query_data(
+					&query_scope::<GetModerationCase>(),
+					GetModerationCase {
+						case_id: "case".into(),
+					}
+					.into(),
+					detail,
+				);
+			}
+			case_card(row.clone(), scope.clone())
+		});
+		ui.tap(&button(l10n.moderation_open())).unwrap();
+		ui.enter_text(
+			&Finder::aria_role(AriaRole::TextBox, l10n.review_note_label()),
+			"The signal is back.",
+		)
+		.unwrap();
+		ui.tap(&button(l10n.moderation_lift())).unwrap();
+		crate::test_runtime::settle();
+		ui.pump();
+		let sent = sent.lock().unwrap();
+		assert_eq!(sent.len(), 1);
+		assert_eq!(sent[0].seen_status, "appealed");
+		assert_eq!(sent[0].new_status, "cleared");
+		let said = Finder::text(l10n.moderation_changed());
+		assert_eq!(ui.find_all(&said).len(), 1, "{}", ui.tree());
+		// What was written is still there for the next try.
 		assert_eq!(ui.find_all(&button(l10n.moderation_lift())).len(), 1);
 	}
 

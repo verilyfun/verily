@@ -2,6 +2,7 @@
 
 mod support;
 
+use leptoskit_db::Id;
 use support::*;
 use verily_api::ActionAvailability;
 use verily_api::ActionFilter;
@@ -24,6 +25,7 @@ use verily_app::ops::PublishAction;
 use verily_app::ops::ReportContent;
 use verily_app::ops::ReviewModerationCase;
 use verily_app::ops::SaveAction;
+use verily_backend::schema::ModerationCaseRow as StoredCase;
 
 const DETAILS: &str = "The crossing beside the mural has no signal.";
 const REASON: &str = "The council reopened this crossing last week.";
@@ -70,10 +72,26 @@ impl Scene {
 		.unwrap()
 	}
 
+	/// Decides a case as it is now.
 	async fn review(
 		&self,
 		who: &Person,
 		case: &str,
+		status: &str,
+	) -> leptoskit_rpc::Result<ModerationCaseRow> {
+		let system = self.world.db.system("read a case in a test");
+		let now = StoredCase::get(&system, Id::from_uuid(case.parse().unwrap()))
+			.await
+			.unwrap();
+		self.review_seen(who, case, &now.status, status).await
+	}
+
+	/// Decides a case whose status was `seen` when `who` opened it.
+	async fn review_seen(
+		&self,
+		who: &Person,
+		case: &str,
+		seen: &str,
 		status: &str,
 	) -> leptoskit_rpc::Result<ModerationCaseRow> {
 		self.world
@@ -81,6 +99,7 @@ impl Scene {
 				&who.identity,
 				ReviewModerationCase {
 					case_id: case.to_owned(),
+					seen_status: seen.to_owned(),
 					new_status: status.to_owned(),
 					note: "Checked against the street view.".into(),
 				},
@@ -749,6 +768,38 @@ async fn an_appeal_keeps_the_hold_until_someone_else_decides_it() {
 		["reported", "held", "appealed", "cleared"]
 	);
 	assert_eq!(trail[2].note, REASON);
+}
+
+/// The owner can appeal once, so nobody may answer it by accident.
+#[tokio::test]
+async fn a_decision_on_a_report_never_answers_an_appeal_that_came_in_since() {
+	let scene = Scene::new().await;
+	let case = scene.report(ReportCategory::Other).await;
+	// Both reviewers open the report. One decides it, and its owner appeals.
+	scene.review(&scene.staff, &case.id, "held").await.unwrap();
+	assert_conflict(
+		scene
+			.review_seen(&scene.other_staff, &case.id, "open", "cleared")
+			.await,
+		"alreadyResolved",
+	);
+	scene.appeal(&scene.creator, &case.id).await.unwrap();
+	for late in ["cleared", "removed"] {
+		assert_conflict(
+			scene
+				.review_seen(&scene.other_staff, &case.id, "open", late)
+				.await,
+			"caseChanged",
+		);
+	}
+	let detail = scene.detail(&scene.other_staff, &case.id).await;
+	assert_eq!(detail.case.status, "appealed");
+	assert_eq!(detail.audit.len(), 3);
+	let lifted = scene
+		.review_seen(&scene.other_staff, &case.id, "appealed", "cleared")
+		.await
+		.unwrap();
+	assert!(!lifted.held);
 }
 
 #[tokio::test]

@@ -796,6 +796,8 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     reported or one about themselves, and nobody decides one.
   - The owner may appeal a decision once, within seven days. The hold stays
     while they wait, and someone other than the original reviewer decides.
+    A decision only counts for the state the reviewer had on screen, so a late
+    one about the report never answers the appeal.
   - The audit trail is append-only: a trigger rejects UPDATE and DELETE.
 - **Abuse gate** (`verily-abuse-v2`) compares a proof with what came in within
   a day of it, and with every recording ever handed in.
