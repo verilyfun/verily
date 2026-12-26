@@ -479,8 +479,8 @@ pub(super) mod tests {
 	use crate::Route;
 	use crate::editor::schedule::dates::tests as dates;
 	use crate::editor::status::tests::{LOAD, PUBLISH, SAVE, Screen, action};
-	use crate::model::{DraftInput, DraftStatus, VerilyAppRow};
-	use crate::ops::{GetDraft, ListMyApps};
+	use crate::model::{ActionTemplateItem, DraftInput, DraftStatus, VerilyAppRow};
+	use crate::ops::{GetDraft, ListMyApps, ListTemplates};
 
 	const TITLE: &str = "Title";
 	const PLACE: &str = "Where the action happens";
@@ -982,6 +982,71 @@ pub(super) mod tests {
 		enter(&mut screen, PLACE, "Westminster Bridge");
 		assert_eq!(summary(&screen), None);
 		assert_eq!(screen.shows(SAVE_FIRST), 0);
+	}
+
+	#[test]
+	fn a_reminder_to_save_goes_once_nothing_is_left_to_save() {
+		const SAVE_FIRST: &str = "Save your changes before you publish.";
+		let mut screen = Screen::editing(ready());
+		enter(&mut screen, TITLE, "Film the river");
+		screen.press(PUBLISH);
+		enter(&mut screen, PLACE, "");
+		enter(&mut screen, PLACE, "Westminster Bridge");
+		assert_eq!(screen.shows(SAVE_FIRST), 1);
+		enter(&mut screen, TITLE, "Photograph the river");
+		assert_eq!(screen.shows(SAVE_FIRST), 0);
+	}
+
+	#[test]
+	fn what_to_do_with_a_filled_form_stays_while_the_creator_goes_through_it() {
+		const READY: &str = "Draft ready. Check every field before you save.";
+		let mut screen = Screen::open(Route::NewAction);
+		screen.owner.with(|| {
+			use_query_client().set_query_data(
+				&query_scope::<ListTemplates>(),
+				ListTemplates {}.into(),
+				vec![ActionTemplateItem {
+					id: "river".into(),
+					title: "Photograph a river".into(),
+					summary: String::new(),
+					category: "nature".into(),
+					place_name: "Any bridge".into(),
+					radius_meters: 100,
+					proofs: vec![ProofKind::Photo],
+					proof_rules: Vec::new(),
+					motion: None,
+				}],
+			);
+		});
+		screen.press("Or start from a template");
+		screen.press("Photograph a river");
+		assert_eq!(screen.shows(READY), 1);
+		for (label, text) in [(TITLE, ""), (TITLE, "Film a river"), (PLACE, "The Thames")] {
+			enter(&mut screen, label, text);
+			assert_eq!(screen.shows(READY), 1, "{label} {text:?}");
+		}
+	}
+
+	#[test]
+	fn a_short_idea_is_too_short_only_until_it_says_enough() {
+		const TOO_SHORT: &str = "Say a little more: at least 20 characters.";
+		let l10n = L10n::new(&[]);
+		let mut screen = Screen::open(Route::NewAction);
+		screen.press(l10n.editor_prompt_label());
+		screen.press(l10n.editor_prompt_action());
+		assert_eq!(screen.shows(TOO_SHORT), 1);
+		enter(
+			&mut screen,
+			l10n.editor_prompt_label(),
+			"Photograph a river ",
+		);
+		assert_eq!(screen.shows(TOO_SHORT), 1);
+		enter(
+			&mut screen,
+			l10n.editor_prompt_label(),
+			"Photograph a river near you",
+		);
+		assert_eq!(screen.shows(TOO_SHORT), 0);
 	}
 
 	#[test]
