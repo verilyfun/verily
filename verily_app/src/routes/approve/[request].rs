@@ -748,8 +748,8 @@ fn elsewhere(visit: Visit, item: &AgentRequestView, origin: Option<&str>) -> Ele
 		.child(decline_button(step, move || visit.decline()))
 }
 
-/// Where this app is served, so a phone can open the same request.
-fn page_origin() -> Option<String> {
+/// Where this app is served, to make an address that opens on another device.
+pub(crate) fn page_origin() -> Option<String> {
 	#[cfg(all(target_arch = "wasm32", feature = "web"))]
 	{
 		use wasm_bindgen::prelude::wasm_bindgen;
@@ -763,6 +763,10 @@ fn page_origin() -> Option<String> {
 	}
 	#[cfg(not(all(target_arch = "wasm32", feature = "web")))]
 	{
+		#[cfg(test)]
+		if let Some(origin) = crate::partner_test::served_from() {
+			return Some(origin);
+		}
 		crate::native_origin().map(str::to_owned)
 	}
 }

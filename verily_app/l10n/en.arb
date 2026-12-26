@@ -37,6 +37,15 @@
   "@copyFailed": {
     "description": "Shown beside a copy button when the clipboard refused the text."
   },
+  "copyLinkFailed": "That didn't copy. The link is {link}",
+  "@copyLinkFailed": {
+    "description": "Shown beside a button that copies a link when the clipboard refused it. No full stop, because it would look like part of the link.",
+    "placeholders": {
+      "link": {
+        "type": "String"
+      }
+    }
+  },
   "errorNotFound": "It may have been removed.",
   "@errorNotFound": {
     "description": "Shown when an action, App, or link no longer exists."
@@ -1582,6 +1591,10 @@
   "@appsNameTooLong": {
     "description": "Validation message when the App name is too long."
   },
+  "appsNameTaken": "You already have an App with this name.",
+  "@appsNameTaken": {
+    "description": "Shown when the creator already has an active App with the name they typed."
+  },
   "appsWebsiteLabel": "Website (optional)",
   "@appsWebsiteLabel": {
     "description": "Label of the App website field."
@@ -1598,7 +1611,7 @@
   "@appsRegister": {
     "description": "Button that registers a new App."
   },
-  "appsRegisterFailed": "We couldn't register your app. Check if another active app uses that name and try again.",
+  "appsRegisterFailed": "We couldn't register your app. Check its name and your connection, then try again.",
   "@appsRegisterFailed": {
     "description": "Shown when registering an App fails."
   },
@@ -3074,6 +3087,10 @@
   "actionCreatorEdit": "Edit",
   "@actionCreatorEdit": {
     "description": "Opens the action editor."
+  },
+  "actionCreatorCopyLink": "Copy link",
+  "@actionCreatorCopyLink": {
+    "description": "Creator panel: copies the address of the action's page, to send to people."
   },
   "actionCreatorShowVenueCode": "Show venue code",
   "@actionCreatorShowVenueCode": {

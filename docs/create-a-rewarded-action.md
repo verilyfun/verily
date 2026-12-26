@@ -358,10 +358,11 @@ A live action appears on the **Do** tab, which shows up to 50 of the newest ones
 Actions with a pin also appear under **Nearby** for people within 25 km. Don't
 rely on that alone: send the link to people who might want to do it.
 
-To get the link, open the action in a browser and copy the address. It ends in
-`/actions/` and the action's id. The app has no button to copy it yet. People
-need to sign in before they can see the action, and they need the phone app to
-capture proof. To be paid, they link a wallet under **Me** in the Android app.
+To get the link, select **View action** in **Create**, and then **Copy link**
+under **This is your action**. A draft has no such button, because nobody else
+can open it. People need to sign in before they can see the action, and they
+need the phone app to capture proof. To be paid, they link a wallet under **Me**
+in the Android app.
 
 Look at the page as they will: in **Create**, select **View action**.
 
