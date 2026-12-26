@@ -1181,6 +1181,24 @@ pub(crate) async fn send_payouts(cx: &rpc::JobCx) -> rpc::Result<()> {
 	Ok(())
 }
 
+/// Looks at the chain for what creators did with their escrows on their own, so
+/// nobody works for a reward that is over and no draft waits for its creator's
+/// app.
+///
+/// A chain that doesn't answer isn't a failure of the job. The next run goes on
+/// where this one stopped.
+pub async fn run_escrow_watch_sweep(db: &Db, backend: &BackendHandle) -> rpc::Result<()> {
+	let db = &db.system("verily escrow watch");
+	match verily_rewards::store::watch_escrows(db, &backend.0.rewards).await {
+		Ok(_) => Ok(()),
+		Err(RewardsError::Unavailable) => {
+			tracing::warn!("the chain didn't answer, so reward escrows wait for the next look");
+			Ok(())
+		}
+		Err(error) => Err(verily_rewards::ops::into_rpc(error)),
+	}
+}
+
 /// Refreshes due Apple App Attest receipts, so a phone nobody has used for a
 /// while keeps a receipt Apple still accepts. Only receipts that verify are
 /// stored.
@@ -1695,9 +1713,21 @@ pub async fn verily_maintenance_cron(cx: &rpc::JobCx) -> rpc::Result<()> {
 	Ok(())
 }
 
+/// Keeps to its own schedule, so slow maintenance never holds it up. A run that
+/// takes too long stops before the next one starts.
+#[rpc::cron("* * * * *")]
+#[rpc::job(retries = 0, timeout = 50s)]
+pub(crate) async fn watch_reward_escrows(cx: &rpc::JobCx) -> rpc::Result<()> {
+	match cx.state::<BackendHandle>() {
+		Some(backend) => run_escrow_watch_sweep(cx.db(), backend).await,
+		None => Ok(()),
+	}
+}
+
 /// Links `#[rpc::cron]` inventory registrations onto the host process.
 pub fn link_jobs() {
 	let _ = verily_maintenance_cron;
+	let _ = watch_reward_escrows;
 	let _ = line_up_recordings;
 	let _ = start_recheck;
 	let _ = recheck_recordings;

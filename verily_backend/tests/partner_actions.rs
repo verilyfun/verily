@@ -40,6 +40,7 @@ use verily_app::ops::PublishAction;
 use verily_app::ops::RevokeAppKey;
 use verily_app::ops::SaveAction;
 use verily_app::ops::UpdateApp;
+use verily_backend::jobs::run_escrow_watch_sweep;
 use verily_backend::partner_http::router;
 use verily_backend::schema::Account;
 use verily_backend::schema::ActionRow;
@@ -344,6 +345,25 @@ async fn every_optional_field_is_stored_and_answered() {
 }
 
 #[tokio::test]
+async fn text_may_be_as_long_in_every_script() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	// One, three, and four bytes each.
+	for (key, letter) in [("one", "a"), ("three", "腹"), ("four", "𠮷")] {
+		let mut body = sit_ups();
+		body["actionKey"] = json!(key);
+		body["title"] = json!(letter.repeat(120));
+		body["description"] = json!(letter.repeat(1000));
+		let answered = create(&world, &app, &body).await;
+		assert_eq!(answered["title"], body["title"]);
+		let row = stored(&world, &id_of(&answered)).await;
+		assert_eq!(body["title"], row.title);
+		assert_eq!(body["description"], row.description);
+	}
+}
+
+#[tokio::test]
 async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 	const SECRET: &str = "leaked-value";
 	let world = world().await;
@@ -362,15 +382,16 @@ async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 		("title", Value::Null, "title is required"),
 		("title", json!("   "), "title must be 1 to 120"),
 		("title", json!(long(120)), "title must be 1 to 120"),
-		(
-			"title",
-			json!("腹".repeat(54)),
-			"title must be at most 160 bytes",
-		),
+		("title", json!("腹".repeat(121)), "title must be 1 to 120"),
 		("description", json!(""), "description must be 1 to 1000"),
 		(
 			"description",
 			json!(long(1000)),
+			"description must be 1 to 1000",
+		),
+		(
+			"description",
+			json!("腹".repeat(1001)),
 			"description must be 1 to 1000",
 		),
 		(
@@ -1029,6 +1050,16 @@ async fn a_reward_locks_its_draft_and_goes_live_only_once_funded() {
 /// again as soon as the creator's own app has seen that nothing was locked.
 #[tokio::test]
 async fn an_app_updates_a_draft_again_once_its_funding_lapsed() {
+	an_app_updates_a_lapsed_draft(true).await;
+}
+
+/// The creator declined and never came back, so the server looks by itself.
+#[tokio::test]
+async fn an_app_updates_a_lapsed_draft_that_its_creator_never_opened_again() {
+	an_app_updates_a_lapsed_draft(false).await;
+}
+
+async fn an_app_updates_a_lapsed_draft(creator_comes_back: bool) {
 	let world = world().await;
 	let owner = world.person("owner@example.test").await;
 	let app = register(&world, &owner, "gym").await;
@@ -1062,16 +1093,27 @@ async fn an_app_updates_a_draft_again_once_its_funding_lapsed() {
 	assert!(message.contains("open the draft in Verily"), "{message}");
 
 	let terms = pool(&world, &owner, &id).await;
-	world
-		.call(
-			&owner.identity,
-			ConfirmRewardFunding {
-				action_id: id.clone(),
-				funding_signature: String::new(),
-			},
-		)
-		.await
-		.unwrap();
+	if creator_comes_back {
+		world
+			.call(
+				&owner.identity,
+				ConfirmRewardFunding {
+					action_id: id.clone(),
+					funding_signature: String::new(),
+				},
+			)
+			.await
+			.unwrap();
+	} else {
+		RewardPoolRow::update()
+			.set(|row| row.updated_at, Utc::now() - Duration::minutes(5))
+			.run(&world.db.system("let five minutes pass"))
+			.await
+			.unwrap();
+		run_escrow_watch_sweep(&world.db, &world.backend)
+			.await
+			.unwrap();
+	}
 	let updated = action(post(&world, &app, ACTIONS, &body).await, StatusCode::OK).await;
 	assert_eq!(updated["title"], "Morning sit-ups");
 	assert_eq!(updated["status"], "draft");
