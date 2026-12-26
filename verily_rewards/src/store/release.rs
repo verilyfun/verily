@@ -478,8 +478,7 @@ async fn releases(
 	})
 }
 
-/// Reads the escrow and, when it can pay this index, sends the payout.
-///
+/// Why a payout can't be sent now.
 enum Obstacle {
 	/// The gate keeps it back.
 	Kept,
@@ -507,6 +506,8 @@ async fn obstacle(
 	Ok((!accepted || blocks(true)).then_some(Obstacle::Review))
 }
 
+/// Reads the escrow and, when it can pay this index, sends the payout.
+///
 /// An error means that nothing was sent. The payout then waits for the end of
 /// its claim.
 async fn send(
