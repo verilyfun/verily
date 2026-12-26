@@ -1004,18 +1004,19 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 		| Phase::Refused(_)
 		| Phase::Unsent(_) => chrome::Heading(l10n.action_your_proof(), None),
 	};
-	let stop = (phase.get() == Phase::Recording).then(|| {
-		chrome::Primary::builder()
+	let recording_bar = (phase.get() == Phase::Recording).then(|| {
+		let stop = chrome::Primary::builder()
 			.label(l10n.capture_record_stop())
 			.disabled(stop_rec.is_pending())
 			.on_press(stop_recording)
 			.seed(817)
-			.build()
+			.build();
+		RecordingBar(word.clone(), stop)
 	});
-	let (around, top, stop_in_page) = if filming {
-		(Some((top, stop)), None, None)
+	let (beside, top) = if filming {
+		(Some(top), None)
 	} else {
-		(None, Some(top), stop)
+		(None, Some(top))
 	};
 	let page = chrome::Page::builder()
 		.children(
@@ -1033,7 +1034,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 						.filter(|_| !phase.get().can_start())
 						.map(|target| chrome::Title(crate::live::motion_target(target))),
 				)
-				.with(word.map(|word| {
+				.with(word.filter(|_| recording_bar.is_none()).map(|word| {
 					if phase.get().can_review() {
 						chrome::Body(l10n.capture_review_word_check(&word))
 					} else {
@@ -1110,7 +1111,6 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 							chrome::Muted(l10n.capture_minimum_hint(limits.min_seconds.into()))
 						}),
 				)
-				.with(stop_in_page)
 				.with((phase.get() == Phase::PluginMissing).then(|| {
 					chrome::Card(
 						801,
@@ -1377,8 +1377,8 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				})),
 		)
 		.build();
-	match around {
-		Some((beside, stop)) => around_picture(beside, page, stop),
+	match recording_bar {
+		Some(bar) => while_recording(beside, page, bar),
 		None => page,
 	}
 }
@@ -1387,22 +1387,46 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 /// the top right, 42% of the width and 38% of the height inside the safe area
 /// (`CameraViewfinder.kt` and `CameraPreview.swift`). So `beside` stays to its
 /// left, and the `page` scrolls below it. The margin at the bottom is as wide
-/// as the picture's gap at the top. `stop` stays below the page, in reach also
-/// on a small phone or one held sideways.
-fn around_picture(beside: Element, page: Element, stop: Option<Element>) -> Element {
+/// as the picture's gap at the top. A sound has no picture. The `bar` stays
+/// below the page, in reach also on a small phone or one held sideways.
+fn while_recording(beside: Option<Element>, page: Element, bar: Element) -> Element {
 	View()
 		.class(theme::PANE)
-		.child(
+		.children(beside.map(|beside| {
 			View()
 				.class(format!("{} shrink-0 min-h-[38%] pt-3 mb-3", theme::COLUMN))
-				.child(View().class("w-1/2").child(beside)),
-		)
-		.child(page.test_id("capture-below-picture"))
-		.children(stop.map(|stop| {
-			View()
-				.class(format!("{} shrink-0 py-3", theme::COLUMN))
-				.child(stop)
+				.child(View().class("w-1/2").child(beside))
 		}))
+		.child(page.test_id("capture-below-picture"))
+		.child(bar)
+}
+
+/// The word to say and Stop, side by side where there is room. The word only
+/// counts while the phone records, so it never scrolls out of sight then. It
+/// gets most of the row, because Stop can take two lines and a word can't.
+#[component]
+fn RecordingBar(word: Option<String>, stop: Element) -> Element {
+	let l10n = use_l10n();
+	View()
+		.test_id("capture-bar")
+		.class(format!(
+			"{} shrink-0 flex-row flex-wrap items-center gap-2 py-3",
+			theme::COLUMN
+		))
+		.children(word.map(|word| {
+			View()
+				.test_id("capture-word")
+				.class(format!(
+					"grow shrink basis-80 min-w-0 items-center rounded-3xl px-3 py-2 {}",
+					verily_ink::tone_class("bg", Role::Review.wash())
+				))
+				.child(Text(l10n.capture_challenge_say(&word)).class(format!(
+					"{} text-center {}",
+					theme::HEADLINE,
+					theme::ink()
+				)))
+		}))
+		.child(View().class("grow shrink basis-44 min-w-0").child(stop))
 }
 
 /// Says that the phone is recording, and for how long. The camera's picture
@@ -1425,7 +1449,7 @@ fn LivePanel(
 		.child(
 			View()
 				.class(if filming {
-					"w-full px-3 py-6"
+					"w-full px-3 py-4"
 				} else {
 					"relative w-64 min-h-32 justify-center px-8 py-6"
 				})
@@ -3014,18 +3038,60 @@ mod tests {
 			);
 			assert!(line.x >= live.x && line.x + line.width <= live.x + live.width);
 		}
-		// Held sideways there is little room, but Stop never has to be looked for.
-		let stop = Finder::aria_role(AriaRole::Button, "Stop recording");
-		for (width, height) in [(568.0, 320.0), (844.0, 390.0)] {
-			tester.resize(width, height).unwrap();
+	}
+
+	#[test]
+	fn the_word_and_stop_stay_in_sight_while_recording() {
+		let mut video = stored_window(false);
+		video.stored = None;
+		video.kind = ProofKind::Video;
+		video.spoken_word = Some("lighthouse".into());
+		video.movement_kind = Some("squats".into());
+		video.target_repetitions = Some(10);
+		let mut sound = sound_window();
+		sound.spoken_word = Some("lighthouse".into());
+		for (window, picture) in [(video, 0.38), (sound, 0.0)] {
+			let requirement = window.requirement_id.clone();
+			let (mut tester, _) =
+				capture_screen(Phase::Recording, &requirement, Some(window), None);
+			// Held sideways there is little room. The narrow one stands for a
+			// small phone with large text.
+			for (width, height) in [
+				(320.0, 568.0),
+				(568.0, 320.0),
+				(844.0, 390.0),
+				(228.0, 406.0),
+			] {
+				tester.resize(width, height).unwrap();
+				tester.pump();
+				for shown in [
+					Finder::text("Say “lighthouse”"),
+					Finder::aria_role(AriaRole::Button, "Stop recording"),
+				] {
+					let frame = tester.find(&shown).unwrap().frame;
+					let at = format!("{shown:?} at {frame:?} on {width} × {height}");
+					assert!(frame.y >= height * picture, "{at}");
+					assert!(frame.y + frame.height <= height, "{at}");
+					assert!(frame.x >= 0.0 && frame.x + frame.width <= width, "{at}");
+				}
+				let page = tester
+					.find(&Finder::test_id("capture-below-picture"))
+					.unwrap();
+				assert!(page.frame.height >= 72.0, "{:?}", page.frame);
+			}
+			// A small phone held sideways, without its bars. With the largest
+			// text of Android, "hummingbird" is the widest word: 278 dp in the
+			// app's font, and 24 dp for the box around it.
+			tester.resize(555.0, 332.0).unwrap();
 			tester.pump();
-			let frame = tester.find(&stop).unwrap().frame;
-			assert!(frame.y >= 12.0 + height * 0.38, "{frame:?}");
-			assert!(frame.y + frame.height <= height, "{frame:?}");
-			let page = tester
-				.find(&Finder::test_id("capture-below-picture"))
-				.unwrap();
-			assert!(page.frame.height >= 80.0, "{:?}", page.frame);
+			let word = tester.find(&Finder::test_id("capture-word")).unwrap().frame;
+			assert!(word.width >= 278.0 + 24.0, "{word:?}");
+			let stop = tester
+				.find(&Finder::aria_role(AriaRole::Button, "Stop recording"))
+				.unwrap()
+				.frame;
+			assert!(stop.x >= word.x + word.width, "{word:?} {stop:?}");
+			assert!(stop.width >= 176.0, "{stop:?}");
 		}
 	}
 
@@ -3410,11 +3476,6 @@ mod tests {
 		for preview in [Some("acorn"), None] {
 			let tester = recording(Some("anchor"), preview);
 			assert!(tester.find(&Finder::text("Live")).is_ok());
-			assert!(
-				tester
-					.find(&Finder::text("When you record, say this word clearly"))
-					.is_ok()
-			);
 			assert!(
 				tester.find(&Finder::text("Say “anchor”")).is_ok(),
 				"preview {preview:?}: {}",

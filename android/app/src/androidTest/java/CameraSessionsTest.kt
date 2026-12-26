@@ -118,6 +118,17 @@ class CameraSessionsTest {
         }
 
     @Test
+    fun aPhoneWithOneCameraUsesThatOne() {
+        for (wanted in 0..1) {
+            assertEquals(wanted, facingOnThisPhone(wanted) { true })
+            assertEquals(0, facingOnThisPhone(wanted) { it == 0 })
+            assertEquals(1, facingOnThisPhone(wanted) { it == 1 })
+            // Without any camera, binding the one asked for gives the reason.
+            assertEquals(wanted, facingOnThisPhone(wanted) { false })
+        }
+    }
+
+    @Test
     fun longVideosFitTheServersLimitAndShortOnesKeepThePhonesBitRate() {
         assertNull(longVideoBitRate(3, null))
         assertNull(longVideoBitRate(60, 20_000_000))
