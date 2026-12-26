@@ -20,6 +20,7 @@ use verily_shared::Timestamp;
 
 use self::dates::Date;
 use super::budget;
+use super::notice::Notice;
 use super::problems::Issue;
 use super::problems::Problem;
 use super::problems::Problems;
@@ -303,7 +304,7 @@ impl Schedule {
 
 	/// The terms of a reward of `amount`, and what it costs in total. The
 	/// `notice` by the form's buttons says what a tap here changed elsewhere.
-	pub fn reward(self, amount: &str, notice: RwSignal<String>, problems: Problems) -> Element {
+	pub fn reward(self, amount: &str, notice: Notice, problems: Problems) -> Element {
 		let l10n = use_l10n();
 		// Focus goes to the total when the button under it leaves.
 		let total = FocusRequest::new();
@@ -315,7 +316,9 @@ impl Schedule {
 				}
 				self.capacity.set(payouts.to_string());
 				problems.clear(Spot::Capacity);
-				notice.set(l10n.editor_completions_set(payouts));
+				notice.set_while(l10n.editor_completions_set(payouts), move || {
+					positive(&self.capacity.get(), i64::MAX) == Some(payouts)
+				});
 				total.request();
 			};
 			View()
@@ -485,6 +488,35 @@ mod tests {
 		}
 		enter(&mut screen, COMPLETIONS, "");
 		assert_offers(&screen, Some("Stop after 20 completions"), "emptied");
+	}
+
+	#[test]
+	fn what_the_tap_set_is_said_until_that_field_holds_something_else() {
+		const SET: &str = "Most completions set to 20.";
+		for other in ["25", "", "many"] {
+			let mut screen = Screen::editing(DraftInput {
+				schedule: Some(DraftSchedule {
+					max_payouts: 20,
+					..rewarded(DraftFunding::Editable).schedule.unwrap()
+				}),
+				..rewarded(DraftFunding::Editable)
+			});
+			assert_eq!(screen.shows(SET), 0);
+			screen.press("Stop after 20 completions");
+			assert_eq!(screen.shows(SET), 1);
+
+			screen.type_title("Film the river");
+			enter(&mut screen, PAYOUTS, "30");
+			enter(&mut screen, AMOUNT, "3");
+			enter(&mut screen, COMPLETIONS, " 20");
+			assert_eq!(screen.shows(SET), 1, "it still holds 20");
+
+			enter(&mut screen, COMPLETIONS, other);
+			assert_eq!(screen.shows(SET), 0, "{other:?}");
+			// It was read out once, and typing the number isn't the tap.
+			enter(&mut screen, COMPLETIONS, "20");
+			assert_eq!(screen.shows(SET), 0, "{other:?} and back");
+		}
 	}
 
 	#[test]

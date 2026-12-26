@@ -6,6 +6,7 @@
 mod budget;
 mod funding;
 mod notes;
+mod notice;
 mod pin_map;
 mod place;
 mod problems;
@@ -123,7 +124,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	let confirming = remember(&format!("{key}.confirming"), || false);
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
-	let notice = remember(&format!("{key}.notice"), String::new);
+	let notice = notice::Notice::new(&key);
 	// What it said is over with the visit: the action can have changed since.
 	remember_keyed(&key, || notice.set(String::new()));
 	let funding = funding::Funding::new(&key, schedule, notice);
@@ -188,6 +189,9 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		})
 	};
 
+	// Whether the form is what was last saved.
+	let is_saved = move || compose(false).is_ok_and(|form| saved_form.matches(&form));
+
 	// Every answer says where the action stands. It fills the form the first
 	// time, and again with anything new, but never replaces unsaved edits.
 	let answered = existing.data_updated_at();
@@ -196,10 +200,8 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	{
 		synced.set(answered);
 		let shown = revision.get();
-		let unsaved = shown.is_some()
-			&& status.get().is_draft()
-			&& !schedule.locked()
-			&& !compose(false).is_ok_and(|form| saved_form.matches(&form));
+		let unsaved =
+			shown.is_some() && status.get().is_draft() && !schedule.locked() && !is_saved();
 		if unsaved {
 			// It's published, or its funding has started: no save can succeed.
 			if !status::can_edit(&loaded) {
@@ -277,6 +279,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		funding.resume(&action_id);
 	}
 	problems.settle(|| compose(true).err().unwrap_or_default());
+	notice.settle();
 	// A confirmation asks about the form as it is, so it holds still too.
 	let asked_or_published = move || confirming.get() || !status.get().is_draft();
 	let can_change = move || !asked_or_published() && !schedule.locked();
@@ -377,16 +380,13 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 					.saved
 					.set(draft.schedule.map(|terms| (draft.reward_amount, terms)));
 				saved_id.set(Some(args.data.id));
-				notice.set(l10n.editor_saved().to_owned());
+				notice.set_while(l10n.editor_saved(), is_saved);
 				status::refresh(&args.client);
 			}),
 	);
 	// Funding fixes the whole draft, so every edit has to be saved by then.
 	let can_fund = move || {
-		!confirming.get()
-			&& !outdated.get()
-			&& schedule.can_fund(&reward.get())
-			&& compose(false).is_ok_and(|draft| saved_form.matches(&draft))
+		!confirming.get() && !outdated.get() && schedule.can_fund(&reward.get()) && is_saved()
 	};
 	let pause = crate::state::mutation(
 		&format!("{key}.pause"),
@@ -413,6 +413,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		}
 	};
 	let unfunded = move || !reward.get().trim().is_empty() && !schedule.funding.get().was_funded();
+	let ended_unfunded = move || unfunded() && schedule.has_ended();
 	let ask = move || {
 		notice.set(String::new());
 		confirming.set(true);
@@ -520,7 +521,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			match compose(false) {
 				Err(found) if !schedule.locked() => problems.show(found),
 				Ok(draft) if !schedule.locked() && !saved_form.matches(&draft) => {
-					notice.set(l10n.editor_save_before_publishing().to_owned());
+					notice.set_while(l10n.editor_save_before_publishing(), move || !is_saved());
 				}
 				_ if checking => {
 					notice.set(l10n.escrow_checking().to_owned());
@@ -528,16 +529,16 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 				_ if mismatched => {
 					notice.set(l10n.editor_escrow_mismatch().to_owned());
 				}
-				_ if unfunded() && schedule.has_ended() => {
+				_ if ended_unfunded() => {
 					let why = if schedule.locked() {
 						l10n.editor_reward_waiting()
 					} else {
 						l10n.editor_reward_end_passed()
 					};
-					notice.set(why.to_owned());
+					notice.set_while(why, ended_unfunded);
 				}
 				_ if unfunded() => {
-					notice.set(l10n.editor_fund_first().to_owned());
+					notice.set_while(l10n.editor_fund_first(), unfunded);
 					// It may have been funded elsewhere since this was read.
 					existing.refetch();
 				}
@@ -637,16 +638,19 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 												.label(l10n.editor_prompt_action())
 												.disabled(ai_draft.is_pending())
 												.on_press(move || {
-													let p = prompt_text.get();
-													if p.trim().chars().count() < 20 {
-														notice.set(
-															l10n.editor_prompt_too_short()
-																.to_owned(),
+													let too_short = move || {
+														prompt_text.get().trim().chars().count()
+															< 20
+													};
+													if too_short() {
+														notice.set_while(
+															l10n.editor_prompt_too_short(),
+															too_short,
 														);
 														return;
 													}
 													ai_draft.mutate(DraftActionFromPrompt {
-														prompt: p,
+														prompt: prompt_text.get(),
 													});
 												})
 												.seed(199)
@@ -888,7 +892,7 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 								})),
 						),
 				)
-				.with(View().child(problems.line(&notice.get())).child(steps)),
+				.with(View().child(problems.line(&notice.text())).child(steps)),
 		)
 		.build()
 }
