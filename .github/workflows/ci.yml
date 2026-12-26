@@ -151,7 +151,7 @@ jobs:
             -p verily_app \
             --doc --locked
 
-  # The tests that `cargo test` skips: they need PostGIS, and each migrates an
+  # The tests that `cargo test` skips: they need Postgres, and each fills an
   # empty database of its own.
   postgres:
     runs-on: ubuntu-latest

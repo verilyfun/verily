@@ -1090,7 +1090,7 @@ async fn an_app_updates_a_lapsed_draft(creator_comes_back: bool) {
 		"reward_terms_locked",
 	)
 	.await;
-	assert!(message.contains("open the draft in Verily"), "{message}");
+	assert!(message.contains("it unlocks by itself"), "{message}");
 
 	let terms = pool(&world, &owner, &id).await;
 	if creator_comes_back {
