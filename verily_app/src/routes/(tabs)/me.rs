@@ -24,7 +24,6 @@ use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AttemptRow;
-use crate::model::AttemptStatus;
 use crate::model::PayoutRow;
 use crate::model::WalletLink;
 use crate::ops::CanReview;
@@ -299,15 +298,13 @@ fn AttemptTile(navigation: Navigation, row: AttemptRow) -> Element {
 			.child(chrome::Title(name)),
 		None => chrome::Title(name),
 	};
-	let carry_on = open
-		.filter(|_| row.status == AttemptStatus::CollectingEvidence)
-		.map(|open| {
-			chrome::Quiet::builder()
-				.label(l10n.me_attempt_continue())
-				.on_press(open)
-				.seed(seed + 7)
-				.build()
-		});
+	let carry_on = open.filter(|_| row.can_continue).map(|open| {
+		chrome::Quiet::builder()
+			.label(l10n.me_attempt_continue())
+			.on_press(open)
+			.seed(seed + 7)
+			.build()
+	});
 	let started = attempt::dated(row.started_at.as_deref(), &l10n)
 		.map(|date| chrome::Muted(l10n.me_attempt_started(&date)));
 	chrome::Card(
@@ -334,7 +331,7 @@ fn PayoutTile(row: PayoutRow) -> Element {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::model::AppealStatus;
+	use crate::model::{AppealStatus, AttemptStatus};
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::{Owner, provide_context};
@@ -378,6 +375,7 @@ mod tests {
 			started_at: None,
 			reason: None,
 			no_reward: None,
+			can_continue: false,
 		}
 	}
 
@@ -433,6 +431,7 @@ mod tests {
 			let moved = navigation.clone();
 			let row = AttemptRow {
 				status,
+				can_continue: status == AttemptStatus::CollectingEvidence,
 				action_id: Some("the-action".into()),
 				started_at: Some("2026-01-03T09:00:00Z".into()),
 				..row(AppealStatus::Unavailable)
@@ -452,9 +451,30 @@ mod tests {
 	}
 
 	#[test]
+	fn an_unfinished_attempt_that_cannot_go_on_says_so_and_offers_no_way_on() {
+		for (can_continue, says, never) in [
+			(true, "In progress", "Not finished"),
+			(false, "Not finished", "In progress"),
+		] {
+			let shown = tile(AttemptRow {
+				status: AttemptStatus::CollectingEvidence,
+				can_continue,
+				action_id: Some("the-action".into()),
+				..row(AppealStatus::Unavailable)
+			});
+			assert!(shown.tree().contains(says) && !shown.tree().contains(never));
+			let offered = shown.find_all(&button("Carry on")).len();
+			assert_eq!(offered, usize::from(can_continue), "{says}");
+			// Its page says why.
+			assert!(shown.find(&button("Visit the market")).is_ok());
+		}
+	}
+
+	#[test]
 	fn an_attempt_without_a_page_opens_nothing() {
 		let shown = tile(AttemptRow {
 			status: AttemptStatus::CollectingEvidence,
+			can_continue: true,
 			action_title: String::new(),
 			..row(AppealStatus::Unavailable)
 		});

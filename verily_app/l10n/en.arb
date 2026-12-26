@@ -88,6 +88,10 @@
   "@attemptStatusCollectingEvidence": {
     "description": "Attempt status: proof still being gathered."
   },
+  "attemptStatusUnfinished": "Not finished",
+  "@attemptStatusUnfinished": {
+    "description": "An attempt whose proof is still missing and can't be sent any more, or not right now."
+  },
   "attemptStatusVerifying": "Checking your proof",
   "@attemptStatusVerifying": {
     "description": "Attempt status: the proof is being checked."

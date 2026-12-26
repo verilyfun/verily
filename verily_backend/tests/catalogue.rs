@@ -573,6 +573,7 @@ async fn a_participant_reads_the_instructions_and_never_the_checks() {
 			"appeal",
 			"appeal_proof_gone",
 			"appeal_until",
+			"can_continue",
 			"id",
 			"no_reward",
 			"reason",

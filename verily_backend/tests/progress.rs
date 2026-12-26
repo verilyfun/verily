@@ -15,12 +15,14 @@ use verily_api::DraftSchedule;
 use verily_api::PlaceCheck;
 use verily_api::ProofKind;
 use verily_api::ProofReason;
+use verily_api::ReportCategory;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CompleteAttempt;
 use verily_app::ops::GetAction;
 use verily_app::ops::ListMyAttempts;
 use verily_app::ops::PublishAction;
+use verily_app::ops::ReportContent;
 use verily_app::ops::SaveAction;
 use verily_app::ops::SubmitLiveProof;
 use verily_app::ops::SubmitLocationProof;
@@ -138,6 +140,7 @@ async fn the_page_shows_a_persons_own_attempt_and_what_is_already_sent() {
 	assert_eq!(mine.id, attempt);
 	assert_eq!(mine.status, AttemptStatus::CollectingEvidence);
 	assert_eq!(mine.action_id.as_deref(), Some(action.as_str()));
+	assert!(mine.can_continue);
 
 	open_window(&world, &ada, &attempt, photo).await;
 	let proof = SubmitLiveProof {
@@ -154,7 +157,7 @@ async fn the_page_shows_a_persons_own_attempt_and_what_is_already_sent() {
 	assert_eq!(sent(&after), [true, true]);
 	let mine = after.mine.unwrap();
 	assert_eq!(mine.status, AttemptStatus::PendingReview);
-	assert_eq!(mine.reason, None);
+	assert_eq!((mine.reason, mine.can_continue), (None, false));
 	assert_eq!(after.again_at, None, "it can be done once");
 
 	// None of it is anybody else's business, not even its creator's.
@@ -246,4 +249,69 @@ async fn a_daily_action_says_when_it_can_be_done_again() {
 	let last = page(&world, &ada, &action).await;
 	assert_eq!(last.again_at, None);
 	assert!(last.mine.is_some());
+}
+
+/// Whether Me offers to carry on, which has to match what Start does.
+async fn carries_on(world: &World, who: &Person, action_id: &str, attempt_id: &str) -> bool {
+	let listed = world.call(&who.identity, ListMyAttempts {}).await.unwrap();
+	let row = listed.into_iter().find(|row| row.id == attempt_id).unwrap();
+	assert_eq!(row.status, AttemptStatus::CollectingEvidence);
+	let start = BeginAttempt {
+		action_id: action_id.to_owned(),
+	};
+	let answer = world.call(&who.identity, start).await;
+	let same = answer.is_ok_and(|opened| opened.attempt_id == attempt_id);
+	assert_eq!(row.can_continue, same);
+	same
+}
+
+#[tokio::test]
+async fn an_attempt_carries_on_only_while_start_leads_back_to_it() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let action = live(&world, vec![ProofKind::Presence], DraftRecurrence::Daily).await;
+	let attempt = begin(&world, &ada, &action).await;
+	assert!(carries_on(&world, &ada, &action, &attempt).await);
+
+	let sys = world.db.system("change an action in a test");
+	let mut row = ActionRow::query().one(&sys).await.unwrap();
+	let live_status = row.status.clone();
+	row.status = "paused".into();
+	row.save(&sys).await.unwrap();
+	assert!(!carries_on(&world, &ada, &action, &attempt).await);
+	row.status = live_status;
+	row.save(&sys).await.unwrap();
+	assert!(carries_on(&world, &ada, &action, &attempt).await);
+
+	row.closes_at = Some(Utc::now() - Duration::minutes(1));
+	row.save(&sys).await.unwrap();
+	assert!(!carries_on(&world, &ada, &action, &attempt).await);
+	row.closes_at = None;
+	row.save(&sys).await.unwrap();
+
+	// Yesterday's attempt stays unfinished, and Start begins today's.
+	let mut yesterday = verily_backend::schema::Attempt::query()
+		.one(&sys)
+		.await
+		.unwrap();
+	yesterday.period_key = "2026-12-01".into();
+	yesterday.save(&sys).await.unwrap();
+	assert!(!carries_on(&world, &ada, &action, &attempt).await);
+}
+
+#[tokio::test]
+async fn an_attempt_waits_while_its_action_is_held() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let action = live(&world, vec![ProofKind::Presence], DraftRecurrence::Once).await;
+	let attempt = begin(&world, &ada, &action).await;
+	let report = ReportContent {
+		target_kind: "action".into(),
+		target_id: action.clone(),
+		category: ReportCategory::Violence,
+		details: "It sends people onto the railway.".into(),
+	};
+	assert!(world.call(&bea.identity, report).await.unwrap().held);
+	assert!(!carries_on(&world, &ada, &action, &attempt).await);
 }

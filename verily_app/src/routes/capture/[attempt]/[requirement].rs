@@ -2311,6 +2311,7 @@ mod tests {
 				started_at: None,
 				reason: None,
 				no_reward: None,
+				can_continue: false,
 			}],
 		);
 		let answer = move |_: Args<IssueSpokenChallenge>| {
@@ -2378,6 +2379,7 @@ mod tests {
 						started_at: None,
 						reason: None,
 						no_reward: None,
+						can_continue: known == AttemptStatus::CollectingEvidence,
 					}],
 				);
 				client.provide();

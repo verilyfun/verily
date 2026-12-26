@@ -293,17 +293,9 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	if held {
 		availability = ActionAvailability::Held;
 	} else if availability == ActionAvailability::Open
-		&& requirements
-			.iter()
-			.any(|rule| rule.kind == ActionRequirementKind::ExternalApp)
+		&& !can_confirm(cx.db(), &action, &requirements).await?
 	{
-		match confirming_app(cx.db(), &action, &requirements).await {
-			Ok(_) => {}
-			Err(error) if error.message() == "appProofUnavailable" => {
-				availability = ActionAvailability::AppUnavailable;
-			}
-			Err(error) => return Err(error),
-		}
+		availability = ActionAvailability::AppUnavailable;
 	}
 	let uptake = if is_creator {
 		let counts = uptake::counts(cx.db(), viewer, [action.id]).await?;
@@ -351,6 +343,25 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		mine,
 		again_at,
 	})
+}
+
+/// Whether the partner App that has to confirm this action can, if it needs one.
+pub(super) async fn can_confirm(
+	connection: &impl Read,
+	action: &ActionRow,
+	requirements: &[ActionRequirementView],
+) -> rpc::Result<bool> {
+	if !requirements
+		.iter()
+		.any(|rule| rule.kind == ActionRequirementKind::ExternalApp)
+	{
+		return Ok(true);
+	}
+	match confirming_app(connection, action, requirements).await {
+		Ok(_) => Ok(true),
+		Err(error) if error.message() == "appProofUnavailable" => Ok(false),
+		Err(error) => Err(error),
+	}
 }
 
 /// What the action asks for, with what the server already has for `mine`.

@@ -28,7 +28,10 @@ use super::attempts::decision_status;
 use super::attempts::evidence_for;
 use super::attempts::latest_decision;
 use super::attempts::status_of;
+use super::catalogue::can_confirm;
+use super::catalogue::is_open;
 use super::db;
+use super::moderation::is_action_safety_held;
 use super::name;
 use super::requirements;
 use super::review::appeal_ends;
@@ -60,6 +63,16 @@ pub(super) async fn attempt_row(
 		None if ends.is_some_and(|ends| Utc::now() < ends) => AppealStatus::Available,
 		_ => AppealStatus::Unavailable,
 	};
+	let (reason, can_continue) = match action {
+		Some(action) => {
+			let requirements = requirements(action)?;
+			(
+				reason(connection, attempt, &requirements).await?,
+				can_continue(connection, attempt, action, &requirements, Utc::now()).await?,
+			)
+		}
+		None => (None, false),
+	};
 	Ok(AttemptRow {
 		id: attempt.id.to_string(),
 		action_id: action
@@ -74,11 +87,9 @@ pub(super) async fn attempt_row(
 		appeal_proof_gone: appeal == AppealStatus::Pending
 			&& refused_recording_is_gone(connection, attempt).await?,
 		started_at: Some(attempt.started_at.to_rfc3339()),
-		reason: match action {
-			Some(action) => reason(connection, attempt, &requirements(action)?).await?,
-			None => None,
-		},
+		reason,
 		no_reward: no_reward(attempt),
+		can_continue,
 	})
 }
 
@@ -99,6 +110,24 @@ async fn refused_recording_is_gone(connection: &impl Read, attempt: &Attempt) ->
 		}
 	}
 	Ok(false)
+}
+
+/// Whether `begin_attempt` would return this attempt again.
+async fn can_continue(
+	connection: &impl Read,
+	attempt: &Attempt,
+	action: &ActionRow,
+	requirements: &[ActionRequirementView],
+	now: DateTime<Utc>,
+) -> rpc::Result<bool> {
+	if status_of(&attempt.status) != AttemptStatus::CollectingEvidence
+		|| attempt.period_key != period_key(action, now)
+		|| !is_open(action, now)
+		|| is_action_safety_held(connection, &action.id.to_string()).await?
+	{
+		return Ok(false);
+	}
+	can_confirm(connection, action, requirements).await
 }
 
 /// The person's attempt at the action in this period, if they started one.

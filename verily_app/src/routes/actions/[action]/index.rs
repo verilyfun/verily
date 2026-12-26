@@ -947,7 +947,9 @@ mod tests {
 		item.proofs[1].kind = ProofKind::Movement;
 		item.proofs[1].motion = Some(PhoneMotion::Stillness { seconds: 5 });
 		let still = "Hold the phone steady for 5 seconds";
-		let (ui, _) = screen(item);
+		let (mut ui, _) = screen(item);
+		ui.resize(390.0, 844.0).unwrap();
+		ui.pump();
 		assert_eq!(ui.find_all(&Finder::text(still)).len(), 1, "{still}");
 	}
 
@@ -2098,6 +2100,7 @@ mod tests {
 			started_at: Some(OPENS.into()),
 			reason: None,
 			no_reward: None,
+			can_continue: status == AttemptStatus::CollectingEvidence,
 		}
 	}
 

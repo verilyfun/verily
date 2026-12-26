@@ -63,7 +63,13 @@ pub(crate) fn standing(row: &AttemptRow, seed: i64) -> Fragment {
 			chrome::Chip(Role::Review, l10n.attempt_status_pending_review(), seed + 1)
 		}
 		AttemptStatus::CollectingEvidence | AttemptStatus::Verifying => chrome::ProofRow::builder()
-			.text(status_name(row.status))
+			.text(
+				if row.status == AttemptStatus::CollectingEvidence && !row.can_continue {
+					l10n.attempt_status_unfinished()
+				} else {
+					status_name(row.status)
+				},
+			)
 			.outcome(chrome::Outcome::Open)
 			.seed(seed + 1)
 			.build(),
@@ -351,6 +357,7 @@ mod tests {
 			started_at: None,
 			reason: None,
 			no_reward: None,
+			can_continue: false,
 		}
 	}
 

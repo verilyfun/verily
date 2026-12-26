@@ -310,6 +310,10 @@ pub struct AttemptRow {
 	/// Why a verified attempt at a rewarded action won nothing.
 	#[serde(default)]
 	pub no_reward: Option<NoReward>,
+	/// Whether more proof can still be sent, so that Start on the action's page
+	/// leads back to this attempt.
+	#[serde(default)]
+	pub can_continue: bool,
 }
 
 /// Why an attempt's proof wasn't accepted, or waits for a person. What a
