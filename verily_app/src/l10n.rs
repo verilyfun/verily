@@ -1027,7 +1027,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `See the action`
 	fn approve_open_action(&self) -> &'static str;
-	/// Button that opens this request in the app on the same phone.
+	/// Button that opens this request or action in the app on the same phone.
 	///
 	/// `Open the Verily app`
 	fn approve_open_app(&self) -> &'static str;
@@ -4119,6 +4119,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `View action`
 	fn hub_view(&self) -> &'static str;
+	/// Read out for the QR code under liveProofInApp.
+	///
+	/// `Code that opens this on your phone`
+	fn live_proof_code(&self) -> &'static str;
+	/// Takes the place of the button that starts a capture, in a browser or on a computer. Only the phone app can capture proof.
+	///
+	/// `You take the proof live, in the Verily app on your phone.`
+	fn live_proof_in_app(&self) -> &'static str;
 	/// On the audio recorder: the sound is checked on the server after recording.
 	///
 	/// `Verily listens for “{label}” after you finish`
@@ -9840,6 +9848,12 @@ impl Messages for En {
 	}
 	fn hub_view(&self) -> &'static str {
 		"View action"
+	}
+	fn live_proof_code(&self) -> &'static str {
+		"Code that opens this on your phone"
+	}
+	fn live_proof_in_app(&self) -> &'static str {
+		"You take the proof live, in the Verily app on your phone."
 	}
 	fn local_check_after_finish_listen(&self, label: &str) -> String {
 		format!("Verily listens for “{label}” after you finish")

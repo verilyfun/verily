@@ -4085,6 +4085,14 @@
   "@captureDailyLimitBody": {
     "description": "Reassures that the capture was kept and can be sent once there is room."
   },
+  "liveProofInApp": "You take the proof live, in the Verily app on your phone.",
+  "@liveProofInApp": {
+    "description": "Takes the place of the button that starts a capture, in a browser or on a computer. Only the phone app can capture proof."
+  },
+  "liveProofCode": "Code that opens this on your phone",
+  "@liveProofCode": {
+    "description": "Read out for the QR code under liveProofInApp."
+  },
   "captureIntegrityTitle": "This phone couldn't vouch for the capture",
   "@captureIntegrityTitle": {
     "description": "Title when the device could not sign or attest the capture."
@@ -5649,7 +5657,7 @@
   },
   "approveOpenApp": "Open the Verily app",
   "@approveOpenApp": {
-    "description": "Button that opens this request in the app on the same phone."
+    "description": "Button that opens this request or action in the app on the same phone."
   },
   "approveSignIn": "Sign in here instead",
   "@approveSignIn": {
