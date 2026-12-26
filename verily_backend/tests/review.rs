@@ -1426,6 +1426,49 @@ fn plain(sql: &str) -> Statement {
 	Statement::new(sql, Vec::<Value>::new())
 }
 
+/// Somebody sent all of their proof in time, and only the last request got
+/// lost. They can still finish after the action has ended, so a reviewer still
+/// needs the photo.
+#[tokio::test]
+async fn an_attempt_sent_in_time_can_be_finished_after_its_action_has_ended() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	world.grant_reviewer(&rex).await;
+	let (attempt_id, proofs) = begin(&world, &ada, "Westminster").await;
+	for (index, proof) in (1..).zip(&proofs) {
+		let sent = media_type(proof.kind).ok_or(index);
+		send_proof(&world, &ada, &attempt_id, proof, sent).await;
+	}
+	let db = world.db.system("end an action in a test");
+	let now = chrono::Utc::now();
+	let attempt = Attempt::query().one(&db).await.unwrap();
+	let mut action = ActionRow::get(&db, attempt.action_id).await.unwrap();
+	action.status = "completed".to_owned();
+	action.closes_at = Some(now - chrono::Duration::days(1));
+	action.save(&db).await.unwrap();
+	Evidence::update()
+		.filter(|row| row.storage_path.is_not_null())
+		.set(|row| row.submitted_at, now - chrono::Duration::days(8))
+		.run(&db)
+		.await
+		.unwrap();
+
+	let sweep = verily_backend::jobs::run_evidence_retention_sweep_at(&db, &world.backend, now);
+	assert_eq!(sweep.await.unwrap(), 0);
+	let finish = CompleteAttempt { attempt_id };
+	let outcome = world.call(&ada.identity, finish).await.unwrap();
+	assert_eq!(outcome.status, AttemptStatus::PendingReview);
+	for proof in world.call(&rex.identity, ListReviewQueue {}).await.unwrap() {
+		world
+			.call(&rex.identity, review(&proof.id, true, "It is there."))
+			.await
+			.unwrap();
+	}
+	assert_eq!(status(&world, &ada).await, AttemptStatus::Verified);
+}
+
 #[tokio::test]
 async fn a_wallet_first_hold_needs_another_granted_reviewer_and_keeps_its_recipient() {
 	let world = reviewed_world().await;

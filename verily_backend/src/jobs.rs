@@ -1428,9 +1428,9 @@ async fn may_go(
 	match attempt.status.as_str() {
 		"verifying" | "pending_review" => return Ok(false),
 		"collecting_evidence" => {
-			// The person may still send the rest, unless the action is over.
-			let action = ActionRow::get(db, attempt.action_id).await?;
-			if evidence.submitted_at >= longest && !crate::serve::is_over(&action, now) {
+			// The person may still finish it, even after the action has ended:
+			// all of its proof may be here, and only the last request lost.
+			if evidence.submitted_at >= longest {
 				return Ok(false);
 			}
 			return set_aside(db, evidence, now).await;
@@ -1842,10 +1842,11 @@ mod tests {
 		assert_eq!(sweep(8).await, 0);
 	}
 
-	/// Nobody is made to do it again while they can still finish, but a photo
-	/// isn't kept for an attempt that was given up.
+	/// Nobody is made to do it again while they can still finish, which they can
+	/// after the action has ended too. But a photo isn't kept for good for an
+	/// attempt that was given up.
 	#[tokio::test]
-	async fn an_unfinished_attempt_keeps_its_photo_until_it_can_no_longer_end() {
+	async fn an_unfinished_attempt_keeps_its_photo_for_a_month() {
 		let (db, backend, mut action, person) = seeded("abandoned attempts").await;
 		let mut attempt = sent(&db, &action, person, "once").await;
 		attempt.status = "collecting_evidence".into();
@@ -1857,18 +1858,15 @@ mod tests {
 				.unwrap()
 		};
 		assert_eq!(sweep(29).await, 0);
-		action.status = "paused".into();
-		action.save(&db).await.unwrap();
-		assert_eq!(sweep(29).await, 0);
 		assert_eq!(sweep(31).await, 1);
 		assert!(!is_stored(&db, first).await);
 
 		let second = stored(&db, &backend, &attempt, "second").await;
-		action.status = "private".into();
-		action.closes_at = Some(Utc::now() + Duration::hours(1));
+		action.status = "completed".into();
+		action.closes_at = Some(Utc::now());
 		action.save(&db).await.unwrap();
-		assert_eq!(sweep(6).await, 0);
-		assert_eq!(sweep(8).await, 1);
+		assert_eq!(sweep(29).await, 0);
+		assert_eq!(sweep(31).await, 1);
 		assert!(!is_stored(&db, second).await);
 	}
 
