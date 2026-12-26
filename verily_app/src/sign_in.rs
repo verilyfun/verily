@@ -33,6 +33,7 @@ use leptoskit_skribble::SkribblePage;
 use crate::Navigation;
 use crate::Route;
 use crate::chrome;
+use crate::handoff;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::routes::r::request::valid_id;
@@ -272,6 +273,22 @@ fn purpose(route: &Route, l10n: &L10n) -> Option<&'static str> {
 	})
 }
 
+/// The way to a shared link's page in the app, where the person is probably
+/// signed in already. Nobody knows yet who they are, so it says nothing about
+/// the page.
+fn in_app(route: &Route) -> Option<Element> {
+	let shared = match route {
+		Route::Action(page) => valid_id(&page.action),
+		Route::VerifyRequest(request) => request.valid(),
+		_ => false,
+	};
+	if shared {
+		handoff::offer_app(route)
+	} else {
+		None
+	}
+}
+
 fn form(navigation: Option<&Navigation>) -> Element {
 	let l10n = use_l10n();
 	let step = remember("sign_in.step", || Step::Email);
@@ -479,6 +496,9 @@ fn form(navigation: Option<&Navigation>) -> Element {
 					}
 				})
 		});
+	let in_app = navigation
+		.filter(|_| current == Step::Email)
+		.and_then(|nav| in_app(&nav.current()));
 	let google = leptoskit::auth::client::use_providers()
 		.data()
 		.and_then(|list| list.into_iter().find(|p| p.id == "google"));
@@ -519,6 +539,7 @@ fn form(navigation: Option<&Navigation>) -> Element {
 							.children(back)
 							.child(verily_ink::lockup(48.0, Some(l10n.app_title()))),
 					)
+					.children(in_app)
 					.child(chrome::Card(
 						317,
 						Fragment::new().with(form).with(google_button),
@@ -547,6 +568,8 @@ mod tests {
 	use leptoskit_testing::WidgetTester;
 
 	use super::*;
+	use crate::handoff::Device;
+	use crate::partner_test::went_to;
 
 	fn signed_out(
 		nav: Navigation,
@@ -621,6 +644,96 @@ mod tests {
 			// The next step is about the code.
 			let ui = signed_out(nav, Step::Code, send_code());
 			ui.find(&Finder::text("Sign in to Verily")).unwrap();
+		}
+	}
+
+	const OPEN_APP: &str = "Open the Verily app";
+
+	#[test]
+	fn a_phones_browser_offers_the_app_above_the_form() {
+		let _browser = handoff::on(Device::Browser);
+		for (path, link) in [
+			("/actions/river", "verily://actions/river"),
+			("/r/req_99?return_to=//elsewhere.test", "verily://r/req_99"),
+		] {
+			let nav = Navigation::new(crate::initial_route(path));
+			let here = nav.current();
+			let mut ui = signed_out(nav.clone(), Step::Email, send_code());
+			ui.find(&Finder::text(
+				"Have the Verily app on this phone? Open this page there.",
+			))
+			.unwrap();
+			let way = ui.find(&button(OPEN_APP)).unwrap().frame;
+			let address = Finder::aria_role(Role::TextBox, "Email");
+			assert!(way.height >= 44.0);
+			assert!(way.y + way.height <= ui.find(&address).unwrap().frame.y);
+			ui.tap(&button(OPEN_APP)).unwrap();
+			assert_eq!(went_to().as_deref(), Some(link));
+
+			// Without the app they stay here, and the form is as it was.
+			assert_eq!(nav.current(), here);
+			ui.enter_text(&address, "reader@example.test").unwrap();
+			let send = ui.find(&button("Email me a code")).unwrap();
+			assert_eq!(send.props.enabled, Some(true));
+			// The form's own button stays the only filled one.
+			let way = ui.find(&button(OPEN_APP)).unwrap();
+			assert_ne!(way.props.background, send.props.background);
+		}
+	}
+
+	#[test]
+	fn only_a_link_that_opens_in_the_app_is_offered_there() {
+		let offered = |device, route: &Route, step, width| {
+			let _device = handoff::on(device);
+			let mut ui = signed_out(Navigation::new(route.clone()), step, send_code());
+			ui.resize(width, 900.0).unwrap();
+			ui.pump();
+			let submit = match step {
+				Step::Email => "Email me a code",
+				Step::Code | Step::SecondFactor => "Sign in",
+			};
+			ui.find(&button(submit)).unwrap();
+			ui.find(&button(OPEN_APP)).is_ok()
+		};
+		let shared = [
+			crate::initial_route("/actions/river"),
+			crate::initial_route("/r/req_99"),
+		];
+		for route in &shared {
+			assert!(offered(Device::Browser, route, Step::Email, 390.0));
+			assert!(!offered(Device::Browser, route, Step::Email, 1200.0));
+			assert!(!offered(Device::Browser, route, Step::Code, 390.0));
+			assert!(!offered(Device::Browser, route, Step::SecondFactor, 390.0));
+			assert!(!offered(Device::Phone, route, Step::Email, 390.0));
+			assert!(!offered(Device::Desktop, route, Step::Email, 390.0));
+		}
+		for path in [
+			"/do",
+			"/sign-in",
+			"/settings",
+			"/capture/walk/photo",
+			"/create",
+			"/actions/new",
+			"/actions/river/edit",
+			"/me",
+			"/apps/hiker",
+			"/link",
+		] {
+			let route = crate::initial_route(path);
+			assert!(
+				!offered(Device::Browser, &route, Step::Email, 390.0),
+				"{path}"
+			);
+		}
+		for id in ["../outside", "id?next=x", "//elsewhere.test", ""] {
+			let action = crate::Action { action: id.into() };
+			let request = crate::VerifyRequest { request: id.into() };
+			for route in [action.into(), request.into()] {
+				assert!(
+					!offered(Device::Browser, &route, Step::Email, 390.0),
+					"{id}"
+				);
+			}
 		}
 	}
 
