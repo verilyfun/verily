@@ -1787,6 +1787,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Not accepted`
 	fn attempt_status_rejected(&self) -> &'static str;
+	/// An attempt whose proof is still missing and can't be sent any more, or not right now.
+	///
+	/// `Not finished`
+	fn attempt_status_unfinished(&self) -> &'static str;
 	/// Attempt status: the proof passed.
 	///
 	/// `Verified`
@@ -7821,6 +7825,9 @@ impl Messages for En {
 	}
 	fn attempt_status_rejected(&self) -> &'static str {
 		"Not accepted"
+	}
+	fn attempt_status_unfinished(&self) -> &'static str {
+		"Not finished"
 	}
 	fn attempt_status_verified(&self) -> &'static str {
 		"Verified"
