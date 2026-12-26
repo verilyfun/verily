@@ -14,7 +14,9 @@ use crate::schema::Reviewer;
 ///
 /// Almost every column is private: evidence originals stay off public feeds.
 /// The participant reads and adds proof for their own attempt; a Verily
-/// reviewer reads proof on someone else's. Nobody changes a row once written.
+/// reviewer reads proof on someone else's. Nobody changes a row once written,
+/// except that the retention sweep forgets where a deleted file was, and sets
+/// aside the proof of an unfinished attempt.
 #[table(
 	name = "evidence",
 	index(attempt_id),
@@ -81,4 +83,21 @@ pub struct Evidence {
 	pub captured_at: Timestamp,
 	#[db(created_at)]
 	pub submitted_at: Timestamp,
+}
+
+/// Between a requirement's key and the second its proof was set aside. A
+/// requirement's own key is a UUID, so it never has one.
+const SET_ASIDE: char = '~';
+
+impl Evidence {
+	/// Whether this proof no longer counts for its attempt: the person took too
+	/// long to finish, so its file was deleted and they are asked for it again.
+	pub(crate) fn is_set_aside(&self) -> bool {
+		self.requirement_key.contains(SET_ASIDE)
+	}
+
+	/// The key this proof gets once it is set aside.
+	pub(crate) fn set_aside_key(&self, now: Timestamp) -> String {
+		format!("{}{SET_ASIDE}{}", self.requirement_key, now.timestamp())
+	}
 }

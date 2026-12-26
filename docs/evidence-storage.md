@@ -100,7 +100,24 @@ URL expires, until retention removes it.
 
 ## Retention
 
-Evidence is kept for 7 days; an open appeal extends it to at most 30 days.
+Evidence is kept for 7 days. After that it stays only while somebody still
+needs it:
+
+- until a check or a reviewer has decided;
+- while a large payout waits for a reviewer;
+- for a week after the proof was refused, however late that was, so that the
+  person can appeal;
+- for at most 30 days after an appeal was opened. Nobody can accept the appeal
+  after that, only turn it down;
+- for at most 30 days while the attempt is unfinished. That holds after the
+  action has ended too, because somebody who sent all of their proof in time can
+  still finish then.
+
+When the file of an unfinished attempt goes, the person is asked for that proof
+again. Otherwise they could finish the attempt with the rest, and no reviewer
+could decide it. The old proof's row stays, under a key of its own, with its
+digest and decisions.
+
 `verily_backend::jobs` sweeps evidence, and recordings that never became proof,
 in bounded batches via `rpc::cron`. A recording's row goes only after every
 stored version of it is deleted, so a storage failure, or a list of versions
