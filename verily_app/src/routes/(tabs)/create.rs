@@ -317,7 +317,10 @@ fn draft_card(
 			chrome::Body(refusal(error.message(), &l10n).unwrap_or(l10n.error_generic()))
 				.role(AriaRole::Alert)
 		});
-	let status = availability::standing(state(&row), row.opens_at_unix, &l10n);
+	let status = match state(&row) {
+		ActionAvailability::AppUnavailable => l10n.hub_status_app_unavailable().to_owned(),
+		state => availability::standing(state, row.opens_at_unix, &l10n),
+	};
 	let reward = row.rewarded.then(|| {
 		if row.funded {
 			chrome::Chip(Role::Reward, l10n.editor_reward_status_funded(), seed + 4)
@@ -586,7 +589,7 @@ mod tests {
 				true,
 				false,
 				AppUnavailable,
-				"This action can't be started right now.",
+				"Its App can't confirm it",
 				PAUSE,
 			),
 		] {

@@ -29,6 +29,7 @@ use support::assert_forbidden;
 use support::assert_invalid;
 use support::assert_not_found;
 use support::assert_unauthorized;
+use support::save_draft;
 use support::world;
 use tokio::task::JoinSet;
 use tower::ServiceExt as _;
@@ -36,6 +37,8 @@ use verily_api::ActionAvailability;
 use verily_api::AppProofPhase;
 use verily_api::AttemptOpened;
 use verily_api::AttemptStatus;
+use verily_api::DraftInput;
+use verily_api::DraftRow;
 use verily_api::ProofKind;
 use verily_api::ProofMeasurement;
 use verily_api::VerilyAppConfirmation;
@@ -52,8 +55,11 @@ use verily_app::ops::DescribeAppLink;
 use verily_app::ops::GetAction;
 use verily_app::ops::ListAppConfirmations;
 use verily_app::ops::ListAppDeliveries;
+use verily_app::ops::ListMyActions;
 use verily_app::ops::ListMyApps;
 use verily_app::ops::ListReviewQueue;
+use verily_app::ops::PauseAction;
+use verily_app::ops::PublishAction;
 use verily_app::ops::RemoveAppRedirectUri;
 use verily_app::ops::RequestAppVerification;
 use verily_app::ops::ReviewAttempt;
@@ -70,6 +76,7 @@ use verily_backend::schema::EvidenceDecision;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewAttempt;
 use verily_backend::schema::NewEvidence;
+use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::NewVerilyAppConfirmationReceiptRow;
 use verily_backend::schema::NewVerilyAppConfirmationRow;
 use verily_backend::schema::NewVerilyAppLinkRow;
@@ -1640,6 +1647,12 @@ async fn an_action_says_when_its_app_cannot_confirm_it() {
 			};
 			let started = world.call(&walker.identity, start).await;
 			assert_eq!(started.is_ok(), expected == Open, "{started:?}");
+			// Nor can they go on with what they started while it was open.
+			let read = GetAction {
+				action_id: action.clone(),
+			};
+			let page = world.call(&walker.identity, read).await.unwrap();
+			assert_eq!(page.mine.unwrap().can_continue, expected == Open);
 		}
 		// Nobody can start a draft anyway, and that is the first thing to change.
 		assert_eq!(availability(&owner, &unpublished).await, Draft);
@@ -1669,13 +1682,54 @@ async fn an_action_says_when_its_app_is_gone() {
 			Some(ActionAvailability::AppUnavailable)
 		);
 	}
+	let stands = listed(&world, &owner, &action).await;
+	assert_eq!(stands, ActionAvailability::AppUnavailable);
 	let start = BeginAttempt { action_id: action };
 	let refused = world.call(&walker.identity, start).await.unwrap_err();
 	assert!(matches!(refused, leptoskit_rpc::Error::NotFound(_)));
 	assert_eq!(refused.message(), "appProofUnavailable");
 }
 
-/// Without an answer about the App, the page mustn't promise that it's open.
+/// The page and the list never trust more than starting does: only an App of the
+/// action's own creator, named by a rule that starting accepts.
+#[tokio::test]
+async fn an_action_needs_its_creators_own_app_and_a_rule_that_works() {
+	use ActionAvailability::{AppUnavailable, Open};
+
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let other = world.person("other@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action_id = publish(&world, &app).await;
+	let system = world.db.system("change an App and a rule in a test");
+	let app_id = Id::from_uuid(app.app.id.parse().unwrap());
+	let id = Id::<ActionRow>::from_uuid(action_id.parse().unwrap());
+	for (app_owner, required, stands) in [
+		(&other, true, AppUnavailable),
+		(&owner, false, AppUnavailable),
+		(&owner, true, Open),
+	] {
+		let mut row = VerilyAppRow::get(&system, app_id).await.unwrap();
+		row.owner_id = app_owner.account();
+		row.save(&system).await.unwrap();
+		let mut row = ActionRow::get(&system, id).await.unwrap();
+		let mut rules: Value = serde_json::from_str(&row.requirements_json).unwrap();
+		rules[0]["draft"]["isRequired"] = json!(required);
+		row.requirements_json = rules.to_string();
+		row.save(&system).await.unwrap();
+
+		assert_eq!(listed(&world, &owner, &action_id).await, stands);
+		let start = BeginAttempt {
+			action_id: action_id.clone(),
+		};
+		let started = world.call(&walker.identity, start).await;
+		assert_eq!(started.is_ok(), stands == Open, "{started:?}");
+	}
+}
+
+/// Without an answer about the App, neither the page nor the list may promise
+/// that it's open. Nobody asks about Apps for actions without one.
 #[tokio::test]
 async fn an_app_check_that_fails_is_an_error() {
 	let world = world().await;
@@ -1683,6 +1737,7 @@ async fn an_app_check_that_fails_is_an_error() {
 	let walker = world.person("walker@example.test").await;
 	let app = register(&world, &owner, "hiker").await;
 	let action = publish_as(&world, &app, "stroll").await;
+	let photo = photo_action(&world, &walker).await;
 	world
 		.db
 		.system("break the Apps table in a test")
@@ -1709,6 +1764,191 @@ async fn an_app_check_that_fails_is_an_error() {
 		matches!(failed, Err(leptoskit_rpc::Error::Server(_))),
 		"{failed:?}"
 	);
+	let failed = world.call(&owner.identity, ListMyActions {}).await;
+	assert!(
+		matches!(failed, Err(leptoskit_rpc::Error::Server(_))),
+		"{failed:?}"
+	);
+	let stands = listed(&world, &walker, &photo).await;
+	assert_eq!(stands, ActionAvailability::Open);
+}
+
+/// A live action that asks for a photo, so no App has a say in it.
+async fn photo_action(world: &World, owner: &Person) -> String {
+	let draft = DraftInput {
+		title: "Photograph the oak".into(),
+		summary: "Take a photo of the oak by the gate.".into(),
+		place_name: "The old oak".into(),
+		proofs: vec![ProofKind::Photo],
+		..DraftInput::blank()
+	};
+	let saved = world.call(&owner.identity, save_draft(draft)).await;
+	let live = PublishAction {
+		action_id: saved.unwrap().id,
+		revision: 1,
+		with_reward: false,
+	};
+	world.call(&owner.identity, live.clone()).await.unwrap();
+	live.action_id
+}
+
+/// The creator's list, which has to say what the page of each action says.
+async fn my_list(world: &World, owner: &Person) -> Vec<DraftRow> {
+	let rows = world.call(&owner.identity, ListMyActions {}).await.unwrap();
+	for row in &rows {
+		let read = GetAction {
+			action_id: row.id.clone(),
+		};
+		let page = world.call(&owner.identity, read).await.unwrap();
+		assert_eq!(row.availability, page.availability, "{}", row.title);
+	}
+	rows
+}
+
+/// Where the creator's list says that `action` stands.
+async fn listed(world: &World, owner: &Person, action: &str) -> ActionAvailability {
+	let rows = my_list(world, owner).await;
+	let row = rows.into_iter().find(|row| row.id == action).unwrap();
+	row.availability.unwrap()
+}
+
+async fn hold(world: &World, reporter: &Person, kind: &str, id: &str) {
+	NewModerationCaseRow {
+		reporter_id: reporter.account(),
+		owner_id: None,
+		target_kind: kind.into(),
+		target_id: id.into(),
+		reason: "unsafe_location".into(),
+		status: "held".into(),
+		holds_on_report: false,
+		notes: None,
+		assigned_moderator_id: None,
+	}
+	.insert(&world.db)
+	.await
+	.unwrap();
+}
+
+/// One App that can't confirm says nothing about the actions of another, or
+/// about those that need no App.
+#[tokio::test]
+async fn a_creators_list_says_which_actions_their_app_cannot_confirm() {
+	use ActionAvailability::{AppUnavailable, Draft, Open};
+
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let reporter = world.person("reporter@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let other = register(&world, &owner, "climber").await;
+	let unpublished = draft(&world, &app).await;
+	let push = publish_as(&world, &app, "stroll").await;
+	let pull = pull_action(&world, &owner, &app).await;
+	let climb = publish_as(&world, &other, "climb").await;
+	let photo = photo_action(&world, &owner).await;
+
+	let hook = Some("https://partner.example/verify");
+	for (webhook_url, active, pushed, pulled) in [
+		(hook, true, Open, Open),
+		(None, true, Open, AppUnavailable),
+		(hook, false, AppUnavailable, AppUnavailable),
+	] {
+		let change = UpdateApp {
+			app_id: app.app.id.clone(),
+			name: "hiker".into(),
+			webhook_url: webhook_url.map(Into::into),
+			active,
+		};
+		world.call(&owner.identity, change).await.unwrap();
+		for (action, stands) in [
+			(&unpublished, Draft),
+			(&push, pushed),
+			(&pull, pulled),
+			(&climb, Open),
+			(&photo, Open),
+		] {
+			let case = format!("{webhook_url:?}, {active}");
+			assert_eq!(listed(&world, &owner, action).await, stands, "{case}");
+		}
+	}
+
+	hold(&world, &reporter, "app", &other.app.id).await;
+	assert_eq!(listed(&world, &owner, &climb).await, AppUnavailable);
+	assert_eq!(listed(&world, &owner, &photo).await, Open);
+}
+
+/// Whatever else keeps people out comes first, because the App alone wouldn't
+/// let them back in.
+#[tokio::test]
+async fn an_app_is_only_the_reason_when_nothing_else_is() {
+	use ActionAvailability::{AppUnavailable, Closed, Completed, Full, Held, NotYetOpen, Paused};
+	use chrono::Duration;
+
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let reporter = world.person("reporter@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let revoke = UpdateApp {
+		app_id: app.app.id.clone(),
+		name: "hiker".into(),
+		webhook_url: None,
+		active: false,
+	};
+	world.call(&owner.identity, revoke).await.unwrap();
+	assert_eq!(listed(&world, &owner, &action).await, AppUnavailable);
+
+	let before = Some(Utc::now() - Duration::days(1));
+	let after = Some(Utc::now() + Duration::days(1));
+	let id = Id::<ActionRow>::from_uuid(action.parse().unwrap());
+	for (status, opens_at, closes_at, limit, stands) in [
+		("active", after, None, None, NotYetOpen),
+		("active", None, before, None, Closed),
+		("active", None, None, Some(0), Full),
+		("paused", None, None, None, Paused),
+		("completed", None, None, None, Completed),
+		("active", before, after, Some(1), AppUnavailable),
+	] {
+		let mut row = ActionRow::get(&world.db, id).await.unwrap();
+		status.clone_into(&mut row.status);
+		row.opens_at = opens_at;
+		row.closes_at = closes_at;
+		row.max_verified_completions = limit;
+		row.save(&world.db).await.unwrap();
+		assert_eq!(listed(&world, &owner, &action).await, stands, "{status}");
+	}
+	hold(&world, &reporter, "action", &action).await;
+	assert_eq!(listed(&world, &owner, &action).await, Held);
+}
+
+/// Resuming only asks whether the App is on. Its name can be older than the
+/// rule about names, and then it still can't confirm anyone.
+#[tokio::test]
+async fn pausing_and_resuming_answer_with_what_the_list_says() {
+	use ActionAvailability::{AppUnavailable, Open, Paused};
+
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	for (name, resumed) in [("hiker", Open), ("hiker\u{202e}", AppUnavailable)] {
+		let system = world.db.system("name an App in a test");
+		let id = Id::from_uuid(app.app.id.parse().unwrap());
+		let mut row = VerilyAppRow::get(&system, id).await.unwrap();
+		name.clone_into(&mut row.name);
+		row.save(&system).await.unwrap();
+		for (paused, stands) in [(true, Paused), (false, resumed)] {
+			let change = PauseAction {
+				action_id: action.clone(),
+				paused,
+			};
+			let mut answer = world.call(&owner.identity, change).await.unwrap();
+			assert_eq!(answer.availability, Some(stands), "{name:?}");
+			let rows = my_list(&world, &owner).await;
+			// Only the list counts who took it up.
+			answer.uptake = rows[0].uptake;
+			assert_eq!(rows, [answer], "{name:?}");
+		}
+	}
 }
 
 fn ask(opened: &AttemptOpened) -> RequestAppVerification {

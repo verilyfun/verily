@@ -30,6 +30,7 @@ use phone::AndroidPhone;
 use phone::IPhone;
 use serde_json::Value;
 use serde_json::json;
+use verily_api::ActionAvailability;
 use verily_api::AgentChange;
 use verily_api::AgentConfirmation;
 use verily_api::AgentRequestOutcome;
@@ -1726,6 +1727,46 @@ async fn an_agent_hears_where_an_action_really_stands() {
 	};
 	world.app(&bob, report).await.unwrap();
 	assert_eq!(state(&world, &ada, &action).await, "held");
+}
+
+/// The docs say that the App behind a `live` action can be off. Only the list
+/// looks at the App, and it still says what the action itself says.
+#[tokio::test]
+async fn an_action_whose_app_is_off_is_still_live_to_an_agent() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let app = CreateApp {
+		name: "StepClub".into(),
+		slug: "stepclub".into(),
+		webhook_url: None,
+	};
+	let app = world.app(&ada, app).await.unwrap();
+	let mut draft = draft("Walk with StepClub");
+	draft["proofs"] = json!(["app"]);
+	draft["proof_rules"] = json!([{
+		"kind":"app", "title":"A finished walk", "instructions":"Finish a walk in StepClub.",
+		"check":{"type":"partner", "app_id":app.app.id, "mode":"push"}
+	}]);
+	let id = world.propose(&ada, draft, true).await;
+	let made = world.approve(&ada, &mut iphone, &id).await;
+	assert_eq!(made.outcome, Some(AgentRequestOutcome::Published));
+	let action = made.action_id.unwrap();
+	assert_eq!(state(&world, &ada, &action).await, "live");
+
+	let revoke = UpdateApp {
+		app_id: app.app.id,
+		name: "StepClub".into(),
+		webhook_url: None,
+		active: false,
+	};
+	world.app(&ada, revoke).await.unwrap();
+	let rows = world.app(&ada, ListMyActions {}).await.unwrap();
+	assert_eq!(
+		rows[0].availability,
+		Some(ActionAvailability::AppUnavailable)
+	);
+	assert_eq!(state(&world, &ada, &action).await, "live");
 }
 
 #[tokio::test]

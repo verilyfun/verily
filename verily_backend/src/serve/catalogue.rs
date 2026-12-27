@@ -5,6 +5,7 @@ pub(crate) mod schedule;
 mod uptake;
 
 use std::collections::HashMap;
+use std::slice::from_ref;
 
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
@@ -64,7 +65,7 @@ use super::attempts::status_of;
 use super::attempts::video_target;
 use super::backend;
 use super::db;
-use super::external::confirming_app;
+use super::external::unconfirmable;
 use super::me;
 use super::moderation::held_targets;
 use super::moderation::is_action_safety_held;
@@ -277,10 +278,13 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		.map_err(db)?
 		.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 	let is_creator = action.creator_id == viewer.uuid();
-	let held = is_action_safety_held(cx.db(), &action.id.to_string()).await?;
-	if action.status == name(&ActionDefinitionStatus::Private)
-		|| (!is_creator && (held || action.status == name(&ActionDefinitionStatus::Draft)))
-	{
+	let now = Utc::now();
+	let availability = standings(cx.db(), from_ref(&action), now).await?[&action.id];
+	let creators_only = matches!(
+		availability,
+		ActionAvailability::Draft | ActionAvailability::Held
+	);
+	if action.status == name(&ActionDefinitionStatus::Private) || (creators_only && !is_creator) {
 		return Err(rpc::Error::not_found("notFound"));
 	}
 	let requirements = requirements(&action)?;
@@ -288,18 +292,9 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, viewer.uuid())
 		.await
 		.map_err(into_rpc)?;
-	let now = Utc::now();
 	let offered = offered_reward(&opportunity, now);
 	let (rewarded, funded) = reward_state(&opportunity, now);
 	let schedule = schedule::read(&opportunity);
-	let mut availability = availability(&action, now);
-	if held {
-		availability = ActionAvailability::Held;
-	} else if availability == ActionAvailability::Open
-		&& !can_confirm(cx.db(), &action, &requirements).await?
-	{
-		availability = ActionAvailability::AppUnavailable;
-	}
 	let uptake = if is_creator {
 		let counts = uptake::counts(cx.db(), viewer, [action.id]).await?;
 		uptake::of(&opportunity, &counts)
@@ -353,25 +348,6 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 		mine,
 		again_at,
 	})
-}
-
-/// Whether the partner App that has to confirm this action can, if it needs one.
-pub(super) async fn can_confirm(
-	connection: &impl Read,
-	action: &ActionRow,
-	requirements: &[ActionRequirementView],
-) -> rpc::Result<bool> {
-	if !requirements
-		.iter()
-		.any(|rule| rule.kind == ActionRequirementKind::ExternalApp)
-	{
-		return Ok(true);
-	}
-	match confirming_app(connection, action, requirements).await {
-		Ok(_) => Ok(true),
-		Err(error) if error.message() == "appProofUnavailable" => Ok(false),
-		Err(error) => Err(error),
-	}
 }
 
 /// What the action asks for, with what the server already has for `mine`.
@@ -512,16 +488,15 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 		.await
 		.map_err(db)?;
 	let counts = uptake::counts(cx.db(), creator, actions.iter().map(|action| action.id)).await?;
-	let ids = actions.iter().map(|action| action.id.to_string());
-	let held = held_targets(cx.db(), "action", ids).await.map_err(db)?;
+	let standings = standings(cx.db(), &actions, Utc::now()).await?;
 	let mut rows = Vec::with_capacity(actions.len());
 	for action in actions {
 		let opportunity = store::opportunity(cx.db(), &backend.rewards, &action, creator.uuid())
 			.await
 			.map_err(into_rpc)?;
-		let held = held.contains(&action.id.to_string());
+		let availability = standings[&action.id];
 		let uptake = uptake::of(&opportunity, &counts);
-		rows.push(draft_row(action, &opportunity, held, uptake));
+		rows.push(draft_row(action, &opportunity, availability, uptake));
 	}
 	Ok(rows)
 }
@@ -530,7 +505,7 @@ pub async fn list_my_actions(cx: &rpc::QueryCx) -> rpc::Result<Vec<DraftRow>> {
 fn draft_row(
 	action: ActionRow,
 	opportunity: &ActionOpportunity,
-	held: bool,
+	availability: ActionAvailability,
 	uptake: Option<ActionUptake>,
 ) -> DraftRow {
 	let now = Utc::now();
@@ -542,11 +517,7 @@ fn draft_row(
 		has_escrow: has_escrow(opportunity),
 		live: action.status == name(&ActionDefinitionStatus::Active),
 		paused: action.status == name(&ActionDefinitionStatus::Paused),
-		availability: Some(if held {
-			ActionAvailability::Held
-		} else {
-			availability(&action, now)
-		}),
+		availability: Some(availability),
 		closed_for_good: closed_for_good(opportunity, now),
 		opens_at_unix: action.opens_at.map(|opens| opens.timestamp()),
 		uptake,
@@ -582,9 +553,9 @@ pub async fn pause_action(
 	let opportunity = store::opportunity(cx.tx(), &backend.rewards, &action, creator.uuid())
 		.await
 		.map_err(into_rpc)?;
-	let held = is_action_safety_held(cx.tx(), &action.id.to_string()).await?;
+	let availability = standings(cx.tx(), from_ref(&action), Utc::now()).await?[&action.id];
 	// The list asks again after a pause, which doesn't change any count.
-	Ok(draft_row(action, &opportunity, held, None))
+	Ok(draft_row(action, &opportunity, availability, None))
 }
 
 /// Saves a new draft, or replaces the version of the creator's own that they
@@ -1249,6 +1220,36 @@ pub(super) fn availability(action: &ActionRow, now: chrono::DateTime<Utc>) -> Ac
 	} else {
 		ActionAvailability::Open
 	}
+}
+
+/// Where each of these actions stands for its page and its creator's list. A hold
+/// for safety comes first, then what [`availability`] says, and only what would
+/// be open waits for its App.
+async fn standings(
+	connection: &impl Read,
+	actions: &[ActionRow],
+	now: chrono::DateTime<Utc>,
+) -> rpc::Result<HashMap<Id<ActionRow>, ActionAvailability>> {
+	let ids = actions.iter().map(|action| action.id.to_string());
+	let held = held_targets(connection, "action", ids).await.map_err(db)?;
+	let stands = |action: &ActionRow| {
+		if held.contains(&action.id.to_string()) {
+			ActionAvailability::Held
+		} else {
+			availability(action, now)
+		}
+	};
+	let mut standings: HashMap<_, _> = actions
+		.iter()
+		.map(|action| (action.id, stands(action)))
+		.collect();
+	let open = actions
+		.iter()
+		.filter(|action| standings[&action.id] == ActionAvailability::Open);
+	for action in unconfirmable(connection, open).await? {
+		standings.insert(action, ActionAvailability::AppUnavailable);
+	}
+	Ok(standings)
 }
 
 fn matches_filter(filter: &ActionFilter, requirements: &[ActionRequirementView]) -> bool {
