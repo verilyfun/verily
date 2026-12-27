@@ -389,6 +389,9 @@ pub fn Field(
 pub struct FieldError {
 	pub id: String,
 	pub text: String,
+	/// Whether a screen reader says it as soon as it's there. Without that,
+	/// something else on the page has to.
+	pub alert: bool,
 }
 
 impl FieldError {
@@ -400,14 +403,15 @@ impl FieldError {
 			.class("w-full min-w-0 gap-1")
 			.child(field)
 			.children(error.map(|error| {
+				let words = Label(error.text).id(error.id);
 				View()
 					.class("flex flex-row items-start gap-1.5 pb-3")
 					.child(sketches::arrow_hook(25))
-					.child(
-						View()
-							.class("flex-1 min-w-0")
-							.child(Label(error.text).id(error.id)),
-					)
+					.child(View().class("flex-1 min-w-0").child(if error.alert {
+						words.role(AccessibilityRole::Alert)
+					} else {
+						words
+					}))
 			}))
 	}
 }
