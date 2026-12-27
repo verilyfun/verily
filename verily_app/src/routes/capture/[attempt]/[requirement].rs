@@ -24,7 +24,6 @@ use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
-use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::QueryScope;
 use leptoskit::query::Retry;
 use leptoskit::query::now_ms;
@@ -88,7 +87,7 @@ use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::r::request::{self, Journey};
 use crate::sending::{self, Address, NextStep, Unsuitable};
-use crate::state::{mutation, remember};
+use crate::state::{mutation, remember, visit_options};
 use crate::step;
 use crate::theme;
 use crate::theme::Role;
@@ -1688,7 +1687,7 @@ fn latest_outcome(attempt_id: &str, outcome: AttemptOutcome) -> AttemptOutcome {
 	let known = use_query_client()
 		.get_query_data(&scope, &args)
 		.and_then(row_in);
-	let mut options = QueryObserverOptions::new();
+	let mut options = visit_options(&scope, &args);
 	if known.is_none_or(|row| row.status == AttemptStatus::Verifying) {
 		options = options.with_refetch_interval(std::time::Duration::from_secs(3));
 	}
@@ -1758,6 +1757,7 @@ mod tests {
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit::yoga::{AvailableSpace, Size};
 	use leptoskit_testing::{Finder, WidgetTester};
+	use std::sync::atomic::Ordering;
 	use std::sync::{Arc, Mutex};
 
 	use crate::editor::server_answers;
@@ -1769,7 +1769,7 @@ mod tests {
 	use crate::model::ProofReason;
 	use crate::ops::GetProofStep;
 	use crate::ops::ListMyPayouts;
-	use crate::partner_test::Visit;
+	use crate::partner_test::{Visit, tester, unreachable};
 
 	fn seed_phone_proof(client: &QueryClient, route: &Capture) {
 		client.set_query_data(
@@ -2422,6 +2422,22 @@ mod tests {
 		assert!(ui.find(&start).is_ok(), "{}", ui.tree());
 	}
 
+	fn attempt(status: AttemptStatus) -> AttemptRow {
+		AttemptRow {
+			id: "attempt".into(),
+			action_title: "Clap".into(),
+			status,
+			appeal: crate::model::AppealStatus::Unavailable,
+			appeal_until: None,
+			appeal_proof_gone: false,
+			action_id: None,
+			started_at: None,
+			reason: None,
+			no_reward: None,
+			can_continue: status == AttemptStatus::CollectingEvidence,
+		}
+	}
+
 	#[test]
 	fn a_page_left_open_shows_the_answer_of_the_check() {
 		let owner = Owner::new();
@@ -2439,19 +2455,7 @@ mod tests {
 				client.set_query_data(
 					&query_scope::<ListMyAttempts>(),
 					ListMyAttempts {}.into(),
-					vec![AttemptRow {
-						id: "attempt".into(),
-						action_title: "Clap".into(),
-						status: known,
-						appeal: crate::model::AppealStatus::Unavailable,
-						appeal_until: None,
-						appeal_proof_gone: false,
-						action_id: None,
-						started_at: None,
-						reason: None,
-						no_reward: None,
-						can_continue: known == AttemptStatus::CollectingEvidence,
-					}],
+					vec![attempt(known)],
 				);
 				client.provide();
 				let shown = latest_outcome(
@@ -2473,6 +2477,33 @@ mod tests {
 				assert_eq!(latest_outcome("attempt", decided.clone()), decided);
 			});
 			owner.cleanup();
+		}
+	}
+
+	/// A refused appeal calls the attempts out of date, and then the connection
+	/// is gone. A check that isn't done yet is asked about every three seconds.
+	#[test]
+	fn an_answer_that_cannot_be_read_again_is_asked_for_in_its_own_time() {
+		for (known, expected) in [(AttemptStatus::Verified, 4), (AttemptStatus::Verifying, 12)] {
+			crate::test_runtime::set_clock(1_800_000_000_000);
+			let (server, asked) = unreachable::<ListMyAttempts>();
+			let client = QueryClient::new();
+			client.set_query_data(&server, ListMyAttempts {}.into(), vec![attempt(known)]);
+			let shown = client.clone();
+			let mut ui = tester(move || {
+				shown.provide();
+				Text(format!(
+					"{:?}",
+					latest_outcome("attempt", sent_before()).status
+				))
+			});
+			drop(client.invalidate_scope(&server));
+			for _ in 0..5 {
+				crate::test_runtime::advance(std::time::Duration::from_secs(5));
+				ui.pump();
+			}
+			assert_eq!(asked.load(Ordering::SeqCst), expected, "{known:?}");
+			assert!(ui.find(&Finder::text(format!("{known:?}"))).is_ok());
 		}
 	}
 

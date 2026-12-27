@@ -26,12 +26,12 @@ use leptoskit::query::QueryScope;
 use leptoskit::query::try_sleep;
 use leptoskit::query::use_query;
 use leptoskit::query::use_query_client;
+use leptoskit::query::use_query_with;
 use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::call;
 use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use verily_shared::Timestamp;
 
 use crate::availability;
@@ -47,6 +47,7 @@ use crate::ops::GetDraft;
 use crate::ops::GetRewardEscrow;
 use crate::ops::ListMyActions;
 use crate::state::remember;
+use crate::state::row_options;
 use crate::theme;
 use crate::theme::Role;
 use crate::wallet;
@@ -692,10 +693,14 @@ fn controls<O: Outside>(
 		}
 		Stage::Ended => None,
 		Stage::Running => {
-			let id = steps.action_id.clone();
-			let terms = use_rpc_query(move || GetDraft {
-				action_id: id.clone(),
+			let drafts = query_scope::<GetDraft>();
+			let draft = Args::new(GetDraft {
+				action_id: steps.action_id.clone(),
 			});
+			// The page builds this after itself, so it can't remember the visit.
+			// Without the terms, the question names no number of days.
+			let options = row_options(&drafts, &draft);
+			let terms = use_query_with(drafts, move || draft.clone(), options);
 			let (step, early, confirmed) = match view.mismatch {
 				Some(_) => (
 					EscrowStep::EndMismatched,
@@ -814,6 +819,7 @@ mod tests {
 	use std::sync::Arc;
 	use std::sync::Mutex;
 	use std::sync::MutexGuard;
+	use std::sync::atomic::Ordering;
 	use std::task::Poll;
 	use std::task::Waker;
 
@@ -831,6 +837,7 @@ mod tests {
 	use crate::model::DraftSchedule;
 	use crate::model::RewardAmount;
 	use crate::model::RewardEscrowMismatch;
+	use crate::partner_test::unreachable;
 	use crate::test_runtime;
 
 	const WALLET: &str = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
@@ -1287,6 +1294,30 @@ mod tests {
 			},
 			case(Stage::Closed, &[CLOSED], None),
 		]
+	}
+
+	/// A refused pause calls the draft out of date, and then the connection is
+	/// gone.
+	#[test]
+	fn the_question_asks_once_for_terms_that_it_cannot_read() {
+		test_runtime::set_clock(1_800_000_000_000);
+		let session = Session::new(World::at(Stage::Running));
+		let client = Owner::new().with(|| {
+			session.shared.provide();
+			use_query_client()
+		});
+		client.clear();
+		let (server, asked) = unreachable::<GetDraft>();
+		let action_id = "river".into();
+		client.set_query_data(&server, GetDraft { action_id }.into(), DraftInput::blank());
+		let mut ui = session.open();
+		press(&mut ui, END_EARLY);
+		drop(client.invalidate_scope(&server));
+		for _ in 0..5 {
+			test_runtime::advance(Duration::from_secs(5));
+			ui.pump();
+		}
+		assert_eq!(asked.load(Ordering::SeqCst), 4);
 	}
 
 	#[test]
