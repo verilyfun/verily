@@ -89,23 +89,43 @@ impl Store {
 			.collect()
 	}
 
-	/// Forgets the forms that hold the draft `action_id`, so the next editor
-	/// starts from the server's copy instead of saving old text over it.
+	/// The keys of the forms that hold the draft `action_id`.
 	///
 	/// Each form keeps the id of its draft under `editor.….saved`. A form that
 	/// began as a new action has one too, once it was saved.
-	pub(crate) fn forget_draft(&self, action_id: &str) {
-		let forms: Vec<String> = self
-			.keys_holding(&Some(action_id.to_owned()))
+	fn forms_holding(&self, action_id: &str) -> Vec<String> {
+		self.keys_holding(&Some(action_id.to_owned()))
 			.into_iter()
 			.filter(|key| key.starts_with("editor."))
-			.filter_map(|key| key.strip_suffix("saved").map(str::to_owned))
-			.collect();
+			.filter_map(|key| key.strip_suffix(".saved").map(str::to_owned))
+			.collect()
+	}
+
+	/// The key of the form that holds the draft `action_id`, if there is one.
+	///
+	/// There can be two: the draft was opened from the list before the form it
+	/// was made in heard that it's saved. Then `editor.<id>` stays the one, so
+	/// an open page never changes forms.
+	pub(crate) fn form_holding(&self, action_id: &str) -> Option<String> {
+		let own = format!("editor.{action_id}");
+		self.forms_holding(action_id)
+			.into_iter()
+			.max_by_key(|form| *form == own)
+	}
+
+	/// Forgets the forms that hold the draft `action_id`, so the next editor
+	/// starts from the server's copy instead of saving old text over it.
+	pub(crate) fn forget_draft(&self, action_id: &str) {
+		let forms = self.forms_holding(action_id);
 		self.0
 			.values
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
-			.retain(|key, _| !forms.iter().any(|form| key.starts_with(form)));
+			.retain(|key, _| {
+				!forms
+					.iter()
+					.any(|form| key.starts_with(&format!("{form}.")))
+			});
 	}
 }
 
@@ -194,6 +214,27 @@ mod tests {
 		}
 		let other = store.signal("do.saved", || None::<String>);
 		assert_eq!(other.get().as_deref(), Some("act"));
+	}
+
+	#[test]
+	fn a_draft_stays_in_the_form_it_was_made_in_unless_it_has_one_of_its_own() {
+		let store = Store::default();
+		let hold = |form: &str, id: &str| {
+			store.signal(&format!("{form}.saved"), || Some(id.to_owned()));
+		};
+		hold("editor.new.0", "lake");
+		hold("editor.copy.river.1", "pond");
+		// The same id elsewhere is not a form.
+		hold("do", "oak");
+		let form = |id| store.form_holding(id);
+		assert_eq!(form("lake").as_deref(), Some("editor.new.0"));
+		assert_eq!(form("pond").as_deref(), Some("editor.copy.river.1"));
+		assert_eq!(form("oak"), None);
+
+		hold("editor.lake", "lake");
+		assert_eq!(form("lake").as_deref(), Some("editor.lake"));
+		store.forget_draft("lake");
+		assert_eq!(form("lake"), None);
 	}
 
 	#[test]

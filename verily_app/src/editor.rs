@@ -1,9 +1,10 @@
-//! The action editor, shared by `/actions/new` and `/actions/:action/edit`:
-//! starter templates, plain-language AI draft helper, multi-proof picker,
-//! place radius + optional coordinates, reward escrow funding, publishing,
-//! pause/resume, and rotating venue code generation.
+//! The action editor, shared by `/actions/new`, `/actions/:action/edit` and
+//! `/actions/:action/copy`: starter templates, plain-language AI draft helper,
+//! multi-proof picker, place radius + optional coordinates, reward escrow
+//! funding, publishing, pause/resume, and rotating venue code generation.
 
 mod budget;
+mod copy;
 mod funding;
 mod notes;
 mod notice;
@@ -15,6 +16,7 @@ mod schedule;
 mod status;
 mod venue_code;
 
+pub(crate) use copy::make_copy;
 pub(crate) use rules::movement_name;
 pub(crate) use rules::quick_name;
 pub(crate) use venue_code::drawing as qr_drawing;
@@ -82,6 +84,18 @@ fn draft_error(code: &str, l10n: &L10n) -> &'static str {
 	}
 }
 
+/// What the form starts from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Start {
+	/// Nothing: a new action.
+	Blank,
+	/// The creator's own action: editable while it's a draft, and as published
+	/// after that.
+	Own(String),
+	/// Another action of theirs: a new one that says the same.
+	Copy(String),
+}
+
 /// Optional drafting aids. Closing one leaves every input intact.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Starter {
@@ -100,14 +114,20 @@ fn section(number: usize, title: &str, seed: i64) -> Element {
 		)
 }
 
-/// Writes a new draft, or opens the creator's own action `draft`: editable
-/// while it's a draft, and as published after that.
+/// Writes a new draft, or opens the creator's own action.
 #[component]
-pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
+pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let l10n = use_l10n();
-	let key = draft
-		.as_ref()
-		.map_or_else(status::new_action_key, |id| format!("editor.{id}"));
+	let key = match &start {
+		Start::Blank => status::new_action_key(),
+		Start::Own(id) => status::own_action_key(id),
+		Start::Copy(id) => copy::key(id),
+	};
+	let (own, copy_of) = match start {
+		Start::Blank => (None, None),
+		Start::Own(id) => (Some(id), None),
+		Start::Copy(id) => (None, Some(id)),
+	};
 	let title = remember(&format!("{key}.title"), String::new);
 	let summary = remember(&format!("{key}.summary"), String::new);
 	let place = remember(&format!("{key}.place"), String::new);
@@ -135,9 +155,12 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	let revision = remember(&format!("{key}.revision"), || None::<i64>);
 	// Another version is stored by now, and this form holds unsaved edits.
 	let outdated = remember(&format!("{key}.outdated"), || false);
-	let is_new = draft.is_none();
+	let is_new = own.is_none();
+	let is_copy = copy_of.is_some();
 	let new_id = is_new.then(|| status::new_draft_id(&key));
-	let saved_id = remember(&format!("{key}.saved"), move || draft.clone());
+	let saved_id = remember(&format!("{key}.saved"), move || own);
+	// What the action said that this one is a copy of, once that's filled in.
+	let original = remember(&format!("{key}.original"), || None::<DraftInput>);
 
 	// A new action has nothing to read until it's saved.
 	let existing = use_query(query_scope::<GetDraft>(), move || {
@@ -146,7 +169,17 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			.map(|action_id| Args::new(GetDraft { action_id }))
 	});
 	let saved = existing.data();
-	let saved_radius = saved.as_ref().map(|draft| draft.radius_meters);
+	// It's read once, so what becomes of it leaves the copy alone.
+	let source = use_query(query_scope::<GetDraft>(), move || {
+		copy_of
+			.clone()
+			.filter(|_| original.get().is_none())
+			.map(|action_id| Args::new(GetDraft { action_id }))
+	});
+	let saved_radius = saved
+		.as_ref()
+		.or(original.get().as_ref())
+		.map(|draft| draft.radius_meters);
 
 	// The form as the server would store it, or everything to fix first, in
 	// page order.
@@ -267,15 +300,47 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 			problems.show(Vec::new());
 		}
 	}
+	// Fills the form with what isn't stored as this action. Nothing the form
+	// remembers about a stored one comes along.
+	let fill = move |draft: DraftInput| {
+		title.set(draft.title);
+		summary.set(draft.summary);
+		place.set(draft.place_name);
+		radius.set(draft.radius_meters);
+		pin.load(draft.latitude, draft.longitude);
+		rules.load(draft.proof_rules, false);
+		motion.set(draft.motion);
+		if !draft.proofs.is_empty() {
+			proofs.set(draft.proofs);
+		}
+	};
+	// An answer that's out of date is on its way again, and that one counts.
+	if let Some(source) = source.data().filter(|_| !source.is_stale())
+		&& original.get().is_none()
+	{
+		if let Some(terms) = &source.schedule {
+			schedule.copy(&source.reward_amount, terms);
+		}
+		reward.set(source.reward_amount.clone());
+		fill(source.clone());
+		original.set(Some(source));
+	}
 	// Until the action arrives there is nothing true to show about it.
-	if saved_id.get().is_some() && revision.get().is_none() {
-		return chrome::Page(Fragment::new().with(if existing.is_error() {
-			chrome::Failed(l10n.editor_load_failed(), l10n.dialog_retry(), move || {
-				existing.refetch();
-			})
-		} else {
-			chrome::Loading(l10n.editor_loading())
-		}));
+	let awaited = if is_copy && original.get().is_none() {
+		Some(source)
+	} else {
+		(saved_id.get().is_some() && revision.get().is_none()).then_some(existing)
+	};
+	if let Some(action) = awaited {
+		return chrome::Page(
+			Fragment::new().with(if action.is_error() && !action.is_fetching() {
+				chrome::Failed(l10n.editor_load_failed(), l10n.dialog_retry(), move || {
+					action.refetch();
+				})
+			} else {
+				chrome::Loading(l10n.editor_loading())
+			}),
+		);
 	}
 	if let Some(action_id) = saved_id.get().filter(|_| status.get().is_draft()) {
 		funding.resume(&action_id);
@@ -301,18 +366,9 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 				}
 				notes.set(args.data.assumptions, args.data.safety_notes);
 				let suggested = args.data.draft;
-				title.set(suggested.title);
-				summary.set(suggested.summary);
-				place.set(suggested.place_name);
-				radius.set(suggested.radius_meters);
-				pin.load(suggested.latitude, suggested.longitude);
-				rules.load(suggested.proof_rules, false);
-				motion.set(suggested.motion);
-				schedule.suggest(suggested.schedule);
+				schedule.suggest(suggested.schedule.clone());
 				problems.clear(Spot::TimeZone);
-				if !suggested.proofs.is_empty() {
-					proofs.set(suggested.proofs);
-				}
+				fill(suggested);
 				problems.clear_refused_proofs();
 				notice.set(l10n.editor_draft_ready().to_owned());
 			})
@@ -430,12 +486,32 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 		confirming.set(true);
 	};
 
+	let action = saved_id.get().unwrap_or_default();
+	let copy = make_copy(navigation.clone(), action.clone());
+	// Coming back should find this action, not a blank form.
+	let stay = {
+		let (navigation, action) = (navigation.clone(), action.clone());
+		move || {
+			if is_new {
+				navigation.replace(EditAction {
+					action: action.clone(),
+				});
+			}
+		}
+	};
+
 	let (heading, subtitle) = if !status.get().is_draft() {
-		(l10n.action_creator_title(), l10n.editor_read_only())
+		(l10n.action_creator_title(), l10n.editor_read_only().into())
 	} else if saved_id.get().is_some() {
-		(l10n.editor_edit_title(), l10n.editor_edit_subtitle())
+		(l10n.editor_edit_title(), l10n.editor_edit_subtitle().into())
 	} else {
-		(l10n.editor_new_title(), l10n.editor_new_subtitle())
+		(
+			l10n.editor_new_title(),
+			original.get().map_or_else(
+				|| l10n.editor_new_subtitle().into(),
+				|original| l10n.editor_copy_of(&original.title),
+			),
+		)
 	};
 
 	let all_kinds = [
@@ -589,20 +665,16 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 				]
 			})
 	} else {
+		let stay = stay.clone();
 		status::published(
 			status.get(),
 			&title.get(),
 			publishing(),
 			move || {
-				if let Some(action) = saved_id.get() {
-					if is_new {
-						// Coming back should find this action, not a blank form.
-						navigation.replace(EditAction {
-							action: action.clone(),
-						});
-					}
-					navigation.navigate(Action { action });
-				}
+				stay();
+				navigation.navigate(Action {
+					action: action.clone(),
+				});
 			},
 			move || set_paused(true),
 			ask,
@@ -612,8 +684,20 @@ pub fn Editor(draft: Option<String>, navigation: Navigation) -> Element {
 	chrome::Page::builder()
 		.children(
 			Fragment::new()
-				.with(chrome::Heading(heading, Some(subtitle.into())))
-				.with((is_new && status.get().is_draft()).then(|| {
+				.with(chrome::Heading(heading, Some(subtitle)))
+				// Its details are fixed, so changing them takes a copy.
+				.with((!status.get().is_draft()).then(|| {
+					View().class(theme::ROW).child(chrome::Quiet(
+						l10n.hub_copy(),
+						move || {
+							stay();
+							copy();
+						},
+						false,
+						231,
+					))
+				}))
+				.with((is_new && !is_copy && status.get().is_draft()).then(|| {
 					status::part("", fixed)
 						.child(
 							View()

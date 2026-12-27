@@ -2855,6 +2855,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Latitude runs from -90 to 90 and longitude from -180 to 180.`
 	fn editor_coordinates_invalid(&self) -> &'static str;
+	/// Under New action, when the form started as a copy of one of the creator's actions. The dates are when it opens, when it closes, and when its reward ends.
+	///
+	/// `This is a copy of “{title}”, without its dates.`
+	fn editor_copy_of(&self, title: &str) -> String;
 	/// Recurrence: each person can do it once a day.
 	///
 	/// `Every day`
@@ -4131,6 +4135,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Manage Apps`
 	fn hub_apps_open(&self) -> &'static str;
+	/// Button on a published action that opens the form for a new one, filled in from this one. Nothing is saved yet.
+	///
+	/// `Make a copy`
+	fn hub_copy(&self) -> &'static str;
+	/// Button that opens what a published action says, in place of Edit. Nothing in it can change any more.
+	///
+	/// `Details`
+	fn hub_details(&self) -> &'static str;
 	/// Button that opens the action editor.
 	///
 	/// `Edit`
@@ -8967,6 +8979,9 @@ impl Messages for En {
 	fn editor_coordinates_invalid(&self) -> &'static str {
 		"Latitude runs from -90 to 90 and longitude from -180 to 180."
 	}
+	fn editor_copy_of(&self, title: &str) -> String {
+		format!("This is a copy of “{title}”, without its dates.")
+	}
 	fn editor_daily(&self) -> &'static str {
 		"Every day"
 	}
@@ -9987,6 +10002,12 @@ impl Messages for En {
 	}
 	fn hub_apps_open(&self) -> &'static str {
 		"Manage Apps"
+	}
+	fn hub_copy(&self) -> &'static str {
+		"Make a copy"
+	}
+	fn hub_details(&self) -> &'static str {
+		"Details"
 	}
 	fn hub_edit(&self) -> &'static str {
 		"Edit"

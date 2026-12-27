@@ -5,6 +5,7 @@
 
 use verily_app::Action;
 use verily_app::AppDetail;
+use verily_app::CopyAction;
 use verily_app::EditAction;
 use verily_app::Route;
 use verily_app::VerifyRequest;
@@ -62,6 +63,12 @@ fn each_page_opens_at_its_own_path() {
 	assert_eq!(
 		initial_route("/actions/act_123/edit"),
 		Route::EditAction(EditAction {
+			action: "act_123".to_owned()
+		})
+	);
+	assert_eq!(
+		initial_route("/actions/act_123/copy"),
+		Route::CopyAction(CopyAction {
 			action: "act_123".to_owned()
 		})
 	);

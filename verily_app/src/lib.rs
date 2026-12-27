@@ -61,6 +61,7 @@ pub use routes::AppDetail;
 pub use routes::Approve;
 pub use routes::Capture;
 pub use routes::Consent;
+pub use routes::CopyAction;
 pub use routes::EditAction;
 pub use routes::Link;
 pub use routes::Navigation;

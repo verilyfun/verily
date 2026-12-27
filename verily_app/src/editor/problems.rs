@@ -800,7 +800,7 @@ pub(super) mod tests {
 		}
 	}
 
-	fn river_club() -> VerilyAppRow {
+	pub(in crate::editor) fn river_club() -> VerilyAppRow {
 		VerilyAppRow {
 			id: "club".into(),
 			name: "River Club".into(),
