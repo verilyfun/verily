@@ -76,7 +76,7 @@ enum Change {
 	Add(String),
 	Revoke(VerilyAppKey),
 	Remove(String),
-	RotateSecret,
+	RotateSecret(RotateAppWebhookSecret),
 }
 
 #[derive(Clone)]
@@ -126,8 +126,8 @@ async fn apply(app_id: String, change: Change) -> Result<Panel, FnError> {
 			call_with(RemoveAppRedirectUri { app_id, uri }, options).await?;
 			Ok(Panel::Ready)
 		}
-		Change::RotateSecret => {
-			let result = call_with(RotateAppWebhookSecret { app_id }, options).await?;
+		Change::RotateSecret(rotation) => {
+			let result = call_with(rotation, options).await?;
 			Ok(Panel::Secret(result.webhook_secret_once))
 		}
 	}
@@ -136,7 +136,19 @@ async fn apply(app_id: String, change: Change) -> Result<Panel, FnError> {
 /// Manages one partner Verily App.
 #[component]
 pub fn Page(route: &AppDetail, navigation: &Navigation) -> Element {
+	manage(route, navigation, apply)
+}
+
+fn manage<F>(
+	route: &AppDetail,
+	navigation: &Navigation,
+	apply: impl Fn(String, Change) -> F + Clone + Send + Sync + 'static,
+) -> Element
+where
+	F: Future<Output = Result<Panel, FnError>> + 'static,
+{
 	let l10n = use_l10n();
+	let panel = remember("app_detail.panel", || Panel::Ready);
 	let apps = use_rpc_query(|| ListMyApps {});
 	let back = navigation.clone();
 	let current = apps
@@ -146,7 +158,10 @@ pub fn Page(route: &AppDetail, navigation: &Navigation) -> Element {
 		.as_ref()
 		.map(|a| a.name.clone())
 		.unwrap_or_else(|| l10n.apps_title().into());
-	let body = if apps.is_error() {
+	let body = if let Some(credential) = credential(panel) {
+		// Nothing else has it, so it stays whatever the list says meanwhile.
+		credential
+	} else if apps.is_error() {
 		chrome::Failed(
 			l10n.apps_load_failed_title(),
 			l10n.dialog_retry(),
@@ -155,7 +170,7 @@ pub fn Page(route: &AppDetail, navigation: &Navigation) -> Element {
 			},
 		)
 	} else if let Some(app) = &current {
-		detail(app)
+		detail(app, panel, apply)
 	} else if apps.is_loading() {
 		chrome::Loading(l10n.apps_loading())
 	} else {
@@ -187,10 +202,16 @@ pub fn Page(route: &AppDetail, navigation: &Navigation) -> Element {
 	)
 }
 
-fn detail(app: &VerilyAppRow) -> Element {
+fn detail<F>(
+	app: &VerilyAppRow,
+	panel: RwSignal<Panel>,
+	apply: impl Fn(String, Change) -> F + Clone + Send + Sync + 'static,
+) -> Element
+where
+	F: Future<Output = Result<Panel, FnError>> + 'static,
+{
 	let l10n = use_l10n();
 	let client = use_query_client();
-	let panel = remember("app_detail.panel", || Panel::Ready);
 	let visit = crate::partner_visit_active();
 	let redirect = remember("app_detail.redirect", String::new);
 	let test = last_test();
@@ -203,20 +224,22 @@ fn detail(app: &VerilyAppRow) -> Element {
 			) {
 			return;
 		}
-		if matches!(change, Change::Update(_) | Change::RotateSecret) {
+		if matches!(change, Change::Update(_) | Change::RotateSecret(_)) {
 			// The last test was about what this changes.
 			test.update(|(_, test)| *test = Test::Ready);
 		}
 		panel.set(Panel::Pending);
-		let app_id = app_id.clone();
 		let client = client.clone();
+		let adding = matches!(change, Change::Add(_));
+		let result = apply(app_id.clone(), change);
 		Executor::spawn_local(async move {
-			let adding = matches!(change, Change::Add(_));
-			let result = apply(app_id, change).await;
-			// A secret never changes the list. Keep the reveal independent of
-			// refetch failures, and settle destructive edits before enabling controls.
-			if !matches!(result, Ok(Panel::Secret(_))) {
-				client.invalidate_scope(&query_scope::<ListMyApps>()).await;
+			let result = result.await;
+			// Whoever leaves and comes back sees what this changed, too.
+			let listed = client.invalidate_scope(&query_scope::<ListMyApps>());
+			// A new credential doesn't wait for the list. Settle destructive edits
+			// before enabling controls.
+			if !matches!(result, Ok(Panel::Key(_) | Panel::Secret(_))) {
+				listed.await;
 			}
 			if visit.try_get() == Some(true) && matches!(panel.try_get(), Some(Panel::Pending)) {
 				if adding && result.is_ok() {
@@ -260,25 +283,7 @@ fn controls(
 	}
 	let mut body = View().class(theme::STACK);
 	match panel.get() {
-		Panel::Confirm(change) => return confirmation(change, panel, submit),
-		Panel::Key(value) => {
-			return reveal(
-				l10n.apps_key_title(),
-				l10n.apps_key_warning(),
-				l10n.apps_key_copy(),
-				value,
-				panel,
-			);
-		}
-		Panel::Secret(value) => {
-			return reveal(
-				l10n.apps_secret_title(),
-				l10n.apps_secret_warning(),
-				l10n.apps_secret_copy(),
-				value,
-				panel,
-			);
-		}
+		Panel::Confirm(change) => return confirmation(app, change, panel, submit),
 		Panel::Pending => return chrome::Loading(l10n.apps_loading()),
 		Panel::Failed(message) => {
 			body = body.child(chrome::Body(message).role(AriaRole::Alert));
@@ -286,7 +291,8 @@ fn controls(
 		Panel::Saved => {
 			body = body.child(chrome::Body(l10n.apps_webhook_saved()).role(AriaRole::Status));
 		}
-		Panel::Ready => {}
+		// A credential has the page to itself.
+		Panel::Ready | Panel::Key(_) | Panel::Secret(_) => {}
 	}
 	let revoke = UpdateApp {
 		app_id: app.id.clone(),
@@ -307,34 +313,52 @@ fn controls(
 		))
 }
 
-fn reveal(
-	title: &str,
-	warning: &str,
-	copy: &str,
-	value: String,
-	panel: RwSignal<Panel>,
-) -> Element {
-	chrome::Card(
+/// A new key or signing secret, until its owner has saved it.
+fn credential(panel: RwSignal<Panel>) -> Option<Element> {
+	let l10n = use_l10n();
+	let (title, warning, copy, value) = match panel.get() {
+		Panel::Key(value) => (
+			l10n.apps_key_title(),
+			l10n.apps_key_warning(),
+			l10n.apps_key_copy(),
+			value,
+		),
+		Panel::Secret(value) => (
+			l10n.apps_secret_title(),
+			l10n.apps_secret_warning(),
+			l10n.apps_secret_copy(),
+			value,
+		),
+		_ => return None,
+	};
+	let client = use_query_client();
+	Some(chrome::Card(
 		765,
 		Fragment::new()
 			.with(chrome::Title(title))
 			.with(chrome::Muted(warning))
 			.with(copyable_code(value, title, copy, 766))
 			.with(chrome::Quiet(
-				use_l10n().apps_key_saved(),
-				move || panel.set(Panel::Ready),
+				l10n.apps_key_saved(),
+				move || {
+					panel.set(Panel::Ready);
+					// The page shows the new key, or which version signs now.
+					drop(client.invalidate_scope(&query_scope::<ListMyApps>()));
+				},
 				false,
 				767,
 			)),
-	)
+	))
 }
 
 fn confirmation(
+	app: &VerilyAppRow,
 	change: Change,
 	panel: RwSignal<Panel>,
 	submit: impl Fn(Change) + Send + Sync + 'static,
 ) -> Element {
 	let l10n = use_l10n();
+	let mut last_use = None;
 	let (title, body, label) = match &change {
 		Change::Update(edit) if !edit.active => (
 			l10n.apps_revoke_app_title(&edit.name),
@@ -346,17 +370,22 @@ fn confirmation(
 			edit.name.clone(),
 			l10n.apps_redirect_remove_confirm(),
 		),
-		Change::Revoke(key) => (
-			l10n.apps_revoke_key_title().into(),
-			l10n.apps_revoke_key_body(&key.prefix),
-			l10n.apps_revoke_confirm(),
-		),
+		Change::Revoke(key) => {
+			// The list can bring a newer use while the owner decides.
+			let key = app.keys.iter().find(|row| row.id == key.id).unwrap_or(key);
+			last_use = key_last_use(key, l10n);
+			(
+				l10n.apps_revoke_key_title().into(),
+				l10n.apps_revoke_key_body(&key.prefix),
+				l10n.apps_revoke_confirm(),
+			)
+		}
 		Change::Remove(uri) => (
 			l10n.apps_redirect_remove_title().into(),
 			l10n.apps_redirect_remove_body(uri),
 			l10n.apps_redirect_remove_confirm(),
 		),
-		Change::RotateSecret => (
+		Change::RotateSecret(_) => (
 			l10n.apps_secret_rotate().into(),
 			l10n.apps_secret_help().into(),
 			l10n.apps_secret_rotate(),
@@ -370,6 +399,7 @@ fn confirmation(
 		Fragment::new()
 			.with(chrome::Title(title))
 			.with(chrome::Body(body))
+			.with(last_use.map(chrome::Body))
 			.with(chrome::Quiet(
 				l10n.dialog_cancel(),
 				move || panel.set(Panel::Ready),
@@ -388,9 +418,10 @@ fn confirmation(
 fn webhook(
 	app: &VerilyAppRow,
 	panel: RwSignal<Panel>,
-	submit: impl Fn(Change) + Send + Sync + 'static,
+	submit: impl Fn(Change) + Clone + Send + Sync + 'static,
 ) -> Element {
 	let l10n = use_l10n();
+	let secret = secret(app, panel, submit.clone());
 	let name = remember("app_detail.name", || app.name.clone());
 	let webhook = remember("app_detail.webhook", || {
 		app.webhook_url.clone().unwrap_or_default()
@@ -469,12 +500,65 @@ fn webhook(
 				759,
 			))
 			.with(testable)
-			.with(chrome::Quiet(
-				l10n.apps_secret_rotate(),
-				move || panel.set(Panel::Confirm(Change::RotateSecret)),
+			.with(secret),
+	)
+}
+
+/// Which secret signs the App's calls, and the button for the next one.
+fn secret(
+	app: &VerilyAppRow,
+	panel: RwSignal<Panel>,
+	submit: impl Fn(Change) + Send + Sync + 'static,
+) -> Element {
+	let l10n = use_l10n();
+	let body = View().class(theme::STACK);
+	// The server refuses this once the App has another secret than the page shows.
+	let change = Change::RotateSecret(RotateAppWebhookSecret {
+		app_id: app.id.clone(),
+		seen_version: app.signing_secret_version,
+	});
+	// An older server doesn't say which.
+	let Some(version) = app.signing_secret_version else {
+		return body.child(rotate(change, panel));
+	};
+	// It had a secret, but nothing can sign now, and the server makes no other.
+	if !app.webhook_signed && version > 0 {
+		return body.child(chrome::Body(l10n.apps_delivery_unavailable()));
+	}
+	let about = View().class("flex flex-col gap-1");
+	if !app.webhook_signed {
+		return body
+			.child(
+				about
+					.child(chrome::Body(l10n.apps_secret_none()))
+					.child(chrome::Muted(l10n.apps_secret_none_help())),
+			)
+			// This replaces nothing, so there's nothing to confirm.
+			.child(chrome::Quiet(
+				l10n.apps_secret_issue(),
+				move || submit(change.clone()),
 				false,
 				760,
-			)),
+			));
+	}
+	let overlap = app
+		.previous_secret_until_unix
+		.and_then(|until| moment(until, l10n))
+		.map(|until| chrome::Muted(l10n.apps_secret_overlap(&until)));
+	body.child(
+		about
+			.child(chrome::Body(l10n.apps_secret_version(version)))
+			.children(overlap),
+	)
+	.child(rotate(change, panel))
+}
+
+fn rotate(change: Change, panel: RwSignal<Panel>) -> Element {
+	chrome::Quiet(
+		use_l10n().apps_secret_rotate(),
+		move || panel.set(Panel::Confirm(change.clone())),
+		false,
+		760,
 	)
 }
 
@@ -491,20 +575,7 @@ fn keys(
 		body = body.child(chrome::Muted(l10n.apps_active_keys(0)));
 	}
 	for key in &app.keys {
-		if key.revoked || !app.active {
-			body = body
-				.child(plain_code(key.prefix.clone()))
-				.child(chrome::Muted(l10n.apps_status_revoked()));
-		} else {
-			let key = key.clone();
-			let seed = chrome::seed_for(&key.id);
-			body = body.child(chrome::Quiet(
-				l10n.apps_revoke_key_tooltip(&key.prefix),
-				move || panel.set(Panel::Confirm(Change::Revoke(key.clone()))),
-				false,
-				seed,
-			));
-		}
+		body = body.child(key_entry(key, app.active, panel));
 	}
 	if app.active && app.keys.iter().filter(|key| !key.revoked).count() >= 2 {
 		body = body.child(chrome::Muted(l10n.apps_key_limit()));
@@ -517,6 +588,61 @@ fn keys(
 		));
 	}
 	chrome::Card(761, Fragment::new().with(body))
+}
+
+/// One key: its first characters, what the server knows of it, and the button
+/// that revokes it.
+fn key_entry(key: &VerilyAppKey, active: bool, panel: RwSignal<Panel>) -> Element {
+	let l10n = use_l10n();
+	let revoked = key.revoked || !active;
+	let made = key.created_at_unix.and_then(|at| moment(at, l10n));
+	let stopped = revoked.then(|| {
+		key.revoked_at_unix
+			.and_then(|at| moment(at, l10n))
+			.map_or_else(
+				|| l10n.apps_status_revoked().to_owned(),
+				|at| l10n.apps_key_revoked_on(&at),
+			)
+	});
+	let dates = [
+		made.map(|at| l10n.apps_key_created(&at)),
+		key_last_use(key, l10n),
+		stopped,
+	];
+	let revoke = (!revoked).then(|| {
+		let change = key.clone();
+		chrome::Quiet(
+			l10n.apps_revoke_confirm(),
+			move || panel.set(Panel::Confirm(Change::Revoke(change.clone()))),
+			false,
+			chrome::seed_for(&key.id),
+		)
+		.aria_label(l10n.apps_revoke_key_tooltip(&key.prefix))
+	});
+	View()
+		.class("flex flex-col gap-1")
+		.child(
+			View()
+				.class("flex flex-row flex-wrap items-center justify-between gap-3")
+				.child(
+					View()
+						.class("grow shrink basis-40 min-w-0")
+						.child(plain_code(key.prefix.clone())),
+				)
+				.children(revoke),
+		)
+		.children(dates.into_iter().flatten().map(chrome::Muted))
+}
+
+/// When a key was last used, as far as Verily knows. An older server sends no
+/// dates at all, and then this says nothing.
+fn key_last_use(key: &VerilyAppKey, l10n: L10n) -> Option<String> {
+	key.created_at_unix?;
+	let used = key.last_used_at_unix.and_then(|at| moment(at, l10n));
+	Some(used.map_or_else(
+		|| l10n.apps_key_no_use().to_owned(),
+		|at| l10n.apps_key_last_used(&at),
+	))
 }
 
 fn redirects(
@@ -1071,6 +1197,18 @@ mod tests {
 		ButtonState, Visit, button, copied, credential_count, serve_from, tester,
 	};
 
+	/// A working key, from a server that doesn't say when anything happened.
+	fn key(name: &str) -> VerilyAppKey {
+		VerilyAppKey {
+			id: name.into(),
+			prefix: format!("vly_{name}"),
+			revoked: false,
+			created_at_unix: None,
+			last_used_at_unix: None,
+			revoked_at_unix: None,
+		}
+	}
+
 	fn app(active: bool) -> VerilyAppRow {
 		VerilyAppRow {
 			id: "first".into(),
@@ -1079,18 +1217,15 @@ mod tests {
 			active,
 			webhook_url: None,
 			webhook_signed: true,
+			signing_secret_version: None,
+			previous_secret_until_unix: None,
 			key_prefix: "vly_current".into(),
 			keys: vec![
 				VerilyAppKey {
-					id: "old".into(),
-					prefix: "vly_old".into(),
 					revoked: true,
+					..key("old")
 				},
-				VerilyAppKey {
-					id: "current".into(),
-					prefix: "vly_current".into(),
-					revoked: false,
-				},
+				key("current"),
 			],
 			redirect_uris: vec!["demo://return".into()],
 		}
@@ -1128,9 +1263,411 @@ mod tests {
 				[Change::Update(edit)] =>
 					action == "Revoke this App" && edit.app_id == "first" && !edit.active,
 				[Change::Remove(uri)] => action == "Remove demo://return" && uri == "demo://return",
-				[Change::RotateSecret] => action == "Rotate secret",
+				[Change::RotateSecret(_)] => action == "Rotate secret",
 				_ => false,
 			});
+		}
+	}
+
+	/// The App's own part of the page, and what its buttons send.
+	fn settings(app: VerilyAppRow) -> (leptoskit_testing::WidgetTester, Arc<Mutex<Vec<Change>>>) {
+		crate::test_runtime::set_clock(1_798_231_585_000);
+		let sent = Arc::new(Mutex::new(Vec::new()));
+		let seen = sent.clone();
+		let mut ui = tester(move || {
+			let seen = seen.clone();
+			controls(
+				&app,
+				remember("panel", || Panel::Ready),
+				remember("uri", String::new),
+				move |change| seen.lock().unwrap().push(change),
+			)
+		});
+		ui.resize(390.0, 2400.0).unwrap();
+		(ui, sent)
+	}
+
+	/// The lines between two others.
+	fn between(ui: &leptoskit_testing::WidgetTester, start: &str, end: &str) -> Vec<String> {
+		let lines = lines(ui).into_iter();
+		let after = lines.skip_while(|line| line != start).skip(1);
+		after.take_while(|line| line != end).collect()
+	}
+
+	const MADE: Option<i64> = Some(1_735_894_800);
+	const USED: Option<i64> = Some(1_767_430_800);
+	const REVOKED: Option<i64> = Some(1_767_434_400);
+
+	#[test]
+	fn each_key_says_when_it_was_made_last_used_and_revoked() {
+		let dated = |name| VerilyAppKey {
+			created_at_unix: MADE,
+			..key(name)
+		};
+		let used = |name| VerilyAppKey {
+			last_used_at_unix: USED,
+			..dated(name)
+		};
+		let revoked = |key| VerilyAppKey {
+			revoked: true,
+			revoked_at_unix: REVOKED,
+			..key
+		};
+		let made = "Made 3 January 2025, 09:00 UTC";
+		let last = "Last used 3 January, 09:00 UTC";
+		let gone = "Revoked 3 January, 10:00 UTC";
+		let unused = "No use recorded";
+		let shown = |active, keys: Vec<VerilyAppKey>| {
+			let (ui, _) = settings(VerilyAppRow {
+				keys,
+				..app(active)
+			});
+			let end = if active {
+				"New key"
+			} else {
+				"nothing comes after them"
+			};
+			between(&ui, "Keys", end)
+		};
+
+		assert_eq!(
+			shown(
+				true,
+				vec![used("a"), revoked(used("b")), revoked(dated("c"))]
+			),
+			[
+				"vly_a", "Revoke", made, last, //
+				"vly_b", made, last, gone, //
+				"vly_c", made, unused, gone,
+			]
+		);
+		assert_eq!(
+			shown(true, vec![dated("a")]),
+			["vly_a", "Revoke", made, unused]
+		);
+		// Revoking the App stops its keys without a date of their own.
+		let stopped = VerilyAppKey {
+			revoked: true,
+			..used("a")
+		};
+		assert_eq!(
+			shown(false, vec![stopped, revoked(dated("b"))]),
+			["vly_a", made, last, "Revoked", "vly_b", made, unused, gone]
+		);
+		// An older server says nothing, so the page doesn't call a key unused.
+		let old = VerilyAppKey {
+			revoked: true,
+			..key("b")
+		};
+		assert_eq!(
+			shown(true, vec![key("a"), old]),
+			["vly_a", "Revoke", "vly_b", "Revoked"]
+		);
+	}
+
+	#[test]
+	fn the_last_use_is_there_when_the_owner_revokes_a_key() {
+		const BODY: &str =
+			"Requests sent with vly_a stop working right away. Any other key keeps working.";
+		for (created_at_unix, last_used_at_unix, use_) in [
+			(MADE, USED, Some("Last used 3 January, 09:00 UTC")),
+			(MADE, None, Some("No use recorded")),
+			(None, None, None),
+		] {
+			let keys = vec![VerilyAppKey {
+				created_at_unix,
+				last_used_at_unix,
+				..key("a")
+			}];
+			let (mut ui, sent) = settings(VerilyAppRow { keys, ..app(true) });
+			ui.tap(&button("Revoke vly_a")).unwrap();
+			let lines = lines(&ui);
+			let expected = ["Revoke this key?", BODY].into_iter().chain(use_);
+			let expected = expected.chain(["Cancel", "Revoke"]);
+			assert_eq!(lines, expected.collect::<Vec<_>>());
+			ui.tap(&button("Revoke")).unwrap();
+			assert!(
+				matches!(sent.lock().unwrap().as_slice(), [Change::Revoke(key)] if key.id == "a")
+			);
+		}
+	}
+
+	#[test]
+	fn a_use_while_the_owner_decides_shows_up_in_the_question() {
+		let used = |at| VerilyAppRow {
+			keys: vec![VerilyAppKey {
+				created_at_unix: MADE,
+				last_used_at_unix: at,
+				..key("a")
+			}],
+			..app(true)
+		};
+		let mut page = page(None, true, true);
+		let list = |page: &mut Visit, at| {
+			LISTED.set(vec![used(at)]);
+			list_apps(&page.client);
+			page.ui.pump();
+		};
+		list(&mut page, USED);
+		page.press("Revoke vly_a", 0);
+		assert_eq!(page.shows("Last used 3 January, 09:00 UTC"), 1);
+		list(&mut page, REVOKED);
+		assert_eq!(page.shows("Last used 3 January, 10:00 UTC"), 1);
+		assert_eq!(page.shows("Revoke this key?"), 1);
+	}
+
+	#[test]
+	fn the_page_says_which_secret_signs_and_until_when_the_last_one_does() {
+		for (version, until, shown) in [
+			(Some(1), None, &["Signing secret: version 1"][..]),
+			(Some(0), None, &["Signing secret: version 0"]),
+			(
+				Some(2),
+				USED,
+				&[
+					"Signing secret: version 2",
+					"The previous one also signs until 3 January, 09:00 UTC.",
+				],
+			),
+			// An older server.
+			(None, None, &[]),
+		] {
+			let app = VerilyAppRow {
+				signing_secret_version: version,
+				previous_secret_until_unix: until,
+				..app(true)
+			};
+			let (mut ui, sent) = settings(app);
+			assert_eq!(between(&ui, "Save changes", "Rotate secret"), shown);
+			ui.tap(&button("Rotate secret")).unwrap();
+			assert!(ui.find(&button("Cancel")).is_ok());
+			assert!(sent.lock().unwrap().is_empty());
+			ui.tap(&button("Rotate secret")).unwrap();
+			assert_eq!(rotations(&sent), [("first".into(), version)]);
+		}
+	}
+
+	/// The App and the version of its secret in each call for a new secret.
+	fn rotations(sent: &Mutex<Vec<Change>>) -> Vec<(String, Option<i64>)> {
+		let sent = sent.lock().unwrap();
+		let call = |change: &Change| match change {
+			Change::RotateSecret(call) => (call.app_id.clone(), call.seen_version),
+			_ => panic!("another change"),
+		};
+		sent.iter().map(call).collect()
+	}
+
+	#[test]
+	fn an_app_without_a_secret_says_why_to_issue_one() {
+		let app = VerilyAppRow {
+			webhook_signed: false,
+			signing_secret_version: Some(0),
+			..app(true)
+		};
+		let (mut ui, sent) = settings(app);
+		assert_eq!(
+			between(&ui, "Save changes", "Issue secret"),
+			[
+				"No signing secret yet",
+				"Issue one so your server can check that each call came from Verily.",
+			]
+		);
+		assert!(ui.find_all(&button("Rotate secret")).is_empty());
+		// It replaces nothing, so there's nothing to confirm.
+		ui.tap(&button("Issue secret")).unwrap();
+		assert_eq!(rotations(&sent), [("first".into(), Some(0))]);
+	}
+
+	/// The server refuses to make another secret for such an App.
+	#[test]
+	fn an_app_whose_secret_cannot_sign_offers_no_other() {
+		let (ui, _) = settings(VerilyAppRow {
+			webhook_signed: false,
+			signing_secret_version: Some(1),
+			..app(true)
+		});
+		assert_eq!(
+			between(&ui, "Save changes", "Keys"),
+			["Webhooks aren't available right now. This isn't a problem with your server."]
+		);
+		for name in ["Issue secret", "Rotate secret"] {
+			assert!(ui.find_all(&button(name)).is_empty(), "{name}");
+		}
+	}
+
+	#[test]
+	fn an_answer_from_before_the_dates_still_reads() {
+		let row: VerilyAppRow = serde_json::from_value(serde_json::json!({
+			"id": "first", "name": "Hiker", "slug": "hiker", "webhook_url": null,
+			"webhook_signed": true, "active": true, "key_prefix": "vly_current",
+			"keys": [
+				{ "id": "old", "prefix": "vly_old", "revoked": true },
+				{ "id": "current", "prefix": "vly_current", "revoked": false },
+			],
+			"redirect_uris": ["demo://return"],
+		}))
+		.unwrap();
+		assert_eq!(row, app(true));
+	}
+
+	const FAILED: &str = "We couldn't load your apps";
+
+	/// The App's page with a server that answers every change with `answer`.
+	/// Reading the list fails, as always in a unit test, until [`Self::list`].
+	struct Managed {
+		ui: leptoskit_testing::WidgetTester,
+		client: QueryClient,
+		/// Whether its owner is on another page.
+		away: RwSignal<bool>,
+	}
+
+	impl Managed {
+		fn open(app: VerilyAppRow, answer: fn() -> Result<Panel, FnError>) -> Self {
+			crate::test_runtime::set_clock(1_798_231_585_000);
+			LISTED.set(vec![app]);
+			let shared = Arc::new(Mutex::new(None));
+			let seen = shared.clone();
+			let mut ui = tester(move || {
+				let away = remember("away", || false);
+				seen.lock().unwrap().get_or_insert_with(|| {
+					list_apps(&use_query_client());
+					(use_query_client(), away)
+				});
+				if away.get() {
+					// A visit takes this with it when it ends.
+					remember("app_detail.panel", || Panel::Ready).set(Panel::Ready);
+					return View();
+				}
+				let route = AppDetail {
+					app: "first".into(),
+				};
+				let navigation = Navigation::new(Route::AppDetail(route.clone()));
+				manage(
+					&route,
+					&navigation,
+					move |_, _| std::future::ready(answer()),
+				)
+			});
+			ui.resize(390.0, 9000.0).unwrap();
+			let (client, away) = shared.lock().unwrap().take().unwrap();
+			Self { ui, client, away }
+		}
+
+		fn press(&mut self, name: &str) {
+			self.ui.tap(&button(name)).unwrap();
+			wait(&mut self.ui, 0);
+		}
+
+		/// Answers the page's question for the list, or tells it unasked.
+		fn list(&mut self, apps: Vec<VerilyAppRow>) {
+			self.client.cancel_queries(QueryFilter::all());
+			crate::test_runtime::settle();
+			LISTED.set(apps);
+			list_apps(&self.client);
+			self.ui.pump();
+		}
+
+		/// Whether the page waits for the list.
+		fn reads(&self) -> bool {
+			let list = QueryFilter::scope(&query_scope::<ListMyApps>());
+			self.client.fetching_count_matching(list) == 1
+		}
+
+		fn shows(&self, text: &str) -> usize {
+			self.ui.find_all(&Finder::text(text)).len()
+		}
+	}
+
+	/// The page right after it got a new credential, and how often it shows it.
+	fn new_credentials() -> [(Managed, impl Fn(&Managed) -> usize); 2] {
+		let count = |label: &'static str| {
+			move |page: &Managed| credential_count(&page.ui, label, "synthetic-once")
+		};
+		let mut key = Managed::open(app(true), || Ok(Panel::Key("synthetic-once".into())));
+		key.press("New key");
+		let mut secret = Managed::open(app(true), || Ok(Panel::Secret("synthetic-once".into())));
+		secret.press("Rotate secret");
+		secret.press("Rotate secret");
+		[
+			(key, count("Save your app key")),
+			(secret, count("Save your signing secret")),
+		]
+	}
+
+	#[test]
+	fn a_new_credential_does_not_wait_for_the_list() {
+		for (page, shown) in new_credentials() {
+			assert!(page.reads());
+			assert_eq!(shown(&page), 1);
+		}
+	}
+
+	#[test]
+	fn a_new_credential_stays_whatever_the_list_says() {
+		for (mut page, shown) in new_credentials() {
+			// The first read fails.
+			wait(&mut page.ui, 20);
+			assert_eq!((shown(&page), page.shows(FAILED)), (1, 0));
+			// So does the one that the page makes once its list is 30 seconds old.
+			page.list(vec![app(true)]);
+			wait(&mut page.ui, 31);
+			assert!(page.reads());
+			wait(&mut page.ui, 20);
+			assert_eq!((shown(&page), page.shows(FAILED)), (1, 0));
+			// Another tab revoked the App, or the list no longer has it.
+			for apps in [vec![app(false)], vec![]] {
+				page.list(apps);
+				assert_eq!(shown(&page), 1);
+			}
+		}
+	}
+
+	#[test]
+	fn the_list_is_read_again_after_a_new_credential_is_saved() {
+		for (mut page, shown) in new_credentials() {
+			page.list(vec![app(true)]);
+			assert!(!page.reads());
+			page.press("I've saved it");
+			assert!(page.reads());
+			assert_eq!(shown(&page), 0);
+			assert_eq!(page.ui.find_all(&button("New key")).len(), 1);
+		}
+	}
+
+	/// The old list doesn't have the new key, so they could make another.
+	#[test]
+	fn whoever_leaves_a_new_credential_does_not_come_back_to_the_old_list() {
+		for (mut page, _) in new_credentials() {
+			page.away.set(true);
+			wait(&mut page.ui, 10);
+			page.away.set(false);
+			wait(&mut page.ui, 0);
+			assert_eq!(page.shows(FAILED), 1);
+		}
+	}
+
+	#[test]
+	fn a_refused_secret_says_why_and_shows_the_one_that_signs() {
+		const WHY: &str = "This App already has a newer signing secret, so nothing was changed. Use that one, or rotate it if you don't have it.";
+		let version = |signed, version| VerilyAppRow {
+			webhook_signed: signed,
+			signing_secret_version: Some(version),
+			..app(true)
+		};
+		for (shown, presses, signs) in [
+			(version(false, 0), &["Issue secret"][..], 1),
+			(version(true, 1), &["Rotate secret", "Rotate secret"], 2),
+		] {
+			let mut page = Managed::open(shown, || Err(FnError::Server("secretChanged".into())));
+			for press in presses {
+				page.press(press);
+			}
+			assert!(page.reads());
+			page.list(vec![version(true, signs)]);
+			assert!(says(&page.ui, AriaRole::Alert, WHY));
+			assert_eq!(page.shows(&format!("Signing secret: version {signs}")), 1);
+			assert_eq!(page.ui.find_all(&button("Issue secret")).len(), 0);
+			assert_eq!(page.ui.find_all(&button("Rotate secret")).len(), 1);
 		}
 	}
 
@@ -2123,12 +2660,8 @@ EOF"#
 	#[test]
 	fn dismissing_the_reveal_drops_the_value_on_the_next_render() {
 		let mut ui = tester(|| {
-			controls(
-				&app(true),
-				remember("panel", || Panel::Secret("synthetic-once".into())),
-				remember("uri", String::new),
-				|_| panic!(),
-			)
+			let panel = remember("panel", || Panel::Secret("synthetic-once".into()));
+			View().children(credential(panel))
 		});
 		let count = |ui: &leptoskit_testing::WidgetTester| {
 			credential_count(ui, "Save your signing secret", "synthetic-once")
@@ -2154,13 +2687,8 @@ EOF"#
 			),
 		] {
 			let ui = tester(move || {
-				let panel = panel.clone();
-				controls(
-					&app(true),
-					remember("panel", || panel),
-					remember("uri", String::new),
-					|_| panic!(),
-				)
+				let panel = remember("panel", || panel.clone());
+				View().children(credential(panel))
 			});
 			assert!(ui.find(&button(copy)).is_ok(), "{copy}");
 			assert!(ui.find_all(&button(other)).is_empty());
@@ -2213,7 +2741,8 @@ EOF"#
 			});
 			let navigation = Navigation::new(first.clone());
 			let _ = crate::route(&shared, &navigation);
-			let panel = remember("app_detail.panel", || Panel::Pending);
+			let panel = remember("app_detail.panel", || Panel::Ready);
+			panel.set(Panel::Pending);
 			let _ = crate::route(&shared, &navigation);
 			assert!(matches!(panel.try_get(), Some(Panel::Pending)));
 			navigation.replace(Route::AppDetail(AppDetail {

@@ -61,6 +61,7 @@ use crate::schema::VerilyAppLinkRow;
 use crate::schema::VerilyAppRedirectUriRow;
 use crate::schema::VerilyAppRow;
 use crate::schema::VerilyAppWebhookDeliveryRow;
+use crate::webhook::WebhookMaster;
 
 /// How long an App has to exchange a link code.
 const LINK_CODE_LIFETIME: Duration = Duration::minutes(5);
@@ -119,9 +120,10 @@ pub async fn list_my_apps(cx: &rpc::QueryCx) -> rpc::Result<Vec<VerilyAppDto>> {
 		.all(cx.db())
 		.await
 		.map_err(db)?;
+	let master = &backend(cx.context())?.webhook_master;
 	let mut out = Vec::with_capacity(rows.len());
 	for row in rows {
-		out.push(app_dto(cx.db(), row).await?);
+		out.push(app_dto(cx.db(), master, row).await?);
 	}
 	Ok(out)
 }
@@ -196,12 +198,13 @@ pub async fn create_app(
 		key_prefix,
 		key_hash,
 		revoked_at: None,
+		last_used_at: None,
 	}
 	.insert(cx.tx())
 	.await
 	.map_err(db)?;
 
-	let dto = app_dto(cx.tx(), app_row).await?;
+	let dto = app_dto(cx.tx(), master, app_row).await?;
 	Ok(VerilyAppCreated {
 		app: dto,
 		api_key_once,
@@ -287,19 +290,34 @@ pub async fn update_app(
 	if changed != 1 {
 		return Err(rpc::Error::conflict("appChanged"));
 	}
-	app_dto(cx.tx(), row).await
+	app_dto(cx.tx(), &backend(cx.context())?.webhook_master, row).await
 }
 
 /// Advance exactly one version. A second rotation retires the older predecessor.
+///
+/// `seen_version` is the one that the owner's page showed. An older app sends
+/// none.
 pub async fn rotate_app_webhook_secret(
 	cx: &rpc::MutationCx,
 	app_id: String,
+	seen_version: Option<i64>,
 ) -> rpc::Result<VerilyAppSecretRotated> {
 	let app = editable_app(cx, &app_id).await?;
 	let master = &backend(cx.context())?.webhook_master;
-	master
-		.keys(&app)
-		.map_err(|_| rpc::Error::retry("webhooksUnavailable"))?;
+	// An App gets its first secret only if nothing says that it had one before.
+	let first = app.webhook_secret_version == 0
+		&& app.webhook_key_id.is_none()
+		&& app.webhook_secret_rotated_at.is_none()
+		&& app.legacy_webhook_secret.is_none();
+	if !first {
+		master
+			.keys(&app)
+			.map_err(|_| rpc::Error::retry("webhooksUnavailable"))?;
+	}
+	// Another tab or device made a secret since. Nobody asked to replace that one.
+	if seen_version.is_some_and(|seen| seen != app.webhook_secret_version) {
+		return Err(rpc::Error::conflict("secretChanged"));
+	}
 	let version = app
 		.webhook_secret_version
 		.checked_add(1)
@@ -386,6 +404,7 @@ pub async fn rotate_app_key(
 		key_prefix: key_prefix.clone(),
 		key_hash,
 		revoked_at: None,
+		last_used_at: None,
 	}
 	.insert(cx.tx())
 	.await
@@ -445,7 +464,7 @@ pub async fn add_app_redirect_uri(
 	.insert(cx.tx())
 	.await
 	.map_err(db)?;
-	app_dto(cx.tx(), app).await
+	app_dto(cx.tx(), &backend(cx.context())?.webhook_master, app).await
 }
 
 /// Remove every matching registration (older clients allowed duplicates).
@@ -1041,7 +1060,11 @@ fn returnable(uri: &str) -> bool {
 		})
 }
 
-async fn app_dto(connection: &impl Read, row: VerilyAppRow) -> Result<VerilyAppDto, rpc::Error> {
+async fn app_dto(
+	connection: &impl Read,
+	master: &WebhookMaster,
+	row: VerilyAppRow,
+) -> Result<VerilyAppDto, rpc::Error> {
 	let keys = VerilyAppKeyRow::query()
 		.filter(|k| k.app_id.eq(row.id))
 		.order_by(|k| k.created_at.desc())
@@ -1054,6 +1077,9 @@ async fn app_dto(connection: &impl Read, row: VerilyAppRow) -> Result<VerilyAppD
 			id: k.id.to_string(),
 			prefix: k.key_prefix,
 			revoked: !row.active || k.revoked_at.is_some(),
+			created_at_unix: Some(k.created_at.timestamp()),
+			last_used_at_unix: k.last_used_at.map(|used| used.timestamp()),
+			revoked_at_unix: k.revoked_at.map(|revoked| revoked.timestamp()),
 		})
 		.collect();
 	let key_prefix = keys
@@ -1069,9 +1095,17 @@ async fn app_dto(connection: &impl Read, row: VerilyAppRow) -> Result<VerilyAppD
 		.into_iter()
 		.map(|u| u.uri)
 		.collect();
+	// What signs a call decides this. A secret that the server can't make now
+	// signs none.
+	let previous_until = master
+		.keys(&row)
+		.ok()
+		.and_then(|keys| keys.previous_until(Utc::now()));
 	Ok(VerilyAppDto {
 		id: row.id.to_string(),
 		webhook_signed: row.webhook_identity().is_some(),
+		signing_secret_version: Some(row.webhook_secret_version),
+		previous_secret_until_unix: previous_until.map(|until| until.timestamp()),
 		name: row.name,
 		slug: row.slug,
 		webhook_url: row.webhook_url,

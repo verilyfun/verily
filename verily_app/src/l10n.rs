@@ -1495,10 +1495,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `An App can have two working keys. Revoke one to make another.`
 	fn apps_key_limit(&self) -> &'static str;
-	/// Shown for an App key that has never been used.
+	/// Shown for an App key without a date of its last use. It may be new, or from before Verily kept that date, so this doesn't say that it was never used.
 	///
-	/// `Not used yet`
-	fn apps_key_never_used(&self) -> &'static str;
+	/// `No use recorded`
+	fn apps_key_no_use(&self) -> &'static str;
 	/// When an App key was revoked.
 	///
 	/// `Revoked {date}`
@@ -1735,6 +1735,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Keep this secret only on {appName}'s server. Use it to check that each webhook call came from Verily.`
 	fn apps_secret_body(&self, app_name: &str) -> String;
+	/// The owner asked for a new signing secret on a page that showed an older one, or none.
+	///
+	/// `This App already has a newer signing secret, so nothing was changed. Use that one, or rotate it if you don't have it.`
+	fn apps_secret_changed(&self) -> &'static str;
 	/// Copies a newly issued signing secret.
 	///
 	/// `Copy secret`
@@ -1759,9 +1763,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Issue one so your server can check that each call came from Verily.`
 	fn apps_secret_none_help(&self) -> &'static str;
-	/// After a rotation, until when the previous secret keeps signing.
+	/// Under appsSecretVersion after a rotation, until when the previous secret keeps signing.
 	///
-	/// `Calls are signed with both this secret and the previous one until {date}, so you can switch over without missing any.`
+	/// `The previous one also signs until {date}.`
 	fn apps_secret_overlap(&self, date: &str) -> String;
 	/// Issues a new signing secret, replacing the current one.
 	///
@@ -7901,8 +7905,8 @@ impl Messages for En {
 	fn apps_key_limit(&self) -> &'static str {
 		"An App can have two working keys. Revoke one to make another."
 	}
-	fn apps_key_never_used(&self) -> &'static str {
-		"Not used yet"
+	fn apps_key_no_use(&self) -> &'static str {
+		"No use recorded"
 	}
 	fn apps_key_revoked_on(&self, date: &str) -> String {
 		format!("Revoked {date}")
@@ -8085,6 +8089,9 @@ impl Messages for En {
 			"Keep this secret only on {app_name}'s server. Use it to check that each webhook call came from Verily."
 		)
 	}
+	fn apps_secret_changed(&self) -> &'static str {
+		"This App already has a newer signing secret, so nothing was changed. Use that one, or rotate it if you don't have it."
+	}
 	fn apps_secret_copy(&self) -> &'static str {
 		"Copy secret"
 	}
@@ -8104,9 +8111,7 @@ impl Messages for En {
 		"Issue one so your server can check that each call came from Verily."
 	}
 	fn apps_secret_overlap(&self, date: &str) -> String {
-		format!(
-			"Calls are signed with both this secret and the previous one until {date}, so you can switch over without missing any."
-		)
+		format!("The previous one also signs until {date}.")
 	}
 	fn apps_secret_rotate(&self) -> &'static str {
 		"Rotate secret"

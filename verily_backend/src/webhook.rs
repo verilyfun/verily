@@ -146,6 +146,14 @@ impl WebhookKeys {
 		let (key, rotated) = self.previous.as_ref()?;
 		((Duration::zero()..OVERLAP).contains(&(now - *rotated))).then_some(key)
 	}
+
+	/// When the previous secret stops signing, while it still does.
+	pub fn previous_until(&self, now: Timestamp) -> Option<Timestamp> {
+		self.previous_at(now)?;
+		self.previous
+			.as_ref()
+			.map(|(_, rotated)| *rotated + OVERLAP)
+	}
 }
 
 #[cfg(test)]

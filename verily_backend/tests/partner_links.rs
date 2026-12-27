@@ -260,7 +260,10 @@ async fn individual_key_revocation_and_signing_secret_rotation_are_independent()
 		app_id: id.clone(),
 		key_id: app.app.keys[0].id.clone(),
 	};
-	let rotate = RotateAppWebhookSecret { app_id: id.clone() };
+	let rotate = RotateAppWebhookSecret {
+		app_id: id.clone(),
+		seen_version: None,
+	};
 	support::assert_unauthorized(world.call(&world.anonymous(), rotate.clone()).await);
 	assert_not_found(world.call(&user.identity, rotate.clone()).await);
 	assert_not_found(world.call(&user.identity, revoke.clone()).await);
@@ -344,6 +347,7 @@ async fn upgraded_secret_is_retained_only_for_the_first_rotation_overlap() {
 		.unwrap();
 		let rotate = RotateAppWebhookSecret {
 			app_id: row.id.to_string(),
+			seen_version: None,
 		};
 		let first = world.call(&owner.identity, rotate.clone()).await.unwrap();
 		assert_ne!(first.webhook_secret_once, "whsec_old");
@@ -411,6 +415,7 @@ async fn revoked_apps_are_read_only_even_for_a_stale_editor() {
 				&owner.identity,
 				RotateAppWebhookSecret {
 					app_id: app_id.clone(),
+					seen_version: None,
 				},
 			)
 			.await,
@@ -463,6 +468,7 @@ async fn disabled_or_closed_owner_cannot_manage_apps_with_a_stale_identity() {
 					who,
 					RotateAppWebhookSecret {
 						app_id: app_id.clone(),
+						seen_version: None,
 					},
 				)
 				.await,

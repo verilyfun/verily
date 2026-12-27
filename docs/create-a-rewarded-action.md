@@ -595,7 +595,8 @@ afterwards: **Actions this App confirms** has the key that your server sends as
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25/app-key-copied.png" alt="The card for a new App named Walking Club: its key with the button Copy key and the word Copied beside it, its signing secret with the button Copy secret, and the button I've saved both." width="390">
 
 If you lose the key, open the App and select **New key**, then revoke the old
-one. If you lose the secret, select **Rotate secret**.
+one. The page says when each key was last used, so you can see when your server
+has moved to the new one. If you lose the secret, select **Rotate secret**.
 
 If you add a **Webhook address**, open the App and select **Send a test**. Verily
 calls the saved address at once, and the page says what your server answered or

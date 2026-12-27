@@ -57,6 +57,9 @@ pub struct VerilyAppKeyRow {
 	#[db(private, min_len = 1, max_len = 64)]
 	pub key_hash: String,
 	pub revoked_at: Option<Timestamp>,
+	/// When the last request that it authenticated came in, to about a minute.
+	/// A key from before this was kept has none until its next use.
+	pub last_used_at: Option<Timestamp>,
 	#[db(created_at)]
 	pub created_at: Timestamp,
 }

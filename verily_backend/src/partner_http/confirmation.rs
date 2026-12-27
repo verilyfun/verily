@@ -141,7 +141,7 @@ pub(super) async fn consume(db: &Db, headers: &HeaderMap) -> Result<Budget, Stat
 			.begin_serializable()
 			.await
 			.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-		let app = super::authenticate_app(&tx, headers).await?;
+		let app = super::use_key(db, &tx, headers).await?;
 		let budget = match spend(&tx, &app).await {
 			Ok(Some(budget)) => budget,
 			Ok(None) => continue,

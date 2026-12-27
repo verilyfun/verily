@@ -807,6 +807,8 @@ pub(super) mod tests {
 			slug: "river-club".into(),
 			webhook_url: None,
 			webhook_signed: true,
+			signing_secret_version: None,
+			previous_secret_until_unix: None,
 			active: true,
 			key_prefix: String::new(),
 			keys: Vec::new(),

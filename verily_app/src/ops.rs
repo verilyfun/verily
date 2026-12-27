@@ -776,12 +776,16 @@ pub async fn revoke_app_key(
 }
 
 /// Replaces the signing secret immediately and returns it once.
+///
+/// Refused as `secretChanged` when the App's secret isn't the `seen_version`
+/// that the page showed.
 #[leptoskit::rpc::mutation(crate = "leptoskit::rpc")]
 pub async fn rotate_app_webhook_secret(
 	cx: &leptoskit::rpc::MutationCx,
 	app_id: String,
+	seen_version: Option<i64>,
 ) -> leptoskit::rpc::Result<VerilyAppSecretRotated> {
-	verily_backend::serve::rotate_app_webhook_secret(cx, app_id).await
+	verily_backend::serve::rotate_app_webhook_secret(cx, app_id, seen_version).await
 }
 
 /// Sends one signed test event to an app's saved webhook address, and returns
