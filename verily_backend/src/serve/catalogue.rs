@@ -328,7 +328,7 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 			.as_ref()
 			.map(|place| place.place_name.clone())
 			.unwrap_or_default(),
-		radius_meters: place.as_ref().map_or(0, |place| place.radius_meters),
+		radius_meters: place.as_ref().map_or(0, ActionPlace::pin_radius),
 		proofs,
 		reward_label: reward_label(offered),
 		rewarded,
@@ -1293,7 +1293,7 @@ fn card(row: &Available, opportunity: &ActionOpportunity, mine: Option<&Attempt>
 		place_name: place
 			.map(|place| place.place_name.clone())
 			.unwrap_or_default(),
-		radius_meters: place.map_or(0, |place| place.radius_meters),
+		radius_meters: place.map_or(0, ActionPlace::pin_radius),
 		proof_count: i64::try_from(requirements.len()).unwrap_or(i64::MAX),
 		// A card can't say that none is left, or that this person has won the most
 		// they can, as the action's page does.

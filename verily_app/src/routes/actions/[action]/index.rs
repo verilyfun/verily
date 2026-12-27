@@ -1600,6 +1600,23 @@ mod tests {
 	}
 
 	#[test]
+	fn a_place_without_a_pin_shows_its_name_and_no_distance() {
+		for (radius_meters, near) in [(150, true), (0, false)] {
+			let (ui, _) = screen(ActionDetail {
+				radius_meters,
+				..action()
+			});
+			let tree = ui.tree();
+			assert!(tree.contains("\"Westminster Bridge\""), "{tree}");
+			let line = Finder::text("Be within 150 m of the pin");
+			assert_eq!(ui.find_all(&line).len(), usize::from(near));
+			for word in ["Be within", "Map of"] {
+				assert_eq!(tree.contains(word), near, "{word} in {tree}");
+			}
+		}
+	}
+
+	#[test]
 	fn only_the_creator_gets_the_link() {
 		crate::partner_test::serve_from("https://app.example.com");
 		for (viewer_is_creator, links) in [(true, 1), (false, 0)] {
