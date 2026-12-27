@@ -1802,6 +1802,14 @@
   "@appsKeyLimit": {
     "description": "Explains why a new key cannot be made."
   },
+  "appsIdLabel": "App ID",
+  "@appsIdLabel": {
+    "description": "Label above the App's ID."
+  },
+  "appsIdCopy": "Copy App ID",
+  "@appsIdCopy": {
+    "description": "Button that copies the App's ID."
+  },
   "appsKeyCreated": "Made {date}",
   "@appsKeyCreated": {
     "description": "When an App key was made.",
@@ -7839,6 +7847,31 @@
         "type": "String"
       }
     }
+  },
+  "appsLinkBody": "People open a link address to link your App with Verily. Add &state= and a random value of your own, and check it when they return.",
+  "@appsLinkBody": {
+    "description": "Explains the finished address under each redirect URI: what it is for and what the developer adds to it. &state= is code, so keep it as it is."
+  },
+  "appsLinkLabel": "Link address",
+  "@appsLinkLabel": {
+    "description": "Label above the finished address that people open to link the App."
+  },
+  "appsLinkCopy": "Copy link address",
+  "@appsLinkCopy": {
+    "description": "Button that copies the finished address that people open to link the App."
+  },
+  "appsLinkCopyFor": "Copy link address for {uri}",
+  "@appsLinkCopyFor": {
+    "description": "Accessible label of the button Copy link address. uri is the redirect URI that people return to. It starts with that button's words.",
+    "placeholders": {
+      "uri": {
+        "type": "String"
+      }
+    }
+  },
+  "appsLinkUnusable": "People can't link with this address. Use one like https://example.com/verily or com.example.app://verily.",
+  "@appsLinkUnusable": {
+    "description": "Shown under a redirect URI that Verily keeps but never sends people back to after linking, for example because phones don't open it."
   },
   "appsRateLimited": "That's a lot of requests in a short time. Wait a little, then try again.",
   "@appsRateLimited": {

@@ -593,8 +593,9 @@ This part is done once, by a person, in Verily.
    them only once. Use **Copy key** and **Copy secret**, store both on your
    server, then select **I've saved both**.
 3. Select **Add a return address**, enter the address on your server that people
-   come back to after they link, and select **Add address**. Skip this if
-   people will paste their
+   come back to after they link, and select **Add address**. The page then shows
+   the **Link address** that people open to link your App, with a button that
+   copies it. Skip this step if people will paste their
    [link code](platform.md#linking-participants) into your App instead.
 
 The app also offers **Post an action** here. Skip it if your server creates the
@@ -677,10 +678,10 @@ curl "$VERILY_URL/api/v1/actions/$ACTION_ID/publish" \
   --header "Verily-Timestamp: $(date +%s)" \
   --json '{"expectedRevision": 1}'
 
-# 4. The participant opens this address and agrees to link. APP_ID is the last
-# part of your App page's address. "state" is a random value that you check.
-APP_ID=the-id-of-your-app
-echo "$VERILY_URL/link?app=$APP_ID&redirect_uri=https%3A%2F%2Fclub.example.com%2Fverily&state=a-random-value"
+# 4. The participant opens this address and agrees to link. Copy the link address
+# from your App's page. "state" is a random value that you add and check.
+LINK_ADDRESS='https://app.example.com/link?app=the-id-of-your-app&redirect_uri=https://club.example.com/verily'
+echo "$LINK_ADDRESS&state=a-random-value"
 
 # They come back to your return address with a code. Swap it for their subject.
 curl "$VERILY_URL/api/v1/links/exchange" \
