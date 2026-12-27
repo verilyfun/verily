@@ -567,6 +567,13 @@ pub struct DraftRow {
 	pub live: bool,
 	#[serde(default)]
 	pub paused: bool,
+	/// Where the action stands by itself, whatever became of an App that
+	/// confirms it. Older answers don't have it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub availability: Option<ActionAvailability>,
+	/// When it opens or opened, if it has a date for that.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub opens_at_unix: Option<i64>,
 	/// How it's going, in the creator's list. A draft has nothing to say.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub uptake: Option<ActionUptake>,
@@ -2044,17 +2051,27 @@ mod tests {
 	}
 
 	#[test]
-	fn an_older_row_has_no_uptake_or_escrow_and_a_missing_count_is_zero() {
+	fn an_older_row_says_nothing_it_does_not_know_and_a_missing_count_is_zero() {
 		let mut row = serde_json::json!({
 			"id": "river", "title": "River", "rewarded": false, "funded": false, "live": true
 		});
 		let old: DraftRow = serde_json::from_value(row.clone()).unwrap();
 		assert_eq!(old.uptake, None);
 		assert!(!old.has_escrow);
-		assert!(serde_json::to_value(&old).unwrap().get("uptake").is_none());
+		assert_eq!((old.availability, old.opens_at_unix), (None, None));
+		let sent = serde_json::to_value(&old).unwrap();
+		for field in ["uptake", "availability", "opens_at_unix"] {
+			assert!(sent.get(field).is_none(), "{field}");
+		}
 
+		row["availability"] = serde_json::json!("not_yet_open");
+		row["opens_at_unix"] = serde_json::json!(1_798_318_800);
 		row["uptake"] = serde_json::json!({"people_started": 2, "later": true});
 		let new: DraftRow = serde_json::from_value(row).unwrap();
+		assert_eq!(
+			(new.availability, new.opens_at_unix),
+			(Some(ActionAvailability::NotYetOpen), Some(1_798_318_800))
+		);
 		assert_eq!(
 			new.uptake,
 			Some(ActionUptake {

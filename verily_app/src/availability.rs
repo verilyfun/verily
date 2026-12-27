@@ -87,6 +87,33 @@ pub(crate) fn ask_again_in(known: &QueryState<ActionDetail, FnError>) -> Option<
 	Some((next - now).to_std().unwrap_or_default())
 }
 
+/// Where an action stands, in a few words for the lists its creator reads.
+pub(crate) fn standing(
+	state: ActionAvailability,
+	opens_at_unix: Option<i64>,
+	l10n: &L10n,
+) -> String {
+	match state {
+		ActionAvailability::Draft => l10n.hub_status_draft(),
+		ActionAvailability::Open => l10n.hub_status_live(),
+		ActionAvailability::Paused => l10n.hub_status_paused(),
+		ActionAvailability::Full => l10n.attempt_status_capacity_reached(),
+		ActionAvailability::Closed | ActionAvailability::Completed => {
+			l10n.editor_status_completed()
+		}
+		ActionAvailability::Held => l10n.action_creator_held(),
+		ActionAvailability::NotYetOpen => {
+			let opens = opens_at_unix.and_then(|at| Timestamp::from_timestamp(at, 0));
+			return match opens {
+				Some(opens) => l10n.action_opens_at(&date(opens, now(), l10n)),
+				None => l10n.action_start_unavailable().to_owned(),
+			};
+		}
+		ActionAvailability::AppUnavailable => l10n.action_start_unavailable(),
+	}
+	.to_owned()
+}
+
 /// Why Start is off, or nothing when it can be tried.
 pub(crate) fn blocked(item: &ActionDetail, now: Timestamp, l10n: &L10n) -> Option<String> {
 	let date = |instant: &Option<String>| instant.as_deref().and_then(|at| words(at, now, l10n));

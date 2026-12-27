@@ -1451,10 +1451,6 @@
   "@hubStatusPaused": {
     "description": "Action status: no new attempts until published again."
   },
-  "hubStatusCompleted": "Completed",
-  "@hubStatusCompleted": {
-    "description": "Action status: finished."
-  },
   "hubVerifiedCount": "{count, plural, =0{No verified completions yet} =1{1 verified completion} other{{count} verified completions}}",
   "@hubVerifiedCount": {
     "description": "How many times an action was completed with verified proof. One person can complete a daily action many times.",
@@ -1535,15 +1531,6 @@
   "hubPublished": "{title} is live.",
   "@hubPublished": {
     "description": "Confirmation after publishing an action.",
-    "placeholders": {
-      "title": {
-        "type": "String"
-      }
-    }
-  },
-  "hubPaused": "{title} is paused. No one can start it until you publish it again.",
-  "@hubPaused": {
-    "description": "Confirmation after pausing an action.",
     "placeholders": {
       "title": {
         "type": "String"

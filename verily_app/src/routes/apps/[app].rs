@@ -1020,28 +1020,6 @@ fn ConfirmationCard(row: VerilyAppConfirmation) -> Element {
 		.children(code.map(|code| chrome::Muted(l10n.apps_confirmation_code(code))))
 }
 
-/// Where an action stands, in the words of its own page and of Create.
-fn standing(row: &VerilyAppAction, l10n: L10n) -> String {
-	match row.availability {
-		ActionAvailability::Draft => l10n.hub_status_draft(),
-		ActionAvailability::Open => l10n.hub_status_live(),
-		ActionAvailability::Paused => l10n.hub_status_paused(),
-		ActionAvailability::Full => l10n.attempt_status_capacity_reached(),
-		ActionAvailability::Closed | ActionAvailability::Completed => {
-			l10n.editor_status_completed()
-		}
-		ActionAvailability::Held => l10n.action_creator_held(),
-		ActionAvailability::NotYetOpen => {
-			return match row.opens_at_unix.and_then(|at| moment(at, l10n)) {
-				Some(date) => l10n.action_opens_at(&date),
-				None => l10n.action_start_unavailable().to_owned(),
-			};
-		}
-		ActionAvailability::AppUnavailable => l10n.action_start_unavailable(),
-	}
-	.to_owned()
-}
-
 #[component]
 fn ActionCard(row: VerilyAppAction) -> Element {
 	let l10n = use_l10n();
@@ -1050,6 +1028,7 @@ fn ActionCard(row: VerilyAppAction) -> Element {
 		ConfirmationMode::Push => l10n.editor_app_mode_push(),
 		ConfirmationMode::Pull => l10n.editor_app_mode_pull(),
 	};
+	let stands = availability::standing(row.availability, row.opens_at_unix, &l10n);
 	let label = l10n.apps_action_key_label(&row.title);
 	let copy = l10n.apps_action_key_copy(&row.title);
 	View()
@@ -1059,7 +1038,7 @@ fn ActionCard(row: VerilyAppAction) -> Element {
 		.child(
 			View()
 				.class("flex-row flex-wrap items-center gap-x-3")
-				.child(chrome::Body(standing(&row, l10n)))
+				.child(chrome::Body(stands))
 				.child(chrome::Muted(how)),
 		)
 		.child(selectable_code(row.action_key.clone(), &label))

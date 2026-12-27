@@ -24,6 +24,7 @@ use verily_api::AttemptStatus;
 use verily_api::CardProof;
 use verily_api::DraftInput;
 use verily_api::DraftRecurrence;
+use verily_api::DraftRow;
 use verily_api::DraftSchedule;
 use verily_api::MapCell;
 use verily_api::PhoneMotion;
@@ -47,6 +48,7 @@ use verily_backend::MIGRATIONS;
 use verily_backend::POSTGRES_MIGRATIONS;
 use verily_backend::schema::ActionPlace;
 use verily_backend::schema::NewAttempt;
+use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::search_point;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::NewActionRow;
@@ -674,6 +676,145 @@ async fn availability_says_what_starting_would() {
 				started.unwrap();
 			} else {
 				assert_invalid(started, "actionUnavailable");
+			}
+		}
+	}
+}
+
+/// The creator's own row for this action, which has to say what its page says.
+async fn my_row(world: &World, who: &Person, action_id: &str) -> DraftRow {
+	let rows = world.call(&who.identity, ListMyActions {}).await.unwrap();
+	let row = rows.into_iter().find(|row| row.id == action_id).unwrap();
+	let page = GetAction {
+		action_id: action_id.to_owned(),
+	};
+	let page = world.call(&who.identity, page).await.unwrap();
+	assert_eq!(row.availability, page.availability);
+	row
+}
+
+/// Keeps an action out of use until a person has looked at it.
+async fn hold(world: &World, reporter: &Person, action_id: &str) {
+	NewModerationCaseRow {
+		reporter_id: reporter.account(),
+		owner_id: None,
+		target_kind: "action".to_owned(),
+		target_id: action_id.to_owned(),
+		reason: "unsafe_location".to_owned(),
+		status: "held".to_owned(),
+		holds_on_report: false,
+		notes: None,
+		assigned_moderator_id: None,
+	}
+	.insert(&world.db)
+	.await
+	.unwrap();
+}
+
+/// Pausing and publishing again change nothing about an action that is over or
+/// full, so its creator is offered neither.
+#[tokio::test]
+async fn a_creators_list_says_where_each_action_stands_and_what_a_pause_does_to_it() {
+	use ActionAvailability::{Closed, Completed, Draft, Full, Held, NotYetOpen, Open, Paused};
+	use chrono::Duration;
+	use chrono::Utc;
+
+	const NEVER_LIVE: Result<ActionAvailability, &str> = Err("actionNotPublished");
+
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let before = Some(Utc::now() - Duration::days(1));
+	let after = Some(Utc::now() + Duration::days(1));
+	// What is stored, where that action stands, and where a pause and then a
+	// resume leave it.
+	for (status, opens_at, closes_at, limit, stands, paused, resumed) in [
+		("draft", None, None, None, Draft, NEVER_LIVE, NEVER_LIVE),
+		("active", before, after, Some(1), Open, Ok(Paused), Ok(Open)),
+		(
+			"active",
+			after,
+			None,
+			None,
+			NotYetOpen,
+			Ok(Paused),
+			Ok(NotYetOpen),
+		),
+		(
+			"active",
+			before,
+			before,
+			None,
+			Closed,
+			Ok(Closed),
+			Ok(Closed),
+		),
+		("active", None, None, Some(0), Full, Ok(Full), Ok(Full)),
+		(
+			"active",
+			None,
+			None,
+			None,
+			Held,
+			Ok(Held),
+			Err("safetyHold"),
+		),
+		("paused", None, None, None, Paused, Ok(Paused), Ok(Open)),
+		("paused", None, before, None, Closed, Ok(Closed), Ok(Closed)),
+		("paused", None, None, Some(0), Full, Ok(Full), Ok(Full)),
+		(
+			"completed",
+			None,
+			None,
+			None,
+			Completed,
+			NEVER_LIVE,
+			NEVER_LIVE,
+		),
+	] {
+		let case = format!("{status} {stands:?}");
+		let saved = world.call(&ada.identity, save_draft(draft(&case))).await;
+		let action_id = saved.unwrap().id;
+		let id = Id::<ActionRow>::from_uuid(action_id.parse().unwrap());
+		let mut row = ActionRow::get(&world.db, id).await.unwrap();
+		status.clone_into(&mut row.status);
+		row.opens_at = opens_at;
+		row.closes_at = closes_at;
+		row.max_verified_completions = limit;
+		row.save(&world.db).await.unwrap();
+		if stands == Held {
+			hold(&world, &bea, &action_id).await;
+		}
+
+		let mut listed = my_row(&world, &ada, &action_id).await;
+		assert_eq!(listed.availability, Some(stands), "{case}");
+		let opens = opens_at.map(|opens| opens.timestamp());
+		assert_eq!(listed.opens_at_unix, opens, "{case}");
+		assert_eq!(
+			(listed.live, listed.paused),
+			(status == "active", status == "paused"),
+			"{case}: what an older app reads"
+		);
+		for (pause, leaves) in [(true, paused), (false, resumed)] {
+			let change = PauseAction {
+				action_id: action_id.clone(),
+				paused: pause,
+			};
+			let answer = world.call(&ada.identity, change).await;
+			let said = answer
+				.as_ref()
+				.map(|row| row.availability.unwrap())
+				.map_err(leptoskit_rpc::Error::message);
+			assert_eq!(said, leaves, "{case}, paused: {pause}");
+			let now = my_row(&world, &ada, &action_id).await;
+			if let Ok(mut answer) = answer {
+				assert_eq!((answer.live, answer.paused), (!pause, pause), "{case}");
+				// Only the list counts who took it up.
+				answer.uptake = now.uptake;
+				assert_eq!(answer, now, "{case}, paused: {pause}");
+				listed = answer;
+			} else {
+				assert_eq!(now, listed, "{case}: a refusal changes nothing");
 			}
 		}
 	}
