@@ -2816,42 +2816,12 @@ async fn the_newest_fifty_confirmations_are_listed_whichever_way_they_ended() {
 	assert_eq!(told(&list)[0], ("old-1", None, None));
 }
 
-/// The next event is answered without reading the ones before it. A lookup finds
-/// one row at most and the owner's list fifty, so what `PostgreSQL` counts as
-/// read must stay far below what is stored. That needs no clock and no plan.
-#[tokio::test]
-#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_partner_lookups_test with PostGIS"]
-async fn postgres_answers_an_app_without_reading_its_history() {
-	const HISTORY: i64 = 5_000;
-	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
-	let parsed = url::Url::parse(&url).unwrap();
-	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
-	assert_eq!(parsed.path(), "/verily_partner_lookups_test");
-	// Names the connections whose reads count.
-	let mut named = parsed;
-	named
-		.query_pairs_mut()
-		.append_pair("application_name", "partner_lookups_test");
-	let db = Db::connect(named.as_str()).await.unwrap();
-	assert_eq!(
-		db.applied_migrations().await.unwrap(),
-		Vec::<String>::new(),
-		"use a fresh test database"
-	);
-	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
-		.await
-		.unwrap();
-	let world = support::world_on(db);
-	let owner = world.person("owner@example.test").await;
-	let walker = world.person("walker@example.test").await;
-	let newcomer = world.person("newcomer@example.test").await;
-	let app = register(&world, &owner, "hiker").await;
-	let action = publish(&world, &app).await;
-	let subject = link(&world, &walker, &app, "member").await;
-	begin(&world, &walker, &action).await;
+/// How many rows of each kind [`fill_history`] stores.
+const HISTORY: i64 = 5_000;
 
+/// Stores everything that a busy App leaves behind, a row of each kind a minute.
+async fn fill_history(world: &World, app: &str, action: &str, member: Id<leptoskit_auth::Account>) {
 	let sys = world.db.system("fill an App's history");
-	let (id, member) = (&app.app.id, owner.account());
 	for (table, columns, values) in [
 		(
 			"verily_app_confirmations",
@@ -2879,7 +2849,7 @@ async fn postgres_answers_an_app_without_reading_its_history() {
 		),
 	] {
 		let fill = format!(
-			"INSERT INTO {table} (id, app_id, {columns}) SELECT gen_random_uuid(), '{id}', {values} \
+			"INSERT INTO {table} (id, app_id, {columns}) SELECT gen_random_uuid(), '{app}', {values} \
 			 FROM (SELECT n, now() - n * interval '1 minute' AS at FROM generate_series(1, \
 			 {HISTORY}) n) old"
 		);
@@ -2887,12 +2857,49 @@ async fn postgres_answers_an_app_without_reading_its_history() {
 			sys.execute(Statement::new(sql, Vec::new())).await.unwrap();
 		}
 	}
+}
+
+/// The next event is answered without reading the ones before it. A lookup finds
+/// one row at most and the owner's list fifty, so what `PostgreSQL` counts as
+/// read must stay far below what is stored. That needs no clock and no plan.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_partner_lookups_test with PostGIS"]
+async fn postgres_answers_an_app_without_reading_its_history() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let parsed = url::Url::parse(&url).unwrap();
+	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
+	assert_eq!(parsed.path(), "/verily_partner_lookups_test");
+	// Names the connections whose reads count.
+	let mut named = parsed;
+	named
+		.query_pairs_mut()
+		.append_pair("application_name", "partner_lookups_test");
+	let db = Db::connect(named.as_str()).await.unwrap();
+	assert_eq!(
+		db.applied_migrations().await.unwrap(),
+		Vec::<String>::new(),
+		"use a fresh test database"
+	);
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let world = support::world_on(db);
+	let owner = world.person("owner@example.test").await;
+	let walker = world.person("walker@example.test").await;
+	let newcomer = world.person("newcomer@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &walker, &app, "member").await;
+	begin(&world, &walker, &action).await;
+	fill_history(&world, &app.app.id, &action, owner.account()).await;
 
 	let answer = deliver(&world, &app, &event(&subject)).await;
 	let answer = read(answer, StatusCode::ACCEPTED).await;
 	assert_eq!(answer["status"], "accepted");
 	link(&world, &newcomer, &app, "newcomer").await;
-	let list = ListAppDeliveries { app_id: id.clone() };
+	let list = ListAppDeliveries {
+		app_id: app.app.id.clone(),
+	};
 	let calls = world.call(&owner.identity, list).await.unwrap();
 	assert_eq!(calls.len(), 50);
 
@@ -2901,8 +2908,8 @@ async fn postgres_answers_an_app_without_reading_its_history() {
 	let after = after.system("count what the requests read");
 	let ended = after
 		.fetch(Statement::new(
-			"SELECT bool_and(pg_terminate_backend(pid, 30000)) FROM pg_stat_activity WHERE \
-			 application_name = 'partner_lookups_test'",
+			"SELECT bool_and(pg_terminate_backend(pid, 30000)) FROM pg_stat_activity WHERE datname = \
+			 current_database() AND application_name = 'partner_lookups_test'",
 			Vec::new(),
 		))
 		.await
