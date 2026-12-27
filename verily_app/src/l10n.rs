@@ -1735,6 +1735,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Keep this secret only on {appName}'s server. Use it to check that each webhook call came from Verily.`
 	fn apps_secret_body(&self, app_name: &str) -> String;
+	/// The owner asked for a new signing secret on a page that showed an older one, or none.
+	///
+	/// `This App already has a newer signing secret, so nothing was changed. Use that one, or rotate it if you don't have it.`
+	fn apps_secret_changed(&self) -> &'static str;
 	/// Copies a newly issued signing secret.
 	///
 	/// `Copy secret`
@@ -8076,6 +8080,9 @@ impl Messages for En {
 		format!(
 			"Keep this secret only on {app_name}'s server. Use it to check that each webhook call came from Verily."
 		)
+	}
+	fn apps_secret_changed(&self) -> &'static str {
+		"This App already has a newer signing secret, so nothing was changed. Use that one, or rotate it if you don't have it."
 	}
 	fn apps_secret_copy(&self) -> &'static str {
 		"Copy secret"

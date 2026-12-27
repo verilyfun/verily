@@ -349,6 +349,7 @@ pub(super) fn refusal(l10n: L10n, error: &FnError, otherwise: &'static str) -> &
 		"invalidWebhookUrl" => l10n.apps_webhook_invalid(),
 		"invalidRedirectUri" => l10n.apps_redirect_invalid(),
 		DUPLICATE_NAME => l10n.apps_name_taken(),
+		"secretChanged" => l10n.apps_secret_changed(),
 		"safetyHold" => l10n.apps_test_held(),
 		"tooManyTests" => l10n.apps_test_limit(),
 		"webhookMissing" => l10n.apps_delivery_no_webhook(),

@@ -294,9 +294,13 @@ pub async fn update_app(
 }
 
 /// Advance exactly one version. A second rotation retires the older predecessor.
+///
+/// `seen_version` is the one that the owner's page showed. An older app sends
+/// none.
 pub async fn rotate_app_webhook_secret(
 	cx: &rpc::MutationCx,
 	app_id: String,
+	seen_version: Option<i64>,
 ) -> rpc::Result<VerilyAppSecretRotated> {
 	let app = editable_app(cx, &app_id).await?;
 	let master = &backend(cx.context())?.webhook_master;
@@ -305,6 +309,10 @@ pub async fn rotate_app_webhook_secret(
 		master
 			.keys(&app)
 			.map_err(|_| rpc::Error::retry("webhooksUnavailable"))?;
+	}
+	// Another tab or device made a secret since. Nobody asked to replace that one.
+	if seen_version.is_some_and(|seen| seen != app.webhook_secret_version) {
+		return Err(rpc::Error::conflict("secretChanged"));
 	}
 	let version = app
 		.webhook_secret_version

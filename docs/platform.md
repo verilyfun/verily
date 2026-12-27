@@ -50,10 +50,11 @@ followed.
 
 **Webhook secret.** Each secret is derived from a server master key and a
 per-App version, so Verily stores no secret. **Rotate secret** on the App's page
-bumps the version and shows the new `whsec_` value once. For 24 hours after a
-rotation, or until the next one, every request carries signatures from both the
-new and the previous secret. While both sign, the App's page says until when the
-previous one does.
+bumps the version and shows the new `whsec_` value once. If the App already has a
+newer secret than the page shows, for example from another tab, nothing changes
+and the page says so. For 24 hours after a rotation, or until the next one, every
+request carries signatures from both the new and the previous secret. While both
+sign, the App's page says until when the previous one does.
 
 **Redirect URIs.** Each is an `https://host/path?query` URL or a custom scheme
 such as `com.example.app://callback`; wildcards, fragments,

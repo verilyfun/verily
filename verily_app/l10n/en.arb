@@ -7715,6 +7715,10 @@
   "@appsSecretRotate": {
     "description": "Issues a new signing secret, replacing the current one."
   },
+  "appsSecretChanged": "This App already has a newer signing secret, so nothing was changed. Use that one, or rotate it if you don't have it.",
+  "@appsSecretChanged": {
+    "description": "The owner asked for a new signing secret on a page that showed an older one, or none."
+  },
   "appsSecretIssue": "Issue secret",
   "@appsSecretIssue": {
     "description": "Issues the App's first signing secret."

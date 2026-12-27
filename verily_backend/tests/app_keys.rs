@@ -14,8 +14,10 @@ use leptoskit_db::Db;
 use leptoskit_db::Id;
 use leptoskit_db::Read as _;
 use leptoskit_db::Statement;
+use leptoskit_rpc as rpc;
 use support::Person;
 use support::World;
+use support::assert_conflict;
 use support::eventually;
 use support::world;
 use support::world_on;
@@ -23,6 +25,7 @@ use tokio::task::JoinSet;
 use tower::ServiceExt as _;
 use verily_api::VerilyAppKey;
 use verily_api::VerilyAppRow as App;
+use verily_api::VerilyAppSecretRotated;
 use verily_app::ops::CreateApp;
 use verily_app::ops::ListMyApps;
 use verily_app::ops::RevokeAppKey;
@@ -149,10 +152,37 @@ impl Scene {
 	}
 
 	async fn rotate_secret(&self) {
+		self.rotate_from(None).await.unwrap();
+	}
+
+	/// Asks for the next secret as a page that showed this version of it.
+	async fn rotate_from(&self, seen_version: Option<i64>) -> rpc::Result<VerilyAppSecretRotated> {
 		let rotate = RotateAppWebhookSecret {
 			app_id: self.app.clone(),
+			seen_version,
 		};
-		self.world.call(&self.owner.identity, rotate).await.unwrap();
+		self.world.call(&self.owner.identity, rotate).await
+	}
+
+	/// Leaves the App as one that never had a secret.
+	async fn take_secret(&self) {
+		self.change_app(|app| {
+			app.webhook_secret_version = 0;
+			app.webhook_key_id = None;
+		})
+		.await;
+	}
+
+	/// What is stored about the App's secret, and when the App was last written.
+	async fn stored(&self) -> (i64, Option<String>, Option<String>, DateTime<Utc>) {
+		let id = Id::from_uuid(self.app.parse().unwrap());
+		let app = VerilyAppRow::get(&self.db(), id).await.unwrap();
+		(
+			app.webhook_secret_version,
+			app.webhook_key_id,
+			app.legacy_webhook_secret,
+			app.updated_at,
+		)
 	}
 
 	async fn change_app(&self, edit: impl FnOnce(&mut VerilyAppRow)) {
@@ -592,13 +622,103 @@ async fn the_owner_sees_which_secret_signs_and_until_when_the_last_one_does() {
 #[tokio::test]
 async fn an_app_without_a_secret_gets_its_first_with_nothing_before_it() {
 	let scene = Scene::new().await;
+	scene.take_secret().await;
+	assert_eq!(scene.secret().await, (false, Some(0), None));
+	scene.rotate_secret().await;
+	assert_eq!(scene.secret().await, (true, Some(1), None));
+}
+
+/// Two tabs show an App without a secret, and both offer its first.
+#[tokio::test]
+async fn a_page_from_before_the_first_secret_cannot_replace_it() {
+	let scene = Scene::new().await;
+	scene.take_secret().await;
+	let (_, shown, _) = scene.secret().await;
+	assert_eq!(shown, Some(0));
+
+	scene.rotate_from(shown).await.unwrap();
+	let first = scene.stored().await;
+	assert_eq!(scene.secret().await, (true, Some(1), None));
+	assert_conflict(scene.rotate_from(shown).await, "secretChanged");
+	// The first still signs, and alone.
+	assert_eq!(scene.secret().await, (true, Some(1), None));
+	assert_eq!(scene.stored().await, first);
+}
+
+/// A second rotation would stop the secret that the App's server still uses.
+#[tokio::test]
+async fn a_page_from_before_a_rotation_cannot_rotate_again() {
+	let scene = Scene::new().await;
+	let (_, shown, _) = scene.secret().await;
+	assert_eq!(shown, Some(1));
+	scene.rotate_from(shown).await.unwrap();
+	let (rotated, secret) = (scene.stored().await, scene.secret().await);
+	assert!(matches!(secret, (true, Some(2), Some(_))));
+
+	assert_conflict(scene.rotate_from(shown).await, "secretChanged");
+	assert_eq!(scene.secret().await, secret);
+	assert_eq!(scene.stored().await, rotated);
+
+	// The page reads the App again, and then its owner can.
+	scene.rotate_from(secret.1).await.unwrap();
+	assert_eq!(scene.secret().await.1, Some(3));
+}
+
+#[tokio::test]
+async fn two_presses_at_once_make_one_secret() {
+	let scene = Scene::new().await;
+	scene.take_secret().await;
+	let (a, b) = tokio::join!(scene.rotate_from(Some(0)), scene.rotate_from(Some(0)));
+	assert_eq!([&a, &b].iter().filter(|made| made.is_ok()).count(), 1);
+	assert_eq!(scene.secret().await, (true, Some(1), None));
+}
+
+/// Its version is 0 too, but it has a secret that goes on signing.
+#[tokio::test]
+async fn a_secret_from_before_there_were_versions_is_rotated_once() {
+	let scene = Scene::new().await;
 	scene
 		.change_app(|app| {
 			app.webhook_secret_version = 0;
 			app.webhook_key_id = None;
+			app.legacy_webhook_secret = Some("whsec_old".into());
 		})
 		.await;
-	assert_eq!(scene.secret().await, (false, Some(0), None));
-	scene.rotate_secret().await;
-	assert_eq!(scene.secret().await, (true, Some(1), None));
+	scene.rotate_from(Some(0)).await.unwrap();
+	let secret = scene.secret().await;
+	assert!(matches!(secret, (true, Some(1), Some(_))));
+	assert_conflict(scene.rotate_from(Some(0)).await, "secretChanged");
+	assert_eq!(scene.secret().await, secret);
+	let (_, _, old, _) = scene.stored().await;
+	assert_eq!(old.as_deref(), Some("whsec_old"));
+}
+
+/// Verily can't tell what signs for such an App, so it changes nothing.
+#[tokio::test]
+async fn a_version_without_its_key_is_never_rotated() {
+	let scene = Scene::new().await;
+	scene.change_app(|app| app.webhook_key_id = None).await;
+	assert_eq!(scene.secret().await, (false, Some(1), None));
+	let before = scene.stored().await;
+	for seen in [None, Some(0), Some(1)] {
+		let refused = scene.rotate_from(seen).await.unwrap_err();
+		assert_eq!(refused.message(), "webhooksUnavailable", "{seen:?}");
+	}
+	assert_eq!(scene.stored().await, before);
+}
+
+/// The app and the server are updated apart. An older app names no version,
+/// and an older server ignores the one it gets, as this one ignores
+/// what it doesn't know.
+#[tokio::test]
+async fn an_app_that_names_no_version_rotates_as_before() {
+	let sent = serde_json::json!({ "app_id": "first", "later": "than this" });
+	let call: RotateAppWebhookSecret = serde_json::from_value(sent).unwrap();
+	assert_eq!((call.app_id.as_str(), call.seen_version), ("first", None));
+
+	let scene = Scene::new().await;
+	for version in 2..4 {
+		scene.rotate_from(None).await.unwrap();
+		assert_eq!(scene.secret().await.1, Some(version));
+	}
 }
