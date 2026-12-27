@@ -89,9 +89,10 @@ pub(crate) enum Unsuitable {
 	ActionClosed,
 	/// The proof was started too often within an hour.
 	Pause,
-	/// The proof was uploaded, or its word was changed, as often as Verily
-	/// allows.
+	/// The proof was uploaded as often as Verily allows.
 	Limit,
+	/// Its word was changed as often as Verily allows.
+	NoMoreWords,
 	/// It isn't a venue code of this action.
 	WrongCode,
 	/// The venue code ran out, or somebody used it.
@@ -101,7 +102,7 @@ pub(crate) enum Unsuitable {
 impl Unsuitable {
 	/// Whether making the capture again can help.
 	pub(crate) fn can_retry(self) -> bool {
-		self != Self::Limit
+		!matches!(self, Self::Limit | Self::NoMoreWords)
 	}
 
 	/// What happened, and what to do about it.
@@ -132,6 +133,10 @@ impl Unsuitable {
 				l10n.capture_send_limit_title(),
 				Some(l10n.capture_send_limit_body()),
 			),
+			Self::NoMoreWords => (
+				l10n.capture_send_limit_title(),
+				Some(l10n.capture_word_limit_body()),
+			),
 			Self::WrongCode => (
 				l10n.capture_problem_title(),
 				Some(l10n.capture_code_wrong()),
@@ -146,7 +151,7 @@ impl Unsuitable {
 		match error.message() {
 			"actionUnavailable" => Some(Self::ActionClosed),
 			"tooManyCaptures" => Some(Self::Pause),
-			"challengesUsed" => Some(Self::Limit),
+			"challengesUsed" => Some(Self::NoMoreWords),
 			"invalidVenueCode" => Some(Self::WrongCode),
 			"venueCodeUsed" | "venueCodeExpired" => Some(Self::OldCode),
 			_ => None,

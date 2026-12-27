@@ -3491,7 +3491,12 @@ mod tests {
 	#[test]
 	fn a_proof_that_takes_no_more_uploads_offers_no_new_recording() {
 		let (tester, _) = screen(Phase::Refused(Unsuitable::Limit));
-		assert!(tester.find(&Finder::text("That's too many tries")).is_ok());
+		for words in [
+			"That's too many tries",
+			"Verily can't take any more uploads for this proof.",
+		] {
+			assert!(tester.find(&Finder::text(words)).is_ok(), "{words}");
+		}
 		for label in ["Start", "Try again", "Send again"] {
 			let button = Finder::aria_role(AriaRole::Button, label);
 			assert!(tester.find(&button).is_err(), "{label}");
@@ -3587,7 +3592,7 @@ mod tests {
 			(
 				"challengesUsed",
 				TRIES,
-				Some("Verily can't take any more uploads for this proof."),
+				Some("Verily can't give you another word for this proof."),
 				0,
 				1,
 			),

@@ -4191,11 +4191,15 @@
   },
   "captureSendLimitTitle": "That's too many tries",
   "@captureSendLimitTitle": {
-    "description": "Title when one proof was uploaded as often as Verily allows."
+    "description": "Title when one proof was uploaded, started or given another word as often as Verily allows."
   },
   "captureSendLimitBody": "Verily can't take any more uploads for this proof.",
   "@captureSendLimitBody": {
     "description": "Explains that neither this capture nor another one can be sent."
+  },
+  "captureWordLimitBody": "Verily can't give you another word for this proof.",
+  "@captureWordLimitBody": {
+    "description": "Under 'That's too many tries', when someone started a proof with a spoken word so often that there is no new word for it. Nothing was recorded or sent yet."
   },
   "captureStartLimitBody": "Wait up to an hour, then try again.",
   "@captureStartLimitBody": {

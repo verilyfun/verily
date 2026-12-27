@@ -2327,7 +2327,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Verily can't take any more uploads for this proof.`
 	fn capture_send_limit_body(&self) -> &'static str;
-	/// Title when one proof was uploaded as often as Verily allows.
+	/// Title when one proof was uploaded, started or given another word as often as Verily allows.
 	///
 	/// `That's too many tries`
 	fn capture_send_limit_title(&self) -> &'static str;
@@ -2371,6 +2371,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Getting ready to capture…`
 	fn capture_window_loading(&self) -> &'static str;
+	/// Under 'That's too many tries', when someone started a proof with a spoken word so often that there is no new word for it. Nothing was recorded or sent yet.
+	///
+	/// `Verily can't give you another word for this proof.`
+	fn capture_word_limit_body(&self) -> &'static str;
 	/// Shown for a moment beside a copy button once it copied.
 	///
 	/// `Copied`
@@ -8665,6 +8669,9 @@ impl Messages for En {
 	}
 	fn capture_window_loading(&self) -> &'static str {
 		"Getting ready to capture…"
+	}
+	fn capture_word_limit_body(&self) -> &'static str {
+		"Verily can't give you another word for this proof."
 	}
 	fn copied(&self) -> &'static str {
 		"Copied"
