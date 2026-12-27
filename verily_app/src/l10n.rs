@@ -3611,6 +3611,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Enter an amount and the number of payouts to see the total.`
 	fn editor_reward_budget_incomplete(&self) -> &'static str;
+	/// Validation under editorRewardEndsLabel, for a reward that ends before the date in editorOpensLabel or less than an hour after it.
+	///
+	/// `People need at least an hour to earn this once it opens. Choose a later end, or an earlier opening.`
+	fn editor_reward_end_before_opening(&self) -> &'static str;
+	/// Shown when publishing is refused because a funded reward, whose dates can't change any more, ends before the action opens. escrowEndEarly on the action's page ends it.
+	///
+	/// `This wasn't published, because its reward ends before it opens and nobody could earn it. End the reward first, then publish without one.`
+	fn editor_reward_end_before_opening_unpublished(&self) -> &'static str;
 	/// Shown when a draft's reward can't be funded or published, because it would be over already.
 	///
 	/// `This reward's end date has passed. Choose a later one and save before you fund it.`
@@ -9579,6 +9587,12 @@ impl Messages for En {
 	}
 	fn editor_reward_budget_incomplete(&self) -> &'static str {
 		"Enter an amount and the number of payouts to see the total."
+	}
+	fn editor_reward_end_before_opening(&self) -> &'static str {
+		"People need at least an hour to earn this once it opens. Choose a later end, or an earlier opening."
+	}
+	fn editor_reward_end_before_opening_unpublished(&self) -> &'static str {
+		"This wasn't published, because its reward ends before it opens and nobody could earn it. End the reward first, then publish without one."
 	}
 	fn editor_reward_end_passed(&self) -> &'static str {
 		"This reward's end date has passed. Choose a later one and save before you fund it."

@@ -104,9 +104,10 @@ pick the answer to a riddle.
 const REWARD: &str = "\
 `reward_amount` is what each verified person gets, as a token amount such as \"2.5\". Leave it \
 empty for no reward. With a reward, `schedule.expires_at` is required, between one hour and one \
-year away. `max_payouts` times the amount is what the person will lock up, so say that total \
-before you propose it. `refund_delay_days` is 3 to 30: the escrow holds unspent money until that \
-long after the reward ends.
+year away, and at least one hour after `schedule.opens_at` if you set that. `max_payouts` times \
+the amount is what the person will lock up, so say that total before you propose it. \
+`refund_delay_days` is 3 to 30: the escrow holds unspent money until that long after the reward \
+ends.
 
 An action doesn't stop when its reward does. After the last payout, or after \
 `schedule.expires_at`, people can still do it, but they aren't paid. So set `schedule.closes_at` \

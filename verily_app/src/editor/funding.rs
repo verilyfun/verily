@@ -411,6 +411,7 @@ fn fault_words(fault: &StepFault, l10n: &L10n) -> &'static str {
 			"fundingPending" => l10n.funding_other_wallet(),
 			"escrowMismatch" => l10n.escrow_mismatch(),
 			"poolEnded" => l10n.editor_reward_end_passed(),
+			"rewardEndsBeforeOpening" => l10n.editor_reward_end_before_opening(),
 			"rewardsUnavailable" => l10n.escrow_unavailable(),
 			_ => l10n.error_generic(),
 		},
@@ -1189,6 +1190,10 @@ mod tests {
 			(refused("rewardsUnavailable"), l10n.escrow_unavailable()),
 			(refused("escrowMismatch"), l10n.escrow_mismatch()),
 			(refused("poolEnded"), l10n.editor_reward_end_passed()),
+			(
+				refused("rewardEndsBeforeOpening"),
+				l10n.editor_reward_end_before_opening(),
+			),
 			(refused("network"), l10n.error_generic()),
 		] {
 			server(&["funded"]);

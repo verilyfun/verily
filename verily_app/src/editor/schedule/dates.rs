@@ -630,6 +630,8 @@ pub(in crate::editor) mod tests {
 			["00:00", "23:59", "23:59"].map(|time| Some(at(&format!("2027-02-10T{time}:00Z"))))
 		);
 
+		// Payouts can't end before it opens.
+		enter(&mut screen, ENDS, "2027-02-11");
 		for (date, text) in [(OPENS, "09:15"), (CLOSES, "18:30"), (ENDS, "00:00")] {
 			enter_time(&mut screen, date, text);
 			assert_eq!(value(&screen, &time(date)), text);
@@ -637,7 +639,8 @@ pub(in crate::editor) mod tests {
 		}
 		assert_eq!(
 			saved(&mut screen),
-			["09:15", "18:30", "00:00"].map(|time| Some(at(&format!("2027-02-10T{time}:00Z"))))
+			["10T09:15", "10T18:30", "11T00:00"]
+				.map(|time| Some(at(&format!("2027-02-{time}:00Z"))))
 		);
 	}
 

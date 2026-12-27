@@ -143,6 +143,8 @@ pub(super) enum Issue {
 	},
 	EndsTooSoon,
 	EndsTooLate,
+	/// Payouts end before anybody could have earned one.
+	EndsBeforeOpening,
 	Refund,
 }
 
@@ -178,6 +180,7 @@ impl Issue {
 			Self::Wins { most } => return l10n.editor_reward_max_wins_invalid(most),
 			Self::EndsTooSoon => l10n.editor_reward_end_too_soon(),
 			Self::EndsTooLate => l10n.editor_reward_end_too_late(),
+			Self::EndsBeforeOpening => l10n.editor_reward_end_before_opening(),
 			Self::Refund => l10n.editor_refund_range(),
 		}
 		.to_owned()
@@ -250,6 +253,7 @@ pub(super) fn refused(code: &str, sent: Option<&DraftSchedule>) -> Vec<Problem> 
 		"invalidMotion" => (Spot::MOTION, Issue::Motion),
 		"appUnavailable" => (Spot::Proof(ProofKind::App, Part::App), Issue::App),
 		"rewardsUnavailable" => (Spot::Amount, Issue::NoRewards),
+		"rewardEndsBeforeOpening" => (Spot::Ends, Issue::EndsBeforeOpening),
 		// It doesn't say which, so ask about every date that was sent.
 		"invalidScheduleDate" => {
 			return sent.map_or_else(Vec::new, |terms| {
@@ -478,9 +482,12 @@ pub(super) mod tests {
 	use super::*;
 	use crate::Route;
 	use crate::editor::schedule::dates::tests as dates;
-	use crate::editor::status::tests::{LOAD, PUBLISH, SAVE, Screen, action};
-	use crate::model::{ActionTemplateItem, DraftInput, DraftStatus, VerilyAppRow};
-	use crate::ops::{GetDraft, ListMyApps, ListTemplates};
+	use crate::editor::status::tests::{LOAD, PUBLISH, SAVE, Screen, action, times_sent};
+	use crate::model::{
+		ActionTemplateItem, DraftInput, DraftRecurrence, DraftStatus, VerilyAppRow,
+	};
+	use crate::ops::{GetDraft, ListMyApps, ListTemplates, PublishAction, SaveAction};
+	use crate::test_runtime::set_clock;
 
 	const TITLE: &str = "Title";
 	const PLACE: &str = "Where the action happens";
@@ -494,6 +501,7 @@ pub(super) mod tests {
 	const ENDS: &str = "Payouts end";
 	const DATE: &str = "That isn't a date we can read. Use YYYY-MM-DD, and HH:MM for the time.";
 	const ORDER: &str = "It has to close after it opens.";
+	pub(in crate::editor) const NO_TIME: &str = "People need at least an hour to earn this once it opens. Choose a later end, or an earlier opening.";
 	const INCOMPLETE: &str = "Enter an amount and the number of payouts to see the total.";
 
 	/// A draft with nothing left to fix.
@@ -687,6 +695,119 @@ pub(super) mod tests {
 		);
 	}
 
+	/// A saved draft that pays until 18:30 on 10 February 2027.
+	fn paying(opens: Option<&str>, closes: Option<&str>) -> DraftInput {
+		DraftInput {
+			reward_amount: "2.5".into(),
+			schedule: Some(DraftSchedule {
+				opens_at: opens.map(str::to_owned),
+				closes_at: closes.map(str::to_owned),
+				expires_at: Some("2027-02-10T18:30:00+00:00".into()),
+				..DraftSchedule::default()
+			}),
+			..ready()
+		}
+	}
+
+	/// The money would be locked until the refund date, and nobody could get any.
+	#[test]
+	fn a_reward_that_nobody_has_time_to_earn_is_not_saved_funded_or_published() {
+		set_clock(dates::at(dates::NOW).timestamp_millis());
+		let l10n = L10n::new(&[]);
+		let mut sent = 0;
+		for recurrence in [DraftRecurrence::Once, DraftRecurrence::Daily] {
+			for (opens, saves, funds) in [
+				(None, true, true),
+				(Some("2020-01-01T00:00:00+00:00"), true, true),
+				(Some("2027-02-10T17:30:00+00:00"), true, true),
+				// Whoever saved this before can still fund it: somebody can earn it.
+				(Some("2027-02-10T17:30:00.001+00:00"), false, true),
+				(Some("2027-02-10T18:29:59.999+00:00"), false, true),
+				(Some("2027-02-10T18:30:00+00:00"), false, false),
+				(Some("2027-03-01T00:00:00+00:00"), false, false),
+			] {
+				let when = format!("{recurrence:?} {opens:?}");
+				let mut draft = paying(opens, None);
+				draft.schedule.as_mut().unwrap().recurrence = recurrence;
+				let mut screen = Screen::editing(draft);
+				assert_eq!(summary(&screen), None, "{when}");
+				let fund = crate::partner_test::button(l10n.hub_fund());
+				let fund = screen.ui.find(&fund).unwrap();
+				assert_eq!(fund.props.enabled.unwrap_or(true), funds, "{when}");
+
+				screen.press(PUBLISH);
+				let refused = (!funds).then_some(NO_TIME);
+				assert_eq!(wrong(&screen, ENDS).as_deref(), refused, "{when}");
+				let fund_first = screen.shows(l10n.editor_fund_first());
+				assert_eq!(fund_first, usize::from(funds), "{when}");
+
+				screen.press(SAVE);
+				let refused = (!saves).then_some(NO_TIME);
+				assert_eq!(wrong(&screen, ENDS).as_deref(), refused, "{when}");
+				let fix = (!saves).then_some("One thing to fix: Payouts end.");
+				assert_eq!(summary(&screen).as_deref(), fix, "{when}");
+				screen.settle();
+				sent += usize::from(saves);
+				assert_eq!(times_sent::<SaveAction>(), sent, "{when}");
+			}
+		}
+		assert_eq!(times_sent::<PublishAction>(), 0);
+	}
+
+	#[test]
+	fn either_date_gives_people_time_to_earn_a_reward() {
+		set_clock(dates::at(dates::NOW).timestamp_millis());
+		for (date, to) in [(OPENS, "2027-02-01"), (ENDS, "2027-03-02")] {
+			let mut screen = Screen::editing(paying(Some("2027-03-01T00:00:00Z"), None));
+			screen.press(SAVE);
+			assert_eq!(wrong(&screen, ENDS).as_deref(), Some(NO_TIME));
+			enter(&mut screen, date, to);
+			assert_eq!(summary(&screen), None, "{date}");
+			screen.press(SAVE);
+			assert_eq!(summary(&screen), None, "{date}");
+		}
+	}
+
+	#[test]
+	fn an_action_that_closes_before_it_opens_has_one_thing_to_fix() {
+		const END: &str = "2027-02-10T18:30:00+00:00";
+		set_clock(dates::at(dates::NOW).timestamp_millis());
+		for (opens, closes, wrongs) in [
+			// Payouts end when it closes, so there's one date to fix.
+			("2027-03-01T00:00:00Z", END, [Some(ORDER), None]),
+			("2027-02-10T18:00:00Z", END, [None, Some(NO_TIME)]),
+		] {
+			let mut screen = Screen::editing(paying(Some(opens), Some(closes)));
+			screen.press(SAVE);
+			let said = [CLOSES, ENDS].map(|date| wrong(&screen, date));
+			assert_eq!(said.each_ref().map(Option::as_deref), wrongs, "{opens}");
+			screen.settle();
+		}
+		assert_eq!(times_sent::<SaveAction>(), 0);
+	}
+
+	/// A template has no dates, and a new reward ends in a month.
+	#[test]
+	fn a_template_cannot_bring_in_a_reward_that_nobody_has_time_to_earn() {
+		set_clock(dates::at(dates::NOW).timestamp_millis());
+		let mut screen = Screen::open(Route::NewAction);
+		enter(&mut screen, OPENS, "2027-03-01");
+		screen.owner.with(|| {
+			use_query_client().set_query_data(
+				&query_scope::<ListTemplates>(),
+				ListTemplates {}.into(),
+				vec![river_template()],
+			);
+		});
+		screen.press("Or start from a template");
+		screen.press("Photograph a river");
+		enter(&mut screen, AMOUNT, "2.5");
+		screen.press(SAVE);
+		assert_eq!(wrong(&screen, ENDS).as_deref(), Some(NO_TIME));
+		screen.settle();
+		assert_eq!(times_sent::<SaveAction>(), 0);
+	}
+
 	#[test]
 	fn the_reward_shows_what_it_costs_in_total() {
 		let mut screen = Screen::editing(ready());
@@ -775,6 +896,7 @@ pub(super) mod tests {
 				&[AMOUNT],
 				"Rewards aren't available on this server yet.",
 			),
+			("rewardEndsBeforeOpening", &[ENDS], NO_TIME),
 		] {
 			refuse(&mut screen, code, Some(&sent));
 			for label in [
@@ -998,6 +1120,20 @@ pub(super) mod tests {
 		assert_eq!(screen.shows(SAVE_FIRST), 0);
 	}
 
+	fn river_template() -> ActionTemplateItem {
+		ActionTemplateItem {
+			id: "river".into(),
+			title: "Photograph a river".into(),
+			summary: String::new(),
+			category: "nature".into(),
+			place_name: "Any bridge".into(),
+			radius_meters: 100,
+			proofs: vec![ProofKind::Photo],
+			proof_rules: Vec::new(),
+			motion: None,
+		}
+	}
+
 	#[test]
 	fn what_to_do_with_a_filled_form_stays_while_the_creator_goes_through_it() {
 		const READY: &str = "Draft ready. Check every field before you save.";
@@ -1006,17 +1142,7 @@ pub(super) mod tests {
 			use_query_client().set_query_data(
 				&query_scope::<ListTemplates>(),
 				ListTemplates {}.into(),
-				vec![ActionTemplateItem {
-					id: "river".into(),
-					title: "Photograph a river".into(),
-					summary: String::new(),
-					category: "nature".into(),
-					place_name: "Any bridge".into(),
-					radius_meters: 100,
-					proofs: vec![ProofKind::Photo],
-					proof_rules: Vec::new(),
-					motion: None,
-				}],
+				vec![river_template()],
 			);
 		});
 		screen.press("Or start from a template");

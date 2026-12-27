@@ -388,6 +388,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		}
 		notice.set(match (found.first(), code) {
 			(_, "appUnavailable") => l10n.editor_app_unavailable().to_owned(),
+			// Its reward is funded, so neither date can still move.
+			(_, "rewardEndsBeforeOpening") => l10n
+				.editor_reward_end_before_opening_unpublished()
+				.to_owned(),
 			(Some(problem), _) => problem.issue.text(&l10n),
 			(None, "unsafeText") => l10n.error_action_unsafe_text().to_owned(),
 			(None, code) => status::refusal(code, !reward.get().trim().is_empty(), &l10n)

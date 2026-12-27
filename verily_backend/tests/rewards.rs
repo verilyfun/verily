@@ -1492,6 +1492,10 @@ async fn invalid_schedule_edits_leave_the_draft_intact() {
 			s.closes_at.clone_from(&s.opens_at);
 		}),
 		("invalidScheduleDate", |s| s.expires_at = None),
+		("rewardEndsBeforeOpening", |s| {
+			s.closes_at = None;
+			s.opens_at.clone_from(&s.expires_at);
+		}),
 		("invalidRequest", |s| {
 			s.expires_at = Some(Utc::now().to_rfc3339());
 		}),
@@ -1579,6 +1583,71 @@ async fn a_draft_confirmed_with_a_reward_never_goes_live_without_it() {
 			assert_eq!(reload(&world, &ada, &id).await.status, status);
 		}
 	}
+}
+
+/// Moves when `action` opens, as a save did before Verily refused such dates.
+async fn open_at(world: &World, action: &str, opens_at: chrono::DateTime<Utc>) {
+	let action = leptoskit_db::Id::<ActionRow>::from_uuid(Uuid::parse_str(action).unwrap());
+	ActionRow::update()
+		.filter(|row| row.id.eq(action))
+		.set(|row| row.opens_at, Some(opens_at))
+		.run(&world.db.system("move an opening in a test"))
+		.await
+		.unwrap();
+}
+
+/// Nobody could be paid, so no money may be locked for it or promised. What was
+/// locked before is still its creator's to take back.
+#[tokio::test]
+async fn a_reward_that_is_over_when_its_action_opens_is_neither_funded_nor_published() {
+	const REFUSED: &str = "rewardEndsBeforeOpening";
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let unfunded = world
+		.call(&ada.identity, save_draft(rewarded_draft("Not funded")))
+		.await
+		.unwrap()
+		.id;
+	let (funded, ..) = funded_action(&world, &ada, "Funded").await;
+	let live = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+	for action in [&unfunded, &funded, &live] {
+		let end = pool_row(&world, action).await.expires_at;
+		open_at(&world, action, end).await;
+	}
+
+	let prepare = PrepareRewardFunding {
+		action_id: unfunded.clone(),
+		creator_wallet: Address::from_bytes(WALLET).to_string(),
+		revision: 1,
+	};
+	assert_invalid(world.call(&ada.identity, prepare).await, REFUSED);
+	assert_eq!(pool_row(&world, &unfunded).await.escrow_address, None);
+
+	let publish = async |with_reward| {
+		let request = PublishAction {
+			action_id: funded.clone(),
+			revision: 1,
+			with_reward,
+		};
+		world.call(&ada.identity, request).await
+	};
+	for with_reward in [true, false] {
+		assert_invalid(publish(with_reward).await, REFUSED);
+	}
+	let refused = reload(&world, &ada, &funded).await;
+	assert_eq!(refused.status, DraftStatus::Draft);
+	assert_eq!(refused.schedule.unwrap().funding, DraftFunding::Locked);
+	end_reward(&world, &ada, &funded).await;
+	let outcome = publish(false).await.unwrap();
+	assert!(outcome.is_live() && !outcome.rewarded);
+
+	for (paused, status) in [(true, DraftStatus::Paused), (false, DraftStatus::Live)] {
+		let action_id = live.clone();
+		let request = PauseAction { action_id, paused };
+		world.call(&ada.identity, request).await.unwrap();
+		assert_eq!(reload(&world, &ada, &live).await.status, status);
+	}
+	end_reward(&world, &ada, &live).await;
 }
 
 #[tokio::test]

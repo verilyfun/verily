@@ -1107,6 +1107,53 @@ async fn a_reward_locks_its_draft_and_goes_live_only_once_funded() {
 	assert_eq!(live["status"], "active");
 }
 
+/// The reward is the creator's and the opening is the App's, so together they can
+/// leave nobody time to earn it.
+#[tokio::test]
+async fn an_app_cannot_open_an_action_too_late_to_earn_its_reward() {
+	const REFUSED: &str = "reward_ends_before_opening";
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	add_reward(&world, &owner, &id).await;
+	let terms = pool(&world, &owner, &id).await;
+	let end: DateTime<Utc> = terms["expiresAt"].as_str().unwrap().parse().unwrap();
+	let opening = |at: DateTime<Utc>| {
+		let mut body = sit_ups();
+		body["opensAt"] = json!(at.to_rfc3339());
+		body
+	};
+	let update = async |at| post(&world, &app, ACTIONS, &opening(at)).await;
+	for late in [end - Duration::minutes(59), end, end + Duration::days(30)] {
+		let message = refused(
+			update(late).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+			REFUSED,
+		)
+		.await;
+		assert!(message.contains("opensAt") && message.contains("creator"));
+		assert_eq!(pool(&world, &owner, &id).await, terms);
+		let row = stored(&world, &id).await;
+		assert_eq!((row.revision, row.opens_at), (2, None));
+	}
+	action(update(end - Duration::hours(1)).await, StatusCode::OK).await;
+	assert_eq!(pool(&world, &owner, &id).await, terms);
+
+	// It was funded before Verily refused such dates.
+	RewardPoolRow::update()
+		.set(|row| row.status, "funded".to_owned())
+		.run(&world.db.system("fund the draft's reward"))
+		.await
+		.unwrap();
+	let mut row = stored(&world, &id).await;
+	row.opens_at = Some(end);
+	row.save(&world.db).await.unwrap();
+	let answer = change(&world, &app, &id, "publish", 3).await;
+	refused(answer, StatusCode::UNPROCESSABLE_ENTITY, REFUSED).await;
+	assert_eq!(stored(&world, &id).await.status, "draft");
+}
+
 /// The App can't read the chain, and doesn't have to: it can update the draft
 /// again as soon as the creator's own app has seen that nothing was locked.
 #[tokio::test]

@@ -290,7 +290,11 @@ while the chain is out of reach, and until then an App still gets
 `reward_terms_locked`. If the creator never opens the draft again, the server
 [looks by itself](#looking-without-being-asked). A reward whose `expires_at` has
 passed can't be funded: `prepare_reward_funding` answers `poolEnded`, and the app
-asks for a later date.
+asks for a later date. One that is over by the time its action opens can't be
+funded either, and a draft with one can't be published: both answer
+`rewardEndsBeforeOpening`, which a save also gives when less than an hour is left
+between the two. That rule never keeps a reward from being confirmed, ended or
+closed, or a paused action from resuming.
 
 **An escrow that doesn't match gives its money back.** `confirm_reward_funding`
 refuses it, so nobody ever earns anything from it, and the pool keeps waiting.

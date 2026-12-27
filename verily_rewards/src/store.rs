@@ -375,7 +375,8 @@ pub async fn publish_action(
 	expected_revision: i64,
 ) -> Result<ActionOpportunity, RewardsError> {
 	let mut action = owned_action(connection, creator_id, action_id).await?;
-	match parse_action(&action.status) {
+	let status = parse_action(&action.status);
+	match status {
 		Some(ActionDefinitionStatus::Draft | ActionDefinitionStatus::Paused) => {}
 		// A retried request still carries the revision it read before the
 		// publish that succeeded. An older one saw other contents.
@@ -399,6 +400,15 @@ pub async fn publish_action(
 	}
 	ensure_can_go_live(connection, action.id).await?;
 	let now = Utc::now();
+	// A paused action resumes as it was published, and a reward that is over
+	// promises nothing.
+	if status == Some(ActionDefinitionStatus::Draft)
+		&& let Some(pool) = pool_for_action(connection, action.id).await?
+		&& parse_status(&pool.status) == Some(RewardPoolStatus::Funded)
+		&& now < pool.expires_at
+	{
+		ensure_earnable(&action, &pool)?;
+	}
 	action.status = name(&ActionDefinitionStatus::Active);
 	action.published_at.get_or_insert(now);
 	action.revision += 1;
@@ -453,6 +463,7 @@ pub async fn prepare_funding(
 	};
 	let open_before = clock.saturating_add(OPEN_WINDOW_SECONDS);
 	let terms = fundable_terms(rewards, &pool, creator, open_before)?;
+	ensure_earnable(&action, &pool)?;
 	let mint = rewards.mint_address();
 	let (Some(vault), Some(creator_token)) = (
 		chain::associated_token_address(escrow, mint),
@@ -2179,6 +2190,32 @@ fn validate_request(request: &CreateActionDefinitionRequest) -> Result<(), Rewar
 	}
 	if let Some(terms) = &request.reward {
 		validate_terms(terms, Utc::now())?;
+		let least = Duration::hours(RewardTermsDraft::MIN_HOURS_TO_EARN);
+		if request
+			.opens_at
+			.is_some_and(|opens_at| terms.expires_at.signed_duration_since(opens_at) < least)
+		{
+			return Err(RewardsError::Authoring(
+				ActionAuthoringProblem::RewardEndsBeforeOpening,
+			));
+		}
+	}
+	Ok(())
+}
+
+/// Refuses a reward that is over by the time its action opens, so that no money
+/// is locked for it and nobody is promised it.
+///
+/// Saving asks for more time than this. A reward that was saved under an earlier
+/// rule, and that somebody can still earn, is funded and published as it is.
+fn ensure_earnable(action: &ActionRow, pool: &RewardPoolRow) -> Result<(), RewardsError> {
+	if action
+		.opens_at
+		.is_some_and(|opens_at| pool.expires_at <= opens_at)
+	{
+		return Err(RewardsError::Authoring(
+			ActionAuthoringProblem::RewardEndsBeforeOpening,
+		));
 	}
 	Ok(())
 }
@@ -2190,7 +2227,8 @@ fn validate_terms(terms: &RewardTermsDraft, now: Timestamp) -> Result<(), Reward
 		.zip(count)
 		.and_then(|(amount, count)| amount.checked_mul(u64::from(count)))
 		.is_some();
-	let lifetime_ok = terms.expires_at >= now + Duration::hours(1)
+	let lifetime_ok = terms.expires_at
+		>= now + Duration::hours(RewardTermsDraft::MIN_HOURS_TO_EARN)
 		&& terms.expires_at <= now + Duration::days(365);
 	if !budget_ok
 		|| terms.amount_per_payout < 1
