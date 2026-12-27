@@ -606,7 +606,7 @@ fn instant(field: &str, value: Option<Value>) -> Result<Option<String>, Failure>
 				.ok_or_else(|| {
 					wrong(
 						field,
-						"must be an RFC 3339 date-time with an offset, such as 2026-10-21T09:00:00Z",
+						"must be an RFC 3339 date-time with an offset and at most six digits after the second, such as 2026-10-21T09:00:00Z",
 					)
 				})
 		})

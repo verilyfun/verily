@@ -20,6 +20,7 @@ use leptoskit::rpc::client::call_with;
 use verily_ink::sketches;
 
 use crate::chrome;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AppLinkView;
 use crate::ops::DecideAppLink;
@@ -125,6 +126,8 @@ enum Decision {
 	/// The answer may not have arrived. Sending it again is safe, because each
 	/// one brings its own code.
 	Failed,
+	/// The App was renamed meanwhile.
+	Changed,
 	/// The answer arrived and the App didn't open.
 	OpenFailed,
 	/// Too many links with this App in the last hour.
@@ -140,8 +143,27 @@ impl Decision {
 		match error.message() {
 			"tooManyLinks" => Self::RateLimited,
 			"appInactive" => Self::Unavailable,
+			"appChanged" => Self::Changed,
 			_ if never_works(error) => Self::Invalid,
 			_ => Self::Failed,
+		}
+	}
+
+	/// Whether there's still something to choose.
+	const fn is_open(self) -> bool {
+		matches!(
+			self,
+			Self::Ready | Self::Failed | Self::Changed | Self::OpenFailed
+		)
+	}
+
+	/// What to know before choosing again.
+	fn notice(self, app: &str, l10n: &L10n) -> Option<String> {
+		match self {
+			Self::Failed => Some(l10n.error_generic().to_owned()),
+			Self::Changed => Some(l10n.app_link_changed().to_owned()),
+			Self::OpenFailed => Some(l10n.verify_request_open_failed(app)),
+			_ => None,
 		}
 	}
 }
@@ -160,6 +182,20 @@ fn never_works(error: &FnError) -> bool {
 			| "accountUnavailable"
 			// Asking again would send the same old session.
 			| "sessionChanged"
+	)
+}
+
+/// Why the link can't be shown at all. Its App's name isn't known then.
+fn turned_down(error: &FnError) -> Element {
+	let l10n = use_l10n();
+	if error.message() != "appInactive" {
+		return invalid();
+	}
+	chrome::Card(
+		857,
+		Fragment::new()
+			.with(chrome::Title(l10n.app_link_unavailable_title()))
+			.with(chrome::Body(l10n.app_link_unavailable_body())),
 	)
 }
 
@@ -194,7 +230,7 @@ fn consent(
 	.get();
 	if let Some(error) = details.error() {
 		if never_works(&error) {
-			return invalid();
+			return turned_down(&error);
 		}
 		return chrome::Failed(
 			l10n.app_link_load_failed_title(),
@@ -217,21 +253,16 @@ fn consent(
 	if let Some(outcome) = outcome(status.get(), &view.app_name) {
 		return outcome;
 	}
-	let notice = match status.get() {
-		Decision::Failed => Some(l10n.error_generic().to_owned()),
-		Decision::OpenFailed => Some(l10n.verify_request_open_failed(&view.app_name)),
-		_ => None,
-	};
+	let notice = status.get().notice(&view.app_name, &l10n);
 	let nav = navigation.clone();
 	let expected = Route::Link(route.clone());
 	let shown = view.clone();
-	let choices = choices(&view, move |approve| {
+	// Until the new name is there, the buttons would answer for the old one.
+	let renaming = status.get() == Decision::Changed && details.is_fetching();
+	let choices = choices(&view, renaming, move |approve| {
 		if visit.try_get() != Some(true)
 			|| nav.current() != expected
-			|| !matches!(
-				status.try_get(),
-				Some(Decision::Ready | Decision::Failed | Decision::OpenFailed)
-			)
+			|| !status.try_get().is_some_and(Decision::is_open)
 			|| !partner_return::current(&client, Some(&shown.session_id))
 		{
 			return;
@@ -270,11 +301,12 @@ fn consent(
 					}
 				}
 				Err(error) => {
-					// The App may have a new name. Show that before asking again.
-					if error.message() == "appChanged" {
+					let refused = Decision::refused(&error);
+					// Show the new name before asking again.
+					if refused == Decision::Changed {
 						details.refetch();
 					}
-					Decision::refused(&error)
+					refused
 				}
 			};
 			if active() {
@@ -316,7 +348,11 @@ fn outcome(decision: Decision, app: &str) -> Option<Element> {
 	))
 }
 
-fn choices(view: &AppLinkView, answer: impl Fn(bool) + Clone + Send + Sync + 'static) -> Element {
+fn choices(
+	view: &AppLinkView,
+	waits: bool,
+	answer: impl Fn(bool) + Clone + Send + Sync + 'static,
+) -> Element {
 	let l10n = use_l10n();
 	let name = &view.app_name;
 	let approve = answer.clone();
@@ -339,13 +375,13 @@ fn choices(view: &AppLinkView, answer: impl Fn(bool) + Clone + Send + Sync + 'st
 				.child(chrome::Primary(
 					l10n.app_link_approve(name),
 					move || approve(true),
-					false,
+					waits,
 					863,
 				))
 				.child(chrome::Quiet(
 					l10n.app_link_decline(),
 					move || answer(false),
-					false,
+					waits,
 					865,
 				)),
 		),
@@ -360,6 +396,7 @@ mod tests {
 	use super::*;
 	use crate::initial_route;
 	use crate::partner_test::{button, tester};
+	use leptoskit_testing::Finder;
 
 	#[test]
 	fn consent_survives_redraws_but_never_follows_a_new_request() {
@@ -397,8 +434,6 @@ mod tests {
 	#[test]
 	fn long_destination_stays_verbatim_through_routing_display_and_decision() {
 		use leptoskit_router::Routable as _;
-		use leptoskit_testing::Finder;
-
 		let prefix = "https://hiker.example/";
 		let query = "?from=a%2Fb&next=c+d";
 		let path = "x".repeat(512 - prefix.len() - query.len());
@@ -422,7 +457,8 @@ mod tests {
 			session_id: "session-id".into(),
 		};
 		let shown = view.clone();
-		let mut ui = tester(move || chrome::Page(Fragment::new().with(choices(&shown, |_| {}))));
+		let mut ui =
+			tester(move || chrome::Page(Fragment::new().with(choices(&shown, false, |_| {}))));
 		let destination = Finder::text(uri.clone());
 		ui.resize(320.0, 1000.0).unwrap();
 		let narrow = ui.find(&destination).unwrap().frame;
@@ -471,16 +507,129 @@ mod tests {
 			),
 			(refused("appInactive"), "Hiker isn't available"),
 		] {
+			assert!(!decision.is_open(), "{words}");
 			let ui = tester(move || outcome(decision, "Hiker").unwrap());
 			assert!(ui.tree().contains(words), "{words}");
 			assert!(!ui.tree().contains("is linked"));
 		}
-		let _ui = tester(|| {
-			for decision in [Decision::Ready, Decision::Failed, Decision::OpenFailed] {
+		let _ui = tester(move || {
+			for (decision, words) in [
+				(Decision::Ready, None),
+				(
+					refused("internal"),
+					Some("Something went wrong. Try again in a moment."),
+				),
+				(
+					refused("appChanged"),
+					Some("This app has a new name. Check it, then choose again."),
+				),
+				(
+					Decision::OpenFailed,
+					Some("Hiker didn't open. Switch back to it yourself to carry on."),
+				),
+			] {
 				assert!(outcome(decision, "Hiker").is_none());
+				assert!(decision.is_open(), "{words:?}");
+				let notice = decision.notice("Hiker", &use_l10n());
+				assert_eq!(notice.as_deref(), words);
 			}
 			chrome::Body("done")
 		});
+	}
+
+	#[test]
+	fn an_app_that_was_switched_off_is_not_a_broken_link() {
+		for (code, title) in [
+			("appInactive", "This app isn't available"),
+			("notFound", "This link doesn't work"),
+			("redirectUriNotAllowed", "This link doesn't work"),
+		] {
+			let error = FnError::Server(code.into());
+			assert!(never_works(&error), "{code}");
+			let ui = tester(move || turned_down(&error));
+			for shown in ["This app isn't available", "This link doesn't work"] {
+				let times = ui.find_all(&Finder::text(shown)).len();
+				assert_eq!(times, usize::from(shown == title), "{code}");
+			}
+		}
+	}
+
+	/// The page still shows the old name until the new one arrives.
+	#[test]
+	fn nobody_answers_for_a_name_that_has_changed() {
+		use crate::partner_test::ButtonState;
+		use leptoskit::prelude::GetUntracked;
+		use std::time::Duration;
+
+		crate::test_runtime::set_clock(1_000);
+		let link = Link {
+			app: vec!["hiker".into()],
+			redirect_uri: vec!["https://hiker.example/return".into()],
+			state: Vec::new(),
+		};
+		let names = Mutex::new(vec!["Walker", "Hiker"]);
+		let server = QueryScope::new(move |args: Args<DescribeAppLink>| {
+			let app_name = names.lock().unwrap().pop().unwrap();
+			let view = AppLinkView {
+				already_linked: false,
+				app_id: "private-app-id".into(),
+				app_name: app_name.into(),
+				redirect_uri: args.into_inner().redirect_uri,
+				state: None,
+				session_id: "session-id".into(),
+			};
+			async move {
+				leptoskit::query::sleep(Duration::from_secs(2)).await;
+				Ok::<_, FnError>(view)
+			}
+		})
+		.with_name("link");
+		let request = link.request().unwrap();
+		let nav = Navigation::new(Route::Link(link.clone()));
+		let changed = Arc::new(Mutex::new(None));
+		let refuse = changed.clone();
+		let client = leptoskit::query::QueryClient::new();
+		let mut ui = tester(move || {
+			client.provide();
+			let (server, args) = (server.clone(), request.clone());
+			let details = remember("link.details", || {
+				let args = move || Args::new(args.clone());
+				use_query_in(
+					client.clone(),
+					server,
+					args,
+					QueryObserverOptions::default(),
+				)
+			})
+			.get_untracked();
+			// What the page does once the server says that the name has changed.
+			let status = decision();
+			refuse.lock().unwrap().get_or_insert_with(|| {
+				Box::new(move || {
+					details.refetch();
+					status.set(Decision::Changed);
+				}) as Box<dyn Fn() + Send>
+			});
+			consent(&link, &nav, request.clone(), "session-id")
+		});
+		crate::test_runtime::advance(Duration::from_secs(2));
+		ui.pump();
+		let state = |ui: &leptoskit_testing::WidgetTester, name: &str| {
+			ButtonState::of(&ui.find(&button(name)).unwrap())
+		};
+		assert_eq!(state(&ui, "Link Hiker"), ButtonState::Ready);
+
+		changed.lock().unwrap().as_ref().unwrap()();
+		crate::test_runtime::settle();
+		ui.pump();
+		for name in ["Link Hiker", "Don't link"] {
+			assert_eq!(state(&ui, name), ButtonState::Disabled, "{name}");
+		}
+		crate::test_runtime::advance(Duration::from_secs(2));
+		ui.pump();
+		for name in ["Link Walker", "Don't link"] {
+			assert_eq!(state(&ui, name), ButtonState::Ready, "{name}");
+		}
 	}
 
 	#[test]
@@ -497,7 +646,7 @@ mod tests {
 				state: None,
 				session_id: "session-id".into(),
 			};
-			let ui = tester(move || choices(&view, |_| {}));
+			let ui = tester(move || choices(&view, false, |_| {}));
 			assert!(ui.tree().contains(words));
 			ui.find(&button("Link Hiker")).unwrap();
 		}
@@ -538,6 +687,7 @@ mod tests {
 						state: Some("opaque".into()),
 						session_id: "session-id".into(),
 					},
+					false,
 					move |decision| seen.lock().unwrap().push(decision),
 				)
 			});

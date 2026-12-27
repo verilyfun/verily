@@ -21,12 +21,12 @@ use leptoskit::query::RefetchOptions;
 use leptoskit::query::try_sleep;
 use leptoskit::query::use_mutation;
 use leptoskit::query::use_query_client;
+use leptoskit::query::use_query_with;
 use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_router::Route;
 use verily_ink::sketches;
 use verily_shared::Timestamp;
@@ -54,6 +54,7 @@ use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::safety;
 use crate::scroll;
+use crate::state::visit_options;
 use crate::step::Words;
 use crate::theme;
 use crate::theme::Role;
@@ -86,12 +87,15 @@ fn page(
 	let starting = remember_keyed(&read.action_id, || false);
 	let answered = ask_when_due(read.clone());
 	let reward = escrow::CardState::new(&read.action_id);
-	let detail = use_rpc_query(move || read.clone());
+	let actions = query_scope::<GetAction>();
+	let read = Args::new(read);
+	let options = visit_options(&actions, &read);
+	let detail = use_query_with(actions, move || read.clone(), options);
 	// It was withdrawn, or never was here. The query tries again a few times
 	// before it calls that an error, but the first answer is clear enough.
 	let gone = move || {
 		let error = detail.error().or_else(|| detail.failure_reason());
-		error.is_some_and(|error| error.message() == "notFound")
+		error.is_some_and(|error| availability::is_gone(&error))
 	};
 	let edit = navigation.clone();
 	let navigation = navigation.clone();
@@ -240,7 +244,8 @@ fn is_finished(item: &ActionDetail) -> bool {
 }
 
 /// What to call when an answer arrives. It asks the server again once the
-/// action is due to open or close, for as long as the page is on screen.
+/// action is due to open or close, for as long as the page is on screen and
+/// the action is there.
 ///
 /// The query's own refetch interval has one fixed length. This wait depends on
 /// every answer.
@@ -721,7 +726,7 @@ fn Reward(
 mod tests {
 	use super::*;
 	use leptoskit::native::{NativeEvent, NativeKind};
-	use leptoskit::query::{QueryClient, QueryScope, use_query_client};
+	use leptoskit::query::{QueryClient, QueryScope, use_query, use_query_client};
 	use leptoskit::reactive::{Owner, RenderEffect};
 	use leptoskit::remember::ScreenState;
 	use leptoskit::rpc::client::Args;
@@ -1927,6 +1932,86 @@ mod tests {
 		}
 	}
 
+	/// A server that has no such action until it was asked this often, and how
+	/// often it was asked.
+	fn missing(
+		until: usize,
+	) -> (
+		QueryScope<Args<GetAction>, ActionDetail, FnError>,
+		Arc<AtomicUsize>,
+	) {
+		crate::test_runtime::set_clock(time(OPENS).timestamp_millis());
+		let asked = Arc::new(AtomicUsize::new(0));
+		let count = asked.clone();
+		let server = QueryScope::new(move |_: Args<GetAction>| {
+			let is_there = count.fetch_add(1, Ordering::SeqCst) >= until;
+			std::future::ready(if is_there { Ok(action()) } else { Err(gone()) })
+		})
+		.with_name(query_scope::<GetAction>().name());
+		(server, asked)
+	}
+
+	/// Opens the page after `before`, does `then` there, and lets 25 seconds
+	/// pass. An answer stays fresh for thirty.
+	fn left_open(before: impl FnOnce(), then: impl FnOnce(&mut WidgetTester)) -> WidgetTester {
+		let begin = MutationScope::new(|_: BeginAttempt| {
+			std::future::ready(Err::<AttemptOpened, _>(gone()))
+		});
+		let navigation = Navigation::new(Action {
+			action: "river".into(),
+		});
+		let (mut ui, _) = visit(&navigation, begin, before);
+		then(&mut ui);
+		for _ in 0..5 {
+			crate::test_runtime::advance(Duration::from_secs(5));
+			ui.pump();
+		}
+		ui
+	}
+
+	/// One read. The query itself tries three times more.
+	const TRIES: usize = 4;
+
+	#[test]
+	fn a_withdrawn_action_is_not_asked_for_again_with_every_redraw() {
+		let (server, asked) = missing(usize::MAX);
+		let start = |ui: &mut WidgetTester| {
+			ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+				.unwrap();
+		};
+		let ui = left_open(|| answer_from(&server, action()), start);
+		assert!(ui.find(&Finder::text("This action isn't here")).is_ok());
+		assert_eq!(asked.load(Ordering::SeqCst), TRIES);
+	}
+
+	#[test]
+	fn a_link_that_led_nowhere_is_asked_about_once_on_the_next_visit() {
+		for (until, title, asks) in [
+			(TRIES, action().title.as_str(), 1),
+			(usize::MAX, "This action isn't here", TRIES),
+		] {
+			let (server, asked) = missing(until);
+			let before = || {
+				let earlier = Owner::new();
+				earlier.with(|| {
+					let read = Args::new(GetAction {
+						action_id: "river".into(),
+					});
+					use_query(server.clone(), move || read.clone());
+				});
+				crate::test_runtime::advance(Duration::from_secs(10));
+				earlier.cleanup();
+				assert_eq!(asked.load(Ordering::SeqCst), TRIES);
+				// They saved an action of their own since, which calls every action
+				// out of date.
+				drop(use_query_client().invalidate_scope(&server));
+			};
+			let ui = left_open(before, |_| {});
+			assert!(ui.find(&Finder::text(title)).is_ok(), "{}", ui.tree());
+			assert_eq!(asked.load(Ordering::SeqCst) - TRIES, asks, "{title}");
+		}
+	}
+
 	#[test]
 	fn a_refusal_is_over_once_the_action_can_be_started_again() {
 		let paused = ActionDetail {
@@ -2013,6 +2098,7 @@ mod tests {
 		/// When the page asked, in seconds after the action opens on the phone.
 		asked: Arc<Mutex<Vec<i64>>>,
 		down: Arc<AtomicBool>,
+		withdrawn: Arc<AtomicBool>,
 		/// How many seconds the phone's clock is ahead of the server's.
 		fast: Arc<AtomicU64>,
 	}
@@ -2039,6 +2125,7 @@ mod tests {
 			crate::test_runtime::set_clock(time(at).timestamp_millis());
 			let asked = Arc::new(Mutex::new(Vec::new()));
 			let down = Arc::new(AtomicBool::new(false));
+			let withdrawn = Arc::new(AtomicBool::new(false));
 			let fast = Arc::new(AtomicU64::new(fast));
 			let ahead = fast.clone();
 			let current = move || {
@@ -2047,11 +2134,14 @@ mod tests {
 			};
 			let first = current();
 			let (requests, broken) = (asked.clone(), down.clone());
+			let away = withdrawn.clone();
 			let server = QueryScope::new(move |_: Args<GetAction>| {
 				let after = availability::now() - time(OPENS);
 				requests.lock().unwrap().push(after.num_seconds());
 				std::future::ready(if broken.load(Ordering::SeqCst) {
 					Err(FnError::Server("unavailable".into()))
+				} else if away.load(Ordering::SeqCst) {
+					Err(gone())
 				} else {
 					Ok(current())
 				})
@@ -2069,6 +2159,7 @@ mod tests {
 				navigation,
 				asked,
 				down,
+				withdrawn,
 				fast,
 			}
 		}
@@ -2169,6 +2260,33 @@ mod tests {
 		page.down.store(false, Ordering::SeqCst);
 		page.pass(70);
 		assert!(page.start().0);
+	}
+
+	/// It can be held for safety while someone's proof is being checked, or
+	/// before it was due to open or close.
+	#[test]
+	fn an_action_that_goes_away_is_not_asked_about_without_end() {
+		let visits: [fn() -> Dated; 3] = [
+			|| Dated::open("2026-12-24T08:59:50Z", 0),
+			|| Dated::open("2026-12-24T09:29:50Z", 0),
+			|| {
+				Dated::serving(OPENS, 0, |_| ActionDetail {
+					mine: Some(mine(AttemptStatus::Verifying)),
+					..action()
+				})
+			},
+		];
+		for visit in visits {
+			let mut page = visit();
+			page.withdrawn.store(true, Ordering::SeqCst);
+			for _ in 0..60 {
+				page.pass(5);
+			}
+			page.ui
+				.find(&Finder::text("This action isn't here"))
+				.unwrap();
+			assert_eq!(page.asked().len(), TRIES, "{:?}", page.asked());
+		}
 	}
 
 	#[test]

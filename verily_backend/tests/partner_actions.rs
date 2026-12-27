@@ -487,6 +487,12 @@ async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 			json!("2026-10-21 09:00:00Z"),
 			"opensAt must be an RFC 3339",
 		),
+		// What a clock with nanoseconds writes.
+		(
+			"closesAt",
+			json!("2026-10-21T09:00:00.123456789Z"),
+			"at most six digits after the second",
+		),
 		(
 			"closesAt",
 			json!(1_791_820_800),

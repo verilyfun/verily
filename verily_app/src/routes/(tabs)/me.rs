@@ -34,6 +34,7 @@ use crate::routes::Action;
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::state::remember;
+use crate::state::use_visit_query;
 use crate::theme;
 use crate::theme::Role;
 use crate::wallet::LinkFault;
@@ -44,7 +45,7 @@ use crate::wallet::mobile_link_supported;
 #[component]
 pub fn Page(navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
-	let attempts = use_rpc_query(|| ListMyAttempts {});
+	let attempts = use_visit_query(ListMyAttempts {});
 	let payouts = use_rpc_query(|| ListMyPayouts {});
 	let wallet = use_rpc_query(|| WalletStatus {});
 	let can_review = use_rpc_query(|| CanReview {});

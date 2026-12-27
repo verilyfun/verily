@@ -11,7 +11,6 @@ use leptoskit::prelude::Get;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::View;
-use leptoskit::rpc::client::use_rpc_query;
 
 use super::problems::{Issue, Length, Part, Problem, Problems, Spot, passed};
 use crate::chrome;
@@ -25,6 +24,7 @@ use crate::model::ProofRule;
 use crate::model::QuickCheck;
 use crate::model::QuickTask;
 use crate::ops::ListMyApps;
+use crate::state::use_visit_query;
 use crate::theme;
 
 #[derive(Clone, Copy)]
@@ -387,7 +387,7 @@ impl Edit {
 	fn partner(self, selected: &str, mode: ConfirmationMode) -> Element {
 		let l = use_l10n();
 		let spot = Spot::Proof(self.kind, Part::App);
-		let apps = use_rpc_query(|| ListMyApps {});
+		let apps = use_visit_query(ListMyApps {});
 		if apps.is_error() {
 			return chrome::Muted(l.editor_apps_failed());
 		}

@@ -9,6 +9,7 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
+use leptoskit::query::QueryClient;
 use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::use_query_with;
 use leptoskit::rpc::FnError;
@@ -235,6 +236,14 @@ fn AppealForm(attempt_id: String) -> Element {
 	appeal_form(attempt_id, mutation_scope::<SubmitAppeal>())
 }
 
+/// Asks for everything that says how the attempt stands.
+async fn read_again(client: &QueryClient) {
+	client.invalidate_scope(&query_scope::<GetAction>()).await;
+	client
+		.invalidate_scope(&query_scope::<ListMyAttempts>())
+		.await;
+}
+
 fn appeal_form(
 	attempt_id: String,
 	scope: MutationScope<SubmitAppeal, AppealReceipt, FnError>,
@@ -246,16 +255,23 @@ fn appeal_form(
 	let sent = remember(&format!("{key}.sent"), || false);
 	let submit = mutation(
 		&format!("{key}.submit"),
-		scope.with_on_success_async(move |args| async move {
-			sent.set(true);
-			open.set(false);
-			reason.set(String::new());
-			let client = args.client;
-			client.invalidate_scope(&query_scope::<GetAction>()).await;
-			client
-				.invalidate_scope(&query_scope::<ListMyAttempts>())
-				.await;
-		}),
+		scope
+			.with_on_success_async(move |args| async move {
+				sent.set(true);
+				open.set(false);
+				reason.set(String::new());
+				read_again(&args.client).await;
+			})
+			.with_on_error_async(move |args| async move {
+				match args.error.message() {
+					// The form says that its time is over.
+					"appealClosed" => {}
+					// It was appealed on another phone, or decided anew.
+					"alreadyAppealed" | "notRejected" => open.set(false),
+					_ => return,
+				}
+				read_again(&args.client).await;
+			}),
 	);
 	if sent.get() {
 		return chrome::Chip(Role::Review, l10n.me_appeal_pending(), 209);
@@ -393,14 +409,35 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn an_appeal_that_came_too_late_is_not_offered_again() {
-		let scope = MutationScope::new(|_: SubmitAppeal| {
-			std::future::ready(Err::<AppealReceipt, _>(FnError::Invalid(
-				"appealClosed".into(),
-			)))
+	/// Sends an appeal that the server refuses with `code`. Also says whether
+	/// the page and the list of attempts are asked for again.
+	fn refused_appeal(code: &'static str) -> (WidgetTester, [bool; 2]) {
+		let scope = MutationScope::new(move |_: SubmitAppeal| {
+			std::future::ready(Err::<AppealReceipt, _>(FnError::Invalid(code.into())))
 		});
-		let mut tester = tester(move || appeal_form("attempt".into(), scope.clone()));
+		let queries = Arc::new(Mutex::new(None::<QueryClient>));
+		let known = queries.clone();
+		let action = GetAction {
+			action_id: "river".into(),
+		};
+		let page = action.clone();
+		let mut tester = tester(move || {
+			known.lock().unwrap().get_or_insert_with(|| {
+				let client = use_query_client();
+				client.set_query_data(
+					&query_scope::<GetAction>(),
+					page.clone().into(),
+					crate::partner_test::any_action(),
+				);
+				client.set_query_data(
+					&query_scope::<ListMyAttempts>(),
+					ListMyAttempts {}.into(),
+					Vec::new(),
+				);
+				client
+			});
+			appeal_form("attempt".into(), scope.clone())
+		});
 		tester.tap(&button("Appeal")).unwrap();
 		tester.pump();
 		tester
@@ -408,10 +445,45 @@ mod tests {
 			.unwrap();
 		tester.pump();
 		tester.tap(&button("Send appeal")).unwrap();
-		settle(&mut tester, "The time to appeal this has passed.");
+		crate::test_runtime::settle();
+		tester.pump();
+		let client = queries.lock().unwrap().clone().unwrap();
+		let page = client.get_query_state(&query_scope::<GetAction>(), &action.into());
+		let list =
+			client.get_query_state(&query_scope::<ListMyAttempts>(), &ListMyAttempts {}.into());
+		let again = [
+			page.unwrap().meta.is_invalidated,
+			list.unwrap().meta.is_invalidated,
+		];
+		(tester, again)
+	}
+
+	#[test]
+	fn an_appeal_that_came_too_late_is_not_offered_again() {
+		let (tester, again) = refused_appeal("appealClosed");
+		let said = Finder::text("The time to appeal this has passed.");
+		assert_eq!(tester.find_all(&said).len(), 1);
 		assert!(!tester.tree().contains("Please try again."));
 		let send = tester.find(&button("Send appeal")).unwrap();
 		assert_eq!(send.props.enabled, Some(false));
+		assert_eq!(again, [true; 2]);
+	}
+
+	/// The attempt says how its appeal stands, once it's read again.
+	#[test]
+	fn an_attempt_that_was_appealed_or_decided_meanwhile_is_read_again() {
+		for (code, stays) in [
+			("alreadyAppealed", false),
+			("notRejected", false),
+			("private diagnostic", true),
+		] {
+			let (tester, again) = refused_appeal(code);
+			assert_eq!(again, [!stays; 2], "{code}");
+			let failed = Finder::text("We couldn't send your appeal. Please try again.");
+			assert_eq!(tester.find_all(&failed).len(), usize::from(stays), "{code}");
+			let send = tester.find_all(&button("Send appeal"));
+			assert_eq!(send.len(), usize::from(stays), "{code}");
+		}
 	}
 
 	fn settle(tester: &mut WidgetTester, text: &str) {

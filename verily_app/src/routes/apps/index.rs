@@ -17,7 +17,6 @@ use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::CallOptions;
 use leptoskit::rpc::client::call_with;
 use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 
@@ -32,6 +31,7 @@ use crate::routes::Navigation;
 use crate::routes::NewAction;
 use crate::state::mutation;
 use crate::state::remember;
+use crate::state::use_visit_query;
 use crate::theme;
 
 /// The most characters the server takes for a name.
@@ -59,7 +59,7 @@ fn slug_from_name(name: &str) -> String {
 #[component]
 pub fn Page(navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
-	let apps = use_rpc_query(|| ListMyApps {});
+	let apps = use_visit_query(ListMyApps {});
 	let navigation = navigation.clone();
 	chrome::Page::builder()
 		.children(
@@ -238,13 +238,7 @@ where
 						return;
 					}
 					let trimmed = name.get().trim().to_owned();
-					let problem = if trimmed.is_empty() {
-						Some(l10n.apps_name_required())
-					} else if trimmed.chars().count() > NAME_LENGTH {
-						Some(l10n.apps_name_too_long())
-					} else {
-						None
-					};
+					let problem = check_name(l10n, &trimmed);
 					name_problem.set(problem);
 					if problem.is_some() {
 						return;
@@ -340,6 +334,17 @@ fn next_steps(navigation: Navigation, app_id: String, name: &str) -> Element {
 	)
 }
 
+/// What is wrong with an App's trimmed name, if anything.
+pub(super) fn check_name(l10n: L10n, name: &str) -> Option<&'static str> {
+	if name.is_empty() {
+		Some(l10n.apps_name_required())
+	} else if name.chars().count() > NAME_LENGTH {
+		Some(l10n.apps_name_too_long())
+	} else {
+		None
+	}
+}
+
 /// The server's code for a name that another App of this creator has.
 const DUPLICATE_NAME: &str = "duplicateAppName";
 
@@ -355,6 +360,11 @@ pub(super) fn refusal(l10n: L10n, error: &FnError, otherwise: &'static str) -> &
 		"webhookMissing" => l10n.apps_delivery_no_webhook(),
 		"webhookSecretMissing" => l10n.apps_delivery_no_secret(),
 		"webhooksUnavailable" => l10n.apps_delivery_unavailable(),
+		"keyLimit" => l10n.apps_key_limit(),
+		"duplicateRedirectUri" => l10n.apps_redirect_duplicate(),
+		"appInactive" => l10n.apps_revoked_notice(),
+		// The key or the address, on a page that was open for a while.
+		"notFound" => l10n.error_not_found(),
 		_ => otherwise,
 	}
 }

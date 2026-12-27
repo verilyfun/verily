@@ -461,14 +461,16 @@ mod tests {
 	use std::cell::RefCell;
 	use std::collections::VecDeque;
 	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
 
 	use leptoskit::native::reactive::defer_regions_scope;
 	use leptoskit::query::now_ms;
 	use leptoskit::query::sleep;
+	use leptoskit::query::{QueryClient, QueryScope};
 	use leptoskit::reactive::Owner;
 	use leptoskit::reactive::RenderEffect;
 	use leptoskit::remember::ScreenState;
-	use leptoskit::rpc::client::query_scope;
+	use leptoskit::rpc::client::{Args, query_scope};
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
@@ -479,12 +481,13 @@ mod tests {
 	};
 	use crate::model::DraftInput;
 	use crate::model::DraftStatus;
+	use crate::model::{ProofKind, ProofRule};
 	use crate::model::{RewardAmount, RewardEscrowMismatch, RewardEscrowStage, RewardEscrowView};
-	use crate::ops::{GetDraft, GetRewardEscrow, PublishAction, SaveAction};
-	use crate::partner_test::button;
+	use crate::ops::{GetDraft, GetRewardEscrow, ListMyApps, PublishAction, SaveAction};
+	use crate::partner_test::{button, unreachable};
 	use crate::test_runtime::{advance, set_clock};
 	use crate::wallet::FUNDING;
-	use crate::{EditAction, Navigation, Route, Shared};
+	use crate::{CopyAction, EditAction, Navigation, Route, Shared};
 
 	/// A server that answers each check with the next code, or with the pool as
 	/// `funded` or a `draft`, and then keeps giving the last one.
@@ -1449,23 +1452,36 @@ mod tests {
 	/// The page as a browser shows it: every write redraws it at once, even
 	/// halfway through a press, and ends what only that drawing held.
 	fn browser(draft: DraftInput) -> WidgetTester {
+		let action = "river".into();
+		let page = EditAction { action }.into();
+		browser_of(page, &query_scope::<GetDraft>(), draft, |_| {}).0
+	}
+
+	/// A `page` of the editor whose `draft` is read from `server` when it's
+	/// asked again. `before` is what happens until the page opens.
+	fn browser_of(
+		page: Route,
+		server: &QueryScope<Args<GetDraft>, DraftInput, FnError>,
+		draft: DraftInput,
+		before: impl FnOnce(&QueryClient),
+	) -> (WidgetTester, QueryClient) {
 		let navigation = Navigation::new(Route::Create);
-		navigation.navigate(EditAction {
-			action: "river".into(),
-		});
+		navigation.navigate(page);
 		let shared = Shared::new();
 		let owner = Owner::new();
-		owner.with(|| {
+		let client = owner.with(|| {
 			shared.provide();
-			use_query_client().set_query_data(
-				&query_scope::<GetDraft>(),
-				GetDraft {
-					action_id: "river".into(),
-				}
-				.into(),
-				draft,
-			);
+			use_query_client()
 		});
+		client.set_query_data(
+			server,
+			GetDraft {
+				action_id: "river".into(),
+			}
+			.into(),
+			draft,
+		);
+		before(&client);
 		let state = ScreenState::new();
 		let draw = Arc::new(move || {
 			owner.cleanup();
@@ -1481,7 +1497,7 @@ mod tests {
 		let effects = Owner::new();
 		let redraw = draw.clone();
 		effects.with(|| RenderEffect::new(move |_| drop(redraw())));
-		WidgetTester::new(
+		let ui = WidgetTester::new(
 			move || {
 				// The effect runs for as long as its owner lives.
 				let _ = &effects;
@@ -1490,7 +1506,79 @@ mod tests {
 			390.0,
 			6000.0,
 		)
-		.unwrap()
+		.unwrap();
+		(ui, client)
+	}
+
+	#[test]
+	fn a_browser_does_not_ask_without_end_for_a_draft_that_it_cannot_read() {
+		let l10n = L10n::new(&[]);
+		let river = || "river".to_owned();
+		// A copy reads the action once, so only an answer that was out of date
+		// before it opens makes it ask.
+		for (page, opened) in [
+			(EditAction { action: river() }.into(), true),
+			(CopyAction { action: river() }.into(), false),
+		] {
+			set_clock(1_800_000_000_000);
+			let asked = Arc::new(AtomicUsize::new(0));
+			let count = asked.clone();
+			let server = QueryScope::new(move |_: Args<GetDraft>| {
+				count.fetch_add(1, Ordering::SeqCst);
+				std::future::ready(Err::<DraftInput, _>(FnError::Server("notFound".into())))
+			})
+			.with_name(query_scope::<GetDraft>().name());
+			let outdate = |client: &QueryClient| drop(client.invalidate_scope(&server));
+			let draft = action(DraftStatus::Draft);
+			let (mut ui, client) = browser_of(page, &server, draft, |client| {
+				if !opened {
+					outdate(client);
+				}
+			});
+			if opened {
+				outdate(&client);
+			}
+			for _ in 0..5 {
+				advance(Duration::from_secs(10));
+				ui.pump();
+			}
+			// One read, which the query itself tries three times more.
+			assert_eq!(asked.load(Ordering::SeqCst), 4, "opened: {opened}");
+			let failed = ui.find_all(&Finder::text(l10n.editor_load_failed())).len();
+			assert_eq!(failed, usize::from(!opened));
+			if !opened {
+				ui.tap(&button(l10n.dialog_retry())).unwrap();
+				advance(Duration::from_secs(10));
+				assert_eq!(asked.load(Ordering::SeqCst), 8);
+			}
+		}
+	}
+
+	#[test]
+	fn a_browser_asks_once_for_the_apps_that_it_cannot_read() {
+		set_clock(1_800_000_000_000);
+		let kind = ProofKind::App;
+		let draft = DraftInput {
+			proofs: vec![kind],
+			proof_rules: vec![ProofRule::new(kind, "Proof", "Show it.")],
+			..action(DraftStatus::Draft)
+		};
+		let (server, asked) = unreachable::<ListMyApps>();
+		let list = |client: &QueryClient| {
+			client.set_query_data(&server, ListMyApps {}.into(), Vec::new());
+		};
+		let action = "river".into();
+		let page = EditAction { action }.into();
+		let (mut ui, client) = browser_of(page, &query_scope::<GetDraft>(), draft, list);
+		let l10n = L10n::new(&[]);
+		assert!(ui.find(&Finder::text(l10n.editor_app_none())).is_ok());
+		drop(client.invalidate_scope(&server));
+		for _ in 0..5 {
+			advance(Duration::from_secs(5));
+			ui.pump();
+		}
+		assert!(ui.find(&Finder::text(l10n.editor_apps_failed())).is_ok());
+		assert_eq!(asked.load(Ordering::SeqCst), 4);
 	}
 
 	#[test]

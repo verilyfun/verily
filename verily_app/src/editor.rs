@@ -19,6 +19,9 @@ mod venue_code;
 pub(crate) use copy::make_copy;
 pub(crate) use rules::movement_name;
 pub(crate) use rules::quick_name;
+pub(crate) use status::refresh;
+#[cfg(test)]
+pub(crate) use status::tests::{mutation_scope, server_answers};
 pub(crate) use venue_code::drawing as qr_drawing;
 
 use leptoskit::component;
@@ -32,8 +35,9 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
+use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::use_mutation;
-use leptoskit::query::use_query;
+use leptoskit::query::use_query_with;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
@@ -45,8 +49,6 @@ use leptoskit_skribble::WiredCheckbox;
 use verily_ink::sketches;
 
 use self::problems::{Issue, Length, Problem, Problems, Spot, passed};
-#[cfg(test)]
-use self::status::tests::mutation_scope;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
@@ -67,6 +69,7 @@ use crate::routes::Action;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::state::remember;
+use crate::state::visit_options;
 use crate::theme;
 use crate::theme::Role;
 
@@ -163,19 +166,28 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let original = remember(&format!("{key}.original"), || None::<DraftInput>);
 
 	// A new action has nothing to read until it's saved.
-	let existing = use_query(query_scope::<GetDraft>(), move || {
+	let drafts = query_scope::<GetDraft>();
+	let stored = move || {
 		saved_id
 			.get()
 			.map(|action_id| Args::new(GetDraft { action_id }))
+	};
+	let options = stored().map_or_else(QueryObserverOptions::new, |draft| {
+		visit_options(&drafts, &draft)
 	});
+	let existing = use_query_with(drafts.clone(), stored, options);
 	let saved = existing.data();
 	// It's read once, so what becomes of it leaves the copy alone.
-	let source = use_query(query_scope::<GetDraft>(), move || {
+	let copied = move || {
 		copy_of
 			.clone()
 			.filter(|_| original.get().is_none())
 			.map(|action_id| Args::new(GetDraft { action_id }))
+	};
+	let options = copied().map_or_else(QueryObserverOptions::new, |draft| {
+		visit_options(&drafts, &draft)
 	});
+	let source = use_query_with(drafts, copied, options);
 	let saved_radius = saved
 		.as_ref()
 		.or(original.get().as_ref())

@@ -15,10 +15,11 @@ use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
+use leptoskit::query::use_query_with;
 use leptoskit::rpc::FnError;
+use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 
 use crate::chrome;
 use crate::l10n::L10n;
@@ -30,6 +31,7 @@ use crate::ops::ListModerationQueue;
 use crate::ops::ReviewModerationCase;
 use crate::state::mutation;
 use crate::state::remember;
+use crate::state::row_options;
 use crate::theme;
 use crate::theme::Role;
 
@@ -40,21 +42,23 @@ pub(crate) fn CaseCard(case: ModerationCaseRow) -> Element {
 	case_card(case, mutation_scope::<ReviewModerationCase>())
 }
 
-/// Whether the last report they decided had left the queue before that. Its
+/// The list of reports, for [`DecidedFirst`].
+pub(crate) const REPORTS: &str = "moderation";
+
+/// Whether the last thing they decided had left its `list` before that. Its
 /// card is gone then, so the page says it.
-fn decided_first() -> RwSignal<bool> {
-	remember("moderation.decided_first", || false)
+pub(crate) fn decided_first(list: &str) -> RwSignal<bool> {
+	remember(&format!("{list}.decided_first"), || false)
 }
 
-/// Says above the reports that a decision came too late, during one visit.
+/// Says above a `list` that a decision came too late, during one visit.
 #[component]
-pub(crate) fn DecidedFirst() -> Element {
-	let l10n = use_l10n();
-	let decided_first = decided_first();
-	remember_keyed("moderation.decided_first", || decided_first.set(false));
+pub(crate) fn DecidedFirst(list: &'static str, words: &'static str) -> Element {
+	let decided_first = decided_first(list);
+	remember_keyed(&(list, "decided_first"), || decided_first.set(false));
 	Show(
 		move || decided_first.get(),
-		move || chrome::Body(l10n.moderation_decided_first()).role(AriaRole::Alert),
+		move || chrome::Body(words).class("pb-3").role(AriaRole::Alert),
 	)
 }
 
@@ -68,7 +72,7 @@ fn case_card(
 	let open = remember(&format!("{key}.open"), || false);
 	let note = remember(&format!("{key}.note"), String::new);
 	let feedback = remember(&format!("{key}.feedback"), String::new);
-	let decided_first = decided_first();
+	let decided_first = decided_first(REPORTS);
 	let decide = mutation(
 		&format!("{key}.decision"),
 		scope
@@ -77,9 +81,16 @@ fn case_card(
 				read_again(&args.client).await;
 			})
 			.with_on_error_async(move |args| async move {
-				if !matches!(args.error.message(), "caseChanged" | "alreadyResolved") {
-					feedback.set(l10n.review_save_failed().to_owned());
-					return;
+				match args.error.message() {
+					"caseChanged" | "alreadyResolved" => {}
+					"reviewNote" => {
+						feedback.set(l10n.review_note_too_long().to_owned());
+						return;
+					}
+					_ => {
+						feedback.set(l10n.review_save_failed().to_owned());
+						return;
+					}
 				}
 				feedback.set(l10n.moderation_changed().to_owned());
 				read_again(&args.client).await;
@@ -91,10 +102,12 @@ fn case_card(
 	);
 	let summary = summary(&l10n, &case, seed);
 	let details = if open.get() {
-		let id = case.id.clone();
-		let detail = use_rpc_query(move || GetModerationCase {
-			case_id: id.clone(),
+		let reports = query_scope::<GetModerationCase>();
+		let read = Args::new(GetModerationCase {
+			case_id: case.id.clone(),
 		});
+		let options = row_options(&reports, &read);
+		let detail = use_query_with(reports, move || read.clone(), options);
 		View()
 			.class(theme::STACK)
 			.child(Show(
@@ -316,6 +329,7 @@ mod tests {
 
 	use leptoskit::query::use_query_client;
 	use leptoskit::remember::ScreenState;
+	use leptoskit::rpc::client::use_rpc_query;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
@@ -413,9 +427,10 @@ mod tests {
 	}
 
 	/// Opens a report whose owner has appealed, and lifts the decision, which
-	/// the server refuses. The report leaves the queue then, unless it `waits`.
-	/// The queue's row is older than the report that was opened from it.
-	fn too_late(waits: bool) -> (WidgetTester, Vec<ReviewModerationCase>) {
+	/// the server refuses with `code`. The report leaves the queue then, unless
+	/// it `waits`. The queue's row is older than the report that was opened from
+	/// it.
+	fn refused(code: &'static str, waits: bool) -> (WidgetTester, Vec<ReviewModerationCase>) {
 		let l10n = L10n::new(&[]);
 		let row = detail("open", &[]).case;
 		let sent = Arc::new(Mutex::new(Vec::new()));
@@ -433,9 +448,7 @@ mod tests {
 			if !waits {
 				queue(client.lock().unwrap().as_ref().unwrap(), Vec::new());
 			}
-			std::future::ready(Err::<ModerationCaseRow, _>(FnError::Server(
-				"caseChanged".into(),
-			)))
+			std::future::ready(Err::<ModerationCaseRow, _>(FnError::Server(code.into())))
 		});
 		crate::test_runtime::set_clock(0);
 		let visit = ScreenState::new();
@@ -455,7 +468,8 @@ mod tests {
 				client
 			});
 			let waiting = use_rpc_query(|| ListModerationQueue {});
-			View().child(DecidedFirst()).children(
+			let decided_first = DecidedFirst(REPORTS, use_l10n().moderation_decided_first());
+			View().child(decided_first).children(
 				waiting
 					.data()
 					.into_iter()
@@ -480,7 +494,7 @@ mod tests {
 	#[test]
 	fn a_decision_names_the_state_on_screen_and_says_when_that_is_over() {
 		let l10n = L10n::new(&[]);
-		let (ui, sent) = too_late(true);
+		let (ui, sent) = refused("caseChanged", true);
 		assert_eq!(sent.len(), 1);
 		assert_eq!(sent[0].seen_status, "appealed");
 		assert_eq!(sent[0].new_status, "cleared");
@@ -494,11 +508,24 @@ mod tests {
 		assert!(ui.find_all(&first).is_empty());
 	}
 
+	#[test]
+	fn a_note_that_is_too_long_says_how_long_it_can_be() {
+		let l10n = L10n::new(&[]);
+		let (ui, _) = refused("reviewNote", true);
+		let shown = [
+			l10n.review_note_too_long(),
+			l10n.review_save_failed(),
+			l10n.moderation_changed(),
+		]
+		.map(|words| ui.find_all(&Finder::text(words)).len());
+		assert_eq!(shown, [1, 0, 0]);
+	}
+
 	/// Its card is gone, and with it everything that the card could say.
 	#[test]
 	fn a_report_that_someone_else_decided_first_is_named_above_the_others() {
 		let l10n = L10n::new(&[]);
-		let (ui, sent) = too_late(false);
+		let (ui, sent) = refused("caseChanged", false);
 		assert_eq!(sent.len(), 1);
 		assert!(ui.find_all(&Finder::text("Reported action")).is_empty());
 		let said = Finder::aria_role(AriaRole::Alert, l10n.moderation_decided_first());

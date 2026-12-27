@@ -10,6 +10,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -17,14 +18,25 @@ use std::sync::PoisonError;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
+use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationHandle;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryData;
 use leptoskit::query::QueryError;
+use leptoskit::query::QueryHandle;
+use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::QueryOptions;
+use leptoskit::query::RefetchOn;
+use leptoskit::query::ScopeLike;
 use leptoskit::query::use_mutation_in;
 use leptoskit::query::use_query_client;
+use leptoskit::query::use_query_with;
 use leptoskit::reactive::Owner;
 use leptoskit::reactive::use_context;
+use leptoskit::rpc::FnError;
+use leptoskit::rpc::Operation;
+use leptoskit::rpc::client::Args;
+use leptoskit::rpc::client::query_scope;
 
 /// Values that live as long as the app, by key.
 #[derive(Clone, Default)]
@@ -164,14 +176,91 @@ where
 	remember(key, || use_mutation_in(client, scope)).get()
 }
 
+/// How a page reads `key` from the server.
+///
+/// Every answer draws the page again, and a page that is drawn asks for what is
+/// out of date. A failure doesn't change that, so the page would ask without
+/// end. It keeps the failure it got on this visit instead, and asks again when
+/// something changes. The next visit always asks after a failure, also when what
+/// is known is still fresh.
+///
+/// The screen has to remember what it knew on arrival. A row of a list can't, so
+/// that one uses [`row_options`].
+#[track_caller]
+pub(crate) fn visit_options<S>(scope: &S, key: &S::Key) -> QueryObserverOptions<S::Data, S::Error>
+where
+	S: ScopeLike,
+	S::Key: Hash,
+{
+	let known = use_query_client().get_query_state(scope, key);
+	// Counted, because someone can set their clock back during a visit.
+	let failures = known
+		.as_ref()
+		.map_or(0, |known| known.meta.error_update_count);
+	let before = remember_keyed(key, || failures).get_untracked();
+	asking(if known.is_none_or(|known| known.error.is_none()) {
+		RefetchOn::Stale
+	} else if failures == before {
+		RefetchOn::Always
+	} else {
+		RefetchOn::Never
+	})
+}
+
+/// Reads `request` from the server for a page, with [`visit_options`].
+#[track_caller]
+pub(crate) fn use_visit_query<Q>(request: Q) -> QueryHandle<Q::Output, FnError>
+where
+	Q: Operation,
+	Q::Output: Clone,
+{
+	let scope = query_scope::<Q>();
+	let args = Args::new(request);
+	let options = visit_options(&scope, &args);
+	use_query_with(scope, move || args.clone(), options)
+}
+
+/// How a row of a list reads `key`, when it offers to try again after a failure.
+/// It leaves that to the person, for the reason in [`visit_options`].
+pub(crate) fn row_options<S>(scope: &S, key: &S::Key) -> QueryObserverOptions<S::Data, S::Error>
+where
+	S: ScopeLike,
+{
+	let known = use_query_client().get_query_state(scope, key);
+	asking(if known.is_none_or(|known| known.error.is_none()) {
+		RefetchOn::Stale
+	} else {
+		RefetchOn::Never
+	})
+}
+
+/// When to ask as the page or row is drawn.
+fn asking<T: QueryData, E: QueryError>(when: RefetchOn) -> QueryObserverOptions<T, E> {
+	// Each covers one case: nothing was ever read, and something was.
+	QueryObserverOptions::new()
+		.with_options(QueryOptions::new().with_retry_on_mount(when != RefetchOn::Never))
+		.with_refetch_on_mount(when)
+}
+
 #[cfg(test)]
 mod tests {
 	use leptoskit::prelude::Get;
 	use leptoskit::prelude::Set;
+	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::Owner;
 	use leptoskit::reactive::provide_context;
 
 	use super::*;
+	use crate::handoff;
+	use crate::handoff::Device;
+	use crate::ops::AppProofStatus;
+	use crate::ops::ListMyActions;
+	use crate::ops::ListMyApps;
+	use crate::ops::ListMyAttempts;
+	use crate::partner_test::assert_asks_once;
+	use crate::routes::AppDetail;
+	use crate::routes::Capture;
+	use crate::routes::Route;
 
 	#[test]
 	fn a_session_started_during_render_owns_its_signals_until_the_last_store_drops() {
@@ -279,7 +368,7 @@ mod tests {
 	fn a_pending_mutation_stays_pending_after_render_cleanup() {
 		crate::test_runtime::install();
 		let store = Store::default();
-		let client = leptoskit::query::QueryClient::new();
+		let client = QueryClient::new();
 		let scope = MutationScope::new(|()| std::future::pending::<Result<(), ()>>());
 		let render = Owner::new();
 		let start = render.with(|| {
@@ -312,5 +401,133 @@ mod tests {
 			let _ = store.signal("shared", || 0_u8);
 			let _ = store.signal("shared", String::new);
 		});
+	}
+
+	/// A refusal calls these out of date, and then the connection is gone.
+	#[test]
+	fn a_page_asks_once_for_a_list_that_it_cannot_read() {
+		let app = AppDetail {
+			app: "first".into(),
+		};
+		assert_asks_once(Route::Create, |_| {}, ListMyActions {}, Vec::new());
+		assert_asks_once(Route::Me, |_| {}, ListMyAttempts {}, Vec::new());
+		assert_asks_once(Route::Apps, |_| {}, ListMyApps {}, Vec::new());
+		assert_asks_once(app.into(), |_| {}, ListMyApps {}, Vec::new());
+
+		// A browser can't capture, and says how the attempt goes on instead.
+		let _browser = handoff::on(Device::Browser);
+		let no_app = |client: &QueryClient| {
+			let proof = AppProofStatus {
+				attempt_id: "attempt".into(),
+				requirement_id: "photo".into(),
+			};
+			client.set_query_data(&query_scope::<AppProofStatus>(), proof.into(), None);
+		};
+		let capture = Capture {
+			attempt: "attempt".into(),
+			requirement: "photo".into(),
+		};
+		assert_asks_once(capture.into(), no_app, ListMyAttempts {}, Vec::new());
+	}
+
+	#[test]
+	fn a_failure_is_kept_for_the_visit_that_got_it() {
+		use leptoskit::query::QueryScope;
+		use leptoskit::remember::ScreenState;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		for loaded in [true, false] {
+			crate::test_runtime::set_clock(5_000_000);
+			let asked = Arc::new(AtomicUsize::new(0));
+			let count = asked.clone();
+			let scope = QueryScope::new(move |_: u8| {
+				count.fetch_add(1, Ordering::SeqCst);
+				std::future::ready(Err::<u8, _>("offline".to_owned()))
+			})
+			.with_name("failing")
+			.with_retry(false);
+			let client = QueryClient::new();
+			if loaded {
+				client.set_query_data(&scope, 1, 1);
+			}
+			// Draws the page once what it knows is out of date, and counts what it
+			// asks. A visit remembers what it knew on arrival.
+			let draw = |visit: &ScreenState| {
+				drop(client.invalidate_query(&scope, &1));
+				let page = Owner::new();
+				page.with(|| {
+					client.provide();
+					visit.provide();
+					visit.build(|| {
+						let options = visit_options(&scope, &1);
+						use_query_with(scope.clone(), || 1, options);
+					});
+				});
+				crate::test_runtime::settle();
+				page.cleanup();
+				asked.swap(0, Ordering::SeqCst)
+			};
+			let visit = ScreenState::new();
+			assert_eq!(draw(&visit), 1, "loaded: {loaded}");
+			assert_eq!(draw(&visit), 0, "loaded: {loaded}");
+			crate::test_runtime::set_clock(1_000_000);
+			assert_eq!(draw(&visit), 0, "loaded: {loaded}");
+			assert_eq!(draw(&ScreenState::new()), 1, "loaded: {loaded}");
+		}
+	}
+
+	/// Someone asked again, that failed, and they left. What was known before is
+	/// new enough to show, but the page would say that it couldn't be read.
+	#[test]
+	fn a_failure_is_not_kept_for_the_next_visit_because_older_data_is_fresh() {
+		use leptoskit::query::{QueryDefaults, QueryScope};
+		use leptoskit::remember::ScreenState;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::time::Duration;
+
+		crate::test_runtime::set_clock(5_000_000);
+		let asked = Arc::new(AtomicUsize::new(0));
+		let count = asked.clone();
+		// Only the first question fails.
+		let scope = QueryScope::new(move |_: u8| {
+			let failed = count.fetch_add(1, Ordering::SeqCst) == 0;
+			std::future::ready(if failed {
+				Err("offline".to_owned())
+			} else {
+				Ok(2)
+			})
+		})
+		.with_name("failing")
+		.with_retry(false);
+		let client = QueryClient::new()
+			.with_defaults(QueryDefaults::new().with_stale_time(Duration::from_secs(30)));
+		client.set_query_data(&scope, 1, 1);
+		let draw = |visit: &ScreenState, again: bool| {
+			let page = Owner::new();
+			page.with(|| {
+				client.provide();
+				visit.provide();
+				visit.build(|| {
+					let options = visit_options(&scope, &1);
+					let known = use_query_with(scope.clone(), || 1, options);
+					if again {
+						known.refetch();
+					}
+				});
+			});
+			crate::test_runtime::settle();
+			page.cleanup();
+			asked.load(Ordering::SeqCst)
+		};
+		let visit = ScreenState::new();
+		assert_eq!(draw(&visit, false), 0);
+		assert_eq!(draw(&visit, true), 1);
+		// LeptosKit asks nothing twice within two seconds.
+		crate::test_runtime::advance(Duration::from_secs(3));
+		assert_eq!(draw(&visit, false), 1);
+		let next = ScreenState::new();
+		assert_eq!(draw(&next, false), 2);
+		crate::test_runtime::advance(Duration::from_secs(3));
+		assert_eq!(draw(&next, false), 2, "it was answered");
 	}
 }

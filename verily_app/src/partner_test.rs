@@ -1,20 +1,23 @@
 //! Offline widget harness for whole pages.
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use leptoskit::auth::ErrorResponse;
 use leptoskit::native::reactive::defer_regions_scope;
 use leptoskit::native::{NativeEvent, Role};
 use leptoskit::prelude::Element;
-use leptoskit::query::{QueryClient, use_query_client};
+use leptoskit::query::{QueryClient, QueryScope, use_query_client};
 use leptoskit::reactive::Owner;
 use leptoskit::remember::ScreenState;
-use leptoskit::rpc::Operation;
-use leptoskit::rpc::client::mutation_scope;
+use leptoskit::rpc::client::{Args, mutation_scope, query_scope};
+use leptoskit::rpc::{FnError, Operation};
 use leptoskit_testing::{Finder, Widget, WidgetTester};
 
 use crate::model::{ActionDetail, RewardEscrowView};
-use crate::test_runtime::{install, settle};
+use crate::test_runtime::{advance, install, set_clock, settle};
 use crate::{Navigation, Route};
 
 thread_local! {
@@ -270,6 +273,49 @@ impl Visit {
 	{
 		self.client.mutation_states(&mutation_scope::<M>()).len()
 	}
+}
+
+/// A server that can't be reached, and how often it was asked.
+pub(crate) fn unreachable<Q>() -> (QueryScope<Args<Q>, Q::Output, FnError>, Arc<AtomicUsize>)
+where
+	Q: Operation,
+	Q::Output: Clone,
+{
+	let asked = Arc::new(AtomicUsize::new(0));
+	let count = asked.clone();
+	let server = QueryScope::new(move |_: Args<Q>| {
+		count.fetch_add(1, Ordering::SeqCst);
+		std::future::ready(Err::<Q::Output, _>(FnError::Network("offline".into())))
+	})
+	.with_name(query_scope::<Q>().name());
+	(server, asked)
+}
+
+/// Checks that a page asks once when `known` is out of date and can't be read
+/// again, however often it's drawn. `answers` is what else the page needs.
+pub(crate) fn assert_asks_once<Q>(
+	route: Route,
+	answers: fn(&QueryClient),
+	request: Q,
+	known: Q::Output,
+) where
+	Q: Operation,
+	Q::Output: Clone,
+{
+	set_clock(1_800_000_000_000);
+	let (server, asked) = unreachable::<Q>();
+	let mut page = Visit::open(Route::Do, answers);
+	page.client
+		.set_query_data(&server, Args::new(request), known);
+	page.route = route;
+	page.enter();
+	drop(page.client.invalidate_scope(&server));
+	for _ in 0..5 {
+		advance(Duration::from_secs(5));
+		page.ui.pump();
+	}
+	// One read, which the query itself tries three times more.
+	assert_eq!(asked.load(Ordering::SeqCst), 4, "{:?}", page.route);
 }
 
 /// Checks a page of two rows that each offer `choices`, whichever is pressed:

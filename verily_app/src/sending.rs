@@ -76,7 +76,7 @@ impl Address {
 	}
 }
 
-/// Why the server can't take a capture.
+/// Why the server can't take a capture, or won't let one begin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unsuitable {
 	Format,
@@ -85,14 +85,24 @@ pub(crate) enum Unsuitable {
 	Word,
 	/// The attempt, its window or the account is closed.
 	Closed,
+	/// The action was paused, filled up or ended since the attempt began.
+	ActionClosed,
+	/// The proof was started too often within an hour.
+	Pause,
 	/// The proof was uploaded as often as Verily allows.
 	Limit,
+	/// Its word was changed as often as Verily allows.
+	NoMoreWords,
+	/// It isn't a venue code of this action.
+	WrongCode,
+	/// The venue code ran out, or somebody used it.
+	OldCode,
 }
 
 impl Unsuitable {
 	/// Whether making the capture again can help.
 	pub(crate) fn can_retry(self) -> bool {
-		self != Self::Limit
+		!matches!(self, Self::Limit | Self::NoMoreWords)
 	}
 
 	/// What happened, and what to do about it.
@@ -111,10 +121,40 @@ impl Unsuitable {
 				Some(l10n.proof_reason_challenge_word_missing()),
 			),
 			Self::Closed => (l10n.capture_problem_title(), None),
+			Self::ActionClosed => (
+				l10n.capture_action_closed_title(),
+				Some(l10n.capture_action_closed_body()),
+			),
+			Self::Pause => (
+				l10n.capture_send_limit_title(),
+				Some(l10n.capture_start_limit_body()),
+			),
 			Self::Limit => (
 				l10n.capture_send_limit_title(),
 				Some(l10n.capture_send_limit_body()),
 			),
+			Self::NoMoreWords => (
+				l10n.capture_send_limit_title(),
+				Some(l10n.capture_word_limit_body()),
+			),
+			Self::WrongCode => (
+				l10n.capture_problem_title(),
+				Some(l10n.capture_code_wrong()),
+			),
+			Self::OldCode => (l10n.capture_problem_title(), Some(l10n.capture_code_over())),
+		}
+	}
+
+	/// What the server said about the action, the code or the number of tries.
+	/// Everything else may go well the next time.
+	pub(crate) fn said_by(error: &FnError) -> Option<Self> {
+		match error.message() {
+			"actionUnavailable" => Some(Self::ActionClosed),
+			"tooManyCaptures" => Some(Self::Pause),
+			"challengesUsed" => Some(Self::NoMoreWords),
+			"invalidVenueCode" => Some(Self::WrongCode),
+			"venueCodeUsed" | "venueCodeExpired" => Some(Self::OldCode),
+			_ => None,
 		}
 	}
 }
@@ -134,6 +174,7 @@ pub(crate) fn after(error: &FnError, step: NextStep) -> Result<NextStep, Unsuita
 		"uploadDailyLimit" => Ok(NextStep::UploadLater),
 		"uploadLimit" => Err(Unsuitable::Limit),
 		"accountClosed" | "notFound" | "proofAlreadySubmitted" => Err(Unsuitable::Closed),
+		"actionUnavailable" => Err(Unsuitable::ActionClosed),
 		_ if matches!(error, FnError::Invalid(_)) => Err(Unsuitable::Closed),
 		// No answer, or the server couldn't work just then.
 		_ => Ok(step),
@@ -209,6 +250,10 @@ mod tests {
 			),
 			(FnError::Server("accountClosed".into()), Unsuitable::Closed),
 			(FnError::Server("uploadLimit".into()), Unsuitable::Limit),
+			(
+				FnError::Invalid("actionUnavailable".into()),
+				Unsuitable::ActionClosed,
+			),
 		] {
 			assert_eq!(after(&error, step()).err(), Some(expected), "{error:?}");
 		}

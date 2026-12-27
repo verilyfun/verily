@@ -663,6 +663,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Open this link in your browser to continue.`
 	fn app_link_browser(&self) -> &'static str;
+	/// Shown above the choice to link an App when the App was renamed while the page was open. The new name is on screen.
+	///
+	/// `This app has a new name. Check it, then choose again.`
+	fn app_link_changed(&self) -> &'static str;
 	/// Declines the link and returns to the App.
 	///
 	/// `Don't link`
@@ -731,6 +735,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It can't link accounts at the moment. Nothing was shared.`
 	fn app_link_unavailable_body(&self) -> &'static str;
+	/// Title over appLinkUnavailableBody when the App was switched off before the page opened, so its name isn't known.
+	///
+	/// `This app isn't available`
+	fn app_link_unavailable_title(&self) -> &'static str;
 	/// The one-line promise of the product.
 	///
 	/// `Do it, prove it, get paid.`
@@ -751,13 +759,13 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Accept this appeal?`
 	fn appeals_accept_title(&self) -> &'static str;
-	/// Shown when an appeal was decided or withdrawn before this decision arrived.
+	/// Shown when an appeal was decided or withdrawn before this decision arrived. The appeal itself may have left the list.
 	///
-	/// `Someone already decided this appeal.`
+	/// `That appeal was already decided, so your answer wasn't saved.`
 	fn appeals_already_decided(&self) -> &'static str;
-	/// Shown on an appeal the reader isn't allowed to accept, before or after they try.
+	/// Shown on an appeal the reader isn't allowed to accept, before or after they try. Someone else may be allowed to, and a rejection is final.
 	///
-	/// `You can't accept this one. You can still reject it and explain why.`
+	/// `You can't accept this one. You can reject it and explain why, but then nobody else can accept it either.`
 	fn appeals_cannot_accept(&self) -> &'static str;
 	/// Explains an empty appeals list.
 	///
@@ -1915,6 +1923,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Checking your proof`
 	fn attempt_status_verifying(&self) -> &'static str;
+	/// Under 'This action isn't taking proof right now'. Verily doesn't know here which of them it is.
+	///
+	/// `It may be paused, full or over. You can check again later.`
+	fn capture_action_closed_body(&self) -> &'static str;
+	/// Title when the action was paused, filled up or ended after someone started it.
+	///
+	/// `This action isn't taking proof right now`
+	fn capture_action_closed_title(&self) -> &'static str;
 	/// Guidance before recording audio proof.
 	///
 	/// `Hold your phone close and speak clearly.`
@@ -1983,6 +1999,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Close without sending`
 	fn capture_close(&self) -> &'static str;
+	/// Shown when a venue code ran out or somebody already used it. Each one works once.
+	///
+	/// `That code can't be used any more. Ask for a new one at the venue, then scan it.`
+	fn capture_code_over(&self) -> &'static str;
+	/// Shown when someone scanned or typed a code that isn't a venue code of this action.
+	///
+	/// `That code isn't for this action. Scan the one that's shown at the venue.`
+	fn capture_code_wrong(&self) -> &'static str;
 	/// Reassures that the capture was kept and can be sent once there is room.
 	///
 	/// `You've sent as much as you can in one day. This one is still on this phone, so send it again later.`
@@ -2303,7 +2327,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Verily can't take any more uploads for this proof.`
 	fn capture_send_limit_body(&self) -> &'static str;
-	/// Title when one proof was uploaded as often as Verily allows.
+	/// Title when one proof was uploaded, started or given another word as often as Verily allows.
 	///
 	/// `That's too many tries`
 	fn capture_send_limit_title(&self) -> &'static str;
@@ -2311,6 +2335,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Sending your proof…`
 	fn capture_sending(&self) -> &'static str;
+	/// Under 'That's too many tries', when someone started the same proof too often within an hour.
+	///
+	/// `Wait up to an hour, then try again.`
+	fn capture_start_limit_body(&self) -> &'static str;
 	/// Shutter button for photo proof.
 	///
 	/// `Take photo`
@@ -2343,6 +2371,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Getting ready to capture…`
 	fn capture_window_loading(&self) -> &'static str;
+	/// Under 'That's too many tries', when someone started a proof with a spoken word so often that there is no new word for it. Nothing was recorded or sent yet.
+	///
+	/// `Verily can't give you another word for this proof.`
+	fn capture_word_limit_body(&self) -> &'static str;
 	/// Shown for a moment beside a copy button once it copied.
 	///
 	/// `Copied`
@@ -5683,6 +5715,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{creator} · {requirement}`
 	fn review_context(&self, creator: &str, requirement: &str) -> String;
+	/// Shown above the proof to review when a reviewer's decision came too late, usually after someone else's. The proof itself has left the list.
+	///
+	/// `That proof no longer needs a decision, so yours wasn't saved.`
+	fn review_decided_first(&self) -> &'static str;
 	/// Explains an empty review queue.
 	///
 	/// `Proof that needs a person shows up here.`
@@ -5819,6 +5855,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Note for the record`
 	fn review_note_label(&self) -> &'static str;
+	/// Shown when the words someone wrote with a decision on proof, an appeal or a report are too long to save.
+	///
+	/// `That's too long. Use up to 500 characters.`
+	fn review_note_too_long(&self) -> &'static str;
 	/// Pauses evidence media.
 	///
 	/// `Pause`
@@ -5911,6 +5951,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Proof to review`
 	fn review_title(&self) -> &'static str;
+	/// Shown with proof that a reviewer tried to reject after its attempt was verified. The proof then only offers to be accepted, because a large reward still waits for that.
+	///
+	/// `This attempt was verified in the meantime, so your decision wasn't saved.`
+	fn review_verified_first(&self) -> &'static str;
 	/// Reward chip: the payout per completion, locked in escrow. Amount includes the token, such as '5 USDC'.
 	///
 	/// `{amount} · in escrow`
@@ -7274,6 +7318,9 @@ impl Messages for En {
 	fn app_link_browser(&self) -> &'static str {
 		"Open this link in your browser to continue."
 	}
+	fn app_link_changed(&self) -> &'static str {
+		"This app has a new name. Check it, then choose again."
+	}
 	fn app_link_decline(&self) -> &'static str {
 		"Don't link"
 	}
@@ -7327,6 +7374,9 @@ impl Messages for En {
 	fn app_link_unavailable_body(&self) -> &'static str {
 		"It can't link accounts at the moment. Nothing was shared."
 	}
+	fn app_link_unavailable_title(&self) -> &'static str {
+		"This app isn't available"
+	}
 	fn app_tagline(&self) -> &'static str {
 		"Do it, prove it, get paid."
 	}
@@ -7343,10 +7393,10 @@ impl Messages for En {
 		"Accept this appeal?"
 	}
 	fn appeals_already_decided(&self) -> &'static str {
-		"Someone already decided this appeal."
+		"That appeal was already decided, so your answer wasn't saved."
 	}
 	fn appeals_cannot_accept(&self) -> &'static str {
-		"You can't accept this one. You can still reject it and explain why."
+		"You can't accept this one. You can reject it and explain why, but then nobody else can accept it either."
 	}
 	fn appeals_empty_body(&self) -> &'static str {
 		"When someone contests a rejection on one of your actions, it shows up here."
@@ -8244,6 +8294,12 @@ impl Messages for En {
 	fn attempt_status_verifying(&self) -> &'static str {
 		"Checking your proof"
 	}
+	fn capture_action_closed_body(&self) -> &'static str {
+		"It may be paused, full or over. You can check again later."
+	}
+	fn capture_action_closed_title(&self) -> &'static str {
+		"This action isn't taking proof right now"
+	}
 	fn capture_audio_hint(&self) -> &'static str {
 		"Hold your phone close and speak clearly."
 	}
@@ -8298,6 +8354,12 @@ impl Messages for En {
 	}
 	fn capture_close(&self) -> &'static str {
 		"Close without sending"
+	}
+	fn capture_code_over(&self) -> &'static str {
+		"That code can't be used any more. Ask for a new one at the venue, then scan it."
+	}
+	fn capture_code_wrong(&self) -> &'static str {
+		"That code isn't for this action. Scan the one that's shown at the venue."
 	}
 	fn capture_daily_limit_body(&self) -> &'static str {
 		"You've sent as much as you can in one day. This one is still on this phone, so send it again later."
@@ -8581,6 +8643,9 @@ impl Messages for En {
 	fn capture_sending(&self) -> &'static str {
 		"Sending your proof…"
 	}
+	fn capture_start_limit_body(&self) -> &'static str {
+		"Wait up to an hour, then try again."
+	}
 	fn capture_take_photo(&self) -> &'static str {
 		"Take photo"
 	}
@@ -8604,6 +8669,9 @@ impl Messages for En {
 	}
 	fn capture_window_loading(&self) -> &'static str {
 		"Getting ready to capture…"
+	}
+	fn capture_word_limit_body(&self) -> &'static str {
+		"Verily can't give you another word for this proof."
 	}
 	fn copied(&self) -> &'static str {
 		"Copied"
@@ -11292,6 +11360,9 @@ impl Messages for En {
 	fn review_context(&self, creator: &str, requirement: &str) -> String {
 		format!("{creator} · {requirement}")
 	}
+	fn review_decided_first(&self) -> &'static str {
+		"That proof no longer needs a decision, so yours wasn't saved."
+	}
 	fn review_empty_body(&self) -> &'static str {
 		"Proof that needs a person shows up here."
 	}
@@ -11410,6 +11481,9 @@ impl Messages for En {
 	fn review_note_label(&self) -> &'static str {
 		"Note for the record"
 	}
+	fn review_note_too_long(&self) -> &'static str {
+		"That's too long. Use up to 500 characters."
+	}
 	fn review_pause(&self) -> &'static str {
 		"Pause"
 	}
@@ -11478,6 +11552,9 @@ impl Messages for En {
 	}
 	fn review_title(&self) -> &'static str {
 		"Proof to review"
+	}
+	fn review_verified_first(&self) -> &'static str {
+		"This attempt was verified in the meantime, so your decision wasn't saved."
 	}
 	fn reward_in_escrow(&self, amount: &str) -> String {
 		format!("{amount} · in escrow")

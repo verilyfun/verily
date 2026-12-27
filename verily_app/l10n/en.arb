@@ -4191,11 +4191,35 @@
   },
   "captureSendLimitTitle": "That's too many tries",
   "@captureSendLimitTitle": {
-    "description": "Title when one proof was uploaded as often as Verily allows."
+    "description": "Title when one proof was uploaded, started or given another word as often as Verily allows."
   },
   "captureSendLimitBody": "Verily can't take any more uploads for this proof.",
   "@captureSendLimitBody": {
     "description": "Explains that neither this capture nor another one can be sent."
+  },
+  "captureWordLimitBody": "Verily can't give you another word for this proof.",
+  "@captureWordLimitBody": {
+    "description": "Under 'That's too many tries', when someone started a proof with a spoken word so often that there is no new word for it. Nothing was recorded or sent yet."
+  },
+  "captureStartLimitBody": "Wait up to an hour, then try again.",
+  "@captureStartLimitBody": {
+    "description": "Under 'That's too many tries', when someone started the same proof too often within an hour."
+  },
+  "captureActionClosedTitle": "This action isn't taking proof right now",
+  "@captureActionClosedTitle": {
+    "description": "Title when the action was paused, filled up or ended after someone started it."
+  },
+  "captureActionClosedBody": "It may be paused, full or over. You can check again later.",
+  "@captureActionClosedBody": {
+    "description": "Under 'This action isn't taking proof right now'. Verily doesn't know here which of them it is."
+  },
+  "captureCodeWrong": "That code isn't for this action. Scan the one that's shown at the venue.",
+  "@captureCodeWrong": {
+    "description": "Shown when someone scanned or typed a code that isn't a venue code of this action."
+  },
+  "captureCodeOver": "That code can't be used any more. Ask for a new one at the venue, then scan it.",
+  "@captureCodeOver": {
+    "description": "Shown when a venue code ran out or somebody already used it. Each one works once."
   },
   "captureDailyLimitTitle": "You've reached today's limit",
   "@captureDailyLimitTitle": {
@@ -5094,6 +5118,18 @@
   "@reviewSaveFailed": {
     "description": "Shown when a review decision fails."
   },
+  "reviewNoteTooLong": "That's too long. Use up to 500 characters.",
+  "@reviewNoteTooLong": {
+    "description": "Shown when the words someone wrote with a decision on proof, an appeal or a report are too long to save."
+  },
+  "reviewVerifiedFirst": "This attempt was verified in the meantime, so your decision wasn't saved.",
+  "@reviewVerifiedFirst": {
+    "description": "Shown with proof that a reviewer tried to reject after its attempt was verified. The proof then only offers to be accepted, because a large reward still waits for that."
+  },
+  "reviewDecidedFirst": "That proof no longer needs a decision, so yours wasn't saved.",
+  "@reviewDecidedFirst": {
+    "description": "Shown above the proof to review when a reviewer's decision came too late, usually after someone else's. The proof itself has left the list."
+  },
   "moderationCaseStatus": "{status, select, open{Open} under_review{Under review} appealed{Appealed} other{Status unavailable}}",
   "@moderationCaseStatus": {
     "description": "Status shown on a reported case in the moderation queue.",
@@ -5361,17 +5397,17 @@
   "@appealsSaveFailed": {
     "description": "Shown when an appeal decision fails."
   },
-  "appealsAlreadyDecided": "Someone already decided this appeal.",
+  "appealsAlreadyDecided": "That appeal was already decided, so your answer wasn't saved.",
   "@appealsAlreadyDecided": {
-    "description": "Shown when an appeal was decided or withdrawn before this decision arrived."
+    "description": "Shown when an appeal was decided or withdrawn before this decision arrived. The appeal itself may have left the list."
   },
   "appealsProofFailedTitle": "We couldn't load the proof",
   "@appealsProofFailedTitle": {
     "description": "Title of the error on an appeal card whose proof did not load."
   },
-  "appealsCannotAccept": "You can't accept this one. You can still reject it and explain why.",
+  "appealsCannotAccept": "You can't accept this one. You can reject it and explain why, but then nobody else can accept it either.",
   "@appealsCannotAccept": {
-    "description": "Shown on an appeal the reader isn't allowed to accept, before or after they try."
+    "description": "Shown on an appeal the reader isn't allowed to accept, before or after they try. Someone else may be allowed to, and a rejection is final."
   },
   "appTitle": "Verily",
   "@appTitle": {
@@ -6865,6 +6901,14 @@
   "appLinkUnavailableBody": "It can't link accounts at the moment. Nothing was shared.",
   "@appLinkUnavailableBody": {
     "description": "Under 'Slopper isn't available': the App was switched off after the page opened."
+  },
+  "appLinkUnavailableTitle": "This app isn't available",
+  "@appLinkUnavailableTitle": {
+    "description": "Title over appLinkUnavailableBody when the App was switched off before the page opened, so its name isn't known."
+  },
+  "appLinkChanged": "This app has a new name. Check it, then choose again.",
+  "@appLinkChanged": {
+    "description": "Shown above the choice to link an App when the App was renamed while the page was open. The new name is on screen."
   },
   "appLinkRateLimitedTitle": "Too many tries for now",
   "@appLinkRateLimitedTitle": {

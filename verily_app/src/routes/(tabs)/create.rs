@@ -18,12 +18,13 @@ use leptoskit::reactive::UpdateUntracked;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
 use crate::availability;
 use crate::chrome;
 use crate::editor::make_copy;
+use crate::editor::refresh;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ActionAvailability;
 use crate::model::DraftRow;
@@ -37,6 +38,7 @@ use crate::routes::Navigation;
 use crate::routes::NewAction;
 use crate::routes::Route;
 use crate::state::mutation;
+use crate::state::use_visit_query;
 use crate::theme;
 use crate::theme::Role;
 
@@ -47,7 +49,7 @@ type Seen = HashMap<String, Option<bool>>;
 #[component]
 pub fn Page(navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
-	let rows = use_rpc_query(|| ListMyActions {});
+	let rows = use_visit_query(ListMyActions {});
 	// Here, because a list's rows can't remember anything in a browser.
 	let seen = remember_keyed("hub.seen", Seen::new);
 	let post = navigation.clone();
@@ -226,6 +228,17 @@ fn DraftCard(navigation: Navigation, row: DraftRow, seen: RwSignal<Seen>) -> Ele
 	draft_card(navigation, row, seen, mutation_scope::<PauseAction>())
 }
 
+/// Why an action can't be paused or published, when that comes down to where it
+/// stands.
+fn refusal(code: &str, l10n: &L10n) -> Option<&'static str> {
+	Some(match code {
+		"safetyHold" => l10n.editor_safety_hold(),
+		"actionNotPublished" => l10n.editor_not_published(),
+		"appUnavailable" => l10n.editor_app_unavailable(),
+		_ => return None,
+	})
+}
+
 fn draft_card(
 	navigation: Navigation,
 	row: DraftRow,
@@ -249,21 +262,28 @@ fn draft_card(
 	};
 	let pause = mutation(
 		&format!("hub.{}.pause", row.id),
-		pause.with_on_success_async(move |args| async move {
-			// Its page says whether it's paused, too.
-			let page = GetAction {
-				action_id: args.variables.action_id,
-			};
-			drop(
+		pause
+			.with_on_success_async(move |args| async move {
+				// Its page says whether it's paused, too.
+				let page = GetAction {
+					action_id: args.variables.action_id,
+				};
+				drop(
+					args.client
+						.invalidate_query(&query_scope::<GetAction>(), &page.into()),
+				);
 				args.client
-					.invalidate_query(&query_scope::<GetAction>(), &page.into()),
-			);
-			args.client
-				.invalidate_scope(&query_scope::<ListMyActions>())
-				.await;
-			// The editor shows the same status.
-			drop(args.client.invalidate_scope(&query_scope::<GetDraft>()));
-		}),
+					.invalidate_scope(&query_scope::<ListMyActions>())
+					.await;
+				// The editor shows the same status.
+				drop(args.client.invalidate_scope(&query_scope::<GetDraft>()));
+			})
+			.with_on_error(move |args| {
+				// The action may not stand where this list says any more.
+				if refusal(args.error.message(), &l10n).is_some() {
+					refresh(&args.client);
+				}
+			}),
 	);
 	// The call is remembered for the whole session. A refusal is about the action
 	// as it was, so it's over with the visit, or once the action has changed.
@@ -287,13 +307,8 @@ fn draft_card(
 				.is_some_and(|sent| offer == Some(sent.paused))
 		})
 		.map(|error| {
-			chrome::Body(match error.message() {
-				"safetyHold" => l10n.editor_safety_hold(),
-				"actionNotPublished" => l10n.editor_not_published(),
-				"appUnavailable" => l10n.editor_app_unavailable(),
-				_ => l10n.error_generic(),
-			})
-			.role(AriaRole::Alert)
+			chrome::Body(refusal(error.message(), &l10n).unwrap_or(l10n.error_generic()))
+				.role(AriaRole::Alert)
 		});
 	let status = availability::standing(state(&row), row.opens_at_unix, &l10n);
 	let reward = row.rewarded.then(|| {
@@ -387,6 +402,8 @@ fn draft_card(
 
 #[cfg(test)]
 mod tests {
+	use std::sync::{Arc, Mutex};
+
 	use super::*;
 	use leptoskit::query::QueryClient;
 	use leptoskit::query::use_query_client;
@@ -797,6 +814,52 @@ mod tests {
 			address. Check it under Your Apps, or post a new action with another App.";
 		ui.find(&Finder::aria_role(AriaRole::Alert, said)).unwrap();
 		assert!(ui.find_all(&Finder::text(FAILED)).is_empty());
+	}
+
+	#[test]
+	fn an_action_that_stands_elsewhere_by_now_is_read_again() {
+		for (code, says, again) in [
+			(
+				"actionNotPublished",
+				"This action isn't live, so there's nothing to pause or restart.",
+				true,
+			),
+			(
+				"safetyHold",
+				"We've hidden this action for safety, so it can't go live. Its page says why.",
+				true,
+			),
+			("private diagnostic", FAILED, false),
+		] {
+			let queries = Arc::new(Mutex::new(None::<QueryClient>));
+			let known = queries.clone();
+			let mut ui = tester(move || {
+				known.lock().unwrap().get_or_insert_with(|| {
+					let client = use_query_client();
+					answers(&client, false);
+					client
+				});
+				let server = MutationScope::new(move |_: PauseAction| {
+					let refusal = FnError::Server(code.into());
+					std::future::ready(Err::<DraftRow, _>(refusal))
+				});
+				let live = DraftRow {
+					live: true,
+					..row("bridge", None)
+				};
+				let seen = remember_keyed("hub.seen", Seen::new);
+				draft_card(Navigation::new(Route::Create), live, seen, server)
+			});
+			ui.tap(&button("Pause")).unwrap();
+			crate::test_runtime::settle();
+			ui.pump();
+			let said = Finder::aria_role(AriaRole::Alert, says);
+			assert_eq!(ui.find_all(&said).len(), 1, "{code}: {}", ui.tree());
+			let client = queries.lock().unwrap().clone().unwrap();
+			let list =
+				client.get_query_state(&query_scope::<ListMyActions>(), &ListMyActions {}.into());
+			assert_eq!(list.unwrap().meta.is_invalidated, again, "{code}");
+		}
 	}
 
 	#[test]

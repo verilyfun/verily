@@ -47,14 +47,23 @@ pub(crate) fn state(item: &ActionDetail) -> ActionAvailability {
 	})
 }
 
+/// Whether the server says that there's no such action.
+pub(crate) fn is_gone(error: &FnError) -> bool {
+	error.message() == "notFound"
+}
+
 /// How long until the server should be asked again, because the action was due
 /// to open or close, or the person's proof is being checked. Nothing when only
-/// something unforeseen will change the answer.
+/// something unforeseen will change the answer, or when the action is gone.
 ///
 /// The phone's clock can be fast, and a question can fail. The longer the last
 /// one came after the date without an answer that moves on, the longer the
 /// next one waits.
 pub(crate) fn ask_again_in(known: &QueryState<ActionDetail, FnError>) -> Option<Duration> {
+	// What was known before stays, and says nothing about an action that's gone.
+	if known.error.as_ref().is_some_and(is_gone) {
+		return None;
+	}
 	let item = known.data.as_ref()?;
 	let now = now();
 	// A question from the future was asked before the clock was set back, so
