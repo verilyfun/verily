@@ -461,14 +461,16 @@ mod tests {
 	use std::cell::RefCell;
 	use std::collections::VecDeque;
 	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
 
 	use leptoskit::native::reactive::defer_regions_scope;
 	use leptoskit::query::now_ms;
 	use leptoskit::query::sleep;
+	use leptoskit::query::{QueryClient, QueryScope};
 	use leptoskit::reactive::Owner;
 	use leptoskit::reactive::RenderEffect;
 	use leptoskit::remember::ScreenState;
-	use leptoskit::rpc::client::query_scope;
+	use leptoskit::rpc::client::{Args, query_scope};
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
@@ -1449,23 +1451,32 @@ mod tests {
 	/// The page as a browser shows it: every write redraws it at once, even
 	/// halfway through a press, and ends what only that drawing held.
 	fn browser(draft: DraftInput) -> WidgetTester {
+		browser_of(&query_scope::<GetDraft>(), draft).0
+	}
+
+	/// The same page, whose draft is read from `server` when it's asked again.
+	fn browser_of(
+		server: &QueryScope<Args<GetDraft>, DraftInput, FnError>,
+		draft: DraftInput,
+	) -> (WidgetTester, QueryClient) {
 		let navigation = Navigation::new(Route::Create);
 		navigation.navigate(EditAction {
 			action: "river".into(),
 		});
 		let shared = Shared::new();
 		let owner = Owner::new();
-		owner.with(|| {
+		let client = owner.with(|| {
 			shared.provide();
-			use_query_client().set_query_data(
-				&query_scope::<GetDraft>(),
-				GetDraft {
-					action_id: "river".into(),
-				}
-				.into(),
-				draft,
-			);
+			use_query_client()
 		});
+		client.set_query_data(
+			server,
+			GetDraft {
+				action_id: "river".into(),
+			}
+			.into(),
+			draft,
+		);
 		let state = ScreenState::new();
 		let draw = Arc::new(move || {
 			owner.cleanup();
@@ -1481,7 +1492,7 @@ mod tests {
 		let effects = Owner::new();
 		let redraw = draw.clone();
 		effects.with(|| RenderEffect::new(move |_| drop(redraw())));
-		WidgetTester::new(
+		let ui = WidgetTester::new(
 			move || {
 				// The effect runs for as long as its owner lives.
 				let _ = &effects;
@@ -1490,7 +1501,28 @@ mod tests {
 			390.0,
 			6000.0,
 		)
-		.unwrap()
+		.unwrap();
+		(ui, client)
+	}
+
+	#[test]
+	fn a_browser_does_not_ask_without_end_for_a_draft_that_it_cannot_read() {
+		set_clock(1_800_000_000_000);
+		let asked = Arc::new(AtomicUsize::new(0));
+		let count = asked.clone();
+		let server = QueryScope::new(move |_: Args<GetDraft>| {
+			count.fetch_add(1, Ordering::SeqCst);
+			std::future::ready(Err::<DraftInput, _>(FnError::Server("notFound".into())))
+		})
+		.with_name(query_scope::<GetDraft>().name());
+		let (mut ui, client) = browser_of(&server, action(DraftStatus::Draft));
+		drop(client.invalidate_scope(&server));
+		for _ in 0..5 {
+			advance(Duration::from_secs(10));
+			ui.pump();
+		}
+		// One read, which the query itself tries three times more.
+		assert_eq!(asked.load(Ordering::SeqCst), 4);
 	}
 
 	#[test]

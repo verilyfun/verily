@@ -17,9 +17,7 @@ use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryFilter;
-use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::RefetchOptions;
-use leptoskit::query::now_ms;
 use leptoskit::query::try_sleep;
 use leptoskit::query::use_mutation;
 use leptoskit::query::use_query_client;
@@ -56,7 +54,7 @@ use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::safety;
 use crate::scroll;
-use crate::state::ask_when_drawn;
+use crate::state::visit_options;
 use crate::step::Words;
 use crate::theme;
 use crate::theme::Role;
@@ -90,10 +88,8 @@ fn page(
 	let answered = ask_when_due(read.clone());
 	let reward = escrow::CardState::new(&read.action_id);
 	let actions = query_scope::<GetAction>();
-	let arrived = remember_keyed(&read.action_id, now_ms).get_untracked();
 	let read = Args::new(read);
-	let options = QueryObserverOptions::new()
-		.with_refetch_on_mount(ask_when_drawn(&actions, &read, arrived, is_gone));
+	let options = visit_options(&actions, &read);
 	let detail = use_query_with(actions, move || read.clone(), options);
 	// It was withdrawn, or never was here. The query tries again a few times
 	// before it calls that an error, but the first answer is clear enough.
@@ -734,7 +730,7 @@ fn Reward(
 mod tests {
 	use super::*;
 	use leptoskit::native::{NativeEvent, NativeKind};
-	use leptoskit::query::{QueryClient, QueryScope, use_query_client};
+	use leptoskit::query::{QueryClient, QueryScope, use_query, use_query_client};
 	use leptoskit::reactive::{Owner, RenderEffect};
 	use leptoskit::remember::ScreenState;
 	use leptoskit::rpc::client::Args;
@@ -1940,32 +1936,84 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn a_withdrawn_action_is_not_asked_for_again_with_every_redraw() {
+	/// A server that has no such action until it was asked this often, and how
+	/// often it was asked.
+	fn missing(
+		until: usize,
+	) -> (
+		QueryScope<Args<GetAction>, ActionDetail, FnError>,
+		Arc<AtomicUsize>,
+	) {
 		crate::test_runtime::set_clock(time(OPENS).timestamp_millis());
 		let asked = Arc::new(AtomicUsize::new(0));
 		let count = asked.clone();
 		let server = QueryScope::new(move |_: Args<GetAction>| {
-			count.fetch_add(1, Ordering::SeqCst);
-			std::future::ready(Err::<ActionDetail, _>(gone()))
+			let is_there = count.fetch_add(1, Ordering::SeqCst) >= until;
+			std::future::ready(if is_there { Ok(action()) } else { Err(gone()) })
 		})
 		.with_name(query_scope::<GetAction>().name());
+		(server, asked)
+	}
+
+	/// Opens the page after `before`, does `then` there, and lets 25 seconds
+	/// pass. An answer stays fresh for thirty.
+	fn left_open(before: impl FnOnce(), then: impl FnOnce(&mut WidgetTester)) -> WidgetTester {
 		let begin = MutationScope::new(|_: BeginAttempt| {
 			std::future::ready(Err::<AttemptOpened, _>(gone()))
 		});
 		let navigation = Navigation::new(Action {
 			action: "river".into(),
 		});
-		let (mut ui, _) = visit(&navigation, begin, || answer_from(&server, action()));
-		ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
-			.unwrap();
+		let (mut ui, _) = visit(&navigation, begin, before);
+		then(&mut ui);
 		for _ in 0..5 {
-			crate::test_runtime::advance(Duration::from_secs(10));
+			crate::test_runtime::advance(Duration::from_secs(5));
 			ui.pump();
 		}
+		ui
+	}
+
+	/// One read. The query itself tries three times more.
+	const TRIES: usize = 4;
+
+	#[test]
+	fn a_withdrawn_action_is_not_asked_for_again_with_every_redraw() {
+		let (server, asked) = missing(usize::MAX);
+		let start = |ui: &mut WidgetTester| {
+			ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+				.unwrap();
+		};
+		let ui = left_open(|| answer_from(&server, action()), start);
 		assert!(ui.find(&Finder::text("This action isn't here")).is_ok());
-		// The query itself tries three times more.
-		assert_eq!(asked.load(Ordering::SeqCst), 4);
+		assert_eq!(asked.load(Ordering::SeqCst), TRIES);
+	}
+
+	#[test]
+	fn a_link_that_led_nowhere_is_asked_about_once_on_the_next_visit() {
+		for (until, title, asks) in [
+			(TRIES, action().title.as_str(), 1),
+			(usize::MAX, "This action isn't here", TRIES),
+		] {
+			let (server, asked) = missing(until);
+			let before = || {
+				let earlier = Owner::new();
+				earlier.with(|| {
+					let read = Args::new(GetAction {
+						action_id: "river".into(),
+					});
+					use_query(server.clone(), move || read.clone());
+				});
+				crate::test_runtime::advance(Duration::from_secs(10));
+				earlier.cleanup();
+				assert_eq!(asked.load(Ordering::SeqCst), TRIES);
+				// They saved an action of their own since, which calls every action
+				// out of date.
+				drop(use_query_client().invalidate_scope(&server));
+			};
+			let ui = left_open(before, |_| {});
+			assert!(ui.find(&Finder::text(title)).is_ok(), "{}", ui.tree());
+			assert_eq!(asked.load(Ordering::SeqCst) - TRIES, asks, "{title}");
+		}
 	}
 
 	#[test]

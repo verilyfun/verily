@@ -124,6 +124,8 @@ fn refusal(error: &str, l10n: &L10n) -> Option<&'static str> {
 		"reviewMediaUnavailable" => None,
 		// Nobody can send an empty one.
 		"reviewNote" => Some(l10n.review_note_too_long()),
+		// The card is read again, and offers only to accept it.
+		"reviewAcceptOnly" => Some(l10n.review_verified_first()),
 		_ => Some(l10n.review_save_failed()),
 	}
 }
@@ -417,6 +419,7 @@ fn review_card(
 
 #[cfg(test)]
 mod tests {
+	use std::cell::Cell;
 	use std::sync::{Arc, Mutex};
 
 	use super::*;
@@ -427,6 +430,7 @@ mod tests {
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::Owner;
+	use leptoskit::rpc::client::Args;
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	use crate::model::ModerationCaseDetail;
@@ -871,6 +875,11 @@ mod tests {
 	/// Rejects proof, which the server refuses with `code`. The proof leaves the
 	/// queue then, unless it `waits`.
 	fn refused(code: &'static str, waits: bool) -> WidgetTester {
+		refused_and_read(code, (!waits).then(Vec::new))
+	}
+
+	/// The same, and what the page then gets when it reads the queue again.
+	fn refused_and_read(code: &'static str, now: Option<Vec<ReviewRow>>) -> WidgetTester {
 		crate::test_runtime::set_clock(0);
 		let known = Arc::new(Mutex::new(None::<QueryClient>));
 		let queries = known.clone();
@@ -907,9 +916,10 @@ mod tests {
 			.unwrap();
 		ui.tap(&button("Reject")).unwrap();
 		crate::test_runtime::settle();
-		if !waits {
-			// What reading it again comes to. No call can leave a unit test.
-			queues(known.lock().unwrap().as_ref().unwrap(), &[], &[]);
+		if let Some(rows) = now {
+			// No call can leave a unit test.
+			let client = known.lock().unwrap().clone().unwrap();
+			client.set_query_data(&private_queue(), (), ReviewQueue::new(rows));
 			crate::test_runtime::advance(std::time::Duration::from_mins(5));
 		}
 		ui.pump();
@@ -932,6 +942,22 @@ mod tests {
 			});
 			assert_eq!(shown, said, "{code}");
 		}
+	}
+
+	#[test]
+	fn proof_that_was_verified_before_its_rejection_is_not_offered_to_try_again() {
+		let now = ReviewRow {
+			id: "one".into(),
+			accept_only: true,
+			..proof(ProofKind::Presence, false)
+		};
+		let ui = refused_and_read("reviewAcceptOnly", Some(vec![now]));
+		let says = "This attempt was verified in the meantime, so your decision wasn't saved.";
+		let said = Finder::aria_role(AriaRole::Alert, says);
+		assert_eq!(ui.find_all(&said).len(), 1, "{}", ui.tree());
+		assert!(ui.find_all(&Finder::text(FAILED)).is_empty());
+		let offered = ["Accept", "Reject"].map(|label| ui.find_all(&button(label)).len());
+		assert_eq!(offered, [1, 0]);
 	}
 
 	/// Its card is gone, and with it everything that the card could say.
@@ -979,6 +1005,48 @@ mod tests {
 			page.write("Note for the record", row, "Seen.");
 		}
 		page
+	}
+
+	#[test]
+	fn a_report_that_cannot_be_read_again_is_not_asked_for_without_end() {
+		thread_local! {
+			static ASKED: Cell<usize> = const { Cell::new(0) };
+		}
+		crate::test_runtime::set_clock(1_800_000_000_000);
+		let mut page = Visit::open(Route::Reviews, |client| {
+			queues(client, &[], &["one"]);
+			let queue = client.get_query_data(
+				&query_scope::<ListModerationQueue>(),
+				&ListModerationQueue {}.into(),
+			);
+			let case = queue.unwrap().remove(0);
+			let read = GetModerationCase {
+				case_id: case.id.clone(),
+			};
+			let server = QueryScope::new(|_: Args<GetModerationCase>| {
+				ASKED.set(ASKED.get() + 1);
+				std::future::ready(Err(FnError::Server("notReviewer".into())))
+			})
+			.with_name(query_scope::<GetModerationCase>().name());
+			let detail = ModerationCaseDetail {
+				case,
+				reported: None,
+				decided_by_viewer: false,
+				audit: Vec::new(),
+			};
+			client.set_query_data(&server, read.into(), detail);
+		});
+		page.press("See the report", 0);
+		drop(
+			page.client
+				.invalidate_scope(&query_scope::<GetModerationCase>()),
+		);
+		for _ in 0..5 {
+			crate::test_runtime::advance(std::time::Duration::from_secs(10));
+			page.ui.pump();
+		}
+		// One read, which the query itself tries three times more.
+		assert_eq!(ASKED.get(), 4);
 	}
 
 	#[test]

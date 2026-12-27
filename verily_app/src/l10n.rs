@@ -5947,6 +5947,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Proof to review`
 	fn review_title(&self) -> &'static str;
+	/// Shown with proof that a reviewer tried to reject after its attempt was verified. The proof then only offers to be accepted, because a large reward still waits for that.
+	///
+	/// `This attempt was verified in the meantime, so your decision wasn't saved.`
+	fn review_verified_first(&self) -> &'static str;
 	/// Reward chip: the payout per completion, locked in escrow. Amount includes the token, such as '5 USDC'.
 	///
 	/// `{amount} · in escrow`
@@ -11541,6 +11545,9 @@ impl Messages for En {
 	}
 	fn review_title(&self) -> &'static str {
 		"Proof to review"
+	}
+	fn review_verified_first(&self) -> &'static str {
+		"This attempt was verified in the meantime, so your decision wasn't saved."
 	}
 	fn reward_in_escrow(&self, amount: &str) -> String {
 		format!("{amount} · in escrow")

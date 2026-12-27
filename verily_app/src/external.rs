@@ -2,8 +2,7 @@
 
 use leptoskit::prelude::{Element, Fragment, Get, GetUntracked, Set, View, remember_keyed};
 use leptoskit::query::{
-	MutationScope, QueryClient, QueryFilter, QueryObserverOptions, Retry, now_ms, use_mutation,
-	use_query_client, use_query_with,
+	MutationScope, QueryClient, QueryFilter, Retry, use_mutation, use_query_client, use_query_with,
 };
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::{Args, mutation_scope, query_scope};
@@ -19,7 +18,7 @@ use crate::ops::{
 use crate::routes::apps::index::copyable_code;
 use crate::routes::r::request::{self, Journey};
 use crate::routes::{Capture, Navigation, Route};
-use crate::state::{ask_when_drawn, mutation, remember};
+use crate::state::{mutation, remember, visit_options};
 use crate::theme;
 use crate::theme::Role;
 
@@ -33,15 +32,15 @@ pub(crate) fn page(route: &Capture, navigation: &Navigation) -> Option<Element> 
 	// A refusal is an answer. Asking again only delays it.
 	let retry = Retry::decide(|failures, error| failures < 3 && !is_over(error));
 	let scope = query_scope::<AppProofStatus>().with_retry(retry);
-	let arrived = remember_keyed(&(&route.attempt, &route.requirement), now_ms);
-	let ask = ask_when_drawn(&scope, &args, arrived.get_untracked(), is_over);
-	let mut options = QueryObserverOptions::new().with_refetch_on_mount(ask);
+	let mut options = visit_options(&scope, &args);
 	// The cache keeps the scope options from the first load, before we know
 	// the phase. Only the observer showing Checking should poll.
-	if matches!(
-		use_query_client().get_query_data(&scope, &args),
-		Some(Some((_, AppProofPhase::Checking)))
-	) {
+	let checking = use_query_client()
+		.get_query_state(&scope, &args)
+		.filter(|known| !known.error.as_ref().is_some_and(is_over))
+		.and_then(|known| known.data.flatten())
+		.is_some_and(|(_, phase)| phase == AppProofPhase::Checking);
+	if checking {
 		options = options.with_refetch_interval(std::time::Duration::from_secs(5));
 	}
 	let proof = use_query_with(scope, move || args.clone(), options);
@@ -440,6 +439,7 @@ mod tests {
 	fn screen(client: QueryClient) -> WidgetTester {
 		let owner = Owner::new();
 		let store = crate::state::Store::default();
+		let visit = leptoskit::remember::ScreenState::new();
 		let route = Capture {
 			attempt: "attempt".into(),
 			requirement: "partner".into(),
@@ -452,7 +452,10 @@ mod tests {
 					provide_context(store.clone());
 					crate::l10n::L10n::new(&[]).provide();
 					client.provide();
-					page(&route, &nav).expect("partner proof must never open a sensor")
+					visit.provide();
+					visit
+						.build(|| page(&route, &nav))
+						.expect("partner proof must never open a sensor")
 				})
 			},
 			390.0,
@@ -736,6 +739,38 @@ mod tests {
 		crate::test_runtime::settle();
 		ui.pump();
 		assert!(ui.tree().contains("vls_"));
+	}
+
+	#[test]
+	fn an_app_that_is_turned_off_while_it_checks_is_not_asked_about_every_five_seconds() {
+		use std::sync::Arc;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		// A failure that can pass is asked about again, for as long as it checks.
+		for (code, asks) in [("appProofUnavailable", 1), ("private diagnostic", 6)] {
+			crate::test_runtime::set_clock(1_800_000_000_000);
+			let asked = Arc::new(AtomicUsize::new(0));
+			let count = asked.clone();
+			let server = leptoskit::query::QueryScope::new(move |_: Args<AppProofStatus>| {
+				count.fetch_add(1, Ordering::SeqCst);
+				std::future::ready(Err::<Option<(String, AppProofPhase)>, _>(FnError::Server(
+					code.into(),
+				)))
+			})
+			.with_name(query_scope::<AppProofStatus>().name())
+			.with_retry(false);
+			let client = QueryClient::new();
+			let known = Some(("Hiker".into(), AppProofPhase::Checking));
+			client.set_query_data(&server, status(), known);
+			let mut ui = screen(client);
+			crate::test_runtime::settle();
+			ui.pump();
+			for _ in 0..5 {
+				crate::test_runtime::advance(std::time::Duration::from_secs(5));
+				ui.pump();
+			}
+			assert_eq!(asked.load(Ordering::SeqCst), asks, "{code}");
+		}
 	}
 
 	#[test]

@@ -15,10 +15,11 @@ use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
+use leptoskit::query::use_query_with;
 use leptoskit::rpc::FnError;
+use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 
 use crate::chrome;
 use crate::l10n::L10n;
@@ -30,6 +31,7 @@ use crate::ops::ListModerationQueue;
 use crate::ops::ReviewModerationCase;
 use crate::state::mutation;
 use crate::state::remember;
+use crate::state::row_options;
 use crate::theme;
 use crate::theme::Role;
 
@@ -100,10 +102,12 @@ fn case_card(
 	);
 	let summary = summary(&l10n, &case, seed);
 	let details = if open.get() {
-		let id = case.id.clone();
-		let detail = use_rpc_query(move || GetModerationCase {
-			case_id: id.clone(),
+		let reports = query_scope::<GetModerationCase>();
+		let read = Args::new(GetModerationCase {
+			case_id: case.id.clone(),
 		});
+		let options = row_options(&reports, &read);
+		let detail = use_query_with(reports, move || read.clone(), options);
 		View()
 			.class(theme::STACK)
 			.child(Show(
@@ -325,6 +329,7 @@ mod tests {
 
 	use leptoskit::query::use_query_client;
 	use leptoskit::remember::ScreenState;
+	use leptoskit::rpc::client::use_rpc_query;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 

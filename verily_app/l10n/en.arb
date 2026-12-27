@@ -5118,6 +5118,10 @@
   "@reviewNoteTooLong": {
     "description": "Shown when the words someone wrote with a decision on proof, an appeal or a report are too long to save."
   },
+  "reviewVerifiedFirst": "This attempt was verified in the meantime, so your decision wasn't saved.",
+  "@reviewVerifiedFirst": {
+    "description": "Shown with proof that a reviewer tried to reject after its attempt was verified. The proof then only offers to be accepted, because a large reward still waits for that."
+  },
   "reviewDecidedFirst": "That proof no longer needs a decision, so yours wasn't saved.",
   "@reviewDecidedFirst": {
     "description": "Shown above the proof to review when a reviewer's decision came too late, usually after someone else's. The proof itself has left the list."

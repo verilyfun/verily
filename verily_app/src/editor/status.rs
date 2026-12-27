@@ -1067,7 +1067,8 @@ pub(super) mod tests {
 		wallet
 	}
 
-	/// Whether what was read is out of date and being asked for again.
+	/// Whether what was read is out of date and was asked for again. A request
+	/// can't leave a unit test, so that fails at once.
 	pub(in crate::editor) fn asked_again(screen: &Screen) -> bool {
 		screen.owner.with(|| {
 			let river = GetDraft {
@@ -1075,7 +1076,7 @@ pub(super) mod tests {
 			};
 			use_query_client()
 				.get_query_state(&query_scope::<GetDraft>(), &river.into())
-				.is_some_and(|state| state.meta.is_invalidated && state.is_fetching())
+				.is_some_and(|state| state.meta.is_invalidated && state.error.is_some())
 		})
 	}
 

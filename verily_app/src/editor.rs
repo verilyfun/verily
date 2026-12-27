@@ -35,8 +35,10 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
+use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::use_mutation;
 use leptoskit::query::use_query;
+use leptoskit::query::use_query_with;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
@@ -68,6 +70,7 @@ use crate::routes::Action;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::state::remember;
+use crate::state::visit_options;
 use crate::theme;
 use crate::theme::Role;
 
@@ -164,11 +167,16 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let original = remember(&format!("{key}.original"), || None::<DraftInput>);
 
 	// A new action has nothing to read until it's saved.
-	let existing = use_query(query_scope::<GetDraft>(), move || {
+	let drafts = query_scope::<GetDraft>();
+	let stored = move || {
 		saved_id
 			.get()
 			.map(|action_id| Args::new(GetDraft { action_id }))
+	};
+	let options = stored().map_or_else(QueryObserverOptions::new, |draft| {
+		visit_options(&drafts, &draft)
 	});
+	let existing = use_query_with(drafts, stored, options);
 	let saved = existing.data();
 	// It's read once, so what becomes of it leaves the copy alone.
 	let source = use_query(query_scope::<GetDraft>(), move || {

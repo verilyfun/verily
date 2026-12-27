@@ -10,6 +10,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -17,10 +18,13 @@ use std::sync::PoisonError;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
+use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationHandle;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryData;
 use leptoskit::query::QueryError;
+use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::QueryOptions;
 use leptoskit::query::RefetchOn;
 use leptoskit::query::ScopeLike;
 use leptoskit::query::use_mutation_in;
@@ -166,28 +170,51 @@ where
 	remember(key, || use_mutation_in(client, scope)).get()
 }
 
-/// Whether a page asks the server about `key` when it's drawn, for someone who
-/// `arrived` then.
+/// How a page reads `key` from the server.
 ///
-/// An answer that was called out of date stays so when asking again is refused,
-/// and every answer draws the page again. So a page that shows a refusal would
-/// ask without end. It keeps the refusal it got on this visit instead.
-pub(crate) fn ask_when_drawn<S: ScopeLike>(
-	scope: &S,
-	key: &S::Key,
-	arrived: u64,
-	refused: impl Fn(&S::Error) -> bool,
-) -> RefetchOn {
+/// Every answer draws the page again, and a page that is drawn asks for what is
+/// out of date. A failure doesn't change that, so the page would ask without
+/// end. It keeps the failure it got on this visit instead, and asks again when
+/// something changes or on the next visit.
+///
+/// The screen has to remember what it knew on arrival. A row of a list can't, so
+/// that one uses [`row_options`].
+#[track_caller]
+pub(crate) fn visit_options<S>(scope: &S, key: &S::Key) -> QueryObserverOptions<S::Data, S::Error>
+where
+	S: ScopeLike,
+	S::Key: Hash,
+{
 	let known = use_query_client().get_query_state(scope, key);
-	let kept = known.is_some_and(|known| {
-		known.error.is_some_and(|error| refused(&error))
-			&& known.meta.error_updated_at.is_some_and(|at| at >= arrived)
-	});
-	if kept {
-		RefetchOn::Never
-	} else {
-		RefetchOn::Stale
-	}
+	// Counted, because someone can set their clock back during a visit.
+	let failures = known
+		.as_ref()
+		.map_or(0, |known| known.meta.error_update_count);
+	let before = remember_keyed(key, || failures).get_untracked();
+	let failed = failures != before && known.is_some_and(|known| known.error.is_some());
+	keeping(failed)
+}
+
+/// How a row of a list reads `key`, when it offers to try again after a failure.
+/// It leaves that to the person, for the reason in [`visit_options`].
+pub(crate) fn row_options<S>(scope: &S, key: &S::Key) -> QueryObserverOptions<S::Data, S::Error>
+where
+	S: ScopeLike,
+{
+	let known = use_query_client().get_query_state(scope, key);
+	keeping(known.is_some_and(|known| known.error.is_some()))
+}
+
+/// Asks for what is out of date, unless what is known `failed`.
+fn keeping<T: QueryData, E: QueryError>(failed: bool) -> QueryObserverOptions<T, E> {
+	// Each covers one case: nothing was ever read, and something was.
+	QueryObserverOptions::new()
+		.with_options(QueryOptions::new().with_retry_on_mount(!failed))
+		.with_refetch_on_mount(if failed {
+			RefetchOn::Never
+		} else {
+			RefetchOn::Stale
+		})
 }
 
 #[cfg(test)]
@@ -341,27 +368,48 @@ mod tests {
 	}
 
 	#[test]
-	fn a_refusal_is_kept_for_the_visit_that_got_it() {
-		use leptoskit::query::{QueryClient, QueryScope};
+	fn a_failure_is_kept_for_the_visit_that_got_it() {
+		use leptoskit::query::{QueryClient, QueryScope, use_query_with};
+		use leptoskit::remember::ScreenState;
+		use std::sync::atomic::{AtomicUsize, Ordering};
 
-		crate::test_runtime::set_clock(5_000);
-		let client = QueryClient::new();
-		let scope = QueryScope::new(|_: u8| std::future::ready(Err::<u8, _>("gone".to_owned())))
-			.with_name("refused")
+		for loaded in [true, false] {
+			crate::test_runtime::set_clock(5_000_000);
+			let asked = Arc::new(AtomicUsize::new(0));
+			let count = asked.clone();
+			let scope = QueryScope::new(move |_: u8| {
+				count.fetch_add(1, Ordering::SeqCst);
+				std::future::ready(Err::<u8, _>("offline".to_owned()))
+			})
+			.with_name("failing")
 			.with_retry(false);
-		client.set_query_data(&scope, 1, 1);
-		Owner::new().with(|| {
-			client.provide();
-			let _shown = leptoskit::query::use_query(scope.clone(), || 1);
-			let ask = |arrived| ask_when_drawn(&scope, &1, arrived, |error| error == "gone");
-			assert_eq!(ask(4_000), RefetchOn::Stale);
-			drop(client.invalidate_query(&scope, &1));
-			crate::test_runtime::settle();
-			assert_eq!(ask(4_000), RefetchOn::Never);
-			// They left and came back later.
-			assert_eq!(ask(6_000), RefetchOn::Stale);
-			let other = ask_when_drawn(&scope, &1, 4_000, |error| error == "busy");
-			assert_eq!(other, RefetchOn::Stale);
-		});
+			let client = QueryClient::new();
+			if loaded {
+				client.set_query_data(&scope, 1, 1);
+			}
+			// Draws the page once what it knows is out of date, and counts what it
+			// asks. A visit remembers what it knew on arrival.
+			let draw = |visit: &ScreenState| {
+				drop(client.invalidate_query(&scope, &1));
+				let page = Owner::new();
+				page.with(|| {
+					client.provide();
+					visit.provide();
+					visit.build(|| {
+						let options = visit_options(&scope, &1);
+						use_query_with(scope.clone(), || 1, options);
+					});
+				});
+				crate::test_runtime::settle();
+				page.cleanup();
+				asked.swap(0, Ordering::SeqCst)
+			};
+			let visit = ScreenState::new();
+			assert_eq!(draw(&visit), 1, "loaded: {loaded}");
+			assert_eq!(draw(&visit), 0, "loaded: {loaded}");
+			crate::test_runtime::set_clock(1_000_000);
+			assert_eq!(draw(&visit), 0, "loaded: {loaded}");
+			assert_eq!(draw(&ScreenState::new()), 1, "loaded: {loaded}");
+		}
 	}
 }
