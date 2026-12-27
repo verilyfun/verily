@@ -770,6 +770,11 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   - The app offers **Accept** once every recording was opened. When the original
     is gone, the appeal can only be turned down, and the participant is told so
     beside it.
+  - `accept_blocked` on an appeal says that whoever reads the list can't accept
+    it. `reviewer_can_accept` says beside it that a Verily reviewer still could:
+    the creator lacks only the role, the recording isn't deleted, and there is a
+    reviewer other than the participant. Then the app tells the creator to leave
+    an appeal that looks right to the reviewers, because a rejection is final.
 - **Moderation** (`report_content`, `review_moderation_case`,
   `appeal_moderation` in `verily_backend/src/serve/moderation.rs`) takes
   reports on actions, attempts, accounts, and apps, in a fixed list of

@@ -468,17 +468,22 @@ settle goes to Verily's reviewers, and larger rewards wait for one of them too.
    decision.
 
 Answer quickly. If you accept, their reward is paid only while a payout is left
-and the refund date hasn't passed. After 30 days the proof is deleted, and then
-you can only reject.
+and the refund date hasn't passed. The proof is deleted 30 days after the
+appeal, and then you can only reject.
 
 You can only overturn a judgment about what a photo, video, or recording shows.
 You can't overturn a check-in from outside the radius, a failed check of the
 phone itself, proof that was used before, or an App's decision. You can't accept
-an attempt in which two proofs were rejected either, and for larger rewards only
-Verily's reviewers can accept. In these cases **Accept** is turned off, and the
-app says "You can't accept this one. You can reject it and explain why, but then
-nobody else can accept it either." So when an appeal about a larger reward seems
-right to you, leave it for Verily's reviewers. Your rejection would be final.
+an attempt in which two proofs were rejected either. In these cases **Accept**
+is turned off, and the app says "You can't accept this one. You can reject it
+and explain why, but then nobody else can accept it either."
+
+For larger rewards only Verily's reviewers can accept. While one of them still
+can, the app says "Only Verily's reviewers can accept this one. If it looks
+right to you, leave it to them. If you reject it, nobody can accept it any
+more." Verily doesn't promise when a reviewer looks at it. The same limits hold
+for them: the proof is deleted 30 days after the appeal, and the reward is paid
+only while a payout is left and the refund date hasn't passed.
 
 After you accept, one of Verily's reviewers may still look at the proof before
 it counts.

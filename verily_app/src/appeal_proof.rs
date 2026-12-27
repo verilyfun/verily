@@ -266,6 +266,7 @@ mod tests {
 				resolution_note: None,
 				// The server refuses to accept when two proofs were rejected.
 				accept_blocked: proofs.len() > 1,
+				reviewer_can_accept: false,
 			};
 			client.set_query_data(
 				&query_scope::<ListReviewAppeals>(),

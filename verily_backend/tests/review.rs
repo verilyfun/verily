@@ -9,6 +9,8 @@
 
 mod support;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use leptoskit_db::Connection;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
@@ -19,6 +21,7 @@ use solana_kit_core::crypto::Keypair;
 use support::*;
 use uuid::Uuid;
 use verily_api::ActionFilter;
+use verily_api::AppealItem;
 use verily_api::AppealStatus;
 use verily_api::AttemptStatus;
 use verily_api::PayoutStatus;
@@ -48,6 +51,7 @@ use verily_backend::jobs::run_payout_recovery_sweep;
 use verily_backend::schema::ActionRow;
 use verily_backend::schema::AppealResolutionRow;
 use verily_backend::schema::Attempt;
+use verily_backend::schema::CaptureWindowRow;
 use verily_backend::schema::Evidence;
 use verily_backend::schema::EvidenceDecision;
 use verily_backend::schema::NewAccountClosureRow;
@@ -2034,11 +2038,23 @@ impl OpenAppeal {
 		}
 	}
 
+	/// The appeal as the list shows it to `who`.
+	async fn listed(&self, world: &World, who: &leptoskit_rpc::Identity) -> AppealItem {
+		let mut queue = world.call(who, ListReviewAppeals {}).await.unwrap();
+		assert_eq!((queue.len(), &queue[0].id), (1, &self.id));
+		queue.remove(0)
+	}
+
 	/// Whether the list says up front that `who` can't accept it.
 	async fn accept_blocked(&self, world: &World, who: &leptoskit_rpc::Identity) -> bool {
-		let queue = world.call(who, ListReviewAppeals {}).await.unwrap();
-		assert_eq!((queue.len(), &queue[0].id), (1, &self.id));
-		queue[0].accept_blocked
+		self.listed(world, who).await.accept_blocked
+	}
+
+	/// Whether the list says to `who`, who can't accept it, that a reviewer can.
+	async fn reviewer_can_accept(&self, world: &World, who: &leptoskit_rpc::Identity) -> bool {
+		let item = self.listed(world, who).await;
+		assert!(item.accept_blocked);
+		item.reviewer_can_accept
 	}
 
 	async fn assert_open(&self, world: &World) {
@@ -2120,7 +2136,7 @@ async fn only_the_creator_and_other_scoped_reviewers_can_answer_an_appeal() {
 		assert_eq!(queue.len(), 1);
 		assert_eq!(queue[0].id, case.id);
 		assert_eq!(queue[0].action_title, case.action.title);
-		assert!(!queue[0].accept_blocked);
+		assert!(!queue[0].accept_blocked && !queue[0].reviewer_can_accept);
 	}
 	assert!(
 		world
@@ -2436,14 +2452,186 @@ async fn overturn_leaves_other_proof_pending_and_honors_capacity() {
 	}
 }
 
-#[tokio::test]
-async fn above_threshold_appeal_needs_a_scoped_reviewer() {
+/// A world in which every reward is large enough to need a reviewer.
+async fn world_of_large_rewards() -> World {
 	let mut rewards = planted_rewards();
 	rewards.review_threshold_atoms = 1;
-	let world = world_with(rewards).await;
+	world_with(rewards).await
+}
+
+#[tokio::test]
+async fn a_creator_hears_of_a_reviewer_only_when_the_role_is_all_they_lack() {
+	let world = world_of_large_rewards().await;
 	let case = OpenAppeal::new(&world, "book market").await;
-	assert!(case.accept_blocked(&world, &case.creator.identity).await);
-	assert!(!case.accept_blocked(&world, &case.reviewer.identity).await);
+	let creator = &case.creator.identity;
+	let sys = world.db.system("put more in the way of an appeal");
+	assert!(case.reviewer_can_accept(&world, creator).await);
+
+	let attempt = Attempt::query().one(&sys).await.unwrap();
+	let mut hold = NewModerationCaseRow {
+		reporter_id: case.participant.account(),
+		owner_id: None,
+		target_kind: "attempt".into(),
+		target_id: attempt.id.to_string(),
+		reason: "unsafe_location".into(),
+		holds_on_report: false,
+		status: "held".into(),
+		notes: None,
+		assigned_moderator_id: None,
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+	assert!(!case.reviewer_can_accept(&world, creator).await, "held");
+	hold.status = "cleared".into();
+	hold.save(&sys).await.unwrap();
+	assert!(case.reviewer_can_accept(&world, creator).await);
+
+	// Nobody accepts their own proof, so this reviewer can't be the one.
+	world.grant_reviewer(&case.participant).await;
+	sys.execute(Statement::new(
+		"UPDATE auth_accounts SET disabled_at = $1 WHERE id = $2",
+		vec![
+			Value::Timestamp(chrono::Utc::now()),
+			Value::Uuid(case.reviewer.account().uuid()),
+		],
+	))
+	.await
+	.unwrap();
+	assert!(!case.reviewer_can_accept(&world, creator).await, "disabled");
+	let second = world.person("second@example.com").await;
+	world.grant_reviewer(&second).await;
+	assert!(case.reviewer_can_accept(&world, creator).await);
+	NewAccountClosureRow {
+		account_id: second.account(),
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+	assert!(!case.reviewer_can_accept(&world, creator).await, "closed");
+}
+
+#[tokio::test]
+async fn a_creator_is_not_sent_to_a_reviewer_about_two_rejected_proofs() {
+	let world = world_of_large_rewards().await;
+	let case = OpenAppeal::new(&world, "Westminster").await;
+	let creator = &case.creator.identity;
+	let sys = world.db.system("reject the second proof as well");
+	assert!(case.reviewer_can_accept(&world, creator).await);
+	let rejected = EvidenceDecision::query()
+		.filter(|row| row.status.eq("rejected"))
+		.one(&sys)
+		.await
+		.unwrap();
+	let other = Evidence::query()
+		.filter(|row| row.id.ne(rejected.evidence_id))
+		.one(&sys)
+		.await
+		.unwrap();
+	NewEvidenceDecision {
+		evidence_id: other.id,
+		status: "rejected".into(),
+		verifier_type: "human-review".into(),
+		reason_code: "manual_review_rejected".into(),
+		summary: "Also unclear.".into(),
+		reviewed_by: Some(case.reviewer.account()),
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+	assert!(!case.reviewer_can_accept(&world, creator).await);
+	// They hear of the role alone, which would hide the second reason.
+	assert_forbidden(world.call(creator, case.resolve(true)).await, "notReviewer");
+	assert_conflict(
+		world
+			.call(&case.reviewer.identity, case.resolve(true))
+			.await,
+		"ambiguousProof",
+	);
+	case.assert_open(&world).await;
+}
+
+#[tokio::test]
+async fn a_creator_is_not_sent_to_a_reviewer_once_the_recording_is_deleted() {
+	let world = world_of_large_rewards().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	let creator = &case.creator.identity;
+	let sweep = async |days| {
+		verily_backend::jobs::run_evidence_retention_sweep_at(
+			&world.db,
+			&world.backend,
+			chrono::Utc::now() + chrono::Duration::days(days),
+		)
+		.await
+		.unwrap()
+	};
+	assert_eq!(sweep(29).await, 0);
+	assert!(case.reviewer_can_accept(&world, creator).await);
+	assert_eq!(sweep(31).await, 1);
+	assert!(!case.reviewer_can_accept(&world, creator).await);
+	assert_conflict(
+		world
+			.call(&case.reviewer.identity, case.resolve(true))
+			.await,
+		"reviewMediaUnavailable",
+	);
+	case.assert_open(&world).await;
+}
+
+#[tokio::test]
+async fn a_creator_is_sent_to_a_reviewer_only_with_the_signature_that_settling_needs() {
+	let world = world_of_large_rewards().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	let creator = world.requiring_signatures(&case.creator);
+	let reviewer = world.requiring_signatures(&case.reviewer);
+	let sys = world.db.system("sign the recording");
+	let mut proof = Evidence::query().one(&sys).await.unwrap();
+	"secure_enclave_attested".clone_into(&mut proof.provenance_level);
+	proof.save(&sys).await.unwrap();
+	assert!(!case.reviewer_can_accept(&world, &creator).await);
+	assert_conflict(
+		world.call(&reviewer, case.resolve(true)).await,
+		"reviewClosed",
+	);
+
+	let window = CaptureWindowRow::query().one(&sys).await.unwrap();
+	let attempt = proof.attempt_id.to_string();
+	let digest = proof.sha256_digest.clone().unwrap();
+	let request = verily_shared::capture_integrity_request_hash(
+		&attempt,
+		&proof.requirement_key,
+		&window.challenge,
+		&digest,
+	)
+	.unwrap();
+	let manifest = verily_shared::capture_provenance_manifest(
+		&attempt,
+		&proof.requirement_key,
+		&request,
+		&digest,
+	)
+	.unwrap();
+	proof.capture_manifest = Some(STANDARD.encode(manifest));
+	proof.capture_signature = Some("signature".into());
+	proof.save(&sys).await.unwrap();
+	assert!(case.reviewer_can_accept(&world, &creator).await);
+	world.call(&reviewer, case.resolve(true)).await.unwrap();
+	assert_eq!(
+		status(&world, &case.participant).await,
+		AttemptStatus::Verified
+	);
+}
+
+#[tokio::test]
+async fn above_threshold_appeal_needs_a_scoped_reviewer() {
+	let world = world_of_large_rewards().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	assert!(
+		case.reviewer_can_accept(&world, &case.creator.identity)
+			.await
+	);
+	let theirs = case.listed(&world, &case.reviewer.identity).await;
+	assert!(!theirs.accept_blocked && !theirs.reviewer_can_accept);
 	assert_forbidden(
 		world.call(&case.creator.identity, case.resolve(true)).await,
 		"notReviewer",
@@ -2517,7 +2705,11 @@ async fn missing_ambiguous_and_stale_proof_do_not_consume_the_appeal() {
 	.insert(&sys)
 	.await
 	.unwrap();
-	assert!(case.accept_blocked(&world, &case.creator.identity).await);
+	assert!(
+		!case
+			.reviewer_can_accept(&world, &case.creator.identity)
+			.await
+	);
 	assert_conflict(
 		world.call(&case.creator.identity, case.resolve(true)).await,
 		"ambiguousProof",
@@ -2583,7 +2775,11 @@ async fn safety_holds_and_integrity_rejections_cannot_be_overturned() {
 		.insert(&sys)
 		.await
 		.unwrap();
-		assert!(case.accept_blocked(&world, &case.reviewer.identity).await);
+		assert!(
+			!case
+				.reviewer_can_accept(&world, &case.reviewer.identity)
+				.await
+		);
 		assert_conflict(
 			world
 				.call(&case.reviewer.identity, case.resolve(true))
