@@ -2,6 +2,8 @@
 
 mod support;
 
+use std::task::Poll;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
@@ -14,6 +16,7 @@ use leptoskit_axum::axum::response::Response;
 use leptoskit_db::Connection as _;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
+use leptoskit_db::PoolOptions;
 use leptoskit_db::Read as _;
 use leptoskit_db::Statement;
 use serde_json::Value;
@@ -3234,6 +3237,75 @@ async fn postgres_a_request_waits_a_bounded_time_for_its_apps_budget() {
 	assert_eq!(budget(&world, &app).await.1, 1);
 	arrange_budget(&world, &app, Some(Utc::now()), 120).await;
 	assert_eq!(send().await.status(), StatusCode::FORBIDDEN);
+}
+
+/// Drops `request` the `waits`th time that it has to wait for something, and
+/// says whether it came to that.
+async fn give_up<T>(request: impl Future<Output = T>, waits: usize) -> bool {
+	let mut request = std::pin::pin!(request);
+	let mut waited = 0;
+	std::future::poll_fn(|context| {
+		if request.as_mut().poll(context).is_ready() {
+			return Poll::Ready(false);
+		}
+		waited += 1;
+		if waited == waits {
+			Poll::Ready(true)
+		} else {
+			Poll::Pending
+		}
+	})
+	.await
+}
+
+/// A request can be given up at any moment, by its App or at a time limit, and
+/// its connection isn't left in the middle of a transaction then. The next write
+/// on it would report success, and be lost.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_given_up_test with PostGIS"]
+async fn postgres_a_request_given_up_at_any_moment_loses_no_later_write() {
+	let world = support::world_on(empty_postgres("verily_app_given_up_test").await);
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let body = event(&subject).to_string();
+
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let mut waits = 0;
+	loop {
+		waits += 1;
+		// With one connection, the next write follows whatever is left on it. A new
+		// one has prepared nothing yet, so each request waits equally often.
+		let one = PoolOptions { max_connections: 1 };
+		let one = Db::connect_with(&url, one).await.unwrap();
+		let server = router(one.clone(), world.backend.clone());
+		let request = confirm_on(server, app.api_key_once.clone(), body.clone());
+		let given_up = give_up(request, waits).await;
+		let name = format!("hiker {waits}");
+		VerilyAppRow::update()
+			.filter(|row| row.id.eq(partner_app(&app)))
+			.set(|row| row.name, name.clone())
+			.run(&one.system("write after a request was given up"))
+			.await
+			.unwrap();
+		// Everybody else sees it.
+		let saved = VerilyAppRow::get(&world.db, partner_app(&app))
+			.await
+			.unwrap();
+		assert_eq!(saved.name, name, "lost a write");
+		if !given_up {
+			break;
+		}
+	}
+	// It got past the BEGIN of its second transaction, and to the end.
+	assert!(waits > 20, "{waits}");
+	let server = router(world.db.clone(), world.backend.clone());
+	let answer = confirm_on(server, app.api_key_once.clone(), body).await;
+	let answer = read(answer, StatusCode::ACCEPTED).await;
+	assert_eq!(answer["status"], "duplicate");
 }
 
 /// Everybody that an App confirms at once is confirmed, an event that comes

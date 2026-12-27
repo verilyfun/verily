@@ -188,7 +188,10 @@ async fn charge(db: &Db, turns: &Turns, headers: &HeaderMap) -> Result<Budget, S
 		return Ok(Budget::Limited(retry_after));
 	}
 	let _turn = turns.next(key.app_id).await;
-	let tx = db.begin().await.map_err(unavailable)?;
+	let own = db.clone();
+	let tx = super::begin_whole(async move { own.begin().await })
+		.await
+		.map_err(unavailable)?;
 	let app = lock_app(&tx, key.app_id).await.map_err(unavailable)?;
 	let app = match super::working_app(&tx, app).await {
 		Ok(app) => app,

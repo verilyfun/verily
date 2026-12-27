@@ -563,6 +563,23 @@ where
 	answered
 }
 
+/// Begins a transaction that ends even when its request is given up meanwhile,
+/// as at a time limit.
+///
+/// `leptoskit_db` 0.5.1 gives a connection that is dropped while Postgres
+/// answers its `BEGIN` back to the pool, in a transaction that nobody ends. The
+/// next write on it then reports success and is lost, and keeps its rows locked.
+/// A task runs to its end, and what it began is dropped properly. `LeptosKit`
+/// has fixed this since (leptoskit/leptoskit#1552), so it can go with the next
+/// release.
+async fn begin_whole(
+	begin: impl Future<Output = Result<Tx, DbError>> + Send + 'static,
+) -> Result<Tx, DbError> {
+	tokio::spawn(begin)
+		.await
+		.expect("beginning a transaction doesn't panic")
+}
+
 /// Begins a serializable transaction in which nothing runs long after `end`.
 ///
 /// Nobody hears its answer then. Dropping it closes the connection, but Postgres
@@ -571,7 +588,8 @@ where
 /// waits for is held. `lock_timeout` isn't enough: the wait for one row can be
 /// two waits, first for whoever is next in line for it.
 async fn begin_until(db: &Db, end: Instant) -> Result<Tx, DbError> {
-	let tx = db.begin_serializable().await?;
+	let own = db.clone();
+	let tx = begin_whole(async move { own.begin_serializable().await }).await?;
 	if tx.dialect() == Dialect::Postgres {
 		// A little longer, so that the App hears 503 and never this failure.
 		let left = end.saturating_duration_since(Instant::now()) + Duration::from_millis(250);
