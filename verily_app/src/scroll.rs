@@ -3,7 +3,7 @@
 //! A rebuild matches views by their position, and every page scrolls inside
 //! a view in the same position. A page that took over the last page's view
 //! would open wherever that one was left, with its heading out of sight. So
-//! each page names its view after its path, and starts with one of its own.
+//! each page that opens starts with a view of its own.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,7 +19,18 @@ use leptoskit::prelude::Element;
 use leptoskit::reactive::use_context;
 use leptoskit_router::Routable as _;
 
+use crate::routes::Navigation;
 use crate::routes::Route;
+
+/// The address of `route` without its query.
+fn path(route: &Route) -> String {
+	let href = route.href();
+	href.as_str()
+		.split('?')
+		.next()
+		.unwrap_or_default()
+		.to_owned()
+}
 
 /// The page on screen, and how far down each tab was left in this session.
 #[derive(Clone, Default)]
@@ -29,6 +40,8 @@ pub(crate) struct Places(Arc<Mutex<Seen>>);
 struct Seen {
 	/// The page on screen, without its query: a page may change that itself.
 	path: String,
+	/// How many pages have opened, which tells this one's view from the last.
+	page: usize,
 	/// How far down the page opened, if it is a tab. It stays the same while
 	/// the page is on screen, or a rebuild would pull the page back to it.
 	opened_at: Option<f32>,
@@ -39,15 +52,15 @@ impl Places {
 	/// Notes that `route` is on screen. A tab opens where it was left, and
 	/// any other page at its top.
 	pub(crate) fn show(&self, route: &Route) {
-		let href = route.href();
-		let path = href.as_str().split('?').next().unwrap_or_default();
+		let path = path(route);
 		let mut seen = self.seen();
 		if seen.path == path {
 			return;
 		}
 		let tab = matches!(route, Route::Do | Route::Create | Route::Me);
-		seen.opened_at = tab.then(|| seen.tabs.get(path).copied().unwrap_or_default());
-		path.clone_into(&mut seen.path);
+		seen.opened_at = tab.then(|| seen.tabs.get(&path).copied().unwrap_or_default());
+		seen.path = path;
+		seen.page += 1;
 	}
 
 	/// Remembers how far down the tab at `path` is.
@@ -61,11 +74,21 @@ impl Places {
 	}
 }
 
+/// Gives the page on screen another address, in place of the one it has. It
+/// stays the same page: scrolled to where it is, with the focus where it was.
+pub(crate) fn readdress(navigation: &Navigation, to: impl Into<Route>) {
+	let to = to.into();
+	if let Some(places) = use_context::<Places>() {
+		places.seen().path = path(&to);
+	}
+	navigation.replace(to);
+}
+
 /// Gives the page on screen a view of its own, so that it doesn't open where
 /// the page before it was scrolled to.
 pub(crate) fn own(page: Element) -> Element {
 	match use_context::<Places>() {
-		Some(places) => page.key(&places.seen().path),
+		Some(places) => page.key(places.seen().page),
 		None => page,
 	}
 }
@@ -106,7 +129,6 @@ mod tests {
 	use leptoskit_testing::WidgetTester;
 
 	use super::*;
-	use crate::Navigation;
 	use crate::Shared;
 	use crate::initial_route;
 	use crate::session_tests::signed_in;

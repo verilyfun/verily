@@ -123,6 +123,12 @@ impl Schedule {
 		}
 	}
 
+	/// The time zone of an action that happens daily, which is all that
+	/// [`suggest`](Self::suggest) replaces.
+	pub fn daily(self) -> Option<String> {
+		(self.recurrence.get() == DraftRecurrence::Daily).then(|| self.zone.get())
+	}
+
 	/// Discards an unfinished zone, because choosing once hides the field.
 	fn once(self) {
 		if self.recurrence.get() != DraftRecurrence::Once {

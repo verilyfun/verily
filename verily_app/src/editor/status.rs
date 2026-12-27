@@ -2,9 +2,7 @@
 //! be saved: once it's published, the server keeps the details as they are.
 
 use leptoskit::native::{Live, Role};
-use leptoskit::prelude::{
-	Element, Fragment, Get, GetUntracked, RwSignal, Set, View, remember_keyed,
-};
+use leptoskit::prelude::{Element, Fragment, Get, RwSignal, Set, View};
 use leptoskit::query::QueryClient;
 use leptoskit::reactive::{Executor, use_context};
 use leptoskit::rpc::client::query_scope;
@@ -55,22 +53,6 @@ pub(super) fn can_edit(draft: &DraftInput) -> bool {
 			.schedule
 			.as_ref()
 			.is_none_or(|schedule| schedule.funding == DraftFunding::Editable)
-}
-
-/// The key of the form `/actions/new` shows. A published action uses its form
-/// up, so the next visit starts a blank one.
-pub(super) fn new_action_key() -> String {
-	let used = remember("editor.new.used", || 0_u32);
-	let form = remember_keyed("editor.new", || {
-		let form = used.get_untracked();
-		let status = remember(&format!("editor.new.{form}.status"), DraftStatus::default);
-		if status.get_untracked().is_draft() {
-			return form;
-		}
-		used.set(form + 1);
-		form + 1
-	});
-	format!("editor.new.{}", form.get())
 }
 
 /// The key of the form for the creator's own action `id`. A draft stays in the
@@ -231,7 +213,7 @@ pub(super) mod tests {
 	use std::any::Any;
 	use std::cell::RefCell;
 
-	use leptoskit::native::{NativeEvent, Role};
+	use leptoskit::native::{NativeEvent, NativeKind, Role};
 	use leptoskit::query::{MutationScope, RetryPolicy, use_query_client};
 	use leptoskit::reactive::Owner;
 	use leptoskit::remember::ScreenState;
@@ -243,7 +225,7 @@ pub(super) mod tests {
 	use crate::editor::schedule::dates::tests::at;
 	use crate::model::{DraftRow, DraftSaved, DraftSchedule, ProofKind, ProofRule, PublishOutcome};
 	use crate::ops::{PauseAction, PublishAction, SaveAction};
-	use crate::partner_test::button;
+	use crate::partner_test::{ButtonState, button};
 	use crate::test_runtime::{install, set_clock, settle};
 	use crate::wallet::{FUNDING, LinkFault, StepFault};
 	use crate::{Action, CopyAction, EditAction, Navigation, Route, Shared};
@@ -427,6 +409,19 @@ pub(super) mod tests {
 			assert_eq!(self.navigation.current(), editor.into());
 		}
 
+		/// Starts another action the way its creator does, under Create.
+		pub fn post_an_action(&mut self) {
+			self.navigation.navigate(Route::Create);
+			self.ui.pump();
+			self.press("Post an action");
+		}
+
+		/// Goes back, as the browser's button does.
+		pub fn back(&mut self) {
+			assert!(self.navigation.back());
+			self.ui.pump();
+		}
+
 		/// Publishes the draft on the screen, which has no reward.
 		pub fn publish(&mut self) {
 			server_answers::<PublishAction>(Ok(PublishOutcome {
@@ -445,7 +440,7 @@ pub(super) mod tests {
 		}
 
 		/// Presses `name` twice before the page redraws.
-		fn press_twice(&mut self, name: &str) {
+		pub fn press_twice(&mut self, name: &str) {
 			let frame = self.ui.find(&button(name)).unwrap().frame;
 			let surface = self.ui.surface();
 			let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
@@ -470,6 +465,28 @@ pub(super) mod tests {
 
 		pub fn shows(&self, text: &str) -> usize {
 			self.ui.find_all(&Finder::text(text)).len()
+		}
+
+		/// The view that scrolls the page, and everything in it that takes the
+		/// focus. A phone and a browser keep each for as long as it's the same.
+		fn parts(&self) -> Vec<impl PartialEq + use<>> {
+			let page = self.ui.surface();
+			let mut left = Vec::from_iter(page.root());
+			let mut parts = Vec::new();
+			while let Some(id) = left.pop() {
+				if matches!(
+					page.kind(id),
+					NativeKind::ScrollView
+						| NativeKind::TextInput
+						| NativeKind::TextArea
+						| NativeKind::Checkbox
+						| NativeKind::Pressable
+				) {
+					parts.push(id);
+				}
+				left.extend(page.children(id));
+			}
+			parts
 		}
 
 		/// What the page was asked to scroll to. A later request has a higher
@@ -827,14 +844,9 @@ pub(super) mod tests {
 	fn every_blank_form_has_an_id_of_its_own() {
 		let mut screen = new_form();
 		let first = lose_the_answer(&mut screen).new_id;
-		// Publishing uses the form up.
-		screen.owner.with(|| {
-			remember("editor.new.0.status", DraftStatus::default).set(DraftStatus::Live);
-		});
-		screen.navigation.navigate(Route::Create);
-		screen.ui.pump();
-		screen.navigation.navigate(Route::NewAction);
-		screen.ui.pump();
+		save(&mut screen, 1);
+		screen.settle();
+		screen.post_an_action();
 		fill(&mut screen);
 		let second = lose_the_answer(&mut screen).new_id;
 		assert!(first.is_some() && second.is_some());
@@ -850,7 +862,6 @@ pub(super) mod tests {
 		);
 	}
 
-	/// `/actions/new` keeps its address, and the list only knows the draft.
 	#[test]
 	fn a_new_draft_opened_from_the_list_has_what_was_typed_since_it_was_saved() {
 		let l10n = L10n::new(&[]);
@@ -889,8 +900,7 @@ pub(super) mod tests {
 		screen.publish();
 		assert_eq!(screen.shows("Photograph the river is live."), 1);
 
-		screen.navigation.navigate(Route::NewAction);
-		screen.ui.pump();
+		screen.post_an_action();
 		assert_eq!(screen.title(), "");
 		assert_eq!(screen.buttons(&[SAVE, VIEW]), [1, 0]);
 	}
@@ -907,6 +917,161 @@ pub(super) mod tests {
 		assert_eq!(screen.title(), "Film the river");
 		screen.open_from_list("river", DraftStatus::Draft);
 		assert_eq!(screen.title(), "Film the river");
+	}
+
+	fn river_editor() -> Route {
+		EditAction {
+			action: "river".into(),
+		}
+		.into()
+	}
+
+	#[test]
+	fn the_next_action_starts_blank_and_leaves_the_saved_one_alone() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.settle();
+		let first = sent::<SaveAction>();
+		screen.answer(rewarded(DraftFunding::Editable));
+		screen.type_title("Film the river");
+
+		screen.post_an_action();
+		assert_eq!(screen.navigation.current(), Route::NewAction);
+		assert_eq!(screen.title(), "");
+		let headings = ["New action", "Edit action", SAVED];
+		assert_eq!(headings.map(|text| screen.shows(text)), [1, 0, 0]);
+		fill(&mut screen);
+		screen.type_title("Paint the bridge");
+		save_as(&mut screen, "bridge", 1);
+		screen.settle();
+		let second = sent::<SaveAction>();
+		assert_eq!(second.draft.title, "Paint the bridge");
+		assert_eq!((second.draft.id, second.draft.revision), (None, None));
+		assert!(first.new_id.is_some() && second.new_id.is_some());
+		assert_ne!(first.new_id, second.new_id);
+
+		// The first one still has what was typed since it was saved.
+		screen.open_from_list("river", DraftStatus::Draft);
+		assert_eq!(screen.title(), "Film the river");
+		save(&mut screen, 2);
+		screen.settle();
+		let edit = sent::<SaveAction>().draft;
+		assert_eq!(
+			(edit.id.as_deref(), edit.revision),
+			(Some("river"), Some(1))
+		);
+	}
+
+	#[test]
+	fn an_action_that_was_never_saved_is_still_there_at_the_next_press() {
+		let mut screen = new_form();
+		screen.type_title("Film the river");
+		screen.post_an_action();
+		assert_eq!(screen.title(), "Film the river");
+		assert_eq!(screen.navigation.current(), Route::NewAction);
+	}
+
+	/// The first save takes the page to the draft's own address. Nothing on it
+	/// moves: it stays scrolled, and the field somebody types in keeps the focus.
+	#[test]
+	fn a_first_save_gives_the_page_the_address_of_its_draft() {
+		let mut screen = new_form();
+		let l10n = L10n::new(&[]);
+		let starters = [l10n.editor_prompt_label(), l10n.editor_templates_heading()];
+		let before = screen.parts();
+		save(&mut screen, 1);
+		screen.settle();
+		assert_eq!(screen.navigation.current(), river_editor());
+		screen.ui.pump();
+		assert_eq!([screen.shows("Edit action"), screen.shows(SAVED)], [1, 1]);
+		assert_eq!(screen.buttons(&starters), [1, 1]);
+		let after = screen.parts();
+		assert!(before.iter().all(|part| after.contains(part)));
+
+		// A reload knows only the address.
+		let mut reloaded = Screen::open(screen.navigation.current());
+		reloaded.answer(rewarded(DraftFunding::Editable));
+		assert_eq!(reloaded.title(), "Photograph the river");
+		assert_eq!(reloaded.buttons(&starters), [0, 0]);
+
+		// Going back finds it too, and never the form it was made in.
+		screen.navigation.navigate(river_page());
+		screen.ui.pump();
+		screen.back();
+		assert_eq!(screen.title(), "Photograph the river");
+		screen.back();
+		assert_eq!(screen.navigation.current(), Route::Create);
+	}
+
+	#[test]
+	fn what_is_typed_while_the_first_save_is_on_its_way_stays() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		// The button that was pressed keeps the focus meanwhile.
+		let waiting = ButtonState::of(&screen.ui.find(&button(SAVE)).unwrap());
+		assert_eq!(waiting, ButtonState::BUSY);
+		screen.type_title("Film the river");
+		screen.settle();
+		screen.ui.pump();
+		assert_eq!(screen.navigation.current(), river_editor());
+		assert_eq!(screen.title(), "Film the river");
+		assert_eq!(screen.shows(SAVED), 0);
+	}
+
+	/// Until the answer is there, nobody knows that it was saved.
+	#[test]
+	fn an_action_that_is_not_known_to_be_saved_is_still_there_at_the_next_press() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.post_an_action();
+		assert_eq!(screen.title(), "Photograph the river");
+		screen.settle();
+		screen.ui.pump();
+		assert_eq!(screen.navigation.current(), river_editor());
+		assert_eq!([screen.shows("Edit action"), screen.shows(SAVED)], [1, 1]);
+
+		// The answer got lost, so it's sent again, and leads to the same draft.
+		let mut screen = new_form();
+		let lost = lose_the_answer(&mut screen);
+		assert_eq!(screen.navigation.current(), Route::NewAction);
+		screen.post_an_action();
+		assert_eq!(screen.title(), "Photograph the river");
+		save(&mut screen, 1);
+		screen.settle();
+		assert_eq!(sent::<SaveAction>().new_id, lost.new_id);
+		assert_eq!(screen.navigation.current(), river_editor());
+	}
+
+	#[test]
+	fn a_first_save_answered_on_another_page_only_changes_where_back_leads() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.navigation.navigate(Route::Create);
+		screen.ui.pump();
+		screen.settle();
+		assert_eq!(screen.navigation.current(), Route::Create);
+
+		screen.back();
+		assert_eq!(screen.title(), "Photograph the river");
+		assert_eq!(screen.navigation.current(), river_editor());
+	}
+
+	/// The draft was opened from the list before its first save was answered, so
+	/// two forms hold it. Its own address would show the other one.
+	#[test]
+	fn a_first_save_answered_late_keeps_what_was_typed_since_on_the_page() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.answer(rewarded(DraftFunding::Editable));
+		screen.open_from_list("river", DraftStatus::Draft);
+		screen.back();
+		screen.back();
+		screen.type_title("Film the river");
+		screen.settle();
+		screen.ui.pump();
+		assert_eq!(screen.title(), "Film the river");
+		screen.post_an_action();
+		assert_eq!(screen.title(), "");
 	}
 
 	#[test]
@@ -1462,8 +1627,12 @@ pub(super) mod tests {
 
 	/// Saves the form as `revision`, once the screen settles.
 	fn save(screen: &mut Screen, revision: i64) {
+		save_as(screen, "river", revision);
+	}
+
+	fn save_as(screen: &mut Screen, id: &str, revision: i64) {
 		server_answers::<SaveAction>(Ok(DraftSaved {
-			id: "river".into(),
+			id: id.into(),
 			revision,
 		}));
 		screen.press(SAVE);
@@ -1663,7 +1832,7 @@ pub(super) mod tests {
 	}
 
 	#[test]
-	fn a_new_action_stays_open_once_live_and_the_next_visit_starts_blank() {
+	fn a_new_action_stays_open_once_live_and_the_next_one_starts_blank() {
 		let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
 		let mut screen = Screen::open(Route::NewAction);
 		screen
@@ -1688,8 +1857,7 @@ pub(super) mod tests {
 		assert_eq!(screen.navigation.current(), own_editor.into());
 
 		screen.ui.pump();
-		screen.navigation.navigate(Route::NewAction);
-		screen.ui.pump();
+		screen.post_an_action();
 		assert_eq!(screen.buttons(&[SAVE, PUBLISH, PAUSE, VIEW]), [1, 1, 0, 0]);
 		let blank = screen.ui.find(&title).unwrap().props.value.clone();
 		assert_eq!(blank.unwrap_or_default(), "");

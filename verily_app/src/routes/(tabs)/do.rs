@@ -30,6 +30,7 @@ use verily_ink::tone_class;
 
 use crate::attempt;
 use crate::chrome;
+use crate::editor::post_action;
 use crate::host;
 use crate::l10n::use_l10n;
 use crate::location::LocationFault;
@@ -41,7 +42,6 @@ use crate::ops::ListActionMap;
 use crate::ops::ListAvailableActions;
 use crate::routes::Action;
 use crate::routes::Navigation;
-use crate::routes::NewAction;
 use crate::state::remember;
 use crate::step;
 use crate::theme;
@@ -261,7 +261,7 @@ fn Catalogue(
 					.child(
 						chrome::Primary::builder()
 							.label(l10n.do_post_action())
-							.on_press(move || navigation.navigate(NewAction))
+							.on_press(post_action(navigation))
 							.seed(122)
 							.build(),
 					);

@@ -23,6 +23,7 @@ use verily_ink::sketches;
 use crate::availability;
 use crate::chrome;
 use crate::editor::make_copy;
+use crate::editor::post_action;
 use crate::editor::refresh;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
@@ -35,7 +36,6 @@ use crate::ops::PauseAction;
 use crate::routes::Action;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
-use crate::routes::NewAction;
 use crate::routes::Route;
 use crate::state::mutation;
 use crate::state::use_visit_query;
@@ -52,7 +52,6 @@ pub fn Page(navigation: &Navigation) -> Element {
 	let rows = use_visit_query(ListMyActions {});
 	// Here, because a list's rows can't remember anything in a browser.
 	let seen = remember_keyed("hub.seen", Seen::new);
-	let post = navigation.clone();
 	let appeals = navigation.clone();
 	let apps = navigation.clone();
 	let navigation = navigation.clone();
@@ -74,7 +73,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 							View().class("grow shrink basis-56 min-w-0").child(
 								chrome::Primary::builder()
 									.label(l10n.hub_post_action())
-									.on_press(move || post.navigate(NewAction))
+									.on_press(post_action(navigation.clone()))
 									.seed(301)
 									.build(),
 							),
