@@ -104,8 +104,10 @@ pick the answer to a riddle.
 const REWARD: &str = "\
 `reward_amount` is what each verified person gets, as a token amount such as \"2.5\". Leave it \
 empty for no reward. With a reward, `schedule.expires_at` is required, between one hour and one \
-year away, and at least one hour after `schedule.opens_at` if you set that. `max_payouts` times \
-the amount is what the person will lock up, so say that total before you propose it. \
+year away, and at least one hour after `schedule.opens_at` if you set that. If you set \
+`schedule.closes_at`, leave the person time to confirm, fund and publish the action before then. \
+`max_payouts` times the amount is what the person will lock up, so say that total before you \
+propose it. \
 `refund_delay_days` is 3 to 30: the escrow holds unspent money until that long after the reward \
 ends.
 

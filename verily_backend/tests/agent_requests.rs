@@ -985,6 +985,61 @@ async fn an_agent_never_asks_for_a_reward_that_nobody_has_time_to_earn() {
 }
 
 #[tokio::test]
+async fn an_agent_never_asks_for_a_reward_on_an_action_that_has_closed() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let example = guide_example(&world, &ada).await;
+	let action = rewarded_draft(&world, &ada, &mut iphone).await;
+	let mine = world
+		.tool(&ada, "get_my_action", json!({"action_id":action}))
+		.await;
+	let asked = world.stored_requests().await.len();
+	let closing = |at: chrono::DateTime<Utc>| {
+		let mut change = example.clone();
+		change["draft"]["schedule"]["closes_at"] = json!(at.to_rfc3339());
+		change
+	};
+	for passed in [Utc::now(), Utc::now() - Duration::days(1)] {
+		let change = closing(passed);
+		let edit = json!({
+			"action_id":action, "revision":mine["revision"], "draft":change["draft"], "publish":false
+		});
+		for (tool, arguments) in [
+			("check_action", change.clone()),
+			("propose_new_action", change),
+			("propose_draft_edit", edit),
+		] {
+			let refusal = world.refusal(&ada, tool, arguments).await;
+			assert!(
+				refusal.contains("schedule.closes_at has passed"),
+				"{tool}: {refusal}"
+			);
+		}
+	}
+	assert_eq!(world.stored_requests().await.len(), asked);
+	let soon = closing(Utc::now() + Duration::minutes(20));
+	world.tool(&ada, "check_action", soon).await;
+
+	// It closes while the request waits for the phone.
+	change_pool(&world, &action, funded).await;
+	let publish = json!({"action_id":action});
+	let proposed = world.tool(&ada, "propose_publish", publish.clone()).await;
+	let confirmation = world.begin(&ada, &request_id(&proposed)).await;
+	let mut row = world.actions().await.remove(0);
+	row.closes_at = Some(Utc::now());
+	row.save(&world.app.db.system("close an action in a test"))
+		.await
+		.unwrap();
+	let approval = iphone.confirm(&confirmation);
+	let late = world.confirm(&ada, &confirmation, approval).await;
+	assert_eq!(late.unwrap_err().message(), "rewardAfterClosing");
+	assert_eq!(world.actions().await.remove(0).status, "draft");
+	let refusal = world.refusal(&ada, "propose_publish", publish).await;
+	assert!(refusal.contains("only the person can end"), "{refusal}");
+}
+
+#[tokio::test]
 async fn a_reward_that_ends_while_a_request_waits_closes_it() {
 	let world = World::new().await;
 	let ada = world.person("ada@example.com").await;

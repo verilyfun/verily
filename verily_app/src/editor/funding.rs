@@ -305,7 +305,7 @@ impl Funding {
 		}
 		let (progress, notice) = match seen {
 			Seen::Funded => (Progress::Idle, Some(l10n.hub_reward_funded())),
-			Seen::Lapsed if self.schedule.has_ended() => {
+			Seen::Lapsed if self.schedule.has_ended() || self.schedule.has_closed() => {
 				(Progress::Idle, Some(l10n.funding_lapsed_ended()))
 			}
 			Seen::Lapsed => (Progress::Idle, Some(l10n.funding_lapsed())),
@@ -323,12 +323,14 @@ impl Funding {
 
 	/// The reward's status, and the buttons for what comes next. `draft` is the
 	/// stored one and the version on the page, and `ready` says whether it can
-	/// be funded as it is.
+	/// be funded as it is. `on_late` hears a press that comes when it no longer
+	/// can.
 	pub fn show(
 		&self,
 		draft: Option<(String, i64)>,
 		rewarded: bool,
 		ready: impl Fn() -> bool + Send + Sync + 'static,
+		on_late: impl Fn() + Send + Sync + 'static,
 	) -> Element {
 		let l10n = &self.l10n;
 		let progress = self.progress.get();
@@ -372,9 +374,12 @@ impl Funding {
 				.label(l10n.hub_fund())
 				.disabled(progress.holds() || !ready())
 				.on_press(move || {
-					// A press can come before the frame that disables this.
+					// A press can come before the frame that disables this, and
+					// time alone draws none.
 					if ready() {
 						funding.start(&action_id, revision);
+					} else {
+						on_late();
 					}
 				})
 				.seed(222)
@@ -412,6 +417,7 @@ fn fault_words(fault: &StepFault, l10n: &L10n) -> &'static str {
 			"escrowMismatch" => l10n.escrow_mismatch(),
 			"poolEnded" => l10n.editor_reward_end_passed(),
 			"rewardEndsBeforeOpening" => l10n.editor_reward_end_before_opening(),
+			"rewardAfterClosing" => l10n.editor_reward_closed(),
 			"rewardsUnavailable" => l10n.escrow_unavailable(),
 			_ => l10n.error_generic(),
 		},
@@ -840,7 +846,7 @@ mod tests {
 								let funding = Funding::new("river", schedule, editor);
 								funding.resume("river");
 								*last.lock().unwrap() = Some(funding.clone());
-								funding.show(Some(("river".into(), 1)), true, || true)
+								funding.show(Some(("river".into(), 1)), true, || true, || {})
 							})
 						})
 					},
@@ -1129,6 +1135,32 @@ mod tests {
 	}
 
 	#[test]
+	fn a_draft_that_closed_while_it_waited_gets_a_new_date_before_it_is_funded() {
+		let l10n = L10n::new(&[]);
+		server(&["escrowNotFound"]);
+		let closed = |funding| {
+			let mut draft = rewarded(funding);
+			draft.schedule.as_mut().unwrap().closes_at = Some("2027-01-15T07:59:00+00:00".into());
+			draft
+		};
+		let mut screen = Screen::editing(closed(DraftFunding::AwaitingFunding));
+		wait(&mut screen, 3_600);
+		// Its dates are fixed until nothing can be locked any more.
+		assert_eq!(offers(&mut screen), (false, true));
+		screen.press(PUBLISH);
+		assert_eq!(screen.shows(l10n.editor_reward_waiting()), 2);
+		assert_eq!(screen.shows(l10n.editor_fund_first()), 0);
+
+		server(&["draft"]);
+		screen.press(l10n.funding_check_again());
+		screen.settle();
+		assert_eq!(screen.shows(l10n.funding_lapsed_ended()), 1);
+		assert_eq!(screen.shows(l10n.funding_lapsed()), 0);
+		assert_eq!(screen.shows(l10n.editor_reward_closed()), 1);
+		assert_eq!(offers(&mut screen), (false, false));
+	}
+
+	#[test]
 	fn what_publishing_said_of_the_wait_goes_once_the_draft_is_free_again() {
 		let l10n = L10n::new(&[]);
 		server(&["escrowNotFound"]);
@@ -1194,6 +1226,7 @@ mod tests {
 				refused("rewardEndsBeforeOpening"),
 				l10n.editor_reward_end_before_opening(),
 			),
+			(refused("rewardAfterClosing"), l10n.editor_reward_closed()),
 			(refused("network"), l10n.error_generic()),
 		] {
 			server(&["funded"]);

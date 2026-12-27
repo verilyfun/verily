@@ -124,6 +124,8 @@ pub enum ActionAuthoringProblem {
 	RewardTermsLocked,
 	/// The action opens so late that nobody has time to earn its reward.
 	RewardEndsBeforeOpening,
+	/// The action has already closed, so nobody can earn its reward.
+	RewardAfterClosing,
 	InvalidRequest,
 	UnsafeText,
 }

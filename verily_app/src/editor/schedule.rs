@@ -158,15 +158,20 @@ impl Schedule {
 
 	/// Whether the reward would be over already, so that nobody can fund it.
 	pub fn has_ended(self) -> bool {
-		self.ends().is_ok_and(|end| {
-			end.is_some_and(|end| u64::try_from(end.timestamp_millis()).unwrap_or(0) <= now_ms())
-		})
+		self.ends().is_ok_and(|end| end.is_some_and(has_passed))
+	}
+
+	/// Whether the action would be over already, so that nobody could earn a
+	/// reward. Without one, that's for the creator to decide.
+	pub fn has_closed(self) -> bool {
+		self.closing().is_some_and(has_passed)
 	}
 
 	pub fn can_fund(self, amount: &str) -> bool {
 		!self.pending.get()
 			&& !self.funding.get().was_funded()
 			&& !self.has_ended()
+			&& !self.has_closed()
 			&& self.saved.get().is_some_and(|(saved, terms)| {
 				!saved.is_empty()
 					&& amount == saved
@@ -177,9 +182,9 @@ impl Schedule {
 	/// The terms for a reward of `amount`, or for none while that's blank.
 	/// Otherwise everything wrong with them, in the order the form asks.
 	///
-	/// Only `saving` needs a full hour before the reward ends, from now and from
-	/// when the action opens. A previously saved pool can still be funded during
-	/// its final hour.
+	/// Only `saving` looks at the clock: the reward needs a full hour before it
+	/// ends, from now and from when the action opens, and the action can't have
+	/// closed. A previously saved pool can still be funded during its final hour.
 	pub fn terms(self, amount: &str, saving: bool) -> Result<DraftSchedule, Vec<Problem>> {
 		let mut found = Vec::new();
 		let mut wrong = |spot, issue| found.push(Problem::new(spot, issue));
@@ -204,8 +209,12 @@ impl Schedule {
 		}
 		let (opens, closes) = (opens.ok().flatten(), closes.ok().flatten());
 		let closes_first = opens.zip(closes).is_some_and(|(start, end)| end <= start);
+		let rewarded = !amount.trim().is_empty();
+		let closed = saving && rewarded && self.has_closed();
 		if closes_first {
 			wrong(Spot::Closes, Issue::ClosesFirst);
+		} else if closed {
+			wrong(Spot::Closes, Issue::ClosesPassed);
 		}
 		terms.opens_at = opens.map(|at| at.to_rfc3339());
 		terms.closes_at = closes.map(|at| at.to_rfc3339());
@@ -216,7 +225,7 @@ impl Schedule {
 				wrong(Spot::Capacity, Issue::WholeNumber);
 			}
 		}
-		if !amount.trim().is_empty() {
+		if rewarded {
 			if let Err(issue) = budget::payout(amount) {
 				wrong(Spot::Amount, issue);
 			}
@@ -235,6 +244,8 @@ impl Schedule {
 			let issue = match expiry {
 				Err(issue) => Some(issue),
 				Ok(None) => Some(Issue::Empty),
+				// Payouts that end when it closes get their later date from there.
+				Ok(end) if closed && end == closes => None,
 				Ok(Some(expiry)) => saving
 					.then(|| too_near_or_far(expiry))
 					.flatten()
@@ -405,6 +416,10 @@ impl Schedule {
 			value.set(next.to_owned());
 		})
 	}
+}
+
+fn has_passed(at: Timestamp) -> bool {
+	u64::try_from(at.timestamp_millis()).unwrap_or(0) <= now_ms()
 }
 
 /// A new reward has to run for at least an hour, and at most a year.

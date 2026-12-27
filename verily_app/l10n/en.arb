@@ -1030,6 +1030,10 @@
   "@editorClosesBeforeOpens": {
     "description": "Validation for dates."
   },
+  "editorClosesPassed": "This date has passed, so nobody could earn the reward. Choose a later one.",
+  "@editorClosesPassed": {
+    "description": "Validation under editorClosesLabel, for an action with a reward."
+  },
   "editorMaxCompletionsLabel": "Most completions (optional)",
   "@editorMaxCompletionsLabel": {
     "description": "Label of the completion limit field."
@@ -1193,6 +1197,10 @@
   "@editorRewardEndPassed": {
     "description": "Shown when a draft's reward can't be funded or published, because it would be over already."
   },
+  "editorRewardClosed": "This action's closing date has passed. Choose a later one and save before you fund it.",
+  "@editorRewardClosed": {
+    "description": "Shown when a draft's reward can't be funded, because the date in editorClosesLabel has passed."
+  },
   "editorRewardEnded": "This reward has ended, so nobody can earn it any more.",
   "@editorRewardEnded": {
     "description": "Under the reward terms of an action whose funded reward has ended."
@@ -1204,6 +1212,10 @@
   "editorRewardEndBeforeOpeningUnpublished": "This wasn't published, because its reward ends before it opens and nobody could earn it. End the reward first, then publish without one.",
   "@editorRewardEndBeforeOpeningUnpublished": {
     "description": "Shown when publishing is refused because a funded reward, whose dates can't change any more, ends before the action opens. escrowEndEarly on the action's page ends it."
+  },
+  "editorRewardClosedUnpublished": "This wasn't published, because its closing date has passed and nobody could earn its reward. End the reward to take your money back, then post a new action with a later date.",
+  "@editorRewardClosedUnpublished": {
+    "description": "Shown when publishing is refused because the action closed after its reward was funded, and its dates can't change any more. escrowEndEarly on the action's page ends the reward."
   },
   "editorRewardStatusAwaiting": "Waiting for escrow",
   "@editorRewardStatusAwaiting": {

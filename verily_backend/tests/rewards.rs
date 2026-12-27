@@ -26,6 +26,7 @@ use solana_kit_core::crypto::Keypair;
 use solana_kit_core::transaction::Transaction;
 use support::*;
 use uuid::Uuid;
+use verily_api::ActionAvailability;
 use verily_api::ActionCard;
 use verily_api::ActionDetail;
 use verily_api::ActionFilter;
@@ -1497,6 +1498,10 @@ async fn invalid_schedule_edits_leave_the_draft_intact() {
 			s.closes_at = None;
 			s.opens_at.clone_from(&s.expires_at);
 		}),
+		("rewardAfterClosing", |s| {
+			s.opens_at = None;
+			s.closes_at = Some(Utc::now().to_rfc3339());
+		}),
 		("invalidRequest", |s| {
 			s.expires_at = Some(Utc::now().to_rfc3339());
 		}),
@@ -1597,6 +1602,17 @@ async fn open_at(world: &World, action: &str, opens_at: chrono::DateTime<Utc>) {
 		.unwrap();
 }
 
+/// Closes `action` now, as if that was the date it was saved with.
+async fn close_now(world: &World, action: &str) {
+	let action = leptoskit_db::Id::<ActionRow>::from_uuid(Uuid::parse_str(action).unwrap());
+	ActionRow::update()
+		.filter(|row| row.id.eq(action))
+		.set(|row| row.closes_at, Some(Utc::now()))
+		.run(&world.db.system("close an action in a test"))
+		.await
+		.unwrap();
+}
+
 /// Nobody could be paid, so no money may be locked for it or promised. What was
 /// locked before is still its creator's to take back.
 #[tokio::test]
@@ -1641,6 +1657,93 @@ async fn a_reward_that_is_over_when_its_action_opens_is_neither_funded_nor_publi
 	end_reward(&world, &ada, &funded).await;
 	let outcome = publish(false).await.unwrap();
 	assert!(outcome.is_live() && !outcome.rewarded);
+
+	for (paused, status) in [(true, DraftStatus::Paused), (false, DraftStatus::Live)] {
+		let action_id = live.clone();
+		let request = PauseAction { action_id, paused };
+		world.call(&ada.identity, request).await.unwrap();
+		assert_eq!(reload(&world, &ada, &live).await.status, status);
+	}
+	end_reward(&world, &ada, &live).await;
+}
+
+/// It was saved in time and has closed since. A funded draft can't get another
+/// closing date, so what's left is to take the money back and start over.
+#[tokio::test]
+async fn a_reward_for_an_action_that_has_closed_is_neither_funded_nor_published() {
+	const REFUSED: &str = "rewardAfterClosing";
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let unfunded = world
+		.call(&ada.identity, save_draft(rewarded_draft("Not funded")))
+		.await
+		.unwrap()
+		.id;
+	let (funded, ..) = funded_action(&world, &ada, "Funded").await;
+	let live = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+	for action in [&unfunded, &funded, &live] {
+		close_now(&world, action).await;
+	}
+
+	let prepare = PrepareRewardFunding {
+		action_id: unfunded.clone(),
+		creator_wallet: Address::from_bytes(WALLET).to_string(),
+		revision: 1,
+	};
+	assert_invalid(world.call(&ada.identity, prepare).await, REFUSED);
+	let pool = pool_row(&world, &unfunded).await;
+	assert_eq!((pool.status.as_str(), pool.escrow_address), ("draft", None));
+
+	let publish = async |with_reward| {
+		let request = PublishAction {
+			action_id: funded.clone(),
+			revision: 1,
+			with_reward,
+		};
+		world.call(&ada.identity, request).await
+	};
+	for with_reward in [true, false] {
+		assert_invalid(publish(with_reward).await, REFUSED);
+	}
+	let reopen = async || {
+		let mut later = reload(&world, &ada, &funded).await;
+		let week = Some((Utc::now() + Duration::days(7)).to_rfc3339());
+		let schedule = later.schedule.as_mut().unwrap();
+		(schedule.closes_at, schedule.expires_at) = (week.clone(), week);
+		assert_invalid(
+			world.call(&ada.identity, save_draft(later)).await,
+			"rewardTermsLocked",
+		);
+	};
+	let refused = reload(&world, &ada, &funded).await;
+	assert_eq!(refused.status, DraftStatus::Draft);
+	assert_eq!(refused.schedule.unwrap().funding, DraftFunding::Locked);
+	reopen().await;
+	end_reward(&world, &ada, &funded).await;
+	reopen().await;
+
+	// Without its reward it can go live, but only as something that's over.
+	assert!(publish(false).await.unwrap().is_live());
+	let page = GetAction {
+		action_id: funded.clone(),
+	};
+	let page = world.call(&ada.identity, page).await.unwrap();
+	assert_eq!(page.availability, Some(ActionAvailability::Closed));
+	let mut again = rewarded_draft("Once more");
+	let closes = |at: chrono::DateTime<Utc>| {
+		Some(DraftSchedule {
+			opens_at: None,
+			closes_at: Some(at.to_rfc3339()),
+			..scheduled_reward()
+		})
+	};
+	again.schedule = closes(Utc::now() - Duration::days(1));
+	assert_invalid(
+		world.call(&ada.identity, save_draft(again.clone())).await,
+		REFUSED,
+	);
+	again.schedule = closes(Utc::now() + Duration::minutes(20));
+	world.call(&ada.identity, save_draft(again)).await.unwrap();
 
 	for (paused, status) in [(true, DraftStatus::Paused), (false, DraftStatus::Live)] {
 		let action_id = live.clone();

@@ -388,10 +388,11 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		}
 		notice.set(match (found.first(), code) {
 			(_, "appUnavailable") => l10n.editor_app_unavailable().to_owned(),
-			// Its reward is funded, so neither date can still move.
+			// Its reward is funded, so none of its dates can still move.
 			(_, "rewardEndsBeforeOpening") => l10n
 				.editor_reward_end_before_opening_unpublished()
 				.to_owned(),
+			(_, "rewardAfterClosing") => l10n.editor_reward_closed_unpublished().to_owned(),
 			(Some(problem), _) => problem.issue.text(&l10n),
 			(None, "unsafeText") => l10n.error_action_unsafe_text().to_owned(),
 			(None, code) => status::refusal(code, !reward.get().trim().is_empty(), &l10n)
@@ -485,6 +486,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	};
 	let unfunded = move || !reward.get().trim().is_empty() && !schedule.funding.get().was_funded();
 	let ended_unfunded = move || unfunded() && schedule.has_ended();
+	let closed_unfunded = move || unfunded() && schedule.has_closed();
+	let show_closed = move || problems.show(vec![Problem::new(Spot::Closes, Issue::ClosesPassed)]);
 	let ask = move || {
 		notice.set(String::new());
 		confirming.set(true);
@@ -625,6 +628,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			problems.show(Vec::new());
 			match compose(false) {
 				Err(found) if !schedule.locked() => problems.show(found),
+				_ if closed_unfunded() && !schedule.locked() => show_closed(),
 				Ok(draft) if !schedule.locked() && !saved_form.matches(&draft) => {
 					notice.set_while(l10n.editor_save_before_publishing(), move || !is_saved());
 				}
@@ -634,9 +638,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				_ if mismatched => {
 					notice.set(l10n.editor_escrow_mismatch().to_owned());
 				}
-				_ if ended_unfunded() && schedule.locked() => {
+				_ if (ended_unfunded() || closed_unfunded()) && schedule.locked() => {
 					notice.set_while(l10n.editor_reward_waiting(), move || {
-						ended_unfunded() && schedule.locked()
+						(ended_unfunded() || closed_unfunded()) && schedule.locked()
 					});
 				}
 				_ if ended_unfunded() => {
@@ -981,6 +985,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 													{
 														None
 													}
+													_ if schedule.has_closed() => {
+														Some(l10n.editor_reward_closed())
+													}
 													_ if schedule.has_ended() => {
 														Some(l10n.editor_reward_end_passed())
 													}
@@ -995,6 +1002,11 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 													!save.is_pending()
 														&& !pin.locating()
 														&& can_fund()
+												},
+												move || {
+													if closed_unfunded() && !schedule.locked() {
+														show_closed();
+													}
 												},
 											)),
 									)),

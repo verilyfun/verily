@@ -91,6 +91,12 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 			 person can end it, in Verily, and then publish the draft without it."
 				.to_owned()
 		}
+		"rewardAfterClosing" => {
+			"schedule.closes_at has passed, so nobody can earn the reward. Choose a later date. If \
+			 the reward is funded already, that date is fixed: only the person can end the reward, \
+			 in Verily, and you can prepare a new action with a later date."
+				.to_owned()
+		}
 		"rewardsUnavailable" => {
 			"Rewards aren't available right now. Propose it without a reward, or try later."
 				.to_owned()

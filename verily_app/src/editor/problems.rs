@@ -133,6 +133,8 @@ pub(super) enum Issue {
 	/// No whole day, in the fields for one.
 	DateUnfinished,
 	ClosesFirst,
+	/// It has closed already, so nobody could earn its reward.
+	ClosesPassed,
 	WholeNumber,
 	Amount,
 	AmountTooLarge,
@@ -172,6 +174,7 @@ impl Issue {
 			Self::Date => l10n.editor_date_invalid(),
 			Self::DateUnfinished => l10n.editor_date_unfinished(),
 			Self::ClosesFirst => l10n.editor_closes_before_opens(),
+			Self::ClosesPassed => l10n.editor_closes_passed(),
 			Self::WholeNumber => l10n.editor_whole_number_invalid(),
 			Self::Amount => l10n.editor_reward_amount_invalid(),
 			Self::AmountTooLarge => l10n.editor_reward_amount_too_large(),
@@ -254,6 +257,7 @@ pub(super) fn refused(code: &str, sent: Option<&DraftSchedule>) -> Vec<Problem> 
 		"appUnavailable" => (Spot::Proof(ProofKind::App, Part::App), Issue::App),
 		"rewardsUnavailable" => (Spot::Amount, Issue::NoRewards),
 		"rewardEndsBeforeOpening" => (Spot::Ends, Issue::EndsBeforeOpening),
+		"rewardAfterClosing" => (Spot::Closes, Issue::ClosesPassed),
 		// It doesn't say which, so ask about every date that was sent.
 		"invalidScheduleDate" => {
 			return sent.map_or_else(Vec::new, |terms| {
@@ -474,6 +478,8 @@ impl Problems {
 
 #[cfg(test)]
 pub(super) mod tests {
+	use std::time::Duration;
+
 	use leptoskit::native::{Invalid, NativeKind, Role};
 	use leptoskit::query::use_query_client;
 	use leptoskit::rpc::client::query_scope;
@@ -502,6 +508,8 @@ pub(super) mod tests {
 	const DATE: &str = "That isn't a date we can read. Use YYYY-MM-DD, and HH:MM for the time.";
 	const ORDER: &str = "It has to close after it opens.";
 	pub(in crate::editor) const NO_TIME: &str = "People need at least an hour to earn this once it opens. Choose a later end, or an earlier opening.";
+	pub(in crate::editor) const PASSED: &str =
+		"This date has passed, so nobody could earn the reward. Choose a later one.";
 	const INCOMPLETE: &str = "Enter an amount and the number of payouts to see the total.";
 
 	/// A draft with nothing left to fix.
@@ -786,6 +794,134 @@ pub(super) mod tests {
 		assert_eq!(times_sent::<SaveAction>(), 0);
 	}
 
+	/// Whether the button that funds the reward can be pressed.
+	fn can_fund(screen: &Screen) -> bool {
+		let fund = crate::partner_test::button(L10n::new(&[]).hub_fund());
+		let fund = screen.ui.find(&fund).unwrap();
+		fund.props.enabled.unwrap_or(true)
+	}
+
+	#[test]
+	fn a_reward_is_not_saved_funded_or_published_once_the_action_has_closed() {
+		let l10n = L10n::new(&[]);
+		let now = dates::at(dates::NOW);
+		set_clock(now.timestamp_millis());
+		let mut sent = 0;
+		for (closes, open) in [
+			(now + Duration::from_secs(20 * 60), true),
+			(now + Duration::from_millis(1), true),
+			(now, false),
+			(now - Duration::from_secs(86_400), false),
+		] {
+			let mut screen = Screen::editing(paying(None, Some(&closes.to_rfc3339())));
+			let refused = (!open).then_some(PASSED);
+			assert_eq!(can_fund(&screen), open, "{closes}");
+			// The page says why before anything is pressed.
+			let why = [
+				l10n.editor_reward_closed(),
+				l10n.editor_save_before_funding(),
+			];
+			let why = why.map(|why| screen.shows(why));
+			assert_eq!(why, [usize::from(!open), 0], "{closes}");
+			for name in [PUBLISH, SAVE] {
+				screen.press(name);
+				assert_eq!(wrong(&screen, CLOSES).as_deref(), refused, "{closes}");
+				assert_eq!(wrong(&screen, ENDS), None, "{closes}");
+				let fix = refused.map(|_| "One thing to fix: Closes.");
+				assert_eq!(summary(&screen).as_deref(), fix, "{closes}");
+			}
+			screen.settle();
+			sent += usize::from(open);
+			assert_eq!(times_sent::<SaveAction>(), sent, "{closes}");
+			if !open {
+				enter(&mut screen, CLOSES, "2027-02-01");
+				assert_eq!(summary(&screen), None);
+				screen.press(SAVE);
+				screen.settle();
+				sent += 1;
+				assert_eq!(times_sent::<SaveAction>(), sent, "{closes}");
+			}
+		}
+		assert_eq!(times_sent::<PublishAction>(), 0);
+
+		// Whether an action that pays nothing has closed is up to its creator.
+		let mut free = paying(None, Some("2020-01-01T00:00:00+00:00"));
+		free.reward_amount.clear();
+		free.schedule.as_mut().unwrap().expires_at = None;
+		let mut screen = Screen::editing(free);
+		screen.press(SAVE);
+		screen.settle();
+		assert_eq!(times_sent::<SaveAction>(), sent + 1);
+		screen.press(PUBLISH);
+		assert_eq!(screen.buttons(&["Publish now"]), [1]);
+	}
+
+	#[test]
+	fn a_form_that_stays_open_notices_that_the_action_has_closed() {
+		let l10n = L10n::new(&[]);
+		let now = dates::at(dates::NOW);
+		let closes = now + Duration::from_secs(60);
+		let draft = paying(None, Some(&closes.to_rfc3339()));
+		for name in [SAVE, PUBLISH, l10n.hub_fund()] {
+			set_clock(now.timestamp_millis());
+			let mut screen = Screen::editing(draft.clone());
+			screen.settle();
+			// Nothing redraws the page when the minute is over.
+			set_clock(closes.timestamp_millis());
+			assert!(can_fund(&screen));
+			screen.press(name);
+			assert_eq!(wrong(&screen, CLOSES).as_deref(), Some(PASSED), "{name}");
+			assert!(!can_fund(&screen), "{name}");
+			screen.settle();
+			assert!(crate::wallet::FUNDING.take().is_none());
+
+			// Its creator typed nothing, so a version from elsewhere still comes in.
+			let mut newer = draft.clone();
+			newer.revision = Some(2);
+			"Film the river".clone_into(&mut newer.title);
+			newer.schedule.as_mut().unwrap().closes_at = None;
+			screen.later(newer);
+			assert_eq!(screen.title(), "Film the river", "{name}");
+			assert_eq!(summary(&screen), None, "{name}");
+		}
+		assert_eq!(times_sent::<SaveAction>(), 0);
+	}
+
+	#[test]
+	fn a_closing_date_that_is_wrong_in_two_ways_is_one_thing_to_fix() {
+		const YESTERDAY: &str = "2026-12-25T09:30:00+00:00";
+		let now = dates::at(dates::NOW);
+		set_clock(now.timestamp_millis());
+		for (opens, ends, wrongs) in [
+			// It also closes before it opens, which is said first here and on the
+			// server.
+			(Some("2027-03-01T00:00:00+00:00"), None, [Some(ORDER), None]),
+			// The payouts end when it closes, so they get their date from there.
+			(None, Some(YESTERDAY), [Some(PASSED), None]),
+			(
+				Some("2027-03-01T00:00:00+00:00"),
+				Some(YESTERDAY),
+				[Some(ORDER), None],
+			),
+			// An end of their own is another date to change.
+			(
+				None,
+				Some("2026-12-24T09:30:00+00:00"),
+				[Some(PASSED), Some("Give it at least an hour.")],
+			),
+		] {
+			let mut draft = paying(opens, Some(YESTERDAY));
+			if let Some(ends) = ends {
+				draft.schedule.as_mut().unwrap().expires_at = Some(ends.into());
+			}
+			let mut screen = Screen::editing(draft);
+			screen.press(SAVE);
+			let said = [CLOSES, ENDS].map(|date| wrong(&screen, date));
+			assert_eq!(said.each_ref().map(Option::as_deref), wrongs, "{ends:?}");
+		}
+		assert_eq!(times_sent::<SaveAction>(), 0);
+	}
+
 	/// A template has no dates, and a new reward ends in a month.
 	#[test]
 	fn a_template_cannot_bring_in_a_reward_that_nobody_has_time_to_earn() {
@@ -897,6 +1033,7 @@ pub(super) mod tests {
 				"Rewards aren't available on this server yet.",
 			),
 			("rewardEndsBeforeOpening", &[ENDS], NO_TIME),
+			("rewardAfterClosing", &[CLOSES], PASSED),
 		] {
 			refuse(&mut screen, code, Some(&sent));
 			for label in [
