@@ -6,14 +6,14 @@ use leptoskit::prelude::{
 	Element, Fragment, Get, GetUntracked, RwSignal, Set, View, remember_keyed,
 };
 use leptoskit::query::QueryClient;
-use leptoskit::reactive::Executor;
+use leptoskit::reactive::{Executor, use_context};
 use leptoskit::rpc::client::query_scope;
 
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
 use crate::model::{DraftFunding, DraftInput, DraftStatus};
 use crate::ops::{GetAction, GetDraft, ListMyActions};
-use crate::state::remember;
+use crate::state::{Store, remember};
 use crate::theme;
 
 /// The form as it was last saved. Publishing makes that version live, so
@@ -71,6 +71,14 @@ pub(super) fn new_action_key() -> String {
 		form + 1
 	});
 	format!("editor.new.{}", form.get())
+}
+
+/// The key of the form for the creator's own action `id`. A draft stays in the
+/// form it was made in, with everything typed there since it was saved.
+pub(super) fn own_action_key(id: &str) -> String {
+	use_context::<Store>()
+		.and_then(|store| store.form_holding(id))
+		.unwrap_or_else(|| format!("editor.{id}"))
 }
 
 /// The id that a new form chooses once for the draft it will make. It goes
@@ -231,7 +239,7 @@ pub(super) mod tests {
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	use super::*;
-	use crate::model::{DraftSaved, DraftSchedule, ProofKind, ProofRule};
+	use crate::model::{DraftRow, DraftSaved, DraftSchedule, ProofKind, ProofRule, PublishOutcome};
 	use crate::ops::{PauseAction, PublishAction, SaveAction};
 	use crate::partner_test::button;
 	use crate::test_runtime::{install, settle};
@@ -375,17 +383,55 @@ pub(super) mod tests {
 		}
 
 		pub fn answer(&mut self, draft: DraftInput) {
+			let action_id = draft.id.clone().expect("a stored action");
 			self.owner.with(|| {
 				use_query_client().set_query_data(
 					&query_scope::<GetDraft>(),
-					GetDraft {
-						action_id: "river".into(),
-					}
-					.into(),
+					GetDraft { action_id }.into(),
 					draft,
 				);
 			});
 			self.ui.pump();
+		}
+
+		/// Opens the action `id` the way its creator does, in the list.
+		pub fn open_from_list(&mut self, id: &str, status: DraftStatus) {
+			let row = DraftRow {
+				id: id.into(),
+				title: "Photograph the river".into(),
+				rewarded: false,
+				funded: false,
+				has_escrow: false,
+				live: !status.is_draft(),
+				paused: false,
+				availability: None,
+				opens_at_unix: None,
+				uptake: None,
+			};
+			self.owner.with(|| {
+				use_query_client().set_query_data(
+					&query_scope::<ListMyActions>(),
+					ListMyActions {}.into(),
+					vec![row],
+				);
+			});
+			self.navigation.navigate(Route::Create);
+			self.ui.pump();
+			self.press(if status.is_draft() { "Edit" } else { "Details" });
+			let editor = EditAction { action: id.into() };
+			assert_eq!(self.navigation.current(), editor.into());
+		}
+
+		/// Publishes the draft on the screen, which has no reward.
+		pub fn publish(&mut self) {
+			server_answers::<PublishAction>(Ok(PublishOutcome {
+				published: true,
+				rewarded: false,
+				funded: false,
+			}));
+			self.press(PUBLISH);
+			self.press("Publish now");
+			self.settle();
 		}
 
 		pub fn press(&mut self, name: &str) {
@@ -778,6 +824,65 @@ pub(super) mod tests {
 			(edit.draft.id.as_deref(), edit.new_id),
 			(Some("river"), None)
 		);
+	}
+
+	/// `/actions/new` keeps its address, and the list only knows the draft.
+	#[test]
+	fn a_new_draft_opened_from_the_list_has_what_was_typed_since_it_was_saved() {
+		let l10n = L10n::new(&[]);
+		let starters = [l10n.editor_prompt_label(), l10n.editor_templates_heading()];
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.settle();
+		screen.later(rewarded(DraftFunding::Editable));
+		screen.type_title("Film the river");
+
+		screen.open_from_list("river", DraftStatus::Draft);
+		assert_eq!(screen.title(), "Film the river");
+		assert_eq!([screen.shows("Edit action"), screen.shows(SAVED)], [1, 0]);
+		assert_eq!(screen.buttons(&starters), [0, 0]);
+		save(&mut screen, 2);
+		screen.settle();
+		let edit = sent::<SaveAction>();
+		assert_eq!(edit.draft.title, "Film the river");
+		assert_eq!(
+			(edit.draft.id.as_deref(), edit.draft.revision, edit.new_id),
+			(Some("river"), Some(1), None)
+		);
+		assert_eq!(screen.shows(SAVED), 1);
+	}
+
+	#[test]
+	fn a_new_draft_published_from_the_list_uses_its_form_up() {
+		let mut screen = new_form();
+		let amount = L10n::new(&[]).editor_reward_amount_label();
+		let amount = Finder::aria_role(Role::TextBox, amount);
+		screen.ui.enter_text(&amount, "").unwrap();
+		save(&mut screen, 1);
+		screen.settle();
+		screen.later(action(DraftStatus::Draft));
+		screen.open_from_list("river", DraftStatus::Draft);
+		screen.publish();
+		assert_eq!(screen.shows("Photograph the river is live."), 1);
+
+		screen.navigation.navigate(Route::NewAction);
+		screen.ui.pump();
+		assert_eq!(screen.title(), "");
+		assert_eq!(screen.buttons(&[SAVE, VIEW]), [1, 0]);
+	}
+
+	/// The list can know a draft before the form that made it does.
+	#[test]
+	fn a_first_save_answered_late_leaves_the_open_draft_alone() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.answer(rewarded(DraftFunding::Editable));
+		screen.open_from_list("river", DraftStatus::Draft);
+		screen.type_title("Film the river");
+		screen.settle();
+		assert_eq!(screen.title(), "Film the river");
+		screen.open_from_list("river", DraftStatus::Draft);
+		assert_eq!(screen.title(), "Film the river");
 	}
 
 	#[test]

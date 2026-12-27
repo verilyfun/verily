@@ -120,7 +120,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let l10n = use_l10n();
 	let key = match &start {
 		Start::Blank => status::new_action_key(),
-		Start::Own(id) => format!("editor.{id}"),
+		Start::Own(id) => status::own_action_key(id),
 		Start::Copy(id) => copy::key(id),
 	};
 	let (own, copy_of) = match start {

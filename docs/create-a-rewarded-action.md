@@ -433,9 +433,10 @@ people looked at the page, or why proof was rejected.
 
 You can't edit a published action. Pause it and post a better one: open it from
 **Create** with **Details** and select **Make a copy**. That fills in a new
-action with everything but the dates. Nothing is saved until you save it, and it
-needs a reward of its own. [End the reward early](#end-the-reward-early) if the
-first one has money left.
+action with everything the form shows except the dates. A copy that an App
+confirms gets a [key of its own](#set-up-your-app). Nothing is saved until you
+save it, and it needs a reward of its own.
+[End the reward early](#end-the-reward-early) if the first one has money left.
 
 To run an action again once it has ended or is full, select **Make a copy** on
 it in **Create**.

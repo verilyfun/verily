@@ -55,7 +55,7 @@ mod tests {
 	use crate::editor::problems::tests::{ready, river_club};
 	use crate::editor::schedule::dates::tests::{NOW, at};
 	use crate::editor::status::tests::{
-		PUBLISH, SAVE, Screen, VIEW, action, sent, server_answers, times_sent,
+		CHANGED, LOAD, NEWER, PUBLISH, SAVE, Screen, VIEW, action, sent, server_answers, times_sent,
 	};
 	use crate::l10n::L10n;
 	use crate::model::{
@@ -461,6 +461,114 @@ mod tests {
 		assert_eq!((second.draft.id, second.draft.revision), (None, None));
 		assert!(first.new_id.is_some() && second.new_id.is_some());
 		assert_ne!(first.new_id, second.new_id);
+	}
+
+	/// A copy of the river that was saved as "Film the river", under `lake`.
+	fn saved_copy() -> Screen {
+		let mut screen = copying(published(DraftStatus::Live));
+		screen.type_title("Film the river");
+		save_as(&mut screen, "lake");
+		screen.later(stored(1, "Film the river", DraftStatus::Draft));
+		screen
+	}
+
+	/// What the server has of that copy, or of a later version.
+	fn stored(revision: i64, title: &str, status: DraftStatus) -> DraftInput {
+		DraftInput {
+			id: Some("lake".into()),
+			revision: Some(revision),
+			title: title.into(),
+			..published(status)
+		}
+	}
+
+	/// The copy keeps its address, and the list only knows the draft.
+	#[test]
+	fn a_saved_copy_opened_from_the_list_has_what_was_typed_since() {
+		let mut screen = saved_copy();
+		screen.type_title("Film the river twice");
+
+		screen.open_from_list("lake", DraftStatus::Draft);
+		assert_eq!(screen.title(), "Film the river twice");
+		let says = [OF_THE_RIVER, "Edit action", "Draft saved."];
+		assert_eq!(says.map(|text| screen.shows(text)), [0, 1, 0]);
+		assert_eq!(screen.buttons(&[SAVE, PUBLISH, COPY]), [1, 1, 0]);
+		let save = save_as(&mut screen, "lake");
+		assert_eq!(save.draft.title, "Film the river twice");
+		assert_eq!(
+			(save.draft.id.as_deref(), save.draft.revision, save.new_id),
+			(Some("lake"), Some(1), None)
+		);
+	}
+
+	#[test]
+	fn a_saved_copy_that_was_changed_elsewhere_keeps_only_unsaved_edits() {
+		let noon = "Film the river at noon";
+		let open = |typed: Option<&str>, later: DraftInput| {
+			let mut screen = saved_copy();
+			if let Some(typed) = typed {
+				screen.type_title(typed);
+			}
+			go(&mut screen, Route::Create);
+			let status = later.status;
+			screen.later(later);
+			screen.open_from_list("lake", status);
+			screen
+		};
+		// Nothing was typed, so there is nothing to keep.
+		let screen = open(None, stored(2, noon, DraftStatus::Draft));
+		assert_eq!(screen.title(), noon);
+		assert_eq!([screen.shows(NEWER), screen.shows(CHANGED)], [1, 0]);
+
+		let typed = "Film the river twice";
+		let mut screen = open(Some(typed), stored(2, noon, DraftStatus::Draft));
+		assert_eq!(screen.title(), typed);
+		server_answers::<SaveAction>(Err(FnError::Server("revisionConflict".into())));
+		screen.press(SAVE);
+		screen.settle();
+		assert_eq!(sent::<SaveAction>().draft.revision, Some(1));
+		assert_eq!(screen.title(), typed);
+		assert_eq!(screen.buttons(&[SAVE, LOAD]), [0, 1]);
+		screen.press(LOAD);
+		screen.later(stored(2, noon, DraftStatus::Draft));
+		assert_eq!(screen.title(), noon);
+		assert_eq!(save_as(&mut screen, "lake").draft.revision, Some(2));
+
+		// It's published by now, so no save can succeed.
+		let screen = open(Some(typed), stored(2, noon, DraftStatus::Live));
+		assert_eq!(screen.title(), typed);
+		assert_eq!(screen.shows(CHANGED), 1);
+		assert_eq!(screen.buttons(&[SAVE, LOAD]), [0, 1]);
+	}
+
+	#[test]
+	fn a_copy_published_from_the_list_opens_as_published_and_the_next_is_another() {
+		let mut screen = saved_copy();
+		screen.open_from_list("lake", DraftStatus::Draft);
+		screen.publish();
+		assert_eq!(sent::<PublishAction>().action_id, "lake");
+
+		screen.open_from_list("lake", DraftStatus::Live);
+		assert_eq!(screen.shows("Film the river is live."), 1);
+		assert_eq!(screen.buttons(&[SAVE, PUBLISH, VIEW, COPY]), [0, 0, 1, 1]);
+		// So does the address that the copy was made at.
+		go(&mut screen, copy_of("river"));
+		assert_eq!(screen.shows("Film the river is live."), 1);
+		assert_eq!(screen.buttons(&[SAVE, PUBLISH]), [0, 0]);
+
+		go(
+			&mut screen,
+			EditAction {
+				action: "river".into(),
+			},
+		);
+		screen.later(published(DraftStatus::Live));
+		screen.press(COPY);
+		screen.settle();
+		assert_eq!(screen.title(), "Photograph the river");
+		assert_eq!(screen.shows(OF_THE_RIVER), 1);
+		let next = save_as(&mut screen, "pond");
+		assert_eq!((next.draft.id, next.draft.revision), (None, None));
 	}
 
 	#[test]
