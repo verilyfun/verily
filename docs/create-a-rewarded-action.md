@@ -485,9 +485,10 @@ the last two weeks also until when its photo, video, or recording stays.
 You can only overturn a judgment about what a photo, video, or recording shows.
 You can't overturn a check-in from outside the radius, a failed check of the
 phone itself, proof that was used before, or an App's decision. You can't accept
-an attempt in which two proofs were rejected either. In these cases **Accept**
-is turned off, and the app says "You can't accept this one. You can reject it
-and explain why, but then nobody else can accept it either."
+an attempt in which two proofs were rejected either, or one whose photo, video,
+or recording is deleted. In these cases **Accept** is turned off, and the app
+says "You can't accept this one. You can reject it and explain why, but then
+nobody else can accept it either."
 
 For larger rewards only Verily's reviewers can accept. While one of them still
 can, the app says "Only Verily's reviewers can accept this one. If it looks

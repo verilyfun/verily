@@ -394,8 +394,9 @@ async fn count_left_to_reviewers(
 }
 
 /// Whether `resolve_appeal` is known to refuse to accept this appeal, by the
-/// checks it makes first. The stored original isn't looked at, because storage
-/// can be out of reach for a moment, and settling the attempt can still refuse.
+/// checks it makes first, and because the refused recording is deleted. Storage
+/// itself isn't asked, because it can be out of reach for a moment, and settling
+/// the attempt can still refuse.
 async fn is_accept_blocked(
 	connection: &impl Read,
 	backend: &Backend,
@@ -408,7 +409,7 @@ async fn is_accept_blocked(
 		proofs.rejection(attempt, backend, true)
 	};
 	match accepted.await {
-		Ok(_) => Ok(false),
+		Ok(refused) => Ok(refused.is_deleted()),
 		Err(error) if is_known_refusal(&error) => Ok(true),
 		// Rejecting it would be refused as well.
 		Err(error) if error.message() == "notRejected" => Ok(false),

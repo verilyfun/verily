@@ -2613,6 +2613,38 @@ async fn a_creator_is_not_sent_to_a_reviewer_once_the_recording_is_deleted() {
 }
 
 #[tokio::test]
+async fn nobody_is_offered_to_accept_an_appeal_once_its_recording_is_deleted() {
+	// The reward is small, so the creator could accept it too.
+	let world = world().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	let deciders = [&case.creator.identity, &case.reviewer.identity];
+	let mut last_moment = 0;
+	for who in deciders {
+		let item = case.listed(&world, who).await;
+		assert!(!item.accept_blocked);
+		last_moment = item.proof_until_unix.unwrap();
+	}
+	let after = chrono::DateTime::from_timestamp(last_moment + 1, 0).unwrap();
+	let deleted =
+		verily_backend::jobs::run_evidence_retention_sweep_at(&world.db, &world.backend, after)
+			.await
+			.unwrap();
+	assert_eq!(deleted, 1);
+	for who in deciders {
+		// It still counts as waiting for their answer.
+		let item = case.listed(&world, who).await;
+		assert!(item.accept_blocked && !item.reviewer_can_accept);
+		assert_conflict(
+			world.call(who, case.resolve(true)).await,
+			"reviewMediaUnavailable",
+		);
+	}
+	case.assert_open(&world).await;
+	world.call(deciders[0], case.resolve(false)).await.unwrap();
+	assert_eq!(waiting(&world, deciders[0]).await, 0);
+}
+
+#[tokio::test]
 async fn every_appeal_is_counted_and_can_be_reached() {
 	more_appeals_than_one_answer_lists(&world_of_large_rewards().await).await;
 }
