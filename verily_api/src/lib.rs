@@ -1721,6 +1721,20 @@ pub struct ModerationAuditItem {
 	pub created_at_unix: i64,
 }
 
+/// What an App's signing secret can do now, and so what its owner can do about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SigningSecretState {
+	/// It signs calls, and its owner can rotate it.
+	Signs,
+	/// The App never had one, and its owner can issue the first.
+	NotIssued,
+	/// Nothing can sign for the App now, and its owner can't change that. A
+	/// state that this build of the app doesn't know offers nothing either.
+	#[serde(other)]
+	Unavailable,
+}
+
 /// Partner integration app owned by a creator.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct VerilyAppRow {
@@ -1728,10 +1742,14 @@ pub struct VerilyAppRow {
 	pub name: String,
 	pub slug: String,
 	pub webhook_url: Option<String>,
-	/// Whether it has a secret to sign calls with, so its webhook can be
-	/// tested. An older server doesn't say, and can't test one.
+	/// Whether it has a secret, even one that can't sign now. Only an app from
+	/// before [`Self::signing_secret_state`] goes by this. An older server
+	/// doesn't say, and can't test a webhook.
 	#[serde(default)]
 	pub webhook_signed: bool,
+	/// What that secret can do. An older server doesn't say.
+	#[serde(default)]
+	pub signing_secret_state: Option<SigningSecretState>,
 	/// The version of that secret. Each rotation adds one, and a secret from
 	/// before there were versions is zero. An older server doesn't say.
 	#[serde(default)]
@@ -1999,12 +2017,28 @@ mod tests {
 		.unwrap();
 		// That server can't send a test, so nothing offers one.
 		assert!(!app.webhook_signed);
+		assert_eq!(app.signing_secret_state, None);
 		let call: VerilyAppDeliveryRow = serde_json::from_value(serde_json::json!({
 			"id":"one", "event_type":"attempt.verified", "status":"failed", "attempts":12,
 			"last_status_code":null
 		}))
 		.unwrap();
 		assert_eq!(call.failure, None);
+	}
+
+	#[test]
+	fn a_secret_in_a_newer_state_offers_nothing() {
+		for (sent, read) in [
+			("signs", SigningSecretState::Signs),
+			("not_issued", SigningSecretState::NotIssued),
+			("unavailable", SigningSecretState::Unavailable),
+			("a_state_of_tomorrow", SigningSecretState::Unavailable),
+		] {
+			let state: SigningSecretState = serde_json::from_value(sent.into()).unwrap();
+			assert_eq!(state, read, "{sent}");
+		}
+		let sent = serde_json::to_value(SigningSecretState::Unavailable).unwrap();
+		assert_eq!(sent, "unavailable");
 	}
 
 	#[test]

@@ -1067,6 +1067,7 @@ pub(super) mod tests {
 			webhook_url: None,
 			webhook_signed: true,
 			signing_secret_version: None,
+			signing_secret_state: None,
 			previous_secret_until_unix: None,
 			active: true,
 			key_prefix: String::new(),

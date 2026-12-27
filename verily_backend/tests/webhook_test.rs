@@ -18,6 +18,7 @@ use support::assert_not_found;
 use support::assert_unauthorized;
 use support::eventually;
 use support::world;
+use verily_api::SigningSecretState;
 use verily_api::VerilyAppDeliveryRow;
 use verily_app::ops::CreateApp;
 use verily_app::ops::ListAppDeliveries;
@@ -202,12 +203,15 @@ async fn only_the_owner_of_an_app_in_use_can_send_one() {
 #[tokio::test]
 async fn a_test_needs_an_address_and_a_secret() {
 	let scene = Scene::new().await;
-	let signed = async || {
+	let secret = async || {
 		let list = ListMyApps {};
 		let apps = scene.world.call(&scene.owner.identity, list).await.unwrap();
-		apps[0].webhook_signed
+		(
+			apps[0].webhook_signed,
+			apps[0].signing_secret_state.unwrap(),
+		)
 	};
-	assert!(signed().await);
+	assert_eq!(secret().await, (true, SigningSecretState::Signs));
 	scene.change(|app| app.webhook_url = None).await;
 	assert_conflict(scene.send().await, "webhookMissing");
 
@@ -218,7 +222,7 @@ async fn a_test_needs_an_address_and_a_secret() {
 			app.webhook_key_id = Some("b".repeat(64));
 		})
 		.await;
-	assert!(signed().await);
+	assert_eq!(secret().await, (true, SigningSecretState::Unavailable));
 	match scene.send().await {
 		Err(rpc::Error::Retry(code)) => assert_eq!(code, "webhooksUnavailable"),
 		other => panic!("{other:?}"),
@@ -230,7 +234,7 @@ async fn a_test_needs_an_address_and_a_secret() {
 			app.webhook_key_id = None;
 		})
 		.await;
-	assert!(!signed().await);
+	assert_eq!(secret().await, (false, SigningSecretState::NotIssued));
 	assert_conflict(scene.send().await, "webhookSecretMissing");
 	assert_eq!(scene.queued().await, 0);
 }
