@@ -168,7 +168,8 @@ pub(super) enum ActionState {
 	/// It has every verified completion it takes. It can't open again.
 	Full,
 	Completed,
-	/// Verily is reviewing it for safety, so only this person can see it.
+	/// Verily has hidden it for safety, during a review or for good. Only this
+	/// person can see it, and its page in Verily tells them why.
 	Held,
 }
 

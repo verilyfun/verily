@@ -159,9 +159,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Edit`
 	fn action_creator_edit(&self) -> &'static str;
-	/// Tells the creator beside Start that a safety review hides their action. Never says who reported it or why.
+	/// Tells the creator beside Start that their action is hidden for safety, during a review or for good. safetyState on the same page says which.
 	///
-	/// `We're reviewing this action for safety, so people can't see it right now.`
+	/// `We've hidden this action for safety, so nobody can start it.`
 	fn action_creator_held(&self) -> &'static str;
 	/// Creator panel: live status.
 	///
@@ -1795,9 +1795,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It works. Your server answered HTTP {code}.`
 	fn apps_test_delivered(&self, code: i64) -> String;
-	/// An App on a safety hold can't get a test event.
+	/// An App that is stopped for safety, during a review or for good, can't get a test event. The page behind hubAppealsOpen shows safetyState.
 	///
-	/// `We're reviewing this App for safety, so it gets no calls right now.`
+	/// `We've stopped this App for safety, so it gets no calls. To see why, open your appeals under Create.`
 	fn apps_test_held(&self) -> &'static str;
 	/// No result of a test event after about 30 seconds.
 	///
@@ -3715,9 +3715,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Before you publish`
 	fn editor_safety_heading(&self) -> &'static str;
-	/// Shown when publishing or resuming is refused while a person reviews the action.
+	/// Shown when publishing or resuming is refused for safety, during a review or for good. The action's page shows safetyState.
 	///
-	/// `We're reviewing this action for safety, so it can't go live right now.`
+	/// `We've hidden this action for safety, so it can't go live. Its page says why.`
 	fn editor_safety_hold(&self) -> &'static str;
 	/// Button that saves the action as a private draft.
 	///
@@ -4203,6 +4203,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Draft`
 	fn hub_status_draft(&self) -> &'static str;
+	/// Action status: hidden for safety, during a review or for good. safetyState on the action's page says which.
+	///
+	/// `We've hidden this action for safety. Its page says why.`
+	fn hub_status_held(&self) -> &'static str;
 	/// Action status: published and open to participants.
 	///
 	/// `Live`
@@ -6808,7 +6812,7 @@ impl Messages for En {
 		"Edit"
 	}
 	fn action_creator_held(&self) -> &'static str {
-		"We're reviewing this action for safety, so people can't see it right now."
+		"We've hidden this action for safety, so nobody can start it."
 	}
 	fn action_creator_live(&self) -> &'static str {
 		"It's live. This is what people see."
@@ -8117,7 +8121,7 @@ impl Messages for En {
 		format!("It works. Your server answered HTTP {code}.")
 	}
 	fn apps_test_held(&self) -> &'static str {
-		"We're reviewing this App for safety, so it gets no calls right now."
+		"We've stopped this App for safety, so it gets no calls. To see why, open your appeals under Create."
 	}
 	fn apps_test_late(&self) -> &'static str {
 		"This is taking longer than usual. Open this page again in a minute to see the answer under “Webhook calls”."
@@ -9651,7 +9655,7 @@ impl Messages for En {
 		"Before you publish"
 	}
 	fn editor_safety_hold(&self) -> &'static str {
-		"We're reviewing this action for safety, so it can't go live right now."
+		"We've hidden this action for safety, so it can't go live. Its page says why."
 	}
 	fn editor_save(&self) -> &'static str {
 		"Save draft"
@@ -10041,6 +10045,9 @@ impl Messages for En {
 	}
 	fn hub_status_draft(&self) -> &'static str {
 		"Draft"
+	}
+	fn hub_status_held(&self) -> &'static str {
+		"We've hidden this action for safety. Its page says why."
 	}
 	fn hub_status_live(&self) -> &'static str {
 		"Live"

@@ -1480,7 +1480,10 @@ async fn an_agent_edits_publishes_pauses_and_resumes_through_the_phone() {
 	world.app(&bob, report).await.unwrap();
 	let resume = json!({"action_id":action, "paused":false});
 	let refusal = world.refusal(&ada, "propose_pause", resume).await;
-	assert!(refusal.contains("on hold"), "{refusal}");
+	assert!(
+		refusal.contains("hidden this action for safety"),
+		"{refusal}"
+	);
 }
 
 /// Where an action stands, as both tools that read it have to say.

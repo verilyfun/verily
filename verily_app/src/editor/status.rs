@@ -451,7 +451,7 @@ pub(super) mod tests {
 
 	#[test]
 	fn a_safety_hold_is_not_repeated_once_the_action_has_moved_on() {
-		let held = "We're reviewing this action for safety, so it can't go live right now.";
+		let held = "We've hidden this action for safety, so it can't go live. Its page says why.";
 		let refused = || {
 			let mut screen = Screen::editing(action(DraftStatus::Paused));
 			screen.settle();
@@ -1441,7 +1441,7 @@ pub(super) mod tests {
 		);
 		assert_eq!(
 			says("safetyHold", false),
-			Some("We're reviewing this action for safety, so it can't go live right now.")
+			Some("We've hidden this action for safety, so it can't go live. Its page says why.")
 		);
 		assert_eq!(says("somethingElse", false), None);
 	}

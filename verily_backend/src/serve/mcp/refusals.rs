@@ -109,8 +109,9 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 				.to_owned()
 		}
 		"safetyHold" => {
-			"This action is on hold until a person at Verily has reviewed it. It can't be \
-			 published or resumed before that."
+			"Verily has hidden this action for safety, during a review or for good, so it can't be \
+			 published or resumed. Its page in Verily tells the person why, and whether they can \
+			 appeal."
 				.to_owned()
 		}
 		"actionNotPublished" => "Only a published action can be paused or resumed.".to_owned(),
