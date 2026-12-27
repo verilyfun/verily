@@ -217,8 +217,10 @@ pub async fn list_review_appeals(cx: &rpc::QueryCx) -> rpc::Result<Vec<AppealIte
 	for (appeal, attempt, title) in appeals {
 		let mut item = appeal_item(appeal, title, None);
 		item.accept_blocked = is_accept_blocked(cx.db(), backend, &attempt, reviewer).await?;
-		item.reviewer_can_accept =
-			item.accept_blocked && can_reviewer_accept(cx.db(), backend, &attempt).await?;
+		// For a reviewer, more than the role is in the way.
+		item.reviewer_can_accept = !reviewer
+			&& item.accept_blocked
+			&& can_reviewer_accept(cx.db(), backend, &attempt).await?;
 		items.push(item);
 	}
 	Ok(items)
@@ -326,6 +328,7 @@ async fn has_reviewer_besides(
 		vec![Value::Uuid(participant.uuid())],
 	)
 	.reads::<Reviewer>()
+	.reads::<AuthAccount>()
 	.reads::<AccountClosureRow>()
 	.fetch(connection)
 	.await
