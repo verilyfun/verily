@@ -254,6 +254,10 @@ fields appear, and the form shows the total as **You lock … in escrow**.
 | **Payouts end**                               | Proof that reaches Verily after this isn't paid                      | From an hour to a year away                      |
 | **Days until you can take back unused funds** | Time after the end for checks, appeals, and people who need a wallet | 3 to 30 days                                     |
 
+People need at least an hour to earn the reward once the action opens. If you
+chose a date under **Opens**, payouts have to end at least an hour after it. And
+the date under **Closes** can't have passed.
+
 **The total is the amount for one completion times the number of payouts.** You
 lock all of it before the action goes live. Participants can then see that the
 money exists, and nobody can be paid more than you planned. Your wallet also
@@ -304,6 +308,12 @@ has ended, so it goes live without one." A published action can't get a new
 reward, so to pay people, select **Cancel**, post a new action, and
 [take back the money](#take-back-whats-left) from the old one. If the reward
 ends while the question is open, Verily doesn't publish and tells you why.
+
+**Fund and publish before the action closes.** Once the date under **Closes** has
+passed, nobody could earn the reward. Until you fund it, choose a later date and
+save again. After that the date is fixed, and Verily doesn't publish the draft
+with its reward. [End the reward](#end-the-reward-early), take back the money,
+and post a new action.
 
 **If the draft changed somewhere else**, the app tells you. That happens when
 you edit it on another device, or when your App or an agent changes it. If you
@@ -814,12 +824,18 @@ The agent works in your server's code, or runs the calls itself. It follows
 [the table of steps](#run-an-action) and does the ones marked "Your server". It
 stops and asks you at step 2, if there's a reward, and at step 8.
 
-Read the `error` code when a call is refused. Four of them need a person:
+Read the `error` code when a call is refused. Six of them need a person:
 
 - `reward_not_funded`: the reward isn't in escrow yet. Fund it, then publish
   again.
 - `reward_ended`: the payouts ended before the action was published. Publish it
   in Verily without a reward, or post a new action.
+- `reward_ends_before_opening`: payouts end before people have an hour to earn
+  one. The agent can send an earlier `opensAt`, or you choose a later end in
+  Verily. Once the reward is funded, you can only end it and publish without it.
+- `reward_after_closing`: the action's closing date has passed. The agent can send
+  a later `closesAt`. Once the reward is funded, that date is fixed: end the
+  reward in Verily, and post a new action.
 - `revision_conflict`: the action changed since the agent last read it. The
   agent can read the new revision, but not the description or the reward. Look
   at them in Verily before you publish.

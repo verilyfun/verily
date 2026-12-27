@@ -375,7 +375,8 @@ pub async fn publish_action(
 	expected_revision: i64,
 ) -> Result<ActionOpportunity, RewardsError> {
 	let mut action = owned_action(connection, creator_id, action_id).await?;
-	match parse_action(&action.status) {
+	let status = parse_action(&action.status);
+	match status {
 		Some(ActionDefinitionStatus::Draft | ActionDefinitionStatus::Paused) => {}
 		// A retried request still carries the revision it read before the
 		// publish that succeeded. An older one saw other contents.
@@ -399,6 +400,16 @@ pub async fn publish_action(
 	}
 	ensure_can_go_live(connection, action.id).await?;
 	let now = Utc::now();
+	// A paused action resumes as it was published, and a reward that is over
+	// promises nothing.
+	if status == Some(ActionDefinitionStatus::Draft)
+		&& let Some(pool) = pool_for_action(connection, action.id).await?
+		&& parse_status(&pool.status) == Some(RewardPoolStatus::Funded)
+		&& now < pool.expires_at
+	{
+		ensure_not_closed(action.closes_at, now)?;
+		ensure_earnable(&action, &pool)?;
+	}
 	action.status = name(&ActionDefinitionStatus::Active);
 	action.published_at.get_or_insert(now);
 	action.revision += 1;
@@ -452,7 +463,10 @@ pub async fn prepare_funding(
 		None => escrow_snapshot(rewards, escrow).await?.unix_time,
 	};
 	let open_before = clock.saturating_add(OPEN_WINDOW_SECONDS);
+	// Payouts can end when the action closes, and then this is what's wrong.
+	ensure_not_closed(action.closes_at, Utc::now())?;
 	let terms = fundable_terms(rewards, &pool, creator, open_before)?;
+	ensure_earnable(&action, &pool)?;
 	let mint = rewards.mint_address();
 	let (Some(vault), Some(creator_token)) = (
 		chain::associated_token_address(escrow, mint),
@@ -2178,7 +2192,48 @@ fn validate_request(request: &CreateActionDefinitionRequest) -> Result<(), Rewar
 		));
 	}
 	if let Some(terms) = &request.reward {
-		validate_terms(terms, Utc::now())?;
+		let now = Utc::now();
+		// Before the reward's own end, which can be the closing date.
+		ensure_not_closed(request.closes_at, now)?;
+		validate_terms(terms, now)?;
+		let least = Duration::hours(RewardTermsDraft::MIN_HOURS_TO_EARN);
+		if request
+			.opens_at
+			.is_some_and(|opens_at| terms.expires_at.signed_duration_since(opens_at) < least)
+		{
+			return Err(RewardsError::Authoring(
+				ActionAuthoringProblem::RewardEndsBeforeOpening,
+			));
+		}
+	}
+	Ok(())
+}
+
+/// Refuses a reward that is over by the time its action opens, so that no money
+/// is locked for it and nobody is promised it.
+///
+/// Saving asks for more time than this. A reward that was saved under an earlier
+/// rule, and that somebody can still earn, is funded and published as it is.
+fn ensure_earnable(action: &ActionRow, pool: &RewardPoolRow) -> Result<(), RewardsError> {
+	if action
+		.opens_at
+		.is_some_and(|opens_at| pool.expires_at <= opens_at)
+	{
+		return Err(RewardsError::Authoring(
+			ActionAuthoringProblem::RewardEndsBeforeOpening,
+		));
+	}
+	Ok(())
+}
+
+/// Refuses a reward for an action that has closed by `now`, so that no money is
+/// locked for it and nobody is promised it. Any time before that is enough: an
+/// action can be open for a few minutes at an event.
+fn ensure_not_closed(closes_at: Option<Timestamp>, now: Timestamp) -> Result<(), RewardsError> {
+	if closes_at.is_some_and(|closes_at| closes_at <= now) {
+		return Err(RewardsError::Authoring(
+			ActionAuthoringProblem::RewardAfterClosing,
+		));
 	}
 	Ok(())
 }
@@ -2190,7 +2245,8 @@ fn validate_terms(terms: &RewardTermsDraft, now: Timestamp) -> Result<(), Reward
 		.zip(count)
 		.and_then(|(amount, count)| amount.checked_mul(u64::from(count)))
 		.is_some();
-	let lifetime_ok = terms.expires_at >= now + Duration::hours(1)
+	let lifetime_ok = terms.expires_at
+		>= now + Duration::hours(RewardTermsDraft::MIN_HOURS_TO_EARN)
 		&& terms.expires_at <= now + Duration::days(365);
 	if !budget_ok
 		|| terms.amount_per_payout < 1
@@ -2443,6 +2499,22 @@ mod tests {
 			chain_looked_at: None,
 			created_at: expires_at,
 			updated_at: expires_at,
+		}
+	}
+
+	#[test]
+	fn an_action_has_closed_at_its_closing_moment_and_not_before() {
+		let now = Utc::now();
+		let tick = Duration::microseconds(1);
+		assert!(ensure_not_closed(None, now).is_ok());
+		assert!(ensure_not_closed(Some(now + tick), now).is_ok());
+		for closes_at in [now, now - tick] {
+			assert!(matches!(
+				ensure_not_closed(Some(closes_at), now),
+				Err(RewardsError::Authoring(
+					ActionAuthoringProblem::RewardAfterClosing
+				))
+			));
 		}
 	}
 

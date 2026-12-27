@@ -239,6 +239,7 @@ pub(super) mod tests {
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	use super::*;
+	use crate::editor::problems::tests::{NO_TIME, PASSED};
 	use crate::model::{DraftRow, DraftSaved, DraftSchedule, ProofKind, ProofRule, PublishOutcome};
 	use crate::ops::{PauseAction, PublishAction, SaveAction};
 	use crate::partner_test::button;
@@ -1014,6 +1015,42 @@ pub(super) mod tests {
 		assert_eq!(screen.buttons(&[l10n.hub_fund()]), [0]);
 		screen.press(PUBLISH);
 		assert_eq!([screen.shows(WITH), screen.shows(WITHOUT)], [0, 1]);
+	}
+
+	/// Only a reward that was funded before the form checked this. Its dates are
+	/// fixed, so the page can't ask for others.
+	#[test]
+	fn a_funded_reward_that_nobody_can_earn_is_ended_before_the_action_goes_live() {
+		let mut screen = Screen::editing(rewarded(DraftFunding::Locked));
+		screen.settle();
+		screen.press(PUBLISH);
+		server_answers::<PublishAction>(Err(refused("rewardEndsBeforeOpening")));
+		screen.press("Publish now");
+		screen.settle();
+		let unpublished = "This wasn't published, because its reward ends before it opens and nobody could earn it. End the reward first, then publish without one.";
+		assert_eq!(screen.shows(unpublished), 1);
+		assert_eq!(screen.shows(NO_TIME), 0);
+		assert_eq!(screen.buttons(&["Publish now", PUBLISH]), [0, 1]);
+
+		screen.later(rewarded(DraftFunding::Ended));
+		screen.press(PUBLISH);
+		assert_eq!([screen.shows(WITH), screen.shows(WITHOUT)], [0, 1]);
+	}
+
+	/// It closed after it was funded, and that date is fixed as well. Ending the
+	/// reward can't open the action again, so the page asks for another one.
+	#[test]
+	fn a_funded_reward_whose_action_has_closed_is_ended_and_posted_anew() {
+		let mut screen = Screen::editing(rewarded(DraftFunding::Locked));
+		screen.settle();
+		screen.press(PUBLISH);
+		server_answers::<PublishAction>(Err(refused("rewardAfterClosing")));
+		screen.press("Publish now");
+		screen.settle();
+		let unpublished = "This wasn't published, because its closing date has passed and nobody could earn its reward. End the reward to take your money back, then post a new action with a later date.";
+		assert_eq!(screen.shows(unpublished), 1);
+		assert_eq!(screen.shows(PASSED), 0);
+		assert_eq!(screen.buttons(&["Publish now", PUBLISH]), [0, 1]);
 	}
 
 	/// Presses Fund on the saved draft, and hands back how its wallet answers.

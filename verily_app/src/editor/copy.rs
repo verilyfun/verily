@@ -52,8 +52,8 @@ mod tests {
 	use leptoskit::rpc::client::query_scope;
 	use leptoskit_testing::Finder;
 
-	use crate::editor::problems::tests::{ready, river_club};
-	use crate::editor::schedule::dates::tests::{NOW, at};
+	use crate::editor::problems::tests::{NO_TIME, ready, river_club};
+	use crate::editor::schedule::dates::tests::{NOW, at, enter as enter_date};
 	use crate::editor::status::tests::{
 		CHANGED, LOAD, NEWER, PUBLISH, SAVE, Screen, VIEW, action, sent, server_answers, times_sent,
 	};
@@ -229,6 +229,26 @@ mod tests {
 		assert_eq!(save.draft, expected);
 		assert_eq!(save.new_id.expect("an id of its own").len(), 36);
 		assert_eq!(times_sent::<SaveAction>(), 1);
+	}
+
+	/// The dates that make a reward impossible to earn stay with the original.
+	#[test]
+	fn a_copy_never_starts_with_a_reward_that_nobody_has_time_to_earn() {
+		set_clock(at(NOW).timestamp_millis());
+		let mut original = full();
+		original.schedule.as_mut().unwrap().opens_at = Some("2027-03-01T00:00:00+00:00".into());
+		let mut screen = copying(original);
+		// A new reward ends in a month.
+		enter_date(&mut screen, "Opens", "2027-03-01");
+		screen.press(SAVE);
+		assert_eq!(screen.shows(NO_TIME), 1);
+		screen.settle();
+		assert_nothing_sent();
+
+		screen.press(L10n::new(&[]).editor_opens_now());
+		assert_eq!(screen.shows(NO_TIME), 0);
+		let terms = save_as(&mut screen, "lake").draft.schedule.unwrap();
+		assert_eq!(terms.opens_at, None);
 	}
 
 	#[test]

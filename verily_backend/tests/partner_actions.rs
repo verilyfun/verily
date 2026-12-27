@@ -13,6 +13,7 @@ use std::task::Poll;
 
 use chrono::DateTime;
 use chrono::Duration;
+use chrono::SecondsFormat;
 use chrono::Utc;
 use futures_util::stream;
 use leptoskit_axum::axum::body::Body;
@@ -1105,6 +1106,110 @@ async fn a_reward_locks_its_draft_and_goes_live_only_once_funded() {
 	)
 	.await;
 	assert_eq!(live["status"], "active");
+}
+
+/// The reward is the creator's and the opening is the App's, so together they can
+/// leave nobody time to earn it.
+#[tokio::test]
+async fn an_app_cannot_open_an_action_too_late_to_earn_its_reward() {
+	const REFUSED: &str = "reward_ends_before_opening";
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	add_reward(&world, &owner, &id).await;
+	let terms = pool(&world, &owner, &id).await;
+	let end: DateTime<Utc> = terms["expiresAt"].as_str().unwrap().parse().unwrap();
+	let opening = |at: DateTime<Utc>| {
+		let mut body = sit_ups();
+		body["opensAt"] = json!(at.to_rfc3339());
+		body
+	};
+	let update = async |at| post(&world, &app, ACTIONS, &opening(at)).await;
+	for late in [end - Duration::minutes(59), end, end + Duration::days(30)] {
+		let message = refused(
+			update(late).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+			REFUSED,
+		)
+		.await;
+		assert!(message.contains("opensAt") && message.contains("creator"));
+		assert_eq!(pool(&world, &owner, &id).await, terms);
+		let row = stored(&world, &id).await;
+		assert_eq!((row.revision, row.opens_at), (2, None));
+	}
+	action(update(end - Duration::hours(1)).await, StatusCode::OK).await;
+	assert_eq!(pool(&world, &owner, &id).await, terms);
+
+	// It was funded before Verily refused such dates.
+	RewardPoolRow::update()
+		.set(|row| row.status, "funded".to_owned())
+		.run(&world.db.system("fund the draft's reward"))
+		.await
+		.unwrap();
+	let mut row = stored(&world, &id).await;
+	row.opens_at = Some(end);
+	row.save(&world.db).await.unwrap();
+	let answer = change(&world, &app, &id, "publish", 3).await;
+	refused(answer, StatusCode::UNPROCESSABLE_ENTITY, REFUSED).await;
+	assert_eq!(stored(&world, &id).await.status, "draft");
+}
+
+/// The closing date is the App's too, and a reward can't outlast it.
+#[tokio::test]
+async fn an_app_cannot_keep_a_reward_on_an_action_that_has_closed() {
+	const REFUSED: &str = "reward_after_closing";
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let closing = |at: DateTime<Utc>| {
+		let mut body = sit_ups();
+		body["closesAt"] = json!(at.to_rfc3339_opts(SecondsFormat::Micros, true));
+		body
+	};
+	let yesterday = Utc::now() - Duration::days(1);
+	// Until there is a reward, such an action promises nothing.
+	let id = id_of(&create(&world, &app, &closing(yesterday)).await);
+	action(
+		post(&world, &app, ACTIONS, &sit_ups()).await,
+		StatusCode::OK,
+	)
+	.await;
+	add_reward(&world, &owner, &id).await;
+	let terms = pool(&world, &owner, &id).await;
+	let update = async |at| post(&world, &app, ACTIONS, &closing(at)).await;
+	let before = stored(&world, &id).await.revision;
+	for passed in [Utc::now(), yesterday] {
+		let message = refused(
+			update(passed).await,
+			StatusCode::UNPROCESSABLE_ENTITY,
+			REFUSED,
+		)
+		.await;
+		assert!(message.contains("closesAt") && message.contains("creator"));
+		assert_eq!(pool(&world, &owner, &id).await, terms);
+		let row = stored(&world, &id).await;
+		assert_eq!((row.revision, row.closes_at), (before, None));
+	}
+	action(
+		update(Utc::now() + Duration::minutes(20)).await,
+		StatusCode::OK,
+	)
+	.await;
+	assert_eq!(pool(&world, &owner, &id).await, terms);
+
+	// It's funded in time, and closes before the App publishes it.
+	RewardPoolRow::update()
+		.set(|row| row.status, "funded".to_owned())
+		.run(&world.db.system("fund the draft's reward"))
+		.await
+		.unwrap();
+	let mut row = stored(&world, &id).await;
+	row.closes_at = Some(Utc::now());
+	row.save(&world.db).await.unwrap();
+	let answer = change(&world, &app, &id, "publish", before + 1).await;
+	refused(answer, StatusCode::UNPROCESSABLE_ENTITY, REFUSED).await;
+	assert_eq!(stored(&world, &id).await.status, "draft");
 }
 
 /// The App can't read the chain, and doesn't have to: it can update the draft

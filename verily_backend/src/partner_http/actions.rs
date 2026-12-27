@@ -213,6 +213,14 @@ impl From<rpc::Error> for Failure {
 				"reward_not_funded",
 				"This action's reward is not funded. Its creator funds it in the Verily app before it can go live.",
 			),
+			"rewardEndsBeforeOpening" => unprocessable(
+				"reward_ends_before_opening",
+				"This draft's reward has to end at least an hour after the action opens. Send an earlier opensAt, or ask its creator to change or end the reward in the Verily app.",
+			),
+			"rewardAfterClosing" => unprocessable(
+				"reward_after_closing",
+				"This action has already closed, so nobody can earn its reward. Send a later closesAt. Once the reward is funded that date is fixed: ask its creator to end the reward in the Verily app, and use a new actionKey.",
+			),
 			"rewardTermsLocked" => unprocessable(
 				"reward_terms_locked",
 				"Funding this draft's reward has started, so it can't be updated. If no money was locked, it unlocks by itself after a while, or sooner if its creator opens the draft in Verily a few minutes later. Otherwise publish it, or use a new actionKey.",

@@ -145,6 +145,9 @@ sees it. When it doesn't pass, `get_open_action` sets `text_withheld` and
 returns only the facts. Text that agents send is checked the same way before it
 is stored.
 
+From `verily:progress` up, `get_open_action` also says how often you have won an
+action's reward and how often you can. An agent that may only browse isn't told.
+
 ## How a confirmation is checked
 
 The server issues a fresh challenge when you open a request on your phone. It

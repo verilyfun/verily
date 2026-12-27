@@ -761,6 +761,398 @@ async fn an_expired_pool_is_not_offered_a_funding_transaction() {
 	assert!(draft.escrow_address.is_none());
 }
 
+fn no_time_to_earn<T: std::fmt::Debug>(result: Result<T, RewardsError>) {
+	assert!(
+		matches!(
+			result,
+			Err(RewardsError::Authoring(
+				ActionAuthoringProblem::RewardEndsBeforeOpening
+			))
+		),
+		"{result:?}"
+	);
+}
+
+fn already_closed<T: std::fmt::Debug>(result: Result<T, RewardsError>) {
+	assert!(
+		matches!(
+			result,
+			Err(RewardsError::Authoring(
+				ActionAuthoringProblem::RewardAfterClosing
+			))
+		),
+		"{result:?}"
+	);
+}
+
+fn terms_locked<T: std::fmt::Debug>(result: Result<T, RewardsError>) {
+	assert!(
+		matches!(
+			result,
+			Err(RewardsError::Authoring(
+				ActionAuthoringProblem::RewardTermsLocked
+			))
+		),
+		"{result:?}"
+	);
+}
+
+/// The reward of [`request`] ends on a whole second, as an app sends it.
+fn end_of(request: &mut CreateActionDefinitionRequest) -> Timestamp {
+	let terms = request.reward.as_mut().unwrap();
+	terms.expires_at = Timestamp::from_timestamp(terms.expires_at.timestamp(), 0).unwrap();
+	terms.expires_at
+}
+
+#[tokio::test]
+async fn a_reward_is_saved_only_with_an_hour_to_earn_it_once_its_action_opens() {
+	let hour = Duration::hours(1);
+	let tick = Duration::microseconds(1);
+	for recurrence in [ActionRecurrence::Once, ActionRecurrence::Daily] {
+		for (opens_before_end, saves) in [
+			(None, true),
+			(Some(Duration::days(400)), true),
+			(Some(hour), true),
+			(Some(hour - tick), false),
+			(Some(Duration::zero()), false),
+			(Some(-Duration::days(30)), false),
+		] {
+			let db = leptoskit_db::testing::sqlite().await;
+			let (rewards, creator) = (rewards(), Uuid::new_v4());
+			let mut wanted = request("opens");
+			wanted.recurrence = recurrence;
+			let end = end_of(&mut wanted);
+			let draft = create_action(&db, &rewards, creator, "Ada", &wanted)
+				.await
+				.unwrap();
+			let before = stored_rows(&db).await;
+
+			wanted.opens_at = opens_before_end.map(|before| end - before);
+			let edited =
+				save_action(&db, &rewards, creator, draft.id, draft.revision, &wanted).await;
+			let mut new = wanted.clone();
+			"another".clone_into(&mut new.action_key);
+			let created = create_action(&db, &rewards, creator, "Ada", &new).await;
+			if saves {
+				edited.unwrap();
+				created.unwrap();
+				continue;
+			}
+			no_time_to_earn(edited);
+			no_time_to_earn(created);
+			assert_eq!(stored_rows(&db).await, before, "{opens_before_end:?}");
+
+			// The dates are fine for an action that pays nothing.
+			new.reward = None;
+			create_action(&db, &rewards, creator, "Ada", &new)
+				.await
+				.unwrap();
+		}
+	}
+}
+
+/// Moves the opening of the only action, as a save under the earlier rule did.
+async fn open_at(db: &Db, opens_at: Timestamp) {
+	let mut action = ActionRow::query().one(db).await.unwrap();
+	action.opens_at = Some(opens_at);
+	action.save(db).await.unwrap();
+}
+
+#[tokio::test]
+async fn no_money_is_asked_for_a_reward_that_is_over_when_its_action_opens() {
+	let wallet = Address::from_bytes(CREATOR_WALLET);
+	for (opens_before_end, earnable) in [
+		(Duration::microseconds(1), true),
+		(Duration::zero(), false),
+		(-Duration::days(30), false),
+	] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let (rewards, creator) = (rewards(), Uuid::new_v4());
+		let mut wanted = request("late");
+		let end = end_of(&mut wanted);
+		let action = create_action(&db, &rewards, creator, "Ada", &wanted)
+			.await
+			.unwrap()
+			.id;
+		let payer = wallet.to_string();
+		let prepare = || prepare_funding(&db, &rewards, creator, action, &payer);
+		if earnable {
+			open_at(&db, end - opens_before_end).await;
+			prepare().await.unwrap();
+			continue;
+		}
+		open_at(&db, end - opens_before_end).await;
+		let before = stored_rows(&db).await;
+		no_time_to_earn(prepare().await);
+		assert_eq!(stored_rows(&db).await, before);
+
+		// A transaction from before that may have opened the escrow, and money
+		// that is there is never overlooked.
+		let mut row = ActionRow::query().one(&db).await.unwrap();
+		row.opens_at = None;
+		row.save(&db).await.unwrap();
+		prepare().await.unwrap();
+		open_at(&db, end - opens_before_end).await;
+		let pool = reward_pool(&db, creator, action).await.unwrap();
+		plant(&rewards, &pool, wallet);
+		assert_eq!(refusal(prepare().await), RewardProblem::EscrowExists);
+		let funded = confirm_funding(&db, &rewards, creator, action, "funding")
+			.await
+			.unwrap();
+		assert_eq!(funded.status, RewardPoolStatus::Funded);
+	}
+}
+
+#[tokio::test]
+async fn a_funded_reward_that_is_over_when_its_action_opens_never_goes_live_but_comes_back() {
+	for (opens_before_end, earnable) in [
+		(Duration::microseconds(1), true),
+		(Duration::zero(), false),
+		(-Duration::days(30), false),
+	] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let (rewards, pool) = payable(&db).await;
+		let end = pool.funded.expires_at;
+		open_at(&db, end - opens_before_end).await;
+		let revision = ActionRow::query().one(&db).await.unwrap().revision;
+		let publish = || publish_action(&db, &rewards, pool.creator, pool.action, revision);
+		if earnable {
+			publish().await.unwrap();
+			continue;
+		}
+		let before = stored_rows(&db).await;
+		no_time_to_earn(publish().await);
+		assert_eq!(stored_rows(&db).await, before);
+
+		let refund_after = end_reward(&db, &rewards, &pool).await;
+		let live = publish().await.unwrap();
+		assert_eq!(live.status, ActionDefinitionStatus::Active);
+		take_back(&db, &rewards, &pool, refund_after).await;
+	}
+}
+
+/// Its creator ends the reward, and gets everything back at the date returned.
+async fn end_reward(db: &Db, rewards: &Rewards, pool: &Payable) -> Timestamp {
+	let plan = end_early(db, rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	plant(
+		rewards,
+		&pool.ended_on_chain(plan.expires_at),
+		Address::from_bytes(CREATOR_WALLET),
+	);
+	plan.refund_after
+}
+
+async fn take_back(db: &Db, rewards: &Rewards, pool: &Payable, refund_after: Timestamp) {
+	chain(rewards).set_time(refund_after.timestamp());
+	prepare_close(db, rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	pool.close_on_chain(rewards);
+	confirm_close(db, rewards, pool.creator, pool.action)
+		.await
+		.unwrap();
+	let closed = reward_pool(db, pool.creator, pool.action).await.unwrap();
+	assert_eq!(closed.status, RewardPoolStatus::Closed);
+}
+
+/// The rule is for a draft that would promise the reward. What is live already
+/// stays as it is, and a reward whose date has passed promises nothing.
+#[tokio::test]
+async fn an_action_that_went_live_before_is_not_held_to_its_opening() {
+	for status in ["active", "paused"] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let (rewards, pool) = payable(&db).await;
+		open_at(&db, pool.funded.expires_at + Duration::days(30)).await;
+		force_status(&db, status).await;
+		let revision = ActionRow::query().one(&db).await.unwrap().revision;
+		let live = publish_action(&db, &rewards, pool.creator, pool.action, revision)
+			.await
+			.unwrap();
+		assert_eq!(live.status, ActionDefinitionStatus::Active, "{status}");
+		end_early(&db, &rewards, pool.creator, pool.action)
+			.await
+			.unwrap();
+	}
+
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	pool.change(&db, |row| row.expires_at = Utc::now()).await;
+	open_at(&db, Utc::now() + Duration::days(30)).await;
+	let revision = ActionRow::query().one(&db).await.unwrap().revision;
+	publish_action(&db, &rewards, pool.creator, pool.action, revision)
+		.await
+		.unwrap();
+}
+
+#[tokio::test]
+async fn a_reward_is_saved_only_for_an_action_that_has_not_closed() {
+	let now = Utc::now();
+	for (closes_at, saves) in [
+		(None, true),
+		(Some(now + Duration::minutes(20)), true),
+		(Some(now), false),
+		(Some(now - Duration::days(1)), false),
+	] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let (rewards, creator) = (rewards(), Uuid::new_v4());
+		let mut wanted = request("closes");
+		let draft = create_action(&db, &rewards, creator, "Ada", &wanted)
+			.await
+			.unwrap();
+		let before = stored_rows(&db).await;
+
+		wanted.closes_at = closes_at;
+		let edit = |wanted: CreateActionDefinitionRequest| {
+			let (db, rewards) = (&db, &rewards);
+			async move { save_action(db, rewards, creator, draft.id, draft.revision, &wanted).await }
+		};
+		let mut new = wanted.clone();
+		"another".clone_into(&mut new.action_key);
+		if saves {
+			edit(wanted).await.unwrap();
+			create_action(&db, &rewards, creator, "Ada", &new)
+				.await
+				.unwrap();
+			continue;
+		}
+		already_closed(edit(wanted.clone()).await);
+		already_closed(create_action(&db, &rewards, creator, "Ada", &new).await);
+		// Payouts that end with the action have ended too, and only the closing
+		// date can put both right.
+		wanted.reward.as_mut().unwrap().expires_at = closes_at.unwrap();
+		already_closed(edit(wanted).await);
+		assert_eq!(stored_rows(&db).await, before, "{closes_at:?}");
+
+		// An action that pays nothing can have closed.
+		new.reward = None;
+		create_action(&db, &rewards, creator, "Ada", &new)
+			.await
+			.unwrap();
+	}
+}
+
+/// Moves the closing date of the only action, as if time had passed instead.
+async fn close_at(db: &Db, closes_at: Timestamp) {
+	let mut action = ActionRow::query().one(db).await.unwrap();
+	action.closes_at = Some(closes_at);
+	action.save(db).await.unwrap();
+}
+
+#[tokio::test]
+async fn no_money_is_asked_for_an_action_that_has_closed_since_it_was_saved() {
+	let wallet = Address::from_bytes(CREATOR_WALLET);
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, creator) = (rewards(), Uuid::new_v4());
+	let mut wanted = request("in-time");
+	end_of(&mut wanted);
+	wanted.closes_at = Some(Utc::now() + Duration::minutes(20));
+	let action = create_action(&db, &rewards, creator, "Ada", &wanted)
+		.await
+		.unwrap()
+		.id;
+	let payer = wallet.to_string();
+	let prepare = || prepare_funding(&db, &rewards, creator, action, &payer);
+
+	close_at(&db, Utc::now()).await;
+	let before = stored_rows(&db).await;
+	already_closed(prepare().await);
+	assert_eq!(stored_rows(&db).await, before);
+	let draft = reward_pool(&db, creator, action).await.unwrap();
+	assert_eq!(draft.status, RewardPoolStatus::Draft);
+	assert!(draft.escrow_address.is_none());
+	// Payouts that end with the action have ended too, and get their date from
+	// there.
+	let mut pool = RewardPoolRow::query().one(&db).await.unwrap();
+	let end = pool.expires_at;
+	pool.expires_at = Utc::now();
+	pool.save(&db).await.unwrap();
+	already_closed(prepare().await);
+	pool.expires_at = end;
+	pool.save(&db).await.unwrap();
+
+	// A wallet that was asked in time can still answer, and what it locked is
+	// never overlooked.
+	close_at(&db, Utc::now() + Duration::minutes(20)).await;
+	prepare().await.unwrap();
+	close_at(&db, Utc::now()).await;
+	already_closed(prepare().await);
+	let pool = reward_pool(&db, creator, action).await.unwrap();
+	plant(&rewards, &pool, wallet);
+	assert_eq!(refusal(prepare().await), RewardProblem::EscrowExists);
+	let funded = confirm_funding(&db, &rewards, creator, action, "funding")
+		.await
+		.unwrap();
+	assert_eq!(funded.status, RewardPoolStatus::Funded);
+}
+
+#[tokio::test]
+async fn a_funded_reward_whose_action_has_closed_never_goes_live_but_comes_back() {
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	close_at(&db, Utc::now()).await;
+	let action = ActionRow::query().one(&db).await.unwrap();
+	let publish = || publish_action(&db, &rewards, pool.creator, pool.action, action.revision);
+	let mut later = request(&action.action_key);
+	later.closes_at = Some(Utc::now() + Duration::days(7));
+	let move_it = || {
+		save_action(
+			&db,
+			&rewards,
+			pool.creator,
+			pool.action,
+			action.revision,
+			&later,
+		)
+	};
+	let before = stored_rows(&db).await;
+	already_closed(publish().await);
+	terms_locked(move_it().await);
+	assert_eq!(stored_rows(&db).await, before);
+
+	// Ending the reward returns the money. It doesn't free the closing date, so
+	// only another action can open again.
+	let refund_after = end_reward(&db, &rewards, &pool).await;
+	terms_locked(move_it().await);
+	take_back(&db, &rewards, &pool, refund_after).await;
+	terms_locked(move_it().await);
+	"another".clone_into(&mut later.action_key);
+	create_action(&db, &rewards, pool.creator, "Ada", &later)
+		.await
+		.unwrap();
+	let live = publish().await.unwrap();
+	assert_eq!(live.status, ActionDefinitionStatus::Active);
+}
+
+/// What went live stays as it is, and a reward that is over promises nothing.
+#[tokio::test]
+async fn an_action_that_went_live_before_is_not_held_to_its_closing() {
+	for status in ["active", "paused"] {
+		let db = leptoskit_db::testing::sqlite().await;
+		let (rewards, pool) = payable(&db).await;
+		close_at(&db, Utc::now() - Duration::days(1)).await;
+		force_status(&db, status).await;
+		let revision = ActionRow::query().one(&db).await.unwrap().revision;
+		let live = publish_action(&db, &rewards, pool.creator, pool.action, revision)
+			.await
+			.unwrap();
+		assert_eq!(live.status, ActionDefinitionStatus::Active, "{status}");
+		let refund_after = end_reward(&db, &rewards, &pool).await;
+		take_back(&db, &rewards, &pool, refund_after).await;
+	}
+
+	let db = leptoskit_db::testing::sqlite().await;
+	let (rewards, pool) = payable(&db).await;
+	let now = Utc::now();
+	pool.change(&db, |row| row.expires_at = now).await;
+	close_at(&db, now).await;
+	let revision = ActionRow::query().one(&db).await.unwrap().revision;
+	publish_action(&db, &rewards, pool.creator, pool.action, revision)
+		.await
+		.unwrap();
+}
+
 #[tokio::test]
 async fn a_gateway_with_no_chain_leaves_the_pool_untouched() {
 	let db = leptoskit_db::testing::sqlite().await;

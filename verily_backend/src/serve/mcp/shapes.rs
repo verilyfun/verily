@@ -10,6 +10,7 @@ use verily_api::AgentRequestOutcome;
 use verily_api::AgentRequestStatus;
 use verily_api::DraftInput;
 use verily_api::ProofKind;
+use verily_api::WinLimit;
 use verily_verification::model_input;
 
 use super::refusals::require_terms;
@@ -120,6 +121,10 @@ pub(super) struct OpenAction {
 	pub reward: Option<String>,
 	/// Zero when the reward is used up: completing the action pays nothing.
 	pub payouts_remaining: Option<i64>,
+	/// How often the person has won this reward, and the most one person can.
+	/// Once both are the same, completing the action pays them nothing. Null
+	/// without a reward, or when you may not read their progress.
+	pub win_limit: Option<WinLimit>,
 	pub closes_at: Option<String>,
 }
 

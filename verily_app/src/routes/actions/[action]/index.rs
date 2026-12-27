@@ -677,8 +677,9 @@ fn Reward(
 		_ => l10n.action_reward_count_unknown().to_owned(),
 	};
 	let exhausted = remaining == Some(0);
+	let capped = limit.is_some_and(|limit| limit.won >= limit.most);
 	let limit = limit.map(|limit| {
-		if limit.won >= limit.most {
+		if capped {
 			l10n.action_reward_cap_reached().to_owned()
 		} else {
 			l10n.action_reward_per_person(limit.most)
@@ -709,7 +710,9 @@ fn Reward(
 							.children(limit.filter(|_| !exhausted).map(chrome::Label)),
 					),
 			)
-			.with((!exhausted).then(|| chrome::Label(l10n.action_funded_proof_check()))),
+			// More proof earns this person nothing. A win that waits for a wallet says
+			// so itself, on their attempt and under Me.
+			.with((!exhausted && !capped).then(|| chrome::Label(l10n.action_funded_proof_check()))),
 	)
 	.class("gap-1 max-sm:px-3 max-sm:py-2")
 }
@@ -731,6 +734,8 @@ mod tests {
 	use crate::model::AppealStatus;
 	use crate::model::AttemptRow;
 	use crate::model::ModerationCaseRow;
+	use crate::model::PayoutRow;
+	use crate::model::PayoutStatus;
 	use crate::model::PayoutsTaken;
 	use crate::model::ProofKind;
 	use crate::model::ProofReason;
@@ -739,6 +744,7 @@ mod tests {
 	use crate::model::RewardEscrowView;
 	use crate::ops::GetRewardEscrow;
 	use crate::ops::ListMyModerationCases;
+	use crate::ops::ListMyPayouts;
 	use crate::partner_test::ButtonState;
 	use crate::partner_test::button;
 
@@ -2375,6 +2381,10 @@ mod tests {
 			ui.resize(390.0, 1600.0).unwrap();
 			ui.pump();
 			ui.find(&Finder::text(words)).unwrap();
+			assert_eq!(ui.tree().contains(REWARD_RULE), won < most, "{words}");
+			for still_true in ["2 USDC · in escrow", "20 rewards left"] {
+				ui.find(&Finder::text(still_true)).unwrap();
+			}
 			// Nobody can win it any more, so the limit doesn't matter.
 			item.payouts_remaining = Some(0);
 			let (mut ui, _) = screen(item);
@@ -2382,6 +2392,39 @@ mod tests {
 			ui.pump();
 			assert!(!ui.tree().contains(words), "{words}");
 		}
+	}
+
+	/// The page no longer says how to get paid, and this win still needs it.
+	#[test]
+	fn a_last_win_that_waits_for_a_wallet_says_so_on_its_attempt() {
+		let mut item = action();
+		item.win_limit = Some(WinLimit { won: 1, most: 1 });
+		item.mine = Some(mine(AttemptStatus::Verified));
+		let payout = PayoutRow {
+			id: "payout".into(),
+			attempt_id: item.mine.as_ref().map(|mine| mine.id.clone()),
+			action_title: item.title.clone(),
+			amount_label: "2 USDC".into(),
+			status: PayoutStatus::AwaitingWallet,
+			link_wallet_by: Some("2026-12-25T12:00:00Z".into()),
+		};
+		let (mut ui, _) = screen_with(item, || {
+			use_query_client().set_query_data(
+				&query_scope::<ListMyPayouts>(),
+				ListMyPayouts {}.into(),
+				vec![payout],
+			);
+		});
+		ui.resize(390.0, 1600.0).unwrap();
+		ui.pump();
+		assert!(!ui.tree().contains(REWARD_RULE));
+		for words in [
+			"Add a wallet to receive 2 USDC",
+			"Link a wallet by 25 December",
+		] {
+			assert!(ui.tree().contains(words), "{words}: {}", ui.tree());
+		}
+		ui.find(&button("Add a wallet")).unwrap();
 	}
 
 	/// The page of an open action whose server takes three seconds to start it.

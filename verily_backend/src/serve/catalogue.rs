@@ -1289,10 +1289,11 @@ fn card(row: &Available, opportunity: &ActionOpportunity, mine: Option<&Attempt>
 			.unwrap_or_default(),
 		radius_meters: place.map_or(0, |place| place.radius_meters),
 		proof_count: i64::try_from(requirements.len()).unwrap_or(i64::MAX),
-		// A card can't say that none is left, as the action's page does.
-		reward_label: reward_label(
-			offered_reward(opportunity, Utc::now()).filter(|reward| reward.payouts_remaining > 0),
-		),
+		// A card can't say that none is left, or that this person has won the most
+		// they can, as the action's page does.
+		reward_label: reward_label(offered_reward(opportunity, Utc::now()).filter(|reward| {
+			reward.payouts_remaining > 0 && reward.my_wins < reward.max_wins_per_account
+		})),
 		proofs,
 		mine: mine.map(|attempt| status_of(&attempt.status)),
 	}

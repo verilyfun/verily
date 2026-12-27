@@ -85,6 +85,18 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 		}
 		"invalidCapacity" => "schedule.max_verified_completions must be at least 1.".to_owned(),
 		"invalidActionWindow" => "schedule.closes_at must be after schedule.opens_at.".to_owned(),
+		"rewardEndsBeforeOpening" => {
+			"schedule.expires_at must be at least one hour after schedule.opens_at, or nobody has \
+			 time to earn the reward. Move one of them. If the reward is funded already, only the \
+			 person can end it, in Verily, and then publish the draft without it."
+				.to_owned()
+		}
+		"rewardAfterClosing" => {
+			"schedule.closes_at has passed, so nobody can earn the reward. Choose a later date. If \
+			 the reward is funded already, that date is fixed: only the person can end the reward, \
+			 in Verily, and you can prepare a new action with a later date."
+				.to_owned()
+		}
 		"rewardsUnavailable" => {
 			"Rewards aren't available right now. Propose it without a reward, or try later."
 				.to_owned()

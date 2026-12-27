@@ -158,15 +158,20 @@ impl Schedule {
 
 	/// Whether the reward would be over already, so that nobody can fund it.
 	pub fn has_ended(self) -> bool {
-		self.ends().is_ok_and(|end| {
-			end.is_some_and(|end| u64::try_from(end.timestamp_millis()).unwrap_or(0) <= now_ms())
-		})
+		self.ends().is_ok_and(|end| end.is_some_and(has_passed))
+	}
+
+	/// Whether the action would be over already, so that nobody could earn a
+	/// reward. Without one, that's for the creator to decide.
+	pub fn has_closed(self) -> bool {
+		self.closing().is_some_and(has_passed)
 	}
 
 	pub fn can_fund(self, amount: &str) -> bool {
 		!self.pending.get()
 			&& !self.funding.get().was_funded()
 			&& !self.has_ended()
+			&& !self.has_closed()
 			&& self.saved.get().is_some_and(|(saved, terms)| {
 				!saved.is_empty()
 					&& amount == saved
@@ -177,8 +182,9 @@ impl Schedule {
 	/// The terms for a reward of `amount`, or for none while that's blank.
 	/// Otherwise everything wrong with them, in the order the form asks.
 	///
-	/// Only `saving` needs a full hour before the reward ends. A previously
-	/// saved pool can still be funded during its final hour.
+	/// Only `saving` looks at the clock: the reward needs a full hour before it
+	/// ends, from now and from when the action opens, and the action can't have
+	/// closed. A previously saved pool can still be funded during its final hour.
 	pub fn terms(self, amount: &str, saving: bool) -> Result<DraftSchedule, Vec<Problem>> {
 		let mut found = Vec::new();
 		let mut wrong = |spot, issue| found.push(Problem::new(spot, issue));
@@ -202,8 +208,13 @@ impl Schedule {
 			wrong(Spot::Closes, issue);
 		}
 		let (opens, closes) = (opens.ok().flatten(), closes.ok().flatten());
-		if opens.zip(closes).is_some_and(|(start, end)| end <= start) {
+		let closes_first = opens.zip(closes).is_some_and(|(start, end)| end <= start);
+		let rewarded = !amount.trim().is_empty();
+		let closed = saving && rewarded && self.has_closed();
+		if closes_first {
 			wrong(Spot::Closes, Issue::ClosesFirst);
+		} else if closed {
+			wrong(Spot::Closes, Issue::ClosesPassed);
 		}
 		terms.opens_at = opens.map(|at| at.to_rfc3339());
 		terms.closes_at = closes.map(|at| at.to_rfc3339());
@@ -214,7 +225,7 @@ impl Schedule {
 				wrong(Spot::Capacity, Issue::WholeNumber);
 			}
 		}
-		if !amount.trim().is_empty() {
+		if rewarded {
 			if let Err(issue) = budget::payout(amount) {
 				wrong(Spot::Amount, issue);
 			}
@@ -233,8 +244,13 @@ impl Schedule {
 			let issue = match expiry {
 				Err(issue) => Some(issue),
 				Ok(None) => Some(Issue::Empty),
-				Ok(Some(expiry)) if saving => too_near_or_far(expiry),
-				Ok(Some(_)) => None,
+				// Payouts that end when it closes get their later date from there.
+				Ok(end) if closed && end == closes => None,
+				Ok(Some(expiry)) => saving
+					.then(|| too_near_or_far(expiry))
+					.flatten()
+					// Either date may be the wrong one until they agree.
+					.or_else(|| before_opening(expiry, opens.filter(|_| !closes_first), saving)),
 			};
 			if let Some(issue) = issue {
 				wrong(Spot::Ends, issue);
@@ -402,6 +418,10 @@ impl Schedule {
 	}
 }
 
+fn has_passed(at: Timestamp) -> bool {
+	u64::try_from(at.timestamp_millis()).unwrap_or(0) <= now_ms()
+}
+
 /// A new reward has to run for at least an hour, and at most a year.
 fn too_near_or_far(expiry: Timestamp) -> Option<Issue> {
 	let remaining = expiry
@@ -412,6 +432,19 @@ fn too_near_or_far(expiry: Timestamp) -> Option<Issue> {
 	} else {
 		(remaining > 365 * 86_400_000_i64).then_some(Issue::EndsTooLate)
 	}
+}
+
+/// Whether nobody could earn a reward that ends at `expiry`, because the action
+/// `opens` later. `saving` also needs an hour in between.
+fn before_opening(expiry: Timestamp, opens: Option<Timestamp>, saving: bool) -> Option<Issue> {
+	let opens = opens?;
+	let too_late = if saving {
+		let open = expiry.signed_duration_since(opens);
+		open.num_hours() < RewardTermsDraft::MIN_HOURS_TO_EARN
+	} else {
+		expiry <= opens
+	};
+	too_late.then_some(Issue::EndsBeforeOpening)
 }
 
 fn positive(text: &str, max: i64) -> Option<i64> {
@@ -1013,6 +1046,8 @@ mod tests {
 			ends_in(366 * 86_400);
 			assert_eq!(found("1000000"), [(Spot::Ends, Issue::EndsTooLate)]);
 			ends_in(364 * 86_400);
+			assert_eq!(found("1000000"), [(Spot::Ends, Issue::EndsBeforeOpening)]);
+			editor.opens.set("");
 			assert_eq!(found("1000000"), []);
 		});
 	}
@@ -1038,6 +1073,14 @@ mod tests {
 					..before.clone()
 				})
 			);
+			// The dates are the creator's own, and are held to the same rule.
+			editor.opens.set("2030-06-12");
+			editor.suggest(Some(daily.clone()));
+			assert_eq!(
+				editor.terms("2.5", true),
+				Err(vec![Problem::new(Spot::Ends, Issue::EndsBeforeOpening)])
+			);
+			editor.opens.set("");
 
 			// The next idea happens once, so nothing of the daily one is left.
 			editor.suggest(None);

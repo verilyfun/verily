@@ -1030,6 +1030,10 @@
   "@editorClosesBeforeOpens": {
     "description": "Validation for dates."
   },
+  "editorClosesPassed": "This date has passed, so nobody could earn the reward. Choose a later one.",
+  "@editorClosesPassed": {
+    "description": "Validation under editorClosesLabel, for an action with a reward."
+  },
   "editorMaxCompletionsLabel": "Most completions (optional)",
   "@editorMaxCompletionsLabel": {
     "description": "Label of the completion limit field."
@@ -1177,6 +1181,10 @@
   "@editorRewardEndTooLate": {
     "description": "Validation for a reward ending too late."
   },
+  "editorRewardEndBeforeOpening": "People need at least an hour to earn this once it opens. Choose a later end, or an earlier opening.",
+  "@editorRewardEndBeforeOpening": {
+    "description": "Validation under editorRewardEndsLabel, for a reward that ends before the date in editorOpensLabel or less than an hour after it."
+  },
   "editorRewardLocked": "Funding has started, so these terms are fixed.",
   "@editorRewardLocked": {
     "description": "Shown when reward terms can no longer change."
@@ -1189,6 +1197,10 @@
   "@editorRewardEndPassed": {
     "description": "Shown when a draft's reward can't be funded or published, because it would be over already."
   },
+  "editorRewardClosed": "This action's closing date has passed. Choose a later one and save before you fund it.",
+  "@editorRewardClosed": {
+    "description": "Shown when a draft's reward can't be funded, because the date in editorClosesLabel has passed."
+  },
   "editorRewardEnded": "This reward has ended, so nobody can earn it any more.",
   "@editorRewardEnded": {
     "description": "Under the reward terms of an action whose funded reward has ended."
@@ -1196,6 +1208,14 @@
   "editorRewardEndedUnpublished": "The reward ended before this went live, so it wasn't published. You can still publish it without a reward.",
   "@editorRewardEndedUnpublished": {
     "description": "Shown when publishing is refused because the reward ended after the creator confirmed it."
+  },
+  "editorRewardEndBeforeOpeningUnpublished": "This wasn't published, because its reward ends before it opens and nobody could earn it. End the reward first, then publish without one.",
+  "@editorRewardEndBeforeOpeningUnpublished": {
+    "description": "Shown when publishing is refused because a funded reward, whose dates can't change any more, ends before the action opens. escrowEndEarly on the action's page ends it."
+  },
+  "editorRewardClosedUnpublished": "This wasn't published, because its closing date has passed and nobody could earn its reward. End the reward to take your money back, then post a new action with a later date.",
+  "@editorRewardClosedUnpublished": {
+    "description": "Shown when publishing is refused because the action closed after its reward was funded, and its dates can't change any more. escrowEndEarly on the action's page ends the reward."
   },
   "editorRewardStatusAwaiting": "Waiting for escrow",
   "@editorRewardStatusAwaiting": {

@@ -168,8 +168,10 @@ sequenceDiagram
 - **A reward is offered until it ends.** People looking for something to do see
   a reward only while its pool is funded and `expires_at` has not come. The
   creator's own list follows the same rule, and also shows a reward that still
-  needs funding. Once a reward has ended, early or on its date, its terms stay
-  locked in the editor, and nothing offers to fund it again.
+  needs funding. A card in the catalogue leaves the amount out once every payout
+  is taken, and for someone who has won the most one person can. Once a reward
+  has ended, early or on its date, its terms stay locked in the editor, and
+  nothing offers to fund it again.
 - **Proof that arrived in time earns an index.** An accepted attempt takes one
   when the pool was funded (even if the creator has since ended it early), every
   required proof reached the server at or before `expires_at`, and
@@ -290,7 +292,14 @@ while the chain is out of reach, and until then an App still gets
 `reward_terms_locked`. If the creator never opens the draft again, the server
 [looks by itself](#looking-without-being-asked). A reward whose `expires_at` has
 passed can't be funded: `prepare_reward_funding` answers `poolEnded`, and the app
-asks for a later date.
+asks for a later date. One that is over by the time its action opens can't be
+funded either, and a draft with one can't be published: both answer
+`rewardEndsBeforeOpening`, which a save also gives when less than an hour is left
+between the two. Once `closes_at` has passed, a save, funding and publishing
+answer `rewardAfterClosing`. A funded draft keeps its dates, also after its reward
+has ended, so its creator ends the reward and posts another action. Neither rule
+ever keeps a reward from being confirmed, ended or closed, or a paused action from
+resuming.
 
 **An escrow that doesn't match gives its money back.** `confirm_reward_funding`
 refuses it, so nobody ever earns anything from it, and the pool keeps waiting.

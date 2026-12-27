@@ -2831,6 +2831,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It never closes.`
 	fn editor_closes_never_means(&self) -> &'static str;
+	/// Validation under editorClosesLabel, for an action with a reward.
+	///
+	/// `This date has passed, so nobody could earn the reward. Choose a later one.`
+	fn editor_closes_passed(&self) -> &'static str;
 	/// Shown by the save button after editorRewardStop. It speaks of the field editorClosesLabel. date is actionDateTime.
 	///
 	/// `Closing date set to {date}.`
@@ -3615,6 +3619,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Enter an amount and the number of payouts to see the total.`
 	fn editor_reward_budget_incomplete(&self) -> &'static str;
+	/// Shown when a draft's reward can't be funded, because the date in editorClosesLabel has passed.
+	///
+	/// `This action's closing date has passed. Choose a later one and save before you fund it.`
+	fn editor_reward_closed(&self) -> &'static str;
+	/// Shown when publishing is refused because the action closed after its reward was funded, and its dates can't change any more. escrowEndEarly on the action's page ends the reward.
+	///
+	/// `This wasn't published, because its closing date has passed and nobody could earn its reward. End the reward to take your money back, then post a new action with a later date.`
+	fn editor_reward_closed_unpublished(&self) -> &'static str;
+	/// Validation under editorRewardEndsLabel, for a reward that ends before the date in editorOpensLabel or less than an hour after it.
+	///
+	/// `People need at least an hour to earn this once it opens. Choose a later end, or an earlier opening.`
+	fn editor_reward_end_before_opening(&self) -> &'static str;
+	/// Shown when publishing is refused because a funded reward, whose dates can't change any more, ends before the action opens. escrowEndEarly on the action's page ends it.
+	///
+	/// `This wasn't published, because its reward ends before it opens and nobody could earn it. End the reward first, then publish without one.`
+	fn editor_reward_end_before_opening_unpublished(&self) -> &'static str;
 	/// Shown when a draft's reward can't be funded or published, because it would be over already.
 	///
 	/// `This reward's end date has passed. Choose a later one and save before you fund it.`
@@ -8967,6 +8987,9 @@ impl Messages for En {
 	fn editor_closes_never_means(&self) -> &'static str {
 		"It never closes."
 	}
+	fn editor_closes_passed(&self) -> &'static str {
+		"This date has passed, so nobody could earn the reward. Choose a later one."
+	}
 	fn editor_closes_set(&self, date: &str) -> String {
 		format!("Closing date set to {date}.")
 	}
@@ -9588,6 +9611,18 @@ impl Messages for En {
 	}
 	fn editor_reward_budget_incomplete(&self) -> &'static str {
 		"Enter an amount and the number of payouts to see the total."
+	}
+	fn editor_reward_closed(&self) -> &'static str {
+		"This action's closing date has passed. Choose a later one and save before you fund it."
+	}
+	fn editor_reward_closed_unpublished(&self) -> &'static str {
+		"This wasn't published, because its closing date has passed and nobody could earn its reward. End the reward to take your money back, then post a new action with a later date."
+	}
+	fn editor_reward_end_before_opening(&self) -> &'static str {
+		"People need at least an hour to earn this once it opens. Choose a later end, or an earlier opening."
+	}
+	fn editor_reward_end_before_opening_unpublished(&self) -> &'static str {
+		"This wasn't published, because its reward ends before it opens and nobody could earn it. End the reward first, then publish without one."
 	}
 	fn editor_reward_end_passed(&self) -> &'static str {
 		"This reward's end date has passed. Choose a later one and save before you fund it."

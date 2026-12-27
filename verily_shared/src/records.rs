@@ -122,6 +122,10 @@ pub enum ActionAuthoringProblem {
 	RewardNeedsDraft,
 	RewardNotFunded,
 	RewardTermsLocked,
+	/// The action opens so late that nobody has time to earn its reward.
+	RewardEndsBeforeOpening,
+	/// The action has already closed, so nobody can earn its reward.
+	RewardAfterClosing,
 	InvalidRequest,
 	UnsafeText,
 }
@@ -349,6 +353,9 @@ impl RewardTermsDraft {
 	pub const MIN_REFUND_DELAY_DAYS: i64 = 3;
 	/// Longest refund delay, in days.
 	pub const MAX_REFUND_DELAY_DAYS: i64 = 30;
+	/// The least time to earn a reward, in hours. It counts from when the reward
+	/// is saved, and again from when its action opens.
+	pub const MIN_HOURS_TO_EARN: i64 = 1;
 }
 
 /// Create or save a draft. An optional [`RewardTermsDraft`] is stored by
