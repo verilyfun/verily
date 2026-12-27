@@ -11,6 +11,7 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
+use leptoskit::query::QueryClient;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
@@ -23,6 +24,8 @@ use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AppealItem;
 use crate::model::AppealStatus;
+use crate::moderation::DecidedFirst;
+use crate::moderation::decided_first;
 use crate::ops::GetAction;
 use crate::ops::GetRewardEscrow;
 use crate::ops::ListMyActions;
@@ -34,6 +37,19 @@ use crate::state::mutation;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
+
+/// The list of appeals to decide, for [`DecidedFirst`].
+const APPEALS: &str = "appeals";
+
+/// Whether the list, as it was last read, still has this appeal.
+fn waits(client: &QueryClient, appeal_id: &str) -> bool {
+	client
+		.get_query_data(
+			&query_scope::<ListReviewAppeals>(),
+			&ListReviewAppeals {}.into(),
+		)
+		.is_none_or(|rows| rows.iter().any(|row| row.id == appeal_id))
+}
 
 /// Participant appeals and open appeals waiting for review.
 #[component]
@@ -50,6 +66,7 @@ pub fn Page() -> Element {
 				))
 				.with(
 					View()
+						.child(DecidedFirst(APPEALS, l10n.appeals_already_decided()))
 						.child(Show(
 							move || review_appeals.is_loading() || my_appeals.is_loading(),
 							move || {
@@ -126,6 +143,7 @@ fn review_card(
 	let note = remember(&format!("appeal.{}.note", item.id), String::new);
 	let proof = use_appealed(&item.id);
 	let feedback = remember(&format!("appeal.{}.feedback", item.id), String::new);
+	let decided_first = decided_first(APPEALS);
 	let resolve = mutation(
 		&format!("appeal.{}.decision", item.id),
 		resolve
@@ -148,16 +166,21 @@ fn review_card(
 					.invalidate_scope(&query_scope::<GetRewardEscrow>())
 					.await;
 			})
-			.with_on_error(move |args| {
+			.with_on_error_async(move |args| async move {
 				let error = args.error.message();
-				if is_final(error, args.variables.overturn) {
-					// Read again, the list turns Accept off where it can tell.
-					drop(
-						args.client
-							.invalidate_scope(&query_scope::<ListReviewAppeals>()),
-					);
+				let overturn = args.variables.overturn;
+				feedback.set(refusal(error, overturn, &l10n).to_owned());
+				if !is_final(error, overturn) {
+					return;
 				}
-				feedback.set(refusal(error, args.variables.overturn, &l10n).to_owned());
+				// Read again, the list turns Accept off where it can tell.
+				args.client
+					.invalidate_scope(&query_scope::<ListReviewAppeals>())
+					.await;
+				if !waits(&args.client, &args.variables.appeal_id) {
+					feedback.set(String::new());
+					decided_first.set(true);
+				}
 			}),
 	);
 	// They read the answer, so there has to be one.
@@ -186,6 +209,7 @@ fn review_card(
 						note: note.get(),
 					});
 					feedback.set(String::new());
+					decided_first.set(false);
 				}
 			})
 			.seed(seed + offset)
@@ -259,6 +283,8 @@ fn refusal(error: &str, overturn: bool, l10n: &L10n) -> &'static str {
 	match error {
 		"alreadyResolved" | "notFound" | "notRejected" => l10n.appeals_already_decided(),
 		"reviewMediaUnavailable" => l10n.review_media_unavailable(),
+		// Nobody can send an empty one.
+		"reviewNote" => l10n.review_note_too_long(),
 		_ if is_final(error, overturn) => l10n.appeals_cannot_accept(),
 		_ => l10n.appeals_save_failed(),
 	}
@@ -304,13 +330,13 @@ mod tests {
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	use super::*;
-	use leptoskit::query::{QueryClient, use_query_client};
+	use leptoskit::query::use_query_client;
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	use crate::l10n::L10n;
 	use crate::partner_test::{
-		ButtonState, Visit, any_action, any_escrow, assert_one_request_per_press, button,
+		ButtonState, Visit, any_action, any_escrow, assert_one_request_per_press, button, tester,
 	};
 	use crate::routes::Route;
 	use crate::test_runtime::{install, settle};
@@ -387,9 +413,9 @@ mod tests {
 		assert!(reward.unwrap().meta.is_invalidated, "its reward");
 	}
 
-	const CANNOT_ACCEPT: &str =
-		"You can't accept this one. You can still reject it and explain why.";
-	const DECIDED: &str = "Someone already decided this appeal.";
+	const CANNOT_ACCEPT: &str = "You can't accept this one. You can reject it and explain why, but then nobody else can accept it either.";
+	const DECIDED: &str = "That appeal was already decided, so your answer wasn't saved.";
+	const TOO_LONG: &str = "That's too long. Use up to 500 characters.";
 	const NO_LINK: &str = "This proof can't play here. Reload to get a fresh link.";
 	const TRY_AGAIN: &str = "We couldn't save that. Try again.";
 
@@ -404,6 +430,8 @@ mod tests {
 			("alreadyResolved", "Reject", DECIDED, TRY_AGAIN),
 			("notRejected", "Reject", DECIDED, CANNOT_ACCEPT),
 			("reviewMediaUnavailable", "Accept", NO_LINK, CANNOT_ACCEPT),
+			("reviewNote", "Accept", TOO_LONG, CANNOT_ACCEPT),
+			("reviewNote", "Reject", TOO_LONG, TRY_AGAIN),
 			("network", "Accept", TRY_AGAIN, CANNOT_ACCEPT),
 			("network", "Reject", TRY_AGAIN, CANNOT_ACCEPT),
 		] {
@@ -430,6 +458,50 @@ mod tests {
 			let reject = ui.find(&button("Reject")).unwrap();
 			assert_eq!(ButtonState::of(&reject), ButtonState::Ready, "{code}");
 		}
+	}
+
+	/// Its card is gone, and with it everything that the card could say.
+	#[test]
+	fn an_appeal_that_someone_else_decided_first_is_named_above_the_others() {
+		let list = |client: &QueryClient, rows| {
+			client.set_query_data(
+				&query_scope::<ListReviewAppeals>(),
+				ListReviewAppeals {}.into(),
+				rows,
+			);
+		};
+		crate::test_runtime::set_clock(0);
+		let mut listed = false;
+		let mut ui = tester(move || {
+			let client = use_query_client();
+			if !std::mem::replace(&mut listed, true) {
+				crate::appeal_proof::answer_without_recordings(&client, "bridge");
+				list(&client, vec![appeal("bridge")]);
+			}
+			let server = MutationScope::new(move |_: ResolveAppeal| {
+				list(&client, Vec::new());
+				let refusal = FnError::Server("alreadyResolved".into());
+				std::future::ready(Err::<AppealItem, _>(refusal))
+			});
+			let waiting = use_rpc_query(|| ListReviewAppeals {});
+			View()
+				.child(DecidedFirst(APPEALS, use_l10n().appeals_already_decided()))
+				.children(
+					waiting
+						.data()
+						.into_iter()
+						.flatten()
+						.map(|item| review_card(item, server.clone())),
+				)
+		});
+		ui.enter_text(&answer_field(), "I looked again.").unwrap();
+		ui.tap(&button("Accept")).unwrap();
+		// No answer comes to reading the list again, which gives up after a while.
+		crate::test_runtime::advance(std::time::Duration::from_mins(5));
+		ui.pump();
+		assert!(ui.find_all(&Finder::text("Visit the bridge")).is_empty());
+		let said = Finder::aria_role(AriaRole::Alert, DECIDED);
+		assert_eq!(ui.find_all(&said).len(), 1, "{}", ui.tree());
 	}
 
 	#[test]

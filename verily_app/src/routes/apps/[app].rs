@@ -34,7 +34,7 @@ use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 use verily_shared::Timestamp;
 
-use super::index::{app_status, copyable_code, plain_code, refusal, selectable_code};
+use super::index::{app_status, check_name, copyable_code, plain_code, refusal, selectable_code};
 use crate::availability;
 use crate::chrome;
 use crate::l10n::L10n;
@@ -487,11 +487,16 @@ fn webhook(
 			.with(chrome::Primary(
 				l10n.apps_webhook_save(),
 				move || {
+					let written = name.get();
+					if let Some(problem) = check_name(l10n, written.trim()) {
+						panel.set(Panel::Failed(problem));
+						return;
+					}
 					let raw = webhook.get();
 					let url = raw.trim();
 					let edit = Change::Update(UpdateApp {
 						app_id: app_id.clone(),
-						name: name.get().trim().to_owned(),
+						name: written.trim().to_owned(),
 						webhook_url: (!url.is_empty()).then(|| url.to_owned()),
 						active: true,
 					});
@@ -986,6 +991,7 @@ where
 {
 	let l10n = use_l10n();
 	let visit = crate::partner_visit_active();
+	let client = use_query_client();
 	let press = move || {
 		let (number, test) = last.get_untracked();
 		if test == Test::Waiting {
@@ -998,12 +1004,18 @@ where
 			visit.try_get_untracked() == Some(true)
 				&& last.try_get_untracked() == Some((number, Test::Waiting))
 		};
-		let (sent, look) = (send(), look.clone());
+		let (sent, look, client) = (send(), look.clone(), client.clone());
 		Executor::spawn_local(async move {
 			let result = async {
 				match sent.await {
 					Ok(id) => follow(&id, look, waiting).await,
-					Err(error) => Test::Refused(refusal(l10n, &error, l10n.error_generic())),
+					Err(error) => {
+						if error.message() == "appInactive" {
+							// The rest of the page doesn't know yet that it's revoked.
+							drop(client.invalidate_scope(&query_scope::<ListMyApps>()));
+						}
+						Test::Refused(refusal(l10n, &error, l10n.error_generic()))
+					}
 				}
 			};
 			let result = patiently(result).await;
@@ -1910,6 +1922,7 @@ mod tests {
 		calls: Arc<Mutex<Vec<VerilyAppDeliveryRow>>>,
 		/// Whether the page is still open, once it is.
 		visit: Arc<Mutex<Option<RwSignal<bool>>>>,
+		client: Arc<Mutex<Option<QueryClient>>>,
 	}
 
 	impl Fake {
@@ -1943,6 +1956,7 @@ mod tests {
 			tester(move || {
 				let (sending, looking) = (fake.clone(), fake.clone());
 				*fake.visit.lock().unwrap() = Some(crate::partner_visit_active());
+				*fake.client.lock().unwrap() = Some(use_query_client());
 				webhook_test(
 					unsaved,
 					remember("test", || (0, Test::Ready)),
@@ -2126,6 +2140,54 @@ mod tests {
 			assert!(says(&ui, AriaRole::Alert, text), "{:?}", lines(&ui));
 			assert_eq!(send_state(&ui), ButtonState::Ready);
 			assert_eq!(server.looks(), 0);
+		}
+	}
+
+	#[test]
+	fn a_test_of_a_revoked_app_reads_your_apps_again() {
+		for (code, text, again) in [
+			(
+				"appInactive",
+				"This app was revoked. Its keys no longer work and people can no longer link their accounts to it.",
+				true,
+			),
+			(
+				"private diagnostic",
+				"Something went wrong. Try again in a moment.",
+				false,
+			),
+		] {
+			let server = Fake::default();
+			server.accept(Err(FnError::Server(code.into())));
+			let mut ui = server.open(false);
+			let client = server.client.lock().unwrap().clone().unwrap();
+			list_apps(&client);
+			ui.tap(&button(SEND)).unwrap();
+			wait(&mut ui, 0);
+			assert!(says(&ui, AriaRole::Alert, text), "{:?}", lines(&ui));
+			let apps = client.get_query_state(&query_scope::<ListMyApps>(), &ListMyApps {}.into());
+			assert_eq!(apps.unwrap().meta.is_invalidated, again, "{code}");
+		}
+	}
+
+	#[test]
+	fn a_name_that_cannot_be_saved_says_why_before_it_is_sent() {
+		let mut page = page(None, false, true);
+		let longest = "é".repeat(80);
+		for (name, problem) in [
+			(" ", Some("Name your app.")),
+			(
+				&format!("{longest}é"),
+				Some("Keep the name to 80 characters or fewer."),
+			),
+			(&longest, None),
+		] {
+			page.write("App name", 0, name);
+			page.press("Save changes", 0);
+			for shown in ["Name your app.", "Keep the name to 80 characters or fewer."] {
+				let times = usize::from(problem == Some(shown));
+				assert_eq!(page.shows(shown), times, "{name}: {shown}");
+			}
 		}
 	}
 
@@ -2769,6 +2831,13 @@ EOF"#
 				|code: &str| refusal(l10n, &FnError::Invalid(code.into()), l10n.error_generic());
 			assert_eq!(words("invalidWebhookUrl"), l10n.apps_webhook_invalid());
 			assert_eq!(words("invalidRedirectUri"), l10n.apps_redirect_invalid());
+			assert_eq!(words("keyLimit"), l10n.apps_key_limit());
+			assert_eq!(
+				words("duplicateRedirectUri"),
+				l10n.apps_redirect_duplicate()
+			);
+			assert_eq!(words("appInactive"), l10n.apps_revoked_notice());
+			assert_eq!(words("notFound"), l10n.error_not_found());
 			assert_eq!(words("private diagnostic"), l10n.error_generic());
 		});
 	}

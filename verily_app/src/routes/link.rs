@@ -20,6 +20,7 @@ use leptoskit::rpc::client::call_with;
 use verily_ink::sketches;
 
 use crate::chrome;
+use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::AppLinkView;
 use crate::ops::DecideAppLink;
@@ -125,6 +126,8 @@ enum Decision {
 	/// The answer may not have arrived. Sending it again is safe, because each
 	/// one brings its own code.
 	Failed,
+	/// The App was renamed meanwhile.
+	Changed,
 	/// The answer arrived and the App didn't open.
 	OpenFailed,
 	/// Too many links with this App in the last hour.
@@ -140,8 +143,27 @@ impl Decision {
 		match error.message() {
 			"tooManyLinks" => Self::RateLimited,
 			"appInactive" => Self::Unavailable,
+			"appChanged" => Self::Changed,
 			_ if never_works(error) => Self::Invalid,
 			_ => Self::Failed,
+		}
+	}
+
+	/// Whether there's still something to choose.
+	const fn is_open(self) -> bool {
+		matches!(
+			self,
+			Self::Ready | Self::Failed | Self::Changed | Self::OpenFailed
+		)
+	}
+
+	/// What to know before choosing again.
+	fn notice(self, app: &str, l10n: &L10n) -> Option<String> {
+		match self {
+			Self::Failed => Some(l10n.error_generic().to_owned()),
+			Self::Changed => Some(l10n.app_link_changed().to_owned()),
+			Self::OpenFailed => Some(l10n.verify_request_open_failed(app)),
+			_ => None,
 		}
 	}
 }
@@ -160,6 +182,20 @@ fn never_works(error: &FnError) -> bool {
 			| "accountUnavailable"
 			// Asking again would send the same old session.
 			| "sessionChanged"
+	)
+}
+
+/// Why the link can't be shown at all. Its App's name isn't known then.
+fn turned_down(error: &FnError) -> Element {
+	let l10n = use_l10n();
+	if error.message() != "appInactive" {
+		return invalid();
+	}
+	chrome::Card(
+		857,
+		Fragment::new()
+			.with(chrome::Title(l10n.app_link_unavailable_title()))
+			.with(chrome::Body(l10n.app_link_unavailable_body())),
 	)
 }
 
@@ -194,7 +230,7 @@ fn consent(
 	.get();
 	if let Some(error) = details.error() {
 		if never_works(&error) {
-			return invalid();
+			return turned_down(&error);
 		}
 		return chrome::Failed(
 			l10n.app_link_load_failed_title(),
@@ -217,21 +253,14 @@ fn consent(
 	if let Some(outcome) = outcome(status.get(), &view.app_name) {
 		return outcome;
 	}
-	let notice = match status.get() {
-		Decision::Failed => Some(l10n.error_generic().to_owned()),
-		Decision::OpenFailed => Some(l10n.verify_request_open_failed(&view.app_name)),
-		_ => None,
-	};
+	let notice = status.get().notice(&view.app_name, &l10n);
 	let nav = navigation.clone();
 	let expected = Route::Link(route.clone());
 	let shown = view.clone();
 	let choices = choices(&view, move |approve| {
 		if visit.try_get() != Some(true)
 			|| nav.current() != expected
-			|| !matches!(
-				status.try_get(),
-				Some(Decision::Ready | Decision::Failed | Decision::OpenFailed)
-			)
+			|| !status.try_get().is_some_and(Decision::is_open)
 			|| !partner_return::current(&client, Some(&shown.session_id))
 		{
 			return;
@@ -270,11 +299,12 @@ fn consent(
 					}
 				}
 				Err(error) => {
-					// The App may have a new name. Show that before asking again.
-					if error.message() == "appChanged" {
+					let refused = Decision::refused(&error);
+					// Show the new name before asking again.
+					if refused == Decision::Changed {
 						details.refetch();
 					}
-					Decision::refused(&error)
+					refused
 				}
 			};
 			if active() {
@@ -360,6 +390,7 @@ mod tests {
 	use super::*;
 	use crate::initial_route;
 	use crate::partner_test::{button, tester};
+	use leptoskit_testing::Finder;
 
 	#[test]
 	fn consent_survives_redraws_but_never_follows_a_new_request() {
@@ -397,8 +428,6 @@ mod tests {
 	#[test]
 	fn long_destination_stays_verbatim_through_routing_display_and_decision() {
 		use leptoskit_router::Routable as _;
-		use leptoskit_testing::Finder;
-
 		let prefix = "https://hiker.example/";
 		let query = "?from=a%2Fb&next=c+d";
 		let path = "x".repeat(512 - prefix.len() - query.len());
@@ -471,16 +500,51 @@ mod tests {
 			),
 			(refused("appInactive"), "Hiker isn't available"),
 		] {
+			assert!(!decision.is_open(), "{words}");
 			let ui = tester(move || outcome(decision, "Hiker").unwrap());
 			assert!(ui.tree().contains(words), "{words}");
 			assert!(!ui.tree().contains("is linked"));
 		}
-		let _ui = tester(|| {
-			for decision in [Decision::Ready, Decision::Failed, Decision::OpenFailed] {
+		let _ui = tester(move || {
+			for (decision, words) in [
+				(Decision::Ready, None),
+				(
+					refused("internal"),
+					Some("Something went wrong. Try again in a moment."),
+				),
+				(
+					refused("appChanged"),
+					Some("This app has a new name. Check it, then choose again."),
+				),
+				(
+					Decision::OpenFailed,
+					Some("Hiker didn't open. Switch back to it yourself to carry on."),
+				),
+			] {
 				assert!(outcome(decision, "Hiker").is_none());
+				assert!(decision.is_open(), "{words:?}");
+				let notice = decision.notice("Hiker", &use_l10n());
+				assert_eq!(notice.as_deref(), words);
 			}
 			chrome::Body("done")
 		});
+	}
+
+	#[test]
+	fn an_app_that_was_switched_off_is_not_a_broken_link() {
+		for (code, title) in [
+			("appInactive", "This app isn't available"),
+			("notFound", "This link doesn't work"),
+			("redirectUriNotAllowed", "This link doesn't work"),
+		] {
+			let error = FnError::Server(code.into());
+			assert!(never_works(&error), "{code}");
+			let ui = tester(move || turned_down(&error));
+			for shown in ["This app isn't available", "This link doesn't work"] {
+				let times = ui.find_all(&Finder::text(shown)).len();
+				assert_eq!(times, usize::from(shown == title), "{code}");
+			}
+		}
 	}
 
 	#[test]

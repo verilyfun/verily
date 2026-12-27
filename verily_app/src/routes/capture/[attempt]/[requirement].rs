@@ -16,10 +16,12 @@ use leptoskit::native::Live;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Text;
 use leptoskit::prelude::View;
+use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
 use leptoskit::query::QueryObserverOptions;
@@ -33,6 +35,7 @@ use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
+#[cfg(not(test))]
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use verily_ink::sketches;
@@ -40,6 +43,8 @@ use verily_shared::ActionMovementKind;
 
 use crate::attempt;
 use crate::chrome;
+#[cfg(test)]
+use crate::editor::mutation_scope;
 use crate::handoff;
 use crate::host;
 use crate::host::Access;
@@ -120,7 +125,7 @@ enum Phase {
 	/// nothing is left of it.
 	Interrupted,
 	Failed,
-	/// The server can't take this photo or recording.
+	/// The server can't take this proof.
 	Refused(Unsuitable),
 	/// The server stored the proof, but it is not signed and finished yet.
 	/// Nothing replaces stored proof and only its window can sign it, so the
@@ -143,6 +148,14 @@ impl Phase {
 			Self::Refused(reason) => reason.can_retry(),
 			_ => false,
 		}
+	}
+
+	/// Whether it can be over by the next visit, without anything done here.
+	fn ends_with_the_visit(&self) -> bool {
+		matches!(
+			self,
+			Self::Refused(Unsuitable::ActionClosed | Unsuitable::Pause)
+		)
 	}
 
 	fn can_review(&self) -> bool {
@@ -437,6 +450,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 	let requirement_id = route.requirement.clone();
 	let key = format!("capture.{attempt_id}.{requirement_id}");
 	let phase = remember(&format!("{key}.phase"), || Phase::Ready);
+	remember_keyed(&key, || {
+		if phase.get_untracked().ends_with_the_visit() {
+			phase.set(Phase::Ready);
+		}
+	});
 	if let Phase::Finished(outcome) = phase.get() {
 		return outcome_page(route, navigation, latest_outcome(&attempt_id, outcome));
 	}
@@ -555,7 +573,22 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 			host::remember_sent(&window, &digest_hex).await;
 		}
 	};
-	let not_sent = move |error: &FnError, step: NextStep| match sending::after(error, step) {
+	let refused = move |reason: Unsuitable, client: &QueryClient| {
+		if reason == Unsuitable::ActionClosed {
+			// Its page and Me may still offer to go on.
+			drop(client.invalidate_scope(&query_scope::<GetAction>()));
+			drop(client.invalidate_scope(&query_scope::<ListMyAttempts>()));
+		}
+		phase.set(Phase::Refused(reason));
+	};
+	let turned_down = move |error: &FnError, client: &QueryClient| match Unsuitable::said_by(error)
+	{
+		Some(reason) => refused(reason, client),
+		None => phase.set(Phase::Failed),
+	};
+	let not_sent = move |error: &FnError, step: NextStep, client: &QueryClient| match sending::after(
+		error, step,
+	) {
 		Ok(next) => {
 			unsent.set(Some(next));
 			phase.set(Phase::Review);
@@ -565,7 +598,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				discard(captured);
 				unsent.set(None);
 			}
-			phase.set(Phase::Refused(reason));
+			refused(reason, client);
 		}
 	};
 	let submit_media = mutation(
@@ -575,7 +608,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				remember_sent(captured.try_get().flatten().map(|media| media.sha256_hex))
 			})
 			.with_on_success_async(move |args| attest_stored(args.data, args.client))
-			.with_on_error(move |args| not_sent(&args.error, NextStep::Submit(args.variables))),
+			.with_on_error(move |args| {
+				not_sent(&args.error, NextStep::Submit(args.variables), &args.client)
+			}),
 	);
 
 	let attempt_for_confirm = attempt_id.clone();
@@ -599,7 +634,9 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					reservation_id: args.data.reservation_id,
 				});
 			})
-			.with_on_error(move |args| not_sent(&args.error, NextStep::Confirm(args.variables))),
+			.with_on_error(move |args| {
+				not_sent(&args.error, NextStep::Confirm(args.variables), &args.client)
+			}),
 	);
 
 	let upload = mutation(
@@ -639,7 +676,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				Some(media) => upload.mutate((media, Address::new(args.data))),
 				None => phase.set(Phase::Failed),
 			})
-			.with_on_error(move |args| not_sent(&args.error, NextStep::Upload(None))),
+			.with_on_error(move |args| not_sent(&args.error, NextStep::Upload(None), &args.client)),
 	);
 
 	let stop_rec = mutation(
@@ -674,7 +711,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				remember_sent(Some(verily_shared::sha256_hex(code.as_bytes())))
 			})
 			.with_on_success_async(move |args| attest_stored(args.data, args.client))
-			.with_on_error(move |_| phase.set(Phase::Failed)),
+			.with_on_error(move |args| turned_down(&args.error, &args.client)),
 	);
 
 	let submit_motion = mutation(
@@ -686,7 +723,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				))
 			})
 			.with_on_success_async(move |args| attest_stored(args.data, args.client))
-			.with_on_error(move |_| phase.set(Phase::Failed)),
+			.with_on_error(move |args| turned_down(&args.error, &args.client)),
 	);
 
 	// The screen changes before the countdown is on its way, so that a second
@@ -724,7 +761,7 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 					PlaceCheck::Again(retry) => check_again(phase, active_window, retry),
 				}
 			})
-			.with_on_error(move |_| phase.set(Phase::Failed)),
+			.with_on_error(move |args| turned_down(&args.error, &args.client)),
 	);
 
 	let camera_for = move |target| {
@@ -918,11 +955,11 @@ pub fn Page(route: &Capture, navigation: &Navigation) -> Element {
 				}
 			})
 			.with_on_error(move |args| {
-				phase.set(if is_closed(&args.error) {
-					Phase::Finished(sent_before())
+				if is_closed(&args.error) {
+					phase.set(Phase::Finished(sent_before()));
 				} else {
-					Phase::Failed
-				});
+					turned_down(&args.error, &args.client);
+				}
 			}),
 	);
 
@@ -1718,12 +1755,12 @@ mod tests {
 	use super::*;
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::native::{ApproxTextMeasurer, HeadlessBackend, TextMeasurer, TextStyle};
-	use leptoskit::prelude::GetUntracked;
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit::yoga::{AvailableSpace, Size};
 	use leptoskit_testing::{Finder, WidgetTester};
 	use std::sync::{Arc, Mutex};
 
+	use crate::editor::server_answers;
 	use crate::handoff::Device;
 	use crate::model::NoReward;
 	use crate::model::PayoutRow;
@@ -1732,6 +1769,7 @@ mod tests {
 	use crate::model::ProofReason;
 	use crate::ops::GetProofStep;
 	use crate::ops::ListMyPayouts;
+	use crate::partner_test::Visit;
 
 	fn seed_phone_proof(client: &QueryClient, route: &Capture) {
 		client.set_query_data(
@@ -3496,6 +3534,111 @@ mod tests {
 				assert!(tester.find(&Finder::text(body)).is_ok());
 			}
 			assert_ready_to_start(&tester, "Try again");
+		}
+	}
+
+	/// The page of a proof that wasn't started yet.
+	fn unstarted() -> Visit {
+		let route = Capture {
+			attempt: "attempt".into(),
+			requirement: "photo".into(),
+		};
+		Visit::open(Route::Capture(route), |client| {
+			let route = Capture {
+				attempt: "attempt".into(),
+				requirement: "photo".into(),
+			};
+			seed_phone_proof(client, &route);
+			client.set_query_data(
+				&query_scope::<GetAction>(),
+				river().into(),
+				crate::partner_test::any_action(),
+			);
+		})
+	}
+
+	fn river() -> GetAction {
+		GetAction {
+			action_id: "river".into(),
+		}
+	}
+
+	const CLOSED: &str = "This action isn't taking proof right now";
+	const TRIES: &str = "That's too many tries";
+	const PROBLEM: &str = "That didn't work";
+
+	#[test]
+	fn a_proof_that_cannot_begin_says_why_until_the_next_visit() {
+		for (code, title, body, again, later) in [
+			(
+				"actionUnavailable",
+				CLOSED,
+				Some("It may be paused, full or over. You can check again later."),
+				1,
+				0,
+			),
+			(
+				"tooManyCaptures",
+				TRIES,
+				Some("Wait up to an hour, then try again."),
+				1,
+				0,
+			),
+			(
+				"challengesUsed",
+				TRIES,
+				Some("Verily can't take any more uploads for this proof."),
+				0,
+				1,
+			),
+			("verificationUnavailable", PROBLEM, None, 1, 1),
+		] {
+			let mut page = unstarted();
+			server_answers::<BeginCapture>(Err(FnError::Server(code.into())));
+			page.press("Start", 0);
+			page.answer();
+			let titles = [CLOSED, TRIES, PROBLEM].map(|title| page.shows(title));
+			let only = [CLOSED, TRIES, PROBLEM].map(|shown| usize::from(shown == title));
+			assert_eq!(titles, only, "{code}");
+			assert!(body.is_none_or(|body| page.shows(body) == 1), "{code}");
+			assert_eq!(page.state("Try again").len(), again, "{code}");
+			let action = page
+				.client
+				.get_query_state(&query_scope::<GetAction>(), &river().into());
+			let asks_again = action.unwrap().meta.is_invalidated;
+			assert_eq!(asks_again, title == CLOSED, "{code}");
+
+			page.leave();
+			page.enter();
+			assert_eq!(page.shows(title), later, "{code}: the next visit");
+		}
+	}
+
+	#[test]
+	fn a_venue_code_that_does_not_count_says_which_one_to_scan() {
+		const WRONG: &str =
+			"That code isn't for this action. Scan the one that's shown at the venue.";
+		const OLD: &str =
+			"That code can't be used any more. Ask for a new one at the venue, then scan it.";
+		for (code, said) in [
+			("invalidVenueCode", [1, 0]),
+			("venueCodeUsed", [0, 1]),
+			("venueCodeExpired", [0, 1]),
+			("captureWindowClosed", [0, 0]),
+		] {
+			let mut page = unstarted();
+			server_answers::<BeginCapture>(Ok(CaptureWindow {
+				kind: ProofKind::VenueCode,
+				..photo_window()
+			}));
+			page.press("Start", 0);
+			page.answer();
+			page.write("Venue code", 0, "verily:river");
+			server_answers::<SubmitQrProof>(Err(FnError::Invalid(code.into())));
+			page.press("Send proof", 0);
+			page.answer();
+			assert_eq!([WRONG, OLD].map(|words| page.shows(words)), said, "{code}");
+			assert_eq!(page.state("Try again").len(), 1, "{code}");
 		}
 	}
 

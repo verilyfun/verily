@@ -111,7 +111,7 @@ async fn random_id() -> Option<String> {
 
 /// Reads the action and the creator's list again, here, on the hub, and on its
 /// own page.
-pub(super) fn refresh(client: &QueryClient) {
+pub(crate) fn refresh(client: &QueryClient) {
 	drop(client.invalidate_scope(&query_scope::<GetDraft>()));
 	drop(client.invalidate_scope(&query_scope::<ListMyActions>()));
 	drop(client.invalidate_scope(&query_scope::<GetAction>()));
@@ -262,9 +262,9 @@ pub(super) mod tests {
 		static SENT: RefCell<Vec<Box<dyn Any>>> = const { RefCell::new(Vec::new()) };
 	}
 
-	/// Sends what the editor sends, unless [`server_answers`] it. Calls can't
+	/// Sends what a page sends, unless [`server_answers`] it. Calls can't
 	/// leave a unit test, so every other one fails.
-	pub(in crate::editor) fn mutation_scope<M>() -> MutationScope<M, M::Output, FnError>
+	pub(crate) fn mutation_scope<M>() -> MutationScope<M, M::Output, FnError>
 	where
 		M: Operation + Clone,
 		M::Output: Clone,
@@ -286,7 +286,7 @@ pub(super) mod tests {
 		})
 	}
 
-	pub(in crate::editor) fn server_answers<M: Operation>(answer: Result<M::Output, FnError>) {
+	pub(crate) fn server_answers<M: Operation>(answer: Result<M::Output, FnError>) {
 		ANSWERS.with_borrow_mut(|answers| answers.push(Box::new(answer)));
 	}
 

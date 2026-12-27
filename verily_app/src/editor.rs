@@ -19,6 +19,9 @@ mod venue_code;
 pub(crate) use copy::make_copy;
 pub(crate) use rules::movement_name;
 pub(crate) use rules::quick_name;
+pub(crate) use status::refresh;
+#[cfg(test)]
+pub(crate) use status::tests::{mutation_scope, server_answers};
 pub(crate) use venue_code::drawing as qr_drawing;
 
 use leptoskit::component;
@@ -45,8 +48,6 @@ use leptoskit_skribble::WiredCheckbox;
 use verily_ink::sketches;
 
 use self::problems::{Issue, Length, Problem, Problems, Spot, passed};
-#[cfg(test)]
-use self::status::tests::mutation_scope;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;

@@ -476,7 +476,9 @@ You can't overturn a check-in from outside the radius, a failed check of the
 phone itself, proof that was used before, or an App's decision. You can't accept
 an attempt in which two proofs were rejected either, and for larger rewards only
 Verily's reviewers can accept. In these cases **Accept** is turned off, and the
-app says "You can't accept this one. You can still reject it and explain why."
+app says "You can't accept this one. You can reject it and explain why, but then
+nobody else can accept it either." So when an appeal about a larger reward seems
+right to you, leave it for Verily's reviewers. Your rejection would be final.
 
 After you accept, one of Verily's reviewers may still look at the proof before
 it counts.
