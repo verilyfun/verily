@@ -486,7 +486,7 @@ mod tests {
 	use crate::partner_test::button;
 	use crate::test_runtime::{advance, set_clock};
 	use crate::wallet::FUNDING;
-	use crate::{EditAction, Navigation, Route, Shared};
+	use crate::{CopyAction, EditAction, Navigation, Route, Shared};
 
 	/// A server that answers each check with the next code, or with the pool as
 	/// `funded` or a `draft`, and then keeps giving the last one.
@@ -1451,18 +1451,21 @@ mod tests {
 	/// The page as a browser shows it: every write redraws it at once, even
 	/// halfway through a press, and ends what only that drawing held.
 	fn browser(draft: DraftInput) -> WidgetTester {
-		browser_of(&query_scope::<GetDraft>(), draft).0
+		let action = "river".into();
+		let page = EditAction { action }.into();
+		browser_of(page, &query_scope::<GetDraft>(), draft, |_| {}).0
 	}
 
-	/// The same page, whose draft is read from `server` when it's asked again.
+	/// A `page` of the editor whose `draft` is read from `server` when it's
+	/// asked again. `before` is what happens until the page opens.
 	fn browser_of(
+		page: Route,
 		server: &QueryScope<Args<GetDraft>, DraftInput, FnError>,
 		draft: DraftInput,
+		before: impl FnOnce(&QueryClient),
 	) -> (WidgetTester, QueryClient) {
 		let navigation = Navigation::new(Route::Create);
-		navigation.navigate(EditAction {
-			action: "river".into(),
-		});
+		navigation.navigate(page);
 		let shared = Shared::new();
 		let owner = Owner::new();
 		let client = owner.with(|| {
@@ -1477,6 +1480,7 @@ mod tests {
 			.into(),
 			draft,
 		);
+		before(&client);
 		let state = ScreenState::new();
 		let draw = Arc::new(move || {
 			owner.cleanup();
@@ -1507,22 +1511,46 @@ mod tests {
 
 	#[test]
 	fn a_browser_does_not_ask_without_end_for_a_draft_that_it_cannot_read() {
-		set_clock(1_800_000_000_000);
-		let asked = Arc::new(AtomicUsize::new(0));
-		let count = asked.clone();
-		let server = QueryScope::new(move |_: Args<GetDraft>| {
-			count.fetch_add(1, Ordering::SeqCst);
-			std::future::ready(Err::<DraftInput, _>(FnError::Server("notFound".into())))
-		})
-		.with_name(query_scope::<GetDraft>().name());
-		let (mut ui, client) = browser_of(&server, action(DraftStatus::Draft));
-		drop(client.invalidate_scope(&server));
-		for _ in 0..5 {
-			advance(Duration::from_secs(10));
-			ui.pump();
+		let l10n = L10n::new(&[]);
+		let river = || "river".to_owned();
+		// A copy reads the action once, so only an answer that was out of date
+		// before it opens makes it ask.
+		for (page, opened) in [
+			(EditAction { action: river() }.into(), true),
+			(CopyAction { action: river() }.into(), false),
+		] {
+			set_clock(1_800_000_000_000);
+			let asked = Arc::new(AtomicUsize::new(0));
+			let count = asked.clone();
+			let server = QueryScope::new(move |_: Args<GetDraft>| {
+				count.fetch_add(1, Ordering::SeqCst);
+				std::future::ready(Err::<DraftInput, _>(FnError::Server("notFound".into())))
+			})
+			.with_name(query_scope::<GetDraft>().name());
+			let outdate = |client: &QueryClient| drop(client.invalidate_scope(&server));
+			let draft = action(DraftStatus::Draft);
+			let (mut ui, client) = browser_of(page, &server, draft, |client| {
+				if !opened {
+					outdate(client);
+				}
+			});
+			if opened {
+				outdate(&client);
+			}
+			for _ in 0..5 {
+				advance(Duration::from_secs(10));
+				ui.pump();
+			}
+			// One read, which the query itself tries three times more.
+			assert_eq!(asked.load(Ordering::SeqCst), 4, "opened: {opened}");
+			let failed = ui.find_all(&Finder::text(l10n.editor_load_failed())).len();
+			assert_eq!(failed, usize::from(!opened));
+			if !opened {
+				ui.tap(&button(l10n.dialog_retry())).unwrap();
+				advance(Duration::from_secs(10));
+				assert_eq!(asked.load(Ordering::SeqCst), 8);
+			}
 		}
-		// One read, which the query itself tries three times more.
-		assert_eq!(asked.load(Ordering::SeqCst), 4);
 	}
 
 	#[test]

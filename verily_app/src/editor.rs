@@ -37,7 +37,6 @@ use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::use_mutation;
-use leptoskit::query::use_query;
 use leptoskit::query::use_query_with;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
@@ -176,15 +175,19 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let options = stored().map_or_else(QueryObserverOptions::new, |draft| {
 		visit_options(&drafts, &draft)
 	});
-	let existing = use_query_with(drafts, stored, options);
+	let existing = use_query_with(drafts.clone(), stored, options);
 	let saved = existing.data();
 	// It's read once, so what becomes of it leaves the copy alone.
-	let source = use_query(query_scope::<GetDraft>(), move || {
+	let copied = move || {
 		copy_of
 			.clone()
 			.filter(|_| original.get().is_none())
 			.map(|action_id| Args::new(GetDraft { action_id }))
+	};
+	let options = copied().map_or_else(QueryObserverOptions::new, |draft| {
+		visit_options(&drafts, &draft)
 	});
+	let source = use_query_with(drafts, copied, options);
 	let saved_radius = saved
 		.as_ref()
 		.or(original.get().as_ref())
