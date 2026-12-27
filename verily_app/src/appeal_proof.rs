@@ -269,6 +269,7 @@ mod tests {
 				reviewer_can_accept: false,
 				sent_at_unix: None,
 				proof_until_unix: None,
+				reward_label: None,
 				more_follow: false,
 			};
 			client.set_query_data(

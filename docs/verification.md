@@ -777,6 +777,15 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     role, the recording isn't deleted, and there is a reviewer other than the
     participant. Then the app tells the creator to leave an appeal that looks
     right to the reviewers, because a rejection is final.
+  - `reward_label` says what accepting an appeal would pay. The list names it
+    only when the attempt lacks nothing but this decision and would win a payout
+    now. `verily_rewards/src/store.rs` answers that (`winnable_pools`), by the
+    same check that settling an attempt makes before it reserves a payout. A
+    reward that has ended still pays for proof that came in before. The abuse
+    gate isn't asked, because what it finds isn't for a creator, so accepted
+    proof can still wait for a reviewer first.
+  - A decided appeal leaves the list. The page then says above the list what was
+    decided, and moves the focus there.
   - **Create** and **Me** say how many appeals wait for that person's answer
     (`count_waiting_appeals`), and nothing when none does. It counts what the
     list shows them, except the ones that the list tells a creator to leave to

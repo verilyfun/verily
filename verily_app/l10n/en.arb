@@ -5434,13 +5434,23 @@
   "@appealsStatusPending": {
     "description": "An appeal waiting for the creator."
   },
-  "appealsStatusAccepted": "You accepted this appeal",
-  "@appealsStatusAccepted": {
-    "description": "An appeal the creator accepted."
+  "appealsAccepted": "You accepted the appeal about “{action}”.",
+  "@appealsAccepted": {
+    "description": "Above the list of appeals after one was accepted, because its card is gone by then. The proof can still wait for one of Verily's reviewers, so don't say that it's verified or paid.",
+    "placeholders": {
+      "action": {
+        "type": "String"
+      }
+    }
   },
-  "appealsStatusRejected": "You turned this appeal down",
-  "@appealsStatusRejected": {
-    "description": "An appeal the creator turned down."
+  "appealsRejected": "You rejected the appeal about “{action}”.",
+  "@appealsRejected": {
+    "description": "Above the list of appeals after one was rejected, because its card is gone by then.",
+    "placeholders": {
+      "action": {
+        "type": "String"
+      }
+    }
   },
   "appealsAccept": "Accept",
   "@appealsAccept": {
@@ -5456,7 +5466,16 @@
   },
   "appealsAcceptBody": "Accepting counts the proof as verified.",
   "@appealsAcceptBody": {
-    "description": "Explains accepting an appeal."
+    "description": "Explains accepting an appeal when nobody earns a reward by it, or when that isn't sure."
+  },
+  "appealsAcceptReward": "Accepting counts the proof as verified, and they earn {amount} from the action's reward.",
+  "@appealsAcceptReward": {
+    "description": "Shown instead of appealsAcceptBody when accepting an appeal would earn its sender a payout. It's sent once they've linked a wallet, so don't say that it's paid at once.",
+    "placeholders": {
+      "amount": {
+        "type": "String"
+      }
+    }
   },
   "appealsRejectTitle": "Reject this appeal?",
   "@appealsRejectTitle": {
@@ -5470,13 +5489,9 @@
   "@appealsNoteLabel": {
     "description": "Label of the appeal resolution note."
   },
-  "appealsNoteHint": "Why, in a sentence. They'll see this.",
+  "appealsNoteHint": "You can decide once you've said why, in a sentence. They'll read it.",
   "@appealsNoteHint": {
-    "description": "Hint for the resolution note, which the participant sees."
-  },
-  "appealsSaved": "Appeal decided.",
-  "@appealsSaved": {
-    "description": "Confirms an appeal decision."
+    "description": "Under the answer to an appeal. Accept and Reject are off until something is written, and the person who appealed reads it."
   },
   "appealsSaveFailed": "We couldn't save that. Try again.",
   "@appealsSaveFailed": {

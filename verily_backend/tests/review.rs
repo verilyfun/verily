@@ -2115,8 +2115,11 @@ async fn an_appeal_cannot_replace_a_required_device_signature() {
 	let mut proof = Evidence::query().one(&sys).await.unwrap();
 	"secure_enclave_attested".clone_into(&mut proof.provenance_level);
 	proof.save(&sys).await.unwrap();
-	// Only settling the attempt finds this out, so the list can't say it.
-	assert!(!case.accept_blocked(&world, &strict).await);
+	// Only settling the attempt finds this out, so the list can't say it. It
+	// doesn't promise a reward for it either.
+	let item = case.listed(&world, &strict).await;
+	assert!(!item.accept_blocked);
+	assert_eq!(item.reward_label, None);
 	assert_conflict(
 		world.call(&strict, case.resolve(true)).await,
 		"reviewClosed",
@@ -2488,6 +2491,207 @@ async fn overturn_leaves_other_proof_pending_and_honors_capacity() {
 	}
 }
 
+/// Puts something in the way of the reward of an appealed attempt, or takes it
+/// away again.
+async fn change_reward(world: &World, case: &OpenAppeal, change: &str) {
+	let sys = world.db.system("change what an appealed attempt can win");
+	let mut pool = RewardPoolRow::query()
+		.filter(|row| row.action_id.eq(case.action.id))
+		.one(&sys)
+		.await
+		.unwrap();
+	let sent_at = Evidence::query()
+		.order_by(|row| row.submitted_at.asc())
+		.first(&sys)
+		.await
+		.unwrap()
+		.unwrap()
+		.submitted_at;
+	match change {
+		"as it was" | "its other proof waits" => {}
+		"its other proof is accepted" => accept_other_proof(world, None).await,
+		// Such a reward needed a reviewer then.
+		"its other proof was held for its reward" => {
+			accept_other_proof(world, None).await;
+			let accepted = EvidenceDecision::query()
+				.filter(|row| row.status.eq("accepted"))
+				.one(&sys)
+				.await
+				.unwrap();
+			NewEvidenceDecision {
+				evidence_id: accepted.evidence_id,
+				status: "manual_review".into(),
+				verifier_type: "payout-value-review".into(),
+				reason_code: "high_value_payout_review".into(),
+				summary: String::new(),
+				reviewed_by: None,
+			}
+			.insert(&sys)
+			.await
+			.unwrap();
+		}
+		"the reward ended since" => {
+			pool.status = "ended".into();
+			pool.expires_at = chrono::Utc::now();
+		}
+		"the reward ended before the proof came" => {
+			pool.status = "ended".into();
+			pool.expires_at = sent_at - chrono::Duration::seconds(1);
+		}
+		"the creator can take the rest back" => pool.refund_after = chrono::Utc::now(),
+		"the escrow was never funded" => pool.status = "awaitingFunding".into(),
+		"every payout is taken" => pool.payouts_reserved = pool.max_payouts,
+		"they won it before" => {
+			reserve_payout(
+				&sys,
+				&world.rewards,
+				pool.chain_pool_id,
+				Uuid::new_v4(),
+				case.participant.account().uuid(),
+				sent_at,
+			)
+			.await
+			.unwrap();
+			return;
+		}
+		"there is no reward" => {
+			RewardPoolRow::query()
+				.filter(|row| row.id.eq(pool.id))
+				.delete(&sys)
+				.await
+				.unwrap();
+			return;
+		}
+		"the action has all it asked for" => {
+			let mut action = ActionRow::get(&sys, case.action.id).await.unwrap();
+			action.verified_completions = 1;
+			action.max_verified_completions = Some(1);
+			action.save(&sys).await.unwrap();
+		}
+		_ => unreachable!("{change}"),
+	}
+	pool.save(&sys).await.unwrap();
+}
+
+/// A check, or this reviewer, accepts the proof that nobody turned down.
+async fn accept_other_proof(world: &World, reviewer: Option<&Person>) {
+	let sys = world.db.system("accept the proof that wasn't turned down");
+	let rejected = EvidenceDecision::query()
+		.filter(|row| row.status.eq("rejected"))
+		.one(&sys)
+		.await
+		.unwrap();
+	let other = Evidence::query()
+		.filter(|row| row.id.ne(rejected.evidence_id))
+		.one(&sys)
+		.await
+		.unwrap();
+	NewEvidenceDecision {
+		evidence_id: other.id,
+		status: "accepted".into(),
+		verifier_type: reviewer.map_or("geofence", |_| "human-review").into(),
+		reason_code: "accepted_in_a_test".into(),
+		summary: String::new(),
+		reviewed_by: reviewer.map(Person::account),
+	}
+	.insert(&sys)
+	.await
+	.unwrap();
+}
+
+/// What the appealed attempt was paid once `who` accepted the appeal.
+async fn paid_by_accepting(world: &World, case: &OpenAppeal, who: &Person) -> Option<i64> {
+	let decided = world.call(&who.identity, case.resolve(true)).await.unwrap();
+	assert_eq!(decided.reward_label, None, "only of one that waits");
+	let sys = world.db.system("read what an accepted appeal paid");
+	let attempt = Attempt::query().one(&sys).await.unwrap();
+	RewardPayoutRow::query()
+		.filter(|row| row.attempt_id.eq(attempt.id.uuid()))
+		.first(&sys)
+		.await
+		.unwrap()
+		.map(|payout| payout.amount)
+}
+
+#[tokio::test]
+async fn an_appeal_names_the_reward_exactly_when_accepting_it_pays_one() {
+	const MARKET: &str = "book market";
+	for (title, change, label) in [
+		(MARKET, "as it was", Some("1 USDC")),
+		(MARKET, "the reward ended since", Some("1 USDC")),
+		(MARKET, "the reward ended before the proof came", None),
+		(MARKET, "the creator can take the rest back", None),
+		(MARKET, "the escrow was never funded", None),
+		(MARKET, "every payout is taken", None),
+		(MARKET, "they won it before", None),
+		(MARKET, "there is no reward", None),
+		(MARKET, "the action has all it asked for", None),
+		("Westminster", "its other proof waits", None),
+		("Westminster", "its other proof is accepted", Some("2 USDC")),
+		(
+			"Westminster",
+			"its other proof was held for its reward",
+			Some("2 USDC"),
+		),
+	] {
+		let world = world().await;
+		let case = OpenAppeal::new(&world, title).await;
+		change_reward(&world, &case, change).await;
+		for who in [&case.creator, &case.reviewer] {
+			let item = case.listed(&world, &who.identity).await;
+			assert!(!item.accept_blocked, "{change}");
+			assert_eq!(item.reward_label.as_deref(), label, "{change}");
+		}
+		let paid = paid_by_accepting(&world, &case, &case.creator).await;
+		let paid = paid.map(|atoms| format!("{} USDC", atoms / 1_000_000));
+		assert_eq!(paid.as_deref(), label, "{change}");
+	}
+}
+
+#[tokio::test]
+async fn a_large_reward_is_named_to_a_reviewer_once_one_has_seen_the_other_proof() {
+	for (seen_by_reviewer, label) in [(false, None), (true, Some("2 USDC"))] {
+		let world = world_of_large_rewards().await;
+		let case = OpenAppeal::new(&world, "Westminster").await;
+		accept_other_proof(&world, seen_by_reviewer.then_some(&case.reviewer)).await;
+		// The creator can't accept this one.
+		let item = case.listed(&world, &case.creator.identity).await;
+		assert!(item.accept_blocked);
+		assert_eq!(item.reward_label, None);
+		let item = case.listed(&world, &case.reviewer.identity).await;
+		assert_eq!(item.reward_label.as_deref(), label);
+		let paid = paid_by_accepting(&world, &case, &case.reviewer).await;
+		assert_eq!(paid.is_some(), seen_by_reviewer);
+	}
+}
+
+#[tokio::test]
+async fn each_appeal_in_a_list_names_its_own_reward() {
+	let world = world().await;
+	let bridge = OpenAppeal::new(&world, "Westminster").await;
+	accept_other_proof(&world, None).await;
+	let market = OpenAppeal::new(&world, "book market").await;
+	let other = world.person("other@example.com").await;
+	let db = world.db.system("appeal about the same action in a test");
+	let other = plant_appeal(&db, &market, &other, "other".into()).await;
+	let labels = async || {
+		let listed = world
+			.call(&bridge.creator.identity, ListReviewAppeals { after: None })
+			.await
+			.unwrap();
+		[&bridge.id, &market.id, &other].map(|id| {
+			let item = listed.iter().find(|item| item.id == *id).unwrap();
+			item.reward_label.clone()
+		})
+	};
+	let [two, one] = ["2 USDC", "1 USDC"].map(|label| Some(label.to_owned()));
+	assert_eq!(labels().await, [two.clone(), one.clone(), one.clone()]);
+	// What someone won with one action counts neither for another action nor for
+	// anyone else.
+	change_reward(&world, &market, "they won it before").await;
+	assert_eq!(labels().await, [two, None, one]);
+}
+
 /// A world in which every reward is large enough to need a reviewer.
 async fn world_of_large_rewards() -> World {
 	let mut rewards = planted_rewards();
@@ -2671,6 +2875,73 @@ async fn postgres_counts_every_appeal_and_lists_them_all() {
 	more_appeals_than_one_answer_lists(&build_world(db, rewards)).await;
 }
 
+/// The same proof and refusal as in `case` for the same action, with an appeal by
+/// `who`. Returns the appeal's id.
+async fn plant_appeal(db: &Db, case: &OpenAppeal, who: &Person, key: String) -> String {
+	let first = Appeal::get(db, Id::from_uuid(case.id.parse().unwrap()))
+		.await
+		.unwrap();
+	let proof = Evidence::query()
+		.filter(|row| row.attempt_id.eq(first.attempt_id))
+		.one(db)
+		.await
+		.unwrap();
+	let attempt = NewAttempt {
+		action_id: case.action.id,
+		participant_id: who.account(),
+		period_key: key.clone(),
+		idempotency_key: key,
+		status: "rejected".into(),
+		verification_score: None,
+		rejection_code: Some("proof_rejected".into()),
+		reward_outcome: None,
+		submitted_at: Some(chrono::Utc::now()),
+		verified_at: None,
+	}
+	.insert(db)
+	.await
+	.unwrap();
+	let evidence = NewEvidence {
+		attempt_id: attempt.id,
+		requirement_key: proof.requirement_key,
+		kind: proof.kind,
+		storage_path: proof.storage_path,
+		storage_version_id: proof.storage_version_id,
+		mime_type: proof.mime_type,
+		sha256_digest: proof.sha256_digest,
+		byte_length: proof.byte_length,
+		provenance_level: proof.provenance_level,
+		capture_manifest: None,
+		capture_signature: None,
+		capture_public_key: None,
+		capture_key_id: None,
+		capture_key_storage: None,
+		measurement: None,
+		captured_at: proof.captured_at,
+	}
+	.insert(db)
+	.await
+	.unwrap();
+	NewEvidenceDecision {
+		evidence_id: evidence.id,
+		status: "rejected".into(),
+		verifier_type: "human-review".into(),
+		reason_code: "manual_review_rejected".into(),
+		summary: "Not clear enough.".into(),
+		reviewed_by: Some(case.reviewer.account()),
+	}
+	.insert(db)
+	.await
+	.unwrap();
+	let appeal = NewAppeal {
+		attempt_id: attempt.id,
+		participant_id: who.account(),
+		reason: "Please look again.".into(),
+		status: "open".into(),
+	};
+	appeal.insert(db).await.unwrap().id.to_string()
+}
+
 /// The creator has to leave the oldest hundred and one to the reviewers. Only
 /// the newest is theirs to answer, because nobody can accept it.
 async fn more_appeals_than_one_answer_lists(world: &World) {
@@ -2678,64 +2949,8 @@ async fn more_appeals_than_one_answer_lists(world: &World) {
 	let case = OpenAppeal::new(world, "book market").await;
 	let ada = world.person("ada@example.com").await;
 	let db = world.db.system("send many more appeals in a test");
-	let proof = Evidence::query().one(&db).await.unwrap();
 	for index in 0..OLDER {
-		let attempt = NewAttempt {
-			action_id: case.action.id,
-			participant_id: ada.account(),
-			period_key: format!("older-{index}"),
-			idempotency_key: format!("older-{index}"),
-			status: "rejected".into(),
-			verification_score: None,
-			rejection_code: Some("proof_rejected".into()),
-			reward_outcome: None,
-			submitted_at: Some(chrono::Utc::now()),
-			verified_at: None,
-		}
-		.insert(&db)
-		.await
-		.unwrap();
-		let evidence = NewEvidence {
-			attempt_id: attempt.id,
-			requirement_key: proof.requirement_key.clone(),
-			kind: proof.kind.clone(),
-			storage_path: proof.storage_path.clone(),
-			storage_version_id: proof.storage_version_id.clone(),
-			mime_type: proof.mime_type.clone(),
-			sha256_digest: proof.sha256_digest.clone(),
-			byte_length: proof.byte_length,
-			provenance_level: proof.provenance_level.clone(),
-			capture_manifest: None,
-			capture_signature: None,
-			capture_public_key: None,
-			capture_key_id: None,
-			capture_key_storage: None,
-			measurement: None,
-			captured_at: proof.captured_at,
-		}
-		.insert(&db)
-		.await
-		.unwrap();
-		NewEvidenceDecision {
-			evidence_id: evidence.id,
-			status: "rejected".into(),
-			verifier_type: "human-review".into(),
-			reason_code: "manual_review_rejected".into(),
-			summary: "Not clear enough.".into(),
-			reviewed_by: Some(case.reviewer.account()),
-		}
-		.insert(&db)
-		.await
-		.unwrap();
-		NewAppeal {
-			attempt_id: attempt.id,
-			participant_id: ada.account(),
-			reason: "Please look again.".into(),
-			status: "open".into(),
-		}
-		.insert(&db)
-		.await
-		.unwrap();
+		plant_appeal(&db, &case, &ada, format!("older-{index}")).await;
 	}
 	// All in one moment, so only their ids say which one comes next.
 	Appeal::update()
@@ -2781,6 +2996,11 @@ async fn more_appeals_than_one_answer_lists(world: &World) {
 	let ids = first.iter().chain(&rest).map(|item| &item.id);
 	let ids = ids.collect::<std::collections::HashSet<_>>();
 	assert_eq!(ids.len(), 102, "each of them once");
+
+	// Accepting one of them would pay, whichever a reviewer picks.
+	for item in list(&case.reviewer, None).await {
+		assert_eq!(item.reward_label.as_deref(), Some("1 USDC"));
+	}
 
 	assert_eq!(waiting(world, &case.creator.identity).await, 1);
 	assert_eq!(waiting(world, &case.reviewer.identity).await, OLDER + 1);

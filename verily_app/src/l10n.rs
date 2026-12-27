@@ -751,14 +751,22 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Accept`
 	fn appeals_accept(&self) -> &'static str;
-	/// Explains accepting an appeal.
+	/// Explains accepting an appeal when nobody earns a reward by it, or when that isn't sure.
 	///
 	/// `Accepting counts the proof as verified.`
 	fn appeals_accept_body(&self) -> &'static str;
+	/// Shown instead of appealsAcceptBody when accepting an appeal would earn its sender a payout. It's sent once they've linked a wallet, so don't say that it's paid at once.
+	///
+	/// `Accepting counts the proof as verified, and they earn {amount} from the action's reward.`
+	fn appeals_accept_reward(&self, amount: &str) -> String;
 	/// Title of the accept confirmation.
 	///
 	/// `Accept this appeal?`
 	fn appeals_accept_title(&self) -> &'static str;
+	/// Above the list of appeals after one was accepted, because its card is gone by then. The proof can still wait for one of Verily's reviewers, so don't say that it's verified or paid.
+	///
+	/// `You accepted the appeal about “{action}”.`
+	fn appeals_accepted(&self, action: &str) -> String;
 	/// Shown when an appeal was decided or withdrawn before this decision arrived. The appeal itself may have left the list.
 	///
 	/// `That appeal was already decided, so your answer wasn't saved.`
@@ -787,9 +795,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{count, plural, =1{There are more than this one. Whoever has waited longest comes first.} other{There are more than these {count}. Whoever has waited longest comes first.}}`
 	fn appeals_more_follow(&self, count: i64) -> String;
-	/// Hint for the resolution note, which the participant sees.
+	/// Under the answer to an appeal. Accept and Reject are off until something is written, and the person who appealed reads it.
 	///
-	/// `Why, in a sentence. They'll see this.`
+	/// `You can decide once you've said why, in a sentence. They'll read it.`
 	fn appeals_note_hint(&self) -> &'static str;
 	/// Label of the appeal resolution note.
 	///
@@ -819,6 +827,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Reject this appeal?`
 	fn appeals_reject_title(&self) -> &'static str;
+	/// Above the list of appeals after one was rejected, because its card is gone by then.
+	///
+	/// `You rejected the appeal about “{action}”.`
+	fn appeals_rejected(&self, action: &str) -> String;
 	/// Which proof an appeal is about, and its kind.
 	///
 	/// `{requirement} · {kind}`
@@ -831,10 +843,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn't save that. Try again.`
 	fn appeals_save_failed(&self) -> &'static str;
-	/// Confirms an appeal decision.
-	///
-	/// `Appeal decided.`
-	fn appeals_saved(&self) -> &'static str;
 	/// When an appeal was sent, under the action's name.
 	///
 	/// `Sent {date}`
@@ -847,18 +855,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Show the next ones`
 	fn appeals_show_next(&self) -> &'static str;
-	/// An appeal the creator accepted.
-	///
-	/// `You accepted this appeal`
-	fn appeals_status_accepted(&self) -> &'static str;
 	/// An appeal waiting for the creator.
 	///
 	/// `Waiting for you`
 	fn appeals_status_pending(&self) -> &'static str;
-	/// An appeal the creator turned down.
-	///
-	/// `You turned this appeal down`
-	fn appeals_status_rejected(&self) -> &'static str;
 	/// Title of the creator's appeals list.
 	///
 	/// `Appeals on your actions`
@@ -7485,8 +7485,16 @@ impl Messages for En {
 	fn appeals_accept_body(&self) -> &'static str {
 		"Accepting counts the proof as verified."
 	}
+	fn appeals_accept_reward(&self, amount: &str) -> String {
+		format!(
+			"Accepting counts the proof as verified, and they earn {amount} from the action's reward."
+		)
+	}
 	fn appeals_accept_title(&self) -> &'static str {
 		"Accept this appeal?"
+	}
+	fn appeals_accepted(&self, action: &str) -> String {
+		format!("You accepted the appeal about “{action}”.")
 	}
 	fn appeals_already_decided(&self) -> &'static str {
 		"That appeal was already decided, so your answer wasn't saved."
@@ -7514,7 +7522,7 @@ impl Messages for En {
 		}
 	}
 	fn appeals_note_hint(&self) -> &'static str {
-		"Why, in a sentence. They'll see this."
+		"You can decide once you've said why, in a sentence. They'll read it."
 	}
 	fn appeals_note_label(&self) -> &'static str {
 		"Your answer"
@@ -7537,6 +7545,9 @@ impl Messages for En {
 	fn appeals_reject_title(&self) -> &'static str {
 		"Reject this appeal?"
 	}
+	fn appeals_rejected(&self, action: &str) -> String {
+		format!("You rejected the appeal about “{action}”.")
+	}
 	fn appeals_requirement(&self, requirement: &str, kind: &str) -> String {
 		format!("{requirement} · {kind}")
 	}
@@ -7545,9 +7556,6 @@ impl Messages for En {
 	}
 	fn appeals_save_failed(&self) -> &'static str {
 		"We couldn't save that. Try again."
-	}
-	fn appeals_saved(&self) -> &'static str {
-		"Appeal decided."
 	}
 	fn appeals_sent(&self, date: &str) -> String {
 		format!("Sent {date}")
@@ -7558,14 +7566,8 @@ impl Messages for En {
 	fn appeals_show_next(&self) -> &'static str {
 		"Show the next ones"
 	}
-	fn appeals_status_accepted(&self) -> &'static str {
-		"You accepted this appeal"
-	}
 	fn appeals_status_pending(&self) -> &'static str {
 		"Waiting for you"
-	}
-	fn appeals_status_rejected(&self) -> &'static str {
-		"You turned this appeal down"
 	}
 	fn appeals_title(&self) -> &'static str {
 		"Appeals on your actions"

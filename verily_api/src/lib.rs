@@ -1573,6 +1573,10 @@ pub struct AppealItem {
 	/// Nothing when there is none, or when it's deleted already.
 	#[serde(default)]
 	pub proof_until_unix: Option<i64>,
+	/// What accepting it would pay from the action's reward, such as `2 USDC`.
+	/// Nothing when it wouldn't pay now, or when the server can't be sure.
+	#[serde(default)]
+	pub reward_label: Option<String>,
 	/// Whether there are more after this one than the answer holds. Only said
 	/// of the last one in it, whose id asks for the rest.
 	#[serde(default)]
@@ -2071,12 +2075,15 @@ mod tests {
 		});
 		let old: AppealItem = serde_json::from_value(appeal.clone()).unwrap();
 		assert!(old.accept_blocked && !old.reviewer_can_accept);
-		// It doesn't say when it was sent or whether more follow either.
+		// It doesn't say when it was sent, what accepting it pays, or whether more
+		// follow either.
 		assert_eq!((old.sent_at_unix, old.proof_until_unix), (None, None));
+		assert_eq!(old.reward_label, None);
 		assert!(!old.more_follow);
 		appeal["reviewer_can_accept"] = serde_json::json!(true);
 		appeal["sent_at_unix"] = serde_json::json!(1);
 		appeal["proof_until_unix"] = serde_json::json!(2);
+		appeal["reward_label"] = serde_json::json!("2 USDC");
 		appeal["more_follow"] = serde_json::json!(true);
 		let new: AppealItem = serde_json::from_value(appeal.clone()).unwrap();
 		assert!(new.accept_blocked && new.reviewer_can_accept);

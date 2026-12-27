@@ -473,9 +473,11 @@ sends no email or notification about them, so look there now and then. Open
 2. Look at every rejected photo, video, or recording. **Accept** and **Reject**
    stay off until you have. The links work for five minutes, and **Reload
    proof** gets new ones.
-3. Write **Your answer**. It's required, and they'll see it.
+3. Write **Your answer**. You can't decide without one, and they'll read it.
 4. Select **Accept** to count the proof as verified, or **Reject** to keep the
-   decision.
+   decision. If they earn a reward when you accept, the appeal says how much.
+
+The appeal then leaves the list, and the top of the list says what you decided.
 
 Answer quickly. If you accept, their reward is paid only while a payout is left
 and the refund date hasn't passed. The proof is deleted 30 days after the
@@ -499,7 +501,7 @@ for them: the proof is deleted 30 days after the appeal, and the reward is paid
 only while a payout is left and the refund date hasn't passed.
 
 After you accept, one of Verily's reviewers may still look at the proof before
-it counts.
+it counts and earns the reward.
 
 <img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-26-b/appeal.png" alt="An appeal on Climb Arthur's Seat that is waiting for you: the participant's words, what the photo had to show, the photo itself with low cloud above the rooftops of a city, a Reload proof button, a filled-in Your answer field, and the Accept and Reject buttons." width="390">
 
