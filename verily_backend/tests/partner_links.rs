@@ -2827,7 +2827,12 @@ async fn postgres_answers_an_app_without_reading_its_history() {
 	let parsed = url::Url::parse(&url).unwrap();
 	assert!(matches!(parsed.scheme(), "postgres" | "postgresql"));
 	assert_eq!(parsed.path(), "/verily_partner_lookups_test");
-	let db = Db::connect(&url).await.unwrap();
+	// Names the connections whose reads count.
+	let mut named = parsed;
+	named
+		.query_pairs_mut()
+		.append_pair("application_name", "partner_lookups_test");
+	let db = Db::connect(named.as_str()).await.unwrap();
 	assert_eq!(
 		db.applied_migrations().await.unwrap(),
 		Vec::<String>::new(),
@@ -2896,8 +2901,8 @@ async fn postgres_answers_an_app_without_reading_its_history() {
 	let after = after.system("count what the requests read");
 	let ended = after
 		.fetch(Statement::new(
-			"SELECT bool_and(pg_terminate_backend(pid, 30000)) FROM pg_stat_activity WHERE datname = \
-			 current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()",
+			"SELECT bool_and(pg_terminate_backend(pid, 30000)) FROM pg_stat_activity WHERE \
+			 application_name = 'partner_lookups_test'",
 			Vec::new(),
 		))
 		.await
