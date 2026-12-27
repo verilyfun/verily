@@ -3491,9 +3491,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Say a little more: at least 20 characters.`
 	fn editor_prompt_too_short(&self) -> &'static str;
-	/// Explains why phone proof cannot be added next to App confirmation.
+	/// Explains why App confirmation and other proof can't be chosen together. It names the choice as doProofApp does.
 	///
-	/// `An App's confirmation is the only proof on its action. Remove it to add phone proof.`
+	/// `“App confirms” has to be the only proof.`
 	fn editor_proof_app_only(&self) -> &'static str;
 	/// Section heading for an action's requirements.
 	///
@@ -3519,10 +3519,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Add at least one proof.`
 	fn editor_proof_none(&self) -> &'static str;
-	/// Explains why App confirmation cannot be added next to phone proof.
+	/// Button under editorProofAppOnly. It chooses the proof that was pressed and unticks the others.
 	///
-	/// `App confirmation can't be mixed with phone proof. Remove the other proofs to use it.`
-	fn editor_proof_phone_only(&self) -> &'static str;
+	/// `Use “{proof}” instead`
+	fn editor_proof_switch(&self, proof: &str) -> String;
 	/// Label of a proof's title field.
 	///
 	/// `What to call it`
@@ -9727,7 +9727,7 @@ impl Messages for En {
 		"Say a little more: at least 20 characters."
 	}
 	fn editor_proof_app_only(&self) -> &'static str {
-		"An App's confirmation is the only proof on its action. Remove it to add phone proof."
+		"“App confirms” has to be the only proof."
 	}
 	fn editor_proof_heading(&self) -> &'static str {
 		"Proof"
@@ -9747,8 +9747,8 @@ impl Messages for En {
 	fn editor_proof_none(&self) -> &'static str {
 		"Add at least one proof."
 	}
-	fn editor_proof_phone_only(&self) -> &'static str {
-		"App confirmation can't be mixed with phone proof. Remove the other proofs to use it."
+	fn editor_proof_switch(&self, proof: &str) -> String {
+		format!("Use “{proof}” instead")
 	}
 	fn editor_proof_title_label(&self) -> &'static str {
 		"What to call it"

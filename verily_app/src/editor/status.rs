@@ -2359,7 +2359,7 @@ pub(super) mod tests {
 		"This draft was changed somewhere else. You're looking at the newer version now.";
 
 	/// What somebody saved or published on another device.
-	fn elsewhere(status: DraftStatus) -> DraftInput {
+	pub(in crate::editor) fn elsewhere(status: DraftStatus) -> DraftInput {
 		DraftInput {
 			revision: Some(2),
 			title: "Photograph the river at noon".into(),
@@ -2632,7 +2632,7 @@ pub(super) mod tests {
 			screen.ui.tap(&app).unwrap();
 			screen.later(later);
 			assert_eq!(screen.shows(CHANGED), 1);
-			assert_eq!(screen.shows(l10n.editor_proof_phone_only()), 1);
+			assert_eq!(screen.shows(l10n.editor_proof_app_only()), 1);
 			assert_eq!(screen.title(), "Film the river");
 		}
 	}

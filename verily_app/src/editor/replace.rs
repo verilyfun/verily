@@ -2,11 +2,9 @@
 
 use std::sync::Arc;
 
-use leptoskit::native::Role;
-use leptoskit::prelude::{
-	Element, FocusRequest, Fragment, Get, Reveal, RwSignal, ScrollAlign, Set, View,
-};
+use leptoskit::prelude::{Element, FocusRequest, Fragment, Get, Reveal, RwSignal, Set, View};
 
+use super::notice::answer;
 use super::rules::Form;
 use crate::chrome;
 use crate::l10n::use_l10n;
@@ -197,23 +195,19 @@ impl Replacing {
 			replace();
 		};
 		// The room below keeps the answers apart from the next template.
-		View()
-			.class(theme::STACK)
-			.class("pb-3")
-			.child(chrome::Body(text).role(Role::Alert))
-			.child(
-				View().class(theme::ROW).children(
-					Fragment::new()
-						.with(chrome::Quiet(l10n.editor_replace(), replace, false, 241))
-						.with(chrome::Quiet(l10n.editor_replace_keep(), close, false, 243)),
-				),
-			)
-			.reveal_on(self.reveal, ScrollAlign::Nearest)
+		answer(text, self.reveal).class("pb-3").child(
+			View().class(theme::ROW).children(
+				Fragment::new()
+					.with(chrome::Quiet(l10n.editor_replace(), replace, false, 241))
+					.with(chrome::Quiet(l10n.editor_replace_keep(), close, false, 243)),
+			),
+		)
 	}
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+	use leptoskit::native::Role;
 	use leptoskit::query::use_query_client;
 	use leptoskit::rpc::FnError;
 	use leptoskit_testing::Finder;
@@ -230,10 +224,10 @@ mod tests {
 	use crate::partner_test::{ButtonState, button};
 	use crate::state::query_scope;
 
-	const TEMPLATES: &str = "Or start from a template";
-	const DESCRIBE: &str = "Describe the action";
-	const DRAFT: &str = "Draft it for me";
-	const LAKE: &str = "Film a lake";
+	pub(in crate::editor) const TEMPLATES: &str = "Or start from a template";
+	pub(in crate::editor) const DESCRIBE: &str = "Describe the action";
+	pub(in crate::editor) const DRAFT: &str = "Draft it for me";
+	pub(in crate::editor) const LAKE: &str = "Film a lake";
 	const SQUATS: &str = "Ten squats";
 	const WITH_LAKE: &str = "Replace what you've written with “Film a lake”?";
 	const WITH_DRAFT: &str = "Replace what you've written with a new draft?";
@@ -241,9 +235,9 @@ mod tests {
 		"Your draft is ready, but you've changed the form since. Replace what you've written?";
 	const REPLACE: &str = "Replace it";
 	const KEEP: &str = "Keep what I wrote";
-	const READY: &str = "Draft ready. Check every field before you save.";
-	const TOO_SHORT: &str = "Say a little more: at least 20 characters.";
-	const FAILED: &str =
+	pub(in crate::editor) const READY: &str = "Draft ready. Check every field before you save.";
+	pub(in crate::editor) const TOO_SHORT: &str = "Say a little more: at least 20 characters.";
+	pub(in crate::editor) const FAILED: &str =
 		"We couldn’t draft that action. Try rewording it or start from a template.";
 
 	fn template(id: &str, title: &str, kind: ProofKind) -> ActionTemplateItem {
@@ -260,7 +254,7 @@ mod tests {
 		}
 	}
 
-	fn blank() -> Screen {
+	pub(in crate::editor) fn blank() -> Screen {
 		let mut screen = Screen::open(Route::NewAction);
 		screen.owner.with(|| {
 			use_query_client().set_query_data(
@@ -276,13 +270,13 @@ mod tests {
 		screen
 	}
 
-	fn enter(screen: &mut Screen, label: &str, text: &str) {
+	pub(in crate::editor) fn enter(screen: &mut Screen, label: &str, text: &str) {
 		let field = Finder::aria_role(Role::TextBox, label);
 		screen.ui.enter_text(&field, text).unwrap();
 		screen.ui.pump();
 	}
 
-	fn tick(screen: &mut Screen, label: &str) {
+	pub(in crate::editor) fn tick(screen: &mut Screen, label: &str) {
 		let proof = Finder::aria_role(Role::Checkbox, label);
 		screen.ui.tap(&proof).unwrap();
 		screen.ui.pump();
@@ -306,7 +300,10 @@ mod tests {
 	}
 
 	/// An AI draft that says when it happens.
-	fn drafted(title: &str, schedule: Option<DraftSchedule>) -> ActionDraftSuggestion {
+	pub(in crate::editor) fn drafted(
+		title: &str,
+		schedule: Option<DraftSchedule>,
+	) -> ActionDraftSuggestion {
 		ActionDraftSuggestion {
 			draft: DraftInput {
 				title: title.into(),
@@ -331,7 +328,7 @@ mod tests {
 		})
 	}
 
-	fn describe(screen: &mut Screen) {
+	pub(in crate::editor) fn describe(screen: &mut Screen) {
 		screen.press(DESCRIBE);
 		enter(screen, DESCRIBE, "Walk around a park near you");
 	}
@@ -689,8 +686,19 @@ mod tests {
 		screen.settle();
 		assert_eq!(screen.title(), "Walk around the park");
 		assert_eq!(screen.buttons(&starters), [1, 1]);
+		// Until it's saved, "Draft ready" is there to be read.
+		screen.open_from_list("river", DraftStatus::Draft);
+		assert_eq!(screen.shows(READY), 1);
+		assert_eq!(screen.buttons(&starters), [1, 1]);
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision: 2,
+		}));
+		screen.press(SAVE);
+		screen.settle();
 		screen.open_from_list("river", DraftStatus::Draft);
 		assert_eq!(screen.title(), "Walk around the park");
+		assert_eq!(screen.shows(READY), 0);
 		assert_eq!(screen.buttons(&starters), [0, 0]);
 	}
 

@@ -473,13 +473,18 @@
   "@editorProofMaxReached": {
     "description": "Shown when five proofs already exist."
   },
-  "editorProofAppOnly": "An App's confirmation is the only proof on its action. Remove it to add phone proof.",
+  "editorProofAppOnly": "“App confirms” has to be the only proof.",
   "@editorProofAppOnly": {
-    "description": "Explains why phone proof cannot be added next to App confirmation."
+    "description": "Explains why App confirmation and other proof can't be chosen together. It names the choice as doProofApp does."
   },
-  "editorProofPhoneOnly": "App confirmation can't be mixed with phone proof. Remove the other proofs to use it.",
-  "@editorProofPhoneOnly": {
-    "description": "Explains why App confirmation cannot be added next to phone proof."
+  "editorProofSwitch": "Use “{proof}” instead",
+  "@editorProofSwitch": {
+    "description": "Button under editorProofAppOnly. It chooses the proof that was pressed and unticks the others.",
+    "placeholders": {
+      "proof": {
+        "type": "String"
+      }
+    }
   },
   "editorKindLocation": "Be at a place",
   "@editorKindLocation": {
