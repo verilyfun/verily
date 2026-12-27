@@ -27,6 +27,7 @@ use verily_app::ops::SendWebhookTest;
 use verily_app::ops::UpdateApp;
 use verily_backend::schema::NewAccountClosureRow;
 use verily_backend::schema::NewModerationCaseRow;
+use verily_backend::schema::NewVerilyAppWebhookDeliveryRow;
 use verily_backend::schema::VerilyAppRow;
 use verily_backend::schema::VerilyAppWebhookDeliveryRow;
 
@@ -266,4 +267,37 @@ async fn an_app_gets_at_most_ten_tests_in_ten_minutes() {
 		.unwrap();
 	scene.send().await.unwrap();
 	assert_conflict(scene.send().await, "tooManyTests");
+}
+
+/// Calls that were queued at the same moment keep their places.
+#[tokio::test]
+async fn calls_of_one_moment_are_listed_in_the_order_of_their_ids() {
+	let scene = Scene::new().await;
+	let moment = Utc::now();
+	let mut ids = (0..60).map(|_| Id::new()).collect::<Vec<_>>();
+	ids.sort_unstable();
+	// The newest id is stored first, so the order they came in is another one.
+	for id in ids.iter().rev() {
+		let call = NewVerilyAppWebhookDeliveryRow {
+			app_id: Id::from_uuid(scene.app.parse().unwrap()),
+			event_type: "webhook.test".into(),
+			dedupe_key: None,
+			payload_json: "{}".into(),
+			status: "delivered".into(),
+			attempts: 1,
+			last_status_code: Some(200),
+			failure: None,
+		};
+		let stored = call.insert(&scene.db()).await.unwrap().id;
+		VerilyAppWebhookDeliveryRow::update()
+			.filter(|row| row.id.eq(stored))
+			.set(|row| row.id, *id)
+			.set(|row| row.created_at, moment)
+			.run(&scene.db())
+			.await
+			.unwrap();
+	}
+	let newest = ids.iter().rev().take(50).map(ToString::to_string);
+	let calls = scene.calls().await.into_iter().map(|call| call.id);
+	assert_eq!(calls.collect::<Vec<_>>(), newest.collect::<Vec<_>>());
 }

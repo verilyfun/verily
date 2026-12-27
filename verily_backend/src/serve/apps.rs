@@ -508,6 +508,7 @@ pub async fn list_app_deliveries(
 	let rows = VerilyAppWebhookDeliveryRow::query()
 		.filter(|r| r.app_id.eq(app.id))
 		.order_by(|r| r.created_at.desc())
+		.order_by(|r| r.id.desc())
 		.limit(LISTED.into())
 		.all(cx.db())
 		.await

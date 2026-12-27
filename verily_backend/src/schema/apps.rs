@@ -79,7 +79,7 @@ pub struct VerilyAppRedirectUriRow {
 /// Durable link between a Verily account and an external partner user id.
 #[table(
 	name = "verily_app_links",
-	index(app_id),
+	index(app_id, external_user_id),
 	index(account_id),
 	unique(subject)
 )]
@@ -119,8 +119,8 @@ pub struct VerilyAppLinkCodeRow {
 /// Partner-posted confirmation that an external requirement was met.
 #[table(
 	name = "verily_app_confirmations",
-	index(app_id),
 	index(app_id, created_at),
+	index(app_id, idempotency_key),
 	index(action_id)
 )]
 pub struct VerilyAppConfirmationRow {
@@ -206,7 +206,7 @@ pub struct VerilyAppPullCheckRow {
 /// Partner webhook event and delivery attempt tracking.
 #[table(
 	name = "verily_app_webhook_deliveries",
-	index(app_id),
+	index(app_id, created_at),
 	index(status),
 	unique(app_id, dedupe_key)
 )]
@@ -254,6 +254,7 @@ pub struct VerilyAppWebhookDeliveryRow {
 #[table(
 	name = "verification_requests",
 	index(app_id, created_at),
+	index(app_id, participant_id, accepted_at),
 	index(status, expires_at),
 	index(attempt_id),
 	unique(code_hash)
