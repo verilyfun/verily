@@ -95,7 +95,7 @@ fn page(
 	// before it calls that an error, but the first answer is clear enough.
 	let gone = move || {
 		let error = detail.error().or_else(|| detail.failure_reason());
-		error.is_some_and(|error| is_gone(&error))
+		error.is_some_and(|error| availability::is_gone(&error))
 	};
 	let edit = navigation.clone();
 	let navigation = navigation.clone();
@@ -237,11 +237,6 @@ fn page(
 		)
 }
 
-/// Whether the server says that there's no such action.
-fn is_gone(error: &FnError) -> bool {
-	error.message() == "notFound"
-}
-
 /// Whether the person has nothing left to do here in this period.
 fn is_finished(item: &ActionDetail) -> bool {
 	let mine = item.mine.as_ref();
@@ -249,7 +244,8 @@ fn is_finished(item: &ActionDetail) -> bool {
 }
 
 /// What to call when an answer arrives. It asks the server again once the
-/// action is due to open or close, for as long as the page is on screen.
+/// action is due to open or close, for as long as the page is on screen and
+/// the action is there.
 ///
 /// The query's own refetch interval has one fixed length. This wait depends on
 /// every answer.
@@ -2102,6 +2098,7 @@ mod tests {
 		/// When the page asked, in seconds after the action opens on the phone.
 		asked: Arc<Mutex<Vec<i64>>>,
 		down: Arc<AtomicBool>,
+		withdrawn: Arc<AtomicBool>,
 		/// How many seconds the phone's clock is ahead of the server's.
 		fast: Arc<AtomicU64>,
 	}
@@ -2128,6 +2125,7 @@ mod tests {
 			crate::test_runtime::set_clock(time(at).timestamp_millis());
 			let asked = Arc::new(Mutex::new(Vec::new()));
 			let down = Arc::new(AtomicBool::new(false));
+			let withdrawn = Arc::new(AtomicBool::new(false));
 			let fast = Arc::new(AtomicU64::new(fast));
 			let ahead = fast.clone();
 			let current = move || {
@@ -2136,11 +2134,14 @@ mod tests {
 			};
 			let first = current();
 			let (requests, broken) = (asked.clone(), down.clone());
+			let away = withdrawn.clone();
 			let server = QueryScope::new(move |_: Args<GetAction>| {
 				let after = availability::now() - time(OPENS);
 				requests.lock().unwrap().push(after.num_seconds());
 				std::future::ready(if broken.load(Ordering::SeqCst) {
 					Err(FnError::Server("unavailable".into()))
+				} else if away.load(Ordering::SeqCst) {
+					Err(gone())
 				} else {
 					Ok(current())
 				})
@@ -2158,6 +2159,7 @@ mod tests {
 				navigation,
 				asked,
 				down,
+				withdrawn,
 				fast,
 			}
 		}
@@ -2258,6 +2260,33 @@ mod tests {
 		page.down.store(false, Ordering::SeqCst);
 		page.pass(70);
 		assert!(page.start().0);
+	}
+
+	/// It can be held for safety while someone's proof is being checked, or
+	/// before it was due to open or close.
+	#[test]
+	fn an_action_that_goes_away_is_not_asked_about_without_end() {
+		let visits: [fn() -> Dated; 3] = [
+			|| Dated::open("2026-12-24T08:59:50Z", 0),
+			|| Dated::open("2026-12-24T09:29:50Z", 0),
+			|| {
+				Dated::serving(OPENS, 0, |_| ActionDetail {
+					mine: Some(mine(AttemptStatus::Verifying)),
+					..action()
+				})
+			},
+		];
+		for visit in visits {
+			let mut page = visit();
+			page.withdrawn.store(true, Ordering::SeqCst);
+			for _ in 0..60 {
+				page.pass(5);
+			}
+			page.ui
+				.find(&Finder::text("This action isn't here"))
+				.unwrap();
+			assert_eq!(page.asked().len(), TRIES, "{:?}", page.asked());
+		}
 	}
 
 	#[test]

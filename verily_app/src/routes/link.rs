@@ -257,7 +257,9 @@ fn consent(
 	let nav = navigation.clone();
 	let expected = Route::Link(route.clone());
 	let shown = view.clone();
-	let choices = choices(&view, move |approve| {
+	// Until the new name is there, the buttons would answer for the old one.
+	let renaming = status.get() == Decision::Changed && details.is_fetching();
+	let choices = choices(&view, renaming, move |approve| {
 		if visit.try_get() != Some(true)
 			|| nav.current() != expected
 			|| !status.try_get().is_some_and(Decision::is_open)
@@ -346,7 +348,11 @@ fn outcome(decision: Decision, app: &str) -> Option<Element> {
 	))
 }
 
-fn choices(view: &AppLinkView, answer: impl Fn(bool) + Clone + Send + Sync + 'static) -> Element {
+fn choices(
+	view: &AppLinkView,
+	waits: bool,
+	answer: impl Fn(bool) + Clone + Send + Sync + 'static,
+) -> Element {
 	let l10n = use_l10n();
 	let name = &view.app_name;
 	let approve = answer.clone();
@@ -369,13 +375,13 @@ fn choices(view: &AppLinkView, answer: impl Fn(bool) + Clone + Send + Sync + 'st
 				.child(chrome::Primary(
 					l10n.app_link_approve(name),
 					move || approve(true),
-					false,
+					waits,
 					863,
 				))
 				.child(chrome::Quiet(
 					l10n.app_link_decline(),
 					move || answer(false),
-					false,
+					waits,
 					865,
 				)),
 		),
@@ -451,7 +457,8 @@ mod tests {
 			session_id: "session-id".into(),
 		};
 		let shown = view.clone();
-		let mut ui = tester(move || chrome::Page(Fragment::new().with(choices(&shown, |_| {}))));
+		let mut ui =
+			tester(move || chrome::Page(Fragment::new().with(choices(&shown, false, |_| {}))));
 		let destination = Finder::text(uri.clone());
 		ui.resize(320.0, 1000.0).unwrap();
 		let narrow = ui.find(&destination).unwrap().frame;
@@ -547,6 +554,84 @@ mod tests {
 		}
 	}
 
+	/// The page still shows the old name until the new one arrives.
+	#[test]
+	fn nobody_answers_for_a_name_that_has_changed() {
+		use crate::partner_test::ButtonState;
+		use leptoskit::prelude::GetUntracked;
+		use std::time::Duration;
+
+		crate::test_runtime::set_clock(1_000);
+		let link = Link {
+			app: vec!["hiker".into()],
+			redirect_uri: vec!["https://hiker.example/return".into()],
+			state: Vec::new(),
+		};
+		let names = Mutex::new(vec!["Walker", "Hiker"]);
+		let server = QueryScope::new(move |args: Args<DescribeAppLink>| {
+			let app_name = names.lock().unwrap().pop().unwrap();
+			let view = AppLinkView {
+				already_linked: false,
+				app_id: "private-app-id".into(),
+				app_name: app_name.into(),
+				redirect_uri: args.into_inner().redirect_uri,
+				state: None,
+				session_id: "session-id".into(),
+			};
+			async move {
+				leptoskit::query::sleep(Duration::from_secs(2)).await;
+				Ok::<_, FnError>(view)
+			}
+		})
+		.with_name("link");
+		let request = link.request().unwrap();
+		let nav = Navigation::new(Route::Link(link.clone()));
+		let changed = Arc::new(Mutex::new(None));
+		let refuse = changed.clone();
+		let client = leptoskit::query::QueryClient::new();
+		let mut ui = tester(move || {
+			client.provide();
+			let (server, args) = (server.clone(), request.clone());
+			let details = remember("link.details", || {
+				let args = move || Args::new(args.clone());
+				use_query_in(
+					client.clone(),
+					server,
+					args,
+					QueryObserverOptions::default(),
+				)
+			})
+			.get_untracked();
+			// What the page does once the server says that the name has changed.
+			let status = decision();
+			refuse.lock().unwrap().get_or_insert_with(|| {
+				Box::new(move || {
+					details.refetch();
+					status.set(Decision::Changed);
+				}) as Box<dyn Fn() + Send>
+			});
+			consent(&link, &nav, request.clone(), "session-id")
+		});
+		crate::test_runtime::advance(Duration::from_secs(2));
+		ui.pump();
+		let state = |ui: &leptoskit_testing::WidgetTester, name: &str| {
+			ButtonState::of(&ui.find(&button(name)).unwrap())
+		};
+		assert_eq!(state(&ui, "Link Hiker"), ButtonState::Ready);
+
+		changed.lock().unwrap().as_ref().unwrap()();
+		crate::test_runtime::settle();
+		ui.pump();
+		for name in ["Link Hiker", "Don't link"] {
+			assert_eq!(state(&ui, name), ButtonState::Disabled, "{name}");
+		}
+		crate::test_runtime::advance(Duration::from_secs(2));
+		ui.pump();
+		for name in ["Link Walker", "Don't link"] {
+			assert_eq!(state(&ui, name), ButtonState::Ready, "{name}");
+		}
+	}
+
 	#[test]
 	fn someone_who_linked_before_is_told_so() {
 		for (already_linked, words) in [
@@ -561,7 +646,7 @@ mod tests {
 				state: None,
 				session_id: "session-id".into(),
 			};
-			let ui = tester(move || choices(&view, |_| {}));
+			let ui = tester(move || choices(&view, false, |_| {}));
 			assert!(ui.tree().contains(words));
 			ui.find(&button("Link Hiker")).unwrap();
 		}
@@ -602,6 +687,7 @@ mod tests {
 						state: Some("opaque".into()),
 						session_id: "session-id".into(),
 					},
+					false,
 					move |decision| seen.lock().unwrap().push(decision),
 				)
 			});

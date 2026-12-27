@@ -175,7 +175,8 @@ where
 /// Every answer draws the page again, and a page that is drawn asks for what is
 /// out of date. A failure doesn't change that, so the page would ask without
 /// end. It keeps the failure it got on this visit instead, and asks again when
-/// something changes or on the next visit.
+/// something changes. The next visit always asks after a failure, also when what
+/// is known is still fresh.
 ///
 /// The screen has to remember what it knew on arrival. A row of a list can't, so
 /// that one uses [`row_options`].
@@ -191,8 +192,13 @@ where
 		.as_ref()
 		.map_or(0, |known| known.meta.error_update_count);
 	let before = remember_keyed(key, || failures).get_untracked();
-	let failed = failures != before && known.is_some_and(|known| known.error.is_some());
-	keeping(failed)
+	asking(if known.is_none_or(|known| known.error.is_none()) {
+		RefetchOn::Stale
+	} else if failures == before {
+		RefetchOn::Always
+	} else {
+		RefetchOn::Never
+	})
 }
 
 /// How a row of a list reads `key`, when it offers to try again after a failure.
@@ -202,19 +208,19 @@ where
 	S: ScopeLike,
 {
 	let known = use_query_client().get_query_state(scope, key);
-	keeping(known.is_some_and(|known| known.error.is_some()))
+	asking(if known.is_none_or(|known| known.error.is_none()) {
+		RefetchOn::Stale
+	} else {
+		RefetchOn::Never
+	})
 }
 
-/// Asks for what is out of date, unless what is known `failed`.
-fn keeping<T: QueryData, E: QueryError>(failed: bool) -> QueryObserverOptions<T, E> {
+/// When to ask as the page or row is drawn.
+fn asking<T: QueryData, E: QueryError>(when: RefetchOn) -> QueryObserverOptions<T, E> {
 	// Each covers one case: nothing was ever read, and something was.
 	QueryObserverOptions::new()
-		.with_options(QueryOptions::new().with_retry_on_mount(!failed))
-		.with_refetch_on_mount(if failed {
-			RefetchOn::Never
-		} else {
-			RefetchOn::Stale
-		})
+		.with_options(QueryOptions::new().with_retry_on_mount(when != RefetchOn::Never))
+		.with_refetch_on_mount(when)
 }
 
 #[cfg(test)]
@@ -411,5 +417,60 @@ mod tests {
 			assert_eq!(draw(&visit), 0, "loaded: {loaded}");
 			assert_eq!(draw(&ScreenState::new()), 1, "loaded: {loaded}");
 		}
+	}
+
+	/// Someone asked again, that failed, and they left. What was known before is
+	/// new enough to show, but the page would say that it couldn't be read.
+	#[test]
+	fn a_failure_is_not_kept_for_the_next_visit_because_older_data_is_fresh() {
+		use leptoskit::query::{QueryClient, QueryDefaults, QueryScope, use_query_with};
+		use leptoskit::remember::ScreenState;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::time::Duration;
+
+		crate::test_runtime::set_clock(5_000_000);
+		let asked = Arc::new(AtomicUsize::new(0));
+		let count = asked.clone();
+		// Only the first question fails.
+		let scope = QueryScope::new(move |_: u8| {
+			let failed = count.fetch_add(1, Ordering::SeqCst) == 0;
+			std::future::ready(if failed {
+				Err("offline".to_owned())
+			} else {
+				Ok(2)
+			})
+		})
+		.with_name("failing")
+		.with_retry(false);
+		let client = QueryClient::new()
+			.with_defaults(QueryDefaults::new().with_stale_time(Duration::from_secs(30)));
+		client.set_query_data(&scope, 1, 1);
+		let draw = |visit: &ScreenState, again: bool| {
+			let page = Owner::new();
+			page.with(|| {
+				client.provide();
+				visit.provide();
+				visit.build(|| {
+					let options = visit_options(&scope, &1);
+					let known = use_query_with(scope.clone(), || 1, options);
+					if again {
+						known.refetch();
+					}
+				});
+			});
+			crate::test_runtime::settle();
+			page.cleanup();
+			asked.load(Ordering::SeqCst)
+		};
+		let visit = ScreenState::new();
+		assert_eq!(draw(&visit, false), 0);
+		assert_eq!(draw(&visit, true), 1);
+		// LeptosKit asks nothing twice within two seconds.
+		crate::test_runtime::advance(Duration::from_secs(3));
+		assert_eq!(draw(&visit, false), 1);
+		let next = ScreenState::new();
+		assert_eq!(draw(&next, false), 2);
+		crate::test_runtime::advance(Duration::from_secs(3));
+		assert_eq!(draw(&next, false), 2, "it was answered");
 	}
 }
