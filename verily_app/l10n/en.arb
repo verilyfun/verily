@@ -1641,6 +1641,19 @@
   "@hubAppealsOpen": {
     "description": "Button that opens the appeals page."
   },
+  "hubAppealsWaiting": "{count, plural, =1{1 appeal is waiting for your answer} other{{count} appeals are waiting for your answer}}",
+  "@hubAppealsWaiting": {
+    "description": "Title of the card on Create and Me that shows only while appeals wait for this person. They can be on the person's own actions, or on anyone's for one of Verily's reviewers. Never zero.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "hubAppealsWaitingBody": "Their proof was rejected, and they asked for another look.",
+  "@hubAppealsWaitingBody": {
+    "description": "Under hubAppealsWaiting. 'They' are the people who sent the appeals, or the one person who did."
+  },
   "appsTitle": "Your Apps",
   "@appsTitle": {
     "description": "Title of the Verily Apps page."
@@ -5357,6 +5370,41 @@
   "appealsTitle": "Appeals on your actions",
   "@appealsTitle": {
     "description": "Title of the creator's appeals list."
+  },
+  "appealsSent": "Sent {date}",
+  "@appealsSent": {
+    "description": "When an appeal was sent, under the action's name.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "appealsProofUntil": "The proof stays until {date}. After that, nobody can accept this appeal.",
+  "@appealsProofUntil": {
+    "description": "On an appeal that still waits for an answer, in the last two weeks before its photo or recording is deleted.",
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "appealsMoreFollow": "{count, plural, =1{There are more than this one. Whoever has waited longest comes first.} other{There are more than these {count}. Whoever has waited longest comes first.}}",
+  "@appealsMoreFollow": {
+    "description": "Above a list of appeals that doesn't hold all of them.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appealsShowNext": "Show the next ones",
+  "@appealsShowNext": {
+    "description": "Button under appealsMoreFollow. Replaces the list with the appeals that came after it."
+  },
+  "appealsShowFirst": "Back to the first ones",
+  "@appealsShowFirst": {
+    "description": "Button above a list that appealsShowNext opened. Goes back to the appeals that have waited longest."
   },
   "appealsYoursHeading": "Your appeals",
   "@appealsYoursHeading": {

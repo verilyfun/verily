@@ -482,7 +482,7 @@ async fn moderation_hold_hides_action_and_appeal_resolution_overturns_rejection(
 	assert_eq!(my_appeals[0].status, AppealStatus::Pending);
 
 	let review_appeals = world
-		.call(&reviewer.identity, ListReviewAppeals {})
+		.call(&reviewer.identity, ListReviewAppeals { after: None })
 		.await
 		.unwrap();
 	assert_eq!(review_appeals.len(), 1);

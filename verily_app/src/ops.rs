@@ -631,12 +631,20 @@ pub async fn list_my_appeals(
 	verily_backend::serve::list_my_appeals(cx).await
 }
 
-/// Lists open appeals awaiting a reviewer decision.
+/// Lists open appeals awaiting a reviewer decision, the oldest first, or those
+/// that follow the one named `after`.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_review_appeals(
 	cx: &leptoskit::rpc::QueryCx,
+	after: Option<String>,
 ) -> leptoskit::rpc::Result<Vec<AppealItem>> {
-	verily_backend::serve::list_review_appeals(cx).await
+	verily_backend::serve::list_review_appeals(cx, after).await
+}
+
+/// How many open appeals wait for the signed-in account's answer.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn count_waiting_appeals(cx: &leptoskit::rpc::QueryCx) -> leptoskit::rpc::Result<u32> {
+	verily_backend::serve::count_waiting_appeals(cx).await
 }
 
 /// The rejected proof of an open appeal, for whoever may decide it.

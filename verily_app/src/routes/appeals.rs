@@ -1,15 +1,20 @@
 //! Appeals management, `/appeals`: participant appeals and the creator/reviewer
 //! appeals queue.
 
+use std::time::Duration;
+
 use leptoskit::component;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
+use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
+use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
 use leptoskit::rpc::FnError;
@@ -17,8 +22,10 @@ use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
+use verily_shared::Timestamp;
 
 use crate::appeal_proof::use_appealed;
+use crate::availability;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
@@ -26,12 +33,15 @@ use crate::model::AppealItem;
 use crate::model::AppealStatus;
 use crate::moderation::DecidedFirst;
 use crate::moderation::decided_first;
+use crate::ops::CountWaitingAppeals;
 use crate::ops::GetAction;
 use crate::ops::GetRewardEscrow;
 use crate::ops::ListMyActions;
 use crate::ops::ListMyAppeals;
 use crate::ops::ListReviewAppeals;
 use crate::ops::ResolveAppeal;
+use crate::routes::Navigation;
+use crate::routes::Route;
 use crate::safety::SafetyDecisions;
 use crate::state::mutation;
 use crate::state::remember;
@@ -41,22 +51,63 @@ use crate::theme::Role;
 /// The list of appeals to decide, for [`DecidedFirst`].
 const APPEALS: &str = "appeals";
 
-/// Whether the list, as it was last read, still has this appeal.
-fn waits(client: &QueryClient, appeal_id: &str) -> bool {
+/// How long before its proof is deleted an appeal says so.
+const PROOF_ENDS_SOON: Duration = Duration::from_hours(14 * 24);
+
+/// The appeal that the list on the page follows, when it isn't the first one.
+fn listed_after() -> RwSignal<Option<String>> {
+	remember("appeals.after", || None)
+}
+
+/// Whether the list after `after`, as it was last read, still has this appeal.
+fn waits(client: &QueryClient, after: Option<String>, appeal_id: &str) -> bool {
 	client
 		.get_query_data(
 			&query_scope::<ListReviewAppeals>(),
-			&ListReviewAppeals {}.into(),
+			&ListReviewAppeals { after }.into(),
 		)
 		.is_none_or(|rows| rows.iter().any(|row| row.id == appeal_id))
+}
+
+/// How many appeals wait for this person's answer, and the way to them.
+/// Create and Me show it near the top, in place of their usual link. Without
+/// any, or before the server said so, there is nothing to show.
+pub(crate) fn waiting_card(navigation: &Navigation) -> Option<Element> {
+	let l10n = use_l10n();
+	let waiting = use_rpc_query(|| CountWaitingAppeals {}).data()?;
+	let navigation = navigation.clone();
+	(waiting > 0).then(|| {
+		chrome::RoleCard(
+			Role::Review,
+			605,
+			Fragment::new()
+				.with(chrome::Title(l10n.hub_appeals_waiting(waiting.into())))
+				.with(chrome::Body(l10n.hub_appeals_waiting_body()))
+				.with(
+					chrome::Quiet::builder()
+						.label(l10n.hub_appeals_open())
+						.on_press(move || navigation.navigate(Route::Appeals))
+						.seed(607)
+						.build(),
+				),
+		)
+	})
 }
 
 /// Participant appeals and open appeals waiting for review.
 #[component]
 pub fn Page() -> Element {
 	let l10n = use_l10n();
-	let review_appeals = use_rpc_query(|| ListReviewAppeals {});
+	let after = listed_after();
+	// Every visit starts with the ones that have waited longest.
+	remember_keyed("appeals.after", || after.set(None));
+	let review_appeals = use_rpc_query(move || ListReviewAppeals { after: after.get() });
 	let my_appeals = use_rpc_query(|| ListMyAppeals {});
+	let more = move || {
+		let rows = review_appeals.data()?;
+		let last = rows.last().filter(|last| last.more_follow)?;
+		Some((rows.len(), last.id.clone()))
+	};
 	chrome::Page::builder()
 		.children(
 			Fragment::new()
@@ -89,7 +140,40 @@ pub fn Page() -> Element {
 							},
 						))
 						.child(Show(
-							move || review_appeals.data().is_some_and(|rows| rows.is_empty()),
+							move || more().is_some() || after.get().is_some(),
+							move || {
+								let more = more();
+								let count = more.as_ref().map(|(count, _)| *count);
+								View()
+									.class("gap-3 pb-3")
+									.children(count.map(|count| {
+										chrome::Body(l10n.appeals_more_follow(count as i64))
+									}))
+									.child(
+										View()
+											.class(theme::ROW)
+											.children(more.map(|(_, last)| {
+												chrome::Quiet::builder()
+													.label(l10n.appeals_show_next())
+													.on_press(move || after.set(Some(last.clone())))
+													.seed(609)
+													.build()
+											}))
+											.children(after.get().map(|_| {
+												chrome::Quiet::builder()
+													.label(l10n.appeals_show_first())
+													.on_press(move || after.set(None))
+													.seed(611)
+													.build()
+											})),
+									)
+							},
+						))
+						.child(Show(
+							move || {
+								after.get().is_none()
+									&& review_appeals.data().is_some_and(|rows| rows.is_empty())
+							},
 							move || {
 								chrome::Empty(
 									l10n.appeals_empty_title(),
@@ -144,14 +228,15 @@ fn review_card(
 	let proof = use_appealed(&item.id);
 	let feedback = remember(&format!("appeal.{}.feedback", item.id), String::new);
 	let decided_first = decided_first(APPEALS);
+	// Taken here, because an answer comes when no screen is being drawn, and the
+	// signal can't be found then.
+	let after = listed_after();
 	let resolve = mutation(
 		&format!("appeal.{}.decision", item.id),
 		resolve
 			.with_on_success_async(move |args| async move {
 				feedback.set(l10n.appeals_saved().to_owned());
-				args.client
-					.invalidate_scope(&query_scope::<ListReviewAppeals>())
-					.await;
+				read_again(&args.client).await;
 				args.client
 					.invalidate_scope(&query_scope::<ListMyAppeals>())
 					.await;
@@ -174,10 +259,9 @@ fn review_card(
 					return;
 				}
 				// Read again, the list turns Accept off where it can tell.
-				args.client
-					.invalidate_scope(&query_scope::<ListReviewAppeals>())
-					.await;
-				if !waits(&args.client, &args.variables.appeal_id) {
+				read_again(&args.client).await;
+				let after = after.get_untracked();
+				if !waits(&args.client, after, &args.variables.appeal_id) {
 					feedback.set(String::new());
 					decided_first.set(true);
 				}
@@ -215,6 +299,21 @@ fn review_card(
 			.seed(seed + offset)
 			.build()
 	};
+	let now = availability::now();
+	let instant = |unix: Option<i64>| Timestamp::from_timestamp(unix?, 0);
+	let sent_at = instant(item.sent_at_unix)
+		.map(|at| chrome::Muted(l10n.appeals_sent(&availability::date(at, now, &l10n))));
+	let proof_until = instant(item.proof_until_unix)
+		.filter(|until| {
+			(*until - now)
+				.to_std()
+				.is_ok_and(|left| left <= PROOF_ENDS_SOON)
+		})
+		// Nobody can accept this one already.
+		.filter(|_| !item.accept_blocked || item.reviewer_can_accept)
+		.map(|until| {
+			chrome::Body(l10n.appeals_proof_until(&availability::date(until, now, &l10n)))
+		});
 	chrome::Card(
 		seed,
 		Fragment::new()
@@ -223,7 +322,12 @@ fn review_card(
 				l10n.appeals_status_pending(),
 				seed + 1,
 			))
-			.with(chrome::Title(item.action_title))
+			.with(
+				View()
+					.class("gap-1")
+					.child(chrome::Title(item.action_title))
+					.children(sent_at),
+			)
 			.with(
 				View()
 					.class("flex flex-col gap-1")
@@ -231,6 +335,7 @@ fn review_card(
 					.child(chrome::Body(item.reason)),
 			)
 			.with(proof.view())
+			.with(proof_until)
 			.with(item.accept_blocked.then(|| {
 				chrome::Body(if item.reviewer_can_accept {
 					l10n.appeals_reviewer_can_accept()
@@ -269,6 +374,17 @@ fn review_card(
 				move || chrome::Body(feedback.get()).role(AriaRole::Alert),
 			)),
 	)
+}
+
+/// What a decided appeal changes for the one who decides: the list, and the
+/// number on Create and Me.
+async fn read_again(client: &QueryClient) {
+	client
+		.invalidate_scope(&query_scope::<ListReviewAppeals>())
+		.await;
+	client
+		.invalidate_scope(&query_scope::<CountWaitingAppeals>())
+		.await;
 }
 
 /// Whether the same decision would be refused again, so that the list has to be
@@ -354,6 +470,9 @@ mod tests {
 			resolution_note: None,
 			accept_blocked: false,
 			reviewer_can_accept: false,
+			sent_at_unix: None,
+			proof_until_unix: None,
+			more_follow: false,
 		}
 	}
 
@@ -388,11 +507,24 @@ mod tests {
 		Finder::aria_role(AriaRole::TextBox, L10n::new(&[]).appeals_note_label())
 	}
 
+	/// Keeps the number that Create and Me show, and tells whether they have to
+	/// ask for it again.
+	fn counted(client: &QueryClient) -> impl Fn() -> bool {
+		let scope = query_scope::<CountWaitingAppeals>();
+		let client = client.clone();
+		client.set_query_data(&scope, CountWaitingAppeals {}.into(), 2);
+		move || {
+			let known = client.get_query_state(&scope, &CountWaitingAppeals {}.into());
+			known.unwrap().meta.is_invalidated
+		}
+	}
+
 	/// The creator can be the one who decides, and an accepted appeal reserves
 	/// a payout from their escrow.
 	#[test]
 	fn a_saved_decision_makes_the_actions_counts_and_reward_ask_again() {
 		let (mut ui, client) = card(|| appeal("bridge"), Ok(appeal("bridge")));
+		let count_is_old = counted(&client);
 		let page = GetAction {
 			action_id: "river".into(),
 		};
@@ -415,6 +547,145 @@ mod tests {
 		assert!(page.unwrap().meta.is_invalidated, "the action's page");
 		let reward = client.get_query_state(&query_scope::<GetRewardEscrow>(), &escrow.into());
 		assert!(reward.unwrap().meta.is_invalidated, "its reward");
+		assert!(count_is_old(), "how many still wait");
+	}
+
+	/// 27 December 2026, 09:00 UTC.
+	const TODAY: i64 = 1_798_362_000;
+	const DAY: i64 = 24 * 60 * 60;
+
+	#[test]
+	fn an_appeal_says_when_it_was_sent_and_near_the_end_how_long_its_proof_stays() {
+		crate::test_runtime::set_clock(TODAY * 1000);
+		let stays = |date| {
+			format!("The proof stays until {date}. After that, nobody can accept this appeal.")
+		};
+		let last_day = Some(stays("28 December, 09:00 UTC"));
+		let two_weeks = Some(stays("10 January 2027, 09:00 UTC"));
+		for (sent, until, accept_blocked, reviewer_can_accept, says) in [
+			(TODAY - 29 * DAY, Some(TODAY + DAY), false, false, &last_day),
+			(TODAY - 29 * DAY, Some(TODAY + DAY), true, true, &last_day),
+			(
+				TODAY - 16 * DAY,
+				Some(TODAY + 14 * DAY),
+				false,
+				false,
+				&two_weeks,
+			),
+			// There's plenty of time.
+			(
+				TODAY - 15 * DAY,
+				Some(TODAY + 15 * DAY),
+				false,
+				false,
+				&None,
+			),
+			// It's due to be deleted, there is none, or nobody can accept it.
+			(TODAY - 31 * DAY, Some(TODAY - DAY), false, false, &None),
+			(TODAY - 29 * DAY, None, false, false, &None),
+			(TODAY - 29 * DAY, Some(TODAY + DAY), true, false, &None),
+		] {
+			let item = move || AppealItem {
+				sent_at_unix: Some(sent),
+				proof_until_unix: until,
+				accept_blocked,
+				reviewer_can_accept,
+				..appeal("bridge")
+			};
+			let (ui, _) = card(item, Ok(appeal("bridge")));
+			let case = (sent - TODAY) / DAY;
+			assert!(ui.tree().contains("Sent "), "{case}: {}", ui.tree());
+			let shown = ui.tree().contains("The proof stays until");
+			assert_eq!(shown, says.is_some(), "{case}: {}", ui.tree());
+			if let Some(says) = says {
+				ui.find(&Finder::text(says)).unwrap();
+			}
+		}
+		let sent = move || AppealItem {
+			sent_at_unix: Some(TODAY - DAY),
+			..appeal("bridge")
+		};
+		let (ui, _) = card(sent, Ok(appeal("bridge")));
+		ui.find(&Finder::text("Sent 26 December, 09:00 UTC"))
+			.unwrap();
+	}
+
+	#[test]
+	fn an_answer_from_an_older_server_shows_no_dates_and_no_way_on() {
+		let mut page = visit(vec![
+			serde_json::from_value(serde_json::json!({
+				"id": "bridge", "attempt_id": "bridge-attempt",
+				"action_title": "Visit the bridge", "reason": "Look again.",
+				"status": "pending", "resolution_note": null,
+			}))
+			.unwrap(),
+		]);
+		page.ui.pump();
+		assert_eq!(page.shows("Visit the bridge"), 1);
+		let tree = page.ui.tree();
+		for unsaid in ["Sent ", "The proof stays until", "There are more"] {
+			assert!(!tree.contains(unsaid), "{unsaid}: {tree}");
+		}
+		assert!(page.state("Show the next ones").is_empty());
+	}
+
+	/// The page with these appeals as the ones that have waited longest.
+	fn visit(first: Vec<AppealItem>) -> Visit {
+		let page = Visit::open(Route::Appeals, |client| {
+			for id in ["bridge", "gate", "oak"] {
+				crate::appeal_proof::answer_without_recordings(client, id);
+			}
+			client.set_query_data(
+				&query_scope::<ListMyAppeals>(),
+				ListMyAppeals {}.into(),
+				Vec::new(),
+			);
+		});
+		list_after(&page.client, None, first);
+		page
+	}
+
+	fn list_after(client: &QueryClient, after: Option<&str>, rows: Vec<AppealItem>) {
+		let after = after.map(str::to_owned);
+		client.set_query_data(
+			&query_scope::<ListReviewAppeals>(),
+			ListReviewAppeals { after }.into(),
+			rows,
+		);
+	}
+
+	#[test]
+	fn a_list_that_is_not_all_of_them_says_so_and_leads_to_the_rest() {
+		const MORE: &str = "There are more than these 2. Whoever has waited longest comes first.";
+		let last = AppealItem {
+			more_follow: true,
+			..appeal("gate")
+		};
+		let mut page = visit(vec![appeal("bridge"), last.clone()]);
+		list_after(&page.client, Some("gate"), vec![appeal("oak")]);
+		page.ui.pump();
+		assert_eq!((page.shows(MORE), page.shows("Visit the oak")), (1, 0));
+		assert!(page.state("Back to the first ones").is_empty());
+		let line = page.ui.find(&Finder::text(MORE)).unwrap().frame;
+		let first = page.ui.find(&Finder::text("Visit the bridge")).unwrap();
+		assert!(line.y < first.frame.y, "it's seen before the whole list");
+
+		page.press("Show the next ones", 0);
+		assert_eq!((page.shows(MORE), page.shows("Visit the oak")), (0, 1));
+		assert_eq!(page.shows("Visit the bridge"), 0);
+		assert!(page.state("Show the next ones").is_empty());
+
+		// All of these were decided. The first ones still wait.
+		list_after(&page.client, Some("gate"), Vec::new());
+		page.ui.pump();
+		assert_eq!(page.shows("No appeals"), 0);
+		page.press("Back to the first ones", 0);
+		assert_eq!((page.shows(MORE), page.shows("Visit the bridge")), (1, 1));
+
+		page.press("Show the next ones", 0);
+		page.leave();
+		page.enter();
+		assert_eq!(page.shows("Visit the bridge"), 1, "a new visit starts over");
 	}
 
 	const CANNOT_ACCEPT: &str = "You can't accept this one. You can reject it and explain why, but then nobody else can accept it either.";
@@ -444,19 +715,21 @@ mod tests {
 			let (mut ui, client) = card(|| appeal("bridge"), Err(refusal));
 			client.set_query_data(
 				&query_scope::<ListReviewAppeals>(),
-				ListReviewAppeals {}.into(),
+				ListReviewAppeals { after: None }.into(),
 				vec![appeal("bridge")],
 			);
+			let count_is_old = counted(&client);
 			ui.tap(&button(choice)).unwrap();
 			settle();
 			ui.pump();
 			let list = client.get_query_state(
 				&query_scope::<ListReviewAppeals>(),
-				&ListReviewAppeals {}.into(),
+				&ListReviewAppeals { after: None }.into(),
 			);
 			let asked_again = list.unwrap().meta.is_invalidated;
 			let is_final = [CANNOT_ACCEPT, DECIDED].contains(&said);
 			assert_eq!(asked_again, is_final, "{choice}: {code}");
+			assert_eq!(count_is_old(), is_final, "{choice}: {code}");
 			let alerts = ui.find_all(&Finder::aria_role(AriaRole::Alert, said));
 			assert_eq!(alerts.len(), 1, "{choice}: {code}");
 			assert!(ui.find_all(&Finder::text(unsaid)).is_empty(), "{code}");
@@ -465,30 +738,33 @@ mod tests {
 		}
 	}
 
-	/// Its card is gone, and with it everything that the card could say.
-	#[test]
-	fn an_appeal_that_someone_else_decided_first_is_named_above_the_others() {
-		let list = |client: &QueryClient, rows| {
-			client.set_query_data(
-				&query_scope::<ListReviewAppeals>(),
-				ListReviewAppeals {}.into(),
-				rows,
-			);
-		};
+	/// The list on the page once the server refused to accept the appeal in it
+	/// with `code`, and had `left` in that list by then.
+	fn refused(
+		after: Option<&'static str>,
+		code: &'static str,
+		left: Vec<AppealItem>,
+	) -> WidgetTester {
 		crate::test_runtime::set_clock(0);
 		let mut listed = false;
 		let mut ui = tester(move || {
 			let client = use_query_client();
+			let on_page = listed_after();
 			if !std::mem::replace(&mut listed, true) {
 				crate::appeal_proof::answer_without_recordings(&client, "bridge");
-				list(&client, vec![appeal("bridge")]);
+				list_after(&client, None, vec![appeal("oak")]);
+				list_after(&client, after, vec![appeal("bridge")]);
+				on_page.set(after.map(str::to_owned));
 			}
+			let left = left.clone();
 			let server = MutationScope::new(move |_: ResolveAppeal| {
-				list(&client, Vec::new());
-				let refusal = FnError::Server("alreadyResolved".into());
+				list_after(&client, after, left.clone());
+				let refusal = FnError::Server(code.into());
 				std::future::ready(Err::<AppealItem, _>(refusal))
 			});
-			let waiting = use_rpc_query(|| ListReviewAppeals {});
+			let waiting = use_rpc_query(move || ListReviewAppeals {
+				after: on_page.get(),
+			});
 			View()
 				.child(DecidedFirst(APPEALS, use_l10n().appeals_already_decided()))
 				.children(
@@ -502,11 +778,32 @@ mod tests {
 		ui.enter_text(&answer_field(), "I looked again.").unwrap();
 		ui.tap(&button("Accept")).unwrap();
 		// No answer comes to reading the list again, which gives up after a while.
-		crate::test_runtime::advance(std::time::Duration::from_mins(5));
+		crate::test_runtime::advance(Duration::from_mins(1));
 		ui.pump();
-		assert!(ui.find_all(&Finder::text("Visit the bridge")).is_empty());
-		let said = Finder::aria_role(AriaRole::Alert, DECIDED);
-		assert_eq!(ui.find_all(&said).len(), 1, "{}", ui.tree());
+		ui
+	}
+
+	/// Its card is gone, and with it everything that the card could say.
+	#[test]
+	fn an_appeal_that_someone_else_decided_first_is_named_above_the_others() {
+		for after in [None, Some("gate")] {
+			let ui = refused(after, "alreadyResolved", Vec::new());
+			assert!(ui.find_all(&Finder::text("Visit the bridge")).is_empty());
+			let said = Finder::aria_role(AriaRole::Alert, DECIDED);
+			assert_eq!(ui.find_all(&said).len(), 1, "{}", ui.tree());
+		}
+	}
+
+	/// The first list never had this one, which doesn't mean that it's decided.
+	#[test]
+	fn an_appeal_that_still_waits_on_a_later_page_is_not_called_decided() {
+		for after in [None, Some("gate")] {
+			let ui = refused(after, "reviewClosed", vec![appeal("bridge")]);
+			assert_eq!(ui.find_all(&Finder::text("Visit the bridge")).len(), 1);
+			let said = Finder::aria_role(AriaRole::Alert, CANNOT_ACCEPT);
+			assert_eq!(ui.find_all(&said).len(), 1, "{after:?}: {}", ui.tree());
+			assert!(ui.find_all(&Finder::text(DECIDED)).is_empty(), "{after:?}");
+		}
 	}
 
 	#[test]
@@ -556,7 +853,7 @@ mod tests {
 		let list = |client: &QueryClient, accept_blocked| {
 			client.set_query_data(
 				&query_scope::<ListReviewAppeals>(),
-				ListReviewAppeals {}.into(),
+				ListReviewAppeals { after: None }.into(),
 				vec![AppealItem {
 					accept_blocked,
 					..appeal("bridge")
@@ -595,7 +892,7 @@ mod tests {
 				let appeals = ["bridge", "gate"].map(appeal);
 				client.set_query_data(
 					&query_scope::<ListReviewAppeals>(),
-					ListReviewAppeals {}.into(),
+					ListReviewAppeals { after: None }.into(),
 					appeals.into(),
 				);
 				client.set_query_data(

@@ -584,7 +584,7 @@ async fn pinned_capture(
 
 // Production rejects local storage at startup. An optional local server can
 // test manual review without hardware, but never downgrade a configured verifier.
-fn allows_unsigned_capture(backend: &Backend) -> bool {
+pub(super) fn allows_unsigned_capture(backend: &Backend) -> bool {
 	backend.verification.signature_mode() == SignatureMode::Optional
 		&& matches!(
 			backend.evidence_store.as_ref(),
@@ -2031,8 +2031,15 @@ pub(super) async fn latest_decision(
 }
 
 pub(super) fn decision_history(evidence: Id<Evidence>) -> leptoskit_db::Query<EvidenceDecision> {
+	decisions_on([evidence])
+}
+
+/// Every decision on any of these proofs, the newest first.
+pub(super) fn decisions_on(
+	evidence: impl IntoIterator<Item = Id<Evidence>>,
+) -> leptoskit_db::Query<EvidenceDecision> {
 	EvidenceDecision::query()
-		.filter(|row| row.evidence_id.eq(evidence))
+		.filter(|row| row.evidence_id.in_list(evidence))
 		.order_by(|row| row.created_at.desc())
 		// Timestamps have millisecond precision. UUIDv7 breaks same-tick ties.
 		.order_by(|row| row.id.desc())

@@ -783,6 +783,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Loading appeals…`
 	fn appeals_loading(&self) -> &'static str;
+	/// Above a list of appeals that doesn't hold all of them.
+	///
+	/// `{count, plural, =1{There are more than this one. Whoever has waited longest comes first.} other{There are more than these {count}. Whoever has waited longest comes first.}}`
+	fn appeals_more_follow(&self, count: i64) -> String;
 	/// Hint for the resolution note, which the participant sees.
 	///
 	/// `Why, in a sentence. They'll see this.`
@@ -795,6 +799,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We couldn't load the proof`
 	fn appeals_proof_failed_title(&self) -> &'static str;
+	/// On an appeal that still waits for an answer, in the last two weeks before its photo or recording is deleted.
+	///
+	/// `The proof stays until {date}. After that, nobody can accept this appeal.`
+	fn appeals_proof_until(&self, date: &str) -> String;
 	/// Heading above the participant's appeal reason.
 	///
 	/// `Their words`
@@ -827,6 +835,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Appeal decided.`
 	fn appeals_saved(&self) -> &'static str;
+	/// When an appeal was sent, under the action's name.
+	///
+	/// `Sent {date}`
+	fn appeals_sent(&self, date: &str) -> String;
+	/// Button above a list that appealsShowNext opened. Goes back to the appeals that have waited longest.
+	///
+	/// `Back to the first ones`
+	fn appeals_show_first(&self) -> &'static str;
+	/// Button under appealsMoreFollow. Replaces the list with the appeals that came after it.
+	///
+	/// `Show the next ones`
+	fn appeals_show_next(&self) -> &'static str;
 	/// An appeal the creator accepted.
 	///
 	/// `You accepted this appeal`
@@ -4231,6 +4251,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Open appeals`
 	fn hub_appeals_open(&self) -> &'static str;
+	/// Title of the card on Create and Me that shows only while appeals wait for this person. They can be on the person's own actions, or on anyone's for one of Verily's reviewers. Never zero.
+	///
+	/// `{count, plural, =1{1 appeal is waiting for your answer} other{{count} appeals are waiting for your answer}}`
+	fn hub_appeals_waiting(&self, count: i64) -> String;
+	/// Under hubAppealsWaiting. 'They' are the people who sent the appeals, or the one person who did.
+	///
+	/// `Their proof was rejected, and they asked for another look.`
+	fn hub_appeals_waiting_body(&self) -> &'static str;
 	/// How many active Verily Apps the creator has.
 	///
 	/// `{count, plural, =0{Register an App to confirm actions from your own software.} =1{1 App confirms actions for you.} other{{count} Apps confirm actions for you.}}`
@@ -7478,6 +7506,13 @@ impl Messages for En {
 	fn appeals_loading(&self) -> &'static str {
 		"Loading appeals…"
 	}
+	fn appeals_more_follow(&self, count: i64) -> String {
+		if count == 1 {
+			"There are more than this one. Whoever has waited longest comes first.".to_owned()
+		} else {
+			format!("There are more than these {count}. Whoever has waited longest comes first.")
+		}
+	}
 	fn appeals_note_hint(&self) -> &'static str {
 		"Why, in a sentence. They'll see this."
 	}
@@ -7486,6 +7521,9 @@ impl Messages for En {
 	}
 	fn appeals_proof_failed_title(&self) -> &'static str {
 		"We couldn't load the proof"
+	}
+	fn appeals_proof_until(&self, date: &str) -> String {
+		format!("The proof stays until {date}. After that, nobody can accept this appeal.")
 	}
 	fn appeals_reason_heading(&self) -> &'static str {
 		"Their words"
@@ -7510,6 +7548,15 @@ impl Messages for En {
 	}
 	fn appeals_saved(&self) -> &'static str {
 		"Appeal decided."
+	}
+	fn appeals_sent(&self, date: &str) -> String {
+		format!("Sent {date}")
+	}
+	fn appeals_show_first(&self) -> &'static str {
+		"Back to the first ones"
+	}
+	fn appeals_show_next(&self) -> &'static str {
+		"Show the next ones"
 	}
 	fn appeals_status_accepted(&self) -> &'static str {
 		"You accepted this appeal"
@@ -10206,6 +10253,16 @@ impl Messages for En {
 	}
 	fn hub_appeals_open(&self) -> &'static str {
 		"Open appeals"
+	}
+	fn hub_appeals_waiting(&self, count: i64) -> String {
+		if count == 1 {
+			"1 appeal is waiting for your answer".to_owned()
+		} else {
+			format!("{count} appeals are waiting for your answer")
+		}
+	}
+	fn hub_appeals_waiting_body(&self) -> &'static str {
+		"Their proof was rejected, and they asked for another look."
 	}
 	fn hub_apps_body(&self, count: i64) -> String {
 		if count == 0 {

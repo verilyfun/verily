@@ -775,6 +775,17 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     the creator lacks only the role, the recording isn't deleted, and there is a
     reviewer other than the participant. Then the app tells the creator to leave
     an appeal that looks right to the reviewers, because a rejection is final.
+  - **Create** and **Me** say how many appeals wait for that person's answer
+    (`count_waiting_appeals`), and nothing when none does. It counts what the
+    list shows them, except the ones that the list tells a creator to leave to
+    the reviewers. One that nobody can accept counts too, because the person who
+    sent it still waits. Nobody is sent an email or a notification.
+  - Each appeal says when it was sent. In the last two weeks before the
+    recording is deleted, it also says when that happens. The job that deletes
+    it asks the same function (`appealed_proof_until`).
+  - One answer lists 100 appeals, the oldest first. When there are more, the
+    last one says so (`more_follow`), and its id opens the next ones (`after`).
+    So a creator can get past a hundred that wait for a reviewer.
 - **Moderation** (`report_content`, `review_moderation_case`,
   `appeal_moderation` in `verily_backend/src/serve/moderation.rs`) takes
   reports on actions, attempts, accounts, and apps, in a fixed list of
