@@ -23,6 +23,7 @@ use serde_json::json;
 use uuid::Uuid;
 use verily_verification::binding::sha256_hex;
 
+use super::turns::Turns;
 use crate::schema::VerilyAppRow;
 use crate::serve::external::ConfirmationReceipt;
 use receipt::StoredRejection;
@@ -38,8 +39,9 @@ const RATE_LIMIT: i64 = 120;
 /// The fixed window an App's budget is measured over.
 const RATE_WINDOW: Duration = Duration::minutes(1);
 
-/// How long a request waits for its App's row. Postgres itself gives up, so
-/// nothing waits there any longer for a request that was answered.
+/// How long a request waits for its App's row, and as long again if others were
+/// waiting before it. That is less than [`BUDGET_WAIT`], and Postgres itself
+/// gives up, so nothing waits there for a request that was answered.
 const LOCK_WAIT: &str = "2s";
 
 /// How long charging the budget may take in all, with the wait for a free
@@ -143,8 +145,12 @@ pub(super) fn problem(status: StatusCode, code: &str, message: &str) -> Response
 /// Returns the status to answer with when the key cannot be authenticated or
 /// the budget cannot be read and written, or not within [`BUDGET_WAIT`]. An
 /// uncounted request is never let in.
-pub(super) async fn consume(db: &Db, headers: &HeaderMap) -> Result<Budget, StatusCode> {
-	let charged = tokio::time::timeout(BUDGET_WAIT, charge(db, headers)).await;
+pub(super) async fn consume(
+	db: &Db,
+	turns: &Turns,
+	headers: &HeaderMap,
+) -> Result<Budget, StatusCode> {
+	let charged = tokio::time::timeout(BUDGET_WAIT, charge(db, turns, headers)).await;
 	charged.unwrap_or_else(|_| {
 		tracing::warn!("an app's budget was not charged in time");
 		Err(StatusCode::SERVICE_UNAVAILABLE)
@@ -157,15 +163,41 @@ pub(super) async fn consume(db: &Db, headers: &HeaderMap) -> Result<Budget, Stat
 /// take turns, for as long as one of these transactions lasts. Serializable ones
 /// would make each other start over, and can do the same to a transaction that
 /// settles, which reads the same row.
-async fn charge(db: &Db, headers: &HeaderMap) -> Result<Budget, StatusCode> {
+///
+/// Before that, its App's others are waited for in `turns`, where a request
+/// holds no connection. So however many an App sends, and whoever holds its row,
+/// they keep one connection of this server between them.
+///
+/// An App that goes on after its window is used up costs a few reads, and
+/// nobody waits for it. That needs no lock: the count of an open window only
+/// rises, so one that was read as full is full.
+async fn charge(db: &Db, turns: &Turns, headers: &HeaderMap) -> Result<Budget, StatusCode> {
 	let unavailable = |error: DbError| {
 		tracing::warn!(%error, "an app's budget could not be charged");
 		StatusCode::SERVICE_UNAVAILABLE
 	};
+	let key = super::working_key(db, headers).await?;
+	let seen = VerilyAppRow::query()
+		.filter(|app| app.id.eq(key.app_id))
+		.first(db)
+		.await
+		.map_err(|error| super::database_status(&error))?;
+	if let Some(retry_after) = seen.as_ref().and_then(|app| used_up(app, Utc::now())) {
+		super::working_app(db, seen).await?;
+		super::record_use(db, &key);
+		return Ok(Budget::Limited(retry_after));
+	}
+	let _turn = turns.next(key.app_id).await;
 	let tx = db.begin().await.map_err(unavailable)?;
-	let key = super::working_key(&tx, headers).await?;
 	let app = lock_app(&tx, key.app_id).await.map_err(unavailable)?;
-	let app = super::working_app(&tx, app).await?;
+	let app = match super::working_app(&tx, app).await {
+		Ok(app) => app,
+		Err(status) => {
+			// Dropped, it would close its connection.
+			tx.rollback().await.map_err(unavailable)?;
+			return Err(status);
+		}
+	};
 	super::record_use(db, &key);
 	let budget = spend(&tx, app)
 		.await
@@ -201,17 +233,11 @@ async fn lock_app(tx: &Tx, app: Id<VerilyAppRow>) -> Result<Option<VerilyAppRow>
 /// Takes one slot of the App, whose row the transaction has locked.
 async fn spend(tx: &Tx, stored: VerilyAppRow) -> Result<Budget, DbError> {
 	let now = Utc::now();
-	// A clock that reads before the stored start, from another server or a
-	// step back, stays in the window that is already open.
-	let open = stored
-		.rate_window_started_at
-		.filter(|started| now - *started < RATE_WINDOW);
-	let count = open.map_or(0, |_| stored.rate_window_count);
-	if let Some(started) = open
-		&& count >= RATE_LIMIT
-	{
-		return Ok(Budget::Limited(wait_seconds(started, now)));
+	if let Some(retry_after) = used_up(&stored, now) {
+		return Ok(Budget::Limited(retry_after));
 	}
+	let open = open_window(&stored, now);
+	let count = open.map_or(0, |_| stored.rate_window_count);
 	VerilyAppRow::update()
 		.filter(|row| row.id.eq(stored.id))
 		.set(|row| row.rate_window_started_at, Some(open.unwrap_or(now)))
@@ -219,6 +245,21 @@ async fn spend(tx: &Tx, stored: VerilyAppRow) -> Result<Budget, DbError> {
 		.run(tx)
 		.await?;
 	Ok(Budget::Charged(stored.id))
+}
+
+/// When the App's window began, unless it's over.
+fn open_window(app: &VerilyAppRow, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+	// A clock that reads before the stored start, from another server or a
+	// step back, stays in the window that is already open.
+	app.rate_window_started_at
+		.filter(|started| now - *started < RATE_WINDOW)
+}
+
+/// In how many seconds an App that has used its window may try again.
+fn used_up(app: &VerilyAppRow, now: DateTime<Utc>) -> Option<u32> {
+	open_window(app, now)
+		.filter(|_| app.rate_window_count >= RATE_LIMIT)
+		.map(|started| wait_seconds(started, now))
 }
 
 /// Whole seconds until the open window closes, never zero: a `Retry-After` of

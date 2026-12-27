@@ -46,11 +46,15 @@ use leptoskit_axum::axum::response::IntoResponse;
 use leptoskit_axum::axum::response::Response;
 use leptoskit_axum::axum::routing::get;
 use leptoskit_axum::axum::routing::post;
+use leptoskit_db::Connection as _;
 use leptoskit_db::Db;
 use leptoskit_db::DbError;
+use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Statement;
 use leptoskit_db::Tx;
+use leptoskit_db::Value as DbValue;
 use leptoskit_rpc as rpc;
 use rand::Rng as _;
 use serde::Deserialize;
@@ -454,7 +458,10 @@ fn append_pull_chunk(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), &'static s
 struct HttpState {
 	db: Db,
 	backend: BackendHandle,
-	turns: Turns,
+	/// For charging an App's budget.
+	charging: Turns,
+	/// For what it asked for, which takes longer.
+	answering: Turns,
 }
 
 /// Mounts `/api/v1/health`, `/.well-known/jwks.json`, `/api/v1/*`, and dev local evidence routes.
@@ -465,7 +472,8 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 	let state = Arc::new(HttpState {
 		db,
 		backend,
-		turns: Turns::new(),
+		charging: Turns::new(),
+		answering: Turns::new(),
 	});
 	Router::new()
 		.route("/api/v1/health", get(healthz))
@@ -539,13 +547,41 @@ async fn wait_for_winner(attempt: u32) {
 
 /// The answer, or an error when it takes longer than [`ANSWER_WAIT`]. Its
 /// transaction may still commit then. The App can send the same request again
-/// either way, because an event id and an action's key are each stored once.
-async fn in_time(answer: impl Future<Output = Response>) -> Result<Response, Elapsed> {
-	let answered = tokio::time::timeout(ANSWER_WAIT, answer).await;
+/// either way, because an event id and an action's key are each stored once. A
+/// pause that did commit is refused then, because the action isn't live any more.
+///
+/// `answer` begins its transactions with [`begin_until`] the moment it's given.
+async fn in_time<F>(answer: impl FnOnce(Instant) -> F) -> Result<Response, Elapsed>
+where
+	F: Future<Output = Response>,
+{
+	let end = Instant::now() + ANSWER_WAIT;
+	let answered = tokio::time::timeout_at(end.into(), answer(end)).await;
 	if answered.is_err() {
 		tracing::warn!("a partner request was not answered in time");
 	}
 	answered
+}
+
+/// Begins a serializable transaction in which nothing runs long after `end`.
+///
+/// Nobody hears its answer then. Dropping it closes the connection, but Postgres
+/// notices that only once the statement is over, so without a limit every
+/// request that gives up would leave a session behind for as long as the lock it
+/// waits for is held. `lock_timeout` isn't enough: the wait for one row can be
+/// two waits, first for whoever is next in line for it.
+async fn begin_until(db: &Db, end: Instant) -> Result<Tx, DbError> {
+	let tx = db.begin_serializable().await?;
+	if tx.dialect() == Dialect::Postgres {
+		// A little longer, so that the App hears 503 and never this failure.
+		let left = end.saturating_duration_since(Instant::now()) + Duration::from_millis(250);
+		tx.execute(Statement::new(
+			"SELECT set_config('statement_timeout', $1, true)",
+			vec![DbValue::Text(format!("{}ms", left.as_millis()))],
+		))
+		.await?;
+	}
+	Ok(tx)
 }
 
 /// Authenticates a request the first time that Verily looks at it, and records
@@ -649,7 +685,7 @@ async fn post_confirmation(
 	let db = state.db.system("settle authenticated partner confirmation");
 	// The slot is spent before the body is read: a delivery the App gets wrong
 	// still counts, and the settlement loop below can never charge a second.
-	let app = match confirmation::consume(&db, &headers).await {
+	let app = match confirmation::consume(&db, &state.charging, &headers).await {
 		Ok(confirmation::Budget::Charged(app)) => app,
 		Ok(confirmation::Budget::Limited(retry_after)) => {
 			return confirmation::rate_limited(retry_after);
@@ -666,24 +702,25 @@ async fn post_confirmation(
 	if let Some(error) = body.validation_error(&headers) {
 		return error;
 	}
-	let settled = Box::pin(settle_confirmation(&state, &db, &headers, app, &body));
-	in_time(settled)
+	in_time(|end| Box::pin(settle_confirmation(&state, &db, &headers, app, &body, end)))
 		.await
 		.unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
 }
 
-/// Settles a well-formed confirmation when it's its turn among the App's others.
+/// Settles a well-formed confirmation when it's its turn among the App's others,
+/// and gives up at `end`.
 async fn settle_confirmation(
 	state: &HttpState,
 	db: &Db,
 	headers: &HeaderMap,
 	app: Id<VerilyAppRow>,
 	body: &confirmation::ConfirmationBody,
+	end: Instant,
 ) -> Response {
 	for attempt in 0..ATTEMPTS {
 		wait_for_winner(attempt).await;
-		let _turn = state.turns.next(app).await;
-		let Ok(tx) = db.begin_serializable().await else {
+		let _turn = state.answering.next(app).await;
+		let Ok(tx) = begin_until(db, end).await else {
 			return StatusCode::SERVICE_UNAVAILABLE.into_response();
 		};
 		// Recheck the key in the transaction that settles, because the key

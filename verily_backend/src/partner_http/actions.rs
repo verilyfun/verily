@@ -60,6 +60,7 @@ use verily_verification::model_input::ModelInputError;
 use super::ATTEMPTS;
 use super::HttpState;
 use super::authenticate_app;
+use super::begin_until;
 use super::confirmation;
 use super::confirmation::Budget;
 use super::confirmation::problem;
@@ -287,8 +288,12 @@ impl IntoResponse for Failure {
 ///
 /// The slot is spent first, so a request the App gets wrong still counts, and
 /// outside the loop in [`run`], so a retried one never charges a second.
-async fn admit(db: &Db, headers: &HeaderMap) -> Result<Id<VerilyAppRow>, Failure> {
-	let refusal = match confirmation::consume(db, headers).await? {
+async fn admit(
+	state: &HttpState,
+	db: &Db,
+	headers: &HeaderMap,
+) -> Result<Id<VerilyAppRow>, Failure> {
+	let refusal = match confirmation::consume(db, &state.charging, headers).await? {
 		Budget::Limited(retry_after) => confirmation::rate_limited(retry_after),
 		Budget::Charged(_) if !confirmation::fresh_timestamp(headers) => {
 			confirmation::invalid_timestamp()
@@ -306,7 +311,7 @@ async fn answer(
 	parse: impl FnOnce(&[u8]) -> Result<Command, Failure>,
 ) -> Response {
 	let db = state.db.system("write an action for its creator's app");
-	let app = match admit(&db, headers).await {
+	let app = match admit(state, &db, headers).await {
 		Ok(app) => app,
 		Err(failure) => return failure.into_response(),
 	};
@@ -336,7 +341,7 @@ async fn answer_read(
 	parse: impl FnOnce() -> Result<Command, Failure>,
 ) -> Response {
 	let db = state.db.system("read an action for its creator's app");
-	let admitted = admit(&db, headers).await;
+	let admitted = admit(state, &db, headers).await;
 	let mut response = match admitted.and_then(|app| Ok((app, parse()?))) {
 		Ok((app, command)) => run(state, &db, headers, app, &command).await,
 		Err(failure) => failure.into_response(),
@@ -356,12 +361,12 @@ async fn run(
 	app: Id<VerilyAppRow>,
 	command: &Command,
 ) -> Response {
-	let answer = Box::pin(async {
+	let answer = async |end| {
 		for attempt in 0..ATTEMPTS {
 			wait_for_winner(attempt).await;
-			let _turn = state.turns.next(app).await;
+			let _turn = state.answering.next(app).await;
 			let done = async {
-				let tx = db.begin_serializable().await?;
+				let tx = begin_until(db, end).await?;
 				let answer = perform(&tx, &state.backend.0.rewards, headers, command).await?;
 				tx.commit().await?;
 				Ok::<_, Failure>(answer)
@@ -374,8 +379,8 @@ async fn run(
 			}
 		}
 		Failure::Contended.into_response()
-	});
-	in_time(answer)
+	};
+	in_time(|end| Box::pin(answer(end)))
 		.await
 		.unwrap_or_else(|_| Failure::Contended.into_response())
 }

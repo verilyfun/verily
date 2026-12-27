@@ -3161,7 +3161,8 @@ async fn postgres_an_app_spends_exactly_its_budget_at_once() {
 }
 
 /// A request waits for its App's row, but not for ever, and then sees the App as
-/// it has become. A transaction that only points to the App is not in its way.
+/// it has become. A transaction that only points to the App is not in its way, and
+/// however many wait, they leave the server's other connections alone.
 #[tokio::test]
 #[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_budget_wait_test with PostGIS"]
 async fn postgres_a_request_waits_a_bounded_time_for_its_apps_budget() {
@@ -3199,8 +3200,31 @@ async fn postgres_a_request_waits_a_bounded_time_for_its_apps_budget() {
 	let answer = tokio::time::timeout(std::time::Duration::from_secs(60), send()).await;
 	let answer = answer.expect("a request waits for its App's row for ever");
 	assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+	assert!(support::eventually(async || waiting(&world).await.0 == 0).await);
+
+	let mut burst = JoinSet::new();
+	for _ in 0..12 {
+		burst.spawn(send());
+	}
+	let burst = tokio::spawn(burst.join_all());
+	let mut most = 0;
+	while !burst.is_finished() {
+		most = most.max(waiting(&world).await.0);
+		tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+	}
+	assert_eq!(most, 1, "connections that wait for one App's row");
+	for answer in burst.await.unwrap() {
+		assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+	}
 	stuck.rollback().await.unwrap();
 	assert_eq!(budget(&world, &app).await.1, 1);
+
+	// Nothing waits to tell an App that its window is used up.
+	arrange_budget(&world, &app, Some(Utc::now()), 120).await;
+	let stuck = turn_off().await;
+	assert_eq!(send().await.status(), StatusCode::TOO_MANY_REQUESTS);
+	stuck.rollback().await.unwrap();
+	arrange_budget(&world, &app, Some(Utc::now()), 1).await;
 
 	let owner = turn_off().await;
 	let request = tokio::spawn(send());
@@ -3208,6 +3232,8 @@ async fn postgres_a_request_waits_a_bounded_time_for_its_apps_budget() {
 	owner.commit().await.unwrap();
 	assert_eq!(request.await.unwrap().status(), StatusCode::FORBIDDEN);
 	assert_eq!(budget(&world, &app).await.1, 1);
+	arrange_budget(&world, &app, Some(Utc::now()), 120).await;
+	assert_eq!(send().await.status(), StatusCode::FORBIDDEN);
 }
 
 /// Everybody that an App confirms at once is confirmed, an event that comes
@@ -3306,7 +3332,8 @@ async fn postgres_confirms_everybody_that_an_app_sends_at_once() {
 
 /// Two confirmations for one action can't each hold a lock that the other needs,
 /// because each waits for the action before it writes anything that points to it.
-/// It waits a bounded time, and the App can then send the same event again.
+/// It waits a bounded time, in the database too, and the App can then send the
+/// same event again.
 #[tokio::test]
 #[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_lock_order_test with PostGIS"]
 async fn postgres_a_confirmation_locks_its_action_before_it_writes() {
@@ -3333,9 +3360,15 @@ async fn postgres_a_confirmation_locks_its_action_before_it_writes() {
 	let request = tokio::spawn(send());
 	assert!(support::eventually(async || waiting(&world).await.0 == 1).await);
 	assert_eq!(waiting(&world).await, (1, 0));
-	let answer = tokio::time::timeout(std::time::Duration::from_secs(60), request).await;
-	let answer = answer.expect("a confirmation waits for its action for ever");
-	assert_eq!(answer.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+	// The App's other requests end the same way. This one is on another server.
+	let path = format!("/api/v1/actions/{action}/pause");
+	let revision = json!({"expectedRevision": 2});
+	let busy = StatusCode::SERVICE_UNAVAILABLE;
+	let both = async { tokio::join!(request, write_action(&world, &app, &path, &revision, busy)) };
+	let answers = tokio::time::timeout(std::time::Duration::from_secs(60), both).await;
+	let (answer, _) = answers.expect("a request waits for its action for ever");
+	assert_eq!(answer.unwrap().status(), busy);
+	assert!(support::eventually(async || waiting(&world).await.0 == 0).await);
 	other.rollback().await.unwrap();
 	let answer = read(send().await, StatusCode::ACCEPTED).await;
 	assert_eq!(answer["status"], "accepted");

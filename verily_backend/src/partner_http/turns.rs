@@ -12,12 +12,12 @@ const QUEUES: usize = 256;
 
 /// Lets requests that an App sends together run one after the other.
 ///
-/// Each runs in a serializable transaction, and of two that overlap one has to
-/// start over, even when they are about different people: Postgres keeps track
-/// of whole index pages, and rows stored at the same time share the last one.
-/// Trying again isn't enough for a burst, because each new request overtakes the
-/// ones that wait to try again. So a request waits here for its turn, before its
-/// transaction begins and while it holds no connection.
+/// Each is answered in a serializable transaction, and of two that overlap one
+/// has to start over, even when they are about different people: Postgres keeps
+/// track of whole index pages, and rows stored at the same time share the last
+/// one. Trying again isn't enough for a burst, because each new request
+/// overtakes the ones that wait to try again. So a request waits here for its
+/// turn, before its transaction begins and while it holds no connection.
 ///
 /// This is an order and no guarantee. Other servers and everybody else's changes
 /// don't queue here, so a transaction can still lose, and then runs again.
