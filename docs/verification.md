@@ -805,8 +805,10 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   - Anyone but the creator reports an action at the end of its page. The app
     offers no way yet to report an attempt, an account or an App.
   - Whatever is out of use shows under "Safety decisions" on the owner's
-    Appeals page, by name, with the category and the form to appeal it. A held
-    action shows it on its own page too.
+    Appeals page, by name, with the category and the form to appeal it. It
+    lists the newest 50 decisions and the newest 50 undecided reports that keep
+    something out of use. A held action shows its own on its page too, however
+    many others there are (`about` of `list_my_moderation_cases`).
   - Reviewers see the report and its audit trail; the owner sees the decision
     but never who reported it. Nobody opens the staff view of a case they
     reported or one about themselves, and nobody decides one.

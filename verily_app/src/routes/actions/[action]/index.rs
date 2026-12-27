@@ -1238,7 +1238,10 @@ mod tests {
 			let (mut ui, _) = screen_with(item, || {
 				use_query_client().set_query_data(
 					&query_scope::<ListMyModerationCases>(),
-					ListMyModerationCases {}.into(),
+					ListMyModerationCases {
+						about: Some("river".into()),
+					}
+					.into(),
 					vec![ModerationCaseRow {
 						id: "case".into(),
 						target_kind: "action".into(),

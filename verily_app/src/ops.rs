@@ -685,12 +685,14 @@ pub async fn can_review(cx: &leptoskit::rpc::QueryCx) -> leptoskit::rpc::Result<
 	verily_backend::serve::can_review(cx).await
 }
 
-/// Lists moderation cases the signed-in account reported or must answer for.
+/// Lists moderation cases the signed-in account reported or must answer for, or
+/// only those that keep the one thing of theirs named in `about` out of use.
 #[leptoskit::rpc::query(crate = "leptoskit::rpc")]
 pub async fn list_my_moderation_cases(
 	cx: &leptoskit::rpc::QueryCx,
+	about: Option<String>,
 ) -> leptoskit::rpc::Result<Vec<ModerationCaseRow>> {
-	verily_backend::serve::list_my_moderation_cases(cx).await
+	verily_backend::serve::list_my_moderation_cases(cx, about).await
 }
 
 /// Lists open moderation cases for reviewers/moderators.

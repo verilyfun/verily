@@ -185,7 +185,10 @@ fn reasons(l10n: &L10n, category: RwSignal<Option<ReportCategory>>, disabled: bo
 #[component]
 pub(crate) fn SafetyDecisions(#[prop(optional, into)] about: Option<String>) -> Element {
 	let l10n = use_l10n();
-	let cases = use_rpc_query(|| ListMyModerationCases {});
+	let asked = about.clone();
+	let cases = use_rpc_query(move || ListMyModerationCases {
+		about: asked.clone(),
+	});
 	if cases.is_error() {
 		return chrome::Failed(l10n.safety_load_failed(), l10n.dialog_retry(), move || {
 			cases.refetch();
@@ -196,6 +199,7 @@ pub(crate) fn SafetyDecisions(#[prop(optional, into)] about: Option<String>) -> 
 		.unwrap_or_default()
 		.into_iter()
 		.filter(|case| case.owned && case.held)
+		// An older server doesn't know the question, and lists all it can.
 		.filter(|case| about.as_ref().is_none_or(|id| *id == case.target_id))
 		.map(|case| ModerationCaseRow {
 			title: case.title.filter(|_| about.is_none()),
@@ -522,7 +526,10 @@ mod tests {
 				if let Some(cases) = known.take() {
 					use_query_client().set_query_data(
 						&query_scope::<ListMyModerationCases>(),
-						ListMyModerationCases {}.into(),
+						ListMyModerationCases {
+							about: about.map(str::to_owned),
+						}
+						.into(),
 						cases,
 					);
 				}
@@ -575,7 +582,8 @@ mod tests {
 		assert_eq!(ui.find_all(&Finder::text("Safety decisions")).len(), 0);
 		assert_eq!(ui.find_all(&Finder::text("Mural crossing")).len(), 0);
 
-		// Another action's page doesn't show this one's decision either.
+		// Another action's page doesn't show this one's decision either, even
+		// when an older server answers it with all of them.
 		for (about, shown) in [("river", 0), ("mural", 1)] {
 			let ui = deciding(vec![case("held", true)], Some(about));
 			let reason = Finder::text("Reported for: Dangerous activity");

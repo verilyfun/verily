@@ -1138,15 +1138,26 @@ async fn report_holds(
 /// has only a week, and an owner has to be able to find out what is on hold.
 /// So each part has a limit of its own, and newer reports push nothing decided
 /// off the list, whether they hold something or not.
-pub async fn list_my_moderation_cases(cx: &rpc::QueryCx) -> rpc::Result<Vec<ModerationCaseDto>> {
+///
+/// `about` is the id of one thing. Then these are only the cases that keep it
+/// out of use, however many others there are. It's still their own things they
+/// can ask about, and nobody else's.
+pub async fn list_my_moderation_cases(
+	cx: &rpc::QueryCx,
+	about: Option<String>,
+) -> rpc::Result<Vec<ModerationCaseDto>> {
 	const LISTED: u64 = 50;
 	let account = me(cx.context())?;
 	require_active(cx.db(), account).await?;
 	let owned = || {
-		ModerationCaseRow::query()
+		let owned = ModerationCaseRow::query()
 			.filter(|row| row.owner_id.eq(Some(account)))
 			.order_by(|row| row.updated_at.desc())
-			.limit(LISTED)
+			.limit(LISTED);
+		match &about {
+			Some(target) => owned.filter(|row| row.target_id.eq(target.clone())),
+			None => owned,
+		}
 	};
 	let mut rows = owned()
 		.filter(|row| row.status.in_list(["held", "removed", "appealed"]))
@@ -1162,18 +1173,20 @@ pub async fn list_my_moderation_cases(cx: &rpc::QueryCx) -> rpc::Result<Vec<Mode
 			.await
 			.map_err(db)?,
 	);
-	let listed = rows.iter().map(|row| row.id).collect::<HashSet<_>>();
-	rows.extend(
-		ModerationCaseRow::query()
-			.filter(|row| row.reporter_id.eq(account) | row.owner_id.eq(Some(account)))
-			.order_by(|row| row.created_at.desc())
-			.limit(LISTED)
-			.all(cx.db())
-			.await
-			.map_err(db)?
-			.into_iter()
-			.filter(|row| !listed.contains(&row.id)),
-	);
+	if about.is_none() {
+		let listed = rows.iter().map(|row| row.id).collect::<HashSet<_>>();
+		rows.extend(
+			ModerationCaseRow::query()
+				.filter(|row| row.reporter_id.eq(account) | row.owner_id.eq(Some(account)))
+				.order_by(|row| row.created_at.desc())
+				.limit(LISTED)
+				.all(cx.db())
+				.await
+				.map_err(db)?
+				.into_iter()
+				.filter(|row| !listed.contains(&row.id)),
+		);
+	}
 	let mut cases = Vec::with_capacity(rows.len());
 	for row in rows {
 		cases.push(case_dto(cx.db(), row, account).await?);
