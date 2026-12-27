@@ -26,6 +26,7 @@ use verily_ink::sketches;
 use verily_shared::Timestamp;
 
 use crate::appeal_proof::use_appealed;
+use crate::attempt::appeal_answer;
 use crate::availability;
 use crate::chrome;
 use crate::l10n::L10n;
@@ -441,7 +442,6 @@ fn MyAppealCard(item: AppealItem) -> Element {
 			chrome::Muted(l10n.appeals_status_pending())
 		}
 	};
-	let note = item.resolution_note.filter(|text| !text.trim().is_empty());
 	chrome::Card(
 		seed,
 		Fragment::new()
@@ -453,12 +453,7 @@ fn MyAppealCard(item: AppealItem) -> Element {
 					.child(chrome::Label(l10n.me_appeal()))
 					.child(chrome::Body(item.reason)),
 			)
-			.with(note.map(|text| {
-				View()
-					.class("flex flex-col gap-1")
-					.child(chrome::Label(l10n.appeals_reason_heading()))
-					.child(chrome::Body(text))
-			})),
+			.with(appeal_answer(item.resolution_note.as_deref())),
 	)
 }
 
@@ -744,6 +739,24 @@ mod tests {
 			for choice in ["Accept", "Reject"] {
 				assert_eq!(page.state(choice), [state], "{choice}: {answer:?}");
 			}
+		}
+	}
+
+	/// What the participant wrote is "Your appeal" to them, and never "Their
+	/// words".
+	#[test]
+	fn your_own_appeal_shows_the_answer_to_it() {
+		for (note, count) in [(Some("I see the bridge."), 1), (Some(" "), 0), (None, 0)] {
+			let item = AppealItem {
+				status: AppealStatus::Rejected,
+				resolution_note: note.map(str::to_owned),
+				..appeal("bridge")
+			};
+			let ui = tester(move || MyAppealCard(item.clone()));
+			let shows = |words| ui.find_all(&Finder::text(words)).len();
+			assert_eq!(shows("The answer"), count, "{note:?}");
+			assert_eq!(shows("I see the bridge."), count, "{note:?}");
+			assert_eq!(shows("Their words"), 0, "{note:?}");
 		}
 	}
 

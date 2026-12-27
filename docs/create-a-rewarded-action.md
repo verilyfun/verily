@@ -478,6 +478,8 @@ sends no email or notification about them, so look there now and then. Open
    decision. If they earn a reward when you accept, the appeal says how much.
 
 The appeal then leaves the list, and the top of the list says what you decided.
+They read your answer on the action's page and in **Me**. The app doesn't tell
+them who wrote it.
 
 Answer quickly. If you accept, their reward is paid only while a payout is left
 and the refund date hasn't passed. The proof is deleted 30 days after the

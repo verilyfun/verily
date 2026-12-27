@@ -786,6 +786,10 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     proof can still wait for a reviewer first.
   - A decided appeal leaves the list. The page then says above the list what was
     decided, and moves the focus there.
+  - The participant reads the answer on the action's page, in **Me** and under
+    **Your appeals** (`appeal_answer` of an attempt). Nothing says whether the
+    creator or a reviewer wrote it. It's one person's words to another, so
+    neither the MCP server nor `/api/v1` passes it on.
   - **Create** and **Me** say how many appeals wait for that person's answer
     (`count_waiting_appeals`), and nothing when none does. It counts what the
     list shows them, except the ones that the list tells a creator to leave to

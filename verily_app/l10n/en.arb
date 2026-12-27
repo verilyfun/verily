@@ -5430,6 +5430,10 @@
   "@appealsReasonHeading": {
     "description": "Heading above the participant's appeal reason."
   },
+  "appealAnswerHeading": "The answer",
+  "@appealAnswerHeading": {
+    "description": "Heading above what the person who decided an appeal wrote to the one who sent it, on the action's page, in Me and on the appeals page. Never say who that was."
+  },
   "appealsStatusPending": "Waiting for you",
   "@appealsStatusPending": {
     "description": "An appeal waiting for the creator."

@@ -747,6 +747,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Verily`
 	fn app_title(&self) -> &'static str;
+	/// Heading above what the person who decided an appeal wrote to the one who sent it, on the action's page, in Me and on the appeals page. Never say who that was.
+	///
+	/// `The answer`
+	fn appeal_answer_heading(&self) -> &'static str;
 	/// Accepts an appeal.
 	///
 	/// `Accept`
@@ -7478,6 +7482,9 @@ impl Messages for En {
 	}
 	fn app_title(&self) -> &'static str {
 		"Verily"
+	}
+	fn appeal_answer_heading(&self) -> &'static str {
+		"The answer"
 	}
 	fn appeals_accept(&self) -> &'static str {
 		"Accept"

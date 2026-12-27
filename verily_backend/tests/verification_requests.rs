@@ -1647,15 +1647,23 @@ async fn only_verily_hears_an_appeal_and_the_app_hears_its_new_outcome() {
 	assert_not_found(scene.world.call(&scene.owner.identity, resolve()).await);
 	scene.world.call(&rex.identity, resolve()).await.unwrap();
 
-	assert_eq!(scene.claims(&id).await.1["status"], "verified");
-	let mut told: Vec<_> = scene
-		.events()
-		.await
+	let (receipt, claims) = scene.claims(&id).await;
+	assert_eq!(claims["status"], "verified");
+	let events = scene.events().await;
+	let mut told: Vec<_> = events
 		.iter()
 		.map(|event| event["status"].as_str().unwrap().to_owned())
 		.collect();
 	told.sort();
 	assert_eq!(told, ["rejected", "verified"]);
+
+	// What was answered is for the one who appealed.
+	let mine = scene.world.call(&scene.ada.identity, ListMyAttempts {});
+	let answer = mine.await.unwrap().remove(0).appeal_answer.unwrap();
+	assert_eq!(answer, "The sign is there.");
+	for heard in events.iter().chain([&receipt, &claims]) {
+		assert!(!heard.to_string().contains(&answer), "{heard}");
+	}
 }
 
 #[tokio::test]

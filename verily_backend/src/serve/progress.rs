@@ -1,12 +1,17 @@
 //! What a person is told about their own attempts: where each one stands, why
 //! proof wasn't accepted, and when they can do the action again.
 
+use std::collections::HashMap;
+
 use chrono::DateTime;
 use chrono::TimeZone as _;
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
+use leptoskit_db::Column;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Statement;
+use leptoskit_db::Value;
 use leptoskit_rpc as rpc;
 use verily_api::AppealStatus;
 use verily_api::AttemptRow;
@@ -36,14 +41,59 @@ use super::name;
 use super::requirements;
 use super::review::appeal_ends;
 use crate::schema::Appeal;
+use crate::schema::AppealResolutionRow;
 use crate::schema::Attempt;
 use crate::schema::Evidence;
 
-/// One attempt as the person who made it sees it.
+/// What was answered to the appeals about these attempts. There's an answer once
+/// an appeal is decided, and it's only for the attempt's own participant. It
+/// takes one read, however many attempts there are.
+pub(super) async fn appeal_answers(
+	connection: &impl Read,
+	attempts: &[Attempt],
+) -> rpc::Result<HashMap<Id<Attempt>, String>> {
+	if attempts.is_empty() {
+		return Ok(HashMap::new());
+	}
+	let listed = (1..=attempts.len())
+		.map(|n| format!("${n}"))
+		.collect::<Vec<_>>()
+		.join(", ");
+	let rows = Statement::new(
+		format!(
+			"SELECT p.attempt_id, r.note FROM appeals p
+			 JOIN appeal_resolutions r ON r.appeal_id = p.id
+			 WHERE p.attempt_id IN ({listed})"
+		),
+		attempts
+			.iter()
+			.map(|attempt| Value::Uuid(attempt.id.uuid()))
+			.collect(),
+	)
+	.reads::<Appeal>()
+	.reads::<AppealResolutionRow>()
+	.fetch(connection)
+	.await
+	.map_err(db)?;
+	rows.into_iter()
+		.map(|row| {
+			let [attempt, Value::Text(note)] = row.as_slice() else {
+				return Err(rpc::Error::retry("backendUnavailable"));
+			};
+			let attempt =
+				Id::<Attempt>::from_value(attempt.clone()).map_err(|error| db(error.into()))?;
+			Ok((attempt, note.clone()))
+		})
+		.collect()
+}
+
+/// One attempt as the person who made it sees it, with the `answer` to its
+/// appeal from [`appeal_answers`].
 pub(super) async fn attempt_row(
 	connection: &impl Read,
 	attempt: &Attempt,
 	action: Option<&ActionRow>,
+	answer: Option<String>,
 ) -> rpc::Result<AttemptRow> {
 	let status = status_of(&attempt.status);
 	let appeal = Appeal::query()
@@ -86,6 +136,7 @@ pub(super) async fn attempt_row(
 		appeal_until: ends.map(|ends| ends.to_rfc3339()),
 		appeal_proof_gone: appeal == AppealStatus::Pending
 			&& refused_recording_is_gone(connection, attempt).await?,
+		appeal_answer: answer,
 		started_at: Some(attempt.started_at.to_rfc3339()),
 		reason,
 		no_reward: no_reward(attempt),

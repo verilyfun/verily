@@ -1611,6 +1611,11 @@ async fn postgres_keeps_old_proof_whose_appeal_is_accepted_meanwhile() {
 		note: "It is, on the left.".to_owned(),
 	};
 	world.call(&rex.identity, accept).await.unwrap();
+	let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+	assert_eq!(
+		mine[0].appeal_answer.as_deref(),
+		Some("It is, on the left.")
+	);
 
 	// Both change in one transaction. Take that back, and do it again while
 	// the clean-up runs.
@@ -2646,6 +2651,92 @@ async fn an_appeal_names_the_reward_exactly_when_accepting_it_pays_one() {
 		let paid = paid.map(|atoms| format!("{} USDC", atoms / 1_000_000));
 		assert_eq!(paid.as_deref(), label, "{change}");
 	}
+}
+
+/// What `who` reads as the answers to their appeals: in Me, and on the action's
+/// own page.
+async fn answers(world: &World, case: &OpenAppeal, who: &Person) -> [Vec<Option<String>>; 2] {
+	let page = GetAction {
+		action_id: case.action.id.to_string(),
+	};
+	let mine = world.call(&who.identity, ListMyAttempts {}).await.unwrap();
+	let page = world.call(&who.identity, page).await.unwrap();
+	[mine, page.mine.into_iter().collect()]
+		.map(|rows| rows.into_iter().map(|row| row.appeal_answer).collect())
+}
+
+#[tokio::test]
+async fn the_answer_to_an_appeal_reaches_only_whoever_sent_it() {
+	for overturn in [false, true] {
+		let world = world().await;
+		let case = OpenAppeal::new(&world, "book market").await;
+		let other = world.person("other@example.com").await;
+		pending_attempt(&world, &other, "book market").await;
+		assert_eq!(
+			answers(&world, &case, &case.participant).await,
+			[[None], [None]]
+		);
+		world
+			.call(&case.creator.identity, case.resolve(overturn))
+			.await
+			.unwrap();
+		let answer = Some("Checked the original.".to_owned());
+		assert_eq!(
+			answers(&world, &case, &case.participant).await,
+			[[answer.clone()], [answer]]
+		);
+		assert_eq!(answers(&world, &case, &other).await, [[None], [None]]);
+		for decider in [&case.creator, &case.reviewer] {
+			assert!(answers(&world, &case, decider).await.concat().is_empty());
+		}
+	}
+}
+
+/// One read answers for the whole list, so each attempt has to find its own.
+#[tokio::test]
+async fn each_attempt_in_a_list_has_the_answer_to_its_own_appeal() {
+	let world = world().await;
+	world.seed().await;
+	let ada = world.person("ada@example.com").await;
+	let rex = world.person("rex@example.com").await;
+	let db = world.db.system("plant decided appeals in a test");
+	let mut planted = Vec::new();
+	for (needle, answer) in [
+		("book market", Some("Too quiet.")),
+		("squats", Some("Only nine.")),
+		("Westminster", None),
+	] {
+		let (attempt, _) = begin(&world, &ada, needle).await;
+		if let Some(answer) = answer {
+			let appeal = NewAppeal {
+				attempt_id: Id::from_uuid(attempt.parse().unwrap()),
+				participant_id: ada.account(),
+				reason: "Please look again.".into(),
+				status: "upheld".into(),
+			}
+			.insert(&db)
+			.await
+			.unwrap();
+			NewAppealResolutionRow {
+				appeal_id: appeal.id,
+				resolved_by: rex.account(),
+				decision: "upheld".into(),
+				note: answer.into(),
+			}
+			.insert(&db)
+			.await
+			.unwrap();
+		}
+		planted.push((attempt, answer.map(str::to_owned)));
+	}
+	let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
+	let mut listed: Vec<_> = mine
+		.into_iter()
+		.map(|row| (row.id, row.appeal_answer))
+		.collect();
+	listed.sort();
+	planted.sort();
+	assert_eq!(listed, planted);
 }
 
 #[tokio::test]

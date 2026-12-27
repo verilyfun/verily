@@ -300,6 +300,10 @@ pub struct AttemptRow {
 	/// that nobody can accept the appeal any more.
 	#[serde(default)]
 	pub appeal_proof_gone: bool,
+	/// What the person who decided the appeal wrote. It's someone else's text for
+	/// this one participant, so it never goes to an agent or a partner App.
+	#[serde(default)]
+	pub appeal_answer: Option<String>,
 	/// The action, unless it has no page, as one that a partner App asked for.
 	#[serde(default)]
 	pub action_id: Option<String>,
