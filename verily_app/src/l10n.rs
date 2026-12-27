@@ -1471,6 +1471,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Fill in the values at the top. The subject says who did it: it's the code people copy with “{show}”, or what /api/v1/links/exchange answers if they link through your App. They have to start the action first, and it can't be you.`
 	fn apps_guide_values(&self, show: &str) -> String;
+	/// Button that copies the App's ID.
+	///
+	/// `Copy App ID`
+	fn apps_id_copy(&self) -> &'static str;
+	/// Label above the App's ID.
+	///
+	/// `App ID`
+	fn apps_id_label(&self) -> &'static str;
 	/// Explains what a Verily App is and how participants see it.
 	///
 	/// `Participants see that your app confirmed the action. Verily doesn't check the action itself.`
@@ -1531,6 +1539,26 @@ pub trait Messages: Send + Sync {
 	///
 	/// `I've saved both`
 	fn apps_keys_saved(&self) -> &'static str;
+	/// Explains the finished address under each redirect URI: what it is for and what the developer adds to it. &state= is code, so keep it as it is.
+	///
+	/// `People open a link address to link your App with Verily. Add &state= and a random value of your own, and check it when they return.`
+	fn apps_link_body(&self) -> &'static str;
+	/// Button that copies the finished address that people open to link the App.
+	///
+	/// `Copy link address`
+	fn apps_link_copy(&self) -> &'static str;
+	/// Accessible label of the button Copy link address. uri is the redirect URI that people return to. It starts with that button's words.
+	///
+	/// `Copy link address for {uri}`
+	fn apps_link_copy_for(&self, uri: &str) -> String;
+	/// Label above the finished address that people open to link the App.
+	///
+	/// `Link address`
+	fn apps_link_label(&self) -> &'static str;
+	/// Shown under a redirect URI that Verily keeps but never sends people back to after linking, for example because phones don't open it.
+	///
+	/// `People can't link with this address. Use one like https://example.com/verily or com.example.app://verily.`
+	fn apps_link_unusable(&self) -> &'static str;
 	/// Heading above the list of Apps.
 	///
 	/// `Registered apps`
@@ -7949,6 +7977,12 @@ impl Messages for En {
 			"Fill in the values at the top. The subject says who did it: it's the code people copy with “{show}”, or what /api/v1/links/exchange answers if they link through your App. They have to start the action first, and it can't be you."
 		)
 	}
+	fn apps_id_copy(&self) -> &'static str {
+		"Copy App ID"
+	}
+	fn apps_id_label(&self) -> &'static str {
+		"App ID"
+	}
 	fn apps_intro_body(&self) -> &'static str {
 		"Participants see that your app confirmed the action. Verily doesn't check the action itself."
 	}
@@ -7995,6 +8029,21 @@ impl Messages for En {
 	}
 	fn apps_keys_saved(&self) -> &'static str {
 		"I've saved both"
+	}
+	fn apps_link_body(&self) -> &'static str {
+		"People open a link address to link your App with Verily. Add &state= and a random value of your own, and check it when they return."
+	}
+	fn apps_link_copy(&self) -> &'static str {
+		"Copy link address"
+	}
+	fn apps_link_copy_for(&self, uri: &str) -> String {
+		format!("Copy link address for {uri}")
+	}
+	fn apps_link_label(&self) -> &'static str {
+		"Link address"
+	}
+	fn apps_link_unusable(&self) -> &'static str {
+		"People can't link with this address. Use one like https://example.com/verily or com.example.app://verily."
 	}
 	fn apps_list_heading(&self) -> &'static str {
 		"Registered apps"

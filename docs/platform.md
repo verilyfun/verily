@@ -27,6 +27,7 @@ example that takes an App from registration to confirming people, see
 | Webhook URL    | HTTPS only; receives signed events and verification calls                          |
 | Webhook secret | `whsec_…`, used to sign outbound requests; rotatable, shown once                   |
 | Redirect URIs  | Exact-match list for deep-link returns (`https://…` or a registered custom scheme) |
+| App ID         | Under **Keys** on its page; names the App in a link address and a receipt's `aud`  |
 | Status         | Active or revoked; revoking is for good                                            |
 
 An App's keys, links, requests, and events also stop when its owner's account
@@ -205,8 +206,11 @@ different for every App so two Apps cannot correlate people.
   proves that the person who pasted a code is the one it belongs to: it only
   says whom a confirmation is for.
 - **Deep link.** The App opens
-  `https://verily.fun/link?app=<appId>&redirect_uri=<registered URI>&state=…`.
-  `<appId>` is the last part of the address of the App's page in Verily.
+  `https://verily.fun/link?app=<App ID>&redirect_uri=<registered URI>&state=…`.
+  The App's page in Verily has it ready to copy for each return address, as the
+  **Link address**. Add `&state=` and a random value of your own to it. If people
+  can't link with a return address, for example because phones don't open it, the
+  page says so instead.
   Verily checks that the redirect URI exactly matches one the App registered,
   asks the participant to confirm, then returns to
   `<redirect_uri>?code=<one-time code>&state=…`, or
@@ -472,7 +476,7 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
 ```json
 {
   "iss": "https://verily.fun",
-  "aud": "<appId>",
+  "aud": "<App ID>",
   "sub": "vls_…",
   "jti": "<requestId>",
   "iat": 1791820900,

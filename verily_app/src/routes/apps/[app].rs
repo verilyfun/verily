@@ -30,6 +30,7 @@ use leptoskit::rpc::client::call_with;
 use leptoskit::rpc::client::query_scope;
 use leptoskit::rpc::client::use_rpc_query;
 
+use leptoskit_router::Routable as _;
 use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 use verily_shared::Timestamp;
@@ -58,9 +59,11 @@ use crate::ops::RotateAppKey;
 use crate::ops::RotateAppWebhookSecret;
 use crate::ops::SendWebhookTest;
 use crate::ops::UpdateApp;
+use crate::partner_return::safe_destination;
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::approve::request::page_origin;
+use crate::routes::link::Link;
 use crate::state::remember;
 use crate::state::use_visit_query;
 use crate::theme;
@@ -613,7 +616,20 @@ fn keys(
 			763,
 		));
 	}
-	chrome::Card(761, Fragment::new().with(body))
+	// A link address and a receipt name the App by its ID. A revoked App has no
+	// more of either.
+	let id = app.active.then(|| {
+		View()
+			.class("flex flex-col gap-2")
+			.child(chrome::Label(l10n.apps_id_label()))
+			.child(copyable_code(
+				app.id.clone(),
+				l10n.apps_id_label(),
+				l10n.apps_id_copy(),
+				762,
+			))
+	});
+	chrome::Card(761, Fragment::new().with(body).with(id))
 }
 
 /// One key: its first characters, what the server knows of it, and the button
@@ -685,12 +701,19 @@ fn redirects(
 	if app.redirect_uris.is_empty() {
 		body = body.child(chrome::Muted(l10n.apps_redirect_empty()));
 	}
+	let origin = page_origin();
+	if origin.is_some() && app.redirect_uris.iter().any(|uri| safe_destination(uri)) {
+		body = body.child(chrome::Muted(l10n.apps_link_body()));
+	}
 	for uri in &app.redirect_uris {
 		let seed = chrome::seed_for(uri);
+		let link = origin.as_deref().map(|origin| link(origin, &app.id, uri));
 		let uri = uri.clone();
 		let label = l10n.apps_redirect_remove_tooltip(&uri);
 		body = body
+			.child(WiredDivider::builder().seed(seed).theme(theme::PEN).build())
 			.child(selectable_code(uri.clone(), l10n.apps_redirect_label()))
+			.children(link)
 			.child(
 				chrome::Quiet(
 					l10n.apps_redirect_remove_confirm(),
@@ -731,6 +754,32 @@ fn redirects(
 				773,
 			)),
 	)
+}
+
+/// The address that links people to the App and returns them to `uri`, with a
+/// button that copies it. The server also keeps addresses that the page for
+/// linking never returns to. Those only say so.
+fn link(origin: &str, app_id: &str, uri: &str) -> Element {
+	let l10n = use_l10n();
+	if !safe_destination(uri) {
+		return chrome::Muted(l10n.apps_link_unusable());
+	}
+	let page = Route::Link(Link {
+		app: vec![app_id.to_owned()],
+		redirect_uri: vec![uri.to_owned()],
+		state: Vec::new(),
+	});
+	let address = format!("{origin}{}", page.href().as_str());
+	View()
+		.class("flex flex-col gap-2")
+		.child(chrome::Label(l10n.apps_link_label()))
+		.child(selectable_code(address.clone(), l10n.apps_link_label()))
+		.child(chrome::CopyButton(
+			address,
+			l10n.apps_link_copy(),
+			Some(l10n.apps_link_copy_for(uri)),
+			chrome::seed_for(uri),
+		))
 }
 
 /// The owner's newest actions that this App confirms.
@@ -2759,6 +2808,91 @@ EOF"#
 	fn a_build_without_a_server_has_no_example() {
 		let page = page(None, true, true);
 		assert_eq!((page.shows(ACTIONS), page.shows(EXAMPLE)), (1, 0));
+	}
+
+	const LINK_HELP: &str = "People open a link address to link your App with Verily. Add &state= and a random value of your own, and check it when they return.";
+	const NO_LINK: &str = "People can't link with this address. Use one like https://example.com/verily or com.example.app://verily.";
+
+	/// The page of an App with these return addresses.
+	fn page_returning(uris: &[&str], active: bool) -> Visit {
+		let mut page = page_of(VerilyAppRow {
+			redirect_uris: uris.iter().copied().map(Into::into).collect(),
+			..app(active)
+		});
+		// Only what is on the screen can be pressed.
+		page.ui.resize(390.0, 9000.0).unwrap();
+		page.ui.pump();
+		page
+	}
+
+	/// How often the page explains, shows and copies a link address.
+	fn links(page: &Visit) -> [usize; 3] {
+		[LINK_HELP, "Link address", "Copy link address"].map(|text| page.shows(text))
+	}
+
+	#[test]
+	fn each_return_address_has_the_address_that_links_people() {
+		const RETURNS: [&str; 3] = [
+			"https://hiker.example/verily?from=a%2Fb&next=c+d",
+			"https://hiker.example/verily",
+			"com.example.hiker://verily",
+		];
+		serve_from("https://verily.example");
+		let mut page = page_returning(&RETURNS, true);
+		assert_eq!(links(&page), [1, 3, 3]);
+		assert_eq!(page.shows(NO_LINK), 0);
+		for uri in RETURNS {
+			let address = copy(&mut page, &format!("Copy link address for {uri}"));
+			// What is shown is what is copied.
+			assert_eq!(credential_count(&page.ui, "Link address", &address), 1);
+			let path = address.strip_prefix("https://verily.example").unwrap();
+			for (added, state) in [
+				("", None),
+				("&state=a-random-value", Some("a-random-value")),
+			] {
+				let Route::Link(opened) = crate::initial_route(&format!("{path}{added}")) else {
+					panic!("{address}")
+				};
+				let request = opened.request().unwrap();
+				assert_eq!(request.app, "first");
+				assert_eq!(request.redirect_uri, uri);
+				assert_eq!(request.state.as_deref(), state);
+			}
+		}
+	}
+
+	#[test]
+	fn a_return_address_that_cannot_link_says_so_instead() {
+		serve_from("https://verily.example");
+		for uri in ["demo://return", "https://hiker.example/verily?code=1"] {
+			let page = page_returning(&[uri], true);
+			assert_eq!((links(&page), page.shows(NO_LINK)), ([0; 3], 1), "{uri}");
+			let page = page_returning(&[uri, "https://hiker.example/verily"], true);
+			assert_eq!((links(&page), page.shows(NO_LINK)), ([1; 3], 1), "{uri}");
+		}
+	}
+
+	#[test]
+	fn there_is_no_link_without_a_working_app_a_return_address_and_a_server() {
+		const RETURN: &str = "https://hiker.example/verily";
+		for uri in [RETURN, "demo://return"] {
+			let page = page_returning(&[uri], true);
+			assert_eq!((links(&page), page.shows(NO_LINK)), ([0; 3], 0), "{uri}");
+		}
+		serve_from("https://verily.example");
+		assert_eq!(links(&page_returning(&[RETURN], true)), [1; 3]);
+		assert_eq!(links(&page_returning(&[RETURN], false)), [0; 3]);
+		assert_eq!(links(&page_returning(&[], true)), [0; 3]);
+	}
+
+	#[test]
+	fn a_working_app_shows_its_id_once_and_copies_it() {
+		let mut page = page_returning(&[], true);
+		assert_eq!(page.shows("App ID"), 1);
+		assert_eq!(credential_count(&page.ui, "App ID", "first"), 1);
+		assert_eq!(copy(&mut page, "Copy App ID"), "first");
+		let page = page_returning(&[], false);
+		assert_eq!((page.shows("App ID"), page.shows("Copy App ID")), (0, 0));
 	}
 
 	#[test]
