@@ -527,12 +527,7 @@ async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 		let mut body = sit_ups();
 		body[field] = value;
 		let response = post(&world, &app, ACTIONS, &body).await;
-		let message = refused(
-			response,
-			StatusCode::UNPROCESSABLE_ENTITY,
-			"invalid_request",
-		)
-		.await;
+		let message = refused(response, StatusCode::UNPROCESSABLE_ENTITY, "invalid_field").await;
 		assert!(message.contains(named), "{field}: {message}");
 		assert!(!message.to_lowercase().contains(SECRET), "{message}");
 	}
@@ -559,12 +554,7 @@ async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 		let mut body = sit_ups();
 		body["requirements"][0][field] = value;
 		let response = post(&world, &app, ACTIONS, &body).await;
-		let message = refused(
-			response,
-			StatusCode::UNPROCESSABLE_ENTITY,
-			"invalid_request",
-		)
-		.await;
+		let message = refused(response, StatusCode::UNPROCESSABLE_ENTITY, "invalid_field").await;
 		let named = format!("requirements[0].{named}");
 		assert!(message.contains(&named), "{field}: {message}");
 		assert!(!message.contains(SECRET), "{message}");
@@ -576,7 +566,7 @@ async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
 	let message = refused(
 		post(&world, &app, ACTIONS, &closes_first).await,
 		StatusCode::UNPROCESSABLE_ENTITY,
-		"invalid_request",
+		"invalid_field",
 	)
 	.await;
 	assert_eq!(message, "closesAt must be after opensAt.");
@@ -592,7 +582,7 @@ async fn unknown_fields_are_refused_with_the_accepted_ones() {
 		refused(
 			send(&world, signed(&app, ACTIONS), body).await,
 			StatusCode::UNPROCESSABLE_ENTITY,
-			"invalid_request",
+			"invalid_field",
 		)
 		.await
 	};
@@ -627,7 +617,7 @@ async fn unknown_fields_are_refused_with_the_accepted_ones() {
 			let message = refused(
 				post(&world, &app, &path, &body).await,
 				StatusCode::UNPROCESSABLE_ENTITY,
-				"invalid_request",
+				"invalid_field",
 			)
 			.await;
 			assert!(message.contains(named), "{message}");
@@ -782,13 +772,13 @@ async fn action_requests_and_confirmations_spend_one_budget() {
 	refused(
 		post(&world, &app, ACTIONS, &json!({})).await,
 		StatusCode::UNPROCESSABLE_ENTITY,
-		"invalid_request",
+		"invalid_field",
 	)
 	.await;
 	refused(
 		get(&world, &app, ACTIONS).await,
 		StatusCode::UNPROCESSABLE_ENTITY,
-		"invalid_request",
+		"invalid_field",
 	)
 	.await;
 	for method in ["POST", "GET"] {
@@ -878,7 +868,7 @@ async fn text_that_instructs_a_model_is_refused_whole_in_every_field() {
 			let message = refused(
 				post(&world, &app, ACTIONS, &body).await,
 				StatusCode::UNPROCESSABLE_ENTITY,
-				"invalid_request",
+				"invalid_field",
 			)
 			.await;
 			assert!(!message.contains(attack), "{message}");
@@ -1739,7 +1729,7 @@ async fn a_wrong_query_is_named_with_its_rule_and_never_repeated() {
 		let message = refused(
 			get(&world, &app, &format!("{ACTIONS}?{query}")).await,
 			StatusCode::UNPROCESSABLE_ENTITY,
-			"invalid_request",
+			"invalid_field",
 		)
 		.await;
 		assert!(message.contains(named), "{query}: {message}");

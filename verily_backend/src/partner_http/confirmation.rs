@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
 use leptoskit_axum::axum::Json;
-use leptoskit_axum::axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use leptoskit_axum::axum::http::{HeaderMap, StatusCode};
 use leptoskit_axum::axum::response::{IntoResponse, Response};
 use leptoskit_db::Db;
 use leptoskit_db::DbError;
@@ -20,20 +20,18 @@ use leptoskit_db::Table as _;
 use leptoskit_db::Tx;
 use leptoskit_db::Value as DbValue;
 use leptoskit_rpc as rpc;
-use serde::{Deserialize, Deserializer, de};
+use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;
 use verily_verification::binding::sha256_hex;
 
+use super::refusal;
+use super::refusal::Refusal;
 use super::turns::Turns;
 use crate::schema::VerilyAppRow;
 use crate::serve::external::ConfirmationReceipt;
 use receipt::StoredRejection;
-
-/// The largest body accepted, read by hand after the App is charged so a
-/// body the App gets wrong still spends its slot.
-pub(super) const MAX_BODY_BYTES: usize = 16 * 1024;
 
 /// Requests about confirmations and actions that one App may make in
 /// [`RATE_WINDOW`], together, shared by every key it holds.
@@ -59,33 +57,47 @@ pub(super) enum Budget {
 	Limited(u32),
 }
 
+const EVENT_ID_RULE: &str =
+	"must be 1 to 128 letters, digits, dots, underscores, colons or hyphens";
+pub(super) const ACTION_KEY_RULE: &str = "must be 3 to 64 lowercase letters, digits, or hyphens, and start and end with a letter or digit";
+const SUBJECT_RULE: &str = "must be vls_ and 22 letters, digits, underscores or hyphens";
+pub(super) const TIME_RULE: &str = "must be an RFC 3339 date-time with an offset and at most six digits after the second, such as 2026-10-21T09:00:00Z";
+const ATTEMPT_RULE: &str = "must be an attempt's id in lowercase, or be left out";
+
 /// Something that happened in the App: this person did this action then.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ConfirmationBody {
 	pub event_id: String,
 	pub action: String,
 	pub subject: String,
-	#[serde(deserialize_with = "event_time")]
 	pub occurred_at: DateTime<Utc>,
-	#[serde(default, deserialize_with = "attempt_id")]
 	pub attempt: Option<Uuid>,
 }
 
-fn attempt_id<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Uuid>, D::Error> {
-	let value = String::deserialize(de)?;
-	let id = Uuid::parse_str(&value).map_err(de::Error::custom)?;
-	if id.to_string() != value {
-		return Err(de::Error::custom("expected a lowercase hyphenated UUID"));
-	}
-	Ok(Some(id))
+/// The fields of `POST /api/v1/confirmations`, as they came.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConfirmationFields {
+	event_id: Option<Value>,
+	action: Option<Value>,
+	subject: Option<Value>,
+	occurred_at: Option<Value>,
+	#[serde(default, deserialize_with = "refusal::sent")]
+	attempt: Option<Value>,
 }
 
-pub(super) fn event_time<'de, D: Deserializer<'de>>(de: D) -> Result<DateTime<Utc>, D::Error> {
-	let value = String::deserialize(de)?;
+/// The attempt that a lowercase, hyphenated UUID names.
+fn attempt_id(value: &Value) -> Option<Uuid> {
+	let value = value.as_str()?;
+	let id = Uuid::parse_str(value).ok()?;
+	(id.to_string() == value).then_some(id)
+}
+
+/// The time that follows [`TIME_RULE`].
+pub(super) fn event_time(value: &Value) -> Option<DateTime<Utc>> {
+	let value = value.as_str()?;
 	// Chrono also accepts a space, lowercase separators, leap seconds and
 	// arbitrary fractions. Reject those before normalizing to UTC microseconds.
-	let parsed = DateTime::parse_from_rfc3339(&value).map_err(de::Error::custom)?;
+	let parsed = DateTime::parse_from_rfc3339(value).ok()?;
 	let zone_len = if value.ends_with('Z') { 1 } else { 6 };
 	if !value.is_ascii()
 		|| value.as_bytes().get(10) != Some(&b'T')
@@ -93,9 +105,9 @@ pub(super) fn event_time<'de, D: Deserializer<'de>>(de: D) -> Result<DateTime<Ut
 		|| !matches!(value.len() - zone_len, 19 | 21..=26)
 		|| (zone_len == 6 && !matches!(value.as_bytes()[value.len() - 6], b'+' | b'-'))
 	{
-		return Err(de::Error::custom("invalid occurredAt"));
+		return None;
 	}
-	Ok(parsed.to_utc())
+	Some(parsed.to_utc())
 }
 
 pub(super) fn fresh_timestamp(headers: &HeaderMap) -> bool {
@@ -113,15 +125,6 @@ pub(super) fn fresh_timestamp(headers: &HeaderMap) -> bool {
 			.is_some_and(|sent| (Utc::now() - sent).abs() <= Duration::minutes(5))
 }
 
-/// The refusal for a request without one current `Verily-Timestamp`.
-pub(super) fn invalid_timestamp() -> Response {
-	problem(
-		StatusCode::UNAUTHORIZED,
-		"invalid_timestamp",
-		"Send a current Verily-Timestamp in Unix seconds.",
-	)
-}
-
 /// The key an App names its action by, both to create it and to confirm it.
 pub(super) fn valid_action_key(key: &str) -> bool {
 	(3..=64).contains(&key.len())
@@ -130,10 +133,6 @@ pub(super) fn valid_action_key(key: &str) -> bool {
 		&& key
 			.bytes()
 			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-pub(super) fn problem(status: StatusCode, code: &str, message: &str) -> Response {
-	(status, Json(json!({"error": code, "message": message}))).into_response()
 }
 
 /// Spends one slot of the App's budget for confirmations and actions.
@@ -300,105 +299,28 @@ fn wait_seconds(started: DateTime<Utc>, now: DateTime<Utc>) -> u32 {
 	}
 }
 
-/// The typed refusal for an App that has used its window.
-pub(super) fn rate_limited(retry_after: u32) -> Response {
-	let mut response = problem(
-		StatusCode::TOO_MANY_REQUESTS,
-		"rate_limited",
-		"Too many requests for this app. Retry later.",
-	);
-	response
-		.headers_mut()
-		.insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
-	response
+/// The refusal for an App that has used its window.
+pub(super) fn rate_limited(retry_after: u32) -> Refusal {
+	Refusal::rate_limited("Too many requests for this app. Retry later.", retry_after)
 }
 
-/// The typed refusal for a body over [`MAX_BODY_BYTES`].
-pub(super) fn payload_too_large() -> Response {
-	problem(
-		StatusCode::PAYLOAD_TOO_LARGE,
-		"payload_too_large",
-		"The body exceeds 16 KiB.",
-	)
-}
-
-/// Why a confirmation body was refused before it could be typed.
-pub(super) enum Refusal {
-	/// The request does not carry a JSON media type.
-	UnsupportedMediaType,
-	/// The body is not JSON.
-	InvalidJson,
-	/// The body is JSON, but a field is invalid.
-	InvalidField,
-}
-
-impl Refusal {
-	/// The response the App receives for this refusal.
-	pub(super) fn response(self) -> Response {
-		match self {
-			Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
-			Self::InvalidJson => invalid_json(),
-			Self::InvalidField => invalid_field(),
-		}
-	}
-}
-
-/// Parses the body under the media type and JSON contract the old extractor
-/// enforced, now that the body is read by hand.
-pub(super) fn parse(headers: &HeaderMap, body: &[u8]) -> Result<ConfirmationBody, Refusal> {
-	if !json_content_type(headers) {
-		return Err(Refusal::UnsupportedMediaType);
-	}
-	let refusal = |error: serde_json::Error| match error.classify() {
-		serde_json::error::Category::Data => Refusal::InvalidField,
-		_ => Refusal::InvalidJson,
-	};
-	// Read to its end before any field is checked, so a body that is cut off
-	// is not JSON even when a field before the cut is wrong too.
-	let whole = Value::deserialize(&mut serde_json::Deserializer::from_slice(body));
-	// A list is refused before serde can take its items for the fields in order.
-	if !whole.map_err(refusal)?.is_object() {
-		return Err(Refusal::InvalidField);
-	}
-	serde_json::from_slice(body).map_err(refusal)
-}
-
-pub(super) fn json_content_type(headers: &HeaderMap) -> bool {
-	let Some(value) = headers
-		.get(header::CONTENT_TYPE)
-		.and_then(|v| v.to_str().ok())
-	else {
-		return false;
-	};
-	let media = value.split(';').next().unwrap_or_default().trim();
-	let Some((kind, subtype)) = media.split_once('/') else {
-		return false;
-	};
-	kind.eq_ignore_ascii_case("application")
-		&& (subtype.eq_ignore_ascii_case("json")
-			|| subtype
-				.rsplit_once('+')
-				.is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json")))
-}
-
-pub(super) fn invalid_json() -> Response {
-	problem(
-		StatusCode::UNPROCESSABLE_ENTITY,
-		"invalid_json",
-		"Expected a JSON object.",
-	)
-}
-
-fn invalid_field() -> Response {
-	problem(
-		StatusCode::UNPROCESSABLE_ENTITY,
-		"invalid_field",
-		"Invalid confirmation fields.",
-	)
-}
-
-fn status_of(error: &rpc::Error) -> StatusCode {
-	StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+/// Reads a body whose fields all have the right type. [`ConfirmationBody::validate`]
+/// checks what the text in them has to look like.
+pub(super) fn parse(body: &[u8]) -> Result<ConfirmationBody, Refusal> {
+	let fields: ConfirmationFields =
+		refusal::fields(body, "eventId, action, subject, occurredAt, attempt")?;
+	let occurred_at = refusal::required("occurredAt", fields.occurred_at)?;
+	let attempt = fields
+		.attempt
+		.map(|id| attempt_id(&id).ok_or_else(|| Refusal::wrong("attempt", ATTEMPT_RULE)));
+	Ok(ConfirmationBody {
+		event_id: refusal::string("eventId", fields.event_id, EVENT_ID_RULE)?,
+		action: refusal::string("action", fields.action, ACTION_KEY_RULE)?,
+		subject: refusal::string("subject", fields.subject, SUBJECT_RULE)?,
+		occurred_at: event_time(&occurred_at)
+			.ok_or_else(|| Refusal::wrong("occurredAt", TIME_RULE))?,
+		attempt: attempt.transpose()?,
+	})
 }
 
 impl ConfirmationBody {
@@ -420,24 +342,29 @@ impl ConfirmationBody {
 		)
 	}
 
-	pub(super) fn validation_error(&self, headers: &HeaderMap) -> Option<Response> {
+	pub(super) fn validate(&self, headers: &HeaderMap) -> Result<(), Refusal> {
 		if !fresh_timestamp(headers) {
-			return Some(invalid_timestamp());
+			return Err(Refusal::invalid_timestamp());
 		}
 		if !(1..=128).contains(&self.event_id.len())
 			|| !self
 				.event_id
 				.bytes()
 				.all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-			|| !valid_action_key(&self.action)
-			|| !self.subject.strip_prefix("vls_").is_some_and(|s| {
-				s.len() == 22
-					&& s.bytes()
-						.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-			}) {
-			return Some(invalid_field());
+		{
+			return Err(Refusal::wrong("eventId", EVENT_ID_RULE));
 		}
-		None
+		if !valid_action_key(&self.action) {
+			return Err(Refusal::wrong("action", ACTION_KEY_RULE));
+		}
+		if !self.subject.strip_prefix("vls_").is_some_and(|s| {
+			s.len() == 22
+				&& s.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+		}) {
+			return Err(Refusal::wrong("subject", SUBJECT_RULE));
+		}
+		Ok(())
 	}
 
 	pub(super) fn accepted(&self, receipt: &ConfirmationReceipt) -> Response {
@@ -474,12 +401,12 @@ impl ConfirmationBody {
 			.into_response()
 	}
 
-	/// A delivery that reached no decision. An event id already bound to
-	/// different fields is the one conflict the push contract names; every
-	/// other failure keeps its bare status and rolls back for a retry.
+	/// A delivery that reached no decision, so nothing of it is stored. An event
+	/// id already bound to different fields is the one conflict that no retry of
+	/// the same event can end.
 	pub(super) fn failed(&self, error: &rpc::Error) -> Response {
 		if error.message() != "confirmationConflict" {
-			return status_of(error).into_response();
+			return undecided(error).into_response();
 		}
 		(
 			StatusCode::CONFLICT,
@@ -491,5 +418,28 @@ impl ConfirmationBody {
 			})),
 		)
 			.into_response()
+	}
+}
+
+/// Why an event was not decided. Each can be over later, and then the same
+/// event is.
+fn undecided(error: &rpc::Error) -> Refusal {
+	match error.status() {
+		403 => Refusal::new(
+			StatusCode::FORBIDDEN,
+			"account_unavailable",
+			"An account that this event needs can't be used now. Nothing was stored.",
+		),
+		404 => Refusal::new(
+			StatusCode::NOT_FOUND,
+			"not_found",
+			"This App can't confirm this action for this person now. Nothing was stored.",
+		),
+		409 => Refusal::new(
+			StatusCode::CONFLICT,
+			"not_ready",
+			"This event can't be decided yet. Nothing was stored, so send it again later.",
+		),
+		_ => Refusal::failed(error),
 	}
 }

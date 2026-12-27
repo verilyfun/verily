@@ -8,9 +8,10 @@ use chrono::Duration;
 use chrono::Utc;
 use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::body::Body;
-use leptoskit_axum::axum::body::to_bytes;
+use leptoskit_axum::axum::body::Bytes;
 use leptoskit_axum::axum::extract::Path;
 use leptoskit_axum::axum::extract::State;
+use leptoskit_axum::axum::extract::rejection::PathRejection;
 use leptoskit_axum::axum::http::HeaderMap;
 use leptoskit_axum::axum::http::HeaderValue;
 use leptoskit_axum::axum::http::StatusCode;
@@ -24,6 +25,7 @@ use leptoskit_rpc as rpc;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
+use uuid::Uuid;
 use verily_api::VerificationRequestKind;
 use verily_verification::model_input::validate_description;
 use verily_verification::model_input::validate_verification_policy;
@@ -32,10 +34,9 @@ use super::HttpState;
 use super::authenticate_app;
 use super::begin;
 use super::calling_app;
-use super::confirmation::MAX_BODY_BYTES;
-use super::confirmation::json_content_type;
-use super::confirmation::payload_too_large;
-use super::confirmation::problem;
+use super::invalid_grant;
+use super::refusal;
+use super::refusal::Refusal;
 use super::use_key;
 use super::wait_for_winner;
 use crate::events::timestamp;
@@ -75,42 +76,6 @@ const FIELDS: [&str; 9] = [
 /// How many of [`FIELDS`], from the front, every request must have.
 const REQUIRED: usize = 5;
 
-/// Why a body was refused. It never repeats what the App sent.
-#[derive(Debug, PartialEq, Eq)]
-struct Refusal {
-	code: &'static str,
-	message: &'static str,
-	field: Option<&'static str>,
-}
-
-impl Refusal {
-	const fn field(field: &'static str, message: &'static str) -> Self {
-		Self {
-			code: "invalid_field",
-			message,
-			field: Some(field),
-		}
-	}
-
-	const fn body(code: &'static str, message: &'static str) -> Self {
-		Self {
-			code,
-			message,
-			field: None,
-		}
-	}
-}
-
-impl IntoResponse for Refusal {
-	fn into_response(self) -> Response {
-		let mut body = json!({"error": self.code, "message": self.message});
-		if let Some(field) = self.field {
-			body["field"] = field.into();
-		}
-		(StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
-	}
-}
-
 /// A request body that passed every rule.
 #[derive(Debug, PartialEq)]
 struct Draft {
@@ -134,16 +99,10 @@ struct Place {
 
 /// Reads a body with no unknown, missing, null or mistyped field.
 fn parse(body: &[u8]) -> Result<Draft, Refusal> {
-	let Ok(Value::Object(fields)) = serde_json::from_slice(body) else {
-		return Err(Refusal::body(
-			"invalid_json",
-			"The body must be a JSON object.",
-		));
-	};
+	let fields = refusal::json_object(body)?;
 	for (key, value) in &fields {
 		let Some(field) = FIELDS.into_iter().find(|field| field == key) else {
-			return Err(Refusal::body(
-				"unknown_field",
+			return Err(Refusal::invalid_field(
 				"The body may only have kind, check, shareEvidence, redirectUri, expiresInSeconds, \
 				 instructions, place, liveChallenge and state.",
 			));
@@ -151,7 +110,7 @@ fn parse(body: &[u8]) -> Result<Draft, Refusal> {
 		if value.is_null() {
 			return Err(Refusal::field(
 				field,
-				"Leave optional fields out instead of sending null.",
+				format!("{field} is null. Leave optional fields out instead."),
 			));
 		}
 	}
@@ -159,11 +118,7 @@ fn parse(body: &[u8]) -> Result<Draft, Refusal> {
 		.iter()
 		.find(|field| !fields.contains_key(**field))
 	{
-		return Err(Refusal {
-			code: "missing_field",
-			message: "A required field is missing.",
-			field: Some(missing),
-		});
+		return Err(Refusal::field(missing, format!("{missing} is required.")));
 	}
 
 	let kind = match fields["kind"].as_str() {
@@ -219,8 +174,10 @@ fn instructions(fields: &Map<String, Value>) -> Result<Option<String>, Refusal> 
 	{
 		return Err(Refusal {
 			code: "unsafe_instructions",
-			message: "The instructions can't be used for verification.",
-			field: Some("instructions"),
+			..Refusal::field(
+				"instructions",
+				"The instructions can't be used for verification.",
+			)
 		});
 	}
 	Ok(Some(words.to_owned()))
@@ -250,15 +207,17 @@ fn checks_content(
 }
 
 fn place(value: &Value) -> Result<Place, Refusal> {
-	const SHAPE: Refusal = Refusal::field(
-		"place",
-		"place must have exactly latitude, longitude and radiusMeters.",
-	);
+	let shape = || {
+		Refusal::field(
+			"place",
+			"place must have exactly latitude, longitude and radiusMeters.",
+		)
+	};
 	let fields = value.as_object().filter(|fields| fields.len() == 3);
 	let number = |key: &str| {
 		fields
 			.and_then(|fields| fields.get(key)?.as_f64())
-			.ok_or(SHAPE)
+			.ok_or_else(shape)
 	};
 	let place = Place {
 		latitude: number("latitude")?,
@@ -322,10 +281,7 @@ fn redirect_uri(fields: &Map<String, Value>) -> Result<String, Refusal> {
 		.as_str()
 		.filter(|uri| (1..=512).contains(&uri.len()))
 		.map(str::to_owned)
-		.ok_or(Refusal::field(
-			"redirectUri",
-			"redirectUri must be a registered URI.",
-		))
+		.ok_or_else(|| Refusal::field("redirectUri", "redirectUri must be a registered URI."))
 }
 
 /// Counted in bytes, because the whole return address has to fit in a link.
@@ -340,10 +296,12 @@ fn state(fields: &Map<String, Value>) -> Result<Option<String>, Refusal> {
 			(1..=256).contains(&state.len()) && !state.chars().any(|c| c.is_control() || c == '\\')
 		})
 		.map(|state| Some(state.to_owned()))
-		.ok_or(Refusal::field(
-			"state",
-			"state must be 1 to 256 bytes of printable text, without backslashes.",
-		))
+		.ok_or_else(|| {
+			Refusal::field(
+				"state",
+				"state must be 1 to 256 bytes of printable text, without backslashes.",
+			)
+		})
 }
 
 fn lifetime(fields: &Map<String, Value>) -> Result<Duration, Refusal> {
@@ -351,82 +309,63 @@ fn lifetime(fields: &Map<String, Value>) -> Result<Duration, Refusal> {
 		.as_i64()
 		.filter(|seconds| (60..=3600).contains(seconds))
 		.map(Duration::seconds)
-		.ok_or(Refusal::field(
-			"expiresInSeconds",
-			"expiresInSeconds must be a whole number from 60 to 3600.",
-		))
+		.ok_or_else(|| {
+			Refusal::field(
+				"expiresInSeconds",
+				"expiresInSeconds must be a whole number from 60 to 3600.",
+			)
+		})
 }
 
 /// The body an authenticated App sent, or the answer that refuses it.
-async fn receive(db: &Db, headers: &HeaderMap, body: Body) -> Result<Vec<u8>, Box<Response>> {
+async fn receive(db: &Db, headers: &HeaderMap, body: Body) -> Result<Bytes, Refusal> {
 	calling_app(use_key(db, db, headers).await, headers)?;
-	if !json_content_type(headers) {
-		return Err(Box::new(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response()));
-	}
-	let bytes = to_bytes(body, MAX_BODY_BYTES)
-		.await
-		.map_err(|_| payload_too_large())?;
-	Ok(bytes.to_vec())
+	refusal::check_content_type(headers)?;
+	refusal::read_body(body).await
 }
 
 /// The App again, in the transaction that answers it. Its key may have been
 /// revoked while the body was still arriving.
-async fn still_calling(
-	tx: &Tx,
-	headers: &HeaderMap,
-) -> rpc::Result<Result<VerilyAppRow, Box<Response>>> {
+async fn still_calling(tx: &Tx, headers: &HeaderMap) -> rpc::Result<Result<VerilyAppRow, Refusal>> {
 	match calling_app(authenticate_app(tx, headers).await, headers) {
-		Err(refused) if refused.status() == StatusCode::SERVICE_UNAVAILABLE => {
+		Err(refused) if refused.status == StatusCode::SERVICE_UNAVAILABLE => {
 			Err(rpc::Error::Contended)
 		}
 		answer => Ok(answer),
 	}
 }
 
-fn failed(error: &rpc::Error) -> Response {
-	let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-	if status == StatusCode::INTERNAL_SERVER_ERROR {
-		tracing::error!(%error, "a partner verification request failed");
-	}
-	status.into_response()
-}
-
 pub(super) async fn create(
 	State(state): State<Arc<HttpState>>,
 	headers: HeaderMap,
 	body: Body,
-) -> Response {
+) -> Result<Response, Refusal> {
 	let db = state.db.system("open a partner verification request");
-	let body = match receive(&db, &headers, body).await {
-		Ok(body) => body,
-		Err(refused) => return *refused,
-	};
-	let draft = match parse(&body) {
-		Ok(draft) => draft,
-		Err(refusal) => return refusal.into_response(),
-	};
+	let draft = parse(&receive(&db, &headers, body).await?)?;
 	for attempt in 0..ATTEMPTS {
 		wait_for_winner(attempt).await;
 		match open(&db, &headers, &draft).await {
-			Ok(response) => return response,
+			Ok(response) => return Ok(response),
 			Err(error) if error.is_contended() => {}
-			Err(error) => return failed(&error),
+			Err(error) => return Err(Refusal::failed(&error)),
 		}
 	}
-	StatusCode::SERVICE_UNAVAILABLE.into_response()
+	Err(Refusal::unavailable())
 }
 
 async fn open(db: &Db, headers: &HeaderMap, draft: &Draft) -> rpc::Result<Response> {
 	let tx = begin(db).await?;
 	let app = match still_calling(&tx, headers).await? {
 		Ok(app) => app.id,
-		Err(refused) => return Ok(*refused),
+		Err(refused) => return Ok(refused.into_response()),
 	};
 	if !return_registered(&tx, app, &draft.redirect_uri).await? {
 		return Ok(Refusal {
 			code: "redirect_uri_not_registered",
-			message: "redirectUri must exactly match an address registered for this App.",
-			field: Some("redirectUri"),
+			..Refusal::field(
+				"redirectUri",
+				"redirectUri must exactly match an address registered for this App.",
+			)
 		}
 		.into_response());
 	}
@@ -440,7 +379,12 @@ async fn open(db: &Db, headers: &HeaderMap, draft: &Draft) -> rpc::Result<Respon
 	if recent.len() as u64 >= PER_MINUTE
 		&& let Some(oldest) = recent.last()
 	{
-		return Ok(rate_limited(oldest.created_at + Duration::minutes(1) - now));
+		let wait = oldest.created_at + Duration::minutes(1) - now;
+		return Ok(Refusal::rate_limited(
+			"Too many verification requests for this App. Retry later.",
+			u32::try_from(wait.num_seconds()).unwrap_or(0) + 1,
+		)
+		.into_response());
 	}
 	let request = NewVerificationRequestRow {
 		app_id: app,
@@ -482,61 +426,32 @@ async fn open(db: &Db, headers: &HeaderMap, draft: &Draft) -> rpc::Result<Respon
 		.into_response())
 }
 
-fn rate_limited(wait: Duration) -> Response {
-	let mut response = problem(
-		StatusCode::TOO_MANY_REQUESTS,
-		"rate_limited",
-		"Too many verification requests for this App. Retry later.",
-	);
-	let seconds = u32::try_from(wait.num_seconds()).unwrap_or(0) + 1;
-	response
-		.headers_mut()
-		.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
-	response
-}
-
 pub(super) async fn receipt(
 	State(state): State<Arc<HttpState>>,
+	id: Result<Path<Uuid>, PathRejection>,
 	headers: HeaderMap,
-	Path(request_id): Path<String>,
 	body: Body,
-) -> Response {
+) -> Result<Response, Refusal> {
 	let db = state.db.system("sign a partner verification receipt");
-	let body = match receive(&db, &headers, body).await {
-		Ok(body) => body,
-		Err(refused) => return *refused,
-	};
-	let code = match parse_code(&body) {
-		Ok(code) => code,
-		Err(refusal) => return refusal.into_response(),
-	};
-	let Ok(id) = request_id.parse().map(Id::from_uuid) else {
-		return not_found();
-	};
+	let code = parse_code(&receive(&db, &headers, body).await?)?;
+	let Path(id) = id.map_err(|_| not_found())?;
+	let id = Id::from_uuid(id);
 	for attempt in 0..ATTEMPTS {
 		wait_for_winner(attempt).await;
 		match collect(&db, &state.backend.0, &headers, id, code.as_deref()).await {
-			Ok(response) => return response,
+			Ok(response) => return Ok(response),
 			Err(error) if error.is_contended() => {}
-			Err(error) => return failed(&error),
+			Err(error) => return Err(Refusal::failed(&error)),
 		}
 	}
-	StatusCode::SERVICE_UNAVAILABLE.into_response()
+	Err(Refusal::unavailable())
 }
 
 /// `{"code": "…"}` redeems a code, and `{}` asks with the App's key alone.
 fn parse_code(body: &[u8]) -> Result<Option<String>, Refusal> {
-	let Ok(Value::Object(fields)) = serde_json::from_slice(body) else {
-		return Err(Refusal::body(
-			"invalid_json",
-			"The body must be a JSON object.",
-		));
-	};
+	let fields = refusal::json_object(body)?;
 	if fields.keys().any(|key| key != "code") {
-		return Err(Refusal::body(
-			"unknown_field",
-			"The body may only have code.",
-		));
+		return Err(Refusal::invalid_field("The body may only have code."));
 	}
 	match fields.get("code") {
 		None => Ok(None),
@@ -545,8 +460,8 @@ fn parse_code(body: &[u8]) -> Result<Option<String>, Refusal> {
 	}
 }
 
-fn not_found() -> Response {
-	problem(
+fn not_found() -> Refusal {
+	Refusal::new(
 		StatusCode::NOT_FOUND,
 		"not_found",
 		"This App has no such request.",
@@ -563,33 +478,30 @@ async fn collect(
 	let tx = begin(db).await?;
 	let app = match still_calling(&tx, headers).await? {
 		Ok(app) => app.id,
-		Err(refused) => return Ok(*refused),
+		Err(refused) => return Ok(refused.into_response()),
 	};
 	let Some(request) = VerificationRequestRow::query()
 		.filter(|row| row.id.eq(id) & row.app_id.eq(app))
 		.first(&tx)
 		.await?
 	else {
-		return Ok(not_found());
+		return Ok(not_found().into_response());
 	};
 	// Checked first, so a server that can't sign never uses up a code.
 	let Some(signer) = &backend.receipt_signer else {
-		return Ok(problem(
+		return Ok(Refusal::new(
 			StatusCode::SERVICE_UNAVAILABLE,
 			"receipts_unavailable",
 			"This server has no receipt key.",
-		));
+		)
+		.into_response());
 	};
 	let now = Utc::now();
 	let mut request = expire_if_due(&tx, backend, request, now).await?;
 	if let Some(code) = code
 		&& !redeem(&mut request, code, now)
 	{
-		return Ok(problem(
-			StatusCode::BAD_REQUEST,
-			"invalid_grant",
-			"The code is wrong, used or expired.",
-		));
+		return Ok(invalid_grant().into_response());
 	}
 	let attempt = match request.attempt_id {
 		Some(id) => {
@@ -613,11 +525,12 @@ async fn collect(
 		// The code was not saved as used, so it still works once there is a
 		// result.
 		tx.commit().await?;
-		return Ok(problem(
+		return Ok(Refusal::new(
 			StatusCode::CONFLICT,
 			"not_ready",
 			"This request has no result yet.",
-		));
+		)
+		.into_response());
 	}
 	if code.is_some() {
 		request.save(&tx).await?;
@@ -730,7 +643,7 @@ mod tests {
 		}
 		assert_eq!(
 			refused(|body| body["callbackUrl"] = "x".into()),
-			("unknown_field", None)
+			("invalid_field", None)
 		);
 		let unknown = parse(br#"{"callbackUrl":"x"}"#).unwrap_err();
 		for field in FIELDS {
@@ -741,7 +654,7 @@ mod tests {
 			let missing = refused(|body| {
 				body.as_object_mut().unwrap().remove(*field);
 			});
-			assert_eq!(missing, ("missing_field", Some(*field)));
+			assert_eq!(missing, ("invalid_field", Some(*field)));
 		}
 		for field in FIELDS {
 			assert_eq!(
@@ -893,7 +806,7 @@ mod tests {
 			(b"[]", "invalid_json"),
 			(br#"{"code":null}"#, "invalid_field"),
 			(br#"{"code":""}"#, "invalid_field"),
-			(br#"{"token":"abc"}"#, "unknown_field"),
+			(br#"{"token":"abc"}"#, "invalid_field"),
 		] {
 			assert_eq!(parse_code(bytes).unwrap_err().code, code);
 		}

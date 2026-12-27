@@ -564,3 +564,82 @@ async fn unsafe_auth_or_a_missing_provider_refuses_to_start() {
 		Err(verily_backend::StartError::Idp(_))
 	));
 }
+
+/// The page that a browser gets for any address is no answer to an App.
+#[tokio::test]
+async fn an_app_that_gets_a_path_or_a_method_wrong_never_gets_the_page() {
+	let app = App::start(&config()).await;
+	let send = |method: &str, path: &str| {
+		Request::builder()
+			.method(method)
+			.uri(path)
+			.body(Body::empty())
+			.unwrap()
+	};
+	for path in [
+		"/api/v1/",
+		"/api/v1/action",
+		"/api/v1/actions/",
+		"/api/v1/actions/1/stop",
+		"/api/v1/confirmations.json",
+	] {
+		for method in ["GET", "POST", "DELETE"] {
+			assert_eq!(
+				app.json(send(method, path), StatusCode::NOT_FOUND).await,
+				json!({"error": "unknown_path", "message": "The API has no such path."}),
+				"{method} {path}"
+			);
+		}
+	}
+	for (method, path, allowed) in [
+		("DELETE", "/api/v1/actions", "GET,HEAD,POST"),
+		("POST", "/api/v1/actions/1", "GET,HEAD"),
+		("GET", "/api/v1/actions/1/publish", "POST"),
+		("GET", "/api/v1/actions/1/pause", "POST"),
+		("GET", "/api/v1/confirmations", "POST"),
+		("GET", "/api/v1/links/exchange", "POST"),
+		("GET", "/api/v1/verification-requests", "POST"),
+		("GET", "/api/v1/verification-requests/1/receipt", "POST"),
+	] {
+		let refused = StatusCode::METHOD_NOT_ALLOWED;
+		let response = app.send(send(method, path), refused).await;
+		assert_eq!(response.headers()[header::ALLOW], allowed, "{path}");
+		assert_eq!(
+			app.json(send(method, path), refused).await,
+			json!({
+				"error": "method_not_allowed",
+				"message": "This path takes the methods in the Allow header.",
+			})
+		);
+	}
+
+	// Nothing else changes.
+	for (method, path, status, kind) in [
+		(
+			"GET",
+			"/api/v1/health",
+			200,
+			Some("text/plain; charset=utf-8"),
+		),
+		("POST", "/api/v1/health", 405, None),
+		(
+			"GET",
+			"/.well-known/jwks.json",
+			200,
+			Some("application/json"),
+		),
+		("POST", "/.well-known/jwks.json", 405, None),
+		(
+			"GET",
+			"/api/v2/actions",
+			200,
+			Some("text/html; charset=utf-8"),
+		),
+		("GET", "/apps", 200, Some("text/html; charset=utf-8")),
+	] {
+		let status = StatusCode::from_u16(status).unwrap();
+		let response = app.send(send(method, path), status).await;
+		let found = response.headers().get(header::CONTENT_TYPE);
+		assert_eq!(found.map(|kind| kind.to_str().unwrap()), kind, "{path}");
+	}
+}
