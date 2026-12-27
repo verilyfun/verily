@@ -112,8 +112,8 @@ that controls your browser can't confirm its own request either.
 | `get_open_action`          | `verily:catalogue` | Reads one open action                                   |
 | `list_my_attempt_statuses` | `verily:progress`  | Lists your own recent attempts and their status         |
 | `list_templates`           | `verily:create`    | Lists ready-made drafts to start from                   |
-| `list_my_actions`          | `verily:create`    | Lists your drafts, live and paused actions              |
-| `get_my_action`            | `verily:create`    | Reads one of your actions, with its revision            |
+| `list_my_actions`          | `verily:create`    | Lists your actions and where each one stands            |
+| `get_my_action`            | `verily:create`    | Reads one of your actions, its state and its revision   |
 | `check_action`             | `verily:create`    | Checks a new action and says what to fix. Saves nothing |
 | `propose_new_action`       | `verily:create`    | Asks you to confirm a new action                        |
 | `propose_draft_edit`       | `verily:create`    | Asks you to confirm an edit to a draft                  |
@@ -122,6 +122,22 @@ that controls your browser can't confirm its own request either.
 | `list_my_requests`         | `verily:create`    | Lists what this agent asked you to confirm              |
 | `get_my_request`           | `verily:create`    | Reads one request and its outcome                       |
 | `withdraw_my_request`      | `verily:create`    | Takes back a request that is still waiting              |
+
+For your own actions, `state` says where each one stands:
+
+| `state`               | Meaning                                                     |
+| --------------------- | ----------------------------------------------------------- |
+| `draft`               | Not published                                               |
+| `draft_needs_funding` | Not published, and you have to fund its reward first        |
+| `not_yet_open`        | Published, but its opening date is still ahead              |
+| `live`                | Published and open. This is the only state people can start |
+| `paused`              | You paused it, and you can resume it                        |
+| `closed`              | Its closing date has passed. It can't open again            |
+| `full`                | It has every completion it takes. It can't open again       |
+| `completed`           | It's finished                                               |
+| `held`                | Verily is reviewing it for safety, so only you can see it   |
+
+An action that an App confirms can be `live` while the App is turned off.
 
 A refusal says what to change, such as "title must have 1 to 128 characters".
 Text written by other people is checked for prompt injection before an agent

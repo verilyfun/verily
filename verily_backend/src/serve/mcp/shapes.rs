@@ -4,6 +4,7 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
+use verily_api::ActionAvailability;
 use verily_api::AgentChange;
 use verily_api::AgentRequestOutcome;
 use verily_api::AgentRequestStatus;
@@ -150,14 +151,43 @@ pub(super) struct MyAction {
 	pub rewarded: bool,
 }
 
+/// Where an action stands. People can start it only while it is `live`.
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ActionState {
 	Draft,
 	/// The person has to fund its reward before it can be published.
 	DraftNeedsFunding,
+	/// Published, but its opening date is still ahead.
+	NotYetOpen,
+	/// Published and open. If an App confirms it, that App can still be off.
 	Live,
 	Paused,
+	/// Its closing date has passed. It can't open again.
+	Closed,
+	/// It has every verified completion it takes. It can't open again.
+	Full,
+	Completed,
+	/// Verily is reviewing it for safety, so only this person can see it.
+	Held,
+}
+
+impl ActionState {
+	/// `needs_funding` only matters for a draft.
+	pub const fn of(availability: ActionAvailability, needs_funding: bool) -> Self {
+		match availability {
+			ActionAvailability::Draft if needs_funding => Self::DraftNeedsFunding,
+			ActionAvailability::Draft => Self::Draft,
+			ActionAvailability::NotYetOpen => Self::NotYetOpen,
+			// Neither tool here looks at the App behind an action.
+			ActionAvailability::Open | ActionAvailability::AppUnavailable => Self::Live,
+			ActionAvailability::Paused => Self::Paused,
+			ActionAvailability::Closed => Self::Closed,
+			ActionAvailability::Full => Self::Full,
+			ActionAvailability::Completed => Self::Completed,
+			ActionAvailability::Held => Self::Held,
+		}
+	}
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -166,7 +196,7 @@ pub(super) struct MyActionDetail {
 	pub url: String,
 	/// Send this back beside the draft when you propose an edit.
 	pub revision: i64,
-	pub status: String,
+	pub state: ActionState,
 	pub verified_completions: i64,
 	pub draft: DraftInput,
 }

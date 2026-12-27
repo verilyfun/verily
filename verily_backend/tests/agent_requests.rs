@@ -417,6 +417,8 @@ async fn an_agent_prepares_a_rewarded_action_and_the_iphone_makes_it() {
 	assert_eq!(mine["action_id"], actions[0].id.to_string());
 	let listed = world.tool(&ada, "list_my_actions", json!({})).await;
 	assert_eq!(listed["actions"][0]["state"], "draft_needs_funding");
+	let action = actions[0].id.to_string();
+	assert_eq!(state(&world, &ada, &action).await, "draft_needs_funding");
 	let publish = json!({"action_id":mine["action_id"]});
 	let refusal = world.refusal(&ada, "propose_publish", publish).await;
 	assert!(refusal.contains("isn't funded yet"), "{refusal}");
@@ -858,7 +860,9 @@ async fn an_agent_never_asks_to_publish_a_draft_whose_reward_has_ended() {
 	for end in OVER {
 		let action = rewarded_draft(&world, &ada, &mut iphone).await;
 		change_pool(&world, &action, funded).await;
+		assert_eq!(state(&world, &ada, &action).await, "draft");
 		change_pool(&world, &action, end).await;
+		assert_eq!(state(&world, &ada, &action).await, "draft");
 		let asked = world.stored_requests().await.len();
 		let publish = json!({"action_id":action});
 		let refusal = world.refusal(&ada, "propose_publish", publish).await;
@@ -1372,7 +1376,7 @@ async fn an_agent_edits_publishes_pauses_and_resumes_through_the_phone() {
 	let mine = world
 		.tool(&ada, "get_my_action", json!({"action_id":action}))
 		.await;
-	assert_eq!(mine["status"], "draft");
+	assert_eq!(mine["state"], "draft");
 	let mut edited = mine["draft"].clone();
 	edited["title"] = json!("Better words");
 	let edit = json!({
@@ -1439,7 +1443,7 @@ async fn an_agent_edits_publishes_pauses_and_resumes_through_the_phone() {
 	let mine = world
 		.tool(&ada, "get_my_action", json!({"action_id":action}))
 		.await;
-	assert_eq!(mine["status"], "active");
+	assert_eq!(mine["state"], "live");
 	assert_eq!(mine["draft"]["status"], Value::Null);
 
 	// The person pauses it in the app while a request to pause waits.
@@ -1477,6 +1481,88 @@ async fn an_agent_edits_publishes_pauses_and_resumes_through_the_phone() {
 	let resume = json!({"action_id":action, "paused":false});
 	let refusal = world.refusal(&ada, "propose_pause", resume).await;
 	assert!(refusal.contains("on hold"), "{refusal}");
+}
+
+/// Where an action stands, as both tools that read it have to say.
+async fn state(world: &World, person: &Person, action: &str) -> String {
+	let listed = world.tool(person, "list_my_actions", json!({})).await;
+	let row = listed["actions"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| row["action_id"] == action)
+		.unwrap();
+	let detail = world
+		.tool(person, "get_my_action", json!({"action_id":action}))
+		.await;
+	assert_eq!(row["state"], detail["state"]);
+	detail["state"].as_str().unwrap().to_owned()
+}
+
+/// A change to a stored action, and the state it leads to.
+type Step = (fn(&mut ActionRow), &'static str);
+
+/// What the creator did with an action doesn't say whether it's open.
+#[tokio::test]
+async fn an_agent_hears_where_an_action_really_stands() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let id = world.propose(&ada, draft("Find the oak"), true).await;
+	let made = world.approve(&ada, &mut iphone, &id).await;
+	assert_eq!(made.outcome, Some(AgentRequestOutcome::Published));
+	let action = made.action_id.unwrap();
+
+	assert_eq!(state(&world, &ada, &action).await, "live");
+
+	let steps: [Step; 6] = [
+		(
+			|row| row.opens_at = Some(Utc::now() + Duration::days(1)),
+			"not_yet_open",
+		),
+		(|row| "paused".clone_into(&mut row.status), "paused"),
+		(
+			|row| {
+				row.max_verified_completions = Some(2);
+				row.verified_completions = 2;
+			},
+			"full",
+		),
+		(
+			|row| {
+				row.opens_at = None;
+				row.closes_at = Some(Utc::now() - Duration::hours(1));
+			},
+			"closed",
+		),
+		(|row| "completed".clone_into(&mut row.status), "completed"),
+		(
+			|row| {
+				"active".clone_into(&mut row.status);
+				row.closes_at = None;
+				row.max_verified_completions = None;
+			},
+			"live",
+		),
+	];
+	for (change, expected) in steps {
+		let mut row = world.actions().await.remove(0);
+		change(&mut row);
+		row.save(&world.app.db.system("move an action on in a test"))
+			.await
+			.unwrap();
+		assert_eq!(state(&world, &ada, &action).await, expected);
+	}
+
+	let bob = world.person("bob@example.com").await;
+	let report = ReportContent {
+		target_kind: "action".into(),
+		target_id: action.clone(),
+		category: ReportCategory::DangerousActivity,
+		details: "The path is flooded and the bridge is out.".into(),
+	};
+	world.app(&bob, report).await.unwrap();
+	assert_eq!(state(&world, &ada, &action).await, "held");
 }
 
 #[tokio::test]

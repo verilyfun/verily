@@ -22,6 +22,7 @@ use schemars::generate::SchemaSettings;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use verily_api::ActionAvailability;
 use verily_api::AgentChange;
 use verily_api::AgentRequestOutcome;
 use verily_api::AgentRequestStatus;
@@ -156,8 +157,8 @@ impl Tools {
 				Access::Create,
 				"list_my_actions",
 				"My actions",
-				"List the actions this person created: drafts, live and paused, most recently \
-				 changed first.",
+				"List the actions this person created, most recently changed first. `state` says \
+				 whether people can start each one now, and if not, why.",
 				Effect::Read,
 				Self::list_my_actions,
 			),
@@ -165,8 +166,8 @@ impl Tools {
 				Access::Create,
 				"get_my_action",
 				"One of my actions",
-				"Read one of this person's own actions in full, with the revision you need to \
-				 propose an edit.",
+				"Read one of this person's own actions in full, with where it stands and the \
+				 revision you need to propose an edit.",
 				Effect::Read,
 				Self::get_my_action,
 			),
@@ -384,27 +385,24 @@ impl Tools {
 		let actions = catalogue::list_my_actions(&caller.query())
 			.await
 			.map_err(|error| failed(&error))?;
-		Ok(Reply::Data(MyActions {
-			actions: actions
-				.into_iter()
-				.take(50)
-				.map(|action| MyAction {
+		let actions = actions
+			.into_iter()
+			.take(50)
+			.map(|action| {
+				// Only answers from an older server leave it out.
+				let availability = action.availability.ok_or_else(|| {
+					McpError::internal("Verily couldn't say where an action stands.")
+				})?;
+				Ok(MyAction {
 					url: self.action_url(&action.id),
 					title: model_input::validate_short_copy(&action.title).ok(),
-					state: if action.live {
-						ActionState::Live
-					} else if action.paused {
-						ActionState::Paused
-					} else if action.rewarded && !action.funded {
-						ActionState::DraftNeedsFunding
-					} else {
-						ActionState::Draft
-					},
+					state: ActionState::of(availability, action.rewarded && !action.funded),
 					rewarded: action.rewarded,
 					action_id: action.id,
 				})
-				.collect(),
-		}))
+			})
+			.collect::<Result<_>>()?;
+		Ok(Reply::Data(MyActions { actions }))
 	}
 
 	async fn get_my_action(self, caller: Caller, args: ActionId) -> Result<Reply<MyActionDetail>> {
@@ -415,11 +413,23 @@ impl Tools {
 		if !safe_to_read(&draft) {
 			return Ok(Reply::Refused(UNREADABLE.into()));
 		}
+		let id = action.id.to_string();
+		let held = is_action_safety_held(&caller.db, &id)
+			.await
+			.map_err(|error| failed(&error))?;
+		let availability = if held {
+			ActionAvailability::Held
+		} else {
+			catalogue::availability(&action, chrono::Utc::now())
+		};
+		let funding = draft.schedule.as_ref().map(|schedule| schedule.funding);
+		let needs_funding =
+			!draft.reward_amount.is_empty() && funding.is_some_and(|funding| !funding.was_funded());
 		Ok(Reply::Data(MyActionDetail {
-			url: self.action_url(&action.id.to_string()),
-			action_id: action.id.to_string(),
+			url: self.action_url(&id),
+			action_id: id,
 			revision: action.revision,
-			status: action.status,
+			state: ActionState::of(availability, needs_funding),
 			verified_completions: action.verified_completions,
 			draft,
 		}))
