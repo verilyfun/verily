@@ -18,7 +18,6 @@ use leptoskit::reactive::UpdateUntracked;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
 use crate::availability;
@@ -39,6 +38,7 @@ use crate::routes::Navigation;
 use crate::routes::NewAction;
 use crate::routes::Route;
 use crate::state::mutation;
+use crate::state::use_visit_query;
 use crate::theme;
 use crate::theme::Role;
 
@@ -49,7 +49,7 @@ type Seen = HashMap<String, Option<bool>>;
 #[component]
 pub fn Page(navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
-	let rows = use_rpc_query(|| ListMyActions {});
+	let rows = use_visit_query(ListMyActions {});
 	// Here, because a list's rows can't remember anything in a browser.
 	let seen = remember_keyed("hub.seen", Seen::new);
 	let post = navigation.clone();

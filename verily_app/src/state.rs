@@ -23,14 +23,20 @@ use leptoskit::query::MutationHandle;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryData;
 use leptoskit::query::QueryError;
+use leptoskit::query::QueryHandle;
 use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::QueryOptions;
 use leptoskit::query::RefetchOn;
 use leptoskit::query::ScopeLike;
 use leptoskit::query::use_mutation_in;
 use leptoskit::query::use_query_client;
+use leptoskit::query::use_query_with;
 use leptoskit::reactive::Owner;
 use leptoskit::reactive::use_context;
+use leptoskit::rpc::FnError;
+use leptoskit::rpc::Operation;
+use leptoskit::rpc::client::Args;
+use leptoskit::rpc::client::query_scope;
 
 /// Values that live as long as the app, by key.
 #[derive(Clone, Default)]
@@ -201,6 +207,19 @@ where
 	})
 }
 
+/// Reads `request` from the server for a page, with [`visit_options`].
+#[track_caller]
+pub(crate) fn use_visit_query<Q>(request: Q) -> QueryHandle<Q::Output, FnError>
+where
+	Q: Operation,
+	Q::Output: Clone,
+{
+	let scope = query_scope::<Q>();
+	let args = Args::new(request);
+	let options = visit_options(&scope, &args);
+	use_query_with(scope, move || args.clone(), options)
+}
+
 /// How a row of a list reads `key`, when it offers to try again after a failure.
 /// It leaves that to the person, for the reason in [`visit_options`].
 pub(crate) fn row_options<S>(scope: &S, key: &S::Key) -> QueryObserverOptions<S::Data, S::Error>
@@ -227,10 +246,21 @@ fn asking<T: QueryData, E: QueryError>(when: RefetchOn) -> QueryObserverOptions<
 mod tests {
 	use leptoskit::prelude::Get;
 	use leptoskit::prelude::Set;
+	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::Owner;
 	use leptoskit::reactive::provide_context;
 
 	use super::*;
+	use crate::handoff;
+	use crate::handoff::Device;
+	use crate::ops::AppProofStatus;
+	use crate::ops::ListMyActions;
+	use crate::ops::ListMyApps;
+	use crate::ops::ListMyAttempts;
+	use crate::partner_test::assert_asks_once;
+	use crate::routes::AppDetail;
+	use crate::routes::Capture;
+	use crate::routes::Route;
 
 	#[test]
 	fn a_session_started_during_render_owns_its_signals_until_the_last_store_drops() {
@@ -338,7 +368,7 @@ mod tests {
 	fn a_pending_mutation_stays_pending_after_render_cleanup() {
 		crate::test_runtime::install();
 		let store = Store::default();
-		let client = leptoskit::query::QueryClient::new();
+		let client = QueryClient::new();
 		let scope = MutationScope::new(|()| std::future::pending::<Result<(), ()>>());
 		let render = Owner::new();
 		let start = render.with(|| {
@@ -373,9 +403,36 @@ mod tests {
 		});
 	}
 
+	/// A refusal calls these out of date, and then the connection is gone.
+	#[test]
+	fn a_page_asks_once_for_a_list_that_it_cannot_read() {
+		let app = AppDetail {
+			app: "first".into(),
+		};
+		assert_asks_once(Route::Create, |_| {}, ListMyActions {}, Vec::new());
+		assert_asks_once(Route::Me, |_| {}, ListMyAttempts {}, Vec::new());
+		assert_asks_once(Route::Apps, |_| {}, ListMyApps {}, Vec::new());
+		assert_asks_once(app.into(), |_| {}, ListMyApps {}, Vec::new());
+
+		// A browser can't capture, and says how the attempt goes on instead.
+		let _browser = handoff::on(Device::Browser);
+		let no_app = |client: &QueryClient| {
+			let proof = AppProofStatus {
+				attempt_id: "attempt".into(),
+				requirement_id: "photo".into(),
+			};
+			client.set_query_data(&query_scope::<AppProofStatus>(), proof.into(), None);
+		};
+		let capture = Capture {
+			attempt: "attempt".into(),
+			requirement: "photo".into(),
+		};
+		assert_asks_once(capture.into(), no_app, ListMyAttempts {}, Vec::new());
+	}
+
 	#[test]
 	fn a_failure_is_kept_for_the_visit_that_got_it() {
-		use leptoskit::query::{QueryClient, QueryScope, use_query_with};
+		use leptoskit::query::QueryScope;
 		use leptoskit::remember::ScreenState;
 		use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -423,7 +480,7 @@ mod tests {
 	/// new enough to show, but the page would say that it couldn't be read.
 	#[test]
 	fn a_failure_is_not_kept_for_the_next_visit_because_older_data_is_fresh() {
-		use leptoskit::query::{QueryClient, QueryDefaults, QueryScope, use_query_with};
+		use leptoskit::query::{QueryDefaults, QueryScope};
 		use leptoskit::remember::ScreenState;
 		use std::sync::atomic::{AtomicUsize, Ordering};
 		use std::time::Duration;

@@ -62,6 +62,7 @@ use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::approve::request::page_origin;
 use crate::state::remember;
+use crate::state::use_visit_query;
 use crate::theme;
 
 /// `/apps/:app`.
@@ -150,7 +151,7 @@ where
 {
 	let l10n = use_l10n();
 	let panel = remember("app_detail.panel", || Panel::Ready);
-	let apps = use_rpc_query(|| ListMyApps {});
+	let apps = use_visit_query(ListMyApps {});
 	let back = navigation.clone();
 	let current = apps
 		.data()

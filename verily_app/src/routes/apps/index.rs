@@ -17,7 +17,6 @@ use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::CallOptions;
 use leptoskit::rpc::client::call_with;
 use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 
@@ -32,6 +31,7 @@ use crate::routes::Navigation;
 use crate::routes::NewAction;
 use crate::state::mutation;
 use crate::state::remember;
+use crate::state::use_visit_query;
 use crate::theme;
 
 /// The most characters the server takes for a name.
@@ -59,7 +59,7 @@ fn slug_from_name(name: &str) -> String {
 #[component]
 pub fn Page(navigation: &Navigation) -> Element {
 	let l10n = use_l10n();
-	let apps = use_rpc_query(|| ListMyApps {});
+	let apps = use_visit_query(ListMyApps {});
 	let navigation = navigation.clone();
 	chrome::Page::builder()
 		.children(

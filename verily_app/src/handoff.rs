@@ -7,7 +7,6 @@ use leptoskit::component;
 use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::View;
-use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_router::Routable as _;
 
 use crate::chrome;
@@ -25,6 +24,7 @@ use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::approve::request::page_origin;
 use crate::routes::tabs::me::AttemptTile;
+use crate::state::use_visit_query;
 
 /// A phone build captures and confirms. Every other build hands over to one.
 pub(crate) const PHONE: bool = cfg!(any(feature = "android", feature = "ios"));
@@ -85,7 +85,7 @@ pub(crate) fn capture_page(
 	navigation: &Navigation,
 ) -> Result<Element, AttemptOutcome> {
 	let l10n = use_l10n();
-	let attempts = use_rpc_query(|| ListMyAttempts {});
+	let attempts = use_visit_query(ListMyAttempts {});
 	if attempts.is_pending() {
 		return Ok(chrome::Page(
 			Fragment::new().with(chrome::Loading(l10n.action_loading())),

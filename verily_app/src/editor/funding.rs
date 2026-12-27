@@ -481,9 +481,10 @@ mod tests {
 	};
 	use crate::model::DraftInput;
 	use crate::model::DraftStatus;
+	use crate::model::{ProofKind, ProofRule};
 	use crate::model::{RewardAmount, RewardEscrowMismatch, RewardEscrowStage, RewardEscrowView};
-	use crate::ops::{GetDraft, GetRewardEscrow, PublishAction, SaveAction};
-	use crate::partner_test::button;
+	use crate::ops::{GetDraft, GetRewardEscrow, ListMyApps, PublishAction, SaveAction};
+	use crate::partner_test::{button, unreachable};
 	use crate::test_runtime::{advance, set_clock};
 	use crate::wallet::FUNDING;
 	use crate::{CopyAction, EditAction, Navigation, Route, Shared};
@@ -1551,6 +1552,33 @@ mod tests {
 				assert_eq!(asked.load(Ordering::SeqCst), 8);
 			}
 		}
+	}
+
+	#[test]
+	fn a_browser_asks_once_for_the_apps_that_it_cannot_read() {
+		set_clock(1_800_000_000_000);
+		let kind = ProofKind::App;
+		let draft = DraftInput {
+			proofs: vec![kind],
+			proof_rules: vec![ProofRule::new(kind, "Proof", "Show it.")],
+			..action(DraftStatus::Draft)
+		};
+		let (server, asked) = unreachable::<ListMyApps>();
+		let list = |client: &QueryClient| {
+			client.set_query_data(&server, ListMyApps {}.into(), Vec::new());
+		};
+		let action = "river".into();
+		let page = EditAction { action }.into();
+		let (mut ui, client) = browser_of(page, &query_scope::<GetDraft>(), draft, list);
+		let l10n = L10n::new(&[]);
+		assert!(ui.find(&Finder::text(l10n.editor_app_none())).is_ok());
+		drop(client.invalidate_scope(&server));
+		for _ in 0..5 {
+			advance(Duration::from_secs(5));
+			ui.pump();
+		}
+		assert!(ui.find(&Finder::text(l10n.editor_apps_failed())).is_ok());
+		assert_eq!(asked.load(Ordering::SeqCst), 4);
 	}
 
 	#[test]
