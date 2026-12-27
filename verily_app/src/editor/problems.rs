@@ -887,6 +887,36 @@ pub(super) mod tests {
 		assert_eq!(times_sent::<SaveAction>(), 0);
 	}
 
+	/// The action itself goes on, so only the other date is wrong.
+	#[test]
+	fn a_form_that_stays_open_notices_that_the_payouts_have_ended() {
+		let l10n = L10n::new(&[]);
+		let now = dates::at(dates::NOW);
+		let ends = now + Duration::from_secs(60);
+		for closes in [None, Some("2027-02-10T18:30:00+00:00")] {
+			set_clock(now.timestamp_millis());
+			let mut draft = paying(None, closes);
+			draft.schedule.as_mut().unwrap().expires_at = Some(ends.to_rfc3339());
+			let mut screen = Screen::editing(draft);
+			screen.settle();
+			set_clock(ends.timestamp_millis());
+			assert!(can_fund(&screen));
+			screen.press(l10n.hub_fund());
+			let said = [CLOSES, ENDS].map(|date| wrong(&screen, date));
+			let said = said.each_ref().map(Option::as_deref);
+			assert_eq!(said, [None, Some("Give it at least an hour.")]);
+			let fix = "One thing to fix: Payouts end.";
+			assert_eq!(summary(&screen).as_deref(), Some(fix));
+			assert!(!can_fund(&screen));
+			assert_eq!(screen.shows(l10n.editor_reward_end_passed()), 1);
+			screen.settle();
+			assert!(crate::wallet::FUNDING.take().is_none());
+
+			enter(&mut screen, ENDS, "2027-02-01");
+			assert_eq!(summary(&screen), None);
+		}
+	}
+
 	#[test]
 	fn a_closing_date_that_is_wrong_in_two_ways_is_one_thing_to_fix() {
 		const YESTERDAY: &str = "2026-12-25T09:30:00+00:00";
@@ -1207,27 +1237,17 @@ pub(super) mod tests {
 	#[test]
 	fn the_page_scrolls_to_the_first_problem_once_for_each_try() {
 		let mut screen = Screen::editing(ready());
-		let asked = |screen: &Screen| {
-			let form = screen.ui.surface();
-			let mut left = Vec::from_iter(form.root());
-			let mut serials = Vec::new();
-			while let Some(id) = left.pop() {
-				serials.extend(form.props(id).reveal.map(|reveal| reveal.serial));
-				left.extend(form.children(id));
-			}
-			serials
-		};
-		assert!(asked(&screen).is_empty());
+		assert!(screen.scrolls().is_empty());
 		enter(&mut screen, TITLE, "");
 		enter(&mut screen, PLACE, "");
 		screen.press(SAVE);
-		let first = asked(&screen);
+		let first = screen.scrolls();
 		assert_eq!(first.len(), 1);
 		// Fixing it leaves the page where it is.
 		enter(&mut screen, TITLE, "Photograph the river");
-		assert_eq!(asked(&screen), first);
+		assert_eq!(screen.scrolls(), first);
 		screen.press(SAVE);
-		let second = asked(&screen);
+		let second = screen.scrolls();
 		assert_eq!(second.len(), 1);
 		assert!(second > first);
 	}

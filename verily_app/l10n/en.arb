@@ -1217,6 +1217,10 @@
   "@editorRewardClosedUnpublished": {
     "description": "Shown when publishing is refused because the action closed after its reward was funded, and its dates can't change any more. escrowEndEarly on the action's page ends the reward."
   },
+  "editorClosedUnpublished": "This wasn't published, because its closing date has passed and nobody could do it. Take back any money that's still in escrow, then post a new action with a later date.",
+  "@editorClosedUnpublished": {
+    "description": "Shown when a creator publishes a draft that has closed and whose funded reward has ended, so its dates can't change any more. The money may be back already."
+  },
   "editorRewardStatusAwaiting": "Waiting for escrow",
   "@editorRewardStatusAwaiting": {
     "description": "Reward pool status: funding prepared, not confirmed."

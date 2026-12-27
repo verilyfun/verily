@@ -1754,6 +1754,52 @@ async fn a_reward_for_an_action_that_has_closed_is_neither_funded_nor_published(
 	end_reward(&world, &ada, &live).await;
 }
 
+/// Every other draft can still get a later date or go live, and what was
+/// published says itself that it's over.
+#[tokio::test]
+async fn a_creators_list_marks_only_a_funded_draft_that_has_closed() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let row = async |action: &str| {
+		let rows = world.call(&ada.identity, ListMyActions {}).await.unwrap();
+		rows.into_iter().find(|row| row.id == action).unwrap()
+	};
+	let unpaid = DraftInput {
+		reward_amount: String::new(),
+		..rewarded_draft("Not paid")
+	};
+	let unpaid = world.call(&ada.identity, save_draft(unpaid)).await.unwrap();
+	let unfunded = world
+		.call(&ada.identity, save_draft(rewarded_draft("Not funded")))
+		.await
+		.unwrap();
+	let waiting = awaiting_action(&world, &ada, "Maybe funded").await;
+	let live = live_action(&world, &ada, vec![ProofKind::Photo]).await;
+	for action in [&unpaid.id, &unfunded.id, &waiting, &live] {
+		close_now(&world, action).await;
+		assert!(!row(action).await.closed_for_good);
+	}
+	// Without its reward this one can still go live.
+	let (late, ..) = funded_action(&world, &ada, "Opens too late").await;
+	open_at(&world, &late, pool_row(&world, &late).await.expires_at).await;
+	assert!(!row(&late).await.closed_for_good);
+
+	let (funded, ..) = funded_action(&world, &ada, "Funded").await;
+	assert!(!row(&funded).await.closed_for_good);
+	close_now(&world, &funded).await;
+	assert!(row(&funded).await.closed_for_good);
+	// Its dates stay fixed, whatever became of the reward since.
+	end_reward(&world, &ada, &funded).await;
+	assert!(row(&funded).await.closed_for_good);
+	change_pool(&world, &funded, |pool| {
+		"closed".clone_into(&mut pool.status);
+	})
+	.await;
+	let back = row(&funded).await;
+	assert_eq!((back.closed_for_good, back.has_escrow), (true, false));
+	assert_eq!(back.availability, Some(ActionAvailability::Draft));
+}
+
 #[tokio::test]
 async fn funding_never_starts_for_terms_the_creator_did_not_see() {
 	let world = world().await;

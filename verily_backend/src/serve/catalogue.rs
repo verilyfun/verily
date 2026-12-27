@@ -541,6 +541,7 @@ fn draft_row(
 		} else {
 			availability(&action, now)
 		}),
+		closed_for_good: closed_for_good(opportunity, now),
 		opens_at_unix: action.opens_at.map(|opens| opens.timestamp()),
 		uptake,
 		title: action.title,
@@ -1355,6 +1356,19 @@ fn has_escrow(opportunity: &ActionOpportunity) -> bool {
 			RewardPoolStatus::Funded | RewardPoolStatus::Ended
 		)
 	})
+}
+
+/// Whether it's a draft that has closed and keeps that date, because its reward
+/// was funded. What became of the reward since doesn't matter.
+fn closed_for_good(opportunity: &ActionOpportunity, now: chrono::DateTime<Utc>) -> bool {
+	opportunity.status == ActionDefinitionStatus::Draft
+		&& opportunity.closes_at.is_some_and(|closes| closes <= now)
+		&& opportunity.reward.as_ref().is_some_and(|reward| {
+			!matches!(
+				reward.status,
+				RewardPoolStatus::Draft | RewardPoolStatus::AwaitingFunding
+			)
+		})
 }
 
 /// Snap even a custom client's search to the public grid.

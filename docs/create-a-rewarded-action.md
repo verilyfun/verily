@@ -311,9 +311,14 @@ ends while the question is open, Verily doesn't publish and tells you why.
 
 **Fund and publish before the action closes.** Once the date under **Closes** has
 passed, nobody could earn the reward. Until you fund it, choose a later date and
-save again. After that the date is fixed, and Verily doesn't publish the draft
-with its reward. [End the reward](#end-the-reward-early), take back the money,
-and post a new action.
+save again. After that the date is fixed, so Verily doesn't publish the draft.
+If you try, the form says so and shows two buttons. The draft in **Create** has
+them too:
+
+1. **Your reward** opens the card where you
+   [end the reward](#end-the-reward-early), if it's still running, and
+   [take back the money](#take-back-whats-left).
+2. **Make a copy** fills in a new action. Give it a later date and its own reward.
 
 **If the draft changed somewhere else**, the app tells you. That happens when
 you edit it on another device, or when your App or an agent changes it. If you
@@ -834,10 +839,11 @@ Read the `error` code when a call is refused. Six of them need a person:
   in Verily without a reward, or post a new action.
 - `reward_ends_before_opening`: payouts end before people have an hour to earn
   one. The agent can send an earlier `opensAt`, or you choose a later end in
-  Verily. Once the reward is funded, you can only end it and publish without it.
+  Verily. Once the reward is funded, you can only end it, under **Your reward** in
+  Verily, and publish without it.
 - `reward_after_closing`: the action's closing date has passed. The agent can send
   a later `closesAt`. Once the reward is funded, that date is fixed: end the
-  reward in Verily, and post a new action.
+  reward under **Your reward** in Verily, and post a new action.
 - `revision_conflict`: the action changed since the agent last read it. The
   agent can read the new revision, but not the description or the reward. Look
   at them in Verily before you publish.

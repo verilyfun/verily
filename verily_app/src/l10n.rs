@@ -2847,6 +2847,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `This draft was changed somewhere else, so it wasn't published.`
 	fn editor_changed_unpublished(&self) -> &'static str;
+	/// Shown when a creator publishes a draft that has closed and whose funded reward has ended, so its dates can't change any more. The money may be back already.
+	///
+	/// `This wasn't published, because its closing date has passed and nobody could do it. Take back any money that's still in escrow, then post a new action with a later date.`
+	fn editor_closed_unpublished(&self) -> &'static str;
 	/// Validation for dates.
 	///
 	/// `It has to close after it opens.`
@@ -9042,6 +9046,9 @@ impl Messages for En {
 	}
 	fn editor_changed_unpublished(&self) -> &'static str {
 		"This draft was changed somewhere else, so it wasn't published."
+	}
+	fn editor_closed_unpublished(&self) -> &'static str {
+		"This wasn't published, because its closing date has passed and nobody could do it. Take back any money that's still in escrow, then post a new action with a later date."
 	}
 	fn editor_closes_before_opens(&self) -> &'static str {
 		"It has to close after it opens."

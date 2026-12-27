@@ -26,7 +26,7 @@ pub(super) fn key(action: &str) -> String {
 pub(crate) fn make_copy(
 	navigation: Navigation,
 	action: String,
-) -> impl Fn() + Send + Sync + 'static {
+) -> impl Fn() + Clone + Send + Sync + 'static {
 	let store = use_context::<Store>();
 	move || {
 		// Asked at the press: a list can stay on the screen for several copies.

@@ -209,17 +209,21 @@ fn offered(row: &DraftRow) -> Option<bool> {
 }
 
 /// Whether its creator can still change what it says. A draft that's held back
-/// is one too.
+/// is one too. An action that's held once it was completed isn't: only what was
+/// published has an uptake.
 fn is_draft(row: &DraftRow) -> bool {
-	!row.live && !row.paused && state(row) != ActionAvailability::Completed
+	!row.live && !row.paused && state(row) != ActionAvailability::Completed && row.uptake.is_none()
 }
 
 /// Whether it's done for good, so running it once more takes a new one.
 fn is_over(row: &DraftRow) -> bool {
-	matches!(
-		state(row),
-		ActionAvailability::Closed | ActionAvailability::Full | ActionAvailability::Completed
-	)
+	match state(row) {
+		ActionAvailability::Closed | ActionAvailability::Full | ActionAvailability::Completed => {
+			true
+		}
+		ActionAvailability::Draft => row.closed_for_good,
+		_ => false,
+	}
 }
 
 /// One of the creator's actions, with how it's going and what it needs next.
@@ -427,6 +431,7 @@ mod tests {
 			live: uptake.is_some(),
 			paused: false,
 			availability: None,
+			closed_for_good: false,
 			opens_at_unix: None,
 			uptake,
 		}
@@ -567,13 +572,17 @@ mod tests {
 		}
 	}
 
+	/// How often the only card on the screen has "Edit", "Details" and "Make a
+	/// copy".
+	fn opens_or_copies(ui: &WidgetTester) -> [usize; 3] {
+		["Edit", "Details", "Make a copy"].map(|name| ui.find_all(&button(name)).len())
+	}
+
 	#[test]
 	fn only_a_draft_is_edited_and_only_what_is_over_is_copied_from_here() {
 		use ActionAvailability::{
 			AppUnavailable, Closed, Completed, Draft, Full, Held, NotYetOpen, Open, Paused,
 		};
-		const NAMES: [&str; 3] = ["Edit", "Details", "Make a copy"];
-
 		for (live, paused, stands, offers) in [
 			(false, false, Draft, [1, 0, 0]),
 			(true, false, Open, [0, 1, 0]),
@@ -596,8 +605,11 @@ mod tests {
 				availability: Some(stands),
 				..row("bridge", None)
 			}]);
-			let found = NAMES.map(|name| ui.find_all(&button(name)).len());
-			assert_eq!(found, offers, "{stands:?}, live: {live}, paused: {paused}");
+			assert_eq!(
+				opens_or_copies(&ui),
+				offers,
+				"{stands:?}, live: {live}, paused: {paused}"
+			);
 			let action = || "bridge".to_owned();
 			for (name, opens) in [
 				("Edit", Route::EditAction(EditAction { action: action() })),
@@ -623,6 +635,52 @@ mod tests {
 		}
 	}
 
+	/// Its dates are fixed and its reward may have ended, so only a new action is
+	/// left. It stays that way once the money is back.
+	#[test]
+	fn a_draft_that_closed_for_good_is_copied_from_here() {
+		use ActionAvailability::{Draft, Held};
+
+		for (stands, closed_for_good, has_escrow, offers) in [
+			(Draft, true, true, [1, 0, 1]),
+			(Draft, true, false, [1, 0, 1]),
+			// This one waits to be published.
+			(Draft, false, true, [1, 0, 0]),
+			// Like every other action that's under review.
+			(Held, true, true, [1, 0, 0]),
+		] {
+			let (mut ui, navigation) = screen(vec![DraftRow {
+				availability: Some(stands),
+				closed_for_good,
+				has_escrow,
+				..row("bridge", None)
+			}]);
+			let case = format!("{stands:?}, {closed_for_good}, {has_escrow}");
+			assert_eq!(opens_or_copies(&ui), offers, "{case}");
+			assert!(changes(&ui).is_empty(), "{case}");
+			if offers[2] == 1 {
+				ui.tap(&button("Make a copy")).unwrap();
+				let copy = CopyAction {
+					action: "bridge".into(),
+				};
+				assert_eq!(navigation.current(), copy.into(), "{case}");
+			}
+		}
+	}
+
+	/// The answer calls both of them held.
+	#[test]
+	fn a_completed_action_that_is_held_is_not_edited_like_a_draft() {
+		for (uptake, offers) in [(None, [1, 0, 0]), (Some(uptake(2, 1)), [0, 1, 0])] {
+			let (ui, _) = screen(vec![DraftRow {
+				live: false,
+				availability: Some(ActionAvailability::Held),
+				..row("bridge", uptake)
+			}]);
+			assert_eq!(opens_or_copies(&ui), offers, "{uptake:?}");
+		}
+	}
+
 	/// It only knows what the creator did with the action, so the card says and
 	/// offers what it always did.
 	#[test]
@@ -639,6 +697,8 @@ mod tests {
 			let (ui, _) = screen(vec![serde_json::from_value(older).unwrap()]);
 			assert!(ui.find(&Finder::text(says)).is_ok(), "{says}");
 			assert_eq!(changes(&ui), offers, "{says}");
+			let draft = usize::from(!live && !paused);
+			assert_eq!(opens_or_copies(&ui), [draft, 1 - draft, 0], "{says}");
 		}
 	}
 

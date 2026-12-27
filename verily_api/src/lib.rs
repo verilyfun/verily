@@ -572,6 +572,10 @@ pub struct DraftRow {
 	/// confirms it. Older answers don't have it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub availability: Option<ActionAvailability>,
+	/// A draft that has closed and can't get a later date, because its reward was
+	/// funded. Only a new action can take its place. Older answers don't have it.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub closed_for_good: bool,
 	/// When it opens or opened, if it has a date for that.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub opens_at_unix: Option<i64>,
@@ -2112,11 +2116,13 @@ mod tests {
 		assert_eq!(old.uptake, None);
 		assert!(!old.has_escrow);
 		assert_eq!((old.availability, old.opens_at_unix), (None, None));
+		assert!(!old.closed_for_good);
 		let sent = serde_json::to_value(&old).unwrap();
-		for field in ["uptake", "availability", "opens_at_unix"] {
+		for field in ["uptake", "availability", "closed_for_good", "opens_at_unix"] {
 			assert!(sent.get(field).is_none(), "{field}");
 		}
 
+		row["closed_for_good"] = serde_json::json!(true);
 		row["availability"] = serde_json::json!("not_yet_open");
 		row["opens_at_unix"] = serde_json::json!(1_798_318_800);
 		row["uptake"] = serde_json::json!({"people_started": 2, "later": true});
@@ -2125,6 +2131,7 @@ mod tests {
 			(new.availability, new.opens_at_unix),
 			(Some(ActionAvailability::NotYetOpen), Some(1_798_318_800))
 		);
+		assert!(new.closed_for_good);
 		assert_eq!(
 			new.uptake,
 			Some(ActionUptake {

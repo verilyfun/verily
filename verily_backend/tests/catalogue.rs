@@ -771,6 +771,8 @@ async fn a_creators_list_says_where_each_action_stands_and_what_a_pause_does_to_
 			NEVER_LIVE,
 			NEVER_LIVE,
 		),
+		("draft", None, None, None, Held, NEVER_LIVE, NEVER_LIVE),
+		("completed", None, None, None, Held, NEVER_LIVE, NEVER_LIVE),
 	] {
 		let case = format!("{status} {stands:?}");
 		let saved = world.call(&ada.identity, save_draft(draft(&case))).await;
@@ -795,6 +797,8 @@ async fn a_creators_list_says_where_each_action_stands_and_what_a_pause_does_to_
 			(status == "active", status == "paused"),
 			"{case}: what an older app reads"
 		);
+		// All that tells the two apart once they're held.
+		assert_eq!(listed.uptake.is_none(), status == "draft", "{case}");
 		for (pause, leaves) in [(true, paused), (false, resumed)] {
 			let change = PauseAction {
 				action_id: action_id.clone(),

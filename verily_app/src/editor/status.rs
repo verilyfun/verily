@@ -240,12 +240,13 @@ pub(super) mod tests {
 
 	use super::*;
 	use crate::editor::problems::tests::{NO_TIME, PASSED};
+	use crate::editor::schedule::dates::tests::at;
 	use crate::model::{DraftRow, DraftSaved, DraftSchedule, ProofKind, ProofRule, PublishOutcome};
 	use crate::ops::{PauseAction, PublishAction, SaveAction};
 	use crate::partner_test::button;
-	use crate::test_runtime::{install, settle};
+	use crate::test_runtime::{install, set_clock, settle};
 	use crate::wallet::{FUNDING, LinkFault, StepFault};
-	use crate::{Action, EditAction, Navigation, Route, Shared};
+	use crate::{Action, CopyAction, EditAction, Navigation, Route, Shared};
 
 	pub(in crate::editor) const PUBLISH: &str = "Publish";
 	const PAUSE: &str = "Pause";
@@ -253,6 +254,8 @@ pub(super) mod tests {
 	pub(in crate::editor) const VIEW: &str = "View action";
 	const READ_ONLY: &str = "This action has been published, so its details can't change.";
 	const CONFIRM: &str = "Publish “Photograph the river”?";
+	/// The ways out of a draft that can't change any more.
+	const WAYS: [&str; 2] = ["Your reward", "Make a copy"];
 	// Calls can't leave a unit test, so a request that was made ends here.
 	const FAILED: &str = "Something went wrong. Try again in a moment.";
 	const INVALID: &str = "Part of this action can't be saved yet. Check each step and try again.";
@@ -406,6 +409,7 @@ pub(super) mod tests {
 				live: !status.is_draft(),
 				paused: false,
 				availability: None,
+				closed_for_good: false,
 				opens_at_unix: None,
 				uptake: None,
 			};
@@ -466,6 +470,19 @@ pub(super) mod tests {
 
 		pub fn shows(&self, text: &str) -> usize {
 			self.ui.find_all(&Finder::text(text)).len()
+		}
+
+		/// What the page was asked to scroll to. A later request has a higher
+		/// number.
+		pub fn scrolls(&self) -> Vec<u64> {
+			let page = self.ui.surface();
+			let mut left = Vec::from_iter(page.root());
+			let mut serials = Vec::new();
+			while let Some(id) = left.pop() {
+				serials.extend(page.props(id).reveal.map(|reveal| reveal.serial));
+				left.extend(page.children(id));
+			}
+			serials
 		}
 	}
 
@@ -532,7 +549,12 @@ pub(super) mod tests {
 		let off = "The App that confirms this action is turned off or has no webhook \
 			address. Check it under Your Apps, or post a new action with another App.";
 		let choose = "Choose the App that confirms this.";
-		for draft in [rewarded(DraftFunding::Locked), action(DraftStatus::Paused)] {
+		for (draft, ways) in [
+			// Its money is locked, and the App stays off once it's revoked.
+			(rewarded(DraftFunding::Locked), [1, 1]),
+			// It's above the form of everything that was published.
+			(action(DraftStatus::Paused), [0, 1]),
+		] {
 			let mut screen = Screen::editing(draft);
 			screen.settle();
 			screen.press(PUBLISH);
@@ -541,6 +563,7 @@ pub(super) mod tests {
 			screen.press("Publish now");
 			screen.settle();
 			assert_eq!([screen.shows(off), screen.shows(choose)], [1, 0]);
+			assert_eq!(screen.buttons(&WAYS), ways);
 		}
 	}
 
@@ -1004,6 +1027,8 @@ pub(super) mod tests {
 		screen.settle();
 		let ended = "The reward ended before this went live, so it wasn't published. You can still publish it without a reward.";
 		assert_eq!(screen.shows(ended), 1);
+		// It can still go live, so there's nothing to do elsewhere.
+		assert_eq!(screen.buttons(&WAYS), [0, 0]);
 		assert_eq!(screen.buttons(&["Publish now", PUBLISH]), [0, 1]);
 		assert!(asked_again(&screen));
 
@@ -1031,10 +1056,25 @@ pub(super) mod tests {
 		assert_eq!(screen.shows(unpublished), 1);
 		assert_eq!(screen.shows(NO_TIME), 0);
 		assert_eq!(screen.buttons(&["Publish now", PUBLISH]), [0, 1]);
+		// It says how this one can still go live, so it offers no other.
+		assert_eq!(screen.buttons(&WAYS), [1, 0]);
+		screen.press("Your reward");
+		assert_eq!(screen.navigation.current(), river_page());
 
+		assert!(screen.navigation.back());
+		screen.ui.pump();
 		screen.later(rewarded(DraftFunding::Ended));
+		assert_eq!(screen.buttons(&WAYS), [0, 0]);
 		screen.press(PUBLISH);
 		assert_eq!([screen.shows(WITH), screen.shows(WITHOUT)], [0, 1]);
+	}
+
+	/// Where the card with the reward's money is.
+	fn river_page() -> Route {
+		Action {
+			action: "river".into(),
+		}
+		.into()
 	}
 
 	/// It closed after it was funded, and that date is fixed as well. Ending the
@@ -1042,15 +1082,111 @@ pub(super) mod tests {
 	#[test]
 	fn a_funded_reward_whose_action_has_closed_is_ended_and_posted_anew() {
 		let mut screen = Screen::editing(rewarded(DraftFunding::Locked));
+		publish_too_late(&mut screen);
+		let unpublished = "This wasn't published, because its closing date has passed and nobody could earn its reward. End the reward to take your money back, then post a new action with a later date.";
+		assert_eq!(screen.shows(unpublished), 1);
+		assert_eq!(screen.shows(PASSED), 0);
+		assert_eq!(screen.buttons(&["Publish now", PUBLISH]), [0, 1]);
+		assert_eq!(screen.buttons(&WAYS), [1, 1]);
+
+		// They belong to that answer, and not to the next question.
+		screen.press(PUBLISH);
+		assert_eq!(screen.shows(CONFIRM), 1);
+		assert_eq!(screen.buttons(&WAYS), [0, 0]);
+	}
+
+	/// Publishes the funded draft on the screen once it has closed.
+	fn publish_too_late(screen: &mut Screen) {
 		screen.settle();
 		screen.press(PUBLISH);
 		server_answers::<PublishAction>(Err(refused("rewardAfterClosing")));
 		screen.press("Publish now");
 		screen.settle();
-		let unpublished = "This wasn't published, because its closing date has passed and nobody could earn its reward. End the reward to take your money back, then post a new action with a later date.";
-		assert_eq!(screen.shows(unpublished), 1);
-		assert_eq!(screen.shows(PASSED), 0);
-		assert_eq!(screen.buttons(&["Publish now", PUBLISH]), [0, 1]);
+	}
+
+	/// The buttons come between what the page says and the ones it's about.
+	#[test]
+	fn a_draft_that_closed_for_good_leads_to_its_reward_and_to_a_copy() {
+		let copy = CopyAction {
+			action: "river".into(),
+		};
+		for (name, leads) in WAYS.into_iter().zip([river_page(), copy.into()]) {
+			let mut screen = Screen::editing(rewarded(DraftFunding::Locked));
+			publish_too_late(&mut screen);
+			for width in [320.0, 390.0, 1200.0] {
+				screen.ui.resize(width, 6000.0).unwrap();
+				screen.ui.pump();
+				let way = screen.ui.find(&button(name)).unwrap().frame;
+				let publish = screen.ui.find(&button(PUBLISH)).unwrap().frame;
+				assert!(way.height >= 44.0 && way.x + way.width <= width - 16.0);
+				assert!(way.y + way.height <= publish.y, "{name}: {way:?}");
+			}
+			screen.press(name);
+			assert_eq!(screen.navigation.current(), leads);
+		}
+	}
+
+	/// The same draft once its reward has ended, whether its creator did that or
+	/// its payouts ended when it closed.
+	#[test]
+	fn a_closed_draft_whose_reward_has_ended_is_posted_anew_too() {
+		const OVER: &str = "This wasn't published, because its closing date has passed and nobody could do it. Take back any money that's still in escrow, then post a new action with a later date.";
+		const CLOSES: &str = "2026-12-26T21:00:00+00:00";
+		let draft = |funding| {
+			let mut draft = rewarded(funding);
+			let terms = draft.schedule.as_mut().unwrap();
+			terms.closes_at = Some(CLOSES.into());
+			terms.expires_at = Some(CLOSES.into());
+			draft
+		};
+		let clock = |minutes: i64| set_clock(at(CLOSES).timestamp_millis() + minutes * 60_000);
+		let publish = |funding, minutes| {
+			clock(minutes);
+			let mut screen = Screen::editing(draft(funding));
+			screen.settle();
+			screen.press(PUBLISH);
+			screen
+		};
+
+		// Until it closes, people can still do it without a reward.
+		let screen = publish(DraftFunding::Ended, -1);
+		assert_eq!([screen.shows(WITHOUT), screen.shows(OVER)], [1, 0]);
+		assert_eq!(screen.buttons(&WAYS), [0, 0]);
+		assert!(screen.scrolls().is_empty());
+
+		// The buttons take the place of the one she pressed, at the page's end.
+		let screen = publish(DraftFunding::Ended, 0);
+		assert_eq!([screen.shows(CONFIRM), screen.shows(OVER)], [0, 1]);
+		assert_eq!(screen.buttons(&WAYS), [1, 1]);
+		assert_eq!(screen.scrolls().len(), 1);
+		assert_eq!(times_sent::<PublishAction>(), 0);
+
+		// The page asked before both dates passed, and she answers after that.
+		let mut screen = publish(DraftFunding::Locked, -1);
+		assert_eq!(screen.shows(WITH), 1);
+		clock(0);
+		server_answers::<PublishAction>(Err(refused("poolEnded")));
+		screen.press("Publish now");
+		screen.settle();
+		screen.later(draft(DraftFunding::Ended));
+		assert_eq!([screen.shows(CONFIRM), screen.shows(OVER)], [0, 1]);
+		assert_eq!(screen.buttons(&WAYS), [1, 1]);
+	}
+
+	#[test]
+	fn coming_back_from_the_reward_of_a_new_action_finds_that_action() {
+		let mut screen = new_form();
+		save(&mut screen, 1);
+		screen.settle();
+		screen.later(rewarded(DraftFunding::Locked));
+		publish_too_late(&mut screen);
+		screen.press("Your reward");
+		assert_eq!(screen.navigation.current(), river_page());
+		assert!(screen.navigation.back());
+		let own = EditAction {
+			action: "river".into(),
+		};
+		assert_eq!(screen.navigation.current(), own.into());
 	}
 
 	/// Presses Fund on the saved draft, and hands back how its wallet answers.
