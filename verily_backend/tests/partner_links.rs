@@ -3114,6 +3114,27 @@ async fn waiting(world: &World) -> (i64, i64) {
 	(all, wrote)
 }
 
+/// The most connections that wait for a row at the same time, until `done`.
+async fn most_waiting(world: &World, done: impl Future<Output = ()>) -> i64 {
+	let mut done = std::pin::pin!(done);
+	let mut most = 0;
+	loop {
+		most = most.max(waiting(world).await.0);
+		let pause = tokio::time::sleep(std::time::Duration::from_millis(5));
+		tokio::select! {
+			() = &mut done => return most,
+			() = pause => {}
+		}
+	}
+}
+
+/// Sends `requests`, and hangs up on each before it can be answered.
+async fn hang_up<F: Future>(requests: impl IntoIterator<Item = F>) {
+	for request in requests {
+		let _ = tokio::time::timeout(std::time::Duration::from_millis(50), request).await;
+	}
+}
+
 /// A window lets exactly 120 requests in, however many come at once, whichever
 /// key they carry and whatever becomes of them. The others learn when to return.
 #[tokio::test]
@@ -3205,22 +3226,30 @@ async fn postgres_a_request_waits_a_bounded_time_for_its_apps_budget() {
 	assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
 	assert!(support::eventually(async || waiting(&world).await.0 == 0).await);
 
+	// Each has an end of its own, and gets its turn when another one has gone.
 	let mut burst = JoinSet::new();
-	for _ in 0..12 {
-		burst.spawn(send());
+	for n in 0..60 {
+		let request = send();
+		burst.spawn(async move {
+			tokio::time::sleep(std::time::Duration::from_millis(20 * n)).await;
+			assert_eq!(request.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+		});
 	}
-	let burst = tokio::spawn(burst.join_all());
-	let mut most = 0;
-	while !burst.is_finished() {
-		most = most.max(waiting(&world).await.0);
-		tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-	}
+	let most = most_waiting(&world, async { drop(burst.join_all().await) }).await;
 	assert_eq!(most, 1, "connections that wait for one App's row");
-	for answer in burst.await.unwrap() {
-		assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
-	}
-	stuck.rollback().await.unwrap();
+	// The last one began just before its end.
+	tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+	assert_eq!(
+		waiting(&world).await.0,
+		0,
+		"connections that outlast their time"
+	);
 	assert_eq!(budget(&world, &app).await.1, 1);
+	// Neither does an App leave more behind that hangs up. What it sent counts.
+	let most = most_waiting(&world, hang_up((0..12).map(|_| send()))).await;
+	assert_eq!(most, 1, "connections that wait after their App hung up");
+	stuck.rollback().await.unwrap();
+	assert!(support::eventually(async || budget(&world, &app).await.1 == 13).await);
 
 	// Nothing waits to tell an App that its window is used up.
 	arrange_budget(&world, &app, Some(Utc::now()), 120).await;
@@ -3300,8 +3329,8 @@ async fn postgres_a_request_given_up_at_any_moment_loses_no_later_write() {
 			break;
 		}
 	}
-	// It got past the BEGIN of its second transaction, and to the end.
-	assert!(waits > 20, "{waits}");
+	// It was given up both while its budget was charged and while it settled.
+	assert!(waits > 2, "{waits}");
 	let server = router(world.db.clone(), world.backend.clone());
 	let answer = confirm_on(server, app.api_key_once.clone(), body).await;
 	let answer = read(answer, StatusCode::ACCEPTED).await;
@@ -3442,6 +3471,52 @@ async fn postgres_a_confirmation_locks_its_action_before_it_writes() {
 	assert_eq!(answer.unwrap().status(), busy);
 	assert!(support::eventually(async || waiting(&world).await.0 == 0).await);
 	other.rollback().await.unwrap();
+	let answer = read(send().await, StatusCode::ACCEPTED).await;
+	assert_eq!(answer["status"], "accepted");
+}
+
+/// A confirmation that is given up keeps its turn, so the App's others don't
+/// start to wait beside it. Its transaction ends soon after its time, although
+/// it waited for two rows, each for less than that.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_left_behind_test with PostGIS"]
+async fn postgres_a_confirmation_that_is_given_up_ends_in_its_time() {
+	let world = support::world_on(empty_postgres("verily_app_left_behind_test").await);
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("walker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let action = publish(&world, &app).await;
+	let subject = link(&world, &person, &app, "member").await;
+	begin(&world, &person, &action).await;
+	let body = event(&subject).to_string();
+	let server = router(world.db.clone(), world.backend.clone());
+	let send = || confirm_on(server.clone(), app.api_key_once.clone(), body.clone());
+
+	let sys = world.db.system("hold the rows that a confirmation needs");
+	let hold = async |table: &str| {
+		let tx = sys.begin().await.unwrap();
+		let sql = format!("SELECT id FROM {table} FOR UPDATE");
+		tx.execute(Statement::new(sql, Vec::new())).await.unwrap();
+		tx
+	};
+	let after = |seconds| tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
+	// The last one that hangs up ends a second later at most.
+	let (later, end) = (after(6), after(11));
+	let first = hold("actions").await;
+	let most = most_waiting(&world, hang_up((0..8).map(|_| send()))).await;
+	assert_eq!(most, 1, "connections that wait after their App hung up");
+	tokio::time::sleep_until(later).await;
+	// Storing the confirmation needs the App, which nobody held before.
+	let second = hold("verily_apps").await;
+	first.rollback().await.unwrap();
+	assert!(support::eventually(async || waiting(&world).await == (1, 1)).await);
+	tokio::time::sleep_until(end).await;
+	assert_eq!(
+		waiting(&world).await.0,
+		0,
+		"connections that outlast their time"
+	);
+	second.rollback().await.unwrap();
 	let answer = read(send().await, StatusCode::ACCEPTED).await;
 	assert_eq!(answer["status"], "accepted");
 }

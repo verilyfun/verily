@@ -3,6 +3,9 @@
 
 pub(crate) mod receipt;
 
+use std::sync::Arc;
+use std::time::Instant;
+
 use chrono::{DateTime, Duration, Utc};
 use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -40,8 +43,8 @@ const RATE_LIMIT: i64 = 120;
 const RATE_WINDOW: Duration = Duration::minutes(1);
 
 /// How long a request waits for its App's row, and as long again if others were
-/// waiting before it. That is less than [`BUDGET_WAIT`], and Postgres itself
-/// gives up, so nothing waits there for a request that was answered.
+/// waiting before it. That is less than [`BUDGET_WAIT`], so while somebody holds
+/// the row, more than one request gets its turn to find it free.
 const LOCK_WAIT: &str = "2s";
 
 /// How long charging the budget may take in all, with the wait for a free
@@ -147,11 +150,12 @@ pub(super) fn problem(status: StatusCode, code: &str, message: &str) -> Response
 /// uncounted request is never let in.
 pub(super) async fn consume(
 	db: &Db,
-	turns: &Turns,
+	turns: &Arc<Turns>,
 	headers: &HeaderMap,
 ) -> Result<Budget, StatusCode> {
-	let charged = tokio::time::timeout(BUDGET_WAIT, charge(db, turns, headers)).await;
-	charged.unwrap_or_else(|_| {
+	let (db, turns, headers) = (db.clone(), turns.clone(), headers.clone());
+	let charged = super::in_time(BUDGET_WAIT, |end| charge(db, turns, headers, end));
+	charged.await.unwrap_or_else(|_| {
 		tracing::warn!("an app's budget was not charged in time");
 		Err(StatusCode::SERVICE_UNAVAILABLE)
 	})
@@ -171,28 +175,32 @@ pub(super) async fn consume(
 /// An App that goes on after its window is used up costs a few reads, and
 /// nobody waits for it. That needs no lock: the count of an open window only
 /// rises, so one that was read as full is full.
-async fn charge(db: &Db, turns: &Turns, headers: &HeaderMap) -> Result<Budget, StatusCode> {
+async fn charge(
+	db: Db,
+	turns: Arc<Turns>,
+	headers: HeaderMap,
+	end: Instant,
+) -> Result<Budget, StatusCode> {
 	let unavailable = |error: DbError| {
 		tracing::warn!(%error, "an app's budget could not be charged");
 		StatusCode::SERVICE_UNAVAILABLE
 	};
-	let key = super::working_key(db, headers).await?;
+	let key = super::working_key(&db, &headers).await?;
 	let seen = VerilyAppRow::query()
 		.filter(|app| app.id.eq(key.app_id))
-		.first(db)
+		.first(&db)
 		.await
 		.map_err(|error| super::database_status(&error))?;
 	if let Some(retry_after) = seen.as_ref().and_then(|app| used_up(app, Utc::now())) {
-		super::working_app(db, seen).await?;
-		super::record_use(db, &key);
+		super::working_app(&db, seen).await?;
+		super::record_use(&db, &key);
 		return Ok(Budget::Limited(retry_after));
 	}
-	let _turn = turns.next(key.app_id).await;
-	let own = db.clone();
-	let tx = super::begin_whole(async move { own.begin().await })
-		.await
-		.map_err(unavailable)?;
-	let app = lock_app(&tx, key.app_id).await.map_err(unavailable)?;
+	let Some(_turn) = turns.next(key.app_id, end).await else {
+		return Err(StatusCode::SERVICE_UNAVAILABLE);
+	};
+	let tx = db.begin().await.map_err(unavailable)?;
+	let app = lock_app(&tx, key.app_id, end).await.map_err(unavailable)?;
 	let app = match super::working_app(&tx, app).await {
 		Ok(app) => app,
 		Err(status) => {
@@ -201,7 +209,7 @@ async fn charge(db: &Db, turns: &Turns, headers: &HeaderMap) -> Result<Budget, S
 			return Err(status);
 		}
 	};
-	super::record_use(db, &key);
+	super::record_use(&db, &key);
 	let budget = spend(&tx, app)
 		.await
 		.map_err(|error| super::database_status(&error))?;
@@ -216,19 +224,30 @@ async fn charge(db: &Db, turns: &Turns, headers: &HeaderMap) -> Result<Budget, S
 /// every transaction that stores something of the App's, because a foreign key
 /// locks the row it points to. `SQLite` has one writer at a time, from the start
 /// of its transaction.
-async fn lock_app(tx: &Tx, app: Id<VerilyAppRow>) -> Result<Option<VerilyAppRow>, DbError> {
+async fn lock_app(
+	tx: &Tx,
+	app: Id<VerilyAppRow>,
+	end: Instant,
+) -> Result<Option<VerilyAppRow>, DbError> {
 	let columns = VerilyAppRow::COLUMNS.join(", a.");
-	let sql = match tx.dialect() {
-		// The join sets the limit before the row is locked, in the same trip.
-		Dialect::Postgres => format!(
-			"SELECT a.{columns} FROM set_config('lock_timeout', '{LOCK_WAIT}', true), \
-			 verily_apps a WHERE a.id = $1 FOR NO KEY UPDATE OF a"
+	let id = DbValue::Uuid(app.uuid());
+	let lock = match tx.dialect() {
+		// The join sets the limits before the row is locked, in the same trip.
+		Dialect::Postgres => Statement::new(
+			format!(
+				"SELECT a.{columns} FROM verily_apps a, \
+				 set_config('lock_timeout', '{LOCK_WAIT}', true) one_wait, \
+				 set_config('transaction_timeout', $2, true) all_of_it \
+				 WHERE a.id = $1 FOR NO KEY UPDATE OF a"
+			),
+			vec![id, super::time_left(end)],
 		),
-		Dialect::Sqlite => format!("SELECT a.{columns} FROM verily_apps a WHERE a.id = ?1"),
+		Dialect::Sqlite => Statement::new(
+			format!("SELECT a.{columns} FROM verily_apps a WHERE a.id = ?1"),
+			vec![id],
+		),
 	};
-	let rows = tx
-		.fetch(Statement::new(sql, vec![DbValue::Uuid(app.uuid())]))
-		.await?;
+	let rows = tx.fetch(lock).await?;
 	let row = rows.into_iter().next();
 	Ok(row.map(VerilyAppRow::from_values).transpose()?)
 }

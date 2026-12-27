@@ -1,5 +1,7 @@
 //! The order in which one App's requests are answered.
 
+use std::time::Instant;
+
 use leptoskit_db::Id;
 use tokio::sync::Mutex;
 use tokio::sync::MutexGuard;
@@ -28,12 +30,37 @@ impl Turns {
 		Self(std::array::from_fn(|_| Mutex::new(())))
 	}
 
-	/// Waits until every request of this App that came before has had its turn.
-	/// The turn lasts until the guard is dropped.
-	pub(super) async fn next(&self, app: Id<VerilyAppRow>) -> MutexGuard<'_, ()> {
+	/// Waits until every request of this App that came before has had its turn,
+	/// or has none to give at `end`. The turn lasts until the guard is dropped.
+	pub(super) async fn next(
+		&self,
+		app: Id<VerilyAppRow>,
+		end: Instant,
+	) -> Option<MutexGuard<'_, ()>> {
 		// The last bytes of an id are random in every version that Verily uses.
 		let [.., high, low] = app.uuid().into_bytes();
 		let queue = usize::from(u16::from_be_bytes([high, low])) % QUEUES;
-		self.0[queue].lock().await
+		let turn = tokio::time::timeout_at(end.into(), self.0[queue].lock());
+		turn.await.ok().filter(|_| Instant::now() < end)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::time::Duration;
+
+	use super::*;
+
+	#[tokio::test]
+	async fn no_turn_comes_after_its_end() {
+		let turns = Turns::new();
+		let app = Id::from_uuid(uuid::Uuid::from_u128(7));
+		let end = |millis| Instant::now() + Duration::from_millis(millis);
+		assert!(turns.next(app, end(0)).await.is_none());
+		let turn = turns.next(app, end(60_000)).await;
+		assert!(turn.is_some());
+		assert!(turns.next(app, end(20)).await.is_none());
+		drop(turn);
+		assert!(turns.next(app, end(60_000)).await.is_some());
 	}
 }

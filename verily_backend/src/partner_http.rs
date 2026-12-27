@@ -89,6 +89,10 @@ const ATTEMPTS: u32 = 8;
 /// read, with the wait for its turn, before the App is told to send it again.
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
 
+/// How much longer than its request a transaction may last, so that the App hears
+/// 503 and never that Postgres ended it.
+const LINGER: Duration = Duration::from_millis(250);
+
 /// How long a key's recorded use stands for the ones after it, so that a busy
 /// App's requests don't all write.
 const USE_STANDS_FOR: TimeDelta = TimeDelta::minutes(1);
@@ -459,7 +463,7 @@ struct HttpState {
 	db: Db,
 	backend: BackendHandle,
 	/// For charging an App's budget.
-	charging: Turns,
+	charging: Arc<Turns>,
 	/// For what it asked for, which takes longer.
 	answering: Turns,
 }
@@ -472,7 +476,7 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 	let state = Arc::new(HttpState {
 		db,
 		backend,
-		charging: Turns::new(),
+		charging: Arc::new(Turns::new()),
 		answering: Turns::new(),
 	});
 	Router::new()
@@ -545,61 +549,49 @@ async fn wait_for_winner(attempt: u32) {
 	}
 }
 
-/// The answer, or an error when it takes longer than [`ANSWER_WAIT`]. Its
-/// transaction may still commit then. The App can send the same request again
-/// either way, because an event id and an action's key are each stored once. A
-/// pause that did commit is refused then, because the action isn't live any more.
+/// What `work` comes to, or an error when it takes longer than `wait`. `work` is
+/// given the moment that this ends, for its transactions and its turn.
 ///
-/// `answer` begins its transactions with [`begin_until`] the moment it's given.
-async fn in_time<F>(answer: impl FnOnce(Instant) -> F) -> Result<Response, Elapsed>
+/// It runs in a task, which goes on when its request is given up, at the end or
+/// because the App hung up. So its turn lasts until Postgres is done with it, and
+/// the App's next request doesn't start to wait there beside one that nobody
+/// needs any more. And `leptoskit_db` 0.5.1 loses a later write when a `BEGIN` is
+/// dropped before Postgres answers it (leptoskit/leptoskit#1552).
+///
+/// Its transaction may still commit then. The App can send the same request
+/// again either way, because an event id and an action's key are each stored
+/// once. A pause that did commit is refused then, because the action isn't live
+/// any more.
+async fn in_time<F>(wait: Duration, work: impl FnOnce(Instant) -> F) -> Result<F::Output, Elapsed>
 where
-	F: Future<Output = Response>,
+	F: Future<Output: Send> + Send + 'static,
 {
-	let end = Instant::now() + ANSWER_WAIT;
-	let answered = tokio::time::timeout_at(end.into(), answer(end)).await;
-	if answered.is_err() {
-		tracing::warn!("a partner request was not answered in time");
-	}
-	answered
+	let end = Instant::now() + wait;
+	let done = tokio::time::timeout_at(end.into(), tokio::spawn(work(end))).await?;
+	Ok(done.expect("a partner request doesn't panic"))
 }
 
-/// Begins a transaction that ends even when its request is given up meanwhile,
-/// as at a time limit.
+/// Begins a serializable transaction that Postgres ends soon after `end`.
 ///
-/// `leptoskit_db` 0.5.1 gives a connection that is dropped while Postgres
-/// answers its `BEGIN` back to the pool, in a transaction that nobody ends. The
-/// next write on it then reports success and is lost, and keeps its rows locked.
-/// A task runs to its end, and what it began is dropped properly. `LeptosKit`
-/// has fixed this since (leptoskit/leptoskit#1552), so it can go with the next
-/// release.
-async fn begin_whole(
-	begin: impl Future<Output = Result<Tx, DbError>> + Send + 'static,
-) -> Result<Tx, DbError> {
-	tokio::spawn(begin)
-		.await
-		.expect("beginning a transaction doesn't panic")
-}
-
-/// Begins a serializable transaction in which nothing runs long after `end`.
-///
-/// Nobody hears its answer then. Dropping it closes the connection, but Postgres
-/// notices that only once the statement is over, so without a limit every
-/// request that gives up would leave a session behind for as long as the lock it
-/// waits for is held. `lock_timeout` isn't enough: the wait for one row can be
-/// two waits, first for whoever is next in line for it.
+/// Nobody hears its answer then, and it keeps what it has locked. The limits for
+/// one statement or one lock start again with the next.
 async fn begin_until(db: &Db, end: Instant) -> Result<Tx, DbError> {
-	let own = db.clone();
-	let tx = begin_whole(async move { own.begin_serializable().await }).await?;
+	let tx = db.begin_serializable().await?;
 	if tx.dialect() == Dialect::Postgres {
-		// A little longer, so that the App hears 503 and never this failure.
-		let left = end.saturating_duration_since(Instant::now()) + Duration::from_millis(250);
 		tx.execute(Statement::new(
-			"SELECT set_config('statement_timeout', $1, true)",
-			vec![DbValue::Text(format!("{}ms", left.as_millis()))],
+			"SELECT set_config('transaction_timeout', $1, true)",
+			vec![time_left(end)],
 		))
 		.await?;
 	}
 	Ok(tx)
+}
+
+/// The `transaction_timeout` that is over [`LINGER`] after `end`. It counts from
+/// when it's set, and then Postgres closes the connection.
+fn time_left(end: Instant) -> DbValue {
+	let left = end.saturating_duration_since(Instant::now()) + LINGER;
+	DbValue::Text(format!("{}ms", left.as_millis()))
 }
 
 /// Authenticates a request the first time that Verily looks at it, and records
@@ -720,30 +712,37 @@ async fn post_confirmation(
 	if let Some(error) = body.validation_error(&headers) {
 		return error;
 	}
-	in_time(|end| Box::pin(settle_confirmation(&state, &db, &headers, app, &body, end)))
-		.await
-		.unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+	in_time(ANSWER_WAIT, |end| {
+		settle_confirmation(state, db, headers, app, body, end)
+	})
+	.await
+	.unwrap_or_else(|_| {
+		tracing::warn!("a confirmation was not settled in time");
+		StatusCode::SERVICE_UNAVAILABLE.into_response()
+	})
 }
 
 /// Settles a well-formed confirmation when it's its turn among the App's others,
 /// and gives up at `end`.
 async fn settle_confirmation(
-	state: &HttpState,
-	db: &Db,
-	headers: &HeaderMap,
+	state: Arc<HttpState>,
+	db: Db,
+	headers: HeaderMap,
 	app: Id<VerilyAppRow>,
-	body: &confirmation::ConfirmationBody,
+	body: confirmation::ConfirmationBody,
 	end: Instant,
 ) -> Response {
 	for attempt in 0..ATTEMPTS {
 		wait_for_winner(attempt).await;
-		let _turn = state.answering.next(app).await;
-		let Ok(tx) = begin_until(db, end).await else {
-			return StatusCode::SERVICE_UNAVAILABLE.into_response();
+		let Some(_turn) = state.answering.next(app, end).await else {
+			break;
+		};
+		let Ok(tx) = begin_until(&db, end).await else {
+			break;
 		};
 		// Recheck the key in the transaction that settles, because the key
 		// could have been revoked since the budget was spent.
-		let app = match authenticate_app(&tx, headers).await {
+		let app = match authenticate_app(&tx, &headers).await {
 			Ok(app) => app,
 			Err(StatusCode::SERVICE_UNAVAILABLE) => continue,
 			Err(status) => return status.into_response(),
@@ -753,7 +752,7 @@ async fn settle_confirmation(
 		// now on. Every other failure drops the transaction, so no partial
 		// write survives and the App can retry the same event.
 		let result = async {
-			let outcome = external::confirm(&tx, &state.backend.0, &app, body).await?;
+			let outcome = external::confirm(&tx, &state.backend.0, &app, &body).await?;
 			tx.commit().await?;
 			Ok::<_, rpc::Error>(outcome)
 		}
