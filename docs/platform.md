@@ -132,11 +132,12 @@ Content-Type: application/json
 - The body is strict: `actionKey`, `title` (1 to 120 characters, and at most 160
   bytes of UTF-8), `description` (1 to 1,000 characters), `recurrence` (`once` or
   `daily`), `timeZone` (an IANA name), optional `maxVerifiedCompletions` (1 to
-  1,000,000), `opensAt`, and `closesAt` (RFC 3339 with an offset), and exactly one
-  requirement with `requirementKey`, `title` (1 to 120 characters),
-  `instructions` (1 to 1,000 characters), optional `isRequired` (only `true`, the
-  default), and optional `verification` (`push`, the default, or `pull`). The App
-  never names an app id; the requirement is bound to the calling App.
+  1,000,000), `opensAt`, and `closesAt` (RFC 3339 with an offset, and at most six
+  digits after the second), and exactly one requirement with `requirementKey`,
+  `title` (1 to 120 characters), `instructions` (1 to 1,000 characters), optional
+  `isRequired` (only `true`, the default), and optional `verification` (`push`,
+  the default, or `pull`). The App never names an app id; the requirement is bound
+  to the calling App.
 - `actionKey` and `requirementKey` are 3 to 64 lowercase letters, digits, or
   hyphens, and start and end with a letter or digit.
 - 201 creates a draft at revision 1. Posting its key again is a 200 that updates
