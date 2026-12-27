@@ -521,6 +521,10 @@ fn secret(
 	let Some(version) = app.signing_secret_version else {
 		return body.child(rotate(change, panel));
 	};
+	// It had a secret, but nothing can sign now, and the server makes no other.
+	if !app.webhook_signed && version > 0 {
+		return body.child(chrome::Body(l10n.apps_delivery_unavailable()));
+	}
 	let about = View().class("flex flex-col gap-1");
 	if !app.webhook_signed {
 		return body
@@ -1493,6 +1497,23 @@ mod tests {
 		// It replaces nothing, so there's nothing to confirm.
 		ui.tap(&button("Issue secret")).unwrap();
 		assert_eq!(rotations(&sent), [("first".into(), Some(0))]);
+	}
+
+	/// The server refuses to make another secret for such an App.
+	#[test]
+	fn an_app_whose_secret_cannot_sign_offers_no_other() {
+		let (ui, _) = settings(VerilyAppRow {
+			webhook_signed: false,
+			signing_secret_version: Some(1),
+			..app(true)
+		});
+		assert_eq!(
+			between(&ui, "Save changes", "Keys"),
+			["Webhooks aren't available right now. This isn't a problem with your server."]
+		);
+		for name in ["Issue secret", "Rotate secret"] {
+			assert!(ui.find_all(&button(name)).is_empty(), "{name}");
+		}
 	}
 
 	#[test]

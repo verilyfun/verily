@@ -64,6 +64,17 @@ const ROUTES: [(&str, &str); 9] = [
 ];
 const FIND: (&str, &str) = ROUTES[2];
 
+/// The version of an App's secret, the key it's made with, when it was made,
+/// the old secret from before there were versions, and when the App was last
+/// written.
+type Stored = (
+	i64,
+	Option<String>,
+	Option<DateTime<Utc>>,
+	Option<String>,
+	DateTime<Utc>,
+);
+
 /// An App with two working keys, `old` and `new`, and its owner.
 struct Scene {
 	world: World,
@@ -169,17 +180,19 @@ impl Scene {
 		self.change_app(|app| {
 			app.webhook_secret_version = 0;
 			app.webhook_key_id = None;
+			app.webhook_secret_rotated_at = None;
+			app.legacy_webhook_secret = None;
 		})
 		.await;
 	}
 
-	/// What is stored about the App's secret, and when the App was last written.
-	async fn stored(&self) -> (i64, Option<String>, Option<String>, DateTime<Utc>) {
+	async fn stored(&self) -> Stored {
 		let id = Id::from_uuid(self.app.parse().unwrap());
 		let app = VerilyAppRow::get(&self.db(), id).await.unwrap();
 		(
 			app.webhook_secret_version,
 			app.webhook_key_id,
+			app.webhook_secret_rotated_at,
 			app.legacy_webhook_secret,
 			app.updated_at,
 		)
@@ -689,7 +702,7 @@ async fn a_secret_from_before_there_were_versions_is_rotated_once() {
 	assert!(matches!(secret, (true, Some(1), Some(_))));
 	assert_conflict(scene.rotate_from(Some(0)).await, "secretChanged");
 	assert_eq!(scene.secret().await, secret);
-	let (_, _, old, _) = scene.stored().await;
+	let (_, _, _, old, _) = scene.stored().await;
 	assert_eq!(old.as_deref(), Some("whsec_old"));
 }
 
@@ -705,6 +718,38 @@ async fn a_version_without_its_key_is_never_rotated() {
 		assert_eq!(refused.message(), "webhooksUnavailable", "{seen:?}");
 	}
 	assert_eq!(scene.stored().await, before);
+}
+
+/// Nothing signs for such an App either, but something says that it had a
+/// secret, so it doesn't get a first one.
+#[tokio::test]
+async fn a_damaged_app_without_a_version_gets_no_first_secret() {
+	type Damage = fn(&mut VerilyAppRow);
+	let damages: [(&str, Damage); 4] = [
+		("a key", |app| app.webhook_key_id = Some("a".repeat(64))),
+		("a date", |app| {
+			app.webhook_secret_rotated_at = Some(Utc::now());
+		}),
+		("a date and an old secret", |app| {
+			app.webhook_secret_rotated_at = Some(Utc::now());
+			app.legacy_webhook_secret = Some("whsec_old".into());
+		}),
+		("a blank old secret", |app| {
+			app.legacy_webhook_secret = Some("   ".into());
+		}),
+	];
+	let scene = Scene::new().await;
+	for (damage, apply) in damages {
+		scene.take_secret().await;
+		scene.change_app(apply).await;
+		assert_eq!(scene.secret().await, (false, Some(0), None), "{damage}");
+		let before = scene.stored().await;
+		for seen in [None, Some(0)] {
+			let refused = scene.rotate_from(seen).await.unwrap_err();
+			assert_eq!(refused.message(), "webhooksUnavailable", "{damage}");
+		}
+		assert_eq!(scene.stored().await, before, "{damage}");
+	}
 }
 
 /// The app and the server are updated apart. An older app names no version,

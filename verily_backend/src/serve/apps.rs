@@ -304,8 +304,12 @@ pub async fn rotate_app_webhook_secret(
 ) -> rpc::Result<VerilyAppSecretRotated> {
 	let app = editable_app(cx, &app_id).await?;
 	let master = &backend(cx.context())?.webhook_master;
-	// An App that never had a secret gets its first.
-	if app.webhook_secret_version > 0 || app.webhook_identity().is_some() {
+	// An App gets its first secret only if nothing says that it had one before.
+	let first = app.webhook_secret_version == 0
+		&& app.webhook_key_id.is_none()
+		&& app.webhook_secret_rotated_at.is_none()
+		&& app.legacy_webhook_secret.is_none();
+	if !first {
 		master
 			.keys(&app)
 			.map_err(|_| rpc::Error::retry("webhooksUnavailable"))?;
