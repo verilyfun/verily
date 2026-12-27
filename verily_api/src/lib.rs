@@ -1818,6 +1818,20 @@ pub struct VerilyAppConfirmation {
 	pub received_at_unix: i64,
 }
 
+/// One of a creator's own actions that their App confirms.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerilyAppAction {
+	pub id: String,
+	/// The App's server and Verily name the action by this.
+	pub action_key: String,
+	pub title: String,
+	/// Where the action stands by itself, whatever became of the App.
+	pub availability: ActionAvailability,
+	/// When it opens or opened, if it has a date for that.
+	pub opens_at_unix: Option<i64>,
+	pub mode: ConfirmationMode,
+}
+
 /// What a partner's request asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

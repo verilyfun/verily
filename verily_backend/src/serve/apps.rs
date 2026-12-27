@@ -17,8 +17,11 @@ use leptoskit_rpc as rpc;
 use rand::RngCore;
 use sha2::Digest;
 use sha2::Sha256;
+use verily_api::ActionAvailability;
 use verily_api::AppLinkRedirect;
 use verily_api::AppLinkView;
+use verily_api::ConfirmationMode;
+use verily_api::VerilyAppAction;
 use verily_api::VerilyAppConfirmation;
 use verily_api::VerilyAppCreated;
 use verily_api::VerilyAppDeliveryRow as VerilyAppDeliveryDto;
@@ -27,14 +30,20 @@ use verily_api::VerilyAppKeyRotated;
 use verily_api::VerilyAppRow as VerilyAppDto;
 use verily_api::VerilyAppSecretRotated;
 use verily_rewards::schema::ActionRow;
+use verily_shared::ActionDefinitionStatus;
+use verily_shared::AppVerificationMode;
 use verily_verification::asn1::hex_lower;
 
 use super::backend;
+use super::catalogue::availability;
 use super::db;
+use super::external::requirement;
 use super::me;
 use super::moderation::held_targets;
+use super::name;
 use super::parse_id;
 use super::require_active;
+use super::requirements;
 use super::signed_in;
 use crate::events;
 use crate::partner_http::validate_outbound_url;
@@ -64,8 +73,12 @@ const LINK_CODES_PER_HOUR: u64 = 20;
 const WEBHOOK_TESTS: u64 = 10;
 const WEBHOOK_TEST_WINDOW: Duration = Duration::minutes(10);
 
-/// How many calls, and how many confirmations, an App's owner can see.
+/// How many calls, confirmations and actions of an App its owner can see, of
+/// each.
 const LISTED: u8 = 50;
+
+/// How many of an owner's actions are read to find those that an App confirms.
+const ACTIONS_READ: u64 = 200;
 
 /// The longest slug, as the table limits it.
 const SLUG_LENGTH: usize = 64;
@@ -496,6 +509,66 @@ pub async fn list_app_deliveries(
 			last_status_code: r.last_status_code,
 			failure: r.failure,
 			created_at_unix: Some(r.created_at.timestamp()),
+		})
+		.collect())
+}
+
+/// Lists the newest of the owner's actions that this App confirms, also once
+/// it's revoked, because the live ones still have to be paused.
+///
+/// Only an action's own requirements name its App, so this reads the owner's
+/// newest [`ACTIONS_READ`] actions. An older one isn't found.
+pub async fn list_app_actions(
+	cx: &rpc::QueryCx,
+	app_id: String,
+) -> rpc::Result<Vec<VerilyAppAction>> {
+	let app = readable_app(cx, &app_id).await?;
+	let private = name(&ActionDefinitionStatus::Private);
+	let actions = ActionRow::query()
+		.filter(|r| r.creator_id.eq(app.owner_id.uuid()) & r.status.ne(private))
+		.order_by(|r| r.created_at.desc())
+		.order_by(|r| r.id.desc())
+		.limit(ACTIONS_READ)
+		.all(cx.db())
+		.await
+		.map_err(db)?;
+	let mut bound = Vec::new();
+	for action in actions {
+		let rules = requirements(&action)?;
+		let rule = requirement(&rules).ok();
+		let Some(rule) = rule.filter(|rule| rule.app_id == Some(app.id.uuid())) else {
+			continue;
+		};
+		let mode = if rule.app_verification_mode == Some(AppVerificationMode::Pull) {
+			ConfirmationMode::Pull
+		} else {
+			ConfirmationMode::Push
+		};
+		bound.push((action, mode));
+		if bound.len() == usize::from(LISTED) {
+			break;
+		}
+	}
+	let ids = bound.iter().map(|(action, _)| action.id.to_string());
+	let held = held_targets(cx.db(), "action", ids).await.map_err(db)?;
+	let now = Utc::now();
+	Ok(bound
+		.into_iter()
+		.map(|(action, mode)| {
+			let id = action.id.to_string();
+			let availability = if held.contains(&id) {
+				ActionAvailability::Held
+			} else {
+				availability(&action, now)
+			};
+			VerilyAppAction {
+				id,
+				action_key: action.action_key,
+				title: action.title,
+				availability,
+				opens_at_unix: action.opens_at.map(|opens| opens.timestamp()),
+				mode,
+			}
 		})
 		.collect())
 }

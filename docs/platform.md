@@ -146,8 +146,9 @@ Content-Type: application/json
   Pausing doesn't, and neither does putting a paused action live again in the
   app. Repeating a publish whose answer was lost, with the same
   `expectedRevision`, returns the live action.
-- `GET /api/v1/actions/<id>` returns the same shape and changes nothing.
-  `status` is `draft`, `active`, `paused`, or `completed`.
+- `GET /api/v1/actions/<id>` returns the same shape and changes nothing, also
+  for an action made in the app that names this App. `status` is `draft`,
+  `active`, `paused`, or `completed`.
 - `GET /api/v1/actions?actionKey=<key>` finds an action by the App's own key for
   it, so an App that lost the answer to its first request can get the `id` back.
   The response is `{"actions":[…]}`. The list holds that one action, with the
@@ -229,6 +230,13 @@ Content-Type: application/json
 {"eventId":"evt_123","action":"daily-situps","subject":"vls_ABCDEFGHIJKLMNOPQRSTUV","occurredAt":"2026-10-12T08:30:00Z"}
 ```
 
+`action` is the action's key: its `actionKey`, or for an action made in the app,
+the key on the App's page under **Actions this App confirms**. That list has up
+to 50 of the creator's newest 200 actions.
+
+`occurredAt` is an RFC 3339 time with an offset or `Z`, and at most six digits
+after the second. With more, it answers 422 `invalid_field`.
+
 The participant must have linked the App and started the action in Verily before
 `occurredAt`. The App's own creator can't be confirmed. A new event answers 202
 `{"status":"accepted","eventId","attemptStatus"}`, and sending it again answers
@@ -260,7 +268,8 @@ retries the same event. A rejection receipt keeps the decision and a fingerprint
 of those fields, never the event body.
 
 The App's page lists the newest 50 decisions under **Confirmations**, each with
-its code and the reason in plain words.
+the reason in plain words and its code. Refusals stored before there were codes
+have none.
 
 An optional `"attempt": "<attempt id>"` answers a pull check that is waiting on
 `pending` (below). A pull requirement accepts a push only in that form: a push

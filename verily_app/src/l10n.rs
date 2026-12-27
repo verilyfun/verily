@@ -1207,6 +1207,34 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Confirming…`
 	fn approve_working(&self) -> &'static str;
+	/// Accessible label of the button Copy key of one action. It starts with that button's words.
+	///
+	/// `Copy key for “{title}”`
+	fn apps_action_key_copy(&self, title: &str) -> String;
+	/// Accessible label of the key of one action.
+	///
+	/// `Key for “{title}”`
+	fn apps_action_key_label(&self, title: &str) -> String;
+	/// Explains the list of actions that an App confirms. The list is limited, so it never claims to be complete.
+	///
+	/// `The newest ones, each with the key that your server names it by.`
+	fn apps_actions_body(&self) -> &'static str;
+	/// Shown when none of a creator's recent actions names the App. proof is what the editor calls an App's confirmation.
+	///
+	/// `None of your recent actions uses this App. Post one, tick “{proof}” as its proof and choose this App.`
+	fn apps_actions_empty(&self, proof: &str) -> String;
+	/// Heading of the list of a creator's own actions that an App confirms.
+	///
+	/// `Actions this App confirms`
+	fn apps_actions_heading(&self) -> &'static str;
+	/// Shown when none of a creator's recent actions names a revoked App.
+	///
+	/// `None of your recent actions uses this App.`
+	fn apps_actions_none(&self) -> &'static str;
+	/// Explains the list of actions that a revoked App confirmed.
+	///
+	/// `Nobody can start an action that a revoked App confirms. Pause the live ones in Create.`
+	fn apps_actions_revoked(&self) -> &'static str;
 	/// How many of an App's keys still work.
 	///
 	/// `{count, plural, =0{No active keys} =1{1 active key} other{{count} active keys}}`
@@ -1215,10 +1243,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Back to your Apps`
 	fn apps_back_to_apps(&self) -> &'static str;
-	/// How many actions an App confirms.
-	///
-	/// `{count, plural, =0{No actions use it yet} =1{1 action uses it} other{{count} actions use it}}`
-	fn apps_bound_actions(&self, count: i64) -> String;
 	/// Confirmation outcome: Verily counted it.
 	///
 	/// `Accepted`
@@ -1415,14 +1439,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Test call`
 	fn apps_event_test(&self) -> &'static str;
-	/// Explains the example confirmation request.
+	/// Says what Verily answers to the example request when it worked.
 	///
-	/// `When someone does the action in your App, send this from your server. The subject is the link code the participant copies from the action in Verily.`
-	fn apps_guide_body(&self) -> &'static str;
-	/// Shown after the example request was copied.
+	/// `If it worked, Verily answers HTTP 202 with “accepted”. You'll find it under “Confirmations” too.`
+	fn apps_guide_answer(&self) -> &'static str;
+	/// Explains when an App sends a confirmation. mode is what the editor calls an App that tells Verily.
 	///
-	/// `Example copied`
-	fn apps_guide_copied(&self) -> &'static str;
+	/// `When someone does an action set to “{mode}”, your server sends one request.`
+	fn apps_guide_body(&self, mode: &str) -> String;
 	/// Button that copies the example request.
 	///
 	/// `Copy example`
@@ -1431,10 +1455,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Send a confirmation`
 	fn apps_guide_heading(&self) -> &'static str;
-	/// Explains the responses to a confirmation.
+	/// Button that shows the example request.
 	///
-	/// `Verily answers accepted, duplicate, or rejected with a reason. Sending the same eventId again is safe.`
-	fn apps_guide_responses(&self) -> &'static str;
+	/// `Show an example`
+	fn apps_guide_show(&self) -> &'static str;
+	/// Explains the values of the example request. show is the button that shows a participant's code.
+	///
+	/// `Fill in the values at the top. The subject says who did it: it's the code people copy with “{show}”, or what /api/v1/links/exchange answers if they link through your App. They have to start the action first, and it can't be you.`
+	fn apps_guide_values(&self, show: &str) -> String;
 	/// Explains what a Verily App is and how participants see it.
 	///
 	/// `Participants see that your app confirmed the action. Verily doesn't check the action itself.`
@@ -7637,6 +7665,29 @@ impl Messages for En {
 	fn approve_working(&self) -> &'static str {
 		"Confirming…"
 	}
+	fn apps_action_key_copy(&self, title: &str) -> String {
+		format!("Copy key for “{title}”")
+	}
+	fn apps_action_key_label(&self, title: &str) -> String {
+		format!("Key for “{title}”")
+	}
+	fn apps_actions_body(&self) -> &'static str {
+		"The newest ones, each with the key that your server names it by."
+	}
+	fn apps_actions_empty(&self, proof: &str) -> String {
+		format!(
+			"None of your recent actions uses this App. Post one, tick “{proof}” as its proof and choose this App."
+		)
+	}
+	fn apps_actions_heading(&self) -> &'static str {
+		"Actions this App confirms"
+	}
+	fn apps_actions_none(&self) -> &'static str {
+		"None of your recent actions uses this App."
+	}
+	fn apps_actions_revoked(&self) -> &'static str {
+		"Nobody can start an action that a revoked App confirms. Pause the live ones in Create."
+	}
 	fn apps_active_keys(&self, count: i64) -> String {
 		if count == 0 {
 			"No active keys".to_owned()
@@ -7648,15 +7699,6 @@ impl Messages for En {
 	}
 	fn apps_back_to_apps(&self) -> &'static str {
 		"Back to your Apps"
-	}
-	fn apps_bound_actions(&self, count: i64) -> String {
-		if count == 0 {
-			"No actions use it yet".to_owned()
-		} else if count == 1 {
-			"1 action uses it".to_owned()
-		} else {
-			format!("{count} actions use it")
-		}
 	}
 	fn apps_confirmation_accepted(&self) -> &'static str {
 		"Accepted"
@@ -7805,11 +7847,11 @@ impl Messages for En {
 	fn apps_event_test(&self) -> &'static str {
 		"Test call"
 	}
-	fn apps_guide_body(&self) -> &'static str {
-		"When someone does the action in your App, send this from your server. The subject is the link code the participant copies from the action in Verily."
+	fn apps_guide_answer(&self) -> &'static str {
+		"If it worked, Verily answers HTTP 202 with “accepted”. You'll find it under “Confirmations” too."
 	}
-	fn apps_guide_copied(&self) -> &'static str {
-		"Example copied"
+	fn apps_guide_body(&self, mode: &str) -> String {
+		format!("When someone does an action set to “{mode}”, your server sends one request.")
 	}
 	fn apps_guide_copy(&self) -> &'static str {
 		"Copy example"
@@ -7817,8 +7859,13 @@ impl Messages for En {
 	fn apps_guide_heading(&self) -> &'static str {
 		"Send a confirmation"
 	}
-	fn apps_guide_responses(&self) -> &'static str {
-		"Verily answers accepted, duplicate, or rejected with a reason. Sending the same eventId again is safe."
+	fn apps_guide_show(&self) -> &'static str {
+		"Show an example"
+	}
+	fn apps_guide_values(&self, show: &str) -> String {
+		format!(
+			"Fill in the values at the top. The subject says who did it: it's the code people copy with “{show}”, or what /api/v1/links/exchange answers if they link through your App. They have to start the action first, and it can't be you."
+		)
 	}
 	fn apps_intro_body(&self) -> &'static str {
 		"Participants see that your app confirmed the action. Verily doesn't check the action itself."

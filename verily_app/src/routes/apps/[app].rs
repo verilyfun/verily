@@ -39,11 +39,15 @@ use crate::availability;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
+use crate::model::ActionAvailability;
+use crate::model::ConfirmationMode;
+use crate::model::VerilyAppAction;
 use crate::model::VerilyAppConfirmation;
 use crate::model::VerilyAppDeliveryRow;
 use crate::model::VerilyAppKey;
 use crate::model::VerilyAppRow;
 use crate::ops::AddAppRedirectUri;
+use crate::ops::ListAppActions;
 use crate::ops::ListAppConfirmations;
 use crate::ops::ListAppDeliveries;
 use crate::ops::ListMyApps;
@@ -55,6 +59,7 @@ use crate::ops::SendWebhookTest;
 use crate::ops::UpdateApp;
 use crate::routes::Navigation;
 use crate::routes::Route;
+use crate::routes::approve::request::page_origin;
 use crate::state::remember;
 use crate::theme;
 
@@ -223,9 +228,13 @@ fn detail(app: &VerilyAppRow) -> Element {
 			}
 		});
 	};
+	let actions = actions(app.id.clone());
 	View()
 		.class(theme::STACK)
 		.child(controls(app, panel, redirect, submit))
+		.child(action_list(app.active, actions))
+		// A revoked App can't send anything.
+		.children(app.active.then(|| example(actions)).flatten())
 		// Every App that confirms people sends these, and only some have a webhook.
 		// A test already says its result beside its button.
 		.child(confirmations(app.id.clone()))
@@ -572,6 +581,115 @@ fn redirects(
 	)
 }
 
+/// The owner's newest actions that this App confirms.
+fn actions(app_id: String) -> QueryHandle<Vec<VerilyAppAction>, FnError> {
+	let args = Args::new(ListAppActions { app_id });
+	// The owner posts or pauses one elsewhere and comes back here for its key.
+	let options = QueryObserverOptions::new().with_stale_time(Duration::ZERO);
+	use_query_with(
+		query_scope::<ListAppActions>(),
+		move || args.clone(),
+		options,
+	)
+}
+
+fn action_list(active: bool, rows: QueryHandle<Vec<VerilyAppAction>, FnError>) -> Element {
+	let l10n = use_l10n();
+	let (about, empty) = if active {
+		(
+			l10n.apps_actions_body(),
+			l10n.apps_actions_empty(l10n.do_proof_app()),
+		)
+	} else {
+		(
+			l10n.apps_actions_revoked(),
+			l10n.apps_actions_none().to_owned(),
+		)
+	};
+	Log {
+		heading: l10n.apps_actions_heading(),
+		about: &[about],
+		loading: l10n.hub_loading(),
+		failed: l10n.hub_load_failed_title(),
+		empty,
+		seed: 789,
+	}
+	.show(rows, |row| row.id.clone(), ActionCard)
+}
+
+/// How the App's server confirms someone, as a request that runs as it is. A
+/// phone build without a server has no address for it.
+fn example(rows: QueryHandle<Vec<VerilyAppAction>, FnError>) -> Option<Element> {
+	let l10n = use_l10n();
+	let origin = page_origin()?;
+	let open = remember("app_detail.example", || false);
+	let body = section(l10n.apps_guide_heading(), 791).child(chrome::Muted(
+		l10n.apps_guide_body(l10n.editor_app_mode_push()),
+	));
+	if !open.get() {
+		return Some(body.child(chrome::Quiet(
+			l10n.apps_guide_show(),
+			move || open.set(true),
+			false,
+			793,
+		)));
+	}
+	let code = move || {
+		let rows = rows.data().unwrap_or_default();
+		copyable_code(
+			request(&origin, example_key(&rows).unwrap_or("your-action-key")),
+			l10n.apps_guide_heading(),
+			l10n.apps_guide_copy(),
+			795,
+		)
+	};
+	Some(
+		body.child(chrome::Body(
+			l10n.apps_guide_values(l10n.action_link_code_show()),
+		))
+		.child(Show(|| true, code))
+		.child(chrome::Body(l10n.apps_guide_answer())),
+	)
+}
+
+/// The newest action that the App itself can confirm someone for. One that
+/// nobody can do now is only better than none, and one that is over comes last.
+fn example_key(rows: &[VerilyAppAction]) -> Option<&str> {
+	use ActionAvailability::{Draft, NotYetOpen, Open, Paused};
+
+	rows.iter()
+		.filter(|row| row.mode == ConfirmationMode::Push)
+		.min_by_key(|row| match row.availability {
+			Open => 0,
+			Draft | NotYetOpen | Paused => 1,
+			_ => 2,
+		})
+		.map(|row| row.action_key.as_str())
+}
+
+/// The documented confirmation, for `bash` and `zsh`. A key has only letters,
+/// digits and hyphens, so it needs no escaping. Verily answers an event's id
+/// only once, so each run makes a new one, also within the same second.
+fn request(origin: &str, action_key: &str) -> String {
+	format!(
+		r#"VERILY_APP_KEY='your-app-key'
+VERILY_SUBJECT='their-subject'
+VERILY_ACTION='{action_key}'
+curl --include '{origin}/api/v1/confirmations' \
+  --header "Authorization: Bearer $VERILY_APP_KEY" \
+  --header "Verily-Timestamp: $(date +%s)" \
+  --header 'Content-Type: application/json' \
+  --data @- <<EOF
+{{
+  "eventId": "test-$(date +%s)-$RANDOM",
+  "action": "$VERILY_ACTION",
+  "subject": "$VERILY_SUBJECT",
+  "occurredAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}}
+EOF"#
+	)
+}
+
 fn confirmations(app_id: String) -> Element {
 	let l10n = use_l10n();
 	let args = Args::new(ListAppConfirmations { app_id });
@@ -590,7 +708,7 @@ fn confirmations(app_id: String) -> Element {
 		],
 		loading: l10n.apps_confirmations_loading(),
 		failed: l10n.apps_confirmations_failed(),
-		empty: l10n.apps_confirmations_empty(),
+		empty: l10n.apps_confirmations_empty().to_owned(),
 		seed: 787,
 	}
 	.show(rows, |row| row.id.clone(), ConfirmationCard)
@@ -606,19 +724,32 @@ fn deliveries(app_id: String) -> Element {
 		about: &[l10n.apps_deliveries_body()],
 		loading: l10n.apps_deliveries_loading(),
 		failed: l10n.apps_deliveries_failed(),
-		empty: l10n.apps_deliveries_empty(),
+		empty: l10n.apps_deliveries_empty().to_owned(),
 		seed: 775,
 	}
 	.show(rows, |row| row.id.clone(), DeliveryCard)
 }
 
-/// The words of a list of what went between the App and Verily.
+/// A part of the page below its cards.
+fn section(heading: &'static str, seed: i64) -> Element {
+	View()
+		.class(theme::STACK)
+		.child(WiredDivider::builder().seed(seed).theme(theme::PEN).build())
+		.child(
+			View()
+				.class("flex flex-col gap-1")
+				.child(chrome::Title(heading))
+				.child(sketches::underline(112.0, seed + 2, verily_ink::INK_TONE)),
+		)
+}
+
+/// The words of one of the page's lists.
 struct Log<'a> {
 	heading: &'static str,
 	about: &'a [&'static str],
 	loading: &'static str,
 	failed: &'static str,
-	empty: &'static str,
+	empty: String,
 	seed: i64,
 }
 
@@ -638,15 +769,7 @@ impl Log<'_> {
 			empty,
 			seed,
 		} = self;
-		View()
-			.class(theme::STACK)
-			.child(WiredDivider::builder().seed(seed).theme(theme::PEN).build())
-			.child(
-				View()
-					.class("flex flex-col gap-1")
-					.child(chrome::Title(heading))
-					.child(sketches::underline(112.0, seed + 2, verily_ink::INK_TONE)),
-			)
+		section(heading, seed)
 			.children(about.iter().copied().map(chrome::Muted))
 			.child(
 				View()
@@ -665,7 +788,7 @@ impl Log<'_> {
 					))
 					.child(Show(
 						move || rows.data().is_some_and(|rows| rows.is_empty()),
-						move || chrome::Muted(empty),
+						move || chrome::Muted(empty.clone()),
 					))
 					.child(
 						For(move || rows.data().unwrap_or_default(), id, card).class(theme::STACK),
@@ -897,6 +1020,57 @@ fn ConfirmationCard(row: VerilyAppConfirmation) -> Element {
 		.children(code.map(|code| chrome::Muted(l10n.apps_confirmation_code(code))))
 }
 
+/// Where an action stands, in the words of its own page and of Create.
+fn standing(row: &VerilyAppAction, l10n: L10n) -> String {
+	match row.availability {
+		ActionAvailability::Draft => l10n.hub_status_draft(),
+		ActionAvailability::Open => l10n.hub_status_live(),
+		ActionAvailability::Paused => l10n.hub_status_paused(),
+		ActionAvailability::Full => l10n.attempt_status_capacity_reached(),
+		ActionAvailability::Closed | ActionAvailability::Completed => {
+			l10n.editor_status_completed()
+		}
+		ActionAvailability::Held => l10n.action_creator_held(),
+		ActionAvailability::NotYetOpen => {
+			return match row.opens_at_unix.and_then(|at| moment(at, l10n)) {
+				Some(date) => l10n.action_opens_at(&date),
+				None => l10n.action_start_unavailable().to_owned(),
+			};
+		}
+		ActionAvailability::AppUnavailable => l10n.action_start_unavailable(),
+	}
+	.to_owned()
+}
+
+#[component]
+fn ActionCard(row: VerilyAppAction) -> Element {
+	let l10n = use_l10n();
+	let seed = chrome::seed_for(&row.id);
+	let how = match row.mode {
+		ConfirmationMode::Push => l10n.editor_app_mode_push(),
+		ConfirmationMode::Pull => l10n.editor_app_mode_pull(),
+	};
+	let label = l10n.apps_action_key_label(&row.title);
+	let copy = l10n.apps_action_key_copy(&row.title);
+	View()
+		.class("flex flex-col gap-2")
+		.child(WiredDivider::builder().seed(seed).theme(theme::PEN).build())
+		.child(chrome::Label(row.title.clone()))
+		.child(
+			View()
+				.class("flex-row flex-wrap items-center gap-x-3")
+				.child(chrome::Body(standing(&row, l10n)))
+				.child(chrome::Muted(how)),
+		)
+		.child(selectable_code(row.action_key.clone(), &label))
+		.child(chrome::CopyButton(
+			row.action_key,
+			l10n.apps_key_copy(),
+			Some(copy),
+			seed,
+		))
+}
+
 fn moment(unix: i64, l10n: L10n) -> Option<String> {
 	let at = Timestamp::from_timestamp(unix, 0)?;
 	Some(availability::date(at, availability::now(), &l10n))
@@ -909,11 +1083,14 @@ mod tests {
 	use std::sync::Mutex;
 
 	use leptoskit::query::QueryClient;
+	use leptoskit::query::QueryFilter;
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::Finder;
 
 	use super::*;
-	use crate::partner_test::{ButtonState, Visit, button, credential_count, tester};
+	use crate::partner_test::{
+		ButtonState, Visit, button, copied, credential_count, serve_from, tester,
+	};
 
 	fn app(active: bool) -> VerilyAppRow {
 		VerilyAppRow {
@@ -1622,6 +1799,7 @@ mod tests {
 	#[test]
 	fn the_page_lists_confirmations_before_calls_even_of_a_revoked_app() {
 		for active in [true, false] {
+			serve_from("https://verily.example");
 			let mut page = page(None, true, active);
 			assert_eq!(page.shows("Confirmations"), 1);
 			assert_eq!(page.shows(UNLISTED), 1);
@@ -1634,16 +1812,22 @@ mod tests {
 			page.ui.pump();
 			assert_eq!(page.shows(NO_CONFIRMATIONS), 0);
 			let lines = lines(&page.ui);
-			let at = |text: &str| lines.iter().position(|line| line == text).unwrap();
+			let at = |text: &&str| lines.iter().position(|line| line == text).unwrap();
 			let order = [
 				"Keys",
+				ACTIONS,
 				"Confirmations",
 				"Event ID: evt:2",
 				"Event ID: evt:1",
 				"Webhook calls",
-			]
-			.map(at);
-			assert!(order.is_sorted(), "{lines:?}");
+			];
+			assert!(order.iter().map(at).is_sorted(), "{lines:?}");
+			// A revoked App can't send anything.
+			assert_eq!(page.shows(EXAMPLE), usize::from(active));
+			if active {
+				let order = ["Return addresses", ACTIONS, EXAMPLE, "Confirmations"];
+				assert!(order.iter().map(at).is_sorted(), "{lines:?}");
+			}
 		}
 	}
 
@@ -1661,11 +1845,277 @@ mod tests {
 		assert_eq!((page.shows(LOADING), page.shows(FAILED)), (0, 1));
 		assert_eq!(page.shows(NO_CONFIRMATIONS), 0);
 
-		page.press(RETRY, 0);
+		let asked_for = |page: &Visit| {
+			let lists = QueryFilter::scope(&query_scope::<ListAppConfirmations>());
+			page.client.fetching_count_matching(lists)
+		};
+		assert_eq!(asked_for(&page), 0);
+		// The list of actions comes first.
+		page.press(RETRY, 1);
+		assert_eq!(asked_for(&page), 1);
 		list_confirmations(&page.client, vec![accepted("evt:1")]);
 		page.ui.pump();
 		assert_eq!(page.shows(FAILED), 0);
 		assert_eq!(page.shows("Event ID: evt:1"), 1);
+	}
+
+	const ACTIONS: &str = "Actions this App confirms";
+	const EXAMPLE: &str = "Send a confirmation";
+	const SHOW: &str = "Show an example";
+	const COPY: &str = "Copy example";
+	const NO_ACTIONS: &str = "None of your recent actions uses this App. Post one, tick “App confirms” as its proof and choose this App.";
+
+	/// An action whose key is its title in small letters.
+	fn action(
+		title: &str,
+		availability: ActionAvailability,
+		mode: ConfirmationMode,
+	) -> VerilyAppAction {
+		VerilyAppAction {
+			id: title.into(),
+			action_key: title.to_lowercase().replace(' ', "-"),
+			title: title.into(),
+			availability,
+			opens_at_unix: None,
+			mode,
+		}
+	}
+
+	fn list_actions(client: &QueryClient, rows: Vec<VerilyAppAction>) {
+		let app_id = "first".into();
+		client.set_query_data(
+			&query_scope::<ListAppActions>(),
+			ListAppActions { app_id }.into(),
+			rows,
+		);
+	}
+
+	/// The page of an App that confirms these actions.
+	fn page_with(rows: Vec<VerilyAppAction>, active: bool) -> Visit {
+		serve_from("https://verily.example");
+		let mut page = page(None, true, active);
+		// Only what is on the screen can be pressed.
+		page.ui.resize(390.0, 9000.0).unwrap();
+		list_actions(&page.client, rows);
+		page.ui.pump();
+		page
+	}
+
+	/// What the button with this name copies.
+	fn copy(page: &mut Visit, name: &str) -> String {
+		page.press(name, 0);
+		page.answer();
+		// A unit test has no server, so what the page asks for again fails.
+		list_apps(&page.client);
+		page.ui.pump();
+		copied().unwrap()
+	}
+
+	/// The action that the copied example names.
+	fn example_names(page: &mut Visit) -> String {
+		let example = copy(page, COPY);
+		let (_, rest) = example.split_once("\nVERILY_ACTION='").unwrap();
+		rest.split_once('\'').unwrap().0.to_owned()
+	}
+
+	#[test]
+	fn each_action_says_where_it_stands_and_copies_its_key() {
+		use ActionAvailability::{
+			AppUnavailable, Closed, Completed, Draft, Full, Held, NotYetOpen, Open, Paused,
+		};
+		use ConfirmationMode::{Pull, Push};
+
+		let mut later = action("Later walk", NotYetOpen, Push);
+		later.opens_at_unix = Some(1_798_318_800);
+		let opens = opens_on(1_798_318_800);
+		let rows = [
+			(later, opens.as_str()),
+			(action("Draft walk", Draft, Push), "Draft"),
+			(action("Live walk", Open, Pull), "Live"),
+			(action("Paused walk", Paused, Push), "Paused"),
+			(action("Closed walk", Closed, Push), "Ended"),
+			(action("Finished walk", Completed, Push), "Ended"),
+			(action("Full walk", Full, Push), "This action is full"),
+			(
+				action("Held walk", Held, Push),
+				"We're reviewing this action for safety, so people can't see it right now.",
+			),
+			(
+				action("Lost walk", AppUnavailable, Push),
+				"This action can't be started right now.",
+			),
+		];
+		let mut page = page_with(rows.iter().map(|(row, _)| row.clone()).collect(), true);
+		let all = lines(&page.ui);
+		let start = all.iter().position(|line| line == "Later walk").unwrap();
+		let end = all.iter().position(|line| line == EXAMPLE).unwrap();
+		// A phone shows a key in a field, where it can be selected.
+		let keys: Vec<_> = rows.iter().map(|(row, _)| &row.action_key).collect();
+		let shown: Vec<_> = all[start..end]
+			.iter()
+			.filter(|line| !keys.contains(line))
+			.map(String::as_str)
+			.collect();
+		let wanted: Vec<_> = rows
+			.iter()
+			.flat_map(|(row, stands)| {
+				let how = match row.mode {
+					Push => "It tells Verily",
+					Pull => "Verily asks it",
+				};
+				[row.title.as_str(), *stands, how, "Copy key"]
+			})
+			.collect();
+		assert_eq!(shown, wanted);
+
+		for (row, _) in &rows {
+			let name = format!("Copy key for “{}”", row.title);
+			assert_eq!(copy(&mut page, &name), row.action_key);
+		}
+	}
+
+	/// "Opens" with the date that the page writes for `unix`.
+	fn opens_on(unix: i64) -> String {
+		let at = Timestamp::from_timestamp(unix, 0).unwrap();
+		let now = Timestamp::from_timestamp(1_798_231_585, 0).unwrap();
+		let l10n = L10n::new(&[]);
+		l10n.action_opens_at(&availability::date(at, now, &l10n))
+	}
+
+	#[test]
+	fn an_app_without_actions_says_how_to_get_one() {
+		let page = page_with(Vec::new(), true);
+		assert_eq!(page.shows(NO_ACTIONS), 1);
+		let page = page_with(Vec::new(), false);
+		assert_eq!(page.shows("None of your recent actions uses this App."), 1);
+	}
+
+	#[test]
+	fn the_actions_of_a_revoked_app_are_there_to_be_paused() {
+		let live = action("Walk", ActionAvailability::Open, ConfirmationMode::Push);
+		let page = page_with(vec![live], false);
+		let pause = "Nobody can start an action that a revoked App confirms. Pause the live ones in Create.";
+		for text in [ACTIONS, pause, "Walk", "Live"] {
+			assert_eq!(page.shows(text), 1, "{text}");
+		}
+		for text in [EXAMPLE, SHOW] {
+			assert_eq!(page.shows(text), 0, "{text}");
+		}
+	}
+
+	#[test]
+	fn the_example_is_the_documented_request_and_holds_no_key() {
+		let walk = action(
+			"Guided walk",
+			ActionAvailability::Open,
+			ConfirmationMode::Push,
+		);
+		let mut page = page_with(vec![walk], true);
+		assert_eq!((page.state(SHOW).len(), page.state(COPY).len()), (1, 0));
+		page.press(SHOW, 0);
+		assert_eq!((page.state(SHOW).len(), page.state(COPY).len()), (0, 1));
+		let example = copy(&mut page, COPY);
+		assert_eq!(
+			example,
+			r#"VERILY_APP_KEY='your-app-key'
+VERILY_SUBJECT='their-subject'
+VERILY_ACTION='guided-walk'
+curl --include 'https://verily.example/api/v1/confirmations' \
+  --header "Authorization: Bearer $VERILY_APP_KEY" \
+  --header "Verily-Timestamp: $(date +%s)" \
+  --header 'Content-Type: application/json' \
+  --data @- <<EOF
+{
+  "eventId": "test-$(date +%s)-$RANDOM",
+  "action": "$VERILY_ACTION",
+  "subject": "$VERILY_SUBJECT",
+  "occurredAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+EOF"#
+		);
+		// This App's keys start like this.
+		assert!(app(true).key_prefix.starts_with("vly_"));
+		assert!(!example.contains("vly_"));
+	}
+
+	#[test]
+	fn the_example_names_the_newest_action_that_its_server_can_confirm() {
+		use ActionAvailability::{Closed, Draft, Full, Held, Open, Paused};
+		use ConfirmationMode::{Pull, Push};
+
+		for (rows, named) in [
+			(vec![], "your-action-key"),
+			(vec![action("Asked", Open, Pull)], "your-action-key"),
+			(
+				vec![
+					action("Asked", Open, Pull),
+					action("Draft", Draft, Push),
+					action("New", Open, Push),
+					action("Old", Open, Push),
+				],
+				"new",
+			),
+			(
+				vec![
+					action("Full", Full, Push),
+					action("Held", Held, Push),
+					action("Paused", Paused, Push),
+					action("Draft", Draft, Push),
+				],
+				"paused",
+			),
+			(
+				vec![action("Full", Full, Push), action("Closed", Closed, Push)],
+				"full",
+			),
+		] {
+			let mut page = page_with(rows.clone(), true);
+			page.press(SHOW, 0);
+			assert_eq!(example_names(&mut page), named, "{rows:?}");
+		}
+	}
+
+	#[test]
+	fn a_changed_list_changes_the_page_and_the_open_example() {
+		use ActionAvailability::{Open, Paused};
+		use ConfirmationMode::Push;
+
+		let old = action("Old", Open, Push);
+		let mut page = page_with(vec![action("New", Open, Push), old.clone()], true);
+		page.press(SHOW, 0);
+		assert_eq!(example_names(&mut page), "new");
+		assert_eq!((page.shows("Live"), page.shows("Paused")), (2, 0));
+		list_actions(&page.client, vec![action("New", Paused, Push), old]);
+		page.ui.pump();
+		assert_eq!(example_names(&mut page), "old");
+		assert_eq!((page.shows("Live"), page.shows("Paused")), (1, 1));
+	}
+
+	#[test]
+	fn actions_that_do_not_load_can_be_asked_for_again() {
+		const FAILED: &str = "We couldn't load your actions";
+		serve_from("https://verily.example");
+		let mut page = page(None, true, true);
+		assert_eq!(page.shows("Loading your actions…"), 1);
+		// A unit test has no server, so every list on the page fails.
+		wait(&mut page.ui, 60);
+		list_apps(&page.client);
+		page.ui.pump();
+		assert_eq!((page.shows(FAILED), page.shows(NO_ACTIONS)), (1, 0));
+		page.press(SHOW, 0);
+		assert_eq!(example_names(&mut page), "your-action-key");
+
+		page.press("Try again", 0);
+		let walk = action("Walk", ActionAvailability::Open, ConfirmationMode::Push);
+		list_actions(&page.client, vec![walk]);
+		page.ui.pump();
+		assert_eq!((page.shows(FAILED), page.shows("Walk")), (0, 1));
+	}
+
+	#[test]
+	fn a_build_without_a_server_has_no_example() {
+		let page = page(None, true, true);
+		assert_eq!((page.shows(ACTIONS), page.shows(EXAMPLE)), (1, 0));
 	}
 
 	#[test]
