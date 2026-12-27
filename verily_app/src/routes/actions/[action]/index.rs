@@ -1211,7 +1211,12 @@ mod tests {
 
 	#[test]
 	fn a_held_action_shows_its_creator_the_decision() {
-		for held in [true, false] {
+		const HOLD: &str = "We put this on hold for safety.";
+		for (held, status, decision) in [
+			(true, "held", HOLD),
+			(true, "removed", "We removed this for safety."),
+			(false, "held", HOLD),
+		] {
 			let mut item = action();
 			item.viewer_is_creator = true;
 			item.availability = Some(if held {
@@ -1228,7 +1233,7 @@ mod tests {
 						target_kind: "action".into(),
 						target_id: "river".into(),
 						reason: "privacy".into(),
-						status: "held".into(),
+						status: status.into(),
 						notes: None,
 						held: true,
 						can_appeal: true,
@@ -1239,11 +1244,15 @@ mod tests {
 			});
 			ui.resize(390.0, 1600.0).unwrap();
 			ui.pump();
-			for text in ["We put this on hold for safety.", "Reported for: Privacy"] {
+			for text in [
+				"We've hidden this action for safety, so nobody can start it.",
+				decision,
+				"Reported for: Privacy",
+			] {
 				assert_eq!(
 					ui.find_all(&Finder::text(text)).len(),
 					usize::from(held),
-					"{text}"
+					"{status} {text}"
 				);
 			}
 		}
@@ -1355,7 +1364,7 @@ mod tests {
 				ActionAvailability::Held,
 				true,
 				None,
-				"We're reviewing this action for safety, so people can't see it right now.",
+				"We've hidden this action for safety, so nobody can start it.",
 			),
 			(
 				ActionAvailability::AppUnavailable,

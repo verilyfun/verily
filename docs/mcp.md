@@ -135,7 +135,7 @@ For your own actions, `state` says where each one stands:
 | `closed`              | Its closing date has passed. It can't open again            |
 | `full`                | It has every completion it takes. It can't open again       |
 | `completed`           | It's finished                                               |
-| `held`                | Verily is reviewing it for safety, so only you can see it   |
+| `held`                | Hidden for safety. Only you see it, and its page says why   |
 
 An action that an App confirms can be `live` while the App is turned off.
 

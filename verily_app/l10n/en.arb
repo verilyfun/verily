@@ -1245,9 +1245,9 @@
   "@editorNotPublished": {
     "description": "Shown when pausing or resuming fails because the action is a draft or has finished."
   },
-  "editorSafetyHold": "We're reviewing this action for safety, so it can't go live right now.",
+  "editorSafetyHold": "We've hidden this action for safety, so it can't go live. Its page says why.",
   "@editorSafetyHold": {
-    "description": "Shown when publishing or resuming is refused while a person reviews the action."
+    "description": "Shown when publishing or resuming is refused for safety, during a review or for good. The action's page shows safetyState."
   },
   "editorSave": "Save draft",
   "@editorSave": {
@@ -1460,6 +1460,10 @@
   "hubStatusPaused": "Paused",
   "@hubStatusPaused": {
     "description": "Action status: no new attempts until published again."
+  },
+  "hubStatusHeld": "We've hidden this action for safety. Its page says why.",
+  "@hubStatusHeld": {
+    "description": "Action status: hidden for safety, during a review or for good. safetyState on the action's page says which."
   },
   "hubVerifiedCount": "{count, plural, =0{No verified completions yet} =1{1 verified completion} other{{count} verified completions}}",
   "@hubVerifiedCount": {
@@ -2901,9 +2905,9 @@
   "@actionCreatorCompleted": {
     "description": "Why nobody can start a finished action, shown to everyone beside Start."
   },
-  "actionCreatorHeld": "We're reviewing this action for safety, so people can't see it right now.",
+  "actionCreatorHeld": "We've hidden this action for safety, so nobody can start it.",
   "@actionCreatorHeld": {
-    "description": "Tells the creator beside Start that a safety review hides their action. Never says who reported it or why."
+    "description": "Tells the creator beside Start that their action is hidden for safety, during a review or for good. safetyState on the same page says which."
   },
   "actionUptakeNobody": "Nobody else has started this yet. When someone does, you'll see it here.",
   "@actionUptakeNobody": {
@@ -7687,9 +7691,9 @@
   "@appsTestLimit": {
     "description": "An App gets no more test events for now."
   },
-  "appsTestHeld": "We're reviewing this App for safety, so it gets no calls right now.",
+  "appsTestHeld": "We've stopped this App for safety, so it gets no calls. To see why, open your appeals under Create.",
   "@appsTestHeld": {
-    "description": "An App on a safety hold can't get a test event."
+    "description": "An App that is stopped for safety, during a review or for good, can't get a test event. The page behind hubAppealsOpen shows safetyState."
   },
   "appsWebhookOptional": "Optional. You can add it later.",
   "@appsWebhookOptional": {

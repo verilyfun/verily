@@ -496,8 +496,7 @@ mod tests {
 		use ActionAvailability::{
 			AppUnavailable, Closed, Completed, Draft, Full, Held, NotYetOpen, Open, Paused,
 		};
-		const HELD: &str =
-			"We're reviewing this action for safety, so people can't see it right now.";
+		const HELD: &str = "We've hidden this action for safety. Its page says why.";
 		const PAUSE: &[&str] = &["Pause"];
 		const PUBLISH: &[&str] = &["Publish"];
 

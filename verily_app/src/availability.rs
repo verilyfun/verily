@@ -101,7 +101,7 @@ pub(crate) fn standing(
 		ActionAvailability::Closed | ActionAvailability::Completed => {
 			l10n.editor_status_completed()
 		}
-		ActionAvailability::Held => l10n.action_creator_held(),
+		ActionAvailability::Held => l10n.hub_status_held(),
 		ActionAvailability::NotYetOpen => {
 			let opens = opens_at_unix.and_then(|at| Timestamp::from_timestamp(at, 0));
 			return match opens {
@@ -315,7 +315,7 @@ mod tests {
 			(ActionAvailability::Completed, Some("It's finished."), &[]),
 			(
 				ActionAvailability::Held,
-				Some("We're reviewing this action for safety, so people can't see it right now."),
+				Some("We've hidden this action for safety, so nobody can start it."),
 				&[
 					"Opens 26 December, 09:00 UTC",
 					"Closes 28 December, 18:30 UTC",
@@ -360,7 +360,7 @@ mod tests {
 			),
 			(
 				ActionAvailability::Held,
-				"We're reviewing this action for safety, so people can't see it right now.",
+				"We've hidden this action for safety, so nobody can start it.",
 			),
 		] {
 			let mut action = item(state);

@@ -30,7 +30,8 @@ example that takes an App from registration to confirming people, see
 | Status         | Active or revoked; revoking is for good                                            |
 
 An App's keys, links, requests, and events also stop when its owner's account
-is closed or disabled, and while Verily staff hold the App for a safety review.
+is closed or disabled, and while Verily has stopped the App for safety, during a
+review or for good.
 
 An App belongs to one creator account. Everything it does is attributed to
 that creator, including rewards it attaches to actions.
@@ -165,8 +166,8 @@ Content-Type: application/json
   its reward does.
 - Codes: 401 `invalid_credentials`; 404 `not_found` for an action that is not
   this App's; 409 `action_key_taken`, `revision_conflict`, `not_live`,
-  `revision_completed`, or `invalid_state` (publishing an action held for
-  safety review, or posting the key of a published action); 422
+  `revision_completed`, or `invalid_state` (publishing an action that Verily has
+  hidden for safety, or posting the key of a published action); 422
   `invalid_request`, `unsafe_text`, `app_unavailable`, `reward_not_funded`,
   `reward_ended`, or `reward_terms_locked` (updating a draft whose reward
   funding has started: if no money was locked, it unlocks by itself after a

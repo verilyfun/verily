@@ -129,8 +129,8 @@ ended, only the person can publish the draft, without a reward, in Verily.
 - `propose_pause` stops new attempts and can resume them.
 - `state` in `list_my_actions` and `get_my_action` says where an action stands. People can start \
 it only while it is `live`. One that is `closed`, `full` or `completed` never opens again, so \
-offer a new action instead. One that is `held` is being reviewed by Verily for safety. You can't \
-speed that up.
+offer a new action instead. One that is `held` is hidden for safety, during a review or for good. \
+Its page in Verily tells the person why, and whether they can appeal. You can't do that for them.
 - A request that is `outdated` means the action changed, or its reward ended, after you read it. \
 Read it again.
 - Up to 5 requests can wait at once. Take back what is no longer wanted with \

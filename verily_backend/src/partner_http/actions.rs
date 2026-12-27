@@ -874,7 +874,7 @@ impl Target {
 			return Err(refused(
 				StatusCode::CONFLICT,
 				"invalid_state",
-				"This action is held for a safety review and cannot go live.",
+				"Verily has hidden this action for safety, so it cannot go live. Its page in Verily tells its creator why.",
 			));
 		}
 		if !live {

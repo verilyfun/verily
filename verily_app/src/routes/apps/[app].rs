@@ -1520,7 +1520,7 @@ mod tests {
 			),
 			(
 				"safetyHold",
-				"We're reviewing this App for safety, so it gets no calls right now.",
+				"We've stopped this App for safety, so it gets no calls. To see why, open your appeals under Create.",
 			),
 			(
 				"webhooksUnavailable",
@@ -1917,7 +1917,7 @@ mod tests {
 			(action("Full walk", Full, Push), "This action is full"),
 			(
 				action("Held walk", Held, Push),
-				"We're reviewing this action for safety, so people can't see it right now.",
+				"We've hidden this action for safety. Its page says why.",
 			),
 			(
 				action("Lost walk", AppUnavailable, Push),
