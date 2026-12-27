@@ -21,6 +21,8 @@ use leptoskit::query::MutationHandle;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryData;
 use leptoskit::query::QueryError;
+use leptoskit::query::RefetchOn;
+use leptoskit::query::ScopeLike;
 use leptoskit::query::use_mutation_in;
 use leptoskit::query::use_query_client;
 use leptoskit::reactive::Owner;
@@ -162,6 +164,30 @@ where
 {
 	let client = use_query_client();
 	remember(key, || use_mutation_in(client, scope)).get()
+}
+
+/// Whether a page asks the server about `key` when it's drawn, for someone who
+/// `arrived` then.
+///
+/// An answer that was called out of date stays so when asking again is refused,
+/// and every answer draws the page again. So a page that shows a refusal would
+/// ask without end. It keeps the refusal it got on this visit instead.
+pub(crate) fn ask_when_drawn<S: ScopeLike>(
+	scope: &S,
+	key: &S::Key,
+	arrived: u64,
+	refused: impl Fn(&S::Error) -> bool,
+) -> RefetchOn {
+	let known = use_query_client().get_query_state(scope, key);
+	let kept = known.is_some_and(|known| {
+		known.error.is_some_and(|error| refused(&error))
+			&& known.meta.error_updated_at.is_some_and(|at| at >= arrived)
+	});
+	if kept {
+		RefetchOn::Never
+	} else {
+		RefetchOn::Stale
+	}
 }
 
 #[cfg(test)]
@@ -311,6 +337,31 @@ mod tests {
 		Owner::new().with(|| {
 			let _ = store.signal("shared", || 0_u8);
 			let _ = store.signal("shared", String::new);
+		});
+	}
+
+	#[test]
+	fn a_refusal_is_kept_for_the_visit_that_got_it() {
+		use leptoskit::query::{QueryClient, QueryScope};
+
+		crate::test_runtime::set_clock(5_000);
+		let client = QueryClient::new();
+		let scope = QueryScope::new(|_: u8| std::future::ready(Err::<u8, _>("gone".to_owned())))
+			.with_name("refused")
+			.with_retry(false);
+		client.set_query_data(&scope, 1, 1);
+		Owner::new().with(|| {
+			client.provide();
+			let _shown = leptoskit::query::use_query(scope.clone(), || 1);
+			let ask = |arrived| ask_when_drawn(&scope, &1, arrived, |error| error == "gone");
+			assert_eq!(ask(4_000), RefetchOn::Stale);
+			drop(client.invalidate_query(&scope, &1));
+			crate::test_runtime::settle();
+			assert_eq!(ask(4_000), RefetchOn::Never);
+			// They left and came back later.
+			assert_eq!(ask(6_000), RefetchOn::Stale);
+			let other = ask_when_drawn(&scope, &1, 4_000, |error| error == "busy");
+			assert_eq!(other, RefetchOn::Stale);
 		});
 	}
 }

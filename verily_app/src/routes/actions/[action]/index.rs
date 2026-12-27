@@ -17,16 +17,18 @@ use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryFilter;
+use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::RefetchOptions;
+use leptoskit::query::now_ms;
 use leptoskit::query::try_sleep;
 use leptoskit::query::use_mutation;
 use leptoskit::query::use_query_client;
+use leptoskit::query::use_query_with;
 use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_router::Route;
 use verily_ink::sketches;
 use verily_shared::Timestamp;
@@ -54,6 +56,7 @@ use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::safety;
 use crate::scroll;
+use crate::state::ask_when_drawn;
 use crate::step::Words;
 use crate::theme;
 use crate::theme::Role;
@@ -86,12 +89,17 @@ fn page(
 	let starting = remember_keyed(&read.action_id, || false);
 	let answered = ask_when_due(read.clone());
 	let reward = escrow::CardState::new(&read.action_id);
-	let detail = use_rpc_query(move || read.clone());
+	let actions = query_scope::<GetAction>();
+	let arrived = remember_keyed(&read.action_id, now_ms).get_untracked();
+	let read = Args::new(read);
+	let options = QueryObserverOptions::new()
+		.with_refetch_on_mount(ask_when_drawn(&actions, &read, arrived, is_gone));
+	let detail = use_query_with(actions, move || read.clone(), options);
 	// It was withdrawn, or never was here. The query tries again a few times
 	// before it calls that an error, but the first answer is clear enough.
 	let gone = move || {
 		let error = detail.error().or_else(|| detail.failure_reason());
-		error.is_some_and(|error| error.message() == "notFound")
+		error.is_some_and(|error| is_gone(&error))
 	};
 	let edit = navigation.clone();
 	let navigation = navigation.clone();
@@ -231,6 +239,11 @@ fn page(
 			)
 			.class(theme::PANE),
 		)
+}
+
+/// Whether the server says that there's no such action.
+fn is_gone(error: &FnError) -> bool {
+	error.message() == "notFound"
 }
 
 /// Whether the person has nothing left to do here in this period.
@@ -1925,6 +1938,34 @@ mod tests {
 				assert!(status(&ui).contains(words), "{}", status(&ui));
 			}
 		}
+	}
+
+	#[test]
+	fn a_withdrawn_action_is_not_asked_for_again_with_every_redraw() {
+		crate::test_runtime::set_clock(time(OPENS).timestamp_millis());
+		let asked = Arc::new(AtomicUsize::new(0));
+		let count = asked.clone();
+		let server = QueryScope::new(move |_: Args<GetAction>| {
+			count.fetch_add(1, Ordering::SeqCst);
+			std::future::ready(Err::<ActionDetail, _>(gone()))
+		})
+		.with_name(query_scope::<GetAction>().name());
+		let begin = MutationScope::new(|_: BeginAttempt| {
+			std::future::ready(Err::<AttemptOpened, _>(gone()))
+		});
+		let navigation = Navigation::new(Action {
+			action: "river".into(),
+		});
+		let (mut ui, _) = visit(&navigation, begin, || answer_from(&server, action()));
+		ui.tap(&Finder::aria_role(AriaRole::Button, "Start"))
+			.unwrap();
+		for _ in 0..5 {
+			crate::test_runtime::advance(Duration::from_secs(10));
+			ui.pump();
+		}
+		assert!(ui.find(&Finder::text("This action isn't here")).is_ok());
+		// The query itself tries three times more.
+		assert_eq!(asked.load(Ordering::SeqCst), 4);
 	}
 
 	#[test]
