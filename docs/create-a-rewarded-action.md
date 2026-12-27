@@ -416,6 +416,8 @@ own App confirms it. It's a real completion, so it uses one of your payouts.
 Open **Create**. Under **Your actions**, each published action has one line that
 says how it's going, such as "5 people started, 3 verified completions".
 
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-27/create-list.png" alt="The Create page: a card that says 1 appeal is waiting for your answer, with Open appeals, and below it Climb Arthur's Seat, which is live and has its reward locked in escrow, with 5 people started and 3 verified completions." width="390">
+
 For more, select **View action**. Only you see the numbers under
 **This is your action**:
 
@@ -501,7 +503,7 @@ only while a payout is left and the refund date hasn't passed.
 After you accept, one of Verily's reviewers may still look at the proof before
 it counts.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-26-b/appeal.png" alt="An appeal on Climb Arthur's Seat that is waiting for you: the participant's words, what the photo had to show, the photo itself with low cloud above the rooftops of a city, a Reload proof button, a filled-in Your answer field, and the Accept and Reject buttons." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-27/appeal.png" alt="An appeal on Climb Arthur's Seat that is waiting for you: when it was sent, the participant's words, what the photo had to show, the photo itself with low cloud above the rooftops of a city, a Reload proof button, a filled-in Your answer field, and the Accept and Reject buttons." width="390">
 
 ## 10. Pause it, end it, and what happens to the money
 
@@ -633,7 +635,7 @@ If you add a **Webhook address**, open the App and select **Send a test**. Veril
 calls the saved address at once, and the page says what your server answered or
 why the call failed.
 
-<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-25-b/app-page.png" alt="The page for the App named Walking Club, with its webhook address, a button to revoke its key, a field to add a return address, and two recent webhook calls: one that Verily will try again and one that was delivered, each with its time." width="390">
+<img src="https://f002.backblazeb2.com/file/verily-fun-docs/docs/create-a-rewarded-action/2026-12-27/app-page.png" alt="The top of the page for the App named Walking Club: its name and webhook address with the buttons Save changes, Send a test and Rotate secret, and its key with when it was made, No use recorded, and the buttons Revoke and New key." width="390">
 
 ### Run an action
 
