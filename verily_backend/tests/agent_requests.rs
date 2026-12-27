@@ -852,6 +852,60 @@ async fn a_funded_draft_goes_live_with_its_reward() {
 	assert_eq!(open["reward"], "2.5 USDC");
 }
 
+/// The amount alone would promise a reward that this person can't earn. How often
+/// they won is theirs, so an agent that may only browse isn't told.
+#[tokio::test]
+async fn an_agent_learns_how_often_its_person_won_only_if_it_may_see_their_progress() {
+	let world = World::new().await;
+	let ada = world.person("ada@example.com").await;
+	let mut iphone = world.iphone(&ada).await;
+	let action = rewarded_draft(&world, &ada, &mut iphone).await;
+	let mut pool_id = None;
+	change_pool(&world, &action, |pool| {
+		funded(pool);
+		pool.max_wins_per_account = 2;
+		pool_id = Some(pool.chain_pool_id);
+	})
+	.await;
+	let publish = PublishAction {
+		action_id: action.clone(),
+		revision: 1,
+		with_reward: true,
+	};
+	assert!(world.app(&ada, publish).await.unwrap().is_live());
+
+	let mut agents = Vec::new();
+	for scope in [CATALOGUE, PROGRESS, CREATE] {
+		let client = world.app.register(Some(ALL)).await;
+		let bea = world.connect("bea@example.com", &client, scope).await;
+		agents.push((scope, bea));
+	}
+	for won in 0..=2 {
+		for (scope, bea) in &agents {
+			let arguments = json!({"action_id":action});
+			let open = world.tool(bea, "get_open_action", arguments).await;
+			assert_eq!(open["reward"], "2.5 USDC", "{scope}");
+			let told = match *scope {
+				CATALOGUE => Value::Null,
+				_ => json!({"won":won, "most":2}),
+			};
+			assert_eq!(open["win_limit"], told, "{scope}");
+		}
+		if won < 2 {
+			verily_rewards::store::reserve_payout(
+				&world.app.db.system("plant a win in a test"),
+				&world.app.host.rewards.0,
+				pool_id.unwrap(),
+				uuid::Uuid::new_v4(),
+				agents[0].1.signed_in.account.uuid(),
+				Utc::now(),
+			)
+			.await
+			.unwrap();
+		}
+	}
+}
+
 #[tokio::test]
 async fn an_agent_never_asks_to_publish_a_draft_whose_reward_has_ended() {
 	let world = World::new().await;

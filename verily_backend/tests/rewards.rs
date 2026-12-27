@@ -1193,6 +1193,7 @@ async fn a_creator_takes_back_what_nobody_earned() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
 	let bea = world.person("bea@example.com").await;
+	let cal = world.person("cal@example.com").await;
 	let action = live_action(&world, &ada, vec![ProofKind::Photo]).await;
 	let pool = pool_row(&world, &action).await;
 	let refund = pool.refund_after.timestamp();
@@ -1213,7 +1214,7 @@ async fn a_creator_takes_back_what_nobody_earned() {
 	let listed = async || {
 		let cards = world
 			.call(
-				&bea.identity,
+				&cal.identity,
 				ListAvailableActions {
 					filter: ActionFilter::All,
 					latitude: None,
@@ -1993,6 +1994,7 @@ async fn a_used_up_reward_leaves_the_card_and_stays_on_the_actions_page() {
 	let world = world().await;
 	let ada = world.person("ada@example.com").await;
 	let bea = world.person("bea@example.com").await;
+	let cal = world.person("cal@example.com").await;
 	let rex = world.person("rex@example.com").await;
 	world.grant_reviewer(&rex).await;
 	let action = live_action(&world, &ada, vec![ProofKind::Photo]).await;
@@ -2000,11 +2002,12 @@ async fn a_used_up_reward_leaves_the_card_and_stays_on_the_actions_page() {
 		pool.payouts_reserved = pool.max_payouts - 1;
 	})
 	.await;
-	// What the card says it pays, and how many the page says are left.
+	// What the card says it pays, and how many the page says are left, to someone
+	// who hasn't earned any.
 	let seen = async || {
 		let cards = world
 			.call(
-				&bea.identity,
+				&cal.identity,
 				ListAvailableActions {
 					filter: ActionFilter::All,
 					latitude: None,
@@ -2014,7 +2017,7 @@ async fn a_used_up_reward_leaves_the_card_and_stays_on_the_actions_page() {
 			.await
 			.unwrap();
 		assert_eq!(cards.len(), 1);
-		let page = detail(&world, &bea, &action).await;
+		let page = detail(&world, &cal, &action).await;
 		assert!(page.rewarded && page.funded);
 		assert_eq!(page.reward_label, "2.5 USDC");
 		(cards[0].reward_label.clone(), page.payouts_remaining)
@@ -2037,6 +2040,93 @@ async fn a_used_up_reward_leaves_the_card_and_stays_on_the_actions_page() {
 	// A payout that goes back to the pool can be earned again.
 	change_pool(&world, &action, |pool| pool.payouts_reserved -= 1).await;
 	assert_eq!(seen().await, ("2.5 USDC".to_owned(), Some(1)));
+}
+
+#[tokio::test]
+async fn a_card_names_no_amount_to_someone_who_has_won_the_most_they_can() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let bea = world.person("bea@example.com").await;
+	let cal = world.person("cal@example.com").await;
+	let mut draft = rewarded_draft("Find the old oak");
+	draft.schedule = Some(DraftSchedule {
+		opens_at: None,
+		max_wins_per_account: 2,
+		..scheduled_reward()
+	});
+	let (action, ..) = funded_draft(&world, &ada, draft).await;
+	let publish = PublishAction {
+		action_id: action.clone(),
+		revision: 1,
+		with_reward: true,
+	};
+	assert!(world.call(&ada.identity, publish).await.unwrap().is_live());
+	let pool = pool_row(&world, &action).await.chain_pool_id;
+	let win = async |who: &Person| {
+		let sys = world.db.system("plant a win");
+		let account = who.account().uuid();
+		let attempt = Uuid::new_v4();
+		verily_rewards::store::reserve_payout(
+			&sys,
+			&world.rewards,
+			pool,
+			attempt,
+			account,
+			Utc::now(),
+		)
+		.await
+		.unwrap();
+	};
+	let list = || ListAvailableActions {
+		filter: ActionFilter::All,
+		latitude: None,
+		longitude: None,
+	};
+	// The amount on the card. The page has room to say why there is none.
+	let seen = async |who: &Person, won| {
+		let cards = world.call(&who.identity, list()).await.unwrap();
+		assert_eq!(cards.len(), 1, "it can still be done");
+		let page = detail(&world, who, &action).await;
+		assert_eq!(page.reward_label, "2.5 USDC");
+		assert_eq!(page.win_limit, Some(WinLimit { won, most: 2 }));
+		cards[0].reward_label.clone()
+	};
+
+	for (won, amount) in [(0, "2.5 USDC"), (1, "2.5 USDC"), (2, "")] {
+		assert_eq!(seen(&bea, won).await, amount, "{won}");
+		assert_eq!(seen(&cal, 0).await, "2.5 USDC");
+		assert_eq!(seen(&ada, 0).await, "2.5 USDC");
+		if won < 2 {
+			win(&bea).await;
+		}
+	}
+	assert_unauthorized(world.call(&world.anonymous(), list()).await);
+
+	// A win counts from when it was accepted, whatever became of its payout.
+	for status in [
+		"reserved",
+		"awaitingWallet",
+		"heldForReview",
+		"releasing",
+		"released",
+		"failed",
+		"expired",
+	] {
+		RewardPayoutRow::update()
+			.set(|row| row.status, status.to_owned())
+			.run(&world.db.system("move payouts on"))
+			.await
+			.unwrap();
+		assert_eq!(seen(&bea, 2).await, "", "{status}");
+	}
+
+	// Creators win from their own reward like anyone else. Their own list is
+	// about the reward itself.
+	for _ in 0..2 {
+		win(&ada).await;
+	}
+	assert_eq!(seen(&ada, 2).await, "");
+	assert_eq!(reward_state(&world, &ada, &action).await, (true, true));
 }
 
 /// `(rewarded, funded)` as the creator's list and the action's own screen say

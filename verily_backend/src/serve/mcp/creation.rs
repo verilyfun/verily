@@ -82,6 +82,8 @@ pub(super) struct Tools {
 struct Caller {
 	account: Id<AuthAccount>,
 	client_id: String,
+	/// Whether this person lets the agent see how their own attempts go.
+	reads_progress: bool,
 	context: Context,
 	db: Db,
 }
@@ -96,6 +98,7 @@ impl Tools {
 		Ok(Caller {
 			account,
 			client_id,
+			reads_progress: cx.has_scope(Access::Progress.as_str()),
 			db: self.db.with_context(context.clone()),
 			context,
 		})
@@ -347,6 +350,7 @@ impl Tools {
 			proof_kinds: detail.proofs.into_iter().map(|proof| proof.kind).collect(),
 			reward: detail.rewarded.then_some(detail.reward_label),
 			payouts_remaining: detail.payouts_remaining,
+			win_limit: detail.win_limit.filter(|_| caller.reads_progress),
 			closes_at: action.closes_at.map(|at| at.to_rfc3339()),
 		}))
 	}

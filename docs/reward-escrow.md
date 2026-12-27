@@ -168,8 +168,10 @@ sequenceDiagram
 - **A reward is offered until it ends.** People looking for something to do see
   a reward only while its pool is funded and `expires_at` has not come. The
   creator's own list follows the same rule, and also shows a reward that still
-  needs funding. Once a reward has ended, early or on its date, its terms stay
-  locked in the editor, and nothing offers to fund it again.
+  needs funding. A card in the catalogue leaves the amount out once every payout
+  is taken, and for someone who has won the most one person can. Once a reward
+  has ended, early or on its date, its terms stay locked in the editor, and
+  nothing offers to fund it again.
 - **Proof that arrived in time earns an index.** An accepted attempt takes one
   when the pool was funded (even if the creator has since ended it early), every
   required proof reached the server at or before `expires_at`, and
