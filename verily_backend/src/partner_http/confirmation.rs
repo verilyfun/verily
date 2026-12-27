@@ -8,7 +8,14 @@ use leptoskit_axum::axum::Json;
 use leptoskit_axum::axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use leptoskit_axum::axum::response::{IntoResponse, Response};
 use leptoskit_db::Db;
+use leptoskit_db::DbError;
+use leptoskit_db::Dialect;
+use leptoskit_db::Id;
+use leptoskit_db::Read as _;
+use leptoskit_db::Statement;
+use leptoskit_db::Table as _;
 use leptoskit_db::Tx;
+use leptoskit_db::Value as DbValue;
 use leptoskit_rpc as rpc;
 use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
@@ -31,14 +38,18 @@ const RATE_LIMIT: i64 = 120;
 /// The fixed window an App's budget is measured over.
 const RATE_WINDOW: Duration = Duration::minutes(1);
 
-/// How often a budget transaction that loses its race is restarted before
-/// the delivery is refused rather than counted.
-const RATE_ATTEMPTS: u32 = 8;
+/// How long a request waits for its App's row. Postgres itself gives up, so
+/// nothing waits there any longer for a request that was answered.
+const LOCK_WAIT: &str = "2s";
+
+/// How long charging the budget may take in all, with the wait for a free
+/// connection, before the App is told to try again.
+const BUDGET_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What one authenticated request may do with its App's budget.
 pub(super) enum Budget {
-	/// A slot was taken, so the request may proceed.
-	Charged,
+	/// A slot of this App was taken, so the request may proceed.
+	Charged(Id<VerilyAppRow>),
 	/// The App has used its window, and may try again in this many seconds.
 	Limited(u32),
 }
@@ -125,51 +136,70 @@ pub(super) fn problem(status: StatusCode, code: &str, message: &str) -> Response
 /// The budget belongs to the App, never the key: every key it holds shares
 /// one window, so rotating keys cannot buy more requests. The slot commits
 /// on its own, before the body is read, so a request the App gets wrong still
-/// counts and the caller's own retry loop cannot charge it twice. A transaction
-/// that loses its compare-and-set is rolled back and reread, so an abandoned
-/// attempt is never counted.
+/// counts and the caller's own retry loop cannot charge it twice.
 ///
 /// # Errors
 ///
 /// Returns the status to answer with when the key cannot be authenticated or
-/// the budget cannot be read and written. Contention is retried, and then
-/// answered as a temporary failure rather than let an uncounted request in.
+/// the budget cannot be read and written, or not within [`BUDGET_WAIT`]. An
+/// uncounted request is never let in.
 pub(super) async fn consume(db: &Db, headers: &HeaderMap) -> Result<Budget, StatusCode> {
-	for attempt in 0..RATE_ATTEMPTS {
-		super::wait_for_winner(attempt).await;
-		let tx = db
-			.begin_serializable()
-			.await
-			.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-		let app = super::use_key(db, &tx, headers).await?;
-		let budget = match spend(&tx, &app).await {
-			Ok(Some(budget)) => budget,
-			Ok(None) => continue,
-			// Postgres refuses the update itself when another request got there
-			// first, instead of letting it match no row.
-			Err(error) if error.is_contended() => continue,
-			Err(error) => return Err(status_of(&error)),
-		};
-		return match tx.commit().await {
-			Ok(()) => Ok(budget),
-			Err(error) if error.is_contended() => continue,
-			Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
-		};
-	}
-	Err(StatusCode::SERVICE_UNAVAILABLE)
+	let charged = tokio::time::timeout(BUDGET_WAIT, charge(db, headers)).await;
+	charged.unwrap_or_else(|_| {
+		tracing::warn!("an app's budget was not charged in time");
+		Err(StatusCode::SERVICE_UNAVAILABLE)
+	})
 }
 
-/// Takes one slot, or says the App row changed under this transaction so the
-/// caller can start again.
-async fn spend(tx: &Tx, app: &VerilyAppRow) -> rpc::Result<Option<Budget>> {
-	// A concurrent delivery may have advanced the window since the key was
-	// authenticated, so the counter is read again here and written only while
-	// it still holds what was read.
-	let stored = VerilyAppRow::query()
-		.filter(|row| row.id.eq(app.id))
-		.first(tx)
-		.await?
-		.ok_or_else(|| rpc::Error::unauthorized("invalid_credentials"))?;
+/// Charges one request in a transaction at the database's default level.
+///
+/// A counter needs no more than its row's lock: requests that come together
+/// take turns, for as long as one of these transactions lasts. Serializable ones
+/// would make each other start over, and can do the same to a transaction that
+/// settles, which reads the same row.
+async fn charge(db: &Db, headers: &HeaderMap) -> Result<Budget, StatusCode> {
+	let unavailable = |error: DbError| {
+		tracing::warn!(%error, "an app's budget could not be charged");
+		StatusCode::SERVICE_UNAVAILABLE
+	};
+	let tx = db.begin().await.map_err(unavailable)?;
+	let key = super::working_key(&tx, headers).await?;
+	let app = lock_app(&tx, key.app_id).await.map_err(unavailable)?;
+	let app = super::working_app(&tx, app).await?;
+	super::record_use(db, &key);
+	let budget = spend(&tx, app)
+		.await
+		.map_err(|error| super::database_status(&error))?;
+	tx.commit().await.map_err(unavailable)?;
+	Ok(budget)
+}
+
+/// Reads the App's row as it is once nobody else changes it, and locks it until
+/// the transaction ends. Fails when that takes longer than [`LOCK_WAIT`].
+///
+/// It is the lock that an update takes anyway. `FOR UPDATE` would also wait for
+/// every transaction that stores something of the App's, because a foreign key
+/// locks the row it points to. `SQLite` has one writer at a time, from the start
+/// of its transaction.
+async fn lock_app(tx: &Tx, app: Id<VerilyAppRow>) -> Result<Option<VerilyAppRow>, DbError> {
+	let columns = VerilyAppRow::COLUMNS.join(", a.");
+	let sql = match tx.dialect() {
+		// The join sets the limit before the row is locked, in the same trip.
+		Dialect::Postgres => format!(
+			"SELECT a.{columns} FROM set_config('lock_timeout', '{LOCK_WAIT}', true), \
+			 verily_apps a WHERE a.id = $1 FOR NO KEY UPDATE OF a"
+		),
+		Dialect::Sqlite => format!("SELECT a.{columns} FROM verily_apps a WHERE a.id = ?1"),
+	};
+	let rows = tx
+		.fetch(Statement::new(sql, vec![DbValue::Uuid(app.uuid())]))
+		.await?;
+	let row = rows.into_iter().next();
+	Ok(row.map(VerilyAppRow::from_values).transpose()?)
+}
+
+/// Takes one slot of the App, whose row the transaction has locked.
+async fn spend(tx: &Tx, stored: VerilyAppRow) -> Result<Budget, DbError> {
 	let now = Utc::now();
 	// A clock that reads before the stored start, from another server or a
 	// step back, stays in the window that is already open.
@@ -180,19 +210,15 @@ async fn spend(tx: &Tx, app: &VerilyAppRow) -> rpc::Result<Option<Budget>> {
 	if let Some(started) = open
 		&& count >= RATE_LIMIT
 	{
-		return Ok(Some(Budget::Limited(wait_seconds(started, now))));
+		return Ok(Budget::Limited(wait_seconds(started, now)));
 	}
-	let changed = VerilyAppRow::update()
-		.filter(|row| {
-			row.id.eq(stored.id)
-				& row.rate_window_started_at.eq(stored.rate_window_started_at)
-				& row.rate_window_count.eq(stored.rate_window_count)
-		})
+	VerilyAppRow::update()
+		.filter(|row| row.id.eq(stored.id))
 		.set(|row| row.rate_window_started_at, Some(open.unwrap_or(now)))
 		.set(|row| row.rate_window_count, count + 1)
 		.run(tx)
 		.await?;
-	Ok((changed == 1).then_some(Budget::Charged))
+	Ok(Budget::Charged(stored.id))
 }
 
 /// Whole seconds until the open window closes, never zero: a `Retry-After` of

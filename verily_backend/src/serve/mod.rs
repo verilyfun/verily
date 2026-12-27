@@ -118,6 +118,7 @@ pub use attempts::begin_capture;
 pub use attempts::complete_attempt;
 pub use attempts::issue_spoken_challenge;
 pub use attempts::list_my_attempts;
+pub(crate) use attempts::lock_attempt_and_action;
 pub(crate) use attempts::record_decision;
 pub(crate) use attempts::settle;
 pub use attempts::submit_attestation;
