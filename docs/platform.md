@@ -526,10 +526,10 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
   bad, used, or expired code is 400 `invalid_grant`, a request that isn't this
   App's is 404 `not_found`, a request without a result yet is 409 `not_ready`,
   and a server without a receipt key is 503 `receipts_unavailable`. While Verily
-  staff hold the proof, the action or the person for a safety review, the answer
-  is 409 `not_ready` too, after the deadline and even for a result that was
-  ready before. A 409 does not use up the code. Finishing again issues a new
-  code and invalidates the old one.
+  has stopped the proof, the action or the person for safety, during a review or
+  for good, the answer is 409 `not_ready` too, after the deadline and even for a
+  result that was ready before. A 409 does not use up the code. Finishing again
+  issues a new code and invalidates the old one.
 
 Under the hood a verification request is a private, single-use action with one
 attempt, so it uses exactly the same capture, upload, provenance, and

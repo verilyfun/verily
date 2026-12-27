@@ -714,6 +714,7 @@ mod tests {
 						slug: slug_from_name(name),
 						webhook_url: None,
 						webhook_signed: true,
+						signing_secret_state: None,
 						signing_secret_version: None,
 						previous_secret_until_unix: None,
 						active: name == "Hiker",

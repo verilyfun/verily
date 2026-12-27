@@ -23,6 +23,7 @@ use support::world;
 use support::world_on;
 use tokio::task::JoinSet;
 use tower::ServiceExt as _;
+use verily_api::SigningSecretState;
 use verily_api::VerilyAppKey;
 use verily_api::VerilyAppRow as App;
 use verily_api::VerilyAppSecretRotated;
@@ -749,6 +750,59 @@ async fn a_damaged_app_without_a_version_gets_no_first_secret() {
 			assert_eq!(refused.message(), "webhooksUnavailable", "{damage}");
 		}
 		assert_eq!(scene.stored().await, before, "{damage}");
+	}
+}
+
+/// The page offers what the server says here, so both have to agree however
+/// an App's row looks.
+#[tokio::test]
+async fn an_app_is_offered_a_secret_exactly_when_the_server_makes_one() {
+	let scene = Scene::new().await;
+	let (_, own, ..) = scene.stored().await;
+	assert!(own.is_some());
+	for version in 0..3 {
+		for key in [None, own.clone(), Some("a".repeat(64))] {
+			for date in [None, Some(Utc::now())] {
+				for old in [None, Some("   "), Some("whsec_old")] {
+					let state = match (version, &key, date, old) {
+						// Only an App with no trace of a secret gets a first one.
+						(0, None, None, None) => SigningSecretState::NotIssued,
+						(0, None, None, Some("whsec_old")) => SigningSecretState::Signs,
+						(1.., key, ..) if *key == own => SigningSecretState::Signs,
+						_ => SigningSecretState::Unavailable,
+					};
+					let case = format!("{version} {key:?} {date:?} {old:?}");
+					scene
+						.change_app(|app| {
+							app.webhook_secret_version = version;
+							app.webhook_key_id.clone_from(&key);
+							app.webhook_secret_rotated_at = date;
+							app.legacy_webhook_secret = old.map(Into::into);
+						})
+						.await;
+					let shown = scene.page().await;
+					assert_eq!(shown.signing_secret_state, Some(state), "{case}");
+					let sent = serde_json::to_string(&shown).unwrap();
+					for private in [key.as_deref(), old].into_iter().flatten() {
+						assert!(!sent.contains(private), "{case}");
+					}
+
+					let before = scene.stored().await;
+					let made = scene.rotate_from(shown.signing_secret_version).await;
+					if state == SigningSecretState::Unavailable {
+						let refused = made.unwrap_err();
+						assert_eq!(refused.message(), "webhooksUnavailable", "{case}");
+						assert_eq!(scene.stored().await, before, "{case}");
+					} else {
+						assert!(made.is_ok(), "{case}");
+						let shown = scene.page().await;
+						let signs = Some(SigningSecretState::Signs);
+						assert_eq!(shown.signing_secret_state, signs, "{case}");
+						assert_eq!(shown.signing_secret_version, Some(version + 1), "{case}");
+					}
+				}
+			}
+		}
 	}
 }
 

@@ -41,6 +41,7 @@ use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::ActionAvailability;
 use crate::model::ConfirmationMode;
+use crate::model::SigningSecretState;
 use crate::model::VerilyAppAction;
 use crate::model::VerilyAppConfirmation;
 use crate::model::VerilyAppDeliveryRow;
@@ -431,7 +432,11 @@ fn webhook(
 	let testable = app
 		.webhook_url
 		.as_ref()
-		.filter(|_| app.webhook_signed)
+		.filter(|_| {
+			secret_state(app).map_or(app.webhook_signed, |state| {
+				state == SigningSecretState::Signs
+			})
+		})
 		.map(|saved| {
 			let client = use_query_client();
 			let (test, calls) = (
@@ -504,6 +509,19 @@ fn webhook(
 	)
 }
 
+/// What the App's secret can do. An older server sends only what this follows
+/// from, or not even that.
+fn secret_state(app: &VerilyAppRow) -> Option<SigningSecretState> {
+	app.signing_secret_state.or_else(|| {
+		let version = app.signing_secret_version?;
+		Some(match version {
+			_ if app.webhook_signed => SigningSecretState::Signs,
+			0 => SigningSecretState::NotIssued,
+			_ => SigningSecretState::Unavailable,
+		})
+	})
+}
+
 /// Which secret signs the App's calls, and the button for the next one.
 fn secret(
 	app: &VerilyAppRow,
@@ -517,37 +535,39 @@ fn secret(
 		app_id: app.id.clone(),
 		seen_version: app.signing_secret_version,
 	});
-	// An older server doesn't say which.
-	let Some(version) = app.signing_secret_version else {
-		return body.child(rotate(change, panel));
-	};
-	// It had a secret, but nothing can sign now, and the server makes no other.
-	if !app.webhook_signed && version > 0 {
-		return body.child(chrome::Body(l10n.apps_delivery_unavailable()));
-	}
 	let about = View().class("flex flex-col gap-1");
-	if !app.webhook_signed {
-		return body
-			.child(
-				about
-					.child(chrome::Body(l10n.apps_secret_none()))
-					.child(chrome::Muted(l10n.apps_secret_none_help())),
-			)
-			// This replaces nothing, so there's nothing to confirm.
-			.child(chrome::Quiet(
-				l10n.apps_secret_issue(),
-				move || submit(change.clone()),
-				false,
-				760,
-			));
+	match secret_state(app) {
+		Some(SigningSecretState::Signs) => {}
+		Some(SigningSecretState::NotIssued) => {
+			return body
+				.child(
+					about
+						.child(chrome::Body(l10n.apps_secret_none()))
+						.child(chrome::Muted(l10n.apps_secret_none_help())),
+				)
+				// This replaces nothing, so there's nothing to confirm.
+				.child(chrome::Quiet(
+					l10n.apps_secret_issue(),
+					move || submit(change.clone()),
+					false,
+					760,
+				));
+		}
+		// Nothing can sign now, and the server makes no other secret.
+		Some(SigningSecretState::Unavailable) => {
+			return body.child(chrome::Body(l10n.apps_delivery_unavailable()));
+		}
+		// An older server doesn't say.
+		None => return body.child(rotate(change, panel)),
 	}
+	let version = app.signing_secret_version;
 	let overlap = app
 		.previous_secret_until_unix
 		.and_then(|until| moment(until, l10n))
 		.map(|until| chrome::Muted(l10n.apps_secret_overlap(&until)));
 	body.child(
 		about
-			.child(chrome::Body(l10n.apps_secret_version(version)))
+			.children(version.map(|version| chrome::Body(l10n.apps_secret_version(version))))
 			.children(overlap),
 	)
 	.child(rotate(change, panel))
@@ -1217,6 +1237,7 @@ mod tests {
 			active,
 			webhook_url: None,
 			webhook_signed: true,
+			signing_secret_state: None,
 			signing_secret_version: None,
 			previous_secret_until_unix: None,
 			key_prefix: "vly_current".into(),
@@ -1432,18 +1453,23 @@ mod tests {
 			// An older server.
 			(None, None, &[]),
 		] {
-			let app = VerilyAppRow {
-				signing_secret_version: version,
-				previous_secret_until_unix: until,
-				..app(true)
-			};
-			let (mut ui, sent) = settings(app);
-			assert_eq!(between(&ui, "Save changes", "Rotate secret"), shown);
-			ui.tap(&button("Rotate secret")).unwrap();
-			assert!(ui.find(&button("Cancel")).is_ok());
-			assert!(sent.lock().unwrap().is_empty());
-			ui.tap(&button("Rotate secret")).unwrap();
-			assert_eq!(rotations(&sent), [("first".into(), version)]);
+			// One that sends the version can still be older than the state.
+			let state = version.map(|_| SigningSecretState::Signs);
+			for state in [None, state] {
+				let app = VerilyAppRow {
+					signing_secret_state: state,
+					signing_secret_version: version,
+					previous_secret_until_unix: until,
+					..app(true)
+				};
+				let (mut ui, sent) = settings(app);
+				assert_eq!(between(&ui, "Save changes", "Rotate secret"), shown);
+				ui.tap(&button("Rotate secret")).unwrap();
+				assert!(ui.find(&button("Cancel")).is_ok());
+				assert!(sent.lock().unwrap().is_empty());
+				ui.tap(&button("Rotate secret")).unwrap();
+				assert_eq!(rotations(&sent), [("first".into(), version)]);
+			}
 		}
 	}
 
@@ -1459,39 +1485,58 @@ mod tests {
 
 	#[test]
 	fn an_app_without_a_secret_says_why_to_issue_one() {
-		let app = VerilyAppRow {
-			webhook_signed: false,
-			signing_secret_version: Some(0),
-			..app(true)
-		};
-		let (mut ui, sent) = settings(app);
-		assert_eq!(
-			between(&ui, "Save changes", "Issue secret"),
-			[
-				"No signing secret yet",
-				"Issue one so your server can check that each call came from Verily.",
-			]
-		);
-		assert!(ui.find_all(&button("Rotate secret")).is_empty());
-		// It replaces nothing, so there's nothing to confirm.
-		ui.tap(&button("Issue secret")).unwrap();
-		assert_eq!(rotations(&sent), [("first".into(), Some(0))]);
+		// The first comes from an older server.
+		for state in [None, Some(SigningSecretState::NotIssued)] {
+			let app = VerilyAppRow {
+				webhook_signed: false,
+				signing_secret_state: state,
+				signing_secret_version: Some(0),
+				..app(true)
+			};
+			let (mut ui, sent) = settings(app);
+			assert_eq!(
+				between(&ui, "Save changes", "Issue secret"),
+				[
+					"No signing secret yet",
+					"Issue one so your server can check that each call came from Verily.",
+				]
+			);
+			assert!(ui.find_all(&button("Rotate secret")).is_empty());
+			// It replaces nothing, so there's nothing to confirm.
+			ui.tap(&button("Issue secret")).unwrap();
+			assert_eq!(rotations(&sent), [("first".into(), Some(0))]);
+		}
 	}
 
-	/// The server refuses to make another secret for such an App.
+	/// The server refuses to make another secret for such an App, and to test
+	/// its webhook.
 	#[test]
 	fn an_app_whose_secret_cannot_sign_offers_no_other() {
-		let (ui, _) = settings(VerilyAppRow {
-			webhook_signed: false,
-			signing_secret_version: Some(1),
-			..app(true)
-		});
-		assert_eq!(
-			between(&ui, "Save changes", "Keys"),
-			["Webhooks aren't available right now. This isn't a problem with your server."]
-		);
-		for name in ["Issue secret", "Rotate secret"] {
-			assert!(ui.find_all(&button(name)).is_empty(), "{name}");
+		let unavailable = Some(SigningSecretState::Unavailable);
+		for (state, signed, version) in [
+			// An older server.
+			(None, false, 1),
+			(unavailable, false, 1),
+			// Something says that it had a secret before there were versions.
+			(unavailable, false, 0),
+			// It has one that this server can't make.
+			(unavailable, true, 1),
+		] {
+			let (ui, _) = settings(VerilyAppRow {
+				webhook_url: Some("https://hiker.example/verily".into()),
+				webhook_signed: signed,
+				signing_secret_state: state,
+				signing_secret_version: Some(version),
+				..app(true)
+			});
+			assert_eq!(
+				between(&ui, "Save changes", "Keys"),
+				["Webhooks aren't available right now. This isn't a problem with your server."],
+				"{state:?} {signed} {version}"
+			);
+			for name in ["Issue secret", "Rotate secret", SEND] {
+				assert!(ui.find_all(&button(name)).is_empty(), "{name}");
+			}
 		}
 	}
 
@@ -2106,11 +2151,15 @@ mod tests {
 
 	/// The page of an App with this address.
 	fn page(webhook_url: Option<&'static str>, webhook_signed: bool, active: bool) -> Visit {
-		LISTED.set(vec![VerilyAppRow {
+		page_of(VerilyAppRow {
 			webhook_url: webhook_url.map(Into::into),
 			webhook_signed,
 			..app(active)
-		}]);
+		})
+	}
+
+	fn page_of(app: VerilyAppRow) -> Visit {
+		LISTED.set(vec![app]);
 		crate::test_runtime::set_clock(1_798_231_585_000);
 		let route = Route::AppDetail(AppDetail {
 			app: "first".into(),
@@ -2129,6 +2178,21 @@ mod tests {
 		] {
 			let page = page(url, signed, active);
 			assert_eq!(page.state(SEND).len(), offered, "{url:?} {signed} {active}");
+		}
+		// A newer server says what the secret can do, and that decides.
+		for (state, signed, offered) in [
+			(SigningSecretState::Signs, true, 1),
+			(SigningSecretState::NotIssued, false, 0),
+			(SigningSecretState::Unavailable, false, 0),
+			(SigningSecretState::Unavailable, true, 0),
+		] {
+			let page = page_of(VerilyAppRow {
+				webhook_url: URL.map(Into::into),
+				webhook_signed: signed,
+				signing_secret_state: Some(state),
+				..app(true)
+			});
+			assert_eq!(page.state(SEND).len(), offered, "{state:?} {signed}");
 		}
 	}
 

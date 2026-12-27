@@ -10,6 +10,7 @@ use leptoskit_db::Id;
 use leptoskit_db::Timestamp;
 use sha2::Digest;
 use sha2::Sha256;
+use verily_api::SigningSecretState;
 use verily_verification::asn1::hex_lower;
 
 use crate::schema::VerilyAppRow;
@@ -98,6 +99,22 @@ impl WebhookMaster {
 			"whsec_{}",
 			URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 		)
+	}
+
+	/// What the App's page offers and what a rotation allows both follow this.
+	pub fn secret_state(&self, app: &VerilyAppRow) -> SigningSecretState {
+		// An App gets its first secret only if nothing says that it had one before.
+		let first = app.webhook_secret_version == 0
+			&& app.webhook_key_id.is_none()
+			&& app.webhook_secret_rotated_at.is_none()
+			&& app.legacy_webhook_secret.is_none();
+		if first {
+			SigningSecretState::NotIssued
+		} else if self.keys(app).is_ok() {
+			SigningSecretState::Signs
+		} else {
+			SigningSecretState::Unavailable
+		}
 	}
 
 	pub fn keys(&self, app: &VerilyAppRow) -> Result<WebhookKeys, &'static str> {

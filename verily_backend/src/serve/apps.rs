@@ -21,6 +21,7 @@ use verily_api::ActionAvailability;
 use verily_api::AppLinkRedirect;
 use verily_api::AppLinkView;
 use verily_api::ConfirmationMode;
+use verily_api::SigningSecretState;
 use verily_api::VerilyAppAction;
 use verily_api::VerilyAppConfirmation;
 use verily_api::VerilyAppCreated;
@@ -304,15 +305,8 @@ pub async fn rotate_app_webhook_secret(
 ) -> rpc::Result<VerilyAppSecretRotated> {
 	let app = editable_app(cx, &app_id).await?;
 	let master = &backend(cx.context())?.webhook_master;
-	// An App gets its first secret only if nothing says that it had one before.
-	let first = app.webhook_secret_version == 0
-		&& app.webhook_key_id.is_none()
-		&& app.webhook_secret_rotated_at.is_none()
-		&& app.legacy_webhook_secret.is_none();
-	if !first {
-		master
-			.keys(&app)
-			.map_err(|_| rpc::Error::retry("webhooksUnavailable"))?;
+	if master.secret_state(&app) == SigningSecretState::Unavailable {
+		return Err(rpc::Error::retry("webhooksUnavailable"));
 	}
 	// Another tab or device made a secret since. Nobody asked to replace that one.
 	if seen_version.is_some_and(|seen| seen != app.webhook_secret_version) {
@@ -1104,6 +1098,7 @@ async fn app_dto(
 	Ok(VerilyAppDto {
 		id: row.id.to_string(),
 		webhook_signed: row.webhook_identity().is_some(),
+		signing_secret_state: Some(master.secret_state(&row)),
 		signing_secret_version: Some(row.webhook_secret_version),
 		previous_secret_until_unix: previous_until.map(|until| until.timestamp()),
 		name: row.name,
