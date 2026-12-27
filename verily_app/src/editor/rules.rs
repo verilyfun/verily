@@ -23,6 +23,7 @@ use crate::model::ProofKind;
 use crate::model::ProofRule;
 use crate::model::QuickCheck;
 use crate::model::QuickTask;
+use crate::model::VerilyAppRow;
 use crate::ops::ListMyApps;
 use crate::state::use_visit_query;
 use crate::theme;
@@ -189,6 +190,10 @@ impl Forms {
 		let mut panel = View()
 			.class(theme::STACK)
 			.child(chrome::Title(heading(kind, &l)))
+			.children(
+				(kind == ProofKind::VenueCode)
+					.then(|| chrome::Muted(l.editor_kind_venue_code_help())),
+			)
 			.child(edit.field(Part::Name, &rule.title, |f| Some(&mut f.rule.title)))
 			.child(edit.field(Part::Instructions, &rule.instructions, |f| {
 				Some(&mut f.rule.instructions)
@@ -405,10 +410,15 @@ impl Edit {
 		if active.is_empty() {
 			return chrome::Muted(l.editor_app_none());
 		}
+		// The words that a new proof starts with name its App. The creator's own stay.
+		let named = |app: &VerilyAppRow| l.editor_kind_app_named_instructions(&app.name);
+		let mut unwritten: Vec<_> = apps.iter().map(named).collect();
+		unwritten.push(l.editor_kind_app_default_instructions().to_owned());
 		let choices = active
 			.iter()
 			.map(|app| {
-				let id = app.id.clone();
+				let (id, named) = (app.id.clone(), named(app));
+				let unwritten = unwritten.clone();
 				chrome::Choice::builder()
 					.label(app.name.clone())
 					.selected(app.id == selected)
@@ -416,6 +426,9 @@ impl Edit {
 					.on_press(move || {
 						self.problems.clear(spot);
 						self.update(|f| {
+							if unwritten.contains(&f.rule.instructions) {
+								f.rule.instructions.clone_from(&named);
+							}
 							if let ProofCheck::Partner { app_id, .. } = &mut f.rule.check {
 								app_id.clone_from(&id);
 							}
@@ -616,12 +629,131 @@ impl Form {
 
 #[cfg(test)]
 mod tests {
+	use leptoskit::query::use_query_client;
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::Finder;
 
 	use super::*;
+	use crate::Route;
+	use crate::editor::problems::tests::river_club;
+	use crate::editor::replace::tests::{enter, tick};
+	use crate::editor::status::tests::{Screen, action};
+	use crate::model::{DraftInput, DraftStatus};
 	use crate::partner_test::button;
 	use crate::partner_test::tester_with_height;
+	use crate::state::query_scope;
+
+	const TODO: &str = "What people do for it";
+	const RIVER: &str = "River Club";
+	const LAKE: &str = "Lake Club";
+	const THE_APP: &str = "Do it in the App. It confirms with Verily for you.";
+	const THE_RIVER: &str = "Do it in River Club. It confirms with Verily for you.";
+	const THE_LAKE: &str = "Do it in Lake Club. It confirms with Verily for you.";
+
+	/// What the form says that people do for its only proof.
+	fn todo(screen: &Screen) -> String {
+		let field = Finder::aria_role(Role::TextBox, TODO);
+		let field = screen.ui.find(&field).unwrap();
+		field.props.value.clone().unwrap_or_default()
+	}
+
+	/// Gives the creator two Apps. Verily can only ask the second one.
+	fn with_apps(mut screen: Screen) -> Screen {
+		let lake = VerilyAppRow {
+			id: "lake".into(),
+			name: LAKE.into(),
+			webhook_url: Some("https://lake.example.com/verily".into()),
+			..river_club()
+		};
+		screen.owner.with(|| {
+			use_query_client().set_query_data(
+				&query_scope::<ListMyApps>(),
+				ListMyApps {}.into(),
+				vec![river_club(), lake],
+			);
+		});
+		screen.ui.pump();
+		screen
+	}
+
+	fn confirmed_by_an_app() -> Screen {
+		let mut screen = with_apps(Screen::open(Route::NewAction));
+		tick(&mut screen, "Photo");
+		tick(&mut screen, "App confirms");
+		screen
+	}
+
+	/// People read this before they start, and nothing else names the App there.
+	#[test]
+	fn what_people_do_names_the_app_until_the_creator_writes_it() {
+		let mut screen = confirmed_by_an_app();
+		assert_eq!(todo(&screen), THE_APP);
+		screen.press(RIVER);
+		assert_eq!(todo(&screen), THE_RIVER);
+		screen.press(LAKE);
+		assert_eq!(todo(&screen), THE_LAKE);
+		for written in ["Come on the walk.", ""] {
+			enter(&mut screen, TODO, written);
+			for app in [RIVER, LAKE] {
+				screen.press(app);
+				assert_eq!(todo(&screen), written);
+			}
+		}
+	}
+
+	#[test]
+	fn a_stored_draft_keeps_what_people_do_until_its_creator_picks_another_app() {
+		let mut rule = ProofRule::new(ProofKind::App, "Join the walk", THE_APP);
+		rule.check = ProofCheck::Partner {
+			app_id: river_club().id,
+			mode: ConfirmationMode::Push,
+		};
+		let mut screen = with_apps(Screen::editing(DraftInput {
+			proofs: vec![ProofKind::App],
+			proof_rules: vec![rule],
+			..action(DraftStatus::Draft)
+		}));
+		assert_eq!(todo(&screen), THE_APP);
+		screen.press(LAKE);
+		assert_eq!(todo(&screen), THE_LAKE);
+	}
+
+	/// The App can't confirm anything from before somebody linked it and
+	/// started.
+	#[test]
+	fn how_an_app_confirms_says_what_people_do_first() {
+		let push = |name: &str| {
+			format!(
+				"People link {name} and press “Start” in Verily first. {name}'s server can only \
+				 confirm what they do after that."
+			)
+		};
+		let mut screen = confirmed_by_an_app();
+		for name in [RIVER, LAKE] {
+			screen.press(name);
+			assert_eq!(screen.shows(&push(name)), 1, "{name}");
+		}
+		screen.press("Verily asks it");
+		assert_eq!(screen.shows(&push(LAKE)), 0);
+		assert_eq!(
+			screen.shows(
+				"Once people have linked Lake Club, they tap “I did it” and Verily asks Lake Club's \
+				 webhook straight away. They can add a username or order number so Lake Club can \
+				 find them."
+			),
+			1
+		);
+	}
+
+	#[test]
+	fn a_venue_code_says_that_its_creator_shows_it() {
+		const HELP: &str = "You show a code on a screen at the venue, and it changes every few \
+		                    minutes. Get it with “Show venue code” once you've saved the draft.";
+		let mut screen = Screen::open(Route::NewAction);
+		assert_eq!(screen.shows(HELP), 0);
+		tick(&mut screen, "Venue code");
+		assert_eq!(screen.shows(HELP), 1);
+	}
 
 	#[test]
 	fn a_creator_reads_that_people_see_what_a_quick_check_looks_for() {
