@@ -2378,6 +2378,7 @@ mod tests {
 				appeal: crate::model::AppealStatus::Unavailable,
 				appeal_until: None,
 				appeal_proof_gone: false,
+				appeal_answer: None,
 				action_id: None,
 				started_at: None,
 				reason: None,
@@ -2430,6 +2431,7 @@ mod tests {
 			appeal: crate::model::AppealStatus::Unavailable,
 			appeal_until: None,
 			appeal_proof_gone: false,
+			appeal_answer: None,
 			action_id: None,
 			started_at: None,
 			reason: None,
@@ -3825,6 +3827,7 @@ mod tests {
 			can_continue: status == AttemptStatus::CollectingEvidence,
 			appeal_until: None,
 			appeal_proof_gone: false,
+			appeal_answer: None,
 		}
 	}
 

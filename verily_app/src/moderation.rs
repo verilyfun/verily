@@ -6,9 +6,13 @@
 use leptoskit::component;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::FocusRequest;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
+use leptoskit::prelude::Reveal;
 use leptoskit::prelude::RwSignal;
+use leptoskit::prelude::ScrollAlign;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
@@ -42,23 +46,99 @@ pub(crate) fn CaseCard(case: ModerationCaseRow) -> Element {
 	case_card(case, mutation_scope::<ReviewModerationCase>())
 }
 
-/// The list of reports, for [`DecidedFirst`].
+/// The list of reports, for [`Decided`].
 pub(crate) const REPORTS: &str = "moderation";
 
-/// Whether the last thing they decided had left its `list` before that. Its
-/// card is gone then, so the page says it.
-pub(crate) fn decided_first(list: &str) -> RwSignal<bool> {
-	remember(&format!("{list}.decided_first"), || false)
+/// What became of the last thing they decided in a list. Its card is gone then,
+/// so the page says it.
+#[derive(Clone, Copy)]
+pub(crate) struct Decided {
+	outcome: RwSignal<Option<Outcome>>,
+	/// They write in another card by now.
+	writing: RwSignal<bool>,
+	focus: FocusRequest,
+	reveal: Reveal,
 }
 
-/// Says above a `list` that a decision came too late, during one visit.
+#[derive(Clone)]
+enum Outcome {
+	/// It had left the list before that, so nothing was saved.
+	TooLate,
+	/// It was saved, and this says what.
+	Saved(String),
+}
+
+impl Decided {
+	pub(crate) fn of(list: &str) -> Self {
+		let key = format!("{list}.decided");
+		Self {
+			outcome: remember(&key, || None),
+			writing: remember(&format!("{key}.writing"), || false),
+			// A card asks for these, and a browser builds it after the page.
+			focus: remember(&format!("{key}.focus"), FocusRequest::new).get(),
+			reveal: remember(&format!("{key}.reveal"), Reveal::new).get(),
+		}
+	}
+
+	pub(crate) fn too_late(self) {
+		self.say(Outcome::TooLate);
+	}
+
+	pub(crate) fn saved(self, words: String) {
+		self.say(Outcome::Saved(words));
+	}
+
+	/// Takes them to the words, because the button they pressed leaves with its
+	/// card. Whoever writes about the next one already stays there.
+	fn say(self, outcome: Outcome) {
+		self.outcome.set(Some(outcome));
+		if !self.writing.get_untracked() {
+			self.focus.request();
+			self.reveal.request();
+		}
+	}
+
+	/// Takes down what they write in a card, into its `note`. The card `waits`
+	/// once they decided, and then it leaves with the answer.
+	pub(crate) fn write(
+		self,
+		note: RwSignal<String>,
+		waits: impl Fn() -> bool + Send + Sync + 'static,
+	) -> impl Fn(&str) + Send + Sync + 'static {
+		move |next| {
+			note.set(next.to_owned());
+			if !waits() {
+				self.writing.set(true);
+			}
+		}
+	}
+
+	/// The next decision is on its way.
+	pub(crate) fn forget(self) {
+		self.outcome.set(None);
+		self.writing.set(false);
+	}
+}
+
+/// Says above a `list` what became of a decision, during one visit. `too_late`
+/// is what it says of one that wasn't saved.
 #[component]
-pub(crate) fn DecidedFirst(list: &'static str, words: &'static str) -> Element {
-	let decided_first = decided_first(list);
-	remember_keyed(&(list, "decided_first"), || decided_first.set(false));
+pub(crate) fn DecidedNote(list: &'static str, too_late: &'static str) -> Element {
+	let decided = Decided::of(list);
+	remember_keyed(&(list, "decided"), || decided.forget());
 	Show(
-		move || decided_first.get(),
-		move || chrome::Body(words).class("pb-3").role(AriaRole::Alert),
+		move || decided.outcome.get().is_some(),
+		move || {
+			let (role, words) = match decided.outcome.get() {
+				Some(Outcome::Saved(words)) => (AriaRole::Status, words),
+				_ => (AriaRole::Alert, too_late.to_owned()),
+			};
+			chrome::Body(words)
+				.class("pb-3")
+				.role(role)
+				.focus_on(decided.focus)
+				.reveal_on(decided.reveal, ScrollAlign::Center)
+		},
 	)
 }
 
@@ -72,7 +152,7 @@ fn case_card(
 	let open = remember(&format!("{key}.open"), || false);
 	let note = remember(&format!("{key}.note"), String::new);
 	let feedback = remember(&format!("{key}.feedback"), String::new);
-	let decided_first = decided_first(REPORTS);
+	let decided = Decided::of(REPORTS);
 	let decide = mutation(
 		&format!("{key}.decision"),
 		scope
@@ -96,7 +176,7 @@ fn case_card(
 				read_again(&args.client).await;
 				if !waits(&args.client, &args.variables.case_id) {
 					feedback.set(String::new());
-					decided_first.set(true);
+					decided.too_late();
 				}
 			}),
 	);
@@ -150,7 +230,7 @@ fn case_card(
 										note: note.get(),
 									});
 									feedback.set(String::new());
-									decided_first.set(false);
+									decided.forget();
 								}
 							})
 						}))
@@ -250,7 +330,8 @@ fn decision(
 	let ways = if detail.decided_by_viewer {
 		chrome::Muted(l10n.moderation_another_reviewer())
 	} else {
-		let disabled = sent.is_some() || note.get().trim().is_empty();
+		let waits = sent.is_some();
+		let disabled = waits || note.get().trim().is_empty();
 		let buttons = ways(&l10n, detail)
 			.into_iter()
 			.zip(3..)
@@ -275,7 +356,7 @@ fn decision(
 					.label(l10n.review_note_label())
 					.value(note.get())
 					.placeholder(l10n.review_note_hint())
-					.on_change(move |next| note.set(next.to_owned()))
+					.on_change(Decided::of(REPORTS).write(note, move || waits))
 					.seed(seed + 2)
 					.build(),
 			)
@@ -468,8 +549,8 @@ mod tests {
 				client
 			});
 			let waiting = use_rpc_query(|| ListModerationQueue {});
-			let decided_first = DecidedFirst(REPORTS, use_l10n().moderation_decided_first());
-			View().child(decided_first).children(
+			let decided = DecidedNote(REPORTS, use_l10n().moderation_decided_first());
+			View().child(decided).children(
 				waiting
 					.data()
 					.into_iter()
@@ -530,6 +611,55 @@ mod tests {
 		assert!(ui.find_all(&Finder::text("Reported action")).is_empty());
 		let said = Finder::aria_role(AriaRole::Alert, l10n.moderation_decided_first());
 		assert_eq!(ui.find_all(&said).len(), 1, "{}", ui.tree());
+	}
+
+	#[test]
+	fn what_became_of_a_decision_is_said_during_one_visit() {
+		let open = RwSignal::new(true);
+		let page = Arc::new(Mutex::new(None::<Decided>));
+		let seen = page.clone();
+		let mut ui = tester(move || {
+			*seen.lock().unwrap() = Some(Decided::of("list"));
+			if open.get() {
+				DecidedNote("list", "That was too late.")
+			} else {
+				View()
+			}
+		});
+		let decided = page.lock().unwrap().unwrap();
+		let says = |ui: &mut WidgetTester, role, words| {
+			ui.pump();
+			ui.find_all(&Finder::aria_role(role, words)).len()
+		};
+		let focus = |ui: &WidgetTester, words| {
+			let note = ui.find(&Finder::text(words)).unwrap();
+			(note.props.focus_request, note.props.reveal)
+		};
+		decided.saved("You kept it.".into());
+		assert_eq!(says(&mut ui, AriaRole::Status, "You kept it."), 1);
+		let first = focus(&ui, "You kept it.");
+		decided.too_late();
+		assert_eq!(says(&mut ui, AriaRole::Status, "You kept it."), 0);
+		assert_eq!(says(&mut ui, AriaRole::Alert, "That was too late."), 1);
+		let second = focus(&ui, "That was too late.");
+		assert!(first.0 != second.0 && first.1 != second.1);
+		// Whoever writes about the next one stays there, until they decide it.
+		decided.write(RwSignal::new(String::new()), || false)("It is");
+		decided.saved("You kept it.".into());
+		ui.pump();
+		assert_eq!(focus(&ui, "You kept it."), second);
+		decided.forget();
+		decided.too_late();
+		ui.pump();
+		assert_ne!(focus(&ui, "That was too late."), second);
+		decided.forget();
+		assert_eq!(says(&mut ui, AriaRole::Alert, "That was too late."), 0);
+
+		decided.saved("You kept it.".into());
+		for visit in [false, true] {
+			open.set(visit);
+			assert_eq!(says(&mut ui, AriaRole::Status, "You kept it."), 0);
+		}
 	}
 
 	#[test]

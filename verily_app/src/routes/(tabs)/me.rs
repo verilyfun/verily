@@ -377,6 +377,7 @@ mod tests {
 			appeal,
 			appeal_until: None,
 			appeal_proof_gone: false,
+			appeal_answer: None,
 			action_id: None,
 			started_at: None,
 			reason: None,

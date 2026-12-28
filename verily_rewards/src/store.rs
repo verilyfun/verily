@@ -763,6 +763,36 @@ pub async fn winnable_pool(
 	Ok(reward.map(|(pool, _)| pool))
 }
 
+/// An attempt that may win a payout, and when the server had the last of its
+/// proof.
+#[derive(Clone, Copy, Debug)]
+pub struct Contender {
+	pub action_id: leptoskit_db::Id<ActionRow>,
+	pub attempt_id: Uuid,
+	pub account_id: Uuid,
+	pub proof_received_at: Timestamp,
+}
+
+/// [`winnable_pool`] for each of these attempts as if it were the only one, in
+/// the same order. It takes two reads, however many attempts there are.
+///
+/// # Errors
+///
+/// Returns [`RewardsError::Store`] or [`RewardsError::Contended`] when the
+/// database cannot be read.
+pub async fn winnable_pools(
+	connection: &impl Read,
+	contenders: &[Contender],
+) -> Result<Vec<Option<RewardPoolRow>>, RewardsError> {
+	let rewards = rewards_within_reach(connection, contenders).await?;
+	Ok(rewards
+		.into_iter()
+		.map(|reward| reward.map(|(pool, _)| pool))
+		.collect())
+}
+
+type RewardWithinReach = Option<(RewardPoolRow, Option<RewardPayoutRow>)>;
+
 /// A pool that still pays for proof received then, with the payout this attempt
 /// already has. Nothing when it has none and couldn't win one.
 async fn reward_within_reach(
@@ -771,24 +801,64 @@ async fn reward_within_reach(
 	attempt_id: Uuid,
 	account_id: Uuid,
 	proof_received_at: Timestamp,
-) -> Result<Option<(RewardPoolRow, Option<RewardPayoutRow>)>, RewardsError> {
-	let Some(pool) = pool_for_action(connection, action_id).await? else {
-		return Ok(None);
+) -> Result<RewardWithinReach, RewardsError> {
+	let contender = Contender {
+		action_id,
+		attempt_id,
+		account_id,
+		proof_received_at,
 	};
-	if !is_payable(&pool, proof_received_at, Utc::now()) {
-		return Ok(None);
+	let mut rewards = rewards_within_reach(connection, &[contender]).await?;
+	Ok(rewards.pop().flatten())
+}
+
+async fn rewards_within_reach(
+	connection: &impl Read,
+	contenders: &[Contender],
+) -> Result<Vec<RewardWithinReach>, RewardsError> {
+	if contenders.is_empty() {
+		return Ok(Vec::new());
 	}
-	let mut payouts = RewardPayoutRow::query()
-		.filter(|row| row.pool_id.eq(pool.id) & row.account_id.eq(account_id))
+	let actions = contenders.iter().map(|contender| contender.action_id);
+	let pools = RewardPoolRow::query()
+		.filter(|row| row.action_id.in_list(actions))
 		.all(connection)
 		.await?;
-	if let Some(own) = payouts.iter().position(|row| row.attempt_id == attempt_id) {
-		let own = payouts.swap_remove(own);
-		return Ok(Some((pool, Some(own))));
-	}
-	let wins = i64::try_from(payouts.len()).unwrap_or(i64::MAX);
-	let wins = wins < pool.max_wins_per_account && pool.payouts_reserved < pool.max_payouts;
-	Ok(wins.then_some((pool, None)))
+	let now = Utc::now();
+	let payable = contenders
+		.iter()
+		.map(|contender| {
+			pools.iter().find(|pool| {
+				pool.action_id == contender.action_id
+					&& is_payable(pool, contender.proof_received_at, now)
+			})
+		})
+		.collect::<Vec<_>>();
+	let ids = payable.iter().flatten().map(|pool| pool.id);
+	let payouts = if ids.clone().next().is_none() {
+		Vec::new()
+	} else {
+		let accounts = contenders.iter().map(|contender| contender.account_id);
+		RewardPayoutRow::query()
+			.filter(|row| row.pool_id.in_list(ids) & row.account_id.in_list(accounts))
+			.all(connection)
+			.await?
+	};
+	let within_reach = contenders.iter().zip(payable).map(|(contender, pool)| {
+		let pool = pool?;
+		let won = || {
+			payouts
+				.iter()
+				.filter(|row| row.pool_id == pool.id && row.account_id == contender.account_id)
+		};
+		if let Some(own) = won().find(|row| row.attempt_id == contender.attempt_id) {
+			return Some((pool.clone(), Some(own.clone())));
+		}
+		let wins = i64::try_from(won().count()).unwrap_or(i64::MAX);
+		let wins = wins < pool.max_wins_per_account && pool.payouts_reserved < pool.max_payouts;
+		wins.then(|| (pool.clone(), None))
+	});
+	Ok(within_reach.collect())
 }
 
 // RPC mutations already own a transaction. Jobs and direct callers can also

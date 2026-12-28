@@ -31,15 +31,19 @@ use verily_api::ReportedContent;
 use verily_api::safety_text;
 use verily_rewards::PayoutGate;
 use verily_rewards::RewardsError;
+use verily_rewards::ops::into_rpc;
 use verily_rewards::schema::ActionRow;
 use verily_rewards::schema::RewardPayoutRow;
 use verily_rewards::schema::RewardPoolRow;
+use verily_rewards::store::Contender;
+use verily_rewards::store::winnable_pools;
 use verily_shared::ActionRequirementKind;
 use verily_shared::ActionRequirementView;
 use verily_shared::EvidenceDecisionStatus;
 
 use super::Backend;
 use super::accounts_table;
+use super::amount_label;
 use super::attempts::allows_unsigned_capture;
 use super::attempts::decisions_on;
 use super::attempts::proof_matches;
@@ -48,6 +52,7 @@ use super::attempts::settle_with_appeal;
 use super::attempts::status_name;
 use super::backend;
 use super::catalogue::display_name;
+use super::catalogue::is_full;
 use super::catalogue::place_for;
 use super::db;
 use super::me;
@@ -55,8 +60,10 @@ use super::parse_id;
 use super::record_decision;
 use super::require_active;
 use super::requirements;
+use super::review::PAYOUT_HOLD;
 use super::review::accept_held_payout;
 use super::review::check_original;
+use super::review::decided_by_reviewer;
 use super::review::is_reviewer;
 use crate::jobs::appealed_proof_until;
 use crate::schema::AccountClosureRow;
@@ -264,6 +271,7 @@ pub async fn list_review_appeals(
 	let reviewer = is_reviewer(cx.db(), actor).await?;
 	let proofs = AppealProofs::load(cx.db(), appeals.iter().map(|(_, attempt, _)| attempt)).await?;
 	let mut items = Vec::with_capacity(appeals.len());
+	let mut acceptable = Vec::new();
 	for ((appeal, attempt, title), proofs) in appeals.into_iter().zip(proofs) {
 		let sent_at = appeal.created_at;
 		let proof_until = appealed_proof_until(&appeal);
@@ -278,12 +286,75 @@ pub async fn list_review_appeals(
 		item.reviewer_can_accept = !reviewer
 			&& item.accept_blocked
 			&& can_reviewer_accept(cx.db(), backend, &attempt, &proofs).await?;
+		if !item.accept_blocked {
+			acceptable.push((items.len(), attempt, proofs));
+		}
 		items.push(item);
 	}
+	name_rewards(cx.db(), backend, &mut items, &acceptable).await?;
 	if let Some(last) = items.last_mut() {
 		last.more_follow = more_follow;
 	}
 	Ok(items)
+}
+
+/// Says beside each of these appeals what accepting it would pay now. Each comes
+/// with its place in the list and is one that the caller can accept.
+///
+/// Two reads find the rewards, however many appeals there are. Only one that
+/// would pay takes a few more, because settling refuses proof that doesn't
+/// belong to its capture.
+async fn name_rewards(
+	connection: &impl Read,
+	backend: &Backend,
+	items: &mut [AppealItem],
+	acceptable: &[(usize, Attempt, AppealProofs)],
+) -> rpc::Result<()> {
+	let (verifying, contenders): (Vec<_>, Vec<_>) = acceptable
+		.iter()
+		.filter_map(|(place, attempt, proofs)| {
+			let contender = Contender {
+				action_id: attempt.action_id,
+				attempt_id: attempt.id.uuid(),
+				account_id: attempt.participant_id.uuid(),
+				proof_received_at: proofs.completed_by_accepting(attempt, backend)?,
+			};
+			Some(((*place, attempt, proofs), contender))
+		})
+		.unzip();
+	let pools = winnable_pools(connection, &contenders)
+		.await
+		.map_err(into_rpc)?;
+	for ((place, attempt, proofs), pool) in verifying.into_iter().zip(pools) {
+		let Some(pool) = pool else {
+			continue;
+		};
+		// The attempt waits until a reviewer has seen its other proof as well.
+		if payout_needs_reviewer(backend, pool.amount_per_payout) != Some(false)
+			&& !proofs.others_seen_by_reviewer(connection).await?
+		{
+			continue;
+		}
+		match required_proofs(
+			connection,
+			backend,
+			attempt,
+			Some(proofs),
+			&proofs.requirements,
+		)
+		.await
+		{
+			Ok(_) => {}
+			Err(error) if is_known_refusal(&error) => continue,
+			Err(error) => return Err(error),
+		}
+		items[place].reward_label = Some(amount_label(
+			pool.amount_per_payout,
+			pool.decimals,
+			&pool.token_symbol,
+		));
+	}
+	Ok(())
 }
 
 /// How many of a creator's open appeals are counted at most, the oldest first.
@@ -593,6 +664,8 @@ pub async fn resolve_appeal(
 /// provenance, never media paths or signatures.
 pub(super) struct AppealProofs {
 	attempt_id: Id<Attempt>,
+	/// Whether the action already has every completion it asked for.
+	is_full: bool,
 	requirements: Vec<ActionRequirementView>,
 	proofs: Vec<AppealedProof>,
 }
@@ -604,6 +677,7 @@ struct AppealedProof {
 	kind: String,
 	has_file: bool,
 	is_signed: bool,
+	received_at: DateTime<Utc>,
 	/// Every decision on it, the newest first.
 	history: Vec<EvidenceDecision>,
 }
@@ -617,6 +691,13 @@ impl AppealedProof {
 	/// Whether the retention sweep has deleted this recording.
 	fn is_deleted(&self) -> bool {
 		self.is_media() && !self.has_file
+	}
+
+	/// The newest decision on what it shows, as `decision_on_proof` reads it.
+	fn decision(&self) -> Option<&EvidenceDecision> {
+		self.history
+			.iter()
+			.find(|row| row.reason_code != PAYOUT_HOLD)
 	}
 }
 
@@ -645,7 +726,8 @@ impl AppealProofs {
 			format!(
 				"SELECT attempt_id, id, requirement_key, provenance_level, kind,
 				 CASE WHEN storage_path IS NULL OR storage_version_id IS NULL THEN 0 ELSE 1 END,
-				 CASE WHEN capture_signature IS NULL OR capture_signature = '' THEN 0 ELSE 1 END
+				 CASE WHEN capture_signature IS NULL OR capture_signature = '' THEN 0 ELSE 1 END,
+				 submitted_at
 				 FROM evidence WHERE attempt_id IN ({listed})"
 			),
 			attempts
@@ -667,6 +749,7 @@ impl AppealProofs {
 				Value::Text(kind),
 				Value::Int(has_file),
 				Value::Int(is_signed),
+				received_at,
 			] = row.as_slice()
 			else {
 				return Err(rpc::Error::retry("backendUnavailable"));
@@ -681,6 +764,8 @@ impl AppealProofs {
 				kind: kind.clone(),
 				has_file: *has_file == 1,
 				is_signed: *is_signed == 1,
+				received_at: DateTime::from_value(received_at.clone())
+					.map_err(|error| db(error.into()))?,
 				history: Vec::new(),
 			});
 		}
@@ -704,6 +789,7 @@ impl AppealProofs {
 					.ok_or_else(|| rpc::Error::not_found("notFound"))?;
 				Ok(Self {
 					attempt_id: attempt.id,
+					is_full: is_full(action),
 					requirements: requirements(action)?,
 					proofs: proofs.remove(&attempt.id).unwrap_or_default(),
 				})
@@ -796,6 +882,47 @@ impl AppealProofs {
 			}
 		}
 		rejected.ok_or_else(|| rpc::Error::conflict("notRejected"))
+	}
+
+	/// When the server had all of the proof, if the attempt lacks nothing else to
+	/// verify once the refused proof is accepted.
+	///
+	/// Settling asks the same, and the abuse gate besides. That one compares the
+	/// proof with other people's, which a creator is never told about, so the
+	/// attempt can still go to a reviewer first.
+	fn completed_by_accepting(
+		&self,
+		attempt: &Attempt,
+		backend: &Backend,
+	) -> Option<DateTime<Utc>> {
+		if self.is_full || !self.are_signed(backend) {
+			return None;
+		}
+		let refused = self.rejection(attempt, backend, true).ok()?;
+		let mut received_at = None;
+		for (_, proof) in self.required() {
+			let proof = proof?;
+			if proof.id != refused.id && proof.decision()?.status != "accepted" {
+				return None;
+			}
+			received_at = received_at.max(Some(proof.received_at));
+		}
+		received_at
+	}
+
+	/// Whether one of Verily's reviewers accepted all of the proof that is
+	/// accepted already.
+	async fn others_seen_by_reviewer(&self, connection: &impl Read) -> rpc::Result<bool> {
+		let accepted = self
+			.required()
+			.filter_map(|(_, proof)| proof?.decision())
+			.filter(|decision| decision.status == "accepted");
+		for decision in accepted {
+			if !decided_by_reviewer(connection, decision).await? {
+				return Ok(false);
+			}
+		}
+		Ok(true)
 	}
 
 	/// Persist only settlement fields on this rejected attempt. A creator
@@ -1584,6 +1711,7 @@ fn appeal_item(
 		reviewer_can_accept: false,
 		sent_at_unix: None,
 		proof_until_unix: None,
+		reward_label: None,
 		more_follow: false,
 	}
 }

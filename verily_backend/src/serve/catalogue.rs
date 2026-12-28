@@ -308,7 +308,12 @@ pub async fn get_action(cx: &rpc::QueryCx, action_id: String) -> rpc::Result<Act
 	let mine = progress::current_attempt(cx.db(), viewer, &action, now).await?;
 	let proofs = proof_needs(cx.db(), backend, mine.as_ref(), &requirements, now).await?;
 	let mine = match &mine {
-		Some(attempt) => Some(progress::attempt_row(cx.db(), attempt, Some(&action)).await?),
+		Some(attempt) => {
+			let mut answers =
+				progress::appeal_answers(cx.db(), std::slice::from_ref(attempt)).await?;
+			let answer = answers.remove(&attempt.id);
+			Some(progress::attempt_row(cx.db(), attempt, Some(&action), answer).await?)
+		}
 		None => None,
 	};
 	let again_at = mine

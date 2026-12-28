@@ -73,7 +73,7 @@ use crate::schema::SpokenChallengeRow;
 const REVIEW_LINK_SECONDS: u32 = 5 * 60;
 
 /// Why accepted proof still waits for a reviewer: its reward is large.
-const PAYOUT_HOLD: &str = "high_value_payout_review";
+pub(super) const PAYOUT_HOLD: &str = "high_value_payout_review";
 
 /// Reviewers and workers must read the current decision *after* acquiring
 /// the same lock. SQLite already begins an immediate write transaction.

@@ -142,6 +142,7 @@ pub struct RewardPoolRow {
 	index(status, reported_at),
 	index(status, release_due_at)
 )]
+#[derive(Clone)]
 pub struct RewardPayoutRow {
 	/// Row id.
 	pub id: Id<RewardPayoutRow>,

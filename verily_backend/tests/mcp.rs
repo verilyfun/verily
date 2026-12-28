@@ -21,6 +21,8 @@ use url::form_urlencoded::Serializer;
 use verily_backend::ActionRow;
 use verily_backend::Options;
 use verily_backend::schema::NewAccountClosureRow;
+use verily_backend::schema::NewAppeal;
+use verily_backend::schema::NewAppealResolutionRow;
 use verily_backend::schema::NewAttempt;
 use verily_backend::schema::NewModerationCaseRow;
 
@@ -313,7 +315,7 @@ async fn seed_private_attempt(app: &App, owner: Id<Account>) -> ActionRow {
 		.one(&db)
 		.await
 		.unwrap();
-	NewAttempt {
+	let attempt = NewAttempt {
 		action_id: action.id,
 		participant_id: owner,
 		period_key: "once".into(),
@@ -328,7 +330,49 @@ async fn seed_private_attempt(app: &App, owner: Id<Account>) -> ActionRow {
 	.insert(&db)
 	.await
 	.unwrap();
+	let appeal = NewAppeal {
+		attempt_id: attempt.id,
+		participant_id: owner,
+		reason: "private appeal".into(),
+		status: "upheld".into(),
+	}
+	.insert(&db)
+	.await
+	.unwrap();
+	NewAppealResolutionRow {
+		appeal_id: appeal.id,
+		resolved_by: owner,
+		decision: "upheld".into(),
+		note: "private answer".into(),
+	}
+	.insert(&db)
+	.await
+	.unwrap();
 	action
+}
+
+/// The app shows people the answer to their appeal, in Me and on the action's
+/// page. Someone else wrote it, so an agent isn't given it from either.
+#[tokio::test]
+async fn an_agent_is_not_given_the_answer_to_an_appeal() {
+	let app = App::start(&config()).await;
+	let client = app.register(Some(BOTH)).await;
+	let ada = app.sign_in("ada@example.com").await;
+	let token = app
+		.token(&ada, &client, Some(BOTH), PROGRESS, RESOURCE)
+		.await;
+	let idp = app.host.idp.as_ref().unwrap();
+	let grant = idp.verify_access_token_for(&token, RESOURCE).await;
+	let owner = grant.unwrap().unwrap().account.unwrap();
+	let action = seed_private_attempt(&app, owner).await.id.to_string();
+	for (tool, arguments) in [
+		(DETAILS, json!({"action_id":action})),
+		(STATUSES, json!({})),
+	] {
+		let told = app.call(&token, tool, arguments).await.to_string();
+		assert!(told.contains(&action), "{told}");
+		assert!(!told.contains("private"), "{told}");
+	}
 }
 
 #[tokio::test]

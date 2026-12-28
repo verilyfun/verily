@@ -38,9 +38,9 @@ use crate::model::ModerationCaseRow;
 use crate::model::ReviewDecision;
 use crate::model::ReviewRow;
 use crate::moderation::CaseCard;
-use crate::moderation::DecidedFirst;
+use crate::moderation::Decided;
+use crate::moderation::DecidedNote;
 use crate::moderation::REPORTS;
-use crate::moderation::decided_first;
 use crate::ops::GetAction;
 use crate::ops::GetRewardEscrow;
 use crate::ops::ListModerationQueue;
@@ -99,7 +99,7 @@ fn reload_queue() -> impl Fn() + Send + Sync + 'static {
 	move || drop(client.reset_queries(QueryFilter::scope(&private_queue())))
 }
 
-/// The list of proof, for [`DecidedFirst`].
+/// The list of proof, for [`Decided`].
 const PROOF: &str = "review";
 
 /// Whether the queue, as it was last read, still has this proof.
@@ -143,7 +143,7 @@ pub fn Page() -> Element {
 				.with(chrome::Heading(l10n.review_title(), None))
 				.with(
 					View()
-						.child(DecidedFirst(PROOF, l10n.review_decided_first()))
+						.child(DecidedNote(PROOF, l10n.review_decided_first()))
 						.child(Show(
 							move || queue.is_fetching(),
 							move || {
@@ -190,7 +190,7 @@ pub fn Page() -> Element {
 							.class(theme::STACK),
 						),
 				)
-				.with(DecidedFirst(REPORTS, l10n.moderation_decided_first()))
+				.with(DecidedNote(REPORTS, l10n.moderation_decided_first()))
 				.with(Show(
 					move || moderation.data().is_some_and(|rows| !rows.is_empty()),
 					move || {
@@ -228,7 +228,7 @@ fn review_card(
 	let seed = chrome::seed_for(&row.id);
 	let note = remember(&format!("review.{}.note", row.id), String::new);
 	let message = remember(&format!("review.{}.message", row.id), String::new);
-	let decided_first = decided_first(PROOF);
+	let decided = Decided::of(PROOF);
 	let expiry = row
 		.media_expires_at_ms
 		.and_then(|ms| u64::try_from(ms).ok());
@@ -279,7 +279,7 @@ fn review_card(
 					.await;
 				if !waits(&args.client, &args.variables.review_id) {
 					message.set(String::new());
-					decided_first.set(true);
+					decided.too_late();
 				}
 			}),
 	);
@@ -346,7 +346,7 @@ fn review_card(
 						),
 					);
 					message.set(String::new());
-					decided_first.set(false);
+					decided.forget();
 				}
 			})
 			.seed(seed + offset)
@@ -397,7 +397,7 @@ fn review_card(
 							.label(l10n.review_note_label())
 							.value(note.get())
 							.placeholder(l10n.review_note_hint())
-							.on_change(move |next| note.set(next.to_owned()))
+							.on_change(decided.write(note, move || decide.is_pending()))
 							.seed(seed + 2)
 							.build(),
 					)
@@ -895,7 +895,7 @@ mod tests {
 			let waiting = use_query(private_queue(), || ());
 			let l10n = use_l10n();
 			View()
-				.child(DecidedFirst(PROOF, l10n.review_decided_first()))
+				.child(DecidedNote(PROOF, l10n.review_decided_first()))
 				.children(
 					waiting
 						.data()

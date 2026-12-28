@@ -46,6 +46,19 @@ pub(crate) fn dated(instant: Option<&str>, l10n: &L10n) -> Option<String> {
 	instant.and_then(|at| availability::words(at, availability::now(), l10n))
 }
 
+/// What the person who decided an appeal wrote to the one who sent it, if it says
+/// anything. It's someone else's, so it is only ever plain text, and nothing
+/// here says whose.
+pub(crate) fn appeal_answer(answer: Option<&str>) -> Option<Element> {
+	let answer = answer.filter(|answer| !answer.trim().is_empty())?;
+	Some(
+		View()
+			.class("flex flex-col gap-1")
+			.child(chrome::Label(use_l10n().appeal_answer_heading()))
+			.child(chrome::Body(answer.to_owned())),
+	)
+}
+
 /// Where an attempt stands and why. A verified one gets the stamp; one with a
 /// person says so in violet; an appeal, when the server allows it, is made
 /// right here.
@@ -99,11 +112,14 @@ pub(crate) fn standing(row: &AttemptRow, seed: i64) -> Fragment {
 		AppealStatus::Rejected => Some(chrome::Muted(l10n.action_appeal_rejected())),
 		AppealStatus::Unavailable => None,
 	};
+	let is_decided = matches!(row.appeal, AppealStatus::Accepted | AppealStatus::Rejected);
+	let answer = row.appeal_answer.as_deref().filter(|_| is_decided);
 	Fragment::new()
 		.with(status)
 		.with(why(row.status, row.reason, row.no_reward, &l10n).map(chrome::Body))
 		.with(deadline.map(chrome::Muted))
 		.with(appeal)
+		.with(appeal_answer(answer))
 }
 
 /// Where an attempt stands, in a few words.
@@ -372,6 +388,7 @@ mod tests {
 			appeal: AppealStatus::Unavailable,
 			appeal_until: None,
 			appeal_proof_gone: false,
+			appeal_answer: None,
 			action_id: None,
 			started_at: None,
 			reason: None,
@@ -406,6 +423,41 @@ mod tests {
 		] {
 			let tree = shown(other);
 			assert!(!tree.contains("appeal until") && !tree.contains(gone));
+		}
+	}
+
+	#[test]
+	fn a_decided_appeal_shows_the_answer_under_its_outcome() {
+		const ANSWER: &str = "The sign is in the corner, so it counts.";
+		let l10n = L10n::new(&[]);
+		let shown = |appeal, answer: Option<&str>| {
+			let row = AttemptRow {
+				appeal,
+				appeal_answer: answer.map(str::to_owned),
+				..row()
+			};
+			let ui = tester(move || View().children(standing(&row, 3)));
+			ui.tree().to_string()
+		};
+		for (appeal, outcome) in [
+			(AppealStatus::Accepted, l10n.me_appeal_accepted()),
+			(AppealStatus::Rejected, l10n.action_appeal_rejected()),
+		] {
+			let tree = shown(appeal, Some(ANSWER));
+			let at = [outcome, "The answer", ANSWER].map(|words| tree.find(words));
+			assert!(at.is_sorted() && at[0].is_some(), "{at:?}: {tree}");
+			for nothing in [None, Some("  ")] {
+				let tree = shown(appeal, nothing);
+				assert!(tree.contains(outcome) && !tree.contains("The answer"));
+			}
+		}
+		for open in [
+			AppealStatus::Available,
+			AppealStatus::Pending,
+			AppealStatus::Unavailable,
+		] {
+			let tree = shown(open, Some(ANSWER));
+			assert!(!tree.contains("The answer") && !tree.contains(ANSWER));
 		}
 	}
 
@@ -561,6 +613,14 @@ mod tests {
 		let read: AttemptRow = serde_json::from_value(sent).unwrap();
 		assert_eq!(read.reason, Some(ProofReason::Other));
 		assert_eq!(read.no_reward, Some(NoReward::Other));
+	}
+
+	#[test]
+	fn an_older_server_leaves_the_answer_to_an_appeal_out() {
+		let mut sent = serde_json::to_value(row()).unwrap();
+		sent.as_object_mut().unwrap().remove("appeal_answer");
+		let read: AttemptRow = serde_json::from_value(sent).unwrap();
+		assert_eq!(read, row());
 	}
 
 	/// The words behind a rejection never ask for another try, because the

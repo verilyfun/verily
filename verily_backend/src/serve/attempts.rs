@@ -123,6 +123,7 @@ pub async fn list_my_attempts(cx: &rpc::QueryCx) -> rpc::Result<Vec<AttemptRow>>
 		.all(cx.db())
 		.await
 		.map_err(db)?;
+	let mut answers = progress::appeal_answers(cx.db(), &attempts).await?;
 	let mut rows = Vec::with_capacity(attempts.len());
 	for attempt in attempts {
 		let action = ActionRow::query()
@@ -130,7 +131,8 @@ pub async fn list_my_attempts(cx: &rpc::QueryCx) -> rpc::Result<Vec<AttemptRow>>
 			.first(cx.db())
 			.await
 			.map_err(db)?;
-		rows.push(progress::attempt_row(cx.db(), &attempt, action.as_ref()).await?);
+		let answer = answers.remove(&attempt.id);
+		rows.push(progress::attempt_row(cx.db(), &attempt, action.as_ref(), answer).await?);
 	}
 	Ok(rows)
 }
