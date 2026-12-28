@@ -31,6 +31,7 @@ pub(crate) use venue_code::drawing as qr_drawing;
 use leptoskit::component;
 use leptoskit::native::Role as AriaRole;
 use leptoskit::prelude::Element;
+use leptoskit::prelude::FocusRequest;
 use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
@@ -654,6 +655,14 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		};
 		notice.set_with(text, ways);
 	};
+	// The buttons, the question before it goes live, and how it's doing take each
+	// other's place. The one that was pressed is gone then, so the focus goes to
+	// what came instead.
+	let steps_focus = remember(&format!("{key}.steps"), || FocusRequest::new()).get();
+	let close_question = move || {
+		confirming.set(false);
+		steps_focus.request();
+	};
 	let publish = crate::state::mutation(
 		&format!("{key}.publish"),
 		mutation_scope::<PublishAction>()
@@ -664,13 +673,16 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				confirming.set(false);
 				let sent = schedule.saved.get().map(|(_, terms)| terms);
 				show_error(&args.error, sent.as_ref());
+				if !problems.focus() {
+					steps_focus.request();
+				}
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
 				if is_gone() {
 					return;
 				}
-				confirming.set(false);
+				close_question();
 				if args.data.is_live() {
 					status.set(DraftStatus::Live);
 					notice.set(String::new());
@@ -736,7 +748,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				if is_gone() {
 					return;
 				}
-				confirming.set(false);
+				close_question();
 				show_error(&args.error, None);
 				status::refresh(&args.client);
 			})
@@ -744,7 +756,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				if is_gone() {
 					return;
 				}
-				confirming.set(false);
+				close_question();
 				status.set(if args.data.paused {
 					DraftStatus::Paused
 				} else {
@@ -771,6 +783,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let ask = move || {
 		notice.set(String::new());
 		confirming.set(true);
+		steps_focus.request();
 	};
 
 	let action = saved_id.get().unwrap_or_default();
@@ -810,17 +823,18 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		})
 	} else if confirming.get() {
 		status::confirmation(
+			steps_focus,
 			&title.get(),
 			status.get().is_draft().then(|| schedule.funding.get()),
 			unnamed,
 			publishing(),
-			move || confirming.set(false),
+			close_question,
 			move || {
 				if status.get() == DraftStatus::Paused {
 					set_paused(false);
 				} else if !publishing() && is_over() {
 					// It closed while the page asked.
-					confirming.set(false);
+					close_question();
 					show_over();
 				} else if !publishing()
 					&& let Some((action_id, revision)) = saved_id.get().zip(revision.get())
@@ -910,21 +924,22 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		} else {
 			chrome::Primary(saving, on_save, save_off, 223)
 		};
+		let publisher = if funded {
+			chrome::Primary(going_live, on_publish, publish_off, 225)
+		} else {
+			chrome::Quiet(going_live, on_publish, publish_off, 225)
+		}
+		.focus_on(steps_focus);
 		let main = |button| View().class("grow shrink basis-36 min-w-0").child(button);
 		let other = |button| View().class("min-w-0 max-w-full").child(button);
 		View().class(theme::ROW).children(if funded {
-			[
-				other(saver),
-				main(chrome::Primary(going_live, on_publish, publish_off, 225)),
-			]
+			[other(saver), main(publisher)]
 		} else {
-			[
-				main(saver),
-				other(chrome::Quiet(going_live, on_publish, publish_off, 225)),
-			]
+			[main(saver), other(publisher)]
 		})
 	} else {
 		status::published(
+			steps_focus,
 			status.get(),
 			&title.get(),
 			publishing(),

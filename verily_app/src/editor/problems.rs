@@ -282,6 +282,7 @@ pub(super) fn refused(code: &str, sent: Option<&DraftSchedule>) -> Vec<Problem> 
 pub(super) struct Problems {
 	shown: RwSignal<Shown>,
 	reveal: Reveal,
+	focus: FocusRequest,
 }
 
 #[derive(Clone, Default)]
@@ -299,6 +300,7 @@ impl Problems {
 			shown: remember(&format!("{key}.problems"), Shown::default),
 			// The server can answer after the screen that asked was rebuilt.
 			reveal: remember(&format!("{key}.reveal"), Reveal::new).get(),
+			focus: remember(&format!("{key}.first"), || FocusRequest::new()).get(),
 		}
 	}
 
@@ -322,6 +324,16 @@ impl Problems {
 		if first.is_some() {
 			self.reveal.request();
 		}
+	}
+
+	/// Takes the focus to the first problem, from a button that went away. Returns
+	/// whether there is one.
+	pub fn focus(self) -> bool {
+		let is_wrong = !self.shown.get().problems.is_empty();
+		if is_wrong {
+			self.focus.request();
+		}
+		is_wrong
 	}
 
 	/// Drops a problem once its field changes, until the next check.
@@ -471,7 +483,9 @@ impl Problems {
 	/// Scrolls to `element` when it holds the first problem.
 	fn found(self, spot: Spot, element: Element) -> Element {
 		if self.shown.get().first == Some(spot) {
-			element.reveal_on(self.reveal, ScrollAlign::Center)
+			element
+				.reveal_on(self.reveal, ScrollAlign::Center)
+				.focus_on(self.focus)
 		} else {
 			element
 		}

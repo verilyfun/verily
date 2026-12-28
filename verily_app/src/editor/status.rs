@@ -2,7 +2,7 @@
 //! be saved: once it's published, the server keeps the details as they are.
 
 use leptoskit::native::{Live, Role};
-use leptoskit::prelude::{Element, Fragment, Get, GetUntracked, RwSignal, Set, View};
+use leptoskit::prelude::{Element, FocusRequest, Fragment, Get, GetUntracked, RwSignal, Set, View};
 use leptoskit::query::{MutationHandle, QueryClient};
 use leptoskit::reactive::{Executor, use_context};
 use leptoskit::rpc::FnError;
@@ -353,6 +353,7 @@ pub(super) fn outdated(on_load: impl Fn() + Send + Sync + 'static) -> Element {
 /// was funded says whether its reward is still on offer. `unnamed` says that its
 /// creator has no name yet.
 pub(super) fn confirmation(
+	focus: FocusRequest,
 	title: &str,
 	funding: Option<DraftFunding>,
 	unnamed: Option<Element>,
@@ -369,7 +370,7 @@ pub(super) fn confirmation(
 	chrome::Card(
 		232,
 		Fragment::new()
-			.with(chrome::Title(l10n.editor_publish_confirm_title(title)))
+			.with(chrome::Title(l10n.editor_publish_confirm_title(title)).focus_on(focus))
 			.with(reward.map(chrome::Body))
 			.with(chrome::Body(l10n.editor_publish_confirm_body()))
 			.with(unnamed)
@@ -386,6 +387,7 @@ pub(super) fn confirmation(
 /// How a published action is doing, in place of Save and Publish. The way
 /// forward comes first: see it while it's live, bring it back when it's paused.
 pub(super) fn published(
+	focus: FocusRequest,
 	status: DraftStatus,
 	title: &str,
 	busy: bool,
@@ -415,7 +417,11 @@ pub(super) fn published(
 	chrome::Card(
 		235,
 		Fragment::new()
-			.with(View().aria_live(Live::Polite).child(chrome::Title(line)))
+			.with(
+				View()
+					.aria_live(Live::Polite)
+					.child(chrome::Title(line).focus_on(focus)),
+			)
 			.with(View().class(theme::ROW).children(buttons)),
 	)
 }
@@ -771,6 +777,78 @@ pub(super) mod tests {
 			}
 			serials
 		}
+
+		/// Asserts that what `finder` finds asked for the focus after `before`, and
+		/// nothing else since. Returns that request.
+		fn focuses(&self, finder: &Finder, before: Option<u64>) -> Option<u64> {
+			let asked = self.ui.find(finder).unwrap().props.focus_request;
+			assert_eq!(asked, self.focus(), "{finder:?}");
+			assert!(asked > before, "{finder:?}");
+			asked
+		}
+
+		/// The last request for the focus, wherever it is on the page.
+		fn focus(&self) -> Option<u64> {
+			let page = self.ui.surface();
+			let mut left = Vec::from_iter(page.root());
+			let mut last = None;
+			while let Some(id) = left.pop() {
+				last = last.max(page.props(id).focus_request);
+				left.extend(page.children(id));
+			}
+			last
+		}
+	}
+
+	/// The button that was pressed is gone each time, and the focus with it.
+	#[test]
+	fn the_focus_goes_to_what_takes_the_place_of_the_buttons() {
+		let question = Finder::text(CONFIRM);
+		let publish = button(PUBLISH);
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		let opened = screen.focus();
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, opened);
+		screen.press("Cancel");
+		let kept = screen.focuses(&publish, asked);
+
+		// Nothing listens here, so this one fails. Why is said above the button.
+		screen.press(PUBLISH);
+		screen.press("Publish now");
+		screen.settle();
+		assert_eq!(screen.shows(FAILED), 1);
+		let failed = screen.focuses(&publish, kept);
+		// The server refuses its proof, so that's where to go.
+		server_answers::<PublishAction>(Err(FnError::Invalid("invalidProofRule".into())));
+		screen.press(PUBLISH);
+		let asked = screen.focuses(&question, failed);
+		screen.press("Publish now");
+		screen.settle();
+		assert!(screen.focus() > asked);
+		let button = screen.ui.find(&publish).unwrap();
+		assert!(button.props.focus_request < screen.focus());
+
+		screen.publish();
+		let live = Finder::text("Photograph the river is live.");
+		let live = screen.focuses(&live, screen.focus().map(|last| last - 1));
+		server_answers::<PauseAction>(Ok(DraftRow {
+			id: "river".into(),
+			title: "Photograph the river".into(),
+			rewarded: false,
+			funded: false,
+			has_escrow: false,
+			live: false,
+			paused: true,
+			availability: None,
+			closed_for_good: false,
+			opens_at_unix: None,
+			uptake: None,
+		}));
+		screen.press(PAUSE);
+		screen.settle();
+		let paused = Finder::text("It's paused, so nobody can start it.");
+		screen.focuses(&paused, live);
 	}
 
 	#[test]

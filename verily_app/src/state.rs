@@ -169,6 +169,10 @@ pub(crate) struct Session(pub(crate) Store);
 /// The signal stored under `key` in the provided [`Store`], created from
 /// `init` the first time. Without a store, as in a one-off render, it is a
 /// fresh signal.
+///
+/// A `FocusRequest` has to be made in a closure. LeptosKit goes by the line
+/// that asks for one, and `FocusRequest::new` on its own is the same line
+/// everywhere, so two parts of a page could end up with one request.
 pub fn remember<T>(key: &str, init: impl FnOnce() -> T) -> RwSignal<T>
 where
 	T: Send + Sync + 'static,
