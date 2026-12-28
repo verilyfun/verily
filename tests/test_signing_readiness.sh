@@ -175,6 +175,14 @@ for arg in "$@"; do
 		cat "$FIXTURE/compare"
 		exit 0
 		;;
+	repos/verilyfun/verily/git/commits/*)
+		cat "$FIXTURE/base-commit"
+		exit 0
+		;;
+	repos/verilyfun/verily/git/trees/*)
+		cat "$FIXTURE/tree"
+		exit 0
+		;;
 	repos/verilyfun/verily/git/ref/heads/main)
 		cat "$FIXTURE/main"
 		exit 0
@@ -238,6 +246,19 @@ name = "verily_kit_app"
 version = "0.1.0"
 EOF
 	printf '{\n  "build": %s\n}\n' "$build" >"$dir/build.json"
+	mkdir -p "$dir/.github/workflows"
+	printf 'name: signing-readiness\n' >"$dir/.github/workflows/signing-readiness.yml"
+}
+base_tree_fixture() {
+	local has_build="$1" has_readiness="$2"
+	jq -n --argjson build "$has_build" --argjson readiness "$has_readiness" '
+		{sha: "4444444444444444444444444444444444444444", truncated: false, tree:
+			([{path: "Cargo.toml", type: "blob"},
+			  {path: "Cargo.lock", type: "blob"},
+			  {path: "leptoskit.toml", type: "blob"}]
+			 + (if $build then [{path: "build.json", type: "blob"}] else [] end)
+			 + (if $readiness then [{path: ".github/workflows/signing-readiness.yml", type: "blob"}] else [] end))
+		}' >"$FIXTURE/tree"
 }
 run() {
 	jq -cn --arg sha "$BASE_COMMIT" --argjson number "$1" --arg status "$2" --arg conclusion "$3" '
@@ -267,6 +288,8 @@ reset() {
 	touch "$FIXTURE/calls" "$FIXTURE/sleeps"
 	jq -n --arg base "$BASE_COMMIT" '{object: {sha: $base}}' >"$FIXTURE/main"
 	jq -n --arg base "$BASE_COMMIT" '{merge_base_commit: {sha: $base}}' >"$FIXTURE/compare"
+	jq -n '{tree: {sha: "4444444444444444444444444444444444444444"}}' >"$FIXTURE/base-commit"
+	base_tree_fixture true true
 	printf 'Cargo.toml\n' >"$FIXTURE/pr-files"
 	make_snapshot verilyfun/verily "$BASE_COMMIT" 0.1.0 1
 	make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.1.0 1
@@ -332,7 +355,7 @@ reset
 event_pr
 printf 'README.md\n' >"$FIXTURE/pr-files"
 passes "ordinary PR"
-grep -Fq 'No release version or build files changed' "$TMP/log" ||
+grep -Fq 'No release version, build or readiness files changed' "$TMP/log" ||
 	fail "ordinary PR must skip release file inspection"
 ! grep -Fq 'signing-readiness.yml/runs' "$FIXTURE/calls" ||
 	fail "ordinary PR must not query readiness runs"
@@ -356,8 +379,8 @@ passes "multi-commit release PR with ready evidence"
 grep -Fq 'Validity is not checked' "$TMP/log" || fail "success must not claim validity"
 grep -Fq "signing-readiness.yml/runs?head_sha=$BASE_COMMIT" "$FIXTURE/calls" ||
 	fail "readiness must be checked for current main"
-! grep -Fq '/git/commits/' "$FIXTURE/calls" ||
-	fail "must not infer the release base from one-parent commits"
+! grep -Fq "/git/commits/$HEAD_COMMIT" "$FIXTURE/calls" ||
+	fail "must not infer the release base from head parents"
 
 # Numeric comparison: 9 -> 10 must pass, 10 -> 9 must fail.
 reset
@@ -447,6 +470,153 @@ make_snapshot verilyfun/verily "$BASE_COMMIT" 0.1.0 9
 make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.1.0 9
 PR_HEAD_REPO=other/fork
 passes "fork release PR with safe head repo fetch"
+
+# Actual origin/main base fixture: b14070c has no build.json and no
+# signing-readiness workflow yet. Bootstrap is allowed only for the first
+# build 1 with unchanged synchronized manifests.
+ACTUAL_BASE=b14070c6042bc8bb7655d8c541efa35b63615288
+setup_actual_base_bootstrap() {
+	local head_version="${1:-0.1.0}" head_build="${2:-1}"
+	reset
+	event_pr
+	PR_BASE_SHA="$ACTUAL_BASE"
+	export PR_BASE_SHA
+	jq -n --arg sha "$ACTUAL_BASE" '{object: {sha: $sha}}' >"$FIXTURE/main"
+	jq -n --arg sha "$ACTUAL_BASE" '{merge_base_commit: {sha: $sha}}' >"$FIXTURE/compare"
+	make_snapshot verilyfun/verily "$ACTUAL_BASE" 0.1.0 1
+	rm -f "$FIXTURE/contents/verilyfun/verily/$ACTUAL_BASE/build.json" \
+		"$FIXTURE/contents/verilyfun/verily/$ACTUAL_BASE/.github/workflows/signing-readiness.yml"
+	base_tree_fixture false false
+	make_snapshot verilyfun/verily "$HEAD_COMMIT" "$head_version" "$head_build"
+	printf 'build.json\n.github/workflows/signing-readiness.yml\n' >"$FIXTURE/pr-files"
+}
+
+setup_actual_base_bootstrap
+passes "actual origin/main bootstrap fixture"
+grep -Fq 'Bootstrap release metadata accepted' "$TMP/log" ||
+	fail "bootstrap pass must explain the one-time bootstrap"
+! grep -Fq 'signing-readiness.yml/runs' "$FIXTURE/calls" ||
+	fail "bootstrap must not require a readiness run that cannot exist yet"
+
+setup_actual_base_bootstrap 0.1.0 2
+rejects "bootstrap with build 2" "bootstrap requires build.json build 1"
+
+setup_actual_base_bootstrap 0.2.0 1
+rejects "bootstrap with version change" "bootstrap requires unchanged app version"
+
+setup_actual_base_bootstrap
+rm -f "$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/build.json"
+rejects "bootstrap missing head build.json" "could not fetch pull request release metadata"
+
+setup_actual_base_bootstrap
+rm -f "$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/.github/workflows/signing-readiness.yml"
+rejects "bootstrap missing head readiness workflow" "could not fetch pull request signing-readiness workflow"
+
+setup_actual_base_bootstrap
+rm -f "$FIXTURE/contents/verilyfun/verily/$ACTUAL_BASE/leptoskit.toml"
+rejects "bootstrap base metadata missing" "could not fetch trusted base release metadata"
+
+setup_actual_base_bootstrap
+rm -f "$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/Cargo.lock"
+rejects "bootstrap head manifest missing" "could not fetch pull request release metadata"
+
+setup_actual_base_bootstrap
+sed -i 's/^version = "0.1.0"$/version = "0.2.0"/' "$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/leptoskit.toml"
+rejects "bootstrap unsynchronized manifests" "pull request release metadata is invalid"
+
+setup_actual_base_bootstrap
+echo 'git/commits/' >"$FIXTURE/api-error"
+rejects "bootstrap base commit API failure" "could not read trusted base commit tree"
+
+setup_actual_base_bootstrap
+echo 'git/trees/' >"$FIXTURE/api-error"
+rejects "bootstrap base tree API failure" "could not read trusted base tree"
+
+setup_actual_base_bootstrap
+jq -n --arg sha "$OTHER_COMMIT" '{object: {sha: $sha}}' >"$FIXTURE/main"
+rejects "stale bootstrap base" "is not current main"
+
+reset
+event_pr
+rm -f "$FIXTURE/contents/verilyfun/verily/$BASE_COMMIT/build.json"
+base_tree_fixture false true
+rejects "base lacks build but has readiness workflow" "must contain both build.json"
+
+reset
+event_pr
+rm -f "$FIXTURE/contents/verilyfun/verily/$BASE_COMMIT/.github/workflows/signing-readiness.yml"
+base_tree_fixture true false
+rejects "base has build but lacks readiness workflow" "must contain both build.json"
+
+reset
+event_pr
+set_ready_release_change
+rm -f "$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/.github/workflows/signing-readiness.yml"
+rejects "HEAD removes readiness workflow" "could not fetch pull request signing-readiness workflow"
+
+reset
+event_pr
+set_ready_release_change
+rm -f "$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/build.json"
+rejects "HEAD removes build counter" "could not fetch pull request release metadata"
+
+reset
+event_pr
+printf '.github/workflows/signing-readiness.yml\n' >"$FIXTURE/pr-files"
+rm -f "$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/.github/workflows/signing-readiness.yml"
+rejects "readiness-only PR removes readiness workflow" "could not fetch pull request signing-readiness workflow"
+
+reset
+event_pr
+printf '.github/workflows/signing-readiness.yml\n' >"$FIXTURE/pr-files"
+passes "readiness-only PR keeps release metadata unchanged"
+grep -Fq 'No app version or build counter change' "$TMP/log" ||
+	fail "readiness workflow edit without metadata change must skip readiness"
+
+reset
+event_pr
+set_ready_release_change
+base_tree_fixture true true
+echo 'git/commits/' >"$FIXTURE/api-error"
+rejects "base commit API failure" "could not read trusted base commit tree"
+
+reset
+event_pr
+set_ready_release_change
+base_tree_fixture true true
+echo 'contents/Cargo.toml' >"$FIXTURE/api-error"
+rejects "base content API failure" "could not fetch trusted base release metadata"
+
+reset
+event_pr
+set_ready_release_change
+base_tree_fixture true true
+echo 'git/trees/' >"$FIXTURE/api-error"
+rejects "base tree API failure" "could not read trusted base tree"
+
+reset
+event_pr
+set_ready_release_change
+base_tree_fixture true true
+jq '.truncated = true' "$FIXTURE/tree" >"$FIXTURE/tree.new"
+mv "$FIXTURE/tree.new" "$FIXTURE/tree"
+rejects "truncated base tree" "invalid or truncated trusted base tree"
+
+reset
+event_pr
+set_ready_release_change
+base_tree_fixture true true
+jq '.tree = [1]' "$FIXTURE/tree" >"$FIXTURE/tree.new"
+mv "$FIXTURE/tree.new" "$FIXTURE/tree"
+rejects "malformed base tree entries" "invalid or truncated trusted base tree"
+
+reset
+event_pr
+set_ready_release_change
+base_tree_fixture true true
+jq '.sha = "5555555555555555555555555555555555555555"' "$FIXTURE/tree" >"$FIXTURE/tree.new"
+mv "$FIXTURE/tree.new" "$FIXTURE/tree"
+rejects "mismatched base tree SHA" "invalid or truncated trusted base tree"
 
 # Readiness failures and waits.
 reset

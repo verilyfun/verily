@@ -80,13 +80,13 @@ replace_lock_root_version() {
 # Static workflow, MonoSecret, installer and release boundaries.
 # ---------------------------------------------------------------------------
 for required in \
-	"  workflow_run:" "    workflows: [release]" "    types: [completed]" \
-	"  release:" "    types: [published]" \
+	"  workflow_run:" "    workflows: [release, store-release-published]" "    types: [completed]" \
 	"  workflow_dispatch:" "      dry_run:" "        default: true" "permissions: {}" \
-	"  group: ios-store-release" "  cancel-in-progress: false"; do
+	"  group: ios-store-release-\${{ github.event.workflow_run.head_sha || github.sha }}" \
+	"  cancel-in-progress: false"; do
 	file_has "$WORKFLOW" "$required" "workflow trigger/concurrency"
 done
-for bad in "  push:" "  pull_request:" "  schedule:" \
+for bad in "  push:" "  release:" "  pull_request:" "  schedule:" \
 	"contents: write" "id-token" "upload-artifact" "set -x" "altool" \
 	"--upload-app" "--submit" "APP_STORE_CONNECT" "releaseType"; do
 	file_lacks "$WORKFLOW" "$bad" "workflow scope guard"
@@ -125,23 +125,24 @@ preflight_job="$(job_block preflight)"
 dry_run_job="$(job_block dry-run)"
 signed_job="$(job_block signed-build)"
 for needle in "github.repository == 'verilyfun/verily'" "github.ref == 'refs/heads/main'" \
-	"github.event.workflow_run.conclusion == 'success'" "github.event.workflow_run.event == 'push'" \
+	"github.event.workflow_run.conclusion == 'success'" \
+	"github.event.workflow_run.event == 'push'" \
 	"github.event.workflow_run.path == '.github/workflows/release.yml'" \
+	"github.event.workflow_run.event == 'release'" \
+	"github.event.workflow_run.path == '.github/workflows/store-release-published.yml'" \
 	"github.event.workflow_run.head_repository.full_name == 'verilyfun/verily'" \
-	"github.event.workflow_run.head_sha" \
-	"github.event_name == 'release'" "github.event.action == 'published'" \
-	"github.event.release.draft == false" "github.event.release.prerelease == false" \
-	"github.ref_type == 'tag'"; do
+	"github.event.workflow_run.head_sha"; do
 	need "$preflight_job" "$needle" "preflight source guard"
 done
 for needle in "git merge-base --is-ancestor" "refs/remotes/origin/main" "refs/tags/" \
 	"gh api" "tool/store/check_release_version.sh" "fun.verily.app" \
-	".draft == false" ".prerelease == false" ".published_at != null" \
+	".draft == false" ".prerelease == false" ".published_at | type) == \"string\"" \
 	"tool/store/check_signing_readiness.sh" \
 	"ios-store.yml/runs?per_page=100" "display_title == \$title" \
-	"skipping duplicate signing" "EVENT_NAME\" = release" \
-	"published release run must start from stable tag ref" \
-	"published release tag" "is_release=false" "skipping automatic iOS build" "GITHUB_OUTPUT"; do
+	"skipping duplicate signing" "route=release-signal" "route=tag" \
+	"unsupported release workflow_run path" \
+	"published release signal tag" "refs/heads/main" \
+	"is_release=false" "skipping automatic iOS build" "GITHUB_OUTPUT"; do
 	need "$preflight_job" "$needle" "inline source gate"
 done
 for bad in "secrets." "OP_SERVICE_ACCOUNT_TOKEN" "environment:" "monosecret --file" \
@@ -159,10 +160,11 @@ forbid "$WORKFLOW" "github.run_number" "must not use run number"
 forbid "$WORKFLOW" "RUN_NUMBER" "must not use run number"
 need "$signed_job" "name: ios-store" "protected signing environment"
 need "$signed_job" "secrets.OP_SERVICE_ACCOUNT_TOKEN" "protected environment token"
-need "$signed_job" "github.event_name == 'release'" "signed release event guard"
+need "$signed_job" "github.ref == 'refs/heads/main'" "signed main branch restriction"
 need "$signed_job" "Re-verify immutable origin commit, tag and checked-in versions" "signed source recheck"
 need "$signed_job" "bash tool/store/check_release_version.sh --root \"\$PWD\"" "signed metadata recheck"
-need "$signed_job" "published release signing requires the exact stable release tag" "signed release reverify"
+need "$signed_job" "route=release-signal" "signed published signal reverify"
+need "$signed_job" "WORKFLOW_PATH == .github/workflows/store-release-published.yml" "signed signal path reverify"
 need "$signed_job" "bash tool/store/check_signing_readiness.sh \"\$EXPECTED_SHA\"" "signed protected readiness recheck"
 need "$signed_job" "GH_TOKEN: \${{ github.token }}" "signed readiness read token"
 need "$signed_job" "bash tool/store/ios/release.sh signed-build" "signed build script"
@@ -363,7 +365,9 @@ if [ "${MOCK_GH_FAIL:-0}" = 1 ]; then
 	exit 7
 fi
 case "$*" in
-"api repos/verilyfun/verily/releases/tags/"*) printf '%s\n' "${MOCK_RELEASE_JSON:-}" ;;
+"api repos/verilyfun/verily/releases/tags/"*)
+	if [ -n "${MOCK_RELEASE_JSON:-}" ]; then printf '%s\n' "$MOCK_RELEASE_JSON"; else printf 'HTTP 404: Not Found\n' >&2; exit 1; fi
+	;;
 "api --paginate --slurp repos/verilyfun/verily/actions/workflows/ios-store.yml/runs?per_page=100")
 	if [ -n "${MOCK_PRIOR_RUNS:-}" ]; then printf '%s\n' "$MOCK_PRIOR_RUNS"; else printf '%s\n' '[{"workflow_runs":[]}]'; fi
 	;;
@@ -426,21 +430,27 @@ EOF
 	git -C "$dir" rev-parse HEAD
 }
 run_gate() {
-	local repo="$1" event="$2" sha="$3" dry_run="$4" release_json="${5:-}" head_branch="${6:-v0.1.0}" release_tag="${7:-}"
-	local readiness_runs readiness_jobs
+	local repo="$1" event="$2" sha="$3" dry_run="$4" release_json="${5:-}" head_branch="${6:-v0.1.0}"
+	local readiness_runs readiness_jobs env_name path wf_event ref=refs/heads/main
 	readiness_runs="${MOCK_READINESS_RUNS:-$(jq -cn --arg sha "$sha" '{workflow_runs:[{id:12,head_sha:$sha,head_branch:"main",event:"push",path:".github/workflows/signing-readiness.yml",repository:{full_name:"verilyfun/verily"},head_repository:{full_name:"verilyfun/verily"},status:"completed",conclusion:"success",run_number:1,run_attempt:1,run_started_at:"2026-01-01T00:00:00Z"}]}')}"
 	readiness_jobs="${MOCK_READINESS_JOBS:-$(printf '%s\n' 'Reject inherited signing token' 'Android Play signing token present' 'iOS signing token present' | jq -R --arg sha "$sha" '{name:.,head_sha:$sha,status:"completed",conclusion:"success"}' | jq -s '{jobs:.}')}"
+	case "$event" in
+	workflow_run) env_name=workflow_run; path=.github/workflows/release.yml; wf_event=push ;;
+	release-signal) env_name=workflow_run; path=.github/workflows/store-release-published.yml; wf_event=release ;;
+	workflow_dispatch) env_name=workflow_dispatch; path=; wf_event=; head_branch= ;;
+	release) env_name=release; path=; wf_event=; ref=refs/tags/v0.1.0 ;;
+	*) fail "unknown test event $event" ;;
+	esac
 	: >"$TMP/gh.log"
 	: >"$TMP/github.out"
-	local ref=refs/heads/main ref_type=branch
-	if [ "$event" = release ]; then
-		ref=refs/tags/v0.1.0
-		ref_type=tag
-	fi
 	(cd "$repo" && env PATH="$TMP/gate-bin:$PATH" \
-		EVENT_NAME="$event" EVENT_ACTION=published EXPECTED_SHA="$sha" DRY_RUN="$dry_run" \
-		REF="$ref" REF_TYPE="$ref_type" \
-		WORKFLOW_HEAD_BRANCH="$head_branch" RELEASE_TAG="$release_tag" \
+		EVENT_NAME="$env_name" EXPECTED_SHA="$sha" DRY_RUN="$dry_run" \
+		REF="${MOCK_REF-$ref}" \
+		WORKFLOW_CONCLUSION="${MOCK_WORKFLOW_CONCLUSION-success}" \
+		WORKFLOW_EVENT="${MOCK_WORKFLOW_EVENT-$wf_event}" \
+		WORKFLOW_PATH="${MOCK_WORKFLOW_PATH-$path}" \
+		WORKFLOW_HEAD_BRANCH="$head_branch" \
+		WORKFLOW_HEAD_REPOSITORY="${MOCK_WORKFLOW_HEAD_REPOSITORY-verilyfun/verily}" \
 		GH_TOKEN=fixture-token GITHUB_REPOSITORY=verilyfun/verily \
 		GITHUB_OUTPUT="$TMP/github.out" MOCK_GH_LOG="$TMP/gh.log" \
 		MOCK_RELEASE_JSON="$release_json" \
@@ -468,15 +478,53 @@ file_has "$TMP/gh.log" "signing-readiness.yml/runs?head_sha=$sha" "protected pre
 if ! run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" refs/tags/v0.1.0; then
 	fail "inline gate rejected refs/tags release workflow head_branch"
 fi
-if ! run_gate "$repo" release "$sha" false "$VALID_RELEASE_JSON" "" v0.1.0; then
+if ! run_gate "$repo" release-signal "$sha" false "$VALID_RELEASE_JSON" "unexpected-release-head-branch"; then
 	cat "$TMP/gate.out" >&2
-	fail "inline gate rejected later published stable release"
+	fail "inline gate rejected later published stable release signal"
 fi
-file_has "$TMP/github.out" "is_release=true" "published release event output"
-if run_gate "$repo" release "$sha" false "$VALID_RELEASE_JSON" "" v9.9.9; then
-	fail "inline gate accepted mismatched published release tag"
+file_has "$TMP/github.out" "is_release=true" "published release signal output"
+if run_gate "$repo" workflow_run "$sha" false "" v0.1.0; then
+	fail "inline gate accepted tag route before GitHub release publication"
 fi
-need "$(cat "$TMP/gate.out")" "does not match stable version tag" "published release tag mismatch"
+need "$(cat "$TMP/gate.out")" "published GitHub release for v0.1.0 was not found" "delayed publication tag route rejection"
+if ! run_gate "$repo" release-signal "$sha" false "$VALID_RELEASE_JSON" "refs/heads/main"; then
+	fail "inline gate rejected delayed matching stable release signal"
+fi
+file_has "$TMP/github.out" "is_release=true" "delayed publication signal output"
+if run_gate "$repo" release "$sha" false "$VALID_RELEASE_JSON" "v0.1.0"; then
+	fail "inline gate accepted direct release event outside main context"
+fi
+need "$(cat "$TMP/gate.out")" "signing workflows must run on refs/heads/main" "direct release tag ref rejection"
+if ( export MOCK_REF=refs/heads/main; run_gate "$repo" release "$sha" false "$VALID_RELEASE_JSON" "v0.1.0" ); then
+	fail "inline gate accepted direct release event"
+fi
+need "$(cat "$TMP/gate.out")" "unsupported event release" "direct release event rejection"
+if MOCK_REF=refs/tags/v0.1.0 run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" v0.1.0; then
+	fail "inline gate accepted non-main workflow run ref"
+fi
+need "$(cat "$TMP/gate.out")" "signing workflows must run on refs/heads/main" "main branch restriction"
+for spec in \
+	"MOCK_WORKFLOW_CONCLUSION|failure|release workflow_run must have succeeded" \
+	"MOCK_WORKFLOW_HEAD_REPOSITORY|other/repo|release workflow_run must come from verilyfun/verily" \
+	"MOCK_WORKFLOW_PATH|.github/workflows/other.yml|unsupported release workflow_run path" \
+	"MOCK_WORKFLOW_EVENT|release|unsupported release workflow_run path"; do
+	IFS='|' read -r key value needle <<<"$spec"
+	if ( export "$key=$value"; run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" v0.1.0 ); then
+		fail "inline gate accepted invalid route $key=$value"
+	fi
+	need "$(cat "$TMP/gate.out")" "$needle" "route rejection $key=$value"
+done
+if ( export MOCK_WORKFLOW_PATH=.github/workflows/store-release-published.yml MOCK_WORKFLOW_EVENT=push; \
+	run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" v0.1.0 ); then
+	fail "inline gate accepted signal workflow with push event"
+fi
+need "$(cat "$TMP/gate.out")" "unsupported release workflow_run path" "signal route wrong event rejection"
+untagged_repo="$TMP/gate-untagged"
+untagged_sha="$(make_gate_repo "$untagged_repo")"
+if run_gate "$untagged_repo" release-signal "$untagged_sha" false "$VALID_RELEASE_JSON" "v0.1.0"; then
+	fail "published release signal accepted missing tag"
+fi
+need "$(cat "$TMP/gate.out")" "published release signal tag v0.1.0 does not peel" "published signal tag rejection"
 if MOCK_READINESS_RUNS='{"workflow_runs":[]}' run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" v0.1.0; then
 	fail "inline gate accepted missing protected readiness evidence"
 fi
@@ -489,21 +537,32 @@ need "$(cat "$TMP/gate.out")" "signing readiness did not succeed" "failed protec
 prior_runs='[{"workflow_runs":[{"id":55,"display_title":"ios-store '$sha'","event":"workflow_run"}]}]'
 prior_jobs='[{"jobs":[{"name":"Build and validate signed iOS IPA","status":"completed","conclusion":"success"}]}]'
 if ! MOCK_PRIOR_RUNS="$prior_runs" MOCK_PRIOR_JOBS="$prior_jobs" \
-	run_gate "$repo" release "$sha" false "$VALID_RELEASE_JSON" "" v0.1.0; then
+	run_gate "$repo" release-signal "$sha" false "$VALID_RELEASE_JSON" "unexpected-release-head-branch"; then
 	cat "$TMP/gate.out" >&2
-	fail "deduplicated published release run failed"
+	fail "deduplicated published release signal run failed"
 fi
 file_has "$TMP/github.out" "is_release=false" "duplicate published release skip output"
 need "$(cat "$TMP/gate.out")" "skipping duplicate signing" "duplicate skip message"
 if grep -Fq 'signing-readiness.yml/runs' "$TMP/gh.log"; then
 	fail "duplicate automatic signing must skip before readiness lookup"
 fi
+if ! MOCK_PRIOR_RUNS="$prior_runs" MOCK_PRIOR_JOBS="$prior_jobs" \
+	run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" v0.1.0; then
+	fail "tag route should also deduplicate a prior same-SHA signing"
+fi
+file_has "$TMP/github.out" "is_release=false" "same-SHA tag route duplicate skip output"
 if MOCK_PRIOR_RUNS="$prior_runs" MOCK_PRIOR_JOBS='[{"jobs":[{"name":"Build and validate signed iOS IPA","status":"completed","conclusion":"failure"}]}]' \
 	run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" v0.1.0; then
 	:
 else
 	fail "prior failed signing must not suppress a new signing run"
 fi
+other_runs='[{"workflow_runs":[{"id":56,"display_title":"ios-store 4444444444444444444444444444444444444444","event":"workflow_run"}]}]'
+if ! MOCK_PRIOR_RUNS="$other_runs" MOCK_PRIOR_JOBS="$prior_jobs" \
+	run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" v0.1.0; then
+	fail "prior success for another SHA must not suppress this signing run"
+fi
+file_has "$TMP/github.out" "is_release=true" "different-SHA prior success output"
 if ! run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" refs/heads/other; then
 	fail "inline gate failed instead of skipping an unrelated release workflow head_branch"
 fi
@@ -603,7 +662,8 @@ for spec in \
 	"draft|{\"tag_name\":\"v0.1.0\",\"draft\":true,\"prerelease\":false,\"published_at\":\"2026-01-01T00:00:00Z\"}" \
 	"prerelease|{\"tag_name\":\"v0.1.0\",\"draft\":false,\"prerelease\":true,\"published_at\":\"2026-01-01T00:00:00Z\"}" \
 	"wrong-tag|{\"tag_name\":\"v9.9.9\",\"draft\":false,\"prerelease\":false,\"published_at\":\"2026-01-01T00:00:00Z\"}" \
-	"unpublished|{\"tag_name\":\"v0.1.0\",\"draft\":false,\"prerelease\":false,\"published_at\":null}"; do
+	"unpublished|{\"tag_name\":\"v0.1.0\",\"draft\":false,\"prerelease\":false,\"published_at\":null}" \
+	"empty-published-at|{\"tag_name\":\"v0.1.0\",\"draft\":false,\"prerelease\":false,\"published_at\":\"\"}"; do
 	label="${spec%%|*}"; json="${spec#*|}"
 	if run_gate "$release_repo" workflow_run "$tagged_sha" false "$json" v0.1.0; then
 		fail "inline gate accepted $label GitHub release"

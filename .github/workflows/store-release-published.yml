@@ -1,0 +1,47 @@
+name: store-release-published
+
+# Unprivileged published stable release signal.
+#
+# GitHub release events run on refs/tags/*, while the protected ios-store and
+# android-play-aab environments are restricted to main. This workflow has no
+# checkout, secrets, actions, environment or write permission; it only records
+# a successful run for a stable published release. The store workflows listen
+# through workflow_run on main and independently verify path, event, repo,
+# conclusion, immutable SHA, tag, published release, readiness and dedup.
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: >-
+      github.repository == 'verilyfun/verily' &&
+      github.event.action == 'published' &&
+      github.event.release.draft == false &&
+      github.event.release.prerelease == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Record published stable release signal
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ $RELEASE_TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            printf '::error::published release tag %s is not stable vX.Y.Z\n' "$RELEASE_TAG" >&2
+            exit 1
+          }
+          [ "$RELEASE_REF" = "refs/tags/$RELEASE_TAG" ] || {
+            printf '::error::published release ref %s does not match tag %s\n' "$RELEASE_REF" "$RELEASE_TAG" >&2
+            exit 1
+          }
+          [[ $RELEASE_SHA =~ ^[0-9a-f]{40}$ ]] || {
+            printf '::error::published release commit is not a 40-character SHA\n' >&2
+            exit 1
+          }
+          printf 'Published stable release signal: %s at %s\n' "$RELEASE_TAG" "$RELEASE_SHA"

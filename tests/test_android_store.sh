@@ -98,13 +98,13 @@ for script in "$RELEASE" "$INSTALLER"; do
 done
 
 file_has "$WORKFLOW" "  workflow_run:" "automatic trigger"
-file_has "$WORKFLOW" "    workflows: [release]" "release workflow trigger"
+file_has "$WORKFLOW" "    workflows: [release, store-release-published]" "release workflow trigger"
 file_has "$WORKFLOW" "    types: [completed]" "release completion trigger"
-file_has "$WORKFLOW" "  release:" "published release trigger"
-file_has "$WORKFLOW" "    types: [published]" "published release trigger type"
 file_has "$WORKFLOW" "  workflow_dispatch:" "manual trigger"
 file_has "$WORKFLOW" "        default: true" "manual dry-run default"
-for bad in "  push:" "  pull_request:" "  pull_request_target:" \
+file_has "$WORKFLOW" "  group: android-store-release-\${{ github.event.workflow_run.head_sha || github.sha }}" "concurrency group by immutable SHA"
+file_has "$WORKFLOW" "  cancel-in-progress: false" "concurrency no cancellation"
+for bad in "  push:" "  release:" "  pull_request:" "  pull_request_target:" \
 	"  schedule:" "  workflow_call:" "  repository_dispatch:"; do
 	file_lacks "$WORKFLOW" "$bad" "trigger guard"
 done
@@ -140,12 +140,11 @@ need "$pred" "github.repository == 'verilyfun/verily'" "repository guard"
 need "$pred" "github.ref == 'refs/heads/main'" "main ref guard"
 need "$pred" "github.event.workflow_run.conclusion == 'success'" "successful release guard"
 need "$pred" "github.event.workflow_run.event == 'push'" "release push guard"
+need "$pred" "github.event.workflow_run.event == 'release'" "release signal event guard"
 need "$pred" "github.event.workflow_run.path == '.github/workflows/release.yml'" "release path guard"
+need "$pred" "github.event.workflow_run.path == '.github/workflows/store-release-published.yml'" "signal path guard"
 need "$pred" "github.event.workflow_run.head_repository.full_name == 'verilyfun/verily'" "release origin guard"
-need "$pred" "github.event_name == 'release'" "published release event guard"
-need "$pred" "github.event.action == 'published'" "published release action guard"
-need "$pred" "github.event.release.draft == false" "published release draft guard"
-need "$pred" "github.event.release.prerelease == false" "published release prerelease guard"
+need "$pred" "github.event_name == 'workflow_dispatch'" "manual dispatch guard"
 need "$pred" "github.event.workflow_run.head_sha" "immutable event SHA"
 need "$pred" "tool/store/check_release_version.sh" "centralized metadata checker"
 need "$pred" "tool/store/check_signing_readiness.sh" "protected readiness check"
@@ -154,6 +153,12 @@ need "$pred" "display_title == \$title" "dedupe by exact run title"
 need "$pred" "already succeeded" "duplicate skip notice"
 need "$pred" "fun.verily.app" "package check"
 need "$pred" "published, non-draft and non-prerelease" "published release guard"
+need "$pred" "route=release-signal" "release signal route"
+need "$pred" "route=tag" "tag route"
+need "$pred" "unsupported release workflow_run path" "unsupported route rejection"
+need "$pred" "published release signal tag" "published signal tag guard"
+forbid "$pred" "github.event_name == 'release'" "published release direct event guard"
+forbid "$pred" "github.event.release" "published release payload guard"
 for bad in "secrets." "environment:" "monosecret" "install-tools.sh"; do
 	forbid "$pred" "$bad" "preflight credential boundary"
 done
@@ -170,9 +175,14 @@ for field in PLAY_KEYSTORE_BASE64 PLAY_KEYSTORE_PASSWORD PLAY_KEY_ALIAS PLAY_KEY
 	need "$build" "--include $field" "isolated include $field"
 done
 need "$build" "bash tool/store/android/release.sh build-play-aab" "Play build script"
-need "$build" "github.event_name == 'release'" "published release signing job guard"
+need "$build" "github.ref == 'refs/heads/main'" "signed main branch restriction"
+need "$build" "github.event_name == 'workflow_run'" "signed workflow_run job guard"
+need "$build" "github.event.workflow_run.path == '.github/workflows/store-release-published.yml'" "signed signal path guard"
+need "$build" "github.event.workflow_run.event == 'release'" "signed signal event guard"
 need "$build" "Re-verify immutable origin commit and release tag before repository scripts" "signed source recheck"
-need "$build" "published release signing requires the exact stable release tag" "published release source recheck"
+need "$build" "route=release-signal" "signed signal source recheck"
+need "$build" "WORKFLOW_PATH:-} == .github/workflows/store-release-published.yml" "signed signal path reverify"
+need "$build" "signing requires a workflow_run on refs/heads/main" "signed main ref reverify"
 need "$build" "bash tool/store/check_signing_readiness.sh \"\$EXPECTED_SHA\"" "signed protected readiness recheck"
 need "$build" "GH_TOKEN: \${{ github.token }}" "signed readiness read token"
 need "$build" "tool/store/check_release_version.sh --root \"\$PWD\"" "signed metadata recheck"
@@ -259,7 +269,9 @@ set -euo pipefail
 printf '%s\n' "$*" >>"${MOCK_GH_LOG:?}"
 if [ "${MOCK_GH_FAIL:-0}" = 1 ]; then printf 'RAW_GH_API_FAILURE\n' >&2; exit 1; fi
 case "$*" in
-"api repos/verilyfun/verily/releases/tags/"*) printf '%s\n' "${MOCK_RELEASE_JSON:-}" ;;
+"api repos/verilyfun/verily/releases/tags/"*)
+	if [ -n "${MOCK_RELEASE_JSON:-}" ]; then printf '%s\n' "$MOCK_RELEASE_JSON"; else printf 'HTTP 404: Not Found\n' >&2; exit 1; fi
+	;;
 "api --paginate --slurp repos/verilyfun/verily/actions/workflows/android-store.yml/runs?per_page=100")
 	if [ -n "${MOCK_PRIOR_RUNS:-}" ]; then printf '%s\n' "$MOCK_PRIOR_RUNS"; else printf '%s\n' '[{"workflow_runs":[]}]'; fi
 	;;
@@ -396,17 +408,33 @@ file_has "$TMP/preflight-out-valid-ref" "signing=true" "refs/tags head_branch ac
 file_has "$TMP/preflight-gh-valid" "signing-readiness.yml/runs?head_sha=$EXPECTED_SHA" "protected readiness lookup"
 
 (
-	export EVENT_NAME=release EVENT_SHA="$EXPECTED_SHA" REF=refs/tags/v0.1.0 REF_TYPE=tag \
-		RELEASE_TAG=v0.1.0 HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json"
-	preflight_ok release-event "$tagged_repo"
+	export WORKFLOW_PATH=.github/workflows/store-release-published.yml WORKFLOW_EVENT=release \
+		HEAD_BRANCH=unexpected-release-head-branch HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json"
+	preflight_ok release-signal "$tagged_repo"
 )
-file_has "$TMP/preflight-out-release-event" "signing=true" "published release event output"
-file_has "$TMP/preflight-gh-release-event" "signing-readiness.yml/runs?head_sha=$EXPECTED_SHA" "published release readiness lookup"
+file_has "$TMP/preflight-out-release-signal" "signing=true" "published release signal output"
+file_has "$TMP/preflight-gh-release-signal" "signing-readiness.yml/runs?head_sha=$EXPECTED_SHA" "published release readiness lookup"
+
+(
+	export HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON=""
+	preflight_fail delayed-publication-tag "$tagged_repo" "could not query the published GitHub release"
+)
+(
+	export WORKFLOW_PATH=.github/workflows/store-release-published.yml WORKFLOW_EVENT=release \
+		HEAD_BRANCH=refs/heads/main HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json"
+	preflight_ok delayed-publication-signal "$tagged_repo"
+)
+file_has "$TMP/preflight-out-delayed-publication-signal" "signing=true" "delayed publication signal output"
 
 (
 	export EVENT_NAME=release EVENT_SHA="$EXPECTED_SHA" REF=refs/tags/v0.1.0 REF_TYPE=tag \
-		RELEASE_TAG=v9.9.9 HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json"
-	preflight_fail release-event-tag "$tagged_repo" "does not match stable version tag"
+		RELEASE_TAG=v0.1.0 HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json"
+	preflight_fail direct-release "$tagged_repo" "unsupported event: release"
+)
+(
+	export EVENT_NAME=workflow_run REF=refs/tags/v0.1.0 REF_TYPE=tag \
+		HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json"
+	preflight_fail non-main-ref "$tagged_repo" "runs must start from refs/heads/main"
 )
 
 (
@@ -439,6 +467,23 @@ prior_jobs='[{"jobs":[{"name":"Build and verify signed Play AAB","status":"compl
 	preflight_ok prior-failed "$tagged_repo"
 )
 file_has "$TMP/preflight-out-prior-failed" "signing=true" "prior failed signing must not skip"
+other_runs='[{"workflow_runs":[{"id":56,"display_title":"android-store 4444444444444444444444444444444444444444","event":"workflow_run"}]}]'
+(
+	export HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json" \
+		MOCK_PRIOR_RUNS="$other_runs" MOCK_PRIOR_JOBS='[{"jobs":[{"name":"Build and verify signed Play AAB","status":"completed","conclusion":"success"}]}]'
+	preflight_ok prior-other-sha "$tagged_repo"
+)
+file_has "$TMP/preflight-out-prior-other-sha" "signing=true" "different-SHA prior success output"
+(
+	export WORKFLOW_PATH=.github/workflows/store-release-published.yml WORKFLOW_EVENT=release \
+		HEAD_BRANCH=unexpected-release-head-branch HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json" \
+		MOCK_PRIOR_RUNS="$prior_runs" MOCK_PRIOR_JOBS='[{"jobs":[{"name":"Build and verify signed Play AAB","status":"completed","conclusion":"success"}]}]'
+	preflight_ok deduped-signal "$tagged_repo"
+)
+file_has "$TMP/preflight-out-deduped-signal" "signing=false" "same-SHA signal duplicate skip output"
+if grep -Fq 'signing-readiness.yml/runs' "$TMP/preflight-gh-deduped-signal"; then
+	fail "duplicate signal signing must skip before readiness lookup"
+fi
 
 stale_repo="$TMP/preflight-stale"
 EXPECTED_SHA="$(make_repo "$stale_repo")"
@@ -451,16 +496,24 @@ file_has "$TMP/preflight-out-stale-tag" "signing=false" "stale tag skip"
 [[ ! -s $TMP/preflight-gh-stale-tag ]] || fail "preflight queried release API for stale tag"
 
 EXPECTED_SHA="$(git -C "$tagged_repo" rev-parse HEAD)"
-for change in "WORKFLOW_CONCLUSION=failure" "WORKFLOW_EVENT=workflow_dispatch" \
-	"WORKFLOW_PATH=.github/workflows/other.yml" "HEAD_REPOSITORY=other/repo"; do
-	label="skip-${change//\//_}"
+for spec in \
+	"WORKFLOW_CONCLUSION|failure|release workflow_run must have succeeded" \
+	"WORKFLOW_EVENT|workflow_dispatch|unsupported release workflow_run path" \
+	"WORKFLOW_PATH|.github/workflows/other.yml|unsupported release workflow_run path" \
+	"HEAD_REPOSITORY|other/repo|release workflow_run must come from verilyfun/verily"; do
+	IFS='|' read -r key value needle <<<"$spec"
+	label="reject-${key//_/-}"
 	(
-		export "${change?}"
+		export "$key=$value"
 		HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json" \
-			preflight_ok "$label" "$tagged_repo"
+			preflight_fail "$label" "$tagged_repo" "$needle"
 	)
-	file_has "$TMP/preflight-out-$label" "signing=false" "unrelated workflow_run skip"
 done
+(
+	export WORKFLOW_PATH=.github/workflows/store-release-published.yml WORKFLOW_EVENT=push
+	HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json" \
+		preflight_fail reject-signal-wrong-event "$tagged_repo" "unsupported release workflow_run path"
+)
 HEAD_SHA="$EXPECTED_SHA" HEAD_BRANCH=refs/heads/other MOCK_RELEASE_JSON="$valid_release_json" \
 	preflight_ok wrong-branch "$tagged_repo"
 file_has "$TMP/preflight-out-wrong-branch" "signing=false" "wrong tag head_branch skip"
@@ -469,6 +522,7 @@ for spec in \
 	"draft|{\"tag_name\":\"v0.1.0\",\"draft\":true,\"prerelease\":false,\"published_at\":\"2026-01-01T00:00:00Z\"}" \
 	"prerelease|{\"tag_name\":\"v0.1.0\",\"draft\":false,\"prerelease\":true,\"published_at\":\"2026-01-01T00:00:00Z\"}" \
 	"unpublished|{\"tag_name\":\"v0.1.0\",\"draft\":false,\"prerelease\":false,\"published_at\":null}" \
+	"empty-published-at|{\"tag_name\":\"v0.1.0\",\"draft\":false,\"prerelease\":false,\"published_at\":\"\"}" \
 	"wrong-tag|{\"tag_name\":\"v9.9.9\",\"draft\":false,\"prerelease\":false,\"published_at\":\"2026-01-01T00:00:00Z\"}" \
 	"malformed|{\"tag_name\":"; do
 	label="${spec%%|*}"; json="${spec#*|}"

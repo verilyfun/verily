@@ -58,7 +58,8 @@ for file in \
 	"$ROOT/tool/store/android/release.sh" \
 	"$ROOT/.github/workflows/ci.yml" \
 	"$ROOT/.github/workflows/ios-store.yml" \
-	"$ROOT/.github/workflows/android-store.yml"; do
+	"$ROOT/.github/workflows/android-store.yml" \
+	"$ROOT/.github/workflows/store-release-published.yml"; do
 	file_lacks "$file" "py""thon" "no new Python in release checks: $file"
 done
 
@@ -97,24 +98,33 @@ expect_check_fail "expected build mismatch" \
 	"expected build number $next_build does not match build.json build $build_number" \
 	--root "$ROOT" --expect-build "$next_build"
 
-# Workflow guards: signing follows the guarded release workflow_run or a later
-# published stable release, deduplicates both, validates readiness, and never
-# exposes secrets to pull requests.
+# Workflow guards: signing follows the guarded tag release workflow_run or the
+# unprivileged published-release signal through workflow_run on main,
+# deduplicates both routes alternatively, validates readiness, and never
+# exposes secrets to pull requests or tag-ref events.
 for workflow in ios-store android-store; do
 	path="$ROOT/.github/workflows/$workflow.yml"
 	file_has "$path" "  workflow_run:" "$workflow workflow_run trigger"
-	file_has "$path" "    workflows: [release]" "$workflow release workflow source"
+	file_has "$path" "    workflows: [release, store-release-published]" "$workflow release workflow source"
 	file_has "$path" "    types: [completed]" "$workflow completion trigger"
-	file_has "$path" "  release:" "$workflow published release trigger"
-	file_has "$path" "    types: [published]" "$workflow published release trigger type"
-	file_has "$path" "github.event_name == 'release'" "$workflow published release event guard"
-	file_has "$path" "github.event.release.prerelease == false" "$workflow stable release guard"
-	file_has "$path" "github.event.workflow_run.head_sha" "$workflow exact head_sha checkout"
+	file_lacks "$path" "  release:" "$workflow must not run directly on tag-ref release events"
+	file_lacks "$path" "github.event_name == 'release'" "$workflow must not allow a direct release event"
+	file_lacks "$path" "github.event.release" "$workflow must not trust a direct release payload"
+	file_has "$path" "github.ref == 'refs/heads/main'" "$workflow main-only trigger context"
+	file_has "$path" "github.event.workflow_run.conclusion == 'success'" "$workflow successful source run guard"
+	file_has "$path" "github.event.workflow_run.event == 'push'" "$workflow tag release source guard"
+	file_has "$path" "github.event.workflow_run.event == 'release'" "$workflow published signal source guard"
 	file_has "$path" "github.event.workflow_run.path == '.github/workflows/release.yml'" "$workflow release file guard"
+	file_has "$path" "github.event.workflow_run.path == '.github/workflows/store-release-published.yml'" "$workflow signal file guard"
+	file_has "$path" "github.event.workflow_run.head_sha" "$workflow exact head_sha checkout"
+	file_has "$path" "route=tag" "$workflow tag workflow_run route"
+	file_has "$path" "route=release-signal" "$workflow published signal workflow_run route"
+	file_has "$path" "unsupported release workflow_run path" "$workflow unknown route fail-closed"
 	file_has "$path" "tool/store/check_release_version.sh" "$workflow centralized metadata checker"
 	file_has "$path" "tool/store/check_signing_readiness.sh" "$workflow protected readiness check"
 	file_has "$path" "display_title == \$title" "$workflow deduplicates automatic signing runs"
 	file_has "$path" "skipping duplicate signing" "$workflow duplicate skip path"
+	file_has "$path" "github.event.workflow_run.head_sha || github.sha }}" "$workflow concurrency by immutable commit"
 	file_lacks "$path" "github.run_number" "$workflow checked-in counter instead of run number"
 	file_lacks "$path" "read_build_number" "$workflow must reuse checked-in build parser"
 	file_lacks "$path" "read_lock_version" "$workflow must reuse checked-in lock parser"
@@ -127,8 +137,62 @@ for workflow in ios-store android-store; do
 	file_has "$path" "ref: \${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}" "$workflow immutable checkout ref"
 	file_has "$path" "github.event.workflow_run.head_repository.full_name == 'verilyfun/verily'" "$workflow repository origin guard"
 done
-file_has "$ROOT/.github/workflows/ios-store.yml" "github.event.workflow_run.event == 'push'" "ios release push guard"
-file_has "$ROOT/.github/workflows/android-store.yml" "github.event.workflow_run.event == 'push'" "android release push guard"
+
+# The published release signal workflow must stay unprivileged: it only runs
+# on the tag ref, verifies event/ref/SHA format, and writes no secrets or
+# outputs. Store workflows independently verify path, event, repo, SHA, tag,
+# published release and readiness.
+signal="$ROOT/.github/workflows/store-release-published.yml"
+[ -f "$signal" ] || fail "missing store-release-published signal workflow"
+file_has "$signal" "name: store-release-published" "signal workflow name"
+file_has "$signal" "  release:" "signal release trigger"
+file_has "$signal" "    types: [published]" "signal published trigger type"
+file_has "$signal" "permissions: {}" "signal no permission"
+file_has "$signal" "github.repository == 'verilyfun/verily'" "signal repository guard"
+file_has "$signal" "github.event.action == 'published'" "signal published action guard"
+file_has "$signal" "github.event.release.draft == false" "signal draft guard"
+file_has "$signal" "github.event.release.prerelease == false" "signal prerelease guard"
+file_has "$signal" "RELEASE_REF: \${{ github.ref }}" "signal ref input"
+file_has "$signal" "RELEASE_SHA: \${{ github.sha }}" "signal immutable SHA input"
+file_has "$signal" "[[ \$RELEASE_TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\$ ]]" "signal stable tag guard"
+file_has "$signal" "[ \"\$RELEASE_REF\" = \"refs/tags/\$RELEASE_TAG\" ]" "signal tag ref guard"
+[[ $(grep -Fc "permissions:" "$signal") -eq 1 ]] || fail "signal must have only top-level empty permissions"
+file_lacks "$signal" "outputs:" "signal must not emit outputs"
+for bad in "  push:" "  pull_request:" "  workflow_dispatch:" "uses:" "secrets." \
+	"environment:" "contents: write" "actions: write" "actions/checkout" \
+	"GITHUB_TOKEN" "github.token" "monosecret" "lk publish" "set -x"; do
+	file_lacks "$signal" "$bad" "signal privilege guard"
+done
+awk '
+	/^        run: \|$/ { r = 1; next }
+	r {
+		if ($0 == "") { print ""; next }
+		if (substr($0, 1, 10) == "          ") { print substr($0, 11); next }
+		exit
+	}
+' "$signal" >"$TMP/signal.sh"
+[[ -s $TMP/signal.sh ]] || fail "could not extract signal script"
+bash -n "$TMP/signal.sh" || fail "signal script has syntax errors"
+if ! RELEASE_TAG=v1.2.3 RELEASE_REF=refs/tags/v1.2.3 \
+	RELEASE_SHA=1111111111111111111111111111111111111111 \
+	bash "$TMP/signal.sh" >"$TMP/signal.out" 2>&1; then
+	fail "signal script rejected a valid stable release"
+fi
+file_has "$TMP/signal.out" "Published stable release signal: v1.2.3" "signal success message"
+for spec in \
+	"RELEASE_TAG=v1.2.3-beta.1|RELEASE_REF=refs/tags/v1.2.3-beta.1|RELEASE_SHA=1111111111111111111111111111111111111111|not stable vX.Y.Z" \
+	"RELEASE_TAG=v1.2.3|RELEASE_REF=refs/heads/main|RELEASE_SHA=1111111111111111111111111111111111111111|does not match tag" \
+	"RELEASE_TAG=v1.2.3|RELEASE_REF=refs/tags/v1.2.3|RELEASE_SHA=1234|not a 40-character SHA" \
+	"RELEASE_TAG=v1.2.3|RELEASE_REF=refs/tags/v1.2.3|RELEASE_SHA=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|not a 40-character SHA"; do
+	IFS='|' read -r tag_env ref_env sha_env needle <<<"$spec"
+	if env "$tag_env" "$ref_env" "$sha_env" bash "$TMP/signal.sh" >"$TMP/signal-fail.out" 2>&1; then
+		fail "signal script accepted malformed release $spec"
+	fi
+	file_has "$TMP/signal-fail.out" "$needle" "signal rejection $spec"
+done
+if command -v actionlint >/dev/null 2>&1; then
+	actionlint -no-color "$signal" || fail "actionlint rejected store-release-published workflow"
+fi
 for script in tool/store/ios/release.sh tool/store/android/release.sh; do
 	file_has "$ROOT/$script" "tool/store/check_release_version.sh" "$script reuses checked-in metadata checker"
 	file_lacks "$ROOT/$script" "read_build_number" "$script must reuse checked-in build parser"

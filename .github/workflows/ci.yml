@@ -113,8 +113,10 @@ jobs:
   # Reports on every pull request so it can be a required check: ordinary PRs
   # pass at once, while any PR that actually changes the stable app version or
   # monotonic build counter must have current-main signing-readiness evidence.
-  # Keep it free of checkouts, secrets, environments and job conditions (a
-  # skipped required check counts as passing).
+  # A one-time bootstrap PR adding build.json and signing-readiness.yml to a
+  # trusted base that lacks both may pass only with unchanged synchronized
+  # manifests and build 1. Keep it free of checkouts, secrets, environments and
+  # job conditions (a skipped required check counts as passing).
   signing-readiness:
     name: Store signing readiness
     runs-on: ubuntu-latest
@@ -137,7 +139,9 @@ jobs:
           die() { printf '::error::Store signing readiness: %s\n' "$*" >&2; exit 1; }
           skip() { echo "$*"; exit 0; }
           repo=verilyfun/verily
+          readiness_workflow=.github/workflows/signing-readiness.yml
           release_files=(Cargo.toml Cargo.lock leptoskit.toml build.json)
+          guarded_files=("${release_files[@]}" "$readiness_workflow")
 
           case "$GITHUB_EVENT_NAME" in
           push)
@@ -167,14 +171,14 @@ jobs:
               "repos/$repo/pulls/$PR_NUMBER/files?per_page=100" 2>/dev/null)" ||
               die 'could not list pull request files'
             release_touched=false
-            for path in "${release_files[@]}"; do
+            for path in "${guarded_files[@]}"; do
               if grep -Fxq -- "$path" <<<"$changed"; then
                 release_touched=true
                 break
               fi
             done
             if [[ $release_touched != true ]]; then
-              skip 'No release version or build files changed. Nothing to check.'
+              skip 'No release version, build or readiness files changed. Nothing to check.'
             fi
           else
             base="$(gh api "repos/$repo/compare/main...$head" 2>/dev/null | jq -er '.merge_base_commit.sha')" ||
@@ -191,6 +195,7 @@ jobs:
             ' >/dev/null; then
               return 1
             fi
+            mkdir -p "$(dirname "$out")" || return 1
             printf '%s' "$json" | jq -er '.content' | tr -d '\r\n' | base64 --decode >"$out" || return 1
             [ -s "$out" ]
           }
@@ -203,10 +208,51 @@ jobs:
           }
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          fetch_snapshot "$repo" "$base" "$tmp/base" ||
-            die 'could not fetch trusted base release metadata'
+
+          base_commit="$(gh api "repos/$repo/git/commits/$base" 2>/dev/null)" ||
+            die 'could not read trusted base commit tree'
+          base_tree_sha="$(printf '%s' "$base_commit" | jq -er '.tree.sha')" ||
+            die 'invalid trusted base commit tree'
+          [[ $base_tree_sha =~ ^[0-9a-f]{40}$ ]] || die 'invalid trusted base tree SHA'
+          base_tree="$(gh api "repos/$repo/git/trees/$base_tree_sha?recursive=1" 2>/dev/null)" ||
+            die 'could not read trusted base tree'
+          printf '%s' "$base_tree" | jq -e --arg sha "$base_tree_sha" '
+            type == "object" and .sha == $sha and .truncated == false and
+            (.tree | type == "array") and
+            all(.tree[]; type == "object" and (.path | type) == "string" and (.type | type) == "string")
+          ' >/dev/null || die 'invalid or truncated trusted base tree'
+          base_has_build=false
+          base_has_readiness=false
+          if printf '%s' "$base_tree" | jq -e '
+            .tree | any(.path == "build.json" and .type == "blob")
+          ' >/dev/null; then
+            base_has_build=true
+          fi
+          if printf '%s' "$base_tree" | jq -e --arg path "$readiness_workflow" '
+            .tree | any(.path == $path and .type == "blob")
+          ' >/dev/null; then
+            base_has_readiness=true
+          fi
+          [[ $base_has_build == "$base_has_readiness" ]] ||
+            die "trusted base must contain both build.json and $readiness_workflow or neither"
+          bootstrap=false
+          if [[ $base_has_build == false ]]; then
+            bootstrap=true
+          fi
+
+          mkdir -p "$tmp/base"
+          for path in Cargo.toml Cargo.lock leptoskit.toml; do
+            fetch_file "$repo" "$base" "$path" "$tmp/base/$path" ||
+              die 'could not fetch trusted base release metadata'
+          done
+          if [[ $base_has_build == true ]]; then
+            fetch_file "$repo" "$base" build.json "$tmp/base/build.json" ||
+              die 'could not fetch trusted base release metadata'
+          fi
           fetch_snapshot "$head_repo" "$head" "$tmp/head" ||
             die 'could not fetch pull request release metadata'
+          fetch_file "$head_repo" "$head" "$readiness_workflow" "$tmp/head-readiness.yml" ||
+            die 'could not fetch pull request signing-readiness workflow'
 
           toml_value() {
             local file="$1" section="$2" key="$3"
@@ -288,25 +334,46 @@ jobs:
             [ -n "$value" ] || return 1
             printf '%s\n' "$value"
           }
-          parse_snapshot() {
-            local dir="$1" cargo_version app_version lock_version build_number
+          parse_manifest_version() {
+            local dir="$1" cargo_version app_version lock_version
             cargo_version="$(toml_value "$dir/Cargo.toml" package version)" || return 1
             app_version="$(toml_value "$dir/leptoskit.toml" app version)" || return 1
             lock_version="$(read_lock_version "$dir/Cargo.lock")" || return 1
-            build_number="$(read_build_number "$dir/build.json")" || return 1
             [[ $cargo_version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || return 1
             [[ $app_version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || return 1
             [ "$app_version" = "$cargo_version" ] || return 1
             [ "$lock_version" = "$cargo_version" ] || return 1
-            [[ $build_number =~ ^[1-9][0-9]*$ ]] || return 1
-            printf '%s %s\n' "$cargo_version" "$build_number"
+            printf '%s\n' "$cargo_version"
           }
-          base_meta="$(parse_snapshot "$tmp/base")" || die 'base release metadata is invalid'
-          read -r base_version base_build <<<"$base_meta"
+          parse_snapshot() {
+            local dir="$1" version build_number
+            version="$(parse_manifest_version "$dir")" || return 1
+            build_number="$(read_build_number "$dir/build.json")" || return 1
+            [[ $build_number =~ ^[1-9][0-9]*$ ]] || return 1
+            printf '%s %s\n' "$version" "$build_number"
+          }
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            [[ ${PR_BASE_REF:-} == main ]] || die 'release/version changes must target main'
+          fi
           head_meta="$(parse_snapshot "$tmp/head")" || die 'pull request release metadata is invalid'
           read -r head_version head_build <<<"$head_meta"
-          [ -n "$base_version" ] && [ -n "$head_version" ] ||
-            die 'release version metadata is invalid'
+          [ -n "$head_version" ] || die 'release version metadata is invalid'
+          if [[ $bootstrap == true ]]; then
+            base_version="$(parse_manifest_version "$tmp/base")" ||
+              die 'trusted base release metadata is invalid'
+            [[ $head_version == "$base_version" ]] ||
+              die "bootstrap requires unchanged app version (base $base_version, head $head_version)"
+            [[ $head_build == 1 ]] ||
+              die "bootstrap requires build.json build 1 with unchanged version (got $head_build)"
+            main="$(gh api "repos/$repo/git/ref/heads/main" 2>/dev/null | jq -er '.object.sha')" ||
+              die 'could not read main'
+            [[ $main == "$base" ]] ||
+              die "release base $base is not current main $main; update the pull request before merging"
+            skip "Bootstrap release metadata accepted: trusted base has no build.json or signing-readiness workflow, head keeps version $head_version and adds build 1 and the readiness workflow; readiness runs are required after this bootstrap merges."
+          fi
+          base_meta="$(parse_snapshot "$tmp/base")" || die 'base release metadata is invalid'
+          read -r base_version base_build <<<"$base_meta"
+          [ -n "$base_version" ] || die 'release version metadata is invalid'
 
           if [[ $base_version == "$head_version" && $base_build == "$head_build" ]]; then
             skip 'No app version or build counter change. Nothing to check.'
@@ -317,9 +384,6 @@ jobs:
           else
             ((head_build > base_build)) ||
               die "build.json must increase monotonically (base $base_build, head $head_build)"
-          fi
-          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
-            [[ ${PR_BASE_REF:-} == main ]] || die 'release/version changes must target main'
           fi
 
           # Sixty ten-second waits cover a readiness run started by the same push.
