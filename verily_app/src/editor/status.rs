@@ -1005,6 +1005,12 @@ pub(super) mod tests {
 		assert_eq!(saver(&screen), ButtonState::Ready);
 		assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [1, 0]);
 		assert_eq!(screen.navigation.current(), river_editor());
+
+		// The page began to read the draft before the new words were stored. What
+		// it read arrives last, and is older than what the form knows.
+		screen.later(action(DraftStatus::Draft));
+		assert_eq!(screen.title(), FILM);
+		assert_eq!([screen.shows(SAVED), screen.shows(NEWER)], [1, 0]);
 		screen.type_title(PHOTO);
 		save(&mut screen, 3);
 		screen.settle();

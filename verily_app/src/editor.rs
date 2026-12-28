@@ -265,10 +265,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let is_saved = move || compose(false).is_ok_and(|form| saved_form.matches(&form));
 
 	// Every answer says where the action stands. It fills the form the first
-	// time, and again with anything new, but never replaces unsaved edits.
+	// time, and again with anything new, but never replaces unsaved edits. One
+	// that was read before the last save can arrive after it, and says nothing
+	// new: versions only go up.
 	let answered = existing.data_updated_at();
 	if let Some(loaded) = saved
 		&& synced.get() != answered
+		&& loaded.revision >= revision.get()
 	{
 		synced.set(answered);
 		let shown = revision.get();
