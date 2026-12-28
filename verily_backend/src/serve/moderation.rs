@@ -1097,6 +1097,7 @@ const REPORTS_PER_OWNER_PER_DAY: u64 = 20;
 const MODERATION_APPEAL_WINDOW: Duration = Duration::days(7);
 
 const REPORT_TARGET: &str = "find the account answerable for a reported item";
+const REPORTED_NAME: &str = "show a reviewer the name of a reported account";
 
 /// The account answerable for a target. A draft, a proof or an id the
 /// reporter cannot see is not found, the same way, so a report never
@@ -1236,6 +1237,11 @@ pub async fn report_content(
 		},
 	)
 	.await?;
+	// Its owner can change the name before anyone looks, and for an account the
+	// name is all there is to see. Only staff ever read the trail.
+	if let Some(target) = target(&system, &row).await? {
+		audit(tx, row.id, reporter, "named", &target.name()).await?;
+	}
 	case_dto(tx, row, reporter).await
 }
 
@@ -1378,8 +1384,16 @@ pub async fn get_moderation_case(
 			created_at_unix: entry.created_at.timestamp(),
 		})
 		.collect();
+	let reported = if case.target_kind == "account" {
+		// People can only read their own account, and nobody opens a case about
+		// theirs. Of a reported one, this reads nothing but the name.
+		let system = cx.db().connection().system(REPORTED_NAME);
+		reported_content(&system, &case).await?
+	} else {
+		reported_content(cx.db(), &case).await?
+	};
 	Ok(ModerationCaseDetail {
-		reported: reported_content(cx.db(), &case).await?,
+		reported,
 		case: staff_dto(case),
 		decided_by_viewer,
 		audit,
@@ -1443,6 +1457,15 @@ impl Target {
 	fn title(self) -> String {
 		match self {
 			Self::Action(action) => action.title,
+			Self::Account(name) => name,
+			Self::App(app) => app.name,
+		}
+	}
+
+	/// The name that says whose it is.
+	fn name(self) -> String {
+		match self {
+			Self::Action(action) => action.creator_display_name,
 			Self::Account(name) => name,
 			Self::App(app) => app.name,
 		}

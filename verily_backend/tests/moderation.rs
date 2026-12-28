@@ -14,6 +14,7 @@ use verily_api::ReportCategory;
 use verily_app::ops::AppealModeration;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
+use verily_app::ops::CloseAccount;
 use verily_app::ops::CreateApp;
 use verily_app::ops::GetAction;
 use verily_app::ops::GetModerationCase;
@@ -25,6 +26,8 @@ use verily_app::ops::PublishAction;
 use verily_app::ops::ReportContent;
 use verily_app::ops::ReviewModerationCase;
 use verily_app::ops::SaveAction;
+use verily_app::ops::SetCreatorName;
+use verily_app::ops::UpdateApp;
 use verily_backend::schema::ModerationCaseRow as StoredCase;
 use verily_backend::schema::NewModerationCaseRow;
 
@@ -416,8 +419,8 @@ async fn a_repeated_report_returns_the_same_case_once() {
 		)
 		.await
 		.unwrap();
-	assert_eq!(detail.audit.len(), 1);
-	assert_eq!(detail.audit[0].action, "reported");
+	let steps: Vec<_> = detail.audit.iter().map(|step| &step.action).collect();
+	assert_eq!(steps, ["reported", "named"]);
 	assert_ne!(scene.report(ReportCategory::Fraud).await.id, first.id);
 }
 
@@ -776,9 +779,9 @@ async fn an_appeal_keeps_the_hold_until_someone_else_decides_it() {
 			.iter()
 			.map(|entry| entry.action.as_str())
 			.collect::<Vec<_>>(),
-		["reported", "held", "appealed", "cleared"]
+		["reported", "named", "held", "appealed", "cleared"]
 	);
-	assert_eq!(trail[2].note, REASON);
+	assert_eq!(trail[3].note, REASON);
 }
 
 /// The owner can appeal once, so nobody may answer it by accident.
@@ -806,7 +809,7 @@ async fn a_decision_on_a_report_never_answers_an_appeal_that_came_in_since() {
 	}
 	let detail = scene.detail(&scene.other_staff, &case.id).await;
 	assert_eq!(detail.case.status, "appealed");
-	assert_eq!(detail.audit.len(), 3);
+	assert_eq!(detail.audit.len(), 4, "reported, named, held and appealed");
 	let lifted = scene
 		.review_seen(&scene.other_staff, &case.id, "appealed", "cleared")
 		.await
@@ -895,6 +898,92 @@ async fn a_reviewer_reads_what_was_reported() {
 	assert_eq!(reported[1].title, "Mural crossing");
 	assert_eq!(reported[2].title, "Mural club");
 	assert!(!reported[3].title.contains('@'), "{:?}", reported[3]);
+}
+
+/// For an account the name is all there is to see, and whoever is reported can
+/// change it before anyone looks.
+#[tokio::test]
+async fn a_new_name_never_hides_the_one_that_was_reported() {
+	let scene = Scene::new().await;
+	let world = &scene.world;
+	let rename = async |name: &str| {
+		let rename = SetCreatorName { name: name.into() };
+		let renamed = world.call(&scene.creator.identity, rename).await;
+		renamed.unwrap();
+	};
+	rename("Mural Fan").await;
+	let app = CreateApp {
+		name: "Mural club".into(),
+		slug: "mural-club".into(),
+		webhook_url: None,
+	};
+	let app = world.call(&scene.creator.identity, app).await.unwrap().app;
+	let attempt = BeginAttempt {
+		action_id: scene.action.clone(),
+	};
+	let attempt = world.call(&scene.reporter.identity, attempt).await.unwrap();
+	let creator = scene.creator.account().to_string();
+	let targets = [
+		("action", scene.action.as_str(), "Mural Fan"),
+		("attempt", &attempt.attempt_id, "Mural Fan"),
+		("account", &creator, "Mural Fan"),
+		("app", &app.id, "Mural club"),
+	];
+	let category = ReportCategory::Harassment;
+	let mut cases = Vec::new();
+	for (kind, id, name) in targets {
+		let case = report(world, &scene.reporter, kind, id, category).await;
+		cases.push((case.unwrap().id, kind, name));
+	}
+
+	rename("Ada").await;
+	let other = UpdateApp {
+		app_id: app.id.clone(),
+		name: "Reading club".into(),
+		webhook_url: None,
+		active: true,
+	};
+	world.call(&scene.creator.identity, other).await.unwrap();
+	// The same report again is still about the name that was seen then.
+	for (kind, id, _) in targets {
+		let again = report(world, &scene.reporter, kind, id, category).await;
+		assert!(
+			cases
+				.iter()
+				.any(|(case, ..)| *case == again.as_ref().unwrap().id)
+		);
+	}
+	let named = async |case: &str| {
+		let steps = scene.detail(&scene.staff, case).await.audit;
+		let named = steps.into_iter().filter(|step| step.action == "named");
+		named.map(|step| step.note).collect::<Vec<_>>()
+	};
+	for (case, kind, name) in &cases {
+		assert_eq!(named(case).await, [*name], "{kind}");
+	}
+	let now = async |case: usize| {
+		let detail = scene.detail(&scene.staff, &cases[case].0).await;
+		detail.reported.unwrap().title
+	};
+	assert_eq!([now(2).await, now(3).await], ["Ada", "Reading club"]);
+
+	// Neither side of a case learns what its trail says.
+	for who in [&scene.creator, &scene.reporter] {
+		let told = serde_json::to_string(&scene.mine(who).await).unwrap();
+		assert!(!told.contains("Mural Fan") && !told.contains("Mural club"));
+		let read = GetModerationCase {
+			case_id: cases[2].0.clone(),
+		};
+		assert_forbidden(world.call(&who.identity, read).await, "notReviewer");
+	}
+
+	// Closing the account ends no case, so the trail keeps the name as well.
+	let close = CloseAccount {
+		confirmation: "DELETE".into(),
+	};
+	world.call(&scene.creator.identity, close).await.unwrap();
+	assert_eq!(now(2).await, "Closed account");
+	assert_eq!(named(&cases[2].0).await, ["Mural Fan"]);
 }
 
 #[tokio::test]

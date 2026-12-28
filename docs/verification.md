@@ -831,11 +831,16 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   - Reviewers see the report and its audit trail; the owner sees the decision
     but never who reported it. Nobody opens the staff view of a case they
     reported or one about themselves, and nobody decides one.
+  - The trail keeps the name that people saw when the report came in: the
+    account's, the App's, or that of the action's creator. Its owner can change
+    the name before a reviewer looks. Only reviewers read the trail.
   - The owner may appeal a decision once, within seven days. The hold stays
     while they wait, and someone other than the original reviewer decides.
     A decision only counts for the state the reviewer had on screen, so a late
     one about the report never answers the appeal.
   - The audit trail is append-only: a trigger rejects UPDATE and DELETE.
+  - Closing an account changes nothing about its cases. The report, what its
+    owner wrote in an appeal, and the trail with the name in it all stay.
 - **Abuse gate** (`verily-abuse-v2`) compares a proof with what came in within
   a day of it, and with every recording ever handed in.
   - Media and motion are checked as they arrive, before a model is paid or a
