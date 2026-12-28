@@ -66,8 +66,10 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/ktlint.jar"
-          # Maven Central sometimes turns a shared address away for a moment.
+          # Maven Central sometimes turns a shared address away for a moment, with a
+          # 403 that curl doesn't try again on its own.
           curl --fail --silent --show-error --location --retry 5 --retry-delay 5 \
+            --retry-all-errors \
             -o "$jar" \
             "https://repo1.maven.org/maven2/com/pinterest/ktlint/ktlint-cli/1.8.0/ktlint-cli-1.8.0-all.jar"
           got="sha256-$(openssl dgst -sha256 -binary "$jar" | base64)"
@@ -315,6 +317,7 @@ jobs:
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
           curl --fail --silent --show-error --location --retry 5 --retry-delay 5 \
+            --retry-all-errors \
             -o "$tmp/agave.tar.bz2" \
             "https://github.com/anza-xyz/agave/releases/download/v4.4.1/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
           got="sha256-$(openssl dgst -sha256 -binary "$tmp/agave.tar.bz2" | base64)"
@@ -322,6 +325,7 @@ jobs:
           tar -xjf "$tmp/agave.tar.bz2" -C "$tmp" solana-release/bin/cargo-build-sbf
           sudo install -m 0755 "$tmp/solana-release/bin/cargo-build-sbf" /usr/local/bin/cargo-build-sbf
           curl --fail --silent --show-error --location --retry 5 --retry-delay 5 \
+            --retry-all-errors \
             -o "$tmp/platform-tools.tar.bz2" \
             "https://github.com/anza-xyz/platform-tools/releases/download/v1.57/platform-tools-linux-x86_64.tar.bz2"
           got="sha256-$(openssl dgst -sha256 -binary "$tmp/platform-tools.tar.bz2" | base64)"
