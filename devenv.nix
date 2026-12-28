@@ -11,6 +11,7 @@ let
   extra = inputs.ifiokjr-nixpkgs.packages.${pkgs.stdenv.system};
   toolPkgs = inputs.ifiokjr-nixpkgs-tools.packages.${pkgs.stdenv.system};
   pinaPkgs = inputs.ifiokjr-nixpkgs-pina.packages.${pkgs.stdenv.system};
+  monoPkgs = inputs.ifiokjr-nixpkgs-monochange.packages.${pkgs.stdenv.system};
   # The tools this repository runs actively, kept off the shared nixpkgs pin so
   # their releases cannot drag Agave and sbpf-linker along. MonoSecret ships an
   # attested prebuilt, so it needs no aws-lc override.
@@ -154,6 +155,7 @@ in
       rustToolchain
       extra.agave
       mdt
+      monoPkgs.monochange
       pinaPkgs.pina
       extra.sbpf-linker
     ]
