@@ -393,6 +393,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 
 	// Its reward has ended and it has closed. The server would publish it, but
 	// only as something that's over.
+	let is_over = move || schedule.funding.get() == DraftFunding::Ended && schedule.has_closed();
 	let show_over = move || {
 		notice.set_with(l10n.editor_closed_unpublished().to_owned(), Way::ANEW);
 	};
@@ -629,6 +630,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			move || {
 				if status.get() == DraftStatus::Paused {
 					set_paused(false);
+				} else if !publishing() && is_over() {
+					// It closed while the page asked.
+					confirming.set(false);
+					show_over();
 				} else if !publishing()
 					&& let Some((action_id, revision)) = saved_id.get().zip(revision.get())
 				{
@@ -697,9 +702,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					// It may have been funded elsewhere since this was read.
 					existing.refetch();
 				}
-				_ if schedule.funding.get() == DraftFunding::Ended && schedule.has_closed() => {
-					show_over();
-				}
+				_ if is_over() => show_over(),
 				_ => ask(),
 			}
 		};

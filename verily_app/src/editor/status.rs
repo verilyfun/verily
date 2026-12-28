@@ -1149,10 +1149,17 @@ pub(super) mod tests {
 		};
 
 		// Until it closes, people can still do it without a reward.
-		let screen = publish(DraftFunding::Ended, -1);
+		let mut screen = publish(DraftFunding::Ended, -1);
 		assert_eq!([screen.shows(WITHOUT), screen.shows(OVER)], [1, 0]);
 		assert_eq!(screen.buttons(&WAYS), [0, 0]);
 		assert!(screen.scrolls().is_empty());
+		// It can close before she answers, and the server would still publish it.
+		clock(0);
+		screen.press("Publish now");
+		screen.settle();
+		assert_eq!([screen.shows(CONFIRM), screen.shows(OVER)], [0, 1]);
+		assert_eq!(screen.buttons(&WAYS), [1, 1]);
+		assert_eq!(times_sent::<PublishAction>(), 0);
 
 		// The buttons take the place of the one she pressed, at the page's end.
 		let screen = publish(DraftFunding::Ended, 0);

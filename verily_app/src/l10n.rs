@@ -1209,7 +1209,7 @@ pub trait Messages: Send + Sync {
 	fn approve_withdrawn(&self) -> &'static str;
 	/// Below approveRewardEnded. An agent can't do it.
 	///
-	/// `Nothing was published. You can still publish the draft yourself, without the reward.`
+	/// `Nothing was published. Open the draft to publish it yourself without the reward, or to post a new action if it has closed.`
 	fn approve_without_reward(&self) -> &'static str;
 	/// The phone is confirming the change.
 	///
@@ -7746,7 +7746,7 @@ impl Messages for En {
 		"Your agent took this back"
 	}
 	fn approve_without_reward(&self) -> &'static str {
-		"Nothing was published. You can still publish the draft yourself, without the reward."
+		"Nothing was published. Open the draft to publish it yourself without the reward, or to post a new action if it has closed."
 	}
 	fn approve_working(&self) -> &'static str {
 		"Confirming…"

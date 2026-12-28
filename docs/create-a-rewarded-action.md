@@ -313,7 +313,7 @@ ends while the question is open, Verily doesn't publish and tells you why.
 passed, nobody could earn the reward. Until you fund it, choose a later date and
 save again. After that the date is fixed, so Verily doesn't publish the draft.
 If you try, the form says so and shows two buttons. The draft in **Create** has
-them too:
+them too, the first one for as long as money can still be in escrow:
 
 1. **Your reward** opens the card where you
    [end the reward](#end-the-reward-early), if it's still running, and
@@ -745,8 +745,8 @@ These catch people out:
   Verily after five minutes.
 - **Publish before the reward ends.** After that, publishing the draft answers
   422 `reward_ended`, because a published action can't get a new reward. Its
-  creator can still publish it without one in Verily. A paused action isn't
-  refused.
+  creator can still publish it without one in Verily, unless it has closed. Then
+  post a new action. A paused action isn't refused.
 - **The API doesn't report uptake.** Count the confirmations that were accepted,
   or read [the numbers in Verily](#see-who-takes-it-up).
 
@@ -818,7 +818,8 @@ read it. The agent sees the request as `outdated`. It has to read the action
 again and make a new request.
 
 **If you see "The reward has ended", nothing was published.**
-Open the draft and publish it yourself, without the reward.
+Open the draft and publish it yourself, without the reward. If it has closed
+too, post a new action instead.
 
 An agent can edit a draft until you start to fund it, and again once Verily has
 seen that no money was locked. After an action is published, an agent can only
@@ -836,7 +837,7 @@ Read the `error` code when a call is refused. Six of them need a person:
 - `reward_not_funded`: the reward isn't in escrow yet. Fund it, then publish
   again.
 - `reward_ended`: the payouts ended before the action was published. Publish it
-  in Verily without a reward, or post a new action.
+  in Verily without a reward. If it has closed too, post a new action.
 - `reward_ends_before_opening`: payouts end before people have an hour to earn
   one. The agent can send an earlier `opensAt`, or you choose a later end in
   Verily. Once the reward is funded, you can only end it, under **Your reward** in

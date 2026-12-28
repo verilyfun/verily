@@ -902,7 +902,7 @@ impl Target {
 			{
 				return Err(unprocessable(
 					"reward_ended",
-					"This action's reward has ended, so it would go live without one. Its creator can still publish it in the Verily app.",
+					"This action's reward has ended, so it would go live without one. Its creator can still publish it in the Verily app, unless it has closed. Then post a new action.",
 				));
 			}
 		}

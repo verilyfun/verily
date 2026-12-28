@@ -598,7 +598,8 @@ async fn the_owner_sees_which_secret_signs_and_until_when_the_last_one_does() {
 	assert_eq!(scene.secret().await, (true, Some(2), ends(first)));
 	scene.rotate_secret().await;
 	let second = rotated(&scene).await;
-	assert!(second > first);
+	// SQLite keeps milliseconds, and both can fall into the same one.
+	assert!(second >= first);
 	assert_eq!(scene.secret().await, (true, Some(3), ends(second)));
 	let almost = Utc::now() - day + Duration::minutes(1);
 	scene

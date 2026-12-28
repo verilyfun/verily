@@ -5955,7 +5955,7 @@
   "@approveRewardEnded": {
     "description": "The request was to publish a draft with its reward."
   },
-  "approveWithoutReward": "Nothing was published. You can still publish the draft yourself, without the reward.",
+  "approveWithoutReward": "Nothing was published. Open the draft to publish it yourself without the reward, or to post a new action if it has closed.",
   "@approveWithoutReward": {
     "description": "Below approveRewardEnded. An agent can't do it."
   },
