@@ -776,10 +776,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let action = saved_id.get().unwrap_or_default();
 	let copy = make_copy(navigation.clone(), action.clone());
 	let unnamed = unnamed::notice(&navigation);
-	let view = move || {
-		navigation.navigate(Action {
-			action: action.clone(),
-		});
+	let view = {
+		let navigation = navigation.clone();
+		move || {
+			navigation.navigate(Action {
+				action: action.clone(),
+			});
+		}
 	};
 
 	let (heading, subtitle) = if !status.get().is_draft() {
@@ -1146,7 +1149,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 													proofs
 														.get()
 														.into_iter()
-														.map(|kind| rules.fields(kind, problems))
+														.map(|kind| {
+															rules.fields(
+																kind,
+																problems,
+																&navigation,
+															)
+														})
 														.collect::<Vec<_>>(),
 												),
 											)
