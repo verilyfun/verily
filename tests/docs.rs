@@ -808,6 +808,8 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 		fs::read_to_string(root.join("Dockerfile")).expect("failed to read Dockerfile");
 	let release_yml = fs::read_to_string(root.join(".github/workflows/release.yml"))
 		.expect("failed to read .github/workflows/release.yml");
+	let deploy_yml = fs::read_to_string(root.join(".github/workflows/deploy.yml"))
+		.expect("failed to read .github/workflows/deploy.yml");
 
 	let kit_port = extract_toml_string(&leptoskit_toml, "serve", "port")
 		.expect("serve.port in leptoskit.toml");
@@ -867,6 +869,12 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 		"release.yml must install leptoskit_cli {version}"
 	);
 	assert!(
+		deploy_yml.contains(&format!(
+			"cargo install leptoskit_cli --version {version} --locked"
+		)),
+		"deploy.yml must install leptoskit_cli {version}"
+	);
+	assert!(
 		devenv_nix.contains(r#"leptoskitCliRoot = ".devlogs/lk-${leptoskitVersion}";"#)
 			&& devenv_nix.contains("\"cli:install\"")
 			&& devenv_nix.contains(
@@ -895,6 +903,90 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 	}
 	for required in ["leptoskit", "leptoskit_bridge", "solana_kit_leptoskit"] {
 		assert!(pins.contains(required), "missing {required} workspace pin");
+	}
+}
+
+#[test]
+fn deploy_workflow_guards_protected_release_tags_and_production() {
+	let root = repo_root();
+	let deploy_yml = fs::read_to_string(root.join(".github/workflows/deploy.yml"))
+		.expect("failed to read .github/workflows/deploy.yml");
+	let deploy_doc = fs::read_to_string(root.join("docs/deploying.md"))
+		.expect("failed to read docs/deploying.md");
+
+	assert!(
+		!deploy_yml.contains("workflow_dispatch") && !deploy_yml.contains("pull_request"),
+		"deploy.yml must run only from release tag pushes"
+	);
+	assert!(
+		deploy_yml.contains("tags:") && deploy_yml.contains("\"v*\""),
+		"deploy.yml must trigger on release tags"
+	);
+
+	let (preflight, deploy) = deploy_yml
+		.split_once("\n  deploy:\n")
+		.expect("deploy.yml must have a deploy job");
+	assert!(
+		!preflight.contains("secrets.") && !preflight.contains("environment: production"),
+		"the preflight job must not receive production secrets or the environment"
+	);
+	for guard in [
+		"github.ref_protected",
+		"^v(0|[1-9][0-9]*)",
+		"merge-base --is-ancestor",
+		"origin/main",
+		"actions/workflows/ci.yml/runs",
+		"head_sha",
+		".leptoskitignore",
+		"[cloud].project",
+		"[cloud.environments.production]",
+	] {
+		assert!(
+			preflight.contains(guard),
+			"deploy.yml preflight is missing guard `{guard}`"
+		);
+	}
+
+	assert!(
+		deploy.contains("environment: production"),
+		"deploy.yml must scope credentials to the production environment"
+	);
+	assert!(
+		deploy.contains("concurrency:")
+			&& deploy.contains("group: deploy-production")
+			&& deploy.contains("cancel-in-progress: false"),
+		"deploy.yml must serialize production releases without cancelling a rollout"
+	);
+	assert!(
+		deploy.contains("secrets.LEPTOSKIT_CLOUD_TOKEN"),
+		"deploy.yml must keep the Cloud token in the deploy job"
+	);
+	let recheck_at = deploy
+		.find("Recheck release tag is still the newest on main")
+		.expect("deploy.yml must recheck for a stale tag before deploying");
+	let secret_at = deploy
+		.find("secrets.LEPTOSKIT_CLOUD_TOKEN")
+		.expect("deploy.yml must use the production Cloud token");
+	assert!(
+		recheck_at < secret_at,
+		"deploy.yml must recheck the release is current before using the Cloud token"
+	);
+	assert!(
+		deploy.contains("lk cloud deploy --project verily --environment production"),
+		"deploy.yml must deploy the verily project to production with the pinned CLI"
+	);
+
+	for expected in [
+		"[cloud]",
+		".leptoskitignore",
+		"LEPTOSKIT_CLOUD_TOKEN",
+		"lk cloud deploy --project verily --environment production",
+		"vX.Y.Z",
+	] {
+		assert!(
+			deploy_doc.contains(expected),
+			"docs/deploying.md must document `{expected}`"
+		);
 	}
 }
 

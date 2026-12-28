@@ -165,6 +165,11 @@ devenv shell docs:check
 
 ## Production container
 
+Pushing a protected stable `vX.Y.Z` tag on `main` deploys Verily to LeptosKit
+Cloud production once its preflight checks pass. See
+[Deploying to LeptosKit Cloud](docs/deploying.md) for the release guards,
+environment credentials, and prerequisites.
+
 ```bash
 docker build --platform linux/amd64 -t verily-kit .
 ```
