@@ -14,6 +14,7 @@ mod attempt;
 mod availability;
 mod camera;
 mod chrome;
+mod creator_name;
 mod editor;
 mod escrow;
 mod external;

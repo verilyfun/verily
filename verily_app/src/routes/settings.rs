@@ -25,6 +25,7 @@ use leptoskit::rpc::client::mutation_scope;
 use crate::agents;
 use crate::agents::Access;
 use crate::chrome;
+use crate::creator_name;
 #[cfg(any(feature = "android", feature = "ios"))]
 use crate::host;
 use crate::l10n::L10n;
@@ -121,6 +122,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 					View()
 						.class(theme::STACK)
 						.child(chrome::Title(l10n.settings_account_title()))
+						.child(creator_name::settings())
 						.child(chrome::Body(l10n.settings_sign_out_subtitle()))
 						.child(
 							chrome::Quiet::builder()

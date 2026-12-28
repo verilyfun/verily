@@ -3955,6 +3955,14 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Title`
 	fn editor_title_label(&self) -> &'static str;
+	/// Shown before publishing to someone who never chose a public name. Name is the words that stand in for it. It reads like doCreatorBy, which people see on the action.
+	///
+	/// `People will see that it's by “{name}”.`
+	fn editor_unnamed(&self, name: &str) -> String;
+	/// Button before publishing that opens Settings, where someone chooses their public name. Use the same word as settingsTitle.
+	///
+	/// `Choose your name in Settings`
+	fn editor_unnamed_choose(&self) -> &'static str;
 	/// Button that moves the pin to the creator's position.
 	///
 	/// `Use my location`
@@ -6155,6 +6163,50 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Closing account…`
 	fn settings_closing_account(&self) -> &'static str;
+	/// Shown when saving the public name fails.
+	///
+	/// `We couldn't save your name. Try again.`
+	fn settings_name_failed(&self) -> &'static str;
+	/// Label of the field with the name that people see on the actions someone posts.
+	///
+	/// `Your public name`
+	fn settings_name_label(&self) -> &'static str;
+	/// Shown while the public name loads.
+	///
+	/// `Loading your name…`
+	fn settings_name_loading(&self) -> &'static str;
+	/// Shown when someone saves an empty public name.
+	///
+	/// `Type the name you want people to see.`
+	fn settings_name_required(&self) -> &'static str;
+	/// Shown when a public name could be taken for the people who run Verily.
+	///
+	/// `People could think that name is Verily's own. Choose one without the word “Verily”.`
+	fn settings_name_reserved(&self) -> &'static str;
+	/// Button that saves the public name.
+	///
+	/// `Save name`
+	fn settings_name_save(&self) -> &'static str;
+	/// Shown beside the button once the public name was saved.
+	///
+	/// `Saved. Actions you've already posted show it too.`
+	fn settings_name_saved(&self) -> &'static str;
+	/// Says where a creator's public name shows, and what it is now. Name is the name itself, or the words that stand in for it until they choose one.
+	///
+	/// `On actions you post, people see “{name}”.`
+	fn settings_name_shown(&self, name: &str) -> String;
+	/// Shown when someone changed their public name too often.
+	///
+	/// `That's a lot of changes in a short time. Wait a few minutes, then save it again.`
+	fn settings_name_too_often(&self) -> &'static str;
+	/// Shown with a button that tries again when the public name couldn't be read.
+	///
+	/// `We couldn't load your public name.`
+	fn settings_name_unavailable(&self) -> &'static str;
+	/// Shown when a public name holds a line break or an invisible character that changes how text is read.
+	///
+	/// `Part of that name can't be shown. Type it yourself instead of pasting it.`
+	fn settings_name_unsafe(&self) -> &'static str;
 	/// Tooltip and accessible label of the settings button.
 	///
 	/// `Open settings`
@@ -10026,6 +10078,12 @@ impl Messages for En {
 	fn editor_title_label(&self) -> &'static str {
 		"Title"
 	}
+	fn editor_unnamed(&self, name: &str) -> String {
+		format!("People will see that it's by “{name}”.")
+	}
+	fn editor_unnamed_choose(&self) -> &'static str {
+		"Choose your name in Settings"
+	}
 	fn editor_use_my_location(&self) -> &'static str {
 		"Use my location"
 	}
@@ -11843,6 +11901,39 @@ impl Messages for En {
 	}
 	fn settings_closing_account(&self) -> &'static str {
 		"Closing account…"
+	}
+	fn settings_name_failed(&self) -> &'static str {
+		"We couldn't save your name. Try again."
+	}
+	fn settings_name_label(&self) -> &'static str {
+		"Your public name"
+	}
+	fn settings_name_loading(&self) -> &'static str {
+		"Loading your name…"
+	}
+	fn settings_name_required(&self) -> &'static str {
+		"Type the name you want people to see."
+	}
+	fn settings_name_reserved(&self) -> &'static str {
+		"People could think that name is Verily's own. Choose one without the word “Verily”."
+	}
+	fn settings_name_save(&self) -> &'static str {
+		"Save name"
+	}
+	fn settings_name_saved(&self) -> &'static str {
+		"Saved. Actions you've already posted show it too."
+	}
+	fn settings_name_shown(&self, name: &str) -> String {
+		format!("On actions you post, people see “{name}”.")
+	}
+	fn settings_name_too_often(&self) -> &'static str {
+		"That's a lot of changes in a short time. Wait a few minutes, then save it again."
+	}
+	fn settings_name_unavailable(&self) -> &'static str {
+		"We couldn't load your public name."
+	}
+	fn settings_name_unsafe(&self) -> &'static str {
+		"Part of that name can't be shown. Type it yourself instead of pasting it."
 	}
 	fn settings_open_tooltip(&self) -> &'static str {
 		"Open settings"

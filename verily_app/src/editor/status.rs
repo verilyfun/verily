@@ -184,10 +184,12 @@ pub(super) fn outdated(on_load: impl Fn() + Send + Sync + 'static) -> Element {
 }
 
 /// Asks once before an action goes live, in place of the buttons. A draft that
-/// was funded says whether its reward is still on offer.
+/// was funded says whether its reward is still on offer. `unnamed` says that its
+/// creator has no name yet.
 pub(super) fn confirmation(
 	title: &str,
 	funding: Option<DraftFunding>,
+	unnamed: Option<Element>,
 	busy: bool,
 	on_cancel: impl Fn() + Send + Sync + 'static,
 	on_publish: impl Fn() + Send + Sync + 'static,
@@ -204,6 +206,7 @@ pub(super) fn confirmation(
 			.with(chrome::Title(l10n.editor_publish_confirm_title(title)))
 			.with(reward.map(chrome::Body))
 			.with(chrome::Body(l10n.editor_publish_confirm_body()))
+			.with(unnamed)
 			.with(chrome::Quiet(l10n.dialog_cancel(), on_cancel, busy, 233))
 			.with(chrome::Primary(
 				l10n.editor_publish_confirm(),
