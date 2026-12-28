@@ -1015,6 +1015,15 @@ pub(super) mod tests {
 		save(&mut screen, 3);
 		screen.settle();
 		assert_eq!(saves()[3..], [edit(PHOTO, 2)]);
+
+		// Nor does it stand in for the version that somebody asks for later.
+		screen.type_title(FILM);
+		server_answers::<SaveAction>(Err(refused("revisionConflict")));
+		screen.press(SAVE);
+		screen.settle();
+		screen.press(LOAD);
+		assert_eq!(screen.shows("Opening your action…"), 1);
+		assert_eq!(screen.buttons(&[SAVE]), [0]);
 	}
 
 	/// Whether the second save failed or only its answer got lost: the server

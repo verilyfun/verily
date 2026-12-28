@@ -265,19 +265,19 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let is_saved = move || compose(false).is_ok_and(|form| saved_form.matches(&form));
 
 	// Every answer says where the action stands. It fills the form the first
-	// time, and again with anything new, but never replaces unsaved edits. One
-	// that was read before the last save can arrive after it, and says nothing
-	// new: versions only go up.
+	// time, and again with anything new, but never replaces unsaved edits.
 	let answered = existing.data_updated_at();
 	if let Some(loaded) = saved
 		&& synced.get() != answered
-		&& loaded.revision >= revision.get()
 	{
 		synced.set(answered);
 		let shown = revision.get();
 		let unsaved =
 			shown.is_some() && status.get().is_draft() && !schedule.locked() && !is_saved();
-		if unsaved {
+		if loaded.revision < shown {
+			// It was read before the last save and arrived after it, so it says
+			// nothing new: versions only go up.
+		} else if unsaved {
 			// It's published, or its funding has started: no save can succeed.
 			if !status::can_edit(&loaded) {
 				problems.show(Vec::new());
