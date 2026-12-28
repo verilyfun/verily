@@ -138,14 +138,28 @@ enum Panel {
 }
 
 impl Panel {
+	/// Whether the question at `place` still waits for its answer.
+	fn asks(&self, place: &Place) -> bool {
+		matches!(self, Self::Confirm(change) if change.place() == *place)
+	}
+
 	/// Whether the change made at `place` is asked about or on its way, so
 	/// that what it sends can't change any more.
 	fn holds(&self, place: &Place) -> bool {
+		self.asks(place) || matches!(self, Self::Pending(at) if at == place)
+	}
+
+	/// The question that the page shows. It shows none about what is gone.
+	fn asked(&self, app: &VerilyAppRow) -> Option<&Change> {
 		match self {
-			Self::Confirm(change) => change.place() == *place,
-			Self::Pending(at) => at == place,
-			_ => false,
+			Self::Confirm(change) if !change.is_over(app) => Some(change),
+			_ => None,
 		}
+	}
+
+	/// Whether a change has to be answered before there can be another.
+	fn busy(&self, app: &VerilyAppRow) -> bool {
+		self.asked(app).is_some() || matches!(self, Self::Pending(_))
 	}
 }
 
@@ -414,10 +428,7 @@ impl ChangeButton {
 		let l10n = use_l10n();
 		let (question, back) = (FocusRequest::new(), FocusRequest::new());
 		let now = panel.get();
-		let asked = match &now {
-			Panel::Confirm(change) if !change.is_over(app) => Some(change),
-			_ => None,
-		};
+		let asked = now.asked(app);
 		if let Some(change) = asked.filter(|change| change.place() == self.place) {
 			let asked = confirmation(app, change.clone(), panel, back, submit);
 			return (None, Some(asked.focus_on(question)));
@@ -425,10 +436,11 @@ impl ChangeButton {
 		let button = if now.holds(&self.place) {
 			chrome::Waiting(l10n.saving(), self.primary)
 		} else {
+			let off = self.disabled || now.busy(app);
+			let app = app.clone();
 			let press = move || {
-				let waits = || matches!(panel.get_untracked(), Panel::Pending(_));
-				// Another press can come before the page shows that.
-				if waits() {
+				// Another press can come before the page shows the first.
+				if panel.get_untracked().busy(&app) {
 					return;
 				}
 				press();
@@ -436,7 +448,6 @@ impl ChangeButton {
 					question.request();
 				}
 			};
-			let off = self.disabled || asked.is_some() || matches!(now, Panel::Pending(_));
 			let button = if self.primary {
 				chrome::Primary(self.label, press, off, self.seed)
 			} else {
@@ -508,6 +519,11 @@ fn confirmation(
 	submit: impl Fn(Change) + Send + Sync + 'static,
 ) -> Element {
 	let l10n = use_l10n();
+	let place = change.place();
+	// Both of its buttons can be pressed before the page shows what the first
+	// one did. Only that one counts.
+	let open = move || panel.get_untracked().asks(&place);
+	let still_open = open.clone();
 	let mut last_use = None;
 	let (title, body, label) = match &change {
 		Change::Update(edit) if !edit.active => (
@@ -553,8 +569,10 @@ fn confirmation(
 			.with(chrome::Quiet(
 				l10n.dialog_cancel(),
 				move || {
-					panel.set(Panel::Ready);
-					back.request();
+					if open() {
+						panel.set(Panel::Ready);
+						back.request();
+					}
 				},
 				false,
 				783,
@@ -562,8 +580,10 @@ fn confirmation(
 			.with(chrome::Primary(
 				label,
 				move || {
-					back.request();
-					submit(change.clone());
+					if still_open() {
+						back.request();
+						submit(change.clone());
+					}
 				},
 				false,
 				785,
@@ -631,7 +651,7 @@ fn webhook(
 			);
 			webhook_test(
 				webhook.get().trim() != saved,
-				matches!(panel.get(), Panel::Pending(_)),
+				move || matches!(panel.get(), Panel::Pending(_)),
 				last_test(),
 				move || call_with(test.clone(), CallOptions::new()),
 				move || {
@@ -766,9 +786,8 @@ fn keys(
 	for key in &app.keys {
 		body = body.child(key_entry(key, app, panel, submit.clone()));
 	}
-	if app.active && app.keys.iter().filter(|key| !key.revoked).count() >= 2 {
-		body = body.child(chrome::Muted(l10n.apps_key_limit()));
-	} else if app.active {
+	if app.active {
+		let full = app.keys.iter().filter(|key| !key.revoked).count() >= 2;
 		let make = submit.clone();
 		let (button, said) = ChangeButton::quiet(Place::NewKey, l10n.apps_new_key(), 763).show(
 			app,
@@ -776,7 +795,18 @@ fn keys(
 			submit,
 			move || make(Change::NewKey),
 		);
-		body = body.children(button).children(said);
+		// Another tab can make the second key while this one waits for its own.
+		// Then only the button goes, not the wait and what came of it.
+		let now = panel.get();
+		let button = button.filter(|_| !full || now.holds(&Place::NewKey));
+		let limit = l10n.apps_key_limit();
+		let refused = matches!(now, Panel::Failed(Place::NewKey, why) if why == limit);
+		// That is no reason any more once a key is revoked.
+		let said = said.filter(|_| full || !refused);
+		body = body
+			.children(button)
+			.children(said)
+			.children((full && !refused).then(|| chrome::Muted(limit)));
 	}
 	// A link address and a receipt name the App by its ID. A revoked App has no
 	// more of either.
@@ -927,7 +957,13 @@ fn redirects(
 			.with(chrome::Field(
 				l10n.apps_redirect_label(),
 				redirect.get(),
-				move |next| redirect.set(next.to_owned()),
+				move |next| {
+					redirect.set(next.to_owned());
+					// What came of the last address isn't about this one.
+					if matches!(panel.get_untracked(), Panel::Failed(Place::NewAddress, _)) {
+						panel.set(Panel::Ready);
+					}
+				},
 				Some(l10n.apps_redirect_hint().into()),
 				now.holds(&Place::NewAddress),
 				771,
@@ -1211,12 +1247,12 @@ fn last_test() -> LastTest {
 
 /// The button that sends a test to the saved address, and what came of it. It's
 /// off while the page is `changing` the App, so that the answer is about what
-/// that leaves.
+/// that leaves. A press asks again, as it can come before the page shows that.
 ///
 /// `send` asks for one and answers with its id. `look` reads the App's calls.
 fn webhook_test<S, L>(
 	unsaved: bool,
-	changing: bool,
+	changing: impl Fn() -> bool + Send + Sync + 'static,
 	last: LastTest,
 	send: impl Fn() -> S + Send + Sync + 'static,
 	look: impl Fn() -> L + Clone + Send + Sync + 'static,
@@ -1228,9 +1264,10 @@ where
 	let l10n = use_l10n();
 	let visit = crate::partner_visit_active();
 	let client = use_query_client();
+	let off = unsaved || changing();
 	let press = move || {
 		let (number, test) = last.get_untracked();
-		if test == Test::Waiting {
+		if test == Test::Waiting || changing() {
 			return;
 		}
 		let number = number.wrapping_add(1);
@@ -1264,7 +1301,7 @@ where
 	let button = if test == Test::Waiting {
 		chrome::Waiting(l10n.apps_test_send(), false)
 	} else {
-		chrome::Quiet(l10n.apps_test_send(), press, unsaved || changing, 758)
+		chrome::Quiet(l10n.apps_test_send(), press, off, 758)
 	};
 	let said = match test {
 		Test::Waiting => Some(chrome::Body(l10n.apps_test_waiting()).role(AriaRole::Status)),
@@ -1460,6 +1497,7 @@ mod tests {
 	use leptoskit::query::QueryFilter;
 	use leptoskit::reactive::Owner;
 	use leptoskit_testing::Finder;
+	use leptoskit_testing::Widget;
 
 	use super::*;
 	use crate::partner_test::{
@@ -1932,6 +1970,11 @@ mod tests {
 		fn list(&mut self, apps: Vec<VerilyAppRow>) {
 			self.client.cancel_queries(QueryFilter::all());
 			crate::test_runtime::settle();
+			self.learn(apps);
+		}
+
+		/// Brings a newer list, and leaves the page waiting for its own.
+		fn learn(&mut self, apps: Vec<VerilyAppRow>) {
 			LISTED.set(apps);
 			list_apps(&self.client);
 			self.ui.pump();
@@ -1990,6 +2033,8 @@ mod tests {
 	const RETURN: &str = "https://hiker.example/verily";
 	const GENERIC: &str = "Something went wrong. Try again in a moment.";
 	const SAVING: &str = "Saving…";
+	const BAD_ADDRESS: &str = "Use an exact https address or your app's own scheme, such as com.example.app://verily. Wildcards, #fragments, plain http, and verily: addresses aren't allowed.";
+	const KEY_LIMIT: &str = "An App can have two working keys. Revoke one to make another.";
 
 	/// Every button that changes [`hooked`], from the top down.
 	const CHANGES: [&str; 7] = [
@@ -2189,12 +2234,57 @@ mod tests {
 	}
 
 	#[test]
+	fn a_press_right_after_a_question_was_asked_leaves_it_there() {
+		for Question { name, title, .. } in &QUESTIONS {
+			for second in CHANGES {
+				let mut page = Managed::ready(|| panic!("nobody agreed"));
+				page.press_quickly([name, second]);
+				let asked = Finder::aria_role(AriaRole::Group, *title);
+				assert!(page.ui.find(&asked).is_ok(), "{name}: {second}");
+				assert_eq!(page.sent(), 0, "{name}: {second}");
+			}
+		}
+	}
+
+	#[test]
 	fn agreeing_twice_makes_the_change_once() {
 		for Question { name, confirm, .. } in &QUESTIONS {
 			let mut page = Managed::ready(|| Err(FnError::Server("unknown".into())));
 			page.press(name);
 			page.press_quickly([confirm, confirm]);
 			assert_eq!((page.sent(), page.reads()), (1, true), "{name}");
+		}
+	}
+
+	#[test]
+	fn cancelling_what_was_just_agreed_to_changes_nothing() {
+		for Question { name, confirm, .. } in &QUESTIONS {
+			let mut page = Managed::ready(|| Err(FnError::Server("unknown".into())));
+			page.press(name);
+			page.press_quickly([confirm, "Cancel"]);
+			assert_eq!((page.sent(), page.reads()), (1, true), "{name}");
+			assert_eq!(page.state(SAVING), ButtonState::BUSY, "{name}");
+			page.list(vec![hooked()]);
+			assert!(says(&page.ui, AriaRole::Alert, GENERIC), "{name}");
+		}
+		// The server shows a new secret only this once.
+		let mut page = Managed::open(hooked(), || Ok(Panel::Secret("synthetic-once".into())));
+		page.press("Rotate secret");
+		page.press_quickly(["Rotate secret", "Cancel"]);
+		let shown = credential_count(&page.ui, "Save your signing secret", "synthetic-once");
+		assert_eq!(shown, 1);
+	}
+
+	#[test]
+	fn agreeing_to_what_was_just_cancelled_sends_nothing() {
+		for Question { name, confirm, .. } in &QUESTIONS {
+			let mut page = Managed::ready(|| panic!("nobody agreed"));
+			page.press(name);
+			page.press_quickly(["Cancel", confirm]);
+			assert_eq!((page.sent(), page.reads()), (0, false), "{name}");
+			for each in CHANGES {
+				assert_eq!(page.state(each), ButtonState::Ready, "{name}: {each}");
+			}
 		}
 	}
 
@@ -2226,7 +2316,6 @@ mod tests {
 
 	#[test]
 	fn a_refused_return_address_can_be_corrected_in_its_field() {
-		const WHY: &str = "Use an exact https address or your app's own scheme, such as com.example.app://verily. Wildcards, #fragments, plain http, and verily: addresses aren't allowed.";
 		let field = input("Return address");
 		let mut page = Managed::open(hooked(), || {
 			Err(FnError::Invalid("invalidRedirectUri".into()))
@@ -2241,8 +2330,8 @@ mod tests {
 		assert_eq!(input.props.enabled, Some(true));
 		assert_eq!(input.props.value.as_deref(), Some("http://example.com"));
 		// A screen reader hears it at once, and again in the field.
-		assert!(says(&page.ui, AriaRole::Alert, WHY));
-		let why = page.ui.find(&Finder::text(WHY)).unwrap();
+		assert!(says(&page.ui, AriaRole::Alert, BAD_ADDRESS));
+		let why = page.ui.find(&Finder::text(BAD_ADDRESS)).unwrap();
 		assert!(input.props.aria().invalid.is_some());
 		assert_eq!(
 			input.props.aria().described_by,
@@ -2257,13 +2346,91 @@ mod tests {
 		page.write("Return address", RETURN);
 		page.make("Add address");
 		page.list(vec![hooked()]);
-		assert_eq!(page.shows(WHY), 0);
+		assert_eq!(page.shows(BAD_ADDRESS), 0);
 		assert_eq!(page.written("Return address"), "");
 		assert!(matches!(
 			page.sent.lock().unwrap().as_slice(),
 			[Change::Add(first), Change::Add(second)]
 				if first == "http://example.com" && second == RETURN
 		));
+	}
+
+	/// Otherwise a screen reader goes on reading the reason for a good address.
+	#[test]
+	fn typing_a_return_address_takes_only_its_own_refusal_away() {
+		let field = input("Return address");
+		let mut page = Managed::open(hooked(), || {
+			Err(FnError::Invalid("invalidRedirectUri".into()))
+		});
+		page.write("Return address", "http://hiker.example");
+		page.make("Add address");
+		page.list(vec![hooked()]);
+		// The field itself, where it stands, and who asked for the focus.
+		let place = |page: &Managed| {
+			let Widget { props, frame, .. } = page.ui.find(&field).unwrap();
+			let (x, y) = (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+			let node = page.ui.surface().hit_test(x, y).unwrap();
+			(node, frame, props.focus_request, props.enabled)
+		};
+		let before = place(&page);
+		assert_eq!(page.shows(BAD_ADDRESS), 1);
+		page.write("Return address", "https://hiker.example");
+		assert_eq!(page.shows(BAD_ADDRESS), 0);
+		let now = page.ui.find(&field).unwrap().props;
+		assert!(now.aria().invalid.is_none());
+		assert!(now.aria().described_by.is_empty());
+		// Whoever types there goes on in the same field.
+		assert_eq!(place(&page), before);
+		assert_eq!(page.written("Return address"), "https://hiker.example");
+		assert_eq!(page.state("Add address"), ButtonState::Ready);
+
+		for name in CHANGES.into_iter().filter(|name| *name != "Add address") {
+			let mut page = Managed::ready(|| Err(FnError::Server("unknown".into())));
+			page.make(name);
+			page.list(vec![hooked()]);
+			page.write("Return address", "https://hiker.example");
+			assert!(says(&page.ui, AriaRole::Alert, GENERIC), "{name}");
+		}
+	}
+
+	#[test]
+	fn a_new_key_is_answered_also_when_another_tab_made_the_second_one() {
+		let with = |keys| VerilyAppRow { keys, ..hooked() };
+		let full = with(vec![key("current"), key("other")]);
+		let revoked = VerilyAppKey {
+			revoked: true,
+			..key("current")
+		};
+		let one_left = with(vec![revoked, key("other")]);
+		let new_key = |page: &Managed| page.ui.find_all(&button("New key")).len();
+
+		let mut page = Managed::open(hooked(), || Err(FnError::Server("keyLimit".into())));
+		for revoked_here in [false, true] {
+			page.make("New key");
+			page.learn(vec![full.clone()]);
+			assert_eq!(page.state(SAVING), ButtonState::BUSY);
+			assert_eq!(page.shows(KEY_LIMIT), 1);
+			page.list(vec![full.clone()]);
+			assert!(says(&page.ui, AriaRole::Alert, KEY_LIMIT));
+			assert_eq!((page.shows(KEY_LIMIT), new_key(&page)), (1, 0));
+			assert!(page.ui.find_all(&button(SAVING)).is_empty());
+
+			// Once a key is revoked, here or in another tab, there can be a new one.
+			if revoked_here {
+				*page.answer.lock().unwrap() = || Ok(Panel::Ready);
+				page.make("Revoke vly_current");
+			}
+			page.list(vec![one_left.clone()]);
+			assert_eq!((page.shows(KEY_LIMIT), new_key(&page)), (0, 1));
+			assert_eq!(page.state("New key"), ButtonState::Ready);
+		}
+
+		// Any other reason doesn't say what to do about the limit.
+		let mut page = Managed::open(hooked(), || Err(FnError::Server("unknown".into())));
+		page.make("New key");
+		page.list(vec![full]);
+		assert!(says(&page.ui, AriaRole::Alert, GENERIC));
+		assert_eq!((page.shows(KEY_LIMIT), new_key(&page)), (1, 0));
 	}
 
 	#[test]
@@ -2356,15 +2523,15 @@ mod tests {
 			("Remove demo://return", without_address),
 			("Rotate secret", without_secret),
 		] {
-			let mut page = Managed::ready(|| Err(FnError::Server("unknown".into())));
-			page.press(name);
-			page.list(vec![now]);
-			assert!(page.ui.find_all(&button("Cancel")).is_empty(), "{name}");
 			for other in CHANGES.into_iter().filter(|other| *other != name) {
+				let mut page = Managed::ready(|| Err(FnError::Server("unknown".into())));
+				page.press(name);
+				page.list(vec![now.clone()]);
+				assert!(page.ui.find_all(&button("Cancel")).is_empty(), "{name}");
 				assert_eq!(page.state(other), ButtonState::Ready, "{name}: {other}");
+				page.make(other);
+				assert_eq!(page.sent(), 1, "{name}: {other}");
 			}
-			page.make("New key");
-			assert_eq!(page.sent(), 1, "{name}");
 		}
 	}
 
@@ -2391,6 +2558,24 @@ mod tests {
 		page.ui.tap(&button(SEND)).unwrap_err();
 		assert_eq!(page.shows(WAITING), 0);
 		page.list(vec![hooked()]);
+		page.ui.tap(&button(SEND)).unwrap();
+		assert_eq!(page.shows(WAITING), 1);
+
+		// Nor by a press that comes before the page shows the change.
+		let mut page = Managed::open(hooked(), || Err(FnError::Server("unknown".into())));
+		page.press_quickly(["Save changes", SEND]);
+		assert_eq!((page.sent(), page.reads()), (1, true));
+		assert_eq!(page.state(SEND), ButtonState::Disabled);
+		// A unit test has no server, so a test that was sent fails at once.
+		assert_eq!((page.shows(WAITING), page.shows(GENERIC)), (0, 0));
+		page.list(vec![hooked()]);
+
+		// A question about a key that is gone keeps nothing waiting.
+		page.press("Revoke vly_current");
+		page.list(vec![VerilyAppRow {
+			keys: Vec::new(),
+			..hooked()
+		}]);
 		page.ui.tap(&button(SEND)).unwrap();
 		assert_eq!(page.shows(WAITING), 1);
 	}
@@ -2695,7 +2880,7 @@ mod tests {
 				*fake.client.lock().unwrap() = Some(use_query_client());
 				webhook_test(
 					unsaved,
-					false,
+					|| false,
 					remember("test", || (0, Test::Ready)),
 					move || {
 						*sending.sent.lock().unwrap() += 1;
