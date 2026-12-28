@@ -97,21 +97,21 @@ pub(crate) fn check_creator_name(name: &str) -> Result<String, &'static str> {
 }
 
 /// Whether `name` says "Verily" at the start of one of its words. The case
-/// doesn't matter, and neither does what stands between the letters, so
-/// "V.E.R.I.L.Y support" counts and "Beverily" doesn't.
+/// doesn't matter, and neither does what stands between the letters, seen or
+/// not, so "V.E.R.I.L.Y support" counts and "Beverily" doesn't. White space only
+/// joins letters that stand alone: "V e r i l y" counts, and "Veri Lynn" doesn't.
 fn reads_as_verily(name: &str) -> bool {
-	let mut before = ' ';
-	name.char_indices().any(|(at, character)| {
-		let starts_word = !before.is_alphanumeric();
-		before = character;
-		starts_word
-			&& name[at..]
-				.chars()
-				.filter(|character| character.is_alphanumeric())
-				.flat_map(char::to_lowercase)
-				.take("verily".len())
-				.eq("verily".chars())
-	})
+	let name = name.to_lowercase();
+	// Rust takes some characters that show nothing for letters.
+	let between = |c: char| !c.is_alphanumeric() || apps::shows_nothing(c);
+	let spelled_out = |word: &str| word.split(between).all(|part| part.chars().count() < 2);
+	let words: Vec<_> = name.split_whitespace().collect();
+	words
+		.chunk_by(|left, right| spelled_out(left) && spelled_out(right))
+		.any(|joined| {
+			let parts: Vec<_> = joined.iter().flat_map(|word| word.split(between)).collect();
+			(0..parts.len()).any(|start| parts[start..].concat().starts_with("verily"))
+		})
 }
 
 /// The signed-in person's payouts, newest first. A payout is only ever

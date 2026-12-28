@@ -9,6 +9,7 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
+use leptoskit::query::QueryFilter;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 
@@ -49,25 +50,29 @@ fn form(scope: MutationScope<SetCreatorName, CreatorName, FnError>) -> Element {
 	let answer = remember("settings.name_answer", || None::<Answer>);
 	// An answer belongs to the visit that asked for it.
 	remember_keyed("settings.name", || answer.set(None));
+	// Someone can type on while it's being saved, and would take an answer about
+	// what they sent for one about what they see.
+	let still_there = move |sent: String| typed.get_untracked().is_none_or(|now| now == sent);
 	let save = mutation(
 		"settings.save_name",
 		scope
 			.with_on_success(move |args| {
-				if typed.get_untracked().as_ref() == Some(&args.variables.name) {
+				if still_there(args.variables.name) {
 					typed.set(None);
+					answer.set(Some(Answer::Saved));
 				}
-				answer.set(Some(Answer::Saved));
 				let client = args.client;
-				client.set_query_data(
-					&query_scope::<GetCreatorName>(),
-					GetCreatorName {}.into(),
-					args.data,
-				);
+				let (name, own) = (query_scope::<GetCreatorName>(), GetCreatorName {}.into());
+				// A read that began before the save can still bring the old name.
+				client.cancel_queries(QueryFilter::key(&name, &own));
+				client.set_query_data(&name, own, args.data);
 				drop(client.invalidate_scope(&query_scope::<GetAction>()));
 				drop(client.invalidate_scope(&query_scope::<ListAvailableActions>()));
 			})
 			.with_on_error(move |args| {
-				answer.set(Some(Answer::Refused(refusal(&args.error, l10n))));
+				if still_there(args.variables.name) {
+					answer.set(Some(Answer::Refused(refusal(&args.error, l10n))));
+				}
 			}),
 	);
 	let Some(current) = query.data() else {
@@ -177,7 +182,10 @@ mod tests {
 	use std::time::Duration;
 
 	use leptoskit::native::NativeEvent;
+	use leptoskit::query::QueryScope;
+	use leptoskit::query::sleep;
 	use leptoskit::query::use_query_client;
+	use leptoskit::rpc::client::Args;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
@@ -263,6 +271,88 @@ mod tests {
 
 		ui.enter_text(&field(), "Ada L").unwrap();
 		assert!(!says(&ui, Role::Status, SAVED), "that isn't saved yet");
+	}
+
+	/// A server that needs a second to save a name, and then says `answer`.
+	fn slow_to_save(
+		answer: Result<CreatorName, FnError>,
+	) -> MutationScope<SetCreatorName, CreatorName, FnError> {
+		MutationScope::new(move |_: SetCreatorName| {
+			let answer = answer.clone();
+			async move {
+				sleep(Duration::from_secs(1)).await;
+				answer
+			}
+		})
+	}
+
+	#[test]
+	fn a_read_that_began_before_the_save_does_not_bring_the_old_name_back() {
+		set_clock(1_800_000_000_000);
+		// It read the name before the change, and its answer takes longer.
+		let server = QueryScope::new(|_: Args<GetCreatorName>| async {
+			sleep(Duration::from_secs(5)).await;
+			Ok::<_, FnError>(named("Ada"))
+		})
+		.with_name(query_scope::<GetCreatorName>().name());
+		let queries = Arc::new(Mutex::new(None));
+		let (known, scope) = (queries.clone(), slow_to_save(Ok(named("Bea"))));
+		let mut ui = tester(move || {
+			known.lock().unwrap().get_or_insert_with(|| {
+				let client = use_query_client();
+				client.set_query_data(&server, GetCreatorName {}.into(), named("Ada"));
+				drop(client.invalidate_scope(&server));
+				client
+			});
+			form(scope.clone())
+		});
+		let client = queries.lock().unwrap().clone().unwrap();
+		assert_eq!(
+			client.fetching_count(),
+			1,
+			"Settings reads an old name again"
+		);
+		ui.enter_text(&field(), "Bea").unwrap();
+		ui.tap(&button(SAVE)).unwrap();
+		for seconds in [1, 10] {
+			advance(Duration::from_secs(seconds));
+			ui.pump();
+			assert!(says(&ui, Role::Status, SAVED));
+			assert!(ui.tree().contains("people see “Bea”."), "{}", ui.tree());
+			assert_eq!(value(&ui), "Bea");
+		}
+	}
+
+	#[test]
+	fn an_answer_only_shows_while_the_field_holds_what_was_sent() {
+		let refused = || Err(FnError::Invalid("nameReserved".into()));
+		let why =
+			"People could think that name is Verily's own. Choose one without the word “Verily”.";
+		for (answer, role, words, shown) in [
+			(Ok(named("Bea")), Role::Status, SAVED, "people see “Bea”."),
+			(refused(), Role::Alert, why, "people see “Ada”."),
+		] {
+			for (typed, said) in [("Beatrice", false), ("Bea", true)] {
+				set_clock(1_800_000_000_000);
+				let (mut known, scope) = (Some(named("Ada")), slow_to_save(answer.clone()));
+				let mut ui = tester(move || {
+					if let Some(known) = known.take() {
+						let own = query_scope::<GetCreatorName>();
+						use_query_client().set_query_data(&own, GetCreatorName {}.into(), known);
+					}
+					form(scope.clone())
+				});
+				ui.enter_text(&field(), "Bea").unwrap();
+				ui.tap(&button(SAVE)).unwrap();
+				ui.enter_text(&field(), "Beatrice").unwrap();
+				ui.enter_text(&field(), typed).unwrap();
+				advance(Duration::from_secs(1));
+				ui.pump();
+				assert_eq!(says(&ui, role, words), said, "{typed}: {words}");
+				assert_eq!(value(&ui), typed);
+				assert!(ui.tree().contains(shown), "{typed}: {}", ui.tree());
+			}
+		}
 	}
 
 	#[test]

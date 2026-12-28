@@ -204,14 +204,28 @@ async fn a_name_nobody_can_have_is_refused_with_what_is_wrong() {
 		("", "nameRequired"),
 		(" \n\u{a0}", "nameRequired"),
 		("\u{200b} \u{3164}\u{2060}", "nameRequired"),
+		("\u{e0100}", "nameRequired"),
+		("\u{180b}", "nameRequired"),
 		(too_long.as_str(), "nameTooLong"),
 		("Ada\nLovelace", "nameUnsafe"),
+		("Ada\u{2028}Lovelace", "nameUnsafe"),
+		("Ada\u{2029}Lovelace", "nameUnsafe"),
 		("Ada \u{202e}ylireV", "nameUnsafe"),
 		("Verily", "nameReserved"),
 		("verily support", "nameReserved"),
 		("VERILY.FUN", "nameReserved"),
 		("V e r i l y", "nameReserved"),
+		("V. E. R. I. L. Y. support", "nameReserved"),
+		("V.E.R.I.L.Y support", "nameReserved"),
+		("Ver-ily", "nameReserved"),
+		("Team-Verily", "nameReserved"),
+		("VERİLY Support", "nameReserved"),
 		("Ver\u{200b}ily", "nameReserved"),
+		// Rust takes these for letters, and nobody sees them.
+		("\u{3164}Verily Support", "nameReserved"),
+		("\u{ffa0}Verily", "nameReserved"),
+		("V\u{3164}erily", "nameReserved"),
+		("Team\u{3164}Verily", "nameReserved"),
 		("VerilySupport", "nameReserved"),
 		("The Verily team", "nameReserved"),
 		("Support (V-e-r-i-l-y)", "nameReserved"),
@@ -220,12 +234,23 @@ async fn a_name_nobody_can_have_is_refused_with_what_is_wrong() {
 	] {
 		assert_invalid(rename(&world, &ada, name).await, code);
 	}
+	// The first and the last of each range that Unicode says to show nothing for.
+	let hidden = "\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180b}\u{180f}\u{200b}\u{200f}\
+		\u{202a}\u{202e}\u{2060}\u{206f}\u{3164}\u{fe00}\u{fe0f}\u{feff}\u{ffa0}\u{fff0}\u{fff8}\
+		\u{1bca0}\u{1bca3}\u{1d173}\u{1d17a}\u{e0000}\u{e0fff}";
+	for hidden in hidden.chars() {
+		let refused = rename(&world, &ada, &hidden.to_string()).await;
+		assert_invalid(refused, "nameRequired");
+	}
 	assert_eq!(name_of(&world, &ada).await.name, longest);
 	assert_eq!(carried(&world, &ada).await, [longest]);
 
 	for name in [
 		"Beverily",
 		"Very Ilya",
+		"Veri Lynn",
+		"Veri L. Ynn",
+		"Beverİly",
 		"日本語",
 		"Ада",
 		"Ada 🌊",
