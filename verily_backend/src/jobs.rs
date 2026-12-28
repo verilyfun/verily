@@ -1386,6 +1386,7 @@ async fn finish_pull(
 	if changed == 1
 		&& let Some((mut attempt, outcome)) = decision
 	{
+		crate::serve::lock_attempt_and_action(&tx, &attempt).await?;
 		external::decide(
 			&tx,
 			&backend.0,

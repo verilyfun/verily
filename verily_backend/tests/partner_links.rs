@@ -1939,15 +1939,21 @@ async fn only_the_bound_partner_can_answer_a_waiting_pull_for_the_exact_attempt(
 	);
 }
 
-#[tokio::test]
-async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call() {
-	let world = world().await;
+/// Someone's pull check that the App said is pending, a day after that.
+struct ExpiredPull {
+	app: VerilyAppCreated,
+	walker: Person,
+	subject: String,
+	opened: AttemptOpened,
+}
+
+async fn expired_pull(world: &World) -> ExpiredPull {
 	let owner = world.person("owner@example.test").await;
 	let walker = world.person("walker@example.test").await;
-	let app = register(&world, &owner, "hiker").await;
-	let action = pull_action(&world, &owner, &app).await;
-	let opened = begin(&world, &walker, &action).await;
-	let subject = link(&world, &walker, &app, "member").await;
+	let app = register(world, &owner, "hiker").await;
+	let action = pull_action(world, &owner, &app).await;
+	let opened = begin(world, &walker, &action).await;
+	let subject = link(world, &walker, &app, "member").await;
 	world.call(&walker.identity, ask(&opened)).await.unwrap();
 	let sys = world.db.system("age waiting pull");
 	let old = Utc::now() - chrono::Duration::hours(25);
@@ -1964,6 +1970,24 @@ async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call(
 		.run(&sys)
 		.await
 		.unwrap();
+	ExpiredPull {
+		app,
+		walker,
+		subject,
+		opened,
+	}
+}
+
+#[tokio::test]
+async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call() {
+	let world = world().await;
+	let ExpiredPull {
+		app,
+		walker,
+		subject,
+		opened,
+	} = expired_pull(&world).await;
+	let sys = world.db.system("inspect expired pull");
 	let mut body = event(&subject);
 	body["action"] = json!("pull-walk");
 	body["attempt"] = json!(opened.attempt_id);
@@ -3398,6 +3422,36 @@ async fn postgres_a_request_given_up_at_any_moment_loses_no_later_write() {
 	let answer = confirm_on(server, app.api_key_once.clone(), body).await;
 	let answer = read(answer, StatusCode::ACCEPTED).await;
 	assert_eq!(answer["status"], "duplicate");
+}
+
+/// A pull check and somebody else's decision about the same attempt both finish,
+/// because each has the attempt for itself before it stores anything that points
+/// to it. Two that share it would each wait until the other lets go of it.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_pull_order_test with PostGIS"]
+async fn postgres_a_pull_check_locks_its_attempt_before_it_writes() {
+	let world = support::world_on(empty_postgres("verily_app_pull_order_test").await);
+	let ExpiredPull { walker, opened, .. } = expired_pull(&world).await;
+	let sys = world.db.system("decide about an attempt");
+	let other = sys.begin().await.unwrap();
+	let sql = |text: &str| Statement::new(text, Vec::new());
+	// What a stored proof takes, and then what every decision does.
+	let share = sql("SELECT id FROM attempts FOR KEY SHARE");
+	other.execute(share).await.unwrap();
+	let decide = async {
+		assert!(support::eventually(async || waiting(&world).await.0 == 1).await);
+		let lock = "SELECT a.id FROM attempts a JOIN actions act ON act.id = a.action_id FOR \
+		            UPDATE OF a, act";
+		other.execute(sql(lock)).await.unwrap();
+		other.commit().await.unwrap();
+	};
+	let sweep = verily_backend::jobs::run_pull_check_sweep(&world.db, &world.backend);
+	let (swept, ()) = tokio::join!(sweep, decide);
+	assert_eq!(swept.unwrap(), 1);
+	assert_eq!(
+		world.call(&walker.identity, status(&opened)).await.unwrap(),
+		Some(("hiker".into(), AppProofPhase::Expired))
+	);
 }
 
 /// Everybody that an App confirms at once is confirmed, an event that comes
