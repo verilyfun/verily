@@ -5,13 +5,17 @@ use leptoskit::native::{Live, Role};
 use leptoskit::prelude::{Element, Fragment, Get, GetUntracked, RwSignal, Set, View};
 use leptoskit::query::QueryClient;
 use leptoskit::reactive::{Executor, use_context};
+use leptoskit::rpc::FnError;
+#[cfg(not(test))]
+use leptoskit::rpc::client::call;
 
+#[cfg(test)]
+use self::tests::call;
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
-use crate::model::{DraftFunding, DraftInput, DraftStatus};
-use crate::ops::{GetAction, GetDraft, ListMyActions};
-use crate::state::query_scope;
-use crate::state::{Store, remember};
+use crate::model::{DraftFunding, DraftInput, DraftSaved, DraftStatus};
+use crate::ops::{GetAction, GetDraft, ListMyActions, SaveAction};
+use crate::state::{Store, is_final, query_scope, remember};
 use crate::theme;
 
 /// The form as it was last saved. Publishing makes that version live, so
@@ -106,6 +110,73 @@ async fn random_id() -> Option<String> {
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	let id = leptoskit_plugin_crypto::uuid_v4();
 	Some(id.ok()?.to_string())
+}
+
+/// What a new form sent first, for as long as nobody knows what became of it. The
+/// server may have stored it, or it's still on its way, and other words under the
+/// same id would be refused as soon as it's there. So the form sends exactly that
+/// again until it's answered, and then what it says by now.
+#[derive(Clone, Copy)]
+pub(super) struct FirstSave(RwSignal<Option<SaveAction>>);
+
+impl FirstSave {
+	pub fn new(key: &str) -> Self {
+		Self(remember(&format!("{key}.first_save"), || None))
+	}
+
+	/// Sends `save`, after the first one if that has no answer yet. What the
+	/// server says about the first goes to `keep` at once, so the form has its
+	/// draft even if the second then fails.
+	pub async fn send(
+		self,
+		save: SaveAction,
+		keep: impl Fn(DraftInput, DraftSaved) + Send,
+	) -> Result<DraftSaved, FnError> {
+		// Without an id of its own, the server can't know a first save again.
+		if save.draft.id.is_some() || save.new_id.is_none() {
+			return call(save).await;
+		}
+		let first = self.0.get_untracked();
+		if let Some(first) = first.filter(|first| first.draft != save.draft) {
+			match self.send_first(first.clone()).await {
+				Ok(saved) => {
+					let draft = DraftInput {
+						id: Some(saved.id.clone()),
+						revision: Some(saved.revision),
+						..save.draft
+					};
+					keep(first.draft, saved);
+					let new_id = None;
+					return call(SaveAction { draft, new_id }).await;
+				}
+				Err(error) if is_unanswered(&error) => return Err(error),
+				// Nothing was stored. What was wrong with it can be put right by now.
+				Err(_) => {}
+			}
+		}
+		self.send_first(save).await
+	}
+
+	/// Sends `first`, and remembers it until it's answered.
+	async fn send_first(self, first: SaveAction) -> Result<DraftSaved, FnError> {
+		self.0.set(Some(first.clone()));
+		let answer = call(first).await;
+		// A refusal is an answer, too: the same words would be refused again,
+		// however often they're sent.
+		if !answer.as_ref().is_err_and(is_unanswered) {
+			self.0.set(None);
+		}
+		answer
+	}
+}
+
+/// Whether a failed save leaves open what becomes of it: the answer got lost, or
+/// the server had no time for it.
+fn is_unanswered(error: &FnError) -> bool {
+	match error {
+		FnError::Refused { code, .. } => matches!(code.as_str(), "rate_limited" | "timed_out"),
+		error => !is_final(error),
+	}
 }
 
 /// Whether the app knows that the new form `key` was saved. The answer to its
@@ -255,21 +326,23 @@ pub(super) fn published(
 pub(super) mod tests {
 	use std::any::Any;
 	use std::cell::RefCell;
+	use std::pin::Pin;
+	use std::time::Duration;
 
 	use leptoskit::native::{NativeEvent, NativeKind, Role};
-	use leptoskit::query::{MutationScope, RetryPolicy, use_query_client};
+	use leptoskit::query::{MutationScope, RetryPolicy, try_sleep, use_query_client};
 	use leptoskit::reactive::Owner;
 	use leptoskit::remember::ScreenState;
-	use leptoskit::rpc::{FnError, Operation};
+	use leptoskit::rpc::{Error, Operation};
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	use super::*;
 	use crate::editor::problems::tests::{NO_TIME, PASSED};
 	use crate::editor::schedule::dates::tests::at;
-	use crate::model::{DraftRow, DraftSaved, DraftSchedule, ProofKind, ProofRule, PublishOutcome};
-	use crate::ops::{PauseAction, PublishAction, SaveAction};
+	use crate::model::{DraftRow, DraftSchedule, ProofKind, ProofRule, PublishOutcome};
+	use crate::ops::{PauseAction, PublishAction};
 	use crate::partner_test::{ButtonState, button};
-	use crate::test_runtime::{install, set_clock, settle};
+	use crate::test_runtime::{advance, install, set_clock, settle};
 	use crate::wallet::{FUNDING, LinkFault, StepFault};
 	use crate::{Action, CopyAction, EditAction, Navigation, Route, Shared};
 
@@ -290,31 +363,51 @@ pub(super) mod tests {
 		static SENT: RefCell<Vec<Box<dyn Any>>> = const { RefCell::new(Vec::new()) };
 	}
 
+	type Answer<M> =
+		Pin<Box<dyn Future<Output = Result<<M as Operation>::Output, FnError>> + Send>>;
+
 	/// Sends what a page sends, unless [`server_answers`] it. Calls can't
 	/// leave a unit test, so every other one fails.
+	pub(in crate::editor) fn call<M>(
+		op: M,
+	) -> impl Future<Output = Result<M::Output, FnError>> + Send
+	where
+		M: Operation + Clone,
+	{
+		SENT.with_borrow_mut(|sent| sent.push(Box::new(op.clone())));
+		let answer = ANSWERS.with_borrow_mut(|answers| {
+			let next = answers.iter().position(|answer| answer.is::<Answer<M>>())?;
+			answers.remove(next).downcast::<Answer<M>>().ok()
+		});
+		async move {
+			match answer {
+				Some(answer) => answer.await,
+				None => leptoskit::rpc::client::call(op).await,
+			}
+		}
+	}
+
 	pub(crate) fn mutation_scope<M>() -> MutationScope<M, M::Output, FnError>
 	where
 		M: Operation + Clone,
 		M::Output: Clone,
 	{
-		MutationScope::new(|op: M| {
-			SENT.with_borrow_mut(|sent| sent.push(Box::new(op.clone())));
-			let answer = ANSWERS.with_borrow_mut(|answers| {
-				let next = answers
-					.iter()
-					.position(|answer| answer.is::<Result<M::Output, FnError>>())?;
-				answers.remove(next).downcast().ok()
-			});
-			async move {
-				match answer {
-					Some(answer) => *answer,
-					None => leptoskit::rpc::client::call(op).await,
-				}
-			}
-		})
+		MutationScope::new(call::<M>)
 	}
 
 	pub(crate) fn server_answers<M: Operation>(answer: Result<M::Output, FnError>) {
+		answers_with::<M>(Box::pin(std::future::ready(answer)));
+	}
+
+	/// The server takes a second for this one, until [`advance`] lets it pass.
+	fn server_answers_late<M: Operation>(answer: Result<M::Output, FnError>) {
+		answers_with::<M>(Box::pin(async {
+			try_sleep(Duration::from_secs(1)).await.unwrap();
+			answer
+		}));
+	}
+
+	fn answers_with<M: Operation>(answer: Answer<M>) {
 		ANSWERS.with_borrow_mut(|answers| answers.push(Box::new(answer)));
 	}
 
@@ -831,27 +924,249 @@ pub(super) mod tests {
 		let again = lose_the_answer(&mut screen);
 		assert_eq!((again.draft.id, again.new_id), (None, Some(id.clone())));
 
-		// The answer that arrives in the end counts like any first one.
+		// The answer that arrives in the end counts like any first one, and
+		// without a change there is nothing to send after it.
+		screen.type_title("Photograph the river");
 		server_answers::<SaveAction>(Ok(DraftSaved {
 			id: "river".into(),
 			revision: 1,
 		}));
 		screen.press(SAVE);
 		screen.settle();
+		assert_eq!(times_sent::<SaveAction>(), 3);
 		assert_eq!(sent::<SaveAction>().new_id, Some(id));
 		assert_eq!([screen.shows("Draft saved."), screen.shows(FAILED)], [1, 0]);
 		let wallet = fund(&mut screen);
 		wallet(Err(StepFault::Unsent(LinkFault::Unsupported)));
 		screen.ui.pump();
-		screen.later(DraftInput {
-			title: "Film the river".into(),
-			..rewarded(DraftFunding::Locked)
-		});
+		screen.later(rewarded(DraftFunding::Locked));
 		screen.press(PUBLISH);
 		screen.press("Publish now");
 		screen.settle();
 		let publish = sent::<PublishAction>();
 		assert_eq!((publish.action_id.as_str(), publish.revision), ("river", 1));
+	}
+
+	/// The title of a save, the draft it names, and whether it's a first one, with
+	/// an id of its own.
+	type Sent = (String, Option<(String, i64)>, bool);
+
+	/// Every save so far.
+	fn saves() -> Vec<Sent> {
+		SENT.with_borrow(|sent| {
+			let saves = sent.iter().filter_map(|op| op.downcast_ref::<SaveAction>());
+			saves
+				.map(|SaveAction { draft, new_id }| {
+					let stored = draft.id.clone().zip(draft.revision);
+					(draft.title.clone(), stored, new_id.is_some())
+				})
+				.collect()
+		})
+	}
+
+	fn first(title: &str) -> Sent {
+		(title.into(), None, true)
+	}
+
+	fn edit(title: &str, revision: i64) -> Sent {
+		(title.into(), Some(("river".into(), revision)), false)
+	}
+
+	const PHOTO: &str = "Photograph the river";
+	const FILM: &str = "Film the river";
+
+	/// The first one may be stored, or still be on its way. Only its own answer
+	/// says which version the new words replace.
+	#[test]
+	fn what_was_typed_since_a_lost_first_save_goes_out_right_after_it() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let mut screen = new_form();
+		let lost = lose_the_answer(&mut screen);
+		screen.type_title(FILM);
+		save(&mut screen, 1);
+		server_answers_late::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision: 2,
+		}));
+		screen.settle();
+		assert_eq!(saves(), [first(PHOTO), first(PHOTO), edit(FILM, 1)]);
+		SENT.with_borrow(|sent| {
+			let again = sent[1].downcast_ref::<SaveAction>().unwrap();
+			assert_eq!((&again.draft, &again.new_id), (&lost.draft, &lost.new_id));
+		});
+		// It was one press, so there's one answer.
+		screen.ui.pump();
+		let saver = |screen: &Screen| ButtonState::of(&screen.ui.find(&button(SAVE)).unwrap());
+		assert_eq!(saver(&screen), ButtonState::BUSY);
+		assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [0, 0]);
+
+		advance(Duration::from_secs(1));
+		screen.ui.pump();
+		assert_eq!(saver(&screen), ButtonState::Ready);
+		assert_eq!([screen.shows(SAVED), screen.shows(FAILED)], [1, 0]);
+		assert_eq!(screen.navigation.current(), river_editor());
+		screen.type_title(PHOTO);
+		save(&mut screen, 3);
+		screen.settle();
+		assert_eq!(saves()[3..], [edit(PHOTO, 2)]);
+	}
+
+	/// Whether the second save failed or only its answer got lost: the server
+	/// knows a save again that it stored.
+	#[test]
+	fn a_save_that_fails_after_the_first_one_was_answered_leaves_a_draft() {
+		for (error, says) in [
+			(FnError::Network("offline".into()), FAILED),
+			(refused("something went wrong; try again"), FAILED),
+			(FnError::Invalid("invalidRequest".into()), INVALID),
+		] {
+			let mut screen = new_form();
+			lose_the_answer(&mut screen);
+			screen.type_title(FILM);
+			save(&mut screen, 1);
+			server_answers::<SaveAction>(Err(error));
+			screen.settle();
+			assert_eq!([screen.shows(SAVED), screen.shows(says)], [0, 1]);
+			assert_eq!(screen.navigation.current(), river_editor());
+			screen.ui.pump();
+			assert_eq!(screen.title(), FILM);
+
+			let before = saves().len();
+			save(&mut screen, 2);
+			screen.settle();
+			assert_eq!(saves()[before..], [edit(FILM, 1)]);
+			assert_eq!(screen.shows(SAVED), 1);
+		}
+	}
+
+	/// What the server says when it won't store a first save, and what the page
+	/// says then.
+	fn refusals() -> [(FnError, &'static str); 3] {
+		let too_large = Error::Refused {
+			code: "too_large".into(),
+			message: "send at most 1048576 bytes of arguments".into(),
+			status: 413,
+		};
+		[
+			(FnError::Invalid("invalidRequest".into()), INVALID),
+			(
+				refused("rewardsUnavailable"),
+				L10n::new(&[]).funding_unavailable(),
+			),
+			(too_large.into(), FAILED),
+		]
+	}
+
+	/// Nothing was stored, and why it was refused is no news once the form says
+	/// something else. So that goes out in the same press, as the first save.
+	#[test]
+	fn a_refused_first_save_makes_way_for_what_the_form_says_now() {
+		for (error, says) in refusals() {
+			let mut screen = new_form();
+			let lost = lose_the_answer(&mut screen).new_id;
+			screen.type_title(FILM);
+			let before = saves().len();
+			server_answers::<SaveAction>(Err(error));
+			save(&mut screen, 1);
+			screen.settle();
+			assert_eq!(saves()[before..], [first(PHOTO), first(FILM)]);
+			assert_eq!(sent::<SaveAction>().new_id, lost);
+			assert_eq!([screen.shows(SAVED), screen.shows(says)], [1, 0]);
+		}
+	}
+
+	/// They're the ones that are sent again, too, and not the refused ones.
+	#[test]
+	fn after_a_refused_first_save_only_the_new_words_are_answered_for() {
+		let mut screen = new_form();
+		lose_the_answer(&mut screen);
+		screen.type_title(FILM);
+		server_answers::<SaveAction>(Err(refused("poolEnded")));
+		server_answers::<SaveAction>(Err(FnError::Network("offline".into())));
+		screen.press(SAVE);
+		screen.settle();
+		assert_eq!(saves()[1..], [first(PHOTO), first(FILM)]);
+		let ended = L10n::new(&[]).editor_reward_ended_unpublished();
+		assert_eq!([screen.shows(ended), screen.shows(FAILED)], [0, 1]);
+
+		screen.type_title(PHOTO);
+		save(&mut screen, 1);
+		save_answered(2);
+		screen.settle();
+		assert_eq!(saves()[3..], [first(FILM), edit(PHOTO, 1)]);
+	}
+
+	/// The same words would be refused for ever.
+	#[test]
+	fn a_refused_first_save_is_not_sent_again() {
+		for (error, says) in refusals() {
+			let mut screen = new_form();
+			lose_the_answer(&mut screen);
+			let before = saves().len();
+			server_answers::<SaveAction>(Err(error));
+			screen.press(SAVE);
+			screen.settle();
+			assert_eq!(saves()[before..], [first(PHOTO)]);
+			assert_eq!([screen.shows(SAVED), screen.shows(says)], [0, 1]);
+
+			screen.type_title(FILM);
+			save(&mut screen, 1);
+			screen.settle();
+			assert_eq!(saves()[before + 1..], [first(FILM)]);
+			assert_eq!(screen.shows(SAVED), 1);
+		}
+	}
+
+	/// None of these says anything about the words that were sent.
+	#[test]
+	fn a_first_save_that_the_server_had_no_time_for_is_sent_again() {
+		for error in [
+			FnError::Network("offline".into()),
+			FnError::Decode("cut off".into()),
+			FnError::Other("the server answered HTTP 502".into()),
+			Error::Contended.into(),
+			Error::server("something went wrong; try again").into(),
+			Error::retry("backendUnavailable").into(),
+			Error::rate_limited(Duration::from_secs(30)).into(),
+			Error::Refused {
+				code: "timed_out".into(),
+				message: "the call took longer than its 30s and was stopped".into(),
+				status: 504,
+			}
+			.into(),
+		] {
+			let mut screen = new_form();
+			let before = saves().len();
+			server_answers::<SaveAction>(Err(error));
+			screen.press(SAVE);
+			screen.settle();
+			screen.type_title(FILM);
+			save(&mut screen, 1);
+			save_answered(2);
+			screen.settle();
+			assert_eq!(
+				saves()[before..],
+				[first(PHOTO), first(PHOTO), edit(FILM, 1)]
+			);
+		}
+	}
+
+	/// A phone that couldn't choose an id yet. The server can't know such a save
+	/// again, so sending it twice would make two drafts for certain.
+	#[test]
+	fn a_first_save_without_an_id_says_what_the_form_says() {
+		let mut screen = new_form();
+		screen.owner.with(|| {
+			let id = remember("editor.new.0.new_id", || RwSignal::new(None::<String>));
+			id.get().set(None);
+		});
+		lose_the_answer(&mut screen);
+		screen.type_title(FILM);
+		save(&mut screen, 1);
+		screen.settle();
+		let without = |title: &str| (title.to_owned(), None, false);
+		assert_eq!(saves(), [without(PHOTO), without(FILM)]);
+		assert_eq!(screen.shows(SAVED), 1);
 	}
 
 	#[test]
@@ -1091,8 +1406,8 @@ pub(super) mod tests {
 		assert_eq!(screen.navigation.current(), river_editor());
 	}
 
-	/// The next action would be saved over it otherwise: the server takes a save
-	/// with the same id as another try of the first one.
+	/// The next action needs an id of its own: the server takes a save with the same
+	/// one as another try of the first, and refuses what it says.
 	#[test]
 	fn a_draft_whose_answer_got_lost_is_left_alone_once_the_app_knows_it() {
 		type Tell = fn(&mut Screen, &str);
@@ -1761,6 +2076,14 @@ pub(super) mod tests {
 			revision,
 		}));
 		screen.press(SAVE);
+	}
+
+	/// The server also stores the save that follows.
+	fn save_answered(revision: i64) {
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision,
+		}));
 	}
 
 	#[test]
