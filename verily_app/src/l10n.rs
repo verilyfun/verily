@@ -6848,6 +6848,18 @@ pub trait Messages: Send + Sync {
 /// The `en` messages, from `l10n/en.arb`. The template every other locale translates.
 pub struct En;
 
+/// How this locale writes `{…, number}`.
+static EN_NUMBER: ::leptoskit_l10n::NumberPattern = ::leptoskit_l10n::NumberPattern {
+	zero: '0',
+	decimal: ".",
+	group: ",",
+	grouping: [3, 3, 1],
+	fraction: [0, 3],
+	scale: 0,
+	positive: ["", ""],
+	negative: ["-", ""],
+};
+
 impl Messages for En {
 	fn action_add_wallet(&self) -> &'static str {
 		"Add a wallet"
@@ -8500,7 +8512,7 @@ impl Messages for En {
 		"Get into position and keep a secure grip."
 	}
 	fn capture_motion_countdown_number(&self, count: i64) -> String {
-		count.to_string()
+		EN_NUMBER.format(count)
 	}
 	fn capture_motion_failure_air_time(&self) -> &'static str {
 		"We didn’t detect a low, controlled toss. Toss gently, just above your hands, and try again."
@@ -10991,7 +11003,8 @@ impl Messages for En {
 		"The live count helps you pace yourself. Your recording is what gets checked after you submit."
 	}
 	fn movement_capture_best(&self, count: i64) -> String {
-		format!("Best run: {count}")
+		let count_text = EN_NUMBER.format(count);
+		format!("Best run: {count_text}")
 	}
 	fn movement_capture_close(&self) -> &'static str {
 		"Close the camera"
@@ -11003,13 +11016,13 @@ impl Messages for En {
 		"Live counting isn't available here. Record your set and it will be checked after you submit."
 	}
 	fn movement_capture_count(&self, count: i64) -> String {
-		count.to_string()
+		EN_NUMBER.format(count)
 	}
 	fn movement_capture_count_semantics(&self, count: i64, target: i64) -> String {
 		format!("{count} of {target} counted")
 	}
 	fn movement_capture_countdown(&self, count: i64) -> String {
-		count.to_string()
+		EN_NUMBER.format(count)
 	}
 	fn movement_capture_depth_semantics(&self, percent: i64) -> String {
 		format!("Movement depth {percent}%")
@@ -11051,9 +11064,11 @@ impl Messages for En {
 		if count == 0 {
 			"Target reached".to_owned()
 		} else if count == 1 {
-			format!("of {target} · 1 to go")
+			let target_text = EN_NUMBER.format(target);
+			format!("of {target_text} · 1 to go")
 		} else {
-			format!("of {target} · {count} to go")
+			let target_text = EN_NUMBER.format(target);
+			format!("of {target_text} · {count} to go")
 		}
 	}
 	fn movement_capture_saving(&self) -> &'static str {
