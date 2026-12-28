@@ -6,11 +6,10 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use leptoskit::native::{Live, Role};
+use leptoskit::native::Live;
 use leptoskit::prelude::{Element, Get, GetUntracked, RwSignal, Set, View, remember_keyed};
 use leptoskit::query::{now_ms, try_sleep};
 use leptoskit::reactive::Executor;
-use leptoskit_skribble::WiredRadio;
 use leptoskit_skribble::maps::Camera;
 
 use super::pin_map::pin_map;
@@ -311,6 +310,23 @@ impl Pin {
 				fields = fields.child(chrome::OpenSettings(210));
 			}
 		}
+		let radii = radius_options(saved, radius.get());
+		let labels = radii.iter().map(|&meters| l.editor_radius_choice(meters));
+		let choices = chrome::Radios::builder()
+			.label(l.editor_radius_semantic())
+			.options(labels.collect::<Vec<_>>())
+			.chosen(radii.iter().position(|&meters| meters == radius.get()))
+			.on_choose(move |index| {
+				radius.set(radii[index]);
+				// Show the whole area again.
+				if self.point().is_some() {
+					self.view.set(None);
+				}
+			})
+			.seed(260)
+			.class("grow shrink basis-28 min-w-0 font-[var(--mono)] font-semibold")
+			.build()
+			.class(theme::ROW);
 		fields
 			.child(problems.field(Spot::Latitude, lat, false, move |next| {
 				self.edit(Spot::Latitude, next);
@@ -319,40 +335,7 @@ impl Pin {
 				self.edit(Spot::Longitude, next);
 			}))
 			.child(chrome::Label(l.editor_radius(radius.get())))
-			.child(
-				problems.choices(
-					Spot::Radius,
-					View()
-						.class(theme::ROW)
-						.role(Role::RadioGroup)
-						.aria_label(l.editor_radius_semantic())
-						.children(
-							radius_options(saved, radius.get())
-								.into_iter()
-								.enumerate()
-								.map(|(index, meters)| {
-									let selected = radius.get() == meters;
-									WiredRadio::builder()
-										.theme(theme::PEN)
-										.class(
-											"grow shrink basis-28 min-w-0 font-[var(--mono)] font-semibold",
-										)
-										.label(l.editor_radius_choice(meters))
-										.selected(selected)
-										.seed(260 + index as i64)
-										.on_select(move || {
-											radius.set(meters);
-											// Show the whole area again.
-											if self.point().is_some() {
-												self.view.set(None);
-											}
-										})
-										.build()
-								})
-								.collect::<Vec<_>>(),
-						),
-				),
-			)
+			.child(problems.choices(Spot::Radius, choices))
 	}
 }
 
@@ -360,11 +343,14 @@ impl Pin {
 mod tests {
 	use std::future::{pending, ready};
 
+	use leptoskit::native::{KeyPress, Role};
 	use leptoskit::reactive::{Owner, provide_context};
 	use leptoskit::remember::ScreenState;
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	use super::*;
+	use crate::chrome::tests::{press_key, radios};
+	use crate::editor::status::tests::Screen;
 	use crate::state::Store;
 	use crate::test_runtime;
 
@@ -389,6 +375,17 @@ mod tests {
 				assert!(options.contains(&radius));
 			}
 		}
+	}
+
+	#[test]
+	fn the_keyboard_goes_through_the_radius_and_past_it() {
+		let mut screen = Screen::open(crate::Route::NewAction);
+		let l = crate::l10n::L10n::new(&[]);
+		let names = RADII.map(|meters| l.editor_radius_choice(meters));
+		assert_eq!(radios(&screen.ui, &names), (vec![4], Some(4)));
+		press_key(&mut screen.ui, &names[4], KeyPress::new("ArrowRight"));
+		assert_eq!(radios(&screen.ui, &names), (vec![5], Some(5)));
+		assert_eq!(screen.shows(&l.editor_radius(150)), 1);
 	}
 
 	#[test]
