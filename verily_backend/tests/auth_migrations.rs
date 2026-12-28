@@ -199,6 +199,18 @@ async fn check_upgrade(db: &Db, migrations: &[Migration]) {
 			Value::Bytes(vec![2]),
 		]]
 	);
+	check_new_values(db, auth, idp).await;
+	assert!(matches!(
+		db.run_script(&format!(
+			"UPDATE {auth}sessions SET organization_id = {new_id}"
+		))
+		.await,
+		Err(DbError::ForeignKey { .. })
+	));
+}
+
+/// The rows from before the upgrades may hold what each of them allowed.
+async fn check_new_values(db: &Db, auth: &str, idp: &str) {
 	db.run_script(&format!(
 		"UPDATE {auth}events SET kind = 'organization_policy_changed';
 		 UPDATE {auth}challenges SET purpose = 'domain_code';
@@ -208,13 +220,6 @@ async fn check_upgrade(db: &Db, migrations: &[Migration]) {
 	))
 	.await
 	.unwrap();
-	assert!(matches!(
-		db.run_script(&format!(
-			"UPDATE {auth}sessions SET organization_id = {new_id}"
-		))
-		.await,
-		Err(DbError::ForeignKey { .. })
-	));
 }
 
 /// The rejection receipts are additive: every shipped SQLite migration applies
