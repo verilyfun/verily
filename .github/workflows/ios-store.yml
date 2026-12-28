@@ -2,16 +2,21 @@ name: ios-store
 run-name: ios-store ${{ github.event.workflow_run.head_sha || github.sha }}
 
 # Builds and validates the exact Verily iOS source after the existing `release`
-# workflow succeeds for a stable main release tag.
+# workflow succeeds for a stable main release tag, or when that stable release
+# is published later.
 #
 # Signing only. Never uploads or publishes the signed IPA. The checkout uses
-# the triggering release run's immutable head_sha (or main HEAD for manual
-# dispatch), and every protected path requires an exact stable release tag on
-# origin/main plus a published, non-draft, non-prerelease GitHub release.
+# the triggering release run's immutable head_sha, the published release tag
+# commit, or main HEAD for manual dispatch. Every protected path requires an
+# exact stable release tag on origin/main, a published, non-draft,
+# non-prerelease GitHub release, passed signing readiness, and deduplicates
+# automatic workflow_run/release pairs for the same commit.
 on:
   workflow_run:
     workflows: [release]
     types: [completed]
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -32,13 +37,19 @@ jobs:
     name: Verify immutable stable main release source
     if: >-
       github.repository == 'verilyfun/verily' &&
-      github.ref == 'refs/heads/main' &&
       ((github.event_name == 'workflow_run' &&
+        github.ref == 'refs/heads/main' &&
         github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.path == '.github/workflows/release.yml' &&
         github.event.workflow_run.event == 'push' &&
         github.event.workflow_run.head_repository.full_name == 'verilyfun/verily') ||
-       github.event_name == 'workflow_dispatch')
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'release' &&
+        github.event.action == 'published' &&
+        github.event.release.draft == false &&
+        github.event.release.prerelease == false &&
+        github.ref_type == 'tag' &&
+        github.ref == format('refs/tags/{0}', github.event.release.tag_name)))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -54,9 +65,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # Automatic runs use the triggering release run's immutable head_sha.
-          # Manual runs use github.sha (main HEAD at dispatch); there is no
-          # arbitrary commit input.
+          # Automatic release runs use the triggering run's immutable head_sha,
+          # a published release uses its tag commit, and manual runs use
+          # github.sha (main HEAD at dispatch); there is no arbitrary input.
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
@@ -68,6 +79,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EXPECTED_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           WORKFLOW_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -144,6 +158,14 @@ jobs:
           if [ -n "$tag_commit" ] && [ "$tag_commit" = "$sha" ]; then
             tag_matches=true
           fi
+          if [ "$EVENT_NAME" = release ]; then
+            [ "${REF_TYPE:-}" = tag ] && [ "${REF:-}" = "refs/tags/$tag_name" ] ||
+              die "published release run must start from stable tag ref refs/tags/$tag_name"
+            [ "${RELEASE_TAG:-}" = "$tag_name" ] ||
+              die "published release tag ${RELEASE_TAG:-unset} does not match stable version tag $tag_name"
+            [ "$tag_matches" = true ] ||
+              die "release tag $tag_name does not peel to checked out commit $sha"
+          fi
           if [ "$tag_matches" != true ]; then
             if [ "$EVENT_NAME" = workflow_run ]; then
               note "No stable release tag $tag_name points at $sha; skipping automatic iOS build."
@@ -203,7 +225,7 @@ jobs:
             die "leptoskit.toml [native].package_id must be fun.verily.app"
 
           needs_release=false
-          if [ "$EVENT_NAME" = workflow_run ] || [ "$DRY_RUN" != true ]; then
+          if [ "$EVENT_NAME" = workflow_run ] || [ "$EVENT_NAME" = release ] || [ "$DRY_RUN" != true ]; then
             needs_release=true
           fi
           is_release=false
@@ -215,6 +237,40 @@ jobs:
             ' >/dev/null; then
               die "GitHub release $tag_name must be published, stable and match the release tag"
             fi
+            if [ "$EVENT_NAME" = workflow_run ] || [ "$EVENT_NAME" = release ]; then
+              runs="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/workflows/ios-store.yml/runs?per_page=100" 2>/dev/null)" ||
+                die "could not list prior iOS signing runs"
+              ids="$(printf '%s' "$runs" | jq -er --arg title "ios-store $sha" '
+                if length == 0 or any(.[]; type != "object") then error("invalid run list")
+                else [.[] | .workflow_runs[]
+                  | select(.display_title == $title and (.event == "workflow_run" or .event == "release"))
+                  | .id]
+                end
+                | if length == 0 then "none" else (.[] | tostring) end
+              ' 2>/dev/null)" || die "invalid iOS signing run history"
+              duplicate=false
+              while IFS= read -r prior_run; do
+                [ "$prior_run" = none ] && continue
+                [[ $prior_run =~ ^[0-9]+$ ]] || die "invalid iOS signing run ID"
+                prior_jobs="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/$prior_run/jobs?filter=all&per_page=100" 2>/dev/null)" ||
+                  die "could not list jobs for iOS signing run $prior_run"
+                if printf '%s' "$prior_jobs" | jq -e '
+                  if length == 0 or any(.[]; type != "object") then error("invalid job list")
+                  else any(.[] | .jobs[]; .name == "Build and validate signed iOS IPA" and .status == "completed" and .conclusion == "success")
+                  end
+                ' >/dev/null 2>&1; then
+                  duplicate=true
+                  break
+                fi
+              done <<<"$ids"
+              if [ "$duplicate" = true ]; then
+                note "A signed iOS build already succeeded for $sha; skipping duplicate signing."
+                emit_skip
+                exit 0
+              fi
+            fi
+            bash tool/store/check_signing_readiness.sh "$sha" ||
+              die "signing readiness did not succeed for release commit $sha"
             is_release=true
           fi
 
@@ -283,14 +339,20 @@ jobs:
     needs: preflight
     if: >-
       github.repository == 'verilyfun/verily' &&
-      github.ref == 'refs/heads/main' &&
       needs.preflight.outputs.is_release == 'true' &&
-      (github.event_name == 'workflow_run' ||
-       (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))
+      ((github.event_name == 'workflow_run' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.dry_run == false) ||
+       (github.event_name == 'release' &&
+        github.ref_type == 'tag' &&
+        github.event.action == 'published' &&
+        github.event.release.draft == false &&
+        github.event.release.prerelease == false &&
+        github.ref == format('refs/tags/{0}', github.event.release.tag_name)))
     runs-on: macos-15
     timeout-minutes: 120
     permissions:
       contents: read
+      actions: read
     environment:
       name: ios-store
     steps:
@@ -304,6 +366,12 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_DRAFT: ${{ github.event.release.draft }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
           WORKFLOW_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           WORKFLOW_EVENT: ${{ github.event.workflow_run.event }}
           WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
@@ -314,10 +382,12 @@ jobs:
           EXPECTED_BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
           EXPECTED_APP_NAME: ${{ needs.preflight.outputs.app_name }}
           EXPECTED_BUNDLE_ID: ${{ needs.preflight.outputs.bundle_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           die() { printf 'ios-store guard: %s\n' "$*" >&2; exit 1; }
           if [ "$EVENT_NAME" = workflow_run ]; then
+            [[ $REF == refs/heads/main ]] || die "release workflow runs must start from refs/heads/main"
             [[ $WORKFLOW_CONCLUSION == success && $WORKFLOW_EVENT == push &&
               $WORKFLOW_PATH == '.github/workflows/release.yml' &&
               $WORKFLOW_HEAD_REPOSITORY == verilyfun/verily ]] ||
@@ -327,7 +397,13 @@ jobs:
             *) die "release workflow run is not for release tag v$EXPECTED_VERSION" ;;
             esac
           elif [ "$EVENT_NAME" = workflow_dispatch ]; then
-            :
+            [[ $REF == refs/heads/main ]] || die "manual signing must start from refs/heads/main"
+          elif [ "$EVENT_NAME" = release ]; then
+            [[ $REF_TYPE == tag && $REF == "refs/tags/v$EXPECTED_VERSION" &&
+              ${RELEASE_TAG:-} == "v$EXPECTED_VERSION" &&
+              ${EVENT_ACTION:-} == published &&
+              ${RELEASE_DRAFT:-} == false && ${RELEASE_PRERELEASE:-} == false ]] ||
+              die "published release signing requires the exact stable release tag"
           else
             die "unsupported event $EVENT_NAME"
           fi
@@ -379,7 +455,9 @@ jobs:
           app_name="$(toml_value leptoskit.toml '[app]' name)" || die "leptoskit.toml is missing [app].name"
           bundle_id="$(toml_value leptoskit.toml '[native]' package_id)" || die "leptoskit.toml is missing [native].package_id"
           [[ $app_name == "$EXPECTED_APP_NAME" && $bundle_id == "$EXPECTED_BUNDLE_ID" ]] || die "leptoskit.toml app identity does not match preflight"
-          printf 'Re-verified immutable release commit %s tag v%s build %s before repository scripts.\n' "$EXPECTED_SHA" "$EXPECTED_VERSION" "$EXPECTED_BUILD_NUMBER"
+          bash tool/store/check_signing_readiness.sh "$EXPECTED_SHA" ||
+            die "signing readiness did not succeed for release commit $EXPECTED_SHA"
+          printf 'Re-verified immutable release commit %s tag v%s build %s and signing readiness before repository scripts.\n' "$EXPECTED_SHA" "$EXPECTED_VERSION" "$EXPECTED_BUILD_NUMBER"
 
       - name: validate Xcode 26 and iPhoneOS SDK 26
         shell: bash

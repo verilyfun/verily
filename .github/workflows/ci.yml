@@ -101,16 +101,20 @@ jobs:
       - name: run signing readiness contract tests
         run: bash tests/test_signing_readiness.sh
 
+      - name: run protected store readiness helper tests
+        run: bash tests/test_store_readiness.sh
+
       - name: run iOS store signing contract tests
         run: bash tests/test_ios_store.sh
 
       - name: run Android store signing contract tests
         run: bash tests/test_android_store.sh
 
-  # Reports on every pull request so it can be a required check: it passes at
-  # once unless the commit under test is the release PR. Keep it free of
-  # checkouts, secrets, environments and job conditions (a skipped required
-  # check counts as passing).
+  # Reports on every pull request so it can be a required check: ordinary PRs
+  # pass at once, while any PR that actually changes the stable app version or
+  # monotonic build counter must have current-main signing-readiness evidence.
+  # Keep it free of checkouts, secrets, environments and job conditions (a
+  # skipped required check counts as passing).
   signing-readiness:
     name: Store signing readiness
     runs-on: ubuntu-latest
@@ -123,54 +127,216 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -euo pipefail
           die() { printf '::error::Store signing readiness: %s\n' "$*" >&2; exit 1; }
-          not_a_release() { echo 'Not the release pull request. Nothing to check.'; exit 0; }
+          skip() { echo "$*"; exit 0; }
           repo=verilyfun/verily
-          release_branch=chore/release/release-pr
+          release_files=(Cargo.toml Cargo.lock leptoskit.toml build.json)
 
           case "$GITHUB_EVENT_NAME" in
-          pull_request)
-            [[ $PR_HEAD_REF == "$release_branch" ]] || not_a_release
-            [[ $PR_BASE_REF == main ]] || die 'the release pull request must target main'
-            head="$PR_HEAD_SHA"
-            ;;
-          workflow_dispatch)
-            [[ $GITHUB_REF == "refs/heads/$release_branch" ]] || not_a_release
-            head="$GITHUB_SHA"
-            ;;
           push)
             [[ $GITHUB_REF == refs/heads/main ]] || die "unexpected push to $GITHUB_REF"
-            not_a_release
+            skip 'Not a pull request or branch dispatch. Nothing to check.'
+            ;;
+          pull_request)
+            [[ ${PR_NUMBER:-} =~ ^[1-9][0-9]*$ ]] || die 'invalid pull request number'
+            [[ ${PR_BASE_SHA:-} =~ ^[0-9a-f]{40}$ && ${PR_HEAD_SHA:-} =~ ^[0-9a-f]{40}$ ]] ||
+              die 'invalid pull request commit'
+            base="$PR_BASE_SHA"
+            head="$PR_HEAD_SHA"
+            head_repo="${PR_HEAD_REPO:-$repo}"
+            ;;
+          workflow_dispatch)
+            if [[ $GITHUB_REF == refs/heads/main ]]; then
+              skip 'Nothing to check on main.'
+            fi
+            head="$GITHUB_SHA"
+            [[ $head =~ ^[0-9a-f]{40}$ ]] || die 'invalid dispatch commit'
             ;;
           *) die "unsupported event $GITHUB_EVENT_NAME" ;;
           esac
 
-          [[ $head =~ ^[0-9a-f]{40}$ ]] || die 'invalid release head'
-          base="$(gh api "repos/$repo/git/commits/$head" |
-            jq -er 'select(.parents | length == 1) | .parents[0].sha')" ||
-            die 'the release head must have exactly one parent'
-          [[ $base =~ ^[0-9a-f]{40}$ ]] || die 'invalid release base'
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            changed="$(gh api --paginate --jq '.[].filename' \
+              "repos/$repo/pulls/$PR_NUMBER/files?per_page=100" 2>/dev/null)" ||
+              die 'could not list pull request files'
+            release_touched=false
+            for path in "${release_files[@]}"; do
+              if grep -Fxq -- "$path" <<<"$changed"; then
+                release_touched=true
+                break
+              fi
+            done
+            if [[ $release_touched != true ]]; then
+              skip 'No release version or build files changed. Nothing to check.'
+            fi
+          else
+            base="$(gh api "repos/$repo/compare/main...$head" 2>/dev/null | jq -er '.merge_base_commit.sha')" ||
+              die 'could not determine dispatch base from main'
+            [[ $base =~ ^[0-9a-f]{40}$ ]] || die 'invalid dispatch base'
+            head_repo="$repo"
+          fi
+
+          fetch_file() {
+            local target_repo="$1" ref="$2" path="$3" out="$4" json
+            json="$(gh api "repos/$target_repo/contents/$path?ref=$ref" 2>/dev/null)" || return 1
+            if ! printf '%s' "$json" | jq -e '
+              .type == "file" and .encoding == "base64" and (.content | type == "string")
+            ' >/dev/null; then
+              return 1
+            fi
+            printf '%s' "$json" | jq -er '.content' | tr -d '\r\n' | base64 --decode >"$out" || return 1
+            [ -s "$out" ]
+          }
+          fetch_snapshot() {
+            local target_repo="$1" ref="$2" dir="$3" path
+            mkdir -p "$dir"
+            for path in "${release_files[@]}"; do
+              fetch_file "$target_repo" "$ref" "$path" "$dir/$path" || return 1
+            done
+          }
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          fetch_snapshot "$repo" "$base" "$tmp/base" ||
+            die 'could not fetch trusted base release metadata'
+          fetch_snapshot "$head_repo" "$head" "$tmp/head" ||
+            die 'could not fetch pull request release metadata'
+
+          toml_value() {
+            local file="$1" section="$2" key="$3"
+            awk -v section="$section" -v key="$key" '
+              BEGIN { in_section = 0; count = 0; value = "" }
+              {
+                line = $0
+                sub(/\r$/, "", line)
+                if (line ~ /^[[:space:]]*$/ || line ~ /^[[:space:]]*#/) next
+                if (line ~ /^[[:space:]]*\[/) {
+                  header = line
+                  sub(/^[[:space:]]*\[/, "", header)
+                  sub(/\].*$/, "", header)
+                  gsub(/[[:space:]]/, "", header)
+                  in_section = (header == section)
+                  next
+                }
+                if (!in_section) next
+                pattern = "^[[:space:]]*" key "[[:space:]]*="
+                if (line ~ pattern) {
+                  rest = line
+                  sub(pattern, "", rest)
+                  sub(/^[[:space:]]*/, "", rest)
+                  if (rest !~ /^"[^"\\]*"/) exit 2
+                  rest = substr(rest, 2)
+                  end = index(rest, "\"")
+                  if (end == 0) exit 2
+                  value = substr(rest, 1, end - 1)
+                  tail = substr(rest, end + 1)
+                  if (tail !~ /^[[:space:]]*(#.*)?$/) exit 2
+                  count++
+                }
+              }
+              END { if (count != 1) exit 3; print value }
+            ' "$file"
+          }
+          read_lock_version() {
+            awk -v want="verily_kit" '
+              function finish() {
+                if (in_pkg && pkg_name == want) { count++; value = pkg_version }
+              }
+              {
+                line = $0
+                sub(/\r$/, "", line)
+                if (line == "[[package]]") {
+                  finish()
+                  in_pkg = 1
+                  pkg_name = ""
+                  pkg_version = ""
+                  next
+                }
+                if (!in_pkg) next
+                if (line ~ /^name = "/) {
+                  pkg_name = substr(line, 9)
+                  sub(/"$/, "", pkg_name)
+                  next
+                }
+                if (line ~ /^version = "/) {
+                  pkg_version = substr(line, 12)
+                  sub(/"$/, "", pkg_version)
+                  next
+                }
+              }
+              END { finish(); if (count != 1 || value == "") exit 1; print value }
+            ' "$1"
+          }
+          read_build_number() {
+            local file="$1" value
+            value="$(jq -es --rawfile raw "$file" '
+              if ($raw | test("^[[:space:]]*\\{[[:space:]]*\"build\"[[:space:]]*:[[:space:]]*[1-9][0-9]*[[:space:]]*\\}[[:space:]]*$")) and
+                 (length == 1 and
+                  (.[0] | type == "object" and
+                   keys == ["build"] and
+                   (.build | type == "number" and . == floor and . >= 1 and . <= 2100000000)))
+              then .[0].build
+              else error("invalid build.json")
+              end
+            ' "$file" 2>/dev/null)" || return 1
+            [ -n "$value" ] || return 1
+            printf '%s\n' "$value"
+          }
+          parse_snapshot() {
+            local dir="$1" cargo_version app_version lock_version build_number
+            cargo_version="$(toml_value "$dir/Cargo.toml" package version)" || return 1
+            app_version="$(toml_value "$dir/leptoskit.toml" app version)" || return 1
+            lock_version="$(read_lock_version "$dir/Cargo.lock")" || return 1
+            build_number="$(read_build_number "$dir/build.json")" || return 1
+            [[ $cargo_version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || return 1
+            [[ $app_version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || return 1
+            [ "$app_version" = "$cargo_version" ] || return 1
+            [ "$lock_version" = "$cargo_version" ] || return 1
+            [[ $build_number =~ ^[1-9][0-9]*$ ]] || return 1
+            printf '%s %s\n' "$cargo_version" "$build_number"
+          }
+          base_meta="$(parse_snapshot "$tmp/base")" || die 'base release metadata is invalid'
+          read -r base_version base_build <<<"$base_meta"
+          head_meta="$(parse_snapshot "$tmp/head")" || die 'pull request release metadata is invalid'
+          read -r head_version head_build <<<"$head_meta"
+          [ -n "$base_version" ] && [ -n "$head_version" ] ||
+            die 'release version metadata is invalid'
+
+          if [[ $base_version == "$head_version" && $base_build == "$head_build" ]]; then
+            skip 'No app version or build counter change. Nothing to check.'
+          fi
+          if [[ $head_version != "$base_version" ]]; then
+            ((head_build > base_build)) ||
+              die "app version $base_version -> $head_version must increase build.json from $base_build to a higher number (got $head_build)"
+          else
+            ((head_build > base_build)) ||
+              die "build.json must increase monotonically (base $base_build, head $head_build)"
+          fi
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            [[ ${PR_BASE_REF:-} == main ]] || die 'release/version changes must target main'
+          fi
 
           # Sixty ten-second waits cover a readiness run started by the same push.
           for attempt in {1..61}; do
-            main="$(gh api "repos/$repo/git/ref/heads/main" | jq -er '.object.sha')" ||
+            main="$(gh api "repos/$repo/git/ref/heads/main" 2>/dev/null | jq -er '.object.sha')" ||
               die 'could not read main'
             [[ $main == "$base" ]] ||
-              die "release base $base is not current main $main; wait for the release workflow to refresh the pull request"
-            runs="$(gh api "repos/$repo/actions/workflows/signing-readiness.yml/runs?head_sha=$base&per_page=100")" ||
+              die "release base $base is not current main $main; update the pull request before merging"
+            runs="$(gh api "repos/$repo/actions/workflows/signing-readiness.yml/runs?head_sha=$base&per_page=100" 2>/dev/null)" ||
               die 'could not list readiness runs'
             # A re-run moves run_started_at, so the newest evidence wins.
-            run="$(jq -c --arg repo "$repo" --arg sha "$base" '
+            run="$(printf '%s' "$runs" | jq -c --arg repo "$repo" --arg sha "$base" '
               [.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main"
                 and (.event == "push" or .event == "workflow_dispatch")
                 and .path == ".github/workflows/signing-readiness.yml"
                 and .repository.full_name == $repo and .head_repository.full_name == $repo)]
-              | max_by([.run_started_at, .run_number]) // empty' <<<"$runs")" ||
+              | max_by([.run_started_at, .run_number]) // empty' 2>/dev/null)" ||
               die 'invalid readiness run list'
             if [[ -n $run && $(jq -r '.status' <<<"$run") == completed ]]; then
               break
@@ -187,7 +353,7 @@ jobs:
           jq -e '.run_attempt == 1' <<<"$run" >/dev/null ||
             die "signing-readiness run $id was re-run; dispatch a new run on main, then re-run this job"
 
-          jobs="$(gh api "repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100")" ||
+          jobs="$(gh api "repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" 2>/dev/null)" ||
             die "could not list the jobs of run $id"
           required=(
             'Reject inherited signing token'

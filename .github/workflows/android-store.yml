@@ -2,13 +2,15 @@ name: android-store
 run-name: android-store ${{ github.event.workflow_run.head_sha || github.sha }}
 
 # Protected Android Google Play signing verification:
-# - automatic runs listen only to the exact completed `release` workflow_run
-#   from a push, so a published release cannot trigger duplicate signing;
+# - automatic runs follow either the completed `release` workflow_run from a
+#   tag push or a later published matching stable release, deduplicating
+#   automatic runs for the same commit;
 # - before any signing job runs, preflight requires origin/main ancestry, a
 #   clean exact HEAD, stable version agreement across root Cargo.toml,
 #   Cargo.lock and leptoskit.toml, a positive checked-in build.json counter,
-#   tag v<app.version> peeled to exact HEAD, and a published, non-draft,
-#   non-prerelease GitHub release for that tag. GitHub API errors fail closed;
+#   tag v<app.version> peeled to exact HEAD, a published, non-draft,
+#   non-prerelease GitHub release for that tag, and passed signing readiness.
+#   GitHub API errors fail closed;
 # - manual workflow_dispatch from main is a public, credential-free unsigned
 #   dry-run only (dry_run must stay true).
 #
@@ -17,6 +19,8 @@ on:
   workflow_run:
     workflows: [release]
     types: [completed]
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -36,13 +40,19 @@ jobs:
     name: Verify immutable stable main release source
     if: >-
       github.repository == 'verilyfun/verily' &&
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
        (github.event_name == 'workflow_run' &&
+        github.ref == 'refs/heads/main' &&
         github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.path == '.github/workflows/release.yml' &&
         github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_repository.full_name == 'verilyfun/verily'))
+        github.event.workflow_run.head_repository.full_name == 'verilyfun/verily') ||
+       (github.event_name == 'release' &&
+        github.event.action == 'published' &&
+        github.event.release.draft == false &&
+        github.event.release.prerelease == false &&
+        github.ref_type == 'tag' &&
+        github.ref == format('refs/tags/{0}', github.event.release.tag_name)))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -76,6 +86,7 @@ jobs:
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -100,10 +111,17 @@ jobs:
             [[ ${INPUT_DRY_RUN:-} == true ]] || die "manual workflow_dispatch is a public dry-run only; dry_run must be true and signing is disabled"
             expected_sha="${EVENT_SHA:-}"
             signing=false
+          elif [[ ${EVENT_NAME:-} == release ]]; then
+            expected_sha="${EVENT_SHA:-}"
+            signing=true
           else
             die "unsupported event: ${EVENT_NAME:-unset}"
           fi
-          [[ ${REF:-} == refs/heads/main && ${REF_TYPE:-} == branch ]] || die "runs must start from refs/heads/main"
+          if [[ ${EVENT_NAME:-} == release ]]; then
+            [[ ${REF:-} == refs/tags/* && ${REF_TYPE:-} == tag ]] || die "release runs must start from a tag"
+          else
+            [[ ${REF:-} == refs/heads/main && ${REF_TYPE:-} == branch ]] || die "runs must start from refs/heads/main"
+          fi
           origin_main="$(git rev-parse --verify "refs/remotes/origin/main^{commit}" 2>/dev/null)" || die "origin/main is missing; fetch full history"
           [[ $expected_sha =~ ^[0-9a-f]{40}$ ]] || die "expected commit must be a lowercase 40-character SHA"
           [[ $(git rev-parse HEAD) == "$expected_sha" ]] || die "checked out commit does not match expected $expected_sha"
@@ -185,21 +203,29 @@ jobs:
           toml_platforms_has_android leptoskit.toml || die "leptoskit.toml [app].platforms must include android"
           tag="v$version"
           if [[ $signing == true ]]; then
-            case "${HEAD_BRANCH:-}" in
-            "$tag" | "refs/tags/$tag") ;;
-            *) skip_unrelated_run "release workflow_run is not for stable release tag $tag; skipping signed Android build" ;;
-            esac
+            if [[ ${EVENT_NAME:-} == workflow_run ]]; then
+              case "${HEAD_BRANCH:-}" in
+              "$tag" | "refs/tags/$tag") ;;
+              *) skip_unrelated_run "release workflow_run is not for stable release tag $tag; skipping signed Android build" ;;
+              esac
+            elif [[ ${EVENT_NAME:-} == release ]]; then
+              [[ ${RELEASE_TAG:-} == "$tag" ]] || die "published release tag ${RELEASE_TAG:-unset} does not match stable version tag $tag"
+              [[ ${REF:-} == "refs/tags/$tag" ]] || die "published release signing requires tag ref refs/tags/$tag"
+            fi
             tag_commit="$(git rev-parse --verify "refs/tags/$tag^{commit}" 2>/dev/null || true)"
             if [[ -z "${tag_commit:-}" || $tag_commit != "$expected_sha" ]]; then
-              signing=false
-              {
-                printf 'sha=%s\n' "$expected_sha"
-                printf 'version=%s\n' "$version"
-                printf 'build_number=%s\n' "$build_number"
-                printf 'signing=%s\n' "$signing"
-              } >>"$GITHUB_OUTPUT"
-              printf 'No release tag %s peels to exact HEAD %s; skipping signed Android build.\n' "$tag" "$expected_sha"
-              exit 0
+              if [[ ${EVENT_NAME:-} == workflow_run ]]; then
+                signing=false
+                {
+                  printf 'sha=%s\n' "$expected_sha"
+                  printf 'version=%s\n' "$version"
+                  printf 'build_number=%s\n' "$build_number"
+                  printf 'signing=%s\n' "$signing"
+                } >>"$GITHUB_OUTPUT"
+                printf 'No release tag %s peels to exact HEAD %s; skipping signed Android build.\n' "$tag" "$expected_sha"
+                exit 0
+              fi
+              die "release tag $tag does not peel to checked out commit $expected_sha"
             fi
             release_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$tag" 2>/dev/null)" ||
               die "could not query the published GitHub release for tag $tag; refusing to sign"
@@ -212,6 +238,40 @@ jobs:
               (.published_at | length) > 0
             ' >/dev/null 2>&1 ||
               die "GitHub release $tag must be published, non-draft and non-prerelease before signing"
+            if [[ ${EVENT_NAME:-} == workflow_run || ${EVENT_NAME:-} == release ]]; then
+              runs="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/workflows/android-store.yml/runs?per_page=100" 2>/dev/null)" ||
+                die "could not list prior Android signing runs"
+              ids="$(printf '%s' "$runs" | jq -er --arg title "android-store $expected_sha" '
+                if length == 0 or any(.[]; type != "object") then error("invalid run list")
+                else [.[] | .workflow_runs[]
+                  | select(.display_title == $title and (.event == "workflow_run" or .event == "release"))
+                  | .id]
+                end
+                | if length == 0 then "none" else (.[] | tostring) end
+              ' 2>/dev/null)" || die "invalid Android signing run history"
+              duplicate=false
+              while IFS= read -r prior_run; do
+                [ "$prior_run" = none ] && continue
+                [[ $prior_run =~ ^[0-9]+$ ]] || die "invalid Android signing run ID"
+                prior_jobs="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/$prior_run/jobs?filter=all&per_page=100" 2>/dev/null)" ||
+                  die "could not list jobs for Android signing run $prior_run"
+                if printf '%s' "$prior_jobs" | jq -e '
+                  if length == 0 or any(.[]; type != "object") then error("invalid job list")
+                  else any(.[] | .jobs[]; .name == "Build and verify signed Play AAB" and .status == "completed" and .conclusion == "success")
+                  end
+                ' >/dev/null 2>&1; then
+                  duplicate=true
+                  break
+                fi
+              done <<<"$ids"
+              if [ "$duplicate" = true ]; then
+                printf 'android-store guard: A signed Play AAB already succeeded for %s; skipping duplicate signing.\n' "$expected_sha"
+                printf 'signing=false\n' >>"$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+            bash tool/store/check_signing_readiness.sh "$expected_sha" ||
+              die "signing readiness did not succeed for release commit $expected_sha"
           fi
           {
             printf 'sha=%s\n' "$expected_sha"
@@ -257,20 +317,27 @@ jobs:
     needs: preflight
     if: >-
       github.repository == 'verilyfun/verily' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_run' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.path == '.github/workflows/release.yml' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == 'verilyfun/verily' &&
       needs.preflight.result == 'success' &&
-      needs.preflight.outputs.signing == 'true'
+      needs.preflight.outputs.signing == 'true' &&
+      ((github.event_name == 'workflow_run' &&
+        github.ref == 'refs/heads/main' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.path == '.github/workflows/release.yml' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == 'verilyfun/verily') ||
+       (github.event_name == 'release' &&
+        github.ref_type == 'tag' &&
+        github.event.action == 'published' &&
+        github.event.release.draft == false &&
+        github.event.release.prerelease == false &&
+        github.ref == format('refs/tags/{0}', github.event.release.tag_name)))
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     environment:
       name: android-play-aab
     permissions:
       contents: read
+      actions: read
     env:
       EXPECTED_SHA: ${{ needs.preflight.outputs.sha }}
       EXPECTED_VERSION: ${{ needs.preflight.outputs.version }}
@@ -288,7 +355,12 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
           REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_DRAFT: ${{ github.event.release.draft }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
           WORKFLOW_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           WORKFLOW_EVENT: ${{ github.event.workflow_run.event }}
           WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
@@ -297,18 +369,29 @@ jobs:
           EXPECTED_SHA: ${{ needs.preflight.outputs.sha }}
           EXPECTED_VERSION: ${{ needs.preflight.outputs.version }}
           EXPECTED_BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           die() { printf 'android-store guard: %s\n' "$*" >&2; exit 1; }
-          [[ ${EVENT_NAME:-} == workflow_run && ${REF:-} == refs/heads/main ]] || die "signing requires a workflow_run from refs/heads/main"
-          [[ ${WORKFLOW_CONCLUSION:-} == success && ${WORKFLOW_EVENT:-} == push && ${WORKFLOW_PATH:-} == .github/workflows/release.yml ]] ||
-            die "signing requires a successful release push workflow_run"
-          [[ ${HEAD_REPOSITORY:-} == verilyfun/verily ]] || die "signing requires the Verily release workflow origin"
+          if [[ ${EVENT_NAME:-} == workflow_run ]]; then
+            [[ ${REF:-} == refs/heads/main ]] || die "signing requires a workflow_run from refs/heads/main"
+            [[ ${WORKFLOW_CONCLUSION:-} == success && ${WORKFLOW_EVENT:-} == push && ${WORKFLOW_PATH:-} == .github/workflows/release.yml ]] ||
+              die "signing requires a successful release push workflow_run"
+            [[ ${HEAD_REPOSITORY:-} == verilyfun/verily ]] || die "signing requires the Verily release workflow origin"
+            case "${HEAD_BRANCH:-}" in
+            "v$EXPECTED_VERSION" | "refs/tags/v$EXPECTED_VERSION") ;;
+            *) die "release workflow run is not for release tag v$EXPECTED_VERSION" ;;
+            esac
+          elif [[ ${EVENT_NAME:-} == release ]]; then
+            [[ ${REF_TYPE:-} == tag && ${REF:-} == "refs/tags/v$EXPECTED_VERSION" &&
+              ${RELEASE_TAG:-} == "v$EXPECTED_VERSION" &&
+              ${EVENT_ACTION:-} == published &&
+              ${RELEASE_DRAFT:-} == false && ${RELEASE_PRERELEASE:-} == false ]] ||
+              die "published release signing requires the exact stable release tag"
+          else
+            die "unsupported event ${EVENT_NAME:-unset}"
+          fi
           [[ ${EXPECTED_SHA:-} =~ ^[0-9a-f]{40}$ && ${EXPECTED_VERSION:-} =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && ${EXPECTED_BUILD_NUMBER:-} =~ ^[1-9][0-9]*$ ]] || die "preflight source identity is invalid"
-          case "${HEAD_BRANCH:-}" in
-          "v$EXPECTED_VERSION" | "refs/tags/v$EXPECTED_VERSION") ;;
-          *) die "release workflow run is not for release tag v$EXPECTED_VERSION" ;;
-          esac
           origin_main="$(git rev-parse --verify "refs/remotes/origin/main^{commit}" 2>/dev/null)" || die "origin/main is missing"
           [[ $(git rev-parse HEAD) == "$EXPECTED_SHA" ]] || die "checked out commit does not match the verified SHA"
           [[ -z "$(git status --porcelain)" ]] || die "checkout has working tree changes"
@@ -319,7 +402,9 @@ jobs:
           bash tool/store/check_release_version.sh --root "$PWD" \
             --expect-version "$EXPECTED_VERSION" \
             --expect-build "$EXPECTED_BUILD_NUMBER"
-          printf 'Re-verified immutable release commit %s tag v%s build %s before repository scripts.\n' "$EXPECTED_SHA" "$EXPECTED_VERSION" "$EXPECTED_BUILD_NUMBER"
+          bash tool/store/check_signing_readiness.sh "$EXPECTED_SHA" ||
+            die "signing readiness did not succeed for release commit $EXPECTED_SHA"
+          printf 'Re-verified immutable release commit %s tag v%s build %s and signing readiness before repository scripts.\n' "$EXPECTED_SHA" "$EXPECTED_VERSION" "$EXPECTED_BUILD_NUMBER"
 
       - name: Install pinned Rust toolchain and Android targets
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned

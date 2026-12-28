@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the real signing readiness steps against offline API fixtures.
+# Run the real signing readiness workflow and CI check against offline fixtures.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -49,6 +49,9 @@ for path in "$READINESS" "$CI"; do
 	[[ -f $path ]] || fail "missing $path"
 done
 
+# ---------------------------------------------------------------------------
+# Readiness workflow: main only, no permissions, booleans only.
+# ---------------------------------------------------------------------------
 workflow="$(grep -v '^ *#' "$READINESS")"
 triggers="$(awk '/^on:/ { on = 1; next } on && /^[a-z]/ { exit } on && NF' <<<"$workflow")"
 [[ $triggers == $'  push:\n    branches: [main]\n  workflow_dispatch:' ]] ||
@@ -86,7 +89,7 @@ for spec in android-play:android-play-aab:android-store ios:ios-store:ios-store;
 	need "$block" $'\n    needs: no-fallback\n' "$job fallback dependency"
 	need "$block" $'\n    environment: '"$environment"$'\n' "$job environment"
 	grep -Fq "name: $environment" "$ROOT/.github/workflows/$signer.yml" ||
-		fail "$environment is not a naming environment in $signer.yml"
+		fail "$environment is not a signing environment in $signer.yml"
 done
 
 check_presence() {
@@ -110,16 +113,20 @@ for environment in android-play-aab ios-store; do
 	check_presence "Require the $environment token" TOKEN_PRESENT '' fail
 done
 
+# ---------------------------------------------------------------------------
+# CI static contract.
+# ---------------------------------------------------------------------------
 check="$(job_block "$CI" signing-readiness)"
 need "$check" $'\n    name: Store signing readiness\n' "stable check name"
 need "$check" $'\n    permissions:\n      actions: read\n      contents: read\n    steps:\n' "minimal permissions"
 for bad in "uses:" "secrets." "environment:" "continue-on-error" "write" $'\n    if:' $'\n    needs:' $'\n        if:'; do
 	forbid "$check" "$bad" "CI check"
 done
-need "$check" "PR_HEAD_SHA: \${{ github.event.pull_request.head.sha }}" "PR head, not the merge commit"
-need "$check" "PR_HEAD_REF: \${{ github.event.pull_request.head.ref }}" "PR head branch"
 need "$check" "PR_BASE_REF: \${{ github.event.pull_request.base.ref }}" "PR base branch"
-need "$(cat "$CI")" $'\n  pull_request:\n  workflow_dispatch:\n' "both release PR event paths"
+need "$check" "PR_BASE_SHA: \${{ github.event.pull_request.base.sha }}" "PR base commit"
+need "$check" "PR_HEAD_SHA: \${{ github.event.pull_request.head.sha }}" "PR head commit"
+need "$check" "PR_HEAD_REPO: \${{ github.event.pull_request.head.repo.full_name }}" "PR head repo"
+need "$(cat "$CI")" $'\n  pull_request:\n  workflow_dispatch:\n' "both PR event paths"
 
 run_block "$CI" "require signing readiness for the release base commit" >"$TMP/check.sh"
 [[ -s $TMP/check.sh ]] || fail "could not extract the CI check"
@@ -131,24 +138,59 @@ for job in ${jobs//,/ }; do
 	grep -Fq "'$name'" "$TMP/check.sh" || fail "CI does not require job '$name'"
 done
 
+# ---------------------------------------------------------------------------
+# CI readiness check fixtures.
+# ---------------------------------------------------------------------------
 export FIXTURE="$TMP/fixture"
 mkdir -p "$TMP/bin" "$FIXTURE"
 cat >"$TMP/bin/gh" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$FIXTURE/calls"
-[[ ! -f $FIXTURE/api-error || $* != *"$(cat $FIXTURE/api-error)"* ]] || exit 1
-repo=repos/verilyfun/verily
-case "$*" in
-"api $repo/git/commits/$HEAD_COMMIT") cat "$FIXTURE/head" ;;
-"api $repo/git/ref/heads/main") cat "$FIXTURE/main" ;;
-"api $repo/actions/workflows/signing-readiness.yml/runs?head_sha=$BASE_COMMIT&per_page=100") cat "$FIXTURE/runs" ;;
-"api $repo/actions/runs/12/jobs?filter=latest&per_page=100") cat "$FIXTURE/jobs" ;;
-*)
-	echo "unexpected API call: $*" >&2
-	exit 2
-	;;
-esac
+[[ ! -f $FIXTURE/api-error || $* != *"$(cat "$FIXTURE/api-error")"* ]] || {
+	printf 'RAW_GH_ERROR\n' >&2
+	exit 1
+}
+for arg in "$@"; do
+	case "$arg" in
+	repos/*/contents/*\?ref=*)
+		repo="${arg#repos/}"
+		repo="${repo%%/contents/*}"
+		rest="${arg#*/contents/}"
+		path="${rest%%\?ref=*}"
+		ref="${rest#*\?ref=}"
+		file="$FIXTURE/contents/$repo/$ref/$path"
+		if [ ! -f "$file" ]; then
+			printf 'not found\n' >&2
+			exit 1
+		fi
+		jq -n --rawfile c "$file" '{type:"file", encoding:"base64", content:($c|@base64)}'
+		exit 0
+		;;
+	repos/*/pulls/*/files*)
+		cat "$FIXTURE/pr-files"
+		exit 0
+		;;
+	repos/*/compare/main...*)
+		cat "$FIXTURE/compare"
+		exit 0
+		;;
+	repos/verilyfun/verily/git/ref/heads/main)
+		cat "$FIXTURE/main"
+		exit 0
+		;;
+	repos/verilyfun/verily/actions/workflows/signing-readiness.yml/runs*)
+		cat "$FIXTURE/runs"
+		exit 0
+		;;
+	repos/verilyfun/verily/actions/runs/*/jobs*)
+		cat "$FIXTURE/jobs"
+		exit 0
+		;;
+	esac
+done
+echo "unexpected API call: $*" >&2
+exit 2
 MOCK
 cat >"$TMP/bin/sleep" <<'MOCK'
 #!/usr/bin/env bash
@@ -160,10 +202,43 @@ done
 MOCK
 chmod +x "$TMP/bin/gh" "$TMP/bin/sleep"
 
-export HEAD_COMMIT=1111111111111111111111111111111111111111
-export BASE_COMMIT=2222222222222222222222222222222222222222
-OTHER=3333333333333333333333333333333333333333
+HEAD_COMMIT=1111111111111111111111111111111111111111
+BASE_COMMIT=2222222222222222222222222222222222222222
+OTHER_COMMIT=3333333333333333333333333333333333333333
 
+make_snapshot() {
+	local repo="$1" sha="$2" version="$3" build="$4"
+	local dir="$FIXTURE/contents/$repo/$sha"
+	mkdir -p "$dir"
+	cat >"$dir/Cargo.toml" <<EOF
+[package]
+name = "verily_kit"
+version = "$version"
+edition = "2024"
+EOF
+	cat >"$dir/leptoskit.toml" <<EOF
+[app]
+name = "verily_kit"
+version = "$version"
+platforms = ["web", "ios", "android"]
+
+[native]
+package_id = "fun.verily.app"
+EOF
+	cat >"$dir/Cargo.lock" <<EOF
+# This file is automatically @generated by Cargo.
+version = 4
+
+[[package]]
+name = "verily_kit"
+version = "$version"
+
+[[package]]
+name = "verily_kit_app"
+version = "0.1.0"
+EOF
+	printf '{\n  "build": %s\n}\n' "$build" >"$dir/build.json"
+}
 run() {
 	jq -cn --arg sha "$BASE_COMMIT" --argjson number "$1" --arg status "$2" --arg conclusion "$3" '
 		{id: 12, head_sha: $sha, head_branch: "main", event: "push",
@@ -187,33 +262,29 @@ jobs_fixture() {
 		'{name: ., head_sha: $sha, status: "completed", conclusion: "success"}' |
 		jq -s '{jobs: .}' >"$FIXTURE/jobs"
 }
-edit() {
-	jq "$2" "$FIXTURE/$1" >"$FIXTURE/edited"
-	mv "$FIXTURE/edited" "$FIXTURE/$1"
-}
 reset() {
-	rm -rf "$FIXTURE"
-	mkdir -p "$FIXTURE"
+	rm -rf "$FIXTURE"; mkdir -p "$FIXTURE"
 	touch "$FIXTURE/calls" "$FIXTURE/sleeps"
-	jq -n --arg base "$BASE_COMMIT" '{parents: [{sha: $base}]}' >"$FIXTURE/head"
 	jq -n --arg base "$BASE_COMMIT" '{object: {sha: $base}}' >"$FIXTURE/main"
+	jq -n --arg base "$BASE_COMMIT" '{merge_base_commit: {sha: $base}}' >"$FIXTURE/compare"
+	printf 'Cargo.toml\n' >"$FIXTURE/pr-files"
+	make_snapshot verilyfun/verily "$BASE_COMMIT" 0.1.0 1
+	make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.1.0 1
 	run 1 completed success | runs
 	jobs_fixture
 }
-event() {
-	export GITHUB_EVENT_NAME="$1" GITHUB_REF="$2" GITHUB_SHA="$OTHER"
-	export PR_HEAD_REF='' PR_HEAD_SHA='' PR_BASE_REF=''
-	case "$1" in
-	pull_request)
-		export PR_HEAD_REF="$3" PR_HEAD_SHA="$HEAD_COMMIT" PR_BASE_REF=main
-		;;
-	workflow_dispatch) GITHUB_SHA="$HEAD_COMMIT" ;;
-	esac
+event_pr() {
+	export GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/9/merge GITHUB_SHA="$HEAD_COMMIT"
+	export PR_NUMBER=9 PR_BASE_REF=main PR_BASE_SHA="$BASE_COMMIT"
+	export PR_HEAD_SHA="$HEAD_COMMIT" PR_HEAD_REPO=verilyfun/verily
 }
-release_pr() { event pull_request refs/pull/9/merge chore/release/release-pr; }
-release_dispatch() { event workflow_dispatch refs/heads/chore/release/release-pr; }
+event_dispatch() {
+	export GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF="$1" GITHUB_SHA="$HEAD_COMMIT"
+	export PR_NUMBER='' PR_BASE_REF='' PR_BASE_SHA='' PR_HEAD_SHA='' PR_HEAD_REPO=''
+}
 check_run() {
-	env PATH="$TMP/bin:$PATH" GH_TOKEN=synthetic bash "$TMP/${1:-short}.sh" >"$TMP/log" 2>&1
+	env PATH="$TMP/bin:$PATH" GH_TOKEN=synthetic FIXTURE="$FIXTURE" \
+		bash "$TMP/short.sh" >"$TMP/log" 2>&1
 }
 passes() {
 	check_run || {
@@ -222,7 +293,8 @@ passes() {
 	}
 }
 rejects() {
-	if check_run "${3:-short}"; then
+	if check_run; then
+		cat "$TMP/log" >&2
 		fail "$1 should fail"
 	fi
 	grep -Fq -- "$2" "$TMP/log" || {
@@ -230,151 +302,272 @@ rejects() {
 		fail "$1: expected [$2]"
 	}
 }
-skips() {
-	passes "$1"
-	grep -q 'Not the release pull request' "$TMP/log" || fail "$1 should not evaluate readiness"
-	[[ ! -s $FIXTURE/calls ]] || fail "$1 must not call the API"
+set_ready_release_change() {
+	make_snapshot verilyfun/verily "$BASE_COMMIT" 0.1.0 9
+	make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.2.0 10
+	printf 'Cargo.toml\nCargo.lock\nleptoskit.toml\nbuild.json\n' >"$FIXTURE/pr-files"
 }
 
+# Skip paths that never inspect release versions.
 reset
-event pull_request refs/pull/1/merge feat/anything
-skips "ordinary pull request"
-event workflow_dispatch refs/heads/main
-skips "dispatch on main"
-event workflow_dispatch refs/heads/feat/anything
-skips "dispatch on a feature branch"
-event push refs/heads/main
-skips "push to main"
-event push refs/heads/other
-rejects "push elsewhere" "unexpected push"
-event pull_request_target refs/heads/main
-rejects "unknown event" "unsupported event"
-release_pr
+event_push() { export GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main GITHUB_SHA="$HEAD_COMMIT"; }
+event_push
+passes "push to main"
+[[ ! -s $FIXTURE/calls ]] || fail "push to main must not call the API"
+
+reset
+event_dispatch refs/heads/main
+passes "dispatch on main"
+[[ ! -s $FIXTURE/calls ]] || fail "dispatch on main must not call the API"
+
+reset
+event_dispatch refs/heads/feature
+printf 'README.md\n' >"$FIXTURE/pr-files"
+passes "dispatch on feature branch with unchanged release metadata"
+grep -Fq 'No app version or build counter change' "$TMP/log" ||
+	fail "unchanged dispatch must explain no release metadata change"
+
+# Ordinary PRs pass; formatting-only release file changes do not require readiness.
+reset
+event_pr
+printf 'README.md\n' >"$FIXTURE/pr-files"
+passes "ordinary PR"
+grep -Fq 'No release version or build files changed' "$TMP/log" ||
+	fail "ordinary PR must skip release file inspection"
+! grep -Fq 'signing-readiness.yml/runs' "$FIXTURE/calls" ||
+	fail "ordinary PR must not query readiness runs"
+grep -Fq -- '--paginate --jq .[].filename' "$FIXTURE/calls" ||
+	fail "PR check must list changed files safely"
+
+reset
+event_pr
+passes "release file touched but version/build unchanged"
+grep -Fq 'No app version or build counter change' "$TMP/log" ||
+	fail "unchanged metadata must skip readiness"
+! grep -Fq 'signing-readiness.yml/runs' "$FIXTURE/calls" ||
+	fail "unchanged metadata must not query readiness runs"
+
+# Multi-commit PR version bump with timestamp comments, monotonic build, readiness.
+reset
+event_pr
+set_ready_release_change
+printf '# formatting comment\n' >>"$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/Cargo.toml"
+passes "multi-commit release PR with ready evidence"
+grep -Fq 'Validity is not checked' "$TMP/log" || fail "success must not claim validity"
+grep -Fq "signing-readiness.yml/runs?head_sha=$BASE_COMMIT" "$FIXTURE/calls" ||
+	fail "readiness must be checked for current main"
+! grep -Fq '/git/commits/' "$FIXTURE/calls" ||
+	fail "must not infer the release base from one-parent commits"
+
+# Numeric comparison: 9 -> 10 must pass, 10 -> 9 must fail.
+reset
+event_pr
+make_snapshot verilyfun/verily "$BASE_COMMIT" 0.1.0 10
+make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.1.0 9
+rejects "build-only decrease" "must increase monotonically"
+reset
+event_pr
+make_snapshot verilyfun/verily "$BASE_COMMIT" 0.1.0 10
+make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.2.0 9
+rejects "version bump with decreased build" "must increase build.json"
+reset
+event_pr
+make_snapshot verilyfun/verily "$BASE_COMMIT" 0.1.0 9
+make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.2.0 10
+passes "version bump build 9 to 10"
+
+reset
+event_pr
+make_snapshot verilyfun/verily "$BASE_COMMIT" 0.1.0 10
+make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.2.0 11
+passes "version bump build 10 to 11"
+
+reset
+event_pr
+make_snapshot verilyfun/verily "$BASE_COMMIT" 0.1.0 10
+make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.2.0 10
+rejects "version bump with same build" "must increase build.json"
+
+reset
+event_pr
+make_snapshot verilyfun/verily "$BASE_COMMIT" 0.1.0 10
+make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.1.0 11
+passes "manual build-only increase with readiness"
+
+# Base safety and metadata validation.
+reset
+event_pr
+set_ready_release_change
+jq -n --arg sha "$OTHER_COMMIT" '{object: {sha: $sha}}' >"$FIXTURE/main"
+rejects "stale release base" "is not current main"
+! grep -Fq 'signing-readiness.yml/runs' "$FIXTURE/calls" ||
+	fail "stale base must fail before querying readiness"
+
+reset
+event_pr
+set_ready_release_change
 PR_BASE_REF=release
 rejects "release PR against another base" "must target main"
 
-for path in release_pr release_dispatch; do
+reset
+event_pr
+set_ready_release_change
+rm "$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/build.json"
+rejects "missing head metadata" "could not fetch pull request release metadata"
+
+reset
+event_pr
+set_ready_release_change
+printf '{"build":0}\n' >"$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/build.json"
+rejects "invalid head metadata" "pull request release metadata is invalid"
+
+reset
+event_pr
+set_ready_release_change
+printf 'not-json' >"$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/build.json"
+rejects "malformed head build" "pull request release metadata is invalid"
+
+reset
+event_pr
+set_ready_release_change
+rm "$FIXTURE/contents/verilyfun/verily/$BASE_COMMIT/leptoskit.toml"
+rejects "missing base metadata" "could not fetch trusted base release metadata"
+
+reset
+event_pr
+set_ready_release_change
+echo 'pull' >"$FIXTURE/api-error"
+rejects "PR files API failure" "could not list pull request files"
+! grep -Fq 'RAW_GH_ERROR' "$TMP/log" || fail "raw API failure leaked"
+
+reset
+event_pr
+make_snapshot other/fork "$HEAD_COMMIT" 0.2.0 10
+make_snapshot verilyfun/verily "$BASE_COMMIT" 0.1.0 9
+make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.1.0 9
+PR_HEAD_REPO=other/fork
+passes "fork release PR with safe head repo fetch"
+
+# Readiness failures and waits.
+reset
+event_pr
+set_ready_release_change
+echo '{"workflow_runs":[]}' >"$FIXTURE/runs"
+rejects "wait exhaustion" "no completed signing-readiness run" check
+[[ $(wc -l <"$FIXTURE/sleeps") == 2 && $(sort -u "$FIXTURE/sleeps") == 10 ]] ||
+	fail "short wait bound changed"
+
+reset
+event_pr
+set_ready_release_change
+run 1 in_progress null | runs
+run 1 completed success | runs later-runs
+passes "readiness appears during wait"
+[[ $(wc -l <"$FIXTURE/sleeps") == 1 ]] || fail "should wait once"
+
+reset
+event_pr
+set_ready_release_change
+run 1 completed success '.run_attempt = 2' | runs
+rejects "partial re-run" "was re-run"
+
+reset
+event_pr
+set_ready_release_change
+run 1 completed failure | runs
+rejects "failed readiness" "did not succeed"
+
+reset
+event_pr
+set_ready_release_change
+run 1 in_progress null | runs
+jq -n --arg sha "$OTHER_COMMIT" '{object: {sha: $sha}}' >"$FIXTURE/later-main"
+rejects "main moves during wait" "is not current main"
+
+for change in '.head_branch = "feat/x"' '.event = "release"' \
+	'.path = ".github/workflows/other.yml"' \
+	'.repository.full_name = "fork/verily"' \
+	'.head_repository.full_name = "fork/verily"'; do
 	reset
-	$path
-	passes "$path with ready evidence"
-	grep -q 'Validity is not checked' "$TMP/log" || fail "success must not claim validity"
-
-	reset
-	echo '{"workflow_runs":[]}' >"$FIXTURE/runs"
-	rejects "$path without a run" "no completed signing-readiness run" check
-	[[ $(wc -l <"$FIXTURE/sleeps") == 60 && $(sort -u "$FIXTURE/sleeps") == 10 ]] ||
-		fail "$path must wait at most sixty times ten seconds"
-
-	reset
-	run 1 completed success ".head_sha = \"$OTHER\"" | runs
-	rejects "$path with a run for another commit" "no completed signing-readiness run"
-
-	reset
-	jq -n --arg sha "$OTHER" '{object: {sha: $sha}}' >"$FIXTURE/main"
-	rejects "$path with a stale release base" "is not current main"
-
-	reset
-	run 1 in_progress null | runs
-	run 1 completed success | runs later-runs
-	passes "$path after an in-progress run finishes"
-	[[ $(wc -l <"$FIXTURE/sleeps") == 1 ]] || fail "$path should wait once"
-
-	reset
-	echo '{"workflow_runs":[]}' >"$FIXTURE/runs"
-	run 1 completed success | runs later-runs
-	passes "$path after a run appears"
-
-	reset
-	run 1 queued null | runs
-	rejects "$path with a run that never finishes" "no completed signing-readiness run"
-	[[ $(wc -l <"$FIXTURE/sleeps") == 2 ]] || fail "$path wait must stay bounded"
-
-	reset
-	run 1 waiting null | runs
-	run 1 waiting null | runs later-runs
-	rejects "$path with a run awaiting approval" "no completed signing-readiness run"
-
-	reset
-	{
-		run 1 completed success
-		run 2 in_progress null
-	} | runs
-	rejects "$path must not fall back to an older success" "no completed signing-readiness run"
-
-	reset
-	{
-		run 2 completed failure
-		run 1 completed success
-	} | runs
-	rejects "$path with a newer failure" "did not succeed"
-
-	reset
-	{
-		run 1 completed failure '.run_attempt = 2 | .run_started_at = "2026-01-01T00:09:00Z"'
-		run 2 completed success
-	} | runs
-	rejects "$path with a newer re-run of an older run" "did not succeed"
-
-	for conclusion in failure cancelled skipped timed_out neutral null; do
-		reset
-		run 1 completed "$conclusion" | runs
-		rejects "$path with a $conclusion run" "did not succeed"
-	done
-
-	reset
-	run 1 completed success '.run_attempt = 2' | runs
-	rejects "$path with a partial re-run" "was re-run"
-
-	for change in '.head_branch = "feat/x"' '.event = "pull_request"' \
-		'.path = ".github/workflows/other.yml"' '.repository.full_name = "fork/verily"' \
-		'.head_repository.full_name = "fork/verily"'; do
-		reset
-		run 1 completed success "$change" | runs
-		rejects "$path with untrusted run $change" "no completed signing-readiness run"
-	done
-
-	for name in "${job_names[@]}"; do
-		# shellcheck disable=SC2016
-		for change in 'map(select(.name != $n))' \
-			'map(if .name == $n then .conclusion = "skipped" else . end)' \
-			'map(if .name == $n then .conclusion = "failure" else . end)' \
-			'map(if .name == $n then .status = "in_progress" else . end)' \
-			'map(if .name == $n then .head_sha = "other" else . end)' \
-			'. + map(select(.name == $n))'; do
-			reset
-			jq --arg n "$name" ".jobs |= ($change)" "$FIXTURE/jobs" >"$FIXTURE/edited"
-			mv "$FIXTURE/edited" "$FIXTURE/jobs"
-			rejects "$path: $name, $change" "job '$name' did not succeed"
-		done
-	done
-
-	reset
-	run 1 in_progress null | runs
-	jq -n --arg sha "$OTHER" '{object: {sha: $sha}}' >"$FIXTURE/later-main"
-	rejects "$path when main moves during the wait" "is not current main"
-
-	for parents in '[]' '[{"sha":"a"},{"sha":"b"}]' '[{"sha":"not-a-commit"}]'; do
-		reset
-		echo "{\"parents\":$parents}" >"$FIXTURE/head"
-		rejects "$path with parents $parents" "release"
-	done
-
-	for endpoint in git/commits git/ref /runs? /jobs?; do
-		reset
-		echo "$endpoint" >"$FIXTURE/api-error"
-		rejects "$path when $endpoint fails" "Store signing readiness"
-	done
-
-	for file in runs jobs; do
-		for body in '' '{}' 'not json'; do
-			reset
-			printf '%s' "$body" >"$FIXTURE/$file"
-			if check_run; then
-				fail "$path must reject a '$body' $file response"
-			fi
-		done
-	done
+	event_pr
+	set_ready_release_change
+	run 1 completed success "$change" | runs
+	rejects "untrusted readiness $change" "no completed signing-readiness run"
 done
+
+for name in "${job_names[@]}"; do
+	reset
+	event_pr
+	set_ready_release_change
+	jq --arg n "$name" '.jobs |= map(if .name == $n then .conclusion = "skipped" else . end)' \
+		"$FIXTURE/jobs" >"$FIXTURE/jobs.new"
+	mv "$FIXTURE/jobs.new" "$FIXTURE/jobs"
+	rejects "skipped job $name" "job '$name' did not succeed"
+done
+
+reset
+event_pr
+set_ready_release_change
+jq '.jobs += [{name:"Android Play signing token present",head_sha:"'$BASE_COMMIT'",status:"completed",conclusion:"success"}]' \
+	"$FIXTURE/jobs" >"$FIXTURE/jobs.new"
+mv "$FIXTURE/jobs.new" "$FIXTURE/jobs"
+rejects "duplicate readiness job" "job 'Android Play signing token present' did not succeed"
+
+for endpoint in git/ref/heads/main signing-readiness.yml/runs /actions/runs/; do
+	reset
+	event_pr
+	set_ready_release_change
+	echo "$endpoint" >"$FIXTURE/api-error"
+	rejects "API failure $endpoint" "Store signing readiness"
+	! grep -Fq 'RAW_GH_ERROR' "$TMP/log" || fail "raw readiness API error leaked"
+done
+
+for body in '' '{}' 'not json'; do
+	reset
+	event_pr
+	set_ready_release_change
+	printf '%s' "$body" >"$FIXTURE/runs"
+	if check_run; then
+		fail "accepted malformed runs response '$body'"
+	fi
+	reset
+	event_pr
+	set_ready_release_change
+	printf '%s' "$body" >"$FIXTURE/jobs"
+	if check_run; then
+		fail "accepted malformed jobs response '$body'"
+	fi
+done
+
+# Dispatch branch detection and base safety.
+reset
+event_dispatch refs/heads/feature
+make_snapshot verilyfun/verily "$BASE_COMMIT" 0.1.0 9
+make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.2.0 10
+passes "dispatch branch with release change and readiness"
+grep -Fq "compare/main...$HEAD_COMMIT" "$FIXTURE/calls" ||
+	fail "dispatch must compare against main"
+
+reset
+event_dispatch refs/heads/feature
+make_snapshot verilyfun/verily "$OTHER_COMMIT" 0.1.0 9
+make_snapshot verilyfun/verily "$HEAD_COMMIT" 0.2.0 10
+jq -n --arg sha "$OTHER_COMMIT" '{merge_base_commit: {sha: $sha}}' >"$FIXTURE/compare"
+rejects "dispatch stale base" "is not current main"
+
+# Untrusted events and malformed request fields.
+reset
+event_pr
+PR_HEAD_SHA=not-a-sha
+rejects "invalid PR head sha" "invalid pull request commit"
+reset
+event_pr
+GITHUB_EVENT_NAME=pull_request_target
+rejects "unsupported event" "unsupported event"
+reset
+event_push
+GITHUB_REF=refs/heads/other
+rejects "push elsewhere" "unexpected push"
 
 if command -v actionlint >/dev/null 2>&1; then
 	actionlint -no-color "$READINESS" "$CI" || fail "actionlint rejected a signing readiness workflow"

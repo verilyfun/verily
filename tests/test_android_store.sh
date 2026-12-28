@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Offline signing contract tests for Verily Google Play automation.
+# shellcheck disable=SC2030,SC2031
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -99,9 +100,11 @@ done
 file_has "$WORKFLOW" "  workflow_run:" "automatic trigger"
 file_has "$WORKFLOW" "    workflows: [release]" "release workflow trigger"
 file_has "$WORKFLOW" "    types: [completed]" "release completion trigger"
+file_has "$WORKFLOW" "  release:" "published release trigger"
+file_has "$WORKFLOW" "    types: [published]" "published release trigger type"
 file_has "$WORKFLOW" "  workflow_dispatch:" "manual trigger"
 file_has "$WORKFLOW" "        default: true" "manual dry-run default"
-for bad in "  release:" "  push:" "  pull_request:" "  pull_request_target:" \
+for bad in "  push:" "  pull_request:" "  pull_request_target:" \
 	"  schedule:" "  workflow_call:" "  repository_dispatch:"; do
 	file_lacks "$WORKFLOW" "$bad" "trigger guard"
 done
@@ -139,8 +142,16 @@ need "$pred" "github.event.workflow_run.conclusion == 'success'" "successful rel
 need "$pred" "github.event.workflow_run.event == 'push'" "release push guard"
 need "$pred" "github.event.workflow_run.path == '.github/workflows/release.yml'" "release path guard"
 need "$pred" "github.event.workflow_run.head_repository.full_name == 'verilyfun/verily'" "release origin guard"
+need "$pred" "github.event_name == 'release'" "published release event guard"
+need "$pred" "github.event.action == 'published'" "published release action guard"
+need "$pred" "github.event.release.draft == false" "published release draft guard"
+need "$pred" "github.event.release.prerelease == false" "published release prerelease guard"
 need "$pred" "github.event.workflow_run.head_sha" "immutable event SHA"
 need "$pred" "tool/store/check_release_version.sh" "centralized metadata checker"
+need "$pred" "tool/store/check_signing_readiness.sh" "protected readiness check"
+need "$pred" "android-store.yml/runs?per_page=100" "prior signing run history"
+need "$pred" "display_title == \$title" "dedupe by exact run title"
+need "$pred" "already succeeded" "duplicate skip notice"
 need "$pred" "fun.verily.app" "package check"
 need "$pred" "published, non-draft and non-prerelease" "published release guard"
 for bad in "secrets." "environment:" "monosecret" "install-tools.sh"; do
@@ -159,7 +170,11 @@ for field in PLAY_KEYSTORE_BASE64 PLAY_KEYSTORE_PASSWORD PLAY_KEY_ALIAS PLAY_KEY
 	need "$build" "--include $field" "isolated include $field"
 done
 need "$build" "bash tool/store/android/release.sh build-play-aab" "Play build script"
+need "$build" "github.event_name == 'release'" "published release signing job guard"
 need "$build" "Re-verify immutable origin commit and release tag before repository scripts" "signed source recheck"
+need "$build" "published release signing requires the exact stable release tag" "published release source recheck"
+need "$build" "bash tool/store/check_signing_readiness.sh \"\$EXPECTED_SHA\"" "signed protected readiness recheck"
+need "$build" "GH_TOKEN: \${{ github.token }}" "signed readiness read token"
 need "$build" "tool/store/check_release_version.sh --root \"\$PWD\"" "signed metadata recheck"
 need "$build" "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" "pinned artifact retention action"
 need "$build" "verily-android-play-aab-" "artifact name prefix"
@@ -243,7 +258,21 @@ cat >"$TMP/gate-bin/gh" <<'EOF'
 set -euo pipefail
 printf '%s\n' "$*" >>"${MOCK_GH_LOG:?}"
 if [ "${MOCK_GH_FAIL:-0}" = 1 ]; then printf 'RAW_GH_API_FAILURE\n' >&2; exit 1; fi
-printf '%s\n' "${MOCK_RELEASE_JSON:-}"
+case "$*" in
+"api repos/verilyfun/verily/releases/tags/"*) printf '%s\n' "${MOCK_RELEASE_JSON:-}" ;;
+"api --paginate --slurp repos/verilyfun/verily/actions/workflows/android-store.yml/runs?per_page=100")
+	if [ -n "${MOCK_PRIOR_RUNS:-}" ]; then printf '%s\n' "$MOCK_PRIOR_RUNS"; else printf '%s\n' '[{"workflow_runs":[]}]'; fi
+	;;
+"api --paginate --slurp repos/verilyfun/verily/actions/runs/"*"/jobs?filter=all&per_page=100")
+	if [ -n "${MOCK_PRIOR_JOBS:-}" ]; then printf '%s\n' "$MOCK_PRIOR_JOBS"; else printf '%s\n' '[{"jobs":[]}]'; fi
+	;;
+"api repos/verilyfun/verily/actions/workflows/signing-readiness.yml/runs?head_sha="*) printf '%s\n' "${MOCK_READINESS_RUNS:-}" ;;
+"api repos/verilyfun/verily/actions/runs/12/jobs?filter=latest&per_page=100") printf '%s\n' "${MOCK_READINESS_JOBS:-}" ;;
+*)
+	printf 'unexpected gh call: %s\n' "$*" >&2
+	exit 2
+	;;
+esac
 EOF
 chmod +x "$TMP/gate-bin/gh"
 extract_run_block "Verify origin, immutable tag and SHA before repository scripts" "$TMP/preflight-step.sh"
@@ -286,6 +315,7 @@ version = "0.1.0"
 EOF
 	printf '{\n  "build": %s\n}\n' "$build_number" >"$dir/build.json"
 	cp "$ROOT/tool/store/check_release_version.sh" "$dir/tool/store/check_release_version.sh"
+	cp "$ROOT/tool/store/check_signing_readiness.sh" "$dir/tool/store/check_signing_readiness.sh"
 	git -C "$dir" add .; git -C "$dir" commit -q -m "fixture"
 	git -C "$dir" update-ref refs/remotes/origin/main HEAD
 	git -C "$dir" rev-parse HEAD
@@ -300,6 +330,11 @@ fixture_release_tag() {
 }
 run_preflight() {
 	local label="$1" repo="$2"; shift 2
+	local sha_for_ready readiness_runs readiness_jobs
+	sha_for_ready="${HEAD_SHA:-${EXPECTED_SHA:-}}"
+	[ -n "$sha_for_ready" ] || sha_for_ready="$OTHER_SHA"
+	readiness_runs="${MOCK_READINESS_RUNS:-$(jq -cn --arg sha "$sha_for_ready" '{workflow_runs:[{id:12,head_sha:$sha,head_branch:"main",event:"push",path:".github/workflows/signing-readiness.yml",repository:{full_name:"verilyfun/verily"},head_repository:{full_name:"verilyfun/verily"},status:"completed",conclusion:"success",run_number:1,run_attempt:1,run_started_at:"2026-01-01T00:00:00Z"}]}')}"
+	readiness_jobs="${MOCK_READINESS_JOBS:-$(printf '%s\n' 'Reject inherited signing token' 'Android Play signing token present' 'iOS signing token present' | jq -R --arg sha "$sha_for_ready" '{name:.,head_sha:$sha,status:"completed",conclusion:"success"}' | jq -s '{jobs:.}')}"
 	: >"$TMP/preflight-gh-$label"; : >"$TMP/preflight-out-$label"
 	(cd "$repo" && env PATH="$TMP/gate-bin:$BASE_PATH" \
 		EVENT_NAME="${EVENT_NAME:-workflow_run}" EVENT_SHA="${EVENT_SHA:-$OTHER_SHA}" \
@@ -310,9 +345,12 @@ run_preflight() {
 		HEAD_BRANCH="${HEAD_BRANCH:-v0.1.0}" \
 		HEAD_REPOSITORY="${HEAD_REPOSITORY:-verilyfun/verily}" \
 		HEAD_SHA="${HEAD_SHA:-$EXPECTED_SHA}" INPUT_DRY_RUN="${INPUT_DRY_RUN:-}" \
+		RELEASE_TAG="${RELEASE_TAG:-}" \
 		GH_TOKEN=synthetic-read-token GITHUB_REPOSITORY=verilyfun/verily \
 		GITHUB_OUTPUT="$TMP/preflight-out-$label" \
 		MOCK_GH_LOG="$TMP/preflight-gh-$label" MOCK_RELEASE_JSON="${MOCK_RELEASE_JSON:-}" \
+		MOCK_PRIOR_RUNS="${MOCK_PRIOR_RUNS:-}" MOCK_PRIOR_JOBS="${MOCK_PRIOR_JOBS:-}" \
+		MOCK_READINESS_RUNS="$readiness_runs" MOCK_READINESS_JOBS="$readiness_jobs" \
 		bash "$TMP/preflight-step.sh") >"$TMP/preflight-$label.log" 2>&1
 }
 preflight_ok() {
@@ -355,6 +393,52 @@ need "$(cat "$TMP/preflight-valid.log")" "Verified workflow_run source" "valid s
 HEAD_SHA="$EXPECTED_SHA" HEAD_BRANCH=refs/tags/v0.1.0 MOCK_RELEASE_JSON="$valid_release_json" \
 	preflight_ok valid-ref "$tagged_repo"
 file_has "$TMP/preflight-out-valid-ref" "signing=true" "refs/tags head_branch accepted"
+file_has "$TMP/preflight-gh-valid" "signing-readiness.yml/runs?head_sha=$EXPECTED_SHA" "protected readiness lookup"
+
+(
+	export EVENT_NAME=release EVENT_SHA="$EXPECTED_SHA" REF=refs/tags/v0.1.0 REF_TYPE=tag \
+		RELEASE_TAG=v0.1.0 HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json"
+	preflight_ok release-event "$tagged_repo"
+)
+file_has "$TMP/preflight-out-release-event" "signing=true" "published release event output"
+file_has "$TMP/preflight-gh-release-event" "signing-readiness.yml/runs?head_sha=$EXPECTED_SHA" "published release readiness lookup"
+
+(
+	export EVENT_NAME=release EVENT_SHA="$EXPECTED_SHA" REF=refs/tags/v0.1.0 REF_TYPE=tag \
+		RELEASE_TAG=v9.9.9 HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json"
+	preflight_fail release-event-tag "$tagged_repo" "does not match stable version tag"
+)
+
+(
+	export HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json" \
+		MOCK_READINESS_RUNS='{"workflow_runs":[]}'
+	preflight_fail missing-readiness "$tagged_repo" "signing readiness did not succeed for release commit"
+)
+(
+	export HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json" \
+		MOCK_READINESS_RUNS='{"workflow_runs":[{"id":12,"head_sha":"'$EXPECTED_SHA'","head_branch":"main","event":"push","path":".github/workflows/signing-readiness.yml","repository":{"full_name":"verilyfun/verily"},"head_repository":{"full_name":"verilyfun/verily"},"status":"completed","conclusion":"failure","run_number":1,"run_attempt":1,"run_started_at":"2026-01-01T00:00:00Z"}]}'
+	preflight_fail failed-readiness "$tagged_repo" "signing readiness did not succeed for release commit"
+)
+
+prior_runs='[{"workflow_runs":[{"id":55,"display_title":"android-store '$EXPECTED_SHA'","event":"workflow_run"}]}]'
+prior_jobs='[{"jobs":[{"name":"Build and verify signed Play AAB","status":"completed","conclusion":"success"}]}]'
+(
+	export HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json" \
+		MOCK_PRIOR_RUNS="$prior_runs" MOCK_PRIOR_JOBS="$prior_jobs"
+	preflight_ok deduped "$tagged_repo"
+)
+file_has "$TMP/preflight-out-deduped" "signing=false" "duplicate skip output"
+need "$(cat "$TMP/preflight-deduped.log")" "skipping duplicate signing" "duplicate skip message"
+if grep -Fq 'signing-readiness.yml/runs' "$TMP/preflight-gh-deduped"; then
+	fail "duplicate Android signing must skip before readiness lookup"
+fi
+prior_jobs='[{"jobs":[{"name":"Build and verify signed Play AAB","status":"completed","conclusion":"failure"}]}]'
+(
+	export HEAD_SHA="$EXPECTED_SHA" MOCK_RELEASE_JSON="$valid_release_json" \
+		MOCK_PRIOR_RUNS="$prior_runs" MOCK_PRIOR_JOBS="$prior_jobs"
+	preflight_ok prior-failed "$tagged_repo"
+)
+file_has "$TMP/preflight-out-prior-failed" "signing=true" "prior failed signing must not skip"
 
 stale_repo="$TMP/preflight-stale"
 EXPECTED_SHA="$(make_repo "$stale_repo")"

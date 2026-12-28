@@ -81,11 +81,12 @@ replace_lock_root_version() {
 # ---------------------------------------------------------------------------
 for required in \
 	"  workflow_run:" "    workflows: [release]" "    types: [completed]" \
+	"  release:" "    types: [published]" \
 	"  workflow_dispatch:" "      dry_run:" "        default: true" "permissions: {}" \
 	"  group: ios-store-release" "  cancel-in-progress: false"; do
 	file_has "$WORKFLOW" "$required" "workflow trigger/concurrency"
 done
-for bad in "  push:" "  release:" "  pull_request:" "  schedule:" \
+for bad in "  push:" "  pull_request:" "  schedule:" \
 	"contents: write" "id-token" "upload-artifact" "set -x" "altool" \
 	"--upload-app" "--submit" "APP_STORE_CONNECT" "releaseType"; do
 	file_lacks "$WORKFLOW" "$bad" "workflow scope guard"
@@ -127,13 +128,20 @@ for needle in "github.repository == 'verilyfun/verily'" "github.ref == 'refs/hea
 	"github.event.workflow_run.conclusion == 'success'" "github.event.workflow_run.event == 'push'" \
 	"github.event.workflow_run.path == '.github/workflows/release.yml'" \
 	"github.event.workflow_run.head_repository.full_name == 'verilyfun/verily'" \
-	"github.event.workflow_run.head_sha"; do
+	"github.event.workflow_run.head_sha" \
+	"github.event_name == 'release'" "github.event.action == 'published'" \
+	"github.event.release.draft == false" "github.event.release.prerelease == false" \
+	"github.ref_type == 'tag'"; do
 	need "$preflight_job" "$needle" "preflight source guard"
 done
 for needle in "git merge-base --is-ancestor" "refs/remotes/origin/main" "refs/tags/" \
 	"gh api" "tool/store/check_release_version.sh" "fun.verily.app" \
 	".draft == false" ".prerelease == false" ".published_at != null" \
-	"is_release=false" "skipping automatic iOS build" "GITHUB_OUTPUT"; do
+	"tool/store/check_signing_readiness.sh" \
+	"ios-store.yml/runs?per_page=100" "display_title == \$title" \
+	"skipping duplicate signing" "EVENT_NAME\" = release" \
+	"published release run must start from stable tag ref" \
+	"published release tag" "is_release=false" "skipping automatic iOS build" "GITHUB_OUTPUT"; do
 	need "$preflight_job" "$needle" "inline source gate"
 done
 for bad in "secrets." "OP_SERVICE_ACCOUNT_TOKEN" "environment:" "monosecret --file" \
@@ -151,8 +159,12 @@ forbid "$WORKFLOW" "github.run_number" "must not use run number"
 forbid "$WORKFLOW" "RUN_NUMBER" "must not use run number"
 need "$signed_job" "name: ios-store" "protected signing environment"
 need "$signed_job" "secrets.OP_SERVICE_ACCOUNT_TOKEN" "protected environment token"
+need "$signed_job" "github.event_name == 'release'" "signed release event guard"
 need "$signed_job" "Re-verify immutable origin commit, tag and checked-in versions" "signed source recheck"
 need "$signed_job" "bash tool/store/check_release_version.sh --root \"\$PWD\"" "signed metadata recheck"
+need "$signed_job" "published release signing requires the exact stable release tag" "signed release reverify"
+need "$signed_job" "bash tool/store/check_signing_readiness.sh \"\$EXPECTED_SHA\"" "signed protected readiness recheck"
+need "$signed_job" "GH_TOKEN: \${{ github.token }}" "signed readiness read token"
 need "$signed_job" "bash tool/store/ios/release.sh signed-build" "signed build script"
 need "$signed_job" "bash tool/store/ios/install-tools.sh --with-monosecret" "signed tool install"
 for bad in "APP_STORE_CONNECT" "altool" "--upload-app" "--submit" "IOS_PUBLISH" "lk publish"; do
@@ -207,11 +219,23 @@ for needle in "trap 'cleanup_all' EXIT" "trap 'exit 130' INT" "trap 'exit 143' T
 	"LEPTOSKIT_IOS_PROVISIONING_PROFILE" \
 	"lk build --release --platform ios --unsigned --build-number" \
 	"lk build --release --platform ios --export-method app-store-connect" \
-	"codesign --verify --deep --strict" "plutil -extract" "embedded.mobileprovision" \
+	"codesign --verify --deep --strict" "embedded.mobileprovision" \
+	"readonly SYSTEM_PLUTIL=/usr/bin/plutil" \
+	"-extract TeamIdentifier raw -expect array" \
+	"-extract TeamIdentifier.0 raw -expect string" \
+	"-extract Entitlements.get-task-allow raw -expect bool" \
+	"-extract ExpirationDate raw -expect date" \
+	"ProvisionsAllDevices" "must not be an enterprise profile" \
 	"unset IOS_TEAM_ID" "unset p12_b64" "unset profile_b64" \
 	"raw build output suppressed" "raw security output suppressed" \
 	"build.json" "tool/store/check_release_version.sh" "does not match expected"; do
 	file_has "$RELEASE" "$needle" "release script safety"
+done
+if grep -nE '(^|[^[:alnum:]_/])plutil([^[:alnum:]_]|$)' "$RELEASE"; then
+	fail "release script must call the absolute macOS system plutil path"
+fi
+for bad in "TeamIdentifier json" "ExpirationDate xml1" "ProvisionedDevices json"; do
+	file_lacks "$RELEASE" "$bad" "release script typed profile reads"
 done
 for bad in "altool" "xcrun" "--upload-app" "APP_STORE_CONNECT" "releaseType" "--submit" "lk publish" "review-submit" "custody"; do
 	file_lacks "$RELEASE" "$bad" "release script scope guard"
@@ -338,7 +362,21 @@ if [ "${MOCK_GH_FAIL:-0}" = 1 ]; then
 	printf 'RAW_GH_FAILURE_SENTINEL\n' >&2
 	exit 7
 fi
-printf '%s\n' "${MOCK_RELEASE_JSON:?}"
+case "$*" in
+"api repos/verilyfun/verily/releases/tags/"*) printf '%s\n' "${MOCK_RELEASE_JSON:-}" ;;
+"api --paginate --slurp repos/verilyfun/verily/actions/workflows/ios-store.yml/runs?per_page=100")
+	if [ -n "${MOCK_PRIOR_RUNS:-}" ]; then printf '%s\n' "$MOCK_PRIOR_RUNS"; else printf '%s\n' '[{"workflow_runs":[]}]'; fi
+	;;
+"api --paginate --slurp repos/verilyfun/verily/actions/runs/"*"/jobs?filter=all&per_page=100")
+	if [ -n "${MOCK_PRIOR_JOBS:-}" ]; then printf '%s\n' "$MOCK_PRIOR_JOBS"; else printf '%s\n' '[{"jobs":[]}]'; fi
+	;;
+"api repos/verilyfun/verily/actions/workflows/signing-readiness.yml/runs?head_sha="*) printf '%s\n' "${MOCK_READINESS_RUNS:-}" ;;
+"api repos/verilyfun/verily/actions/runs/12/jobs?filter=latest&per_page=100") printf '%s\n' "${MOCK_READINESS_JOBS:-}" ;;
+*)
+	printf 'unexpected gh call: %s\n' "$*" >&2
+	exit 2
+	;;
+esac
 EOF
 chmod +x "$TMP/gate-bin/gh"
 
@@ -381,21 +419,33 @@ EOF
 	printf '{\n  "build": %s\n}\n' "$build_number" >"$dir/build.json"
 	cp "$ROOT/ios/Info.plist" "$dir/ios/Info.plist"
 	cp "$ROOT/tool/store/check_release_version.sh" "$dir/tool/store/check_release_version.sh"
+	cp "$ROOT/tool/store/check_signing_readiness.sh" "$dir/tool/store/check_signing_readiness.sh"
 	git -C "$dir" add .
 	git -C "$dir" commit -q -m "fixture"
 	git -C "$dir" update-ref refs/remotes/origin/main HEAD
 	git -C "$dir" rev-parse HEAD
 }
 run_gate() {
-	local repo="$1" event="$2" sha="$3" dry_run="$4" release_json="${5:-}" head_branch="${6:-v0.1.0}"
+	local repo="$1" event="$2" sha="$3" dry_run="$4" release_json="${5:-}" head_branch="${6:-v0.1.0}" release_tag="${7:-}"
+	local readiness_runs readiness_jobs
+	readiness_runs="${MOCK_READINESS_RUNS:-$(jq -cn --arg sha "$sha" '{workflow_runs:[{id:12,head_sha:$sha,head_branch:"main",event:"push",path:".github/workflows/signing-readiness.yml",repository:{full_name:"verilyfun/verily"},head_repository:{full_name:"verilyfun/verily"},status:"completed",conclusion:"success",run_number:1,run_attempt:1,run_started_at:"2026-01-01T00:00:00Z"}]}')}"
+	readiness_jobs="${MOCK_READINESS_JOBS:-$(printf '%s\n' 'Reject inherited signing token' 'Android Play signing token present' 'iOS signing token present' | jq -R --arg sha "$sha" '{name:.,head_sha:$sha,status:"completed",conclusion:"success"}' | jq -s '{jobs:.}')}"
 	: >"$TMP/gh.log"
 	: >"$TMP/github.out"
+	local ref=refs/heads/main ref_type=branch
+	if [ "$event" = release ]; then
+		ref=refs/tags/v0.1.0
+		ref_type=tag
+	fi
 	(cd "$repo" && env PATH="$TMP/gate-bin:$PATH" \
-		EVENT_NAME="$event" EXPECTED_SHA="$sha" DRY_RUN="$dry_run" \
-		WORKFLOW_HEAD_BRANCH="$head_branch" \
+		EVENT_NAME="$event" EVENT_ACTION=published EXPECTED_SHA="$sha" DRY_RUN="$dry_run" \
+		REF="$ref" REF_TYPE="$ref_type" \
+		WORKFLOW_HEAD_BRANCH="$head_branch" RELEASE_TAG="$release_tag" \
 		GH_TOKEN=fixture-token GITHUB_REPOSITORY=verilyfun/verily \
 		GITHUB_OUTPUT="$TMP/github.out" MOCK_GH_LOG="$TMP/gh.log" \
 		MOCK_RELEASE_JSON="$release_json" \
+		MOCK_PRIOR_RUNS="${MOCK_PRIOR_RUNS:-}" MOCK_PRIOR_JOBS="${MOCK_PRIOR_JOBS:-}" \
+		MOCK_READINESS_RUNS="$readiness_runs" MOCK_READINESS_JOBS="$readiness_jobs" \
 		bash "$TMP/source-gate.sh") >"$TMP/gate.out" 2>&1
 }
 VALID_RELEASE_JSON='{"tag_name":"v0.1.0","draft":false,"prerelease":false,"published_at":"2026-01-01T00:00:00Z"}'
@@ -414,8 +464,45 @@ file_has "$TMP/github.out" "app_name=verily_kit" "gate app name output"
 file_has "$TMP/github.out" "bundle_id=fun.verily.app" "gate bundle output"
 file_has "$TMP/github.out" "is_release=true" "gate release output"
 file_has "$TMP/gh.log" "repos/verilyfun/verily/releases/tags/v0.1.0" "published release lookup"
+file_has "$TMP/gh.log" "signing-readiness.yml/runs?head_sha=$sha" "protected preflight readiness lookup"
 if ! run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" refs/tags/v0.1.0; then
 	fail "inline gate rejected refs/tags release workflow head_branch"
+fi
+if ! run_gate "$repo" release "$sha" false "$VALID_RELEASE_JSON" "" v0.1.0; then
+	cat "$TMP/gate.out" >&2
+	fail "inline gate rejected later published stable release"
+fi
+file_has "$TMP/github.out" "is_release=true" "published release event output"
+if run_gate "$repo" release "$sha" false "$VALID_RELEASE_JSON" "" v9.9.9; then
+	fail "inline gate accepted mismatched published release tag"
+fi
+need "$(cat "$TMP/gate.out")" "does not match stable version tag" "published release tag mismatch"
+if MOCK_READINESS_RUNS='{"workflow_runs":[]}' run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" v0.1.0; then
+	fail "inline gate accepted missing protected readiness evidence"
+fi
+need "$(cat "$TMP/gate.out")" "signing readiness did not succeed" "missing protected readiness rejection"
+if MOCK_READINESS_RUNS='{"workflow_runs":[{"id":12,"head_sha":"'$sha'","head_branch":"main","event":"push","path":".github/workflows/signing-readiness.yml","repository":{"full_name":"verilyfun/verily"},"head_repository":{"full_name":"verilyfun/verily"},"status":"completed","conclusion":"failure","run_number":1,"run_attempt":1,"run_started_at":"2026-01-01T00:00:00Z"}]}' \
+	run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" v0.1.0; then
+	fail "inline gate accepted failed protected readiness evidence"
+fi
+need "$(cat "$TMP/gate.out")" "signing readiness did not succeed" "failed protected readiness rejection"
+prior_runs='[{"workflow_runs":[{"id":55,"display_title":"ios-store '$sha'","event":"workflow_run"}]}]'
+prior_jobs='[{"jobs":[{"name":"Build and validate signed iOS IPA","status":"completed","conclusion":"success"}]}]'
+if ! MOCK_PRIOR_RUNS="$prior_runs" MOCK_PRIOR_JOBS="$prior_jobs" \
+	run_gate "$repo" release "$sha" false "$VALID_RELEASE_JSON" "" v0.1.0; then
+	cat "$TMP/gate.out" >&2
+	fail "deduplicated published release run failed"
+fi
+file_has "$TMP/github.out" "is_release=false" "duplicate published release skip output"
+need "$(cat "$TMP/gate.out")" "skipping duplicate signing" "duplicate skip message"
+if grep -Fq 'signing-readiness.yml/runs' "$TMP/gh.log"; then
+	fail "duplicate automatic signing must skip before readiness lookup"
+fi
+if MOCK_PRIOR_RUNS="$prior_runs" MOCK_PRIOR_JOBS='[{"jobs":[{"name":"Build and validate signed iOS IPA","status":"completed","conclusion":"failure"}]}]' \
+	run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" v0.1.0; then
+	:
+else
+	fail "prior failed signing must not suppress a new signing run"
 fi
 if ! run_gate "$repo" workflow_run "$sha" false "$VALID_RELEASE_JSON" refs/heads/other; then
 	fail "inline gate failed instead of skipping an unrelated release workflow head_branch"
@@ -851,26 +938,188 @@ PLIST
 	printf 'fixture ipa marker\n' >"$ipa_dir/${app_name}-${version}.ipa"
 fi
 EOF
-cat >"$TMP/release-bin/plutil" <<'EOF'
+cat >"$TMP/mock-plutil.awk" <<'EOF'
+function trim(s) {
+	sub(/^[[:space:]]+/, "", s)
+	sub(/[[:space:]]+$/, "", s)
+	return s
+}
+function unescape(s) {
+	gsub(/&lt;/, "<", s)
+	gsub(/&gt;/, ">", s)
+	gsub(/&quot;/, "\"", s)
+	gsub(/&apos;/, "\047", s)
+	gsub(/&amp;/, "\\&", s)
+	return s
+}
+function child_path(parent, key) {
+	return parent == "" ? key : parent "." key
+}
+BEGIN {
+	RS = "<"
+	depth = 0
+	parsed = 0
+	has_non_json = 0
+}
+{
+	gt = index($0, ">")
+	if (gt == 0) next
+	tag = substr($0, 1, gt - 1)
+	text = substr($0, gt + 1)
+	if (tag ~ /^[?!]/) next
+	name = tag
+	selfclose = 0
+	if (substr(name, length(name), 1) == "/") {
+		selfclose = 1
+		name = substr(name, 1, length(name) - 1)
+	}
+	sub(/[[:space:]].*$/, "", name)
+	if (name == "") next
+	if (substr(name, 1, 1) == "/") {
+		name = substr(name, 2)
+		if (name == "dict" || name == "array") depth--
+		next
+	}
+	if (name == "plist") { parsed = 1; next }
+	if (name == "key") {
+		if (depth > 0) pending[depth] = trim(unescape(text))
+		next
+	}
+	if (name == "dict" || name == "array") {
+		if (depth == 0) child = ""
+		else if (kind[depth] == "array") {
+			child = child_path(base[depth], idx[depth])
+			idx[depth]++
+			count[base[depth]]++
+		} else {
+			child = child_path(base[depth], pending[depth])
+			pending[depth] = ""
+		}
+		if (child != "") {
+			typ[child] = name
+			if (name == "array") count[child] = 0
+		}
+		if (!selfclose) {
+			depth++
+			kind[depth] = name
+			base[depth] = child
+			idx[depth] = 0
+			pending[depth] = ""
+		}
+		next
+	}
+	if (name == "true" || name == "false") {
+		scalar_type = "bool"; value = name
+	} else if (name == "string" || name == "date" || name == "data" || name == "integer" || name == "real") {
+		scalar_type = name; value = text
+		if (name == "data") gsub(/[[:space:]]+/, "", value)
+		else if (name != "string") value = trim(value)
+		value = unescape(value)
+	} else {
+		next
+	}
+	if (depth == 0) next
+	if (kind[depth] == "array") {
+		child = child_path(base[depth], idx[depth])
+		idx[depth]++
+		count[base[depth]]++
+	} else {
+		child = child_path(base[depth], pending[depth])
+		pending[depth] = ""
+	}
+	typ[child] = scalar_type
+	val[child] = value
+	if (scalar_type == "date" || scalar_type == "data") has_non_json = 1
+}
+END {
+	if (mode == "lint") { if (!parsed) exit 1; exit 0 }
+	if (!(key in typ)) exit 1
+	if (expect != "" && typ[key] != expect) exit 1
+	if (mode == "type") { print typ[key]; exit 0 }
+	if (mode == "extract" && fmt == "raw") {
+		if (typ[key] == "array") print count[key]
+		else print val[key]
+		exit 0
+	}
+	if (mode == "extract" && fmt == "json") {
+		# Modern macOS plutil refuses JSON output when the plist contains date or data values.
+		if (has_non_json) exit 1
+		if (typ[key] == "array") {
+			out = "["
+			for (i = 0; i < count[key]; i++) {
+				if (i > 0) out = out ","
+				subkey = child_path(key, i)
+				if (typ[subkey] == "string") out = out "\"" val[subkey] "\""
+				else out = out val[subkey]
+			}
+			print out "]"; exit 0
+		}
+		if (typ[key] == "string") { print "\"" val[key] "\""; exit 0 }
+		print val[key]; exit 0
+	}
+	exit 1
+}
+EOF
+cat >"$TMP/mock-plutil" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-if [ "${1:-}" = "-lint" ]; then [ -s "${2:?}" ] || exit 1; exit 0; fi
-if [ "${1:-}" = "-extract" ]; then
-	key="${2:?}"; fmt="${3:?}"; shift 3
-	out="-"; if [ "${1:-}" = "-o" ]; then out="$2"; shift 2; fi
-	file="${1:?}"; [ -f "$file" ] || exit 1
-	value="$(awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; found=1; exit } END { if (!found) exit 1 }' "$file")" || exit 1
-	case "$fmt" in
-	raw) result="$value" ;;
-	json) if [ "$key" = "TeamIdentifier" ]; then result="[\"$value\"]"; else result="$value"; fi ;;
-	xml1) result="<plist><date>$value</date></plist>" ;;
-	*) exit 2 ;;
-	esac
-	if [ "$out" = "-" ]; then printf '%s\n' "$result"; else printf '%s\n' "$result" >"$out"; fi
+awk_file="$(cd "$(dirname "$0")" && pwd)/mock-plutil.awk"
+mode=""; key=""; fmt=""; expect=""; out="-"; file=""
+if [ "${1:-}" = "-lint" ]; then
+	shift; file="${1:?}"; [ -f "$file" ] && [ -s "$file" ] || exit 1
+	if grep -q '<plist' "$file"; then awk -v mode=lint -f "$awk_file" "$file" >/dev/null || exit 1; fi
 	exit 0
 fi
-exit 2
+if [ "${1:-}" = "-type" ]; then
+	mode=type; key="${2:?}"; shift 2
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		-expect) expect="$2"; shift 2 ;;
+		--) shift; file="${1:?}"; shift ;;
+		-*) exit 2 ;;
+		*) file="$1"; shift ;;
+		esac
+	done
+elif [ "${1:-}" = "-extract" ]; then
+	mode=extract; key="${2:?}"; fmt="${3:?}"; shift 3
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		-expect) expect="$2"; shift 2 ;;
+		-o) out="$2"; shift 2 ;;
+		-n) shift ;;
+		--) shift; file="${1:?}"; shift ;;
+		-*) exit 2 ;;
+		*) file="$1"; shift ;;
+		esac
+	done
+else
+	exit 2
+fi
+[ -f "$file" ] || exit 1
+if grep -q '<plist' "$file"; then
+	result="$(awk -v mode="$mode" -v key="$key" -v fmt="$fmt" -v expect="$expect" -f "$awk_file" "$file")" || exit 1
+else
+	if [ "$mode" = "type" ]; then
+		value="$(awk -F= -v k="$key" '$1 == k { found=1 } END { exit(found ? 0 : 1) }' "$file")" || exit 1
+		result=string
+	else
+		[ "$fmt" = raw ] || exit 2
+		[ -z "$expect" ] || [ "$expect" = string ] || exit 1
+		result="$(awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; found=1; exit } END { if (!found) exit 1 }' "$file")" || exit 1
+	fi
+fi
+if [ "$mode" = "type" ] && [ -n "$expect" ] && [ "$result" != "$expect" ]; then exit 1; fi
+if [ "$out" = "-" ]; then printf '%s\n' "$result"; else printf '%s\n' "$result" >"$out"; fi
 EOF
+chmod +x "$TMP/mock-plutil"
+cat >"$TMP/release-bin/plutil" <<'EOF'
+#!/usr/bin/env bash
+printf 'unexpected PATH plutil invocation\n' >&2
+exit 97
+EOF
+chmod +x "$TMP/release-bin/plutil"
+sed "s|/usr/bin/plutil|$TMP/mock-plutil|g" "$RELEASE" >"$TMP/release-under-test.sh"
+chmod +x "$TMP/release-under-test.sh"
 cat >"$TMP/release-bin/security" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -954,24 +1203,128 @@ P12_B64="cDEyLWZpeHR1cmU="
 PROFILE_B64="cHJvZmlsZS1maXh0dXJl"
 P12_PASSWORD="P12_PASSWORD_FIXTURE_SENTINEL"
 make_profile_plist() {
-	local path="$1" uuid="$2" team="$3" bundle="$4" task="${5:-false}" expiration="${6:-2035-01-01T00:00:00Z}" devices="${7:-}"
-	cat >"$path" <<EOF
-UUID=$uuid
-TeamIdentifier=$team
-Entitlements.application-identifier=$team.$bundle
-Entitlements.get-task-allow=$task
-ExpirationDate=$expiration
-EOF
-	if [ -n "$devices" ]; then printf 'ProvisionedDevices=%s\n' "$devices" >>"$path"; fi
+	local path="$1" uuid="$2" team="$3" bundle="$4" task="${5:-false}" expiration="${6:-2035-01-01T00:00:00Z}"
+	local devices="${7:-}" team_identifiers="${8-$team}" team_type="${9:-array}" task_type="${10:-bool}"
+	local expiration_type="${11:-date}" include_application="${12:-true}" enterprise="${13:-false}"
+	local entry
+	{
+		cat <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AppIDName</key>
+	<string>Verily</string>
+	<key>ApplicationIdentifierPrefix</key>
+	<array>
+		<string>TEAM-PREFIX</string>
+	</array>
+	<key>CreationDate</key>
+	<date>2025-01-01T00:00:00Z</date>
+	<key>DeveloperCertificates</key>
+	<array>
+		<data>
+AQIDBAUGBwgJ
+CgsMDQ4PEA==
+		</data>
+	</array>
+	<key>DER-Encoded-Profile</key>
+	<data>MDEyMzQ1Njc4OWFiY2RlZg==</data>
+PLIST
+		if [ -n "$uuid" ]; then
+			printf '\t<key>UUID</key>\n\t<string>%s</string>\n' "$uuid"
+		fi
+		if [ "$team_identifiers" != "__missing__" ]; then
+			printf '\t<key>TeamIdentifier</key>\n'
+			case "$team_type" in
+			string) printf '\t<string>%s</string>\n' "$team_identifiers" ;;
+			array-integers)
+				printf '\t<array>\n'
+				for entry in $team_identifiers; do printf '\t\t<integer>%s</integer>\n' "$entry"; done
+				printf '\t</array>\n'
+				;;
+			array)
+				if [ -z "$team_identifiers" ]; then
+					printf '\t<array/>\n'
+				else
+					printf '\t<array>\n'
+					for entry in $team_identifiers; do printf '\t\t<string>%s</string>\n' "$entry"; done
+					printf '\t</array>\n'
+				fi
+				;;
+			*) fail "unsupported team_type $team_type" ;;
+			esac
+		fi
+		printf '\t<key>TeamName</key>\n\t<string>Verily Team</string>\n'
+		printf '\t<key>Platform</key>\n\t<array>\n\t\t<string>iOS</string>\n\t</array>\n'
+		printf '\t<key>Entitlements</key>\n\t<dict>\n'
+		if [ "$include_application" = true ]; then
+			printf '\t\t<key>application-identifier</key>\n\t\t<string>%s.%s</string>\n' "$team" "$bundle"
+		fi
+		printf '\t\t<key>com.apple.developer.team-identifier</key>\n\t\t<string>%s</string>\n' "$team"
+		if [ "$task_type" != missing ]; then
+			case "$task_type" in
+			bool)
+				if [ "$task" = true ]; then
+					printf '\t\t<key>get-task-allow</key>\n\t\t<true/>\n'
+				else printf '\t\t<key>get-task-allow</key>\n\t\t<false/>\n'; fi
+				;;
+			string) printf '\t\t<key>get-task-allow</key>\n\t\t<string>%s</string>\n' "$task" ;;
+			*) fail "unsupported task_type $task_type" ;;
+			esac
+		fi
+		printf '\t\t<key>aps-environment</key>\n\t\t<string>production</string>\n'
+		printf '\t</dict>\n'
+		if [ -n "$devices" ]; then
+			printf '\t<key>ProvisionedDevices</key>\n\t<array>\n'
+			for entry in $devices; do printf '\t\t<string>%s</string>\n' "$entry"; done
+			printf '\t</array>\n'
+		fi
+		if [ "$enterprise" = true ]; then
+			printf '\t<key>ProvisionsAllDevices</key>\n\t<true/>\n'
+		fi
+		if [ "$expiration_type" != missing ]; then
+			printf '\t<key>ExpirationDate</key>\n'
+			if [ "$expiration_type" = date ]; then
+				printf '\t<date>%s</date>\n' "$expiration"
+			elif [ "$expiration_type" = string ]; then
+				printf '\t<string>%s</string>\n' "$expiration"
+			else
+				fail "unsupported expiration_type $expiration_type"
+			fi
+		fi
+		printf '\t<key>TimeToLive</key>\n\t<integer>365</integer>\n'
+		printf '\t<key>Version</key>\n\t<integer>1</integer>\n'
+		printf '</dict>\n</plist>\n'
+	} >"$path"
 }
 make_profile_plist "$TMP/profile.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app"
 make_profile_plist "$TMP/embedded.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app"
 make_profile_plist "$TMP/embedded-other.plist" "$OTHER_PROFILE_UUID" "$TEAM_ID" "fun.verily.app"
-make_profile_plist "$TMP/profile-adhoc.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01T00:00:00Z" '["00008030"]'
+make_profile_plist "$TMP/profile-adhoc.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01T00:00:00Z" "00008030"
 make_profile_plist "$TMP/profile-expired.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2020-01-01T00:00:00Z"
 make_profile_plist "$TMP/profile-dev.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" true
 make_profile_plist "$TMP/profile-wrong-team.plist" "$PROFILE_UUID" "ZYXWV98765" "fun.verily.app"
 make_profile_plist "$TMP/profile-wrong-bundle.plist" "$PROFILE_UUID" "$TEAM_ID" "com.example.wrong"
+make_profile_plist "$TMP/profile-missing-uuid.plist" "" "$TEAM_ID" "fun.verily.app"
+make_profile_plist "$TMP/profile-malformed-uuid.plist" "not-a-uuid" "$TEAM_ID" "fun.verily.app"
+make_profile_plist "$TMP/profile-missing-team.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01T00:00:00Z" "" "__missing__"
+make_profile_plist "$TMP/profile-team-string.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01T00:00:00Z" "" "$TEAM_ID" string
+make_profile_plist "$TMP/profile-team-empty.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01T00:00:00Z" "" "" array
+make_profile_plist "$TMP/profile-team-extra.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01T00:00:00Z" "" "$TEAM_ID ZYXWV98765" array
+make_profile_plist "$TMP/profile-team-integer.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01T00:00:00Z" "" "123" array-integers
+make_profile_plist "$TMP/profile-missing-expiration.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "__missing__" "" "$TEAM_ID" array bool missing
+make_profile_plist "$TMP/profile-expiration-string.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01T00:00:00Z" "" "$TEAM_ID" array bool string
+make_profile_plist "$TMP/profile-expiration-malformed.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01" "" "$TEAM_ID" array bool date
+make_profile_plist "$TMP/profile-task-string.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01T00:00:00Z" "" "$TEAM_ID" array string
+make_profile_plist "$TMP/profile-missing-application.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01T00:00:00Z" "" "$TEAM_ID" array bool date false
+make_profile_plist "$TMP/profile-no-task.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01T00:00:00Z" "" "$TEAM_ID" array missing
+make_profile_plist "$TMP/profile-enterprise.plist" "$PROFILE_UUID" "$TEAM_ID" "fun.verily.app" false "2035-01-01T00:00:00Z" "" "$TEAM_ID" array bool date true true
+grep -Fq '<data>' "$TMP/profile.plist" || fail "profile fixture must contain binary data"
+grep -Fq '<date>' "$TMP/profile.plist" || fail "profile fixture must contain dates"
+if "$TMP/mock-plutil" -extract TeamIdentifier json -o - "$TMP/profile.plist" >/dev/null 2>&1; then
+	fail "Apple profile JSON extraction fixture must reject date and data values"
+fi
 
 make_release_repo() {
 	local dir="$1" build_number="${2:-1}"
@@ -1023,7 +1376,7 @@ run_release() {
 		MOCK_EMBEDDED_PROFILE_PLIST_FILE="${MOCK_EMBEDDED_PROFILE_PLIST_FILE:-$TMP/embedded.plist}" \
 		MOCK_VERSION="${MOCK_VERSION:-0.1.0}" MOCK_APP_NAME="${MOCK_APP_NAME:-verily_kit}" \
 		MOCK_BUNDLE="${MOCK_BUNDLE:-fun.verily.app}" \
-		bash "$RELEASE" "$@") >"$log" 2>&1
+		bash "$TMP/release-under-test.sh" "$@") >"$log" 2>&1
 }
 assert_clean_run_dir() {
 	local label="$1"
@@ -1126,7 +1479,20 @@ for profile_case in \
 	"profile-expired.plist|is expired" \
 	"profile-dev.plist|get-task-allow is true" \
 	"profile-wrong-team.plist|not for the expected Apple team" \
-	"profile-wrong-bundle.plist|application-identifier"; do
+	"profile-wrong-bundle.plist|application-identifier" \
+	"profile-missing-uuid.plist|missing UUID" \
+	"profile-malformed-uuid.plist|UUID is malformed" \
+	"profile-missing-team.plist|missing TeamIdentifier" \
+	"profile-team-string.plist|TeamIdentifier must be an array" \
+	"profile-team-empty.plist|must identify exactly one Apple team" \
+	"profile-team-extra.plist|must identify exactly one Apple team" \
+	"profile-team-integer.plist|must contain a team ID string" \
+	"profile-missing-expiration.plist|missing ExpirationDate" \
+	"profile-expiration-string.plist|missing ExpirationDate" \
+	"profile-expiration-malformed.plist|ExpirationDate is malformed" \
+	"profile-task-string.plist|get-task-allow entitlement is not a boolean" \
+	"profile-missing-application.plist|missing application-identifier entitlement" \
+	"profile-enterprise.plist|enterprise profile with ProvisionsAllDevices"; do
 	file="${profile_case%%|*}"; message="${profile_case#*|}"
 	repo="$TMP/release-profile-$file"; sha="$(make_release_repo "$repo")"
 	if IOS_TEAM_ID="$TEAM_ID" IOS_DISTRIBUTION_CERTIFICATE_P12="$P12_B64" \
@@ -1140,6 +1506,17 @@ for profile_case in \
 	[[ ! -s $TMP/lk.log ]] || fail "invalid profile $file must fail before lk build"
 	assert_clean_run_dir "invalid profile $file"
 done
+
+repo="$TMP/release-profile-no-task"; sha="$(make_release_repo "$repo")"
+if ! IOS_TEAM_ID="$TEAM_ID" IOS_DISTRIBUTION_CERTIFICATE_P12="$P12_B64" \
+	IOS_DISTRIBUTION_CERTIFICATE_PASSWORD="$P12_PASSWORD" IOS_PROVISIONING_PROFILE="$PROFILE_B64" \
+	MOCK_PROFILE_PLIST_FILE="$TMP/profile-no-task.plist" \
+	run_release "$repo" "$TMP/profile-no-task.out" signed-build --sha "$sha" --version 0.1.0 --app-name verily_kit --bundle-id fun.verily.app --build-number 1; then
+	cat "$TMP/profile-no-task.out" >&2
+	fail "signed build rejected a profile without get-task-allow"
+fi
+need "$(cat "$TMP/profile-no-task.out")" "Signed IPA verified" "profile without get-task-allow success"
+assert_clean_run_dir "profile without get-task-allow"
 
 repo="$TMP/release-missing-env"; sha="$(make_release_repo "$repo")"
 if IOS_TEAM_ID="$TEAM_ID" IOS_DISTRIBUTION_CERTIFICATE_P12="$P12_B64" \
