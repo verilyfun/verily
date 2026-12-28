@@ -203,9 +203,10 @@ different for every App so two Apps cannot correlate people.
 - **Deep link.** The App opens
   `https://verily.fun/link?app=<App ID>&redirect_uri=<registered URI>&state=…`.
   The App's page in Verily has it ready to copy for each return address, as the
-  **Link address**. Add `&state=` and a random value of your own to it. If people
-  can't link with a return address, for example because phones don't open it, the
-  page says so instead.
+  **Link address**. Add `&state=` and a random value of letters and digits to it:
+  a `&`, `+` or `%` arrives changed unless it's encoded. If people can't link
+  with a return address, for example because phones don't open it, the page says
+  so instead.
   Verily checks that the redirect URI exactly matches one the App registered,
   asks the participant to confirm, then returns to
   `<redirect_uri>?code=<one-time code>&state=…`, or

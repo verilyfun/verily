@@ -3488,7 +3488,7 @@ EOF"#
 		assert_eq!((page.shows(ACTIONS), page.shows(EXAMPLE)), (1, 0));
 	}
 
-	const LINK_HELP: &str = "People open a link address to link your App with Verily. Add &state= and a random value of your own, and check it when they return.";
+	const LINK_HELP: &str = "People open a link address to link your App with Verily. Add &state= and a random value of letters and digits, and check it when they return.";
 	const NO_LINK: &str = "People can't link with this address. Use one like https://example.com/verily or com.example.app://verily.";
 
 	/// The page of an App with these return addresses.

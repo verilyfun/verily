@@ -1573,7 +1573,7 @@ pub trait Messages: Send + Sync {
 	fn apps_keys_saved(&self) -> &'static str;
 	/// Explains the finished address under each redirect URI: what it is for and what the developer adds to it. &state= is code, so keep it as it is.
 	///
-	/// `People open a link address to link your App with Verily. Add &state= and a random value of your own, and check it when they return.`
+	/// `People open a link address to link your App with Verily. Add &state= and a random value of letters and digits, and check it when they return.`
 	fn apps_link_body(&self) -> &'static str;
 	/// Button that copies the finished address that people open to link the App.
 	///
@@ -8189,7 +8189,7 @@ impl Messages for En {
 		"I've saved both"
 	}
 	fn apps_link_body(&self) -> &'static str {
-		"People open a link address to link your App with Verily. Add &state= and a random value of your own, and check it when they return."
+		"People open a link address to link your App with Verily. Add &state= and a random value of letters and digits, and check it when they return."
 	}
 	fn apps_link_copy(&self) -> &'static str {
 		"Copy link address"

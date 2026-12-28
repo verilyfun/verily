@@ -707,9 +707,11 @@ curl "$VERILY_URL/api/v1/actions/$ACTION_ID/publish" \
   --json '{"expectedRevision": 1}'
 
 # 4. The participant opens this address and agrees to link. Copy the link address
-# from your App's page. "state" is a random value that you add and check.
+# from your App's page. "state" is a random value of letters and digits that you
+# add, keep and check when they return.
 LINK_ADDRESS='https://app.example.com/link?app=the-id-of-your-app&redirect_uri=https://club.example.com/verily'
-echo "$LINK_ADDRESS&state=a-random-value"
+STATE=$(openssl rand -hex 16)
+echo "$LINK_ADDRESS&state=$STATE"
 
 # They come back to your return address with a code. Swap it for their subject.
 curl "$VERILY_URL/api/v1/links/exchange" \

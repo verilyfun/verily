@@ -8059,7 +8059,7 @@
       }
     }
   },
-  "appsLinkBody": "People open a link address to link your App with Verily. Add &state= and a random value of your own, and check it when they return.",
+  "appsLinkBody": "People open a link address to link your App with Verily. Add &state= and a random value of letters and digits, and check it when they return.",
   "@appsLinkBody": {
     "description": "Explains the finished address under each redirect URI: what it is for and what the developer adds to it. &state= is code, so keep it as it is."
   },
