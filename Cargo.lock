@@ -8012,6 +8012,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "unicode-properties",
  "url",
  "uuid",
  "verily_api",

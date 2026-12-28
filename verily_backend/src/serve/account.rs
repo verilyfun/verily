@@ -98,18 +98,27 @@ pub(crate) fn check_creator_name(name: &str) -> Result<String, &'static str> {
 
 /// Whether `name` says "Verily" at the start of one of its words. The case
 /// doesn't matter, and neither does what stands between the letters, seen or
-/// not, so "V.E.R.I.L.Y support" counts and "Beverily" doesn't. White space only
-/// joins letters that stand alone: "V e r i l y" counts, and "Veri Lynn" doesn't.
+/// not, so "V.E.R.I.L.Y support" counts and "Beverily" doesn't. A space only
+/// joins two letters that stand alone on either side of it: "V e r i l y-support"
+/// counts, and "Veri Lynn" doesn't.
 fn reads_as_verily(name: &str) -> bool {
 	let name = name.to_lowercase();
 	// Rust takes some characters that show nothing for letters.
 	let between = |c: char| !c.is_alphanumeric() || apps::shows_nothing(c);
-	let spelled_out = |word: &str| word.split(between).all(|part| part.chars().count() < 2);
-	let words: Vec<_> = name.split_whitespace().collect();
+	// Any other white space can be too thin to tell two words apart.
+	let words: Vec<Vec<_>> = name
+		.split([' ', '\u{a0}', '\u{3000}'])
+		.map(|word| {
+			word.split(between)
+				.filter(|part| !part.is_empty())
+				.collect()
+		})
+		.collect();
+	let alone = |part: Option<&&str>| part.is_none_or(|part| part.chars().count() < 2);
 	words
-		.chunk_by(|left, right| spelled_out(left) && spelled_out(right))
+		.chunk_by(|left, right| alone(left.last()) && alone(right.first()))
 		.any(|joined| {
-			let parts: Vec<_> = joined.iter().flat_map(|word| word.split(between)).collect();
+			let parts = joined.concat();
 			(0..parts.len()).any(|start| parts[start..].concat().starts_with("verily"))
 		})
 }

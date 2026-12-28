@@ -17,6 +17,8 @@ use leptoskit_rpc as rpc;
 use rand::RngCore;
 use sha2::Digest;
 use sha2::Sha256;
+use unicode_properties::GeneralCategoryGroup as Group;
+use unicode_properties::UnicodeGeneralCategory;
 use verily_api::ActionAvailability;
 use verily_api::AppLinkRedirect;
 use verily_api::AppLinkView;
@@ -920,29 +922,26 @@ pub(super) fn check_name(name: &str) -> Result<String, &'static str> {
 	}
 }
 
-/// Whether nobody can see `c`: white space, the empty Braille pattern, and all
-/// that Unicode lists as `Default_Ignorable_Code_Point`. Some words and emoji
-/// need such characters between others, so they're only refused when a name has
-/// nothing else.
+/// Whether nobody can see `c` by itself: all that Unicode takes for neither a
+/// letter, a number, punctuation nor a symbol, and the few empty ones that it
+/// does. Some words and emoji need such characters between others, so they're
+/// only refused when a name has nothing else.
 pub(super) fn shows_nothing(c: char) -> bool {
-	c.is_whitespace()
-		|| matches!(
-			c,
-			'\u{2800}'
-				| '\u{ad}' | '\u{34f}'
-				| '\u{61c}' | '\u{115f}'..='\u{1160}'
-				| '\u{17b4}'..='\u{17b5}'
-				| '\u{180b}'..='\u{180f}'
-				| '\u{200b}'..='\u{200f}'
-				| '\u{202a}'..='\u{202e}'
-				| '\u{2060}'..='\u{206f}'
-				| '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-				| '\u{feff}' | '\u{ffa0}'
-				| '\u{fff0}'..='\u{fff8}'
-				| '\u{1bca0}'..='\u{1bca3}'
-				| '\u{1d173}'..='\u{1d17a}'
-				| '\u{e0000}'..='\u{e0fff}'
-		)
+	!matches!(
+		c.general_category_group(),
+		Group::Letter | Group::Number | Group::Punctuation | Group::Symbol
+	) || matches!(
+		c,
+		'\u{115f}'
+			| '\u{1160}'
+			| '\u{2800}'
+			| '\u{3164}'
+			| '\u{ffa0}'
+			| '\u{fffc}'
+			| '\u{13441}'
+			| '\u{13442}'
+			| '\u{1d159}'
+	)
 }
 
 /// Whether `c` breaks a line or changes how the text around it is read.
