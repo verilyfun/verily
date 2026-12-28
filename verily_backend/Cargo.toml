@@ -15,6 +15,7 @@ ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
 flate2 = "1"
 geo = { version = "0.33", default-features = false }
 hmac = "0.12"
+http-body-util = "0.1"
 leptoskit_auth = { workspace = true, features = ["axum", "oauth", "postgres", "rpc", "sqlite"] }
 leptoskit_axum = { workspace = true }
 leptoskit_config = { workspace = true }

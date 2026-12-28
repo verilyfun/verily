@@ -16,9 +16,12 @@
 
 mod support;
 
+use futures_util::StreamExt as _;
+use futures_util::stream;
 use leptoskit_auth::Auth;
 use leptoskit_auth::Keys;
 use leptoskit_axum::axum::body::Body;
+use leptoskit_axum::axum::body::Bytes;
 use leptoskit_axum::axum::http::Request;
 use leptoskit_axum::axum::http::StatusCode;
 use leptoskit_axum::axum::http::header;
@@ -839,9 +842,17 @@ async fn partner_http_api_jwks_healthz_local_upload_and_jobs_work_end_to_end() {
 	for (key, value) in &plan.headers {
 		put = put.header(key, value);
 	}
+	// A slow phone: well over 30 seconds in all, but less for each piece.
+	let pieces: Vec<_> = bytes.chunks(1 << 20).map(Bytes::copy_from_slice).collect();
+	let slowly = stream::iter(pieces).then(async |piece| {
+		tokio::time::pause();
+		tokio::time::advance(std::time::Duration::from_secs(29)).await;
+		tokio::time::resume();
+		Ok::<_, std::convert::Infallible>(piece)
+	});
 	let put_resp = router
 		.clone()
-		.oneshot(put.body(Body::from(bytes)).unwrap())
+		.oneshot(put.body(Body::from_stream(slowly)).unwrap())
 		.await
 		.unwrap();
 	assert_eq!(put_resp.status(), StatusCode::OK);

@@ -20,6 +20,7 @@
 mod auth;
 pub mod budget;
 pub mod events;
+mod half_sent;
 mod hosting;
 pub mod jobs;
 pub mod mail;
@@ -43,6 +44,7 @@ use leptoskit_auth::Mailbox;
 use leptoskit_axum::axum::Router;
 use leptoskit_axum::axum::extract::Request;
 use leptoskit_axum::axum::http::Uri;
+use leptoskit_axum::axum::middleware::from_fn;
 use leptoskit_axum::axum::middleware::map_request;
 use leptoskit_axum::axum::routing::get;
 use leptoskit_axum::axum::routing::post_service;
@@ -349,6 +351,8 @@ pub fn start(
 		let land = MapLand::from_env(&std::env::vars().collect())?;
 		app = app.merge(map_land::router(Arc::new(land)));
 	}
+	// Around everything, because the IdP's layers read bodies too.
+	let app = app.layer(from_fn(half_sent::end));
 
 	Ok(Host {
 		router: app,

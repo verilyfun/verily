@@ -1,10 +1,9 @@
 //! The order in which one App's requests are answered.
 
-use std::time::Instant;
-
 use leptoskit_db::Id;
 use tokio::sync::Mutex;
 use tokio::sync::MutexGuard;
+use tokio::time::Instant;
 
 use crate::schema::VerilyAppRow;
 
@@ -40,7 +39,7 @@ impl Turns {
 		// The last bytes of an id are random in every version that Verily uses.
 		let [.., high, low] = app.uuid().into_bytes();
 		let queue = usize::from(u16::from_be_bytes([high, low])) % QUEUES;
-		let turn = tokio::time::timeout_at(end.into(), self.0[queue].lock());
+		let turn = tokio::time::timeout_at(end, self.0[queue].lock());
 		turn.await.ok().filter(|_| Instant::now() < end)
 	}
 }

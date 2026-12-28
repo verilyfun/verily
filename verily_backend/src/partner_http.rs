@@ -16,7 +16,6 @@ use refusal::Refusal;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 use turns::Turns;
 
 use crate::schema::VerilyAppLinkRow;
@@ -61,6 +60,7 @@ use rand::Rng as _;
 use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha256;
+use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 use url::Url;
 use verily_rewards::schema::ActionRow;
@@ -536,6 +536,16 @@ async fn unknown_path() -> Refusal {
 	)
 }
 
+/// What an App hears whose request stopped halfway.
+pub(crate) fn half_sent() -> Response {
+	Refusal::new(
+		StatusCode::REQUEST_TIMEOUT,
+		"timed_out",
+		"The rest of the body didn't arrive. Send the whole request again.",
+	)
+	.into_response()
+}
+
 async fn healthz(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
 	match ActionRow::query().limit(1).all(&state.db).await {
 		Ok(_) => (StatusCode::OK, "ok"),
@@ -599,8 +609,8 @@ where
 	F: Future<Output: Send> + Send + 'static,
 {
 	let end = Instant::now() + wait;
-	let work = tokio::time::timeout_at((end + LAST_CALL).into(), work(end));
-	let done = tokio::time::timeout_at(end.into(), tokio::spawn(work)).await?;
+	let work = tokio::time::timeout_at(end + LAST_CALL, work(end));
+	let done = tokio::time::timeout_at(end, tokio::spawn(work)).await?;
 	done.expect("a partner request doesn't panic")
 }
 
@@ -700,7 +710,7 @@ fn record_use(db: &Db, key: &VerilyAppKeyRow) {
 			tx.commit().await?;
 			Ok::<_, DbError>(true)
 		};
-		match tokio::time::timeout_at((end + LAST_CALL).into(), recorded).await {
+		match tokio::time::timeout_at(end + LAST_CALL, recorded).await {
 			Ok(Ok(true)) => {}
 			Ok(Err(error)) => tracing::warn!(%error, "the use of an app key was not recorded"),
 			Ok(Ok(false)) | Err(_) => {
