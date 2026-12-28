@@ -534,9 +534,10 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
   and a server without a receipt key is 503 `receipts_unavailable`. While Verily
   has stopped the proof, the action or the person for safety, during a review or
   for good, the answer is 409 `not_ready` too, even for a result that was ready
-  before, and after the deadline if the proof came in time. A request that got no
-  proof in time is `expired` in any case. A 409 does not use up the code.
-  Finishing again issues a new code and invalidates the old one.
+  before, and after the deadline if the proof came in time. An open or
+  accepted request that got no proof in time is `expired` in any case. A 409 does
+  not use up the code. Finishing again issues a new code and invalidates the old
+  one.
 
 Under the hood a verification request is a private, single-use action with one
 attempt, so it uses exactly the same capture, upload, provenance, and
