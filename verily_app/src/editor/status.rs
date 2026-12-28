@@ -3,7 +3,7 @@
 
 use leptoskit::native::{Live, Role};
 use leptoskit::prelude::{Element, Fragment, Get, GetUntracked, RwSignal, Set, View};
-use leptoskit::query::QueryClient;
+use leptoskit::query::{MutationHandle, QueryClient};
 use leptoskit::reactive::{Executor, use_context};
 use leptoskit::rpc::FnError;
 #[cfg(not(test))]
@@ -203,6 +203,14 @@ fn is_unanswered(error: &FnError) -> bool {
 	}
 }
 
+/// Whether a save of the form `key` is on its way.
+pub(super) fn is_saving(key: &str) -> bool {
+	let save = use_context::<Store>().and_then(|store| {
+		store.held::<MutationHandle<SaveAction, DraftSaved, FnError>>(&format!("{key}.save"))
+	});
+	save.is_some_and(|save| save.is_pending())
+}
+
 /// Whether the app knows that the new form `key` was saved. The answer to its
 /// first save can get lost. The creator's list, or the draft itself, tells then.
 pub(super) fn is_known_saved(store: &Store, client: &QueryClient, key: &str) -> bool {
@@ -357,7 +365,9 @@ pub(super) mod tests {
 	use std::time::Duration;
 
 	use leptoskit::native::{NativeEvent, NativeKind, Role};
-	use leptoskit::query::{MutationScope, RetryPolicy, try_sleep, use_query_client};
+	use leptoskit::query::{
+		FetchStatus, MutationScope, QueryFilter, RetryPolicy, try_sleep, use_query_client,
+	};
 	use leptoskit::reactive::Owner;
 	use leptoskit::remember::ScreenState;
 	use leptoskit::rpc::{Error, Operation};
@@ -1068,6 +1078,12 @@ pub(super) mod tests {
 		screen.later(action(DraftStatus::Draft));
 		assert_eq!(screen.title(), FILM);
 		assert_eq!([screen.shows(SAVED), screen.shows(NEWER)], [1, 0]);
+		// Whoever opens or copies the draft next shouldn't see that either.
+		assert!(screen.is_reading());
+		screen.stop_reading();
+		advance(Duration::from_millis(1));
+		screen.answer(action(DraftStatus::Draft));
+		assert!(!screen.is_reading(), "it asks once, not without end");
 		screen.type_title(PHOTO);
 		save(&mut screen, 3);
 		screen.settle();
@@ -1081,6 +1097,35 @@ pub(super) mod tests {
 		screen.press(LOAD);
 		assert_eq!(screen.shows("Opening your action…"), 1);
 		assert_eq!(screen.buttons(&[SAVE]), [0]);
+	}
+
+	/// What the page reads can know of a save before the save itself is answered.
+	#[test]
+	fn a_read_never_replaces_what_was_typed_during_a_save() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let mut screen = Screen::editing(action(DraftStatus::Draft));
+		screen.settle();
+		screen.type_title(FILM);
+		server_answers_late::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision: 2,
+		}));
+		screen.press(SAVE);
+		// What was there before is what they want after all.
+		screen.type_title(PHOTO);
+		advance(Duration::from_millis(500));
+		screen.answer(DraftInput {
+			title: FILM.into(),
+			..elsewhere(DraftStatus::Draft)
+		});
+		assert_eq!(screen.title(), PHOTO);
+
+		advance(Duration::from_millis(500));
+		screen.ui.pump();
+		assert_eq!(screen.title(), PHOTO);
+		save(&mut screen, 3);
+		screen.settle();
+		assert_eq!(saves(), [edit(FILM, 1), edit(PHOTO, 2)]);
 	}
 
 	/// Whether the second save failed or only its answer got lost: the server
@@ -2378,6 +2423,25 @@ pub(super) mod tests {
 			let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
 			self.ui.enter_text(&title, text).unwrap();
 			self.ui.pump();
+		}
+
+		/// Whether the page is asking the server for the draft right now.
+		fn is_reading(&self) -> bool {
+			let read = GetDraft {
+				action_id: "river".into(),
+			};
+			self.owner.with(|| {
+				use_query_client()
+					.get_query_state(&query_scope::<GetDraft>(), &read.into())
+					.is_some_and(|draft| draft.fetch_status == FetchStatus::Fetching)
+			})
+		}
+
+		fn stop_reading(&mut self) {
+			self.owner
+				.with(|| use_query_client().cancel_queries(QueryFilter::all()));
+			self.settle();
+			assert!(!self.is_reading());
 		}
 
 		/// The server's next answer about the action, some time after the last.

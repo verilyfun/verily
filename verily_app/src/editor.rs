@@ -169,6 +169,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let confirming = remember(&format!("{key}.confirming"), || false);
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
+	let reread = remember(&format!("{key}.reread"), || None::<i64>);
 	let notice = notice::Notice::new(&key);
 	// What it said is over with the visit: the action can have changed since.
 	remember_keyed(&key, || {
@@ -328,11 +329,20 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	{
 		synced.set(answered);
 		let shown = revision.get();
-		let unsaved =
-			shown.is_some() && status.get().is_draft() && !schedule.locked() && !is_saved();
+		// A save on its way changes what's stored, not what was typed since.
+		let unsaved = shown.is_some()
+			&& status.get().is_draft()
+			&& !schedule.locked()
+			&& (status::is_saving(&key) || !is_saved());
 		if loaded.revision < shown {
 			// It was read before the last save and arrived after it, so it says
-			// nothing new: versions only go up.
+			// nothing new: versions only go up. Whoever opens or copies the draft
+			// next would see it, though, so it's read again. Once, because a
+			// server that went back to an older state never says anything newer.
+			if reread.get() != shown {
+				reread.set(shown);
+				existing.refetch();
+			}
 		} else if unsaved {
 			// It's published, or its funding has started: no save can succeed.
 			if !status::can_edit(&loaded) {
