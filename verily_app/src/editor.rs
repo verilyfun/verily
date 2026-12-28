@@ -11,12 +11,14 @@ mod notice;
 mod pin_map;
 mod place;
 mod problems;
+mod replace;
 mod rules;
 mod schedule;
 mod status;
 mod venue_code;
 
 pub(crate) use copy::make_copy;
+pub(crate) use copy::post_action;
 pub(crate) use rules::movement_name;
 pub(crate) use rules::quick_name;
 pub(crate) use status::refresh;
@@ -37,10 +39,10 @@ use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::QueryObserverOptions;
-use leptoskit::query::use_mutation;
 use leptoskit::query::use_query_with;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
+#[cfg(not(test))]
 use leptoskit::rpc::client::action_scope;
 #[cfg(not(test))]
 use leptoskit::rpc::client::mutation_scope;
@@ -51,9 +53,13 @@ use verily_ink::sketches;
 
 use self::notice::Way;
 use self::problems::{Issue, Length, Problem, Problems, Spot, passed};
+use self::replace::{By, Replacing, Written};
+#[cfg(test)]
+use self::status::tests::mutation_scope as action_scope;
 use crate::chrome;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
+use crate::model::ActionDraftSuggestion;
 use crate::model::ActionTemplateItem;
 use crate::model::DraftFunding;
 use crate::model::DraftInput;
@@ -70,6 +76,7 @@ use crate::ops::SaveAction;
 use crate::routes::Action;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
+use crate::scroll::readdress;
 use crate::state::remember;
 use crate::state::visit_options;
 use crate::theme;
@@ -108,6 +115,10 @@ enum Starter {
 	Templates,
 }
 
+/// What the buttons go by that can ask before the form is filled.
+const PROMPT: &str = "prompt";
+const TEMPLATES: &str = "templates";
+
 fn section(number: usize, title: &str, seed: i64) -> Element {
 	View()
 		.class("flex flex-row items-center gap-3")
@@ -124,9 +135,9 @@ fn section(number: usize, title: &str, seed: i64) -> Element {
 pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let l10n = use_l10n();
 	let key = match &start {
-		Start::Blank => status::new_action_key(),
+		Start::Blank => copy::blank_key(),
 		Start::Own(id) => status::own_action_key(id),
-		Start::Copy(id) => copy::key(id),
+		Start::Copy(id) => copy::copy_key(id),
 	};
 	let (own, copy_of) = match start {
 		Start::Blank => (None, None),
@@ -164,6 +175,15 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let is_copy = copy_of.is_some();
 	let new_id = is_new.then(|| status::new_draft_id(&key));
 	let saved_id = remember(&format!("{key}.saved"), move || own);
+	// Once it's saved, a reload and coming back should find this action and not a
+	// blank form. Another form can hold it by now, and then this one stays, with
+	// what was typed in it.
+	if is_new
+		&& let Some(action) = saved_id.get()
+		&& status::own_action_key(&action) == key
+	{
+		readdress(&navigation, EditAction { action });
+	}
 	// What the action said that this one is a copy of, once that's filled in.
 	let original = remember(&format!("{key}.original"), || None::<DraftInput>);
 
@@ -370,26 +390,108 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 
 	let starter = remember(&format!("{key}.starter"), || None::<Starter>);
 	let templates = use_rpc_query(|| ListTemplates {});
+	let written = move || Written {
+		title: title.get(),
+		summary: summary.get(),
+		place: place.get(),
+		pin: pin.written(),
+		radius: radius.get(),
+		proofs: proofs.get(),
+		rules: rules.written(),
+		motion: motion.get(),
+		daily: schedule.daily(),
+	};
+	let replacing = Replacing::new(&key, written);
+	// The first save makes this another page, but nothing on it may move. And a
+	// question about an AI draft has to be seen, wherever the draft is opened.
+	let is_blank = remember_keyed(&key, || is_new && !is_copy).get();
+	let offers_starters = (is_blank || replacing.is_asking()) && status.get().is_draft();
 
 	let notes = notes::Notes::new(&key);
-	let ai_draft = use_mutation(
+	let use_template = move |template: ActionTemplateItem| {
+		fill(DraftInput {
+			title: template.title,
+			summary: template.summary,
+			place_name: template.place_name,
+			radius_meters: template.radius_meters,
+			proofs: template.proofs,
+			proof_rules: template.proof_rules,
+			motion: template.motion,
+			..DraftInput::blank()
+		});
+		replacing.fill(By::Template, written());
+		problems.clear_refused_proofs();
+		notes.clear();
+		notice.set(l10n.editor_draft_ready().to_owned());
+		// The button that was pressed goes with the list.
+		starter.set(None);
+		replacing.focus(TEMPLATES);
+	};
+	let start_from = move |template: &ActionTemplateItem| {
+		if replacing.returns_to_draft() {
+			starter.set(Some(Starter::Prompt));
+			return;
+		}
+		let question = l10n.editor_replace_with_template(&template.title);
+		let (id, template) = (template.id.clone(), template.clone());
+		replacing.press(By::Template, written(), &id, question, move || {
+			use_template(template.clone());
+		});
+	};
+	let use_draft = move |suggestion: ActionDraftSuggestion| {
+		notes.set(suggestion.assumptions, suggestion.safety_notes);
+		schedule.suggest(suggestion.draft.schedule.clone());
+		problems.clear(Spot::TimeZone);
+		fill(suggestion.draft);
+		replacing.fill(By::Draft, written());
+		problems.clear_refused_proofs();
+		notice.set(l10n.editor_draft_ready().to_owned());
+	};
+	let ai_draft = crate::state::mutation(
+		&format!("{key}.draft"),
 		action_scope::<DraftActionFromPrompt>()
 			.with_on_success(move |args| {
 				if !can_change() {
 					return;
 				}
-				notes.set(args.data.assumptions, args.data.safety_notes);
-				let suggested = args.data.draft;
-				schedule.suggest(suggested.schedule.clone());
-				problems.clear(Spot::TimeZone);
-				fill(suggested);
-				problems.clear_refused_proofs();
-				notice.set(l10n.editor_draft_ready().to_owned());
+				if replacing.is_agreed(&written()) {
+					use_draft(args.data);
+				} else {
+					starter.set(Some(Starter::Prompt));
+					replacing.ask(
+						PROMPT,
+						l10n.editor_replace_changed().to_owned(),
+						move || {
+							use_draft(args.data.clone());
+						},
+					);
+				}
 			})
 			.with_on_error(move |args| {
 				notice.set(draft_error(args.error.message(), &l10n).to_owned());
 			}),
 	);
+	let can_ask_for_draft = move || {
+		let too_short = move || prompt_text.get().trim().chars().count() < 20;
+		if too_short() {
+			notice.set_while(l10n.editor_prompt_too_short(), too_short);
+		}
+		!too_short() && !ai_draft.is_pending()
+	};
+	let ask_for_draft = move || {
+		if can_ask_for_draft() {
+			replacing.agree(written());
+			ai_draft.mutate(DraftActionFromPrompt {
+				prompt: prompt_text.get(),
+			});
+		}
+	};
+	let draft_it = move || {
+		if !replacing.returns_to_draft() && can_ask_for_draft() {
+			let question = l10n.editor_replace_with_draft().to_owned();
+			replacing.press(By::Draft, written(), PROMPT, question, ask_for_draft);
+		}
+	};
 
 	// Its reward has ended and it has closed. The server would publish it, but
 	// only as something that's over.
@@ -529,26 +631,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	};
 
 	let action = saved_id.get().unwrap_or_default();
-	// Coming back should find this action, not a blank form.
-	let stay = {
-		let (navigation, action) = (navigation.clone(), action.clone());
-		move || {
-			if is_new {
-				navigation.replace(EditAction {
-					action: action.clone(),
-				});
-			}
-		}
-	};
-	let copy = {
-		let (stay, copy) = (stay.clone(), make_copy(navigation.clone(), action.clone()));
-		move || {
-			stay();
-			copy();
-		}
-	};
+	let copy = make_copy(navigation.clone(), action.clone());
 	let view = move || {
-		stay();
 		navigation.navigate(Action {
 			action: action.clone(),
 		});
@@ -648,7 +732,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	} else if status.get().is_draft() {
 		let checking = funding.is_checking();
 		let mismatched = funding.is_mismatched();
-		let save_off = schedule.locked() || pin.locating() || save.is_pending();
+		let save_off = schedule.locked() || pin.locating();
 		let on_save = move || {
 			if save.is_pending() {
 				return;
@@ -709,21 +793,27 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		// A funded draft has nothing left to save, so publishing comes next. The
 		// buttons keep their places, and with them the keyboard's focus.
 		let (saving, going_live) = (l10n.editor_save(), l10n.editor_publish());
+		let funded = schedule.funding.get().was_funded();
+		let saver = if save.is_pending() {
+			chrome::Waiting(saving, !funded)
+		} else if funded {
+			chrome::Quiet(saving, on_save, save_off, 223)
+		} else {
+			chrome::Primary(saving, on_save, save_off, 223)
+		};
 		let main = |button| View().class("grow shrink basis-36 min-w-0").child(button);
 		let other = |button| View().class("min-w-0 max-w-full").child(button);
-		View()
-			.class(theme::ROW)
-			.children(if schedule.funding.get().was_funded() {
-				[
-					other(chrome::Quiet(saving, on_save, save_off, 223)),
-					main(chrome::Primary(going_live, on_publish, publish_off, 225)),
-				]
-			} else {
-				[
-					main(chrome::Primary(saving, on_save, save_off, 223)),
-					other(chrome::Quiet(going_live, on_publish, publish_off, 225)),
-				]
-			})
+		View().class(theme::ROW).children(if funded {
+			[
+				other(saver),
+				main(chrome::Primary(going_live, on_publish, publish_off, 225)),
+			]
+		} else {
+			[
+				main(saver),
+				other(chrome::Quiet(going_live, on_publish, publish_off, 225)),
+			]
+		})
 	} else {
 		status::published(
 			status.get(),
@@ -754,7 +844,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 						.class(theme::ROW)
 						.child(chrome::Quiet(l10n.hub_copy(), copy, false, 231))
 				}))
-				.with((is_new && !is_copy && status.get().is_draft()).then(|| {
+				.with(offers_starters.then(|| {
 					status::part("", fixed)
 						.child(
 							View()
@@ -771,12 +861,17 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 								.enumerate()
 								.map(|(index, (aid, label))| {
 									let open = starter.get() == Some(aid);
-									chrome::Choice::builder()
+									let choice = chrome::Choice::builder()
 										.label(label)
 										.selected(open)
 										.seed(191 + index as i64)
 										.on_press(move || starter.set((!open).then_some(aid)))
-										.build()
+										.build();
+									if aid == Starter::Templates {
+										replacing.button(TEMPLATES, choice)
+									} else {
+										choice
+									}
 								})
 								.collect::<Vec<_>>(),
 							),
@@ -799,29 +894,19 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 												.build(),
 										)
 										.with(chrome::Muted(l10n.editor_prompt_help()))
-										.with(
-											chrome::Quiet::builder()
-												.label(l10n.editor_prompt_action())
-												.disabled(ai_draft.is_pending())
-												.on_press(move || {
-													let too_short = move || {
-														prompt_text.get().trim().chars().count()
-															< 20
-													};
-													if too_short() {
-														notice.set_while(
-															l10n.editor_prompt_too_short(),
-															too_short,
-														);
-														return;
-													}
-													ai_draft.mutate(DraftActionFromPrompt {
-														prompt: prompt_text.get(),
-													});
-												})
-												.seed(199)
-												.build(),
-										),
+										.with(replacing.with_question(
+											PROMPT,
+											if ai_draft.is_pending() {
+												chrome::Waiting(l10n.editor_prompt_action(), false)
+											} else {
+												chrome::Quiet(
+													l10n.editor_prompt_action(),
+													draft_it,
+													false,
+													199,
+												)
+											},
+										)),
 								)
 								.class("mt-3")
 							},
@@ -850,34 +935,20 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 													move || templates.data().unwrap_or_default(),
 													|tpl: &ActionTemplateItem| tpl.id.clone(),
 													move |tpl| {
-														let label = tpl.title.clone();
-														let seed = chrome::seed_for(&tpl.id);
-														chrome::Quiet::builder()
-															.label(label)
-															.seed(seed)
-															.on_press(move || {
-																title.set(tpl.title.clone());
-																summary.set(tpl.summary.clone());
-																place.set(tpl.place_name.clone());
-																radius.set(tpl.radius_meters);
-																pin.load(None, None);
-																rules.load(
-																	tpl.proof_rules.clone(),
-																	false,
-																);
-																motion.set(tpl.motion);
-																if !tpl.proofs.is_empty() {
-																	proofs.set(tpl.proofs.clone());
-																}
-																problems.clear_refused_proofs();
-																starter.set(None);
-																notes.clear();
-																notice.set(
-																	l10n.editor_draft_ready()
-																		.to_owned(),
-																);
-															})
-															.build()
+														let (id, title) =
+															(tpl.id.clone(), tpl.title.clone());
+														let seed = chrome::seed_for(&id);
+														let button = chrome::Quiet(
+															title,
+															move || start_from(&tpl),
+															false,
+															seed,
+														);
+														replacing
+															.with_question(
+																&id,
+																button.class("w-full"),
+															)
 															.class(
 																"grow shrink basis-56 min-w-0 max-w-full",
 															)

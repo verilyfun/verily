@@ -69,7 +69,8 @@ or fill in **The action** yourself:
   4,000 characters.
 
 If **Describe the action** drafts one for you, check every field before you
-save.
+save. When you've already written something, the app asks before a template or a
+draft replaces it.
 
 In the example:
 
@@ -284,7 +285,9 @@ The amounts only show the arithmetic. They aren't a suggestion of what to pay.
 Do these in order. Each step needs the one before it.
 
 1. **Select Save draft.** Only you can see a draft. If something is wrong, the
-   form says how many things to fix and explains each one beside its field.
+   form says how many things to fix and explains each one beside its field. Once
+   it's saved, the draft is in **Create**, and **Post an action** starts another
+   one.
 2. **Read the whole draft again.** Once it's funded, every field is fixed, not
    only the reward. People are owed what the action said when you locked the
    money, so to change anything after that you need a new action.

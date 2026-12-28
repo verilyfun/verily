@@ -98,6 +98,11 @@ impl Pin {
 		));
 	}
 
+	/// What the two fields say, finished or not.
+	pub(super) fn written(self) -> (String, String) {
+		self.text.get()
+	}
+
 	pub(super) fn for_save(
 		self,
 		required: bool,

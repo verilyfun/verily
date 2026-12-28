@@ -326,6 +326,31 @@
   "@editorDraftReady": {
     "description": "Shown when a template or AI draft fills the editor."
   },
+  "editorReplaceWithTemplate": "Replace what you've written with “{template}”?",
+  "@editorReplaceWithTemplate": {
+    "description": "Asked under a template that was pressed, when the form holds text the creator wrote.",
+    "placeholders": {
+      "template": {
+        "type": "String"
+      }
+    }
+  },
+  "editorReplaceWithDraft": "Replace what you've written with a new draft?",
+  "@editorReplaceWithDraft": {
+    "description": "Asked under “Draft it for me” before an AI draft is asked for, when the form holds text the creator wrote."
+  },
+  "editorReplaceChanged": "Your draft is ready, but you've changed the form since. Replace what you've written?",
+  "@editorReplaceChanged": {
+    "description": "Asked under “Draft it for me” when an AI draft arrives and the creator changed the form while it was being written."
+  },
+  "editorReplace": "Replace it",
+  "@editorReplace": {
+    "description": "Button that lets a template or an AI draft replace what the creator wrote."
+  },
+  "editorReplaceKeep": "Keep what I wrote",
+  "@editorReplaceKeep": {
+    "description": "Button that leaves the form as the creator wrote it, without the template or the AI draft."
+  },
   "editorDraftGuesses": "We guessed",
   "@editorDraftGuesses": {
     "description": "Heading above what an AI draft assumed, such as which place was meant."

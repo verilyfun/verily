@@ -3667,6 +3667,26 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Remove the rep target`
 	fn editor_remove_target(&self) -> &'static str;
+	/// Button that lets a template or an AI draft replace what the creator wrote.
+	///
+	/// `Replace it`
+	fn editor_replace(&self) -> &'static str;
+	/// Asked under “Draft it for me” when an AI draft arrives and the creator changed the form while it was being written.
+	///
+	/// `Your draft is ready, but you've changed the form since. Replace what you've written?`
+	fn editor_replace_changed(&self) -> &'static str;
+	/// Button that leaves the form as the creator wrote it, without the template or the AI draft.
+	///
+	/// `Keep what I wrote`
+	fn editor_replace_keep(&self) -> &'static str;
+	/// Asked under “Draft it for me” before an AI draft is asked for, when the form holds text the creator wrote.
+	///
+	/// `Replace what you've written with a new draft?`
+	fn editor_replace_with_draft(&self) -> &'static str;
+	/// Asked under a template that was pressed, when the form holds text the creator wrote.
+	///
+	/// `Replace what you've written with “{template}”?`
+	fn editor_replace_with_template(&self, template: &str) -> String;
 	/// Validation for the payout amount.
 	///
 	/// `Enter an amount above zero, such as 0.5, with at most 6 decimal places.`
@@ -9727,6 +9747,21 @@ impl Messages for En {
 	}
 	fn editor_remove_target(&self) -> &'static str {
 		"Remove the rep target"
+	}
+	fn editor_replace(&self) -> &'static str {
+		"Replace it"
+	}
+	fn editor_replace_changed(&self) -> &'static str {
+		"Your draft is ready, but you've changed the form since. Replace what you've written?"
+	}
+	fn editor_replace_keep(&self) -> &'static str {
+		"Keep what I wrote"
+	}
+	fn editor_replace_with_draft(&self) -> &'static str {
+		"Replace what you've written with a new draft?"
+	}
+	fn editor_replace_with_template(&self, template: &str) -> String {
+		format!("Replace what you've written with “{template}”?")
 	}
 	fn editor_reward_amount_invalid(&self) -> &'static str {
 		"Enter an amount above zero, such as 0.5, with at most 6 decimal places."

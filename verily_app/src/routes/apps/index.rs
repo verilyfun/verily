@@ -21,6 +21,7 @@ use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 
 use crate::chrome;
+use crate::editor::post_action;
 use crate::l10n::L10n;
 use crate::l10n::use_l10n;
 use crate::model::VerilyAppRow;
@@ -28,7 +29,6 @@ use crate::ops::CreateApp;
 use crate::ops::ListMyApps;
 use crate::routes::AppDetail;
 use crate::routes::Navigation;
-use crate::routes::NewAction;
 use crate::state::mutation;
 use crate::state::remember;
 use crate::state::use_visit_query;
@@ -316,7 +316,7 @@ fn next_steps(navigation: Navigation, app_id: String, name: &str) -> Element {
 			.with(chrome::Body(l10n.apps_next_body(l10n.do_proof_app())))
 			.with(chrome::Primary(
 				l10n.hub_post_action(),
-				move || navigation.navigate(NewAction),
+				post_action(navigation),
 				false,
 				723,
 			))
@@ -745,6 +745,38 @@ mod tests {
 				app: "sunrise-run-club".into()
 			})
 		);
+	}
+
+	/// This page keeps its own values, apart from the forms for actions.
+	#[test]
+	fn the_first_action_for_an_app_leaves_the_saved_draft_alone() {
+		test_runtime::install();
+		let shared = crate::Shared::new();
+		let navigation = Navigation::new(Route::Apps);
+		let (session, page) = (shared.clone(), navigation.clone());
+		let mut ui = tester(move || {
+			session.provide();
+			let shown = crate::route(&session, &page);
+			if page.current() == Route::Apps {
+				let registered = remember("apps.create.once", || None::<Registered>);
+				if registered.get().is_none() {
+					registered.set(Some(Registered::Next {
+						app_id: "my-demo-id".into(),
+						name: "My Demo".into(),
+					}));
+				}
+			}
+			shown
+		});
+		let forms = shared.cache.lock().unwrap().state.clone();
+		let saved = forms.signal("editor.new.0.saved", || None::<String>);
+		saved.set(Some("river".into()));
+		ui.resize(390.0, 6000.0).unwrap();
+		ui.pump();
+		ui.tap(&button("Post an action")).unwrap();
+		ui.pump();
+		assert_eq!(navigation.current(), Route::NewAction);
+		assert!(ui.find(&Finder::text("New action")).is_ok());
 	}
 
 	#[test]

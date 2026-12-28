@@ -1,46 +1,68 @@
-//! A new action that starts from one the creator has.
+//! Starts a new action: a blank one, or one that says the same as another.
 
 use leptoskit::prelude::{Get, GetUntracked, Set};
+use leptoskit::query::QueryClient;
 use leptoskit::reactive::use_context;
 
-use crate::routes::{CopyAction, Navigation};
-use crate::state::{Store, remember};
+use super::status;
+use crate::routes::{CopyAction, Navigation, NewAction, Route};
+use crate::state::{Session, remember};
 
-/// Where the number of the form that `action` is copied into is remembered.
-fn number_key(action: &str) -> String {
+/// Counts the forms for blank actions.
+const BLANK: &str = "editor.new";
+
+/// Counts the forms for copies of `action`.
+fn copies(action: &str) -> String {
 	format!("editor.copy.{action}")
 }
 
-fn form_key(action: &str, number: u32) -> String {
-	format!("editor.copy.{action}.{number}")
+fn form(forms: &str, number: u32) -> String {
+	format!("{forms}.{number}")
+}
+
+/// The key of the form that `/actions/new` shows.
+pub(super) fn blank_key() -> String {
+	form(BLANK, remember(BLANK, || 0_u32).get())
 }
 
 /// The key of the form that `/actions/:action/copy` shows.
-pub(super) fn key(action: &str) -> String {
-	form_key(action, remember(&number_key(action), || 0_u32).get())
+pub(super) fn copy_key(action: &str) -> String {
+	let forms = copies(action);
+	form(&forms, remember(&forms, || 0_u32).get())
 }
 
-/// What a press on "Make a copy" of `action` does. It goes on with a copy that
-/// isn't saved yet. A saved one is an action of its own, in the creator's list,
-/// so the next press starts another.
+/// What a press on "Post an action" does.
+pub(crate) fn post_action(navigation: Navigation) -> impl Fn() + Clone + Send + Sync + 'static {
+	start(navigation, BLANK.to_owned(), NewAction.into())
+}
+
+/// What a press on "Make a copy" of `action` does.
 pub(crate) fn make_copy(
 	navigation: Navigation,
 	action: String,
 ) -> impl Fn() + Clone + Send + Sync + 'static {
-	let store = use_context::<Store>();
+	start(navigation, copies(&action), CopyAction { action }.into())
+}
+
+/// Goes on with a new action that isn't saved yet. A saved one is an action of
+/// its own, in the creator's list, so then this starts another.
+fn start(
+	navigation: Navigation,
+	forms: String,
+	page: Route,
+) -> impl Fn() + Clone + Send + Sync + 'static {
+	// The forms outlive the visit to a page that keeps its own values.
+	let session = use_context::<Session>().zip(use_context::<QueryClient>());
 	move || {
-		// Asked at the press: a list can stay on the screen for several copies.
-		if let Some(store) = &store {
-			let number = store.signal(&number_key(&action), || 0_u32);
-			let form = form_key(&action, number.get_untracked());
-			let saved = store.signal(&format!("{form}.saved"), || None::<String>);
-			if saved.get_untracked().is_some() {
+		// Asked at the press: a list can stay on the screen for several actions.
+		if let Some((Session(store), client)) = &session {
+			let number = store.signal(&forms, || 0_u32);
+			let form = form(&forms, number.get_untracked());
+			if status::is_known_saved(store, client, &form) {
 				number.set(number.get_untracked() + 1);
 			}
 		}
-		navigation.navigate(CopyAction {
-			action: action.clone(),
-		});
+		navigation.navigate(page.clone());
 	}
 }
 
@@ -454,6 +476,12 @@ mod tests {
 		assert_eq!(screen.title(), "Film the river");
 		let first = save_as(&mut screen, "lake");
 		assert_eq!(first.draft.title, "Film the river");
+		// It has the address of an action of its own from here on.
+		let lake = EditAction {
+			action: "lake".into(),
+		};
+		assert_eq!(screen.navigation.current(), lake.into());
+		screen.ui.pump();
 		assert_eq!(screen.shows("Draft saved."), 1);
 		assert_eq!(
 			[screen.shows(OF_THE_RIVER), screen.shows("Edit action")],
@@ -502,7 +530,6 @@ mod tests {
 		}
 	}
 
-	/// The copy keeps its address, and the list only knows the draft.
 	#[test]
 	fn a_saved_copy_opened_from_the_list_has_what_was_typed_since() {
 		let mut screen = saved_copy();

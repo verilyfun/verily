@@ -33,8 +33,8 @@ pub(super) struct Forms {
 	l10n: L10n,
 }
 
-#[derive(Clone)]
-struct Form {
+#[derive(Clone, PartialEq)]
+pub(super) struct Form {
 	rule: ProofRule,
 	// Preserve incomplete numeric input until save, including an empty field.
 	shortest: String,
@@ -146,6 +146,13 @@ impl Forms {
 				.map(|rule| Form::new(rule, existing))
 				.collect(),
 		);
+	}
+
+	/// What isn't as a new action has it, in any proof, selected or not.
+	pub(super) fn written(self) -> Vec<Form> {
+		let mut forms = self.state.get();
+		forms.retain(|form| *form != Form::new(blank(form.rule.kind, self.l10n), false));
+		forms
 	}
 
 	fn get(self, kind: ProofKind) -> Form {
