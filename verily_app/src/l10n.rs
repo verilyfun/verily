@@ -3099,6 +3099,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Do it in {appName}. It confirms with Verily for you.`
 	fn editor_kind_app_named_instructions(&self, app_name: &str) -> String;
+	/// Takes the place of editorKindAppDefaultTitle once an App is chosen. Participants read it before they start.
+	///
+	/// `Confirmed by {appName}`
+	fn editor_kind_app_named_title(&self, app_name: &str) -> String;
 	/// Name of the 'Record audio' proof kind.
 	///
 	/// `Record audio`
@@ -9427,6 +9431,9 @@ impl Messages for En {
 	}
 	fn editor_kind_app_named_instructions(&self, app_name: &str) -> String {
 		format!("Do it in {app_name}. It confirms with Verily for you.")
+	}
+	fn editor_kind_app_named_title(&self, app_name: &str) -> String {
+		format!("Confirmed by {app_name}")
 	}
 	fn editor_kind_audio(&self) -> &'static str {
 		"Record audio"

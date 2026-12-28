@@ -614,6 +614,15 @@
   "@editorKindAppDefaultInstructions": {
     "description": "Starting instructions of a new 'Confirmed by your App' proof."
   },
+  "editorKindAppNamedTitle": "Confirmed by {appName}",
+  "@editorKindAppNamedTitle": {
+    "description": "Takes the place of editorKindAppDefaultTitle once an App is chosen. Participants read it before they start.",
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
   "editorKindAppNamedInstructions": "Do it in {appName}. It confirms with Verily for you.",
   "@editorKindAppNamedInstructions": {
     "description": "Takes the place of editorKindAppDefaultInstructions once an App is chosen. Participants read it before they start.",

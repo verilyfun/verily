@@ -411,14 +411,20 @@ impl Edit {
 			return chrome::Muted(l.editor_app_none());
 		}
 		// The words that a new proof starts with name its App. The creator's own stay.
-		let named = |app: &VerilyAppRow| l.editor_kind_app_named_instructions(&app.name);
-		let mut unwritten: Vec<_> = apps.iter().map(named).collect();
-		unwritten.push(l.editor_kind_app_default_instructions().to_owned());
+		let named = |app: &VerilyAppRow| {
+			(
+				l.editor_kind_app_named_title(&app.name),
+				l.editor_kind_app_named_instructions(&app.name),
+			)
+		};
+		let (mut titles, mut instructions): (Vec<_>, Vec<_>) = apps.iter().map(named).unzip();
+		titles.push(l.editor_kind_app_default_title().to_owned());
+		instructions.push(l.editor_kind_app_default_instructions().to_owned());
 		let choices = active
 			.iter()
 			.map(|app| {
-				let (id, named) = (app.id.clone(), named(app));
-				let unwritten = unwritten.clone();
+				let (id, (title, todo)) = (app.id.clone(), named(app));
+				let (titles, instructions) = (titles.clone(), instructions.clone());
 				chrome::Choice::builder()
 					.label(app.name.clone())
 					.selected(app.id == selected)
@@ -426,8 +432,11 @@ impl Edit {
 					.on_press(move || {
 						self.problems.clear(spot);
 						self.update(|f| {
-							if unwritten.contains(&f.rule.instructions) {
-								f.rule.instructions.clone_from(&named);
+							if titles.contains(&f.rule.title) {
+								f.rule.title.clone_from(&title);
+							}
+							if instructions.contains(&f.rule.instructions) {
+								f.rule.instructions.clone_from(&todo);
 							}
 							if let ProofCheck::Partner { app_id, .. } = &mut f.rule.check {
 								app_id.clone_from(&id);
@@ -643,6 +652,7 @@ mod tests {
 	use crate::partner_test::tester_with_height;
 	use crate::state::query_scope;
 
+	const NAME: &str = "What to call it";
 	const TODO: &str = "What people do for it";
 	const RIVER: &str = "River Club";
 	const LAKE: &str = "Lake Club";
@@ -650,11 +660,15 @@ mod tests {
 	const THE_RIVER: &str = "Do it in River Club. It confirms with Verily for you.";
 	const THE_LAKE: &str = "Do it in Lake Club. It confirms with Verily for you.";
 
-	/// What the form says that people do for its only proof.
-	fn todo(screen: &Screen) -> String {
-		let field = Finder::aria_role(Role::TextBox, TODO);
+	/// What the form says about its only proof.
+	fn text(screen: &Screen, field: &str) -> String {
+		let field = Finder::aria_role(Role::TextBox, field);
 		let field = screen.ui.find(&field).unwrap();
 		field.props.value.clone().unwrap_or_default()
+	}
+
+	fn todo(screen: &Screen) -> String {
+		text(screen, TODO)
 	}
 
 	/// Gives the creator two Apps. Verily can only ask the second one.
@@ -687,10 +701,15 @@ mod tests {
 	#[test]
 	fn what_people_do_names_the_app_until_the_creator_writes_it() {
 		let mut screen = confirmed_by_an_app();
+		assert_eq!(text(&screen, NAME), "Confirmed by your App");
 		assert_eq!(todo(&screen), THE_APP);
 		screen.press(RIVER);
+		assert_eq!(text(&screen, NAME), "Confirmed by River Club");
 		assert_eq!(todo(&screen), THE_RIVER);
+		// Each keeps what the creator wrote, whatever becomes of the other.
+		enter(&mut screen, NAME, "Join the walk");
 		screen.press(LAKE);
+		assert_eq!(text(&screen, NAME), "Join the walk");
 		assert_eq!(todo(&screen), THE_LAKE);
 		for written in ["Come on the walk.", ""] {
 			enter(&mut screen, TODO, written);
