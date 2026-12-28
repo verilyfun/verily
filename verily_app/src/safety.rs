@@ -21,8 +21,6 @@ use leptoskit::prelude::View;
 use leptoskit::query::MutationScope;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_skribble::WiredRadio;
 
 use crate::chrome;
@@ -37,7 +35,9 @@ use crate::ops::AppealModeration;
 use crate::ops::ListMyModerationCases;
 use crate::ops::ReportContent;
 use crate::state::mutation;
+use crate::state::query_scope;
 use crate::state::remember;
+use crate::state::use_rpc_query;
 use crate::theme;
 use crate::theme::Role;
 

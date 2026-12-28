@@ -26,8 +26,6 @@ use leptoskit::query::use_query_client;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::call;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
 use crate::availability;
@@ -54,7 +52,9 @@ use crate::proof_media::media_view;
 use crate::proof_media::mounted_page;
 use crate::state::Store;
 use crate::state::mutation;
+use crate::state::query_scope;
 use crate::state::remember;
+use crate::state::use_rpc_query;
 use crate::theme;
 use crate::theme::Role;
 

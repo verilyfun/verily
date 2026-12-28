@@ -5,7 +5,7 @@ use leptoskit::query::{
 	MutationScope, QueryClient, QueryFilter, Retry, use_mutation, use_query_client, use_query_with,
 };
 use leptoskit::rpc::FnError;
-use leptoskit::rpc::client::{Args, mutation_scope, query_scope};
+use leptoskit::rpc::client::{Args, mutation_scope};
 use verily_ink::sketches;
 
 use crate::chrome;
@@ -18,6 +18,7 @@ use crate::ops::{
 use crate::routes::apps::index::copyable_code;
 use crate::routes::r::request::{self, Journey};
 use crate::routes::{Capture, Navigation, Route};
+use crate::state::query_scope;
 use crate::state::{mutation, remember, visit_options};
 use crate::theme;
 use crate::theme::Role;

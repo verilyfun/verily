@@ -71,7 +71,6 @@ mod tests {
 	use leptoskit::native::Role;
 	use leptoskit::query::use_query_client;
 	use leptoskit::rpc::FnError;
-	use leptoskit::rpc::client::query_scope;
 	use leptoskit_testing::Finder;
 
 	use crate::editor::problems::tests::{NO_TIME, ready, river_club};
@@ -87,6 +86,7 @@ mod tests {
 	};
 	use crate::ops::{GetDraft, ListMyApps, PauseAction, PublishAction, SaveAction};
 	use crate::partner_test::button;
+	use crate::state::query_scope;
 	use crate::test_runtime::set_clock;
 	use crate::{CopyAction, EditAction, Route};
 

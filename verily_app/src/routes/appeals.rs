@@ -20,8 +20,6 @@ use leptoskit::query::QueryClient;
 use leptoskit::query::QueryFilter;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 use verily_shared::Timestamp;
 
@@ -46,7 +44,9 @@ use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::safety::SafetyDecisions;
 use crate::state::mutation;
+use crate::state::query_scope;
 use crate::state::remember;
+use crate::state::use_rpc_query;
 use crate::state::use_visit_query;
 use crate::theme;
 use crate::theme::Role;

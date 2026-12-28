@@ -12,11 +12,12 @@ use leptoskit::prelude::Element;
 use leptoskit::query::{QueryClient, QueryScope, use_query_client};
 use leptoskit::reactive::Owner;
 use leptoskit::remember::ScreenState;
-use leptoskit::rpc::client::{Args, mutation_scope, query_scope};
+use leptoskit::rpc::client::{Args, mutation_scope};
 use leptoskit::rpc::{FnError, Operation};
 use leptoskit_testing::{Finder, Widget, WidgetTester};
 
 use crate::model::{ActionDetail, RewardEscrowView};
+use crate::state::query_scope;
 use crate::test_runtime::{advance, install, set_clock, settle};
 use crate::{Navigation, Route};
 

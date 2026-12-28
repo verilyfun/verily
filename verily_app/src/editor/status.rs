@@ -5,12 +5,12 @@ use leptoskit::native::{Live, Role};
 use leptoskit::prelude::{Element, Fragment, Get, GetUntracked, RwSignal, Set, View};
 use leptoskit::query::QueryClient;
 use leptoskit::reactive::{Executor, use_context};
-use leptoskit::rpc::client::query_scope;
 
 use crate::chrome;
 use crate::l10n::{L10n, use_l10n};
 use crate::model::{DraftFunding, DraftInput, DraftStatus};
 use crate::ops::{GetAction, GetDraft, ListMyActions};
+use crate::state::query_scope;
 use crate::state::{Store, remember};
 use crate::theme;
 

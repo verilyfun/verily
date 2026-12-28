@@ -6,7 +6,6 @@ use leptoskit::prelude::Element;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::View;
-use leptoskit::rpc::client::use_rpc_query;
 use verily_shared::ActionMovementKind;
 
 use crate::camera::CameraChoice;
@@ -21,6 +20,7 @@ use crate::model::ProofNeed;
 use crate::model::QuickCheckFor;
 use crate::model::QuickTask;
 use crate::ops::GetProofStep;
+use crate::state::use_rpc_query;
 
 /// A step's lines, each said once.
 pub(crate) struct Words {

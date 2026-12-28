@@ -470,7 +470,7 @@ mod tests {
 	use leptoskit::reactive::Owner;
 	use leptoskit::reactive::RenderEffect;
 	use leptoskit::remember::ScreenState;
-	use leptoskit::rpc::client::{Args, query_scope};
+	use leptoskit::rpc::client::Args;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
@@ -485,6 +485,7 @@ mod tests {
 	use crate::model::{RewardAmount, RewardEscrowMismatch, RewardEscrowStage, RewardEscrowView};
 	use crate::ops::{GetDraft, GetRewardEscrow, ListMyApps, PublishAction, SaveAction};
 	use crate::partner_test::{button, unreachable};
+	use crate::state::query_scope;
 	use crate::test_runtime::{advance, set_clock};
 	use crate::wallet::FUNDING;
 	use crate::{CopyAction, EditAction, Navigation, Route, Shared};

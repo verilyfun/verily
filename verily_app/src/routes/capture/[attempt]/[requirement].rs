@@ -36,7 +36,6 @@ use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
 #[cfg(not(test))]
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
 use verily_ink::sketches;
 use verily_shared::ActionMovementKind;
 
@@ -87,6 +86,7 @@ use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::r::request::{self, Journey};
 use crate::sending::{self, Address, NextStep, Unsuitable};
+use crate::state::query_scope;
 use crate::state::{mutation, remember, visit_options};
 use crate::step;
 use crate::theme;

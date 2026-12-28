@@ -216,7 +216,6 @@ impl Replacing {
 mod tests {
 	use leptoskit::query::use_query_client;
 	use leptoskit::rpc::FnError;
-	use leptoskit::rpc::client::query_scope;
 	use leptoskit_testing::Finder;
 
 	use super::*;
@@ -229,6 +228,7 @@ mod tests {
 	};
 	use crate::ops::{DraftActionFromPrompt, ListTemplates, SaveAction};
 	use crate::partner_test::{ButtonState, button};
+	use crate::state::query_scope;
 
 	const TEMPLATES: &str = "Or start from a template";
 	const DESCRIBE: &str = "Describe the action";

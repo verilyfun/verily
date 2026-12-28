@@ -16,7 +16,6 @@ use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::query::QueryHandle;
 use leptoskit::rpc::FnError;
-use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
 use crate::attempt;
@@ -35,6 +34,7 @@ use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::appeals::waiting_card;
 use crate::state::remember;
+use crate::state::use_rpc_query;
 use crate::state::use_visit_query;
 use crate::theme;
 use crate::theme::Role;
@@ -338,10 +338,10 @@ mod tests {
 	use super::*;
 	use crate::model::{AppealStatus, AttemptStatus};
 	use crate::ops::CountWaitingAppeals;
+	use crate::state::query_scope;
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::{Owner, provide_context};
-	use leptoskit::rpc::client::query_scope;
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	fn button(name: &str) -> Finder {

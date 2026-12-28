@@ -23,7 +23,6 @@ use leptoskit::query::use_query_with;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
 
 use crate::chrome;
 use crate::l10n::L10n;
@@ -34,6 +33,7 @@ use crate::ops::GetModerationCase;
 use crate::ops::ListModerationQueue;
 use crate::ops::ReviewModerationCase;
 use crate::state::mutation;
+use crate::state::query_scope;
 use crate::state::remember;
 use crate::state::row_options;
 use crate::theme;
@@ -410,7 +410,6 @@ mod tests {
 
 	use leptoskit::query::use_query_client;
 	use leptoskit::remember::ScreenState;
-	use leptoskit::rpc::client::use_rpc_query;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
@@ -419,6 +418,7 @@ mod tests {
 	use crate::model::ReportedContent;
 	use crate::partner_test::button;
 	use crate::partner_test::tester;
+	use crate::state::use_rpc_query;
 
 	const APPEAL: &str = "The council reopened this crossing last week.";
 

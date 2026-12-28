@@ -410,10 +410,11 @@ pub extern "C" fn leptoskit_main() {
 
 /// Runs the tasks that wait, and the ones that a screen queues as it opens.
 ///
-/// `guest::poll` in LeptosKit 0.5.1 runs the tasks first and builds the view
-/// last. A query that the new view starts then waited for the next reply or
+/// `guest::poll` in LeptosKit 0.5.1 ran the tasks first and built the view
+/// last. A query that the new view started then waited for the next reply or
 /// touch, so a screen that a reply opened kept loading for up to 23 seconds.
-/// Later versions run those tasks themselves, and one call is enough there.
+/// Since 0.5.2 one call runs those tasks too (leptoskit/leptoskit#1572). The
+/// rounds can go once a phone has shown that.
 #[cfg(all(target_arch = "wasm32", feature = "native"))]
 fn run_tasks() {
 	/// Each round starts what the one before it queued. A round without

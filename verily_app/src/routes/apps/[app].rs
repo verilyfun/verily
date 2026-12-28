@@ -27,8 +27,6 @@ use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::CallOptions;
 use leptoskit::rpc::client::call_with;
-use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 
 use leptoskit_router::Routable as _;
 use leptoskit_skribble::WiredDivider;
@@ -64,7 +62,9 @@ use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::approve::request::page_origin;
 use crate::routes::link::Link;
+use crate::state::query_scope;
 use crate::state::remember;
+use crate::state::use_rpc_query;
 use crate::state::use_visit_query;
 use crate::theme;
 

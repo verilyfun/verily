@@ -212,7 +212,6 @@ mod tests {
 	use leptoskit::prelude::Set;
 	use leptoskit::reactive::Owner;
 	use leptoskit::remember::ScreenState;
-	use leptoskit::rpc::client::query_scope;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
@@ -224,6 +223,7 @@ mod tests {
 	use crate::ops::ListReviewAppeals;
 	use crate::proof_media::Player;
 	use crate::proof_media::heard;
+	use crate::state::query_scope;
 
 	fn proof(kind: ProofKind, linked: bool) -> AppealProof {
 		AppealProof {
