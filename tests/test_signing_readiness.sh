@@ -521,7 +521,9 @@ rm -f "$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/Cargo.lock"
 rejects "bootstrap head manifest missing" "could not fetch pull request release metadata"
 
 setup_actual_base_bootstrap
-sed -i 's/^version = "0.1.0"$/version = "0.2.0"/' "$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/leptoskit.toml"
+manifest="$FIXTURE/contents/verilyfun/verily/$HEAD_COMMIT/leptoskit.toml"
+sed 's/^version = "0.1.0"$/version = "0.2.0"/' "$manifest" >"$manifest.tmp"
+mv "$manifest.tmp" "$manifest"
 rejects "bootstrap unsynchronized manifests" "pull request release metadata is invalid"
 
 setup_actual_base_bootstrap

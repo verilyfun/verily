@@ -76,7 +76,7 @@ esac
 if [ -z "$root" ]; then
 	root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
 	if [ -z "$root" ]; then
-		root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+		root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 	fi
 fi
 root="$(cd "$root" && pwd)"

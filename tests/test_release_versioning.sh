@@ -44,6 +44,7 @@ bash -n "$CHECK" || fail "tool/store/check_release_version.sh has syntax errors"
 file_has "$CHECK" "jq -es" "checker must use jq -es for strict build.json validation"
 file_has "$CHECK" "2100000000" "checker build maximum"
 file_has "$CHECK" "build.json must contain a single positive integer build field" "checker build guard"
+file_has "$CHECK" "root=\"\$(cd \"\$(dirname \"\${BASH_SOURCE[0]}\")/../..\" && pwd)\"" "checker no-git fallback derives repo root from its script path"
 file_lacks "$CHECK" "monochange.toml" "checker must not normalize monochange config"
 file_lacks "$CHECK" "gsub(/[[:space:]]+" "checker must not collapse JSON whitespace"
 for file in \
@@ -97,6 +98,29 @@ expect_check_fail "expected version mismatch" \
 expect_check_fail "expected build mismatch" \
 	"expected build number $next_build does not match build.json build $build_number" \
 	--root "$ROOT" --expect-build "$next_build"
+
+# Extracted source archives have no .git; the checker must resolve the repo
+# root from its own tool/store/../.. path, not from Git or the working directory.
+archive="$TMP/no-git-archive"
+rm -rf "$archive"
+mkdir -p "$archive/tool/store"
+cp "$CHECK" "$archive/tool/store/check_release_version.sh"
+cp "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" "$ROOT/leptoskit.toml" "$ROOT/build.json" "$archive/"
+[ ! -e "$archive/.git" ] || fail "no-git archive fixture unexpectedly has .git"
+if ! (cd "$archive" && GIT_CEILING_DIRECTORIES="$TMP" \
+	bash tool/store/check_release_version.sh \
+	--expect-version "$version" --expect-build "$build_number") >"$TMP/archive-check.out" 2>&1; then
+	cat "$TMP/archive-check.out" >&2
+	fail "checker no-git fallback failed from archive root"
+fi
+file_has "$TMP/archive-check.out" "Release metadata aligned" "no-git archive checker output"
+if ! (cd "$TMP" && GIT_CEILING_DIRECTORIES="$TMP" \
+	bash "$archive/tool/store/check_release_version.sh" --format values) >"$TMP/archive-check-outside.out" 2>&1; then
+	cat "$TMP/archive-check-outside.out" >&2
+	fail "checker no-git fallback failed from outside archive"
+fi
+[ "$(cat "$TMP/archive-check-outside.out")" = "$version $build_number" ] ||
+	fail "checker no-git fallback outside archive returned wrong metadata"
 
 # Workflow guards: signing follows the guarded tag release workflow_run or the
 # unprivileged published-release signal through workflow_run on main,
