@@ -124,6 +124,14 @@ impl FirstSave {
 		Self(remember(&format!("{key}.first_save"), || None))
 	}
 
+	/// What was sent first, once the app has found the draft it made. No answer is
+	/// needed from then on.
+	pub fn take(self) -> Option<DraftInput> {
+		let first = self.0.get_untracked()?;
+		self.0.set(None);
+		Some(first.draft)
+	}
+
 	/// Sends `save`, after the first one if that has no answer yet. What the
 	/// server says about the first goes to `keep` at once, so the form has its
 	/// draft even if the second then fails.
@@ -1498,6 +1506,55 @@ pub(super) mod tests {
 		let edit = sent::<SaveAction>();
 		assert_eq!((edit.draft.id, edit.draft.revision), (Some(lost), Some(1)));
 		assert_eq!((edit.new_id, screen.shows(SAVED)), (None, 1));
+	}
+
+	/// Nothing was typed since, so there's nothing to keep from a newer version.
+	#[test]
+	fn a_draft_whose_answer_got_lost_opens_as_it_was_changed_elsewhere() {
+		let mut screen = new_form();
+		let lost = lose_the_answer(&mut screen).new_id.unwrap();
+		screen.open_from_list(&lost, DraftStatus::Draft);
+		screen.answer(DraftInput {
+			id: Some(lost.clone()),
+			..elsewhere(DraftStatus::Draft)
+		});
+		assert_eq!(screen.title(), "Photograph the river at noon");
+		assert_eq!(screen.shows(NEWER), 1);
+		save_as(&mut screen, &lost, 3);
+		screen.settle();
+		assert_eq!(sent::<SaveAction>().draft.revision, Some(2));
+	}
+
+	/// It's stored as the form says, so it doesn't have to be saved again first.
+	#[test]
+	fn a_draft_whose_answer_got_lost_can_be_funded_as_it_is() {
+		let mut screen = new_form();
+		let lost = lose_the_answer(&mut screen).new_id.unwrap();
+		screen.open_from_list(&lost, DraftStatus::Draft);
+		screen.answer(DraftInput {
+			id: Some(lost.clone()),
+			..rewarded(DraftFunding::Editable)
+		});
+		screen.press(L10n::new(&[]).hub_fund());
+		let (action, revision, _) = FUNDING.take().expect("a wallet to open");
+		assert_eq!((action, revision), (lost, 1));
+	}
+
+	/// The browser's Forward leads to the address where it was written.
+	#[test]
+	fn a_first_save_whose_answer_got_lost_is_a_draft_after_back_and_forward() {
+		let mut screen = new_form();
+		let lost = lose_the_answer(&mut screen).new_id.unwrap();
+		screen.type_title("Film the river");
+		screen.back();
+		screen.list(&lost, DraftStatus::Draft);
+		screen.navigation.navigate(Route::NewAction);
+		screen.ui.pump();
+		let editor = EditAction { action: lost };
+		assert_eq!(screen.navigation.current(), editor.into());
+		let headings = ["New action", "Edit action"];
+		assert_eq!(headings.map(|text| screen.shows(text)), [0, 1]);
+		assert_eq!(screen.title(), "Film the river");
 	}
 
 	#[test]

@@ -626,6 +626,58 @@ mod tests {
 		assert_eq!(screen.buttons(&[DESCRIBE, TEMPLATES]), [0, 0]);
 	}
 
+	/// Nothing else has it, and nothing was drafted from it yet.
+	#[test]
+	fn a_description_that_was_not_used_is_still_there_in_the_saved_draft() {
+		let mut screen = blank();
+		let l10n = L10n::new(&[]);
+		let starters = [DESCRIBE, TEMPLATES];
+		let description = |screen: &Screen| {
+			let field = Finder::aria_role(Role::TextBox, DESCRIBE);
+			screen.ui.find(&field).unwrap().props.value.clone()
+		};
+		describe(&mut screen);
+		screen.type_title("Film the river");
+		enter(&mut screen, l10n.editor_place_pin(), "Westminster Bridge");
+		enter(
+			&mut screen,
+			l10n.editor_verifier_prompt_label(),
+			"The river is visible.",
+		);
+		server_answers::<SaveAction>(Ok(DraftSaved {
+			id: "river".into(),
+			revision: 1,
+		}));
+		screen.press(SAVE);
+		screen.settle();
+
+		// The second time the server couldn't draft anything from it.
+		for _ in 0..2 {
+			screen.open_from_list("river", DraftStatus::Draft);
+			let typed = description(&screen);
+			assert_eq!(typed.as_deref(), Some("Walk around a park near you"));
+			// Emptying it moves nothing either.
+			enter(&mut screen, DESCRIBE, "");
+			assert_eq!(screen.buttons(&starters), [1, 1]);
+			enter(&mut screen, DESCRIBE, "Walk around a park near you");
+			screen.press(DRAFT);
+			server_answers::<DraftActionFromPrompt>(Err(FnError::Network("offline".into())));
+			screen.press(REPLACE);
+			screen.settle();
+			assert_eq!(screen.shows(FAILED), 1);
+		}
+
+		screen.press(DRAFT);
+		server_answers::<DraftActionFromPrompt>(Ok(drafted("Walk around the park", None)));
+		screen.press(REPLACE);
+		screen.settle();
+		assert_eq!(screen.title(), "Walk around the park");
+		assert_eq!(screen.buttons(&starters), [1, 1]);
+		screen.open_from_list("river", DraftStatus::Draft);
+		assert_eq!(screen.title(), "Walk around the park");
+		assert_eq!(screen.buttons(&starters), [0, 0]);
+	}
+
 	#[test]
 	fn the_question_is_read_out_right_under_the_button_and_hands_the_focus_back() {
 		let mut screen = blank();

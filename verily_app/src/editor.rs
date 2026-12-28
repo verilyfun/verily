@@ -41,7 +41,9 @@ use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryObserverOptions;
+use leptoskit::query::use_query_client;
 use leptoskit::query::use_query_with;
+use leptoskit::reactive::use_context;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 #[cfg(not(test))]
@@ -78,6 +80,7 @@ use crate::routes::Action;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::scroll::readdress;
+use crate::state::Store;
 use crate::state::query_scope;
 use crate::state::remember;
 use crate::state::use_rpc_query;
@@ -178,7 +181,35 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let is_copy = copy_of.is_some();
 	let new_id = is_new.then(|| status::new_draft_id(&key));
 	let first_save = status::FirstSave::new(&key);
+	// The answer to a first save can get lost. The list may know the draft by the
+	// time its creator comes back to this address.
+	if is_new && let Some(store) = use_context::<Store>() {
+		let client = use_query_client();
+		remember_keyed(&key, || status::is_known_saved(&store, &client, &key));
+	}
 	let saved_id = remember(&format!("{key}.saved"), move || own);
+	// What the server has from here on, whatever has been typed since.
+	let keep = move |draft: DraftInput, saved: DraftSaved| {
+		revision.set(Some(saved.revision));
+		saved_form.set(Some(draft.clone()));
+		saved_venue.set(
+			draft
+				.proofs
+				.contains(&ProofKind::VenueCode)
+				.then_some(draft.title),
+		);
+		schedule
+			.saved
+			.set(draft.schedule.map(|terms| (draft.reward_amount, terms)));
+		saved_id.set(Some(saved.id));
+	};
+	// The app found the draft without that answer. Its first version says what was
+	// sent, so a newer one can replace that, but not what was typed since.
+	if let Some((id, revision)) = saved_id.get().zip(revision.get())
+		&& let Some(first) = first_save.take()
+	{
+		keep(first, DraftSaved { id, revision });
+	}
 	// Once it's saved, a reload and coming back should find this action and not a
 	// blank form. Another form can hold it by now, and then this one stays, with
 	// what was typed in it.
@@ -409,11 +440,6 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		daily: schedule.daily(),
 	};
 	let replacing = Replacing::new(&key, written);
-	// The first save makes this another page, but nothing on it may move. And a
-	// question about an AI draft has to be seen, wherever the draft is opened.
-	let is_blank = remember_keyed(&key, || is_new && !is_copy).get();
-	let offers_starters = (is_blank || replacing.is_asking()) && status.get().is_draft();
-
 	let notes = notes::Notes::new(&key);
 	let use_template = move |template: ActionTemplateItem| {
 		fill(DraftInput {
@@ -478,6 +504,17 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				notice.set(draft_error(args.error.message(), &l10n).to_owned());
 			}),
 	);
+	// A description that nothing was drafted from is only here.
+	let is_described = || {
+		let prompt = prompt_text.get();
+		let used = ai_draft.variables().filter(|_| ai_draft.is_success());
+		!prompt.trim().is_empty() && used.is_none_or(|used| used.prompt != prompt)
+	};
+	// The first save makes this another page, but nothing on it may move, so this
+	// is settled once a visit. And a question about an AI draft has to be seen,
+	// wherever the draft is opened.
+	let has_starters = remember_keyed(&key, || is_new && !is_copy || is_described()).get();
+	let offers_starters = (has_starters || replacing.is_asking()) && status.get().is_draft();
 	let can_ask_for_draft = move || {
 		let too_short = move || prompt_text.get().trim().chars().count() < 20;
 		if too_short() {
@@ -567,21 +604,6 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				status::refresh(&args.client);
 			}),
 	);
-	// What the server has from here on, whatever has been typed since.
-	let keep = move |draft: DraftInput, saved: DraftSaved| {
-		revision.set(Some(saved.revision));
-		saved_form.set(Some(draft.clone()));
-		saved_venue.set(
-			draft
-				.proofs
-				.contains(&ProofKind::VenueCode)
-				.then_some(draft.title),
-		);
-		schedule
-			.saved
-			.set(draft.schedule.map(|terms| (draft.reward_amount, terms)));
-		saved_id.set(Some(saved.id));
-	};
 	let save = crate::state::mutation(
 		&format!("{key}.save"),
 		MutationScope::new(move |save| first_save.send(save, keep))
