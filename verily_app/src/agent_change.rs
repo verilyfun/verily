@@ -163,8 +163,9 @@ fn place(draft: &DraftInput, seed: i64) -> Element {
 						},
 					))),
 			)
+			// A draft keeps its distance for when it gets a pin.
 			.with(
-				(draft.radius_meters > 0)
+				(pin.is_some() && draft.radius_meters > 0)
 					.then(|| chrome::Body(l10n.action_place_radius(draft.radius_meters))),
 			)
 			.with(pin.map(chrome::Body)),
@@ -534,6 +535,26 @@ mod tests {
 			"Unused funds stay in escrow until 7 days after it ends",
 		] {
 			assert!(tree.contains(term), "{term} is missing from {tree}");
+		}
+	}
+
+	#[test]
+	fn a_place_without_a_pin_shows_its_name_and_no_distance() {
+		for (longitude, near) in [(Some(-0.062_5), true), (None, false)] {
+			let change = AgentChange::Create {
+				draft: DraftInput {
+					longitude,
+					..fixture::draft()
+				},
+				publish: true,
+				app_name: None,
+			};
+			let tree = tester(move || details(&change)).tree();
+			assert!(tree.contains("\"Lock 7\""), "{tree}");
+			for words in ["Be within 120 m of the pin", "Pin: "] {
+				assert_eq!(tree.contains(words), near, "{words} in {tree}");
+			}
+			assert_eq!(tree.contains("Be within"), near, "{tree}");
 		}
 	}
 

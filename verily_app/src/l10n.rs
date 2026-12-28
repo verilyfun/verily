@@ -1271,9 +1271,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `None of your recent actions uses this App.`
 	fn apps_actions_none(&self) -> &'static str;
-	/// Explains the list of actions that a revoked App confirmed.
+	/// Explains the list of actions that a revoked App confirmed. Each says where it stands, and those that were live say hubStatusAppUnavailable.
 	///
-	/// `Nobody can start an action that a revoked App confirms. Pause the live ones in Create.`
+	/// `Nobody can start an action that a revoked App confirms. In Create, pause the ones that were live.`
 	fn apps_actions_revoked(&self) -> &'static str;
 	/// How many of an App's keys still work.
 	///
@@ -7962,7 +7962,7 @@ impl Messages for En {
 		"None of your recent actions uses this App."
 	}
 	fn apps_actions_revoked(&self) -> &'static str {
-		"Nobody can start an action that a revoked App confirms. Pause the live ones in Create."
+		"Nobody can start an action that a revoked App confirms. In Create, pause the ones that were live."
 	}
 	fn apps_active_keys(&self, count: i64) -> String {
 		if count == 0 {

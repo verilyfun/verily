@@ -1922,7 +1922,7 @@ pub struct VerilyAppAction {
 	/// The App's server and Verily name the action by this.
 	pub action_key: String,
 	pub title: String,
-	/// Where the action stands by itself, whatever became of the App.
+	/// Where the action stands, as its page and its creator's list say it.
 	pub availability: ActionAvailability,
 	/// When it opens or opened, if it has a date for that.
 	pub opens_at_unix: Option<i64>,

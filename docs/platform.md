@@ -38,7 +38,8 @@ An App belongs to one creator account. Everything it does is attributed to
 that creator, including rewards it attaches to actions.
 
 **Revoking an App.** Its keys stop working at once. Its actions aren't paused:
-they stay listed, but nobody can start them or be confirmed, so pause them too.
+they leave the Do list, but their pages stay, and nobody can start them or be
+confirmed. Pause them too.
 
 **Webhook URL.** `https` on the standard port, a public host name or public IP
 literal, no credentials and no fragment. Names such as `localhost`, `.local`,

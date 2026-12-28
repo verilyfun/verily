@@ -309,6 +309,8 @@ where
 			let result = result.await;
 			// Whoever leaves and comes back sees what this changed, too.
 			let listed = client.invalidate_scope(&query_scope::<ListMyApps>());
+			// Whether people can start its actions depends on the App.
+			drop(client.invalidate_scope(&query_scope::<ListAppActions>()));
 			// A new credential doesn't wait for the list. Settle destructive edits
 			// before enabling controls.
 			if !matches!(result, Ok(Panel::Key(_) | Panel::Secret(_))) {
@@ -1075,13 +1077,13 @@ fn example(rows: QueryHandle<Vec<VerilyAppAction>, FnError>) -> Option<Element> 
 /// The newest action that the App itself can confirm someone for. One that
 /// nobody can do now is only better than none, and one that is over comes last.
 fn example_key(rows: &[VerilyAppAction]) -> Option<&str> {
-	use ActionAvailability::{Draft, NotYetOpen, Open, Paused};
+	use ActionAvailability::{AppUnavailable, Draft, NotYetOpen, Open, Paused};
 
 	rows.iter()
 		.filter(|row| row.mode == ConfirmationMode::Push)
 		.min_by_key(|row| match row.availability {
 			Open => 0,
-			Draft | NotYetOpen | Paused => 1,
+			Draft | NotYetOpen | Paused | AppUnavailable => 1,
 			_ => 2,
 		})
 		.map(|row| row.action_key.as_str())
@@ -2612,6 +2614,27 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn revoking_an_app_reads_again_where_its_actions_stand() {
+		let mut page = Managed::open(app(true), || Ok(Panel::Saved));
+		let walk = action("Walk", ActionAvailability::Open, ConfirmationMode::Push);
+		list_actions(&page.client, vec![walk]);
+		page.ui.pump();
+		// What the page reads by itself may be from before the App was revoked.
+		let outdated = |page: &Managed| {
+			let args = ListAppActions {
+				app_id: "first".into(),
+			};
+			let scope = query_scope::<ListAppActions>();
+			let listed = page.client.get_query_state(&scope, &args.into());
+			listed.unwrap().meta.is_invalidated
+		};
+		page.press("Revoke this App");
+		assert_eq!((page.shows("Live"), outdated(&page)), (1, false));
+		page.press("Revoke");
+		assert!(outdated(&page));
+	}
+
 	/// The old list doesn't have the new key, so they could make another.
 	#[test]
 	fn whoever_leaves_a_new_credential_does_not_come_back_to_the_old_list() {
@@ -3506,7 +3529,7 @@ mod tests {
 			),
 			(
 				action("Lost walk", AppUnavailable, Push),
-				"This action can't be started right now.",
+				"Its App can't confirm it",
 			),
 		];
 		let mut page = page_with(rows.iter().map(|(row, _)| row.clone()).collect(), true);
@@ -3556,10 +3579,11 @@ mod tests {
 
 	#[test]
 	fn the_actions_of_a_revoked_app_are_there_to_be_paused() {
-		let live = action("Walk", ActionAvailability::Open, ConfirmationMode::Push);
-		let page = page_with(vec![live], false);
-		let pause = "Nobody can start an action that a revoked App confirms. Pause the live ones in Create.";
-		for text in [ACTIONS, pause, "Walk", "Live"] {
+		let lost = ActionAvailability::AppUnavailable;
+		let walk = action("Walk", lost, ConfirmationMode::Push);
+		let page = page_with(vec![walk], false);
+		let pause = "Nobody can start an action that a revoked App confirms. In Create, pause the ones that were live.";
+		for text in [ACTIONS, pause, "Walk", "Its App can't confirm it"] {
 			assert_eq!(page.shows(text), 1, "{text}");
 		}
 		for text in [EXAMPLE, SHOW] {
@@ -3604,7 +3628,7 @@ EOF"#
 
 	#[test]
 	fn the_example_names_the_newest_action_that_its_server_can_confirm() {
-		use ActionAvailability::{Closed, Draft, Full, Held, Open, Paused};
+		use ActionAvailability::{AppUnavailable, Closed, Draft, Full, Held, Open, Paused};
 		use ConfirmationMode::{Pull, Push};
 
 		for (rows, named) in [
@@ -3627,6 +3651,13 @@ EOF"#
 					action("Draft", Draft, Push),
 				],
 				"paused",
+			),
+			(
+				vec![
+					action("Full", Full, Push),
+					action("Lost", AppUnavailable, Push),
+				],
+				"lost",
 			),
 			(
 				vec![action("Full", Full, Push), action("Closed", Closed, Push)],

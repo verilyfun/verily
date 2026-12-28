@@ -1955,9 +1955,9 @@
   "@appsActionsBody": {
     "description": "Explains the list of actions that an App confirms. The list is limited, so it never claims to be complete."
   },
-  "appsActionsRevoked": "Nobody can start an action that a revoked App confirms. Pause the live ones in Create.",
+  "appsActionsRevoked": "Nobody can start an action that a revoked App confirms. In Create, pause the ones that were live.",
   "@appsActionsRevoked": {
-    "description": "Explains the list of actions that a revoked App confirmed."
+    "description": "Explains the list of actions that a revoked App confirmed. Each says where it stands, and those that were live say hubStatusAppUnavailable."
   },
   "appsActionsEmpty": "None of your recent actions uses this App. Post one, tick “{proof}” as its proof and choose this App.",
   "@appsActionsEmpty": {
