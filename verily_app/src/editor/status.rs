@@ -2,7 +2,7 @@
 //! be saved: once it's published, the server keeps the details as they are.
 
 use leptoskit::native::{Live, Role};
-use leptoskit::prelude::{Element, Fragment, Get, RwSignal, Set, View};
+use leptoskit::prelude::{Element, Fragment, Get, GetUntracked, RwSignal, Set, View};
 use leptoskit::query::QueryClient;
 use leptoskit::reactive::{Executor, use_context};
 use leptoskit::rpc::client::query_scope;
@@ -89,6 +89,37 @@ async fn random_id() -> Option<String> {
 	#[cfg(not(all(feature = "native", target_arch = "wasm32")))]
 	let id = leptoskit_plugin_crypto::uuid_v4();
 	Some(id.ok()?.to_string())
+}
+
+/// Whether the app knows that the new form `key` was saved. The answer to its
+/// first save can get lost. The creator's list, or the draft itself, tells then,
+/// and the form holds that draft from here on, with what was typed since.
+pub(super) fn is_known_saved(store: &Store, client: &QueryClient, key: &str) -> bool {
+	let saved = format!("{key}.saved");
+	if store.held::<Option<String>>(&saved).flatten().is_some() {
+		return true;
+	}
+	let chosen = store.held::<RwSignal<Option<String>>>(&format!("{key}.new_id"));
+	let Some(id) = chosen.and_then(|id| id.try_get_untracked().flatten()) else {
+		return false;
+	};
+	let draft = GetDraft {
+		action_id: id.clone(),
+	};
+	let stored = client
+		.get_query_data(&query_scope::<ListMyActions>(), &ListMyActions {}.into())
+		.is_some_and(|rows| rows.iter().any(|row| row.id == id))
+		|| client
+			.get_query_data(&query_scope::<GetDraft>(), &draft.into())
+			.is_some();
+	if stored {
+		// Its own save made the first version, so that's what the form is based on.
+		store
+			.signal(&format!("{key}.revision"), || None)
+			.set(Some(1_i64));
+		store.signal(&saved, || None).set(Some(id));
+	}
+	stored
 }
 
 /// Reads the action and the creator's list again, here, on the hub, and on its
@@ -382,6 +413,16 @@ pub(super) mod tests {
 
 		/// Opens the action `id` the way its creator does, in the list.
 		pub fn open_from_list(&mut self, id: &str, status: DraftStatus) {
+			self.list(id, status);
+			self.navigation.navigate(Route::Create);
+			self.ui.pump();
+			self.press(if status.is_draft() { "Edit" } else { "Details" });
+			let editor = EditAction { action: id.into() };
+			assert_eq!(self.navigation.current(), editor.into());
+		}
+
+		/// The server's answer about the creator's list: only the action `id`.
+		fn list(&mut self, id: &str, status: DraftStatus) {
 			let row = DraftRow {
 				id: id.into(),
 				title: "Photograph the river".into(),
@@ -402,11 +443,7 @@ pub(super) mod tests {
 					vec![row],
 				);
 			});
-			self.navigation.navigate(Route::Create);
 			self.ui.pump();
-			self.press(if status.is_draft() { "Edit" } else { "Details" });
-			let editor = EditAction { action: id.into() };
-			assert_eq!(self.navigation.current(), editor.into());
 		}
 
 		/// Starts another action the way its creator does, under Create.
@@ -1040,6 +1077,51 @@ pub(super) mod tests {
 		screen.settle();
 		assert_eq!(sent::<SaveAction>().new_id, lost.new_id);
 		assert_eq!(screen.navigation.current(), river_editor());
+	}
+
+	/// The next action would be saved over it otherwise: the server takes a save
+	/// with the same id as another try of the first one.
+	#[test]
+	fn a_draft_whose_answer_got_lost_is_left_alone_once_the_app_knows_it() {
+		type Tell = fn(&mut Screen, &str);
+		let listed: Tell = |screen, id| screen.list(id, DraftStatus::Draft);
+		let read: Tell = |screen, id| {
+			screen.answer(DraftInput {
+				id: Some(id.into()),
+				..action(DraftStatus::Draft)
+			});
+		};
+		for tell in [listed, read] {
+			let mut screen = new_form();
+			let lost = lose_the_answer(&mut screen).new_id.unwrap();
+			screen.type_title("Film the river");
+			tell(&mut screen, &lost);
+
+			screen.post_an_action();
+			assert_eq!(screen.navigation.current(), Route::NewAction);
+			assert_eq!(screen.title(), "");
+			fill(&mut screen);
+			screen.type_title("Paint the bridge");
+			save_as(&mut screen, "bridge", 1);
+			screen.settle();
+			let next = sent::<SaveAction>();
+			assert_eq!(next.draft.id, None);
+			assert_ne!(next.new_id.unwrap(), lost);
+
+			// What was typed after the save is still there, on top of what it stored.
+			screen.open_from_list(&lost, DraftStatus::Draft);
+			assert_eq!(screen.title(), "Film the river");
+			screen.answer(DraftInput {
+				id: Some(lost.clone()),
+				..action(DraftStatus::Draft)
+			});
+			assert_eq!(screen.title(), "Film the river");
+			save_as(&mut screen, &lost, 2);
+			screen.settle();
+			let edit = sent::<SaveAction>();
+			assert_eq!((edit.draft.id, edit.draft.revision), (Some(lost), Some(1)));
+			assert_eq!((edit.new_id, screen.shows(SAVED)), (None, 1));
+		}
 	}
 
 	#[test]

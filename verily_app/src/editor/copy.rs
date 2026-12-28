@@ -1,10 +1,12 @@
 //! Starts a new action: a blank one, or one that says the same as another.
 
 use leptoskit::prelude::{Get, GetUntracked, Set};
+use leptoskit::query::QueryClient;
 use leptoskit::reactive::use_context;
 
+use super::status;
 use crate::routes::{CopyAction, Navigation, NewAction, Route};
-use crate::state::{Store, remember};
+use crate::state::{Session, remember};
 
 /// Counts the forms for blank actions.
 const BLANK: &str = "editor.new";
@@ -49,14 +51,14 @@ fn start(
 	forms: String,
 	page: Route,
 ) -> impl Fn() + Clone + Send + Sync + 'static {
-	let store = use_context::<Store>();
+	// The forms outlive the visit to a page that keeps its own values.
+	let session = use_context::<Session>().zip(use_context::<QueryClient>());
 	move || {
 		// Asked at the press: a list can stay on the screen for several actions.
-		if let Some(store) = &store {
+		if let Some((Session(store), client)) = &session {
 			let number = store.signal(&forms, || 0_u32);
 			let form = form(&forms, number.get_untracked());
-			let saved = store.signal(&format!("{form}.saved"), || None::<String>);
-			if saved.get_untracked().is_some() {
+			if status::is_known_saved(store, client, &form) {
 				number.set(number.get_untracked() + 1);
 			}
 		}

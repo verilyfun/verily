@@ -747,6 +747,38 @@ mod tests {
 		);
 	}
 
+	/// This page keeps its own values, apart from the forms for actions.
+	#[test]
+	fn the_first_action_for_an_app_leaves_the_saved_draft_alone() {
+		test_runtime::install();
+		let shared = crate::Shared::new();
+		let navigation = Navigation::new(Route::Apps);
+		let (session, page) = (shared.clone(), navigation.clone());
+		let mut ui = tester(move || {
+			session.provide();
+			let shown = crate::route(&session, &page);
+			if page.current() == Route::Apps {
+				let registered = remember("apps.create.once", || None::<Registered>);
+				if registered.get().is_none() {
+					registered.set(Some(Registered::Next {
+						app_id: "my-demo-id".into(),
+						name: "My Demo".into(),
+					}));
+				}
+			}
+			shown
+		});
+		let forms = shared.cache.lock().unwrap().state.clone();
+		let saved = forms.signal("editor.new.0.saved", || None::<String>);
+		saved.set(Some("river".into()));
+		ui.resize(390.0, 6000.0).unwrap();
+		ui.pump();
+		ui.tap(&button("Post an action")).unwrap();
+		ui.pump();
+		assert_eq!(navigation.current(), Route::NewAction);
+		assert!(ui.find(&Finder::text("New action")).is_ok());
+	}
+
 	#[test]
 	fn back_never_restores_credentials_or_accepts_a_late_response() {
 		test_runtime::install();

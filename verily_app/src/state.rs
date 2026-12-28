@@ -83,6 +83,18 @@ impl Store {
 		*value
 	}
 
+	/// What the signal under `key` holds, if there is one.
+	pub(crate) fn held<T>(&self, key: &str) -> Option<T>
+	where
+		T: Clone + Send + Sync + 'static,
+	{
+		let values = self.0.values.lock().unwrap_or_else(PoisonError::into_inner);
+		values
+			.get(key)?
+			.downcast_ref::<RwSignal<T>>()?
+			.try_get_untracked()
+	}
+
 	/// The keys of every signal that holds exactly `wanted` right now.
 	fn keys_holding<T>(&self, wanted: &T) -> Vec<String>
 	where
