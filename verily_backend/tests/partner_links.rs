@@ -3114,6 +3114,26 @@ async fn waiting(world: &World) -> (i64, i64) {
 	(all, wrote)
 }
 
+/// How many connections are inside a transaction, waiting or not. The one that
+/// asks doesn't count.
+async fn in_transaction(world: &World) -> i64 {
+	let rows = world
+		.db
+		.system("see who is inside a transaction")
+		.fetch(Statement::new(
+			"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND \
+			 backend_type = 'client backend' AND xact_start IS NOT NULL AND pid <> \
+			 pg_backend_pid()",
+			Vec::new(),
+		))
+		.await
+		.unwrap();
+	let [leptoskit_db::Value::Int(all)] = rows[0][..] else {
+		panic!("{rows:?}");
+	};
+	all
+}
+
 /// The most connections that wait for a row at the same time, until `done`.
 async fn most_waiting(world: &World, done: impl Future<Output = ()>) -> i64 {
 	let mut done = std::pin::pin!(done);
@@ -3469,7 +3489,9 @@ async fn postgres_a_confirmation_locks_its_action_before_it_writes() {
 	let answers = tokio::time::timeout(std::time::Duration::from_secs(60), both).await;
 	let (answer, _) = answers.expect("a request waits for its action for ever");
 	assert_eq!(answer.unwrap().status(), busy);
-	assert!(support::eventually(async || waiting(&world).await.0 == 0).await);
+	// When the first one ends, the second moves up and waits again. In between, it
+	// waits for nothing, and it would still pause the action if the row got free.
+	assert!(support::eventually(async || in_transaction(&world).await == 1).await);
 	other.rollback().await.unwrap();
 	let answer = read(send().await, StatusCode::ACCEPTED).await;
 	assert_eq!(answer["status"], "accepted");
