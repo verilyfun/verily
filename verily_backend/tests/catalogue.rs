@@ -1988,7 +1988,9 @@ async fn two_first_saves_make_one_draft(world: World) {
 		let titles = ["Find the oak", ["Find the oak", "Find the elm"][round % 2]];
 		let (left, right) = tokio::join!(save(titles[0], &id), save(titles[1], &id));
 		let (kept, winner) = match (left, right) {
-			(Ok(left), Ok(right)) if titles[0] == titles[1] => {
+			// The same words are never a conflict.
+			(left, right) if titles[0] == titles[1] => {
+				let (left, right) = (left.unwrap(), right.unwrap());
 				assert_eq!(left, right, "two drafts");
 				(left, titles[0])
 			}
