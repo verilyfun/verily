@@ -727,15 +727,22 @@ async fn cleaned_up(world: &World) -> usize {
 #[tokio::test]
 async fn a_refusal_can_be_appealed_for_a_week_and_its_proof_stays_as_long() {
 	let week = chrono::Duration::days(7);
+	let hour = chrono::Duration::hours(1);
 	let minute = chrono::Duration::minutes(1);
-	for (ago, open) in [(week - minute, true), (week, false)] {
+	for (ago, open, deleted) in [
+		(week - minute, true, 0),
+		(week, false, 0),
+		// An appeal that was sent just in time can be stored a little later.
+		(week + hour - minute, false, 0),
+		(week + hour, false, 1),
+	] {
 		let (world, ada, _, attempt) = refused_recording(ago).await;
 		let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
 		let until: chrono::DateTime<chrono::Utc> =
 			mine[0].appeal_until.as_deref().unwrap().parse().unwrap();
 		assert_eq!(until > chrono::Utc::now(), open);
 		assert_eq!(mine[0].appeal == AppealStatus::Available, open);
-		assert_eq!(cleaned_up(&world).await, usize::from(!open));
+		assert_eq!(cleaned_up(&world).await, deleted, "{ago}");
 		let sent = world
 			.call(
 				&ada.identity,
