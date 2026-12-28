@@ -45,6 +45,7 @@ use verily_api::RewardAmount;
 use verily_api::RewardEscrowMismatch;
 use verily_api::RewardEscrowStage;
 use verily_api::RewardEscrowView;
+use verily_api::RewardSupport;
 use verily_api::WinLimit;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
@@ -59,6 +60,7 @@ use verily_app::ops::GetAction;
 use verily_app::ops::GetDraft;
 use verily_app::ops::GetRewardEscrow;
 use verily_app::ops::GetRewardPool;
+use verily_app::ops::GetRewardSupport;
 use verily_app::ops::LinkPayoutWallet;
 use verily_app::ops::ListActionMap;
 use verily_app::ops::ListAvailableActions;
@@ -83,6 +85,9 @@ use verily_backend::schema::Attempt;
 use verily_backend::schema::Evidence;
 use verily_backend::schema::RewardPayoutRow;
 use verily_backend::schema::RewardPoolRow;
+use verily_rewards::Rewards;
+use verily_rewards::RunMode;
+use verily_shared::RewardCluster;
 
 /// The wallet a creator funds and ends an escrow with.
 const WALLET: [u8; 32] = [0x44; 32];
@@ -345,6 +350,77 @@ async fn a_draft_that_moved_on_still_confirms_its_escrow() {
 	};
 	assert!(world.call(&ada.identity, request).await.unwrap().is_live());
 	assert!(confirm().await.unwrap().funded);
+}
+
+/// Rewards on Solana, before anything has checked the network.
+fn unverified_rewards(run_mode: RunMode, network: &[(&str, &str)]) -> Rewards {
+	let arbiter = Address::from_bytes([4; 32]).to_string();
+	let mut settings = vec![
+		("VERILY_REWARD_ESCROW_MODE", "solana"),
+		("VERILY_REWARD_SOLANA_RPC_URL", "https://rpc.example.com"),
+		("VERILY_REWARD_ARBITER_ADDRESS", &arbiter),
+	];
+	settings.extend_from_slice(network);
+	let secrets = verily_rewards::config::secrets_from_pairs(settings);
+	Rewards::from_secrets(&secrets, run_mode).unwrap()
+}
+
+#[tokio::test]
+async fn a_creator_can_ask_what_rewards_are_like_before_writing_one() {
+	let devnet = [("VERILY_REWARD_CLUSTER", "devnet")];
+	let mainnet = [
+		("VERILY_REWARD_CLUSTER", "mainnet"),
+		("VERILY_REWARD_MAINNET_ENABLED", "true"),
+	];
+	// Only a test can put the pretend chain on mainnet.
+	let mut real = planted_rewards();
+	real.cluster = RewardCluster::Mainnet;
+
+	// A draft from when rewards worked, which each server below has too.
+	let before = world().await;
+	let ada = before.person("ada@example.com").await;
+	let draft = save_draft(rewarded_draft("Find the oak"));
+	let draft = before.call(&ada.identity, draft).await.unwrap();
+	for (rewards, support, answer) in [
+		(Rewards::closed().unwrap(), RewardSupport::Off, "off"),
+		(
+			unverified_rewards(RunMode::Production, &devnet),
+			RewardSupport::Off,
+			"off",
+		),
+		(
+			unverified_rewards(RunMode::Production, &mainnet),
+			RewardSupport::Off,
+			"off",
+		),
+		(planted_rewards(), RewardSupport::TestMoney, "test_money"),
+		(real, RewardSupport::RealMoney, "real_money"),
+	] {
+		let world = build_world(before.db.clone(), rewards);
+		let ada = world.person("ada@example.com").await;
+		let said = world
+			.call(&ada.identity, GetRewardSupport {})
+			.await
+			.unwrap();
+		assert_eq!(said, support);
+		// The whole answer is one word, so nothing technical is in it.
+		assert_eq!(serde_json::to_value(said).unwrap(), answer);
+		assert_unauthorized(world.call(&world.anonymous(), GetRewardSupport {}).await);
+
+		// What it says is what somebody who funds a reward here finds.
+		let fund = PrepareRewardFunding {
+			action_id: draft.id.clone(),
+			creator_wallet: Address::from_bytes(WALLET).to_string(),
+			revision: draft.revision,
+		};
+		match (support, world.call(&ada.identity, fund).await) {
+			(RewardSupport::Off, Err(leptoskit_rpc::Error::Retry(code))) => {
+				assert_eq!(code, "rewardsUnavailable");
+			}
+			(RewardSupport::TestMoney, Ok(_)) | (RewardSupport::RealMoney, _) => {}
+			(_, other) => panic!("{support:?}: {other:?}"),
+		}
+	}
 }
 
 #[tokio::test]

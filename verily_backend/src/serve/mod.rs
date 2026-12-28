@@ -180,6 +180,7 @@ pub use rewards_ops::end_mismatched_escrow;
 pub use rewards_ops::end_reward_early;
 pub use rewards_ops::get_reward_escrow;
 pub use rewards_ops::get_reward_pool;
+pub use rewards_ops::get_reward_support;
 pub use rewards_ops::prepare_reward_close;
 pub use rewards_ops::prepare_reward_funding;
 pub use templates::list_templates;
