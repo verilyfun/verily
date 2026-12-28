@@ -1455,6 +1455,7 @@ mod tests {
 	use std::sync::Arc;
 	use std::sync::Mutex;
 
+	use leptoskit::native::NativeKind;
 	use leptoskit::query::QueryClient;
 	use leptoskit::query::QueryFilter;
 	use leptoskit::reactive::Owner;
@@ -1805,6 +1806,12 @@ mod tests {
 
 	type Answer = fn() -> Result<Panel, FnError>;
 
+	/// The field called `name` that can be typed into. On a phone, an address
+	/// that is saved is a text area with the same name.
+	fn input(name: &str) -> Finder {
+		Finder::role(NativeKind::TextInput, name)
+	}
+
 	/// The App's page with a server that answers every change with `answer`.
 	/// Reading the list fails, as always in a unit test, until [`Self::list`].
 	struct Managed {
@@ -1868,13 +1875,17 @@ mod tests {
 		}
 
 		fn write(&mut self, field: &str, text: &str) {
-			let field = Finder::aria_role(AriaRole::TextBox, field);
-			self.ui.enter_text(&field, text).unwrap();
+			self.ui.enter_text(&input(field), text).unwrap();
 		}
 
 		fn written(&self, field: &str) -> String {
-			let field = Finder::aria_role(AriaRole::TextBox, field);
-			self.ui.find(&field).unwrap().props.value.clone().unwrap()
+			self.ui
+				.find(&input(field))
+				.unwrap()
+				.props
+				.value
+				.clone()
+				.unwrap()
 		}
 
 		/// Presses this button and agrees if it asks. The page then waits for
@@ -2216,7 +2227,7 @@ mod tests {
 	#[test]
 	fn a_refused_return_address_can_be_corrected_in_its_field() {
 		const WHY: &str = "Use an exact https address or your app's own scheme, such as com.example.app://verily. Wildcards, #fragments, plain http, and verily: addresses aren't allowed.";
-		let field = Finder::aria_role(AriaRole::TextBox, "Return address");
+		let field = input("Return address");
 		let mut page = Managed::open(hooked(), || {
 			Err(FnError::Invalid("invalidRedirectUri".into()))
 		});
@@ -2308,10 +2319,8 @@ mod tests {
 	fn the_webhook_fields_keep_still_while_their_change_is_asked_about_or_made() {
 		let mut page = Managed::ready(|| Err(FnError::Server("unknown".into())));
 		let fields = |page: &Managed| {
-			["App name", "Webhook address", "Return address"].map(|field| {
-				let field = Finder::aria_role(AriaRole::TextBox, field);
-				page.ui.find(&field).unwrap().props.enabled != Some(false)
-			})
+			["App name", "Webhook address", "Return address"]
+				.map(|field| page.ui.find(&input(field)).unwrap().props.enabled != Some(false))
 		};
 		assert_eq!(fields(&page), [true, true, true]);
 		page.press("Save changes");
