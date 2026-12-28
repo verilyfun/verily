@@ -28,6 +28,7 @@ use crate::proof_media::media_tag;
 use crate::proof_media::media_view;
 use crate::proof_media::mounted_page;
 use crate::state::Store;
+use crate::state::is_final;
 use crate::theme;
 
 // What was looked at belongs to this response, even if a later one returns the
@@ -54,6 +55,7 @@ fn private_proof() -> QueryScope<String, Answer, FnError> {
 				inspections: Store::default(),
 			})
 	})
+	.with_final_errors(is_final)
 	.with_gc_time(Duration::ZERO)
 }
 

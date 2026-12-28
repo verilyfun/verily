@@ -51,6 +51,7 @@ use crate::proof_media::media_tag;
 use crate::proof_media::media_view;
 use crate::proof_media::mounted_page;
 use crate::state::Store;
+use crate::state::is_final;
 use crate::state::mutation;
 use crate::state::query_scope;
 use crate::state::remember;
@@ -88,6 +89,7 @@ impl ReviewQueue {
 // Keep bearer links out of server-rendered HTML and persisted query snapshots.
 fn private_queue() -> QueryScope<(), ReviewQueue, FnError> {
 	QueryScope::new(|()| async { call(ListReviewQueue {}).await.map(ReviewQueue::new) })
+		.with_final_errors(is_final)
 		.with_gc_time(std::time::Duration::ZERO)
 }
 

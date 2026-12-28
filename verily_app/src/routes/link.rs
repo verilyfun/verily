@@ -28,6 +28,7 @@ use crate::ops::DescribeAppLink;
 use crate::partner_return;
 use crate::routes::Navigation;
 use crate::routes::Route;
+use crate::state::is_final;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
@@ -222,7 +223,8 @@ fn consent(
 	let details = remember("link.details", || {
 		use_query_in(
 			client.clone(),
-			QueryScope::new(|args: Args<DescribeAppLink>| call(args.into_inner())),
+			QueryScope::new(|args: Args<DescribeAppLink>| call(args.into_inner()))
+				.with_final_errors(is_final),
 			move || Args::new(request.clone()),
 			QueryObserverOptions::default(),
 		)

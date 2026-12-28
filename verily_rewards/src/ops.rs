@@ -80,7 +80,7 @@ pub fn into_rpc(error: RewardsError) -> rpc::Error {
 		RewardsError::Conflict(code) => rpc::Error::conflict(code),
 		RewardsError::Contended => rpc::Error::Contended,
 		RewardsError::Unavailable => rpc::Error::retry("rewardsUnavailable"),
-		RewardsError::Store => rpc::Error::server("something went wrong"),
+		RewardsError::Store => rpc::Error::server("something went wrong; try again"),
 	}
 }
 

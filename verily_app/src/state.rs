@@ -194,14 +194,15 @@ where
 	remember(key, || use_mutation_in(client, scope)).get()
 }
 
-/// What the server says about a failure that can be over a moment later: Verily's
-/// own word for a part that is missing, and LeptosKit's for a database that
-/// didn't answer or that was too busy.
-const PASSING: [&str; 3] = [
-	"backendUnavailable",
-	"something went wrong; try again",
-	"the server was too busy to finish this; try again",
-];
+/// Whether asking again can't change what the server says. A question that isn't
+/// built with [`query_scope`] takes this as its `with_final_errors`.
+pub(crate) fn is_final(error: &FnError) -> bool {
+	match error {
+		FnError::Server(said) => !verily_api::can_pass(said),
+		FnError::Refused { .. } | FnError::Invalid(_) => true,
+		FnError::Network(_) | FnError::Decode(_) | FnError::Other(_) => false,
+	}
+}
 
 /// How the app asks the server for `Q`. Use this one and not LeptosKit's, which
 /// takes every error the server names for its last word. Nobody should have to
@@ -216,11 +217,7 @@ where
 	Q: Operation,
 	Q::Output: Clone,
 {
-	leptoskit::rpc::client::query_scope::<Q>().with_final_errors(|error| match error {
-		FnError::Server(said) => !PASSING.contains(&said.as_str()),
-		FnError::Refused { .. } | FnError::Invalid(_) => true,
-		FnError::Network(_) | FnError::Decode(_) | FnError::Other(_) => false,
-	})
+	leptoskit::rpc::client::query_scope::<Q>().with_final_errors(is_final)
 }
 
 /// Reads what `args` asks for, as [`query_scope`] does.
