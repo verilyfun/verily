@@ -2808,6 +2808,40 @@ async fn more_appeals_than_one_answer_lists(world: &World) {
 	// An older app doesn't know that there can be more.
 	let older: ListReviewAppeals = serde_json::from_value(serde_json::json!({})).unwrap();
 	assert_eq!(older.after, None);
+
+	// The person behind the one that the page follows can be gone, too.
+	let closure = NewAccountClosureRow {
+		account_id: ada.account(),
+	};
+	closure.insert(&db).await.unwrap();
+	let ids = |items: Vec<AppealItem>| items.into_iter().map(|item| item.id).collect::<Vec<_>>();
+	let newest = [case.id.clone()];
+	assert_eq!(ids(list(&case.creator, Some(last[0])).await), newest);
+
+	// The newest one is on somebody else's action now, and the others aren't.
+	// Whoever decides it can't tell from the answer that the others exist.
+	let other = world.person("other@example.com").await;
+	let mut theirs = ActionRow::query()
+		.filter(|row| row.id.ne(case.action.id))
+		.order_by(|row| row.id.asc())
+		.first(&db)
+		.await
+		.unwrap()
+		.unwrap();
+	theirs.creator_id = other.account().uuid();
+	theirs.save(&db).await.unwrap();
+	Attempt::update()
+		.filter(|row| row.participant_id.eq(case.participant.account()))
+		.set(|row| row.action_id, theirs.id)
+		.run(&db)
+		.await
+		.unwrap();
+	assert_eq!(ids(list(&other, None).await), newest);
+	assert_eq!(ids(list(&case.reviewer, Some(last[0])).await), newest);
+	let unknown = Uuid::now_v7().to_string();
+	for after in [last[0], &unknown] {
+		assert!(list(&other, Some(after)).await.is_empty(), "{after}");
+	}
 }
 
 #[tokio::test]

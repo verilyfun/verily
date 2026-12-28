@@ -186,11 +186,20 @@ async fn reviewable_appeals(
 			"p.id = $2".to_owned()
 		}
 		Which::Open(None) => OPEN.to_owned(),
-		// The one before may have been decided since, but its row stays.
+		// The one before may have been decided since, or its participant may have
+		// closed their account, but its row stays. It has to be on an action
+		// whose appeals this account decides. Otherwise the answer would tell
+		// whether an appeal of somebody else exists.
 		Which::Open(Some(before)) => {
 			args.push(Value::Uuid(before.uuid()));
 			format!(
-				"{OPEN} AND (p.created_at, p.id) > (SELECT created_at, id FROM appeals WHERE id = $2)"
+				"{OPEN} AND (p.created_at, p.id) > (
+					SELECT before.created_at, before.id FROM appeals before
+					JOIN attempts tried ON tried.id = before.attempt_id
+					JOIN actions about ON about.id = tried.action_id
+					WHERE before.id = $2
+					AND ((about.creator_id = $1 AND about.status <> 'private')
+						OR EXISTS (SELECT 1 FROM reviewers WHERE account_id = $1)))"
 			)
 		}
 	};

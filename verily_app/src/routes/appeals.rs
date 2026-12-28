@@ -17,6 +17,7 @@ use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
 use leptoskit::query::MutationScope;
 use leptoskit::query::QueryClient;
+use leptoskit::query::QueryFilter;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::mutation_scope;
 use leptoskit::rpc::client::query_scope;
@@ -45,6 +46,7 @@ use crate::routes::Route;
 use crate::safety::SafetyDecisions;
 use crate::state::mutation;
 use crate::state::remember;
+use crate::state::use_visit_query;
 use crate::theme;
 use crate::theme::Role;
 
@@ -59,13 +61,10 @@ fn listed_after() -> RwSignal<Option<String>> {
 	remember("appeals.after", || None)
 }
 
-/// Whether the list after `after`, as it was last read, still has this appeal.
-fn waits(client: &QueryClient, after: Option<String>, appeal_id: &str) -> bool {
+/// Whether `list`, as it was last read, still has this appeal.
+fn waits(client: &QueryClient, list: ListReviewAppeals, appeal_id: &str) -> bool {
 	client
-		.get_query_data(
-			&query_scope::<ListReviewAppeals>(),
-			&ListReviewAppeals { after }.into(),
-		)
+		.get_query_data(&query_scope::<ListReviewAppeals>(), &list.into())
 		.is_none_or(|rows| rows.iter().any(|row| row.id == appeal_id))
 }
 
@@ -74,7 +73,7 @@ fn waits(client: &QueryClient, after: Option<String>, appeal_id: &str) -> bool {
 /// any, or before the server said so, there is nothing to show.
 pub(crate) fn waiting_card(navigation: &Navigation) -> Option<Element> {
 	let l10n = use_l10n();
-	let waiting = use_rpc_query(|| CountWaitingAppeals {}).data()?;
+	let waiting = use_visit_query(CountWaitingAppeals {}).data()?;
 	let navigation = navigation.clone();
 	(waiting > 0).then(|| {
 		chrome::RoleCard(
@@ -228,9 +227,12 @@ fn review_card(
 	let proof = use_appealed(&item.id);
 	let feedback = remember(&format!("appeal.{}.feedback", item.id), String::new);
 	let decided_first = decided_first(APPEALS);
-	// Taken here, because an answer comes when no screen is being drawn, and the
-	// signal can't be found then.
+	// Both taken here, because an answer comes when no screen is being drawn, and
+	// the signals can't be found then.
 	let after = listed_after();
+	// The list that had it when they decided. They can look at the next ones
+	// before the answer comes.
+	let decided_in = remember(&format!("appeal.{}.list", item.id), || None);
 	let resolve = mutation(
 		&format!("appeal.{}.decision", item.id),
 		resolve
@@ -260,8 +262,16 @@ fn review_card(
 				}
 				// Read again, the list turns Accept off where it can tell.
 				read_again(&args.client).await;
-				let after = after.get_untracked();
-				if !waits(&args.client, after, &args.variables.appeal_id) {
+				let list = ListReviewAppeals {
+					after: decided_in.get_untracked(),
+				};
+				if list.after != after.get_untracked() {
+					// Out of sight, so nothing has read it again.
+					let list = list.clone().into();
+					let list = QueryFilter::key(&query_scope::<ListReviewAppeals>(), &list);
+					args.client.refetch_queries(list).await;
+				}
+				if !waits(&args.client, list, &args.variables.appeal_id) {
 					feedback.set(String::new());
 					decided_first.set(true);
 				}
@@ -287,6 +297,7 @@ fn review_card(
 			.disabled(sent.is_some() || !answered || !seen || (overturn && item.accept_blocked))
 			.on_press(move || {
 				if !resolve.is_pending() {
+					decided_in.set(after.get_untracked());
 					resolve.mutate(ResolveAppeal {
 						appeal_id: appeal_id.clone(),
 						overturn,
@@ -445,8 +456,8 @@ fn MyAppealCard(item: AppealItem) -> Element {
 
 #[cfg(test)]
 mod tests {
-	use std::sync::Arc;
 	use std::sync::atomic::{AtomicBool, Ordering};
+	use std::sync::{Arc, Mutex};
 
 	use super::*;
 	use leptoskit::query::use_query_client;
@@ -745,20 +756,35 @@ mod tests {
 		code: &'static str,
 		left: Vec<AppealItem>,
 	) -> WidgetTester {
+		refused_on(after, after, code, left).0
+	}
+
+	/// The same, but they looked at the list after `then` before the answer came.
+	fn refused_on(
+		after: Option<&'static str>,
+		then: Option<&'static str>,
+		code: &'static str,
+		left: Vec<AppealItem>,
+	) -> (WidgetTester, QueryClient, RwSignal<Option<String>>) {
 		crate::test_runtime::set_clock(0);
-		let mut listed = false;
+		let known = Arc::new(Mutex::new(None));
+		let seen = known.clone();
 		let mut ui = tester(move || {
 			let client = use_query_client();
 			let on_page = listed_after();
-			if !std::mem::replace(&mut listed, true) {
+			if seen.lock().unwrap().is_none() {
+				*seen.lock().unwrap() = Some((client.clone(), on_page));
 				crate::appeal_proof::answer_without_recordings(&client, "bridge");
-				list_after(&client, None, vec![appeal("oak")]);
+				for other in [None, Some("gate")] {
+					list_after(&client, other, vec![appeal("oak")]);
+				}
 				list_after(&client, after, vec![appeal("bridge")]);
 				on_page.set(after.map(str::to_owned));
 			}
 			let left = left.clone();
 			let server = MutationScope::new(move |_: ResolveAppeal| {
 				list_after(&client, after, left.clone());
+				on_page.set(then.map(str::to_owned));
 				let refusal = FnError::Server(code.into());
 				std::future::ready(Err::<AppealItem, _>(refusal))
 			});
@@ -780,7 +806,8 @@ mod tests {
 		// No answer comes to reading the list again, which gives up after a while.
 		crate::test_runtime::advance(Duration::from_mins(1));
 		ui.pump();
-		ui
+		let (client, on_page) = known.lock().unwrap().clone().unwrap();
+		(ui, client, on_page)
 	}
 
 	/// Its card is gone, and with it everything that the card could say.
@@ -803,6 +830,33 @@ mod tests {
 			let said = Finder::aria_role(AriaRole::Alert, CANNOT_ACCEPT);
 			assert_eq!(ui.find_all(&said).len(), 1, "{after:?}: {}", ui.tree());
 			assert!(ui.find_all(&Finder::text(DECIDED)).is_empty(), "{after:?}");
+		}
+	}
+
+	/// The list that they look at by then never had it, either.
+	#[test]
+	fn a_refusal_is_about_the_list_that_they_decided_in() {
+		for (after, then) in [(None, Some("gate")), (Some("gate"), None)] {
+			let bridge = Finder::text("Visit the bridge");
+			let decided = Finder::aria_role(AriaRole::Alert, DECIDED);
+			let (mut ui, client, on_page) =
+				refused_on(after, then, "reviewClosed", vec![appeal("bridge")]);
+			assert_eq!(ui.find_all(&Finder::text("Visit the oak")).len(), 1);
+			assert!(ui.find_all(&decided).is_empty(), "{after:?}: {}", ui.tree());
+			let list = ListReviewAppeals {
+				after: after.map(str::to_owned),
+			};
+			let list = client.get_query_state(&query_scope::<ListReviewAppeals>(), &list.into());
+			assert!(list.unwrap().error.is_some(), "it was asked for again");
+			// The answer waits where they left it.
+			on_page.set(after.map(str::to_owned));
+			ui.pump();
+			assert_eq!(ui.find_all(&bridge).len(), 1, "{after:?}");
+			let said = Finder::aria_role(AriaRole::Alert, CANNOT_ACCEPT);
+			assert_eq!(ui.find_all(&said).len(), 1, "{after:?}: {}", ui.tree());
+
+			let (ui, ..) = refused_on(after, then, "alreadyResolved", Vec::new());
+			assert_eq!(ui.find_all(&decided).len(), 1, "{after:?}: {}", ui.tree());
 		}
 	}
 

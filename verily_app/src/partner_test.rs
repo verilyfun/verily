@@ -291,8 +291,9 @@ where
 	(server, asked)
 }
 
-/// Checks that a page asks once when `known` is out of date and can't be read
-/// again, however often it's drawn. `answers` is what else the page needs.
+/// Checks that a page asks once per visit when `known` is out of date and can't
+/// be read again, however often it's drawn. `answers` is what else the page
+/// needs.
 pub(crate) fn assert_asks_once<Q>(
 	route: Route,
 	answers: fn(&QueryClient),
@@ -315,7 +316,16 @@ pub(crate) fn assert_asks_once<Q>(
 		page.ui.pump();
 	}
 	// One read, which the query itself tries three times more.
-	assert_eq!(asked.load(Ordering::SeqCst), 4, "{:?}", page.route);
+	assert_eq!(asked.swap(0, Ordering::SeqCst), 4, "{:?}", page.route);
+
+	page.leave();
+	page.enter();
+	for _ in 0..5 {
+		advance(Duration::from_secs(5));
+		page.ui.pump();
+	}
+	let again = asked.load(Ordering::SeqCst);
+	assert_eq!(again, 4, "{:?} on the next visit", page.route);
 }
 
 /// Checks a page of two rows that each offer `choices`, whichever is pressed:
