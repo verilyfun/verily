@@ -35,7 +35,8 @@ To pay a reward you also need:
 **Rewards are still being tested** on Solana devnet, a test network whose USDC
 and SOL have no value. Nobody has yet funded a reward, been paid, or taken money
 back with a real wallet. Rewards are also off on a Verily server until the
-people who run it turn them on.
+people who run it turn them on. The form's **Reward** section says which of the
+two you have, before you enter an amount.
 
 ## 1. Choose what to ask for
 
@@ -245,7 +246,8 @@ In the example:
 ## 6. Set the reward
 
 Under **Reward**, enter an amount in **Per completion (USDC)**. The other
-fields appear, and the form shows the total as **You lock … in escrow**.
+fields appear, and the form shows the total as **You lock … in escrow**. If there
+is no such field, rewards are off on this server.
 
 | Field                                         | What it means                                                        | Limits                                           |
 | --------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------ |
@@ -292,8 +294,11 @@ Do these in order. Each step needs the one before it.
    only the reward. People are owed what the action said when you locked the
    money, so to change anything after that you need a new action.
 3. **Select Fund reward** in the Android app and approve the transaction in
-   your wallet. Verily then reads the escrow on Solana itself, which can take a
-   minute or two. When you see **Your reward is in escrow**, it's funded.
+   your wallet. If you wrote the draft on a computer, scan the code under
+   **Reward** with that phone. If its browser opens, select **Open the Verily
+   app** there. Verily then reads the escrow on Solana itself, which can take a
+   minute or two. When you see **Your reward is in escrow**, it's funded. The page
+   on your computer says so too.
 4. **Select Publish.** Funding doesn't do this for you. Verily asks first,
    because everyone will be able to see the action and its details can't change
    after that. Check the title, and check that it says "It goes live with its
@@ -369,7 +374,7 @@ what was sent, then do what the form's message needs:
 | "This draft was changed somewhere else, so no money was sent."                            | Read the newer version. If it's right, fund it.                                                                             |
 | "There's an escrow, but it doesn't match this reward, so we can't use it."                | Get the money back first, as described below. Then you can change the draft and fund it again.                              |
 | "The wallet request didn't finish. Try again."                                            | Select **Fund reward** again with the same wallet.                                                                          |
-| "Rewards aren't available on this server yet."                                            | Nobody has turned rewards on for this server. You can't fund one here, but you can post the action without a reward.        |
+| "Rewards aren't available on this server yet."                                            | Nobody has turned rewards on for this server. To post the action without one, clear the amount and select **Save draft**.   |
 
 **If you decline, the draft stays fixed for about five minutes.** Until then, a
 request that your wallet already has could still lock the money. Keep the page

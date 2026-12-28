@@ -833,6 +833,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	} else if status.get().is_draft() {
 		let checking = funding.is_checking();
 		let mismatched = funding.is_mismatched();
+		let off = funding.is_off();
 		let save_off = schedule.locked() || pin.locating();
 		let on_save = move || {
 			if save.is_pending() {
@@ -879,6 +880,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					notice.set_while(l10n.editor_reward_waiting(), move || {
 						(ended_unfunded() || closed_unfunded()) && schedule.locked()
 					});
+				}
+				_ if off && unfunded() => {
+					notice.set_while(l10n.editor_reward_unavailable(), unfunded);
 				}
 				_ if ended_unfunded() => {
 					notice.set_while(l10n.editor_reward_end_passed(), ended_unfunded);
@@ -1180,16 +1184,23 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 													))
 													.child(sketches::coin(32.0, 219)),
 											)
-											.with(problems.field(
-												Spot::Amount,
-												reward.get(),
-												schedule.locked(),
-												move |next| reward.set(next.to_owned()),
-											))
+											.with(funding.unavailable(&reward.get()))
+											.with(funding.asks_for(&reward.get()).then(|| {
+												problems.field(
+													Spot::Amount,
+													reward.get(),
+													schedule.locked(),
+													move |next| reward.set(next.to_owned()),
+												)
+											}))
 											.with((!reward.get().trim().is_empty()).then(|| {
 												schedule.reward(&reward.get(), notice, problems)
 											}))
-											.with(chrome::Body(l10n.editor_reward_help()))
+											.with(
+												funding
+													.asks_for(&reward.get())
+													.then(|| funding.about()),
+											)
 											.with(
 												match schedule.funding.get() {
 													DraftFunding::Ended => {
@@ -1206,6 +1217,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 													_ if reward.get().trim().is_empty()
 														|| asked_or_published()
 														|| outdated.get()
+														|| funding.is_off()
 														|| can_fund() =>
 													{
 														None

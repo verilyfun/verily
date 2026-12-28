@@ -3843,10 +3843,18 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Stop the action then`
 	fn editor_reward_stop(&self) -> &'static str;
+	/// Under editorRewardHelp on a server whose rewards run on the test network. It stays there until the reward is funded.
+	///
+	/// `Rewards here use Solana's test network, so this USDC has no value.`
+	fn editor_reward_test_money(&self) -> &'static str;
 	/// Toggle that adds an escrowed reward.
 	///
 	/// `Pay people who do it`
 	fn editor_reward_toggle(&self) -> &'static str;
+	/// Above the amount of a reward that nobody can fund on this server, and by the Publish button that was pressed anyway. Without an amount, fundingUnavailable says it.
+	///
+	/// `Rewards aren't available on this server yet. To publish this action without one, clear the amount and save.`
+	fn editor_reward_unavailable(&self) -> &'static str;
 	/// Under editorRewardEndsLabel, while both editorRewardUnpaidCount and editorRewardUnpaidDate apply. Don't promise that every payout is made: completions that earn nothing count towards the most completions too.
 	///
 	/// `Once payouts run out or end, people can still do this, but they won't be paid.`
@@ -4203,6 +4211,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Check the escrow again`
 	fn funding_check_again(&self) -> &'static str;
+	/// Read out for the QR code under fundingNeedsAndroid.
+	///
+	/// `Code that opens this draft on your phone`
+	fn funding_code(&self) -> &'static str;
 	/// Shown when funding is refused because a newer version of the draft is stored. The wallet signed nothing.
 	///
 	/// `This draft was changed somewhere else, so no money was sent.`
@@ -4223,7 +4235,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `That escrow is closed, and anything left in it went back to the wallet that funded it. You can change this draft again.`
 	fn funding_mismatch_gone(&self) -> &'static str;
-	/// Shown on platforms that cannot sign the funding transaction.
+	/// Shown on platforms that cannot sign the funding transaction, as soon as a reward has an amount. A code or the button approveOpenApp can follow.
 	///
 	/// `To fund this reward, open the draft in Verily on an Android phone that has a Solana wallet app.`
 	fn funding_needs_android(&self) -> &'static str;
@@ -4235,7 +4247,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `We can't see the escrow yet. If you approved it in your wallet, check again in a moment; there's no need to approve it twice.`
 	fn funding_sent_not_visible(&self) -> &'static str;
-	/// Shown when the server has no real escrow.
+	/// Shown when the server has no real escrow: in place of the fields for a new reward, or under the amount when saving is refused.
 	///
 	/// `Rewards aren't available on this server yet.`
 	fn funding_unavailable(&self) -> &'static str;
@@ -6315,7 +6327,7 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Have an account?`
 	fn sign_in_have_account_prompt(&self) -> &'static str;
-	/// Above the sign-in form in a phone's browser, when the page is an action or a request. The button approveOpenApp is under it.
+	/// Above the sign-in form in a phone's browser, when the page is an action, a draft or a request. The button approveOpenApp is under it.
 	///
 	/// `Have the Verily app on this phone? Open this page there.`
 	fn sign_in_have_app(&self) -> &'static str;
@@ -10002,8 +10014,14 @@ impl Messages for En {
 	fn editor_reward_stop(&self) -> &'static str {
 		"Stop the action then"
 	}
+	fn editor_reward_test_money(&self) -> &'static str {
+		"Rewards here use Solana's test network, so this USDC has no value."
+	}
 	fn editor_reward_toggle(&self) -> &'static str {
 		"Pay people who do it"
+	}
+	fn editor_reward_unavailable(&self) -> &'static str {
+		"Rewards aren't available on this server yet. To publish this action without one, clear the amount and save."
 	}
 	fn editor_reward_unpaid(&self) -> &'static str {
 		"Once payouts run out or end, people can still do this, but they won't be paid."
@@ -10291,6 +10309,9 @@ impl Messages for En {
 	}
 	fn funding_check_again(&self) -> &'static str {
 		"Check the escrow again"
+	}
+	fn funding_code(&self) -> &'static str {
+		"Code that opens this draft on your phone"
 	}
 	fn funding_draft_changed(&self) -> &'static str {
 		"This draft was changed somewhere else, so no money was sent."

@@ -721,6 +721,7 @@ mod session_tests {
 		crate::test_runtime::install();
 		for target in [
 			"actions/act_123",
+			"actions/act_123/edit",
 			"r/req_99",
 			"approve/6f9619ff-8b86-4d01-b42d-00cf4fc964ff",
 			"link?app=demo&redirect_uri=demo://cb&state=opaque",

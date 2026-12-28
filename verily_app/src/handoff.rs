@@ -1,5 +1,6 @@
 //! The way to the Verily app on a phone, for what no other build can do:
-//! capture proof live, and confirm what an agent prepared.
+//! capture proof live, confirm what an agent prepared, and open the wallet that
+//! funds a reward.
 
 #[cfg(not(test))]
 use leptoskit::auth::client::go_to;
@@ -20,6 +21,7 @@ use crate::ops::ListMyAttempts;
 #[cfg(test)]
 use crate::partner_test::go_to;
 use crate::routes::Action;
+use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::routes::approve::request::page_origin;
@@ -62,6 +64,41 @@ fn device() -> Device {
 /// Whether proof can be captured here.
 pub(crate) fn captures() -> bool {
 	device() == Device::Phone
+}
+
+/// Whether Verily can open a wallet here. Only the Android app can.
+pub(crate) fn opens_wallet() -> bool {
+	#[cfg(test)]
+	{
+		captures() && !is_iphone()
+	}
+	#[cfg(not(test))]
+	{
+		crate::wallet::mobile_link_supported()
+	}
+}
+
+/// Whether this browser is an iPhone's.
+fn is_iphone() -> bool {
+	#[cfg(test)]
+	{
+		tests::IPHONE.get()
+	}
+	#[cfg(all(not(test), target_arch = "wasm32", feature = "web"))]
+	{
+		use wasm_bindgen::prelude::wasm_bindgen;
+
+		#[wasm_bindgen]
+		extern "C" {
+			#[wasm_bindgen(thread_local_v2, js_namespace = navigator, js_name = userAgent)]
+			static USER_AGENT: String;
+		}
+		USER_AGENT.with(|agent| agent.contains("iPhone"))
+	}
+	#[cfg(not(any(test, all(target_arch = "wasm32", feature = "web"))))]
+	{
+		false
+	}
 }
 
 /// What takes the place of Start where the proof can't be captured. An App
@@ -159,6 +196,31 @@ fn live_proof(route: &Route, origin: Option<&str>) -> Element {
 	}
 }
 
+/// The way from a browser to the draft `action_id` on an Android phone: a button
+/// in that phone's own browser, and a code on a computer. An iPhone's app can't
+/// open a wallet either, so its browser leads nowhere.
+pub(crate) fn way_to_wallet(action_id: &str) -> Option<Element> {
+	if device() != Device::Browser || is_iphone() {
+		return None;
+	}
+	let l10n = use_l10n();
+	let draft = Route::EditAction(EditAction {
+		action: action_id.to_owned(),
+	});
+	let address = page_origin().map(|origin| format!("{origin}{}", draft.href()));
+	Some(
+		View()
+			.class("w-full")
+			.child(View().class("sm:hidden").child(chrome::Quiet(
+				l10n.approve_open_app(),
+				follow(app_link(&draft)),
+				false,
+				935,
+			)))
+			.children(scan(address, l10n.funding_code()).map(|code| code.class("max-sm:hidden"))),
+	)
+}
+
 /// Opens `route` in the installed app. Both phone apps take these links.
 fn app_link(route: &Route) -> String {
 	// The href starts with the second slash.
@@ -208,7 +270,7 @@ pub(crate) fn scan(address: Option<String>, label: &str) -> Option<Element> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::on;
+pub(crate) use tests::{on, on_iphone};
 
 #[cfg(test)]
 mod tests {
@@ -223,14 +285,23 @@ mod tests {
 
 	thread_local! {
 		pub(super) static DEVICE: Cell<Device> = const { Cell::new(Device::Phone) };
+		pub(super) static IPHONE: Cell<bool> = const { Cell::new(false) };
 	}
 
 	/// Puts this thread's screens on `device` until the guard goes. The rest of
-	/// the app's tests are on a phone, where every screen does all it can.
+	/// the app's tests are on an Android phone, where every screen does all it
+	/// can.
 	#[must_use]
 	pub(crate) fn on(device: Device) -> On {
 		DEVICE.set(device);
 		On
+	}
+
+	/// Like [`on`], for the app or the browser of an iPhone.
+	#[must_use]
+	pub(crate) fn on_iphone(device: Device) -> On {
+		IPHONE.set(true);
+		on(device)
 	}
 
 	pub(crate) struct On;
@@ -238,6 +309,7 @@ mod tests {
 	impl Drop for On {
 		fn drop(&mut self) {
 			DEVICE.set(Device::Phone);
+			IPHONE.set(false);
 		}
 	}
 
@@ -291,8 +363,12 @@ mod tests {
 		let request = Route::VerifyRequest(VerifyRequest {
 			request: "req_99".into(),
 		});
+		let draft = Route::EditAction(EditAction {
+			action: "river-0123".into(),
+		});
 		for (route, link) in [
 			(action(), "verily://actions/river-0123"),
+			(draft, "verily://actions/river-0123/edit"),
 			(request, "verily://r/req_99"),
 		] {
 			assert_eq!(app_link(&route), link);

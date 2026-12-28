@@ -76,6 +76,12 @@ fn destination(url: &str) -> Option<Route> {
 		return partner(query);
 	}
 	let (page, id) = target.split_once('/')?;
+	// A creator funds on the phone what they wrote on a computer. The editor
+	// only opens: it saves, funds and publishes nothing by itself.
+	let (id, edits) = match id.strip_suffix("/edit") {
+		Some(id) if page == "actions" => (id, true),
+		_ => (id, false),
+	};
 	if !(1..=128).contains(&id.len())
 		|| !id
 			.bytes()
@@ -84,6 +90,9 @@ fn destination(url: &str) -> Option<Route> {
 		return None;
 	}
 	match page {
+		"actions" if id != "new" && edits => {
+			Some(Route::EditAction(crate::EditAction { action: id.into() }))
+		}
 		"actions" if id != "new" => Some(Route::Action(crate::Action { action: id.into() })),
 		"r" => Some(Route::VerifyRequest(crate::VerifyRequest {
 			request: id.into(),
@@ -128,6 +137,7 @@ mod tests {
 		for target in [
 			"actions/act_123",
 			"actions/hill-walk-0123abcd",
+			"actions/hill-walk-0123abcd/edit",
 			"r/req_99",
 			"approve/6f9619ff-8b86-4d01-b42d-00cf4fc964ff",
 			"link?app=demo&redirect_uri=demo%3A%2F%2Fcb%3Fx%3Da%252Fb%26y%3D2&state=a%2Bb+c",
@@ -153,8 +163,18 @@ mod tests {
 			"https://verily.fun//actions/one",
 			"verily:///r/one",
 			"verily://actions/new",
-			"verily://actions/one/edit",
+			"verily://actions/new/edit",
+			"verily://actions/one/copy",
+			"verily://actions/one/edit/",
+			"verily://actions/one/edit/edit",
+			"verily://actions/one/edit?publish=1",
+			"verily://actions/one/edit#fund",
+			"verily://actions//edit",
+			"verily://actions/edit/",
 			"verily://actions/../r/one",
+			"verily://actions/../edit",
+			"verily://actions/a%2Fb/edit",
+			"verily://r/one/edit",
 			"verily://actions/a%2Fb",
 			"verily://r/%2e%2e",
 			"verily://r/",
