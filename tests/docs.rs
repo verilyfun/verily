@@ -923,10 +923,15 @@ fn deploy_workflow_runs_on_main_with_release_evidence_and_trusted_validation() {
 		"deploy.yml must follow the release workflow's completed tag-push run"
 	);
 	assert!(
+		deploy_yml.contains("release:") && deploy_yml.contains("types: [published]"),
+		"deploy.yml must dispatch on published GitHub releases"
+	);
+	assert!(
 		deploy_yml.contains("workflow_dispatch:")
 			&& deploy_yml.contains("release_tag:")
+			&& deploy_yml.contains("release_sha:")
 			&& !deploy_yml.contains("pull_request"),
-		"deploy.yml must offer a stable-tag main-only dispatch path and no pull_request path"
+		"deploy.yml must offer a stable tag-and-SHA main-only dispatch path and no pull_request path"
 	);
 	assert!(
 		!deploy_yml.contains("github.ref_name") && !deploy_yml.contains("${{ github.ref }}"),
@@ -949,15 +954,36 @@ fn deploy_workflow_runs_on_main_with_release_evidence_and_trusted_validation() {
 		"both deploy jobs must run only on main"
 	);
 	assert!(
+		deploy_yml.contains("permissions: {}")
+			&& deploy_yml.contains("group: ${{")
+			&& deploy_yml.contains("'deploy-production'")
+			&& deploy_yml.contains("cancel-in-progress: false"),
+		"deploy.yml must default-deny permissions and serialize deployment runs"
+	);
+	assert!(
 		!deploy_yml.contains("actions/cache")
 			&& !deploy_yml.contains("upload-artifact")
 			&& !deploy_yml.contains("download-artifact"),
 		"deploy.yml must not use untrusted artifacts or caches"
 	);
 
-	let (preflight, deploy) = deploy_yml
+	let (dispatcher, rest) = deploy_yml
+		.split_once("\n  preflight:\n")
+		.expect("deploy.yml must have a preflight job");
+	let (preflight, deploy) = format!("\n  preflight:\n{rest}")
 		.split_once("\n  deploy:\n")
+		.map(|(pre, post)| (pre.to_owned(), post.to_owned()))
 		.expect("deploy.yml must have a deploy job");
+	assert!(
+		dispatcher.contains("if: github.event_name == 'release'")
+			&& dispatcher.contains("permissions:\n      actions: write")
+			&& !dispatcher.contains("actions/checkout")
+			&& !dispatcher.contains("secrets.")
+			&& !dispatcher.contains("environment: production")
+			&& dispatcher.contains("gh workflow run deploy.yml")
+			&& dispatcher.contains("git ls-remote"),
+		"the release.published dispatcher must be minimal, no-checkout, and hold only actions: write"
+	);
 	assert!(
 		!preflight.contains("secrets.") && !preflight.contains("environment: production"),
 		"the preflight job must not receive production secrets or the environment"
@@ -975,6 +1001,7 @@ fn deploy_workflow_runs_on_main_with_release_evidence_and_trusted_validation() {
 		"RUN_PATH",
 		"RUN_HEAD_REPOSITORY",
 		"RUN_HEAD_FORK",
+		"DISPATCH_SHA",
 		"stable_regex=",
 		"show-ref --verify",
 		"merge-base --is-ancestor",
@@ -988,6 +1015,10 @@ fn deploy_workflow_runs_on_main_with_release_evidence_and_trusted_validation() {
 		"actions/workflows/ci.yml/runs",
 		"head_sha",
 		"--expect-head",
+		"--dedupe",
+		"actions/workflows/deploy.yml/runs",
+		"display_title",
+		"deploy=false",
 		"GITHUB_OUTPUT",
 		".leptoskitignore",
 		"[cloud]",
@@ -1003,12 +1034,6 @@ fn deploy_workflow_runs_on_main_with_release_evidence_and_trusted_validation() {
 		deploy.contains("environment: production"),
 		"deploy.yml must scope credentials to the production environment"
 	);
-	assert!(
-		deploy.contains("concurrency:")
-			&& deploy.contains("group: deploy-production")
-			&& deploy.contains("cancel-in-progress: false"),
-		"deploy.yml must serialize production releases without cancelling a rollout"
-	);
 	let main_checkout = deploy
 		.find("ref: main")
 		.expect("deploy.yml must check out trusted main first");
@@ -1022,8 +1047,8 @@ fn deploy_workflow_runs_on_main_with_release_evidence_and_trusted_validation() {
 		.find("Check out validated release commit")
 		.expect("deploy.yml must check out the validated release commit");
 	let final_recheck = deploy
-		.find("Revalidate current refs from trusted main script before deploy")
-		.expect("deploy.yml must recheck current refs before deploying");
+		.find("Revalidate current refs and skip duplicate deployment")
+		.expect("deploy.yml must recheck current refs and deduplicate before deploying");
 	let secret_at = deploy
 		.find("secrets.LEPTOSKIT_CLOUD_TOKEN")
 		.expect("deploy.yml must use the production Cloud token");
@@ -1036,12 +1061,13 @@ fn deploy_workflow_runs_on_main_with_release_evidence_and_trusted_validation() {
 		"deploy.yml must run trusted main validation before release checkout and secrets only after final recheck"
 	);
 	assert!(
-		deploy.contains("bash \"$RUNNER_TEMP/check_release.sh\" --expect-head")
+		deploy.contains("bash \"$RUNNER_TEMP/check_release.sh\" --expect-head --dedupe")
+			&& deploy.contains("if: steps.recheck.outputs.deploy == 'true'")
 			&& deploy
 				.matches("git fetch --force --prune --prune-tags --tags")
 				.count()
 				>= 2,
-		"deploy.yml must recheck current refs against the released checkout before deploying"
+		"deploy.yml must recheck current refs and skip duplicate deployments before deploying"
 	);
 	assert!(
 		deploy.contains("lk cloud deploy --project verily --environment production"),
@@ -1055,9 +1081,12 @@ fn deploy_workflow_runs_on_main_with_release_evidence_and_trusted_validation() {
 		"lk cloud deploy --project verily --environment production",
 		"vX.Y.Z",
 		"workflow_run",
+		"release.published",
 		"published",
 		"tool/check_release.sh",
 		"--expect-head",
+		"--dedupe",
+		"release_sha",
 	] {
 		assert!(
 			deploy_doc.contains(expected),

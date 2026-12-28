@@ -7,16 +7,18 @@ set -euo pipefail
 # are read from the environment; untrusted tag text is never interpolated into
 # a shell command.
 #
-# Usage: tool/check_release.sh [--expect-head]
+# Usage: tool/check_release.sh [--expect-head] [--dedupe]
 
 export LC_ALL=C
 
 expect_head=false
+dedupe=false
 for arg in "$@"; do
 	case "$arg" in
 		--expect-head) expect_head=true ;;
+		--dedupe) dedupe=true ;;
 		*)
-			echo "usage: $0 [--expect-head]" >&2
+			echo "usage: $0 [--expect-head] [--dedupe]" >&2
 			exit 64
 			;;
 	esac
@@ -41,6 +43,7 @@ command -v jq >/dev/null || fail "jq is required to validate release evidence."
 
 commit=""
 release_tag=""
+run_tag=""
 case "$event_name" in
 	workflow_run)
 		[ "${RUN_STATUS:-}" = "completed" ] || fail "release workflow run must be completed, got ${RUN_STATUS:-<unset>}."
@@ -53,10 +56,13 @@ case "$event_name" in
 		[ "${RUN_HEAD_FORK:-}" = "false" ] || fail "release workflow run must not come from a fork."
 		commit="${RUN_HEAD_SHA:-}"
 		release_tag="${RUN_HEAD_BRANCH:-}"
+		run_tag="$release_tag"
 		release_tag="${release_tag#refs/tags/}"
 		;;
 	workflow_dispatch)
 		release_tag="${DISPATCH_TAG:-}"
+		run_tag="$release_tag"
+		commit="${DISPATCH_SHA:-}"
 		;;
 	*)
 		fail "expected workflow_run from release.yml or workflow_dispatch on main, got ${event_name:-<unset>}."
@@ -67,17 +73,11 @@ stable_regex='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 if [[ ! "$release_tag" =~ $stable_regex ]]; then
 	fail "release tag ${release_tag:-<unset>} is not a stable vX.Y.Z release tag."
 fi
-if [ -n "$commit" ] && [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
-	fail "release commit $commit is not a 40-character SHA."
-fi
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "release commit ${commit:-<unset>} is not a 40-character SHA."
 
 git show-ref --verify --quiet "refs/tags/$release_tag" ||
 	fail "tag ref refs/tags/$release_tag does not exist; deleted or unfetched refs cannot deploy."
 tag_commit="$(git rev-parse "refs/tags/$release_tag^{commit}")"
-if [ -z "$commit" ]; then
-	commit="$tag_commit"
-fi
-[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "release commit $commit is not a 40-character SHA."
 [ "$tag_commit" = "$commit" ] || fail "tag $release_tag resolves to $tag_commit, not release commit $commit."
 git cat-file -e "$commit^{commit}" 2>/dev/null || fail "release commit $commit is not present."
 if [ "$expect_head" = true ]; then
@@ -240,6 +240,42 @@ case "$verdict" in
 	missing) fail "ci.yml has no push run on main for $commit." ;;
 	*) fail "the latest ci.yml run for $commit is $verdict, not a passing run." ;;
 esac
+
+if [ "$dedupe" = true ]; then
+	[ -n "$github_output" ] || fail "GITHUB_OUTPUT is required for --dedupe."
+	[ -n "${GITHUB_RUN_ID:-}" ] || fail "GITHUB_RUN_ID is required for --dedupe."
+	duplicate=false
+	page=1
+	while :; do
+		runs="$(
+			gh api --method GET "repos/$repository/actions/workflows/deploy.yml/runs" \
+				-f per_page=100 -f page="$page"
+		)"
+		if printf '%s' "$runs" | jq -e --arg title "deploy $run_tag@$commit" --arg current "${GITHUB_RUN_ID:-}" '
+			any(
+				.workflow_runs[];
+				.id != ($current | tonumber)
+				and .display_title == $title
+				and .status == "completed"
+				and .conclusion == "success"
+			)
+		' >/dev/null; then
+			duplicate=true
+			break
+		fi
+		count="$(printf '%s' "$runs" | jq -r '.workflow_runs | length')"
+		if [ "$count" -lt 100 ]; then
+			break
+		fi
+		page=$((page + 1))
+	done
+	if [ "$duplicate" = true ]; then
+		echo "A deployment for $release_tag at $commit already succeeded; skipping."
+		printf 'deploy=false\n' >>"$github_output"
+	else
+		printf 'deploy=true\n' >>"$github_output"
+	fi
+fi
 
 if [ -n "$github_output" ]; then
 	printf 'commit=%s\ntag=%s\n' "$commit" "$release_tag" >>"$github_output"

@@ -1,26 +1,44 @@
 # Deploys a stable release to LeptosKit Cloud production from main.
 #
-# The workflow runs on main after the release workflow completes for a tag
-# push, and also has a main-only manual recovery path. It runs the trusted main
-# validation script before checking out any released source, requires a
-# published stable GitHub release for the tag and exact SHA, and uses no
-# secrets until the final recheck passes. See docs/deploying.md.
+# Two trusted signals must both arrive: the release workflow completes for a
+# tag push, and the stable GitHub release is published. Either order works: a
+# workflow_run attempt that arrives before publication fails closed, and the
+# published release dispatches the same main-only validated path. A successful
+# deployment is not repeated for the same tag and commit.
+#
+# The release.published dispatcher checks out no code, reads no release code,
+# and holds only actions: write. Production credentials stay in the final
+# deploy-job step after the trusted main validation script rechecks current
+# refs. See docs/deploying.md.
 name: deploy
+
+run-name: ${{ github.event_name == 'release' && 'dispatch release deploy' || format('deploy {0}@{1}', github.event.workflow_run.head_branch || inputs.release_tag, github.event.workflow_run.head_sha || inputs.release_sha) }}
 
 on:
   workflow_run:
     workflows: ["release"]
     types: [completed]
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       release_tag:
         description: "Stable release tag to redeploy, such as v0.1.0"
         required: true
         type: string
+      release_sha:
+        description: "40-character commit SHA the release tag points at"
+        required: true
+        type: string
 
-permissions:
-  contents: read
-  actions: read
+permissions: {}
+
+# Serialize whole main deployment runs so a concurrent duplicate sees the
+# previous run's completed result. The release.published dispatcher uses its
+# own group and never waits for production.
+concurrency:
+  group: ${{ github.event_name == 'release' && format('release-dispatch-{0}', github.run_id) || 'deploy-production' }}
+  cancel-in-progress: false
 
 env:
   EVENT_NAME: ${{ github.event_name }}
@@ -33,12 +51,49 @@ env:
   RUN_HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
   RUN_HEAD_FORK: ${{ github.event.workflow_run.head_repository.fork }}
   DISPATCH_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || '' }}
+  DISPATCH_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.release_sha || '' }}
 
 jobs:
+  dispatch:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch main-only deploy for the published release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG:-}"
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::published release tag ${tag:-<unset>} is not a stable vX.Y.Z tag; not dispatching."
+            exit 1
+          fi
+          refs="$(git ls-remote "$SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/$tag" "refs/tags/$tag^{}")"
+          sha="$(printf '%s\n' "$refs" | awk -v peeled="refs/tags/$tag^{}" '$2 == peeled { print $1 }')"
+          if [ -z "$sha" ]; then
+            sha="$(printf '%s\n' "$refs" | awk -v plain="refs/tags/$tag" '$2 == plain { print $1 }')"
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::cannot resolve published release tag $tag to a commit SHA; not dispatching."
+            exit 1
+          fi
+          gh workflow run deploy.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f "release_tag=$tag" -f "release_sha=$sha"
+          echo "Dispatched deploy.yml on main for $tag at $sha."
+
   preflight:
-    if: github.ref == 'refs/heads/main' && github.ref_type == 'branch'
+    if: github.event_name != 'release' && github.ref == 'refs/heads/main' && github.ref_type == 'branch'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Check out trusted main validation script
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -59,16 +114,14 @@ jobs:
 
   deploy:
     needs: preflight
-    if: github.ref == 'refs/heads/main' && github.ref_type == 'branch'
+    if: github.event_name != 'release' && github.ref == 'refs/heads/main' && github.ref_type == 'branch'
     runs-on: ubuntu-24.04
     # The cloud gives one build an hour.
     timeout-minutes: 90
     environment: production
-    # Serialize production releases; a queued release waits for the one under
-    # way. On the job, so a rejected preflight takes no place in the queue.
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Check out trusted main validation script
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -104,16 +157,18 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - name: Revalidate current refs from trusted main script before deploy
+      - name: Revalidate current refs and skip duplicate deployment
+        id: recheck
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git fetch --force --prune --prune-tags --tags origin '+refs/heads/main:refs/remotes/origin/main'
-          bash "$RUNNER_TEMP/check_release.sh" --expect-head
+          bash "$RUNNER_TEMP/check_release.sh" --expect-head --dedupe
 
       - name: Deploy to LeptosKit Cloud
+        if: steps.recheck.outputs.deploy == 'true'
         shell: bash
         env:
           LEPTOSKIT_CLOUD_TOKEN: ${{ secrets.LEPTOSKIT_CLOUD_TOKEN }}
