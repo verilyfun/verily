@@ -301,8 +301,9 @@ pub async fn list_review_appeals(
 /// Says beside each of these appeals what accepting it would pay now. Each comes
 /// with its place in the list and is one that the caller can accept.
 ///
-/// It takes two reads, however many there are, and more only for a reward that
-/// is large enough to need a reviewer.
+/// Two reads find the rewards, however many appeals there are. Only one that
+/// would pay takes a few more, because settling refuses proof that doesn't
+/// belong to its capture.
 async fn name_rewards(
 	connection: &impl Read,
 	backend: &Backend,
@@ -318,13 +319,13 @@ async fn name_rewards(
 				account_id: attempt.participant_id.uuid(),
 				proof_received_at: proofs.completed_by_accepting(attempt, backend)?,
 			};
-			Some(((*place, proofs), contender))
+			Some(((*place, attempt, proofs), contender))
 		})
 		.unzip();
 	let pools = winnable_pools(connection, &contenders)
 		.await
 		.map_err(into_rpc)?;
-	for ((place, proofs), pool) in verifying.into_iter().zip(pools) {
+	for ((place, attempt, proofs), pool) in verifying.into_iter().zip(pools) {
 		let Some(pool) = pool else {
 			continue;
 		};
@@ -333,6 +334,19 @@ async fn name_rewards(
 			&& !proofs.others_seen_by_reviewer(connection).await?
 		{
 			continue;
+		}
+		match required_proofs(
+			connection,
+			backend,
+			attempt,
+			Some(proofs),
+			&proofs.requirements,
+		)
+		.await
+		{
+			Ok(_) => {}
+			Err(error) if is_known_refusal(&error) => continue,
+			Err(error) => return Err(error),
 		}
 		items[place].reward_label = Some(amount_label(
 			pool.amount_per_payout,

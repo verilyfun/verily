@@ -397,7 +397,7 @@ fn review_card(
 							.label(l10n.review_note_label())
 							.value(note.get())
 							.placeholder(l10n.review_note_hint())
-							.on_change(move |next| note.set(next.to_owned()))
+							.on_change(decided.write(note, move || decide.is_pending()))
 							.seed(seed + 2)
 							.build(),
 					)

@@ -367,7 +367,7 @@ fn review_card(
 						chrome::Field::builder()
 							.label(l10n.appeals_note_label())
 							.value(note.get())
-							.on_change(move |next| note.set(next.to_owned()))
+							.on_change(decided.write(note, move || resolve.is_pending()))
 							.seed(seed + 2)
 							.build(),
 					)
@@ -848,10 +848,22 @@ mod tests {
 		answers: impl Fn(&ResolveAppeal) -> Result<AppealItem, FnError> + Clone + Send + Sync + 'static,
 		left: Vec<AppealItem>,
 	) -> (WidgetTester, QueryClient, RwSignal<Option<String>>) {
+		let (mut ui, client, on_page) = deciding(after, then, answers, left);
+		decide(&mut ui, choice);
+		(ui, client, on_page)
+	}
+
+	/// The page before they decide. The server takes a second for its answer.
+	fn deciding(
+		after: Option<&'static str>,
+		then: Option<&'static str>,
+		answers: impl Fn(&ResolveAppeal) -> Result<AppealItem, FnError> + Clone + Send + Sync + 'static,
+		left: Vec<AppealItem>,
+	) -> (WidgetTester, QueryClient, RwSignal<Option<String>>) {
 		crate::test_runtime::set_clock(0);
 		let known = Arc::new(Mutex::new(None));
 		let seen = known.clone();
-		let mut ui = tester(move || {
+		let ui = tester(move || {
 			let client = use_query_client();
 			let on_page = listed_after();
 			if seen.lock().unwrap().is_none() {
@@ -868,9 +880,14 @@ mod tests {
 			let left = left.clone();
 			let answers = answers.clone();
 			let server = MutationScope::new(move |sent: ResolveAppeal| {
-				list_after(&client, after, left.clone());
 				on_page.set(then.map(str::to_owned));
-				std::future::ready(answers(&sent))
+				let answer = answers(&sent);
+				let (client, left) = (client.clone(), left.clone());
+				async move {
+					leptoskit::query::sleep(Duration::from_secs(1)).await;
+					list_after(&client, after, left);
+					answer
+				}
 			});
 			let waiting = use_rpc_query(move || ListReviewAppeals {
 				after: on_page.get(),
@@ -885,7 +902,6 @@ mod tests {
 						.map(|item| review_card(item, server.clone())),
 				)
 		});
-		decide(&mut ui, choice);
 		let (client, on_page) = known.lock().unwrap().clone().unwrap();
 		(ui, client, on_page)
 	}
@@ -941,8 +957,42 @@ mod tests {
 		for after in [None, Some("gate")] {
 			let ui = refused(after, "alreadyResolved", Vec::new());
 			assert!(ui.find_all(&Finder::text("Visit the bridge")).is_empty());
-			let said = Finder::aria_role(AriaRole::Alert, DECIDED);
-			assert_eq!(ui.find_all(&said).len(), 1, "{}", ui.tree());
+			let said = ui.find(&Finder::aria_role(AriaRole::Alert, DECIDED));
+			let said = said.unwrap();
+			assert!(said.props.focus_request.is_some() && said.props.reveal.is_some());
+		}
+	}
+
+	/// The answer can take a while, and they may write the next one by then.
+	#[test]
+	fn an_answer_leaves_whoever_writes_about_the_next_appeal_where_they_are() {
+		for (role, said) in [(AriaRole::Status, ACCEPTED), (AriaRole::Alert, DECIDED)] {
+			// They can also go on in the card that leaves with the answer.
+			for (then, writes) in [(Some("gate"), false), (Some("gate"), true), (None, true)] {
+				let answer = move |_: &ResolveAppeal| match role {
+					AriaRole::Status => Ok(appeal("bridge")),
+					_ => Err(FnError::Server("alreadyResolved".into())),
+				};
+				let (mut ui, ..) = deciding(None, then, answer, Vec::new());
+				ui.enter_text(&answer_field(), "I looked again.").unwrap();
+				ui.tap(&button("Accept")).unwrap();
+				settle();
+				ui.pump();
+				let next = ui.find_all(&Finder::text("Visit the oak")).len();
+				assert_eq!(next, usize::from(then.is_some()));
+				if writes {
+					ui.enter_text(&answer_field(), "Its leaves are").unwrap();
+				}
+				crate::test_runtime::advance(Duration::from_mins(1));
+				ui.pump();
+				let said = ui.find(&Finder::aria_role(role, said)).unwrap();
+				let moves = (
+					said.props.focus_request.is_some(),
+					said.props.reveal.is_some(),
+				);
+				let stays = writes && then.is_some();
+				assert_eq!(moves, (!stays, !stays));
+			}
 		}
 	}
 

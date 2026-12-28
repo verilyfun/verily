@@ -9,6 +9,7 @@ use leptoskit::prelude::Element;
 use leptoskit::prelude::FocusRequest;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
+use leptoskit::prelude::GetUntracked;
 use leptoskit::prelude::Reveal;
 use leptoskit::prelude::RwSignal;
 use leptoskit::prelude::ScrollAlign;
@@ -53,6 +54,8 @@ pub(crate) const REPORTS: &str = "moderation";
 #[derive(Clone, Copy)]
 pub(crate) struct Decided {
 	outcome: RwSignal<Option<Outcome>>,
+	/// They write in another card by now.
+	writing: RwSignal<bool>,
 	focus: FocusRequest,
 	reveal: Reveal,
 }
@@ -70,6 +73,7 @@ impl Decided {
 		let key = format!("{list}.decided");
 		Self {
 			outcome: remember(&key, || None),
+			writing: remember(&format!("{key}.writing"), || false),
 			// A card asks for these, and a browser builds it after the page.
 			focus: remember(&format!("{key}.focus"), FocusRequest::new).get(),
 			reveal: remember(&format!("{key}.reveal"), Reveal::new).get(),
@@ -77,19 +81,42 @@ impl Decided {
 	}
 
 	pub(crate) fn too_late(self) {
-		self.outcome.set(Some(Outcome::TooLate));
+		self.say(Outcome::TooLate);
 	}
 
-	/// Takes them to `words`, because the button they pressed leaves with its
-	/// card.
 	pub(crate) fn saved(self, words: String) {
-		self.outcome.set(Some(Outcome::Saved(words)));
-		self.focus.request();
-		self.reveal.request();
+		self.say(Outcome::Saved(words));
 	}
 
+	/// Takes them to the words, because the button they pressed leaves with its
+	/// card. Whoever writes about the next one already stays there.
+	fn say(self, outcome: Outcome) {
+		self.outcome.set(Some(outcome));
+		if !self.writing.get_untracked() {
+			self.focus.request();
+			self.reveal.request();
+		}
+	}
+
+	/// Takes down what they write in a card, into its `note`. The card `waits`
+	/// once they decided, and then it leaves with the answer.
+	pub(crate) fn write(
+		self,
+		note: RwSignal<String>,
+		waits: impl Fn() -> bool + Send + Sync + 'static,
+	) -> impl Fn(&str) + Send + Sync + 'static {
+		move |next| {
+			note.set(next.to_owned());
+			if !waits() {
+				self.writing.set(true);
+			}
+		}
+	}
+
+	/// The next decision is on its way.
 	pub(crate) fn forget(self) {
 		self.outcome.set(None);
+		self.writing.set(false);
 	}
 }
 
@@ -303,7 +330,8 @@ fn decision(
 	let ways = if detail.decided_by_viewer {
 		chrome::Muted(l10n.moderation_another_reviewer())
 	} else {
-		let disabled = sent.is_some() || note.get().trim().is_empty();
+		let waits = sent.is_some();
+		let disabled = waits || note.get().trim().is_empty();
 		let buttons = ways(&l10n, detail)
 			.into_iter()
 			.zip(3..)
@@ -328,7 +356,7 @@ fn decision(
 					.label(l10n.review_note_label())
 					.value(note.get())
 					.placeholder(l10n.review_note_hint())
-					.on_change(move |next| note.set(next.to_owned()))
+					.on_change(Decided::of(REPORTS).write(note, move || waits))
 					.seed(seed + 2)
 					.build(),
 			)
@@ -603,11 +631,27 @@ mod tests {
 			ui.pump();
 			ui.find_all(&Finder::aria_role(role, words)).len()
 		};
+		let focus = |ui: &WidgetTester, words| {
+			let note = ui.find(&Finder::text(words)).unwrap();
+			(note.props.focus_request, note.props.reveal)
+		};
 		decided.saved("You kept it.".into());
 		assert_eq!(says(&mut ui, AriaRole::Status, "You kept it."), 1);
+		let first = focus(&ui, "You kept it.");
 		decided.too_late();
 		assert_eq!(says(&mut ui, AriaRole::Status, "You kept it."), 0);
 		assert_eq!(says(&mut ui, AriaRole::Alert, "That was too late."), 1);
+		let second = focus(&ui, "That was too late.");
+		assert!(first.0 != second.0 && first.1 != second.1);
+		// Whoever writes about the next one stays there, until they decide it.
+		decided.write(RwSignal::new(String::new()), || false)("It is");
+		decided.saved("You kept it.".into());
+		ui.pump();
+		assert_eq!(focus(&ui, "You kept it."), second);
+		decided.forget();
+		decided.too_late();
+		ui.pump();
+		assert_ne!(focus(&ui, "That was too late."), second);
 		decided.forget();
 		assert_eq!(says(&mut ui, AriaRole::Alert, "That was too late."), 0);
 

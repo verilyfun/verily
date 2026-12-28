@@ -3173,10 +3173,19 @@ async fn a_creator_is_sent_to_a_reviewer_only_with_the_signature_that_settling_n
 	"secure_enclave_attested".clone_into(&mut proof.provenance_level);
 	proof.save(&sys).await.unwrap();
 	assert!(!case.reviewer_can_accept(&world, &creator).await);
-	assert_conflict(
-		world.call(&reviewer, case.resolve(true)).await,
-		"reviewClosed",
-	);
+	let refused = async || {
+		// Not with `listed`, because the count of those that wait only sees that
+		// there is a signature.
+		let listed = world.call(&creator, ListReviewAppeals { after: None });
+		let item = listed.await.unwrap().remove(0);
+		assert!(item.accept_blocked && !item.reviewer_can_accept);
+		assert_eq!(case.listed(&world, &reviewer).await.reward_label, None);
+		assert_conflict(
+			world.call(&reviewer, case.resolve(true)).await,
+			"reviewClosed",
+		);
+	};
+	refused().await;
 
 	let window = CaptureWindowRow::query().one(&sys).await.unwrap();
 	let attempt = proof.attempt_id.to_string();
@@ -3195,10 +3204,17 @@ async fn a_creator_is_sent_to_a_reviewer_only_with_the_signature_that_settling_n
 		&digest,
 	)
 	.unwrap();
-	proof.capture_manifest = Some(STANDARD.encode(manifest));
+	// A signature alone isn't enough. It has to be about this capture.
 	proof.capture_signature = Some("signature".into());
+	proof.capture_manifest = Some(STANDARD.encode("another capture"));
+	proof.save(&sys).await.unwrap();
+	refused().await;
+
+	proof.capture_manifest = Some(STANDARD.encode(manifest));
 	proof.save(&sys).await.unwrap();
 	assert!(case.reviewer_can_accept(&world, &creator).await);
+	let item = case.listed(&world, &reviewer).await;
+	assert_eq!(item.reward_label.as_deref(), Some("1 USDC"));
 	world.call(&reviewer, case.resolve(true)).await.unwrap();
 	assert_eq!(
 		status(&world, &case.participant).await,
