@@ -466,12 +466,12 @@ mod tests {
 	use super::*;
 	use crate::model::ActionFilter;
 	use crate::ops::{ListActionMap, ListAvailableActions};
+	use crate::state::query_scope;
 	use crate::{Action, Route, Shared};
 	use leptoskit::native::Tristate;
 	use leptoskit::prelude::GetUntracked;
 	use leptoskit::query::use_query_client;
 	use leptoskit::reactive::Owner;
-	use leptoskit::rpc::client::query_scope;
 	use leptoskit_testing::{Finder, WidgetTester};
 
 	#[test]

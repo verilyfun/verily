@@ -26,8 +26,6 @@ use leptoskit::query::use_query_client;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::call;
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use verily_ink::sketches;
 
 use crate::availability;
@@ -53,8 +51,11 @@ use crate::proof_media::media_tag;
 use crate::proof_media::media_view;
 use crate::proof_media::mounted_page;
 use crate::state::Store;
+use crate::state::is_final;
 use crate::state::mutation;
+use crate::state::query_scope;
 use crate::state::remember;
+use crate::state::use_rpc_query;
 use crate::theme;
 use crate::theme::Role;
 
@@ -88,6 +89,7 @@ impl ReviewQueue {
 // Keep bearer links out of server-rendered HTML and persisted query snapshots.
 fn private_queue() -> QueryScope<(), ReviewQueue, FnError> {
 	QueryScope::new(|()| async { call(ListReviewQueue {}).await.map(ReviewQueue::new) })
+		.with_final_errors(is_final)
 		.with_gc_time(std::time::Duration::ZERO)
 }
 

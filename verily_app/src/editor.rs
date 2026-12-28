@@ -46,8 +46,6 @@ use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::action_scope;
 #[cfg(not(test))]
 use leptoskit::rpc::client::mutation_scope;
-use leptoskit::rpc::client::query_scope;
-use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_skribble::WiredCheckbox;
 use verily_ink::sketches;
 
@@ -77,7 +75,9 @@ use crate::routes::Action;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::scroll::readdress;
+use crate::state::query_scope;
 use crate::state::remember;
+use crate::state::use_rpc_query;
 use crate::state::visit_options;
 use crate::theme;
 use crate::theme::Role;

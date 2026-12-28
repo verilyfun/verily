@@ -28,6 +28,7 @@ use crate::proof_media::media_tag;
 use crate::proof_media::media_view;
 use crate::proof_media::mounted_page;
 use crate::state::Store;
+use crate::state::is_final;
 use crate::theme;
 
 // What was looked at belongs to this response, even if a later one returns the
@@ -54,6 +55,7 @@ fn private_proof() -> QueryScope<String, Answer, FnError> {
 				inspections: Store::default(),
 			})
 	})
+	.with_final_errors(is_final)
 	.with_gc_time(Duration::ZERO)
 }
 
@@ -212,7 +214,6 @@ mod tests {
 	use leptoskit::prelude::Set;
 	use leptoskit::reactive::Owner;
 	use leptoskit::remember::ScreenState;
-	use leptoskit::rpc::client::query_scope;
 	use leptoskit_testing::Finder;
 	use leptoskit_testing::WidgetTester;
 
@@ -224,6 +225,7 @@ mod tests {
 	use crate::ops::ListReviewAppeals;
 	use crate::proof_media::Player;
 	use crate::proof_media::heard;
+	use crate::state::query_scope;
 
 	fn proof(kind: ProofKind, linked: bool) -> AppealProof {
 		AppealProof {

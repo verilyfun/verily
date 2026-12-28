@@ -11141,7 +11141,8 @@ impl Messages for En {
 			format!("of {target_text} · 1 to go")
 		} else {
 			let target_text = EN_NUMBER.format(target);
-			format!("of {target_text} · {count} to go")
+			let count_text = EN_NUMBER.format(count);
+			format!("of {target_text} · {count_text} to go")
 		}
 	}
 	fn movement_capture_saving(&self) -> &'static str {

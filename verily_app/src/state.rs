@@ -26,9 +26,11 @@ use leptoskit::query::QueryError;
 use leptoskit::query::QueryHandle;
 use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::QueryOptions;
+use leptoskit::query::QueryScope;
 use leptoskit::query::RefetchOn;
 use leptoskit::query::ScopeLike;
 use leptoskit::query::use_mutation_in;
+use leptoskit::query::use_query;
 use leptoskit::query::use_query_client;
 use leptoskit::query::use_query_with;
 use leptoskit::reactive::Owner;
@@ -36,7 +38,6 @@ use leptoskit::reactive::use_context;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::Operation;
 use leptoskit::rpc::client::Args;
-use leptoskit::rpc::client::query_scope;
 
 /// Values that live as long as the app, by key.
 #[derive(Clone, Default)]
@@ -191,6 +192,44 @@ where
 {
 	let client = use_query_client();
 	remember(key, || use_mutation_in(client, scope)).get()
+}
+
+/// Whether asking again can't change what the server says. A question that isn't
+/// built with [`query_scope`] takes this as its `with_final_errors`.
+pub(crate) fn is_final(error: &FnError) -> bool {
+	match error {
+		FnError::Server(said) => !verily_api::can_pass(said),
+		FnError::Refused { .. } | FnError::Invalid(_) => true,
+		FnError::Network(_) | FnError::Decode(_) | FnError::Other(_) => false,
+	}
+}
+
+/// How the app asks the server for `Q`. Use this one and not LeptosKit's, which
+/// takes every error the server names for its last word. Nobody should have to
+/// press "Try again" because the database was away for a second, so this asks
+/// three more times about a failure that can pass. "Not found" still shows at
+/// once.
+///
+/// That is only safe for reading. A change may have been saved before the server
+/// failed, so a change is never sent again by itself.
+pub(crate) fn query_scope<Q>() -> QueryScope<Args<Q>, Q::Output, FnError>
+where
+	Q: Operation,
+	Q::Output: Clone,
+{
+	leptoskit::rpc::client::query_scope::<Q>().with_final_errors(is_final)
+}
+
+/// Reads what `args` asks for, as [`query_scope`] does.
+#[track_caller]
+pub(crate) fn use_rpc_query<Q>(
+	args: impl Fn() -> Q + Send + Sync + 'static,
+) -> QueryHandle<Q::Output, FnError>
+where
+	Q: Operation,
+	Q::Output: Clone,
+{
+	use_query(query_scope::<Q>(), move || Args::new(args()))
 }
 
 /// How a page reads `key` from the server.
@@ -448,6 +487,43 @@ mod tests {
 			requirement: "photo".into(),
 		};
 		assert_asks_once(capture.into(), no_app, ListMyAttempts {}, Vec::new());
+	}
+
+	#[test]
+	fn only_a_failure_that_can_pass_is_asked_about_again() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::time::Duration;
+
+		let said = |words: &str| FnError::Server(words.into());
+		for (error, asks) in [
+			(said("backendUnavailable"), 4),
+			(said("something went wrong; try again"), 4),
+			(said("the server was too busy to finish this; try again"), 4),
+			(FnError::Network("offline".into()), 4),
+			(said("notFound"), 1),
+			(said("actionUnavailable"), 1),
+			(FnError::Invalid("invalidRequest".into()), 1),
+		] {
+			crate::test_runtime::set_clock(5_000_000);
+			let asked = Arc::new(AtomicUsize::new(0));
+			let (count, answer) = (asked.clone(), error.clone());
+			let server = QueryScope::new(move |_: Args<ListMyAttempts>| {
+				count.fetch_add(1, Ordering::SeqCst);
+				std::future::ready(Err::<<ListMyAttempts as Operation>::Output, _>(
+					answer.clone(),
+				))
+			})
+			.with_name("failing")
+			.with_options(query_scope::<ListMyAttempts>().options().clone());
+			let page = Owner::new();
+			let list = page.with(|| {
+				QueryClient::new().provide();
+				use_query(server, || Args::new(ListMyAttempts {}))
+			});
+			crate::test_runtime::advance(Duration::from_secs(60));
+			assert_eq!(asked.load(Ordering::SeqCst), asks, "{error}");
+			assert_eq!(list.error(), Some(error));
+		}
 	}
 
 	#[test]

@@ -620,6 +620,35 @@ mod tests {
 		assert_eq!(amount_label(1, 6, "USDC"), "0.000001 USDC");
 	}
 
+	/// The app asks again by itself after these, so a page doesn't keep an error
+	/// from a database that was away for a second.
+	#[test]
+	fn the_app_knows_every_way_to_say_that_the_database_failed() {
+		use verily_rewards::ops::into_rpc;
+		use verily_rewards::store::RewardsError;
+
+		let away = || DbError::Connection("away".into());
+		for error in [
+			db(away()),
+			db(DbError::Query("away".into())),
+			into_rpc(away().into()),
+			into_rpc(RewardsError::Contended),
+			rpc::Error::Contended,
+			backend(&Context::default()).err().unwrap(),
+		] {
+			assert!(verily_api::can_pass(error.message()), "{error}");
+		}
+		for error in [
+			db(DbError::NotFound {
+				table: "actions".into(),
+			}),
+			into_rpc(RewardsError::NotFound),
+			into_rpc(RewardsError::Unavailable),
+		] {
+			assert!(!verily_api::can_pass(error.message()), "{error}");
+		}
+	}
+
 	#[test]
 	fn every_requirement_kind_has_a_screen_kind() {
 		assert_eq!(

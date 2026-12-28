@@ -3669,7 +3669,8 @@
     "description": "How many repetitions are left of the target.",
     "placeholders": {
       "count": {
-        "type": "int"
+        "type": "int",
+        "format": "decimalPattern"
       },
       "target": {
         "type": "int",

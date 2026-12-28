@@ -555,8 +555,7 @@ async fn wait_for_winner(attempt: u32) {
 /// It runs in a task, which goes on when its request is given up, at the end or
 /// because the App hung up. So its turn lasts until Postgres is done with it, and
 /// the App's next request doesn't start to wait there beside one that nobody
-/// needs any more. And `leptoskit_db` 0.5.1 loses a later write when a `BEGIN` is
-/// dropped before Postgres answers it (leptoskit/leptoskit#1552).
+/// needs any more.
 ///
 /// Its transaction may still commit then. The App can send the same request
 /// again either way, because an event id and an action's key are each stored

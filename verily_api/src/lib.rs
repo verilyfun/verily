@@ -1618,6 +1618,21 @@ impl std::fmt::Debug for AppealProof {
 	}
 }
 
+/// Whether what the server says about a failure means that it can be over a
+/// moment later, so that reading again may help. The words are Verily's own for
+/// a part that is missing, and LeptosKit's for a database that didn't answer or
+/// that was too busy. LeptosKit sends its two without a code, so a test in
+/// `verily_backend` compares them with what the server really says.
+#[must_use]
+pub fn can_pass(said: &str) -> bool {
+	matches!(
+		said,
+		"backendUnavailable"
+			| "something went wrong; try again"
+			| "the server was too busy to finish this; try again"
+	)
+}
+
 /// The fewest characters a report or an appeal of a safety decision needs, so
 /// that there is something to act on.
 pub const MIN_SAFETY_TEXT_CHARS: usize = 10;

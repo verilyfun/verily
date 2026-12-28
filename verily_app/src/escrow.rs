@@ -31,7 +31,6 @@ use leptoskit::reactive::Executor;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::call;
-use leptoskit::rpc::client::query_scope;
 use verily_shared::Timestamp;
 
 use crate::availability;
@@ -46,6 +45,7 @@ use crate::ops::GetAction;
 use crate::ops::GetDraft;
 use crate::ops::GetRewardEscrow;
 use crate::ops::ListMyActions;
+use crate::state::query_scope;
 use crate::state::remember;
 use crate::state::row_options;
 use crate::theme;

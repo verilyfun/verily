@@ -16,7 +16,6 @@ use leptoskit::query::MutationScope;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::CallOptions;
 use leptoskit::rpc::client::call_with;
-use leptoskit::rpc::client::query_scope;
 use leptoskit_skribble::WiredDivider;
 use verily_ink::sketches;
 
@@ -30,6 +29,7 @@ use crate::ops::ListMyApps;
 use crate::routes::AppDetail;
 use crate::routes::Navigation;
 use crate::state::mutation;
+use crate::state::query_scope;
 use crate::state::remember;
 use crate::state::use_visit_query;
 use crate::theme;

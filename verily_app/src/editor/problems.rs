@@ -482,7 +482,6 @@ pub(super) mod tests {
 
 	use leptoskit::native::{Invalid, NativeKind, Role};
 	use leptoskit::query::use_query_client;
-	use leptoskit::rpc::client::query_scope;
 	use leptoskit_testing::{Finder, Widget};
 
 	use super::*;
@@ -493,6 +492,7 @@ pub(super) mod tests {
 		ActionTemplateItem, DraftInput, DraftRecurrence, DraftStatus, VerilyAppRow,
 	};
 	use crate::ops::{GetDraft, ListMyApps, ListTemplates, PublishAction, SaveAction};
+	use crate::state::query_scope;
 	use crate::test_runtime::set_clock;
 
 	const TITLE: &str = "Title";

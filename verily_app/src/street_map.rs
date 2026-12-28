@@ -65,11 +65,12 @@ const NUDGE_EVERY: Duration = Duration::from_millis(100);
 
 /// The room a map has on its screen, known once it is laid out.
 ///
-/// LeptosKit 0.5.1's phone apps lose the first layout of a screen that
-/// someone opened with a button that is gone from the new screen. Its host
-/// lays the screen out a second time to let go of the button, and forgets
-/// what changed the first time. Only a frame that changes again is reported,
-/// so a frame nobody measured moves by a point until its size arrives.
+/// LeptosKit's phone apps can lose the first layout of a screen that someone
+/// opened with a button that is gone from the new screen. This was seen with
+/// 0.5.1, and nobody has looked on a phone since. The host lays the screen out
+/// a second time to let go of the button, and forgets what changed the first
+/// time. Only a frame that changes again is reported, so a frame nobody
+/// measured moves by a point until its size arrives.
 #[derive(Clone, Copy)]
 pub(crate) struct Room {
 	size: RwSignal<Option<Size>>,

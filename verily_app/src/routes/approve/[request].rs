@@ -31,7 +31,6 @@ use leptoskit::reactive::use_context;
 use leptoskit::rpc::FnError;
 use leptoskit::rpc::client::Args;
 use leptoskit::rpc::client::call;
-use leptoskit::rpc::client::query_scope;
 use verily_ink::sketches;
 
 use crate::agent_change;
@@ -61,6 +60,7 @@ use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::routes::Route;
 use crate::state::Session;
+use crate::state::query_scope;
 use crate::state::remember;
 use crate::theme;
 use crate::theme::Role;
