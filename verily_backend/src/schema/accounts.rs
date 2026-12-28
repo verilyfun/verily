@@ -11,10 +11,17 @@ use leptoskit_db::Tx;
 use leptoskit_db::policy;
 use leptoskit_db::table;
 
+use crate::serve::check_creator_name;
+
+/// The name of an account whose owner never chose one. Nobody can choose it.
+pub const PLACEHOLDER_NAME: &str = "Verily member";
+
 /// Someone on Verily. Shares its primary key with `auth.accounts`, so deleting
 /// the signed-in account removes this profile.
 #[table(name = "accounts", public, live, on_account_merge = keep_survivor)]
 #[policy(select, |account, cx| cx.signed_in(|me| account.id.eq(me.account)))]
+// For the server's own operations. A client only reaches those, so it has no
+// other way to change its row, and `serve::set_creator_name` checks the name.
 #[policy(update, |account, cx| cx.signed_in(|me| account.id.eq(me.account)))]
 pub struct Account {
 	#[db(on_delete = cascade)]
@@ -30,11 +37,13 @@ pub struct Account {
 
 impl OnSignUp for Account {
 	async fn on_sign_up(tx: &Tx, account: Id<AuthAccount>, profile: &Profile) -> AuthResult<()> {
+		// Whoever signs up picks the name that the provider sends, so it follows
+		// the same rules as one they type here.
 		let display_name = profile
 			.name
-			.clone()
-			.filter(|name| !name.trim().is_empty())
-			.unwrap_or_else(|| "Verily member".into());
+			.as_deref()
+			.and_then(|name| check_creator_name(name).ok())
+			.unwrap_or_else(|| PLACEHOLDER_NAME.to_owned());
 		NewAccount {
 			id: account,
 			display_name,

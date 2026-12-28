@@ -297,7 +297,9 @@ Do these in order. Each step needs the one before it.
 4. **Select Publish.** Funding doesn't do this for you. Verily asks first,
    because everyone will be able to see the action and its details can't change
    after that. Check the title, and check that it says "It goes live with its
-   reward." Then select **Publish now**, or **Cancel** to keep the draft.
+   reward." If it says that people will see that it's by "Verily member", select
+   **Choose your name in Settings** first. Then select **Publish now**, or
+   **Cancel** to keep the draft.
 
 If you change a field after you save, save again before you fund or publish. An
 action without a reward skips step 3.

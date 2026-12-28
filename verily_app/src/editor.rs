@@ -15,6 +15,7 @@ mod replace;
 mod rules;
 mod schedule;
 mod status;
+mod unnamed;
 mod venue_code;
 
 pub(crate) use copy::make_copy;
@@ -641,6 +642,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 
 	let action = saved_id.get().unwrap_or_default();
 	let copy = make_copy(navigation.clone(), action.clone());
+	let unnamed = unnamed::notice(&navigation);
 	let view = move || {
 		navigation.navigate(Action {
 			action: action.clone(),
@@ -718,6 +720,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		status::confirmation(
 			&title.get(),
 			status.get().is_draft().then(|| schedule.funding.get()),
+			unnamed,
 			publishing(),
 			move || confirming.set(false),
 			move || {

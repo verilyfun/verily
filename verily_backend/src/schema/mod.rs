@@ -39,6 +39,7 @@ mod uploads;
 pub use accounts::Account;
 pub use accounts::AccountClosureRow;
 pub use accounts::NewAccountClosureRow;
+pub use accounts::PLACEHOLDER_NAME;
 pub use agents::AgentRequestRow;
 pub use agents::NewAgentRequestRow;
 pub use apps::NewVerificationRequestRow;

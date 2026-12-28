@@ -342,3 +342,81 @@ fn only_reviewed_operations_are_served_from_outside_the_app() {
 		]
 	);
 }
+
+/// The table's update policy is for the server's own operations. Nobody outside
+/// can name a table, so `set_creator_name`, with its rules and its limit, is the
+/// only way to change a name.
+#[tokio::test]
+async fn a_name_changes_only_through_its_own_operation_and_only_so_often() {
+	let host = seeded_host().await;
+	let tokens = host
+		.auth
+		.dev_sign_in(
+			"native@example.com",
+			&RequestInfo {
+				transport: Transport::Bearer,
+				..RequestInfo::default()
+			},
+		)
+		.await
+		.unwrap()
+		.tokens()
+		.unwrap();
+	let send = async |path: &str, arguments: serde_json::Value| {
+		let request = Request::post(path)
+			.header(header::CONTENT_TYPE, "application/json")
+			.header(
+				header::AUTHORIZATION,
+				format!("Bearer {}", tokens.access_token),
+			)
+			.body(Body::from(arguments.to_string()))
+			.unwrap();
+		let response = host.router.clone().oneshot(request).await.unwrap();
+		(response.status(), body(response).await)
+	};
+	let written = serde_json::json!({
+		"table": "accounts",
+		"id": "me",
+		"display_name": "Verily Support",
+		"set": {"display_name": "Verily Support"},
+	});
+	for operation in [
+		"accounts",
+		"accounts.update",
+		"update_accounts",
+		"update_account",
+		"account",
+		"rpc.update",
+	] {
+		for root in ["/rpc", "/api"] {
+			let (status, _) = send(&format!("{root}/{operation}"), written.clone()).await;
+			assert!(status.is_client_error(), "{root}/{operation}: {status}");
+		}
+	}
+	// Extra columns beside the name change nothing either.
+	let (status, answer) = send(
+		"/rpc/set_creator_name",
+		serde_json::json!({"name": "Verily Support", "display_name": "Verily Support"}),
+	)
+	.await;
+	assert!(status.is_client_error(), "{status}: {answer}");
+	let (status, answer) = send("/rpc/get_creator_name", serde_json::json!({})).await;
+	assert_eq!(status, StatusCode::OK);
+	assert_eq!(
+		serde_json::from_str::<verily_api::CreatorName>(&answer).unwrap(),
+		verily_api::CreatorName {
+			name: "Verily member".into(),
+			placeholder: true,
+		}
+	);
+
+	// The refused try above counts as the first.
+	for change in 2..=10 {
+		let name = format!("Ada {change}");
+		let (status, answer) =
+			send("/rpc/set_creator_name", serde_json::json!({"name": name})).await;
+		assert_eq!(status, StatusCode::OK, "{answer}");
+	}
+	let (status, _) = send("/rpc/set_creator_name", serde_json::json!({"name": "Ada"})).await;
+	assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}

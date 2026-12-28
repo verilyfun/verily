@@ -81,10 +81,13 @@ use verily_verification::storage::StorageConfig;
 use verily_verification::storage::StorageError;
 
 pub use abuse::AbuseGate;
+pub(crate) use account::check_creator_name;
 pub use account::close_account;
 pub use account::create_wallet_link_challenge;
+pub use account::get_creator_name;
 pub use account::link_payout_wallet;
 pub use account::list_my_payouts;
+pub use account::set_creator_name;
 pub use account::sign_out;
 pub use account::wallet_status;
 pub use agent_requests::begin_agent_confirmation;

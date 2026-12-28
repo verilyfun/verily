@@ -80,6 +80,7 @@ use crate::schema::Account;
 use crate::schema::ActionPlace;
 use crate::schema::Attempt;
 use crate::schema::NewActionPlace;
+use crate::schema::PLACEHOLDER_NAME;
 use crate::schema::search_point;
 
 /// How many live actions a catalogue read looks at before filtering: the
@@ -1188,7 +1189,7 @@ pub(crate) async fn display_name(
 		.await
 		.map_err(db)?
 		.map_or_else(
-			|| "Verily member".to_owned(),
+			|| PLACEHOLDER_NAME.to_owned(),
 			|account| account.display_name,
 		))
 }

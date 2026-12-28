@@ -82,6 +82,9 @@ const LISTED: u8 = 50;
 /// How many of an owner's actions are read to find those that an App confirms.
 const ACTIONS_READ: u64 = 200;
 
+/// The longest name of an App or a creator, as their tables limit it.
+const NAME_LENGTH: usize = 80;
+
 /// The longest slug, as the table limits it.
 const SLUG_LENGTH: usize = 64;
 
@@ -142,13 +145,9 @@ pub async fn create_app(
 ) -> rpc::Result<VerilyAppCreated> {
 	let owner = me(cx.context())?;
 	active_owner(cx.tx(), owner).await?;
-	let name = name.trim().to_owned();
+	let name = check_name(&name).map_err(|_| rpc::Error::invalid("invalidRequest"))?;
 	let slug = slug.trim().to_ascii_lowercase();
-	if name.is_empty()
-		|| name.chars().count() > 80
-		|| name.chars().any(unsafe_display_char)
-		|| slug.len() > SLUG_LENGTH
-	{
+	if slug.len() > SLUG_LENGTH {
 		return Err(rpc::Error::invalid("invalidRequest"));
 	}
 	if !slug
@@ -261,10 +260,7 @@ pub async fn update_app(
 	let update = VerilyAppRow::update()
 		.filter(|r| r.id.eq(row.id) & r.owner_id.eq(row.owner_id) & r.active.eq(true));
 	let changed = if active {
-		let name = name.trim().to_owned();
-		if name.is_empty() || name.chars().count() > 80 || name.chars().any(unsafe_display_char) {
-			return Err(rpc::Error::invalid("invalidRequest"));
-		}
+		let name = check_name(&name).map_err(|_| rpc::Error::invalid("invalidRequest"))?;
 		// Apps from before this rule can share a name, and keep it when their
 		// other settings change.
 		if name != row.name {
@@ -909,8 +905,49 @@ async fn link_partner(
 	Ok(app)
 }
 
+/// `name` without the space around it, or the code for why other people can't be
+/// shown it.
+pub(super) fn check_name(name: &str) -> Result<String, &'static str> {
+	let name = name.trim();
+	if name.chars().all(shows_nothing) {
+		Err("nameRequired")
+	} else if name.chars().count() > NAME_LENGTH {
+		Err("nameTooLong")
+	} else if name.chars().any(unsafe_display_char) {
+		Err("nameUnsafe")
+	} else {
+		Ok(name.to_owned())
+	}
+}
+
+/// Whether nobody can see `c`: white space, the empty Braille pattern, and all
+/// that Unicode lists as `Default_Ignorable_Code_Point`. Some words and emoji
+/// need such characters between others, so they're only refused when a name has
+/// nothing else.
+pub(super) fn shows_nothing(c: char) -> bool {
+	c.is_whitespace()
+		|| matches!(
+			c,
+			'\u{2800}'
+				| '\u{ad}' | '\u{34f}'
+				| '\u{61c}' | '\u{115f}'..='\u{1160}'
+				| '\u{17b4}'..='\u{17b5}'
+				| '\u{180b}'..='\u{180f}'
+				| '\u{200b}'..='\u{200f}'
+				| '\u{202a}'..='\u{202e}'
+				| '\u{2060}'..='\u{206f}'
+				| '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+				| '\u{feff}' | '\u{ffa0}'
+				| '\u{fff0}'..='\u{fff8}'
+				| '\u{1bca0}'..='\u{1bca3}'
+				| '\u{1d173}'..='\u{1d17a}'
+				| '\u{e0000}'..='\u{e0fff}'
+		)
+}
+
+/// Whether `c` breaks a line or changes how the text around it is read.
 pub(super) fn unsafe_display_char(c: char) -> bool {
-	c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fffd}')
+	c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fffd}')
 }
 
 /// Registrations can predate these checks. Never turn a parseable but

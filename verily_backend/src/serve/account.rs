@@ -1,4 +1,5 @@
-//! Payouts, the payout wallet, signing out, and closing the account.
+//! The creator's name, payouts, the payout wallet, signing out, and closing the
+//! account.
 
 use chrono::Utc;
 use leptoskit_auth::Account as AuthAccount;
@@ -16,6 +17,7 @@ use leptoskit_db::Db;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
 use leptoskit_rpc as rpc;
+use verily_api::CreatorName;
 use verily_api::PayoutRow;
 use verily_api::PayoutStatus;
 use verily_api::WalletChallenge;
@@ -32,14 +34,85 @@ use verily_shared::RewardPoolStatus;
 use super::CLOSE_ACCOUNT_ANYWAY;
 use super::CLOSE_ACCOUNT_CONFIRMATION;
 use super::amount_label;
+use super::apps;
 use super::backend;
+use super::catalogue::display_name;
 use super::db;
 use super::me;
 use super::name;
+use super::require_active;
 use super::signed_in;
 use crate::schema::Account;
 use crate::schema::AccountClosureRow;
 use crate::schema::NewAccountClosureRow;
+use crate::schema::PLACEHOLDER_NAME;
+
+/// The name other people see on the signed-in person's actions.
+pub async fn get_creator_name(cx: &rpc::QueryCx) -> rpc::Result<CreatorName> {
+	let name = display_name(cx.db(), me(cx.context())?).await?;
+	Ok(CreatorName {
+		placeholder: name == PLACEHOLDER_NAME,
+		name,
+	})
+}
+
+/// Changes the name other people see on the signed-in person's actions, those
+/// they already posted included. No action's revision moves, because its terms
+/// stay the same.
+pub async fn set_creator_name(cx: &rpc::MutationCx, name: String) -> rpc::Result<CreatorName> {
+	let account = me(cx.context())?;
+	require_active(cx.tx(), account).await?;
+	let name = check_creator_name(&name).map_err(rpc::Error::invalid)?;
+	// Actions before the profile, as in `close_account`, so neither waits for
+	// what the other holds. A private action carries its App's name.
+	let private = super::name(&ActionDefinitionStatus::Private);
+	ActionRow::update()
+		.filter(|row| row.creator_id.eq(account.uuid()) & row.status.ne(private))
+		.set(|row| row.creator_display_name, name.clone())
+		.run(cx.tx())
+		.await
+		.map_err(db)?;
+	let changed = Account::update()
+		.filter(|row| row.id.eq(account))
+		.set(|row| row.display_name, name.clone())
+		.run(cx.tx())
+		.await
+		.map_err(db)?;
+	if changed != 1 {
+		return Err(rpc::Error::not_found("notFound"));
+	}
+	Ok(CreatorName {
+		name,
+		placeholder: false,
+	})
+}
+
+/// `name` as other people will see it, or the code for why nobody can have it.
+pub(crate) fn check_creator_name(name: &str) -> Result<String, &'static str> {
+	let name = apps::check_name(name)?;
+	if reads_as_verily(&name) {
+		return Err("nameReserved");
+	}
+	Ok(name)
+}
+
+/// Whether `name` says "Verily" at the start of one of its words. The case
+/// doesn't matter, and neither does what stands between the letters, seen or
+/// not, so "V.E.R.I.L.Y support" counts and "Beverily" doesn't. White space only
+/// joins letters that stand alone: "V e r i l y" counts, and "Veri Lynn" doesn't.
+fn reads_as_verily(name: &str) -> bool {
+	let name = name.to_lowercase();
+	// Rust takes some characters that show nothing for letters.
+	let between = |c: char| !c.is_alphanumeric() || apps::shows_nothing(c);
+	let spelled_out = |word: &str| word.split(between).all(|part| part.chars().count() < 2);
+	let words: Vec<_> = name.split_whitespace().collect();
+	words
+		.chunk_by(|left, right| spelled_out(left) && spelled_out(right))
+		.any(|joined| {
+			let parts: Vec<_> = joined.iter().flat_map(|word| word.split(between)).collect();
+			(0..parts.len()).any(|start| parts[start..].concat().starts_with("verily"))
+		})
+}
 
 /// The signed-in person's payouts, newest first. A payout is only ever
 /// shown released when `verily_rewards` read the release from chain state.
@@ -69,7 +142,7 @@ pub async fn create_wallet_link_challenge(
 	wallet_address: String,
 ) -> rpc::Result<WalletChallenge> {
 	let account = me(cx.context())?;
-	super::require_active(cx.tx(), account).await?;
+	require_active(cx.tx(), account).await?;
 	let challenge =
 		verily_rewards::store::create_wallet_challenge(cx.tx(), account.uuid(), &wallet_address)
 			.await
@@ -87,7 +160,7 @@ pub async fn link_payout_wallet(
 	signature: String,
 ) -> rpc::Result<WalletLink> {
 	let account = me(cx.context())?;
-	super::require_active(cx.tx(), account).await?;
+	require_active(cx.tx(), account).await?;
 	verily_rewards::store::link_payout_wallet(cx.tx(), account.uuid(), &wallet_address, &signature)
 		.await
 		.map_err(into_rpc)?;
