@@ -5,6 +5,7 @@
 mod actions;
 mod address;
 pub(crate) mod confirmation;
+mod turns;
 mod verification;
 
 pub use address::validate_outbound_url;
@@ -15,6 +16,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
+use turns::Turns;
 
 use crate::schema::VerilyAppLinkRow;
 use crate::webhook::WebhookKeys;
@@ -44,16 +46,21 @@ use leptoskit_axum::axum::response::IntoResponse;
 use leptoskit_axum::axum::response::Response;
 use leptoskit_axum::axum::routing::get;
 use leptoskit_axum::axum::routing::post;
+use leptoskit_db::Connection as _;
 use leptoskit_db::Db;
 use leptoskit_db::DbError;
+use leptoskit_db::Dialect;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Statement;
 use leptoskit_db::Tx;
+use leptoskit_db::Value as DbValue;
 use leptoskit_rpc as rpc;
 use rand::Rng as _;
 use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha256;
+use tokio::time::error::Elapsed;
 use url::Url;
 use verily_rewards::schema::ActionRow;
 use verily_verification::asn1::hex_lower;
@@ -72,6 +79,19 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// How long an App has to answer one call, resolving its host included.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a request that loses to another transaction runs from the start.
+/// Losing is ordinary when several overlap: Postgres keeps track of whole index
+/// pages, and rows stored at the same time share one.
+const ATTEMPTS: u32 = 8;
+
+/// How long a request may take once its App's budget is charged and its body is
+/// read, with the wait for its turn, before the App is told to send it again.
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
+
+/// How much longer than its request a transaction may last, so that the App hears
+/// 503 and never that Postgres ended it.
+const LINGER: Duration = Duration::from_millis(250);
 
 /// How long a key's recorded use stands for the ones after it, so that a busy
 /// App's requests don't all write.
@@ -439,10 +459,13 @@ fn append_pull_chunk(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), &'static s
 	Ok(())
 }
 
-#[derive(Clone)]
 struct HttpState {
 	db: Db,
 	backend: BackendHandle,
+	/// For charging an App's budget.
+	charging: Arc<Turns>,
+	/// For what it asked for, which takes longer.
+	answering: Turns,
 }
 
 /// Mounts `/api/v1/health`, `/.well-known/jwks.json`, `/api/v1/*`, and dev local evidence routes.
@@ -450,7 +473,12 @@ struct HttpState {
 /// Liveness (`/healthz`) and readiness (`/readyz`) are owned by `leptoskit::server::Readiness`
 /// on the binary host so graceful shutdown can drain probes cleanly.
 pub fn router(db: Db, backend: BackendHandle) -> Router {
-	let state = Arc::new(HttpState { db, backend });
+	let state = Arc::new(HttpState {
+		db,
+		backend,
+		charging: Arc::new(Turns::new()),
+		answering: Turns::new(),
+	});
 	Router::new()
 		.route("/api/v1/health", get(healthz))
 		.route("/.well-known/jwks.json", get(jwks))
@@ -521,37 +549,102 @@ async fn wait_for_winner(attempt: u32) {
 	}
 }
 
+/// What `work` comes to, or an error when it takes longer than `wait`. `work` is
+/// given the moment that this ends, for its transactions and its turn.
+///
+/// It runs in a task, which goes on when its request is given up, at the end or
+/// because the App hung up. So its turn lasts until Postgres is done with it, and
+/// the App's next request doesn't start to wait there beside one that nobody
+/// needs any more. And `leptoskit_db` 0.5.1 loses a later write when a `BEGIN` is
+/// dropped before Postgres answers it (leptoskit/leptoskit#1552).
+///
+/// Its transaction may still commit then. The App can send the same request
+/// again either way, because an event id and an action's key are each stored
+/// once. A pause that did commit is refused then, because the action isn't live
+/// any more.
+async fn in_time<F>(wait: Duration, work: impl FnOnce(Instant) -> F) -> Result<F::Output, Elapsed>
+where
+	F: Future<Output: Send> + Send + 'static,
+{
+	let end = Instant::now() + wait;
+	let done = tokio::time::timeout_at(end.into(), tokio::spawn(work(end))).await?;
+	Ok(done.expect("a partner request doesn't panic"))
+}
+
+/// Begins a serializable transaction that Postgres ends soon after `end`, or none
+/// if that has passed.
+///
+/// Nobody hears its answer then, and it keeps what it has locked. The limits for
+/// one statement or one lock start again with the next.
+async fn begin_until(db: &Db, end: Instant) -> Result<Option<Tx>, DbError> {
+	let Some(tx) = unless_over(db.begin_serializable().await?, end).await? else {
+		return Ok(None);
+	};
+	if tx.dialect() == Dialect::Postgres {
+		tx.execute(Statement::new(
+			"SELECT set_config('transaction_timeout', $1, true)",
+			vec![time_left(end)],
+		))
+		.await?;
+	}
+	Ok(Some(tx))
+}
+
+/// `tx`, or none if `end` has passed. It can take any time until a connection is
+/// free for it, and its App has heard by then that nothing happened.
+async fn unless_over(tx: Tx, end: Instant) -> Result<Option<Tx>, DbError> {
+	if Instant::now() < end {
+		return Ok(Some(tx));
+	}
+	// Dropped, it would close its connection.
+	tx.rollback().await?;
+	Ok(None)
+}
+
+/// The `transaction_timeout` that is over [`LINGER`] after `end`. It counts from
+/// when it's set, and then Postgres closes the connection.
+fn time_left(end: Instant) -> DbValue {
+	let left = end.saturating_duration_since(Instant::now()) + LINGER;
+	DbValue::Text(format!("{}ms", left.as_millis()))
+}
+
 /// Authenticates a request the first time that Verily looks at it, and records
 /// that its key was used. What becomes of the request doesn't matter for that.
-///
-/// The request doesn't wait for the record, and a failed one is only logged. It
-/// is one statement on a connection of its own, at Postgres's default level, so
-/// it can't make a serializable transaction that read the key lose.
 async fn use_key(
 	db: &Db,
 	reader: &impl Read,
 	headers: &HeaderMap,
 ) -> Result<VerilyAppRow, StatusCode> {
 	let (app, key) = authenticate(reader, headers).await?;
+	record_use(db, &key);
+	Ok(app)
+}
+
+/// Records that a key authenticated a request.
+///
+/// The request doesn't wait for the record, and a failed one is only logged. It
+/// is one statement on a connection of its own, at Postgres's default level, so
+/// it can't make a serializable transaction that read the key lose.
+fn record_use(db: &Db, key: &VerilyAppKeyRow) {
 	let now = Utc::now();
 	let before = now - USE_STANDS_FOR;
-	if key.last_used_at.is_none_or(|used| used <= before) {
-		let db = db.clone();
-		tokio::spawn(async move {
-			// Requests that came together all get here. The first one writes.
-			let recorded = VerilyAppKeyRow::update()
-				.filter(|row| {
-					row.id.eq(key.id) & (row.last_used_at.is_null() | row.last_used_at.lte(before))
-				})
-				.set(|row| row.last_used_at, Some(now))
-				.run(&db)
-				.await;
-			if let Err(error) = recorded {
-				tracing::warn!(%error, "the use of an app key was not recorded");
-			}
-		});
+	if key.last_used_at.is_some_and(|used| used > before) {
+		return;
 	}
-	Ok(app)
+	let (db, id) = (db.clone(), key.id);
+	tokio::spawn(async move {
+		// Requests that came together all get here. The first one writes.
+		let recorded = VerilyAppKeyRow::update()
+			.filter(|row| {
+				row.id.eq(id) & (row.last_used_at.is_null() | row.last_used_at.lte(before))
+			})
+			.set(|row| row.last_used_at, Some(now))
+			.run(&db)
+			.await;
+		if let Err(error) = recorded {
+			tracing::warn!(%error, "the use of an app key was not recorded");
+		}
+	});
 }
 
 /// Authenticates a request again, in the transaction that answers it, because
@@ -565,6 +658,17 @@ async fn authenticate(
 	db: &impl Read,
 	headers: &HeaderMap,
 ) -> Result<(VerilyAppRow, VerilyAppKeyRow), StatusCode> {
+	let key = working_key(db, headers).await?;
+	let app = VerilyAppRow::query()
+		.filter(|a| a.id.eq(key.app_id))
+		.first(db)
+		.await
+		.map_err(|error| database_status(&error))?;
+	Ok((working_app(db, app).await?, key))
+}
+
+/// The key that a request carries, unless it's wrong or revoked.
+async fn working_key(db: &impl Read, headers: &HeaderMap) -> Result<VerilyAppKeyRow, StatusCode> {
 	let auth = headers
 		.get("authorization")
 		.and_then(|v| v.to_str().ok())
@@ -573,28 +677,28 @@ async fn authenticate(
 		.filter(|s| !s.is_empty())
 		.ok_or(StatusCode::UNAUTHORIZED)?;
 	let key_hash = hex_lower(&Sha256::digest(auth.as_bytes()));
-	let key = VerilyAppKeyRow::query()
+	VerilyAppKeyRow::query()
 		.filter(|k| k.key_hash.eq(key_hash))
 		.first(db)
 		.await
 		.map_err(|error| database_status(&error))?
-		.ok_or(StatusCode::UNAUTHORIZED)?;
-	if key.revoked_at.is_some() {
-		return Err(StatusCode::UNAUTHORIZED);
-	}
-	let app = VerilyAppRow::query()
-		.filter(|a| a.id.eq(key.app_id))
-		.first(db)
-		.await
-		.map_err(|error| database_status(&error))?
-		.ok_or(StatusCode::UNAUTHORIZED)?;
+		.filter(|key| key.revoked_at.is_none())
+		.ok_or(StatusCode::UNAUTHORIZED)
+}
+
+/// The App of a working key, unless its keys don't work any more.
+async fn working_app(
+	db: &impl Read,
+	app: Option<VerilyAppRow>,
+) -> Result<VerilyAppRow, StatusCode> {
+	let app = app.ok_or(StatusCode::UNAUTHORIZED)?;
 	if !crate::serve::keys_work(db, &app)
 		.await
 		.map_err(|error| database_status(&error))?
 	{
 		return Err(StatusCode::FORBIDDEN);
 	}
-	Ok((app, key))
+	Ok(app)
 }
 
 async fn post_confirmation(
@@ -605,13 +709,13 @@ async fn post_confirmation(
 	let db = state.db.system("settle authenticated partner confirmation");
 	// The slot is spent before the body is read: a delivery the App gets wrong
 	// still counts, and the settlement loop below can never charge a second.
-	match confirmation::consume(&db, &headers).await {
-		Ok(confirmation::Budget::Charged) => {}
+	let app = match confirmation::consume(&db, &state.charging, &headers).await {
+		Ok(confirmation::Budget::Charged(app)) => app,
 		Ok(confirmation::Budget::Limited(retry_after)) => {
 			return confirmation::rate_limited(retry_after);
 		}
 		Err(status) => return status.into_response(),
-	}
+	};
 	let Ok(bytes) = to_bytes(body, confirmation::MAX_BODY_BYTES).await else {
 		return confirmation::payload_too_large();
 	};
@@ -622,10 +726,33 @@ async fn post_confirmation(
 	if let Some(error) = body.validation_error(&headers) {
 		return error;
 	}
-	for attempt in 0..3 {
+	in_time(ANSWER_WAIT, |end| {
+		settle_confirmation(state, db, headers, app, body, end)
+	})
+	.await
+	.unwrap_or_else(|_| {
+		tracing::warn!("a confirmation was not settled in time");
+		StatusCode::SERVICE_UNAVAILABLE.into_response()
+	})
+}
+
+/// Settles a well-formed confirmation when it's its turn among the App's others,
+/// and gives up at `end`.
+async fn settle_confirmation(
+	state: Arc<HttpState>,
+	db: Db,
+	headers: HeaderMap,
+	app: Id<VerilyAppRow>,
+	body: confirmation::ConfirmationBody,
+	end: Instant,
+) -> Response {
+	for attempt in 0..ATTEMPTS {
 		wait_for_winner(attempt).await;
-		let Ok(tx) = db.begin_serializable().await else {
-			return StatusCode::SERVICE_UNAVAILABLE.into_response();
+		let Some(_turn) = state.answering.next(app, end).await else {
+			break;
+		};
+		let Ok(Some(tx)) = begin_until(&db, end).await else {
+			break;
 		};
 		// Recheck the key in the transaction that settles, because the key
 		// could have been revoked since the budget was spent.

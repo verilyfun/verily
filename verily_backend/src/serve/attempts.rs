@@ -1715,10 +1715,15 @@ pub(super) async fn settle_with_appeal(
 	result
 }
 
-async fn lock_for_settlement(
+/// Locks an attempt and then its action until the transaction ends.
+///
+/// Whoever settles an attempt takes both. A transaction that first stores a row
+/// pointing to the action has to call this before that: the foreign key locks
+/// the action too, but shared. Two that share it each wait for the other as soon
+/// as they settle, until Postgres notices the deadlock a second later.
+pub(crate) async fn lock_attempt_and_action(
 	connection: &impl Connection,
-	attempt: &mut Attempt,
-	appeal: Option<&super::moderation::AppealProofs>,
+	attempt: &Attempt,
 ) -> rpc::Result<()> {
 	// Match lock_for_decision's attempt → action order, before the reward
 	// pool. SQLite already holds the write lock from BEGIN IMMEDIATE.
@@ -1742,6 +1747,15 @@ async fn lock_for_settlement(
 			return Err(rpc::Error::not_found("notFound"));
 		}
 	}
+	Ok(())
+}
+
+async fn lock_for_settlement(
+	connection: &impl Connection,
+	attempt: &mut Attempt,
+	appeal: Option<&super::moderation::AppealProofs>,
+) -> rpc::Result<()> {
+	lock_attempt_and_action(connection, attempt).await?;
 	// A pull may have waited on a webhook or another completion. Appeals
 	// already claimed the rejection in this serializable transaction and
 	// use a scoped conditional save, without general creator read access.

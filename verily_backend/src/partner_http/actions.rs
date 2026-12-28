@@ -57,11 +57,15 @@ use verily_shared::Timestamp;
 use verily_verification::model_input;
 use verily_verification::model_input::ModelInputError;
 
+use super::ANSWER_WAIT;
+use super::ATTEMPTS;
 use super::HttpState;
 use super::authenticate_app;
+use super::begin_until;
 use super::confirmation;
 use super::confirmation::Budget;
 use super::confirmation::problem;
+use super::in_time;
 use super::wait_for_winner;
 use crate::schema::VerilyAppRow;
 use crate::serve::active_owner;
@@ -72,9 +76,6 @@ use crate::serve::external::bound_rule;
 use crate::serve::is_action_safety_held;
 use crate::serve::name;
 
-/// How often a request that loses to another transaction is run from the start.
-const ATTEMPTS: u32 = 3;
-
 /// `POST /api/v1/actions`: a draft under a new key, or an edit of the App's
 /// own draft under a key it already used.
 pub(super) async fn create(
@@ -82,7 +83,7 @@ pub(super) async fn create(
 	headers: HeaderMap,
 	body: Body,
 ) -> Response {
-	answer(&state, &headers, body, |body| {
+	answer(state, headers, body, |body| {
 		Ok(Command::Save(Box::new(Draft::parse(body)?)))
 	})
 	.await
@@ -95,7 +96,7 @@ pub(super) async fn publish(
 	headers: HeaderMap,
 	body: Body,
 ) -> Response {
-	answer(&state, &headers, body, |body| {
+	answer(state, headers, body, |body| {
 		Ok(Command::Publish(Target::parse(id, body)?))
 	})
 	.await
@@ -108,7 +109,7 @@ pub(super) async fn pause(
 	headers: HeaderMap,
 	body: Body,
 ) -> Response {
-	answer(&state, &headers, body, |body| {
+	answer(state, headers, body, |body| {
 		Ok(Command::Pause(Target::parse(id, body)?))
 	})
 	.await
@@ -120,7 +121,7 @@ pub(super) async fn read(
 	id: Result<Path<Uuid>, PathRejection>,
 	headers: HeaderMap,
 ) -> Response {
-	answer_read(&state, &headers, || {
+	answer_read(state, headers, || {
 		let Path(id) = id.map_err(|_| not_found())?;
 		Ok(Command::Read(id))
 	})
@@ -134,7 +135,7 @@ pub(super) async fn find(
 	query: Result<Query<FindFields>, QueryRejection>,
 	headers: HeaderMap,
 ) -> Response {
-	answer_read(&state, &headers, || {
+	answer_read(state, headers, || {
 		let Query(fields) = query.map_err(|_| {
 			invalid("The query takes each of these parameters once, and only: actionKey.")
 		})?;
@@ -288,29 +289,34 @@ impl IntoResponse for Failure {
 ///
 /// The slot is spent first, so a request the App gets wrong still counts, and
 /// outside the loop in [`run`], so a retried one never charges a second.
-async fn admit(db: &Db, headers: &HeaderMap) -> Result<(), Failure> {
-	let refusal = match confirmation::consume(db, headers).await? {
+async fn admit(
+	state: &HttpState,
+	db: &Db,
+	headers: &HeaderMap,
+) -> Result<Id<VerilyAppRow>, Failure> {
+	let refusal = match confirmation::consume(db, &state.charging, headers).await? {
 		Budget::Limited(retry_after) => confirmation::rate_limited(retry_after),
-		Budget::Charged if !confirmation::fresh_timestamp(headers) => {
+		Budget::Charged(_) if !confirmation::fresh_timestamp(headers) => {
 			confirmation::invalid_timestamp()
 		}
-		Budget::Charged => return Ok(()),
+		Budget::Charged(app) => return Ok(app),
 	};
 	Err(Failure::Refused(Box::new(refusal)))
 }
 
 /// Answers a write, whose body is read only once the App is admitted.
 async fn answer(
-	state: &HttpState,
-	headers: &HeaderMap,
+	state: Arc<HttpState>,
+	headers: HeaderMap,
 	body: Body,
 	parse: impl FnOnce(&[u8]) -> Result<Command, Failure>,
 ) -> Response {
 	let db = state.db.system("write an action for its creator's app");
-	if let Err(failure) = admit(&db, headers).await {
-		return failure.into_response();
-	}
-	if !confirmation::json_content_type(headers) {
+	let app = match admit(&state, &db, &headers).await {
+		Ok(app) => app,
+		Err(failure) => return failure.into_response(),
+	};
+	if !confirmation::json_content_type(&headers) {
 		return problem(
 			StatusCode::UNSUPPORTED_MEDIA_TYPE,
 			"unsupported_media_type",
@@ -321,7 +327,7 @@ async fn answer(
 		return confirmation::payload_too_large();
 	};
 	match parse(&bytes) {
-		Ok(command) => run(state, &db, headers, &command).await,
+		Ok(command) => run(state, db, headers, app, command).await,
 		Err(failure) => failure.into_response(),
 	}
 }
@@ -331,13 +337,14 @@ async fn answer(
 /// No cache may keep the answer. It is for one App and can change at any time,
 /// and a cache may store even a 404 unless it is told not to.
 async fn answer_read(
-	state: &HttpState,
-	headers: &HeaderMap,
+	state: Arc<HttpState>,
+	headers: HeaderMap,
 	parse: impl FnOnce() -> Result<Command, Failure>,
 ) -> Response {
 	let db = state.db.system("read an action for its creator's app");
-	let mut response = match admit(&db, headers).await.and_then(|()| parse()) {
-		Ok(command) => run(state, &db, headers, &command).await,
+	let admitted = admit(&state, &db, &headers).await;
+	let mut response = match admitted.and_then(|app| Ok((app, parse()?))) {
+		Ok((app, command)) => run(state, db, headers, app, command).await,
 		Err(failure) => failure.into_response(),
 	};
 	response
@@ -346,24 +353,42 @@ async fn answer_read(
 	response
 }
 
-/// Runs one admitted request from the start until it commits.
-async fn run(state: &HttpState, db: &Db, headers: &HeaderMap, command: &Command) -> Response {
-	for attempt in 0..ATTEMPTS {
-		wait_for_winner(attempt).await;
-		let done = async {
-			let tx = db.begin_serializable().await?;
-			let answer = perform(&tx, &state.backend.0.rewards, headers, command).await?;
-			tx.commit().await?;
-			Ok::<_, Failure>(answer)
+/// Runs one admitted request from the start until it commits, when it's its turn
+/// among the App's others.
+async fn run(
+	state: Arc<HttpState>,
+	db: Db,
+	headers: HeaderMap,
+	app: Id<VerilyAppRow>,
+	command: Command,
+) -> Response {
+	let answer = |end| async move {
+		for attempt in 0..ATTEMPTS {
+			wait_for_winner(attempt).await;
+			let Some(_turn) = state.answering.next(app, end).await else {
+				break;
+			};
+			let done = async {
+				let Some(tx) = begin_until(&db, end).await? else {
+					return Err(Failure::Contended);
+				};
+				let answer = perform(&tx, &state.backend.0.rewards, &headers, &command).await?;
+				tx.commit().await?;
+				Ok::<_, Failure>(answer)
+			}
+			.await;
+			match done {
+				Ok(answer) => return answer.into_response(),
+				Err(Failure::Contended) => {}
+				Err(failure) => return failure.into_response(),
+			}
 		}
-		.await;
-		match done {
-			Ok(answer) => return answer.into_response(),
-			Err(Failure::Contended) => {}
-			Err(failure) => return failure.into_response(),
-		}
-	}
-	Failure::Contended.into_response()
+		Failure::Contended.into_response()
+	};
+	in_time(ANSWER_WAIT, answer).await.unwrap_or_else(|_| {
+		tracing::warn!("a partner action request was not answered in time");
+		Failure::Contended.into_response()
+	})
 }
 
 /// Performs one request and reads back the action the commit will keep. A

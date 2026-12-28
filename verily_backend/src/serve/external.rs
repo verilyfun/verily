@@ -740,6 +740,7 @@ async fn record_confirmation(
 		"verified".clone_into(&mut check.status);
 		check.save(tx).await?;
 	}
+	super::lock_attempt_and_action(tx, &attempt).await?;
 	let row = NewVerilyAppConfirmationRow {
 		app_id: app.id,
 		action_id: action.id,
