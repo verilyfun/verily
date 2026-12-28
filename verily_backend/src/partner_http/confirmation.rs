@@ -46,8 +46,9 @@ const RATE_WINDOW: Duration = Duration::minutes(1);
 const LOCK_WAIT: &str = "2s";
 
 /// How long charging the budget may take in all, with the wait for a free
-/// connection, before the App is told to try again.
-const BUDGET_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// connection, before the App is told to try again. A route without a budget has
+/// as long to check the key.
+pub(super) const BUDGET_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What one authenticated request may do with its App's budget.
 pub(super) enum Budget {

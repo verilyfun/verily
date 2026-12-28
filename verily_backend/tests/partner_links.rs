@@ -73,6 +73,7 @@ use verily_backend::schema::NewEvidence;
 use verily_backend::schema::NewVerilyAppConfirmationReceiptRow;
 use verily_backend::schema::NewVerilyAppConfirmationRow;
 use verily_backend::schema::NewVerilyAppLinkRow;
+use verily_backend::schema::VerificationRequestRow;
 use verily_backend::schema::VerilyAppConfirmationReceiptRow;
 use verily_backend::schema::VerilyAppConfirmationRow;
 use verily_backend::schema::VerilyAppKeyRow;
@@ -1939,15 +1940,21 @@ async fn only_the_bound_partner_can_answer_a_waiting_pull_for_the_exact_attempt(
 	);
 }
 
-#[tokio::test]
-async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call() {
-	let world = world().await;
+/// Someone's pull check that the App said is pending, a day after that.
+struct ExpiredPull {
+	app: VerilyAppCreated,
+	walker: Person,
+	subject: String,
+	opened: AttemptOpened,
+}
+
+async fn expired_pull(world: &World) -> ExpiredPull {
 	let owner = world.person("owner@example.test").await;
 	let walker = world.person("walker@example.test").await;
-	let app = register(&world, &owner, "hiker").await;
-	let action = pull_action(&world, &owner, &app).await;
-	let opened = begin(&world, &walker, &action).await;
-	let subject = link(&world, &walker, &app, "member").await;
+	let app = register(world, &owner, "hiker").await;
+	let action = pull_action(world, &owner, &app).await;
+	let opened = begin(world, &walker, &action).await;
+	let subject = link(world, &walker, &app, "member").await;
 	world.call(&walker.identity, ask(&opened)).await.unwrap();
 	let sys = world.db.system("age waiting pull");
 	let old = Utc::now() - chrono::Duration::hours(25);
@@ -1964,6 +1971,24 @@ async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call(
 		.run(&sys)
 		.await
 		.unwrap();
+	ExpiredPull {
+		app,
+		walker,
+		subject,
+		opened,
+	}
+}
+
+#[tokio::test]
+async fn expired_pull_rejects_late_confirmation_and_settles_once_without_a_call() {
+	let world = world().await;
+	let ExpiredPull {
+		app,
+		walker,
+		subject,
+		opened,
+	} = expired_pull(&world).await;
+	let sys = world.db.system("inspect expired pull");
 	let mut body = event(&subject);
 	body["action"] = json!("pull-walk");
 	body["attempt"] = json!(opened.attempt_id);
@@ -3123,7 +3148,11 @@ async fn empty_postgres(name: &str) -> Db {
 /// Confirms on one server that a test shares between its requests, as an App
 /// that sends several at once does.
 async fn confirm_on(server: Router, key: String, body: String) -> Response {
-	let request = Request::post(CONFIRM)
+	post_on(server, CONFIRM, key, body).await
+}
+
+async fn post_on(server: Router, path: &str, key: String, body: String) -> Response {
+	let request = Request::post(path)
 		.header("authorization", format!("Bearer {key}"))
 		.header("content-type", "application/json")
 		.header("Verily-Timestamp", Utc::now().timestamp())
@@ -3350,6 +3379,99 @@ async fn give_up<T>(request: impl Future<Output = T>, waits: usize) -> bool {
 	.await
 }
 
+/// A request to a route that settles nothing for the App.
+struct Ask {
+	key: String,
+	path: String,
+	body: String,
+	/// The answer when nothing is in its way.
+	works: StatusCode,
+}
+
+impl Ask {
+	async fn send(&self, server: Router) -> Response {
+		post_on(server, &self.path, self.key.clone(), self.body.clone()).await
+	}
+}
+
+/// Exchanges a code, opens a verification request and collects a receipt with
+/// its code, each for an App of its own.
+async fn other_asks(world: &World) -> [Ask; 3] {
+	let owner = world.person("asker@example.test").await;
+	let person = world.person("answerer@example.test").await;
+	let sys = world.db.system("decline a verification request");
+	let request = json!({
+		"kind": "photo",
+		"check": "captureOnly",
+		"shareEvidence": false,
+		"redirectUri": URI,
+		"expiresInSeconds": 600,
+	});
+	let ask = |app: VerilyAppCreated, path: &str, body: &Value, works| Ask {
+		key: app.api_key_once,
+		path: path.to_owned(),
+		body: body.to_string(),
+		works,
+	};
+	let links = register(world, &owner, "links").await;
+	let code = grant(world, &person, &links).await;
+	let opens = register(world, &owner, "opens").await;
+	let collects = register(world, &owner, "collects").await;
+	let opened = post(world, &collects, REQUESTS, &request).await;
+	assert_eq!(opened.status(), StatusCode::CREATED);
+	let mut declined = VerificationRequestRow::query().one(&sys).await.unwrap();
+	declined.status = "declined".into();
+	declined.code_hash = Some(sha256_hex(b"walk"));
+	declined.code_expires_at = Some(declined.expires_at);
+	declined.save(&sys).await.unwrap();
+	let receipt = format!("{REQUESTS}/{}/receipt", declined.id);
+	[
+		ask(links, EXCHANGE, &code, StatusCode::OK),
+		ask(opens, REQUESTS, &request, StatusCode::CREATED),
+		ask(collects, &receipt, &json!({"code": "walk"}), StatusCode::OK),
+	]
+}
+
+/// How many links were made, link codes used, verification requests opened and
+/// receipt codes used.
+async fn kept(world: &World) -> [u64; 4] {
+	let sys = world.db.system("see what an App's requests have changed");
+	let links = VerilyAppLinkRow::query().count(&sys);
+	let codes = VerilyAppLinkCodeRow::query()
+		.filter(|row| row.exchanged_at.is_not_null())
+		.count(&sys);
+	let requests = VerificationRequestRow::query().count(&sys);
+	let receipts = VerificationRequestRow::query()
+		.filter(|row| row.code_used_at.is_not_null())
+		.count(&sys);
+	let (links, codes, requests, receipts) = tokio::join!(links, codes, requests, receipts);
+	[links, codes, requests, receipts].map(Result::unwrap)
+}
+
+/// Locks what each of [`other_asks`] writes or points to.
+async fn hold_rows(world: &World) -> leptoskit_db::Tx {
+	let sys = world.db.system("hold the rows that an App's requests need");
+	let tx = sys.begin().await.unwrap();
+	for table in [
+		"verily_app_link_codes",
+		"verily_apps",
+		"verification_requests",
+	] {
+		let sql = format!("SELECT id FROM {table} FOR UPDATE");
+		tx.execute(Statement::new(sql, Vec::new())).await.unwrap();
+	}
+	tx
+}
+
+/// A server with one connection, so that whoever asks for that next gets
+/// whatever a request left on it.
+async fn one_connection(world: &World) -> (Db, Router) {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let one = PoolOptions { max_connections: 1 };
+	let one = Db::connect_with(&url, one).await.unwrap();
+	(one.clone(), router(one, world.backend.clone()))
+}
+
 /// A request can be given up at any moment, by its App or at a time limit, and
 /// its connection isn't left in the middle of a transaction then. The next write
 /// on it would report success, and be lost.
@@ -3363,41 +3485,217 @@ async fn postgres_a_request_given_up_at_any_moment_loses_no_later_write() {
 	let action = publish(&world, &app).await;
 	let subject = link(&world, &person, &app, "member").await;
 	begin(&world, &person, &action).await;
-	let body = event(&subject).to_string();
+	let confirm = Ask {
+		key: app.api_key_once.clone(),
+		path: CONFIRM.to_owned(),
+		body: event(&subject).to_string(),
+		works: StatusCode::ACCEPTED,
+	};
 
-	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
-	let mut waits = 0;
-	loop {
-		waits += 1;
-		// With one connection, the next write follows whatever is left on it. A new
-		// one has prepared nothing yet, so each request waits equally often.
-		let one = PoolOptions { max_connections: 1 };
-		let one = Db::connect_with(&url, one).await.unwrap();
-		let server = router(one.clone(), world.backend.clone());
-		let request = confirm_on(server, app.api_key_once.clone(), body.clone());
-		let given_up = give_up(request, waits).await;
-		let name = format!("hiker {waits}");
-		VerilyAppRow::update()
-			.filter(|row| row.id.eq(partner_app(&app)))
-			.set(|row| row.name, name.clone())
-			.run(&one.system("write after a request was given up"))
-			.await
-			.unwrap();
-		// Everybody else sees it.
-		let saved = VerilyAppRow::get(&world.db, partner_app(&app))
-			.await
-			.unwrap();
-		assert_eq!(saved.name, name, "lost a write");
-		if !given_up {
-			break;
+	for ask in other_asks(&world).await.iter().chain([&confirm]) {
+		let mut waits = 0;
+		loop {
+			waits += 1;
+			// A new connection has prepared nothing yet, so each request waits
+			// equally often.
+			let (one, server) = one_connection(&world).await;
+			let given_up = give_up(ask.send(server), waits).await;
+			let name = format!("hiker {waits}");
+			VerilyAppRow::update()
+				.filter(|row| row.id.eq(partner_app(&app)))
+				.set(|row| row.name, name.clone())
+				.run(&one.system("write after a request was given up"))
+				.await
+				.unwrap();
+			// Everybody else sees it.
+			let saved = VerilyAppRow::get(&world.db, partner_app(&app))
+				.await
+				.unwrap();
+			assert_eq!(saved.name, name, "lost a write after {}", ask.path);
+			if !given_up {
+				break;
+			}
 		}
+		// An exchange is one step. The others were given up in both of theirs: while
+		// the key was checked, or the budget charged, and while they settled.
+		let steps = if ask.path == EXCHANGE { 1 } else { 2 };
+		assert!(waits > steps, "{} was given up {waits} times", ask.path);
 	}
-	// It was given up both while its budget was charged and while it settled.
-	assert!(waits > 2, "{waits}");
 	let server = router(world.db.clone(), world.backend.clone());
-	let answer = confirm_on(server, app.api_key_once.clone(), body).await;
-	let answer = read(answer, StatusCode::ACCEPTED).await;
+	let answer = read(confirm.send(server).await, confirm.works).await;
 	assert_eq!(answer["status"], "duplicate");
+}
+
+/// An App hears in time that it can send its request again, and that's true:
+/// nothing of the first one happens after that, and its code still works.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_in_time_test with PostGIS"]
+async fn postgres_a_request_that_is_held_up_ends_in_its_time_and_changes_nothing() {
+	let world = support::world_on(empty_postgres("verily_app_in_time_test").await);
+	let asks = other_asks(&world).await;
+	let before = kept(&world).await;
+	let mut servers = Vec::new();
+	for _ in &asks {
+		servers.push(one_connection(&world).await);
+	}
+	let send = async || {
+		let sent = asks
+			.iter()
+			.zip(&servers)
+			.map(|(ask, (_, server))| ask.send(server.clone()));
+		let sent = futures_util::future::join_all(sent);
+		let answers = tokio::time::timeout(std::time::Duration::from_secs(20), sent).await;
+		answers.expect("a request waits for the database for ever")
+	};
+	let held_up = async || {
+		for (answer, ask) in send().await.iter().zip(&asks) {
+			let status = answer.status();
+			assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{}", ask.path);
+		}
+	};
+	let nothing_changes = async || {
+		for (one, _) in &servers {
+			for _ in 0..5 {
+				one.begin().await.unwrap().rollback().await.unwrap();
+			}
+		}
+		assert_eq!(kept(&world).await, before);
+	};
+
+	// None gets a connection until its time is over.
+	let mut held = Vec::new();
+	for (one, _) in &servers {
+		held.push(one.begin().await.unwrap());
+	}
+	held_up().await;
+	for connection in held {
+		connection.rollback().await.unwrap();
+	}
+	nothing_changes().await;
+
+	// Each waits for a row that it writes or points to.
+	let all_wait = async || {
+		let all = support::eventually(async || waiting(&world).await.0 == 3).await;
+		assert!(all, "requests that don't wait for a row");
+	};
+	let rows = hold_rows(&world).await;
+	tokio::join!(held_up(), all_wait());
+	let all_end = support::eventually(async || waiting(&world).await.0 == 0).await;
+	assert!(all_end, "connections that outlast their time");
+	rows.rollback().await.unwrap();
+	nothing_changes().await;
+
+	// Now it gets the row just before its end, and there's no time left for a
+	// commit that takes longer than usual.
+	let sys = world.db.system("make a commit slow");
+	sys.run_script(
+		"CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql AS
+		 $$ BEGIN PERFORM pg_sleep(0.3); RETURN NULL; END $$;
+		 CREATE CONSTRAINT TRIGGER wait AFTER UPDATE ON verily_app_link_codes
+		 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait();
+		 CREATE CONSTRAINT TRIGGER wait AFTER INSERT OR UPDATE ON verification_requests
+		 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait();",
+	)
+	.await
+	.unwrap();
+	let rows = hold_rows(&world).await;
+	tokio::join!(held_up(), async {
+		all_wait().await;
+		tokio::time::sleep(std::time::Duration::from_millis(9_800)).await;
+		rows.rollback().await.unwrap();
+	});
+	nothing_changes().await;
+	for (answer, ask) in send().await.iter().zip(&asks) {
+		assert_eq!(answer.status(), ask.works, "{}", ask.path);
+	}
+}
+
+/// An App can ask for several things at the same moment, on any number of
+/// servers, and what loses to another one is tried again. On one server they take
+/// turns, so an App that hangs up and asks again leaves one connection waiting.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_turns_test with PostGIS"]
+async fn postgres_an_app_asks_at_once_and_waits_on_one_connection() {
+	let world = support::world_on(empty_postgres("verily_app_turns_test").await);
+	let asks = other_asks(&world).await;
+	let [_, open, _] = &asks;
+	let server = || router(world.db.clone(), world.backend.clone());
+	let burst = futures_util::future::join_all((0..16).map(|_| open.send(server()))).await;
+	for answer in burst {
+		assert_eq!(answer.status(), open.works);
+	}
+
+	let rows = hold_rows(&world).await;
+	for (others, ask) in (0..).zip(&asks) {
+		// Two Apps can share a queue, and then they'd wait on one connection too.
+		let server = server();
+		let again = hang_up((0..8).map(|_| ask.send(server.clone())));
+		let most = most_waiting(&world, again).await;
+		assert_eq!(most, others + 1, "connections after {}", ask.path);
+	}
+	rows.rollback().await.unwrap();
+}
+
+/// A request doesn't wait until the use of its key is recorded. The record waits
+/// for the key's row, but only for a moment, and is lost then.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_key_use_test with PostGIS"]
+async fn postgres_a_keys_use_is_recorded_in_a_moment_or_not_at_all() {
+	let world = support::world_on(empty_postgres("verily_app_key_use_test").await);
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let sys = world.db.system("hold a key's row");
+	let used = async || {
+		let key = VerilyAppKeyRow::query().one(&sys).await.unwrap();
+		key.last_used_at.is_some()
+	};
+	let wrong = json!({"code": "walk", "redirectUri": URI});
+
+	let other = sys.begin().await.unwrap();
+	other
+		.execute(Statement::new(
+			"SELECT id FROM verily_app_keys FOR UPDATE",
+			Vec::new(),
+		))
+		.await
+		.unwrap();
+	invalid(exchange(&world, &app, &wrong).await).await;
+	assert!(support::eventually(async || waiting(&world).await.0 == 1).await);
+	assert!(support::eventually(async || waiting(&world).await.0 == 0).await);
+	other.rollback().await.unwrap();
+	assert!(!used().await);
+	invalid(exchange(&world, &app, &wrong).await).await;
+	assert!(support::eventually(used).await);
+}
+
+/// A pull check and somebody else's decision about the same attempt both finish,
+/// because each has the attempt for itself before it stores anything that points
+/// to it. Two that share it would each wait until the other lets go of it.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_pull_order_test with PostGIS"]
+async fn postgres_a_pull_check_locks_its_attempt_before_it_writes() {
+	let world = support::world_on(empty_postgres("verily_app_pull_order_test").await);
+	let ExpiredPull { walker, opened, .. } = expired_pull(&world).await;
+	let sys = world.db.system("decide about an attempt");
+	let other = sys.begin().await.unwrap();
+	let sql = |text: &str| Statement::new(text, Vec::new());
+	// What a stored proof takes, and then what every decision does.
+	let share = sql("SELECT id FROM attempts FOR KEY SHARE");
+	other.execute(share).await.unwrap();
+	let decide = async {
+		assert!(support::eventually(async || waiting(&world).await.0 == 1).await);
+		let lock = "SELECT a.id FROM attempts a JOIN actions act ON act.id = a.action_id FOR \
+		            UPDATE OF a, act";
+		other.execute(sql(lock)).await.unwrap();
+		other.commit().await.unwrap();
+	};
+	let sweep = verily_backend::jobs::run_pull_check_sweep(&world.db, &world.backend);
+	let (swept, ()) = tokio::join!(sweep, decide);
+	assert_eq!(swept.unwrap(), 1);
+	assert_eq!(
+		world.call(&walker.identity, status(&opened)).await.unwrap(),
+		Some(("hiker".into(), AppProofPhase::Expired))
+	);
 }
 
 /// Everybody that an App confirms at once is confirmed, an event that comes
