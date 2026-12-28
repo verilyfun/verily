@@ -369,7 +369,9 @@ async fn run(
 				break;
 			};
 			let done = async {
-				let tx = begin_until(&db, end).await?;
+				let Some(tx) = begin_until(&db, end).await? else {
+					return Err(Failure::Contended);
+				};
 				let answer = perform(&tx, &state.backend.0.rewards, &headers, &command).await?;
 				tx.commit().await?;
 				Ok::<_, Failure>(answer)

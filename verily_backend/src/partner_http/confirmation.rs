@@ -200,6 +200,10 @@ async fn charge(
 		return Err(StatusCode::SERVICE_UNAVAILABLE);
 	};
 	let tx = db.begin().await.map_err(unavailable)?;
+	let tx = super::unless_over(tx, end).await.map_err(unavailable)?;
+	let Some(tx) = tx else {
+		return Err(StatusCode::SERVICE_UNAVAILABLE);
+	};
 	let app = lock_app(&tx, key.app_id, end).await.map_err(unavailable)?;
 	let app = match super::working_app(&tx, app).await {
 		Ok(app) => app,

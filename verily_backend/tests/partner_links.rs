@@ -3521,6 +3521,86 @@ async fn postgres_a_confirmation_that_is_given_up_ends_in_its_time() {
 	assert_eq!(answer["status"], "accepted");
 }
 
+/// Confirms on a server with one connection, and takes that away after `steps`
+/// uses of it until the App has heard that nothing happened. Returns how often
+/// it was charged and confirmed something by then, unless it was done before.
+async fn confirm_without_a_connection(
+	world: &World,
+	app: &VerilyAppCreated,
+	body: &str,
+	steps: usize,
+) -> Option<(i64, u64)> {
+	let kept = async || {
+		let stored = VerilyAppConfirmationRow::query()
+			.filter(|row| row.app_id.eq(partner_app(app)))
+			.count(&world.db.system("see what an App has confirmed"))
+			.await
+			.unwrap();
+		(budget(world, app).await.1, stored)
+	};
+	let pause = || tokio::time::sleep(std::time::Duration::from_millis(50));
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	let one = PoolOptions { max_connections: 1 };
+	let one = Db::connect_with(&url, one).await.unwrap();
+	let server = router(one.clone(), world.backend.clone());
+	let mut held = one.begin().await.unwrap();
+	let (charged, stored) = kept().await;
+	let key = app.api_key_once.clone();
+	let request = tokio::spawn(confirm_on(server, key, body.to_owned()));
+	for _ in 0..steps {
+		// The request waits for the connection by now, and gets it first.
+		pause().await;
+		let (next, given) = tokio::join!(one.begin(), held.rollback());
+		given.unwrap();
+		held = next.unwrap();
+	}
+	pause().await;
+	if request.is_finished() {
+		read(request.await.unwrap(), StatusCode::ACCEPTED).await;
+		return None;
+	}
+	let before = kept().await;
+	let answer = request.await.unwrap();
+	assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE, "{steps}");
+	held.rollback().await.unwrap();
+	// Whatever still waited for the connection gets it before each of these.
+	for _ in 0..5 {
+		pause().await;
+		one.begin().await.unwrap().rollback().await.unwrap();
+	}
+	assert_eq!(kept().await, before, "changed after its time, {steps}");
+	Some((before.0 - charged, before.1 - stored))
+}
+
+/// A connection can come free for a request when its time is over, and then
+/// nothing is charged or stored any more: its App has heard that it has to send
+/// it again.
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_app_late_connection_test with PostGIS"]
+async fn postgres_a_request_that_gets_a_connection_after_its_time_changes_nothing() {
+	let world = support::world_on(empty_postgres("verily_app_late_connection_test").await);
+	let person = world.person("walker@example.test").await;
+	let mut requests = Vec::new();
+	for steps in 0..12 {
+		let owner = world.person(&format!("owner-{steps}@example.test")).await;
+		let app = register(&world, &owner, &format!("hiker-{steps}")).await;
+		let action = publish(&world, &app).await;
+		let subject = link(&world, &person, &app, "member").await;
+		begin(&world, &person, &action).await;
+		requests.push((steps, app, event(&subject).to_string()));
+	}
+	let ends = futures_util::future::join_all(
+		requests
+			.iter()
+			.map(|(steps, app, body)| confirm_without_a_connection(&world, app, body, *steps)),
+	)
+	.await;
+	// They lost it before they were charged, between that and settling, and never.
+	for end in [Some((0, 0)), Some((1, 0)), None] {
+		assert!(ends.contains(&end), "{ends:?}");
+	}
+}
+
 #[tokio::test]
 async fn a_key_revoked_while_the_body_arrives_confirms_nothing_and_still_counts() {
 	let world = world().await;

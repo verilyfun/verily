@@ -571,12 +571,15 @@ where
 	Ok(done.expect("a partner request doesn't panic"))
 }
 
-/// Begins a serializable transaction that Postgres ends soon after `end`.
+/// Begins a serializable transaction that Postgres ends soon after `end`, or none
+/// if that has passed.
 ///
 /// Nobody hears its answer then, and it keeps what it has locked. The limits for
 /// one statement or one lock start again with the next.
-async fn begin_until(db: &Db, end: Instant) -> Result<Tx, DbError> {
-	let tx = db.begin_serializable().await?;
+async fn begin_until(db: &Db, end: Instant) -> Result<Option<Tx>, DbError> {
+	let Some(tx) = unless_over(db.begin_serializable().await?, end).await? else {
+		return Ok(None);
+	};
 	if tx.dialect() == Dialect::Postgres {
 		tx.execute(Statement::new(
 			"SELECT set_config('transaction_timeout', $1, true)",
@@ -584,7 +587,18 @@ async fn begin_until(db: &Db, end: Instant) -> Result<Tx, DbError> {
 		))
 		.await?;
 	}
-	Ok(tx)
+	Ok(Some(tx))
+}
+
+/// `tx`, or none if `end` has passed. It can take any time until a connection is
+/// free for it, and its App has heard by then that nothing happened.
+async fn unless_over(tx: Tx, end: Instant) -> Result<Option<Tx>, DbError> {
+	if Instant::now() < end {
+		return Ok(Some(tx));
+	}
+	// Dropped, it would close its connection.
+	tx.rollback().await?;
+	Ok(None)
 }
 
 /// The `transaction_timeout` that is over [`LINGER`] after `end`. It counts from
@@ -737,7 +751,7 @@ async fn settle_confirmation(
 		let Some(_turn) = state.answering.next(app, end).await else {
 			break;
 		};
-		let Ok(tx) = begin_until(&db, end).await else {
+		let Ok(Some(tx)) = begin_until(&db, end).await else {
 			break;
 		};
 		// Recheck the key in the transaction that settles, because the key
