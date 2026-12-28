@@ -179,7 +179,10 @@ fn json_content_type(headers: &HeaderMap) -> bool {
 	let Some((kind, subtype)) = media.split_once('/') else {
 		return false;
 	};
+	// A name has no slash, space or quote in it, so `a/b+json` isn't one.
+	let is_name = |byte: u8| byte.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&byte);
 	kind.eq_ignore_ascii_case("application")
+		&& subtype.bytes().all(is_name)
 		&& (subtype.eq_ignore_ascii_case("json")
 			|| subtype
 				.rsplit_once('+')

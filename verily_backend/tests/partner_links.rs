@@ -4507,6 +4507,11 @@ async fn every_route_refuses_the_same_fault_in_the_same_words() {
 			media,
 			Has("content-type", Some("text/plain")),
 		),
+		(
+			"a type that isn't one",
+			media,
+			Has("content-type", Some("application/foo/bar+json")),
+		),
 		("too large", size, Sends(&large)),
 		("empty", json, Sends("")),
 		("not JSON", json, Sends(SECRET)),
@@ -4661,6 +4666,45 @@ async fn an_id_that_cannot_be_one_is_not_found() {
 				refusal(answer, StatusCode::NOT_FOUND, "not_found", None).await;
 			}
 		}
+	}
+}
+
+#[tokio::test]
+async fn only_a_body_sent_as_json_redeems_a_code() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let sent_as = |media: &str, body: &Value| {
+		let mut request = signed(&app, "POST", EXCHANGE, &body.to_string());
+		request
+			.headers_mut()
+			.insert("content-type", media.parse().unwrap());
+		send(&world, request)
+	};
+	let body = grant(&world, &owner, &app).await;
+	for media in [
+		"",
+		"json",
+		"text/json",
+		"application/",
+		"application/xml",
+		"application/jsonp",
+		"application/foo/json",
+		"application/foo/bar+json",
+		"application/foo bar+json",
+		"application/json, text/plain",
+	] {
+		let (status, code) = (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+		refusal(sent_as(media, &body).await, status, code, None).await;
+	}
+	// None of them spent it.
+	read(sent_as("application/json", &body).await, StatusCode::OK).await;
+	for media in [
+		"Application/JSON; charset=utf-8",
+		"application/vnd.example.v1+json",
+	] {
+		let body = grant(&world, &owner, &app).await;
+		read(sent_as(media, &body).await, StatusCode::OK).await;
 	}
 }
 

@@ -281,8 +281,10 @@ subject. The attempt keeps its result. Reusing the id with different fields is
 409 `event_conflict`. A rejection receipt keeps the decision and a fingerprint
 of those fields, never the event body.
 
-Only a decision is stored. Any other refusal leaves the id unused, so the App can
-send the same event again. Three of them are this route's own: 403
+Only a decision is stored. Any other refusal below 500 leaves the id unused, so
+the App can send the same event again. After a 500 or a 503 it should do that
+too, with the same fields. The event may have been stored all the same, and the
+answer then says what became of it. Three refusals are this route's own: 403
 `account_unavailable` (the participant's or the creator's account can't be used
 now), 404 `not_found` (this App can't confirm this action for this person, for
 example because they are its creator), and 409 `not_ready` (Verily holds the
