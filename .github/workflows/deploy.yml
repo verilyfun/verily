@@ -1,49 +1,65 @@
-# Deploys a stable release tag to LeptosKit Cloud production.
+# Deploys a stable release to LeptosKit Cloud production from main.
 #
-# Pushing a protected, strict vX.Y.Z tag runs this workflow. The preflight job
-# has no environment and no secret; it validates the exact tag commit on main,
-# its CI result, and the pack/Cloud configuration. The deploy job enters the
-# production environment, rechecks current refs immediately before deploying,
-# and uses the project's pinned CLI. See docs/deploying.md.
+# The workflow runs on main after the release workflow completes for a tag
+# push, and also has a main-only manual recovery path. It runs the trusted main
+# validation script before checking out any released source, requires a
+# published stable GitHub release for the tag and exact SHA, and uses no
+# secrets until the final recheck passes. See docs/deploying.md.
 name: deploy
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_run:
+    workflows: ["release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Stable release tag to redeploy, such as v0.1.0"
+        required: true
+        type: string
 
 permissions:
   contents: read
+  actions: read
+
+env:
+  EVENT_NAME: ${{ github.event_name }}
+  RUN_STATUS: ${{ github.event.workflow_run.status }}
+  RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+  RUN_EVENT: ${{ github.event.workflow_run.event }}
+  RUN_PATH: ${{ github.event.workflow_run.path }}
+  RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+  RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+  RUN_HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+  RUN_HEAD_FORK: ${{ github.event.workflow_run.head_repository.fork }}
+  DISPATCH_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || '' }}
 
 jobs:
   preflight:
-    name: verify release
+    if: github.ref == 'refs/heads/main' && github.ref_type == 'branch'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    permissions:
-      contents: read
-      # Reads whether ci passed on the exact commit.
-      actions: read
     steps:
-      - name: Check out the exact release commit
+      - name: Check out trusted main validation script
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.sha }}
+          ref: main
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
 
-      - name: Validate release tag, main ancestry, CI, and Cloud prerequisites
+      - name: Validate release provenance on main
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          REF_PROTECTED: ${{ github.ref_protected }}
-        run: tool/check_release.sh
+        run: |
+          set -euo pipefail
+          git fetch --force --prune --prune-tags --tags origin '+refs/heads/main:refs/remotes/origin/main'
+          tool/check_release.sh
 
   deploy:
-    name: deploy production
     needs: preflight
-    if: github.ref_type == 'tag' && github.ref_protected == true
+    if: github.ref == 'refs/heads/main' && github.ref_type == 'branch'
     runs-on: ubuntu-24.04
     # The cloud gives one build an hour.
     timeout-minutes: 90
@@ -54,10 +70,10 @@ jobs:
       group: deploy-production
       cancel-in-progress: false
     steps:
-      - name: Check out the verified release commit
+      - name: Check out trusted main validation script
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.sha }}
+          ref: main
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
@@ -67,16 +83,35 @@ jobs:
       - name: Install the pinned LeptosKit CLI
         run: cargo install leptoskit_cli --version 0.5.2 --locked
 
-      # Recheck against the refs and tags that exist now, not only at preflight
-      # time, immediately before the step that reads the production token.
-      - name: Recheck release against current refs
+      - name: Keep trusted main validation script for final recheck
+        run: install -m 0755 tool/check_release.sh "$RUNNER_TEMP/check_release.sh"
+
+      - name: Validate release provenance before checking out released source
+        id: validate
         shell: bash
         env:
-          REF_PROTECTED: ${{ github.ref_protected }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git fetch --force --prune --prune-tags --tags origin '+refs/heads/main:refs/remotes/origin/main'
-          tool/check_release.sh --skip-ci
+          tool/check_release.sh
+
+      - name: Check out validated release commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ steps.validate.outputs.commit }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Revalidate current refs from trusted main script before deploy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --force --prune --prune-tags --tags origin '+refs/heads/main:refs/remotes/origin/main'
+          bash "$RUNNER_TEMP/check_release.sh" --expect-head
 
       - name: Deploy to LeptosKit Cloud
         shell: bash

@@ -907,7 +907,7 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 }
 
 #[test]
-fn deploy_workflow_guards_protected_release_tags_and_production() {
+fn deploy_workflow_runs_on_main_with_release_evidence_and_trusted_validation() {
 	let root = repo_root();
 	let deploy_yml = fs::read_to_string(root.join(".github/workflows/deploy.yml"))
 		.expect("failed to read .github/workflows/deploy.yml");
@@ -917,12 +917,16 @@ fn deploy_workflow_guards_protected_release_tags_and_production() {
 		.expect("failed to read docs/deploying.md");
 
 	assert!(
-		!deploy_yml.contains("workflow_dispatch") && !deploy_yml.contains("pull_request"),
-		"deploy.yml must run only from release tag pushes"
+		deploy_yml.contains("workflow_run:")
+			&& deploy_yml.contains("workflows: [\"release\"]")
+			&& deploy_yml.contains("types: [completed]"),
+		"deploy.yml must follow the release workflow's completed tag-push run"
 	);
 	assert!(
-		deploy_yml.contains("tags:") && deploy_yml.contains("\"v*\""),
-		"deploy.yml must trigger on release tags"
+		deploy_yml.contains("workflow_dispatch:")
+			&& deploy_yml.contains("release_tag:")
+			&& !deploy_yml.contains("pull_request"),
+		"deploy.yml must offer a stable-tag main-only dispatch path and no pull_request path"
 	);
 	assert!(
 		!deploy_yml.contains("github.ref_name") && !deploy_yml.contains("${{ github.ref }}"),
@@ -937,6 +941,19 @@ fn deploy_workflow_guards_protected_release_tags_and_production() {
 		check_release.starts_with("#!/usr/bin/env bash\n"),
 		"tool/check_release.sh must be a bash script"
 	);
+	assert!(
+		deploy_yml
+			.matches("github.ref == 'refs/heads/main'")
+			.count()
+			>= 2,
+		"both deploy jobs must run only on main"
+	);
+	assert!(
+		!deploy_yml.contains("actions/cache")
+			&& !deploy_yml.contains("upload-artifact")
+			&& !deploy_yml.contains("download-artifact"),
+		"deploy.yml must not use untrusted artifacts or caches"
+	);
 
 	let (preflight, deploy) = deploy_yml
 		.split_once("\n  deploy:\n")
@@ -950,13 +967,28 @@ fn deploy_workflow_guards_protected_release_tags_and_production() {
 		"preflight must use the shared release validation script"
 	);
 	for guard in [
-		"REF_PROTECTED",
+		"GITHUB_EVENT_NAME",
+		"workflow_run",
+		"workflow_dispatch",
+		"RUN_CONCLUSION",
+		"RUN_EVENT",
+		"RUN_PATH",
+		"RUN_HEAD_REPOSITORY",
+		"RUN_HEAD_FORK",
 		"stable_regex=",
+		"show-ref --verify",
 		"merge-base --is-ancestor",
 		"origin/main",
 		"sort -V",
+		"git show \"$commit:leptoskit.toml\"",
+		"releases/tags/",
+		"releases/latest",
+		"published_at",
+		"prerelease == false",
 		"actions/workflows/ci.yml/runs",
 		"head_sha",
+		"--expect-head",
+		"GITHUB_OUTPUT",
 		".leptoskitignore",
 		"[cloud]",
 		"[cloud.environments.production]",
@@ -977,23 +1009,39 @@ fn deploy_workflow_guards_protected_release_tags_and_production() {
 			&& deploy.contains("cancel-in-progress: false"),
 		"deploy.yml must serialize production releases without cancelling a rollout"
 	);
-	assert!(
-		deploy.contains("secrets.LEPTOSKIT_CLOUD_TOKEN"),
-		"deploy.yml must keep the Cloud token in the deploy job"
-	);
-	assert!(
-		deploy.contains("git fetch --force") && deploy.contains("tool/check_release.sh --skip-ci"),
-		"deploy.yml must recheck against current refs before deploying"
-	);
-	let recheck_at = deploy
-		.find("Recheck release against current refs")
-		.expect("deploy.yml must recheck for a stale tag before deploying");
+	let main_checkout = deploy
+		.find("ref: main")
+		.expect("deploy.yml must check out trusted main first");
+	let script_copy = deploy
+		.find("Keep trusted main validation script for final recheck")
+		.expect("deploy.yml must preserve the trusted main validation script");
+	let first_validate = deploy
+		.find("Validate release provenance before checking out released source")
+		.expect("deploy.yml must validate provenance before checking out released source");
+	let release_checkout = deploy
+		.find("Check out validated release commit")
+		.expect("deploy.yml must check out the validated release commit");
+	let final_recheck = deploy
+		.find("Revalidate current refs from trusted main script before deploy")
+		.expect("deploy.yml must recheck current refs before deploying");
 	let secret_at = deploy
 		.find("secrets.LEPTOSKIT_CLOUD_TOKEN")
 		.expect("deploy.yml must use the production Cloud token");
 	assert!(
-		recheck_at < secret_at,
-		"deploy.yml must recheck the release is current before using the Cloud token"
+		main_checkout < script_copy
+			&& script_copy < first_validate
+			&& first_validate < release_checkout
+			&& release_checkout < final_recheck
+			&& final_recheck < secret_at,
+		"deploy.yml must run trusted main validation before release checkout and secrets only after final recheck"
+	);
+	assert!(
+		deploy.contains("bash \"$RUNNER_TEMP/check_release.sh\" --expect-head")
+			&& deploy
+				.matches("git fetch --force --prune --prune-tags --tags")
+				.count()
+				>= 2,
+		"deploy.yml must recheck current refs against the released checkout before deploying"
 	);
 	assert!(
 		deploy.contains("lk cloud deploy --project verily --environment production"),
@@ -1006,7 +1054,10 @@ fn deploy_workflow_guards_protected_release_tags_and_production() {
 		"LEPTOSKIT_CLOUD_TOKEN",
 		"lk cloud deploy --project verily --environment production",
 		"vX.Y.Z",
-		"tool/check_release.sh --skip-ci",
+		"workflow_run",
+		"published",
+		"tool/check_release.sh",
+		"--expect-head",
 	] {
 		assert!(
 			deploy_doc.contains(expected),

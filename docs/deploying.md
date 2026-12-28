@@ -1,26 +1,36 @@
 # Deploying to LeptosKit Cloud
 
 Verily runs on [LeptosKit Cloud](https://leptoskit.dev/guide/41-leptoskit-cloud.html)
-as the project `verily`. Pushing a protected stable `vX.Y.Z` tag on `main`
-deploys its exact commit to the `production` environment through the project's
-pinned LeptosKit CLI. Store uploads stay on the separate
+as the project `verily`. A published stable `vX.Y.Z` GitHub release whose tag
+points at an exact commit on `main` is deployed to the `production` environment
+through the project's pinned LeptosKit CLI. Store uploads stay on the separate
 [release workflow](../.github/workflows/release.yml) and its policy.
 
 ## What a release does
 
-1. Pushing a strict `vX.Y.Z` tag starts the
-   [deploy workflow](../.github/workflows/deploy.yml). The tag must be a
-   protected ref on `main`, resolve to the exact workflow commit, and be the
-   newest stable release tag on `main`.
-2. The `preflight` job runs without a GitHub environment or secret. It runs
-   [`tool/check_release.sh`](../tool/check_release.sh), which refuses a
-   non-release tag, an unprotected tag, a commit off `main`, a stale tag, a
-   missing or failed CI push run on that exact commit, or missing Cloud/pack
-   prerequisites.
-3. Only after preflight passes does the `deploy` job enter the `production`
-   environment and the serialized `deploy-production` concurrency group. It
-   checks out the same commit, installs the pinned CLI (`leptoskit_cli` 0.5.2),
-   refreshes `origin/main` and tags, and runs `tool/check_release.sh --skip-ci`
+1. Pushing a strict `vX.Y.Z` tag runs the [release workflow](../.github/workflows/release.yml).
+   That workflow remains a no-op for stores when `[publish]` tables are absent,
+   so its success alone never authorizes production.
+2. When that tag-push workflow run completes, the
+   [deploy workflow](../.github/workflows/deploy.yml) runs on `main` through
+   `workflow_run`. A manual `workflow_dispatch` on `main` is available as a
+   recovery path with the same validation.
+3. The unprivileged `preflight` job checks out trusted `main` and runs
+   [`tool/check_release.sh`](../tool/check_release.sh). It verifies the
+   release-workflow source is the same repository at
+   `.github/workflows/release.yml`, from a push event, completed successfully;
+   the tag is strict stable `vX.Y.Z`; the current git tag points at the exact
+   commit on `main`; the tag is the newest stable release on `main`; a
+   published, non-prerelease GitHub release matches the tag and is the latest
+   published release; `[app].version` at that commit matches the tag; CI passed
+   on that exact commit; and the pack/Cloud configuration is present.
+   Released source is read as git data here, not checked out or executed.
+4. Only after preflight passes does the `deploy` job enter the restricted
+   `production` GitHub environment. It checks out trusted `main`, installs the
+   pinned CLI (`leptoskit_cli` 0.5.2), validates release provenance from the
+   trusted main script before checking out the released commit, then checks out
+   that exact validated commit. It refreshes `origin/main` and tags and runs
+   the trusted main copy of the validation script with `--expect-head`
    immediately before reading `LEPTOSKIT_CLOUD_TOKEN`. It refuses an empty
    token before running:
 
@@ -28,33 +38,41 @@ pinned LeptosKit CLI. Store uploads stay on the separate
    lk cloud deploy --project verily --environment production
    ```
 
-4. LeptosKit Cloud builds the [`Dockerfile`](../Dockerfile), applies the
-   database migrations as the new version starts, and moves traffic once
-   `/readyz` answers. A failed build or startup leaves the previous deployment
-   serving and turns the workflow run red.
+5. LeptosKit Cloud builds the [`Dockerfile`](../Dockerfile), applies database
+   migrations as the new version starts, and moves traffic once `/readyz`
+   answers. A failed build or startup leaves the previous deployment serving.
 
-[`leptoskit.toml`](../leptoskit.toml) has the `[cloud]` table that links the
-`verily` project and keeps production awake for its in-server job worker.
-[`.leptoskitignore`](../.leptoskitignore) keeps public test certificates and
-the example environment file out of the upload while preserving every
-Dockerfile build input.
+[`leptoskit.toml`](../leptoskit.toml) has the `[cloud]` table linking the
+`verily` project and keeping production awake for its in-server job worker.
+[`.leptoskitignore`](../.leptoskitignore) excludes public test certificates
+and the example environment file while preserving every Dockerfile build
+input. The production environment remains restricted to deployments from
+`main`; no repository or environment settings are changed by this workflow.
 
 ## Prerequisites
 
 Setting these up is a reviewed repository or Cloud change, never part of a
 release deploy.
 
-### Repository protections
+### Release evidence
 
-- Protect `main` with the required checks and reviews needed for release
-  commits.
-- Protect release tags with a ruleset that allows creating, updating and
-  deleting `v*` tags only from trusted maintainers, so `github.ref_protected`
-  is true for release tags and a tag cannot be moved to another commit.
-- Restrict the `production` GitHub environment to the protected release tag
-  refs that may deploy from this workflow, and keep its secret
-  `LEPTOSKIT_CLOUD_TOKEN` scoped to that environment. The token belongs to the
-  `verily` cloud project alone and needs only the `deploy` scope:
+- Push the stable `vX.Y.Z` tag on a `main` commit, then publish a stable
+  (non-draft, non-prerelease) GitHub release for that exact tag once CI has
+  passed. The current tag must still point at the release commit; moving or
+  deleting the tag, deleting the release, or publishing a newer stable release
+  blocks an old workflow run or duplicate rerun. A `workflow_run` that arrives
+  before the GitHub release is published fails closed and can be retried or
+  recovered with `workflow_dispatch` on `main` after publication.
+- Publish the GitHub release without changing the store workflow's behavior.
+  `release.yml` still uploads store drafts only when `[publish]` tables exist
+  and submits only through its manual `workflow_dispatch` path.
+
+### Repository protections and credentials
+
+- Keep the `production` GitHub environment restricted to the `main` branch and
+  keep its secret `LEPTOSKIT_CLOUD_TOKEN` scoped to that environment. The token
+  belongs to the `verily` cloud project alone and needs only the `deploy`
+  scope:
 
   ```sh
   lk cloud token create github-verily-deploy --scope deploy
@@ -62,7 +80,11 @@ release deploy.
 
   Save the value as the `production` environment secret
   `LEPTOSKIT_CLOUD_TOKEN`. The workflow refuses an empty secret and never
-  exposes it to the preflight job.
+  exposes it to preflight or validation steps.
+- Protect `main` and release tags with repository rulesets when available; the
+  workflow does not require a ruleset to be present, but it validates the exact
+  tag, `main` ancestry, published release, CI result, and current refs on every
+  run.
 
 ### Cloud readiness still outstanding
 
@@ -85,14 +107,15 @@ and application prerequisites remain outside this change:
 
 ## Failure and rollback
 
-Preflight rejects non-release tags, unprotected tags, commits off `main`,
-stale tags, old-tag replays, missing CI success, and missing repository
-configuration before any environment secret is used. The deploy job repeats
-the current-ref check after fetching tags and `origin/main` so a tag superseded
-while queued cannot deploy over a newer release. A second release waits for
-the running one instead of cancelling it. Roll back from the Cloud console or
-with `lk cloud rollback <number>`; the database stays as it is, so revert the
-commit too.
+Validation rejects non-release tags, missing or deleted tag refs, moved tags,
+commits off `main`, stale tags, old-tag replays, unpublished/draft/prerelease
+releases, non-latest releases, missing CI success, and missing repository
+configuration before any environment secret is used. The deploy job rechecks
+current refs and tags from the trusted main validation script immediately
+before deployment, so a release superseded while queued cannot deploy over a
+newer one. A second release waits for the running one instead of cancelling
+it. Roll back from the Cloud console or with `lk cloud rollback <number>`; the
+database stays as it is, so revert the commit too.
 
 ## Store releases
 
