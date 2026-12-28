@@ -110,12 +110,13 @@ impl Refusal {
 		)
 	}
 
-	/// A fault of Verily's own. The caller has logged it.
+	/// A fault of Verily's own. The caller has logged it. What was sent may have
+	/// been stored all the same, for example when only its answer failed.
 	fn internal_error() -> Self {
 		Self::new(
 			StatusCode::INTERNAL_SERVER_ERROR,
 			"internal_error",
-			"The request was not completed. Retry it.",
+			"We can't tell whether this request was completed. Send the same one again.",
 		)
 	}
 
