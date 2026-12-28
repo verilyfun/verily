@@ -226,7 +226,10 @@ different for every App so two Apps cannot correlate people.
   participant can get at most 20 codes per hour from the same App.
   A code that is wrong, used, expired, another App's, or sent with another
   return address answers 400 `invalid_grant`. The answer never says which of
-  these it was, and doesn't use up a good code. `state` is optional, 1 to 256
+  these it was, and doesn't use up a good code. After a 503, or when no answer
+  reached you, send the same request again. In the rare case that the code was
+  used all the same, that answers `invalid_grant`, and the person has to link
+  once more. `state` is optional, 1 to 256
   printable ASCII characters without a backslash, which phones refuse in an
   address. It comes back unchanged, so check that it's the one you sent.
 

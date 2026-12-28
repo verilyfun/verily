@@ -2,6 +2,7 @@
 //! collects a signed receipt. `docs/platform.md` is the contract.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::DateTime;
 use chrono::Duration;
@@ -30,10 +31,15 @@ use verily_api::VerificationRequestKind;
 use verily_verification::model_input::validate_description;
 use verily_verification::model_input::validate_verification_policy;
 
+use super::ANSWER_WAIT;
+use super::ATTEMPTS;
 use super::HttpState;
+use super::answer_in_time;
 use super::authenticate_app;
 use super::begin;
 use super::calling_app;
+use super::commit;
+use super::confirmation::BUDGET_WAIT;
 use super::invalid_grant;
 use super::refusal;
 use super::refusal::Refusal;
@@ -58,9 +64,6 @@ const PER_MINUTE: u64 = 60;
 
 /// How long a download link for a shared capture works.
 const DOWNLOAD_SECONDS: u32 = 5 * 60;
-
-/// How often a transaction that loses its race is run again.
-const ATTEMPTS: u32 = 3;
 
 const FIELDS: [&str; 9] = [
 	"kind",
@@ -317,11 +320,19 @@ fn lifetime(fields: &Map<String, Value>) -> Result<Duration, Refusal> {
 		})
 }
 
-/// The body an authenticated App sent, or the answer that refuses it.
-async fn receive(db: &Db, headers: &HeaderMap, body: Body) -> Result<Bytes, Refusal> {
-	calling_app(use_key(db, db, headers).await, headers)?;
+/// The App that calls and the body it sent, or the answer that refuses them.
+async fn receive(
+	db: &Db,
+	headers: &HeaderMap,
+	body: Body,
+) -> Result<(Id<VerilyAppRow>, Bytes), Refusal> {
+	let (db, sent) = (db.clone(), headers.clone());
+	let app = answer_in_time(BUDGET_WAIT, |_| async move {
+		calling_app(use_key(&db, &db, &sent).await, &sent)
+	})
+	.await?;
 	refusal::check_content_type(headers)?;
-	refusal::read_body(body).await
+	Ok((app.id, refusal::read_body(body).await?))
 }
 
 /// The App again, in the transaction that answers it. Its key may have been
@@ -341,20 +352,27 @@ pub(super) async fn create(
 	body: Body,
 ) -> Result<Response, Refusal> {
 	let db = state.db.system("open a partner verification request");
-	let draft = parse(&receive(&db, &headers, body).await?)?;
-	for attempt in 0..ATTEMPTS {
-		wait_for_winner(attempt).await;
-		match open(&db, &headers, &draft).await {
-			Ok(response) => return Ok(response),
-			Err(error) if error.is_contended() => {}
-			Err(error) => return Err(Refusal::failed(&error)),
+	let (app, body) = receive(&db, &headers, body).await?;
+	let draft = parse(&body)?;
+	answer_in_time(ANSWER_WAIT, |end| async move {
+		for attempt in 0..ATTEMPTS {
+			wait_for_winner(attempt).await;
+			let Some(_turn) = state.answering.next(app, end).await else {
+				break;
+			};
+			match open(&db, &headers, &draft, end).await {
+				Ok(response) => return Ok(response),
+				Err(error) if error.is_contended() => {}
+				Err(error) => return Err(Refusal::failed(&error)),
+			}
 		}
-	}
-	Err(Refusal::unavailable())
+		Err(Refusal::unavailable())
+	})
+	.await
 }
 
-async fn open(db: &Db, headers: &HeaderMap, draft: &Draft) -> rpc::Result<Response> {
-	let tx = begin(db).await?;
+async fn open(db: &Db, headers: &HeaderMap, draft: &Draft, end: Instant) -> rpc::Result<Response> {
+	let tx = begin(db, end).await?;
 	let app = match still_calling(&tx, headers).await? {
 		Ok(app) => app.id,
 		Err(refused) => return Ok(refused.into_response()),
@@ -412,7 +430,7 @@ async fn open(db: &Db, headers: &HeaderMap, draft: &Draft) -> rpc::Result<Respon
 	}
 	.insert(&tx)
 	.await?;
-	tx.commit().await?;
+	commit(tx, end).await?;
 	Ok((
 		StatusCode::CREATED,
 		Json(json!({
@@ -433,18 +451,25 @@ pub(super) async fn receipt(
 	body: Body,
 ) -> Result<Response, Refusal> {
 	let db = state.db.system("sign a partner verification receipt");
-	let code = parse_code(&receive(&db, &headers, body).await?)?;
+	let (app, body) = receive(&db, &headers, body).await?;
+	let code = parse_code(&body)?;
 	let Path(id) = id.map_err(|_| not_found())?;
 	let id = Id::from_uuid(id);
-	for attempt in 0..ATTEMPTS {
-		wait_for_winner(attempt).await;
-		match collect(&db, &state.backend.0, &headers, id, code.as_deref()).await {
-			Ok(response) => return Ok(response),
-			Err(error) if error.is_contended() => {}
-			Err(error) => return Err(Refusal::failed(&error)),
+	answer_in_time(ANSWER_WAIT, |end| async move {
+		for attempt in 0..ATTEMPTS {
+			wait_for_winner(attempt).await;
+			let Some(_turn) = state.answering.next(app, end).await else {
+				break;
+			};
+			match collect(&db, &state.backend.0, &headers, id, code.as_deref(), end).await {
+				Ok(response) => return Ok(response),
+				Err(error) if error.is_contended() => {}
+				Err(error) => return Err(Refusal::failed(&error)),
+			}
 		}
-	}
-	Err(Refusal::unavailable())
+		Err(Refusal::unavailable())
+	})
+	.await
 }
 
 /// `{"code": "…"}` redeems a code, and `{}` asks with the App's key alone.
@@ -474,8 +499,9 @@ async fn collect(
 	headers: &HeaderMap,
 	id: Id<VerificationRequestRow>,
 	code: Option<&str>,
+	end: Instant,
 ) -> rpc::Result<Response> {
-	let tx = begin(db).await?;
+	let tx = begin(db, end).await?;
 	let app = match still_calling(&tx, headers).await? {
 		Ok(app) => app.id,
 		Err(refused) => return Ok(refused.into_response()),
@@ -524,7 +550,7 @@ async fn collect(
 	if waiting {
 		// The code was not saved as used, so it still works once there is a
 		// result.
-		tx.commit().await?;
+		commit(tx, end).await?;
 		return Ok(Refusal::new(
 			StatusCode::CONFLICT,
 			"not_ready",
@@ -556,7 +582,7 @@ async fn collect(
 			Err(error) => tracing::error!(%error, "a shared capture has no download link"),
 		}
 	}
-	tx.commit().await?;
+	commit(tx, end).await?;
 	let mut response = Json(answer).into_response();
 	response
 		.headers_mut()

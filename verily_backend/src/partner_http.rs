@@ -98,6 +98,9 @@ const LINGER: Duration = Duration::from_millis(250);
 /// App's requests don't all write.
 const USE_STANDS_FOR: TimeDelta = TimeDelta::minutes(1);
 
+/// How long recording a key's use may take. It's lost after that.
+const RECORD_WAIT: Duration = Duration::from_secs(1);
+
 /// Signs receipts with one Ed25519 key, and publishes it with every retired
 /// key at `/.well-known/jwks.json`, so older receipts keep verifying.
 #[derive(Clone)]
@@ -582,8 +585,9 @@ async fn wait_for_winner(attempt: u32) {
 ///
 /// Its transaction may still commit then. The App can send the same request
 /// again either way, because an event id and an action's key are each stored
-/// once. A pause that did commit is refused then, because the action isn't live
-/// any more.
+/// once, and nobody answers a verification request whose link the App never got.
+/// A pause that did commit is refused then, because the action isn't live any
+/// more. So is a code that was used up, which [`commit`] makes rare.
 async fn in_time<F>(wait: Duration, work: impl FnOnce(Instant) -> F) -> Result<F::Output, Elapsed>
 where
 	F: Future<Output: Send> + Send + 'static,
@@ -593,13 +597,31 @@ where
 	Ok(done.expect("a partner request doesn't panic"))
 }
 
+/// [`in_time`] for the answer to an App, which hears that it can send the request
+/// again when `wait` is over.
+async fn answer_in_time<T, F>(wait: Duration, work: impl FnOnce(Instant) -> F) -> Result<T, Refusal>
+where
+	T: Send + 'static,
+	F: Future<Output = Result<T, Refusal>> + Send + 'static,
+{
+	in_time(wait, work).await.unwrap_or_else(|_| {
+		tracing::warn!("a partner request was not answered in time");
+		Err(Refusal::unavailable())
+	})
+}
+
 /// Begins a serializable transaction that Postgres ends soon after `end`, or none
 /// if that has passed.
+async fn begin_until(db: &Db, end: Instant) -> Result<Option<Tx>, DbError> {
+	ending(db.begin_serializable().await?, end).await
+}
+
+/// `tx`, which Postgres now ends soon after `end`, or none if that has passed.
 ///
 /// Nobody hears its answer then, and it keeps what it has locked. The limits for
 /// one statement or one lock start again with the next.
-async fn begin_until(db: &Db, end: Instant) -> Result<Option<Tx>, DbError> {
-	let Some(tx) = unless_over(db.begin_serializable().await?, end).await? else {
+async fn ending(tx: Tx, end: Instant) -> Result<Option<Tx>, DbError> {
+	let Some(tx) = unless_over(tx, end).await? else {
 		return Ok(None);
 	};
 	if tx.dialect() == Dialect::Postgres {
@@ -645,8 +667,8 @@ async fn use_key(
 /// Records that a key authenticated a request.
 ///
 /// The request doesn't wait for the record, and a failed one is only logged. It
-/// is one statement on a connection of its own, at Postgres's default level, so
-/// it can't make a serializable transaction that read the key lose.
+/// has a short transaction of its own, at Postgres's default level, so it can't
+/// make a serializable transaction that read the key lose.
 fn record_use(db: &Db, key: &VerilyAppKeyRow) {
 	let now = Utc::now();
 	let before = now - USE_STANDS_FOR;
@@ -655,15 +677,22 @@ fn record_use(db: &Db, key: &VerilyAppKeyRow) {
 	}
 	let (db, id) = (db.clone(), key.id);
 	tokio::spawn(async move {
-		// Requests that came together all get here. The first one writes.
-		let recorded = VerilyAppKeyRow::update()
-			.filter(|row| {
-				row.id.eq(id) & (row.last_used_at.is_null() | row.last_used_at.lte(before))
-			})
-			.set(|row| row.last_used_at, Some(now))
-			.run(&db)
-			.await;
-		if let Err(error) = recorded {
+		let recorded = async {
+			let end = Instant::now() + RECORD_WAIT;
+			let Some(tx) = ending(db.begin().await?, end).await? else {
+				return Ok(());
+			};
+			// Requests that came together all get here. The first one writes.
+			VerilyAppKeyRow::update()
+				.filter(|row| {
+					row.id.eq(id) & (row.last_used_at.is_null() | row.last_used_at.lte(before))
+				})
+				.set(|row| row.last_used_at, Some(now))
+				.run(&tx)
+				.await?;
+			tx.commit().await
+		};
+		if let Err(error) = recorded.await {
 			tracing::warn!(%error, "the use of an app key was not recorded");
 		}
 	});
@@ -879,25 +908,49 @@ async fn post_link_exchange(
 	// Read before the App is looked at, so a key that is revoked while the body
 	// arrives is refused as one.
 	let body = refusal::read_body(body).await;
-	let app = calling_app(use_key(&state.db, &state.db, &headers).await, &headers)?;
-	refusal::check_content_type(&headers)?;
-	let body = LinkExchangeBody::parse(&body?)?;
-	// Concurrent grants for the same pair must agree even on the first link.
-	for attempt in 0..3 {
-		wait_for_winner(attempt).await;
-		match exchange_grant(&state.db, app.id, &headers, &body).await {
-			Ok(response) => return Ok(Json(response).into_response()),
-			Err(error) if error.is_contended() => {}
-			Err(error) if error.status() < 500 => return Err(invalid_grant()),
-			Err(error) => return Err(Refusal::failed(&error)),
+	answer_in_time(ANSWER_WAIT, |end| async move {
+		let app = calling_app(use_key(&state.db, &state.db, &headers).await, &headers)?;
+		refusal::check_content_type(&headers)?;
+		let body = LinkExchangeBody::parse(&body?)?;
+		// Concurrent grants for the same pair must agree even on the first link.
+		for attempt in 0..ATTEMPTS {
+			wait_for_winner(attempt).await;
+			let Some(_turn) = state.answering.next(app.id, end).await else {
+				break;
+			};
+			match exchange_grant(&state.db, app.id, &headers, &body, end).await {
+				Ok(response) => return Ok(Json(response).into_response()),
+				Err(error) if error.is_contended() => {}
+				Err(error) if error.status() < 500 => return Err(invalid_grant()),
+				Err(error) => return Err(Refusal::failed(&error)),
+			}
 		}
-	}
-	Err(Refusal::unavailable())
+		Err(Refusal::unavailable())
+	})
+	.await
 }
 
-/// Begins the transaction that answers an App.
-async fn begin(db: &Db) -> rpc::Result<Tx> {
-	db.begin_serializable().await.map_err(database_error)
+/// Begins the transaction that answers an App, unless `end` has passed.
+async fn begin(db: &Db, end: Instant) -> rpc::Result<Tx> {
+	let tx = begin_until(db, end).await.map_err(database_error)?;
+	tx.ok_or_else(out_of_time)
+}
+
+/// Commits what an App is about to hear, unless less than [`LINGER`] is left for
+/// that before `end`.
+///
+/// Nothing stops a commit that has begun. One that is still on its way at `end`
+/// uses up a code, although the App hears that it can send it again. That leaves
+/// the ones that take longer than [`LINGER`].
+async fn commit(tx: Tx, end: Instant) -> rpc::Result<()> {
+	let last_moment = end.checked_sub(LINGER).unwrap_or(end);
+	let tx = unless_over(tx, last_moment).await?;
+	Ok(tx.ok_or_else(out_of_time)?.commit().await?)
+}
+
+/// The App may try again, because nothing has happened.
+fn out_of_time() -> rpc::Error {
+	rpc::Error::retry("outOfTime")
 }
 
 /// An App may try again when the database can't be reached.
@@ -913,8 +966,9 @@ async fn exchange_grant(
 	app_id: Id<VerilyAppRow>,
 	headers: &HeaderMap,
 	body: &LinkExchangeBody,
+	end: Instant,
 ) -> rpc::Result<serde_json::Value> {
-	let tx = begin(db).await?;
+	let tx = begin(db, end).await?;
 	let code_hash = hex_lower(&Sha256::digest(body.code.as_bytes()));
 	let invalid = || rpc::Error::invalid("invalid_grant");
 	let code = VerilyAppLinkCodeRow::query()
@@ -982,7 +1036,7 @@ async fn exchange_grant(
 		.insert(&tx)
 		.await?
 	};
-	tx.commit().await?;
+	commit(tx, end).await?;
 	let mut response = serde_json::json!({"subject": subject});
 	if let Some(id) = &body.external_user_id {
 		response["linkId"] = link.id.to_string().into();
