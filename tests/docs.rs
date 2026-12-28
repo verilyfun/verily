@@ -808,6 +808,8 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 		fs::read_to_string(root.join("Dockerfile")).expect("failed to read Dockerfile");
 	let release_yml = fs::read_to_string(root.join(".github/workflows/release.yml"))
 		.expect("failed to read .github/workflows/release.yml");
+	let deploy_yml = fs::read_to_string(root.join(".github/workflows/deploy.yml"))
+		.expect("failed to read .github/workflows/deploy.yml");
 
 	let kit_port = extract_toml_string(&leptoskit_toml, "serve", "port")
 		.expect("serve.port in leptoskit.toml");
@@ -867,6 +869,12 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 		"release.yml must install leptoskit_cli {version}"
 	);
 	assert!(
+		deploy_yml.contains(&format!(
+			"cargo install leptoskit_cli --version {version} --locked"
+		)),
+		"deploy.yml must install leptoskit_cli {version}"
+	);
+	assert!(
 		devenv_nix.contains(r#"leptoskitCliRoot = ".devlogs/lk-${leptoskitVersion}";"#)
 			&& devenv_nix.contains("\"cli:install\"")
 			&& devenv_nix.contains(
@@ -895,6 +903,302 @@ fn manifest_ports_bundle_id_and_leptoskit_pin_stay_in_sync() {
 	}
 	for required in ["leptoskit", "leptoskit_bridge", "solana_kit_leptoskit"] {
 		assert!(pins.contains(required), "missing {required} workspace pin");
+	}
+}
+
+#[test]
+fn deploy_workflow_runs_on_main_with_release_evidence_and_trusted_validation() {
+	let root = repo_root();
+	let deploy_yml = fs::read_to_string(root.join(".github/workflows/deploy.yml"))
+		.expect("failed to read .github/workflows/deploy.yml");
+	let check_release = fs::read_to_string(root.join("tool/check_release.sh"))
+		.expect("failed to read tool/check_release.sh");
+	let deploy_doc = fs::read_to_string(root.join("docs/deploying.md"))
+		.expect("failed to read docs/deploying.md");
+
+	assert!(
+		deploy_yml.contains("workflow_run:")
+			&& deploy_yml.contains("workflows: [\"release\"]")
+			&& deploy_yml.contains("types: [completed]"),
+		"deploy.yml must follow the release workflow's completed tag-push run"
+	);
+	assert!(
+		deploy_yml.contains("release:") && deploy_yml.contains("types: [published]"),
+		"deploy.yml must dispatch on published GitHub releases"
+	);
+	assert!(
+		deploy_yml.contains("workflow_dispatch:")
+			&& deploy_yml.contains("release_tag:")
+			&& deploy_yml.contains("release_sha:")
+			&& !deploy_yml.contains("pull_request"),
+		"deploy.yml must offer a stable tag-and-SHA main-only dispatch path and no pull_request path"
+	);
+	assert!(
+		!deploy_yml.contains("github.ref_name") && !deploy_yml.contains("${{ github.ref }}"),
+		"deploy.yml must not interpolate untrusted tag input into shell commands"
+	);
+	assert!(
+		!deploy_yml.to_ascii_lowercase().contains("python")
+			&& !check_release.to_ascii_lowercase().contains("python"),
+		"release validation must not rely on Python tooling"
+	);
+	assert!(
+		check_release.starts_with("#!/usr/bin/env bash\n"),
+		"tool/check_release.sh must be a bash script"
+	);
+	assert!(
+		deploy_yml
+			.matches("github.ref == 'refs/heads/main'")
+			.count()
+			>= 2,
+		"both deploy jobs must run only on main"
+	);
+	assert!(
+		deploy_yml.contains("permissions: {}")
+			&& deploy_yml.contains("group: ${{")
+			&& deploy_yml.contains("'deploy-production'")
+			&& deploy_yml.contains("cancel-in-progress: false"),
+		"deploy.yml must default-deny permissions and serialize deployment runs"
+	);
+	assert!(
+		!deploy_yml.contains("actions/cache")
+			&& !deploy_yml.contains("upload-artifact")
+			&& !deploy_yml.contains("download-artifact"),
+		"deploy.yml must not use untrusted artifacts or caches"
+	);
+
+	let (dispatcher, rest) = deploy_yml
+		.split_once("\n  preflight:\n")
+		.expect("deploy.yml must have a preflight job");
+	let (preflight, deploy) = format!("\n  preflight:\n{rest}")
+		.split_once("\n  deploy:\n")
+		.map(|(pre, post)| (pre.to_owned(), post.to_owned()))
+		.expect("deploy.yml must have a deploy job");
+	assert!(
+		dispatcher.contains("if: github.event_name == 'release'")
+			&& dispatcher.contains("permissions:\n      actions: write")
+			&& !dispatcher.contains("actions/checkout")
+			&& !dispatcher.contains("secrets.")
+			&& !dispatcher.contains("environment: production")
+			&& dispatcher.contains("gh workflow run deploy.yml")
+			&& dispatcher.contains("git ls-remote"),
+		"the release.published dispatcher must be minimal, no-checkout, and hold only actions: write"
+	);
+	assert!(
+		!preflight.contains("secrets.") && !preflight.contains("environment: production"),
+		"the preflight job must not receive production secrets or the environment"
+	);
+	assert!(
+		preflight.contains("tool/check_release.sh"),
+		"preflight must use the shared release validation script"
+	);
+	for guard in [
+		"GITHUB_EVENT_NAME",
+		"workflow_run",
+		"workflow_dispatch",
+		"RUN_CONCLUSION",
+		"RUN_EVENT",
+		"RUN_PATH",
+		"RUN_HEAD_REPOSITORY",
+		"RUN_HEAD_FORK",
+		"DISPATCH_SHA",
+		"stable_regex=",
+		"show-ref --verify",
+		"merge-base --is-ancestor",
+		"origin/main",
+		"sort -V",
+		"git show \"$commit:leptoskit.toml\"",
+		"releases/tags/",
+		"releases/latest",
+		"published_at",
+		"prerelease == false",
+		"actions/workflows/ci.yml/runs",
+		"head_sha",
+		"--expect-head",
+		"--dedupe",
+		"actions/workflows/deploy.yml/runs",
+		"display_title",
+		"deploy=false",
+		"GITHUB_OUTPUT",
+		".leptoskitignore",
+		"[cloud]",
+		"[cloud.environments.production]",
+	] {
+		assert!(
+			check_release.contains(guard),
+			"tool/check_release.sh is missing guard `{guard}`"
+		);
+	}
+
+	assert!(
+		deploy.contains("environment: production"),
+		"deploy.yml must scope credentials to the production environment"
+	);
+	let main_checkout = deploy
+		.find("ref: main")
+		.expect("deploy.yml must check out trusted main first");
+	let script_copy = deploy
+		.find("Keep trusted main validation script for final recheck")
+		.expect("deploy.yml must preserve the trusted main validation script");
+	let first_validate = deploy
+		.find("Validate release provenance before checking out released source")
+		.expect("deploy.yml must validate provenance before checking out released source");
+	let release_checkout = deploy
+		.find("Check out validated release commit")
+		.expect("deploy.yml must check out the validated release commit");
+	let final_recheck = deploy
+		.find("Revalidate current refs and skip duplicate deployment")
+		.expect("deploy.yml must recheck current refs and deduplicate before deploying");
+	let secret_at = deploy
+		.find("secrets.LEPTOSKIT_CLOUD_TOKEN")
+		.expect("deploy.yml must use the production Cloud token");
+	assert!(
+		main_checkout < script_copy
+			&& script_copy < first_validate
+			&& first_validate < release_checkout
+			&& release_checkout < final_recheck
+			&& final_recheck < secret_at,
+		"deploy.yml must run trusted main validation before release checkout and secrets only after final recheck"
+	);
+	assert!(
+		deploy.contains("bash \"$RUNNER_TEMP/check_release.sh\" --expect-head --dedupe")
+			&& deploy.contains("if: steps.recheck.outputs.deploy == 'true'")
+			&& deploy
+				.matches("git fetch --force --prune --prune-tags --tags")
+				.count()
+				>= 2,
+		"deploy.yml must recheck current refs and skip duplicate deployments before deploying"
+	);
+	assert!(
+		deploy.contains("lk cloud deploy --project verily --environment production"),
+		"deploy.yml must deploy the verily project to production with the pinned CLI"
+	);
+	assert!(
+		deploy.contains(&format!("- name: {DEPLOY_STEP}\n"))
+			&& check_release.contains(&format!(".name == \"{DEPLOY_STEP}\"")),
+		"tool/check_release.sh must look for the deploy step by the name deploy.yml gives it"
+	);
+
+	for expected in [
+		"[cloud]",
+		".leptoskitignore",
+		"LEPTOSKIT_CLOUD_TOKEN",
+		"lk cloud deploy --project verily --environment production",
+		"vX.Y.Z",
+		"workflow_run",
+		"release.published",
+		"published",
+		"tool/check_release.sh",
+		"--expect-head",
+		"--dedupe",
+		"release_sha",
+	] {
+		assert!(
+			deploy_doc.contains(expected),
+			"docs/deploying.md must document `{expected}`"
+		);
+	}
+}
+
+#[test]
+fn cloud_pack_config_keeps_dockerfile_inputs_and_excludes_secret_named_files() {
+	let root = repo_root();
+	let leptoskit_toml =
+		fs::read_to_string(root.join("leptoskit.toml")).expect("failed to read leptoskit.toml");
+	assert_eq!(
+		extract_toml_string(&leptoskit_toml, "cloud", "project").as_deref(),
+		Some("verily"),
+		"leptoskit.toml must link the verily Cloud project"
+	);
+	assert_eq!(
+		extract_toml_string(&leptoskit_toml, "cloud.database", "size").as_deref(),
+		Some("shared")
+	);
+	assert_eq!(
+		extract_toml_string(&leptoskit_toml, "cloud.environments.production", "size").as_deref(),
+		Some("l")
+	);
+	assert_eq!(
+		extract_toml_string(&leptoskit_toml, "cloud.environments.production", "min").as_deref(),
+		Some("1")
+	);
+	assert_eq!(
+		extract_toml_string(&leptoskit_toml, "cloud.environments.production", "max").as_deref(),
+		Some("1")
+	);
+	assert_eq!(
+		extract_toml_string(&leptoskit_toml, "cloud.environments.production", "sleep").as_deref(),
+		Some("never")
+	);
+
+	let ignore =
+		fs::read_to_string(root.join(".leptoskitignore")).expect("failed to read .leptoskitignore");
+	let ignored: BTreeSet<&str> = ignore
+		.lines()
+		.map(str::trim)
+		.filter(|line| !line.is_empty() && !line.starts_with('#'))
+		.collect();
+	for required in [
+		".env.example",
+		"verily_verification/tests/key_attestation/vectors/",
+		"programs/",
+	] {
+		assert!(
+			ignored.contains(required),
+			".leptoskitignore must name `{required}`"
+		);
+	}
+
+	let ignored_by_entry = |path: &str| {
+		ignored.iter().any(|entry| {
+			let prefix = entry.trim_end_matches('/');
+			path == *entry || path.starts_with(&format!("{prefix}/"))
+		})
+	};
+
+	let listed = Command::new("git")
+		.args(["ls-files", "-z"])
+		.current_dir(&root)
+		.output()
+		.expect("failed to run git ls-files");
+	assert!(listed.status.success(), "git ls-files failed");
+	let tracked = String::from_utf8(listed.stdout).expect("tracked paths must be UTF-8");
+	for path in tracked.split('\0').filter(|path| !path.is_empty()) {
+		let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+		let lower = name.to_ascii_lowercase();
+		let extension = lower.rsplit_once('.').map(|(_, ext)| ext);
+		let looks_secret = lower == ".env"
+			|| lower.starts_with(".env.")
+			|| extension.is_some_and(|ext| ["pem", "p8", "p12", "jks", "keystore"].contains(&ext))
+			|| (lower.starts_with("credentials") && extension == Some("toml"));
+		if looks_secret {
+			assert!(
+				ignored_by_entry(path),
+				"tracked secret-named file `{path}` must be in .leptoskitignore"
+			);
+		}
+	}
+	for required in [
+		"Dockerfile",
+		".dockerignore",
+		"rust-toolchain.toml",
+		"Cargo.toml",
+		"Cargo.lock",
+		"leptoskit.toml",
+		"monosecret.toml",
+		"src/main.rs",
+		"tool/install_mediapipe.sh",
+		"verily_app/Cargo.toml",
+		"verily_backend/Cargo.toml",
+	] {
+		assert!(
+			root.join(required).is_file(),
+			"expected Dockerfile build input `{required}`"
+		);
+		assert!(
+			!ignored_by_entry(required),
+			".leptoskitignore must not exclude Dockerfile build input `{required}`"
+		);
 	}
 }
 
@@ -941,5 +1245,330 @@ fn locked_leptoskit_crates_share_one_registry_release() {
 			crates.contains(required),
 			"missing {required} in Cargo.lock"
 		);
+	}
+}
+
+const DEPLOY_STEP: &str = "Deploy to LeptosKit Cloud";
+const REPOSITORY: &str = "verilyfun/verily";
+const RELEASE_TAG: &str = "v1.0.0";
+
+/// Serves canned GitHub API responses to `tool/check_release.sh`. Anything it
+/// has no response for fails, and jobs are only served for every attempt.
+const FAKE_GH: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+path=""
+all_attempts=false
+for arg in "$@"; do
+	case "$arg" in
+		repos/*) path="$arg" ;;
+		filter=all) all_attempts=true ;;
+	esac
+done
+case "$path" in
+	*/releases/tags/* | */releases/latest) file=release ;;
+	*/workflows/ci.yml/runs) file=ci ;;
+	*/workflows/release.yml/runs) file=release_runs ;;
+	*/workflows/deploy.yml/runs) file=deploy_runs ;;
+	*/actions/runs/*/jobs)
+		[ "$all_attempts" = true ]
+		path="${path%/jobs}"
+		file="jobs_${path##*/}"
+		;;
+	*) exit 1 ;;
+esac
+cat "$FAKE_GH_DIR/$file.json"
+"#;
+
+/// A throwaway repository holding one stable release on `main`, plus a commit
+/// that never reached `main`.
+struct ReleaseFixture {
+	dir: PathBuf,
+	commit: String,
+	off_main: String,
+}
+
+impl Drop for ReleaseFixture {
+	fn drop(&mut self) {
+		let _ = fs::remove_dir_all(&self.dir);
+	}
+}
+
+/// Drops the Git and GitHub variables a hook or workflow run would pass on, so
+/// the fixture never reads or writes the surrounding repository.
+fn isolated_command(program: &str, dir: &Path) -> Command {
+	let mut command = Command::new(program);
+	command.current_dir(dir);
+	for (key, _) in std::env::vars_os() {
+		if key
+			.to_str()
+			.is_some_and(|key| key.starts_with("GIT_") || key.starts_with("GITHUB_"))
+		{
+			command.env_remove(key);
+		}
+	}
+	command
+		.env("GIT_CONFIG_GLOBAL", "/dev/null")
+		.env("GIT_CONFIG_NOSYSTEM", "1")
+		.env("GIT_AUTHOR_NAME", "Fixture")
+		.env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+		.env("GIT_COMMITTER_NAME", "Fixture")
+		.env("GIT_COMMITTER_EMAIL", "fixture@example.invalid");
+	command
+}
+
+impl ReleaseFixture {
+	fn new(name: &str) -> Self {
+		let dir = std::env::temp_dir().join(format!("verily-{name}-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(dir.join("bin")).expect("failed to create fixture directory");
+
+		let mut fixture = Self {
+			dir,
+			commit: String::new(),
+			off_main: String::new(),
+		};
+		fixture.write(
+			"repo/leptoskit.toml",
+			"[app]\nversion = \"1.0.0\"\n[cloud]\nproject = \"verily\"\n\
+			 [cloud.environments.production]\nmin = 1\n",
+		);
+		fixture.write(
+			"repo/.leptoskitignore",
+			".env.example\nverily_verification/tests/key_attestation/vectors/\n",
+		);
+		fixture.git(&["init", "--quiet", "--initial-branch=main"]);
+		fixture.git(&["add", "."]);
+		fixture.git(&["commit", "--quiet", "-m", "release"]);
+		fixture.commit = fixture.git(&["rev-parse", "HEAD"]);
+		fixture.git(&["tag", RELEASE_TAG]);
+		fixture.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+		fixture.off_main =
+			fixture.git(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "unmerged"]);
+
+		let commit = fixture.commit.clone();
+		fixture.write(
+			"release.json",
+			&format!(
+				r#"{{"tag_name":"{RELEASE_TAG}","draft":false,"prerelease":false,"published_at":"2026-01-01T00:00:00Z"}}"#
+			),
+		);
+		fixture.write(
+			"ci.json",
+			&format!(
+				r#"{{"workflow_runs":[{{"head_sha":"{commit}","head_branch":"main","event":"push","status":"completed","conclusion":"success","created_at":"2026-01-01T00:00:00Z"}}]}}"#
+			),
+		);
+		fixture.write(
+			"release_runs.json",
+			&format!(
+				r#"{{"workflow_runs":[{{"head_sha":"{commit}","head_branch":"{RELEASE_TAG}","event":"push","path":".github/workflows/release.yml","status":"completed","conclusion":"success"}}]}}"#
+			),
+		);
+
+		let gh = fixture.dir.join("bin/gh");
+		fixture.write("bin/gh", FAKE_GH);
+		let status = Command::new("chmod")
+			.arg("+x")
+			.arg(&gh)
+			.status()
+			.expect("failed to run chmod");
+		assert!(status.success(), "chmod failed");
+		fixture
+	}
+
+	fn write(&self, path: &str, contents: &str) {
+		let path = self.dir.join(path);
+		fs::create_dir_all(path.parent().expect("fixture paths have a parent"))
+			.expect("failed to create fixture directory");
+		fs::write(path, contents).expect("failed to write fixture file");
+	}
+
+	fn git(&self, args: &[&str]) -> String {
+		let output = isolated_command("git", &self.dir.join("repo"))
+			.args(args)
+			.output()
+			.expect("failed to run git");
+		assert!(
+			output.status.success(),
+			"git {args:?} failed: {}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		String::from_utf8_lossy(&output.stdout).trim().to_owned()
+	}
+
+	/// Runs `--dedupe` as run 2 of the deploy workflow and returns whether it
+	/// would deploy.
+	fn deploys(&self, event: &str) -> bool {
+		let output_file = self.dir.join("github_output");
+		let _ = fs::remove_file(&output_file);
+		let path = std::env::var("PATH").unwrap_or_default();
+		let output = isolated_command("bash", &self.dir.join("repo"))
+			.arg(repo_root().join("tool/check_release.sh"))
+			.arg("--dedupe")
+			.env("PATH", format!("{}:{path}", self.dir.join("bin").display()))
+			.env("FAKE_GH_DIR", &self.dir)
+			.env("GITHUB_EVENT_NAME", event)
+			.env("GITHUB_REF", "refs/heads/main")
+			.env("GITHUB_REF_TYPE", "branch")
+			.env("GITHUB_REPOSITORY", REPOSITORY)
+			.env("GITHUB_RUN_ID", "2")
+			.env("GITHUB_OUTPUT", &output_file)
+			.env("RUN_STATUS", "completed")
+			.env("RUN_CONCLUSION", "success")
+			.env("RUN_EVENT", "push")
+			.env("RUN_PATH", ".github/workflows/release.yml")
+			.env("RUN_HEAD_REPOSITORY", REPOSITORY)
+			.env("RUN_HEAD_FORK", "false")
+			.env("RUN_HEAD_SHA", &self.commit)
+			.env("RUN_HEAD_BRANCH", RELEASE_TAG)
+			.env("DISPATCH_TAG", RELEASE_TAG)
+			.env("DISPATCH_SHA", &self.commit)
+			.output()
+			.expect("failed to run tool/check_release.sh");
+		assert!(
+			output.status.success(),
+			"tool/check_release.sh failed: {}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		let written = fs::read_to_string(output_file).expect("failed to read GITHUB_OUTPUT");
+		match written.lines().find(|line| line.starts_with("deploy=")) {
+			Some("deploy=true") => true,
+			Some("deploy=false") => false,
+			other => panic!("unexpected deploy output {other:?}"),
+		}
+	}
+}
+
+/// One run of the deploy workflow as the runs API lists it.
+struct PriorRun<'a> {
+	id: u32,
+	event: &'a str,
+	branch: &'a str,
+	head_sha: &'a str,
+	title: String,
+}
+
+fn runs_json(run: &PriorRun<'_>) -> String {
+	let PriorRun {
+		id,
+		event,
+		branch,
+		head_sha,
+		title,
+	} = run;
+	// Every run claims success: the run's own result must not matter.
+	format!(
+		r#"{{"workflow_runs":[{{"id":{id},"event":"{event}","head_branch":"{branch}","head_sha":"{head_sha}","display_title":"{title}","path":".github/workflows/deploy.yml","head_repository":{{"full_name":"{REPOSITORY}"}},"status":"completed","conclusion":"success"}}]}}"#
+	)
+}
+
+/// The jobs of a run: one `(job, step conclusion)` per attempt.
+fn jobs_json(attempts: &[(&str, Option<&str>)]) -> String {
+	let jobs: Vec<String> = attempts
+		.iter()
+		.map(|(job, step)| {
+			let steps = step.map_or_else(String::new, |conclusion| {
+				format!(r#"{{"name":"{DEPLOY_STEP}","conclusion":"{conclusion}"}}"#)
+			});
+			format!(r#"{{"name":"{job}","conclusion":"success","steps":[{steps}]}}"#)
+		})
+		.collect();
+	format!(r#"{{"jobs":[{}]}}"#, jobs.join(","))
+}
+
+#[test]
+fn deploy_dedupe_counts_only_a_successful_deploy_step_from_main() {
+	let fixture = ReleaseFixture::new("dedupe");
+	let commit = fixture.commit.as_str();
+	let title = format!("deploy {RELEASE_TAG}@{commit}");
+	let succeeded = jobs_json(&[("deploy", Some("success"))]);
+	let prior = |event| PriorRun {
+		id: 1,
+		event,
+		branch: "main",
+		head_sha: commit,
+		title: title.clone(),
+	};
+
+	fixture.write("deploy_runs.json", r#"{"workflow_runs":[]}"#);
+	for event in ["workflow_run", "workflow_dispatch"] {
+		assert!(fixture.deploys(event), "a first release must deploy");
+	}
+
+	// A replay skips, whichever signal deployed first.
+	fixture.write("jobs_1.json", &succeeded);
+	for (first, second) in [
+		("workflow_run", "workflow_dispatch"),
+		("workflow_dispatch", "workflow_run"),
+	] {
+		fixture.write("deploy_runs.json", &runs_json(&prior(first)));
+		assert!(!fixture.deploys(second), "{second} must not replay {first}");
+	}
+
+	// A re-run of the run that deployed skips, whatever its later attempts did.
+	fixture.write(
+		"deploy_runs.json",
+		&runs_json(&PriorRun {
+			id: 2,
+			..prior("workflow_run")
+		}),
+	);
+	fixture.write(
+		"jobs_2.json",
+		&jobs_json(&[("deploy", Some("success")), ("deploy", Some("failure"))]),
+	);
+	assert!(
+		!fixture.deploys("workflow_run"),
+		"an earlier attempt of the same run already deployed"
+	);
+
+	// A matching, green run is not a deployment without its deploy step.
+	fixture.write("deploy_runs.json", &runs_json(&prior("workflow_dispatch")));
+	for (case, jobs) in [
+		("skipped step", jobs_json(&[("deploy", Some("skipped"))])),
+		("failed step", jobs_json(&[("deploy", Some("failure"))])),
+		("skipped job", jobs_json(&[("deploy", None)])),
+		("another job", jobs_json(&[("preflight", Some("success"))])),
+	] {
+		fixture.write("jobs_1.json", &jobs);
+		assert!(fixture.deploys("workflow_run"), "{case} must not suppress");
+	}
+
+	// Neither is a successful step from anything but main's workflow.
+	fixture.write("jobs_1.json", &succeeded);
+	let other_commit = format!("deploy {RELEASE_TAG}@{}", fixture.off_main);
+	for (case, run) in [
+		(
+			"off-main branch",
+			PriorRun {
+				branch: "feat/x",
+				..prior("workflow_dispatch")
+			},
+		),
+		(
+			"off-main ref named main",
+			PriorRun {
+				head_sha: &fixture.off_main,
+				..prior("workflow_dispatch")
+			},
+		),
+		("pull request", prior("pull_request")),
+		(
+			"another commit",
+			PriorRun {
+				title: other_commit,
+				..prior("workflow_run")
+			},
+		),
+		(
+			"another tag",
+			PriorRun {
+				title: format!("deploy v0.9.0@{commit}"),
+				..prior("workflow_run")
+			},
+		),
+	] {
+		fixture.write("deploy_runs.json", &runs_json(&run));
+		assert!(fixture.deploys("workflow_run"), "{case} must not suppress");
 	}
 }
