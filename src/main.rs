@@ -14,17 +14,12 @@ use verily_app as _;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let (mut config, _) = leptoskit::config::LeptoskitConfig::load()?;
-	let origin = match std::env::var("VERILY_AUTH_ORIGIN") {
-		Ok(value) => Some(value),
-		Err(std::env::VarError::NotPresent) => None,
-		Err(std::env::VarError::NotUnicode(_)) => {
-			return Err("VERILY_AUTH_ORIGIN must be UTF-8".into());
-		}
-	};
-	verily_backend::configure_auth_origin(&mut config, origin.as_deref())?;
+	let hosting = verily_backend::Hosting::from_env()?;
+	verily_backend::configure_auth_origin(&mut config, hosting.origin.as_deref())?;
+	hosting.trust_edge(&mut config);
 	let secrets = verily_backend::load_host_secrets()?;
 	let database_url = secrets.database_url()?;
-	let db = leptoskit::db::Db::connect(database_url).await?;
+	let db = leptoskit::db::Db::connect_with(database_url, hosting.pool_options()).await?;
 	if database_url.starts_with("sqlite:") {
 		db.migrate(verily_backend::MIGRATIONS).await?;
 	} else {
