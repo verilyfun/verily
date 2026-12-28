@@ -911,6 +911,8 @@ fn deploy_workflow_guards_protected_release_tags_and_production() {
 	let root = repo_root();
 	let deploy_yml = fs::read_to_string(root.join(".github/workflows/deploy.yml"))
 		.expect("failed to read .github/workflows/deploy.yml");
+	let check_release = fs::read_to_string(root.join("tool/check_release.sh"))
+		.expect("failed to read tool/check_release.sh");
 	let deploy_doc = fs::read_to_string(root.join("docs/deploying.md"))
 		.expect("failed to read docs/deploying.md");
 
@@ -922,6 +924,19 @@ fn deploy_workflow_guards_protected_release_tags_and_production() {
 		deploy_yml.contains("tags:") && deploy_yml.contains("\"v*\""),
 		"deploy.yml must trigger on release tags"
 	);
+	assert!(
+		!deploy_yml.contains("github.ref_name") && !deploy_yml.contains("${{ github.ref }}"),
+		"deploy.yml must not interpolate untrusted tag input into shell commands"
+	);
+	assert!(
+		!deploy_yml.to_ascii_lowercase().contains("python")
+			&& !check_release.to_ascii_lowercase().contains("python"),
+		"release validation must not rely on Python tooling"
+	);
+	assert!(
+		check_release.starts_with("#!/usr/bin/env bash\n"),
+		"tool/check_release.sh must be a bash script"
+	);
 
 	let (preflight, deploy) = deploy_yml
 		.split_once("\n  deploy:\n")
@@ -930,20 +945,25 @@ fn deploy_workflow_guards_protected_release_tags_and_production() {
 		!preflight.contains("secrets.") && !preflight.contains("environment: production"),
 		"the preflight job must not receive production secrets or the environment"
 	);
+	assert!(
+		preflight.contains("tool/check_release.sh"),
+		"preflight must use the shared release validation script"
+	);
 	for guard in [
-		"github.ref_protected",
-		"^v(0|[1-9][0-9]*)",
+		"REF_PROTECTED",
+		"stable_regex=",
 		"merge-base --is-ancestor",
 		"origin/main",
+		"sort -V",
 		"actions/workflows/ci.yml/runs",
 		"head_sha",
 		".leptoskitignore",
-		"[cloud].project",
+		"[cloud]",
 		"[cloud.environments.production]",
 	] {
 		assert!(
-			preflight.contains(guard),
-			"deploy.yml preflight is missing guard `{guard}`"
+			check_release.contains(guard),
+			"tool/check_release.sh is missing guard `{guard}`"
 		);
 	}
 
@@ -961,8 +981,12 @@ fn deploy_workflow_guards_protected_release_tags_and_production() {
 		deploy.contains("secrets.LEPTOSKIT_CLOUD_TOKEN"),
 		"deploy.yml must keep the Cloud token in the deploy job"
 	);
+	assert!(
+		deploy.contains("git fetch --force") && deploy.contains("tool/check_release.sh --skip-ci"),
+		"deploy.yml must recheck against current refs before deploying"
+	);
 	let recheck_at = deploy
-		.find("Recheck release tag is still the newest on main")
+		.find("Recheck release against current refs")
 		.expect("deploy.yml must recheck for a stale tag before deploying");
 	let secret_at = deploy
 		.find("secrets.LEPTOSKIT_CLOUD_TOKEN")
@@ -982,10 +1006,113 @@ fn deploy_workflow_guards_protected_release_tags_and_production() {
 		"LEPTOSKIT_CLOUD_TOKEN",
 		"lk cloud deploy --project verily --environment production",
 		"vX.Y.Z",
+		"tool/check_release.sh --skip-ci",
 	] {
 		assert!(
 			deploy_doc.contains(expected),
 			"docs/deploying.md must document `{expected}`"
+		);
+	}
+}
+
+#[test]
+fn cloud_pack_config_keeps_dockerfile_inputs_and_excludes_secret_named_files() {
+	let root = repo_root();
+	let leptoskit_toml =
+		fs::read_to_string(root.join("leptoskit.toml")).expect("failed to read leptoskit.toml");
+	assert_eq!(
+		extract_toml_string(&leptoskit_toml, "cloud", "project").as_deref(),
+		Some("verily"),
+		"leptoskit.toml must link the verily Cloud project"
+	);
+	assert_eq!(
+		extract_toml_string(&leptoskit_toml, "cloud.database", "size").as_deref(),
+		Some("shared")
+	);
+	assert_eq!(
+		extract_toml_string(&leptoskit_toml, "cloud.environments.production", "size").as_deref(),
+		Some("l")
+	);
+	assert_eq!(
+		extract_toml_string(&leptoskit_toml, "cloud.environments.production", "min").as_deref(),
+		Some("1")
+	);
+	assert_eq!(
+		extract_toml_string(&leptoskit_toml, "cloud.environments.production", "max").as_deref(),
+		Some("1")
+	);
+	assert_eq!(
+		extract_toml_string(&leptoskit_toml, "cloud.environments.production", "sleep").as_deref(),
+		Some("never")
+	);
+
+	let ignore =
+		fs::read_to_string(root.join(".leptoskitignore")).expect("failed to read .leptoskitignore");
+	let ignored: BTreeSet<&str> = ignore
+		.lines()
+		.map(str::trim)
+		.filter(|line| !line.is_empty() && !line.starts_with('#'))
+		.collect();
+	for required in [
+		".env.example",
+		"verily_verification/tests/key_attestation/vectors/",
+		"programs/",
+	] {
+		assert!(
+			ignored.contains(required),
+			".leptoskitignore must name `{required}`"
+		);
+	}
+
+	let ignored_by_entry = |path: &str| {
+		ignored.iter().any(|entry| {
+			let prefix = entry.trim_end_matches('/');
+			path == *entry || path.starts_with(&format!("{prefix}/"))
+		})
+	};
+
+	let listed = Command::new("git")
+		.args(["ls-files", "-z"])
+		.current_dir(&root)
+		.output()
+		.expect("failed to run git ls-files");
+	assert!(listed.status.success(), "git ls-files failed");
+	let tracked = String::from_utf8(listed.stdout).expect("tracked paths must be UTF-8");
+	for path in tracked.split('\0').filter(|path| !path.is_empty()) {
+		let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+		let lower = name.to_ascii_lowercase();
+		let extension = lower.rsplit_once('.').map(|(_, ext)| ext);
+		let looks_secret = lower == ".env"
+			|| lower.starts_with(".env.")
+			|| extension.is_some_and(|ext| ["pem", "p8", "p12", "jks", "keystore"].contains(&ext))
+			|| (lower.starts_with("credentials") && extension == Some("toml"));
+		if looks_secret {
+			assert!(
+				ignored_by_entry(path),
+				"tracked secret-named file `{path}` must be in .leptoskitignore"
+			);
+		}
+	}
+	for required in [
+		"Dockerfile",
+		".dockerignore",
+		"rust-toolchain.toml",
+		"Cargo.toml",
+		"Cargo.lock",
+		"leptoskit.toml",
+		"monosecret.toml",
+		"src/main.rs",
+		"tool/install_mediapipe.sh",
+		"verily_app/Cargo.toml",
+		"verily_backend/Cargo.toml",
+	] {
+		assert!(
+			root.join(required).is_file(),
+			"expected Dockerfile build input `{required}`"
+		);
+		assert!(
+			!ignored_by_entry(required),
+			".leptoskitignore must not exclude Dockerfile build input `{required}`"
 		);
 	}
 }

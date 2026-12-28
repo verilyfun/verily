@@ -1,0 +1,9 @@
+# What `lk cloud deploy` leaves out of the source it uploads, besides what
+# `.gitignore` names. The upload is refused while it holds a file named like a
+# secret, and these are not: public Android test certificates and the example
+# environment file. No build reads either.
+verily_verification/tests/key_attestation/vectors/
+.env.example
+
+# Not part of the server image (see `.dockerignore`).
+programs/

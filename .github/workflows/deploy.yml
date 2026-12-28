@@ -1,13 +1,10 @@
 # Deploys a stable release tag to LeptosKit Cloud production.
 #
-# Pushing a protected, strict vX.Y.Z tag runs this workflow. It refuses to
-# deploy unless the tag names the exact commit checked out, that commit is on
-# `main` and has a passing `ci` run, it is the newest stable release tag on
-# `main`, and the repository is configured for the `verily` Cloud project.
-#
-# `LEPTOSKIT_CLOUD_TOKEN` is a secret of the GitHub environment `production`.
-# The preflight job has no environment and no secret. Only the deploy job can
-# read the token, after every guard has passed. See docs/deploying.md.
+# Pushing a protected, strict vX.Y.Z tag runs this workflow. The preflight job
+# has no environment and no secret; it validates the exact tag commit on main,
+# its CI result, and the pack/Cloud configuration. The deploy job enters the
+# production environment, rechecks current refs immediately before deploying,
+# and uses the project's pinned CLI. See docs/deploying.md.
 name: deploy
 
 on:
@@ -28,7 +25,7 @@ jobs:
       # Reads whether ci passed on the exact commit.
       actions: read
     steps:
-      - name: Check out the exact tag commit
+      - name: Check out the exact release commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
@@ -36,192 +33,12 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - name: Verify stable protected release tag on main
-        shell: bash
-        env:
-          REF: ${{ github.ref }}
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_PROTECTED: ${{ github.ref_protected }}
-          COMMIT: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-
-          fail() {
-            echo "::error::$1"
-            exit 1
-          }
-
-          [ "$REF_TYPE" = "tag" ] || fail "Refusing to deploy: expected a tag push, got $REF ($REF_TYPE)."
-          [ "$REF" = "refs/tags/$REF_NAME" ] || fail "Refusing to deploy: $REF does not name the release tag $REF_NAME exactly."
-          [ "$REF_PROTECTED" = "true" ] || fail "Refusing to deploy $REF_NAME: release tags must be protected by a repository ruleset."
-
-          if ! [[ "$REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            fail "Refusing to deploy $REF_NAME: only stable vX.Y.Z release tags may deploy."
-          fi
-
-          tag_commit="$(git rev-parse "${REF_NAME}^{commit}")"
-          [ "$tag_commit" = "$COMMIT" ] || fail "Refusing to deploy $REF_NAME: tag resolves to $tag_commit, not the workflow commit $COMMIT."
-          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || fail "Refusing to deploy: checkout $(git rev-parse HEAD) is not the exact release commit $COMMIT."
-          git rev-parse --verify --quiet "origin/main^{commit}" >/dev/null || fail "Refusing to deploy: origin/main was not fetched."
-          git merge-base --is-ancestor "$COMMIT" origin/main || fail "Refusing to deploy $REF_NAME: commit $COMMIT is not on origin/main."
-
-          latest="$(
-            git tag --list 'v*' --merged origin/main | python3 -c '
-          import re
-          import sys
-
-          pattern = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
-          versions = []
-          for line in sys.stdin:
-              tag = line.strip()
-              match = pattern.fullmatch(tag)
-              if match:
-                  versions.append((tuple(int(part) for part in match.groups()), tag))
-          if versions:
-              print(max(versions)[1])
-          '
-          )"
-          [ -n "$latest" ] || fail "Refusing to deploy $REF_NAME: no stable release tag was found on origin/main."
-          [ "$latest" = "$REF_NAME" ] || fail "Refusing to deploy stale tag $REF_NAME: newer stable release $latest exists on origin/main."
-
-          echo "Release $REF_NAME at $COMMIT is a protected stable tag on origin/main."
-
-      - name: Verify CI passed on the exact commit
+      - name: Validate release tag, main ancestry, CI, and Cloud prerequisites
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          COMMIT: ${{ github.sha }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-
-          runs="$(gh api --method GET "repos/$REPOSITORY/actions/workflows/ci.yml/runs" \
-            -f branch=main \
-            -f event=push \
-            -f head_sha="$COMMIT" \
-            -f per_page=100)"
-          verdict="$(
-            printf '%s' "$runs" | COMMIT="$COMMIT" python3 -c '
-          import json
-          import os
-          import sys
-
-          commit = os.environ["COMMIT"]
-          data = json.load(sys.stdin)
-          runs = [
-              run
-              for run in data.get("workflow_runs", [])
-              if run.get("head_sha") == commit
-              and run.get("head_branch") == "main"
-              and run.get("event") == "push"
-          ]
-          if not runs:
-              print("missing")
-          else:
-              latest = max(runs, key=lambda run: run.get("created_at", ""))
-              if latest.get("status") == "completed" and latest.get("conclusion") == "success":
-                  print("passed")
-              else:
-                  status = latest.get("status")
-                  conclusion = latest.get("conclusion")
-                  print(f"{status}/{conclusion}")
-          '
-          )"
-          case "$verdict" in
-            passed)
-              echo "CI passed on $COMMIT."
-              ;;
-            missing)
-              echo "::error::Refusing to deploy: ci.yml has no push run on main for $COMMIT."
-              exit 1
-              ;;
-            *)
-              echo "::error::Refusing to deploy: the latest ci.yml run for $COMMIT is $verdict, not a passing run."
-              exit 1
-              ;;
-          esac
-
-      - name: Verify LeptosKit Cloud prerequisites
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          import os
-          import tomllib
-          from pathlib import Path
-
-          tag = os.environ["RELEASE_TAG"]
-          version = tag[1:]
-          path = Path("leptoskit.toml")
-          if not path.is_file():
-              raise SystemExit("::error::Refusing to deploy: leptoskit.toml is missing.")
-          with path.open("rb") as handle:
-              config = tomllib.load(handle)
-
-          app = config.get("app")
-          if not isinstance(app, dict) or app.get("version") != version:
-              actual = app.get("version") if isinstance(app, dict) else None
-              raise SystemExit(
-                  f"::error::Refusing to deploy {tag}: [app].version in leptoskit.toml is {actual!r}."
-              )
-
-          cloud = config.get("cloud")
-          if not isinstance(cloud, dict):
-              raise SystemExit(
-                  "::error::Refusing to deploy: leptoskit.toml has no [cloud] table; "
-                  "link the LeptosKit Cloud verily project first (see docs/deploying.md)."
-              )
-          if cloud.get("project") != "verily":
-              raise SystemExit(
-                  f"::error::Refusing to deploy: [cloud].project is {cloud.get('project')!r}, "
-                  "expected 'verily'."
-              )
-          if cloud.get("url") not in (None, "https://cloud.leptoskit.dev"):
-              raise SystemExit(
-                  "::error::Refusing to deploy: [cloud].url must be unset or "
-                  "https://cloud.leptoskit.dev; release tokens only go to hosted LeptosKit Cloud."
-              )
-
-          environments = cloud.get("environments")
-          production = environments.get("production") if isinstance(environments, dict) else None
-          if not isinstance(production, dict):
-              raise SystemExit(
-                  "::error::Refusing to deploy: leptoskit.toml has no "
-                  "[cloud.environments.production] table; production must keep the in-server "
-                  "job worker awake (see docs/deploying.md)."
-              )
-          minimum = production.get("min")
-          if not isinstance(minimum, int) or isinstance(minimum, bool) or minimum < 1:
-              raise SystemExit(
-                  "::error::Refusing to deploy: [cloud.environments.production].min must be "
-                  "at least 1 so the in-server job worker does not sleep (see docs/deploying.md)."
-              )
-          sleep = production.get("sleep")
-          if sleep not in (None, "never"):
-              raise SystemExit(
-                  "::error::Refusing to deploy: [cloud.environments.production].sleep must not "
-                  "be 'when-idle' (see docs/deploying.md)."
-              )
-          PY
-
-          [ -f .leptoskitignore ] || {
-            echo "::error::Refusing to deploy: .leptoskitignore is missing; lk cloud deploy refuses to pack .env.example and test .pem fixtures (see docs/deploying.md)."
-            exit 1
-          }
-          grep -Eq '^/?\.env\.example/?$' .leptoskitignore || {
-            echo "::error::Refusing to deploy: .leptoskitignore must exclude .env.example (see docs/deploying.md)."
-            exit 1
-          }
-          grep -Eq '^/?verily_verification/tests/key_attestation/vectors/?$' .leptoskitignore || {
-            echo "::error::Refusing to deploy: .leptoskitignore must exclude verily_verification/tests/key_attestation/vectors/ (see docs/deploying.md)."
-            exit 1
-          }
-
-          echo "LeptosKit Cloud verily production prerequisites are present."
+          REF_PROTECTED: ${{ github.ref_protected }}
+        run: tool/check_release.sh
 
   deploy:
     name: deploy production
@@ -245,61 +62,21 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - name: Verify checkout matches the release commit
-        shell: bash
-        env:
-          COMMIT: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          if [ "$(git rev-parse HEAD)" != "$COMMIT" ]; then
-            echo "::error::Refusing to deploy: checkout is not the verified commit $COMMIT."
-            exit 1
-          fi
-
-      # A newer stable tag may have arrived while this run waited for a runner
-      # or another deployment. Recheck immediately before the CLI or token.
-      - name: Recheck release tag is still the newest on main
-        shell: bash
-        env:
-          REF_NAME: ${{ github.ref_name }}
-          COMMIT: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-
-          fail() {
-            echo "::error::$1"
-            exit 1
-          }
-
-          [ "$(git rev-parse "${REF_NAME}^{commit}")" = "$COMMIT" ] || fail "Refusing to deploy: $REF_NAME no longer resolves to $COMMIT."
-          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || fail "Refusing to deploy: checkout is not the verified commit $COMMIT."
-          git rev-parse --verify --quiet "origin/main^{commit}" >/dev/null || fail "Refusing to deploy: origin/main was not fetched."
-          git merge-base --is-ancestor "$COMMIT" origin/main || fail "Refusing to deploy $REF_NAME: commit $COMMIT is not on origin/main."
-
-          latest="$(
-            git tag --list 'v*' --merged origin/main | python3 -c '
-          import re
-          import sys
-
-          pattern = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
-          versions = []
-          for line in sys.stdin:
-              tag = line.strip()
-              match = pattern.fullmatch(tag)
-              if match:
-                  versions.append((tuple(int(part) for part in match.groups()), tag))
-          if versions:
-              print(max(versions)[1])
-          '
-          )"
-          [ "$latest" = "$REF_NAME" ] || fail "Refusing to deploy stale tag $REF_NAME: newer stable release $latest exists on origin/main."
-
-          echo "Release $REF_NAME is still the newest stable tag on origin/main."
-
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
 
       - name: Install the pinned LeptosKit CLI
         run: cargo install leptoskit_cli --version 0.5.2 --locked
+
+      # Recheck against the refs and tags that exist now, not only at preflight
+      # time, immediately before the step that reads the production token.
+      - name: Recheck release against current refs
+        shell: bash
+        env:
+          REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -euo pipefail
+          git fetch --force --prune --prune-tags --tags origin '+refs/heads/main:refs/remotes/origin/main'
+          tool/check_release.sh --skip-ci
 
       - name: Deploy to LeptosKit Cloud
         shell: bash
