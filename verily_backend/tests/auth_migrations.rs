@@ -49,7 +49,6 @@ async fn postgres_preserves_sessions_and_grants() {
 		"use a fresh test database"
 	);
 	check_upgrade(&db, POSTGRES_MIGRATIONS).await;
-	db.migrate(POSTGRES_MIGRATIONS).await.unwrap();
 	check_text_limits(&db).await;
 }
 
@@ -164,6 +163,8 @@ async fn check_upgrade(db: &Db, migrations: &[Migration]) {
 		db.migrate(through_upgrade).await.unwrap(),
 		Vec::<String>::new()
 	);
+	// Today's sign-in reads the tables that later migrations of the pack add.
+	db.migrate(migrations).await.unwrap();
 	let service = Auth::builder(db, Keys::single("test", [7; 32]))
 		.mailer(Mailbox::new())
 		.build()
@@ -201,6 +202,8 @@ async fn check_upgrade(db: &Db, migrations: &[Migration]) {
 	db.run_script(&format!(
 		"UPDATE {auth}events SET kind = 'organization_policy_changed';
 		 UPDATE {auth}challenges SET purpose = 'domain_code';
+		 UPDATE {auth}events SET kind = 'test_account_signed_in';
+		 UPDATE {auth}challenges SET purpose = 'test_sign_in';
 		 UPDATE {idp}clients SET client_id = 'https://example.test/clients/this-document-identifier-exceeds-the-old-limit.json';"
 	))
 	.await
