@@ -16,6 +16,7 @@ use leptoskit_auth::Wallet;
 use leptoskit_db::Db;
 use leptoskit_db::Id;
 use leptoskit_db::Read;
+use leptoskit_db::Tx;
 use leptoskit_rpc as rpc;
 use unicode_normalization::UnicodeNormalization;
 use unicode_properties::GeneralCategory;
@@ -50,6 +51,9 @@ use crate::schema::AccountClosureRow;
 use crate::schema::NewAccountClosureRow;
 use crate::schema::PLACEHOLDER_NAME;
 
+/// What a closed account and its actions show instead of the person's name.
+const CLOSED_ACCOUNT_NAME: &str = "Closed account";
+
 /// The name other people see on the signed-in person's actions.
 pub async fn get_creator_name(cx: &rpc::QueryCx) -> rpc::Result<CreatorName> {
 	let name = display_name(cx.db(), me(cx.context())?).await?;
@@ -67,14 +71,8 @@ pub async fn set_creator_name(cx: &rpc::MutationCx, name: String) -> rpc::Result
 	require_active(cx.tx(), account).await?;
 	let name = check_creator_name(&name).map_err(rpc::Error::invalid)?;
 	// Actions before the profile, as in `close_account`, so neither waits for
-	// what the other holds. A private action carries its App's name.
-	let private = super::name(&ActionDefinitionStatus::Private);
-	ActionRow::update()
-		.filter(|row| row.creator_id.eq(account.uuid()) & row.status.ne(private))
-		.set(|row| row.creator_display_name, name.clone())
-		.run(cx.tx())
-		.await
-		.map_err(db)?;
+	// what the other holds.
+	name_actions(cx.tx(), account, &name).await?;
 	let changed = Account::update()
 		.filter(|row| row.id.eq(account))
 		.set(|row| row.display_name, name.clone())
@@ -88,6 +86,19 @@ pub async fn set_creator_name(cx: &rpc::MutationCx, name: String) -> rpc::Result
 		name,
 		placeholder: false,
 	})
+}
+
+/// Puts `name` on everything `creator` posted. A private action carries its
+/// App's name.
+async fn name_actions(tx: &Tx, creator: Id<AuthAccount>, name: &str) -> rpc::Result<()> {
+	let private = super::name(&ActionDefinitionStatus::Private);
+	ActionRow::update()
+		.filter(|row| row.creator_id.eq(creator.uuid()) & row.status.ne(private))
+		.set(|row| row.creator_display_name, name.to_owned())
+		.run(tx)
+		.await
+		.map_err(db)?;
+	Ok(())
 }
 
 /// `name` as other people will see it, or the code for why nobody can have it.
@@ -248,7 +259,8 @@ pub async fn sign_out(cx: &rpc::MutationCx) -> rpc::Result<()> {
 /// asked for.
 ///
 /// The payout wallet goes, live actions pause so nobody starts work nobody
-/// will answer, and the profile name is cleared. Attempts, proof, and payouts
+/// will answer, and the name goes from the profile and from every action that
+/// shows it, because it can be the person's real one. Attempts, proof, and payouts
 /// stay for audit. Then sign-in methods are removed and every session ends.
 /// Asking again finishes any of that a failure left undone.
 ///
@@ -288,6 +300,7 @@ pub async fn close_account(cx: &rpc::MutationCx, confirmation: String) -> rpc::R
 			.delete(cx.tx())
 			.await
 			.map_err(db)?;
+		name_actions(cx.tx(), account, CLOSED_ACCOUNT_NAME).await?;
 		let now = Utc::now();
 		let active = name(&ActionDefinitionStatus::Active);
 		let live = ActionRow::query()
@@ -306,7 +319,7 @@ pub async fn close_account(cx: &rpc::MutationCx, confirmation: String) -> rpc::R
 			.await
 			.map_err(db)?
 		{
-			"Closed account".clone_into(&mut profile.display_name);
+			CLOSED_ACCOUNT_NAME.clone_into(&mut profile.display_name);
 			profile.save(cx.tx()).await.map_err(db)?;
 		}
 		NewAccountClosureRow {

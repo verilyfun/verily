@@ -30,7 +30,8 @@ unique. Two creators can use the same key; one creator cannot reuse theirs.
   characters and can't pass as Verily's own. It starts as "Verily member", or as
   the name Google sent if that follows the same rules. `set_creator_name` changes
   it, also on the drafts and actions the creator already has, without raising
-  their revision. A private action carries its App's name instead.
+  their revision. Closing the account changes it to "Closed account" in the same
+  places. A private action carries its App's name instead.
 - **Templates.** `list_templates` returns twelve starting points
   (`visit-a-place`, `ten-squats`, `ten-push-ups`, `event-check-in`,
   `clean-up-a-park`, `spoken-pledge`, `football-kick-ups`, `phone-spin`,

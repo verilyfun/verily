@@ -388,6 +388,49 @@ async fn a_closed_account_stays_a_closed_account() {
 	assert_eq!(profile_name(&world, &ada).await, "Closed account");
 }
 
+/// The name can be a real one, and everybody who opens an action reads it.
+#[tokio::test]
+async fn closing_an_account_takes_the_name_off_its_actions() {
+	let world = world().await;
+	let ada = world.person("ada@example.test").await;
+	let bea = world.person("bea@example.test").await;
+	rename(&world, &ada, "Ada Lovelace").await.unwrap();
+	rename(&world, &bea, "Bea").await.unwrap();
+	let drafted = draft(&world, &ada, "Find the oak").await.unwrap().id;
+	let live = publish(&world, &ada, "Photograph the river").await;
+	let done = publish(&world, &ada, "Count the swans").await;
+	let private = draft(&world, &ada, "Verification").await.unwrap().id;
+	for (id, status, name) in [
+		(&done, "completed", "Ada Lovelace"),
+		(&private, "private", "Walking Club"),
+	] {
+		ActionRow::update()
+			.filter(|row| row.id.eq(Id::from_uuid(id.parse().unwrap())))
+			.set(|row| row.status, status.to_owned())
+			.set(|row| row.creator_display_name, name.to_owned())
+			.run(&world.db)
+			.await
+			.unwrap();
+	}
+	let other = publish(&world, &bea, "Sweep the steps").await;
+
+	close(&world, &ada).await.unwrap();
+	for (id, status, name) in [
+		(&drafted, "draft", "Closed account"),
+		(&live, "paused", "Closed account"),
+		(&done, "completed", "Closed account"),
+		// This one never showed Ada's name, and Bea's account is still open.
+		(&private, "private", "Walking Club"),
+		(&other, "active", "Bea"),
+	] {
+		let row = row(&world, id).await;
+		assert_eq!((&*row.status, &*row.creator_display_name), (status, name));
+	}
+	let page = GetAction { action_id: live };
+	let page = world.call(&bea.identity, page).await.unwrap();
+	assert_eq!(page.creator, "Closed account");
+}
+
 async fn profile_name(world: &World, who: &Person) -> String {
 	Account::get(&world.db.system("read a name in a test"), who.account())
 		.await
@@ -472,6 +515,7 @@ async fn postgres_a_rename_never_undoes_a_closing_or_misses_an_action() {
 			assert_eq!(renamed.unwrap().name, "Ada");
 		}
 		assert_eq!(profile_name(&world, &ada).await, "Closed account");
+		assert_eq!(carried(&world, &ada).await, ["Closed account"]);
 	}
 
 	// A draft copies the name it read, and a rename changes the drafts it saw.

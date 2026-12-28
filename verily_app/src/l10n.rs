@@ -6143,9 +6143,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Type DELETE to confirm`
 	fn settings_close_account_confirmation_label(&self) -> &'static str;
-	/// Says plainly what closing the account does.
+	/// Says plainly what closing the account does. “Closed account” is the name that the server writes, so it stays as it is.
 	///
-	/// `Your sign-in details are removed, every session ends, and your live actions are paused. Rewards already sent stay in the wallets they went to.`
+	/// `Your sign-in details are removed, every session ends, and your live actions are paused. All your actions then show “Closed account” instead of your name. Rewards already sent stay in the wallets they went to.`
 	fn settings_close_account_dialog_body(&self) -> &'static str;
 	/// Title of the close-account confirmation.
 	///
@@ -11897,7 +11897,7 @@ impl Messages for En {
 		"Type DELETE to confirm"
 	}
 	fn settings_close_account_dialog_body(&self) -> &'static str {
-		"Your sign-in details are removed, every session ends, and your live actions are paused. Rewards already sent stay in the wallets they went to."
+		"Your sign-in details are removed, every session ends, and your live actions are paused. All your actions then show “Closed account” instead of your name. Rewards already sent stay in the wallets they went to."
 	}
 	fn settings_close_account_dialog_title(&self) -> &'static str {
 		"Close your account?"
