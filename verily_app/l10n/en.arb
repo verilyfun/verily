@@ -5513,6 +5513,10 @@
   "@appealsCannotAccept": {
     "description": "Shown on an appeal the reader isn't allowed to accept, before or after they try. Someone else may be allowed to, and a rejection is final."
   },
+  "appealsRecordingUnavailable": "We can't open the recording right now, so your answer isn't saved. Try again in a few minutes.",
+  "@appealsRecordingUnavailable": {
+    "description": "Shown on an appeal after pressing Accept, when the server couldn't check the recording. If it turns out to be deleted, appealsCannotAccept takes its place."
+  },
   "appealsReviewerCanAccept": "Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more.",
   "@appealsReviewerCanAccept": {
     "description": "Shown instead of appealsCannotAccept to an action's creator when one of Verily's reviewers can still accept the appeal. Don't promise that a reviewer will look at it or that the reward is safe. A rejection is final."

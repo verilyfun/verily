@@ -819,6 +819,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Their words`
 	fn appeals_reason_heading(&self) -> &'static str;
+	/// Shown on an appeal after pressing Accept, when the server couldn't check the recording. If it turns out to be deleted, appealsCannotAccept takes its place.
+	///
+	/// `We can't open the recording right now, so your answer isn't saved. Try again in a few minutes.`
+	fn appeals_recording_unavailable(&self) -> &'static str;
 	/// Rejects an appeal.
 	///
 	/// `Reject`
@@ -7542,6 +7546,9 @@ impl Messages for En {
 	}
 	fn appeals_reason_heading(&self) -> &'static str {
 		"Their words"
+	}
+	fn appeals_recording_unavailable(&self) -> &'static str {
+		"We can't open the recording right now, so your answer isn't saved. Try again in a few minutes."
 	}
 	fn appeals_reject(&self) -> &'static str {
 		"Reject"

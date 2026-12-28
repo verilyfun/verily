@@ -263,7 +263,7 @@ fn review_card(
 				let error = args.error.message();
 				let overturn = args.variables.overturn;
 				feedback.set(refusal(error, overturn, &l10n).to_owned());
-				if !is_final(error, overturn) {
+				if !is_final(error, overturn) && error != RECORDING_UNAVAILABLE {
 					return;
 				}
 				// Read again, the list turns Accept off where it can tell.
@@ -387,8 +387,14 @@ fn review_card(
 			.with(Show(
 				move || {
 					let feedback = feedback.get();
-					// The card says that itself once the list knows it.
-					let said = item.accept_blocked && feedback == l10n.appeals_cannot_accept();
+					// The card says that itself once the list knows it. And then the
+					// recording is deleted, so trying again can't help.
+					let said = item.accept_blocked
+						&& [
+							l10n.appeals_cannot_accept(),
+							l10n.appeals_recording_unavailable(),
+						]
+						.contains(&feedback.as_str());
 					!feedback.is_empty() && !said
 				},
 				move || chrome::Body(feedback.get()).role(AriaRole::Alert),
@@ -407,6 +413,9 @@ async fn read_again(client: &QueryClient) {
 		.await;
 }
 
+/// The recording is deleted, which the list knows, or its storage doesn't answer.
+const RECORDING_UNAVAILABLE: &str = "reviewMediaUnavailable";
+
 /// Whether the same decision would be refused again, so that the list has to be
 /// read again instead.
 fn is_final(error: &str, overturn: bool) -> bool {
@@ -421,7 +430,7 @@ fn is_final(error: &str, overturn: bool) -> bool {
 fn refusal(error: &str, overturn: bool, l10n: &L10n) -> &'static str {
 	match error {
 		"alreadyResolved" | "notFound" | "notRejected" => l10n.appeals_already_decided(),
-		"reviewMediaUnavailable" => l10n.review_media_unavailable(),
+		RECORDING_UNAVAILABLE if overturn => l10n.appeals_recording_unavailable(),
 		// Nobody can send an empty one.
 		"reviewNote" => l10n.review_note_too_long(),
 		_ if is_final(error, overturn) => l10n.appeals_cannot_accept(),
@@ -764,7 +773,7 @@ mod tests {
 	const FOR_REVIEWERS: &str = "Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more.";
 	const DECIDED: &str = "That appeal was already decided, so your answer wasn't saved.";
 	const TOO_LONG: &str = "That's too long. Use up to 500 characters.";
-	const NO_LINK: &str = "This proof can't play here. Reload to get a fresh link.";
+	const NO_RECORDING: &str = "We can't open the recording right now, so your answer isn't saved. Try again in a few minutes.";
 	const TRY_AGAIN: &str = "We couldn't save that. Try again.";
 
 	#[test]
@@ -777,7 +786,7 @@ mod tests {
 			("alreadyResolved", "Accept", DECIDED, TRY_AGAIN),
 			("alreadyResolved", "Reject", DECIDED, TRY_AGAIN),
 			("notRejected", "Reject", DECIDED, CANNOT_ACCEPT),
-			("reviewMediaUnavailable", "Accept", NO_LINK, CANNOT_ACCEPT),
+			(RECORDING_UNAVAILABLE, "Accept", NO_RECORDING, CANNOT_ACCEPT),
 			("reviewNote", "Accept", TOO_LONG, CANNOT_ACCEPT),
 			("reviewNote", "Reject", TOO_LONG, TRY_AGAIN),
 			("network", "Accept", TRY_AGAIN, CANNOT_ACCEPT),
@@ -799,9 +808,9 @@ mod tests {
 				&ListReviewAppeals { after: None }.into(),
 			);
 			let asked_again = list.unwrap().meta.is_invalidated;
-			let is_final = [CANNOT_ACCEPT, DECIDED].contains(&said);
-			assert_eq!(asked_again, is_final, "{choice}: {code}");
-			assert_eq!(count_is_old(), is_final, "{choice}: {code}");
+			let is_behind = [CANNOT_ACCEPT, DECIDED, NO_RECORDING].contains(&said);
+			assert_eq!(asked_again, is_behind, "{choice}: {code}");
+			assert_eq!(count_is_old(), is_behind, "{choice}: {code}");
 			let alerts = ui.find_all(&Finder::aria_role(AriaRole::Alert, said));
 			assert_eq!(alerts.len(), 1, "{choice}: {code}");
 			assert!(ui.find_all(&Finder::text(unsaid)).is_empty(), "{code}");
@@ -983,6 +992,7 @@ mod tests {
 			(false, "reviewClosed", CANNOT_ACCEPT, FOR_REVIEWERS),
 			(false, "notReviewer", CANNOT_ACCEPT, FOR_REVIEWERS),
 			(true, "notReviewer", FOR_REVIEWERS, CANNOT_ACCEPT),
+			(false, RECORDING_UNAVAILABLE, CANNOT_ACCEPT, NO_RECORDING),
 		] {
 			let blocked = Arc::new(AtomicBool::new(false));
 			let known = blocked.clone();
