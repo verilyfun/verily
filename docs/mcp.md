@@ -80,19 +80,19 @@ connection, and is also there as the `create_a_rewarded_action` prompt and the
 
 ## What needs your phone
 
-| Change                                         | Who can do it                              |
-| ---------------------------------------------- | ------------------------------------------ |
-| Create an action or a draft                    | The agent prepares it, your phone confirms |
-| Edit a draft                                   | The agent prepares it, your phone confirms |
-| Publish a draft                                | The agent prepares it, your phone confirms |
-| Publish a draft whose reward has ended         | Only you, in Verily, without the reward    |
-| Pause or resume an action                      | The agent prepares it, your phone confirms |
-| Read, check, list, or withdraw its own request | The agent alone                            |
-| Fund a reward, link a wallet                   | Only you, in Verily on Android for now     |
-| End a reward early, take back what is left     | Only you, in Verily on Android for now     |
-| Make venue codes, decide appeals               | Only you, in Verily                        |
-| Decide proof that needs a second look          | Verily's reviewers                         |
-| Take part in an action                         | Only you, live on your phone               |
+| Change                                         | Who can do it                                                 |
+| ---------------------------------------------- | ------------------------------------------------------------- |
+| Create an action or a draft                    | The agent prepares it, your phone confirms                    |
+| Edit a draft                                   | The agent prepares it, your phone confirms                    |
+| Publish a draft                                | The agent prepares it, your phone confirms                    |
+| Publish a draft whose reward has ended         | Only you, in Verily, without the reward, unless it has closed |
+| Pause or resume an action                      | The agent prepares it, your phone confirms                    |
+| Read, check, list, or withdraw its own request | The agent alone                                               |
+| Fund a reward, link a wallet                   | Only you, in Verily on Android for now                        |
+| End a reward early, take back what is left     | Only you, in Verily on Android for now                        |
+| Make venue codes, decide appeals               | Only you, in Verily                                           |
+| Decide proof that needs a second look          | Verily's reviewers                                            |
+| Take part in an action                         | Only you, live on your phone                                  |
 
 A request waits for 24 hours. One agent can have 5 waiting, and all your
 agents together can make 20 an hour. If the action changed or its reward ended

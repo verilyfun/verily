@@ -311,9 +311,14 @@ ends while the question is open, Verily doesn't publish and tells you why.
 
 **Fund and publish before the action closes.** Once the date under **Closes** has
 passed, nobody could earn the reward. Until you fund it, choose a later date and
-save again. After that the date is fixed, and Verily doesn't publish the draft
-with its reward. [End the reward](#end-the-reward-early), take back the money,
-and post a new action.
+save again. After that the date is fixed, so Verily doesn't publish the draft.
+If you try, the form says so and shows two buttons. The draft in **Create** has
+them too, the first one for as long as money can still be in escrow:
+
+1. **Your reward** opens the card where you
+   [end the reward](#end-the-reward-early), if it's still running, and
+   [take back the money](#take-back-whats-left).
+2. **Make a copy** fills in a new action. Give it a later date and its own reward.
 
 **If the draft changed somewhere else**, the app tells you. That happens when
 you edit it on another device, or when your App or an agent changes it. If you
@@ -746,8 +751,8 @@ These catch people out:
   Verily after five minutes.
 - **Publish before the reward ends.** After that, publishing the draft answers
   422 `reward_ended`, because a published action can't get a new reward. Its
-  creator can still publish it without one in Verily. A paused action isn't
-  refused.
+  creator can still publish it without one in Verily, unless it has closed. Then
+  post a new action. A paused action isn't refused.
 - **The API doesn't report uptake.** Count the confirmations that were accepted,
   or read [the numbers in Verily](#see-who-takes-it-up).
 
@@ -772,7 +777,7 @@ Some steps always need a person:
 - Funding a reward, ending it early, and taking back what's left need your
   wallet, on your Android phone.
 - Publishing a draft whose reward has ended is done in Verily, because it goes
-  live without the reward.
+  live without the reward. If it has closed too, post a new action instead.
 - Registering an App and adding its return address are done in Verily.
 - Deciding an appeal and showing a venue code are done in Verily.
 - Doing an action takes a person with a phone.
@@ -819,7 +824,8 @@ read it. The agent sees the request as `outdated`. It has to read the action
 again and make a new request.
 
 **If you see "The reward has ended", nothing was published.**
-Open the draft and publish it yourself, without the reward.
+Open the draft and publish it yourself, without the reward. If it has closed
+too, post a new action instead.
 
 An agent can edit a draft until you start to fund it, and again once Verily has
 seen that no money was locked. After an action is published, an agent can only
@@ -837,13 +843,14 @@ Read the `error` code when a call is refused. Six of them need a person:
 - `reward_not_funded`: the reward isn't in escrow yet. Fund it, then publish
   again.
 - `reward_ended`: the payouts ended before the action was published. Publish it
-  in Verily without a reward, or post a new action.
+  in Verily without a reward. If it has closed too, post a new action.
 - `reward_ends_before_opening`: payouts end before people have an hour to earn
   one. The agent can send an earlier `opensAt`, or you choose a later end in
-  Verily. Once the reward is funded, you can only end it and publish without it.
+  Verily. Once the reward is funded, you can only end it, under **Your reward** in
+  Verily, and publish without it.
 - `reward_after_closing`: the action's closing date has passed. The agent can send
   a later `closesAt`. Once the reward is funded, that date is fixed: end the
-  reward in Verily, and post a new action.
+  reward under **Your reward** in Verily, and post a new action.
 - `revision_conflict`: the action changed since the agent last read it. The
   agent can read the new revision, but not the description or the reward. Look
   at them in Verily before you publish.

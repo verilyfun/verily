@@ -31,6 +31,7 @@ use leptoskit::prelude::For;
 use leptoskit::prelude::Fragment;
 use leptoskit::prelude::Get;
 use leptoskit::prelude::RwSignal;
+use leptoskit::prelude::ScrollAlign;
 use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
@@ -48,6 +49,7 @@ use leptoskit::rpc::client::use_rpc_query;
 use leptoskit_skribble::WiredCheckbox;
 use verily_ink::sketches;
 
+use self::notice::Way;
 use self::problems::{Issue, Length, Problem, Problems, Spot, passed};
 use crate::chrome;
 use crate::l10n::L10n;
@@ -389,8 +391,19 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			}),
 	);
 
+	// Its reward has ended and it has closed. The server would publish it, but
+	// only as something that's over.
+	let is_over = move || schedule.funding.get() == DraftFunding::Ended && schedule.has_closed();
+	let show_over = move || {
+		notice.set_with(l10n.editor_closed_unpublished().to_owned(), Way::ANEW);
+	};
 	let show_error = move |error: &FnError, sent: Option<&DraftSchedule>| {
 		let code = error.message();
+		// Its payouts can end when it closes, and then both have passed.
+		if code == "poolEnded" && schedule.has_closed() {
+			show_over();
+			return;
+		}
 		let found = problems::refused(code, sent);
 		// A form that can't change has no field to fix.
 		if can_change() && !found.is_empty() {
@@ -398,7 +411,15 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			problems.refuse(found);
 			return;
 		}
-		notice.set(match (found.first(), code) {
+		// A funded draft can't change any more, so the way out is on other pages.
+		let funded = status.get().is_draft() && schedule.funding.get().was_funded();
+		let ways: &[Way] = match code {
+			"rewardEndsBeforeOpening" => &[Way::Reward],
+			"rewardAfterClosing" => Way::ANEW,
+			"appUnavailable" if funded => Way::ANEW,
+			_ => &[],
+		};
+		let text = match (found.first(), code) {
 			(_, "appUnavailable") => l10n.editor_app_unavailable().to_owned(),
 			// Its reward is funded, so none of its dates can still move.
 			(_, "rewardEndsBeforeOpening") => l10n
@@ -414,7 +435,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					_ => l10n.error_generic(),
 				})
 				.to_owned(),
-		});
+		};
+		notice.set_with(text, ways);
 	};
 	let publish = crate::state::mutation(
 		&format!("{key}.publish"),
@@ -500,13 +522,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let ended_unfunded = move || unfunded() && schedule.has_ended();
 	let closed_unfunded = move || unfunded() && schedule.has_closed();
 	let show_closed = move || problems.show(vec![Problem::new(Spot::Closes, Issue::ClosesPassed)]);
+	let show_ended = move || problems.show(vec![Problem::new(Spot::Ends, Issue::EndsTooSoon)]);
 	let ask = move || {
 		notice.set(String::new());
 		confirming.set(true);
 	};
 
 	let action = saved_id.get().unwrap_or_default();
-	let copy = make_copy(navigation.clone(), action.clone());
 	// Coming back should find this action, not a blank form.
 	let stay = {
 		let (navigation, action) = (navigation.clone(), action.clone());
@@ -517,6 +539,19 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				});
 			}
 		}
+	};
+	let copy = {
+		let (stay, copy) = (stay.clone(), make_copy(navigation.clone(), action.clone()));
+		move || {
+			stay();
+			copy();
+		}
+	};
+	let view = move || {
+		stay();
+		navigation.navigate(Action {
+			action: action.clone(),
+		});
 	};
 
 	let (heading, subtitle) = if !status.get().is_draft() {
@@ -595,6 +630,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			move || {
 				if status.get() == DraftStatus::Paused {
 					set_paused(false);
+				} else if !publishing() && is_over() {
+					// It closed while the page asked.
+					confirming.set(false);
+					show_over();
 				} else if !publishing()
 					&& let Some((action_id, revision)) = saved_id.get().zip(revision.get())
 				{
@@ -663,6 +702,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					// It may have been funded elsewhere since this was read.
 					existing.refetch();
 				}
+				_ if is_over() => show_over(),
 				_ => ask(),
 			}
 		};
@@ -685,21 +725,24 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				]
 			})
 	} else {
-		let stay = stay.clone();
 		status::published(
 			status.get(),
 			&title.get(),
 			publishing(),
-			move || {
-				stay();
-				navigation.navigate(Action {
-					action: action.clone(),
-				});
-			},
+			view.clone(),
 			move || set_paused(true),
 			ask,
 		)
 	};
+
+	let ways = notice.ways();
+	let ways = (!ways.is_empty()).then(|| {
+		let buttons = ways.iter().map(|way| match way {
+			Way::Reward => chrome::Quiet(l10n.hub_reward(), view.clone(), false, 227),
+			Way::Copy => chrome::Quiet(l10n.hub_copy(), copy.clone(), false, 229),
+		});
+		View().class(theme::ROW).class("mb-3").children(buttons)
+	});
 
 	chrome::Page::builder()
 		.children(
@@ -707,15 +750,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				.with(chrome::Heading(heading, Some(subtitle)))
 				// Its details are fixed, so changing them takes a copy.
 				.with((!status.get().is_draft()).then(|| {
-					View().class(theme::ROW).child(chrome::Quiet(
-						l10n.hub_copy(),
-						move || {
-							stay();
-							copy();
-						},
-						false,
-						231,
-					))
+					View()
+						.class(theme::ROW)
+						.child(chrome::Quiet(l10n.hub_copy(), copy, false, 231))
 				}))
 				.with((is_new && !is_copy && status.get().is_draft()).then(|| {
 					status::part("", fixed)
@@ -1016,8 +1053,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 														&& can_fund()
 												},
 												move || {
-													if closed_unfunded() && !schedule.locked() {
+													if schedule.locked() {
+														return;
+													}
+													if closed_unfunded() {
 														show_closed();
+													} else if ended_unfunded() {
+														show_ended();
 													}
 												},
 											)),
@@ -1029,7 +1071,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 								})),
 						),
 				)
-				.with(View().child(problems.line(&notice.text())).child(steps)),
+				.with(
+					View()
+						.child(problems.line(&notice.text()))
+						.children(ways)
+						.child(steps)
+						.reveal_on(notice.reveal, ScrollAlign::Nearest),
+				),
 		)
 		.build()
 }

@@ -1522,7 +1522,7 @@ mod tests {
 		});
 		let tree = ui.tree();
 		assert!(tree.contains("The reward has ended"));
-		assert!(tree.contains("publish the draft yourself, without the reward"));
+		assert!(tree.contains("to publish it yourself without the reward"));
 		assert!(!tree.contains("your agent to"), "it would be refused");
 		ui.tap(&button("Open the draft")).unwrap();
 		assert_eq!(nav.current(), crate::initial_route("/actions/act/edit"));

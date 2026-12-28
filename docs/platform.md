@@ -168,7 +168,8 @@ Content-Type: application/json
   so read the action again before you publish it. The answer doesn't mention the
   reward. A draft whose reward was funded and has ended since is refused as
   `reward_ended`, because a published action can't get a new reward. Its creator
-  can still publish it without one in the app. A paused action resumes whatever
+  can still publish it without one in the app, unless it has closed. Then post a
+  new action. A paused action resumes whatever
   its reward does.
 - A reward has to end at least an hour after the action opens, or nobody has time
   to earn it. The creator chooses the end and the App can move `opensAt`, so an

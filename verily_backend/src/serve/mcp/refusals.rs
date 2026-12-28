@@ -117,7 +117,8 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 		"rewardNotFunded" => UNFUNDED.to_owned(),
 		"poolEnded" => {
 			"This draft's reward has ended, so nobody can earn it any more. Only the person can \
-			 still publish it, without a reward, in Verily."
+			 still publish it, without a reward, in Verily. If it has closed too, propose a new \
+			 action instead."
 				.to_owned()
 		}
 		"safetyHold" => {
