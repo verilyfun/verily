@@ -461,7 +461,7 @@ fn Start(status: Option<String>, button: Option<Element>) -> Element {
 }
 
 /// Tells the creator what they are looking at and how it's going, with the way
-/// to change it.
+/// to change it, or to read all of it once that's over.
 #[component]
 fn CreatorPanel(
 	id: String,
@@ -492,6 +492,18 @@ fn CreatorPanel(
 				),
 			)
 	});
+	// A draft that's held back can still be changed, too. Only what was published
+	// has an uptake.
+	let is_draft = match state {
+		ActionAvailability::Draft => true,
+		ActionAvailability::Held => uptake.is_none(),
+		_ => false,
+	};
+	let details = if is_draft {
+		l10n.hub_edit()
+	} else {
+		l10n.hub_details()
+	};
 	// Nobody else can open a draft, or an action that is under review.
 	let link = match state {
 		ActionAvailability::Draft | ActionAvailability::Held => None,
@@ -511,7 +523,7 @@ fn CreatorPanel(
 					)
 					.child(
 						chrome::Quiet::builder()
-							.label(l10n.action_creator_edit())
+							.label(details)
 							.on_press(move || {
 								navigation.navigate(EditAction { action: id.clone() })
 							})
@@ -1471,15 +1483,17 @@ mod tests {
 	}
 
 	#[test]
-	fn the_creator_sees_whose_it_is_and_can_edit_it() {
-		for (availability, status) in [
+	fn the_creator_sees_whose_it_is_and_can_edit_a_draft_or_read_its_details() {
+		for (availability, status, opens) in [
 			(
 				ActionAvailability::Draft,
 				"It's a draft, so nobody can see it yet.",
+				"Edit",
 			),
 			(
 				ActionAvailability::Open,
 				"It's live. This is what people see.",
+				"Details",
 			),
 		] {
 			let (mut ui, navigation) = screen(ActionDetail {
@@ -1491,8 +1505,7 @@ mod tests {
 			ui.find(&Finder::text(status)).unwrap();
 			// The server lets a creator try their own live action.
 			assert_eq!(enabled(&ui), availability == ActionAvailability::Open);
-			ui.tap(&Finder::aria_role(AriaRole::Button, "Edit"))
-				.unwrap();
+			ui.tap(&button(opens)).unwrap();
 			assert_eq!(
 				navigation.current(),
 				crate::Route::EditAction(EditAction {
@@ -1502,10 +1515,37 @@ mod tests {
 		}
 		let (ui, _) = screen(action());
 		assert!(!ui.tree().contains("This is your action"));
-		assert!(
-			ui.find_all(&Finder::aria_role(AriaRole::Button, "Edit"))
-				.is_empty()
-		);
+		assert_eq!(edits_or_details(&ui), [0, 0]);
+	}
+
+	/// How often the page has "Edit" and "Details".
+	fn edits_or_details(ui: &WidgetTester) -> [usize; 2] {
+		["Edit", "Details"].map(|name| ui.find_all(&button(name)).len())
+	}
+
+	/// Under Create, the same action has the same button.
+	#[test]
+	fn nothing_that_was_published_offers_to_be_edited() {
+		use ActionAvailability::{
+			AppUnavailable, Closed, Completed, Draft, Full, Held, NotYetOpen, Open, Paused,
+		};
+		let published = Some(ActionUptake::default());
+		for (state, uptake, offers) in [
+			(Draft, None, [1, 0]),
+			// Its creator can still change it while it's under review.
+			(Held, None, [1, 0]),
+			(Held, published, [0, 1]),
+			(NotYetOpen, published, [0, 1]),
+			(Open, published, [0, 1]),
+			(Paused, published, [0, 1]),
+			(AppUnavailable, published, [0, 1]),
+			(Closed, published, [0, 1]),
+			(Full, published, [0, 1]),
+			(Completed, published, [0, 1]),
+		] {
+			let (ui, _) = screen(creators(state, uptake));
+			assert_eq!(edits_or_details(&ui), offers, "{state:?}, {uptake:?}");
+		}
 	}
 
 	/// Every way to copy the page's address.

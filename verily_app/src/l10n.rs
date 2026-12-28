@@ -159,10 +159,6 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It's a draft, so nobody can see it yet.`
 	fn action_creator_draft(&self) -> &'static str;
-	/// Opens the action editor.
-	///
-	/// `Edit`
-	fn action_creator_edit(&self) -> &'static str;
 	/// Tells the creator beside Start that their action is hidden for safety, during a review or for good. safetyState on the same page says which.
 	///
 	/// `We've hidden this action for safety, so nobody can start it.`
@@ -4371,6 +4367,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `The reward needs funding before this action can go live.`
 	fn hub_reward_needs_funding(&self) -> &'static str;
+	/// Creator's list: on a draft whose reward is in escrow. It isn't live until its creator publishes it.
+	///
+	/// `Your reward is ready. Publish the action so that people can start.`
+	fn hub_reward_ready(&self) -> &'static str;
 	/// Action status: published, but nobody can start it because the App that confirms it is turned off or can't be asked. The action's page says what to do.
 	///
 	/// `Its App can't confirm it`
@@ -7054,9 +7054,6 @@ impl Messages for En {
 	}
 	fn action_creator_draft(&self) -> &'static str {
 		"It's a draft, so nobody can see it yet."
-	}
-	fn action_creator_edit(&self) -> &'static str {
-		"Edit"
 	}
 	fn action_creator_held(&self) -> &'static str {
 		"We've hidden this action for safety, so nobody can start it."
@@ -10423,6 +10420,9 @@ impl Messages for En {
 	}
 	fn hub_reward_needs_funding(&self) -> &'static str {
 		"The reward needs funding before this action can go live."
+	}
+	fn hub_reward_ready(&self) -> &'static str {
+		"Your reward is ready. Publish the action so that people can start."
 	}
 	fn hub_status_app_unavailable(&self) -> &'static str {
 		"Its App can't confirm it"

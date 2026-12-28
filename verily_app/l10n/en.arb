@@ -1560,6 +1560,10 @@
   "@hubRewardNeedsFunding": {
     "description": "Shown on an action whose escrowed reward has not been funded."
   },
+  "hubRewardReady": "Your reward is ready. Publish the action so that people can start.",
+  "@hubRewardReady": {
+    "description": "Creator's list: on a draft whose reward is in escrow. It isn't live until its creator publishes it."
+  },
   "hubRewardEnded": "This reward has ended, so new proof doesn't earn it.",
   "@hubRewardEnded": {
     "description": "Creator's reward card: the reward ended, by its date or early. When the rest can be taken back follows."
@@ -3292,10 +3296,6 @@
   "escrowMismatchEndConfirm": "End the escrow",
   "@escrowMismatchEndConfirm": {
     "description": "Question before an escrow that doesn't match ends early: button that opens the wallet. escrowEndKeep is next to it."
-  },
-  "actionCreatorEdit": "Edit",
-  "@actionCreatorEdit": {
-    "description": "Opens the action editor."
   },
   "actionCreatorCopyLink": "Copy link",
   "@actionCreatorCopyLink": {
