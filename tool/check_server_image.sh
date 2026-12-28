@@ -23,6 +23,13 @@ if [[ ${1:-} != --no-build ]]; then
 	docker build --platform linux/amd64 --file Dockerfile --tag verily-kit:local .
 fi
 
+# LeptosKit Cloud refuses to run as root, and can't tell that from a name.
+image_user="$(docker image inspect --format '{{.Config.User}}' verily-kit:local)"
+if [[ ! "$image_user" =~ ^[1-9][0-9]*(:[0-9]+)?$ ]]; then
+	echo "The production image must name its user by number, not '$image_user'." >&2
+	exit 1
+fi
+
 free_port() {
 	local port="$1"
 	while nc -z 127.0.0.1 "$port" >/dev/null 2>&1; do

@@ -108,9 +108,11 @@ ENV VERILY_BIND_ADDRESS=0.0.0.0 \
     LEPTOS_OUTPUT_NAME=verily_app \
     LEPTOS_SITE_ROOT=/app/dist \
     LEPTOS_SITE_PKG_DIR=pkg \
-    VERILY_LOCAL_CHECK_MODEL_CACHE=/app/local-check-models
+    VERILY_LOCAL_CHECK_MODEL_CACHE=/app/local-check-models \
+    VERILY_EVIDENCE_STORAGE_MODE=b2
 
-USER app
+# By number: a cluster that refuses root can't tell what a named user is.
+USER 10001:10001
 EXPOSE 8184
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=4 \
