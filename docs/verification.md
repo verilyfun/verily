@@ -758,7 +758,8 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   (`list_review_appeals`, `resolve_appeal`), and nobody decides their own. The
   time to appeal ends a week after the refusal (`TIME_TO_APPEAL` in
   `verily_backend/src/serve/review.rs`), and the app shows that moment next to
-  the refusal. The proof is never deleted before it. An open appeal keeps the
+  the refusal. The proof stays for an hour after it, so that an appeal sent at
+  the last moment still has it. An open appeal keeps the
   proof for up to 30 days more, as
   [evidence storage](evidence-storage.md#retention) says.
   - Whoever decides sees the proof first (`get_appeal_proof`): what it had to
@@ -771,10 +772,22 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
     is gone, the appeal can only be turned down, and the participant is told so
     beside it.
   - `accept_blocked` on an appeal says that whoever reads the list can't accept
-    it. `reviewer_can_accept` says beside it that a Verily reviewer still could:
-    the creator lacks only the role, the recording isn't deleted, and there is a
-    reviewer other than the participant. Then the app tells the creator to leave
-    an appeal that looks right to the reviewers, because a rejection is final.
+    it, for example because its recording is deleted. `reviewer_can_accept` says
+    beside it that a Verily reviewer still could: the creator lacks only the
+    role, the recording isn't deleted, and there is a reviewer other than the
+    participant. Then the app tells the creator to leave an appeal that looks
+    right to the reviewers, because a rejection is final.
+  - **Create** and **Me** say how many appeals wait for that person's answer
+    (`count_waiting_appeals`), and nothing when none does. It counts what the
+    list shows them, except the ones that the list tells a creator to leave to
+    the reviewers. One that nobody can accept counts too, because the person who
+    sent it still waits. Nobody is sent an email or a notification.
+  - Each appeal says when it was sent. In the last two weeks before the
+    recording is deleted, it also says when that happens. The job that deletes
+    it asks the same function (`appealed_proof_until`).
+  - One answer lists 100 appeals, the oldest first. When there are more, the
+    last one says so (`more_follow`), and its id opens the next ones (`after`).
+    So a creator can get past a hundred that wait for a reviewer.
 - **Moderation** (`report_content`, `review_moderation_case`,
   `appeal_moderation` in `verily_backend/src/serve/moderation.rs`) takes
   reports on actions, attempts, accounts, and apps, in a fixed list of
@@ -794,8 +807,10 @@ cargo test -p verily_verification --test local_check_replay -- --ignored --nocap
   - Anyone but the creator reports an action at the end of its page. The app
     offers no way yet to report an attempt, an account or an App.
   - Whatever is out of use shows under "Safety decisions" on the owner's
-    Appeals page, by name, with the category and the form to appeal it. A held
-    action shows it on its own page too.
+    Appeals page, by name, with the category and the form to appeal it. It
+    lists the newest 50 decisions and the newest 50 undecided reports that keep
+    something out of use. A held action shows its own on its page too, however
+    many others there are (`about` of `list_my_moderation_cases`).
   - Reviewers see the report and its audit trail; the owner sees the decision
     but never who reported it. Nobody opens the staff view of a case they
     reported or one about themselves, and nobody decides one.

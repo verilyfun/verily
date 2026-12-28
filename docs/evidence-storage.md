@@ -108,8 +108,10 @@ needs it:
 
 - until a check or a reviewer has decided;
 - while a large payout waits for a reviewer;
-- until the time to appeal a refusal ends, a week after it, however late it
-  came. The sweep and the limit ask the same function (`appeal_ends`);
+- until an hour after the time to appeal a refusal ends, which is a week after
+  it, however late it came. The sweep and the limit ask the same function
+  (`appeal_ends`), and the hour is for an appeal that was sent at the last
+  moment and gets stored after it;
 - for at most 30 days after an appeal was opened. Nobody can accept the appeal
   after that, only turn it down;
 - for at most 30 days while the attempt is unfinished. That holds after the

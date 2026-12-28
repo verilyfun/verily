@@ -1514,6 +1514,17 @@ pub async fn run_evidence_retention_sweep_at(
 	Ok(purged)
 }
 
+/// Until when an open appeal keeps the proof it is about. The page that lists
+/// appeals names this moment, so the sweep has to wait for the same one.
+pub(crate) fn appealed_proof_until(appeal: &Appeal) -> chrono::DateTime<Utc> {
+	appeal.created_at + Duration::days(LONGEST_EVIDENCE_RETENTION_DAYS)
+}
+
+/// How long refused proof outlasts the time to appeal. An appeal that is sent at
+/// the last moment gets stored a little later, and nobody could accept it
+/// without the proof.
+const LAST_APPEALS_ARRIVE: Duration = Duration::hours(1);
+
 /// Whether nobody has to see this proof any more, a week after it came in. An
 /// unfinished attempt is asked for it again before this says yes.
 async fn may_go(
@@ -1557,9 +1568,10 @@ async fn may_go(
 	// Nobody can accept an appeal without seeing the proof, so it stays until
 	// nobody can appeal any more, however late the refusal came.
 	Ok(match appeal {
-		Some(appeal) => appeal.status != "open" || appeal.created_at < longest,
+		Some(appeal) => appeal.status != "open" || appealed_proof_until(&appeal) < now,
 		None => {
-			attempt.status != "rejected" || crate::serve::appeal_ends(db, &attempt).await? <= now
+			attempt.status != "rejected"
+				|| crate::serve::appeal_ends(db, &attempt).await? + LAST_APPEALS_ARRIVE <= now
 		}
 	})
 }

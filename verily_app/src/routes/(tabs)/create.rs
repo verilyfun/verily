@@ -37,6 +37,7 @@ use crate::routes::Action;
 use crate::routes::EditAction;
 use crate::routes::Navigation;
 use crate::routes::Route;
+use crate::routes::appeals::waiting_card;
 use crate::state::mutation;
 use crate::state::use_visit_query;
 use crate::theme;
@@ -52,6 +53,8 @@ pub fn Page(navigation: &Navigation) -> Element {
 	let rows = use_visit_query(ListMyActions {});
 	// Here, because a list's rows can't remember anything in a browser.
 	let seen = remember_keyed("hub.seen", Seen::new);
+	let waiting = waiting_card(navigation);
+	let none_waits = waiting.is_none();
 	let appeals = navigation.clone();
 	let apps = navigation.clone();
 	let navigation = navigation.clone();
@@ -79,6 +82,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 							),
 						),
 				)
+				.with(waiting)
 				.with(
 					View()
 						.child(
@@ -143,7 +147,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 				.with(
 					View()
 						.class("flex flex-row flex-wrap items-start gap-6")
-						.child(
+						.children(none_waits.then(|| {
 							View()
 								.class("grow shrink basis-64 min-w-0 gap-3")
 								.child(chrome::Title(l10n.hub_appeals_heading()))
@@ -154,8 +158,8 @@ pub fn Page(navigation: &Navigation) -> Element {
 										.on_press(move || appeals.navigate(Route::Appeals))
 										.seed(305)
 										.build(),
-								),
-						)
+								)
+						}))
 						.child(
 							View()
 								.class("grow shrink basis-64 min-w-0 gap-3")
@@ -418,6 +422,7 @@ mod tests {
 	use crate::model::ActionDetail;
 	use crate::model::ActionUptake;
 	use crate::model::PayoutsTaken;
+	use crate::ops::CountWaitingAppeals;
 	use crate::partner_test::{Visit, any_action, assert_one_request_per_press, button, tester};
 
 	fn row(id: &str, uptake: Option<ActionUptake>) -> DraftRow {
@@ -504,6 +509,40 @@ mod tests {
 		assert_eq!(ui.find_all(&Finder::test_id("uptake")).len(), 1);
 		ui.find(&Finder::text("3 people started, 1 verified completion"))
 			.unwrap();
+	}
+
+	#[test]
+	fn appeals_that_wait_move_above_the_actions_and_say_how_many() {
+		let appeals = || query_scope::<CountWaitingAppeals>();
+		let mut page = Visit::open(Route::Create, |client| answers(client, false));
+		let y = |page: &Visit, finder: &Finder| page.ui.find(finder).unwrap().frame.y;
+		let actions = Finder::text("Your actions");
+		// Before the server says anything, with none, and with some.
+		for (count, says) in [
+			(None, None),
+			(Some(0), None),
+			(Some(1), Some("1 appeal is waiting for your answer")),
+			(Some(2), Some("2 appeals are waiting for your answer")),
+			(Some(0), None),
+		] {
+			if let Some(count) = count {
+				let asked = CountWaitingAppeals {};
+				page.client.set_query_data(&appeals(), asked.into(), count);
+				page.ui.pump();
+			}
+			assert_eq!(page.state("Open appeals").len(), 1, "{count:?}");
+			let above = y(&page, &button("Open appeals")) < y(&page, &actions);
+			assert_eq!(above, says.is_some(), "{count:?}");
+			let usual = usize::from(says.is_none());
+			assert_eq!(page.shows("Appeals on your actions"), usual, "{count:?}");
+			for sentence in [
+				"1 appeal is waiting for your answer",
+				"2 appeals are waiting for your answer",
+			] {
+				let shown = usize::from(says == Some(sentence));
+				assert_eq!(page.shows(sentence), shown, "{count:?}: {sentence}");
+			}
+		}
 	}
 
 	/// Which changes the only card on the screen has a button for.

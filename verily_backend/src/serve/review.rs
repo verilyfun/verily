@@ -925,7 +925,8 @@ const TIME_TO_APPEAL: Duration = Duration::days(7);
 /// decision on its proof, or after it was first settled if that came later.
 ///
 /// Nobody can accept an appeal without seeing the proof. So the sweep that
-/// deletes old proof waits for this same moment.
+/// deletes old proof waits for this moment, and an hour more for an appeal that
+/// was sent just before it.
 pub(crate) async fn appeal_ends(
 	connection: &impl Read,
 	attempt: &Attempt,

@@ -33,6 +33,7 @@ use crate::ops::WalletStatus;
 use crate::routes::Action;
 use crate::routes::Navigation;
 use crate::routes::Route;
+use crate::routes::appeals::waiting_card;
 use crate::state::remember;
 use crate::state::use_visit_query;
 use crate::theme;
@@ -49,6 +50,8 @@ pub fn Page(navigation: &Navigation) -> Element {
 	let payouts = use_rpc_query(|| ListMyPayouts {});
 	let wallet = use_rpc_query(|| WalletStatus {});
 	let can_review = use_rpc_query(|| CanReview {});
+	let waiting = waiting_card(navigation);
+	let none_waits = waiting.is_none();
 	let actions = navigation.clone();
 	let review = navigation.clone();
 	let appeals = navigation.clone();
@@ -73,6 +76,7 @@ pub fn Page(navigation: &Navigation) -> Element {
 								.build(),
 						),
 				)
+				.with(waiting)
 				.with(WalletCard(wallet))
 				.with(
 					View()
@@ -155,13 +159,13 @@ pub fn Page(navigation: &Navigation) -> Element {
 								.seed(404)
 								.build(),
 						)
-						.child(
+						.children(none_waits.then(|| {
 							chrome::Quiet::builder()
 								.label(l10n.me_link_appeals())
 								.on_press(move || appeals.navigate(Route::Appeals))
 								.seed(402)
-								.build(),
-						),
+								.build()
+						})),
 				),
 		)
 		.build()
@@ -333,6 +337,7 @@ fn PayoutTile(row: PayoutRow) -> Element {
 mod tests {
 	use super::*;
 	use crate::model::{AppealStatus, AttemptStatus};
+	use crate::ops::CountWaitingAppeals;
 	use leptoskit::native::Role as AriaRole;
 	use leptoskit::query::QueryClient;
 	use leptoskit::reactive::{Owner, provide_context};
@@ -502,6 +507,43 @@ mod tests {
 			tester.pump();
 			assert_eq!(tester.find_all(&button("Review proof")).len(), offered);
 			assert_eq!(tester.find_all(&button("Appeals on your actions")).len(), 1);
+		}
+	}
+
+	#[test]
+	fn appeals_that_wait_are_named_at_the_top_instead_of_the_usual_link() {
+		for (count, says) in [
+			(None, None),
+			(Some(0), None),
+			(Some(1), Some("1 appeal is waiting for your answer")),
+			(Some(3), Some("3 appeals are waiting for your answer")),
+		] {
+			let navigation = Navigation::new(Route::Me);
+			let moved = navigation.clone();
+			let mut tester = tester(move || {
+				if let Some(count) = count {
+					leptoskit::query::use_query_client().set_query_data(
+						&query_scope::<CountWaitingAppeals>(),
+						CountWaitingAppeals {}.into(),
+						count,
+					);
+				}
+				Page::builder().navigation(&navigation).build()
+			});
+			tester.resize(390.0, 3000.0).unwrap();
+			tester.pump();
+			let link = tester.find_all(&button("Appeals on your actions")).len();
+			assert_eq!(link, usize::from(says.is_none()), "{count:?}");
+			assert_eq!(tester.tree().contains("waiting for your answer"), link == 0);
+			let Some(says) = says else {
+				assert!(tester.find_all(&button("Open appeals")).is_empty());
+				continue;
+			};
+			let line = tester.find(&Finder::text(says)).unwrap().frame;
+			let wallet = tester.find(&Finder::text("Payout wallet")).unwrap().frame;
+			assert!(line.y < wallet.y, "{count:?}");
+			tester.tap(&button("Open appeals")).unwrap();
+			assert_eq!(moved.current(), Route::Appeals);
 		}
 	}
 

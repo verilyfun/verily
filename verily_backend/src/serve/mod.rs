@@ -151,6 +151,7 @@ pub use external::app_proof_status;
 pub use external::request_app_verification;
 pub(crate) use measurement::to_stored as stored_measurement;
 pub use moderation::appeal_moderation;
+pub use moderation::count_waiting_appeals;
 pub use moderation::get_moderation_case;
 pub use moderation::is_action_safety_held;
 pub(crate) use moderation::is_attempt_held;

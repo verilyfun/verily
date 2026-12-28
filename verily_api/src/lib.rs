@@ -1565,6 +1565,18 @@ pub struct AppealItem {
 	/// `accept_blocked`. An older server says nothing, which reads as no.
 	#[serde(default)]
 	pub reviewer_can_accept: bool,
+	/// When it was sent. Only said of an appeal that waits for the caller's
+	/// answer, like everything below, and never by an older server.
+	#[serde(default)]
+	pub sent_at_unix: Option<i64>,
+	/// Until when the refused photo or recording is kept for whoever decides.
+	/// Nothing when there is none, or when it's deleted already.
+	#[serde(default)]
+	pub proof_until_unix: Option<i64>,
+	/// Whether there are more after this one than the answer holds. Only said
+	/// of the last one in it, whose id asks for the rest.
+	#[serde(default)]
+	pub more_follow: bool,
 }
 
 /// A rejected proof that an appeal is about, for whoever decides it.
@@ -2059,7 +2071,13 @@ mod tests {
 		});
 		let old: AppealItem = serde_json::from_value(appeal.clone()).unwrap();
 		assert!(old.accept_blocked && !old.reviewer_can_accept);
+		// It doesn't say when it was sent or whether more follow either.
+		assert_eq!((old.sent_at_unix, old.proof_until_unix), (None, None));
+		assert!(!old.more_follow);
 		appeal["reviewer_can_accept"] = serde_json::json!(true);
+		appeal["sent_at_unix"] = serde_json::json!(1);
+		appeal["proof_until_unix"] = serde_json::json!(2);
+		appeal["more_follow"] = serde_json::json!(true);
 		let new: AppealItem = serde_json::from_value(appeal.clone()).unwrap();
 		assert!(new.accept_blocked && new.reviewer_can_accept);
 		// An older app still reads the field it knows, and it stays true.

@@ -33,6 +33,7 @@ use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CanReview;
 use verily_app::ops::CompleteAttempt;
+use verily_app::ops::CountWaitingAppeals;
 use verily_app::ops::CreateWalletLinkChallenge;
 use verily_app::ops::GetAction;
 use verily_app::ops::GetAppealProof;
@@ -49,14 +50,17 @@ use verily_app::ops::SubmitAppeal;
 use verily_app::ops::SubmitLiveProof;
 use verily_backend::jobs::run_payout_recovery_sweep;
 use verily_backend::schema::ActionRow;
+use verily_backend::schema::Appeal;
 use verily_backend::schema::AppealResolutionRow;
 use verily_backend::schema::Attempt;
 use verily_backend::schema::CaptureWindowRow;
 use verily_backend::schema::Evidence;
 use verily_backend::schema::EvidenceDecision;
 use verily_backend::schema::NewAccountClosureRow;
+use verily_backend::schema::NewAppeal;
 use verily_backend::schema::NewAppealResolutionRow;
 use verily_backend::schema::NewAttempt;
+use verily_backend::schema::NewEvidence;
 use verily_backend::schema::NewEvidenceDecision;
 use verily_backend::schema::NewModerationCaseRow;
 use verily_backend::schema::Reviewer;
@@ -653,7 +657,7 @@ async fn a_rejection_can_be_appealed_once_by_its_participant() {
 		("upheld", AppealStatus::Rejected),
 		("overturned", AppealStatus::Accepted),
 	] {
-		verily_backend::schema::Appeal::update()
+		Appeal::update()
 			.filter(|row| {
 				row.id
 					.eq(leptoskit_db::Id::from_uuid(receipt.id.parse().unwrap()))
@@ -723,15 +727,22 @@ async fn cleaned_up(world: &World) -> usize {
 #[tokio::test]
 async fn a_refusal_can_be_appealed_for_a_week_and_its_proof_stays_as_long() {
 	let week = chrono::Duration::days(7);
+	let hour = chrono::Duration::hours(1);
 	let minute = chrono::Duration::minutes(1);
-	for (ago, open) in [(week - minute, true), (week, false)] {
+	for (ago, open, deleted) in [
+		(week - minute, true, 0),
+		(week, false, 0),
+		// An appeal that was sent just in time can be stored a little later.
+		(week + hour - minute, false, 0),
+		(week + hour, false, 1),
+	] {
 		let (world, ada, _, attempt) = refused_recording(ago).await;
 		let mine = world.call(&ada.identity, ListMyAttempts {}).await.unwrap();
 		let until: chrono::DateTime<chrono::Utc> =
 			mine[0].appeal_until.as_deref().unwrap().parse().unwrap();
 		assert_eq!(until > chrono::Utc::now(), open);
 		assert_eq!(mine[0].appeal == AppealStatus::Available, open);
-		assert_eq!(cleaned_up(&world).await, usize::from(!open));
+		assert_eq!(cleaned_up(&world).await, deleted, "{ago}");
 		let sent = world
 			.call(
 				&ada.identity,
@@ -772,7 +783,7 @@ async fn people_hear_when_their_appeal_cannot_be_accepted_any_more() {
 	};
 	assert_eq!(cleaned_up(&world).await, 0);
 	assert_eq!(gone().await, (AppealStatus::Pending, false));
-	verily_backend::schema::Appeal::update()
+	Appeal::update()
 		.set(
 			|row| row.created_at,
 			chrono::Utc::now() - chrono::Duration::days(31),
@@ -1975,6 +1986,11 @@ async fn a_payout_that_failed_is_tried_again_once_it_is_due() {
 	}
 }
 
+/// How many appeals Create and Me say are waiting for `who`.
+async fn waiting(world: &World, who: &leptoskit_rpc::Identity) -> u32 {
+	world.call(who, CountWaitingAppeals {}).await.unwrap()
+}
+
 struct OpenAppeal {
 	creator: Person,
 	participant: Person,
@@ -2038,11 +2054,18 @@ impl OpenAppeal {
 		}
 	}
 
-	/// The appeal as the list shows it to `who`.
+	/// The appeal as the list shows it to `who`. It counts as waiting for
+	/// their answer, unless the list tells them to leave it to a reviewer.
 	async fn listed(&self, world: &World, who: &leptoskit_rpc::Identity) -> AppealItem {
-		let mut queue = world.call(who, ListReviewAppeals {}).await.unwrap();
+		let mut queue = world
+			.call(who, ListReviewAppeals { after: None })
+			.await
+			.unwrap();
 		assert_eq!((queue.len(), &queue[0].id), (1, &self.id));
-		queue.remove(0)
+		let item = queue.remove(0);
+		let left = item.accept_blocked && item.reviewer_can_accept;
+		assert_eq!(waiting(world, who).await, u32::from(!left), "{item:?}");
+		item
 	}
 
 	/// Whether the list says up front that `who` can't accept it.
@@ -2107,7 +2130,12 @@ async fn only_the_creator_and_other_scoped_reviewers_can_answer_an_appeal() {
 	let case = OpenAppeal::new(&world, "book market").await;
 	let other = world.person("other@example.com").await;
 	world.grant_reviewer(&case.participant).await;
-	assert_unauthorized(world.call(&world.anonymous(), ListReviewAppeals {}).await);
+	assert_unauthorized(
+		world
+			.call(&world.anonymous(), ListReviewAppeals { after: None })
+			.await,
+	);
+	assert_unauthorized(world.call(&world.anonymous(), CountWaitingAppeals {}).await);
 	assert_unauthorized(world.call(&world.anonymous(), case.resolve(false)).await);
 	let mut missing = case.resolve(true);
 	missing.appeal_id = uuid::Uuid::new_v4().to_string();
@@ -2121,22 +2149,19 @@ async fn only_the_creator_and_other_scoped_reviewers_can_answer_an_appeal() {
 	for actor in [&other, &case.participant] {
 		assert!(
 			world
-				.call(&actor.identity, ListReviewAppeals {})
+				.call(&actor.identity, ListReviewAppeals { after: None })
 				.await
 				.unwrap()
 				.is_empty()
 		);
+		assert_eq!(waiting(&world, &actor.identity).await, 0);
 		assert_not_found(world.call(&actor.identity, case.resolve(true)).await);
 	}
 	for actor in [&case.creator, &case.reviewer] {
-		let queue = world
-			.call(&actor.identity, ListReviewAppeals {})
-			.await
-			.unwrap();
-		assert_eq!(queue.len(), 1);
-		assert_eq!(queue[0].id, case.id);
-		assert_eq!(queue[0].action_title, case.action.title);
-		assert!(!queue[0].accept_blocked && !queue[0].reviewer_can_accept);
+		let item = case.listed(&world, &actor.identity).await;
+		assert_eq!(item.action_title, case.action.title);
+		assert!(!item.accept_blocked && !item.reviewer_can_accept);
+		assert_eq!(waiting(&world, &actor.identity).await, 1);
 	}
 	assert!(
 		world
@@ -2158,11 +2183,14 @@ async fn only_the_creator_and_other_scoped_reviewers_can_answer_an_appeal() {
 	assert_eq!(result.status, AppealStatus::Rejected);
 	assert!(
 		world
-			.call(&case.creator.identity, ListReviewAppeals {})
+			.call(&case.creator.identity, ListReviewAppeals { after: None })
 			.await
 			.unwrap()
 			.is_empty()
 	);
+	for actor in [&case.creator, &case.reviewer] {
+		assert_eq!(waiting(&world, &actor.identity).await, 0);
+	}
 	assert_eq!(
 		world
 			.call(&case.participant.identity, ListMyAppeals {})
@@ -2272,7 +2300,13 @@ async fn closed_accounts_cannot_review_or_have_an_appeal_settled() {
 		.await
 		.unwrap();
 		assert_forbidden(
-			world.call(&actor.identity, ListReviewAppeals {}).await,
+			world
+				.call(&actor.identity, ListReviewAppeals { after: None })
+				.await,
+			"accountClosed",
+		);
+		assert_forbidden(
+			world.call(&actor.identity, CountWaitingAppeals {}).await,
 			"accountClosed",
 		);
 		assert_forbidden(
@@ -2282,6 +2316,7 @@ async fn closed_accounts_cannot_review_or_have_an_appeal_settled() {
 	}
 	let active = world.person("active@example.com").await;
 	world.grant_reviewer(&active).await;
+	assert_eq!(waiting(&world, &active.identity).await, 1);
 	NewAccountClosureRow {
 		account_id: case.participant.account(),
 	}
@@ -2290,11 +2325,12 @@ async fn closed_accounts_cannot_review_or_have_an_appeal_settled() {
 	.unwrap();
 	assert!(
 		world
-			.call(&active.identity, ListReviewAppeals {})
+			.call(&active.identity, ListReviewAppeals { after: None })
 			.await
 			.unwrap()
 			.is_empty()
 	);
+	assert_eq!(waiting(&world, &active.identity).await, 0);
 	assert_not_found(world.call(&active.identity, case.resolve(true)).await);
 	assert_eq!(AppealResolutionRow::query().count(&sys).await.unwrap(), 0);
 }
@@ -2556,19 +2592,24 @@ async fn a_creator_is_not_sent_to_a_reviewer_once_the_recording_is_deleted() {
 	let world = world_of_large_rewards().await;
 	let case = OpenAppeal::new(&world, "book market").await;
 	let creator = &case.creator.identity;
-	let sweep = async |days| {
-		verily_backend::jobs::run_evidence_retention_sweep_at(
-			&world.db,
-			&world.backend,
-			chrono::Utc::now() + chrono::Duration::days(days),
-		)
-		.await
-		.unwrap()
+	let sweep = async |unix| {
+		let at = chrono::DateTime::from_timestamp(unix, 0).unwrap();
+		verily_backend::jobs::run_evidence_retention_sweep_at(&world.db, &world.backend, at)
+			.await
+			.unwrap()
 	};
-	assert_eq!(sweep(29).await, 0);
+	let sys = world.db.system("read when the appeal was sent");
+	let sent_at = Appeal::query().one(&sys).await.unwrap().created_at;
+	let item = case.listed(&world, creator).await;
+	assert_eq!(item.sent_at_unix, Some(sent_at.timestamp()));
+	// The page says until when it stays, and the sweep keeps to that.
+	let until = item.proof_until_unix.unwrap();
+	assert_eq!(sweep(until).await, 0);
 	assert!(case.reviewer_can_accept(&world, creator).await);
-	assert_eq!(sweep(31).await, 1);
+	assert_eq!(sweep(until + 1).await, 1);
 	assert!(!case.reviewer_can_accept(&world, creator).await);
+	let item = case.listed(&world, creator).await;
+	assert_eq!(item.proof_until_unix, None);
 	assert_conflict(
 		world
 			.call(&case.reviewer.identity, case.resolve(true))
@@ -2576,6 +2617,238 @@ async fn a_creator_is_not_sent_to_a_reviewer_once_the_recording_is_deleted() {
 		"reviewMediaUnavailable",
 	);
 	case.assert_open(&world).await;
+}
+
+#[tokio::test]
+async fn nobody_is_offered_to_accept_an_appeal_once_its_recording_is_deleted() {
+	// The reward is small, so the creator could accept it too.
+	let world = world().await;
+	let case = OpenAppeal::new(&world, "book market").await;
+	let deciders = [&case.creator.identity, &case.reviewer.identity];
+	let mut last_moment = 0;
+	for who in deciders {
+		let item = case.listed(&world, who).await;
+		assert!(!item.accept_blocked);
+		last_moment = item.proof_until_unix.unwrap();
+	}
+	let after = chrono::DateTime::from_timestamp(last_moment + 1, 0).unwrap();
+	let deleted =
+		verily_backend::jobs::run_evidence_retention_sweep_at(&world.db, &world.backend, after)
+			.await
+			.unwrap();
+	assert_eq!(deleted, 1);
+	for who in deciders {
+		// It still counts as waiting for their answer.
+		let item = case.listed(&world, who).await;
+		assert!(item.accept_blocked && !item.reviewer_can_accept);
+		assert_conflict(
+			world.call(who, case.resolve(true)).await,
+			"reviewMediaUnavailable",
+		);
+	}
+	case.assert_open(&world).await;
+	world.call(deciders[0], case.resolve(false)).await.unwrap();
+	assert_eq!(waiting(&world, deciders[0]).await, 0);
+}
+
+#[tokio::test]
+async fn every_appeal_is_counted_and_can_be_reached() {
+	more_appeals_than_one_answer_lists(&world_of_large_rewards().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires VERILY_TEST_POSTGRES_URL pointing to an empty verily_waiting_appeals_test with PostGIS"]
+async fn postgres_counts_every_appeal_and_lists_them_all() {
+	let url = std::env::var("VERILY_TEST_POSTGRES_URL").unwrap();
+	assert!(url.ends_with("/verily_waiting_appeals_test"));
+	let db = Db::connect(&url).await.unwrap();
+	assert_eq!(db.applied_migrations().await.unwrap(), Vec::<String>::new());
+	db.migrate(verily_backend::POSTGRES_MIGRATIONS)
+		.await
+		.unwrap();
+	let mut rewards = planted_rewards();
+	rewards.review_threshold_atoms = 1;
+	more_appeals_than_one_answer_lists(&build_world(db, rewards)).await;
+}
+
+/// The creator has to leave the oldest hundred and one to the reviewers. Only
+/// the newest is theirs to answer, because nobody can accept it.
+async fn more_appeals_than_one_answer_lists(world: &World) {
+	const OLDER: u32 = 101;
+	let case = OpenAppeal::new(world, "book market").await;
+	let ada = world.person("ada@example.com").await;
+	let db = world.db.system("send many more appeals in a test");
+	let proof = Evidence::query().one(&db).await.unwrap();
+	for index in 0..OLDER {
+		let attempt = NewAttempt {
+			action_id: case.action.id,
+			participant_id: ada.account(),
+			period_key: format!("older-{index}"),
+			idempotency_key: format!("older-{index}"),
+			status: "rejected".into(),
+			verification_score: None,
+			rejection_code: Some("proof_rejected".into()),
+			reward_outcome: None,
+			submitted_at: Some(chrono::Utc::now()),
+			verified_at: None,
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		let evidence = NewEvidence {
+			attempt_id: attempt.id,
+			requirement_key: proof.requirement_key.clone(),
+			kind: proof.kind.clone(),
+			storage_path: proof.storage_path.clone(),
+			storage_version_id: proof.storage_version_id.clone(),
+			mime_type: proof.mime_type.clone(),
+			sha256_digest: proof.sha256_digest.clone(),
+			byte_length: proof.byte_length,
+			provenance_level: proof.provenance_level.clone(),
+			capture_manifest: None,
+			capture_signature: None,
+			capture_public_key: None,
+			capture_key_id: None,
+			capture_key_storage: None,
+			measurement: None,
+			captured_at: proof.captured_at,
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		NewEvidenceDecision {
+			evidence_id: evidence.id,
+			status: "rejected".into(),
+			verifier_type: "human-review".into(),
+			reason_code: "manual_review_rejected".into(),
+			summary: "Not clear enough.".into(),
+			reviewed_by: Some(case.reviewer.account()),
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+		NewAppeal {
+			attempt_id: attempt.id,
+			participant_id: ada.account(),
+			reason: "Please look again.".into(),
+			status: "open".into(),
+		}
+		.insert(&db)
+		.await
+		.unwrap();
+	}
+	// All in one moment, so only their ids say which one comes next.
+	Appeal::update()
+		.filter(|row| row.participant_id.eq(ada.account()))
+		.set(
+			|row| row.created_at,
+			chrono::Utc::now() - chrono::Duration::days(1),
+		)
+		.run(&db)
+		.await
+		.unwrap();
+	NewModerationCaseRow {
+		reporter_id: case.reviewer.account(),
+		owner_id: None,
+		target_kind: "account".into(),
+		target_id: case.participant.account().to_string(),
+		reason: "fraud".into(),
+		holds_on_report: false,
+		status: "held".into(),
+		notes: None,
+		assigned_moderator_id: None,
+	}
+	.insert(&db)
+	.await
+	.unwrap();
+
+	let list = async |who: &Person, after: Option<&String>| {
+		let after = after.cloned();
+		world
+			.call(&who.identity, ListReviewAppeals { after })
+			.await
+			.unwrap()
+	};
+	let first = list(&case.creator, None).await;
+	assert_eq!(first.len(), 100);
+	assert!(first.iter().all(|item| item.reviewer_can_accept));
+	let last = first.iter().filter(|item| item.more_follow);
+	let last = last.map(|item| &item.id).collect::<Vec<_>>();
+	assert_eq!(last, [&first[99].id]);
+	let rest = list(&case.creator, Some(last[0])).await;
+	assert_eq!((rest.len(), &rest[1].id), (2, &case.id));
+	assert!(rest.iter().all(|item| !item.more_follow));
+	let ids = first.iter().chain(&rest).map(|item| &item.id);
+	let ids = ids.collect::<std::collections::HashSet<_>>();
+	assert_eq!(ids.len(), 102, "each of them once");
+
+	assert_eq!(waiting(world, &case.creator.identity).await, 1);
+	assert_eq!(waiting(world, &case.reviewer.identity).await, OLDER + 1);
+	// Their own never counts, and nobody else is told of any.
+	assert_eq!(waiting(world, &ada.identity).await, 0);
+	world.grant_reviewer(&ada).await;
+	assert_eq!(waiting(world, &ada.identity).await, 1);
+	assert!(
+		list(&case.participant, Some(last[0])).await.is_empty(),
+		"an id from elsewhere opens nothing"
+	);
+
+	// The one the page follows can be decided in the meantime.
+	let decided = ResolveAppeal {
+		appeal_id: last[0].clone(),
+		..case.resolve(false)
+	};
+	world.call(&case.reviewer.identity, decided).await.unwrap();
+	assert_eq!(list(&case.creator, Some(last[0])).await, rest);
+	assert_eq!(waiting(world, &case.reviewer.identity).await, OLDER);
+	assert_invalid(
+		world
+			.call(
+				&case.creator.identity,
+				ListReviewAppeals {
+					after: Some("malformed".into()),
+				},
+			)
+			.await,
+		"invalidRequest",
+	);
+	// An older app doesn't know that there can be more.
+	let older: ListReviewAppeals = serde_json::from_value(serde_json::json!({})).unwrap();
+	assert_eq!(older.after, None);
+
+	// The person behind the one that the page follows can be gone, too.
+	let closure = NewAccountClosureRow {
+		account_id: ada.account(),
+	};
+	closure.insert(&db).await.unwrap();
+	let ids = |items: Vec<AppealItem>| items.into_iter().map(|item| item.id).collect::<Vec<_>>();
+	let newest = [case.id.clone()];
+	assert_eq!(ids(list(&case.creator, Some(last[0])).await), newest);
+
+	// The newest one is on somebody else's action now, and the others aren't.
+	// Whoever decides it can't tell from the answer that the others exist.
+	let other = world.person("other@example.com").await;
+	let mut theirs = ActionRow::query()
+		.filter(|row| row.id.ne(case.action.id))
+		.order_by(|row| row.id.asc())
+		.first(&db)
+		.await
+		.unwrap()
+		.unwrap();
+	theirs.creator_id = other.account().uuid();
+	theirs.save(&db).await.unwrap();
+	Attempt::update()
+		.filter(|row| row.participant_id.eq(case.participant.account()))
+		.set(|row| row.action_id, theirs.id)
+		.run(&db)
+		.await
+		.unwrap();
+	assert_eq!(ids(list(&other, None).await), newest);
+	assert_eq!(ids(list(&case.reviewer, Some(last[0])).await), newest);
+	let unknown = Uuid::now_v7().to_string();
+	for after in [last[0], &unknown] {
+		assert!(list(&other, Some(after)).await.is_empty(), "{after}");
+	}
 }
 
 #[tokio::test]

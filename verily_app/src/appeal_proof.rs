@@ -267,10 +267,13 @@ mod tests {
 				// The server refuses to accept when two proofs were rejected.
 				accept_blocked: proofs.len() > 1,
 				reviewer_can_accept: false,
+				sent_at_unix: None,
+				proof_until_unix: None,
+				more_follow: false,
 			};
 			client.set_query_data(
 				&query_scope::<ListReviewAppeals>(),
-				ListReviewAppeals {}.into(),
+				ListReviewAppeals { after: None }.into(),
 				vec![waiting],
 			);
 			client.set_query_data(

@@ -26,6 +26,7 @@ use verily_app::ops::ReportContent;
 use verily_app::ops::ReviewModerationCase;
 use verily_app::ops::SaveAction;
 use verily_backend::schema::ModerationCaseRow as StoredCase;
+use verily_backend::schema::NewModerationCaseRow;
 
 const DETAILS: &str = "The crossing beside the mural has no signal.";
 const REASON: &str = "The council reopened this crossing last week.";
@@ -154,7 +155,16 @@ impl Scene {
 
 	async fn mine(&self, who: &Person) -> Vec<ModerationCaseRow> {
 		self.world
-			.call(&who.identity, ListMyModerationCases {})
+			.call(&who.identity, ListMyModerationCases { about: None })
+			.await
+			.unwrap()
+	}
+
+	/// What the page of one action asks for.
+	async fn about(&self, who: &Person, target: &str) -> Vec<ModerationCaseRow> {
+		let about = Some(target.to_owned());
+		self.world
+			.call(&who.identity, ListMyModerationCases { about })
 			.await
 			.unwrap()
 	}
@@ -925,6 +935,62 @@ async fn newer_reports_never_hide_a_decision_from_its_owner() {
 			assert_eq!(mine[1].id, waiting.id);
 		}
 	}
+}
+
+#[tokio::test]
+async fn the_page_of_one_action_finds_its_decision_among_many() {
+	const MANY: u128 = 60;
+	let scene = Scene::new().await;
+	let decided = scene.report(ReportCategory::DangerousActivity).await;
+	scene
+		.review(&scene.staff, &decided.id, "held")
+		.await
+		.unwrap();
+	let waiting = scene.report(ReportCategory::Violence).await;
+	let cleared = scene.report(ReportCategory::Spam).await;
+	scene
+		.review(&scene.staff, &cleared.id, "cleared")
+		.await
+		.unwrap();
+	let db = scene.world.db.system("report many other things in a test");
+	for index in 0..MANY {
+		for (status, holds_on_report) in [("held", false), ("open", true)] {
+			NewModerationCaseRow {
+				reporter_id: scene.reporter.account(),
+				owner_id: Some(scene.creator.account()),
+				target_kind: "action".into(),
+				target_id: uuid::Uuid::from_u128(index).to_string(),
+				reason: "privacy".into(),
+				holds_on_report,
+				status: status.into(),
+				notes: Some(DETAILS.into()),
+				assigned_moderator_id: None,
+			}
+			.insert(&db)
+			.await
+			.unwrap();
+		}
+	}
+	let ids = |cases: &[ModerationCaseRow]| cases.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+	let all = ids(&scene.mine(&scene.creator).await);
+	assert!(!all.contains(&decided.id) && !all.contains(&waiting.id));
+
+	let about = scene.about(&scene.creator, &scene.action).await;
+	assert_eq!(ids(&about), [decided.id.as_str(), waiting.id.as_str()]);
+	for case in &about {
+		assert!(case.owned && case.held);
+		assert_eq!(case.notes, None, "what the report says stays with staff");
+		assert_eq!(case.title.as_deref(), Some("Mural crossing"));
+	}
+	assert!(about[0].can_appeal);
+	// Only its owner can ask, not even whoever reported it.
+	for who in [&scene.reporter, &scene.staff] {
+		assert_eq!(scene.about(who, &scene.action).await, []);
+	}
+	assert_eq!(scene.about(&scene.creator, "nothing").await, []);
+	// An older app asks for all of them, as before.
+	let older: ListMyModerationCases = serde_json::from_value(serde_json::json!({})).unwrap();
+	assert_eq!(older.about, None);
 }
 
 #[tokio::test]

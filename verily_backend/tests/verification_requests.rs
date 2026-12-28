@@ -38,6 +38,7 @@ use verily_app::ops::AddAppRedirectUri;
 use verily_app::ops::BeginAttempt;
 use verily_app::ops::BeginCapture;
 use verily_app::ops::CompleteAttempt;
+use verily_app::ops::CountWaitingAppeals;
 use verily_app::ops::CreateApp;
 use verily_app::ops::DeclineVerificationRequest;
 use verily_app::ops::FinishVerificationRequest;
@@ -1627,9 +1628,15 @@ async fn only_verily_hears_an_appeal_and_the_app_hears_its_new_outcome() {
 	let rex = scene.world.person("rex@example.com").await;
 	let owned = scene
 		.world
-		.call(&scene.owner.identity, ListReviewAppeals {});
+		.call(&scene.owner.identity, ListReviewAppeals { after: None });
 	assert_eq!(owned.await.unwrap().len(), 0);
-	let waiting = scene.world.call(&rex.identity, ListReviewAppeals {});
+	for (who, count) in [(&scene.owner, 0), (&rex, 1)] {
+		let waiting = scene.world.call(&who.identity, CountWaitingAppeals {});
+		assert_eq!(waiting.await.unwrap(), count);
+	}
+	let waiting = scene
+		.world
+		.call(&rex.identity, ListReviewAppeals { after: None });
 	let waiting = waiting.await.unwrap();
 	assert_eq!(waiting.len(), 1);
 	let resolve = || ResolveAppeal {

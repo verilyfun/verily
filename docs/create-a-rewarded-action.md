@@ -464,7 +464,9 @@ it in **Create**.
 You don't review proof. Verily's checks look at it first. Anything they can't
 settle goes to Verily's reviewers, and larger rewards wait for one of them too.
 
-**You decide appeals.** Someone whose proof was rejected can appeal once. Open
+**You decide appeals.** Someone whose proof was rejected can appeal once. While
+appeals wait for you, **Create** and **Me** say how many near the top. Verily
+sends no email or notification about them, so look there now and then. Open
 **Create**, then **Open appeals**:
 
 1. Read what they wrote, and what the proof had to show.
@@ -477,19 +479,22 @@ settle goes to Verily's reviewers, and larger rewards wait for one of them too.
 
 Answer quickly. If you accept, their reward is paid only while a payout is left
 and the refund date hasn't passed. The proof is deleted 30 days after the
-appeal, and then you can only reject.
+appeal, and then you can only reject. Each appeal says when it was sent, and in
+the last two weeks also until when its photo, video, or recording stays.
 
 You can only overturn a judgment about what a photo, video, or recording shows.
 You can't overturn a check-in from outside the radius, a failed check of the
 phone itself, proof that was used before, or an App's decision. You can't accept
-an attempt in which two proofs were rejected either. In these cases **Accept**
-is turned off, and the app says "You can't accept this one. You can reject it
-and explain why, but then nobody else can accept it either."
+an attempt in which two proofs were rejected either, or one whose photo, video,
+or recording is deleted. In these cases **Accept** is turned off, and the app
+says "You can't accept this one. You can reject it and explain why, but then
+nobody else can accept it either."
 
 For larger rewards only Verily's reviewers can accept. While one of them still
 can, the app says "Only Verily's reviewers can accept this one. If it looks
 right to you, leave it to them. If you reject it, nobody can accept it any
-more." Verily doesn't promise when a reviewer looks at it. The same limits hold
+more." Those don't count as waiting for you, but they stay in the list. Verily
+doesn't promise when a reviewer looks at one. The same limits hold
 for them: the proof is deleted 30 days after the appeal, and the reward is paid
 only while a payout is left and the refund date hasn't passed.
 

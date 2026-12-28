@@ -271,6 +271,7 @@ mod tests {
 	use crate::handoff;
 	use crate::handoff::Device;
 	use crate::ops::AppProofStatus;
+	use crate::ops::CountWaitingAppeals;
 	use crate::ops::ListMyActions;
 	use crate::ops::ListMyApps;
 	use crate::ops::ListMyAttempts;
@@ -428,6 +429,8 @@ mod tests {
 		};
 		assert_asks_once(Route::Create, |_| {}, ListMyActions {}, Vec::new());
 		assert_asks_once(Route::Me, |_| {}, ListMyAttempts {}, Vec::new());
+		assert_asks_once(Route::Create, |_| {}, CountWaitingAppeals {}, 1);
+		assert_asks_once(Route::Me, |_| {}, CountWaitingAppeals {}, 1);
 		assert_asks_once(Route::Apps, |_| {}, ListMyApps {}, Vec::new());
 		assert_asks_once(app.into(), |_| {}, ListMyApps {}, Vec::new());
 
