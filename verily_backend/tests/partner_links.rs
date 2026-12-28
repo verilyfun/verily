@@ -3626,8 +3626,9 @@ async fn postgres_an_app_asks_at_once_and_waits_on_one_connection() {
 	}
 
 	let rows = hold_rows(&world).await;
-	let server = server();
 	for (others, ask) in (0..).zip(&asks) {
+		// Two Apps can share a queue, and then they'd wait on one connection too.
+		let server = server();
 		let again = hang_up((0..8).map(|_| ask.send(server.clone())));
 		let most = most_waiting(&world, again).await;
 		assert_eq!(most, others + 1, "connections after {}", ask.path);

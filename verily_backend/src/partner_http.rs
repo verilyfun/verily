@@ -94,6 +94,10 @@ const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// 503 and never that Postgres ended it.
 const LINGER: Duration = Duration::from_millis(250);
 
+/// How much longer than its request the work for it may last. Postgres has ended
+/// its transaction by then, unless the database doesn't answer at all.
+const LAST_CALL: Duration = LINGER.saturating_mul(2);
+
 /// How long a key's recorded use stands for the ones after it, so that a busy
 /// App's requests don't all write.
 const USE_STANDS_FOR: TimeDelta = TimeDelta::minutes(1);
@@ -581,7 +585,9 @@ async fn wait_for_winner(attempt: u32) {
 /// It runs in a task, which goes on when its request is given up, at the end or
 /// because the App hung up. So its turn lasts until Postgres is done with it, and
 /// the App's next request doesn't start to wait there beside one that nobody
-/// needs any more.
+/// needs any more. A database that doesn't answer can't say when it's done, so
+/// after [`LAST_CALL`] the work is dropped, its transaction closes its connection,
+/// and the turn is free again.
 ///
 /// Its transaction may still commit then. The App can send the same request
 /// again either way, because an event id and an action's key are each stored
@@ -593,8 +599,9 @@ where
 	F: Future<Output: Send> + Send + 'static,
 {
 	let end = Instant::now() + wait;
-	let done = tokio::time::timeout_at(end.into(), tokio::spawn(work(end))).await?;
-	Ok(done.expect("a partner request doesn't panic"))
+	let work = tokio::time::timeout_at((end + LAST_CALL).into(), work(end));
+	let done = tokio::time::timeout_at(end.into(), tokio::spawn(work)).await?;
+	done.expect("a partner request doesn't panic")
 }
 
 /// [`in_time`] for the answer to an App, which hears that it can send the request
@@ -676,11 +683,11 @@ fn record_use(db: &Db, key: &VerilyAppKeyRow) {
 		return;
 	}
 	let (db, id) = (db.clone(), key.id);
+	let end = Instant::now() + RECORD_WAIT;
 	tokio::spawn(async move {
 		let recorded = async {
-			let end = Instant::now() + RECORD_WAIT;
 			let Some(tx) = ending(db.begin().await?, end).await? else {
-				return Ok(());
+				return Ok(false);
 			};
 			// Requests that came together all get here. The first one writes.
 			VerilyAppKeyRow::update()
@@ -690,10 +697,15 @@ fn record_use(db: &Db, key: &VerilyAppKeyRow) {
 				.set(|row| row.last_used_at, Some(now))
 				.run(&tx)
 				.await?;
-			tx.commit().await
+			tx.commit().await?;
+			Ok::<_, DbError>(true)
 		};
-		if let Err(error) = recorded.await {
-			tracing::warn!(%error, "the use of an app key was not recorded");
+		match tokio::time::timeout_at((end + LAST_CALL).into(), recorded).await {
+			Ok(Ok(true)) => {}
+			Ok(Err(error)) => tracing::warn!(%error, "the use of an app key was not recorded"),
+			Ok(Ok(false)) | Err(_) => {
+				tracing::warn!("the use of an app key was not recorded in time");
+			}
 		}
 	});
 }
@@ -1366,6 +1378,22 @@ mod tests {
 			() = &mut answers => response.await,
 		};
 		response.map(|response| response.status().as_u16())
+	}
+
+	/// A database that doesn't answer can't end a transaction either, and the
+	/// App's next request waits for this one's turn.
+	#[tokio::test]
+	async fn work_that_never_ends_gives_its_turn_back() {
+		let turn = Arc::new(tokio::sync::Mutex::new(()));
+		let held = turn.clone().lock_owned().await;
+		let asked = in_time(Duration::from_millis(20), |_| async move {
+			let _held = held;
+			std::future::pending::<()>().await;
+		});
+		assert!(asked.await.is_err());
+		assert!(turn.try_lock().is_err(), "Postgres gets to end it first");
+		let next = tokio::time::timeout(Duration::from_secs(5), turn.lock());
+		assert!(next.await.is_ok());
 	}
 
 	#[tokio::test]

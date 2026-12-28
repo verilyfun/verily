@@ -536,8 +536,10 @@ A JWS signed with Verily's receipt key (EdDSA), verifiable against
   for good, the answer is 409 `not_ready` too, even for a result that was ready
   before, and after the deadline if the proof came in time. An open or
   accepted request that got no proof in time is `expired` in any case. A 409 does
-  not use up the code. Finishing again issues a new code and invalidates the old
-  one.
+  not use up the code. After any other 503, or when no answer reached you, send
+  the same request again. In the rare case that the code was used all the same,
+  that answers `invalid_grant`, and `{}` still gets the receipt. Finishing again
+  issues a new code and invalidates the old one.
 
 Under the hood a verification request is a private, single-use action with one
 attempt, so it uses exactly the same capture, upload, provenance, and
