@@ -43,7 +43,6 @@ command -v jq >/dev/null || fail "jq is required to validate release evidence."
 
 commit=""
 release_tag=""
-run_tag=""
 case "$event_name" in
 	workflow_run)
 		[ "${RUN_STATUS:-}" = "completed" ] || fail "release workflow run must be completed, got ${RUN_STATUS:-<unset>}."
@@ -56,12 +55,10 @@ case "$event_name" in
 		[ "${RUN_HEAD_FORK:-}" = "false" ] || fail "release workflow run must not come from a fork."
 		commit="${RUN_HEAD_SHA:-}"
 		release_tag="${RUN_HEAD_BRANCH:-}"
-		run_tag="$release_tag"
 		release_tag="${release_tag#refs/tags/}"
 		;;
 	workflow_dispatch)
 		release_tag="${DISPATCH_TAG:-}"
-		run_tag="$release_tag"
 		commit="${DISPATCH_SHA:-}"
 		;;
 	*)
@@ -243,32 +240,49 @@ esac
 
 if [ "$dedupe" = true ]; then
 	[ -n "$github_output" ] || fail "GITHUB_OUTPUT is required for --dedupe."
-	[ -n "${GITHUB_RUN_ID:-}" ] || fail "GITHUB_RUN_ID is required for --dedupe."
+	# Only a successful deploy step shows that production received a release. A
+	# run is green when that step was skipped, an off-main dispatch runs its own
+	# copy of the workflow under any title, and a run reports only its latest
+	# attempt. So read the steps of every attempt of every run of main's
+	# workflow, this run's earlier attempts included.
+	runs="$(
+		gh api --paginate --method GET "repos/$repository/actions/workflows/deploy.yml/runs" \
+			-f per_page=100
+	)"
+	candidates="$(
+		printf '%s' "$runs" | jq -r --arg repository "$repository" --arg tag "$release_tag" --arg commit "$commit" '
+			.workflow_runs[]
+			| select(
+				(.display_title == "deploy \($tag)@\($commit)"
+					or .display_title == "deploy refs/tags/\($tag)@\($commit)")
+				and .path == ".github/workflows/deploy.yml"
+				and .head_repository.full_name == $repository
+				and .head_branch == "main"
+				and (.event == "workflow_run" or .event == "workflow_dispatch")
+			)
+			| "\(.id) \(.head_sha)"
+		'
+	)"
 	duplicate=false
-	page=1
-	while :; do
-		runs="$(
-			gh api --method GET "repos/$repository/actions/workflows/deploy.yml/runs" \
-				-f per_page=100 -f page="$page"
+	while read -r run_id run_sha; do
+		[ -n "$run_id" ] || continue
+		# A tag can also be named main; its workflow is not main's.
+		git merge-base --is-ancestor "$run_sha" origin/main 2>/dev/null || continue
+		jobs="$(
+			gh api --paginate --method GET "repos/$repository/actions/runs/$run_id/jobs" \
+				-f filter=all -f per_page=100
 		)"
-		if printf '%s' "$runs" | jq -e --arg title "deploy $run_tag@$commit" --arg current "${GITHUB_RUN_ID:-}" '
+		if printf '%s' "$jobs" | jq -es '
 			any(
-				.workflow_runs[];
-				.id != ($current | tonumber)
-				and .display_title == $title
-				and .status == "completed"
-				and .conclusion == "success"
+				.[].jobs[];
+				.name == "deploy"
+				and any(.steps[]?; .name == "Deploy to LeptosKit Cloud" and .conclusion == "success")
 			)
 		' >/dev/null; then
 			duplicate=true
 			break
 		fi
-		count="$(printf '%s' "$runs" | jq -r '.workflow_runs | length')"
-		if [ "$count" -lt 100 ]; then
-			break
-		fi
-		page=$((page + 1))
-	done
+	done <<<"$candidates"
 	if [ "$duplicate" = true ]; then
 		echo "A deployment for $release_tag at $commit already succeeded; skipping."
 		printf 'deploy=false\n' >>"$github_output"

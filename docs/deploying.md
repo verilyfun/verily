@@ -40,8 +40,12 @@ arrive in either order.
    pinned CLI (`leptoskit_cli` 0.5.2), validates provenance before checking out
    the released commit, then checks out that exact validated commit. It
    refreshes `origin/main` and tags, runs the trusted main copy of the
-   validation script with `--expect-head --dedupe`, and skips deployment when a
-   successful run for the same `deploy <tag>@<commit>` release already exists.
+   validation script with `--expect-head --dedupe`, and skips deployment when the
+   deploy step already succeeded for the same `deploy <tag>@<commit>` release.
+   Only a successful `Deploy to LeptosKit Cloud` step counts, in any attempt of
+   a run of `main`'s deploy workflow, including earlier attempts of the current
+   run. A matching title or green run is not enough: skipped or failed deploy
+   steps and runs dispatched off `main` never block a needed deployment.
    Only a non-duplicate run reads `LEPTOSKIT_CLOUD_TOKEN` and runs:
 
    ```sh
@@ -54,7 +58,7 @@ arrive in either order.
 
 Whole main deployment runs are serialized by `deploy-production` concurrency
 without cancelling a rollout, so a concurrent duplicate sees the earlier
-completed result and skips. A failed earlier deployment does not count as
+completed deploy step and skips. A failed earlier deploy step does not count as
 success, so a later retry can deploy. The dispatcher uses its own concurrency
 group and never waits for production. The production environment remains
 restricted to deployments from `main`; no repository or environment settings
@@ -85,7 +89,7 @@ release deploy.
 - If manual recovery is needed, dispatch the deploy workflow on `main` with
   both `release_tag` and the exact 40-character `release_sha` that the tag
   points at (`git rev-parse vX.Y.Z^{commit}`). It validates the same release
-  evidence and deduplicates against prior successful runs.
+  evidence and deduplicates against prior successful deploy steps.
 
 ### Repository protections and credentials
 
@@ -134,10 +138,10 @@ runs, and missing repository configuration before any environment secret is
 used. The deploy job rechecks current refs and tags from the trusted main
 validation script immediately before deployment, so a release superseded while
 queued cannot deploy over a newer one. A duplicate concurrent or replayed
-release skips deployment after a successful run for that exact tag and commit;
-a failed prior run does not block a retry. Roll back from the Cloud console or
-with `lk cloud rollback <number>`; the database stays as it is, so revert the
-commit too.
+release skips deployment after a successful deploy step for that exact tag and
+commit; a failed prior deploy step does not block a retry. Roll back from the
+Cloud console or with `lk cloud rollback <number>`; the database stays as it is,
+so revert the commit too.
 
 ## Store releases
 
