@@ -1156,7 +1156,8 @@ pub struct AgentRequestView {
 	#[serde(default, deserialize_with = "if_known")]
 	pub outcome: Option<AgentRequestOutcome>,
 	/// Whether it is outdated because the draft's reward has ended, and the
-	/// person can still publish the draft without one. A list leaves it out.
+	/// person can still publish the draft without one, unless it has closed. A
+	/// list leaves it out.
 	#[serde(default)]
 	pub reward_ended: bool,
 	pub created_at_unix: i64,

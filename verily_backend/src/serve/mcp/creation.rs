@@ -230,7 +230,8 @@ impl Tools {
 				"Propose publishing a draft",
 				"Prepare to put a saved draft live, for the person to confirm on their phone. \
 				 They have to fund a rewarded draft first, which for now needs Verily on an \
-				 Android phone. Only they can publish one whose reward has ended, in Verily.",
+				 Android phone. Only they can publish one whose reward has ended, in Verily. If \
+				 it has closed too, propose a new action instead.",
 				Effect::Propose,
 				Self::propose_publish,
 			),

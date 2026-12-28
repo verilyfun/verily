@@ -771,7 +771,7 @@ Some steps always need a person:
 - Funding a reward, ending it early, and taking back what's left need your
   wallet, on your Android phone.
 - Publishing a draft whose reward has ended is done in Verily, because it goes
-  live without the reward.
+  live without the reward. If it has closed too, post a new action instead.
 - Registering an App and adding its return address are done in Verily.
 - Deciding an appeal and showing a venue code are done in Verily.
 - Doing an action takes a person with a phone.
