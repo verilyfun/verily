@@ -452,6 +452,14 @@ pub enum PayoutStatus {
 	Expired,
 }
 
+/// The name other people see on the actions someone posts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CreatorName {
+	pub name: String,
+	/// It's the one an account starts with, so they never chose it.
+	pub placeholder: bool,
+}
+
 /// Whether a payout destination is linked. No address, key, or signature.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WalletLink {

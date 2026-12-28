@@ -29,6 +29,7 @@ use crate::model::AttemptOutcome;
 use crate::model::AttemptRow;
 use crate::model::AttestationReceipt;
 use crate::model::CaptureWindow;
+use crate::model::CreatorName;
 use crate::model::DeviceCheckBitsView;
 use crate::model::DraftInput;
 use crate::model::DraftRow;
@@ -140,6 +141,22 @@ pub async fn list_my_payouts(
 	cx: &leptoskit::rpc::QueryCx,
 ) -> leptoskit::rpc::Result<Vec<PayoutRow>> {
 	verily_backend::serve::list_my_payouts(cx).await
+}
+
+/// The name other people see on the signed-in person's actions.
+#[leptoskit::rpc::query(crate = "leptoskit::rpc")]
+pub async fn get_creator_name(cx: &leptoskit::rpc::QueryCx) -> leptoskit::rpc::Result<CreatorName> {
+	verily_backend::serve::get_creator_name(cx).await
+}
+
+/// Changes that name, also on the actions they already posted. The limit keeps
+/// someone from posing as one person after another.
+#[leptoskit::rpc::mutation(rate_limit = 10 / 1h, crate = "leptoskit::rpc")]
+pub async fn set_creator_name(
+	cx: &leptoskit::rpc::MutationCx,
+	name: String,
+) -> leptoskit::rpc::Result<CreatorName> {
+	verily_backend::serve::set_creator_name(cx, name).await
 }
 
 /// Whether a payout destination is linked.
