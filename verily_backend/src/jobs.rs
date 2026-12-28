@@ -32,6 +32,8 @@ use leptoskit_rpc as rpc;
 use leptoskit_rpc::Job;
 use leptoskit_rpc::server::jobs::JobRow;
 use leptoskit_rpc::server::jobs::JobState;
+use tokio::sync::Semaphore;
+use tokio::sync::SemaphorePermit;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 use verily_api::ProofMeasurement;
@@ -112,7 +114,7 @@ const MAX_REPLAY_BYTES: usize = 112 * 1024 * 1024;
 
 /// Proofs are read and replayed one at a time. Each holds the whole file in
 /// memory and in `/tmp`, beside a decoder and a model.
-static REPLAY_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+static REPLAY_SLOT: Semaphore = Semaphore::const_new(1);
 /// A request an agent made is deleted 30 days after its time to confirm ran out.
 const AGENT_REQUEST_RETENTION_DAYS: i64 = 30;
 
@@ -130,10 +132,17 @@ pub struct MaintenanceSummary {
 /// RAII temporary media file written for `MediaPipe` replay and always removed on drop.
 struct TempMediaFile {
 	path: PathBuf,
+	/// Given back once the file is gone, also when the check that wanted it was
+	/// stopped while it was being written.
+	_slot: SemaphorePermit<'static>,
 }
 
 impl TempMediaFile {
-	fn write(bytes: &[u8], mime_type: &str) -> std::io::Result<Self> {
+	fn write(
+		bytes: &[u8],
+		mime_type: &str,
+		slot: SemaphorePermit<'static>,
+	) -> std::io::Result<Self> {
 		if bytes.len() > MAX_REPLAY_BYTES {
 			return Err(std::io::ErrorKind::FileTooLarge.into());
 		}
@@ -158,7 +167,7 @@ impl TempMediaFile {
 			options.mode(0o600);
 		}
 		let mut file = options.open(&path)?;
-		let temp = Self { path };
+		let temp = Self { path, _slot: slot };
 		std::io::Write::write_all(&mut file, bytes)?;
 		Ok(temp)
 	}
@@ -751,7 +760,9 @@ async fn assess_evidence(
 	if requirement.spoken_challenge_required && bound_spoken.is_none() {
 		return unavailable();
 	}
-	let replay_slot = REPLAY_SLOT.acquire().await;
+	let Ok(slot) = REPLAY_SLOT.acquire().await else {
+		return unavailable();
+	};
 	let Ok((bytes, mime_type)) = backend
 		.0
 		.evidence_store
@@ -773,9 +784,10 @@ async fn assess_evidence(
 			positive_seconds(requirement.min_duration_seconds),
 			positive_seconds(requirement.max_duration_seconds),
 		);
-		Some(replay_local_check(backend, check, allowed, bytes, mime_type).await)
+		Some(replay_local_check(backend, check, allowed, bytes, mime_type, slot).await)
 	} else {
 		drop(bytes);
+		drop(slot);
 		None
 	};
 	if let Some(replayed) = &replayed
@@ -788,7 +800,6 @@ async fn assess_evidence(
 			unanswered: None,
 		};
 	}
-	drop(replay_slot);
 
 	let mut assessment = assess_with_models(
 		budget,
@@ -824,10 +835,11 @@ async fn replay_local_check(
 	allowed: (Option<u32>, Option<u32>),
 	bytes: Vec<u8>,
 	mime_type: String,
+	slot: SemaphorePermit<'static>,
 ) -> Replayed {
 	let started = Instant::now();
 	let kind = mime_type.clone();
-	let copy = tokio::task::spawn_blocking(move || TempMediaFile::write(&bytes, &kind))
+	let copy = tokio::task::spawn_blocking(move || TempMediaFile::write(&bytes, &kind, slot))
 		.await
 		.ok()
 		.and_then(Result::ok);
@@ -1773,17 +1785,23 @@ mod tests {
 
 	#[test]
 	fn a_proof_too_large_for_the_hosts_tmp_is_not_copied_there() {
-		let refused = TempMediaFile::write(&vec![0; MAX_REPLAY_BYTES + 1], "video/mp4").err();
+		static SLOT: Semaphore = Semaphore::const_new(1);
+		let slot = SLOT.try_acquire().unwrap();
+		let refused = TempMediaFile::write(&vec![0; MAX_REPLAY_BYTES + 1], "video/mp4", slot).err();
 		assert_eq!(
 			refused.map(|error| error.kind()),
 			Some(std::io::ErrorKind::FileTooLarge)
 		);
 
-		let copy = TempMediaFile::write(b"clip", "video/mp4").unwrap();
+		// The refused proof gave its slot back. The copy keeps it until it's gone.
+		let slot = SLOT.try_acquire().unwrap();
+		let copy = TempMediaFile::write(b"clip", "video/mp4", slot).unwrap();
 		let path = copy.path().to_owned();
 		assert_eq!(std::fs::read(&path).unwrap(), b"clip");
+		assert_eq!(SLOT.available_permits(), 0);
 		drop(copy);
 		assert!(!path.exists());
+		assert_eq!(SLOT.available_permits(), 1);
 	}
 
 	#[tokio::test]
