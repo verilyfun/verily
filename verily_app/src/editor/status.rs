@@ -59,8 +59,25 @@ pub(super) fn can_edit(draft: &DraftInput) -> bool {
 /// form it was made in, with everything typed there since it was saved.
 pub(super) fn own_action_key(id: &str) -> String {
 	use_context::<Store>()
-		.and_then(|store| store.form_holding(id))
+		.and_then(|store| {
+			store.form_holding(id).or_else(|| {
+				// The answer to its first save got lost, or is still on its way.
+				let form = store.form_making(id)?;
+				hold(&store, &form, id.to_owned());
+				Some(form)
+			})
+		})
 		.unwrap_or_else(|| format!("editor.{id}"))
+}
+
+/// The new form `key` holds the draft `id` from here on, with what was typed
+/// since its first save. That made the first version, so it's what the form is
+/// based on.
+fn hold(store: &Store, key: &str, id: String) {
+	store
+		.signal(&format!("{key}.revision"), || None)
+		.set(Some(1_i64));
+	store.signal(&format!("{key}.saved"), || None).set(Some(id));
 }
 
 /// The id that a new form chooses once for the draft it will make. It goes
@@ -92,11 +109,10 @@ async fn random_id() -> Option<String> {
 }
 
 /// Whether the app knows that the new form `key` was saved. The answer to its
-/// first save can get lost. The creator's list, or the draft itself, tells then,
-/// and the form holds that draft from here on, with what was typed since.
+/// first save can get lost. The creator's list, or the draft itself, tells then.
 pub(super) fn is_known_saved(store: &Store, client: &QueryClient, key: &str) -> bool {
-	let saved = format!("{key}.saved");
-	if store.held::<Option<String>>(&saved).flatten().is_some() {
+	let saved = store.held::<Option<String>>(&format!("{key}.saved"));
+	if saved.flatten().is_some() {
 		return true;
 	}
 	let chosen = store.held::<RwSignal<Option<String>>>(&format!("{key}.new_id"));
@@ -113,11 +129,7 @@ pub(super) fn is_known_saved(store: &Store, client: &QueryClient, key: &str) -> 
 			.get_query_data(&query_scope::<GetDraft>(), &draft.into())
 			.is_some();
 	if stored {
-		// Its own save made the first version, so that's what the form is based on.
-		store
-			.signal(&format!("{key}.revision"), || None)
-			.set(Some(1_i64));
-		store.signal(&saved, || None).set(Some(id));
+		hold(store, key, id);
 	}
 	stored
 }
@@ -1122,6 +1134,37 @@ pub(super) mod tests {
 			assert_eq!((edit.draft.id, edit.draft.revision), (Some(lost), Some(1)));
 			assert_eq!((edit.new_id, screen.shows(SAVED)), (None, 1));
 		}
+	}
+
+	/// What was typed since is only in the form that made it. "Post an action"
+	/// starts a blank one from then on, so nothing else would lead back there.
+	#[test]
+	fn a_draft_whose_answer_got_lost_opens_with_what_was_typed_since() {
+		let mut screen = new_form();
+		let lost = lose_the_answer(&mut screen).new_id.unwrap();
+		screen.type_title("Film the river");
+		let stored = DraftInput {
+			id: Some(lost.clone()),
+			..action(DraftStatus::Draft)
+		};
+		screen.open_from_list(&lost, DraftStatus::Draft);
+		assert_eq!(screen.title(), "Film the river");
+		screen.answer(stored);
+		assert_eq!(screen.title(), "Film the river");
+		// It's a stored draft, so it can go live once this is saved.
+		screen.press(PUBLISH);
+		let save_first = L10n::new(&[]).editor_save_before_publishing();
+		assert_eq!(screen.shows(save_first), 1);
+
+		screen.post_an_action();
+		assert_eq!(screen.title(), "");
+		screen.open_from_list(&lost, DraftStatus::Draft);
+		assert_eq!(screen.title(), "Film the river");
+		save_as(&mut screen, &lost, 2);
+		screen.settle();
+		let edit = sent::<SaveAction>();
+		assert_eq!((edit.draft.id, edit.draft.revision), (Some(lost), Some(1)));
+		assert_eq!((edit.new_id, screen.shows(SAVED)), (None, 1));
 	}
 
 	#[test]

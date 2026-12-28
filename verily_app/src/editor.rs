@@ -428,6 +428,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		replacing.focus(TEMPLATES);
 	};
 	let start_from = move |template: &ActionTemplateItem| {
+		if replacing.returns_to_draft() {
+			starter.set(Some(Starter::Prompt));
+			return;
+		}
 		let question = l10n.editor_replace_with_template(&template.title);
 		let (id, template) = (template.id.clone(), template.clone());
 		replacing.press(By::Template, written(), &id, question, move || {
@@ -483,7 +487,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		}
 	};
 	let draft_it = move || {
-		if can_ask_for_draft() {
+		if !replacing.returns_to_draft() && can_ask_for_draft() {
 			let question = l10n.editor_replace_with_draft().to_owned();
 			replacing.press(By::Draft, written(), PROMPT, question, ask_for_draft);
 		}

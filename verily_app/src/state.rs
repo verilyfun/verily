@@ -95,21 +95,20 @@ impl Store {
 			.try_get_untracked()
 	}
 
-	/// The keys of every signal that holds exactly `wanted` right now.
-	fn keys_holding<T>(&self, wanted: &T) -> Vec<String>
+	/// The keys of the forms whose signal under `name` holds what's `wanted` right
+	/// now.
+	fn forms_where<T>(&self, name: &str, wanted: impl Fn(T) -> bool) -> Vec<String>
 	where
-		T: Clone + PartialEq + Send + Sync + 'static,
+		T: Clone + Send + Sync + 'static,
 	{
 		let values = self.0.values.lock().unwrap_or_else(PoisonError::into_inner);
 		values
 			.iter()
-			.filter(|(_, value)| {
-				value
-					.downcast_ref::<RwSignal<T>>()
-					.and_then(GetUntracked::try_get_untracked)
-					.is_some_and(|held| held == *wanted)
+			.filter_map(|(key, value)| {
+				let form = key.strip_suffix(name)?.strip_suffix('.')?;
+				let held = value.downcast_ref::<RwSignal<T>>()?.try_get_untracked()?;
+				(form.starts_with("editor.") && wanted(held)).then(|| form.to_owned())
 			})
-			.map(|(key, _)| key.clone())
 			.collect()
 	}
 
@@ -118,11 +117,17 @@ impl Store {
 	/// Each form keeps the id of its draft under `editor.….saved`. A form that
 	/// began as a new action has one too, once it was saved.
 	fn forms_holding(&self, action_id: &str) -> Vec<String> {
-		self.keys_holding(&Some(action_id.to_owned()))
-			.into_iter()
-			.filter(|key| key.starts_with("editor."))
-			.filter_map(|key| key.strip_suffix(".saved").map(str::to_owned))
-			.collect()
+		self.forms_where("saved", |id: Option<String>| {
+			id.as_deref() == Some(action_id)
+		})
+	}
+
+	/// The key of the new form that chose the id `action_id` for its draft.
+	pub(crate) fn form_making(&self, action_id: &str) -> Option<String> {
+		self.forms_where("new_id", |id: RwSignal<Option<String>>| {
+			id.try_get_untracked().flatten().as_deref() == Some(action_id)
+		})
+		.pop()
 	}
 
 	/// The key of the form that holds the draft `action_id`, if there is one.

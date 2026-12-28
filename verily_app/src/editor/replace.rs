@@ -57,6 +57,8 @@ pub(super) struct Replacing {
 #[derive(Clone)]
 struct Question {
 	text: String,
+	/// What it asks about is an AI draft that has arrived.
+	arrived: bool,
 	replace: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -122,19 +124,37 @@ impl Replacing {
 			self.question.set(None);
 			replace();
 		} else {
-			self.ask(asker, text, replace);
+			self.asker.set(asker.to_owned());
+			self.question.set(Some(Question {
+				text,
+				arrived: false,
+				replace: Arc::new(replace),
+			}));
 			// It can open below the screen.
 			self.reveal.request();
 		}
 	}
 
-	/// Asks `text` right under `asker`, and does `replace` after a yes.
+	/// An AI draft has arrived. Asks `text` right under `asker`, and does
+	/// `replace` after a yes.
 	pub fn ask(self, asker: &str, text: String, replace: impl Fn() + Send + Sync + 'static) {
 		self.asker.set(asker.to_owned());
 		self.question.set(Some(Question {
 			text,
+			arrived: true,
 			replace: Arc::new(replace),
 		}));
+	}
+
+	/// Goes back to the question about an AI draft that has arrived, if it's still
+	/// open. Any other in its place would drop that draft without a word.
+	pub fn returns_to_draft(self) -> bool {
+		let waits = self.question.get().is_some_and(|question| question.arrived);
+		if waits {
+			self.back.request();
+			self.reveal.request();
+		}
+		waits
 	}
 
 	pub fn is_asking(self) -> bool {
@@ -167,7 +187,7 @@ impl Replacing {
 
 	fn show(self, question: Question) -> Element {
 		let l10n = use_l10n();
-		let Question { text, replace } = question;
+		let Question { text, replace, .. } = question;
 		let close = move || {
 			self.question.set(None);
 			self.back.request();
@@ -516,6 +536,38 @@ mod tests {
 			// It's the draft that arrived, and not another one.
 			assert_eq!(drafts_sent(), before + 1);
 		}
+	}
+
+	/// Another question in its place would drop it, whatever the answer is.
+	#[test]
+	fn an_ai_draft_that_has_arrived_waits_for_its_answer() {
+		let before = drafts_sent();
+		let mut screen = blank();
+		describe(&mut screen);
+		server_answers::<DraftActionFromPrompt>(Ok(drafted("Walk around the park", None)));
+		screen.press(DRAFT);
+		screen.type_title("Film the river");
+		screen.settle();
+		let asker = |screen: &Screen| screen.ui.find(&button(DRAFT)).unwrap().props.focus_request;
+		for choice in [LAKE, DRAFT] {
+			let (scrolls, focus) = (screen.scrolls(), asker(&screen));
+			if choice == LAKE {
+				choose(&mut screen, choice);
+			} else {
+				screen.press(choice);
+			}
+			assert_eq!(asks(&screen), [0, 0, 1], "{choice}");
+			assert_ne!(screen.scrolls(), scrolls, "{choice}");
+			assert_ne!(asker(&screen), focus, "{choice}");
+		}
+		assert_eq!(
+			(screen.title().as_str(), drafts_sent()),
+			("Film the river", before + 1)
+		);
+		screen.press(REPLACE);
+		assert_eq!(screen.title(), "Walk around the park");
+		choose(&mut screen, LAKE);
+		assert_eq!(screen.title(), LAKE);
 	}
 
 	/// The question waits with the draft, wherever its creator went.
