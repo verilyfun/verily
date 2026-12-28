@@ -5417,6 +5417,10 @@
   "@appealsCannotAccept": {
     "description": "Shown on an appeal the reader isn't allowed to accept, before or after they try. Someone else may be allowed to, and a rejection is final."
   },
+  "appealsReviewerCanAccept": "Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more.",
+  "@appealsReviewerCanAccept": {
+    "description": "Shown instead of appealsCannotAccept to an action's creator when one of Verily's reviewers can still accept the appeal. Don't promise that a reviewer will look at it or that the reward is safe. A rejection is final."
+  },
   "appTitle": "Verily",
   "@appTitle": {
     "description": "The app's name, shown in the task switcher and page headers."

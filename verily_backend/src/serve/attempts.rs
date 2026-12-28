@@ -1844,7 +1844,7 @@ async fn settle_in_transaction(
 
 /// Every proof the attempt needs with its newest decision, or `None` while one
 /// is still missing.
-async fn required_proofs(
+pub(super) async fn required_proofs(
 	connection: &impl Read,
 	backend: &Backend,
 	attempt: &Attempt,
@@ -2380,25 +2380,27 @@ async fn has_bound_capture(
 	evidence_id: Id<Evidence>,
 ) -> rpc::Result<bool> {
 	let key = requirement.id.to_string();
-	let rows = connection
-		.fetch(Statement::new(
-			"SELECT e.sha256_digest, e.capture_manifest, w.challenge
+	let rows = Statement::new(
+		"SELECT e.sha256_digest, e.capture_manifest, w.challenge
 		 FROM evidence e JOIN capture_windows w ON w.attempt_id = e.attempt_id
 		 AND w.requirement_id = e.requirement_key AND w.sha256_digest = e.sha256_digest
 		 WHERE e.id = $1 AND e.attempt_id = $2 AND e.requirement_key = $3 AND e.kind = $4
 		 AND w.participant_id = $5 AND w.consumed_at IS NOT NULL
 		 AND w.consumed_at >= w.opened_at AND w.consumed_at < w.expires_at
 		 AND e.capture_signature IS NOT NULL AND e.capture_signature <> ''",
-			vec![
-				Value::Uuid(evidence_id.uuid()),
-				Value::Uuid(attempt.id.uuid()),
-				Value::Text(key.clone()),
-				Value::Text(name(&requirement.kind)),
-				Value::Uuid(attempt.participant_id.uuid()),
-			],
-		))
-		.await
-		.map_err(db)?;
+		vec![
+			Value::Uuid(evidence_id.uuid()),
+			Value::Uuid(attempt.id.uuid()),
+			Value::Text(key.clone()),
+			Value::Text(name(&requirement.kind)),
+			Value::Uuid(attempt.participant_id.uuid()),
+		],
+	)
+	.reads::<Evidence>()
+	.reads::<CaptureWindowRow>()
+	.fetch(connection)
+	.await
+	.map_err(db)?;
 	let [row] = rows.as_slice() else {
 		return Ok(false);
 	};

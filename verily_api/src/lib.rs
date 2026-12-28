@@ -1555,6 +1555,11 @@ pub struct AppealItem {
 	/// accepting can still be refused for a reason found later.
 	#[serde(default)]
 	pub accept_blocked: bool,
+	/// Whether one of Verily's reviewers could still accept it, so that a
+	/// rejection would end more than the caller's own part. Only said beside
+	/// `accept_blocked`. An older server says nothing, which reads as no.
+	#[serde(default)]
+	pub reviewer_can_accept: bool,
 }
 
 /// A rejected proof that an appeal is about, for whoever decides it.
@@ -2039,6 +2044,21 @@ mod tests {
 		}
 		let sent = serde_json::to_value(SigningSecretState::Unavailable).unwrap();
 		assert_eq!(sent, "unavailable");
+	}
+
+	#[test]
+	fn an_appeal_from_an_older_server_promises_no_reviewer() {
+		let mut appeal = serde_json::json!({
+			"id":"one", "attempt_id":"two", "action_title":"River", "reason":"Look again.",
+			"status":"pending", "resolution_note":null, "accept_blocked":true
+		});
+		let old: AppealItem = serde_json::from_value(appeal.clone()).unwrap();
+		assert!(old.accept_blocked && !old.reviewer_can_accept);
+		appeal["reviewer_can_accept"] = serde_json::json!(true);
+		let new: AppealItem = serde_json::from_value(appeal.clone()).unwrap();
+		assert!(new.accept_blocked && new.reviewer_can_accept);
+		// An older app still reads the field it knows, and it stays true.
+		assert_eq!(serde_json::to_value(&new).unwrap(), appeal);
 	}
 
 	#[test]

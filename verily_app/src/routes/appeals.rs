@@ -231,10 +231,13 @@ fn review_card(
 					.child(chrome::Body(item.reason)),
 			)
 			.with(proof.view())
-			.with(
-				item.accept_blocked
-					.then(|| chrome::Body(l10n.appeals_cannot_accept())),
-			)
+			.with(item.accept_blocked.then(|| {
+				chrome::Body(if item.reviewer_can_accept {
+					l10n.appeals_reviewer_can_accept()
+				} else {
+					l10n.appeals_cannot_accept()
+				})
+			}))
 			.with(
 				View()
 					.class("flex flex-col gap-2")
@@ -350,6 +353,7 @@ mod tests {
 			status: AppealStatus::Pending,
 			resolution_note: None,
 			accept_blocked: false,
+			reviewer_can_accept: false,
 		}
 	}
 
@@ -414,6 +418,7 @@ mod tests {
 	}
 
 	const CANNOT_ACCEPT: &str = "You can't accept this one. You can reject it and explain why, but then nobody else can accept it either.";
+	const FOR_REVIEWERS: &str = "Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more.";
 	const DECIDED: &str = "That appeal was already decided, so your answer wasn't saved.";
 	const TOO_LONG: &str = "That's too long. Use up to 500 characters.";
 	const NO_LINK: &str = "This proof can't play here. Reload to get a fresh link.";
@@ -506,32 +511,43 @@ mod tests {
 
 	#[test]
 	fn an_appeal_that_cannot_be_accepted_says_so_before_anyone_presses() {
-		let blocked = Arc::new(AtomicBool::new(false));
-		let known = blocked.clone();
-		let item = move || AppealItem {
-			accept_blocked: known.load(Ordering::Relaxed),
-			..appeal("bridge")
-		};
 		let state = |ui: &WidgetTester, name| ButtonState::of(&ui.find(&button(name)).unwrap());
-		let (mut ui, _) = card(item, Err(FnError::Server("reviewClosed".into())));
-		assert!(ui.find_all(&Finder::text(CANNOT_ACCEPT)).is_empty());
-		assert_eq!(state(&ui, "Accept"), ButtonState::Ready);
+		for (reviewer_can_accept, code, said, unsaid) in [
+			(false, "reviewClosed", CANNOT_ACCEPT, FOR_REVIEWERS),
+			(false, "notReviewer", CANNOT_ACCEPT, FOR_REVIEWERS),
+			(true, "notReviewer", FOR_REVIEWERS, CANNOT_ACCEPT),
+		] {
+			let blocked = Arc::new(AtomicBool::new(false));
+			let known = blocked.clone();
+			let item = move || {
+				let accept_blocked = known.load(Ordering::Relaxed);
+				AppealItem {
+					accept_blocked,
+					reviewer_can_accept: accept_blocked && reviewer_can_accept,
+					..appeal("bridge")
+				}
+			};
+			let (mut ui, _) = card(item, Err(FnError::Server(code.into())));
+			assert!(ui.find_all(&Finder::text(said)).is_empty());
+			assert_eq!(state(&ui, "Accept"), ButtonState::Ready);
 
-		ui.tap(&button("Accept")).unwrap();
-		settle();
-		blocked.store(true, Ordering::Relaxed);
-		ui.pump();
-		// Once, although the refusal said it too.
-		assert_eq!(ui.find_all(&Finder::text(CANNOT_ACCEPT)).len(), 1);
-		assert_eq!(state(&ui, "Accept"), ButtonState::Disabled);
-		assert_eq!(state(&ui, "Reject"), ButtonState::Ready);
+			ui.tap(&button("Accept")).unwrap();
+			settle();
+			blocked.store(true, Ordering::Relaxed);
+			ui.pump();
+			// Once, although the refusal spoke of it too.
+			assert_eq!(ui.find_all(&Finder::text(said)).len(), 1, "{code}");
+			assert!(ui.find_all(&Finder::text(unsaid)).is_empty(), "{code}");
+			assert_eq!(state(&ui, "Accept"), ButtonState::Disabled);
+			assert_eq!(state(&ui, "Reject"), ButtonState::Ready);
 
-		ui.tap(&button("Reject")).unwrap();
-		settle();
-		ui.pump();
-		assert_eq!(ui.find_all(&Finder::text(TRY_AGAIN)).len(), 1);
-		assert_eq!(ui.find_all(&Finder::text(CANNOT_ACCEPT)).len(), 1);
-		assert_eq!(state(&ui, "Accept"), ButtonState::Disabled);
+			ui.tap(&button("Reject")).unwrap();
+			settle();
+			ui.pump();
+			assert_eq!(ui.find_all(&Finder::text(TRY_AGAIN)).len(), 1);
+			assert_eq!(ui.find_all(&Finder::text(said)).len(), 1);
+			assert_eq!(state(&ui, "Accept"), ButtonState::Disabled);
+		}
 	}
 
 	#[test]

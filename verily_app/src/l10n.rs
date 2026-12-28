@@ -815,6 +815,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `{requirement} · {kind}`
 	fn appeals_requirement(&self, requirement: &str, kind: &str) -> String;
+	/// Shown instead of appealsCannotAccept to an action's creator when one of Verily's reviewers can still accept the appeal. Don't promise that a reviewer will look at it or that the reward is safe. A rejection is final.
+	///
+	/// `Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more.`
+	fn appeals_reviewer_can_accept(&self) -> &'static str;
 	/// Shown when an appeal decision fails.
 	///
 	/// `We couldn't save that. Try again.`
@@ -7461,6 +7465,9 @@ impl Messages for En {
 	}
 	fn appeals_requirement(&self, requirement: &str, kind: &str) -> String {
 		format!("{requirement} · {kind}")
+	}
+	fn appeals_reviewer_can_accept(&self) -> &'static str {
+		"Only Verily's reviewers can accept this one. If it looks right to you, leave it to them. If you reject it, nobody can accept it any more."
 	}
 	fn appeals_save_failed(&self) -> &'static str {
 		"We couldn't save that. Try again."

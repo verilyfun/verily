@@ -36,9 +36,11 @@ use verily_rewards::schema::RewardPoolRow;
 use verily_shared::EvidenceDecisionStatus;
 
 use super::Backend;
+use super::accounts_table;
 use super::attempts::decision_history;
 use super::attempts::is_media;
 use super::attempts::proof_matches;
+use super::attempts::required_proofs;
 use super::attempts::settle_with_appeal;
 use super::attempts::status_name;
 use super::backend;
@@ -215,6 +217,10 @@ pub async fn list_review_appeals(cx: &rpc::QueryCx) -> rpc::Result<Vec<AppealIte
 	for (appeal, attempt, title) in appeals {
 		let mut item = appeal_item(appeal, title, None);
 		item.accept_blocked = is_accept_blocked(cx.db(), backend, &attempt, reviewer).await?;
+		// For a reviewer, more than the role is in the way.
+		item.reviewer_can_accept = !reviewer
+			&& item.accept_blocked
+			&& can_reviewer_accept(cx.db(), backend, &attempt).await?;
 		items.push(item);
 	}
 	Ok(items)
@@ -238,16 +244,96 @@ async fn is_accept_blocked(
 	};
 	match accepted.await {
 		Ok(_) => Ok(false),
-		Err(error) => match error.message() {
-			// Someone can close their account while the list is read. The next one
-			// leaves them out, and this one still has to show everyone else.
-			"reviewClosed" | "missingProof" | "ambiguousProof" | "notReviewer"
-			| "accountClosed" => Ok(true),
-			// Rejecting it would be refused as well.
-			"notRejected" => Ok(false),
-			_ => Err(error),
-		},
+		Err(error) if is_known_refusal(&error) => Ok(true),
+		// Rejecting it would be refused as well.
+		Err(error) if error.message() == "notRejected" => Ok(false),
+		Err(error) => Err(error),
 	}
+}
+
+fn is_known_refusal(error: &rpc::Error) -> bool {
+	matches!(
+		error.message(),
+		// Someone can close their account while the list is read. The next one
+		// leaves them out, and this one still has to show everyone else.
+		"reviewClosed" | "missingProof" | "ambiguousProof" | "notReviewer" | "accountClosed"
+	)
+}
+
+/// Whether only the role is missing: one of Verily's reviewers could accept an
+/// appeal that the action's creator can't.
+///
+/// `check_overturn` names the role before anyone looks at the proof, so every
+/// check runs again as a reviewer's. A creator who reads this leaves the appeal
+/// open, so it also needs the signature that settling asks for, a recording that
+/// isn't deleted yet, and a reviewer who isn't the participant.
+async fn can_reviewer_accept(
+	connection: &impl Read,
+	backend: &Backend,
+	attempt: &Attempt,
+) -> rpc::Result<bool> {
+	let accepted = async {
+		check_overturn(connection, backend, attempt, true).await?;
+		let proofs = AppealProofs::load(connection, attempt).await?;
+		let refused = proofs
+			.rejection(connection, attempt, backend, true, false)
+			.await?;
+		let action = ActionRow::get(connection, attempt.action_id)
+			.await
+			.map_err(db)?;
+		let requirements = requirements(&action)?;
+		required_proofs(connection, backend, attempt, Some(&proofs), &requirements).await?;
+		Ok(refused)
+	};
+	let refused = match accepted.await {
+		Ok(refused) => refused,
+		Err(error) if is_known_refusal(&error) || error.message() == "notRejected" => {
+			return Ok(false);
+		}
+		Err(error) => return Err(error),
+	};
+	Ok(!is_recording_deleted(connection, refused).await?
+		&& has_reviewer_besides(connection, attempt.participant_id).await?)
+}
+
+/// Whether the retention sweep has deleted this photo, video or sound recording.
+/// Read by id, because a creator has no general access to proof.
+async fn is_recording_deleted(connection: &impl Read, evidence: Id<Evidence>) -> rpc::Result<bool> {
+	let deleted = Statement::new(
+		"SELECT id FROM evidence WHERE id = $1 AND kind IN ('photo', 'video', 'audio')
+		 AND (storage_path IS NULL OR storage_version_id IS NULL)",
+		vec![Value::Uuid(evidence.uuid())],
+	)
+	.reads::<Evidence>()
+	.fetch(connection)
+	.await
+	.map_err(db)?;
+	Ok(!deleted.is_empty())
+}
+
+/// Whether Verily has a reviewer who could decide this person's proof. Nobody
+/// decides their own.
+async fn has_reviewer_besides(
+	connection: &impl Read,
+	participant: Id<AuthAccount>,
+) -> rpc::Result<bool> {
+	let reviewers = Statement::new(
+		format!(
+			"SELECT r.id FROM reviewers r JOIN {} a ON a.id = r.account_id
+			 WHERE r.account_id <> $1 AND a.disabled_at IS NULL
+			 AND NOT EXISTS (SELECT 1 FROM account_closures c WHERE c.account_id = a.id)
+			 LIMIT 1",
+			accounts_table(connection.dialect())
+		),
+		vec![Value::Uuid(participant.uuid())],
+	)
+	.reads::<Reviewer>()
+	.reads::<AuthAccount>()
+	.reads::<AccountClosureRow>()
+	.fetch(connection)
+	.await
+	.map_err(db)?;
+	Ok(!reviewers.is_empty())
 }
 
 /// Resolves one open appeal. A successful challenge changes one decision,
@@ -1175,6 +1261,7 @@ fn appeal_item(
 		status,
 		resolution_note,
 		accept_blocked: false,
+		reviewer_can_accept: false,
 	}
 }
 
