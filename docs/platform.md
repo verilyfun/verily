@@ -71,33 +71,30 @@ the key on the App's page and is safe to show. The rest is the secret. The page
 also says when each key was made and last used, exact to about a minute, so check
 there that nothing uses an old key any more before you revoke it.
 
-Where the table shows a code, the body is JSON:
-`{"error": "<code>", "message": "…"}`. The routes don't all refuse a request in
-the same way yet, so check the status first and don't assume there's a body.
-[Verification requests](#request) differ from the table, and list their codes in
-their own section.
+Every route refuses a request with JSON of the same shape:
+`{"error": "<code>", "message": "…"}`. Let your server act on the code. The
+message tells a developer what to change. It can be reworded, and never repeats
+what you sent. Some answers have more fields, which are listed with their route.
+These codes mean the same on every route:
 
-| Problem                                                    | `/api/v1/actions` and below           | `/api/v1/confirmations`               | `/api/v1/links/exchange`  |
-| ---------------------------------------------------------- | ------------------------------------- | ------------------------------------- | ------------------------- |
-| The key is missing, wrong, or revoked                      | 401 `invalid_credentials`             | 401, no body                          | 401 `invalid_credentials` |
-| The App is revoked                                         | 401 `invalid_credentials`             | 403, no body                          | 401 `invalid_credentials` |
-| `Verily-Timestamp` is missing, repeated, or over 300 s out | 401 `invalid_timestamp`               | 401 `invalid_timestamp`               | 401 `invalid_timestamp`   |
-| The body isn't sent as `application/json`                  | 415 `unsupported_media_type`          | 415, no body                          | 400 `invalid_grant`       |
-| The body is over 16 KiB                                    | 413 `payload_too_large`               | 413 `payload_too_large`               | Not checked               |
-| The body isn't JSON                                        | 422 `invalid_json`                    | 422 `invalid_json`                    | 400 `invalid_grant`       |
-| A field or query parameter is unknown, missing, or wrong   | 422 `invalid_request`                 | 422 `invalid_field`                   | 400 `invalid_grant`       |
-| Over 120 requests in a minute                              | 429 `rate_limited` with `Retry-After` | 429 `rate_limited` with `Retry-After` | Not limited               |
-| Verily is busy; send the same request again                | 503 `unavailable`                     | 503, no body                          | 503, no body              |
+| Status | `error`                  | What to do                                                                                                                               |
+| ------ | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| 401    | `invalid_credentials`    | Send a working key. This one is missing, wrong, or revoked, or its App is revoked, or the App's owner has no working account any more.   |
+| 401    | `invalid_timestamp`      | Send one `Verily-Timestamp` with the current time. Check your server's clock.                                                            |
+| 404    | `unknown_path`           | Check the address. The API has no such path, and none ends in a slash.                                                                   |
+| 405    | `method_not_allowed`     | Use a method from the `Allow` header.                                                                                                    |
+| 413    | `payload_too_large`      | Send a body of at most 16 KiB.                                                                                                           |
+| 415    | `unsupported_media_type` | Send the body as `Content-Type: application/json`.                                                                                       |
+| 422    | `invalid_json`           | Send one whole JSON object.                                                                                                              |
+| 422    | `invalid_field`          | Correct the field or query parameter that the message names. It says the rule, or lists what the route takes if you sent something else. |
+| 429    | `rate_limited`           | Wait for the number of seconds in `Retry-After`.                                                                                         |
+| 500    | `internal_error`         | Send the same request again later. Verily failed, and logged why.                                                                        |
+| 503    | `unavailable`            | Send the same request again. Verily is busy.                                                                                             |
 
-An `invalid_request` message names the field or query parameter and the rule it
-breaks, or lists the ones the route accepts. It never repeats the value. An
-`invalid_field` message doesn't say which field is wrong, and `invalid_grant`
-always has the same message, whatever was wrong. Reading an action takes no
-body, so the three problems with a body don't apply to it. Only the search by
-`actionKey` checks query parameters. A read by id ignores them. The 120 requests
-are counted for the whole App, over action reads, action writes, and
-confirmations together, so another key doesn't add more. Each route's own codes
-are listed with that route below.
+Each route's own codes are listed with that route below. Only the search by
+`actionKey` checks query parameters. An App can make 120 requests a minute, over
+action reads, action writes, and confirmations together, so another key doesn't
+add more. Verification requests have [their own limit](#request).
 
 ## Trust tiers
 
@@ -180,19 +177,16 @@ Content-Type: application/json
   publishing a draft whose funded reward hasn't ended. Send a later `closesAt`, or,
   once the reward is funded, use a new `actionKey` and let the creator end the
   reward of the old one in the app. A draft without a reward isn't held to this.
-- Codes: 401 `invalid_credentials`; 404 `not_found` for an action that is not
-  this App's; 409 `action_key_taken`, `revision_conflict`, `not_live`,
-  `revision_completed`, or `invalid_state` (publishing an action that Verily has
-  hidden for safety, or posting the key of a published action); 422
-  `invalid_request`, `unsafe_text`, `app_unavailable`, `reward_not_funded`,
-  `reward_ended`, `reward_ends_before_opening`, `reward_after_closing`, or
-  `reward_terms_locked` (updating a draft whose reward funding has started: if no
-  money was locked, it unlocks by itself after a while, or sooner if the creator
-  opens the draft in Verily a few minutes later);
-  503 `unavailable` when Verily is too busy, which is safe to retry. Any other
-  failure is a 500 `internal_error` and is logged as an error. Action reads,
-  action writes, and confirmations share one limit of 120 requests per minute
-  per App.
+- Codes of these routes: 404 `not_found` for an action that is not this App's;
+  409 `action_key_taken`, `revision_conflict`, `not_live`, `revision_completed`,
+  or `invalid_state` (publishing an action that Verily has hidden for safety, or
+  posting the key of a published action); 422 `unsafe_text`, `app_unavailable`,
+  `reward_not_funded`, `reward_ended`, `reward_ends_before_opening`,
+  `reward_after_closing`, `reward_terms_locked` (updating a draft whose reward
+  funding has started: if no money was locked, it unlocks by itself after a while,
+  or sooner if the creator opens the draft in Verily a few minutes later), or
+  `invalid_request` (updating a draft whose reward ends too soon: its creator
+  changes the end date in the app).
 
 ### Linking participants
 
@@ -230,10 +224,11 @@ different for every App so two Apps cannot correlate people.
   The answer is `{"subject":"vls_…"}`. Codes expire after 5 minutes, work
   once, and are bound to the App, the account, and the redirect URI. One
   participant can get at most 20 codes per hour from the same App.
-  Any failed check returns the same 400 `invalid_grant` and does not use the
-  code up. `state` is optional, 1 to 256 printable ASCII characters without a
-  backslash, which phones refuse in an address. It comes back unchanged, so
-  check that it's the one you sent.
+  A code that is wrong, used, expired, another App's, or sent with another
+  return address answers 400 `invalid_grant`. The answer never says which of
+  these it was, and doesn't use up a good code. `state` is optional, 1 to 256
+  printable ASCII characters without a backslash, which phones refuse in an
+  address. It comes back unchanged, so check that it's the one you sent.
 
 ### Verification: push or pull
 
@@ -256,7 +251,7 @@ the key on the App's page under **Actions this App confirms**. That list has up
 to 50 of the creator's newest 200 actions.
 
 `occurredAt` is an RFC 3339 time with an offset or `Z`, and at most six digits
-after the second. With more, it answers 422 `invalid_field`.
+after the second.
 
 The participant must have linked the App and started the action in Verily before
 `occurredAt`. The App's own creator can't be confirmed. A new event answers 202
@@ -283,10 +278,17 @@ carries `"duplicate": true` when it replays the receipt and `false` when it
 records one. If the participant has unlinked the App since an accepted event, a
 retry answers 404 `unknown_subject`, because Verily no longer knows that
 subject. The attempt keeps its result. Reusing the id with different fields is
-409 `event_conflict`. Only a decision commits: a safety hold, a settlement
-failure, or any other fault rolls back and leaves the id unused, so the App
-retries the same event. A rejection receipt keeps the decision and a fingerprint
+409 `event_conflict`. A rejection receipt keeps the decision and a fingerprint
 of those fields, never the event body.
+
+Only a decision is stored. Any other refusal below 500 leaves the id unused, so
+the App can send the same event again. After a 500 or a 503 it should do that
+too, with the same fields. The event may have been stored all the same, and the
+answer then says what became of it. Three refusals are this route's own: 403
+`account_unavailable` (the participant's or the creator's account can't be used
+now), 404 `not_found` (this App can't confirm this action for this person, for
+example because they are its creator), and 409 `not_ready` (Verily holds the
+attempt or the action for safety).
 
 The App's page lists the newest 50 decisions under **Confirmations**, each with
 the reason in plain words and its code. Refusals stored before there were codes
@@ -424,13 +426,8 @@ opens it on the same phone, or a code to scan on a computer.
 - Combinations are checked: `place` is required for `location`; `content`,
   `shareEvidence`, and `spokenWord` are refused for `location`, and
   `spokenWord` for `photo`. Leave out an optional field instead of sending null.
-- Codes: 422 `invalid_json`, `unknown_field`, `missing_field`, `invalid_field`,
-  `unsafe_instructions`, or `redirect_uri_not_registered`. The body also has a
-  `field` that names the field, except with the first two. The message of
-  `unknown_field` lists the fields that are accepted. The key, the
-  timestamp, and a body over 16 KiB are refused as for `/api/v1/actions` in
-  [Calling the API](#verily-apps). A body that isn't sent as `application/json`
-  is a 415 without a body.
+- Codes of this route: 422 `unsafe_instructions` or `redirect_uri_not_registered`.
+  When one field is wrong, the answer also has a `field` that names it.
 - The redirect must be one that iPhone and Android will open: an `https` page on
   a public host, or an App's own reverse-domain scheme with at least three
   parts, such as `com.example.app://done`. Its path can't contain `//`, which

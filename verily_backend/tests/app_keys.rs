@@ -340,10 +340,7 @@ async fn a_request_that_no_working_key_made_is_no_use() {
 		}
 		for route in ROUTES {
 			let status = send(&scene.world, &secret, route).await.status();
-			assert!(
-				[StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN].contains(&status),
-				"{stopped} {route:?} {status}"
-			);
+			assert_eq!(status, StatusCode::UNAUTHORIZED, "{stopped} {route:?}");
 			for key in [&scene.old, &scene.new] {
 				assert_eq!(scene.used(key).await, None, "{stopped} {route:?}");
 			}

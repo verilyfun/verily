@@ -10,6 +10,7 @@ use chrono::Utc;
 use leptoskit_axum::axum::Router;
 use leptoskit_axum::axum::body::Body;
 use leptoskit_axum::axum::body::to_bytes;
+use leptoskit_axum::axum::http::HeaderName;
 use leptoskit_axum::axum::http::Request;
 use leptoskit_axum::axum::http::StatusCode;
 use leptoskit_axum::axum::response::Response;
@@ -84,6 +85,7 @@ use verily_backend::serve::AbuseGate;
 use verily_verification::binding::sha256_hex;
 
 const URI: &str = "https://Partner.example:443/link?keep=%2f";
+const EXCHANGE: &str = "/api/v1/links/exchange";
 
 async fn register(world: &World, owner: &Person, slug: &str) -> VerilyAppCreated {
 	let app = world
@@ -142,7 +144,7 @@ async fn grant_for(world: &World, person: &Person, app: &VerilyAppCreated, uri: 
 }
 
 async fn exchange(world: &World, app: &VerilyAppCreated, body: &Value) -> Response {
-	post(world, app, "/api/v1/links/exchange", body).await
+	post(world, app, EXCHANGE, body).await
 }
 
 async fn post(world: &World, app: &VerilyAppCreated, path: &str, body: &Value) -> Response {
@@ -178,8 +180,28 @@ async fn read(response: Response, expected: StatusCode) -> Value {
 }
 
 async fn invalid(response: Response) {
-	let answer = read(response, StatusCode::BAD_REQUEST).await;
-	assert_eq!(answer["error"], "invalid_grant");
+	let message = refusal(response, StatusCode::BAD_REQUEST, "invalid_grant", None).await;
+	assert_eq!(message, "The code is wrong, used or expired.");
+}
+
+/// Reads a refusal, which is JSON of exactly this shape on every route, and
+/// returns its message.
+async fn refusal(
+	response: Response,
+	status: StatusCode,
+	code: &str,
+	field: Option<&str>,
+) -> String {
+	assert_eq!(response.headers()["content-type"], "application/json");
+	let body = read(response, status).await;
+	let message = body["message"].as_str().unwrap().to_owned();
+	let mut expected = json!({"error": code, "message": message});
+	if let Some(field) = field {
+		expected["field"] = json!(field);
+	}
+	assert_eq!(body, expected);
+	assert!(message.ends_with('.'), "{message}");
+	message
 }
 
 #[tokio::test]
@@ -188,11 +210,10 @@ async fn an_exchange_needs_a_current_clock_and_a_stale_one_keeps_the_code() {
 	let owner = world.person("owner@example.test").await;
 	let app = register(&world, &owner, "clock").await;
 	let body = grant(&world, &owner, &app).await;
-	let path = "/api/v1/links/exchange";
 	let now = Utc::now().timestamp();
 	for at in [None, Some(now - 310), Some(now + 310)] {
 		let answer = read(
-			post_at(&world, &app, at, path, &body).await,
+			post_at(&world, &app, at, EXCHANGE, &body).await,
 			StatusCode::UNAUTHORIZED,
 		)
 		.await;
@@ -540,6 +561,12 @@ async fn concurrent_redeemers_get_one_success_and_pairwise_subjects_survive_new_
 			"code",
 			json!(format!(" {}", body["code"].as_str().unwrap())),
 		),
+	] {
+		let mut wrong = body.clone();
+		wrong[field] = value;
+		invalid(exchange(&world, &app, &wrong).await).await;
+	}
+	for (field, value) in [
 		("externalUserId", Value::Null),
 		("externalUserId", json!("  ")),
 		("externalUserId", json!("a".repeat(129))),
@@ -547,7 +574,14 @@ async fn concurrent_redeemers_get_one_success_and_pairwise_subjects_survive_new_
 	] {
 		let mut wrong = body.clone();
 		wrong[field] = value;
-		invalid(exchange(&world, &app, &wrong).await).await;
+		let answer = exchange(&world, &app, &wrong).await;
+		refusal(
+			answer,
+			StatusCode::UNPROCESSABLE_ENTITY,
+			"invalid_field",
+			None,
+		)
+		.await;
 	}
 	let (a, b) = tokio::join!(exchange(&world, &app, &body), exchange(&world, &app, &body));
 	let (good, bad) = if a.status() == StatusCode::OK {
@@ -1494,7 +1528,11 @@ async fn a_replacement_link_cannot_replay_an_old_confirmation() {
 		.unwrap();
 	let mut fresh = event(&inherited);
 	fresh["eventId"] = json!("evt:walk-2");
-	undecided(deliver(&world, &app, &fresh).await, StatusCode::FORBIDDEN).await;
+	undecided(
+		deliver(&world, &app, &fresh).await,
+		StatusCode::UNAUTHORIZED,
+	)
+	.await;
 	assert_not_found(world.call(&successor.identity, status(&opened)).await);
 }
 
@@ -1975,11 +2013,16 @@ async fn deliver(world: &World, app: &VerilyAppCreated, body: &Value) -> Respons
 	.await
 }
 
-/// An answer that decides nothing has no body, and leaves the event id free.
+/// An answer that decides nothing has no receipt, and leaves the event id free.
 async fn undecided(response: Response, expected: StatusCode) {
-	assert_eq!(response.status(), expected);
-	let body = to_bytes(response.into_body(), 8192).await.unwrap();
-	assert!(body.is_empty(), "{body:?}");
+	let code = match expected {
+		StatusCode::UNAUTHORIZED => "invalid_credentials",
+		StatusCode::FORBIDDEN => "account_unavailable",
+		StatusCode::NOT_FOUND => "not_found",
+		StatusCode::CONFLICT => "not_ready",
+		_ => "internal_error",
+	};
+	refusal(response, expected, code, None).await;
 }
 
 async fn deliver_raw(
@@ -2201,8 +2244,8 @@ async fn an_event_is_read_from_one_whole_json_object_only() {
 	]);
 	let unknown = text.replacen('{', r#"{"verified":true,"#, 1);
 	for (raw, error) in [
-		(list.to_string(), "invalid_field"),
-		("null".to_owned(), "invalid_field"),
+		(list.to_string(), "invalid_json"),
+		("null".to_owned(), "invalid_json"),
 		(unknown.clone(), "invalid_field"),
 		// Cut off, and wrong before that.
 		(unknown.trim_end_matches('}').to_owned(), "invalid_json"),
@@ -3282,10 +3325,10 @@ async fn postgres_a_request_waits_a_bounded_time_for_its_apps_budget() {
 	let request = tokio::spawn(send());
 	assert!(support::eventually(async || waiting(&world).await.0 == 1).await);
 	owner.commit().await.unwrap();
-	assert_eq!(request.await.unwrap().status(), StatusCode::FORBIDDEN);
+	assert_eq!(request.await.unwrap().status(), StatusCode::UNAUTHORIZED);
 	assert_eq!(budget(&world, &app).await.1, 1);
 	arrange_budget(&world, &app, Some(Utc::now()), 120).await;
-	assert_eq!(send().await.status(), StatusCode::FORBIDDEN);
+	assert_eq!(send().await.status(), StatusCode::UNAUTHORIZED);
 }
 
 /// Drops `request` the `waits`th time that it has to wait for something, and
@@ -3623,6 +3666,38 @@ async fn postgres_a_request_that_gets_a_connection_after_its_time_changes_nothin
 	}
 }
 
+/// A request whose key still works when its headers arrive, and not once its
+/// body has.
+fn revoked_meanwhile(
+	world: &World,
+	app: &VerilyAppCreated,
+	path: &str,
+	body: &Value,
+) -> Request<Body> {
+	let db = world.db.system("revoke a key while a body arrives");
+	let text = body.to_string();
+	let mut request = signed(app, "POST", path, "");
+	*request.body_mut() = Body::from_stream(futures_util::stream::once(async move {
+		let mut key = VerilyAppKeyRow::query().one(&db).await.unwrap();
+		key.revoked_at = Some(Utc::now());
+		key.save(&db).await.unwrap();
+		Ok::<_, std::io::Error>(text)
+	}));
+	request
+}
+
+#[tokio::test]
+async fn a_key_revoked_while_the_body_arrives_redeems_no_code() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let body = grant(&world, &owner, &app).await;
+	let request = revoked_meanwhile(&world, &app, EXCHANGE, &body);
+	undecided(send(&world, request).await, StatusCode::UNAUTHORIZED).await;
+	let code = VerilyAppLinkCodeRow::query().one(&world.db).await.unwrap();
+	assert_eq!(code.exchanged_at, None);
+}
+
 #[tokio::test]
 async fn a_key_revoked_while_the_body_arrives_confirms_nothing_and_still_counts() {
 	let world = world().await;
@@ -3632,25 +3707,9 @@ async fn a_key_revoked_while_the_body_arrives_confirms_nothing_and_still_counts(
 	let action = publish(&world, &app).await;
 	let subject = link(&world, &person, &app, "member").await;
 	begin(&world, &person, &action).await;
-	let body = event(&subject).to_string();
 	let before = budget(&world, &app).await.1;
-	// The key still works when the headers arrive, and not once the body has.
-	let db = world.db.system("revoke a key while a body arrives");
-	let arriving = Body::from_stream(futures_util::stream::once(async move {
-		let mut key = VerilyAppKeyRow::query().one(&db).await.unwrap();
-		key.revoked_at = Some(Utc::now());
-		key.save(&db).await.unwrap();
-		Ok::<_, std::io::Error>(body)
-	}));
-	let request = Request::post(CONFIRM)
-		.header("authorization", format!("Bearer {}", app.api_key_once))
-		.header("content-type", "application/json")
-		.header("Verily-Timestamp", Utc::now().timestamp())
-		.body(arriving)
-		.unwrap();
-	let server = router(world.db.clone(), world.backend.clone());
-	let answer = server.oneshot(request).await.unwrap();
-	assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+	let request = revoked_meanwhile(&world, &app, CONFIRM, &event(&subject));
+	undecided(send(&world, request).await, StatusCode::UNAUTHORIZED).await;
 	assert_eq!(budget(&world, &app).await.1, before + 1);
 	let sys = world.db.system("count what an App confirmed");
 	let stored = VerilyAppConfirmationRow::query().count(&sys).await.unwrap();
@@ -3736,7 +3795,11 @@ async fn a_settlement_the_server_must_retry_spends_exactly_one_slot() {
 		.unwrap();
 	// Settlement fails and rolls back, but the slot was already committed, so
 	// a retry of the same delivery cannot spend a second one.
-	assert!(!deliver(&world, &app, &body).await.status().is_success());
+	undecided(
+		deliver(&world, &app, &body).await,
+		StatusCode::INTERNAL_SERVER_ERROR,
+	)
+	.await;
 	assert_eq!(budget(&world, &app).await.1, 1);
 	world
 		.db
@@ -3870,15 +3933,10 @@ async fn the_old_request_form_is_refused_and_changes_nothing() {
 				body["attempt"] = json!(id);
 			}
 			for sent in [None, Some(Utc::now().timestamp())] {
-				let refused = read(
-					post_at(&world, &app, sent, CONFIRM, &body).await,
-					StatusCode::UNPROCESSABLE_ENTITY,
-				)
-				.await;
-				assert_eq!(
-					refused,
-					json!({"error":"invalid_field","message":"Invalid confirmation fields."})
-				);
+				let answer = post_at(&world, &app, sent, CONFIRM, &body).await;
+				let status = StatusCode::UNPROCESSABLE_ENTITY;
+				let message = refusal(answer, status, "invalid_field", None).await;
+				assert!(message.contains("only: eventId, action, "), "{message}");
 				spent += 1;
 				assert_eq!(budget(&world, &app).await.1, spent);
 			}
@@ -4281,10 +4339,7 @@ async fn a_safety_hold_rolls_back_the_delivery_and_the_event_id_stays_unused() {
 	let body = event(&subject);
 	// A safety hold is not a business rejection: nothing is recorded, and the
 	// App can send the same event id again.
-	assert_eq!(
-		deliver(&world, &app, &body).await.status(),
-		StatusCode::CONFLICT
-	);
+	undecided(deliver(&world, &app, &body).await, StatusCode::CONFLICT).await;
 	assert_eq!(
 		VerilyAppConfirmationReceiptRow::query()
 			.count(&sys)
@@ -4322,4 +4377,437 @@ async fn a_safety_hold_rolls_back_the_delivery_and_the_event_id_stays_unused() {
 			.verified_completions,
 		1
 	);
+}
+
+const ACTIONS: &str = "/api/v1/actions";
+const REQUESTS: &str = "/api/v1/verification-requests";
+/// No App has an action or a request with this id.
+const NOBODYS: &str = "0198bc26-4be5-7ca0-94d2-000000000a01";
+/// What a test sends that no answer may repeat.
+const SECRET: &str = "zebra";
+
+/// Every route that takes a key, with a body it can read. A read has none.
+fn routes() -> Vec<(&'static str, String, Value)> {
+	let revision = json!({"expectedRevision": 1});
+	let request = json!({
+		"kind": "video",
+		"check": "captureOnly",
+		"shareEvidence": false,
+		"redirectUri": URI,
+		"expiresInSeconds": 600,
+	});
+	vec![
+		("POST", CONFIRM.into(), event("vls_ABCDEFGHIJKLMNOPQRSTUV")),
+		("POST", ACTIONS.into(), json!({"actionKey": "walk"})),
+		(
+			"POST",
+			format!("{ACTIONS}/{NOBODYS}/publish"),
+			revision.clone(),
+		),
+		("POST", format!("{ACTIONS}/{NOBODYS}/pause"), revision),
+		(
+			"POST",
+			EXCHANGE.into(),
+			json!({"code": "walk", "redirectUri": URI}),
+		),
+		("POST", REQUESTS.into(), request),
+		(
+			"POST",
+			format!("{REQUESTS}/{NOBODYS}/receipt"),
+			json!({"code": "walk"}),
+		),
+		("GET", format!("{ACTIONS}?actionKey=walk"), Value::Null),
+		("GET", format!("{ACTIONS}/{NOBODYS}"), Value::Null),
+	]
+}
+
+fn signed(app: &VerilyAppCreated, method: &str, path: &str, body: &str) -> Request<Body> {
+	Request::builder()
+		.method(method)
+		.uri(path)
+		.header("authorization", format!("Bearer {}", app.api_key_once))
+		.header("content-type", "application/json")
+		.header("verily-timestamp", Utc::now().timestamp())
+		.body(Body::from(body.to_owned()))
+		.unwrap()
+}
+
+async fn send(world: &World, request: Request<Body>) -> Response {
+	let server = router(world.db.clone(), world.backend.clone());
+	server.oneshot(request).await.unwrap()
+}
+
+/// Three keys that worked once: one is revoked, one's App is, and one's owner
+/// closed their account.
+async fn dead_keys(world: &World) -> [String; 3] {
+	let owner = world.person("owner@example.test").await;
+	let revoked = register(world, &owner, "first").await;
+	let revoke = RevokeAppKey {
+		app_id: revoked.app.id.clone(),
+		key_id: revoked.app.keys[0].id.clone(),
+	};
+	world.call(&owner.identity, revoke).await.unwrap();
+	let off = register(world, &owner, "second").await;
+	let turn_off = UpdateApp {
+		app_id: off.app.id.clone(),
+		name: "second".into(),
+		webhook_url: None,
+		active: false,
+	};
+	world.call(&owner.identity, turn_off).await.unwrap();
+	let leaver = world.person("leaver@example.test").await;
+	let left = register(world, &leaver, "third").await;
+	let close = verily_app::ops::CloseAccount {
+		confirmation: "DELETE".into(),
+	};
+	world.call(&leaver.identity, close).await.unwrap();
+	[revoked, off, left].map(|app| format!("Bearer {}", app.api_key_once))
+}
+
+/// What is wrong with a request.
+enum Fault<'a> {
+	Header(&'a str, Option<&'a str>),
+	Body(&'a str),
+}
+
+#[tokio::test]
+async fn every_route_refuses_the_same_fault_in_the_same_words() {
+	use Fault::Body as Sends;
+	use Fault::Header as Has;
+	let world = world().await;
+	let owner = world.person("maker@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let [revoked_key, revoked_app, closed_owner] = dead_keys(&world).await;
+	let now = Utc::now().timestamp();
+	let [early, late] = [now - 310, now + 310].map(|at| at.to_string());
+	let large = format!("{{}}{}", " ".repeat(16 * 1024));
+	let key = (StatusCode::UNAUTHORIZED, "invalid_credentials");
+	let clock = (StatusCode::UNAUTHORIZED, "invalid_timestamp");
+	let media = (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+	let size = (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+	let json = (StatusCode::UNPROCESSABLE_ENTITY, "invalid_json");
+	for (name, (status, code), fault) in [
+		("no key", key, Has("authorization", None)),
+		("wrong key", key, Has("authorization", Some("Bearer zebra"))),
+		("no bearer", key, Has("authorization", Some("Basic zebra"))),
+		("revoked key", key, Has("authorization", Some(&revoked_key))),
+		("revoked App", key, Has("authorization", Some(&revoked_app))),
+		(
+			"closed owner",
+			key,
+			Has("authorization", Some(&closed_owner)),
+		),
+		("no timestamp", clock, Has("verily-timestamp", None)),
+		("early", clock, Has("verily-timestamp", Some(&early))),
+		("late", clock, Has("verily-timestamp", Some(&late))),
+		("no time", clock, Has("verily-timestamp", Some(SECRET))),
+		("no type", media, Has("content-type", None)),
+		(
+			"another type",
+			media,
+			Has("content-type", Some("text/plain")),
+		),
+		(
+			"a type that isn't one",
+			media,
+			Has("content-type", Some("application/foo/bar+json")),
+		),
+		("too large", size, Sends(&large)),
+		("empty", json, Sends("")),
+		("not JSON", json, Sends(SECRET)),
+		("a list", json, Sends(r#"["zebra"]"#)),
+		("null", json, Sends("null")),
+		("more after it", json, Sends("{}zebra")),
+		("cut off", json, Sends(r#"{"zebra":1"#)),
+	] {
+		let mut words = std::collections::BTreeSet::new();
+		for (method, path, body) in routes() {
+			// A read takes no body, so nothing about one is wrong.
+			if method == "GET" && !["authorization", "verily-timestamp"].contains(&header(&fault)) {
+				continue;
+			}
+			let mut request = signed(&app, method, &path, &body.to_string());
+			match fault {
+				Has(header, None) => drop(request.headers_mut().remove(header)),
+				Has(header, Some(value)) => {
+					let name = header.parse::<HeaderName>().unwrap();
+					request.headers_mut().insert(name, value.parse().unwrap());
+				}
+				Sends(body) => *request.body_mut() = Body::from(body.to_owned()),
+			}
+			let response = send(&world, request).await;
+			assert_eq!(response.status(), status, "{name} {method} {path}");
+			words.insert(refusal(response, status, code, None).await);
+		}
+		assert_eq!(words.len(), 1, "{name}: {words:?}");
+		assert!(!words.first().unwrap().contains(SECRET), "{words:?}");
+	}
+}
+
+fn header<'a>(fault: &Fault<'a>) -> &'a str {
+	match fault {
+		Fault::Header(name, _) => name,
+		Fault::Body(_) => "",
+	}
+}
+
+#[tokio::test]
+async fn a_wrong_field_is_named_with_its_rule_and_never_repeated() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let status = StatusCode::UNPROCESSABLE_ENTITY;
+	let refused = async |path: &str, body: &Value, field| {
+		let request = signed(&app, "POST", path, &body.to_string());
+		let message = refusal(send(&world, request).await, status, "invalid_field", field).await;
+		assert!(!message.contains(SECRET), "{message}");
+		message
+	};
+	let routes = routes();
+	let writes = routes.iter().filter(|(method, ..)| *method == "POST");
+	for (_, path, body) in writes {
+		let mut body = body.clone();
+		body[SECRET] = json!(SECRET);
+		let message = refused(path, &body, None).await;
+		for (field, _) in body.as_object().unwrap() {
+			assert!(field == SECRET || message.contains(field), "{message}");
+		}
+	}
+
+	let long = json!(SECRET.repeat(26));
+	let receipt = format!("{REQUESTS}/{NOBODYS}/receipt");
+	for (path, field, value, rule) in [
+		(
+			CONFIRM,
+			"eventId",
+			json!("zebra 1"),
+			"must be 1 to 128 letters",
+		),
+		(CONFIRM, "eventId", json!(1), "must be 1 to 128 letters"),
+		(CONFIRM, "eventId", Value::Null, "is required."),
+		(
+			CONFIRM,
+			"action",
+			json!("Zebra"),
+			"must be 3 to 64 lowercase",
+		),
+		(
+			CONFIRM,
+			"subject",
+			json!(SECRET),
+			"must be vls_ and 22 letters",
+		),
+		(CONFIRM, "occurredAt", json!(SECRET), "must be an RFC 3339"),
+		(CONFIRM, "attempt", json!(SECRET), "must be an attempt's id"),
+		(CONFIRM, "attempt", Value::Null, "must be an attempt's id"),
+		(
+			ACTIONS,
+			"actionKey",
+			json!("Zebra"),
+			"must be 3 to 64 lowercase",
+		),
+		(EXCHANGE, "code", json!([SECRET]), "must be text."),
+		(EXCHANGE, "code", Value::Null, "is required."),
+		(EXCHANGE, "redirectUri", json!(true), "must be text."),
+		(
+			EXCHANGE,
+			"externalUserId",
+			long,
+			"must be 1 to 128 characters",
+		),
+		(
+			EXCHANGE,
+			"externalUserId",
+			json!("zebra\n"),
+			"must be 1 to 128 characters",
+		),
+		(
+			EXCHANGE,
+			"externalUserId",
+			Value::Null,
+			"must be 1 to 128 characters",
+		),
+		(REQUESTS, "kind", json!(SECRET), "must be video, photo"),
+		(REQUESTS, "state", Value::Null, "is null."),
+		(&receipt, "code", json!([SECRET]), "must be a receipt code."),
+	] {
+		let mut body = routes
+			.iter()
+			.find(|route| route.1 == path)
+			.unwrap()
+			.2
+			.clone();
+		body[field] = value;
+		// Verification requests name the field in a property of its own too.
+		let property = path.starts_with(REQUESTS).then_some(field);
+		let message = refused(path, &body, property).await;
+		let named = message.starts_with(&format!("{field} {rule}"));
+		assert!(named, "{path} {field}: {message}");
+	}
+	let mut body = routes[5].2.clone();
+	body.as_object_mut().unwrap().remove("kind");
+	assert_eq!(
+		refused(REQUESTS, &body, Some("kind")).await,
+		"kind is required."
+	);
+}
+
+#[tokio::test]
+async fn an_id_that_cannot_be_one_is_not_found() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	for (method, path, body) in routes() {
+		for id in ["walk", "%FF"] {
+			if path.contains(NOBODYS) {
+				let path = path.replace(NOBODYS, id);
+				let request = signed(&app, method, &path, &body.to_string());
+				let answer = send(&world, request).await;
+				refusal(answer, StatusCode::NOT_FOUND, "not_found", None).await;
+			}
+		}
+	}
+}
+
+#[tokio::test]
+async fn only_a_body_sent_as_json_redeems_a_code() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let sent_as = |media: &str, body: &Value| {
+		let mut request = signed(&app, "POST", EXCHANGE, &body.to_string());
+		request
+			.headers_mut()
+			.insert("content-type", media.parse().unwrap());
+		send(&world, request)
+	};
+	let body = grant(&world, &owner, &app).await;
+	for media in [
+		"",
+		"json",
+		"text/json",
+		"application/",
+		"application/xml",
+		"application/jsonp",
+		"application/foo/json",
+		"application/foo/bar+json",
+		"application/foo bar+json",
+		"application/json, text/plain",
+	] {
+		let (status, code) = (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+		refusal(sent_as(media, &body).await, status, code, None).await;
+	}
+	// None of them spent it.
+	read(sent_as("application/json", &body).await, StatusCode::OK).await;
+	for media in [
+		"Application/JSON; charset=utf-8",
+		"application/vnd.example.v1+json",
+	] {
+		let body = grant(&world, &owner, &app).await;
+		read(sent_as(media, &body).await, StatusCode::OK).await;
+	}
+}
+
+/// Who holds a code that isn't theirs, or that is spent, learns nothing about it.
+#[tokio::test]
+async fn a_code_that_cannot_be_redeemed_never_says_why() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let person = world.person("reader@example.test").await;
+	let left = world.person("left@example.test").await;
+	let app = register(&world, &owner, "first").await;
+	let other = register(&world, &owner, "second").await;
+	let foreign = grant(&world, &person, &other).await;
+	let gone = grant(&world, &left, &app).await;
+	let info = leptoskit_auth::RequestInfo::default();
+	world.auth.disable(left.account(), &info).await.unwrap();
+	let used = grant(&world, &person, &app).await;
+	read(exchange(&world, &app, &used).await, StatusCode::OK).await;
+	let expired = grant(&world, &owner, &app).await;
+	VerilyAppLinkCodeRow::update()
+		.filter(|row| row.account_id.eq(owner.account()))
+		.set(|row| row.expires_at, Utc::now())
+		.run(&world.db)
+		.await
+		.unwrap();
+	let good = grant(&world, &person, &app).await;
+	let changed = |field: &str, value: &str| {
+		let mut body = good.clone();
+		body[field] = json!(value);
+		body
+	};
+	let mut answers = Vec::new();
+	for body in [
+		changed("code", "wrong"),
+		changed("code", ""),
+		used,
+		expired,
+		foreign,
+		gone,
+		changed("redirectUri", "https://partner.example/elsewhere"),
+		changed("redirectUri", ""),
+	] {
+		let response = exchange(&world, &app, &body).await;
+		let (head, body) = response.into_parts();
+		let bytes = to_bytes(body, 8192).await.unwrap();
+		answers.push((head.status, head.headers, bytes));
+	}
+	assert_eq!(answers[0].0, StatusCode::BAD_REQUEST);
+	assert!(
+		answers.iter().all(|answer| *answer == answers[0]),
+		"{answers:?}"
+	);
+	// None of them used up a code that was good.
+	read(exchange(&world, &app, &good).await, StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn a_fault_of_verilys_own_says_so_and_nothing_else() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "hiker").await;
+	let (busy, failed) = (
+		StatusCode::SERVICE_UNAVAILABLE,
+		StatusCode::INTERNAL_SERVER_ERROR,
+	);
+	let hide = async |table: &str| {
+		let sql = format!("ALTER TABLE {table} RENAME TO private_{table}");
+		world.db.run_script(&sql).await.unwrap();
+	};
+	let mut words = std::collections::BTreeSet::new();
+	// The key still works, and then the request can't be answered.
+	for (table, route) in [
+		("verily_app_link_codes", 4),
+		("verily_app_redirect_uris", 5),
+		("verification_requests", 6),
+		("verily_app_keys", 0),
+	] {
+		hide(table).await;
+		let (method, path, body) = &routes()[route];
+		let request = signed(&app, method, path, &body.to_string());
+		let answer = send(&world, request).await;
+		words.insert(refusal(answer, failed, "internal_error", None).await);
+	}
+	// The listener is gone after this, so a connection is refused at once.
+	let port = {
+		let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		free.local_addr().unwrap().port()
+	};
+	let nowhere = format!("postgres://127.0.0.1:{port}/verily?sslmode=disable");
+	let nowhere = Db::connect(&nowhere).await.unwrap();
+	let mut again = std::collections::BTreeSet::new();
+	for (method, path, body) in routes() {
+		let request = || signed(&app, method, &path, &body.to_string());
+		let answer = send(&world, request()).await;
+		words.insert(refusal(answer, failed, "internal_error", None).await);
+		let server = router(nowhere.clone(), world.backend.clone());
+		let limit = std::time::Duration::from_secs(20);
+		let answer = tokio::time::timeout(limit, server.oneshot(request()))
+			.await
+			.unwrap()
+			.unwrap();
+		again.insert(refusal(answer, busy, "unavailable", None).await);
+	}
+	assert_eq!((words.len(), again.len()), (1, 1), "{words:?} {again:?}");
+	assert!(!words.first().unwrap().contains("private"), "{words:?}");
 }

@@ -215,7 +215,7 @@ mod tests {
 		if let Some(attempt) = attempt {
 			body["attempt"] = json!(attempt);
 		}
-		serde_json::from_value(body).unwrap()
+		crate::partner_http::confirmation::parse(body.to_string().as_bytes()).unwrap()
 	}
 
 	#[test]

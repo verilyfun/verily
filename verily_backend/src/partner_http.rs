@@ -5,13 +5,14 @@
 mod actions;
 mod address;
 pub(crate) mod confirmation;
+mod refusal;
 mod turns;
 mod verification;
 
 pub use address::validate_outbound_url;
 pub(crate) use confirmation::ConfirmationBody;
 use confirmation::fresh_timestamp;
-use confirmation::problem;
+use refusal::Refusal;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,7 +37,6 @@ use leptoskit_axum::axum::body::to_bytes;
 use leptoskit_axum::axum::extract::Path;
 use leptoskit_axum::axum::extract::Query;
 use leptoskit_axum::axum::extract::State;
-use leptoskit_axum::axum::extract::rejection::JsonRejection;
 use leptoskit_axum::axum::http::HeaderMap;
 use leptoskit_axum::axum::http::HeaderValue;
 use leptoskit_axum::axum::http::StatusCode;
@@ -44,6 +44,7 @@ use leptoskit_axum::axum::http::header;
 use leptoskit_axum::axum::middleware;
 use leptoskit_axum::axum::response::IntoResponse;
 use leptoskit_axum::axum::response::Response;
+use leptoskit_axum::axum::routing::any;
 use leptoskit_axum::axum::routing::get;
 use leptoskit_axum::axum::routing::post;
 use leptoskit_db::Connection as _;
@@ -480,8 +481,6 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 		answering: Turns::new(),
 	});
 	Router::new()
-		.route("/api/v1/health", get(healthz))
-		.route("/.well-known/jwks.json", get(jwks))
 		.route("/api/v1/confirmations", post(post_confirmation))
 		.route("/api/v1/actions", get(actions::find).post(actions::create))
 		.route("/api/v1/actions/{action_id}", get(actions::read))
@@ -496,6 +495,13 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 			"/api/v1/verification-requests/{request_id}/receipt",
 			post(verification::receipt),
 		)
+		// Only for the routes above. The rest aren't an App's to call.
+		.method_not_allowed_fallback(wrong_method)
+		// Without these an App that mistypes a path gets the web app's page.
+		.route("/api/v1/", any(unknown_path))
+		.route("/api/v1/{*path}", any(unknown_path))
+		.route("/api/v1/health", get(healthz))
+		.route("/.well-known/jwks.json", get(jwks))
 		.route(
 			"/_verily/local-evidence/{*path}",
 			get(get_local_evidence)
@@ -504,6 +510,23 @@ pub fn router(db: Db, backend: BackendHandle) -> Router {
 				.layer(middleware::map_response(private_evidence_response)),
 		)
 		.with_state(state)
+}
+
+/// The router adds the `Allow` header.
+async fn wrong_method() -> Refusal {
+	Refusal::new(
+		StatusCode::METHOD_NOT_ALLOWED,
+		"method_not_allowed",
+		"This path takes the methods in the Allow header.",
+	)
+}
+
+async fn unknown_path() -> Refusal {
+	Refusal::new(
+		StatusCode::NOT_FOUND,
+		"unknown_path",
+		"The API has no such path.",
+	)
 }
 
 async fn healthz(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
@@ -695,7 +718,7 @@ async fn working_app(
 		.await
 		.map_err(|error| database_status(&error))?
 	{
-		return Err(StatusCode::FORBIDDEN);
+		return Err(StatusCode::UNAUTHORIZED);
 	}
 	Ok(app)
 }
@@ -704,34 +727,27 @@ async fn post_confirmation(
 	State(state): State<Arc<HttpState>>,
 	headers: HeaderMap,
 	body: Body,
-) -> Response {
+) -> Result<Response, Refusal> {
 	let db = state.db.system("settle authenticated partner confirmation");
 	// The slot is spent before the body is read: a delivery the App gets wrong
 	// still counts, and the settlement loop below can never charge a second.
-	let app = match confirmation::consume(&db, &state.charging, &headers).await {
-		Ok(confirmation::Budget::Charged(app)) => app,
-		Ok(confirmation::Budget::Limited(retry_after)) => {
-			return confirmation::rate_limited(retry_after);
+	let app = match confirmation::consume(&db, &state.charging, &headers).await? {
+		confirmation::Budget::Charged(app) => app,
+		confirmation::Budget::Limited(retry_after) => {
+			return Err(confirmation::rate_limited(retry_after));
 		}
-		Err(status) => return status.into_response(),
 	};
-	let Ok(bytes) = to_bytes(body, confirmation::MAX_BODY_BYTES).await else {
-		return confirmation::payload_too_large();
-	};
-	let body = match confirmation::parse(&headers, &bytes) {
-		Ok(body) => body,
-		Err(refusal) => return refusal.response(),
-	};
-	if let Some(error) = body.validation_error(&headers) {
-		return error;
-	}
+	let body = refusal::read_body(body).await?;
+	refusal::check_content_type(&headers)?;
+	let body = confirmation::parse(&body)?;
+	body.validate(&headers)?;
 	in_time(ANSWER_WAIT, |end| {
 		settle_confirmation(state, db, headers, app, body, end)
 	})
 	.await
-	.unwrap_or_else(|_| {
+	.map_err(|_| {
 		tracing::warn!("a confirmation was not settled in time");
-		StatusCode::SERVICE_UNAVAILABLE.into_response()
+		Refusal::unavailable()
 	})
 }
 
@@ -758,7 +774,7 @@ async fn settle_confirmation(
 		let app = match authenticate_app(&tx, &headers).await {
 			Ok(app) => app,
 			Err(StatusCode::SERVICE_UNAVAILABLE) => continue,
-			Err(status) => return status.into_response(),
+			Err(status) => return Refusal::from(status).into_response(),
 		};
 		// Only a decided outcome commits: a confirmation with everything it
 		// settled, or the rejection receipt that answers this event id from
@@ -781,29 +797,61 @@ async fn settle_confirmation(
 			Err(error) => return body.failed(&error),
 		}
 	}
-	StatusCode::SERVICE_UNAVAILABLE.into_response()
+	Refusal::unavailable().into_response()
 }
 
+/// The fields of `POST /api/v1/links/exchange`, as they came.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LinkExchangeFields {
+	code: Option<serde_json::Value>,
+	redirect_uri: Option<serde_json::Value>,
+	#[serde(default, deserialize_with = "refusal::sent")]
+	external_user_id: Option<serde_json::Value>,
+}
+
 struct LinkExchangeBody {
 	code: String,
 	redirect_uri: String,
-	#[serde(default, deserialize_with = "external_id")]
 	external_user_id: Option<String>,
 }
 
-fn external_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
-	let value = String::deserialize(de)?;
-	let id = value.trim();
-	if !(1..=128).contains(&id.chars().count()) || value.chars().any(char::is_control) {
-		return Err(serde::de::Error::custom("invalid externalUserId"));
+impl LinkExchangeBody {
+	/// Reads the form of a request. Whether its code is any good is for
+	/// [`exchange_grant`], and never said here.
+	fn parse(body: &[u8]) -> Result<Self, Refusal> {
+		let fields: LinkExchangeFields =
+			refusal::fields(body, "code, redirectUri, externalUserId")?;
+		Ok(Self {
+			code: refusal::string("code", fields.code, "must be text")?,
+			redirect_uri: refusal::string("redirectUri", fields.redirect_uri, "must be text")?,
+			external_user_id: fields
+				.external_user_id
+				.map(|id| external_id(&id))
+				.transpose()?,
+		})
 	}
-	Ok(Some(id.to_owned()))
 }
 
-fn invalid_grant() -> Response {
-	problem(
+fn external_id(value: &serde_json::Value) -> Result<String, Refusal> {
+	value
+		.as_str()
+		.filter(|value| !value.chars().any(char::is_control))
+		.map(str::trim)
+		.filter(|id| (1..=128).contains(&id.chars().count()))
+		.map(str::to_owned)
+		.ok_or_else(|| {
+			Refusal::wrong(
+				"externalUserId",
+				"must be 1 to 128 characters of text, without control characters",
+			)
+		})
+}
+
+/// One answer for every code that can't be redeemed, so that nobody learns
+/// anything about a code that isn't theirs.
+fn invalid_grant() -> Refusal {
+	Refusal::new(
 		StatusCode::BAD_REQUEST,
 		"invalid_grant",
 		"The code is wrong, used or expired.",
@@ -811,25 +859,14 @@ fn invalid_grant() -> Response {
 }
 
 /// The App whose live key and current clock a request carries, or the answer
-/// that refuses it. A revoked App gets the same answer as a wrong key.
+/// that refuses it.
 fn calling_app(
 	authenticated: Result<VerilyAppRow, StatusCode>,
 	headers: &HeaderMap,
-) -> Result<VerilyAppRow, Box<Response>> {
-	let app = authenticated.map_err(|status| match status {
-		StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => problem(
-			StatusCode::UNAUTHORIZED,
-			"invalid_credentials",
-			"The API key is missing, wrong or revoked.",
-		),
-		status => status.into_response(),
-	})?;
+) -> Result<VerilyAppRow, Refusal> {
+	let app = authenticated?;
 	if !fresh_timestamp(headers) {
-		return Err(Box::new(problem(
-			StatusCode::UNAUTHORIZED,
-			"invalid_timestamp",
-			"Verily-Timestamp must be Unix seconds within 5 minutes of now.",
-		)));
+		return Err(Refusal::invalid_timestamp());
 	}
 	Ok(app)
 }
@@ -837,37 +874,38 @@ fn calling_app(
 async fn post_link_exchange(
 	State(state): State<Arc<HttpState>>,
 	headers: HeaderMap,
-	body: Result<Json<LinkExchangeBody>, JsonRejection>,
-) -> Response {
-	let authenticated = use_key(&state.db, &state.db, &headers).await;
-	let app = match calling_app(authenticated, &headers) {
-		Ok(app) => app,
-		Err(refused) => return *refused,
-	};
-	let Ok(Json(body)) = body else {
-		return invalid_grant();
-	};
+	body: Body,
+) -> Result<Response, Refusal> {
+	// Read before the App is looked at, so a key that is revoked while the body
+	// arrives is refused as one.
+	let body = refusal::read_body(body).await;
+	let app = calling_app(use_key(&state.db, &state.db, &headers).await, &headers)?;
+	refusal::check_content_type(&headers)?;
+	let body = LinkExchangeBody::parse(&body?)?;
 	// Concurrent grants for the same pair must agree even on the first link.
 	for attempt in 0..3 {
 		wait_for_winner(attempt).await;
 		match exchange_grant(&state.db, app.id, &headers, &body).await {
-			Ok(response) => return Json(response).into_response(),
+			Ok(response) => return Ok(Json(response).into_response()),
 			Err(error) if error.is_contended() => {}
-			Err(error) if error.status() < 500 => return invalid_grant(),
-			Err(rpc::Error::Retry(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-			Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+			Err(error) if error.status() < 500 => return Err(invalid_grant()),
+			Err(error) => return Err(Refusal::failed(&error)),
 		}
 	}
-	StatusCode::SERVICE_UNAVAILABLE.into_response()
+	Err(Refusal::unavailable())
 }
 
-/// Begins the transaction that answers an App. An App may try again when the
-/// database can't be reached.
+/// Begins the transaction that answers an App.
 async fn begin(db: &Db) -> rpc::Result<Tx> {
-	db.begin_serializable().await.map_err(|error| match error {
+	db.begin_serializable().await.map_err(database_error)
+}
+
+/// An App may try again when the database can't be reached.
+fn database_error(error: DbError) -> rpc::Error {
+	match error {
 		DbError::Connection(_) if !error.is_contended() => rpc::Error::retry("databaseUnavailable"),
 		error => error.into(),
-	})
+	}
 }
 
 async fn exchange_grant(
