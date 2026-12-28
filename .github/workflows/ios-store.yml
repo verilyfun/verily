@@ -1,0 +1,424 @@
+name: ios-store
+run-name: ios-store ${{ github.event.workflow_run.head_sha || github.sha }}
+
+# Builds and validates the exact Verily iOS source after the existing `release`
+# workflow succeeds for a stable main release tag.
+#
+# Signing only. Never uploads or publishes the signed IPA. The checkout uses
+# the triggering release run's immutable head_sha (or main HEAD for manual
+# dispatch), and every protected path requires an exact stable release tag on
+# origin/main plus a published, non-draft, non-prerelease GitHub release.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify unsigned on macOS without credentials
+        required: true
+        type: boolean
+        default: true
+
+permissions: {}
+
+# Serialize automatic and manual runs so duplicate builds cannot overlap.
+concurrency:
+  group: ios-store-release-${{ github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Verify immutable stable main release source
+    if: >-
+      github.repository == 'verilyfun/verily' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.path == '.github/workflows/release.yml' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == 'verilyfun/verily') ||
+       github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.source.outputs.version }}
+      build_number: ${{ steps.source.outputs.build_number }}
+      app_name: ${{ steps.source.outputs.app_name }}
+      bundle_id: ${{ steps.source.outputs.bundle_id }}
+      is_release: ${{ steps.source.outputs.is_release }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Automatic runs use the triggering release run's immutable head_sha.
+          # Manual runs use github.sha (main HEAD at dispatch); there is no
+          # arbitrary commit input.
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: verify immutable stable main release source inline
+        id: source
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EXPECTED_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          WORKFLOW_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          die() { printf '::error::%s\n' "$*" >&2; exit 1; }
+          note() { printf '::notice::%s\n' "$*"; }
+          emit_skip() {
+            {
+              printf 'sha=%s\n' "$sha"
+              printf 'version=%s\n' ""
+              printf 'build_number=%s\n' ""
+              printf 'app_name=%s\n' ""
+              printf 'bundle_id=%s\n' ""
+              printf 'is_release=false\n'
+            } >> "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
+          }
+          toml_value() {
+            awk -v section="$2" -v key="$3" '
+              {
+                line = $0
+                sub(/[[:space:]]*#.*/, "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                if (line ~ /^\[/) {
+                  in_section = (line == section)
+                  next
+                }
+                if (!in_section) next
+                eq = index(line, "=")
+                if (eq == 0) next
+                name = substr(line, 1, eq - 1)
+                gsub(/[[:space:]]+$/, "", name)
+                if (name != key) next
+                value = substr(line, eq + 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+                if (substr(value, 1, 1) == "\"") {
+                  value = substr(value, 2)
+                  sub(/".*/, "", value)
+                } else if (substr(value, 1, 1) == "\047") {
+                  value = substr(value, 2)
+                  sub(/\047.*/, "", value)
+                }
+                print value
+                found = 1
+                exit
+              }
+              END { if (!found) exit 1 }
+            ' "$1"
+          }
+          sha="$EXPECTED_SHA"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] ||
+            die "expected commit must be a lowercase 40-character SHA"
+          [ -f Cargo.toml ] || die "root Cargo.toml is missing"
+          [ -f leptoskit.toml ] || die "root leptoskit.toml is missing"
+          [ -f build.json ] || die "root build.json is missing"
+          head_sha="$(git rev-parse HEAD)"
+          [ "$head_sha" = "$sha" ] ||
+            die "checked out commit $head_sha does not match expected $sha"
+          [ -z "$(git status --porcelain --untracked-files=no)" ] ||
+            die "working tree has tracked modifications; refusing non-immutable source"
+          git show-ref --verify --quiet refs/remotes/origin/main ||
+            die "origin/main is missing; fetch full history before building or releasing"
+          git merge-base --is-ancestor "$sha" refs/remotes/origin/main ||
+            die "commit $sha is not on origin/main; refusing an unmerged commit"
+
+          metadata="$(bash tool/store/check_release_version.sh --root "$PWD" --format values)" ||
+            die "release version metadata check failed"
+          read -r app_version build_number <<<"$metadata"
+          [ -n "$app_version" ] && [ -n "$build_number" ] ||
+            die "release version metadata is invalid"
+
+          tag_name="v$app_version"
+          tag_commit="$(git rev-parse -q --verify "refs/tags/${tag_name}^{commit}" 2>/dev/null || true)"
+          tag_matches=false
+          if [ -n "$tag_commit" ] && [ "$tag_commit" = "$sha" ]; then
+            tag_matches=true
+          fi
+          if [ "$tag_matches" != true ]; then
+            if [ "$EVENT_NAME" = workflow_run ]; then
+              note "No stable release tag $tag_name points at $sha; skipping automatic iOS build."
+              emit_skip
+              exit 0
+            fi
+            if [ "$DRY_RUN" != true ]; then
+              die "manual signed build requires main HEAD to be the published stable release tag $tag_name"
+            fi
+          fi
+          if [ "$EVENT_NAME" = workflow_run ]; then
+            case "${WORKFLOW_HEAD_BRANCH:-}" in
+            "$tag_name" | "refs/tags/$tag_name") ;;
+            *)
+              note "Release workflow run for ${WORKFLOW_HEAD_BRANCH:-unknown} is not stable tag $tag_name; skipping automatic iOS build."
+              emit_skip
+              exit 0
+              ;;
+            esac
+          fi
+
+          [ -d ios ] || die "ios native host directory is missing"
+          awk '
+            BEGIN { in_app = 0; in_array = 0; found = 0 }
+            {
+              line = $0
+              if (line ~ /^[[:space:]]*\[/) {
+                header = line
+                sub(/^[[:space:]]*\[/, "", header)
+                sub(/\].*$/, "", header)
+                gsub(/[[:space:]\r]/, "", header)
+                in_app = (header == "app")
+                in_array = 0
+                next
+              }
+              if (!in_app) next
+              if (!in_array && line ~ /^[[:space:]]*platforms[[:space:]]*=/) {
+                rest = line
+                sub(/^[^=]*=[[:space:]]*/, "", rest)
+                if (rest ~ /\[/) in_array = 1
+              }
+              if (in_array) {
+                if (index(line, "\"ios\"") > 0) found = 1
+                if (line ~ /\]/) in_array = 0
+              }
+            }
+            END { exit found ? 0 : 1 }
+          ' leptoskit.toml || die "leptoskit.toml [app].platforms must include ios"
+
+          app_name="$(toml_value leptoskit.toml '[app]' name)" ||
+            die "leptoskit.toml is missing [app].name"
+          bundle_id="$(toml_value leptoskit.toml '[native]' package_id)" ||
+            die "leptoskit.toml is missing [native].package_id"
+          [[ "$app_name" =~ ^[A-Za-z0-9._-]+$ ]] ||
+            die "leptoskit.toml [app].name must be a simple non-empty name"
+          [ "$bundle_id" = "fun.verily.app" ] ||
+            die "leptoskit.toml [native].package_id must be fun.verily.app"
+
+          needs_release=false
+          if [ "$EVENT_NAME" = workflow_run ] || [ "$DRY_RUN" != true ]; then
+            needs_release=true
+          fi
+          is_release=false
+          if [ "$tag_matches" = true ] && [ "$needs_release" = true ]; then
+            release_json="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag_name}" 2>/dev/null)" ||
+              die "published GitHub release for $tag_name was not found"
+            if ! printf '%s' "$release_json" | jq -e --arg tag "$tag_name" '
+              .tag_name == $tag and .draft == false and .prerelease == false and (.published_at != null)
+            ' >/dev/null; then
+              die "GitHub release $tag_name must be published, stable and match the release tag"
+            fi
+            is_release=true
+          fi
+
+          {
+            printf 'sha=%s\n' "$sha"
+            printf 'version=%s\n' "$app_version"
+            printf 'build_number=%s\n' "$build_number"
+            printf 'app_name=%s\n' "$app_name"
+            printf 'bundle_id=%s\n' "$bundle_id"
+            printf 'is_release=%s\n' "$is_release"
+          } >> "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
+          printf 'Verified immutable main commit %s (stable version %s, build %s, release tag: %s).\n' \
+            "$sha" "$app_version" "$build_number" "$is_release"
+
+  dry-run:
+    name: Manual credential-free iOS dry run
+    needs: preflight
+    if: >-
+      github.repository == 'verilyfun/verily' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.dry_run == true
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: validate Xcode 26 and iPhoneOS SDK 26
+        shell: bash
+        run: bash tool/store/ios/validate-xcode.sh
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # pinned action
+        with:
+          toolchain: nightly-2026-10-21
+          targets: wasm32-unknown-unknown,aarch64-apple-ios
+
+      - name: install pinned iOS build tools
+        shell: bash
+        run: bash tool/store/ios/install-tools.sh
+
+      - name: build unsigned iOS app and verify bundle
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.preflight.outputs.sha }}
+          EXPECTED_VERSION: ${{ needs.preflight.outputs.version }}
+          EXPECTED_APP_NAME: ${{ needs.preflight.outputs.app_name }}
+          EXPECTED_BUNDLE_ID: ${{ needs.preflight.outputs.bundle_id }}
+          BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          bash tool/store/ios/release.sh dry-run \
+            --sha "$EXPECTED_SHA" \
+            --version "$EXPECTED_VERSION" \
+            --app-name "$EXPECTED_APP_NAME" \
+            --bundle-id "$EXPECTED_BUNDLE_ID" \
+            --build-number "$BUILD_NUMBER"
+
+  signed-build:
+    name: Build and validate signed iOS IPA
+    needs: preflight
+    if: >-
+      github.repository == 'verilyfun/verily' &&
+      github.ref == 'refs/heads/main' &&
+      needs.preflight.outputs.is_release == 'true' &&
+      (github.event_name == 'workflow_run' ||
+       (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))
+    runs-on: macos-15
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    environment:
+      name: ios-store
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Re-verify immutable origin commit, tag and checked-in versions
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WORKFLOW_EVENT: ${{ github.event.workflow_run.event }}
+          WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
+          WORKFLOW_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW_HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          EXPECTED_SHA: ${{ needs.preflight.outputs.sha }}
+          EXPECTED_VERSION: ${{ needs.preflight.outputs.version }}
+          EXPECTED_BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
+          EXPECTED_APP_NAME: ${{ needs.preflight.outputs.app_name }}
+          EXPECTED_BUNDLE_ID: ${{ needs.preflight.outputs.bundle_id }}
+        run: |
+          set -euo pipefail
+          die() { printf 'ios-store guard: %s\n' "$*" >&2; exit 1; }
+          if [ "$EVENT_NAME" = workflow_run ]; then
+            [[ $WORKFLOW_CONCLUSION == success && $WORKFLOW_EVENT == push &&
+              $WORKFLOW_PATH == '.github/workflows/release.yml' &&
+              $WORKFLOW_HEAD_REPOSITORY == verilyfun/verily ]] ||
+              die "signing requires a successful Verily release push workflow_run"
+            case "$WORKFLOW_HEAD_BRANCH" in
+            "v$EXPECTED_VERSION" | "refs/tags/v$EXPECTED_VERSION") ;;
+            *) die "release workflow run is not for release tag v$EXPECTED_VERSION" ;;
+            esac
+          elif [ "$EVENT_NAME" = workflow_dispatch ]; then
+            :
+          else
+            die "unsupported event $EVENT_NAME"
+          fi
+          [[ $EXPECTED_SHA =~ ^[0-9a-f]{40}$ ]] || die "preflight SHA is invalid"
+          [[ $EXPECTED_VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "preflight version is invalid"
+          [[ $EXPECTED_BUILD_NUMBER =~ ^[1-9][0-9]*$ ]] || die "preflight build number is invalid"
+          origin_main="$(git rev-parse --verify "refs/remotes/origin/main^{commit}" 2>/dev/null)" || die "origin/main is missing"
+          [[ $(git rev-parse HEAD) == "$EXPECTED_SHA" ]] || die "checked out commit does not match the verified SHA"
+          [[ -z "$(git status --porcelain)" ]] || die "checkout has working tree changes"
+          git cat-file -e "$EXPECTED_SHA^{commit}" 2>/dev/null || die "verified commit is missing"
+          git merge-base --is-ancestor "$EXPECTED_SHA" "$origin_main" || die "verified commit is not on origin/main"
+          tag_commit="$(git rev-parse --verify "refs/tags/v${EXPECTED_VERSION}^{commit}" 2>/dev/null)" || die "missing release tag v$EXPECTED_VERSION"
+          [[ $tag_commit == "$EXPECTED_SHA" ]] || die "release tag does not point to the verified immutable SHA"
+          bash tool/store/check_release_version.sh --root "$PWD" \
+            --expect-version "$EXPECTED_VERSION" \
+            --expect-build "$EXPECTED_BUILD_NUMBER"
+          toml_value() {
+            awk -v section="$2" -v key="$3" '
+              {
+                line = $0
+                sub(/[[:space:]]*#.*/, "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                if (line ~ /^\[/) {
+                  in_section = (line == section)
+                  next
+                }
+                if (!in_section) next
+                eq = index(line, "=")
+                if (eq == 0) next
+                name = substr(line, 1, eq - 1)
+                gsub(/[[:space:]]+$/, "", name)
+                if (name != key) next
+                value = substr(line, eq + 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+                if (substr(value, 1, 1) == "\"") {
+                  value = substr(value, 2)
+                  sub(/".*/, "", value)
+                } else if (substr(value, 1, 1) == "\047") {
+                  value = substr(value, 2)
+                  sub(/\047.*/, "", value)
+                }
+                print value
+                found = 1
+                exit
+              }
+              END { if (!found) exit 1 }
+            ' "$1"
+          }
+          app_name="$(toml_value leptoskit.toml '[app]' name)" || die "leptoskit.toml is missing [app].name"
+          bundle_id="$(toml_value leptoskit.toml '[native]' package_id)" || die "leptoskit.toml is missing [native].package_id"
+          [[ $app_name == "$EXPECTED_APP_NAME" && $bundle_id == "$EXPECTED_BUNDLE_ID" ]] || die "leptoskit.toml app identity does not match preflight"
+          printf 'Re-verified immutable release commit %s tag v%s build %s before repository scripts.\n' "$EXPECTED_SHA" "$EXPECTED_VERSION" "$EXPECTED_BUILD_NUMBER"
+
+      - name: validate Xcode 26 and iPhoneOS SDK 26
+        shell: bash
+        run: bash tool/store/ios/validate-xcode.sh
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # pinned action
+        with:
+          toolchain: nightly-2026-10-21
+          targets: wasm32-unknown-unknown,aarch64-apple-ios
+
+      - name: install pinned iOS build tools
+        shell: bash
+        run: bash tool/store/ios/install-tools.sh --with-monosecret
+
+      - name: build and validate signed IPA from isolated ios_store profile
+        shell: bash
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          EXPECTED_SHA: ${{ needs.preflight.outputs.sha }}
+          EXPECTED_VERSION: ${{ needs.preflight.outputs.version }}
+          EXPECTED_APP_NAME: ${{ needs.preflight.outputs.app_name }}
+          EXPECTED_BUNDLE_ID: ${{ needs.preflight.outputs.bundle_id }}
+          BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OP_SERVICE_ACCOUNT_TOKEN:-}" ]; then
+            printf '::error::ios-store environment must provide OP_SERVICE_ACCOUNT_TOKEN\n' >&2
+            exit 1
+          fi
+          monosecret --file tool/store/ios/monosecret.toml \
+            --reason "Verily signed iOS IPA build $EXPECTED_VERSION from immutable main commit $EXPECTED_SHA" \
+            run --profile ios_store \
+            --include IOS_TEAM_ID \
+            --include IOS_DISTRIBUTION_CERTIFICATE_P12 \
+            --include IOS_DISTRIBUTION_CERTIFICATE_PASSWORD \
+            --include IOS_PROVISIONING_PROFILE \
+            -- bash tool/store/ios/release.sh signed-build \
+              --sha "$EXPECTED_SHA" \
+              --version "$EXPECTED_VERSION" \
+              --app-name "$EXPECTED_APP_NAME" \
+              --bundle-id "$EXPECTED_BUNDLE_ID" \
+              --build-number "$BUILD_NUMBER"
