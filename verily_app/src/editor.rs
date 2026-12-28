@@ -38,6 +38,7 @@ use leptoskit::prelude::Set;
 use leptoskit::prelude::Show;
 use leptoskit::prelude::View;
 use leptoskit::prelude::remember_keyed;
+use leptoskit::query::MutationScope;
 use leptoskit::query::QueryObserverOptions;
 use leptoskit::query::use_query_with;
 use leptoskit::rpc::FnError;
@@ -61,6 +62,7 @@ use crate::model::ActionDraftSuggestion;
 use crate::model::ActionTemplateItem;
 use crate::model::DraftFunding;
 use crate::model::DraftInput;
+use crate::model::DraftSaved;
 use crate::model::DraftSchedule;
 use crate::model::DraftStatus;
 use crate::model::PhoneMotion;
@@ -174,6 +176,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	let is_new = own.is_none();
 	let is_copy = copy_of.is_some();
 	let new_id = is_new.then(|| status::new_draft_id(&key));
+	let first_save = status::FirstSave::new(&key);
 	let saved_id = remember(&format!("{key}.saved"), move || own);
 	// Once it's saved, a reload and coming back should find this action and not a
 	// blank form. Another form can hold it by now, and then this one stays, with
@@ -271,7 +274,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		let shown = revision.get();
 		let unsaved =
 			shown.is_some() && status.get().is_draft() && !schedule.locked() && !is_saved();
-		if unsaved {
+		if loaded.revision < shown {
+			// It was read before the last save and arrived after it, so it says
+			// nothing new: versions only go up.
+		} else if unsaved {
 			// It's published, or its funding has started: no save can succeed.
 			if !status::can_edit(&loaded) {
 				problems.show(Vec::new());
@@ -560,9 +566,24 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				status::refresh(&args.client);
 			}),
 	);
+	// What the server has from here on, whatever has been typed since.
+	let keep = move |draft: DraftInput, saved: DraftSaved| {
+		revision.set(Some(saved.revision));
+		saved_form.set(Some(draft.clone()));
+		saved_venue.set(
+			draft
+				.proofs
+				.contains(&ProofKind::VenueCode)
+				.then_some(draft.title),
+		);
+		schedule
+			.saved
+			.set(draft.schedule.map(|terms| (draft.reward_amount, terms)));
+		saved_id.set(Some(saved.id));
+	};
 	let save = crate::state::mutation(
 		&format!("{key}.save"),
-		mutation_scope::<SaveAction>()
+		MutationScope::new(move |save| first_save.send(save, keep))
 			.with_on_error(move |args| {
 				match args.error.message() {
 					"revisionConflict" | "rewardTermsLocked" => outdated.set(true),
@@ -571,19 +592,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
-				let draft = args.variables.draft;
-				revision.set(Some(args.data.revision));
-				saved_form.set(Some(draft.clone()));
-				saved_venue.set(
-					draft
-						.proofs
-						.contains(&ProofKind::VenueCode)
-						.then_some(draft.title),
-				);
-				schedule
-					.saved
-					.set(draft.schedule.map(|terms| (draft.reward_amount, terms)));
-				saved_id.set(Some(args.data.id));
+				keep(args.variables.draft, args.data);
 				notice.set_while(l10n.editor_saved(), is_saved);
 				status::refresh(&args.client);
 			}),

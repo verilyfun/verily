@@ -594,7 +594,9 @@ pub async fn pause_action(
 ///
 /// A form without a draft yet sends the id it chose for one as `new_id`. When
 /// the answer to its first save gets lost, it sends that save again, and the id
-/// leads to the draft that is already there.
+/// leads to the draft that is already there. One that says anything else is
+/// refused like any other save: it can be older than what is stored, and only a
+/// revision would tell.
 pub async fn save_action(
 	cx: &rpc::MutationCx,
 	draft: DraftInput,
@@ -623,11 +625,7 @@ pub async fn save_action(
 				revision: action.revision,
 			});
 		}
-		// The form made this version itself, so what changed was typed since.
-		let own_first = new_id.is_some() && stored.status.is_draft() && action.revision == 1;
-		if !own_first {
-			return Err(rpc::Error::conflict("revisionConflict"));
-		}
+		return Err(rpc::Error::conflict("revisionConflict"));
 	}
 	let content = DraftContent::parse(&draft, decimals, &previous)?;
 	if let Some(app) = content

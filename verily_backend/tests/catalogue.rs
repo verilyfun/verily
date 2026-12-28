@@ -1832,12 +1832,16 @@ async fn a_first_save_sent_again_finds_the_draft_it_made() {
 	assert_eq!((saved.id.as_str(), saved.revision), (id.as_str(), 1));
 	assert_eq!(load(&world, &ada, &id).await, kept);
 
-	// The creator can go on typing before they press Save again.
+	// The creator can go on typing before they press Save again. That's an edit
+	// of what is stored, so it has to name the version it replaces.
 	sent.title = "Find the elm".into();
 	sent.place_name = "The old elm".into();
 	sent.reward_amount = "3.5".into();
 	let edited = world.call(&ada.identity, first_save(&sent, &id)).await;
-	let edited = edited.unwrap();
+	assert_conflict(edited, "revisionConflict");
+	assert_eq!(load(&world, &ada, &id).await, kept);
+	(sent.id, sent.revision) = (Some(id.clone()), Some(1));
+	let edited = world.call(&ada.identity, save_draft(sent)).await.unwrap();
 	assert_eq!((edited.id.as_str(), edited.revision), (id.as_str(), 2));
 	let kept = load(&world, &ada, &id).await;
 	assert_eq!(
@@ -1897,6 +1901,30 @@ async fn a_first_save_that_arrives_late_never_overwrites_a_newer_version() {
 	assert_eq!(mine(&world, &ada).await, [id.as_str()]);
 }
 
+/// The creator changed the title while the first save was on its way, and what
+/// they sent after it arrived before it.
+#[tokio::test]
+async fn the_older_of_two_first_saves_never_replaces_the_newer_one() {
+	let world = world().await;
+	let ada = world.person("ada@example.com").await;
+	let id = random_id();
+	let save = async |title: &str| {
+		let sent = first_save(&form(title), &id);
+		world.call(&ada.identity, sent).await
+	};
+	let newer = save("Find the elm").await.unwrap();
+	assert_eq!((newer.id.as_str(), newer.revision), (id.as_str(), 1));
+	let kept = load(&world, &ada, &id).await;
+	assert_conflict(save("Find the oak").await, "revisionConflict");
+	let stored = load(&world, &ada, &id).await;
+	assert_eq!(stored, kept);
+	assert_eq!(
+		(stored.title.as_str(), stored.revision),
+		("Find the elm", Some(1))
+	);
+	assert_eq!(mine(&world, &ada).await, [id.as_str()]);
+}
+
 #[tokio::test]
 async fn a_first_save_cannot_take_an_id_that_is_not_its_own() {
 	let world = world().await;
@@ -1940,13 +1968,18 @@ async fn a_first_save_cannot_take_an_id_that_is_not_its_own() {
 	);
 }
 
-/// Two presses of Save on one new form reach the server at once: both hear
-/// about the same draft, and the form can go on from either answer.
+/// Two first saves of one new form reach the server at once. Both hear about the
+/// same draft when they say the same. Otherwise one is kept whole, and the other
+/// hears that it isn't what is stored.
 async fn two_first_saves_make_one_draft(world: World) {
 	let ada = world.person("ada@example.com").await;
+	let titled = |title: &str| DraftInput {
+		place_name: title.into(),
+		..form(title)
+	};
 	let save = async |title: &str, id: &str| {
-		let sent = first_save(&form(title), id);
-		world.call(&ada.identity, sent).await.unwrap()
+		let sent = first_save(&titled(title), id);
+		world.call(&ada.identity, sent).await
 	};
 	let mut made = Vec::new();
 	for round in 0..8 {
@@ -1954,16 +1987,30 @@ async fn two_first_saves_make_one_draft(world: World) {
 		// Every other time, they typed on between the two.
 		let titles = ["Find the oak", ["Find the oak", "Find the elm"][round % 2]];
 		let (left, right) = tokio::join!(save(titles[0], &id), save(titles[1], &id));
-		assert_eq!(left.id, right.id, "two drafts");
-		assert_eq!(left.id, id);
+		let (kept, winner) = match (left, right) {
+			// The same words are never a conflict.
+			(left, right) if titles[0] == titles[1] => {
+				let (left, right) = (left.unwrap(), right.unwrap());
+				assert_eq!(left, right, "two drafts");
+				(left, titles[0])
+			}
+			(Ok(kept), refused) => {
+				assert_conflict(refused, "revisionConflict");
+				(kept, titles[0])
+			}
+			(refused, Ok(kept)) => {
+				assert_conflict(refused, "revisionConflict");
+				(kept, titles[1])
+			}
+			(left, right) => panic!("both were refused: {left:?}, {right:?}"),
+		};
+		assert_eq!((kept.id.as_str(), kept.revision), (id.as_str(), 1));
 		let stored = load(&world, &ada, &id).await;
-		assert_eq!(stored.revision, Some(left.revision.max(right.revision)));
+		let winner = titled(winner);
 		assert_eq!(
-			left.revision + right.revision,
-			if round % 2 == 0 { 2 } else { 3 }
+			(stored.revision, stored.title, stored.place_name),
+			(Some(1), winner.title, winner.place_name)
 		);
-		let last = titles[usize::from(right.revision > left.revision)];
-		assert_eq!(stored.title, last);
 		made.push(id);
 	}
 	let mut listed = mine(&world, &ada).await;
