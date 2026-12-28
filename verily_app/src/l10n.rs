@@ -1771,9 +1771,9 @@ pub trait Messages: Send + Sync {
 	///
 	/// `Revoke this App`
 	fn apps_revoke_app(&self) -> &'static str;
-	/// Explains revoking an App.
+	/// Explains revoking an App. It counts for its live actions, too, and for people who have started one.
 	///
-	/// `Its keys stop working and people can no longer link their accounts to it. This can't be undone.`
+	/// `Its keys stop working, people can no longer link their accounts to it, and nobody can do the actions it confirms any more. This can't be undone.`
 	fn apps_revoke_app_body(&self) -> &'static str;
 	/// Title of the dialog that confirms revoking an App.
 	///
@@ -8341,7 +8341,7 @@ impl Messages for En {
 		"Revoke this App"
 	}
 	fn apps_revoke_app_body(&self) -> &'static str {
-		"Its keys stop working and people can no longer link their accounts to it. This can't be undone."
+		"Its keys stop working, people can no longer link their accounts to it, and nobody can do the actions it confirms any more. This can't be undone."
 	}
 	fn apps_revoke_app_title(&self, app_name: &str) -> String {
 		format!("Revoke {app_name}?")
