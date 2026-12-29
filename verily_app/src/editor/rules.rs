@@ -266,6 +266,8 @@ fn no_apps(navigation: Navigation) -> Element {
 	let l = use_l10n();
 	View()
 		.class(theme::STACK)
+		.role(Role::Group)
+		.aria_label(l.editor_app_picker_label())
 		.child(chrome::Muted(l.editor_app_none()))
 		.child(View().class(theme::ROW).child(chrome::Quiet(
 			l.hub_apps_open(),

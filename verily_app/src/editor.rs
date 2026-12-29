@@ -175,9 +175,10 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		button: FocusRequest::new(),
 	})
 	.get();
-	// Whether the focus went back to a button because of a failure. The next read
-	// can say that it went through after all, and take that button away.
-	let went_back = remember(&format!("{key}.went_back"), || false);
+	// Whether the focus is on a button that can still go: an answer that's on its
+	// way takes it, or the read after a failure, which can say that it went through
+	// after all.
+	let at_button = remember(&format!("{key}.at_button"), || false);
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
 	let reread = remember(&format!("{key}.reread"), || None::<i64>);
@@ -186,6 +187,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	remember_keyed(&key, || {
 		notice.set(String::new());
 		proofs.settle();
+		at_button.set(false);
 	});
 	// What a template or an AI draft answers, up there where it was asked for. A
 	// draft can take its time, so that waits for a later visit.
@@ -351,15 +353,17 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		&& synced.get() != answered
 	{
 		synced.set(answered);
-		let at_button = went_back.get();
-		went_back.set(false);
 		let shown = revision.get();
+		let is_old = loaded.revision < shown;
+		let was_at_button = at_button.get();
+		let on_its_way = status::is_publishing(&key);
+		at_button.set(was_at_button && (is_old || on_its_way));
 		// A save on its way changes what's stored, not what was typed since.
 		let unsaved = shown.is_some()
 			&& status.get().is_draft()
 			&& !schedule.locked()
 			&& (status::is_saving(&key) || !is_saved());
-		if loaded.revision < shown {
+		if is_old {
 			// It was read before the last save and arrived after it, so it says
 			// nothing new: versions only go up. Whoever opens or copies the draft
 			// next would see it, though, so it's read again. Once, because a
@@ -405,10 +409,12 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			outdated.set(false);
 			let asked = confirming.get();
 			confirming.set(false);
-			if (asked || at_button) && status.get() != loaded.status {
+			if (asked || was_at_button) && status.get() != loaded.status {
 				steps_focus.news.request();
+				at_button.set(false);
 			} else if asked {
 				steps_focus.button.request();
+				at_button.set(on_its_way);
 			}
 			status.set(loaded.status);
 			title.set(loaded.title);
@@ -673,12 +679,20 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		};
 		notice.set_with(text, ways);
 	};
-	// Takes the question away, and says whether it was still there. A read can have
-	// closed it. Its creator may be typing by now, so the focus stays where it is.
+	// Takes the question away, and says whether it was still there.
 	let close_question = move || {
 		let asked = confirming.get();
 		confirming.set(false);
 		asked
+	};
+	// Whether an answer takes what has the focus away. A read can have closed the
+	// question before that. Its creator may be typing by now, and then the focus
+	// stays where it is.
+	let moves_focus = move || {
+		let asked = close_question();
+		let was_at_button = at_button.get();
+		at_button.set(false);
+		asked || was_at_button && (!can_change() || is_saved())
 	};
 	let cancel = move || {
 		if close_question() {
@@ -692,12 +706,12 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				if is_gone() {
 					return;
 				}
-				let asked = close_question();
+				let moves = moves_focus();
 				let sent = schedule.saved.get().map(|(_, terms)| terms);
 				show_error(&args.error, sent.as_ref());
-				if asked && !problems.focus() {
+				if moves && !problems.focus() {
 					steps_focus.button.request();
-					went_back.set(true);
+					at_button.set(true);
 				}
 				status::refresh(&args.client);
 			})
@@ -705,7 +719,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				if is_gone() {
 					return;
 				}
-				let asked = close_question();
+				let moves = moves_focus();
 				let focus = if args.data.is_live() {
 					status.set(DraftStatus::Live);
 					notice.set(String::new());
@@ -714,7 +728,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 					notice.set(l10n.editor_fund_first().to_owned());
 					steps_focus.button
 				};
-				if asked {
+				if moves {
 					focus.request();
 				}
 				status::refresh(&args.client);
@@ -776,10 +790,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				if is_gone() {
 					return;
 				}
-				// Pause is off while it's on its way, so it lost the focus, too.
-				if close_question() || args.variables.paused {
+				if moves_focus() {
 					steps_focus.button.request();
-					went_back.set(true);
+					at_button.set(true);
 				}
 				show_error(&args.error, None);
 				status::refresh(&args.client);
@@ -788,7 +801,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				if is_gone() {
 					return;
 				}
-				if close_question() || args.data.paused {
+				if moves_focus() {
 					steps_focus.news.request();
 				}
 				status.set(if args.data.paused {
@@ -806,6 +819,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		if !publishing()
 			&& let Some(action_id) = saved_id.get()
 		{
+			// Pause itself was pressed. Publish asks first.
+			at_button.set(paused);
 			pause.mutate(PauseAction { action_id, paused });
 		}
 	};
@@ -904,8 +919,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				Err(found) => problems.show(found),
 			}
 		};
-		let publish_off = publishing()
-			|| save.is_pending()
+		let publish_off = save.is_pending()
 			|| pin.locating()
 			|| schedule.pending.get()
 			|| saved_id.get().is_none();
@@ -962,7 +976,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		} else {
 			chrome::Primary(saving, on_save, save_off, 223)
 		};
-		let publisher = if funded {
+		let publisher = if publishing() {
+			chrome::Waiting(going_live, funded)
+		} else if funded {
 			chrome::Primary(going_live, on_publish, publish_off, 225)
 		} else {
 			chrome::Quiet(going_live, on_publish, publish_off, 225)

@@ -918,6 +918,21 @@ mod tests {
 			assert_offers(&screen, Some(LAST_PAYOUT), "emptied");
 			assert_eq!(focus(&screen), asked, "{says}");
 		}
+
+		// That date can be the first problem, which leads there as well. The latest
+		// request counts.
+		let mut screen = Screen::editing(paying(None, SOON));
+		screen.owner.with(|| {
+			let problems = Problems::new("editor.river");
+			problems.refuse(vec![Problem::new(Spot::Ends, Issue::EndsBeforeOpening)]);
+			problems.focus();
+		});
+		screen.ui.pump();
+		let focus = |screen: &Screen| group(screen, ENDS).props.focus_request;
+		let refused = focus(&screen);
+		assert!(refused.is_some());
+		screen.press(STOP);
+		assert!(focus(&screen) > refused);
 	}
 
 	#[test]

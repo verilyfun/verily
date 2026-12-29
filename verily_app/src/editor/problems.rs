@@ -1254,6 +1254,38 @@ pub(super) mod tests {
 		}
 	}
 
+	/// The last App can go while the form is open. The way to register one takes the
+	/// place of the choices then, and their name.
+	#[test]
+	fn a_refused_app_is_pointed_out_without_any_app_to_choose() {
+		let mut draft = action(DraftStatus::Draft);
+		draft.proofs = vec![ProofKind::App];
+		draft.proof_rules = vec![crate::model::ProofRule::new(
+			ProofKind::App,
+			"Proof",
+			"Come along.",
+		)];
+		let mut screen = Screen::editing(draft);
+		screen.owner.with(|| {
+			let mut off = river_club();
+			off.active = false;
+			use_query_client().set_query_data(
+				&query_scope::<ListMyApps>(),
+				ListMyApps {}.into(),
+				vec![off],
+			);
+		});
+		refuse(&mut screen, "appUnavailable", None);
+		screen.owner.with(|| Problems::new("editor.river").focus());
+		screen.ui.pump();
+		let group = Finder::aria_role(Role::Group, "Your App");
+		let group = screen.ui.find(&group).unwrap();
+		assert!(group.props.focus_request.is_some());
+		let says = group.props.aria().description.clone();
+		assert_eq!(says.as_deref(), Some("Choose the App that confirms this."));
+		assert_eq!(screen.buttons(&["Manage Apps"]), [1]);
+	}
+
 	#[test]
 	fn codes_that_name_no_field_stay_by_the_buttons() {
 		for code in [
