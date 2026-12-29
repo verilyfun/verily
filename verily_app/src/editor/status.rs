@@ -138,7 +138,7 @@ impl FirstSave {
 	pub async fn send(
 		self,
 		save: SaveAction,
-		keep: impl Fn(DraftInput, DraftSaved) + Send,
+		keep: impl Fn(DraftInput, DraftSaved) -> bool + Send,
 	) -> Result<DraftSaved, FnError> {
 		// Without an id of its own, the server can't know a first save again.
 		if save.draft.id.is_some() || save.new_id.is_none() {
@@ -157,6 +157,9 @@ impl FirstSave {
 					let new_id = None;
 					return call(SaveAction { draft, new_id }).await;
 				}
+				// It was stored, and changed on another device since. So what the form
+				// says now is no first save any more.
+				Err(error) if error.message() == "revisionConflict" => return Err(error),
 				Err(error) if is_unanswered(&error) => return Err(error),
 				// Nothing was stored. What was wrong with it can be put right by now.
 				Err(_) => {}
@@ -1195,6 +1198,142 @@ pub(super) mod tests {
 		assert_eq!(screen.shows(SAVED), 1);
 	}
 
+	/// A new form that chose the id of the river for its draft.
+	fn river_form() -> Screen {
+		let screen = new_form();
+		screen.owner.with(|| {
+			let id = remember("editor.new.0.new_id", || RwSignal::new(None::<String>));
+			id.get().set(Some("river".into()));
+		});
+		screen
+	}
+
+	/// A version from another device can be on the page before the save that made
+	/// the first one is answered.
+	#[test]
+	fn a_first_save_answered_after_a_newer_version_leaves_that_alone() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let stored = DraftSaved {
+			id: "river".into(),
+			revision: 1,
+		};
+		for (again, answer) in [
+			(false, Ok(stored)),
+			(true, Err(refused("revisionConflict"))),
+		] {
+			let mut screen = river_form();
+			if again {
+				lose_the_answer(&mut screen);
+			}
+			server_answers_late::<SaveAction>(answer);
+			screen.press(SAVE);
+			screen.settle();
+			screen.open_from_list("river", DraftStatus::Draft);
+			screen.answer(elsewhere(DraftStatus::Draft));
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			// The page reads the draft again after every save.
+			screen.answer(elsewhere(DraftStatus::Draft));
+			assert_eq!(screen.title(), "Photograph the river at noon");
+			assert_eq!(
+				[SAVED, NEWER, CHANGED].map(|text| screen.shows(text)),
+				[0, 1, 0]
+			);
+
+			screen.type_title(FILM);
+			save(&mut screen, 3);
+			screen.settle();
+			assert_eq!(saves().last(), Some(&edit(FILM, 2)));
+			assert_eq!(screen.shows(SAVED), 1);
+		}
+	}
+
+	/// Whoever loads the newer version lets go of their own words, also of those
+	/// that are on their way.
+	#[test]
+	fn a_save_answered_late_never_brings_back_what_somebody_let_go_of() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let stored = DraftSaved {
+			id: "river".into(),
+			revision: 2,
+		};
+		let live = DraftInput {
+			revision: Some(3),
+			..elsewhere(DraftStatus::Live)
+		};
+		let title = Finder::aria_role(Role::TextBox, L10n::new(&[]).editor_title_label());
+		for answer in [Ok(stored), Err(refused("revisionConflict"))] {
+			for is_read_first in [true, false] {
+				let mut screen = Screen::editing(action(DraftStatus::Draft));
+				screen.settle();
+				screen.type_title(FILM);
+				server_answers_late::<SaveAction>(answer.clone());
+				screen.press(SAVE);
+				screen.settle();
+				advance(Duration::from_millis(1));
+				screen.answer(live.clone());
+				assert_eq!(screen.shows(CHANGED), 1);
+				screen.press(LOAD);
+				if is_read_first {
+					advance(Duration::from_millis(1));
+					screen.answer(live.clone());
+				}
+				advance(Duration::from_secs(1));
+				screen.ui.pump();
+				if !is_read_first {
+					assert_eq!(screen.ui.find_all(&title).len(), 0);
+					screen.answer(live.clone());
+				}
+				assert_eq!(screen.title(), "Photograph the river at noon");
+				assert_eq!([SAVED, CHANGED].map(|text| screen.shows(text)), [0, 0]);
+				assert_eq!(screen.buttons(&[VIEW, LOAD]), [1, 0]);
+			}
+		}
+	}
+
+	/// What was typed since is no first save then, and no version either. It stays
+	/// until its creator lets it go, wherever they open the draft.
+	#[test]
+	fn what_was_typed_since_stays_after_the_first_save_was_changed_elsewhere() {
+		set_clock(at("2026-12-26T21:00:00+00:00").timestamp_millis());
+		let open = |screen: &mut Screen| {
+			screen.open_from_list("river", DraftStatus::Draft);
+			screen.answer(elsewhere(DraftStatus::Draft));
+		};
+		for (opens_before, opens_after) in [(false, false), (true, false), (false, true)] {
+			let mut screen = river_form();
+			lose_the_answer(&mut screen);
+			screen.type_title(FILM);
+			let before = saves().len();
+			server_answers_late::<SaveAction>(Err(refused("revisionConflict")));
+			screen.press(SAVE);
+			screen.settle();
+			if opens_before {
+				open(&mut screen);
+			}
+			advance(Duration::from_secs(1));
+			screen.ui.pump();
+			if opens_after {
+				open(&mut screen);
+			}
+			assert_eq!(screen.title(), FILM);
+			assert_eq!(screen.shows(CHANGED), 1);
+			assert_eq!(screen.buttons(&[SAVE, PUBLISH, LOAD]), [0, 0, 1]);
+			assert_eq!(saves()[before..], [first(PHOTO)]);
+
+			screen.press(LOAD);
+			assert_eq!(screen.shows("Opening your action…"), 1);
+			advance(Duration::from_millis(1));
+			screen.later(elsewhere(DraftStatus::Draft));
+			assert_eq!(screen.title(), "Photograph the river at noon");
+			assert_eq!(screen.shows(CHANGED), 0);
+			screen.type_title(FILM);
+			save(&mut screen, 3);
+			screen.settle();
+			assert_eq!(saves()[before + 1..], [edit(FILM, 2)]);
+		}
+	}
+
 	#[test]
 	fn a_first_save_that_was_edited_elsewhere_can_load_the_newer_version() {
 		let mut screen = new_form();
@@ -1555,6 +1694,10 @@ pub(super) mod tests {
 		let headings = ["New action", "Edit action"];
 		assert_eq!(headings.map(|text| screen.shows(text)), [0, 1]);
 		assert_eq!(screen.title(), "Film the river");
+		// It's a draft like one from the list, so nothing offers to fill it.
+		let l10n = L10n::new(&[]);
+		let starters = [l10n.editor_prompt_label(), l10n.editor_templates_heading()];
+		assert_eq!(screen.buttons(&starters), [0, 0]);
 	}
 
 	#[test]

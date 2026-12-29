@@ -188,8 +188,14 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		remember_keyed(&key, || status::is_known_saved(&store, &client, &key));
 	}
 	let saved_id = remember(&format!("{key}.saved"), move || own);
-	// What the server has from here on, whatever has been typed since.
+	// What the server has from here on, whatever has been typed since. Says whether
+	// it's any news: when an answer comes late, the form can show a newer version by
+	// then, or be waiting for the one that somebody asked for.
 	let keep = move |draft: DraftInput, saved: DraftSaved| {
+		let is_awaited = saved_id.get().is_some() && revision.get().is_none();
+		if is_awaited || revision.get() > Some(saved.revision) {
+			return false;
+		}
 		revision.set(Some(saved.revision));
 		saved_form.set(Some(draft.clone()));
 		saved_venue.set(
@@ -202,6 +208,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			.saved
 			.set(draft.schedule.map(|terms| (draft.reward_amount, terms)));
 		saved_id.set(Some(saved.id));
+		true
 	};
 	// The app found the draft without that answer. Its first version says what was
 	// sent, so a newer one can replace that, but not what was typed since.
@@ -513,7 +520,8 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	// The first save makes this another page, but nothing on it may move, so this
 	// is settled once a visit. And a question about an AI draft has to be seen,
 	// wherever the draft is opened.
-	let has_starters = remember_keyed(&key, || is_new && !is_copy || is_described()).get();
+	let is_stored = saved_id.get().is_some();
+	let has_starters = remember_keyed(&key, || !(is_stored || is_copy) || is_described()).get();
 	let offers_starters = (has_starters || replacing.is_asking()) && status.get().is_draft();
 	let can_ask_for_draft = move || {
 		let too_short = move || prompt_text.get().trim().chars().count() < 20;
@@ -609,14 +617,19 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		MutationScope::new(move |save| first_save.send(save, keep))
 			.with_on_error(move |args| {
 				match args.error.message() {
+					// The form shows a newer version by now than this save was about. A
+					// first one is about version 1.
+					"revisionConflict"
+						if revision.get() > Some(args.variables.draft.revision.unwrap_or(1)) => {}
 					"revisionConflict" | "rewardTermsLocked" => outdated.set(true),
 					_ => show_error(&args.error, args.variables.draft.schedule.as_ref()),
 				}
 				status::refresh(&args.client);
 			})
 			.with_on_success(move |args| {
-				keep(args.variables.draft, args.data);
-				notice.set_while(l10n.editor_saved(), is_saved);
+				if keep(args.variables.draft, args.data) {
+					notice.set_while(l10n.editor_saved(), is_saved);
+				}
 				status::refresh(&args.client);
 			}),
 	);
