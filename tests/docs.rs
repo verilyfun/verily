@@ -1811,6 +1811,7 @@ fn a_release_cut_ships_the_commit_it_froze() {
 
 	// A stray tag blocks nothing, a newer release does.
 	fixture.git(&["tag", "v9.0.0", &fixture.off_main]);
+	fixture.git(&["tag", "v9.0.1", &base]);
 	assert_eq!(refusal("workflow_dispatch"), None);
 	cut(None, 3, "v1.0.2");
 	assert!(
@@ -1848,6 +1849,7 @@ fn graduating_releases_only_what_main_and_staging_have_seen() {
 		"step publish-release --from-ref HEAD --draft",
 		"cancel-in-progress: false\n      queue: max\n",
 		"[ \"$run\" != \"$before\" ]",
+		"select(.head_branch == env.TAG)",
 	] {
 		assert!(
 			graduate.contains(guard),

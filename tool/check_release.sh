@@ -85,13 +85,13 @@ fi
 git rev-parse --verify --quiet "origin/main^{commit}" >/dev/null || fail "origin/main was not fetched."
 # The commit on main whose code this release ships: the release commit itself,
 # or the one a release cut froze.
-source_of() { bash "$(dirname "${BASH_SOURCE[0]}")/release_source.sh" "$1"; }
+source_of() { bash "$(dirname "${BASH_SOURCE[0]}")/release_source.sh" "$@"; }
 source_commit="$(source_of "$commit")" || fail "release commit $commit doesn't ship the code of a commit on origin/main."
 
 # A newer tag counts only if it is a release too, so a stray one blocks nothing.
 while read -r tag; do
 	[ "$tag" != "$release_tag" ] || break
-	if source_of "$(git rev-parse "refs/tags/$tag^{commit}")" >/dev/null 2>&1; then
+	if source_of "$(git rev-parse "refs/tags/$tag^{commit}")" "$tag" >/dev/null 2>&1; then
 		fail "stale tag $release_tag: newer stable release $tag exists."
 	fi
 done < <(git tag --list 'v*' | grep -E "$stable_regex" | sort -rV)

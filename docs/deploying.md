@@ -59,8 +59,9 @@ release, with the settings in [`monochange.toml`](../monochange.toml). It calls
 this a frozen release cut.
 
 - **The notes** come from the titles of the pull requests merged since the last
-  release: `feat` makes a minor release, `fix`, `perf` and `revert` a patch, and
-  other kinds are left out. To write them yourself, merge
+  release: `feat` makes a minor release, `fix`, `perf` and `revert` a patch. A
+  breaking change of any kind, as in `refactor(api)!:`, makes a minor release.
+  Other kinds are left out. To write them yourself, merge
   [changesets](https://monochange.dev/book/guide/06-release-planning) in
   `.changeset/` before you graduate.
 - **While the version is 0.x**, both kinds raise the last number, as in 0.1.1.

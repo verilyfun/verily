@@ -68,12 +68,12 @@ record() {
 }
 accepts() {
 	local commit="$1" source="$2" what="$3" actual
-	actual="$(bash "$ROOT/tool/release_source.sh" "$commit" 2>&1)" || fail "$what is refused: $actual"
+	actual="$(bash "$ROOT/tool/release_source.sh" "$commit" "${@:4}" 2>&1)" || fail "$what is refused: $actual"
 	[ "$actual" = "$source" ] || fail "$what ships $actual, not $source"
 }
 refuses() {
 	local commit="$1" reason="$2" what="$3" actual
-	! actual="$(bash "$ROOT/tool/release_source.sh" "$commit" 2>&1)" || fail "$what is accepted"
+	! actual="$(bash "$ROOT/tool/release_source.sh" "$commit" "${@:4}" 2>&1)" || fail "$what is accepted"
 	grep -Fq -- "$reason" <<<"$actual" || fail "$what is refused for another reason: $actual"
 }
 
@@ -118,6 +118,9 @@ change "[app].version must change" "a cut without a new version" git checkout --
 change "the build number must grow" "a cut with the old build number" write build.json '{"build": 4}\n'
 change "build.json must hold one build number" "a cut with a build number that isn't one" write build.json '{"build": "5"}\n'
 change "build.json must hold one build number" "a cut with more in build.json" write build.json '{"build": 5, "x": 1}\n'
+change "build.json must hold one build number" "a cut with two build numbers" write build.json '{"build": 5}\n{"build": 5, "x": 1}\n'
+change "build.json must hold one build number" "a cut with two build numbers, the good one last" write build.json '{"build": 5, "x": 1}\n{"build": 5}\n'
+change "doesn't describe a cut" "a cut with two records in one file" append .monochange/releases/abc/release.json "{\"version\":\"1.0.1\",\"cut_base_commit\":\"$BASE\"}\\n"
 change "doesn't describe a cut" "a cut that names another commit" record "$MAIN"
 change "doesn't describe a cut" "a release that was brought back to main" \
 	write .monochange/releases/abc/release.json "{\"version\":\"1.0.1\",\"cut_base_commit\":\"$BASE\",\"synced_from_commit\":\"$CUT\"}\\n"
@@ -138,7 +141,17 @@ git checkout --quiet --force --detach "$CUT"
 printf 'fn main() { stray() }\n' >src/main.rs
 git tag v1.0.9 "$(commit_all 'stray')"
 accepts "$CUT" "$BASE" "a cut while a stray tag has its build number"
-git tag --delete v1.0.9 >/dev/null
+git checkout --quiet --force --detach "$MAIN"
+printf '{\n  "build": 5\n}\n' >build.json
+SYNCED="$(commit_all 'chore: raise the build number')"
+git update-ref refs/remotes/origin/main "$SYNCED"
+git tag v1.0.8 "$SYNCED"
+accepts "$CUT" "$BASE" "a cut while a stray tag on main has its build number"
+refuses "$CUT" "its version is 1.0.1, not that of v1.0.2" "a cut under another tag" v1.0.2
+accepts "$CUT" "$BASE" "a cut under its own tag" v1.0.1
+refuses "$SYNCED" "is no release: its version is 1.0.0, not that of v1.0.8" "a commit of main under a stray tag" v1.0.8
+git update-ref refs/remotes/origin/main "$MAIN"
+git tag --delete v1.0.8 v1.0.9 >/dev/null
 
 # --- Which commit is released --------------------------------------------
 # Runs the workflow's own step, with a GitHub that knows only STAGED.
@@ -186,6 +199,7 @@ git init --quiet --initial-branch=main "$REPO"
 cd "$REPO"
 ! output="$(bash "$ROOT/tool/write_release_notes.sh" 2>&1)" || fail "notes are written without knowing main"
 grep -Fq "origin/main was not fetched" <<<"$output" || fail "unexpected: $output"
+printf '[app]\nversion = "1.0.0"\n' >leptoskit.toml
 on_main 'feat: start'
 bash "$ROOT/tool/write_release_notes.sh" >/dev/null
 [ "$(cat .changeset/*.md)" = "$(printf -- '---\nverily: minor\n---\n\n# The first release')" ] ||
@@ -202,6 +216,7 @@ on_main 'feat(create): say what is next (#2)'
 on_main 'fix: keep the name (#3)'
 on_main 'refactor(api)!: drop the old address (#4)'
 git tag v9.9.9 "$(git commit-tree -p HEAD -m 'stray' 'HEAD^{tree}')"
+git tag v9.9.8 HEAD
 grep -Fq "Wrote 3 changesets for the changes since v1.0.0" <<<"$(bash "$ROOT/tool/write_release_notes.sh")" || fail "every change needs a changeset"
 written="$(cat .changeset/*.md)"
 for expected in '# Say what is next (#2)' '# Keep the name (#3)' '# Drop the old address (#4)'; do

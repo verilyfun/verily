@@ -10,7 +10,10 @@
 #
 # Run the copy from `main`, never the one in the release being checked.
 #
-# Usage: release_source.sh <commit>
+# Usage: release_source.sh <commit> [<tag>]
+#
+# With a tag, the commit must also have the version that the tag names. Without
+# that, any `v9.0.0` on a commit of `main` would pass for a release.
 #
 # Needs the full history, with `main` fetched as `origin/main`.
 set -euo pipefail
@@ -22,8 +25,8 @@ fail() {
 	exit 1
 }
 
-if [ "$#" -ne 1 ]; then
-	echo "usage: $0 <commit>" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+	echo "usage: $0 <commit> [<tag>]" >&2
 	exit 64
 fi
 
@@ -31,14 +34,19 @@ main="$(git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}")" || 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+base=""
+refuse() {
+	[ -n "$base" ] || fail "commit $commit is no release: $1"
+	fail "commit $commit is not on origin/main and is not a release cut of $base: $1"
+}
 show() { git show "$1:$2" 2>/dev/null || refuse "$2 can't be read."; }
 app_version() {
 	show "$1" leptoskit.toml | sed -n '/^\[app\]/,/^\[/s/^version = "\([0-9][0-9.]*\)"$/\1/p'
 }
 build_number() {
-	show "$1" build.json | jq -er '
-		if keys == ["build"] and (.build | type == "number" and . > 0 and floor == .)
-		then .build else error("not a build number") end
+	show "$1" build.json | jq -ser '
+		if length == 1 and (.[0] | keys == ["build"] and (.build | type == "number" and . > 0 and floor == .))
+		then .[0].build else error("not a build number") end
 	' 2>/dev/null || refuse "build.json must hold one build number."
 }
 # Prints a file of the base with the release's version in the one place that
@@ -52,9 +60,14 @@ with_new_version() {
 	'
 }
 
-# Runs in a subshell of its own, so `commit` and `base` name what it looks at.
+# Call it as `$(set -e; source_of …)`: a subshell of its own, which stops at the
+# first failure. Bash switches that off inside `$(…)`, and inside an `if`.
 source_of() {
 	commit="$(git rev-parse --verify --quiet "$1^{commit}")" || fail "commit $1 is not present."
+	if [ -n "${2:-}" ]; then
+		to="$(app_version "$commit")"
+		[ "v$to" = "$2" ] || refuse "its version is ${to:-<unset>}, not that of $2."
+	fi
 	if git merge-base --is-ancestor "$commit" "$main"; then
 		echo "$commit"
 		return
@@ -62,9 +75,6 @@ source_of() {
 
 	base="$(git merge-base "$commit" "$main")" ||
 		fail "commit $commit is not on origin/main and shares no history with it."
-	refuse() {
-		fail "commit $commit is not on origin/main and is not a release cut of $base: $1"
-	}
 
 	record=""
 	git diff-tree -r -z --no-renames "$base" "$commit" >"$tmp/changes" || refuse "its changes can't be read."
@@ -101,16 +111,17 @@ source_of() {
 	to_build="$(build_number "$commit")"
 	[ "$to_build" -gt "$from_build" ] || refuse "the build number must grow (it goes from $from_build to $to_build)."
 
-	show "$commit" "$record" | jq -e --arg base "$base" --arg version "$to" '
-		.cut_base_commit == $base
-		and .version == $version
-		and (has("synced_from_commit") | not)
+	show "$commit" "$record" | jq -se --arg base "$base" --arg version "$to" '
+		length == 1 and (.[0]
+			| .cut_base_commit == $base
+			and .version == $version
+			and (has("synced_from_commit") | not))
 	' >/dev/null 2>&1 || refuse "$record doesn't describe a cut of $to from that commit."
 
 	echo "$base"
 }
 
-source_commit="$(source_of "$1")"
+source_commit="$(set -e; source_of "$@")"
 commit="$(git rev-parse --verify "$1^{commit}")"
 if [ "$source_commit" != "$commit" ]; then
 	# The app stores refuse a build number they already have, and `main` can be
@@ -123,9 +134,8 @@ if [ "$source_commit" != "$commit" ]; then
 		tagged="$(git rev-parse "refs/tags/$tag^{commit}" 2>/dev/null)" || continue
 		[ "$tagged" != "$commit" ] || continue
 		[ "$(git show "$tagged:build.json" 2>/dev/null | jq -r .build 2>/dev/null || true)" = "$build" ] || continue
-		# Not in an `if`, which would switch `set -e` off inside.
 		set +e
-		(set -e; source_of "$tagged") >/dev/null 2>&1
+		(set -e; source_of "$tagged" "$tag") >/dev/null 2>&1
 		released=$?
 		set -e
 		[ "$released" -ne 0 ] ||
