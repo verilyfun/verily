@@ -1006,7 +1006,9 @@ fn deploy_workflow_runs_on_main_with_release_evidence_and_trusted_validation() {
 		"show-ref --verify",
 		"merge-base --is-ancestor",
 		"origin/main",
-		"sort -V",
+		"release_source.sh",
+		"sort -rV",
+		"commits/$source_commit/statuses",
 		"git show \"$commit:leptoskit.toml\"",
 		"releases/tags/",
 		"releases/latest",
@@ -1059,6 +1061,12 @@ fn deploy_workflow_runs_on_main_with_release_evidence_and_trusted_validation() {
 			&& release_checkout < final_recheck
 			&& final_recheck < secret_at,
 		"deploy.yml must run trusted main validation before release checkout and secrets only after final recheck"
+	);
+	assert!(
+		deploy.contains(
+			"install -m 0755 tool/check_release.sh tool/release_source.sh \"$RUNNER_TEMP/\""
+		),
+		"the final recheck must use main's copy of both release scripts"
 	);
 	assert!(
 		deploy.contains("bash \"$RUNNER_TEMP/check_release.sh\" --expect-head --dedupe")
@@ -1268,6 +1276,7 @@ case "$path" in
 	*/releases/tags/* | */releases/latest) file=release ;;
 	*/workflows/ci.yml/runs) file=ci ;;
 	*/workflows/release.yml/runs) file=release_runs ;;
+	*/statuses) file="statuses_$(basename "${path%/statuses}")" ;;
 	*/workflows/deploy.yml/runs) file=deploy_runs ;;
 	*/actions/runs/*/jobs)
 		[ "$all_attempts" = true ]
@@ -1278,6 +1287,8 @@ case "$path" in
 esac
 cat "$FAKE_GH_DIR/$file.json"
 "#;
+
+const STAGING_RAN: &str = r#"[{"context":"staging","state":"success"}]"#;
 
 /// A throwaway repository holding one stable release on `main`, plus a commit
 /// that never reached `main`.
@@ -1365,6 +1376,8 @@ impl ReleaseFixture {
 			),
 		);
 
+		fixture.write(&format!("statuses_{commit}.json"), STAGING_RAN);
+
 		let gh = fixture.dir.join("bin/gh");
 		fixture.write("bin/gh", FAKE_GH);
 		let status = Command::new("chmod")
@@ -1399,10 +1412,33 @@ impl ReleaseFixture {
 	/// Runs `--dedupe` as run 2 of the deploy workflow and returns whether it
 	/// would deploy.
 	fn deploys(&self, event: &str) -> bool {
+		let output = self.check(event, RELEASE_TAG, &self.commit);
+		assert!(
+			output.status.success(),
+			"tool/check_release.sh failed: {}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		let written = fs::read_to_string(self.dir.join("github_output"))
+			.expect("failed to read GITHUB_OUTPUT");
+		match written.lines().find(|line| line.starts_with("deploy=")) {
+			Some("deploy=true") => true,
+			Some("deploy=false") => false,
+			other => panic!("unexpected deploy output {other:?}"),
+		}
+	}
+
+	/// Why the release is refused, or `None` when it may deploy.
+	fn refusal(&self, event: &str, tag: &str, commit: &str) -> Option<String> {
+		let output = self.check(event, tag, commit);
+		(!output.status.success())
+			.then(|| String::from_utf8_lossy(&output.stderr).trim().to_owned())
+	}
+
+	fn check(&self, event: &str, tag: &str, commit: &str) -> std::process::Output {
 		let output_file = self.dir.join("github_output");
 		let _ = fs::remove_file(&output_file);
 		let path = std::env::var("PATH").unwrap_or_default();
-		let output = isolated_command("bash", &self.dir.join("repo"))
+		isolated_command("bash", &self.dir.join("repo"))
 			.arg(repo_root().join("tool/check_release.sh"))
 			.arg("--dedupe")
 			.env("PATH", format!("{}:{path}", self.dir.join("bin").display()))
@@ -1419,23 +1455,12 @@ impl ReleaseFixture {
 			.env("RUN_PATH", ".github/workflows/release.yml")
 			.env("RUN_HEAD_REPOSITORY", REPOSITORY)
 			.env("RUN_HEAD_FORK", "false")
-			.env("RUN_HEAD_SHA", &self.commit)
-			.env("RUN_HEAD_BRANCH", RELEASE_TAG)
-			.env("DISPATCH_TAG", RELEASE_TAG)
-			.env("DISPATCH_SHA", &self.commit)
+			.env("RUN_HEAD_SHA", commit)
+			.env("RUN_HEAD_BRANCH", tag)
+			.env("DISPATCH_TAG", tag)
+			.env("DISPATCH_SHA", commit)
 			.output()
-			.expect("failed to run tool/check_release.sh");
-		assert!(
-			output.status.success(),
-			"tool/check_release.sh failed: {}",
-			String::from_utf8_lossy(&output.stderr)
-		);
-		let written = fs::read_to_string(output_file).expect("failed to read GITHUB_OUTPUT");
-		match written.lines().find(|line| line.starts_with("deploy=")) {
-			Some("deploy=true") => true,
-			Some("deploy=false") => false,
-			other => panic!("unexpected deploy output {other:?}"),
-		}
+			.expect("failed to run tool/check_release.sh")
 	}
 }
 
@@ -1662,4 +1687,178 @@ fn deploy_dedupe_counts_only_a_successful_deploy_step_from_main() {
 		fixture.write("deploy_runs.json", &runs_json(&run));
 		assert!(fixture.deploys("workflow_run"), "{case} must not suppress");
 	}
+}
+
+/// The answers GitHub gives about a release `tag` at `commit`.
+fn write_release(fixture: &ReleaseFixture, tag: &str, commit: &str, release_event: &str) {
+	fixture.write(
+		"release.json",
+		&format!(
+			r#"{{"tag_name":"{tag}","draft":false,"prerelease":false,"published_at":"2026-01-02T00:00:00Z"}}"#
+		),
+	);
+	fixture.write(
+		"release_runs.json",
+		&format!(
+			r#"{{"workflow_runs":[{{"head_sha":"{commit}","head_branch":"{tag}","event":"{release_event}","path":".github/workflows/release.yml","status":"completed","conclusion":"success"}}]}}"#
+		),
+	);
+}
+
+#[test]
+fn only_code_that_staging_ran_is_released() {
+	let fixture = ReleaseFixture::new("staging");
+	fixture.write("deploy_runs.json", r#"{"workflow_runs":[]}"#);
+	let statuses = format!("statuses_{}.json", fixture.commit);
+
+	assert!(fixture.deploys("workflow_run"));
+	for (case, answer) in [
+		("never deployed", "[]"),
+		(
+			"another check passed",
+			r#"[{"context":"lint","state":"success"}]"#,
+		),
+		(
+			"the newest answer counts",
+			r#"[{"context":"staging","state":"failure"},{"context":"staging","state":"success"}]"#,
+		),
+	] {
+		fixture.write(&statuses, answer);
+		let refusal = fixture
+			.refusal("workflow_run", RELEASE_TAG, &fixture.commit)
+			.unwrap_or_else(|| panic!("{case}: released without staging"));
+		assert!(refusal.contains("staging never ran"), "{case}: {refusal}");
+	}
+}
+
+#[test]
+fn a_release_cut_ships_the_commit_it_froze() {
+	let fixture = ReleaseFixture::new("cut");
+	fixture.write("deploy_runs.json", r#"{"workflow_runs":[]}"#);
+	let manifest = |version: &str| format!("[package]\nversion = \"{version}\"\n");
+	let settings = fs::read_to_string(fixture.dir.join("repo/leptoskit.toml"))
+		.expect("failed to read the fixture settings");
+
+	// The commit to release, and one that landed after it.
+	fixture.write("repo/Cargo.toml", &manifest("1.0.0"));
+	fixture.write("repo/Cargo.lock", &manifest("1.0.0"));
+	fixture.write("repo/build.json", "{\"build\": 1}\n");
+	fixture.git(&["add", "."]);
+	fixture.git(&["commit", "--quiet", "-m", "feat: ready"]);
+	let base = fixture.git(&["rev-parse", "HEAD"]);
+	fixture.write("repo/later.txt", "later\n");
+	fixture.git(&["add", "."]);
+	fixture.git(&["commit", "--quiet", "-m", "feat: later"]);
+	fixture.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+	let cut = |code: Option<&str>, build: u32, tag: &str| {
+		let version = &tag[1..];
+		fixture.git(&["checkout", "--quiet", "--detach", &base]);
+		fixture.write("repo/Cargo.toml", &manifest(version));
+		fixture.write("repo/Cargo.lock", &manifest(version));
+		fixture.write(
+			"repo/leptoskit.toml",
+			&settings.replace("version = \"1.0.0\"", &format!("version = \"{version}\"")),
+		);
+		fixture.write("repo/build.json", &format!("{{\"build\": {build}}}\n"));
+		fixture.write(
+			"repo/.monochange/releases/abc/release.json",
+			&format!(r#"{{"version":"{version}","cut_base_commit":"{base}"}}"#),
+		);
+		if let Some(code) = code {
+			fixture.write("repo/code.txt", code);
+		}
+		fixture.git(&["add", "."]);
+		fixture.git(&["commit", "--quiet", "-m", "release"]);
+		fixture.git(&["tag", tag]);
+		fixture.git(&["rev-parse", "HEAD"])
+	};
+	let ci = |commit: &str| {
+		format!(
+			r#"{{"workflow_runs":[{{"head_sha":"{commit}","head_branch":"main","event":"push","status":"completed","conclusion":"success","created_at":"2026-01-02T00:00:00Z"}}]}}"#
+		)
+	};
+
+	let release = cut(None, 2, "v1.0.1");
+	write_release(&fixture, "v1.0.1", &release, "workflow_dispatch");
+	let refusal = |event| fixture.refusal(event, "v1.0.1", &release);
+
+	// The checks and staging answer for the frozen commit, not for the cut.
+	fixture.write("ci.json", &ci(&release));
+	fixture.write(&format!("statuses_{base}.json"), STAGING_RAN);
+	assert!(
+		refusal("workflow_dispatch").is_some_and(|why| why.contains("no push run on main")),
+		"checks of the cut itself say nothing about main"
+	);
+	fixture.write("ci.json", &ci(&base));
+	fixture.write(&format!("statuses_{base}.json"), "[]");
+	assert!(
+		refusal("workflow_dispatch").is_some_and(|why| why.contains("staging never ran")),
+		"a cut of a commit that staging never ran must not deploy"
+	);
+	fixture.write(&format!("statuses_{base}.json"), STAGING_RAN);
+	assert_eq!(refusal("workflow_dispatch"), None);
+
+	// A stray tag blocks nothing, a newer release does.
+	fixture.git(&["tag", "v9.0.0", &fixture.off_main]);
+	assert_eq!(refusal("workflow_dispatch"), None);
+	cut(None, 3, "v1.0.2");
+	assert!(
+		refusal("workflow_dispatch").is_some_and(|why| why.contains("newer stable release v1.0.2")),
+		"a newer release cut must stop an older one"
+	);
+
+	// A cut that brings code of its own is no release.
+	let other = cut(Some("not on main\n"), 4, "v1.0.3");
+	write_release(&fixture, "v1.0.3", &other, "workflow_dispatch");
+	assert!(
+		fixture
+			.refusal("workflow_dispatch", "v1.0.3", &other)
+			.is_some_and(|why| why.contains("it changes code.txt")),
+		"code that isn't on main must not deploy"
+	);
+}
+
+#[test]
+fn graduating_releases_only_what_main_and_staging_have_seen() {
+	let root = repo_root();
+	let read = |path: &str| {
+		fs::read_to_string(root.join(path)).unwrap_or_else(|_| panic!("failed to read {path}"))
+	};
+	let graduate = read(".github/workflows/graduate.yml");
+	let staging = read(".github/workflows/deploy-staging.yml");
+	let monochange = read("monochange.toml");
+
+	for guard in [
+		"github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'",
+		"git merge-base --is-ancestor \"$commit\" origin/main",
+		"select(.context == \"staging\")",
+		"git show origin/main:tool/release_source.sh",
+		"needs: check",
+		"step publish-release --from-ref HEAD --draft",
+	] {
+		assert!(
+			graduate.contains(guard),
+			"graduate.yml must keep its guard {guard}"
+		);
+	}
+	assert!(
+		!graduate.contains("secrets.") && !graduate.contains("environment:"),
+		"graduating must not reach the cloud: publishing the release deploys it"
+	);
+	assert!(
+		staging.contains("needs: staging\n")
+			&& staging.contains("-f state=success -f context=staging"),
+		"deploy-staging.yml must mark the commits that staging ran"
+	);
+	assert_eq!(
+		extract_toml_string(&monochange, "source.pull_requests", "strategy").as_deref(),
+		Some("cut"),
+		"a release must freeze its commit while main moves on"
+	);
+	assert_eq!(
+		extract_toml_string(&monochange, "source.pull_requests.cut", "trigger").as_deref(),
+		Some("manual"),
+		"only a person starts a release"
+	);
 }

@@ -1,0 +1,221 @@
+# Turns a commit that staging ran into a release for production.
+#
+#   1. Run this workflow. It freezes the commit on a `release/` branch and opens
+#      a pull request into that branch with the version and the notes.
+#   2. Merge the pull request. The release is tagged, the release workflow
+#      builds it, and a draft release appears on GitHub.
+#   3. Publish the draft. deploy.yml ships it to production.
+#
+# Merges to `main` go on in the meantime, and none of them slips into the
+# release. A second pull request brings the new version back to `main`.
+#
+# monochange does the work, with the settings in monochange.toml. Its GitHub App
+# writes the release commits and pull requests, so they are signed and their
+# checks run. See docs/deploying.md.
+name: graduate
+
+run-name: ${{ github.event_name == 'workflow_dispatch' && 'graduate staging' || github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Commit of main to release. Leave empty for the newest one staging ran"
+        type: string
+        default: ""
+      refresh:
+        description: "Replace the open release pull request"
+        type: boolean
+        default: false
+  pull_request:
+    branches: ["release/**"]
+  push:
+    branches: ["release/**"]
+
+permissions: {}
+
+env:
+  MONOCHANGE_VERSION: "0.27.1"
+  MONOCHANGE_RELEASE_BACKEND: hosted
+
+jobs:
+  cut:
+    name: open the release
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency: &one-release
+      group: graduate
+      cancel-in-progress: false
+    permissions:
+      # Uploads the release files. The monochange app writes the commit, and
+      # this run proves its repository with an OIDC token.
+      contents: write
+      id-token: write
+      pull-requests: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Find the commit that staging ran
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          ran() {
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$1/statuses?per_page=100" \
+              --jq '[.[] | select(.context == "staging")][0].state // ""')" = success ]
+          }
+          if [ -n "$COMMIT" ]; then
+            commit="$(git rev-parse --verify --quiet --end-of-options "$COMMIT^{commit}")" &&
+              git merge-base --is-ancestor "$commit" origin/main || {
+              echo "::error::$COMMIT is not a commit of main."
+              exit 1
+            }
+            ran "$commit" || { echo "::error::staging never ran $commit, so it can't be released."; exit 1; }
+          else
+            commit=""
+            for candidate in $(git rev-list --first-parent --max-count=50 origin/main); do
+              if ran "$candidate"; then commit="$candidate"; break; fi
+            done
+            [ -n "$commit" ] || { echo "::error::staging ran none of the last 50 commits of main."; exit 1; }
+          fi
+          git checkout --quiet --detach "$commit"
+          git log -1 --format='Releasing %h, %s' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Write the notes
+        run: tool/write_release_notes.sh
+
+      - name: Install monochange
+        run: npm install --global "@monochange/cli@$MONOCHANGE_VERSION"
+
+      - name: Open the release pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          REFRESH: ${{ inputs.refresh && 'true' || '' }}
+        run: monochange run graduate --from "$(git rev-parse HEAD)" ${REFRESH:+--refresh}
+
+  # Reports on the release pull request, and runs again on what was merged.
+  check:
+    name: only the version changed
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && !github.event.created && !github.event.deleted)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Compare the release with main
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The copy on main, not the one in the release it checks.
+          git show origin/main:tool/release_source.sh > "$RUNNER_TEMP/release_source.sh"
+          source="$(bash "$RUNNER_TEMP/release_source.sh" HEAD)"
+          if [ "$source" = "$(git rev-parse HEAD)" ]; then
+            echo "The release branch moved to another commit of main. Nothing was released."
+            exit 0
+          fi
+          tool/store/check_release_version.sh
+          version="$(sed -n '/^\[app\]/,/^\[/s/^version = "\(.*\)"$/\1/p' leptoskit.toml)"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "v$version ships the code of $source." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: tag and draft
+    needs: check
+    if: github.event_name == 'push' && needs.check.outputs.tag
+    runs-on: ubuntu-24.04
+    # Waits for the release workflow, which builds the apps.
+    timeout-minutes: 180
+    concurrency: *one-release
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check.outputs.tag }}
+      GIT_AUTHOR_NAME: "github-actions[bot]"
+      GIT_AUTHOR_EMAIL: "41898283+github-actions[bot]@users.noreply.github.com"
+      GIT_COMMITTER_NAME: "github-actions[bot]"
+      GIT_COMMITTER_EMAIL: "41898283+github-actions[bot]@users.noreply.github.com"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          # Pushes the tag.
+          persist-credentials: true
+
+      - name: Install monochange
+        run: npm install --global "@monochange/cli@$MONOCHANGE_VERSION"
+
+      - name: Tag the release
+        run: monochange step tag-release --from HEAD
+
+      # A tag pushed with the workflow token starts no workflow.
+      - name: Run the release workflow on the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+          run=""
+          for _ in $(seq 30); do
+            sleep 5
+            run="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&per_page=1" \
+              --jq '.workflow_runs[0].id // empty')"
+            [ -z "$run" ] || break
+          done
+          [ -n "$run" ] || { echo "::error::the release workflow didn't start on $TAG."; exit 1; }
+          gh run watch "$run" --repo "$GITHUB_REPOSITORY" --interval 30 --exit-status
+
+      - name: Draft the GitHub release
+        run: monochange step publish-release --from-ref HEAD --draft
+
+      - name: Say what is next
+        run: |
+          echo "[$TAG]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases) is ready as a draft. Publish it to deploy it to production." >> "$GITHUB_STEP_SUMMARY"
+
+  sync:
+    name: bring the version back to main
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Install monochange
+        run: npm install --global "@monochange/cli@$MONOCHANGE_VERSION"
+
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: monochange step open-sync-request

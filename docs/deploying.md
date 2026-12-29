@@ -2,10 +2,15 @@
 
 Verily runs on [LeptosKit Cloud](https://leptoskit.dev/guide/41-leptoskit-cloud.html)
 as the project `verily`. The tip of `main` is deployed to the `staging`
-environment once its checks have passed. A published stable `vX.Y.Z` GitHub release whose tag points at an
-exact commit on `main` is deployed to the `production` environment through the
-project's pinned LeptosKit CLI. Store uploads stay on the separate
+environment once its checks have passed. When you're happy with what staging
+runs, you graduate that commit: it becomes a release, and publishing the release
+deploys it to the `production` environment. Store uploads stay on the separate
 [release workflow](../.github/workflows/release.yml) and its policy.
+
+| What                      | Goes to    | How                                                                                                |
+| ------------------------- | ---------- | -------------------------------------------------------------------------------------------------- |
+| Every merge to `main`     | staging    | by itself, once `ci` has passed                                                                    |
+| A commit that staging ran | production | [graduate](#graduate-a-commit-to-production) it, merge the release pull request, publish the draft |
 
 ## What a merge does
 
@@ -17,6 +22,8 @@ project's pinned LeptosKit CLI. Store uploads stay on the separate
    again once they do.
 3. The cloud builds the [`Dockerfile`](../Dockerfile), starts the new version
    beside the old one, and moves traffic once `/readyz` answers.
+4. The workflow gives the commit the status `staging`. Only a commit with that
+   status can be released.
 
 A deployment that fails to build or start leaves the version before it
 serving, and the workflow run turns red. The cloud builds one image at a time.
@@ -29,18 +36,64 @@ refuses a commit whose checks haven't passed. Running `ci` by hand on `main`
 cancels the merge's own run, and only that one counts here. Rerun it from the
 Actions tab, and staging follows when it passes.
 
-Try a release on staging before you publish it. Both environments run the same
-image and settings, each with its own secrets, database and bucket.
+Both environments run the same image and settings, each with its own secrets,
+database and bucket.
+
+## Graduate a commit to production
+
+1. Run the [graduate workflow](../.github/workflows/graduate.yml) from the
+   repository's Actions tab, on `main`. It takes the newest commit that staging
+   ran, or the one you name.
+2. Merge the release pull request it opens. It only sets the version, the build
+   number of the phone apps and the notes, and goes into a `release/vX.Y.Z`
+   branch, not into `main`.
+3. Wait for the draft on the repository's Releases page. It appears once the
+   [release workflow](../.github/workflows/release.yml) has run on the new tag.
+4. Publish the draft. That deploys it to production.
+
+`main` moves on in the meantime. Whatever is merged after the commit you
+graduated goes to staging as usual and waits for the next release.
+
+[monochange](https://monochange.dev/book/guide/16-frozen-release-cuts) makes the
+release, with the settings in [`monochange.toml`](../monochange.toml). It calls
+this a frozen release cut.
+
+- **The notes** come from the titles of the pull requests merged since the last
+  release: `feat` makes a minor release, `fix`, `perf` and `revert` a patch, and
+  other kinds are left out. To write them yourself, merge
+  [changesets](https://monochange.dev/book/guide/06-release-planning) in
+  `.changeset/` before you graduate.
+- **While the version is 0.x**, both kinds raise the last number, as in 0.1.1.
+- **To change your mind before the merge**, close the pull request and delete
+  its `release/` branch, or run the workflow again with "Replace the open release
+  pull request" to take a newer commit.
+- **A second pull request**, "sync", brings the version, the build number and the
+  changelog back to `main`. Merge it like any other. The next release works
+  without it too, but `main` shows the old version until then.
+- **The monochange app writes** the commits of both pull requests. They are signed
+  by GitHub as `monochange[bot]`, the one exception to the rule that Ifiok alone
+  authors commits.
+- **Never put a fix on a `release/` branch.** Merge it to `main`, let staging run
+  it, and graduate that commit.
+
+[`tool/release_source.sh`](../tool/release_source.sh) keeps a release honest. A
+release commit never lands on `main`, so the script compares it with the commit
+of `main` it was cut from, and refuses it when anything but the version, the
+build number, the notes and monochange's record differs. It also refuses a build
+number that an earlier release has, because the app stores do.
 
 ## What a release does
 
 Two trusted signals authorize production: the `release` workflow completes for
-a tag push, and a stable GitHub release is published for that tag. They may
-arrive in either order.
+the tag, and a stable GitHub release is published for that tag. They may arrive
+in either order. The graduate workflow takes care of both. Pushing a tag on a
+commit of `main` by hand and publishing a release for it works as well.
 
 1. Pushing a strict `vX.Y.Z` tag runs the [release workflow](../.github/workflows/release.yml).
-   That workflow remains a no-op for stores when `[publish]` tables are absent,
-   so its success alone never authorizes production.
+   The graduate workflow starts it itself, because a tag pushed by a workflow
+   starts nothing. The release workflow remains a no-op for stores when
+   `[publish]` tables are absent, so its success alone never authorizes
+   production.
 2. When that tag-push workflow run completes, the
    [deploy workflow](../.github/workflows/deploy.yml) runs on `main` through
    `workflow_run`. If the GitHub release is not published yet, validation
@@ -54,12 +107,13 @@ arrive in either order.
 4. The main-only path checks out trusted `main` and runs
    [`tool/check_release.sh`](../tool/check_release.sh). It verifies the
    release-workflow source is the same repository at
-   `.github/workflows/release.yml`, from a push event, completed successfully;
+   `.github/workflows/release.yml`, ran for the tag and completed successfully;
    the tag and supplied commit SHA match; the current git tag points at that
-   exact commit on `main`; the tag is the newest stable release on `main`; a
-   published, non-prerelease GitHub release matches the tag and is the latest
-   published release; `[app].version` at that commit matches the tag; CI passed
-   on that exact commit; and the pack/Cloud configuration is present.
+   exact commit; the commit is on `main` or a release cut of a commit on `main`;
+   the tag is the newest stable release; a published, non-prerelease GitHub
+   release matches the tag and is the latest published release; `[app].version`
+   at that commit matches the tag; CI passed on the commit of `main` whose code
+   it ships, and staging ran it; and the pack/Cloud configuration is present.
    Released source is read as git data here, not checked out or executed.
 5. Only after preflight passes does the `deploy` job enter the restricted
    `production` GitHub environment. It checks out trusted `main`, installs the
@@ -107,9 +161,12 @@ release deploy.
 
 ### Release evidence
 
-- Push the stable `vX.Y.Z` tag on a `main` commit and publish a stable
-  (non-draft, non-prerelease) GitHub release for that exact tag once CI has
-  passed. The two events then deploy automatically in either order.
+- [Graduate](#graduate-a-commit-to-production) a commit, or push the stable
+  `vX.Y.Z` tag on a `main` commit and publish a stable (non-draft,
+  non-prerelease) GitHub release for that exact tag. Either way CI must have
+  passed on the commit of `main`, and staging must have run it.
+- The [monochange GitHub App](https://monochange.dev/book/guide/github-app) must
+  be installed on the repository. It opens the release pull requests.
 - The current tag must still point at the release commit; moving or deleting
   the tag, deleting the release, or publishing a newer stable release blocks
   an old workflow run, duplicate rerun, or stale deployment.

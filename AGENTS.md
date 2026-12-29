@@ -68,8 +68,24 @@ Reusable documentation blocks live in `templates/` and are managed with `mdt`
 - Every commit is authored by Ifiok alone and GPG-signed with his key. Never
   add AI co-author trailers, never disable or reconfigure signing, and never
   write repo-local identity or signing config.
+- The release and sync commits that the graduate workflow makes are the one
+  exception: `monochange[bot]` writes them, signed by GitHub.
 - Branch names use conventional prefixes (`feat/`, `fix/`, `test/`, `ci/`,
   `build/`, `chore/`, `refactor/`). Work through pull requests.
+
+## Staging and production
+
+Read [`docs/deploying.md`](docs/deploying.md) before touching a release.
+
+- Every merge to `main` goes to staging. Nothing goes to production by itself:
+  a person graduates a commit that staging ran, merges its release pull request
+  and publishes the draft release.
+- Never merge a release pull request, publish a release, push a `v*` tag or run
+  the graduate workflow unless the person asked for that release.
+- A pull request title becomes a line in the release notes when it starts with
+  `feat`, `fix`, `perf` or `revert`. Write it for the people who use Verily.
+- Never commit to a `release/` branch. A fix goes to `main`, then staging, then a
+  new release.
 
 ## Reward escrow and the Pina program
 

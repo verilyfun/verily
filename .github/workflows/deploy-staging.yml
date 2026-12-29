@@ -30,6 +30,8 @@ permissions:
 
 jobs:
   staging:
+    outputs:
+      commit: ${{ steps.head.outputs.commit }}
     # `workflow_run` also reports a pull request's checks, from forks too, and
     # none of those may deploy.
     if: >-
@@ -95,3 +97,23 @@ jobs:
             exit 1
           fi
           leptoskit cloud deploy --project verily --environment staging
+
+  # Only a commit that staging ran can be released (graduate.yml and
+  # tool/check_release.sh), so say which ones those are.
+  record:
+    needs: staging
+    if: needs.staging.outputs.commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Mark the commit as run by staging
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.staging.outputs.commit }}
+        run: |
+          gh api --silent "repos/$GITHUB_REPOSITORY/statuses/$COMMIT" \
+            -f state=success -f context=staging \
+            -f description="Staging ran this commit" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

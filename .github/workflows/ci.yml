@@ -98,6 +98,9 @@ jobs:
       - name: run release version synchronization tests
         run: bash tests/test_release_versioning.sh
 
+      - name: run release source and notes tests
+        run: bash tests/test_graduate.sh
+
       - name: run signing readiness contract tests
         run: bash tests/test_signing_readiness.sh
 
