@@ -1623,6 +1623,10 @@
   "@hubDraftAppCopy": {
     "description": "Replaces hubDraftAppTakeBack once the creator has the money back. The draft still can't change."
   },
+  "hubDraftFunding": "It can't go live as it is, and it can't change while its funding is being checked. Open it to see whether your money arrived.",
+  "@hubDraftFunding": {
+    "description": "Creator's list: on a draft that has closed, whose reward's end has passed or whose App can't confirm it, while a wallet that was asked to fund its reward could still have done it. Replaces hubDraftClosed, hubDraftRewardEnded and hubDraftApp until that is known."
+  },
   "hubRewardEnded": "This reward has ended, so new proof doesn't earn it.",
   "@hubRewardEnded": {
     "description": "Creator's reward card: the reward ended, by its date or early. When the rest can be taken back follows."

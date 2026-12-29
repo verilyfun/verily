@@ -27,6 +27,7 @@ use super::backend;
 use super::catalogue::owned_action;
 use super::catalogue::proof_rules;
 use super::me;
+use super::moderation::require_not_held;
 use super::name;
 use super::parse_id;
 use super::require_active;
@@ -64,8 +65,9 @@ pub async fn get_reward_pool(
 /// if the draft is still at the `revision` whose terms they read, and no escrow
 /// for this reward exists or could still appear.
 ///
-/// `appUnavailable` when the draft's App can't confirm it. Publishing refuses it
-/// then, so its creator would lock money for something that can't go live.
+/// `safetyHold` while the draft is held for safety, and `appUnavailable` when its
+/// App can't confirm it. Publishing refuses it then, so its creator would lock
+/// money for something that can't go live.
 pub async fn prepare_reward_funding(
 	cx: &rpc::MutationCx,
 	action_id: String,
@@ -80,6 +82,7 @@ pub async fn prepare_reward_funding(
 	if action.revision != revision {
 		return Err(rpc::Error::conflict("revisionConflict"));
 	}
+	require_not_held(cx.tx(), action.id).await?;
 	proof_rules::authorize_stored(cx.tx(), creator, &action).await?;
 	let plan = store::prepare_funding(
 		cx.tx(),

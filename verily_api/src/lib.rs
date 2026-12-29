@@ -615,6 +615,9 @@ pub enum DraftBlock {
 	/// Its App can't confirm it. It can't name another one, because its reward was
 	/// funded.
 	AppUnavailableLocked,
+	/// One of the above, while its reward waits for its escrow. Nothing in it can
+	/// change before that is settled.
+	FundingUnsettled,
 	/// A reason that this build of the app doesn't know.
 	#[serde(other)]
 	Other,
@@ -2243,6 +2246,7 @@ mod tests {
 			("reward_ended", DraftBlock::RewardEnded),
 			("app_unavailable", DraftBlock::AppUnavailable),
 			("app_unavailable_locked", DraftBlock::AppUnavailableLocked),
+			("funding_unsettled", DraftBlock::FundingUnsettled),
 			// One reason nobody knows here doesn't lose the whole list.
 			("a_later_reason", DraftBlock::Other),
 		] {

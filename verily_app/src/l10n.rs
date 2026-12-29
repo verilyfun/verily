@@ -4339,6 +4339,10 @@ pub trait Messages: Send + Sync {
 	///
 	/// `It closed before it was published. Take your money back under “Your reward”, then make a copy to post it again.`
 	fn hub_draft_closed_take_back(&self) -> &'static str;
+	/// Creator's list: on a draft that has closed, whose reward's end has passed or whose App can't confirm it, while a wallet that was asked to fund its reward could still have done it. Replaces hubDraftClosed, hubDraftRewardEnded and hubDraftApp until that is known.
+	///
+	/// `It can't go live as it is, and it can't change while its funding is being checked. Open it to see whether your money arrived.`
+	fn hub_draft_funding(&self) -> &'static str;
 	/// Creator's list: on a draft whose reward was never funded and would be over already. The action itself hasn't closed.
 	///
 	/// `Its reward's end date has passed. Choose a later one before you fund it.`
@@ -10443,6 +10447,9 @@ impl Messages for En {
 	}
 	fn hub_draft_closed_take_back(&self) -> &'static str {
 		"It closed before it was published. Take your money back under “Your reward”, then make a copy to post it again."
+	}
+	fn hub_draft_funding(&self) -> &'static str {
+		"It can't go live as it is, and it can't change while its funding is being checked. Open it to see whether your money arrived."
 	}
 	fn hub_draft_reward_ended(&self) -> &'static str {
 		"Its reward's end date has passed. Choose a later one before you fund it."

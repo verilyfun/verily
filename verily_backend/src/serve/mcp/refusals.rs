@@ -100,6 +100,10 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 			 in Verily, and you can prepare a new action with a later date."
 				.to_owned()
 		}
+		"draftClosed" => {
+			"schedule.closes_at has passed, so the action would be over at once. Choose a later date."
+				.to_owned()
+		}
 		"rewardsUnavailable" => {
 			"Rewards aren't available right now. Propose it without a reward, or try later."
 				.to_owned()

@@ -575,6 +575,7 @@ fn fault_words(fault: &StepFault, l10n: &L10n) -> &'static str {
 			"rewardAfterClosing" => l10n.editor_reward_closed(),
 			"rewardsUnavailable" => l10n.escrow_unavailable(),
 			"appUnavailable" => l10n.hub_draft_app(),
+			"safetyHold" => l10n.editor_safety_hold(),
 			_ => l10n.error_generic(),
 		},
 	}
@@ -1428,6 +1429,7 @@ mod tests {
 			),
 			(refused("rewardAfterClosing"), l10n.editor_reward_closed()),
 			(refused("appUnavailable"), l10n.hub_draft_app()),
+			(refused("safetyHold"), l10n.editor_safety_hold()),
 			(refused("network"), l10n.error_generic()),
 		] {
 			server(&["funded"]);

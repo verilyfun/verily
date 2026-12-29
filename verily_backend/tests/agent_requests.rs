@@ -1095,7 +1095,11 @@ async fn an_agent_never_asks_to_publish_a_draft_that_has_closed() {
 		("propose_publish", publish.clone()),
 		("propose_draft_edit", edit(yesterday, true)),
 	] {
-		world.refusal(&ada, tool, arguments).await;
+		let refusal = world.refusal(&ada, tool, arguments).await;
+		assert!(
+			refusal.contains("schedule.closes_at has passed"),
+			"{tool}: {refusal}"
+		);
 	}
 	assert_eq!(world.stored().await, before);
 
