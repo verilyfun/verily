@@ -1020,7 +1020,7 @@ has "baseline=$GRADUATED" "the release after a graduated one"
 listing ".shipped_sha = \"$NEXT\""
 expect_ok "an older graduated release" graduated "$GRADUATED" plan --dry-run
 has route=skip "an older graduated release"
-mentions "is already shipped" "an older graduated release"
+mentions "is already shipped, or a newer one is" "an older graduated release"
 listing
 expect_fail "a graduated release that isn't recorded as shipped blocks the next" "submitted $GRADUATED, which is not recorded as shipped" \
 	graduated "$NEXT" plan --tag-hint v0.3.0

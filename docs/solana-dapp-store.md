@@ -22,9 +22,10 @@ A [graduated release](deploying.md#graduate-a-commit-to-production) is a commit
 of its own that never lands on `main`. The copy on `main` of
 [`tool/release_source.sh`](../tool/release_source.sh) names the commit of `main`
 whose code it ships, and refuses it when anything but the version, the build
-number and the notes differs. The history that must declare a change, the signing
-check and the order of two releases go by that commit. The APK is built from the
-release commit, and `shipped_sha` names that one too.
+number, the notes and monochange's release record differs. The history that must
+declare a change, the signing check and the order of two releases go by that
+commit. The APK is built from the release commit, and `shipped_sha` names that one
+too.
 
 **CodePush never reaches dApp Store users.** LeptosKit's strict CodePush tracks
 accept only `internal` and `direct` distribution and exclude every store, so

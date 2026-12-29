@@ -489,7 +489,7 @@ release_route() {
 		return
 	fi
 	g merge-base --is-ancestor "$shipped_source" "$candidate_source" ||
-		die "$candidate ships older code than shipped_sha"
+		die "$candidate doesn't contain the code of shipped_sha"
 	side="$(snapshot "$candidate")"
 	package="$(rules -nr --slurpfile side "$side" '$side[0].leptoskit.native.package_id // empty')"
 	[ "$package" = "$(field package)" ] || die "leptoskit.toml at $candidate builds ${package:-no package}, not the listed $(field package)"
@@ -535,7 +535,7 @@ cmd_plan() {
 	release_route "$candidate" "$shipped"
 	case "$route" in
 	shipped)
-		stop skip "$candidate is already shipped"
+		stop skip "$candidate is already shipped, or a newer one is"
 		return
 		;;
 	guest)
@@ -594,7 +594,7 @@ cmd_authorize() {
 	require_enabled_listing
 	shipped="$(field shipped_sha)"
 	if behind "$candidate" "$shipped"; then
-		note "$candidate is already shipped"
+		note "$candidate is already shipped, or a newer one is"
 		emit proceed false
 		return
 	fi
