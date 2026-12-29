@@ -705,7 +705,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 				"revisionConflict" => Some(args.variables.draft.clone()),
 				_ => unanswered.lost(),
 			};
-			if !is_shown && sent.is_some_and(|sent| !saved_form.matches(&sent)) {
+			if !is_shown && sent.is_some_and(|sent| !saved_form.is_stored_as(sent)) {
 				saved_form.set(None);
 			}
 			match code {
