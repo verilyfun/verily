@@ -127,7 +127,7 @@ jobs:
             exit 1
           fi
           monosecret --file tool/store/solana/monosecret.toml \
-            --reason "Verily dApp Store APK $EXPECTED_VERSION build $BUILD_NUMBER from main commit $EXPECTED_SHA" \
+            --reason "Verily dApp Store APK $EXPECTED_VERSION build $BUILD_NUMBER from release commit $EXPECTED_SHA" \
             run --profile dapp_apk \
             --include DAPP_KEYSTORE_BASE64 \
             --include DAPP_KEYSTORE_PASSWORD \
@@ -249,7 +249,7 @@ jobs:
             exit 1
           fi
           monosecret --file tool/store/solana/monosecret.toml \
-            --reason "Verily dApp Store submission $EXPECTED_VERSION build $BUILD_NUMBER from main commit $EXPECTED_SHA" \
+            --reason "Verily dApp Store submission $EXPECTED_VERSION build $BUILD_NUMBER from release commit $EXPECTED_SHA" \
             run --profile dapp_publish \
             --include DAPP_STORE_API_KEY \
             --include DAPP_PUBLISHER_KEYPAIR \

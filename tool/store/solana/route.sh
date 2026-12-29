@@ -322,8 +322,9 @@ breaks_from() {
 # own breaking changeset, exactly as the pull request gate asked, and the
 # release version must make that break.
 require_declared() {
-	local shipped="$1" candidate="$2" version="$3" commits commit parent lines native=0 metadata shipped_version
-	commits="$(g rev-list --first-parent --reverse "$shipped..$candidate")" || die "could not list the commits since $shipped"
+	local shipped="$1" version="$2" commits commit parent lines native=0 metadata shipped_version
+	commits="$(g rev-list --first-parent --reverse "$shipped_source..$candidate_source")" ||
+		die "could not list the commits since $shipped"
 	while read -r commit; do
 		[ -n "$commit" ] || continue
 		parent="$(g rev-parse --verify -q "$commit^1")" || die "$commit has no parent"
@@ -367,7 +368,25 @@ require_enabled_listing() {
 	done
 }
 
-behind() { g cat-file -e "$1^{commit}" 2>/dev/null && g merge-base --is-ancestor "$1" "$2"; }
+# The commit on main whose code a release ships: the release itself, or the one
+# a graduated release was cut from, which never lands on main. Like every script
+# here, trusted main's own copy decides.
+source_of() {
+	local source
+	source="$(cd "$root" && bash tool/release_source.sh "$1")" || return 1
+	[[ $source =~ ^[0-9a-f]{40}$ ]] || die "tool/release_source.sh named no commit for $1"
+	printf '%s\n' "$source"
+}
+
+# Whether a release is the second one or came before it. Two graduated releases
+# are no ancestors of each other, so the commits they ship decide.
+behind() {
+	local older newer
+	g cat-file -e "$1^{commit}" 2>/dev/null || return 1
+	if g merge-base --is-ancestor "$1" "$2"; then return 0; fi
+	older="$(source_of "$1" 2>/dev/null)" && newer="$(source_of "$2")" || return 1
+	[ "$older" != "$newer" ] && g merge-base --is-ancestor "$older" "$newer"
+}
 
 # Every submit step that ever started, as "<run> <attempt> <conclusion> <sha>".
 # Run history is the ledger, so a failed or half-finished attempt counts. A
@@ -454,11 +473,11 @@ stop() {
 
 # Facts about a release that plan and authorize both check, set as globals:
 # release_version first, then release_route.
-version="" build="" route="" lines=""
+version="" build="" route="" lines="" candidate_source="" shipped_source=""
 release_version() {
 	local candidate="$1" shipped="$2" metadata
-	g merge-base --is-ancestor "$candidate" refs/remotes/origin/main || die "$candidate is not on origin/main"
-	g merge-base --is-ancestor "$shipped" refs/remotes/origin/main || die "shipped_sha is not on origin/main"
+	candidate_source="$(source_of "$candidate")" || die "$candidate is not on origin/main, and no release cut of it"
+	shipped_source="$(source_of "$shipped")" || die "shipped_sha is not on origin/main, and no release cut of it"
 	metadata="$(metadata_at "$candidate")"
 	read -r version build <<<"$metadata"
 }
@@ -469,7 +488,8 @@ release_route() {
 		route=shipped
 		return
 	fi
-	g merge-base --is-ancestor "$shipped" "$candidate" || die "shipped_sha is not an ancestor of $candidate"
+	g merge-base --is-ancestor "$shipped_source" "$candidate_source" ||
+		die "$candidate ships older code than shipped_sha"
 	side="$(snapshot "$candidate")"
 	package="$(rules -nr --slurpfile side "$side" '$side[0].leptoskit.native.package_id // empty')"
 	[ "$package" = "$(field package)" ] || die "leptoskit.toml at $candidate builds ${package:-no package}, not the listed $(field package)"
@@ -479,7 +499,7 @@ release_route() {
 	[ "$route" != unknown ] ||
 		die "cannot place: $(paths_of unknown "$lines"). Nothing is published until route.jq covers them"
 	[ "$route" = native ] || return 0
-	require_declared "$shipped" "$candidate" "$version"
+	require_declared "$shipped" "$version"
 	metadata="$(metadata_at "$shipped")"
 	read -r _ shipped_build <<<"$metadata"
 	[ "$build" -gt "$shipped_build" ] || die "build $build does not exceed the shipped build $shipped_build"
@@ -537,7 +557,7 @@ cmd_plan() {
 			stop duplicate "already submitted"
 			return
 		fi
-		bash "$root/tool/store/check_signing_readiness.sh" "$candidate" >&2 ||
+		bash "$root/tool/store/check_signing_readiness.sh" "$candidate_source" >&2 ||
 			die "signing readiness did not succeed for $candidate"
 		emit publish true
 	else
