@@ -1092,8 +1092,8 @@ mod tests {
 		ui.tap(&button("Publish")).unwrap();
 		crate::test_runtime::settle();
 		ui.pump();
-		let said = "The App that confirms this action is turned off or has no webhook \
-			address. Check it under Your Apps, or post a new action with another App.";
+		let said = "The App that confirms this action can't do that right now. Check it under \
+			Your Apps, or post a new action with another App.";
 		ui.find(&Finder::aria_role(AriaRole::Alert, said)).unwrap();
 		assert!(ui.find_all(&Finder::text(FAILED)).is_empty());
 	}

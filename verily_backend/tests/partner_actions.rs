@@ -1459,6 +1459,28 @@ async fn pull_verification_needs_a_webhook_to_save_and_to_publish() {
 	assert_eq!(live["status"], "active");
 }
 
+/// An App's name can be older than the rule about names. Then no webhook helps.
+#[tokio::test]
+async fn an_app_hears_that_its_name_keeps_an_action_from_going_live() {
+	let world = world().await;
+	let owner = world.person("owner@example.test").await;
+	let app = register(&world, &owner, "gym").await;
+	let id = id_of(&create(&world, &app, &sit_ups()).await);
+	let app_id = Id::from_uuid(app.app.id.parse().unwrap());
+	let mut row = VerilyAppRow::get(&world.db, app_id).await.unwrap();
+	row.name.push('\u{202e}');
+	row.save(&world.db.system("name an App in a test"))
+		.await
+		.unwrap();
+	let message = refused(
+		change(&world, &app, &id, "publish", 1).await,
+		StatusCode::UNPROCESSABLE_ENTITY,
+		"app_unavailable",
+	)
+	.await;
+	assert!(message.contains("needs another name"), "{message}");
+}
+
 #[tokio::test]
 async fn an_action_goes_live_pauses_and_resumes_by_revision() {
 	let world = world().await;

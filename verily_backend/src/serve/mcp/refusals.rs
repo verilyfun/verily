@@ -115,7 +115,9 @@ pub(super) fn explain(error: &rpc::Error, draft: Option<&DraftInput>) -> Result<
 				.to_owned()
 		}
 		"appUnavailable" => {
-			"That partner app isn't one of this person's active apps in Verily.".to_owned()
+			"That partner app isn't one of this person's active apps in Verily, or it can't confirm \
+			 this action as it is. The person can check it under Your Apps, in Verily."
+				.to_owned()
 		}
 		"revisionConflict" => {
 			"The action isn't in the state you expected. Read it again with get_my_action."

@@ -2877,7 +2877,7 @@ pub trait Messages: Send + Sync {
 	fn editor_app_trust(&self, app_name: &str) -> String;
 	/// Shown when an action can't go live because of its App, and the action can't be changed any more.
 	///
-	/// `The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App.`
+	/// `The App that confirms this action can't do that right now. Check it under Your Apps, or post a new action with another App.`
 	fn editor_app_unavailable(&self) -> &'static str;
 	/// Shown when the creator's Apps fail to load.
 	///
@@ -9283,7 +9283,7 @@ impl Messages for En {
 		format!("People will see “Confirmed by {app_name}”.")
 	}
 	fn editor_app_unavailable(&self) -> &'static str {
-		"The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App."
+		"The App that confirms this action can't do that right now. Check it under Your Apps, or post a new action with another App."
 	}
 	fn editor_apps_failed(&self) -> &'static str {
 		"Your Apps didn't load."

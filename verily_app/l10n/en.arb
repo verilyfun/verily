@@ -939,7 +939,7 @@
   "@editorAppPickerLabel": {
     "description": "Label of the App picker for App-confirmed proof."
   },
-  "editorAppUnavailable": "The App that confirms this action is turned off or has no webhook address. Check it under Your Apps, or post a new action with another App.",
+  "editorAppUnavailable": "The App that confirms this action can't do that right now. Check it under Your Apps, or post a new action with another App.",
   "@editorAppUnavailable": {
     "description": "Shown when an action can't go live because of its App, and the action can't be changed any more."
   },

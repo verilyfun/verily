@@ -175,9 +175,9 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		button: FocusRequest::new(),
 	})
 	.get();
-	// What the form held when the focus went to a button that can still go: an answer
+	// What was typed when the focus went to a button that can still go: an answer
 	// that's on its way takes it, or the read after a failure, which can say that it
-	// went through after all. Once the form holds something else, somebody is typing.
+	// went through after all. Once anything else is typed, the focus is there.
 	let at_button = remember(&format!("{key}.at_button"), || None);
 	let saved_form = status::Saved::new(&key);
 	let synced = remember(&format!("{key}.synced"), || None::<u64>);
@@ -333,6 +333,24 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 
 	// Whether the form is what was last saved.
 	let is_saved = move || compose(false).is_ok_and(|form| saved_form.matches(&form));
+	// The form as it's typed, down to a space that wouldn't be stored.
+	let written = move || Written {
+		title: title.get(),
+		summary: summary.get(),
+		place: place.get(),
+		pin: pin.written(),
+		radius: radius.get(),
+		proofs: proofs.get(),
+		rules: rules.written(),
+		motion: motion.get(),
+		daily: schedule.daily(),
+	};
+	let beside = move || Beside {
+		reward: reward.get(),
+		description: prompt_text.get(),
+		schedule: schedule.typed(),
+	};
+	let typed = move || (written(), beside());
 
 	// The answer to a save got lost, and a read shows that it was stored. So that's
 	// what the form is based on now, whatever has been typed since.
@@ -355,7 +373,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 		synced.set(answered);
 		let shown = revision.get();
 		let is_old = loaded.revision < shown;
-		let was_at_button = at_button.get().is_some();
+		let before = at_button.get();
 		let on_its_way = status::is_publishing(&key);
 		if !is_old && !on_its_way {
 			at_button.set(None);
@@ -411,12 +429,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			outdated.set(false);
 			let asked = confirming.get();
 			confirming.set(false);
-			if (asked || was_at_button) && status.get() != loaded.status {
+			let stays = status.get() == loaded.status
+				&& (asked || before.as_ref().is_some_and(|before| *before == typed()));
+			if (asked || before.is_some()) && status.get() != loaded.status {
 				steps_focus.news.request();
 			} else if asked {
 				steps_focus.button.request();
 			}
-			let stays_at_button = (asked || was_at_button) && status.get() == loaded.status;
 			status.set(loaded.status);
 			title.set(loaded.title);
 			summary.set(loaded.summary);
@@ -439,7 +458,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			motion.set(loaded.motion);
 			proofs.load(loaded.proofs);
 			saved_form.set(compose(false).ok());
-			at_button.set((stays_at_button && on_its_way).then(|| compose(false)));
+			at_button.set((stays && on_its_way).then(typed));
 			problems.show(Vec::new());
 			started.set(String::new());
 		}
@@ -499,22 +518,6 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 
 	let starter = remember(&format!("{key}.starter"), || None::<Starter>);
 	let templates = use_rpc_query(|| ListTemplates {});
-	let written = move || Written {
-		title: title.get(),
-		summary: summary.get(),
-		place: place.get(),
-		pin: pin.written(),
-		radius: radius.get(),
-		proofs: proofs.get(),
-		rules: rules.written(),
-		motion: motion.get(),
-		daily: schedule.daily(),
-	};
-	let beside = move || Beside {
-		reward: reward.get(),
-		description: prompt_text.get(),
-		schedule: schedule.typed(),
-	};
 	let replacing = Replacing::new(&key, written);
 	let notes = notes::Notes::new(&key);
 	let filled = move |by| {
@@ -691,13 +694,13 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 	// question before that. Its creator may be typing by now, and then the focus
 	// stays where it is.
 	let moves_focus = move || {
-		let form = at_button.get();
+		let before = at_button.get();
 		at_button.set(None);
-		close_question() || form.is_some_and(|form| form == compose(false))
+		close_question() || before.is_some_and(|before| before == typed())
 	};
 	let go_to_button = move || {
 		steps_focus.button.request();
-		at_button.set(Some(compose(false)));
+		at_button.set(Some(typed()));
 	};
 	let cancel = move || {
 		if close_question() {
@@ -823,7 +826,7 @@ pub fn Editor(start: Start, navigation: Navigation) -> Element {
 			&& let Some(action_id) = saved_id.get()
 		{
 			// Pause itself was pressed. Publish asks first.
-			at_button.set(paused.then(|| compose(false)));
+			at_button.set(paused.then(typed));
 			pause.mutate(PauseAction { action_id, paused });
 		}
 	};
