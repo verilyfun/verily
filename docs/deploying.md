@@ -61,13 +61,16 @@ this a frozen release cut.
 - **The notes** come from the titles of the pull requests merged since the last
   release: `feat` makes a minor release, `fix`, `perf` and `revert` a patch. A
   breaking change of any kind, as in `refactor(api)!:`, makes a minor release.
-  Other kinds are left out.
+  Other kinds are left out. The first release has no titles: its notes say "The
+  first release", beside the changesets that are on `main` by then.
 - **A pull request can bring its own note**, as a
   [changeset](https://monochange.dev/book/guide/06-release-planning) for
   `verily_kit` in `.changeset/`. It stands in for the title. A change to the
   native Android app [must bring one](solana-dapp-store.md#declaring-native-changes),
   with a `major` bump. A changeset stays on `main` until the sync below is
-  merged. The next release leaves out the ones that the last release used.
+  merged. The next release leaves out the ones that the last release used, also
+  under a new name. Keep other Markdown files out of `.changeset/`, a README too:
+  monochange refuses them, and then no release can be made.
 - **While the version is 0.x**, `major` raises the middle number, as in 0.2.0,
   and everything else the last one, as in 0.1.1.
 - **To change your mind before the merge**, close the pull request and delete

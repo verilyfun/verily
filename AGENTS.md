@@ -82,10 +82,10 @@ Read [`docs/deploying.md`](docs/deploying.md) before touching a release.
   and publishes the draft release.
 - Never merge a release pull request, publish a release, push a `v*` tag or run
   the graduate workflow unless the person asked for that release.
-- A pull request title becomes a line in the release notes when it starts with
-  `feat`, `fix`, `perf` or `revert`, or has the `!` of a breaking change. Write
-  it for the people who use Verily. A changeset for `verily_kit` that it adds
-  stands in for its title.
+- After the first release, a pull request title becomes a line in the release
+  notes when it starts with `feat`, `fix`, `perf` or `revert`, or has the `!` of
+  a breaking change. Write it for the people who use Verily. A changeset for
+  `verily_kit` that it adds stands in for its title.
 - Never commit to a `release/` branch. A fix goes to `main`, then staging, then a
   new release.
 

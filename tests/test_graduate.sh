@@ -254,8 +254,6 @@ note() {
 	printf -- '---\nverily_kit: %s\n---\n\n# %s\n' "$2" "$3" >".changeset/$1.md"
 }
 notes() { grep -h '^# ' .changeset/*.md | sort | paste -sd'|' -; }
-mkdir .changeset
-printf 'How to write one.\n' >.changeset/README.md
 note camera major 'Scan codes with a new camera'
 on_main 'feat(android): a new camera (#5)'
 note store patch 'List the app in another store'
@@ -286,18 +284,39 @@ grep -Fq "Leaving out .changeset/store.md, which v1.1.0 already released." <<<"$
 git reset --quiet --hard
 git clean --quiet -fdx
 
-# Once the sync took them away, the same name may come back with a new note.
+# A new name makes no new note, neither for one of the last release nor for one
+# that waits for this one, and the merge that renames it keeps its title.
+git mv .changeset/store.md .changeset/shop.md
+on_main 'fix: a name for the shop (#81)'
+note sound patch 'Hear the shutter'
+on_main 'fix(android): hear the shutter (#82)'
+git mv .changeset/sound.md .changeset/shutter.md
+on_main 'fix: a name for the sound (#83)'
+output="$(bash "$ROOT/tool/write_release_notes.sh")"
+grep -Fq "Leaving out .changeset/shop.md, which v1.1.0 already released." <<<"$output" || fail "unexpected: $output"
+[ "$(notes)" = "# A name for the shop (#81)|# A name for the sound (#83)|# Hear the shutter|# Keep the light on (#8)" ] || fail "the notes are: $(notes)"
+git reset --quiet --hard "HEAD~3"
+git update-ref refs/remotes/origin/main HEAD
+git clean --quiet -fdx
+
+# Once the sync took them away, the same name may come back with a new note, and
+# the same words too.
 git rm --quiet .changeset/camera.md .changeset/store.md
 on_main 'chore(release): bring the release back to main (#9)'
+note again patch 'List the app in another store'
+on_main 'fix: another store again (#91)'
 note camera patch 'Focus faster'
 on_main 'fix(android): focus faster (#10)'
 bash "$ROOT/tool/write_release_notes.sh" >/dev/null
-[ "$(notes)" = "# Focus faster|# Keep the light on (#8)" ] || fail "the notes are: $(notes)"
+[ "$(notes)" = "# Focus faster|# Keep the light on (#8)|# List the app in another store" ] || fail "the notes are: $(notes)"
 git clean --quiet -fdx
 
-# The first release says so, beside what the merges said.
+# The first release says so, beside what the merges said, whatever they called it.
 git tag --list | xargs git tag -d >/dev/null
+note first-release major 'Everything is new'
+on_main 'docs: write the first notes (#11)'
 bash "$ROOT/tool/write_release_notes.sh" >/dev/null
-[ "$(notes)" = "# Focus faster|# The first release" ] || fail "the notes are: $(notes)"
+[ "$(notes)" = "# Everything is new|# Focus faster|# List the app in another store|# The first release" ] || fail "the notes are: $(notes)"
+[ -z "$(git status --porcelain --untracked-files=no)" ] || fail "a note was written over a changeset"
 
 echo "graduate tests passed"

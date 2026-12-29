@@ -1962,8 +1962,9 @@ fn graduating_releases_only_what_main_and_staging_have_seen() {
 	);
 }
 
-/// monochange refuses a changeset for a package it doesn't know, and then no
-/// release can be made until `main` has a fix that staging ran.
+/// monochange refuses a changeset for a package it doesn't know, and any other
+/// Markdown file beside it, a README too. Then no release can be made until
+/// `main` has a fix that staging ran.
 #[test]
 fn every_changeset_is_for_the_app() {
 	let root = repo_root();
@@ -1987,7 +1988,7 @@ fn every_changeset_is_for_the_app() {
 	};
 	for changeset in changesets {
 		let path = changeset.expect("readable .changeset").path();
-		if path.extension().is_none_or(|kind| kind != "md") || path.ends_with("README.md") {
+		if path.extension().is_none_or(|kind| kind != "md") {
 			continue;
 		}
 		let text = read(&path);
@@ -2004,7 +2005,7 @@ fn every_changeset_is_for_the_app() {
 		assert_eq!(
 			packages,
 			[app.as_str()],
-			"{} is for another package",
+			"{} must be a changeset for {app} alone",
 			path.display()
 		);
 	}

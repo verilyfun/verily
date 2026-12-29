@@ -2,10 +2,13 @@
 # Writes one changeset for each merge since the last release, from its title,
 # so a release needs no notes prepared by hand.
 #
-# A merge that added a changeset of its own keeps that one instead. Changesets
-# of the last release go: `main` holds them until its sync is merged. Merges
-# that only touch docs, tests or tooling are left out. Fails when nothing that
-# reaches people changed.
+# Titles of another kind than `feat`, `fix`, `perf` or `revert` are left out,
+# unless they have the `!` of a breaking change. A merge that added a changeset
+# of its own keeps that one instead of its title. Changesets of the last release
+# go: `main` holds them until its sync is merged. Fails when nothing is left.
+#
+# The first release has no titles to go by. It says "The first release", beside
+# the changesets that are there.
 #
 # Usage: tool/write_release_notes.sh   (in a checkout of the commit to release,
 # with `main` fetched as `origin/main`)
@@ -18,10 +21,13 @@ cd "$(git rev-parse --show-toplevel)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-changesets=(':(glob).changeset/*.md' ':(exclude).changeset/README.md')
+changesets=':(glob).changeset/*.md'
 changeset() {
+	local name="$1"
 	mkdir -p .changeset
-	printf -- '---\nverily_kit: %s\n---\n\n# %s\n' "$2" "$3" >".changeset/$1.md"
+	# Never over a changeset that somebody wrote.
+	while [ -e ".changeset/$name.md" ]; do name="$name-title"; done
+	printf -- '---\nverily_kit: %s\n---\n\n# %s\n' "$2" "$3" >".changeset/$name.md"
 }
 
 # The newest release. A stray tag is none, and would hide what changed.
@@ -50,11 +56,22 @@ wrote=0
 : >"$tmp/added"
 git log --first-parent --reverse --format='%h %s' "$last..HEAD" >"$tmp/merges"
 while read -r sha subject; do
-	git diff-tree -r -z --no-renames --name-only --diff-filter=A "$sha^1" "$sha" -- "${changesets[@]}" >"$tmp/own"
-	if [ -s "$tmp/own" ]; then
-		cat "$tmp/own" >>"$tmp/added"
-		continue
-	fi
+	own=""
+	git ls-tree -r -z "$sha^1" -- .changeset/ >"$tmp/before"
+	git diff-tree -r -z --no-renames --name-only --diff-filter=A "$sha^1" "$sha" -- "$changesets" >"$tmp/brought"
+	while IFS= read -r -d '' path; do
+		# A renamed or copied changeset is as old as the one it repeats.
+		blob="$(git rev-parse --verify "$sha:$path")"
+		repeats="" new=""
+		while IFS= read -r -d '' entry; do
+			[[ "$entry" == *" $blob"$'\t'* ]] || continue
+			repeats=true
+			! grep -Fxzq -- "${entry#*$'\t'}" "$tmp/added" || new=true
+		done <"$tmp/before"
+		[ -n "$repeats" ] || own=true new=true
+		[ -z "$new" ] || printf '%s\0' "$path" >>"$tmp/added"
+	done <"$tmp/brought"
+	[ -z "$own" ] || continue
 	[[ "$subject" =~ $title ]] || continue
 	kind="${BASH_REMATCH[1]}" what="${BASH_REMATCH[4]}"
 	case "$kind${BASH_REMATCH[3]}" in
@@ -67,7 +84,7 @@ while read -r sha subject; do
 done <"$tmp/merges"
 
 kept=0
-git ls-files -z -- "${changesets[@]}" >"$tmp/here"
+git ls-files -z -- "$changesets" >"$tmp/here"
 while IFS= read -r -d '' path; do
 	if grep -Fxzq -- "$path" "$tmp/added"; then
 		kept=$((kept + 1))
